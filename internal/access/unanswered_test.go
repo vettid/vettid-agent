@@ -58,16 +58,19 @@ func TestUnansweredAfterContact(t *testing.T) {
 }
 
 // A held vault answers: the hold is what it said (owner_check_required
-// through OnAnswer), and an answered request never reaches Unanswered,
-// so the session stays as it was, live and held.
+// through OnAnswer), and its answers are contact, so even an Unanswered
+// for a request sent before them changes nothing: the session stays as
+// it was, live and held.
 func TestHeldVaultStaysLive(t *testing.T) {
 	live := pairing.Access{State: pairing.AccessActive, SessionID: "s1", ExpiresAt: t0.Add(time.Hour)}
 	f, _, m := setup(live)
 	m.mu.Lock()
 	m.suspect = false
 	m.mu.Unlock()
-	f.setContact(time.Now())
+	sent := time.Now()
+	f.setContact(sent.Add(time.Millisecond))
 	m.OnAnswer("owner_check_required", live)
+	m.Unanswered(sent)
 	if m.Suspected() || !m.Held() || f.Access() != live {
 		t.Fatalf("suspect %v held %v access %+v", m.Suspected(), m.Held(), f.Access())
 	}

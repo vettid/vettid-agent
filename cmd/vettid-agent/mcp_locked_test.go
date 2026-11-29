@@ -74,7 +74,16 @@ func TestMCPLockedVault(t *testing.T) {
 			t.Fatal("the mailbox did not drain")
 		}
 	}
-	time.Sleep(200 * time.Millisecond) // past the save that sets the contact
+	// ... and its contact is recorded once its batch is saved: wait until
+	// last_contact has stayed put for half a second.
+	for end, last, since := time.Now().Add(10*time.Second), info()["last_contact"], time.Now(); time.Since(since) < 500*time.Millisecond; time.Sleep(20 * time.Millisecond) {
+		if lc := info()["last_contact"]; lc != last {
+			last, since = lc, time.Now()
+		}
+		if time.Now().After(end) {
+			t.Fatal("last_contact kept moving")
+		}
+	}
 	start := time.Now()
 	sc, isErr := callTool(t, cs, "leash.list_available", nil)
 	took := time.Since(start)
@@ -98,6 +107,18 @@ func TestMCPLockedVault(t *testing.T) {
 		t.Fatalf("check_status while locked: %v", sc)
 	}
 
+	statuses := func() (n, asks int) {
+		for _, typ := range v.Received() {
+			switch typ {
+			case "vault.status":
+				n++
+			case "device.session.request":
+				asks++
+			}
+		}
+		return n, asks
+	}
+	before, _ := statuses()
 	v.SetLocked(false)
 	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		sc, isErr = callTool(t, cs, "leash.check_status", map[string]any{"request_id": reqID})
@@ -116,5 +137,10 @@ func TestMCPLockedVault(t *testing.T) {
 	}
 	if sc := info(); sc["access_session"] != "active" {
 		t.Fatalf("after the unlock: %v", sc)
+	}
+	// The session was checked with vault.status, and nothing asked the
+	// phone for access.
+	if n, asks := statuses(); n <= before || asks != 0 {
+		t.Errorf("vault.status %d (before the unlock %d), device.session.request %d", n, before, asks)
 	}
 }

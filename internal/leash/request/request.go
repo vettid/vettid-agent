@@ -190,10 +190,10 @@ type Options struct {
 	// the numbered list tells it of a suspension or revocation. The
 	// answer names no grant, so nothing is marked (AGENT-PLAN §4.5).
 	OnForbidden func()
-	// OnUnanswered, if set, is called (without locks held) once for each
-	// request sent at sent that is still silent (silentLocked) Unanswered
-	// after it was sent (internal/access Unanswered: the vault may be
-	// locked).
+	// OnUnanswered, if set, is called (without locks held) when a tool
+	// call that started at sent answers vault_unreachable because the
+	// vault was silent (silentLocked; internal/access Unanswered: the
+	// vault may be locked).
 	OnUnanswered func(sent time.Time)
 
 	Wait       time.Duration // a tool call's wait before it returns pending (or vault_unreachable)
@@ -319,6 +319,9 @@ type entry struct {
 	// its goroutine, in askAgain):
 	wire    string    // the inner id in flight: id, or a new one after askAgain
 	created time.Time // when the request in flight was made
+	// since: when the tool call began, access check included (set once,
+	// before the request runs); silence is judged from it.
+	since time.Time
 
 	// Client.mu:
 	waiting    bool
@@ -450,7 +453,8 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	if c.o.Suspended != nil && c.o.Suspended() {
 		return nil, ErrSuspended
 	}
-	budgetEnd := time.Now().Add(c.o.Wait)
+	since := time.Now()
+	budgetEnd := since.Add(c.o.Wait)
 	bctx, cancel := context.WithDeadline(ctx, budgetEnd)
 	err := c.acc.Ensure(bctx)
 	cancel()
@@ -464,7 +468,7 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	if err != nil {
 		return nil, ErrStopped
 	}
-	e.id, e.wire, e.created = id, id, time.Now()
+	e.id, e.wire, e.created, e.since = id, id, time.Now(), since
 	e.sentWith = c.acc.Snapshot()
 	e.poke, e.finished = make(chan struct{}, 1), make(chan struct{})
 	c.mu.Lock()
@@ -484,8 +488,6 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	c.wg.Add(1)
 	c.mu.Unlock()
 	c.log.Info("agent.request", "op", e.op, "id", id)
-	// Read before run starts: askAgain may change e.created.
-	c.watchUnanswered(e, id, e.created)
 	go c.run(e)
 
 	t := time.NewTimer(max(time.Until(budgetEnd), 0))
@@ -510,10 +512,14 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	}
 	e.handed = true
 	if c.silentLocked(e) {
-		// The vault has sent nothing at all since the request: it may be
-		// locked (AGENT-PLAN §4.4). The request stays in flight, and
-		// Status still collects a late answer.
+		// The vault has sent nothing at all since the tool call began: it
+		// may be locked (AGENT-PLAN §4.4). The request stays in flight,
+		// and Status still collects a late answer. The access session is
+		// suspect from now on.
 		c.mu.Unlock()
+		if c.o.OnUnanswered != nil {
+			c.o.OnUnanswered(since)
+		}
 		return nil, unreachableIn(e)
 	}
 	out := pendingLocked(e)
@@ -522,11 +528,14 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 }
 
 // silentLocked reports whether e has had no sign from the vault: no
-// answer, no approval.waiting, and nothing else from the vault either
-// since it was sent (c.mu held). Anything from the vault shows it is
-// unlocked and answering; then e is only slow, and stays pending.
+// answer, no approval.waiting, and nothing else received from the vault
+// either since its tool call began (c.mu held): the access check's
+// answers, and an answer that made it ask again, count. Then e is only
+// slow, and stays pending. (What is received is judged when it arrives,
+// so messages the vault sent before it locked and that arrive late count
+// too.)
 func (c *Client) silentLocked(e *entry) bool {
-	return !e.done && !e.waiting && c.conn.LastContact().Before(e.created)
+	return !e.done && !e.waiting && c.conn.LastContact().Before(e.since)
 }
 
 // unreachableIn is vault_unreachable for e, still in flight.
@@ -551,7 +560,7 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 		return nil, ErrExpired
 	}
 	if !e.done {
-		if time.Since(e.created) >= c.o.Unanswered && c.silentLocked(e) {
+		if time.Since(e.since) >= c.o.Unanswered && c.silentLocked(e) {
 			c.mu.Unlock()
 			return nil, unreachableIn(e)
 		}
@@ -690,24 +699,6 @@ func (c *Client) OnEvent(ev vaultconn.Event) {
 	}
 }
 
-// watchUnanswered tells Options.OnUnanswered if the request in flight
-// under the inner id wire, sent at sent, is still silent (silentLocked)
-// Options.Unanswered later. Close ends every request, so nothing is told
-// after it.
-func (c *Client) watchUnanswered(e *entry, wire string, sent time.Time) {
-	if c.o.OnUnanswered == nil {
-		return
-	}
-	time.AfterFunc(c.o.Unanswered, func() {
-		c.mu.Lock()
-		silent := e.wire == wire && c.silentLocked(e)
-		c.mu.Unlock()
-		if silent {
-			c.o.OnUnanswered(sent)
-		}
-	})
-}
-
 // byWireLocked finds the request whose inner id in flight is id; an
 // event about an inner id that a request replaced with a new one is
 // stale.
@@ -788,9 +779,7 @@ func (c *Client) askAgain(e *entry) bool {
 	}
 	e.wire, e.created = id, time.Now()
 	e.waiting, e.exp, e.approvalID = false, time.Time{}, ""
-	sent := e.created
 	c.mu.Unlock()
-	c.watchUnanswered(e, id, sent)
 	e.sentWith = c.acc.Snapshot()
 	c.log.Info("agent.request asked again", "op", e.op, "id", e.id, "inner_id", id)
 	return true

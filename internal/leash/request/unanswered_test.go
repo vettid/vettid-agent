@@ -72,8 +72,8 @@ func inFlight(t *testing.T, what string, err error) string {
 }
 
 // A vault that sends nothing at all: vault_unreachable in flight at the
-// deadline, OnUnanswered told once with when the request was sent, and
-// a late answer still collected.
+// deadline, OnUnanswered told once with when the tool call began, and a
+// late answer still collected.
 func TestSilentVault(t *testing.T) {
 	var mu sync.Mutex
 	answer := false
@@ -114,14 +114,14 @@ func TestSilentVault(t *testing.T) {
 	}
 }
 
-// Billie's first case: approval.waiting arrives just before the deadline
-// (19 s of 20 s, here 300 of 400 ms) and then nothing more: the request
+// approval.waiting arrives shortly before the deadline (here 300 ms of a
+// 1 s wait) and then nothing more: the request
 // stays pending and waiting, in the first answer and in Status after
 // the deadline, and the session is never made suspect. The fake's
 // LastContact is left at zero, so only the approval guard holds it.
 func TestApprovalWaitingBeforeDeadline(t *testing.T) {
 	e, u := silentEnv(t, func(o *Options) {
-		o.Wait, o.Unanswered, o.Attempt, o.Grace = 400*time.Millisecond, 0, 5*time.Second, 5*time.Second
+		o.Wait, o.Unanswered, o.Attempt, o.Grace = time.Second, 0, 5*time.Second, 5*time.Second
 	})
 	go func() {
 		id := sentOnce(e)
@@ -132,7 +132,7 @@ func TestApprovalWaitingBeforeDeadline(t *testing.T) {
 	if err != nil || !out.Pending || !out.Waiting {
 		t.Fatalf("Get: %+v, %v", out, err)
 	}
-	time.Sleep(500 * time.Millisecond) // past Unanswered
+	time.Sleep(300 * time.Millisecond) // past Unanswered
 	out, err = e.c.Status(context.Background(), out.RequestID)
 	if err != nil || !out.Pending || !out.Waiting || out.Text != TextWaiting {
 		t.Fatalf("Status: %+v, %v", out, err)
@@ -142,7 +142,7 @@ func TestApprovalWaitingBeforeDeadline(t *testing.T) {
 	}
 }
 
-// Billie's second case: a held vault answers (owner_check_required).
+// A held vault answers (owner_check_required).
 // It is not silent: the answer is the hold, and nothing is told.
 func TestHeldVaultAnswers(t *testing.T) {
 	u := &told{}
@@ -192,18 +192,6 @@ func TestOldContactIsSilence(t *testing.T) {
 	eventually(t, "OnUnanswered", func() bool { return u.count() == 1 })
 }
 
-// Nothing is told once the Client is closed.
-func TestUnansweredAfterClose(t *testing.T) {
-	e, u := silentEnv(t, func(o *Options) { o.Unanswered = 300 * time.Millisecond })
-	_, err := e.c.Catalog(context.Background())
-	inFlight(t, "Catalog", err)
-	e.c.Close()
-	time.Sleep(450 * time.Millisecond)
-	if n := u.count(); n != 0 {
-		t.Errorf("told %d times after Close", n)
-	}
-}
-
 // The deadline defaults to the tool's wait.
 func TestUnansweredDefaultsToWait(t *testing.T) {
 	c := New(&fakeConn{}, &fakeAccess{}, Options{Wait: 7 * time.Second})
@@ -215,5 +203,80 @@ func TestUnansweredDefaultsToWait(t *testing.T) {
 	defer d.Close()
 	if d.o.Unanswered != DefaultWait || DefaultWait != 20*time.Second {
 		t.Fatalf("Unanswered %v, Wait %v", d.o.Unanswered, DefaultWait)
+	}
+}
+
+// The vault answers with a withheld copy shortly before the deadline,
+// and the copy asked again is not answered in time: that answer was a
+// sign from the vault, so the call is pending, not vault_unreachable,
+// and so is Status after the deadline; nothing is told.
+func TestAskedAgainNearDeadline(t *testing.T) {
+	var e *env
+	e, u := silentEnv(t, func(o *Options) {
+		o.Wait, o.Unanswered, o.Attempt = 400*time.Millisecond, 0, 5*time.Second
+	})
+	e.conn.mu.Lock()
+	e.conn.answer = func(n int, _ string) (*vaultconn.Response, error) {
+		if n == 1 {
+			time.Sleep(300 * time.Millisecond)
+			e.conn.setContact(time.Now()) // vaultconn's, as the answer arrives
+			return ok(`{"withheld":true}`), nil
+		}
+		return nil, nil
+	}
+	e.conn.mu.Unlock()
+	out, err := e.c.Get(context.Background(), itemID, nil)
+	if err != nil || !out.Pending {
+		t.Fatalf("Get: %+v, %v", out, err)
+	}
+	if c := e.conn.copies(); len(c) != 2 {
+		t.Fatalf("%d copies", len(c))
+	}
+	time.Sleep(200 * time.Millisecond) // past Unanswered
+	if out, err = e.c.Status(context.Background(), out.RequestID); err != nil || !out.Pending {
+		t.Fatalf("Status: %+v, %v", out, err)
+	}
+	if n := u.count(); n != 0 {
+		t.Errorf("OnUnanswered told %d times", n)
+	}
+}
+
+// contactAccess is an access check that takes a while and hears from
+// the vault (its vault.status answers), as a suspect session's does.
+type contactAccess struct {
+	*fakeAccess
+	conn *fakeConn
+}
+
+func (a contactAccess) Ensure(context.Context) error {
+	time.Sleep(300 * time.Millisecond)
+	a.conn.setContact(time.Now())
+	return nil
+}
+
+// The access check's answer, most of the wait in, is a sign from the
+// vault: the request then has little time of its own, but the call is
+// pending, not vault_unreachable.
+func TestSlowAccessCheckIsContact(t *testing.T) {
+	u := &told{}
+	conn := &fakeConn{answer: func(int, string) (*vaultconn.Response, error) { return nil, nil }}
+	c := New(conn, contactAccess{&fakeAccess{snap: session}, conn},
+		Options{Wait: 400 * time.Millisecond, Attempt: 5 * time.Second, OnUnanswered: u.note})
+	defer c.Close()
+	out, err := c.Catalog(context.Background())
+	if err != nil || !out.Pending {
+		t.Fatalf("Catalog: %+v, %v", out, err)
+	}
+	if n := u.count(); n != 0 {
+		t.Errorf("OnUnanswered told %d times", n)
+	}
+	// Without that contact the same call is vault_unreachable, and told.
+	conn.setContact(time.Time{})
+	d := New(conn, &fakeAccess{snap: session}, Options{Wait: 100 * time.Millisecond, Attempt: 5 * time.Second, OnUnanswered: u.note})
+	defer d.Close()
+	_, err = d.Catalog(context.Background())
+	inFlight(t, "Catalog in silence", err)
+	if n := u.count(); n != 1 {
+		t.Errorf("OnUnanswered told %d times", n)
 	}
 }

@@ -152,8 +152,10 @@ func New() (*Vault, error) {
 
 // SetLocked locks the paired vault, or unlocks it (VAULT-MESSAGING
 // §12.1): while locked, the device's deposits succeed but wait in the
-// vault's mailbox, unread and unanswered, and the vault sends nothing.
-// At the unlock it reads them, in order.
+// vault's mailbox, unread and unanswered (what a test itself sends, such
+// as SendResponse, still goes out). At the unlock it reads them in the
+// order they came; a deposit arriving meanwhile may be read before
+// them.
 func (v *Vault) SetLocked(locked bool) {
 	v.mu.Lock()
 	v.locked = locked
