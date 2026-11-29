@@ -88,7 +88,9 @@ func (s *Server) toolSet() []*tool {
 					"field labels (field_id, label, kind), never values. The member decides on their phone which items are listed. " +
 					"Use an item_id and field_id from here with leash.execute_action (preferred: the value never leaves the vault) " +
 					"or leash.request_secret. Result: {\"status\":\"ok\",\"items\":[...]}, or {\"status\":\"pending\",\"request_id\"} " +
-					"if the vault has not answered within about 20 seconds (then use leash.check_status).",
+					"if the vault has not answered within about 20 seconds, or the error vault_unreachable with a request_id if " +
+					"the vault sent nothing at all by then (it may be locked); either way the request goes on, and " +
+					"leash.check_status gives the outcome later.",
 				InputSchema: json.RawMessage(emptySchema),
 				Annotations: annotations{Title: "List the items this agent may use", ReadOnlyHint: true},
 			},
@@ -136,7 +138,8 @@ func (s *Server) toolSet() []*tool {
 			def: toolDef{
 				Name:  ToolCheckStatus,
 				Title: "Check a pending request",
-				Description: "Returns the outcome of a request that answered {\"status\":\"pending\",\"request_id\"}: still pending " +
+				Description: "Returns the outcome of a request that answered {\"status\":\"pending\",\"request_id\"}, or the error " +
+					"vault_unreachable with a request_id: vault_unreachable again while the vault still sends nothing, still pending " +
 					"(waiting_for_approval says the member is being asked), its result (returned once, in the shape of the tool " +
 					"that made it), or an error with a code such as denied (declined on the phone), approval_timeout, or expired " +
 					"(no result is kept: results are kept 10 minutes, returned once, and lost when the connector restarts).",

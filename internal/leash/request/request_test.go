@@ -171,7 +171,7 @@ func newEnv(t *testing.T, answer func(n int, id string) (*vaultconn.Response, er
 	e := &env{conn: &fakeConn{answer: answer, alive: true}, acc: &fakeAccess{snap: session}, log: &syncBuf{}}
 	o := Options{Log: slog.New(slog.NewTextHandler(e.log, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Wait: 100 * time.Millisecond, Attempt: 300 * time.Millisecond, Grace: 100 * time.Millisecond,
-		Unanswered: 200 * time.Millisecond, Keep: time.Second, RetryPause: 10 * time.Millisecond}
+		Keep: time.Second, RetryPause: 10 * time.Millisecond}
 	if mod != nil {
 		mod(&o)
 	}
@@ -353,7 +353,7 @@ func TestReferThenApprove(t *testing.T) {
 	if err != nil || !out.Pending || !out.Waiting || out.Text != TextWaiting || out.RequestID == "" {
 		t.Fatalf("Get: %+v, %v", out, err)
 	}
-	time.Sleep(450 * time.Millisecond) // past Options.Attempt and Unanswered
+	time.Sleep(450 * time.Millisecond) // past Options.Attempt and Wait
 	if o, err := e.c.Status(context.Background(), out.RequestID); err != nil || !o.Pending || !o.Waiting {
 		t.Fatalf("Status while held: %+v, %v", o, err)
 	}
@@ -521,7 +521,7 @@ func TestOwnerCheckRequired(t *testing.T) {
 // TestLockedVault: a locked vault keeps the request in its mailbox and
 // sends nothing at all. At Options.Wait the tool call answers
 // vault_unreachable with the §11 text and the request id, still in
-// flight, and so does Status after Options.Unanswered; the request is
+// flight, and so does Status after it; the request is
 // sent again under the same inner id at most twice; then the answer is
 // vault_unreachable, final.
 func TestLockedVault(t *testing.T) {
@@ -534,7 +534,7 @@ func TestLockedVault(t *testing.T) {
 		t.Fatalf("Get: %#v", err)
 	}
 	reqID := re.RequestID
-	time.Sleep(150 * time.Millisecond) // past Unanswered, before the second copy
+	time.Sleep(150 * time.Millisecond) // before the second copy
 	_, err = e.c.Status(context.Background(), reqID)
 	if !errors.As(err, &re) || re.Code != "vault_unreachable" || re.RequestID != reqID ||
 		re.Text != "Your vault did not answer. It may be locked; unlock it on your phone." {

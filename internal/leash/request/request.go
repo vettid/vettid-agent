@@ -190,16 +190,16 @@ type Options struct {
 	// the numbered list tells it of a suspension or revocation. The
 	// answer names no grant, so nothing is marked (AGENT-PLAN §4.5).
 	OnForbidden func()
-	// OnUnanswered, if set, is called (without locks held) when a tool
-	// call that started at sent answers vault_unreachable because the
-	// vault was silent (silentLocked; internal/access Unanswered: the
-	// vault may be locked).
+	// OnUnanswered, if set, is called (without locks held) when the
+	// vault has been silent since sent (internal/access Unanswered: it
+	// may be locked): a tool call that began at sent answers
+	// vault_unreachable (silentLocked), or a request's last copy, sent
+	// at sent, ran out with nothing from the vault since.
 	OnUnanswered func(sent time.Time)
 
-	Wait       time.Duration // a tool call's wait before it returns pending (or vault_unreachable)
+	Wait       time.Duration // a tool call's wait, and the answer deadline (§4.4), before it returns pending or vault_unreachable
 	Attempt    time.Duration // the wait for an answer before a retransmission
 	Grace      time.Duration // the wait past a held request's exp
-	Unanswered time.Duration // the answer deadline in silence (silentLocked, §4.4); zero: Wait
 	Keep       time.Duration // how long an uncollected result or error is kept
 	RetryPause time.Duration // the pause after a send that failed
 	MaxPending int           // requests in flight and results kept, at once
@@ -346,8 +346,6 @@ func New(conn Conn, acc Access, o Options) *Client {
 	def(&o.Wait, DefaultWait)
 	def(&o.Attempt, DefaultAttempt)
 	def(&o.Grace, DefaultGrace)
-	// One deadline: the tool's wait, unless set apart (tests).
-	def(&o.Unanswered, o.Wait)
 	def(&o.Keep, DefaultKeep)
 	def(&o.RetryPause, DefaultRetryPause)
 	if o.MaxPending <= 0 {
@@ -545,8 +543,8 @@ func unreachableIn(e *entry) *Error {
 
 // Status returns a pending request's outcome (leash.check_status): still
 // pending (Waiting when the vault holds it for approval), its result
-// (once), or its error. After Options.Unanswered without any sign from
-// the vault (silentLocked) it answers ErrUnreachable with RequestID set
+// (once), or its error. While the vault has given no sign since the
+// tool call began (silentLocked) it answers ErrUnreachable with RequestID set
 // (the request stays in flight, AGENT-PLAN §4.4). Once a held request's
 // approval window (its exp) has passed it is still pending, but no
 // longer Waiting, with TextApprovalPassed: the vault may still run it
@@ -560,7 +558,9 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 		return nil, ErrExpired
 	}
 	if !e.done {
-		if time.Since(e.since) >= c.o.Unanswered && c.silentLocked(e) {
+		// Only a request whose call answered at the deadline is here, so
+		// silence alone decides.
+		if c.silentLocked(e) {
 			c.mu.Unlock()
 			return nil, unreachableIn(e)
 		}
@@ -789,10 +789,12 @@ func (c *Client) askAgain(e *entry) bool {
 // inner id while no answer comes (at most Retransmissions times). It
 // returns the answer, or nil once it has ended e without one.
 func (c *Client) send(e *entry) *vaultconn.Response {
+	var last time.Time // when the last copy was sent
 	for n := 0; n <= Retransmissions; n++ {
 		if n > 0 {
 			c.log.Info("agent.request sent again", "op", e.op, "id", e.id, "inner_id", e.wire, "attempt", n+1)
 		}
+		last = time.Now()
 		resp, err := c.attempt(e)
 		if err == nil && resp != nil {
 			return resp
@@ -832,6 +834,12 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 		}
 	}
 	c.log.Warn("agent.request unanswered", "op", e.op, "id", e.id)
+	// Nothing at all from the vault since the last copy, over its whole
+	// wait: the session is suspect, even if the vault was heard from
+	// earlier in the request.
+	if c.o.OnUnanswered != nil && c.conn.LastContact().Before(last) {
+		c.o.OnUnanswered(last)
+	}
 	c.finish(e, nil, ErrUnreachable)
 	return nil
 }

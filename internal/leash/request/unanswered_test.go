@@ -85,7 +85,7 @@ func TestSilentVault(t *testing.T) {
 			return ok(`{"items":[]}`), nil
 		}
 		return nil, nil
-	}, func(o *Options) { o.OnUnanswered = u.note; o.Unanswered = 0; o.Attempt = 150 * time.Millisecond })
+	}, func(o *Options) { o.OnUnanswered = u.note; o.Attempt = 150 * time.Millisecond })
 	e.conn.mu.Lock()
 	e.conn.alive = false
 	e.conn.mu.Unlock()
@@ -121,7 +121,7 @@ func TestSilentVault(t *testing.T) {
 // LastContact is left at zero, so only the approval guard holds it.
 func TestApprovalWaitingBeforeDeadline(t *testing.T) {
 	e, u := silentEnv(t, func(o *Options) {
-		o.Wait, o.Unanswered, o.Attempt, o.Grace = time.Second, 0, 5*time.Second, 5*time.Second
+		o.Wait, o.Attempt, o.Grace = time.Second, 5*time.Second, 5*time.Second
 	})
 	go func() {
 		id := sentOnce(e)
@@ -132,7 +132,7 @@ func TestApprovalWaitingBeforeDeadline(t *testing.T) {
 	if err != nil || !out.Pending || !out.Waiting {
 		t.Fatalf("Get: %+v, %v", out, err)
 	}
-	time.Sleep(300 * time.Millisecond) // past Unanswered
+	time.Sleep(300 * time.Millisecond) // past the deadline
 	out, err = e.c.Status(context.Background(), out.RequestID)
 	if err != nil || !out.Pending || !out.Waiting || out.Text != TextWaiting {
 		t.Fatalf("Status: %+v, %v", out, err)
@@ -192,20 +192,6 @@ func TestOldContactIsSilence(t *testing.T) {
 	eventually(t, "OnUnanswered", func() bool { return u.count() == 1 })
 }
 
-// The deadline defaults to the tool's wait.
-func TestUnansweredDefaultsToWait(t *testing.T) {
-	c := New(&fakeConn{}, &fakeAccess{}, Options{Wait: 7 * time.Second})
-	defer c.Close()
-	if c.o.Unanswered != 7*time.Second {
-		t.Fatalf("Unanswered %v", c.o.Unanswered)
-	}
-	d := New(&fakeConn{}, &fakeAccess{}, Options{})
-	defer d.Close()
-	if d.o.Unanswered != DefaultWait || DefaultWait != 20*time.Second {
-		t.Fatalf("Unanswered %v, Wait %v", d.o.Unanswered, DefaultWait)
-	}
-}
-
 // The vault answers with a withheld copy shortly before the deadline,
 // and the copy asked again is not answered in time: that answer was a
 // sign from the vault, so the call is pending, not vault_unreachable,
@@ -213,13 +199,17 @@ func TestUnansweredDefaultsToWait(t *testing.T) {
 func TestAskedAgainNearDeadline(t *testing.T) {
 	var e *env
 	e, u := silentEnv(t, func(o *Options) {
-		o.Wait, o.Unanswered, o.Attempt = 400*time.Millisecond, 0, 5*time.Second
+		o.Wait, o.Attempt = 400*time.Millisecond, 5*time.Second
 	})
 	e.conn.mu.Lock()
 	e.conn.answer = func(n int, _ string) (*vaultconn.Response, error) {
 		if n == 1 {
 			time.Sleep(300 * time.Millisecond)
 			e.conn.setContact(time.Now()) // vaultconn's, as the answer arrives
+			// Ahead of the next copy by more than a clock step (Windows'
+			// is about 0.5 ms), so a judgement from the last send would
+			// see silence.
+			time.Sleep(5 * time.Millisecond)
 			return ok(`{"withheld":true}`), nil
 		}
 		return nil, nil
@@ -232,7 +222,7 @@ func TestAskedAgainNearDeadline(t *testing.T) {
 	if c := e.conn.copies(); len(c) != 2 {
 		t.Fatalf("%d copies", len(c))
 	}
-	time.Sleep(200 * time.Millisecond) // past Unanswered
+	time.Sleep(200 * time.Millisecond) // past the deadline
 	if out, err = e.c.Status(context.Background(), out.RequestID); err != nil || !out.Pending {
 		t.Fatalf("Status: %+v, %v", out, err)
 	}
@@ -251,6 +241,7 @@ type contactAccess struct {
 func (a contactAccess) Ensure(context.Context) error {
 	time.Sleep(300 * time.Millisecond)
 	a.conn.setContact(time.Now())
+	time.Sleep(5 * time.Millisecond) // more than a clock step before the send
 	return nil
 }
 
@@ -278,5 +269,88 @@ func TestSlowAccessCheckIsContact(t *testing.T) {
 	inFlight(t, "Catalog in silence", err)
 	if n := u.count(); n != 1 {
 		t.Errorf("OnUnanswered told %d times", n)
+	}
+}
+
+// Contact during the call, then silence until the copies run out: the
+// call is pending (the vault was heard from), but the final
+// vault_unreachable, with nothing from the vault since the last copy
+// was sent, tells OnUnanswered with that copy's time.
+func TestSilenceAfterContactUntilCopiesRunOut(t *testing.T) {
+	e, u := silentEnv(t, func(o *Options) { o.Attempt = 150 * time.Millisecond })
+	go func() {
+		sentOnce(e)
+		time.Sleep(50 * time.Millisecond) // within the 100 ms wait
+		e.conn.setContact(time.Now())
+	}()
+	out, err := e.c.Get(context.Background(), itemID, nil)
+	if err != nil || !out.Pending {
+		t.Fatalf("Get: %+v, %v", out, err)
+	}
+	if n := u.count(); n != 0 {
+		t.Fatalf("told %d times while the vault was heard from", n)
+	}
+	var re *Error
+	eventually(t, "the final answer", func() bool {
+		_, err = e.c.Status(context.Background(), out.RequestID)
+		return errors.As(err, &re) && re.RequestID == ""
+	})
+	if !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("final: %v", err)
+	}
+	if n := u.count(); n != 1 {
+		t.Fatalf("told %d times after the copies ran out", n)
+	}
+	c := e.conn.copies()
+	if len(c) != 1+Retransmissions {
+		t.Fatalf("%d copies", len(c))
+	}
+	if contact := e.conn.LastContact(); !contact.Before(u.first()) {
+		t.Errorf("told %v, not after the last contact %v", u.first(), contact)
+	}
+}
+
+// The copies run out but the vault was heard from after the last copy
+// was sent: not silence, nothing told.
+func TestCopiesRunOutAfterContact(t *testing.T) {
+	e, u := silentEnv(t, func(o *Options) { o.Attempt = 150 * time.Millisecond })
+	e.conn.mu.Lock()
+	e.conn.alive = true
+	e.conn.mu.Unlock()
+	out, err := e.c.Get(context.Background(), itemID, nil)
+	if err != nil || !out.Pending {
+		t.Fatalf("Get: %+v, %v", out, err)
+	}
+	var re *Error
+	eventually(t, "the final answer", func() bool {
+		_, err = e.c.Status(context.Background(), out.RequestID)
+		return errors.As(err, &re) && re.RequestID == ""
+	})
+	if n := u.count(); n != 0 {
+		t.Errorf("told %d times", n)
+	}
+}
+
+// Contact at the very moment the call began counts as contact (a tie on
+// a coarse clock, such as Windows' ~0.5 ms steps, is not silence);
+// contact a moment before it does not.
+func TestContactAtStartIsContact(t *testing.T) {
+	at := time.Now()
+	conn := &fakeConn{contact: at}
+	c := New(conn, &fakeAccess{}, Options{})
+	defer c.Close()
+	e := &entry{since: at}
+	c.mu.Lock()
+	tie := c.silentLocked(e)
+	c.mu.Unlock()
+	if tie {
+		t.Error("contact equal to the call's start counted as silence")
+	}
+	conn.setContact(at.Add(-time.Nanosecond))
+	c.mu.Lock()
+	before := c.silentLocked(e)
+	c.mu.Unlock()
+	if !before {
+		t.Error("contact before the call's start counted as contact")
 	}
 }
