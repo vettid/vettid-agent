@@ -371,7 +371,8 @@ func (s *Server) notification(method string, params json.RawMessage) {
 const Instructions = "These tools reach the member's VettID vault, within the grants and approvals the member gives on their phone. " +
 	"Values come from the member's vault and are the member's secrets. Prefer leash.execute_action to leash.request_secret: " +
 	"with it the value never leaves the vault. A tool that answers {\"status\":\"pending\"} waits for the member: " +
-	"check again later with leash.check_status. Errors carry a stable code."
+	"check again later with leash.check_status. Errors carry a stable code; an error vault_unreachable that carries a " +
+	"request_id is still in flight, and leash.check_status gives its outcome later."
 
 func (s *Server) initialize(id, params json.RawMessage) {
 	var p struct {

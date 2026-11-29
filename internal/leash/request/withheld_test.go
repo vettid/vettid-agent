@@ -136,7 +136,7 @@ func TestWithheldNewRequestHeld(t *testing.T) {
 	if err != nil || !out.Pending || !out.Waiting {
 		t.Fatalf("Get: %+v, %v", out, err)
 	}
-	time.Sleep(450 * time.Millisecond) // past Options.Attempt and Unanswered
+	time.Sleep(450 * time.Millisecond) // past Options.Attempt and Wait
 	if o, err := e.c.Status(context.Background(), out.RequestID); err != nil || !o.Pending || !o.Waiting {
 		t.Fatalf("Status while held: %+v, %v", o, err)
 	}
@@ -161,7 +161,7 @@ func TestWithheldNewRequestHeld(t *testing.T) {
 }
 
 // The new request starts afresh: the first one's approval (held, then
-// answered by a copy after longer than Options.Unanswered) neither
+// answered by a copy after longer than Options.Wait) neither
 // makes it Waiting nor makes Status call it unanswered.
 func TestWithheldNewRequestStartsAfresh(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
@@ -169,7 +169,7 @@ func TestWithheldNewRequestStartsAfresh(t *testing.T) {
 	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
 		if n == 1 {
 			waiting(e, id, time.Now().Add(2*time.Second))
-			time.Sleep(250 * time.Millisecond) // past Options.Unanswered
+			time.Sleep(250 * time.Millisecond) // past Options.Wait
 			return ok(copies["marked"]), nil
 		}
 		close(started)

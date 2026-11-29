@@ -89,7 +89,6 @@ const (
 	DefaultWait       = 20 * time.Second // AG9
 	DefaultAttempt    = access.RequestTimeout
 	DefaultGrace      = 30 * time.Second // AGENT-PLAN §4.4
-	DefaultUnanswered = 30 * time.Second // AGENT-PLAN §4.4: a locked vault
 	DefaultKeep       = 10 * time.Minute // AG9
 	DefaultRetryPause = 2 * time.Second
 	DefaultMaxPending = 32
@@ -159,6 +158,9 @@ var (
 type Conn interface {
 	NewID() (string, error)
 	RequestWithID(ctx context.Context, id, typ string, body json.RawMessage) (*vaultconn.Response, error)
+	// LastContact is when a message from the vault was last received
+	// (zero: none yet).
+	LastContact() time.Time
 }
 
 // Access is what this package uses of *access.Manager.
@@ -188,11 +190,16 @@ type Options struct {
 	// the numbered list tells it of a suspension or revocation. The
 	// answer names no grant, so nothing is marked (AGENT-PLAN §4.5).
 	OnForbidden func()
+	// OnUnanswered, if set, is called (without locks held) when the
+	// vault has been silent since sent (internal/access Unanswered: it
+	// may be locked): a tool call that began at sent answers
+	// vault_unreachable (silentLocked), or a request's last copy, sent
+	// at sent, ran out with nothing from the vault since.
+	OnUnanswered func(sent time.Time)
 
-	Wait       time.Duration // a tool call's wait before it returns pending
+	Wait       time.Duration // a tool call's wait, and the answer deadline (§4.4), before it returns pending or vault_unreachable
 	Attempt    time.Duration // the wait for an answer before a retransmission
 	Grace      time.Duration // the wait past a held request's exp
-	Unanswered time.Duration // after this without any answer, Status says vault_unreachable
 	Keep       time.Duration // how long an uncollected result or error is kept
 	RetryPause time.Duration // the pause after a send that failed
 	MaxPending int           // requests in flight and results kept, at once
@@ -312,6 +319,9 @@ type entry struct {
 	// its goroutine, in askAgain):
 	wire    string    // the inner id in flight: id, or a new one after askAgain
 	created time.Time // when the request in flight was made
+	// since: when the tool call began, access check included (set once,
+	// before the request runs); silence is judged from it.
+	since time.Time
 
 	// Client.mu:
 	waiting    bool
@@ -336,7 +346,6 @@ func New(conn Conn, acc Access, o Options) *Client {
 	def(&o.Wait, DefaultWait)
 	def(&o.Attempt, DefaultAttempt)
 	def(&o.Grace, DefaultGrace)
-	def(&o.Unanswered, DefaultUnanswered)
 	def(&o.Keep, DefaultKeep)
 	def(&o.RetryPause, DefaultRetryPause)
 	if o.MaxPending <= 0 {
@@ -442,7 +451,8 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	if c.o.Suspended != nil && c.o.Suspended() {
 		return nil, ErrSuspended
 	}
-	budgetEnd := time.Now().Add(c.o.Wait)
+	since := time.Now()
+	budgetEnd := since.Add(c.o.Wait)
 	bctx, cancel := context.WithDeadline(ctx, budgetEnd)
 	err := c.acc.Ensure(bctx)
 	cancel()
@@ -456,7 +466,7 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	if err != nil {
 		return nil, ErrStopped
 	}
-	e.id, e.wire, e.created = id, id, time.Now()
+	e.id, e.wire, e.created, e.since = id, id, time.Now(), since
 	e.sentWith = c.acc.Snapshot()
 	e.poke, e.finished = make(chan struct{}, 1), make(chan struct{})
 	c.mu.Lock()
@@ -499,19 +509,46 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		return nil, ctx.Err()
 	}
 	e.handed = true
+	if c.silentLocked(e) {
+		// The vault has sent nothing at all since the tool call began: it
+		// may be locked (AGENT-PLAN §4.4). The request stays in flight,
+		// and Status still collects a late answer. The access session is
+		// suspect from now on.
+		c.mu.Unlock()
+		if c.o.OnUnanswered != nil {
+			c.o.OnUnanswered(since)
+		}
+		return nil, unreachableIn(e)
+	}
 	out := pendingLocked(e)
 	c.mu.Unlock()
 	return out, nil
 }
 
+// silentLocked reports whether e has had no sign from the vault: no
+// answer, no approval.waiting, and nothing else received from the vault
+// either since its tool call began (c.mu held): the access check's
+// answers, and an answer that made it ask again, count. Then e is only
+// slow, and stays pending. (What is received is judged when it arrives,
+// so messages the vault sent before it locked and that arrive late count
+// too.)
+func (c *Client) silentLocked(e *entry) bool {
+	return !e.done && !e.waiting && c.conn.LastContact().Before(e.since)
+}
+
+// unreachableIn is vault_unreachable for e, still in flight.
+func unreachableIn(e *entry) *Error {
+	return &Error{Code: ErrUnreachable.Code, Text: ErrUnreachable.Text, RequestID: e.id}
+}
+
 // Status returns a pending request's outcome (leash.check_status): still
 // pending (Waiting when the vault holds it for approval), its result
-// (once), or its error. After Options.Unanswered without any sign from
-// the vault it answers ErrUnreachable with RequestID set (the request
-// stays in flight, AGENT-PLAN §4.4). Once a held request's approval
-// window (its exp) has passed it is still pending, but no longer
-// Waiting, with TextApprovalPassed: the vault may still run it and
-// answer under the same id. An id that is not known, whose
+// (once), or its error. While the vault has given no sign since the
+// tool call began (silentLocked) it answers ErrUnreachable with RequestID set
+// (the request stays in flight, AGENT-PLAN §4.4). Once a held request's
+// approval window (its exp) has passed it is still pending, but no
+// longer Waiting, with TextApprovalPassed: the vault may still run it
+// and answer under the same id. An id that is not known, whose
 // result was already returned or dropped, gives ErrExpired.
 func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error) {
 	c.mu.Lock()
@@ -521,9 +558,11 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 		return nil, ErrExpired
 	}
 	if !e.done {
-		if !e.waiting && time.Since(e.created) >= c.o.Unanswered {
+		// Only a request whose call answered at the deadline is here, so
+		// silence alone decides.
+		if c.silentLocked(e) {
 			c.mu.Unlock()
-			return nil, &Error{Code: ErrUnreachable.Code, Text: ErrUnreachable.Text, RequestID: requestID}
+			return nil, unreachableIn(e)
 		}
 		out := pendingLocked(e)
 		c.mu.Unlock()
@@ -750,10 +789,12 @@ func (c *Client) askAgain(e *entry) bool {
 // inner id while no answer comes (at most Retransmissions times). It
 // returns the answer, or nil once it has ended e without one.
 func (c *Client) send(e *entry) *vaultconn.Response {
+	var last time.Time // when the last copy was sent
 	for n := 0; n <= Retransmissions; n++ {
 		if n > 0 {
 			c.log.Info("agent.request sent again", "op", e.op, "id", e.id, "inner_id", e.wire, "attempt", n+1)
 		}
+		last = time.Now()
 		resp, err := c.attempt(e)
 		if err == nil && resp != nil {
 			return resp
@@ -793,6 +834,12 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 		}
 	}
 	c.log.Warn("agent.request unanswered", "op", e.op, "id", e.id)
+	// Nothing at all from the vault since the last copy, over its whole
+	// wait: the session is suspect, even if the vault was heard from
+	// earlier in the request.
+	if c.o.OnUnanswered != nil && c.conn.LastContact().Before(last) {
+		c.o.OnUnanswered(last)
+	}
 	c.finish(e, nil, ErrUnreachable)
 	return nil
 }

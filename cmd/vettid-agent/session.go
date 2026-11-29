@@ -92,7 +92,10 @@ func (s session) run(ctx context.Context) error {
 	if err := grants.Bind(conn); err != nil {
 		return err
 	}
-	ro := request.Options{Log: logger, Suspended: grants.Suspended, OnForbidden: grants.Relist}
+	// A request the vault leaves unanswered, with nothing else from it
+	// since, makes the session unknown until a vault.status answers.
+	ro := request.Options{Log: logger, Suspended: grants.Suspended, OnForbidden: grants.Relist,
+		OnUnanswered: mgr.Unanswered}
 	if mcpRequestOptions != nil {
 		mcpRequestOptions(&ro)
 	}

@@ -170,24 +170,29 @@ func TestOverVault(t *testing.T) {
 	}
 	res.Result.Wipe()
 
-	// Unanswered first copy: sent again under the same id.
+	// Unanswered first copy, with nothing else from the vault: the call
+	// answers vault_unreachable with the request in flight, which is sent
+	// again under the same id and still collected.
 	mu.Lock()
 	mode = "silent"
 	mu.Unlock()
-	out, err = reqc.Get(context.Background(), item, []string{"pw"})
-	if err != nil || !out.Pending || out.Waiting {
-		t.Fatalf("Get: %+v, %v", out, err)
+	_, err = reqc.Get(context.Background(), item, []string{"pw"})
+	var re *request.Error
+	if !errors.As(err, &re) || re.Code != "vault_unreachable" || re.RequestID == "" {
+		t.Fatalf("Get: %v", err)
 	}
+	silentID := re.RequestID
 	wait("the second copy", func() bool { return len(agentReqs()) == 3 })
-	if ids := agentReqs(); ids[1] != out.RequestID || ids[2] != out.RequestID {
-		t.Fatalf("copies: %v (request %s)", ids, out.RequestID)
+	if ids := agentReqs(); ids[1] != silentID || ids[2] != silentID {
+		t.Fatalf("copies: %v (request %s)", ids, silentID)
 	}
-	if _, err := v.SendResponse(out.RequestID, "agent.request", itemBody, ""); err != nil {
+	if _, err := v.SendResponse(silentID, "agent.request", itemBody, ""); err != nil {
 		t.Fatal(err)
 	}
 	wait("the result", func() bool {
-		res, err = reqc.Status(context.Background(), out.RequestID)
-		return err != nil || !res.Pending
+		res, err = reqc.Status(context.Background(), silentID)
+		inFlight := errors.As(err, &re) && re.RequestID != ""
+		return !inFlight && (err != nil || !res.Pending)
 	})
 	if err != nil || res.Result == nil {
 		t.Fatalf("Status: %+v, %v", res, err)

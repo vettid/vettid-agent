@@ -356,9 +356,14 @@ asks you on your phone first.
   same message, so that your vault answers the copy instead of running
   it again. A request your vault answered (refused, declined on your
   phone, timed out, or anything else) is never sent again on its own.
-- If your vault does not answer within 30 seconds, `leash.check_status`
-  says "Your vault did not answer. It may be locked; unlock it on your
-  phone." and the request stays open.
+- If your vault sends nothing at all within the tool's 20 seconds (it
+  may be locked), the tool says "Your vault did not answer. It may be
+  locked; unlock it on your phone." with the request's id, and so does
+  `leash.check_status`; the request stays open, and its answer is still
+  collected once your vault answers. `leash.connection_info` then shows
+  the access session as `unknown`, and the next request is checked with
+  your vault first. A vault that is only slow (it has sent something
+  meanwhile, or is waiting for your approval) is shown as pending.
 - While your vault waits for your approval, `leash.check_status` says
   so. Once the time for it has passed, it says that instead and the
   request stays pending until your vault's own answer comes (normally
