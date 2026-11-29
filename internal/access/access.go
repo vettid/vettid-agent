@@ -90,6 +90,9 @@ type Conn interface {
 	Request(ctx context.Context, typ string, body json.RawMessage) (*vaultconn.Response, error)
 	Access() pairing.Access
 	CompareAndSetAccess(old, a pairing.Access) bool
+	// LastContact is when a message from the vault was last received
+	// (zero: none yet).
+	LastContact() time.Time
 }
 
 // Manager applies AG8 for one connector. It is safe for concurrent use.
@@ -832,6 +835,22 @@ func (m *Manager) CheckHold() {
 			hook(s.OwnerCheck.State)
 		}
 	}()
+}
+
+// Unanswered is told of a request sent to the vault at sent that had
+// neither an answer nor any other sign (approval.waiting) by its
+// deadline (internal/leash/request). If nothing at all has come from the
+// vault since sent, it may be locked (VAULT-MESSAGING §12.1: a locked
+// vault neither collects nor acks, and neither it nor the relay says
+// so), and the session is suspect, as after a resume: it is shown as
+// unknown, and the next Ensure or Verify checks it with vault.status
+// before using it. Anything from the vault since sent shows it is
+// answering; then nothing changes.
+func (m *Manager) Unanswered(sent time.Time) {
+	if !m.conn.LastContact().Before(sent) {
+		return
+	}
+	m.Suspect()
 }
 
 // Snapshot returns the access session; a caller takes it before

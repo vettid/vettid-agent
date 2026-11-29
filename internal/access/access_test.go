@@ -20,6 +20,7 @@ type fakeConn struct {
 	answers map[string]func() (*vaultconn.Response, error)
 	sent    []string
 	block   chan struct{} // if set, Request waits on it
+	contact time.Time     // LastContact
 }
 
 func (f *fakeConn) Request(ctx context.Context, typ string, body json.RawMessage) (*vaultconn.Response, error) {
@@ -57,6 +58,18 @@ func (f *fakeConn) CompareAndSetAccess(old, a pairing.Access) bool {
 	}
 	f.access = a
 	return true
+}
+
+func (f *fakeConn) LastContact() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.contact
+}
+
+func (f *fakeConn) setContact(t time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.contact = t
 }
 
 func (f *fakeConn) count(typ string) int {

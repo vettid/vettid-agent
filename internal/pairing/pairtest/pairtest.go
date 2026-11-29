@@ -95,6 +95,9 @@ type Vault struct {
 	doneRekey suite.Kid // the ephemeral kid of the last finished rekey
 	received  []string  // inner types received from the device in session
 	failAcks  bool      // see SetFailAcks
+	// locked: see SetLocked; held keeps the deposits made meanwhile.
+	locked bool
+	held   [][]byte
 	// SessionSeconds, if positive, makes the approval grant a first
 	// access session of that length (device.paired session_expires_at).
 	SessionSeconds int
@@ -145,6 +148,23 @@ func New() (*Vault, error) {
 	v.srv = httptest.NewTLSServer(http.HandlerFunc(v.serve))
 	v.alt = httptest.NewTLSServer(http.HandlerFunc(v.serve))
 	return v, nil
+}
+
+// SetLocked locks the paired vault, or unlocks it (VAULT-MESSAGING
+// §12.1): while locked, the device's deposits succeed but wait in the
+// vault's mailbox, unread and unanswered, and the vault sends nothing.
+// At the unlock it reads them, in order.
+func (v *Vault) SetLocked(locked bool) {
+	v.mu.Lock()
+	v.locked = locked
+	var held [][]byte
+	if !locked {
+		held, v.held = v.held, nil
+	}
+	v.mu.Unlock()
+	for _, p := range held {
+		v.toVault(p)
+	}
 }
 
 // SetFailAcks makes every ack fail (the message stays in the mailbox),
@@ -543,7 +563,15 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 				relayError(w, fail.Status, fail.Code)
 				return
 			}
-			v.toVault(in.Payload)
+			v.mu.Lock()
+			locked := v.locked && v.session != nil
+			if locked {
+				v.held = append(v.held, append([]byte(nil), in.Payload...))
+			}
+			v.mu.Unlock()
+			if !locked {
+				v.toVault(in.Payload)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"msg_id": "d" + strconv.FormatInt(time.Now().UnixNano(), 10)})
 	case r.Method == http.MethodGet && p == "/v1/mailbox":

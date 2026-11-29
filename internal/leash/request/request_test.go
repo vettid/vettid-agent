@@ -38,6 +38,25 @@ type fakeConn struct {
 	sent   []sent
 	answer func(n int, id string) (*vaultconn.Response, error)
 	bodies []json.RawMessage // response bodies handed out
+	// contact is LastContact; alive makes it always now (a vault that
+	// sends something, so no request of it is silent).
+	contact time.Time
+	alive   bool
+}
+
+func (f *fakeConn) LastContact() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.alive {
+		return time.Now()
+	}
+	return f.contact
+}
+
+func (f *fakeConn) setContact(t time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.contact = t
 }
 
 func (f *fakeConn) NewID() (string, error) { return envelope.NewULID(time.Now()) }
@@ -144,10 +163,12 @@ type env struct {
 	log  *syncBuf
 }
 
-// short timings: a tool call waits 100 ms; an attempt 300 ms.
+// short timings: a tool call waits 100 ms; an attempt 300 ms. The vault
+// is alive (it sends something, so no request is silent) unless a test
+// says otherwise (silentEnv).
 func newEnv(t *testing.T, answer func(n int, id string) (*vaultconn.Response, error), mod func(*Options)) *env {
 	t.Helper()
-	e := &env{conn: &fakeConn{answer: answer}, acc: &fakeAccess{snap: session}, log: &syncBuf{}}
+	e := &env{conn: &fakeConn{answer: answer, alive: true}, acc: &fakeAccess{snap: session}, log: &syncBuf{}}
 	o := Options{Log: slog.New(slog.NewTextHandler(e.log, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Wait: 100 * time.Millisecond, Attempt: 300 * time.Millisecond, Grace: 100 * time.Millisecond,
 		Unanswered: 200 * time.Millisecond, Keep: time.Second, RetryPause: 10 * time.Millisecond}
@@ -498,25 +519,29 @@ func TestOwnerCheckRequired(t *testing.T) {
 }
 
 // TestLockedVault: a locked vault keeps the request in its mailbox and
-// answers nothing. The tool call returns pending after Options.Wait;
-// after Options.Unanswered Status gives the §11 text with the request
-// still in flight; the request is sent again under the same inner id at
-// most twice; then the answer is vault_unreachable, final.
+// sends nothing at all. At Options.Wait the tool call answers
+// vault_unreachable with the §11 text and the request id, still in
+// flight, and so does Status after Options.Unanswered; the request is
+// sent again under the same inner id at most twice; then the answer is
+// vault_unreachable, final.
 func TestLockedVault(t *testing.T) {
 	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, nil }, nil)
-	out, err := e.c.Get(context.Background(), itemID, nil)
-	if err != nil || !out.Pending || out.Waiting || out.Text != TextInFlight {
-		t.Fatalf("Get: %+v, %v", out, err)
-	}
-	time.Sleep(150 * time.Millisecond) // past Unanswered, before the second copy
-	_, err = e.c.Status(context.Background(), out.RequestID)
+	e.conn.alive = false
+	_, err := e.c.Get(context.Background(), itemID, nil)
 	var re *Error
-	if !errors.As(err, &re) || re.Code != "vault_unreachable" || re.RequestID != out.RequestID ||
+	if !errors.As(err, &re) || re.Code != "vault_unreachable" || re.RequestID == "" ||
+		re.Text != "Your vault did not answer. It may be locked; unlock it on your phone." {
+		t.Fatalf("Get: %#v", err)
+	}
+	reqID := re.RequestID
+	time.Sleep(150 * time.Millisecond) // past Unanswered, before the second copy
+	_, err = e.c.Status(context.Background(), reqID)
+	if !errors.As(err, &re) || re.Code != "vault_unreachable" || re.RequestID != reqID ||
 		re.Text != "Your vault did not answer. It may be locked; unlock it on your phone." {
 		t.Fatalf("Status in flight: %#v", err)
 	}
 	eventually(t, "the final answer", func() bool {
-		_, err := e.c.Status(context.Background(), out.RequestID)
+		_, err = e.c.Status(context.Background(), reqID)
 		return errors.As(err, &re) && re.RequestID == ""
 	})
 	if !errors.Is(err, ErrUnreachable) {
@@ -527,7 +552,7 @@ func TestLockedVault(t *testing.T) {
 		t.Fatalf("%d copies", len(c))
 	}
 	for _, s := range c {
-		if s.id != out.RequestID {
+		if s.id != reqID {
 			t.Errorf("a copy under another id: %s", s.id)
 		}
 	}
@@ -953,7 +978,7 @@ func (l *lateConn) RequestWithID(ctx context.Context, id, typ string, body json.
 // (no data race, and the sender reads the body as sent), while the
 // request's own body is zeroed.
 func TestCloseWhileSending(t *testing.T) {
-	l := &lateConn{read: make(chan string, 1)}
+	l := &lateConn{fakeConn: fakeConn{alive: true}, read: make(chan string, 1)}
 	c := New(l, &fakeAccess{snap: session}, Options{Wait: 50 * time.Millisecond, Attempt: time.Minute})
 	data := []byte("data to sign")
 	out, err := c.Use(context.Background(), itemID, "pw", data)

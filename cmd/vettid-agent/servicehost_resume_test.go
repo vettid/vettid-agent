@@ -25,6 +25,7 @@ func (noVault) Request(context.Context, string, json.RawMessage) (*vaultconn.Res
 }
 func (noVault) Access() pairing.Access                       { return pairing.Access{State: pairing.AccessNone} }
 func (noVault) CompareAndSetAccess(_, _ pairing.Access) bool { return false }
+func (noVault) LastContact() time.Time                       { return time.Time{} }
 
 // A resume from sleep reaches the stub's session's access manager while
 // the session runs, and nothing after it has ended.

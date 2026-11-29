@@ -89,7 +89,6 @@ const (
 	DefaultWait       = 20 * time.Second // AG9
 	DefaultAttempt    = access.RequestTimeout
 	DefaultGrace      = 30 * time.Second // AGENT-PLAN §4.4
-	DefaultUnanswered = 30 * time.Second // AGENT-PLAN §4.4: a locked vault
 	DefaultKeep       = 10 * time.Minute // AG9
 	DefaultRetryPause = 2 * time.Second
 	DefaultMaxPending = 32
@@ -159,6 +158,9 @@ var (
 type Conn interface {
 	NewID() (string, error)
 	RequestWithID(ctx context.Context, id, typ string, body json.RawMessage) (*vaultconn.Response, error)
+	// LastContact is when a message from the vault was last received
+	// (zero: none yet).
+	LastContact() time.Time
 }
 
 // Access is what this package uses of *access.Manager.
@@ -188,11 +190,16 @@ type Options struct {
 	// the numbered list tells it of a suspension or revocation. The
 	// answer names no grant, so nothing is marked (AGENT-PLAN §4.5).
 	OnForbidden func()
+	// OnUnanswered, if set, is called (without locks held) once for each
+	// request sent at sent that is still silent (silentLocked) Unanswered
+	// after it was sent (internal/access Unanswered: the vault may be
+	// locked).
+	OnUnanswered func(sent time.Time)
 
-	Wait       time.Duration // a tool call's wait before it returns pending
+	Wait       time.Duration // a tool call's wait before it returns pending (or vault_unreachable)
 	Attempt    time.Duration // the wait for an answer before a retransmission
 	Grace      time.Duration // the wait past a held request's exp
-	Unanswered time.Duration // after this without any answer, Status says vault_unreachable
+	Unanswered time.Duration // the answer deadline in silence (silentLocked, §4.4); zero: Wait
 	Keep       time.Duration // how long an uncollected result or error is kept
 	RetryPause time.Duration // the pause after a send that failed
 	MaxPending int           // requests in flight and results kept, at once
@@ -336,7 +343,8 @@ func New(conn Conn, acc Access, o Options) *Client {
 	def(&o.Wait, DefaultWait)
 	def(&o.Attempt, DefaultAttempt)
 	def(&o.Grace, DefaultGrace)
-	def(&o.Unanswered, DefaultUnanswered)
+	// One deadline: the tool's wait, unless set apart (tests).
+	def(&o.Unanswered, o.Wait)
 	def(&o.Keep, DefaultKeep)
 	def(&o.RetryPause, DefaultRetryPause)
 	if o.MaxPending <= 0 {
@@ -476,6 +484,8 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	c.wg.Add(1)
 	c.mu.Unlock()
 	c.log.Info("agent.request", "op", e.op, "id", id)
+	// Read before run starts: askAgain may change e.created.
+	c.watchUnanswered(e, id, e.created)
 	go c.run(e)
 
 	t := time.NewTimer(max(time.Until(budgetEnd), 0))
@@ -499,19 +509,39 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		return nil, ctx.Err()
 	}
 	e.handed = true
+	if c.silentLocked(e) {
+		// The vault has sent nothing at all since the request: it may be
+		// locked (AGENT-PLAN §4.4). The request stays in flight, and
+		// Status still collects a late answer.
+		c.mu.Unlock()
+		return nil, unreachableIn(e)
+	}
 	out := pendingLocked(e)
 	c.mu.Unlock()
 	return out, nil
 }
 
+// silentLocked reports whether e has had no sign from the vault: no
+// answer, no approval.waiting, and nothing else from the vault either
+// since it was sent (c.mu held). Anything from the vault shows it is
+// unlocked and answering; then e is only slow, and stays pending.
+func (c *Client) silentLocked(e *entry) bool {
+	return !e.done && !e.waiting && c.conn.LastContact().Before(e.created)
+}
+
+// unreachableIn is vault_unreachable for e, still in flight.
+func unreachableIn(e *entry) *Error {
+	return &Error{Code: ErrUnreachable.Code, Text: ErrUnreachable.Text, RequestID: e.id}
+}
+
 // Status returns a pending request's outcome (leash.check_status): still
 // pending (Waiting when the vault holds it for approval), its result
 // (once), or its error. After Options.Unanswered without any sign from
-// the vault it answers ErrUnreachable with RequestID set (the request
-// stays in flight, AGENT-PLAN §4.4). Once a held request's approval
-// window (its exp) has passed it is still pending, but no longer
-// Waiting, with TextApprovalPassed: the vault may still run it and
-// answer under the same id. An id that is not known, whose
+// the vault (silentLocked) it answers ErrUnreachable with RequestID set
+// (the request stays in flight, AGENT-PLAN §4.4). Once a held request's
+// approval window (its exp) has passed it is still pending, but no
+// longer Waiting, with TextApprovalPassed: the vault may still run it
+// and answer under the same id. An id that is not known, whose
 // result was already returned or dropped, gives ErrExpired.
 func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error) {
 	c.mu.Lock()
@@ -521,9 +551,9 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 		return nil, ErrExpired
 	}
 	if !e.done {
-		if !e.waiting && time.Since(e.created) >= c.o.Unanswered {
+		if time.Since(e.created) >= c.o.Unanswered && c.silentLocked(e) {
 			c.mu.Unlock()
-			return nil, &Error{Code: ErrUnreachable.Code, Text: ErrUnreachable.Text, RequestID: requestID}
+			return nil, unreachableIn(e)
 		}
 		out := pendingLocked(e)
 		c.mu.Unlock()
@@ -660,6 +690,24 @@ func (c *Client) OnEvent(ev vaultconn.Event) {
 	}
 }
 
+// watchUnanswered tells Options.OnUnanswered if the request in flight
+// under the inner id wire, sent at sent, is still silent (silentLocked)
+// Options.Unanswered later. Close ends every request, so nothing is told
+// after it.
+func (c *Client) watchUnanswered(e *entry, wire string, sent time.Time) {
+	if c.o.OnUnanswered == nil {
+		return
+	}
+	time.AfterFunc(c.o.Unanswered, func() {
+		c.mu.Lock()
+		silent := e.wire == wire && c.silentLocked(e)
+		c.mu.Unlock()
+		if silent {
+			c.o.OnUnanswered(sent)
+		}
+	})
+}
+
 // byWireLocked finds the request whose inner id in flight is id; an
 // event about an inner id that a request replaced with a new one is
 // stale.
@@ -740,7 +788,9 @@ func (c *Client) askAgain(e *entry) bool {
 	}
 	e.wire, e.created = id, time.Now()
 	e.waiting, e.exp, e.approvalID = false, time.Time{}, ""
+	sent := e.created
 	c.mu.Unlock()
+	c.watchUnanswered(e, id, sent)
 	e.sentWith = c.acc.Snapshot()
 	c.log.Info("agent.request asked again", "op", e.op, "id", e.id, "inner_id", id)
 	return true
