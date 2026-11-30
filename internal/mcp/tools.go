@@ -105,6 +105,8 @@ func (s *Server) toolSet() []*tool {
 					"do not repeat them in your answers. Prefer leash.execute_action wherever an HMAC of a value suffices. " +
 					"The vault may ask the member on their phone first; then the result is {\"status\":\"pending\",\"request_id\"} " +
 					"and leash.check_status gives the outcome later (the member has up to 5 minutes to answer). " +
+					"If the vault sends nothing at all within about 20 seconds (it may be locked), the error is vault_unreachable " +
+					"with a request_id: the request goes on, and leash.check_status gives its outcome too. " +
 					"Result: {\"status\":\"ok\",\"item\":{\"item_id\",\"name\",\"category\",\"fields\":[{\"field_id\",\"label\",\"kind\",\"value\"}],\"notes\"}}.",
 				InputSchema: json.RawMessage(`{"type":"object","properties":{` +
 					`"item_id":` + ulidSchema + `,` +
@@ -123,7 +125,7 @@ func (s *Server) toolSet() []*tool {
 					"the HMAC in base64. The value never leaves the vault and never enters this conversation: prefer this to " +
 					"leash.request_secret wherever it suffices. data is text (its UTF-8 bytes), or base64 with data_encoding " +
 					"\"base64\"; 1 to 16384 bytes. Result: {\"status\":\"ok\",\"item_id\",\"field_id\",\"action\":\"hmac-sha256\",\"result\"}, " +
-					"or {\"status\":\"pending\",\"request_id\"} as for leash.request_secret.",
+					"or {\"status\":\"pending\",\"request_id\"} or the error vault_unreachable with a request_id, as for leash.request_secret.",
 				InputSchema: json.RawMessage(`{"type":"object","properties":{` +
 					`"item_id":` + ulidSchema + `,` +
 					`"field_id":` + fieldIDSchema + `,` +
