@@ -48,9 +48,23 @@ func parse(e *entry, body json.RawMessage) (*Result, error) {
 		if json.Unmarshal(body, &b) != nil || b.Items == nil {
 			return nil, errParse
 		}
-		for _, it := range *b.Items {
+		for i := range *b.Items {
+			it := &(*b.Items)[i]
 			if !envelope.ValidULID(it.ItemID) {
 				return nil, errParse
+			}
+			// A way that is not a short lower-case name, or a repeated
+			// one, is left out, and at most maxWays are kept (chosen; not
+			// in the spec), as for way_not_allowed; a list left empty
+			// stays an empty list, not absent. A program's env is never
+			// null.
+			if it.Ways != nil {
+				it.Ways = cleanWays(it.Ways)
+			}
+			for j := range it.Programs {
+				if it.Programs[j].Env == nil {
+					it.Programs[j].Env = []string{}
+				}
 			}
 		}
 		items := *b.Items
