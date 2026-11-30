@@ -279,8 +279,9 @@ func TestSlowAccessCheckIsContact(t *testing.T) {
 func TestSilenceAfterContactUntilCopiesRunOut(t *testing.T) {
 	e, u := silentEnv(t, func(o *Options) { o.Attempt = 150 * time.Millisecond })
 	go func() {
+		// Contact as soon as the first copy is out: well inside the
+		// 100 ms wait, and long before the last copy is sent.
 		sentOnce(e)
-		time.Sleep(50 * time.Millisecond) // within the 100 ms wait
 		e.conn.setContact(time.Now())
 	}()
 	out, err := e.c.Get(context.Background(), itemID, nil)
@@ -352,5 +353,54 @@ func TestContactAtStartIsContact(t *testing.T) {
 	c.mu.Unlock()
 	if !before {
 		t.Error("contact before the call's start counted as contact")
+	}
+}
+
+// Contact partway through the last copy's wait, then nothing: the copies
+// run out, but the vault was heard from after the last one was sent, so
+// the run-out tells nothing more. (The first answer, at the wait, was in
+// silence and told once.)
+func TestContactInLastCopysWait(t *testing.T) {
+	e, u := silentEnv(t, func(o *Options) { o.Attempt = 150 * time.Millisecond })
+	go func() {
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if len(e.conn.copies()) == 1+Retransmissions {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond) // within the last copy's 150 ms
+		e.conn.setContact(time.Now())
+	}()
+	_, err := e.c.Get(context.Background(), itemID, nil)
+	id := inFlight(t, "Get", err)
+	var re *Error
+	eventually(t, "the final answer", func() bool {
+		_, err = e.c.Status(context.Background(), id)
+		return errors.As(err, &re) && re.RequestID == ""
+	})
+	if !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("final: %v", err)
+	}
+	if n := len(e.conn.copies()); n != 1+Retransmissions {
+		t.Fatalf("%d copies", n)
+	}
+	if n := u.count(); n != 1 {
+		t.Errorf("told %d times, want once (at the wait only)", n)
+	}
+}
+
+// The run-out check, like silentLocked, counts contact at the moment the
+// last copy was sent as contact; a moment before it is silence.
+func TestSilentSinceTie(t *testing.T) {
+	at := time.Now()
+	conn := &fakeConn{contact: at}
+	c := New(conn, &fakeAccess{}, Options{})
+	defer c.Close()
+	if c.silentSince(at) {
+		t.Error("contact equal to the send counted as silence")
+	}
+	conn.setContact(at.Add(-time.Nanosecond))
+	if !c.silentSince(at) {
+		t.Error("contact before the send counted as contact")
 	}
 }

@@ -533,7 +533,14 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 // so messages the vault sent before it locked and that arrive late count
 // too.)
 func (c *Client) silentLocked(e *entry) bool {
-	return !e.done && !e.waiting && c.conn.LastContact().Before(e.since)
+	return !e.done && !e.waiting && c.silentSince(e.since)
+}
+
+// silentSince reports whether nothing at all has been received from the
+// vault since t. Contact at t itself counts as contact, so a tie on a
+// coarse clock is never taken for silence.
+func (c *Client) silentSince(t time.Time) bool {
+	return c.conn.LastContact().Before(t)
 }
 
 // unreachableIn is vault_unreachable for e, still in flight.
@@ -837,7 +844,7 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 	// Nothing at all from the vault since the last copy, over its whole
 	// wait: the session is suspect, even if the vault was heard from
 	// earlier in the request.
-	if c.o.OnUnanswered != nil && c.conn.LastContact().Before(last) {
+	if c.o.OnUnanswered != nil && c.silentSince(last) {
 		c.o.OnUnanswered(last)
 	}
 	c.finish(e, nil, ErrUnreachable)

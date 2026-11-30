@@ -75,3 +75,24 @@ func TestHeldVaultStaysLive(t *testing.T) {
 		t.Fatalf("suspect %v held %v access %+v", m.Suspected(), m.Held(), f.Access())
 	}
 }
+
+// Contact at the moment the request was sent counts as contact (a tie on
+// a coarse clock is not silence); a moment before it does not.
+func TestUnansweredTie(t *testing.T) {
+	live := pairing.Access{State: pairing.AccessActive, SessionID: "s1", ExpiresAt: t0.Add(time.Hour)}
+	f, _, m := setup(live)
+	m.mu.Lock()
+	m.suspect = false
+	m.mu.Unlock()
+	sent := time.Now()
+	f.setContact(sent)
+	m.Unanswered(sent)
+	if m.Suspected() {
+		t.Fatal("suspect on contact equal to the send")
+	}
+	f.setContact(sent.Add(-time.Nanosecond))
+	m.Unanswered(sent)
+	if !m.Suspected() {
+		t.Fatal("not suspect on contact just before the send")
+	}
+}
