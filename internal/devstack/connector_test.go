@@ -171,7 +171,7 @@ var sasLine = regexp.MustCompile(`same code: (\d{3}) (\d{3})\.`)
 func (a *Agent) pair(ctx context.Context, code string) *Pairing {
 	a.t.Helper()
 	cmd := a.command(ctx, "pair", "--state-dir", a.Dir, "--passphrase", "--passphrase-file", a.passFile,
-		"--name", "devstack test agent", code)
+		"--label", "devstack test agent", code)
 	p := &Pairing{cmd: cmd, stderr: newLines(), done: make(chan struct{})}
 	pr, err := cmd.StderrPipe()
 	if err != nil {
