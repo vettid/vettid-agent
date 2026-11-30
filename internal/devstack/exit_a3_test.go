@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,6 +77,25 @@ func contains(l []string, s string) bool {
 // first refusal; an allowed request clears it).
 func pastCooldown() { time.Sleep(1500 * time.Millisecond) }
 
+// itemWays returns the ways leash.list_available shows for item.
+func itemWays(out map[string]any, item string) []string {
+	items, _ := out["items"].([]any)
+	for _, it := range items {
+		m, _ := it.(map[string]any)
+		if m["item_id"] != item {
+			continue
+		}
+		raw, _ := m["ways"].([]any)
+		ways := []string{}
+		for _, w := range raw {
+			s, _ := w.(string)
+			ways = append(ways, s)
+		}
+		return ways
+	}
+	return nil
+}
+
 // hmacOf is the base64 HMAC-SHA-256 of data under key, as execute_action
 // returns it.
 func hmacOf(key, data string) string {
@@ -108,7 +128,14 @@ func (m *Member) approved(ctx context.Context, t *testing.T, c *MCP, dev, tool s
 	}()
 	ap := m.waitEvent(ctx, "approval.pending", has("device_id", dev), 2*time.Minute)
 	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=true")
-	r := <-done
+	var r result
+	select { // the call's goroutine may have failed the test and sent nothing
+	case r = <-done:
+	case <-time.After(6 * time.Minute):
+		t.Fatalf("%s: no tool result 6 minutes after the approval", tool)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	out, isErr := r.out, r.isErr
 	t.Logf("%s: the referred request was approved (tool result: %s)", tool, map[bool]string{true: "pending, then leash.check_status", false: "at once"}[code(out) == "pending"])
 	if !isErr && code(out) == "pending" {
@@ -193,6 +220,10 @@ func TestExitA3(t *testing.T) {
 	pastCooldown()
 	t.Log("with reveal on, request_secret is referred every time and returns the value once approved")
 	m.reveal(ctx, dev, ask)
+	out, isErr = c.call(ctx, "leash.list_available", nil)
+	if w := itemWays(out, ask); isErr || !slices.Equal(w, []string{"use", "reveal"}) {
+		t.Fatalf("list_available after the reveal: ways %v (%v)", w, out)
+	}
 	if v := m.readApproved(ctx, t, c, dev, ask); v != askValue {
 		t.Fatalf("request_secret (ask rule, revealed, approved): %q", v)
 	}
@@ -227,6 +258,11 @@ func TestExitA3(t *testing.T) {
 	out, isErr = c.call(ctx, "leash.execute_action", map[string]any{"item_id": use, "field_id": m.fieldID(ctx, use, "Key"), "data": data})
 	if want := hmacOf(hmacKey, data); isErr || out["result"] != want {
 		t.Fatalf("execute_action: %v, want result %s", out, want)
+	}
+	t.Log("a reveal under an auto rule with no limits is referred too (every reveal is, §10.11)")
+	m.reveal(ctx, dev, use)
+	if v := m.readApproved(ctx, t, c, dev, use); v != hmacKey {
+		t.Fatalf("request_secret (auto rule, revealed, approved): %q", v)
 	}
 
 	t.Log("a critical item is never listed or readable")
