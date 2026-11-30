@@ -279,8 +279,9 @@ type errorBody struct {
 	RequestID  string `json:"request_id,omitempty"`
 	RetryAfter string `json:"retry_after,omitempty"`
 	// Ways is way_not_allowed's: the ways the item allows (AGENT-PLAN
-	// §4.9), so that the agent can choose again.
-	Ways []string `json:"ways,omitempty"`
+	// §4.9), so that the agent can choose again; present for that code
+	// only, and then always, an empty list included.
+	Ways *[]string `json:"ways,omitempty"`
 }
 
 // errorOut is the tool error for err (AGENT-PLAN §4.1: a stable code,
@@ -296,10 +297,11 @@ func errorOut(err error, now time.Time) *toolOut {
 	case errors.As(err, &re):
 		b.Code, b.Message, b.RequestID, until = re.Code, re.Text, re.RequestID, re.Until
 		if re.Code == "way_not_allowed" {
-			b.Ways = re.Ways
-			if b.Ways == nil {
-				b.Ways = []string{}
+			ways := re.Ways
+			if ways == nil {
+				ways = []string{}
 			}
+			b.Ways = &ways
 		}
 	case errors.As(err, &ae):
 		b.Code, b.Message, until = ae.Code, ae.Text, ae.Until

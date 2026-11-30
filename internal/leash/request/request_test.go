@@ -1056,7 +1056,7 @@ func TestCatalogWays(t *testing.T) {
 	var next string
 	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(next), nil }, nil)
 	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],` +
-		`"ways":["reveal","run","use","Bad way",""],"programs":[{"program":"git","path":"/usr/bin/git","env":["GIT_ASKPASS"]},{"program":"curl"}],` +
+		`"ways":["reveal","run","use","Bad way","","run"],"programs":[{"program":"git","path":"/usr/bin/git","sha256":"` + strings.Repeat("ab", 32) + `","env":["GIT_ASKPASS"]},{"program":"curl"}],` +
 		`"hosts":["api.example.test"]}]}`
 	out, err := e.c.Catalog(context.Background())
 	if err != nil {
@@ -1068,9 +1068,21 @@ func TestCatalogWays(t *testing.T) {
 		!slices.Equal(it.Hosts, []string{"api.example.test"}) {
 		t.Errorf("item: %+v", it)
 	}
+	if b, _ := json.Marshal(it); bytes.Contains(b, []byte("sha256")) || bytes.Contains(b, []byte("abab")) {
+		t.Errorf("a program's pin is passed on: %s", b)
+	}
 	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[]}]}`
 	if out, err := e.c.Catalog(context.Background()); err != nil || out.Result.Catalog[0].Ways != nil || out.Result.Catalog[0].Programs != nil {
 		t.Errorf("no ways: %+v, %v", out, err)
+	} else if b, _ := json.Marshal(out.Result.Catalog[0]); bytes.Contains(b, []byte(`"ways"`)) {
+		t.Errorf("no ways sent, ways shown: %s", b)
+	}
+	// Ways sent, none valid: an empty list, shown as one.
+	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["Bad way"]}]}`
+	if out, err := e.c.Catalog(context.Background()); err != nil || out.Result.Catalog[0].Ways == nil || len(out.Result.Catalog[0].Ways) != 0 {
+		t.Errorf("no valid way: %+v, %v", out, err)
+	} else if b, _ := json.Marshal(out.Result.Catalog[0]); !bytes.Contains(b, []byte(`"ways":[]`)) {
+		t.Errorf("no valid way: %s", b)
 	}
 }
 

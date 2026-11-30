@@ -469,6 +469,10 @@ func TestRevealTextOnly(t *testing.T) {
 		return nil, request.ErrForbidden
 	}}, nil, ToolRequestSecret, item), 0)
 	textOnly(t, "request_secret bad arguments", call(&fakeRequests{}, nil, ToolRequestSecret, `{}`), 0)
+	textOnly(t, "request_secret without the service", call(nil, func(o *Options) {
+		o.Requests, o.Info = nil, nil
+		o.Unavailable = NoService()
+	}, ToolRequestSecret, item), 0)
 
 	for _, c := range []struct{ name, args string }{
 		{ToolListAvailable, `{}`},

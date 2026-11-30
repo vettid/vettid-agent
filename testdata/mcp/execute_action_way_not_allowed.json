@@ -5,13 +5,14 @@
     "content": [
       {
         "type": "text",
-        "text": "{\"status\":\"error\",\"code\":\"way_not_allowed\",\"message\":\"Your vault does not allow this agent to use that item this way. It allows: none. You can change this on your phone.\"}"
+        "text": "{\"status\":\"error\",\"code\":\"way_not_allowed\",\"message\":\"Your vault does not allow this agent to use that item this way. It allows: none. You can change this on your phone.\",\"ways\":[]}"
       }
     ],
     "structuredContent": {
       "status": "error",
       "code": "way_not_allowed",
-      "message": "Your vault does not allow this agent to use that item this way. It allows: none. You can change this on your phone."
+      "message": "Your vault does not allow this agent to use that item this way. It allows: none. You can change this on your phone.",
+      "ways": []
     },
     "isError": true
   }

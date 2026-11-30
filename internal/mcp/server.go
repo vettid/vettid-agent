@@ -438,6 +438,7 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 	// loop (nothing runs).
 	if s.o.Unavailable != nil {
 		out := errorOut(s.o.Unavailable, time.Time{})
+		out.textOnly = out.textOnly || t.textOnly
 		s.log.Info("tool call", "tool", t.def.Name, "outcome", out.logCode)
 		s.writeToolResult(id, out)
 		return

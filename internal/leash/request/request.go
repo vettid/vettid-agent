@@ -228,7 +228,7 @@ type CatalogItem struct {
 	Name     string           `json:"name"`
 	Category string           `json:"category"`
 	Labels   []Label          `json:"labels"`
-	Ways     []string         `json:"ways,omitempty"`
+	Ways     []string         `json:"ways,omitzero"`
 	Programs []CatalogProgram `json:"programs,omitempty"`
 	Hosts    []string         `json:"hosts,omitempty"`
 }

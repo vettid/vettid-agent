@@ -54,10 +54,18 @@ func parse(e *entry, body json.RawMessage) (*Result, error) {
 			if !envelope.ValidULID(it.ItemID) {
 				return nil, errParse
 			}
-			// A way that is not a short lower-case name is left out
-			// (chosen; not in the spec); a program's env is never null.
+			// A way that is not a short lower-case name, or a repeated
+			// one, is left out (chosen; not in the spec), as for
+			// way_not_allowed; a list left empty stays an empty list, not
+			// absent. A program's env is never null.
 			if it.Ways != nil {
-				it.Ways = slices.DeleteFunc(it.Ways, func(w string) bool { return !wayRE.MatchString(w) })
+				ways := []string{}
+				for _, w := range it.Ways {
+					if wayRE.MatchString(w) && !slices.Contains(ways, w) {
+						ways = append(ways, w)
+					}
+				}
+				it.Ways = ways
 			}
 			for j := range it.Programs {
 				if it.Programs[j].Env == nil {
