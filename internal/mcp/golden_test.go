@@ -73,7 +73,7 @@ func TestGolden(t *testing.T) {
 		{name: "request_secret_rate_limited", line: callLine(ToolRequestSecret, `{"item_id":"`+testItem+`"}`), options: func(o *Options) { o.Burst = 1 }},
 		{name: "execute_action_way_not_allowed", line: callLine(ToolExecuteAction, `{"item_id":"`+testItem+`","field_id":"password","data":"hello"}`), setup: func(f *fakeRequests) {
 			f.use = func(string, string, []byte) (*request.Outcome, error) {
-				return nil, &request.Error{Code: "way_not_allowed", Text: fmt.Sprintf(request.TextWayNotAllowed, "none"), Ways: []string{}}
+				return nil, &request.Error{Code: "way_not_allowed", Text: fmt.Sprintf(request.TextWayNotAllowed, "none"), Ways: nil}
 			}
 		}},
 		{name: "execute_action", line: callLine(ToolExecuteAction, `{"item_id":"`+testItem+`","field_id":"password","data":"hello"}`)},

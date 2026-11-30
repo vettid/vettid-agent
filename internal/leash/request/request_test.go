@@ -1077,6 +1077,11 @@ func TestCatalogWays(t *testing.T) {
 	} else if b, _ := json.Marshal(out.Result.Catalog[0]); bytes.Contains(b, []byte(`"ways"`)) {
 		t.Errorf("no ways sent, ways shown: %s", b)
 	}
+	// At most 8 ways.
+	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["a","b","c","d","e","f","g","h","i"]}]}`
+	if out, err := e.c.Catalog(context.Background()); err != nil || len(out.Result.Catalog[0].Ways) != 8 || out.Result.Catalog[0].Ways[7] != "h" {
+		t.Errorf("nine ways: %+v, %v", out, err)
+	}
 	// Ways sent, none valid: an empty list, shown as one.
 	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["Bad way"]}]}`
 	if out, err := e.c.Catalog(context.Background()); err != nil || out.Result.Catalog[0].Ways == nil || len(out.Result.Catalog[0].Ways) != 0 {
@@ -1103,6 +1108,10 @@ func TestWayNotAllowed(t *testing.T) {
 	}{
 		{`{"ways":["use","run"]}`, "use, run", []string{"use", "run"}},
 		{`{"ways":["use","use","<b>","Run"]}`, "use", []string{"use"}},
+		// The name's bounds: 32 characters pass, 33 and a leading _ do not.
+		{`{"ways":["a` + strings.Repeat("b", 31) + `","a` + strings.Repeat("b", 32) + `","_use"]}`, "a" + strings.Repeat("b", 31), []string{"a" + strings.Repeat("b", 31)}},
+		// At most 8, in order.
+		{`{"ways":["a","b","c","d","e","f","g","h","i","j"]}`, "a, b, c, d, e, f, g, h", []string{"a", "b", "c", "d", "e", "f", "g", "h"}},
 		{`{}`, "none", []string{}},
 		{`not json`, "none", []string{}},
 	} {
@@ -1115,5 +1124,16 @@ func TestWayNotAllowed(t *testing.T) {
 	}
 	if !strings.HasPrefix(TextWayNotAllowed, "Your vault does not allow this agent to use that item this way. It allows: ") {
 		t.Error("text")
+	}
+	// Another refusal's body is not read for ways.
+	f := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+		r := refused("forbidden")
+		r.Body = json.RawMessage(`{"ways":["use","run"]}`)
+		return r, nil
+	}, nil)
+	_, err := f.c.Get(context.Background(), itemID, nil)
+	var re *Error
+	if !errors.As(err, &re) || re.Code != "forbidden" || re.Ways != nil {
+		t.Errorf("forbidden with a ways body: %#v", err)
 	}
 }

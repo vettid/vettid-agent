@@ -401,6 +401,25 @@ var fieldIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 // wayRE is the form of a way's name (use, run, proxy, reveal, §10.11).
 var wayRE = regexp.MustCompile(`^[a-z][a-z_]{0,31}$`)
 
+// maxWays bounds the ways passed on for one item (chosen; not in the
+// spec): there are four today.
+const maxWays = 8
+
+// cleanWays keeps the ways that are short lower-case names, each once,
+// in order, at most maxWays; never nil.
+func cleanWays(in []string) []string {
+	ways := []string{}
+	for _, w := range in {
+		if len(ways) == maxWays {
+			break
+		}
+		if wayRE.MatchString(w) && !slices.Contains(ways, w) {
+			ways = append(ways, w)
+		}
+	}
+	return ways
+}
+
 func badInput(what string) *Error {
 	return &Error{Code: "bad_request", Text: "The request is not valid: " + what + "."}
 }
@@ -1028,19 +1047,14 @@ const TextWayNotAllowed = "Your vault does not allow this agent to use that item
 
 // wayNotAllowed is the error for a way_not_allowed answer, whose body
 // {ways} names the ways the item allows (§10.11). A way that is not a
-// short lower-case name is left out; a body that does not parse gives
-// no ways.
+// short lower-case name, or a repeated one, is left out, and at most
+// maxWays are kept; a body that does not parse gives no ways.
 func wayNotAllowed(body json.RawMessage) *Error {
 	var b struct {
 		Ways []string `json:"ways"`
 	}
 	_ = json.Unmarshal(body, &b)
-	ways := []string{}
-	for _, w := range b.Ways {
-		if wayRE.MatchString(w) && !slices.Contains(ways, w) {
-			ways = append(ways, w)
-		}
-	}
+	ways := cleanWays(b.Ways)
 	list := "none"
 	if len(ways) > 0 {
 		list = strings.Join(ways, ", ")
