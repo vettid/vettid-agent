@@ -25,7 +25,10 @@ The rebuild follows the agent connector plan,
 [AGENT-PLAN](https://github.com/vettid/vettid.org/blob/master/docs/AGENT-PLAN.md),
 in small phases. Today the binary has `pair`, `version`, `status` and
 `mcp` (the MCP server with the five LEASH tools); `forget` is listed as
-not yet available.
+not yet available. Running programs and opening proxies with a secret
+are not available yet: they will need the connector installed as a
+service in an account of its own (below, "The connector in its own
+account").
 
 **It needs a staging vault.** Only vaults whose release channel lists the
 optional `leash` feature answer agent pairing. Staging images list it;
@@ -64,7 +67,9 @@ is the stack's `vaultctl` (`internal/devstack`). They do not run in CI.
 | `VETTID_DEVSTACK_SRC` | a vettid-vault checkout: when no stack answers, the tests build `cmd/devstack` from it, start it (only with 8 GB of memory available) and stop it at the end |
 | `VETTID_AGENT_BIN` | a connector already built with `-tags devstack` (default: built by the tests) |
 
-One stack at a time and `go test -p 1`. The hold step of A3's exit test
+One stack at a time and `go test -p 1`. A2's exit test waits out the
+real 10-minute quiet period after it ends the session from the app
+("Access sessions and `status`"), so it takes over 10 minutes. The hold step of A3's exit test
 (`owner_check_required`) waits for a real one-hour owner-check deadline,
 because the dev stack has no clock to move for it; it runs only with
 `make devstack-hold-test` (over an hour).
@@ -105,7 +110,7 @@ and so its own pairing, which your phone lists and removes separately.
 
 The connector shows a six-digit code: approve on your phone only if the
 phone shows the same one. It then waits up to 10 minutes for your
-decision. `--name` sets the name your phone shows (default "Agent on
+decision. `--label` sets the name your phone shows (default "Agent on
 <host name>"). Everything is written to standard error; the pairing code
 is never written anywhere, and the six-digit code only to your terminal.
 
@@ -170,6 +175,35 @@ refuses the agent, it collects what is still waiting for up to a minute
 in case that notice is among it, then exits saying so and keeps its
 keys; `vettid-agent forget` (to come) deletes them.
 
+### The connector in its own account
+
+Programs run with a secret, and proxies, will work only when the
+connector runs as a service in an account of its own, so that the agent
+cannot read the connector's keys, a run's secret or a proxy's value. The
+service, its installer and its runs are being built; nothing installs it
+yet. Its parts in this version:
+
+- `vettid-agent mcp --name NAME` is what the MCP client starts in that
+  mode. It holds no keys, no state and no values: it passes the MCP
+  client's messages, unchanged, to the service of the pairing NAME and
+  its answers back, and exits when the client closes its standard
+  input. It takes only `--name` and `--verbose` (`--run-path` and
+  `--run-env` are the service's, set by an administrator). On Windows it
+  reaches the service through a named pipe only the member, the service
+  and an elevated administrator can open, and it checks that the pipe
+  belongs to the service before it sends anything. Without the service
+  it still answers the MCP client, with every tool saying that the
+  connector service is not running (`service_not_running`), or that the
+  service is another version (`versions_differ`).
+- `vettid-agent pair --name NAME`, `status --name NAME` and
+  `forget --name NAME` send their request to that service and show its
+  answer. `pair` and `forget` need an administrator; `status` does not.
+  An administrator who is not the member can use `pair`, `forget` and
+  `status`, never the tools.
+
+On Linux and macOS this mode is not built yet: `--name` finds no
+service.
+
 ## Configuring an MCP client
 
 Give each MCP client its own state directory, and pair it first
@@ -223,9 +257,17 @@ The codes are your vault's (`forbidden`, `denied`, `approval_timeout`,
 …) or the connector's own: `access_requested`,
 `access_denied`, `vault_unreachable`, `owner_check_required`,
 `suspended`, `expired`, `bad_request`, `rate_limited_local`,
-`vault_too_old` (your vault does not number its grant sets; update it)
-and `superseded` (not expected: another copy of the request took its
-place).
+`vault_too_old` (your vault does not number its grant sets; update it),
+`superseded` (not expected: another copy of the request took its
+place) and `withheld` (the answer with the values was lost twice; see
+below).
+
+When an answer is lost, the connector sends the request again under the
+same id, and your vault answers that from its record of answers: for
+`leash.request_secret` a copy without the values (it never stores them
+there). The connector then asks once more, as a new request, which your
+vault counts and may put to you on your phone again. An answer without
+values is never handed to the agent as an empty item.
 
 The connector answers up to 120 tool calls in a burst and then 2 a
 second; calls beyond that get `rate_limited_local` before anything
@@ -289,7 +331,8 @@ known, checks the same way before asking for access for the first time.
 
 `vettid-agent status --state-dir DIR` shows what is saved: whether the
 connector is paired (its name, device and vault ids), the access session
-and the grants as last saved, and how the keys are protected. It does not contact the
+and the grants as last saved, how the keys are protected, and that runs
+and proxies are off (the connector runs in the agent's account). It does not contact the
 vault or the relay and does not take the state directory's lock, so it
 can run next to `vettid-agent mcp` and then shows that process's last
 saved state. It shows no keys or tokens.
@@ -317,9 +360,14 @@ asks you on your phone first.
   same message, so that your vault answers the copy instead of running
   it again. A request your vault answered (refused, declined on your
   phone, timed out, or anything else) is never sent again on its own.
-- If your vault does not answer within 30 seconds, `leash.check_status`
-  says "Your vault did not answer. It may be locked; unlock it on your
-  phone." and the request stays open.
+- If your vault sends nothing at all within the tool's 20 seconds (it
+  may be locked), the tool says "Your vault did not answer. It may be
+  locked; unlock it on your phone." with the request's id, and so does
+  `leash.check_status`; the request stays open, and its answer is still
+  collected once your vault answers. `leash.connection_info` then shows
+  the access session as `unknown`, and the next request is checked with
+  your vault first. A vault that is only slow (it has sent something
+  meanwhile, or is waiting for your approval) is shown as pending.
 - While your vault waits for your approval, `leash.check_status` says
   so. Once the time for it has passed, it says that instead and the
   request stays pending until your vault's own answer comes (normally

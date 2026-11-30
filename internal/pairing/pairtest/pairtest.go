@@ -95,6 +95,9 @@ type Vault struct {
 	doneRekey suite.Kid // the ephemeral kid of the last finished rekey
 	received  []string  // inner types received from the device in session
 	failAcks  bool      // see SetFailAcks
+	// locked: see SetLocked; held keeps the deposits made meanwhile.
+	locked bool
+	held   [][]byte
 	// SessionSeconds, if positive, makes the approval grant a first
 	// access session of that length (device.paired session_expires_at).
 	SessionSeconds int
@@ -110,6 +113,18 @@ type Vault struct {
 	// mailbox after pairing with this error (for example 403
 	// token_revoked).
 	DepositError *RelayError
+	// sessionJSON is the device's current access session as vault.status
+	// names it to an agent (VAULT-MESSAGING 0.41.0 §10.2): the first
+	// session of the approval, or the last device.session.granted sent.
+	// Without either, a session is assumed, as leash.grant.list answers
+	// as if one exists, unless GrantListError is session_required or a
+	// device.session.ended was sent (sessionEnded): then null.
+	sessionJSON  string
+	sessionEnded bool
+	// StatusSession, if set, is the raw JSON vault.status names as the
+	// device's session, whatever else this Vault knows (tests of a clock
+	// that disagrees with the vault's).
+	StatusSession string
 	// OnRequest, if set, is called (without the lock held) for every
 	// message the device sends in session other than leash.grant.list
 	// and vault.status, with its inner id, type and body; it may answer
@@ -133,6 +148,25 @@ func New() (*Vault, error) {
 	v.srv = httptest.NewTLSServer(http.HandlerFunc(v.serve))
 	v.alt = httptest.NewTLSServer(http.HandlerFunc(v.serve))
 	return v, nil
+}
+
+// SetLocked locks the paired vault, or unlocks it (VAULT-MESSAGING
+// §12.1): while locked, the device's deposits succeed but wait in the
+// vault's mailbox, unread and unanswered (what a test itself sends, such
+// as SendResponse, still goes out). At the unlock it reads them in the
+// order they came; a deposit arriving meanwhile may be read before
+// them.
+func (v *Vault) SetLocked(locked bool) {
+	v.mu.Lock()
+	v.locked = locked
+	var held [][]byte
+	if !locked {
+		held, v.held = v.held, nil
+	}
+	v.mu.Unlock()
+	for _, p := range held {
+		v.toVault(p)
+	}
 }
 
 // SetFailAcks makes every ack fail (the message stays in the mailbox),
@@ -263,7 +297,10 @@ func (v *Vault) decide(d Decision) error {
 		typ = "device.paired"
 		m := map[string]string{"device_id": DeviceID, "role": "agent", "vault_id": VaultID, "token": tok}
 		if v.SessionSeconds > 0 {
-			m["session_expires_at"] = envelope.FormatTS(now.Add(time.Duration(v.SessionSeconds) * time.Second))
+			exp := now.Add(time.Duration(v.SessionSeconds) * time.Second)
+			m["session_expires_at"] = envelope.FormatTS(exp)
+			b, _ := json.Marshal(map[string]string{"session_id": "s-paired", "expires_at": exp.UTC().Format(time.RFC3339)})
+			v.sessionJSON = string(b)
 		}
 		body, _ = json.Marshal(m)
 	case Reject:
@@ -320,6 +357,19 @@ func ulidNow() (string, time.Time, error) {
 func (v *Vault) SendEvent(typ string, body []byte) (string, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	switch typ {
+	case "device.session.granted":
+		var s struct {
+			SessionID string `json:"session_id"`
+			ExpiresAt string `json:"expires_at"`
+		}
+		if json.Unmarshal(body, &s) == nil && s.SessionID != "" {
+			b, _ := json.Marshal(s)
+			v.sessionJSON, v.sessionEnded = string(b), false
+		}
+	case "device.session.ended":
+		v.sessionJSON, v.sessionEnded = "", true
+	}
 	return v.sealLocked(&envelope.Inner{Type: typ, Body: body})
 }
 
@@ -515,7 +565,15 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 				relayError(w, fail.Status, fail.Code)
 				return
 			}
-			v.toVault(in.Payload)
+			v.mu.Lock()
+			locked := v.locked && v.session != nil
+			if locked {
+				v.held = append(v.held, append([]byte(nil), in.Payload...))
+			}
+			v.mu.Unlock()
+			if !locked {
+				v.toVault(in.Payload)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"msg_id": "d" + strconv.FormatInt(time.Now().UnixNano(), 10)})
 	case r.Method == http.MethodGet && p == "/v1/mailbox":
@@ -642,8 +700,24 @@ func (v *Vault) toVault(payload []byte) {
 					_, _ = v.sealLocked(resp)
 				}
 				if in.Type == "vault.status" && in.Re == "" {
+					// A vault set to answer leash.grant.list owner_check_required
+					// is held, and says so here too.
+					oc := "ok"
+					if v.GrantListError == "owner_check_required" {
+						oc = "held"
+					}
+					sess := v.sessionJSON
+					switch {
+					case v.StatusSession != "":
+						sess = v.StatusSession
+					case sess != "":
+					case v.sessionEnded || v.GrantListError == "session_required":
+						sess = "null"
+					default:
+						sess = `{"session_id":"s-test","expires_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+					}
 					_, _ = v.sealLocked(&envelope.Inner{Type: in.Type, Re: in.ID, Status: envelope.StatusOK,
-						Body: []byte(`{"vault_id":"` + VaultID + `","state_seq":1,"header_seq":1,"provisional":false,"devices":[],"connections":[],"owner_check":{"state":"ok"}}`)})
+						Body: []byte(`{"vault_id":"` + VaultID + `","state_seq":1,"header_seq":1,"provisional":false,"devices":[],"connections":[],"owner_check":{"state":"` + oc + `"},"session":` + sess + `}`)})
 				}
 				break
 			}

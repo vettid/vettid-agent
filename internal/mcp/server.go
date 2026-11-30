@@ -79,6 +79,11 @@ type Options struct {
 	BeforeCall func()
 	// Version is the connector's version for serverInfo.
 	Version string
+	// Unavailable, if set, answers every tool call with this error, and
+	// nothing else is used (the stub without its service, AGENT-PLAN §6
+	// A3.10a: service_not_running, versions_differ). Requests, Info and
+	// Held may then be nil.
+	Unavailable *request.Error
 	// Log is for diagnostics; nil discards.
 	Log *slog.Logger
 	// Now, Rate, Burst and MaxLine default to time.Now, DefaultRate,
@@ -366,7 +371,8 @@ func (s *Server) notification(method string, params json.RawMessage) {
 const Instructions = "These tools reach the member's VettID vault, within the grants and approvals the member gives on their phone. " +
 	"Values come from the member's vault and are the member's secrets. Prefer leash.execute_action to leash.request_secret: " +
 	"with it the value never leaves the vault. A tool that answers {\"status\":\"pending\"} waits for the member: " +
-	"check again later with leash.check_status. Errors carry a stable code."
+	"check again later with leash.check_status. Errors carry a stable code; an error vault_unreachable that carries a " +
+	"request_id is still in flight, and leash.check_status gives its outcome later."
 
 func (s *Server) initialize(id, params json.RawMessage) {
 	var p struct {
@@ -426,6 +432,14 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 	s.mu.Unlock()
 	if dup {
 		s.writeError(id, codeInvalidRequest, "a request with this id is in progress")
+		return
+	}
+	// Without the service, every tool gets the same answer, from the read
+	// loop (nothing runs).
+	if s.o.Unavailable != nil {
+		out := errorOut(s.o.Unavailable, time.Time{})
+		s.log.Info("tool call", "tool", t.def.Name, "outcome", out.logCode)
+		s.writeToolResult(id, out)
 		return
 	}
 	// The rate limit and the bound on calls in flight are applied here,

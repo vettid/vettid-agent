@@ -101,7 +101,9 @@ func (s *Server) toolSet() []*tool {
 					"on their phone which items are listed and how each may be used. Use the best way an item allows for the task: " +
 					"leash.execute_action first (the value never leaves the vault); leash.request_secret only as the last resort, for an " +
 					"item whose ways include reveal. Result: {\"status\":\"ok\",\"items\":[...]}, or {\"status\":\"pending\",\"request_id\"} " +
-					"if the vault has not answered within about 20 seconds (then use leash.check_status).",
+					"if the vault has not answered within about 20 seconds, or the error vault_unreachable with a request_id if " +
+					"the vault sent nothing at all by then (it may be locked); either way the request goes on, and " +
+					"leash.check_status gives the outcome later.",
 				InputSchema: json.RawMessage(emptySchema),
 				Annotations: annotations{Title: "List the items this agent may use", ReadOnlyHint: true},
 			},
@@ -115,7 +117,7 @@ func (s *Server) toolSet() []*tool {
 					"the HMAC in base64. The value never leaves the vault and never enters this conversation: prefer this to " +
 					"leash.request_secret wherever it suffices. data is text (its UTF-8 bytes), or base64 with data_encoding " +
 					"\"base64\"; 1 to 16384 bytes. Result: {\"status\":\"ok\",\"item_id\",\"field_id\",\"action\":\"hmac-sha256\",\"result\"}, " +
-					"or {\"status\":\"pending\",\"request_id\"} as for leash.request_secret.",
+					"or {\"status\":\"pending\",\"request_id\"} or the error vault_unreachable with a request_id, as for leash.request_secret.",
 				InputSchema: json.RawMessage(`{"type":"object","properties":{` +
 					`"item_id":` + ulidSchema + `,` +
 					`"field_id":` + fieldIDSchema + `,` +
@@ -136,7 +138,9 @@ func (s *Server) toolSet() []*tool {
 					"leash.execute_action instead whenever it does the job. The values are the member's secrets: use them only for the " +
 					"task at hand and do not repeat them in your answers. While the member is asked, the result is " +
 					"{\"status\":\"pending\",\"request_id\"} and leash.check_status gives the outcome later (the member has up to 5 " +
-					"minutes to answer). Result: {\"status\":\"ok\",\"item\":{\"item_id\",\"name\",\"category\",\"fields\":[{\"field_id\",\"label\",\"kind\",\"value\"}],\"notes\"}}. " +
+					"minutes to answer). If the vault sends nothing at all within about 20 seconds (it may be locked), the error is " +
+					"vault_unreachable with a request_id: the request goes on, and leash.check_status gives its outcome too. " +
+					"Result: {\"status\":\"ok\",\"item\":{\"item_id\",\"name\",\"category\",\"fields\":[{\"field_id\",\"label\",\"kind\",\"value\"}],\"notes\"}}. " +
 					"An item that does not allow reveal is refused with the code way_not_allowed and the ways it allows.",
 				InputSchema: json.RawMessage(`{"type":"object","properties":{` +
 					`"item_id":` + ulidSchema + `,` +
@@ -152,7 +156,8 @@ func (s *Server) toolSet() []*tool {
 			def: toolDef{
 				Name:  ToolCheckStatus,
 				Title: "Check a pending request",
-				Description: "Returns the outcome of a request that answered {\"status\":\"pending\",\"request_id\"}: still pending " +
+				Description: "Returns the outcome of a request that answered {\"status\":\"pending\",\"request_id\"}, or the error " +
+					"vault_unreachable with a request_id: vault_unreachable again while the vault still sends nothing, still pending " +
 					"(waiting_for_approval says the member is being asked), its result (returned once, in the shape of the tool " +
 					"that made it), or an error with a code such as denied (declined on the phone), approval_timeout, or expired " +
 					"(no result is kept: results are kept 10 minutes, returned once, and lost when the connector restarts).",
@@ -400,6 +405,9 @@ func itemJSON(it *request.Item) []byte {
 		str(f.Label)
 		b = append(b, `,"kind":`...)
 		str(f.Kind)
+		// A result's fields always hold a value (internal/leash/request
+		// asks again for an answer with a field without one); the check
+		// keeps this JSON valid regardless.
 		if f.Value != nil {
 			b = append(b, `,"value":`...)
 			b = appendCompact(b, f.Value)

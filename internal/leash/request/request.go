@@ -17,6 +17,16 @@
 // request answered `forbidden`, `denied` or `approval_timeout` (or any
 // other code) is never sent again (AGENT-PLAN §4.1, §4.7).
 //
+// The vault answers a retransmission from its dedupe with a copy of the
+// answer that leaves out the secret value (VAULT-MESSAGING 0.92.0 §8.2,
+// §10.11; AGENT-PLAN 0.1.14 §4.3): it carries "withheld": true, and its
+// fields have no `value`. Such a copy is never taken for an empty item:
+// the request is asked again once, as a new request under a new inner id
+// (counted, decided and referred by the vault like any other), and keeps
+// the id the tool call returned for leash.check_status. Nothing is asked
+// again for a request whose tool call ended without its id, or while the
+// vault is known to be held.
+//
 // Results are kept in memory only, for Options.Keep (AG9: 10 minutes)
 // after the answer, and returned once: a result handed to a caller is
 // no longer kept here. Nothing of a request is written to the state
@@ -66,6 +76,10 @@ const (
 	// Retransmissions: an application retry reuses the inner id, at
 	// most twice (VAULT-MESSAGING §8.6).
 	Retransmissions = 2
+	// AskAgain is how many new requests a request makes after answers
+	// that withheld the value (§8.2; chosen; not in the spec): each one
+	// may ask the member again, so one, and then ErrWithheld.
+	AskAgain = 1
 	// ApprovalTTL is how long the vault holds a request (§6.8); an
 	// approval.waiting `exp` further ahead than this (plus a minute of
 	// clock skew) is read as this.
@@ -77,7 +91,6 @@ const (
 	DefaultWait       = 20 * time.Second // AG9
 	DefaultAttempt    = access.RequestTimeout
 	DefaultGrace      = 30 * time.Second // AGENT-PLAN §4.4
-	DefaultUnanswered = 30 * time.Second // AGENT-PLAN §4.4: a locked vault
 	DefaultKeep       = 10 * time.Minute // AG9
 	DefaultRetryPause = 2 * time.Second
 	DefaultMaxPending = 32
@@ -100,6 +113,7 @@ const (
 	TextStopped        = "The connection to your vault has stopped."
 	TextSuperseded     = "Another copy of this request took its place, so its answer cannot be returned here. Make the request again if you still need it."
 	TextApprovalPassed = "The time to approve this request on your phone has passed; waiting for your vault's final answer. Check again with leash.check_status."
+	TextWithheld       = "Your vault handled this request, but its answer with the value was lost on the way, and asking again went the same way. Make the request again."
 )
 
 // Error is a request's outcome other than a result, with a stable code
@@ -142,12 +156,16 @@ var (
 	ErrStopped     = &Error{Code: "vault_unreachable", Text: TextStopped}
 	ErrRefused     = &Error{Code: "refused", Text: vaultconn.TextRefused}
 	ErrSuperseded  = &Error{Code: "superseded", Text: TextSuperseded}
+	ErrWithheld    = &Error{Code: "withheld", Text: TextWithheld}
 )
 
 // Conn is what this package uses of *vaultconn.Conn.
 type Conn interface {
 	NewID() (string, error)
 	RequestWithID(ctx context.Context, id, typ string, body json.RawMessage) (*vaultconn.Response, error)
+	// LastContact is when a message from the vault was last received
+	// (zero: none yet).
+	LastContact() time.Time
 }
 
 // Access is what this package uses of *access.Manager.
@@ -155,6 +173,13 @@ type Access interface {
 	Ensure(ctx context.Context) error
 	Snapshot() pairing.Access
 	OnAnswer(code string, sentWith pairing.Access)
+	// Held reports whether the vault was last seen held (AGENT-PLAN
+	// §4.4): then nothing is asked again.
+	Held() bool
+	// Verify, after a resume or a clock jump, checks the access session
+	// with the vault (vault.status) before a request is asked again; it
+	// never asks for a session, so nothing reaches the member's phone.
+	Verify(ctx context.Context) error
 }
 
 // Options configure New. Zero durations take the defaults.
@@ -170,11 +195,16 @@ type Options struct {
 	// the numbered list tells it of a suspension or revocation. The
 	// answer names no grant, so nothing is marked (AGENT-PLAN §4.5).
 	OnForbidden func()
+	// OnUnanswered, if set, is called (without locks held) when the
+	// vault has been silent since sent (internal/access Unanswered: it
+	// may be locked): a tool call that began at sent answers
+	// vault_unreachable (silentLocked), or a request's last copy, sent
+	// at sent, ran out with nothing from the vault since.
+	OnUnanswered func(sent time.Time)
 
-	Wait       time.Duration // a tool call's wait before it returns pending
+	Wait       time.Duration // a tool call's wait, and the answer deadline (§4.4), before it returns pending or vault_unreachable
 	Attempt    time.Duration // the wait for an answer before a retransmission
 	Grace      time.Duration // the wait past a held request's exp
-	Unanswered time.Duration // after this without any answer, Status says vault_unreachable
 	Keep       time.Duration // how long an uncollected result or error is kept
 	RetryPause time.Duration // the pause after a send that failed
 	MaxPending int           // requests in flight and results kept, at once
@@ -213,8 +243,9 @@ type CatalogProgram struct {
 }
 
 // Field is an item field with its value. Value is the value's JSON text
-// as the vault sent it (a string, or an address object), absent for a
-// field without a stored value.
+// as the vault sent it (a string, or an address object); every field of
+// a result has one (VAULT-MESSAGING §10.11: a field without `value`
+// marks the vault's cached copy, which is never a result).
 type Field struct {
 	FieldID string          `json:"field_id"`
 	Label   string          `json:"label"`
@@ -303,9 +334,16 @@ type entry struct {
 	fields   []string
 	body     json.RawMessage
 	sentWith pairing.Access
-	created  time.Time
 	poke     chan struct{} // buffered 1: the deadline may have changed
 	finished chan struct{} // closed when done
+
+	// Client.mu (set by do before the request runs; then written only by
+	// its goroutine, in askAgain):
+	wire    string    // the inner id in flight: id, or a new one after askAgain
+	created time.Time // when the request in flight was made
+	// since: when the tool call began, access check included (set once,
+	// before the request runs); silence is judged from it.
+	since time.Time
 
 	// Client.mu:
 	waiting    bool
@@ -330,7 +368,6 @@ func New(conn Conn, acc Access, o Options) *Client {
 	def(&o.Wait, DefaultWait)
 	def(&o.Attempt, DefaultAttempt)
 	def(&o.Grace, DefaultGrace)
-	def(&o.Unanswered, DefaultUnanswered)
 	def(&o.Keep, DefaultKeep)
 	def(&o.RetryPause, DefaultRetryPause)
 	if o.MaxPending <= 0 {
@@ -439,7 +476,8 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	if c.o.Suspended != nil && c.o.Suspended() {
 		return nil, ErrSuspended
 	}
-	budgetEnd := time.Now().Add(c.o.Wait)
+	since := time.Now()
+	budgetEnd := since.Add(c.o.Wait)
 	bctx, cancel := context.WithDeadline(ctx, budgetEnd)
 	err := c.acc.Ensure(bctx)
 	cancel()
@@ -453,7 +491,7 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	if err != nil {
 		return nil, ErrStopped
 	}
-	e.id, e.created = id, time.Now()
+	e.id, e.wire, e.created, e.since = id, id, time.Now(), since
 	e.sentWith = c.acc.Snapshot()
 	e.poke, e.finished = make(chan struct{}, 1), make(chan struct{})
 	c.mu.Lock()
@@ -496,19 +534,53 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		return nil, ctx.Err()
 	}
 	e.handed = true
+	if c.silentLocked(e) {
+		// The vault has sent nothing at all since the tool call began: it
+		// may be locked (AGENT-PLAN §4.4). The request stays in flight,
+		// and Status still collects a late answer. The access session is
+		// suspect from now on.
+		c.mu.Unlock()
+		if c.o.OnUnanswered != nil {
+			c.o.OnUnanswered(since)
+		}
+		return nil, unreachableIn(e)
+	}
 	out := pendingLocked(e)
 	c.mu.Unlock()
 	return out, nil
 }
 
+// silentLocked reports whether e has had no sign from the vault: no
+// answer, no approval.waiting, and nothing else received from the vault
+// either since its tool call began (c.mu held): the access check's
+// answers, and an answer that made it ask again, count. Then e is only
+// slow, and stays pending. (What is received is judged when it arrives,
+// so messages the vault sent before it locked and that arrive late count
+// too.)
+func (c *Client) silentLocked(e *entry) bool {
+	return !e.done && !e.waiting && c.silentSince(e.since)
+}
+
+// silentSince reports whether nothing at all has been received from the
+// vault since t. Contact at t itself counts as contact, so a tie on a
+// coarse clock is never taken for silence.
+func (c *Client) silentSince(t time.Time) bool {
+	return c.conn.LastContact().Before(t)
+}
+
+// unreachableIn is vault_unreachable for e, still in flight.
+func unreachableIn(e *entry) *Error {
+	return &Error{Code: ErrUnreachable.Code, Text: ErrUnreachable.Text, RequestID: e.id}
+}
+
 // Status returns a pending request's outcome (leash.check_status): still
 // pending (Waiting when the vault holds it for approval), its result
-// (once), or its error. After Options.Unanswered without any sign from
-// the vault it answers ErrUnreachable with RequestID set (the request
-// stays in flight, AGENT-PLAN §4.4). Once a held request's approval
-// window (its exp) has passed it is still pending, but no longer
-// Waiting, with TextApprovalPassed: the vault may still run it and
-// answer under the same id. An id that is not known, whose
+// (once), or its error. While the vault has given no sign since the
+// tool call began (silentLocked) it answers ErrUnreachable with RequestID set
+// (the request stays in flight, AGENT-PLAN §4.4). Once a held request's
+// approval window (its exp) has passed it is still pending, but no
+// longer Waiting, with TextApprovalPassed: the vault may still run it
+// and answer under the same id. An id that is not known, whose
 // result was already returned or dropped, gives ErrExpired.
 func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error) {
 	c.mu.Lock()
@@ -518,9 +590,11 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 		return nil, ErrExpired
 	}
 	if !e.done {
-		if !e.waiting && time.Since(e.created) >= c.o.Unanswered {
+		// Only a request whose call answered at the deadline is here, so
+		// silence alone decides.
+		if c.silentLocked(e) {
 			c.mu.Unlock()
-			return nil, &Error{Code: ErrUnreachable.Code, Text: ErrUnreachable.Text, RequestID: requestID}
+			return nil, unreachableIn(e)
 		}
 		out := pendingLocked(e)
 		c.mu.Unlock()
@@ -643,7 +717,7 @@ func (c *Client) OnEvent(ev vaultconn.Event) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e := c.entries[b.RequestID]
+	e := c.byWireLocked(b.RequestID)
 	if e == nil || e.done {
 		return
 	}
@@ -657,31 +731,116 @@ func (c *Client) OnEvent(ev vaultconn.Event) {
 	}
 }
 
+// byWireLocked finds the request whose inner id in flight is id; an
+// event about an inner id that a request replaced with a new one is
+// stale.
+func (c *Client) byWireLocked(id string) *entry {
+	if e := c.entries[id]; e != nil && e.wire == id {
+		return e
+	}
+	for _, e := range c.entries {
+		if e.wire == id {
+			return e
+		}
+	}
+	return nil
+}
+
 var errAttemptTimeout = errors.New("no answer in time")
 
-// run sends e's request, and again under the same inner id while no
-// answer comes (at most Retransmissions times), and records the answer.
+// run sends e's request and records the answer; an answer that withheld
+// the value makes it ask again (AskAgain).
 func (c *Client) run(e *entry) {
 	defer c.wg.Done()
+	for asked := 0; ; asked++ {
+		resp := c.send(e)
+		if resp == nil || !c.answer(e, resp, asked < AskAgain) || !c.askAgain(e) {
+			return
+		}
+	}
+}
+
+// askAgain makes e a new request under a new inner id, after an answer
+// that withheld the value (VAULT-MESSAGING §8.2). It keeps e.id for
+// Status, and forgets the old request's approval: the vault decides the
+// new one again, and a held one gets its own approval.waiting. Like the
+// first request, it renews no access session (AGENT-PLAN §4.4): without
+// one the vault answers session_required.
+// Nothing is sent for a request whose tool call ended without its id
+// (nobody could collect the value, and the new request would count a use
+// and may ask the member), for a suspended agent, or while the vault is
+// known to be held (§4.4: it would answer owner_check_required). It
+// returns false when it ended e instead.
+func (c *Client) askAgain(e *entry) bool {
+	c.mu.Lock()
+	abandoned := e.abandoned
+	c.mu.Unlock()
+	switch {
+	case abandoned:
+		c.log.Info("agent.request not asked again: nobody waits for it", "op", e.op, "id", e.id)
+		c.finish(e, nil, ErrWithheld)
+		return false
+	case c.o.Suspended != nil && c.o.Suspended():
+		c.finish(e, nil, ErrSuspended)
+		return false
+	case c.acc.Held():
+		c.finish(e, nil, ErrOwnerCheck)
+		return false
+	}
+	// After a resume or a clock jump the session is checked with the vault
+	// first; a request asked again without one is answered
+	// session_required.
+	if err := c.acc.Verify(c.life); err != nil {
+		if c.life.Err() != nil {
+			c.finish(e, nil, ErrStopped)
+		} else {
+			c.finish(e, nil, fromAccess(err))
+		}
+		return false
+	}
+	id, err := c.conn.NewID()
+	if err != nil {
+		c.finish(e, nil, ErrStopped)
+		return false
+	}
+	c.mu.Lock()
+	if c.closed || c.life.Err() != nil || e.abandoned {
+		c.mu.Unlock()
+		c.finish(e, nil, ErrStopped)
+		return false
+	}
+	e.wire, e.created = id, time.Now()
+	e.waiting, e.exp, e.approvalID = false, time.Time{}, ""
+	c.mu.Unlock()
+	e.sentWith = c.acc.Snapshot()
+	c.log.Info("agent.request asked again", "op", e.op, "id", e.id, "inner_id", id)
+	return true
+}
+
+// send sends e's request under its inner id, and again under the same
+// inner id while no answer comes (at most Retransmissions times). It
+// returns the answer, or nil once it has ended e without one.
+func (c *Client) send(e *entry) *vaultconn.Response {
+	var last time.Time // when the last copy was sent
 	for n := 0; n <= Retransmissions; n++ {
 		if n > 0 {
-			c.log.Info("agent.request sent again", "op", e.op, "id", e.id, "attempt", n+1)
+			c.log.Info("agent.request sent again", "op", e.op, "id", e.id, "inner_id", e.wire, "attempt", n+1)
 		}
+		last = time.Now()
 		resp, err := c.attempt(e)
 		if err == nil && resp != nil {
-			c.answer(e, resp)
-			return
+			return resp
 		}
 		switch {
 		case c.life.Err() != nil:
 			c.finish(e, nil, ErrStopped)
-			return
+			return nil
 		case errors.Is(err, vaultconn.ErrRefused):
 			c.finish(e, nil, ErrRefused)
-			return
+			return nil
 		case errors.Is(err, vaultconn.ErrStopped):
 			c.finish(e, nil, ErrStopped)
-			return
+			return nil
 		case errors.Is(err, vaultconn.ErrSuperseded):
 			// Another send under this inner id now waits for the answer,
 			// so this copy will never get it; and it was sent, so sending
@@ -690,7 +849,7 @@ func (c *Client) run(e *entry) {
 			// this is not expected; the request ends.
 			c.log.Warn("agent.request superseded", "op", e.op, "id", e.id)
 			c.finish(e, nil, ErrSuperseded)
-			return
+			return nil
 		case errors.Is(err, errAttemptTimeout):
 		default:
 			// The deposit failed (the relay was unreachable): the vault
@@ -702,12 +861,19 @@ func (c *Client) run(e *entry) {
 			case <-c.life.Done():
 				t.Stop()
 				c.finish(e, nil, ErrStopped)
-				return
+				return nil
 			}
 		}
 	}
 	c.log.Warn("agent.request unanswered", "op", e.op, "id", e.id)
+	// Nothing at all from the vault since the last copy, over its whole
+	// wait: the session is suspect, even if the vault was heard from
+	// earlier in the request.
+	if c.o.OnUnanswered != nil && c.silentSince(last) {
+		c.o.OnUnanswered(last)
+	}
 	c.finish(e, nil, ErrUnreachable)
+	return nil
 }
 
 // deadline is when the current attempt, started at start, stops
@@ -755,7 +921,7 @@ func (c *Client) attempt(e *entry) (*vaultconn.Response, error) {
 	// encrypting it, so it is zeroed only once the connection has
 	// answered for it, and e.body (which finish zeroes) is never shared.
 	body := append(json.RawMessage(nil), e.body...)
-	resp, err := c.conn.RequestWithID(ctx, e.id, "agent.request", body)
+	resp, err := c.conn.RequestWithID(ctx, e.wire, "agent.request", body)
 	if handedBack(err) {
 		clear(body)
 	}
@@ -780,21 +946,43 @@ func handedBack(err error) bool {
 }
 
 // answer records the vault's answer; the response body is zeroed once
-// it is parsed.
-func (c *Client) answer(e *entry, resp *vaultconn.Response) {
-	defer clear(resp.Body)
+// it is parsed. An answer that withheld the value ends e only when it
+// may not ask again (ErrWithheld); otherwise answer returns true, and e
+// is to be asked again.
+func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bool {
+	// Zeroed as soon as it is parsed, before finish hands the outcome on:
+	// once a caller has its answer, the body holds nothing. parse copies
+	// what it keeps (a json.RawMessage field is a copy), so nothing of the
+	// result shares the body's memory.
+	defer clear(resp.Body) // a backstop, for a panic on the way
 	if resp.OK {
 		res, err := parse(e, resp.Body)
-		if err != nil {
+		clear(resp.Body)
+		switch {
+		case errors.Is(err, errWithheld) && mayAskAgain:
+			c.log.Info("agent.request answered without the value", "op", e.op, "id", e.id, "inner_id", e.wire)
+			return true
+		case errors.Is(err, errWithheld):
+			c.log.Warn("agent.request answered without the value again", "op", e.op, "id", e.id, "inner_id", e.wire)
+			c.finish(e, nil, ErrWithheld)
+			return false
+		case err != nil:
 			c.log.Warn("agent.request answer not readable", "op", e.op, "id", e.id)
 			c.finish(e, nil, ErrProtocol)
-			return
+			return false
 		}
 		c.log.Info("agent.request answered", "op", e.op, "id", e.id)
 		c.finish(e, res, nil)
-		return
+		return false
 	}
 	code := resp.ErrorCode
+	// way_not_allowed's body names the ways the item allows: parsed
+	// before the body is zeroed (its strings are copies).
+	var notAllowed *Error
+	if code == "way_not_allowed" {
+		notAllowed = wayNotAllowed(resp.Body)
+	}
+	clear(resp.Body)
 	c.log.Info("agent.request refused", "op", e.op, "id", e.id, "code", code)
 	switch code {
 	case "session_required", "owner_check_required":
@@ -823,7 +1011,7 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response) {
 	case "limit":
 		err = ErrLimit
 	case "way_not_allowed":
-		err = wayNotAllowed(resp.Body)
+		err = notAllowed
 	case "bad_request":
 		err = badInput("your vault refused it")
 	default:
@@ -831,6 +1019,7 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response) {
 		err = &Error{Code: sc, Text: "Your vault refused the request (" + sc + ")."}
 	}
 	c.finish(e, nil, err)
+	return false
 }
 
 // TextWayNotAllowed answers way_not_allowed (AGENT-PLAN §11); %s is the
@@ -865,6 +1054,9 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 	defer c.mu.Unlock()
 	clear(e.body)
 	e.done, e.res, e.err = true, res, err
+	if finishHook != nil {
+		finishHook()
+	}
 	close(e.finished)
 	switch {
 	case e.abandoned || c.closed:
@@ -900,3 +1092,8 @@ func sanitize(s string) string {
 	}
 	return string(b)
 }
+
+// finishHook, set only by tests, runs in finish just before a request's
+// waiter is woken (internal/leash/request's tests check that the vault's
+// response body is already zero then).
+var finishHook func()
