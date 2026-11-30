@@ -361,15 +361,18 @@ func TestContactAtStartIsContact(t *testing.T) {
 // the run-out tells nothing more. (The first answer, at the wait, was in
 // silence and told once.)
 func TestContactInLastCopysWait(t *testing.T) {
-	e, u := silentEnv(t, func(o *Options) { o.Attempt = 150 * time.Millisecond })
+	e, u := silentEnv(t, func(o *Options) { o.Attempt = 500 * time.Millisecond })
+	lastOut := make(chan bool, 1)
 	go func() {
-		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
 			if len(e.conn.copies()) == 1+Retransmissions {
-				break
+				time.Sleep(20 * time.Millisecond) // well within the last copy's 500 ms
+				e.conn.setContact(time.Now())
+				lastOut <- true
+				return
 			}
 		}
-		time.Sleep(20 * time.Millisecond) // within the last copy's 150 ms
-		e.conn.setContact(time.Now())
+		lastOut <- false
 	}()
 	_, err := e.c.Get(context.Background(), itemID, nil)
 	id := inFlight(t, "Get", err)
@@ -381,6 +384,9 @@ func TestContactInLastCopysWait(t *testing.T) {
 	if !errors.Is(err, ErrUnreachable) {
 		t.Fatalf("final: %v", err)
 	}
+	if !<-lastOut {
+		t.Fatal("the last copy was never sent")
+	}
 	if n := len(e.conn.copies()); n != 1+Retransmissions {
 		t.Fatalf("%d copies", n)
 	}
@@ -389,8 +395,8 @@ func TestContactInLastCopysWait(t *testing.T) {
 	}
 }
 
-// The run-out check, like silentLocked, counts contact at the moment the
-// last copy was sent as contact; a moment before it is silence.
+// silentSince, which both silentLocked and the run-out check use, counts
+// contact at t as contact; a moment before it is silence.
 func TestSilentSinceTie(t *testing.T) {
 	at := time.Now()
 	conn := &fakeConn{contact: at}
