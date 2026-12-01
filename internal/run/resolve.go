@@ -40,7 +40,13 @@ func Resolve(argv0 string, runPath []string) (string, error) {
 // the phone. A pinned program moved elsewhere gets the check again. An
 // empty pinned matches nothing. The other refusals still apply to the
 // pinned path: a junction or other reparse point in it, and on Windows a
-// drive that is not a fixed local disk (plainPath).
+// drive that is not a fixed local disk (plainPath). In the separate-account
+// mode (serviceRules) a pin no longer stands in for the check: every
+// program, pinned or not, must sit where only an administrator can change
+// it (AGENT-PLAN §4.9, the owner's a on GC #15787), so that the agent
+// can't add a DLL or a node.exe beside a pinned program, and every file and
+// link directly in the program's folder is checked too (folderEntries);
+// plain subfolders are not.
 func ResolvePinned(argv0 string, runPath []string, pinned string) (string, error) {
 	if argv0 == "" || strings.IndexByte(argv0, 0) >= 0 {
 		return "", notFound("the program name is empty or invalid")
@@ -80,9 +86,14 @@ func ResolvePinned(argv0 string, runPath []string, pinned string) (string, error
 }
 
 // checked applies checkProgram to a resolved program, or for the pinned
-// path the path rules alone (checkPlain).
+// path the path rules alone (checkPlain). A service that runs without the
+// separate-account rules is refused first, pinned or not
+// (serviceTokenGuard).
 func checked(p, pinned string) (string, error) {
-	if pinned != "" && samePath(p, pinned) {
+	if err := serviceTokenGuard(); err != nil {
+		return "", notFound("the program isn't run: %s %v", p, err)
+	}
+	if pinned != "" && samePath(p, pinned) && !serviceRules.Load() {
 		if err := checkPlain(p); err != nil {
 			return "", notFound("the program isn't run: %v", err)
 		}

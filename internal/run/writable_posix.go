@@ -39,8 +39,24 @@ var ownerOf = func(fi os.FileInfo) (uint32, bool) {
 	return st.Uid, true
 }
 
+// serviceTokenGuard: there are no service SIDs on POSIX.
+func serviceTokenGuard() error { return nil }
+
 // plainPath: no reparse points on POSIX; links were resolved by Resolve.
 func plainPath(string) error { return nil }
 
 // samePath compares two resolved paths exactly.
 func samePath(a, b string) bool { return a == b }
+
+// adminOnlyLevel is the separate-account rule for one level. It is built
+// for Windows only: nothing sets serviceRules here, and a walk that
+// reached this would refuse rather than pass.
+func adminOnlyLevel(dir string, _ bool) error {
+	return fmt.Errorf("can't be checked: the separate-account rule is built for Windows only")
+}
+
+// folderEntries is the separate-account check of a program's folder,
+// built for Windows only: it refuses rather than passes.
+func folderEntries(dir string) error {
+	return fmt.Errorf("the program's folder %s can't be checked: the separate-account rule is built for Windows only", dir)
+}

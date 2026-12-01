@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
@@ -156,6 +157,40 @@ type selfCheckResult struct {
 	Token Token  `json:"token"`
 	Code  uint32 `json:"code"`
 	Error string `json:"error"`
+	// Keys is what the service read of the service keys' names.
+	Keys serviceKeysRead `json:"keys"`
+}
+
+// serviceKeysRead is a read of the subkey names of
+// HKLM\SYSTEM\CurrentControlSet\Services, opened only to enumerate them
+// (as the run path's beside-program rule reads them), as the service's
+// account: how many there were, whether Tcpip and the service's own key
+// were among them, or the error.
+type serviceKeysRead struct {
+	Count int    `json:"count"`
+	Tcpip bool   `json:"tcpip"`
+	Own   bool   `json:"own"`
+	Error string `json:"error"`
+}
+
+// readServiceKeys reads the service keys' names and looks for Tcpip and
+// own among them, ignoring case.
+func readServiceKeys(own string) serviceKeysRead {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services`, registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return serviceKeysRead{Error: "open: " + err.Error()}
+	}
+	defer k.Close()
+	names, err := k.ReadSubKeyNames(0)
+	if err != nil {
+		return serviceKeysRead{Error: "read: " + err.Error()}
+	}
+	r := serviceKeysRead{Count: len(names)}
+	for _, n := range names {
+		r.Tcpip = r.Tcpip || strings.EqualFold(n, "Tcpip")
+		r.Own = r.Own || strings.EqualFold(n, own)
+	}
+	return r
 }
 
 // TestSelfCheckServiceHelper is the service's side, run by the SCM.
@@ -182,7 +217,7 @@ type selfCheckService struct{ c selfCheckConfig }
 func (p *selfCheckService) Execute(_ []string, _ <-chan svc.ChangeRequest, s chan<- svc.Status) (bool, uint32) {
 	s <- svc.Status{State: svc.Running}
 	tok, err := SelfCheck(p.c.Name)
-	res := selfCheckResult{Token: tok}
+	res := selfCheckResult{Token: tok, Keys: readServiceKeys(channel.ServiceName(p.c.Name))}
 	var ce *CheckError
 	if errors.As(err, &ce) {
 		res.Code, res.Error = ce.Code, ce.Error()
@@ -389,6 +424,11 @@ func selfCheckOnce(t *testing.T, m *mgr.Mgr, v selfCheckVariant) {
 	}
 	if !strings.EqualFold(res.Token.User, svcSID.String()) {
 		t.Fatalf("the service ran as %s, not %s", res.Token.User, svcSID)
+	}
+	// The service's account can list the service keys, Tcpip and its own
+	// among them.
+	if k := res.Keys; k.Error != "" || !k.Tcpip || !k.Own {
+		t.Fatalf("the service keys as %s: %+v, want no error, Tcpip and %s among them", name, k, name)
 	}
 	v.expect(t, res, groupSID)
 }

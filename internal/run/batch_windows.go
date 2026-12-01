@@ -369,8 +369,20 @@ var symlinkCapable = canCreateSymlinks
 // file that only an administrator can change is run, pinned or not.
 // (chosen; not in the spec)
 func batchMayRun(path string) error {
-	if checkProgram(path) == nil {
+	// A service without the separate-account rules: refused before
+	// anything else (serviceTokenGuard).
+	if err := serviceTokenGuard(); err != nil {
+		return notFound("%s isn't run: %v", path, err)
+	}
+	err := checkProgram(path)
+	if err == nil {
 		return nil
+	}
+	// Under the service the capability below would be the service's, not
+	// the member's: only a batch file only an administrator can change
+	// runs there.
+	if serviceRules.Load() {
+		return notFound("%s isn't run: %v", path, err)
 	}
 	capable, err := symlinkCapable()
 	if err != nil || capable {

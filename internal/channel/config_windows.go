@@ -10,9 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
 )
 
 // maxConfig bounds the configuration file.
@@ -173,48 +174,19 @@ func readConfigAt(path, n string) (ServiceConfig, error) {
 	return c, nil
 }
 
-// trustedInstaller is NT SERVICE\TrustedInstaller.
-var trustedInstaller = ServiceSID("TrustedInstaller")
-
 // adminOnly reports whether an object of sd can be changed only by an
-// administrator: its owner is Administrators or SYSTEM, its access list
-// is present, and no entry that applies to the object itself allows a
-// right that changes it (configChangeRights, or GENERIC_WRITE or
-// GENERIC_ALL) to anyone but Administrators, SYSTEM or TrustedInstaller.
-// Deny entries can only take rights away; an entry of a type this check
-// doesn't know refuses the file. It reads the descriptor only, not any
-// token, so it gives the same answer to the member and to an elevated
-// administrator.
+// administrator: its owner is Administrators or SYSTEM (stricter than the
+// run rule, which also takes TrustedInstaller), and admincheck.AdminOnly
+// with configChangeRights: no entry that applies to the object itself
+// allows a right that changes it to anyone but Administrators, SYSTEM or
+// TrustedInstaller; deny entries only take rights away; an entry of a
+// type the check doesn't know refuses the file. It reads the descriptor
+// only, not any token, so it gives the same answer to the member and to
+// an elevated administrator.
 func adminOnly(sd *windows.SECURITY_DESCRIPTOR) error {
 	owner, _, err := sd.Owner()
 	if err != nil || owner == nil || !(owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) || owner.IsWellKnown(windows.WinLocalSystemSid)) {
 		return errors.New("is not owned by Administrators or SYSTEM")
 	}
-	acl, _, err := sd.DACL()
-	if err != nil || acl == nil {
-		return errors.New("has no access list (anyone may change it)")
-	}
-	const change = configChangeRights | windows.GENERIC_WRITE | windows.GENERIC_ALL
-	for i := uint32(0); i < uint32(acl.AceCount); i++ {
-		var ace *windows.ACCESS_ALLOWED_ACE
-		if err := windows.GetAce(acl, i, &ace); err != nil {
-			return fmt.Errorf("its access list can't be read: %v", err)
-		}
-		switch ace.Header.AceType {
-		case windows.ACCESS_DENIED_ACE_TYPE:
-			continue
-		case windows.ACCESS_ALLOWED_ACE_TYPE:
-		default:
-			return fmt.Errorf("has an access entry of type %d, which this check doesn't know", ace.Header.AceType)
-		}
-		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 || uint32(ace.Mask)&change == 0 {
-			continue
-		}
-		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) || sid.IsWellKnown(windows.WinLocalSystemSid) || sid.String() == trustedInstaller {
-			continue
-		}
-		return fmt.Errorf("can be changed by %s (access %#x)", sid, uint32(ace.Mask)&change)
-	}
-	return nil
+	return admincheck.AdminOnly(sd, configChangeRights)
 }

@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
 )
 
 // The configuration's folder comes from Windows, not from a variable the
@@ -186,5 +188,12 @@ func TestCheckServiceConfig(t *testing.T) {
 		if _, err := checkServiceConfig(bad, "f"); err == nil {
 			t.Errorf("%+v accepted", bad)
 		}
+	}
+}
+
+// The run rule's TrustedInstaller is the service SID of the name.
+func TestTrustedInstallerSID(t *testing.T) {
+	if got := ServiceSID("TrustedInstaller"); got != admincheck.TrustedInstallerSID {
+		t.Fatalf("%s, want %s", got, admincheck.TrustedInstallerSID)
 	}
 }
