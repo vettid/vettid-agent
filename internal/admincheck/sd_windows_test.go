@@ -71,54 +71,38 @@ func TestAdminOnly(t *testing.T) {
 	}
 }
 
-// Beside a program only, an owner that is another Windows service passes
-// (the owner's a, Ground Control #21680); the connector's own service, a
-// changeable entry, and the strict check (the program and its folders)
-// still refuse.
-func TestAdminOnlyOwnedByOtherService(t *testing.T) {
+// Beside a program (the owner's a, Ground Control #21737): BA, SY, TI,
+// LOCAL SERVICE, NETWORK SERVICE and any Windows service but ours may own
+// a file or hold change rights in it; any user or group, ours, or an
+// unknown SID refuses. The strict check (the program and its folders)
+// takes none of the added ones.
+func TestBesideProgram(t *testing.T) {
 	const own = "S-1-5-80-1-2-3-4-5"
 	const other = "S-1-5-80-3893474178-2562712516-324399186-2343250756-2176344804"
 	const admins = "(A;;FA;;;BA)(A;;FA;;;SY)"
-	beside := OtherService(own)
-	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0x1200a9;;;BU)"), ownRights, beside); err != nil {
-		t.Errorf("a file owned by another service: %v", err)
+	beside := BesideProgram(own)
+	for _, sid := range []string{"BA", "SY", TrustedInstallerSID, "LS", "NS", other} {
+		if err := AdminOnlyAllowing(sd(t, "O:"+sid+"D:P"+admins), ownRights, beside); err != nil {
+			t.Errorf("owner %s: %v", sid, err)
+		}
+		if err := AdminOnlyAllowing(sd(t, "O:BAD:P"+admins+"(A;;0xd0156;;;"+sid+")"), ownRights, beside); err != nil {
+			t.Errorf("a change entry for %s: %v", sid, err)
+		}
 	}
-	if err := AdminOnlyOwnedBy(sd(t, "O:"+own+"D:P"+admins), ownRights, beside); err == nil || !strings.Contains(err.Error(), "is owned by "+own) {
-		t.Errorf("a file owned by the connector's own service: %v", err)
+	for _, sid := range []string{own, "S-1-5-21-1-2-3-1001", "BU", "AU", "WD", "IU", "S-1-5-99-1"} {
+		if err := AdminOnlyAllowing(sd(t, "O:"+sid+"D:P"+admins), ownRights, beside); err == nil || !strings.Contains(err.Error(), "is owned by") {
+			t.Errorf("owner %s: %v", sid, err)
+		}
+		if err := AdminOnlyAllowing(sd(t, "O:BAD:P"+admins+"(A;;0x2;;;"+sid+")"), ownRights, beside); err == nil || !strings.Contains(err.Error(), "can be changed by") {
+			t.Errorf("a change entry for %s: %v", sid, err)
+		}
 	}
-	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0x2;;;BU)"), ownRights, beside); err == nil || !strings.Contains(err.Error(), "can be changed by S-1-5-32-545") {
-		t.Errorf("a service-owned file Users may change: %v", err)
-	}
-	if err := AdminOnlyOwnedBy(sd(t, "O:S-1-5-21-1-2-3-1001D:P"+admins), ownRights, beside); err == nil || !strings.Contains(err.Error(), "is owned by") {
-		t.Errorf("a file owned by a user: %v", err)
-	}
-	// The program and its folders get the strict check: no service owner.
-	if err := AdminOnly(sd(t, "O:"+other+"D:P"+admins), ownRights); err == nil || !strings.Contains(err.Error(), "is owned by "+other) {
-		t.Errorf("the strict check took a service owner: %v", err)
-	}
-}
-
-// Beside a program, a file another service owns may give that same
-// service change rights (the owner's a, Ground Control #21715); a
-// different service, ours, or anyone else still refuses, and the strict
-// check is unchanged.
-func TestAdminOnlyOwningServiceEntry(t *testing.T) {
-	const own = "S-1-5-80-1-2-3-4-5"
-	const other = "S-1-5-80-3893474178-2562712516-324399186-2343250756-2176344804"
-	const third = "S-1-5-80-9-8-7-6-5"
-	const admins = "(A;;FA;;;BA)(A;;FA;;;SY)"
-	beside := OtherService(own)
-	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0xd0156;;;"+other+")"), ownRights, beside); err != nil {
-		t.Errorf("the owning service's own change entry: %v", err)
-	}
-	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0x2;;;"+third+")"), ownRights, beside); err == nil || !strings.Contains(err.Error(), "can be changed by "+third) {
-		t.Errorf("a different service's change entry: %v", err)
-	}
-	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0x2;;;"+own+")"), ownRights, beside); err == nil || !strings.Contains(err.Error(), "can be changed by "+own) {
-		t.Errorf("our own service's change entry: %v", err)
-	}
-	// Strict: the program and its folders take neither the owner nor its entry.
-	if err := AdminOnly(sd(t, "O:BAD:P"+admins+"(A;;0x2;;;"+other+")"), ownRights); err == nil || !strings.Contains(err.Error(), "can be changed by "+other) {
-		t.Errorf("the strict check took a service's entry: %v", err)
+	for _, sid := range []string{"LS", "NS", other} {
+		if err := AdminOnly(sd(t, "O:"+sid+"D:P"+admins), ownRights); err == nil {
+			t.Errorf("the strict check took owner %s", sid)
+		}
+		if err := AdminOnly(sd(t, "O:BAD:P"+admins+"(A;;0x2;;;"+sid+")"), parentRights|ownRights); err == nil {
+			t.Errorf("the strict check took a change entry for %s", sid)
+		}
 	}
 }

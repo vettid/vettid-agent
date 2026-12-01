@@ -37,6 +37,9 @@ func TestServiceRulesOnDisk(t *testing.T) {
 	if _, err := CheckRunPaths([]string{sys}); err != nil {
 		t.Errorf("System32: %v", err)
 	}
+	if err := programUnchangeable(filepath.Join(sys, "cmd.exe")); err != nil {
+		t.Errorf("System32's cmd.exe (every batch run's): %v", err)
+	}
 	if err := programUnchangeable(filepath.Join(sys, "where.exe")); err != nil {
 		t.Errorf("System32's where.exe: %v", err)
 		// Every System32 file the rule refuses, with its whole descriptor,
@@ -47,7 +50,7 @@ func TestServiceRulesOnDisk(t *testing.T) {
 			if e.IsDir() && e.Type()&os.ModeSymlink == 0 && e.Type()&os.ModeIrregular == 0 {
 				continue
 			}
-			if err := adminOnlyCheck(p, false, admincheck.OtherService("")); err != nil {
+			if err := adminOnlyCheck(p, false, admincheck.BesideProgram("")); err != nil {
 				sd, _ := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT,
 					windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 				t.Logf("refused beside the program: %s: %v; %v", p, err, sd)

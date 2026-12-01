@@ -84,27 +84,31 @@ func administrator(sid *windows.SID) bool {
 // OWNER entry that grants a change is refused even on an object owned by
 // an administrator: stricter than needed, and safe.
 func AdminOnly(sd *windows.SECURITY_DESCRIPTOR, rights uint32) error {
-	return AdminOnlyOwnedBy(sd, rights, nil)
+	return AdminOnlyAllowing(sd, rights, nil)
 }
 
-// OtherService accepts an owner that is a Windows service SID
+// BesideProgram is the accounts, beyond Administrators, SYSTEM and
+// TrustedInstaller, that may own or change a file beside a run's program
+// (the owner's a, Ground Control #21737; some of System32's files belong to
+// them): LOCAL SERVICE, NETWORK SERVICE, and a Windows service SID
 // (NT SERVICE\..., S-1-5-80-...) other than own, the connector's own
-// service SID: for a file beside a run's program only (the owner's a,
-// Ground Control #21680), since some of System32's files belong to a
-// service. A service can't be the member, and the agent can't act as one.
-func OtherService(own string) func(*windows.SID) bool {
+// service SID. None of them is the member or a runner, and the agent can't
+// act as one. Any other SID, a user or a group, ours, or one this doesn't
+// recognize, is not allowed.
+func BesideProgram(own string) func(*windows.SID) bool {
 	return func(s *windows.SID) bool {
+		if s.IsWellKnown(windows.WinLocalServiceSid) || s.IsWellKnown(windows.WinNetworkServiceSid) {
+			return true
+		}
 		str := s.String()
 		return strings.HasPrefix(str, "S-1-5-80-") && str != own
 	}
 }
 
-// AdminOnlyOwnedBy is AdminOnly that also accepts an owner extra allows
-// (nil: none). Such an owner's own entries may hold change rights (the
-// owner's a, Ground Control #21715): an owner can grant itself any right
-// through its implicit WRITE_DAC anyway. Every other entry is judged as
-// AdminOnly judges it.
-func AdminOnlyOwnedBy(sd *windows.SECURITY_DESCRIPTOR, rights uint32, extra func(*windows.SID) bool) error {
+// AdminOnlyAllowing is AdminOnly with more accounts allowed (nil: none):
+// allowed may own the object and may hold change rights in its entries.
+func AdminOnlyAllowing(sd *windows.SECURITY_DESCRIPTOR, rights uint32, allowed func(*windows.SID) bool) error {
+	ok := func(s *windows.SID) bool { return administrator(s) || allowed != nil && allowed(s) }
 	owner, _, err := sd.Owner()
 	if err != nil || owner == nil {
 		return errors.New("has no owner that can be read")
@@ -113,8 +117,7 @@ func AdminOnlyOwnedBy(sd *windows.SECURITY_DESCRIPTOR, rights uint32, extra func
 	if err != nil || acl == nil {
 		return errors.New("has no access list (anyone may change it)")
 	}
-	extraOwner := !administrator(owner)
-	if extraOwner && (extra == nil || !extra(owner)) {
+	if !ok(owner) {
 		return fmt.Errorf("is owned by %s, not by Administrators, SYSTEM or TrustedInstaller", owner)
 	}
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
@@ -134,7 +137,7 @@ func AdminOnlyOwnedBy(sd *windows.SECURITY_DESCRIPTOR, rights uint32, extra func
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		mask := mapGeneric(uint32(ace.Mask))
-		if mask&rights == 0 || administrator(sid) || extraOwner && sid.Equals(owner) {
+		if mask&rights == 0 || ok(sid) {
 			continue
 		}
 		return fmt.Errorf("can be changed by %s (access %#x)", sid, mask&rights)
