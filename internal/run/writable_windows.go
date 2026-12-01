@@ -14,7 +14,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/svc/mgr"
+	"golang.org/x/sys/windows/registry"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -139,11 +139,15 @@ func folderEntries(dir string) error {
 // refusedServices is the service SIDs refused beside a program: own (the
 // connector's account) and the SID of every installed service named
 // vettid-agent-* (channel.ServiceName), another pairing's connector. A SID
-// can't be turned back into a name, so the installed names are listed and
-// each one's SID computed. If they can't be listed it returns nil, and
-// every service SID is refused (fail closed).
+// can't be turned back into a name, so the installed names are read and
+// each one's SID computed. The names come from the registry's service keys
+// (serviceNames), not the service manager's listing, which leaves out a
+// service whose access list doesn't let the caller query it (the lead's
+// ruling, Ground Control #21838). If they can't be read it returns nil,
+// and every service SID is refused (fail closed). It is built again for
+// every check, never cached.
 func refusedServices(own string) map[string]bool {
-	names, err := listServices()
+	names, err := serviceNames()
 	if err != nil {
 		return nil
 	}
@@ -157,17 +161,54 @@ func refusedServices(own string) map[string]bool {
 	return refused
 }
 
-// listServices is the names of the installed Windows services, through
-// the service manager opened only to list them (a standard user may);
-// replaced by tests.
-var listServices = func() ([]string, error) {
-	h, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_ENUMERATE_SERVICE)
+// serviceNames is the names of the installed Windows services; replaced by
+// tests.
+var serviceNames = registryServiceNames
+
+// registryServiceNames is the subkey names of
+// HKLM\SYSTEM\CurrentControlSet\Services, the key every installed service
+// has, opened only to enumerate them (a standard user may). Any error is
+// returned as one. A key removed during the enumeration can shift the
+// indexes so that another is skipped without an error, so the names are
+// read twice and must be the same set both times, or it is an error.
+func registryServiceNames() ([]string, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services`, registry.ENUMERATE_SUB_KEYS)
 	if err != nil {
 		return nil, err
 	}
-	m := &mgr.Mgr{Handle: h}
-	defer m.Disconnect()
-	return m.ListServices()
+	defer k.Close()
+	first, err := k.ReadSubKeyNames(0)
+	if err != nil {
+		return nil, err
+	}
+	second, err := k.ReadSubKeyNames(0)
+	if err != nil {
+		return nil, err
+	}
+	if !sameNames(first, second) {
+		return nil, errors.New("the service keys changed while they were read")
+	}
+	return first, nil
+}
+
+// sameNames reports whether a and b hold the same names, ignoring order
+// and case.
+func sameNames(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]int, len(a))
+	for _, n := range a {
+		seen[strings.ToUpper(n)]++
+	}
+	for _, n := range b {
+		u := strings.ToUpper(n)
+		if seen[u] == 0 {
+			return false
+		}
+		seen[u]--
+	}
+	return true
 }
 
 // systemDirectory is GetSystemDirectory, replaced by tests.

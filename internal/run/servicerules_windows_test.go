@@ -442,12 +442,12 @@ func TestServiceTokenGuardPinnedAndBatch(t *testing.T) {
 }
 
 // Beside the program, every installed vettid-agent-* service's SID is
-// refused with the connector's own; if the services can't be listed, nil
-// (every service SID refused).
+// refused with the connector's own; if the service names can't be read,
+// nil (every service SID refused).
 func TestRefusedServices(t *testing.T) {
-	old := listServices
-	t.Cleanup(func() { listServices = old })
-	listServices = func() ([]string, error) { return []string{"vettid-agent-work", "VETTID-AGENT-home", "Spooler"}, nil }
+	old := serviceNames
+	t.Cleanup(func() { serviceNames = old })
+	serviceNames = func() ([]string, error) { return []string{"vettid-agent-work", "VETTID-AGENT-home", "Spooler"}, nil }
 	got := refusedServices("S-1-5-80-1-2-3-4-5")
 	for _, n := range []string{"vettid-agent-work", "vettid-agent-home"} {
 		if !got[channel.ServiceSID(n)] {
@@ -457,13 +457,182 @@ func TestRefusedServices(t *testing.T) {
 	if !got["S-1-5-80-1-2-3-4-5"] || got[channel.ServiceSID("Spooler")] || len(got) != 3 {
 		t.Errorf("%v", got)
 	}
-	listServices = func() ([]string, error) { return nil, errors.New("access denied") }
+	serviceNames = func() ([]string, error) { return nil, errors.New("access denied") }
 	if got := refusedServices("S-1-5-80-1-2-3-4-5"); got != nil {
-		t.Errorf("listing failed: %v", got)
+		t.Errorf("reading failed: %v", got)
 	}
-	// The real service manager, as this user: it lists.
-	listServices = old
-	if names, err := listServices(); err != nil || len(names) == 0 {
-		t.Errorf("the service manager: %d names, %v", len(names), err)
+	// The real service keys, as this user: they are read, and hold a
+	// service every Windows has.
+	names, err := registryServiceNames()
+	if err != nil || len(names) == 0 {
+		t.Fatalf("the service keys: %d names, %v", len(names), err)
+	}
+	found := false
+	for _, n := range names {
+		found = found || strings.EqualFold(n, "Tcpip")
+	}
+	if !found {
+		t.Errorf("Tcpip isn't among %d service keys", len(names))
+	}
+}
+
+// The SIDs of the separate-account rule beside a program: the connector's
+// own service SID (processUser) and a listed vettid-agent-* service's SID
+// are refused, another service's SID passes, and with the service names
+// unreadable every service SID is refused.
+var (
+	besideOwn    = channel.ServiceSID("vettid-agent-me")
+	besideListed = channel.ServiceSID("vettid-agent-x")
+	besideOther  = channel.ServiceSID("SomeOtherSvc")
+)
+
+// fakeBesideServices makes this process's account besideOwn and the
+// installed service names vettid-agent-x and Spooler (failing: unreadable)
+// for one test. Our own name is not listed, so only own refuses it.
+func fakeBesideServices(t *testing.T, failing bool) {
+	t.Helper()
+	oldUser, oldNames := processUser, serviceNames
+	t.Cleanup(func() { processUser, serviceNames = oldUser, oldNames })
+	processUser = func() (string, error) { return besideOwn, nil }
+	serviceNames = func() ([]string, error) {
+		if failing {
+			return nil, errors.New("access denied")
+		}
+		return []string{"vettid-agent-x", "Spooler"}, nil
+	}
+}
+
+// Without elevation: descriptors made in memory, so the owner can be any
+// SID, checked with the set folderEntries builds. The last cases show the
+// first ones would fail with an empty own SID or an empty refused set.
+func TestBesideProgramServiceSIDs(t *testing.T) {
+	check := func(refused map[string]bool, sddl string) error {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return admincheck.AdminOnlyAllowing(sd, dirRights, admincheck.BesideProgram(refused))
+	}
+	owned := func(sid string) string { return "O:" + sid + "D:P(A;;FA;;;BA)(A;;FA;;;SY)" }
+	changeable := func(sid string) string { return "O:BAD:P(A;;FA;;;BA)(A;;0x1301bf;;;" + sid + ")" }
+	for _, c := range []struct {
+		name    string
+		failing bool
+		sid     string
+		pass    bool
+	}{
+		{"our own service", false, besideOwn, false},
+		{"a listed vettid-agent service", false, besideListed, false},
+		{"another service", false, besideOther, true},
+		{"another service, the names unreadable", true, besideOther, false},
+	} {
+		fakeBesideServices(t, c.failing)
+		own, err := processUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused := refusedServices(own)
+		for kind, sddl := range map[string]string{"owned by": owned(c.sid), "changeable by": changeable(c.sid)} {
+			err := check(refused, sddl)
+			if c.pass && err != nil {
+				t.Errorf("%s %s: %v", kind, c.name, err)
+			}
+			if !c.pass && (err == nil || !strings.Contains(err.Error(), c.sid)) {
+				t.Errorf("%s %s: %v", kind, c.name, err)
+			}
+		}
+	}
+	// The cases above tell the real set from the wrong ones: an empty own
+	// SID passes our own service, an empty set the listed connector.
+	fakeBesideServices(t, false)
+	if err := check(refusedServices(""), changeable(besideOwn)); err != nil {
+		t.Errorf("an empty own SID refused our own service: %v", err)
+	}
+	if err := check(map[string]bool{}, changeable(besideListed)); err != nil {
+		t.Errorf("an empty set refused the listed connector: %v", err)
+	}
+}
+
+// On disk, through folderEntries itself: a program and a file beside it,
+// both owned by Administrators (setting a service SID as the owner needs
+// SeRestorePrivilege), the file changeable by one service SID. Giving the
+// files to Administrators needs an elevated administrator: CI's runner
+// (VETTID_AGENT_TEST_ELEVATED=1); elsewhere the test skips.
+func TestFolderEntriesServiceSIDs(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		if os.Getenv("VETTID_AGENT_TEST_ELEVATED") == "1" {
+			t.Fatal("VETTID_AGENT_TEST_ELEVATED is set, and this process isn't elevated")
+		}
+		t.Skip("needs an elevated administrator (CI's Windows runner)")
+	}
+	set := func(p, sddl string) {
+		t.Helper()
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, _, err := sd.Owner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dacl, _, err := sd.DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT,
+			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+			owner, nil, dacl, nil); err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+	}
+	dir := t.TempDir()
+	prog := filepath.Join(dir, "tool.exe")
+	other := filepath.Join(dir, "helper.dll")
+	for _, p := range []string{prog, other} {
+		if err := os.WriteFile(p, []byte("MZ"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(prog, "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)")
+	for _, c := range []struct {
+		name    string
+		failing bool
+		sid     string
+		pass    bool
+	}{
+		{"our own service", false, besideOwn, false},
+		{"a listed vettid-agent service", false, besideListed, false},
+		{"another service", false, besideOther, true},
+		{"another service, the names unreadable", true, besideOther, false},
+	} {
+		fakeBesideServices(t, c.failing)
+		set(other, "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1301bf;;;"+c.sid+")")
+		err := folderEntries(dir)
+		if c.pass && err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		if !c.pass && (err == nil || !strings.Contains(err.Error(), other+", beside the program, can be changed by "+c.sid)) {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+}
+
+// The two reads of the service keys must hold the same names; order and
+// case don't matter.
+func TestSameNames(t *testing.T) {
+	for _, c := range []struct {
+		a, b []string
+		want bool
+	}{
+		{[]string{"Tcpip", "vettid-agent-a"}, []string{"VETTID-AGENT-A", "tcpip"}, true},
+		{[]string{"Tcpip", "vettid-agent-a"}, []string{"Tcpip"}, false},
+		{[]string{"Tcpip", "vettid-agent-a"}, []string{"Tcpip", "vettid-agent-b"}, false},
+		{[]string{"a", "a"}, []string{"a", "b"}, false},
+		{nil, nil, true},
+	} {
+		if got := sameNames(c.a, c.b); got != c.want {
+			t.Errorf("sameNames(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
 	}
 }

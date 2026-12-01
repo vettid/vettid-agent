@@ -93,7 +93,7 @@ func AdminOnly(sd *windows.SECURITY_DESCRIPTOR, rights uint32) error {
 // (NT SERVICE\<name>: S-1-5-80 and exactly five more sub-authorities)
 // that is not in refused. The caller puts in refused the connector's own
 // service SID and every other pairing's connector service's
-// (vettid-agent-*); a nil refused (the services couldn't be listed)
+// (vettid-agent-*); a nil refused (their names couldn't be read)
 // refuses every service SID. ALL SERVICES (S-1-5-80-0) is refused: every
 // service holds it. None of the accepted ones is the member or a runner,
 // and the agent can't act as one. Any other SID, a user or a group, or
