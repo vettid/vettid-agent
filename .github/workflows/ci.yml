@@ -195,6 +195,10 @@ jobs:
       # scheduled task, files in shared folders, an HKCU Run value with no
       # profile, breakaway and WMI; and two runs' window station entries
       # changed at once. A throwaway service and users, removed afterwards.
+      - name: disk space before the cleanup probe
+        if: runner.os == 'Windows' && !cancelled()
+        shell: pwsh
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}}
       - name: runner cleanup probe, verbose
         if: runner.os == 'Windows'
         # go test's -timeout (75m) fires first and prints where it stood;
@@ -209,6 +213,15 @@ jobs:
           for t in find leftovers station taskblock; do t="TestRunnerCleanupProbe/$t"
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: disk space after the cleanup probe
+        if: runner.os == 'Windows' && !cancelled()
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}}
+          foreach ($d in @($env:RUNNER_TEMP, $env:ProgramData, (Join-Path $env:windir 'Temp'), (Join-Path $env:SystemDrive 'Users'))) {
+            $sz = (Get-ChildItem -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            "{0}: {1:N2} GB" -f $d, ($sz / 1GB)
+          }
       # internal/state's tests crashed on Windows with an access
       # violation (0xc0000005) and no Go trace. Run 10 more times,
       # verbosely, with GOTRACEBACK=wer, so a crash says where; the
