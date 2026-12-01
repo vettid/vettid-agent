@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
 )
 
 var procAccessCheck = windows.NewLazySystemDLL("advapi32.dll").NewProc("AccessCheck")
@@ -55,6 +57,33 @@ func writable(dir string, parent bool) (bool, error) {
 		return false, fmt.Errorf("its access can't be read: %w", err)
 	}
 	return changes(sd, parent)
+}
+
+// UseServiceRules puts this package in the separate-account mode's rules
+// (serviceRules): the connector service calls it at start, before it
+// checks any --run-path or starts any run. There is no way back.
+func UseServiceRules() { serviceRules.Store(true) }
+
+// adminOnlyLevel is the separate-account rule for one level of a walk
+// (unchangeable): a plain entry (plainEntry) that no one but
+// Administrators, SYSTEM or TrustedInstaller can change, judged on its
+// security descriptor (admincheck.AdminOnly). The file or folder itself
+// is checked for any change (dirRights), a folder above it only for what
+// replaces it (parentRights), as AGENT-PLAN §4.9 says.
+func adminOnlyLevel(dir string, parent bool) error {
+	if err := plainEntry(dir); err != nil {
+		return err
+	}
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("its access can't be read: %w", err)
+	}
+	want := uint32(dirRights)
+	if parent {
+		want = parentRights
+	}
+	return admincheck.AdminOnly(sd, want)
 }
 
 // plainEntry refuses a junction or other reparse point outright: links

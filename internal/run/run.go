@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 )
 
 // Wire codes of the errors this package returns.
@@ -482,6 +483,18 @@ func checkNotWritable(p string) (string, error) {
 func unchangeable(real string, own int) error {
 	for p, i := real, 0; ; p, i = filepath.Dir(p), i+1 {
 		parent := i >= own
+		if serviceRules.Load() {
+			if err := adminOnlyAt(p, parent); err != nil {
+				if i > 0 {
+					return fmt.Errorf("its folder %s %w; it must be one only an administrator can change", p, err)
+				}
+				return fmt.Errorf("%s %w; it must be one only an administrator can change", p, err)
+			}
+			if filepath.Dir(p) == p {
+				return nil
+			}
+			continue
+		}
 		w, err := writableAt(p, parent)
 		if err != nil {
 			return fmt.Errorf("%s %w", p, err)
@@ -500,6 +513,20 @@ func unchangeable(real string, own int) error {
 
 // writableAt is writable, replaced by tests of the levels.
 var writableAt = writable
+
+// serviceRules is set in the separate-account mode (UseServiceRules),
+// before any run-path check or run. Then a folder or program passes only
+// if no one but an administrator can change it, judged on its security
+// descriptor alone (adminOnlyAt), not on the connector's own token: under
+// the service that token is the service's, and a folder the member can
+// change would otherwise pass (AGENT-PLAN §4.9; AGENT-SEPARATE-ACCOUNT §3,
+// "The operator's flags"). A pin no longer stands in for the check
+// (resolve.go, checked).
+var serviceRules atomic.Bool
+
+// adminOnlyAt is the separate-account rule for one level, replaced by
+// tests of the walk.
+var adminOnlyAt = adminOnlyLevel
 
 // programUnchangeable is unchangeable for a resolved program: the file and
 // its own folder get the full rule.

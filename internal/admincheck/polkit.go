@@ -1,5 +1,7 @@
-// Package admincheck holds the Linux administrator checks of
-// AGENT-LINUX-RUNTIME §11. This file is §11.4's polkit rule: given the
+// Package admincheck holds the administrator checks of the
+// separate-account mode: on Linux those of AGENT-LINUX-RUNTIME §11, on
+// Windows the administrator-only rule of AGENT-PLAN §4.9 (sd_windows.go).
+// This file is §11.4's polkit rule: given the
 // actions polkit lists and polkitd's answers for the member's subjects,
 // which grants refuse the member, which are reported, and which say
 // nothing. It is pure; gathering the answers is the caller's (the run

@@ -44,3 +44,10 @@ func plainPath(string) error { return nil }
 
 // samePath compares two resolved paths exactly.
 func samePath(a, b string) bool { return a == b }
+
+// adminOnlyLevel is the separate-account rule for one level. It is built
+// for Windows only: nothing sets serviceRules here, and a walk that
+// reached this would refuse rather than pass.
+func adminOnlyLevel(dir string, _ bool) error {
+	return fmt.Errorf("can't be checked: the separate-account rule is built for Windows only")
+}

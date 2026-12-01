@@ -25,6 +25,7 @@ import (
 	"golang.org/x/sys/windows/svc/eventlog"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/service"
 )
 
@@ -120,6 +121,11 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		}
 		return fail(service.CodeTokenUnreadable)
 	}
+	// Runs under the service follow the separate-account rules: a run path
+	// or a program passes only if no one but an administrator can change
+	// it, judged on its security descriptor, not on this service's own
+	// token (AGENT-PLAN §4.9).
+	runs.UseServiceRules()
 	cfg, err := channel.ReadServiceConfig(s.name)
 	if err != nil {
 		return fail(codeConfig)
