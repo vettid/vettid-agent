@@ -5,6 +5,7 @@ package admincheck
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -83,6 +84,24 @@ func administrator(sid *windows.SID) bool {
 // OWNER entry that grants a change is refused even on an object owned by
 // an administrator: stricter than needed, and safe.
 func AdminOnly(sd *windows.SECURITY_DESCRIPTOR, rights uint32) error {
+	return AdminOnlyOwnedBy(sd, rights, nil)
+}
+
+// OtherService accepts an owner that is a Windows service SID
+// (NT SERVICE\..., S-1-5-80-...) other than own, the connector's own
+// service SID: for a file beside a run's program only (the owner's a,
+// Ground Control #21680), since some of System32's files belong to a
+// service. A service can't be the member, and the agent can't act as one.
+func OtherService(own string) func(*windows.SID) bool {
+	return func(s *windows.SID) bool {
+		str := s.String()
+		return strings.HasPrefix(str, "S-1-5-80-") && str != own
+	}
+}
+
+// AdminOnlyOwnedBy is AdminOnly that also accepts an owner extra allows
+// (nil: none). The access entries are judged the same either way.
+func AdminOnlyOwnedBy(sd *windows.SECURITY_DESCRIPTOR, rights uint32, extra func(*windows.SID) bool) error {
 	owner, _, err := sd.Owner()
 	if err != nil || owner == nil {
 		return errors.New("has no owner that can be read")
@@ -91,7 +110,7 @@ func AdminOnly(sd *windows.SECURITY_DESCRIPTOR, rights uint32) error {
 	if err != nil || acl == nil {
 		return errors.New("has no access list (anyone may change it)")
 	}
-	if !administrator(owner) {
+	if !administrator(owner) && (extra == nil || !extra(owner)) {
 		return fmt.Errorf("is owned by %s, not by Administrators, SYSTEM or TrustedInstaller", owner)
 	}
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {

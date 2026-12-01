@@ -70,3 +70,30 @@ func TestAdminOnly(t *testing.T) {
 		}
 	}
 }
+
+// Beside a program only, an owner that is another Windows service passes
+// (the owner's a, Ground Control #21680); the connector's own service, a
+// changeable entry, and the strict check (the program and its folders)
+// still refuse.
+func TestAdminOnlyOwnedByOtherService(t *testing.T) {
+	const own = "S-1-5-80-1-2-3-4-5"
+	const other = "S-1-5-80-3893474178-2562712516-324399186-2343250756-2176344804"
+	const admins = "(A;;FA;;;BA)(A;;FA;;;SY)"
+	beside := OtherService(own)
+	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0x1200a9;;;BU)"), ownRights, beside); err != nil {
+		t.Errorf("a file owned by another service: %v", err)
+	}
+	if err := AdminOnlyOwnedBy(sd(t, "O:"+own+"D:P"+admins), ownRights, beside); err == nil || !strings.Contains(err.Error(), "is owned by "+own) {
+		t.Errorf("a file owned by the connector's own service: %v", err)
+	}
+	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0x2;;;BU)"), ownRights, beside); err == nil || !strings.Contains(err.Error(), "can be changed by S-1-5-32-545") {
+		t.Errorf("a service-owned file Users may change: %v", err)
+	}
+	if err := AdminOnlyOwnedBy(sd(t, "O:S-1-5-21-1-2-3-1001D:P"+admins), ownRights, beside); err == nil || !strings.Contains(err.Error(), "is owned by") {
+		t.Errorf("a file owned by a user: %v", err)
+	}
+	// The program and its folders get the strict check: no service owner.
+	if err := AdminOnly(sd(t, "O:"+other+"D:P"+admins), ownRights); err == nil || !strings.Contains(err.Error(), "is owned by "+other) {
+		t.Errorf("the strict check took a service owner: %v", err)
+	}
+}

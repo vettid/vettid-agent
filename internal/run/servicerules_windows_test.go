@@ -227,3 +227,14 @@ func TestFolderEntriesKinds(t *testing.T) {
 		t.Errorf("over the cap: %v", err)
 	}
 }
+
+// The check beside the program needs the connector's own account; if it
+// can't be read the folder is refused.
+func TestFolderEntriesOwnAccountUnreadable(t *testing.T) {
+	old := processUser
+	t.Cleanup(func() { processUser = old })
+	processUser = func() (string, error) { return "", errors.New("no token") }
+	if err := folderEntries(t.TempDir()); err == nil || !strings.Contains(err.Error(), "account can't be read") {
+		t.Fatalf("%v", err)
+	}
+}

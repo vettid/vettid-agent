@@ -98,6 +98,13 @@ func folderEntries(dir string) error {
 	if len(entries) > maxFolderEntries {
 		return fmt.Errorf("the program's folder %s holds more than %d entries, too many to check; put the program in a folder of its own", dir, maxFolderEntries)
 	}
+	// A file beside the program may also belong to a Windows service other
+	// than this connector's own (the owner's a, Ground Control #21680).
+	own, err := processUser()
+	if err != nil {
+		return fmt.Errorf("the program's folder %s can't be checked: the connector's account can't be read: %w", dir, err)
+	}
+	beside := admincheck.OtherService(own)
 	for _, e := range entries {
 		// A link of any kind (a file or folder symbolic link, a junction)
 		// is checked, and refused, as a file; a plain folder is skipped.
@@ -105,7 +112,7 @@ func folderEntries(dir string) error {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
-		if err := adminOnlyLevel(p, false); err != nil {
+		if err := adminOnlyCheck(p, false, beside); err != nil {
 			return fmt.Errorf("%s, beside the program, %w; every file in the program's folder must be one only an administrator can change", p, err)
 		}
 	}
@@ -133,6 +140,11 @@ func UseServiceRules() { serviceRules.Store(true) }
 // is checked for any change (dirRights), a folder above it only for what
 // replaces it (parentRights), as AGENT-PLAN §4.9 says.
 func adminOnlyLevel(dir string, parent bool) error {
+	return adminOnlyCheck(dir, parent, nil)
+}
+
+// adminOnlyCheck is adminOnlyLevel with extra owners allowed (nil: none).
+func adminOnlyCheck(dir string, parent bool, extra func(*windows.SID) bool) error {
 	p, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return fmt.Errorf("is not a valid path")
@@ -168,7 +180,7 @@ func adminOnlyLevel(dir string, parent bool) error {
 	if parent {
 		want = parentRights
 	}
-	return admincheck.AdminOnly(sd, want)
+	return admincheck.AdminOnlyOwnedBy(sd, want, extra)
 }
 
 // plainEntry refuses a junction or other reparse point outright: links
