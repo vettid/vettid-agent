@@ -72,7 +72,9 @@ func administrator(sid *windows.SID) bool {
 //     read, or holds an entry of a type this check doesn't know.
 //
 // Deny entries only take rights away, so they are skipped: what is left
-// is never more than the allow entries give.
+// is never more than the allow entries give. An OWNER RIGHTS or CREATOR
+// OWNER entry that grants a change is refused even on an object owned by
+// an administrator: stricter than needed, and safe.
 func AdminOnly(sd *windows.SECURITY_DESCRIPTOR, rights uint32) error {
 	owner, _, err := sd.Owner()
 	if err != nil || owner == nil {

@@ -48,6 +48,9 @@ const (
 // groups) holds a right over dir that lets it change what dir holds: as the
 // directory itself (parent false) or as one of a --run-path's parents.
 func writable(dir string, parent bool) (bool, error) {
+	if err := serviceTokenGuard(); err != nil {
+		return false, err
+	}
 	if err := plainEntry(dir); err != nil {
 		return false, err
 	}
@@ -57,6 +60,25 @@ func writable(dir string, parent bool) (bool, error) {
 		return false, fmt.Errorf("its access can't be read: %w", err)
 	}
 	return changes(sd, parent)
+}
+
+// serviceTokenGuard refuses the token check (writable) when this process
+// runs as a service SID (NT SERVICE\..., S-1-5-80-...) without the
+// separate-account rules: that token is the service's, not the member's,
+// so it would pass folders the member can change. A service that forgot
+// UseServiceRules fails closed instead.
+func serviceTokenGuard() error {
+	if serviceRules.Load() {
+		return nil
+	}
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("can't be checked: the connector's account can't be read: %w", err)
+	}
+	if strings.HasPrefix(u.User.Sid.String(), "S-1-5-80-") {
+		return fmt.Errorf("can't be checked: the connector runs as a service without the separate-account rules")
+	}
+	return nil
 }
 
 // UseServiceRules puts this package in the separate-account mode's rules

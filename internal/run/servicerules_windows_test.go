@@ -37,7 +37,7 @@ func TestServiceRulesOnDisk(t *testing.T) {
 		t.Errorf("System32's where.exe: %v", err)
 	}
 	own := t.TempDir()
-	if _, err := CheckRunPaths([]string{own}); err == nil || !strings.Contains(err.Error(), "only an administrator can change") {
+	if _, err := CheckRunPaths([]string{own}); err == nil || !(strings.Contains(err.Error(), "is owned by") || strings.Contains(err.Error(), "can be changed by")) {
 		t.Errorf("the member's own folder: %v", err)
 	}
 	// C:\Users\Public lets INTERACTIVE, SERVICE and BATCH add files.

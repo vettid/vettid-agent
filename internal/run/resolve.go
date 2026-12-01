@@ -43,8 +43,9 @@ func Resolve(argv0 string, runPath []string) (string, error) {
 // drive that is not a fixed local disk (plainPath). In the separate-account
 // mode (serviceRules) a pin no longer stands in for the check: every
 // program, pinned or not, must sit where only an administrator can change
-// it (AGENT-PLAN §4.9, the owner's a on GC #15787), since the agent could
-// otherwise put a DLL or a node.exe beside a pinned program.
+// it (AGENT-PLAN §4.9, the owner's a on GC #15787), so that the agent
+// can't add a DLL or a node.exe beside a pinned program. Files already in
+// the program's folder, and its subfolders, are not checked one by one.
 func ResolvePinned(argv0 string, runPath []string, pinned string) (string, error) {
 	if argv0 == "" || strings.IndexByte(argv0, 0) >= 0 {
 		return "", notFound("the program name is empty or invalid")

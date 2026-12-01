@@ -60,6 +60,8 @@ func TestAdminOnly(t *testing.T) {
 		{"owned by a user, OWNER RIGHTS inherit-only", "O:S-1-5-21-1-2-3-1001D:P" + admins + "(A;OICIIO;0x1200a9;;;OW)", ownRights, "is owned by"},
 		{"owned by a user, OWNER RIGHTS may change the access", "O:S-1-5-21-1-2-3-1001D:P" + admins + "(A;;WD;;;OW)", ownRights, "can be changed by S-1-3-4"},
 		{"no access list", "O:BAD:NO_ACCESS_CONTROL", ownRights, "has no access list"},
+		{"an empty access list", "O:BAD:P", ownRights, ""},
+		{"a conditional entry", "O:BAD:P" + admins + "(XA;;FA;;;WD;(WIN://SYSAPPID Contains \"x\"))", ownRights, "doesn't know"},
 		{"an object entry", "O:BAD:P" + admins + "(OA;;CC;bf967aba-0de6-11d0-a285-00aa003049e2;;BU)", ownRights, "doesn't know"},
 	} {
 		err := AdminOnly(sd(t, c.sddl), c.rights)
