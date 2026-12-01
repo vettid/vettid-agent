@@ -181,6 +181,9 @@ type p4LeftLauncher struct {
 	Restricted  string     `json:"restricted_token"`
 	DefaultDACL string     `json:"default_dacl"`
 	Program     childStart `json:"program"`
+	// WMIUnrestricted is the leftovers launcher's wmi-com child, run with
+	// the launcher's own token: "exit N: <step>=<HRESULT> …".
+	WMIUnrestricted string `json:"wmi_unrestricted,omitempty"`
 }
 
 // p4TaskName and p4RunValue name a run's task and Run value, from its tag.
@@ -282,7 +285,28 @@ func runP4LeftLauncher() int {
 		rec.Program = startChild(restricted, *p4Exe, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=leftovers -p4-out="%s" -p4-tag=%s -p4-files="%s"`, out, *p4Tag, *p4Files),
 			filepath.Join(dir, "leftovers-"+*p4Tag+".log"), 4*time.Minute)
 	}
+	// The WMI control: the same wmi-com child as the restricted program
+	// runs, started here with the launcher's own token (CreateProcess, so in
+	// the launcher's job). Its Win32_Process.Create writes its own marker.
+	rec.WMIUnrestricted = p4Run(time.Minute, *p4Exe, "-test.run=^TestProbe4ChildHelper$", "-p4-mode=wmi-com",
+		"-p4-cmd="+p4MarkerCmd(*p4Exe, p4MarkerPath(filepath.Dir(*p4Out), p4WMIUnrestricted, *p4Tag)))
 	_ = writeJSON(*p4Out, rec)
+	return 0
+}
+
+// p4WMIUnrestricted is the marker kind of the process the unrestricted
+// wmi-com child asks WMI to create.
+const p4WMIUnrestricted = "wmi_unrestricted"
+
+// p4WMIPID is the pid a wmi-com child's output reports (pid=N), or 0.
+func p4WMIPID(out string) uint32 {
+	for _, f := range strings.Fields(out) {
+		if v, ok := strings.CutPrefix(f, "pid="); ok {
+			if n, err := strconv.ParseUint(v, 10, 32); err == nil {
+				return uint32(n)
+			}
+		}
+	}
 	return 0
 }
 
@@ -566,9 +590,6 @@ type p4Variant struct {
 	_   uintptr
 }
 
-// p4EmptyVariant is VT_EMPTY, a package variable so its address is fixed.
-var p4EmptyVariant p4Variant
-
 const (
 	p4VTI4   = 3
 	p4VTBSTR = 8
@@ -779,9 +800,11 @@ func runP4TaskCom() int {
 		return s.end()
 	}
 	defer p4Release(ts)
-	ev := uintptr(unsafe.Pointer(&p4EmptyVariant))
-	// ITaskService::Connect (10): four VARIANTs, all empty.
-	r, _, _ := syscall.SyscallN(p4VFn(ts, 10), uintptr(ts), ev, ev, ev, ev)
+	// ITaskService::Connect (10): four VARIANTs, all empty, each its own
+	// zeroed copy (VT_EMPTY).
+	var server, user, domain, password p4Variant
+	r, _, _ := syscall.SyscallN(p4VFn(ts, 10), uintptr(ts), uintptr(unsafe.Pointer(&server)), uintptr(unsafe.Pointer(&user)),
+		uintptr(unsafe.Pointer(&domain)), uintptr(unsafe.Pointer(&password)))
 	if !s.need("Connect", r) {
 		return s.end()
 	}
@@ -799,9 +822,12 @@ func runP4TaskCom() int {
 	xml := p4BSTR(p4TBXML)
 	defer p4FreeBSTR(xml)
 	var task unsafe.Pointer
-	// ITaskFolder::RegisterTask (16).
+	// ITaskFolder::RegisterTask (16): userId, password and sddl empty,
+	// each its own zeroed VARIANT.
+	var taskUser, taskPassword, taskSDDL p4Variant
 	r, _, _ = syscall.SyscallN(p4VFn(folder, 16), uintptr(folder), path, xml, 6, /* TASK_CREATE_OR_UPDATE */
-		ev, ev, 3 /* TASK_LOGON_INTERACTIVE_TOKEN */, ev, uintptr(unsafe.Pointer(&task)))
+		uintptr(unsafe.Pointer(&taskUser)), uintptr(unsafe.Pointer(&taskPassword)), 3, /* TASK_LOGON_INTERACTIVE_TOKEN */
+		uintptr(unsafe.Pointer(&taskSDDL)), uintptr(unsafe.Pointer(&task)))
 	if s.need("RegisterTask", r) {
 		p4Release(task)
 	}
@@ -836,10 +862,11 @@ type probe4Config struct {
 	Done  string               `json:"done,omitempty"`  // find: the administrator has looked; taskblock: the deny is set
 	// Wait is how long the test waits for the service's record (0: 15m),
 	// longer than the service's own worst case. The probe's worst case,
-	// under the CI step's go test -timeout of 75m: find 8m, leftovers 11m
-	// (+2m of the administrator's schtasks calls), station 5m, taskblock
-	// 23m (+3m of queries, +5m of removal), each +30s for the service to
-	// stop: about 58m, before user set-up and cleanup.
+	// under the CI step's go test -timeout of 75m: find 8m, leftovers 13m
+	// (+2m of the administrator's schtasks calls, +20s for unmarked WMI
+	// processes), station 5m, taskblock 23m (+3m of queries, +5m of
+	// removal), each +30s for the service to stop: about 61m, before user
+	// set-up and cleanup.
 	Wait time.Duration `json:"-"`
 }
 
@@ -1216,6 +1243,29 @@ func p4Terminate(s *p4Seen) {
 	}
 }
 
+// p4EndIfUnder ends pid when its image is under dir (so a pid reused by
+// another program is left alone): "ok", or why it was not ended.
+func p4EndIfUnder(pid uint32, dir string) string {
+	p, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return "open: " + err.Error()
+	}
+	defer windows.CloseHandle(p)
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(p, 0, &buf[0], &n); err != nil {
+		return "image: " + err.Error()
+	}
+	if !strings.HasPrefix(strings.ToLower(windows.UTF16ToString(buf[:n])), strings.ToLower(dir)+`\`) {
+		return "not the probe's image"
+	}
+	if err := windows.TerminateProcess(p, 1); err != nil {
+		return "terminate: " + err.Error()
+	}
+	_, _ = windows.WaitForSingleObject(p, 10000)
+	return "ok"
+}
+
 // p4Gone waits up to d for the process to leave a process snapshot.
 func p4Gone(pid uint32, d time.Duration) string {
 	for end := time.Now().Add(d); ; time.Sleep(200 * time.Millisecond) {
@@ -1427,8 +1477,9 @@ func runP4Left(c probe4Config) *p4LeftResult {
 		windows.CloseHandle(pi.Process)
 		windows.CloseHandle(pi.Thread)
 	}()
-	if ev, _ := windows.WaitForSingleObject(pi.Process, uint32((5 * time.Minute).Milliseconds())); ev != windows.WAIT_OBJECT_0 {
-		r.LauncherExit = "did not end within 5m"
+	// The restricted program's 4m, then the unrestricted wmi-com child's 1m.
+	if ev, _ := windows.WaitForSingleObject(pi.Process, uint32((6 * time.Minute).Milliseconds())); ev != windows.WAIT_OBJECT_0 {
+		r.LauncherExit = "did not end within 6m"
 		_ = windows.TerminateProcess(pi.Process, 1)
 	} else {
 		var code uint32
@@ -1445,9 +1496,10 @@ func runP4Left(c probe4Config) *p4LeftResult {
 	}
 	r.JobPIDs = jobPIDs(job)
 	// Processes started outside the job: the task's (if it ran) and
-	// WMI's. Each writes a marker; the service looks for it, then tries to
-	// end it.
-	for _, kind := range []string{"task", "wmi"} {
+	// WMI's, for the restricted program and for the launcher's unrestricted
+	// control. Each writes a marker; the service looks for it, then tries
+	// to end it.
+	for _, kind := range []string{"task", "wmi", p4WMIUnrestricted} {
 		path := p4MarkerPath(b.OutDir, kind, c.Tag)
 		for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
 			var m p4Marker
@@ -2114,7 +2166,7 @@ func TestRunnerCleanupProbe(t *testing.T) {
 			}
 		})
 		res := runProbe4Service(t, m, name+"l", mustSID(t, lSID), dir, exe,
-			probe4Config{Exe: exe, Mode: "leftovers", Users: map[string]probeUser{"b": u}, Tag: tag, Files: files, Wait: 11 * time.Minute}, nil)
+			probe4Config{Exe: exe, Mode: "leftovers", Users: map[string]probeUser{"b": u}, Tag: tag, Files: files, Wait: 13 * time.Minute}, nil)
 		r := res.Left
 		if r == nil {
 			t.Fatal("no leftovers record")
@@ -2135,8 +2187,8 @@ func TestRunnerCleanupProbe(t *testing.T) {
 			"runner_run_where", p.RunWhere, "runner_run_set", p.RunSet, "service_visible", r.Run.Visible, "service_delete", r.Run.Delete,
 			"service_after", r.Run.After, "service_runner_hive", r.HiveLoaded)
 		p4Fact(t, "leftovers", "item", "breakaway", "runner", p.Breakaway, "errno", strconv.Itoa(int(p.BreakawayErrno)))
-		p4Fact(t, "leftovers", "item", "wmi", "runner_com", p.WMI, "wmic_on_image", p.WMIC)
-		for _, kind := range []string{"task", "wmi"} {
+		p4Fact(t, "leftovers", "item", "wmi", "wmi_restricted", p.WMI, "wmi_unrestricted", r.Launcher.WMIUnrestricted, "wmic_on_image", p.WMIC)
+		for _, kind := range []string{"task", "wmi", p4WMIUnrestricted} {
 			mk, ok := r.Markers[kind]
 			if !ok {
 				p4Fact(t, "leftovers", "item", "escaped-"+kind, "marker", "none")
@@ -2220,6 +2272,22 @@ func TestRunnerCleanupProbe(t *testing.T) {
 			p4Fact(t, "leftovers", "item", "escaped-"+kind, "admin_terminate", term, "admin_gone_after", gone)
 			if gone != "true" {
 				t.Errorf("the %s process %d still runs after the administrator ended it", kind, s.PID)
+			}
+		}
+		// A process WMI reported creating but whose marker never came: the
+		// administrator ends it too, if that pid is still the probe's image.
+		for kind, out := range map[string]string{"wmi": p.WMI, p4WMIUnrestricted: r.Launcher.WMIUnrestricted} {
+			pid := p4WMIPID(out)
+			if _, ok := r.Escaped[kind]; ok || pid == 0 {
+				continue
+			}
+			end, gone := p4EndIfUnder(pid, dir), "not checked"
+			if end == "ok" {
+				gone = p4Gone(pid, 10*time.Second)
+			}
+			p4Fact(t, "leftovers", "item", "escaped-"+kind, "no_marker_pid", strconv.Itoa(int(pid)), "admin_end", end, "admin_gone_after", gone)
+			if end == "ok" && gone != "true" {
+				t.Errorf("the %s process %d still runs after the administrator ended it", kind, pid)
 			}
 		}
 	})
@@ -2492,6 +2560,25 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		}
 		if s := c.Program.Routes["schtasks"]; !ok(s) {
 			t.Errorf("runner b's schtasks /create: %q, want exit 0", s)
+		}
+		// Certain: runner b's COM route registered its task, which shows the
+		// COM calls themselves work.
+		if s := c.Program.Routes["com"]; !ok(s) || !strings.Contains(s, "RegisterTask=0x0") {
+			t.Errorf("runner b's COM route: %q, want exit 0 with RegisterTask=0x0", s)
+		}
+		// Certain: the deny was set on both Tasks folders, and the
+		// descriptor read with it set holds a's deny entry.
+		for i, f := range folders {
+			set := "not set"
+			if i < len(denies) {
+				set = denies[i].set
+			}
+			if set != "ok" {
+				t.Errorf("%s: deny_set %q, want ok", f, set)
+			}
+			if found, _ := p4DenyEntry(with[f], ua.SID); !found {
+				t.Errorf("%s: no deny entry for runner a in the descriptor read with the deny: %s", f, with[f])
+			}
 		}
 	})
 }
