@@ -3,6 +3,7 @@
 package run
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,6 +56,11 @@ func TestServiceRulesOnDisk(t *testing.T) {
 // owner Administrators): CI's runner is one; elsewhere the test skips.
 func TestServiceRulesAdminFolder(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
+		// On CI the runner is elevated: a skip there would hide that the
+		// case never ran.
+		if os.Getenv("CI") != "" {
+			t.Fatal("CI runs this test elevated, and this process isn't")
+		}
 		t.Skip("needs an elevated administrator (CI's Windows runner)")
 	}
 	serviceRulesOn(t)
@@ -101,5 +107,42 @@ func TestServiceRulesAdminFolder(t *testing.T) {
 	set(dir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200af;;;BU)")
 	if _, err := CheckRunPaths([]string{dir}); err == nil || !strings.Contains(err.Error(), "S-1-5-32-545") {
 		t.Errorf("a folder Users can add to: %v", err)
+	}
+}
+
+// The token check refuses under a service SID without the service rules,
+// and steps aside once they are set.
+func TestServiceTokenGuard(t *testing.T) {
+	old := processUser
+	t.Cleanup(func() { processUser = old })
+	processUser = func() (string, error) { return "S-1-5-80-1-2-3-4-5", nil }
+	if _, err := writable(t.TempDir(), false); err == nil || !strings.Contains(err.Error(), "runs as a service") {
+		t.Fatalf("a service SID without the rules: %v", err)
+	}
+	serviceRulesOn(t)
+	if err := serviceTokenGuard(); err != nil {
+		t.Fatalf("with the rules: %v", err)
+	}
+	serviceRules.Store(false)
+	processUser = func() (string, error) { return "S-1-5-21-1-2-3-1001", nil }
+	if err := serviceTokenGuard(); err != nil {
+		t.Fatalf("a user: %v", err)
+	}
+}
+
+// Under the service rules a batch file that fails the check is refused,
+// whatever the (service's) symbolic-link capability says.
+func TestServiceRulesBatchNoFallback(t *testing.T) {
+	old, oldCheck := symlinkCapable, checkProgram
+	t.Cleanup(func() { symlinkCapable, checkProgram = old, oldCheck })
+	symlinkCapable = func() (bool, error) { return false, nil }
+	checkProgram = func(string) error { return errors.New("can be changed by S-1-5-11") }
+	serviceRulesOn(t)
+	if err := batchMayRun(`C:\x\t.cmd`); !errors.Is(err, ErrProgramNotFound) || !strings.Contains(err.Error(), "S-1-5-11") {
+		t.Fatalf("%v", err)
+	}
+	serviceRules.Store(false)
+	if err := batchMayRun(`C:\x\t.cmd`); err != nil {
+		t.Fatalf("same-account mode, not capable: %v", err)
 	}
 }

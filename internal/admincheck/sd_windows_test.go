@@ -7,19 +7,16 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
-
-	"github.com/vettid/vettid-agent/internal/channel"
 )
 
-// The rights of internal/run's walk: any change for the object itself, only
-// what replaces it for a folder above.
+// The rights of internal/run's walk.
 const (
-	ownRights    = 0x2 | 0x4 | 0x40 | 0x10 | 0x100 | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER
-	parentRights = 0x40 | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER
+	ownRights    = ChangeRights
+	parentRights = ReplaceRights
 )
 
-// A service SID like the connector's own (NT SERVICE\vettid-agent-x).
-var serviceSID = channel.ServiceSID("vettid-agent-x")
+// A service SID of the connector's form (NT SERVICE\<name>, S-1-5-80-...).
+const serviceSID = "S-1-5-80-1271035375-2958424543-3290713473-3466393013-1528346127"
 
 func sd(t *testing.T, sddl string) *windows.SECURITY_DESCRIPTOR {
 	t.Helper()
@@ -28,12 +25,6 @@ func sd(t *testing.T, sddl string) *windows.SECURITY_DESCRIPTOR {
 		t.Fatalf("%s: %v", sddl, err)
 	}
 	return d
-}
-
-func TestTrustedInstallerSID(t *testing.T) {
-	if got := channel.ServiceSID("TrustedInstaller"); got != TrustedInstallerSID {
-		t.Fatalf("%s, want %s", got, TrustedInstallerSID)
-	}
 }
 
 func TestAdminOnly(t *testing.T) {
@@ -60,6 +51,12 @@ func TestAdminOnly(t *testing.T) {
 		{"owned by a user, OWNER RIGHTS inherit-only", "O:S-1-5-21-1-2-3-1001D:P" + admins + "(A;OICIIO;0x1200a9;;;OW)", ownRights, "is owned by"},
 		{"owned by a user, OWNER RIGHTS may change the access", "O:S-1-5-21-1-2-3-1001D:P" + admins + "(A;;WD;;;OW)", ownRights, "can be changed by S-1-3-4"},
 		{"no access list", "O:BAD:NO_ACCESS_CONTROL", ownRights, "has no access list"},
+		{"no access list present", "O:BA", ownRights, "has no access list"},
+		{"users may add a folder (0x4 alone)", "O:BAD:P" + admins + "(A;;0x4;;;BU)", ownRights, "can be changed by S-1-5-32-545"},
+		{"users may take ownership, as a parent", "O:BAD:P" + admins + "(A;;WO;;;BU)", parentRights, "can be changed by S-1-5-32-545"},
+		{"users may delete it, as a parent", "O:BAD:P" + admins + "(A;;SD;;;BU)", parentRights, "can be changed by S-1-5-32-545"},
+		{"users may write extended attributes", "O:BAD:P" + admins + "(A;;0x10;;;BU)", ownRights, "can be changed by S-1-5-32-545"},
+		{"users may write attributes", "O:BAD:P" + admins + "(A;;0x100;;;BU)", ownRights, "can be changed by S-1-5-32-545"},
 		{"an empty access list", "O:BAD:P", ownRights, ""},
 		{"a conditional entry", "O:BAD:P" + admins + "(XA;;FA;;;WD;(WIN://SYSAPPID Contains \"x\"))", ownRights, "doesn't know"},
 		{"an object entry", "O:BAD:P" + admins + "(OA;;CC;bf967aba-0de6-11d0-a285-00aa003049e2;;BU)", ownRights, "doesn't know"},

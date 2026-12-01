@@ -21,27 +21,16 @@ type genericMapping struct {
 	GenericRead, GenericWrite, GenericExecute, GenericAll uint32
 }
 
-// Rights over a directory that let its holder change which program a name
-// in it finds: add a file or directory, delete or rename an entry, delete
-// the directory, or change its access or owner.
+// The rights over a program or a folder that let their holder change which
+// program a name in it finds (AGENT-PLAN §4.9): admincheck's ChangeRights
+// for the object itself, ReplaceRights for a folder above it. Among the
+// first are FILE_WRITE_ATTRIBUTES, with which a link can be set on the file
+// where the user may make links, and FILE_WRITE_EA, its extended
+// attributes. (chosen; not in the spec)
 const (
-	fileAddFile         = 0x0002
-	fileAddSubdirectory = 0x0004
-	fileDeleteChild     = 0x0040
-	maximumAllowed      = 0x02000000
-
-	fileWriteEA         = 0x0010
-	fileWriteAttributes = 0x0100
-
-	// fileWriteAttributes and fileWriteEA too: with the first a link can be
-	// set on the file (where the user may make links), with the second its
-	// extended attributes changed. (chosen; not in the spec)
-	dirRights = fileAddFile | fileAddSubdirectory | fileDeleteChild | fileWriteEA | fileWriteAttributes |
-		windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER
-	// For a parent, adding entries doesn't change this path (every user may
-	// create folders in C:\), but renaming or deleting one does.
-	// (chosen; not in the spec)
-	parentRights = fileDeleteChild | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER
+	maximumAllowed = 0x02000000
+	dirRights      = admincheck.ChangeRights
+	parentRights   = admincheck.ReplaceRights
 )
 
 // writable reports whether the connector's own user (its token, with its
@@ -71,14 +60,23 @@ func serviceTokenGuard() error {
 	if serviceRules.Load() {
 		return nil
 	}
-	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	sid, err := processUser()
 	if err != nil {
 		return fmt.Errorf("can't be checked: the connector's account can't be read: %w", err)
 	}
-	if strings.HasPrefix(u.User.Sid.String(), "S-1-5-80-") {
+	if strings.HasPrefix(sid, "S-1-5-80-") {
 		return fmt.Errorf("can't be checked: the connector runs as a service without the separate-account rules")
 	}
 	return nil
+}
+
+// processUser is this process's user SID, replaced by tests of the guard.
+var processUser = func() (string, error) {
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return u.User.Sid.String(), nil
 }
 
 // UseServiceRules puts this package in the separate-account mode's rules
@@ -93,10 +91,33 @@ func UseServiceRules() { serviceRules.Store(true) }
 // is checked for any change (dirRights), a folder above it only for what
 // replaces it (parentRights), as AGENT-PLAN §4.9 says.
 func adminOnlyLevel(dir string, parent bool) error {
-	if err := plainEntry(dir); err != nil {
-		return err
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return fmt.Errorf("is not a valid path")
 	}
-	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+	// One handle, opened on the entry itself (a link is not followed), for
+	// the attributes and the descriptor both: the two describe the same
+	// object, whatever is renamed into the path meanwhile.
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return fmt.Errorf("can't be checked: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return fmt.Errorf("can't be checked: %w", err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("is a junction, link or other reparse point (a OneDrive or deduplicated folder, for example); use a plain local directory")
+	}
+	if filepath.Dir(dir) == dir {
+		if err := fixedLocalDrive(dir); err != nil {
+			return err
+		}
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("its access can't be read: %w", err)

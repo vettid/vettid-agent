@@ -30,6 +30,18 @@ const (
 	genericBits        = windows.GENERIC_READ | windows.GENERIC_WRITE | windows.GENERIC_EXECUTE | windows.GENERIC_ALL
 )
 
+// The rights of the walk in internal/run (AGENT-PLAN §4.9): ChangeRights
+// over a program, its own folder or a --run-path folder (any change: add
+// a file or folder, delete or rename an entry, the extended attributes or
+// attributes, delete it, change its access or owner; for a file, 0x2 and
+// 0x4 are FILE_WRITE_DATA and FILE_APPEND_DATA), ReplaceRights over a
+// folder above them (what replaces it: delete it or an entry, change its
+// access or owner; not adding a folder, which every user may do in C:\).
+const (
+	ChangeRights  = 0x2 | 0x4 | 0x40 | 0x10 | 0x100 | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER
+	ReplaceRights = 0x40 | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER
+)
+
 // mapGeneric replaces a mask's generic bits with the file rights they
 // stand for.
 func mapGeneric(m uint32) uint32 {
