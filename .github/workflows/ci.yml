@@ -202,8 +202,8 @@ jobs:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v -timeout 30m -run 'TestRunnerCleanupProbe$' ./internal/service | tee "$RUNNER_TEMP/probe4.txt"
-          for t in find leftovers station; do t="TestRunnerCleanupProbe/$t"
+          go test -count=1 -v -timeout 75m -run 'TestRunnerCleanupProbe$' ./internal/service | tee "$RUNNER_TEMP/probe4.txt"
+          for t in find leftovers station taskblock; do t="TestRunnerCleanupProbe/$t"
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # internal/state's tests crashed on Windows with an access

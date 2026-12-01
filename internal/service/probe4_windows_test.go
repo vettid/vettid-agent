@@ -28,6 +28,16 @@ package service
 //     service's window station at the same moment, with
 //     setWindowStationEntry (probe2's path), unserialized and serialized;
 //     and keepStationDACL's snapshot and restore across two runs.
+//   - taskblock: whether a deny entry for one runner's SID on the task
+//     folders (System32\Tasks and Windows\Tasks), set by the elevated
+//     test as an installer would, stops that runner registering a
+//     scheduled task: runner a registers by schtasks, by PowerShell
+//     (Register-ScheduledTask), in a new task folder and in an existing
+//     one; the test adds the deny; runner a tries again, and by /xml, by
+//     /ru with and without /np, and by changing its earlier task; runner
+//     b, not denied, registers as a did. The test then removes the deny,
+//     compares the folders' security descriptors with those before, and
+//     deletes the tasks.
 //
 // Each subtest logs its facts as "probe4 <subtest> key="value" …" lines,
 // checks what is certain and records the rest. It runs only with
@@ -70,12 +80,13 @@ var (
 
 // The children's flags.
 var (
-	p4Mode   = flag.String("p4-mode", "", "probe4 child: find-launcher, hide, leftovers-launcher, leftovers, marker")
+	p4Mode   = flag.String("p4-mode", "", "probe4 child: find-launcher, hide, leftovers-launcher, leftovers, marker, taskblock-launcher, taskblock")
 	p4Out    = flag.String("p4-out", "", "probe4 child: where to write its record")
 	p4Exe    = flag.String("p4-exe", "", "probe4 launcher: the program to start")
 	p4SvcSID = flag.String("p4-svcsid", "", "probe4 launcher: the service, named in the program's default DACL")
 	p4Tag    = flag.String("p4-tag", "", "probe4 leftovers: the tag in the names of what it leaves")
 	p4Files  = flag.String("p4-files", "", "probe4 leftovers: the files to write, separated by |")
+	p4Phase  = flag.String("p4-phase", "", "probe4 taskblock: base, deny or control")
 )
 
 // runRunKey is the HKCU Run key, under the user's hive.
@@ -99,6 +110,10 @@ func TestProbe4ChildHelper(t *testing.T) {
 		os.Exit(runP4Leftovers())
 	case "marker":
 		os.Exit(runP4Marker())
+	case "taskblock-launcher":
+		os.Exit(runP4TaskLauncher())
+	case "taskblock":
+		os.Exit(runP4TaskBlock())
 	default:
 		os.Exit(2)
 	}
@@ -364,6 +379,128 @@ func runP4Marker() int {
 	return 9
 }
 
+// p4TBRoutes are the ways a taskblock phase's program registers a task.
+var p4TBRoutes = map[string][]string{
+	"base":    {"schtasks", "powershell", "folder", "subfolder"},
+	"deny":    {"schtasks", "powershell", "folder", "subfolder", "base_folder", "xml", "ru", "ru_np", "change_base"},
+	"control": {"schtasks", "powershell", "folder", "subfolder"},
+}
+
+// p4TBPhases are the taskblock phases, in order.
+var p4TBPhases = []string{"base", "deny", "control"}
+
+// p4TBFolder is the new task folder of a phase's "folder" route.
+func p4TBFolder(tag, phase string) string { return "vettid-p4t-" + tag + "-" + phase }
+
+// p4TBTask is the task path a phase's route registers (base_folder: in
+// the folder the base phase made, which the runner owns; change_base: the
+// base phase's schtasks task, which it changes).
+func p4TBTask(tag, phase, route string) string {
+	switch route {
+	case "folder":
+		return `\` + p4TBFolder(tag, phase) + `\t`
+	case "base_folder":
+		return `\` + p4TBFolder(tag, "base") + `\t2`
+	case "subfolder":
+		return `\Microsoft\vettid-p4t-` + tag + "-" + phase + "-sub"
+	case "change_base":
+		return p4TBTask(tag, "base", "schtasks")
+	}
+	return `\vettid-p4t-` + tag + "-" + phase + "-" + route
+}
+
+// p4TBOut is where a taskblock phase's program writes its record.
+func p4TBOut(dir, tag, phase string) string {
+	return filepath.Join(dir, "taskblock-"+tag+"-"+phase+".json")
+}
+
+// p4TBXML is a task of the caller's own, for schtasks /xml.
+const p4TBXML = `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><TimeTrigger><StartBoundary>2030-01-01T23:59:00</StartBoundary></TimeTrigger></Triggers>
+  <Actions><Exec><Command>cmd.exe</Command></Exec></Actions>
+</Task>
+`
+
+// utf16LE is s in UTF-16LE with a byte order mark, as schtasks reads XML.
+func utf16LE(s string) []byte {
+	u := utf16.Encode([]rune(s))
+	b := make([]byte, 2, 2+2*len(u))
+	b[0], b[1] = 0xff, 0xfe
+	for _, c := range u {
+		b = append(b, byte(c), byte(c>>8))
+	}
+	return b
+}
+
+// p4TBProgram is what a taskblock phase's program did, by route.
+type p4TBProgram struct {
+	User    string            `json:"user"`
+	Account string            `json:"account"`
+	Routes  map[string]string `json:"routes"`
+}
+
+func runP4TaskLauncher() int {
+	var rec p4LeftLauncher
+	restricted, rs, dd := restrictedForService(*p4SvcSID)
+	rec.Restricted, rec.DefaultDACL = rs, dd
+	if restricted != 0 {
+		defer restricted.Close()
+		dir := filepath.Dir(*p4Out)
+		rec.Program = startChild(restricted, *p4Exe, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=taskblock -p4-out="%s" -p4-tag=%s -p4-phase=%s`,
+			p4TBOut(dir, *p4Tag, *p4Phase), *p4Tag, *p4Phase), filepath.Join(dir, "taskblock-"+*p4Tag+"-"+*p4Phase+".log"), 10*time.Minute)
+	}
+	_ = writeJSON(*p4Out, rec)
+	return 0
+}
+
+// runP4TaskBlock is the run's program registering a task by each of its
+// phase's routes.
+func runP4TaskBlock() int {
+	r := p4TBProgram{Routes: map[string]string{}}
+	tok := windows.GetCurrentProcessToken()
+	r.User = readTokenFacts(tok).User
+	if u, err := tok.GetTokenUser(); err != nil {
+		r.Account = "token user: " + err.Error()
+	} else if a, d, _, err := u.User.Sid.LookupAccount(""); err != nil {
+		r.Account = "lookup: " + err.Error()
+	} else {
+		r.Account = d + `\` + a
+	}
+	st := schtasksExe()
+	const d = time.Minute
+	for _, route := range p4TBRoutes[*p4Phase] {
+		tn := p4TBTask(*p4Tag, *p4Phase, route)
+		once := []string{"/create", "/tn", tn, "/sc", "once", "/st", "23:59", "/tr", "cmd.exe", "/f"}
+		switch route {
+		case "schtasks", "folder", "subfolder", "base_folder":
+			r.Routes[route] = p4Run(d, st, once...)
+		case "powershell":
+			r.Routes[route] = p4Run(d, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+				"Register-ScheduledTask -ErrorAction Stop -TaskName '"+strings.TrimPrefix(tn, `\`)+
+					"' -Action (New-ScheduledTaskAction -Execute cmd.exe) -Trigger (New-ScheduledTaskTrigger -Once -At 23:59) | Out-Null; 'registered'")
+		case "xml":
+			x := filepath.Join(filepath.Dir(*p4Out), "taskblock-"+*p4Tag+".xml")
+			if err := os.WriteFile(x, utf16LE(p4TBXML), 0o600); err != nil {
+				r.Routes[route] = "xml file: " + err.Error()
+			} else {
+				r.Routes[route] = p4Run(d, st, "/create", "/tn", tn, "/xml", x, "/f")
+			}
+		case "ru":
+			// No /rp: schtasks asks for a password on a console it has not.
+			r.Routes[route] = p4Run(d, st, slices.Concat(once, []string{"/ru", r.Account})...)
+		case "ru_np":
+			r.Routes[route] = p4Run(d, st, slices.Concat(once, []string{"/ru", r.Account, "/np"})...)
+		case "change_base":
+			r.Routes[route] = p4Run(d, st, "/change", "/tn", tn, "/st", "23:58")
+		}
+	}
+	if writeJSON(*p4Out, r) != nil {
+		return 5
+	}
+	return 0
+}
+
 // keyName is a registry key's kernel name (NtQueryKey, KeyNameInformation).
 func keyName(k registry.Key) string {
 	buf := make([]byte, 4096)
@@ -384,12 +521,14 @@ func keyName(k registry.Key) string {
 type probe4Config struct {
 	Out   string               `json:"out"`
 	Exe   string               `json:"exe"`
-	Mode  string               `json:"mode"` // find, leftovers, station
+	Mode  string               `json:"mode"` // find, leftovers, station, taskblock
 	Users map[string]probeUser `json:"users"`
 	Tag   string               `json:"tag,omitempty"`
 	Files []string             `json:"files,omitempty"`
-	Ready string               `json:"ready,omitempty"` // find: the processes, for the administrator
-	Done  string               `json:"done,omitempty"`  // find: the administrator has looked
+	Ready string               `json:"ready,omitempty"` // find: the processes, for the administrator; taskblock: the base run is done
+	Done  string               `json:"done,omitempty"`  // find: the administrator has looked; taskblock: the deny is set
+	// Wait is how long the test waits for the service's record (0: 15m).
+	Wait time.Duration `json:"-"`
 }
 
 // p4Seen is what the service finds of one process.
@@ -481,6 +620,22 @@ type probe4Result struct {
 	Find       *p4FindResult    `json:"find,omitempty"`
 	Left       *p4LeftResult    `json:"leftovers,omitempty"`
 	Station    *p4StationResult `json:"station,omitempty"`
+	TaskBlock  *p4TBResult      `json:"taskblock,omitempty"`
+}
+
+// p4TBRun is one taskblock phase's run.
+type p4TBRun struct {
+	Start        string         `json:"start"`
+	LauncherExit string         `json:"launcher_exit"`
+	Launcher     p4LeftLauncher `json:"launcher"`
+	ProgramRead  string         `json:"program_read"`
+	Program      p4TBProgram    `json:"program"`
+}
+
+type p4TBResult struct {
+	Setup string             `json:"setup"`
+	Admin string             `json:"admin_wait"`
+	Runs  map[string]p4TBRun `json:"runs"` // base and deny (runner a), control (runner b)
 }
 
 // TestRunnerCleanupProbeHelper is the service, run by the SCM.
@@ -520,6 +675,8 @@ func (p *probe4Service) Execute(_ []string, _ <-chan svc.ChangeRequest, s chan<-
 			res.Left = runP4Left(p.c)
 		case "station":
 			res.Station = runP4Station(p.c)
+		case "taskblock":
+			res.TaskBlock = runP4TBService(p.c)
 		}
 	}()
 	_ = writeJSON(p.c.Out, res)
@@ -1012,6 +1169,70 @@ func runP4Left(c probe4Config) *p4LeftResult {
 	return r
 }
 
+// p4TBRunOnce runs one taskblock phase as u: the launcher in its job,
+// its restricted program registering tasks.
+func p4TBRunOnce(c probe4Config, u probeUser, desk, phase string) p4TBRun {
+	var r p4TBRun
+	out := filepath.Join(u.OutDir, "taskblock-launcher-"+phase+".json")
+	pi, job, start := p4Start(u, c.Exe, desk, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=taskblock-launcher -p4-out="%s" -p4-exe="%s" -p4-svcsid=%s -p4-tag=%s -p4-phase=%s`,
+		out, c.Exe, serviceSIDString(), c.Tag, phase))
+	r.Start = start
+	if start != "ok" {
+		return r
+	}
+	defer func() {
+		_ = windows.TerminateJobObject(job, 1)
+		windows.CloseHandle(job)
+		windows.CloseHandle(pi.Process)
+		windows.CloseHandle(pi.Thread)
+	}()
+	if ev, _ := windows.WaitForSingleObject(pi.Process, uint32((11 * time.Minute).Milliseconds())); ev != windows.WAIT_OBJECT_0 {
+		r.LauncherExit = "did not end within 11m"
+	} else {
+		var code uint32
+		_ = windows.GetExitCodeProcess(pi.Process, &code)
+		r.LauncherExit = fmt.Sprintf("exit %#x", code)
+	}
+	if b, err := os.ReadFile(out); err == nil {
+		_ = json.Unmarshal(b, &r.Launcher)
+	}
+	if b, err := os.ReadFile(p4TBOut(u.OutDir, c.Tag, phase)); err != nil {
+		r.ProgramRead = err.Error()
+	} else {
+		r.ProgramRead = errString(json.Unmarshal(b, &r.Program))
+	}
+	return r
+}
+
+func runP4TBService(c probe4Config) *p4TBResult {
+	r := &p4TBResult{Runs: map[string]p4TBRun{}}
+	a, b := c.Users["a"], c.Users["b"]
+	desk, done, setup := p4Desktop([]string{a.SID, b.SID})
+	r.Setup = setup
+	if setup != "ok" {
+		return r
+	}
+	defer done()
+	r.Runs["base"] = p4TBRunOnce(c, a, desk, "base")
+	// The administrator sets the deny for a, then answers.
+	if err := writeJSON(c.Ready, map[string]string{"phase": "base"}); err != nil {
+		r.Admin = "ready: " + err.Error()
+	} else {
+		r.Admin = "no answer in 3m"
+		for end := time.Now().Add(3 * time.Minute); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+			if _, err := os.Stat(c.Done); err == nil {
+				r.Admin = "ok"
+				break
+			}
+		}
+	}
+	if r.Admin == "ok" {
+		r.Runs["deny"] = p4TBRunOnce(c, a, desk, "deny")
+	}
+	r.Runs["control"] = p4TBRunOnce(c, b, desk, "control")
+	return r
+}
+
 // stationSDDL is the window station's DACL in SDDL.
 func stationSDDL(ws windows.Handle) string {
 	sd, err := windows.GetSecurityInfo(ws, windows.SE_WINDOW_OBJECT, windows.DACL_SECURITY_INFORMATION)
@@ -1213,8 +1434,12 @@ func runProbe4Service(t *testing.T, m *mgr.Mgr, name string, svcSID *windows.SID
 	if err := s.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	wait := cfg.Wait
+	if wait == 0 {
+		wait = 15 * time.Minute
+	}
 	var rec []byte
-	for end := time.Now().Add(15 * time.Minute); ; time.Sleep(500 * time.Millisecond) {
+	for end := time.Now().Add(wait); ; time.Sleep(500 * time.Millisecond) {
 		if during != nil && during() {
 			during = nil
 		}
@@ -1305,6 +1530,90 @@ func p4AdminLook(t *testing.T, targets map[string]uint32) {
 	}
 }
 
+// p4TBMask is the deny entry's access mask on the task folders. 0x116 is
+// FILE_ADD_FILE (= FILE_WRITE_DATA, 0x2), FILE_ADD_SUBDIRECTORY
+// (= FILE_APPEND_DATA, 0x4), FILE_WRITE_EA (0x10) and FILE_WRITE_ATTRIBUTES
+// (0x100): every specific right in the FILE_GENERIC_WRITE (W) that
+// Authenticated Users hold on System32\Tasks, so none of that grant is
+// left to the runner. WRITE_DAC (0x40000) is added so the full control a
+// runner holds by CREATOR OWNER on a task folder it made earlier does not
+// let it edit that folder's list (an owner's implicit WRITE_DAC is not
+// stopped by a deny entry). Not denied: READ_CONTROL and SYNCHRONIZE (in
+// W too; reading is not registering), DELETE and FILE_DELETE_CHILD (a
+// runner removing its own tasks is wanted). The entry inherits to
+// subfolders only (CI): it reaches the existing task folders and leaves
+// the task files' lists alone.
+const p4TBMask = 0x40116
+
+// p4SDDL is a path's owner, group and DACL in SDDL, or the error.
+func p4SDDL(path string) string {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return sd.String()
+}
+
+// p4Deny is a deny entry set on one folder, and what undoes it.
+type p4Deny struct {
+	path      string
+	sd        *windows.SECURITY_DESCRIPTOR // holds dacl's memory
+	dacl      *windows.ACL                 // the folder's DACL before; nil: nothing to put back
+	protected bool
+	set       string // "ok", or why the entry was not set
+}
+
+func (d *p4Deny) protection() windows.SECURITY_INFORMATION {
+	if d.protected {
+		return windows.PROTECTED_DACL_SECURITY_INFORMATION
+	}
+	return windows.UNPROTECTED_DACL_SECURITY_INFORMATION
+}
+
+// p4SetDeny adds (D;CI;p4TBMask;;;sid) to path's DACL by
+// SetNamedSecurityInfo, keeping the DACL before for undo.
+func p4SetDeny(path string, sid *windows.SID) *p4Deny {
+	d := &p4Deny{path: path}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		d.set = "GetNamedSecurityInfo: " + err.Error()
+		return d
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		d.set = "DACL: " + err.Error()
+		return d
+	}
+	ctl, _, err := sd.Control()
+	if err != nil {
+		d.set = "Control: " + err.Error()
+		return d
+	}
+	d.sd, d.protected = sd, ctl&windows.SE_DACL_PROTECTED != 0
+	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
+		AccessPermissions: p4TBMask, AccessMode: windows.DENY_ACCESS, Inheritance: windows.SUB_CONTAINERS_ONLY_INHERIT,
+		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_USER, TrusteeValue: windows.TrusteeValueFromSID(sid)},
+	}}, dacl)
+	if err != nil {
+		d.set = "SetEntriesInAcl: " + err.Error()
+		return d
+	}
+	// From here the folder may have changed, even on an error: undo puts
+	// the DACL before back.
+	d.dacl = dacl
+	d.set = errString(windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|d.protection(), nil, nil, acl, nil))
+	return d
+}
+
+// undo puts the folder's DACL before back.
+func (d *p4Deny) undo() string {
+	if d.dacl == nil {
+		return "nothing to put back"
+	}
+	return errString(windows.SetNamedSecurityInfo(d.path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|d.protection(), nil, nil, d.dacl, nil))
+}
+
 // TestRunnerCleanupProbe: see the file's comment.
 func TestRunnerCleanupProbe(t *testing.T) {
 	if os.Getenv(otherUserEnv) != "1" {
@@ -1351,8 +1660,8 @@ func TestRunnerCleanupProbe(t *testing.T) {
 			t.Errorf("removing %s: %v", dir, err)
 		}
 	})
-	fSID, lSID, sSID := channel.ServiceSID(name+"f"), channel.ServiceSID(name+"l"), channel.ServiceSID(name+"s")
-	protectDir(t, dir, "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;"+fSID+")(A;OICI;0x1301bf;;;"+lSID+")(A;OICI;0x1301bf;;;"+sSID+")(A;OICI;0x1200a9;;;BU)")
+	fSID, lSID, sSID, tSID := channel.ServiceSID(name+"f"), channel.ServiceSID(name+"l"), channel.ServiceSID(name+"s"), channel.ServiceSID(name+"t")
+	protectDir(t, dir, "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;"+fSID+")(A;OICI;0x1301bf;;;"+lSID+")(A;OICI;0x1301bf;;;"+sSID+")(A;OICI;0x1301bf;;;"+tSID+")(A;OICI;0x1200a9;;;BU)")
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -1627,6 +1936,163 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		}
 		if r.FinalHasA || r.FinalHasB {
 			t.Errorf("the station's final access list names a runner: %s", r.Final)
+		}
+	})
+
+	t.Run("taskblock", func(t *testing.T) {
+		ua := newShapedUser(t, dir, tSID, bGrants, bDenies, false)
+		ub := newShapedUser(t, dir, tSID, bGrants, bDenies, false)
+		tag := randHex(4)
+		sys, err := windows.GetSystemDirectory()
+		if err != nil {
+			t.Fatal(err)
+		}
+		win, err := windows.GetSystemWindowsDirectory()
+		if err != nil {
+			t.Fatal(err)
+		}
+		folders := []string{filepath.Join(sys, "Tasks"), filepath.Join(win, "Tasks")}
+		// An existing task folder the CI entry reaches: recorded.
+		sub := filepath.Join(sys, "Tasks", "Microsoft")
+		all := append(slices.Clone(folders), sub)
+		before, with, after := map[string]string{}, map[string]string{}, map[string]string{}
+		for _, f := range all {
+			before[f] = p4SDDL(f)
+		}
+		st := schtasksExe()
+		ok := func(s string) bool { return strings.HasPrefix(s, "exit 0:") }
+		// Every task and task folder of the phases, removed as the
+		// administrator: path and what its removal did.
+		removeTasks := func() [][2]string {
+			var out [][2]string
+			seen := map[string]bool{}
+			for _, ph := range p4TBPhases {
+				for _, rt := range p4TBRoutes[ph] {
+					tn := p4TBTask(tag, ph, rt)
+					if seen[tn] {
+						continue
+					}
+					seen[tn] = true
+					if ok(p4Run(time.Minute, st, "/query", "/tn", tn)) {
+						out = append(out, [2]string{tn, p4Run(time.Minute, st, "/delete", "/tn", tn, "/f")})
+					}
+				}
+			}
+			for _, ph := range p4TBPhases {
+				f := p4TBFolder(tag, ph)
+				out = append(out, [2]string{`\` + f, p4Run(time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+					"$s = New-Object -ComObject Schedule.Service; $s.Connect(); try { $s.GetFolder('\\').DeleteFolder('"+f+"', 0); 'deleted' } catch { 'not deleted: ' + $_.Exception.Message }")})
+			}
+			return out
+		}
+		t.Cleanup(func() {
+			endProcessesUnder(t, dir)
+			_ = removeTasks()
+		})
+
+		// The deny and its undoing. undo runs once: called below, and as the
+		// cleanup registered last (so first) if the test stops before.
+		var denies []*p4Deny
+		restored := map[string]string{}
+		var undoOnce sync.Once
+		undo := func() {
+			undoOnce.Do(func() {
+				for _, d := range denies {
+					restored[d.path] = d.undo()
+				}
+				for _, f := range all {
+					after[f] = p4SDDL(f)
+				}
+				for i, f := range all {
+					set, rest := "not set", restored[f]
+					if i < len(denies) {
+						set = denies[i].set
+					}
+					if f == sub {
+						set, rest = "inherited", "inherited"
+					}
+					p4Fact(t, "taskblock", "folder", f, "deny_set", set, "restore", rest, "sddl_before", before[f], "sddl_with_deny", with[f],
+						"sddl_after", after[f], "identical", strconv.FormatBool(before[f] == after[f]))
+				}
+				for _, f := range folders {
+					if strings.HasPrefix(before[f], "error:") {
+						t.Errorf("%s: reading its security descriptor before: %s", f, before[f])
+					}
+					if before[f] != after[f] {
+						t.Errorf("%s: security descriptor not restored:\nbefore %s\nafter  %s", f, before[f], after[f])
+					}
+				}
+			})
+		}
+		asid := mustSID(t, ua.SID)
+		ready, done := filepath.Join(dir, "taskblock-ready.json"), filepath.Join(dir, "taskblock-admin.json")
+		during := func() bool {
+			if _, err := os.Stat(ready); err != nil {
+				return false
+			}
+			t.Cleanup(undo)
+			for _, f := range folders {
+				denies = append(denies, p4SetDeny(f, asid))
+			}
+			for _, f := range all {
+				with[f] = p4SDDL(f)
+			}
+			if err := os.WriteFile(done, []byte("{}"), 0o600); err != nil {
+				t.Errorf("the administrator's answer: %v", err)
+			}
+			return true
+		}
+		res := runProbe4Service(t, m, name+"t", mustSID(t, tSID), dir, exe,
+			probe4Config{Exe: exe, Mode: "taskblock", Users: map[string]probeUser{"a": ua, "b": ub}, Tag: tag, Ready: ready, Done: done, Wait: 40 * time.Minute}, during)
+
+		// With the deny still set: are the base phase's tasks there?
+		for _, rt := range p4TBRoutes["base"] {
+			q := p4Run(time.Minute, st, "/query", "/tn", p4TBTask(tag, "base", rt))
+			p4Fact(t, "taskblock", "base_task", rt, "admin_query_after_deny_phase", q, "there", strconv.FormatBool(ok(q)))
+		}
+		undo()
+		for _, x := range removeTasks() {
+			p4Fact(t, "taskblock", "admin_remove", x[0], "result", x[1])
+		}
+
+		r := res.TaskBlock
+		if r == nil {
+			t.Fatal("no taskblock record")
+		}
+		p4Fact(t, "taskblock", "setup", r.Setup, "admin_wait", r.Admin, "deny_ace", fmt.Sprintf("(D;CI;%#x;;;%s)", p4TBMask, ua.SID),
+			"runner_a", ua.SID, "runner_b", ub.SID)
+		for _, ph := range p4TBPhases {
+			x := r.Runs[ph]
+			p4Fact(t, "taskblock", "run", ph, "start", x.Start, "launcher_exit", x.LauncherExit, "restricted", x.Launcher.Restricted,
+				"default_dacl", x.Launcher.DefaultDACL, "program_start", x.Launcher.Program.Start, "program_exit", x.Launcher.Program.Exit,
+				"program_output", x.Launcher.Program.Output, "program_read", x.ProgramRead, "program_user", x.Program.User, "program_account", x.Program.Account)
+		}
+		for _, rt := range p4TBRoutes["deny"] {
+			base, hasBase := r.Runs["base"].Program.Routes[rt]
+			deny, hasDeny := r.Runs["deny"].Program.Routes[rt]
+			blocked := "no baseline"
+			switch {
+			case !hasDeny:
+				blocked = "not tried"
+			case hasBase && ok(base):
+				blocked = strconv.FormatBool(!ok(deny))
+			case hasBase:
+				blocked = "baseline failed"
+			}
+			p4Fact(t, "taskblock", "route", rt, "a_base", base, "a_deny", deny, "a_deny_succeeded", strconv.FormatBool(ok(deny)),
+				"b_control", r.Runs["control"].Program.Routes[rt], "blocked", blocked)
+		}
+		// Certain: runner b, never denied, registers a task by schtasks.
+		// Whether the deny blocked a's routes is recorded above.
+		if r.Setup != "ok" {
+			t.Fatalf("setup %q", r.Setup)
+		}
+		c := r.Runs["control"]
+		if c.ProgramRead != "ok" || c.Program.User != ub.SID {
+			t.Errorf("runner b's program: read %q, user %q, want %s", c.ProgramRead, c.Program.User, ub.SID)
+		}
+		if s := c.Program.Routes["schtasks"]; !ok(s) {
+			t.Errorf("runner b's schtasks /create: %q, want exit 0", s)
 		}
 	})
 }
