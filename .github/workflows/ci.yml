@@ -231,7 +231,7 @@ jobs:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v -timeout 75m -run 'TestRunnerCleanupProbe/(find|leftovers|station|taskblock)$' ./internal/service | tee "$RUNNER_TEMP/probe4a.txt"
+          go test -count=1 -v -timeout 75m -run '^TestRunnerCleanupProbe$/^(find|leftovers|station|taskblock)$' ./internal/service | tee "$RUNNER_TEMP/probe4a.txt"
           for t in find leftovers station taskblock; do t="TestRunnerCleanupProbe/$t"
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4a.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
@@ -245,7 +245,7 @@ jobs:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v -timeout 75m -run 'TestRunnerCleanupProbe/(escape|tempdir|logonsid|taskstree|peruser)$' ./internal/service | tee "$RUNNER_TEMP/probe4b.txt"
+          go test -count=1 -v -timeout 75m -run '^TestRunnerCleanupProbe$/^(escape|tempdir|logonsid|taskstree|peruser)$' ./internal/service | tee "$RUNNER_TEMP/probe4b.txt"
           for t in escape tempdir logonsid taskstree peruser; do t="TestRunnerCleanupProbe/$t"
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4b.txt" || { echo "::error::$t did not pass"; exit 1; }
           done

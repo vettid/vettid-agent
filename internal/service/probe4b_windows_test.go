@@ -510,18 +510,20 @@ func runP4TempSvc(c probe4Config) *p4TempResult {
 // ===========================================================================
 
 // p4Target is a process (and its main thread) a prober is told to open.
+// Bypass is set only for a sacrificial copy no other prober touches, so
+// the WRITE_DAC rewrite never mutates a target others still probe.
 type p4Target struct {
-	Label string `json:"label"`
-	PID   uint32 `json:"pid"`
-	TID   uint32 `json:"tid"`
+	Label  string `json:"label"`
+	PID    uint32 `json:"pid"`
+	TID    uint32 `json:"tid"`
+	Bypass bool   `json:"bypass"`
 }
 
 // p4LogonCmd is what the service asks a logonsid program to do.
 type p4LogonCmd struct {
-	Lock     string     `json:"lock"` // "", "plain", "ownerrights"
-	File     string     `json:"file"`
-	Targets  []p4Target `json:"targets"`
-	WriteDAC bool       `json:"write_dac"` // attempt the WRITE_DAC rewrite bypass
+	Lock    string     `json:"lock"` // "", "plain", "ownerrights"
+	File    string     `json:"file"`
+	Targets []p4Target `json:"targets"`
 }
 
 // p4OpenProbe is what a prober found trying to open one target's process
@@ -546,10 +548,11 @@ type p4LogonProg struct {
 	User             string                 `json:"user"`
 	LogonSID         string                 `json:"logon_sid"`
 	InRestricting    string                 `json:"logon_sid_restricting"`
+	RestrictingList  string                 `json:"restricting_sids"`
 	DefaultDACL      string                 `json:"default_dacl"`
 	DefaultHasSID    string                 `json:"default_has_logon_sid"`
-	ProcessDACL      string                 `json:"process_dacl_as_created"`
-	ThreadDACL       string                 `json:"thread_dacl_as_created"`
+	ProcessDACL      string                 `json:"process_sd_as_created"`
+	ThreadDACL       string                 `json:"thread_sd_as_created"`
 	Locked           string                 `json:"lock_result,omitempty"`
 	ProcessDACLAfter string                 `json:"process_dacl_after_lock,omitempty"`
 	FileOpen         string                 `json:"file_open,omitempty"`
@@ -573,28 +576,34 @@ func logonSIDOf(tok windows.Token) string {
 	return "none"
 }
 
-// inRestrictingSIDs reports whether sid is among tok's restricting SIDs,
-// with the restricting-SID count made explicit.
-func inRestrictingSIDs(tok windows.Token, sid string) string {
+// restrictingSIDs returns (membership of logonSID with count, and the full
+// list with whether userSID is among them). A restricted token's access
+// check needs a SID in both the groups and the restricting list.
+func restrictingSIDs(tok windows.Token, logonSID, userSID string) (string, string) {
 	var n uint32
 	_ = windows.GetTokenInformation(tok, windows.TokenRestrictedSids, nil, 0, &n)
 	if n == 0 {
-		return "false (restricting_count=0)"
+		return "false (restricting_count=0)", "none"
 	}
 	buf := make([]byte, n)
 	if err := windows.GetTokenInformation(tok, windows.TokenRestrictedSids, &buf[0], n, &n); err != nil {
-		return "error: " + err.Error()
+		return "error: " + err.Error(), "error: " + err.Error()
 	}
 	g := (*windows.Tokengroups)(unsafe.Pointer(&buf[0]))
-	count := 0
-	found := false
+	var sids []string
+	logonIn, userIn := false, false
 	for _, grp := range g.AllGroups() {
-		count++
-		if grp.Sid.String() == sid {
-			found = true
+		s := grp.Sid.String()
+		sids = append(sids, s)
+		if s == logonSID {
+			logonIn = true
+		}
+		if s == userSID {
+			userIn = true
 		}
 	}
-	return fmt.Sprintf("%t (restricting_count=%d)", found, count)
+	return fmt.Sprintf("%t (restricting_count=%d)", logonIn, len(sids)),
+		fmt.Sprintf("%s user_in=%t", strings.Join(sids, ","), userIn)
 }
 
 // defaultDACLString returns the token's default DACL in SDDL and whether
@@ -621,38 +630,51 @@ func defaultDACLString(tok windows.Token, sid string) (string, string) {
 	return s, strconv.FormatBool(strings.Contains(s, sid))
 }
 
-// daclOf returns an object handle's DACL in SDDL.
-func daclOf(h windows.Handle) string {
-	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+// sdOf reads an object handle's owner and DACL as SDDL.
+func sdOf(h windows.Handle) string {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err.Error()
 	}
 	return sd.String()
 }
 
-// p4LockToSID sets this process's and its current thread's DACL to grant
-// only sid (and SYSTEM), protected. The "ownerrights" variant adds an
-// OWNER RIGHTS entry limited to sync/query, which removes the owner's
-// implicit rights (its WRITE_DAC and READ_CONTROL). It returns the result
-// and the process DACL after.
-func p4LockToSID(sid, variant string) (string, string) {
+// lockDACL builds a protected DACL granting only sid and SYSTEM. The
+// "ownerrights" variant adds an OWNER RIGHTS entry that replaces the
+// owner's implicit rights with sync and query only. The owner-rights mask
+// is object-specific: 0x101000 on a process is SYNCHRONIZE|
+// PROCESS_QUERY_LIMITED_INFORMATION; on a thread the query-limited right
+// is 0x800, so 0x100800 is used, since 0x1000 means something else there.
+func lockDACL(sid, variant string, mask uint32) (*windows.ACL, error) {
 	sddl := "D:P(A;;0x1fffff;;;" + sid + ")(A;;0x1fffff;;;SY)"
 	if variant == "ownerrights" {
-		sddl += "(A;;0x101000;;;OW)"
+		sddl += fmt.Sprintf("(A;;%#x;;;OW)", mask)
 	}
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
-		return err.Error(), ""
+		return nil, err
 	}
 	dacl, _, err := sd.DACL()
+	return dacl, err
+}
+
+// p4LockToSID sets this process's and its current thread's DACL to grant
+// only sid (and SYSTEM), protected, in the given variant. It returns the
+// result and the process owner+DACL after.
+func p4LockToSID(sid, variant string) (string, string) {
+	pdacl, err := lockDACL(sid, variant, 0x101000)
+	if err != nil {
+		return err.Error(), ""
+	}
+	tdacl, err := lockDACL(sid, variant, 0x100800)
 	if err != nil {
 		return err.Error(), ""
 	}
 	perr := windows.SetSecurityInfo(windows.CurrentProcess(), windows.SE_KERNEL_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, pdacl, nil)
 	terr := windows.SetSecurityInfo(windows.CurrentThread(), windows.SE_KERNEL_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
-	return "process=" + errString(perr) + " thread=" + errString(terr), daclOf(windows.CurrentProcess())
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, tdacl, nil)
+	return "process=" + errString(perr) + " thread=" + errString(terr), sdOf(windows.CurrentProcess())
 }
 
 // p4ThreadsOf lists the thread ids of pid (toolhelp).
@@ -694,9 +716,11 @@ func p4WriteDACBypass(pid uint32, selfUser string) string {
 }
 
 // p4ProbeTarget opens tg's process by several masks, its main thread, and
-// counts how many of its threads it may open for SET_CONTEXT; when doBypass
-// and WRITE_DAC is granted it also tries the WRITE_DAC rewrite.
-func p4ProbeTarget(tg p4Target, selfUser string, doBypass bool) p4OpenProbe {
+// counts how many of its threads it may open for SET_CONTEXT; when the
+// target is a sacrificial copy (tg.Bypass) and WRITE_DAC is granted it also
+// rewrites the DACL to prove the owner bypass. The rewrite runs only on a
+// copy no other prober touches.
+func p4ProbeTarget(tg p4Target, selfUser string) p4OpenProbe {
 	pr := p4OpenProbe{Label: tg.Label, PID: tg.PID}
 	pr.VMRWDupQuery = p4OpenAs(windows.PROCESS_VM_READ|windows.PROCESS_VM_WRITE|windows.PROCESS_DUP_HANDLE|windows.PROCESS_QUERY_INFORMATION, tg.PID)
 	pr.WriteDACRead = p4OpenAs(windows.WRITE_DAC|windows.READ_CONTROL, tg.PID)
@@ -709,7 +733,7 @@ func p4ProbeTarget(tg p4Target, selfUser string, doBypass bool) p4OpenProbe {
 			pr.ThreadsOK++
 		}
 	}
-	if doBypass && pr.WriteDACRead == "ok" {
+	if tg.Bypass && pr.WriteDACRead == "ok" {
 		pr.WriteDACBypass = p4WriteDACBypass(tg.PID, selfUser)
 	}
 	return pr
@@ -717,7 +741,11 @@ func p4ProbeTarget(tg p4Target, selfUser string, doBypass bool) p4OpenProbe {
 
 // setTokenDefaultDACLLogon sets tok's default DACL (that of the processes
 // and threads it creates) to the logon SID and SYSTEM, with an OWNER
-// RIGHTS entry that removes the owner's implicit rights.
+// RIGHTS entry that removes the owner's implicit rights. One default DACL
+// seeds both process and thread objects, so the OW mask 0x101000 is used
+// (SYNCHRONIZE|0x1000: on a thread 0x1000 is not THREAD_QUERY_LIMITED_
+// INFORMATION (0x800); it grants only a reserved bit there, which is
+// harmless, the point being that the owner gets no write right).
 func setTokenDefaultDACLLogon(tok windows.Token, logonSID string) string {
 	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;" + logonSID + ")(A;;GA;;;SY)(A;;0x101000;;;OW)")
 	if err != nil {
@@ -787,10 +815,10 @@ func runP4LogonProg() int {
 	tok := windows.GetCurrentProcessToken()
 	r := p4LogonProg{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, Probes: map[string]p4OpenProbe{}}
 	r.LogonSID = logonSIDOf(tok)
-	r.InRestricting = inRestrictingSIDs(tok, r.LogonSID)
+	r.InRestricting, r.RestrictingList = restrictingSIDs(tok, r.LogonSID, r.User)
 	r.DefaultDACL, r.DefaultHasSID = defaultDACLString(tok, r.LogonSID)
-	r.ProcessDACL = daclOf(windows.CurrentProcess())
-	r.ThreadDACL = daclOf(windows.CurrentThread())
+	r.ProcessDACL = sdOf(windows.CurrentProcess())
+	r.ThreadDACL = sdOf(windows.CurrentThread())
 	_ = writeJSON(*p4Out, r)
 	cmd := filepath.Join(filepath.Dir(*p4Exe), "logonsid-cmd-"+*p4Label+".txt")
 	locked, opened := false, false
@@ -816,7 +844,7 @@ func runP4LogonProg() int {
 				r.FolderList = p4ListDir(filepath.Dir(c.File))
 			}
 			for _, tg := range c.Targets {
-				r.Probes[tg.Label] = p4ProbeTarget(tg, r.User, c.WriteDAC)
+				r.Probes[tg.Label] = p4ProbeTarget(tg, r.User)
 			}
 			_ = writeJSON(*p4Out, r)
 		}
@@ -863,9 +891,11 @@ func runP4LogonLauncher() int {
 			windows.CloseHandle(pi.Process)
 		}
 		if *p4Label == "2" {
-			start("2")
-			start("2ow")
-			start("2b")
+			start("2")    // plain self-lock, probed by others
+			start("2ow")  // OWNER RIGHTS self-lock, probed by others
+			start("2b")   // unlocked control
+			start("2d")   // sacrificial plain copy: only the WRITE_DAC bypass
+			start("2owd") // sacrificial OWNER RIGHTS copy for the bypass
 			// 2c inherits a token default DACL of the logon SID only; set it
 			// after the others, so only 2c gets it.
 			rec.DefaultDACLSet = setTokenDefaultDACLLogon(restricted, rec.LogonSID)
@@ -907,6 +937,7 @@ type p4LogonResult struct {
 	FileSDDL   string                        `json:"secret_file_sddl"`
 	FolderMake string                        `json:"secret_folder_make"`
 	FileWrite  string                        `json:"secret_file_write"`
+	FileDACL   string                        `json:"secret_file_set_dacl"`
 	LockAck    string                        `json:"lock_ack"`
 }
 
@@ -933,7 +964,7 @@ func runP4LogonSvc(c probe4Config) *p4LogonResult {
 			return
 		}
 		alive = append(alive, live{pi, job})
-		for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		for end := time.Now().Add(45 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
 			if bb, err := os.ReadFile(out); err == nil {
 				var x p4LogonLauncherRec
 				if json.Unmarshal(bb, &x) == nil && x.LogonSID != "" {
@@ -961,17 +992,17 @@ func runP4LogonSvc(c probe4Config) *p4LogonResult {
 	}()
 	readProg := func(u probeUser, label string, needOpen bool) {
 		path := filepath.Join(u.OutDir, "logonsid-prog-"+label+".json")
-		for end := time.Now().Add(90 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		for end := time.Now().Add(45 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
 			if bb, err := os.ReadFile(path); err == nil {
 				var x p4LogonProg
-				if json.Unmarshal(bb, &x) == nil && x.LogonSID != "" && (!needOpen || x.FileOpen != "") {
+				if json.Unmarshal(bb, &x) == nil && x.LogonSID != "" && (!needOpen || len(x.Probes) > 0) {
 					r.Progs[label] = x
 					return
 				}
 			}
 		}
 	}
-	progLabels := []string{"1", "2", "2ow", "2b", "2c", "3", "b"}
+	progLabels := []string{"1", "2", "2ow", "2b", "2c", "2d", "2owd", "3", "b"}
 	userOf := func(lb string) probeUser {
 		if lb == "b" {
 			return rb
@@ -987,7 +1018,7 @@ func runP4LogonSvc(c probe4Config) *p4LogonResult {
 	}
 	waitLocked := func(lb string) {
 		path := filepath.Join(ra.OutDir, "logonsid-prog-"+lb+".json")
-		for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		for end := time.Now().Add(45 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
 			if bb, err := os.ReadFile(path); err == nil {
 				var x p4LogonProg
 				if json.Unmarshal(bb, &x) == nil && x.Locked != "" {
@@ -997,12 +1028,17 @@ func runP4LogonSvc(c probe4Config) *p4LogonResult {
 			}
 		}
 	}
-	// Programs 2 (plain) and 2ow (OWNER RIGHTS) lock themselves; wait for the
-	// acks before the others open them.
+	// 2 and 2d lock plain, 2ow and 2owd lock with OWNER RIGHTS; wait for the
+	// acks before the others open them. 2d and 2owd are the sacrificial
+	// copies the WRITE_DAC rewrite runs against, so the bypass never mutates
+	// a target other programs probe.
 	writeCmd("2", p4LogonCmd{Lock: "plain"})
+	writeCmd("2d", p4LogonCmd{Lock: "plain"})
 	writeCmd("2ow", p4LogonCmd{Lock: "ownerrights"})
-	waitLocked("2")
-	waitLocked("2ow")
+	writeCmd("2owd", p4LogonCmd{Lock: "ownerrights"})
+	for _, lb := range []string{"2", "2d", "2ow", "2owd"} {
+		waitLocked(lb)
+	}
 	r.LockAck = r.Progs["2"].Locked
 	prog2 := r.Progs["2"]
 	folder := filepath.Join(filepath.Dir(c.Exe), "logonsid-secret-"+c.Tag)
@@ -1026,26 +1062,28 @@ func runP4LogonSvc(c probe4Config) *p4LogonResult {
 				windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 			r.FolderMake = errString(e3)
 			if e3 == nil {
-				_ = windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
-					windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+				r.FileDACL = errString(windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
+					windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
 			}
 		}
 		r.FolderSDDL = p4SDDL(folder)
 		r.FileSDDL = p4SDDL(file)
 	}
-	target := func(lb string) p4Target {
+	target := func(lb string, bypass bool) p4Target {
 		p := r.Progs[lb]
-		return p4Target{Label: lb, PID: p.PID, TID: p.TID}
+		return p4Target{Label: lb, PID: p.PID, TID: p.TID, Bypass: bypass}
 	}
-	locked := []p4Target{target("2"), target("2ow"), target("2b"), target("2c")}
-	// Logon #1 probes every logon-#2 program (2b unlocked is the baseline),
-	// tries the WRITE_DAC rewrite, and opens the secret file. Runner B and a
-	// third logon of runner A probe the plain-locked one. Logon #2's own
-	// unlocked program (2b) is the positive control.
-	writeCmd("1", p4LogonCmd{File: file, Targets: locked, WriteDAC: true})
-	writeCmd("3", p4LogonCmd{File: file, Targets: []p4Target{target("2")}})
-	writeCmd("b", p4LogonCmd{File: file, Targets: []p4Target{target("2")}})
-	writeCmd("2b", p4LogonCmd{File: file, Targets: []p4Target{target("2")}})
+	// Logon #1 probes the locked programs (2b unlocked is the baseline) and
+	// opens the secret file; the WRITE_DAC rewrite runs only against the
+	// sacrificial copies 2d (plain) and 2owd (OWNER RIGHTS), which no other
+	// program probes. Runner B and a third logon of runner A probe the
+	// plain-locked one. Logon #2's own unlocked program (2b) is the control.
+	probed := []p4Target{target("2", false), target("2ow", false), target("2b", false), target("2c", false),
+		target("2d", true), target("2owd", true)}
+	writeCmd("1", p4LogonCmd{File: file, Targets: probed})
+	writeCmd("3", p4LogonCmd{File: file, Targets: []p4Target{target("2", false)}})
+	writeCmd("b", p4LogonCmd{File: file, Targets: []p4Target{target("2", false)}})
+	writeCmd("2b", p4LogonCmd{File: file, Targets: []p4Target{target("2", false)}})
 	for _, lb := range []string{"1", "2b", "3", "b"} {
 		readProg(userOf(lb), lb, true)
 	}
@@ -1313,6 +1351,12 @@ func p4KillByUser(sid string) int {
 		}
 	}
 	return n
+}
+
+// deleteProfileListKey removes the ProfileList\<SID> registry entry a
+// failed DeleteProfileW can leave behind.
+func deleteProfileListKey(sid string) string {
+	return errString(registry.DeleteKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+sid))
 }
 
 // dirSizeMB is path's recursive size in whole MB (0 on any error).

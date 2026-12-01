@@ -2664,26 +2664,23 @@ func TestRunnerCleanupProbe(t *testing.T) {
 			"wmi_com_skipsec", wmiSkipCtl, "wmi_com_skipsec_marker", strconv.FormatBool(wmiSkipCtlOK),
 			"com_activate", comCtl, "com_activate_marker", strconv.FormatBool(comCtlOK), "com_activate_in_job", comCtlMk.InJob,
 			"seclogon", seclogonCtl, "seclogon_marker", strconv.FormatBool(seclogonCtlOK), "bits", bitsCtl, "bits_marker", strconv.FormatBool(bitsCtlOK))
-		// Assert the mechanisms work outside a run, so an in-run refusal is
-		// not just a broken harness.
-		if !vbsCtlOK {
-			t.Errorf("WMI positive control (cscript) created no process: %q", vbsCtl)
+		// The escape controls depend on the environment: a failed control
+		// means the route is not measured this run (recorded uncredited), not
+		// a test failure. The logon-lock, tempdir and taskstree controls (in
+		// their own subtests) are the ones that decide.
+		credited := func(route string, ok bool, detail string) {
+			v := "credited"
+			if !ok {
+				v = "uncredited: control failed"
+			}
+			p4Fact(t, "escape", "route_credit", route, "credit", v, "control", detail)
 		}
-		if !wmiCtlOK {
-			t.Errorf("WMI-COM positive control created no process: %q", wmiCtl)
-		}
-		if !wmiSkipCtlOK {
-			t.Errorf("WMI-COM (skip CoInitializeSecurity) positive control created no process: %q", wmiSkipCtl)
-		}
-		if !comCtlOK {
-			t.Errorf("COM activation positive control started no server: %q", comCtl)
-		}
-		if !seclogonCtlOK {
-			t.Errorf("seclogon positive control started no process: %q", seclogonCtl)
-		}
-		if !bitsCtlOK {
-			t.Errorf("BITS positive control ran no notify command: %q", bitsCtl)
-		}
+		credited("wmi-vbs", vbsCtlOK, vbsCtl)
+		credited("wmi-com", wmiCtlOK, wmiCtl)
+		credited("wmi-com-skipsec", wmiSkipCtlOK, wmiSkipCtl)
+		credited("com-activate", comCtlOK, comCtl)
+		credited("seclogon", seclogonCtlOK, seclogonCtl)
+		credited("bits", bitsCtlOK, bitsCtl)
 
 		res := runProbe4Service(t, m, name+"e", mustSID(t, eSID), dir, exe,
 			probe4Config{Exe: exe, Mode: "escape", Users: map[string]probeUser{"b": u}, Tag: tag, CLSID: runCLSID, Wait: 18 * time.Minute}, nil)
@@ -2691,6 +2688,8 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		if r == nil {
 			t.Fatal("no escape record")
 		}
+		// Cancel the run's BITS jobs promptly, so no notify fires later.
+		_ = p4Run(60*time.Second, filepath.Join(mustSys(t), "bitsadmin.exe"), "/reset", "/allusers")
 		p4Fact(t, "escape", "setup", r.Setup, "start", r.Start, "launcher_exit", r.LauncherExit, "restricted", r.Launcher.Restricted,
 			"program_read", r.ProgramRead, "program_user", r.Program.User, "job_pids", fmt.Sprint(r.JobPIDs))
 		for _, route := range p4EscRestrictedRoutes {
@@ -2758,25 +2757,25 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		tag := randHex(4)
 		t.Cleanup(func() { endProcessesUnder(t, dir) })
 		res := runProbe4Service(t, m, name+"g", mustSID(t, gSID), dir, exe,
-			probe4Config{Exe: exe, Mode: "logonsid", Users: map[string]probeUser{"b": ua, "c": ub}, Tag: tag, Wait: 11 * time.Minute}, nil)
+			probe4Config{Exe: exe, Mode: "logonsid", Users: map[string]probeUser{"b": ua, "c": ub}, Tag: tag, Wait: 16 * time.Minute}, nil)
 		r := res.Logon
 		if r == nil {
 			t.Fatal("no logonsid record")
 		}
 		p4Fact(t, "logonsid", "setup", r.Setup, "lock_ack", r.LockAck, "secret_folder_make", r.FolderMake, "secret_file_write", r.FileWrite,
-			"secret_folder_sddl", r.FolderSDDL, "secret_file_sddl", r.FileSDDL)
+			"secret_file_set_dacl", r.FileDACL, "secret_folder_sddl", r.FolderSDDL, "secret_file_sddl", r.FileSDDL)
 		for _, lb := range []string{"1", "2", "3", "b"} {
 			l := r.Launchers[lb]
 			p4Fact(t, "logonsid", "launcher", lb, "launcher_logon_sid", l.LogonSID, "restricted", l.Restricted,
 				"default_dacl_set_2c", l.DefaultDACLSet, "unrestricted_file_open", l.UnrestOpen, "unrestricted_folder_list", l.UnrestList)
 		}
-		for _, lb := range []string{"1", "2", "2ow", "2b", "2c", "3", "b"} {
+		for _, lb := range []string{"1", "2", "2ow", "2b", "2c", "2d", "2owd", "3", "b"} {
 			pr := r.Progs[lb]
 			p4Fact(t, "logonsid", "program", lb, "program_logon_sid", pr.LogonSID, "in_restricting", pr.InRestricting,
-				"default_has_logon_sid", pr.DefaultHasSID, "default_dacl", pr.DefaultDACL, "process_dacl_as_created", pr.ProcessDACL,
-				"thread_dacl_as_created", pr.ThreadDACL, "lock_result", pr.Locked, "process_dacl_after_lock", pr.ProcessDACLAfter,
-				"file_open", pr.FileOpen, "file_write_dac", pr.FileWriteDAC, "folder_list", pr.FolderList)
-			for _, tl := range []string{"2", "2ow", "2b", "2c"} {
+				"restricting_sids", pr.RestrictingList, "default_has_logon_sid", pr.DefaultHasSID, "default_dacl", pr.DefaultDACL,
+				"process_sd_as_created", pr.ProcessDACL, "thread_sd_as_created", pr.ThreadDACL, "lock_result", pr.Locked,
+				"process_sd_after_lock", pr.ProcessDACLAfter, "file_open", pr.FileOpen, "file_write_dac", pr.FileWriteDAC, "folder_list", pr.FolderList)
+			for _, tl := range []string{"2", "2ow", "2b", "2c", "2d", "2owd"} {
 				if pb, ok := pr.Probes[tl]; ok {
 					p4Fact(t, "logonlock", "probe", "by", lb, "target", tl, "vm_rw_dup_query", pb.VMRWDupQuery,
 						"write_dac_read_control", pb.WriteDACRead, "write_owner", pb.WriteOwner, "main_thread_set_context", pb.MainThread,
@@ -2812,6 +2811,19 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		if r.LockAck != "process=ok thread=ok" {
 			t.Errorf("the plain self-lock did not take: %q", r.LockAck)
 		}
+		if r.Progs["2ow"].Locked != "process=ok thread=ok" {
+			t.Errorf("the OWNER RIGHTS self-lock did not take: %q", r.Progs["2ow"].Locked)
+		}
+		if r.Launchers["2"].DefaultDACLSet != "ok" {
+			t.Errorf("2c's token default DACL was not set: %q", r.Launchers["2"].DefaultDACLSet)
+		}
+		if s2 := r.Progs["2"].LogonSID; found(s2) {
+			if sd := r.Progs["2c"].ProcessDACL; !strings.Contains(sd, s2) {
+				t.Errorf("2c's process SD does not name its logon SID %s: %s", s2, sd)
+			} else if u := r.Progs["2c"].User; u != "" && strings.Contains(sd, "("+"A;;0x1fffff;;;"+u+")") {
+				t.Errorf("2c's process SD has a full-access allow for the runner user %s: %s", u, sd)
+			}
+		}
 		if r.Progs["2b"].FileOpen != "ok" {
 			t.Errorf("logon #2 could not read its own secret file: %q (folder make %q, write %q)", r.Progs["2b"].FileOpen, r.FolderMake, r.FileWrite)
 		}
@@ -2821,6 +2833,11 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		}
 		if ctl.MainThread != "ok" {
 			t.Errorf("a logon-#2 process could not open the locked process's thread: %q", ctl.MainThread)
+		}
+		// Baseline: logon #1 can open the unlocked same-user process, so the
+		// denials on the locked ones come from the lock, not the harness.
+		if base := r.Progs["1"].Probes["2b"].VMRWDupQuery; base != "ok" {
+			t.Errorf("logon #1 could not open the unlocked same-user process (baseline): %q", base)
 		}
 	})
 

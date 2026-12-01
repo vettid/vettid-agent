@@ -518,8 +518,10 @@ func deleteProfile(t *testing.T, sid string) {
 		mb = dirSizeMB(folder)
 	}
 	err := tryDeleteProfile(sid, 30*time.Second)
-	// If DeleteProfileW left the folder, remove it so the disk is freed.
-	fallback := 0
+	// If DeleteProfileW left the folder, remove it so the disk is freed; a
+	// failed DeleteProfileW also leaves the ProfileList registry entry, so
+	// delete that too and record it.
+	fallback, listLeft, listDel := 0, 0, ""
 	if folder != "" {
 		if _, serr := os.Stat(folder); serr == nil {
 			if os.RemoveAll(folder) == nil {
@@ -527,13 +529,18 @@ func deleteProfile(t *testing.T, sid string) {
 			}
 		}
 	}
+	if err != nil && fallback == 1 {
+		listLeft = 1
+		listDel = deleteProfileListKey(sid)
+	}
 	gone := folder == ""
 	if folder != "" {
 		if _, serr := os.Stat(folder); errors.Is(serr, os.ErrNotExist) {
 			gone = true
 		}
 	}
-	t.Logf("probe profile sid=%q folder=%q size_mb=%d killed=%d profile_deleted=%q profile_fallback=%d", sid, folder, mb, killed, errString(err), fallback)
+	t.Logf("probe profile sid=%q folder=%q size_mb=%d killed=%d profile_deleted=%q profile_fallback=%d profile_list_entry_left=%d profile_list_delete=%q",
+		sid, folder, mb, killed, errString(err), fallback, listLeft, listDel)
 	if !gone {
 		t.Errorf("profile %s (%s) still present after DeleteProfileW (%v) and fallback remove", sid, folder, err)
 	}
