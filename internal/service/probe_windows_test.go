@@ -510,8 +510,21 @@ func protectDir(t *testing.T, path, sddl string) {
 // a profile is unloaded a little after its last process ends, so it is
 // tried for 30 s, and a failure is reported.
 func deleteProfile(t *testing.T, sid string) {
-	if err := tryDeleteProfile(sid, 30*time.Second); err != nil {
+	folder := profileFolder(sid)
+	var mb int64
+	if folder != "" {
+		mb = dirSizeMB(folder)
+	}
+	err := tryDeleteProfile(sid, 30*time.Second)
+	t.Logf("probe profile sid=%q folder=%q size_mb=%d profile_deleted=%q", sid, folder, mb, errString(err))
+	if err != nil {
 		t.Errorf("DeleteProfile %s: %v", sid, err)
+	}
+	// If DeleteProfileW left the folder, remove it so the disk is freed.
+	if folder != "" {
+		if _, serr := os.Stat(folder); serr == nil {
+			_ = os.RemoveAll(folder)
+		}
 	}
 }
 

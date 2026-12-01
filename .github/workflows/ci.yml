@@ -198,30 +198,66 @@ jobs:
       - name: disk space before the cleanup probe
         if: runner.os == 'Windows' && !cancelled()
         shell: pwsh
-        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}}
+        # Drives, then the immediate subfolders of C:\Users and
+        # C:\ProgramData, the Windows Error Reporting store and the Go build
+        # cache, so the probe's growth is attributable.
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue'
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}}
+          function Show-Folder($label, $path) {
+            if (-not (Test-Path -LiteralPath $path)) { "$label ${path}: (absent)"; return }
+            $s = (Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            "$label ${path}: {0:N2} GB" -f ($s / 1GB)
+          }
+          function Show-Subfolders($path) {
+            if (-not (Test-Path -LiteralPath $path)) { return }
+            foreach ($c in Get-ChildItem -LiteralPath $path -Directory -Force -ErrorAction SilentlyContinue) { Show-Folder '  sub' $c.FullName }
+          }
+          $users = Join-Path $env:SystemDrive 'Users'
+          "== $users =="; Show-Subfolders $users
+          "== $env:ProgramData =="; Show-Subfolders $env:ProgramData
+          Show-Folder 'WER' (Join-Path $env:ProgramData 'Microsoft\Windows\WER')
+          $gc = (& go env GOCACHE); Show-Folder 'GOCACHE' $gc
       - name: runner cleanup probe, verbose
         if: runner.os == 'Windows'
-        # go test's -timeout (75m) fires first and prints where it stood;
-        # this leaves room for the build.
-        timeout-minutes: 85
+        # go test's -timeout (110m) fires first and prints where it stood;
+        # this leaves room for the build. Worst case about 90m (the first
+        # round's ~61m plus escape ~10m, tempdir ~5m, logonsid ~9m,
+        # taskstree ~3m, peruser ~1m, each with the service's ~30s stop).
+        timeout-minutes: 120
         shell: bash
         env:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v -timeout 75m -run 'TestRunnerCleanupProbe$' ./internal/service | tee "$RUNNER_TEMP/probe4.txt"
-          for t in find leftovers station taskblock; do t="TestRunnerCleanupProbe/$t"
+          go test -count=1 -v -timeout 110m -run 'TestRunnerCleanupProbe$' ./internal/service | tee "$RUNNER_TEMP/probe4.txt"
+          for t in find leftovers station taskblock escape tempdir logonsid taskstree peruser; do t="TestRunnerCleanupProbe/$t"
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: disk space after the cleanup probe
         if: runner.os == 'Windows' && !cancelled()
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'SilentlyContinue'
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}}
           foreach ($d in @($env:RUNNER_TEMP, $env:ProgramData, (Join-Path $env:windir 'Temp'), (Join-Path $env:SystemDrive 'Users'))) {
             $sz = (Get-ChildItem -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
             "{0}: {1:N2} GB" -f $d, ($sz / 1GB)
           }
+          function Show-Folder($label, $path) {
+            if (-not (Test-Path -LiteralPath $path)) { "$label ${path}: (absent)"; return }
+            $s = (Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            "$label ${path}: {0:N2} GB" -f ($s / 1GB)
+          }
+          function Show-Subfolders($path) {
+            if (-not (Test-Path -LiteralPath $path)) { return }
+            foreach ($c in Get-ChildItem -LiteralPath $path -Directory -Force -ErrorAction SilentlyContinue) { Show-Folder '  sub' $c.FullName }
+          }
+          $users = Join-Path $env:SystemDrive 'Users'
+          "== $users =="; Show-Subfolders $users
+          "== $env:ProgramData =="; Show-Subfolders $env:ProgramData
+          Show-Folder 'WER' (Join-Path $env:ProgramData 'Microsoft\Windows\WER')
+          $gc = (& go env GOCACHE); Show-Folder 'GOCACHE' $gc
       # internal/state's tests crashed on Windows with an access
       # violation (0xc0000005) and no Go trace. Run 10 more times,
       # verbosely, with GOTRACEBACK=wer, so a crash says where; the

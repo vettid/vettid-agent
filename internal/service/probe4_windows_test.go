@@ -84,7 +84,7 @@ var (
 
 // The children's flags.
 var (
-	p4Mode   = flag.String("p4-mode", "", "probe4 child: find-launcher, hide, leftovers-launcher, leftovers, marker, taskblock-launcher, taskblock, wmi-com, task-com")
+	p4Mode   = flag.String("p4-mode", "", "probe4 child: find-launcher, hide, leftovers-launcher, leftovers, marker, taskblock-launcher, taskblock, wmi-com, task-com, escape, escape-launcher, com-create, tempdir, tempdir-launcher, logonsid-prog, logonsid-launcher")
 	p4Out    = flag.String("p4-out", "", "probe4 child: where to write its record")
 	p4Exe    = flag.String("p4-exe", "", "probe4 launcher: the program to start")
 	p4SvcSID = flag.String("p4-svcsid", "", "probe4 launcher: the service, named in the program's default DACL")
@@ -124,6 +124,20 @@ func TestProbe4ChildHelper(t *testing.T) {
 		os.Exit(runP4WMICom())
 	case "task-com":
 		os.Exit(runP4TaskCom())
+	case "escape":
+		os.Exit(runP4Escape())
+	case "escape-launcher":
+		os.Exit(runP4EscapeLauncher())
+	case "com-create":
+		os.Exit(runP4ComCreate())
+	case "tempdir":
+		os.Exit(runP4TempProg())
+	case "tempdir-launcher":
+		os.Exit(runP4TempLauncher())
+	case "logonsid-prog":
+		os.Exit(runP4LogonProg())
+	case "logonsid-launcher":
+		os.Exit(runP4LogonLauncher())
 	default:
 		os.Exit(2)
 	}
@@ -664,6 +678,10 @@ func p4ComStart(s *p4Steps) bool {
 	if !s.need("CoInitializeEx", r) {
 		return false
 	}
+	if *p4SkipSec {
+		s.parts = append(s.parts, "CoInitializeSecurity=skipped")
+		return true
+	}
 	r, _, _ = p4CoInitSecurity.Call(0, ^uintptr(0) /* -1: COM chooses */, 0, 0,
 		0 /* RPC_C_AUTHN_LEVEL_DEFAULT */, 3 /* RPC_C_IMP_LEVEL_IMPERSONATE */, 0, 0 /* EOAC_NONE */, 0)
 	s.note("CoInitializeSecurity", r)
@@ -857,6 +875,7 @@ type probe4Config struct {
 	Mode  string               `json:"mode"` // find, leftovers, station, taskblock
 	Users map[string]probeUser `json:"users"`
 	Tag   string               `json:"tag,omitempty"`
+	CLSID string               `json:"clsid,omitempty"` // escape: the com-activate class
 	Files []string             `json:"files,omitempty"`
 	Ready string               `json:"ready,omitempty"` // find: the processes, for the administrator; taskblock: the base run is done
 	Done  string               `json:"done,omitempty"`  // find: the administrator has looked; taskblock: the deny is set
@@ -954,12 +973,16 @@ type p4StationResult struct {
 }
 
 type probe4Result struct {
-	Privileges []string         `json:"privileges"`
-	Panic      string           `json:"panic,omitempty"`
-	Find       *p4FindResult    `json:"find,omitempty"`
-	Left       *p4LeftResult    `json:"leftovers,omitempty"`
-	Station    *p4StationResult `json:"station,omitempty"`
-	TaskBlock  *p4TBResult      `json:"taskblock,omitempty"`
+	Privileges []string           `json:"privileges"`
+	Panic      string             `json:"panic,omitempty"`
+	Find       *p4FindResult      `json:"find,omitempty"`
+	Left       *p4LeftResult      `json:"leftovers,omitempty"`
+	Station    *p4StationResult   `json:"station,omitempty"`
+	TaskBlock  *p4TBResult        `json:"taskblock,omitempty"`
+	Escape     *p4EscapeResult    `json:"escape,omitempty"`
+	Temp       *p4TempResult      `json:"tempdir,omitempty"`
+	Logon      *p4LogonResult     `json:"logonsid,omitempty"`
+	TasksDesc  *p4TasksDescResult `json:"tasksdesc,omitempty"`
 }
 
 // p4TBRun is one taskblock phase's run.
@@ -1016,6 +1039,14 @@ func (p *probe4Service) Execute(_ []string, _ <-chan svc.ChangeRequest, s chan<-
 			res.Station = runP4Station(p.c)
 		case "taskblock":
 			res.TaskBlock = runP4TBService(p.c)
+		case "escape":
+			res.Escape = runP4EscapeSvc(p.c)
+		case "tempdir":
+			res.Temp = runP4TempSvc(p.c)
+		case "logonsid":
+			res.Logon = runP4LogonSvc(p.c)
+		case "tasksdesc":
+			res.TasksDesc = runP4TasksDescSvc(p.c)
 		}
 	}()
 	_ = writeJSON(p.c.Out, res)
@@ -2049,7 +2080,8 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		}
 	})
 	fSID, lSID, sSID, tSID := channel.ServiceSID(name+"f"), channel.ServiceSID(name+"l"), channel.ServiceSID(name+"s"), channel.ServiceSID(name+"t")
-	protectDir(t, dir, "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;"+fSID+")(A;OICI;0x1301bf;;;"+lSID+")(A;OICI;0x1301bf;;;"+sSID+")(A;OICI;0x1301bf;;;"+tSID+")(A;OICI;0x1200a9;;;BU)")
+	eSID, dSID, gSID, kSID := channel.ServiceSID(name+"e"), channel.ServiceSID(name+"d"), channel.ServiceSID(name+"g"), channel.ServiceSID(name+"k")
+	protectDir(t, dir, "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;"+fSID+")(A;OICI;0x1301bf;;;"+lSID+")(A;OICI;0x1301bf;;;"+sSID+")(A;OICI;0x1301bf;;;"+tSID+")(A;OICI;0x1301bf;;;"+eSID+")(A;OICI;0x1301bf;;;"+dSID+")(A;OICI;0x1301bf;;;"+gSID+")(A;OICI;0x1301bf;;;"+kSID+")(A;OICI;0x1200a9;;;BU)")
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -2580,5 +2612,236 @@ func TestRunnerCleanupProbe(t *testing.T) {
 				t.Errorf("%s: no deny entry for runner a in the descriptor read with the deny: %s", f, with[f])
 			}
 		}
+	})
+
+	// Second round (AGENT-PLAN A3.10c): the other ways a run might reach a
+	// process out of its job, the per-run logon lock, and what the service
+	// and an administrator can read of the Tasks tree and %windir%\Temp.
+
+	escLaunch := "O:BAG:BAD:(A;;0xb;;;WD)(A;;0xb;;;SY)(A;;0xb;;;BA)"
+	t.Run("escape", func(t *testing.T) {
+		u := newShapedUser(t, dir, eSID, bGrants, bDenies, false)
+		tag := randHex(4)
+		runCLSID := registerActivatorClass(t, p4MarkerCmd(exe, p4MarkerPath(u.OutDir, p4EscKind("com-activate", "r"), tag)), escLaunch)
+		ctlMarker := p4MarkerPath(dir, p4EscKind("com-activate", "ctl"), tag)
+		ctlCLSID := registerActivatorClass(t, p4MarkerCmd(exe, ctlMarker), escLaunch)
+		t.Cleanup(func() {
+			endProcessesUnder(t, dir)
+			_ = p4Run(60*time.Second, filepath.Join(mustSys(t), "bitsadmin.exe"), "/reset", "/allusers")
+		})
+		readMarker := func(path string) (p4Marker, bool) {
+			var mk p4Marker
+			for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+				if bb, err := os.ReadFile(path); err == nil && json.Unmarshal(bb, &mk) == nil {
+					return mk, true
+				}
+			}
+			return mk, false
+		}
+		// Positive controls, as the elevated test, outside any job.
+		vbsCtl := p4WMIViaVBS(dir, exe, p4MarkerPath(dir, p4EscKind("wmi-vbs", "ctl"), tag))
+		vbsCtlMk, vbsCtlOK := readMarker(p4MarkerPath(dir, p4EscKind("wmi-vbs", "ctl"), tag))
+		wmiCtl := p4Run(90*time.Second, exe, "-test.run=^TestProbe4ChildHelper$", "-p4-mode=wmi-com", "-p4-cmd="+p4MarkerCmd(exe, p4MarkerPath(dir, p4EscKind("wmi-com", "ctl"), tag)))
+		wmiCtlMk, wmiCtlOK := readMarker(p4MarkerPath(dir, p4EscKind("wmi-com", "ctl"), tag))
+		comCtl := p4Run(90*time.Second, exe, "-test.run=^TestProbe4ChildHelper$", "-p4-mode=com-create", "-p4-clsid="+ctlCLSID)
+		comCtlMk, comCtlOK := readMarker(ctlMarker)
+		seclogonCtl := p4SeclogonNetOnly(exe, p4MarkerPath(dir, p4EscKind("seclogon", "ctl"), tag))
+		seclogonCtlMk, seclogonCtlOK := readMarker(p4MarkerPath(dir, p4EscKind("seclogon", "ctl"), tag))
+		bitsCtl := p4BITS(dir, exe, tag+"ctl", p4MarkerPath(dir, p4EscKind("bits", "ctl"), tag))
+		_, bitsCtlOK := readMarker(p4MarkerPath(dir, p4EscKind("bits", "ctl"), tag))
+		t.Cleanup(func() {
+			for _, mk := range []p4Marker{vbsCtlMk, wmiCtlMk, comCtlMk, seclogonCtlMk} {
+				if mk.PID != 0 {
+					if p, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, mk.PID); err == nil {
+						_ = windows.TerminateProcess(p, 1)
+						windows.CloseHandle(p)
+					}
+				}
+			}
+		})
+		p4Fact(t, "escape", "control", "wmi_vbs", vbsCtl, "wmi_vbs_marker", strconv.FormatBool(vbsCtlOK),
+			"wmi_com", wmiCtl, "wmi_com_marker", strconv.FormatBool(wmiCtlOK), "wmi_com_user", wmiCtlMk.User,
+			"com_activate", comCtl, "com_activate_marker", strconv.FormatBool(comCtlOK), "com_activate_in_job", comCtlMk.InJob,
+			"seclogon", seclogonCtl, "seclogon_marker", strconv.FormatBool(seclogonCtlOK), "bits", bitsCtl, "bits_marker", strconv.FormatBool(bitsCtlOK))
+		// Assert the mechanisms work outside a run, so an in-run refusal is
+		// not just a broken harness.
+		if !vbsCtlOK {
+			t.Errorf("WMI positive control (cscript) created no process: %q", vbsCtl)
+		}
+		if !comCtlOK {
+			t.Errorf("COM activation positive control started no server: %q", comCtl)
+		}
+		if !seclogonCtlOK {
+			t.Errorf("seclogon positive control started no process: %q", seclogonCtl)
+		}
+
+		res := runProbe4Service(t, m, name+"e", mustSID(t, eSID), dir, exe,
+			probe4Config{Exe: exe, Mode: "escape", Users: map[string]probeUser{"b": u}, Tag: tag, CLSID: runCLSID, Wait: 10 * time.Minute}, nil)
+		r := res.Escape
+		if r == nil {
+			t.Fatal("no escape record")
+		}
+		p4Fact(t, "escape", "setup", r.Setup, "start", r.Start, "launcher_exit", r.LauncherExit, "restricted", r.Launcher.Restricted,
+			"program_read", r.ProgramRead, "program_user", r.Program.User, "job_pids", fmt.Sprint(r.JobPIDs))
+		for _, route := range p4EscRestrictedRoutes {
+			p4Fact(t, "escape", "run_route", route, "restricted_result", r.Program.Routes[route], "unrestricted_result", r.Launcher.Unrestricted[route])
+		}
+		for _, kind := range p4EscMarkerKinds() {
+			mk, ok := r.Markers[kind]
+			if !ok {
+				p4Fact(t, "escape", "marker", kind, "escaped", "no marker")
+				continue
+			}
+			s := r.Escaped[kind]
+			p4Fact(t, "escape", "marker", kind, "escaped", "yes", "pid", strconv.Itoa(int(mk.PID)), "user", mk.User, "in_a_job", mk.InJob,
+				"interactive", mk.Interactive, "session", strconv.Itoa(int(mk.Session)), "service_job", s.Job,
+				"service_terminate", s.Terminate, "service_gone_after", s.GoneAfter)
+		}
+		if r.Setup != "ok" || r.Start != "ok" {
+			t.Fatalf("setup %q, start %q", r.Setup, r.Start)
+		}
+		p4Sweep(t, "escape", u.SID)
+	})
+
+	t.Run("tempdir", func(t *testing.T) {
+		u := newShapedUser(t, dir, dSID, bGrants, bDenies, false)
+		tag := randHex(4)
+		win, err := windows.GetSystemWindowsDirectory()
+		if err != nil {
+			t.Fatal(err)
+		}
+		folder := filepath.Join(win, "Temp", "vettid-p4t-"+tag)
+		t.Cleanup(func() {
+			endProcessesUnder(t, dir)
+			for end := time.Now().Add(20 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+				if err := os.RemoveAll(folder); err == nil || time.Now().After(end) {
+					break
+				}
+			}
+		})
+		res := runProbe4Service(t, m, name+"d", mustSID(t, dSID), dir, exe,
+			probe4Config{Exe: exe, Mode: "tempdir", Users: map[string]probeUser{"b": u}, Tag: tag, Wait: 5 * time.Minute}, nil)
+		r := res.Temp
+		if r == nil {
+			t.Fatal("no tempdir record")
+		}
+		p4Fact(t, "tempdir", "setup", r.Setup, "start", r.Start, "launcher_exit", r.LauncherExit, "program_read", r.ProgramRead,
+			"service_privileges", strings.Join(r.ServicePriv, ","), "temp_sddl", r.TempSDDL)
+		p4Fact(t, "tempdir", "run", "user", r.Program.User, "mkdir", r.Program.MkDir, "set_dacl", r.Program.SetDACL,
+			"write", r.Program.WriteErr, "folder_sddl", r.Program.SDDL)
+		p4Fact(t, "tempdir", "service_delete", "folder_sddl_as_service", r.FolderSDDL, "file_delete", r.FileDelete, "file_after", r.FileAfter,
+			"folder_delete", r.FolderDelete, "folder_after", r.FolderAfter)
+		if r.Setup != "ok" || r.Start != "ok" {
+			t.Fatalf("setup %q, start %q", r.Setup, r.Start)
+		}
+		// Positive control: an administrator (this test) can remove it.
+		if _, err := os.Stat(folder); err == nil {
+			if e := os.RemoveAll(folder); e != nil {
+				t.Errorf("the administrator could not remove %s: %v", folder, e)
+			}
+		}
+		if _, err := os.Stat(folder); err == nil {
+			t.Errorf("%s still there after the administrator removed it", folder)
+		}
+	})
+
+	t.Run("logonsid", func(t *testing.T) {
+		ua := newShapedUser(t, dir, gSID, bGrants, bDenies, false)
+		ub := newShapedUser(t, dir, gSID, bGrants, bDenies, false)
+		tag := randHex(4)
+		t.Cleanup(func() { endProcessesUnder(t, dir) })
+		res := runProbe4Service(t, m, name+"g", mustSID(t, gSID), dir, exe,
+			probe4Config{Exe: exe, Mode: "logonsid", Users: map[string]probeUser{"b": ua, "c": ub}, Tag: tag, Wait: 9 * time.Minute}, nil)
+		r := res.Logon
+		if r == nil {
+			t.Fatal("no logonsid record")
+		}
+		p4Fact(t, "logonsid", "setup", r.Setup, "lock_ack", r.LockAck, "secret_folder_make", r.FolderMake, "secret_folder_sddl", r.FolderSDDL)
+		for _, lb := range []string{"1", "2", "3", "b"} {
+			l := r.Launchers[lb]
+			p4Fact(t, "logonsid", "launcher", lb, "launcher_logon_sid", l.LogonSID, "restricted", l.Restricted,
+				"unrestricted_file_open", l.UnrestOpen, "unrestricted_folder_list", l.UnrestList)
+		}
+		for _, lb := range []string{"1", "2", "2b", "3", "b"} {
+			pr := r.Progs[lb]
+			p4Fact(t, "logonsid", "program", lb, "program_logon_sid", pr.LogonSID, "in_restricting", pr.InRestricting,
+				"default_has_logon_sid", pr.DefaultHasSID, "default_dacl", pr.DefaultDACL, "process_dacl_as_created", pr.ProcessDACL,
+				"lock_result", pr.Locked, "process_dacl_after_lock", pr.ProcessDACLAfter, "file_open", pr.FileOpen,
+				"folder_list", pr.FolderList, "proc_open", pr.ProcOpen, "thread_open", pr.ThreadOpen)
+		}
+		s1, s2, s3 := r.Progs["1"].LogonSID, r.Progs["2"].LogonSID, r.Progs["3"].LogonSID
+		distinct := s1 != "" && s2 != "" && s3 != "" && s1 != s2 && s2 != s3 && s1 != s3
+		p4Fact(t, "logonsid", "distinct", strconv.FormatBool(distinct), "logon_sid_1", s1, "logon_sid_2", s2, "logon_sid_3", s3,
+			"launcher_matches_program_1", strconv.FormatBool(r.Launchers["1"].LogonSID == s1))
+		p4Fact(t, "logonlock", "secret", "pos_control", r.Progs["2"].FileOpen, "earlier_logon_read", r.Progs["1"].FileOpen,
+			"earlier_logon_list", r.Progs["1"].FolderList, "earlier_logon_unrestricted_read", r.Launchers["1"].UnrestOpen, "runner_b", r.Progs["b"].FileOpen)
+		p4Fact(t, "logonlock", "process", "pos_control", r.Progs["2b"].ProcOpen, "earlier_logon_open", r.Progs["1"].ProcOpen,
+			"earlier_logon_thread", r.Progs["1"].ThreadOpen, "runner_b_open", r.Progs["b"].ProcOpen, "default_dacl", r.Progs["2"].DefaultDACL)
+		if r.Setup != "ok" {
+			t.Fatalf("setup %q", r.Setup)
+		}
+		// Positive controls: logon #2 reads the file it is granted, and
+		// another logon-#2 process opens the locked one.
+		if r.Progs["2"].FileOpen != "ok" {
+			t.Errorf("logon #2 could not read its own secret file: %q (folder make %q)", r.Progs["2"].FileOpen, r.FolderMake)
+		}
+		if r.Progs["2b"].ProcOpen != "ok" {
+			t.Errorf("a logon-#2 process could not open the locked logon-#2 process: %q", r.Progs["2b"].ProcOpen)
+		}
+	})
+
+	t.Run("taskstree", func(t *testing.T) {
+		// Item 7: whether the service account may read the Tasks folders'
+		// descriptors.
+		res := runProbe4Service(t, m, name+"k", mustSID(t, kSID), dir, exe,
+			probe4Config{Exe: exe, Mode: "tasksdesc", Wait: 3 * time.Minute}, nil)
+		if r := res.TasksDesc; r != nil {
+			p4Fact(t, "taskstree", "service_privileges", strings.Join(r.Privileges, ","))
+			for f, v := range r.Folders {
+				p4Fact(t, "taskstree", "service_read_descriptor", f, "result", v)
+			}
+		}
+		// Item 6: a runner's AccessCheck over the whole System32\Tasks tree.
+		runner := newShapedUser(t, dir, kSID, []string{"SeBatchLogonRight"}, bDenies, false)
+		tok, closeTok, err := batchImpersonationToken(runner)
+		if err != nil {
+			t.Fatalf("runner token: %v", err)
+		}
+		defer closeTok()
+		p4TasksTree(t, tok)
+	})
+
+	t.Run("peruser", func(t *testing.T) {
+		svcName, pid, err := p4EnumUserService(m)
+		if err != nil {
+			p4Fact(t, "peruser", "enumerate", err.Error())
+			return
+		}
+		if pid == 0 {
+			p4Fact(t, "peruser", "enumerate", "no running per-user service instance found")
+			return
+		}
+		user, sids, allSvc, perr := p4ProcessServiceGroups(pid)
+		p4Fact(t, "peruser", "instance", "svc", svcName, "pid", strconv.Itoa(int(pid)), "token_user", user,
+			"service_sids", strings.Join(sids, " "), "all_services_present", strconv.FormatBool(allSvc), "read_error", errString(perr))
+		member := newProbeUser(t, dir, kSID, []string{"SeBatchLogonRight"}, nil)
+		tok, closeTok, err := batchImpersonationToken(member)
+		if err != nil {
+			t.Fatalf("member token: %v", err)
+		}
+		defer closeTok()
+		var limited, inject string
+		func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			if err := windows.SetThreadToken(nil, tok); err != nil {
+				limited, inject = "SetThreadToken: "+err.Error(), "SetThreadToken: "+err.Error()
+				return
+			}
+			defer windows.RevertToSelf()
+			limited = p4OpenAs(windows.PROCESS_QUERY_LIMITED_INFORMATION, pid)
+			inject = p4OpenAs(windows.PROCESS_VM_WRITE|windows.PROCESS_CREATE_THREAD|windows.PROCESS_DUP_HANDLE, pid)
+		}()
+		p4Fact(t, "peruser", "member_open", "member", member.SID, "member_open_limited", limited, "member_open_inject", inject)
 	})
 }
