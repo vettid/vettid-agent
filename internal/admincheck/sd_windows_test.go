@@ -71,16 +71,22 @@ func TestAdminOnly(t *testing.T) {
 	}
 }
 
-// Beside a program (the owner's a, Ground Control #21737): BA, SY, TI,
-// LOCAL SERVICE, NETWORK SERVICE and any Windows service but ours may own
-// a file or hold change rights in it; any user or group, ours, or an
-// unknown SID refuses. The strict check (the program and its folders)
-// takes none of the added ones.
+// Beside a program (the owner's a, Ground Control #21737, and the lead's
+// ruling, #21816): BA, SY, TI, LOCAL SERVICE, NETWORK SERVICE and a single
+// Windows service not in the refused set may own a file or hold change
+// rights in it; any user or group, ALL SERVICES, a refused service (ours,
+// another pairing's connector), a SID under 80 of another shape, or an
+// unknown SID refuses. With no refused set (the services couldn't be
+// listed) every service SID refuses. The strict check (the program and its
+// folders) takes none of the added ones.
 func TestBesideProgram(t *testing.T) {
 	const own = "S-1-5-80-1-2-3-4-5"
 	const other = "S-1-5-80-3893474178-2562712516-324399186-2343250756-2176344804"
+	// NT SERVICE\vettid-agent-x (channel.ServiceSID; admincheck can't
+	// import channel, which imports it).
+	const pairing = "S-1-5-80-2016873172-1994208115-311791448-4116578699-4223417879"
 	const admins = "(A;;FA;;;BA)(A;;FA;;;SY)"
-	beside := BesideProgram(own)
+	beside := BesideProgram(map[string]bool{own: true, pairing: true})
 	for _, sid := range []string{"BA", "SY", TrustedInstallerSID, "LS", "NS", other} {
 		if err := AdminOnlyAllowing(sd(t, "O:"+sid+"D:P"+admins), ownRights, beside); err != nil {
 			t.Errorf("owner %s: %v", sid, err)
@@ -89,12 +95,20 @@ func TestBesideProgram(t *testing.T) {
 			t.Errorf("a change entry for %s: %v", sid, err)
 		}
 	}
-	for _, sid := range []string{own, "S-1-5-21-1-2-3-1001", "BU", "AU", "WD", "IU", "S-1-5-99-1"} {
+	for _, sid := range []string{own, pairing, "S-1-5-80-0", "S-1-5-80-1-2-3-4", "S-1-5-80-1-2-3-4-5-6",
+		"S-1-5-21-1-2-3-1001", "BU", "AU", "WD", "IU", "S-1-5-99-1", "S-1-5-81-1-2-3-4-5"} {
 		if err := AdminOnlyAllowing(sd(t, "O:"+sid+"D:P"+admins), ownRights, beside); err == nil || !strings.Contains(err.Error(), "is owned by") {
 			t.Errorf("owner %s: %v", sid, err)
 		}
 		if err := AdminOnlyAllowing(sd(t, "O:BAD:P"+admins+"(A;;0x2;;;"+sid+")"), ownRights, beside); err == nil || !strings.Contains(err.Error(), "can be changed by") {
 			t.Errorf("a change entry for %s: %v", sid, err)
+		}
+	}
+	closed := BesideProgram(nil)
+	for _, sid := range []string{other, TrustedInstallerSID, "LS", "NS"} {
+		err := AdminOnlyAllowing(sd(t, "O:BAD:P"+admins+"(A;;0x2;;;"+sid+")"), ownRights, closed)
+		if (sid == other) != (err != nil) {
+			t.Errorf("no refused set, a change entry for %s: %v", sid, err)
 		}
 	}
 	for _, sid := range []string{"LS", "NS", other} {

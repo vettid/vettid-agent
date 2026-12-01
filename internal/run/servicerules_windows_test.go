@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/channel"
 )
 
 // serviceRulesOn sets serviceRules with the real check for one test.
@@ -50,7 +52,7 @@ func TestServiceRulesOnDisk(t *testing.T) {
 			if e.IsDir() && e.Type()&os.ModeSymlink == 0 && e.Type()&os.ModeIrregular == 0 {
 				continue
 			}
-			if err := adminOnlyCheck(p, false, admincheck.BesideProgram("")); err != nil {
+			if err := adminOnlyCheck(p, false, admincheck.BesideProgram(refusedServices(""))); err != nil {
 				sd, _ := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT,
 					windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 				t.Logf("refused beside the program: %s: %v; %v", p, err, sd)
@@ -303,21 +305,165 @@ func TestFolderEntriesUnreadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	// OWNER RIGHTS denied READ_CONTROL: not even the owner (this user) can
-	// read the descriptor. It may still delete the file, so the temporary
-	// folder's removal works where the folder grants Modify only.
-	sd, err := windows.SecurityDescriptorFromString("D:P(D;;RC;;;OW)(A;;SD;;;OW)(A;;FA;;;SY)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := windows.SetNamedSecurityInfo(f, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
-		t.Fatal(err)
-	}
+	// read the descriptor. It keeps DELETE and WRITE_DAC, so the access can
+	// be put back before the temporary folder's removal.
+	setDACL(t, f, "D:P(D;;RC;;;OW)(A;;WDSD;;;OW)(A;;FA;;;SY)")
 	if err := folderEntries(dir); err == nil || !strings.Contains(err.Error(), f+", beside the program, can't be checked") {
 		t.Fatalf("%v", err)
+	}
+}
+
+// setDACL gives p the protected access list of sddl, and when the test
+// ends puts back one that grants this user full access, so that the
+// temporary folder can be removed.
+func setDACL(t *testing.T, p, sddl string) {
+	t.Helper()
+	apply := func(sddl string) error {
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			return err
+		}
+		// Through a handle opened for WRITE_DAC alone (NtCreateFile;
+		// CreateFile would add SYNCHRONIZE and FILE_READ_ATTRIBUTES), and
+		// set as it is (SetKernelObjectSecurity): the descriptor itself
+		// may not be readable.
+		name, err := windows.NewNTUnicodeString(`\??\` + p)
+		if err != nil {
+			return err
+		}
+		oa := windows.OBJECT_ATTRIBUTES{ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
+		oa.Length = uint32(unsafe.Sizeof(oa))
+		var h windows.Handle
+		var iosb windows.IO_STATUS_BLOCK
+		if err := windows.NtCreateFile(&h, windows.WRITE_DAC, &oa, &iosb, nil, 0,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
+			windows.FILE_OPEN_REPARSE_POINT, 0, 0); err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		return windows.SetKernelObjectSecurity(h, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, sd)
+	}
+	me := currentUser(t).String()
+	t.Cleanup(func() {
+		if err := apply("D:P(A;;FA;;;" + me + ")"); err != nil {
+			t.Errorf("%s: the access couldn't be put back: %v", p, err)
+		}
+	})
+	if err := apply(sddl); err != nil {
+		t.Fatalf("%s: %v", p, err)
+	}
+}
+
+// currentUser is this process's user SID.
+func currentUser(t *testing.T) *windows.SID {
+	t.Helper()
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.User.Sid
+}
+
+// A file beside the program that Users may only write data into (0x2,
+// FILE_WRITE_DATA) is refused. Elevated, the file is given to
+// Administrators, so the entry is what refuses; as a standard user the
+// file stays this user's, and its owner refuses first.
+func TestFolderEntriesUsersWriteData(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "helper.dll")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	if elevated {
+		ba, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := windows.SetNamedSecurityInfo(f, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, ba, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// This user may read it, so that the descriptor can be read.
+	setDACL(t, f, "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x2;;;BU)(A;;0x1200a9;;;"+currentUser(t).String()+")")
+	want := "is owned by " + currentUser(t).String()
+	if elevated {
+		want = "can be changed by S-1-5-32-545 (access 0x2)"
+	}
+	if err := folderEntries(dir); err == nil || !strings.Contains(err.Error(), f+", beside the program, "+want) {
+		t.Fatalf("%v, want %q", err, want)
+	}
+}
+
+// A file beside the program owned by a user (this one) is refused, though
+// its access list is an administrator's.
+func TestFolderEntriesUserOwned(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "helper.dll")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	me := currentUser(t)
+	if err := windows.SetNamedSecurityInfo(f, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, me, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	setDACL(t, f, "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)")
+	if err := folderEntries(dir); err == nil || !strings.Contains(err.Error(), f+", beside the program, is owned by "+me.String()) {
+		t.Fatalf("%v", err)
+	}
+}
+
+// Under a service SID without the separate-account rules, a pinned program
+// is refused before its path rules run, and a batch file before any check.
+func TestServiceTokenGuardPinnedAndBatch(t *testing.T) {
+	oldUser, oldPlain, oldCheck, oldSym := processUser, checkPlain, checkProgram, symlinkCapable
+	t.Cleanup(func() { processUser, checkPlain, checkProgram, symlinkCapable = oldUser, oldPlain, oldCheck, oldSym })
+	processUser = func() (string, error) { return "S-1-5-80-1-2-3-4-5", nil }
+	checkPlain = func(string) error {
+		t.Error("the path rules ran for a pinned program under a service token")
+		return nil
+	}
+	checkProgram = func(string) error { return nil }
+	symlinkCapable = func() (bool, error) { return false, nil }
+	const prog = `C:\x\tool.exe`
+	if _, err := checked(prog, prog); !errors.Is(err, ErrProgramNotFound) || !strings.Contains(err.Error(), "runs as a service") {
+		t.Errorf("a pinned program: %v", err)
+	}
+	if _, err := checked(prog, ""); !errors.Is(err, ErrProgramNotFound) || !strings.Contains(err.Error(), "runs as a service") {
+		t.Errorf("a program not pinned: %v", err)
+	}
+	if err := batchMayRun(`C:\x\t.cmd`); !errors.Is(err, ErrProgramNotFound) || !strings.Contains(err.Error(), "runs as a service") {
+		t.Errorf("a batch file: %v", err)
+	}
+	processUser = func() (string, error) { return "S-1-5-21-1-2-3-1001", nil }
+	if p, err := checked(prog, ""); err != nil || p != prog {
+		t.Errorf("a user: %q %v", p, err)
+	}
+}
+
+// Beside the program, every installed vettid-agent-* service's SID is
+// refused with the connector's own; if the services can't be listed, nil
+// (every service SID refused).
+func TestRefusedServices(t *testing.T) {
+	old := listServices
+	t.Cleanup(func() { listServices = old })
+	listServices = func() ([]string, error) { return []string{"vettid-agent-work", "VETTID-AGENT-home", "Spooler"}, nil }
+	got := refusedServices("S-1-5-80-1-2-3-4-5")
+	for _, n := range []string{"vettid-agent-work", "vettid-agent-home"} {
+		if !got[channel.ServiceSID(n)] {
+			t.Errorf("%s isn't refused", n)
+		}
+	}
+	if !got["S-1-5-80-1-2-3-4-5"] || got[channel.ServiceSID("Spooler")] || len(got) != 3 {
+		t.Errorf("%v", got)
+	}
+	listServices = func() ([]string, error) { return nil, errors.New("access denied") }
+	if got := refusedServices("S-1-5-80-1-2-3-4-5"); got != nil {
+		t.Errorf("listing failed: %v", got)
+	}
+	// The real service manager, as this user: it lists.
+	listServices = old
+	if names, err := listServices(); err != nil || len(names) == 0 {
+		t.Errorf("the service manager: %d names, %v", len(names), err)
 	}
 }

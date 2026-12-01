@@ -5,7 +5,6 @@ package admincheck
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -90,19 +89,29 @@ func AdminOnly(sd *windows.SECURITY_DESCRIPTOR, rights uint32) error {
 // BesideProgram is the accounts, beyond Administrators, SYSTEM and
 // TrustedInstaller, that may own or change a file beside a run's program
 // (the owner's a, Ground Control #21737; some of System32's files belong to
-// them): LOCAL SERVICE, NETWORK SERVICE, and a Windows service SID
-// (NT SERVICE\..., S-1-5-80-...) other than own, the connector's own
-// service SID. None of them is the member or a runner, and the agent can't
-// act as one. Any other SID, a user or a group, ours, or one this doesn't
-// recognize, is not allowed.
-func BesideProgram(own string) func(*windows.SID) bool {
+// them): LOCAL SERVICE, NETWORK SERVICE, and the SID of one Windows service
+// (NT SERVICE\<name>: S-1-5-80 and exactly five more sub-authorities)
+// that is not in refused. The caller puts in refused the connector's own
+// service SID and every other pairing's connector service's
+// (vettid-agent-*); a nil refused (the services couldn't be listed)
+// refuses every service SID. ALL SERVICES (S-1-5-80-0) is refused: every
+// service holds it. None of the accepted ones is the member or a runner,
+// and the agent can't act as one. Any other SID, a user or a group, or
+// one this doesn't recognize, is not allowed.
+func BesideProgram(refused map[string]bool) func(*windows.SID) bool {
 	return func(s *windows.SID) bool {
 		if s.IsWellKnown(windows.WinLocalServiceSid) || s.IsWellKnown(windows.WinNetworkServiceSid) {
 			return true
 		}
-		str := s.String()
-		return strings.HasPrefix(str, "S-1-5-80-") && str != own
+		return refused != nil && perServiceSID(s) && !refused[s.String()]
 	}
+}
+
+// perServiceSID reports whether s has a single service's shape: authority
+// 5 (NT AUTHORITY), six sub-authorities, the first 80.
+func perServiceSID(s *windows.SID) bool {
+	return s.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && s.SubAuthorityCount() == 6 &&
+		s.SubAuthority(0) == 80
 }
 
 // AdminOnlyAllowing is AdminOnly with more accounts allowed (nil: none):

@@ -51,6 +51,19 @@ const textServiceFromSCM = "vettid-agent service is started by Windows' service 
 // isWindowsService is replaced in tests.
 var isWindowsService = svc.IsWindowsService
 
+// useServiceRules is run.UseServiceRules, and openEventLog the service's
+// Event Log; tests replace both to see that Execute sets the rules.
+var (
+	useServiceRules = runs.UseServiceRules
+	openEventLog    = func(name string) (eventSink, func() error, error) {
+		l, err := eventlog.Open(name)
+		if err != nil {
+			return nil, nil, err
+		}
+		return l, l.Close, nil
+	}
+)
+
 func runService(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("service", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -93,19 +106,19 @@ func stateDir(n string) (string, error) {
 
 func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
 	st <- svc.Status{State: svc.StartPending}
+	// Runs under the service follow the separate-account rules: a run path
+	// or a program passes only if no one but an administrator can change
+	// it, judged on its security descriptor, not on this service's own
+	// token (AGENT-PLAN §4.9). Set first, before anything can run.
+	useServiceRules()
 	name := channel.ServiceName(s.name)
 	// The installer registers the event source (A5.5); without it the
 	// entries are still written, with a generic description.
-	elog, err := eventlog.Open(name)
+	sink, closeLog, err := openEventLog(name)
 	if err != nil {
-		elog = nil
-	}
-	if elog != nil {
-		defer elog.Close()
-	}
-	var sink eventSink
-	if elog != nil {
-		sink = elog
+		sink = nil
+	} else {
+		defer closeLog()
 	}
 	logger := slog.New(&eventLogHandler{sink: sink, name: s.name})
 	// Each refusal is logged with the code's fixed text, never an error's
@@ -121,11 +134,6 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		}
 		return fail(service.CodeTokenUnreadable)
 	}
-	// Runs under the service follow the separate-account rules: a run path
-	// or a program passes only if no one but an administrator can change
-	// it, judged on its security descriptor, not on this service's own
-	// token (AGENT-PLAN §4.9).
-	runs.UseServiceRules()
 	cfg, err := channel.ReadServiceConfig(s.name)
 	if err != nil {
 		return fail(codeConfig)

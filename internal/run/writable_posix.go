@@ -39,6 +39,9 @@ var ownerOf = func(fi os.FileInfo) (uint32, bool) {
 	return st.Uid, true
 }
 
+// serviceTokenGuard: there are no service SIDs on POSIX.
+func serviceTokenGuard() error { return nil }
+
 // plainPath: no reparse points on POSIX; links were resolved by Resolve.
 func plainPath(string) error { return nil }
 

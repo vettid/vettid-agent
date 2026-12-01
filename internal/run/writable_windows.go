@@ -14,8 +14,10 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/channel"
 )
 
 var procAccessCheck = windows.NewLazySystemDLL("advapi32.dll").NewProc("AccessCheck")
@@ -55,11 +57,12 @@ func writable(dir string, parent bool) (bool, error) {
 	return changes(sd, parent)
 }
 
-// serviceTokenGuard refuses the token check (writable) when this process
-// runs as a service SID (NT SERVICE\..., S-1-5-80-...) without the
-// separate-account rules: that token is the service's, not the member's,
-// so it would pass folders the member can change. A service that forgot
-// UseServiceRules fails closed instead.
+// serviceTokenGuard refuses the token check (writable), every resolved
+// program, pinned or not (checked), and every batch run (batchMayRun) when
+// this process runs as a service SID (NT SERVICE\..., S-1-5-80-...)
+// without the separate-account rules: that token is the service's, not the
+// member's, so it would pass folders the member can change. A service that
+// forgot UseServiceRules fails closed instead.
 func serviceTokenGuard() error {
 	if serviceRules.Load() {
 		return nil
@@ -79,12 +82,13 @@ func serviceTokenGuard() error {
 // (chosen; not in the spec) A variable for its test.
 var maxFolderEntries = 20000
 
-// folderEntries checks every file directly in a program's folder, as
-// adminOnlyLevel checks the program itself: owned by Administrators,
-// SYSTEM or TrustedInstaller, no link, and no one else able to change it
-// (the owner's a, Ground Control #21653: every file). Subfolders are not
-// checked, nor walked: System32's AppLocker folder, beside every System32
-// program, grants LOCAL SERVICE changes.
+// folderEntries checks every file and link directly in a program's folder
+// (the owner's a, Ground Control #21653: every file): no link or other
+// reparse point, and owned and changeable only by Administrators, SYSTEM,
+// TrustedInstaller or the accounts admincheck.BesideProgram adds (the
+// owner's a, Ground Control #21737). Plain subfolders are skipped, not
+// walked. In the system directory itself the files beside the program are
+// not checked (the owner's a, Ground Control #21760).
 func folderEntries(dir string) error {
 	// A program in the system directory itself: the other files beside it
 	// are Windows', and some can't even be read by a standard user or the
@@ -110,13 +114,14 @@ func folderEntries(dir string) error {
 		return fmt.Errorf("the program's folder %s holds more than %d entries, too many to check; put the program in a folder of its own", dir, maxFolderEntries)
 	}
 	// A file beside the program may also be owned or changeable by LOCAL
-	// SERVICE, NETWORK SERVICE or a Windows service other than this
-	// connector's own (the owner's a, Ground Control #21737).
+	// SERVICE, NETWORK SERVICE or a single Windows service other than this
+	// connector's own and any pairing's connector service (the owner's a,
+	// Ground Control #21737; the lead's ruling, #21816).
 	own, err := processUser()
 	if err != nil {
 		return fmt.Errorf("the program's folder %s can't be checked: the connector's account can't be read: %w", dir, err)
 	}
-	beside := admincheck.BesideProgram(own)
+	beside := admincheck.BesideProgram(refusedServices(own))
 	for _, e := range entries {
 		// A link of any kind (a file or folder symbolic link, a junction)
 		// is checked, and refused, as a file; a plain folder is skipped.
@@ -131,15 +136,49 @@ func folderEntries(dir string) error {
 	return nil
 }
 
+// refusedServices is the service SIDs refused beside a program: own (the
+// connector's account) and the SID of every installed service named
+// vettid-agent-* (channel.ServiceName), another pairing's connector. A SID
+// can't be turned back into a name, so the installed names are listed and
+// each one's SID computed. If they can't be listed it returns nil, and
+// every service SID is refused (fail closed).
+func refusedServices(own string) map[string]bool {
+	names, err := listServices()
+	if err != nil {
+		return nil
+	}
+	refused := map[string]bool{own: true}
+	prefix := channel.ServiceName("")
+	for _, n := range names {
+		if len(n) >= len(prefix) && strings.EqualFold(n[:len(prefix)], prefix) {
+			refused[channel.ServiceSID(n)] = true
+		}
+	}
+	return refused
+}
+
+// listServices is the names of the installed Windows services, through
+// the service manager opened only to list them (a standard user may);
+// replaced by tests.
+var listServices = func() ([]string, error) {
+	h, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_ENUMERATE_SERVICE)
+	if err != nil {
+		return nil, err
+	}
+	m := &mgr.Mgr{Handle: h}
+	defer m.Disconnect()
+	return m.ListServices()
+}
+
 // systemDirectory is GetSystemDirectory, replaced by tests.
 var systemDirectory = windows.GetSystemDirectory
 
-// isSystemDir reports whether dir is the system directory itself, by file
-// identity (volume serial number and file index) through handles opened
-// on the entries themselves, so a subfolder, SysWOW64, another case of the
-// name that resolves elsewhere, or a junction to it never matches. The
-// system directory's path comes from GetSystemDirectory, never from a
-// typed path.
+// isSystemDir reports whether dir is the system directory itself: the
+// same 128-bit file identity (FILE_ID_INFO: volume serial number and file
+// ID) and the same final path (GetFinalPathNameByHandle, compared without
+// case), both through handles opened on the entries themselves, so a
+// subfolder, SysWOW64, or a junction to it never matches. The system
+// directory's path comes from GetSystemDirectory, never from a typed path.
 func isSystemDir(dir string) (bool, error) {
 	sys, err := systemDirectory()
 	if err != nil || sys == "" {
@@ -153,10 +192,14 @@ func isSystemDir(dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return a == b, nil
+	return a.id == b.id && strings.EqualFold(a.path, b.path), nil
 }
 
-type dirID struct{ volume, high, low uint32 }
+// dirID is a directory's identity and final path.
+type dirID struct {
+	id   fileIDInfo
+	path string
+}
 
 // dirIdentity is a directory's identity, through a handle on the entry
 // itself (a link or junction is not followed, and is refused).
@@ -172,14 +215,37 @@ func dirIdentity(dir string) (dirID, error) {
 		return dirID{}, fmt.Errorf("can't be opened: %w", err)
 	}
 	defer windows.CloseHandle(h)
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+	id, attrs, err := identityOf(h)
+	if err != nil {
 		return dirID{}, fmt.Errorf("can't be read: %w", err)
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return dirID{}, fmt.Errorf("is a junction, link or other reparse point")
 	}
-	return dirID{info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow}, nil
+	if !id.has128 {
+		return dirID{}, fmt.Errorf("its file identity can't be read")
+	}
+	final, err := finalPath(h)
+	if err != nil {
+		return dirID{}, fmt.Errorf("its final path can't be read: %w", err)
+	}
+	return dirID{fileIDInfo{id.vol128, id.id128}, final}, nil
+}
+
+// finalPath is GetFinalPathNameByHandle's normalized path, with the
+// volume's DOS name (FILE_NAME_NORMALIZED and VOLUME_NAME_DOS, both 0).
+func finalPath(h windows.Handle) (string, error) {
+	buf := make([]uint16, windows.MAX_PATH)
+	for {
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if n < uint32(len(buf)) {
+			return windows.UTF16ToString(buf[:n]), nil
+		}
+		buf = make([]uint16, n)
+	}
 }
 
 // processUser is this process's user SID, replaced by tests of the guard.
