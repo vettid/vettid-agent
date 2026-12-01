@@ -230,7 +230,7 @@ func TestFolderEntriesKinds(t *testing.T) {
 	if err := folderEntries(withFolder); err != nil {
 		t.Errorf("a plain subfolder only: %v", err)
 	}
-	if err := folderEntries(filepath.Join(withFolder, "missing")); err == nil || !strings.Contains(err.Error(), "can't be listed") {
+	if err := folderEntries(filepath.Join(withFolder, "missing")); err == nil || !strings.Contains(err.Error(), "can't be") {
 		t.Errorf("a missing folder: %v", err)
 	}
 	old := maxFolderEntries
@@ -254,6 +254,69 @@ func TestFolderEntriesOwnAccountUnreadable(t *testing.T) {
 	t.Cleanup(func() { processUser = old })
 	processUser = func() (string, error) { return "", errors.New("no token") }
 	if err := folderEntries(t.TempDir()); err == nil || !strings.Contains(err.Error(), "account can't be read") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// The skip for the system directory (the owner's a, Ground Control
+// #21760) matches only that directory, by identity: another case of its
+// name is the same directory; a subfolder, SysWOW64, the Windows folder and
+// a junction to it are not.
+func TestIsSystemDir(t *testing.T) {
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{sys, strings.ToUpper(sys), strings.ToLower(sys)} {
+		if ok, err := isSystemDir(d); err != nil || !ok {
+			t.Errorf("%s: %v %v", d, ok, err)
+		}
+	}
+	others := []string{filepath.Join(sys, "drivers"), filepath.Dir(sys), filepath.Join(filepath.Dir(sys), "SysWOW64")}
+	for _, d := range others {
+		if _, err := os.Stat(d); err != nil {
+			continue
+		}
+		if ok, err := isSystemDir(d); err != nil || ok {
+			t.Errorf("%s matched: %v %v", d, ok, err)
+		}
+	}
+	junction := filepath.Join(t.TempDir(), "sys")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, sys).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	if ok, err := isSystemDir(junction); ok || err == nil || !strings.Contains(err.Error(), "reparse point") {
+		t.Errorf("a junction to the system directory: %v %v", ok, err)
+	}
+	// System32's files beside a program there aren't checked one by one.
+	if err := folderEntries(sys); err != nil {
+		t.Errorf("System32: %v", err)
+	}
+}
+
+// Elsewhere a file beside the program whose descriptor can't be read is
+// refused, not skipped.
+func TestFolderEntriesUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "locked.dll")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// OWNER RIGHTS denied READ_CONTROL: not even the owner (this user) can
+	// read the descriptor.
+	sd, err := windows.SecurityDescriptorFromString("D:P(D;;RC;;;OW)(A;;FA;;;SY)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(f, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := folderEntries(dir); err == nil || !strings.Contains(err.Error(), f+", beside the program, can't be checked") {
 		t.Fatalf("%v", err)
 	}
 }

@@ -86,6 +86,17 @@ var maxFolderEntries = 20000
 // checked, nor walked: System32's AppLocker folder, beside every System32
 // program, grants LOCAL SERVICE changes.
 func folderEntries(dir string) error {
+	// A program in the system directory itself: the other files beside it
+	// are Windows', and some can't even be read by a standard user or the
+	// service (the owner's a, Ground Control #21760). The program, the
+	// directory and the folders above are still checked strictly.
+	sys, err := isSystemDir(dir)
+	if err != nil {
+		return fmt.Errorf("the program's folder %s can't be checked: %w", dir, err)
+	}
+	if sys {
+		return nil
+	}
 	f, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("the program's folder %s can't be listed: %w", dir, err)
@@ -118,6 +129,57 @@ func folderEntries(dir string) error {
 		}
 	}
 	return nil
+}
+
+// systemDirectory is GetSystemDirectory, replaced by tests.
+var systemDirectory = windows.GetSystemDirectory
+
+// isSystemDir reports whether dir is the system directory itself, by file
+// identity (volume serial number and file index) through handles opened
+// on the entries themselves, so a subfolder, SysWOW64, another case of the
+// name that resolves elsewhere, or a junction to it never matches. The
+// system directory's path comes from GetSystemDirectory, never from a
+// typed path.
+func isSystemDir(dir string) (bool, error) {
+	sys, err := systemDirectory()
+	if err != nil || sys == "" {
+		return false, fmt.Errorf("the system directory can't be found")
+	}
+	a, err := dirIdentity(dir)
+	if err != nil {
+		return false, err
+	}
+	b, err := dirIdentity(sys)
+	if err != nil {
+		return false, err
+	}
+	return a == b, nil
+}
+
+type dirID struct{ volume, high, low uint32 }
+
+// dirIdentity is a directory's identity, through a handle on the entry
+// itself (a link or junction is not followed, and is refused).
+func dirIdentity(dir string) (dirID, error) {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return dirID{}, fmt.Errorf("is not a valid path")
+	}
+	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return dirID{}, fmt.Errorf("can't be opened: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return dirID{}, fmt.Errorf("can't be read: %w", err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return dirID{}, fmt.Errorf("is a junction, link or other reparse point")
+	}
+	return dirID{info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow}, nil
 }
 
 // processUser is this process's user SID, replaced by tests of the guard.
