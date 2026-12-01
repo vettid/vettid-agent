@@ -218,21 +218,36 @@ jobs:
           "== $env:ProgramData =="; Show-Subfolders $env:ProgramData
           Show-Folder 'WER' (Join-Path $env:ProgramData 'Microsoft\Windows\WER')
           $gc = (& go env GOCACHE); Show-Folder 'GOCACHE' $gc
-      - name: runner cleanup probe, verbose
+      # Split into two steps so each has its own budget and a timeout in one
+      # does not skip the other subtests' cleanup. Each runs the same parent
+      # test (cheap setup) with its own subset.
+      - name: runner cleanup probe, round 1 (verbose)
         if: runner.os == 'Windows'
-        # go test's -timeout (110m) fires first and prints where it stood;
-        # this leaves room for the build. Worst case about 90m (the first
-        # round's ~61m plus escape ~10m, tempdir ~5m, logonsid ~9m,
-        # taskstree ~3m, peruser ~1m, each with the service's ~30s stop).
-        timeout-minutes: 120
+        # go test's -timeout (75m) fires first and prints where it stood.
+        # Round 1 worst case about 61m.
+        timeout-minutes: 85
         shell: bash
         env:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v -timeout 110m -run 'TestRunnerCleanupProbe$' ./internal/service | tee "$RUNNER_TEMP/probe4.txt"
-          for t in find leftovers station taskblock escape tempdir logonsid taskstree peruser; do t="TestRunnerCleanupProbe/$t"
-            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4.txt" || { echo "::error::$t did not pass"; exit 1; }
+          go test -count=1 -v -timeout 75m -run 'TestRunnerCleanupProbe/(find|leftovers|station|taskblock)$' ./internal/service | tee "$RUNNER_TEMP/probe4a.txt"
+          for t in find leftovers station taskblock; do t="TestRunnerCleanupProbe/$t"
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4a.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: runner cleanup probe, round 2 (verbose)
+        if: runner.os == 'Windows' && !cancelled()
+        # Round 2 worst case about 45m (escape ~16m, tempdir ~5m,
+        # logonsid ~11m, taskstree ~5m, peruser ~3m, plus per-service stops).
+        timeout-minutes: 85
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v -timeout 75m -run 'TestRunnerCleanupProbe/(escape|tempdir|logonsid|taskstree|peruser)$' ./internal/service | tee "$RUNNER_TEMP/probe4b.txt"
+          for t in escape tempdir logonsid taskstree peruser; do t="TestRunnerCleanupProbe/$t"
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4b.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: disk space after the cleanup probe
         if: runner.os == 'Windows' && !cancelled()
