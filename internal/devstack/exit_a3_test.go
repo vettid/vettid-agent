@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,6 +77,92 @@ func contains(l []string, s string) bool {
 // first refusal; an allowed request clears it).
 func pastCooldown() { time.Sleep(1500 * time.Millisecond) }
 
+// itemWays returns the ways leash.list_available shows for item.
+func itemWays(out map[string]any, item string) []string {
+	items, _ := out["items"].([]any)
+	for _, it := range items {
+		m, _ := it.(map[string]any)
+		if m["item_id"] != item {
+			continue
+		}
+		raw, _ := m["ways"].([]any)
+		ways := []string{}
+		for _, w := range raw {
+			s, _ := w.(string)
+			ways = append(ways, s)
+		}
+		return ways
+	}
+	return nil
+}
+
+// hmacOf is the base64 HMAC-SHA-256 of data under key, as execute_action
+// returns it.
+func hmacOf(key, data string) string {
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(data))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// reveal turns on "May be shown to agents" for item, as the member does on
+// the phone (VAULT-MESSAGING §10.11 "Migration"): a widening, so within
+// the credential's unlock window.
+func (m *Member) reveal(ctx context.Context, dev, item string) {
+	m.unlock(ctx)
+	m.must(ctx, "leash", "reveal", "-agent", dev, "-item", item)
+}
+
+// approved makes the tool call, which the vault refers to the member,
+// approves it on the app, and returns the result: the call's own, or
+// leash.check_status's when the call answered pending first.
+func (m *Member) approved(ctx context.Context, t *testing.T, c *MCP, dev, tool string, args map[string]any) (map[string]any, bool) {
+	t.Helper()
+	type result struct {
+		out   map[string]any
+		isErr bool
+	}
+	done := make(chan result, 1)
+	go func() {
+		o, e := c.call(ctx, tool, args)
+		done <- result{o, e}
+	}()
+	ap := m.waitEvent(ctx, "approval.pending", has("device_id", dev), 2*time.Minute)
+	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=true")
+	var r result
+	select { // the call's goroutine may have failed the test and sent nothing
+	case r = <-done:
+	case <-time.After(6 * time.Minute):
+		t.Fatalf("%s: no tool result 6 minutes after the approval", tool)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	out, isErr := r.out, r.isErr
+	t.Logf("%s: the referred request was approved (tool result: %s)", tool, map[bool]string{true: "pending, then leash.check_status", false: "at once"}[code(out) == "pending"])
+	if !isErr && code(out) == "pending" {
+		rid, _ := out["request_id"].(string)
+		for range 60 {
+			out, isErr = c.call(ctx, "leash.check_status", map[string]any{"request_id": rid})
+			if code(out) != "pending" {
+				break
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	return out, isErr
+}
+
+// readApproved reads item's value with leash.request_secret, approved on
+// the app (every reveal is referred, §10.11).
+func (m *Member) readApproved(ctx context.Context, t *testing.T, c *MCP, dev, item string) string {
+	t.Helper()
+	out, isErr := m.approved(ctx, t, c, dev, "leash.request_secret", map[string]any{"item_id": item})
+	if isErr {
+		t.Fatalf("request_secret %s, approved: %v", item, code(out))
+	}
+	v, _ := itemValue(t, out)
+	return v
+}
+
 // a3Setup is a paired connector with a test vault, an access session of
 // an hour, and the MCP session.
 type a3Setup struct {
@@ -125,68 +212,57 @@ func TestExitA3(t *testing.T) {
 	if ids := catalogIDs(t, out); isErr || !contains(ids, ask) || contains(ids, crit) || len(ids) != 1 {
 		t.Fatalf("list_available after the approval: %v", out)
 	}
-	t.Log("request_secret returns the value")
+	t.Log("an item without reveal is refused way_not_allowed, with its ways (VAULT-MESSAGING §10.11, 0.42.0)")
 	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": ask})
-	if v, _ := itemValue(t, out); isErr || v != askValue {
-		t.Fatalf("request_secret (ask rule, approved): %v", code(out))
+	if ways, _ := out["ways"].([]any); !isErr || code(out) != "way_not_allowed" || len(ways) != 1 || ways[0] != "use" {
+		t.Fatalf("request_secret without reveal: %v", out)
 	}
+	pastCooldown()
+	t.Log("with reveal on, request_secret is referred every time and returns the value once approved")
+	m.reveal(ctx, dev, ask)
+	out, isErr = c.call(ctx, "leash.list_available", nil)
+	if w := itemWays(out, ask); isErr || !slices.Equal(w, []string{"use", "reveal"}) {
+		t.Fatalf("list_available after the reveal: ways %v (%v)", w, out)
+	}
+	if v := m.readApproved(ctx, t, c, dev, ask); v != askValue {
+		t.Fatalf("request_secret (ask rule, revealed, approved): %q", v)
+	}
+	pastCooldown()
 
 	t.Log("an auto rule within its limits answers at once; past per_hour the request is referred and approved")
+	t.Log("(through execute_action, the item's use: a reveal is referred whatever the rule, §10.11)")
 	m.unlock(ctx)
 	rule = m.obj(ctx, "share", "set", "-agent", dev, "-tags", "agent-auto", "-mode", "auto", "-per-hour", "2", "-per-day", "50")
 	autoRule := str(t, rule, "rule_id")
+	data := "devstack data to sign"
+	autoArgs := map[string]any{"item_id": auto, "field_id": m.fieldID(ctx, auto, "Key"), "data": data}
+	autoMAC := hmacOf(autoValue, data)
 	for i := range 2 {
 		start := time.Now()
-		out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": auto})
-		if v, _ := itemValue(t, out); isErr || v != autoValue {
-			t.Fatalf("request_secret (auto rule) %d: %v", i, code(out))
+		out, isErr = c.call(ctx, "leash.execute_action", autoArgs)
+		if isErr || out["result"] != autoMAC {
+			t.Fatalf("execute_action (auto rule) %d: %v", i, out)
 		}
 		if d := time.Since(start); d > 15*time.Second {
-			t.Errorf("request_secret (auto rule) %d took %v", i, d)
+			t.Errorf("execute_action (auto rule) %d took %v", i, d)
 		}
 	}
-	type result struct {
-		out   map[string]any
-		isErr bool
-	}
-	done := make(chan result, 1)
-	go func() {
-		o, e := c.call(ctx, "leash.request_secret", map[string]any{"item_id": auto})
-		done <- result{o, e}
-	}()
-	ap := m.waitEvent(ctx, "approval.pending", has("device_id", dev), 2*time.Minute)
-	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=true")
-	r := <-done
-	out, isErr = r.out, r.isErr
-	t.Logf("the referred request was approved (tool result: %s)", map[bool]string{true: "pending, then leash.check_status", false: "the item"}[code(out) == "pending"])
-	if !isErr && code(out) == "pending" {
-		rid, _ := out["request_id"].(string)
-		for range 60 {
-			out, isErr = c.call(ctx, "leash.check_status", map[string]any{"request_id": rid})
-			if code(out) != "pending" {
-				break
-			}
-			time.Sleep(time.Second)
-		}
-	}
-	if v, _ := itemValue(t, out); isErr || v != autoValue {
-		t.Fatalf("request_secret past per_hour, approved: %v", code(out))
+	out, isErr = m.approved(ctx, t, c, dev, "leash.execute_action", autoArgs)
+	if isErr || out["result"] != autoMAC {
+		t.Fatalf("execute_action past per_hour, approved: %v", out)
 	}
 
 	t.Log("execute_action returns the HMAC the test computes")
 	m.unlock(ctx)
 	m.obj(ctx, "share", "set", "-agent", dev, "-tags", "agent-use", "-mode", "auto")
-	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": use})
-	v, fid := itemValue(t, out)
-	if isErr || v != hmacKey {
-		t.Fatalf("request_secret (hmac item): %v", code(out))
-	}
-	data := "devstack data to sign"
-	out, isErr = c.call(ctx, "leash.execute_action", map[string]any{"item_id": use, "field_id": fid, "data": data})
-	mac := hmac.New(sha256.New, []byte(hmacKey))
-	mac.Write([]byte(data))
-	if want := base64.StdEncoding.EncodeToString(mac.Sum(nil)); isErr || out["result"] != want {
+	out, isErr = c.call(ctx, "leash.execute_action", map[string]any{"item_id": use, "field_id": m.fieldID(ctx, use, "Key"), "data": data})
+	if want := hmacOf(hmacKey, data); isErr || out["result"] != want {
 		t.Fatalf("execute_action: %v, want result %s", out, want)
+	}
+	t.Log("a reveal under an auto rule with no limits is referred too (every reveal is, §10.11)")
+	m.reveal(ctx, dev, use)
+	if v := m.readApproved(ctx, t, c, dev, use); v != hmacKey {
+		t.Fatalf("request_secret (auto rule, revealed, approved): %q", v)
 	}
 
 	t.Log("a critical item is never listed or readable")
@@ -210,16 +286,16 @@ func TestExitA3(t *testing.T) {
 
 	t.Log("revoking a rule stops reads at once")
 	m.must(ctx, "leash", "revoke", "-id", autoRule)
-	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": auto})
+	out, isErr = c.call(ctx, "leash.execute_action", autoArgs)
 	if !isErr || code(out) != "forbidden" {
-		t.Fatalf("request_secret after the revocation: %v", out)
+		t.Fatalf("execute_action after the revocation: %v", out)
 	}
 
 	t.Log("a loop of refused requests suspends the connector; connection_info shows it")
 	suspended, calls := false, 0
 	for i := 0; i < 60 && !suspended; i++ {
 		calls++
-		out, _ = c.call(ctx, "leash.request_secret", map[string]any{"item_id": auto})
+		out, _ = c.call(ctx, "leash.execute_action", autoArgs)
 		switch code(out) {
 		case "forbidden":
 		case "suspended":
@@ -241,9 +317,8 @@ func TestExitA3(t *testing.T) {
 	t.Log("leash.agent.resume restores it")
 	m.must(ctx, "leash", "resume", "-agent", dev)
 	c.waitInfo(ctx, "resumed", func(in map[string]any) bool { return in["suspended"] == false }, time.Minute)
-	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": ask})
-	if v, _ := itemValue(t, out); isErr || v != askValue {
-		t.Fatalf("request_secret after the resume: %v", code(out))
+	if v := m.readApproved(ctx, t, c, dev, ask); v != askValue {
+		t.Fatalf("request_secret after the resume: %q", v)
 	}
 
 	t.Log("unlink: the connector wipes itself")
@@ -314,9 +389,10 @@ func TestExitA3Hold(t *testing.T) {
 	m.unlock(ctx)
 	item := m.putItem(ctx, "secret", "agent-hold", itemContent("hold item", askValue))
 	m.obj(ctx, "share", "set", "-agent", dev, "-tags", "agent-hold", "-mode", "auto")
-	out, isErr := c.call(ctx, "leash.request_secret", map[string]any{"item_id": item})
-	if v, _ := itemValue(t, out); isErr || v != askValue {
-		t.Fatalf("request_secret before the deadline: %v", code(out))
+	holdArgs := map[string]any{"item_id": item, "field_id": m.fieldID(ctx, item, "Key"), "data": "devstack hold"}
+	out, isErr := c.call(ctx, "leash.execute_action", holdArgs)
+	if isErr || out["result"] != hmacOf(askValue, "devstack hold") {
+		t.Fatalf("execute_action before the deadline: %v", out)
 	}
 
 	wait := time.Until(deadline) + time.Minute
@@ -328,12 +404,16 @@ func TestExitA3Hold(t *testing.T) {
 	}
 	end := time.Now().Add(20 * time.Minute)
 	for {
-		out, _ = c.call(ctx, "leash.request_secret", map[string]any{"item_id": item})
+		out, _ = c.call(ctx, "leash.execute_action", holdArgs)
 		if code(out) == "owner_check_required" {
 			break
 		}
+		// The error's message and request_id (never a result): its
+		// causes share the code vault_unreachable, and a request_id says
+		// the request was sent and went unanswered.
+		t.Logf("execute_action past the deadline: %s %q request_id %v", code(out), out["message"], out["request_id"])
 		if time.Now().After(end) {
-			t.Fatalf("no owner_check_required 20 minutes past the deadline: %v", code(out))
+			t.Fatalf("no owner_check_required 20 minutes past the deadline: %s\nthe connector's log:\n%s", code(out), c.Stderr)
 		}
 		time.Sleep(time.Minute)
 	}
