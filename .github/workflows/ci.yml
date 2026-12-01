@@ -197,6 +197,9 @@ jobs:
       # changed at once. A throwaway service and users, removed afterwards.
       - name: runner cleanup probe, verbose
         if: runner.os == 'Windows'
+        # go test's -timeout (75m) fires first and prints where it stood;
+        # this leaves room for the build.
+        timeout-minutes: 85
         shell: bash
         env:
           VETTID_AGENT_TEST_OTHER_USER: "1"
