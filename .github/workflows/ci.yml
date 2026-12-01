@@ -71,6 +71,9 @@ jobs:
           # wer: a traceback as crash gives, but leaving Windows Error Reporting
           # on (crash sets SEM_NOGPFAULTERRORBOX, so no dump would be written).
           GOTRACEBACK: ${{ runner.os == 'Windows' && 'wer' || 'single' }}
+          # The Windows runner's user is an elevated administrator: tests
+          # that need it fail, rather than skip, when it isn't so.
+          VETTID_AGENT_TEST_ELEVATED: ${{ runner.os == 'Windows' && '1' || '' }}
         run: go test ${{ matrix.race }} -count=1 ./...
       # The DPAPI tests again, verbose, as the record of what Windows
       # answered. Only this step creates local test users and runs a helper

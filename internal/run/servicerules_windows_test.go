@@ -5,6 +5,7 @@ package run
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -47,7 +48,10 @@ func TestServiceRulesOnDisk(t *testing.T) {
 	if err := os.WriteFile(planted, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := folderEntries(own); err == nil || !strings.Contains(err.Error(), planted+", beside the program, is owned by") {
+	// Elevated, the file is owned by Administrators and refused for the
+	// user's own entry the temporary folder passes down instead.
+	if err := folderEntries(own); err == nil || !strings.Contains(err.Error(), planted+", beside the program, ") ||
+		!(strings.Contains(err.Error(), "is owned by") || strings.Contains(err.Error(), "can be changed by")) {
 		t.Errorf("a member's file beside the program: %v", err)
 	}
 	// C:\Users\Public lets INTERACTIVE, SERVICE and BATCH add files.
@@ -65,14 +69,18 @@ func TestServiceRulesOnDisk(t *testing.T) {
 // owner Administrators): CI's runner is one; elsewhere the test skips.
 func TestServiceRulesAdminFolder(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
-		// On CI the runner is elevated: a skip there would hide that the
-		// case never ran.
-		if os.Getenv("CI") != "" {
-			t.Fatal("CI runs this test elevated, and this process isn't")
+		// The step that runs the tests elevated sets this: a skip there
+		// would hide that the case never ran.
+		if os.Getenv("VETTID_AGENT_TEST_ELEVATED") == "1" {
+			t.Fatal("VETTID_AGENT_TEST_ELEVATED is set, and this process isn't elevated")
 		}
 		t.Skip("needs an elevated administrator (CI's Windows runner)")
 	}
 	serviceRulesOn(t)
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := os.Getenv("SystemDrive") + `\`
 	dir, err := os.MkdirTemp(root, "vettid-runpath-test-")
 	if err != nil {
@@ -122,6 +130,21 @@ func TestServiceRulesAdminFolder(t *testing.T) {
 		t.Errorf("a changeable file beside the program: %v", err)
 	}
 	set(other, adminOnly)
+	// A junction beside the program (to System32, which passes on its own)
+	// is refused as a reparse point.
+	junction := filepath.Join(dir, "linked")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, sys).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	if err := programUnchangeable(prog); err == nil || !strings.Contains(err.Error(), "reparse point") {
+		t.Errorf("a junction beside the program: %v", err)
+	}
+	if err := os.Remove(junction); err != nil {
+		t.Fatal(err)
+	}
+	if err := programUnchangeable(prog); err != nil {
+		t.Errorf("the folder after the junction went: %v", err)
+	}
 	// The same folder letting Users add a file is refused.
 	set(dir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200af;;;BU)")
 	if _, err := CheckRunPaths([]string{dir}); err == nil || !strings.Contains(err.Error(), "S-1-5-32-545") {
