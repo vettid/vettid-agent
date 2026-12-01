@@ -1592,7 +1592,7 @@ func TestRunnerCleanupProbe(t *testing.T) {
 				"swap_lost", strconv.Itoa(x.SwapLost), "reset_left", strconv.Itoa(x.ResetLeft))
 		}
 		sn := r.Snapshot
-		p4Fact(t, "station", "snapshot_restore", "errors", sn.Errors, "both_after_adds", strconv.FormatBool(sn.BothAfterAdds),
+		p4Fact(t, "station", "snapshot", "restore", "errors", sn.Errors, "both_after_adds", strconv.FormatBool(sn.BothAfterAdds),
 			"after_a_restore_has_a", strconv.FormatBool(sn.AfterARestoreHasA), "after_a_restore_has_b", strconv.FormatBool(sn.AfterARestoreHasB),
 			"after_b_restore_has_a", strconv.FormatBool(sn.AfterBRestoreHasA), "after_b_restore_has_b", strconv.FormatBool(sn.AfterBRestoreHasB))
 		if r.Keep != "ok" {
@@ -1601,12 +1601,15 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		if r.BaselineHas {
 			t.Errorf("the station named a runner before the probe: %s", r.Baseline)
 		}
-		// Certain: each call succeeds; one at a time, nothing is lost or
-		// left; after the station's list is put back, neither entry.
-		for _, k := range []string{"concurrent", "serialized"} {
-			if x := r.Races[k]; x.Rounds == 0 || x.Errors != 0 {
-				t.Errorf("%s: %+v", k, x)
-			}
+		// Certain: one at a time, each call succeeds and nothing is lost or
+		// left; after the station's list is put back, neither entry. Run
+		// together, the calls may fail (a size read racing a write, measured)
+		// and lose entries: recorded, and the reason the code serializes them.
+		if x := r.Races["concurrent"]; x.Rounds == 0 {
+			t.Errorf("concurrent: no rounds: %+v", x)
+		}
+		if x := r.Races["serialized"]; x.Rounds == 0 || x.Errors != 0 {
+			t.Errorf("serialized: %+v", x)
 		}
 		if x := r.Races["serialized"]; x.AddLost != 0 || x.RemoveLeft != 0 || x.SwapLeft != 0 || x.SwapLost != 0 || x.ResetLeft != 0 {
 			t.Errorf("serialized: %+v, want nothing lost or left", x)
