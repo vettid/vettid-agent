@@ -139,7 +139,8 @@ jobs:
       # installed shape (privileges cut to SeChangeNotifyPrivilege) passes
       # and its record is the measurement of the virtual account's default
       # groups; the default privileges, Administrators and another group
-      # are refused. Throwaway services and a group, removed afterwards.
+      # are refused. Each service also lists the service keys' names as its
+      # own account (A5.5). Throwaway services and a group, removed afterwards.
       - name: service self-check, verbose
         if: runner.os == 'Windows'
         shell: bash
