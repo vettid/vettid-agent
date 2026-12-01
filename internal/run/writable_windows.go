@@ -3,7 +3,11 @@
 package run
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -66,6 +70,44 @@ func serviceTokenGuard() error {
 	}
 	if strings.HasPrefix(sid, "S-1-5-80-") {
 		return fmt.Errorf("can't be checked: the connector runs as a service without the separate-account rules")
+	}
+	return nil
+}
+
+// maxFolderEntries bounds the entries folderEntries checks in a program's
+// folder; a folder holding more is refused rather than checked in part.
+// (chosen; not in the spec)
+const maxFolderEntries = 20000
+
+// folderEntries checks every file directly in a program's folder, as
+// adminOnlyLevel checks the program itself: owned by Administrators,
+// SYSTEM or TrustedInstaller, no link, and no one else able to change it
+// (the owner's a, Ground Control #21653: every file). Subfolders are not
+// checked, nor walked: System32's AppLocker folder, beside every System32
+// program, grants LOCAL SERVICE changes.
+func folderEntries(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("the program's folder %s can't be listed: %w", dir, err)
+	}
+	entries, err := f.ReadDir(maxFolderEntries + 1)
+	f.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("the program's folder %s can't be listed: %w", dir, err)
+	}
+	if len(entries) > maxFolderEntries {
+		return fmt.Errorf("the program's folder %s holds more than %d entries, too many to check; put the program in a folder of its own", dir, maxFolderEntries)
+	}
+	for _, e := range entries {
+		// A link of any kind (a file or folder symbolic link, a junction)
+		// is checked, and refused, as a file; a plain folder is skipped.
+		if e.IsDir() && e.Type()&fs.ModeSymlink == 0 && e.Type()&fs.ModeIrregular == 0 {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if err := adminOnlyLevel(p, false); err != nil {
+			return fmt.Errorf("%s, beside the program, %w; every file in the program's folder must be one only an administrator can change", p, err)
+		}
 	}
 	return nil
 }

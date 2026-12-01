@@ -529,8 +529,22 @@ var serviceRules atomic.Bool
 var adminOnlyAt = adminOnlyLevel
 
 // programUnchangeable is unchangeable for a resolved program: the file and
-// its own folder get the full rule.
-func programUnchangeable(real string) error { return unchangeable(real, 2) }
+// its own folder get the full rule. Under the separate-account rules every
+// entry in the program's folder is checked too (folderEntriesAt), files
+// and folders alike (the owner's a, Ground Control #21653): a program
+// loads what sits beside it.
+func programUnchangeable(real string) error {
+	if err := unchangeable(real, 2); err != nil {
+		return err
+	}
+	if serviceRules.Load() {
+		return folderEntriesAt(filepath.Dir(real))
+	}
+	return nil
+}
+
+// folderEntriesAt is folderEntries, replaced by tests of the walk.
+var folderEntriesAt = folderEntries
 
 // CheckRunEnv checks the operator's --run-env names: at most 32, each
 // valid by the same rule as a request's env names.

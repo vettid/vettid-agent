@@ -15,10 +15,6 @@ import (
 // equal). Program Files and System32 belong to it.
 const TrustedInstallerSID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 
-// ownerRightsSID is OWNER RIGHTS (S-1-3-4): an entry for it replaces what
-// an object's owner may do implicitly (read and change its access list).
-const ownerRightsSID = "S-1-3-4"
-
 // The generic rights of a file object, mapped as Windows maps them
 // (FILE_GENERIC_READ, _WRITE, _EXECUTE and FILE_ALL_ACCESS), so that an
 // entry granting GENERIC_ALL counts as the rights it gives.
@@ -76,10 +72,9 @@ func administrator(sid *windows.SID) bool {
 //   - an effective access entry (not inherit-only) grants any of rights to
 //     a SID other than Administrators, SYSTEM or TrustedInstaller (the
 //     service's own SID included), the generic rights mapped first;
-//   - the owner is not Administrators, SYSTEM or TrustedInstaller, unless
-//     an effective OWNER RIGHTS entry is present and grants neither
-//     WRITE_DAC nor WRITE_OWNER (then the owner may do only what it
-//     grants);
+//   - the owner is not Administrators, SYSTEM or TrustedInstaller (the
+//     owner's a, Ground Control #21653: no OWNER RIGHTS exception, since a
+//     member could own a locked folder and still plant a file in it);
 //   - the access list is missing (anyone may change the object), can't be
 //     read, or holds an entry of a type this check doesn't know.
 //
@@ -96,7 +91,9 @@ func AdminOnly(sd *windows.SECURITY_DESCRIPTOR, rights uint32) error {
 	if err != nil || acl == nil {
 		return errors.New("has no access list (anyone may change it)")
 	}
-	ownerEntry, ownerMask := false, uint32(0)
+	if !administrator(owner) {
+		return fmt.Errorf("is owned by %s, not by Administrators, SYSTEM or TrustedInstaller", owner)
+	}
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(acl, i, &ace); err != nil {
@@ -114,21 +111,10 @@ func AdminOnly(sd *windows.SECURITY_DESCRIPTOR, rights uint32) error {
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		mask := mapGeneric(uint32(ace.Mask))
-		if sid.String() == ownerRightsSID {
-			ownerEntry, ownerMask = true, ownerMask|mask
-		}
 		if mask&rights == 0 || administrator(sid) {
 			continue
 		}
 		return fmt.Errorf("can be changed by %s (access %#x)", sid, mask&rights)
-	}
-	if !administrator(owner) {
-		if !ownerEntry {
-			return fmt.Errorf("is owned by %s, not by Administrators, SYSTEM or TrustedInstaller", owner)
-		}
-		if ownerMask&(windows.WRITE_DAC|windows.WRITE_OWNER) != 0 {
-			return fmt.Errorf("is owned by %s, whose OWNER RIGHTS entry lets it change the access", owner)
-		}
 	}
 	return nil
 }

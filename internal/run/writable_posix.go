@@ -51,3 +51,9 @@ func samePath(a, b string) bool { return a == b }
 func adminOnlyLevel(dir string, _ bool) error {
 	return fmt.Errorf("can't be checked: the separate-account rule is built for Windows only")
 }
+
+// folderEntries is the separate-account check of a program's folder,
+// built for Windows only: it refuses rather than passes.
+func folderEntries(dir string) error {
+	return fmt.Errorf("the program's folder %s can't be checked: the separate-account rule is built for Windows only", dir)
+}

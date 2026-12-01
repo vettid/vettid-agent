@@ -41,6 +41,15 @@ func TestServiceRulesOnDisk(t *testing.T) {
 	if _, err := CheckRunPaths([]string{own}); err == nil || !(strings.Contains(err.Error(), "is owned by") || strings.Contains(err.Error(), "can be changed by")) {
 		t.Errorf("the member's own folder: %v", err)
 	}
+	// A file planted beside a program, owned by the member (this test's
+	// user), is refused.
+	planted := filepath.Join(own, "helper.dll")
+	if err := os.WriteFile(planted, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := folderEntries(own); err == nil || !strings.Contains(err.Error(), planted+", beside the program, is owned by") {
+		t.Errorf("a member's file beside the program: %v", err)
+	}
 	// C:\Users\Public lets INTERACTIVE, SERVICE and BATCH add files.
 	public := filepath.Join(os.Getenv("SystemDrive")+`\`, "Users", "Public")
 	if _, err := os.Stat(public); err == nil {
@@ -103,6 +112,16 @@ func TestServiceRulesAdminFolder(t *testing.T) {
 	if err := programUnchangeable(prog); err != nil {
 		t.Errorf("a program in it: %v", err)
 	}
+	// A file in it that Users may change is refused beside the program.
+	other := filepath.Join(dir, "helper.dll")
+	if err := os.WriteFile(other, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	set(other, "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1301bf;;;BU)")
+	if err := programUnchangeable(prog); err == nil || !strings.Contains(err.Error(), "beside the program, can be changed by S-1-5-32-545") {
+		t.Errorf("a changeable file beside the program: %v", err)
+	}
+	set(other, adminOnly)
 	// The same folder letting Users add a file is refused.
 	set(dir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200af;;;BU)")
 	if _, err := CheckRunPaths([]string{dir}); err == nil || !strings.Contains(err.Error(), "S-1-5-32-545") {

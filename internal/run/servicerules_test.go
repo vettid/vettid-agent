@@ -11,10 +11,32 @@ import (
 // replaced by fake.
 func withServiceRules(t *testing.T, fake func(string, bool) error) {
 	t.Helper()
-	oldRules, oldAt := serviceRules.Load(), adminOnlyAt
+	oldRules, oldAt, oldEntries := serviceRules.Load(), adminOnlyAt, folderEntriesAt
 	serviceRules.Store(true)
 	adminOnlyAt = fake
-	t.Cleanup(func() { serviceRules.Store(oldRules); adminOnlyAt = oldAt })
+	folderEntriesAt = func(string) error { return nil }
+	t.Cleanup(func() { serviceRules.Store(oldRules); adminOnlyAt = oldAt; folderEntriesAt = oldEntries })
+}
+
+// Under the service rules a program's folder is checked for its other
+// files; without them it isn't.
+func TestServiceRulesFolderEntries(t *testing.T) {
+	folder := filepath.Join(t.TempDir(), "tools")
+	prog := filepath.Join(folder, "tool")
+	withServiceRules(t, func(string, bool) error { return nil })
+	var listed string
+	folderEntriesAt = func(dir string) error { listed = dir; return errors.New("helper.dll is owned by S-1-5-21-1") }
+	if err := programUnchangeable(prog); err == nil || listed != folder || !strings.Contains(err.Error(), "helper.dll") {
+		t.Fatalf("%q %v", listed, err)
+	}
+	serviceRules.Store(false)
+	oldW := writableAt
+	writableAt = func(string, bool) (bool, error) { return false, nil }
+	t.Cleanup(func() { writableAt = oldW })
+	listed = ""
+	if err := programUnchangeable(prog); err != nil || listed != "" {
+		t.Fatalf("same-account mode: %q %v", listed, err)
+	}
 }
 
 // Under the separate-account rules the walk asks adminOnlyAt, never the

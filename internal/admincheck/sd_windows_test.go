@@ -47,9 +47,9 @@ func TestAdminOnly(t *testing.T) {
 		{"an inherit-only entry doesn't count here", "O:BAD:P" + admins + "(A;OICIIO;FA;;;BU)", ownRights, ""},
 		{"a deny entry is skipped", "O:BAD:P(D;;FA;;;BU)" + admins, ownRights, ""},
 		{"owned by a user", "O:S-1-5-21-1-2-3-1001D:P" + admins, parentRights, "is owned by S-1-5-21-1-2-3-1001"},
-		{"owned by a user, OWNER RIGHTS read only", "O:S-1-5-21-1-2-3-1001D:P" + admins + "(A;;0x1200a9;;;OW)", ownRights, ""},
+		{"owned by a user, locked by OWNER RIGHTS (no exception)", "O:S-1-5-21-1-2-3-1001D:P" + admins + "(A;;0x1200a9;;;OW)", ownRights, "is owned by S-1-5-21-1-2-3-1001"},
 		{"owned by a user, OWNER RIGHTS inherit-only", "O:S-1-5-21-1-2-3-1001D:P" + admins + "(A;OICIIO;0x1200a9;;;OW)", ownRights, "is owned by"},
-		{"owned by a user, OWNER RIGHTS may change the access", "O:S-1-5-21-1-2-3-1001D:P" + admins + "(A;;WD;;;OW)", ownRights, "can be changed by S-1-3-4"},
+		{"owned by an administrator, OWNER RIGHTS may change the access", "O:BAD:P" + admins + "(A;;WD;;;OW)", ownRights, "can be changed by S-1-3-4"},
 		{"no access list", "O:BAD:NO_ACCESS_CONTROL", ownRights, "has no access list"},
 		{"no access list present", "O:BA", ownRights, "has no access list"},
 		{"users may add a folder (0x4 alone)", "O:BAD:P" + admins + "(A;;0x4;;;BU)", ownRights, "can be changed by S-1-5-32-545"},
@@ -68,15 +68,5 @@ func TestAdminOnly(t *testing.T) {
 		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
 		}
-	}
-}
-
-// The OWNER RIGHTS rule asks for an entry that limits the owner. The
-// owner rule is checked after the entries, so an OWNER RIGHTS entry that
-// grants WRITE_DAC is refused even when the rights checked leave it out.
-func TestAdminOnlyOwnerRightsWithoutTheCheckedRights(t *testing.T) {
-	d := sd(t, "O:S-1-5-21-1-2-3-1001D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;WD;;;OW)")
-	if err := AdminOnly(d, 0x2); err == nil || !strings.Contains(err.Error(), "OWNER RIGHTS") {
-		t.Fatalf("%v", err)
 	}
 }
