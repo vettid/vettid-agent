@@ -97,3 +97,28 @@ func TestAdminOnlyOwnedByOtherService(t *testing.T) {
 		t.Errorf("the strict check took a service owner: %v", err)
 	}
 }
+
+// Beside a program, a file another service owns may give that same
+// service change rights (the owner's a, Ground Control #21715); a
+// different service, ours, or anyone else still refuses, and the strict
+// check is unchanged.
+func TestAdminOnlyOwningServiceEntry(t *testing.T) {
+	const own = "S-1-5-80-1-2-3-4-5"
+	const other = "S-1-5-80-3893474178-2562712516-324399186-2343250756-2176344804"
+	const third = "S-1-5-80-9-8-7-6-5"
+	const admins = "(A;;FA;;;BA)(A;;FA;;;SY)"
+	beside := OtherService(own)
+	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0xd0156;;;"+other+")"), ownRights, beside); err != nil {
+		t.Errorf("the owning service's own change entry: %v", err)
+	}
+	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0x2;;;"+third+")"), ownRights, beside); err == nil || !strings.Contains(err.Error(), "can be changed by "+third) {
+		t.Errorf("a different service's change entry: %v", err)
+	}
+	if err := AdminOnlyOwnedBy(sd(t, "O:"+other+"D:P"+admins+"(A;;0x2;;;"+own+")"), ownRights, beside); err == nil || !strings.Contains(err.Error(), "can be changed by "+own) {
+		t.Errorf("our own service's change entry: %v", err)
+	}
+	// Strict: the program and its folders take neither the owner nor its entry.
+	if err := AdminOnly(sd(t, "O:BAD:P"+admins+"(A;;0x2;;;"+other+")"), ownRights); err == nil || !strings.Contains(err.Error(), "can be changed by "+other) {
+		t.Errorf("the strict check took a service's entry: %v", err)
+	}
+}

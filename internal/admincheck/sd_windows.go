@@ -100,7 +100,10 @@ func OtherService(own string) func(*windows.SID) bool {
 }
 
 // AdminOnlyOwnedBy is AdminOnly that also accepts an owner extra allows
-// (nil: none). The access entries are judged the same either way.
+// (nil: none). Such an owner's own entries may hold change rights (the
+// owner's a, Ground Control #21715): an owner can grant itself any right
+// through its implicit WRITE_DAC anyway. Every other entry is judged as
+// AdminOnly judges it.
 func AdminOnlyOwnedBy(sd *windows.SECURITY_DESCRIPTOR, rights uint32, extra func(*windows.SID) bool) error {
 	owner, _, err := sd.Owner()
 	if err != nil || owner == nil {
@@ -110,7 +113,8 @@ func AdminOnlyOwnedBy(sd *windows.SECURITY_DESCRIPTOR, rights uint32, extra func
 	if err != nil || acl == nil {
 		return errors.New("has no access list (anyone may change it)")
 	}
-	if !administrator(owner) && (extra == nil || !extra(owner)) {
+	extraOwner := !administrator(owner)
+	if extraOwner && (extra == nil || !extra(owner)) {
 		return fmt.Errorf("is owned by %s, not by Administrators, SYSTEM or TrustedInstaller", owner)
 	}
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
@@ -130,7 +134,7 @@ func AdminOnlyOwnedBy(sd *windows.SECURITY_DESCRIPTOR, rights uint32, extra func
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		mask := mapGeneric(uint32(ace.Mask))
-		if mask&rights == 0 || administrator(sid) {
+		if mask&rights == 0 || administrator(sid) || extraOwner && sid.Equals(owner) {
 			continue
 		}
 		return fmt.Errorf("can be changed by %s (access %#x)", sid, mask&rights)
