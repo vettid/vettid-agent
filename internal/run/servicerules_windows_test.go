@@ -303,8 +303,9 @@ func TestFolderEntriesUnreadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	// OWNER RIGHTS denied READ_CONTROL: not even the owner (this user) can
-	// read the descriptor.
-	sd, err := windows.SecurityDescriptorFromString("D:P(D;;RC;;;OW)(A;;FA;;;SY)")
+	// read the descriptor. It may still delete the file, so the temporary
+	// folder's removal works where the folder grants Modify only.
+	sd, err := windows.SecurityDescriptorFromString("D:P(D;;RC;;;OW)(A;;SD;;;OW)(A;;FA;;;SY)")
 	if err != nil {
 		t.Fatal(err)
 	}
