@@ -530,9 +530,9 @@ var adminOnlyAt = adminOnlyLevel
 
 // programUnchangeable is unchangeable for a resolved program: the file and
 // its own folder get the full rule. Under the separate-account rules every
-// entry in the program's folder is checked too (folderEntriesAt), files
-// and folders alike (the owner's a, Ground Control #21653): a program
-// loads what sits beside it.
+// file and link directly in the program's folder is checked too
+// (folderEntriesAt; the owner's a, Ground Control #21653): a program loads
+// what sits beside it. Plain subfolders are not checked.
 func programUnchangeable(real string) error {
 	if err := unchangeable(real, 2); err != nil {
 		return err

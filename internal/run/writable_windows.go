@@ -76,8 +76,8 @@ func serviceTokenGuard() error {
 
 // maxFolderEntries bounds the entries folderEntries checks in a program's
 // folder; a folder holding more is refused rather than checked in part.
-// (chosen; not in the spec)
-const maxFolderEntries = 20000
+// (chosen; not in the spec) A variable for its test.
+var maxFolderEntries = 20000
 
 // folderEntries checks every file directly in a program's folder, as
 // adminOnlyLevel checks the program itself: owned by Administrators,

@@ -188,3 +188,42 @@ func TestServiceRulesBatchNoFallback(t *testing.T) {
 		t.Fatalf("same-account mode, not capable: %v", err)
 	}
 }
+
+// What folderEntries does with each kind of entry, without elevation: a
+// junction is refused, a plain subfolder (the member's own) is skipped, a
+// missing folder and one over the cap are refused.
+func TestFolderEntriesKinds(t *testing.T) {
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	withJunction := t.TempDir()
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(withJunction, "linked"), sys).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	if err := folderEntries(withJunction); err == nil || !strings.Contains(err.Error(), "is a junction") {
+		t.Errorf("a junction: %v", err)
+	}
+	withFolder := t.TempDir()
+	if err := os.Mkdir(filepath.Join(withFolder, "plugins"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := folderEntries(withFolder); err != nil {
+		t.Errorf("a plain subfolder only: %v", err)
+	}
+	if err := folderEntries(filepath.Join(withFolder, "missing")); err == nil || !strings.Contains(err.Error(), "can't be listed") {
+		t.Errorf("a missing folder: %v", err)
+	}
+	old := maxFolderEntries
+	t.Cleanup(func() { maxFolderEntries = old })
+	maxFolderEntries = 1
+	full := t.TempDir()
+	for _, n := range []string{"a", "b"} {
+		if err := os.Mkdir(filepath.Join(full, n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := folderEntries(full); err == nil || !strings.Contains(err.Error(), "more than 1 entries") {
+		t.Errorf("over the cap: %v", err)
+	}
+}
