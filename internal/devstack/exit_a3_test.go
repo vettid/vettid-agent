@@ -408,8 +408,12 @@ func TestExitA3Hold(t *testing.T) {
 		if code(out) == "owner_check_required" {
 			break
 		}
+		// The error's message and request_id (never a result): its
+		// causes share the code vault_unreachable, and a request_id says
+		// the request was sent and went unanswered.
+		t.Logf("execute_action past the deadline: %s %q request_id %v", code(out), out["message"], out["request_id"])
 		if time.Now().After(end) {
-			t.Fatalf("no owner_check_required 20 minutes past the deadline: %v", code(out))
+			t.Fatalf("no owner_check_required 20 minutes past the deadline: %s\nthe connector's log:\n%s", code(out), c.Stderr)
 		}
 		time.Sleep(time.Minute)
 	}
