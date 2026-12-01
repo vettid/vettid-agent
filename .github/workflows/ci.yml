@@ -189,6 +189,23 @@ jobs:
           for t in hop route-a shapes seclogon-disabled; do t="TestRunnerHopProbe/$t"
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe2.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # A3.10c's measurement: what a run leaves behind, and what the cut1
+      # service can find and remove of it: the run's processes by user SID
+      # (one with a DACL denying everyone else) and through the job, a
+      # scheduled task, files in shared folders, an HKCU Run value with no
+      # profile, breakaway and WMI; and two runs' window station entries
+      # changed at once. A throwaway service and users, removed afterwards.
+      - name: runner cleanup probe, verbose
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v -timeout 30m -run 'TestRunnerCleanupProbe$' ./internal/service | tee "$RUNNER_TEMP/probe4.txt"
+          for t in find leftovers station; do t="TestRunnerCleanupProbe/$t"
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       # internal/state's tests crashed on Windows with an access
       # violation (0xc0000005) and no Go trace. Run 10 more times,
       # verbosely, with GOTRACEBACK=wer, so a crash says where; the
