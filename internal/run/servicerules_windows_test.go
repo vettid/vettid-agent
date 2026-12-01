@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
 )
 
 // serviceRulesOn sets serviceRules with the real check for one test.
@@ -37,6 +39,20 @@ func TestServiceRulesOnDisk(t *testing.T) {
 	}
 	if err := programUnchangeable(filepath.Join(sys, "where.exe")); err != nil {
 		t.Errorf("System32's where.exe: %v", err)
+		// Every System32 file the rule refuses, with its whole descriptor,
+		// so that one run shows what the image holds.
+		entries, _ := os.ReadDir(sys)
+		for _, e := range entries {
+			p := filepath.Join(sys, e.Name())
+			if e.IsDir() && e.Type()&os.ModeSymlink == 0 && e.Type()&os.ModeIrregular == 0 {
+				continue
+			}
+			if err := adminOnlyCheck(p, false, admincheck.OtherService("")); err != nil {
+				sd, _ := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT,
+					windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+				t.Logf("refused beside the program: %s: %v; %v", p, err, sd)
+			}
+		}
 	}
 	own := t.TempDir()
 	if _, err := CheckRunPaths([]string{own}); err == nil || !(strings.Contains(err.Error(), "is owned by") || strings.Contains(err.Error(), "can be changed by")) {
