@@ -555,6 +555,8 @@ func (r *run) pairNew(ctx context.Context) error {
 // outcomes of the wait (rejected, timed out, approved but not saved),
 // keep the texts they have for a link, which say what went wrong
 // (chosen; not in the spec, which says every failure after the redeem).
+// A pairing resumed after an interruption keeps the link texts too: the
+// resumed run did not redeem a code.
 func (r *run) pairShort(ctx context.Context, sc *ShortCode) error {
 	o := r.o
 	raw := o.Relay
