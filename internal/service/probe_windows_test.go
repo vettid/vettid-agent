@@ -525,7 +525,9 @@ func deleteProfile(t *testing.T, sid string) {
 	// entry is deleted too (absent is fine) and a failed delete is an error.
 	fallback, listLeft, listDel := 0, 0, ""
 	if folder != "" {
-		if _, serr := os.Stat(folder); serr == nil {
+		if rerr := profileFolderRemovable(folder); rerr != nil {
+			t.Logf("profile folder of %s not removed: %v", sid, rerr)
+		} else if _, serr := os.Stat(folder); serr == nil {
 			if os.RemoveAll(folder) == nil {
 				fallback = 1
 			}

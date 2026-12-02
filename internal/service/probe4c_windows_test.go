@@ -891,19 +891,28 @@ func p4LxAdminReadPID(pid uint32) p4LxAdminRead {
 	}
 	defer windows.CloseHandle(h)
 	var tok windows.Token
-	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY|windows.READ_CONTROL, &tok); err != nil {
-		a.Open = "OpenProcessToken: " + err.Error()
-		return a
-	}
-	defer tok.Close()
-	a.Open = "ok"
-	if u, err := tok.GetTokenUser(); err != nil {
-		a.User = "GetTokenUser: " + err.Error()
+	// TOKEN_QUERY for the user and logon SID; the token's own descriptor
+	// through a separate READ_CONTROL open, so a refusal of one doesn't
+	// hide the other.
+	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY, &tok); err != nil {
+		a.Open = "OpenProcessToken(TOKEN_QUERY): " + err.Error()
 	} else {
-		a.User = u.User.Sid.String()
+		a.Open = "ok"
+		if u, err := tok.GetTokenUser(); err != nil {
+			a.User = "GetTokenUser: " + err.Error()
+		} else {
+			a.User = u.User.Sid.String()
+		}
+		a.LogonSID = logonSIDOf(tok)
+		tok.Close()
 	}
-	a.LogonSID = logonSIDOf(tok)
-	a.TokenSD = sdOf(windows.Handle(tok))
+	var rc windows.Token
+	if err := windows.OpenProcessToken(h, windows.READ_CONTROL, &rc); err != nil {
+		a.TokenSD = "OpenProcessToken(READ_CONTROL): " + err.Error()
+	} else {
+		a.TokenSD = sdOf(windows.Handle(rc))
+		rc.Close()
+	}
 	return a
 }
 
