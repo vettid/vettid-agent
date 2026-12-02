@@ -175,9 +175,10 @@ func (s *Server) toolSet() []*tool {
 					"the vault for nothing): the vault and device ids, the last contact, the access session and its end, the grants " +
 					"the member gave this agent (scope, approval, limits, expiry, connections), whether the vault paused the agent " +
 					"after repeated refused requests (suspended), and whether the vault waits for the member's daily check. " +
-					"grants_as_of is when the vault last sent the grants, changed or not; grants_confirmed is true once the connector " +
-					"has listed them in the current access session, which it does about 30 seconds after it starts, or sooner when a " +
-					"tool needs the grants.",
+					"grants_as_of is when the grants last changed, or when the connector's own list last found them unchanged. " +
+					"grants_confirmed is true once the connector has listed them in the current access session: about 30 seconds " +
+					"after it starts with a session, or sooner when a session starts or the vault refuses a request; it is false " +
+					"again when the session ends or a list disagrees.",
 				InputSchema: json.RawMessage(emptySchema),
 				Annotations: annotations{Title: "Show this agent's connection", ReadOnlyHint: true, IdempotentHint: true},
 			},

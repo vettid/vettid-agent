@@ -692,11 +692,12 @@ func TestGrantsAsOfRelist(t *testing.T) {
 		t.Errorf("an unchanged relist left grants_as_of at %v", got)
 	}
 	// A list under the same number that differs is not trusted.
+	held := e.m.ConnectionInfo().GrantsAsOf
 	e.c.Add(5 * time.Minute)
 	g2 := grant(t, e.c.Now(), spec{id: gid(2), scope: "message.send", approval: "ask", exp: e.c.Now().Add(time.Hour)})
 	e.listingN(t, seq, false, g1, g2)
 	_ = e.m.List(ctx)
-	if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || !got.Equal(now.Add(5*time.Minute)) {
-		t.Errorf("a differing list under the same number moved grants_as_of to %v", got)
+	if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || held == nil || !got.Equal(*held) {
+		t.Errorf("a differing list under the same number moved grants_as_of from %v to %v", held, got)
 	}
 }
