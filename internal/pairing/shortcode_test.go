@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/pairing/pairtest"
 	"github.com/vettid/vettid-vault/vms/paircode"
 )
 
@@ -447,7 +448,7 @@ func TestShortCodeMemory(t *testing.T) {
 	f := vectorRelay(t, v)
 	f.redeem = func(w http.ResponseWriter, _ []byte) { t.Error("redeemed") }
 	r := vectorRedeemer(t, v, f)
-	r.freeMemory = func() (uint64, bool) { return codeMemory - 1, true }
+	r.freeMemory = func() (uint64, bool) { return codeRoom - 1, true }
 	_, err := r.redeem(context.Background(), vectorCode(t, v.Code))
 	checkOutcome(t, err, ErrCodeMemory)
 	// A platform that cannot tell goes on.
@@ -483,7 +484,7 @@ func TestShortCodeTexts(t *testing.T) {
 // and s_c, as a vault would.
 func sealVector(t *testing.T, v *pcVector, bundle string) string {
 	t.Helper()
-	x, err := paircode.X(paircode.PurposeAgent, v.R, []byte(v.Code), b64(t, v.SCB64))
+	x, err := pairtest.X(paircode.PurposeAgent, v.R, []byte(v.Code), b64(t, v.SCB64))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -211,6 +211,9 @@ type run struct {
 	prot         state.Protector // the new pairing's protector
 	created      bool            // the state file now holds this run's record
 	replace      bool            // a state file exists and is replaced at the first write
+	// short: this run redeemed a short code, so a relay or vault failure
+	// after it gives the "didn't work" text.
+	short bool
 }
 
 // Pair runs `vettid-agent pair` (AGENT-PLAN §4.3):
@@ -582,6 +585,7 @@ func (r *run) pairShort(ctx context.Context, sc *ShortCode) error {
 	if err != nil {
 		return r.codeError(ctx, err)
 	}
+	r.short = true
 	defer clear(opened.JSON)
 	r.cur = rec
 	d, err := client.New(wctx, r.clientConfig(client.Config{Role: "agent", Name: o.Name, RelayURL: relay}))
@@ -627,6 +631,9 @@ func (r *run) showAndWait(ctx context.Context, d *client.Device, rec *Record, sa
 	o := r.o
 	shown, err := FormatSAS(sas)
 	if err != nil {
+		if r.short {
+			return r.failWipe(ErrCodeDidntWork)
+		}
 		return r.failWipe(err)
 	}
 	// Saved before the SAS is shown: a shown SAS always has a resumable
@@ -695,6 +702,9 @@ func (r *run) wait(ctx context.Context, d *client.Device, rec *Record) error {
 		return r.failWipe(notSavedInTime(r.saveErr))
 	case dctx.Err() != nil:
 		return r.failWipe(ErrExpired)
+	case r.short:
+		// The relay or the vault failed after the code was redeemed.
+		return r.failWipe(ErrCodeDidntWork)
 	default:
 		return r.failWipe(errors.New("your vault's answer could not be read; start again from your phone"))
 	}

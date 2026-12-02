@@ -43,7 +43,7 @@ func TestShortCodeMemoryBeforeRedeem(t *testing.T) {
 		if reads.Add(1) == 1 {
 			return 1 << 34, true
 		}
-		return codeMemory - 1, true
+		return codeRoom - 1, true
 	}
 	_, err := r.redeem(context.Background(), vectorCode(t, v.Code))
 	checkOutcome(t, err, ErrCodeMemory)

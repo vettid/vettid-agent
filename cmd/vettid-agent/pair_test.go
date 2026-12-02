@@ -161,3 +161,23 @@ func TestPairShortCodeCommand(t *testing.T) {
 		t.Fatalf("bad --relay: %v requests, stderr:\n%s", v2.Requests(), errOut.String())
 	}
 }
+
+// The three operator texts the owner approved (Ground Control 22188),
+// copied here: a reworded one fails.
+func TestPairOperatorTextsApproved(t *testing.T) {
+	collapse := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	if got, want := pairing.ErrRelayFlag.Error(), "--relay must be the relay your phone shows under the code: a host name, with its port if the phone shows one (for example relay.example.org or relay.example.org:8443); an IP address, a path or a scheme other than https is refused"; got != want {
+		t.Errorf("ErrRelayFlag %q, approved %q", got, want)
+	}
+	usage := `Pairs this connector with your vault as an agent. On your phone, open Devices & agents and choose Pair an agent, then give the code it shows (XXXX-XXXX), or the link it shows under "Show a link instead": as CODE, or typed or pasted when asked, or on standard input. If the phone shows a relay under the code, give it with --relay. A CODE on the command line can be seen by other users of this computer while the command runs; typing it when asked avoids that.`
+	synopsis := "vettid-agent pair --name NAME [--label LABEL] [--relay HOST] [--restart] [CODE]"
+	if c := collapse(pairUsage); !strings.Contains(c, usage) || !strings.Contains(c, synopsis) {
+		t.Errorf("the usage text is not the approved one:\n%s", pairUsage)
+	}
+	var out, errOut bytes.Buffer
+	run([]string{"pair", "-h"}, &out, &errOut)
+	help := "-relay HOST the relay HOST your phone shows under the code, if it shows one (default relay.vettid.org; a link ignores it)"
+	if !strings.Contains(collapse(errOut.String()), help) {
+		t.Errorf("the --relay help is not the approved one:\n%s", errOut.String())
+	}
+}

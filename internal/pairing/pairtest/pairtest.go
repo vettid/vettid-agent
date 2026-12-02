@@ -336,7 +336,7 @@ func (v *Vault) ShortCode(ttl time.Duration, vaultURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tag, err := paircode.Tag(paircode.PurposeAgent, ShortCodeRelay, code, salt.SR)
+	tag, err := Tag(paircode.PurposeAgent, ShortCodeRelay, code, salt.SR)
 	if err != nil {
 		return "", err
 	}
@@ -349,7 +349,7 @@ func (v *Vault) ShortCode(ttl time.Duration, vaultURL string) (string, error) {
 		return "", err
 	}
 	claimID := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw))[:invite.ClaimIDLen]
-	x, err := paircode.X(paircode.PurposeAgent, ShortCodeRelay, code, sc)
+	x, err := X(paircode.PurposeAgent, ShortCodeRelay, code, sc)
 	if err != nil {
 		return "", err
 	}

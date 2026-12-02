@@ -113,6 +113,19 @@ func CanonicalRelay(s string) (string, error) {
 // codeMemory is what one derivation needs (Argon2id, m = 256 MiB).
 const codeMemory = uint64(paircode.ArgonMemoryKiB) * 1024
 
+// codeRoom is the free memory asked for before a derivation: the block
+// and room for the rest of the process beside it, which takes the peak
+// to about 276 MB (chosen; not in the spec). The text still names the
+// block's 256 MB.
+const codeRoom = codeMemory + 64<<20
+
+// codeTag and codeX are paircode.Tag and paircode.X; tests replace them
+// to reuse a derivation across cases.
+var (
+	codeTag = paircode.Tag
+	codeX   = paircode.X
+)
+
 // maxRedeemAnswer bounds the redeem's 200 answer: the blob is at most
 // the relay's max_claim_bytes (64 KiB), base64, plus the other members.
 const maxRedeemAnswer = 128 << 10
@@ -153,7 +166,7 @@ func (r *redeemer) redeem(ctx context.Context, code *ShortCode) (*redeemed, erro
 	}
 	// The memory check, as far as the platform allows, before the first
 	// derivation: without room the code is not spent.
-	if free, known := r.freeMemory(); known && free < codeMemory {
+	if free, known := r.freeMemory(); known && free < codeRoom {
 		return nil, ErrCodeMemory
 	}
 	tags := make([]redeemTag, 0, len(salts))
@@ -163,7 +176,7 @@ func (r *redeemer) redeem(ctx context.Context, code *ShortCode) (*redeemed, erro
 		}
 	}()
 	for _, s := range salts {
-		tag, err := paircode.Tag(paircode.PurposeAgent, r.relay, code.b, s.SR)
+		tag, err := codeTag(paircode.PurposeAgent, r.relay, code.b, s.SR)
 		// Each derivation's 256 MiB goes back before the next one and
 		// before x: back to back they would peak near twice that.
 		debug.FreeOSMemory()
@@ -174,7 +187,7 @@ func (r *redeemer) redeem(ctx context.Context, code *ShortCode) (*redeemed, erro
 	}
 	// x needs the same room after the redeem, when the code is spent: the
 	// memory is checked again first, and without room nothing is redeemed.
-	if free, known := r.freeMemory(); known && free < codeMemory {
+	if free, known := r.freeMemory(); known && free < codeRoom {
 		return nil, ErrCodeMemory
 	}
 	claim, err := r.post(ctx, tags)
@@ -355,7 +368,9 @@ func (r *redeemer) post(parent context.Context, tags []redeemTag) (*codeClaim, e
 // kind agent, remote false, exp not passed. The bundle must also name
 // this relay as the vault's, as a link's must (the AEAD already binds r).
 func (r *redeemer) open(code *ShortCode, c *codeClaim) (*redeemed, error) {
-	x, err := paircode.X(paircode.PurposeAgent, r.relay, code.b, c.Salt)
+	x, err := codeX(paircode.PurposeAgent, r.relay, code.b, c.Salt)
+	// The derivation's 256 MiB goes back now: the service runs on.
+	debug.FreeOSMemory()
 	if err != nil {
 		return nil, ErrCodeDidntWork
 	}
