@@ -98,7 +98,8 @@ type p4LxCmd struct {
 	// prober tries the anonymous pipes of the process PipeOf.
 	Y      *p4LyProgCmd `json:"y,omitempty"`
 	PipeOf uint32       `json:"pipe_of,omitempty"`
-	W      *p4LwCmd     `json:"w,omitempty"` // probe4g: the program's work in the run folders
+	W      *p4LwCmd     `json:"w,omitempty"`    // probe4g: the program's work in the run folders
+	Desk   *p4LhDeskTry `json:"desk,omitempty"` // probe4h: the prober opens a station and a desktop by name
 }
 
 // p4LxHeld is what a handle the prober opened at stage (a) still does.
@@ -130,6 +131,7 @@ type p4LxProber struct {
 	Extra    map[string]p4LxExtra   `json:"extra"`  // stage/label (variant x)
 	Race     map[string]p4LxRaceRec `json:"race"`   // stage
 	Pipes    map[string]string      `json:"pipes"`  // stage
+	Desks    map[string]string      `json:"desks"`  // stage
 }
 
 // p4LxProg is a logon-#2 program's record.
@@ -149,6 +151,7 @@ type p4LxProg struct {
 	Tools     map[string]string      `json:"tools,omitempty"`  // tool: result
 	Y         map[string]p4LyProgRec `json:"y,omitempty"`      // when: the program's tries of its launcher
 	W         map[string]string      `json:"w,omitempty"`      // probe4g: the work's results
+	UI        string                 `json:"ui,omitempty"`     // probe4h: user32 and ole32 at start (variant j)
 }
 
 // p4LxLauncher is a launcher's record.
@@ -238,6 +241,7 @@ type p4LxResult struct {
 	WA  *p4LyY `json:"wa,omitempty"`
 	WAP *p4LyY `json:"wap,omitempty"`
 	WB  *p4LyY `json:"wb,omitempty"`
+	J   *p4LhJ `json:"j,omitempty"` // probe4h
 }
 
 // p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
@@ -481,6 +485,9 @@ func p4LxWait[T any](path string, d time.Duration, ok func(T) bool) (T, bool) {
 // start the program 2c-style and wait; s first sets its own token's
 // default DACL.
 func runP4LxLauncher() int {
+	if *p4Phase == "j" {
+		return runP4LhLauncher()
+	}
 	if *p4Phase == "y" || *p4Phase == "yb" || p4LwIsW(*p4Phase) {
 		return runP4LyLauncher()
 	}
@@ -556,7 +563,7 @@ func runP4LxProber() int {
 	tok := windows.GetCurrentProcessToken()
 	r := p4LxProber{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok),
 		Probes: map[string]p4OpenProbe{}, Held: map[string]p4LxHeld{}, Files: map[string]p4LxFile{}, Extra: map[string]p4LxExtra{},
-		Race: map[string]p4LxRaceRec{}, Pipes: map[string]string{}}
+		Race: map[string]p4LxRaceRec{}, Pipes: map[string]string{}, Desks: map[string]string{}}
 	_ = writeJSON(*p4Out, r)
 	type held struct{ p, t windows.Handle }
 	hs := map[string]held{}
@@ -581,6 +588,9 @@ func runP4LxProber() int {
 		}
 		if c.PipeOf != 0 {
 			r.Pipes[c.Stage] = p4LyPipeTry(c.PipeOf)
+		}
+		if c.Desk != nil {
+			r.Desks[c.Stage] = p4LhDeskOpen(*c.Desk)
 		}
 		for _, tg := range c.Targets {
 			key := c.Stage + "/" + tg.Label
@@ -646,6 +656,9 @@ func runP4LxProg() int {
 	tok := windows.GetCurrentProcessToken()
 	r := p4LxProg{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok),
 		ProcessSD: sdOf(windows.CurrentProcess()), ThreadSD: sdOf(windows.CurrentThread()), Files: map[string]string{}, Probes: map[string]p4OpenProbe{}}
+	if *p4Label == "j" {
+		r.UI = p4LhUI()
+	}
 	_ = writeJSON(*p4Out, r)
 	cmdPath := filepath.Join(filepath.Dir(*p4Exe), "launcherx-cmd-"+*p4Label+".txt")
 	if p4LwIsW(*p4Label) {
@@ -966,6 +979,8 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	r.WA = runP4LyVariantY(lxEnv, "wa", false)
 	r.WAP = runP4LyVariantY(lxEnv, "wap", false)
 	r.WB = runP4LyVariantY(lxEnv, "wb", false)
+	// Last: it moves the window station's runner entry (probe4h).
+	r.J = runP4LhVariantJ(lxEnv)
 	// The administrator (the test) reads the tokens of logon #1's launcher
 	// and program and of each variant's launcher while they are alive:
 	// after every stage (c), before the prober ends and the jobs are ended.
@@ -1492,5 +1507,6 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		p4LyFacts(t, w, pr, admin)
 		p4LwFacts(t, w)
 	}
+	p4LhFacts(t, r.J, pr)
 	p4Sweep(t, "launcher", ua.SID)
 }
