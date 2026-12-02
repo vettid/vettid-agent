@@ -328,9 +328,10 @@ jobs:
           try {
             # The test binary's folder readable, and a temporary folder of
             # the user's own: Start-Process -Credential passes this
-            # environment, whose TEMP the user can't write.
+            # environment, whose TEMP the user can't write. Full control,
+            # as in a profile's TEMP: a test sets the owner of its own file.
             icacls $dir /grant "${name}:(OI)(CI)RX" | Out-Null
-            icacls $tmp /grant "${name}:(OI)(CI)M" | Out-Null
+            icacls $tmp /grant "${name}:(OI)(CI)F" | Out-Null
             sc.exe config seclogon start= demand | Out-Null
             sc.exe start seclogon | Out-Null
             $cred = New-Object Management.Automation.PSCredential($name, $sec)
