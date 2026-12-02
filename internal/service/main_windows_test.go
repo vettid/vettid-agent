@@ -31,13 +31,16 @@ func TestMain(m *testing.M) {
 	for _, sid := range sids {
 		folder := profileFolder(sid)
 		err := tryDeleteProfile(sid, time.Until(end))
-		removed := ""
+		removed, before, after := "", int64(0), int64(0)
 		if err != nil && folder != "" {
 			if _, serr := os.Stat(folder); serr == nil {
+				before = dirSizeMB(folder)
+				// What is in use (the loaded registry hive) stays; the rest goes.
 				removed = errString(os.RemoveAll(folder))
+				after = dirSizeMB(folder)
 			}
 		}
-		fmt.Fprintf(os.Stderr, "probe profile retry sid=%q folder=%q profile_deleted=%q folder_remove=%q\n", sid, folder, errString(err), removed)
+		fmt.Fprintf(os.Stderr, "probe profile retry sid=%q folder=%q profile_deleted=%q folder_remove=%q size_mb_before=%d size_mb_after=%d\n", sid, folder, errString(err), removed, before, after)
 	}
 	os.Exit(code)
 }

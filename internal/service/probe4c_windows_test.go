@@ -41,6 +41,10 @@ package service
 //   - COM local-server activation: the positive control by an ordinary
 //     standard user (seclogon, interactive logon with profile, outside any
 //     job), then the run's program.
+//   - The premise, read by this test (elevated, SeDebugPrivilege) while the
+//     service holds the processes alive: the user, the logon SID and the
+//     token's owner and DACL of logon #1's launcher and program and of each
+//     variant's launcher.
 //
 // Facts are logged as "probe4 launcher… key=\"value\" …"; only the positive
 // controls that decide are asserted.
@@ -169,6 +173,7 @@ type p4LxVariant struct {
 	StageAck           map[string]string `json:"stage_ack"`
 	Launcher           p4LxLauncher      `json:"launcher"`
 	Program            p4LxProg          `json:"program"`
+	LauncherPID        uint32            `json:"launcher_pid"` // pi.ProcessId
 	TokenViaPIDAfter   string            `json:"token_logon_sid_via_pid_after_c"`
 	ProgramToken       string            `json:"program_token_via_pid"`
 	FileSDDL           map[string]string `json:"file_sddl_as_created,omitempty"`
@@ -193,6 +198,11 @@ type p4LxResult struct {
 	// Item 4: where the folders' logon SID came from: "service_read",
 	// "launcher_report" or "none".
 	FolderLogonSource string `json:"folder_logon_source"`
+	// The administrator's read: the processes it is given (the record's
+	// pids, while they are alive) and whether it answered.
+	ProberLauncherPID uint32            `json:"prober_launcher_pid"`
+	AdminTargets      map[string]uint32 `json:"admin_targets"`
+	Admin             string            `json:"admin_wait"`
 }
 
 // p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
@@ -631,6 +641,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		return r
 	}
 	alive = append(alive, live{pi, job})
+	r.ProberLauncherPID = pi.ProcessId
 	r.ProberLogonSvc, r.ProberUserSvc = p4LxTokenLogon(pi.Process), p4LxTokenUser(pi.Process)
 	r.ProberLauncher, _ = p4LxWait(filepath.Join(ua.OutDir, "launcherx-launcher-1.json"), 45*time.Second, func(x p4LxLauncher) bool { return x.Done })
 	proberOut := filepath.Join(ua.OutDir, "launcherx-prober.json")
@@ -661,6 +672,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 			continue
 		}
 		alive = append(alive, live{pi, job})
+		vr.LauncherPID = pi.ProcessId
 		// Was it created suspended? Suspend once more and put it back.
 		vr.SuspendCount = -1
 		if prev, _, e := procSuspendThread.Call(uintptr(pi.Thread)); uint32(prev) == 0xffffffff {
@@ -793,6 +805,29 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		}
 		writeCmd(v, p4LxCmd{Seq: 2, Stage: "end", End: true})
 	}
+	// The administrator (the test) reads the tokens of logon #1's launcher
+	// and program and of each variant's launcher while they are alive:
+	// after every stage (c), before the prober ends and the jobs are ended.
+	r.AdminTargets = map[string]uint32{"prober_launcher": r.ProberLauncherPID, "prober_program": r.Prober.PID}
+	for _, v := range p4LxVariants {
+		if vr := r.Variants[v]; vr != nil && vr.LauncherPID != 0 {
+			r.AdminTargets["launcher_"+v] = vr.LauncherPID
+		}
+	}
+	r.Admin = "no ready file configured"
+	if c.Ready != "" {
+		if err := writeJSON(c.Ready, r.AdminTargets); err != nil {
+			r.Admin = "ready: " + err.Error()
+		} else {
+			r.Admin = "no answer in 2m"
+			for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(250 * time.Millisecond) {
+				if _, err := os.Stat(c.Done); err == nil {
+					r.Admin = "ok"
+					break
+				}
+			}
+		}
+	}
 	_ = proberStage(p4LxCmd{Stage: "end", End: true})
 	return r
 }
@@ -829,6 +864,75 @@ func p4LxStdCOM(u probeUser, exe, clsid, out string, wait time.Duration) (string
 		hr = strings.TrimSpace(string(bb))
 	}
 	return "ok", exit, hr
+}
+
+// p4LxAdminRead is the elevated test's read of one process's token.
+type p4LxAdminRead struct {
+	PID      uint32
+	Open     string // "ok", or the OpenProcess/OpenProcessToken error
+	User     string
+	LogonSID string
+	TokenSD  string // the token object's owner and DACL
+}
+
+// p4LxAdminReadPID opens pid for query-limited, its token for
+// TOKEN_QUERY|READ_CONTROL, and reads the user, the logon SID and the
+// token object's owner and DACL.
+func p4LxAdminReadPID(pid uint32) p4LxAdminRead {
+	a := p4LxAdminRead{PID: pid}
+	if pid == 0 {
+		a.Open = "no pid"
+		return a
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		a.Open = "OpenProcess: " + err.Error()
+		return a
+	}
+	defer windows.CloseHandle(h)
+	var tok windows.Token
+	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY|windows.READ_CONTROL, &tok); err != nil {
+		a.Open = "OpenProcessToken: " + err.Error()
+		return a
+	}
+	defer tok.Close()
+	a.Open = "ok"
+	if u, err := tok.GetTokenUser(); err != nil {
+		a.User = "GetTokenUser: " + err.Error()
+	} else {
+		a.User = u.User.Sid.String()
+	}
+	a.LogonSID = logonSIDOf(tok)
+	a.TokenSD = sdOf(windows.Handle(tok))
+	return a
+}
+
+// p4LxCmp compares two logon SIDs only when both are logon SIDs: "true"
+// when they are equal (or, with differs, when they are not), else "not
+// compared: <why>".
+func p4LxCmp(a, aName, b, bName string, differs bool) string {
+	var why []string
+	if !p4IsLogonSID(a) {
+		why = append(why, fmt.Sprintf("%s is %q", aName, a))
+	}
+	if !p4IsLogonSID(b) {
+		why = append(why, fmt.Sprintf("%s is %q", bName, b))
+	}
+	if len(why) > 0 {
+		return "not compared: " + strings.Join(why, ", ")
+	}
+	return strconv.FormatBool((a == b) != differs)
+}
+
+// p4LxSvcRead is a service token read's answer: "ok", or the error.
+func p4LxSvcRead(s string) string {
+	if p4IsLogonSID(s) || strings.HasPrefix(s, "S-1-5-21-") {
+		return "ok"
+	}
+	if s == "" {
+		return "not attempted"
+	}
+	return s
 }
 
 // runP4LauncherSubtest is the launcher subtest's body.
@@ -873,9 +977,56 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	}
 	p4Fact(t, "launcher com_control", "user", su.SID, "start", ctlStart, "exit", ctlExit, "hresult", ctlHR,
 		"marker", strconv.FormatBool(ctlOK), "marker_user", ctlMk.User, "marker_in_job", ctlMk.InJob, "credit", credit)
+	// The positive control decides whether the run's COM result means
+	// anything; asserted here, before anything later can stop the subtest.
+	if credit != "credited" {
+		t.Errorf("COM standard-user control %s: start %q, exit %q, hresult %q", credit, ctlStart, ctlExit, ctlHR)
+	}
+
+	// The administrator's read (this test, elevated) of the launchers' and
+	// the prober's tokens, while the service holds them alive.
+	ready, adminDone := filepath.Join(dir, "launcher-ready-"+tag+".json"), filepath.Join(dir, "launcher-admin-"+tag+".json")
+	t.Cleanup(func() {
+		_ = os.Remove(ready)
+		_ = os.Remove(adminDone)
+	})
+	admin := map[string]p4LxAdminRead{}
+	adminDebug := "not run"
+	during := func() bool {
+		bb, err := os.ReadFile(ready)
+		if err != nil {
+			return false
+		}
+		var targets map[string]uint32
+		if json.Unmarshal(bb, &targets) != nil {
+			return false
+		}
+		var tok windows.Token
+		if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err != nil {
+			adminDebug = "OpenProcessToken: " + err.Error()
+		} else {
+			adminDebug = errString(setPrivilege(tok, "SeDebugPrivilege", true))
+		}
+		for k, pid := range targets {
+			admin[k] = p4LxAdminReadPID(pid)
+		}
+		if tok != 0 {
+			if adminDebug == "ok" {
+				if err := setPrivilege(tok, "SeDebugPrivilege", false); err != nil {
+					t.Errorf("turning SeDebugPrivilege off again: %v", err)
+				}
+			}
+			tok.Close()
+		}
+		if err := os.WriteFile(adminDone, []byte("{}"), 0o600); err != nil {
+			t.Errorf("the administrator's answer: %v", err)
+		}
+		return true
+	}
 
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
-		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID, Wait: 17 * time.Minute}, nil)
+		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID,
+			Ready: ready, Done: adminDone, Wait: 19 * time.Minute}, during)
 	r := res.Launcher
 	if r == nil {
 		t.Fatal("no launcher record")
@@ -885,6 +1036,27 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		"prober_logon_sid", pr.LogonSID, "prober_user", pr.User, "prober_launcher_program", r.ProberLauncher.ProgStart, "cleanup", r.Cleanup,
 		"prober_logon_sid_by_service", r.ProberLogonSvc, "prober_user_by_service", r.ProberUserSvc,
 		"prober_program_logon_sid_by_service_pid", r.ProberProgLogonSvc, "held_handle_tests", "vm_read,suspend_resume")
+	// The administrator's read, against the pids in the record.
+	recPID := map[string]uint32{"prober_launcher": r.ProberLauncher.PID, "prober_program": pr.PID}
+	for _, v := range p4LxVariants {
+		if vr := r.Variants[v]; vr != nil {
+			recPID["launcher_"+v] = vr.Launcher.PID
+		}
+	}
+	p4Fact(t, "launcher admin", "admin_wait", r.Admin, "enable_debug", adminDebug, "targets", fmt.Sprint(r.AdminTargets))
+	for _, k := range []string{"prober_launcher", "prober_program", "launcher_p", "launcher_t", "launcher_s"} {
+		a, ok := admin[k]
+		if !ok {
+			p4Fact(t, "launcher admin_read", "target", k, "read", "none")
+			continue
+		}
+		p4Fact(t, "launcher admin_read", "target", k, "pid", strconv.Itoa(int(a.PID)), "record_pid", strconv.Itoa(int(recPID[k])),
+			"open", a.Open, "user", a.User, "logon_sid", a.LogonSID, "token_sd", a.TokenSD)
+	}
+	// Can the service read a seclogon launcher's token? Facts, not asserts.
+	p4Fact(t, "launcher service_token_read", "target", "prober_launcher", "how", "service handle",
+		"logon_sid", p4LxSvcRead(r.ProberLogonSvc), "user", p4LxSvcRead(r.ProberUserSvc))
+	p4Fact(t, "launcher service_token_read", "target", "prober_program", "how", "pid", "logon_sid", p4LxSvcRead(r.ProberProgLogonSvc))
 	for _, v := range p4LxVariants {
 		vr := r.Variants[v]
 		if vr == nil {
@@ -910,9 +1082,13 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 			"process_sd_after_b", vr.ProcessSDAfterB, "thread_sd_after_b", vr.ThreadSDAfterB)
 		p4Fact(t, "launcher logon_sid", "variant", v, "via_handle", vr.TokenViaHandle, "via_pid", vr.TokenViaPID,
 			"via_pid_after_c", vr.TokenViaPIDAfter, "launcher_report", l.LogonSID, "program_report", vr.Program.LogonSID,
-			"handle_matches_report", strconv.FormatBool(vr.TokenViaHandle == l.LogonSID), "differs_from_logon1", strconv.FormatBool(l.LogonSID != pr.LogonSID),
+			"handle_matches_report", p4LxCmp(vr.TokenViaHandle, "via_handle", l.LogonSID, "launcher_report", false),
+			"differs_from_logon1", p4LxCmp(l.LogonSID, "launcher_report", pr.LogonSID, "prober_report", true),
 			"program_token_by_service", vr.ProgramToken, "user_via_handle", vr.UserViaHandle,
-			"differs_from_logon1_by_service", strconv.FormatBool(vr.LogonSIDUsed != r.ProberLogonSvc))
+			"differs_from_logon1_by_service", p4LxCmp(vr.LogonSIDUsed, "logon_sid_used", r.ProberLogonSvc, "prober_logon_sid_by_service", true))
+		p4Fact(t, "launcher service_token_read", "target", "launcher_"+v, "via_handle", p4LxSvcRead(vr.TokenViaHandle),
+			"via_pid", p4LxSvcRead(vr.TokenViaPID), "via_pid_after_c", p4LxSvcRead(vr.TokenViaPIDAfter), "user_via_handle", p4LxSvcRead(vr.UserViaHandle))
+		p4Fact(t, "launcher service_token_read", "target", "launcher_"+v+"_program", "how", "pid", "logon_sid", p4LxSvcRead(vr.ProgramToken))
 		p4Fact(t, "launcher self", "variant", v, "self_default_dacl", l.SelfDefaultDACL, "threads_at_start", strconv.Itoa(l.ThreadsAtStart),
 			"default_dacl", l.DefaultDACL, "process_sd_at_start", l.ProcessSDAtStart, "thread_sd_at_start", l.ThreadSDAtStart,
 			"lock", l.Lock, "lock_tid", strconv.Itoa(int(l.LockTID)), "lock_covers", "the current goroutine's thread, not pi.ThreadId",
@@ -954,17 +1130,21 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		// f2 only when f1's control (logon #1 opens a plain-folder file for
 		// WRITE_DAC|READ_CONTROL) held.
 		f1 := pr.Files["p-files/"+p4LxFolder("f1", tag)]
+		src := r.FolderLogonSource
+		if src == "" {
+			src = "unset (variant p did not reach the folders)"
+		}
 		for _, kind := range []string{"f1", "f2"} {
 			name := p4LxFolder(kind, tag)
 			f := pr.Files["p-files/"+name]
 			fc := "credited"
 			switch {
-			case r.FolderLogonSource != "service_read":
-				fc = "uncredited: logon SID from " + r.FolderLogonSource
+			case src != "service_read":
+				fc = "uncredited: logon SID from " + src
 			case kind == "f2" && f1.WriteDACRead != "ok":
 				fc = "uncredited: f1 control failed"
 			}
-			p4Fact(t, "launcher file", "folder", kind, "credit", fc, "logon_sid_source", r.FolderLogonSource, "folder_create", r.Folders[name], "folder_sddl", r.FolderSDDL[name],
+			p4Fact(t, "launcher file", "folder", kind, "credit", fc, "logon_sid_source", src, "folder_create", r.Folders[name], "folder_sddl", r.FolderSDDL[name],
 				"run_create", vp.Program.Files[name], "file_sddl_as_created", vp.FileSDDL[name], "logon1_read", f.Read,
 				"logon1_write_dac_read_control", f.WriteDACRead, "logon1_rewrite", f.Rewrite, "logon1_read_after", f.ReadAfter)
 		}
@@ -974,6 +1154,8 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		if runMk.PID != 0 {
 			_ = p4EndIfUnder(runMk.PID, dir)
 		}
+	} else {
+		p4Fact(t, "launcher com_run", "result", "not reached: no variant p record", "credit", credit)
 	}
 	if ctlMk.PID != 0 {
 		_ = p4EndIfUnder(ctlMk.PID, dir)
@@ -986,9 +1168,42 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	if !p4IsLogonSID(pr.LogonSID) {
 		t.Fatalf("the logon-#1 prober has no logon SID: %q", pr.LogonSID)
 	}
-	// The premise, as the service reads it: logon #1 is a logon SID.
-	if !p4IsLogonSID(r.ProberLogonSvc) {
-		t.Errorf("the service could not read logon #1's logon SID: %q", r.ProberLogonSvc)
+	// The premise, as the administrator (this test) reads it while the
+	// processes are alive: logon #1 (the prober's launcher and program) and
+	// each variant's launcher have logon SIDs, the variants' differ from
+	// logon #1's, the program's is its launcher's, and all are one user.
+	if r.Admin != "ok" {
+		t.Errorf("the administrator's read was not answered: %q", r.Admin)
+	}
+	logon1 := admin["prober_launcher"]
+	adminKeys := []string{"prober_launcher", "prober_program"}
+	for _, v := range p4LxVariants {
+		if vr := r.Variants[v]; vr != nil && vr.Create == "ok" {
+			adminKeys = append(adminKeys, "launcher_"+v)
+		}
+	}
+	for _, k := range adminKeys {
+		a, ok := admin[k]
+		switch {
+		case !ok:
+			t.Errorf("admin read %s: not read", k)
+			continue
+		case a.Open != "ok":
+			t.Errorf("admin read %s (pid %d): %s", k, a.PID, a.Open)
+			continue
+		}
+		if !p4IsLogonSID(a.LogonSID) {
+			t.Errorf("admin read %s (pid %d): no logon SID: %q", k, a.PID, a.LogonSID)
+		}
+		if !strings.HasPrefix(a.User, "S-1-5-21-") || a.User != logon1.User {
+			t.Errorf("admin read %s (pid %d): user %q, logon #1's launcher's %q", k, a.PID, a.User, logon1.User)
+		}
+		if strings.HasPrefix(k, "launcher_") && a.LogonSID == logon1.LogonSID {
+			t.Errorf("admin read %s (pid %d): its logon SID is logon #1's: %s", k, a.PID, a.LogonSID)
+		}
+	}
+	if pp := admin["prober_program"]; p4IsLogonSID(pp.LogonSID) && pp.LogonSID != logon1.LogonSID {
+		t.Errorf("admin read: the prober program's logon SID %s is not its launcher's %s", pp.LogonSID, logon1.LogonSID)
 	}
 	for _, v := range p4LxVariants {
 		vr := r.Variants[v]
@@ -999,17 +1214,10 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		if vr.SuspendCount < 1 {
 			t.Errorf("variant %s: the launcher was not suspended at create (CREATE_SUSPENDED): %s", v, vr.SuspendedAtCreate)
 		}
-		// The premise, as the service reads it: a logon SID other than
-		// logon #1's, of the same user.
-		if !p4IsLogonSID(vr.LogonSIDUsed) {
-			t.Errorf("variant %s: the service did not read the launcher's logon SID: handle %q, pid %q", v, vr.TokenViaHandle, vr.TokenViaPID)
-		} else if vr.LogonSIDUsed == r.ProberLogonSvc {
-			t.Errorf("variant %s: the launcher's logon SID is logon #1's: %s", v, vr.LogonSIDUsed)
-		}
-		if vr.UserViaHandle != r.ProberUserSvc || !strings.HasPrefix(vr.UserViaHandle, "S-1-5-21-") {
-			t.Errorf("variant %s: the launcher's user %q is not the prober's %q (both read by the service)", v, vr.UserViaHandle, r.ProberUserSvc)
-		}
 		if v == "p" {
+			// Logon #1 opening the launcher as created is the window the
+			// round measures; if seclogon ever creates the launcher closed
+			// to it, this fails the round rather than credit the lock.
 			if h := pr.Held["p-a/p"]; h.ProcessOpen != "ok" || h.ThreadOpen != "ok" {
 				t.Errorf("variant p: logon #1 could not open the launcher at (a): process %q, thread %q", h.ProcessOpen, h.ThreadOpen)
 			}

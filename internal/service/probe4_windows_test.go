@@ -890,8 +890,8 @@ type probe4Config struct {
 	Tag   string               `json:"tag,omitempty"`
 	CLSID string               `json:"clsid,omitempty"` // escape: the com-activate class
 	Files []string             `json:"files,omitempty"`
-	Ready string               `json:"ready,omitempty"` // find: the processes, for the administrator; taskblock: the base run is done
-	Done  string               `json:"done,omitempty"`  // find: the administrator has looked; taskblock: the deny is set
+	Ready string               `json:"ready,omitempty"` // find, launcher: the processes, for the administrator; taskblock: the base run is done
+	Done  string               `json:"done,omitempty"`  // find, launcher: the administrator has looked; taskblock: the deny is set
 	// Wait is how long the test waits for the service's record (0: 15m),
 	// longer than the service's own worst case. The probe's worst case,
 	// under the CI step's go test -timeout of 75m: find 8m, leftovers 13m

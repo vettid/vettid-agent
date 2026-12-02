@@ -1857,6 +1857,10 @@ func profileFolder(sid string) string {
 	if err != nil {
 		return ""
 	}
+	// The value is a REG_EXPAND_SZ such as %SystemRoot%\ServiceProfiles\...
+	if x, err := registry.ExpandString(v); err == nil {
+		return x
+	}
 	return v
 }
 
