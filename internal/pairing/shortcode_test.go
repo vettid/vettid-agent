@@ -450,6 +450,7 @@ func TestShortCodeMemory(t *testing.T) {
 	r := vectorRedeemer(t, v, f)
 	r.freeMemory = func() (uint64, bool) { return codeRoom - 1, true }
 	oldTag := codeTag
+	t.Cleanup(func() { codeTag = oldTag })
 	var derived int
 	codeTag = func(p, relay string, code, salt []byte) ([]byte, error) {
 		derived++

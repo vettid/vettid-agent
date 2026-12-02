@@ -222,7 +222,7 @@ func TestPairShortCodeKeepsLinkTexts(t *testing.T) {
 		// is retried by the client until the window ends).
 		withFailingStore(t, &failingStore{failAt: 3, times: 1, failErr: errors.New("disk full")})
 		err := e.pair(context.Background(), e.shortCode(""), shortOpts(e, "example.com"))
-		if err == nil || errors.Is(err, ErrCodeDidntWork) || !strings.Contains(err.Error(), "disk full") {
+		if err == nil || errors.Is(err, ErrCodeDidntWork) || !strings.Contains(err.Error(), "the pairing state could not be saved: disk full") {
 			t.Fatalf("got %v", err)
 		}
 	})
