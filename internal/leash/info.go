@@ -26,14 +26,14 @@ type Info struct {
 	// requests (§10.11); its grants are listed but none is usable.
 	Suspended bool        `json:"suspended"`
 	Grants    []GrantInfo `json:"grants"`
-	// GrantsAsOf is when the grants last changed, or when this process's
-	// own list last found them unchanged. GrantsConfirmed says this
-	// process listed them in the current access session (otherwise they
-	// are as last saved or received): its first list comes listGrace
-	// (30 s) after it starts with an active session, or sooner when a
-	// session starts (device.session.granted) or the vault refuses a
-	// request (forbidden); it is false again when the session ends or a
-	// list disagrees.
+	// GrantsAsOf is when the grants last changed, or when the connector
+	// last listed them and found them unchanged. GrantsConfirmed is true
+	// once the connector has listed the grants in the current access
+	// session (otherwise they are as last saved or received): about 30
+	// seconds (listGrace) after it starts with a session, or sooner when a
+	// session starts or the vault answers a request forbidden; it is false
+	// while the session is not active, and after a grant list the
+	// connector could not trust, until the next list.
 	GrantsAsOf      *time.Time `json:"grants_as_of,omitempty"`
 	GrantsConfirmed bool       `json:"grants_confirmed"`
 }

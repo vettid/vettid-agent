@@ -107,7 +107,8 @@ type Saved struct {
 	// to ReadSaved.
 	Grants    []GrantInfo
 	Suspended bool
-	// AsOf is when the vault last sent them.
+	// AsOf is when the grants last changed, or when the connector last
+	// listed them and found them unchanged.
 	AsOf time.Time
 }
 

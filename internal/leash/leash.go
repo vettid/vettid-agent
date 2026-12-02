@@ -175,7 +175,8 @@ type Manager struct {
 	conn     Conn
 	deviceID string
 	ik       ed25519.PublicKey
-	// The grants as last applied, sorted by id; asOf: when.
+	// The grants as last applied, sorted by id; asOf: when they last
+	// changed, or when this process's own list last found them unchanged.
 	grants    []*Grant
 	suspended bool
 	asOf      time.Time

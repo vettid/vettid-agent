@@ -701,3 +701,47 @@ func TestGrantsAsOfRelist(t *testing.T) {
 		t.Errorf("a differing list under the same number moved grants_as_of from %v to %v", held, got)
 	}
 }
+
+// TestGrantsAsOfNoMoveOnFailure: after a good list, a list that fails (an
+// error answer, no answer, or an answer under an older grant_seq) leaves
+// grants_as_of where it was.
+func TestGrantsAsOfNoMoveOnFailure(t *testing.T) {
+	e := newEnv(t)
+	now := e.c.Now()
+	g1 := grant(t, now, spec{id: gid(1), scope: "message.send", approval: "ask", exp: now.Add(time.Hour)})
+	older := nextSeq() // a number below the one listed, never 0
+	seq := nextSeq()
+	e.listingN(t, seq, false, g1)
+	if err := e.m.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	held := e.m.ConnectionInfo().GrantsAsOf
+	if held == nil {
+		t.Fatal("no grants_as_of after a good list")
+	}
+	check := func(what string) {
+		t.Helper()
+		if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || !got.Equal(*held) {
+			t.Errorf("%s moved grants_as_of from %v to %v", what, held, got)
+		}
+	}
+	e.c.Add(time.Minute)
+	e.f.mu.Lock()
+	e.f.list = func() *vaultconn.Response { return fail("internal_error") }
+	e.f.mu.Unlock()
+	_ = e.m.List(ctx)
+	check("an error answer")
+	e.c.Add(time.Minute)
+	e.f.mu.Lock()
+	e.f.err = errors.New("no answer")
+	e.f.mu.Unlock()
+	_ = e.m.List(ctx)
+	check("no answer")
+	e.f.mu.Lock()
+	e.f.err = nil
+	e.f.mu.Unlock()
+	e.c.Add(time.Minute)
+	e.listingN(t, older, false, g1)
+	_ = e.m.List(ctx)
+	check("an answer under an older grant_seq")
+}
