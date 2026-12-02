@@ -551,10 +551,14 @@ func (r *run) pairNew(ctx context.Context) error {
 // that relay, and the handshake starts from the opened bundle
 // (client PairBundle). A failure of the relay, the handshake or the vault
 // after the redeem drops everything and gives the "didn't work" text; an
-// interruption gives the usual one. A failure to save the state, and the
-// outcomes of the wait (rejected, timed out, approved but not saved),
-// keep the texts they have for a link, which say what went wrong
+// interruption gives the usual one. A failure to save the started or
+// the waiting state, and the outcomes of the wait (rejected, timed out,
+// approved but not saved), keep the texts they have for a link, which say
+// what went wrong; a batch of the handshake that can't be saved is
+// retried by the client and ends as "didn't work"
 // (chosen; not in the spec, which says every failure after the redeem).
+// A pairing resumed after an interruption keeps the link texts too: the
+// resumed run did not redeem a code.
 func (r *run) pairShort(ctx context.Context, sc *ShortCode) error {
 	o := r.o
 	raw := o.Relay

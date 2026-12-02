@@ -183,3 +183,47 @@ func TestPairShortCodeSaveFails(t *testing.T) {
 		t.Errorf("%d redeems", n)
 	}
 }
+
+// After a redeem, the wait's outcomes and a failed save keep the texts
+// they have for a link (AGENT-PLAN §4.3 as amended): a rejection, the
+// time running out, an approval whose state can't be saved, and a failed
+// save of the waiting state.
+func TestPairShortCodeKeepsLinkTexts(t *testing.T) {
+	t.Run("rejected", func(t *testing.T) {
+		e := newEnv(t)
+		e.v.Decide = func(string) pairtest.Decision { return pairtest.Reject }
+		err := e.pair(context.Background(), e.shortCode(""), shortOpts(e, "example.com"))
+		if !errors.Is(err, ErrRejected) || err.Error() != TextRejected {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("timed out", func(t *testing.T) {
+		e := newEnv(t)
+		Window = 3 * time.Second // newEnv restores it
+		e.v.Decide = func(string) pairtest.Decision { return pairtest.Hold }
+		err := e.pair(context.Background(), e.shortCode(""), shortOpts(e, "example.com"))
+		if !errors.Is(err, ErrExpired) || err.Error() != TextExpired {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("approved, not saved", func(t *testing.T) {
+		e := newEnv(t)
+		// Writes: 1 started, 2 the hs.resp batch, 3 waiting, 4 and 5 the
+		// device.paired batch (both fail).
+		withFailingStore(t, &failingStore{failAt: 4, failErr: errors.New("disk full")})
+		err := e.pair(context.Background(), e.shortCode(""), shortOpts(e, "example.com"))
+		if err == nil || errors.Is(err, ErrCodeDidntWork) || !strings.Contains(err.Error(), "Unlink the agent on your phone") {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("waiting not saved", func(t *testing.T) {
+		e := newEnv(t)
+		// Write 3 is the waiting state's save (write 2, the hs.resp batch,
+		// is retried by the client until the window ends).
+		withFailingStore(t, &failingStore{failAt: 3, times: 1, failErr: errors.New("disk full")})
+		err := e.pair(context.Background(), e.shortCode(""), shortOpts(e, "example.com"))
+		if err == nil || errors.Is(err, ErrCodeDidntWork) || !strings.Contains(err.Error(), "the pairing state could not be saved: disk full") {
+			t.Fatalf("got %v", err)
+		}
+	})
+}

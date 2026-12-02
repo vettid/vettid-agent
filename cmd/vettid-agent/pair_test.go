@@ -171,13 +171,26 @@ func TestPairOperatorTextsApproved(t *testing.T) {
 	}
 	usage := `Pairs this connector with your vault as an agent. On your phone, open Devices & agents and choose Pair an agent, then give the code it shows (XXXX-XXXX), or the link it shows under "Show a link instead": as CODE, or typed or pasted when asked, or on standard input. If the phone shows a relay under the code, give it with --relay. A CODE on the command line can be seen by other users of this computer while the command runs; typing it when asked avoids that.`
 	synopsis := "vettid-agent pair --name NAME [--label LABEL] [--relay HOST] [--restart] [CODE]"
-	if c := collapse(pairUsage); !strings.Contains(c, usage) || !strings.Contains(c, synopsis) {
-		t.Errorf("the usage text is not the approved one:\n%s", pairUsage)
+	// Exactly: the second paragraph is the approved one, and the second
+	// synopsis line is the approved one.
+	paras := strings.Split(pairUsage, "\n\n")
+	if len(paras) < 2 || collapse(paras[1]) != usage {
+		t.Errorf("the usage paragraph is not exactly the approved one:\n%s", pairUsage)
+	}
+	if lines := strings.Split(paras[0], "\n"); len(lines) < 2 || strings.TrimSpace(lines[1]) != synopsis {
+		t.Errorf("the synopsis is not exactly the approved one:\n%s", paras[0])
 	}
 	var out, errOut bytes.Buffer
 	run([]string{"pair", "-h"}, &out, &errOut)
-	help := "-relay HOST the relay HOST your phone shows under the code, if it shows one (default relay.vettid.org; a link ignores it)"
-	if !strings.Contains(collapse(errOut.String()), help) {
-		t.Errorf("the --relay help is not the approved one:\n%s", errOut.String())
+	help := "the relay HOST your phone shows under the code, if it shows one (default relay.vettid.org; a link ignores it)"
+	lines := strings.Split(errOut.String(), "\n")
+	found := false
+	for i, l := range lines {
+		if strings.TrimSpace(l) == "-relay HOST" && i+1 < len(lines) {
+			found = strings.TrimSpace(lines[i+1]) == help
+		}
+	}
+	if !found {
+		t.Errorf("the --relay help is not exactly the approved one:\n%s", errOut.String())
 	}
 }

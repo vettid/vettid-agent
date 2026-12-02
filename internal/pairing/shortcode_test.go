@@ -449,8 +449,19 @@ func TestShortCodeMemory(t *testing.T) {
 	f.redeem = func(w http.ResponseWriter, _ []byte) { t.Error("redeemed") }
 	r := vectorRedeemer(t, v, f)
 	r.freeMemory = func() (uint64, bool) { return codeRoom - 1, true }
+	oldTag := codeTag
+	t.Cleanup(func() { codeTag = oldTag })
+	var derived int
+	codeTag = func(p, relay string, code, salt []byte) ([]byte, error) {
+		derived++
+		return oldTag(p, relay, code, salt)
+	}
 	_, err := r.redeem(context.Background(), vectorCode(t, v.Code))
+	codeTag = oldTag
 	checkOutcome(t, err, ErrCodeMemory)
+	if derived != 0 {
+		t.Errorf("%d derivations without the memory", derived)
+	}
 	// A platform that cannot tell goes on.
 	r.freeMemory = func() (uint64, bool) { return 0, false }
 	f.redeem = vectorRelay(t, v).redeem
