@@ -310,8 +310,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $dir = Join-Path $env:RUNNER_TEMP 'runtest'
-          $tmp = Join-Path $env:RUNNER_TEMP 'runtest-tmp'
+          # On the system drive: a batch file is run only from NTFS
+          # (internal/run), and RUNNER_TEMP's drive may be another file
+          # system on the runner image. Both drives are shown.
+          Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystemType, FileSystemLabel -AutoSize | Out-String | Write-Host
+          $base = Join-Path $env:SystemDrive 'vettid-runtest'
+          $dir = Join-Path $base 'runtest'
+          $tmp = Join-Path $base 'runtest-tmp'
           New-Item -ItemType Directory -Force $dir, $tmp | Out-Null
           go test -c -o (Join-Path $dir 'run.test.exe') ./internal/run
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -348,6 +353,7 @@ jobs:
             }
           } finally {
             try { Remove-LocalUser -Name $name } catch { Write-Warning "removing ${name}: $_" }
+            try { Remove-Item -Recurse -Force $base } catch { Write-Warning "removing ${base}: $_" }
           }
           if ($failed) { Write-Error $failed }
           exit 0
