@@ -246,6 +246,8 @@ type p4LxResult struct {
 	// the run after the administrator loaded the runner's hive.
 	HiveAtStart string            `json:"hive_at_start"`
 	Hive        map[string]string `json:"hive,omitempty"`
+	// Round 5c: the runner denied console sign-in.
+	Deny map[string]string `json:"deny,omitempty"`
 }
 
 // p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
@@ -725,7 +727,11 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	r := &p4LxResult{Variants: map[string]*p4LxVariant{}, Folders: map[string]string{}, FolderSDDL: map[string]string{}}
 	ua := c.Users["a"]
 	r.HiveAtStart = p4LhHiveState(ua.SID)
-	desk, done, setup := p4Desktop([]string{ua.SID})
+	runners := []string{ua.SID}
+	if uc, ok := c.Users["c"]; ok {
+		runners = append(runners, uc.SID) // round 5c's runner
+	}
+	desk, done, setup := p4Desktop(runners)
 	r.Setup = setup
 	if setup != "ok" {
 		return r
@@ -984,6 +990,9 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	r.WA = runP4LyVariantY(lxEnv, "wa", false)
 	r.WAP = runP4LyVariantY(lxEnv, "wap", false)
 	r.WB = runP4LyVariantY(lxEnv, "wb", false)
+	if uc, ok := c.Users["c"]; ok {
+		r.Deny = p4LdDeny(lxEnv, uc)
+	}
 	// Last: it moves the window station's runner entry (probe4h).
 	r.J = runP4LhVariantJ(lxEnv)
 	// The administrator (the test) reads the tokens of logon #1's launcher
@@ -1161,6 +1170,8 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	// The runner may also log on as a batch job: variant z's LogonUser
 	// takes the narrowest type that works.
 	ua := newShapedUser(t, dir, xSID, append(append([]string{}, grants...), "SeBatchLogonRight"), denies, false)
+	// Round 5c: a runner as the design now has it, denied console sign-in.
+	uc := newShapedUser(t, dir, xSID, []string{"SeBatchLogonRight"}, append(append([]string{}, denies...), "SeDenyInteractiveLogonRight"), false)
 	su := newProbeUser(t, dir, xSID, []string{"SeInteractiveLogonRight"}, nil)
 	tag := randHex(4)
 	t.Cleanup(func() {
@@ -1264,7 +1275,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	ifeo, ifeoUndo := p4LxSetMaxLoaderThreads(p4LxXMImage)
 	t.Cleanup(func() { p4Fact(t, "launcher xm ifeo_admin", "set", ifeo, "removed", ifeoUndo()) })
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
-		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID,
+		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua, "c": uc}, Tag: tag, CLSID: runCLSID,
 			Ready: ready, Done: adminDone, Wait: 80 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort,
 			Grant: []string{"SeAssignPrimaryTokenPrivilege"}}, during)
 	r := res.Launcher
@@ -1529,6 +1540,8 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		r.J.ZProgUI = r.Z.Program.UI
 	}
 	p4LhFacts(t, r.J, pr)
+	p4Fact(t, "launcher deny", "runner_rights", "SeBatchLogonRight; denied SeDenyInteractiveLogonRight and the subtest's denies",
+		"service", p4LyMap(r.Deny), "tasks_registered_by_the_administrator", p4LyMap(p4LdTasks(uc, tag)))
 	p4Fact(t, "launcher hive", "service_sees_at_start", r.HiveAtStart, "admin_load", hiveLoad, "after_load", p4LyMap(r.Hive),
 		"how", "the administrator logs the runner on (interactive) and loads its profile; the service then looks for HKU\\<runner SID> and runs a process as the runner (batch, z's path) that writes HKCU")
 	p4Sweep(t, "launcher", ua.SID)

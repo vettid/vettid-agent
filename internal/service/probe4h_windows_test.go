@@ -466,8 +466,16 @@ func runP4LxHKCU() int {
 // loaded the runner's hive: it looks for HKU\<runner SID>, then runs
 // runP4LxHKCU as the runner on z's path in a job of its own.
 func p4LhHive(e p4LxSvcEnv) map[string]string {
-	res := map[string]string{"service_sees_hive": p4LhHiveState(e.ua.SID)}
-	tok, err := p4LzLogon(e.ua, p4LzBatch)
+	res := p4LhRunAs(e, e.ua, "hrun")
+	res["service_sees_hive"] = p4LhHiveState(e.ua.SID)
+	return res
+}
+
+// p4LhRunAs runs runP4LxHKCU as u (batch logon, z's default list, a run
+// folder of its own, a job of its own) and returns what it did.
+func p4LhRunAs(e p4LxSvcEnv, u probeUser, folder string) map[string]string {
+	res := map[string]string{}
+	tok, err := p4LzLogon(u, p4LzBatch)
 	if err != nil {
 		res["logon"] = err.Error()
 		return res
@@ -475,7 +483,7 @@ func p4LhHive(e p4LxSvcEnv) map[string]string {
 	defer tok.Close()
 	logon := logonSIDOf(tok)
 	res["default_dacl"] = p4LzSetDefault(tok, p4LzDefaultDACL(logon, e.svcSID))
-	runDir := filepath.Join(e.cmdDir, p4LxFolder("hrun", e.c.Tag))
+	runDir := filepath.Join(e.cmdDir, p4LxFolder(folder, e.c.Tag))
 	if p4LxMakeDir(runDir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+e.svcSID+")(A;OICI;0x1301bf;;;"+logon+")(A;OICIIO;0x120000;;;OW)") == "ok" {
 		e.folder(runDir)
 	}
@@ -512,6 +520,54 @@ func p4LhHive(e p4LxSvcEnv) map[string]string {
 		res["run"] = "no record: " + err.Error()
 	} else {
 		res["run"] = strings.TrimSpace(string(bb))
+	}
+	return res
+}
+
+// Round 5c (owner a, the runners denied console sign-in): a second runner
+// with SeDenyInteractiveLogonRight and SeBatchLogonRight only. On z's
+// path its batch logon and a run; its interactive logon and a seclogon
+// start (what runas does) are expected refused. The tasks registered as it
+// from outside a run are the test's (p4LdTasks).
+func p4LdDeny(e p4LxSvcEnv, u probeUser) map[string]string {
+	res := map[string]string{}
+	for _, lt := range p4LzLogonTypes {
+		if t, err := p4LzLogon(u, lt.typ); err != nil {
+			res["logon_"+lt.name] = err.Error()
+		} else {
+			res["logon_"+lt.name] = "ok"
+			t.Close()
+		}
+	}
+	pi, job, st, _ := p4StartHeld(u, e.c.Exe, e.desk, e.args("d", "d"))
+	res["seclogon_start"] = st
+	if st == "ok" {
+		_ = windows.TerminateJobObject(job, 1)
+		windows.CloseHandle(job)
+		windows.CloseHandle(pi.Process)
+		windows.CloseHandle(pi.Thread)
+	}
+	for k, v := range p4LhRunAs(e, u, "drun") {
+		res["run_"+k] = v
+	}
+	return res
+}
+
+// p4LdTasks registers, as the administrator from outside any run, a task
+// as u with its password (batch) and one without (S4U), and removes
+// each. Nothing is run.
+func p4LdTasks(u probeUser, tag string) map[string]string {
+	res := map[string]string{}
+	for _, kind := range []string{"password", "s4u"} {
+		name := `ettid-p4-deny-` + kind + "-" + tag
+		args := []string{"/create", "/tn", name, "/tr", `cmd /c exit 0`, "/sc", "once", "/st", "23:59", "/f", "/ru", u.Name}
+		if kind == "password" {
+			args = append(args, "/rp", u.Password)
+		} else {
+			args = append(args, "/np")
+		}
+		res[kind] = p4Run(60*time.Second, "schtasks", args...)
+		res[kind+"_delete"] = p4Run(60*time.Second, "schtasks", "/delete", "/tn", name, "/f")
 	}
 	return res
 }
