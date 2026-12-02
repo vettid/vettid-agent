@@ -255,10 +255,10 @@ result that holds an item's values, as text only), with `status` `ok`,
 The codes are your vault's (`forbidden`, `denied`, `approval_timeout`,
 `not_found`, `limit`, `way_not_allowed` with the `ways` the item allows,
 …) or the connector's own: `access_requested`,
-`access_denied`, `vault_unreachable`, `clock_wrong` (the relay refuses
-this computer's timestamps: check its date and time),
-`owner_check_required`, `suspended`, `expired`, `bad_request`,
-`rate_limited_local`,
+`access_denied`, `vault_unreachable`, `clock_wrong` ("Couldn't reach
+your vault: this computer's clock may be wrong. Check its date and
+time, then try again."), `owner_check_required`, `suspended`,
+`expired`, `bad_request`, `rate_limited_local`,
 `vault_too_old` (your vault does not number its grant sets; update it),
 `superseded` (not expected: another copy of the request took its
 place) and `withheld` (the answer with the values was lost twice; see

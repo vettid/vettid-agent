@@ -49,7 +49,7 @@ var (
 	ErrOwnerCheck      = &Error{Code: "owner_check_required", Text: "Your vault is waiting for your daily check. Open VettID on your phone."}
 	ErrUnreachable     = &Error{Code: "vault_unreachable", Text: "Your vault did not answer. It may be locked; unlock it on your phone."}
 	// ErrClockWrong is ErrUnreachable while the relay refuses this
-	// computer's timestamps (owner decision, Ground Control 22067 a).
+	// computer's timestamps (owner decision, Ground Control 22094).
 	ErrClockWrong = &Error{Code: "clock_wrong", Text: "Couldn't reach your vault: this computer's clock may be wrong. Check its date and time, then try again."}
 	// errStatusNoSession: after a resume or a clock jump, the vault's
 	// status did not say whether this agent has an access session, so the

@@ -1300,6 +1300,18 @@ func TestClockSuspect(t *testing.T) {
 	if o.conn.ClockSuspect() {
 		t.Fatal("suspect before any refusal")
 	}
+	// Only timestamp_stale sets it: a 503 and a 401 of another code
+	// don't.
+	for _, re := range []*pairtest.RelayError{{Status: 503, Code: "unavailable"}, {Status: 401, Code: "signature_invalid"}} {
+		e.v.SetCollectError(re)
+		e.v.SetDepositError(re)
+		line := fmt.Sprintf("relay HTTP %d %s", re.Status, re.Code)
+		n := strings.Count(e.log.String(), line)
+		eventually(t, line+" seen twice more", func() bool { return strings.Count(e.log.String(), line) >= n+2 })
+		if o.conn.ClockSuspect() {
+			t.Fatalf("%s set the suspicion", line)
+		}
+	}
 	stale := &pairtest.RelayError{Status: 401, Code: "timestamp_stale"}
 	e.v.SetCollectError(stale)
 	e.v.SetDepositError(stale)
@@ -1342,5 +1354,22 @@ func TestClockSuspectSends(t *testing.T) {
 	eventually(t, "the clock suspected", o.conn.ClockSuspect)
 	e.v.SetDepositError(nil)
 	request()
+	eventually(t, "the suspicion cleared", func() bool { return !o.conn.ClockSuspect() })
+}
+
+// TestClockSuspectStatusClears: with every collect failing 503, the
+// vault.status the connector sends on its own sets ClockSuspect when the
+// relay refuses it timestamp_stale, and clears it once one is accepted.
+func TestClockSuspectStatusClears(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	o.conn.o.StatusEvery = 50 * time.Millisecond // a vault.status every 50 ms
+	stop := o.run()
+	defer stop()
+	eventually(t, "a first contact", func() bool { return !o.conn.LastContact().IsZero() })
+	e.v.SetCollectError(&pairtest.RelayError{Status: 503, Code: "unavailable"})
+	e.v.SetDepositError(&pairtest.RelayError{Status: 401, Code: "timestamp_stale"})
+	eventually(t, "the clock suspected", o.conn.ClockSuspect)
+	e.v.SetDepositError(nil)
 	eventually(t, "the suspicion cleared", func() bool { return !o.conn.ClockSuspect() })
 }

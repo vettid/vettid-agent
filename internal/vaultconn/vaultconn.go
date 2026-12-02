@@ -302,7 +302,10 @@ func (c *Conn) ClockSuspect() bool {
 
 // noteRelay records the outcome of a collect or a send for ClockSuspect:
 // a timestamp_stale sets it and a success clears it; any other failure
-// leaves it as it was.
+// leaves it as it was. A collect the relay accepted whose batch then
+// failed to save makes Poll return an error too, so the flag can outlast
+// a fixed clock until a send succeeds; it errs toward the clock text and
+// allows nothing.
 func (c *Conn) noteRelay(err error) {
 	stale := relayclient.IsCode(err, "timestamp_stale")
 	if err != nil && !stale {

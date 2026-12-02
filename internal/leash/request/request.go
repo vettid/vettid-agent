@@ -595,7 +595,7 @@ func (c *Client) silentSince(t time.Time) bool {
 // relay refuses this computer's timestamps it carries the clock text; the
 // code stays vault_unreachable with the request id, which tells the agent
 // the request is still in flight (chosen; the owner's clock text, Ground
-// Control 22067 a, on the in-flight answer).
+// Control 22094, on the in-flight answer).
 func (c *Client) unreachableIn(e *entry) *Error {
 	text := ErrUnreachable.Text
 	if c.conn.ClockSuspect() {
