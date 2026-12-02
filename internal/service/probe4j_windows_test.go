@@ -80,11 +80,13 @@ type p4LySweepReq struct {
 	SvcPID  uint32   `json:"service_pid"`
 	Handles []uint64 `json:"handles,omitempty"`
 	Objects []uint64 `json:"objects,omitempty"`
+	Types   []uint16 `json:"types,omitempty"` // with Objects: an address freed and reused by another type does not match
 }
 
 // p4LySweepAns is the administrator's answer.
 type p4LySweepAns struct {
 	Objects []uint64 `json:"objects"` // in the order of Handles, 0 when not found
+	Types   []uint16 `json:"types"`   // their object type indexes
 	Holders []string `json:"holders"`
 	Total   int      `json:"handles_in_system"`
 	Err     string   `json:"error,omitempty"`
@@ -97,11 +99,11 @@ func p4LySweepPaths(ready, tag, label string) (string, string) {
 
 // p4LySweep is the service's side: it writes the request and waits for
 // the answer (up to a minute).
-func p4LySweep(e p4LxSvcEnv, label string, handles []windows.Handle, objects []uint64) p4LySweepAns {
+func p4LySweep(e p4LxSvcEnv, label string, handles []windows.Handle, objects []uint64, types []uint16) p4LySweepAns {
 	if e.c.Ready == "" {
 		return p4LySweepAns{Err: "no administrator configured"}
 	}
-	req := p4LySweepReq{Label: label, SvcPID: windows.GetCurrentProcessId(), Objects: objects}
+	req := p4LySweepReq{Label: label, SvcPID: windows.GetCurrentProcessId(), Objects: objects, Types: types}
 	for _, h := range handles {
 		req.Handles = append(req.Handles, uint64(h))
 	}
@@ -166,25 +168,36 @@ func p4AdminSweep(req p4LySweepReq) p4LySweepAns {
 		return p4LySweepAns{Err: "NtQuerySystemInformation: " + err.Error()}
 	}
 	a := p4LySweepAns{Total: len(all)}
-	want := map[uintptr]string{}
+	type obj struct {
+		what string
+		typ  uint16
+	}
+	want := map[uintptr]obj{}
 	for i, o := range req.Objects {
-		if o != 0 {
-			want[uintptr(o)] = fmt.Sprintf("object %d (found before)", i)
+		if o != 0 && i < len(req.Types) {
+			want[uintptr(o)] = obj{fmt.Sprintf("object %d (found before)", i), req.Types[i]}
 		}
 	}
-	a.Objects = make([]uint64, len(req.Handles))
+	a.Objects, a.Types = make([]uint64, len(req.Handles)), make([]uint16, len(req.Handles))
+	var errs []string
 	for i, h := range req.Handles {
+		found := false
 		for _, en := range all {
 			if en.UniqueProcessID == uintptr(req.SvcPID) && en.HandleValue == uintptr(h) {
+				found = true
 				if en.Object == 0 {
-					a.Err = "object addresses are not given (SeDebugPrivilege not in effect?)"
+					errs = append(errs, "object addresses are not given (SeDebugPrivilege not in effect?)")
 				}
-				a.Objects[i] = uint64(en.Object)
-				want[en.Object] = fmt.Sprintf("object %d (the service's handle %#x)", i, h)
+				a.Objects[i], a.Types[i] = uint64(en.Object), en.ObjectTypeIndex
+				want[en.Object] = obj{fmt.Sprintf("object %d (the service's handle %#x)", i, h), en.ObjectTypeIndex}
 				break
 			}
 		}
+		if !found {
+			errs = append(errs, fmt.Sprintf("the service's handle %#x is not in the list", h))
+		}
 	}
+	a.Err = strings.Join(errs, "; ")
 	names := map[uint32]string{}
 	if snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0); err == nil {
 		var e windows.ProcessEntry32
@@ -195,10 +208,11 @@ func p4AdminSweep(req p4LySweepReq) p4LySweepAns {
 		windows.CloseHandle(snap)
 	}
 	for _, en := range all {
-		which, ok := want[en.Object]
-		if !ok || en.Object == 0 {
+		o, ok := want[en.Object]
+		if !ok || en.Object == 0 || en.ObjectTypeIndex != o.typ {
 			continue
 		}
+		which := o.what
 		pid := uint32(en.UniqueProcessID)
 		who := names[pid]
 		if pid == req.SvcPID {
@@ -326,8 +340,8 @@ func p4LsFacts(t *testing.T, y *p4LyY) {
 			t.Errorf("variant s2: the program was not resumed: %q", y.ProgResume)
 		}
 	case "s3":
-		if y.Refused == "" {
-			t.Errorf("variant s3: with a handle kept open the run went on (gone check %q)", y.Gone)
+		if y.Refused == "" || !strings.HasPrefix(y.Gone, "still there") || !strings.HasPrefix(y.Hook, "duplicate ok") {
+			t.Errorf("variant s3: not refused for the kept handle: hook %q, gone check %q, refused %q", y.Hook, y.Gone, y.Refused)
 		}
 		if y.ProgResume != "" || y.Program.LogonSID != "" {
 			t.Errorf("variant s3: the program ran (resume %q)", y.ProgResume)

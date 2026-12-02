@@ -744,7 +744,7 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 		// Round 5e: who holds the launcher's objects while the service
 		// still does, and their counts.
 		y.ObjCounts = "process " + p4ObjCounts(pi.Process) + "; first thread " + p4ObjCounts(pi.Thread)
-		before := p4LySweep(e, label+"-before", []windows.Handle{pi.Process, pi.Thread}, nil)
+		before := p4LySweep(e, label+"-before", []windows.Handle{pi.Process, pi.Thread}, nil, nil)
 		y.SweepBefore = p4LySweepText(before)
 		var hook windows.Handle
 		if label == "s3" {
@@ -753,16 +753,16 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 				windows.SYNCHRONIZE, false, 0)) + " (SYNCHRONIZE)"
 		}
 		y.HandlesClosed = "process " + errString(windows.CloseHandle(pi.Process)) + ", thread " + errString(windows.CloseHandle(pi.Thread))
-		y.SweepAfter = p4LySweepText(p4LySweep(e, label+"-after", nil, before.Objects))
+		y.SweepAfter = p4LySweepText(p4LySweep(e, label+"-after", nil, before.Objects, before.Types))
+		gone := false
 		if y.LauncherCreated == 0 {
 			y.Gone = "no creation time read: not shown gone"
 		} else {
-			var gone bool
 			gone, y.Gone = p4LyGoneByTime(pi.ProcessId, y.LauncherCreated)
-			if !gone {
-				// Fails closed: the program stays held, and the job ends it.
-				y.Refused = "the program is not resumed: the launcher is not shown gone"
-			}
+		}
+		if !gone {
+			// Fails closed: the program stays held, and the job ends it.
+			y.Refused = "the program is not resumed: the launcher is not shown gone"
 		}
 		if hook != 0 {
 			windows.CloseHandle(hook)

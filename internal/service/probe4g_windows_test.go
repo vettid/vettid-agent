@@ -275,7 +275,7 @@ func p4LwWork(e p4LxSvcEnv, y *p4LyY, runDir, progOut string, tok windows.Token)
 	// Round 5e: what logon #1 (an earlier logon of the same runner) can do
 	// to each file and folder the run made, by full path.
 	if runFiles := p4LwRunFiles(work, tmp); len(runFiles) > 0 {
-		res["logon1_run_files"] = fmt.Sprintf("%d tried: %s", len(runFiles), e.stage(p4LxCmd{Stage: y.Label + "-runfiles", Files: runFiles, FileByName: true}))
+		res["logon1_run_files"] = fmt.Sprintf("%d tried: %s", len(runFiles), e.stage(p4LxCmd{Stage: y.Label + "-runfiles", Files: runFiles, FileByName: true, FileRoot: root + string(filepath.Separator)}))
 	} else {
 		res["logon1_run_files"] = "none found"
 	}

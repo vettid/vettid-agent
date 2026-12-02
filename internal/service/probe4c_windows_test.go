@@ -103,7 +103,8 @@ type p4LxCmd struct {
 
 	// FileByName: the prober keys each file's result by its folder's and
 	// its own name (round 5e: several files in one folder).
-	FileByName bool `json:"file_by_name,omitempty"`
+	FileByName bool   `json:"file_by_name,omitempty"`
+	FileRoot   string `json:"file_root,omitempty"` // with FileByName: the prefix to drop
 }
 
 // p4LxHeld is what a handle the prober opened at stage (a) still does.
@@ -658,7 +659,8 @@ func runP4LxProber() int {
 		for _, f := range c.Files {
 			k := c.Stage + "/" + filepath.Base(filepath.Dir(f))
 			if c.FileByName {
-				k += "/" + filepath.Base(f)
+				// Below the run root: work/... or tmp/...
+				k = c.Stage + "/" + strings.ReplaceAll(strings.TrimPrefix(f, c.FileRoot), string(filepath.Separator), "/")
 			}
 			r.Files[k] = p4LxFileTry(f, r.User)
 		}
@@ -1306,6 +1308,15 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	// when the service asks (s2, s3).
 	stopSweep := make(chan struct{})
 	sweepDone := p4AdminSweeper(ready, tag, xSID, stopSweep)
+	sweepStopped := false
+	stopSweeper := func() {
+		if !sweepStopped {
+			sweepStopped = true
+			close(stopSweep)
+			<-sweepDone
+		}
+	}
+	t.Cleanup(stopSweeper) // also after a t.Fatal
 	t.Cleanup(func() {
 		left, _ := filepath.Glob(filepath.Join(dir, "launcher-sweep-"+tag+"-*.json"))
 		for _, f := range left {
@@ -1316,8 +1327,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua, "c": uc}, Tag: tag, CLSID: runCLSID,
 			Ready: ready, Done: adminDone, Wait: 80 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort,
 			Grant: []string{"SeAssignPrimaryTokenPrivilege"}}, during)
-	close(stopSweep)
-	<-sweepDone
+	stopSweeper()
 	r := res.Launcher
 	if r == nil {
 		t.Fatal("no launcher record")

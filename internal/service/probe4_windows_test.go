@@ -1928,11 +1928,14 @@ func runProbe4Service(t *testing.T, m *mgr.Mgr, name string, svcSID *windows.SID
 			t.Fatal("no record from the service")
 		}
 	}
+	stopped := false
 	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
 		if st, err := s.Query(); err == nil && st.State == svc.Stopped {
+			stopped = true
 			break
 		}
 	}
+	p4Fact(t, cfg.Mode+" service_stop", "stopped_within_30s_of_its_record", fmt.Sprint(stopped))
 	t.Logf("%s (%s):\n%s", cfg.Mode, name, rec)
 	var res probe4Result
 	if err := json.Unmarshal(rec, &res); err != nil {
@@ -1959,10 +1962,17 @@ func p4EndServiceProcess(t *testing.T, mode string, pid uint32, sid *windows.SID
 	}
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err == nil {
-		if setPrivilege(tok, "SeDebugPrivilege", true) == nil {
-			defer func() { _ = setPrivilege(tok, "SeDebugPrivilege", false) }()
-		}
-		defer tok.Close()
+		on := setPrivilege(tok, "SeDebugPrivilege", true) == nil
+		defer func() {
+			// Off again before the token closes: the privilege is the whole
+			// test process's.
+			if on {
+				if err := setPrivilege(tok, "SeDebugPrivilege", false); err != nil {
+					t.Errorf("turning SeDebugPrivilege off again: %v", err)
+				}
+			}
+			tok.Close()
+		}()
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
 	if err == windows.ERROR_INVALID_PARAMETER {
@@ -1990,7 +2000,7 @@ func p4EndServiceProcess(t *testing.T, mode string, pid uint32, sid *windows.SID
 	}
 	ended := errString(windows.TerminateProcess(h, 1))
 	ev, _ := windows.WaitForSingleObject(h, 10000)
-	p4Fact(t, mode+" service_process", "pid", fmt.Sprint(pid), "state", "still running after the stop", "ended_by_harness", ended,
+	p4Fact(t, mode+" service_process", "pid", fmt.Sprint(pid), "state", "still running at the subtest's end (see service_stop)", "ended_by_harness", ended,
 		"exited", fmt.Sprint(ev == windows.WAIT_OBJECT_0))
 }
 
