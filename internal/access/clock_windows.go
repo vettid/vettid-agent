@@ -26,3 +26,15 @@ func monoNow() time.Duration {
 }
 
 var monoStart = time.Now()
+
+// ClockJump and clockEvery (access.go) on Windows: 10 s, looked at every
+// 5 s (chosen; not in the spec). The unbiased interrupt time keeps
+// counting for part of a standby (its entry and exit: a standby of 66 s
+// showed less than 60 s apart), and the display's notice that catches a
+// standby comes only to the Windows service. A bound of 10 s catches a
+// standby of about 20 s with room for that; the tick at half of it
+// notices between tool calls within the bound.
+const (
+	ClockJump  = 10 * time.Second
+	clockEvery = 5 * time.Second
+)

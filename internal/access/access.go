@@ -237,17 +237,15 @@ func (m *Manager) setClock(f func() (time.Time, time.Duration)) {
 // desktops and agents: the device's own current session or null) then
 // decides, with the vault's own expiry.
 
-// ClockJump is how far the wall clock may move apart from the monotonic
-// clock, since the last base reading, before the session is suspect
-// (chosen; not in the spec). The monotonic clock is not disciplined by
-// NTP (on Windows, the unbiased interrupt time), so over days of uptime
-// the two can drift apart by a minute with no jump: at worst that is one
-// extra vault.status, after which the base is taken again. clockEvery is how often WatchClock looks
-// between tool calls; each Ensure looks too, before it uses the session.
-const (
-	ClockJump  = time.Minute
-	clockEvery = 15 * time.Second
-)
+// ClockJump (clock_windows.go, clock_other.go) is how far the wall clock
+// may move apart from the monotonic clock, since the last base reading,
+// before the session is suspect (chosen; not in the spec). The monotonic
+// clock is not disciplined by NTP (on Windows, the unbiased interrupt
+// time), so the two drift apart with no jump: at the most NTP slews (500
+// ppm) by 10 s in about 5.5 hours, and usually far more slowly. Each time
+// the bound is passed costs one extra vault.status, after which the base
+// is taken again. clockEvery is how often WatchClock looks between tool
+// calls; each Ensure looks too, before it uses the session.
 
 // Suspect marks the access session as not to be trusted on this
 // computer's clock (a resume, a clock jump): the next Ensure first sends

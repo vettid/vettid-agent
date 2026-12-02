@@ -74,8 +74,7 @@ func registerDisplayNotice(h windows.Handle) (func(), error) {
 }
 
 // unregisteredEvery is how often the session is made suspect while the
-// display's state can't be followed: as often as the clock check looks
-// (internal/access's clockEvery).
+// display's state can't be followed.
 const unregisteredEvery = 15 * time.Second
 
 // followDisplay registers for the display's state changes (register). If
