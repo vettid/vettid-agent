@@ -663,3 +663,40 @@ func TestRefreshClockWrong(t *testing.T) {
 		t.Fatalf("cleared: %v", err)
 	}
 }
+
+// TestGrantsAsOfRelist: grants_as_of moves when this process's own list
+// finds the grants unchanged, and not on a list it did not send or one
+// that differs from the grants held under the same grant_seq.
+func TestGrantsAsOfRelist(t *testing.T) {
+	e := newEnv(t)
+	now := e.c.Now()
+	g1 := grant(t, now, spec{id: gid(1), scope: "message.send", approval: "ask", exp: now.Add(time.Hour)})
+	seq := nextSeq()
+	e.listingN(t, seq, false, g1)
+	if err := e.m.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := e.m.ConnectionInfo().GrantsAsOf
+	if first == nil || !first.Equal(now) {
+		t.Fatalf("after the first list: %v", first)
+	}
+	e.c.Add(5 * time.Minute)
+	e.otherList(t, seq, false, g1)
+	if got := e.m.ConnectionInfo().GrantsAsOf; !got.Equal(now) {
+		t.Errorf("a list this process did not send moved grants_as_of to %v", got)
+	}
+	if err := e.m.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || !got.Equal(now.Add(5*time.Minute)) {
+		t.Errorf("an unchanged relist left grants_as_of at %v", got)
+	}
+	// A list under the same number that differs is not trusted.
+	e.c.Add(5 * time.Minute)
+	g2 := grant(t, e.c.Now(), spec{id: gid(2), scope: "message.send", approval: "ask", exp: e.c.Now().Add(time.Hour)})
+	e.listingN(t, seq, false, g1, g2)
+	_ = e.m.List(ctx)
+	if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || !got.Equal(now.Add(5*time.Minute)) {
+		t.Errorf("a differing list under the same number moved grants_as_of to %v", got)
+	}
+}

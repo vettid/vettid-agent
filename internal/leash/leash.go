@@ -539,6 +539,9 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 			}
 		}
 		if own {
+			// The vault listed the grants held, unchanged: they are as of
+			// now (grants_as_of).
+			m.asOf = now
 			m.confirmed(src)
 		}
 		return
