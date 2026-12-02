@@ -553,6 +553,7 @@ func (h *serviceHost) pair(ctx context.Context, rw io.ReadWriter, requestRead fu
 		CodeGiven: true,
 		Restart:   req.Restart,
 		Name:      req.Label,
+		Relay:     req.Relay,
 		Out:       out,
 	}
 	if h.pairOptions != nil {

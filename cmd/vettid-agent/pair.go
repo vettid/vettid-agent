@@ -31,13 +31,15 @@ var (
 )
 
 const pairUsage = `Usage: vettid-agent pair --state-dir DIR [flags] [CODE]
-       vettid-agent pair --name NAME [--label LABEL] [--restart] [CODE]
+       vettid-agent pair --name NAME [--label LABEL] [--relay HOST] [--restart] [CODE]
 
 Pairs this connector with your vault as an agent. On your phone, open
-Devices & agents and choose Pair an agent, then give the code it shows:
-as CODE, or pasted when asked, or on standard input. A CODE on the
-command line can be seen by other users of this computer while the
-command runs; pasting it when asked avoids that.
+Devices & agents and choose Pair an agent, then give the code it shows
+(XXXX-XXXX), or the link it shows under "Show a link instead": as CODE,
+or typed or pasted when asked, or on standard input. If the phone shows
+a relay under the code, give it with --relay. A CODE on the command
+line can be seen by other users of this computer while the command
+runs; typing it when asked avoids that.
 
 Each MCP client gets its own state directory, and so its own pairing.
 
@@ -54,6 +56,7 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("state-dir", "", "the state `DIR`ectory for this MCP client's pairing (required without --name)")
 	label := fs.String("label", "", "the `LABEL` your phone shows for this agent (default \"Agent on <host name>\")")
 	usePass := fs.Bool("passphrase", false, "protect the keys with a passphrase (not bound to this computer) instead of the computer's TPM, Keychain or DPAPI")
+	relayFlag := fs.String("relay", "", "the relay `HOST` your phone shows under the code, if it shows one (default relay.vettid.org; a link ignores it)")
 	restart := fs.Bool("restart", false, "discard what the state directory holds (an unfinished or completed pairing, or a file that does not open) and pair again")
 	prot := &pairing.Protectors{}
 	prot.Source.AddFlags(fs)
@@ -67,9 +70,20 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	relay := ""
+	if *relayFlag != "" {
+		// Checked before the code is read: a --relay with no canonical
+		// form is refused with nothing sent.
+		r, err := pairing.CanonicalRelay(*relayFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "vettid-agent pair: %v\n", err)
+			return 1
+		}
+		relay = r
+	}
 	code := func() (string, error) { return readPairingCode(fs, stderr) }
 	if *name != "" {
-		if rc := onlyName(fs, "pair", *name, stderr, 1, "label", "restart"); rc != 0 {
+		if rc := onlyName(fs, "pair", *name, stderr, 1, "label", "relay", "restart"); rc != 0 {
 			return rc
 		}
 		if *label != "" {
@@ -91,15 +105,24 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 			// The code's form is checked here, before the channel opens: a
 			// mistyped or expired code then never ends the agent's session,
 			// which the service does before it pairs. The service checks
-			// it again.
-			_, err = pairing.ParseCode(c, time.Now())
+			// it again. A short code's form is all that can be checked
+			// before the redeem.
+			sc, serr := pairing.ParseShortCode(c)
+			switch {
+			case serr == nil:
+				sc.Wipe()
+			case !errors.Is(serr, pairing.ErrNotShortCode):
+				err = serr
+			default:
+				_, err = pairing.ParseCode(c, time.Now())
+			}
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "vettid-agent pair: %v\n", err)
 			return 1
 		}
 		return runChannelCommand("pair", *name, channel.OpPair, func() (channel.Request, error) {
-			return channel.Request{Code: c, Label: *label, Restart: *restart}, nil
+			return channel.Request{Code: c, Label: *label, Restart: *restart, Relay: relay}, nil
 		}, stderr, stderr)
 	}
 	if *dir == "" || fs.NArg() > 1 {
@@ -142,6 +165,7 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 		PassphraseChosen: *usePass,
 		Restart:          *restart,
 		Name:             *label,
+		Relay:            relay,
 		Out:              stderr,
 	}
 	if pairOptions != nil {
@@ -160,7 +184,7 @@ func readPairingCode(fs *flag.FlagSet, stderr io.Writer) (string, error) {
 	if fs.NArg() == 1 {
 		return fs.Arg(0), nil
 	}
-	fmt.Fprintln(stderr, pairing.TextStart)
+	fmt.Fprintln(stderr, pairing.TextStartCode)
 	if codeInTerminal() {
 		fmt.Fprint(stderr, "Code: ")
 		line, err := bufio.NewReaderSize(codeIn, 4096).ReadString('\n')
