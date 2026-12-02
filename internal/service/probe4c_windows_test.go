@@ -1345,6 +1345,14 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	}
 	logon1 := admin["prober_launcher"]
 	adminKeys := []string{"prober_launcher", "prober_program"}
+	if r.Z != nil && r.Z.Create == "ok" {
+		// Variant z's launcher, read by the administrator, holds the logon
+		// SID of the service's LogonUser token.
+		adminKeys = append(adminKeys, "launcher_z")
+		if a := admin["launcher_z"]; a.LogonSID != r.Z.LogonSID {
+			t.Errorf("admin read launcher_z (pid %d): logon SID %q, the service's token %q", a.PID, a.LogonSID, r.Z.LogonSID)
+		}
+	}
 	for _, v := range p4LxVariants {
 		if vr := r.Variants[v]; vr != nil && vr.Create == "ok" {
 			adminKeys = append(adminKeys, "launcher_"+v)

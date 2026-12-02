@@ -6,11 +6,12 @@ package service
 // variant z, the launch path through LogonUser and CreateProcessAsUser
 // instead of CreateProcessWithLogonW. The service:
 //
-//   - reports the privileges its own token holds, and enables
-//     SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege;
-//   - logs the runner on with LogonUser (interactive; batch and service
-//     are tried too, to see whether a narrower type would do), twice, so
-//     the logon SIDs can be compared;
+//   - reports the privileges its own token holds (SeAssignPrimaryToken
+//     granted to it besides SeChangeNotify), and enables
+//     SeAssignPrimaryTokenPrivilege (and tries SeIncreaseQuotaPrivilege);
+//   - logs the runner on with LogonUser (every type is tried and
+//     reported; the narrowest that works, batch, else interactive, is
+//     used), twice, so the logon SIDs can be compared;
 //   - sets the token's default access list (the logon SID, SYSTEM, the
 //     service 0x121001, OWNER RIGHTS 0x100000; no user SID) before the
 //     launcher exists;
@@ -452,11 +453,17 @@ func p4LzFacts(t *testing.T, z *p4LzZ, pr p4LxProber, xLogon string) {
 // done, the lists as set, and the race covering the window with threads
 // seen. The deciding result, no thread opened, is asserted too.
 func p4LzAsserts(t *testing.T, z *p4LzZ, pr p4LxProber) {
+	if z.EnableAssign != "ok" {
+		t.Errorf("variant z: enabling SeAssignPrimaryTokenPrivilege: %q", z.EnableAssign)
+	}
 	if z.Create != "ok" {
 		t.Errorf("variant z: create %q (errno %d)", z.Create, z.CreateErrno)
 		return
 	}
 	l := z.Launcher
+	if !strings.HasPrefix(l.ProgStart, "ok") || !l.Done {
+		t.Errorf("variant z: the launcher's program %q, launcher done %v", l.ProgStart, l.Done)
+	}
 	for name, got := range map[string]string{"default_dacl_set": z.DefaultDACL, "job": z.Job, "run_dir": z.RunDirMake} {
 		if got != "ok" {
 			t.Errorf("variant z: %s %q", name, got)

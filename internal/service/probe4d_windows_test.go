@@ -558,10 +558,19 @@ func runP4LxLauncherX() int {
 			f.Close()
 			_ = os.Remove(f.Name())
 		}
-		if k, err := registry.OpenKey(registry.CURRENT_USER, "Software", registry.QUERY_VALUE); err != nil {
-			rec.HKCU = "HKCU\\Software: " + err.Error()
+		// HKCU falls back to .DEFAULT without the user's hive, so the
+		// user's own hive is tried by SID too.
+		hive := "not loaded: "
+		if k, err := registry.OpenKey(registry.USERS, rec.User+`\Software`, registry.QUERY_VALUE); err != nil {
+			hive += err.Error()
 		} else {
-			rec.HKCU = "HKCU\\Software opens"
+			hive = "loaded"
+			k.Close()
+		}
+		if k, err := registry.OpenKey(registry.CURRENT_USER, "Software", registry.QUERY_VALUE); err != nil {
+			rec.HKCU = "HKCU\\Software: " + err.Error() + "; the user's hive " + hive
+		} else {
+			rec.HKCU = "HKCU\\Software opens; the user's hive (HKEY_USERS\\<user SID>) " + hive
 			k.Close()
 		}
 	}
