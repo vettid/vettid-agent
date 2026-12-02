@@ -113,11 +113,11 @@ func CanonicalRelay(s string) (string, error) {
 // codeMemory is what one derivation needs (Argon2id, m = 256 MiB).
 const codeMemory = uint64(paircode.ArgonMemoryKiB) * 1024
 
-// codeRoom (320 MiB) is the free memory asked for before each
-// derivation: the 256 MiB block and 64 MiB beside it for the rest of the
-// process, whose peak during a derivation was measured at about 270 MiB
-// (chosen; not in the spec). The operator's text, TextCodeMemory, says
-// about 350 MB.
+// codeRoom (320 MiB) is the free memory asked for before the first tag's
+// derivation and again before x's: the 256 MiB block and 64 MiB beside it
+// for the rest of the process, whose peak during the derivations was
+// measured at about 270 MiB (chosen; not in the spec). The operator's
+// text, TextCodeMemory, says about 350 MB (320 MiB is about 336 MB).
 const codeRoom = codeMemory + 64<<20
 
 // codeTag and codeX are paircode.Tag and paircode.X; tests replace them
