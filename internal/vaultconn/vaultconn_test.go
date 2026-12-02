@@ -1443,7 +1443,7 @@ func TestSendFailedSessionEnding(t *testing.T) {
 }
 
 // TestCollectLogAlternatingCodes: collects failing with codes that
-// alternate are still logged once, then reminded at most every
+// alternate are each warned about once, then reminded at most every
 // collectLogEvery.
 func TestCollectLogAlternatingCodes(t *testing.T) {
 	var logs syncBuf
@@ -1454,7 +1454,32 @@ func TestCollectLogAlternatingCodes(t *testing.T) {
 		c.collectFailed(errs[i%2])
 		now = now.Add(time.Second)
 	}
-	if n := strings.Count(logs.String(), "level=WARN"); n != 2 { // the first, and one at 60 s
-		t.Errorf("%d warnings for 120 failures over two minutes, want 3:\n%s", n, logs.String())
+	// Each code once, and one reminder at 60 s.
+	if n, first := strings.Count(logs.String(), "level=WARN"), strings.Count(logs.String(), `msg="collect failed"`); n != 3 || first != 2 {
+		t.Errorf("%d warnings (%d first) for 120 failures over two minutes, want 3 (2 first):\n%s", n, first, logs.String())
+	}
+}
+
+// TestCollectLogEpisodes: a recovery ends the episode, so the next
+// failure warns again; only timestamp_stale carries reason=clock_wrong.
+func TestCollectLogEpisodes(t *testing.T) {
+	var logs syncBuf
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	c := &Conn{log: slog.New(slog.NewTextHandler(&logs, nil)), pending: map[string]*call{}, o: Options{Now: func() time.Time { return now }}}
+	transport := errors.New("dial: refused")
+	c.collectFailed(transport)
+	c.collectFailed(transport)
+	c.collectOK()
+	c.collectOK()
+	c.collectFailed(transport)
+	out := logs.String()
+	if n := strings.Count(out, `msg="collect failed"`); n != 2 {
+		t.Errorf("%d first warnings over two episodes, want 2:\n%s", n, out)
+	}
+	if n := strings.Count(out, `msg="collect works again" after_failures=2`); n != 1 || strings.Count(out, "works again") != 1 {
+		t.Errorf("recoveries logged:\n%s", out)
+	}
+	if strings.Contains(out, "reason=") {
+		t.Errorf("a transport error carries a reason:\n%s", out)
 	}
 }

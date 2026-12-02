@@ -222,9 +222,11 @@ type Conn struct {
 	saveFails     int
 	statusBackoff time.Duration
 	// collectFails counts consecutive failed collects (an episode);
-	// collectLogged is when one was last logged.
+	// collectLogged is when one was last logged and collectCodes the codes
+	// already warned about in the episode (at most maxCollectCodes).
 	collectFails  int
 	collectLogged time.Time
+	collectCodes  map[string]bool
 	refreshAt     time.Time
 	statusID      string
 	ownerCheck    string
@@ -471,8 +473,8 @@ var (
 	statusRetryMax  = 5 * time.Minute
 	drainMaxCollect = 5
 	drainMaxTime    = time.Minute
-	// collectLogEvery: while collects keep failing with the same code,
-	// a reminder is logged at most this often.
+	// collectLogEvery: while collects keep failing, a reminder is logged
+	// at most this often.
 	collectLogEvery = time.Minute
 )
 
@@ -545,9 +547,8 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			c.collectFailed(perr)
 			pause(ctx, retryBase)
 		}
-		if perr == nil && c.collectFails > 0 {
-			c.log.Info("collect works again", "after_failures", c.collectFails)
-			c.collectFails = 0
+		if perr == nil {
+			c.collectOK()
 		}
 		if c.refused {
 			// Keep collecting while device.unlinked may still be
@@ -564,15 +565,23 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 	}
 }
 
-// collectFailed logs a failed collect: the first of an episode at once,
-// then at most one reminder every collectLogEvery, with the count and the
-// latest code, whatever the codes in between. A timestamp_stale carries
-// the reason clock_wrong.
+// maxCollectCodes bounds the distinct codes warned about at once in one
+// episode of failed collects.
+const maxCollectCodes = 8
+
+// collectFailed logs a failed collect: at once the first time its code
+// appears in the episode (up to maxCollectCodes codes), and otherwise at
+// most one reminder every collectLogEvery, with the count and the latest
+// code. A timestamp_stale carries the reason clock_wrong.
 func (c *Conn) collectFailed(err error) {
 	c.collectFails++
 	code, now := errCode(err), c.o.Now()
+	if c.collectCodes == nil {
+		c.collectCodes = map[string]bool{}
+	}
 	switch {
-	case c.collectFails == 1:
+	case !c.collectCodes[code] && len(c.collectCodes) < maxCollectCodes:
+		c.collectCodes[code] = true
 		c.log.Warn("collect failed", logReason(err, "err", code)...)
 	case now.Sub(c.collectLogged) >= collectLogEvery:
 		c.log.Warn("collect still failing", logReason(err, "err", code, "failures", c.collectFails)...)
@@ -580,6 +589,15 @@ func (c *Conn) collectFailed(err error) {
 		return
 	}
 	c.collectLogged = now
+}
+
+// collectOK ends an episode of failed collects, saying after how many.
+func (c *Conn) collectOK() {
+	if c.collectFails == 0 {
+		return
+	}
+	c.log.Info("collect works again", "after_failures", c.collectFails)
+	c.collectFails, c.collectCodes = 0, nil
 }
 
 // logReason adds the reason clock_wrong to a log line's attributes when

@@ -558,7 +558,19 @@ func TestWriteAfterClientClosed(t *testing.T) {
 	if !strings.Contains(logs.String(), `level=WARN msg="MCP message not written"`) {
 		t.Errorf("no warning while the client is there:\n%s", logs.String())
 	}
+	// After the client closed, another write error still warns.
+	logs.Reset()
+	s.inClosed = true
+	s.out = otherErrWriter{}
+	s.write([]byte("{}\n"))
+	if !strings.Contains(logs.String(), `level=WARN msg="MCP message not written"`) {
+		t.Errorf("no warning for a write error other than a closed pipe:\n%s", logs.String())
+	}
 }
+
+type otherErrWriter struct{}
+
+func (otherErrWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
 
 type failingWriter struct{}
 
