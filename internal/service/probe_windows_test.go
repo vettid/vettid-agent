@@ -51,6 +51,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
@@ -518,9 +519,10 @@ func deleteProfile(t *testing.T, sid string) {
 		mb = dirSizeMB(folder)
 	}
 	err := tryDeleteProfile(sid, 30*time.Second)
-	// If DeleteProfileW left the folder, remove it so the disk is freed; a
-	// failed DeleteProfileW also leaves the ProfileList registry entry, so
-	// delete that too and record it.
+	// If DeleteProfileW left the folder, remove it so the disk is freed. A
+	// failed DeleteProfileW can leave the ProfileList registry entry
+	// whether or not the folder is still there, so whenever it failed the
+	// entry is deleted too (absent is fine) and a failed delete is an error.
 	fallback, listLeft, listDel := 0, 0, ""
 	if folder != "" {
 		if _, serr := os.Stat(folder); serr == nil {
@@ -529,9 +531,17 @@ func deleteProfile(t *testing.T, sid string) {
 			}
 		}
 	}
-	if err != nil && fallback == 1 {
-		listLeft = 1
-		listDel = deleteProfileListKey(sid)
+	if err != nil {
+		lerr := registry.DeleteKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+sid)
+		switch {
+		case lerr == nil:
+			listLeft, listDel = 1, "ok"
+		case errors.Is(lerr, windows.ERROR_FILE_NOT_FOUND):
+			listDel = "absent"
+		default:
+			listLeft, listDel = 1, lerr.Error()
+			t.Errorf("deleting the ProfileList entry of %s after DeleteProfileW failed (%v): %v", sid, err, lerr)
+		}
 	}
 	gone := folder == ""
 	if folder != "" {

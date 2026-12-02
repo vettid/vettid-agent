@@ -21,7 +21,11 @@ package service
 //     every process for a runner's.
 //   - tempdir: %windir%\Temp's descriptor and the service's privileges; a
 //     run makes an owner-only protected subfolder there with a file, and
-//     whether the service can delete either.
+//     whether the service can delete either. The run also gets a temporary
+//     folder of its own, made by the service (TEMP and TMP point there),
+//     writes temporary files the usual ways, and the test records what
+//     appears in %windir%\Temp meanwhile and whether the service can empty
+//     and remove the run's folder.
 //   - logonsid: three seclogon logons of the same runner and a runner-B
 //     control; the logon SID in the launcher's and the program's tokens,
 //     and whether it is a restricting SID; the program's default DACL; a
@@ -31,8 +35,11 @@ package service
 //     logon-#2 control try to open it).
 //   - tasksdesc: whether the service account may read the two Tasks
 //     folders' descriptors.
-//   - taskstree: an AccessCheck with a runner's token for create/write on
-//     every folder and file under System32\Tasks.
+//   - taskstree: an AccessCheck for create, write, owner and delete rights
+//     on every folder and file under System32\Tasks, with the run's own
+//     token (its restricted program, checking itself) and, for comparison,
+//     a batch logon of the same runner; for each task file the run may
+//     change, the task's principal and whether it is enabled.
 //   - peruser: a running per-user service instance's token (its S-1-5-80-
 //     groups and service SIDs), and whether an ordinary standard user can
 //     open its process for query and for cross-process write.
@@ -42,17 +49,23 @@ package service
 // on failure. Runs only with VETTID_AGENT_TEST_OTHER_USER=1, elevated.
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -383,49 +396,140 @@ type p4TempProg struct {
 	SetDACL  string `json:"set_dacl"`
 	WriteErr string `json:"write"`
 	SDDL     string `json:"sddl"`
+	// The usual ways a program makes temporary files, with TEMP and TMP
+	// pointing at the run's own folder (when the launcher was given one).
+	LogonSID     string `json:"logon_sid"`
+	TempEnv      string `json:"temp_env"`
+	TmpEnv       string `json:"tmp_env"`
+	OSTempDir    string `json:"os_tempdir"`
+	GetTempPath  string `json:"gettemppath"`
+	CreateTemp   string `json:"createtemp"`       // path: result, or the error
+	TempPathFile string `json:"gettemppath_file"` // path: result
+	CmdEcho      string `json:"cmd_echo"`         // cmd /c echo > %TEMP%\...: result
+	CmdFile      string `json:"cmd_file"`         // whether that file is there
+	Private      string `json:"private_file"`     // a file in TEMP granting only the logon SID: path: result
 }
 
 // runP4TempProg makes an owner-only protected subfolder in %windir%\Temp
-// with a file inside.
+// with a file inside, then writes temporary files the usual ways (into
+// TEMP and TMP, which the launcher points at the run's own folder).
 func runP4TempProg() int {
-	r := p4TempProg{User: readTokenFacts(windows.GetCurrentProcessToken()).User}
+	tok := windows.GetCurrentProcessToken()
+	r := p4TempProg{User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok)}
 	win, err := windows.GetSystemWindowsDirectory()
 	if err != nil {
 		r.MkDir = "windows directory: " + err.Error()
-		_ = writeJSON(*p4Out, r)
-		return 0
-	}
-	r.Folder = filepath.Join(win, "Temp", "vettid-p4t-"+*p4Tag)
-	r.File = filepath.Join(r.Folder, "marker.txt")
-	r.MkDir = errString(os.Mkdir(r.Folder, 0o700))
-	sddl := "D:P(A;OICI;FA;;;" + r.User + ")(A;OICI;FA;;;SY)"
-	if sd, err := windows.SecurityDescriptorFromString(sddl); err != nil {
-		r.SetDACL = err.Error()
-	} else if dacl, _, err := sd.DACL(); err != nil {
-		r.SetDACL = err.Error()
 	} else {
-		r.SetDACL = errString(windows.SetNamedSecurityInfo(r.Folder, windows.SE_FILE_OBJECT,
-			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+		r.Folder = filepath.Join(win, "Temp", "vettid-p4t-"+*p4Tag)
+		r.File = filepath.Join(r.Folder, "marker.txt")
+		r.MkDir = errString(os.Mkdir(r.Folder, 0o700))
+		sddl := "D:P(A;OICI;FA;;;" + r.User + ")(A;OICI;FA;;;SY)"
+		if sd, err := windows.SecurityDescriptorFromString(sddl); err != nil {
+			r.SetDACL = err.Error()
+		} else if dacl, _, err := sd.DACL(); err != nil {
+			r.SetDACL = err.Error()
+		} else {
+			r.SetDACL = errString(windows.SetNamedSecurityInfo(r.Folder, windows.SE_FILE_OBJECT,
+				windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+		}
+		r.WriteErr = errString(os.WriteFile(r.File, []byte("probe4 tempdir\n"), 0o600))
+		r.SDDL = p4SDDL(r.Folder)
 	}
-	r.WriteErr = errString(os.WriteFile(r.File, []byte("probe4 tempdir\n"), 0o600))
-	r.SDDL = p4SDDL(r.Folder)
+	r.TempEnv, r.TmpEnv, r.OSTempDir = os.Getenv("TEMP"), os.Getenv("TMP"), os.TempDir()
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	if n, err := windows.GetTempPath(uint32(len(buf)), &buf[0]); err != nil || n == 0 {
+		r.GetTempPath = "error: " + errString(err)
+	} else {
+		r.GetTempPath = windows.UTF16ToString(buf[:n])
+	}
+	if f, err := os.CreateTemp("", "p4-createtemp-*.txt"); err != nil {
+		r.CreateTemp = "error: " + err.Error()
+	} else {
+		_, werr := f.WriteString("probe4 createtemp\n")
+		r.CreateTemp = f.Name() + ": " + errString(errors.Join(werr, f.Close()))
+	}
+	if !strings.HasPrefix(r.GetTempPath, "error: ") {
+		p := filepath.Join(r.GetTempPath, "p4-gettemppath-"+*p4Tag+".txt")
+		r.TempPathFile = p + ": " + errString(os.WriteFile(p, []byte("probe4 gettemppath\n"), 0o600))
+	}
+	// cmd expands %TEMP% from the environment this program passes on.
+	cmdName := "p4-cmd-" + *p4Tag + ".txt"
+	sys, _ := windows.GetSystemDirectory()
+	cmd := exec.Command(filepath.Join(sys, "cmd.exe"))
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd.exe /d /c echo probe4>"%TEMP%\` + cmdName + `"`}
+	out, cerr := cmd.CombinedOutput()
+	r.CmdEcho = errString(cerr)
+	if len(out) > 0 {
+		r.CmdEcho += " output: " + strings.TrimSpace(string(out))
+	}
+	r.CmdFile = p4AfterState(filepath.Join(r.TempEnv, cmdName))
+	if strings.HasPrefix(r.LogonSID, "S-1-5-5-") {
+		p := filepath.Join(r.TempEnv, "p4-private-"+*p4Tag+".txt")
+		res := errString(os.WriteFile(p, []byte("probe4 private\n"), 0o600))
+		if res == "ok" {
+			if sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + r.LogonSID + ")"); err != nil {
+				res = err.Error()
+			} else if dacl, _, err := sd.DACL(); err != nil {
+				res = err.Error()
+			} else {
+				res = "set_dacl " + errString(windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT,
+					windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+			}
+		}
+		r.Private = p + ": " + res
+	} else {
+		r.Private = "no logon sid: " + r.LogonSID
+	}
 	_ = writeJSON(*p4Out, r)
 	return 0
 }
 
+// p4PerRunGo is the file the service writes, in the probe's folder, to
+// give the tempdir launcher its run's own temporary folder.
+func p4PerRunGo(exe, tag string) string {
+	return filepath.Join(filepath.Dir(exe), "tempdir-perrun-"+tag+".txt")
+}
+
+// p4PerRunSID is where the tempdir launcher writes its logon SID for the
+// service.
+func p4PerRunSID(outDir, tag string) string {
+	return filepath.Join(outDir, "tempdir-logon-sid-"+tag+".txt")
+}
+
 func runP4TempLauncher() int {
 	var rec p4LeftLauncher
+	// The service makes the run's own temporary folder for this logon, so
+	// it needs the logon SID first.
+	dir := filepath.Dir(*p4Out)
+	_ = os.WriteFile(p4PerRunSID(dir, *p4Tag), []byte(logonSIDOf(windows.GetCurrentProcessToken())), 0o600)
+	rec.PerRun = "not given within 60s"
+	for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		if bb, err := os.ReadFile(p4PerRunGo(*p4Exe, *p4Tag)); err == nil && len(bb) > 0 {
+			folder := strings.TrimSpace(string(bb))
+			rec.PerRun = folder + ": " + errString(errors.Join(os.Setenv("TEMP", folder), os.Setenv("TMP", folder)))
+			break
+		}
+	}
 	restricted, rs, dd := restrictedForService(*p4SvcSID)
 	rec.Restricted, rec.DefaultDACL = rs, dd
 	if restricted != 0 {
 		defer restricted.Close()
-		dir := filepath.Dir(*p4Out)
 		out := filepath.Join(dir, "tempprog-"+*p4Tag+".json")
+		// The program inherits this launcher's environment (TEMP and TMP).
 		rec.Program = startChild(restricted, *p4Exe, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=tempdir -p4-out="%s" -p4-tag=%s`, out, *p4Tag),
 			filepath.Join(dir, "tempprog-"+*p4Tag+".log"), 2*time.Minute)
 	}
 	_ = writeJSON(*p4Out, rec)
 	return 0
+}
+
+// p4PerRunEntry is one entry of the run's own temporary folder, as the
+// service saw and deleted it.
+type p4PerRunEntry struct {
+	Name   string `json:"name"`
+	Owner  string `json:"owner"`
+	Delete string `json:"service_delete"`
+	After  string `json:"after"`
 }
 
 type p4TempResult struct {
@@ -442,6 +546,57 @@ type p4TempResult struct {
 	FileAfter    string         `json:"file_after"`
 	FolderDelete string         `json:"folder_delete"`
 	FolderAfter  string         `json:"folder_after"`
+	// The run's own temporary folder, made by the service.
+	PerRun             string          `json:"perrun"`
+	PerRunLogonSID     string          `json:"perrun_logon_sid"`
+	PerRunMake         string          `json:"perrun_make"`
+	PerRunSDDL         string          `json:"perrun_sddl"`
+	PerRunGo           string          `json:"perrun_go"`
+	PerRunList         string          `json:"perrun_list"`
+	PerRunEntries      []p4PerRunEntry `json:"perrun_entries"`
+	PerRunFolderDelete string          `json:"perrun_folder_delete"`
+	PerRunFolderAfter  string          `json:"perrun_folder_after"`
+}
+
+// p4OwnerOf is path's owner SID, or the error.
+func p4OwnerOf(path string) string {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	o, _, err := sd.Owner()
+	if err != nil || o == nil {
+		return "error: no owner: " + errString(err)
+	}
+	return o.String()
+}
+
+// p4MakePerRun makes the run's own temporary folder as the service: owned
+// by the service, its DACL SYSTEM, Administrators, the service and the
+// run's logon SID, protected.
+func p4MakePerRun(r *p4TempResult, folder, logonSID string) {
+	if !strings.HasPrefix(logonSID, "S-1-5-5-") {
+		r.PerRunMake = "no logon sid: " + logonSID
+		return
+	}
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		r.PerRunMake = "mkdir: " + err.Error()
+		return
+	}
+	sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSIDString() + ")(A;OICI;FA;;;" + logonSID + ")"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		r.PerRunMake = err.Error()
+		return
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		r.PerRunMake = err.Error()
+		return
+	}
+	r.PerRunMake = errString(windows.SetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+	r.PerRunSDDL = p4SDDL(folder)
 }
 
 func runP4TempSvc(c probe4Config) *p4TempResult {
@@ -472,6 +627,21 @@ func runP4TempSvc(c probe4Config) *p4TempResult {
 		windows.CloseHandle(pi.Process)
 		windows.CloseHandle(pi.Thread)
 	}()
+	// The run's own temporary folder, for the launcher's logon.
+	r.PerRun = filepath.Join(filepath.Dir(c.Exe), "perrun-"+c.Tag)
+	r.PerRunLogonSID = "not written within 45s"
+	for end := time.Now().Add(45 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		if bb, err := os.ReadFile(p4PerRunSID(b.OutDir, c.Tag)); err == nil && len(bb) > 0 {
+			r.PerRunLogonSID = strings.TrimSpace(string(bb))
+			break
+		}
+	}
+	p4MakePerRun(r, r.PerRun, r.PerRunLogonSID)
+	if r.PerRunMake == "ok" {
+		r.PerRunGo = errString(os.WriteFile(p4PerRunGo(c.Exe, c.Tag), []byte(r.PerRun), 0o644))
+	} else {
+		r.PerRunGo = "not written: the folder was not made"
+	}
 	if ev, _ := windows.WaitForSingleObject(pi.Process, uint32((3 * time.Minute).Milliseconds())); ev != windows.WAIT_OBJECT_0 {
 		r.LauncherExit = "did not end within 3m"
 	} else {
@@ -479,6 +649,7 @@ func runP4TempSvc(c probe4Config) *p4TempResult {
 		_ = windows.GetExitCodeProcess(pi.Process, &code)
 		r.LauncherExit = fmt.Sprintf("exit %#x", code)
 	}
+	_ = os.Remove(p4PerRunGo(c.Exe, c.Tag))
 	if bb, err := os.ReadFile(out); err == nil {
 		_ = json.Unmarshal(bb, &r.Launcher)
 	}
@@ -491,18 +662,56 @@ func runP4TempSvc(c probe4Config) *p4TempResult {
 	}
 	r.FolderSDDL = p4SDDL(folder)
 	r.FileDelete = errString(os.Remove(file))
-	if _, err := os.Stat(file); err != nil {
-		r.FileAfter = "gone"
-	} else {
-		r.FileAfter = "there"
-	}
+	r.FileAfter = p4AfterState(file)
 	r.FolderDelete = errString(os.Remove(folder))
-	if _, err := os.Stat(folder); err != nil {
-		r.FolderAfter = "gone"
-	} else {
-		r.FolderAfter = "there"
+	r.FolderAfter = p4AfterState(folder)
+	// Whether the service can empty and remove the run's own folder. The
+	// runner's files are owned by the runner, one with a DACL granting only
+	// the logon SID, so a delete there rests on the service's
+	// FILE_DELETE_CHILD on the folder.
+	if r.PerRunMake == "ok" {
+		ents, err := os.ReadDir(r.PerRun)
+		r.PerRunList = errString(err)
+		for _, e := range ents {
+			p := filepath.Join(r.PerRun, e.Name())
+			pe := p4PerRunEntry{Name: e.Name(), Owner: p4OwnerOf(p)}
+			if e.IsDir() {
+				pe.Delete = errString(os.RemoveAll(p))
+			} else {
+				pe.Delete = errString(os.Remove(p))
+			}
+			pe.After = p4AfterState(p)
+			r.PerRunEntries = append(r.PerRunEntries, pe)
+		}
+		r.PerRunFolderDelete = errString(os.Remove(r.PerRun))
+		r.PerRunFolderAfter = p4AfterState(r.PerRun)
 	}
 	return r
+}
+
+// p4DirNames lists path's entries by name, as the elevated test.
+func p4DirNames(path string) (map[string]bool, error) {
+	ents, err := os.ReadDir(path)
+	m := map[string]bool{}
+	for _, e := range ents {
+		m[e.Name()] = true
+	}
+	return m, err
+}
+
+// p4AfterState says whether path is still there after a delete: "gone"
+// only on a not-exist error, "there" when it can be read, and any other
+// error as it is (the entry may still exist).
+func p4AfterState(path string) string {
+	_, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		return "there"
+	case errors.Is(err, os.ErrNotExist):
+		return "gone"
+	default:
+		return "unknown: " + err.Error()
+	}
 }
 
 // ===========================================================================
@@ -743,9 +952,10 @@ func p4ProbeTarget(tg p4Target, selfUser string) p4OpenProbe {
 // and threads it creates) to the logon SID and SYSTEM, with an OWNER
 // RIGHTS entry that removes the owner's implicit rights. One default DACL
 // seeds both process and thread objects, so the OW mask 0x101000 is used
-// (SYNCHRONIZE|0x1000: on a thread 0x1000 is not THREAD_QUERY_LIMITED_
-// INFORMATION (0x800); it grants only a reserved bit there, which is
-// harmless, the point being that the owner gets no write right).
+// (SYNCHRONIZE|0x1000: on a thread 0x1000 is THREAD_RESUME, not
+// THREAD_QUERY_LIMITED_INFORMATION (0x800), so there the owner keeps
+// SYNCHRONIZE and THREAD_RESUME; neither lets it write to the thread or
+// change its context).
 func setTokenDefaultDACLLogon(tok windows.Token, logonSID string) string {
 	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;" + logonSID + ")(A;;GA;;;SY)(A;;0x101000;;;OW)")
 	if err != nil {
@@ -1077,13 +1287,17 @@ func runP4LogonSvc(c probe4Config) *p4LogonResult {
 	// opens the secret file; the WRITE_DAC rewrite runs only against the
 	// sacrificial copies 2d (plain) and 2owd (OWNER RIGHTS), which no other
 	// program probes. Runner B and a third logon of runner A probe the
-	// plain-locked one. Logon #2's own unlocked program (2b) is the control.
+	// plain-locked one and 2c (the launch-time default-DACL variant).
+	// Logon #2's own unlocked program (2b) is the control for both: it
+	// opens 2 and 2c with the same masks, which shows the logon SID is what
+	// grants access.
 	probed := []p4Target{target("2", false), target("2ow", false), target("2b", false), target("2c", false),
 		target("2d", true), target("2owd", true)}
+	others := []p4Target{target("2", false), target("2c", false)}
 	writeCmd("1", p4LogonCmd{File: file, Targets: probed})
-	writeCmd("3", p4LogonCmd{File: file, Targets: []p4Target{target("2", false)}})
-	writeCmd("b", p4LogonCmd{File: file, Targets: []p4Target{target("2", false)}})
-	writeCmd("2b", p4LogonCmd{File: file, Targets: []p4Target{target("2", false)}})
+	writeCmd("3", p4LogonCmd{File: file, Targets: others})
+	writeCmd("b", p4LogonCmd{File: file, Targets: others})
+	writeCmd("2b", p4LogonCmd{File: file, Targets: others})
 	for _, lb := range []string{"1", "2b", "3", "b"} {
 		readProg(userOf(lb), lb, true)
 	}
@@ -1107,9 +1321,16 @@ func runP4LogonSvc(c probe4Config) *p4LogonResult {
 type p4TasksDescResult struct {
 	Privileges []string          `json:"privileges"`
 	Folders    map[string]string `json:"folders"`
+	// The taskstree run: its program AccessChecks its own token.
+	RunSetup        string         `json:"run_setup,omitempty"`
+	RunStart        string         `json:"run_start,omitempty"`
+	RunLauncherExit string         `json:"run_launcher_exit,omitempty"`
+	RunLauncher     p4LeftLauncher `json:"run_launcher"`
+	RunRead         string         `json:"run_read,omitempty"`
+	Run             *p4TreeResult  `json:"run,omitempty"`
 }
 
-func runP4TasksDescSvc(_ probe4Config) *p4TasksDescResult {
+func runP4TasksDescSvc(c probe4Config) *p4TasksDescResult {
 	r := &p4TasksDescResult{Privileges: tokenPrivileges(windows.GetCurrentProcessToken()), Folders: map[string]string{}}
 	sys, _ := windows.GetSystemDirectory()
 	win, _ := windows.GetSystemWindowsDirectory()
@@ -1127,6 +1348,9 @@ func runP4TasksDescSvc(_ probe4Config) *p4TasksDescResult {
 			r.Folders[f] = "read"
 		}
 		windows.CloseHandle(h)
+	}
+	if b, ok := c.Users["b"]; ok && len(c.Files) > 0 {
+		p4TreeRun(c, r, b, c.Files[0])
 	}
 	return r
 }
@@ -1172,74 +1396,370 @@ func batchImpersonationToken(u probeUser) (windows.Token, func(), error) {
 	return imp, func() { imp.Close(); primary.Close() }, nil
 }
 
-// p4TasksTree walks System32\Tasks and, for each folder and file,
-// AccessChecks tok (the runner's impersonation token) for MAXIMUM_ALLOWED
-// and tallies each create/write/delete right separately; it logs a capped
-// sample of entries where any write right is granted. The token is a
-// BATCH logon (so it carries S-1-5-3), not the run's restricted
-// interactive-deny-only token; that difference is recorded.
-func p4TasksTree(t *testing.T, tok windows.Token) {
-	t.Helper()
-	sys, err := windows.GetSystemDirectory()
-	if err != nil {
-		t.Fatal(err)
+// p4TreeRights are the rights the taskstree walk tallies: create, write,
+// owner and delete rights on each folder and file under System32\Tasks.
+var p4TreeRights = []struct {
+	name string
+	bit  uint32
+}{
+	{"add_file/write_data", 0x2}, {"add_subdir/append", 0x4},
+	{"write_dac", 0x40000}, {"write_owner", 0x80000}, {"delete", 0x10000},
+}
+
+// p4TreeAnyRight is any of p4TreeRights.
+const p4TreeAnyRight = 0x2 | 0x4 | 0x40000 | 0x80000 | 0x10000
+
+// p4TreeEntry is one folder or file under System32\Tasks with its
+// descriptor (owner, group, DACL), as the elevated test read it.
+type p4TreeEntry struct {
+	Rel  string `json:"rel"`
+	Dir  bool   `json:"dir"`
+	SDDL string `json:"sddl"`
+}
+
+// p4TreeHit is an entry on which a token holds any of p4TreeRights.
+type p4TreeHit struct {
+	Rel     string `json:"rel"`
+	Dir     bool   `json:"dir"`
+	Granted uint32 `json:"granted"`
+}
+
+// p4TreeResult is one token's AccessCheck over the tree.
+type p4TreeResult struct {
+	Token     string         `json:"token"`
+	TokenUser string         `json:"token_user,omitempty"`
+	Error     string         `json:"error,omitempty"`
+	Folders   int            `json:"folders"`
+	Files     int            `json:"files"`
+	Errors    int            `json:"errors"`
+	FirstErr  string         `json:"first_error,omitempty"`
+	DirGrant  map[string]int `json:"dirs_granted"`
+	FileGrant map[string]int `json:"files_granted"`
+	Hits      []p4TreeHit    `json:"hits,omitempty"`
+}
+
+// p4TasksTreeList reads, as the elevated test, every folder and file under
+// root with its descriptor; it returns them, the number it could not read,
+// and the first such error.
+func p4TasksTreeList(root string) ([]p4TreeEntry, int, string) {
+	var entries []p4TreeEntry
+	errs, first := 0, ""
+	fail := func(path string, err error) {
+		errs++
+		if first == "" {
+			first = path + ": " + err.Error()
+		}
 	}
-	root := filepath.Join(sys, "Tasks")
-	rights := []struct {
-		name string
-		bit  uint32
-	}{
-		{"add_file/write_data", 0x2}, {"add_subdir/append", 0x4},
-		{"write_dac", 0x40000}, {"write_owner", 0x80000}, {"delete", 0x10000},
-	}
-	dirs, files, walkErrs := 0, 0, 0
-	dirGrant, fileGrant := map[string]int{}, map[string]int{}
-	var sample []string
 	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			walkErrs++
+			fail(path, err)
 			return nil
 		}
 		sd, gerr := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 			windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 		if gerr != nil {
-			walkErrs++
+			fail(path, gerr)
 			return nil
 		}
-		granted, _, aerr := p4AccessCheck(sd, tok, windows.MAXIMUM_ALLOWED)
-		if aerr != nil {
-			walkErrs++
-			return nil
-		}
-		m := fileGrant
-		kind := "file"
-		if info.IsDir() {
-			m, kind = dirGrant, "dir"
-			dirs++
-		} else {
-			files++
-		}
-		anyWrite := false
-		for _, r := range rights {
-			if granted&r.bit != 0 {
-				m[r.name]++
-				if r.bit != 0x10000 { // delete is not a write
-					anyWrite = true
-				}
-			}
-		}
-		if anyWrite && len(sample) < 25 {
-			rel, _ := filepath.Rel(root, path)
-			sample = append(sample, fmt.Sprintf("%s(%s,%#x)", rel, kind, granted))
-		}
+		rel, _ := filepath.Rel(root, path)
+		entries = append(entries, p4TreeEntry{Rel: rel, Dir: info.IsDir(), SDDL: sd.String()})
 		return nil
 	})
-	p4Fact(t, "taskstree", "root", root, "folders", strconv.Itoa(dirs), "files", strconv.Itoa(files),
-		"walk_errors", strconv.Itoa(walkErrs), "sample", strings.Join(sample, " "),
-		"token_shape", "batch logon (carries S-1-5-3), not the run's restricted interactive-deny-only token")
-	for _, r := range rights {
-		p4Fact(t, "taskstree", "right", r.name, "dirs_granted", strconv.Itoa(dirGrant[r.name]), "files_granted", strconv.Itoa(fileGrant[r.name]))
+	return entries, errs, first
+}
+
+// p4TreeCheck AccessChecks tok (an impersonation token) for
+// MAXIMUM_ALLOWED on every entry's descriptor and tallies each of
+// p4TreeRights; every entry with any of them is a hit (at most 2000).
+func p4TreeCheck(entries []p4TreeEntry, tok windows.Token) p4TreeResult {
+	r := p4TreeResult{DirGrant: map[string]int{}, FileGrant: map[string]int{}}
+	for _, e := range entries {
+		sd, err := windows.SecurityDescriptorFromString(e.SDDL)
+		var granted uint32
+		if err == nil {
+			granted, _, err = p4AccessCheck(sd, tok, windows.MAXIMUM_ALLOWED)
+		}
+		if err != nil {
+			r.Errors++
+			if r.FirstErr == "" {
+				r.FirstErr = e.Rel + ": " + err.Error()
+			}
+			continue
+		}
+		m := r.FileGrant
+		if e.Dir {
+			m = r.DirGrant
+			r.Folders++
+		} else {
+			r.Files++
+		}
+		for _, rt := range p4TreeRights {
+			if granted&rt.bit != 0 {
+				m[rt.name]++
+			}
+		}
+		if granted&p4TreeAnyRight != 0 && len(r.Hits) < 2000 {
+			r.Hits = append(r.Hits, p4TreeHit{Rel: e.Rel, Dir: e.Dir, Granted: granted})
+		}
 	}
+	return r
+}
+
+// p4TreeRightNames names the p4TreeRights in granted.
+func p4TreeRightNames(granted uint32) string {
+	var n []string
+	for _, rt := range p4TreeRights {
+		if granted&rt.bit != 0 {
+			n = append(n, rt.name)
+		}
+	}
+	return fmt.Sprintf("%s(%#x)", strings.Join(n, "+"), granted)
+}
+
+// runP4TreeProg is the taskstree run's program: it AccessChecks its own
+// token (the run's restricted program token, from a seclogon logon of the
+// runner) on the descriptors the test read, and records the result.
+func runP4TreeProg() int {
+	r := p4TreeResult{Token: "run program: restricted, seclogon logon, INTERACTIVE deny-only"}
+	r.TokenUser = readTokenFacts(windows.GetCurrentProcessToken()).User
+	var entries []p4TreeEntry
+	bb, err := os.ReadFile(*p4Files)
+	if err == nil {
+		err = json.Unmarshal(bb, &entries)
+	}
+	if err != nil {
+		r.Error = "the descriptors: " + err.Error()
+		_ = writeJSON(*p4Out, r)
+		return 0
+	}
+	var own windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &own); err != nil {
+		r.Error = "OpenProcessToken: " + err.Error()
+		_ = writeJSON(*p4Out, r)
+		return 0
+	}
+	defer own.Close()
+	var imp windows.Token
+	if err := windows.DuplicateTokenEx(own, windows.TOKEN_QUERY|windows.TOKEN_IMPERSONATE, nil,
+		windows.SecurityIdentification, windows.TokenImpersonation, &imp); err != nil {
+		r.Error = "DuplicateTokenEx: " + err.Error()
+		_ = writeJSON(*p4Out, r)
+		return 0
+	}
+	defer imp.Close()
+	res := p4TreeCheck(entries, imp)
+	res.Token, res.TokenUser = r.Token, r.TokenUser
+	_ = writeJSON(*p4Out, res)
+	return 0
+}
+
+// runP4TreeLauncher starts the taskstree program with the run's
+// restricted token.
+func runP4TreeLauncher() int {
+	var rec p4LeftLauncher
+	restricted, rs, dd := restrictedForService(*p4SvcSID)
+	rec.Restricted, rec.DefaultDACL = rs, dd
+	if restricted != 0 {
+		defer restricted.Close()
+		dir := filepath.Dir(*p4Out)
+		out := filepath.Join(dir, "treeprog-"+*p4Tag+".json")
+		rec.Program = startChild(restricted, *p4Exe, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=taskstree-prog -p4-out="%s" -p4-files="%s"`, out, *p4Files),
+			filepath.Join(dir, "treeprog-"+*p4Tag+".log"), 3*time.Minute)
+	}
+	_ = writeJSON(*p4Out, rec)
+	return 0
+}
+
+// p4TreeRun starts a run as b (the service's usual launcher path) whose
+// program AccessChecks its own token over the descriptors in list.
+func p4TreeRun(c probe4Config, r *p4TasksDescResult, b probeUser, list string) {
+	desk, done, setup := p4Desktop([]string{b.SID})
+	r.RunSetup = setup
+	if setup != "ok" {
+		return
+	}
+	defer done()
+	out := filepath.Join(b.OutDir, "tree-launcher-"+c.Tag+".json")
+	pi, job, start := p4Start(b, c.Exe, desk, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=taskstree-launcher -p4-out="%s" -p4-exe="%s" -p4-svcsid=%s -p4-tag=%s -p4-files="%s"`,
+		out, c.Exe, serviceSIDString(), c.Tag, list))
+	r.RunStart = start
+	if start != "ok" {
+		return
+	}
+	defer func() {
+		_ = windows.TerminateJobObject(job, 1)
+		windows.CloseHandle(job)
+		windows.CloseHandle(pi.Process)
+		windows.CloseHandle(pi.Thread)
+	}()
+	if ev, _ := windows.WaitForSingleObject(pi.Process, uint32((4 * time.Minute).Milliseconds())); ev != windows.WAIT_OBJECT_0 {
+		r.RunLauncherExit = "did not end within 4m"
+	} else {
+		var code uint32
+		_ = windows.GetExitCodeProcess(pi.Process, &code)
+		r.RunLauncherExit = fmt.Sprintf("exit %#x", code)
+	}
+	if bb, err := os.ReadFile(out); err == nil {
+		_ = json.Unmarshal(bb, &r.RunLauncher)
+	}
+	if bb, err := os.ReadFile(filepath.Join(b.OutDir, "treeprog-"+c.Tag+".json")); err != nil {
+		r.RunRead = err.Error()
+	} else {
+		var x p4TreeResult
+		r.RunRead = errString(json.Unmarshal(bb, &x))
+		if r.RunRead == "ok" {
+			r.Run = &x
+		}
+	}
+}
+
+// p4TreeFacts logs one token's tallies.
+func p4TreeFacts(t *testing.T, label string, r p4TreeResult) {
+	t.Helper()
+	var sample []string
+	for _, h := range r.Hits {
+		if len(sample) == 25 {
+			break
+		}
+		kind := "file"
+		if h.Dir {
+			kind = "dir"
+		}
+		sample = append(sample, fmt.Sprintf("%s(%s,%#x)", h.Rel, kind, h.Granted))
+	}
+	p4Fact(t, "taskstree", "token", label, "token_user", r.TokenUser, "error", r.Error, "folders", strconv.Itoa(r.Folders),
+		"files", strconv.Itoa(r.Files), "check_errors", strconv.Itoa(r.Errors), "first_check_error", r.FirstErr,
+		"hits", strconv.Itoa(len(r.Hits)), "sample", strings.Join(sample, " "))
+	for _, rt := range p4TreeRights {
+		p4Fact(t, "taskstree", "token", label, "right", rt.name, "dirs_granted", strconv.Itoa(r.DirGrant[rt.name]),
+			"files_granted", strconv.Itoa(r.FileGrant[rt.name]))
+	}
+}
+
+// p4TaskXML is the part of a task's XML the taskstree facts read.
+type p4TaskXML struct {
+	Settings struct {
+		Enabled string `xml:"Enabled"`
+	} `xml:"Settings"`
+	Principals struct {
+		Principal []struct {
+			ID        string `xml:"id,attr"`
+			UserID    string `xml:"UserId"`
+			GroupID   string `xml:"GroupId"`
+			LogonType string `xml:"LogonType"`
+			RunLevel  string `xml:"RunLevel"`
+		} `xml:"Principal"`
+	} `xml:"Principals"`
+}
+
+// p4ReadTaskXML reads a task file (UTF-16 with a byte-order mark, as Task
+// Scheduler writes them, or UTF-8).
+func p4ReadTaskXML(path string) (p4TaskXML, error) {
+	var x p4TaskXML
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return x, err
+	}
+	switch {
+	case len(b) >= 2 && b[0] == 0xff && b[1] == 0xfe:
+		u := make([]uint16, (len(b)-2)/2)
+		for i := range u {
+			u[i] = uint16(b[2+2*i]) | uint16(b[3+2*i])<<8
+		}
+		b = []byte(string(utf16.Decode(u)))
+	case len(b) >= 2 && b[0] == 0xfe && b[1] == 0xff:
+		u := make([]uint16, (len(b)-2)/2)
+		for i := range u {
+			u[i] = uint16(b[2+2*i])<<8 | uint16(b[3+2*i])
+		}
+		b = []byte(string(utf16.Decode(u)))
+	case len(b) >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf:
+		b = b[3:]
+	}
+	d := xml.NewDecoder(bytes.NewReader(b))
+	// The bytes are UTF-8 now, whatever the declaration says.
+	d.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return r, nil }
+	return x, d.Decode(&x)
+}
+
+// p4ResolveAccount resolves a task principal's UserId or GroupId (a SID
+// string or an account name) to "DOMAIN\name(SID)", and says whether it is
+// SYSTEM, LOCAL SERVICE, NETWORK SERVICE or a service (S-1-5-80-).
+func p4ResolveAccount(s string) (string, bool) {
+	var sid *windows.SID
+	if strings.HasPrefix(strings.ToUpper(s), "S-1-") {
+		sid, _ = windows.StringToSid(s)
+	}
+	if sid == nil {
+		if x, _, _, err := windows.LookupSID("", s); err == nil {
+			sid = x
+		}
+	}
+	if sid == nil {
+		return s + "(unresolved)", false
+	}
+	ss := sid.String()
+	name := s
+	if a, d, _, err := sid.LookupAccount(""); err == nil {
+		name = a
+		if d != "" {
+			name = d + `\` + a
+		}
+	}
+	sysOrSvc := ss == "S-1-5-18" || ss == "S-1-5-19" || ss == "S-1-5-20" || strings.HasPrefix(ss, "S-1-5-80-")
+	return name + "(" + ss + ")", sysOrSvc
+}
+
+// p4WritableTasks logs, for every task file the run's token holds any of
+// p4TreeRights on, the task's principal and whether it is enabled (read
+// as the elevated test from the file; nothing is changed), and a summary.
+func p4WritableTasks(t *testing.T, root string, hits []p4TreeHit) {
+	t.Helper()
+	n, sysSvc := 0, 0
+	for _, h := range hits {
+		if h.Dir {
+			continue
+		}
+		n++
+		x, err := p4ReadTaskXML(filepath.Join(root, h.Rel))
+		if err != nil {
+			p4Fact(t, "taskstree writable", "path", `\`+h.Rel, "rights", p4TreeRightNames(h.Granted), "principal", "not read: "+err.Error(),
+				"logon_type", "", "run_level", "", "enabled", "")
+			continue
+		}
+		var princ, logon, level []string
+		anySys := false
+		for _, p := range x.Principals.Principal {
+			switch {
+			case p.UserID != "":
+				name, sys := p4ResolveAccount(p.UserID)
+				princ = append(princ, "user="+name)
+				anySys = anySys || sys
+			case p.GroupID != "":
+				name, sys := p4ResolveAccount(p.GroupID)
+				princ = append(princ, "group="+name)
+				anySys = anySys || sys
+			default:
+				princ = append(princ, "none (the registering user)")
+			}
+			logon = append(logon, p.LogonType)
+			level = append(level, p.RunLevel)
+		}
+		if len(princ) == 0 {
+			princ = append(princ, "no principal element")
+		}
+		if anySys {
+			sysSvc++
+		}
+		enabled := x.Settings.Enabled
+		if enabled == "" {
+			enabled = "true (not set in the file)"
+		}
+		p4Fact(t, "taskstree writable", "path", `\`+h.Rel, "rights", p4TreeRightNames(h.Granted), "principal", strings.Join(princ, "; "),
+			"logon_type", strings.Join(logon, "; "), "run_level", strings.Join(level, "; "), "enabled", enabled,
+			"system_or_service", strconv.FormatBool(anySys))
+	}
+	p4Fact(t, "taskstree writable_summary", "writable_tasks", strconv.Itoa(n), "principal_system_or_service", strconv.Itoa(sysSvc))
 }
 
 // p4EnumUserService finds a running per-user service instance (its name
@@ -1277,24 +1797,28 @@ func p4EnumUserService(m *mgr.Mgr) (string, uint32, error) {
 }
 
 // p4ProcessServiceGroups reads pid's token user and its S-1-5-80- groups,
-// reporting whether the ALL SERVICES SID is present.
-func p4ProcessServiceGroups(pid uint32) (user string, serviceSIDs []string, allServices bool, err error) {
+// reporting whether the ALL SERVICES SID is present. err is why the token
+// could not be opened; groupsErr is why its groups could not be read (the
+// token user may still be known).
+func p4ProcessServiceGroups(pid uint32) (user string, serviceSIDs []string, allServices bool, groupsErr, err error) {
 	p, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return "", nil, false, fmt.Errorf("open: %w", err)
+		return "", nil, false, nil, fmt.Errorf("open: %w", err)
 	}
 	defer windows.CloseHandle(p)
 	var tok windows.Token
 	if err := windows.OpenProcessToken(p, windows.TOKEN_QUERY, &tok); err != nil {
-		return "", nil, false, fmt.Errorf("token: %w", err)
+		return "", nil, false, nil, fmt.Errorf("token: %w", err)
 	}
 	defer tok.Close()
-	if u, err := tok.GetTokenUser(); err == nil {
+	if u, uerr := tok.GetTokenUser(); uerr == nil {
 		user = u.User.Sid.String()
+	} else {
+		user = "error: " + uerr.Error()
 	}
-	g, err := tok.GetTokenGroups()
-	if err != nil {
-		return user, nil, false, fmt.Errorf("groups: %w", err)
+	g, gerr := tok.GetTokenGroups()
+	if gerr != nil {
+		return user, nil, false, fmt.Errorf("groups: %w", gerr), nil
 	}
 	for _, grp := range g.AllGroups() {
 		s := grp.Sid.String()
@@ -1305,7 +1829,7 @@ func p4ProcessServiceGroups(pid uint32) (user string, serviceSIDs []string, allS
 			}
 		}
 	}
-	return user, serviceSIDs, allServices, nil
+	return user, serviceSIDs, allServices, nil, nil
 }
 
 // ===========================================================================
@@ -1351,12 +1875,6 @@ func p4KillByUser(sid string) int {
 		}
 	}
 	return n
-}
-
-// deleteProfileListKey removes the ProfileList\<SID> registry entry a
-// failed DeleteProfileW can leave behind.
-func deleteProfileListKey(sid string) string {
-	return errString(registry.DeleteKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+sid))
 }
 
 // dirSizeMB is path's recursive size in whole MB (0 on any error).
@@ -1491,5 +2009,5 @@ func p4Sweep(t *testing.T, sub, sid string) {
 	for pid := range hit {
 		names = append(names, fmt.Sprintf("%d=%s", pid, images[pid]))
 	}
-	p4Fact(t, sub, "end_of_run_sweep", "runner", sid, "count", strconv.Itoa(len(hit)), "images", strings.Join(names, " "))
+	p4Fact(t, sub+" end_of_run_sweep", "runner", sid, "count", strconv.Itoa(len(hit)), "images", strings.Join(names, " "))
 }
