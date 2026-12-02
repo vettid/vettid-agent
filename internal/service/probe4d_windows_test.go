@@ -43,8 +43,10 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +58,7 @@ import (
 	"time"
 	"unsafe"
 
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/windows"
 )
 
@@ -146,6 +149,10 @@ type p4LxExtra struct {
 	Duplicate        string `json:"duplicate_token,omitempty"`
 	Impersonate      string `json:"impersonate,omitempty"`
 	ImpersonatedAs   string `json:"impersonated_logon_sid,omitempty"`
+	ImpLevel         string `json:"impersonation_level,omitempty"`
+	ActAs            string `json:"act_as_impersonated,omitempty"`
+	ActAlone         string `json:"act_alone"` // the same open, not impersonating
+	ResumeOpen       string `json:"thread_resume_open"`
 	ThreadResume     string `json:"thread_resume,omitempty"`
 	ThreadResumeTID  uint32 `json:"thread_resume_tid,omitempty"`
 	ThreadsAfterTest int    `json:"threads_after,omitempty"`
@@ -164,6 +171,7 @@ func p4LxExtraProbe(tg p4Target, resume bool) p4LxExtra {
 		}
 	}
 	x.QueryLimited = p4OpenAs(windows.PROCESS_QUERY_LIMITED_INFORMATION, tg.PID)
+	x.ActAlone = p4OpenAs(windows.PROCESS_VM_READ|windows.PROCESS_QUERY_INFORMATION, tg.PID)
 	if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, tg.PID); err != nil {
 		x.TokenDupImp = "no process handle: " + err.Error()
 	} else {
@@ -185,8 +193,20 @@ func p4LxExtraProbe(tg p4Target, resume bool) p4LxExtra {
 						x.ImpersonatedAs = "OpenThreadToken: " + e.Error()
 					} else {
 						x.ImpersonatedAs = logonSIDOf(cur)
+						var lvl uint32
+						var n uint32
+						if e := windows.GetTokenInformation(cur, windows.TokenImpersonationLevel, (*byte)(unsafe.Pointer(&lvl)), 4, &n); e != nil {
+							x.ImpLevel = "GetTokenInformation: " + e.Error()
+						} else {
+							x.ImpLevel = map[uint32]string{0: "anonymous", 1: "identification", 2: "impersonation", 3: "delegation"}[lvl]
+						}
 						cur.Close()
 					}
+					// An act only logon #2 may do: open the target for VM read
+					// (its access list gives the logon SID all; logon #1 none;
+					// act_alone is logon #1's own try). At identification
+					// level the open fails with a bad impersonation level.
+					x.ActAs = p4OpenAs(windows.PROCESS_VM_READ|windows.PROCESS_QUERY_INFORMATION, tg.PID)
 					if e := windows.RevertToSelf(); e != nil {
 						// The prober must not go on as another logon.
 						panic("RevertToSelf: " + e.Error())
@@ -196,6 +216,9 @@ func p4LxExtraProbe(tg p4Target, resume bool) p4LxExtra {
 			}
 		}
 	}
+	// THREAD_RESUME, open only (no resume): on every target, so variant
+	// p's program at (c) is the baseline of the program's held thread.
+	x.ResumeOpen = p4OpenThreadAs(p4ThreadResume, tg.TID)
 	if resume {
 		x.ThreadResumeTID = tg.TID
 		if th, err := windows.OpenThread(p4ThreadResume, false, tg.TID); err != nil {
@@ -221,9 +244,12 @@ func p4LxMkdirAndFile(dir string) string {
 	return "mkdir ok; file " + errString(os.WriteFile(filepath.Join(dir, "f.txt"), []byte("probe4\n"), 0o600))
 }
 
-// p4LxOwnFile reopens the run's own file path (made earlier), writes to
+// p4LxOwnFile makes the run's own file path, then reopens it, writes to
 // it, reads it back and deletes it.
 func p4LxOwnFile(path string) string {
+	if err := os.WriteFile(path, []byte("probe4 own\n"), 0o600); err != nil {
+		return "create: " + err.Error()
+	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
 	if err != nil {
 		return "reopen: " + err.Error()
@@ -249,20 +275,23 @@ type p4LxTools struct {
 	Dir   string            `json:"dir"`
 	Paths map[string]string `json:"paths"`
 	Key   string            `json:"key,omitempty"`
+	Port  int               `json:"port,omitempty"` // the loopback SSH server
 }
 
 // p4LxTool runs exe with args in dir with env, and reports the exit code
-// and the first line of standard error (standard output is not kept: for
+// and the last line of standard error (standard output is not kept: for
 // ssh-keygen -y it is the public key).
 func p4LxTool(dir string, env []string, exe string, args ...string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir, cmd.Env = dir, env
+	cmd.WaitDelay = 5 * time.Second // a grandchild holding standard error
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	line := strings.TrimSpace(strings.SplitN(stderr.String(), "\n", 2)[0])
+	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	line := strings.TrimSpace(lines[len(lines)-1])
 	if len(line) > 200 {
 		line = line[:200]
 	}
@@ -288,8 +317,13 @@ func p4LxRunTools(tl p4LxTools) map[string]string {
 		pathDirs = append(pathDirs, filepath.Dir(p))
 	}
 	pathDirs = append(pathDirs, filepath.Join(sysroot, "System32"))
+	// OpenSSH for Windows needs ProgramData (its configuration folder).
+	progData := os.Getenv("ProgramData")
+	if progData == "" {
+		progData = filepath.Join(filepath.VolumeName(sysroot)+`\`, "ProgramData")
+	}
 	env := []string{"SystemRoot=" + sysroot, "PATH=" + strings.Join(pathDirs, ";"), "HOME=" + tl.Dir, "USERPROFILE=" + tl.Dir,
-		"TEMP=" + tl.Dir, "TMP=" + tl.Dir, "GIT_CONFIG_NOSYSTEM=1"}
+		"TEMP=" + tl.Dir, "TMP=" + tl.Dir, "GIT_CONFIG_NOSYSTEM=1", "ProgramData=" + progData, "ALLUSERSPROFILE=" + progData}
 	if p := tl.Paths["git"]; p != "" {
 		out["git"] = p4LxTool(tl.Dir, env, p, "init", "-q", "repo")
 		if strings.HasPrefix(out["git"], "exit 0") {
@@ -319,14 +353,14 @@ func p4LxRunTools(tl p4LxTools) map[string]string {
 	} else {
 		out["ssh_keygen_y"] = "not found"
 	}
-	if p := tl.Paths["ssh"]; p != "" && tl.Key != "" {
-		// Nothing listens on port 1: the key's file check comes first, so
-		// a refused key file shows as such, an accepted one as a failed
-		// connection.
+	if p := tl.Paths["ssh"]; p != "" && tl.Key != "" && tl.Port != 0 {
+		// The test's loopback server accepts only this key, so ssh reaches
+		// user authentication and loads the key file (its permission check
+		// comes then): exit 0 means the key file was accepted.
 		out["ssh_i"] = p4LxTool(tl.Dir, env, p, "-i", tl.Key, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-			"-o", "UserKnownHostsFile=NUL", "-o", "ConnectTimeout=5", "-o", "IdentitiesOnly=yes", "-p", "1", "probe@127.0.0.1", "exit")
+			"-o", "UserKnownHostsFile=NUL", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "IdentitiesOnly=yes", "-p", strconv.Itoa(tl.Port), "probe@127.0.0.1", "exit")
 	} else {
-		out["ssh_i"] = "not found"
+		out["ssh_i"] = "not run: no ssh, key or server"
 	}
 	return out
 }
@@ -448,7 +482,7 @@ func runP4LxLauncherX() int {
 	}
 	rec.Phase, rec.Done = "done", true
 	_ = writeJSON(*p4Out, rec)
-	time.Sleep(20 * time.Minute)
+	time.Sleep(50 * time.Minute)
 	return 0
 }
 
@@ -461,12 +495,15 @@ type p4LxX struct {
 	SetProcess        string            `json:"set_process_dacl"`
 	SetThread         string            `json:"set_thread_dacl"`
 	WindowMS          float64           `json:"window_ms"`
+	WindowKernelMS    float64           `json:"window_kernel_ms"` // from the kernel's creation time
+	LauncherPID       uint32            `json:"launcher_pid"`     // pi.ProcessId
 	ProcessGranted    string            `json:"process_handle_granted"`
 	ThreadGranted     string            `json:"thread_handle_granted"`
 	TokenViaHandle    string            `json:"token_logon_sid_via_handle"`
 	ProcessSDAfter    string            `json:"process_sd_after_lock"`
 	ThreadSDAfter     string            `json:"thread_sd_after_lock"`
-	AtResume          map[string]string `json:"threads_at_resume"`
+	AtResumeCount     int               `json:"threads_at_resume"`          // before the resume, while suspended
+	AtResume          map[string]string `json:"threads_after_resume_raced"` // just after it
 	ResumeMS          float64           `json:"resume_ms_after_create"`
 	Launcher          p4LxLauncherX     `json:"launcher"`
 	Program           p4LxProg          `json:"program"`
@@ -480,6 +517,7 @@ type p4LxX struct {
 	PythonDirSDDL     string            `json:"python_dir_sddl,omitempty"`
 	Remove            map[string]string `json:"service_remove"`
 	Windows           []float64         `json:"window_alone_ms"`
+	WindowsKernel     []float64         `json:"window_alone_kernel_ms"`
 	WindowErrors      []string          `json:"window_alone_errors,omitempty"`
 }
 
@@ -518,7 +556,10 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 	} else {
 		x.SetProcess, x.SetThread = "no logon SID", "no logon SID"
 	}
-	x.WindowMS = p4Millis(time.Since(created))
+	lockAt, lockPrecise := time.Now(), p4PreciseNow()
+	x.WindowMS = p4Millis(lockAt.Sub(created))
+	x.WindowKernelMS = p4LxKernelWindow(pi.Process, lockPrecise)
+	x.LauncherPID = pi.ProcessId
 	if prev, _, _ := procSuspendThread.Call(uintptr(pi.Thread)); uint32(prev) != 0xffffffff {
 		_, _ = windows.ResumeThread(pi.Thread)
 		x.SuspendCount = int(uint32(prev))
@@ -532,6 +573,7 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 	x.StageAck["b"] = e.stage(p4LxCmd{Stage: "x-b", Targets: []p4Target{target}, Extra: true})
 
 	// Resume; the launcher locks its threads and holds its program.
+	x.AtResumeCount = len(p4ThreadsOf(pi.ProcessId))
 	_, _ = windows.ResumeThread(pi.Thread)
 	x.ResumeMS = p4Millis(time.Since(created))
 	x.AtResume = p4LxThreadSDs(pi.ProcessId)
@@ -574,7 +616,7 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 				files = append(files, filepath.Join(path, "run.txt"))
 				if kind == "f2" {
 					pc.Mkdirs = []string{filepath.Join(path, "sub")}
-					pc.Own = []string{filepath.Join(path, "run.txt")}
+					pc.Own = []string{filepath.Join(path, "own.txt")}
 				}
 			}
 		}
@@ -586,7 +628,7 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 		if x.Folders[name] == "ok" {
 			e.folder(path)
 			x.FolderSDDL[name] = p4SDDL(path)
-			tl := &p4LxTools{Dir: path, Paths: e.c.Tools}
+			tl := &p4LxTools{Dir: path, Paths: e.c.Tools, Port: e.c.SSHPort}
 			if e.c.SSHKey != "" {
 				key := filepath.Join(path, "id_probe")
 				x.KeyWrite = p4LxWriteKey(e.c.SSHKey, key, "D:P(A;;FA;;;"+e.svcSID+")(A;;FA;;;SY)(A;;FR;;;"+logon+")")
@@ -600,13 +642,20 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 	}
 	pc.Files = files
 	e.writeCmd("x", pc)
-	if prog, ok := p4LxWait(progOut, 9*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 }); ok {
+	if prog, ok := p4LxWait(progOut, 12*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 }); ok {
 		x.Program, x.StageAck["ctl"] = prog, "ok"
 	} else {
 		x.StageAck["ctl"] = "no ack"
 	}
 	for _, f := range files {
 		x.FileSDDL[filepath.Base(filepath.Dir(f))] = p4SDDL(f)
+	}
+	// The folder the run made in f2, and its file: their lists, and logon
+	// #1 tries the file with the others.
+	for _, d := range pc.Mkdirs {
+		x.FileSDDL["sub"] = p4SDDL(d)
+		x.FileSDDL["sub/f.txt"] = p4SDDL(filepath.Join(d, "f.txt"))
+		files = append(files, filepath.Join(d, "f.txt"))
 	}
 	if len(files) > 0 {
 		x.StageAck["files"] = e.stage(p4LxCmd{Stage: "x-files", Files: files})
@@ -615,7 +664,7 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 		x.PythonDirSDDL = p4SDDL(d)
 		x.Remove["python_dir"] = errString(os.RemoveAll(d))
 	}
-	e.writeCmd("x", p4LxCmd{Seq: 2, Stage: "end", End: true})
+	// The program is ended after the administrator's read (runP4LxSvc).
 	// The service empties and deletes each folder (the run's files, its
 	// own folder in f2, the tools' output).
 	for name := range x.Folders {
@@ -636,11 +685,14 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 		if p4IsLogonSID(logon) {
 			sp, stt = p4LxSetFinal(wpi.Process, logon, e.svcSID, "process"), p4LxSetFinal(wpi.Thread, logon, e.svcSID, "thread")
 		}
-		ms := p4Millis(time.Since(wcreated))
+		wlock, wprecise := time.Now(), p4PreciseNow()
+		ms := p4Millis(wlock.Sub(wcreated))
+		kms := p4LxKernelWindow(wpi.Process, wprecise)
 		if sp != "ok" || stt != "ok" {
 			x.WindowErrors = append(x.WindowErrors, fmt.Sprintf("run %d: process %s, thread %s", i, sp, stt))
 		} else {
 			x.Windows = append(x.Windows, ms)
+			x.WindowsKernel = append(x.WindowsKernel, kms)
 		}
 		_ = windows.TerminateJobObject(wjob, 1)
 		windows.CloseHandle(wjob)
@@ -648,6 +700,28 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 		windows.CloseHandle(wpi.Thread)
 	}
 	return x
+}
+
+var procGetSystemTimePreciseAsFileTime = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetSystemTimePreciseAsFileTime")
+
+// p4PreciseNow is the system time to the precise counter's resolution
+// (GetSystemTimePreciseAsFileTime), comparable with a kernel creation
+// stamp.
+func p4PreciseNow() time.Time {
+	var ft windows.Filetime
+	procGetSystemTimePreciseAsFileTime.Call(uintptr(unsafe.Pointer(&ft)))
+	return time.Unix(0, ft.Nanoseconds())
+}
+
+// p4LxKernelWindow is the time from the process's creation as the kernel
+// recorded it (inside seclogon, before CreateProcessWithLogonW returned)
+// to at, in ms; -1 if it can't be read.
+func p4LxKernelWindow(h windows.Handle, at time.Time) float64 {
+	var ct, et, kt, ut windows.Filetime
+	if windows.GetProcessTimes(h, &ct, &et, &kt, &ut) != nil {
+		return -1
+	}
+	return p4Millis(at.Sub(time.Unix(0, ct.Nanoseconds())))
 }
 
 // p4LxMakeDir makes path with the SDDL as its descriptor.
@@ -683,7 +757,7 @@ func p4LxWriteKey(key, dst, sddl string) string {
 
 // p4LxToolsControl runs the tools as this process (the administrator) in
 // a plain folder: the control for the run's results.
-func p4LxToolsControl(t *testing.T, paths map[string]string, key string) map[string]string {
+func p4LxToolsControl(t *testing.T, paths map[string]string, key string, port int) map[string]string {
 	dir := t.TempDir()
 	k := ""
 	if key != "" {
@@ -701,30 +775,132 @@ func p4LxToolsControl(t *testing.T, paths map[string]string, key string) map[str
 			_ = p4Run(30*time.Second, p, k, "/inheritance:r", "/grant:r", os.Getenv("USERNAME")+":F", "SYSTEM:F")
 		}
 	}
-	return p4LxRunTools(p4LxTools{Dir: dir, Paths: paths, Key: k})
+	out := p4LxRunTools(p4LxTools{Dir: dir, Paths: paths, Key: k, Port: port})
+	// The tools' versions, for reading the results (python's mkdtemp
+	// list, OpenSSH's key file check).
+	for n, args := range map[string][]string{"git": {"--version"}, "node": {"--version"}, "python": {"--version"}, "ssh": {"-V"}} {
+		if p := paths[n]; p != "" {
+			out["version_"+n] = p4Run(30*time.Second, p, args...)
+		}
+	}
+	return out
+}
+
+// p4LxSSHServer serves SSH on 127.0.0.1 until the test ends: it accepts
+// only the public key pub, answers an exec with exit status 0, and
+// returns its port (0 if it could not start).
+func p4LxSSHServer(t *testing.T, pub []byte) int {
+	allowed, _, _, _, err := ssh.ParseAuthorizedKey(pub)
+	if err != nil {
+		t.Logf("ssh server: the public key: %v", err)
+		return 0
+	}
+	_, hostPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Logf("ssh server: host key: %v", err)
+		return 0
+	}
+	signer, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Logf("ssh server: host key: %v", err)
+		return 0
+	}
+	cfg := &ssh.ServerConfig{PublicKeyCallback: func(_ ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
+		if bytes.Equal(k.Marshal(), allowed.Marshal()) {
+			return &ssh.Permissions{}, nil
+		}
+		return nil, errors.New("not the probe key")
+	}}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Logf("ssh server: listen: %v", err)
+		return 0
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go p4LxSSHServe(c, cfg)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// p4LxSSHServe runs one SSH connection: sessions whose exec answers exit
+// status 0.
+func p4LxSSHServe(c net.Conn, cfg *ssh.ServerConfig) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Minute))
+	_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+	if err != nil {
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	for nc := range chans {
+		if nc.ChannelType() != "session" {
+			_ = nc.Reject(ssh.UnknownChannelType, "session only")
+			continue
+		}
+		ch, creqs, err := nc.Accept()
+		if err != nil {
+			continue
+		}
+		go func() {
+			defer ch.Close()
+			for r := range creqs {
+				if r.Type != "exec" {
+					_ = r.Reply(false, nil)
+					continue
+				}
+				_ = r.Reply(true, nil)
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+				return
+			}
+		}()
+	}
 }
 
 // p4LxXTools finds the tools for the check and makes a throwaway key; it
-// returns the paths, the key file and the key's contents.
-func p4LxXTools(t *testing.T, dir string) (map[string]string, string, string) {
+// returns the paths, the key file, the key's contents and its public key.
+func p4LxXTools(t *testing.T, dir string) (map[string]string, string, string, []byte) {
 	paths := map[string]string{}
 	for _, n := range []string{"git", "node", "python", "ssh", "ssh-keygen", "icacls"} {
 		if p, err := exec.LookPath(n); err == nil {
 			paths[n] = p
 		}
 	}
+	// OpenSSH for Windows, not another ssh first in PATH (Git's checks no
+	// key file list).
+	if sys, err := windows.GetSystemDirectory(); err == nil {
+		for _, n := range []string{"ssh", "ssh-keygen"} {
+			p := filepath.Join(sys, "OpenSSH", n+".exe")
+			if _, err := os.Stat(p); err == nil {
+				paths[n] = p
+			} else {
+				delete(paths, n)
+			}
+		}
+	}
 	key, content := "", ""
+	var pub []byte
 	if p := paths["ssh-keygen"]; p != "" {
 		k := filepath.Join(dir, "probe-key-"+randHex(4))
 		r := p4Run(60*time.Second, p, "-q", "-t", "ed25519", "-N", "", "-C", "probe", "-f", k)
 		t.Cleanup(func() { _ = os.Remove(k); _ = os.Remove(k + ".pub") })
-		if bb, err := os.ReadFile(k); strings.HasPrefix(r, "exit 0") && err == nil {
-			key, content = k, string(bb)
+		bb, err := os.ReadFile(k)
+		pb, perr := os.ReadFile(k + ".pub")
+		if strings.HasPrefix(r, "exit 0") && err == nil && perr == nil {
+			key, content, pub = k, string(bb), pb
 		} else {
-			t.Logf("ssh-keygen: %s (read: %v)", r, err)
+			t.Logf("ssh-keygen: %s (read: %v, %v)", r, err, perr)
 		}
+		clear(bb)
 	}
-	return paths, key, content
+	return paths, key, content, pub
 }
 
 // p4LxXFacts logs variant x and checks its positive controls.
@@ -738,10 +914,15 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 		"process_sd_as_created", x.ProcessSDAsCreate, "logon_sid_from_sd", x.LogonFromSD,
 		"admin_logon_sid", adm.LogonSID, "sd_equals_admin", p4LxCmp(x.LogonFromSD, "from_sd", adm.LogonSID, "admin", false),
 		"token_via_handle", x.TokenViaHandle, "set_process_dacl", x.SetProcess, "set_thread_dacl", x.SetThread,
-		"window_ms", strconv.FormatFloat(x.WindowMS, 'f', 1, 64), "window_includes", "job assignment and UI limits (p4StartHeld), the SD read",
+		"window_ms", strconv.FormatFloat(x.WindowMS, 'f', 1, 64), "window_kernel_ms", strconv.FormatFloat(x.WindowKernelMS, 'f', 1, 64),
+		"window_includes", "job assignment and UI limits (p4StartHeld), the SD read; window_kernel_ms also seclogon's work after the kernel made the process (end from the precise clock; the creation stamp's precision is not known, so a kernel_ms below window_ms says only that)",
+		"launcher_pid", strconv.Itoa(int(x.LauncherPID)),
 		"process_handle_granted", x.ProcessGranted, "thread_handle_granted", x.ThreadGranted,
 		"process_sd_after_lock", x.ProcessSDAfter, "thread_sd_after_lock", x.ThreadSDAfter, "stage_acks", fmt.Sprint(x.StageAck))
-	var ws []string
+	var ws, wks []string
+	for _, w := range x.WindowsKernel {
+		wks = append(wks, strconv.FormatFloat(w, 'f', 1, 64))
+	}
 	min, max := 0.0, 0.0
 	for i, w := range x.Windows {
 		ws = append(ws, strconv.FormatFloat(w, 'f', 1, 64))
@@ -753,25 +934,31 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 		}
 	}
 	p4Fact(t, "launcher x window_alone", "runs", strconv.Itoa(len(x.Windows)), "ms", strings.Join(ws, ","),
-		"min_ms", strconv.FormatFloat(min, 'f', 1, 64), "max_ms", strconv.FormatFloat(max, 'f', 1, 64),
+		"min_ms", strconv.FormatFloat(min, 'f', 1, 64), "max_ms", strconv.FormatFloat(max, 'f', 1, 64), "kernel_ms", strings.Join(wks, ","),
 		"errors", strings.Join(x.WindowErrors, "; "), "includes", "job assignment and UI limits, the SD read, two DACL sets; no prober wait")
 	l := x.Launcher
-	const runnerDefault = "(A;;0x1fffff;;;" // logon or SY full: present in both
-	p4Fact(t, "launcher x threads", "at_resume", strconv.Itoa(len(x.AtResume)), "at_resume_with_ow",
-		strconv.Itoa(p4LxCountSDs(x.AtResume, ";;;OW)")), "resume_ms_after_create", strconv.FormatFloat(x.ResumeMS, 'f', 1, 64),
+	p4Fact(t, "launcher x threads", "at_resume", strconv.Itoa(x.AtResumeCount), "at_resume_how", "service count while suspended (shown)",
+		"after_resume_raced", strconv.Itoa(len(x.AtResume)), "after_resume_raced_with_ow", strconv.Itoa(p4LxCountSDs(x.AtResume, ";;;OW)")),
+		"after_resume_raced_unreadable", strconv.Itoa(p4LxCountSDs(x.AtResume, "open: ")),
+		"resume_ms_after_create", strconv.FormatFloat(x.ResumeMS, 'f', 1, 64),
 		"at_main", strconv.Itoa(len(l.AtMain)), "at_main_with_ow", strconv.Itoa(p4LxCountSDs(l.AtMain, ";;;OW)")),
 		"main_ms_after_create", strconv.FormatInt(l.MainMS, 10), "self_default_dacl", l.SelfDefaultDACL,
 		"locked_threads", strconv.Itoa(l.LockedThreads), "lock_errors", strings.Join(l.LockErrors, "; "),
 		"lock_ms_after_create", strconv.FormatInt(l.LockMS, 10),
 		"after_lock", strconv.Itoa(len(l.AfterLock)), "after_lock_with_ow", strconv.Itoa(p4LxCountSDs(l.AfterLock, ";;;OW)")),
 		"after_more", strconv.Itoa(len(l.AfterMore)), "after_more_with_ow", strconv.Itoa(p4LxCountSDs(l.AfterMore, ";;;OW)")),
-		"full_entries_seen", strconv.Itoa(p4LxCountSDs(l.AtMain, runnerDefault)), "process_sd", l.ProcessSD,
-		"self_reported", "at_main,after_lock,after_more (the launcher's own reads)")
-	for k, v := range l.AtMain {
-		p4Fact(t, "launcher x thread_at_main", "tid", k, "sd", v)
+		"created_with_runner_default", strconv.Itoa(len(l.AtMain)-p4LxCountSDs(l.AtMain, ";;;OW)")), "process_sd", l.ProcessSD,
+		"self_reported", "at_main,after_lock,after_more,main_ms,lock_ms,locked_threads (the launcher's own reads)")
+	for _, set := range []struct {
+		name string
+		sds  map[string]string
+	}{{"at_main", l.AtMain}, {"after_lock", l.AfterLock}, {"after_more", l.AfterMore}} {
+		for k, v := range set.sds {
+			p4Fact(t, "launcher x thread", "when", set.name, "tid", k, "sd", v)
+		}
 	}
 	for k, v := range x.AtResume {
-		p4Fact(t, "launcher x thread_at_resume", "tid", k, "sd", v)
+		p4Fact(t, "launcher x thread", "when", "after_resume_raced", "tid", k, "sd", v)
 	}
 	p4Fact(t, "launcher x program", "start", l.ProgStart, "pid", strconv.Itoa(int(l.ProgPID)), "default_dacl", l.ProgDefaultDACL,
 		"first_thread_sd", l.ProgThreadSD, "resume_by_launcher", l.ProgResume, "process_sd", x.Program.ProcessSD,
@@ -790,8 +977,10 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 				"main_thread_set_context", pb.MainThread, "threads_total", strconv.Itoa(pb.ThreadsTotal),
 				"threads_set_context_ok", strconv.Itoa(pb.ThreadsOK), "threads_write_dac_ok", strconv.Itoa(ex.ThreadsWriteDAC),
 				"query_limited", ex.QueryLimited, "open_process_token_dup_imp", ex.TokenDupImp, "duplicate", ex.Duplicate,
-				"impersonate", ex.Impersonate, "impersonated_logon_sid", ex.ImpersonatedAs,
-				"thread_resume", ex.ThreadResume, "thread_resume_tid", strconv.Itoa(int(ex.ThreadResumeTID)))
+				"impersonate", ex.Impersonate, "impersonated_logon_sid", ex.ImpersonatedAs, "impersonation_level", ex.ImpLevel,
+				"act_as_impersonated_vm_read", ex.ActAs, "act_alone_vm_read", ex.ActAlone, "thread_resume_open_only", ex.ResumeOpen,
+				"thread_resume", ex.ThreadResume, "thread_resume_tid", strconv.Itoa(int(ex.ThreadResumeTID)),
+				"thread_resume_cross_check", "the launcher's program_resume previous count: 0 means logon #1 resumed it")
 		}
 	}
 	// Baselines: variant p's launcher as created (stage a) and its program
@@ -805,11 +994,16 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 		p4Fact(t, "launcher x baseline", "key", k, "write_dac_read_control_process", ex.WriteDACProcess,
 			"threads_total", strconv.Itoa(ex.ThreadsTotal), "threads_write_dac_ok", strconv.Itoa(ex.ThreadsWriteDAC),
 			"query_limited", ex.QueryLimited, "open_process_token_dup_imp", ex.TokenDupImp, "duplicate", ex.Duplicate,
-			"impersonate", ex.Impersonate, "impersonated_logon_sid", ex.ImpersonatedAs)
+			"impersonate", ex.Impersonate, "impersonated_logon_sid", ex.ImpersonatedAs, "impersonation_level", ex.ImpLevel,
+			"act_as_impersonated_vm_read", ex.ActAs, "act_alone_vm_read", ex.ActAlone, "thread_resume_open_only", ex.ResumeOpen)
 	}
 	ctl := x.Program.Probes["ctl/x"]
+	item1 := "credited"
+	if ctl.ThreadsOK != ctl.ThreadsTotal || ctl.ThreadsTotal == 0 {
+		item1 = "uncredited: logon #2 opened " + strconv.Itoa(ctl.ThreadsOK) + " of " + strconv.Itoa(ctl.ThreadsTotal) + " threads"
+	}
 	p4Fact(t, "launcher x logon2_control", "vm_rw_dup_query", ctl.VMRWDupQuery, "main_thread_set_context", ctl.MainThread,
-		"threads_total", strconv.Itoa(ctl.ThreadsTotal), "threads_set_context_ok", strconv.Itoa(ctl.ThreadsOK))
+		"threads_total", strconv.Itoa(ctl.ThreadsTotal), "threads_set_context_ok", strconv.Itoa(ctl.ThreadsOK), "item1_credit", item1)
 	// Item 4.
 	oc := pr.Files["x-files/owner-control"]
 	p4Fact(t, "launcher x owner_control", "open_exact", oc.WriteDACRead, "rewrite", oc.Rewrite)
@@ -831,7 +1025,10 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 			"logon1_rewrite", f.Rewrite, "logon1_read_after", f.ReadAfter, "service_remove", x.Remove[name])
 	}
 	f2 := p4LxFolder("xf2", tag)
-	p4Fact(t, "launcher x run_own", "subfolder", x.Program.Mkdirs[f2+"/sub"], "reopen_write_delete", x.Program.Own[f2])
+	sf := pr.Files["x-files/sub"]
+	p4Fact(t, "launcher x run_own", "subfolder", x.Program.Mkdirs[f2+"/sub"], "subfolder_sddl", x.FileSDDL["sub"],
+		"subfolder_file_sddl", x.FileSDDL["sub/f.txt"], "logon1_sub_file_read", sf.Read, "logon1_sub_file_write_dac_read_control", sf.WriteDACRead,
+		"logon1_sub_file_rewrite", sf.Rewrite, "own_file", "f2/own.txt: made, reopened, written, read, deleted", "own_result", x.Program.Own[f2])
 	// Item 10.
 	tools := p4LxFolder("xtools", tag)
 	p4Fact(t, "launcher x tools_folder", "create", x.Folders[tools], "sddl", x.FolderSDDL[tools], "key_write", x.KeyWrite,
@@ -839,11 +1036,13 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 		"service_remove", x.Remove[tools])
 	for _, n := range []string{"git", "node", "python", "ssh_keygen_y", "ssh_i"} {
 		cr := "credited"
-		if !strings.HasPrefix(control[n], "exit 0") && !(n == "ssh_i" && strings.Contains(control[n], "onnect")) {
+		if !strings.HasPrefix(control[n], "exit 0") {
 			cr = "uncredited: the administrator's control did not work"
 		}
 		p4Fact(t, "launcher x tool", "tool", n, "run", x.Program.Tools[n], "control", control[n], "credit", cr)
 	}
+	p4Fact(t, "launcher x tool_versions", "git", control["version_git"], "node", control["version_node"],
+		"python", control["version_python"], "ssh", control["version_ssh"], "ssh_note", "OpenSSH for Windows (System32), with a loopback server of the test's that accepts only the probe key")
 
 	// Positive controls (assert).
 	if x.Create != "ok" {
@@ -853,13 +1052,12 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 	if x.SuspendCount < 1 {
 		t.Errorf("variant x: not suspended at create")
 	}
-	if !p4IsLogonSID(x.LogonFromSD) {
-		t.Errorf("variant x: no logon SID in the descriptor as created: %q", x.LogonFromSD)
-	} else if adm.LogonSID != x.LogonFromSD {
-		t.Errorf("variant x: the descriptor's logon SID %q is not the administrator's read %q", x.LogonFromSD, adm.LogonSID)
-	}
-	if x.SetProcess != "ok" || x.SetThread != "ok" {
-		t.Errorf("variant x: the service's lock: process %q, thread %q", x.SetProcess, x.SetThread)
+	// Whether the descriptor names the logon SID, whether it is the
+	// administrator's read and whether the service could set both lists
+	// are item 2's answers: facts above, not asserts. The administrator's
+	// read itself is the control.
+	if adm.Open != "ok" {
+		t.Errorf("variant x: the administrator's read of the launcher: %q", adm.Open)
 	}
 	for _, st := range []string{"b", "held", "c", "ctl", "files"} {
 		if x.StageAck[st] != "ok" {

@@ -906,8 +906,9 @@ type probe4Config struct {
 	// Tools (launcher, variant x): the tools' paths as the administrator
 	// found them, and SSHKey, a throwaway key made for the ssh check (its
 	// contents, as the probe users' passwords are carried here).
-	Tools  map[string]string `json:"tools,omitempty"`
-	SSHKey string            `json:"ssh_key,omitempty"`
+	Tools   map[string]string `json:"tools,omitempty"`
+	SSHKey  string            `json:"ssh_key,omitempty"`
+	SSHPort int               `json:"ssh_port,omitempty"` // the test's loopback SSH server
 	// Wait is how long the test waits for the service's record (0: 15m),
 	// longer than the service's own worst case. The probe's worst case,
 	// under the CI step's go test -timeout of 75m: find 8m, leftovers 13m

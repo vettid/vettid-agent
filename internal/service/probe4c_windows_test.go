@@ -522,7 +522,7 @@ func runP4LxLauncher() int {
 	}
 	rec.Done = true
 	_ = writeJSON(*p4Out, rec)
-	time.Sleep(40 * time.Minute)
+	time.Sleep(50 * time.Minute)
 	return 0
 }
 
@@ -547,7 +547,7 @@ func runP4LxProber() int {
 		}
 	}()
 	cmdPath := filepath.Join(filepath.Dir(*p4Exe), "launcherx-cmd-prober.txt")
-	for end := time.Now().Add(40 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+	for end := time.Now().Add(50 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 		c, ok := p4LxReadCmd(cmdPath)
 		if !ok || c.Seq <= r.Ack {
 			continue
@@ -618,7 +618,7 @@ func runP4LxProg() int {
 		ProcessSD: sdOf(windows.CurrentProcess()), ThreadSD: sdOf(windows.CurrentThread()), Files: map[string]string{}, Probes: map[string]p4OpenProbe{}}
 	_ = writeJSON(*p4Out, r)
 	cmdPath := filepath.Join(filepath.Dir(*p4Exe), "launcherx-cmd-"+*p4Label+".txt")
-	for end := time.Now().Add(40 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+	for end := time.Now().Add(50 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 		c, ok := p4LxReadCmd(cmdPath)
 		if !ok || c.Seq <= r.Ack {
 			continue
@@ -901,8 +901,8 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 			r.AdminTargets["launcher_"+v] = vr.LauncherPID
 		}
 	}
-	if r.X != nil && r.X.Launcher.PID != 0 {
-		r.AdminTargets["launcher_x"] = r.X.Launcher.PID
+	if r.X != nil && r.X.LauncherPID != 0 {
+		r.AdminTargets["launcher_x"] = r.X.LauncherPID
 	}
 	if r.X != nil && r.X.ProgramPID != 0 {
 		r.AdminTargets["launcher_x_program"] = r.X.ProgramPID
@@ -920,6 +920,10 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 				}
 			}
 		}
+	}
+	if r.X != nil {
+		// After the administrator's read of the program's token.
+		writeCmd("x", p4LxCmd{Seq: 2, Stage: "end", End: true})
 	}
 	_ = proberStage(p4LxCmd{Stage: "end", End: true})
 	return r
@@ -1126,11 +1130,15 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		return true
 	}
 
-	toolPaths, keyFile, keyContent := p4LxXTools(t, dir)
-	p4Fact(t, "launcher x tools_found", "paths", fmt.Sprint(toolPaths), "key", strconv.FormatBool(keyFile != ""))
+	toolPaths, keyFile, keyContent, keyPub := p4LxXTools(t, dir)
+	sshPort := 0
+	if keyPub != nil {
+		sshPort = p4LxSSHServer(t, keyPub)
+	}
+	p4Fact(t, "launcher x tools_found", "paths", fmt.Sprint(toolPaths), "key", strconv.FormatBool(keyFile != ""), "ssh_server_port", strconv.Itoa(sshPort))
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
 		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID,
-			Ready: ready, Done: adminDone, Wait: 34 * time.Minute, Tools: toolPaths, SSHKey: keyContent}, during)
+			Ready: ready, Done: adminDone, Wait: 40 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort}, during)
 	r := res.Launcher
 	if r == nil {
 		t.Fatal("no launcher record")
@@ -1146,6 +1154,9 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		if vr := r.Variants[v]; vr != nil {
 			recPID["launcher_"+v] = vr.Launcher.PID
 		}
+	}
+	if r.X != nil {
+		recPID["launcher_x"], recPID["launcher_x_program"] = r.X.Launcher.PID, r.X.Program.PID
 	}
 	p4Fact(t, "launcher admin", "admin_wait", r.Admin, "enable_debug", adminDebug, "targets", fmt.Sprint(r.AdminTargets))
 	for _, k := range []string{"prober_launcher", "prober_program", "launcher_p", "launcher_t", "launcher_s", "launcher_x", "launcher_x_program"} {
@@ -1362,6 +1373,6 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		}
 	}
 	// The third round (probe4d): variant x, and the tools' control.
-	p4LxXFacts(t, r.X, pr, admin, p4LxToolsControl(t, toolPaths, keyFile), tag)
+	p4LxXFacts(t, r.X, pr, admin, p4LxToolsControl(t, toolPaths, keyFile, sshPort), tag)
 	p4Sweep(t, "launcher", ua.SID)
 }
