@@ -56,8 +56,8 @@ github.com/segmentio/encoding v0.5.4 h1:OW1VRern8Nw6ITAtwSZ7Idrl3MXCFwXHPgqESYfv
 github.com/segmentio/encoding v0.5.4/go.mod h1:HS1ZKa3kSN32ZHVZ7ZLPLXWvOVIiZtyJnO1gPH1sKt0=
 github.com/vettid/vettid-relay v0.0.0-20261125133615-bb59503ad73f h1:iYVTh57RvGunvm9YqXMXcsWsbjsEinDqd5tPzoqVSUk=
 github.com/vettid/vettid-relay v0.0.0-20261125133615-bb59503ad73f/go.mod h1:3+8adISRmF4OzuSsk/yPdGmyGsYXMkQAe4iHKYNfUXQ=
-github.com/vettid/vettid-vault v0.0.0-20261128183723-a533ed587f70 h1:0Y7LPF01039QlDFCBdxslOkZJ75V6hLLdfJ+AR0ZHq8=
-github.com/vettid/vettid-vault v0.0.0-20261128183723-a533ed587f70/go.mod h1:NTcQg1X0oU3aahoLpoWOmExbAdUU/mDYJSpz+ICRu3I=
+github.com/vettid/vettid-vault v0.0.0-20261202102932-7df64e29a53d h1:d6EJFZvgygWGrPfYdeDzVTPbJMF28Dkwxa+RZNC2ti0=
+github.com/vettid/vettid-vault v0.0.0-20261202102932-7df64e29a53d/go.mod h1:NTcQg1X0oU3aahoLpoWOmExbAdUU/mDYJSpz+ICRu3I=
 github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
 github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=
 go.uber.org/multierr v1.11.0 h1:blXXJkSxSSfBVBlC76pxqeO+LN3aDfLQo+309xJstO0=

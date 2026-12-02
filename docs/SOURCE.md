@@ -8,7 +8,7 @@ tests passing (AGENT-PLAN §5, §10 risk 2).
 
 | Module | Version in `go.mod` | Commit | Date (UTC) |
 |---|---|---|---|
-| `github.com/vettid/vettid-vault` | `v0.0.0-20261128183723-a533ed587f70` | `a533ed587f70ffe0d20b3a16039d134faaad050e` (tag `release/staging/35`, "Staging release 35 (S35): release number", #331) | 2026-11-28 18:37:23 |
+| `github.com/vettid/vettid-vault` | `v0.0.0-20261202102932-7df64e29a53d` | `7df64e29a53deba081cdd53df692c535cec0912c` (branch `client/pair-bundle`, vettid-vault#348, "client: PairBundle refuses a relay argument not in canonical form as the caller's error") | 2026-12-02 10:29:32 |
 | `github.com/vettid/vettid-relay` (the version vettid-vault requires; imported directly since A2.1) | `v0.0.0-20261125133615-bb59503ad73f` | `bb59503ad73f845e5f67b6ce6f2e3a8ef637ad68` (`main`, "Code claims (RELAY-PROTOCOL 0.14.1 §6.9.1)", #39) | 2026-11-25 13:36:15 |
 
 Other direct dependencies are ordinary tagged releases chosen in the PR
@@ -70,8 +70,14 @@ and 2024-11-05.
   caller's to wipe (`envelope.Inner.Wipe`), and `Device.Close` is new.
   The connector calls neither yet. The vectors used here are unchanged
   (same sha256); `pair-code.json` is new upstream and not used here.
+- **vettid-vault `7df64e2`** (A2.5) adds `(*Device).PairBundle` (AGENT-PLAN
+  §7.1 AV13): a pairing from a code's opened bundle, with the link path's
+  bundle checks and the same handshake. It is the head of vettid-vault#348,
+  not yet merged; the pin moves to its merge commit on `main` before this
+  PR merges. The vectors used here are unchanged (same sha256), and
+  `pair-code.json` is now used (`internal/pairing`).
 - **vettid-relay `bb59503`** is not chosen here: it is the version
-  vettid-vault `a533ed5` requires in its own `go.mod` (the relay client
+  vettid-vault `a533ed5` and `7df64e2` require in their own `go.mod` (the relay client
   and token packages its `client` imports), and Go's minimal version
   selection keeps it (`cc3ce89` before). It is recorded so that a relay
   change reaching the connector is visible in review.
