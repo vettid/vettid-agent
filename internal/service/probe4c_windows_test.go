@@ -98,6 +98,7 @@ type p4LxCmd struct {
 	// prober tries the anonymous pipes of the process PipeOf.
 	Y      *p4LyProgCmd `json:"y,omitempty"`
 	PipeOf uint32       `json:"pipe_of,omitempty"`
+	W      *p4LwCmd     `json:"w,omitempty"` // probe4g: the program's work in the run folders
 }
 
 // p4LxHeld is what a handle the prober opened at stage (a) still does.
@@ -147,6 +148,7 @@ type p4LxProg struct {
 	Mkdirs    map[string]string      `json:"mkdirs,omitempty"` // folder: create result
 	Tools     map[string]string      `json:"tools,omitempty"`  // tool: result
 	Y         map[string]p4LyProgRec `json:"y,omitempty"`      // when: the program's tries of its launcher
+	W         map[string]string      `json:"w,omitempty"`      // probe4g: the work's results
 }
 
 // p4LxLauncher is a launcher's record.
@@ -232,6 +234,10 @@ type p4LxResult struct {
 	Z  *p4LzZ `json:"z,omitempty"`
 	Y  *p4LyY `json:"y,omitempty"`
 	YB *p4LyY `json:"yb,omitempty"`
+	// The fifth round's last part (probe4g): the program's token kinds.
+	WA  *p4LyY `json:"wa,omitempty"`
+	WAP *p4LyY `json:"wap,omitempty"`
+	WB  *p4LyY `json:"wb,omitempty"`
 }
 
 // p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
@@ -475,7 +481,7 @@ func p4LxWait[T any](path string, d time.Duration, ok func(T) bool) (T, bool) {
 // start the program 2c-style and wait; s first sets its own token's
 // default DACL.
 func runP4LxLauncher() int {
-	if *p4Phase == "y" || *p4Phase == "yb" {
+	if *p4Phase == "y" || *p4Phase == "yb" || p4LwIsW(*p4Phase) {
 		return runP4LyLauncher()
 	}
 	if *p4Phase == "x" || *p4Phase == "xm" || *p4Phase == "z" {
@@ -642,6 +648,11 @@ func runP4LxProg() int {
 		ProcessSD: sdOf(windows.CurrentProcess()), ThreadSD: sdOf(windows.CurrentThread()), Files: map[string]string{}, Probes: map[string]p4OpenProbe{}}
 	_ = writeJSON(*p4Out, r)
 	cmdPath := filepath.Join(filepath.Dir(*p4Exe), "launcherx-cmd-"+*p4Label+".txt")
+	if p4LwIsW(*p4Label) {
+		// Its token may not reach the shared folder: the commands come
+		// to its run folder, beside its record.
+		cmdPath = filepath.Join(filepath.Dir(*p4Out), "launcherx-cmd-"+*p4Label+".txt")
+	}
 	for end := time.Now().Add(50 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 		c, ok := p4LxReadCmd(cmdPath)
 		if !ok || c.Seq <= r.Ack {
@@ -670,6 +681,9 @@ func runP4LxProg() int {
 				r.Y = map[string]p4LyProgRec{}
 			}
 			r.Y[c.Y.When] = p4LyProgTry(*c.Y)
+		}
+		if c.W != nil {
+			r.W = p4LwProgDo(*c.W)
 		}
 		if c.CLSID != "" {
 			r.COM = p4Run(90*time.Second, *p4Exe, "-test.run=^TestProbe4ChildHelper$", "-p4-mode=com-create", "-p4-clsid="+c.CLSID)
@@ -949,6 +963,9 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	// path, without and with the administrators' entry.
 	r.Y = runP4LyVariantY(lxEnv, "y", false)
 	r.YB = runP4LyVariantY(lxEnv, "yb", true)
+	r.WA = runP4LyVariantY(lxEnv, "wa", false)
+	r.WAP = runP4LyVariantY(lxEnv, "wap", false)
+	r.WB = runP4LyVariantY(lxEnv, "wb", false)
 	// The administrator (the test) reads the tokens of logon #1's launcher
 	// and program and of each variant's launcher while they are alive:
 	// after every stage (c), before the prober ends and the jobs are ended.
@@ -967,7 +984,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 			r.AdminTargets["launcher_z_program"] = r.Z.Launcher.ProgPID
 		}
 	}
-	for _, y := range []*p4LyY{r.Y, r.YB} {
+	for _, y := range []*p4LyY{r.Y, r.YB, r.WA, r.WAP, r.WB} {
 		if y != nil && y.LauncherPID != 0 {
 			r.AdminTargets["launcher_"+y.Label] = y.LauncherPID
 			if y.Launcher.ProgPID != 0 {
@@ -1215,7 +1232,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	t.Cleanup(func() { p4Fact(t, "launcher xm ifeo_admin", "set", ifeo, "removed", ifeoUndo()) })
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
 		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID,
-			Ready: ready, Done: adminDone, Wait: 40 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort,
+			Ready: ready, Done: adminDone, Wait: 60 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort,
 			Grant: []string{"SeAssignPrimaryTokenPrivilege"}}, during)
 	r := res.Launcher
 	if r == nil {
@@ -1471,5 +1488,9 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	p4LyZImpFacts(t, r.Z)
 	p4LyFacts(t, r.Y, pr, admin)
 	p4LyFacts(t, r.YB, pr, admin)
+	for _, w := range []*p4LyY{r.WA, r.WAP, r.WB} {
+		p4LyFacts(t, w, pr, admin)
+		p4LwFacts(t, w)
+	}
 	p4Sweep(t, "launcher", ua.SID)
 }

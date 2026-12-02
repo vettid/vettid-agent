@@ -281,6 +281,10 @@ type p4LxTools struct {
 	Paths map[string]string `json:"paths"`
 	Key   string            `json:"key,omitempty"`
 	Port  int               `json:"port,omitempty"` // the loopback SSH server
+	// Tmp, if set, is TEMP and TMP (else Dir); Reg, if set, names an HKCU
+	// key the tools write and remove (no hive is loaded under LogonUser).
+	Tmp string `json:"tmp,omitempty"`
+	Reg string `json:"reg,omitempty"`
 	// The key variants the run writes itself, copied from Key (which it
 	// may read).
 	KeyVariants []p4LxKeyVar `json:"key_variants,omitempty"`
@@ -387,8 +391,29 @@ func p4LxRunTools(tl p4LxTools) map[string]string {
 	if progData == "" {
 		progData = filepath.Join(filepath.VolumeName(sysroot)+`\`, "ProgramData")
 	}
+	tmp := tl.Dir
+	if tl.Tmp != "" {
+		tmp = tl.Tmp
+	}
 	env := []string{"SystemRoot=" + sysroot, "PATH=" + strings.Join(pathDirs, ";"), "HOME=" + tl.Dir, "USERPROFILE=" + tl.Dir,
-		"TEMP=" + tl.Dir, "TMP=" + tl.Dir, "GIT_CONFIG_NOSYSTEM=1", "ProgramData=" + progData, "ALLUSERSPROFILE=" + progData}
+		"TEMP=" + tmp, "TMP=" + tmp, "GIT_CONFIG_NOSYSTEM=1", "ProgramData=" + progData, "ALLUSERSPROFILE=" + progData}
+	if tl.Reg != "" {
+		// Item 23: HKCU without the user's hive.
+		reg := filepath.Join(sysroot, "System32", "reg.exe")
+		k := `HKCU\Software\` + tl.Reg
+		out["reg_add"] = p4LxToolAll(tl.Dir, env, reg, "add", k, "/v", "probe", "/d", "1", "/f")
+		out["reg_query"] = p4LxToolAll(tl.Dir, env, reg, "query", k)
+		out["reg_delete"] = p4LxToolAll(tl.Dir, env, reg, "delete", k, "/f")
+		if p := tl.Paths["python"]; p != "" {
+			out["python_winreg"] = p4LxToolAll(tl.Dir, env, p, "-c",
+				"import winreg\nk=winreg.CreateKey(winreg.HKEY_CURRENT_USER,r'Software\\"+tl.Reg+"-py')\nwinreg.SetValueEx(k,'probe',0,winreg.REG_SZ,'1')\nprint('written')\nwinreg.DeleteKey(winreg.HKEY_CURRENT_USER,r'Software\\"+tl.Reg+"-py')\nprint('removed')")
+		}
+		if p := tl.Paths["git"]; p != "" {
+			out["git_config_global"] = p4LxTool(tl.Dir, env, p, "config", "--global", "user.name", "probe")
+			_, err := os.Stat(filepath.Join(tl.Dir, ".gitconfig"))
+			out["git_config_global_file"] = "in HOME: " + errString(err)
+		}
+	}
 	if p := tl.Paths["git"]; p != "" {
 		out["git"] = p4LxTool(tl.Dir, env, p, "init", "-q", "repo")
 		if strings.HasPrefix(out["git"], "exit 0") {

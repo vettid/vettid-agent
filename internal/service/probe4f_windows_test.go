@@ -127,6 +127,7 @@ type p4LyLauncher struct {
 	MoreThreads   int               `json:"threads_after_more"`
 	TIDs          []uint32          `json:"tids"`
 	OwnToken      string            `json:"own_token_open"`
+	Creates       map[string]string `json:"creates,omitempty"`      // probe4g
 	TokenSD       string            `json:"own_token_object_sd"`    // read in-process (READ_CONTROL)
 	DefaultRead   string            `json:"own_token_default_dacl"` // the default list it runs with
 	Pipe          string            `json:"pipe_read"`
@@ -161,6 +162,7 @@ func p4LyLauncherCmdPath(label string) string {
 func runP4LyLauncher() int {
 	runtime.LockOSThread()
 	ba := *p4Phase == "yb"
+	w := p4LwIsW(*p4Phase)
 	pid := windows.GetCurrentProcessId()
 	rec := p4LyLauncher{Phase: "main", PID: pid, MainNS: p4PreciseNow().UnixNano()}
 	rec.AtMain = p4LxThreadSDs(pid)
@@ -187,6 +189,11 @@ func runP4LyLauncher() int {
 	}
 	rec.TIDs = p4ThreadsOf(pid)
 	rec.MoreThreads = len(rec.TIDs)
+	if w {
+		// The same explicit-list creates as the program's, under this
+		// unrestricted token, in the run folder (USERPROFILE).
+		rec.Creates = p4LwCreates(os.Getenv("USERPROFILE"), "launcher", nil, "D:P(A;;FR;;;"+rec.LogonSID+")")
+	}
 	_ = writeJSON(*p4Out, rec)
 
 	cmdPath := p4LyLauncherCmdPath(*p4Label)
@@ -232,7 +239,12 @@ func runP4LyLauncher() int {
 		rec.OwnToken = err.Error()
 	} else {
 		rec.OwnToken = "ok"
-		restricted, err := restrictToken(own, "interactive")
+		var restricted windows.Token
+		if w {
+			restricted, err = p4LwRestricted(own, *p4Phase, rec.LogonSID)
+		} else {
+			restricted, err = restrictToken(own, "interactive")
+		}
 		own.Close()
 		if err != nil {
 			rec.Restricted = err.Error()
@@ -289,6 +301,9 @@ func p4LyStartProgram(tok windows.Token, logon string, secret []byte) (string, u
 	env = append(env, 0, 0)
 	defer clear(env)
 	out := filepath.Join(filepath.Dir(*p4Out), "launcherx-prog-"+*p4Label+".json")
+	if p4LwIsW(*p4Label) {
+		out = filepath.Join(os.Getenv("USERPROFILE"), "launcherx-prog-"+*p4Label+".json") // the run folder
+	}
 	cl, _ := windows.UTF16PtrFromString(fmt.Sprintf(`"%s" -test.run=^TestProbe4ChildHelper$ -p4-mode=launcherx-prog -p4-out="%s" -p4-exe="%s" -p4-label=%s`,
 		*p4Exe, out, *p4Exe, *p4Label))
 	dir, _ := windows.UTF16PtrFromString(filepath.Dir(*p4Exe))
@@ -524,6 +539,7 @@ type p4LyY struct {
 	SecretSteps  string            `json:"secret_steps"`
 	ProgResume   string            `json:"program_resume_by_service"`
 	PipeNamed    string            `json:"service_pipe_named"` // whether the service's own pipe shows by name
+	Work         map[string]string `json:"work,omitempty"`     // probe4g
 	LauncherExit string            `json:"launcher_exit_wait"`
 	Program      p4LxProg          `json:"program"`
 	StageAck     map[string]string `json:"stage_ack"`
@@ -629,10 +645,23 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 		}
 	}
 	progOut := filepath.Join(e.ua.OutDir, "launcherx-prog-"+label+".json")
-	y.Program, _ = p4LxWait(progOut, 30*time.Second, func(p p4LxProg) bool { return p.LogonSID != "" })
+	writeCmd := e.writeCmd
+	if p4LwIsW(label) {
+		progOut = filepath.Join(runDir, "launcherx-prog-"+label+".json")
+		writeCmd = func(l string, c p4LxCmd) { p4LwWriteCmd(runDir, l, c) }
+	}
+	// A program that did not start is not waited for.
+	started := strings.HasPrefix(y.Launcher.ProgStart, "ok")
+	progWait := func(d time.Duration, ok func(p p4LxProg) bool) {
+		if started {
+			y.Program, _ = p4LxWait(progOut, d, ok)
+		}
+	}
+	progWait(30*time.Second, func(p p4LxProg) bool { return p.LogonSID != "" })
+	started = started && y.Program.LogonSID != "" // created, but it may not run
 	tids := y.Launcher.TIDs
-	e.writeCmd(label, p4LxCmd{Seq: 1, Stage: "alive", Y: &p4LyProgCmd{When: "alive", LauncherPID: pi.ProcessId, TIDs: tids}})
-	y.Program, _ = p4LxWait(progOut, 2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 })
+	writeCmd(label, p4LxCmd{Seq: 1, Stage: "alive", Y: &p4LyProgCmd{When: "alive", LauncherPID: pi.ProcessId, TIDs: tids}})
+	progWait(2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 })
 	y.StageAck["c-alive"] = e.stage(p4LxCmd{Stage: label + "-alive", Targets: targets, Extra: true})
 
 	// The launcher exits; the program and logon #1 try again.
@@ -646,9 +675,12 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 	} else {
 		y.LauncherExit = fmt.Sprintf("still running (wait %#x)", ev)
 	}
-	e.writeCmd(label, p4LxCmd{Seq: 2, Stage: "exited", Y: &p4LyProgCmd{When: "exited", LauncherPID: pi.ProcessId, TIDs: tids}})
-	y.Program, _ = p4LxWait(progOut, 2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 2 })
+	writeCmd(label, p4LxCmd{Seq: 2, Stage: "exited", Y: &p4LyProgCmd{When: "exited", LauncherPID: pi.ProcessId, TIDs: tids}})
+	progWait(2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 2 })
 	y.StageAck["c-exited"] = e.stage(p4LxCmd{Stage: label + "-exited", Targets: targets, Extra: true})
+	if p4LwIsW(label) && started && y.Program.LogonSID != "" {
+		y.Work = p4LwWork(e, y, runDir, progOut)
+	}
 	return y
 }
 
