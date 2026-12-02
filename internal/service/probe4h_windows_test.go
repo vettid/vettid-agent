@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,8 +48,25 @@ var (
 )
 
 // p4LhUI starts user32 (a window on this thread's desktop) and ole32
-// (CoInitializeEx) in this process.
-func p4LhUI() string {
+// (CoInitializeEx) in this process, on one OS thread. A DLL that fails to
+// load or a panic is recorded, not raised.
+func p4LhUI() (res string) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer func() {
+		if p := recover(); p != nil {
+			res = fmt.Sprintf("panic: %v", p)
+		}
+	}()
+	if err := moduser32.Load(); err != nil {
+		return "user32: " + err.Error()
+	}
+	if err := procCreateWindowExW.Find(); err != nil {
+		return "user32 CreateWindowExW: " + err.Error()
+	}
+	if err := procCoInitializeEx.Find(); err != nil {
+		return "ole32: " + err.Error()
+	}
 	cls, _ := windows.UTF16PtrFromString("STATIC")
 	hwnd, _, e := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(cls)), 0, 0, 0, 0, 10, 10, 0, 0, 0, 0)
 	user32 := "CreateWindowEx ok"
@@ -152,6 +170,7 @@ type p4LhJ struct {
 	Stdout        string            `json:"stdout_read"`
 	Launcher      p4LhLauncher      `json:"launcher"`
 	ProgUI        string            `json:"program_ui"`
+	ZProgUI       string            `json:"-"` // the control: z's program on the harness desktop
 	StageAck      map[string]string `json:"stage_ack"`
 }
 
@@ -332,7 +351,8 @@ func p4LhFacts(t *testing.T, j *p4LhJ, pr p4LxProber) {
 	p4Fact(t, "launcher j", "logon_sid", j.LogonSID, "desktop_make", j.DesktopMake, "desktop", j.Desktop, "station_move", j.StationMove,
 		"station_sd_after", j.StationSD, "create", j.Create, "in_job_at_create", j.InJobAtCreate, "stdout_read_by_service", j.Stdout,
 		"launcher_stdout_write", j.Launcher.Stdout, "launcher_ui", j.Launcher.UI, "launcher_program", j.Launcher.ProgStart,
-		"program_ui", j.ProgUI, "logon1_control", pr.Desks["j-control"], "logon1_after_move", pr.Desks["j-after"],
+		"program_ui", j.ProgUI, "control_program_ui_on_the_harness_desktop", j.ZProgUI,
+		"logon1_control", pr.Desks["j-control"], "logon1_after_move", pr.Desks["j-after"],
 		"stage_acks", fmt.Sprint(j.StageAck), "self_reported", "launcher_stdout_write, launcher_ui, program_ui")
 	if j.Create != "ok" {
 		t.Errorf("variant j: create %q", j.Create)
@@ -342,7 +362,7 @@ func p4LhFacts(t *testing.T, j *p4LhJ, pr p4LxProber) {
 			t.Errorf("variant j: stage %s %q", st, j.StageAck[st])
 		}
 	}
-	if !strings.HasPrefix(pr.Desks["j-control"], "station opened") {
-		t.Errorf("variant j: logon #1's control could not open the station: %q", pr.Desks["j-control"])
+	if pr.Desks["j-control"] != "station opened; desktop opened" {
+		t.Errorf("variant j: logon #1's control could not open the station and the harness desktop: %q", pr.Desks["j-control"])
 	}
 }

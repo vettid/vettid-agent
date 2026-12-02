@@ -656,7 +656,7 @@ func runP4LxProg() int {
 	tok := windows.GetCurrentProcessToken()
 	r := p4LxProg{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok),
 		ProcessSD: sdOf(windows.CurrentProcess()), ThreadSD: sdOf(windows.CurrentThread()), Files: map[string]string{}, Probes: map[string]p4OpenProbe{}}
-	if *p4Label == "j" {
+	if *p4Label == "j" || *p4Label == "z" { // z: the control, on the harness desktop
 		r.UI = p4LhUI()
 	}
 	_ = writeJSON(*p4Out, r)
@@ -1506,6 +1506,9 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	for _, w := range []*p4LyY{r.WA, r.WAP, r.WB} {
 		p4LyFacts(t, w, pr, admin)
 		p4LwFacts(t, w)
+	}
+	if r.J != nil && r.Z != nil {
+		r.J.ZProgUI = r.Z.Program.UI
 	}
 	p4LhFacts(t, r.J, pr)
 	p4Sweep(t, "launcher", ua.SID)
