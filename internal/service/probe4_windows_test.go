@@ -917,6 +917,10 @@ type probe4Config struct {
 	// removal), each +30s for the service to stop: about 61m, before user
 	// set-up and cleanup.
 	Wait time.Duration `json:"-"`
+	// Grant: privileges granted to the service's account through LSA and
+	// listed as required, besides SeChangeNotifyPrivilege (the launcher
+	// subtest's SeAssignPrimaryTokenPrivilege, for CreateProcessAsUser).
+	Grant []string `json:"-"`
 }
 
 // p4Seen is what the service finds of one process.
@@ -1865,6 +1869,16 @@ func runProbe4Service(t *testing.T, m *mgr.Mgr, name string, svcSID *windows.SID
 	}
 	t.Cleanup(func() { _ = os.Remove(cfgPath) })
 	_ = os.Remove(cfg.Out)
+	for _, right := range cfg.Grant {
+		if err := lsaRight(svcSID, right, true); err != nil {
+			t.Fatalf("granting %s: %v", right, err)
+		}
+		t.Cleanup(func() {
+			if err := lsaRight(svcSID, right, false); err != nil {
+				t.Errorf("removing %s: %v", right, err)
+			}
+		})
+	}
 	s, err := m.CreateService(name, exe, mgr.Config{
 		DisplayName: name, StartType: mgr.StartManual, ServiceStartName: `NT SERVICE\` + name,
 		SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED,
@@ -1874,7 +1888,7 @@ func runProbe4Service(t *testing.T, m *mgr.Mgr, name string, svcSID *windows.SID
 	}
 	t.Cleanup(func() { removeService(t, m, s, name, svcSID.String()) })
 	privs := []uint16{}
-	for _, r := range "SeChangeNotifyPrivilege\x00\x00" {
+	for _, r := range "SeChangeNotifyPrivilege\x00" + strings.Join(append(append([]string{}, cfg.Grant...), ""), "\x00") + "\x00" {
 		privs = append(privs, uint16(r))
 	}
 	type requiredPrivilegesInfo struct{ privileges *uint16 }
@@ -1912,8 +1926,8 @@ func runProbe4Service(t *testing.T, m *mgr.Mgr, name string, svcSID *windows.SID
 		t.Fatal(err)
 	}
 	p4Fact(t, cfg.Mode, "service_privileges", strings.Join(res.Privileges, ","), "panic", res.Panic)
-	if !sameSet(res.Privileges, []string{"SeChangeNotifyPrivilege+"}) {
-		t.Errorf("the service's privileges: %v, want SeChangeNotifyPrivilege only (cut1)", res.Privileges)
+	if want := append([]string{"SeChangeNotifyPrivilege+"}, cfg.Grant...); !sameSet(res.Privileges, want) {
+		t.Errorf("the service's privileges: %v, want %v (cut1 and the grants)", res.Privileges, want)
 	}
 	if res.Panic != "" {
 		t.Errorf("the service panicked: %s", res.Panic)

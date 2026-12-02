@@ -937,6 +937,12 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	if r.X != nil && r.X.LauncherPID != 0 {
 		r.AdminTargets["launcher_x"] = r.X.LauncherPID
 	}
+	if r.Z != nil && r.Z.LauncherPID != 0 {
+		r.AdminTargets["launcher_z"] = r.Z.LauncherPID
+		if r.Z.Launcher.ProgPID != 0 {
+			r.AdminTargets["launcher_z_program"] = r.Z.Launcher.ProgPID
+		}
+	}
 	if r.X != nil && r.X.ProgramPID != 0 {
 		r.AdminTargets["launcher_x_program"] = r.X.ProgramPID
 	}
@@ -1076,7 +1082,9 @@ func p4LxSvcRead(s string) string {
 
 // runP4LauncherSubtest is the launcher subtest's body.
 func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string, grants, denies []string) {
-	ua := newShapedUser(t, dir, xSID, grants, denies, false)
+	// The runner may also log on as a batch job: variant z's LogonUser
+	// takes the narrowest type that works.
+	ua := newShapedUser(t, dir, xSID, append(append([]string{}, grants...), "SeBatchLogonRight"), denies, false)
 	su := newProbeUser(t, dir, xSID, []string{"SeInteractiveLogonRight"}, nil)
 	tag := randHex(4)
 	t.Cleanup(func() {
@@ -1175,7 +1183,8 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	t.Cleanup(func() { p4Fact(t, "launcher xm ifeo_admin", "set", ifeo, "removed", ifeoUndo()) })
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
 		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID,
-			Ready: ready, Done: adminDone, Wait: 40 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort}, during)
+			Ready: ready, Done: adminDone, Wait: 40 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort,
+			Grant: []string{"SeAssignPrimaryTokenPrivilege"}}, during)
 	r := res.Launcher
 	if r == nil {
 		t.Fatal("no launcher record")
@@ -1195,8 +1204,11 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	if r.X != nil {
 		recPID["launcher_x"], recPID["launcher_x_program"] = r.X.Launcher.PID, r.X.Program.PID
 	}
+	if r.Z != nil {
+		recPID["launcher_z"], recPID["launcher_z_program"] = r.Z.Launcher.PID, r.Z.Program.PID
+	}
 	p4Fact(t, "launcher admin", "admin_wait", r.Admin, "enable_debug", adminDebug, "targets", fmt.Sprint(r.AdminTargets))
-	for _, k := range []string{"prober_launcher", "prober_program", "launcher_p", "launcher_t", "launcher_s", "launcher_x", "launcher_x_program"} {
+	for _, k := range []string{"prober_launcher", "prober_program", "launcher_p", "launcher_t", "launcher_s", "launcher_x", "launcher_x_program", "launcher_z", "launcher_z_program"} {
 		a, ok := admin[k]
 		if !ok {
 			p4Fact(t, "launcher admin_read", "target", k, "read", "none")

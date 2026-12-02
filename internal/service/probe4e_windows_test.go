@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -56,10 +57,15 @@ type p4LzZ struct {
 	Privileges    []string          `json:"privileges"` // the service token's, "+" enabled, before enabling
 	EnableAssign  string            `json:"enable_assign_primary"`
 	EnableQuota   string            `json:"enable_increase_quota"`
-	Logons        map[string]string `json:"logons"` // type: "ok" with the logon SID, or the error
+	Logons        map[string]string `json:"logons"`     // type: "ok" with the logon SID, or the error
+	LogonType     string            `json:"logon_type"` // the type used: the narrowest that worked
 	LogonSID      string            `json:"logon_sid"`
 	LogonSID2     string            `json:"logon_sid_second"`
 	DefaultDACL   string            `json:"default_dacl_set"`
+	DefaultRead   string            `json:"default_dacl_read"`          // the token's, read back before the create
+	LauncherDef   string            `json:"launcher_default_dacl_read"` // the suspended launcher's token's, read by the service
+	RunDir        string            `json:"run_dir"`
+	RunDirMake    string            `json:"run_dir_make"`
 	ProcSDDL      string            `json:"process_sddl_requested"`
 	ThreadSDDL    string            `json:"thread_sddl_requested"`
 	Env           string            `json:"environment_block"`
@@ -111,6 +117,61 @@ func p4LzSetDefault(tok windows.Token, sddl string) string {
 	return errString(windows.SetTokenInformation(tok, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&dd)), uint32(unsafe.Sizeof(dd))))
 }
 
+// p4LzDefaultOf reads tok's default list as SDDL.
+func p4LzDefaultOf(tok windows.Token) string {
+	var n uint32
+	_ = windows.GetTokenInformation(tok, windows.TokenDefaultDacl, nil, 0, &n)
+	if n == 0 {
+		return "GetTokenInformation: no size"
+	}
+	buf := make([]byte, n)
+	if err := windows.GetTokenInformation(tok, windows.TokenDefaultDacl, &buf[0], n, &n); err != nil {
+		return "GetTokenInformation: " + err.Error()
+	}
+	acl := *(**windows.ACL)(unsafe.Pointer(&buf[0]))
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return err.Error()
+	}
+	if err := sd.SetDACL(acl, true, false); err != nil {
+		return "SetDACL: " + err.Error()
+	}
+	return sd.String()
+}
+
+// p4LzLogonGroups names the logon-type groups a token holds.
+func p4LzLogonGroups(tok windows.Token) string {
+	g, err := tok.GetTokenGroups()
+	if err != nil {
+		return "GetTokenGroups: " + err.Error()
+	}
+	names := map[string]string{"S-1-5-4": "INTERACTIVE", "S-1-5-3": "BATCH", "S-1-5-6": "SERVICE", "S-1-2-1": "CONSOLE LOGON", "S-1-2-0": "LOCAL"}
+	var out []string
+	for _, a := range g.AllGroups() {
+		if n, ok := names[a.Sid.String()]; ok {
+			out = append(out, n)
+		}
+	}
+	return strings.Join(out, "+")
+}
+
+// p4LzEnvBlock is the launcher's environment: the system's folders and
+// path, and every profile and temporary folder in dir.
+func p4LzEnvBlock(dir string) []uint16 {
+	sys := os.Getenv("SystemRoot")
+	pd := os.Getenv("ProgramData")
+	vars := []string{"SystemRoot=" + sys, "windir=" + sys, "SystemDrive=" + filepath.VolumeName(sys),
+		"PATH=" + filepath.Join(sys, "System32") + ";" + sys, "ProgramData=" + pd,
+		"USERPROFILE=" + dir, "HOME=" + dir, "TEMP=" + dir, "TMP=" + dir, "APPDATA=" + dir, "LOCALAPPDATA=" + dir}
+	sort.Slice(vars, func(i, j int) bool { return strings.ToUpper(vars[i]) < strings.ToUpper(vars[j]) })
+	var b []uint16
+	for _, v := range vars {
+		u, _ := windows.UTF16FromString(v)
+		b = append(b, u...)
+	}
+	return append(b, 0)
+}
+
 // p4LzSA is a SECURITY_ATTRIBUTES with the SDDL's descriptor.
 func p4LzSA(sddl string) (*windows.SecurityAttributes, error) {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
@@ -148,29 +209,36 @@ func runP4LzVariantZ(e p4LxSvcEnv) *p4LzZ {
 		z.EnableQuota = errString(setPrivilege(own, "SeIncreaseQuotaPrivilege", true))
 		own.Close()
 	}
-	// The logon types: interactive is the one used; batch and service only
-	// say whether a narrower type would be granted to the runner.
+	// Every type is tried; the narrowest that works is used: batch (the
+	// runner is granted SeBatchLogonRight for this), else interactive.
+	// Service is reported only.
 	var tok windows.Token
+	var typ uint32
 	for _, lt := range p4LzLogonTypes {
 		t, err := p4LzLogon(e.ua, lt.typ)
 		if err != nil {
 			z.Logons[lt.name] = err.Error()
 			continue
 		}
-		z.Logons[lt.name] = "ok, logon SID " + logonSIDOf(t)
-		if lt.name == "interactive" {
-			tok = t
-		} else {
-			t.Close()
+		z.Logons[lt.name] = "ok, logon SID " + logonSIDOf(t) + ", groups " + p4LzLogonGroups(t)
+		t.Close()
+	}
+	for _, lt := range []struct {
+		name string
+		typ  uint32
+	}{{"batch", p4LzBatch}, {"interactive", p4LzInteractive}} {
+		if t, err := p4LzLogon(e.ua, lt.typ); err == nil {
+			tok, typ, z.LogonType = t, lt.typ, lt.name
+			break
 		}
 	}
 	if tok == 0 {
-		z.Create = "no interactive logon"
+		z.Create = "no batch or interactive logon"
 		return z
 	}
 	defer tok.Close()
 	z.LogonSID = logonSIDOf(tok)
-	if t2, err := p4LzLogon(e.ua, p4LzInteractive); err != nil {
+	if t2, err := p4LzLogon(e.ua, typ); err != nil {
 		z.LogonSID2 = "second logon: " + err.Error()
 	} else {
 		z.LogonSID2 = logonSIDOf(t2)
@@ -181,6 +249,7 @@ func runP4LzVariantZ(e p4LxSvcEnv) *p4LzZ {
 		return z
 	}
 	z.DefaultDACL = p4LzSetDefault(tok, p4LzDefaultDACL(z.LogonSID, e.svcSID))
+	z.DefaultRead = p4LzDefaultOf(tok)
 	z.ProcSDDL, z.ThreadSDDL = p4LzProcSDDL(z.LogonSID, e.svcSID), p4LzThreadSDDL(z.LogonSID, e.svcSID)
 	psa, err := p4LzSA(z.ProcSDDL)
 	if err != nil {
@@ -192,16 +261,18 @@ func runP4LzVariantZ(e p4LxSvcEnv) *p4LzZ {
 		z.Create = "thread list: " + err.Error()
 		return z
 	}
-	var env *uint16
-	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW)
-	if err := windows.CreateEnvironmentBlock(&env, tok, false); err != nil {
-		z.Env = err.Error()
-		env = nil
-	} else {
-		z.Env = "ok"
-		flags |= windows.CREATE_UNICODE_ENVIRONMENT
-		defer windows.DestroyEnvironmentBlock(env)
+	// No profile is loaded under LogonUser: the environment is built here,
+	// its profile and temporary folders the run's own folder (the final
+	// folder list).
+	z.RunDir = filepath.Join(e.cmdDir, p4LxFolder("zrun", e.c.Tag))
+	z.RunDirMake = p4LxMakeDir(z.RunDir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+e.svcSID+")(A;OICI;0x1301bf;;;"+z.LogonSID+")(A;OICIIO;0x120000;;;OW)")
+	if z.RunDirMake == "ok" {
+		e.folder(z.RunDir)
 	}
+	envBlock := p4LzEnvBlock(z.RunDir)
+	env := &envBlock[0]
+	z.Env = "built: profile and temporary folders in the run folder"
+	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT)
 	cl, _ := windows.UTF16PtrFromString(`"` + e.c.Exe + `" ` + e.args("z", "z"))
 	dir, _ := windows.UTF16PtrFromString(filepath.Dir(e.c.Exe))
 	dsk, _ := windows.UTF16PtrFromString(e.desk)
@@ -235,6 +306,13 @@ func runP4LzVariantZ(e p4LxSvcEnv) *p4LzZ {
 	}
 	e.keep(pi, job)
 	z.ProcSDRead, z.ThreadSDRead = sdOf(pi.Process), sdOf(pi.Thread)
+	var lt windows.Token
+	if err := windows.OpenProcessToken(pi.Process, windows.TOKEN_QUERY, &lt); err != nil {
+		z.LauncherDef = "OpenProcessToken: " + err.Error()
+	} else {
+		z.LauncherDef = p4LzDefaultOf(lt)
+		lt.Close()
+	}
 	if prev, _, _ := procSuspendThread.Call(uintptr(pi.Thread)); uint32(prev) != 0xffffffff {
 		_, _ = windows.ResumeThread(pi.Thread)
 		z.SuspendCount = int(uint32(prev))
@@ -299,11 +377,13 @@ func p4LzFacts(t *testing.T, z *p4LzZ, pr p4LxProber, xLogon string) {
 	}
 	p4Fact(t, "launcher z service", "service_user", z.ServiceUser, "privileges", strings.Join(held, ","),
 		"enable_assign_primary", z.EnableAssign, "enable_increase_quota", z.EnableQuota)
-	p4Fact(t, "launcher z logon", append(logons, "logon_sid", z.LogonSID, "logon_sid_second", z.LogonSID2,
+	p4Fact(t, "launcher z logon", append(logons, "used", z.LogonType, "logon_sid", z.LogonSID, "logon_sid_second", z.LogonSID2,
 		"distinct_per_logon", p4LxCmp(z.LogonSID, "first", z.LogonSID2, "second", true),
 		"distinct_from_x_launcher", p4LxCmp(z.LogonSID, "z", xLogon, "x", true),
-		"runner_rights", "SeInteractiveLogonRight only (newShapedUser's grants)")...)
-	p4Fact(t, "launcher z create", "default_dacl_set", z.DefaultDACL, "environment_block", z.Env, "create", z.Create,
+		"runner_rights", "SeInteractiveLogonRight and SeBatchLogonRight (the launcher subtest's grants)")...)
+	p4Fact(t, "launcher z create", "default_dacl_set", z.DefaultDACL, "default_dacl_read_before_create", z.DefaultRead,
+		"launcher_token_default_dacl_read_suspended", z.LauncherDef, "run_dir", z.RunDir, "run_dir_make", z.RunDirMake,
+		"environment_block", z.Env, "create", z.Create,
 		"create_errno", strconv.Itoa(int(z.CreateErrno)), "process_sddl_requested", z.ProcSDDL, "process_sd_read", z.ProcSDRead,
 		"thread_sddl_requested", z.ThreadSDDL, "thread_sd_read", z.ThreadSDRead, "job", z.Job,
 		"job_ms_after_create", strconv.FormatFloat(z.JobMS, 'f', 2, 64), "suspend_count_at_create", strconv.Itoa(z.SuspendCount),
@@ -317,6 +397,13 @@ func p4LzFacts(t *testing.T, z *p4LzZ, pr p4LxProber, xLogon string) {
 		"at_main_with_ow", strconv.Itoa(p4LxCountSDs(l.AtMain, ";;;OW)")), "locked_threads", strconv.Itoa(l.LockedThreads),
 		"lock_errors", strings.Join(l.LockErrors, "; "), "self_default_dacl", l.SelfDefaultDACL, "stage_acks", fmt.Sprint(z.StageAck),
 		"self_reported", "at_main,locked_threads (the launcher's own reads)")
+	var envs []string
+	for k, v := range l.Env {
+		envs = append(envs, k+"="+v)
+	}
+	sort.Strings(envs)
+	p4Fact(t, "launcher z profile", "env", strings.Join(envs, "; "), "temp_file", l.TempFile, "hkcu", l.HKCU,
+		"self_reported", "env,temp_file,hkcu (the launcher's own reads)")
 	for k, v := range l.AtMain {
 		p4Fact(t, "launcher z thread", "when", "at_main", "tid", k, "sd", v)
 	}
@@ -356,6 +443,53 @@ func p4LzFacts(t *testing.T, z *p4LzZ, pr p4LxProber, xLogon string) {
 				"threads_set_context_ok", strconv.Itoa(pb.ThreadsOK), "threads_write_dac_ok", strconv.Itoa(ex.ThreadsWriteDAC),
 				"query_limited", ex.QueryLimited, "open_process_token_dup_imp", ex.TokenDupImp,
 				"thread_resume_open_only", ex.ResumeOpen, "thread_resume", ex.ThreadResume)
+		}
+	}
+	p4LzAsserts(t, z, pr)
+}
+
+// p4LzAsserts checks that variant z measured what it reports: each step
+// done, the lists as set, and the race covering the window with threads
+// seen. The deciding result, no thread opened, is asserted too.
+func p4LzAsserts(t *testing.T, z *p4LzZ, pr p4LxProber) {
+	if z.Create != "ok" {
+		t.Errorf("variant z: create %q (errno %d)", z.Create, z.CreateErrno)
+		return
+	}
+	l := z.Launcher
+	for name, got := range map[string]string{"default_dacl_set": z.DefaultDACL, "job": z.Job, "run_dir": z.RunDirMake} {
+		if got != "ok" {
+			t.Errorf("variant z: %s %q", name, got)
+		}
+	}
+	if !strings.Contains(z.DefaultRead, "(A;;0x100000;;;OW)") || (l.User != "" && strings.Contains(z.DefaultRead, l.User)) {
+		t.Errorf("variant z: the default list read back %q (user %s)", z.DefaultRead, l.User)
+	}
+	if !strings.Contains(z.ProcSDRead, "D:P") || !strings.Contains(z.ProcSDRead, "(A;;0x100000;;;OW)") {
+		t.Errorf("variant z: the process list read back %q", z.ProcSDRead)
+	}
+	if !strings.Contains(z.ThreadSDRead, "D:P") || !strings.Contains(z.ThreadSDRead, "(A;;0x100800;;;OW)") {
+		t.Errorf("variant z: the first thread's list read back %q", z.ThreadSDRead)
+	}
+	if z.SuspendCount != 1 {
+		t.Errorf("variant z: suspend count at create %d, want 1", z.SuspendCount)
+	}
+	if !p4IsLogonSID(z.LogonSID2) || z.LogonSID2 == z.LogonSID {
+		t.Errorf("variant z: the second logon's SID %q, the first's %q", z.LogonSID2, z.LogonSID)
+	}
+	rec, ok := pr.Race["z-race"]
+	switch {
+	case !ok || !strings.HasPrefix(z.RaceReady, "seen"):
+		t.Errorf("variant z: the race did not run across the resume (%q)", z.RaceReady)
+		return
+	case len(rec.Threads) == 0 || len(rec.Threads) < z.AtResumeCount:
+		t.Errorf("variant z: the race saw %d threads (%d at the resume)", len(rec.Threads), z.AtResumeCount)
+	case l.LockNS == 0 || rec.StartNS >= z.ResumeNS || rec.EndNS <= l.LockNS:
+		t.Errorf("variant z: the race did not cover the resume to the lock (start %d, resume %d, lock %d, end %d)", rec.StartNS, z.ResumeNS, l.LockNS, rec.EndNS)
+	}
+	for tid, th := range rec.Threads {
+		if th.SetContextNS != 0 || th.WriteDACNS != 0 {
+			t.Errorf("variant z: logon #1 opened thread %s (set_context %d, write_dac %d)", tid, th.SetContextNS, th.WriteDACNS)
 		}
 	}
 }

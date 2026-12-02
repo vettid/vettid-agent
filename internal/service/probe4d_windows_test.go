@@ -484,8 +484,13 @@ type p4LxLauncherX struct {
 	ProgThreadSDL   string            `json:"program_first_thread_sd_locked,omitempty"`
 	ProgResume      string            `json:"program_resume,omitempty"`
 	MainNS          int64             `json:"main_ns"` // precise clock, Unix ns
-	LockNS          int64             `json:"lock_ns"`
-	Done            bool              `json:"done"`
+	// Variant z: the environment it was given (no profile is loaded),
+	// a temporary file made through it, and the user's registry hive.
+	Env      map[string]string `json:"env,omitempty"`
+	TempFile string            `json:"temp_file,omitempty"`
+	HKCU     string            `json:"hkcu,omitempty"`
+	LockNS   int64             `json:"lock_ns"`
+	Done     bool              `json:"done"`
 }
 
 // runP4LxLauncherX is variant x's launcher: its first act is the default
@@ -530,6 +535,36 @@ func runP4LxLauncherX() int {
 		rec.MainMS, rec.LockMS = -1, -1
 	}
 	rec.User = readTokenFacts(self).User
+	if *p4Phase == "z" {
+		rec.Env = map[string]string{}
+		for _, n := range []string{"USERPROFILE", "HOME", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "PATH", "SystemRoot"} {
+			v := os.Getenv(n)
+			st := "unset"
+			if v != "" {
+				if fi, err := os.Stat(v); err == nil && fi.IsDir() {
+					st = "folder exists"
+				} else if n != "PATH" {
+					st = "no such folder"
+				} else {
+					st = "set"
+				}
+			}
+			rec.Env[n] = v + " (" + st + ")"
+		}
+		if f, err := os.CreateTemp("", "p4z-*"); err != nil {
+			rec.TempFile = err.Error()
+		} else {
+			rec.TempFile = "ok in " + filepath.Dir(f.Name())
+			f.Close()
+			_ = os.Remove(f.Name())
+		}
+		if k, err := registry.OpenKey(registry.CURRENT_USER, "Software", registry.QUERY_VALUE); err != nil {
+			rec.HKCU = "HKCU\\Software: " + err.Error()
+		} else {
+			rec.HKCU = "HKCU\\Software opens"
+			k.Close()
+		}
+	}
 	rec.AfterLock = p4LxThreadSDs(pid)
 	for i := 0; i < 4; i++ {
 		ready := make(chan struct{})
