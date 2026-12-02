@@ -341,6 +341,16 @@ func runP4LzVariantZ(e p4LxSvcEnv) *p4LzZ {
 	z.Launcher, _ = p4LxWait(launcherOut, 45*time.Second, func(l p4LxLauncherX) bool { return l.Done })
 	z.Program, _ = p4LxWait(filepath.Join(e.ua.OutDir, "launcherx-prog-z.json"), 30*time.Second, func(p p4LxProg) bool { return p.LogonSID != "" })
 	z.StageAck["c"] = e.stage(p4LxCmd{Stage: "z-c", Targets: targets, Extra: true})
+	// Item 17 under today's lists: z's program impersonates z's launcher's
+	// threads (probe4f).
+	var tids []uint32
+	for k := range z.Launcher.AfterMore {
+		if n, err := strconv.ParseUint(k, 10, 32); err == nil {
+			tids = append(tids, uint32(n))
+		}
+	}
+	e.writeCmd("z", p4LxCmd{Seq: 1, Stage: "alive", Y: &p4LyProgCmd{When: "alive", LauncherPID: pi.ProcessId, TIDs: tids}})
+	z.Program, _ = p4LxWait(filepath.Join(e.ua.OutDir, "launcherx-prog-z.json"), 2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 })
 	return z
 }
 

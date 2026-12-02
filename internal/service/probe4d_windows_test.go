@@ -145,6 +145,7 @@ type p4LxExtra struct {
 	WriteDACProcess  string `json:"write_dac_read_control_process"`
 	ThreadsTotal     int    `json:"threads_total"`
 	ThreadsWriteDAC  int    `json:"threads_write_dac_read_control_ok"`
+	ThreadsResume    int    `json:"threads_resume_ok"`
 	QueryLimited     string `json:"query_limited"`
 	TokenDupImp      string `json:"open_process_token_dup_imp"`
 	Duplicate        string `json:"duplicate_token,omitempty"`
@@ -169,6 +170,9 @@ func p4LxExtraProbe(tg p4Target, resume bool) p4LxExtra {
 	for _, tid := range tids {
 		if p4OpenThreadAs(windows.WRITE_DAC|windows.READ_CONTROL, tid) == "ok" {
 			x.ThreadsWriteDAC++
+		}
+		if p4OpenThreadAs(p4ThreadResume, tid) == "ok" {
+			x.ThreadsResume++
 		}
 	}
 	x.QueryLimited = p4OpenAs(windows.PROCESS_QUERY_LIMITED_INFORMATION, tg.PID)
@@ -1612,7 +1616,7 @@ func p4LxXFacts4(t *testing.T, x *p4LxX, pr p4LxProber, control map[string]strin
 		if n == "python313" {
 			dirSDDL = x.Python313DirSDDL
 		}
-		p4Fact(t, "launcher x "+n, "start", x.Program.Tools[n+"_start"], "mkdtemp", x.Program.Tools[n],
+		p4Fact(t, "launcher x "+n, "start", x.Program.Tools[n+"_start"], "mkdtemp", x.Program.Tools[n], "diag_tail", x.Program.Tools[n+"_diag"],
 			"control_start", control[n+"_start"], "control_mkdtemp", control[n], "dir_sddl", dirSDDL,
 			"service_remove", x.Remove[n+"_dir"])
 	}

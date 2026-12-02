@@ -94,6 +94,10 @@ type p4LxCmd struct {
 	// The fourth round: the prober tries the threads of Race.PID in a
 	// tight loop (p4LxRaceLoop).
 	Race *p4LxRace `json:"race,omitempty"`
+	// The fifth round (probe4f): the program tries its launcher (Y); the
+	// prober tries the anonymous pipes of the process PipeOf.
+	Y      *p4LyProgCmd `json:"y,omitempty"`
+	PipeOf uint32       `json:"pipe_of,omitempty"`
 }
 
 // p4LxHeld is what a handle the prober opened at stage (a) still does.
@@ -124,6 +128,7 @@ type p4LxProber struct {
 	Files    map[string]p4LxFile    `json:"files"`  // stage/folder
 	Extra    map[string]p4LxExtra   `json:"extra"`  // stage/label (variant x)
 	Race     map[string]p4LxRaceRec `json:"race"`   // stage
+	Pipes    map[string]string      `json:"pipes"`  // stage
 }
 
 // p4LxProg is a logon-#2 program's record.
@@ -141,6 +146,7 @@ type p4LxProg struct {
 	Own       map[string]string      `json:"own,omitempty"`    // file: reopen, write, delete
 	Mkdirs    map[string]string      `json:"mkdirs,omitempty"` // folder: create result
 	Tools     map[string]string      `json:"tools,omitempty"`  // tool: result
+	Y         map[string]p4LyProgRec `json:"y,omitempty"`      // when: the program's tries of its launcher
 }
 
 // p4LxLauncher is a launcher's record.
@@ -222,8 +228,10 @@ type p4LxResult struct {
 	Admin             string            `json:"admin_wait"`
 	// X is the third round's variant (probe4d); Z the fifth round's
 	// (probe4e).
-	X *p4LxX `json:"x,omitempty"`
-	Z *p4LzZ `json:"z,omitempty"`
+	X  *p4LxX `json:"x,omitempty"`
+	Z  *p4LzZ `json:"z,omitempty"`
+	Y  *p4LyY `json:"y,omitempty"`
+	YB *p4LyY `json:"yb,omitempty"`
 }
 
 // p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
@@ -467,6 +475,9 @@ func p4LxWait[T any](path string, d time.Duration, ok func(T) bool) (T, bool) {
 // start the program 2c-style and wait; s first sets its own token's
 // default DACL.
 func runP4LxLauncher() int {
+	if *p4Phase == "y" || *p4Phase == "yb" {
+		return runP4LyLauncher()
+	}
 	if *p4Phase == "x" || *p4Phase == "xm" || *p4Phase == "z" {
 		return runP4LxLauncherX()
 	}
@@ -539,7 +550,7 @@ func runP4LxProber() int {
 	tok := windows.GetCurrentProcessToken()
 	r := p4LxProber{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok),
 		Probes: map[string]p4OpenProbe{}, Held: map[string]p4LxHeld{}, Files: map[string]p4LxFile{}, Extra: map[string]p4LxExtra{},
-		Race: map[string]p4LxRaceRec{}}
+		Race: map[string]p4LxRaceRec{}, Pipes: map[string]string{}}
 	_ = writeJSON(*p4Out, r)
 	type held struct{ p, t windows.Handle }
 	hs := map[string]held{}
@@ -561,6 +572,9 @@ func runP4LxProber() int {
 		}
 		if c.Race != nil {
 			r.Race[c.Stage] = p4LxRaceLoop(*c.Race)
+		}
+		if c.PipeOf != 0 {
+			r.Pipes[c.Stage] = p4LyPipeTry(c.PipeOf)
 		}
 		for _, tg := range c.Targets {
 			key := c.Stage + "/" + tg.Label
@@ -650,6 +664,12 @@ func runP4LxProg() int {
 		}
 		if c.Tools != nil {
 			r.Tools = p4LxRunTools(*c.Tools)
+		}
+		if c.Y != nil {
+			if r.Y == nil {
+				r.Y = map[string]p4LyProgRec{}
+			}
+			r.Y[c.Y.When] = p4LyProgTry(*c.Y)
 		}
 		if c.CLSID != "" {
 			r.COM = p4Run(90*time.Second, *p4Exe, "-test.run=^TestProbe4ChildHelper$", "-p4-mode=com-create", "-p4-clsid="+c.CLSID)
@@ -925,6 +945,10 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	// The fifth round's variant z (probe4e): LogonUser and
 	// CreateProcessAsUser.
 	r.Z = runP4LzVariantZ(lxEnv)
+	// The fifth round's second part (probe4f): the design's lists on z's
+	// path, without and with the administrators' entry.
+	r.Y = runP4LyVariantY(lxEnv, "y", false)
+	r.YB = runP4LyVariantY(lxEnv, "yb", true)
 	// The administrator (the test) reads the tokens of logon #1's launcher
 	// and program and of each variant's launcher while they are alive:
 	// after every stage (c), before the prober ends and the jobs are ended.
@@ -941,6 +965,14 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		r.AdminTargets["launcher_z"] = r.Z.LauncherPID
 		if r.Z.Launcher.ProgPID != 0 {
 			r.AdminTargets["launcher_z_program"] = r.Z.Launcher.ProgPID
+		}
+	}
+	for _, y := range []*p4LyY{r.Y, r.YB} {
+		if y != nil && y.LauncherPID != 0 {
+			r.AdminTargets["launcher_"+y.Label] = y.LauncherPID
+			if y.Launcher.ProgPID != 0 {
+				r.AdminTargets["launcher_"+y.Label+"_program"] = y.Launcher.ProgPID
+			}
 		}
 	}
 	if r.X != nil && r.X.ProgramPID != 0 {
@@ -1436,5 +1468,8 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		xLogon = r.X.Launcher.LogonSID
 	}
 	p4LzFacts(t, r.Z, pr, xLogon)
+	p4LyZImpFacts(t, r.Z)
+	p4LyFacts(t, r.Y, pr, admin)
+	p4LyFacts(t, r.YB, pr, admin)
 	p4Sweep(t, "launcher", ua.SID)
 }
