@@ -150,6 +150,8 @@ func TestProbe4ChildHelper(t *testing.T) {
 		os.Exit(runP4LxProg())
 	case "launcherx-clean":
 		os.Exit(runP4LxClean())
+	case "launcherx-hkcu":
+		os.Exit(runP4LxHKCU())
 	default:
 		os.Exit(2)
 	}

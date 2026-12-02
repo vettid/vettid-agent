@@ -82,6 +82,10 @@ type p4LzZ struct {
 	AtResume      map[string]string `json:"threads_after_resume"`
 	RaceReady     string            `json:"race_ready"`
 	ResumeNS      int64             `json:"resume_ns"`
+	TokenSD       string            `json:"token_object_sd"`         // item 26: the LogonUser token as the service holds it
+	ProcTokenSD   string            `json:"process_token_object_sd"` // the launcher's own token, through its process
+	SuspendedPID  uint32            `json:"suspended_pid,omitempty"` // item 27: a second launcher never resumed
+	Suspended     string            `json:"suspended"`
 	Launcher      p4LxLauncherX     `json:"launcher"`
 	Program       p4LxProg          `json:"program"`
 	StageAck      map[string]string `json:"stage_ack"`
@@ -307,6 +311,34 @@ func runP4LzVariantZ(e p4LxSvcEnv) *p4LzZ {
 	}
 	e.keep(pi, job)
 	z.ProcSDRead, z.ThreadSDRead = sdOf(pi.Process), sdOf(pi.Thread)
+	z.TokenSD = sdOf(windows.Handle(tok))
+	var ptok windows.Token
+	if err := windows.OpenProcessToken(pi.Process, windows.READ_CONTROL, &ptok); err != nil {
+		z.ProcTokenSD = "OpenProcessToken(READ_CONTROL): " + err.Error()
+	} else {
+		z.ProcTokenSD = sdOf(windows.Handle(ptok))
+		ptok.Close()
+	}
+	// Item 27: a second launcher, the same, never resumed, for the
+	// administrator's read.
+	var pi2 windows.ProcessInformation
+	if err := windows.CreateProcessAsUser(tok, nil, cl, psa, tsa, false, flags, env, dir, si, &pi2); err != nil {
+		z.Suspended = "CreateProcessAsUser: " + err.Error()
+	} else if job2, err := killOnCloseJob(); err != nil {
+		_ = windows.TerminateProcess(pi2.Process, 1)
+		windows.CloseHandle(pi2.Process)
+		windows.CloseHandle(pi2.Thread)
+		z.Suspended = "job: " + err.Error()
+	} else if err := windows.AssignProcessToJobObject(job2, pi2.Process); err != nil {
+		_ = windows.TerminateProcess(pi2.Process, 1)
+		windows.CloseHandle(pi2.Process)
+		windows.CloseHandle(pi2.Thread)
+		windows.CloseHandle(job2)
+		z.Suspended = "job: " + err.Error()
+	} else {
+		e.keep(pi2, job2)
+		z.Suspended, z.SuspendedPID = "ok, held suspended", pi2.ProcessId
+	}
 	var lt windows.Token
 	if err := windows.OpenProcessToken(pi.Process, windows.TOKEN_QUERY, &lt); err != nil {
 		z.LauncherDef = "OpenProcessToken: " + err.Error()
@@ -403,6 +435,9 @@ func p4LzFacts(t *testing.T, z *p4LzZ, pr p4LxProber, xLogon string) {
 		return
 	}
 	l := z.Launcher
+	p4Fact(t, "launcher z owners", "process_sd", z.ProcSDRead, "first_thread_sd", z.ThreadSDRead,
+		"token_object_sd_as_the_service_holds_it", z.TokenSD, "launcher_token_object_sd_through_its_process", z.ProcTokenSD,
+		"suspended_second", z.Suspended, "suspended_pid", strconv.Itoa(int(z.SuspendedPID)))
 	p4Fact(t, "launcher z threads", "at_resume", strconv.Itoa(z.AtResumeCount), "after_resume", strconv.Itoa(len(z.AtResume)),
 		"at_main", strconv.Itoa(len(l.AtMain)), "at_main_with_user_sid", strconv.Itoa(p4LxCountSDs(l.AtMain, ";;;"+l.User+")")),
 		"at_main_with_ow", strconv.Itoa(p4LxCountSDs(l.AtMain, ";;;OW)")), "locked_threads", strconv.Itoa(l.LockedThreads),

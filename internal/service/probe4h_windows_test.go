@@ -33,6 +33,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 // p4AttrJobList is PROC_THREAD_ATTRIBUTE_JOB_LIST (x/sys/windows lacks
@@ -235,6 +236,8 @@ func runP4LhVariantJ(e p4LxSvcEnv) *p4LhJ {
 	}
 	// Logon #1 after the move.
 	j.StageAck["after"] = e.stage(p4LxCmd{Stage: "j-after", Desk: &p4LhDeskTry{Station: station, Desktop: deskName}})
+	// The runner's station entry back, for item 28's run after j.
+	j.StationMove += "; user entry back " + errString(setWindowStationEntry(ws, e.ua.SID, stationEntry, windows.GRANT_ACCESS))
 	return j
 }
 
@@ -365,4 +368,150 @@ func p4LhFacts(t *testing.T, j *p4LhJ, pr p4LxProber) {
 	if pr.Desks["j-control"] != "station opened; desktop opened" {
 		t.Errorf("variant j: logon #1's control could not open the station and the harness desktop: %q", pr.Desks["j-control"])
 	}
+}
+
+// Items 26–28 (the lead's three, added to round 5b).
+
+var (
+	procLoadUserProfileW  = windows.NewLazySystemDLL("userenv.dll").NewProc("LoadUserProfileW")
+	procUnloadUserProfile = windows.NewLazySystemDLL("userenv.dll").NewProc("UnloadUserProfile")
+)
+
+// p4ProfileInfo is PROFILEINFOW.
+type p4ProfileInfo struct {
+	Size        uint32
+	Flags       uint32
+	UserName    *uint16
+	ProfilePath *uint16
+	DefaultPath *uint16
+	ServerName  *uint16
+	PolicyPath  *uint16
+	Profile     windows.Handle
+}
+
+// p4LhLoadHive logs u on (interactive) and loads its profile, as a second
+// logon of the runner would (item 28); the returned function unloads it.
+// It needs the administrator's privileges (the test, not the service).
+func p4LhLoadHive(u probeUser) (string, func() string) {
+	n, _ := windows.UTF16PtrFromString(u.Name)
+	dot, _ := windows.UTF16PtrFromString(".")
+	pw, _ := windows.UTF16PtrFromString(u.Password)
+	var tok windows.Token
+	if r, _, e := procLogonUserW.Call(uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(dot)), uintptr(unsafe.Pointer(pw)),
+		uintptr(p4LzInteractive), 0, uintptr(unsafe.Pointer(&tok))); r == 0 {
+		return "LogonUser: " + e.Error(), func() string { return "not loaded" }
+	}
+	pi := p4ProfileInfo{Flags: 1 /* PI_NOUI */, UserName: n}
+	pi.Size = uint32(unsafe.Sizeof(pi))
+	if r, _, e := procLoadUserProfileW.Call(uintptr(tok), uintptr(unsafe.Pointer(&pi))); r == 0 {
+		tok.Close()
+		return "LoadUserProfile: " + e.Error(), func() string { return "not loaded" }
+	}
+	return "ok", func() string {
+		r, _, e := procUnloadUserProfile.Call(uintptr(tok), uintptr(pi.Profile))
+		tok.Close()
+		if r == 0 {
+			return e.Error()
+		}
+		return "ok"
+	}
+}
+
+// p4LhHiveState is how the service sees HKU\<sid>: present (whether or
+// not it may open it) or absent.
+func p4LhHiveState(sid string) string {
+	k, err := registry.OpenKey(registry.USERS, sid, registry.QUERY_VALUE)
+	switch {
+	case err == nil:
+		k.Close()
+		return "present (opened)"
+	case errors.Is(err, windows.ERROR_FILE_NOT_FOUND):
+		return "absent"
+	default:
+		return "present (not opened: " + err.Error() + ")"
+	}
+}
+
+// runP4LxHKCU writes a value under HKCU and looks for it under
+// HKU\<own SID>, then removes it (item 28's run).
+func runP4LxHKCU() int {
+	sid := readTokenFacts(windows.GetCurrentProcessToken()).User
+	res := map[string]string{"user": sid, "own_hive": p4LhHiveState(sid)}
+	const key = `Software\VettidProbe-hive`
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, key, registry.SET_VALUE)
+	if err != nil {
+		res["hkcu_write"] = err.Error()
+	} else {
+		res["hkcu_write"] = errString(k.SetStringValue("probe", "1"))
+		k.Close()
+		if k2, err := registry.OpenKey(registry.USERS, sid+`\`+key, registry.QUERY_VALUE); err != nil {
+			res["seen_in_own_hive"] = err.Error()
+		} else {
+			res["seen_in_own_hive"] = "yes"
+			k2.Close()
+		}
+		if k3, err := registry.OpenKey(registry.USERS, `.DEFAULT\`+key, registry.QUERY_VALUE); err != nil {
+			res["seen_in_default"] = err.Error()
+		} else {
+			res["seen_in_default"] = "yes"
+			k3.Close()
+		}
+		res["hkcu_remove"] = errString(registry.DeleteKey(registry.CURRENT_USER, key))
+	}
+	_ = writeJSON(*p4Out, res)
+	return 0
+}
+
+// p4LhHive is the service's part of item 28, after the administrator
+// loaded the runner's hive: it looks for HKU\<runner SID>, then runs
+// runP4LxHKCU as the runner on z's path in a job of its own.
+func p4LhHive(e p4LxSvcEnv) map[string]string {
+	res := map[string]string{"service_sees_hive": p4LhHiveState(e.ua.SID)}
+	tok, err := p4LzLogon(e.ua, p4LzBatch)
+	if err != nil {
+		res["logon"] = err.Error()
+		return res
+	}
+	defer tok.Close()
+	logon := logonSIDOf(tok)
+	res["default_dacl"] = p4LzSetDefault(tok, p4LzDefaultDACL(logon, e.svcSID))
+	runDir := filepath.Join(e.cmdDir, p4LxFolder("hrun", e.c.Tag))
+	if p4LxMakeDir(runDir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+e.svcSID+")(A;OICI;0x1301bf;;;"+logon+")(A;OICIIO;0x120000;;;OW)") == "ok" {
+		e.folder(runDir)
+	}
+	out := filepath.Join(runDir, "hkcu.json")
+	cl, _ := windows.UTF16PtrFromString(fmt.Sprintf(`"%s" -test.run=^TestProbe4ChildHelper$ -p4-mode=launcherx-hkcu -p4-out="%s"`, e.c.Exe, out))
+	dir, _ := windows.UTF16PtrFromString(filepath.Dir(e.c.Exe))
+	dsk, _ := windows.UTF16PtrFromString(e.desk)
+	si := &windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{})), Desktop: dsk}
+	envBlock := p4LzEnvBlock(runDir)
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcessAsUser(tok, nil, cl, nil, nil, false,
+		windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT, &envBlock[0], dir, si, &pi); err != nil {
+		res["create"] = err.Error()
+		return res
+	}
+	job, err := killOnCloseJob()
+	if err == nil {
+		err = windows.AssignProcessToJobObject(job, pi.Process)
+	}
+	if err != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		windows.CloseHandle(pi.Process)
+		windows.CloseHandle(pi.Thread)
+		res["create"] = "job: " + err.Error()
+		return res
+	}
+	res["create"] = "ok"
+	_, _ = windows.ResumeThread(pi.Thread)
+	_, _ = windows.WaitForSingleObject(pi.Process, 60000)
+	windows.CloseHandle(job)
+	windows.CloseHandle(pi.Thread)
+	windows.CloseHandle(pi.Process)
+	if bb, err := os.ReadFile(out); err != nil {
+		res["run"] = "no record: " + err.Error()
+	} else {
+		res["run"] = strings.TrimSpace(string(bb))
+	}
+	return res
 }

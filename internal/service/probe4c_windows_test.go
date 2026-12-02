@@ -242,6 +242,10 @@ type p4LxResult struct {
 	WAP *p4LyY `json:"wap,omitempty"`
 	WB  *p4LyY `json:"wb,omitempty"`
 	J   *p4LhJ `json:"j,omitempty"` // probe4h
+	// Item 28: HKU\<runner SID> as the service sees it at its start, and
+	// the run after the administrator loaded the runner's hive.
+	HiveAtStart string            `json:"hive_at_start"`
+	Hive        map[string]string `json:"hive,omitempty"`
 }
 
 // p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
@@ -720,6 +724,7 @@ func runP4LxProg() int {
 func runP4LxSvc(c probe4Config) *p4LxResult {
 	r := &p4LxResult{Variants: map[string]*p4LxVariant{}, Folders: map[string]string{}, FolderSDDL: map[string]string{}}
 	ua := c.Users["a"]
+	r.HiveAtStart = p4LhHiveState(ua.SID)
 	desk, done, setup := p4Desktop([]string{ua.SID})
 	r.Setup = setup
 	if setup != "ok" {
@@ -993,6 +998,9 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	if r.X != nil && r.X.LauncherPID != 0 {
 		r.AdminTargets["launcher_x"] = r.X.LauncherPID
 	}
+	if r.Z != nil && r.Z.SuspendedPID != 0 {
+		r.AdminTargets["launcher_z_suspended"] = r.Z.SuspendedPID
+	}
 	if r.Z != nil && r.Z.LauncherPID != 0 {
 		r.AdminTargets["launcher_z"] = r.Z.LauncherPID
 		if r.Z.Launcher.ProgPID != 0 {
@@ -1023,6 +1031,10 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 				}
 			}
 		}
+	}
+	// Item 28: the administrator has loaded the runner's hive by now.
+	if r.Admin == "ok" {
+		r.Hive = p4LhHive(lxEnv)
 	}
 	if r.X != nil {
 		// After the administrator's read of the program's token.
@@ -1202,6 +1214,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		_ = os.Remove(adminDone)
 	})
 	admin := map[string]p4LxAdminRead{}
+	hiveLoad := "not run"
 	adminDebug := "not run"
 	during := func() bool {
 		bb, err := os.ReadFile(ready)
@@ -1229,6 +1242,11 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 			}
 			tok.Close()
 		}
+		// Item 28: a second logon of the runner loads its hive, as a
+		// runas /profile would; unloaded when the test ends.
+		var unload func() string
+		hiveLoad, unload = p4LhLoadHive(ua)
+		t.Cleanup(func() { p4Fact(t, "launcher hive", "unload", unload()) })
 		if err := os.WriteFile(adminDone, []byte("{}"), 0o600); err != nil {
 			t.Errorf("the administrator's answer: %v", err)
 		}
@@ -1272,7 +1290,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		recPID["launcher_z"], recPID["launcher_z_program"] = r.Z.Launcher.PID, r.Z.Program.PID
 	}
 	p4Fact(t, "launcher admin", "admin_wait", r.Admin, "enable_debug", adminDebug, "targets", fmt.Sprint(r.AdminTargets))
-	for _, k := range []string{"prober_launcher", "prober_program", "launcher_p", "launcher_t", "launcher_s", "launcher_x", "launcher_x_program", "launcher_z", "launcher_z_program"} {
+	for _, k := range []string{"prober_launcher", "prober_program", "launcher_p", "launcher_t", "launcher_s", "launcher_x", "launcher_x_program", "launcher_z", "launcher_z_program", "launcher_z_suspended"} {
 		a, ok := admin[k]
 		if !ok {
 			p4Fact(t, "launcher admin_read", "target", k, "read", "none")
@@ -1511,5 +1529,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		r.J.ZProgUI = r.Z.Program.UI
 	}
 	p4LhFacts(t, r.J, pr)
+	p4Fact(t, "launcher hive", "service_sees_at_start", r.HiveAtStart, "admin_load", hiveLoad, "after_load", p4LyMap(r.Hive),
+		"how", "the administrator logs the runner on (interactive) and loads its profile; the service then looks for HKU\\<runner SID> and runs a process as the runner (batch, z's path) that writes HKCU")
 	p4Sweep(t, "launcher", ua.SID)
 }
