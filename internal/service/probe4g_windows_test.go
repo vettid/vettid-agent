@@ -69,7 +69,7 @@ func p4LwRestricted(own windows.Token, phase, logon string) (windows.Token, erro
 }
 
 // p4LwIsW reports whether label is one of this part's variants.
-func p4LwIsW(label string) bool { return strings.HasPrefix(label, "w") }
+func p4LwIsW(label string) bool { return label == "wa" || label == "wap" || label == "wb" }
 
 // p4LwCreates makes, in dir, a folder and a file each with an explicit
 // list, and the same by a plain create and a separate set, and reads each
@@ -126,6 +126,10 @@ type p4LwCmd struct {
 	Key   string            `json:"key,omitempty"` // a key file the program may read
 	Port  int               `json:"port,omitempty"`
 	Label string            `json:"label"`
+	// Ctl is a folder like work but without the OWNER RIGHTS entry: the
+	// owner's implicit WRITE_DAC stands there (the control of the
+	// plain-then-set creates).
+	Ctl string `json:"ctl,omitempty"`
 }
 
 // p4LwProgDo is the program's part of a p4LwCmd.
@@ -134,9 +138,17 @@ func p4LwProgDo(c p4LwCmd) map[string]string {
 	// Item 15: the run folders can't be moved or removed by the run.
 	for _, d := range []string{c.Work, c.Tmp} {
 		n := filepath.Base(d)
-		out["rename_"+n] = errString(os.Rename(d, d+"-moved"))
+		if err := os.Rename(d, d+"-moved"); err != nil {
+			out["rename_"+n] = err.Error()
+		} else {
+			out["rename_"+n] = "ok (moved back: " + errString(os.Rename(d+"-moved", d)) + ")"
+		}
 		p, _ := windows.UTF16PtrFromString(d)
-		out["remove_"+n] = errString(windows.RemoveDirectory(p))
+		if err := windows.RemoveDirectory(p); err != nil {
+			out["remove_"+n] = err.Error()
+		} else {
+			out["remove_"+n] = "ok (made again: " + errString(os.Mkdir(d, 0o700)) + ")"
+		}
 	}
 	// The tools, with TMP in tmp.
 	tl := p4LxTools{Dir: c.Work, Tmp: c.Tmp, Paths: c.Paths, Key: c.Key, Port: c.Port, Reg: "VettidProbe-" + c.Label}
@@ -158,6 +170,11 @@ func p4LwProgDo(c p4LwCmd) map[string]string {
 	for k, v := range p4LwCreates(c.Work, "run", key, "D:P(A;;FR;;;"+logon+")") {
 		out["create_"+k] = v
 	}
+	if c.Ctl != "" {
+		for k, v := range p4LwCreates(c.Ctl, "ctl", nil, "D:P(A;;FR;;;"+logon+")") {
+			out["control_no_ow_"+k] = v
+		}
+	}
 	if key != nil {
 		for _, kind := range []string{"sd", "plain"} {
 			f := filepath.Join(c.Work, "run-"+kind+"-file")
@@ -170,18 +187,38 @@ func p4LwProgDo(c p4LwCmd) map[string]string {
 	return out
 }
 
-// runP4LxClean is a short process as the runner: it removes the folder
-// named by -p4-files and records the result in -p4-out.
+// runP4LxClean is a short process as the runner: it empties each folder
+// in the folder named by -p4-files (the run root's work and tmp, which it
+// may not remove themselves) and records the result in -p4-out.
 func runP4LxClean() int {
-	err := os.RemoveAll(*p4Files)
-	_ = writeJSON(*p4Out, map[string]string{"remove": errString(err), "user": readTokenFacts(windows.GetCurrentProcessToken()).User})
+	res := map[string]string{"user": readTokenFacts(windows.GetCurrentProcessToken()).User, "logon_sid": logonSIDOf(windows.GetCurrentProcessToken())}
+	dirs, err := os.ReadDir(*p4Files)
+	if err != nil {
+		res["list"] = err.Error()
+	}
+	for _, d := range dirs {
+		sub := filepath.Join(*p4Files, d.Name())
+		entries, err := os.ReadDir(sub)
+		if err != nil {
+			res[d.Name()] = "list: " + err.Error()
+			continue
+		}
+		var errs []string
+		for _, en := range entries {
+			if err := os.RemoveAll(filepath.Join(sub, en.Name())); err != nil {
+				errs = append(errs, err.Error())
+			}
+		}
+		res[d.Name()] = fmt.Sprintf("%d entries, %d not removed %v", len(entries), len(errs), errs)
+	}
+	_ = writeJSON(*p4Out, res)
 	return 0
 }
 
 // p4LwWork is the service's part: it makes the run folders for the
 // program's logon SID, writes a key file the program may read, sends the
 // work, then removes the root (with the runner's own cleanup if needed).
-func p4LwWork(e p4LxSvcEnv, y *p4LyY, runDir, progOut string) map[string]string {
+func p4LwWork(e p4LxSvcEnv, y *p4LyY, runDir, progOut string, tok windows.Token) map[string]string {
 	res := map[string]string{}
 	logon := y.LogonSID
 	root := filepath.Join(e.cmdDir, p4LxFolder(y.Label+"root", e.c.Tag))
@@ -195,14 +232,16 @@ func p4LwWork(e p4LxSvcEnv, y *p4LyY, runDir, progOut string) map[string]string 
 	runList := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + e.svcSID + ")(A;;0x1200af;;;" + logon + ")(A;OICIIO;0x1301bf;;;" + logon + ")(A;OICIIO;0x120000;;;OW)"
 	work, tmp := filepath.Join(root, "work"), filepath.Join(root, "tmp")
 	res["work"], res["tmp"] = p4LxMakeDir(work, runList), p4LxMakeDir(tmp, runList)
-	res["work_sddl"] = p4SDDL(work)
+	res["work_sddl"], res["tmp_sddl"] = p4SDDL(work), p4SDDL(tmp)
+	ctl := filepath.Join(root, "ctl")
+	res["ctl"] = p4LxMakeDir(ctl, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+e.svcSID+")(A;;0x1200af;;;"+logon+")(A;OICIIO;0x1301bf;;;"+logon+")")
 	key := ""
 	if e.c.SSHKey != "" {
 		key = filepath.Join(runDir, "id_given")
 		res["key_given"] = p4LxWriteKey(e.c.SSHKey, key, "D:P(A;;FA;;;"+e.svcSID+")(A;;FA;;;SY)(A;;FR;;;"+logon+")")
 	}
-	p4LwWriteCmd(runDir, y.Label, p4LxCmd{Seq: 3, Stage: "work", W: &p4LwCmd{Root: root, Work: work, Tmp: tmp, Paths: e.c.Tools, Key: key, Port: e.c.SSHPort, Label: y.Label}})
-	if p, ok := p4LxWait(progOut, 6*time.Minute, func(p p4LxProg) bool { return p.Ack >= 3 }); ok {
+	p4LwWriteCmd(runDir, y.Label, p4LxCmd{Seq: 3, Stage: "work", W: &p4LwCmd{Root: root, Work: work, Tmp: tmp, Ctl: ctl, Paths: e.c.Tools, Key: key, Port: e.c.SSHPort, Label: y.Label}})
+	if p, ok := p4LxWait(progOut, 12*time.Minute, func(p p4LxProg) bool { return p.Ack >= 3 }); ok {
 		y.Program = p
 		res["ack"] = "ok"
 	} else {
@@ -215,7 +254,7 @@ func p4LwWork(e p4LxSvcEnv, y *p4LyY, runDir, progOut string) map[string]string 
 	} else {
 		res["service_remove"] = err.Error()
 	}
-	res["runner_clean"] = p4LwRunnerClean(e, root, runDir)
+	res["runner_clean"] = p4LwRunnerClean(e, root, runDir, tok)
 	res["service_remove_after"] = errString(os.RemoveAll(root))
 	return res
 }
@@ -226,14 +265,10 @@ func p4LwWriteCmd(runDir, label string, c p4LxCmd) {
 	_ = writeJSON(filepath.Join(runDir, "launcherx-cmd-"+label+".txt"), c)
 }
 
-// p4LwRunnerClean runs a short process as the runner (a new batch logon,
-// in a job of its own) that removes root, and returns its record.
-func p4LwRunnerClean(e p4LxSvcEnv, root, runDir string) string {
-	tok, err := p4LzLogon(e.ua, p4LzBatch)
-	if err != nil {
-		return "LogonUser: " + err.Error()
-	}
-	defer tok.Close()
+// p4LwRunnerClean runs a short process as the runner, with the run's own
+// token (so its logon SID, which the folders grant) in a job of its own,
+// that empties the run root's folders, and returns its record.
+func p4LwRunnerClean(e p4LxSvcEnv, root, runDir string, tok windows.Token) string {
 	out := filepath.Join(runDir, "clean-"+randHex(4)+".json")
 	cl, _ := windows.UTF16PtrFromString(fmt.Sprintf(`"%s" -test.run=^TestProbe4ChildHelper$ -p4-mode=launcherx-clean -p4-out="%s" -p4-files="%s"`, e.c.Exe, out, root))
 	dir, _ := windows.UTF16PtrFromString(filepath.Dir(e.c.Exe))

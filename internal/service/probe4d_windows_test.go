@@ -400,6 +400,13 @@ func p4LxRunTools(tl p4LxTools) map[string]string {
 	if tl.Reg != "" {
 		// Item 23: HKCU without the user's hive.
 		reg := filepath.Join(sysroot, "System32", "reg.exe")
+		user := readTokenFacts(windows.GetCurrentProcessToken()).User
+		if k, err := registry.OpenKey(registry.USERS, user+`\Software`, registry.QUERY_VALUE); err != nil {
+			out["hive"] = "HKEY_USERS\\<user SID> not loaded: " + err.Error() + " (HKCU is then .DEFAULT)"
+		} else {
+			out["hive"] = "HKEY_USERS\\<user SID> loaded"
+			k.Close()
+		}
 		k := `HKCU\Software\` + tl.Reg
 		out["reg_add"] = p4LxToolAll(tl.Dir, env, reg, "add", k, "/v", "probe", "/d", "1", "/f")
 		out["reg_query"] = p4LxToolAll(tl.Dir, env, reg, "query", k)
@@ -439,6 +446,10 @@ func p4LxRunTools(tl p4LxTools) map[string]string {
 		out[n+"_start"] = p4LxToolAll(tl.Dir, env, p, "-c", "import sys;print('started',sys.version)")
 		out[n] = p4LxToolAll(tl.Dir, env, p, "-c",
 			"import tempfile,os,sys\nprint('mkdtemp in',os.getcwd(),flush=True)\nd=tempfile.mkdtemp(dir='.')\nprint('made',d,flush=True)\nopen(os.path.join(d,'f'),'w').write('x')\nopen('"+n+"-made.txt','w').write(os.path.basename(d))\nprint('done',flush=True)")
+		if tl.Tmp != "" {
+			// mkdtemp in TMP (tmp), python's own place for it.
+			out[n+"_mkdtemp_tmp"] = p4LxToolAll(tl.Dir, env, p, "-c", "import tempfile\nprint('made',tempfile.mkdtemp(),flush=True)")
+		}
 		if bb, err := os.ReadFile(mk); err == nil {
 			out[n+"_dir"] = filepath.Join(tl.Dir, strings.TrimSpace(string(bb)))
 		} else {

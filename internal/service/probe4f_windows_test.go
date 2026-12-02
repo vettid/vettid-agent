@@ -659,6 +659,10 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 	}
 	progWait(30*time.Second, func(p p4LxProg) bool { return p.LogonSID != "" })
 	started = started && y.Program.LogonSID != "" // created, but it may not run
+	if !started && len(targets) > 1 {
+		// Its pid may belong to another process by now: not a target.
+		targets = targets[:1]
+	}
 	tids := y.Launcher.TIDs
 	writeCmd(label, p4LxCmd{Seq: 1, Stage: "alive", Y: &p4LyProgCmd{When: "alive", LauncherPID: pi.ProcessId, TIDs: tids}})
 	progWait(2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 })
@@ -679,7 +683,7 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 	progWait(2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 2 })
 	y.StageAck["c-exited"] = e.stage(p4LxCmd{Stage: label + "-exited", Targets: targets, Extra: true})
 	if p4LwIsW(label) && started && y.Program.LogonSID != "" {
-		y.Work = p4LwWork(e, y, runDir, progOut)
+		y.Work = p4LwWork(e, y, runDir, progOut, tok)
 	}
 	return y
 }

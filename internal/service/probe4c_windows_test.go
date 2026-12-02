@@ -1002,7 +1002,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	for _, y := range []*p4LyY{r.Y, r.YB, r.WA, r.WAP, r.WB} {
 		if y != nil && y.LauncherPID != 0 {
 			r.AdminTargets["launcher_"+y.Label] = y.LauncherPID
-			if y.Launcher.ProgPID != 0 {
+			if y.Launcher.ProgPID != 0 && y.Program.LogonSID != "" { // a program that ran
 				r.AdminTargets["launcher_"+y.Label+"_program"] = y.Launcher.ProgPID
 			}
 		}
@@ -1247,7 +1247,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	t.Cleanup(func() { p4Fact(t, "launcher xm ifeo_admin", "set", ifeo, "removed", ifeoUndo()) })
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
 		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID,
-			Ready: ready, Done: adminDone, Wait: 60 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort,
+			Ready: ready, Done: adminDone, Wait: 80 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort,
 			Grant: []string{"SeAssignPrimaryTokenPrivilege"}}, during)
 	r := res.Launcher
 	if r == nil {
