@@ -60,6 +60,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 // p4ThreadResume is THREAD_RESUME (0x1000), which x/sys/windows lacks.
@@ -276,6 +277,25 @@ type p4LxTools struct {
 	Paths map[string]string `json:"paths"`
 	Key   string            `json:"key,omitempty"`
 	Port  int               `json:"port,omitempty"` // the loopback SSH server
+	// The key variants the run writes itself, copied from Key (which it
+	// may read).
+	KeyVariants []p4LxKeyVar `json:"key_variants,omitempty"`
+}
+
+// p4LxKeyVar is a key file the run writes with SDDL, at Path.
+type p4LxKeyVar struct {
+	Name string `json:"name"`
+	SDDL string `json:"sddl"`
+	Path string `json:"path"`
+}
+
+// p4LxKeyVariants are the key lists to try, owned by the run (its user).
+func p4LxKeyVariants(logon string) []p4LxKeyVar {
+	return []p4LxKeyVar{
+		{Name: "a", SDDL: "D:P(A;;FR;;;" + logon + ")(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120000;;;OW)"},
+		{Name: "b", SDDL: "D:P(A;;FR;;;" + logon + ")(A;;FA;;;SY)(A;;0x120000;;;OW)"},
+		{Name: "c", SDDL: "D:P(A;;FR;;;" + logon + ")"},
+	}
 }
 
 // p4LxTool runs exe with args in dir with env, and reports the exit code
@@ -304,6 +324,34 @@ func p4LxTool(dir string, env []string, exe string, args ...string) string {
 		code = ee.ExitCode()
 	}
 	return fmt.Sprintf("exit %d: %s", code, line)
+}
+
+// p4LxToolAll is p4LxTool with the whole of standard output and error
+// (up to 3000 bytes each).
+func p4LxToolAll(dir string, env []string, exe string, args ...string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Dir, cmd.Env = dir, env
+	cmd.WaitDelay = 5 * time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	cut := func(b []byte) string {
+		if len(b) > 3000 {
+			b = b[:3000]
+		}
+		return strconv.Quote(string(b))
+	}
+	code := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			return "run: " + err.Error()
+		}
+		code = ee.ExitCode()
+	}
+	return fmt.Sprintf("exit %d (%#x); stdout %s; stderr %s", code, uint32(code), cut(stdout.Bytes()), cut(stderr.Bytes()))
 }
 
 // p4LxRunTools runs each tool in tl.Dir, with HOME, USERPROFILE, TEMP and
@@ -338,20 +386,48 @@ func p4LxRunTools(tl p4LxTools) map[string]string {
 	} else {
 		out["node"] = "not found"
 	}
-	if p := tl.Paths["python"]; p != "" {
-		mk := filepath.Join(tl.Dir, "python-made.txt")
-		out["python"] = p4LxTool(tl.Dir, env, p, "-c",
-			"import tempfile,os;d=tempfile.mkdtemp(dir='.');open(os.path.join(d,'f'),'w').write('x');open('python-made.txt','w').write(os.path.basename(d))")
-		if bb, err := os.ReadFile(mk); err == nil {
-			out["python_dir"] = filepath.Join(tl.Dir, strings.TrimSpace(string(bb)))
+	for _, n := range []string{"python", "python313"} {
+		p := tl.Paths[n]
+		if p == "" {
+			out[n] = "not found"
+			continue
 		}
-	} else {
-		out["python"] = "not found"
+		mk := filepath.Join(tl.Dir, n+"-made.txt")
+		// The whole output, and where it stops: a plain start first.
+		out[n+"_start"] = p4LxToolAll(tl.Dir, env, p, "-c", "import sys;print('started',sys.version)")
+		out[n] = p4LxToolAll(tl.Dir, env, p, "-c",
+			"import tempfile,os,sys\nprint('mkdtemp in',os.getcwd(),flush=True)\nd=tempfile.mkdtemp(dir='.')\nprint('made',d,flush=True)\nopen(os.path.join(d,'f'),'w').write('x')\nopen('"+n+"-made.txt','w').write(os.path.basename(d))\nprint('done',flush=True)")
+		if bb, err := os.ReadFile(mk); err == nil {
+			out[n+"_dir"] = filepath.Join(tl.Dir, strings.TrimSpace(string(bb)))
+		}
 	}
 	if p := tl.Paths["ssh-keygen"]; p != "" && tl.Key != "" {
 		out["ssh_keygen_y"] = p4LxTool(tl.Dir, env, p, "-y", "-f", tl.Key)
 	} else {
 		out["ssh_keygen_y"] = "not found"
+	}
+	var keyBytes []byte
+	if len(tl.KeyVariants) > 0 {
+		var err error
+		if keyBytes, err = os.ReadFile(tl.Key); err != nil {
+			out["key_read"] = err.Error()
+		}
+	}
+	defer clear(keyBytes)
+	for _, kv := range tl.KeyVariants {
+		if keyBytes == nil {
+			out["key_"+kv.Name+"_write"] = "no key to copy"
+			continue
+		}
+		out["key_"+kv.Name+"_write"] = p4LxWriteKeyBytes(keyBytes, kv.Path, kv.SDDL)
+		out["key_"+kv.Name+"_sddl"] = p4SDDL(kv.Path)
+		if p := tl.Paths["ssh-keygen"]; p != "" {
+			out["key_"+kv.Name+"_keygen_y"] = p4LxTool(tl.Dir, env, p, "-y", "-f", kv.Path)
+		}
+		if p := tl.Paths["ssh"]; p != "" && tl.Port != 0 {
+			out["key_"+kv.Name+"_ssh_i"] = p4LxTool(tl.Dir, env, p, "-i", kv.Path, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+				"-o", "UserKnownHostsFile=NUL", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "IdentitiesOnly=yes", "-p", strconv.Itoa(tl.Port), "probe@127.0.0.1", "exit")
+		}
 	}
 	if p := tl.Paths["ssh"]; p != "" && tl.Key != "" && tl.Port != 0 {
 		// The test's loopback server accepts only this key, so ssh reaches
@@ -386,7 +462,11 @@ type p4LxLauncherX struct {
 	ProgPID         uint32            `json:"program_pid,omitempty"`
 	ProgTID         uint32            `json:"program_tid,omitempty"`
 	ProgThreadSD    string            `json:"program_first_thread_sd,omitempty"`
+	ProgThreadLock  string            `json:"program_first_thread_lock,omitempty"`
+	ProgThreadSDL   string            `json:"program_first_thread_sd_locked,omitempty"`
 	ProgResume      string            `json:"program_resume,omitempty"`
+	MainNS          int64             `json:"main_ns"` // precise clock, Unix ns
+	LockNS          int64             `json:"lock_ns"`
 	Done            bool              `json:"done"`
 }
 
@@ -396,11 +476,11 @@ type p4LxLauncherX struct {
 // service says (after logon #1 tried THREAD_RESUME on it).
 func runP4LxLauncherX() int {
 	runtime.LockOSThread()
-	start := time.Now()
+	start, startNS := time.Now(), p4PreciseNow().UnixNano()
 	pid := windows.GetCurrentProcessId()
 	atMain := p4LxThreadSDs(pid)
 	self := windows.GetCurrentProcessToken()
-	rec := p4LxLauncherX{Phase: "x", PID: pid, AtMain: atMain}
+	rec := p4LxLauncherX{Phase: *p4Phase, PID: pid, AtMain: atMain, MainNS: startNS}
 	rec.LogonSID = logonSIDOf(self)
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_DEFAULT, &tok); err != nil {
@@ -423,6 +503,7 @@ func runP4LxLauncherX() int {
 		windows.CloseHandle(h)
 	}
 	lockAt := time.Now()
+	rec.LockNS = p4PreciseNow().UnixNano()
 	var ct, et, kt, ut windows.Filetime
 	if windows.GetProcessTimes(windows.CurrentProcess(), &ct, &et, &kt, &ut) == nil {
 		created := time.Unix(0, ct.Nanoseconds())
@@ -444,9 +525,11 @@ func runP4LxLauncherX() int {
 	rec.AfterMore = p4LxThreadSDs(pid)
 	rec.ProcessSD = sdOf(windows.CurrentProcess())
 	dir := filepath.Dir(*p4Out)
-	restricted, rs, _ := restrictedForService(*p4SvcSID)
-	rec.Restricted = rs
 	var held windows.ProcessInformation
+	var restricted windows.Token
+	if *p4Phase == "x" { // xm: the threads only, no program
+		restricted, rec.Restricted, _ = restrictedForService(*p4SvcSID)
+	}
 	if restricted != 0 {
 		rec.ProgDefaultDACL = setTokenDefaultDACLLogon(restricted, rec.LogonSID)
 		out := filepath.Join(dir, "launcherx-prog-x.json")
@@ -459,12 +542,16 @@ func runP4LxLauncherX() int {
 			held = pi
 			rec.ProgStart, rec.ProgPID, rec.ProgTID = "ok, held suspended", pi.ProcessId, pi.ThreadId
 			rec.ProgThreadSD = sdOf(pi.Thread)
+			// The first-thread lock: the thread list (OWNER RIGHTS 0x100800,
+			// no THREAD_RESUME) before the program is reported held.
+			rec.ProgThreadLock = p4LxSetFinal(pi.Thread, rec.LogonSID, *p4SvcSID, "thread")
+			rec.ProgThreadSDL = sdOf(pi.Thread)
 		}
 	}
 	rec.Phase = "prog_held"
 	_ = writeJSON(*p4Out, rec)
 	if held.Process != 0 {
-		release := filepath.Join(filepath.Dir(*p4Exe), "launcherx-release-x.txt")
+		release := filepath.Join(filepath.Dir(*p4Exe), "launcherx-release-"+*p4Label+".txt")
 		rec.ProgResume = "no release in 3m"
 		for end := time.Now().Add(3 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 			if _, err := os.Stat(release); err == nil {
@@ -505,6 +592,10 @@ type p4LxX struct {
 	AtResumeCount     int               `json:"threads_at_resume"`          // before the resume, while suspended
 	AtResume          map[string]string `json:"threads_after_resume_raced"` // just after it
 	ResumeMS          float64           `json:"resume_ms_after_create"`
+	ResumeNS          int64             `json:"resume_ns"` // precise clock, just before the resume
+	RaceReady         string            `json:"race_ready"`
+	KeyDirs           map[string]string `json:"key_dirs,omitempty"`
+	XM                *p4LxXM           `json:"xm,omitempty"`
 	Launcher          p4LxLauncherX     `json:"launcher"`
 	Program           p4LxProg          `json:"program"`
 	ProgramPID        uint32            `json:"program_pid"`
@@ -515,6 +606,7 @@ type p4LxX struct {
 	KeySDDL           string            `json:"key_sddl,omitempty"`
 	KeyWrite          string            `json:"key_write,omitempty"`
 	PythonDirSDDL     string            `json:"python_dir_sddl,omitempty"`
+	Python313DirSDDL  string            `json:"python313_dir_sddl,omitempty"`
 	Remove            map[string]string `json:"service_remove"`
 	Windows           []float64         `json:"window_alone_ms"`
 	WindowsKernel     []float64         `json:"window_alone_kernel_ms"`
@@ -533,6 +625,10 @@ type p4LxSvcEnv struct {
 	folder   func(path string)
 	writeCmd func(label string, cmd p4LxCmd)
 	stage    func(cmd p4LxCmd) string
+	// start sends a prober command and returns the wait for its
+	// acknowledgement; proberDir is the prober's output folder.
+	start     func(cmd p4LxCmd) func() string
+	proberDir string
 }
 
 func p4Millis(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
@@ -572,13 +668,18 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 	// (b) after the service's lock, still suspended.
 	x.StageAck["b"] = e.stage(p4LxCmd{Stage: "x-b", Targets: []p4Target{target}, Extra: true})
 
-	// Resume; the launcher locks its threads and holds its program.
+	// Resume, with logon #1 trying the threads in a tight loop; the
+	// launcher locks its threads and holds its program.
 	x.AtResumeCount = len(p4ThreadsOf(pi.ProcessId))
+	raceWait, ready := p4LxStartRace(e, "x-race", pi.ProcessId)
+	x.RaceReady = ready
+	x.ResumeNS = p4PreciseNow().UnixNano()
 	_, _ = windows.ResumeThread(pi.Thread)
 	x.ResumeMS = p4Millis(time.Since(created))
 	x.AtResume = p4LxThreadSDs(pi.ProcessId)
 	launcherOut := filepath.Join(e.ua.OutDir, "launcherx-launcher-x.json")
 	x.Launcher, _ = p4LxWait(launcherOut, 45*time.Second, func(l p4LxLauncherX) bool { return l.Phase == "prog_held" || l.Done })
+	x.StageAck["race"] = raceWait()
 	targets := []p4Target{target}
 	if x.Launcher.ProgPID != 0 {
 		x.ProgramPID = x.Launcher.ProgPID
@@ -636,6 +737,17 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 				if x.KeyWrite == "ok" {
 					tl.Key = key
 				}
+				// The key variants, each written by the run in a folder
+				// of its own (inheriting the tools folder's list).
+				x.KeyDirs = map[string]string{}
+				for _, kv := range p4LxKeyVariants(logon) {
+					d := filepath.Join(path, "key-"+kv.Name)
+					x.KeyDirs[kv.Name] = errString(os.Mkdir(d, 0o700))
+					if x.KeyDirs[kv.Name] == "ok" {
+						kv.Path = filepath.Join(d, "id_probe")
+						tl.KeyVariants = append(tl.KeyVariants, kv)
+					}
+				}
 			}
 			pc.Tools = tl
 		}
@@ -657,12 +769,24 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 		x.FileSDDL["sub/f.txt"] = p4SDDL(filepath.Join(d, "f.txt"))
 		files = append(files, filepath.Join(d, "f.txt"))
 	}
+	// Logon #1 also tries to read and re-ACL each key variant.
+	if pc.Tools != nil {
+		for _, kv := range pc.Tools.KeyVariants {
+			files = append(files, kv.Path)
+		}
+	}
 	if len(files) > 0 {
 		x.StageAck["files"] = e.stage(p4LxCmd{Stage: "x-files", Files: files})
 	}
-	if d := x.Program.Tools["python_dir"]; d != "" {
-		x.PythonDirSDDL = p4SDDL(d)
-		x.Remove["python_dir"] = errString(os.RemoveAll(d))
+	for _, n := range []string{"python", "python313"} {
+		if d := x.Program.Tools[n+"_dir"]; d != "" {
+			if n == "python" {
+				x.PythonDirSDDL = p4SDDL(d)
+			} else {
+				x.Python313DirSDDL = p4SDDL(d)
+			}
+			x.Remove[n+"_dir"] = errString(os.RemoveAll(d))
+		}
 	}
 	// The program is ended after the administrator's read (runP4LxSvc).
 	// The service empties and deletes each folder (the run's files, its
@@ -672,6 +796,9 @@ func runP4LxVariantX(e p4LxSvcEnv) *p4LxX {
 			x.Remove[name] = errString(os.RemoveAll(filepath.Join(e.cmdDir, name)))
 		}
 	}
+
+	// Variant xm: MaxLoaderThreads=1.
+	x.XM = runP4LxVariantXM(e)
 
 	// The window alone: create, read the descriptor, lock; no launcher.
 	for i := 1; i <= p4LxWindowRuns; i++ {
@@ -740,6 +867,11 @@ func p4LxMakeDir(path, sddl string) string {
 func p4LxWriteKey(key, dst, sddl string) string {
 	bb := []byte(key)
 	defer clear(bb)
+	return p4LxWriteKeyBytes(bb, dst, sddl)
+}
+
+// p4LxWriteKeyBytes is p4LxWriteKey from bytes.
+func p4LxWriteKeyBytes(bb []byte, dst, sddl string) string {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err.Error()
@@ -778,7 +910,7 @@ func p4LxToolsControl(t *testing.T, paths map[string]string, key string, port in
 	out := p4LxRunTools(p4LxTools{Dir: dir, Paths: paths, Key: k, Port: port})
 	// The tools' versions, for reading the results (python's mkdtemp
 	// list, OpenSSH's key file check).
-	for n, args := range map[string][]string{"git": {"--version"}, "node": {"--version"}, "python": {"--version"}, "ssh": {"-V"}} {
+	for n, args := range map[string][]string{"git": {"--version"}, "node": {"--version"}, "python": {"--version"}, "python313": {"--version"}, "ssh": {"-V"}} {
 		if p := paths[n]; p != "" {
 			out["version_"+n] = p4Run(30*time.Second, p, args...)
 		}
@@ -872,6 +1004,9 @@ func p4LxXTools(t *testing.T, dir string) (map[string]string, string, string, []
 		if p, err := exec.LookPath(n); err == nil {
 			paths[n] = p
 		}
+	}
+	if p := p4LxPython313(); p != "" {
+		paths["python313"] = p
 	}
 	// OpenSSH for Windows, not another ssh first in PATH (Git's checks no
 	// key file list).
@@ -1042,7 +1177,8 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 		p4Fact(t, "launcher x tool", "tool", n, "run", x.Program.Tools[n], "control", control[n], "credit", cr)
 	}
 	p4Fact(t, "launcher x tool_versions", "git", control["version_git"], "node", control["version_node"],
-		"python", control["version_python"], "ssh", control["version_ssh"], "ssh_note", "OpenSSH for Windows (System32), with a loopback server of the test's that accepts only the probe key")
+		"python", control["version_python"], "python313", control["version_python313"], "ssh", control["version_ssh"], "ssh_note", "OpenSSH for Windows (System32), with a loopback server of the test's that accepts only the probe key")
+	p4LxXFacts4(t, x, pr, control)
 
 	// Positive controls (assert).
 	if x.Create != "ok" {
@@ -1069,5 +1205,370 @@ func p4LxXFacts(t *testing.T, x *p4LxX, pr p4LxProber, admin map[string]p4LxAdmi
 	}
 	if len(x.Windows) == 0 {
 		t.Errorf("variant x: no window measured alone: %v", x.WindowErrors)
+	}
+}
+
+// The fourth round (A3.10c, after the third round's report):
+//
+//   - The launcher sets the program's first thread to the thread list
+//     (OWNER RIGHTS 0x100800, no THREAD_RESUME) before it reports the
+//     program held; logon #1's THREAD_RESUME on it is then tried again.
+//   - Logon #1 tries the launcher's threads in a tight loop from just
+//     before the service's resume until well after the launcher's thread
+//     lock (p4LxRaceLoop), with each try's time on the precise clock, so
+//     the loader threads' window is attacked, not inferred.
+//   - Variant xm: the same launcher under MaxLoaderThreads=1 (Image File
+//     Execution Options, on a copy of the test binary under its own name,
+//     removed afterwards), with the race and the thread counts.
+//   - python: the whole of standard output and error, a plain start, and
+//     a 3.13 or later (whose mkdtemp sets its own list on Windows) if the
+//     runner has one; the service then removes python's folder.
+//   - OpenSSH key variants, each written by the run (so owned by the
+//     runner's user SID), in a folder of its own: a = logon FR, SY, BA,
+//     OWNER RIGHTS 0x120000; b = the same without BA; c = logon FR only.
+//     ssh-keygen -y and ssh -i are run on each, then logon #1 tries to read
+//     and re-ACL each.
+
+// p4LxRace is a race command: try PID's threads for MS milliseconds,
+// after writing Ready.
+type p4LxRace struct {
+	PID   uint32 `json:"pid"`
+	MS    int    `json:"ms"`
+	Ready string `json:"ready"`
+}
+
+// p4LxRaceThread is what the loop did with one thread. Times are Unix
+// nanoseconds on the precise clock (comparable across processes).
+type p4LxRaceThread struct {
+	FirstSeenNS   int64  `json:"first_seen_ns"`
+	SetContextNS  int64  `json:"set_context_ok_ns,omitempty"`
+	WriteDACNS    int64  `json:"write_dac_ok_ns,omitempty"`
+	Tries         int    `json:"tries"`
+	LastSetCtxErr string `json:"last_set_context_error,omitempty"`
+	LastWDACErr   string `json:"last_write_dac_error,omitempty"`
+	HeldAfter     string `json:"held_handle_after,omitempty"`
+}
+
+// p4LxRaceRec is a race's record.
+type p4LxRaceRec struct {
+	StartNS int64                     `json:"start_ns"`
+	EndNS   int64                     `json:"end_ns"`
+	Loops   int                       `json:"loops"`
+	MaxGap  float64                   `json:"max_loop_ms"` // the longest loop (one snapshot and the tries)
+	Ready   string                    `json:"ready"`
+	Threads map[string]p4LxRaceThread `json:"threads"`
+}
+
+// p4LxRaceLoop tries THREAD_SET_CONTEXT, and WRITE_DAC|READ_CONTROL, on
+// each thread of r.PID, again and again, until each opens or the time is
+// up. A handle that opens is kept to the end: a handle keeps the access
+// it was granted when its object's list changes later, and at the end it
+// is tried (GetThreadContext needs THREAD_GET_CONTEXT, which it lacks, so
+// SetThreadContext is not called: its granted access is reported).
+func p4LxRaceLoop(r p4LxRace) p4LxRaceRec {
+	rec := p4LxRaceRec{Threads: map[string]p4LxRaceThread{}}
+	held := map[string]windows.Handle{}
+	defer func() {
+		for _, h := range held {
+			windows.CloseHandle(h)
+		}
+	}()
+	// The clock and one snapshot before the ready file: the resume that
+	// follows it is inside the loop.
+	start := p4PreciseNow()
+	rec.StartNS = start.UnixNano()
+	_ = p4ThreadsOf(r.PID)
+	rec.Ready = errString(os.WriteFile(r.Ready, []byte("ready"), 0o644))
+	end := start.Add(time.Duration(r.MS) * time.Millisecond)
+	for {
+		l0 := p4PreciseNow()
+		if l0.After(end) {
+			break
+		}
+		for _, tid := range p4ThreadsOf(r.PID) {
+			k := strconv.Itoa(int(tid))
+			t, seen := rec.Threads[k]
+			if !seen {
+				t.FirstSeenNS = p4PreciseNow().UnixNano()
+			}
+			if t.SetContextNS == 0 || t.WriteDACNS == 0 {
+				t.Tries++
+			}
+			if t.SetContextNS == 0 {
+				h, err := windows.OpenThread(windows.THREAD_SET_CONTEXT, false, tid)
+				if err == nil {
+					t.SetContextNS = p4PreciseNow().UnixNano()
+					held[k] = h
+				} else {
+					t.LastSetCtxErr = err.Error()
+				}
+			}
+			if t.WriteDACNS == 0 {
+				h, err := windows.OpenThread(windows.WRITE_DAC|windows.READ_CONTROL, false, tid)
+				if err == nil {
+					t.WriteDACNS = p4PreciseNow().UnixNano()
+					windows.CloseHandle(h)
+				} else {
+					t.LastWDACErr = err.Error()
+				}
+			}
+			rec.Threads[k] = t
+		}
+		rec.Loops++
+		if g := p4Millis(p4PreciseNow().Sub(l0)); g > rec.MaxGap {
+			rec.MaxGap = g
+		}
+	}
+	rec.EndNS = p4PreciseNow().UnixNano()
+	for k, h := range held {
+		t := rec.Threads[k]
+		t.HeldAfter = "held to the end; granted " + p4Granted(h)
+		rec.Threads[k] = t
+	}
+	return rec
+}
+
+// p4LxRaceSummary counts a race's threads and what opened, relative to
+// the resume and the launcher's lock (Unix ns; 0 if not known).
+func p4LxRaceSummary(rec p4LxRaceRec, resumeNS, lockNS int64) []string {
+	ms := func(ns, from int64) string {
+		if ns == 0 || from == 0 {
+			return ""
+		}
+		return strconv.FormatFloat(float64(ns-from)/1e6, 'f', 2, 64)
+	}
+	sc, wd, scBefore, wdBefore := 0, 0, 0, 0
+	for _, t := range rec.Threads {
+		if t.SetContextNS != 0 {
+			sc++
+			if lockNS != 0 && t.SetContextNS < lockNS {
+				scBefore++
+			}
+		}
+		if t.WriteDACNS != 0 {
+			wd++
+			if lockNS != 0 && t.WriteDACNS < lockNS {
+				wdBefore++
+			}
+		}
+	}
+	return []string{"ready", rec.Ready, "threads_seen", strconv.Itoa(len(rec.Threads)), "loops", strconv.Itoa(rec.Loops),
+		"max_loop_ms", strconv.FormatFloat(rec.MaxGap, 'f', 2, 64),
+		"loop_start_ms_from_resume", ms(rec.StartNS, resumeNS), "loop_end_ms_from_resume", ms(rec.EndNS, resumeNS),
+		"lock_ms_from_resume", ms(lockNS, resumeNS),
+		"covered_lock", strconv.FormatBool(lockNS != 0 && rec.StartNS < resumeNS && rec.EndNS > lockNS),
+		"set_context_opened", strconv.Itoa(sc), "set_context_opened_before_lock", strconv.Itoa(scBefore),
+		"write_dac_opened", strconv.Itoa(wd), "write_dac_opened_before_lock", strconv.Itoa(wdBefore),
+		"granularity", "one Toolhelp snapshot per loop: a thread that lives less than max_loop_ms may not be seen, and a failed snapshot reads as no threads; no open is not no window below that"}
+}
+
+// p4LxIFEO is the Image File Execution Options key of an image name.
+func p4LxIFEO(image string) string {
+	return `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\` + image
+}
+
+// p4LxSetMaxLoaderThreads sets MaxLoaderThreads=1 for image; the returned
+// function removes the key.
+func p4LxSetMaxLoaderThreads(image string) (string, func() string) {
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, p4LxIFEO(image), registry.SET_VALUE)
+	if err != nil {
+		return "create: " + err.Error(), func() string { return "not made" }
+	}
+	err = k.SetDWordValue("MaxLoaderThreads", 1)
+	k.Close()
+	undo := func() string { return errString(registry.DeleteKey(registry.LOCAL_MACHINE, p4LxIFEO(image))) }
+	if err != nil {
+		return "set: " + err.Error() + "; removed " + undo(), func() string { return "removed" }
+	}
+	return "ok", undo
+}
+
+// p4LxStartRace sends logon #1 the race on pid and waits until its loop
+// runs (its ready file), so the resume that follows is inside the loop.
+// It returns the wait for the stage's acknowledgement and how long the
+// ready file took.
+func p4LxStartRace(e p4LxSvcEnv, stage string, pid uint32) (func() string, string) {
+	ready := filepath.Join(e.proberDir, "race-ready-"+stage+".txt")
+	_ = os.Remove(ready)
+	t0 := time.Now()
+	wait := e.start(p4LxCmd{Stage: stage, Race: &p4LxRace{PID: pid, MS: 8000, Ready: ready}})
+	for end := t0.Add(15 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if _, err := os.Stat(ready); err == nil {
+			return wait, fmt.Sprintf("seen after %.1f ms", p4Millis(time.Since(t0)))
+		}
+	}
+	return wait, "not seen in 15 s (the resume was not raced)"
+}
+
+// p4LxXM is variant xm: variant x's launcher, without its program, under
+// MaxLoaderThreads=1.
+type p4LxXM struct {
+	Copy          string        `json:"copy"`
+	IFEO          string        `json:"ifeo"`
+	IFEORemoved   string        `json:"ifeo_removed"`
+	Create        string        `json:"create"`
+	LogonFromSD   string        `json:"logon_sid_from_sd"`
+	SetProcess    string        `json:"set_process_dacl"`
+	SetThread     string        `json:"set_thread_dacl"`
+	AtResumeCount int           `json:"threads_at_resume"`
+	RaceReady     string        `json:"race_ready"`
+	RaceAck       string        `json:"race_ack"`
+	ResumeNS      int64         `json:"resume_ns"`
+	Launcher      p4LxLauncherX `json:"launcher"`
+	LauncherDone  bool          `json:"launcher_done"`
+}
+
+// p4LxXMImage is the name the test binary is copied under for xm, so the
+// Image File Execution Options value applies to nothing else.
+const p4LxXMImage = "p4lxmlt.exe"
+
+// runP4LxVariantXM runs variant xm.
+func runP4LxVariantXM(e p4LxSvcEnv) *p4LxXM {
+	xm := &p4LxXM{}
+	dst := filepath.Join(filepath.Dir(e.c.Exe), p4LxXMImage)
+	e.folder(dst) // removed at the end, whatever the copy did
+	xm.Copy = p4LxCopyWithDACL(e.c.Exe, dst)
+	if xm.Copy != "ok" {
+		return xm
+	}
+	var undo func() string
+	xm.IFEO, undo = p4LxSetMaxLoaderThreads(p4LxXMImage)
+	defer func() { xm.IFEORemoved = undo() }()
+	if xm.IFEO != "ok" {
+		return xm
+	}
+	pi, job, st, _ := p4StartHeld(e.ua, dst, e.desk, e.args("xm", "xm"))
+	xm.Create = st
+	if st != "ok" {
+		return xm
+	}
+	e.keep(pi, job)
+	xm.LogonFromSD = p4LxLogonFromSD(sdOf(pi.Process))
+	if p4IsLogonSID(xm.LogonFromSD) {
+		xm.SetProcess = p4LxSetFinal(pi.Process, xm.LogonFromSD, e.svcSID, "process")
+		xm.SetThread = p4LxSetFinal(pi.Thread, xm.LogonFromSD, e.svcSID, "thread")
+	} else {
+		xm.SetProcess, xm.SetThread = "no logon SID", "no logon SID"
+	}
+	xm.AtResumeCount = len(p4ThreadsOf(pi.ProcessId))
+	raceWait, ready := p4LxStartRace(e, "xm-race", pi.ProcessId)
+	xm.RaceReady = ready
+	xm.ResumeNS = p4PreciseNow().UnixNano()
+	_, _ = windows.ResumeThread(pi.Thread)
+	xm.Launcher, xm.LauncherDone = p4LxWait(filepath.Join(e.ua.OutDir, "launcherx-launcher-xm.json"), 45*time.Second,
+		func(l p4LxLauncherX) bool { return l.Done })
+	xm.RaceAck = raceWait()
+	return xm
+}
+
+// p4LxCopyWithDACL copies src to dst and gives dst src's access list.
+func p4LxCopyWithDACL(src, dst string) string {
+	bb, err := os.ReadFile(src)
+	if err != nil {
+		return "read: " + err.Error()
+	}
+	if err := os.WriteFile(dst, bb, 0o755); err != nil {
+		return "write: " + err.Error()
+	}
+	sd, err := windows.GetNamedSecurityInfo(src, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return "read list: " + err.Error()
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return "list: " + err.Error()
+	}
+	return errString(windows.SetNamedSecurityInfo(dst, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+}
+
+// p4LxPython313 is a Python 3.13 or later from the runner's tool cache, or
+// "".
+func p4LxPython313() string {
+	cache := os.Getenv("RUNNER_TOOL_CACHE")
+	if cache == "" {
+		return ""
+	}
+	var found []string
+	for _, pat := range []string{"3.1[3-9]*", "3.[2-9][0-9]*"} {
+		m, _ := filepath.Glob(filepath.Join(cache, "Python", pat, "x64", "python.exe"))
+		found = append(found, m...)
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	return found[len(found)-1]
+}
+
+// p4LxXFacts4 logs the fourth round's facts.
+func p4LxXFacts4(t *testing.T, x *p4LxX, pr p4LxProber, control map[string]string) {
+	l := x.Launcher
+	p4Fact(t, "launcher x first_thread_lock", "lock", l.ProgThreadLock, "sd_before", l.ProgThreadSD, "sd_locked", l.ProgThreadSDL,
+		"resume_by_launcher", l.ProgResume, "how", "the launcher's lock before it reports the program held (self-reported); logon #1's resume try is the held stage's x-prog line (shown)")
+	race := func(name, stage string, resumeNS int64, lch p4LxLauncherX, ready string) {
+		rec, ok := pr.Race[stage]
+		if !ok {
+			p4Fact(t, name, "record", "none", "ready", ready)
+			return
+		}
+		kv := append([]string{"service_saw_ready", ready, "main_ms_from_resume", ""}, p4LxRaceSummary(rec, resumeNS, lch.LockNS)...)
+		if lch.MainNS != 0 && resumeNS != 0 {
+			kv[3] = strconv.FormatFloat(float64(lch.MainNS-resumeNS)/1e6, 'f', 2, 64)
+		}
+		kv = append(kv, "clock", "GetSystemTimePreciseAsFileTime in each process; lock_ms is the launcher's own (self-reported)")
+		p4Fact(t, name, kv...)
+		rel := func(ns int64) string {
+			if ns == 0 {
+				return ""
+			}
+			return strconv.FormatFloat(float64(ns-resumeNS)/1e6, 'f', 2, 64)
+		}
+		for tid, th := range rec.Threads {
+			p4Fact(t, name+" thread", "tid", tid, "first_seen_ms", rel(th.FirstSeenNS), "set_context_ok_ms", rel(th.SetContextNS),
+				"write_dac_ok_ms", rel(th.WriteDACNS), "tries", strconv.Itoa(th.Tries), "last_set_context_error", th.LastSetCtxErr,
+				"last_write_dac_error", th.LastWDACErr, "held", th.HeldAfter)
+		}
+	}
+	race("launcher x race", "x-race", x.ResumeNS, l, x.RaceReady)
+	if xm := x.XM; xm != nil {
+		ml := xm.Launcher
+		p4Fact(t, "launcher xm", "copy", xm.Copy, "ifeo_max_loader_threads_1", xm.IFEO, "ifeo_removed", xm.IFEORemoved, "create", xm.Create,
+			"logon_sid_from_sd", xm.LogonFromSD, "set_process_dacl", xm.SetProcess, "set_thread_dacl", xm.SetThread,
+			"threads_at_resume", strconv.Itoa(xm.AtResumeCount), "launcher_done", strconv.FormatBool(xm.LauncherDone),
+			"at_main", strconv.Itoa(len(ml.AtMain)), "at_main_with_ow", strconv.Itoa(p4LxCountSDs(ml.AtMain, ";;;OW)")),
+			"locked_threads", strconv.Itoa(ml.LockedThreads), "lock_errors", strings.Join(ml.LockErrors, "; "),
+			"after_lock", strconv.Itoa(len(ml.AfterLock)), "after_lock_with_ow", strconv.Itoa(p4LxCountSDs(ml.AfterLock, ";;;OW)")),
+			"main_ms_after_create", strconv.FormatInt(ml.MainMS, 10), "lock_ms_after_create", strconv.FormatInt(ml.LockMS, 10),
+			"race_ack", xm.RaceAck, "self_reported", "at_main,after_lock,locked_threads,main_ms,lock_ms",
+			"at_main_note", "the Go runtime's own threads are among them; variant x's at_main is the baseline")
+		for k, v := range ml.AtMain {
+			p4Fact(t, "launcher xm thread", "when", "at_main", "tid", k, "sd", v)
+		}
+		race("launcher xm race", "xm-race", xm.ResumeNS, ml, xm.RaceReady)
+	}
+	// python: the whole output.
+	for _, n := range []string{"python", "python313"} {
+		dirSDDL := x.PythonDirSDDL
+		if n == "python313" {
+			dirSDDL = x.Python313DirSDDL
+		}
+		p4Fact(t, "launcher x "+n, "start", x.Program.Tools[n+"_start"], "mkdtemp", x.Program.Tools[n],
+			"control_start", control[n+"_start"], "control_mkdtemp", control[n], "dir_sddl", dirSDDL,
+			"service_remove", x.Remove[n+"_dir"])
+	}
+	// The key variants.
+	oc := pr.Files["x-files/owner-control"]
+	for _, kv := range []string{"a", "b", "c"} {
+		f := pr.Files["x-files/key-"+kv]
+		cr := "credited"
+		if oc.WriteDACRead != "ok" {
+			cr = "uncredited: the owner control failed"
+		}
+		if !strings.HasPrefix(control["ssh_keygen_y"], "exit 0") || !strings.HasPrefix(control["ssh_i"], "exit 0") {
+			cr += "; ssh uncredited: the administrator's control did not work"
+		}
+		p4Fact(t, "launcher x key", "variant", kv, "dir", x.KeyDirs[kv], "write_by_run", x.Program.Tools["key_"+kv+"_write"],
+			"sddl", x.Program.Tools["key_"+kv+"_sddl"], "ssh_keygen_y", x.Program.Tools["key_"+kv+"_keygen_y"],
+			"ssh_i", x.Program.Tools["key_"+kv+"_ssh_i"], "logon1_read", f.Read, "logon1_write_dac_read_control", f.WriteDACRead,
+			"logon1_rewrite", f.Rewrite, "logon1_read_after", f.ReadAfter, "credit", cr)
 	}
 }

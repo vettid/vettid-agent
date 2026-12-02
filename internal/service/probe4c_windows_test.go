@@ -91,6 +91,9 @@ type p4LxCmd struct {
 	Own         []string   `json:"own,omitempty"`
 	Mkdirs      []string   `json:"mkdirs,omitempty"`
 	Tools       *p4LxTools `json:"tools,omitempty"`
+	// The fourth round: the prober tries the threads of Race.PID in a
+	// tight loop (p4LxRaceLoop).
+	Race *p4LxRace `json:"race,omitempty"`
 }
 
 // p4LxHeld is what a handle the prober opened at stage (a) still does.
@@ -120,6 +123,7 @@ type p4LxProber struct {
 	Held     map[string]p4LxHeld    `json:"held"`   // stage/label
 	Files    map[string]p4LxFile    `json:"files"`  // stage/folder
 	Extra    map[string]p4LxExtra   `json:"extra"`  // stage/label (variant x)
+	Race     map[string]p4LxRaceRec `json:"race"`   // stage
 }
 
 // p4LxProg is a logon-#2 program's record.
@@ -461,7 +465,7 @@ func p4LxWait[T any](path string, d time.Duration, ok func(T) bool) (T, bool) {
 // start the program 2c-style and wait; s first sets its own token's
 // default DACL.
 func runP4LxLauncher() int {
-	if *p4Phase == "x" {
+	if *p4Phase == "x" || *p4Phase == "xm" {
 		return runP4LxLauncherX()
 	}
 	self := windows.GetCurrentProcessToken()
@@ -532,7 +536,8 @@ func runP4LxProber() int {
 	runtime.LockOSThread()
 	tok := windows.GetCurrentProcessToken()
 	r := p4LxProber{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok),
-		Probes: map[string]p4OpenProbe{}, Held: map[string]p4LxHeld{}, Files: map[string]p4LxFile{}, Extra: map[string]p4LxExtra{}}
+		Probes: map[string]p4OpenProbe{}, Held: map[string]p4LxHeld{}, Files: map[string]p4LxFile{}, Extra: map[string]p4LxExtra{},
+		Race: map[string]p4LxRaceRec{}}
 	_ = writeJSON(*p4Out, r)
 	type held struct{ p, t windows.Handle }
 	hs := map[string]held{}
@@ -551,6 +556,9 @@ func runP4LxProber() int {
 		c, ok := p4LxReadCmd(cmdPath)
 		if !ok || c.Seq <= r.Ack {
 			continue
+		}
+		if c.Race != nil {
+			r.Race[c.Stage] = p4LxRaceLoop(*c.Race)
 		}
 		for _, tg := range c.Targets {
 			key := c.Stage + "/" + tg.Label
@@ -683,6 +691,9 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 				_ = windows.TerminateJobObject(x.job, 1)
 				windows.CloseHandle(x.job)
 			}
+			// The job's end is asynchronous: wait for each process, so its
+			// image is unmapped before its folder is removed.
+			_, _ = windows.WaitForSingleObject(x.pi.Process, 10000)
 			windows.CloseHandle(x.pi.Process)
 			windows.CloseHandle(x.pi.Thread)
 		}
@@ -743,6 +754,22 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		}
 		r.Prober = x
 		return "ok"
+	}
+	// proberStart sends cmd and returns the wait for its acknowledgement
+	// (the race stage runs while the service resumes the launcher).
+	proberStart := func(cmd p4LxCmd) func() string {
+		seq++
+		cmd.Seq = seq
+		s := seq
+		writeCmd("prober", cmd)
+		return func() string {
+			x, ok := p4LxWait(proberOut, 30*time.Second, func(x p4LxProber) bool { return x.Ack >= s })
+			if !ok {
+				return "no ack"
+			}
+			r.Prober = x
+			return "ok"
+		}
 	}
 
 	for _, v := range p4LxVariants {
@@ -891,7 +918,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	r.X = runP4LxVariantX(p4LxSvcEnv{c: c, ua: ua, desk: desk, svcSID: svcSID, cmdDir: cmdDir, args: args,
 		keep:     func(pi windows.ProcessInformation, job windows.Handle) { alive = append(alive, live{pi, job}) },
 		folder:   func(path string) { folders = append(folders, path) },
-		writeCmd: writeCmd, stage: proberStage})
+		writeCmd: writeCmd, stage: proberStage, start: proberStart, proberDir: filepath.Dir(proberOut)})
 	// The administrator (the test) reads the tokens of logon #1's launcher
 	// and program and of each variant's launcher while they are alive:
 	// after every stage (c), before the prober ends and the jobs are ended.
