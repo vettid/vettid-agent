@@ -1319,3 +1319,28 @@ func TestClockSuspect(t *testing.T) {
 	e.v.SetDepositError(nil)
 	eventually(t, "the suspicion cleared", func() bool { return !o.conn.ClockSuspect() })
 }
+
+// TestClockSuspectSends: with every collect failing 503 (which neither
+// sets nor clears ClockSuspect), a send refused timestamp_stale sets it
+// and a send the relay accepts clears it.
+func TestClockSuspectSends(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "a first contact", func() bool { return !o.conn.LastContact().IsZero() })
+	e.v.SetCollectError(&pairtest.RelayError{Status: 503, Code: "unavailable"})
+	e.v.SetDepositError(&pairtest.RelayError{Status: 401, Code: "timestamp_stale"})
+	// A request waits for its answer, which no collect brings, so it runs
+	// in the background, long enough for Run to take and send it.
+	request := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+		go func() { _, _ = o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`)) }()
+	}
+	request()
+	eventually(t, "the clock suspected", o.conn.ClockSuspect)
+	e.v.SetDepositError(nil)
+	request()
+	eventually(t, "the suspicion cleared", func() bool { return !o.conn.ClockSuspect() })
+}

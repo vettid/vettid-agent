@@ -148,6 +148,7 @@ var (
 	ErrExpired     = &Error{Code: "expired", Text: TextExpired}
 	ErrOwnerCheck  = &Error{Code: access.ErrOwnerCheck.Code, Text: access.ErrOwnerCheck.Text}
 	ErrUnreachable = &Error{Code: access.ErrUnreachable.Code, Text: access.ErrUnreachable.Text}
+	ErrClockWrong  = &Error{Code: access.ErrClockWrong.Code, Text: access.ErrClockWrong.Text}
 	ErrSession     = &Error{Code: "session_required", Text: TextSession}
 	ErrNotFound    = &Error{Code: "not_found", Text: TextNotFound}
 	ErrLimit       = &Error{Code: "limit", Text: TextLimit}
@@ -166,6 +167,9 @@ type Conn interface {
 	// LastContact is when a message from the vault was last received
 	// (zero: none yet).
 	LastContact() time.Time
+	// ClockSuspect reports whether the relay last refused this agent's
+	// timestamps, with nothing succeeding since.
+	ClockSuspect() bool
 }
 
 // Access is what this package uses of *access.Manager.
@@ -562,7 +566,7 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		if c.o.OnUnanswered != nil {
 			c.o.OnUnanswered(since)
 		}
-		return nil, unreachableIn(e)
+		return nil, c.unreachableIn(e)
 	}
 	out := pendingLocked(e)
 	c.mu.Unlock()
@@ -587,9 +591,17 @@ func (c *Client) silentSince(t time.Time) bool {
 	return c.conn.LastContact().Before(t)
 }
 
-// unreachableIn is vault_unreachable for e, still in flight.
-func unreachableIn(e *entry) *Error {
-	return &Error{Code: ErrUnreachable.Code, Text: ErrUnreachable.Text, RequestID: e.id}
+// unreachableIn is vault_unreachable for e, still in flight. While the
+// relay refuses this computer's timestamps it carries the clock text; the
+// code stays vault_unreachable with the request id, which tells the agent
+// the request is still in flight (chosen; the owner's clock text, Ground
+// Control 22067 a, on the in-flight answer).
+func (c *Client) unreachableIn(e *entry) *Error {
+	text := ErrUnreachable.Text
+	if c.conn.ClockSuspect() {
+		text = ErrClockWrong.Text
+	}
+	return &Error{Code: ErrUnreachable.Code, Text: text, RequestID: e.id}
 }
 
 // Status returns a pending request's outcome (leash.check_status): still
@@ -613,7 +625,7 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 		// silence alone decides.
 		if c.silentLocked(e) {
 			c.mu.Unlock()
-			return nil, unreachableIn(e)
+			return nil, c.unreachableIn(e)
 		}
 		out := pendingLocked(e)
 		c.mu.Unlock()
@@ -891,7 +903,13 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 	if c.o.OnUnanswered != nil && c.silentSince(last) {
 		c.o.OnUnanswered(last)
 	}
-	c.finish(e, nil, ErrUnreachable)
+	// The final answer: clock_wrong while the relay refuses this
+	// computer's timestamps.
+	final := ErrUnreachable
+	if c.conn.ClockSuspect() {
+		final = ErrClockWrong
+	}
+	c.finish(e, nil, final)
 	return nil
 }
 
