@@ -1027,7 +1027,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		}
 	}
 	for _, y := range []*p4LyY{r.Y1, r.Y2, r.Y3, r.S1, r.S2, r.WA, r.WAP, r.WB} {
-		if y != nil && y.LauncherPID != 0 {
+		if y != nil && y.LauncherPID != 0 && y.Label != "s2" { // s2's pid is free once its handles are closed
 			r.AdminTargets["launcher_"+y.Label] = y.LauncherPID
 			if y.Launcher.ProgPID != 0 && y.Program.LogonSID != "" { // a program that ran
 				r.AdminTargets["launcher_"+y.Label+"_program"] = y.Launcher.ProgPID

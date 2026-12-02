@@ -332,6 +332,10 @@ type p4LyProgCmd struct {
 	// Absent: also try the TIDs no process owns now (item 29: the
 	// launcher has exited); a TID another process owns is never tried.
 	Absent bool `json:"absent,omitempty"`
+	// LauncherCreated is the launcher's creation time (Unix ns): a
+	// process found by its pid is the launcher only if it matches (a pid
+	// is free to be reused once the launcher is gone).
+	LauncherCreated int64 `json:"launcher_created,omitempty"`
 }
 
 // p4LyProgRec is what the program found.
@@ -342,6 +346,9 @@ type p4LyProgRec struct {
 	Threads      int               `json:"threads"`       // the launcher's, tried
 	NotOwned     int               `json:"not_owned"`     // TIDs given that no longer belong to the launcher, skipped
 	AbsentTried  int               `json:"absent_tried"`  // TIDs no process owns, tried (Absent)
+	Identity     string            `json:"identity"`      // the process at the pid, before and after the tries
+	Unverified   map[string]int    `json:"unverified"`    // "right": threads opened whose process could not be checked
+	OtherProcess int               `json:"other_process"` // TIDs found to belong to another process, not counted
 	Token        string            `json:"token"`         // the launcher's token, opened through its pid
 	Imp          []string          `json:"impersonations"`
 	SecretHash   string            `json:"secret_hash,omitempty"`
@@ -406,10 +413,12 @@ func p4LyImpersonate(tid uint32) string {
 
 // p4LyProgTry is the program's part of a p4LyProgCmd.
 func p4LyProgTry(c p4LyProgCmd) p4LyProgRec {
-	r := p4LyProgRec{ProcessOpens: map[string]string{}, ThreadOpens: map[string]int{}, ThreadErrors: map[string]int{}}
+	r := p4LyProgRec{ProcessOpens: map[string]string{}, ThreadOpens: map[string]int{}, ThreadErrors: map[string]int{}, Unverified: map[string]int{}}
+	before := p4LyIdentity(c.LauncherPID, c.LauncherCreated)
 	for _, pr := range p4LyProcessRights {
 		r.ProcessOpens[pr.name] = p4OpenAs(pr.mask, c.LauncherPID)
 	}
+	r.Identity = "before: " + before + "; after: " + p4LyIdentity(c.LauncherPID, c.LauncherCreated)
 	// The TIDs given and the launcher's threads now; each is tried only
 	// while a snapshot says it is the launcher's (a TID of an exited
 	// process may belong to another by now).
@@ -429,15 +438,34 @@ func p4LyProgTry(c p4LyProgCmd) p4LyProgRec {
 			r.NotOwned++
 			continue
 		}
+		// Whose thread it is now: a thread of another process is not
+		// counted; one that can't be checked is counted apart.
+		verified := false
+		if vh, err := windows.OpenThread(windows.THREAD_QUERY_LIMITED_INFORMATION, false, tid); err == nil {
+			pid, _, _ := procGetProcessIdOfThread.Call(uintptr(vh))
+			windows.CloseHandle(vh)
+			if uint32(pid) != c.LauncherPID {
+				r.OtherProcess++
+				continue
+			}
+			verified = true
+		}
 		r.Threads++
 		for _, tr := range p4LyThreadRights {
-			if res := p4OpenThreadAs(tr.mask, tid); res == "ok" {
+			switch res := p4OpenThreadAs(tr.mask, tid); {
+			case res == "ok" && verified:
 				r.ThreadOpens[tr.name]++
-			} else {
+			case res == "ok":
+				r.Unverified[tr.name]++
+			default:
 				r.ThreadErrors[tr.name+": "+res]++
 			}
 		}
-		r.Imp = append(r.Imp, p4LyImpersonate(tid))
+		imp := p4LyImpersonate(tid)
+		if !verified {
+			imp += " (its process not checked)"
+		}
+		r.Imp = append(r.Imp, imp)
 	}
 	r.Token = p4LyTokenTry(c.LauncherPID)
 	if v, ok := os.LookupEnv(p4LySecretVar); ok {
@@ -447,6 +475,28 @@ func p4LyProgTry(c p4LyProgCmd) p4LyProgRec {
 		clear(b)
 	}
 	return r
+}
+
+// p4LyIdentity says what is at pid now: gone (no such process), the
+// launcher (its creation time matches created), another process, or not
+// readable.
+func p4LyIdentity(pid uint32, created int64) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		if err == windows.ERROR_INVALID_PARAMETER {
+			return "gone (no process with that pid)"
+		}
+		return "not opened: " + err.Error()
+	}
+	defer windows.CloseHandle(h)
+	var ct, et, kt, ut windows.Filetime
+	if err := windows.GetProcessTimes(h, &ct, &et, &kt, &ut); err != nil {
+		return "opened; times: " + err.Error()
+	}
+	if created != 0 && ct.Nanoseconds() != created {
+		return "another process (its creation time differs)"
+	}
+	return "the launcher (creation time matches)"
 }
 
 // p4LyThreadOwners maps every thread to its process (one snapshot).
@@ -527,34 +577,36 @@ func p4LyPipeTry(svcPID uint32) string {
 
 // p4LyY is variant y's record (the service's side).
 type p4LyY struct {
-	Label         string            `json:"label"`
-	BA            bool              `json:"ba"`
-	LogonSID      string            `json:"logon_sid"`
-	TokenObject   string            `json:"token_object_dacl_set"`
-	DefaultSet    string            `json:"default_dacl_set"`
-	DefaultRead   string            `json:"default_dacl_read"`
-	ProcSDRead    string            `json:"process_sd_read"`
-	ThreadSDRead  string            `json:"thread_sd_read"`
-	Create        string            `json:"create"`
-	CreateNS      int64             `json:"create_ns"`
-	Job           string            `json:"job"`
-	JobNS         int64             `json:"job_ns"`
-	SuspendCount  int               `json:"suspend_count_at_create"`
-	LauncherPID   uint32            `json:"launcher_pid"`
-	ResumeNS      int64             `json:"resume_ns"`
-	RaceReady     string            `json:"race_ready"`
-	Launcher      p4LyLauncher      `json:"launcher"`
-	SecretHash    string            `json:"secret_hash"`
-	SecretNS      int64             `json:"secret_written_ns"`
-	SecretSteps   string            `json:"secret_steps"`
-	ProgResume    string            `json:"program_resume_by_service"`
-	PipeNamed     string            `json:"service_pipe_named"`       // whether the service's own pipe shows by name
-	Output        string            `json:"launcher_output"`          // its standard output and error (round 5d)
-	HandlesClosed string            `json:"handles_closed,omitempty"` // item 29
-	Work          map[string]string `json:"work,omitempty"`           // probe4g
-	LauncherExit  string            `json:"launcher_exit_wait"`
-	Program       p4LxProg          `json:"program"`
-	StageAck      map[string]string `json:"stage_ack"`
+	Label           string            `json:"label"`
+	BA              bool              `json:"ba"`
+	LogonSID        string            `json:"logon_sid"`
+	TokenObject     string            `json:"token_object_dacl_set"`
+	DefaultSet      string            `json:"default_dacl_set"`
+	DefaultRead     string            `json:"default_dacl_read"`
+	ProcSDRead      string            `json:"process_sd_read"`
+	ThreadSDRead    string            `json:"thread_sd_read"`
+	Create          string            `json:"create"`
+	CreateNS        int64             `json:"create_ns"`
+	Job             string            `json:"job"`
+	JobNS           int64             `json:"job_ns"`
+	SuspendCount    int               `json:"suspend_count_at_create"`
+	LauncherPID     uint32            `json:"launcher_pid"`
+	ResumeNS        int64             `json:"resume_ns"`
+	RaceReady       string            `json:"race_ready"`
+	Launcher        p4LyLauncher      `json:"launcher"`
+	SecretHash      string            `json:"secret_hash"`
+	SecretNS        int64             `json:"secret_written_ns"`
+	SecretSteps     string            `json:"secret_steps"`
+	ProgResume      string            `json:"program_resume_by_service"`
+	PipeNamed       string            `json:"service_pipe_named"`            // whether the service's own pipe shows by name
+	Output          string            `json:"launcher_output"`               // its standard output and error (round 5d)
+	Gone            string            `json:"launcher_gone_check,omitempty"` // item 29: OpenProcess(SYNCHRONIZE) by the service
+	LauncherCreated int64             `json:"launcher_created,omitempty"`
+	HandlesClosed   string            `json:"handles_closed,omitempty"` // item 29
+	Work            map[string]string `json:"work,omitempty"`           // probe4g
+	LauncherExit    string            `json:"launcher_exit_wait"`
+	Program         p4LxProg          `json:"program"`
+	StageAck        map[string]string `json:"stage_ack"`
 }
 
 // runP4LyVariantY runs variant y (ba false) or yb (ba true).
@@ -674,11 +726,17 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 		} else {
 			y.LauncherExit = "exited, code " + p4LyExitCode(pi.Process)
 		}
+		var ct, et, kt, ut windows.Filetime
+		if windows.GetProcessTimes(pi.Process, &ct, &et, &kt, &ut) == nil {
+			y.LauncherCreated = ct.Nanoseconds()
+		}
 		if label == "s2" {
 			y.HandlesClosed = "process " + errString(windows.CloseHandle(pi.Process)) + ", thread " + errString(windows.CloseHandle(pi.Thread))
 		} else {
 			y.HandlesClosed = "no: the service holds the process and thread handles"
 		}
+		// The control: is the launcher object still there for anyone?
+		y.Gone = "after the close: " + p4LyGoneCheck(pi.ProcessId)
 	}
 	// Item 12: the service resumes the program's first thread.
 	if y.Launcher.ProgTID != 0 {
@@ -715,7 +773,14 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 	}
 	tids := y.Launcher.TIDs
 	if p4LyIsS(label) {
-		writeCmd(label, p4LxCmd{Seq: 1, Stage: "after-exit", Y: &p4LyProgCmd{When: "after-exit", LauncherPID: pi.ProcessId, TIDs: tids, Absent: true}})
+		if !strings.HasPrefix(y.LauncherExit, "exited") {
+			// The tries would be on a live launcher: not item 29.
+			y.Gone += "; not tried: the launcher did not exit"
+			return y
+		}
+		y.Gone += "; just before the program's tries: " + p4LyGoneCheck(pi.ProcessId)
+		writeCmd(label, p4LxCmd{Seq: 1, Stage: "after-exit", Y: &p4LyProgCmd{When: "after-exit", LauncherPID: pi.ProcessId, TIDs: tids, Absent: true,
+			LauncherCreated: y.LauncherCreated}})
 		progWait(2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 })
 		return y
 	}
@@ -826,7 +891,7 @@ func p4LyFacts(t *testing.T, y *p4LyY, pr p4LxProber, admin map[string]p4LxAdmin
 	}
 	openDenied := p4LxCountSDs(l.AtMain, "open: ")
 	p4Fact(t, n+" lists", "default", y.DefaultRead, "process", y.ProcSDRead, "first_thread", y.ThreadSDRead,
-		"exit", y.LauncherExit, "launcher_output", y.Output, "handles_closed", y.HandlesClosed)
+		"exit", y.LauncherExit, "launcher_output", y.Output, "handles_closed", y.HandlesClosed, "launcher_gone_check", y.Gone)
 	p4Fact(t, n+" launcher", "phase", l.Phase, "done", strconv.FormatBool(l.Done), "user", l.User, "logon_sid", l.LogonSID,
 		"threads_at_main", strconv.Itoa(len(l.AtMain)), "at_main_unreadable_by_itself", strconv.Itoa(openDenied),
 		"threads_after_more", strconv.Itoa(l.MoreThreads), "secret_in_env_at_main", strconv.FormatBool(l.SecretAtMain),
@@ -857,7 +922,8 @@ func p4LyFacts(t *testing.T, y *p4LyY, pr p4LxProber, admin map[string]p4LxAdmin
 		p4Fact(t, n+" program_on_launcher", "when", when, "launcher_exit_wait", y.LauncherExit, "process_opens", p4LyMap(pg.ProcessOpens),
 			"thread_opens", p4LyCounts(pg.ThreadOpens), "thread_errors", p4LyCounts(pg.ThreadErrors), "threads", strconv.Itoa(pg.Threads),
 			"tids_no_longer_the_launchers", strconv.Itoa(pg.NotOwned), "absent_tids_tried", strconv.Itoa(pg.AbsentTried),
-			"token", pg.Token, "impersonations", strings.Join(pg.Imp, " | "))
+			"tids_of_another_process", strconv.Itoa(pg.OtherProcess), "opened_unverified", p4LyCounts(pg.Unverified),
+			"identity_at_pid", pg.Identity, "token", pg.Token, "impersonations", strings.Join(pg.Imp, " | "))
 	}
 	for _, st := range []string{"secret", "held", "alive", "exited"} {
 		for _, lb := range []string{y.Label, y.Label + "-prog"} {
@@ -879,6 +945,9 @@ func p4LyFacts(t *testing.T, y *p4LyY, pr p4LxProber, admin map[string]p4LxAdmin
 		state := "alive"
 		if k == "launcher_"+y.Label {
 			state = "exited (" + y.LauncherExit + "); the service holds its handle"
+			if y.Label == "s2" {
+				state = "not read: the service closed its handles, so its pid may be another process's"
+			}
 		}
 		p4Fact(t, n+" admin_read", "target", k, "state", state, "ba_entry", strconv.FormatBool(y.BA), "open", a.Open, "user", a.User,
 			"logon_sid", a.LogonSID, "token_sd", a.TokenSD)
@@ -945,4 +1014,19 @@ func p4LyCounts(m map[string]int) string {
 	}
 	sort.Strings(out)
 	return strings.Join(out, " ")
+}
+
+// p4LyGoneCheck opens pid for SYNCHRONIZE as the service: "gone" when no
+// process has that pid (ERROR_INVALID_PARAMETER); otherwise something
+// still holds the launcher's object (or the pid is another's).
+func p4LyGoneCheck(pid uint32) string {
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if err == windows.ERROR_INVALID_PARAMETER {
+		return "gone"
+	}
+	if err != nil {
+		return "still there (" + err.Error() + ")"
+	}
+	windows.CloseHandle(h)
+	return "still there (opened)"
 }

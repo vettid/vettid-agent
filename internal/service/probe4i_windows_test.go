@@ -124,8 +124,8 @@ func (o *p4LyOutput) get() string {
 			return "(nothing)"
 		}
 		return fmt.Sprintf("%q", s)
-	default:
-		return "still open (the launcher, or a child of it, holds the pipe)"
+	case <-time.After(2 * time.Second):
+		return "still open after 2 s (the launcher, or a child of it, holds the pipe)"
 	}
 }
 
@@ -186,14 +186,21 @@ func p4LyProcsUnder(t *testing.T, dir string) {
 	e.Size = uint32(unsafe.Sizeof(e))
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
 		entries = append(entries, e)
-		if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, e.ProcessID); err != nil {
-			plain[e.ProcessID] = err.Error()
-		} else {
-			plain[e.ProcessID] = "ok"
-			windows.CloseHandle(h)
+		var res []string
+		for _, r := range []struct {
+			name string
+			mask uint32
+		}{{"query_limited", windows.PROCESS_QUERY_LIMITED_INFORMATION}, {"terminate", windows.PROCESS_TERMINATE}} {
+			if h, err := windows.OpenProcess(r.mask, false, e.ProcessID); err != nil {
+				res = append(res, r.name+" "+err.Error())
+			} else {
+				res = append(res, r.name+" ok")
+				windows.CloseHandle(h)
+			}
 		}
+		plain[e.ProcessID] = strings.Join(res, ", ")
 	}
-	_ = setPrivilege(tok, "SeDebugPrivilege", true)
+	debug += "; again: " + errString(setPrivilege(tok, "SeDebugPrivilege", true))
 	found := 0
 	for _, en := range entries {
 		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, en.ProcessID)

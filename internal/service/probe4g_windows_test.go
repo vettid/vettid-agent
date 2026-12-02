@@ -3,8 +3,10 @@
 package service
 
 // AGENT-PLAN §6 A3.10c, the fifth round's last part (5b-2), on variant
-// y's path (probe4f) without the administrators' entry: variants wa, wap
-// and wb differ only in the program's restricted token:
+// y's flow (probe4f) with z's lists (round 5d; y's lists did not run):
+// variants wa, wap and wb differ only in the program's restricted token.
+// On z's lists the program can reach its launcher (item 17), so what a
+// program does here may go through the launcher's token too:
 //
 //   - wb: today's: privileges removed, INTERACTIVE deny-only, no
 //     restricting SID (the lead's option b);
@@ -311,7 +313,7 @@ func p4LwFacts(t *testing.T, y *p4LyY) {
 	n := "launcher " + y.Label
 	kind := map[string]string{"wa": "the logon SID as the restricting SID", "wap": "logon SID, Everyone, Users and RESTRICTED as restricting SIDs", "wb": "today's: INTERACTIVE deny-only, no restricting SID"}[y.Label]
 	l := y.Launcher
-	p4Fact(t, n+" token", "kind", kind, "program_start", l.ProgStart, "program_ran", strconv.FormatBool(y.Program.LogonSID != ""),
+	p4Fact(t, n+" token", "kind", kind, "lists", "z's (the program can reach its launcher, item 17)", "program_start", l.ProgStart, "program_ran", strconv.FormatBool(y.Program.LogonSID != ""),
 		"program_acks", strconv.Itoa(y.Program.Ack))
 	p4Fact(t, n+" launcher_creates", "who", "the launcher (logon #2, unrestricted)", "results", p4LyMap(l.Creates))
 	p4Fact(t, n+" service_work", "results", p4LyMap(y.Work))
