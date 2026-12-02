@@ -117,6 +117,9 @@ type Vault struct {
 	// mailbox after pairing with this error (for example 403
 	// token_revoked).
 	DepositError *RelayError
+	// CollectError, if set, answers the device's collects with this
+	// error (for example 401 timestamp_stale).
+	CollectError *RelayError
 	// sessionJSON is the device's current access session as vault.status
 	// names it to an agent (VAULT-MESSAGING 0.41.0 §10.2): the first
 	// session of the approval, or the last device.session.granted sent.
@@ -621,6 +624,13 @@ func (v *Vault) SetDepositError(e *RelayError) {
 	v.DepositError = e
 }
 
+// SetCollectError sets CollectError while the vault runs.
+func (v *Vault) SetCollectError(e *RelayError) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.CollectError = e
+}
+
 // RekeyResps returns how many hs.resp the vault's rekeys received
 // (a repeated one is counted and ignored).
 func (v *Vault) RekeyResps() int {
@@ -755,6 +765,13 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"msg_id": "d" + strconv.FormatInt(time.Now().UnixNano(), 10)})
 	case r.Method == http.MethodGet && p == "/v1/mailbox":
+		v.mu.Lock()
+		fail := v.CollectError
+		v.mu.Unlock()
+		if fail != nil {
+			relayError(w, fail.Status, fail.Code)
+			return
+		}
 		v.collect(w, r)
 	case r.Method == http.MethodDelete && strings.HasPrefix(p, "/v1/mailbox/"):
 		id := strings.TrimPrefix(p, "/v1/mailbox/")

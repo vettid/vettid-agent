@@ -644,3 +644,22 @@ func TestRunLoop(t *testing.T) {
 	}
 	mustPresent(t, e, gid(1))
 }
+
+// TestRefreshClockWrong: a leash.status.get the relay refused while it
+// refuses this computer's timestamps is clock_wrong, not
+// vault_unreachable; once that clears it is vault_unreachable again.
+func TestRefreshClockWrong(t *testing.T) {
+	e := newEnv(t)
+	e.f.mu.Lock()
+	e.f.err, e.f.clockStale = errors.New("down"), true
+	e.f.mu.Unlock()
+	if err := e.m.refresh(context.Background(), gid(1)); !errors.Is(err, access.ErrClockWrong) {
+		t.Fatalf("stale: %v", err)
+	}
+	e.f.mu.Lock()
+	e.f.clockStale = false
+	e.f.mu.Unlock()
+	if err := e.m.refresh(context.Background(), gid(1)); !errors.Is(err, access.ErrUnreachable) {
+		t.Fatalf("cleared: %v", err)
+	}
+}
