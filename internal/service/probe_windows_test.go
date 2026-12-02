@@ -918,7 +918,10 @@ func removeService(t *testing.T, m *mgr.Mgr, s *mgr.Service, name, sid string) {
 		}
 	}
 	if err := tryDeleteProfile(sid, 10*time.Second); err != nil {
-		t.Logf("the profile of %s (%s) is left behind: %v", name, sid, err)
+		t.Logf("the profile of %s (%s) is left behind for now, retried after the tests: %v", name, sid, err)
+		leftProfilesMu.Lock()
+		leftProfiles = append(leftProfiles, sid)
+		leftProfilesMu.Unlock()
 	}
 }
 
