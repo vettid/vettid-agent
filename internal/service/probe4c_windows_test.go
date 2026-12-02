@@ -220,8 +220,10 @@ type p4LxResult struct {
 	ProberLauncherPID uint32            `json:"prober_launcher_pid"`
 	AdminTargets      map[string]uint32 `json:"admin_targets"`
 	Admin             string            `json:"admin_wait"`
-	// X is the third round's variant (probe4d).
+	// X is the third round's variant (probe4d); Z the fifth round's
+	// (probe4e).
 	X *p4LxX `json:"x,omitempty"`
+	Z *p4LzZ `json:"z,omitempty"`
 }
 
 // p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
@@ -465,7 +467,7 @@ func p4LxWait[T any](path string, d time.Duration, ok func(T) bool) (T, bool) {
 // start the program 2c-style and wait; s first sets its own token's
 // default DACL.
 func runP4LxLauncher() int {
-	if *p4Phase == "x" || *p4Phase == "xm" {
+	if *p4Phase == "x" || *p4Phase == "xm" || *p4Phase == "z" {
 		return runP4LxLauncherX()
 	}
 	self := windows.GetCurrentProcessToken()
@@ -915,10 +917,14 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		writeCmd(v, p4LxCmd{Seq: 2, Stage: "end", End: true})
 	}
 	// The third round's variant x (probe4d).
-	r.X = runP4LxVariantX(p4LxSvcEnv{c: c, ua: ua, desk: desk, svcSID: svcSID, cmdDir: cmdDir, args: args,
+	lxEnv := p4LxSvcEnv{c: c, ua: ua, desk: desk, svcSID: svcSID, cmdDir: cmdDir, args: args,
 		keep:     func(pi windows.ProcessInformation, job windows.Handle) { alive = append(alive, live{pi, job}) },
 		folder:   func(path string) { folders = append(folders, path) },
-		writeCmd: writeCmd, stage: proberStage, start: proberStart, proberDir: filepath.Dir(proberOut)})
+		writeCmd: writeCmd, stage: proberStage, start: proberStart, proberDir: filepath.Dir(proberOut)}
+	r.X = runP4LxVariantX(lxEnv)
+	// The fifth round's variant z (probe4e): LogonUser and
+	// CreateProcessAsUser.
+	r.Z = runP4LzVariantZ(lxEnv)
 	// The administrator (the test) reads the tokens of logon #1's launcher
 	// and program and of each variant's launcher while they are alive:
 	// after every stage (c), before the prober ends and the jobs are ended.
@@ -1163,6 +1169,10 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		sshPort = p4LxSSHServer(t, keyPub)
 	}
 	p4Fact(t, "launcher x tools_found", "paths", fmt.Sprint(toolPaths), "key", strconv.FormatBool(keyFile != ""), "ssh_server_port", strconv.Itoa(sshPort))
+	// MaxLoaderThreads=1 for variant xm's image, set here (elevated): the
+	// service's account cannot write Image File Execution Options.
+	ifeo, ifeoUndo := p4LxSetMaxLoaderThreads(p4LxXMImage)
+	t.Cleanup(func() { p4Fact(t, "launcher xm ifeo_admin", "set", ifeo, "removed", ifeoUndo()) })
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
 		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID,
 			Ready: ready, Done: adminDone, Wait: 40 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort}, during)
@@ -1401,5 +1411,10 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	}
 	// The third round (probe4d): variant x, and the tools' control.
 	p4LxXFacts(t, r.X, pr, admin, p4LxToolsControl(t, toolPaths, keyFile, sshPort), tag)
+	xLogon := ""
+	if r.X != nil {
+		xLogon = r.X.Launcher.LogonSID
+	}
+	p4LzFacts(t, r.Z, pr, xLogon)
 	p4Sweep(t, "launcher", ua.SID)
 }

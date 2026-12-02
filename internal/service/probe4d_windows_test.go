@@ -329,6 +329,15 @@ func p4LxTool(dir string, env []string, exe string, args ...string) string {
 // p4LxToolAll is p4LxTool with the whole of standard output and error
 // (up to 3000 bytes each).
 func p4LxToolAll(dir string, env []string, exe string, args ...string) string {
+	return p4LxToolOut(dir, env, exe, false, args...)
+}
+
+// p4LxToolAllTail is p4LxToolAll keeping the last 3000 bytes of each.
+func p4LxToolAllTail(dir string, env []string, exe string, args ...string) string {
+	return p4LxToolOut(dir, env, exe, true, args...)
+}
+
+func p4LxToolOut(dir string, env []string, exe string, tail bool, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, args...)
@@ -339,7 +348,11 @@ func p4LxToolAll(dir string, env []string, exe string, args ...string) string {
 	err := cmd.Run()
 	cut := func(b []byte) string {
 		if len(b) > 3000 {
-			b = b[:3000]
+			if tail {
+				b = b[len(b)-3000:]
+			} else {
+				b = b[:3000]
+			}
 		}
 		return strconv.Quote(string(b))
 	}
@@ -399,6 +412,11 @@ func p4LxRunTools(tl p4LxTools) map[string]string {
 			"import tempfile,os,sys\nprint('mkdtemp in',os.getcwd(),flush=True)\nd=tempfile.mkdtemp(dir='.')\nprint('made',d,flush=True)\nopen(os.path.join(d,'f'),'w').write('x')\nopen('"+n+"-made.txt','w').write(os.path.basename(d))\nprint('done',flush=True)")
 		if bb, err := os.ReadFile(mk); err == nil {
 			out[n+"_dir"] = filepath.Join(tl.Dir, strings.TrimSpace(string(bb)))
+		} else {
+			// The same, with fault handler and verbose imports; the end of
+			// standard error is kept.
+			out[n+"_diag"] = p4LxToolAllTail(tl.Dir, append(append([]string{}, env...), "PYTHONVERBOSE=1", "PYTHONFAULTHANDLER=1"), p, "-X", "faulthandler", "-c",
+				"import tempfile,os,sys\nprint('mkdtemp in',os.getcwd(),flush=True)\nd=tempfile.mkdtemp(dir='.')\nprint('made',d,flush=True)")
 		}
 	}
 	if p := tl.Paths["ssh-keygen"]; p != "" && tl.Key != "" {
@@ -527,14 +545,14 @@ func runP4LxLauncherX() int {
 	dir := filepath.Dir(*p4Out)
 	var held windows.ProcessInformation
 	var restricted windows.Token
-	if *p4Phase == "x" { // xm: the threads only, no program
+	if *p4Phase != "xm" { // xm: the threads only, no program
 		restricted, rec.Restricted, _ = restrictedForService(*p4SvcSID)
 	}
 	if restricted != 0 {
 		rec.ProgDefaultDACL = setTokenDefaultDACLLogon(restricted, rec.LogonSID)
-		out := filepath.Join(dir, "launcherx-prog-x.json")
-		pi, err := startSuspended(restricted, *p4Exe, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=launcherx-prog -p4-out="%s" -p4-exe="%s" -p4-label=x`,
-			out, *p4Exe), "")
+		out := filepath.Join(dir, "launcherx-prog-"+*p4Label+".json")
+		pi, err := startSuspended(restricted, *p4Exe, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=launcherx-prog -p4-out="%s" -p4-exe="%s" -p4-label=%s`,
+			out, *p4Exe, *p4Label), "")
 		restricted.Close()
 		if err != nil {
 			rec.ProgStart = err.Error()
@@ -1431,9 +1449,8 @@ func runP4LxVariantXM(e p4LxSvcEnv) *p4LxXM {
 	if xm.Copy != "ok" {
 		return xm
 	}
-	var undo func() string
-	xm.IFEO, undo = p4LxSetMaxLoaderThreads(p4LxXMImage)
-	defer func() { xm.IFEORemoved = undo() }()
+	// Set by the elevated test (the service's account cannot); read here.
+	xm.IFEO, xm.IFEORemoved = p4LxReadMaxLoaderThreads(), "by the test, after the run"
 	if xm.IFEO != "ok" {
 		return xm
 	}
