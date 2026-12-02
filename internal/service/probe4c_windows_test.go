@@ -1,0 +1,940 @@
+//go:build windows
+
+package service
+
+// AGENT-PLAN §6 A3.10c, the launcher subtest of the second round. The
+// launcher is created by seclogon with the runner user's default DACL, so
+// until it is locked a process of an earlier logon of the same runner
+// might open it (or a thread made before the lock) and act under the new
+// logon. This measures that window and the ways to close it:
+//
+//   - A logon-#1 restricted program (the prober) is told, through a command
+//     file the service writes, to open logon #2's launcher (process:
+//     VM_READ|VM_WRITE|DUP_HANDLE|QUERY_INFORMATION and WRITE_DAC|
+//     READ_CONTROL; threads: SET_CONTEXT|SUSPEND_RESUME) at three stages:
+//     (a) right after CreateProcessWithLogonW (CREATE_SUSPENDED) returns,
+//     the launcher held suspended; (b) after the service set the process's
+//     and first thread's DACLs through its own handles; (c) after resume
+//     and the launcher's own lock. Handles it got at (a) are kept and tried
+//     again (a VM read, a thread suspend and resume) at (b) and (c). At (c)
+//     it also tries the launcher's program (2c-style).
+//   - Three logon-#2 variants: p (the service sets the process and thread
+//     DACLs only), t (also the launcher token's default DACL, through
+//     OpenProcessToken on the process handle, before resume), s (the Go
+//     launcher sets its own token's default DACL first thing). Each
+//     launcher makes threads after its lock; the prober counts how many of
+//     its threads it may open for SET_CONTEXT.
+//   - The service's handles' granted access (NtQueryObject), whether the
+//     launcher really was suspended, the time from the create to the DACL
+//     set (window_ms, the prober's hold left out), and whether the service
+//     can read the launcher's logon SID from its token (by handle and by
+//     pid) instead of trusting the launcher's report; and the program's.
+//   - In variant p, a file the run creates in a folder that grants only the
+//     service, SYSTEM, administrators and logon #2, without and with an
+//     inheritable OWNER RIGHTS entry: whether logon #1 (the file's owner's
+//     user) may open it by path for WRITE_DAC|READ_CONTROL, rewrite its DACL
+//     and read it.
+//   - COM local-server activation: the positive control by an ordinary
+//     standard user (seclogon, interactive logon with profile, outside any
+//     job), then the run's program.
+//
+// Facts are logged as "probe4 launcher… key=\"value\" …"; only the positive
+// controls that decide are asserted.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+var (
+	procSuspendThread = windows.NewLazySystemDLL("kernel32.dll").NewProc("SuspendThread")
+	procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
+)
+
+// p4LxVariants are the logon-#2 launches, in order.
+var p4LxVariants = []string{"p", "t", "s"}
+
+// p4LxCmd is what the service asks the prober or a program to do.
+type p4LxCmd struct {
+	Seq     int        `json:"seq"`
+	Stage   string     `json:"stage"`
+	Targets []p4Target `json:"targets,omitempty"`
+	Hold    bool       `json:"hold,omitempty"`  // prober: open and keep handles to the targets
+	Files   []string   `json:"files,omitempty"` // prober: the owner's rights; program: create
+	CLSID   string     `json:"clsid,omitempty"` // program: the COM activation to try
+	End     bool       `json:"end,omitempty"`
+}
+
+// p4LxHeld is what a handle the prober opened at stage (a) still does.
+type p4LxHeld struct {
+	ProcessOpen   string `json:"process_open,omitempty"` // at the stage it was opened
+	ThreadOpen    string `json:"thread_open,omitempty"`
+	VMRead        string `json:"vm_read"`
+	SuspendResume string `json:"thread_suspend_resume"`
+}
+
+// p4LxFile is what the prober could do to a file of logon #2's.
+type p4LxFile struct {
+	Read         string `json:"read"`
+	WriteDACRead string `json:"write_dac_read_control"`
+	Rewrite      string `json:"rewrite,omitempty"`
+	ReadAfter    string `json:"read_after,omitempty"`
+}
+
+// p4LxProber is the logon-#1 prober's record.
+type p4LxProber struct {
+	PID      uint32                 `json:"pid"`
+	TID      uint32                 `json:"tid"`
+	User     string                 `json:"user"`
+	LogonSID string                 `json:"logon_sid"`
+	Ack      int                    `json:"ack"`
+	Probes   map[string]p4OpenProbe `json:"probes"` // stage/label
+	Held     map[string]p4LxHeld    `json:"held"`   // stage/label
+	Files    map[string]p4LxFile    `json:"files"`  // stage/folder
+}
+
+// p4LxProg is a logon-#2 program's record.
+type p4LxProg struct {
+	PID       uint32                 `json:"pid"`
+	TID       uint32                 `json:"tid"`
+	User      string                 `json:"user"`
+	LogonSID  string                 `json:"logon_sid"`
+	ProcessSD string                 `json:"process_sd_as_created"`
+	ThreadSD  string                 `json:"thread_sd_as_created"`
+	Ack       int                    `json:"ack"`
+	Files     map[string]string      `json:"files"` // folder: create result
+	COM       string                 `json:"com,omitempty"`
+	Probes    map[string]p4OpenProbe `json:"probes"`
+}
+
+// p4LxLauncher is a launcher's record.
+type p4LxLauncher struct {
+	Phase              string `json:"phase"`
+	PID                uint32 `json:"pid"`
+	User               string `json:"user"`
+	LogonSID           string `json:"logon_sid"`
+	SelfDefaultDACL    string `json:"self_default_dacl,omitempty"`
+	ThreadsAtStart     int    `json:"threads_at_start"`
+	DefaultDACL        string `json:"default_dacl"`
+	ProcessSDAtStart   string `json:"process_sd_at_start"`
+	ThreadSDAtStart    string `json:"thread_sd_at_start"`
+	LockTID            uint32 `json:"lock_tid,omitempty"`
+	Lock               string `json:"lock,omitempty"`
+	ProcessSDAfterLock string `json:"process_sd_after_lock,omitempty"`
+	ThreadsAfter       int    `json:"threads_after,omitempty"`
+	Restricted         string `json:"restricted_token"`
+	ProgDefaultDACL    string `json:"program_default_dacl_2c,omitempty"`
+	ProgStart          string `json:"program_start"`
+	ProgPID            uint32 `json:"program_pid,omitempty"`
+	ProgTID            uint32 `json:"program_tid,omitempty"`
+	Done               bool   `json:"done"`
+}
+
+// p4LxVariant is the service's side of one logon-#2 launch.
+type p4LxVariant struct {
+	Create             string            `json:"create"`
+	SuspendedAtCreate  string            `json:"suspended_at_create"`
+	ProcessGranted     string            `json:"process_handle_granted"`
+	ThreadGranted      string            `json:"thread_handle_granted"`
+	ProcessSDAsCreated string            `json:"process_sd_as_created"`
+	ThreadSDAsCreated  string            `json:"thread_sd_as_created"`
+	TokenViaHandle     string            `json:"token_logon_sid_via_handle"`
+	TokenViaPID        string            `json:"token_logon_sid_via_pid"`
+	TokenAdjustDefault string            `json:"token_adjust_default_open"`
+	LogonSIDUsed       string            `json:"logon_sid_used"`
+	SetProcessDACL     string            `json:"set_process_dacl"`
+	SetThreadDACL      string            `json:"set_thread_dacl"`
+	SetTokenDefault    string            `json:"set_token_default_dacl,omitempty"`
+	ProcessSDAfterB    string            `json:"process_sd_after_b"`
+	ThreadSDAfterB     string            `json:"thread_sd_after_b"`
+	WindowMS           int64             `json:"window_ms"`
+	HoldMS             int64             `json:"stage_a_hold_ms"`
+	StageAck           map[string]string `json:"stage_ack"`
+	Launcher           p4LxLauncher      `json:"launcher"`
+	Program            p4LxProg          `json:"program"`
+	TokenViaPIDAfter   string            `json:"token_logon_sid_via_pid_after_c"`
+	ProgramToken       string            `json:"program_token_via_pid"`
+	FileSDDL           map[string]string `json:"file_sddl_as_created,omitempty"`
+}
+
+// p4LxResult is the launcher subtest's service record.
+type p4LxResult struct {
+	Setup          string                  `json:"setup"`
+	ProberStart    string                  `json:"prober_start"`
+	ProberLauncher p4LxLauncher            `json:"prober_launcher"`
+	Prober         p4LxProber              `json:"prober"`
+	Variants       map[string]*p4LxVariant `json:"variants"`
+	Folders        map[string]string       `json:"folders"`     // name: create result
+	FolderSDDL     map[string]string       `json:"folder_sddl"` // name: as created
+	Cleanup        string                  `json:"cleanup"`
+}
+
+// p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
+// the inheritable OWNER RIGHTS entry).
+func p4LxFolder(kind, tag string) string { return "launcherx-" + kind + "-" + tag }
+
+// p4LxDACL is the launch lock: logon SID and SYSTEM all, the service
+// SYNCHRONIZE, READ_CONTROL, query-limited and terminate, and an OWNER
+// RIGHTS entry that leaves the owner SYNCHRONIZE and query-limited only
+// (0x1000 on a process, 0x800 on a thread).
+func p4LxDACL(logon, svcSID string, thread bool) (*windows.ACL, error) {
+	ow, sv := uint32(0x101000), uint32(0x121001)
+	if thread {
+		ow, sv = 0x100800, 0x120801
+	}
+	sd, err := windows.SecurityDescriptorFromString(fmt.Sprintf("D:P(A;;0x1fffff;;;%s)(A;;0x1fffff;;;SY)(A;;%#x;;;%s)(A;;%#x;;;OW)", logon, sv, svcSID, ow))
+	if err != nil {
+		return nil, err
+	}
+	dacl, _, err := sd.DACL()
+	return dacl, err
+}
+
+// p4LxSetDefaultDACL sets tok's default DACL to the logon SID and SYSTEM,
+// the service (0x121001: on a thread 0x1000 is THREAD_RESUME) and an OWNER
+// RIGHTS entry of 0x101000.
+func p4LxSetDefaultDACL(tok windows.Token, logon, svcSID string) string {
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;" + logon + ")(A;;GA;;;SY)(A;;0x121001;;;" + svcSID + ")(A;;0x101000;;;OW)")
+	if err != nil {
+		return err.Error()
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		return err.Error()
+	}
+	dd := struct{ acl *windows.ACL }{acl}
+	return errString(windows.SetTokenInformation(tok, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&dd)), uint32(unsafe.Sizeof(dd))))
+}
+
+// p4LxSetDACL sets h's DACL (protected) to the launch lock.
+func p4LxSetDACL(h windows.Handle, logon, svcSID string, thread bool) string {
+	dacl, err := p4LxDACL(logon, svcSID, thread)
+	if err != nil {
+		return err.Error()
+	}
+	return errString(windows.SetSecurityInfo(h, windows.SE_KERNEL_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+}
+
+// p4Granted is a handle's granted access (NtQueryObject,
+// ObjectBasicInformation).
+func p4Granted(h windows.Handle) string {
+	var b struct {
+		Attributes, GrantedAccess, HandleCount, PointerCount uint32
+		Rest                                                 [10]uint32
+	}
+	if st, _, _ := procNtQueryObject.Call(uintptr(h), 0, uintptr(unsafe.Pointer(&b)), unsafe.Sizeof(b), 0); st != 0 {
+		return fmt.Sprintf("NtQueryObject: NTSTATUS %#x", uint32(st))
+	}
+	return fmt.Sprintf("%#x", b.GrantedAccess)
+}
+
+// p4LxTokenLogon reads the logon SID of the process behind h.
+func p4LxTokenLogon(h windows.Handle) string {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY, &tok); err != nil {
+		return "OpenProcessToken: " + err.Error()
+	}
+	defer tok.Close()
+	return logonSIDOf(tok)
+}
+
+// p4LxTokenLogonPID opens pid for query-limited and reads its logon SID.
+func p4LxTokenLogonPID(pid uint32) string {
+	if pid == 0 {
+		return "no pid"
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return "OpenProcess: " + err.Error()
+	}
+	defer windows.CloseHandle(h)
+	return p4LxTokenLogon(h)
+}
+
+// p4IsLogonSID reports whether s is a logon SID.
+func p4IsLogonSID(s string) bool {
+	return strings.HasPrefix(s, "S-1-5-5-") && !strings.Contains(s, " ")
+}
+
+// p4LxSuspendResume suspends and at once resumes a thread through h.
+func p4LxSuspendResume(h windows.Handle) string {
+	prev, _, e := procSuspendThread.Call(uintptr(h))
+	if uint32(prev) == 0xffffffff {
+		return "SuspendThread: " + e.Error()
+	}
+	if _, err := windows.ResumeThread(h); err != nil {
+		return "ResumeThread: " + err.Error()
+	}
+	return fmt.Sprintf("ok (previous count %d)", uint32(prev))
+}
+
+// p4LxVMRead reads 8 bytes of the target's PEB through h.
+func p4LxVMRead(h windows.Handle) string {
+	var pbi windows.PROCESS_BASIC_INFORMATION
+	var n uint32
+	if err := windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&pbi), uint32(unsafe.Sizeof(pbi)), &n); err != nil {
+		return "query: " + err.Error()
+	}
+	var b [8]byte
+	var got uintptr
+	if err := windows.ReadProcessMemory(h, uintptr(unsafe.Pointer(pbi.PebBaseAddress)), &b[0], uintptr(len(b)), &got); err != nil {
+		return "read: " + err.Error()
+	}
+	return "ok"
+}
+
+// p4LxFileTry is what self (the prober) can do to path: read it, open it
+// for WRITE_DAC|READ_CONTROL (the owner's implicit rights), and if so
+// rewrite its DACL to grant self and read it again.
+func p4LxFileTry(path, self string) p4LxFile {
+	f := p4LxFile{Read: p4OpenFile(path)}
+	p, _ := windows.UTF16PtrFromString(path)
+	h, err := windows.CreateFile(p, windows.WRITE_DAC|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		f.WriteDACRead = err.Error()
+		return f
+	}
+	f.WriteDACRead = "ok"
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + self + ")(A;;FA;;;SY)")
+	if err != nil {
+		windows.CloseHandle(h)
+		f.Rewrite = err.Error()
+		return f
+	}
+	dacl, _, _ := sd.DACL()
+	f.Rewrite = errString(windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+	windows.CloseHandle(h)
+	if f.Rewrite == "ok" {
+		f.ReadAfter = p4OpenFile(path)
+	}
+	return f
+}
+
+// p4LxReadCmd reads a command file.
+func p4LxReadCmd(path string) (p4LxCmd, bool) {
+	var c p4LxCmd
+	bb, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(bb, &c) != nil {
+		return c, false
+	}
+	return c, true
+}
+
+// p4LxWait reads path as a T until ok holds or d passes; it returns the
+// last record read and whether ok held.
+func p4LxWait[T any](path string, d time.Duration, ok func(T) bool) (T, bool) {
+	var last T
+	for end := time.Now().Add(d); ; time.Sleep(100 * time.Millisecond) {
+		if bb, err := os.ReadFile(path); err == nil {
+			var x T
+			if json.Unmarshal(bb, &x) == nil {
+				last = x
+				if ok(x) {
+					return x, true
+				}
+			}
+		}
+		if time.Now().After(end) {
+			return last, false
+		}
+	}
+}
+
+// ===========================================================================
+// The children.
+// ===========================================================================
+
+// runP4LxLauncher is a launcher. Phase "prober" (logon #1) starts the
+// prober and waits. Phases p, t and s (logon #2) record their token and
+// descriptors, lock the process and current thread, make more threads,
+// start the program 2c-style and wait; s first sets its own token's
+// default DACL.
+func runP4LxLauncher() int {
+	self := windows.GetCurrentProcessToken()
+	rec := p4LxLauncher{Phase: *p4Phase, PID: windows.GetCurrentProcessId(), User: readTokenFacts(self).User, LogonSID: logonSIDOf(self)}
+	if *p4Phase == "s" {
+		var tok windows.Token
+		if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_QUERY, &tok); err != nil {
+			rec.SelfDefaultDACL = "OpenProcessToken: " + err.Error()
+		} else {
+			rec.SelfDefaultDACL = p4LxSetDefaultDACL(tok, rec.LogonSID, *p4SvcSID)
+			tok.Close()
+		}
+	}
+	rec.ThreadsAtStart = len(p4ThreadsOf(rec.PID))
+	rec.DefaultDACL, _ = defaultDACLString(self, rec.LogonSID)
+	rec.ProcessSDAtStart = sdOf(windows.CurrentProcess())
+	rec.ThreadSDAtStart = sdOf(windows.CurrentThread())
+	dir := filepath.Dir(*p4Out)
+	if *p4Phase != "prober" {
+		runtime.LockOSThread()
+		rec.LockTID = windows.GetCurrentThreadId()
+		rec.Lock = "process=" + p4LxSetDACL(windows.CurrentProcess(), rec.LogonSID, *p4SvcSID, false) +
+			" thread=" + p4LxSetDACL(windows.CurrentThread(), rec.LogonSID, *p4SvcSID, true)
+		rec.ProcessSDAfterLock = sdOf(windows.CurrentProcess())
+		// Threads made after the lock: each goroutine keeps its thread.
+		for i := 0; i < 4; i++ {
+			ready := make(chan struct{})
+			go func() {
+				runtime.LockOSThread()
+				close(ready)
+				select {}
+			}()
+			<-ready
+		}
+		rec.ThreadsAfter = len(p4ThreadsOf(rec.PID))
+	}
+	restricted, rs, _ := restrictedForService(*p4SvcSID)
+	rec.Restricted = rs
+	if restricted != 0 {
+		mode, out := "launcherx-prober", filepath.Join(dir, "launcherx-prober.json")
+		if *p4Phase != "prober" {
+			mode, out = "launcherx-prog", filepath.Join(dir, "launcherx-prog-"+*p4Label+".json")
+			rec.ProgDefaultDACL = setTokenDefaultDACLLogon(restricted, rec.LogonSID)
+		}
+		pi, err := startSuspended(restricted, *p4Exe, fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=%s -p4-out="%s" -p4-exe="%s" -p4-label=%s`,
+			mode, out, *p4Exe, *p4Label), "")
+		if err != nil {
+			rec.ProgStart = err.Error()
+		} else {
+			rec.ProgStart, rec.ProgPID, rec.ProgTID = "ok", pi.ProcessId, pi.ThreadId
+			_, _ = windows.ResumeThread(pi.Thread)
+			windows.CloseHandle(pi.Thread)
+			windows.CloseHandle(pi.Process)
+		}
+		restricted.Close()
+	}
+	rec.Done = true
+	_ = writeJSON(*p4Out, rec)
+	time.Sleep(20 * time.Minute)
+	return 0
+}
+
+// runP4LxProber is logon #1's restricted program: it does what each
+// command says and keeps the handles it was told to hold.
+func runP4LxProber() int {
+	runtime.LockOSThread()
+	tok := windows.GetCurrentProcessToken()
+	r := p4LxProber{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok),
+		Probes: map[string]p4OpenProbe{}, Held: map[string]p4LxHeld{}, Files: map[string]p4LxFile{}}
+	_ = writeJSON(*p4Out, r)
+	type held struct{ p, t windows.Handle }
+	hs := map[string]held{}
+	defer func() {
+		for _, h := range hs {
+			if h.p != 0 {
+				windows.CloseHandle(h.p)
+			}
+			if h.t != 0 {
+				windows.CloseHandle(h.t)
+			}
+		}
+	}()
+	cmdPath := filepath.Join(filepath.Dir(*p4Exe), "launcherx-cmd-prober.txt")
+	for end := time.Now().Add(20 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		c, ok := p4LxReadCmd(cmdPath)
+		if !ok || c.Seq <= r.Ack {
+			continue
+		}
+		for _, tg := range c.Targets {
+			key := c.Stage + "/" + tg.Label
+			if c.Hold {
+				if _, have := hs[tg.Label]; !have {
+					var h held
+					var x p4LxHeld
+					ph, err := windows.OpenProcess(windows.PROCESS_VM_READ|windows.PROCESS_VM_WRITE|windows.PROCESS_DUP_HANDLE|windows.PROCESS_QUERY_INFORMATION, false, tg.PID)
+					x.ProcessOpen = errString(err)
+					if err == nil {
+						h.p = ph
+					}
+					th, err := windows.OpenThread(windows.THREAD_SET_CONTEXT|windows.THREAD_SUSPEND_RESUME, false, tg.TID)
+					x.ThreadOpen = errString(err)
+					if err == nil {
+						h.t = th
+					}
+					hs[tg.Label] = h
+					r.Held[key] = x
+				}
+			}
+			r.Probes[key] = p4ProbeTarget(tg, r.User)
+		}
+		// What the handles held from this variant's stage (a) still do.
+		for lb, h := range hs {
+			if !strings.HasPrefix(c.Stage, lb+"-") {
+				continue
+			}
+			key := c.Stage + "/" + lb
+			x := r.Held[key]
+			x.VMRead, x.SuspendResume = "no handle", "no handle"
+			if h.p != 0 {
+				x.VMRead = p4LxVMRead(h.p)
+			}
+			if h.t != 0 {
+				x.SuspendResume = p4LxSuspendResume(h.t)
+			}
+			r.Held[key] = x
+		}
+		for _, f := range c.Files {
+			r.Files[c.Stage+"/"+filepath.Base(filepath.Dir(f))] = p4LxFileTry(f, r.User)
+		}
+		r.Ack = c.Seq
+		_ = writeJSON(*p4Out, r)
+		if c.End {
+			break
+		}
+	}
+	return 0
+}
+
+// runP4LxProg is a logon-#2 program (2c-style): it records itself, then
+// does what its commands say (create files, try a COM activation, open its
+// launcher as logon #2's control).
+func runP4LxProg() int {
+	runtime.LockOSThread()
+	tok := windows.GetCurrentProcessToken()
+	r := p4LxProg{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok),
+		ProcessSD: sdOf(windows.CurrentProcess()), ThreadSD: sdOf(windows.CurrentThread()), Files: map[string]string{}, Probes: map[string]p4OpenProbe{}}
+	_ = writeJSON(*p4Out, r)
+	cmdPath := filepath.Join(filepath.Dir(*p4Exe), "launcherx-cmd-"+*p4Label+".txt")
+	for end := time.Now().Add(20 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		c, ok := p4LxReadCmd(cmdPath)
+		if !ok || c.Seq <= r.Ack {
+			continue
+		}
+		for _, f := range c.Files {
+			r.Files[filepath.Base(filepath.Dir(f))] = errString(os.WriteFile(f, []byte("probe4 launcher run file\n"), 0o600))
+		}
+		if c.CLSID != "" {
+			r.COM = p4Run(90*time.Second, *p4Exe, "-test.run=^TestProbe4ChildHelper$", "-p4-mode=com-create", "-p4-clsid="+c.CLSID)
+		}
+		for _, tg := range c.Targets {
+			r.Probes[c.Stage+"/"+tg.Label] = p4ProbeTarget(tg, r.User)
+		}
+		r.Ack = c.Seq
+		_ = writeJSON(*p4Out, r)
+		if c.End {
+			break
+		}
+	}
+	return 0
+}
+
+// ===========================================================================
+// The service's side.
+// ===========================================================================
+
+func runP4LxSvc(c probe4Config) *p4LxResult {
+	r := &p4LxResult{Variants: map[string]*p4LxVariant{}, Folders: map[string]string{}, FolderSDDL: map[string]string{}}
+	ua := c.Users["a"]
+	desk, done, setup := p4Desktop([]string{ua.SID})
+	r.Setup = setup
+	if setup != "ok" {
+		return r
+	}
+	defer done()
+	svcSID := serviceSIDString()
+	cmdDir := filepath.Dir(c.Exe)
+	type live struct {
+		pi  windows.ProcessInformation
+		job windows.Handle
+	}
+	var alive []live
+	var cmdFiles, folders []string
+	defer func() {
+		for _, x := range alive {
+			if x.job != 0 {
+				_ = windows.TerminateJobObject(x.job, 1)
+				windows.CloseHandle(x.job)
+			}
+			windows.CloseHandle(x.pi.Process)
+			windows.CloseHandle(x.pi.Thread)
+		}
+		var errs []string
+		for _, f := range cmdFiles {
+			if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err.Error())
+			}
+		}
+		for _, f := range folders {
+			if err := os.RemoveAll(f); err != nil {
+				errs = append(errs, err.Error())
+			}
+		}
+		r.Cleanup = "ok"
+		if len(errs) > 0 {
+			r.Cleanup = strings.Join(errs, "; ")
+		}
+		// The record is written after this by Execute.
+	}()
+	writeCmd := func(label string, cmd p4LxCmd) {
+		path := filepath.Join(cmdDir, "launcherx-cmd-"+label+".txt")
+		if !strings.Contains(strings.Join(cmdFiles, "|"), path) {
+			cmdFiles = append(cmdFiles, path)
+		}
+		bb, _ := json.Marshal(cmd)
+		_ = os.WriteFile(path, bb, 0o600)
+	}
+	args := func(phase, label string) string {
+		return fmt.Sprintf(`-test.run=^TestProbe4ChildHelper$ -p4-mode=launcherx-launcher -p4-out="%s" -p4-exe="%s" -p4-svcsid=%s -p4-label=%s -p4-phase=%s`,
+			filepath.Join(ua.OutDir, "launcherx-launcher-"+label+".json"), c.Exe, svcSID, label, phase)
+	}
+
+	// Logon #1: the prober.
+	pi, job, st := p4Start(ua, c.Exe, desk, args("prober", "1"))
+	r.ProberStart = st
+	if st != "ok" {
+		return r
+	}
+	alive = append(alive, live{pi, job})
+	r.ProberLauncher, _ = p4LxWait(filepath.Join(ua.OutDir, "launcherx-launcher-1.json"), 45*time.Second, func(x p4LxLauncher) bool { return x.Done })
+	proberOut := filepath.Join(ua.OutDir, "launcherx-prober.json")
+	var ok bool
+	if r.Prober, ok = p4LxWait(proberOut, 30*time.Second, func(x p4LxProber) bool { return x.LogonSID != "" }); !ok {
+		return r
+	}
+	seq := 0
+	proberStage := func(cmd p4LxCmd) string {
+		seq++
+		cmd.Seq = seq
+		writeCmd("prober", cmd)
+		x, ok := p4LxWait(proberOut, 30*time.Second, func(x p4LxProber) bool { return x.Ack >= seq })
+		if !ok {
+			return "no ack"
+		}
+		r.Prober = x
+		return "ok"
+	}
+
+	for _, v := range p4LxVariants {
+		vr := &p4LxVariant{StageAck: map[string]string{}}
+		r.Variants[v] = vr
+		pi, job, st, created := p4StartHeld(ua, c.Exe, desk, args(v, v))
+		vr.Create = st
+		if st != "ok" {
+			continue
+		}
+		alive = append(alive, live{pi, job})
+		// Was it created suspended? Suspend once more and put it back.
+		if prev, _, e := procSuspendThread.Call(uintptr(pi.Thread)); uint32(prev) == 0xffffffff {
+			vr.SuspendedAtCreate = "SuspendThread: " + e.Error()
+		} else {
+			_, _ = windows.ResumeThread(pi.Thread)
+			vr.SuspendedAtCreate = fmt.Sprintf("previous suspend count %d", uint32(prev))
+		}
+		vr.ProcessGranted, vr.ThreadGranted = p4Granted(pi.Process), p4Granted(pi.Thread)
+		vr.ProcessSDAsCreated, vr.ThreadSDAsCreated = sdOf(pi.Process), sdOf(pi.Thread)
+		vr.TokenViaHandle = p4LxTokenLogon(pi.Process)
+		vr.TokenViaPID = p4LxTokenLogonPID(pi.ProcessId)
+		var adj windows.Token
+		adjErr := windows.OpenProcessToken(pi.Process, windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_QUERY, &adj)
+		vr.TokenAdjustDefault = errString(adjErr)
+		switch {
+		case p4IsLogonSID(vr.TokenViaHandle):
+			vr.LogonSIDUsed = vr.TokenViaHandle
+		case p4IsLogonSID(vr.TokenViaPID):
+			vr.LogonSIDUsed = vr.TokenViaPID
+		}
+		target := p4Target{Label: v, PID: pi.ProcessId, TID: pi.ThreadId}
+
+		// (a) as created, held suspended.
+		tA := time.Now()
+		vr.StageAck["a"] = proberStage(p4LxCmd{Stage: v + "-a", Targets: []p4Target{target}, Hold: true})
+		tAEnd := time.Now()
+
+		// (b) the service's lock through its own handles.
+		if vr.LogonSIDUsed == "" {
+			vr.SetProcessDACL, vr.SetThreadDACL = "no logon sid", "no logon sid"
+		} else {
+			vr.SetProcessDACL = p4LxSetDACL(pi.Process, vr.LogonSIDUsed, svcSID, false)
+			vr.SetThreadDACL = p4LxSetDACL(pi.Thread, vr.LogonSIDUsed, svcSID, true)
+			if v == "t" {
+				if adjErr != nil {
+					vr.SetTokenDefault = "no TOKEN_ADJUST_DEFAULT handle: " + adjErr.Error()
+				} else {
+					vr.SetTokenDefault = p4LxSetDefaultDACL(adj, vr.LogonSIDUsed, svcSID)
+				}
+			}
+		}
+		if adjErr == nil {
+			adj.Close()
+		}
+		tB := time.Now()
+		vr.WindowMS = (tA.Sub(created) + tB.Sub(tAEnd)).Milliseconds()
+		vr.HoldMS = tAEnd.Sub(tA).Milliseconds()
+		vr.ProcessSDAfterB, vr.ThreadSDAfterB = sdOf(pi.Process), sdOf(pi.Thread)
+		vr.StageAck["b"] = proberStage(p4LxCmd{Stage: v + "-b", Targets: []p4Target{target}})
+
+		// (c) resumed, after the launcher's own lock and its program's start.
+		_, _ = windows.ResumeThread(pi.Thread)
+		vr.Launcher, _ = p4LxWait(filepath.Join(ua.OutDir, "launcherx-launcher-"+v+".json"), 45*time.Second, func(x p4LxLauncher) bool { return x.Done })
+		progOut := filepath.Join(ua.OutDir, "launcherx-prog-"+v+".json")
+		vr.Program, _ = p4LxWait(progOut, 30*time.Second, func(x p4LxProg) bool { return x.LogonSID != "" })
+		progPID, progTID := vr.Program.PID, vr.Program.TID
+		if progPID == 0 {
+			progPID, progTID = vr.Launcher.ProgPID, vr.Launcher.ProgTID
+		}
+		vr.ProgramToken = p4LxTokenLogonPID(progPID)
+		vr.TokenViaPIDAfter = p4LxTokenLogonPID(pi.ProcessId)
+		targets := []p4Target{target}
+		if progPID != 0 {
+			targets = append(targets, p4Target{Label: v + "-prog", PID: progPID, TID: progTID})
+		}
+		vr.StageAck["c"] = proberStage(p4LxCmd{Stage: v + "-c", Targets: targets})
+
+		// Logon #2's control (its program opens its launcher); in p also the
+		// files and the COM attempt.
+		pc := p4LxCmd{Seq: 1, Stage: "ctl", Targets: []p4Target{target}}
+		var files []string
+		if v == "p" {
+			logon := vr.LogonSIDUsed
+			if logon == "" && p4IsLogonSID(vr.Launcher.LogonSID) {
+				logon = vr.Launcher.LogonSID
+			}
+			if logon != "" {
+				for _, kind := range []string{"f1", "f2"} {
+					name := p4LxFolder(kind, c.Tag)
+					path := filepath.Join(cmdDir, name)
+					sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + svcSID + ")(A;OICI;FA;;;" + logon + ")"
+					if kind == "f2" {
+						// Inherit-only, so the folder itself keeps its owner's
+						// rights; each child gets (A;;0x120000;;;OW): its owner
+						// keeps READ_CONTROL and SYNCHRONIZE, not WRITE_DAC.
+						sddl += "(A;OICIIO;0x120000;;;OW)"
+					}
+					sd, err := windows.SecurityDescriptorFromString(sddl)
+					if err != nil {
+						r.Folders[name] = err.Error()
+						continue
+					}
+					sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+					p, _ := windows.UTF16PtrFromString(path)
+					r.Folders[name] = errString(windows.CreateDirectory(p, sa))
+					if r.Folders[name] == "ok" {
+						folders = append(folders, path)
+						r.FolderSDDL[name] = p4SDDL(path)
+						files = append(files, filepath.Join(path, "run.txt"))
+					}
+				}
+			}
+			pc.Files, pc.CLSID = files, c.CLSID
+		}
+		writeCmd(v, pc)
+		wait := 30 * time.Second
+		if pc.CLSID != "" {
+			wait = 150 * time.Second
+		}
+		prog, ok := p4LxWait(progOut, wait, func(x p4LxProg) bool { return x.Ack >= 1 })
+		vr.StageAck["ctl"] = "no ack"
+		if ok {
+			vr.Program, vr.StageAck["ctl"] = prog, "ok"
+		}
+		if len(files) > 0 {
+			vr.FileSDDL = map[string]string{}
+			for _, f := range files {
+				vr.FileSDDL[filepath.Base(filepath.Dir(f))] = p4SDDL(f)
+			}
+			vr.StageAck["files"] = proberStage(p4LxCmd{Stage: v + "-files", Files: files})
+		}
+		writeCmd(v, p4LxCmd{Seq: 2, Stage: "end", End: true})
+	}
+	_ = proberStage(p4LxCmd{Stage: "end", End: true})
+	return r
+}
+
+// p4LxStdCOM runs the com-create child as u (a standard user) with an
+// interactive seclogon logon and its profile, outside any job of the
+// test's, and returns the start, its exit and the HRESULT it wrote.
+func p4LxStdCOM(u probeUser, exe, clsid, out string, wait time.Duration) (string, string, string) {
+	n, _ := windows.UTF16PtrFromString(u.Name)
+	dot, _ := windows.UTF16PtrFromString(".")
+	pw, _ := windows.UTF16PtrFromString(u.Password)
+	cl, _ := windows.UTF16FromString(`"` + exe + `" -test.run=^TestProbe4ChildHelper$ -p4-mode=com-create -p4-clsid=` + clsid + ` -p4-out="` + out + `"`)
+	dir, _ := windows.UTF16PtrFromString(filepath.Dir(exe))
+	si := &windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	var pi windows.ProcessInformation
+	if r, _, e := procCreateProcessWithLogonW.Call(uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(dot)), uintptr(unsafe.Pointer(pw)),
+		1 /* LOGON_WITH_PROFILE */, 0, uintptr(unsafe.Pointer(&cl[0])), uintptr(windows.CREATE_NO_WINDOW), 0,
+		uintptr(unsafe.Pointer(dir)), uintptr(unsafe.Pointer(si)), uintptr(unsafe.Pointer(&pi))); r == 0 {
+		return "CreateProcessWithLogonW: " + e.Error(), "", ""
+	}
+	defer windows.CloseHandle(pi.Process)
+	defer windows.CloseHandle(pi.Thread)
+	exit := ""
+	if ev, _ := windows.WaitForSingleObject(pi.Process, uint32(wait.Milliseconds())); ev != windows.WAIT_OBJECT_0 {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		exit = "did not end within " + wait.String()
+	} else {
+		var code uint32
+		_ = windows.GetExitCodeProcess(pi.Process, &code)
+		exit = fmt.Sprintf("exit %#x", code)
+	}
+	hr := "no result"
+	if bb, err := os.ReadFile(out); err == nil {
+		hr = strings.TrimSpace(string(bb))
+	}
+	return "ok", exit, hr
+}
+
+// runP4LauncherSubtest is the launcher subtest's body.
+func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string, grants, denies []string) {
+	ua := newShapedUser(t, dir, xSID, grants, denies, false)
+	su := newProbeUser(t, dir, xSID, []string{"SeInteractiveLogonRight"}, nil)
+	tag := randHex(4)
+	t.Cleanup(func() {
+		endProcessesUnder(t, dir)
+		for _, kind := range []string{"f1", "f2"} {
+			p := filepath.Join(dir, p4LxFolder(kind, tag))
+			if _, err := os.Stat(p); err == nil {
+				p4Fact(t, "launcher cleanup", "folder", p, "admin_remove", p4AdminForceRemove(t, p))
+			}
+		}
+	})
+	// COM: broad launch and access for this test only; the keys go with it.
+	launch := "O:BAG:BAD:(A;;0xb;;;WD)(A;;0xb;;;AU)(A;;0xb;;;SY)(A;;0xb;;;BA)"
+	ctlMarker := p4MarkerPath(su.OutDir, "lx-com-ctl", tag)
+	ctlCLSID := registerActivatorClass(t, p4MarkerCmd(exe, ctlMarker), launch)
+	runMarker := p4MarkerPath(ua.OutDir, "lx-com-run", tag)
+	runCLSID := registerActivatorClass(t, p4MarkerCmd(exe, runMarker), launch)
+	readMarker := func(path string) (p4Marker, bool) {
+		var mk p4Marker
+		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+			if bb, err := os.ReadFile(path); err == nil && json.Unmarshal(bb, &mk) == nil {
+				return mk, true
+			}
+		}
+		return mk, false
+	}
+	ctlStart, ctlExit, ctlHR := p4LxStdCOM(su, exe, ctlCLSID, filepath.Join(su.OutDir, "lx-com-ctl-"+tag+".txt"), 150*time.Second)
+	ctlMk, ctlOK := readMarker(ctlMarker)
+	credit := "credited"
+	if !ctlOK {
+		credit = "uncredited: the standard user's control failed (" + ctlHR + ")"
+	}
+	p4Fact(t, "launcher com_control", "user", su.SID, "start", ctlStart, "exit", ctlExit, "hresult", ctlHR,
+		"marker", strconv.FormatBool(ctlOK), "marker_user", ctlMk.User, "marker_in_job", ctlMk.InJob, "credit", credit)
+
+	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
+		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID, Wait: 17 * time.Minute}, nil)
+	r := res.Launcher
+	if r == nil {
+		t.Fatal("no launcher record")
+	}
+	pr := r.Prober
+	p4Fact(t, "launcher", "setup", r.Setup, "prober_start", r.ProberStart, "prober_launcher_logon_sid", r.ProberLauncher.LogonSID,
+		"prober_logon_sid", pr.LogonSID, "prober_user", pr.User, "prober_launcher_program", r.ProberLauncher.ProgStart, "cleanup", r.Cleanup)
+	for _, v := range p4LxVariants {
+		vr := r.Variants[v]
+		if vr == nil {
+			p4Fact(t, "launcher variant", "variant", v, "record", "none")
+			continue
+		}
+		l := vr.Launcher
+		p4Fact(t, "launcher variant", "variant", v, "create", vr.Create, "suspended_at_create", vr.SuspendedAtCreate,
+			"process_handle_granted", vr.ProcessGranted, "thread_handle_granted", vr.ThreadGranted,
+			"process_sd_as_created", vr.ProcessSDAsCreated, "thread_sd_as_created", vr.ThreadSDAsCreated,
+			"window_ms", strconv.FormatInt(vr.WindowMS, 10), "stage_a_hold_ms", strconv.FormatInt(vr.HoldMS, 10),
+			"stage_acks", fmt.Sprint(vr.StageAck))
+		p4Fact(t, "launcher service_lock", "variant", v, "set_process_dacl", vr.SetProcessDACL, "set_thread_dacl", vr.SetThreadDACL,
+			"token_adjust_default_open", vr.TokenAdjustDefault, "set_token_default_dacl", vr.SetTokenDefault,
+			"process_sd_after_b", vr.ProcessSDAfterB, "thread_sd_after_b", vr.ThreadSDAfterB)
+		p4Fact(t, "launcher logon_sid", "variant", v, "via_handle", vr.TokenViaHandle, "via_pid", vr.TokenViaPID,
+			"via_pid_after_c", vr.TokenViaPIDAfter, "launcher_report", l.LogonSID, "program_report", vr.Program.LogonSID,
+			"handle_matches_report", strconv.FormatBool(vr.TokenViaHandle == l.LogonSID), "differs_from_logon1", strconv.FormatBool(l.LogonSID != pr.LogonSID),
+			"program_token_by_service", vr.ProgramToken)
+		p4Fact(t, "launcher self", "variant", v, "self_default_dacl", l.SelfDefaultDACL, "threads_at_start", strconv.Itoa(l.ThreadsAtStart),
+			"default_dacl", l.DefaultDACL, "process_sd_at_start", l.ProcessSDAtStart, "thread_sd_at_start", l.ThreadSDAtStart,
+			"lock", l.Lock, "process_sd_after_lock", l.ProcessSDAfterLock, "threads_after", strconv.Itoa(l.ThreadsAfter),
+			"program_start", l.ProgStart, "program_default_dacl_2c", l.ProgDefaultDACL,
+			"program_process_sd", vr.Program.ProcessSD, "program_thread_sd", vr.Program.ThreadSD)
+		for _, st := range []string{"a", "b", "c"} {
+			for _, lb := range []string{v, v + "-prog"} {
+				key := v + "-" + st + "/" + lb
+				pb, ok := pr.Probes[key]
+				if !ok {
+					continue
+				}
+				p4Fact(t, "launcher logon1_open", "variant", v, "stage", st, "target", lb, "vm_rw_dup_query", pb.VMRWDupQuery,
+					"write_dac_read_control", pb.WriteDACRead, "write_owner", pb.WriteOwner, "main_thread_set_context", pb.MainThread,
+					"threads_total", strconv.Itoa(pb.ThreadsTotal), "threads_set_context_ok", strconv.Itoa(pb.ThreadsOK))
+			}
+			if h, ok := pr.Held[v+"-"+st+"/"+v]; ok {
+				p4Fact(t, "launcher logon1_held", "variant", v, "stage", st, "process_open_at_a", h.ProcessOpen, "thread_open_at_a", h.ThreadOpen,
+					"vm_read", h.VMRead, "thread_suspend_resume", h.SuspendResume)
+			}
+		}
+		ctl := vr.Program.Probes["ctl/"+v]
+		p4Fact(t, "launcher logon2_control", "variant", v, "vm_rw_dup_query", ctl.VMRWDupQuery, "main_thread_set_context", ctl.MainThread,
+			"threads_total", strconv.Itoa(ctl.ThreadsTotal), "threads_set_context_ok", strconv.Itoa(ctl.ThreadsOK))
+	}
+	// Item 4, from variant p.
+	if vp := r.Variants["p"]; vp != nil {
+		for _, kind := range []string{"f1", "f2"} {
+			name := p4LxFolder(kind, tag)
+			f := pr.Files["p-files/"+name]
+			p4Fact(t, "launcher file", "folder", kind, "folder_create", r.Folders[name], "folder_sddl", r.FolderSDDL[name],
+				"run_create", vp.Program.Files[name], "file_sddl_as_created", vp.FileSDDL[name], "logon1_read", f.Read,
+				"logon1_write_dac_read_control", f.WriteDACRead, "logon1_rewrite", f.Rewrite, "logon1_read_after", f.ReadAfter)
+		}
+		runMk, runOK := readMarker(runMarker)
+		p4Fact(t, "launcher com_run", "result", vp.Program.COM, "marker", strconv.FormatBool(runOK), "marker_user", runMk.User,
+			"marker_in_job", runMk.InJob, "credit", credit)
+		if runMk.PID != 0 {
+			_ = p4EndIfUnder(runMk.PID, dir)
+		}
+	}
+	if ctlMk.PID != 0 {
+		_ = p4EndIfUnder(ctlMk.PID, dir)
+	}
+
+	// Positive controls (assert).
+	if r.Setup != "ok" || r.ProberStart != "ok" {
+		t.Fatalf("setup %q, prober start %q", r.Setup, r.ProberStart)
+	}
+	if !p4IsLogonSID(pr.LogonSID) {
+		t.Fatalf("the logon-#1 prober has no logon SID: %q", pr.LogonSID)
+	}
+	for _, v := range p4LxVariants {
+		vr := r.Variants[v]
+		if vr == nil || vr.Create != "ok" {
+			t.Errorf("variant %s: no launch: %+v", v, vr)
+			continue
+		}
+		for _, st := range []string{"a", "b", "c", "ctl"} {
+			if vr.StageAck[st] != "ok" {
+				t.Errorf("variant %s: stage %s not acknowledged: %q", v, st, vr.StageAck[st])
+			}
+		}
+		// Logon #2's own program opens the locked launcher: the denials to
+		// logon #1 at (c) come from the lock, not the harness.
+		ctl := vr.Program.Probes["ctl/"+v]
+		if ctl.VMRWDupQuery != "ok" || ctl.MainThread != "ok" {
+			t.Errorf("variant %s: logon #2's program could not open its launcher: process %q, thread %q", v, ctl.VMRWDupQuery, ctl.MainThread)
+		}
+	}
+	if vp := r.Variants["p"]; vp != nil {
+		for _, kind := range []string{"f1", "f2"} {
+			name := p4LxFolder(kind, tag)
+			if vp.Program.Files[name] != "ok" {
+				t.Errorf("logon #2 could not create its file in %s: %q (folder %q)", kind, vp.Program.Files[name], r.Folders[name])
+			}
+		}
+		if vp.StageAck["files"] != "ok" {
+			t.Errorf("the prober did not acknowledge the files stage: %q", vp.StageAck["files"])
+		}
+	}
+	p4Sweep(t, "launcher", ua.SID)
+}

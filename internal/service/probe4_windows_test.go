@@ -84,13 +84,13 @@ var (
 
 // The children's flags.
 var (
-	p4Mode   = flag.String("p4-mode", "", "probe4 child: find-launcher, hide, leftovers-launcher, leftovers, marker, taskblock-launcher, taskblock, wmi-com, task-com, escape, escape-launcher, com-create, tempdir, tempdir-launcher, logonsid-prog, logonsid-launcher, taskstree-prog, taskstree-launcher")
+	p4Mode   = flag.String("p4-mode", "", "probe4 child: find-launcher, hide, leftovers-launcher, leftovers, marker, taskblock-launcher, taskblock, wmi-com, task-com, escape, escape-launcher, com-create, tempdir, tempdir-launcher, logonsid-prog, logonsid-launcher, taskstree-prog, taskstree-launcher, launcherx-launcher, launcherx-prober, launcherx-prog")
 	p4Out    = flag.String("p4-out", "", "probe4 child: where to write its record")
 	p4Exe    = flag.String("p4-exe", "", "probe4 launcher: the program to start")
 	p4SvcSID = flag.String("p4-svcsid", "", "probe4 launcher: the service, named in the program's default DACL")
 	p4Tag    = flag.String("p4-tag", "", "probe4 leftovers: the tag in the names of what it leaves")
 	p4Files  = flag.String("p4-files", "", "probe4 leftovers: the files to write, separated by |; taskstree: the descriptors to check")
-	p4Phase  = flag.String("p4-phase", "", "probe4 taskblock: base, deny or control")
+	p4Phase  = flag.String("p4-phase", "", "probe4 taskblock: base, deny or control; launcher: prober, p, t or s")
 	p4Cmd    = flag.String("p4-cmd", "", "probe4 wmi-com: the command line Win32_Process.Create starts")
 	p4TaskP  = flag.String("p4-task", "", "probe4 task-com: the task path to register")
 )
@@ -142,6 +142,12 @@ func TestProbe4ChildHelper(t *testing.T) {
 		os.Exit(runP4TreeProg())
 	case "taskstree-launcher":
 		os.Exit(runP4TreeLauncher())
+	case "launcherx-launcher":
+		os.Exit(runP4LxLauncher())
+	case "launcherx-prober":
+		os.Exit(runP4LxProber())
+	case "launcherx-prog":
+		os.Exit(runP4LxProg())
 	default:
 		os.Exit(2)
 	}
@@ -990,6 +996,7 @@ type probe4Result struct {
 	Temp       *p4TempResult      `json:"tempdir,omitempty"`
 	Logon      *p4LogonResult     `json:"logonsid,omitempty"`
 	TasksDesc  *p4TasksDescResult `json:"tasksdesc,omitempty"`
+	Launcher   *p4LxResult        `json:"launcher,omitempty"`
 }
 
 // p4TBRun is one taskblock phase's run.
@@ -1054,6 +1061,8 @@ func (p *probe4Service) Execute(_ []string, _ <-chan svc.ChangeRequest, s chan<-
 			res.Logon = runP4LogonSvc(p.c)
 		case "tasksdesc":
 			res.TasksDesc = runP4TasksDescSvc(p.c)
+		case "launcher":
+			res.Launcher = runP4LxSvc(p.c)
 		}
 	}()
 	_ = writeJSON(p.c.Out, res)
@@ -1103,6 +1112,17 @@ func p4Desktop(runners []string) (string, func(), string) {
 // p4Start starts the launcher as u on desktop, suspended, puts it in a
 // kill-on-close job with the run's UI limits, and resumes it.
 func p4Start(u probeUser, exe, desktop, args string) (windows.ProcessInformation, windows.Handle, string) {
+	pi, job, st, _ := p4StartHeld(u, exe, desktop, args)
+	if st == "ok" {
+		_, _ = windows.ResumeThread(pi.Thread)
+	}
+	return pi, job, st
+}
+
+// p4StartHeld is p4Start without the resume: the launcher is left
+// suspended in its job. It also returns when CreateProcessWithLogonW
+// returned.
+func p4StartHeld(u probeUser, exe, desktop, args string) (windows.ProcessInformation, windows.Handle, string, time.Time) {
 	var pi windows.ProcessInformation
 	n, _ := windows.UTF16PtrFromString(u.Name)
 	dot, _ := windows.UTF16PtrFromString(".")
@@ -1114,8 +1134,9 @@ func p4Start(u probeUser, exe, desktop, args string) (windows.ProcessInformation
 	if r, _, e := procCreateProcessWithLogonW.Call(uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(dot)), uintptr(unsafe.Pointer(pw)),
 		0, 0, uintptr(unsafe.Pointer(&cl[0])), uintptr(windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW), 0,
 		uintptr(unsafe.Pointer(dir)), uintptr(unsafe.Pointer(si)), uintptr(unsafe.Pointer(&pi))); r == 0 {
-		return pi, 0, "CreateProcessWithLogonW: " + e.Error()
+		return pi, 0, "CreateProcessWithLogonW: " + e.Error(), time.Time{}
 	}
+	created := time.Now()
 	job, err := killOnCloseJob()
 	if err == nil {
 		err = windows.AssignProcessToJobObject(job, pi.Process)
@@ -1133,10 +1154,9 @@ func p4Start(u probeUser, exe, desktop, args string) (windows.ProcessInformation
 		if job != 0 {
 			windows.CloseHandle(job)
 		}
-		return windows.ProcessInformation{}, 0, "job: " + err.Error()
+		return windows.ProcessInformation{}, 0, "job: " + err.Error(), created
 	}
-	_, _ = windows.ResumeThread(pi.Thread)
-	return pi, job, "ok"
+	return pi, job, "ok", created
 }
 
 // wtsProcessInfoEx is WTS_PROCESS_INFO_EXW.
@@ -2091,7 +2111,8 @@ func TestRunnerCleanupProbe(t *testing.T) {
 	})
 	fSID, lSID, sSID, tSID := channel.ServiceSID(name+"f"), channel.ServiceSID(name+"l"), channel.ServiceSID(name+"s"), channel.ServiceSID(name+"t")
 	eSID, dSID, gSID, kSID := channel.ServiceSID(name+"e"), channel.ServiceSID(name+"d"), channel.ServiceSID(name+"g"), channel.ServiceSID(name+"k")
-	protectDir(t, dir, "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;"+fSID+")(A;OICI;0x1301bf;;;"+lSID+")(A;OICI;0x1301bf;;;"+sSID+")(A;OICI;0x1301bf;;;"+tSID+")(A;OICI;0x1301bf;;;"+eSID+")(A;OICI;0x1301bf;;;"+dSID+")(A;OICI;0x1301bf;;;"+gSID+")(A;OICI;0x1301bf;;;"+kSID+")(A;OICI;0x1200a9;;;BU)")
+	xSID := channel.ServiceSID(name + "x")
+	protectDir(t, dir, "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;"+fSID+")(A;OICI;0x1301bf;;;"+lSID+")(A;OICI;0x1301bf;;;"+sSID+")(A;OICI;0x1301bf;;;"+tSID+")(A;OICI;0x1301bf;;;"+eSID+")(A;OICI;0x1301bf;;;"+dSID+")(A;OICI;0x1301bf;;;"+gSID+")(A;OICI;0x1301bf;;;"+kSID+")(A;OICI;0x1301bf;;;"+xSID+")(A;OICI;0x1200a9;;;BU)")
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -2931,6 +2952,12 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		if base := r.Progs["1"].Probes["2b"].VMRWDupQuery; base != "ok" {
 			t.Errorf("logon #1 could not open the unlocked same-user process (baseline): %q", base)
 		}
+	})
+
+	t.Run("launcher", func(t *testing.T) {
+		// The seclogon-created launcher before its lock, measured against an
+		// earlier logon of the same runner (probe4c_windows_test.go).
+		runP4LauncherSubtest(t, m, name, dir, exe, xSID, bGrants, bDenies)
 	})
 
 	t.Run("taskstree", func(t *testing.T) {

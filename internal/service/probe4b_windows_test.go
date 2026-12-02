@@ -302,9 +302,14 @@ func runP4EscapeLauncher() int {
 
 // runP4ComCreate activates -p4-clsid out of process (CLSCTX_LOCAL_SERVER):
 // the server runs as the activator and writes its own marker. The HRESULT
-// is printed; the marker, not it, says whether a process escaped.
+// is printed (and written to -p4-out when given); the marker, not it, says
+// whether a process escaped.
 func runP4ComCreate() int {
-	fmt.Println(activate(*p4CLSID))
+	res := activate(*p4CLSID)
+	fmt.Println(res)
+	if *p4Out != "" {
+		_ = os.WriteFile(*p4Out, []byte(res), 0o600)
+	}
 	return 0
 }
 

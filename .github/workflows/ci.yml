@@ -296,16 +296,17 @@ jobs:
           done
       - name: runner cleanup probe, round 2 (verbose)
         if: runner.os == 'Windows' && !cancelled()
-        # Round 2 worst case about 55m (escape ~18m, tempdir ~6m,
-        # logonsid ~16m, taskstree ~8m, peruser ~3m, plus per-service stops).
-        timeout-minutes: 85
+        # Round 2 worst case about 76m (escape ~18m, tempdir ~6m,
+        # logonsid ~16m, launcher ~21m, taskstree ~8m, peruser ~3m, plus
+        # per-service stops); go test's -timeout (95m) fires first.
+        timeout-minutes: 105
         shell: bash
         env:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v -timeout 75m -run '^TestRunnerCleanupProbe$/^(escape|tempdir|logonsid|taskstree|peruser)$' ./internal/service | tee "$RUNNER_TEMP/probe4b.txt"
-          for t in escape tempdir logonsid taskstree peruser; do t="TestRunnerCleanupProbe/$t"
+          go test -count=1 -v -timeout 95m -run '^TestRunnerCleanupProbe$/^(escape|tempdir|logonsid|launcher|taskstree|peruser)$' ./internal/service | tee "$RUNNER_TEMP/probe4b.txt"
+          for t in escape tempdir logonsid launcher taskstree peruser; do t="TestRunnerCleanupProbe/$t"
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/probe4b.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: disk space after the cleanup probe
