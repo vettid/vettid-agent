@@ -9,8 +9,8 @@ connector is built with (AGENT-PLAN §5).
 file here or skip a case.** Re-copy all of them from the new commit when
 the pin changes, and update this file in the same PR.
 
-Source commit: vettid-vault `7df64e29a53deba081cdd53df692c535cec0912c`
-(2026-12-02, vettid-vault#348). The files copied here are
+Source commit: vettid-vault `361fd624b5d5317a0758e9b479de60fc7739f7f7`
+(2026-12-02, `main`, vettid-vault#348). The files copied here are
 byte-identical at the earlier pins
 `a533ed587f70ffe0d20b3a16039d134faaad050e` (tag `release/staging/35`),
 `ed4b423ef11bfa949dc3fc4e3209c63e5340f03e`,

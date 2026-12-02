@@ -148,6 +148,10 @@ type Vault struct {
 	// OnRedeem, if set, is called (without the lock held) after a redeem
 	// was answered with its claim.
 	OnRedeem func()
+	// OnInit, if set, is called (without the lock held) when the device
+	// deposits to the vault's mailbox before a session (its hs.init),
+	// before the deposit is handled.
+	OnInit func()
 }
 
 // New starts a Vault; Close stops it.
@@ -727,10 +731,14 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimPrefix(p, "/v1/mailbox/") == v.mailbox() {
 			v.mu.Lock()
 			fail := v.DepositError
+			var onInit func()
 			if v.session == nil {
-				fail = v.InitError
+				fail, onInit = v.InitError, v.OnInit
 			}
 			v.mu.Unlock()
+			if onInit != nil {
+				onInit()
+			}
 			if fail != nil {
 				relayError(w, fail.Status, fail.Code)
 				return

@@ -16,8 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -164,10 +164,18 @@ func (r *redeemer) redeem(ctx context.Context, code *ShortCode) (*redeemed, erro
 	}()
 	for _, s := range salts {
 		tag, err := paircode.Tag(paircode.PurposeAgent, r.relay, code.b, s.SR)
+		// Each derivation's 256 MiB goes back before the next one and
+		// before x: back to back they would peak near twice that.
+		debug.FreeOSMemory()
 		if err != nil {
 			return nil, ErrCodeDidntWork
 		}
 		tags = append(tags, redeemTag{SaltID: s.SaltID, Tag: tag})
+	}
+	// x needs the same room after the redeem, when the code is spent: the
+	// memory is checked again first, and without room nothing is redeemed.
+	if free, known := r.freeMemory(); known && free < codeMemory {
+		return nil, ErrCodeMemory
 	}
 	claim, err := r.post(ctx, tags)
 	if err != nil {
@@ -177,22 +185,25 @@ func (r *redeemer) redeem(ctx context.Context, code *ShortCode) (*redeemed, erro
 	return r.open(code, claim)
 }
 
-// salts reads the relay's lookup salts and checks them (§6.7.2). A list
+// maxSaltsAnswer bounds the salts answer (two entries are about 200
+// bytes; the relay's own client reads 4096).
+const maxSaltsAnswer = 4096
+
+// salts reads the relay's lookup salts once and checks them (§6.7.2).
+// Only a 200 counts: a 429, a 5xx, a network error, a deadline or a body
+// cut off by the network is ErrCodeRelay; any other status, and a whole
+// answer that is too long or does not read, is ErrCodeDidntWork. A list
 // refused for the clock check is ErrCodeClock, any other refusal
-// ErrCodeDidntWork; a read that fails with a 429, a 5xx or a network
-// error is ErrCodeRelay.
+// ErrCodeDidntWork.
 func (r *redeemer) salts(parent context.Context) ([]paircode.Salt, error) {
 	ctx, cancel := context.WithTimeout(parent, redeemTimeout)
 	defer cancel()
-	rc := relayclient.New(r.relay, nil)
-	rc.HTTP = r.client()
-	rc.MaxAttempts = 1 // PairCodeSalts makes one request anyway
-	listed, err := rc.PairCodeSalts(ctx)
+	listed, err := r.getSalts(ctx)
 	if err != nil {
 		if parent.Err() != nil {
 			return nil, parent.Err() // the operator interrupted
 		}
-		return nil, relayFailure(err)
+		return nil, err
 	}
 	list := make([]paircode.Salt, len(listed))
 	for i, s := range listed {
@@ -209,28 +220,47 @@ func (r *redeemer) salts(parent context.Context) ([]paircode.Salt, error) {
 	return checked, nil
 }
 
-// relayFailure maps a failed salts read: a 429, a 5xx or a network error
-// is the relay text; any other answer (a relay that does not offer
-// codes answers 404, and an answer that does not read) is "didn't
-// work", which points to the link.
-func relayFailure(err error) error {
-	var re *relayclient.Error
-	if errors.As(err, &re) {
-		if re.Status == http.StatusTooManyRequests || re.Status >= 500 {
-			return ErrCodeRelay
-		}
-		return ErrCodeDidntWork
+// getSalts is GET /v1/pair-code/salts (RELAY-PROTOCOL §6.9.1), once,
+// without redirects. Its errors are ErrCodeRelay or ErrCodeDidntWork as
+// salts says.
+func (r *redeemer) getSalts(ctx context.Context) ([]relayclient.PairCodeSalt, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.relay+"/v1/pair-code/salts", nil)
+	if err != nil {
+		return nil, ErrCodeDidntWork
 	}
-	// A body cut off by the network or the timeout is the relay's
-	// failure, not an answer.
-	var ne net.Error
-	if errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
-		return ErrCodeRelay
+	resp, err := r.client().Do(req)
+	if err != nil {
+		return nil, ErrCodeRelay
 	}
-	if errors.Is(err, relayclient.ErrPairCodeSalts) {
-		return ErrCodeDidntWork
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return nil, ErrCodeRelay
+	default:
+		// 404 (a relay without codes), a redirect, another 2xx: the link
+		// is the way (chosen; not in the spec).
+		return nil, ErrCodeDidntWork
 	}
-	return ErrCodeRelay
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSaltsAnswer+1))
+	if err != nil {
+		// Cut off by the network or the deadline: the relay's failure.
+		return nil, ErrCodeRelay
+	}
+	if len(raw) > maxSaltsAnswer {
+		return nil, ErrCodeDidntWork
+	}
+	var out struct {
+		Salts []relayclient.PairCodeSalt `json:"salts"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&out); err != nil {
+		return nil, ErrCodeDidntWork
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, ErrCodeDidntWork // anything after the object
+	}
+	return out.Salts, nil
 }
 
 // client is r.http without redirects: a redirected redeem would go out

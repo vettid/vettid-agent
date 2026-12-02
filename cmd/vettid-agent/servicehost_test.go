@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -708,5 +709,42 @@ func TestServiceProtectorsHaveNoPassphraseSource(t *testing.T) {
 	}
 	if !p.NoPrompt {
 		t.Error("the service's protectors may prompt on a terminal")
+	}
+}
+
+// pair --name's relay reaches the service's pairing: the request's Relay
+// is the pairing's Relay, and a relay with no canonical form is refused
+// there before anything is contacted (the protector stops the pairing
+// otherwise, so nothing is redeemed).
+func TestHostPairRelay(t *testing.T) {
+	for _, tc := range []struct{ relay, want string }{
+		{"https://relay.example.org:8443", ""},
+		{"http://relay.example.org", pairing.ErrRelayFlag.Error()},
+	} {
+		th := startHost(t, time.Minute)
+		var got atomic.Value
+		th.h.pairOptions = func(o *pairing.Options) {
+			got.Store(o.Relay)
+			o.Protector = func() (state.Protector, string, error) { return nil, "", errors.New("probe: stop here") }
+		}
+		fc := th.connect(t, channel.OpPair)
+		fc.waitAnswer(t)
+		if err := channel.SendRequest(fc, channel.Request{Code: "ABCD-EFGH", Relay: tc.relay}); err != nil {
+			t.Fatal(err)
+		}
+		text, rc := fc.console(t)
+		if g, _ := got.Load().(string); g != tc.relay {
+			t.Errorf("relay %q: the pairing got %q", tc.relay, g)
+		}
+		want := tc.want
+		if want == "" {
+			want = "probe: stop here"
+		}
+		if rc != 1 || !strings.Contains(text, want) {
+			t.Errorf("relay %q: %d %q, want %q", tc.relay, rc, text, want)
+		}
+		if strings.Contains(text, "ABCD") {
+			t.Errorf("the answer echoes the code: %q", text)
+		}
 	}
 }
