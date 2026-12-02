@@ -207,6 +207,8 @@ type fakeConn struct {
 	err       error
 	noDevice  bool
 	device    string
+	// clockStale: ClockSuspect.
+	clockStale bool
 }
 
 func (f *fakeConn) RequestWithID(ctx context.Context, id, typ string, body json.RawMessage) (*vaultconn.Response, error) {
@@ -265,6 +267,11 @@ func (f *fakeConn) DeviceID() string {
 	return testAgent
 }
 func (f *fakeConn) LastContact() time.Time { return time.Time{} }
+func (f *fakeConn) ClockSuspect() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.clockStale
+}
 
 func (f *fakeConn) count(typ string) int {
 	f.mu.Lock()

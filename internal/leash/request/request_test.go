@@ -43,6 +43,14 @@ type fakeConn struct {
 	// sends something, so no request of it is silent).
 	contact time.Time
 	alive   bool
+	// clockStale is ClockSuspect.
+	clockStale bool
+}
+
+func (f *fakeConn) ClockSuspect() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.clockStale
 }
 
 func (f *fakeConn) LastContact() time.Time {
@@ -1135,5 +1143,34 @@ func TestWayNotAllowed(t *testing.T) {
 	var re *Error
 	if !errors.As(err, &re) || re.Code != "forbidden" || re.Ways != nil {
 		t.Errorf("forbidden with a ways body: %#v", err)
+	}
+}
+
+// TestLockedVaultClockWrong: TestLockedVault while the relay refuses this
+// computer's timestamps. In flight the answer keeps the code
+// vault_unreachable and the request id, with the clock text; the final
+// answer is clock_wrong.
+func TestLockedVaultClockWrong(t *testing.T) {
+	const text = "Couldn't reach your vault: this computer's clock may be wrong. Check its date and time, then try again."
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, nil }, nil)
+	e.conn.mu.Lock()
+	e.conn.alive, e.conn.clockStale = false, true
+	e.conn.mu.Unlock()
+	_, err := e.c.Get(context.Background(), itemID, nil)
+	var re *Error
+	if !errors.As(err, &re) || re.Code != "vault_unreachable" || re.RequestID == "" || re.Text != text {
+		t.Fatalf("Get: %#v", err)
+	}
+	reqID := re.RequestID
+	_, err = e.c.Status(context.Background(), reqID)
+	if !errors.As(err, &re) || re.Code != "vault_unreachable" || re.RequestID != reqID || re.Text != text {
+		t.Fatalf("Status in flight: %#v", err)
+	}
+	eventually(t, "the final answer", func() bool {
+		_, err = e.c.Status(context.Background(), reqID)
+		return errors.As(err, &re) && re.RequestID == ""
+	})
+	if !errors.Is(err, ErrClockWrong) || re.Code != "clock_wrong" || re.Text != text {
+		t.Fatalf("final: %#v", err)
 	}
 }

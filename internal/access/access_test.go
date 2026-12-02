@@ -21,6 +21,8 @@ type fakeConn struct {
 	sent    []string
 	block   chan struct{} // if set, Request waits on it
 	contact time.Time     // LastContact
+	// clockStale: ClockSuspect.
+	clockStale bool
 }
 
 func (f *fakeConn) Request(ctx context.Context, typ string, body json.RawMessage) (*vaultconn.Response, error) {
@@ -58,6 +60,12 @@ func (f *fakeConn) CompareAndSetAccess(old, a pairing.Access) bool {
 	}
 	f.access = a
 	return true
+}
+
+func (f *fakeConn) ClockSuspect() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.clockStale
 }
 
 func (f *fakeConn) LastContact() time.Time {
@@ -718,5 +726,133 @@ func TestWait(t *testing.T) {
 	case <-waited:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Wait did not return")
+	}
+}
+
+// TestClockWrong: while the relay refuses this computer's timestamps
+// (ClockSuspect), each "vault did not answer" outcome is clock_wrong with
+// the owner's text instead of vault_unreachable: a failed request, a
+// failed probe, and a wait that ends before the vault answers. Once the
+// suspicion clears it is vault_unreachable again.
+func TestClockWrong(t *testing.T) {
+	const text = "Couldn't reach your vault: this computer's clock may be wrong. Check its date and time, then try again."
+	if ErrClockWrong.Code != "clock_wrong" || ErrClockWrong.Text != text || errors.Is(ErrClockWrong, ErrUnreachable) {
+		t.Fatalf("ErrClockWrong: %+v", ErrClockWrong)
+	}
+	down := func() (*vaultconn.Response, error) { return nil, errors.New("timestamp_stale") }
+	stale := func(f *fakeConn, on bool) {
+		f.mu.Lock()
+		f.clockStale = on
+		f.mu.Unlock()
+	}
+
+	// A failed device.session.request.
+	f, _, m := setup(none)
+	f.answer("device.session.request", down)
+	stale(f, true)
+	if err := ensure(t, m); !errors.Is(err, ErrClockWrong) || err.Error() != text {
+		t.Fatalf("request: %v", err)
+	}
+	stale(f, false)
+	if err := ensure(t, m); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("request, cleared: %v", err)
+	}
+
+	// A failed probe (leash.grant.list) of an unknown session.
+	f2, _, m2 := setup(pairing.Access{})
+	f2.answer("leash.grant.list", down)
+	stale(f2, true)
+	if err := m2.Ensure(context.Background()); !errors.Is(err, ErrClockWrong) {
+		t.Fatalf("probe: %v", err)
+	}
+
+	// A wait that ends before the vault answers.
+	f3, _, m3 := setup(none)
+	release := make(chan struct{})
+	defer close(release)
+	f3.mu.Lock()
+	f3.block = release
+	f3.mu.Unlock()
+	stale(f3, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := m3.Ensure(ctx); !errors.Is(err, ErrClockWrong) {
+		t.Fatalf("bounded wait: %v", err)
+	}
+	// A context already ended.
+	if err := m3.Ensure(ctx); !errors.Is(err, ErrClockWrong) {
+		t.Fatalf("ended context: %v", err)
+	}
+}
+
+// TestClockWrongSuspect: after a resume or a clock jump (Suspect), the
+// vault.status check also answers clock_wrong while the relay refuses
+// this computer's timestamps: a failed send, a refusal by the vault, and
+// waits that end before it answers (Verify and Ensure), and a probe's
+// bounded wait.
+func TestClockWrongSuspect(t *testing.T) {
+	stale := func(f *fakeConn) {
+		f.mu.Lock()
+		f.clockStale = true
+		f.mu.Unlock()
+	}
+	down := func() (*vaultconn.Response, error) { return nil, errors.New("timestamp_stale") }
+	for _, tc := range []struct {
+		name   string
+		answer func() (*vaultconn.Response, error)
+		verify bool
+	}{
+		{"verify, send failed", down, true},
+		{"ensure, send failed", down, false},
+		{"ensure, refused by the vault", fail("internal", `{}`), false},
+	} {
+		f, _, m := setup(none)
+		f.answer("vault.status", tc.answer)
+		stale(f)
+		m.Suspect()
+		var err error
+		if tc.verify {
+			err = m.Verify(context.Background())
+		} else {
+			err = m.Ensure(context.Background())
+		}
+		if !errors.Is(err, ErrClockWrong) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+
+	// Waits that end before the vault answers.
+	for _, tc := range []struct {
+		name    string
+		access  pairing.Access
+		suspect bool
+		verify  bool
+	}{
+		{"verify", none, true, true},
+		{"ensure, suspect", none, true, false},
+		{"ensure, probe", pairing.Access{}, false, false},
+	} {
+		f, _, m := setup(tc.access)
+		release := make(chan struct{})
+		f.mu.Lock()
+		f.block = release
+		f.mu.Unlock()
+		f.answer("leash.grant.list", ok(`{}`))
+		stale(f)
+		if tc.suspect {
+			m.Suspect()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		var err error
+		if tc.verify {
+			err = m.Verify(ctx)
+		} else {
+			err = m.Ensure(ctx)
+		}
+		cancel()
+		close(release)
+		if !errors.Is(err, ErrClockWrong) {
+			t.Errorf("bounded %s: %v", tc.name, err)
+		}
 	}
 }
