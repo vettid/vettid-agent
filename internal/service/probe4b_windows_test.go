@@ -526,8 +526,12 @@ func runP4TempLauncher() int {
 // p4PerRunEntry is one entry of the run's own temporary folder, as the
 // service saw and deleted it.
 type p4PerRunEntry struct {
-	Name   string `json:"name"`
-	Owner  string `json:"owner"`
+	Name  string `json:"name"`
+	Owner string `json:"owner"`
+	// SDDL is the entry's descriptor as the service read it before the
+	// delete: when it grants the service no DELETE, a delete that worked
+	// rests on the folder's FILE_DELETE_CHILD.
+	SDDL   string `json:"sddl"`
 	Delete string `json:"service_delete"`
 	After  string `json:"after"`
 }
@@ -674,7 +678,7 @@ func runP4TempSvc(c probe4Config) *p4TempResult {
 		r.PerRunList = errString(err)
 		for _, e := range ents {
 			p := filepath.Join(r.PerRun, e.Name())
-			pe := p4PerRunEntry{Name: e.Name(), Owner: p4OwnerOf(p)}
+			pe := p4PerRunEntry{Name: e.Name(), Owner: p4OwnerOf(p), SDDL: p4SDDL(p)}
 			if e.IsDir() {
 				pe.Delete = errString(os.RemoveAll(p))
 			} else {

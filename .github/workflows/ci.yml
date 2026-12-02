@@ -197,9 +197,10 @@ jobs:
       # changed at once. A throwaway service and users, removed afterwards.
       - name: disk space before the cleanup probe
         if: runner.os == 'Windows' && !cancelled()
-        # A report only: it never fails the job, and is cut off at 3m.
+        # A report only: it never fails the job, and is cut off at 4m
+        # (its own sections stop at 50 s and 90 s).
         continue-on-error: true
-        timeout-minutes: 3
+        timeout-minutes: 4
         shell: pwsh
         # Drives, then the immediate subfolders of C:\Users and
         # C:\ProgramData, the Windows Error Reporting store, the Go build
@@ -211,41 +212,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'SilentlyContinue'
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}}
-          function Show-Folder($label, $path) {
-            if (-not [IO.Directory]::Exists($path)) { "$label ${path}: (absent)"; return }
-            $ev = @()
-            $s = (Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable ev | Measure-Object -Property Length -Sum).Sum
-            "$label ${path}: {0:N2} GB (unreadable entries: {1})" -f ($s / 1GB), $ev.Count
-          }
-          function Show-Subfolders($path) {
-            if (-not [IO.Directory]::Exists($path)) { "${path}: (absent)"; return }
-            $ev = @()
-            foreach ($c in Get-ChildItem -LiteralPath $path -Directory -Force -ErrorAction SilentlyContinue -ErrorVariable ev) { Show-Folder '  sub' $c.FullName }
-            if ($ev.Count) { "  ${path}: $($ev.Count) entries not listed" }
-          }
-          $users = Join-Path $env:SystemDrive 'Users'
-          "== $users =="; Show-Subfolders $users
-          "== $env:ProgramData =="; Show-Subfolders $env:ProgramData
-          Show-Folder 'WER' (Join-Path $env:ProgramData 'Microsoft\Windows\WER')
-          $gc = (& go env GOCACHE); Show-Folder 'GOCACHE' $gc
-          "== $env:windir\ServiceProfiles =="; Show-Subfolders (Join-Path $env:windir 'ServiceProfiles')
-          "== Windows folders =="
-          foreach ($p in 'System32\config', 'Logs', 'System32\LogFiles', 'Temp', 'SoftwareDistribution', 'Prefetch', 'System32\winevt\Logs') {
-            Show-Folder '  win' (Join-Path $env:windir $p)
-          }
-          Show-Folder '  svi' (Join-Path $env:SystemDrive 'System Volume Information')
-          "== page, swap and hibernation files =="
-          Get-CimInstance Win32_PageFileUsage | Format-Table Name, @{n='AllocatedMB';e={$_.AllocatedBaseSize}}, @{n='CurrentUsageMB';e={$_.CurrentUsage}}, @{n='PeakUsageMB';e={$_.PeakUsage}}
-          foreach ($d in Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' }) {
-            foreach ($f in 'pagefile.sys', 'swapfile.sys', 'hiberfil.sys') {
-              $i = Get-Item -LiteralPath (Join-Path $d.Root $f) -Force -ErrorAction SilentlyContinue
-              if ($i) { "  {0}: {1:N2} GB" -f $i.FullName, ($i.Length / 1GB) }
-            }
-          }
-          # The 15 largest top-level folders of the system drive: robocopy's
-          # list-only count (no copy), in parallel, capped at 50 s; a folder
-          # not finished in time is named, and errors (unreadable entries)
-          # are counted per folder.
+          $extra = @()
+          # First, the 15 largest top-level folders of the system drive:
+          # robocopy's list-only count (no copy), in parallel, capped at
+          # 50 s; errors (unreadable entries) are counted per folder.
           "== largest top-level folders of $env:SystemDrive\ =="
           $tops = @(Get-ChildItem -LiteralPath "$env:SystemDrive\" -Directory -Force -ErrorAction SilentlyContinue |
             Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
@@ -257,10 +227,55 @@ jobs:
             foreach ($l in $out) { if ($l -match '^\s*Bytes\s*:\s*(\d+)') { $bytes = [int64]$Matches[1]; break } }
             [pscustomobject]@{ Folder = $dir; GB = [math]::Round($bytes / 1GB, 2); Unreadable = @($out | Where-Object { $_ -match 'ERROR \d+ \(0x' }).Count }
           })
-          $rows | Sort-Object GB -Descending | Select-Object -First 15 | Format-Table -AutoSize
-          $missing = @($tops.FullName | Where-Object { $_ -notin @($rows.Folder) })
-          "top-level folders not measured in 50 s: {0} {1}" -f $missing.Count, ($missing -join ', ')
           Get-Process robocopy -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $rows | Sort-Object GB -Descending | Select-Object -First 15 | Format-Table -AutoSize
+          foreach ($m in @($tops.FullName | Where-Object { $_ -notin @($rows.Folder) })) { "  ${m}: skipped: time" }
+          "== page, swap and hibernation files =="
+          Get-CimInstance Win32_PageFileUsage | Format-Table Name, @{n='AllocatedMB';e={$_.AllocatedBaseSize}}, @{n='CurrentUsageMB';e={$_.CurrentUsage}}, @{n='PeakUsageMB';e={$_.PeakUsage}}
+          foreach ($d in Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' }) {
+            foreach ($f in 'pagefile.sys', 'swapfile.sys', 'hiberfil.sys') {
+              $i = Get-Item -LiteralPath (Join-Path $d.Root $f) -Force -ErrorAction SilentlyContinue
+              if ($i) { "  {0}: {1:N2} GB" -f $i.FullName, ($i.Length / 1GB) }
+            }
+          }
+          # Then the recursive sizes, in parallel, capped at 90 s; a folder
+          # not finished in time prints "skipped: time", and entries that
+          # could not be read are counted.
+          $items = [System.Collections.Generic.List[object]]::new()
+          function Add-Item($label, $path) { $items.Add([pscustomobject]@{ Index = $items.Count; Label = $label; Path = $path }) }
+          function Add-Subfolders($label, $path) {
+            if (-not [IO.Directory]::Exists($path)) { "${path}: (absent)"; return }
+            $ev = @()
+            foreach ($c in Get-ChildItem -LiteralPath $path -Directory -Force -ErrorAction SilentlyContinue -ErrorVariable ev) { Add-Item $label $c.FullName }
+            if ($ev.Count) { "${path}: $($ev.Count) entries not listed" }
+          }
+          foreach ($p in $extra) { Add-Item 'total' $p }
+          Add-Subfolders 'users' (Join-Path $env:SystemDrive 'Users')
+          Add-Subfolders 'programdata' $env:ProgramData
+          Add-Item 'WER' (Join-Path $env:ProgramData 'Microsoft\Windows\WER')
+          Add-Item 'GOCACHE' (& go env GOCACHE)
+          Add-Subfolders 'serviceprofiles' (Join-Path $env:windir 'ServiceProfiles')
+          foreach ($p in 'System32\config', 'Logs', 'System32\LogFiles', 'Temp', 'SoftwareDistribution', 'Prefetch', 'System32\winevt\Logs') {
+            Add-Item 'win' (Join-Path $env:windir $p)
+          }
+          Add-Item 'svi' (Join-Path $env:SystemDrive 'System Volume Information')
+          $res = @($items | ForEach-Object -ThrottleLimit 4 -TimeoutSeconds 90 -Parallel {
+            $it = $_
+            $line = '(absent)'
+            if ([IO.Directory]::Exists($it.Path)) {
+              $ev = @()
+              $s = (Get-ChildItem -LiteralPath $it.Path -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable ev | Measure-Object -Property Length -Sum).Sum
+              $line = "{0:N2} GB (unreadable entries: {1})" -f ($s / 1GB), $ev.Count
+            }
+            [pscustomobject]@{ Index = $it.Index; Line = $line }
+          })
+          $done = @{}
+          foreach ($r in $res) { $done[$r.Index] = $r.Line }
+          foreach ($it in $items) {
+            $l = $done[$it.Index]
+            if ($null -eq $l) { $l = 'skipped: time' }
+            "{0} {1}: {2}" -f $it.Label, $it.Path, $l
+          }
           exit 0
       # Split into two steps so each has its own budget and a timeout in one
       # does not skip the other subtests' cleanup. Each runs the same parent
@@ -295,53 +310,19 @@ jobs:
           done
       - name: disk space after the cleanup probe
         if: runner.os == 'Windows' && !cancelled()
-        # The same report as before the probe (a report only, cut off at 3m).
+        # The same report as before the probe, with the totals of the
+        # runner temp, ProgramData, Windows temp and Users folders first
+        # (a report only, cut off at 4m).
         continue-on-error: true
-        timeout-minutes: 3
+        timeout-minutes: 4
         shell: pwsh
         run: |
           $ErrorActionPreference = 'SilentlyContinue'
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}}
-          foreach ($d in @($env:RUNNER_TEMP, $env:ProgramData, (Join-Path $env:windir 'Temp'), (Join-Path $env:SystemDrive 'Users'))) {
-            $ev = @()
-            $sz = (Get-ChildItem -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable ev | Measure-Object -Property Length -Sum).Sum
-            "{0}: {1:N2} GB (unreadable entries: {2})" -f $d, ($sz / 1GB), $ev.Count
-          }
-          function Show-Folder($label, $path) {
-            if (-not [IO.Directory]::Exists($path)) { "$label ${path}: (absent)"; return }
-            $ev = @()
-            $s = (Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable ev | Measure-Object -Property Length -Sum).Sum
-            "$label ${path}: {0:N2} GB (unreadable entries: {1})" -f ($s / 1GB), $ev.Count
-          }
-          function Show-Subfolders($path) {
-            if (-not [IO.Directory]::Exists($path)) { "${path}: (absent)"; return }
-            $ev = @()
-            foreach ($c in Get-ChildItem -LiteralPath $path -Directory -Force -ErrorAction SilentlyContinue -ErrorVariable ev) { Show-Folder '  sub' $c.FullName }
-            if ($ev.Count) { "  ${path}: $($ev.Count) entries not listed" }
-          }
-          $users = Join-Path $env:SystemDrive 'Users'
-          "== $users =="; Show-Subfolders $users
-          "== $env:ProgramData =="; Show-Subfolders $env:ProgramData
-          Show-Folder 'WER' (Join-Path $env:ProgramData 'Microsoft\Windows\WER')
-          $gc = (& go env GOCACHE); Show-Folder 'GOCACHE' $gc
-          "== $env:windir\ServiceProfiles =="; Show-Subfolders (Join-Path $env:windir 'ServiceProfiles')
-          "== Windows folders =="
-          foreach ($p in 'System32\config', 'Logs', 'System32\LogFiles', 'Temp', 'SoftwareDistribution', 'Prefetch', 'System32\winevt\Logs') {
-            Show-Folder '  win' (Join-Path $env:windir $p)
-          }
-          Show-Folder '  svi' (Join-Path $env:SystemDrive 'System Volume Information')
-          "== page, swap and hibernation files =="
-          Get-CimInstance Win32_PageFileUsage | Format-Table Name, @{n='AllocatedMB';e={$_.AllocatedBaseSize}}, @{n='CurrentUsageMB';e={$_.CurrentUsage}}, @{n='PeakUsageMB';e={$_.PeakUsage}}
-          foreach ($d in Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' }) {
-            foreach ($f in 'pagefile.sys', 'swapfile.sys', 'hiberfil.sys') {
-              $i = Get-Item -LiteralPath (Join-Path $d.Root $f) -Force -ErrorAction SilentlyContinue
-              if ($i) { "  {0}: {1:N2} GB" -f $i.FullName, ($i.Length / 1GB) }
-            }
-          }
-          # The 15 largest top-level folders of the system drive: robocopy's
-          # list-only count (no copy), in parallel, capped at 50 s; a folder
-          # not finished in time is named, and errors (unreadable entries)
-          # are counted per folder.
+          $extra = @($env:RUNNER_TEMP, $env:ProgramData, (Join-Path $env:windir 'Temp'), (Join-Path $env:SystemDrive 'Users'))
+          # First, the 15 largest top-level folders of the system drive:
+          # robocopy's list-only count (no copy), in parallel, capped at
+          # 50 s; errors (unreadable entries) are counted per folder.
           "== largest top-level folders of $env:SystemDrive\ =="
           $tops = @(Get-ChildItem -LiteralPath "$env:SystemDrive\" -Directory -Force -ErrorAction SilentlyContinue |
             Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
@@ -353,10 +334,55 @@ jobs:
             foreach ($l in $out) { if ($l -match '^\s*Bytes\s*:\s*(\d+)') { $bytes = [int64]$Matches[1]; break } }
             [pscustomobject]@{ Folder = $dir; GB = [math]::Round($bytes / 1GB, 2); Unreadable = @($out | Where-Object { $_ -match 'ERROR \d+ \(0x' }).Count }
           })
-          $rows | Sort-Object GB -Descending | Select-Object -First 15 | Format-Table -AutoSize
-          $missing = @($tops.FullName | Where-Object { $_ -notin @($rows.Folder) })
-          "top-level folders not measured in 50 s: {0} {1}" -f $missing.Count, ($missing -join ', ')
           Get-Process robocopy -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $rows | Sort-Object GB -Descending | Select-Object -First 15 | Format-Table -AutoSize
+          foreach ($m in @($tops.FullName | Where-Object { $_ -notin @($rows.Folder) })) { "  ${m}: skipped: time" }
+          "== page, swap and hibernation files =="
+          Get-CimInstance Win32_PageFileUsage | Format-Table Name, @{n='AllocatedMB';e={$_.AllocatedBaseSize}}, @{n='CurrentUsageMB';e={$_.CurrentUsage}}, @{n='PeakUsageMB';e={$_.PeakUsage}}
+          foreach ($d in Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' }) {
+            foreach ($f in 'pagefile.sys', 'swapfile.sys', 'hiberfil.sys') {
+              $i = Get-Item -LiteralPath (Join-Path $d.Root $f) -Force -ErrorAction SilentlyContinue
+              if ($i) { "  {0}: {1:N2} GB" -f $i.FullName, ($i.Length / 1GB) }
+            }
+          }
+          # Then the recursive sizes, in parallel, capped at 90 s; a folder
+          # not finished in time prints "skipped: time", and entries that
+          # could not be read are counted.
+          $items = [System.Collections.Generic.List[object]]::new()
+          function Add-Item($label, $path) { $items.Add([pscustomobject]@{ Index = $items.Count; Label = $label; Path = $path }) }
+          function Add-Subfolders($label, $path) {
+            if (-not [IO.Directory]::Exists($path)) { "${path}: (absent)"; return }
+            $ev = @()
+            foreach ($c in Get-ChildItem -LiteralPath $path -Directory -Force -ErrorAction SilentlyContinue -ErrorVariable ev) { Add-Item $label $c.FullName }
+            if ($ev.Count) { "${path}: $($ev.Count) entries not listed" }
+          }
+          foreach ($p in $extra) { Add-Item 'total' $p }
+          Add-Subfolders 'users' (Join-Path $env:SystemDrive 'Users')
+          Add-Subfolders 'programdata' $env:ProgramData
+          Add-Item 'WER' (Join-Path $env:ProgramData 'Microsoft\Windows\WER')
+          Add-Item 'GOCACHE' (& go env GOCACHE)
+          Add-Subfolders 'serviceprofiles' (Join-Path $env:windir 'ServiceProfiles')
+          foreach ($p in 'System32\config', 'Logs', 'System32\LogFiles', 'Temp', 'SoftwareDistribution', 'Prefetch', 'System32\winevt\Logs') {
+            Add-Item 'win' (Join-Path $env:windir $p)
+          }
+          Add-Item 'svi' (Join-Path $env:SystemDrive 'System Volume Information')
+          $res = @($items | ForEach-Object -ThrottleLimit 4 -TimeoutSeconds 90 -Parallel {
+            $it = $_
+            $line = '(absent)'
+            if ([IO.Directory]::Exists($it.Path)) {
+              $ev = @()
+              $s = (Get-ChildItem -LiteralPath $it.Path -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable ev | Measure-Object -Property Length -Sum).Sum
+              $line = "{0:N2} GB (unreadable entries: {1})" -f ($s / 1GB), $ev.Count
+            }
+            [pscustomobject]@{ Index = $it.Index; Line = $line }
+          })
+          $done = @{}
+          foreach ($r in $res) { $done[$r.Index] = $r.Line }
+          foreach ($it in $items) {
+            $l = $done[$it.Index]
+            if ($null -eq $l) { $l = 'skipped: time' }
+            "{0} {1}: {2}" -f $it.Label, $it.Path, $l
+          }
           exit 0
       # internal/state's tests crashed on Windows with an access
       # violation (0xc0000005) and no Go trace. Run 10 more times,

@@ -2761,21 +2761,37 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		res := runProbe4Service(t, m, name+"d", mustSID(t, dSID), dir, exe,
 			probe4Config{Exe: exe, Mode: "tempdir", Users: map[string]probeUser{"b": u}, Tag: tag, Wait: 6 * time.Minute}, nil)
 		after, aerr := p4DirNames(winTemp)
-		var added []string
+		var added, inside []string
 		byRunner := 0
 		for n := range after {
 			if before[n] || n == "vettid-p4t-"+tag {
 				continue
 			}
-			o := p4OwnerOf(filepath.Join(winTemp, n))
+			p := filepath.Join(winTemp, n)
+			o := p4OwnerOf(p)
 			if o == u.SID {
 				byRunner++
+				// One level into a new folder the runner owns. A new runner
+				// user owns no folder there before the run, so no existing
+				// folder needs the same look.
+				if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+					sub, serr := p4DirNames(p)
+					if serr != nil {
+						inside = append(inside, n+`\: `+serr.Error())
+					}
+					for c := range sub {
+						inside = append(inside, n+`\`+c+"(owner "+p4OwnerOf(filepath.Join(p, c))+")")
+					}
+				}
 			}
 			added = append(added, n+"(owner "+o+")")
 		}
 		slices.Sort(added)
+		slices.Sort(inside)
 		p4Fact(t, "tempdir", "windir_temp_new", strings.Join(added, " "), "count", strconv.Itoa(len(added)),
-			"owned_by_runner", strconv.Itoa(byRunner), "list_before", errString(berr), "list_after", errString(aerr))
+			"owned_by_runner", strconv.Itoa(byRunner), "inside_runner_folders", strings.Join(inside, " "),
+			"method", "top-level names before and after the run, one level into new runner-owned folders; misses entries made and removed during the run and changes inside existing folders",
+			"list_before", errString(berr), "list_after", errString(aerr))
 		r := res.Temp
 		if r == nil {
 			t.Fatal("no tempdir record")
@@ -2794,7 +2810,7 @@ func TestRunnerCleanupProbe(t *testing.T) {
 			"private_file", pr.Private)
 		for _, e := range r.PerRunEntries {
 			p4Fact(t, "tempdir perrun_entry", "name", e.Name, "owner", e.Owner, "runner_owned", strconv.FormatBool(e.Owner == u.SID),
-				"service_delete", e.Delete, "after", e.After)
+				"sddl_as_service", e.SDDL, "service_delete", e.Delete, "after", e.After)
 		}
 		p4Fact(t, "tempdir perrun_folder", "list", r.PerRunList, "entries", strconv.Itoa(len(r.PerRunEntries)),
 			"service_delete", r.PerRunFolderDelete, "after", r.PerRunFolderAfter)
