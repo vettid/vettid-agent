@@ -152,8 +152,8 @@ type p4LyLauncherCmd struct {
 	Exit bool    `json:"exit,omitempty"`
 }
 
-func p4LyLauncherCmdPath(label string) string {
-	return filepath.Join(filepath.Dir(*p4Exe), "launcherx-ycmd-"+label+".txt")
+func p4LyLauncherCmdPath(dir, label string) string {
+	return filepath.Join(dir, "launcherx-ycmd-"+label+".txt")
 }
 
 // runP4LyLauncher is variant y's launcher (phase y or yb). It does
@@ -196,7 +196,7 @@ func runP4LyLauncher() int {
 	}
 	_ = writeJSON(*p4Out, rec)
 
-	cmdPath := p4LyLauncherCmdPath(*p4Label)
+	cmdPath := p4LyLauncherCmdPath(filepath.Dir(*p4Exe), *p4Label)
 	var c p4LyLauncherCmd
 	got := false
 	for end := time.Now().Add(3 * time.Minute); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
@@ -718,8 +718,8 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 	y.StageAck["held"] = e.stage(p4LxCmd{Stage: label + "-held", Targets: targets, Extra: true, ResumeLabel: label + "-prog"})
 	if p4LyIsS(label) {
 		// Item 29: the launcher exits before the program runs.
-		_ = writeJSON(p4LyLauncherCmdPath(label), p4LyLauncherCmd{Seq: 2, Exit: true})
-		e.folder(p4LyLauncherCmdPath(label))
+		_ = writeJSON(p4LyLauncherCmdPath(e.cmdDir, label), p4LyLauncherCmd{Seq: 2, Exit: true})
+		e.folder(p4LyLauncherCmdPath(e.cmdDir, label))
 		y.Launcher, _ = p4LxWait(launcherOut, 45*time.Second, func(l p4LyLauncher) bool { return l.Done })
 		if ev, err := windows.WaitForSingleObject(pi.Process, 10000); err != nil || ev != windows.WAIT_OBJECT_0 {
 			y.LauncherExit = fmt.Sprintf("not exited (wait %#x, %v)", ev, err)
@@ -789,8 +789,8 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 	y.StageAck["c-alive"] = e.stage(p4LxCmd{Stage: label + "-alive", Targets: targets, Extra: true})
 
 	// The launcher exits; the program and logon #1 try again.
-	_ = writeJSON(p4LyLauncherCmdPath(label), p4LyLauncherCmd{Seq: 2, Exit: true})
-	e.folder(p4LyLauncherCmdPath(label))
+	_ = writeJSON(p4LyLauncherCmdPath(e.cmdDir, label), p4LyLauncherCmd{Seq: 2, Exit: true})
+	e.folder(p4LyLauncherCmdPath(e.cmdDir, label))
 	y.Launcher, _ = p4LxWait(launcherOut, 45*time.Second, func(l p4LyLauncher) bool { return l.Done })
 	if ev, err := windows.WaitForSingleObject(pi.Process, 10000); err != nil {
 		y.LauncherExit = "wait: " + err.Error()
@@ -817,8 +817,8 @@ func p4LyGiveSecret(e p4LxSvcEnv, y *p4LyY, launcher windows.Handle) string {
 	// Without the secret the launcher is still told, so that it stops
 	// waiting.
 	fail := func(why string) string {
-		_ = writeJSON(p4LyLauncherCmdPath(y.Label), p4LyLauncherCmd{Seq: 1})
-		e.folder(p4LyLauncherCmdPath(y.Label))
+		_ = writeJSON(p4LyLauncherCmdPath(e.cmdDir, y.Label), p4LyLauncherCmd{Seq: 1})
+		e.folder(p4LyLauncherCmdPath(e.cmdDir, y.Label))
 		return strings.Join(append(steps, why), "; ")
 	}
 	if y.Launcher.LogonSID != y.LogonSID {
@@ -863,8 +863,8 @@ func p4LyGiveSecret(e p4LxSvcEnv, y *p4LyY, launcher windows.Handle) string {
 	// the secret waits in this one.
 	y.StageAck["secret"] = e.stage(p4LxCmd{Stage: y.Label + "-secret", PipeOf: uint32(windows.GetCurrentProcessId()),
 		Targets: []p4Target{{Label: y.Label, PID: y.LauncherPID}}, Extra: true})
-	_ = writeJSON(p4LyLauncherCmdPath(y.Label), p4LyLauncherCmd{Seq: 1, Pipe: uintptr(inLauncher)})
-	e.folder(p4LyLauncherCmdPath(y.Label))
+	_ = writeJSON(p4LyLauncherCmdPath(e.cmdDir, y.Label), p4LyLauncherCmd{Seq: 1, Pipe: uintptr(inLauncher)})
+	e.folder(p4LyLauncherCmdPath(e.cmdDir, y.Label))
 	return strings.Join(append(steps, "handle sent"), "; ")
 }
 

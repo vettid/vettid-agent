@@ -50,6 +50,12 @@ func p4LyListsFor(label, logon, svc string, ba bool) (def, proc, thread string) 
 	return def, proc, thread
 }
 
+// p4LyIsY reports whether label is one of item 21's variants (y, yb, y1,
+// y2, y3).
+func p4LyIsY(label string) bool {
+	return label == "y" || label == "yb" || label == "y1" || label == "y2" || label == "y3"
+}
+
 // p4LyIsS reports whether label is item 29's (s1: handles held; s2:
 // closed).
 func p4LyIsS(label string) bool { return label == "s1" || label == "s2" }

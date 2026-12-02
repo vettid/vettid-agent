@@ -499,7 +499,7 @@ func runP4LxLauncher() int {
 	if *p4Phase == "j" {
 		return runP4LhLauncher()
 	}
-	if *p4Phase == "y" || *p4Phase == "yb" || p4LwIsW(*p4Phase) {
+	if p4LyIsY(*p4Phase) || p4LyIsS(*p4Phase) || p4LwIsW(*p4Phase) {
 		return runP4LyLauncher()
 	}
 	if *p4Phase == "x" || *p4Phase == "xm" || *p4Phase == "z" {
