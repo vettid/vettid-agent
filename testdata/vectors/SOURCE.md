@@ -23,6 +23,7 @@ unchanged.
 | `leash.json` | `testdata/vectors/leash.json` | `b1200366e5310cd5ac7bbded3bb035b6efa1408579a7c19bd4a73ca9fcba2beb` | `vectors_test.go` `TestLeashVectors` |
 | `invite.json` | `testdata/vectors/invite.json` | `6d7be9ba65f8426070ee54f0ea6ed84fed1e49c54eb31e09a1e177d3d5286d2f` | `internal/pairing` `TestInviteVector` |
 | `handshake.json` | `testdata/vectors/handshake.json` | `9b69503b507fd117ab3d6a66368cb60bb24e09286867921a6f473fb476fb0577` | `internal/pairing` `TestHandshakeVector` |
+| `pair-code.json` | `testdata/vectors/pair-code.json` | `e08ffccab89cf71f5064c9aa113565da1a057cb51ac7a464b8be167adcb51d78` | `internal/pairing` `TestShortCode*` |
 
 `TestLeashVectors` checks the file's sha256 against this table, that each
 key matches its seed, and for each case (`a`, `b`) that
@@ -54,6 +55,19 @@ opens under the ephemeral key (seed 32 x 0x0c) and gives `K_e` and
 the key schedule gives `prk`; `hs.fin` opens with `k_i2r` and reveals
 `n_I`, which opens `sas_commit`; and the SAS is the vector's `564218`,
 shown as `564 218`.
+
+`pair-code.json` (VAULT-MESSAGING §6.7.2, RELAY-PROTOCOL §6.9.1) is
+checked through the short code's own path, against a fake relay:
+`TestShortCodeNormalizeVectors` reads every `normalize` input as the
+code, the symbols text or a link; `TestShortCodeRelayForms` normalizes
+or refuses every `relay_forms` input as `--relay`; `TestShortCodeSaltLists`
+serves each `salt_lists` list without `seen` (a vault's record) and gets
+past the checks with a valid list, the clock text for the clock check
+and the failure text for any other, with nothing redeemed;
+`TestShortCodeRedeemVector` redeems with the vector's `tag` for the
+vector's salt and opens `blob` into `bundle_json`; and
+`TestShortCodeBlobRefused` refuses each `not_open` case the relay can
+cause (another claim id, `s_c` or blob) and the desktop's blob.
 
 `.gitattributes` keeps line endings unchanged on every platform, so the
 sha256 holds on Windows checkouts too.
