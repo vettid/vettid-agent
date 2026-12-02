@@ -13,6 +13,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/pairing/pairtest"
 	"github.com/vettid/vettid-vault/client"
+	"github.com/vettid/vettid-vault/vms/invite"
 	"github.com/vettid/vettid-vault/vms/paircode"
 )
 
@@ -53,6 +54,31 @@ func TestShortCodeFreesMemory(t *testing.T) {
 	if h := heap.Load(); h >= 64<<20 {
 		t.Errorf("%d MiB in use before the redeem", h>>20)
 	}
+	// And x's block, after the redeem.
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if ms.HeapAlloc >= 64<<20 {
+		t.Errorf("%d MiB in use after the redeem", ms.HeapAlloc>>20)
+	}
+}
+
+// A SAS that does not format is "didn't work" after a short code (the
+// run's short flag set by the redeem), and its own error after a link.
+func TestPairSASUnformattedShort(t *testing.T) {
+	old := formatSAS
+	formatSAS = func(string) (string, error) { return "", errors.New("the SAS does not format") }
+	t.Cleanup(func() { formatSAS = old })
+	e := newEnv(t)
+	if err := e.pair(context.Background(), e.shortCode(""), shortOpts(e, "example.com")); !errors.Is(err, ErrCodeDidntWork) {
+		t.Errorf("short code: %v", err)
+	}
+	if r, _ := e.record(); r != nil {
+		t.Errorf("short code: a record was left (phase %s)", r.Phase)
+	}
+	e = newEnv(t)
+	if err := e.pair(context.Background(), e.code(invite.KindAgent, time.Minute), nil); err == nil || errors.Is(err, ErrCodeDidntWork) || !strings.Contains(err.Error(), "does not format") {
+		t.Errorf("link: %v", err)
+	}
 }
 
 // The memory asked for is the block and room beside it: free memory of
@@ -90,10 +116,15 @@ func TestShortCodeRedeemOversized(t *testing.T) {
 	_, err := vectorRedeemer(t, v, f).redeem(context.Background(), vectorCode(t, v.Code))
 	checkOutcome(t, err, ErrCodeDidntWork)
 	if f.redeems.Load() != 1 {
-		t.Errorf("%d redeems", f.redeems.Load())
+		t.Fatalf("%d redeems", f.redeems.Load())
 	}
-	if <-whole {
-		t.Error("the whole 64 MiB answer was read")
+	select {
+	case w := <-whole:
+		if w {
+			t.Error("the whole 64 MiB answer was read")
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("the relay's answer never ended")
 	}
 }
 

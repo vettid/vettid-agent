@@ -158,6 +158,13 @@ func truncateUTF8(s string, n int) string {
 // FormatSAS returns the six-digit SAS as "123 456". Anything else is an
 // error (fail secure: never show a malformed code to compare).
 func FormatSAS(sas string) (string, error) {
+	return formatSAS(sas)
+}
+
+// formatSAS is FormatSAS for showAndWait; tests replace it.
+var formatSAS = formatSASOf
+
+func formatSASOf(sas string) (string, error) {
 	if len(sas) != 6 {
 		return "", errors.New("the handshake did not give a six-digit code")
 	}
@@ -629,7 +636,7 @@ func (r *run) codeError(ctx context.Context, err error) error {
 // the owner's decision.
 func (r *run) showAndWait(ctx context.Context, d *client.Device, rec *Record, sas string) error {
 	o := r.o
-	shown, err := FormatSAS(sas)
+	shown, err := formatSAS(sas)
 	if err != nil {
 		if r.short {
 			return r.failWipe(ErrCodeDidntWork)

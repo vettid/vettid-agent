@@ -162,8 +162,8 @@ func TestPairShortCodeCommand(t *testing.T) {
 	}
 }
 
-// The three operator texts the owner approved (Ground Control 22188),
-// copied here: a reworded one fails.
+// The three operator texts as the owner approved them, copied here: a
+// reworded one fails.
 func TestPairOperatorTextsApproved(t *testing.T) {
 	collapse := func(s string) string { return strings.Join(strings.Fields(s), " ") }
 	if got, want := pairing.ErrRelayFlag.Error(), "--relay must be the relay your phone shows under the code: a host name, with its port if the phone shows one (for example relay.example.org or relay.example.org:8443); an IP address, a path or a scheme other than https is refused"; got != want {
