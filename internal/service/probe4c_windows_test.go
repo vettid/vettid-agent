@@ -82,6 +82,15 @@ type p4LxCmd struct {
 	Files   []string   `json:"files,omitempty"` // prober: the owner's rights; program: create
 	CLSID   string     `json:"clsid,omitempty"` // program: the COM activation to try
 	End     bool       `json:"end,omitempty"`
+	// The third round (variant x): the prober also runs p4LxExtraProbe on
+	// each target, and tries THREAD_RESUME on the target labelled
+	// ResumeLabel; the program reopens, writes and deletes its files Own,
+	// makes the folders Mkdirs, and runs Tools.
+	Extra       bool       `json:"extra,omitempty"`
+	ResumeLabel string     `json:"resume_label,omitempty"`
+	Own         []string   `json:"own,omitempty"`
+	Mkdirs      []string   `json:"mkdirs,omitempty"`
+	Tools       *p4LxTools `json:"tools,omitempty"`
 }
 
 // p4LxHeld is what a handle the prober opened at stage (a) still does.
@@ -110,6 +119,7 @@ type p4LxProber struct {
 	Probes   map[string]p4OpenProbe `json:"probes"` // stage/label
 	Held     map[string]p4LxHeld    `json:"held"`   // stage/label
 	Files    map[string]p4LxFile    `json:"files"`  // stage/folder
+	Extra    map[string]p4LxExtra   `json:"extra"`  // stage/label (variant x)
 }
 
 // p4LxProg is a logon-#2 program's record.
@@ -124,6 +134,9 @@ type p4LxProg struct {
 	Files     map[string]string      `json:"files"` // folder: create result
 	COM       string                 `json:"com,omitempty"`
 	Probes    map[string]p4OpenProbe `json:"probes"`
+	Own       map[string]string      `json:"own,omitempty"`    // file: reopen, write, delete
+	Mkdirs    map[string]string      `json:"mkdirs,omitempty"` // folder: create result
+	Tools     map[string]string      `json:"tools,omitempty"`  // tool: result
 }
 
 // p4LxLauncher is a launcher's record.
@@ -203,6 +216,8 @@ type p4LxResult struct {
 	ProberLauncherPID uint32            `json:"prober_launcher_pid"`
 	AdminTargets      map[string]uint32 `json:"admin_targets"`
 	Admin             string            `json:"admin_wait"`
+	// X is the third round's variant (probe4d).
+	X *p4LxX `json:"x,omitempty"`
 }
 
 // p4LxFolder is the folder name of item 4's kind ("f1" plain, "f2" with
@@ -446,6 +461,9 @@ func p4LxWait[T any](path string, d time.Duration, ok func(T) bool) (T, bool) {
 // start the program 2c-style and wait; s first sets its own token's
 // default DACL.
 func runP4LxLauncher() int {
+	if *p4Phase == "x" {
+		return runP4LxLauncherX()
+	}
 	self := windows.GetCurrentProcessToken()
 	rec := p4LxLauncher{Phase: *p4Phase, PID: windows.GetCurrentProcessId(), User: readTokenFacts(self).User, LogonSID: logonSIDOf(self)}
 	if *p4Phase == "s" {
@@ -504,7 +522,7 @@ func runP4LxLauncher() int {
 	}
 	rec.Done = true
 	_ = writeJSON(*p4Out, rec)
-	time.Sleep(20 * time.Minute)
+	time.Sleep(40 * time.Minute)
 	return 0
 }
 
@@ -514,7 +532,7 @@ func runP4LxProber() int {
 	runtime.LockOSThread()
 	tok := windows.GetCurrentProcessToken()
 	r := p4LxProber{PID: windows.GetCurrentProcessId(), TID: windows.GetCurrentThreadId(), User: readTokenFacts(tok).User, LogonSID: logonSIDOf(tok),
-		Probes: map[string]p4OpenProbe{}, Held: map[string]p4LxHeld{}, Files: map[string]p4LxFile{}}
+		Probes: map[string]p4OpenProbe{}, Held: map[string]p4LxHeld{}, Files: map[string]p4LxFile{}, Extra: map[string]p4LxExtra{}}
 	_ = writeJSON(*p4Out, r)
 	type held struct{ p, t windows.Handle }
 	hs := map[string]held{}
@@ -529,7 +547,7 @@ func runP4LxProber() int {
 		}
 	}()
 	cmdPath := filepath.Join(filepath.Dir(*p4Exe), "launcherx-cmd-prober.txt")
-	for end := time.Now().Add(20 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+	for end := time.Now().Add(40 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 		c, ok := p4LxReadCmd(cmdPath)
 		if !ok || c.Seq <= r.Ack {
 			continue
@@ -555,6 +573,9 @@ func runP4LxProber() int {
 				}
 			}
 			r.Probes[key] = p4ProbeTarget(tg, r.User)
+			if c.Extra {
+				r.Extra[key] = p4LxExtraProbe(tg, tg.Label == c.ResumeLabel)
+			}
 		}
 		// What the handles held from this variant's stage (a) still do.
 		for lb, h := range hs {
@@ -597,13 +618,28 @@ func runP4LxProg() int {
 		ProcessSD: sdOf(windows.CurrentProcess()), ThreadSD: sdOf(windows.CurrentThread()), Files: map[string]string{}, Probes: map[string]p4OpenProbe{}}
 	_ = writeJSON(*p4Out, r)
 	cmdPath := filepath.Join(filepath.Dir(*p4Exe), "launcherx-cmd-"+*p4Label+".txt")
-	for end := time.Now().Add(20 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+	for end := time.Now().Add(40 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 		c, ok := p4LxReadCmd(cmdPath)
 		if !ok || c.Seq <= r.Ack {
 			continue
 		}
 		for _, f := range c.Files {
 			r.Files[filepath.Base(filepath.Dir(f))] = errString(os.WriteFile(f, []byte("probe4 launcher run file\n"), 0o600))
+		}
+		for _, d := range c.Mkdirs {
+			if r.Mkdirs == nil {
+				r.Mkdirs = map[string]string{}
+			}
+			r.Mkdirs[filepath.Base(filepath.Dir(d))+"/"+filepath.Base(d)] = p4LxMkdirAndFile(d)
+		}
+		for _, f := range c.Own {
+			if r.Own == nil {
+				r.Own = map[string]string{}
+			}
+			r.Own[filepath.Base(filepath.Dir(f))] = p4LxOwnFile(f)
+		}
+		if c.Tools != nil {
+			r.Tools = p4LxRunTools(*c.Tools)
 		}
 		if c.CLSID != "" {
 			r.COM = p4Run(90*time.Second, *p4Exe, "-test.run=^TestProbe4ChildHelper$", "-p4-mode=com-create", "-p4-clsid="+c.CLSID)
@@ -748,7 +784,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 
 		// (a) as created, held suspended.
 		tA := time.Now()
-		vr.StageAck["a"] = proberStage(p4LxCmd{Stage: v + "-a", Targets: []p4Target{target}, Hold: true})
+		vr.StageAck["a"] = proberStage(p4LxCmd{Stage: v + "-a", Targets: []p4Target{target}, Hold: true, Extra: true})
 		tAEnd := time.Now()
 
 		// (b) the service's lock through its own handles.
@@ -772,7 +808,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		vr.WindowMS = (tA.Sub(created) + tB.Sub(tAEnd)).Milliseconds()
 		vr.HoldMS = tAEnd.Sub(tA).Milliseconds()
 		vr.ProcessSDAfterB, vr.ThreadSDAfterB = sdOf(pi.Process), sdOf(pi.Thread)
-		vr.StageAck["b"] = proberStage(p4LxCmd{Stage: v + "-b", Targets: []p4Target{target}})
+		vr.StageAck["b"] = proberStage(p4LxCmd{Stage: v + "-b", Targets: []p4Target{target}, Extra: true})
 
 		// (c) resumed, after the launcher's own lock and its program's start.
 		_, _ = windows.ResumeThread(pi.Thread)
@@ -789,7 +825,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		if progPID != 0 {
 			targets = append(targets, p4Target{Label: v + "-prog", PID: progPID, TID: progTID})
 		}
-		vr.StageAck["c"] = proberStage(p4LxCmd{Stage: v + "-c", Targets: targets})
+		vr.StageAck["c"] = proberStage(p4LxCmd{Stage: v + "-c", Targets: targets, Extra: true})
 
 		// Logon #2's control (its program opens its launcher); in p also the
 		// files and the COM attempt.
@@ -851,6 +887,11 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		}
 		writeCmd(v, p4LxCmd{Seq: 2, Stage: "end", End: true})
 	}
+	// The third round's variant x (probe4d).
+	r.X = runP4LxVariantX(p4LxSvcEnv{c: c, ua: ua, desk: desk, svcSID: svcSID, cmdDir: cmdDir, args: args,
+		keep:     func(pi windows.ProcessInformation, job windows.Handle) { alive = append(alive, live{pi, job}) },
+		folder:   func(path string) { folders = append(folders, path) },
+		writeCmd: writeCmd, stage: proberStage})
 	// The administrator (the test) reads the tokens of logon #1's launcher
 	// and program and of each variant's launcher while they are alive:
 	// after every stage (c), before the prober ends and the jobs are ended.
@@ -859,6 +900,12 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		if vr := r.Variants[v]; vr != nil && vr.LauncherPID != 0 {
 			r.AdminTargets["launcher_"+v] = vr.LauncherPID
 		}
+	}
+	if r.X != nil && r.X.Launcher.PID != 0 {
+		r.AdminTargets["launcher_x"] = r.X.Launcher.PID
+	}
+	if r.X != nil && r.X.ProgramPID != 0 {
+		r.AdminTargets["launcher_x_program"] = r.X.ProgramPID
 	}
 	r.Admin = "no ready file configured"
 	if c.Ready != "" {
@@ -997,7 +1044,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	tag := randHex(4)
 	t.Cleanup(func() {
 		endProcessesUnder(t, dir)
-		for _, kind := range []string{"f1", "f2"} {
+		for _, kind := range []string{"f1", "f2", "xf1", "xf2", "xtools"} {
 			p := filepath.Join(dir, p4LxFolder(kind, tag))
 			if _, err := os.Stat(p); err == nil {
 				p4Fact(t, "launcher cleanup", "folder", p, "admin_remove", p4AdminForceRemove(t, p))
@@ -1079,9 +1126,11 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		return true
 	}
 
+	toolPaths, keyFile, keyContent := p4LxXTools(t, dir)
+	p4Fact(t, "launcher x tools_found", "paths", fmt.Sprint(toolPaths), "key", strconv.FormatBool(keyFile != ""))
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
 		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua}, Tag: tag, CLSID: runCLSID,
-			Ready: ready, Done: adminDone, Wait: 19 * time.Minute}, during)
+			Ready: ready, Done: adminDone, Wait: 34 * time.Minute, Tools: toolPaths, SSHKey: keyContent}, during)
 	r := res.Launcher
 	if r == nil {
 		t.Fatal("no launcher record")
@@ -1099,7 +1148,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		}
 	}
 	p4Fact(t, "launcher admin", "admin_wait", r.Admin, "enable_debug", adminDebug, "targets", fmt.Sprint(r.AdminTargets))
-	for _, k := range []string{"prober_launcher", "prober_program", "launcher_p", "launcher_t", "launcher_s"} {
+	for _, k := range []string{"prober_launcher", "prober_program", "launcher_p", "launcher_t", "launcher_s", "launcher_x", "launcher_x_program"} {
 		a, ok := admin[k]
 		if !ok {
 			p4Fact(t, "launcher admin_read", "target", k, "read", "none")
@@ -1312,5 +1361,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 			t.Errorf("the prober did not acknowledge the files stage: %q", vp.StageAck["files"])
 		}
 	}
+	// The third round (probe4d): variant x, and the tools' control.
+	p4LxXFacts(t, r.X, pr, admin, p4LxToolsControl(t, toolPaths, keyFile), tag)
 	p4Sweep(t, "launcher", ua.SID)
 }
