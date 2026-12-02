@@ -13,11 +13,14 @@
 package pairtest
 
 import (
+	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -30,6 +33,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/invite"
+	"github.com/vettid/vettid-vault/vms/paircode"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
@@ -130,6 +134,13 @@ type Vault struct {
 	// and vault.status, with its inner id, type and body; it may answer
 	// with SendResponse or SendEvent.
 	OnRequest func(id, typ string, body []byte)
+
+	// codeSalt is the relay's one lookup salt (made at the first
+	// ShortCode); codeClaims are the short codes' claims; redeems counts
+	// the redeems.
+	codeSalt   *paircode.Salt
+	codeClaims []codeClaim
+	redeems    int
 }
 
 // New starts a Vault; Close stops it.
@@ -242,6 +253,143 @@ func (v *Vault) CodeWithRelay(k invite.Kind, ttl time.Duration, relay string) (s
 	v.mu.Unlock()
 	q := &invite.QR{Kind: k, Relay: relay, ClaimID: claim, Hash: h, Key: kb, Exp: exp.Unix()}
 	return q.Link()
+}
+
+// ShortCodeRelay is the canonical relay base URL (VAULT-MESSAGING
+// §6.7.2) of ShortCode's pairings: a host name the servers' certificate
+// holds, which HostClient reaches.
+const ShortCodeRelay = "https://example.com"
+
+// HostClient trusts the servers' certificate and reaches the relay
+// whatever host is asked for, ShortCodeRelay among them.
+func (v *Vault) HostClient() *http.Client {
+	tr := v.srv.Client().Transport.(*http.Transport).Clone()
+	addr := v.srv.Listener.Addr().String()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	tr.TLSClientConfig.ServerName = "example.com"
+	return &http.Client{Transport: tr}
+}
+
+// codeClaim is a short code's claim at the relay (RELAY-PROTOCOL
+// §6.9.1).
+type codeClaim struct {
+	saltID  string
+	tag     []byte
+	claimID string
+	sc      []byte
+	blob    []byte
+	exp     time.Time
+}
+
+// ShortCode makes an agent pairing with a short code (VAULT-MESSAGING
+// §6.7.2), as a vault does on device.pair.create{form: "code"}, and
+// returns the code as the phone shows it (XXXX-XXXX). The bundle names
+// ShortCodeRelay as the vault's relay; vaultURL, if not empty, is put
+// there instead (the vault's URL as provisioned).
+func (v *Vault) ShortCode(ttl time.Duration, vaultURL string) (string, error) {
+	now := time.Now().UTC()
+	v.mu.Lock()
+	if v.codeSalt == nil {
+		nonce := make([]byte, paircode.NonceSize)
+		if _, err := rand.Read(nonce); err != nil {
+			v.mu.Unlock()
+			return "", err
+		}
+		e := paircode.Epoch(now)
+		sr := paircode.SaltR(ShortCodeRelay, e, nonce)
+		v.codeSalt = &paircode.Salt{SaltID: paircode.SaltID(sr), Epoch: e, Nonce: nonce, SR: sr}
+	}
+	salt := *v.codeSalt
+	v.mu.Unlock()
+	if vaultURL == "" {
+		vaultURL = ShortCodeRelay
+	}
+	id, err := envelope.NewULID(now)
+	if err != nil {
+		return "", err
+	}
+	open, err := v.relayClient().MintOpenToken(v.srv.URL, 10*time.Minute, "")
+	if err != nil {
+		return "", err
+	}
+	b := &invite.Bundle{Kind: "agent", InviteID: id, Token: open, Exp: now.Add(ttl).Truncate(time.Second),
+		Vault: handshake.Principal{IK: v.ik.Public().(ed25519.PublicKey), KEM: v.kem.Public(),
+			Relay: handshake.RelayAddr{URL: vaultURL, Mailbox: v.mailbox(), PK: v.relayPK()}}}
+	bj, err := b.Marshal()
+	if err != nil {
+		return "", err
+	}
+	code, err := paircode.NewCode()
+	if err != nil {
+		return "", err
+	}
+	tag, err := paircode.Tag(paircode.PurposeAgent, ShortCodeRelay, code, salt.SR)
+	if err != nil {
+		return "", err
+	}
+	sc := make([]byte, paircode.SaltSize)
+	if _, err := rand.Read(sc); err != nil {
+		return "", err
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	claimID := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw))[:invite.ClaimIDLen]
+	x, err := paircode.X(paircode.PurposeAgent, ShortCodeRelay, code, sc)
+	if err != nil {
+		return "", err
+	}
+	kw, err := paircode.KW(x)
+	if err != nil {
+		return "", err
+	}
+	blob, err := paircode.Seal(kw, paircode.PurposeAgent, ShortCodeRelay, claimID, sc, bj)
+	if err != nil {
+		return "", err
+	}
+	v.mu.Lock()
+	v.codeClaims = append(v.codeClaims, codeClaim{saltID: salt.SaltID, tag: tag, claimID: claimID, sc: sc, blob: blob, exp: now.Add(paircode.TTL)})
+	v.mu.Unlock()
+	return paircode.Display(code), nil
+}
+
+// redeemCode answers POST /v1/pair-code/redeem: the claim whose tag a
+// tag of the body matches, once, or 404 code_unknown.
+func (v *Vault) redeemCode(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Tags []struct {
+			SaltID string `json:"salt_id"`
+			Tag    []byte `json:"tag"`
+		} `json:"tags"`
+	}
+	if json.NewDecoder(r.Body).Decode(&in) != nil {
+		relayError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.redeems++
+	for i, c := range v.codeClaims {
+		for _, t := range in.Tags {
+			if t.SaltID == c.saltID && bytes.Equal(t.Tag, c.tag) {
+				v.codeClaims = append(v.codeClaims[:i], v.codeClaims[i+1:]...)
+				writeJSON(w, http.StatusOK, map[string]any{"claim_id": c.claimID, "salt": c.sc, "blob": c.blob,
+					"expires_at": c.exp.Format(time.RFC3339)})
+				return
+			}
+		}
+	}
+	relayError(w, http.StatusNotFound, "code_unknown")
+}
+
+// Redeems returns how many code redeems the relay was sent.
+func (v *Vault) Redeems() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.redeems
 }
 
 // SAS returns the vault's SAS of the last handshake ("" before hs.fin).
@@ -534,6 +682,16 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"mailbox_id": relayauth.MailboxID(pk), "limits": map[string]any{}})
+	case r.Method == http.MethodGet && p == "/v1/pair-code/salts":
+		v.mu.Lock()
+		var list []any
+		if v.codeSalt != nil {
+			list = append(list, map[string]any{"salt_id": v.codeSalt.SaltID, "epoch": v.codeSalt.Epoch, "nonce": v.codeSalt.Nonce})
+		}
+		v.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"salts": list})
+	case r.Method == http.MethodPost && p == "/v1/pair-code/redeem":
+		v.redeemCode(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/v1/claim/"):
 		id := strings.TrimPrefix(p, "/v1/claim/")
 		v.mu.Lock()

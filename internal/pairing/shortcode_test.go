@@ -499,15 +499,22 @@ func sealVector(t *testing.T, v *pcVector, bundle string) string {
 }
 
 // A blob that opens but holds a bundle of another kind, a remote one, or
-// one naming another relay as the vault's, ends with the same text.
+// one naming another relay as the vault's, ends with the same text. The
+// vault's relay URL in another form of r (a trailing slash, upper case,
+// :443) is r: the vault keeps its URL as provisioned.
 func TestShortCodeBundleChecks(t *testing.T) {
 	v := loadPairCode(t)
-	for _, c := range []struct{ name, from, to string }{
-		{"kind desktop", `"kind":"agent"`, `"kind":"desktop"`},
-		{"kind connection", `"kind":"agent"`, `"kind":"connection"`},
-		{"remote", `"remote":false`, `"remote":true`},
-		{"another relay", `"url":"https://relay.vettid.org"`, `"url":"https://relay.example.org"`},
-		{"a trailing slash", `"url":"https://relay.vettid.org"`, `"url":"https://relay.vettid.org/"`},
+	for _, c := range []struct {
+		name, from, to string
+		ok             bool
+	}{
+		{"kind desktop", `"kind":"agent"`, `"kind":"desktop"`, false},
+		{"kind connection", `"kind":"agent"`, `"kind":"connection"`, false},
+		{"remote", `"remote":false`, `"remote":true`, false},
+		{"another relay", `"url":"https://relay.vettid.org"`, `"url":"https://relay.example.org"`, false},
+		{"another port", `"url":"https://relay.vettid.org"`, `"url":"https://relay.vettid.org:8443"`, false},
+		{"a trailing slash", `"url":"https://relay.vettid.org"`, `"url":"https://relay.vettid.org/"`, true},
+		{"upper case and :443", `"url":"https://relay.vettid.org"`, `"url":"https://Relay.VettID.org:443"`, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if strings.Count(v.Bundle, c.from) != 1 {
@@ -525,6 +532,12 @@ func TestShortCodeBundleChecks(t *testing.T) {
 				serveJSON(w, rec.Code, m)
 			}
 			_, err := vectorRedeemer(t, v, f).redeem(context.Background(), vectorCode(t, v.Code))
+			if c.ok {
+				if err != nil {
+					t.Fatalf("the same relay in another form: %v", err)
+				}
+				return
+			}
 			checkOutcome(t, err, ErrCodeDidntWork)
 		})
 	}

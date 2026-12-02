@@ -94,7 +94,7 @@ func TestPairCommand(t *testing.T) {
 				t.Errorf("stdin %v: stderr lacks %q:\n%s", viaStdin, w, e)
 			}
 		}
-		if viaStdin != strings.Contains(e, pairing.TextStart) {
+		if viaStdin != strings.Contains(e, pairing.TextStartCode) {
 			t.Errorf("stdin %v: start text shown %v", viaStdin, !viaStdin)
 		}
 		if strings.Contains(e, code) || strings.Contains(e, v.SAS()) {
@@ -122,5 +122,42 @@ func TestPairUsage(t *testing.T) {
 	var errOut bytes.Buffer
 	if rc := run([]string{"pair", "--state-dir", filepath.Join(t.TempDir(), "s"), "--label", " bad"}, &bytes.Buffer{}, &errOut); rc != 1 {
 		t.Errorf("bad name: exit %d", rc)
+	}
+}
+
+// TestPairShortCodeCommand: `pair --relay` with a short code typed on
+// standard input pairs, shows the code's start text, and never writes
+// the code; a --relay with no canonical form is refused before the code
+// is read, with nothing sent.
+func TestPairShortCodeCommand(t *testing.T) {
+	v := newVault(t)
+	code, err := v.ShortCode(10*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "state")
+	withTestPairing(t, v, code+"\n")
+	inner := pairOptions
+	pairOptions = func(o *pairing.Options) { inner(o); o.HTTP = v.HostClient() }
+	var out, errOut bytes.Buffer
+	if rc := run([]string{"pair", "--state-dir", dir, "--relay", "example.com"}, &out, &errOut); rc != 0 {
+		t.Fatalf("exit %d\n%s", rc, errOut.String())
+	}
+	e := errOut.String()
+	if out.Len() != 0 || !strings.Contains(e, pairing.TextStartCode) || !strings.Contains(e, pairing.TextPaired) {
+		t.Fatalf("stdout %q, stderr:\n%s", out.String(), e)
+	}
+	if strings.Contains(e, code) || strings.Contains(e, strings.ReplaceAll(code, "-", "")) {
+		t.Error("stderr holds the code")
+	}
+
+	v2 := newVault(t)
+	withTestPairing(t, v2, "never read\n")
+	errOut.Reset()
+	if rc := run([]string{"pair", "--state-dir", filepath.Join(t.TempDir(), "state"), "--relay", "http://example.com"}, &out, &errOut); rc != 1 {
+		t.Fatalf("bad --relay: exit %d", rc)
+	}
+	if !strings.Contains(errOut.String(), pairing.ErrRelayFlag.Error()) || strings.Contains(errOut.String(), pairing.TextStartCode) || len(v2.Requests()) != 0 {
+		t.Fatalf("bad --relay: %v requests, stderr:\n%s", v2.Requests(), errOut.String())
 	}
 }

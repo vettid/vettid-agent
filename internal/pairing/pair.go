@@ -72,11 +72,19 @@ type Options struct {
 	// Out is the operator's terminal (standard error).
 	Out io.Writer
 
+	// Relay is where a short code is redeemed (VAULT-MESSAGING §6.7.2):
+	// --relay, as the phone shows it under the code; "" means
+	// DefaultRelay. It is made canonical before use and refused
+	// (ErrRelayFlag) if it has no canonical form. A link ignores it.
+	Relay string
+
 	// HTTP, Now and PollWait are passed to the client (tests; nil and
 	// zero mean the client's defaults and time.Now).
 	HTTP     *http.Client
 	Now      func() time.Time
 	PollWait time.Duration
+	// freeMemory replaces the platform's free-memory reading (tests).
+	freeMemory func() (uint64, bool)
 }
 
 // Outcomes. Their texts are those of AGENT-PLAN §11; the caller shows
@@ -470,6 +478,16 @@ func (r *run) pairNew(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// VAULT-MESSAGING §6.7.2's order: 8 characters left after the removed
+	// ones is a short code; anything else is a link.
+	sc, err := ParseShortCode(text)
+	switch {
+	case err == nil:
+		defer sc.Wipe()
+		return r.pairShort(ctx, sc)
+	case !errors.Is(err, ErrNotShortCode):
+		return err // ErrCodeSymbols: nothing is sent
+	}
 	code, err := ParseCode(text, o.Now())
 	if errors.Is(err, ErrCodeExpired) {
 		return ErrExpired
@@ -514,6 +532,90 @@ func (r *run) pairNew(ctx context.Context) error {
 	if vurl, _ := d.VaultMailbox(); vurl == "" || strings.TrimRight(vurl, "/") != strings.TrimRight(code.Relay, "/") {
 		return r.failWipe(ErrRelayMismatch)
 	}
+	return r.showAndWait(ctx, d, rec, sas)
+}
+
+// pairShort pairs with a short code (AGENT-PLAN §4.3 step 2,
+// VAULT-MESSAGING §6.7.2): the protector is prepared first, then the code
+// is redeemed once at the relay, the device is created with fresh keys on
+// that relay, and the handshake starts from the opened bundle
+// (client PairBundle). Any failure after the redeem drops everything and
+// gives the "didn't work" text; an interruption gives the usual one.
+func (r *run) pairShort(ctx context.Context, sc *ShortCode) error {
+	o := r.o
+	raw := o.Relay
+	if raw == "" {
+		raw = DefaultRelay
+	}
+	relay, err := CanonicalRelay(raw)
+	if err != nil {
+		return err
+	}
+	p, notice, err := o.Protector()
+	if err != nil {
+		return err
+	}
+	r.prot = p
+	if notice != "" {
+		fmt.Fprintln(o.Out, notice)
+	}
+	fmt.Fprintln(o.Out, textContacting)
+
+	rec := &Record{Phase: PhaseStarted, Deadline: o.Now().Add(Window)}
+	wctx, cancel := deadlineCtx(ctx, rec.Deadline, o.Now())
+	defer cancel()
+	hc := o.HTTP
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	fm := o.freeMemory
+	if fm == nil {
+		fm = freeMemory
+	}
+	red := &redeemer{relay: relay, http: hc, now: o.Now, freeMemory: fm}
+	opened, err := red.redeem(wctx, sc)
+	sc.Wipe() // spent or refused: not needed again
+	if err != nil {
+		return r.codeError(ctx, err)
+	}
+	defer clear(opened.JSON)
+	r.cur = rec
+	d, err := client.New(wctx, r.clientConfig(client.Config{Role: "agent", Name: o.Name, RelayURL: relay}))
+	if err != nil {
+		// Nothing was written yet.
+		return r.codeError(ctx, ErrCodeDidntWork)
+	}
+	if err := r.save(d, rec); err != nil {
+		return r.failWipe(err)
+	}
+	sas, err := d.PairBundle(wctx, opened.JSON, relay)
+	clear(opened.JSON) // one call per bundle
+	if err != nil {
+		return r.failWipe(r.codeError(ctx, ErrCodeDidntWork))
+	}
+	// PairBundle checked that the bundle's vault relay is relay; the
+	// device's own mailbox is on relay too (AGENT-PLAN §4.7).
+	if vurl, _ := d.VaultMailbox(); vurl == "" {
+		return r.failWipe(ErrCodeDidntWork)
+	} else if cv, err := CanonicalRelay(vurl); err != nil || cv != relay {
+		return r.failWipe(ErrCodeDidntWork)
+	}
+	return r.showAndWait(ctx, d, rec, sas)
+}
+
+// codeError is a short code's outcome: an interruption gives the usual
+// text, anything else err (one of the code texts).
+func (r *run) codeError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return &interrupted{textInterruptedEarly}
+	}
+	return err
+}
+
+// showAndWait saves the pairing as waiting, shows the SAS, and waits for
+// the owner's decision.
+func (r *run) showAndWait(ctx context.Context, d *client.Device, rec *Record, sas string) error {
+	o := r.o
 	shown, err := FormatSAS(sas)
 	if err != nil {
 		return r.failWipe(err)

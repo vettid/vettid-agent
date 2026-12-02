@@ -4,8 +4,6 @@ package pairing
 // are written to the operator's terminal (standard error), never to
 // standard output.
 const (
-	// TextStart is shown before the code is asked for.
-	TextStart = "Paste the pairing code from Devices & agents on your phone. It expires 10 minutes after the phone showed it."
 	// textSAS is the SAS line; %s is the code as "123 456".
 	textSAS = "Check that your phone shows the same code: %s. Approve on your phone only if it matches."
 	// TextWaiting is shown while waiting for the approval.

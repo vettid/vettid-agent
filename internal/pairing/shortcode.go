@@ -29,8 +29,7 @@ import (
 // The texts of a short code (AGENT-PLAN §11, 0.1.22; approved by the
 // owner, Ground Control 17983), word for word.
 const (
-	// TextStartCode is shown before the code is asked for; it replaces
-	// TextStart once the code path is wired in.
+	// TextStartCode is shown before the code is asked for.
 	TextStartCode = "Type the pairing code from Devices & agents on your phone, or paste its link. The code expires 10 minutes after the phone showed it."
 	// TextCodeSymbols: an 8-character input with a character outside
 	// the alphabet, refused before anything is derived or sent (the
@@ -341,10 +340,18 @@ func (r *redeemer) open(code *ShortCode, c *codeClaim) (*redeemed, error) {
 		return nil, ErrCodeDidntWork
 	}
 	b, err := invite.ParseBundle(pt)
-	// The vault writes r itself into the bundle, so it must be exactly r.
-	if err != nil || b.Kind != "agent" || b.Remote || !r.now().Before(b.Exp) || b.Vault.Relay.URL != r.relay {
+	if err != nil || b.Kind != "agent" || b.Remote || !r.now().Before(b.Exp) || !sameRelay(b.Vault.Relay.URL, r.relay) {
 		clear(pt)
 		return nil, ErrCodeDidntWork
 	}
 	return &redeemed{Bundle: b, JSON: pt}, nil
+}
+
+// sameRelay reports whether the vault's relay URL, as the bundle carries
+// it, is the canonical r: the vault keeps its URL as provisioned and
+// makes r canonical from it, so the two are compared in canonical form
+// (chosen; the client's PairBundle checks the same).
+func sameRelay(vaultURL, r string) bool {
+	c, err := paircode.CanonicalRelay(vaultURL)
+	return err == nil && c == r
 }
