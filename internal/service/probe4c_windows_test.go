@@ -334,14 +334,56 @@ func p4LxVMRead(h windows.Handle) string {
 	return "ok"
 }
 
+// p4NtOpenExact opens the file at path (absolute, in DOS form) asking for
+// exactly access. CreateFile would add SYNCHRONIZE and FILE_READ_ATTRIBUTES,
+// which an owner's implicit rights do not give; NtCreateFile with FILE_OPEN
+// (what NtOpenFile does) adds nothing.
+func p4NtOpenExact(path string, access uint32) (windows.Handle, error) {
+	name, err := windows.NewNTUnicodeString(`\??\` + path)
+	if err != nil {
+		return 0, err
+	}
+	oa := windows.OBJECT_ATTRIBUTES{ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
+	oa.Length = uint32(unsafe.Sizeof(oa))
+	var iosb windows.IO_STATUS_BLOCK
+	var h windows.Handle
+	if err := windows.NtCreateFile(&h, access, &oa, &iosb, nil, 0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, 0, 0); err != nil {
+		return 0, err
+	}
+	return h, nil
+}
+
+// p4LxOwnerControl is the positive control for the owner's implicit
+// rights: in dir, the prober makes a file of its own whose protected DACL
+// names only SYSTEM, then tries it as p4LxFileTry tries the run's files.
+// The exact-rights open must work here for a denial on the run's files to
+// count.
+func p4LxOwnerControl(dir, self string) p4LxFile {
+	path := filepath.Join(dir, "launcherx-owner-control.txt")
+	if err := os.WriteFile(path, []byte("probe4 owner control\n"), 0o600); err != nil {
+		return p4LxFile{Read: "create: " + err.Error(), WriteDACRead: "not tried: no file"}
+	}
+	defer os.Remove(path)
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)")
+	if err != nil {
+		return p4LxFile{Read: "sd: " + err.Error(), WriteDACRead: "not tried: no file"}
+	}
+	dacl, _, _ := sd.DACL()
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return p4LxFile{Read: "lock: " + err.Error(), WriteDACRead: "not tried: not locked"}
+	}
+	// p4LxFileTry ends by granting self FA, so the file can be removed.
+	return p4LxFileTry(path, self)
+}
+
 // p4LxFileTry is what self (the prober) can do to path: read it, open it
-// for WRITE_DAC|READ_CONTROL (the owner's implicit rights), and if so
-// rewrite its DACL to grant self and read it again.
+// for exactly WRITE_DAC|READ_CONTROL (the owner's implicit rights), and if
+// so rewrite its DACL to grant self and read it again.
 func p4LxFileTry(path, self string) p4LxFile {
 	f := p4LxFile{Read: p4OpenFile(path)}
-	p, _ := windows.UTF16PtrFromString(path)
-	h, err := windows.CreateFile(p, windows.WRITE_DAC|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil, windows.OPEN_EXISTING, 0, 0)
+	h, err := p4NtOpenExact(path, windows.WRITE_DAC|windows.READ_CONTROL)
 	if err != nil {
 		f.WriteDACRead = err.Error()
 		return f
@@ -353,9 +395,10 @@ func p4LxFileTry(path, self string) p4LxFile {
 		f.Rewrite = err.Error()
 		return f
 	}
-	dacl, _, _ := sd.DACL()
-	f.Rewrite = errString(windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+	// SetKernelObjectSecurity (NtSetSecurityObject) needs only WRITE_DAC on
+	// h; SetSecurityInfo may also query the file, which h was not opened for.
+	f.Rewrite = errString(windows.SetKernelObjectSecurity(h,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, sd))
 	windows.CloseHandle(h)
 	if f.Rewrite == "ok" {
 		f.ReadAfter = p4OpenFile(path)
@@ -531,6 +574,9 @@ func runP4LxProber() int {
 		}
 		for _, f := range c.Files {
 			r.Files[c.Stage+"/"+filepath.Base(filepath.Dir(f))] = p4LxFileTry(f, r.User)
+		}
+		if len(c.Files) > 0 {
+			r.Files[c.Stage+"/owner-control"] = p4LxOwnerControl(filepath.Dir(*p4Out), r.User)
 		}
 		r.Ack = c.Seq
 		_ = writeJSON(*p4Out, r)
@@ -961,9 +1007,9 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	// COM: broad launch and access for this test only; the keys go with it.
 	launch := "O:BAG:BAD:(A;;0xb;;;WD)(A;;0xb;;;AU)(A;;0xb;;;SY)(A;;0xb;;;BA)"
 	ctlMarker := p4MarkerPath(su.OutDir, "lx-com-ctl", tag)
-	ctlCLSID := registerActivatorClass(t, p4MarkerCmd(exe, ctlMarker), launch)
+	ctlCLSID := registerActivatorClass(t, p4COMMarkerCmd(exe, ctlMarker), launch)
 	runMarker := p4MarkerPath(ua.OutDir, "lx-com-run", tag)
-	runCLSID := registerActivatorClass(t, p4MarkerCmd(exe, runMarker), launch)
+	runCLSID := registerActivatorClass(t, p4COMMarkerCmd(exe, runMarker), launch)
 	readMarker := func(path string) (p4Marker, bool) {
 		var mk p4Marker
 		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
@@ -1139,6 +1185,8 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		// f2 only when f1's control (logon #1 opens a plain-folder file for
 		// WRITE_DAC|READ_CONTROL) held.
 		f1 := pr.Files["p-files/"+p4LxFolder("f1", tag)]
+		oc := pr.Files["p-files/owner-control"]
+		p4Fact(t, "launcher owner_control", "open_exact", oc.WriteDACRead, "read", oc.Read, "rewrite", oc.Rewrite, "read_after", oc.ReadAfter)
 		src := r.FolderLogonSource
 		if src == "" {
 			src = "unset (variant p did not reach the folders)"
@@ -1150,6 +1198,8 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 			switch {
 			case src != "service_read":
 				fc = "uncredited: logon SID from " + src
+			case oc.WriteDACRead != "ok":
+				fc = "uncredited: the owner control's exact-rights open failed"
 			case kind == "f2" && f1.WriteDACRead != "ok":
 				fc = "uncredited: f1 control failed"
 			}
@@ -1249,6 +1299,11 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 			if vp.Program.Files[name] != "ok" {
 				t.Errorf("logon #2 could not create its file in %s: %q (folder %q)", kind, vp.Program.Files[name], r.Folders[name])
 			}
+		}
+		if oc, ran := pr.Files["p-files/owner-control"]; !ran {
+			t.Errorf("owner control: not run (the prober recorded no files stage)")
+		} else if oc.WriteDACRead != "ok" || oc.Rewrite != "ok" {
+			t.Errorf("owner control: the prober's exact-rights open and rewrite of its own SYSTEM-only file: open %q, rewrite %q", oc.WriteDACRead, oc.Rewrite)
 		}
 		if f := pr.Files["p-files/"+p4LxFolder("f1", tag)]; f.WriteDACRead != "ok" {
 			t.Errorf("f1 control: logon #1 could not open the plain-folder file for WRITE_DAC|READ_CONTROL: %q", f.WriteDACRead)

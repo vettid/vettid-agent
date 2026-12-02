@@ -228,6 +228,17 @@ func p4MarkerCmd(exe, marker string) string {
 	return exe + " -test.run=TestProbe4ChildHelper -p4-mode=marker -p4-out=" + marker
 }
 
+// p4COMMarkerCmd is p4MarkerCmd for a LocalServer32 value: the paths are
+// quoted, and COM appends -Embedding, which p4Embedding accepts.
+func p4COMMarkerCmd(exe, marker string) string {
+	return `"` + exe + `" -test.run=^TestProbe4ChildHelper$ -p4-mode=marker -p4-out="` + marker + `"`
+}
+
+// p4Embedding is the -Embedding switch COM adds to a local server's command
+// line. It is accepted so the flag parser does not end the server before
+// it writes its marker, and otherwise ignored.
+var p4Embedding = flag.Bool("Embedding", false, "COM local server: set by COM on activation; ignored")
+
 // restrictedForService is the launcher's restricted token, with the
 // service in its default DACL (SYNCHRONIZE, QUERY_LIMITED_INFORMATION,
 // TERMINATE on the processes it starts).
@@ -2653,9 +2664,9 @@ func TestRunnerCleanupProbe(t *testing.T) {
 	t.Run("escape", func(t *testing.T) {
 		u := newShapedUser(t, dir, eSID, bGrants, bDenies, false)
 		tag := randHex(4)
-		runCLSID := registerActivatorClass(t, p4MarkerCmd(exe, p4MarkerPath(u.OutDir, p4EscKind("com-activate", "r"), tag)), escLaunch)
+		runCLSID := registerActivatorClass(t, p4COMMarkerCmd(exe, p4MarkerPath(u.OutDir, p4EscKind("com-activate", "r"), tag)), escLaunch)
 		ctlMarker := p4MarkerPath(dir, p4EscKind("com-activate", "ctl"), tag)
-		ctlCLSID := registerActivatorClass(t, p4MarkerCmd(exe, ctlMarker), escLaunch)
+		ctlCLSID := registerActivatorClass(t, p4COMMarkerCmd(exe, ctlMarker), escLaunch)
 		t.Cleanup(func() {
 			endProcessesUnder(t, dir)
 			_ = p4Run(60*time.Second, filepath.Join(mustSys(t), "bitsadmin.exe"), "/reset", "/allusers")
