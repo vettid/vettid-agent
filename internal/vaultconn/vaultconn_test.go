@@ -1288,10 +1288,6 @@ func TestHandResponse(t *testing.T) {
 	}
 }
 
-// TestClockSuspect: a relay that refuses this computer's timestamps
-// (401 timestamp_stale, RELAY-PROTOCOL §4.1) makes ClockSuspect true; a
-// failure of another kind leaves it so; the first collect or send that
-// succeeds clears it.
 // collects counts the collects the fake relay has served.
 func collects(v *pairtest.Vault) int {
 	n := 0
@@ -1303,6 +1299,10 @@ func collects(v *pairtest.Vault) int {
 	return n
 }
 
+// TestClockSuspect: a relay that refuses this computer's timestamps
+// (401 timestamp_stale, RELAY-PROTOCOL §4.1) makes ClockSuspect true; a
+// failure of another kind leaves it so; the first collect or send that
+// succeeds clears it.
 func TestClockSuspect(t *testing.T) {
 	e := newPaired(t)
 	o := e.open(nil)
@@ -1332,9 +1332,8 @@ func TestClockSuspect(t *testing.T) {
 	other := &pairtest.RelayError{Status: 503, Code: "unavailable"}
 	e.v.SetCollectError(other)
 	e.v.SetDepositError(other)
-	eventually(t, "a 503 seen", func() bool { return strings.Contains(e.log.String(), "relay HTTP 503") })
 	n := collects(e.v)
-	eventually(t, "a later collect", func() bool { return collects(e.v) > n })
+	eventually(t, "two collects refused 503", func() bool { return collects(e.v) >= n+2 })
 	if !o.conn.ClockSuspect() {
 		t.Fatal("a 503 cleared the suspicion")
 	}
@@ -1440,5 +1439,22 @@ func TestSendFailedSessionEnding(t *testing.T) {
 	c.sendFailed(context.Background(), context.Canceled)
 	if strings.Count(logs.String(), "level=WARN") != 2 {
 		t.Errorf("a cancelled send with the session running:\n%s", logs.String())
+	}
+}
+
+// TestCollectLogAlternatingCodes: collects failing with codes that
+// alternate are still logged once, then reminded at most every
+// collectLogEvery.
+func TestCollectLogAlternatingCodes(t *testing.T) {
+	var logs syncBuf
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	c := &Conn{log: slog.New(slog.NewTextHandler(&logs, nil)), pending: map[string]*call{}, o: Options{Now: func() time.Time { return now }}}
+	errs := []error{&relayclient.Error{Status: 401, Code: "timestamp_stale"}, errors.New("dial: refused")}
+	for i := 0; i < 120; i++ { // two minutes, a collect a second
+		c.collectFailed(errs[i%2])
+		now = now.Add(time.Second)
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != 2 { // the first, and one at 60 s
+		t.Errorf("%d warnings for 120 failures over two minutes, want 3:\n%s", n, logs.String())
 	}
 }

@@ -222,9 +222,8 @@ type Conn struct {
 	saveFails     int
 	statusBackoff time.Duration
 	// collectFails counts consecutive failed collects (an episode);
-	// collectCode is the code last logged and collectLogged when.
+	// collectLogged is when one was last logged.
 	collectFails  int
-	collectCode   string
 	collectLogged time.Time
 	refreshAt     time.Time
 	statusID      string
@@ -548,7 +547,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 		}
 		if perr == nil && c.collectFails > 0 {
 			c.log.Info("collect works again", "after_failures", c.collectFails)
-			c.collectFails, c.collectCode = 0, ""
+			c.collectFails = 0
 		}
 		if c.refused {
 			// Keep collecting while device.unlinked may still be
@@ -565,22 +564,22 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 	}
 }
 
-// collectFailed logs a failed collect: the first of an episode, and one
-// whose code differs from the last logged, at once; the same code again
-// at most every collectLogEvery, with the count. A timestamp_stale
-// carries the reason clock_wrong.
+// collectFailed logs a failed collect: the first of an episode at once,
+// then at most one reminder every collectLogEvery, with the count and the
+// latest code, whatever the codes in between. A timestamp_stale carries
+// the reason clock_wrong.
 func (c *Conn) collectFailed(err error) {
 	c.collectFails++
 	code, now := errCode(err), c.o.Now()
 	switch {
-	case c.collectFails == 1 || code != c.collectCode:
+	case c.collectFails == 1:
 		c.log.Warn("collect failed", logReason(err, "err", code)...)
 	case now.Sub(c.collectLogged) >= collectLogEvery:
 		c.log.Warn("collect still failing", logReason(err, "err", code, "failures", c.collectFails)...)
 	default:
 		return
 	}
-	c.collectCode, c.collectLogged = code, now
+	c.collectLogged = now
 }
 
 // logReason adds the reason clock_wrong to a log line's attributes when

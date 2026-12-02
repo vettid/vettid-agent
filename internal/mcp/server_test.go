@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -537,5 +538,41 @@ func TestRevealTooManyInFlight(t *testing.T) {
 	close(f.block)
 	for i := 0; i < MaxInFlight; i++ {
 		s.recvRaw()
+	}
+}
+
+// TestWriteAfterClientClosed: an answer that can't be written after the
+// client closed its side (a stub's normal exit) is not warned about; one
+// that can't be written while the client is there is.
+func TestWriteAfterClientClosed(t *testing.T) {
+	var logs bytes.Buffer
+	s := New(Options{Log: slog.New(slog.NewTextHandler(&logs, nil))})
+	s.out = failingWriter{}
+	s.inClosed = true
+	s.write([]byte("{}\n"))
+	if strings.Contains(logs.String(), "level=WARN") {
+		t.Errorf("warned after the client closed:\n%s", logs.String())
+	}
+	s.inClosed = false
+	s.write([]byte("{}\n"))
+	if !strings.Contains(logs.String(), `level=WARN msg="MCP message not written"`) {
+		t.Errorf("no warning while the client is there:\n%s", logs.String())
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// TestServeEOFMarksClosed: Serve records that the client closed its side.
+func TestServeEOFMarksClosed(t *testing.T) {
+	s := New(Options{})
+	if err := s.Serve(context.Background(), strings.NewReader(""), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if !s.inClosed {
+		t.Error("in's end not recorded")
 	}
 }

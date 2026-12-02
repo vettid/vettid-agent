@@ -105,6 +105,9 @@ type Server struct {
 	wmu     sync.Mutex
 	out     io.Writer
 	stopped bool
+	// inClosed: the client closed its side (in ended); an answer to a
+	// call still running then has nobody to read it.
+	inClosed bool
 
 	mu          sync.Mutex
 	initialized bool
@@ -187,6 +190,9 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			return ctx.Err()
 		case err := <-readErr:
 			if errors.Is(err, io.EOF) {
+				s.wmu.Lock()
+				s.inClosed = true
+				s.wmu.Unlock()
 				return nil
 			}
 			return err
@@ -506,6 +512,11 @@ func (s *Server) write(b []byte) {
 		return
 	}
 	if _, err := s.out.Write(b); err != nil {
+		if s.inClosed {
+			// The client has gone, as when a stub exits normally.
+			s.log.Debug("MCP message not written: the client has closed its side")
+			return
+		}
 		s.log.Warn("MCP message not written", "err", "write failed")
 	}
 }
