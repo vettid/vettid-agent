@@ -101,12 +101,16 @@ the computer where the agent runs:
 vettid-agent pair --state-dir ~/.config/vettid-agent/my-client
 ```
 
-and paste the code when asked (or give it as the last argument, or on
-standard input; a code on the command line can be seen by other users
-of the computer while the command runs). The code, its link form
-`https://…/connect#…` and `vettid://connect#…` are all accepted, also
-inside surrounding text. Each MCP client gets its own state directory,
-and so its own pairing, which your phone lists and removes separately.
+and type the 8-character code your phone shows (`XXXX-XXXX`) when asked,
+or paste the link your phone shows under "Show a link instead" (or give
+either as the last argument, or on standard input; a code on the
+command line can be seen by other users of the computer while the
+command runs). If your phone shows a relay under the code, add
+`--relay` with it, as your phone shows it. A link, in its forms
+`https://…/connect#…` and `vettid://connect#…`, is also accepted inside
+surrounding text. Checking a code needs about 350 MB of free memory for
+a moment. Each MCP client gets its own state directory, and so its own
+pairing, which your phone lists and removes separately.
 
 The connector shows a six-digit code: approve on your phone only if the
 phone shows the same one. It then waits up to 10 minutes for your

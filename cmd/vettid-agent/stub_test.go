@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/invite"
+	"github.com/vettid/vettid-vault/vms/paircode"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/mcp"
@@ -310,6 +311,25 @@ func TestChannelCommands(t *testing.T) {
 		}
 		if strings.Contains(errOut.String(), theCode) {
 			t.Fatal("the code was shown")
+		}
+	})
+	// A short code with --relay: the request carries the relay in its
+	// canonical form.
+	t.Run("pair with a short code and --relay", func(t *testing.T) {
+		raw, err := paircode.NewCode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		short := paircode.Display(raw)
+		f := withFakeService(t)
+		got := serve(f, t, "ok", 0)
+		var out, errOut bytes.Buffer
+		if rc := run([]string{"pair", "--name", "work", "--relay", "RELAY.Example.org:8443", short}, &out, &errOut); rc != 0 {
+			t.Fatalf("exit %d, stderr %q", rc, errOut.String())
+		}
+		r := <-got
+		if r.err != nil || r.req != (channel.Request{Code: short, Relay: "https://relay.example.org:8443"}) || f.cfgs[0].Op != channel.OpPair {
+			t.Fatalf("service got relay %q (error %v), op %q", r.req.Relay, r.err, f.cfgs[0].Op)
 		}
 	})
 	// pair --name reads the code before it opens the channel: nothing is

@@ -22,6 +22,8 @@ type Request struct {
 	Code    string `json:"code,omitempty"`
 	Label   string `json:"label,omitempty"`
 	Restart bool   `json:"restart,omitempty"`
+	// Relay is pair's --relay, for a short code (canonical form).
+	Relay string `json:"relay,omitempty"`
 }
 
 // maxConsoleLine bounds one line of the exchange.

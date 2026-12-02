@@ -94,7 +94,7 @@ func TestPairCommand(t *testing.T) {
 				t.Errorf("stdin %v: stderr lacks %q:\n%s", viaStdin, w, e)
 			}
 		}
-		if viaStdin != strings.Contains(e, pairing.TextStart) {
+		if viaStdin != strings.Contains(e, pairing.TextStartCode) {
 			t.Errorf("stdin %v: start text shown %v", viaStdin, !viaStdin)
 		}
 		if strings.Contains(e, code) || strings.Contains(e, v.SAS()) {
@@ -122,5 +122,62 @@ func TestPairUsage(t *testing.T) {
 	var errOut bytes.Buffer
 	if rc := run([]string{"pair", "--state-dir", filepath.Join(t.TempDir(), "s"), "--label", " bad"}, &bytes.Buffer{}, &errOut); rc != 1 {
 		t.Errorf("bad name: exit %d", rc)
+	}
+}
+
+// TestPairShortCodeCommand: `pair --relay` with a short code typed on
+// standard input pairs, shows the code's start text, and never writes
+// the code; a --relay with no canonical form is refused before the code
+// is read, with nothing sent.
+func TestPairShortCodeCommand(t *testing.T) {
+	v := newVault(t)
+	code, err := v.ShortCode(10*time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "state")
+	withTestPairing(t, v, code+"\n")
+	inner := pairOptions
+	pairOptions = func(o *pairing.Options) { inner(o); o.HTTP = v.HostClient() }
+	var out, errOut bytes.Buffer
+	if rc := run([]string{"pair", "--state-dir", dir, "--relay", "example.com"}, &out, &errOut); rc != 0 {
+		t.Fatalf("exit %d\n%s", rc, errOut.String())
+	}
+	e := errOut.String()
+	if out.Len() != 0 || !strings.Contains(e, pairing.TextStartCode) || !strings.Contains(e, pairing.TextPaired) {
+		t.Fatalf("stdout %q, stderr:\n%s", out.String(), e)
+	}
+	if strings.Contains(e, code) || strings.Contains(e, strings.ReplaceAll(code, "-", "")) {
+		t.Error("stderr holds the code")
+	}
+
+	v2 := newVault(t)
+	withTestPairing(t, v2, "never read\n")
+	errOut.Reset()
+	if rc := run([]string{"pair", "--state-dir", filepath.Join(t.TempDir(), "state"), "--relay", "http://example.com"}, &out, &errOut); rc != 1 {
+		t.Fatalf("bad --relay: exit %d", rc)
+	}
+	if !strings.Contains(errOut.String(), pairing.ErrRelayFlag.Error()) || strings.Contains(errOut.String(), pairing.TextStartCode) || len(v2.Requests()) != 0 {
+		t.Fatalf("bad --relay: %v requests, stderr:\n%s", v2.Requests(), errOut.String())
+	}
+}
+
+// The three operator texts as the owner approved them, copied here: a
+// reworded one fails.
+func TestPairOperatorTextsApproved(t *testing.T) {
+	collapse := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	if got, want := pairing.ErrRelayFlag.Error(), "--relay must be the relay your phone shows under the code: a host name, with its port if the phone shows one (for example relay.example.org or relay.example.org:8443); an IP address, a path or a scheme other than https is refused"; got != want {
+		t.Errorf("ErrRelayFlag %q, approved %q", got, want)
+	}
+	usage := `Pairs this connector with your vault as an agent. On your phone, open Devices & agents and choose Pair an agent, then give the code it shows (XXXX-XXXX), or the link it shows under "Show a link instead": as CODE, or typed or pasted when asked, or on standard input. If the phone shows a relay under the code, give it with --relay. A CODE on the command line can be seen by other users of this computer while the command runs; typing it when asked avoids that.`
+	synopsis := "vettid-agent pair --name NAME [--label LABEL] [--relay HOST] [--restart] [CODE]"
+	if c := collapse(pairUsage); !strings.Contains(c, usage) || !strings.Contains(c, synopsis) {
+		t.Errorf("the usage text is not the approved one:\n%s", pairUsage)
+	}
+	var out, errOut bytes.Buffer
+	run([]string{"pair", "-h"}, &out, &errOut)
+	help := "-relay HOST the relay HOST your phone shows under the code, if it shows one (default relay.vettid.org; a link ignores it)"
+	if !strings.Contains(collapse(errOut.String()), help) {
+		t.Errorf("the --relay help is not the approved one:\n%s", errOut.String())
 	}
 }
