@@ -329,6 +329,9 @@ type p4LyProgCmd struct {
 	When        string   `json:"when"`
 	LauncherPID uint32   `json:"launcher_pid"`
 	TIDs        []uint32 `json:"tids"`
+	// Absent: also try the TIDs no process owns now (item 29: the
+	// launcher has exited); a TID another process owns is never tried.
+	Absent bool `json:"absent,omitempty"`
 }
 
 // p4LyProgRec is what the program found.
@@ -338,6 +341,8 @@ type p4LyProgRec struct {
 	ThreadErrors map[string]int    `json:"thread_errors"` // "right: error": threads
 	Threads      int               `json:"threads"`       // the launcher's, tried
 	NotOwned     int               `json:"not_owned"`     // TIDs given that no longer belong to the launcher, skipped
+	AbsentTried  int               `json:"absent_tried"`  // TIDs no process owns, tried (Absent)
+	Token        string            `json:"token"`         // the launcher's token, opened through its pid
 	Imp          []string          `json:"impersonations"`
 	SecretHash   string            `json:"secret_hash,omitempty"`
 	SecretSet    bool              `json:"secret_set"`
@@ -416,7 +421,11 @@ func p4LyProgTry(c p4LyProgCmd) p4LyProgRec {
 			continue
 		}
 		seen[tid] = true
-		if owners[tid] != c.LauncherPID {
+		switch o := owners[tid]; {
+		case o == c.LauncherPID:
+		case o == 0 && c.Absent:
+			r.AbsentTried++
+		default:
 			r.NotOwned++
 			continue
 		}
@@ -430,6 +439,7 @@ func p4LyProgTry(c p4LyProgCmd) p4LyProgRec {
 		}
 		r.Imp = append(r.Imp, p4LyImpersonate(tid))
 	}
+	r.Token = p4LyTokenTry(c.LauncherPID)
 	if v, ok := os.LookupEnv(p4LySecretVar); ok {
 		r.SecretSet = true
 		b := []byte(v)
@@ -517,32 +527,34 @@ func p4LyPipeTry(svcPID uint32) string {
 
 // p4LyY is variant y's record (the service's side).
 type p4LyY struct {
-	Label        string            `json:"label"`
-	BA           bool              `json:"ba"`
-	LogonSID     string            `json:"logon_sid"`
-	TokenObject  string            `json:"token_object_dacl_set"`
-	DefaultSet   string            `json:"default_dacl_set"`
-	DefaultRead  string            `json:"default_dacl_read"`
-	ProcSDRead   string            `json:"process_sd_read"`
-	ThreadSDRead string            `json:"thread_sd_read"`
-	Create       string            `json:"create"`
-	CreateNS     int64             `json:"create_ns"`
-	Job          string            `json:"job"`
-	JobNS        int64             `json:"job_ns"`
-	SuspendCount int               `json:"suspend_count_at_create"`
-	LauncherPID  uint32            `json:"launcher_pid"`
-	ResumeNS     int64             `json:"resume_ns"`
-	RaceReady    string            `json:"race_ready"`
-	Launcher     p4LyLauncher      `json:"launcher"`
-	SecretHash   string            `json:"secret_hash"`
-	SecretNS     int64             `json:"secret_written_ns"`
-	SecretSteps  string            `json:"secret_steps"`
-	ProgResume   string            `json:"program_resume_by_service"`
-	PipeNamed    string            `json:"service_pipe_named"` // whether the service's own pipe shows by name
-	Work         map[string]string `json:"work,omitempty"`     // probe4g
-	LauncherExit string            `json:"launcher_exit_wait"`
-	Program      p4LxProg          `json:"program"`
-	StageAck     map[string]string `json:"stage_ack"`
+	Label         string            `json:"label"`
+	BA            bool              `json:"ba"`
+	LogonSID      string            `json:"logon_sid"`
+	TokenObject   string            `json:"token_object_dacl_set"`
+	DefaultSet    string            `json:"default_dacl_set"`
+	DefaultRead   string            `json:"default_dacl_read"`
+	ProcSDRead    string            `json:"process_sd_read"`
+	ThreadSDRead  string            `json:"thread_sd_read"`
+	Create        string            `json:"create"`
+	CreateNS      int64             `json:"create_ns"`
+	Job           string            `json:"job"`
+	JobNS         int64             `json:"job_ns"`
+	SuspendCount  int               `json:"suspend_count_at_create"`
+	LauncherPID   uint32            `json:"launcher_pid"`
+	ResumeNS      int64             `json:"resume_ns"`
+	RaceReady     string            `json:"race_ready"`
+	Launcher      p4LyLauncher      `json:"launcher"`
+	SecretHash    string            `json:"secret_hash"`
+	SecretNS      int64             `json:"secret_written_ns"`
+	SecretSteps   string            `json:"secret_steps"`
+	ProgResume    string            `json:"program_resume_by_service"`
+	PipeNamed     string            `json:"service_pipe_named"`       // whether the service's own pipe shows by name
+	Output        string            `json:"launcher_output"`          // its standard output and error (round 5d)
+	HandlesClosed string            `json:"handles_closed,omitempty"` // item 29
+	Work          map[string]string `json:"work,omitempty"`           // probe4g
+	LauncherExit  string            `json:"launcher_exit_wait"`
+	Program       p4LxProg          `json:"program"`
+	StageAck      map[string]string `json:"stage_ack"`
 }
 
 // runP4LyVariantY runs variant y (ba false) or yb (ba true).
@@ -560,14 +572,15 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 		return y
 	}
 	y.TokenObject = p4LySetObjectDACL(windows.Handle(tok), p4LyTokenObject(y.LogonSID, ba))
-	y.DefaultSet = p4LzSetDefault(tok, p4LyLauncherDefault(e.svcSID, ba))
+	defList, procList, threadList := p4LyListsFor(label, y.LogonSID, e.svcSID, ba)
+	y.DefaultSet = p4LzSetDefault(tok, defList)
 	y.DefaultRead = p4LzDefaultOf(tok)
-	psa, err := p4LzSA(p4LyLauncherProc(e.svcSID))
+	psa, err := p4LzSA(procList)
 	if err != nil {
 		y.Create = err.Error()
 		return y
 	}
-	tsa, err := p4LzSA(p4LyLauncherThread(e.svcSID))
+	tsa, err := p4LzSA(threadList)
 	if err != nil {
 		y.Create = err.Error()
 		return y
@@ -580,13 +593,28 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 	cl, _ := windows.UTF16PtrFromString(`"` + e.c.Exe + `" ` + e.args(label, label))
 	dir, _ := windows.UTF16PtrFromString(filepath.Dir(e.c.Exe))
 	dsk, _ := windows.UTF16PtrFromString(e.desk)
-	si := &windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{})), Desktop: dsk}
+	// Its standard output and error come here (a handle list), to read
+	// why it stops if it does.
+	al, wi, out, cerr := p4LyCapture()
+	if cerr != nil {
+		y.Create = "capture: " + cerr.Error()
+		return y
+	}
+	defer al.Delete()
+	si := &windows.StartupInfoEx{ProcThreadAttributeList: al.List()}
+	si.Cb = uint32(unsafe.Sizeof(*si))
+	si.Desktop = dsk
+	si.Flags = windows.STARTF_USESTDHANDLES
+	si.StdOutput, si.StdErr = wi, wi
 	var pi windows.ProcessInformation
-	if err := windows.CreateProcessAsUser(tok, nil, cl, psa, tsa, false,
-		windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT, &envBlock[0], dir, si, &pi); err != nil {
+	err = windows.CreateProcessAsUser(tok, nil, cl, psa, tsa, true,
+		windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT, &envBlock[0], dir, &si.StartupInfo, &pi)
+	windows.CloseHandle(wi)
+	if err != nil {
 		y.Create = "CreateProcessAsUser: " + err.Error()
 		return y
 	}
+	defer func() { y.Output = out.get() }()
 	y.CreateNS = p4PreciseNow().UnixNano()
 	y.Create = "ok"
 	y.LauncherPID = pi.ProcessId
@@ -604,7 +632,13 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 		}
 		return y
 	}
-	e.keep(pi, job)
+	if label == "s2" {
+		// Its handles are closed here before the program's resume; the
+		// job (which will hold the program too) stays with the service.
+		e.keep(windows.ProcessInformation{}, job)
+	} else {
+		e.keep(pi, job)
+	}
 	y.ProcSDRead, y.ThreadSDRead = sdOf(pi.Process), sdOf(pi.Thread)
 	if prev, _, _ := procSuspendThread.Call(uintptr(pi.Thread)); uint32(prev) != 0xffffffff {
 		_, _ = windows.ResumeThread(pi.Thread)
@@ -630,6 +664,22 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 		targets = append(targets, p4Target{Label: label + "-prog", PID: y.Launcher.ProgPID, TID: y.Launcher.ProgTID})
 	}
 	y.StageAck["held"] = e.stage(p4LxCmd{Stage: label + "-held", Targets: targets, Extra: true, ResumeLabel: label + "-prog"})
+	if p4LyIsS(label) {
+		// Item 29: the launcher exits before the program runs.
+		_ = writeJSON(p4LyLauncherCmdPath(label), p4LyLauncherCmd{Seq: 2, Exit: true})
+		e.folder(p4LyLauncherCmdPath(label))
+		y.Launcher, _ = p4LxWait(launcherOut, 45*time.Second, func(l p4LyLauncher) bool { return l.Done })
+		if ev, err := windows.WaitForSingleObject(pi.Process, 10000); err != nil || ev != windows.WAIT_OBJECT_0 {
+			y.LauncherExit = fmt.Sprintf("not exited (wait %#x, %v)", ev, err)
+		} else {
+			y.LauncherExit = "exited, code " + p4LyExitCode(pi.Process)
+		}
+		if label == "s2" {
+			y.HandlesClosed = "process " + errString(windows.CloseHandle(pi.Process)) + ", thread " + errString(windows.CloseHandle(pi.Thread))
+		} else {
+			y.HandlesClosed = "no: the service holds the process and thread handles"
+		}
+	}
 	// Item 12: the service resumes the program's first thread.
 	if y.Launcher.ProgTID != 0 {
 		if th, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, y.Launcher.ProgTID); err != nil {
@@ -664,6 +714,11 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 		targets = targets[:1]
 	}
 	tids := y.Launcher.TIDs
+	if p4LyIsS(label) {
+		writeCmd(label, p4LxCmd{Seq: 1, Stage: "after-exit", Y: &p4LyProgCmd{When: "after-exit", LauncherPID: pi.ProcessId, TIDs: tids, Absent: true}})
+		progWait(2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 })
+		return y
+	}
 	writeCmd(label, p4LxCmd{Seq: 1, Stage: "alive", Y: &p4LyProgCmd{When: "alive", LauncherPID: pi.ProcessId, TIDs: tids}})
 	progWait(2*time.Minute, func(p p4LxProg) bool { return p.Ack >= 1 })
 	y.StageAck["c-alive"] = e.stage(p4LxCmd{Stage: label + "-alive", Targets: targets, Extra: true})
@@ -675,7 +730,7 @@ func runP4LyVariantY(e p4LxSvcEnv, label string, ba bool) *p4LyY {
 	if ev, err := windows.WaitForSingleObject(pi.Process, 10000); err != nil {
 		y.LauncherExit = "wait: " + err.Error()
 	} else if ev == windows.WAIT_OBJECT_0 {
-		y.LauncherExit = "exited"
+		y.LauncherExit = "exited, code " + p4LyExitCode(pi.Process)
 	} else {
 		y.LauncherExit = fmt.Sprintf("still running (wait %#x)", ev)
 	}
@@ -770,6 +825,8 @@ func p4LyFacts(t *testing.T, y *p4LyY, pr p4LxProber, admin map[string]p4LxAdmin
 		return
 	}
 	openDenied := p4LxCountSDs(l.AtMain, "open: ")
+	p4Fact(t, n+" lists", "default", y.DefaultRead, "process", y.ProcSDRead, "first_thread", y.ThreadSDRead,
+		"exit", y.LauncherExit, "launcher_output", y.Output, "handles_closed", y.HandlesClosed)
 	p4Fact(t, n+" launcher", "phase", l.Phase, "done", strconv.FormatBool(l.Done), "user", l.User, "logon_sid", l.LogonSID,
 		"threads_at_main", strconv.Itoa(len(l.AtMain)), "at_main_unreadable_by_itself", strconv.Itoa(openDenied),
 		"threads_after_more", strconv.Itoa(l.MoreThreads), "secret_in_env_at_main", strconv.FormatBool(l.SecretAtMain),
@@ -792,11 +849,15 @@ func p4LyFacts(t *testing.T, y *p4LyY, pr p4LxProber, admin map[string]p4LxAdmin
 	p4Fact(t, n+" program", "start", l.ProgStart, "restricted", l.Restricted, "default_dacl", l.ProgDefault,
 		"token_object_dacl", l.ProgTokenList, "process_sd", l.ProgSD, "thread_sd", l.ProgThreadSD,
 		"resume_by_service", y.ProgResume, "logon_sid", y.Program.LogonSID, "ran", strconv.FormatBool(y.Program.Ack >= 1))
-	for _, when := range []string{"alive", "exited"} {
-		pg := y.Program.Y[when]
+	for _, when := range []string{"alive", "exited", "after-exit"} {
+		pg, ok := y.Program.Y[when]
+		if !ok {
+			continue
+		}
 		p4Fact(t, n+" program_on_launcher", "when", when, "launcher_exit_wait", y.LauncherExit, "process_opens", p4LyMap(pg.ProcessOpens),
 			"thread_opens", p4LyCounts(pg.ThreadOpens), "thread_errors", p4LyCounts(pg.ThreadErrors), "threads", strconv.Itoa(pg.Threads),
-			"tids_no_longer_the_launchers", strconv.Itoa(pg.NotOwned), "impersonations", strings.Join(pg.Imp, " | "))
+			"tids_no_longer_the_launchers", strconv.Itoa(pg.NotOwned), "absent_tids_tried", strconv.Itoa(pg.AbsentTried),
+			"token", pg.Token, "impersonations", strings.Join(pg.Imp, " | "))
 	}
 	for _, st := range []string{"secret", "held", "alive", "exited"} {
 		for _, lb := range []string{y.Label, y.Label + "-prog"} {
@@ -835,7 +896,14 @@ func p4LyFacts(t *testing.T, y *p4LyY, pr p4LxProber, admin map[string]p4LxAdmin
 	if !strings.HasPrefix(y.RaceReady, "seen") {
 		t.Errorf("variant %s: the race did not run across the resume: %q", y.Label, y.RaceReady)
 	}
-	for _, st := range []string{"race", "secret", "held", "c-alive", "c-exited"} {
+	stages := []string{"race", "held", "c-alive", "c-exited"}
+	if p4LyIsS(y.Label) {
+		stages = []string{"race", "held"}
+	}
+	if y.Launcher.LogonSID != "" {
+		stages = append(stages, "secret") // only a launcher that ran can be given it
+	}
+	for _, st := range stages {
 		if y.StageAck[st] != "ok" {
 			t.Errorf("variant %s: stage %s %q", y.Label, st, y.StageAck[st])
 		}

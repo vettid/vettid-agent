@@ -237,6 +237,11 @@ type p4LxResult struct {
 	Z  *p4LzZ `json:"z,omitempty"`
 	Y  *p4LyY `json:"y,omitempty"`
 	YB *p4LyY `json:"yb,omitempty"`
+	Y1 *p4LyY `json:"y1,omitempty"`
+	Y2 *p4LyY `json:"y2,omitempty"`
+	Y3 *p4LyY `json:"y3,omitempty"`
+	S1 *p4LyY `json:"s1,omitempty"`
+	S2 *p4LyY `json:"s2,omitempty"`
 	// The fifth round's last part (probe4g): the program's token kinds.
 	WA  *p4LyY `json:"wa,omitempty"`
 	WAP *p4LyY `json:"wap,omitempty"`
@@ -985,8 +990,13 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	r.Z = runP4LzVariantZ(lxEnv)
 	// The fifth round's second part (probe4f): the design's lists on z's
 	// path, without and with the administrators' entry.
-	r.Y = runP4LyVariantY(lxEnv, "y", false)
-	r.YB = runP4LyVariantY(lxEnv, "yb", true)
+	// Round 5d: item 21 split (y1, y2, y3; y and yb, with all three
+	// lists at once, did not run in 5b), item 29 (s1, s2).
+	r.Y1 = runP4LyVariantY(lxEnv, "y1", false)
+	r.Y2 = runP4LyVariantY(lxEnv, "y2", false)
+	r.Y3 = runP4LyVariantY(lxEnv, "y3", false)
+	r.S1 = runP4LyVariantY(lxEnv, "s1", false)
+	r.S2 = runP4LyVariantY(lxEnv, "s2", false)
 	r.WA = runP4LyVariantY(lxEnv, "wa", false)
 	r.WAP = runP4LyVariantY(lxEnv, "wap", false)
 	r.WB = runP4LyVariantY(lxEnv, "wb", false)
@@ -1016,7 +1026,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 			r.AdminTargets["launcher_z_program"] = r.Z.Launcher.ProgPID
 		}
 	}
-	for _, y := range []*p4LyY{r.Y, r.YB, r.WA, r.WAP, r.WB} {
+	for _, y := range []*p4LyY{r.Y1, r.Y2, r.Y3, r.S1, r.S2, r.WA, r.WAP, r.WB} {
 		if y != nil && y.LauncherPID != 0 {
 			r.AdminTargets["launcher_"+y.Label] = y.LauncherPID
 			if y.Launcher.ProgPID != 0 && y.Program.LogonSID != "" { // a program that ran
@@ -1531,8 +1541,9 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	}
 	p4LzFacts(t, r.Z, pr, xLogon)
 	p4LyZImpFacts(t, r.Z)
-	p4LyFacts(t, r.Y, pr, admin)
-	p4LyFacts(t, r.YB, pr, admin)
+	for _, y := range []*p4LyY{r.Y1, r.Y2, r.Y3, r.S1, r.S2} {
+		p4LyFacts(t, y, pr, admin)
+	}
 	for _, w := range []*p4LyY{r.WA, r.WAP, r.WB} {
 		p4LyFacts(t, w, pr, admin)
 		p4LwFacts(t, w)
@@ -1542,7 +1553,8 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	}
 	p4LhFacts(t, r.J, pr)
 	p4Fact(t, "launcher deny", "runner_rights", "SeBatchLogonRight; denied SeDenyInteractiveLogonRight and the subtest's denies",
-		"service", p4LyMap(r.Deny), "tasks_registered_by_the_administrator", p4LyMap(p4LdTasks(uc, tag)))
+		"service", p4LyMap(r.Deny), "tasks_registered_by_the_administrator", p4LyMap(p4LdTasks(uc, tag)),
+		"s4u_through_the_task_scheduler_api", p4LdS4U(uc, tag))
 	p4Fact(t, "launcher hive", "service_sees_at_start", r.HiveAtStart, "admin_load", hiveLoad, "after_load", p4LyMap(r.Hive),
 		"how", "the administrator logs the runner on (interactive) and loads its profile; the service then looks for HKU\\<runner SID> and runs a process as the runner (batch, z's path) that writes HKCU")
 	p4Sweep(t, "launcher", ua.SID)

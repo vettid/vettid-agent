@@ -2133,6 +2133,10 @@ func TestRunnerCleanupProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		// Item 30: who still runs from here, found with SeDebugPrivilege
+		// (a process whose list leaves out the administrator is not found
+		// without it), and ended.
+		p4LyProcsUnder(t, dir)
 		endProcessesUnder(t, dir)
 		var err error
 		for end := time.Now().Add(20 * time.Second); ; time.Sleep(500 * time.Millisecond) {
