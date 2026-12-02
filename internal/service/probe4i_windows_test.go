@@ -56,9 +56,9 @@ func p4LyIsY(label string) bool {
 	return label == "y" || label == "yb" || label == "y1" || label == "y2" || label == "y3"
 }
 
-// p4LyIsS reports whether label is item 29's (s1: handles held; s2:
-// closed).
-func p4LyIsS(label string) bool { return label == "s1" || label == "s2" }
+// p4LyIsS reports whether label is item 29's design path (round 5e: s2,
+// and s3 with a handle kept open; 5d's s1, the handles held, is settled).
+func p4LyIsS(label string) bool { return label == "s2" || label == "s3" }
 
 // p4LyOutput collects a child's standard output and error from the read
 // end of a pipe until it ends (all write ends closed), up to 4 KiB.

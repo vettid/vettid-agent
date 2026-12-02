@@ -1903,6 +1903,15 @@ func runProbe4Service(t *testing.T, m *mgr.Mgr, name string, svcSID *windows.SID
 	if err := s.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	// Round 5e, item 30: the service's process, ended by the harness if it
+	// outlives the stop, so a later subtest's sweep sees only its own.
+	var svcPID uint32
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && svcPID == 0; time.Sleep(100 * time.Millisecond) {
+		if st, err := s.Query(); err == nil {
+			svcPID = st.ProcessId
+		}
+	}
+	t.Cleanup(func() { p4EndServiceProcess(t, cfg.Mode, svcPID, svcSID) })
 	wait := cfg.Wait
 	if wait == 0 {
 		wait = 15 * time.Minute
@@ -1937,6 +1946,52 @@ func runProbe4Service(t *testing.T, m *mgr.Mgr, name string, svcSID *windows.SID
 		t.Errorf("the service panicked: %s", res.Panic)
 	}
 	return res
+}
+
+// p4EndServiceProcess ends the service's process pid if it still runs
+// as the service's SID (a reused pid is left alone), with
+// SeDebugPrivilege, and logs what it did.
+func p4EndServiceProcess(t *testing.T, mode string, pid uint32, sid *windows.SID) {
+	t.Helper()
+	if pid == 0 {
+		p4Fact(t, mode+" service_process", "pid", "not read")
+		return
+	}
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err == nil {
+		if setPrivilege(tok, "SeDebugPrivilege", true) == nil {
+			defer func() { _ = setPrivilege(tok, "SeDebugPrivilege", false) }()
+		}
+		defer tok.Close()
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+	if err == windows.ERROR_INVALID_PARAMETER {
+		p4Fact(t, mode+" service_process", "pid", fmt.Sprint(pid), "state", "exited")
+		return
+	}
+	if err != nil {
+		t.Errorf("%s: the service's process %d: %v", mode, pid, err)
+		return
+	}
+	defer windows.CloseHandle(h)
+	if ev, _ := windows.WaitForSingleObject(h, 0); ev == windows.WAIT_OBJECT_0 {
+		p4Fact(t, mode+" service_process", "pid", fmt.Sprint(pid), "state", "exited (a handle still open somewhere)")
+		return
+	}
+	user := "token not read"
+	var pt windows.Token
+	if windows.OpenProcessToken(h, windows.TOKEN_QUERY, &pt) == nil {
+		user = readTokenFacts(pt).User
+		pt.Close()
+	}
+	if user != sid.String() {
+		p4Fact(t, mode+" service_process", "pid", fmt.Sprint(pid), "state", "running as "+user+": another process, left alone")
+		return
+	}
+	ended := errString(windows.TerminateProcess(h, 1))
+	ev, _ := windows.WaitForSingleObject(h, 10000)
+	p4Fact(t, mode+" service_process", "pid", fmt.Sprint(pid), "state", "still running after the stop", "ended_by_harness", ended,
+		"exited", fmt.Sprint(ev == windows.WAIT_OBJECT_0))
 }
 
 // p4AdminLook is what the elevated administrator (this test) can do with

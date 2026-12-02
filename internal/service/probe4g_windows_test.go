@@ -47,7 +47,7 @@ const p4LwPythonList = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
 
 // p4LwRestricted makes the program's token for phase wa, wap or wb.
 func p4LwRestricted(own windows.Token, phase, logon string) (windows.Token, error) {
-	if phase == "wb" {
+	if p4LwIsWB(phase) {
 		return restrictToken(own, "interactive")
 	}
 	sids := []string{logon}
@@ -71,7 +71,30 @@ func p4LwRestricted(own windows.Token, phase, logon string) (windows.Token, erro
 }
 
 // p4LwIsW reports whether label is one of this part's variants.
-func p4LwIsW(label string) bool { return label == "wa" || label == "wap" || label == "wb" }
+func p4LwIsW(label string) bool {
+	switch label {
+	case "wa", "wap", "wb", "wbb", "wbc", "wbn":
+		return true
+	}
+	return false
+}
+
+// p4LwIsWB reports whether label is wb or one of its round-5e variants
+// (the same program token: today's).
+func p4LwIsWB(label string) bool {
+	return label == "wb" || label == "wbb" || label == "wbc" || label == "wbn"
+}
+
+// p4LwOW is the OWNER RIGHTS entry the run folders pass on, for label.
+func p4LwOW(label string) string {
+	switch label {
+	case "wbb":
+		return "(A;CIIO;0x120000;;;OW)" // to subfolders only, not to files
+	case "wbn":
+		return "" // the control: none
+	}
+	return "(A;OICIIO;0x120000;;;OW)"
+}
 
 // p4LwCreates makes, in dir, a folder and a file each with an explicit
 // list, and the same by a plain create and a separate set, and reads each
@@ -231,7 +254,7 @@ func p4LwWork(e p4LxSvcEnv, y *p4LyY, runDir, progOut string, tok windows.Token)
 	e.folder(root)
 	// No DELETE for the logon SID on work and tmp themselves (0x1200af:
 	// list, add file, add folder, read, traverse); Modify inside.
-	runList := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + e.svcSID + ")(A;;0x1200af;;;" + logon + ")(A;OICIIO;0x1301bf;;;" + logon + ")(A;OICIIO;0x120000;;;OW)"
+	runList := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + e.svcSID + ")(A;;0x1200af;;;" + logon + ")(A;OICIIO;0x1301bf;;;" + logon + ")" + p4LwOW(y.Label)
 	work, tmp := filepath.Join(root, "work"), filepath.Join(root, "tmp")
 	res["work"], res["tmp"] = p4LxMakeDir(work, runList), p4LxMakeDir(tmp, runList)
 	res["work_sddl"], res["tmp_sddl"] = p4SDDL(work), p4SDDL(tmp)
@@ -248,6 +271,13 @@ func p4LwWork(e p4LxSvcEnv, y *p4LyY, runDir, progOut string, tok windows.Token)
 		res["ack"] = "ok"
 	} else {
 		res["ack"] = "no ack"
+	}
+	// Round 5e: what logon #1 (an earlier logon of the same runner) can do
+	// to each file and folder the run made, by full path.
+	if runFiles := p4LwRunFiles(work, tmp); len(runFiles) > 0 {
+		res["logon1_run_files"] = fmt.Sprintf("%d tried: %s", len(runFiles), e.stage(p4LxCmd{Stage: y.Label + "-runfiles", Files: runFiles, FileByName: true}))
+	} else {
+		res["logon1_run_files"] = "none found"
 	}
 	// Item 16: the service removes the root; if it can't, the runner does.
 	if err := os.RemoveAll(root); err == nil {
@@ -306,15 +336,22 @@ func p4LwRunnerClean(e p4LxSvcEnv, root, runDir string, tok windows.Token) strin
 }
 
 // p4LwFacts logs a w variant's work, after p4LyFacts has logged the rest.
-func p4LwFacts(t *testing.T, y *p4LyY) {
+func p4LwFacts(t *testing.T, y *p4LyY, pr p4LxProber) {
 	if y == nil {
 		return
 	}
 	n := "launcher " + y.Label
-	kind := map[string]string{"wa": "the logon SID as the restricting SID", "wap": "logon SID, Everyone, Users and RESTRICTED as restricting SIDs", "wb": "today's: INTERACTIVE deny-only, no restricting SID"}[y.Label]
+	today := "today's: INTERACTIVE deny-only, no restricting SID"
+	kind := map[string]string{"wa": "the logon SID as the restricting SID", "wap": "logon SID, Everyone, Users and RESTRICTED as restricting SIDs",
+		"wb": today, "wbb": today, "wbc": today + "; default owner the logon SID", "wbn": today}[y.Label]
 	l := y.Launcher
-	p4Fact(t, n+" token", "kind", kind, "lists", "z's (the program can reach its launcher, item 17)", "program_start", l.ProgStart, "program_ran", strconv.FormatBool(y.Program.LogonSID != ""),
-		"program_acks", strconv.Itoa(y.Program.Ack))
+	ow := p4LwOW(y.Label)
+	if ow == "" {
+		ow = "none (the control)"
+	}
+	p4Fact(t, n+" token", "kind", kind, "lists", "z's (the program can reach its launcher, item 17)", "program_start", l.ProgStart,
+		"program_ran", strconv.FormatBool(y.Program.LogonSID != ""), "program_exit_if_no_record", y.ProgExit,
+		"program_default_owner", l.ProgOwner, "program_acks", strconv.Itoa(y.Program.Ack), "run_folders_owner_rights", ow)
 	p4Fact(t, n+" launcher_creates", "who", "the launcher (logon #2, unrestricted)", "results", p4LyMap(l.Creates))
 	p4Fact(t, n+" service_work", "results", p4LyMap(y.Work))
 	w := y.Program.W
@@ -326,7 +363,53 @@ func p4LwFacts(t *testing.T, y *p4LyY) {
 	for _, k := range keys {
 		p4Fact(t, n+" work", "item", k, "result", w[k])
 	}
-	if y.Create == "ok" && y.Work["root"] != "ok" {
-		t.Errorf("variant %s: the run root: %q", y.Label, y.Work["root"])
+	keys = keys[:0]
+	prefix := y.Label + "-runfiles/"
+	for k := range pr.Files {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
 	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		f := pr.Files[k]
+		p4Fact(t, n+" logon1_run_file", "file", strings.TrimPrefix(k, prefix), "read", f.Read, "write_dac_read_control", f.WriteDACRead,
+			"rewrite", f.Rewrite, "read_after", f.ReadAfter, "who", "logon #1 (an earlier logon of the same runner), by full path")
+	}
+	// wb and its variants run today's token: their programs must run. wa's
+	// may not (round 5d); its exit code is the fact.
+	if p4LwIsWB(y.Label) && y.Create == "ok" {
+		if y.Program.LogonSID == "" {
+			t.Errorf("variant %s: the program did not run (%s)", y.Label, y.ProgExit)
+		} else if y.Work["root"] != "ok" {
+			t.Errorf("variant %s: the run root: %q", y.Label, y.Work["root"])
+		}
+	}
+}
+
+// p4LwRunFiles lists what the run made under work and tmp (three levels,
+// at most 30 entries), for logon #1's tries.
+func p4LwRunFiles(dirs ...string) []string {
+	var out []string
+	var walk func(d string, depth int)
+	walk = func(d string, depth int) {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			return
+		}
+		for _, en := range entries {
+			if len(out) >= 30 {
+				return
+			}
+			p := filepath.Join(d, en.Name())
+			out = append(out, p)
+			if en.IsDir() && depth < 3 {
+				walk(p, depth+1)
+			}
+		}
+	}
+	for _, d := range dirs {
+		walk(d, 1)
+	}
+	return out
 }

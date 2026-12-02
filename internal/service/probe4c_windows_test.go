@@ -100,6 +100,10 @@ type p4LxCmd struct {
 	PipeOf uint32       `json:"pipe_of,omitempty"`
 	W      *p4LwCmd     `json:"w,omitempty"`    // probe4g: the program's work in the run folders
 	Desk   *p4LhDeskTry `json:"desk,omitempty"` // probe4h: the prober opens a station and a desktop by name
+
+	// FileByName: the prober keys each file's result by its folder's and
+	// its own name (round 5e: several files in one folder).
+	FileByName bool `json:"file_by_name,omitempty"`
 }
 
 // p4LxHeld is what a handle the prober opened at stage (a) still does.
@@ -242,10 +246,17 @@ type p4LxResult struct {
 	Y3 *p4LyY `json:"y3,omitempty"`
 	S1 *p4LyY `json:"s1,omitempty"`
 	S2 *p4LyY `json:"s2,omitempty"`
+	S3 *p4LyY `json:"s3,omitempty"` // round 5e: s2 with a handle kept open
 	// The fifth round's last part (probe4g): the program's token kinds.
 	WA  *p4LyY `json:"wa,omitempty"`
 	WAP *p4LyY `json:"wap,omitempty"`
 	WB  *p4LyY `json:"wb,omitempty"`
+	// Round 5e: wb's run folders with OWNER RIGHTS on subfolders only
+	// (wbb), with the program's default owner set to its logon SID (wbc),
+	// and with no OWNER RIGHTS entry (wbn, the control).
+	WBB *p4LyY `json:"wbb,omitempty"`
+	WBC *p4LyY `json:"wbc,omitempty"`
+	WBN *p4LyY `json:"wbn,omitempty"`
 	J   *p4LhJ `json:"j,omitempty"` // probe4h
 	// Item 28: HKU\<runner SID> as the service sees it at its start, and
 	// the run after the administrator loaded the runner's hive.
@@ -645,7 +656,11 @@ func runP4LxProber() int {
 			r.Held[key] = x
 		}
 		for _, f := range c.Files {
-			r.Files[c.Stage+"/"+filepath.Base(filepath.Dir(f))] = p4LxFileTry(f, r.User)
+			k := c.Stage + "/" + filepath.Base(filepath.Dir(f))
+			if c.FileByName {
+				k += "/" + filepath.Base(f)
+			}
+			r.Files[k] = p4LxFileTry(f, r.User)
 		}
 		if len(c.Files) > 0 {
 			r.Files[c.Stage+"/owner-control"] = p4LxOwnerControl(filepath.Dir(*p4Out), r.User)
@@ -992,14 +1007,16 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	// path, without and with the administrators' entry.
 	// Round 5d: item 21 split (y1, y2, y3; y and yb, with all three
 	// lists at once, did not run in 5b), item 29 (s1, s2).
-	r.Y1 = runP4LyVariantY(lxEnv, "y1", false)
-	r.Y2 = runP4LyVariantY(lxEnv, "y2", false)
-	r.Y3 = runP4LyVariantY(lxEnv, "y3", false)
-	r.S1 = runP4LyVariantY(lxEnv, "s1", false)
+	// Round 5e (y1, y2, y3 and s1 settled in 5d): s2 made robust, s3 its
+	// failure path; wa again with its program's exit code; wb and its
+	// OWNER RIGHTS variants.
 	r.S2 = runP4LyVariantY(lxEnv, "s2", false)
+	r.S3 = runP4LyVariantY(lxEnv, "s3", false)
 	r.WA = runP4LyVariantY(lxEnv, "wa", false)
-	r.WAP = runP4LyVariantY(lxEnv, "wap", false)
 	r.WB = runP4LyVariantY(lxEnv, "wb", false)
+	r.WBB = runP4LyVariantY(lxEnv, "wbb", false)
+	r.WBC = runP4LyVariantY(lxEnv, "wbc", false)
+	r.WBN = runP4LyVariantY(lxEnv, "wbn", false)
 	if uc, ok := c.Users["c"]; ok {
 		r.Deny = p4LdDeny(lxEnv, uc)
 	}
@@ -1026,8 +1043,8 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 			r.AdminTargets["launcher_z_program"] = r.Z.Launcher.ProgPID
 		}
 	}
-	for _, y := range []*p4LyY{r.Y1, r.Y2, r.Y3, r.S1, r.S2, r.WA, r.WAP, r.WB} {
-		if y != nil && y.LauncherPID != 0 && y.Label != "s2" { // s2's pid is free once its handles are closed
+	for _, y := range []*p4LyY{r.Y1, r.Y2, r.Y3, r.S1, r.S2, r.S3, r.WA, r.WAP, r.WB, r.WBB, r.WBC, r.WBN} {
+		if y != nil && y.LauncherPID != 0 && !p4LyIsS(y.Label) { // their pids are free once the service's handles are closed
 			r.AdminTargets["launcher_"+y.Label] = y.LauncherPID
 			if y.Launcher.ProgPID != 0 && y.Program.LogonSID != "" { // a program that ran
 				r.AdminTargets["launcher_"+y.Label+"_program"] = y.Launcher.ProgPID
@@ -1285,10 +1302,22 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	// service's account cannot write Image File Execution Options.
 	ifeo, ifeoUndo := p4LxSetMaxLoaderThreads(p4LxXMImage)
 	t.Cleanup(func() { p4Fact(t, "launcher xm ifeo_admin", "set", ifeo, "removed", ifeoUndo()) })
+	// Round 5e: the administrator lists who holds the launchers' objects
+	// when the service asks (s2, s3).
+	stopSweep := make(chan struct{})
+	sweepDone := p4AdminSweeper(ready, tag, xSID, stopSweep)
+	t.Cleanup(func() {
+		left, _ := filepath.Glob(filepath.Join(dir, "launcher-sweep-"+tag+"-*.json"))
+		for _, f := range left {
+			_ = os.Remove(f)
+		}
+	})
 	res := runProbe4Service(t, m, name+"x", mustSID(t, xSID), dir, exe,
 		probe4Config{Exe: exe, Mode: "launcher", Users: map[string]probeUser{"a": ua, "c": uc}, Tag: tag, CLSID: runCLSID,
 			Ready: ready, Done: adminDone, Wait: 80 * time.Minute, Tools: toolPaths, SSHKey: keyContent, SSHPort: sshPort,
 			Grant: []string{"SeAssignPrimaryTokenPrivilege"}}, during)
+	close(stopSweep)
+	<-sweepDone
 	r := res.Launcher
 	if r == nil {
 		t.Fatal("no launcher record")
@@ -1541,12 +1570,13 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	}
 	p4LzFacts(t, r.Z, pr, xLogon)
 	p4LyZImpFacts(t, r.Z)
-	for _, y := range []*p4LyY{r.Y1, r.Y2, r.Y3, r.S1, r.S2} {
+	for _, y := range []*p4LyY{r.S2, r.S3} {
 		p4LyFacts(t, y, pr, admin)
+		p4LsFacts(t, y)
 	}
-	for _, w := range []*p4LyY{r.WA, r.WAP, r.WB} {
+	for _, w := range []*p4LyY{r.WA, r.WB, r.WBB, r.WBC, r.WBN} {
 		p4LyFacts(t, w, pr, admin)
-		p4LwFacts(t, w)
+		p4LwFacts(t, w, pr)
 	}
 	if r.J != nil && r.Z != nil {
 		r.J.ZProgUI = r.Z.Program.UI
