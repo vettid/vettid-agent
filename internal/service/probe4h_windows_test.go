@@ -217,6 +217,10 @@ func runP4LhVariantJ(e p4LxSvcEnv) *p4LhJ {
 	ws := windows.Handle(cur)
 	var moves []string
 	moves = append(moves, "revoke user "+errString(setWindowStationEntry(ws, e.ua.SID, stationEntry, windows.REVOKE_ACCESS)))
+	// The runner's entry comes back on every way out, for item 28's run.
+	defer func() {
+		j.StationMove += "; user entry back " + errString(setWindowStationEntry(ws, e.ua.SID, stationEntry, windows.GRANT_ACCESS))
+	}()
 	moves = append(moves, "grant logon "+errString(setWindowStationEntry(ws, j.LogonSID, stationEntry, windows.GRANT_ACCESS)))
 	j.StationMove = strings.Join(moves, "; ")
 	if s, err := windows.GetSecurityInfo(ws, windows.SE_WINDOW_OBJECT, windows.DACL_SECURITY_INFORMATION); err == nil {
@@ -236,8 +240,6 @@ func runP4LhVariantJ(e p4LxSvcEnv) *p4LhJ {
 	}
 	// Logon #1 after the move.
 	j.StageAck["after"] = e.stage(p4LxCmd{Stage: "j-after", Desk: &p4LhDeskTry{Station: station, Desktop: deskName}})
-	// The runner's station entry back, for item 28's run after j.
-	j.StationMove += "; user entry back " + errString(setWindowStationEntry(ws, e.ua.SID, stationEntry, windows.GRANT_ACCESS))
 	return j
 }
 
@@ -466,8 +468,10 @@ func runP4LxHKCU() int {
 // loaded the runner's hive: it looks for HKU\<runner SID>, then runs
 // runP4LxHKCU as the runner on z's path in a job of its own.
 func p4LhHive(e p4LxSvcEnv) map[string]string {
+	before := p4LhHiveState(e.ua.SID)
 	res := p4LhRunAs(e, e.ua, "hrun")
-	res["service_sees_hive"] = p4LhHiveState(e.ua.SID)
+	res["service_sees_hive_before_run"] = before
+	res["service_sees_hive_after_run"] = p4LhHiveState(e.ua.SID)
 	return res
 }
 
@@ -559,7 +563,7 @@ func p4LdDeny(e p4LxSvcEnv, u probeUser) map[string]string {
 func p4LdTasks(u probeUser, tag string) map[string]string {
 	res := map[string]string{}
 	for _, kind := range []string{"password", "s4u"} {
-		name := `ettid-p4-deny-` + kind + "-" + tag
+		name := "vettid-p4-deny-" + kind + "-" + tag // in the root folder
 		args := []string{"/create", "/tn", name, "/tr", `cmd /c exit 0`, "/sc", "once", "/st", "23:59", "/f", "/ru", u.Name}
 		if kind == "password" {
 			args = append(args, "/rp", u.Password)

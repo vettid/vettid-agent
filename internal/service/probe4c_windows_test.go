@@ -1032,8 +1032,9 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 		if err := writeJSON(c.Ready, r.AdminTargets); err != nil {
 			r.Admin = "ready: " + err.Error()
 		} else {
-			r.Admin = "no answer in 2m"
-			for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(250 * time.Millisecond) {
+			// The administrator also loads a new user's profile (item 28).
+			r.Admin = "no answer in 5m"
+			for end := time.Now().Add(5 * time.Minute); time.Now().Before(end); time.Sleep(250 * time.Millisecond) {
 				if _, err := os.Stat(c.Done); err == nil {
 					r.Admin = "ok"
 					break
@@ -1545,4 +1546,5 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 	p4Fact(t, "launcher hive", "service_sees_at_start", r.HiveAtStart, "admin_load", hiveLoad, "after_load", p4LyMap(r.Hive),
 		"how", "the administrator logs the runner on (interactive) and loads its profile; the service then looks for HKU\\<runner SID> and runs a process as the runner (batch, z's path) that writes HKCU")
 	p4Sweep(t, "launcher", ua.SID)
+	p4Sweep(t, "launcher (the runner denied console sign-in)", uc.SID)
 }
