@@ -221,6 +221,11 @@ type Conn struct {
 	// the pause after the next failure.
 	saveFails     int
 	statusBackoff time.Duration
+	// collectFails counts consecutive failed collects (an episode);
+	// collectCode is the code last logged and collectLogged when.
+	collectFails  int
+	collectCode   string
+	collectLogged time.Time
 	refreshAt     time.Time
 	statusID      string
 	ownerCheck    string
@@ -467,6 +472,9 @@ var (
 	statusRetryMax  = 5 * time.Minute
 	drainMaxCollect = 5
 	drainMaxTime    = time.Minute
+	// collectLogEvery: while collects keep failing with the same code,
+	// a reminder is logged at most this often.
+	collectLogEvery = time.Minute
 )
 
 // Run owns the device until ctx ends, device.unlinked arrives
@@ -535,8 +543,12 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			c.persistErr = nil
 			pause(ctx, backoff(retryBase, retryMax, c.saveFails))
 		case perr != nil:
-			c.log.Warn("collect failed", "err", errCode(perr))
+			c.collectFailed(perr)
 			pause(ctx, retryBase)
+		}
+		if perr == nil && c.collectFails > 0 {
+			c.log.Info("collect works again", "after_failures", c.collectFails)
+			c.collectFails, c.collectCode = 0, ""
 		}
 		if c.refused {
 			// Keep collecting while device.unlinked may still be
@@ -551,6 +563,33 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			}
 		}
 	}
+}
+
+// collectFailed logs a failed collect: the first of an episode, and one
+// whose code differs from the last logged, at once; the same code again
+// at most every collectLogEvery, with the count. A timestamp_stale
+// carries the reason clock_wrong.
+func (c *Conn) collectFailed(err error) {
+	c.collectFails++
+	code, now := errCode(err), c.o.Now()
+	switch {
+	case c.collectFails == 1 || code != c.collectCode:
+		c.log.Warn("collect failed", logReason(err, "err", code)...)
+	case now.Sub(c.collectLogged) >= collectLogEvery:
+		c.log.Warn("collect still failing", logReason(err, "err", code, "failures", c.collectFails)...)
+	default:
+		return
+	}
+	c.collectCode, c.collectLogged = code, now
+}
+
+// logReason adds the reason clock_wrong to a log line's attributes when
+// the relay refused the request's timestamp (relay timestamp_stale).
+func logReason(err error, args ...any) []any {
+	if relayclient.IsCode(err, "timestamp_stale") {
+		args = append(args, "reason", "clock_wrong")
+	}
+	return args
 }
 
 // wipeFailed: device.unlinked arrived but the wipe failed.
@@ -587,7 +626,7 @@ func pause(ctx context.Context, d time.Duration) {
 func (c *Conn) sendStatus(ctx context.Context) {
 	id, err := c.dev.Send(ctx, "vault.status", json.RawMessage(`{}`))
 	if err != nil {
-		c.sendFailed(err)
+		c.sendFailed(ctx, err)
 		if c.statusBackoff == 0 {
 			c.statusBackoff = retryBase
 		} else {
@@ -603,10 +642,16 @@ func (c *Conn) sendStatus(ctx context.Context) {
 	c.log.Info("sent", "type", "vault.status", "id", id)
 }
 
-// sendFailed records a failed deposit to the vault's mailbox.
-func (c *Conn) sendFailed(err error) {
+// sendFailed records a failed deposit to the vault's mailbox. A send cut
+// short because Run's context ended (the session is closing, as when its
+// stub exits) is not a failure worth a warning.
+func (c *Conn) sendFailed(ctx context.Context, err error) {
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		c.log.Debug("send not finished: the session is ending")
+		return
+	}
 	c.noteRelay(err)
-	c.log.Warn("send failed", "err", errCode(err))
+	c.log.Warn("send failed", logReason(err, "err", errCode(err))...)
 	c.noteRefused(err)
 }
 
@@ -641,7 +686,7 @@ func (c *Conn) takeCalls(ctx context.Context) {
 			}
 			id, err := c.dev.SendWithID(ctx, cl.id, cl.typ, cl.body)
 			if err != nil {
-				c.sendFailed(err)
+				c.sendFailed(ctx, err)
 				if c.refused {
 					cl.done <- result{err: ErrRefused}
 				} else {

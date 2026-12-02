@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 
+	"github.com/vettid/vettid-relay/relayclient"
 	"github.com/vettid/vettid-vault/client"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/invite"
@@ -1291,6 +1292,17 @@ func TestHandResponse(t *testing.T) {
 // (401 timestamp_stale, RELAY-PROTOCOL §4.1) makes ClockSuspect true; a
 // failure of another kind leaves it so; the first collect or send that
 // succeeds clears it.
+// collects counts the collects the fake relay has served.
+func collects(v *pairtest.Vault) int {
+	n := 0
+	for _, r := range v.Requests() {
+		if r == "GET /v1/mailbox" {
+			n++
+		}
+	}
+	return n
+}
+
 func TestClockSuspect(t *testing.T) {
 	e := newPaired(t)
 	o := e.open(nil)
@@ -1306,8 +1318,8 @@ func TestClockSuspect(t *testing.T) {
 		e.v.SetCollectError(re)
 		e.v.SetDepositError(re)
 		line := fmt.Sprintf("relay HTTP %d %s", re.Status, re.Code)
-		n := strings.Count(e.log.String(), line)
-		eventually(t, line+" seen twice more", func() bool { return strings.Count(e.log.String(), line) >= n+2 })
+		n := collects(e.v)
+		eventually(t, line+": two more collects", func() bool { return collects(e.v) >= n+2 })
 		if o.conn.ClockSuspect() {
 			t.Fatalf("%s set the suspicion", line)
 		}
@@ -1321,8 +1333,8 @@ func TestClockSuspect(t *testing.T) {
 	e.v.SetCollectError(other)
 	e.v.SetDepositError(other)
 	eventually(t, "a 503 seen", func() bool { return strings.Contains(e.log.String(), "relay HTTP 503") })
-	n := strings.Count(e.log.String(), "relay HTTP 503")
-	eventually(t, "a later 503 seen", func() bool { return strings.Count(e.log.String(), "relay HTTP 503") > n })
+	n := collects(e.v)
+	eventually(t, "a later collect", func() bool { return collects(e.v) > n })
 	if !o.conn.ClockSuspect() {
 		t.Fatal("a 503 cleared the suspicion")
 	}
@@ -1372,4 +1384,61 @@ func TestClockSuspectStatusClears(t *testing.T) {
 	eventually(t, "the clock suspected", o.conn.ClockSuspect)
 	e.v.SetDepositError(nil)
 	eventually(t, "the suspicion cleared", func() bool { return !o.conn.ClockSuspect() })
+}
+
+// TestCollectLogBounded: while every collect is refused timestamp_stale,
+// one warning carries the code and the reason clock_wrong; a reminder
+// comes at most every collectLogEvery, with the count; a collect that
+// works again says after how many failures.
+func TestCollectLogBounded(t *testing.T) {
+	old := collectLogEvery
+	collectLogEvery = 300 * time.Millisecond
+	t.Cleanup(func() { collectLogEvery = old })
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "a first contact", func() bool { return !o.conn.LastContact().IsZero() })
+	start := time.Now()
+	n := collects(e.v)
+	e.v.SetCollectError(&pairtest.RelayError{Status: 401, Code: "timestamp_stale"})
+	eventually(t, "20 collects refused", func() bool { return collects(e.v) >= n+20 })
+	elapsed := time.Since(start)
+	logs := e.log.String()
+	first := strings.Count(logs, "collect failed")
+	reminders := strings.Count(logs, "collect still failing")
+	if first != 1 || !strings.Contains(logs, `msg="collect failed" err="relay HTTP 401 timestamp_stale" reason=clock_wrong`) {
+		t.Errorf("%d first warnings; log:\n%s", first, logs)
+	}
+	if max := int(elapsed/collectLogEvery) + 1; reminders > max {
+		t.Errorf("%d reminders in %v, at most %d", reminders, elapsed, max)
+	}
+	eventually(t, "a reminder with the count", func() bool {
+		return strings.Contains(e.log.String(), `msg="collect still failing" err="relay HTTP 401 timestamp_stale" failures=`)
+	})
+	e.v.SetCollectError(nil)
+	eventually(t, "the recovery logged", func() bool { return strings.Contains(e.log.String(), `msg="collect works again" after_failures=`) })
+}
+
+// TestSendFailedSessionEnding: a send cut short by the end of Run's
+// context is not warned about; a relay's refusal is, with its code and
+// the clock reason.
+func TestSendFailedSessionEnding(t *testing.T) {
+	var logs syncBuf
+	c := &Conn{log: slog.New(slog.NewTextHandler(&logs, nil)), pending: map[string]*call{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.sendFailed(ctx, fmt.Errorf("deposit: %w", context.Canceled))
+	if strings.Contains(logs.String(), "level=WARN") {
+		t.Errorf("a send cut short by the session's end was warned about:\n%s", logs.String())
+	}
+	c.sendFailed(context.Background(), &relayclient.Error{Status: 401, Code: "timestamp_stale"})
+	if !strings.Contains(logs.String(), `level=WARN msg="send failed" err="relay HTTP 401 timestamp_stale" reason=clock_wrong`) {
+		t.Errorf("a refused send:\n%s", logs.String())
+	}
+	// A cancelled send while the session goes on is still a failure.
+	c.sendFailed(context.Background(), context.Canceled)
+	if strings.Count(logs.String(), "level=WARN") != 2 {
+		t.Errorf("a cancelled send with the session running:\n%s", logs.String())
+	}
 }
