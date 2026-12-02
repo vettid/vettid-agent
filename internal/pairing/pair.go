@@ -539,8 +539,12 @@ func (r *run) pairNew(ctx context.Context) error {
 // VAULT-MESSAGING §6.7.2): the protector is prepared first, then the code
 // is redeemed once at the relay, the device is created with fresh keys on
 // that relay, and the handshake starts from the opened bundle
-// (client PairBundle). Any failure after the redeem drops everything and
-// gives the "didn't work" text; an interruption gives the usual one.
+// (client PairBundle). A failure of the relay, the handshake or the vault
+// after the redeem drops everything and gives the "didn't work" text; an
+// interruption gives the usual one. A failure to save the state, and the
+// outcomes of the wait (rejected, timed out, approved but not saved),
+// keep the texts they have for a link, which say what went wrong
+// (chosen; not in the spec, which says every failure after the redeem).
 func (r *run) pairShort(ctx context.Context, sc *ShortCode) error {
 	o := r.o
 	raw := o.Relay
@@ -593,8 +597,9 @@ func (r *run) pairShort(ctx context.Context, sc *ShortCode) error {
 	if err != nil {
 		return r.failWipe(r.codeError(ctx, ErrCodeDidntWork))
 	}
-	// PairBundle checked that the bundle's vault relay is relay; the
-	// device's own mailbox is on relay too (AGENT-PLAN §4.7).
+	// PairBundle checked that the bundle's vault relay is relay in
+	// canonical form; checked again here on the vault record the client
+	// kept, as the link path checks it (AGENT-PLAN §4.7).
 	if vurl, _ := d.VaultMailbox(); vurl == "" {
 		return r.failWipe(ErrCodeDidntWork)
 	} else if cv, err := CanonicalRelay(vurl); err != nil || cv != relay {
@@ -606,8 +611,12 @@ func (r *run) pairShort(ctx context.Context, sc *ShortCode) error {
 // codeError is a short code's outcome: an interruption gives the usual
 // text, anything else err (one of the code texts).
 func (r *run) codeError(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
+	switch {
+	case ctx.Err() != nil:
 		return &interrupted{textInterruptedEarly}
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// The pairing's own deadline ended while the relay was asked.
+		return ErrCodeRelay
 	}
 	return err
 }

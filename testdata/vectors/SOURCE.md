@@ -16,7 +16,8 @@ byte-identical at the earlier pins
 `ed4b423ef11bfa949dc3fc4e3209c63e5340f03e`,
 `f75ea0b945b7a665a1edf676c1b70e67ac42ff75`,
 `271f3e23c0331d5fcd33c3bcb6fb2fc579a4911d` and
-`1ef2dd9ec68627a80e18d665032fcd58e3a61a1d`; the sha256 values below are
+`1ef2dd9ec68627a80e18d665032fcd58e3a61a1d`, except `pair-code.json`, which
+is new at `a533ed5` and byte-identical since; the sha256 values below are
 unchanged.
 
 | File | Source path | sha256sum | Checked by |

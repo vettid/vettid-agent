@@ -74,8 +74,8 @@ and 2024-11-05.
   §7.1 AV13): a pairing from a code's opened bundle, with the link path's
   bundle checks and the same handshake. It is the head of vettid-vault#348,
   not yet merged; the pin moves to its merge commit on `main` before this
-  PR merges. The vectors used here are unchanged (same sha256), and
-  `pair-code.json` is now used (`internal/pairing`).
+  PR merges. The vectors used here, `pair-code.json` among them (used since
+  A2.5 part 1), are unchanged (same sha256).
 - **vettid-relay `bb59503`** is not chosen here: it is the version
   vettid-vault `a533ed5` and `7df64e2` require in their own `go.mod` (the relay client
   and token packages its `client` imports), and Go's minimal version

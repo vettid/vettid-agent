@@ -141,6 +141,13 @@ type Vault struct {
 	codeSalt   *paircode.Salt
 	codeClaims []codeClaim
 	redeems    int
+
+	// InitError, if set, answers the device's deposits to the vault's
+	// mailbox before a session (its hs.init) with this error.
+	InitError *RelayError
+	// OnRedeem, if set, is called (without the lock held) after a redeem
+	// was answered with its claim.
+	OnRedeem func()
 }
 
 // New starts a Vault; Close stops it.
@@ -370,18 +377,23 @@ func (v *Vault) redeemCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	v.redeems++
 	for i, c := range v.codeClaims {
 		for _, t := range in.Tags {
 			if t.SaltID == c.saltID && bytes.Equal(t.Tag, c.tag) {
 				v.codeClaims = append(v.codeClaims[:i], v.codeClaims[i+1:]...)
+				hook := v.OnRedeem
+				v.mu.Unlock()
 				writeJSON(w, http.StatusOK, map[string]any{"claim_id": c.claimID, "salt": c.sc, "blob": c.blob,
 					"expires_at": c.exp.Format(time.RFC3339)})
+				if hook != nil {
+					hook()
+				}
 				return
 			}
 		}
 	}
+	v.mu.Unlock()
 	relayError(w, http.StatusNotFound, "code_unknown")
 }
 
@@ -716,7 +728,7 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 			v.mu.Lock()
 			fail := v.DepositError
 			if v.session == nil {
-				fail = nil
+				fail = v.InitError
 			}
 			v.mu.Unlock()
 			if fail != nil {

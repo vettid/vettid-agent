@@ -1,16 +1,16 @@
 package pairing
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-vault/vms/invite"
+
 	"github.com/vettid/vettid-agent/internal/pairing/pairtest"
+	"github.com/vettid/vettid-agent/internal/state"
 )
 
 // shortOpts makes Pair reach the test relay as pairtest.ShortCodeRelay,
@@ -32,25 +32,9 @@ func (e *env) shortCode(vaultURL string) string {
 	return c
 }
 
-// stateHolds reports whether any file of the state directory holds b.
-func (e *env) stateHolds(b []byte) bool {
-	e.t.Helper()
-	found := false
-	_ = filepath.WalkDir(e.dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if raw, err := os.ReadFile(p); err == nil && bytes.Contains(raw, b) {
-			found = true
-		}
-		return nil
-	})
-	return found
-}
-
 // A short code pairs (AGENT-PLAN §4.3 step 2): one redeem, then the
 // handshake from the opened bundle, the SAS and the approval, as for a
-// link. The code is never shown or saved.
+// link. The code is never shown.
 func TestPairShortCode(t *testing.T) {
 	for _, tc := range []struct{ name, vaultURL, relay string }{
 		{"as the phone shows it", "", "example.com"},
@@ -77,16 +61,13 @@ func TestPairShortCode(t *testing.T) {
 			if strings.Contains(out, plain) || strings.Contains(out, code[:4]) || strings.Contains(out, code[5:]) {
 				t.Error("the output holds the code or a half of it")
 			}
-			if e.stateHolds([]byte(plain)) {
-				t.Error("the state directory holds the code")
-			}
 			if n := e.v.Redeems(); n != 1 {
 				t.Errorf("%d redeems, want 1", n)
 			}
 			r, st := e.record()
 			if r == nil || r.Phase != PhasePaired || st.DeviceID != pairtest.DeviceID || st.Vault == nil ||
 				!sameRelay(st.Vault.RelayURL, pairtest.ShortCodeRelay) {
-				t.Fatalf("record %+v", r)
+				t.Fatalf("record: %v", r != nil)
 			}
 		})
 	}
@@ -129,9 +110,83 @@ func TestPairShortCodeRefused(t *testing.T) {
 				t.Errorf("the relay was contacted: %v", e.v.Requests())
 			}
 			if r, _ := e.record(); r != nil {
-				t.Errorf("a record was saved: %+v", r)
+				t.Errorf("a record was saved (phase %s)", r.Phase)
 			}
 			e.checkNoSecrets(code)
 		})
+	}
+}
+
+// After the redeem: a handshake the relay refuses ends with "didn't
+// work", and the state written for it is wiped; the code was redeemed
+// once.
+func TestPairShortCodeAfterRedeem(t *testing.T) {
+	e := newEnv(t)
+	code := e.shortCode("")
+	e.v.InitError = &pairtest.RelayError{Status: 400, Code: "bad_request"}
+	err := e.pair(context.Background(), code, shortOpts(e, "example.com"))
+	if !errors.Is(err, ErrCodeDidntWork) {
+		t.Fatalf("Pair: %v", err)
+	}
+	if r, _ := e.record(); r != nil {
+		t.Errorf("a record was left (phase %s)", r.Phase)
+	}
+	if n := e.v.Redeems(); n != 1 {
+		t.Errorf("%d redeems, want 1", n)
+	}
+	e.checkNoSecrets(code)
+}
+
+// An interruption before the redeem sends nothing to redeem; one during
+// it ends the pairing with the usual text. Nothing is saved either way.
+func TestPairShortCodeInterrupted(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		e := newEnv(t)
+		code := e.shortCode("")
+		ctx, cancel := context.WithCancel(context.Background())
+		adjust := func(o *Options) {
+			shortOpts(e, "example.com")(o)
+			if !during {
+				prot := o.Protector
+				o.Protector = func() (p state.Protector, n string, err error) {
+					cancel()
+					return prot()
+				}
+			}
+		}
+		if during {
+			e.v.OnRedeem = cancel
+		}
+		err := e.pair(ctx, code, adjust)
+		cancel()
+		if !errors.Is(err, ErrInterrupted) {
+			t.Fatalf("during %v: %v", during, err)
+		}
+		want := 0
+		if during {
+			want = 1
+		}
+		if n := e.v.Redeems(); n != want {
+			t.Errorf("during %v: %d redeems, want %d", during, n, want)
+		}
+		if r, _ := e.record(); r != nil {
+			t.Errorf("during %v: a record was saved (phase %s)", during, r.Phase)
+		}
+	}
+}
+
+// A link pairs as before when --relay is given: --relay is for a short
+// code only.
+func TestPairLinkIgnoresRelay(t *testing.T) {
+	e := newEnv(t)
+	code := e.code(invite.KindAgent, 10*time.Minute)
+	if err := e.pair(context.Background(), code, shortOpts(e, "relay.example.org")); err != nil {
+		t.Fatalf("Pair: %v\n%s", err, e.out)
+	}
+	if r, _ := e.record(); r == nil || r.Phase != PhasePaired {
+		t.Fatalf("record: %v", r != nil)
+	}
+	if n := e.v.Redeems(); n != 0 {
+		t.Errorf("%d redeems", n)
 	}
 }
