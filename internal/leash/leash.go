@@ -134,6 +134,7 @@ type Conn interface {
 	DeviceID() string
 	IdentityKey() ed25519.PublicKey
 	LastContact() time.Time
+	ClockSuspect() bool
 }
 
 // Options configure New.
@@ -889,6 +890,9 @@ func (m *Manager) refresh(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		if errors.Is(err, vaultconn.ErrRefused) {
 			return err
+		}
+		if conn.ClockSuspect() {
+			return access.ErrClockWrong
 		}
 		return access.ErrUnreachable
 	}

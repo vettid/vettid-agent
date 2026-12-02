@@ -236,6 +236,9 @@ type Conn struct {
 	// (after their batch was saved).
 	contactMu   sync.Mutex
 	lastContact time.Time
+	// clockStale: the relay's last answer to a collect or a send was
+	// timestamp_stale, and none has succeeded since (contactMu).
+	clockStale bool
 }
 
 // New restores the device from the record, with PersistBatch writing
@@ -285,6 +288,29 @@ func (c *Conn) LastContact() time.Time {
 	c.contactMu.Lock()
 	defer c.contactMu.Unlock()
 	return c.lastContact
+}
+
+// ClockSuspect reports whether the relay last refused this agent's
+// collect or send as timestamp_stale, with none succeeding since: this
+// computer's clock is probably wrong (RELAY-PROTOCOL §4.1 and §7: a
+// timestamp_stale is a wrong local clock).
+func (c *Conn) ClockSuspect() bool {
+	c.contactMu.Lock()
+	defer c.contactMu.Unlock()
+	return c.clockStale
+}
+
+// noteRelay records the outcome of a collect or a send for ClockSuspect:
+// a timestamp_stale sets it and a success clears it; any other failure
+// leaves it as it was.
+func (c *Conn) noteRelay(err error) {
+	stale := relayclient.IsCode(err, "timestamp_stale")
+	if err != nil && !stale {
+		return
+	}
+	c.contactMu.Lock()
+	c.clockStale = stale
+	c.contactMu.Unlock()
 }
 
 // Access returns the access session as last known: from the record at
@@ -469,6 +495,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 		c.takeCalls(ctx)
 		c.collected = false
 		perr := c.dev.Poll(ctx)
+		c.noteRelay(perr)
 		c.dispatch()
 		// A deposit from the outbox inside Poll (a rekey's hs.resp, a
 		// token's) that the relay refused token_revoked makes the client
@@ -566,6 +593,7 @@ func (c *Conn) sendStatus(ctx context.Context) {
 		c.refreshAt = c.o.Now().Add(c.statusBackoff)
 		return
 	}
+	c.noteRelay(nil)
 	c.statusBackoff = 0
 	c.refreshAt = c.o.Now().Add(c.o.StatusEvery)
 	c.statusID = id
@@ -574,6 +602,7 @@ func (c *Conn) sendStatus(ctx context.Context) {
 
 // sendFailed records a failed deposit to the vault's mailbox.
 func (c *Conn) sendFailed(err error) {
+	c.noteRelay(err)
 	c.log.Warn("send failed", "err", errCode(err))
 	c.noteRefused(err)
 }
@@ -617,6 +646,7 @@ func (c *Conn) takeCalls(ctx context.Context) {
 				}
 				continue
 			}
+			c.noteRelay(nil)
 			c.log.Info("sent", "type", cl.typ, "id", id)
 			if old, ok := c.pending[id]; ok {
 				old.done <- result{err: ErrSuperseded}

@@ -1286,3 +1286,36 @@ func TestHandResponse(t *testing.T) {
 		t.Error("the value reached the log")
 	}
 }
+
+// TestClockSuspect: a relay that refuses this computer's timestamps
+// (401 timestamp_stale, RELAY-PROTOCOL §4.1) makes ClockSuspect true; a
+// failure of another kind leaves it so; the first collect or send that
+// succeeds clears it.
+func TestClockSuspect(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "a first contact", func() bool { return !o.conn.LastContact().IsZero() })
+	if o.conn.ClockSuspect() {
+		t.Fatal("suspect before any refusal")
+	}
+	stale := &pairtest.RelayError{Status: 401, Code: "timestamp_stale"}
+	e.v.SetCollectError(stale)
+	e.v.SetDepositError(stale)
+	eventually(t, "the clock suspected", o.conn.ClockSuspect)
+
+	other := &pairtest.RelayError{Status: 503, Code: "unavailable"}
+	e.v.SetCollectError(other)
+	e.v.SetDepositError(other)
+	eventually(t, "a 503 seen", func() bool { return strings.Contains(e.log.String(), "relay HTTP 503") })
+	n := strings.Count(e.log.String(), "relay HTTP 503")
+	eventually(t, "a later 503 seen", func() bool { return strings.Count(e.log.String(), "relay HTTP 503") > n })
+	if !o.conn.ClockSuspect() {
+		t.Fatal("a 503 cleared the suspicion")
+	}
+
+	e.v.SetCollectError(nil)
+	e.v.SetDepositError(nil)
+	eventually(t, "the suspicion cleared", func() bool { return !o.conn.ClockSuspect() })
+}

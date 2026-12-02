@@ -48,6 +48,9 @@ var (
 	ErrAccessDenied    = &Error{Code: "access_denied", Text: "Access was declined on your phone."}
 	ErrOwnerCheck      = &Error{Code: "owner_check_required", Text: "Your vault is waiting for your daily check. Open VettID on your phone."}
 	ErrUnreachable     = &Error{Code: "vault_unreachable", Text: "Your vault did not answer. It may be locked; unlock it on your phone."}
+	// ErrClockWrong is ErrUnreachable while the relay refuses this
+	// computer's timestamps (owner decision, Ground Control 22067 a).
+	ErrClockWrong = &Error{Code: "clock_wrong", Text: "Couldn't reach your vault: this computer's clock may be wrong. Check its date and time, then try again."}
 	// errStatusNoSession: after a resume or a clock jump, the vault's
 	// status did not say whether this agent has an access session, so the
 	// session stays unknown (chosen text; the code is vault_unreachable's).
@@ -93,6 +96,9 @@ type Conn interface {
 	// LastContact is when a message from the vault was last received
 	// (zero: none yet).
 	LastContact() time.Time
+	// ClockSuspect reports whether the relay last refused this agent's
+	// timestamps, with nothing succeeding since.
+	ClockSuspect() bool
 }
 
 // Manager applies AG8 for one connector. It is safe for concurrent use.
@@ -178,16 +184,25 @@ type flight struct {
 	live bool
 }
 
+// unreachable is the answer when the vault did not answer: ErrClockWrong
+// while the relay refuses this computer's timestamps, else ErrUnreachable.
+func (m *Manager) unreachable() *Error {
+	if m.conn.ClockSuspect() {
+		return ErrClockWrong
+	}
+	return ErrUnreachable
+}
+
 func newFlight() *flight { return &flight{done: make(chan struct{})} }
 
-// wait returns f's outcome, or ErrUnreachable if ctx ends first (the
+// wait returns f's outcome, or unreachable() if ctx ends first (the
 // request goes on; what it learns is recorded when it ends).
-func (f *flight) wait(ctx context.Context) error {
+func (f *flight) wait(ctx context.Context, unreachable func() *Error) error {
 	select {
 	case <-f.done:
 		return f.err
 	case <-ctx.Done():
-		return ErrUnreachable
+		return unreachable()
 	}
 }
 
@@ -330,7 +345,7 @@ func (m *Manager) Verify(ctx context.Context) error {
 	}
 	f := m.verifyFlightLocked(ctx)
 	m.mu.Unlock()
-	return f.wait(ctx)
+	return f.wait(ctx, m.unreachable)
 }
 
 // verifyFlightLocked returns the vault.status check on its way, or starts
@@ -371,7 +386,7 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 		if errors.Is(err, vaultconn.ErrRefused) {
 			return false, err
 		}
-		return false, ErrUnreachable
+		return false, m.unreachable()
 	}
 	if !r.OK {
 		return false, fmt.Errorf("the vault refused vault.status: %s", r.ErrorCode)
@@ -498,7 +513,7 @@ func (m *Manager) probe(ctx context.Context) error {
 		if errors.Is(err, vaultconn.ErrRefused) {
 			return err
 		}
-		return ErrUnreachable
+		return m.unreachable()
 	}
 	switch {
 	case r.OK:
@@ -549,7 +564,7 @@ func (m *Manager) setIfUnchanged(before, a pairing.Access) {
 // sends nothing.
 func (m *Manager) Ensure(ctx context.Context) error {
 	if ctx.Err() != nil {
-		return ErrUnreachable
+		return m.unreachable()
 	}
 	m.mu.Lock()
 	m.checkClockLocked()
@@ -558,12 +573,12 @@ func (m *Manager) Ensure(ctx context.Context) error {
 		// callers that arrive meanwhile wait for it and take its outcome.
 		f := m.verifyFlightLocked(ctx)
 		m.mu.Unlock()
-		if err := f.wait(ctx); err != nil {
+		if err := f.wait(ctx, m.unreachable); err != nil {
 			var ae *Error
 			if errors.As(err, &ae) || errors.Is(err, vaultconn.ErrRefused) {
 				return err
 			}
-			return ErrUnreachable
+			return m.unreachable()
 		}
 		m.mu.Lock()
 		again, held := m.suspect, m.held
@@ -609,7 +624,7 @@ func (m *Manager) Ensure(ctx context.Context) error {
 			}()
 		}
 		m.mu.Unlock()
-		if err := f.wait(ctx); err != nil {
+		if err := f.wait(ctx, m.unreachable); err != nil {
 			return err
 		}
 		return m.Ensure(ctx)
@@ -657,7 +672,7 @@ func (m *Manager) Ensure(ctx context.Context) error {
 		f.err = m.request(context.WithoutCancel(ctx))
 		close(f.done)
 	}()
-	return f.wait(ctx)
+	return f.wait(ctx, m.unreachable)
 }
 
 func (m *Manager) pruneSent(now time.Time) {
@@ -681,7 +696,7 @@ func (m *Manager) request(ctx context.Context) error {
 		if errors.Is(err, vaultconn.ErrRefused) {
 			return err
 		}
-		return ErrUnreachable
+		return m.unreachable()
 	}
 	now := m.now()
 	switch {
