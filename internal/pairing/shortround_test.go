@@ -23,7 +23,7 @@ func TestShortCodeTextsApproved(t *testing.T) {
 		TextCodeDidntWork: "That code didn't work. Check it, or choose Show a link instead on your phone and paste the link here.",
 		TextCodeClock:     "Couldn't check the code: this computer's clock may be wrong. Check it, or choose Show a link instead on your phone and paste the link here.",
 		TextCodeRelay:     "Couldn't reach the relay. Try again, or get a new code on your phone.",
-		TextCodeMemory:    "This computer doesn't have the 256 MB of free memory needed to check the code. Close something and try again.",
+		TextCodeMemory:    "This computer doesn't have enough free memory to check the code (about 350 MB). Close something and try again.",
 	} {
 		if got != want {
 			t.Errorf("text %q, approved %q", got, want)

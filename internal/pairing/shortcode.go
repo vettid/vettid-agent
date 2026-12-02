@@ -43,7 +43,7 @@ const (
 	// TextCodeRelay: a 429, a 5xx or a network error.
 	TextCodeRelay = "Couldn't reach the relay. Try again, or get a new code on your phone."
 	// TextCodeMemory: no room for the 256 MiB derivation.
-	TextCodeMemory = "This computer doesn't have the 256 MB of free memory needed to check the code. Close something and try again."
+	TextCodeMemory = "This computer doesn't have enough free memory to check the code (about 350 MB). Close something and try again."
 )
 
 // The outcomes of a short code. Their texts are those above; the caller
@@ -115,8 +115,7 @@ const codeMemory = uint64(paircode.ArgonMemoryKiB) * 1024
 
 // codeRoom is the free memory asked for before a derivation: the block
 // and room for the rest of the process beside it, which takes the peak
-// to about 276 MB (chosen; not in the spec). The text still names the
-// block's 256 MB.
+// to about 276 MB (chosen; not in the spec). The text says about 350 MB.
 const codeRoom = codeMemory + 64<<20
 
 // codeTag and codeX are paircode.Tag and paircode.X; tests replace them

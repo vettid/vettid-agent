@@ -108,7 +108,7 @@ command line can be seen by other users of the computer while the
 command runs). If your phone shows a relay under the code, add
 `--relay` with it, as your phone shows it. A link, in its forms
 `https://…/connect#…` and `vettid://connect#…`, is also accepted inside
-surrounding text. Checking a code needs about 256 MB of free memory for
+surrounding text. Checking a code needs about 350 MB of free memory for
 a moment. Each MCP client gets its own state directory, and so its own
 pairing, which your phone lists and removes separately.
 
