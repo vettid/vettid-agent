@@ -310,8 +310,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $dir = Join-Path $env:RUNNER_TEMP 'runtest'
-          $tmp = Join-Path $env:RUNNER_TEMP 'runtest-tmp'
+          # On the system drive: a batch file is run only from NTFS
+          # (internal/run), and RUNNER_TEMP's drive may be another file
+          # system on the runner image. Both drives are shown.
+          Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystemType, FileSystemLabel -AutoSize | Out-String | Write-Host
+          $base = Join-Path $env:SystemDrive 'vettid-runtest'
+          $dir = Join-Path $base 'runtest'
+          $tmp = Join-Path $base 'runtest-tmp'
           New-Item -ItemType Directory -Force $dir, $tmp | Out-Null
           go test -c -o (Join-Path $dir 'run.test.exe') ./internal/run
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -323,9 +328,10 @@ jobs:
           try {
             # The test binary's folder readable, and a temporary folder of
             # the user's own: Start-Process -Credential passes this
-            # environment, whose TEMP the user can't write.
+            # environment, whose TEMP the user can't write. Full control,
+            # as in a profile's TEMP: a test sets the owner of its own file.
             icacls $dir /grant "${name}:(OI)(CI)RX" | Out-Null
-            icacls $tmp /grant "${name}:(OI)(CI)M" | Out-Null
+            icacls $tmp /grant "${name}:(OI)(CI)F" | Out-Null
             sc.exe config seclogon start= demand | Out-Null
             sc.exe start seclogon | Out-Null
             $cred = New-Object Management.Automation.PSCredential($name, $sec)
@@ -348,6 +354,7 @@ jobs:
             }
           } finally {
             try { Remove-LocalUser -Name $name } catch { Write-Warning "removing ${name}: $_" }
+            try { Remove-Item -Recurse -Force $base } catch { Write-Warning "removing ${base}: $_" }
           }
           if ($failed) { Write-Error $failed }
           exit 0
