@@ -73,7 +73,7 @@ func p4LwRestricted(own windows.Token, phase, logon string) (windows.Token, erro
 // p4LwIsW reports whether label is one of this part's variants.
 func p4LwIsW(label string) bool {
 	switch label {
-	case "wa", "wap", "wb", "wbb", "wbc", "wbn":
+	case "wa", "wap", "wb", "wbb", "wbc", "wbn", "wbl":
 		return true
 	}
 	return false
@@ -82,7 +82,7 @@ func p4LwIsW(label string) bool {
 // p4LwIsWB reports whether label is wb or one of its round-5e variants
 // (the same program token: today's).
 func p4LwIsWB(label string) bool {
-	return label == "wb" || label == "wbb" || label == "wbc" || label == "wbn"
+	return label == "wb" || label == "wbb" || label == "wbc" || label == "wbn" || label == "wbl"
 }
 
 // p4LwOW is the OWNER RIGHTS entry the run folders pass on, for label.
@@ -255,6 +255,12 @@ func p4LwWork(e p4LxSvcEnv, y *p4LyY, runDir, progOut string, tok windows.Token)
 	// No DELETE for the logon SID on work and tmp themselves (0x1200af:
 	// list, add file, add folder, read, traverse); Modify inside.
 	runList := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + e.svcSID + ")(A;;0x1200af;;;" + logon + ")(A;OICIIO;0x1301bf;;;" + logon + ")" + p4LwOW(y.Label)
+	if y.Label == "wbl" {
+		// Round 5f: OWNER RIGHTS takes the owner's implicit WRITE_DAC from
+		// every logon of the runner; this gives it back, explicitly, to this
+		// run's logon SID only.
+		runList += "(A;OICIIO;WD;;;" + logon + ")"
+	}
 	work, tmp := filepath.Join(root, "work"), filepath.Join(root, "tmp")
 	res["work"], res["tmp"] = p4LxMakeDir(work, runList), p4LxMakeDir(tmp, runList)
 	res["work_sddl"], res["tmp_sddl"] = p4SDDL(work), p4SDDL(tmp)
@@ -343,7 +349,8 @@ func p4LwFacts(t *testing.T, y *p4LyY, pr p4LxProber) {
 	n := "launcher " + y.Label
 	today := "today's: INTERACTIVE deny-only, no restricting SID"
 	kind := map[string]string{"wa": "the logon SID as the restricting SID", "wap": "logon SID, Everyone, Users and RESTRICTED as restricting SIDs",
-		"wb": today, "wbb": today, "wbc": today + "; default owner the logon SID", "wbn": today}[y.Label]
+		"wb": today, "wbb": today, "wbc": today + "; default owner the logon SID", "wbn": today,
+		"wbl": today + "; WRITE_DAC inherit-only for the run's logon SID"}[y.Label]
 	l := y.Launcher
 	ow := p4LwOW(y.Label)
 	if ow == "" {

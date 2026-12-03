@@ -51,6 +51,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -258,6 +259,9 @@ type p4LxResult struct {
 	WBB *p4LyY `json:"wbb,omitempty"`
 	WBC *p4LyY `json:"wbc,omitempty"`
 	WBN *p4LyY `json:"wbn,omitempty"`
+	// Round 5f: wb's lists plus WRITE_DAC, inherit-only, for the run's
+	// logon SID (wbl): the run sets its own lists, an earlier logon can't.
+	WBL *p4LyY `json:"wbl,omitempty"`
 	J   *p4LhJ `json:"j,omitempty"` // probe4h
 	// Item 28: HKU\<runner SID> as the service sees it at its start, and
 	// the run after the administrator loaded the runner's hive.
@@ -396,11 +400,22 @@ func p4LxVMRead(h windows.Handle) string {
 	return "ok"
 }
 
-// p4NtOpenExact opens the file at path (absolute, in DOS form) asking for
-// exactly access. CreateFile would add SYNCHRONIZE and FILE_READ_ATTRIBUTES,
-// which an owner's implicit rights do not give; NtCreateFile with FILE_OPEN
-// (what NtOpenFile does) adds nothing.
+// p4NtOpenExact opens the file or directory at path (absolute, in DOS
+// form) asking for exactly access. CreateFile would add SYNCHRONIZE and
+// FILE_READ_ATTRIBUTES, which an owner's implicit rights do not give;
+// NtCreateFile with FILE_OPEN (what NtOpenFile does) adds nothing. A
+// directory is opened as one (round 5f): it is tried as a file first, and
+// again as a directory if that says it is one, so the try itself needs no
+// right to read the path's attributes.
 func p4NtOpenExact(path string, access uint32) (windows.Handle, error) {
+	h, err := p4NtOpenExactAs(path, access, windows.FILE_NON_DIRECTORY_FILE)
+	if errors.Is(err, windows.STATUS_FILE_IS_A_DIRECTORY) {
+		return p4NtOpenExactAs(path, access, windows.FILE_DIRECTORY_FILE)
+	}
+	return h, err
+}
+
+func p4NtOpenExactAs(path string, access, options uint32) (windows.Handle, error) {
 	name, err := windows.NewNTUnicodeString(`\??\` + path)
 	if err != nil {
 		return 0, err
@@ -410,7 +425,7 @@ func p4NtOpenExact(path string, access uint32) (windows.Handle, error) {
 	var iosb windows.IO_STATUS_BLOCK
 	var h windows.Handle
 	if err := windows.NtCreateFile(&h, access, &oa, &iosb, nil, 0,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, 0, 0); err != nil {
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, options, 0, 0); err != nil {
 		return 0, err
 	}
 	return h, nil
@@ -1019,6 +1034,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 	r.WBB = runP4LyVariantY(lxEnv, "wbb", false)
 	r.WBC = runP4LyVariantY(lxEnv, "wbc", false)
 	r.WBN = runP4LyVariantY(lxEnv, "wbn", false)
+	r.WBL = runP4LyVariantY(lxEnv, "wbl", false)
 	if uc, ok := c.Users["c"]; ok {
 		r.Deny = p4LdDeny(lxEnv, uc)
 	}
@@ -1045,7 +1061,7 @@ func runP4LxSvc(c probe4Config) *p4LxResult {
 			r.AdminTargets["launcher_z_program"] = r.Z.Launcher.ProgPID
 		}
 	}
-	for _, y := range []*p4LyY{r.Y1, r.Y2, r.Y3, r.S1, r.S2, r.S3, r.WA, r.WAP, r.WB, r.WBB, r.WBC, r.WBN} {
+	for _, y := range []*p4LyY{r.Y1, r.Y2, r.Y3, r.S1, r.S2, r.S3, r.WA, r.WAP, r.WB, r.WBB, r.WBC, r.WBN, r.WBL} {
 		if y != nil && y.LauncherPID != 0 && !p4LyIsS(y.Label) { // their pids are free once the service's handles are closed
 			r.AdminTargets["launcher_"+y.Label] = y.LauncherPID
 			if y.Launcher.ProgPID != 0 && y.Program.LogonSID != "" { // a program that ran
@@ -1584,7 +1600,7 @@ func runP4LauncherSubtest(t *testing.T, m *mgr.Mgr, name, dir, exe, xSID string,
 		p4LyFacts(t, y, pr, admin)
 		p4LsFacts(t, y)
 	}
-	for _, w := range []*p4LyY{r.WA, r.WB, r.WBB, r.WBC, r.WBN} {
+	for _, w := range []*p4LyY{r.WA, r.WB, r.WBB, r.WBC, r.WBN, r.WBL} {
 		p4LyFacts(t, w, pr, admin)
 		p4LwFacts(t, w, pr)
 	}
