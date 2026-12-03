@@ -243,9 +243,12 @@ func (m *Manager) setClock(f func() (time.Time, time.Duration)) {
 // clock is not disciplined by NTP (on Windows, the unbiased interrupt
 // time), so the two drift apart with no jump: at the most NTP slews (500
 // ppm) by 10 s in about 5.5 hours, and usually far more slowly. Each time
-// the bound is passed costs one extra vault.status, after which the base
-// is taken again. clockEvery is how often WatchClock looks between tool
-// calls; each Ensure looks too, before it uses the session.
+// the bound is passed, the session is suspect until a vault.status
+// answers: the next Ensure or Verify sends one, and until then
+// connection_info shows the session unknown and the grants' background
+// work waits (the safe side). Then the base is taken again. clockEvery is
+// how often WatchClock looks between tool calls; each Ensure looks too,
+// before it uses the session.
 
 // Suspect marks the access session as not to be trusted on this
 // computer's clock (a resume, a clock jump): the next Ensure first sends
