@@ -745,3 +745,26 @@ func TestGrantsAsOfNoMoveOnFailure(t *testing.T) {
 	_ = e.m.List(ctx)
 	check("an answer under an older grant_seq")
 }
+
+// TestGrantsAsOfNoMoveOnStaleList: the answer to a list this process sent
+// before it learned a not_found or forbidden lists the grants unchanged,
+// and grants_as_of stays where it was.
+func TestGrantsAsOfNoMoveOnStaleList(t *testing.T) {
+	e := newEnv(t)
+	now := e.c.Now()
+	g1 := grant(t, now, spec{id: gid(1), scope: "message.send", approval: "ask", exp: now.Add(time.Hour)})
+	seq := nextSeq()
+	e.listingN(t, seq, false, g1)
+	if err := e.m.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	held := e.m.ConnectionInfo().GrantsAsOf
+	if held == nil {
+		t.Fatal("no grants_as_of after a good list")
+	}
+	e.c.Add(5 * time.Minute)
+	e.staleList(t, seq, false, g1)
+	if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || !got.Equal(*held) {
+		t.Errorf("a list sent before a mark moved grants_as_of from %v to %v", held, got)
+	}
+}

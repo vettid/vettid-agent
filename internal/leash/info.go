@@ -29,11 +29,15 @@ type Info struct {
 	// GrantsAsOf is when the grants last changed, or when the connector
 	// last listed them and found them unchanged. GrantsConfirmed is true
 	// once the connector has listed the grants in the current access
-	// session (otherwise they are as last saved or received): about 30
-	// seconds (listGrace) after it starts with a session, or sooner when a
-	// session starts or the vault answers a request forbidden; it is false
-	// while the session is not active, and after a grant list the
-	// connector could not trust, until the next list.
+	// session (otherwise they are as last saved or received). It usually
+	// lists them about 30 seconds (listGrace) after it starts with a
+	// session, when a session starts, when the vault answers a request
+	// forbidden, and when a tool call needs a grant; a list can be late or
+	// fail (the vault locked or waiting for the daily check), and it stays
+	// false until one succeeds. It turns false when the session ends or the
+	// vault says there is none, and when a grant list or update is
+	// malformed, carries no grant_seq, or differs from the grants held,
+	// until a later list succeeds.
 	GrantsAsOf      *time.Time `json:"grants_as_of,omitempty"`
 	GrantsConfirmed bool       `json:"grants_confirmed"`
 }
