@@ -136,7 +136,11 @@ func TestOverVault(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr = access.New(conn, 0, nil)
-	reqc = request.New(conn, mgr, request.Options{Wait: 300 * time.Millisecond, Attempt: 500 * time.Millisecond})
+	// Shorter than the defaults (20 s and 30 s), in the same order, and
+	// long enough that a loaded CI runner gets the vault's first answer
+	// (the approval.waiting) within Wait: at 300 ms it sometimes didn't,
+	// and the call answered vault_unreachable.
+	reqc = request.New(conn, mgr, request.Options{Wait: 2 * time.Second, Attempt: 3 * time.Second})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- conn.Run(ctx) }()
@@ -153,7 +157,7 @@ func TestOverVault(t *testing.T) {
 	if err != nil || !out.Pending || !out.Waiting {
 		t.Fatalf("Get: %+v, %v", out, err)
 	}
-	time.Sleep(700 * time.Millisecond) // past Attempt: still waiting, not sent again
+	time.Sleep(3200 * time.Millisecond) // past Attempt: still waiting, not sent again
 	if ids := agentReqs(); len(ids) != 1 || ids[0] != out.RequestID {
 		t.Fatalf("copies while held: %v", ids)
 	}
