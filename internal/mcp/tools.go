@@ -174,7 +174,14 @@ func (s *Server) toolSet() []*tool {
 				Description: "Shows this agent's connection to the member's VettID vault, as the connector last learned it (it asks " +
 					"the vault for nothing): the vault and device ids, the last contact, the access session and its end, the grants " +
 					"the member gave this agent (scope, approval, limits, expiry, connections), whether the vault paused the agent " +
-					"after repeated refused requests (suspended), and whether the vault waits for the member's daily check.",
+					"after repeated refused requests (suspended), and whether the vault waits for the member's daily check. " +
+					"grants_as_of is when the grants last changed, or when the connector last listed them and found them unchanged. " +
+					"grants_confirmed is true once the connector has listed the grants in the current access session. It usually " +
+					"lists them about 30 seconds after it starts with a session, when a session starts, when the vault answers a " +
+					"request forbidden, and when a tool call needs a grant; a list can be late or fail (for example while the vault " +
+					"is locked or waits for the daily check), and it stays false until one succeeds. It turns false when the " +
+					"session ends or the vault says there is none, and when a grant list or update is malformed, carries no " +
+					"grant_seq, or differs from the grants held, until a later list succeeds.",
 				InputSchema: json.RawMessage(emptySchema),
 				Annotations: annotations{Title: "Show this agent's connection", ReadOnlyHint: true, IdempotentHint: true},
 			},

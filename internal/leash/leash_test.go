@@ -663,3 +663,108 @@ func TestRefreshClockWrong(t *testing.T) {
 		t.Fatalf("cleared: %v", err)
 	}
 }
+
+// TestGrantsAsOfRelist: grants_as_of moves when this process's own list
+// finds the grants unchanged, and not on a list it did not send or one
+// that differs from the grants held under the same grant_seq.
+func TestGrantsAsOfRelist(t *testing.T) {
+	e := newEnv(t)
+	now := e.c.Now()
+	g1 := grant(t, now, spec{id: gid(1), scope: "message.send", approval: "ask", exp: now.Add(time.Hour)})
+	seq := nextSeq()
+	e.listingN(t, seq, false, g1)
+	if err := e.m.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := e.m.ConnectionInfo().GrantsAsOf
+	if first == nil || !first.Equal(now) {
+		t.Fatalf("after the first list: %v", first)
+	}
+	e.c.Add(5 * time.Minute)
+	e.otherList(t, seq, false, g1)
+	if got := e.m.ConnectionInfo().GrantsAsOf; !got.Equal(now) {
+		t.Errorf("a list this process did not send moved grants_as_of to %v", got)
+	}
+	if err := e.m.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || !got.Equal(now.Add(5*time.Minute)) {
+		t.Errorf("an unchanged relist left grants_as_of at %v", got)
+	}
+	// A list under the same number that differs is not trusted.
+	held := e.m.ConnectionInfo().GrantsAsOf
+	e.c.Add(5 * time.Minute)
+	g2 := grant(t, e.c.Now(), spec{id: gid(2), scope: "message.send", approval: "ask", exp: e.c.Now().Add(time.Hour)})
+	e.listingN(t, seq, false, g1, g2)
+	_ = e.m.List(ctx)
+	if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || held == nil || !got.Equal(*held) {
+		t.Errorf("a differing list under the same number moved grants_as_of from %v to %v", held, got)
+	}
+}
+
+// TestGrantsAsOfNoMoveOnFailure: after a good list, a list that fails (an
+// error answer, no answer, or an answer under an older grant_seq) leaves
+// grants_as_of where it was.
+func TestGrantsAsOfNoMoveOnFailure(t *testing.T) {
+	e := newEnv(t)
+	now := e.c.Now()
+	g1 := grant(t, now, spec{id: gid(1), scope: "message.send", approval: "ask", exp: now.Add(time.Hour)})
+	older := nextSeq() // a number below the one listed, never 0
+	seq := nextSeq()
+	e.listingN(t, seq, false, g1)
+	if err := e.m.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	held := e.m.ConnectionInfo().GrantsAsOf
+	if held == nil {
+		t.Fatal("no grants_as_of after a good list")
+	}
+	check := func(what string) {
+		t.Helper()
+		if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || !got.Equal(*held) {
+			t.Errorf("%s moved grants_as_of from %v to %v", what, held, got)
+		}
+	}
+	e.c.Add(time.Minute)
+	e.f.mu.Lock()
+	e.f.list = func() *vaultconn.Response { return fail("internal_error") }
+	e.f.mu.Unlock()
+	_ = e.m.List(ctx)
+	check("an error answer")
+	e.c.Add(time.Minute)
+	e.f.mu.Lock()
+	e.f.err = errors.New("no answer")
+	e.f.mu.Unlock()
+	_ = e.m.List(ctx)
+	check("no answer")
+	e.f.mu.Lock()
+	e.f.err = nil
+	e.f.mu.Unlock()
+	e.c.Add(time.Minute)
+	e.listingN(t, older, false, g1)
+	_ = e.m.List(ctx)
+	check("an answer under an older grant_seq")
+}
+
+// TestGrantsAsOfNoMoveOnStaleList: the answer to a list this process sent
+// before it learned a not_found or forbidden lists the grants unchanged,
+// and grants_as_of stays where it was.
+func TestGrantsAsOfNoMoveOnStaleList(t *testing.T) {
+	e := newEnv(t)
+	now := e.c.Now()
+	g1 := grant(t, now, spec{id: gid(1), scope: "message.send", approval: "ask", exp: now.Add(time.Hour)})
+	seq := nextSeq()
+	e.listingN(t, seq, false, g1)
+	if err := e.m.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	held := e.m.ConnectionInfo().GrantsAsOf
+	if held == nil {
+		t.Fatal("no grants_as_of after a good list")
+	}
+	e.c.Add(5 * time.Minute)
+	e.staleList(t, seq, false, g1)
+	if got := e.m.ConnectionInfo().GrantsAsOf; got == nil || !got.Equal(*held) {
+		t.Errorf("a list sent before a mark moved grants_as_of from %v to %v", held, got)
+	}
+}
