@@ -77,6 +77,10 @@ jobs:
         # internal/pairing's full-cost Argon2id derivations take about
         # 400 s under -race on macOS, near go test's default 10 minutes.
         run: go test ${{ matrix.race }} -count=1 -timeout 20m ./...
+      # Temporary, removed before merge: TestOverVault 50 times, to show the
+      # timing fix holds on each runner.
+      - name: TestOverVault 50 times (temporary)
+        run: go test -count=50 -timeout 30m -run '^TestOverVault$' ./internal/leash/request
       # The DPAPI tests again, verbose, as the record of what Windows
       # answered. Only this step creates local test users and runs a helper
       # as them (internal/protect/dpapi_otheruser_windows_test.go), so that
