@@ -88,7 +88,9 @@ func TestOverVault(t *testing.T) {
 		if typ != "agent.request" || m != "refer" {
 			return
 		}
-		exp := time.Now().Add(5 * time.Second).UTC().Format(time.RFC3339Nano)
+		// Well past the answer below (about 5 s after the send), so it
+		// comes within the approval's time.
+		exp := time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339Nano)
 		_, _ = v.SendEvent("approval.waiting", []byte(`{"approval_id":"01JB2Z6V9K3M4N5P6Q7R8S9APP","request_id":"`+id+`","exp":"`+exp+`"}`))
 	}
 	agentReqs := func() []string {
@@ -157,7 +159,9 @@ func TestOverVault(t *testing.T) {
 	if err != nil || !out.Pending || !out.Waiting {
 		t.Fatalf("Get: %+v, %v", out, err)
 	}
-	time.Sleep(3200 * time.Millisecond) // past Attempt: still waiting, not sent again
+	// 3.2 s after Get returned (about 5 s after the send): past Attempt,
+	// and still waiting, not sent again.
+	time.Sleep(3200 * time.Millisecond)
 	if ids := agentReqs(); len(ids) != 1 || ids[0] != out.RequestID {
 		t.Fatalf("copies while held: %v", ids)
 	}
