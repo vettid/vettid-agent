@@ -177,6 +177,24 @@ func p4LwProgDo(c p4LwCmd) map[string]string {
 	}
 	// The tools, with TMP in tmp.
 	tl := p4LxTools{Dir: c.Work, Tmp: c.Tmp, Paths: c.Paths, Key: c.Key, Port: c.Port, Reg: "VettidProbe-" + c.Label}
+	// Round 5g: OpenSSH takes a key file only if its owner is the user
+	// (or SYSTEM or Administrators) and its list names no one else. The
+	// run writes each key itself, so its owner is the runner's user SID:
+	// u grants that SID read, us adds SYSTEM, and c (the logon SID only)
+	// is the baseline that failed in 5e. They go in tmp, where logon #1's
+	// tries reach them.
+	if c.Key != "" && c.Tmp != "" {
+		tok := windows.GetCurrentProcessToken()
+		user, lsid := readTokenFacts(tok).User, logonSIDOf(tok)
+		for _, kv := range []p4LxKeyVar{
+			{Name: "u", SDDL: "D:P(A;;FR;;;" + user + ")"},
+			{Name: "us", SDDL: "D:P(A;;FR;;;" + user + ")(A;;FA;;;SY)"},
+			{Name: "c", SDDL: "D:P(A;;FR;;;" + lsid + ")"},
+		} {
+			kv.Path = filepath.Join(c.Tmp, "key-"+kv.Name)
+			tl.KeyVariants = append(tl.KeyVariants, kv)
+		}
+	}
 	var key []byte
 	if c.Key != "" {
 		if bb, err := os.ReadFile(c.Key); err != nil {
@@ -395,7 +413,7 @@ func p4LwFacts(t *testing.T, y *p4LyY, pr p4LxProber) {
 }
 
 // p4LwRunFiles lists what the run made under work and tmp (three levels,
-// at most 30 entries), for logon #1's tries.
+// at most 40 entries), for logon #1's tries.
 func p4LwRunFiles(dirs ...string) []string {
 	var out []string
 	var walk func(d string, depth int)
@@ -405,7 +423,7 @@ func p4LwRunFiles(dirs ...string) []string {
 			return
 		}
 		for _, en := range entries {
-			if len(out) >= 30 {
+			if len(out) >= 40 {
 				return
 			}
 			p := filepath.Join(d, en.Name())
