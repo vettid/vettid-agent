@@ -591,6 +591,23 @@ func (w *world) start(o runOpts) *launch {
 		_ = windows.TerminateProcess(l.pi.Process, 1)
 		t.Fatalf("AssignProcessToJobObject: %v", err)
 	}
+	// The pipes and folders name the logon SID read from the token the
+	// test signed in; the launcher started through the secondary logon
+	// must hold that same logon SID.
+	var lt windows.Token
+	if err := windows.OpenProcessToken(l.pi.Process, windows.TOKEN_QUERY, &lt); err != nil {
+		t.Logf("reading the launcher's token: %v", err)
+	} else {
+		ls, err := logonSID(lt)
+		u, _ := lt.GetTokenUser()
+		t.Logf("the launcher's token: user %v, logon SID %s (%v), default list %s; the signed-in token's logon SID %s",
+			u.User.Sid, ls, err, defaultListOf(lt), w.logon)
+		lt.Close()
+		if ls != w.logon {
+			_ = windows.TerminateProcess(l.pi.Process, 1)
+			t.Fatalf("the launcher holds logon SID %s, not the signed-in token's %s", ls, w.logon)
+		}
+	}
 	if n, err := windows.ResumeThread(l.pi.Thread); err != nil || n != 1 {
 		t.Fatalf("ResumeThread: %d, %v", n, err)
 	}
