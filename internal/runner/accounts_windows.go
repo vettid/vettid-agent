@@ -37,6 +37,12 @@ const (
 	userPrivUser       = 1
 	nerrGroupExists    = 2223 // a local group has the name
 	nerrUserExists     = 2224
+	// NetUserAdd also answers with Windows errors for a name already
+	// taken: a local group (alias) has it (measured on windows-2025:
+	// 1379), or a user or group (1316, 1318).
+	errorUserExists  = 1316
+	errorGroupExists = 1318
+	errorAliasExists = 1379
 	nerrUserNotFound   = 2221
 	nerrPasswordPolicy = 2245 // NERR_PasswordTooShort: the password does not meet the policy
 
@@ -362,7 +368,7 @@ func netUserAdd(name string, pw []byte) error {
 	switch uint32(r) {
 	case 0:
 		return nil
-	case nerrUserExists, nerrGroupExists:
+	case nerrUserExists, nerrGroupExists, errorUserExists, errorGroupExists, errorAliasExists:
 		return fmt.Errorf("%s: %w", name, ErrExists)
 	case nerrPasswordPolicy:
 		return fmt.Errorf("making runner %s: the computer's password policy refused a random %d-character password (NERR %d)", name, passwordLength, r)
