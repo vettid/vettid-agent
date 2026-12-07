@@ -108,9 +108,10 @@ jobs:
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The runner accounts (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3):
-      # a runner made, read back (rights, hidden, password never expires,
-      # not an administrator), signed in by batch, refused console and
-      # network sign-in, refused a second time, and removed with its
+      # a runner made disabled, read back (exactly the four rights, hidden,
+      # password never expires, not an administrator) and enabled, signed
+      # in by batch, refused console and network sign-in, refused a second
+      # time and over a local group of its name, and removed with its
       # rights. Throwaway accounts, only in this step, which fails unless
       # each test passed (not skipped).
       - name: runner account tests, verbose, with test users
@@ -123,7 +124,8 @@ jobs:
           go test -count=1 -v ./internal/runner | tee "$RUNNER_TEMP/runner.txt"
           for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
-                   TestRemoveRightsOfRemovedSID TestNewPassword TestReportProblems TestName; do
+                   TestRemoveRightsOfRemovedSID TestGroupNameNotAdopted TestRunnerRightsPinned \
+                   TestNewPassword TestShuffleMoves TestReportProblems TestName; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway

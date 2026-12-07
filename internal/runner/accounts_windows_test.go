@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -107,6 +108,14 @@ func TestRunnerAccount(t *testing.T) {
 	t.Logf("read back: %+v", r)
 	if p := r.Problems(); len(p) > 0 {
 		t.Errorf("runner not as specified: %v", p)
+	}
+	// Each value asserted on its own, against literals, so a change to
+	// runnerRights or to Problems cannot hide a wrong account.
+	if !slices.Equal(r.Rights, wantRights) {
+		t.Errorf("rights %v, want exactly %v", r.Rights, wantRights)
+	}
+	if !r.Exists || !r.PasswordNeverExpires || r.Disabled || !r.Hidden || r.Administrator {
+		t.Errorf("read back %+v, want exists, password never expires, enabled, hidden, not an administrator", r)
 	}
 
 	t.Run("not made twice", func(t *testing.T) {
@@ -210,15 +219,80 @@ func TestRemoveRightsOfRemovedSID(t *testing.T) {
 	}
 }
 
+// wantRights is the runner's account rights as AGENT-SEPARATE-ACCOUNT §3
+// names them, written out here so that a change to runnerRights fails.
+var wantRights = []string{
+	"SeBatchLogonRight",
+	"SeDenyInteractiveLogonRight",
+	"SeDenyNetworkLogonRight",
+	"SeDenyRemoteInteractiveLogonRight",
+}
+
+func TestRunnerRightsPinned(t *testing.T) {
+	if !slices.Equal(runnerRights, wantRights) {
+		t.Fatalf("runnerRights %v, want %v", runnerRights, wantRights)
+	}
+}
+
+// TestGroupNameNotAdopted: a local group already named like a runner is
+// refused as ErrExists, and neither Create nor Remove touches it.
+func TestGroupNameNotAdopted(t *testing.T) {
+	requireElevated(t)
+	n := testPairing(t)
+	name, _ := Name(n, 1)
+	g, _ := windows.UTF16PtrFromString(name)
+	info := struct{ name, comment *uint16 }{name: g}
+	var parm uint32
+	if r, _, _ := procNetLocalGroupAdd.Call(0, 1, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&parm))); r != 0 {
+		t.Fatalf("NetLocalGroupAdd: %d", r)
+	}
+	t.Cleanup(func() {
+		if r, _, _ := procNetLocalGroupDel.Call(0, uintptr(unsafe.Pointer(g))); r != 0 {
+			t.Errorf("NetLocalGroupDel: %d", r)
+		}
+	})
+	_, pw, err := Create(n, 1)
+	wipe(pw)
+	if !errors.Is(err, ErrExists) {
+		t.Fatalf("Create over a local group: %v, want ErrExists", err)
+	}
+	if err := Remove(n, 1); err != nil {
+		t.Fatalf("Remove with only a group of that name: %v", err)
+	}
+	if _, _, _, err := windows.LookupSID("", name); err != nil {
+		t.Fatalf("the group is gone after Create and Remove: %v", err)
+	}
+	if r, err := Check(name); err != nil || r.Exists {
+		t.Fatalf("Check reads the group as a runner: %+v, %v", r, err)
+	}
+}
+
+var (
+	procNetLocalGroupAdd = modnetapi32.NewProc("NetLocalGroupAdd")
+	procNetLocalGroupDel = modnetapi32.NewProc("NetLocalGroupDel")
+)
+
 func TestNewPassword(t *testing.T) {
+	if passwordLength < 32 {
+		t.Fatalf("passwordLength %d, want at least 32", passwordLength)
+	}
 	seen := map[string]bool{}
-	for i := 0; i < 200; i++ {
+	// firstClass counts, per class, the passwords whose first character
+	// is of that class: an unshuffled password would always start with
+	// the first class.
+	firstClass := make([]int, len(passwordClasses))
+	for i := 0; i < 400; i++ {
 		pw, err := newPassword()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(pw) != passwordLength {
-			t.Fatalf("length %d", len(pw))
+		if len(pw) != 32 {
+			t.Fatalf("length %d, want 32", len(pw))
+		}
+		for k, class := range passwordClasses {
+			if strings.IndexByte(class, pw[0]) >= 0 {
+				firstClass[k]++
+			}
 		}
 		for _, class := range passwordClasses {
 			if !strings.ContainsAny(string(pw), class) {
@@ -236,10 +310,35 @@ func TestNewPassword(t *testing.T) {
 		}
 		seen[string(pw)] = true
 	}
+	// Each class starts some passwords (400 draws; a class of 8 of 68
+	// characters starts one with probability near 1 - 1e-21 overall).
+	for k, c := range firstClass {
+		if c == 0 {
+			t.Errorf("no password started with a character of %q: not shuffled", passwordClasses[k])
+		}
+	}
+}
+
+func TestShuffleMoves(t *testing.T) {
+	b := []byte("abcdefghijklmnopqrstuvwxyz012345")
+	orig := string(b)
+	if err := shuffle(b); err != nil {
+		t.Fatal(err)
+	}
+	sorted, want := []byte(string(b)), []byte(orig)
+	slices.Sort(sorted)
+	slices.Sort(want)
+	if string(sorted) != string(want) {
+		t.Fatalf("shuffle changed the characters: %q", b)
+	}
+	if string(b) == orig {
+		t.Fatalf("shuffle left 32 characters in place (chance 1 in 32!)")
+	}
 }
 
 func TestReportProblems(t *testing.T) {
-	ok := Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Rights: append([]string(nil), Rights...)}
+	r := func() []string { return append([]string(nil), wantRights...) }
+	ok := Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Rights: r()}
 	if p := ok.Problems(); len(p) != 0 {
 		t.Fatalf("a runner as specified: %v", p)
 	}
@@ -248,11 +347,13 @@ func TestReportProblems(t *testing.T) {
 		r    Report
 	}{
 		{"missing", Report{}},
-		{"expires", Report{Exists: true, Hidden: true, Rights: Rights}},
-		{"shown", Report{Exists: true, PasswordNeverExpires: true, Rights: Rights}},
-		{"admin", Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Administrator: true, Rights: Rights}},
-		{"no batch", Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Rights: Rights[1:]}},
-		{"an extra right", Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Rights: append(append([]string(nil), Rights...), "SeServiceLogonRight")}},
+		{"expires", Report{Exists: true, Hidden: true, Rights: r()}},
+		{"disabled", Report{Exists: true, PasswordNeverExpires: true, Disabled: true, Hidden: true, Rights: r()}},
+		{"shown", Report{Exists: true, PasswordNeverExpires: true, Rights: r()}},
+		{"admin", Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Administrator: true, Rights: r()}},
+		{"no batch", Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Rights: r()[1:]}},
+		{"no RDP deny", Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Rights: r()[:3]}},
+		{"an extra right", Report{Exists: true, PasswordNeverExpires: true, Hidden: true, Rights: append(r(), "SeServiceLogonRight")}},
 	} {
 		if len(c.r.Problems()) == 0 {
 			t.Errorf("%s: no problem found", c.what)
