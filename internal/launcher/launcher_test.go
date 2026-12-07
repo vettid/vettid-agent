@@ -1,0 +1,169 @@
+package launcher
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+)
+
+const (
+	tLogon = "S-1-5-5-0-123456"
+	tSvc   = "S-1-5-80-1-2-3-4-5"
+)
+
+// TestListsPinned: the lists are AGENT-SEPARATE-ACCOUNT §3 (b), (c) and
+// §2's, character for character.
+func TestListsPinned(t *testing.T) {
+	for _, c := range []struct{ name, got, want string }{
+		{"own token lock", OwnTokenLock(), "D:P(A;;0xf01ff;;;SY)(A;;0x8;;;OW)(A;;0x8;;;BA)"},
+		{"program default", ProgramDefaultList(tLogon, tSvc), "D:(A;;GA;;;" + tLogon + ")(A;;GA;;;SY)(A;;0x101001;;;" + tSvc + ")(A;;0x8;;;BA)(A;;0x100000;;;OW)"},
+		{"program token", ProgramTokenList(tLogon), "D:P(A;;0xf01ff;;;SY)(A;;0xf01ff;;;" + tLogon + ")(A;;0x8;;;OW)(A;;0x8;;;BA)"},
+		{"program process", ProgramProcessList(tLogon, tSvc), "D:P(A;;0x1fffff;;;" + tLogon + ")(A;;0x1fffff;;;SY)(A;;0x101001;;;" + tSvc + ")(A;;0x100000;;;OW)"},
+		{"program thread", ProgramThreadList(tLogon, tSvc), "D:P(A;;0x1fffff;;;" + tLogon + ")(A;;0x1fffff;;;SY)(A;;0x100802;;;" + tSvc + ")(A;;0x100800;;;OW)"},
+		{"key file", KeyFileList("S-1-5-21-1-2-3-1001"), "D:P(A;;FR;;;S-1-5-21-1-2-3-1001)"},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.name, c.got, c.want)
+		}
+	}
+	if ReadOnlyWriteRights != 0xd0156 {
+		t.Errorf("ReadOnlyWriteRights = %#x", ReadOnlyWriteRights)
+	}
+}
+
+func TestStepClass(t *testing.T) {
+	for step, want := range map[string]string{
+		StepTokenOpen: ClassLock, StepTokenLock: ClassLock,
+		StepLogonSID: ClassAccessList, StepProgramDefault: ClassAccessList,
+		StepProgramTokenList: ClassAccessList, StepTokenReadBack: ClassAccessList,
+		StepRestrictedToken: ClassStart, StepSecretRead: ClassStart, StepKeyWrite: ClassStart,
+		StepImage: ClassStart, StepProgramStart: ClassStart,
+		StepCwd: ClassCwd, StepReadOnlyCheck: ClassCwd, StepReport: ClassReport,
+		"anything else": ClassStart,
+	} {
+		if got := StepClass(step); got != want {
+			t.Errorf("StepClass(%q) = %q, want %q", step, got, want)
+		}
+	}
+}
+
+const (
+	tReport = `\\.\pipe\vettid-run-0123456789abcdef`
+	tSecret = `\\.\pipe\vettid-run-fedcba9876543210`
+)
+
+func baseArgs() []string {
+	return []string{"-report", tReport, "-service", tSvc, "-cwd", `C:\work\run 1`,
+		"-program", `C:\Program Files\Git\cmd\git.exe`, "-cmdline", `"C:\Program Files\Git\cmd\git.exe" status`}
+}
+
+func TestParseArgs(t *testing.T) {
+	c, err := ParseArgs(baseArgs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ReportPipe != tReport || c.Cwd != `C:\work\run 1` || c.ReadOnly || c.SecretPipe != "" {
+		t.Errorf("parsed %+v", c)
+	}
+	ok := [][]string{
+		append(baseArgs(), "-readonly"),
+		append(baseArgs(), "-secret", tSecret, "-env", "API_TOKEN"),
+		append(baseArgs(), "-secret", tSecret, "-key", `C:\state\run\key\k0123`),
+	}
+	for _, a := range ok {
+		if _, err := ParseArgs(a); err != nil {
+			t.Errorf("%q: %v", a, err)
+		}
+	}
+	bad := map[string][]string{
+		"no report":          baseArgs()[2:],
+		"pipe short":         replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-0123456789ab`),
+		"pipe upper":         replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-0123456789ABCDEF`),
+		"pipe remote":        replaceArg(baseArgs(), "-report", `\\host\pipe\vettid-run-0123456789abcdef`),
+		"service":            replaceArg(baseArgs(), "-service", `NT SERVICE\x`),
+		"cwd relative":       replaceArg(baseArgs(), "-cwd", `work`),
+		"cwd dotdot":         replaceArg(baseArgs(), "-cwd", `C:\work\..\Windows`),
+		"cwd slash":          replaceArg(baseArgs(), "-cwd", `C:/work`),
+		"cwd unc":            replaceArg(baseArgs(), "-cwd", `\?\C:\work`),
+		"program relative":   replaceArg(baseArgs(), "-program", `git.exe`),
+		"cmdline empty":      replaceArg(baseArgs(), "-cmdline", ``),
+		"extra":              append(baseArgs(), "more"),
+		"unknown flag":       append(baseArgs(), "-debug"),
+		"env without secret": append(baseArgs(), "-env", "X"),
+		"key without secret": append(baseArgs(), "-key", `C:\k`),
+		"secret alone":       append(baseArgs(), "-secret", tSecret),
+		"secret both":        append(baseArgs(), "-secret", tSecret, "-env", "X", "-key", `C:\k`),
+		"secret is report":   append(baseArgs(), "-secret", tReport, "-env", "X"),
+		"env name":           append(baseArgs(), "-secret", tSecret, "-env", "A=B"),
+		"env name digit":     append(baseArgs(), "-secret", tSecret, "-env", "1A"),
+		"key relative":       append(baseArgs(), "-secret", tSecret, "-key", `key\k`),
+	}
+	for name, a := range bad {
+		if _, err := ParseArgs(a); !errors.Is(err, ErrUsage) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func replaceArg(a []string, flag, v string) []string {
+	for i := range a {
+		if a[i] == flag {
+			a[i+1] = v
+		}
+	}
+	return a
+}
+
+func TestReportRoundTrip(t *testing.T) {
+	in := &Report{Kind: KindFinal, LogonSID: tLogon, Steps: []Step{{Name: StepTokenOpen, OK: true}, {Name: StepCwd, Error: "denied"}},
+		CwdFinal: `C:\work`, CwdListable: true, PID: 7, TID: 9, ImageVolume: 1, ImageIndex: 1 << 40}
+	var b bytes.Buffer
+	if err := WriteFrame(&b, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(&b, &Report{Kind: KindEarly, LogonSID: tLogon}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ReadFrame(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Failed() != StepCwd || out.PID != 7 || out.ImageIndex != 1<<40 || out.CwdFinal != `C:\work` {
+		t.Errorf("read back %+v", out)
+	}
+	if e, err := ReadFrame(&b); err != nil || e.Kind != KindEarly || e.Failed() != "" {
+		t.Errorf("second frame %+v, %v", e, err)
+	}
+	if _, err := ReadFrame(&b); err != io.EOF {
+		t.Errorf("after the last frame: %v", err)
+	}
+}
+
+func TestReportRefused(t *testing.T) {
+	frame := func(s string) *bytes.Reader {
+		b := make([]byte, 4+len(s))
+		binary.LittleEndian.PutUint32(b, uint32(len(s)))
+		copy(b[4:], s)
+		return bytes.NewReader(b)
+	}
+	for name, r := range map[string]io.Reader{
+		"empty frame":   frame(""),
+		"unknown field": frame(`{"kind":"final","steps":[],"extra":1}`),
+		"bad kind":      frame(`{"kind":"other","steps":[]}`),
+		"trailing":      frame(`{"kind":"final","steps":[]}{}`),
+		"bad logon SID": frame(`{"kind":"early","logon_sid":"S-1-5-21-1","steps":[]}`),
+		"short":         bytes.NewReader([]byte{10, 0, 0, 0, '{'}),
+		"oversized":     bytes.NewReader([]byte{0, 0, 2, 0}),
+	} {
+		if _, err := ReadFrame(r); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	big := &Report{Kind: KindFinal, CwdFinal: strings.Repeat("a", MaxFrame)}
+	if err := WriteFrame(io.Discard, big); err == nil {
+		t.Error("an oversized report was written")
+	}
+}

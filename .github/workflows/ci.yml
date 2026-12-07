@@ -125,8 +125,29 @@ jobs:
           for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
                    TestRemoveRightsOfRemovedSID TestGroupNameNotAdopted TestRunnerRightsPinned \
-                   TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName; do
+                   TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName TestFlagMasks; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+      # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
+      # a throwaway runner signed in by batch, the launcher started on its
+      # token with the service's pipes and job played by the test, and the
+      # program checked: its lists, its restricted token, its folder, an
+      # env secret, the runner-owned key file, the read-only check and the
+      # refusals. Only in this step, which fails unless each test passed.
+      - name: launcher tests, verbose, with test users
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
+          for t in TestLaunch TestLaunchEnvSecret TestLaunchKeyFile TestLaunchReadOnly TestLaunchRefusals \
+                   "TestLaunchRefusals/a_junction" "TestLaunchRefusals/under_a_junction" "TestLaunchRefusals/no_folder" \
+                   "TestLaunchRefusals/a_junction_the_runner_cannot_open" "TestLaunchRefusals/under_a_junction_the_runner_cannot_open" \
+                   "TestLaunchRefusals/a_folder_the_runner_cannot_open" "TestLaunchRefusals/the_key_path_taken" \
+                   TestLauncherIsGUI TestNoArgsExits2 TestListsPinned TestParseArgs TestReportRoundTrip TestReportRefused TestStepClass; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/launcher.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway
       # users and groups and a transient systemd socket unit, removed in
