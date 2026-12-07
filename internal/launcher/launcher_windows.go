@@ -65,10 +65,12 @@ var fileMapping = genericMapping{
 func Run(args []string) int {
 	c, err := ParseArgs(args)
 	if err != nil {
+		noReport(err)
 		return ExitUsage
 	}
 	rp, err := openPipe(c.ReportPipe, reportPipeRights)
 	if err != nil {
+		noReport(fmt.Errorf("opening the report pipe: %w", err))
 		return ExitNoReport
 	}
 	defer windows.CloseHandle(rp)
@@ -83,6 +85,18 @@ func Run(args []string) int {
 	}
 	l.close()
 	return code
+}
+
+// noReport writes why the launcher exits without a report, as one line
+// on its standard error, for the service's log (chosen; not in the
+// spec). The standard handles are the program's, but no program exists
+// yet; the line holds an error's text, never a value.
+func noReport(err error) {
+	h, e := windows.GetStdHandle(windows.STD_ERROR_HANDLE)
+	if e != nil || h == 0 || h == windows.InvalidHandle {
+		return
+	}
+	_, _ = (&handleWriter{h: h}).Write([]byte("vettid-agent-launcher: " + err.Error() + string(rune(10))))
 }
 
 // run is one launch.

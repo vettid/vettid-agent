@@ -235,19 +235,21 @@ func buildLauncher(t *testing.T, dir string) string {
 	return exe
 }
 
-// TestNoArgsExits2: the launcher refuses a bad command line with exit 2
-// and no report (run as this user; no account needed).
+// TestNoArgsExits2: the launcher refuses a bad command line with exit 2,
+// and exits 3 with no report pipe, saying why on standard error (run as
+// this user; no account needed).
 func TestNoArgsExits2(t *testing.T) {
 	exe := buildLauncher(t, t.TempDir())
-	err := exec.Command(exe, "-report", "nonsense").Run()
+	// Each early exit says why on standard error, as one line.
+	out, err := exec.Command(exe, "-report", "nonsense").CombinedOutput()
 	var ee *exec.ExitError
-	if !errors.As(err, &ee) || ee.ExitCode() != ExitUsage {
-		t.Fatalf("exit: %v", err)
+	if !errors.As(err, &ee) || ee.ExitCode() != ExitUsage || !strings.Contains(string(out), "-report is not a run pipe name") {
+		t.Fatalf("exit: %v, said %q", err, out)
 	}
-	err = exec.Command(exe, "-report", `\\.\pipe\vettid-run-00000000000000ff`, "-service", "S-1-5-18",
-		"-cwd", `C:\`, "-program", `C:\Windows\System32\whoami.exe`, "-cmdline", "whoami").Run()
-	if !errors.As(err, &ee) || ee.ExitCode() != ExitNoReport {
-		t.Fatalf("no pipe: %v, want exit %d", err, ExitNoReport)
+	out, err = exec.Command(exe, "-report", `\\.\pipe\vettid-run-00000000000000ff`, "-service", "S-1-5-18",
+		"-cwd", `C:\`, "-program", `C:\Windows\System32\whoami.exe`, "-cmdline", "whoami").CombinedOutput()
+	if !errors.As(err, &ee) || ee.ExitCode() != ExitNoReport || !strings.Contains(string(out), "opening the report pipe") {
+		t.Fatalf("no pipe: %v, said %q; want exit %d", err, out, ExitNoReport)
 	}
 }
 
@@ -357,6 +359,13 @@ func newWorld(t *testing.T) *world {
 	w.key = filepath.Join(w.root, "key")
 	w.mkdir(w.key, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;%s)(A;;0x100022;;;%s)", w.service, w.logon))
 	return w
+}
+
+// on is w bound to t (a subtest's), so its failures stop that test.
+func (w *world) on(t *testing.T) *world {
+	c := *w
+	c.t = t
+	return &c
 }
 
 func logon(t *testing.T, name string, pw []byte) windows.Token {
@@ -613,7 +622,11 @@ func (w *world) start(o runOpts) *launch {
 	}
 
 	if err := rp.accept(t, l.pi.ProcessId, 30*time.Second); err != nil {
-		t.Fatalf("the report pipe: %v (launcher exit %s)", err, exitOf(l.pi.Process))
+		// The launcher says on its standard error why it made no report.
+		_ = windows.TerminateProcess(l.pi.Process, 1)
+		_, _ = windows.WaitForSingleObject(l.pi.Process, 5000)
+		said, _ := io.ReadAll(io.LimitReader(l.out, 4096))
+		t.Fatalf("the report pipe: %v (launcher exit %s, said %q)", err, exitOf(l.pi.Process), said)
 	}
 	if sp != nil {
 		if err := sp.accept(t, l.pi.ProcessId, 30*time.Second); err == nil {
@@ -924,6 +937,7 @@ func TestLaunchRefusals(t *testing.T) {
 		{"the key path taken", runOpts{cwd: w.work, keyValue: []byte("k"), keyPath: taken}, StepKeyWrite},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			w := w.on(t)
 			l := w.start(c.o)
 			if l.exitCode != ExitFailed || l.final.Failed() != c.step || l.final.PID != 0 {
 				t.Errorf("exit %d, failed %q, pid %d; want exit %d at %q", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, c.step)
