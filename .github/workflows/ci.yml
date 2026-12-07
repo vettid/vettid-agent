@@ -107,6 +107,25 @@ jobs:
                    TestElevatedPairEndToEnd TestStubOverPipe; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The runner accounts (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3):
+      # a runner made, read back (rights, hidden, password never expires,
+      # not an administrator), signed in by batch, refused console and
+      # network sign-in, refused a second time, and removed with its
+      # rights. Throwaway accounts, only in this step, which fails unless
+      # each test passed (not skipped).
+      - name: runner account tests, verbose, with test users
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/runner | tee "$RUNNER_TEMP/runner.txt"
+          for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
+                   "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
+                   TestRemoveRightsOfRemovedSID TestNewPassword TestReportProblems TestName; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway
       # users and groups and a transient systemd socket unit, removed in
       # cleanup. The step fails unless each root test passed (not skipped).
