@@ -40,9 +40,9 @@ const (
 	// NetUserAdd also answers with Windows errors for a name already
 	// taken: a local group (alias) has it (measured on windows-2025:
 	// 1379), or a user or group (1316, 1318).
-	errorUserExists  = 1316
-	errorGroupExists = 1318
-	errorAliasExists = 1379
+	errorUserExists    = 1316
+	errorGroupExists   = 1318
+	errorAliasExists   = 1379
 	nerrUserNotFound   = 2221
 	nerrPasswordPolicy = 2245 // NERR_PasswordTooShort: the password does not meet the policy
 
