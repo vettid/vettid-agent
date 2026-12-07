@@ -287,24 +287,40 @@ func TestGroupNameNotAdopted(t *testing.T) {
 // refuse before any call.
 func TestDomainControllerRefused(t *testing.T) {
 	orig := productType
-	t.Cleanup(func() { productType = orig })
+	// A pairing name no real pairing uses: if the gate ever regressed,
+	// this test would make or remove an account of this name, never a
+	// real runner.
+	n := testPairing(t)
+	t.Cleanup(func() {
+		productType = orig
+		for slot := 1; slot <= Slots; slot++ {
+			name, _ := Name(n, slot)
+			if _, found, _ := localUser(name); found {
+				t.Errorf("the gate let %s be made", name)
+				if err := removeByName(name); err != nil {
+					t.Errorf("removing %s: %v", name, err)
+				}
+			}
+		}
+	})
 	for _, c := range []struct {
 		pt     byte
 		refuse bool
-	}{{1, false}, {2, true}, {3, false}} {
+	}{{0, true}, {1, false}, {2, true}, {3, false}, {4, true}, {255, true}} {
 		productType = func() byte { return c.pt }
 		if err := refuseDomainController(); (err != nil) != c.refuse {
 			t.Errorf("product type %d: %v, refuse %v", c.pt, err, c.refuse)
 		}
 	}
 	productType = func() byte { return 2 }
-	if _, pw, err := Create("work", 1); !errors.Is(err, ErrDomainController) || pw != nil {
+	if _, pw, err := Create(n, 1); !errors.Is(err, ErrDomainController) || pw != nil {
 		t.Errorf("Create on a domain controller: %v", err)
 	}
-	if err := Remove("work", 1); !errors.Is(err, ErrDomainController) {
+	if err := Remove(n, 1); !errors.Is(err, ErrDomainController) {
 		t.Errorf("Remove on a domain controller: %v", err)
 	}
-	if _, err := Check("vtdr-00e13ed7-1"); !errors.Is(err, ErrDomainController) {
+	name, _ := Name(n, 1)
+	if _, err := Check(name); !errors.Is(err, ErrDomainController) {
 		t.Errorf("Check on a domain controller: %v", err)
 	}
 }
@@ -325,6 +341,8 @@ func TestNewPassword(t *testing.T) {
 	firstClass := make([]int, len(passwordClasses))
 	// inClass counts every character of every password by class.
 	inClass := make([]int, len(passwordClasses))
+	// seenChar counts each character over all samples.
+	seenChar := map[byte]int{}
 	for i := 0; i < 400; i++ {
 		pw, err := newPassword()
 		if err != nil {
@@ -348,6 +366,7 @@ func TestNewPassword(t *testing.T) {
 			if !strings.ContainsRune(all, rune(c)) {
 				t.Fatalf("character %q is in no class", c)
 			}
+			seenChar[c]++
 			for k, class := range passwordClasses {
 				if strings.IndexByte(class, c) >= 0 {
 					inClass[k]++
@@ -376,6 +395,13 @@ func TestNewPassword(t *testing.T) {
 		got := float64(inClass[k]) / float64(400*passwordLength)
 		if got < want-0.04 || got > want+0.04 {
 			t.Errorf("class %q is %.3f of all characters, want %.3f ± 0.04", c, got, want)
+		}
+	}
+	for _, class := range passwordClasses {
+		for i := 0; i < len(class); i++ {
+			if seenChar[class[i]] == 0 {
+				t.Errorf("character %q of class %q never appeared in 400 passwords", class[i], class)
+			}
 		}
 	}
 	for k, c := range firstClass {

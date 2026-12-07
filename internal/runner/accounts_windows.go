@@ -33,6 +33,7 @@ const userListKey = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Speci
 const (
 	ufScript           = 0x0001
 	ufAccountDisable   = 0x0002
+	ufLockout          = 0x0010 // can be cleared, never set
 	ufDontExpirePasswd = 0x10000
 	userPrivUser       = 1
 	nerrGroupExists    = 2223 // NERR_GroupExists: a global group has the name
@@ -53,25 +54,32 @@ const (
 
 	lgIncludeIndirect = 1
 
-	verNTDomainController = 2 // OSVERSIONINFOEX.wProductType
+	// OSVERSIONINFOEX.wProductType: only these two are allowed.
+	verNTWorkstation = 1
+	verNTServer      = 3
 )
 
-// ErrDomainController is returned on a domain controller: there the
-// account calls act on the domain's directory, so a runner would be a
-// domain account valid on every computer of the domain, and two domain
-// controllers with the same pairing name would share one. Runners are
-// not supported there.
-var ErrDomainController = errors.New("runner accounts are not supported on a domain controller")
+// ErrDomainController is returned on a domain controller, and on any
+// computer whose product type is not a workstation or a server (a failed
+// read included). On a domain controller the account calls act on the
+// domain's directory, so a runner would be a domain account valid on
+// every computer of the domain, and two domain controllers with the same
+// pairing name would share one. Runners are not supported there.
+var ErrDomainController = errors.New("runner accounts are not supported on a domain controller, or this computer's type could not be read")
 
 // productType reads this computer's product type; a variable so the
 // domain-controller gate can be tested.
 var productType = func() byte { return windows.RtlGetVersion().ProductType }
 
+// refuseDomainController allows only a workstation or a member or
+// standalone server. A domain controller (2), and any other value (a
+// version read that failed leaves 0), is refused.
 func refuseDomainController() error {
-	if productType() == verNTDomainController {
-		return ErrDomainController
+	switch productType() {
+	case verNTWorkstation, verNTServer:
+		return nil
 	}
-	return nil
+	return ErrDomainController
 }
 
 var (
@@ -194,7 +202,7 @@ func setUp(name string) (*Account, error) {
 	if p := r.Problems(); len(p) > 0 {
 		return nil, fmt.Errorf("runner %s read back wrong: %v", name, p)
 	}
-	if err := setFlags(name, info.flags&^ufAccountDisable); err != nil {
+	if err := setFlags(name, info.flags&^(ufAccountDisable|ufLockout)); err != nil {
 		return nil, err
 	}
 	r, err = Check(name)
@@ -204,7 +212,7 @@ func setUp(name string) (*Account, error) {
 	if err != nil {
 		// Disabled again before anything else, so a failed cleanup
 		// never leaves it enabled.
-		if derr := setFlags(name, info.flags|ufAccountDisable); derr != nil {
+		if derr := setFlags(name, (info.flags|ufAccountDisable)&^ufLockout); derr != nil {
 			return nil, errors.Join(err, fmt.Errorf("disabling runner %s again: %w", name, derr))
 		}
 		return nil, err
@@ -218,7 +226,7 @@ func setUp(name string) (*Account, error) {
 // error. Only a local user is touched: a local group or a domain account
 // of that name is left alone.
 //
-// **For callers:** call Remove only for a runner this install made.
+// For callers: call Remove only for a runner this install made.
 // Never call it after Create returned ErrExists, nor for a name that a
 // hash collision gave to an account this install did not make: that
 // account is not this package's to remove.
@@ -243,7 +251,7 @@ func removeByName(name string) error {
 		return fmt.Errorf("removing runner %s: %w", name, err)
 	}
 	if found {
-		if err := setFlags(name, info.flags|ufAccountDisable); err != nil {
+		if err := setFlags(name, (info.flags|ufAccountDisable)&^ufLockout); err != nil {
 			return fmt.Errorf("removing runner %s: disabling it first (nothing else changed): %w", name, err)
 		}
 		if err := removeAllRights(info.sid); err != nil {
