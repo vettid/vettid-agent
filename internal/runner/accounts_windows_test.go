@@ -246,11 +246,23 @@ func TestGroupNameNotAdopted(t *testing.T) {
 	if r, _, _ := procNetLocalGroupAdd.Call(0, 1, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&parm))); r != 0 {
 		t.Fatalf("NetLocalGroupAdd: %d", r)
 	}
+	gsid, _, _, err := windows.LookupSID("", name)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
+		if err := removeAllRights(gsid); err != nil {
+			t.Errorf("removing the test group's rights: %v", err)
+		}
 		if r, _, _ := procNetLocalGroupDel.Call(0, uintptr(unsafe.Pointer(g))); r != 0 {
 			t.Errorf("NetLocalGroupDel: %d", r)
 		}
 	})
+	// The group holds a right, so a Remove that resolved the name to the
+	// group (by a bare name lookup) would strip it, and this test fails.
+	if err := addRights(gsid, []string{"SeBatchLogonRight"}); err != nil {
+		t.Fatal(err)
+	}
 	_, pw, err := Create(n, 1)
 	wipe(pw)
 	if !errors.Is(err, ErrExists) {
@@ -264,6 +276,36 @@ func TestGroupNameNotAdopted(t *testing.T) {
 	}
 	if r, err := Check(name); err != nil || r.Exists {
 		t.Fatalf("Check reads the group as a runner: %+v, %v", r, err)
+	}
+	if got, err := rights(gsid); err != nil || !slices.Equal(got, []string{"SeBatchLogonRight"}) {
+		t.Fatalf("the group's rights after Create and Remove: %v, %v; want [SeBatchLogonRight]", got, err)
+	}
+}
+
+// TestDomainControllerRefused: on a domain controller the account calls
+// would act on the domain's directory, so Create, Remove and Check
+// refuse before any call.
+func TestDomainControllerRefused(t *testing.T) {
+	orig := productType
+	t.Cleanup(func() { productType = orig })
+	for _, c := range []struct {
+		pt     byte
+		refuse bool
+	}{{1, false}, {2, true}, {3, false}} {
+		productType = func() byte { return c.pt }
+		if err := refuseDomainController(); (err != nil) != c.refuse {
+			t.Errorf("product type %d: %v, refuse %v", c.pt, err, c.refuse)
+		}
+	}
+	productType = func() byte { return 2 }
+	if _, pw, err := Create("work", 1); !errors.Is(err, ErrDomainController) || pw != nil {
+		t.Errorf("Create on a domain controller: %v", err)
+	}
+	if err := Remove("work", 1); !errors.Is(err, ErrDomainController) {
+		t.Errorf("Remove on a domain controller: %v", err)
+	}
+	if _, err := Check("vtdr-00e13ed7-1"); !errors.Is(err, ErrDomainController) {
+		t.Errorf("Check on a domain controller: %v", err)
 	}
 }
 
@@ -281,6 +323,8 @@ func TestNewPassword(t *testing.T) {
 	// is of that class: an unshuffled password would always start with
 	// the first class.
 	firstClass := make([]int, len(passwordClasses))
+	// inClass counts every character of every password by class.
+	inClass := make([]int, len(passwordClasses))
 	for i := 0; i < 400; i++ {
 		pw, err := newPassword()
 		if err != nil {
@@ -304,6 +348,11 @@ func TestNewPassword(t *testing.T) {
 			if !strings.ContainsRune(all, rune(c)) {
 				t.Fatalf("character %q is in no class", c)
 			}
+			for k, class := range passwordClasses {
+				if strings.IndexByte(class, c) >= 0 {
+					inClass[k]++
+				}
+			}
 		}
 		if seen[string(pw)] {
 			t.Fatal("the same password twice")
@@ -312,6 +361,23 @@ func TestNewPassword(t *testing.T) {
 	}
 	// Each class starts some passwords (400 draws; a class of 8 of 68
 	// characters starts one with probability near 1 - 1e-21 overall).
+	// Each class's share of all 12,800 characters is near its expected
+	// share: one fixed character per password, plus 28 drawn from all 68
+	// in proportion to the class's size. The band (±0.04) is about ten
+	// standard deviations wide, yet a draw limited to fewer classes moves
+	// a share by far more.
+	total := 0
+	for _, c := range passwordClasses {
+		total += len(c)
+	}
+	free := passwordLength - len(passwordClasses)
+	for k, c := range passwordClasses {
+		want := (1 + float64(free)*float64(len(c))/float64(total)) / float64(passwordLength)
+		got := float64(inClass[k]) / float64(400*passwordLength)
+		if got < want-0.04 || got > want+0.04 {
+			t.Errorf("class %q is %.3f of all characters, want %.3f ± 0.04", c, got, want)
+		}
+	}
 	for k, c := range firstClass {
 		if c == 0 {
 			t.Errorf("no password started with a character of %q: not shuffled", passwordClasses[k])

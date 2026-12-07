@@ -125,7 +125,7 @@ jobs:
           for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
                    TestRemoveRightsOfRemovedSID TestGroupNameNotAdopted TestRunnerRightsPinned \
-                   TestNewPassword TestShuffleMoves TestReportProblems TestName; do
+                   TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway

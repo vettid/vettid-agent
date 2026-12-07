@@ -35,11 +35,11 @@ const (
 	ufAccountDisable   = 0x0002
 	ufDontExpirePasswd = 0x10000
 	userPrivUser       = 1
-	nerrGroupExists    = 2223 // a local group has the name
+	nerrGroupExists    = 2223 // NERR_GroupExists: a global group has the name
 	nerrUserExists     = 2224
 	// NetUserAdd also answers with Windows errors for a name already
-	// taken: a local group (alias) has it (measured on windows-2025:
-	// 1379), or a user or group (1316, 1318).
+	// taken: a local group (alias) has it (ERROR_ALIAS_EXISTS, measured
+	// on windows-2025: 1379), or a user or global group (1316, 1318).
 	errorUserExists    = 1316
 	errorGroupExists   = 1318
 	errorAliasExists   = 1379
@@ -52,7 +52,27 @@ const (
 	statusObjectNameNotFound = 0xC0000034
 
 	lgIncludeIndirect = 1
+
+	verNTDomainController = 2 // OSVERSIONINFOEX.wProductType
 )
+
+// ErrDomainController is returned on a domain controller: there the
+// account calls act on the domain's directory, so a runner would be a
+// domain account valid on every computer of the domain, and two domain
+// controllers with the same pairing name would share one. Runners are
+// not supported there.
+var ErrDomainController = errors.New("runner accounts are not supported on a domain controller")
+
+// productType reads this computer's product type; a variable so the
+// domain-controller gate can be tested.
+var productType = func() byte { return windows.RtlGetVersion().ProductType }
+
+func refuseDomainController() error {
+	if productType() == verNTDomainController {
+		return ErrDomainController
+	}
+	return nil
+}
 
 var (
 	modnetapi32                = windows.NewLazySystemDLL("netapi32.dll")
@@ -125,6 +145,9 @@ func Create(n string, slot int) (*Account, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := refuseDomainController(); err != nil {
+		return nil, nil, err
+	}
 	pw, err := newPassword()
 	if err != nil {
 		return nil, nil, err
@@ -152,7 +175,7 @@ func setUp(name string) (*Account, error) {
 		return nil, err
 	}
 	if !found {
-		return nil, fmt.Errorf("runner %s is not a local user after it was made", name)
+		return nil, fmt.Errorf("runner %s does not exist as a local user after it was made", name)
 	}
 	if err := addRights(info.sid, runnerRights); err != nil {
 		return nil, err
@@ -174,24 +197,41 @@ func setUp(name string) (*Account, error) {
 	if err := setFlags(name, info.flags&^ufAccountDisable); err != nil {
 		return nil, err
 	}
-	if r, err = Check(name); err != nil {
-		return nil, err
+	r, err = Check(name)
+	if err == nil && len(r.Problems()) > 0 {
+		err = fmt.Errorf("runner %s read back wrong after it was enabled: %v", name, r.Problems())
 	}
-	if p := r.Problems(); len(p) > 0 {
-		return nil, fmt.Errorf("runner %s read back wrong after it was enabled: %v", name, p)
+	if err != nil {
+		// Disabled again before anything else, so a failed cleanup
+		// never leaves it enabled.
+		if derr := setFlags(name, info.flags|ufAccountDisable); derr != nil {
+			return nil, errors.Join(err, fmt.Errorf("disabling runner %s again: %w", name, derr))
+		}
+		return nil, err
 	}
 	return &Account{Name: name, SID: info.sid}, nil
 }
 
-// Remove removes pairing n's runner in slot: its account rights, its
-// entry in the sign-in screen's hidden list and the account. A runner
-// that is not there is not an error. Only a local user is touched: a
-// local group or a domain account of that name is left alone. The
-// account is deleted only after its rights are removed, so no rights
-// are left on a SID that a later Remove could not find.
+// Remove removes pairing n's runner in slot: it disables the account,
+// then removes its account rights, its entry in the sign-in screen's
+// hidden list and the account. A runner that is not there is not an
+// error. Only a local user is touched: a local group or a domain account
+// of that name is left alone.
+//
+// **For callers:** call Remove only for a runner this install made.
+// Never call it after Create returned ErrExists, nor for a name that a
+// hash collision gave to an account this install did not make: that
+// account is not this package's to remove.
+//
+// The account is disabled first and deleted last, so a failure part way
+// leaves a disabled account (never an enabled one without its denies),
+// and no rights are left on a SID that a later Remove could not find.
 func Remove(n string, slot int) error {
 	name, err := Name(n, slot)
 	if err != nil {
+		return err
+	}
+	if err := refuseDomainController(); err != nil {
 		return err
 	}
 	return removeByName(name)
@@ -203,15 +243,23 @@ func removeByName(name string) error {
 		return fmt.Errorf("removing runner %s: %w", name, err)
 	}
 	if found {
+		if err := setFlags(name, info.flags|ufAccountDisable); err != nil {
+			return fmt.Errorf("removing runner %s: disabling it first (nothing else changed): %w", name, err)
+		}
 		if err := removeAllRights(info.sid); err != nil {
-			return fmt.Errorf("removing runner %s's rights (the account is kept, so a retry finds them): %w", name, err)
+			return fmt.Errorf("removing runner %s's rights (the account remains, disabled, so a retry finds them): %w", name, err)
 		}
 	}
 	if err := unhide(name); err != nil {
+		if found {
+			return fmt.Errorf("%w (the account remains, disabled)", err)
+		}
 		return err
 	}
 	if found {
-		return netUserDel(name)
+		if err := netUserDel(name); err != nil {
+			return fmt.Errorf("%w (the account remains, disabled)", err)
+		}
 	}
 	return nil
 }
@@ -257,6 +305,9 @@ func (r Report) Problems() []string {
 // (AGENT-SEPARATE-ACCOUNT §3).
 func Check(name string) (Report, error) {
 	r := Report{Name: name}
+	if err := refuseDomainController(); err != nil {
+		return r, err
+	}
 	info, found, err := localUser(name)
 	if err != nil || !found {
 		return r, err
@@ -421,6 +472,8 @@ func localUser(name string) (localUserInfo, bool, error) {
 	return localUserInfo{flags: buf.flags, sid: sid}, true, nil
 }
 
+// setFlags sets the account's USER_INFO_1008 flags (enabling or
+// disabling it).
 func setFlags(name string, flags uint32) error {
 	n, err := windows.UTF16PtrFromString(name)
 	if err != nil {
@@ -430,7 +483,7 @@ func setFlags(name string, flags uint32) error {
 	var parm uint32
 	r, _, _ := procNetUserSetInfo.Call(0, uintptr(unsafe.Pointer(n)), 1008, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&parm)))
 	if uint32(r) != 0 {
-		return fmt.Errorf("enabling runner %s: NetUserSetInfo: %w", name, windows.Errno(r))
+		return fmt.Errorf("setting runner %s's flags: NetUserSetInfo: %w", name, windows.Errno(r))
 	}
 	return nil
 }
