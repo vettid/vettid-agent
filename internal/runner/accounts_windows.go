@@ -1,0 +1,647 @@
+//go:build windows
+
+package runner
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"sort"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+)
+
+// runnerRights is every account right a runner must hold, and the only
+// ones (AGENT-SEPARATE-ACCOUNT §3): the batch sign-in right, through
+// which the service's LogonUser starts a run, and the denies of console
+// (the owner's a on Ground Control #22440), RDP and network sign-in.
+// Sorted. Unexported, so nothing can change it.
+var runnerRights = []string{
+	"SeBatchLogonRight",
+	"SeDenyInteractiveLogonRight",
+	"SeDenyNetworkLogonRight",
+	"SeDenyRemoteInteractiveLogonRight",
+}
+
+// userListKey holds the accounts hidden from the sign-in screen.
+const userListKey = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList`
+
+const (
+	ufScript           = 0x0001
+	ufAccountDisable   = 0x0002
+	ufLockout          = 0x0010 // can be cleared, never set
+	ufDontExpirePasswd = 0x10000
+	userPrivUser       = 1
+	nerrGroupExists    = 2223 // NERR_GroupExists: a global group has the name
+	nerrUserExists     = 2224
+	// NetUserAdd also answers with Windows errors for a name already
+	// taken: a local group (alias) has it (ERROR_ALIAS_EXISTS, measured
+	// on windows-2025: 1379), or a user or global group (1316, 1318).
+	errorUserExists    = 1316
+	errorGroupExists   = 1318
+	errorAliasExists   = 1379
+	nerrUserNotFound   = 2221
+	nerrPasswordPolicy = 2245 // NERR_PasswordTooShort: the password does not meet the policy
+
+	policyLookupNames   = 0x00000800
+	policyCreateAccount = 0x00000010
+
+	statusObjectNameNotFound = 0xC0000034
+
+	lgIncludeIndirect = 1
+
+	// OSVERSIONINFOEX.wProductType: only these two are allowed.
+	verNTWorkstation = 1
+	verNTServer      = 3
+)
+
+// ErrDomainController is returned on a domain controller, and on any
+// computer whose product type is not a workstation or a server (a failed
+// read included). On a domain controller the account calls act on the
+// domain's directory, so a runner would be a domain account valid on
+// every computer of the domain, and two domain controllers with the same
+// pairing name would share one. Runners are not supported there.
+var ErrDomainController = errors.New("runner accounts are not supported on a domain controller, or this computer's type could not be read")
+
+// productType reads this computer's product type; a variable so the
+// domain-controller gate can be tested.
+var productType = func() byte { return windows.RtlGetVersion().ProductType }
+
+// refuseDomainController allows only a workstation or a member or
+// standalone server. A domain controller (2), and any other value (a
+// version read that failed leaves 0), is refused.
+func refuseDomainController() error {
+	switch productType() {
+	case verNTWorkstation, verNTServer:
+		return nil
+	}
+	return ErrDomainController
+}
+
+var (
+	modnetapi32                = windows.NewLazySystemDLL("netapi32.dll")
+	procNetUserAdd             = modnetapi32.NewProc("NetUserAdd")
+	procNetUserDel             = modnetapi32.NewProc("NetUserDel")
+	procNetUserGetInfo         = modnetapi32.NewProc("NetUserGetInfo")
+	procNetUserSetInfo         = modnetapi32.NewProc("NetUserSetInfo")
+	procNetUserGetLocalGroups  = modnetapi32.NewProc("NetUserGetLocalGroups")
+	procNetAPIBufferFree       = modnetapi32.NewProc("NetApiBufferFree")
+	modadvapi32                = windows.NewLazySystemDLL("advapi32.dll")
+	procLsaOpenPolicy          = modadvapi32.NewProc("LsaOpenPolicy")
+	procLsaClose               = modadvapi32.NewProc("LsaClose")
+	procLsaFreeMemory          = modadvapi32.NewProc("LsaFreeMemory")
+	procLsaAddAccountRights    = modadvapi32.NewProc("LsaAddAccountRights")
+	procLsaRemoveAccountRights = modadvapi32.NewProc("LsaRemoveAccountRights")
+	procLsaEnumAccountRights   = modadvapi32.NewProc("LsaEnumerateAccountRights")
+)
+
+// userInfo1 is USER_INFO_1.
+type userInfo1 struct {
+	name, password *uint16
+	passwordAge    uint32
+	priv           uint32
+	homeDir        *uint16
+	comment        *uint16
+	flags          uint32
+	scriptPath     *uint16
+}
+
+// userInfo23 is USER_INFO_23: a local account's flags and SID, read from
+// the local account database only (never a domain or a group).
+type userInfo23 struct {
+	name, fullName, comment *uint16
+	flags                   uint32
+	sid                     *windows.SID
+}
+
+// userInfo1008 is USER_INFO_1008, the flags alone.
+type userInfo1008 struct {
+	flags uint32
+}
+
+// lsaUnicode is LSA_UNICODE_STRING.
+type lsaUnicode struct {
+	Length, MaximumLength uint16
+	Buffer                *uint16
+}
+
+// Account is a runner account that exists.
+type Account struct {
+	Name string
+	SID  *windows.SID
+}
+
+// Create makes pairing n's runner in slot: a standard local user whose
+// password never expires, hidden from the sign-in screen, holding exactly
+// the runner rights. It is made disabled and enabled only after it reads
+// back as specified. It returns the account and its password, a random
+// one that meets the computer's password policy; the caller wipes it
+// after use.
+//
+// An existing local user or group of that name is never adopted
+// (ErrExists), and Create then removes nothing: Remove is never called
+// after ErrExists, nor for a name taken by a hash collision, since the
+// account there is not one this package made. On any other failure what
+// Create made is removed, and if that removal fails too, both errors
+// are returned.
+func Create(n string, slot int) (*Account, []byte, error) {
+	name, err := Name(n, slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := refuseDomainController(); err != nil {
+		return nil, nil, err
+	}
+	pw, err := newPassword()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := netUserAdd(name, pw); err != nil {
+		wipe(pw)
+		return nil, nil, err
+	}
+	acct, err := setUp(name)
+	if err != nil {
+		wipe(pw)
+		if rerr := removeByName(name); rerr != nil {
+			return nil, nil, errors.Join(err, fmt.Errorf("removing the half-made runner %s: %w", name, rerr))
+		}
+		return nil, nil, err
+	}
+	return acct, pw, nil
+}
+
+// setUp gives a new, disabled account its rights and hides it, reads it
+// back, enables it, and reads it back again.
+func setUp(name string) (*Account, error) {
+	info, found, err := localUser(name)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("runner %s does not exist as a local user after it was made", name)
+	}
+	if err := addRights(info.sid, runnerRights); err != nil {
+		return nil, err
+	}
+	if err := hide(name); err != nil {
+		return nil, err
+	}
+	r, err := Check(name)
+	if err != nil {
+		return nil, err
+	}
+	if !r.Disabled {
+		return nil, fmt.Errorf("runner %s was enabled before its read-back", name)
+	}
+	r.Disabled = false
+	if p := r.Problems(); len(p) > 0 {
+		return nil, fmt.Errorf("runner %s read back wrong: %v", name, p)
+	}
+	if err := setFlags(name, info.flags&^(ufAccountDisable|ufLockout)); err != nil {
+		return nil, err
+	}
+	r, err = Check(name)
+	if err == nil && len(r.Problems()) > 0 {
+		err = fmt.Errorf("runner %s read back wrong after it was enabled: %v", name, r.Problems())
+	}
+	if err != nil {
+		// Disabled again before anything else, so a failed cleanup
+		// never leaves it enabled.
+		if derr := setFlags(name, (info.flags|ufAccountDisable)&^ufLockout); derr != nil {
+			return nil, errors.Join(err, fmt.Errorf("disabling runner %s again: %w", name, derr))
+		}
+		return nil, err
+	}
+	return &Account{Name: name, SID: info.sid}, nil
+}
+
+// Remove removes pairing n's runner in slot: it disables the account,
+// then removes its account rights, its entry in the sign-in screen's
+// hidden list and the account. A runner that is not there is not an
+// error. Only a local user is touched: a local group or a domain account
+// of that name is left alone.
+//
+// For callers: call Remove only for a runner this install made.
+// Never call it after Create returned ErrExists, nor for a name that a
+// hash collision gave to an account this install did not make: that
+// account is not this package's to remove.
+//
+// The account is disabled first and deleted last, so a failure part way
+// leaves a disabled account (never an enabled one without its denies),
+// and no rights are left on a SID that a later Remove could not find.
+func Remove(n string, slot int) error {
+	name, err := Name(n, slot)
+	if err != nil {
+		return err
+	}
+	if err := refuseDomainController(); err != nil {
+		return err
+	}
+	return removeByName(name)
+}
+
+func removeByName(name string) error {
+	info, found, err := localUser(name)
+	if err != nil {
+		return fmt.Errorf("removing runner %s: %w", name, err)
+	}
+	if found {
+		if err := setFlags(name, (info.flags|ufAccountDisable)&^ufLockout); err != nil {
+			return fmt.Errorf("removing runner %s: disabling it first (nothing else changed): %w", name, err)
+		}
+		if err := removeAllRights(info.sid); err != nil {
+			return fmt.Errorf("removing runner %s's rights (the account remains, disabled, so a retry finds them): %w", name, err)
+		}
+	}
+	if err := unhide(name); err != nil {
+		if found {
+			return fmt.Errorf("%w (the account remains, disabled)", err)
+		}
+		return err
+	}
+	if found {
+		if err := netUserDel(name); err != nil {
+			return fmt.Errorf("%w (the account remains, disabled)", err)
+		}
+	}
+	return nil
+}
+
+// Report is what Check read about a runner account.
+type Report struct {
+	Name                 string
+	Exists               bool
+	PasswordNeverExpires bool
+	Disabled             bool
+	Hidden               bool
+	Rights               []string // sorted
+	Administrator        bool     // a member of Administrators, directly or not
+}
+
+// Problems lists how r differs from a runner as specified; none means it
+// is as specified.
+func (r Report) Problems() []string {
+	if !r.Exists {
+		return []string{"the account does not exist"}
+	}
+	var p []string
+	if !r.PasswordNeverExpires {
+		p = append(p, "its password expires")
+	}
+	if r.Disabled {
+		p = append(p, "it is disabled")
+	}
+	if !r.Hidden {
+		p = append(p, "it is shown on the sign-in screen")
+	}
+	if r.Administrator {
+		p = append(p, "it is an administrator")
+	}
+	if !slices.Equal(r.Rights, runnerRights) {
+		p = append(p, fmt.Sprintf("its account rights are %v, not %v", r.Rights, runnerRights))
+	}
+	return p
+}
+
+// Check reads back runner account name, a local user only. It needs an
+// administrator: the service cannot read account rights
+// (AGENT-SEPARATE-ACCOUNT §3).
+func Check(name string) (Report, error) {
+	r := Report{Name: name}
+	if err := refuseDomainController(); err != nil {
+		return r, err
+	}
+	info, found, err := localUser(name)
+	if err != nil || !found {
+		return r, err
+	}
+	r.Exists = true
+	r.PasswordNeverExpires = info.flags&ufDontExpirePasswd != 0
+	r.Disabled = info.flags&ufAccountDisable != 0
+	if r.Hidden, err = hidden(name); err != nil {
+		return r, err
+	}
+	if r.Rights, err = rights(info.sid); err != nil {
+		return r, err
+	}
+	sort.Strings(r.Rights)
+	if r.Administrator, err = isAdministrator(name); err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+// passwordClasses are the character classes of a runner's password: one
+// of each meets Windows' complexity rule, which asks for three of the
+// four. 32 characters meet a policy minimum of up to 32 (the setting
+// goes to 14, or to 128 with the relaxed limit); a longer minimum fails
+// NetUserAdd, and the runner is not made.
+var passwordClasses = []string{
+	"ABCDEFGHJKLMNPQRSTUVWXYZ",
+	"abcdefghijkmnopqrstuvwxyz",
+	"23456789",
+	"!#%+-=?@^_~",
+}
+
+const passwordLength = 32
+
+// newPassword is a random password of passwordLength characters, at least
+// one from each class, the rest from all of them, in random order.
+func newPassword() ([]byte, error) {
+	all := ""
+	for _, c := range passwordClasses {
+		all += c
+	}
+	pw := make([]byte, passwordLength)
+	for i := range pw {
+		set := all
+		if i < len(passwordClasses) {
+			set = passwordClasses[i]
+		}
+		k, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+		if err != nil {
+			wipe(pw)
+			return nil, fmt.Errorf("random password: %w", err)
+		}
+		pw[i] = set[k.Int64()]
+	}
+	if err := shuffle(pw); err != nil {
+		wipe(pw)
+		return nil, err
+	}
+	return pw, nil
+}
+
+// shuffle is a Fisher-Yates shuffle with crypto/rand.
+func shuffle(b []byte) error {
+	for i := len(b) - 1; i > 0; i-- {
+		k, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return fmt.Errorf("random password: %w", err)
+		}
+		j := int(k.Int64())
+		b[i], b[j] = b[j], b[i]
+	}
+	return nil
+}
+
+func wipe(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func wipe16(b []uint16) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+// utf16Password converts an ASCII password to a NUL-terminated UTF-16
+// buffer, without a string (so the caller can wipe it).
+func utf16Password(pw []byte) []uint16 {
+	u := make([]uint16, len(pw)+1)
+	for i, c := range pw {
+		u[i] = uint16(c)
+	}
+	return u
+}
+
+// netUserAdd makes the account disabled, with no comment (a comment
+// would be new text members see; none is approved).
+func netUserAdd(name string, pw []byte) error {
+	n, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	p := utf16Password(pw)
+	defer wipe16(p)
+	info := userInfo1{name: n, password: &p[0], priv: userPrivUser, flags: ufScript | ufDontExpirePasswd | ufAccountDisable}
+	var parm uint32
+	r, _, _ := procNetUserAdd.Call(0, 1, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&parm)))
+	switch uint32(r) {
+	case 0:
+		return nil
+	case nerrUserExists, nerrGroupExists, errorUserExists, errorGroupExists, errorAliasExists:
+		return fmt.Errorf("%s: %w", name, ErrExists)
+	case nerrPasswordPolicy:
+		return fmt.Errorf("making runner %s: the computer's password policy refused a random %d-character password (NERR %d)", name, passwordLength, r)
+	default:
+		return fmt.Errorf("making runner %s: NetUserAdd: %w (parameter %d)", name, windows.Errno(r), parm)
+	}
+}
+
+func netUserDel(name string) error {
+	n, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	r, _, _ := procNetUserDel.Call(0, uintptr(unsafe.Pointer(n)))
+	if uint32(r) != 0 && uint32(r) != nerrUserNotFound {
+		return fmt.Errorf("removing runner %s: NetUserDel: %w", name, windows.Errno(r))
+	}
+	return nil
+}
+
+// localUserInfo is what localUser reads.
+type localUserInfo struct {
+	flags uint32
+	sid   *windows.SID
+}
+
+// localUser reads name from this computer's local account database: a
+// local user only, never a group or a domain account of that name.
+func localUser(name string) (localUserInfo, bool, error) {
+	n, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return localUserInfo{}, false, err
+	}
+	var buf *userInfo23
+	r, _, _ := procNetUserGetInfo.Call(0, uintptr(unsafe.Pointer(n)), 23, uintptr(unsafe.Pointer(&buf)))
+	if uint32(r) == nerrUserNotFound {
+		return localUserInfo{}, false, nil
+	}
+	if uint32(r) != 0 {
+		return localUserInfo{}, false, fmt.Errorf("reading local user %s: NetUserGetInfo: %w", name, windows.Errno(r))
+	}
+	defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+	if buf.sid == nil || !buf.sid.IsValid() {
+		return localUserInfo{}, false, fmt.Errorf("reading local user %s: no SID", name)
+	}
+	sid, err := buf.sid.Copy()
+	if err != nil {
+		return localUserInfo{}, false, err
+	}
+	return localUserInfo{flags: buf.flags, sid: sid}, true, nil
+}
+
+// setFlags sets the account's USER_INFO_1008 flags (enabling or
+// disabling it).
+func setFlags(name string, flags uint32) error {
+	n, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	info := userInfo1008{flags: flags}
+	var parm uint32
+	r, _, _ := procNetUserSetInfo.Call(0, uintptr(unsafe.Pointer(n)), 1008, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&parm)))
+	if uint32(r) != 0 {
+		return fmt.Errorf("setting runner %s's flags: NetUserSetInfo: %w", name, windows.Errno(r))
+	}
+	return nil
+}
+
+// isAdministrator reports whether name is in Administrators, directly or
+// through another group, by the group's SID (its name is localized).
+func isAdministrator(name string) (bool, error) {
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return false, err
+	}
+	n, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return false, err
+	}
+	var buf *uint16 // LOCALGROUP_USERS_INFO_0: one *uint16 each
+	var read, total uint32
+	r, _, _ := procNetUserGetLocalGroups.Call(0, uintptr(unsafe.Pointer(n)), 0, lgIncludeIndirect,
+		uintptr(unsafe.Pointer(&buf)), 0xFFFFFFFF, uintptr(unsafe.Pointer(&read)), uintptr(unsafe.Pointer(&total)))
+	if uint32(r) != 0 {
+		return false, fmt.Errorf("reading %s's groups: NetUserGetLocalGroups: %w", name, windows.Errno(r))
+	}
+	if buf == nil {
+		return false, nil
+	}
+	defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+	if read != total {
+		return false, fmt.Errorf("reading %s's groups: %d of %d read", name, read, total)
+	}
+	for _, g := range unsafe.Slice((**uint16)(unsafe.Pointer(buf)), read) {
+		sid, _, _, err := windows.LookupSID("", windows.UTF16PtrToString(g))
+		if err != nil {
+			return false, fmt.Errorf("looking up group %s: %w", windows.UTF16PtrToString(g), err)
+		}
+		if sid.Equals(admins) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hide(name string) error {
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, userListKey, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("hiding runner %s: %w", name, err)
+	}
+	defer k.Close()
+	if err := k.SetDWordValue(name, 0); err != nil {
+		return fmt.Errorf("hiding runner %s: %w", name, err)
+	}
+	return nil
+}
+
+func unhide(name string) error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, userListKey, registry.SET_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("unhiding runner %s: %w", name, err)
+	}
+	defer k.Close()
+	if err := k.DeleteValue(name); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("unhiding runner %s: %w", name, err)
+	}
+	return nil
+}
+
+func hidden(name string) (bool, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, userListKey, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue(name)
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v == 0, nil
+}
+
+// lsaPolicy opens the local LSA policy with access.
+func lsaPolicy(access uint32) (uintptr, error) {
+	var attrs [12]uintptr // LSA_OBJECT_ATTRIBUTES, zeroed
+	var policy uintptr
+	if st, _, _ := procLsaOpenPolicy.Call(0, uintptr(unsafe.Pointer(&attrs[0])), uintptr(access), uintptr(unsafe.Pointer(&policy))); uint32(st) != 0 {
+		return 0, fmt.Errorf("LsaOpenPolicy: NTSTATUS %#x", uint32(st))
+	}
+	return policy, nil
+}
+
+func addRights(sid *windows.SID, names []string) error {
+	policy, err := lsaPolicy(policyLookupNames | policyCreateAccount)
+	if err != nil {
+		return err
+	}
+	defer procLsaClose.Call(policy)
+	for _, right := range names {
+		u, err := windows.UTF16FromString(right)
+		if err != nil {
+			return err
+		}
+		s := lsaUnicode{Length: uint16(2 * (len(u) - 1)), MaximumLength: uint16(2 * len(u)), Buffer: &u[0]}
+		if st, _, _ := procLsaAddAccountRights.Call(policy, uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(&s)), 1); uint32(st) != 0 {
+			return fmt.Errorf("granting %s: NTSTATUS %#x", right, uint32(st))
+		}
+	}
+	return nil
+}
+
+// removeAllRights removes every account right sid holds, and its LSA
+// account object.
+func removeAllRights(sid *windows.SID) error {
+	policy, err := lsaPolicy(policyLookupNames)
+	if err != nil {
+		return err
+	}
+	defer procLsaClose.Call(policy)
+	st, _, _ := procLsaRemoveAccountRights.Call(policy, uintptr(unsafe.Pointer(sid)), 1, 0, 0)
+	if uint32(st) != 0 && uint32(st) != statusObjectNameNotFound {
+		return fmt.Errorf("removing account rights: NTSTATUS %#x", uint32(st))
+	}
+	return nil
+}
+
+func rights(sid *windows.SID) ([]string, error) {
+	policy, err := lsaPolicy(policyLookupNames)
+	if err != nil {
+		return nil, err
+	}
+	defer procLsaClose.Call(policy)
+	var list *lsaUnicode
+	var n uint32
+	st, _, _ := procLsaEnumAccountRights.Call(policy, uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&n)))
+	if uint32(st) == statusObjectNameNotFound {
+		return nil, nil
+	}
+	if uint32(st) != 0 {
+		return nil, fmt.Errorf("reading account rights: NTSTATUS %#x", uint32(st))
+	}
+	defer procLsaFreeMemory.Call(uintptr(unsafe.Pointer(list)))
+	var out []string
+	for _, s := range unsafe.Slice(list, n) {
+		out = append(out, windows.UTF16ToString(unsafe.Slice(s.Buffer, s.Length/2)))
+	}
+	return out, nil
+}
