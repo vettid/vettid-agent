@@ -20,6 +20,8 @@ import (
 // service's checks around the resume (cwdcheck_windows.go), with the test
 // playing the service. Elevated, in CI's launcher step.
 
+var procSuspendThread = windows.NewLazySystemDLL("kernel32.dll").NewProc("SuspendThread")
+
 // readList is read and list for the run's logon SID, inherited.
 func (w *world) readList() string {
 	return fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;%s)", w.logon)
@@ -134,6 +136,22 @@ func TestCwdHeldByProgram(t *testing.T) {
 		}
 	}
 	svc := asService(t, l)
+	if err := CwdBeforeResume(svc, l.final); err != nil {
+		t.Errorf("the check before the resume: %v", err)
+	}
+	// A report that names another folder, or another handle, is refused.
+	for what, change := range map[string]func(r *Report){
+		"another file index": func(r *Report) { r.CwdIndex++ },
+		"another path":       func(r *Report) { r.CwdFinal = w.work },
+		"no handle":          func(r *Report) { r.CwdHandle = 0 },
+		"another handle":     func(r *Report) { r.CwdHandle += 4 },
+	} {
+		r := *l.final
+		change(&r)
+		if err := CwdBeforeResume(svc, &r); err == nil {
+			t.Errorf("the check before the resume, %s: passed", what)
+		}
+	}
 	var after error
 	f := w.finishAfter(l, func() { after = CwdAfterResume(svc, l.final) })
 	if after != nil {
@@ -165,16 +183,49 @@ func TestCwdHandleFailure(t *testing.T) {
 	}
 }
 
+// TestCwdJunctionBeforeCheck: an empty folder turned in place into a
+// junction (by an open with FILE_WRITE_ATTRIBUTES only) while the program
+// holds it is caught by the check before the resume, through the held
+// handle; the program is never resumed and the service ends the job.
+func TestCwdJunctionBeforeCheck(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "e-"+randHex(t, 4))
+	w.mkdir(dir, w.readList())
+	l := w.launched(dir)
+	svc := asService(t, l)
+	if err := setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+		t.Fatalf("turning the held, empty folder into a junction: %v", err)
+	}
+	removeJunction(t, dir)
+	err := CwdBeforeResume(svc, l.final)
+	if err == nil || !strings.Contains(err.Error(), "reparse point") {
+		t.Errorf("the check before the resume: %v; want the junction refused", err)
+	}
+	// Never resumed: the first thread's suspend count is still 1.
+	th, terr := windows.OpenThread(ServiceOnProgramThread, false, l.final.TID)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	n, _, serr := procSuspendThread.Call(uintptr(th))
+	windows.CloseHandle(th)
+	if n != 1 {
+		t.Errorf("the program's suspend count %d (%v); want 1", int32(n), serr)
+	}
+	endJob(t, l)
+}
+
 // TestCwdJunctionAfterCheck: an empty folder turned in place into a
-// junction after the check before the resume (here: just before the
-// resume) is followed by the loader; the check after the resume catches
-// it, and the service ends the job.
+// junction after the check before the resume is followed by the loader;
+// the check after the resume catches it, and the service ends the job.
 func TestCwdJunctionAfterCheck(t *testing.T) {
 	w := newWorld(t)
 	dir := filepath.Join(w.root, "e-"+randHex(t, 4))
 	w.mkdir(dir, w.readList())
 	l := w.launched(dir)
 	svc := asService(t, l)
+	if err := CwdBeforeResume(svc, l.final); err != nil {
+		t.Fatalf("the check before the resume: %v", err)
+	}
 	if err := setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
 		t.Fatalf("turning the held, empty folder into a junction: %v", err)
 	}

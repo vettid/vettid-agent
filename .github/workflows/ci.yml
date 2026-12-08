@@ -150,7 +150,7 @@ jobs:
                    TestHooksOnlyWithTag TestLauncherDeps TestLauncherBuildIsGUI TestStartedImageMismatch TestCwdOtherCase \
                    TestSameList TestEnvBlock TestFrameCap TestValidSID TestHoldImage TestKnownSteps TestFinalReportFailure \
                    TestHoldFolder "TestHoldFolder/listable_true" "TestHoldFolder/listable_false" \
-                   TestCwdHeldByProgram TestCwdHandleFailure TestCwdJunctionAfterCheck TestCwdNoHandle \
+                   TestCwdHeldByProgram TestCwdHandleFailure TestCwdJunctionBeforeCheck TestCwdJunctionAfterCheck TestCwdNoHandle \
                    "TestLaunchRefusals/a_junction" "TestLaunchRefusals/under_a_junction" "TestLaunchRefusals/no_folder" \
                    "TestLaunchRefusals/a_junction_the_runner_cannot_open" "TestLaunchRefusals/under_a_junction_the_runner_cannot_open" \
                    "TestLaunchRefusals/a_folder_the_runner_cannot_open" "TestLaunchRefusals/the_key_path_taken" \

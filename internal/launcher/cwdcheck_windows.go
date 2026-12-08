@@ -23,6 +23,55 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// CwdBeforeResume checks the held folder just before the resume, through
+// the program's own hold, not by its path (the service's account is
+// granted nothing on a member's folder and holds no impersonation
+// privilege): it duplicates the handle the launcher put into the program
+// (rep.CwdHandle; proc needs PROCESS_DUP_HANDLE) and requires, through
+// it, a folder that is not a reparse point (FileAttributeTagInfo), whose
+// final path is still rep.CwdFinal by the system's case rule, and whose
+// volume serial number and file index are the report's. An in-place
+// junction is set on that same folder object, so it shows through the
+// handle; the folders above cannot become junctions or mount points while
+// they hold it (both need an empty folder), and the hold stops renames. A
+// change made after this check wins the race; the check after the resume
+// is for that. Any failure refuses the run as "the resume".
+func CwdBeforeResume(proc windows.Handle, rep *Report) error {
+	if rep.CwdHandle == 0 {
+		return errors.New("the report names no working-folder handle")
+	}
+	var h windows.Handle
+	if err := windows.DuplicateHandle(proc, windows.Handle(rep.CwdHandle), windows.CurrentProcess(), &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return fmt.Errorf("duplicating the program's working-folder handle: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	var tag struct{ FileAttributes, ReparseTag uint32 }
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
+		return fmt.Errorf("the working folder's attributes: %w", err)
+	}
+	if tag.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("the working folder is now a reparse point")
+	}
+	if tag.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return errors.New("the working-folder handle is not a folder")
+	}
+	final, err := finalPath(h)
+	if err != nil {
+		return err
+	}
+	if !sameOrdinalIgnoreCase(strings.TrimRight(final, `\`), strings.TrimRight(rep.CwdFinal, `\`)) {
+		return errors.New("the working folder's final path is not the one reported")
+	}
+	vol, idx, err := fileID(h)
+	if err != nil {
+		return fmt.Errorf("the working folder's identity: %w", err)
+	}
+	if vol != rep.CwdVolume || idx != rep.CwdIndex {
+		return errors.New("the working folder is not the one reported")
+	}
+	return nil
+}
+
 // CwdCheckLimit is how long the check after the resume waits for the
 // loader to set the program's working-folder handle.
 const CwdCheckLimit = 2 * time.Second
