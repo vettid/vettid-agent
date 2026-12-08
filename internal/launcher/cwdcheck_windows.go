@@ -358,7 +358,7 @@ func CwdAfterResume(proc, job windows.Handle, rep *Report) (workerDone <-chan st
 		}
 	}
 	if late != nil && late.err != nil {
-		err = fmt.Errorf("%w: %v", err, late.err)
+		err = fmt.Errorf("%w: %w", err, late.err)
 	}
 	return finished, err
 }
