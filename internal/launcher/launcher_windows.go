@@ -196,7 +196,8 @@ func (l *run) steps() int {
 		return ExitFailed
 	}
 	l.rep.CwdListable = granted&windows.FILE_LIST_DIRECTORY != 0
-	if l.rep.CwdID, err = fileID(l.cwd); !l.step(StepCwd, err) {
+	if l.rep.CwdID, err = fileID(l.cwd); err != nil {
+		l.step(StepCwd, fmt.Errorf("the folder's id: %w", err))
 		return ExitFailed
 	}
 	if l.c.ReadOnly {

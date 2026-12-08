@@ -587,6 +587,7 @@ func (p *pipeServer) Read(b []byte) (int, error) {
 
 // launch is one start of the launcher.
 type launch struct {
+	program  string // the program's image
 	pi       windows.ProcessInformation
 	job      windows.Handle
 	out      *os.File // the program's (and the launcher's) standard output and error
@@ -625,7 +626,10 @@ type runOpts struct {
 func (w *world) start(o runOpts) *launch {
 	t := w.t
 	t.Helper()
-	l := &launch{}
+	l := &launch{program: w.program}
+	if o.program != "" {
+		l.program = o.program
+	}
 	rp := w.pipe(true, fmt.Sprintf("D:P(A;;FA;;;%s)(A;;0x100002;;;%s)", w.service, w.logon))
 	var sp *pipeServer
 	program := w.program
@@ -959,7 +963,7 @@ func (w *world) finishAfter(l *launch, after func()) programFacts {
 		t.Errorf("the program in the job: %d, %v", in, e)
 	}
 	var fi windows.ByHandleFileInformation
-	if f, err := os.Open(w.program); err == nil {
+	if f, err := os.Open(l.program); err == nil {
 		_ = windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &fi)
 		f.Close()
 	}
