@@ -55,17 +55,19 @@ const (
 	lgIncludeIndirect = 1
 
 	// OSVERSIONINFOEX.wProductType: only these two are allowed.
-	verNTWorkstation = 1
-	verNTServer      = 3
+	verNTWorkstation      = 1
+	verNTDomainController = 2
+	verNTServer           = 3
 )
 
 // ErrDomainController is returned on a domain controller, and on any
 // computer whose product type is not a workstation or a server (a failed
-// read included). On a domain controller the account calls act on the
-// domain's directory, so a runner would be a domain account valid on
-// every computer of the domain, and two domain controllers with the same
-// pairing name would share one. Runners are not supported there.
-var ErrDomainController = errors.New("runner accounts are not supported on a domain controller, or this computer's type could not be read")
+// read included); the error wrapping it says which. On a domain
+// controller the account calls act on the domain's directory, so a
+// runner would be a domain account valid on every computer of the
+// domain, and two domain controllers with the same pairing name would
+// share one. Runners are not supported there.
+var ErrDomainController = errors.New("runner accounts are supported only on a workstation or a member or standalone server")
 
 // productType reads this computer's product type; a variable so the
 // domain-controller gate can be tested.
@@ -75,12 +77,22 @@ var productType = func() byte { return windows.RtlGetVersion().ProductType }
 // standalone server. A domain controller (2), and any other value (a
 // version read that failed leaves 0), is refused.
 func refuseDomainController() error {
-	switch productType() {
+	switch pt := productType(); pt {
 	case verNTWorkstation, verNTServer:
 		return nil
+	case verNTDomainController:
+		return fmt.Errorf("%w (this computer is a domain controller)", ErrDomainController)
+	default:
+		return fmt.Errorf("%w (this computer's product type is %d)", ErrDomainController, pt)
 	}
-	return ErrDomainController
 }
+
+// enabledFlags are an account's flags with it enabled and unlocked.
+func enabledFlags(f uint32) uint32 { return f &^ (ufAccountDisable | ufLockout) }
+
+// disabledFlags are an account's flags with it disabled. The lockout
+// flag is cleared, never set (NetUserSetInfo refuses to set it).
+func disabledFlags(f uint32) uint32 { return (f | ufAccountDisable) &^ ufLockout }
 
 var (
 	modnetapi32                = windows.NewLazySystemDLL("netapi32.dll")
@@ -202,7 +214,7 @@ func setUp(name string) (*Account, error) {
 	if p := r.Problems(); len(p) > 0 {
 		return nil, fmt.Errorf("runner %s read back wrong: %v", name, p)
 	}
-	if err := setFlags(name, info.flags&^(ufAccountDisable|ufLockout)); err != nil {
+	if err := setFlags(name, enabledFlags(info.flags)); err != nil {
 		return nil, err
 	}
 	r, err = Check(name)
@@ -212,7 +224,7 @@ func setUp(name string) (*Account, error) {
 	if err != nil {
 		// Disabled again before anything else, so a failed cleanup
 		// never leaves it enabled.
-		if derr := setFlags(name, (info.flags|ufAccountDisable)&^ufLockout); derr != nil {
+		if derr := setFlags(name, disabledFlags(info.flags)); derr != nil {
 			return nil, errors.Join(err, fmt.Errorf("disabling runner %s again: %w", name, derr))
 		}
 		return nil, err
@@ -251,7 +263,7 @@ func removeByName(name string) error {
 		return fmt.Errorf("removing runner %s: %w", name, err)
 	}
 	if found {
-		if err := setFlags(name, (info.flags|ufAccountDisable)&^ufLockout); err != nil {
+		if err := setFlags(name, disabledFlags(info.flags)); err != nil {
 			return fmt.Errorf("removing runner %s: disabling it first (nothing else changed): %w", name, err)
 		}
 		if err := removeAllRights(info.sid); err != nil {

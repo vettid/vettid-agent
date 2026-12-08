@@ -1,0 +1,458 @@
+//go:build windows
+
+package launcher
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// The working folder through the program's start (AGENT-SEPARATE-ACCOUNT
+// 0.1.7 §3 (c)): the program holds the folder the launcher held, and the
+// service's checks around the resume (cwdcheck_windows.go), with the test
+// playing the service. Elevated, in CI's launcher step.
+
+var procSuspendThread = windows.NewLazySystemDLL("kernel32.dll").NewProc("SuspendThread")
+
+// readList is read and list for the run's logon SID, inherited.
+func (w *world) readList() string {
+	return fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;%s)", w.logon)
+}
+
+// mustID is path's id (fileID), the path followed.
+func mustID(t *testing.T, path string) string {
+	t.Helper()
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(path), windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatalf("opening %s: %v", path, err)
+	}
+	defer windows.CloseHandle(h)
+	id, err := fileID(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// launched starts a run and requires the program started.
+func (w *world) launched(o runOpts) *launch {
+	w.t.Helper()
+	l := w.start(o)
+	if l.exitCode != ExitOK || l.final.Failed() != "" || l.final.PID == 0 {
+		w.t.Fatalf("launcher exit %d, report %+v", l.exitCode, l.final)
+	}
+	return l
+}
+
+// asService opens the program's process with exactly the service's entry
+// (ServiceOnProgramProcess), as the service: the test's user is the run's
+// service SID, and the open is made before SeDebugPrivilege is enabled,
+// so the process's list is what grants it.
+func asService(t *testing.T, l *launch) windows.Handle {
+	t.Helper()
+	h, err := windows.OpenProcess(ServiceOnProgramProcess, false, l.final.PID)
+	if err != nil {
+		t.Fatalf("opening the program with the service's entry %#x: %v", ServiceOnProgramProcess, err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(h) })
+	return h
+}
+
+// resumeAsService resumes the program's first thread through the
+// service's entry on it, requiring a suspend count of 1.
+func resumeAsService(t *testing.T, l *launch) {
+	t.Helper()
+	th, err := windows.OpenThread(ServiceOnProgramThread, false, l.final.TID)
+	if err != nil {
+		t.Fatalf("opening the program's thread with the service's entry: %v", err)
+	}
+	defer windows.CloseHandle(th)
+	if n, err := windows.ResumeThread(th); err != nil || n != 1 {
+		t.Fatalf("resuming the program: %d, %v", n, err)
+	}
+}
+
+// endJob ends the job, as the service does on a failed check before the
+// resume, and requires it emptied.
+func endJob(t *testing.T, l *launch) {
+	t.Helper()
+	if err := windows.TerminateJobObject(l.job, 1); err != nil {
+		t.Fatalf("TerminateJobObject: %v", err)
+	}
+	jobEnded(t, l)
+}
+
+// jobEnded requires the job emptied (CwdAfterResume ends it on a failure).
+func jobEnded(t *testing.T, l *launch) {
+	t.Helper()
+	if n := jobEmptied(t, l.job); n != 0 {
+		t.Errorf("%d processes left in the job", n)
+	}
+}
+
+// beforeResume runs the check before the resume; the service's duplicate
+// it returns is closed when the test ends, if not before.
+func beforeResume(t *testing.T, proc windows.Handle, rep *Report) (*HeldCwd, error) {
+	t.Helper()
+	c, err := CwdBeforeResume(proc, rep)
+	if c != nil {
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	return c, err
+}
+
+// removeJunction removes the junction left at dir, after the program.
+func removeJunction(t *testing.T, dir string) {
+	t.Cleanup(func() {
+		if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Logf("removing the junction %s: %v", dir, err)
+		}
+	})
+}
+
+// TestCwdHeldByProgram: after the launcher's exit, with the program still
+// suspended, a rename and a delete of the folder, a rename of its parent
+// and a POSIX-semantics rename over it are refused; the service's checks
+// pass through its own entry on the program's process; after the resume
+// the program's "." is the folder checked.
+func TestCwdHeldByProgram(t *testing.T) {
+	w := newWorld(t)
+	parent := filepath.Join(w.root, "p-"+randHex(t, 4))
+	w.mkdir(parent, w.readList())
+	dir := filepath.Join(parent, "cwd")
+	w.mkdir(dir, w.readList())
+	other := filepath.Join(parent, "other")
+	w.mkdir(other, w.readList())
+	id := mustID(t, dir)
+	l := w.launched(runOpts{cwd: dir})
+	if l.final.CwdID != id || l.final.CwdHandle == 0 {
+		t.Errorf("the report's folder %s (handle %#x), want %s", l.final.CwdID, l.final.CwdHandle, id)
+	}
+	for _, c := range []struct {
+		what string
+		do   func() error
+	}{
+		{"a rename of the folder", func() error { return os.Rename(dir, dir+"-moved") }},
+		{"a delete of the folder", func() error { return os.Remove(dir) }},
+		{"a rename of its parent", func() error { return os.Rename(parent, parent+"-moved") }},
+		{"a POSIX-semantics rename over it", func() error { return posixRenameOnto(other, dir) }},
+	} {
+		if err := c.do(); err == nil {
+			t.Errorf("%s with the program suspended: allowed", c.what)
+		} else {
+			t.Logf("%s with the program suspended: %v", c.what, err)
+		}
+	}
+	svc := asService(t, l)
+	held, err := beforeResume(t, svc, l.final)
+	if err != nil {
+		t.Fatalf("the check before the resume: %v", err)
+	}
+	// A report that names another folder, or another handle, is refused.
+	for what, change := range map[string]func(r *Report){
+		"another id":      func(r *Report) { r.CwdID = mustID(t, w.work) },
+		"no id":           func(r *Report) { r.CwdID = "" },
+		"a zero id":       func(r *Report) { r.CwdID = strings.Repeat("0", 16) + ":" + strings.Repeat("0", 32) },
+		"another path":    func(r *Report) { r.CwdFinal = w.work },
+		"the path's case": func(r *Report) { r.CwdFinal = strings.ToUpper(r.CwdFinal) },
+		"no handle":       func(r *Report) { r.CwdHandle = 0 },
+		"another handle":  func(r *Report) { r.CwdHandle += 4 },
+	} {
+		r := *l.final
+		change(&r)
+		if _, err := beforeResume(t, svc, &r); err == nil {
+			t.Errorf("the check before the resume, %s: passed", what)
+		}
+	}
+	var after error
+	f := w.finishAfter(l, func() { after = CwdAfterResume(svc, l.job, l.final) })
+	if after != nil {
+		t.Errorf("the check after the resume: %v", after)
+	}
+	if f.CwdID != id {
+		t.Errorf("the program's . is %s, want the folder checked %s", f.CwdID, id)
+	}
+	// The run's end check: the folder did not become a link.
+	if link, err := held.BecameLink(); err != nil || link {
+		t.Errorf("the end check: link %v, %v", link, err)
+	}
+}
+
+// TestCwdHandleFailure: a failed duplicate of the held folder into the
+// program (the hooks build's fault) is "the start": the program is ended,
+// not reported, never resumed, and the job is empty.
+func TestCwdHandleFailure(t *testing.T) {
+	w := newWorld(t)
+	l := w.start(runOpts{cwd: w.work, hooks: "cwd-handle-fail"})
+	if l.exitCode != ExitFailed || l.final.Failed() != StepCwdHandle || l.final.PID != 0 || l.final.CwdHandle != 0 {
+		t.Fatalf("exit %d, failed %q, pid %d, handle %#x; want exit %d at %q with no program", l.exitCode, l.final.Failed(), l.final.PID, l.final.CwdHandle, ExitFailed, StepCwdHandle)
+	}
+	if c := StepClass(l.final.Failed()); c != ClassStart {
+		t.Errorf("class %q, want %q", c, ClassStart)
+	}
+	last := l.final.Steps[len(l.final.Steps)-1]
+	if !strings.Contains(last.Error, "the program: ended") {
+		t.Errorf("the step's error %q does not say the program ended", last.Error)
+	}
+	if n := jobEmptied(t, l.job); n != 0 {
+		t.Errorf("%d processes left in the job", n)
+	}
+}
+
+// TestCwdJunctionBeforeCheck: an empty folder turned in place into a
+// junction (by an open with FILE_WRITE_ATTRIBUTES only) while the program
+// holds it is caught by the check before the resume, through the held
+// handle; the program is never resumed and the service ends the job.
+func TestCwdJunctionBeforeCheck(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "e-"+randHex(t, 4))
+	w.mkdir(dir, w.readList())
+	l := w.launched(runOpts{cwd: dir})
+	svc := asService(t, l)
+	if err := setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+		t.Fatalf("turning the held, empty folder into a junction: %v", err)
+	}
+	removeJunction(t, dir)
+	_, err := beforeResume(t, svc, l.final)
+	if err == nil || !strings.Contains(err.Error(), "reparse point") {
+		t.Errorf("the check before the resume: %v; want the junction refused", err)
+	}
+	// Never resumed: the first thread's suspend count is still 1.
+	th, terr := windows.OpenThread(ServiceOnProgramThread, false, l.final.TID)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	n, _, serr := procSuspendThread.Call(uintptr(th))
+	windows.CloseHandle(th)
+	if n != 1 {
+		t.Errorf("the program's suspend count %d (%v); want 1", int32(n), serr)
+	}
+	endJob(t, l)
+}
+
+// TestCwdJunctionAfterCheck: an empty folder turned in place into a
+// junction after the check before the resume is followed by the loader;
+// the check after the resume catches it, and the service ends the job.
+func TestCwdJunctionAfterCheck(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "e-"+randHex(t, 4))
+	w.mkdir(dir, w.readList())
+	l := w.launched(runOpts{cwd: dir})
+	svc := asService(t, l)
+	held, err := beforeResume(t, svc, l.final)
+	if err != nil {
+		t.Fatalf("the check before the resume: %v", err)
+	}
+	if err := setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+		t.Fatalf("turning the held, empty folder into a junction: %v", err)
+	}
+	removeJunction(t, dir)
+	resumeAsService(t, l)
+	start := time.Now()
+	err = CwdAfterResume(svc, l.job, l.final)
+	t.Logf("the check after the resume: %v, after %v", err, time.Since(start))
+	if err == nil || !strings.Contains(err.Error(), "not the folder held") {
+		t.Errorf("the check after the resume: %v; want the folder refused", err)
+	}
+	jobEnded(t, l)
+	// The run's end check, after the job ends: the folder became a link.
+	if link, err := held.BecameLink(); err != nil || !link {
+		t.Errorf("the end check: link %v, %v; want the change said", link, err)
+	}
+	_ = held.Close()
+}
+
+// TestCwdNoHandle: no working-folder handle within CwdCheckLimit (here the
+// program is never resumed, so its loader never sets one) fails the check
+// after the resume at the limit, and the check ends the job.
+func TestCwdNoHandle(t *testing.T) {
+	w := newWorld(t)
+	l := w.launched(runOpts{cwd: w.work})
+	svc := asService(t, l)
+	start := time.Now()
+	err := CwdAfterResume(svc, l.job, l.final)
+	took := time.Since(start)
+	if !errors.Is(err, errNoHandle) || took < CwdCheckLimit || took > CwdCheckLimit+time.Second {
+		t.Errorf("the check: %v after %v; want no handle at %v", err, took, CwdCheckLimit)
+	}
+	jobEnded(t, l)
+}
+
+// TestCwdChangedAtOnce: a program that changes its working folder before
+// the check after the resume reads it (here the check waits until the
+// program says it changed) is refused, and the error says why. The check
+// reads the folder as it is when read, so a program that changes folder
+// within about the first 2 ms is refused.
+func TestCwdChangedAtOnce(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "c-"+randHex(t, 4))
+	w.mkdir(dir, w.readList())
+	w.mkdir(filepath.Join(dir, "sub"), w.readList())
+	l := w.launched(runOpts{cwd: dir, extraEnv: map[string]string{chdirEnv: "sub"}})
+	svc := asService(t, l)
+	if _, err := beforeResume(t, svc, l.final); err != nil {
+		t.Fatalf("the check before the resume: %v", err)
+	}
+	resumeAsService(t, l)
+	said := make(chan string, 1)
+	go func() {
+		b := make([]byte, 64)
+		n, _ := l.out.Read(b)
+		said <- string(b[:n])
+	}()
+	select {
+	case s := <-said:
+		if !strings.HasPrefix(s, "changed") {
+			t.Fatalf("the program said %q", s)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the program did not say it changed its folder")
+	}
+	err := CwdAfterResume(svc, l.job, l.final)
+	t.Logf("the check after the program changed its folder: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "not the folder held") {
+		t.Errorf("the check: %v; want the run refused", err)
+	}
+	jobEnded(t, l)
+}
+
+// TestCwdProgramExited: a program that has exited before the check after
+// the resume reads its folder (here it exits at once, and the check runs
+// after its exit) is refused, and the error is ErrProgramExited, told
+// apart from a failed read.
+func TestCwdProgramExited(t *testing.T) {
+	w := newWorld(t)
+	l := w.launched(runOpts{cwd: w.work, extraEnv: map[string]string{exitEnv: "1"}})
+	svc := asService(t, l)
+	if _, err := beforeResume(t, svc, l.final); err != nil {
+		t.Fatalf("the check before the resume: %v", err)
+	}
+	resumeAsService(t, l)
+	if ev, err := windows.WaitForSingleObject(svc, 30000); err != nil || ev != windows.WAIT_OBJECT_0 {
+		t.Fatalf("the program did not exit: %d, %v", ev, err)
+	}
+	err := CwdAfterResume(svc, l.job, l.final)
+	t.Logf("the check after the program's exit: %v", err)
+	if !errors.Is(err, ErrProgramExited) {
+		t.Errorf("the check: %v; want %v", err, ErrProgramExited)
+	}
+	jobEnded(t, l)
+}
+
+// TestCwdWow64: a 32-bit program (this package's tests built for 386).
+// The check before the resume finds the 32-bit slot empty; the check after
+// it reads the 32-bit process parameters, which the 32-bit loader sets,
+// and sees the held folder; the program's "." is that folder. The native
+// slot is logged beside it.
+func TestCwdWow64(t *testing.T) {
+	w := newWorld(t)
+	prog := filepath.Join(w.bin, "program32.exe")
+	cmd := exec.Command("go", "test", "-c", "-o", prog, ".")
+	cmd.Env = append(os.Environ(), "GOARCH=386", "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building the 32-bit program: %v: %s", err, out)
+	}
+	l := w.launched(runOpts{cwd: w.work, program: prog})
+	svc := asService(t, l)
+	var wow bool
+	if err := windows.IsWow64Process(svc, &wow); err != nil || !wow {
+		t.Fatalf("the program is not a WoW64 process: %v, %v", wow, err)
+	}
+	if _, err := beforeResume(t, svc, l.final); err != nil {
+		t.Errorf("the check before the resume: %v", err)
+	}
+	var after error
+	f := w.finishAfter(l, func() {
+		after = CwdAfterResume(svc, l.job, l.final)
+		h32, e32 := curDirHandle32(svc)
+		hn, en := curDirHandleNative(svc)
+		t.Logf("after the check: the 32-bit slot %#x (%v), the native slot %#x (%v)", h32, e32, hn, en)
+	})
+	if after != nil {
+		t.Errorf("the check after the resume: %v", after)
+	}
+	if id := mustID(t, w.work); f.CwdID != id {
+		t.Errorf("the program's . is %s, want %s", f.CwdID, id)
+	}
+}
+
+// setJunction makes the existing, empty folder dir a mount point to
+// target in place (FSCTL_SET_REPARSE_POINT), through an open with access.
+func setJunction(dir, target string, access uint32) error {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(dir), access,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fmt.Errorf("opening it: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	sub := windows.StringToUTF16(`\??\` + target) // with its NUL
+	prn := windows.StringToUTF16(target)
+	path := append(append([]uint16{}, sub...), prn...)
+	buf := make([]byte, 16+2*len(path))
+	le := func(off int, v uint32, n int) {
+		for i := 0; i < n; i++ {
+			buf[off+i] = byte(v >> (8 * i))
+		}
+	}
+	le(0, 0xA0000003, 4)              // IO_REPARSE_TAG_MOUNT_POINT
+	le(4, uint32(8+2*len(path)), 2)   // ReparseDataLength
+	le(8, 0, 2)                       // SubstituteNameOffset
+	le(10, uint32(2*(len(sub)-1)), 2) // SubstituteNameLength
+	le(12, uint32(2*len(sub)), 2)     // PrintNameOffset
+	le(14, uint32(2*(len(prn)-1)), 2) // PrintNameLength
+	copy(buf[16:], unsafe.Slice((*byte)(unsafe.Pointer(&path[0])), 2*len(path)))
+	var n uint32
+	return windows.DeviceIoControl(h, 0x900a4 /* FSCTL_SET_REPARSE_POINT */, &buf[0], uint32(len(buf)), nil, 0, &n, nil)
+}
+
+// posixRenameOnto renames from onto to with FileRenameInfoEx,
+// FILE_RENAME_REPLACE_IF_EXISTS|FILE_RENAME_POSIX_SEMANTICS.
+func posixRenameOnto(from, to string) error {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(from), windows.DELETE|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fmt.Errorf("opening the source: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	name := windows.StringToUTF16(to)
+	// FILE_RENAME_INFO on 64-bit: Flags (4), pad (4), RootDirectory (8),
+	// FileNameLength (4), FileName.
+	buf := make([]byte, 20+2*len(name))
+	*(*uint32)(unsafe.Pointer(&buf[0])) = 0x1 | 0x2 // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+	*(*uint32)(unsafe.Pointer(&buf[16])) = uint32(2 * (len(name) - 1))
+	copy(buf[20:], unsafe.Slice((*byte)(unsafe.Pointer(&name[0])), 2*len(name)))
+	return windows.SetFileInformationByHandle(h, 22 /* FileRenameInfoEx */, &buf[0], uint32(len(buf)))
+}
+
+// TestCwdRightsRefused: a folder whose traverse right the runner has only
+// through CONSOLE LOGON (deny-only in the program's token) is held by the
+// launcher, but the program's token is not granted ProgramFolderRights,
+// so the run is refused at cwd_rights ("an access list") before the
+// program exists.
+func TestCwdRightsRefused(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "console-traverse")
+	w.mkdir(dir, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x120089;;;%s)(A;OICI;0x20;;;S-1-2-1)", w.logon))
+	l := w.start(runOpts{cwd: dir})
+	if l.exitCode != ExitFailed || l.final.Failed() != StepCwdRights || l.final.PID != 0 {
+		t.Fatalf("exit %d, failed %q, pid %d; want exit %d at %q with no program", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, StepCwdRights)
+	}
+	if c := StepClass(StepCwdRights); c != ClassAccessList {
+		t.Errorf("class %q, want %q", c, ClassAccessList)
+	}
+	if n := jobEmptied(t, l.job); n != 0 {
+		t.Errorf("%d processes left in the job", n)
+	}
+}

@@ -125,9 +125,26 @@ jobs:
           for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
                    TestRemoveRightsOfRemovedSID TestGroupNameNotAdopted TestRunnerRightsPinned \
-                   TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName; do
+                   TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName TestFlagMasks; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
+      # a throwaway runner signed in by batch, the launcher started on its
+      # token with the service's pipes and job played by the test, and the
+      # program checked: its lists, its restricted token, its folder, an
+      # env secret, the runner-owned key file, the read-only check and the
+      # refusals. Only in this step, which fails unless each test passed.
+      - name: launcher tests, verbose, with test users
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          # (measurement branch) only the M1 and M2 measurements; their
+          # MEASURE lines are the result.
+          go test -count=1 -v -timeout 40m -run 'TestMeasureM1' ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
+          grep "MEASURE" "$RUNNER_TEMP/launcher.txt" || true
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway
       # users and groups and a transient systemd socket unit, removed in
       # cleanup. The step fails unless each root test passed (not skipped).

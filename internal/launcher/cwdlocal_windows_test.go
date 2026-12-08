@@ -1,0 +1,194 @@
+//go:build windows
+
+package launcher
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// TestCwdChecksAsThisUser (any user): the service's two checks against a
+// real child, started here (as this user) suspended in a folder, with the
+// folder's held handle duplicated into it as the launcher does and this
+// process's own handle closed. For the test binary and for it built for
+// 386 (a WoW64 child): both checks pass on a plain folder; a junction set
+// in place before the check before the resume is refused there; one set
+// after it is refused by the check after the resume, which ends the job.
+// The end check, after the job ends, says the folder became a link only
+// in that last case.
+func TestCwdChecksAsThisUser(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bins := map[string]string{"native": self}
+	if testing.Short() {
+		t.Log("-short: the 386 child is not built")
+	} else {
+		p := filepath.Join(t.TempDir(), "program32.exe")
+		cmd := exec.Command("go", "test", "-c", "-o", p, ".")
+		cmd.Env = append(os.Environ(), "GOARCH=386", "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("building the 386 program: %v: %s", err, out)
+		}
+		bins["386"] = p
+	}
+	for arch, bin := range bins {
+		for _, junction := range []string{"none", "before the check", "after the check"} {
+			t.Run(arch+" junction "+junction, func(t *testing.T) {
+				root := longTempDir(t)
+				dir := filepath.Join(root, "cwd")
+				target := filepath.Join(root, "elsewhere")
+				for _, d := range []string{dir, target} {
+					if err := os.Mkdir(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				proc, th, job, rep := startHolding(t, tok, bin, dir)
+				if junction == "before the check" {
+					if err := setJunction(dir, target, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+						t.Fatal(err)
+					}
+					removeAfter(t, job, proc, dir)
+				}
+				held, err := beforeResume(t, proc, rep)
+				if junction == "before the check" {
+					if err == nil || !strings.Contains(err.Error(), "reparse point") {
+						t.Errorf("the check before the resume: %v; want the junction refused", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("the check before the resume: %v", err)
+				}
+				if junction == "after the check" {
+					if err := setJunction(dir, target, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+						t.Fatal(err)
+					}
+					removeAfter(t, job, proc, dir)
+				}
+				if n, err := windows.ResumeThread(th); err != nil || n != 1 {
+					t.Fatalf("ResumeThread: %d, %v", n, err)
+				}
+				err = CwdAfterResume(proc, job, rep)
+				t.Logf("the check after the resume: %v", err)
+				if junction == "none" && err != nil {
+					t.Errorf("the check after the resume: %v", err)
+				}
+				if junction == "after the check" {
+					if err == nil || !strings.Contains(err.Error(), "not the folder held") {
+						t.Errorf("the check after the resume: %v; want the folder refused", err)
+					}
+					if ev, err := windows.WaitForSingleObject(proc, 5000); err != nil || ev != windows.WAIT_OBJECT_0 {
+						t.Errorf("the job was not ended: %d, %v", ev, err)
+					}
+				}
+				// The run's end check, after the job ends.
+				_ = windows.TerminateJobObject(job, 1)
+				_, _ = windows.WaitForSingleObject(proc, 5000)
+				link, err := held.BecameLink()
+				if err != nil || link != (junction == "after the check") {
+					t.Errorf("the end check: link %v, %v", link, err)
+				}
+				_ = held.Close()
+			})
+		}
+	}
+}
+
+// removeAfter removes the junction at dir once the child is gone (it
+// holds the folder, so not before).
+func removeAfter(t *testing.T, job, proc windows.Handle, dir string) {
+	t.Cleanup(func() {
+		_ = windows.TerminateJobObject(job, 1)
+		_, _ = windows.WaitForSingleObject(proc, 5000)
+		if err := os.Remove(dir); err != nil {
+			t.Errorf("removing the junction: %v", err)
+		}
+	})
+}
+
+// startHolding starts bin as this user, suspended, in dir, in a
+// kill-on-close job, holds dir and duplicates the hold into it as the
+// launcher does (ProgramFolderRights, its own handle closed), and returns
+// the child's process (with the service's rights), thread, job and the
+// report's working-folder fields.
+func startHolding(t *testing.T, tok windows.Token, bin, dir string) (windows.Handle, windows.Handle, windows.Handle, *Report) {
+	t.Helper()
+	h, final, _, err := holdFolder(dir, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	id, err := fileID(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(job) })
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		t.Fatal(err)
+	}
+	env := envFor(map[string]string{"SystemRoot": os.Getenv("SystemRoot"), programEnv: "1"})
+	app, _ := windows.UTF16PtrFromString(bin)
+	cl, _ := windows.UTF16FromString(`"` + bin + `"`)
+	wd, _ := windows.UTF16PtrFromString(final)
+	si := &windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcess(app, &cl[0], nil, nil, false,
+		windows.CREATE_SUSPENDED|windows.DETACHED_PROCESS|windows.CREATE_UNICODE_ENVIRONMENT, &env[0], wd, si, &pi); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		windows.CloseHandle(pi.Thread)
+		windows.CloseHandle(pi.Process)
+	})
+	if err := windows.AssignProcessToJobObject(job, pi.Process); err != nil {
+		t.Fatal(err)
+	}
+	var dup windows.Handle
+	if err := windows.DuplicateHandle(windows.CurrentProcess(), h, pi.Process, &dup, ProgramFolderRights, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	proc, err := windows.OpenProcess(ServiceOnProgramProcess, false, pi.ProcessId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(proc) })
+	return proc, pi.Thread, job, &Report{CwdFinal: final, CwdID: id, CwdHandle: uint64(dup)}
+}
+
+// longTempDir is t.TempDir() by its long path: TEMP may be given by a
+// short (8.3) name, which the hold refuses, as the final path differs.
+func longTempDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	p, err := windows.UTF16FromString(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetLongPathName(&p[0], &buf[0], uint32(len(buf)))
+	if err != nil || int(n) >= len(buf) {
+		t.Fatalf("GetLongPathName %s: %d, %v", d, n, err)
+	}
+	return windows.UTF16ToString(buf[:n])
+}
