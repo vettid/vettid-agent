@@ -29,10 +29,9 @@ var (
 )
 
 const (
-	disableMaxPrivilege    = 0x1        // CreateRestrictedToken's DISABLE_MAX_PRIVILEGE
-	securityIdentification = 0x00010000 // SECURITY_IDENTIFICATION, for CreateFile with SECURITY_SQOS_PRESENT
-	maximumAllowed         = 0x02000000
-	consoleLogonSID        = "S-1-2-1"
+	disableMaxPrivilege = 0x1 // CreateRestrictedToken's DISABLE_MAX_PRIVILEGE
+	maximumAllowed      = 0x02000000
+	consoleLogonSID     = "S-1-2-1"
 
 	// ownTokenRights are the rights of the launcher's own token handle,
 	// opened before its lock (§3 (f)): CreateRestrictedToken and
@@ -319,14 +318,31 @@ func uniqueHandles(hs []windows.Handle) []windows.Handle {
 	return out
 }
 
-// openPipe opens a run pipe with exactly rights, for identification only.
+// openPipe opens a run pipe with exactly rights, for identification
+// only (§3 (f)). It calls NtCreateFile, not CreateFile: CreateFile adds
+// FILE_READ_ATTRIBUTES (and SYNCHRONIZE) to every open, which the report
+// pipe's write-only entry (FILE_WRITE_DATA|SYNCHRONIZE) does not grant,
+// so the open would be refused (measured on windows-2025).
 func openPipe(name string, rights uint32) (windows.Handle, error) {
-	p, err := windows.UTF16PtrFromString(name)
+	rest, ok := strings.CutPrefix(name, `\\.\pipe\`)
+	if !ok || rest == "" || strings.ContainsAny(rest, `\/`) {
+		return 0, fmt.Errorf("%q is not a local pipe name", name)
+	}
+	path, err := windows.NewNTUnicodeString(`\Device\NamedPipe\` + rest)
 	if err != nil {
 		return 0, err
 	}
-	return windows.CreateFile(p, rights, 0, nil, windows.OPEN_EXISTING,
-		windows.SECURITY_SQOS_PRESENT|securityIdentification, 0)
+	qos := windows.SECURITY_QUALITY_OF_SERVICE{ImpersonationLevel: windows.SecurityIdentification}
+	qos.Length = uint32(unsafe.Sizeof(qos))
+	oa := windows.OBJECT_ATTRIBUTES{ObjectName: path, Attributes: windows.OBJ_CASE_INSENSITIVE, SecurityQoS: &qos}
+	oa.Length = uint32(unsafe.Sizeof(oa))
+	var h windows.Handle
+	var iosb windows.IO_STATUS_BLOCK
+	if err := windows.NtCreateFile(&h, rights, &oa, &iosb, nil, 0, 0, windows.FILE_OPEN,
+		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0); err != nil {
+		return 0, fmt.Errorf("NtCreateFile: %w", err)
+	}
+	return h, nil
 }
 
 // handleWriter writes all of b to a pipe handle.
