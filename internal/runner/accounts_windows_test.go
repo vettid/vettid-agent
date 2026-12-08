@@ -295,7 +295,12 @@ func TestDomainControllerRefused(t *testing.T) {
 		productType = orig
 		for slot := 1; slot <= Slots; slot++ {
 			name, _ := Name(n, slot)
-			if _, found, _ := localUser(name); found {
+			_, found, err := localUser(name)
+			if err != nil {
+				t.Errorf("reading %s back after the gate: %v", name, err)
+				continue
+			}
+			if found {
 				t.Errorf("the gate let %s be made", name)
 				if err := removeByName(name); err != nil {
 					t.Errorf("removing %s: %v", name, err)
@@ -449,6 +454,21 @@ func TestReportProblems(t *testing.T) {
 	} {
 		if len(c.r.Problems()) == 0 {
 			t.Errorf("%s: no problem found", c.what)
+		}
+	}
+}
+
+// TestFlagMasks: enabling clears the disabled and lockout flags and
+// keeps the rest; disabling sets the disabled flag, clears lockout and
+// keeps the rest.
+func TestFlagMasks(t *testing.T) {
+	keep := uint32(ufScript | ufDontExpirePasswd)
+	for _, f := range []uint32{0, keep, keep | ufAccountDisable, keep | ufLockout, keep | ufAccountDisable | ufLockout} {
+		if got := enabledFlags(f); got != f&keep {
+			t.Errorf("enabledFlags(%#x) = %#x, want %#x", f, got, f&keep)
+		}
+		if got := disabledFlags(f); got != f&keep|ufAccountDisable {
+			t.Errorf("disabledFlags(%#x) = %#x, want %#x", f, got, f&keep|ufAccountDisable)
 		}
 	}
 }

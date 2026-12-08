@@ -125,8 +125,41 @@ jobs:
           for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
                    TestRemoveRightsOfRemovedSID TestGroupNameNotAdopted TestRunnerRightsPinned \
-                   TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName; do
+                   TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName TestFlagMasks; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+      # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
+      # a throwaway runner signed in by batch, the launcher started on its
+      # token with the service's pipes and job played by the test, and the
+      # program checked: its lists, its restricted token, its folder, an
+      # env secret, the runner-owned key file, the read-only check and the
+      # refusals. Only in this step, which fails unless each test passed.
+      - name: launcher tests, verbose, with test users
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
+          go test -count=1 -v -run 'TestLauncherDeps|TestLauncherBuildIsGUI' . | tee -a "$RUNNER_TEMP/launcher.txt"
+          for t in TestLaunch TestLaunchEnvSecret TestLaunchKeyFile TestLaunchReadOnly TestLaunchRefusals \
+                   TestOwnTokenLock TestHandleListKeepsOut TestReadOnlyUsesProgramToken TestReadBackFailure TestSecretRefusals \
+                   "TestSecretRefusals/no_value" "TestSecretRefusals/65536_bytes" "TestSecretRefusals/65535_bytes" \
+                   "TestSecretRefusals/not_UTF-8" "TestSecretRefusals/a_NUL" \
+                   TestHooksOnlyWithTag TestLauncherDeps TestLauncherBuildIsGUI TestStartedImageMismatch TestCwdOtherCase \
+                   TestSameList TestEnvBlock TestFrameCap TestValidSID TestHoldImage TestKnownSteps TestFinalReportFailure \
+                   TestHoldFolder "TestHoldFolder/listable_true,_duplicate_0x1000a0" "TestHoldFolder/listable_false,_duplicate_0x1000a0" "TestHoldFolder/listable_true,_duplicate_0x100000" TestCwdRightsRefused \
+                   TestCwdHeldByProgram TestCwdHandleFailure TestCwdJunctionBeforeCheck TestCwdJunctionAfterCheck TestCwdNoHandle \
+                   TestCwdChangedAtOnce TestCwdProgramExited TestCwdWow64 TestCwdSharedMemberFolder TestHoldEntry TestCwdEntryHeld "TestHoldEntry/not_listable" "TestHoldEntry/empty" "TestHoldEntry/a_file_and_a_subfolder" "TestHoldEntry/files_only" "TestHoldEntry/a_subfolder_passed_over" "TestCwdEntryHeld/a_subfolder_and_a_file" "TestCwdEntryHeld/a_file_only" "TestHoldEntry/a_subfolder_open_for_delete,_then_another" "TestHoldEntry/a_file_open_for_delete,_then_another" "TestHoldEntry/only_an_entry_open_for_delete" "TestHoldEntry/every_entry_open_for_delete_or_delete_pending" "TestHoldEntry/busy_entries_and_a_free_one" "TestHoldEntry/busy_entries_and_a_denied_one" "TestHoldEntry/busy,_denied_and_a_free_one" "TestHoldEntry/every_entry_denied" "TestHoldEntry/denied_entries_and_a_junction" "TestHoldEntry/busy_entries_and_a_junction" TestCwdEntriesBusy TestCwdEntriesDenied "TestCwdEntriesDenied/all_denied" "TestCwdEntriesDenied/busy_and_denied" "TestCwdEntryHeld/busy_entries_and_a_free_file" TestCwdVolumeRoot TestCwdEntryFaults "TestCwdEntryFaults/cwd-list-fail" "TestCwdEntryFaults/list-not-found" "TestCwdEntryFaults/entry-access-fail" TestHoldEntryAccessCheck TestTryEntryReparse TestHoldEntryAllBusyAtCap TestHoldEntryLinksFirst TestMemberText "TestCwdDeadlineAsThisUser/finished_in_time,_handed_over_late" TestBecameLinkOtherTag TestCwdJobEndFails TestCwdReasonListability "TestCwdDeadlineAsThisUser/an_exit_finished_late" "TestHoldEntry/only_a_file_with_a_delete_pending" "TestHoldEntry/a_run_of_busy_entries,_then_a_free_one" "TestHoldEntry/a_junction_passed_over" "TestHoldEntry/only_a_junction" "TestHoldEntry/.git_before_the_others" "TestHoldEntry/a_rebuilt_folder_after_the_others" "TestHoldEntry/a_rebuilt_folder_before_a_file" TestEntryOrder TestRedirects TestHoldEntryListing TestCwdEmptyFolderLinks TestCwdDeadlineAsThisUser "TestCwdDeadlineAsThisUser/finished_late_true" "TestCwdDeadlineAsThisUser/finished_late_false" TestCwdEntryHardLink "TestCwdEntryHardLink/outside_name_first_true" "TestCwdEntryHardLink/outside_name_first_false" \
+                   TestCwdHookAsThisUser "TestCwdHookAsThisUser/changes_its_folder" "TestCwdHookAsThisUser/exits" TestFolderOfHandle TestValidFileID TestCwdChecksAsThisUser \
+                   "TestCwdChecksAsThisUser/native_junction_none" "TestCwdChecksAsThisUser/native_junction_before_the_check" "TestCwdChecksAsThisUser/native_junction_after_the_check" \
+                   "TestCwdChecksAsThisUser/386_junction_none" "TestCwdChecksAsThisUser/386_junction_before_the_check" "TestCwdChecksAsThisUser/386_junction_after_the_check" \
+                   "TestLaunchRefusals/a_junction" "TestLaunchRefusals/under_a_junction" "TestLaunchRefusals/no_folder" \
+                   "TestLaunchRefusals/a_junction_the_runner_cannot_open" "TestLaunchRefusals/under_a_junction_the_runner_cannot_open" \
+                   "TestLaunchRefusals/a_folder_the_runner_cannot_open" "TestLaunchRefusals/the_key_path_taken" \
+                   TestLauncherIsGUI TestNoArgsExits2 TestPipeOpenExact TestListsPinned TestParseArgs TestReportRoundTrip TestReportRefused TestStepClass; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/launcher.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway
       # users and groups and a transient systemd socket unit, removed in
