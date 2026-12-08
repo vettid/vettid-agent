@@ -30,12 +30,13 @@ import (
 func TestMeasureCwdRace2(t *testing.T) {
 	w := newWorld(t)
 	const runs = 200
-	for _, design := range []string{"c", "e"} {
+	for _, design := range []string{"e"} { // c measured at ac4c11b (CI run 47971118431)
 		for _, racerAt := range []string{"before the check", "after the check"} {
 			var caught, landed, stayed, other int
 			var eCaught, eMissed, eNoHandle, eFileFirst int
 			var eLatency []time.Duration
 			slotKept := map[string]int{}
+			eErrs := map[string]int{}
 			samples := 0
 			for i := 0; i < runs; i++ {
 				dir := filepath.Join(w.root, "r2-"+randHex(t, 4))
@@ -89,18 +90,20 @@ func TestMeasureCwdRace2(t *testing.T) {
 							if err := windows.DuplicateHandle(proc, h, windows.CurrentProcess(), &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
 								continue
 							}
-							var fi windows.ByHandleFileInformation
-							ierr := windows.GetFileInformationByHandle(dup, &fi)
+							// The loader's handle holds no FILE_READ_ATTRIBUTES (measured
+							// at ac4c11b), so the check compares its final path, which
+							// needs no access right, with the held folder's.
+							got, perr := finalPath(dup)
 							windows.CloseHandle(dup)
-							if ierr != nil {
+							if perr != nil {
+								eErrs[perr.Error()]++
 								continue
 							}
 							eLatency = append(eLatency, time.Since(resumed))
-							got := fmt.Sprintf("%08x:%08x%08x reparse=%v", fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow, fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0)
 							if _, err := os.Stat(filepath.Join(w.writable, relName)); err == nil {
 								eFileFirst++
 							}
-							if got != held {
+							if !strings.EqualFold(strings.TrimRight(got, `\`), dir) {
 								eCaught++
 							} else {
 								eMissed++
@@ -152,6 +155,7 @@ func TestMeasureCwdRace2(t *testing.T) {
 			if design == "e" {
 				line += fmt.Sprintf("; after-start check: caught %d, missed %d, no handle read %d, relative file already in the target at the check %d; latency from resume %s",
 					eCaught, eMissed, eNoHandle, eFileFirst, latencies(eLatency))
+				line += fmt.Sprintf("; path read errors %v", eErrs)
 			}
 			t.Log(line)
 		}
