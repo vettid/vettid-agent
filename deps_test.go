@@ -130,7 +130,9 @@ func TestLauncherBuildIsGUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rest, ok := strings.Cut(string(b), "\nlauncher:\n")
+	// A Windows checkout may have CRLF line endings.
+	mk := strings.ReplaceAll(string(b), "\r\n", "\n")
+	_, rest, ok := strings.Cut(mk, "\nlauncher:\n")
 	recipe, _, _ := strings.Cut(rest, "\n\n")
 	if !ok || !strings.Contains(recipe, `-ldflags "-H=windowsgui"`) || !strings.Contains(recipe, "./cmd/vettid-agent-launcher") {
 		t.Fatalf("the Makefile's launcher target does not build ./cmd/vettid-agent-launcher with -H=windowsgui: %q", recipe)
