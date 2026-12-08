@@ -74,6 +74,30 @@ func TestMeasureCwdHold(t *testing.T) {
 			})
 		}
 	}
+	// Case 4 again, (a): where does the program work once the held folder
+	// is a junction? It opens "." following links and makes a file by a
+	// relative name.
+	t.Run("a 4 junction in place, followed", func(t *testing.T) {
+		w := w.on(t)
+		m := func(f string, a ...any) { t.Logf("MEASURE [a] [4 followed] "+f, a...) }
+		dir := filepath.Join(w.root, "j-"+randHex(t, 4))
+		w.mkdir(dir, list(w.logon))
+		held := folderID(dir)
+		l := w.start(runOpts{cwd: dir, extraEnv: map[string]string{"VETTID_MEASURE_VARIANT": "a", "VETTID_MEASURE_FOLLOW": "1"}})
+		m("launcher exit %d, program pid %d; held folder %s; writable %s", l.exitCode, l.final.PID, held, folderID(w.writable))
+		if l.final.PID == 0 {
+			return
+		}
+		m("set a junction on the held folder itself (to writable), FILE_WRITE_ATTRIBUTES only: %s", errText(setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)))
+		code, out := resumeAndRead(t, l)
+		m("program exit %#x, output %s", code, out)
+		ents, _ := os.ReadDir(w.writable)
+		var names []string
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+		m("writable now holds: %v", names)
+	})
 	// (b): a second run in the same folder while the first program holds
 	// it with share READ only; the second program makes a file there.
 	t.Run("b second run in the same folder", func(t *testing.T) {

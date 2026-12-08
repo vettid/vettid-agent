@@ -68,8 +68,10 @@ type programFacts struct {
 	TokenList     string   `json:"token_list"`
 	DefaultList   string   `json:"default_list"`
 	Cwd           string   `json:"cwd"`
-	CwdID         string   `json:"cwd_id"`            // volume serial and file index of the folder "." opens
-	Created       string   `json:"created,omitempty"` // (measurement branch) a file made in the folder
+	CwdID         string   `json:"cwd_id"`               // volume serial and file index of the folder "." opens
+	CwdFollow     string   `json:"cwd_follow,omitempty"` // "." opened following links
+	RelFile       string   `json:"rel_file,omitempty"`   // the final path of a file made by a relative name
+	Created       string   `json:"created,omitempty"`    // (measurement branch) a file made in the folder
 	SecretHash    string   `json:"secret_hash,omitempty"`
 	SecretPresent bool     `json:"secret_present"`
 	KeyHash       string   `json:"key_hash,omitempty"`
@@ -121,6 +123,27 @@ func programMain() int {
 	}
 	f.Cwd, _ = os.Getwd()
 	f.CwdID = folderID(".")
+	if os.Getenv("VETTID_MEASURE_FOLLOW") == "1" {
+		if p, err := windows.UTF16PtrFromString("."); err == nil {
+			if h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err != nil {
+				f.CwdFollow = "open: " + err.Error()
+			} else {
+				var fi windows.ByHandleFileInformation
+				_ = windows.GetFileInformationByHandle(h, &fi)
+				final, _ := finalPath(h)
+				f.CwdFollow = fmt.Sprintf("%08x:%08x%08x attrs %#x %s", fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow, fi.FileAttributes, final)
+				windows.CloseHandle(h)
+			}
+		}
+		name := fmt.Sprintf("rel-%d.txt", os.Getpid())
+		if fl, err := os.Create(name); err != nil {
+			f.RelFile = "create: " + err.Error()
+		} else {
+			final, err := finalPath(windows.Handle(fl.Fd()))
+			f.RelFile = final + " " + errText(err)
+			fl.Close()
+		}
+	}
 	if os.Getenv("VETTID_MEASURE_CREATE") == "1" {
 		name := fmt.Sprintf("created-%d.txt", os.Getpid())
 		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
