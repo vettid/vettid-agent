@@ -216,7 +216,7 @@ func TestHoldFolder(t *testing.T) {
 	}
 	for _, listable := range []bool{true, false} {
 		t.Run(fmt.Sprintf("listable %v", listable), func(t *testing.T) {
-			parent := filepath.Join(t.TempDir(), "p")
+			parent := filepath.Join(longTempDir(t), "p")
 			dir := filepath.Join(parent, "cwd")
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
@@ -285,7 +285,7 @@ func TestFolderOfHandle(t *testing.T) {
 	if _, err := folderOfHandle(windows.CurrentProcess(), r); err == nil || !strings.Contains(err.Error(), "not a disk file") {
 		t.Errorf("a pipe handle: %v", err)
 	}
-	dir := t.TempDir()
+	dir := longTempDir(t)
 	h, err := openNoFollow(dir, FolderHoldRights, folderHoldShare)
 	if err != nil {
 		t.Fatal(err)

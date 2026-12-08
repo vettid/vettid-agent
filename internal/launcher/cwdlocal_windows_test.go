@@ -45,7 +45,7 @@ func TestCwdChecksAsThisUser(t *testing.T) {
 	for arch, bin := range bins {
 		for _, junction := range []string{"none", "before the check", "after the check"} {
 			t.Run(arch+" junction "+junction, func(t *testing.T) {
-				root := t.TempDir()
+				root := longTempDir(t)
 				dir := filepath.Join(root, "cwd")
 				target := filepath.Join(root, "elsewhere")
 				for _, d := range []string{dir, target} {
@@ -164,4 +164,21 @@ func startHolding(t *testing.T, tok windows.Token, bin, dir string) (windows.Han
 	}
 	t.Cleanup(func() { windows.CloseHandle(proc) })
 	return proc, pi.Thread, job, &Report{CwdFinal: final, CwdID: id, CwdHandle: uint64(dup)}
+}
+
+// longTempDir is t.TempDir() by its long path: TEMP may be given by a
+// short (8.3) name, which the hold refuses, as the final path differs.
+func longTempDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	p, err := windows.UTF16FromString(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetLongPathName(&p[0], &buf[0], uint32(len(buf)))
+	if err != nil || int(n) >= len(buf) {
+		t.Fatalf("GetLongPathName %s: %d, %v", d, n, err)
+	}
+	return windows.UTF16ToString(buf[:n])
 }
