@@ -4,6 +4,7 @@ package launcher
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -128,7 +129,7 @@ func removeAfter(t *testing.T, job, proc windows.Handle, dir string) {
 // report's working-folder fields.
 func startHolding(t *testing.T, tok windows.Token, bin, dir string, extra map[string]string) (windows.Handle, windows.Handle, windows.Handle, *Report) {
 	t.Helper()
-	h, final, _, err := holdFolder(dir, tok)
+	h, final, granted, err := holdFolder(dir, tok)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +180,22 @@ func startHolding(t *testing.T, tok windows.Token, bin, dir string, extra map[st
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { windows.CloseHandle(proc) })
-	return proc, pi.Thread, job, &Report{CwdFinal: final, CwdID: id, CwdHandle: uint64(dup)}
+	rep := &Report{CwdFinal: final, CwdID: id, CwdHandle: uint64(dup)}
+	e, none, err := holdEntry(h, tok, granted&windows.FILE_LIST_DIRECTORY != 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep.CwdEntryNone = none
+	if e != nil {
+		var edup windows.Handle
+		err := windows.DuplicateHandle(windows.CurrentProcess(), e.h, pi.Process, &edup, e.rights, false, 0)
+		windows.CloseHandle(e.h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep.CwdEntryHandle, rep.CwdEntryID = uint64(edup), e.id
+	}
+	return proc, pi.Thread, job, rep
 }
 
 // longTempDir is t.TempDir() by its long path: TEMP may be given by a
@@ -269,5 +285,105 @@ func TestCwdHookAsThisUser(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestHoldEntry (any user, this user's token as the program's): the hold
+// of an entry. An unlistable folder and an empty one hold none, saying
+// why; a folder with a file and a subfolder holds the subfolder (the
+// first subfolder before any file), and one with files only holds the
+// first file; an entry the token may not open with the entry's rights is
+// passed over. While held, the entry cannot be deleted, renamed or
+// POSIX-deleted, and the folder cannot become a junction; after the
+// close it can be deleted.
+func TestHoldEntry(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	u, err := tok.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := u.User.Sid.String()
+	for _, c := range []struct {
+		name     string
+		make     func(dir string)
+		listable bool
+		want     string // the entry held, or the reason none is
+	}{
+		{"not listable", func(string) {}, false, NoEntryNotListable},
+		{"empty", func(string) {}, true, NoEntryEmpty},
+		{"a file and a subfolder", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			mustMkdir(t, filepath.Join(dir, "z"))
+		}, true, "z"},
+		{"files only", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "b.txt"))
+			mustWrite(t, filepath.Join(dir, "c.txt"))
+		}, true, "b.txt"},
+		{"a subfolder passed over", func(dir string) {
+			mustMkdir(t, filepath.Join(dir, "locked"))
+			// READ_CONTROL and SYNCHRONIZE only: no traverse.
+			if err := setObjectListByPath(filepath.Join(dir, "locked"), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(dir, "d.txt"))
+		}, true, "d.txt"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := filepath.Join(longTempDir(t), "cwd")
+			mustMkdir(t, dir)
+			c.make(dir)
+			h, _, _, err := holdFolder(dir, tok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(h)
+			e, none, err := holdEntry(h, tok, c.listable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e == nil {
+				if none != c.want {
+					t.Errorf("none held: %q, want %q", none, c.want)
+				}
+				return
+			}
+			entry := filepath.Join(dir, c.want)
+			if id := mustID(t, entry); e.id != id || none != "" {
+				t.Fatalf("held %s (none %q), want %s's id %s", e.id, none, c.want, id)
+			}
+			for what, do := range map[string]func() error{
+				"delete":        func() error { return os.Remove(entry) },
+				"rename":        func() error { return os.Rename(entry, entry+"-moved") },
+				"POSIX delete":  func() error { return posixDelete(entry) },
+				"junction":      func() error { return setJunction(dir, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE) },
+				"folder rename": func() error { return os.Rename(dir, dir+"-moved") },
+			} {
+				if err := do(); err == nil {
+					t.Errorf("the entry held: %s allowed", what)
+				}
+			}
+			windows.CloseHandle(e.h)
+			if err := os.Remove(entry); err != nil {
+				t.Errorf("deleting the entry after the close: %v", err)
+			}
+		})
+	}
+}
+
+func mustWrite(t *testing.T, p string) {
+	t.Helper()
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustMkdir(t *testing.T, p string) {
+	t.Helper()
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		t.Fatal(err)
 	}
 }

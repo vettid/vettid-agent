@@ -128,6 +128,7 @@ type run struct {
 	userSID    string        // the runner's user SID
 	cwd        windows.Handle
 	image      windows.Handle // the program's image, held from its pre-check to the started image's check
+	entry      *heldEntry     // the folder's entry held, if any, until its duplicate into the program
 	ended      string         // how a program a failed step ended went ("ended", or what failed), kept apart from the report's pid
 	env        []uint16
 	pi         windows.ProcessInformation
@@ -135,6 +136,9 @@ type run struct {
 
 func (l *run) close() {
 	clear(l.env)
+	if l.entry != nil {
+		windows.CloseHandle(l.entry.h)
+	}
 	for _, h := range []windows.Handle{l.pi.Thread, l.pi.Process, l.cwd, l.image, windows.Handle(l.restricted), windows.Handle(l.own)} {
 		if h != 0 {
 			windows.CloseHandle(h)
@@ -206,6 +210,16 @@ func (l *run) steps() int {
 		l.step(StepCwdRights, fmt.Errorf("the program's token is granted %#x on the folder, not all of %#x", granted, ProgramFolderRights))
 		return ExitFailed
 	}
+	// The hold of an entry: one entry of a listable folder, so the folder
+	// cannot be emptied and turned into a junction while the program runs.
+	l.entry, l.rep.CwdEntryNone, err = holdEntry(l.cwd, l.restricted, l.rep.CwdListable)
+	if err != nil {
+		l.step(StepCwd, fmt.Errorf("the hold of an entry: %w", err))
+		return ExitFailed
+	}
+	if l.entry != nil {
+		l.rep.CwdEntryID = l.entry.id
+	}
 	if l.c.ReadOnly {
 		// The AccessCheck ran in holdFolder, with the program's token.
 		l.rep.WriteGranted = granted&ReadOnlyWriteRights != 0
@@ -249,6 +263,17 @@ func (l *run) steps() int {
 	windows.CloseHandle(l.cwd)
 	l.cwd = 0
 	l.rep.CwdHandle = uint64(dup)
+	if l.entry != nil {
+		// The held entry goes to the program the same way, with its rights
+		// only.
+		var edup windows.Handle
+		if err := windows.DuplicateHandle(windows.CurrentProcess(), l.entry.h, l.pi.Process, &edup, l.entry.rights, false, 0); err != nil {
+			return l.abandon(StepCwdHandle, fmt.Errorf("DuplicateHandle (the entry): %w", err))
+		}
+		windows.CloseHandle(l.entry.h)
+		l.entry = nil
+		l.rep.CwdEntryHandle = uint64(edup)
+	}
 	l.step(StepCwdHandle, nil)
 	l.rep.TokenListSet, err = readBackTokenList(l.pi.Process, ProgramTokenList(logon))
 	if err == nil && hook("readback-fail") {
@@ -266,7 +291,7 @@ func (l *run) steps() int {
 func (l *run) abandon(step string, err error) int {
 	l.ended = l.endProgram()
 	l.step(step, fmt.Errorf("%w; the program: %s", err, l.ended))
-	l.rep.PID, l.rep.TID, l.rep.CwdHandle = 0, 0, 0
+	l.rep.PID, l.rep.TID, l.rep.CwdHandle, l.rep.CwdEntryHandle = 0, 0, 0, 0
 	return ExitFailed
 }
 

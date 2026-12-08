@@ -1044,6 +1044,9 @@ func TestLaunch(t *testing.T) {
 	if !strings.EqualFold(strings.TrimRight(f.Cwd, `\`), w.work) {
 		t.Errorf("the program's folder %s, want %s", f.Cwd, w.work)
 	}
+	if l.final.CwdEntryNone != NoEntryEmpty || l.final.CwdEntryHandle != 0 {
+		t.Errorf("the hold of an entry in the empty folder: %q, handle %#x; want %q", l.final.CwdEntryNone, l.final.CwdEntryHandle, NoEntryEmpty)
+	}
 	if id := mustID(t, w.work); l.final.CwdID != id || f.CwdID != id || l.final.CwdHandle == 0 {
 		t.Errorf("the folder's identity: reported %s (handle %#x), the program's . %s; want %s", l.final.CwdID, l.final.CwdHandle, f.CwdID, id)
 	}

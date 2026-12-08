@@ -19,6 +19,7 @@ package launcher
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -56,7 +57,57 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &HeldCwd{h: h}, nil
+	e, err := heldEntryDuplicate(proc, rep)
+	if err != nil {
+		windows.CloseHandle(h)
+		return nil, err
+	}
+	return &HeldCwd{h: h, entry: e}, nil
+}
+
+// heldEntryDuplicate checks the report's entry: either a held entry (a
+// handle value and an id) or the reason none is held. For a held entry it
+// duplicates it out of the program and requires a disk file whose id is
+// the report's and whose final path's parent is the folder's final path,
+// exactly. It returns the service's duplicate, or 0 with none held.
+func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error) {
+	switch {
+	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "":
+		switch rep.CwdEntryNone {
+		case NoEntryNotListable, NoEntryEmpty, NoEntryUnholdable:
+			return 0, nil
+		}
+		return 0, errors.New("the report names no held entry and no reason")
+	case rep.CwdEntryHandle == 0 || rep.CwdEntryHandle > 1<<32 || !validFileID(rep.CwdEntryID) || rep.CwdEntryNone != "":
+		return 0, errors.New("the report's held entry is not valid")
+	}
+	var h windows.Handle
+	if err := windows.DuplicateHandle(proc, windows.Handle(rep.CwdEntryHandle), windows.CurrentProcess(), &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return 0, fmt.Errorf("duplicating the program's held entry: %w", err)
+	}
+	fail := func(err error) (windows.Handle, error) {
+		windows.CloseHandle(h)
+		return 0, err
+	}
+	if ft, err := windows.GetFileType(h); err != nil || ft != windows.FILE_TYPE_DISK {
+		return fail(fmt.Errorf("the held entry is not a disk file (%d, %v)", ft, err))
+	}
+	id, err := fileID(h)
+	if err != nil {
+		return fail(fmt.Errorf("the held entry's id: %w", err))
+	}
+	if id != rep.CwdEntryID {
+		return fail(errors.New("the held entry is not the one reported"))
+	}
+	final, err := finalPath(h)
+	if err != nil {
+		return fail(err)
+	}
+	i := strings.LastIndex(final, `\`)
+	if i < 0 || final[:i] != strings.TrimRight(rep.CwdFinal, `\`) {
+		return fail(errors.New("the held entry is not in the working folder"))
+	}
+	return h, nil
 }
 
 // heldDuplicate checks the report's fields and the empty slot and
@@ -123,12 +174,13 @@ func attributeTag(h windows.Handle) (struct{ FileAttributes, ReparseTag uint32 }
 func isLink(attrs uint32) bool { return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 }
 
 // HeldCwd is the service's own duplicate of the program's held
-// working-folder handle, taken by CwdBeforeResume and kept for the run
+// working-folder handle (and of its held entry, if any), taken by
+// CwdBeforeResume and kept for the run
 // (owner decision b, GC #24113): after the job ends, BecameLink says
 // whether the folder was turned into a link during the run, which the
 // run's result and status then say. It also holds the folder until
 // Close.
-type HeldCwd struct{ h windows.Handle }
+type HeldCwd struct{ h, entry windows.Handle }
 
 // BecameLink reads, through the service's duplicate, whether the held
 // folder is now a reparse point. It is read after the job ends.
@@ -140,13 +192,24 @@ func (c *HeldCwd) BecameLink() (bool, error) {
 	return isLink(tag.FileAttributes), nil
 }
 
-// Close closes the service's duplicate.
+// HoldsEntry says whether the service holds an entry of the folder.
+func (c *HeldCwd) HoldsEntry() bool { return c.entry != 0 }
+
+// Close closes the service's duplicates (the folder's and the entry's),
+// in the slot's cleanup.
 func (c *HeldCwd) Close() error {
-	if c == nil || c.h == 0 {
+	if c == nil {
 		return nil
 	}
-	err := windows.CloseHandle(c.h)
-	c.h = 0
+	var err error
+	for _, h := range []*windows.Handle{&c.entry, &c.h} {
+		if *h != 0 {
+			if e := windows.CloseHandle(*h); e != nil && err == nil {
+				err = e
+			}
+			*h = 0
+		}
+	}
 	return err
 }
 

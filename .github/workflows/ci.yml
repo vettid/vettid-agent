@@ -151,7 +151,7 @@ jobs:
                    TestSameList TestEnvBlock TestFrameCap TestValidSID TestHoldImage TestKnownSteps TestFinalReportFailure \
                    TestHoldFolder "TestHoldFolder/listable_true,_duplicate_0x1000a0" "TestHoldFolder/listable_false,_duplicate_0x1000a0" "TestHoldFolder/listable_true,_duplicate_0x100000" TestCwdRightsRefused \
                    TestCwdHeldByProgram TestCwdHandleFailure TestCwdJunctionBeforeCheck TestCwdJunctionAfterCheck TestCwdNoHandle \
-                   TestCwdChangedAtOnce TestCwdProgramExited TestCwdWow64 TestCwdSharedMemberFolder TestCwdHookAsThisUser "TestCwdHookAsThisUser/changes_its_folder" "TestCwdHookAsThisUser/exits" TestFolderOfHandle TestValidFileID TestCwdChecksAsThisUser \
+                   TestCwdChangedAtOnce TestCwdProgramExited TestCwdWow64 TestCwdSharedMemberFolder TestHoldEntry TestCwdEntryHeld "TestHoldEntry/not_listable" "TestHoldEntry/empty" "TestHoldEntry/a_file_and_a_subfolder" "TestHoldEntry/files_only" "TestHoldEntry/a_subfolder_passed_over" "TestCwdEntryHeld/a_subfolder_and_a_file" "TestCwdEntryHeld/a_file_only" TestCwdHookAsThisUser "TestCwdHookAsThisUser/changes_its_folder" "TestCwdHookAsThisUser/exits" TestFolderOfHandle TestValidFileID TestCwdChecksAsThisUser \
                    "TestCwdChecksAsThisUser/native_junction_none" "TestCwdChecksAsThisUser/native_junction_before_the_check" "TestCwdChecksAsThisUser/native_junction_after_the_check" \
                    "TestCwdChecksAsThisUser/386_junction_none" "TestCwdChecksAsThisUser/386_junction_before_the_check" "TestCwdChecksAsThisUser/386_junction_after_the_check" \
                    "TestLaunchRefusals/a_junction" "TestLaunchRefusals/under_a_junction" "TestLaunchRefusals/no_folder" \

@@ -555,3 +555,148 @@ func withoutPrivilege(t *testing.T, name string) {
 		t.Cleanup(func() { _, _ = set(windows.SE_PRIVILEGE_ENABLED) })
 	}
 }
+
+// TestCwdEntryHeld (the hold of an entry): in a folder with a subfolder
+// and a file, the launcher holds the subfolder and gives it to the
+// program. With the launcher gone and the program suspended, the entry
+// cannot be deleted, renamed or POSIX-deleted, the folder cannot become a
+// junction or a symbolic link, and it cannot be renamed. The check before
+// the resume takes the entry; a report naming another entry, or none, is
+// refused. After the program has ended, the service still holds the
+// entry, until its cleanup closes it. A folder with a file only holds the
+// file.
+func TestCwdEntryHeld(t *testing.T) {
+	w := newWorld(t)
+	enablePrivilege(t, "SeCreateSymbolicLinkPrivilege")
+	for _, c := range []struct{ name, held string }{{"a subfolder and a file", "sub"}, {"a file only", "f.txt"}} {
+		t.Run(c.name, func(t *testing.T) {
+			w := w.on(t)
+			dir := filepath.Join(w.root, "entry-"+randHex(t, 4))
+			w.mkdir(dir, w.readList())
+			w.mkfile(filepath.Join(dir, "f.txt"), w.readList())
+			if c.held == "sub" {
+				w.mkdir(filepath.Join(dir, "sub"), w.readList())
+			}
+			entry := filepath.Join(dir, c.held)
+			id := mustID(t, entry)
+			l := w.launched(runOpts{cwd: dir})
+			if l.final.CwdEntryID != id || l.final.CwdEntryHandle == 0 || l.final.CwdEntryNone != "" {
+				t.Fatalf("the report's entry %s (handle %#x, none %q), want %s %s", l.final.CwdEntryID, l.final.CwdEntryHandle, l.final.CwdEntryNone, c.held, id)
+			}
+			for what, do := range map[string]func() error{
+				"a delete of the entry":                 func() error { return os.Remove(entry) },
+				"a rename of the entry":                 func() error { return os.Rename(entry, entry+"-moved") },
+				"a POSIX delete of the entry":           func() error { return posixDelete(entry) },
+				"a junction on the folder":              func() error { return setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE) },
+				"a symbolic-link reparse on the folder": func() error { return setSymlinkReparse(dir, w.writable) },
+				"a rename of the folder":                func() error { return os.Rename(dir, dir+"-moved") },
+			} {
+				if err := do(); err == nil {
+					t.Errorf("%s with the program suspended: allowed", what)
+				} else {
+					t.Logf("%s with the program suspended: %v", what, err)
+				}
+			}
+			svc := asService(t, l)
+			for what, change := range map[string]func(r *Report){
+				"another entry id":      func(r *Report) { r.CwdEntryID = mustID(t, w.work) },
+				"another entry handle":  func(r *Report) { r.CwdEntryHandle += 4 },
+				"no entry, no reason":   func(r *Report) { r.CwdEntryHandle, r.CwdEntryID = 0, "" },
+				"an entry and a reason": func(r *Report) { r.CwdEntryNone = NoEntryEmpty },
+			} {
+				r := *l.final
+				change(&r)
+				if c, err := CwdBeforeResume(svc, &r); err == nil {
+					_ = c.Close()
+					t.Errorf("the check before the resume, %s: passed", what)
+				}
+			}
+			held, err := beforeResume(t, svc, l.final)
+			if err != nil {
+				t.Fatalf("the check before the resume: %v", err)
+			}
+			if !held.HoldsEntry() {
+				t.Error("the service holds no entry")
+			}
+			var after error
+			w.finishAfter(l, func() { after = afterResume(t, svc, l.job, l.final) })
+			if after != nil {
+				t.Errorf("the check after the resume: %v", after)
+			}
+			jobEnded(t, l)
+			if err := os.Remove(entry); err == nil {
+				t.Error("the entry deleted after the program's end, while the service holds it")
+			}
+			_ = held.Close()
+			if err := os.Remove(entry); err != nil {
+				t.Errorf("deleting the entry after the service's cleanup: %v", err)
+			}
+		})
+	}
+}
+
+// posixDelete deletes path with FileDispositionInfoEx,
+// FILE_DISPOSITION_DELETE|FILE_DISPOSITION_POSIX_SEMANTICS.
+func posixDelete(path string) error {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(path), windows.DELETE|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fmt.Errorf("opening it: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	flags := uint32(0x1 | 0x2)
+	return windows.SetFileInformationByHandle(h, 21 /* FileDispositionInfoEx */, (*byte)(unsafe.Pointer(&flags)), 4)
+}
+
+// setSymlinkReparse sets a symbolic-link reparse point (to target) on the
+// existing folder dir in place.
+func setSymlinkReparse(dir, target string) error {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(dir), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fmt.Errorf("opening it: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	sub := windows.StringToUTF16(`\??\` + target)
+	prn := windows.StringToUTF16(target)
+	sub, prn = sub[:len(sub)-1], prn[:len(prn)-1] // no NULs
+	path := append(append([]uint16{}, sub...), prn...)
+	buf := make([]byte, 20+2*len(path))
+	le := func(off int, v uint32, n int) {
+		for i := 0; i < n; i++ {
+			buf[off+i] = byte(v >> (8 * i))
+		}
+	}
+	le(0, 0xA000000C, 4)             // IO_REPARSE_TAG_SYMLINK
+	le(4, uint32(12+2*len(path)), 2) // ReparseDataLength
+	le(10, uint32(2*len(sub)), 2)    // SubstituteNameLength (offset 0)
+	le(12, uint32(2*len(sub)), 2)    // PrintNameOffset
+	le(14, uint32(2*len(prn)), 2)    // PrintNameLength
+	copy(buf[20:], unsafe.Slice((*byte)(unsafe.Pointer(&path[0])), 2*len(path)))
+	var n uint32
+	return windows.DeviceIoControl(h, 0x900a4 /* FSCTL_SET_REPARSE_POINT */, &buf[0], uint32(len(buf)), nil, 0, &n, nil)
+}
+
+// enablePrivilege enables a privilege of this process's token for the
+// test, if held, and disables it again at the end.
+func enablePrivilege(t *testing.T, name string) {
+	t.Helper()
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr(name), &luid); err != nil {
+		t.Fatal(err)
+	}
+	set := func(attr uint32) error {
+		var tok windows.Token
+		if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES, &tok); err != nil {
+			return err
+		}
+		defer tok.Close()
+		tp := windows.Tokenprivileges{PrivilegeCount: 1}
+		tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: attr}
+		return windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil)
+	}
+	t.Logf("enabling %s: %v", name, set(windows.SE_PRIVILEGE_ENABLED))
+	t.Cleanup(func() { _ = set(0) })
+}
