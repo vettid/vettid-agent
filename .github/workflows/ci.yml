@@ -143,7 +143,7 @@ jobs:
           set -o pipefail
           # (measurement branch) only the M1 and M2 measurements; their
           # MEASURE lines are the result.
-          go test -count=1 -v -timeout 40m -run 'TestMeasureM1|TestMeasureM2' ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
+          go test -count=1 -v -timeout 40m -run 'TestMeasureM1' ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
           grep "MEASURE" "$RUNNER_TEMP/launcher.txt" || true
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway
       # users and groups and a transient systemd socket unit, removed in

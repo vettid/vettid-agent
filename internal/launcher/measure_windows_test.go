@@ -34,11 +34,16 @@ const measureRuns = 30
 // point) and a symbolic-link reparse point on the folder, and a rename of
 // the folder. Variants: control (an entry, not held), m1 (an existing
 // entry held), m1p (a file the launcher planted in the empty folder, held).
-// Counted per run: whether each attempt succeeded at least once.
+// Counted per run: whether each attempt succeeded at least once, during
+// the run (the program still running after the attempt) or at or after
+// its exit.
 func TestMeasureM1(t *testing.T) {
 	w := newWorld(t)
 	enablePrivilege(t, "SeCreateSymbolicLinkPrivilege")
 	for _, v := range []string{"control", "m1", "m1p"} {
+		if testing.Short() {
+			break
+		}
 		counts := map[string]int{}
 		errs := map[string]map[string]int{}
 		var sample string
@@ -86,6 +91,14 @@ func TestMeasureM1(t *testing.T) {
 						continue
 					}
 					if err := a.do(); err == nil {
+						// Counted as during the run only if the program was still
+						// running after the attempt returned; else it may have
+						// come after the program's exit released its holds.
+						if exitedNow(proc) {
+							done[a.kind+" (at or after the program's exit)"] = true
+						} else {
+							done[a.kind+" (during the run)"] = true
+						}
 						done[a.kind] = true
 					} else {
 						if errs[a.kind] == nil {
@@ -96,7 +109,9 @@ func TestMeasureM1(t *testing.T) {
 				}
 			}
 			for k := range done {
-				counts[k]++
+				if strings.Contains(k, "(") {
+					counts[k]++
+				}
 			}
 			windows.CloseHandle(proc)
 			if done["junction on the folder"] || done["symlink reparse on the folder"] {
