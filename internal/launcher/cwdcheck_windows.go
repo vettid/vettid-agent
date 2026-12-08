@@ -159,6 +159,11 @@ const CwdCheckLimit = 2 * time.Second
 // run is refused either way.
 var ErrProgramExited = errors.New("the program exited before its working folder was read")
 
+// cwdBeforeRead, when set (tests only), runs in the worker before the
+// check after the resume's first read: it delays the read until the
+// program has changed its folder or exited.
+var cwdBeforeRead func()
+
 // errNoHandle is the loader not having set the working-folder handle
 // within CwdCheckLimit.
 var errNoHandle = errors.New("no working-folder handle")
@@ -177,15 +182,23 @@ var errNoHandle = errors.New("no working-folder handle")
 // For a 32-bit program (WoW64) the 32-bit process parameters are read,
 // which the 32-bit loader sets.
 //
+// workerDone is closed once the worker has returned and closed its
+// handles; until then the service keeps the slot out of use and proc
+// open.
+//
 // On any failure (a mismatch, a failed read, the program gone, no handle
 // within the limit) the job is ended before it returns, and the run is
 // refused as "the resume". The error says which; ErrProgramExited is the
 // program gone. A `stdin` secret is written only after this check passes
 // (owner decision b, GC #24113).
-func CwdAfterResume(proc, job windows.Handle, rep *Report) error {
+func CwdAfterResume(proc, job windows.Handle, rep *Report) (workerDone <-chan struct{}, err error) {
 	var stop atomic.Bool
-	done := make(chan error, 1)
-	go func() { done <- loaderCheck(proc, rep, &stop) }()
+	result := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished) // after loaderCheck has closed its handles
+		result <- loaderCheck(proc, rep, &stop)
+	}()
 	endJob := func(err error) error {
 		if terr := windows.TerminateJobObject(job, 1); terr != nil {
 			return fmt.Errorf("%w; ending the job: %v", err, terr)
@@ -195,23 +208,24 @@ func CwdAfterResume(proc, job windows.Handle, rep *Report) error {
 	timer := time.NewTimer(CwdCheckLimit)
 	defer timer.Stop()
 	select {
-	case err := <-done:
+	case err := <-result:
 		if err != nil {
-			return endJob(err)
+			return finished, endJob(err)
 		}
-		return nil
+		return finished, nil
 	case <-timer.C:
 	}
-	// At the limit: the job is ended first, which also frees a query the
-	// worker is blocked in; then the worker's last error is taken, if it
-	// stops in time.
+	// At the limit the decision is made, once: the run is refused, and a
+	// result the worker gives later does not undo it. The job is ended
+	// first, which also frees a query the worker is blocked in; the
+	// worker's last error is added if it stops in time.
 	stop.Store(true)
-	err := endJob(fmt.Errorf("the working-folder check did not finish within %v", CwdCheckLimit))
+	err = endJob(fmt.Errorf("the working-folder check did not finish within %v", CwdCheckLimit))
 	select {
-	case last := <-done:
-		return fmt.Errorf("%w: %w", err, last)
+	case last := <-result:
+		return finished, fmt.Errorf("%w: %w", err, last)
 	case <-time.After(time.Second):
-		return err
+		return finished, err
 	}
 }
 
@@ -221,6 +235,9 @@ func CwdAfterResume(proc, job windows.Handle, rep *Report) error {
 // made can fail (measured: a partial ReadProcessMemory). A failed read of
 // a program that has exited ends the check with ErrProgramExited.
 func loaderCheck(proc windows.Handle, rep *Report, stop *atomic.Bool) error {
+	if cwdBeforeRead != nil {
+		cwdBeforeRead() // tests only
+	}
 	last := errNoHandle
 	for !stop.Load() {
 		h, err := curDirHandle(proc)

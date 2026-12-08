@@ -111,6 +111,31 @@ func beforeResume(t *testing.T, proc windows.Handle, rep *Report) (*HeldCwd, err
 	return c, err
 }
 
+// afterResume runs the check after the resume and requires its worker
+// done (its handles closed) within a second of the decision.
+func afterResume(t *testing.T, proc, job windows.Handle, rep *Report) error {
+	t.Helper()
+	done, err := CwdAfterResume(proc, job, rep)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Errorf("the check's worker did not return within a second of the decision")
+	}
+	return err
+}
+
+// delayRead sets the check's hook to wait for ready (at most 10 s)
+// before its first read.
+func delayRead(t *testing.T, ready <-chan struct{}) {
+	cwdBeforeRead = func() {
+		select {
+		case <-ready:
+		case <-time.After(10 * time.Second):
+		}
+	}
+	t.Cleanup(func() { cwdBeforeRead = nil })
+}
+
 // removeJunction removes the junction left at dir, after the program.
 func removeJunction(t *testing.T, dir string) {
 	t.Cleanup(func() {
@@ -175,7 +200,7 @@ func TestCwdHeldByProgram(t *testing.T) {
 		}
 	}
 	var after error
-	f := w.finishAfter(l, func() { after = CwdAfterResume(svc, l.job, l.final) })
+	f := w.finishAfter(l, func() { after = afterResume(t, svc, l.job, l.final) })
 	if after != nil {
 		t.Errorf("the check after the resume: %v", after)
 	}
@@ -259,7 +284,7 @@ func TestCwdJunctionAfterCheck(t *testing.T) {
 	removeJunction(t, dir)
 	resumeAsService(t, l)
 	start := time.Now()
-	err = CwdAfterResume(svc, l.job, l.final)
+	err = afterResume(t, svc, l.job, l.final)
 	t.Logf("the check after the resume: %v, after %v", err, time.Since(start))
 	if err == nil || !strings.Contains(err.Error(), "not the folder held") {
 		t.Errorf("the check after the resume: %v; want the folder refused", err)
@@ -280,7 +305,7 @@ func TestCwdNoHandle(t *testing.T) {
 	l := w.launched(runOpts{cwd: w.work})
 	svc := asService(t, l)
 	start := time.Now()
-	err := CwdAfterResume(svc, l.job, l.final)
+	err := afterResume(t, svc, l.job, l.final)
 	took := time.Since(start)
 	if !errors.Is(err, errNoHandle) || took < CwdCheckLimit || took > CwdCheckLimit+time.Second {
 		t.Errorf("the check: %v after %v; want no handle at %v", err, took, CwdCheckLimit)
@@ -289,10 +314,10 @@ func TestCwdNoHandle(t *testing.T) {
 }
 
 // TestCwdChangedAtOnce: a program that changes its working folder before
-// the check after the resume reads it (here the check waits until the
-// program says it changed) is refused, and the error says why. The check
-// reads the folder as it is when read, so a program that changes folder
-// within about the first 2 ms is refused.
+// the check after the resume reads it (the check's hook delays the read
+// until the program says it changed) is refused, and the error says why.
+// The check reads the folder as it is when read, so a program that
+// changes folder within about the first 2 ms is refused.
 func TestCwdChangedAtOnce(t *testing.T) {
 	w := newWorld(t)
 	dir := filepath.Join(w.root, "c-"+randHex(t, 4))
@@ -303,33 +328,32 @@ func TestCwdChangedAtOnce(t *testing.T) {
 	if _, err := beforeResume(t, svc, l.final); err != nil {
 		t.Fatalf("the check before the resume: %v", err)
 	}
-	resumeAsService(t, l)
-	said := make(chan string, 1)
+	changed := make(chan struct{})
 	go func() {
 		b := make([]byte, 64)
-		n, _ := l.out.Read(b)
-		said <- string(b[:n])
-	}()
-	select {
-	case s := <-said:
-		if !strings.HasPrefix(s, "changed") {
-			t.Fatalf("the program said %q", s)
+		if n, _ := l.out.Read(b); strings.HasPrefix(string(b[:n]), "changed") {
+			close(changed)
 		}
-	case <-time.After(30 * time.Second):
+	}()
+	delayRead(t, changed)
+	resumeAsService(t, l)
+	err := afterResume(t, svc, l.job, l.final)
+	t.Logf("the check after the program changed its folder: %v", err)
+	select {
+	case <-changed:
+	default:
 		t.Fatal("the program did not say it changed its folder")
 	}
-	err := CwdAfterResume(svc, l.job, l.final)
-	t.Logf("the check after the program changed its folder: %v", err)
 	if err == nil || !strings.Contains(err.Error(), "not the folder held") {
 		t.Errorf("the check: %v; want the run refused", err)
 	}
 	jobEnded(t, l)
 }
 
-// TestCwdProgramExited: a program that has exited before the check after
-// the resume reads its folder (here it exits at once, and the check runs
-// after its exit) is refused, and the error is ErrProgramExited, told
-// apart from a failed read.
+// TestCwdProgramExited: a program that exits before the check after the
+// resume reads its folder (it exits at once; the check's hook delays the
+// read until its exit) is refused, and the error is ErrProgramExited,
+// told apart from a failed read.
 func TestCwdProgramExited(t *testing.T) {
 	w := newWorld(t)
 	l := w.launched(runOpts{cwd: w.work, extraEnv: map[string]string{exitEnv: "1"}})
@@ -337,16 +361,54 @@ func TestCwdProgramExited(t *testing.T) {
 	if _, err := beforeResume(t, svc, l.final); err != nil {
 		t.Fatalf("the check before the resume: %v", err)
 	}
+	gone := make(chan struct{})
+	go func() {
+		if ev, err := windows.WaitForSingleObject(svc, 10000); err == nil && ev == windows.WAIT_OBJECT_0 {
+			close(gone)
+		}
+	}()
+	delayRead(t, gone)
 	resumeAsService(t, l)
-	if ev, err := windows.WaitForSingleObject(svc, 30000); err != nil || ev != windows.WAIT_OBJECT_0 {
-		t.Fatalf("the program did not exit: %d, %v", ev, err)
-	}
-	err := CwdAfterResume(svc, l.job, l.final)
+	err := afterResume(t, svc, l.job, l.final)
 	t.Logf("the check after the program's exit: %v", err)
 	if !errors.Is(err, ErrProgramExited) {
 		t.Errorf("the check: %v; want %v", err, ErrProgramExited)
 	}
 	jobEnded(t, l)
+}
+
+// TestCwdSharedMemberFolder: an honest run in a member's folder whose
+// list grants the run's logon SID read and the service nothing (as a
+// shared member folder: here not even Administrators) passes both checks.
+// The service cannot open the folder by its path (the control), so the
+// check before the resume goes through the program's hold.
+func TestCwdSharedMemberFolder(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "member-"+randHex(t, 4))
+	w.mkdir(dir, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;%s)", w.logon))
+	// (FILE_LIST_DIRECTORY: FILE_READ_ATTRIBUTES alone may come from the
+	// parent's list right.)
+	if h, err := windows.CreateFile(windows.StringToUTF16Ptr(dir), windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err == nil {
+		windows.CloseHandle(h)
+		t.Fatal("the control: the service opened the member's folder by its path")
+	} else {
+		t.Logf("the control: the service's open by the path: %v", err)
+	}
+	l := w.launched(runOpts{cwd: dir})
+	svc := asService(t, l)
+	held, err := beforeResume(t, svc, l.final)
+	if err != nil {
+		t.Fatalf("the check before the resume: %v", err)
+	}
+	var after error
+	w.finishAfter(l, func() { after = afterResume(t, svc, l.job, l.final) })
+	if after != nil {
+		t.Errorf("the check after the resume: %v", after)
+	}
+	if link, err := held.BecameLink(); err != nil || link {
+		t.Errorf("the end check: link %v, %v", link, err)
+	}
 }
 
 // TestCwdWow64: a 32-bit program (this package's tests built for 386).
@@ -373,7 +435,7 @@ func TestCwdWow64(t *testing.T) {
 	}
 	var after error
 	f := w.finishAfter(l, func() {
-		after = CwdAfterResume(svc, l.job, l.final)
+		after = afterResume(t, svc, l.job, l.final)
 		h32, e32 := curDirHandle32(svc)
 		hn, en := curDirHandleNative(svc)
 		t.Logf("after the check: the 32-bit slot %#x (%v), the native slot %#x (%v)", h32, e32, hn, en)

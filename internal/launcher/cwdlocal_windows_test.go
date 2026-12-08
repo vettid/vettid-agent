@@ -3,11 +3,13 @@
 package launcher
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -55,7 +57,7 @@ func TestCwdChecksAsThisUser(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				proc, th, job, rep := startHolding(t, tok, bin, dir)
+				proc, th, job, rep := startHolding(t, tok, bin, dir, nil)
 				if junction == "before the check" {
 					if err := setJunction(dir, target, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
 						t.Fatal(err)
@@ -81,7 +83,7 @@ func TestCwdChecksAsThisUser(t *testing.T) {
 				if n, err := windows.ResumeThread(th); err != nil || n != 1 {
 					t.Fatalf("ResumeThread: %d, %v", n, err)
 				}
-				err = CwdAfterResume(proc, job, rep)
+				err = afterResume(t, proc, job, rep)
 				t.Logf("the check after the resume: %v", err)
 				if junction == "none" && err != nil {
 					t.Errorf("the check after the resume: %v", err)
@@ -124,7 +126,7 @@ func removeAfter(t *testing.T, job, proc windows.Handle, dir string) {
 // launcher does (ProgramFolderRights, its own handle closed), and returns
 // the child's process (with the service's rights), thread, job and the
 // report's working-folder fields.
-func startHolding(t *testing.T, tok windows.Token, bin, dir string) (windows.Handle, windows.Handle, windows.Handle, *Report) {
+func startHolding(t *testing.T, tok windows.Token, bin, dir string, extra map[string]string) (windows.Handle, windows.Handle, windows.Handle, *Report) {
 	t.Helper()
 	h, final, _, err := holdFolder(dir, tok)
 	if err != nil {
@@ -146,7 +148,11 @@ func startHolding(t *testing.T, tok windows.Token, bin, dir string) (windows.Han
 		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		t.Fatal(err)
 	}
-	env := envFor(map[string]string{"SystemRoot": os.Getenv("SystemRoot"), programEnv: "1"})
+	vars := map[string]string{"SystemRoot": os.Getenv("SystemRoot"), programEnv: "1"}
+	for k, v := range extra {
+		vars[k] = v
+	}
+	env := envFor(vars)
 	app, _ := windows.UTF16PtrFromString(bin)
 	cl, _ := windows.UTF16FromString(`"` + bin + `"`)
 	wd, _ := windows.UTF16PtrFromString(final)
@@ -191,4 +197,77 @@ func longTempDir(t *testing.T) string {
 		t.Fatalf("GetLongPathName %s: %d, %v", d, n, err)
 	}
 	return windows.UTF16ToString(buf[:n])
+}
+
+// TestCwdHookAsThisUser (any user): with the check's hook delaying its
+// first read, a child that changes its folder at once is refused (the
+// folder is not the one held), and one that exits at once gives
+// ErrProgramExited; the check's worker returns, and the job is ended.
+func TestCwdHookAsThisUser(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"changes its folder", "exits"} {
+		t.Run(c, func(t *testing.T) {
+			dir := filepath.Join(longTempDir(t), "cwd")
+			if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			extra := map[string]string{exitEnv: "1"}
+			if c == "changes its folder" {
+				extra = map[string]string{chdirEnv: "sub"}
+			}
+			proc, th, job, rep := startHolding(t, tok, self, dir, extra)
+			if _, err := beforeResume(t, proc, rep); err != nil {
+				t.Fatalf("the check before the resume: %v", err)
+			}
+			ready := make(chan struct{})
+			go func() {
+				if c == "exits" {
+					if ev, err := windows.WaitForSingleObject(proc, 10000); err == nil && ev == windows.WAIT_OBJECT_0 {
+						close(ready)
+					}
+					return
+				}
+				// The child has no standard output here: wait until its
+				// working-folder slot names sub.
+				for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
+					if h, err := curDirHandle(proc); err == nil && h != 0 {
+						if p, err := folderOfHandle(proc, h); err == nil && strings.HasSuffix(p, `\sub`) {
+							close(ready)
+							return
+						}
+					}
+				}
+			}()
+			delayRead(t, ready)
+			if n, err := windows.ResumeThread(th); err != nil || n != 1 {
+				t.Fatalf("ResumeThread: %d, %v", n, err)
+			}
+			err := afterResume(t, proc, job, rep)
+			t.Logf("the check: %v", err)
+			select {
+			case <-ready:
+			default:
+				t.Fatalf("the child did not %s", c)
+			}
+			if c == "exits" && !errors.Is(err, ErrProgramExited) {
+				t.Errorf("the check: %v; want %v", err, ErrProgramExited)
+			}
+			if c == "changes its folder" && (err == nil || !strings.Contains(err.Error(), "not the folder held")) {
+				t.Errorf("the check: %v; want the folder refused", err)
+			}
+			if c == "changes its folder" {
+				if ev, err := windows.WaitForSingleObject(proc, 5000); err != nil || ev != windows.WAIT_OBJECT_0 {
+					t.Errorf("the job was not ended: %d, %v", ev, err)
+				}
+			}
+		})
+	}
 }
