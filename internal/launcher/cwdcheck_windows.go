@@ -44,30 +44,51 @@ import (
 // stops renames. A change made after this check wins the race; the check
 // after the resume is for that. Any failure refuses the run as "the
 // resume", before the secret's grant.
-func CwdBeforeResume(proc windows.Handle, rep *Report) error {
+//
+// On success it returns the service's own duplicate of the held handle,
+// kept for the run and closed after the run's end check (HeldCwd).
+func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
+	h, err := heldDuplicate(proc, rep)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkHeld(h, rep); err != nil {
+		windows.CloseHandle(h)
+		return nil, err
+	}
+	return &HeldCwd{h: h}, nil
+}
+
+// heldDuplicate checks the report's fields and the empty slot and
+// duplicates the program's held handle.
+func heldDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error) {
 	if rep.CwdHandle == 0 || rep.CwdHandle > 1<<32 || !validFileID(rep.CwdID) || rep.CwdFinal == "" {
-		return errors.New("the report's working-folder handle or id is absent or not valid")
+		return 0, errors.New("the report's working-folder handle or id is absent or not valid")
 	}
 	slot, err := curDirHandle(proc)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if slot != 0 {
-		return errors.New("the program's working-folder slot is set before the resume")
+		return 0, errors.New("the program's working-folder slot is set before the resume")
 	}
 	var h windows.Handle
 	if err := windows.DuplicateHandle(proc, windows.Handle(rep.CwdHandle), windows.CurrentProcess(), &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
-		return fmt.Errorf("duplicating the program's working-folder handle: %w", err)
+		return 0, fmt.Errorf("duplicating the program's working-folder handle: %w", err)
 	}
-	defer windows.CloseHandle(h)
+	return h, nil
+}
+
+// checkHeld is the check through the held handle's duplicate.
+func checkHeld(h windows.Handle, rep *Report) error {
 	if ft, err := windows.GetFileType(h); err != nil || ft != windows.FILE_TYPE_DISK {
 		return fmt.Errorf("the working-folder handle is not a disk file (%d, %v)", ft, err)
 	}
-	var tag struct{ FileAttributes, ReparseTag uint32 }
-	if err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
-		return fmt.Errorf("the working folder's attributes: %w", err)
+	tag, err := attributeTag(h)
+	if err != nil {
+		return err
 	}
-	if tag.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if isLink(tag.FileAttributes) {
 		return errors.New("the working folder is now a reparse point")
 	}
 	if tag.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
@@ -88,6 +109,45 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) error {
 		return errors.New("the working folder is not the one reported")
 	}
 	return nil
+}
+
+// attributeTag reads FileAttributeTagInfo through h (FILE_READ_ATTRIBUTES).
+func attributeTag(h windows.Handle) (struct{ FileAttributes, ReparseTag uint32 }, error) {
+	var tag struct{ FileAttributes, ReparseTag uint32 }
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
+		return tag, fmt.Errorf("the working folder's attributes: %w", err)
+	}
+	return tag, nil
+}
+
+func isLink(attrs uint32) bool { return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 }
+
+// HeldCwd is the service's own duplicate of the program's held
+// working-folder handle, taken by CwdBeforeResume and kept for the run
+// (owner decision b, GC #24113): after the job ends, BecameLink says
+// whether the folder was turned into a link during the run, which the
+// run's result and status then say. It also holds the folder until
+// Close.
+type HeldCwd struct{ h windows.Handle }
+
+// BecameLink reads, through the service's duplicate, whether the held
+// folder is now a reparse point. It is read after the job ends.
+func (c *HeldCwd) BecameLink() (bool, error) {
+	tag, err := attributeTag(c.h)
+	if err != nil {
+		return false, err
+	}
+	return isLink(tag.FileAttributes), nil
+}
+
+// Close closes the service's duplicate.
+func (c *HeldCwd) Close() error {
+	if c == nil || c.h == 0 {
+		return nil
+	}
+	err := windows.CloseHandle(c.h)
+	c.h = 0
+	return err
 }
 
 // CwdCheckLimit bounds the whole check after the resume.
@@ -120,7 +180,8 @@ var errNoHandle = errors.New("no working-folder handle")
 // On any failure (a mismatch, a failed read, the program gone, no handle
 // within the limit) the job is ended before it returns, and the run is
 // refused as "the resume". The error says which; ErrProgramExited is the
-// program gone.
+// program gone. A `stdin` secret is written only after this check passes
+// (owner decision b, GC #24113).
 func CwdAfterResume(proc, job windows.Handle, rep *Report) error {
 	var stop atomic.Bool
 	done := make(chan error, 1)

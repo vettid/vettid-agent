@@ -100,6 +100,17 @@ func jobEnded(t *testing.T, l *launch) {
 	}
 }
 
+// beforeResume runs the check before the resume; the service's duplicate
+// it returns is closed when the test ends, if not before.
+func beforeResume(t *testing.T, proc windows.Handle, rep *Report) (*HeldCwd, error) {
+	t.Helper()
+	c, err := CwdBeforeResume(proc, rep)
+	if c != nil {
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	return c, err
+}
+
 // removeJunction removes the junction left at dir, after the program.
 func removeJunction(t *testing.T, dir string) {
 	t.Cleanup(func() {
@@ -143,8 +154,9 @@ func TestCwdHeldByProgram(t *testing.T) {
 		}
 	}
 	svc := asService(t, l)
-	if err := CwdBeforeResume(svc, l.final); err != nil {
-		t.Errorf("the check before the resume: %v", err)
+	held, err := beforeResume(t, svc, l.final)
+	if err != nil {
+		t.Fatalf("the check before the resume: %v", err)
 	}
 	// A report that names another folder, or another handle, is refused.
 	for what, change := range map[string]func(r *Report){
@@ -158,7 +170,7 @@ func TestCwdHeldByProgram(t *testing.T) {
 	} {
 		r := *l.final
 		change(&r)
-		if err := CwdBeforeResume(svc, &r); err == nil {
+		if _, err := beforeResume(t, svc, &r); err == nil {
 			t.Errorf("the check before the resume, %s: passed", what)
 		}
 	}
@@ -169,6 +181,10 @@ func TestCwdHeldByProgram(t *testing.T) {
 	}
 	if f.CwdID != id {
 		t.Errorf("the program's . is %s, want the folder checked %s", f.CwdID, id)
+	}
+	// The run's end check: the folder did not become a link.
+	if link, err := held.BecameLink(); err != nil || link {
+		t.Errorf("the end check: link %v, %v", link, err)
 	}
 }
 
@@ -207,7 +223,7 @@ func TestCwdJunctionBeforeCheck(t *testing.T) {
 		t.Fatalf("turning the held, empty folder into a junction: %v", err)
 	}
 	removeJunction(t, dir)
-	err := CwdBeforeResume(svc, l.final)
+	_, err := beforeResume(t, svc, l.final)
 	if err == nil || !strings.Contains(err.Error(), "reparse point") {
 		t.Errorf("the check before the resume: %v; want the junction refused", err)
 	}
@@ -233,7 +249,8 @@ func TestCwdJunctionAfterCheck(t *testing.T) {
 	w.mkdir(dir, w.readList())
 	l := w.launched(runOpts{cwd: dir})
 	svc := asService(t, l)
-	if err := CwdBeforeResume(svc, l.final); err != nil {
+	held, err := beforeResume(t, svc, l.final)
+	if err != nil {
 		t.Fatalf("the check before the resume: %v", err)
 	}
 	if err := setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
@@ -242,12 +259,17 @@ func TestCwdJunctionAfterCheck(t *testing.T) {
 	removeJunction(t, dir)
 	resumeAsService(t, l)
 	start := time.Now()
-	err := CwdAfterResume(svc, l.job, l.final)
+	err = CwdAfterResume(svc, l.job, l.final)
 	t.Logf("the check after the resume: %v, after %v", err, time.Since(start))
 	if err == nil || !strings.Contains(err.Error(), "not the folder held") {
 		t.Errorf("the check after the resume: %v; want the folder refused", err)
 	}
 	jobEnded(t, l)
+	// The run's end check, after the job ends: the folder became a link.
+	if link, err := held.BecameLink(); err != nil || !link {
+		t.Errorf("the end check: link %v, %v; want the change said", link, err)
+	}
+	_ = held.Close()
 }
 
 // TestCwdNoHandle: no working-folder handle within CwdCheckLimit (here the
@@ -278,7 +300,7 @@ func TestCwdChangedAtOnce(t *testing.T) {
 	w.mkdir(filepath.Join(dir, "sub"), w.readList())
 	l := w.launched(runOpts{cwd: dir, extraEnv: map[string]string{chdirEnv: "sub"}})
 	svc := asService(t, l)
-	if err := CwdBeforeResume(svc, l.final); err != nil {
+	if _, err := beforeResume(t, svc, l.final); err != nil {
 		t.Fatalf("the check before the resume: %v", err)
 	}
 	resumeAsService(t, l)
@@ -312,7 +334,7 @@ func TestCwdProgramExited(t *testing.T) {
 	w := newWorld(t)
 	l := w.launched(runOpts{cwd: w.work, extraEnv: map[string]string{exitEnv: "1"}})
 	svc := asService(t, l)
-	if err := CwdBeforeResume(svc, l.final); err != nil {
+	if _, err := beforeResume(t, svc, l.final); err != nil {
 		t.Fatalf("the check before the resume: %v", err)
 	}
 	resumeAsService(t, l)
@@ -346,7 +368,7 @@ func TestCwdWow64(t *testing.T) {
 	if err := windows.IsWow64Process(svc, &wow); err != nil || !wow {
 		t.Fatalf("the program is not a WoW64 process: %v, %v", wow, err)
 	}
-	if err := CwdBeforeResume(svc, l.final); err != nil {
+	if _, err := beforeResume(t, svc, l.final); err != nil {
 		t.Errorf("the check before the resume: %v", err)
 	}
 	var after error

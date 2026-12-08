@@ -20,6 +20,8 @@ import (
 // 386 (a WoW64 child): both checks pass on a plain folder; a junction set
 // in place before the check before the resume is refused there; one set
 // after it is refused by the check after the resume, which ends the job.
+// The end check, after the job ends, says the folder became a link only
+// in that last case.
 func TestCwdChecksAsThisUser(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -60,7 +62,7 @@ func TestCwdChecksAsThisUser(t *testing.T) {
 					}
 					removeAfter(t, job, proc, dir)
 				}
-				err := CwdBeforeResume(proc, rep)
+				held, err := beforeResume(t, proc, rep)
 				if junction == "before the check" {
 					if err == nil || !strings.Contains(err.Error(), "reparse point") {
 						t.Errorf("the check before the resume: %v; want the junction refused", err)
@@ -92,6 +94,14 @@ func TestCwdChecksAsThisUser(t *testing.T) {
 						t.Errorf("the job was not ended: %d, %v", ev, err)
 					}
 				}
+				// The run's end check, after the job ends.
+				_ = windows.TerminateJobObject(job, 1)
+				_, _ = windows.WaitForSingleObject(proc, 5000)
+				link, err := held.BecameLink()
+				if err != nil || link != (junction == "after the check") {
+					t.Errorf("the end check: link %v, %v", link, err)
+				}
+				_ = held.Close()
 			})
 		}
 	}
