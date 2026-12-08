@@ -760,6 +760,44 @@ func TestCwdEntriesBusy(t *testing.T) {
 	}
 }
 
+// TestCwdEntriesDenied: a working folder with entries none of which can
+// be held is refused, never run unheld (owner decision a, GC #24385):
+// entries the runner may not open, all of them, at StepCwdEntriesDenied
+// with NoEntryDenied; with one of them held open for delete by another
+// handle, at StepCwdEntriesBusy with NoEntryBusy. No program, an empty
+// job.
+func TestCwdEntriesDenied(t *testing.T) {
+	w := newWorld(t)
+	deny := "D:P(A;;FA;;;SY)(A;;FA;;;BA)" // the runner granted nothing
+	for _, c := range []struct {
+		name       string
+		busy       bool
+		step, none string
+	}{
+		{"all denied", false, StepCwdEntriesDenied, NoEntryDenied},
+		{"busy and denied", true, StepCwdEntriesBusy, NoEntryBusy},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := filepath.Join(w.root, "denied-"+randHex(t, 4))
+			w.mkdir(dir, w.readList())
+			w.mkdir(filepath.Join(dir, "a"), deny)
+			w.mkfile(filepath.Join(dir, "b.txt"), deny)
+			if c.busy {
+				w.mkfile(filepath.Join(dir, "c.txt"), w.readList())
+				h := openForDelete(t, filepath.Join(dir, "c.txt"))
+				t.Cleanup(func() { windows.CloseHandle(h) })
+			}
+			l := w.start(runOpts{cwd: dir})
+			if l.exitCode != ExitFailed || l.final.Failed() != c.step || l.final.PID != 0 || l.final.CwdEntryNone != c.none {
+				t.Errorf("exit %d, failed %q, pid %d, none %q; want exit %d at %q with %q", l.exitCode, l.final.Failed(), l.final.PID, l.final.CwdEntryNone, ExitFailed, c.step, c.none)
+			}
+			if n := jobEmptied(t, l.job); n != 0 {
+				t.Errorf("%d processes left in the job", n)
+			}
+		})
+	}
+}
+
 // openForDelete opens p for DELETE, sharing everything, as another
 // program holding it would.
 func openForDelete(t *testing.T, p string) windows.Handle {

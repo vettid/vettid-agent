@@ -46,11 +46,21 @@ func TestStepClass(t *testing.T) {
 		StepProgramTokenList: ClassAccessList, StepTokenReadBack: ClassAccessList,
 		StepRestrictedToken: ClassRestricted, StepImage: ClassImage,
 		StepSecretRead: ClassStart, StepKeyWrite: ClassStart, StepProgramStart: ClassStart, StepCwdHandle: ClassStart, StepCwdRights: ClassAccessList,
-		StepCwd: ClassCwd, StepCwdList: ClassStart, StepCwdEntriesBusy: ClassCwdInUse, StepReadOnlyCheck: ClassCwd, StepReport: ClassReport,
+		StepCwd: ClassCwd, StepCwdList: ClassStart, StepCwdEntriesBusy: ClassCwdInUse, StepCwdEntriesDenied: ClassCwdDenied, StepReadOnlyCheck: ClassCwd, StepReport: ClassReport,
 		"anything else": ClassStart,
 	} {
 		if got := StepClass(step); got != want {
 			t.Errorf("StepClass(%q) = %q, want %q", step, got, want)
+		}
+	}
+	// AGENT-PLAN §11 "Working folder in use" and "Working folder not
+	// openable", character for character.
+	for _, c := range []struct{ got, want string }{
+		{TextEntriesBusy, "The program could not start: files in its working folder are held open by another program. Close the other program and try again."},
+		{TextEntriesDenied, "The program could not start: it cannot open any file in its working folder. Check the folder's permissions and try again."},
+	} {
+		if c.got != c.want {
+			t.Errorf("text:\n got %s\nwant %s", c.got, c.want)
 		}
 	}
 }

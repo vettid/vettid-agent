@@ -9,19 +9,20 @@ package launcher
 // hold to the program like the folder's: while the program runs the entry
 // cannot be deleted, renamed or moved, so the folder cannot become empty,
 // and no junction or symbolic link can be set on it (measured:
-// vettid/vettid-agent#89). An empty, unlistable or unholdable folder is
-// left as is, and the checks around the resume apply.
+// vettid/vettid-agent#89). An empty or unlistable folder, or one holding
+// only reparse points, is left as is, and the checks around the resume
+// apply.
 //
 // A failure to open or read the listing of a listable folder refuses the
 // run (step "cwd_list", "the start"), and so does an AccessCheck that
 // fails rather than answers (step "cwd_rights", "an access list"); an
 // entry that cannot be opened, is a reparse point or whose
-// rights the program's token is not granted is passed over, and if none
-// is left the run goes on with no entry held and the reason in the report.
-// When there are entries to try and every one is held open by another
-// program (owner decision a, GC #24215), the run is refused instead (step
-// "cwd_entries_busy", "the working folder in use"), with NoEntryBusy in
-// the report.
+// rights the program's token is not granted is passed over for the next.
+// When there are entries to try and none can be held, the run is refused
+// (owner decisions a, GC #24215 and #24385): with one or more held open
+// by another program, at step "cwd_entries_busy" ("the working folder in
+// use", NoEntryBusy); with none so, at step "cwd_entries_denied" ("the
+// working folder not openable", NoEntryDenied).
 
 import (
 	"errors"
@@ -52,8 +53,8 @@ const (
 	NoEntryNotListable = "none held: the folder is not listable"
 	NoEntryEmpty       = "none held: the folder is empty"
 	NoEntryOnlyLinks   = "none held: the folder holds only reparse points"
-	NoEntryUnholdable  = "none held: no entry could be held"
-	NoEntryBusy        = "none held: every entry is held open by another program"
+	NoEntryBusy        = "none held: one or more entries are held open by another program"
+	NoEntryDenied      = "none held: the program may open no entry"
 )
 
 // The kinds of a held entry, as the report says them.
@@ -124,7 +125,11 @@ func entryOrder(dirs, files []string) (order []string, isDir []bool) {
 // handle, never following a link, sharing read and write and never
 // delete; it must not be a reparse point, and the program's token must be
 // granted the entry's rights (AccessCheck), else it is passed over. It
-// returns the entry, or none and the reason.
+// returns the entry, or none and the reason. With candidates and none
+// held, the reason is NoEntryBusy if one or more was held open by another
+// program, else NoEntryDenied (which also covers a candidate whose id
+// could not be read or that became a reparse point since the listing;
+// chosen, fail closed); the launcher refuses either.
 func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*heldEntry, string, error) {
 	if !listable {
 		return nil, NoEntryNotListable, nil
@@ -157,10 +162,10 @@ func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*he
 	switch {
 	case len(order) == 0:
 		return nil, NoEntryOnlyLinks, nil
-	case busy == len(order):
+	case busy > 0:
 		return nil, NoEntryBusy, nil
 	}
-	return nil, NoEntryUnholdable, nil
+	return nil, NoEntryDenied, nil
 }
 
 // errEntryList is a failure to list a listable folder ("the start");

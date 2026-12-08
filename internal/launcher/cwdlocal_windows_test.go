@@ -395,7 +395,34 @@ func TestHoldEntry(t *testing.T) {
 			if err := setObjectListByPath(filepath.Join(dir, "locked"), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
 				t.Fatal(err)
 			}
-		}, true, NoEntryUnholdable},
+		}, true, NoEntryBusy},
+		{"busy, denied and a free one", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			busy(filepath.Join(dir, "a.txt"))
+			mustMkdir(t, filepath.Join(dir, "locked"))
+			if err := setObjectListByPath(filepath.Join(dir, "locked"), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(dir, "z.txt"))
+		}, true, "z.txt"},
+		{"every entry denied", func(dir string) {
+			mustMkdir(t, filepath.Join(dir, "locked"))
+			if err := setObjectListByPath(filepath.Join(dir, "locked"), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			// READ_CONTROL and SYNCHRONIZE only: no read.
+			if err := setObjectListByPath(filepath.Join(dir, "a.txt"), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
+				t.Fatal(err)
+			}
+		}, true, NoEntryDenied},
+		{"denied entries and a junction", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			if err := setObjectListByPath(filepath.Join(dir, "a.txt"), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
+				t.Fatal(err)
+			}
+			junctionAt(filepath.Join(dir, "j"))
+		}, true, NoEntryDenied},
 		{"busy entries and a junction", func(dir string) {
 			mustWrite(t, filepath.Join(dir, "a.txt"))
 			busy(filepath.Join(dir, "a.txt"))
@@ -814,12 +841,12 @@ func TestHoldEntryAccessCheck(t *testing.T) {
 	if e.id != mustID(t, filepath.Join(dir, "b.txt")) {
 		t.Errorf("held %s, want b.txt (a.txt denied by the check)", e.id)
 	}
-	// The denied entry alone: passed over, nothing holdable, no error.
+	// The denied entry alone: passed over, none held, denied, no error.
 	if err := os.Remove(filepath.Join(dir, "b.txt")); err != nil {
 		t.Fatal(err)
 	}
-	if e, none, err := holdEntry(h, restricted, true); err != nil || e != nil || none != NoEntryUnholdable {
-		t.Errorf("only a denied entry: %v, %q, %v; want %q", e, none, err, NoEntryUnholdable)
+	if e, none, err := holdEntry(h, restricted, true); err != nil || e != nil || none != NoEntryDenied {
+		t.Errorf("only a denied entry: %v, %q, %v; want %q", e, none, err, NoEntryDenied)
 	}
 	// A failing check refuses.
 	entryAccess = func(windows.Handle, windows.Token) (uint32, error) { return 0, errors.New("a test fault") }
@@ -1038,8 +1065,11 @@ func TestCwdReasonListability(t *testing.T) {
 		{NoEntryNotListable, false, true},
 		{NoEntryNotListable, true, false},
 		{NoEntryOnlyLinks, false, false},
-		{NoEntryUnholdable, false, false},
+		{NoEntryOnlyLinks, true, true},
+		{"none held: no entry could be held", true, false}, // the reason before GC #24385
 		{NoEntryBusy, true, false},
+		{NoEntryDenied, true, false},
+		{NoEntryDenied, false, false},
 	} {
 		r := *rep
 		r.CwdEntryNone, r.CwdListable = c.none, c.listable

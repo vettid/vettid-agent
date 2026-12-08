@@ -79,7 +79,7 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, strin
 	switch {
 	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "" && rep.CwdEntryKind == "":
 		switch rep.CwdEntryNone {
-		case NoEntryEmpty, NoEntryOnlyLinks, NoEntryUnholdable:
+		case NoEntryEmpty, NoEntryOnlyLinks:
 			if rep.CwdListable {
 				return 0, "", nil
 			}

@@ -221,8 +221,12 @@ func (l *run) steps() int {
 		l.step(step, fmt.Errorf("the hold of an entry: %w", err))
 		return ExitFailed
 	}
-	if l.rep.CwdEntryNone == NoEntryBusy {
-		l.step(StepCwdEntriesBusy, errors.New("every entry of the working folder is held open by another program"))
+	switch l.rep.CwdEntryNone {
+	case NoEntryBusy:
+		l.step(StepCwdEntriesBusy, errors.New("no entry of the working folder could be held, and one or more is held open by another program"))
+		return ExitFailed
+	case NoEntryDenied:
+		l.step(StepCwdEntriesDenied, errors.New("no entry of the working folder could be held, and none is held open by another program"))
 		return ExitFailed
 	}
 	if l.entry != nil {

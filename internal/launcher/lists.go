@@ -139,6 +139,7 @@ const (
 	StepCwdRights        = "cwd_rights"
 	StepCwdList          = "cwd_list"
 	StepCwdEntriesBusy   = "cwd_entries_busy"
+	StepCwdEntriesDenied = "cwd_entries_denied"
 	StepReadOnlyCheck    = "readonly_check"
 	StepSecretRead       = "secret_read"
 	StepKeyWrite         = "key_write"
@@ -152,7 +153,7 @@ const (
 // knownSteps are the step names a report may carry.
 var knownSteps = map[string]bool{
 	StepTokenOpen: true, StepLogonSID: true, StepTokenLock: true, StepRestrictedToken: true,
-	StepProgramDefault: true, StepProgramTokenList: true, StepCwd: true, StepCwdRights: true, StepCwdList: true, StepCwdEntriesBusy: true, StepReadOnlyCheck: true,
+	StepProgramDefault: true, StepProgramTokenList: true, StepCwd: true, StepCwdRights: true, StepCwdList: true, StepCwdEntriesBusy: true, StepCwdEntriesDenied: true, StepReadOnlyCheck: true,
 	StepSecretRead: true, StepKeyWrite: true, StepImage: true, StepProgramStart: true,
 	StepCwdHandle: true, StepTokenReadBack: true, StepReport: true,
 }
@@ -168,6 +169,7 @@ const (
 	ClassImage      = "the image"
 	ClassCwd        = "the working folder"
 	ClassCwdInUse   = "the working folder in use"
+	ClassCwdDenied  = "the working folder not openable"
 	ClassReport     = "the launcher's report"
 )
 
@@ -176,6 +178,12 @@ const (
 // ClassCwdInUse), in place of the "could not be started safely" text
 // (owner decision a, GC #24215).
 const TextEntriesBusy = "The program could not start: files in its working folder are held open by another program. Close the other program and try again."
+
+// TextEntriesDenied is AGENT-PLAN §11's "Working folder not openable",
+// what the member is told for a run refused at StepCwdEntriesDenied
+// (class ClassCwdDenied), in place of the "could not be started safely"
+// text (owner decision a, GC #24385).
+const TextEntriesDenied = "The program could not start: it cannot open any file in its working folder. Check the folder's permissions and try again."
 
 // StepClass is the §11 <step> name of a failed launcher step. A step the
 // spec does not name is "the start", the step the program was never
@@ -195,6 +203,8 @@ func StepClass(step string) string {
 		return ClassCwd
 	case StepCwdEntriesBusy:
 		return ClassCwdInUse
+	case StepCwdEntriesDenied:
+		return ClassCwdDenied
 	case StepReport:
 		return ClassReport
 	default:
