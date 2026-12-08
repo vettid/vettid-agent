@@ -23,10 +23,14 @@ const (
 	TokenAllAccess = 0xf01ff
 	// TokenQuery is TOKEN_QUERY.
 	TokenQuery = 0x8
-	// ServiceOnProgramProcess is SYNCHRONIZE, PROCESS_TERMINATE and
-	// PROCESS_QUERY_LIMITED_INFORMATION: the service's entry on the
-	// program's process and in its token's default list.
-	ServiceOnProgramProcess = 0x101001
+	// ServiceInDefaultList is SYNCHRONIZE, PROCESS_TERMINATE and
+	// PROCESS_QUERY_LIMITED_INFORMATION: the service's entry in the
+	// program token's default list.
+	ServiceInDefaultList = 0x101001
+	// ServiceOnProgramProcess is ServiceInDefaultList with PROCESS_VM_READ
+	// and PROCESS_DUP_HANDLE, for the working-folder checks around the
+	// resume (0.1.7, §3 (c)): the service's entry on the program's process.
+	ServiceOnProgramProcess = 0x101051
 	// ServiceOnProgramThread is SYNCHRONIZE,
 	// THREAD_QUERY_LIMITED_INFORMATION and THREAD_SUSPEND_RESUME: the
 	// service's entry on the program's first thread.
@@ -93,7 +97,7 @@ func OwnTokenLock() string {
 // 0x101001, Administrators TOKEN_QUERY and OWNER RIGHTS SYNCHRONIZE only.
 func ProgramDefaultList(logon, service string) string {
 	return fmt.Sprintf("D:(A;;GA;;;%s)(A;;GA;;;SY)(A;;%#x;;;%s)(A;;%#x;;;BA)(A;;0x100000;;;OW)",
-		logon, ServiceOnProgramProcess, service, TokenQuery)
+		logon, ServiceInDefaultList, service, TokenQuery)
 }
 
 // ProgramTokenList is the program token's own list, set on the restricted
@@ -165,8 +169,8 @@ const (
 
 // StepClass is the §11 <step> name of a failed launcher step. A step the
 // spec does not name is "the start", the step the program was never
-// started by (the cwd handle's duplicate included: chosen; not in the
-// spec).
+// started by; the held folder's duplicate into the program is "the
+// start" (AGENT-PLAN 0.1.27).
 func StepClass(step string) string {
 	switch step {
 	case StepLogonSID, StepProgramDefault, StepProgramTokenList, StepTokenReadBack:

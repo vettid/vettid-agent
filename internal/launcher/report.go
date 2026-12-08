@@ -47,8 +47,16 @@ type Report struct {
 
 	// CwdFinal is the working folder's final path, from the held handle.
 	CwdFinal string `json:"cwd_final,omitempty"`
-	// CwdListable says whether the runner may list the folder.
+	// CwdListable says whether the program's token is granted
+	// FILE_LIST_DIRECTORY on the folder (so the held handle holds it).
 	CwdListable bool `json:"cwd_listable,omitempty"`
+	// CwdVolume and CwdIndex are the held folder's volume serial number
+	// and file index, for the service's check before the resume.
+	CwdVolume uint32 `json:"cwd_volume,omitempty"`
+	CwdIndex  uint64 `json:"cwd_index,omitempty"`
+	// CwdHandle is the value of the held folder's handle in the program
+	// (its duplicate), which the service duplicates for its checks.
+	CwdHandle uint64 `json:"cwd_handle,omitempty"`
 	// ReadOnlyChecked says the read-only check ran (the run asked for
 	// it); WriteGranted is its result: the program's token is granted
 	// one of ReadOnlyWriteRights on the folder itself.

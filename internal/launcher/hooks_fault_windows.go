@@ -19,6 +19,8 @@ import (
 //     path runs;
 //   - image-mismatch: the started image reads as another file than the
 //     one checked before the start;
+//   - cwd-handle-fail: the held folder's duplicate into the program
+//     fails, so the program is ended and not reported;
 //   - final-report-fail: sending the final report fails, so the program
 //     is ended and the reason said on standard error;
 //   - hold: the launcher waits 5 s after its final report, so the test

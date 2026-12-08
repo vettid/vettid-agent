@@ -70,6 +70,8 @@ type programFacts struct {
 	TokenList     string   `json:"token_list"`
 	DefaultList   string   `json:"default_list"`
 	Cwd           string   `json:"cwd"`
+	CwdVolume     uint32   `json:"cwd_volume"` // "." opened by its path, as the loader does
+	CwdIndex      uint64   `json:"cwd_index"`
 	SecretHash    string   `json:"secret_hash,omitempty"`
 	SecretPresent bool     `json:"secret_present"`
 	KeyHash       string   `json:"key_hash,omitempty"`
@@ -126,6 +128,15 @@ func programMain() int {
 		own.Close()
 	}
 	f.Cwd, _ = os.Getwd()
+	if h, err := windows.CreateFile(windows.StringToUTF16Ptr("."), windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err != nil {
+		fail("opening .", err)
+	} else {
+		if f.CwdVolume, f.CwdIndex, err = fileID(h); err != nil {
+			fail("the identity of .", err)
+		}
+		windows.CloseHandle(h)
+	}
 	// GetConsoleCP answers 0 when the process has no console.
 	if cp, _, _ := procGetConsoleCP.Call(); cp != 0 {
 		f.HasConsole = true
@@ -280,7 +291,7 @@ func TestHooksOnlyWithTag(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, s := range []string{hookEnv, leakEnv, "readback-fail", "image-mismatch", "final-report-fail"} {
+		for _, s := range []string{hookEnv, leakEnv, "readback-fail", "image-mismatch", "final-report-fail", "cwd-handle-fail"} {
 			if got := bytes.Contains(b, []byte(s)); got != c.want {
 				t.Errorf("%s holds %q: %v, want %v", filepath.Base(c.exe), s, got, c.want)
 			}
@@ -877,7 +888,11 @@ func enableDebug(t *testing.T) {
 // finish checks the program the launcher reported: its process and
 // first-thread lists, its place in the job and its suspend count, then
 // resumes it and reads what it reports about itself.
-func (w *world) finish(l *launch) programFacts {
+func (w *world) finish(l *launch) programFacts { return w.finishAfter(l, nil) }
+
+// finishAfter is finish, calling after (if any) right after the resume,
+// as the service's check after the resume runs.
+func (w *world) finishAfter(l *launch, after func()) programFacts {
 	t := w.t
 	t.Helper()
 	if l.exitCode != ExitOK || l.final.Failed() != "" || l.final.PID == 0 {
@@ -926,6 +941,9 @@ func (w *world) finish(l *launch) programFacts {
 	if n, err := windows.ResumeThread(th); err != nil || n != 1 {
 		t.Fatalf("resuming the program: %d, %v", n, err)
 	}
+	if after != nil {
+		after()
+	}
 	if ev, err := windows.WaitForSingleObject(proc, 30000); err != nil || ev != windows.WAIT_OBJECT_0 {
 		t.Fatalf("the program did not exit: %d, %v", ev, err)
 	}
@@ -966,7 +984,7 @@ func TestLaunch(t *testing.T) {
 		t.Errorf("the report: %+v", l.final)
 	}
 	wantSteps := []string{StepTokenOpen, StepLogonSID, StepTokenLock, StepRestrictedToken, StepProgramDefault,
-		StepProgramTokenList, StepCwd, StepImage, StepProgramStart, StepTokenReadBack}
+		StepProgramTokenList, StepCwd, StepImage, StepProgramStart, StepCwdHandle, StepTokenReadBack}
 	var got []string
 	for _, s := range l.final.Steps {
 		got = append(got, s.Name)
@@ -993,6 +1011,10 @@ func TestLaunch(t *testing.T) {
 	}
 	if !strings.EqualFold(strings.TrimRight(f.Cwd, `\`), w.work) {
 		t.Errorf("the program's folder %s, want %s", f.Cwd, w.work)
+	}
+	if vol, idx := mustID(t, w.work); l.final.CwdVolume != vol || l.final.CwdIndex != idx || f.CwdVolume != vol || f.CwdIndex != idx || l.final.CwdHandle == 0 {
+		t.Errorf("the folder's identity: reported %d/%d (handle %#x), the program's . %d/%d; want %d/%d",
+			l.final.CwdVolume, l.final.CwdIndex, l.final.CwdHandle, f.CwdVolume, f.CwdIndex, vol, idx)
 	}
 	if f.SecretPresent {
 		t.Error("the program has the secret's variable, which the run did not ask for")

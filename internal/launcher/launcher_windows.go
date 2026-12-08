@@ -190,15 +190,19 @@ func (l *run) steps() int {
 	if !l.step(StepProgramTokenList, setObjectList(windows.Handle(l.restricted), ProgramTokenList(logon))) {
 		return ExitFailed
 	}
-	l.cwd, l.rep.CwdFinal, l.rep.CwdListable, err = holdFolder(l.c.Cwd, l.c.ReadOnly)
+	var granted uint32
+	l.cwd, l.rep.CwdFinal, granted, err = holdFolder(l.c.Cwd, l.restricted)
 	if !l.step(StepCwd, err) {
 		return ExitFailed
 	}
+	l.rep.CwdListable = granted&windows.FILE_LIST_DIRECTORY != 0
+	if l.rep.CwdVolume, l.rep.CwdIndex, err = fileID(l.cwd); !l.step(StepCwd, err) {
+		return ExitFailed
+	}
 	if l.c.ReadOnly {
-		l.rep.WriteGranted, err = writeGranted(l.cwd, l.restricted)
-		if !l.step(StepReadOnlyCheck, err) {
-			return ExitFailed
-		}
+		// The AccessCheck ran in holdFolder, with the program's token.
+		l.rep.WriteGranted = granted&ReadOnlyWriteRights != 0
+		l.step(StepReadOnlyCheck, nil)
 		l.rep.ReadOnlyChecked = true
 	}
 	if err := l.secret(); err != nil {
@@ -223,6 +227,22 @@ func (l *run) steps() int {
 	if err != nil {
 		return l.abandon(StepImage, err)
 	}
+	// The held folder goes into the suspended program (0.1.7, §3 (c)), so
+	// it stays held through the program's start; the launcher's own hold
+	// ends here.
+	var dup windows.Handle
+	if hook("cwd-handle-fail") {
+		err = errors.New("a test fault") // before the duplicate
+	} else {
+		err = windows.DuplicateHandle(windows.CurrentProcess(), l.cwd, l.pi.Process, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS)
+	}
+	if err != nil {
+		return l.abandon(StepCwdHandle, fmt.Errorf("DuplicateHandle: %w", err))
+	}
+	windows.CloseHandle(l.cwd)
+	l.cwd = 0
+	l.rep.CwdHandle = uint64(dup)
+	l.step(StepCwdHandle, nil)
 	l.rep.TokenListSet, err = readBackTokenList(l.pi.Process, ProgramTokenList(logon))
 	if err == nil && hook("readback-fail") {
 		err = errors.New("a test fault")
@@ -239,7 +259,7 @@ func (l *run) steps() int {
 func (l *run) abandon(step string, err error) int {
 	l.ended = l.endProgram()
 	l.step(step, fmt.Errorf("%w; the program: %s", err, l.ended))
-	l.rep.PID, l.rep.TID = 0, 0
+	l.rep.PID, l.rep.TID, l.rep.CwdHandle = 0, 0, 0
 	return ExitFailed
 }
 
@@ -701,24 +721,26 @@ func securityAttributes(sddl string) (*windows.SecurityAttributes, error) {
 }
 
 // holdFolder opens the working folder as the runner and holds it
-// (AGENT-PLAN §4.9): every element of the path as given is opened
-// without following a link and refused if it is a reparse point; the
-// folder is then opened without FILE_SHARE_DELETE and held, checked to be
-// a directory and not a reparse point through that handle, and its final
-// path read from the handle must equal the path given but for case. It
-// returns the handle, the final path and whether the runner may list it.
-// With readOnly the handle also holds READ_CONTROL, for the check.
+// (AGENT-PLAN §4.9; AGENT-SEPARATE-ACCOUNT 0.1.7 §3 (c)): every element of
+// the path as given is opened without following a link and refused if it
+// is a reparse point; the folder is then opened with FolderHoldRights,
+// sharing read and write and never delete, checked to be a directory and
+// not a reparse point through that handle, and its final path read from
+// the handle must equal the path given but for case. The program's token
+// is checked against the folder's list (AccessCheck); when it is granted
+// FILE_LIST_DIRECTORY, the folder is reopened through the handle with that
+// right added, so the hold the program gets never holds a right its token
+// lacks beyond FolderHoldRights. It returns the handle, the final path and
+// the rights the program's token is granted.
 //
 // An element above the folder that the runner may not open (a member's
 // profile folder above a share, the service's state folder above the run
-// folders) is not checked by its own open, contrary to AGENT-PLAN §4.9's
-// wording (chosen; not in the spec): refusing it would refuse ordinary
-// runs under a member's profile folder. A junction or symbolic link there
-// changes the final path, which must equal the path given, so it is
-// refused all the same. Said plainly: a volume mount point there leaves
-// the final path unchanged, so it is accepted; only an administrator can
-// make one.
-func holdFolder(path string, readOnly bool) (windows.Handle, string, bool, error) {
+// folders) is passed over (AGENT-PLAN 0.1.27, chosen): a junction or
+// symbolic link there changes the final path, which must equal the path
+// given, so it is refused all the same. Said plainly: a volume mount
+// point there leaves the final path unchanged, so it is accepted; only an
+// administrator can make one.
+func holdFolder(path string, program windows.Token) (windows.Handle, string, uint32, error) {
 	parts := strings.Split(path, `\`)
 	for i := 2; i <= len(parts); i++ {
 		p := strings.Join(parts[:i], `\`)
@@ -730,42 +752,88 @@ func holdFolder(path string, readOnly bool) (windows.Handle, string, bool, error
 			continue // the final path's comparison covers it
 		}
 		if err != nil {
-			return 0, "", false, fmt.Errorf("opening %q: %w", p, err)
+			return 0, "", 0, fmt.Errorf("opening %q: %w", p, err)
 		}
 		err = plainDirectory(h)
 		windows.CloseHandle(h)
 		if err != nil {
-			return 0, "", false, fmt.Errorf("%q: %w", p, err)
+			return 0, "", 0, fmt.Errorf("%q: %w", p, err)
 		}
 	}
-	base := uint32(windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
-	if readOnly {
-		base |= windows.READ_CONTROL
-	}
-	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
-	listable := true
-	h, err := openNoFollow(path, base|windows.FILE_LIST_DIRECTORY, share)
-	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		listable = false
-		h, err = openNoFollow(path, base, share)
-	}
+	h, err := openNoFollow(path, FolderHoldRights, folderHoldShare)
 	if err != nil {
-		return 0, "", false, fmt.Errorf("holding the folder: %w", err)
+		return 0, "", 0, fmt.Errorf("holding the folder: %w", err)
+	}
+	fail := func(err error) (windows.Handle, string, uint32, error) {
+		windows.CloseHandle(h)
+		return 0, "", 0, err
 	}
 	if err := plainDirectory(h); err != nil {
-		windows.CloseHandle(h)
-		return 0, "", false, err
+		return fail(err)
 	}
 	final, err := finalPath(h)
 	if err != nil {
-		windows.CloseHandle(h)
-		return 0, "", false, err
+		return fail(err)
 	}
 	if !sameOrdinalIgnoreCase(strings.TrimRight(final, `\`), strings.TrimRight(path, `\`)) {
-		windows.CloseHandle(h)
-		return 0, "", false, errors.New("the folder's final path differs from the path given")
+		return fail(errors.New("the folder's final path differs from the path given"))
 	}
-	return h, final, listable, nil
+	granted, err := programAccess(h, program)
+	if err != nil {
+		return fail(err)
+	}
+	if granted&windows.FILE_LIST_DIRECTORY != 0 {
+		// Reopened through the handle (the same folder, whatever its path
+		// names now), with the list right added.
+		r, err := reopen(h, FolderHoldRights|windows.FILE_LIST_DIRECTORY, folderHoldShare)
+		if err != nil {
+			return fail(fmt.Errorf("reopening the folder to list it: %w", err))
+		}
+		windows.CloseHandle(h)
+		h = r
+	}
+	return h, final, granted, nil
+}
+
+// FolderHoldRights are the rights of the held working folder's handle,
+// which the program gets (AGENT-SEPARATE-ACCOUNT 0.1.7 §3 (c)), with
+// FILE_LIST_DIRECTORY added when the program's token is granted it:
+// FILE_TRAVERSE (a right the sharing check counts, so the hold holds),
+// FILE_READ_ATTRIBUTES, READ_CONTROL and SYNCHRONIZE. No write or delete
+// right.
+const FolderHoldRights = windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL | windows.SYNCHRONIZE
+
+// folderHoldShare is the hold's sharing: read and write, never delete, so
+// the folder and every folder above it cannot be renamed, moved or
+// deleted while it is held.
+const folderHoldShare = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+
+// reopen opens the folder h names again, through h (NtCreateFile with h
+// as the root and an empty name), with rights and share: the same folder,
+// whatever its path names now, never following a link.
+func reopen(h windows.Handle, rights, share uint32) (windows.Handle, error) {
+	empty, err := windows.NewNTUnicodeString("")
+	if err != nil {
+		return 0, err
+	}
+	oa := windows.OBJECT_ATTRIBUTES{RootDirectory: h, ObjectName: empty}
+	oa.Length = uint32(unsafe.Sizeof(oa))
+	var r windows.Handle
+	var iosb windows.IO_STATUS_BLOCK
+	if err := windows.NtCreateFile(&r, rights, &oa, &iosb, nil, 0, share, windows.FILE_OPEN,
+		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0); err != nil {
+		return 0, fmt.Errorf("NtCreateFile: %w", err)
+	}
+	return r, nil
+}
+
+// fileID is h's volume serial number and file index.
+func fileID(h windows.Handle) (uint32, uint64, error) {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return 0, 0, err
+	}
+	return fi.VolumeSerialNumber, uint64(fi.FileIndexHigh)<<32 | uint64(fi.FileIndexLow), nil
 }
 
 var procCompareStringOrdinal = windows.NewLazySystemDLL("kernel32.dll").NewProc("CompareStringOrdinal")
@@ -839,19 +907,19 @@ func finalPath(h windows.Handle) (string, error) {
 	return p, nil
 }
 
-// writeGranted runs AccessCheck for the program's token (an
+// programAccess runs AccessCheck for the program's token (an
 // identification copy of the restricted token) on the held folder's
-// descriptor, and reports whether any of ReadOnlyWriteRights is granted
-// (AGENT-PLAN §4.9).
-func writeGranted(folder windows.Handle, program windows.Token) (bool, error) {
+// descriptor and returns the rights granted (MAXIMUM_ALLOWED): the
+// read-only check (AGENT-PLAN §4.9) and the hold's list right.
+func programAccess(folder windows.Handle, program windows.Token) (uint32, error) {
 	sd, err := windows.GetSecurityInfo(folder, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return false, fmt.Errorf("the folder's descriptor: %w", err)
+		return 0, fmt.Errorf("the folder's descriptor: %w", err)
 	}
 	var imp windows.Token
 	if err := windows.DuplicateTokenEx(program, windows.TOKEN_QUERY, nil, windows.SecurityIdentification, windows.TokenImpersonation, &imp); err != nil {
-		return false, fmt.Errorf("DuplicateTokenEx: %w", err)
+		return 0, fmt.Errorf("DuplicateTokenEx: %w", err)
 	}
 	defer imp.Close()
 	var granted, status uint32
@@ -860,12 +928,12 @@ func writeGranted(folder windows.Handle, program windows.Token) (bool, error) {
 	if ok, _, e := procAccessCheck.Call(uintptr(unsafe.Pointer(sd)), uintptr(imp), maximumAllowed,
 		uintptr(unsafe.Pointer(&fileMapping)), uintptr(unsafe.Pointer(&privs[0])), uintptr(unsafe.Pointer(&plen)),
 		uintptr(unsafe.Pointer(&granted)), uintptr(unsafe.Pointer(&status))); ok == 0 {
-		return false, fmt.Errorf("AccessCheck: %w", e)
+		return 0, fmt.Errorf("AccessCheck: %w", e)
 	}
 	if status == 0 {
 		granted = 0 // nothing granted
 	}
-	return granted&ReadOnlyWriteRights != 0, nil
+	return granted, nil
 }
 
 // startedImage checks the started process's image (AGENT-PLAN §4.9): the

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -193,4 +194,86 @@ func TestHoldImage(t *testing.T) {
 	if err := os.Remove(p + ".moved"); err != nil {
 		t.Errorf("delete after the close: %v", err)
 	}
+}
+
+// TestHoldFolder (any user, this user's token as the program's): a folder
+// the token may list is held listable (reopened through the handle); one
+// it may only traverse is held without the list right. Either way the
+// identity is the folder's, and while it is held a rename and a delete of
+// the folder and a rename of its parent are refused; all succeed after
+// the close.
+func TestHoldFolder(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	u, err := tok.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, listable := range []bool{true, false} {
+		t.Run(fmt.Sprintf("listable %v", listable), func(t *testing.T) {
+			parent := filepath.Join(t.TempDir(), "p")
+			dir := filepath.Join(parent, "cwd")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if !listable {
+				// Traverse, attributes, READ_CONTROL and SYNCHRONIZE only; the
+				// parent's FILE_DELETE_CHILD still allows a rename or delete.
+				if err := setObjectListByPath(dir, fmt.Sprintf("D:P(A;;0x1200a0;;;%s)", u.User.Sid)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h, final, granted, err := holdFolder(dir, tok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sameOrdinalIgnoreCase(final, dir) || (granted&windows.FILE_LIST_DIRECTORY != 0) != listable {
+				t.Errorf("final %q, granted %#x", final, granted)
+			}
+			buf := make([]uint64, 512) // 8-byte aligned
+			lerr := windows.GetFileInformationByHandleEx(h, windows.FileIdBothDirectoryInfo, (*byte)(unsafe.Pointer(&buf[0])), 8*uint32(len(buf)))
+			if (lerr == nil) != listable {
+				t.Errorf("listing through the held handle: %v", lerr)
+			}
+			vol, idx, err := fileID(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			moves := []func() error{
+				func() error { return os.Rename(dir, dir+"-moved") },
+				func() error { return os.Remove(dir) },
+				func() error { return os.Rename(parent, parent+"-moved") },
+			}
+			for i, m := range moves {
+				if err := m(); err == nil {
+					t.Errorf("move %d while held: allowed", i)
+				}
+			}
+			windows.CloseHandle(h)
+			if err := os.Rename(dir, dir+"-moved"); err != nil {
+				t.Errorf("the folder's rename after the close: %v", err)
+			}
+			h2, err := windows.CreateFile(windows.StringToUTF16Ptr(dir+"-moved"), windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+				windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(h2)
+			if v2, i2, err := fileID(h2); err != nil || v2 != vol || i2 != idx {
+				t.Errorf("the held identity %d/%d is not the folder's %d/%d (%v)", vol, idx, v2, i2, err)
+			}
+		})
+	}
+}
+
+// setObjectListByPath sets a protected list on a file or folder by path.
+func setObjectListByPath(path, sddl string) error {
+	d, err := dacl(sddl)
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, d, nil)
 }

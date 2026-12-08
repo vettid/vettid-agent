@@ -26,7 +26,7 @@ func TestListsPinned(t *testing.T) {
 		{"own token lock", OwnTokenLock(), "D:P(A;;0xf01ff;;;SY)(A;;0x8;;;OW)(A;;0x8;;;BA)"},
 		{"program default", ProgramDefaultList(tLogon, tSvc), "D:(A;;GA;;;" + tLogon + ")(A;;GA;;;SY)(A;;0x101001;;;" + tSvc + ")(A;;0x8;;;BA)(A;;0x100000;;;OW)"},
 		{"program token", ProgramTokenList(tLogon), "D:P(A;;0xf01ff;;;SY)(A;;0xf01ff;;;" + tLogon + ")(A;;0x8;;;OW)(A;;0x8;;;BA)"},
-		{"program process", ProgramProcessList(tLogon, tSvc), "D:P(A;;0x1fffff;;;" + tLogon + ")(A;;0x1fffff;;;SY)(A;;0x101001;;;" + tSvc + ")(A;;0x100000;;;OW)"},
+		{"program process", ProgramProcessList(tLogon, tSvc), "D:P(A;;0x1fffff;;;" + tLogon + ")(A;;0x1fffff;;;SY)(A;;0x101051;;;" + tSvc + ")(A;;0x100000;;;OW)"},
 		{"program thread", ProgramThreadList(tLogon, tSvc), "D:P(A;;0x1fffff;;;" + tLogon + ")(A;;0x1fffff;;;SY)(A;;0x100802;;;" + tSvc + ")(A;;0x100800;;;OW)"},
 		{"key file", KeyFileList("S-1-5-21-1-2-3-1001"), "D:P(A;;FR;;;S-1-5-21-1-2-3-1001)"},
 	} {
