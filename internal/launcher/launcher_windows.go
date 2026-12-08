@@ -67,6 +67,7 @@ func Run(args []string) int {
 		noReport(err)
 		return ExitUsage
 	}
+	hookStart()
 	rp, err := openPipe(c.ReportPipe, reportPipeRights)
 	if err != nil {
 		noReport(fmt.Errorf("opening the report pipe: %w", err))
@@ -82,6 +83,7 @@ func Run(args []string) int {
 		}
 		code = ExitNoReport
 	}
+	hookBeforeExit()
 	l.close()
 	return code
 }
@@ -192,14 +194,31 @@ func (l *run) steps() int {
 	}
 	clear(l.env)
 	l.rep.PID, l.rep.TID = l.pi.ProcessId, l.pi.ThreadId
+	if err := startedImage(l.pi.Process, l.rep.ImageVolume, l.rep.ImageIndex); err != nil {
+		return l.abandon(StepImage, err)
+	}
 	l.rep.TokenListSet, err = readBackTokenList(l.pi.Process, ProgramTokenList(logon))
-	if !l.step(StepTokenReadBack, err) {
-		// Not reported, so not left: the service is told the step.
-		_ = windows.TerminateProcess(l.pi.Process, 1)
-		l.rep.PID, l.rep.TID = 0, 0
-		return ExitFailed
+	if err == nil && hook("readback-fail") {
+		err = errors.New("a test fault")
+	}
+	if err != nil {
+		return l.abandon(StepTokenReadBack, err)
 	}
 	return ExitOK
+}
+
+// abandon ends the suspended program after a failed step (not reported,
+// so not left), confirms its end, and records the step with both.
+func (l *run) abandon(step string, err error) int {
+	end := "ended"
+	if terr := windows.TerminateProcess(l.pi.Process, 1); terr != nil {
+		end = "TerminateProcess: " + terr.Error()
+	} else if ev, werr := windows.WaitForSingleObject(l.pi.Process, 5000); werr != nil || ev != windows.WAIT_OBJECT_0 {
+		end = fmt.Sprintf("its end not confirmed (%d, %v)", ev, werr)
+	}
+	l.step(step, fmt.Errorf("%w; the program: %s", err, end))
+	l.rep.PID, l.rep.TID = 0, 0
+	return ExitFailed
 }
 
 // secret receives an env secret or the runner-owned key file's value
@@ -397,16 +416,23 @@ func logonSID(tok windows.Token) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var found []string
+	// Every S-1-5-5-x-y group counts, whatever its attributes, and so does
+	// every group marked as a logon SID: there must be one of each, and
+	// they must be the same.
+	var byPattern, byAttr []string
 	for _, a := range g.AllGroups() {
+		s := a.Sid.String()
+		if ValidLogonSID(s) {
+			byPattern = append(byPattern, s)
+		}
 		if a.Attributes&windows.SE_GROUP_LOGON_ID != 0 {
-			found = append(found, a.Sid.String())
+			byAttr = append(byAttr, s)
 		}
 	}
-	if len(found) != 1 || !ValidLogonSID(found[0]) {
-		return "", fmt.Errorf("%d logon SIDs, not exactly one S-1-5-5-x-y", len(found))
+	if len(byPattern) != 1 || len(byAttr) != 1 || byPattern[0] != byAttr[0] {
+		return "", fmt.Errorf("%d S-1-5-5-x-y groups and %d marked logon SIDs, not exactly one logon SID", len(byPattern), len(byAttr))
 	}
-	return found[0], nil
+	return byPattern[0], nil
 }
 
 // restrict builds the program's token from tok: every privilege removed
@@ -427,7 +453,30 @@ func restrict(tok windows.Token) (windows.Token, error) {
 		r.Close()
 		return 0, err
 	}
+	if err := consoleDenyOnly(r); err != nil {
+		r.Close()
+		return 0, err
+	}
 	return r, nil
+}
+
+// consoleDenyOnly checks that tok holds CONSOLE LOGON, deny-only and not
+// enabled.
+func consoleDenyOnly(tok windows.Token) error {
+	g, err := tok.GetTokenGroups()
+	if err != nil {
+		return fmt.Errorf("the restricted token's groups: %w", err)
+	}
+	for _, a := range g.AllGroups() {
+		if a.Sid.String() != consoleLogonSID {
+			continue
+		}
+		if a.Attributes&windows.SE_GROUP_USE_FOR_DENY_ONLY == 0 || a.Attributes&windows.SE_GROUP_ENABLED != 0 {
+			return fmt.Errorf("CONSOLE LOGON is not deny-only in the restricted token (%#x)", a.Attributes)
+		}
+		return nil
+	}
+	return errors.New("the restricted token holds no CONSOLE LOGON group")
 }
 
 // onlyChangeNotify checks that tok holds no privilege but
@@ -542,7 +591,36 @@ func setDefaultList(tok windows.Token, sddl string) error {
 	if err := windows.SetTokenInformation(tok, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&dd)), uint32(unsafe.Sizeof(dd))); err != nil {
 		return fmt.Errorf("SetTokenInformation: %w", err)
 	}
+	got, err := defaultList(tok)
+	if err != nil {
+		return err
+	}
+	if want, err := normalList(sddl); err != nil || got != want {
+		return fmt.Errorf("the default list reads back as %s", got)
+	}
 	return nil
+}
+
+// defaultList reads tok's default access list in normal form.
+func defaultList(tok windows.Token) (string, error) {
+	var n uint32
+	_ = windows.GetTokenInformation(tok, windows.TokenDefaultDacl, nil, 0, &n)
+	if n == 0 {
+		return "", errors.New("the default list: no size")
+	}
+	buf := make([]byte, n)
+	if err := windows.GetTokenInformation(tok, windows.TokenDefaultDacl, &buf[0], n, &n); err != nil {
+		return "", fmt.Errorf("the default list: %w", err)
+	}
+	acl := *(**windows.ACL)(unsafe.Pointer(&buf[0]))
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return "", err
+	}
+	if err := sd.SetDACL(acl, true, false); err != nil {
+		return "", err
+	}
+	return listOf(sd)
 }
 
 // readBackTokenList reads the list of the program's actual primary token
@@ -635,11 +713,26 @@ func holdFolder(path string, readOnly bool) (windows.Handle, string, bool, error
 		windows.CloseHandle(h)
 		return 0, "", false, err
 	}
-	if !strings.EqualFold(strings.TrimRight(final, `\`), strings.TrimRight(path, `\`)) {
+	if !sameOrdinalIgnoreCase(strings.TrimRight(final, `\`), strings.TrimRight(path, `\`)) {
 		windows.CloseHandle(h)
 		return 0, "", false, errors.New("the folder's final path differs from the path given")
 	}
 	return h, final, listable, nil
+}
+
+var procCompareStringOrdinal = windows.NewLazySystemDLL("kernel32.dll").NewProc("CompareStringOrdinal")
+
+// sameOrdinalIgnoreCase compares as the file system does:
+// CompareStringOrdinal with case ignored. It fails closed.
+func sameOrdinalIgnoreCase(a, b string) bool {
+	ua, err1 := windows.UTF16FromString(a)
+	ub, err2 := windows.UTF16FromString(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	r, _, _ := procCompareStringOrdinal.Call(uintptr(unsafe.Pointer(&ua[0])), uintptr(len(ua)-1),
+		uintptr(unsafe.Pointer(&ub[0])), uintptr(len(ub)-1), 1)
+	return r == 2 // CSTR_EQUAL
 }
 
 func openNoFollow(path string, rights, share uint32) (windows.Handle, error) {
@@ -715,6 +808,35 @@ func writeGranted(folder windows.Handle, program windows.Token) (bool, error) {
 	return granted&ReadOnlyWriteRights != 0, nil
 }
 
+// startedImage checks the started process's image (AGENT-PLAN §4.9): the
+// path QueryFullProcessImageNameW gives, opened without following a link,
+// must be the file the pre-check read (its volume serial number and file
+// index).
+func startedImage(proc windows.Handle, vol uint32, idx uint64) error {
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(proc, 0, &buf[0], &n); err != nil {
+		return fmt.Errorf("QueryFullProcessImageNameW: %w", err)
+	}
+	p := windows.UTF16ToString(buf[:n])
+	h, err := openNoFollow(p, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+	if err != nil {
+		return fmt.Errorf("opening the started image: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return err
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("the started image's path is a reparse point")
+	}
+	if fi.VolumeSerialNumber != vol || uint64(fi.FileIndexHigh)<<32|uint64(fi.FileIndexLow) != idx {
+		return errors.New("the started image is not the file checked before the start")
+	}
+	return nil
+}
+
 // imageIdentity is the program image's volume serial number and file
 // index (a pre-check; the service's own read decides).
 func imageIdentity(path string) (uint32, uint64, error) {
@@ -783,6 +905,9 @@ func envBlock(name string, value []byte) ([]uint16, error) {
 		b = append(b, u...)
 	}
 	if value == nil {
+		if len(b) == 0 {
+			return []uint16{0, 0}, nil
+		}
 		return append(b, 0), nil
 	}
 	if !utf8.Valid(value) {

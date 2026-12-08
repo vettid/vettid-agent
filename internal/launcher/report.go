@@ -67,8 +67,12 @@ type Report struct {
 	TokenListSet bool `json:"token_list_set,omitempty"`
 }
 
-// Failed is the first failed step, or "" when every step succeeded.
+// Failed is the first failed step, or "" when every step succeeded. A
+// report with no steps fails closed, as the report's own step.
 func (r *Report) Failed() string {
+	if len(r.Steps) == 0 {
+		return StepReport
+	}
 	for _, s := range r.Steps {
 		if !s.OK {
 			return s.Name
@@ -95,7 +99,9 @@ func WriteFrame(w io.Writer, r *Report) error {
 
 // ReadFrame reads one frame and decodes it strictly: unknown fields, a
 // kind other than early or final, an empty or oversized frame and
-// trailing data are refused.
+// trailing data are refused, and so is any frame that is not exactly
+// what WriteFrame writes for the report it holds (a duplicate key, a key
+// in another case, other spacing or order).
 func ReadFrame(r io.Reader) (*Report, error) {
 	var n [4]byte
 	if _, err := io.ReadFull(r, n[:]); err != nil {
@@ -115,8 +121,11 @@ func ReadFrame(r io.Reader) (*Report, error) {
 	if err := d.Decode(&rep); err != nil {
 		return nil, fmt.Errorf("report: %w", err)
 	}
-	if d.More() {
+	if _, err := d.Token(); err != io.EOF {
 		return nil, errors.New("report: data after the report")
+	}
+	if canon, err := json.Marshal(&rep); err != nil || !bytes.Equal(canon, b) {
+		return nil, errors.New("report: not in its one written form")
 	}
 	if rep.Kind != KindEarly && rep.Kind != KindFinal {
 		return nil, fmt.Errorf("report: kind %q", rep.Kind)

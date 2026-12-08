@@ -39,8 +39,8 @@ func TestStepClass(t *testing.T) {
 		StepTokenOpen: ClassLock, StepTokenLock: ClassLock,
 		StepLogonSID: ClassAccessList, StepProgramDefault: ClassAccessList,
 		StepProgramTokenList: ClassAccessList, StepTokenReadBack: ClassAccessList,
-		StepRestrictedToken: ClassStart, StepSecretRead: ClassStart, StepKeyWrite: ClassStart,
-		StepImage: ClassStart, StepProgramStart: ClassStart,
+		StepRestrictedToken: ClassRestricted, StepImage: ClassImage,
+		StepSecretRead: ClassStart, StepKeyWrite: ClassStart, StepProgramStart: ClassStart, StepCwdHandle: ClassStart,
 		StepCwd: ClassCwd, StepReadOnlyCheck: ClassCwd, StepReport: ClassReport,
 		"anything else": ClassStart,
 	} {
@@ -99,6 +99,21 @@ func TestParseArgs(t *testing.T) {
 		"secret is report":   append(baseArgs(), "-secret", tReport, "-env", "X"),
 		"env name":           append(baseArgs(), "-secret", tSecret, "-env", "A=B"),
 		"env name digit":     append(baseArgs(), "-secret", tSecret, "-env", "1A"),
+		"cwd verbatim":       replaceArg(baseArgs(), "-cwd", `\\?\C:\work`),
+		"cwd dot element":    replaceArg(baseArgs(), "-cwd", `C:\work\.\run`),
+		"cwd colon":          replaceArg(baseArgs(), "-cwd", `C:\work\a:b`),
+		"cmdline NUL":        replaceArg(baseArgs(), "-cmdline", "git\x00status"),
+		"service paren":      replaceArg(baseArgs(), "-service", "S-1-5-80-1)(A;;FA;;;WD"),
+		"pipe suffix":        replaceArg(baseArgs(), "-report", tReport+`\x`),
+		"pipe too long":      replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-`+strings.Repeat("a", 65)),
+		"program device":     replaceArg(baseArgs(), "-program", `C:\tools\NUL`),
+		"program device ext": replaceArg(baseArgs(), "-program", `C:\tools\con.exe`),
+		"program com":        replaceArg(baseArgs(), "-program", `C:\tools\COM1.txt`),
+		"program stream":     replaceArg(baseArgs(), "-program", `C:\tools\git.exe:x`),
+		"key device":         append(baseArgs(), "-secret", tSecret, "-key", `C:\state\key\aux`),
+		"key stream":         append(baseArgs(), "-secret", tSecret, "-key", `C:\state\key\k:x`),
+		"flag twice":         append(baseArgs(), "-cwd", `C:\other`),
+		"readonly twice":     append(baseArgs(), "-readonly", "-readonly"),
 		"key relative":       append(baseArgs(), "-secret", tSecret, "-key", `key\k`),
 	}
 	for name, a := range bad {
@@ -124,7 +139,7 @@ func TestReportRoundTrip(t *testing.T) {
 	if err := WriteFrame(&b, in); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteFrame(&b, &Report{Kind: KindEarly, LogonSID: tLogon}); err != nil {
+	if err := WriteFrame(&b, &Report{Kind: KindEarly, LogonSID: tLogon, Steps: []Step{{Name: StepTokenOpen, OK: true}}}); err != nil {
 		t.Fatal(err)
 	}
 	out, err := ReadFrame(&b)
@@ -157,10 +172,17 @@ func TestReportRefused(t *testing.T) {
 		"bad logon SID": frame(`{"kind":"early","logon_sid":"S-1-5-21-1","steps":[]}`),
 		"short":         bytes.NewReader([]byte{10, 0, 0, 0, '{'}),
 		"oversized":     bytes.NewReader([]byte{0, 0, 2, 0}),
+		"duplicate key": frame(`{"kind":"final","kind":"final","steps":[]}`),
+		"key case":      frame(`{"Kind":"final","steps":[]}`),
+		"spacing":       frame(`{"kind": "final","steps":[]}`),
+		"over MaxFrame": bytes.NewReader(append([]byte{1, 0, 1, 0}, bytes.Repeat([]byte{' '}, MaxFrame+1)...)),
 	} {
 		if _, err := ReadFrame(r); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	if (&Report{Kind: KindFinal}).Failed() != StepReport {
+		t.Error("a report with no steps does not fail closed")
 	}
 	big := &Report{Kind: KindFinal, CwdFinal: strings.Repeat("a", MaxFrame)}
 	if err := WriteFrame(io.Discard, big); err == nil {

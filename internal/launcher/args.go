@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -51,15 +52,15 @@ func ParseArgs(args []string) (*Config, error) {
 	var c Config
 	fs := flag.NewFlagSet("vettid-agent-launcher", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&c.ReportPipe, "report", "", "")
-	fs.StringVar(&c.ServiceSID, "service", "", "")
-	fs.StringVar(&c.Cwd, "cwd", "", "")
-	fs.BoolVar(&c.ReadOnly, "readonly", false, "")
-	fs.StringVar(&c.Program, "program", "", "")
-	fs.StringVar(&c.CmdLine, "cmdline", "", "")
-	fs.StringVar(&c.SecretPipe, "secret", "", "")
-	fs.StringVar(&c.EnvName, "env", "", "")
-	fs.StringVar(&c.KeyPath, "key", "", "")
+	fs.Var(&once{p: &c.ReportPipe}, "report", "")
+	fs.Var(&once{p: &c.ServiceSID}, "service", "")
+	fs.Var(&once{p: &c.Cwd}, "cwd", "")
+	fs.Var(&onceBool{p: &c.ReadOnly}, "readonly", "")
+	fs.Var(&once{p: &c.Program}, "program", "")
+	fs.Var(&once{p: &c.CmdLine}, "cmdline", "")
+	fs.Var(&once{p: &c.SecretPipe}, "secret", "")
+	fs.Var(&once{p: &c.EnvName}, "env", "")
+	fs.Var(&once{p: &c.KeyPath}, "key", "")
 	if err := fs.Parse(args); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
@@ -105,14 +106,56 @@ func (c *Config) check() error {
 	return nil
 }
 
+// once is a string flag that may be given once.
+type once struct {
+	p   *string
+	set bool
+}
+
+func (o *once) String() string { return "" }
+
+func (o *once) Set(v string) error {
+	if o.set {
+		return errors.New("given twice")
+	}
+	o.set, *o.p = true, v
+	return nil
+}
+
+// onceBool is a boolean flag that may be given once.
+type onceBool struct {
+	p   *bool
+	set bool
+}
+
+func (o *onceBool) String() string   { return "" }
+func (o *onceBool) IsBoolFlag() bool { return true }
+
+func (o *onceBool) Set(v string) error {
+	if o.set {
+		return errors.New("given twice")
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return err
+	}
+	o.set, *o.p = true, b
+	return nil
+}
+
+// deviceName is a reserved device name, alone or with an extension.
+var deviceName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\x{b9}\x{b2}\x{b3}])(\..*)?$`)
+
 // absPath reports whether p is a drive-absolute path with no NUL, no
-// forward slash and no "." or ".." element.
+// forward slash, no colon after the drive's, and no ".", ".." or device
+// name element (an element's trailing dots and spaces ignored, as
+// Windows ignores them).
 func absPath(p string) bool {
-	if !absWindows.MatchString(p) || strings.ContainsAny(p, "/\x00") {
+	if !absWindows.MatchString(p) || strings.ContainsAny(p, "/\x00") || strings.Contains(p[2:], ":") {
 		return false
 	}
 	for _, e := range strings.Split(p[3:], `\`) {
-		if e == "." || e == ".." {
+		if e == "." || e == ".." || deviceName.MatchString(strings.TrimRight(e, ". ")) {
 			return false
 		}
 	}

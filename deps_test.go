@@ -6,6 +6,7 @@ package vettidagent_test
 // compile if either package moves or its exported API changes shape.
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -118,5 +119,20 @@ func TestLauncherDeps(t *testing.T) {
 				t.Errorf("the launcher (%s) imports %s", goos, p)
 			}
 		}
+	}
+}
+
+// TestLauncherBuildIsGUI: the Makefile's launcher target builds it as a
+// GUI-subsystem program (AGENT-SEPARATE-ACCOUNT §3 (f): no console, so no
+// conhost holding its unlocked token).
+func TestLauncherBuildIsGUI(t *testing.T) {
+	b, err := os.ReadFile("Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := strings.Cut(string(b), "\nlauncher:\n")
+	recipe, _, _ := strings.Cut(rest, "\n\n")
+	if !ok || !strings.Contains(recipe, `-ldflags "-H=windowsgui"`) || !strings.Contains(recipe, "./cmd/vettid-agent-launcher") {
+		t.Fatalf("the Makefile's launcher target does not build ./cmd/vettid-agent-launcher with -H=windowsgui: %q", recipe)
 	}
 }

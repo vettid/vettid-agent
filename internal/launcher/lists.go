@@ -105,6 +105,7 @@ const (
 	StepKeyWrite         = "key_write"
 	StepImage            = "image"
 	StepProgramStart     = "program_start"
+	StepCwdHandle        = "cwd_handle"
 	StepTokenReadBack    = "program_token_readback"
 	StepReport           = "report"
 )
@@ -116,19 +117,26 @@ const (
 	ClassAccessList = "an access list"
 	ClassLock       = "the lock"
 	ClassStart      = "the start"
+	ClassRestricted = "the restricted token"
+	ClassImage      = "the image"
 	ClassCwd        = "the working folder"
 	ClassReport     = "the launcher's report"
 )
 
 // StepClass is the §11 <step> name of a failed launcher step. A step the
 // spec does not name is "the start", the step the program was never
-// started by.
+// started by (the cwd handle's duplicate included: chosen; not in the
+// spec).
 func StepClass(step string) string {
 	switch step {
 	case StepLogonSID, StepProgramDefault, StepProgramTokenList, StepTokenReadBack:
 		return ClassAccessList
 	case StepTokenOpen, StepTokenLock:
 		return ClassLock
+	case StepRestrictedToken:
+		return ClassRestricted
+	case StepImage:
+		return ClassImage
 	case StepCwd, StepReadOnlyCheck:
 		return ClassCwd
 	case StepReport:

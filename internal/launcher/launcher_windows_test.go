@@ -3,6 +3,7 @@
 package launcher
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"debug/pe"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +76,8 @@ type programFacts struct {
 	KeyError      string   `json:"key_error,omitempty"`
 	KeyOwner      string   `json:"key_owner,omitempty"`
 	KeyList       string   `json:"key_list,omitempty"`
+	HasConsole    bool     `json:"has_console"`
+	Leak          string   `json:"leak,omitempty"`
 	Errors        []string `json:"errors,omitempty"`
 }
 
@@ -118,6 +122,13 @@ func programMain() int {
 		own.Close()
 	}
 	f.Cwd, _ = os.Getwd()
+	// GetConsoleCP answers 0 when the process has no console.
+	if cp, _, _ := procGetConsoleCP.Call(); cp != 0 {
+		f.HasConsole = true
+	}
+	if v := os.Getenv(leakEnv); v != "" {
+		f.Leak = leakCheck(v)
+	}
 	if v, ok := os.LookupEnv(secretName); ok {
 		f.SecretPresent = true
 		h := sha256.Sum256([]byte(v))
@@ -144,6 +155,35 @@ func programMain() int {
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(&f)
 	return 0
+}
+
+var (
+	procGetConsoleCP  = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleCP")
+	procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
+)
+
+// leakEnv is the hooks build's "<handle value> <event name>" (LeakEnv in
+// hooks_fault_windows.go).
+const leakEnv = "VETTID_LAUNCHER_TEST_LEAK"
+
+// leakCheck reports whether the handle value the launcher held names the
+// launcher's inheritable event in this process: "held" if so.
+func leakCheck(v string) string {
+	var h uintptr
+	var name string
+	if _, err := fmt.Sscanf(v, "%d %s", &h, &name); err != nil {
+		return "unreadable: " + err.Error()
+	}
+	buf := make([]byte, 1024)
+	var n uint32
+	if st, _, _ := procNtQueryObject.Call(h, 1 /* ObjectNameInformation */, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n))); st != 0 {
+		return fmt.Sprintf("not held (NtQueryObject %#x)", st)
+	}
+	got := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0])).String()
+	if strings.HasSuffix(got, `\`+name) {
+		return "held"
+	}
+	return fmt.Sprintf("not held (the value names %q)", got)
 }
 
 func privilegeNames(tok windows.Token) []string {
@@ -221,18 +261,45 @@ func TestLauncherIsGUI(t *testing.T) {
 	}
 }
 
-func buildLauncher(t *testing.T, dir string) string {
+func buildLauncher(t *testing.T, dir string, tags ...string) string {
 	t.Helper()
 	gobin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("no go command")
 	}
 	exe := filepath.Join(dir, "vettid-agent-launcher.exe")
-	cmd := exec.Command(gobin, "build", "-buildvcs=false", "-ldflags", "-H=windowsgui", "-o", exe, "github.com/vettid/vettid-agent/cmd/vettid-agent-launcher")
+	if len(tags) > 0 {
+		exe = filepath.Join(dir, "vettid-agent-launcher-hooks.exe")
+	}
+	cmd := exec.Command(gobin, "build", "-buildvcs=false", "-tags="+strings.Join(tags, ","), "-ldflags", "-H=windowsgui", "-o", exe, "github.com/vettid/vettid-agent/cmd/vettid-agent-launcher")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v: %s", err, out)
 	}
 	return exe
+}
+
+// hookEnv names the hooks for the hooks build (HookEnv in
+// hooks_fault_windows.go).
+const hookEnv = "VETTID_LAUNCHER_TEST_HOOK"
+
+// TestHooksOnlyWithTag: a default build of the launcher (which release
+// builds are) holds none of the test hooks; a launchertest build does.
+func TestHooksOnlyWithTag(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct {
+		exe  string
+		want bool
+	}{{buildLauncher(t, dir), false}, {buildLauncher(t, dir, "launchertest"), true}} {
+		b, err := os.ReadFile(c.exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{hookEnv, leakEnv, "readback-fail"} {
+			if got := bytes.Contains(b, []byte(s)); got != c.want {
+				t.Errorf("%s holds %q: %v, want %v", filepath.Base(c.exe), s, got, c.want)
+			}
+		}
+	}
 }
 
 // TestNoArgsExits2: the launcher refuses a bad command line with exit 2,
@@ -290,6 +357,7 @@ type world struct {
 	root     string
 	bin      string // the launcher's folder and the program (this test binary)
 	launcher string
+	hooks    string // the launchertest build
 	program  string
 	work     string // read and list for the logon SID
 	writable string // modify for the logon SID
@@ -346,6 +414,7 @@ func newWorld(t *testing.T) *world {
 	w.bin = filepath.Join(w.root, "bin")
 	w.mkdir(w.bin, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;%s)(A;OICI;0x1200a9;;;%s)", w.service, w.logon))
 	w.launcher = buildLauncher(t, w.bin)
+	w.hooks = buildLauncher(t, w.bin, "launchertest")
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -396,6 +465,20 @@ func (w *world) mkdir(path, sddl string) {
 	if err := windows.CreateDirectory(p, sa); err != nil {
 		w.t.Fatalf("CreateDirectory %s: %v", path, err)
 	}
+}
+
+func (w *world) mkfile(path, sddl string) {
+	w.t.Helper()
+	sa, err := securityAttributes(sddl)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	p, _ := windows.UTF16PtrFromString(path)
+	h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, sa, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		w.t.Fatalf("CreateFile %s: %v", path, err)
+	}
+	windows.CloseHandle(h)
 }
 
 func copyFile(t *testing.T, from, to string) {
@@ -494,6 +577,12 @@ type launch struct {
 	early    *Report
 	final    *Report
 	exitCode uint32
+	// dupBefore is an administrator's TOKEN_DUPLICATE open of the
+	// launcher's token while it is suspended, before its lock.
+	dupBefore error
+	// reportLevel and secretLevel are the impersonation levels the pipes'
+	// clients allow, read from the server's side (0 if not read).
+	reportLevel, secretLevel uint32
 }
 
 // runOpts says what the run asks for.
@@ -503,6 +592,9 @@ type runOpts struct {
 	envValue []byte // an env secret
 	keyValue []byte // the runner-owned key file
 	keyPath  string
+	hooks    string          // the hooks build, with these hooks
+	alive    func(l *launch) // called after the final report, before the launcher's exit
+	refused  bool            // the value may be refused: a failed write is not fatal
 }
 
 // start plays the service: pipes, job, the launcher started suspended
@@ -578,9 +670,14 @@ func (w *world) start(o runOpts) *launch {
 	if o.keyPath != "" {
 		vars[keyEnv] = o.keyPath
 	}
+	exe := w.launcher
+	if o.hooks != "" {
+		exe = w.hooks
+		vars[hookEnv] = o.hooks
+	}
 	env := envFor(vars)
-	app, _ := windows.UTF16PtrFromString(w.launcher)
-	cl, _ := windows.UTF16FromString(windows.ComposeCommandLine(append([]string{w.launcher}, args...)))
+	app, _ := windows.UTF16PtrFromString(exe)
+	cl, _ := windows.UTF16FromString(windows.ComposeCommandLine(append([]string{exe}, args...)))
 	dir, _ := windows.UTF16PtrFromString(w.bin)
 	si := &windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{})), Flags: windows.STARTF_USESTDHANDLES,
 		StdInput: inR, StdOutput: outW, StdErr: outW}
@@ -617,6 +714,12 @@ func (w *world) start(o runOpts) *launch {
 			t.Fatalf("the launcher holds logon SID %s, not the signed-in token's %s", ls, w.logon)
 		}
 	}
+	// The control for the token lock's test: before the lock, can an
+	// administrator open the launcher's token to duplicate it?
+	var dt windows.Token
+	if l.dupBefore = windows.OpenProcessToken(l.pi.Process, windows.TOKEN_DUPLICATE, &dt); l.dupBefore == nil {
+		dt.Close()
+	}
 	if n, err := windows.ResumeThread(l.pi.Thread); err != nil || n != 1 {
 		t.Fatalf("ResumeThread: %d, %v", n, err)
 	}
@@ -636,12 +739,20 @@ func (w *world) start(o runOpts) *launch {
 			if l.early.Kind != KindEarly || l.early.LogonSID != w.logon || l.early.Failed() != "" {
 				t.Fatalf("the early report: %+v (the token's logon SID %s)", l.early, w.logon)
 			}
+			if lvl, err := clientLevel(sp.h); err != nil {
+				t.Logf("the secret pipe's client level: %v", err)
+			} else {
+				l.secretLevel = lvl
+			}
 			v := o.envValue
 			if v == nil {
 				v = o.keyValue
 			}
 			if _, err := (&handleWriter{h: sp.h}).Write(v); err != nil {
-				t.Fatalf("writing the value: %v", err)
+				if !o.refused {
+					t.Fatalf("writing the value: %v", err)
+				}
+				t.Logf("writing the value: %v", err)
 			}
 			// Flushed (the launcher has read it all), then closed, as the
 			// service does: the launcher reads to the pipe's end.
@@ -653,6 +764,14 @@ func (w *world) start(o runOpts) *launch {
 	if l.final, err = ReadFrame(rp); err != nil {
 		t.Fatalf("the final report: %v", err)
 	}
+	if lvl, err := clientLevel(rp.h); err != nil {
+		t.Logf("the report pipe's client level: %v", err)
+	} else {
+		l.reportLevel = lvl
+	}
+	if o.alive != nil {
+		o.alive(l)
+	}
 	if ev, err := windows.WaitForSingleObject(l.pi.Process, 30000); err != nil || ev != windows.WAIT_OBJECT_0 {
 		t.Fatalf("the launcher did not exit: %d, %v", ev, err)
 	}
@@ -660,6 +779,30 @@ func (w *world) start(o runOpts) *launch {
 		t.Fatal(err)
 	}
 	return l
+}
+
+var procImpersonateNamedPipeClient = advapi32.NewProc("ImpersonateNamedPipeClient")
+
+// clientLevel is the impersonation level the pipe's client allows, read
+// by impersonating it on this (locked) thread.
+func clientLevel(h windows.Handle) (uint32, error) {
+	runtime.LockOSThread()
+	if r, _, e := procImpersonateNamedPipeClient.Call(uintptr(h)); r == 0 {
+		runtime.UnlockOSThread()
+		return 0, fmt.Errorf("ImpersonateNamedPipeClient: %w", e)
+	}
+	var tok windows.Token
+	err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok)
+	var lvl, n uint32
+	if err == nil {
+		err = windows.GetTokenInformation(tok, windows.TokenImpersonationLevel, (*byte)(unsafe.Pointer(&lvl)), 4, &n)
+		tok.Close()
+	}
+	if rerr := windows.RevertToSelf(); rerr != nil {
+		panic(fmt.Sprintf("RevertToSelf: %v", rerr)) // never go on as the client
+	}
+	runtime.UnlockOSThread()
+	return lvl, err
 }
 
 func exitOf(h windows.Handle) string {
@@ -720,6 +863,9 @@ func (w *world) finish(l *launch) programFacts {
 	t.Helper()
 	if l.exitCode != ExitOK || l.final.Failed() != "" || l.final.PID == 0 {
 		t.Fatalf("launcher exit %d, report %+v", l.exitCode, l.final)
+	}
+	if n := jobProcesses(t, l.job); n != 1 {
+		t.Errorf("the job holds %d processes with the launcher gone, want only the program", n)
 	}
 	enableDebug(t)
 	proc, err := windows.OpenProcess(windows.READ_CONTROL|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, l.final.PID)
@@ -832,6 +978,12 @@ func TestLaunch(t *testing.T) {
 	if f.SecretPresent {
 		t.Error("the program has the secret's variable, which the run did not ask for")
 	}
+	if f.HasConsole {
+		t.Error("the program has a console (DETACHED_PROCESS not given)")
+	}
+	if l.reportLevel != windows.SecurityIdentification {
+		t.Errorf("the report pipe's client allows level %d, want identification (%d)", l.reportLevel, windows.SecurityIdentification)
+	}
 }
 
 // TestLaunchEnvSecret: an env secret reaches the program's environment
@@ -843,6 +995,9 @@ func TestLaunchEnvSecret(t *testing.T) {
 	l := w.start(runOpts{cwd: w.work, envValue: value})
 	if l.early == nil {
 		t.Fatal("no early report")
+	}
+	if l.secretLevel != windows.SecurityIdentification {
+		t.Errorf("the secret pipe's client allows level %d, want identification (%d)", l.secretLevel, windows.SecurityIdentification)
 	}
 	f := w.finish(l)
 	h := sha256.Sum256(value)
@@ -918,10 +1073,10 @@ func TestLaunchRefusals(t *testing.T) {
 		}
 	}
 	w.mkdir(filepath.Join(w.writable, "sub"), fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;%s)", w.logon))
+	// A key path taken by a file the runner may write: only CREATE_NEW
+	// refuses it.
 	taken := filepath.Join(w.key, "taken")
-	if err := os.WriteFile(taken, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	w.mkfile(taken, fmt.Sprintf("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)", w.logon))
 	w.mkdir(filepath.Join(w.work, "sub"), fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;%s)", w.logon))
 	for _, c := range []struct {
 		name string
@@ -960,4 +1115,118 @@ func jobProcesses(t *testing.T, job windows.Handle) int {
 		t.Fatal(err)
 	}
 	return int(info.ActiveProcesses)
+}
+
+// TestOwnTokenLock: after its lock, an administrator may only query the
+// launcher's token (Administrators TOKEN_QUERY), and before it, the same
+// administrator could open it to duplicate it (the control).
+func TestOwnTokenLock(t *testing.T) {
+	w := newWorld(t)
+	var looked bool
+	l := w.start(runOpts{cwd: w.work, hooks: "hold", alive: func(l *launch) {
+		looked = true
+		for _, c := range []struct {
+			name   string
+			rights uint32
+			want   bool
+		}{{"TOKEN_QUERY", windows.TOKEN_QUERY, true}, {"TOKEN_DUPLICATE", windows.TOKEN_DUPLICATE, false},
+			{"READ_CONTROL", windows.READ_CONTROL, false}, {"WRITE_DAC", windows.WRITE_DAC, false}} {
+			var tok windows.Token
+			err := windows.OpenProcessToken(l.pi.Process, c.rights, &tok)
+			if err == nil {
+				tok.Close()
+			}
+			if (err == nil) != c.want {
+				t.Errorf("an administrator's %s open of the locked token: %v, want allowed %v", c.name, err, c.want)
+			}
+		}
+	}})
+	if !looked {
+		t.Fatal("the launcher was not looked at")
+	}
+	if l.dupBefore != nil {
+		t.Errorf("before the lock, an administrator's TOKEN_DUPLICATE open: %v; the control does not hold", l.dupBefore)
+	}
+	w.finish(l)
+}
+
+// TestHandleListKeepsOut: the hooks build holds an inheritable event when
+// it starts the program with inheritance on; the handle list keeps it
+// out of the program.
+func TestHandleListKeepsOut(t *testing.T) {
+	w := newWorld(t)
+	f := w.finish(w.start(runOpts{cwd: w.work, hooks: "leak"}))
+	if f.Leak == "" || f.Leak == "held" || strings.HasPrefix(f.Leak, "unreadable") {
+		t.Errorf("the launcher's inheritable event in the program: %q", f.Leak)
+	}
+	t.Logf("the launcher's inheritable event in the program: %s", f.Leak)
+}
+
+// TestReadOnlyUsesProgramToken: on a folder that grants write only to
+// CONSOLE LOGON, which the launcher's token holds and the program's holds
+// deny-only, the read-only check finds no write granted.
+func TestReadOnlyUsesProgramToken(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "console-write")
+	w.mkdir(dir, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;%s)(A;OICI;0x1301bf;;;S-1-2-1)", w.logon))
+	l := w.start(runOpts{cwd: dir, readOnly: true})
+	if !l.final.ReadOnlyChecked || l.final.WriteGranted {
+		t.Errorf("checked %v, write granted %v; want checked and not granted", l.final.ReadOnlyChecked, l.final.WriteGranted)
+	}
+	w.finish(l)
+}
+
+// TestReadBackFailure: when the program token's read-back fails (the
+// hooks build's fault), the program is ended and not reported, and the
+// launcher exits 1 naming the step.
+func TestReadBackFailure(t *testing.T) {
+	w := newWorld(t)
+	l := w.start(runOpts{cwd: w.work, hooks: "readback-fail"})
+	if l.exitCode != ExitFailed || l.final.Failed() != StepTokenReadBack || l.final.PID != 0 {
+		t.Fatalf("exit %d, failed %q, pid %d; want exit %d at %q with no program", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, StepTokenReadBack)
+	}
+	last := l.final.Steps[len(l.final.Steps)-1]
+	if !strings.Contains(last.Error, "the program: ended") {
+		t.Errorf("the step's error %q does not say the program ended", last.Error)
+	}
+	if n := jobProcesses(t, l.job); n != 0 {
+		t.Errorf("%d processes left in the job", n)
+	}
+}
+
+// TestSecretRefusals: no value, a value of 65,536 bytes, an env value
+// that is not UTF-8 or holds a NUL are refused at the secret's read; a
+// key of 65,535 bytes is taken.
+func TestSecretRefusals(t *testing.T) {
+	w := newWorld(t)
+	for _, c := range []struct {
+		name string
+		o    runOpts
+		ok   bool
+	}{
+		{"no value", runOpts{envValue: []byte{}}, false},
+		{"65536 bytes", runOpts{keyValue: bytes.Repeat([]byte{'k'}, 65536)}, false},
+		{"65535 bytes", runOpts{keyValue: bytes.Repeat([]byte{'k'}, 65535)}, true},
+		{"not UTF-8", runOpts{envValue: []byte{0xff, 0xfe}}, false},
+		{"a NUL", runOpts{envValue: []byte("a\x00b")}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := w.on(t)
+			c.o.cwd, c.o.refused = w.work, !c.ok
+			if c.o.keyValue != nil {
+				c.o.keyPath = filepath.Join(w.key, "k"+randHex(t, 8))
+			}
+			l := w.start(c.o)
+			if c.ok {
+				if l.exitCode != ExitOK || l.final.Failed() != "" {
+					t.Fatalf("exit %d, failed %q", l.exitCode, l.final.Failed())
+				}
+				w.finish(l)
+				return
+			}
+			if l.exitCode != ExitFailed || l.final.Failed() != StepSecretRead || l.final.PID != 0 {
+				t.Errorf("exit %d, failed %q, pid %d; want exit %d at %q", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, StepSecretRead)
+			}
+		})
+	}
 }

@@ -142,7 +142,12 @@ jobs:
         run: |
           set -o pipefail
           go test -count=1 -v ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
+          go test -count=1 -v -run 'TestLauncherDeps|TestLauncherBuildIsGUI' . | tee -a "$RUNNER_TEMP/launcher.txt"
           for t in TestLaunch TestLaunchEnvSecret TestLaunchKeyFile TestLaunchReadOnly TestLaunchRefusals \
+                   TestOwnTokenLock TestHandleListKeepsOut TestReadOnlyUsesProgramToken TestReadBackFailure TestSecretRefusals \
+                   "TestSecretRefusals/no_value" "TestSecretRefusals/65536_bytes" "TestSecretRefusals/65535_bytes" \
+                   "TestSecretRefusals/not_UTF-8" "TestSecretRefusals/a_NUL" \
+                   TestHooksOnlyWithTag TestLauncherDeps TestLauncherBuildIsGUI \
                    "TestLaunchRefusals/a_junction" "TestLaunchRefusals/under_a_junction" "TestLaunchRefusals/no_folder" \
                    "TestLaunchRefusals/a_junction_the_runner_cannot_open" "TestLaunchRefusals/under_a_junction_the_runner_cannot_open" \
                    "TestLaunchRefusals/a_folder_the_runner_cannot_open" "TestLaunchRefusals/the_key_path_taken" \

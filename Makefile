@@ -9,7 +9,7 @@
 
 GO ?= go
 
-.PHONY: test release-sign-test devstack-test devstack-hold-test
+.PHONY: test release-sign-test devstack-test devstack-hold-test launcher
 
 test:
 	$(GO) vet ./...
@@ -32,3 +32,9 @@ devstack-test:
 # deadline and takes over an hour.
 devstack-hold-test:
 	VETTID_DEVSTACK_HOLD=1 $(GO) test -p 1 -count=1 -tags devstack -timeout 120m -v -run '^TestExitA3Hold$$' ./internal/devstack/
+
+# The separate-account mode's run starter on Windows (AGENT-SEPARATE-ACCOUNT
+# §3 (f)): always a GUI-subsystem program (-H=windowsgui), so it has no
+# console and no conhost. TestLauncherBuildIsGUI pins this line.
+launcher:
+	GOOS=windows GOARCH=amd64 $(GO) build -trimpath -buildvcs=false -ldflags "-H=windowsgui" -o vettid-agent-launcher.exe ./cmd/vettid-agent-launcher
