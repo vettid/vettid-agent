@@ -192,6 +192,32 @@ func (l *run) steps() int {
 	}
 	clear(l.env)
 	l.rep.PID, l.rep.TID = l.pi.ProcessId, l.pi.ThreadId
+	// (measurement branch) AGENT-SEPARATE-ACCOUNT 0.1.7 as proposed: the
+	// held folder's handle into the suspended program, same access, not
+	// inheritable; then the launcher's own is closed.
+	var dup windows.Handle
+	dupAccess, dupOptions := uint32(0), uint32(windows.DUPLICATE_SAME_ACCESS)
+	if os.Getenv("VETTID_MEASURE_VARIANT") == "c" {
+		dupAccess, dupOptions = windows.FILE_TRAVERSE|windows.SYNCHRONIZE, 0 // (measurement branch) variant c
+	}
+	if err := windows.DuplicateHandle(windows.CurrentProcess(), l.cwd, l.pi.Process, &dup, dupAccess, false, dupOptions); err != nil {
+		l.step(StepProgramStart, fmt.Errorf("DuplicateHandle: %w", err))
+		_ = windows.TerminateProcess(l.pi.Process, 1)
+		l.rep.PID, l.rep.TID = 0, 0
+		return ExitFailed
+	}
+	windows.CloseHandle(l.cwd)
+	l.cwd = 0
+	if os.Getenv("VETTID_MEASURE_VARIANT") == "cpeb" {
+		// (measurement branch) variant c: the duplicate written into the
+		// child's current-directory slot before its resume.
+		before, path, err := CurDir(l.pi.Process)
+		werr := SetCurDirHandle(l.pi.Process, dup)
+		after, _, rerr := CurDir(l.pi.Process)
+		l.rep.Measure = fmt.Sprintf("dup=%#x slot before=%#x path=%q read=%v; write=%v; slot after=%#x read=%v", dup, before, path, err, werr, after, rerr)
+	} else {
+		l.rep.Measure = fmt.Sprintf("dup=%#x", dup)
+	}
 	l.rep.TokenListSet, err = readBackTokenList(l.pi.Process, ProgramTokenList(logon))
 	if !l.step(StepTokenReadBack, err) {
 		// Not reported, so not left: the service is told the step.
@@ -617,6 +643,9 @@ func holdFolder(path string, readOnly bool) (windows.Handle, string, bool, error
 		base |= windows.READ_CONTROL
 	}
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
+	if os.Getenv("VETTID_MEASURE_VARIANT") == "b" {
+		share = windows.FILE_SHARE_READ // (measurement branch) variant b
+	}
 	listable := true
 	h, err := openNoFollow(path, base|windows.FILE_LIST_DIRECTORY, share)
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {

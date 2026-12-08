@@ -65,6 +65,8 @@ type Report struct {
 	// TokenListSet says the program's primary token's list differed from
 	// ProgramTokenList on read-back and was set (and read back again).
 	TokenListSet bool `json:"token_list_set,omitempty"`
+	// Measure is the measurement branch's note (not for merge).
+	Measure string `json:"measure,omitempty"`
 }
 
 // Failed is the first failed step, or "" when every step succeeded.

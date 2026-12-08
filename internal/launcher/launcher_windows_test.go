@@ -68,6 +68,11 @@ type programFacts struct {
 	TokenList     string   `json:"token_list"`
 	DefaultList   string   `json:"default_list"`
 	Cwd           string   `json:"cwd"`
+	CwdID         string   `json:"cwd_id"`               // volume serial and file index of the folder "." opens
+	CwdFollow     string   `json:"cwd_follow,omitempty"` // "." opened following links
+	RelFile       string   `json:"rel_file,omitempty"`   // the final path of a file made by a relative name
+	CwdSlot       string   `json:"cwd_slot,omitempty"`   // its own current-directory handle value, the file id behind it, and the path
+	Created       string   `json:"created,omitempty"`    // (measurement branch) a file made in the folder
 	SecretHash    string   `json:"secret_hash,omitempty"`
 	SecretPresent bool     `json:"secret_present"`
 	KeyHash       string   `json:"key_hash,omitempty"`
@@ -118,6 +123,43 @@ func programMain() int {
 		own.Close()
 	}
 	f.Cwd, _ = os.Getwd()
+	f.CwdID = folderID(".")
+	if os.Getenv("VETTID_MEASURE_FOLLOW") == "1" {
+		if p, err := windows.UTF16PtrFromString("."); err == nil {
+			if h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err != nil {
+				f.CwdFollow = "open: " + err.Error()
+			} else {
+				var fi windows.ByHandleFileInformation
+				_ = windows.GetFileInformationByHandle(h, &fi)
+				final, _ := finalPath(h)
+				f.CwdFollow = fmt.Sprintf("%08x:%08x%08x attrs %#x %s", fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow, fi.FileAttributes, final)
+				windows.CloseHandle(h)
+			}
+		}
+		if h, path, err := CurDir(windows.CurrentProcess()); err != nil {
+			f.CwdSlot = "read: " + err.Error()
+		} else {
+			var fi windows.ByHandleFileInformation
+			ierr := windows.GetFileInformationByHandle(h, &fi)
+			f.CwdSlot = fmt.Sprintf("handle %#x id %08x:%08x%08x attrs %#x (%v) path %q", h, fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow, fi.FileAttributes, ierr, path)
+		}
+		name := fmt.Sprintf("rel-%d.txt", os.Getpid())
+		if fl, err := os.Create(name); err != nil {
+			f.RelFile = "create: " + err.Error()
+		} else {
+			final, err := finalPath(windows.Handle(fl.Fd()))
+			f.RelFile = final + " " + errText(err)
+			fl.Close()
+		}
+	}
+	if os.Getenv("VETTID_MEASURE_CREATE") == "1" {
+		name := fmt.Sprintf("created-%d.txt", os.Getpid())
+		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
+			f.Created = "refused: " + err.Error()
+		} else {
+			f.Created = "made " + name
+		}
+	}
 	if v, ok := os.LookupEnv(secretName); ok {
 		f.SecretPresent = true
 		h := sha256.Sum256([]byte(v))
@@ -503,6 +545,7 @@ type runOpts struct {
 	envValue []byte // an env secret
 	keyValue []byte // the runner-owned key file
 	keyPath  string
+	extraEnv map[string]string // (measurement branch) more of the launcher's environment
 }
 
 // start plays the service: pipes, job, the launcher started suspended
@@ -574,6 +617,9 @@ func (w *world) start(o runOpts) *launch {
 		// The launcher drops a variable of the secret's name from the
 		// environment it is given and sets the value it received.
 		vars[secretName] = "the launcher must drop this"
+	}
+	for k, v := range o.extraEnv {
+		vars[k] = v
 	}
 	if o.keyPath != "" {
 		vars[keyEnv] = o.keyPath
@@ -960,4 +1006,19 @@ func jobProcesses(t *testing.T, job windows.Handle) int {
 		t.Fatal(err)
 	}
 	return int(info.ActiveProcesses)
+}
+
+// folderID is the volume serial and file index of the folder at path, or
+// why not.
+func folderID(path string) string {
+	h, err := openNoFollow(path, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+	if err != nil {
+		return "open: " + err.Error()
+	}
+	defer windows.CloseHandle(h)
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return "info: " + err.Error()
+	}
+	return fmt.Sprintf("%08x:%08x%08x attrs %#x", fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow, fi.FileAttributes)
 }
