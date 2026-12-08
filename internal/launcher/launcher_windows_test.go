@@ -68,6 +68,7 @@ type programFacts struct {
 	TokenList     string   `json:"token_list"`
 	DefaultList   string   `json:"default_list"`
 	Cwd           string   `json:"cwd"`
+	CwdID         string   `json:"cwd_id"` // volume serial and file index of the folder "." opens
 	SecretHash    string   `json:"secret_hash,omitempty"`
 	SecretPresent bool     `json:"secret_present"`
 	KeyHash       string   `json:"key_hash,omitempty"`
@@ -118,6 +119,7 @@ func programMain() int {
 		own.Close()
 	}
 	f.Cwd, _ = os.Getwd()
+	f.CwdID = folderID(".")
 	if v, ok := os.LookupEnv(secretName); ok {
 		f.SecretPresent = true
 		h := sha256.Sum256([]byte(v))
@@ -960,4 +962,19 @@ func jobProcesses(t *testing.T, job windows.Handle) int {
 		t.Fatal(err)
 	}
 	return int(info.ActiveProcesses)
+}
+
+// folderID is the volume serial and file index of the folder at path, or
+// why not.
+func folderID(path string) string {
+	h, err := openNoFollow(path, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+	if err != nil {
+		return "open: " + err.Error()
+	}
+	defer windows.CloseHandle(h)
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return "info: " + err.Error()
+	}
+	return fmt.Sprintf("%08x:%08x%08x attrs %#x", fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow, fi.FileAttributes)
 }
