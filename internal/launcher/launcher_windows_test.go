@@ -158,29 +158,29 @@ func programMain() int {
 }
 
 var (
-	procGetConsoleCP  = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleCP")
-	procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
+	procGetConsoleCP = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleCP")
 )
 
-// leakEnv is the hooks build's "<handle value> <event name>" (LeakEnv in
+// leakEnv is the hooks build's "<handle value> <image path>" (LeakEnv in
 // hooks_fault_windows.go).
 const leakEnv = "VETTID_LAUNCHER_TEST_LEAK"
 
 // leakCheck reports whether the handle value the launcher held names the
-// launcher's inheritable event in this process: "held" if so.
+// launcher's image in this process: "held" if so.
 func leakCheck(v string) string {
+	val, path, ok := strings.Cut(v, " ")
+	if !ok || strings.HasPrefix(path, "error:") {
+		return "unreadable: " + v
+	}
 	var h uintptr
-	var name string
-	if _, err := fmt.Sscanf(v, "%d %s", &h, &name); err != nil {
-		return "unreadable: " + err.Error()
+	if _, err := fmt.Sscanf(val, "%d", &h); err != nil || h == 0 {
+		return "unreadable: " + v
 	}
-	buf := make([]byte, 1024)
-	var n uint32
-	if st, _, _ := procNtQueryObject.Call(h, 1 /* ObjectNameInformation */, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n))); st != 0 {
-		return fmt.Sprintf("not held (NtQueryObject %#x)", st)
+	got, err := finalPath(windows.Handle(h))
+	if err != nil {
+		return fmt.Sprintf("not held (%v)", err)
 	}
-	got := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0])).String()
-	if strings.HasSuffix(got, `\`+name) {
+	if strings.EqualFold(got, path) {
 		return "held"
 	}
 	return fmt.Sprintf("not held (the value names %q)", got)
@@ -577,8 +577,9 @@ type launch struct {
 	early    *Report
 	final    *Report
 	exitCode uint32
-	// dupBefore is an administrator's TOKEN_DUPLICATE open of the
-	// launcher's token while it is suspended, before its lock.
+	// dupBefore is the runner's TOKEN_DUPLICATE open of the launcher's
+	// token (as the run's signed-in token) while it is suspended, before
+	// its lock.
 	dupBefore error
 	// reportLevel and secretLevel are the impersonation levels the pipes'
 	// clients allow, read from the server's side (0 if not read).
@@ -716,10 +717,7 @@ func (w *world) start(o runOpts) *launch {
 	}
 	// The control for the token lock's test: before the lock, can an
 	// administrator open the launcher's token to duplicate it?
-	var dt windows.Token
-	if l.dupBefore = windows.OpenProcessToken(l.pi.Process, windows.TOKEN_DUPLICATE, &dt); l.dupBefore == nil {
-		dt.Close()
-	}
+	l.dupBefore = w.openTokenAs(l.pi.Process, windows.TOKEN_DUPLICATE)
 	if n, err := windows.ResumeThread(l.pi.Thread); err != nil || n != 1 {
 		t.Fatalf("ResumeThread: %d, %v", n, err)
 	}
@@ -782,6 +780,29 @@ func (w *world) start(o runOpts) *launch {
 }
 
 var procImpersonateNamedPipeClient = advapi32.NewProc("ImpersonateNamedPipeClient")
+
+var procImpersonateLoggedOnUser = advapi32.NewProc("ImpersonateLoggedOnUser")
+
+// openTokenAs opens proc's token for rights as the runner (impersonating
+// the run's signed-in token, which holds the same logon SID), on a locked
+// thread, and reports the result.
+func (w *world) openTokenAs(proc windows.Handle, rights uint32) error {
+	runtime.LockOSThread()
+	if r, _, e := procImpersonateLoggedOnUser.Call(uintptr(w.tok)); r == 0 {
+		runtime.UnlockOSThread()
+		return fmt.Errorf("ImpersonateLoggedOnUser: %w", e)
+	}
+	var tok windows.Token
+	err := windows.OpenProcessToken(proc, rights, &tok)
+	if err == nil {
+		tok.Close()
+	}
+	if rerr := windows.RevertToSelf(); rerr != nil {
+		panic(fmt.Sprintf("RevertToSelf: %v", rerr)) // never go on as the runner
+	}
+	runtime.UnlockOSThread()
+	return err
+}
 
 // clientLevel is the impersonation level the pipe's client allows, read
 // by impersonating it on this (locked) thread.
@@ -1117,9 +1138,11 @@ func jobProcesses(t *testing.T, job windows.Handle) int {
 	return int(info.ActiveProcesses)
 }
 
-// TestOwnTokenLock: after its lock, an administrator may only query the
-// launcher's token (Administrators TOKEN_QUERY), and before it, the same
-// administrator could open it to duplicate it (the control).
+// TestOwnTokenLock: after its lock, the runner itself (any process of
+// the run's logon) and an administrator may only query the launcher's
+// token (OWNER RIGHTS and Administrators TOKEN_QUERY); before it, the
+// runner could open it to duplicate it (the control, so the test fails
+// if the lock is removed).
 func TestOwnTokenLock(t *testing.T) {
 	w := newWorld(t)
 	var looked bool
@@ -1131,6 +1154,9 @@ func TestOwnTokenLock(t *testing.T) {
 			want   bool
 		}{{"TOKEN_QUERY", windows.TOKEN_QUERY, true}, {"TOKEN_DUPLICATE", windows.TOKEN_DUPLICATE, false},
 			{"READ_CONTROL", windows.READ_CONTROL, false}, {"WRITE_DAC", windows.WRITE_DAC, false}} {
+			if err := w.openTokenAs(l.pi.Process, c.rights); (err == nil) != c.want {
+				t.Errorf("the runner's %s open of the locked token: %v, want allowed %v", c.name, err, c.want)
+			}
 			var tok windows.Token
 			err := windows.OpenProcessToken(l.pi.Process, c.rights, &tok)
 			if err == nil {
@@ -1145,7 +1171,7 @@ func TestOwnTokenLock(t *testing.T) {
 		t.Fatal("the launcher was not looked at")
 	}
 	if l.dupBefore != nil {
-		t.Errorf("before the lock, an administrator's TOKEN_DUPLICATE open: %v; the control does not hold", l.dupBefore)
+		t.Errorf("before the lock, the runner's TOKEN_DUPLICATE open: %v; the control does not hold", l.dupBefore)
 	}
 	w.finish(l)
 }

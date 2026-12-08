@@ -204,6 +204,7 @@ func (l *run) steps() int {
 	if err != nil {
 		return l.abandon(StepTokenReadBack, err)
 	}
+	l.step(StepTokenReadBack, nil)
 	return ExitOK
 }
 

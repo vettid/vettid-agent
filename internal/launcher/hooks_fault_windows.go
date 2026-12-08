@@ -19,14 +19,16 @@ import (
 //     path runs;
 //   - hold: the launcher waits 5 s after its final report, so the test
 //     can look at it from outside;
-//   - leak: the launcher makes an inheritable named event before the
-//     start and gives the program its handle value and name in LeakEnv,
-//     so the program can show the handle list kept it out.
+//   - leak: the launcher opens its own image with an inheritable handle
+//     before the start and gives the program the handle's value and the
+//     image's path in LeakEnv, so the program can show the handle list
+//     kept it out.
 
 // HookEnv names the hooks, comma-separated, in the launcher's environment.
 const HookEnv = "VETTID_LAUNCHER_TEST_HOOK"
 
-// LeakEnv is "<handle value> <event name>", for the program.
+// LeakEnv is "<handle value> <image path>", or "0 <error>", for the
+// program.
 const LeakEnv = "VETTID_LAUNCHER_TEST_LEAK"
 
 func hook(name string) bool {
@@ -42,17 +44,23 @@ func hookStart() {
 	if !hook("leak") {
 		return
 	}
-	name := fmt.Sprintf("vettid-lt-leak-%d", os.Getpid())
-	n, err := windows.UTF16PtrFromString(name)
+	exe, err := os.Executable()
+	if err != nil {
+		_ = os.Setenv(LeakEnv, "0 error: "+err.Error())
+		return
+	}
+	n, err := windows.UTF16PtrFromString(exe)
 	if err != nil {
 		return
 	}
 	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), InheritHandle: 1}
-	h, err := windows.CreateEvent(sa, 0, 0, n)
+	h, err := windows.CreateFile(n, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, sa, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
+		_ = os.Setenv(LeakEnv, "0 error: "+err.Error())
 		return
 	}
-	_ = os.Setenv(LeakEnv, fmt.Sprintf("%d %s", h, name))
+	_ = os.Setenv(LeakEnv, fmt.Sprintf("%d %s", h, exe))
 }
 
 func hookBeforeExit() {
