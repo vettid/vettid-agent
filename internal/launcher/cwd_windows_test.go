@@ -386,6 +386,10 @@ func TestCwdSharedMemberFolder(t *testing.T) {
 	w := newWorld(t)
 	dir := filepath.Join(w.root, "member-"+randHex(t, 4))
 	w.mkdir(dir, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;%s)", w.logon))
+	// The service holds no backup or restore privilege; this elevated test
+	// may (as on the CI runner), so they are disabled for the test.
+	withoutPrivilege(t, "SeBackupPrivilege")
+	withoutPrivilege(t, "SeRestorePrivilege")
 	// (FILE_LIST_DIRECTORY: FILE_READ_ATTRIBUTES alone may come from the
 	// parent's list right.)
 	if h, err := windows.CreateFile(windows.StringToUTF16Ptr(dir), windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE,
@@ -516,5 +520,38 @@ func TestCwdRightsRefused(t *testing.T) {
 	}
 	if n := jobEmptied(t, l.job); n != 0 {
 		t.Errorf("%d processes left in the job", n)
+	}
+}
+
+// withoutPrivilege disables a privilege of this process's token for the
+// test and, if it was enabled, enables it again at the end.
+func withoutPrivilege(t *testing.T, name string) {
+	t.Helper()
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr(name), &luid); err != nil {
+		t.Fatal(err)
+	}
+	set := func(attr uint32) (bool, error) {
+		var tok windows.Token
+		if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err != nil {
+			return false, err
+		}
+		defer tok.Close()
+		tp := windows.Tokenprivileges{PrivilegeCount: 1}
+		tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: attr}
+		var prev windows.Tokenprivileges
+		var n uint32
+		if err := windows.AdjustTokenPrivileges(tok, false, &tp, uint32(unsafe.Sizeof(prev)), &prev, &n); err != nil {
+			return false, err
+		}
+		return prev.PrivilegeCount == 1 && prev.Privileges[0].Attributes&windows.SE_PRIVILEGE_ENABLED != 0, nil
+	}
+	was, err := set(0)
+	t.Logf("disabling %s: was enabled %v, %v", name, was, err)
+	if err != nil && !errors.Is(err, windows.ERROR_NOT_ALL_ASSIGNED) {
+		t.Fatalf("disabling %s: %v", name, err)
+	}
+	if was {
+		t.Cleanup(func() { _, _ = set(windows.SE_PRIVILEGE_ENABLED) })
 	}
 }
