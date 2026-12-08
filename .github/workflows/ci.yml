@@ -149,7 +149,7 @@ jobs:
                    "TestSecretRefusals/not_UTF-8" "TestSecretRefusals/a_NUL" \
                    TestHooksOnlyWithTag TestLauncherDeps TestLauncherBuildIsGUI TestStartedImageMismatch TestCwdOtherCase \
                    TestSameList TestEnvBlock TestFrameCap TestValidSID TestHoldImage TestKnownSteps TestFinalReportFailure \
-                   TestHoldFolder "TestHoldFolder/listable_true" "TestHoldFolder/listable_false" \
+                   TestHoldFolder "TestHoldFolder/listable_true,_duplicate_0x1000a0" "TestHoldFolder/listable_false,_duplicate_0x1000a0" "TestHoldFolder/listable_true,_duplicate_0x100000" TestCwdRightsRefused \
                    TestCwdHeldByProgram TestCwdHandleFailure TestCwdJunctionBeforeCheck TestCwdJunctionAfterCheck TestCwdNoHandle \
                    TestCwdChangedAtOnce TestCwdProgramExited TestCwdWow64 TestFolderOfHandle TestValidFileID TestCwdChecksAsThisUser \
                    "TestCwdChecksAsThisUser/native_junction_none" "TestCwdChecksAsThisUser/native_junction_before_the_check" "TestCwdChecksAsThisUser/native_junction_after_the_check" \

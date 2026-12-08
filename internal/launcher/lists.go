@@ -136,6 +136,7 @@ const (
 	StepProgramDefault   = "program_default_list"
 	StepProgramTokenList = "program_token_list"
 	StepCwd              = "cwd"
+	StepCwdRights        = "cwd_rights"
 	StepReadOnlyCheck    = "readonly_check"
 	StepSecretRead       = "secret_read"
 	StepKeyWrite         = "key_write"
@@ -149,7 +150,7 @@ const (
 // knownSteps are the step names a report may carry.
 var knownSteps = map[string]bool{
 	StepTokenOpen: true, StepLogonSID: true, StepTokenLock: true, StepRestrictedToken: true,
-	StepProgramDefault: true, StepProgramTokenList: true, StepCwd: true, StepReadOnlyCheck: true,
+	StepProgramDefault: true, StepProgramTokenList: true, StepCwd: true, StepCwdRights: true, StepReadOnlyCheck: true,
 	StepSecretRead: true, StepKeyWrite: true, StepImage: true, StepProgramStart: true,
 	StepCwdHandle: true, StepTokenReadBack: true, StepReport: true,
 }
@@ -173,7 +174,7 @@ const (
 // start" (AGENT-PLAN 0.1.27).
 func StepClass(step string) string {
 	switch step {
-	case StepLogonSID, StepProgramDefault, StepProgramTokenList, StepTokenReadBack:
+	case StepLogonSID, StepProgramDefault, StepProgramTokenList, StepTokenReadBack, StepCwdRights:
 		return ClassAccessList
 	case StepTokenOpen, StepTokenLock:
 		return ClassLock

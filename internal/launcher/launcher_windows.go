@@ -200,6 +200,12 @@ func (l *run) steps() int {
 		l.step(StepCwd, fmt.Errorf("the folder's id: %w", err))
 		return ExitFailed
 	}
+	// The rights the program's duplicate will hold, checked with the
+	// program's token before it exists ("an access list").
+	if granted&ProgramFolderRights != ProgramFolderRights {
+		l.step(StepCwdRights, fmt.Errorf("the program's token is granted %#x on the folder, not all of %#x", granted, ProgramFolderRights))
+		return ExitFailed
+	}
 	if l.c.ReadOnly {
 		// The AccessCheck ran in holdFolder, with the program's token.
 		l.rep.WriteGranted = granted&ReadOnlyWriteRights != 0
@@ -793,15 +799,17 @@ func holdFolder(path string, program windows.Token) (windows.Handle, string, uin
 const FolderHoldRights = windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL | windows.SYNCHRONIZE
 
 // ProgramFolderRights are the rights of the held folder's duplicate in the
-// program (chosen; not in the spec). The sharing hold is on the file
-// object, which the duplicate keeps whatever its rights (measured: a
-// duplicate with SYNCHRONIZE only, or none, still refuses a rename or
-// delete of the folder and a rename of its parent once the launcher's
-// handle is closed). FILE_READ_ATTRIBUTES is kept because the service's
-// check before the resume reads, through this handle, whether the folder
-// has become a reparse point and its id, which a handle without it
-// cannot.
-const ProgramFolderRights = windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
+// program (AGENT-SEPARATE-ACCOUNT 0.1.7 §3 (c)): FILE_TRAVERSE,
+// FILE_READ_ATTRIBUTES (the service's check before the resume reads,
+// through its duplicate of this handle, whether the folder has become a
+// reparse point, and its id) and SYNCHRONIZE. The launcher checks them
+// with the program's token before the start; a denied one refuses the run
+// as "an access list" (cwd_rights). The sharing hold is on the file
+// object, which a duplicate keeps whatever its rights (measured: a
+// duplicate with SYNCHRONIZE only still refuses a rename or delete of the
+// folder and a rename of its parent once the launcher's handle is
+// closed).
+const ProgramFolderRights = windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
 
 // folderHoldShare is the hold's sharing: read and write, never delete, so
 // the folder and every folder above it cannot be renamed, moved or

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -203,7 +202,8 @@ func TestHoldImage(t *testing.T) {
 // program), still refuses a rename and a delete of the folder and a
 // rename of its parent, and reads the folder's attributes and id; all
 // moves succeed once it is closed. A folder the token may only traverse
-// is held the same way.
+// is held the same way, and so is the folder by a duplicate with
+// SYNCHRONIZE only (the hold is on the file object).
 func TestHoldFolder(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -214,8 +214,12 @@ func TestHoldFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, listable := range []bool{true, false} {
-		t.Run(fmt.Sprintf("listable %v", listable), func(t *testing.T) {
+	for _, c := range []struct {
+		listable bool
+		dup      uint32
+	}{{true, ProgramFolderRights}, {false, ProgramFolderRights}, {true, windows.SYNCHRONIZE}} {
+		listable := c.listable
+		t.Run(fmt.Sprintf("listable %v, duplicate %#x", listable, c.dup), func(t *testing.T) {
 			parent := filepath.Join(longTempDir(t), "p")
 			dir := filepath.Join(parent, "cwd")
 			if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -240,16 +244,17 @@ func TestHoldFolder(t *testing.T) {
 				t.Fatalf("the held folder's id %q: %v", id, err)
 			}
 			var dup windows.Handle
-			if err := windows.DuplicateHandle(windows.CurrentProcess(), h, windows.CurrentProcess(), &dup, ProgramFolderRights, false, 0); err != nil {
+			if err := windows.DuplicateHandle(windows.CurrentProcess(), h, windows.CurrentProcess(), &dup, c.dup, false, 0); err != nil {
 				t.Fatal(err)
 			}
 			windows.CloseHandle(h)
-			var tag struct{ FileAttributes, ReparseTag uint32 }
-			if err := windows.GetFileInformationByHandleEx(dup, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
-				t.Errorf("the duplicate reads no attributes: %v", err)
-			}
-			if got, err := fileID(dup); err != nil || got != id {
-				t.Errorf("the duplicate's id %q, %v; want %q", got, err, id)
+			if c.dup&windows.FILE_READ_ATTRIBUTES != 0 {
+				if _, err := attributeTag(dup); err != nil {
+					t.Errorf("the duplicate reads no attributes: %v", err)
+				}
+				if got, err := fileID(dup); err != nil || got != id {
+					t.Errorf("the duplicate's id %q, %v; want %q", got, err, id)
+				}
 			}
 			moves := []func() error{
 				func() error { return os.Rename(dir, dir+"-moved") },

@@ -435,3 +435,24 @@ func posixRenameOnto(from, to string) error {
 	copy(buf[20:], unsafe.Slice((*byte)(unsafe.Pointer(&name[0])), 2*len(name)))
 	return windows.SetFileInformationByHandle(h, 22 /* FileRenameInfoEx */, &buf[0], uint32(len(buf)))
 }
+
+// TestCwdRightsRefused: a folder whose traverse right the runner has only
+// through CONSOLE LOGON (deny-only in the program's token) is held by the
+// launcher, but the program's token is not granted ProgramFolderRights,
+// so the run is refused at cwd_rights ("an access list") before the
+// program exists.
+func TestCwdRightsRefused(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "console-traverse")
+	w.mkdir(dir, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x120089;;;%s)(A;OICI;0x20;;;S-1-2-1)", w.logon))
+	l := w.start(runOpts{cwd: dir})
+	if l.exitCode != ExitFailed || l.final.Failed() != StepCwdRights || l.final.PID != 0 {
+		t.Fatalf("exit %d, failed %q, pid %d; want exit %d at %q with no program", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, StepCwdRights)
+	}
+	if c := StepClass(StepCwdRights); c != ClassAccessList {
+		t.Errorf("class %q, want %q", c, ClassAccessList)
+	}
+	if n := jobEmptied(t, l.job); n != 0 {
+		t.Errorf("%d processes left in the job", n)
+	}
+}

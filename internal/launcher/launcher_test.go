@@ -45,7 +45,7 @@ func TestStepClass(t *testing.T) {
 		StepLogonSID: ClassAccessList, StepProgramDefault: ClassAccessList,
 		StepProgramTokenList: ClassAccessList, StepTokenReadBack: ClassAccessList,
 		StepRestrictedToken: ClassRestricted, StepImage: ClassImage,
-		StepSecretRead: ClassStart, StepKeyWrite: ClassStart, StepProgramStart: ClassStart, StepCwdHandle: ClassStart,
+		StepSecretRead: ClassStart, StepKeyWrite: ClassStart, StepProgramStart: ClassStart, StepCwdHandle: ClassStart, StepCwdRights: ClassAccessList,
 		StepCwd: ClassCwd, StepReadOnlyCheck: ClassCwd, StepReport: ClassReport,
 		"anything else": ClassStart,
 	} {
