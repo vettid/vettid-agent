@@ -235,13 +235,16 @@ func TestCwdHandleFailure(t *testing.T) {
 }
 
 // TestCwdEntryFaults (the hooks build's faults): a listing of a listable
-// folder that fails is "the start" (cwd_list), and an AccessCheck of an
+// folder that fails is "the start" (cwd_list), and so is a listing that
+// finds nothing at all, not even ".", in a folder that is not a volume
+// root (list-not-found); an AccessCheck of an
 // entry that fails rather than answers is "an access list" (cwd_rights);
 // either refuses the run before the program exists, with an empty job.
 func TestCwdEntryFaults(t *testing.T) {
 	w := newWorld(t)
 	for _, c := range []struct{ hook, step, class string }{
 		{"cwd-list-fail", StepCwdList, ClassStart},
+		{"list-not-found", StepCwdList, ClassStart},
 		{"entry-access-fail", StepCwdRights, ClassAccessList},
 	} {
 		t.Run(c.hook, func(t *testing.T) {

@@ -23,6 +23,8 @@ import (
 //     fails, so the program is ended and not reported;
 //   - cwd-list-fail: listing the working folder to choose the entry to
 //     hold fails;
+//   - list-not-found: the listing's first query finds nothing at all,
+//     as only an empty volume root does;
 //   - entry-access-fail: the AccessCheck of an entry fails rather than
 //     answers;
 //   - final-report-fail: sending the final report fails, so the program

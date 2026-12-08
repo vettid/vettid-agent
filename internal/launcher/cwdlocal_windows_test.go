@@ -878,6 +878,22 @@ func TestCwdVolumeRoot(t *testing.T) {
 	if rep.CwdEntryID == "" {
 		t.Fatalf("no entry held in the root: %q", rep.CwdEntryNone)
 	}
+	// isVolumeRoot, which lets an empty first listing read as empty: the
+	// root is one, a folder under it is not.
+	for _, c := range []struct {
+		path string
+		want bool
+	}{{root, true}, {longTempDir(t), false}} {
+		h, _, _, err := holdFolder(c.path, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := isVolumeRoot(h)
+		windows.CloseHandle(h)
+		if err != nil || got != c.want {
+			t.Errorf("isVolumeRoot(%s) = %v, %v; want %v", c.path, got, err, c.want)
+		}
+	}
 	if _, err := beforeResume(t, proc, rep); err != nil {
 		t.Errorf("the check before the resume: %v", err)
 	}

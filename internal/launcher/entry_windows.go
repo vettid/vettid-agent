@@ -221,13 +221,22 @@ func listEntries(folder windows.Handle, limit, total int) (dirs, files []string,
 	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
 	for class := uint32(windows.FileFullDirectoryRestartInfo); !full(); class = windows.FileFullDirectoryInfo {
 		err := windows.GetFileInformationByHandleEx(list, class, &b[0], uint32(len(b)))
+		if class == windows.FileFullDirectoryRestartInfo && hook("list-not-found") {
+			err = windows.ERROR_FILE_NOT_FOUND
+		}
 		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 			ended = true
 			break
 		}
 		if class == windows.FileFullDirectoryRestartInfo && errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			// Nothing at all, not even "." and "..": only an empty volume
+			// root lists so. Anywhere else the listing failed.
+			root, rerr := isVolumeRoot(folder)
+			if rerr != nil || !root {
+				return nil, nil, 0, false, fmt.Errorf("listing the folder found no entry, not even \".\", and it is not a volume root (%v): %w", rerr, err)
+			}
 			ended = true
-			break // a volume root has no "." or "..": empty, it lists nothing at all
+			break
 		}
 		if err != nil {
 			return nil, nil, 0, false, fmt.Errorf("listing the folder: %w", err)
@@ -257,6 +266,16 @@ func listEntries(folder windows.Handle, limit, total int) (dirs, files []string,
 		}
 	}
 	return dirs, files, links, ended, nil
+}
+
+// isVolumeRoot says whether the folder h is a volume root: its final
+// path is a drive's root, as `C:\`.
+func isVolumeRoot(h windows.Handle) (bool, error) {
+	p, err := finalPath(h)
+	if err != nil {
+		return false, err
+	}
+	return len(p) == 3 && p[1] == ':' && p[2] == '\\', nil
 }
 
 // tryEntry opens one candidate with the hold's rights and READ_CONTROL
