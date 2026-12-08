@@ -62,7 +62,7 @@ func TestMeasureM1(t *testing.T) {
 			}
 			l := w.start(runOpts{cwd: dir, extraEnv: map[string]string{
 				"VETTID_MEASURE_VARIANT": variant, "VETTID_MEASURE_ENTRY": entry,
-				"VETTID_MEASURE_PROGRAM": "sleep", "VETTID_MEASURE_SLEEP_MS": "1500"}})
+				"VETTID_MEASURE_PROGRAM": "sleep", "VETTID_MEASURE_SLEEP_MS": "3000"}})
 			if l.final.PID == 0 {
 				counts["no program: "+l.final.Failed()]++
 				continue
@@ -71,6 +71,7 @@ func TestMeasureM1(t *testing.T) {
 				sample = l.final.Measure
 			}
 			proc := resumeProgram(t, l)
+			resumed := time.Now()
 			done := map[string]bool{}
 			attempts := []struct {
 				kind string
@@ -91,13 +92,14 @@ func TestMeasureM1(t *testing.T) {
 						continue
 					}
 					if err := a.do(); err == nil {
-						// Counted as during the run only if the program was still
-						// running after the attempt returned; else it may have
-						// come after the program's exit released its holds.
-						if exitedNow(proc) {
-							done[a.kind+" (at or after the program's exit)"] = true
-						} else {
+						// Counted as during the run only within the first 2.5 s
+						// after the resume, well before the program's exit at
+						// 3 s: an exiting process's handles are closed before it
+						// is signalled, so "still running" cannot tell.
+						if time.Since(resumed) < 2500*time.Millisecond {
 							done[a.kind+" (during the run)"] = true
+						} else {
+							done[a.kind+" (near or after the program's exit)"] = true
 						}
 						done[a.kind] = true
 					} else {
@@ -342,4 +344,3 @@ func sortedKeys[V any](m map[string]V) []string {
 	return ks
 }
 
-var _ = time.Second
