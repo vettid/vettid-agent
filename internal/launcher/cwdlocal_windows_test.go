@@ -100,9 +100,9 @@ func TestCwdChecksAsThisUser(t *testing.T) {
 				// The run's end check, after the job ends.
 				_ = windows.TerminateJobObject(job, 1)
 				_, _ = windows.WaitForSingleObject(proc, 5000)
-				link, err := held.BecameLink()
-				if err != nil || link != (junction == "after the check") {
-					t.Errorf("the end check: link %v, %v", link, err)
+				link, tag, err := held.BecameLink()
+				if err != nil || link != (junction == "after the check") || link != (tag == windows.IO_REPARSE_TAG_MOUNT_POINT) {
+					t.Errorf("the end check: link %v, tag %#x, %v", link, tag, err)
 				}
 				_ = held.Close()
 			})
@@ -296,6 +296,12 @@ func TestCwdHookAsThisUser(t *testing.T) {
 // passed over. While held, the entry cannot be deleted, renamed or
 // POSIX-deleted, and the folder cannot become a junction; after the
 // close it can be deleted.
+// TestHoldEntry (any user): the launcher's choice of entry, and what the
+// hold stops. Each case's folder is held as the launcher holds it; once
+// the entry is held every other entry is deleted, and then a delete, a
+// rename, a POSIX delete, a rename and a link over a held file, a junction
+// on the folder and a rename of the folder are each refused, with the
+// error each gives.
 func TestHoldEntry(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -307,6 +313,22 @@ func TestHoldEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	me := u.User.Sid.String()
+	var opened []windows.Handle // opened by a case's make; closed before the others are deleted
+	openForDelete := func(p string) {
+		h, err := windows.CreateFile(windows.StringToUTF16Ptr(p), windows.DELETE|windows.SYNCHRONIZE,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened = append(opened, h)
+	}
+	junctionAt := func(p string) {
+		mustMkdir(t, p)
+		if err := setJunction(p, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, c := range []struct {
 		name     string
 		make     func(dir string)
@@ -331,8 +353,47 @@ func TestHoldEntry(t *testing.T) {
 			}
 			mustWrite(t, filepath.Join(dir, "d.txt"))
 		}, true, "d.txt"},
+		{"a subfolder open for delete, then another", func(dir string) {
+			mustMkdir(t, filepath.Join(dir, "a"))
+			openForDelete(filepath.Join(dir, "a"))
+			mustMkdir(t, filepath.Join(dir, "b"))
+		}, true, "b"},
+		{"a file open for delete, then another", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			openForDelete(filepath.Join(dir, "a.txt"))
+			mustWrite(t, filepath.Join(dir, "b.txt"))
+		}, true, "b.txt"},
+		{"only an entry open for delete", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			openForDelete(filepath.Join(dir, "a.txt"))
+		}, true, NoEntryUnholdable},
+		{"a junction passed over", func(dir string) {
+			junctionAt(filepath.Join(dir, "a"))
+			mustWrite(t, filepath.Join(dir, "b.txt"))
+		}, true, "b.txt"},
+		{"only a junction", func(dir string) {
+			junctionAt(filepath.Join(dir, "a"))
+		}, true, NoEntryUnholdable},
+		{".git before the others", func(dir string) {
+			mustMkdir(t, filepath.Join(dir, "a"))
+			mustMkdir(t, filepath.Join(dir, ".git"))
+		}, true, ".git"},
+		{"a rebuilt folder after the others", func(dir string) {
+			mustMkdir(t, filepath.Join(dir, "build"))
+			mustMkdir(t, filepath.Join(dir, "src"))
+		}, true, "src"},
+		{"a rebuilt folder before a file", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			mustMkdir(t, filepath.Join(dir, "Node_Modules"))
+		}, true, "Node_Modules"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			opened = nil
+			defer func() {
+				for _, h := range opened {
+					windows.CloseHandle(h)
+				}
+			}()
 			dir := filepath.Join(longTempDir(t), "cwd")
 			mustMkdir(t, dir)
 			c.make(dir)
@@ -351,19 +412,52 @@ func TestHoldEntry(t *testing.T) {
 				}
 				return
 			}
+			defer windows.CloseHandle(e.h)
 			entry := filepath.Join(dir, c.want)
 			if id := mustID(t, entry); e.id != id || none != "" {
 				t.Fatalf("held %s (none %q), want %s's id %s", e.id, none, c.want, id)
 			}
-			for what, do := range map[string]func() error{
-				"delete":        func() error { return os.Remove(entry) },
-				"rename":        func() error { return os.Rename(entry, entry+"-moved") },
-				"POSIX delete":  func() error { return posixDelete(entry) },
-				"junction":      func() error { return setJunction(dir, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE) },
-				"folder rename": func() error { return os.Rename(dir, dir+"-moved") },
-			} {
-				if err := do(); err == nil {
-					t.Errorf("the entry held: %s allowed", what)
+			// Every other entry deleted: the held one keeps the folder
+			// from being empty.
+			for _, h := range opened {
+				windows.CloseHandle(h)
+			}
+			opened = nil
+			others, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range others {
+				if o.Name() != c.want {
+					p := filepath.Join(dir, o.Name())
+					_ = setObjectListByPath(p, fmt.Sprintf("D:P(A;;FA;;;%s)", me))
+					if err := os.Remove(p); err != nil {
+						t.Fatalf("deleting %s: %v", o.Name(), err)
+					}
+				}
+			}
+			isFile := filepath.Ext(c.want) == ".txt"
+			other := filepath.Join(filepath.Dir(dir), "other.txt")
+			mustWrite(t, other)
+			type try struct {
+				do   func() error
+				want windows.Errno
+			}
+			tries := map[string]try{
+				"delete":        {func() error { return os.Remove(entry) }, windows.ERROR_SHARING_VIOLATION},
+				"rename":        {func() error { return os.Rename(entry, entry+"-moved") }, windows.ERROR_SHARING_VIOLATION},
+				"POSIX delete":  {func() error { return posixDelete(entry) }, windows.ERROR_SHARING_VIOLATION},
+				"junction":      {func() error { return setJunction(dir, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE) }, windows.ERROR_DIR_NOT_EMPTY},
+				"folder rename": {func() error { return os.Rename(dir, dir+"-moved") }, windows.ERROR_SHARING_VIOLATION},
+			}
+			if isFile {
+				tries["rename over"] = try{func() error { return posixRenameOnto(other, entry) }, windows.ERROR_SHARING_VIOLATION}
+				tries["link over"] = try{func() error { return posixLinkOnto(other, entry) }, windows.ERROR_SHARING_VIOLATION}
+			}
+			for what, x := range tries {
+				err := x.do()
+				if !errors.Is(err, x.want) {
+					t.Errorf("the entry held, every other deleted: %s gave %v, want %v", what, err, x.want)
 				}
 			}
 			windows.CloseHandle(e.h)
@@ -371,6 +465,95 @@ func TestHoldEntry(t *testing.T) {
 				t.Errorf("deleting the entry after the close: %v", err)
 			}
 		})
+	}
+}
+
+// posixLinkOnto links the file from to the name to, replacing it, with
+// POSIX semantics (FileLinkInformationEx).
+func posixLinkOnto(from, to string) error {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(from), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fmt.Errorf("opening the source: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	name := windows.StringToUTF16(`\??\` + to)
+	// FILE_LINK_INFORMATION_EX on 64-bit: Flags (4), pad (4),
+	// RootDirectory (8), FileNameLength (4), FileName.
+	buf := make([]uint64, (20+2*len(name)+7)/8)
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
+	*(*uint32)(unsafe.Pointer(&b[0])) = 0x1 | 0x2 // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+	*(*uint32)(unsafe.Pointer(&b[16])) = uint32(2 * (len(name) - 1))
+	copy(b[20:], unsafe.Slice((*byte)(unsafe.Pointer(&name[0])), 2*len(name)))
+	var iosb windows.IO_STATUS_BLOCK
+	if err := windows.NtSetInformationFile(h, &iosb, &b[0], uint32(len(b)), windows.FileLinkInformation); err != nil {
+		return err.(windows.NTStatus).Errno()
+	}
+	return nil
+}
+
+// TestEntryOrder: the order candidates are tried in.
+func TestEntryOrder(t *testing.T) {
+	order, isDir := entryOrder([]string{"build", "src", ".GIT", "node_modules", "docs"}, []string{"a.txt", "b.txt"})
+	want := []string{".GIT", "src", "docs", "build", "node_modules", "a.txt", "b.txt"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Errorf("order %v, want %v", order, want)
+	}
+	for i, d := range isDir {
+		if d != (i < 5) {
+			t.Errorf("%s: folder %v", order[i], d)
+		}
+	}
+}
+
+// TestHoldEntryListing (any user): a listing read across many batches and
+// up to the cap of 4,096 entries. 4,095 files with long names (several
+// batches) and a subfolder listed after them: the subfolder, the 4,096th
+// entry, is held. One more file before it: the subfolder is the 4,097th,
+// not read, and the first file is held instead.
+func TestHoldEntryListing(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	dir := filepath.Join(longTempDir(t), "cwd")
+	mustMkdir(t, dir)
+	pad := strings.Repeat("p", 60)
+	name := func(i int) string { return fmt.Sprintf("f%04d-%s.txt", i, pad) }
+	for i := 0; i < entryScanLimit-1; i++ {
+		f, err := os.Create(filepath.Join(dir, name(i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	mustMkdir(t, filepath.Join(dir, "zz"))
+	hold := func() (string, string) {
+		h, _, _, err := holdFolder(dir, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(h)
+		dirs, files, links, err := listEntries(h, entryScanLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("listed %d folders, %d files and %d links", len(dirs), len(files), links)
+		e, none, err := holdEntry(h, tok, true)
+		if err != nil || e == nil {
+			t.Fatalf("none held: %q, %v", none, err)
+		}
+		defer windows.CloseHandle(e.h)
+		return e.id, none
+	}
+	if id, _ := hold(); id != mustID(t, filepath.Join(dir, "zz")) {
+		t.Errorf("4,096 entries: held %s, want the subfolder", id)
+	}
+	mustWrite(t, filepath.Join(dir, name(entryScanLimit-1)))
+	if id, _ := hold(); id != mustID(t, filepath.Join(dir, name(0))) {
+		t.Errorf("4,097 entries: held %s, want the first file", id)
 	}
 }
 
@@ -385,5 +568,111 @@ func mustMkdir(t *testing.T, p string) {
 	t.Helper()
 	if err := os.MkdirAll(p, 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCwdDeadlineAsThisUser (any user): the decision at the limit of the
+// check after the resume. A result the worker finished after the deadline
+// is refused even when it is ready together with the limit at the
+// decision; one finished before the deadline is taken even when the
+// decision is late.
+func TestCwdDeadlineAsThisUser(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cwdCheckDone, cwdBeforeDecide = nil, nil })
+	for _, late := range []bool{true, false} {
+		t.Run(fmt.Sprintf("finished late %v", late), func(t *testing.T) {
+			dir := filepath.Join(longTempDir(t), "cwd")
+			mustMkdir(t, dir)
+			proc, th, job, rep := startHolding(t, tok, self, dir, nil)
+			if _, err := beforeResume(t, proc, rep); err != nil {
+				t.Fatalf("the check before the resume: %v", err)
+			}
+			cwdCheckDone = nil
+			if late {
+				cwdCheckDone = func() { time.Sleep(CwdCheckLimit + 100*time.Millisecond) }
+			}
+			cwdBeforeDecide = func() { time.Sleep(CwdCheckLimit + 400*time.Millisecond) }
+			if n, err := windows.ResumeThread(th); err != nil || n != 1 {
+				t.Fatalf("ResumeThread: %d, %v", n, err)
+			}
+			// The child's loader has set its folder before the check
+			// starts, so the worker's time is its own, not the child's
+			// start.
+			for end := time.Now().Add(10 * time.Second); ; {
+				if h, err := curDirHandle(proc); err == nil && h != 0 {
+					break
+				}
+				if time.Now().After(end) {
+					t.Fatal("the child's working-folder slot was not set within 10 s")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			err := afterResume(t, proc, job, rep)
+			cwdCheckDone, cwdBeforeDecide = nil, nil
+			t.Logf("the check: %v", err)
+			if late {
+				if err == nil || !strings.Contains(err.Error(), "did not finish within") || strings.Contains(err.Error(), "%!") {
+					t.Errorf("the check: %v; want the limit", err)
+				}
+				if ev, err := windows.WaitForSingleObject(proc, 5000); err != nil || ev != windows.WAIT_OBJECT_0 {
+					t.Errorf("the job was not ended: %d, %v", ev, err)
+				}
+			} else if err != nil {
+				t.Errorf("the check: %v; want it passed", err)
+			}
+		})
+	}
+}
+
+// TestCwdEntryHardLink (any user): a held file with a second name
+// outside the folder (a hard link, made before or after the name in the
+// folder) passes the check before the resume, which requires the entry's
+// final path to be in the folder.
+func TestCwdEntryHardLink(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, outsideFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("outside name first %v", outsideFirst), func(t *testing.T) {
+			root := longTempDir(t)
+			dir, outside := filepath.Join(root, "cwd"), filepath.Join(root, "a-outside")
+			mustMkdir(t, dir)
+			mustMkdir(t, outside)
+			in, out := filepath.Join(dir, "f.txt"), filepath.Join(outside, "f.txt")
+			first, second := in, out
+			if outsideFirst {
+				first, second = out, in
+			}
+			mustWrite(t, first)
+			if err := os.Link(first, second); err != nil {
+				t.Fatal(err)
+			}
+			proc, _, _, rep := startHolding(t, tok, self, dir, nil)
+			if rep.CwdEntryID != mustID(t, in) {
+				t.Fatalf("held %q (none %q), want f.txt", rep.CwdEntryID, rep.CwdEntryNone)
+			}
+			for h, want := range map[uint64]uint32{rep.CwdHandle: ProgramFolderRights, rep.CwdEntryHandle: EntryFileRights} {
+				if got, err := grantedAccess(proc, windows.Handle(h)); err != nil || got != want {
+					t.Errorf("the handle %#x in the program holds %#x (%v), want %#x", h, got, err, want)
+				}
+			}
+			if _, err := beforeResume(t, proc, rep); err != nil {
+				t.Errorf("the check before the resume: %v", err)
+			}
+		})
 	}
 }

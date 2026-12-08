@@ -208,8 +208,8 @@ func TestCwdHeldByProgram(t *testing.T) {
 		t.Errorf("the program's . is %s, want the folder checked %s", f.CwdID, id)
 	}
 	// The run's end check: the folder did not become a link.
-	if link, err := held.BecameLink(); err != nil || link {
-		t.Errorf("the end check: link %v, %v", link, err)
+	if link, tag, err := held.BecameLink(); err != nil || link || tag != 0 {
+		t.Errorf("the end check: link %v, tag %#x, %v", link, tag, err)
 	}
 }
 
@@ -291,8 +291,8 @@ func TestCwdJunctionAfterCheck(t *testing.T) {
 	}
 	jobEnded(t, l)
 	// The run's end check, after the job ends: the folder became a link.
-	if link, err := held.BecameLink(); err != nil || !link {
-		t.Errorf("the end check: link %v, %v; want the change said", link, err)
+	if link, tag, err := held.BecameLink(); err != nil || !link || tag != windows.IO_REPARSE_TAG_MOUNT_POINT {
+		t.Errorf("the end check: link %v, tag %#x, %v; want the junction said", link, tag, err)
 	}
 	_ = held.Close()
 }
@@ -410,8 +410,8 @@ func TestCwdSharedMemberFolder(t *testing.T) {
 	if after != nil {
 		t.Errorf("the check after the resume: %v", after)
 	}
-	if link, err := held.BecameLink(); err != nil || link {
-		t.Errorf("the end check: link %v, %v", link, err)
+	if link, tag, err := held.BecameLink(); err != nil || link || tag != 0 {
+		t.Errorf("the end check: link %v, tag %#x, %v", link, tag, err)
 	}
 }
 
@@ -583,21 +583,52 @@ func TestCwdEntryHeld(t *testing.T) {
 			if l.final.CwdEntryID != id || l.final.CwdEntryHandle == 0 || l.final.CwdEntryNone != "" {
 				t.Fatalf("the report's entry %s (handle %#x, none %q), want %s %s", l.final.CwdEntryID, l.final.CwdEntryHandle, l.final.CwdEntryNone, c.held, id)
 			}
-			for what, do := range map[string]func() error{
-				"a delete of the entry":                 func() error { return os.Remove(entry) },
-				"a rename of the entry":                 func() error { return os.Rename(entry, entry+"-moved") },
-				"a POSIX delete of the entry":           func() error { return posixDelete(entry) },
-				"a junction on the folder":              func() error { return setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE) },
-				"a symbolic-link reparse on the folder": func() error { return setSymlinkReparse(dir, w.writable) },
-				"a rename of the folder":                func() error { return os.Rename(dir, dir+"-moved") },
+			// The access each handle in the program actually holds.
+			svc := asService(t, l)
+			for what, c := range map[string]struct {
+				h    uint64
+				want uint32
+			}{
+				"the folder's": {l.final.CwdHandle, ProgramFolderRights},
+				"the entry's":  {l.final.CwdEntryHandle, map[bool]uint32{true: EntryFolderRights, false: EntryFileRights}[c.held == "sub"]},
 			} {
-				if err := do(); err == nil {
-					t.Errorf("%s with the program suspended: allowed", what)
-				} else {
-					t.Logf("%s with the program suspended: %v", what, err)
+				if got, err := grantedAccess(svc, windows.Handle(c.h)); err != nil || got != c.want {
+					t.Errorf("%s handle in the program holds %#x (%v), want %#x", what, got, err, c.want)
 				}
 			}
-			svc := asService(t, l)
+			// Every other entry deleted: the held one keeps the folder
+			// from being empty.
+			if c.held == "sub" {
+				if err := os.Remove(filepath.Join(dir, "f.txt")); err != nil {
+					t.Fatalf("deleting the other entry: %v", err)
+				}
+			}
+			other := filepath.Join(w.root, "other-"+randHex(t, 4)+".txt")
+			w.mkfile(other, w.readList())
+			attempts := func(when string) {
+				type try struct {
+					do   func() error
+					want windows.Errno
+				}
+				tries := map[string]try{
+					"a delete of the entry":                 {func() error { return os.Remove(entry) }, windows.ERROR_SHARING_VIOLATION},
+					"a rename of the entry":                 {func() error { return os.Rename(entry, entry+"-moved") }, windows.ERROR_SHARING_VIOLATION},
+					"a POSIX delete of the entry":           {func() error { return posixDelete(entry) }, windows.ERROR_SHARING_VIOLATION},
+					"a junction on the folder":              {func() error { return setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE) }, windows.ERROR_DIR_NOT_EMPTY},
+					"a symbolic-link reparse on the folder": {func() error { return setSymlinkReparse(dir, w.writable) }, windows.ERROR_DIR_NOT_EMPTY},
+					"a rename of the folder":                {func() error { return os.Rename(dir, dir+"-moved") }, windows.ERROR_SHARING_VIOLATION},
+				}
+				if c.held == "f.txt" {
+					tries["a rename over the entry"] = try{func() error { return posixRenameOnto(other, entry) }, windows.ERROR_SHARING_VIOLATION}
+					tries["a link over the entry"] = try{func() error { return posixLinkOnto(other, entry) }, windows.ERROR_SHARING_VIOLATION}
+				}
+				for what, x := range tries {
+					if err := x.do(); !errors.Is(err, x.want) {
+						t.Errorf("%s %s: %v, want %v", what, when, err, x.want)
+					}
+				}
+			}
+			attempts("with the program suspended")
 			for what, change := range map[string]func(r *Report){
 				"another entry id":      func(r *Report) { r.CwdEntryID = mustID(t, w.work) },
 				"another entry handle":  func(r *Report) { r.CwdEntryHandle += 4 },
@@ -619,7 +650,10 @@ func TestCwdEntryHeld(t *testing.T) {
 				t.Error("the service holds no entry")
 			}
 			var after error
-			w.finishAfter(l, func() { after = afterResume(t, svc, l.job, l.final) })
+			w.finishAfter(l, func() {
+				after = afterResume(t, svc, l.job, l.final)
+				attempts("during the run")
+			})
 			if after != nil {
 				t.Errorf("the check after the resume: %v", after)
 			}
@@ -637,6 +671,47 @@ func TestCwdEntryHeld(t *testing.T) {
 
 // posixDelete deletes path with FileDispositionInfoEx,
 // FILE_DISPOSITION_DELETE|FILE_DISPOSITION_POSIX_SEMANTICS.
+// TestCwdEmptyFolderLinks is the control for the hold of an entry: with
+// no entry held, an empty folder can be turned in place into a junction
+// and into a symbolic link (FILE_WRITE_ATTRIBUTES; the symbolic link with
+// the privilege for it).
+func TestCwdEmptyFolderLinks(t *testing.T) {
+	w := newWorld(t)
+	enablePrivilege(t, "SeCreateSymbolicLinkPrivilege")
+	for what, set := range map[string]func(dir string) error{
+		"a junction": func(dir string) error {
+			return setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
+		},
+		"a symbolic link": func(dir string) error { return setSymlinkReparse(dir, w.writable) },
+	} {
+		dir := filepath.Join(w.root, "empty-"+randHex(t, 4))
+		w.mkdir(dir, w.readList())
+		if err := set(dir); err != nil {
+			t.Errorf("%s on an empty folder: %v", what, err)
+		}
+		if err := os.Remove(dir); err != nil {
+			t.Errorf("removing %s: %v", what, err)
+		}
+	}
+}
+
+// grantedAccess reads the access held by the handle value h in proc,
+// through a duplicate with the same access (ObjectBasicInformation).
+func grantedAccess(proc, h windows.Handle) (uint32, error) {
+	var dup windows.Handle
+	if err := windows.DuplicateHandle(proc, h, windows.CurrentProcess(), &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(dup)
+	var info [14]uint32 // OBJECT_BASIC_INFORMATION: Attributes, GrantedAccess, ...
+	if r, _, _ := procNtQueryObject.Call(uintptr(dup), 0, uintptr(unsafe.Pointer(&info[0])), unsafe.Sizeof(info), 0); r != 0 {
+		return 0, windows.NTStatus(r)
+	}
+	return info[1], nil
+}
+
+var procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
+
 func posixDelete(path string) error {
 	h, err := windows.CreateFile(windows.StringToUTF16Ptr(path), windows.DELETE|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,

@@ -11,18 +11,24 @@ package launcher
 // and no junction or symbolic link can be set on it (measured:
 // vettid/vettid-agent#89). An empty, unlistable or unholdable folder is
 // left as is, and the checks around the resume apply.
+//
+// A failure to open or read the listing itself refuses the run (step
+// "cwd"); an entry that cannot be opened, is a reparse point or whose
+// rights the program's token is not granted is passed over, and if none
+// is left the run goes on with no entry held and the reason in the report.
 
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 // entryScanLimit bounds the entries the launcher reads to choose one
-// (chosen; not in the spec): it stops at the first subfolder, and gives up
-// on holding one after this many entries.
+// (AGENT-SEPARATE-ACCOUNT §3 (c)): the listing is read to its end or to
+// this many entries, whichever comes first.
 const entryScanLimit = 4096
 
 // EntryFolderRights and EntryFileRights are the rights of the held entry's
@@ -50,33 +56,98 @@ type heldEntry struct {
 	rights uint32
 }
 
-// holdEntry lists the held folder through a relative open of its handle
-// and holds its first subfolder, else its first file, in listing order.
-// Each is opened relative to the folder's handle, never following a link,
-// sharing read and write and never delete; the program's token must be
-// granted the entry's rights (AccessCheck), else the entry is passed over.
-// It returns the entry, or none and the reason.
+// rebuiltFolders are subfolder names that build tools and package
+// managers commonly delete and make again; holding one would make such a
+// tool fail for the whole run, so they are tried after every other
+// subfolder (chosen; not in the spec). The names are compared ignoring
+// case.
+var rebuiltFolders = map[string]bool{
+	"build": true, "dist": true, "out": true, "target": true, "bin": true, "obj": true,
+	"node_modules": true, ".cache": true, ".dart_tool": true, ".gradle": true, ".next": true,
+	"__pycache__": true, ".pytest_cache": true, ".tox": true, ".venv": true, "venv": true,
+	"coverage": true, "tmp": true, "temp": true,
+}
+
+// entryOrder is the order the candidates are tried in (chosen; not in the
+// spec): `.git`, then the other subfolders, then the rebuilt ones, then
+// the files, each in listing order. A file is last because editors and
+// tools often replace a file by renaming another over it, which a held
+// file refuses.
+func entryOrder(dirs, files []string) (order []string, isDir []bool) {
+	var first, middle, last []string
+	for _, d := range dirs {
+		switch l := strings.ToLower(d); {
+		case l == ".git":
+			first = append(first, d)
+		case rebuiltFolders[l]:
+			last = append(last, d)
+		default:
+			middle = append(middle, d)
+		}
+	}
+	for _, group := range [][]string{first, middle, last} {
+		for _, d := range group {
+			order, isDir = append(order, d), append(isDir, true)
+		}
+	}
+	for _, f := range files {
+		order, isDir = append(order, f), append(isDir, false)
+	}
+	return order, isDir
+}
+
+// holdEntry lists the held folder through a relative open of its handle,
+// up to entryScanLimit entries, and holds the first candidate in
+// entryOrder that can be held. Each is opened relative to the folder's
+// handle, never following a link, sharing read and write and never
+// delete; it must not be a reparse point, and the program's token must be
+// granted the entry's rights (AccessCheck), else it is passed over. It
+// returns the entry, or none and the reason.
 func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*heldEntry, string, error) {
 	if !listable {
 		return nil, NoEntryNotListable, nil
 	}
+	dirs, files, links, err := listEntries(folder, entryScanLimit)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(dirs)+len(files)+links == 0 {
+		return nil, NoEntryEmpty, nil
+	}
+	order, isDir := entryOrder(dirs, files)
+	for i, name := range order {
+		rights, opts := uint32(EntryFileRights), uint32(windows.FILE_NON_DIRECTORY_FILE)
+		if isDir[i] {
+			rights, opts = EntryFolderRights, windows.FILE_DIRECTORY_FILE
+		}
+		if e := tryEntry(folder, program, name, rights, opts); e != nil {
+			return e, "", nil
+		}
+	}
+	return nil, NoEntryUnholdable, nil
+}
+
+// listEntries reads the names in the folder, but not "." and "..", in
+// listing order, until the listing ends or limit names are read. Entries
+// the listing marks as reparse points are counted in links and not
+// returned: they are never held.
+func listEntries(folder windows.Handle, limit int) (dirs, files []string, links int, err error) {
 	list, err := relativeOpen(folder, "", windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE, folderHoldShare, windows.FILE_DIRECTORY_FILE)
 	if err != nil {
-		return nil, "", fmt.Errorf("opening the folder to list it: %w", err)
+		return nil, nil, 0, fmt.Errorf("opening the folder to list it: %w", err)
 	}
 	defer windows.CloseHandle(list)
-	var dirs, files []string
 	seen := 0
 	buf := make([]uint64, 8192) // 64 KiB, 8-byte aligned
-	for class := uint32(windows.FileFullDirectoryRestartInfo); seen < entryScanLimit && len(dirs) == 0; class = windows.FileFullDirectoryInfo {
-		err := windows.GetFileInformationByHandleEx(list, class, (*byte)(unsafe.Pointer(&buf[0])), uint32(8*len(buf)))
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
+	for class := uint32(windows.FileFullDirectoryRestartInfo); seen < limit; class = windows.FileFullDirectoryInfo {
+		err := windows.GetFileInformationByHandleEx(list, class, &b[0], uint32(len(b)))
 		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 			break
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("listing the folder: %w", err)
+			return nil, nil, 0, fmt.Errorf("listing the folder: %w", err)
 		}
-		b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
 		for off := 0; ; {
 			// FILE_FULL_DIR_INFO: NextEntryOffset (0), FileAttributes (56),
 			// FileNameLength (60), FileName (68).
@@ -86,49 +157,51 @@ func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*he
 			name := windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&b[off+68])), n/2))
 			if name != "." && name != ".." {
 				seen++
-				if attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+				switch {
+				case attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
+					links++
+				case attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
 					dirs = append(dirs, name)
-				} else {
+				default:
 					files = append(files, name)
 				}
 			}
-			if next == 0 || seen >= entryScanLimit {
+			if next == 0 || seen >= limit {
 				break
 			}
 			off += int(next)
 		}
 	}
-	if seen == 0 {
-		return nil, NoEntryEmpty, nil
+	return dirs, files, links, nil
+}
+
+// tryEntry opens one candidate with the hold's rights and READ_CONTROL
+// (for the AccessCheck), and keeps it if it is not a reparse point (read
+// through the handle, so a change since the listing counts), the
+// program's token is granted rights on it and its id can be read.
+func tryEntry(folder windows.Handle, program windows.Token, name string, rights, opts uint32) *heldEntry {
+	h, err := relativeOpen(folder, name, rights|windows.READ_CONTROL, folderHoldShare, opts)
+	if err != nil {
+		return nil
 	}
-	try := func(name string, rights, opts uint32) *heldEntry {
-		h, err := relativeOpen(folder, name, rights|windows.READ_CONTROL, folderHoldShare, opts)
-		if err != nil {
-			return nil
-		}
-		granted, err := programAccess(h, program)
-		if err != nil || granted&rights != rights {
+	keep := false
+	defer func() {
+		if !keep {
 			windows.CloseHandle(h)
-			return nil
 		}
-		id, err := fileID(h)
-		if err != nil {
-			windows.CloseHandle(h)
-			return nil
-		}
-		return &heldEntry{h: h, id: id, rights: rights}
+	}()
+	if tag, err := attributeTag(h); err != nil || isLink(tag.FileAttributes) {
+		return nil
 	}
-	for _, d := range dirs {
-		if e := try(d, EntryFolderRights, windows.FILE_DIRECTORY_FILE); e != nil {
-			return e, "", nil
-		}
+	if granted, err := programAccess(h, program); err != nil || granted&rights != rights {
+		return nil
 	}
-	for _, f := range files {
-		if e := try(f, EntryFileRights, windows.FILE_NON_DIRECTORY_FILE); e != nil {
-			return e, "", nil
-		}
+	id, err := fileID(h)
+	if err != nil {
+		return nil
 	}
-	return nil, NoEntryUnholdable, nil
+	keep = true
+	return &heldEntry{h: h, id: id, rights: rights}
 }
 
 // relativeOpen opens name relative to the folder handle root (the folder

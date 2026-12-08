@@ -19,6 +19,7 @@ package launcher
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -78,7 +79,7 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error
 			return 0, nil
 		}
 		return 0, errors.New("the report names no held entry and no reason")
-	case rep.CwdEntryHandle == 0 || rep.CwdEntryHandle > 1<<32 || !validFileID(rep.CwdEntryID) || rep.CwdEntryNone != "":
+	case rep.CwdEntryHandle == 0 || rep.CwdEntryHandle > math.MaxUint32 || !validFileID(rep.CwdEntryID) || rep.CwdEntryNone != "":
 		return 0, errors.New("the report's held entry is not valid")
 	}
 	var h windows.Handle
@@ -103,8 +104,11 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error
 	if err != nil {
 		return fail(err)
 	}
+	// The folder's final path ends in a separator only at a volume root
+	// (`C:\`); the entry's parent is compared without it.
+	folder := strings.TrimSuffix(rep.CwdFinal, `\`)
 	i := strings.LastIndex(final, `\`)
-	if i < 0 || final[:i] != strings.TrimRight(rep.CwdFinal, `\`) {
+	if folder == "" || i <= 0 || final[:i] != folder {
 		return fail(errors.New("the held entry is not in the working folder"))
 	}
 	return h, nil
@@ -113,7 +117,7 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error
 // heldDuplicate checks the report's fields and the empty slot and
 // duplicates the program's held handle.
 func heldDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error) {
-	if rep.CwdHandle == 0 || rep.CwdHandle > 1<<32 || !validFileID(rep.CwdID) || rep.CwdFinal == "" {
+	if rep.CwdHandle == 0 || rep.CwdHandle > math.MaxUint32 || !validFileID(rep.CwdID) || rep.CwdFinal == "" {
 		return 0, errors.New("the report's working-folder handle or id is absent or not valid")
 	}
 	slot, err := curDirHandle(proc)
@@ -173,6 +177,15 @@ func attributeTag(h windows.Handle) (struct{ FileAttributes, ReparseTag uint32 }
 
 func isLink(attrs uint32) bool { return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 }
 
+// reparseNameSurrogate is the reparse tag bit that marks a reparse point
+// standing for another named entity (IsReparseTagNameSurrogate): a mount
+// point (junction), a symbolic link, a WSL symbolic link. A cloud
+// placeholder's or a deduplicated file's tag does not have it.
+const reparseNameSurrogate = 0x20000000
+
+// redirects says whether a reparse tag stands for another named entity.
+func redirects(tag uint32) bool { return tag&reparseNameSurrogate != 0 }
+
 // HeldCwd is the service's own duplicate of the program's held
 // working-folder handle (and of its held entry, if any), taken by
 // CwdBeforeResume and kept for the run
@@ -182,14 +195,24 @@ func isLink(attrs uint32) bool { return attrs&windows.FILE_ATTRIBUTE_REPARSE_POI
 // Close.
 type HeldCwd struct{ h, entry windows.Handle }
 
-// BecameLink reads, through the service's duplicate, whether the held
-// folder is now a reparse point. It is read after the job ends.
-func (c *HeldCwd) BecameLink() (bool, error) {
-	tag, err := attributeTag(c.h)
+// BecameLink reads once, through the service's duplicate, after the job
+// ends, whether the held folder is now a link to another folder: a
+// reparse point whose tag is a name surrogate (a junction or a symbolic
+// link). tag is the folder's reparse tag when it is a reparse point of
+// any kind, else 0; a reparse point that is not a link (a cloud
+// placeholder, for one) gives link false and its tag, for the service to
+// log, not the message for a link. The check before the resume refuses
+// every reparse point; this one says only what the sample supports. A
+// change undone before the read is not seen.
+func (c *HeldCwd) BecameLink() (link bool, tag uint32, err error) {
+	t, err := attributeTag(c.h)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return isLink(tag.FileAttributes), nil
+	if !isLink(t.FileAttributes) {
+		return false, 0, nil
+	}
+	return redirects(t.ReparseTag), t.ReparseTag, nil
 }
 
 // HoldsEntry says whether the service holds an entry of the folder.
@@ -231,36 +254,66 @@ var cwdBeforeRead func()
 // within CwdCheckLimit.
 var errNoHandle = errors.New("no working-folder handle")
 
-// CwdAfterResume checks the program's working folder as its loader opened
-// it, right after the resume. A worker reads the handle in the program's
-// process parameters (CurrentDirectory.Handle) until the loader has set it
-// to a value that is not the held handle's, duplicates it with no access,
-// requires a disk file and compares its final path with the held folder's
-// (rep.CwdFinal) exactly: both come from one folder by the same call
+// cwdCheckDone and cwdBeforeDecide, when set (tests only), delay the
+// worker's result after its check and the decision before it is taken,
+// so a result can complete after the deadline while both are ready.
+var cwdCheckDone, cwdBeforeDecide func()
+
+// cwdReadPause is the pause between two reads of the program's slot.
+const cwdReadPause = 100 * time.Microsecond
+
+// CwdAfterResume reads the program's working folder right after the
+// resume. A worker reads the handle in the program's process parameters
+// (CurrentDirectory.Handle) until the loader has set it to a value that is
+// not the held handle's, duplicates it with no access, requires a disk
+// file and compares its final path with the held folder's (rep.CwdFinal)
+// exactly: both come from one folder by the same call
 // (FILE_NAME_NORMALIZED, the DOS volume name), and ignoring case would let
-// a case-sensitive parent pass a sibling. CwdCheckLimit covers the whole
-// check: at the limit this thread ends the job, which also frees a query
-// the worker is blocked in.
+// a case-sensitive parent pass a sibling. A match says only that the
+// folder seen then is the held one, not where the loader started the
+// program: the program runs while it is read and may have changed its
+// folder, or been started elsewhere and moved back, before the read. A
+// legitimate early change of folder is refused.
+//
+// The deadline is taken, on the monotonic clock, before the worker
+// starts; CwdCheckLimit covers the whole check. The decision is made
+// once: a result is taken only if the worker finished it before the
+// deadline, whatever order the two arrive in; otherwise the run is
+// refused, and a result that comes later does not undo it. At the limit
+// the job is ended, which stops the program; a query the worker is
+// blocked in may or may not return then.
 //
 // For a 32-bit program (WoW64) the 32-bit process parameters are read,
 // which the 32-bit loader sets.
 //
 // workerDone is closed once the worker has returned and closed its
 // handles; until then the service keeps the slot out of use and proc
-// open.
+// open, whatever the result.
 //
 // On any failure (a mismatch, a failed read, the program gone, no handle
 // within the limit) the job is ended before it returns, and the run is
 // refused as "the resume". The error says which; ErrProgramExited is the
-// program gone. A `stdin` secret is written only after this check passes
-// (owner decision b, GC #24113).
+// program gone. If ending the job fails too, the error says so: the run
+// is refused all the same, the program may still be running, and the
+// slot's cleanup (ending the job, closing it) stays pending, with the slot
+// held until it is done and workerDone is closed. A `stdin` secret is
+// written only after this check passes (owner decision b, GC #24113).
 func CwdAfterResume(proc, job windows.Handle, rep *Report) (workerDone <-chan struct{}, err error) {
+	deadline := time.Now().Add(CwdCheckLimit) // carries the monotonic clock
+	type outcome struct {
+		err error
+		at  time.Time
+	}
 	var stop atomic.Bool
-	result := make(chan error, 1)
+	result := make(chan outcome, 1)
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished) // after loaderCheck has closed its handles
-		result <- loaderCheck(proc, rep, &stop)
+		err := loaderCheck(proc, rep, deadline, &stop)
+		if cwdCheckDone != nil {
+			cwdCheckDone() // tests only
+		}
+		result <- outcome{err, time.Now()}
 	}()
 	endJob := func(err error) error {
 		if terr := windows.TerminateJobObject(job, 1); terr != nil {
@@ -268,41 +321,63 @@ func CwdAfterResume(proc, job windows.Handle, rep *Report) (workerDone <-chan st
 		}
 		return err
 	}
-	timer := time.NewTimer(CwdCheckLimit)
+	if cwdBeforeDecide != nil {
+		cwdBeforeDecide() // tests only
+	}
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
+	// Whichever of the two is ready first, a result the worker has
+	// already given is the one decided on, by when it was finished.
+	var got *outcome
 	select {
-	case err := <-result:
-		if err != nil {
-			return finished, endJob(err)
+	case o := <-result:
+		got = &o
+	case <-timer.C:
+		select {
+		case o := <-result:
+			got = &o
+		default:
+		}
+	}
+	if got != nil && got.at.Before(deadline) {
+		if got.err != nil {
+			return finished, endJob(got.err)
 		}
 		return finished, nil
-	case <-timer.C:
 	}
-	// At the limit the decision is made, once: the run is refused, and a
-	// result the worker gives later does not undo it. The job is ended
-	// first, which also frees a query the worker is blocked in; the
-	// worker's last error is added if it stops in time.
+	late := got
+	// The limit is reached: the run is refused. The job is ended first;
+	// the worker's last error is added if it has one in time.
 	stop.Store(true)
 	err = endJob(fmt.Errorf("the working-folder check did not finish within %v", CwdCheckLimit))
-	select {
-	case last := <-result:
-		return finished, fmt.Errorf("%w: %w", err, last)
-	case <-time.After(time.Second):
-		return finished, err
+	if late == nil {
+		select {
+		case o := <-result:
+			late = &o
+		case <-time.After(time.Second):
+		}
 	}
+	if late != nil && late.err != nil {
+		err = fmt.Errorf("%w: %v", err, late.err)
+	}
+	return finished, err
 }
 
-// loaderCheck is CwdAfterResume's worker. A failed read of a live
-// program is read again until the limit: a 32-bit program's process
-// parameters are made after the resume, and a read while they are being
-// made can fail (measured: a partial ReadProcessMemory). A failed read of
-// a program that has exited ends the check with ErrProgramExited.
-func loaderCheck(proc windows.Handle, rep *Report, stop *atomic.Bool) error {
+// loaderCheck is CwdAfterResume's worker. It reads until the deadline,
+// pausing briefly between reads. A failed read of a live program is read
+// again: a 32-bit program's process parameters are made after the
+// resume, and a read while they are being made can fail (measured: a
+// partial ReadProcessMemory). A failed read of a program that has exited
+// ends the check with ErrProgramExited.
+func loaderCheck(proc windows.Handle, rep *Report, deadline time.Time, stop *atomic.Bool) error {
 	if cwdBeforeRead != nil {
 		cwdBeforeRead() // tests only
 	}
 	last := errNoHandle
-	for !stop.Load() {
+	for first := true; !stop.Load() && time.Now().Before(deadline); first = false {
+		if !first {
+			time.Sleep(cwdReadPause)
+		}
 		h, err := curDirHandle(proc)
 		if err == nil && h == 0 {
 			continue

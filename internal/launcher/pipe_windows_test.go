@@ -327,3 +327,21 @@ func setObjectListByPath(path, sddl string) error {
 	}
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, d, nil)
 }
+
+// TestRedirects: the reparse tags BecameLink says are a link to another
+// folder, and some it does not.
+func TestRedirects(t *testing.T) {
+	for tag, want := range map[uint32]bool{
+		windows.IO_REPARSE_TAG_MOUNT_POINT: true,
+		windows.IO_REPARSE_TAG_SYMLINK:     true,
+		0xA000001D:                         true,  // IO_REPARSE_TAG_LX_SYMLINK
+		0x9000001A:                         false, // IO_REPARSE_TAG_CLOUD
+		0x9000601A:                         false, // IO_REPARSE_TAG_CLOUD_6
+		0x80000013:                         false, // IO_REPARSE_TAG_DEDUP
+		0x8000001B:                         false, // IO_REPARSE_TAG_APPEXECLINK
+	} {
+		if redirects(tag) != want {
+			t.Errorf("redirects(%#x) = %v, want %v", tag, !want, want)
+		}
+	}
+}
