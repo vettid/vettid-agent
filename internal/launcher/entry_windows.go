@@ -33,10 +33,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// entryScanLimit bounds the entries the launcher reads to choose one
-// (AGENT-SEPARATE-ACCOUNT §3 (c)): the listing is read to its end or to
-// this many entries, whichever comes first.
+// entryScanLimit bounds the candidates the launcher reads to choose one
+// (AGENT-SEPARATE-ACCOUNT §3 (c)): the listing is read to its end or
+// until it has this many entries that are not reparse points, whichever
+// comes first. Reparse points do not count toward it.
 const entryScanLimit = 4096
+
+// entryReadLimit bounds the whole read, reparse points included (chosen;
+// not in the spec): a folder of many reparse points stops the listing
+// here, before its end. A var only so a test can lower it.
+var entryReadLimit = 65536
 
 // EntryFolderRights and EntryFileRights are the rights of the held entry's
 // handle, in the launcher and in the program: FILE_TRAVERSE for a
@@ -125,21 +131,24 @@ func entryOrder(dirs, files []string) (order []string, isDir []bool) {
 // handle, never following a link, sharing read and write and never
 // delete; it must not be a reparse point, and the program's token must be
 // granted the entry's rights (AccessCheck), else it is passed over. It
-// returns the entry, or none and the reason. With candidates and none
-// held, the reason is NoEntryBusy if one or more was held open by another
-// program, else NoEntryDenied (which also covers a candidate whose id
-// could not be read or that became a reparse point since the listing;
-// chosen, fail closed); the launcher refuses either.
-func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*heldEntry, string, error) {
+// returns the entry, or none and the reason, and whether the listing was
+// read to its end. With none held, the reason is NoEntryEmpty or
+// NoEntryOnlyLinks only for a listing read to its end; otherwise it is
+// NoEntryBusy if one or more candidate was held open by another program,
+// else NoEntryDenied (which also covers a candidate whose id could not be
+// read or that became a reparse point since the listing, and a listing
+// stopped at entryReadLimit with no candidate; fail closed). The launcher
+// refuses either.
+func holdEntry(folder windows.Handle, program windows.Token, listable bool) (e *heldEntry, none string, ended bool, err error) {
 	if !listable {
-		return nil, NoEntryNotListable, nil
+		return nil, NoEntryNotListable, false, nil
 	}
-	dirs, files, links, err := listEntries(folder, entryScanLimit)
+	dirs, files, links, ended, err := listEntries(folder, entryScanLimit, entryReadLimit)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", errEntryList, err)
+		return nil, "", false, fmt.Errorf("%w: %w", errEntryList, err)
 	}
-	if len(dirs)+len(files)+links == 0 {
-		return nil, NoEntryEmpty, nil
+	if len(dirs)+len(files)+links == 0 && ended {
+		return nil, NoEntryEmpty, true, nil
 	}
 	order, isDir := entryOrder(dirs, files)
 	busy := 0
@@ -150,22 +159,22 @@ func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*he
 		}
 		e, inUse, err := tryEntry(folder, program, name, rights, opts)
 		if err != nil {
-			return nil, "", fmt.Errorf("%w: %q: %w", errEntryAccessCheck, name, err)
+			return nil, "", ended, fmt.Errorf("%w: %q: %w", errEntryAccessCheck, name, err)
 		}
 		if e != nil {
-			return e, "", nil
+			return e, "", ended, nil
 		}
 		if inUse {
 			busy++
 		}
 	}
 	switch {
-	case len(order) == 0:
-		return nil, NoEntryOnlyLinks, nil
+	case len(order) == 0 && ended:
+		return nil, NoEntryOnlyLinks, true, nil
 	case busy > 0:
-		return nil, NoEntryBusy, nil
+		return nil, NoEntryBusy, ended, nil
 	}
-	return nil, NoEntryDenied, nil
+	return nil, NoEntryDenied, ended, nil
 }
 
 // errEntryList is a failure to list a listable folder ("the start");
@@ -193,31 +202,35 @@ func entryInUse(err error) bool {
 }
 
 // listEntries reads the names in the folder, but not "." and "..", in
-// listing order, until the listing ends or limit names are read. Entries
-// the listing marks as reparse points are counted in links and not
-// returned: they are never held.
-func listEntries(folder windows.Handle, limit int) (dirs, files []string, links int, err error) {
+// listing order, until the listing ends, limit names that are not
+// reparse points are read, or total names are read. Entries the listing
+// marks as reparse points are counted in links and not returned: they
+// are never held. ended says the listing was read to its end.
+func listEntries(folder windows.Handle, limit, total int) (dirs, files []string, links int, ended bool, err error) {
 	if hook("cwd-list-fail") {
-		return nil, nil, 0, errors.New("a test fault")
+		return nil, nil, 0, false, errors.New("a test fault")
 	}
 	list, err := relativeOpen(folder, "", windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE, folderHoldShare, windows.FILE_DIRECTORY_FILE)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("opening the folder to list it: %w", err)
+		return nil, nil, 0, false, fmt.Errorf("opening the folder to list it: %w", err)
 	}
 	defer windows.CloseHandle(list)
 	seen := 0
+	full := func() bool { return len(dirs)+len(files) >= limit || seen >= total }
 	buf := make([]uint64, 8192) // 64 KiB, 8-byte aligned
 	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
-	for class := uint32(windows.FileFullDirectoryRestartInfo); seen < limit; class = windows.FileFullDirectoryInfo {
+	for class := uint32(windows.FileFullDirectoryRestartInfo); !full(); class = windows.FileFullDirectoryInfo {
 		err := windows.GetFileInformationByHandleEx(list, class, &b[0], uint32(len(b)))
 		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+			ended = true
 			break
 		}
 		if class == windows.FileFullDirectoryRestartInfo && errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			ended = true
 			break // a volume root has no "." or "..": empty, it lists nothing at all
 		}
 		if err != nil {
-			return nil, nil, 0, fmt.Errorf("listing the folder: %w", err)
+			return nil, nil, 0, false, fmt.Errorf("listing the folder: %w", err)
 		}
 		for off := 0; ; {
 			// FILE_FULL_DIR_INFO: NextEntryOffset (0), FileAttributes (56),
@@ -237,13 +250,13 @@ func listEntries(folder windows.Handle, limit int) (dirs, files []string, links 
 					files = append(files, name)
 				}
 			}
-			if next == 0 || seen >= limit {
+			if next == 0 || full() {
 				break
 			}
 			off += int(next)
 		}
 	}
-	return dirs, files, links, nil
+	return dirs, files, links, ended, nil
 }
 
 // tryEntry opens one candidate with the hold's rights and READ_CONTROL

@@ -65,6 +65,34 @@ func TestStepClass(t *testing.T) {
 	}
 }
 
+// TestMemberText: the two working-folder refusals get their own §11
+// texts, never "could not be started safely"; every other step gets that
+// text with its §11 name.
+func TestMemberText(t *testing.T) {
+	if TextStartedSafely != "The program could not be started safely (%s)." {
+		t.Errorf("TextStartedSafely = %q", TextStartedSafely)
+	}
+	if got := MemberText(StepCwdEntriesBusy); got != TextEntriesBusy {
+		t.Errorf("MemberText(%q) = %q", StepCwdEntriesBusy, got)
+	}
+	if got := MemberText(StepCwdEntriesDenied); got != TextEntriesDenied {
+		t.Errorf("MemberText(%q) = %q", StepCwdEntriesDenied, got)
+	}
+	for step := range knownSteps {
+		got := MemberText(step)
+		switch step {
+		case StepCwdEntriesBusy, StepCwdEntriesDenied:
+			if strings.Contains(got, "started safely") {
+				t.Errorf("MemberText(%q) = %q, the safe-start text", step, got)
+			}
+		default:
+			if want := "The program could not be started safely (" + StepClass(step) + ")."; got != want {
+				t.Errorf("MemberText(%q) = %q, want %q", step, got, want)
+			}
+		}
+	}
+}
+
 const (
 	tReport = `\\.\pipe\vettid-run-0123456789abcdef`
 	tSecret = `\\.\pipe\vettid-run-fedcba9876543210`

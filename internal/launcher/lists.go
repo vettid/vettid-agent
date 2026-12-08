@@ -185,6 +185,25 @@ const TextEntriesBusy = "The program could not start: files in its working folde
 // text (owner decision a, GC #24385).
 const TextEntriesDenied = "The program could not start: it cannot open any file in its working folder. Check the folder's permissions and try again."
 
+// TextStartedSafely is AGENT-PLAN §11's "The program could not be
+// started safely", with %s for the <step> name (StepClass).
+const TextStartedSafely = "The program could not be started safely (%s)."
+
+// MemberText is what the member is told for a run refused at a launcher
+// step: TextEntriesBusy and TextEntriesDenied for the two steps that have
+// their own texts, never the safe-start text, and TextStartedSafely with
+// the step's §11 name for any other.
+func MemberText(step string) string {
+	switch step {
+	case StepCwdEntriesBusy:
+		return TextEntriesBusy
+	case StepCwdEntriesDenied:
+		return TextEntriesDenied
+	default:
+		return fmt.Sprintf(TextStartedSafely, StepClass(step))
+	}
+}
+
 // StepClass is the §11 <step> name of a failed launcher step. A step the
 // spec does not name is "the start", the step the program was never
 // started by; the held folder's duplicate into the program is "the

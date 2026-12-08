@@ -181,11 +181,11 @@ func startHolding(t *testing.T, tok windows.Token, bin, dir string, extra map[st
 	}
 	t.Cleanup(func() { windows.CloseHandle(proc) })
 	rep := &Report{CwdFinal: final, CwdID: id, CwdHandle: uint64(dup), CwdListable: granted&windows.FILE_LIST_DIRECTORY != 0}
-	e, none, err := holdEntry(h, tok, granted&windows.FILE_LIST_DIRECTORY != 0)
+	e, none, ended, err := holdEntry(h, tok, granted&windows.FILE_LIST_DIRECTORY != 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep.CwdEntryNone = none
+	rep.CwdEntryNone, rep.CwdListEnded = none, ended
 	if e != nil {
 		var edup windows.Handle
 		err := windows.DuplicateHandle(windows.CurrentProcess(), e.h, pi.Process, &edup, e.rights, false, 0)
@@ -463,7 +463,7 @@ func TestHoldEntry(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer windows.CloseHandle(h)
-			e, none, err := holdEntry(h, tok, c.listable)
+			e, none, _, err := holdEntry(h, tok, c.listable)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -597,12 +597,12 @@ func TestHoldEntryListing(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer windows.CloseHandle(h)
-		dirs, files, links, err := listEntries(h, entryScanLimit)
+		dirs, files, links, ended, err := listEntries(h, entryScanLimit, entryReadLimit)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("listed %d folders, %d files and %d links", len(dirs), len(files), links)
-		e, none, err := holdEntry(h, tok, true)
+		t.Logf("listed %d folders, %d files and %d links, ended %v", len(dirs), len(files), links, ended)
+		e, none, _, err := holdEntry(h, tok, true)
 		if err != nil || e == nil {
 			t.Fatalf("none held: %q, %v", none, err)
 		}
@@ -615,6 +615,76 @@ func TestHoldEntryListing(t *testing.T) {
 	mustWrite(t, filepath.Join(dir, name(entryScanLimit-1)))
 	if id, _ := hold(); id != mustID(t, filepath.Join(dir, name(0))) {
 		t.Errorf("4,097 entries: held %s, want the first file", id)
+	}
+}
+
+// TestHoldEntryLinksFirst (any user): reparse points do not count toward
+// the 4,096 candidates. 4,096 junctions listed before a file: the file is
+// held. With the whole read bounded lower (entryReadLimit), junctions
+// that fill the bound before a file are refused as "not openable", never
+// "only reparse points", and the listing is said not to have ended;
+// fewer junctions than the bound, and nothing else, are "only reparse
+// points", read to the end.
+func TestHoldEntryLinksFirst(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	links := func(dir string, n int) {
+		for i := 0; i < n; i++ {
+			p := filepath.Join(dir, fmt.Sprintf("j%04d", i))
+			mustMkdir(t, p)
+			if err := setJunction(p, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	hold := func(dir string) (*heldEntry, string, bool) {
+		h, _, _, err := holdFolder(dir, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(h)
+		e, none, ended, err := holdEntry(h, tok, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e != nil {
+			windows.CloseHandle(e.h)
+		}
+		return e, none, ended
+	}
+
+	dir := filepath.Join(longTempDir(t), "cwd")
+	mustMkdir(t, dir)
+	links(dir, entryScanLimit)
+	mustWrite(t, filepath.Join(dir, "z.txt"))
+	if e, none, ended := hold(dir); e == nil || e.id != mustID(t, filepath.Join(dir, "z.txt")) || !ended {
+		t.Errorf("4,096 junctions, then a file: %v, %q, ended %v; want the file held", e, none, ended)
+	}
+
+	saved := entryReadLimit
+	defer func() { entryReadLimit = saved }()
+	entryReadLimit = 100
+	bounded := filepath.Join(longTempDir(t), "cwd")
+	mustMkdir(t, bounded)
+	links(bounded, 100)
+	mustWrite(t, filepath.Join(bounded, "z.txt"))
+	if e, none, ended := hold(bounded); e != nil || none != NoEntryDenied || ended {
+		t.Errorf("100 junctions at a bound of 100, then a file: %v, %q, ended %v; want %q, not ended", e, none, ended, NoEntryDenied)
+	}
+	if err := os.Remove(filepath.Join(bounded, "z.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if e, none, ended := hold(bounded); e != nil || none != NoEntryDenied || ended {
+		t.Errorf("100 junctions only, at a bound of 100: %v, %q, ended %v; want %q, not ended", e, none, ended, NoEntryDenied)
+	}
+	few := filepath.Join(longTempDir(t), "cwd")
+	mustMkdir(t, few)
+	links(few, 99)
+	if e, none, ended := hold(few); e != nil || none != NoEntryOnlyLinks || !ended {
+		t.Errorf("99 junctions only, at a bound of 100: %v, %q, ended %v; want %q, ended", e, none, ended, NoEntryOnlyLinks)
 	}
 }
 
@@ -647,11 +717,16 @@ func TestCwdDeadlineAsThisUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cwdCheckDone, cwdBeforeDecide = nil, nil })
+	t.Cleanup(func() { cwdCheckDone, cwdBeforeDecide, cwdBeforeSend = nil, nil, nil })
 	for _, c := range []struct {
-		name       string
-		late, exit bool
-	}{{"finished late true", true, false}, {"finished late false", false, false}, {"an exit finished late", true, true}} {
+		name             string
+		late, exit, send bool
+	}{
+		{"finished late true", true, false, false},
+		{"finished late false", false, false, false},
+		{"an exit finished late", true, true, false},
+		{"finished in time, handed over late", true, false, true},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := filepath.Join(longTempDir(t), "cwd")
 			mustMkdir(t, dir)
@@ -663,11 +738,18 @@ func TestCwdDeadlineAsThisUser(t *testing.T) {
 			if _, err := beforeResume(t, proc, rep); err != nil {
 				t.Fatalf("the check before the resume: %v", err)
 			}
-			cwdCheckDone = nil
-			if c.late {
+			cwdCheckDone, cwdBeforeDecide, cwdBeforeSend = nil, nil, nil
+			switch {
+			case c.send:
+				// The result is stamped in time; only its handoff is
+				// delayed, past the limit, which the decision is not.
+				cwdBeforeSend = func() { time.Sleep(CwdCheckLimit + 300*time.Millisecond) }
+			case c.late:
 				cwdCheckDone = func() { time.Sleep(CwdCheckLimit + 100*time.Millisecond) }
+				cwdBeforeDecide = func() { time.Sleep(CwdCheckLimit + 400*time.Millisecond) }
+			default:
+				cwdBeforeDecide = func() { time.Sleep(CwdCheckLimit + 400*time.Millisecond) }
 			}
-			cwdBeforeDecide = func() { time.Sleep(CwdCheckLimit + 400*time.Millisecond) }
 			if n, err := windows.ResumeThread(th); err != nil || n != 1 {
 				t.Fatalf("ResumeThread: %d, %v", n, err)
 			}
@@ -692,7 +774,7 @@ func TestCwdDeadlineAsThisUser(t *testing.T) {
 				}
 			}
 			err := afterResume(t, proc, job, rep)
-			cwdCheckDone, cwdBeforeDecide = nil, nil
+			cwdCheckDone, cwdBeforeDecide, cwdBeforeSend = nil, nil, nil
 			t.Logf("the check: %v", err)
 			if c.late {
 				if !errors.Is(err, ErrCwdCheckLimit) || errors.Is(err, ErrProgramExited) || strings.Contains(err.Error(), "%!") {
@@ -833,7 +915,7 @@ func TestHoldEntryAccessCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(h)
-	e, none, err := holdEntry(h, restricted, true)
+	e, none, _, err := holdEntry(h, restricted, true)
 	if err != nil || e == nil {
 		t.Fatalf("none held: %q, %v", none, err)
 	}
@@ -845,15 +927,14 @@ func TestHoldEntryAccessCheck(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "b.txt")); err != nil {
 		t.Fatal(err)
 	}
-	if e, none, err := holdEntry(h, restricted, true); err != nil || e != nil || none != NoEntryDenied {
+	if e, none, _, err := holdEntry(h, restricted, true); err != nil || e != nil || none != NoEntryDenied {
 		t.Errorf("only a denied entry: %v, %q, %v; want %q", e, none, err, NoEntryDenied)
 	}
 	// A failing check refuses.
+	saved := entryAccess
+	defer func() { entryAccess = saved }()
 	entryAccess = func(windows.Handle, windows.Token) (uint32, error) { return 0, errors.New("a test fault") }
-	defer func() {
-		entryAccess = func(h windows.Handle, p windows.Token) (uint32, error) { return programAccess(h, p) }
-	}()
-	if e, _, err := holdEntry(h, tok, true); e != nil || !errors.Is(err, errEntryAccessCheck) || errors.Is(err, errEntryList) {
+	if e, _, _, err := holdEntry(h, tok, true); e != nil || !errors.Is(err, errEntryAccessCheck) || errors.Is(err, errEntryList) {
 		t.Errorf("a failing AccessCheck: %v, %v; want %v", e, err, errEntryAccessCheck)
 	}
 }
@@ -930,7 +1011,7 @@ func TestHoldEntryAllBusyAtCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(h)
-	if e, none, err := holdEntry(h, tok, true); e != nil || err != nil || none != NoEntryBusy {
+	if e, none, _, err := holdEntry(h, tok, true); e != nil || err != nil || none != NoEntryBusy {
 		t.Errorf("4,096 busy entries and a free one after: %v, %q, %v; want %q", e, none, err, NoEntryBusy)
 	}
 }
@@ -1029,16 +1110,37 @@ func TestCwdJobEndFails(t *testing.T) {
 	}
 	err = afterResume(t, proc, weak, rep)
 	t.Logf("the check: %v", err)
-	if err == nil || !strings.Contains(err.Error(), "not the folder held") || !strings.Contains(err.Error(), "ending the job") {
-		t.Errorf("the check: %v; want the mismatch and the failed end said", err)
+	if err == nil || !strings.Contains(err.Error(), "not the folder held") || !errors.Is(err, ErrJobNotEnded) {
+		t.Errorf("the check: %v; want the mismatch and ErrJobNotEnded", err)
 	}
 	_ = windows.TerminateJobObject(job, 1)
+
+	// The limit path: a child never resumed sets no handle, so the check
+	// reaches its limit, and ending the job fails there too.
+	dir2 := filepath.Join(longTempDir(t), "cwd")
+	mustMkdir(t, dir2)
+	proc2, _, job2, rep2 := startHolding(t, tok, self, dir2, nil)
+	if _, err := beforeResume(t, proc2, rep2); err != nil {
+		t.Fatalf("the check before the resume: %v", err)
+	}
+	var weak2 windows.Handle
+	if err := windows.DuplicateHandle(windows.CurrentProcess(), job2, windows.CurrentProcess(), &weak2, 0x0004 /* JOB_OBJECT_QUERY */, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(weak2)
+	err = afterResume(t, proc2, weak2, rep2)
+	t.Logf("the check at the limit: %v", err)
+	if !errors.Is(err, ErrCwdCheckLimit) || !errors.Is(err, ErrJobNotEnded) {
+		t.Errorf("the check at the limit: %v; want ErrCwdCheckLimit and ErrJobNotEnded", err)
+	}
+	_ = windows.TerminateJobObject(job2, 1)
 }
 
 // TestCwdReasonListability (any user): the check before the resume
 // requires the reason none is held to agree with the report's
 // listability: "not listable" only for a folder that is not, the other
-// reasons only for one that is.
+// reasons only for one that is; "empty" and "only reparse points" only
+// for a listing read to its end.
 func TestCwdReasonListability(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -1052,33 +1154,35 @@ func TestCwdReasonListability(t *testing.T) {
 	dir := filepath.Join(longTempDir(t), "cwd")
 	mustMkdir(t, dir)
 	proc, _, _, rep := startHolding(t, tok, self, dir, nil)
-	if rep.CwdEntryNone != NoEntryEmpty || !rep.CwdListable {
-		t.Fatalf("the report: none %q, listable %v", rep.CwdEntryNone, rep.CwdListable)
+	if rep.CwdEntryNone != NoEntryEmpty || !rep.CwdListable || !rep.CwdListEnded {
+		t.Fatalf("the report: none %q, listable %v, ended %v", rep.CwdEntryNone, rep.CwdListable, rep.CwdListEnded)
 	}
 	for _, c := range []struct {
-		none     string
-		listable bool
-		pass     bool
+		none            string
+		listable, ended bool
+		pass            bool
 	}{
-		{NoEntryEmpty, true, true},
-		{NoEntryEmpty, false, false},
-		{NoEntryNotListable, false, true},
-		{NoEntryNotListable, true, false},
-		{NoEntryOnlyLinks, false, false},
-		{NoEntryOnlyLinks, true, true},
-		{"none held: no entry could be held", true, false}, // the reason before GC #24385
-		{NoEntryBusy, true, false},
-		{NoEntryDenied, true, false},
-		{NoEntryDenied, false, false},
+		{NoEntryEmpty, true, true, true},
+		{NoEntryEmpty, true, false, false},
+		{NoEntryEmpty, false, true, false},
+		{NoEntryNotListable, false, false, true},
+		{NoEntryNotListable, true, false, false},
+		{NoEntryOnlyLinks, false, true, false},
+		{NoEntryOnlyLinks, true, true, true},
+		{NoEntryOnlyLinks, true, false, false},
+		{"none held: no entry could be held", true, true, false}, // the reason before GC #24385
+		{NoEntryBusy, true, true, false},
+		{NoEntryDenied, true, true, false},
+		{NoEntryDenied, false, false, false},
 	} {
 		r := *rep
-		r.CwdEntryNone, r.CwdListable = c.none, c.listable
+		r.CwdEntryNone, r.CwdListable, r.CwdListEnded = c.none, c.listable, c.ended
 		held, err := CwdBeforeResume(proc, &r)
 		if held != nil {
 			_ = held.Close()
 		}
 		if (err == nil) != c.pass {
-			t.Errorf("%q, listable %v: %v; want passed %v", c.none, c.listable, err, c.pass)
+			t.Errorf("%q, listable %v, ended %v: %v; want passed %v", c.none, c.listable, c.ended, err, c.pass)
 		}
 	}
 }

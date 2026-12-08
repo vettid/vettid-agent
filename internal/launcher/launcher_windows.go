@@ -212,7 +212,7 @@ func (l *run) steps() int {
 	}
 	// The hold of an entry: one entry of a listable folder, so the folder
 	// cannot be emptied and turned into a junction while the program runs.
-	l.entry, l.rep.CwdEntryNone, err = holdEntry(l.cwd, l.restricted, l.rep.CwdListable)
+	l.entry, l.rep.CwdEntryNone, l.rep.CwdListEnded, err = holdEntry(l.cwd, l.restricted, l.rep.CwdListable)
 	if err != nil {
 		step := StepCwdList
 		if errors.Is(err, errEntryAccessCheck) {

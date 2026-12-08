@@ -73,14 +73,15 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 // kind reported, and whose final path's parent is the folder's final
 // path, exactly. The reason and the entry must agree with the report's
 // listability: "not listable" exactly when the folder is not, and an
-// entry only in a listable folder. It returns the service's duplicate
+// entry only in a listable folder; "empty" and "only reparse points"
+// only for a listing the launcher read to its end. It returns the service's duplicate
 // and the entry's name (from its final path), or 0 with none held.
 func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, string, error) {
 	switch {
 	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "" && rep.CwdEntryKind == "":
 		switch rep.CwdEntryNone {
 		case NoEntryEmpty, NoEntryOnlyLinks:
-			if rep.CwdListable {
+			if rep.CwdListable && rep.CwdListEnded {
 				return 0, "", nil
 			}
 		case NoEntryNotListable:
@@ -90,7 +91,7 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, strin
 		default:
 			return 0, "", errors.New("the report names no held entry and no reason")
 		}
-		return 0, "", errors.New("the report's reason for no held entry does not match the folder's listability")
+		return 0, "", errors.New("the report's reason for no held entry does not match the folder's listability or the listing's end")
 	case rep.CwdEntryHandle == 0 || rep.CwdEntryHandle > math.MaxUint32 || !validFileID(rep.CwdEntryID) || rep.CwdEntryNone != "" ||
 		(rep.CwdEntryKind != EntryFolder && rep.CwdEntryKind != EntryFile) || !rep.CwdListable:
 		return 0, "", errors.New("the report's held entry is not valid")
@@ -283,6 +284,12 @@ var cwdBeforeRead func()
 // added as text only, not as an error to match.
 var ErrCwdCheckLimit = errors.New("the working-folder check did not finish in time")
 
+// ErrJobNotEnded is ending the run's job having failed after a failed
+// check after the resume: the program may still be running, and the
+// slot's cleanup stays pending. Wrapped beside the check's own error, so
+// the service can tell "job ended" from "may be running" with errors.Is.
+var ErrJobNotEnded = errors.New("ending the job failed; the program may still be running")
+
 // errNoHandle is the loader not having set the working-folder handle
 // within CwdCheckLimit.
 var errNoHandle = errors.New("no working-folder handle")
@@ -290,7 +297,8 @@ var errNoHandle = errors.New("no working-folder handle")
 // cwdCheckDone and cwdBeforeDecide, when set (tests only), delay the
 // worker's result after its check and the decision before it is taken,
 // so a result can complete after the deadline while both are ready.
-var cwdCheckDone, cwdBeforeDecide func()
+// cwdBeforeSend delays only the handoff of a result already stamped.
+var cwdCheckDone, cwdBeforeDecide, cwdBeforeSend func()
 
 // cwdReadPause is the pause between two reads of the program's slot.
 const cwdReadPause = 100 * time.Microsecond
@@ -328,7 +336,8 @@ const cwdReadPause = 100 * time.Microsecond
 // On any failure (a mismatch, a failed read, the program gone, no handle
 // within the limit) the job is ended before it returns, and the run is
 // refused as "the resume". The error says which; ErrProgramExited is the
-// program gone. If ending the job fails too, the error says so: the run
+// program gone. If ending the job fails too, the error also wraps
+// ErrJobNotEnded: the run
 // is refused all the same, the program may still be running, and the
 // slot's cleanup (ending the job, closing it) stays pending, with the slot
 // held until it is done and workerDone is closed. A `stdin` secret is
@@ -348,11 +357,15 @@ func CwdAfterResume(proc, job windows.Handle, rep *Report) (workerDone <-chan st
 		if cwdCheckDone != nil {
 			cwdCheckDone() // tests only
 		}
-		result <- outcome{err, time.Now()}
+		o := outcome{err, time.Now()}
+		if cwdBeforeSend != nil {
+			cwdBeforeSend() // tests only
+		}
+		result <- o
 	}()
 	endJob := func(err error) error {
 		if terr := windows.TerminateJobObject(job, 1); terr != nil {
-			return fmt.Errorf("%w; ending the job: %v", err, terr)
+			return fmt.Errorf("%w; %w (%v)", err, ErrJobNotEnded, terr)
 		}
 		return err
 	}
