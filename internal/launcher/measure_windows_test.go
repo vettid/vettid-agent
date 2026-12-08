@@ -6,65 +6,155 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// TestMeasureCwdHold (a measurement, not for merge): the launcher holds
-// the working folder without FILE_SHARE_DELETE only until it exits. With
-// the launcher gone and the program still suspended, can the folder be
-// renamed, and where does the program start if the path is then another
-// folder, a junction, or nothing? The program reports its working
-// folder's path and the identity of the folder "." opens. Every result is
-// logged as a raw line prefixed MEASURE; nothing here fails the test but
-// the set-up.
+// TestMeasureCwdHold (a measurement, not for merge). On this branch the
+// launcher duplicates its held working-folder handle into the suspended
+// program (AGENT-SEPARATE-ACCOUNT 0.1.7 as proposed) and closes its own.
+// With the launcher gone and the program still suspended, an
+// administrator tries five ways to change what the path names; then the
+// program is resumed and reports the identity of the folder "." opens,
+// to compare with the held folder's. Every result is a raw line prefixed
+// MEASURE; nothing here fails the test but the set-up.
 func TestMeasureCwdHold(t *testing.T) {
 	w := newWorld(t)
-	m := func(f string, a ...any) { t.Logf("MEASURE "+f, a...) }
-	for _, c := range []string{"rename only", "another folder", "a junction", "missing"} {
-		t.Run(c, func(t *testing.T) {
-			w := w.on(t)
-			m := func(f string, a ...any) { t.Logf("MEASURE [%s] "+f, append([]any{c}, a...)...) }
-			dir := filepath.Join(w.root, "cwd-"+randHex(t, 4))
-			w.mkdir(dir, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;%s)", w.logon))
-			before := folderID(dir)
-			l := w.start(runOpts{cwd: dir})
-			m("launcher exit %d, failed step %q, cwd_final %s, program pid %d", l.exitCode, l.final.Failed(), l.final.CwdFinal, l.final.PID)
-			m("folder before: %s", before)
-			if l.final.PID == 0 {
-				return
-			}
-			moved := dir + "-moved"
-			err := os.Rename(dir, moved)
-			m("rename %s -> %s with the program suspended: %v", filepath.Base(dir), filepath.Base(moved), errText(err))
-			if err == nil {
-				switch c {
-				case "another folder":
-					w.mkdir(dir, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;%s)", w.logon))
-					m("put at the path: a new folder %s", folderID(dir))
-				case "a junction":
-					out, jerr := exec.Command("cmd", "/c", "mklink", "/J", dir, w.writable).CombinedOutput()
-					m("put at the path: a junction to %s: %v %q; target %s", filepath.Base(w.writable), errText(jerr), out, folderID(w.writable))
-				case "missing":
-					m("left the path missing")
-				}
-			}
-			code, out := resumeAndRead(t, l)
-			m("program exit %#x, output %s", code, out)
-			m("moved folder now: %s", folderID(moved))
-		})
+	list := func(sid string) string {
+		return fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;%s)", sid)
 	}
-	m("done")
+	for _, v := range []string{"a", "b", "c"} {
+		for _, c := range []string{"1 rename the leaf", "2 delete the leaf", "3 rename the parent", "4 junction in place", "5 posix superseding rename"} {
+			t.Run(v+" "+c, func(t *testing.T) {
+				w := w.on(t)
+				m := func(f string, a ...any) { t.Logf("MEASURE [%s] [%s] "+f, append([]any{v, c}, a...)...) }
+				base := filepath.Join(w.root, "f-"+randHex(t, 4))
+				w.mkdir(base, list(w.logon))
+				parent := filepath.Join(base, "a")
+				w.mkdir(parent, list(w.logon))
+				dir := filepath.Join(parent, "b")
+				w.mkdir(dir, list(w.logon))
+				held := folderID(dir)
+				l := w.start(runOpts{cwd: dir, extraEnv: map[string]string{"VETTID_MEASURE_VARIANT": v}})
+				m("launcher exit %d, failed step %q, program pid %d; held folder %s", l.exitCode, l.final.Failed(), l.final.PID, held)
+				if l.final.PID == 0 {
+					return
+				}
+				switch c[0] {
+				case '1':
+					m("rename b -> b-moved: %s", errText(os.Rename(dir, dir+"-moved")))
+				case '2':
+					m("delete b: %s", errText(os.Remove(dir)))
+				case '3':
+					err := os.Rename(parent, parent+"-moved")
+					m("rename the parent a -> a-moved: %s", errText(err))
+					if err == nil {
+						err = os.MkdirAll(dir, 0o755)
+						m("make a new a\\b: %s, now %s", errText(err), folderID(dir))
+					}
+				case '4':
+					err := setJunction(dir, w.writable, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
+					m("set a junction on the held folder itself (to writable), open with FILE_WRITE_ATTRIBUTES only: %s", errText(err))
+					if err != nil {
+						err = setJunction(dir, w.writable, windows.FILE_WRITE_DATA|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
+						m("set a junction on the held folder itself (to writable), open with FILE_WRITE_DATA|FILE_WRITE_ATTRIBUTES: %s", errText(err))
+					}
+					m("the path now: %s", folderID(dir))
+				case '5':
+					other := filepath.Join(parent, "other")
+					w.mkdir(other, list(w.logon))
+					m("posix superseding rename other -> b: %s (other was %s)", errText(posixRenameOnto(other, dir)), folderID(other))
+					m("the path now: %s", folderID(dir))
+				}
+				code, out := resumeAndRead(t, l)
+				m("program exit %#x, output %s", code, out)
+			})
+		}
+	}
+	// (b): a second run in the same folder while the first program holds
+	// it with share READ only; the second program makes a file there.
+	t.Run("b second run in the same folder", func(t *testing.T) {
+		w := w.on(t)
+		m := func(f string, a ...any) { t.Logf("MEASURE [b] [second run] "+f, a...) }
+		dir := filepath.Join(w.root, "shared-"+randHex(t, 4))
+		w.mkdir(dir, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;%s)", w.logon))
+		env := map[string]string{"VETTID_MEASURE_VARIANT": "b", "VETTID_MEASURE_CREATE": "1"}
+		l1 := w.start(runOpts{cwd: dir, extraEnv: env})
+		m("first run: launcher exit %d, failed step %q, program pid %d (suspended, holding)", l1.exitCode, l1.final.Failed(), l1.final.PID)
+		l2 := w.start(runOpts{cwd: dir, extraEnv: env})
+		m("second run: launcher exit %d, failed step %q, program pid %d", l2.exitCode, l2.final.Failed(), l2.final.PID)
+		if l2.final.PID != 0 {
+			code, out := resumeAndRead(t, l2)
+			m("second program exit %#x, output %s", code, out)
+		}
+		if l1.final.PID != 0 {
+			code, out := resumeAndRead(t, l1)
+			m("first program exit %#x, output %s", code, out)
+		}
+	})
 }
 
 func errText(err error) string {
 	if err == nil {
-		return "ok"
+		return "allowed"
 	}
-	return err.Error()
+	return "refused: " + err.Error()
+}
+
+// setJunction makes the existing, empty folder dir a mount point to
+// target in place (FSCTL_SET_REPARSE_POINT), through an open with access.
+func setJunction(dir, target string, access uint32) error {
+	p, _ := windows.UTF16PtrFromString(dir)
+	h, err := windows.CreateFile(p, access,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fmt.Errorf("opening it for write: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	sub := windows.StringToUTF16(`\??\` + target) // with its NUL
+	prn := windows.StringToUTF16(target)
+	path := append(append([]uint16{}, sub...), prn...)
+	buf := make([]byte, 16+2*len(path))
+	le := func(off int, v uint32, n int) {
+		for i := 0; i < n; i++ {
+			buf[off+i] = byte(v >> (8 * i))
+		}
+	}
+	le(0, 0xA0000003, 4)              // IO_REPARSE_TAG_MOUNT_POINT
+	le(4, uint32(8+2*len(path)), 2)   // ReparseDataLength
+	le(8, 0, 2)                       // SubstituteNameOffset
+	le(10, uint32(2*(len(sub)-1)), 2) // SubstituteNameLength
+	le(12, uint32(2*len(sub)), 2)     // PrintNameOffset
+	le(14, uint32(2*(len(prn)-1)), 2) // PrintNameLength
+	copy(buf[16:], unsafe.Slice((*byte)(unsafe.Pointer(&path[0])), 2*len(path)))
+	var n uint32
+	return windows.DeviceIoControl(h, 0x900a4 /* FSCTL_SET_REPARSE_POINT */, &buf[0], uint32(len(buf)), nil, 0, &n, nil)
+}
+
+// posixRenameOnto renames from onto to with FileRenameInfoEx,
+// FILE_RENAME_REPLACE_IF_EXISTS|FILE_RENAME_POSIX_SEMANTICS.
+func posixRenameOnto(from, to string) error {
+	p, _ := windows.UTF16PtrFromString(from)
+	h, err := windows.CreateFile(p, windows.DELETE|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fmt.Errorf("opening the source: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	name := windows.StringToUTF16(to)
+	// FILE_RENAME_INFO on 64-bit: Flags (4), pad (4), RootDirectory (8),
+	// FileNameLength (4), FileName.
+	buf := make([]byte, 20+2*len(name))
+	flags := uint32(0x1 | 0x2) // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+	*(*uint32)(unsafe.Pointer(&buf[0])) = flags
+	*(*uint32)(unsafe.Pointer(&buf[16])) = uint32(2 * (len(name) - 1))
+	copy(buf[20:], unsafe.Slice((*byte)(unsafe.Pointer(&name[0])), 2*len(name)))
+	return windows.SetFileInformationByHandle(h, 22 /* FileRenameInfoEx */, &buf[0], uint32(len(buf)))
 }
 
 // resumeAndRead resumes the suspended program (as an administrator with

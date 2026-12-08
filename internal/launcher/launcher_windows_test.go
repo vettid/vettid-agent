@@ -68,7 +68,8 @@ type programFacts struct {
 	TokenList     string   `json:"token_list"`
 	DefaultList   string   `json:"default_list"`
 	Cwd           string   `json:"cwd"`
-	CwdID         string   `json:"cwd_id"` // volume serial and file index of the folder "." opens
+	CwdID         string   `json:"cwd_id"`            // volume serial and file index of the folder "." opens
+	Created       string   `json:"created,omitempty"` // (measurement branch) a file made in the folder
 	SecretHash    string   `json:"secret_hash,omitempty"`
 	SecretPresent bool     `json:"secret_present"`
 	KeyHash       string   `json:"key_hash,omitempty"`
@@ -120,6 +121,14 @@ func programMain() int {
 	}
 	f.Cwd, _ = os.Getwd()
 	f.CwdID = folderID(".")
+	if os.Getenv("VETTID_MEASURE_CREATE") == "1" {
+		name := fmt.Sprintf("created-%d.txt", os.Getpid())
+		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
+			f.Created = "refused: " + err.Error()
+		} else {
+			f.Created = "made " + name
+		}
+	}
 	if v, ok := os.LookupEnv(secretName); ok {
 		f.SecretPresent = true
 		h := sha256.Sum256([]byte(v))
@@ -505,6 +514,7 @@ type runOpts struct {
 	envValue []byte // an env secret
 	keyValue []byte // the runner-owned key file
 	keyPath  string
+	extraEnv map[string]string // (measurement branch) more of the launcher's environment
 }
 
 // start plays the service: pipes, job, the launcher started suspended
@@ -576,6 +586,9 @@ func (w *world) start(o runOpts) *launch {
 		// The launcher drops a variable of the secret's name from the
 		// environment it is given and sets the value it received.
 		vars[secretName] = "the launcher must drop this"
+	}
+	for k, v := range o.extraEnv {
+		vars[k] = v
 	}
 	if o.keyPath != "" {
 		vars[keyEnv] = o.keyPath
