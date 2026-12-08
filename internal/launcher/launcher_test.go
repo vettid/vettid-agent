@@ -5,7 +5,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -255,18 +259,46 @@ func TestValidSID(t *testing.T) {
 	}
 }
 
-// TestKnownSteps: every step the launcher can report is a known step, and
-// nothing else is.
+// TestKnownSteps: every Step constant declared in lists.go is a known
+// step, and nothing else is (read from the source, so a new constant
+// left out of knownSteps fails here).
 func TestKnownSteps(t *testing.T) {
-	all := []string{StepTokenOpen, StepLogonSID, StepTokenLock, StepRestrictedToken, StepProgramDefault,
-		StepProgramTokenList, StepCwd, StepReadOnlyCheck, StepSecretRead, StepKeyWrite, StepImage,
-		StepProgramStart, StepCwdHandle, StepTokenReadBack, StepReport}
+	f, err := parser.ParseFile(token.NewFileSet(), "lists.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		vs, ok := n.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, name := range vs.Names {
+			if !strings.HasPrefix(name.Name, "Step") || i >= len(vs.Values) {
+				continue
+			}
+			lit, ok := vs.Values[i].(*ast.BasicLit)
+			if !ok {
+				t.Errorf("%s is not a literal", name.Name)
+				continue
+			}
+			v, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, v)
+		}
+		return true
+	})
+	if len(all) == 0 {
+		t.Fatal("no Step constants found in lists.go")
+	}
 	for _, s := range all {
 		if !knownSteps[s] {
 			t.Errorf("%q is not in knownSteps", s)
 		}
 	}
 	if len(knownSteps) != len(all) {
-		t.Errorf("knownSteps has %d names, the Step constants %d", len(knownSteps), len(all))
+		t.Errorf("knownSteps has %d names, lists.go declares %d Step constants", len(knownSteps), len(all))
 	}
 }

@@ -149,10 +149,14 @@ func programMain() int {
 		if sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION); err != nil {
 			fail("the key file's descriptor", err)
 		} else {
-			if o, _, err := sd.Owner(); err == nil {
+			if o, _, err := sd.Owner(); err != nil {
+				fail("the key file's owner", err)
+			} else {
 				f.KeyOwner = o.String()
 			}
-			if l, err := listOf(sd); err == nil {
+			if l, err := listOf(sd); err != nil {
+				fail("the key file's list", err)
+			} else {
 				f.KeyList = l
 			}
 		}
@@ -276,7 +280,7 @@ func TestHooksOnlyWithTag(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, s := range []string{hookEnv, leakEnv, "readback-fail", "image-mismatch"} {
+		for _, s := range []string{hookEnv, leakEnv, "readback-fail", "image-mismatch", "final-report-fail"} {
 			if got := bytes.Contains(b, []byte(s)); got != c.want {
 				t.Errorf("%s holds %q: %v, want %v", filepath.Base(c.exe), s, got, c.want)
 			}
@@ -558,6 +562,7 @@ type launch struct {
 	out      *os.File // the program's (and the launcher's) standard output and error
 	early    *Report
 	final    *Report
+	finalErr error // with noFinal: why no final frame was read
 	exitCode uint32
 	// dupBefore is the runner's TOKEN_DUPLICATE open of the launcher's
 	// token (as the run's signed-in token) while it is suspended, before
@@ -747,6 +752,9 @@ func (w *world) start(o runOpts) *launch {
 		if err := windows.GetExitCodeProcess(l.pi.Process, &l.exitCode); err != nil {
 			t.Fatal(err)
 		}
+		// The launcher has exited, so the pipe has ended: whatever came is
+		// read now.
+		l.final, l.finalErr = ReadFrame(rp)
 		return l
 	}
 	if l.final, err = ReadFrame(rp); err != nil {
@@ -897,7 +905,7 @@ func (w *world) finish(l *launch) programFacts {
 		got, err := objectList(c.h)
 		want, werr := normalList(c.want)
 		if err != nil || werr != nil || !sameList(got, want) {
-			t.Errorf("the program's %s list: %s, %v; want %s", c.what, got, err, want)
+			t.Errorf("the program's %s list: %s, %v; want %s, %v", c.what, got, err, want, werr)
 		}
 	}
 	if pid, err := getProcessIdOfThread(th); err != nil || pid != l.final.PID {
@@ -1302,13 +1310,17 @@ func TestCwdOtherCase(t *testing.T) {
 }
 
 // TestFinalReportFailure: when the final report cannot be sent (the hooks
-// build's fault), the started program is ended, its end confirmed, the
+// build's fault, before any of the frame is sent), no final frame reaches
+// the service, the started program is ended, its end confirmed, the
 // launcher exits 3, and standard error says both.
 func TestFinalReportFailure(t *testing.T) {
 	w := newWorld(t)
 	l := w.start(runOpts{cwd: w.work, hooks: "final-report-fail", noFinal: true})
 	if l.exitCode != ExitNoReport {
 		t.Errorf("exit %d, want %d", l.exitCode, ExitNoReport)
+	}
+	if l.final != nil || l.finalErr == nil {
+		t.Errorf("a final frame reached the service: %+v", l.final)
 	}
 	said, _ := io.ReadAll(io.LimitReader(l.out, 4096))
 	if !strings.Contains(string(said), "sending the final report") || !strings.Contains(string(said), "the program: ended") {

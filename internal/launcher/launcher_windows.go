@@ -77,16 +77,22 @@ func Run(args []string) int {
 	defer windows.CloseHandle(rp)
 	l := &run{c: c, report: rp}
 	code := l.steps()
-	err = l.send(KindFinal)
-	if err == nil && hook("final-report-fail") {
-		err = errors.New("a test fault")
+	if hook("final-report-fail") {
+		err = errors.New("a test fault") // before any of the frame is sent
+	} else {
+		err = l.send(KindFinal)
 	}
 	if err != nil {
-		// Never leave a program the service was not told of: it is ended,
-		// its end confirmed, and both are said on standard error.
+		// Never leave a program the service was not told of. A program the
+		// report would have named is ended and its end confirmed; one a
+		// failed step already ended keeps that outcome. Either is said on
+		// standard error, as the report cannot say it.
 		msg := fmt.Sprintf("sending the final report: %v", err)
-		if l.pi.Process != 0 && l.rep.PID != 0 {
+		switch {
+		case l.pi.Process != 0 && l.rep.PID != 0:
 			msg += "; the program: " + l.endProgram()
+		case l.ended != "":
+			msg += "; the program: " + l.ended
 		}
 		noReport(errors.New(msg))
 		code = ExitNoReport
@@ -98,8 +104,11 @@ func Run(args []string) int {
 
 // noReport writes why the launcher exits without a report, as one line
 // on its standard error, for the service's log (chosen; not in the
-// spec). The standard handles are the program's, but no program exists
-// yet; the line holds an error's text, never a value.
+// spec). It is written when the command line is refused or the report
+// pipe cannot be opened, before any program exists, and when the final
+// report's send fails, after the program is ended or its end is reported
+// unconfirmed. The standard handles are the program's; the line holds an
+// error's text, never a value.
 func noReport(err error) {
 	h, e := windows.GetStdHandle(windows.STD_ERROR_HANDLE)
 	if e != nil || h == 0 || h == windows.InvalidHandle {
@@ -119,6 +128,7 @@ type run struct {
 	userSID    string        // the runner's user SID
 	cwd        windows.Handle
 	image      windows.Handle // the program's image, held from its pre-check to the started image's check
+	ended      string         // how a program a failed step ended went ("ended", or what failed), kept apart from the report's pid
 	env        []uint16
 	pi         windows.ProcessInformation
 }
@@ -227,7 +237,8 @@ func (l *run) steps() int {
 // abandon ends the suspended program after a failed step (not reported,
 // so not left), confirms its end, and records the step with both.
 func (l *run) abandon(step string, err error) int {
-	l.step(step, fmt.Errorf("%w; the program: %s", err, l.endProgram()))
+	l.ended = l.endProgram()
+	l.step(step, fmt.Errorf("%w; the program: %s", err, l.ended))
 	l.rep.PID, l.rep.TID = 0, 0
 	return ExitFailed
 }

@@ -136,6 +136,12 @@ func TestEnvBlock(t *testing.T) {
 	if got, want := strings.Join(read(b), "|"), "k=new|L=l|\u212a=kelvin"; err != nil || got != want {
 		t.Errorf("ordinal: %q, %v; want %q", got, err, want)
 	}
+	// UTF-16 code units, not UTF-8 bytes: U+1F600 (D83D DE00) sorts
+	// before U+FF21 (FF21) in Windows' order, after it in a byte sort.
+	b, err = envBlockFrom([]string{"Ａ=fullwidth", "\U0001F600=emoji"}, "", nil)
+	if got, want := strings.Join(read(b), "|"), "\U0001F600=emoji|Ａ=fullwidth"; err != nil || got != want {
+		t.Errorf("UTF-16 order: %q, %v; want %q", got, err, want)
+	}
 	for _, v := range [][]byte{{0xff}, []byte("a\x00b")} {
 		if _, err := envBlockFrom(env, "X", v); err == nil {
 			t.Errorf("value %q accepted", v)
