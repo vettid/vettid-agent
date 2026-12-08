@@ -71,6 +71,7 @@ type programFacts struct {
 	CwdID         string   `json:"cwd_id"`               // volume serial and file index of the folder "." opens
 	CwdFollow     string   `json:"cwd_follow,omitempty"` // "." opened following links
 	RelFile       string   `json:"rel_file,omitempty"`   // the final path of a file made by a relative name
+	CwdSlot       string   `json:"cwd_slot,omitempty"`   // its own current-directory handle value, the file id behind it, and the path
 	Created       string   `json:"created,omitempty"`    // (measurement branch) a file made in the folder
 	SecretHash    string   `json:"secret_hash,omitempty"`
 	SecretPresent bool     `json:"secret_present"`
@@ -134,6 +135,13 @@ func programMain() int {
 				f.CwdFollow = fmt.Sprintf("%08x:%08x%08x attrs %#x %s", fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow, fi.FileAttributes, final)
 				windows.CloseHandle(h)
 			}
+		}
+		if h, path, err := CurDir(windows.CurrentProcess()); err != nil {
+			f.CwdSlot = "read: " + err.Error()
+		} else {
+			var fi windows.ByHandleFileInformation
+			ierr := windows.GetFileInformationByHandle(h, &fi)
+			f.CwdSlot = fmt.Sprintf("handle %#x id %08x:%08x%08x attrs %#x (%v) path %q", h, fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow, fi.FileAttributes, ierr, path)
 		}
 		name := fmt.Sprintf("rel-%d.txt", os.Getpid())
 		if fl, err := os.Create(name); err != nil {

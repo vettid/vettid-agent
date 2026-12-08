@@ -141,7 +141,7 @@ jobs:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
+          go test -count=1 -timeout 30m -v ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
           for t in TestLaunch TestLaunchEnvSecret TestLaunchKeyFile TestLaunchReadOnly TestLaunchRefusals \
                    "TestLaunchRefusals/a_junction" "TestLaunchRefusals/under_a_junction" "TestLaunchRefusals/no_folder" \
                    "TestLaunchRefusals/a_junction_the_runner_cannot_open" "TestLaunchRefusals/under_a_junction_the_runner_cannot_open" \

@@ -208,6 +208,16 @@ func (l *run) steps() int {
 	}
 	windows.CloseHandle(l.cwd)
 	l.cwd = 0
+	if os.Getenv("VETTID_MEASURE_VARIANT") == "cpeb" {
+		// (measurement branch) variant c: the duplicate written into the
+		// child's current-directory slot before its resume.
+		before, path, err := CurDir(l.pi.Process)
+		werr := SetCurDirHandle(l.pi.Process, dup)
+		after, _, rerr := CurDir(l.pi.Process)
+		l.rep.Measure = fmt.Sprintf("dup=%#x slot before=%#x path=%q read=%v; write=%v; slot after=%#x read=%v", dup, before, path, err, werr, after, rerr)
+	} else {
+		l.rep.Measure = fmt.Sprintf("dup=%#x", dup)
+	}
 	l.rep.TokenListSet, err = readBackTokenList(l.pi.Process, ProgramTokenList(logon))
 	if !l.step(StepTokenReadBack, err) {
 		// Not reported, so not left: the service is told the step.

@@ -23,6 +23,7 @@ import (
 // window between the resume and the loader's open). Counts are logged as
 // MEASURE lines; nothing here fails the test but the set-up.
 func TestMeasureCwdRace(t *testing.T) {
+	t.Skip("measured at 7cb8a7f (CI run 47967364697); skipped to keep within the test timeout")
 	w := newWorld(t)
 	const runs = 200
 	for _, variant := range []string{"racer before the check", "racer after the check"} {
