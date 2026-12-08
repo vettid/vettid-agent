@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -127,9 +129,62 @@ func TestEnvBlock(t *testing.T) {
 	if got, want := strings.Join(read(b), "|"), "Alpha=2|api_token=old|Path=p|zeta=1"; err != nil || got != want {
 		t.Errorf("no value: %q, %v; want %q", got, err, want)
 	}
+	// The name is matched in Windows' ordinal order, not by Unicode
+	// folding: the Kelvin sign is not "K" there, though strings.EqualFold
+	// says it is.
+	b, err = envBlockFrom([]string{"\u212a=kelvin", "K=old", "L=l"}, "k", []byte("new"))
+	if got, want := strings.Join(read(b), "|"), "k=new|L=l|\u212a=kelvin"; err != nil || got != want {
+		t.Errorf("ordinal: %q, %v; want %q", got, err, want)
+	}
 	for _, v := range [][]byte{{0xff}, []byte("a\x00b")} {
 		if _, err := envBlockFrom(env, "X", v); err == nil {
 			t.Errorf("value %q accepted", v)
 		}
+	}
+}
+
+// TestHoldImage: while the image is held, it can be neither renamed,
+// deleted nor opened to write (each a sharing violation), and it can still
+// be opened to execute and read, as the program's create does; after the
+// close, each succeeds.
+func TestHoldImage(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "image.exe")
+	if err := os.WriteFile(p, []byte("not a program"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, _, _, err := holdImage(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openFor := func(access uint32) error {
+		n, _ := windows.UTF16PtrFromString(p)
+		x, err := windows.CreateFile(n, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+		if err == nil {
+			windows.CloseHandle(x)
+		}
+		return err
+	}
+	if err := openFor(windows.FILE_EXECUTE | windows.FILE_READ_DATA); err != nil {
+		t.Errorf("an open to execute and read while held: %v", err)
+	}
+	for name, try := range map[string]func() error{
+		"rename": func() error { return os.Rename(p, p+".moved") },
+		"delete": func() error { return os.Remove(p) },
+		"write":  func() error { return openFor(windows.FILE_WRITE_DATA) },
+	} {
+		if err := try(); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			t.Errorf("%s while held: %v, want a sharing violation", name, err)
+		}
+	}
+	windows.CloseHandle(h)
+	if err := openFor(windows.FILE_WRITE_DATA); err != nil {
+		t.Errorf("write after the close: %v", err)
+	}
+	if err := os.Rename(p, p+".moved"); err != nil {
+		t.Errorf("rename after the close: %v", err)
+	}
+	if err := os.Remove(p + ".moved"); err != nil {
+		t.Errorf("delete after the close: %v", err)
 	}
 }

@@ -80,47 +80,48 @@ func TestParseArgs(t *testing.T) {
 		}
 	}
 	bad := map[string][]string{
-		"no report":          baseArgs()[2:],
-		"pipe short":         replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-0123456789ab`),
-		"pipe upper":         replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-0123456789ABCDEF`),
-		"pipe remote":        replaceArg(baseArgs(), "-report", `\\host\pipe\vettid-run-0123456789abcdef`),
-		"service":            replaceArg(baseArgs(), "-service", `NT SERVICE\x`),
-		"cwd relative":       replaceArg(baseArgs(), "-cwd", `work`),
-		"cwd dotdot":         replaceArg(baseArgs(), "-cwd", `C:\work\..\Windows`),
-		"cwd slash":          replaceArg(baseArgs(), "-cwd", `C:/work`),
-		"cwd unc":            replaceArg(baseArgs(), "-cwd", `\?\C:\work`),
-		"program relative":   replaceArg(baseArgs(), "-program", `git.exe`),
-		"cmdline empty":      replaceArg(baseArgs(), "-cmdline", ``),
-		"extra":              append(baseArgs(), "more"),
-		"unknown flag":       append(baseArgs(), "-debug"),
-		"env without secret": append(baseArgs(), "-env", "X"),
-		"key without secret": append(baseArgs(), "-key", `C:\k`),
-		"secret alone":       append(baseArgs(), "-secret", tSecret),
-		"secret both":        append(baseArgs(), "-secret", tSecret, "-env", "X", "-key", `C:\k`),
-		"secret is report":   append(baseArgs(), "-secret", tReport, "-env", "X"),
-		"env name":           append(baseArgs(), "-secret", tSecret, "-env", "A=B"),
-		"env name digit":     append(baseArgs(), "-secret", tSecret, "-env", "1A"),
-		"cwd verbatim":       replaceArg(baseArgs(), "-cwd", `\\?\C:\work`),
-		"cwd dot element":    replaceArg(baseArgs(), "-cwd", `C:\work\.\run`),
-		"cwd colon":          replaceArg(baseArgs(), "-cwd", `C:\work\a:b`),
-		"cmdline NUL":        replaceArg(baseArgs(), "-cmdline", "git\x00status"),
-		"service paren":      replaceArg(baseArgs(), "-service", "S-1-5-80-1)(A;;FA;;;WD"),
-		"pipe suffix":        replaceArg(baseArgs(), "-report", tReport+`\x`),
-		"pipe too long":      replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-`+strings.Repeat("a", 65)),
-		"program device":     replaceArg(baseArgs(), "-program", `C:\tools\NUL`),
-		"program device ext": replaceArg(baseArgs(), "-program", `C:\tools\con.exe`),
-		"program com":        replaceArg(baseArgs(), "-program", `C:\tools\COM1.txt`),
-		"program con dot":    replaceArg(baseArgs(), "-program", `C:\tools\con.`),
-		"program con space":  replaceArg(baseArgs(), "-program", `C:\tools\con `),
-		"program com super":  replaceArg(baseArgs(), "-program", "C:\\tools\\COM\u00b9"),
-		"program lpt super":  replaceArg(baseArgs(), "-program", "C:\\tools\\lpt\u00b3.txt"),
-		"program slash":      replaceArg(baseArgs(), "-program", `C:/tools/git.exe`),
-		"program stream":     replaceArg(baseArgs(), "-program", `C:\tools\git.exe:x`),
-		"key device":         append(baseArgs(), "-secret", tSecret, "-key", `C:\state\key\aux`),
-		"key stream":         append(baseArgs(), "-secret", tSecret, "-key", `C:\state\key\k:x`),
-		"flag twice":         append(baseArgs(), "-cwd", `C:\other`),
-		"readonly twice":     append(baseArgs(), "-readonly", "-readonly"),
-		"key relative":       append(baseArgs(), "-secret", tSecret, "-key", `key\k`),
+		"no report":           baseArgs()[2:],
+		"pipe short":          replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-0123456789ab`),
+		"pipe upper":          replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-0123456789ABCDEF`),
+		"pipe remote":         replaceArg(baseArgs(), "-report", `\\host\pipe\vettid-run-0123456789abcdef`),
+		"service":             replaceArg(baseArgs(), "-service", `NT SERVICE\x`),
+		"cwd relative":        replaceArg(baseArgs(), "-cwd", `work`),
+		"cwd dotdot":          replaceArg(baseArgs(), "-cwd", `C:\work\..\Windows`),
+		"cwd slash":           replaceArg(baseArgs(), "-cwd", `C:/work`),
+		"cwd unc":             replaceArg(baseArgs(), "-cwd", `\?\C:\work`),
+		"program relative":    replaceArg(baseArgs(), "-program", `git.exe`),
+		"cmdline empty":       replaceArg(baseArgs(), "-cmdline", ``),
+		"extra":               append(baseArgs(), "more"),
+		"unknown flag":        append(baseArgs(), "-debug"),
+		"env without secret":  append(baseArgs(), "-env", "X"),
+		"key without secret":  append(baseArgs(), "-key", `C:\k`),
+		"secret alone":        append(baseArgs(), "-secret", tSecret),
+		"secret both":         append(baseArgs(), "-secret", tSecret, "-env", "X", "-key", `C:\k`),
+		"secret is report":    append(baseArgs(), "-secret", tReport, "-env", "X"),
+		"env name":            append(baseArgs(), "-secret", tSecret, "-env", "A=B"),
+		"env name digit":      append(baseArgs(), "-secret", tSecret, "-env", "1A"),
+		"cwd verbatim":        replaceArg(baseArgs(), "-cwd", `\\?\C:\work`),
+		"cwd dot element":     replaceArg(baseArgs(), "-cwd", `C:\work\.\run`),
+		"cwd colon":           replaceArg(baseArgs(), "-cwd", `C:\work\a:b`),
+		"cmdline NUL":         replaceArg(baseArgs(), "-cmdline", "git\x00status"),
+		"service paren":       replaceArg(baseArgs(), "-service", "S-1-5-80-1)(A;;FA;;;WD"),
+		"pipe suffix":         replaceArg(baseArgs(), "-report", tReport+`\x`),
+		"pipe too long":       replaceArg(baseArgs(), "-report", `\\.\pipe\vettid-run-`+strings.Repeat("a", 65)),
+		"program device":      replaceArg(baseArgs(), "-program", `C:\tools\NUL`),
+		"program device ext":  replaceArg(baseArgs(), "-program", `C:\tools\con.exe`),
+		"program com":         replaceArg(baseArgs(), "-program", `C:\tools\COM1.txt`),
+		"program con dot":     replaceArg(baseArgs(), "-program", `C:\tools\con.`),
+		"program con space":   replaceArg(baseArgs(), "-program", `C:\tools\con `),
+		"program com super":   replaceArg(baseArgs(), "-program", "C:\\tools\\COM\u00b9"),
+		"program lpt super":   replaceArg(baseArgs(), "-program", "C:\\tools\\lpt\u00b3.txt"),
+		"program slash":       replaceArg(baseArgs(), "-program", `C:/tools/git.exe`),
+		"program slash later": replaceArg(baseArgs(), "-program", `C:\tools/git.exe`),
+		"program stream":      replaceArg(baseArgs(), "-program", `C:\tools\git.exe:x`),
+		"key device":          append(baseArgs(), "-secret", tSecret, "-key", `C:\state\key\aux`),
+		"key stream":          append(baseArgs(), "-secret", tSecret, "-key", `C:\state\key\k:x`),
+		"flag twice":          append(baseArgs(), "-cwd", `C:\other`),
+		"readonly twice":      append(baseArgs(), "-readonly", "-readonly"),
+		"key relative":        append(baseArgs(), "-secret", tSecret, "-key", `key\k`),
 	}
 	for name, a := range bad {
 		if _, err := ParseArgs(a); !errors.Is(err, ErrUsage) {
@@ -202,6 +203,9 @@ func TestReportRefused(t *testing.T) {
 // TestFrameCap: a valid report of exactly MaxFrame bytes is written and
 // read; one byte more is refused by both sides.
 func TestFrameCap(t *testing.T) {
+	if MaxFrame != 65536 {
+		t.Fatalf("MaxFrame is %d, want 65536", MaxFrame)
+	}
 	sized := func(n int) *Report {
 		r := &Report{Kind: KindFinal, Steps: []Step{{Name: StepTokenOpen, OK: true}}, CwdFinal: "a"}
 		b, _ := json.Marshal(r)
@@ -235,6 +239,7 @@ func TestValidSID(t *testing.T) {
 		"S-1-5-80-4294967296": false, "S-1-281474976710656-1": false, "S-1-5": false,
 		"S-1-5-+1": false, "S-1-5--1": false, "S-1-5-1)(A;;FA;;;WD": false, "s-1-5-18": false,
 		"S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15": true, "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16": false,
+		"S-1-5-018": false, "S-1-05-18": false, "S-1-5-0": true, "S-1-0-0": true,
 	} {
 		if ValidSID(s) != want {
 			t.Errorf("ValidSID(%q) = %v", s, !want)
@@ -247,5 +252,21 @@ func TestValidSID(t *testing.T) {
 		if ValidLogonSID(s) != want {
 			t.Errorf("ValidLogonSID(%q) = %v", s, !want)
 		}
+	}
+}
+
+// TestKnownSteps: every step the launcher can report is a known step, and
+// nothing else is.
+func TestKnownSteps(t *testing.T) {
+	all := []string{StepTokenOpen, StepLogonSID, StepTokenLock, StepRestrictedToken, StepProgramDefault,
+		StepProgramTokenList, StepCwd, StepReadOnlyCheck, StepSecretRead, StepKeyWrite, StepImage,
+		StepProgramStart, StepCwdHandle, StepTokenReadBack, StepReport}
+	for _, s := range all {
+		if !knownSteps[s] {
+			t.Errorf("%q is not in knownSteps", s)
+		}
+	}
+	if len(knownSteps) != len(all) {
+		t.Errorf("knownSteps has %d names, the Step constants %d", len(knownSteps), len(all))
 	}
 }

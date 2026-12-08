@@ -77,11 +77,18 @@ func Run(args []string) int {
 	defer windows.CloseHandle(rp)
 	l := &run{c: c, report: rp}
 	code := l.steps()
-	if err := l.send(KindFinal); err != nil {
-		if l.pi.Process != 0 {
-			// Never leave a program the service was not told of.
-			_ = windows.TerminateProcess(l.pi.Process, 1)
+	err = l.send(KindFinal)
+	if err == nil && hook("final-report-fail") {
+		err = errors.New("a test fault")
+	}
+	if err != nil {
+		// Never leave a program the service was not told of: it is ended,
+		// its end confirmed, and both are said on standard error.
+		msg := fmt.Sprintf("sending the final report: %v", err)
+		if l.pi.Process != 0 && l.rep.PID != 0 {
+			msg += "; the program: " + l.endProgram()
 		}
+		noReport(errors.New(msg))
 		code = ExitNoReport
 	}
 	hookBeforeExit()
@@ -220,15 +227,21 @@ func (l *run) steps() int {
 // abandon ends the suspended program after a failed step (not reported,
 // so not left), confirms its end, and records the step with both.
 func (l *run) abandon(step string, err error) int {
-	end := "ended"
-	if terr := windows.TerminateProcess(l.pi.Process, 1); terr != nil {
-		end = "TerminateProcess: " + terr.Error()
-	} else if ev, werr := windows.WaitForSingleObject(l.pi.Process, 5000); werr != nil || ev != windows.WAIT_OBJECT_0 {
-		end = fmt.Sprintf("its end not confirmed (%d, %v)", ev, werr)
-	}
-	l.step(step, fmt.Errorf("%w; the program: %s", err, end))
+	l.step(step, fmt.Errorf("%w; the program: %s", err, l.endProgram()))
 	l.rep.PID, l.rep.TID = 0, 0
 	return ExitFailed
+}
+
+// endProgram ends the suspended program and confirms its end by a wait;
+// it says how that went: "ended", or what failed.
+func (l *run) endProgram() string {
+	if terr := windows.TerminateProcess(l.pi.Process, 1); terr != nil {
+		return "TerminateProcess: " + terr.Error()
+	}
+	if ev, werr := windows.WaitForSingleObject(l.pi.Process, 5000); werr != nil || ev != windows.WAIT_OBJECT_0 {
+		return fmt.Sprintf("its end not confirmed (%d, %v)", ev, werr)
+	}
+	return "ended"
 }
 
 // secret receives an env secret or the runner-owned key file's value
@@ -748,15 +761,27 @@ var procCompareStringOrdinal = windows.NewLazySystemDLL("kernel32.dll").NewProc(
 
 // sameOrdinalIgnoreCase compares as the file system does:
 // CompareStringOrdinal with case ignored. It fails closed.
-func sameOrdinalIgnoreCase(a, b string) bool {
+func sameOrdinalIgnoreCase(a, b string) bool { return compareOrdinalIgnoreCase(a, b) == 0 }
+
+// compareOrdinalIgnoreCase is CompareStringOrdinal with case ignored, as
+// -1, 0 or 1; a string it cannot compare (one holding a NUL) is never
+// equal, and sorts after.
+func compareOrdinalIgnoreCase(a, b string) int {
 	ua, err1 := windows.UTF16FromString(a)
 	ub, err2 := windows.UTF16FromString(b)
 	if err1 != nil || err2 != nil {
-		return false
+		return 1
 	}
 	r, _, _ := procCompareStringOrdinal.Call(uintptr(unsafe.Pointer(&ua[0])), uintptr(len(ua)-1),
 		uintptr(unsafe.Pointer(&ub[0])), uintptr(len(ub)-1), 1)
-	return r == 2 // CSTR_EQUAL
+	switch r {
+	case 1: // CSTR_LESS_THAN
+		return -1
+	case 2: // CSTR_EQUAL
+		return 0
+	default:
+		return 1
+	}
 }
 
 func openNoFollow(path string, rights, share uint32) (windows.Handle, error) {
@@ -863,15 +888,18 @@ func startedImage(proc windows.Handle, vol uint32, idx uint64) error {
 
 // holdImage opens the program image and reads its volume serial number
 // and file index (a pre-check; the service's own read decides). The
-// handle is kept, sharing read only (no write, no delete), until the
-// started image has been checked, so the file can be neither changed,
-// renamed nor swapped out and back in between.
+// handle is kept until the started image has been checked. It holds
+// FILE_EXECUTE and shares read only (no write, no delete): the share
+// check counts only opens that hold a data, execute or delete right, so
+// with the execute right no one can write, rename, delete or swap the
+// file out and back in meanwhile, while the program's own create, which
+// opens it to execute and read, still can.
 func holdImage(path string) (windows.Handle, uint32, uint64, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+	h, err := windows.CreateFile(p, windows.FILE_EXECUTE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("opening the image: %w", err)
@@ -913,9 +941,11 @@ func writeKey(path, sddl string, value []byte) error {
 
 // envBlock is the program's environment block: the launcher's own
 // environment (which the service built), without any variable named
-// name, and, with a value, name set to it. Entries are sorted by name
-// without case, as CreateProcess documents (internal/run's block does the
-// same), and the value's entry is put at its sorted place. The value must
+// name, and, with a value, name set to it. Entries are sorted by name in
+// Windows' ordinal order with case ignored (CompareStringOrdinal), as
+// CreateProcess documents, and the value's entry is put at its sorted
+// place. Entries with no "=" or an empty name ("=C:=..." per-drive
+// folders) are dropped. The value must
 // be UTF-8 without NUL; it is never held in a string, and the block is
 // made at its final size, so no append leaves a copy of it behind. The
 // caller wipes the block.
@@ -925,7 +955,7 @@ func envBlock(name string, value []byte) ([]uint16, error) {
 
 func envBlockFrom(env []string, name string, value []byte) ([]uint16, error) {
 	type entry struct {
-		key string // the name in upper case, for the order
+		key string // the name, for the order
 		kv  string // "" for the value's entry
 	}
 	var es []entry
@@ -937,7 +967,7 @@ func envBlockFrom(env []string, name string, value []byte) ([]uint16, error) {
 		if name != "" && sameOrdinalIgnoreCase(k, name) {
 			continue
 		}
-		es = append(es, entry{key: strings.ToUpper(k), kv: kv})
+		es = append(es, entry{key: k, kv: kv})
 	}
 	units := 0
 	if value != nil {
@@ -952,9 +982,9 @@ func envBlockFrom(env []string, name string, value []byte) ([]uint16, error) {
 			units += utf16.RuneLen(r)
 			i += n
 		}
-		es = append(es, entry{key: strings.ToUpper(name)})
+		es = append(es, entry{key: name})
 	}
-	sort.SliceStable(es, func(i, j int) bool { return es[i].key < es[j].key })
+	sort.SliceStable(es, func(i, j int) bool { return compareOrdinalIgnoreCase(es[i].key, es[j].key) < 0 })
 	size := 1 // the block's ending NUL
 	if len(es) == 0 {
 		size = 2 // an empty block is two NULs

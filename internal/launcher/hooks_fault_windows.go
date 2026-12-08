@@ -17,6 +17,10 @@ import (
 // the tag and name the hooks in HookEnv:
 //   - readback-fail: the program token's read-back fails, so the failure
 //     path runs;
+//   - image-mismatch: the started image reads as another file than the
+//     one checked before the start;
+//   - final-report-fail: sending the final report fails, so the program
+//     is ended and the reason said on standard error;
 //   - hold: the launcher waits 5 s after its final report, so the test
 //     can look at it from outside;
 //   - leak: the launcher opens its own image with an inheritable handle

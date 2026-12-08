@@ -118,7 +118,11 @@ func programMain() int {
 		} else {
 			f.TokenList = l
 		}
-		f.DefaultList = defaultListOf(own)
+		if l, err := defaultList(own); err != nil {
+			fail("default list", err)
+		} else {
+			f.DefaultList = l
+		}
 		own.Close()
 	}
 	f.Cwd, _ = os.Getwd()
@@ -216,28 +220,6 @@ func lookupPrivilegeName(luid *windows.LUID, name *uint16, n *uint32) error {
 		return e
 	}
 	return nil
-}
-
-// defaultListOf is tok's default access list in normal form.
-func defaultListOf(tok windows.Token) string {
-	var n uint32
-	_ = windows.GetTokenInformation(tok, windows.TokenDefaultDacl, nil, 0, &n)
-	if n == 0 {
-		return "no size"
-	}
-	buf := make([]byte, n)
-	if err := windows.GetTokenInformation(tok, windows.TokenDefaultDacl, &buf[0], n, &n); err != nil {
-		return err.Error()
-	}
-	acl := *(**windows.ACL)(unsafe.Pointer(&buf[0]))
-	sd, err := windows.NewSecurityDescriptor()
-	if err != nil {
-		return err.Error()
-	}
-	if err := sd.SetDACL(acl, true, false); err != nil {
-		return err.Error()
-	}
-	return sd.String()
 }
 
 // TestLauncherIsGUI: the launcher builds as a GUI-subsystem program
@@ -595,6 +577,7 @@ type runOpts struct {
 	keyPath  string
 	hooks    string          // the hooks build, with these hooks
 	alive    func(l *launch) // called after the final report, before the launcher's exit
+	noFinal  bool            // no final report is expected: wait for the exit only
 	refused  bool            // the value may be refused: a failed write is not fatal
 }
 
@@ -757,6 +740,15 @@ func (w *world) start(o runOpts) *launch {
 			sp.h = 0
 		}
 	}
+	if o.noFinal {
+		if ev, err := windows.WaitForSingleObject(l.pi.Process, 30000); err != nil || ev != windows.WAIT_OBJECT_0 {
+			t.Fatalf("the launcher did not exit: %d, %v", ev, err)
+		}
+		if err := windows.GetExitCodeProcess(l.pi.Process, &l.exitCode); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
 	if l.final, err = ReadFrame(rp); err != nil {
 		t.Fatalf("the final report: %v", err)
 	}
@@ -903,8 +895,8 @@ func (w *world) finish(l *launch) programFacts {
 		want string
 	}{{"process", proc, ProgramProcessList(w.logon, w.service)}, {"first thread", th, ProgramThreadList(w.logon, w.service)}} {
 		got, err := objectList(c.h)
-		want, _ := normalList(c.want)
-		if err != nil || got != want {
+		want, werr := normalList(c.want)
+		if err != nil || werr != nil || !sameList(got, want) {
 			t.Errorf("the program's %s list: %s, %v; want %s", c.what, got, err, want)
 		}
 	}
@@ -985,10 +977,10 @@ func TestLaunch(t *testing.T) {
 	if !f.ConsoleDeny || !f.LocalEnabled {
 		t.Errorf("CONSOLE LOGON deny-only %v, LOCAL enabled %v", f.ConsoleDeny, f.LocalEnabled)
 	}
-	if want, _ := normalList(ProgramTokenList(w.logon)); f.TokenList != want {
+	if want := mustNormal(t, ProgramTokenList(w.logon)); !sameList(f.TokenList, want) {
 		t.Errorf("the program's token list %s, want %s", f.TokenList, want)
 	}
-	if want, _ := normalList(ProgramDefaultList(w.logon, w.service)); f.DefaultList != want {
+	if want := mustNormal(t, ProgramDefaultList(w.logon, w.service)); !sameList(f.DefaultList, want) {
 		t.Errorf("the program's default list %s, want %s", f.DefaultList, want)
 	}
 	if !strings.EqualFold(strings.TrimRight(f.Cwd, `\`), w.work) {
@@ -1044,7 +1036,7 @@ func TestLaunchKeyFile(t *testing.T) {
 	if f.KeyOwner != w.runner {
 		t.Errorf("the key file's owner %s, want the runner %s", f.KeyOwner, w.runner)
 	}
-	if want := mustNormal(t, KeyFileList(w.runner)); f.KeyList != want {
+	if want := mustNormal(t, KeyFileList(w.runner)); !sameList(f.KeyList, want) {
 		t.Errorf("the key file's list %s, want %s", f.KeyList, want)
 	}
 	if f.SecretPresent {
@@ -1306,5 +1298,23 @@ func TestCwdOtherCase(t *testing.T) {
 	f := w.finish(l)
 	if strings.TrimRight(f.Cwd, `\`) != w.work {
 		t.Errorf("the program's folder %q, want %q", f.Cwd, w.work)
+	}
+}
+
+// TestFinalReportFailure: when the final report cannot be sent (the hooks
+// build's fault), the started program is ended, its end confirmed, the
+// launcher exits 3, and standard error says both.
+func TestFinalReportFailure(t *testing.T) {
+	w := newWorld(t)
+	l := w.start(runOpts{cwd: w.work, hooks: "final-report-fail", noFinal: true})
+	if l.exitCode != ExitNoReport {
+		t.Errorf("exit %d, want %d", l.exitCode, ExitNoReport)
+	}
+	said, _ := io.ReadAll(io.LimitReader(l.out, 4096))
+	if !strings.Contains(string(said), "sending the final report") || !strings.Contains(string(said), "the program: ended") {
+		t.Errorf("standard error said %q", said)
+	}
+	if n := jobEmptied(t, l.job); n != 0 {
+		t.Errorf("%d processes left in the job", n)
 	}
 }

@@ -51,8 +51,8 @@ func sidParts(s string) ([]uint32, bool) {
 		return nil, false
 	}
 	for _, x := range f {
-		if x == "" || strings.Trim(x, "0123456789") != "" {
-			return nil, false
+		if x == "" || strings.Trim(x, "0123456789") != "" || (len(x) > 1 && x[0] == '0') {
+			return nil, false // digits only, no leading zero: one spelling per SID
 		}
 	}
 	if a, err := strconv.ParseUint(f[0], 10, 48); err != nil || a >= 1<<48 {
