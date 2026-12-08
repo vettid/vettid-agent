@@ -58,12 +58,12 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	e, err := heldEntryDuplicate(proc, rep)
+	e, name, err := heldEntryDuplicate(proc, rep)
 	if err != nil {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &HeldCwd{h: h, entry: e}, nil
+	return &HeldCwd{h: h, entry: e, entryName: name}, nil
 }
 
 // heldEntryDuplicate checks the report's entry: either a held entry (a
@@ -71,26 +71,37 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 // entry it duplicates it out of the program and requires a disk file
 // whose id is the report's, that is not a reparse point and is of the
 // kind reported, and whose final path's parent is the folder's final
-// path, exactly. It returns the service's duplicate, or 0 with none held.
-func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error) {
+// path, exactly. The reason and the entry must agree with the report's
+// listability: "not listable" exactly when the folder is not, and an
+// entry only in a listable folder. It returns the service's duplicate
+// and the entry's name (from its final path), or 0 with none held.
+func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, string, error) {
 	switch {
 	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "" && rep.CwdEntryKind == "":
 		switch rep.CwdEntryNone {
-		case NoEntryNotListable, NoEntryEmpty, NoEntryOnlyLinks, NoEntryUnholdable:
-			return 0, nil
+		case NoEntryEmpty, NoEntryOnlyLinks, NoEntryUnholdable:
+			if rep.CwdListable {
+				return 0, "", nil
+			}
+		case NoEntryNotListable:
+			if !rep.CwdListable {
+				return 0, "", nil
+			}
+		default:
+			return 0, "", errors.New("the report names no held entry and no reason")
 		}
-		return 0, errors.New("the report names no held entry and no reason")
+		return 0, "", errors.New("the report's reason for no held entry does not match the folder's listability")
 	case rep.CwdEntryHandle == 0 || rep.CwdEntryHandle > math.MaxUint32 || !validFileID(rep.CwdEntryID) || rep.CwdEntryNone != "" ||
-		(rep.CwdEntryKind != EntryFolder && rep.CwdEntryKind != EntryFile):
-		return 0, errors.New("the report's held entry is not valid")
+		(rep.CwdEntryKind != EntryFolder && rep.CwdEntryKind != EntryFile) || !rep.CwdListable:
+		return 0, "", errors.New("the report's held entry is not valid")
 	}
 	var h windows.Handle
 	if err := windows.DuplicateHandle(proc, windows.Handle(rep.CwdEntryHandle), windows.CurrentProcess(), &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
-		return 0, fmt.Errorf("duplicating the program's held entry: %w", err)
+		return 0, "", fmt.Errorf("duplicating the program's held entry: %w", err)
 	}
-	fail := func(err error) (windows.Handle, error) {
+	fail := func(err error) (windows.Handle, string, error) {
 		windows.CloseHandle(h)
-		return 0, err
+		return 0, "", err
 	}
 	if ft, err := windows.GetFileType(h); err != nil || ft != windows.FILE_TYPE_DISK {
 		return fail(fmt.Errorf("the held entry is not a disk file (%d, %v)", ft, err))
@@ -120,7 +131,7 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error
 	if folder == "" || i <= 0 || final[:i] != folder {
 		return fail(errors.New("the held entry is not in the working folder"))
 	}
-	return h, nil
+	return h, final[i+1:], nil
 }
 
 // heldDuplicate checks the report's fields and the empty slot and
@@ -202,7 +213,10 @@ func redirects(tag uint32) bool { return tag&reparseNameSurrogate != 0 }
 // whether the folder was turned into a link during the run, which the
 // run's result and status then say. It also holds the folder until
 // Close.
-type HeldCwd struct{ h, entry windows.Handle }
+type HeldCwd struct {
+	h, entry  windows.Handle
+	entryName string
+}
 
 // BecameLink reads once, through the service's duplicate, after the job
 // ends, whether the held folder is now a link to another folder: a
@@ -226,6 +240,10 @@ func (c *HeldCwd) BecameLink() (link bool, tag uint32, err error) {
 
 // HoldsEntry says whether the service holds an entry of the folder.
 func (c *HeldCwd) HoldsEntry() bool { return c.entry != 0 }
+
+// EntryName is the held entry's name in the folder, from the final path
+// of the service's own duplicate (for `status`), or "" with none held.
+func (c *HeldCwd) EntryName() string { return c.entryName }
 
 // Close closes the service's duplicates (the folder's and the entry's),
 // in the slot's cleanup.
@@ -259,6 +277,12 @@ var ErrProgramExited = errors.New("the program exited before its working folder 
 // program has changed its folder or exited.
 var cwdBeforeRead func()
 
+// ErrCwdCheckLimit is the check after the resume not finishing within
+// CwdCheckLimit. It takes precedence: an error the worker gives after
+// the stop (which the job's end itself may cause, as ErrProgramExited) is
+// added as text only, not as an error to match.
+var ErrCwdCheckLimit = errors.New("the working-folder check did not finish in time")
+
 // errNoHandle is the loader not having set the working-folder handle
 // within CwdCheckLimit.
 var errNoHandle = errors.New("no working-folder handle")
@@ -286,10 +310,12 @@ const cwdReadPause = 100 * time.Microsecond
 //
 // The deadline is taken, on the monotonic clock, before the worker
 // starts; CwdCheckLimit covers the whole check. The decision is made
-// once: a result is taken only if the worker finished it before the
-// deadline, whatever order the two arrive in; otherwise the run is
-// refused, and a result that comes later does not undo it. At the limit
-// the job is ended, which stops the program; a query the worker is
+// once, when the first of the result and the limit is seen: a result is
+// taken only if the worker finished it before the deadline and it has
+// reached the decision by then; otherwise the run is refused
+// (ErrCwdCheckLimit), and a result that comes later does not undo it,
+// even one finished just before the deadline (failing closed). At the
+// limit the job is ended, which stops the program; a query the worker is
 // blocked in may or may not return then.
 //
 // For a 32-bit program (WoW64) the 32-bit process parameters are read,
@@ -358,7 +384,7 @@ func CwdAfterResume(proc, job windows.Handle, rep *Report) (workerDone <-chan st
 	// The limit is reached: the run is refused. The job is ended first;
 	// the worker's last error is added if it has one in time.
 	stop.Store(true)
-	err = endJob(fmt.Errorf("the working-folder check did not finish within %v", CwdCheckLimit))
+	err = endJob(fmt.Errorf("%w (%v)", ErrCwdCheckLimit, CwdCheckLimit))
 	if late == nil {
 		select {
 		case o := <-result:
@@ -367,7 +393,7 @@ func CwdAfterResume(proc, job windows.Handle, rep *Report) (workerDone <-chan st
 		}
 	}
 	if late != nil && late.err != nil {
-		err = fmt.Errorf("%w: %w", err, late.err)
+		err = fmt.Errorf("%w: %v", err, late.err) // text only: ErrCwdCheckLimit decides
 	}
 	return finished, err
 }

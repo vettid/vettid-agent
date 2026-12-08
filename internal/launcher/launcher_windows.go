@@ -214,7 +214,11 @@ func (l *run) steps() int {
 	// cannot be emptied and turned into a junction while the program runs.
 	l.entry, l.rep.CwdEntryNone, err = holdEntry(l.cwd, l.restricted, l.rep.CwdListable)
 	if err != nil {
-		l.step(StepCwdList, fmt.Errorf("the hold of an entry: %w", err))
+		step := StepCwdList
+		if errors.Is(err, errEntryAccessCheck) {
+			step = StepCwdRights
+		}
+		l.step(step, fmt.Errorf("the hold of an entry: %w", err))
 		return ExitFailed
 	}
 	if l.rep.CwdEntryNone == NoEntryBusy {

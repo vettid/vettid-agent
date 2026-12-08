@@ -234,6 +234,35 @@ func TestCwdHandleFailure(t *testing.T) {
 	}
 }
 
+// TestCwdEntryFaults (the hooks build's faults): a listing of a listable
+// folder that fails is "the start" (cwd_list), and an AccessCheck of an
+// entry that fails rather than answers is "an access list" (cwd_rights);
+// either refuses the run before the program exists, with an empty job.
+func TestCwdEntryFaults(t *testing.T) {
+	w := newWorld(t)
+	for _, c := range []struct{ hook, step, class string }{
+		{"cwd-list-fail", StepCwdList, ClassStart},
+		{"entry-access-fail", StepCwdRights, ClassAccessList},
+	} {
+		t.Run(c.hook, func(t *testing.T) {
+			w := w.on(t)
+			dir := filepath.Join(w.root, "fault-"+randHex(t, 4))
+			w.mkdir(dir, w.readList())
+			w.mkfile(filepath.Join(dir, "f.txt"), w.readList())
+			l := w.start(runOpts{cwd: dir, hooks: c.hook})
+			if l.exitCode != ExitFailed || l.final.Failed() != c.step || l.final.PID != 0 {
+				t.Errorf("exit %d, failed %q, pid %d; want exit %d at %q", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, c.step)
+			}
+			if got := StepClass(l.final.Failed()); got != c.class {
+				t.Errorf("class %q, want %q", got, c.class)
+			}
+			if n := jobEmptied(t, l.job); n != 0 {
+				t.Errorf("%d processes left in the job", n)
+			}
+		})
+	}
+}
+
 // TestCwdJunctionBeforeCheck: an empty folder turned in place into a
 // junction (by an open with FILE_WRITE_ATTRIBUTES only) while the program
 // holds it is caught by the check before the resume, through the held
@@ -307,7 +336,7 @@ func TestCwdNoHandle(t *testing.T) {
 	start := time.Now()
 	err := afterResume(t, svc, l.job, l.final)
 	took := time.Since(start)
-	if !errors.Is(err, errNoHandle) || took < CwdCheckLimit || took > CwdCheckLimit+time.Second {
+	if !errors.Is(err, ErrCwdCheckLimit) || !strings.Contains(err.Error(), errNoHandle.Error()) || took < CwdCheckLimit || took > CwdCheckLimit+time.Second {
 		t.Errorf("the check: %v after %v; want no handle at %v", err, took, CwdCheckLimit)
 	}
 	jobEnded(t, l)
@@ -663,8 +692,9 @@ func TestCwdEntryHeld(t *testing.T) {
 				"another kind": func(r *Report) {
 					r.CwdEntryKind = map[string]string{EntryFolder: EntryFile, EntryFile: EntryFolder}[r.CwdEntryKind]
 				},
-				"no kind":               func(r *Report) { r.CwdEntryKind = "" },
-				"an entry and a reason": func(r *Report) { r.CwdEntryNone = NoEntryEmpty },
+				"no kind":                func(r *Report) { r.CwdEntryKind = "" },
+				"an entry, not listable": func(r *Report) { r.CwdListable = false },
+				"an entry and a reason":  func(r *Report) { r.CwdEntryNone = NoEntryEmpty },
 			} {
 				r := *l.final
 				change(&r)
@@ -677,8 +707,8 @@ func TestCwdEntryHeld(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the check before the resume: %v", err)
 			}
-			if !held.HoldsEntry() {
-				t.Error("the service holds no entry")
+			if !held.HoldsEntry() || held.EntryName() != c.held {
+				t.Errorf("the service holds entry %v, named %q; want %q", held.HoldsEntry(), held.EntryName(), c.held)
 			}
 			var after error
 			w.finishAfter(l, func() {
@@ -700,13 +730,11 @@ func TestCwdEntryHeld(t *testing.T) {
 	}
 }
 
-// posixDelete deletes path with FileDispositionInfoEx,
-// FILE_DISPOSITION_DELETE|FILE_DISPOSITION_POSIX_SEMANTICS.
 // TestCwdEntriesBusy: a working folder whose entries are each held open
 // for delete by another handle (a subfolder and a file, one of them with
 // a delete pending) refuses the run at StepCwdEntriesBusy, with
 // NoEntryBusy in the report, no program and an empty job (owner decision
-// a, GC #24224).
+// a, GC #24215).
 func TestCwdEntriesBusy(t *testing.T) {
 	w := newWorld(t)
 	dir := filepath.Join(w.root, "busy-"+randHex(t, 4))
@@ -793,6 +821,8 @@ func grantedAccess(proc, h windows.Handle) (uint32, error) {
 
 var procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
 
+// posixDelete deletes path with FileDispositionInfoEx,
+// FILE_DISPOSITION_DELETE|FILE_DISPOSITION_POSIX_SEMANTICS.
 func posixDelete(path string) error {
 	h, err := windows.CreateFile(windows.StringToUTF16Ptr(path), windows.DELETE|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,

@@ -21,6 +21,10 @@ import (
 //     one checked before the start;
 //   - cwd-handle-fail: the held folder's duplicate into the program
 //     fails, so the program is ended and not reported;
+//   - cwd-list-fail: listing the working folder to choose the entry to
+//     hold fails;
+//   - entry-access-fail: the AccessCheck of an entry fails rather than
+//     answers;
 //   - final-report-fail: sending the final report fails, so the program
 //     is ended and the reason said on standard error;
 //   - hold: the launcher waits 5 s after its final report, so the test

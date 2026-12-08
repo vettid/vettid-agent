@@ -13,7 +13,9 @@ package launcher
 // left as is, and the checks around the resume apply.
 //
 // A failure to open or read the listing of a listable folder refuses the
-// run (step "cwd_list", "the start"); an entry that cannot be opened, is a reparse point or whose
+// run (step "cwd_list", "the start"), and so does an AccessCheck that
+// fails rather than answers (step "cwd_rights", "an access list"); an
+// entry that cannot be opened, is a reparse point or whose
 // rights the program's token is not granted is passed over, and if none
 // is left the run goes on with no entry held and the reason in the report.
 // When there are entries to try and every one is held open by another
@@ -129,7 +131,7 @@ func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*he
 	}
 	dirs, files, links, err := listEntries(folder, entryScanLimit)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("%w: %w", errEntryList, err)
 	}
 	if len(dirs)+len(files)+links == 0 {
 		return nil, NoEntryEmpty, nil
@@ -141,7 +143,10 @@ func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*he
 		if isDir[i] {
 			rights, opts = EntryFolderRights, windows.FILE_DIRECTORY_FILE
 		}
-		e, inUse := tryEntry(folder, program, name, rights, opts)
+		e, inUse, err := tryEntry(folder, program, name, rights, opts)
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: %q: %w", errEntryAccessCheck, name, err)
+		}
 		if e != nil {
 			return e, "", nil
 		}
@@ -158,6 +163,23 @@ func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*he
 	return nil, NoEntryUnholdable, nil
 }
 
+// errEntryList is a failure to list a listable folder ("the start");
+// errEntryAccessCheck is an AccessCheck on an entry that failed rather
+// than answered ("an access list"). Either refuses the run.
+var (
+	errEntryList        = errors.New("listing the working folder")
+	errEntryAccessCheck = errors.New("the access check of an entry")
+)
+
+// entryAccess is the AccessCheck of an entry with the program's token; a
+// test fault makes it fail.
+var entryAccess = func(h windows.Handle, program windows.Token) (uint32, error) {
+	if hook("entry-access-fail") {
+		return 0, errors.New("a test fault")
+	}
+	return programAccess(h, program)
+}
+
 // entryInUse says whether an open failed because another handle holds
 // the entry: a sharing violation, or a delete pending on it (which an
 // open sees as access denied).
@@ -170,6 +192,9 @@ func entryInUse(err error) bool {
 // the listing marks as reparse points are counted in links and not
 // returned: they are never held.
 func listEntries(folder windows.Handle, limit int) (dirs, files []string, links int, err error) {
+	if hook("cwd-list-fail") {
+		return nil, nil, 0, errors.New("a test fault")
+	}
 	list, err := relativeOpen(folder, "", windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE, folderHoldShare, windows.FILE_DIRECTORY_FILE)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("opening the folder to list it: %w", err)
@@ -182,6 +207,9 @@ func listEntries(folder windows.Handle, limit int) (dirs, files []string, links 
 		err := windows.GetFileInformationByHandleEx(list, class, &b[0], uint32(len(b)))
 		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 			break
+		}
+		if class == windows.FileFullDirectoryRestartInfo && errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			break // a volume root has no "." or "..": empty, it lists nothing at all
 		}
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("listing the folder: %w", err)
@@ -217,11 +245,12 @@ func listEntries(folder windows.Handle, limit int) (dirs, files []string, links 
 // (for the AccessCheck), and keeps it if it is not a reparse point (read
 // through the handle, so a change since the listing counts), the
 // program's token is granted rights on it and its id can be read. inUse
-// says the open failed because another handle holds the entry.
-func tryEntry(folder windows.Handle, program windows.Token, name string, rights, opts uint32) (e *heldEntry, inUse bool) {
+// says the open failed because another handle holds the entry; err is an
+// AccessCheck that failed rather than answered, which refuses the run.
+func tryEntry(folder windows.Handle, program windows.Token, name string, rights, opts uint32) (e *heldEntry, inUse bool, err error) {
 	h, err := relativeOpen(folder, name, rights|windows.READ_CONTROL, folderHoldShare, opts)
 	if err != nil {
-		return nil, entryInUse(err)
+		return nil, entryInUse(err), nil
 	}
 	keep := false
 	defer func() {
@@ -230,17 +259,21 @@ func tryEntry(folder windows.Handle, program windows.Token, name string, rights,
 		}
 	}()
 	if tag, err := attributeTag(h); err != nil || isLink(tag.FileAttributes) {
-		return nil, false
+		return nil, false, nil
 	}
-	if granted, err := programAccess(h, program); err != nil || granted&rights != rights {
-		return nil, false
+	granted, err := entryAccess(h, program)
+	if err != nil {
+		return nil, false, err
+	}
+	if granted&rights != rights {
+		return nil, false, nil // denied: passed over
 	}
 	id, err := fileID(h)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	keep = true
-	return &heldEntry{h: h, id: id, rights: rights}, false
+	return &heldEntry{h: h, id: id, rights: rights}, false, nil
 }
 
 // relativeOpen opens name relative to the folder handle root (the folder
