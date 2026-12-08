@@ -1097,7 +1097,7 @@ func TestLaunchRefusals(t *testing.T) {
 			if l.exitCode != ExitFailed || l.final.Failed() != c.step || l.final.PID != 0 {
 				t.Errorf("exit %d, failed %q, pid %d; want exit %d at %q", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, c.step)
 			}
-			if n := jobProcesses(t, l.job); n != 0 {
+			if n := jobEmptied(t, l.job); n != 0 {
 				t.Errorf("%d processes left in the job", n)
 			}
 		})
@@ -1189,7 +1189,7 @@ func TestReadBackFailure(t *testing.T) {
 	if !strings.Contains(last.Error, "the program: ended") {
 		t.Errorf("the step's error %q does not say the program ended", last.Error)
 	}
-	if n := jobProcesses(t, l.job); n != 0 {
+	if n := jobEmptied(t, l.job); n != 0 {
 		t.Errorf("%d processes left in the job", n)
 	}
 }
@@ -1229,4 +1229,15 @@ func TestSecretRefusals(t *testing.T) {
 			}
 		})
 	}
+}
+
+// jobEmptied waits up to a second for the job to hold no process and
+// returns how many it still holds: the job's accounting can lag the exit
+// of its last process.
+func jobEmptied(t *testing.T, job windows.Handle) int {
+	n := jobProcesses(t, job)
+	for end := time.Now().Add(time.Second); n != 0 && time.Now().Before(end); n = jobProcesses(t, job) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	return n
 }
