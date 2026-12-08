@@ -13,7 +13,8 @@ package launcher
 
 import (
 	"fmt"
-	"regexp"
+	"strconv"
+	"strings"
 )
 
 // The access masks named by the lists below.
@@ -37,17 +38,48 @@ const (
 	ReadOnlyWriteRights = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000
 )
 
-// sidPattern is a SID in string form.
-var sidPattern = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+)+$`)
-
-// logonSIDPattern is a logon SID, S-1-5-5-x-y.
-var logonSIDPattern = regexp.MustCompile(`^S-1-5-5-[0-9]+-[0-9]+$`)
+// sidParts parses a SID in string form, S-1-<authority>(-<subauthority>)+:
+// decimal digits only, an authority below 2^48, one to 15 subauthorities
+// each below 2^32. It returns the subauthorities.
+func sidParts(s string) ([]uint32, bool) {
+	rest, ok := strings.CutPrefix(s, "S-1-")
+	if !ok {
+		return nil, false
+	}
+	f := strings.Split(rest, "-")
+	if len(f) < 2 || len(f) > 16 {
+		return nil, false
+	}
+	for _, x := range f {
+		if x == "" || strings.Trim(x, "0123456789") != "" {
+			return nil, false
+		}
+	}
+	if a, err := strconv.ParseUint(f[0], 10, 48); err != nil || a >= 1<<48 {
+		return nil, false
+	}
+	subs := make([]uint32, 0, len(f)-1)
+	for _, x := range f[1:] {
+		v, err := strconv.ParseUint(x, 10, 32)
+		if err != nil {
+			return nil, false
+		}
+		subs = append(subs, uint32(v))
+	}
+	return subs, true
+}
 
 // ValidSID reports whether s is a SID in string form.
-func ValidSID(s string) bool { return sidPattern.MatchString(s) }
+func ValidSID(s string) bool {
+	_, ok := sidParts(s)
+	return ok
+}
 
 // ValidLogonSID reports whether s is a logon SID (S-1-5-5-x-y).
-func ValidLogonSID(s string) bool { return logonSIDPattern.MatchString(s) }
+func ValidLogonSID(s string) bool {
+	subs, ok := sidParts(s)
+	return ok && strings.HasPrefix(s, "S-1-5-") && len(subs) == 3 && subs[0] == 5
+}
 
 // OwnTokenLock is the launcher's own token's list after its lock (§3
 // (b)): SYSTEM full, and TOKEN_QUERY to OWNER RIGHTS and to
@@ -109,6 +141,14 @@ const (
 	StepTokenReadBack    = "program_token_readback"
 	StepReport           = "report"
 )
+
+// knownSteps are the step names a report may carry.
+var knownSteps = map[string]bool{
+	StepTokenOpen: true, StepLogonSID: true, StepTokenLock: true, StepRestrictedToken: true,
+	StepProgramDefault: true, StepProgramTokenList: true, StepCwd: true, StepReadOnlyCheck: true,
+	StepSecretRead: true, StepKeyWrite: true, StepImage: true, StepProgramStart: true,
+	StepCwdHandle: true, StepTokenReadBack: true, StepReport: true,
+}
 
 // The <step> names of AGENT-PLAN §11's "The program could not be started
 // safely (<step>)." that the launcher's steps map to (§3, "The step

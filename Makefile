@@ -37,4 +37,4 @@ devstack-hold-test:
 # §3 (f)): always a GUI-subsystem program (-H=windowsgui), so it has no
 # console and no conhost. TestLauncherBuildIsGUI pins this line.
 launcher:
-	GOOS=windows GOARCH=amd64 $(GO) build -trimpath -buildvcs=false -ldflags "-H=windowsgui" -o vettid-agent-launcher.exe ./cmd/vettid-agent-launcher
+	GOOS=windows GOARCH=amd64 $(GO) build -trimpath -buildvcs=false -tags= -ldflags "-H=windowsgui" -o vettid-agent-launcher.exe ./cmd/vettid-agent-launcher

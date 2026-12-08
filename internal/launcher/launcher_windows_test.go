@@ -294,7 +294,7 @@ func TestHooksOnlyWithTag(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, s := range []string{hookEnv, leakEnv, "readback-fail"} {
+		for _, s := range []string{hookEnv, leakEnv, "readback-fail", "image-mismatch"} {
 			if got := bytes.Contains(b, []byte(s)); got != c.want {
 				t.Errorf("%s holds %q: %v, want %v", filepath.Base(c.exe), s, got, c.want)
 			}
@@ -703,17 +703,15 @@ func (w *world) start(o runOpts) *launch {
 	// must hold that same logon SID.
 	var lt windows.Token
 	if err := windows.OpenProcessToken(l.pi.Process, windows.TOKEN_QUERY, &lt); err != nil {
-		t.Logf("reading the launcher's token: %v", err)
-	} else {
-		ls, err := logonSID(lt)
-		u, _ := lt.GetTokenUser()
-		t.Logf("the launcher's token: user %v, logon SID %s (%v), default list %s; the signed-in token's logon SID %s",
-			u.User.Sid, ls, err, defaultListOf(lt), w.logon)
-		lt.Close()
-		if ls != w.logon {
-			_ = windows.TerminateProcess(l.pi.Process, 1)
-			t.Fatalf("the launcher holds logon SID %s, not the signed-in token's %s", ls, w.logon)
-		}
+		_ = windows.TerminateProcess(l.pi.Process, 1)
+		t.Fatalf("reading the launcher's token: %v", err)
+	}
+	ls, lerr := logonSID(lt)
+	dl, derr := defaultList(lt)
+	lt.Close()
+	if lerr != nil || derr != nil || ls != w.logon {
+		_ = windows.TerminateProcess(l.pi.Process, 1)
+		t.Fatalf("the launcher's token: logon SID %s (%v), default list %s (%v); the signed-in token's logon SID %s", ls, lerr, dl, derr, w.logon)
 	}
 	// The control for the token lock's test: before the lock, can an
 	// administrator open the launcher's token to duplicate it?
@@ -885,7 +883,7 @@ func (w *world) finish(l *launch) programFacts {
 	if l.exitCode != ExitOK || l.final.Failed() != "" || l.final.PID == 0 {
 		t.Fatalf("launcher exit %d, report %+v", l.exitCode, l.final)
 	}
-	if n := jobProcesses(t, l.job); n != 1 {
+	if n := jobSettled(t, l.job, 1); n != 1 {
 		t.Errorf("the job holds %d processes with the launcher gone, want only the program", n)
 	}
 	enableDebug(t)
@@ -1176,16 +1174,16 @@ func TestOwnTokenLock(t *testing.T) {
 	w.finish(l)
 }
 
-// TestHandleListKeepsOut: the hooks build holds an inheritable event when
-// it starts the program with inheritance on; the handle list keeps it
-// out of the program.
+// TestHandleListKeepsOut: the hooks build holds an inheritable handle to
+// its own image when it starts the program with inheritance on; the
+// handle list keeps it out of the program.
 func TestHandleListKeepsOut(t *testing.T) {
 	w := newWorld(t)
 	f := w.finish(w.start(runOpts{cwd: w.work, hooks: "leak"}))
 	if f.Leak == "" || f.Leak == "held" || strings.HasPrefix(f.Leak, "unreadable") {
-		t.Errorf("the launcher's inheritable event in the program: %q", f.Leak)
+		t.Errorf("the launcher's inheritable file handle in the program: %q", f.Leak)
 	}
-	t.Logf("the launcher's inheritable event in the program: %s", f.Leak)
+	t.Logf("the launcher's inheritable file handle in the program: %s", f.Leak)
 }
 
 // TestReadOnlyUsesProgramToken: on a folder that grants write only to
@@ -1253,6 +1251,9 @@ func TestSecretRefusals(t *testing.T) {
 			if l.exitCode != ExitFailed || l.final.Failed() != StepSecretRead || l.final.PID != 0 {
 				t.Errorf("exit %d, failed %q, pid %d; want exit %d at %q", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, StepSecretRead)
 			}
+			if n := jobEmptied(t, l.job); n != 0 {
+				t.Errorf("%d processes left in the job", n)
+			}
 		})
 	}
 }
@@ -1260,10 +1261,50 @@ func TestSecretRefusals(t *testing.T) {
 // jobEmptied waits up to a second for the job to hold no process and
 // returns how many it still holds: the job's accounting can lag the exit
 // of its last process.
-func jobEmptied(t *testing.T, job windows.Handle) int {
+func jobEmptied(t *testing.T, job windows.Handle) int { return jobSettled(t, job, 0) }
+
+// jobSettled waits up to a second for the job to hold want processes and
+// returns how many it holds.
+func jobSettled(t *testing.T, job windows.Handle, want int) int {
 	n := jobProcesses(t, job)
-	for end := time.Now().Add(time.Second); n != 0 && time.Now().Before(end); n = jobProcesses(t, job) {
+	for end := time.Now().Add(time.Second); n != want && time.Now().Before(end); n = jobProcesses(t, job) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return n
+}
+
+// TestStartedImageMismatch: when the started image is not the file
+// checked before the start (the hooks build's fault), the program is
+// ended and not reported, and the launcher exits 1 at "image".
+func TestStartedImageMismatch(t *testing.T) {
+	w := newWorld(t)
+	l := w.start(runOpts{cwd: w.work, hooks: "image-mismatch"})
+	if l.exitCode != ExitFailed || l.final.Failed() != StepImage || l.final.PID != 0 {
+		t.Fatalf("exit %d, failed %q, pid %d; want exit %d at %q with no program", l.exitCode, l.final.Failed(), l.final.PID, ExitFailed, StepImage)
+	}
+	last := l.final.Steps[len(l.final.Steps)-1]
+	if !strings.Contains(last.Error, "the program: ended") {
+		t.Errorf("the step's error %q does not say the program ended", last.Error)
+	}
+	if n := jobEmptied(t, l.job); n != 0 {
+		t.Errorf("%d processes left in the job", n)
+	}
+}
+
+// TestCwdOtherCase: a working folder given in another case is the same
+// folder; the report and the program have its final path.
+func TestCwdOtherCase(t *testing.T) {
+	w := newWorld(t)
+	given := strings.ToUpper(w.work)
+	l := w.start(runOpts{cwd: given})
+	if l.exitCode != ExitOK || !strings.EqualFold(l.final.CwdFinal, w.work) {
+		t.Fatalf("exit %d, failed %q, cwd_final %q", l.exitCode, l.final.Failed(), l.final.CwdFinal)
+	}
+	if l.final.CwdFinal != w.work {
+		t.Errorf("cwd_final %q, want the folder's own case %q", l.final.CwdFinal, w.work)
+	}
+	f := w.finish(l)
+	if strings.TrimRight(f.Cwd, `\`) != w.work {
+		t.Errorf("the program's folder %q, want %q", f.Cwd, w.work)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -110,13 +111,14 @@ type run struct {
 	restricted windows.Token // the program's token
 	userSID    string        // the runner's user SID
 	cwd        windows.Handle
+	image      windows.Handle // the program's image, held from its pre-check to the started image's check
 	env        []uint16
 	pi         windows.ProcessInformation
 }
 
 func (l *run) close() {
 	clear(l.env)
-	for _, h := range []windows.Handle{l.pi.Thread, l.pi.Process, l.cwd, windows.Handle(l.restricted), windows.Handle(l.own)} {
+	for _, h := range []windows.Handle{l.pi.Thread, l.pi.Process, l.cwd, l.image, windows.Handle(l.restricted), windows.Handle(l.own)} {
 		if h != 0 {
 			windows.CloseHandle(h)
 		}
@@ -185,7 +187,7 @@ func (l *run) steps() int {
 	if err := l.secret(); err != nil {
 		return ExitFailed
 	}
-	l.rep.ImageVolume, l.rep.ImageIndex, err = imageIdentity(l.c.Program)
+	l.image, l.rep.ImageVolume, l.rep.ImageIndex, err = holdImage(l.c.Program)
 	if !l.step(StepImage, err) {
 		return ExitFailed
 	}
@@ -194,7 +196,14 @@ func (l *run) steps() int {
 	}
 	clear(l.env)
 	l.rep.PID, l.rep.TID = l.pi.ProcessId, l.pi.ThreadId
-	if err := startedImage(l.pi.Process, l.rep.ImageVolume, l.rep.ImageIndex); err != nil {
+	idx := l.rep.ImageIndex
+	if hook("image-mismatch") {
+		idx++ // a test fault: the started image reads as another file
+	}
+	err = startedImage(l.pi.Process, l.rep.ImageVolume, idx)
+	windows.CloseHandle(l.image)
+	l.image = 0
+	if err != nil {
 		return l.abandon(StepImage, err)
 	}
 	l.rep.TokenListSet, err = readBackTokenList(l.pi.Process, ProgramTokenList(logon))
@@ -391,7 +400,7 @@ func readAll(h windows.Handle, limit int) ([]byte, error) {
 		if len(buf) == cap(buf) {
 			if cap(buf) >= limit {
 				clear(buf)
-				return nil, fmt.Errorf("value over %d bytes", limit)
+				return nil, fmt.Errorf("the value is %d bytes or more; at most %d are taken", limit, limit-1)
 			}
 			nb := make([]byte, len(buf), min(2*cap(buf), limit))
 			copy(nb, buf)
@@ -530,7 +539,7 @@ func setObjectList(h windows.Handle, sddl string) error {
 	if err != nil {
 		return err
 	}
-	if want, err := normalList(sddl); err != nil || got != want {
+	if want, err := normalList(sddl); err != nil || !sameList(got, want) {
 		return fmt.Errorf("the list reads back as %s", got)
 	}
 	return nil
@@ -579,8 +588,18 @@ func listOf(sd *windows.SECURITY_DESCRIPTOR) (string, error) {
 			return "", err
 		}
 	}
-	return n.String(), nil
+	// String answers "" when the conversion fails: that is a failed read,
+	// never a list.
+	str := n.String()
+	if str == "" {
+		return "", errors.New("the list could not be read as SDDL")
+	}
+	return str, nil
 }
+
+// sameList reports whether two lists in normal form are the same; an
+// empty one (a failed read) is never the same as anything.
+func sameList(got, want string) bool { return got != "" && got == want }
 
 // setDefaultList sets tok's default access list to the SDDL's.
 func setDefaultList(tok windows.Token, sddl string) error {
@@ -596,7 +615,7 @@ func setDefaultList(tok windows.Token, sddl string) error {
 	if err != nil {
 		return err
 	}
-	if want, err := normalList(sddl); err != nil || got != want {
+	if want, err := normalList(sddl); err != nil || !sameList(got, want) {
 		return fmt.Errorf("the default list reads back as %s", got)
 	}
 	return nil
@@ -642,7 +661,7 @@ func readBackTokenList(proc windows.Handle, want string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if got == w {
+	if sameList(got, w) {
 		return false, nil
 	}
 	return true, setObjectList(windows.Handle(t), want)
@@ -668,9 +687,13 @@ func securityAttributes(sddl string) (*windows.SecurityAttributes, error) {
 //
 // An element above the folder that the runner may not open (a member's
 // profile folder above a share, the service's state folder above the run
-// folders) is not checked by its own open (chosen; not in the spec): a
-// link there changes the final path, which must equal the path given,
-// so it is refused all the same.
+// folders) is not checked by its own open, contrary to AGENT-PLAN §4.9's
+// wording (chosen; not in the spec): refusing it would refuse ordinary
+// runs under a member's profile folder. A junction or symbolic link there
+// changes the final path, which must equal the path given, so it is
+// refused all the same. Said plainly: a volume mount point there leaves
+// the final path unchanged, so it is accepted; only an administrator can
+// make one.
 func holdFolder(path string, readOnly bool) (windows.Handle, string, bool, error) {
 	parts := strings.Split(path, `\`)
 	for i := 2; i <= len(parts); i++ {
@@ -838,24 +861,27 @@ func startedImage(proc windows.Handle, vol uint32, idx uint64) error {
 	return nil
 }
 
-// imageIdentity is the program image's volume serial number and file
-// index (a pre-check; the service's own read decides).
-func imageIdentity(path string) (uint32, uint64, error) {
+// holdImage opens the program image and reads its volume serial number
+// and file index (a pre-check; the service's own read decides). The
+// handle is kept, sharing read only (no write, no delete), until the
+// started image has been checked, so the file can be neither changed,
+// renamed nor swapped out and back in between.
+func holdImage(path string) (windows.Handle, uint32, uint64, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+		windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
-		return 0, 0, fmt.Errorf("opening the image: %w", err)
+		return 0, 0, 0, fmt.Errorf("opening the image: %w", err)
 	}
-	defer windows.CloseHandle(h)
 	var fi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		return 0, 0, err
+		windows.CloseHandle(h)
+		return 0, 0, 0, err
 	}
-	return fi.VolumeSerialNumber, uint64(fi.FileIndexHigh)<<32 | uint64(fi.FileIndexLow), nil
+	return h, fi.VolumeSerialNumber, uint64(fi.FileIndexHigh)<<32 | uint64(fi.FileIndexLow), nil
 }
 
 // writeKey writes the runner-owned key file (§2): CREATE_NEW (anything at
@@ -887,51 +913,86 @@ func writeKey(path, sddl string, value []byte) error {
 
 // envBlock is the program's environment block: the launcher's own
 // environment (which the service built), without any variable named
-// name, and, with a value, name set to it. The value must be UTF-8
-// without NUL; it is never held in a string, and the caller wipes the
-// block.
+// name, and, with a value, name set to it. Entries are sorted by name
+// without case, as CreateProcess documents (internal/run's block does the
+// same), and the value's entry is put at its sorted place. The value must
+// be UTF-8 without NUL; it is never held in a string, and the block is
+// made at its final size, so no append leaves a copy of it behind. The
+// caller wipes the block.
 func envBlock(name string, value []byte) ([]uint16, error) {
-	var b []uint16
-	for _, v := range os.Environ() {
-		if name != "" && len(v) > len(name) && v[len(name)] == '=' && strings.EqualFold(v[:len(name)], name) {
+	return envBlockFrom(os.Environ(), name, value)
+}
+
+func envBlockFrom(env []string, name string, value []byte) ([]uint16, error) {
+	type entry struct {
+		key string // the name in upper case, for the order
+		kv  string // "" for the value's entry
+	}
+	var es []entry
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue // the per-drive folders ("=C:=...") and malformed entries
+		}
+		if name != "" && sameOrdinalIgnoreCase(k, name) {
 			continue
 		}
-		if strings.HasPrefix(v, "=") {
-			continue // the per-drive folders
+		es = append(es, entry{key: strings.ToUpper(k), kv: kv})
+	}
+	units := 0
+	if value != nil {
+		if !utf8.Valid(value) {
+			return nil, errors.New("the value is not UTF-8")
 		}
-		u, err := windows.UTF16FromString(v)
+		for i := 0; i < len(value); {
+			r, n := utf8.DecodeRune(value[i:])
+			if r == 0 {
+				return nil, errors.New("the value holds a NUL")
+			}
+			units += utf16.RuneLen(r)
+			i += n
+		}
+		es = append(es, entry{key: strings.ToUpper(name)})
+	}
+	sort.SliceStable(es, func(i, j int) bool { return es[i].key < es[j].key })
+	size := 1 // the block's ending NUL
+	if len(es) == 0 {
+		size = 2 // an empty block is two NULs
+	}
+	head := utf16.Encode([]rune(name + "="))
+	for _, e := range es {
+		if e.kv == "" {
+			size += len(head) + units + 1
+			continue
+		}
+		u, err := windows.UTF16FromString(e.kv)
 		if err != nil {
 			return nil, err
 		}
-		b = append(b, u...)
+		size += len(u)
 	}
-	if value == nil {
-		if len(b) == 0 {
-			return []uint16{0, 0}, nil
+	b := make([]uint16, 0, size)
+	for _, e := range es {
+		if e.kv != "" {
+			u, _ := windows.UTF16FromString(e.kv)
+			b = append(b, u...)
+			continue
 		}
-		return append(b, 0), nil
-	}
-	if !utf8.Valid(value) {
-		return nil, errors.New("the value is not UTF-8")
-	}
-	// The block is made at its final size, so no append moves the value
-	// and leaves a copy behind.
-	units := 0
-	for i := 0; i < len(value); {
-		r, n := utf8.DecodeRune(value[i:])
-		if r == 0 {
-			return nil, errors.New("the value holds a NUL")
+		b = append(b, head...)
+		for i := 0; i < len(value); {
+			r, n := utf8.DecodeRune(value[i:])
+			b = utf16.AppendRune(b, r)
+			i += n
 		}
-		units += utf16.RuneLen(r)
-		i += n
+		b = append(b, 0)
 	}
-	head := utf16.Encode([]rune(name + "="))
-	out := make([]uint16, 0, len(b)+len(head)+units+2)
-	out = append(append(out, b...), head...)
-	for i := 0; i < len(value); {
-		r, n := utf8.DecodeRune(value[i:])
-		out = utf16.AppendRune(out, r)
-		i += n
+	if len(es) == 0 {
+		b = append(b, 0)
 	}
-	return append(out, 0, 0), nil
+	b = append(b, 0)
+	if len(b) != size || cap(b) != size {
+		clear(b)
+		return nil, errors.New("the environment block's size was miscounted")
+	}
+	return b, nil
 }

@@ -74,6 +74,9 @@ func (r *Report) Failed() string {
 		return StepReport
 	}
 	for _, s := range r.Steps {
+		if !knownSteps[s.Name] {
+			return StepReport // fails closed, never "" for success
+		}
 		if !s.OK {
 			return s.Name
 		}
@@ -129,6 +132,11 @@ func ReadFrame(r io.Reader) (*Report, error) {
 	}
 	if rep.Kind != KindEarly && rep.Kind != KindFinal {
 		return nil, fmt.Errorf("report: kind %q", rep.Kind)
+	}
+	for _, st := range rep.Steps {
+		if !knownSteps[st.Name] {
+			return nil, fmt.Errorf("report: step %q is not a launcher step", st.Name)
+		}
 	}
 	if rep.LogonSID != "" && !ValidLogonSID(rep.LogonSID) {
 		return nil, errors.New("report: the logon SID is not S-1-5-5-x-y")

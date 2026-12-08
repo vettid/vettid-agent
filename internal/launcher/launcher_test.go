@@ -3,6 +3,7 @@ package launcher
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -109,6 +110,11 @@ func TestParseArgs(t *testing.T) {
 		"program device":     replaceArg(baseArgs(), "-program", `C:\tools\NUL`),
 		"program device ext": replaceArg(baseArgs(), "-program", `C:\tools\con.exe`),
 		"program com":        replaceArg(baseArgs(), "-program", `C:\tools\COM1.txt`),
+		"program con dot":    replaceArg(baseArgs(), "-program", `C:\tools\con.`),
+		"program con space":  replaceArg(baseArgs(), "-program", `C:\tools\con `),
+		"program com super":  replaceArg(baseArgs(), "-program", "C:\\tools\\COM\u00b9"),
+		"program lpt super":  replaceArg(baseArgs(), "-program", "C:\\tools\\lpt\u00b3.txt"),
+		"program slash":      replaceArg(baseArgs(), "-program", `C:/tools/git.exe`),
 		"program stream":     replaceArg(baseArgs(), "-program", `C:\tools\git.exe:x`),
 		"key device":         append(baseArgs(), "-secret", tSecret, "-key", `C:\state\key\aux`),
 		"key stream":         append(baseArgs(), "-secret", tSecret, "-key", `C:\state\key\k:x`),
@@ -176,6 +182,8 @@ func TestReportRefused(t *testing.T) {
 		"key case":      frame(`{"Kind":"final","steps":[]}`),
 		"spacing":       frame(`{"kind": "final","steps":[]}`),
 		"over MaxFrame": bytes.NewReader(append([]byte{1, 0, 1, 0}, bytes.Repeat([]byte{' '}, MaxFrame+1)...)),
+		"empty step":    frame(`{"kind":"final","steps":[{"name":"","ok":false}]}`),
+		"unknown step":  frame(`{"kind":"final","steps":[{"name":"other","ok":true}]}`),
 	} {
 		if _, err := ReadFrame(r); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -184,8 +192,60 @@ func TestReportRefused(t *testing.T) {
 	if (&Report{Kind: KindFinal}).Failed() != StepReport {
 		t.Error("a report with no steps does not fail closed")
 	}
-	big := &Report{Kind: KindFinal, CwdFinal: strings.Repeat("a", MaxFrame)}
-	if err := WriteFrame(io.Discard, big); err == nil {
-		t.Error("an oversized report was written")
+	for _, steps := range [][]Step{{{Name: "", OK: false}}, {{Name: "", OK: true}}, {{Name: StepTokenOpen, OK: true}, {Name: "other", OK: true}}} {
+		if got := (&Report{Kind: KindFinal, Steps: steps}).Failed(); got != StepReport {
+			t.Errorf("steps %+v: Failed() = %q, want %q", steps, got, StepReport)
+		}
+	}
+}
+
+// TestFrameCap: a valid report of exactly MaxFrame bytes is written and
+// read; one byte more is refused by both sides.
+func TestFrameCap(t *testing.T) {
+	sized := func(n int) *Report {
+		r := &Report{Kind: KindFinal, Steps: []Step{{Name: StepTokenOpen, OK: true}}, CwdFinal: "a"}
+		b, _ := json.Marshal(r)
+		r.CwdFinal = strings.Repeat("a", 1+n-len(b))
+		if b, _ = json.Marshal(r); len(b) != n {
+			t.Fatalf("made a report of %d bytes, want %d", len(b), n)
+		}
+		return r
+	}
+	var buf bytes.Buffer
+	if err := WriteFrame(&buf, sized(MaxFrame)); err != nil {
+		t.Fatalf("a report of exactly MaxFrame bytes: %v", err)
+	}
+	if r, err := ReadFrame(&buf); err != nil || len(r.CwdFinal) == 0 {
+		t.Fatalf("reading a report of exactly MaxFrame bytes: %v", err)
+	}
+	over := sized(MaxFrame + 1)
+	if err := WriteFrame(io.Discard, over); err == nil {
+		t.Error("a report of MaxFrame+1 bytes was written")
+	}
+	b, _ := json.Marshal(over)
+	frame := binary.LittleEndian.AppendUint32(nil, uint32(len(b)))
+	if _, err := ReadFrame(bytes.NewReader(append(frame, b...))); err == nil {
+		t.Error("a valid report of MaxFrame+1 bytes was read")
+	}
+}
+
+func TestValidSID(t *testing.T) {
+	for s, want := range map[string]bool{
+		"S-1-5-18": true, "S-1-5-21-1-2-3-1001": true, "S-1-5-80-4294967295": true,
+		"S-1-5-80-4294967296": false, "S-1-281474976710656-1": false, "S-1-5": false,
+		"S-1-5-+1": false, "S-1-5--1": false, "S-1-5-1)(A;;FA;;;WD": false, "s-1-5-18": false,
+		"S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15": true, "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16": false,
+	} {
+		if ValidSID(s) != want {
+			t.Errorf("ValidSID(%q) = %v", s, !want)
+		}
+	}
+	for s, want := range map[string]bool{
+		"S-1-5-5-0-123456": true, "S-1-5-5-4294967295-4294967295": true, "S-1-5-5-0-4294967296": false,
+		"S-1-5-5-1": false, "S-1-5-5-1-2-3": false, "S-1-5-21-1-2": false, "S-1-16-5-0-1": false,
+	} {
+		if ValidLogonSID(s) != want {
+			t.Errorf("ValidLogonSID(%q) = %v", s, !want)
+		}
 	}
 }

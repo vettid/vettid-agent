@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -74,6 +75,61 @@ func TestPipeOpenExact(t *testing.T) {
 	for _, bad := range []string{`\\host\pipe\vettid-run-0123456789abcdef`, `\\.\pipe\`, `\\.\pipe\a\b`, `C:\x`} {
 		if _, err := openPipe(bad, reportPipeRights); err == nil {
 			t.Errorf("openPipe(%q) opened", bad)
+		}
+	}
+}
+
+// TestSameList: a failed read (an empty list string) is never the same as
+// anything, an empty string included.
+func TestSameList(t *testing.T) {
+	for _, c := range []struct {
+		got, want string
+		same      bool
+	}{{"", "", false}, {"", "D:P(A;;FA;;;SY)", false}, {"D:P(A;;FA;;;SY)", "", false}, {"D:P(A;;FA;;;SY)", "D:P(A;;FA;;;SY)", true}} {
+		if sameList(c.got, c.want) != c.same {
+			t.Errorf("sameList(%q, %q) = %v", c.got, c.want, !c.same)
+		}
+	}
+}
+
+// TestEnvBlock: entries sorted by name without case, the value's entry at
+// its place, a variable of its name dropped whatever its case, per-drive
+// entries dropped, an empty block two NULs.
+func TestEnvBlock(t *testing.T) {
+	read := func(b []uint16) []string {
+		var out []string
+		for len(b) > 1 {
+			i := 0
+			for b[i] != 0 {
+				i++
+			}
+			out = append(out, windows.UTF16ToString(b[:i]))
+			b = b[i+1:]
+		}
+		return out
+	}
+	b, err := envBlockFrom(nil, "", nil)
+	if err != nil || len(b) != 2 || b[0] != 0 || b[1] != 0 {
+		t.Errorf("empty: %v, %v", b, err)
+	}
+	env := []string{"=C:=C:\\x", "zeta=1", "Path=p", "api_token=old", "Alpha=2"}
+	b, err = envBlockFrom(env, "API_TOKEN", []byte("v\u00e9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(read(b), "|"), "Alpha=2|API_TOKEN=v\u00e9|Path=p|zeta=1"; got != want {
+		t.Errorf("block %q, want %q", got, want)
+	}
+	if b[len(b)-1] != 0 || b[len(b)-2] != 0 {
+		t.Error("the block does not end in two NULs")
+	}
+	b, err = envBlockFrom(env, "", nil)
+	if got, want := strings.Join(read(b), "|"), "Alpha=2|api_token=old|Path=p|zeta=1"; err != nil || got != want {
+		t.Errorf("no value: %q, %v; want %q", got, err, want)
+	}
+	for _, v := range [][]byte{{0xff}, []byte("a\x00b")} {
+		if _, err := envBlockFrom(env, "X", v); err == nil {
+			t.Errorf("value %q accepted", v)
 		}
 	}
 }
