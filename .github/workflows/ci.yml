@@ -141,25 +141,10 @@ jobs:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
-          go test -count=1 -v -run 'TestLauncherDeps|TestLauncherBuildIsGUI' . | tee -a "$RUNNER_TEMP/launcher.txt"
-          for t in TestLaunch TestLaunchEnvSecret TestLaunchKeyFile TestLaunchReadOnly TestLaunchRefusals \
-                   TestOwnTokenLock TestHandleListKeepsOut TestReadOnlyUsesProgramToken TestReadBackFailure TestSecretRefusals \
-                   "TestSecretRefusals/no_value" "TestSecretRefusals/65536_bytes" "TestSecretRefusals/65535_bytes" \
-                   "TestSecretRefusals/not_UTF-8" "TestSecretRefusals/a_NUL" \
-                   TestHooksOnlyWithTag TestLauncherDeps TestLauncherBuildIsGUI TestStartedImageMismatch TestCwdOtherCase \
-                   TestSameList TestEnvBlock TestFrameCap TestValidSID TestHoldImage TestKnownSteps TestFinalReportFailure \
-                   TestHoldFolder "TestHoldFolder/listable_true,_duplicate_0x1000a0" "TestHoldFolder/listable_false,_duplicate_0x1000a0" "TestHoldFolder/listable_true,_duplicate_0x100000" TestCwdRightsRefused \
-                   TestCwdHeldByProgram TestCwdHandleFailure TestCwdJunctionBeforeCheck TestCwdJunctionAfterCheck TestCwdNoHandle \
-                   TestCwdChangedAtOnce TestCwdProgramExited TestCwdWow64 TestFolderOfHandle TestValidFileID TestCwdChecksAsThisUser \
-                   "TestCwdChecksAsThisUser/native_junction_none" "TestCwdChecksAsThisUser/native_junction_before_the_check" "TestCwdChecksAsThisUser/native_junction_after_the_check" \
-                   "TestCwdChecksAsThisUser/386_junction_none" "TestCwdChecksAsThisUser/386_junction_before_the_check" "TestCwdChecksAsThisUser/386_junction_after_the_check" \
-                   "TestLaunchRefusals/a_junction" "TestLaunchRefusals/under_a_junction" "TestLaunchRefusals/no_folder" \
-                   "TestLaunchRefusals/a_junction_the_runner_cannot_open" "TestLaunchRefusals/under_a_junction_the_runner_cannot_open" \
-                   "TestLaunchRefusals/a_folder_the_runner_cannot_open" "TestLaunchRefusals/the_key_path_taken" \
-                   TestLauncherIsGUI TestNoArgsExits2 TestPipeOpenExact TestListsPinned TestParseArgs TestReportRoundTrip TestReportRefused TestStepClass; do
-            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/launcher.txt" || { echo "::error::$t did not pass"; exit 1; }
-          done
+          # (measurement branch) only the M1 and M2 measurements; their
+          # MEASURE lines are the result.
+          go test -count=1 -v -timeout 40m -run 'TestMeasureM1|TestMeasureM2' ./internal/launcher | tee "$RUNNER_TEMP/launcher.txt"
+          grep "MEASURE" "$RUNNER_TEMP/launcher.txt" || true
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway
       # users and groups and a transient systemd socket unit, removed in
       # cleanup. The step fails unless each root test passed (not skipped).

@@ -57,6 +57,9 @@ func TestMain(m *testing.M) {
 		if os.Getenv(exitEnv) == "1" {
 			os.Exit(0) // a program that exits at once
 		}
+		if m := os.Getenv("VETTID_MEASURE_PROGRAM"); m != "" {
+			os.Exit(measureProgram(m)) // (measurement branch)
+		}
 		os.Exit(programMain())
 	}
 	os.Exit(m.Run())

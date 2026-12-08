@@ -250,6 +250,7 @@ func (l *run) steps() int {
 	l.cwd = 0
 	l.rep.CwdHandle = uint64(dup)
 	l.step(StepCwdHandle, nil)
+	l.rep.Measure = measureVariant(l.pi.Process, l.rep.CwdFinal, dup) // (measurement branch)
 	l.rep.TokenListSet, err = readBackTokenList(l.pi.Process, ProgramTokenList(logon))
 	if err == nil && hook("readback-fail") {
 		err = errors.New("a test fault")
