@@ -54,6 +54,9 @@ const secretName = "VETTID_LAUNCHER_TEST_SECRET"
 
 func TestMain(m *testing.M) {
 	if os.Getenv(programEnv) == "1" {
+		if os.Getenv(exitEnv) == "1" {
+			os.Exit(0) // a program that exits at once
+		}
 		os.Exit(programMain())
 	}
 	os.Exit(m.Run())
@@ -70,8 +73,7 @@ type programFacts struct {
 	TokenList     string   `json:"token_list"`
 	DefaultList   string   `json:"default_list"`
 	Cwd           string   `json:"cwd"`
-	CwdVolume     uint32   `json:"cwd_volume"` // "." opened by its path, as the loader does
-	CwdIndex      uint64   `json:"cwd_index"`
+	CwdID         string   `json:"cwd_id"` // "." opened by its path, as the loader does
 	SecretHash    string   `json:"secret_hash,omitempty"`
 	SecretPresent bool     `json:"secret_present"`
 	KeyHash       string   `json:"key_hash,omitempty"`
@@ -83,7 +85,24 @@ type programFacts struct {
 	Errors        []string `json:"errors,omitempty"`
 }
 
+// exitEnv makes the program exit at once; chdirEnv makes it change its
+// working folder to the folder named, say so on its standard output, and
+// wait.
+const (
+	exitEnv  = "VETTID_LAUNCHER_TEST_EXIT"
+	chdirEnv = "VETTID_LAUNCHER_TEST_CHDIR"
+)
+
 func programMain() int {
+	if v := os.Getenv(chdirEnv); v != "" {
+		if err := os.Chdir(v); err != nil {
+			fmt.Println("chdir failed: " + err.Error())
+			return 1
+		}
+		fmt.Println("changed")
+		time.Sleep(10 * time.Second)
+		return 0
+	}
 	var f programFacts
 	fail := func(what string, err error) { f.Errors = append(f.Errors, what+": "+err.Error()) }
 	tok := windows.GetCurrentProcessToken()
@@ -132,7 +151,7 @@ func programMain() int {
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err != nil {
 		fail("opening .", err)
 	} else {
-		if f.CwdVolume, f.CwdIndex, err = fileID(h); err != nil {
+		if f.CwdID, err = fileID(h); err != nil {
 			fail("the identity of .", err)
 		}
 		windows.CloseHandle(h)
@@ -591,10 +610,12 @@ type runOpts struct {
 	envValue []byte // an env secret
 	keyValue []byte // the runner-owned key file
 	keyPath  string
-	hooks    string          // the hooks build, with these hooks
-	alive    func(l *launch) // called after the final report, before the launcher's exit
-	noFinal  bool            // no final report is expected: wait for the exit only
-	refused  bool            // the value may be refused: a failed write is not fatal
+	program  string            // another program than the test binary
+	extraEnv map[string]string // more variables for the launcher, passed to the program
+	hooks    string            // the hooks build, with these hooks
+	alive    func(l *launch)   // called after the final report, before the launcher's exit
+	noFinal  bool              // no final report is expected: wait for the exit only
+	refused  bool              // the value may be refused: a failed write is not fatal
 }
 
 // start plays the service: pipes, job, the launcher started suspended
@@ -607,8 +628,12 @@ func (w *world) start(o runOpts) *launch {
 	l := &launch{}
 	rp := w.pipe(true, fmt.Sprintf("D:P(A;;FA;;;%s)(A;;0x100002;;;%s)", w.service, w.logon))
 	var sp *pipeServer
+	program := w.program
+	if o.program != "" {
+		program = o.program
+	}
 	args := []string{"-report", rp.name, "-service", w.service, "-cwd", o.cwd,
-		"-program", w.program, "-cmdline", `"` + w.program + `"`}
+		"-program", program, "-cmdline", `"` + program + `"`}
 	if o.readOnly {
 		args = append(args, "-readonly")
 	}
@@ -669,6 +694,9 @@ func (w *world) start(o runOpts) *launch {
 	}
 	if o.keyPath != "" {
 		vars[keyEnv] = o.keyPath
+	}
+	for k, v := range o.extraEnv {
+		vars[k] = v
 	}
 	exe := w.launcher
 	if o.hooks != "" {
@@ -1012,9 +1040,8 @@ func TestLaunch(t *testing.T) {
 	if !strings.EqualFold(strings.TrimRight(f.Cwd, `\`), w.work) {
 		t.Errorf("the program's folder %s, want %s", f.Cwd, w.work)
 	}
-	if vol, idx := mustID(t, w.work); l.final.CwdVolume != vol || l.final.CwdIndex != idx || f.CwdVolume != vol || f.CwdIndex != idx || l.final.CwdHandle == 0 {
-		t.Errorf("the folder's identity: reported %d/%d (handle %#x), the program's . %d/%d; want %d/%d",
-			l.final.CwdVolume, l.final.CwdIndex, l.final.CwdHandle, f.CwdVolume, f.CwdIndex, vol, idx)
+	if id := mustID(t, w.work); l.final.CwdID != id || f.CwdID != id || l.final.CwdHandle == 0 {
+		t.Errorf("the folder's identity: reported %s (handle %#x), the program's . %s; want %s", l.final.CwdID, l.final.CwdHandle, f.CwdID, id)
 	}
 	if f.SecretPresent {
 		t.Error("the program has the secret's variable, which the run did not ask for")

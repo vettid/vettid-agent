@@ -196,12 +196,14 @@ func TestHoldImage(t *testing.T) {
 	}
 }
 
-// TestHoldFolder (any user, this user's token as the program's): a folder
-// the token may list is held listable (reopened through the handle); one
-// it may only traverse is held without the list right. Either way the
-// identity is the folder's, and while it is held a rename and a delete of
-// the folder and a rename of its parent are refused; all succeed after
-// the close.
+// TestHoldFolder (any user, this user's token as the program's): the
+// folder is held with FolderHoldRights; the AccessCheck answers whether
+// the token may list it. The held folder's duplicate with
+// ProgramFolderRights alone, the launcher's handle closed (as in the
+// program), still refuses a rename and a delete of the folder and a
+// rename of its parent, and reads the folder's attributes and id; all
+// moves succeed once it is closed. A folder the token may only traverse
+// is held the same way.
 func TestHoldFolder(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -233,14 +235,21 @@ func TestHoldFolder(t *testing.T) {
 			if !sameOrdinalIgnoreCase(final, dir) || (granted&windows.FILE_LIST_DIRECTORY != 0) != listable {
 				t.Errorf("final %q, granted %#x", final, granted)
 			}
-			buf := make([]uint64, 512) // 8-byte aligned
-			lerr := windows.GetFileInformationByHandleEx(h, windows.FileIdBothDirectoryInfo, (*byte)(unsafe.Pointer(&buf[0])), 8*uint32(len(buf)))
-			if (lerr == nil) != listable {
-				t.Errorf("listing through the held handle: %v", lerr)
+			id, err := fileID(h)
+			if err != nil || !validFileID(id) {
+				t.Fatalf("the held folder's id %q: %v", id, err)
 			}
-			vol, idx, err := fileID(h)
-			if err != nil {
+			var dup windows.Handle
+			if err := windows.DuplicateHandle(windows.CurrentProcess(), h, windows.CurrentProcess(), &dup, ProgramFolderRights, false, 0); err != nil {
 				t.Fatal(err)
+			}
+			windows.CloseHandle(h)
+			var tag struct{ FileAttributes, ReparseTag uint32 }
+			if err := windows.GetFileInformationByHandleEx(dup, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
+				t.Errorf("the duplicate reads no attributes: %v", err)
+			}
+			if got, err := fileID(dup); err != nil || got != id {
+				t.Errorf("the duplicate's id %q, %v; want %q", got, err, id)
 			}
 			moves := []func() error{
 				func() error { return os.Rename(dir, dir+"-moved") },
@@ -249,23 +258,59 @@ func TestHoldFolder(t *testing.T) {
 			}
 			for i, m := range moves {
 				if err := m(); err == nil {
-					t.Errorf("move %d while held: allowed", i)
+					t.Errorf("move %d while the duplicate holds it: allowed", i)
 				}
 			}
-			windows.CloseHandle(h)
+			windows.CloseHandle(dup)
 			if err := os.Rename(dir, dir+"-moved"); err != nil {
 				t.Errorf("the folder's rename after the close: %v", err)
 			}
-			h2, err := windows.CreateFile(windows.StringToUTF16Ptr(dir+"-moved"), windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-				windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer windows.CloseHandle(h2)
-			if v2, i2, err := fileID(h2); err != nil || v2 != vol || i2 != idx {
-				t.Errorf("the held identity %d/%d is not the folder's %d/%d (%v)", vol, idx, v2, i2, err)
+			if got := mustID(t, dir+"-moved"); got != id {
+				t.Errorf("the held id %s is not the folder's %s", id, got)
 			}
 		})
+	}
+}
+
+// TestFolderOfHandle (any user): the check after the resume takes only a
+// disk file; a pipe handle is refused, and a folder handle gives its final
+// path.
+func TestFolderOfHandle(t *testing.T) {
+	var r, w windows.Handle
+	if err := windows.CreatePipe(&r, &w, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(r)
+	defer windows.CloseHandle(w)
+	if _, err := folderOfHandle(windows.CurrentProcess(), r); err == nil || !strings.Contains(err.Error(), "not a disk file") {
+		t.Errorf("a pipe handle: %v", err)
+	}
+	dir := t.TempDir()
+	h, err := openNoFollow(dir, FolderHoldRights, folderHoldShare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if got, err := folderOfHandle(windows.CurrentProcess(), h); err != nil || !sameOrdinalIgnoreCase(got, dir) {
+		t.Errorf("a folder handle: %q, %v; want %q", got, err, dir)
+	}
+}
+
+// TestValidFileID: the id's one form.
+func TestValidFileID(t *testing.T) {
+	good := "00000000a1b2c3d4:" + strings.Repeat("0", 31) + "1"
+	for s, want := range map[string]bool{
+		good: true,
+		"":   false,
+		strings.Repeat("0", 16) + ":" + strings.Repeat("0", 32): false,
+		strings.ToUpper(good): false,
+		good + "0":            false,
+		"00000000a1b2c3d4-" + strings.Repeat("0", 31) + "1": false,
+		"0000000a1b2c3d4:" + strings.Repeat("0", 32) + "1":  false,
+	} {
+		if validFileID(s) != want {
+			t.Errorf("validFileID(%q) = %v", s, !want)
+		}
 	}
 }
 

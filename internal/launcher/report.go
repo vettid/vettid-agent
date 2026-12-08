@@ -50,10 +50,10 @@ type Report struct {
 	// CwdListable says whether the program's token is granted
 	// FILE_LIST_DIRECTORY on the folder (so the held handle holds it).
 	CwdListable bool `json:"cwd_listable,omitempty"`
-	// CwdVolume and CwdIndex are the held folder's volume serial number
-	// and file index, for the service's check before the resume.
-	CwdVolume uint32 `json:"cwd_volume,omitempty"`
-	CwdIndex  uint64 `json:"cwd_index,omitempty"`
+	// CwdID is the held folder's identity, "<volume serial number>:<file
+	// id>" in hex (the 128-bit id where the volume gives one), for the
+	// service's check before the resume.
+	CwdID string `json:"cwd_id,omitempty"`
 	// CwdHandle is the value of the held folder's handle in the program
 	// (its duplicate), which the service duplicates for its checks.
 	CwdHandle uint64 `json:"cwd_handle,omitempty"`

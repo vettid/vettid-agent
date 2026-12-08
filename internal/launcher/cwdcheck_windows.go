@@ -11,12 +11,15 @@ package launcher
 // reads the program's working folder after it; on a failure it ends the
 // job and refuses the run as "the resume". They detect; they do not
 // prevent. They live here, beside the report they read, for the service
-// (A3.10c, its start path); the launcher does not call them.
+// (A3.10c, its start path); the launcher does not call them. proc needs
+// the service's entry on the program's process (ServiceOnProgramProcess:
+// SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ and
+// PROCESS_DUP_HANDLE).
 
 import (
 	"errors"
 	"fmt"
-	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -26,25 +29,40 @@ import (
 // CwdBeforeResume checks the held folder just before the resume, through
 // the program's own hold, not by its path (the service's account is
 // granted nothing on a member's folder and holds no impersonation
-// privilege): it duplicates the handle the launcher put into the program
-// (rep.CwdHandle; proc needs PROCESS_DUP_HANDLE) and requires, through
-// it, a folder that is not a reparse point (FileAttributeTagInfo), whose
-// final path is still rep.CwdFinal by the system's case rule, and whose
-// volume serial number and file index are the report's. An in-place
-// junction is set on that same folder object, so it shows through the
-// handle; the folders above cannot become junctions or mount points while
-// they hold it (both need an empty folder), and the hold stops renames. A
-// change made after this check wins the race; the check after the resume
-// is for that. Any failure refuses the run as "the resume".
+// privilege). It requires:
+//   - the report's handle value and folder id present and well formed;
+//   - the program's working-folder slot still empty (the loader sets it
+//     only after the resume);
+//   - through a duplicate of the handle the launcher put into the program
+//     (rep.CwdHandle): a disk file, a folder, not a reparse point
+//     (FileAttributeTagInfo), whose final path is exactly rep.CwdFinal
+//     and whose id is rep.CwdID.
+//
+// An in-place junction is set on that same folder object, so it shows
+// through the handle; the folders above cannot become junctions or mount
+// points while they hold it (both need an empty folder), and the hold
+// stops renames. A change made after this check wins the race; the check
+// after the resume is for that. Any failure refuses the run as "the
+// resume", before the secret's grant.
 func CwdBeforeResume(proc windows.Handle, rep *Report) error {
-	if rep.CwdHandle == 0 {
-		return errors.New("the report names no working-folder handle")
+	if rep.CwdHandle == 0 || rep.CwdHandle > 1<<32 || !validFileID(rep.CwdID) || rep.CwdFinal == "" {
+		return errors.New("the report's working-folder handle or id is absent or not valid")
+	}
+	slot, err := curDirHandle(proc)
+	if err != nil {
+		return err
+	}
+	if slot != 0 {
+		return errors.New("the program's working-folder slot is set before the resume")
 	}
 	var h windows.Handle
 	if err := windows.DuplicateHandle(proc, windows.Handle(rep.CwdHandle), windows.CurrentProcess(), &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
 		return fmt.Errorf("duplicating the program's working-folder handle: %w", err)
 	}
 	defer windows.CloseHandle(h)
+	if ft, err := windows.GetFileType(h); err != nil || ft != windows.FILE_TYPE_DISK {
+		return fmt.Errorf("the working-folder handle is not a disk file (%d, %v)", ft, err)
+	}
 	var tag struct{ FileAttributes, ReparseTag uint32 }
 	if err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
 		return fmt.Errorf("the working folder's attributes: %w", err)
@@ -59,74 +77,154 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) error {
 	if err != nil {
 		return err
 	}
-	if !sameOrdinalIgnoreCase(strings.TrimRight(final, `\`), strings.TrimRight(rep.CwdFinal, `\`)) {
+	if final != rep.CwdFinal {
 		return errors.New("the working folder's final path is not the one reported")
 	}
-	vol, idx, err := fileID(h)
+	id, err := fileID(h)
 	if err != nil {
-		return fmt.Errorf("the working folder's identity: %w", err)
+		return fmt.Errorf("the working folder's id: %w", err)
 	}
-	if vol != rep.CwdVolume || idx != rep.CwdIndex {
+	if id != rep.CwdID {
 		return errors.New("the working folder is not the one reported")
 	}
 	return nil
 }
 
-// CwdCheckLimit is how long the check after the resume waits for the
-// loader to set the program's working-folder handle.
+// CwdCheckLimit bounds the whole check after the resume.
 const CwdCheckLimit = 2 * time.Second
 
+// ErrProgramExited is the check after the resume finding the program
+// gone before its working folder was read, told apart from a failed read
+// by the program's exit state, so the service can log which it was. The
+// run is refused either way.
+var ErrProgramExited = errors.New("the program exited before its working folder was read")
+
+// errNoHandle is the loader not having set the working-folder handle
+// within CwdCheckLimit.
+var errNoHandle = errors.New("no working-folder handle")
+
 // CwdAfterResume checks the program's working folder as its loader opened
-// it, right after the resume: it reads the handle in the program's
-// process parameters (CurrentDirectory.Handle), duplicates it and compares
-// its final path with the held folder's (rep.CwdFinal) by the system's
-// case rule. The comparison is by final path because the loader's handle
-// holds no FILE_READ_ATTRIBUTES; a final path needs no right. It reads
-// until the loader has set the handle, for at most CwdCheckLimit. A
-// mismatch, a failed read or no handle by then is an error, and the run
-// is refused. proc needs PROCESS_QUERY_LIMITED_INFORMATION,
-// PROCESS_VM_READ and PROCESS_DUP_HANDLE (ServiceOnProgramProcess).
-func CwdAfterResume(proc windows.Handle, rep *Report) error {
-	end := time.Now().Add(CwdCheckLimit)
-	var last error
-	for {
-		got, err := loaderFolder(proc)
-		if err == nil {
-			if !sameOrdinalIgnoreCase(strings.TrimRight(got, `\`), strings.TrimRight(rep.CwdFinal, `\`)) {
-				return errors.New("the program's working folder is not the folder held")
-			}
-			return nil
+// it, right after the resume. A worker reads the handle in the program's
+// process parameters (CurrentDirectory.Handle) until the loader has set it
+// to a value that is not the held handle's, duplicates it with no access,
+// requires a disk file and compares its final path with the held folder's
+// (rep.CwdFinal) exactly: both come from one folder by the same call
+// (FILE_NAME_NORMALIZED, the DOS volume name), and ignoring case would let
+// a case-sensitive parent pass a sibling. CwdCheckLimit covers the whole
+// check: at the limit this thread ends the job, which also frees a query
+// the worker is blocked in.
+//
+// For a 32-bit program (WoW64) the 32-bit process parameters are read,
+// which the 32-bit loader sets.
+//
+// On any failure (a mismatch, a failed read, the program gone, no handle
+// within the limit) the job is ended before it returns, and the run is
+// refused as "the resume". The error says which; ErrProgramExited is the
+// program gone.
+func CwdAfterResume(proc, job windows.Handle, rep *Report) error {
+	var stop atomic.Bool
+	done := make(chan error, 1)
+	go func() { done <- loaderCheck(proc, rep, &stop) }()
+	endJob := func(err error) error {
+		if terr := windows.TerminateJobObject(job, 1); terr != nil {
+			return fmt.Errorf("%w; ending the job: %v", err, terr)
 		}
-		last = err
-		if time.Now().After(end) {
-			return fmt.Errorf("the program's working folder not read within %v: %w", CwdCheckLimit, last)
+		return err
+	}
+	timer := time.NewTimer(CwdCheckLimit)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			return endJob(err)
 		}
+		return nil
+	case <-timer.C:
+	}
+	// At the limit: the job is ended first, which also frees a query the
+	// worker is blocked in; then the worker's last error is taken, if it
+	// stops in time.
+	stop.Store(true)
+	err := endJob(fmt.Errorf("the working-folder check did not finish within %v", CwdCheckLimit))
+	select {
+	case last := <-done:
+		return fmt.Errorf("%w: %w", err, last)
+	case <-time.After(time.Second):
+		return err
 	}
 }
 
-// errNoHandle is the loader not having set the working-folder handle yet.
-var errNoHandle = errors.New("no working-folder handle")
+// loaderCheck is CwdAfterResume's worker. A failed read of a live
+// program is read again until the limit: a 32-bit program's process
+// parameters are made after the resume, and a read while they are being
+// made can fail (measured: a partial ReadProcessMemory). A failed read of
+// a program that has exited ends the check with ErrProgramExited.
+func loaderCheck(proc windows.Handle, rep *Report, stop *atomic.Bool) error {
+	last := errNoHandle
+	for !stop.Load() {
+		h, err := curDirHandle(proc)
+		if err == nil && h == 0 {
+			continue
+		}
+		if err == nil && uint64(h) == rep.CwdHandle {
+			return errors.New("the program's working-folder slot holds the held handle")
+		}
+		var got string
+		if err == nil {
+			got, err = folderOfHandle(proc, h)
+		}
+		if err != nil {
+			if exited(proc) {
+				return fmt.Errorf("%w (%v)", ErrProgramExited, err)
+			}
+			last = err
+			continue
+		}
+		if got != rep.CwdFinal {
+			return errors.New("the program's working folder is not the folder held")
+		}
+		return nil
+	}
+	return last
+}
 
-// loaderFolder is the final path of the program's working-folder handle.
-func loaderFolder(proc windows.Handle) (string, error) {
-	h, err := curDirHandle(proc)
-	if err != nil {
-		return "", err
-	}
-	if h == 0 {
-		return "", errNoHandle
-	}
+// exited reports whether the program has exited.
+func exited(proc windows.Handle) bool {
+	ev, err := windows.WaitForSingleObject(proc, 0)
+	return err == nil && ev == windows.WAIT_OBJECT_0
+}
+
+// folderOfHandle duplicates the handle value h of proc with no access,
+// requires a disk file and returns its final path. A final path needs no
+// access right (the loader's handle holds no FILE_READ_ATTRIBUTES).
+func folderOfHandle(proc, h windows.Handle) (string, error) {
 	var dup windows.Handle
-	if err := windows.DuplicateHandle(proc, h, windows.CurrentProcess(), &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+	if err := windows.DuplicateHandle(proc, h, windows.CurrentProcess(), &dup, 0, false, 0); err != nil {
 		return "", fmt.Errorf("duplicating the working-folder handle: %w", err)
 	}
 	defer windows.CloseHandle(dup)
+	if ft, err := windows.GetFileType(dup); err != nil || ft != windows.FILE_TYPE_DISK {
+		return "", fmt.Errorf("the working-folder handle is not a disk file (%d, %v)", ft, err)
+	}
 	return finalPath(dup)
 }
 
 // curDirHandle reads the handle value in the process's
-// RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.
+// CurrentDirectory: for a 32-bit (WoW64) process, in its 32-bit process
+// parameters; otherwise in the native ones. Process parameters not yet
+// made read as an empty slot.
 func curDirHandle(proc windows.Handle) (windows.Handle, error) {
+	var wow bool
+	if err := windows.IsWow64Process(proc, &wow); err != nil {
+		return 0, fmt.Errorf("IsWow64Process: %w", err)
+	}
+	if wow {
+		return curDirHandle32(proc)
+	}
+	return curDirHandleNative(proc)
+}
+
+func curDirHandleNative(proc windows.Handle) (windows.Handle, error) {
 	var pbi windows.PROCESS_BASIC_INFORMATION
 	if err := windows.NtQueryInformationProcess(proc, windows.ProcessBasicInformation, unsafe.Pointer(&pbi), uint32(unsafe.Sizeof(pbi)), nil); err != nil {
 		return 0, fmt.Errorf("NtQueryInformationProcess: %w", err)
@@ -137,7 +235,7 @@ func curDirHandle(proc windows.Handle) (windows.Handle, error) {
 		return 0, fmt.Errorf("reading the process parameters' address: %w", err)
 	}
 	if params == 0 {
-		return 0, errors.New("no process parameters")
+		return 0, nil
 	}
 	a := params + unsafe.Offsetof(windows.RTL_USER_PROCESS_PARAMETERS{}.CurrentDirectory) + unsafe.Offsetof(windows.CURDIR{}.Handle)
 	var h windows.Handle
@@ -145,4 +243,35 @@ func curDirHandle(proc windows.Handle) (windows.Handle, error) {
 		return 0, fmt.Errorf("reading the working-folder handle: %w", err)
 	}
 	return h, nil
+}
+
+// The 32-bit layouts (WoW64): PEB32.ProcessParameters at 0x10;
+// RTL_USER_PROCESS_PARAMETERS32.CurrentDirectory at 0x24, a CURDIR32 of a
+// UNICODE_STRING32 (8 bytes) and a 32-bit Handle, so the handle at 0x2c.
+const (
+	peb32ProcessParameters = 0x10
+	params32CurDirHandle   = 0x2c
+	processWow64Info       = 26 // ProcessWow64Information: the PEB32's address
+)
+
+func curDirHandle32(proc windows.Handle) (windows.Handle, error) {
+	var peb32 uintptr
+	if err := windows.NtQueryInformationProcess(proc, processWow64Info, unsafe.Pointer(&peb32), uint32(unsafe.Sizeof(peb32)), nil); err != nil {
+		return 0, fmt.Errorf("NtQueryInformationProcess (WoW64): %w", err)
+	}
+	if peb32 == 0 {
+		return 0, errors.New("a WoW64 process with no 32-bit PEB")
+	}
+	var params uint32
+	if err := windows.ReadProcessMemory(proc, peb32+peb32ProcessParameters, (*byte)(unsafe.Pointer(&params)), 4, nil); err != nil {
+		return 0, fmt.Errorf("reading the 32-bit process parameters' address: %w", err)
+	}
+	if params == 0 {
+		return 0, nil
+	}
+	var h uint32
+	if err := windows.ReadProcessMemory(proc, uintptr(params)+params32CurDirHandle, (*byte)(unsafe.Pointer(&h)), 4, nil); err != nil {
+		return 0, fmt.Errorf("reading the 32-bit working-folder handle: %w", err)
+	}
+	return windows.Handle(h), nil
 }

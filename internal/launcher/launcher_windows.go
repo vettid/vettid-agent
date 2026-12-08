@@ -196,7 +196,7 @@ func (l *run) steps() int {
 		return ExitFailed
 	}
 	l.rep.CwdListable = granted&windows.FILE_LIST_DIRECTORY != 0
-	if l.rep.CwdVolume, l.rep.CwdIndex, err = fileID(l.cwd); !l.step(StepCwd, err) {
+	if l.rep.CwdID, err = fileID(l.cwd); !l.step(StepCwd, err) {
 		return ExitFailed
 	}
 	if l.c.ReadOnly {
@@ -234,7 +234,7 @@ func (l *run) steps() int {
 	if hook("cwd-handle-fail") {
 		err = errors.New("a test fault") // before the duplicate
 	} else {
-		err = windows.DuplicateHandle(windows.CurrentProcess(), l.cwd, l.pi.Process, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS)
+		err = windows.DuplicateHandle(windows.CurrentProcess(), l.cwd, l.pi.Process, &dup, ProgramFolderRights, false, 0)
 	}
 	if err != nil {
 		return l.abandon(StepCwdHandle, fmt.Errorf("DuplicateHandle: %w", err))
@@ -723,15 +723,14 @@ func securityAttributes(sddl string) (*windows.SecurityAttributes, error) {
 // holdFolder opens the working folder as the runner and holds it
 // (AGENT-PLAN §4.9; AGENT-SEPARATE-ACCOUNT 0.1.7 §3 (c)): every element of
 // the path as given is opened without following a link and refused if it
-// is a reparse point; the folder is then opened with FolderHoldRights,
-// sharing read and write and never delete, checked to be a directory and
-// not a reparse point through that handle, and its final path read from
-// the handle must equal the path given but for case. The program's token
-// is checked against the folder's list (AccessCheck); when it is granted
-// FILE_LIST_DIRECTORY, the folder is reopened through the handle with that
-// right added, so the hold the program gets never holds a right its token
-// lacks beyond FolderHoldRights. It returns the handle, the final path and
-// the rights the program's token is granted.
+// is a reparse point; the folder is then opened once with
+// FolderHoldRights, sharing read and write and never delete, checked to be
+// a directory and not a reparse point through that handle, and its final
+// path read from the handle must equal the path given but for case. The
+// program's token is checked against the folder's list (AccessCheck),
+// which answers whether it may list the folder and, for a read-only run,
+// write to it. It returns the handle, the final path and the rights the
+// program's token is granted.
 //
 // An element above the folder that the runner may not open (a member's
 // profile folder above a share, the service's state folder above the run
@@ -782,58 +781,65 @@ func holdFolder(path string, program windows.Token) (windows.Handle, string, uin
 	if err != nil {
 		return fail(err)
 	}
-	if granted&windows.FILE_LIST_DIRECTORY != 0 {
-		// Reopened through the handle (the same folder, whatever its path
-		// names now), with the list right added.
-		r, err := reopen(h, FolderHoldRights|windows.FILE_LIST_DIRECTORY, folderHoldShare)
-		if err != nil {
-			return fail(fmt.Errorf("reopening the folder to list it: %w", err))
-		}
-		windows.CloseHandle(h)
-		h = r
-	}
 	return h, final, granted, nil
 }
 
-// FolderHoldRights are the rights of the held working folder's handle,
-// which the program gets (AGENT-SEPARATE-ACCOUNT 0.1.7 §3 (c)), with
-// FILE_LIST_DIRECTORY added when the program's token is granted it:
-// FILE_TRAVERSE (a right the sharing check counts, so the hold holds),
-// FILE_READ_ATTRIBUTES, READ_CONTROL and SYNCHRONIZE. No write or delete
-// right.
+// FolderHoldRights are the rights of the launcher's open of the working
+// folder (AGENT-SEPARATE-ACCOUNT 0.1.7 §3 (c)): FILE_TRAVERSE, a right the
+// sharing check counts, so the open holds the folder; FILE_READ_ATTRIBUTES
+// for its checks; READ_CONTROL for the AccessCheck; SYNCHRONIZE. No
+// write, delete or list right.
 const FolderHoldRights = windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL | windows.SYNCHRONIZE
+
+// ProgramFolderRights are the rights of the held folder's duplicate in the
+// program (chosen; not in the spec). The sharing hold is on the file
+// object, which the duplicate keeps whatever its rights (measured: a
+// duplicate with SYNCHRONIZE only, or none, still refuses a rename or
+// delete of the folder and a rename of its parent once the launcher's
+// handle is closed). FILE_READ_ATTRIBUTES is kept because the service's
+// check before the resume reads, through this handle, whether the folder
+// has become a reparse point and its id, which a handle without it
+// cannot.
+const ProgramFolderRights = windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
 
 // folderHoldShare is the hold's sharing: read and write, never delete, so
 // the folder and every folder above it cannot be renamed, moved or
 // deleted while it is held.
 const folderHoldShare = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
 
-// reopen opens the folder h names again, through h (NtCreateFile with h
-// as the root and an empty name), with rights and share: the same folder,
-// whatever its path names now, never following a link.
-func reopen(h windows.Handle, rights, share uint32) (windows.Handle, error) {
-	empty, err := windows.NewNTUnicodeString("")
-	if err != nil {
-		return 0, err
+// fileID is the identity of the file h names, as "<volume serial
+// number>:<file id>" in hex: the 128-bit FILE_ID_INFO where the volume
+// gives one, else the 64-bit file index (BY_HANDLE_FILE_INFORMATION)
+// widened. h needs FILE_READ_ATTRIBUTES.
+func fileID(h windows.Handle) (string, error) {
+	var info struct {
+		VolumeSerialNumber uint64
+		FileID             [16]byte
 	}
-	oa := windows.OBJECT_ATTRIBUTES{RootDirectory: h, ObjectName: empty}
-	oa.Length = uint32(unsafe.Sizeof(oa))
-	var r windows.Handle
-	var iosb windows.IO_STATUS_BLOCK
-	if err := windows.NtCreateFile(&r, rights, &oa, &iosb, nil, 0, share, windows.FILE_OPEN,
-		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0); err != nil {
-		return 0, fmt.Errorf("NtCreateFile: %w", err)
+	err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
+	if err == nil {
+		var id [16]byte
+		for i := range id {
+			id[i] = info.FileID[15-i] // FILE_ID_128 is little-endian
+		}
+		return fmt.Sprintf("%016x:%x", info.VolumeSerialNumber, id), nil
 	}
-	return r, nil
-}
-
-// fileID is h's volume serial number and file index.
-func fileID(h windows.Handle) (uint32, uint64, error) {
+	if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) && !errors.Is(err, windows.ERROR_NOT_SUPPORTED) && !errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
+		return "", fmt.Errorf("FileIdInfo: %w", err)
+	}
 	var fi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		return 0, 0, err
+		return "", err
 	}
-	return fi.VolumeSerialNumber, uint64(fi.FileIndexHigh)<<32 | uint64(fi.FileIndexLow), nil
+	return fmt.Sprintf("%016x:%032x", fi.VolumeSerialNumber, uint64(fi.FileIndexHigh)<<32|uint64(fi.FileIndexLow)), nil
+}
+
+// validFileID reports whether s is fileID's form with a file id that is
+// not zero.
+func validFileID(s string) bool {
+	vol, id, ok := strings.Cut(s, ":")
+	return ok && len(vol) == 16 && len(id) == 32 && strings.Trim(s, "0123456789abcdef:") == "" &&
+		strings.Count(s, ":") == 1 && strings.Trim(id, "0") != ""
 }
 
 var procCompareStringOrdinal = windows.NewLazySystemDLL("kernel32.dll").NewProc("CompareStringOrdinal")
