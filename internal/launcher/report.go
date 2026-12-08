@@ -57,12 +57,14 @@ type Report struct {
 	// CwdHandle is the value of the held folder's handle in the program
 	// (its duplicate), which the service duplicates for its checks.
 	CwdHandle uint64 `json:"cwd_handle,omitempty"`
-	// CwdEntryHandle and CwdEntryID are the entry of the folder the
-	// launcher holds and gave the program (its handle's value there, and
-	// its id); CwdEntryNone, instead, says why none is held (the hold of an
-	// entry, AGENT-SEPARATE-ACCOUNT 0.1.7 §3 (c)).
+	// CwdEntryHandle, CwdEntryID and CwdEntryKind are the entry of the
+	// folder the launcher holds and gave the program (its handle's value
+	// there, its id, and EntryFolder or EntryFile); CwdEntryNone, instead,
+	// says why none is held (the hold of an entry, AGENT-SEPARATE-ACCOUNT
+	// 0.1.7 §3 (c)).
 	CwdEntryHandle uint64 `json:"cwd_entry_handle,omitempty"`
 	CwdEntryID     string `json:"cwd_entry_id,omitempty"`
+	CwdEntryKind   string `json:"cwd_entry_kind,omitempty"`
 	CwdEntryNone   string `json:"cwd_entry_none,omitempty"`
 	// ReadOnlyChecked says the read-only check ran (the run asked for
 	// it); WriteGranted is its result: the program's token is granted

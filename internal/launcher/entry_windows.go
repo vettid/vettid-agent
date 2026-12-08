@@ -12,10 +12,14 @@ package launcher
 // vettid/vettid-agent#89). An empty, unlistable or unholdable folder is
 // left as is, and the checks around the resume apply.
 //
-// A failure to open or read the listing itself refuses the run (step
-// "cwd"); an entry that cannot be opened, is a reparse point or whose
+// A failure to open or read the listing of a listable folder refuses the
+// run (step "cwd_list", "the start"); an entry that cannot be opened, is a reparse point or whose
 // rights the program's token is not granted is passed over, and if none
 // is left the run goes on with no entry held and the reason in the report.
+// When there are entries to try and every one is held open by another
+// program (owner decision a, GC #24215), the run is refused instead (step
+// "cwd_entries_busy", "the working folder in use"), with NoEntryBusy in
+// the report.
 
 import (
 	"errors"
@@ -45,7 +49,15 @@ const (
 const (
 	NoEntryNotListable = "none held: the folder is not listable"
 	NoEntryEmpty       = "none held: the folder is empty"
+	NoEntryOnlyLinks   = "none held: the folder holds only reparse points"
 	NoEntryUnholdable  = "none held: no entry could be held"
+	NoEntryBusy        = "none held: every entry is held open by another program"
+)
+
+// The kinds of a held entry, as the report says them.
+const (
+	EntryFolder = "folder"
+	EntryFile   = "file"
 )
 
 // heldEntry is the entry the launcher holds: its handle (with the hold's
@@ -54,6 +66,14 @@ type heldEntry struct {
 	h      windows.Handle
 	id     string
 	rights uint32
+}
+
+// kind is the entry's kind, by the rights it was held with.
+func (e *heldEntry) kind() string {
+	if e.rights == EntryFolderRights {
+		return EntryFolder
+	}
+	return EntryFile
 }
 
 // rebuiltFolders are subfolder names that build tools and package
@@ -115,16 +135,34 @@ func holdEntry(folder windows.Handle, program windows.Token, listable bool) (*he
 		return nil, NoEntryEmpty, nil
 	}
 	order, isDir := entryOrder(dirs, files)
+	busy := 0
 	for i, name := range order {
 		rights, opts := uint32(EntryFileRights), uint32(windows.FILE_NON_DIRECTORY_FILE)
 		if isDir[i] {
 			rights, opts = EntryFolderRights, windows.FILE_DIRECTORY_FILE
 		}
-		if e := tryEntry(folder, program, name, rights, opts); e != nil {
+		e, inUse := tryEntry(folder, program, name, rights, opts)
+		if e != nil {
 			return e, "", nil
 		}
+		if inUse {
+			busy++
+		}
+	}
+	switch {
+	case len(order) == 0:
+		return nil, NoEntryOnlyLinks, nil
+	case busy == len(order):
+		return nil, NoEntryBusy, nil
 	}
 	return nil, NoEntryUnholdable, nil
+}
+
+// entryInUse says whether an open failed because another handle holds
+// the entry: a sharing violation, or a delete pending on it (which an
+// open sees as access denied).
+func entryInUse(err error) bool {
+	return errors.Is(err, windows.STATUS_SHARING_VIOLATION) || errors.Is(err, windows.STATUS_DELETE_PENDING)
 }
 
 // listEntries reads the names in the folder, but not "." and "..", in
@@ -178,11 +216,12 @@ func listEntries(folder windows.Handle, limit int) (dirs, files []string, links 
 // tryEntry opens one candidate with the hold's rights and READ_CONTROL
 // (for the AccessCheck), and keeps it if it is not a reparse point (read
 // through the handle, so a change since the listing counts), the
-// program's token is granted rights on it and its id can be read.
-func tryEntry(folder windows.Handle, program windows.Token, name string, rights, opts uint32) *heldEntry {
+// program's token is granted rights on it and its id can be read. inUse
+// says the open failed because another handle holds the entry.
+func tryEntry(folder windows.Handle, program windows.Token, name string, rights, opts uint32) (e *heldEntry, inUse bool) {
 	h, err := relativeOpen(folder, name, rights|windows.READ_CONTROL, folderHoldShare, opts)
 	if err != nil {
-		return nil
+		return nil, entryInUse(err)
 	}
 	keep := false
 	defer func() {
@@ -191,17 +230,17 @@ func tryEntry(folder windows.Handle, program windows.Token, name string, rights,
 		}
 	}()
 	if tag, err := attributeTag(h); err != nil || isLink(tag.FileAttributes) {
-		return nil
+		return nil, false
 	}
 	if granted, err := programAccess(h, program); err != nil || granted&rights != rights {
-		return nil
+		return nil, false
 	}
 	id, err := fileID(h)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	keep = true
-	return &heldEntry{h: h, id: id, rights: rights}
+	return &heldEntry{h: h, id: id, rights: rights}, false
 }
 
 // relativeOpen opens name relative to the folder handle root (the folder

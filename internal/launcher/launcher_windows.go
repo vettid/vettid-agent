@@ -214,11 +214,15 @@ func (l *run) steps() int {
 	// cannot be emptied and turned into a junction while the program runs.
 	l.entry, l.rep.CwdEntryNone, err = holdEntry(l.cwd, l.restricted, l.rep.CwdListable)
 	if err != nil {
-		l.step(StepCwd, fmt.Errorf("the hold of an entry: %w", err))
+		l.step(StepCwdList, fmt.Errorf("the hold of an entry: %w", err))
+		return ExitFailed
+	}
+	if l.rep.CwdEntryNone == NoEntryBusy {
+		l.step(StepCwdEntriesBusy, errors.New("every entry of the working folder is held open by another program"))
 		return ExitFailed
 	}
 	if l.entry != nil {
-		l.rep.CwdEntryID = l.entry.id
+		l.rep.CwdEntryID, l.rep.CwdEntryKind = l.entry.id, l.entry.kind()
 	}
 	if l.c.ReadOnly {
 		// The AccessCheck ran in holdFolder, with the program's token.

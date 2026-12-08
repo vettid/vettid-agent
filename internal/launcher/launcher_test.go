@@ -46,7 +46,7 @@ func TestStepClass(t *testing.T) {
 		StepProgramTokenList: ClassAccessList, StepTokenReadBack: ClassAccessList,
 		StepRestrictedToken: ClassRestricted, StepImage: ClassImage,
 		StepSecretRead: ClassStart, StepKeyWrite: ClassStart, StepProgramStart: ClassStart, StepCwdHandle: ClassStart, StepCwdRights: ClassAccessList,
-		StepCwd: ClassCwd, StepReadOnlyCheck: ClassCwd, StepReport: ClassReport,
+		StepCwd: ClassCwd, StepCwdList: ClassStart, StepCwdEntriesBusy: ClassCwdInUse, StepReadOnlyCheck: ClassCwd, StepReport: ClassReport,
 		"anything else": ClassStart,
 	} {
 		if got := StepClass(step); got != want {

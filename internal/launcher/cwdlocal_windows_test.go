@@ -193,7 +193,7 @@ func startHolding(t *testing.T, tok windows.Token, bin, dir string, extra map[st
 		if err != nil {
 			t.Fatal(err)
 		}
-		rep.CwdEntryHandle, rep.CwdEntryID = uint64(edup), e.id
+		rep.CwdEntryHandle, rep.CwdEntryID, rep.CwdEntryKind = uint64(edup), e.id, e.kind()
 	}
 	return proc, pi.Thread, job, rep
 }
@@ -314,14 +314,10 @@ func TestHoldEntry(t *testing.T) {
 	}
 	me := u.User.Sid.String()
 	var opened []windows.Handle // opened by a case's make; closed before the others are deleted
-	openForDelete := func(p string) {
-		h, err := windows.CreateFile(windows.StringToUTF16Ptr(p), windows.DELETE|windows.SYNCHRONIZE,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
-			windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+	busy := func(p string) windows.Handle {
+		h := openForDelete(t, p)
 		opened = append(opened, h)
+		return h
 	}
 	junctionAt := func(p string) {
 		mustMkdir(t, p)
@@ -355,25 +351,57 @@ func TestHoldEntry(t *testing.T) {
 		}, true, "d.txt"},
 		{"a subfolder open for delete, then another", func(dir string) {
 			mustMkdir(t, filepath.Join(dir, "a"))
-			openForDelete(filepath.Join(dir, "a"))
+			busy(filepath.Join(dir, "a"))
 			mustMkdir(t, filepath.Join(dir, "b"))
 		}, true, "b"},
 		{"a file open for delete, then another", func(dir string) {
 			mustWrite(t, filepath.Join(dir, "a.txt"))
-			openForDelete(filepath.Join(dir, "a.txt"))
+			busy(filepath.Join(dir, "a.txt"))
 			mustWrite(t, filepath.Join(dir, "b.txt"))
 		}, true, "b.txt"},
 		{"only an entry open for delete", func(dir string) {
 			mustWrite(t, filepath.Join(dir, "a.txt"))
-			openForDelete(filepath.Join(dir, "a.txt"))
+			busy(filepath.Join(dir, "a.txt"))
+		}, true, NoEntryBusy},
+		{"every entry open for delete or delete pending", func(dir string) {
+			mustMkdir(t, filepath.Join(dir, "a"))
+			busy(filepath.Join(dir, "a"))
+			mustWrite(t, filepath.Join(dir, "b.txt"))
+			busy(filepath.Join(dir, "b.txt"))
+			mustWrite(t, filepath.Join(dir, "c.txt"))
+			if err := setDeletePending(busy(filepath.Join(dir, "c.txt"))); err != nil {
+				t.Fatal(err)
+			}
+		}, true, NoEntryBusy},
+		{"busy entries and a free one", func(dir string) {
+			mustMkdir(t, filepath.Join(dir, "a"))
+			busy(filepath.Join(dir, "a"))
+			mustMkdir(t, filepath.Join(dir, "b"))
+			busy(filepath.Join(dir, "b"))
+			mustWrite(t, filepath.Join(dir, "c.txt"))
+			busy(filepath.Join(dir, "c.txt"))
+			mustWrite(t, filepath.Join(dir, "d.txt"))
+		}, true, "d.txt"},
+		{"busy entries and a denied one", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			busy(filepath.Join(dir, "a.txt"))
+			mustMkdir(t, filepath.Join(dir, "locked"))
+			if err := setObjectListByPath(filepath.Join(dir, "locked"), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
+				t.Fatal(err)
+			}
 		}, true, NoEntryUnholdable},
+		{"busy entries and a junction", func(dir string) {
+			mustWrite(t, filepath.Join(dir, "a.txt"))
+			busy(filepath.Join(dir, "a.txt"))
+			junctionAt(filepath.Join(dir, "j"))
+		}, true, NoEntryBusy},
 		{"a junction passed over", func(dir string) {
 			junctionAt(filepath.Join(dir, "a"))
 			mustWrite(t, filepath.Join(dir, "b.txt"))
 		}, true, "b.txt"},
 		{"only a junction", func(dir string) {
 			junctionAt(filepath.Join(dir, "a"))
-		}, true, NoEntryUnholdable},
+		}, true, NoEntryOnlyLinks},
 		{".git before the others", func(dir string) {
 			mustMkdir(t, filepath.Join(dir, "a"))
 			mustMkdir(t, filepath.Join(dir, ".git"))
@@ -674,5 +702,33 @@ func TestCwdEntryHardLink(t *testing.T) {
 				t.Errorf("the check before the resume: %v", err)
 			}
 		})
+	}
+}
+
+// TestCwdVolumeRoot (any user): a working folder that is a volume root
+// (the temporary folder's drive, as `C:\`). Its final path ends in the
+// separator; the entry held in it passes the check before the resume,
+// whose parent compare takes the root's path without the separator.
+func TestCwdVolumeRoot(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.VolumeName(longTempDir(t)) + `\`
+	proc, _, _, rep := startHolding(t, tok, self, root, nil)
+	t.Logf("root %s: final %s, entry %q %q, none %q", root, rep.CwdFinal, rep.CwdEntryID, rep.CwdEntryKind, rep.CwdEntryNone)
+	if rep.CwdFinal != root {
+		t.Errorf("the root's final path %q, want %q", rep.CwdFinal, root)
+	}
+	if rep.CwdEntryID == "" {
+		t.Fatalf("no entry held in the root: %q", rep.CwdEntryNone)
+	}
+	if _, err := beforeResume(t, proc, rep); err != nil {
+		t.Errorf("the check before the resume: %v", err)
 	}
 }

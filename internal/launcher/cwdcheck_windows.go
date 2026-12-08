@@ -67,19 +67,21 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 }
 
 // heldEntryDuplicate checks the report's entry: either a held entry (a
-// handle value and an id) or the reason none is held. For a held entry it
-// duplicates it out of the program and requires a disk file whose id is
-// the report's and whose final path's parent is the folder's final path,
-// exactly. It returns the service's duplicate, or 0 with none held.
+// handle value, an id and a kind) or the reason none is held. For a held
+// entry it duplicates it out of the program and requires a disk file
+// whose id is the report's, that is not a reparse point and is of the
+// kind reported, and whose final path's parent is the folder's final
+// path, exactly. It returns the service's duplicate, or 0 with none held.
 func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error) {
 	switch {
-	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "":
+	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "" && rep.CwdEntryKind == "":
 		switch rep.CwdEntryNone {
-		case NoEntryNotListable, NoEntryEmpty, NoEntryUnholdable:
+		case NoEntryNotListable, NoEntryEmpty, NoEntryOnlyLinks, NoEntryUnholdable:
 			return 0, nil
 		}
 		return 0, errors.New("the report names no held entry and no reason")
-	case rep.CwdEntryHandle == 0 || rep.CwdEntryHandle > math.MaxUint32 || !validFileID(rep.CwdEntryID) || rep.CwdEntryNone != "":
+	case rep.CwdEntryHandle == 0 || rep.CwdEntryHandle > math.MaxUint32 || !validFileID(rep.CwdEntryID) || rep.CwdEntryNone != "" ||
+		(rep.CwdEntryKind != EntryFolder && rep.CwdEntryKind != EntryFile):
 		return 0, errors.New("the report's held entry is not valid")
 	}
 	var h windows.Handle
@@ -99,6 +101,13 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, error
 	}
 	if id != rep.CwdEntryID {
 		return fail(errors.New("the held entry is not the one reported"))
+	}
+	tag, err := attributeTag(h)
+	if err != nil {
+		return fail(err)
+	}
+	if isLink(tag.FileAttributes) || (tag.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != (rep.CwdEntryKind == EntryFolder) {
+		return fail(errors.New("the held entry is a reparse point or not of the kind reported"))
 	}
 	final, err := finalPath(h)
 	if err != nil {

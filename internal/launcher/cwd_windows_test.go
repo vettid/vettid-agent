@@ -568,7 +568,14 @@ func withoutPrivilege(t *testing.T, name string) {
 func TestCwdEntryHeld(t *testing.T) {
 	w := newWorld(t)
 	enablePrivilege(t, "SeCreateSymbolicLinkPrivilege")
-	for _, c := range []struct{ name, held string }{{"a subfolder and a file", "sub"}, {"a file only", "f.txt"}} {
+	for _, c := range []struct {
+		name, held string
+		busy       []string // entries held open for delete by another handle while the launcher runs
+	}{
+		{"a subfolder and a file", "sub", nil},
+		{"a file only", "f.txt", nil},
+		{"busy entries and a free file", "f.txt", []string{"a", "b", "c.txt"}},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := w.on(t)
 			dir := filepath.Join(w.root, "entry-"+randHex(t, 4))
@@ -577,30 +584,50 @@ func TestCwdEntryHeld(t *testing.T) {
 			if c.held == "sub" {
 				w.mkdir(filepath.Join(dir, "sub"), w.readList())
 			}
+			var busy []windows.Handle
+			for _, b := range c.busy {
+				p := filepath.Join(dir, b)
+				if filepath.Ext(b) == "" {
+					w.mkdir(p, w.readList())
+				} else {
+					w.mkfile(p, w.readList())
+				}
+				busy = append(busy, openForDelete(t, p))
+			}
 			entry := filepath.Join(dir, c.held)
 			id := mustID(t, entry)
 			l := w.launched(runOpts{cwd: dir})
-			if l.final.CwdEntryID != id || l.final.CwdEntryHandle == 0 || l.final.CwdEntryNone != "" {
-				t.Fatalf("the report's entry %s (handle %#x, none %q), want %s %s", l.final.CwdEntryID, l.final.CwdEntryHandle, l.final.CwdEntryNone, c.held, id)
+			kind := map[bool]string{true: EntryFolder, false: EntryFile}[c.held == "sub"]
+			if l.final.CwdEntryID != id || l.final.CwdEntryHandle == 0 || l.final.CwdEntryNone != "" || l.final.CwdEntryKind != kind {
+				t.Fatalf("the report's entry %s %q (handle %#x, none %q), want %s %s %q", l.final.CwdEntryID, l.final.CwdEntryKind, l.final.CwdEntryHandle, l.final.CwdEntryNone, c.held, id, kind)
 			}
 			// The access each handle in the program actually holds.
 			svc := asService(t, l)
-			for what, c := range map[string]struct {
+			for what, x := range map[string]struct {
 				h    uint64
 				want uint32
 			}{
 				"the folder's": {l.final.CwdHandle, ProgramFolderRights},
 				"the entry's":  {l.final.CwdEntryHandle, map[bool]uint32{true: EntryFolderRights, false: EntryFileRights}[c.held == "sub"]},
 			} {
-				if got, err := grantedAccess(svc, windows.Handle(c.h)); err != nil || got != c.want {
-					t.Errorf("%s handle in the program holds %#x (%v), want %#x", what, got, err, c.want)
+				if got, err := grantedAccess(svc, windows.Handle(x.h)); err != nil || got != x.want {
+					t.Errorf("%s handle in the program holds %#x (%v), want %#x", what, got, err, x.want)
 				}
 			}
 			// Every other entry deleted: the held one keeps the folder
 			// from being empty.
-			if c.held == "sub" {
-				if err := os.Remove(filepath.Join(dir, "f.txt")); err != nil {
-					t.Fatalf("deleting the other entry: %v", err)
+			for _, h := range busy {
+				windows.CloseHandle(h)
+			}
+			others, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range others {
+				if o.Name() != c.held {
+					if err := os.Remove(filepath.Join(dir, o.Name())); err != nil {
+						t.Fatalf("deleting the other entry %s: %v", o.Name(), err)
+					}
 				}
 			}
 			other := filepath.Join(w.root, "other-"+randHex(t, 4)+".txt")
@@ -630,9 +657,13 @@ func TestCwdEntryHeld(t *testing.T) {
 			}
 			attempts("with the program suspended")
 			for what, change := range map[string]func(r *Report){
-				"another entry id":      func(r *Report) { r.CwdEntryID = mustID(t, w.work) },
-				"another entry handle":  func(r *Report) { r.CwdEntryHandle += 4 },
-				"no entry, no reason":   func(r *Report) { r.CwdEntryHandle, r.CwdEntryID = 0, "" },
+				"another entry id":     func(r *Report) { r.CwdEntryID = mustID(t, w.work) },
+				"another entry handle": func(r *Report) { r.CwdEntryHandle += 4 },
+				"no entry, no reason":  func(r *Report) { r.CwdEntryHandle, r.CwdEntryID, r.CwdEntryKind = 0, "", "" },
+				"another kind": func(r *Report) {
+					r.CwdEntryKind = map[string]string{EntryFolder: EntryFile, EntryFile: EntryFolder}[r.CwdEntryKind]
+				},
+				"no kind":               func(r *Report) { r.CwdEntryKind = "" },
 				"an entry and a reason": func(r *Report) { r.CwdEntryNone = NoEntryEmpty },
 			} {
 				r := *l.final
@@ -671,6 +702,56 @@ func TestCwdEntryHeld(t *testing.T) {
 
 // posixDelete deletes path with FileDispositionInfoEx,
 // FILE_DISPOSITION_DELETE|FILE_DISPOSITION_POSIX_SEMANTICS.
+// TestCwdEntriesBusy: a working folder whose entries are each held open
+// for delete by another handle (a subfolder and a file, one of them with
+// a delete pending) refuses the run at StepCwdEntriesBusy, with
+// NoEntryBusy in the report, no program and an empty job (owner decision
+// a, GC #24224).
+func TestCwdEntriesBusy(t *testing.T) {
+	w := newWorld(t)
+	dir := filepath.Join(w.root, "busy-"+randHex(t, 4))
+	w.mkdir(dir, w.readList())
+	w.mkdir(filepath.Join(dir, "a"), w.readList())
+	w.mkfile(filepath.Join(dir, "b.txt"), w.readList())
+	w.mkfile(filepath.Join(dir, "c.txt"), w.readList())
+	for _, n := range []string{"a", "b.txt"} {
+		h := openForDelete(t, filepath.Join(dir, n))
+		t.Cleanup(func() { windows.CloseHandle(h) })
+	}
+	h := openForDelete(t, filepath.Join(dir, "c.txt"))
+	t.Cleanup(func() { windows.CloseHandle(h) })
+	if err := setDeletePending(h); err != nil {
+		t.Fatal(err)
+	}
+	l := w.start(runOpts{cwd: dir})
+	if l.exitCode != ExitFailed || l.final.Failed() != StepCwdEntriesBusy || l.final.PID != 0 || l.final.CwdEntryNone != NoEntryBusy {
+		t.Errorf("exit %d, failed %q, pid %d, none %q; want exit %d at %q with %q", l.exitCode, l.final.Failed(), l.final.PID, l.final.CwdEntryNone, ExitFailed, StepCwdEntriesBusy, NoEntryBusy)
+	}
+	if n := jobEmptied(t, l.job); n != 0 {
+		t.Errorf("%d processes left in the job", n)
+	}
+}
+
+// openForDelete opens p for DELETE, sharing everything, as another
+// program holding it would.
+func openForDelete(t *testing.T, p string) windows.Handle {
+	t.Helper()
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(p), windows.DELETE|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// setDeletePending marks the file of h for delete on its last close
+// (FileDispositionInfo): until then a new open of it is refused.
+func setDeletePending(h windows.Handle) error {
+	del := uint32(1)
+	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, (*byte)(unsafe.Pointer(&del)), 4)
+}
+
 // TestCwdEmptyFolderLinks is the control for the hold of an entry: with
 // no entry held, an empty folder can be turned in place into a junction
 // and into a symbolic link (FILE_WRITE_ATTRIBUTES; the symbolic link with
