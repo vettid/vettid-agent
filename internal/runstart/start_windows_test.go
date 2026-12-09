@@ -118,9 +118,12 @@ func TestLauncherGone(t *testing.T) {
 	if err := launcherGone(pid, other); err != nil {
 		t.Errorf("another creation time: %v, want gone", err)
 	}
+	// After the last handle's close the exited process can stay visible
+	// for a moment, so this read goes through the service's own bounded
+	// re-read (waitGone, goneWait), as step 9's check does.
 	windows.CloseHandle(h)
-	if err := launcherGone(pid, created); err != nil {
-		t.Errorf("after the last handle's close: %v, want gone", err)
+	if _, err := waitGone(func() error { return launcherGone(pid, created) }, goneWait); err != nil {
+		t.Errorf("after the last handle's close: %v, want gone within %v", err, goneWait)
 	}
 }
 
