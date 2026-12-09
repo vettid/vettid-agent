@@ -266,6 +266,11 @@ type starter struct {
 // "the lock". Any other result refuses at once.
 const goneWait = 2 * time.Second
 
+// stillThereHook, when set (tests only), is called with the launcher's
+// process id before a refusal at the launcher-gone check, so a test can
+// look for what holds it.
+var stillThereHook func(pid uint32)
+
 // Start starts the run (AGENT-SEPARATE-ACCOUNT §2 steps 1 to 9, the late
 // checks, the program's resume and the check after it). On a refusal it
 // returns *Error, having removed what it made; with Pending set, some of
@@ -484,6 +489,9 @@ func (st *starter) start() (*Run, error) {
 			break
 		}
 		if !errors.Is(err, errStillThere) || time.Since(goneStart) > goneWait {
+			if stillThereHook != nil {
+				stillThereHook(pi.ProcessId) // tests only
+			}
 			return nil, refuse(StepLauncherGone, fmt.Errorf("%w (after %v)", err, time.Since(goneStart).Round(time.Millisecond)))
 		}
 		time.Sleep(10 * time.Millisecond)
