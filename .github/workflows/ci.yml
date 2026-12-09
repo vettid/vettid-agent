@@ -222,7 +222,7 @@ jobs:
                    TestGrantSecretRefusals/a_second_entry TestGrantSecretRefusals/a_hard_link TestGrantRunRefusesAHardLink \
                    TestClearKeyWhenItsListFails TestClearKeyWhenItsListFails/WRITE_DAC_refused \
                    TestClearKeyWhenItsListFails/the_set_fails TestClearProgress TestClearProgressWide TestErrListKeepsIncomplete \
-                   TestClearKeyHeldOpen TestClearKeyReplaced TestClearKeyReplaced/another_folder TestClearKeyReplaced/a_link \
+                   TestClearKeyHeldOpen TestClearKeyReplaced TestClearKeyReplaced/another_folder TestClearKeyReplaced/a_link TestClearKeyReplacedOnlyForTheListing \
                    TestGrantSecretIdentity TestGrantSecretIdentity/replaced TestGrantSecretIdentity/a_folder \
                    TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }

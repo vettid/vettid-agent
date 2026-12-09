@@ -866,6 +866,48 @@ func TestClearKeyReplaced(t *testing.T) {
 	}
 }
 
+// key\ replaced only while emptyKey lists it: swapped for a folder
+// holding a file before the listing open, and swapped back before the
+// DELETE open, so only the listing open sees another identity. It does
+// not empty the replacement, and marks ErrKeyChanged.
+func TestClearKeyReplacedOnlyForTheListing(t *testing.T) {
+	s, _ := openSlot(t)
+	key := filepath.Join(s.Path(), Key)
+	if err := os.Mkdir(key, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aside := t.TempDir()
+	orig, repl := filepath.Join(aside, "orig"), filepath.Join(aside, "repl")
+	keyBeforeList = func() {
+		if err := os.Rename(key, orig); err != nil {
+			t.Error(err)
+		}
+		if err := os.Mkdir(key, 0o700); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(filepath.Join(key, "f"), nil, 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	keyBeforeDelete = func() {
+		if err := os.Rename(key, repl); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(orig, key); err != nil {
+			t.Error(err)
+		}
+	}
+	defer func() { keyBeforeList, keyBeforeDelete = nil, nil }()
+	err := s.Clear()
+	if !errors.Is(err, ErrKeyChanged) {
+		t.Fatalf("Clear: %v, want ErrKeyChanged", err)
+	}
+	if _, err := os.Stat(filepath.Join(repl, "f")); err != nil {
+		t.Errorf("the replacement was emptied: %v", err)
+	}
+	wantGone(t, key)
+}
+
 // GrantSecret grants only the file WriteSecret made: a replaced file, a
 // folder in its place, or an empty secret\ is refused.
 func TestGrantSecretIdentity(t *testing.T) {

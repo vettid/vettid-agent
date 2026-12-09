@@ -167,6 +167,9 @@ func (s *Slot) clearKey(budget *int) error {
 		case attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
 			known = true
 			errs.add(s.keyBase())
+			if keyBeforeList != nil {
+				keyBeforeList() // tests only
+			}
 			same, err := s.emptyKey(budget, first)
 			if !same {
 				changed = true
@@ -198,6 +201,9 @@ func (s *Slot) clearKey(budget *int) error {
 			if known && id != first {
 				changed = true
 			}
+			// A replacement is removed with what it holds, never
+			// following a link: it is in the slot's folder, which is the
+			// service's, and the slot stays out of use (ErrKeyChanged).
 			err = deleteOpen(h, 1, budget)
 		}
 		// With POSIX semantics the name goes when this handle closes.
@@ -217,8 +223,9 @@ func (s *Slot) clearKey(budget *int) error {
 	return errors.Join(append(marks, errs.err())...)
 }
 
-// keyBeforeDelete runs between clearKey's two opens; tests only.
-var keyBeforeDelete func()
+// keyBeforeList runs before emptyKey's listing open, and keyBeforeDelete
+// before the DELETE open; tests only.
+var keyBeforeList, keyBeforeDelete func()
 
 // emptyKey deletes everything in key/ through a listing open of its own,
 // apart from the open that deletes key/ itself, so the key file goes even
@@ -340,10 +347,15 @@ func emptyFolder(h windows.Handle, depth int, budget *int) error {
 // lists at most listChunk entries it has not tried yet, removes each
 // (going down into a folder) before it lists again, and charges the
 // budget one for each entry it tries. So a leaf always goes before more
-// is listed, and each pass at any budget makes progress. Past the budget
-// it stops with errTooMany. An entry that could not be removed is kept
-// apart and not tried again in this pass. At the end the folder must
-// list empty.
+// is listed, and each pass makes progress while the budget is well above
+// maxDepth (Clear's 65,536 against 256): a chain of folders deeper than
+// the budget would stop before its leaf every time. Past the budget it
+// stops with errTooMany. An entry that could not be removed is kept
+// apart and not tried again in this pass, but a later pass lists and
+// tries it again, uncharged in the listing: entries that can never be
+// removed and list first can take a pass's whole budget, so a slot
+// holding many of them stays out of use until the elevated repair (it
+// fails closed). At the end the folder must list empty.
 func emptyListed(l windows.Handle, depth int, budget *int) error {
 	var errs errList
 	failed := map[string]bool{}
