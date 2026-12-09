@@ -434,7 +434,7 @@ func TestHoldEntry(t *testing.T) {
 		}, true, "b.txt"},
 		{"only a junction", func(dir string) {
 			junctionAt(filepath.Join(dir, "a"))
-		}, true, NoEntryOnlyLinks},
+		}, true, NoEntryDenied},
 		{".git before the others", func(dir string) {
 			mustMkdir(t, filepath.Join(dir, "a"))
 			mustMkdir(t, filepath.Join(dir, ".git"))
@@ -623,8 +623,9 @@ func TestHoldEntryListing(t *testing.T) {
 // held. With the whole read bounded lower (entryReadLimit), junctions
 // that fill the bound before a file are refused as "not openable", never
 // "only reparse points", and the listing is said not to have ended;
-// fewer junctions than the bound, and nothing else, are "only reparse
-// points", read to the end.
+// fewer junctions than the bound, and nothing else, are refused as "not
+// openable" too, read to the end (0.1.8: a folder of only reparse points
+// is never run unheld).
 func TestHoldEntryLinksFirst(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -683,8 +684,8 @@ func TestHoldEntryLinksFirst(t *testing.T) {
 	few := filepath.Join(longTempDir(t), "cwd")
 	mustMkdir(t, few)
 	links(few, 99)
-	if e, none, ended := hold(few); e != nil || none != NoEntryOnlyLinks || !ended {
-		t.Errorf("99 junctions only, at a bound of 100: %v, %q, ended %v; want %q, ended", e, none, ended, NoEntryOnlyLinks)
+	if e, none, ended := hold(few); e != nil || none != NoEntryDenied || !ended {
+		t.Errorf("99 junctions only, at a bound of 100: %v, %q, ended %v; want %q, ended", e, none, ended, NoEntryDenied)
 	}
 }
 
@@ -1155,8 +1156,8 @@ func TestCwdJobEndFails(t *testing.T) {
 // TestCwdReasonListability (any user): the check before the resume
 // requires the reason none is held to agree with the report's
 // listability: "not listable" only for a folder that is not, the other
-// reasons only for one that is; "empty" and "only reparse points" only
-// for a listing read to its end.
+// reasons only for one that is; "empty" only for a listing read to its
+// end; "only reparse points" (0.1.8), busy and denied never.
 func TestCwdReasonListability(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -1183,9 +1184,9 @@ func TestCwdReasonListability(t *testing.T) {
 		{NoEntryEmpty, false, true, false},
 		{NoEntryNotListable, false, false, true},
 		{NoEntryNotListable, true, false, false},
-		{NoEntryOnlyLinks, false, true, false},
-		{NoEntryOnlyLinks, true, true, true},
-		{NoEntryOnlyLinks, true, false, false},
+		{"none held: the folder holds only reparse points", false, true, false}, // the reason before 0.1.8
+		{"none held: the folder holds only reparse points", true, true, false},
+		{"none held: the folder holds only reparse points", true, false, false},
 		{"none held: no entry could be held", true, true, false}, // the reason before GC #24385
 		{NoEntryBusy, true, true, false},
 		{NoEntryDenied, true, true, false},
