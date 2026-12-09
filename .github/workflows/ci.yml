@@ -203,6 +203,23 @@ jobs:
                    TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runstart.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The run folders (AGENT-PLAN A3.10c): their lists read back, the
+      # grants as a real logon of a throwaway runner sees them, and the
+      # removal over links, a held file and a private folder.
+      - name: run folders, verbose
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/runfolders | tee "$RUNNER_TEMP/runfolders.txt"
+          for t in TestLists TestInherited TestOpenSlot TestOpenSlot/another_list TestOpenSlot/a_link TestOpenSlot/not_a_SID \
+                   TestPrepareAndGrants TestGrantRefusals TestClearDoesNotFollow TestClearHeldFile TestClearPrivateFolder \
+                   TestRunnerReach TestRunnerReach/run_folders TestRunnerReach/work_in TestRunnerReach/secret_before_its_grant \
+                   TestRunnerReach/key TestRunnerReach/secret_after_its_grant; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: service account probe, verbose
         if: runner.os == 'Windows'
         shell: bash

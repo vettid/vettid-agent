@@ -1,0 +1,607 @@
+package runfolders
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/launcher"
+)
+
+// The run folders, by their names under the slot's folder (the layout is
+// chosen here; the spec names the folders, not where they sit). Each is
+// made by the service with its own protected list, so each has its own
+// entry on the folder itself.
+const (
+	Work         = "work"
+	In           = `work\in`
+	Out          = `work\out`
+	Tmp          = "tmp"
+	Home         = "home"
+	AppData      = "appdata"
+	LocalAppData = "localappdata"
+	Secret       = "secret"
+	Key          = "key"
+)
+
+// runFolders get RunList at step 5; In gets InList and Secret keeps
+// BaseList until the secret's grant. Parents come before children.
+var (
+	made       = []string{Work, In, Out, Tmp, Home, AppData, LocalAppData, Secret}
+	runFolders = []string{Work, Out, Tmp, Home, AppData, LocalAppData}
+)
+
+// maxDepth bounds how deep the walks below go: deeper is refused (a
+// grant) or left behind (a removal), never followed further.
+const maxDepth = 256
+
+// maxEntries bounds how many entries a grant walks in work\in or secret.
+const maxEntries = 4096
+
+// fileAddFile is FILE_ADD_FILE.
+const fileAddFile = 0x2
+
+// Slot is one slot's folder, which holds the run folders of the slot's
+// current run. It is held open while the Slot is.
+type Slot struct {
+	path    string
+	root    windows.Handle
+	service string
+}
+
+// OpenSlot opens the slot's folder at path, making it if it is missing,
+// owned by the service SID with BaseList. An existing folder must be a
+// folder, not a link, owned by the service, with exactly BaseList.
+func OpenSlot(path, service string) (*Slot, error) {
+	if !launcher.ValidSID(service) {
+		return nil, fmt.Errorf("the service SID %q is not a SID", service)
+	}
+	sd, err := createSD(service, BaseList(service))
+	if err != nil {
+		return nil, err
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	if err := windows.CreateDirectory(p, &sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return nil, fmt.Errorf("making the slot's folder: %w", err)
+	}
+	// Shared for reading and writing, not for deleting: the folder cannot
+	// be renamed or removed while the slot is open.
+	h, err := windows.CreateFile(p, windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, fmt.Errorf("opening the slot's folder: %w", err)
+	}
+	s := &Slot{path: path, root: h, service: service}
+	if err := s.check(); err != nil {
+		windows.CloseHandle(h)
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Slot) check() error {
+	if err := isFolder(s.root); err != nil {
+		return fmt.Errorf("the slot's folder: %w", err)
+	}
+	if err := checkOwner(s.root, s.service); err != nil {
+		return fmt.Errorf("the slot's folder: %w", err)
+	}
+	if err := checkList(s.root, BaseList(s.service)); err != nil {
+		return fmt.Errorf("the slot's folder: %w", err)
+	}
+	return nil
+}
+
+// Path is the slot's folder.
+func (s *Slot) Path() string { return s.path }
+
+// Close releases the slot's folder.
+func (s *Slot) Close() error {
+	if s.root == 0 {
+		return nil
+	}
+	err := windows.CloseHandle(s.root)
+	s.root = 0
+	return err
+}
+
+// Run is one run's folders in a slot, from Prepare to the slot's Clear.
+// It implements the run folders' side of runstart's start.
+type Run struct {
+	slot    *Slot
+	key     bool
+	keyName string
+	secret  string
+}
+
+// Prepare makes the run's folders in the slot, each owned by the service
+// with BaseList; key/ is made later, at the run's grant, when key is
+// true (the runner-owned key file). Every folder must be new: anything
+// already at one of the paths fails Prepare, and the slot stays out of
+// use until Clear has removed it. A failed Prepare may leave folders
+// behind; the caller runs Clear.
+func (s *Slot) Prepare(key bool) (*Run, error) {
+	r := &Run{slot: s, key: key}
+	if key {
+		b := make([]byte, 16)
+		if _, err := rand.Read(b); err != nil {
+			return nil, err
+		}
+		r.keyName = hex.EncodeToString(b)
+	}
+	for _, name := range made {
+		h, err := s.makeFolder(name, BaseList(s.service))
+		if err != nil {
+			return nil, fmt.Errorf("making %s: %w", name, err)
+		}
+		windows.CloseHandle(h)
+	}
+	return r, nil
+}
+
+// makeFolder makes name under the slot's folder, never following a
+// link, owned by the service with the list sddl, and checks both through
+// the handle it returns (with WRITE_DAC and READ_CONTROL).
+func (s *Slot) makeFolder(name, sddl string) (windows.Handle, error) {
+	sd, err := createSD(s.service, sddl)
+	if err != nil {
+		return 0, err
+	}
+	h, err := ntCreate(s.root, name, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE, sd)
+	if err != nil {
+		return 0, err
+	}
+	if err := isFolder(h); err != nil {
+		windows.CloseHandle(h)
+		return 0, err
+	}
+	if err := checkOwner(h, s.service); err != nil {
+		windows.CloseHandle(h)
+		return 0, err
+	}
+	if err := checkList(h, sddl); err != nil {
+		windows.CloseHandle(h)
+		return 0, err
+	}
+	return h, nil
+}
+
+// Path is the full path of one of the run's folders (Work, In, …).
+func (r *Run) Path(name string) string { return filepath.Join(r.slot.path, name) }
+
+// KeyPath is the runner-owned key file's full path, a random name in
+// key/, for the launcher's command line; "" when the run does not take
+// that way.
+func (r *Run) KeyPath() string {
+	if !r.key {
+		return ""
+	}
+	return filepath.Join(r.slot.path, Key, r.keyName)
+}
+
+// validFileName: a plain file name the service writes in secret/.
+func validFileName(n string) bool {
+	if n == "" || len(n) > 64 || n == "." || n == ".." || strings.HasSuffix(n, ".") {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c == '_', c == '-', c == '.':
+		default:
+			return false
+		}
+	}
+	base, _, _ := strings.Cut(strings.ToUpper(n), ".")
+	switch base {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return false
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '0' && base[3] <= '9' {
+		return false
+	}
+	return true
+}
+
+// WriteSecret writes a file secret's value in secret/ as name, which must
+// be new, before the run starts; it returns the file's full path. The
+// file inherits BaseList's entries; the logon SID gets read on it only
+// at GrantSecret. A failed write removes the file.
+func (r *Run) WriteSecret(name string, value []byte) (string, error) {
+	if !validFileName(name) {
+		return "", fmt.Errorf("the secret's file name %q is not a plain name", name)
+	}
+	if r.secret != "" {
+		return "", errors.New("the secret's file is already written")
+	}
+	dir, err := r.open(Secret, fileAddFile|windows.SYNCHRONIZE)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(dir)
+	f, err := ntCreate(dir, name, windows.FILE_WRITE_DATA|windows.DELETE|windows.SYNCHRONIZE, 0, windows.FILE_CREATE,
+		windows.FILE_NON_DIRECTORY_FILE, nil)
+	if err != nil {
+		return "", fmt.Errorf("making the secret's file: %w", err)
+	}
+	defer windows.CloseHandle(f)
+	for rest := value; len(rest) > 0; {
+		var n uint32
+		chunk := rest
+		if len(chunk) > 1<<20 {
+			chunk = chunk[:1<<20]
+		}
+		if err := windows.WriteFile(f, chunk, &n, nil); err != nil || n == 0 {
+			derr := deleteHandle(f)
+			return "", errors.Join(fmt.Errorf("writing the secret's file: %v (%d written)", err, n), derr)
+		}
+		rest = rest[n:]
+	}
+	r.secret = name
+	return filepath.Join(r.slot.path, Secret, name), nil
+}
+
+// open opens one of the run's folders under the slot's folder, never
+// following a link, and checks it is a folder and not a link.
+func (r *Run) open(name string, rights uint32) (windows.Handle, error) {
+	h, err := ntCreate(r.slot.root, name, rights|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
+	if err != nil {
+		return 0, fmt.Errorf("opening %s: %w", name, err)
+	}
+	if err := isFolder(h); err != nil {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%s: %w", name, err)
+	}
+	return h, nil
+}
+
+// setFolder sets one of the run's folders' list to sddl through a
+// no-follow handle and reads it back through the same handle; with
+// inside, it also sets what is already inside the folder to the entries
+// it inherits from sddl (work\in's inputs, secret/'s file).
+func (r *Run) setFolder(name, sddl string, inside bool) error {
+	h, err := r.open(name, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_LIST_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	if err := setList(h, sddl); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	if inside {
+		n := 0
+		if err := setInside(h, sddl, 1, &n); err != nil {
+			return fmt.Errorf("inside %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// setInside sets every entry inside the folder h to what it inherits
+// from the folder's list parent, never following a link: a link inside
+// is refused.
+func setInside(h windows.Handle, parent string, depth int, n *int) error {
+	if depth > maxDepth {
+		return errors.New("too deep")
+	}
+	names, err := listNames(h)
+	if err != nil {
+		return err
+	}
+	fileList, err := inherited(parent, false)
+	if err != nil {
+		return err
+	}
+	dirList, err := inherited(parent, true)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if *n++; *n > maxEntries {
+			return errors.New("too many entries")
+		}
+		c, err := ntCreate(h, name, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, 0, nil)
+		if err != nil {
+			return fmt.Errorf("opening an entry: %w", err)
+		}
+		attrs, err := attributes(c)
+		switch {
+		case err != nil:
+		case attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
+			err = errors.New("an entry is a link")
+		case attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
+			if err = setList(c, dirList); err == nil {
+				// What is inside inherits from the subfolder's own list,
+				// which inherits the same entries.
+				err = setInsideOf(c, parent, depth+1, n)
+			}
+		default:
+			err = setList(c, fileList)
+		}
+		windows.CloseHandle(c)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setInsideOf lists the subfolder c (opened without FILE_LIST_DIRECTORY)
+// through a second no-follow handle and sets what is inside it.
+func setInsideOf(c windows.Handle, parent string, depth int, n *int) error {
+	l, err := ntCreate(c, "", windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
+	if err != nil {
+		return fmt.Errorf("opening a subfolder to list it: %w", err)
+	}
+	defer windows.CloseHandle(l)
+	return setInside(l, parent, depth, n)
+}
+
+// GrantRun is step 5's grant of the run folders to the run's logon SID:
+// RunList on each run folder, InList on work\in and what is already in
+// it, and, for the runner-owned key file, key/ made with KeyList.
+// secret/ is not granted here. A failure here is undone by Revoke, which
+// runstart calls on every refused run.
+func (r *Run) GrantRun(logon string) error {
+	if !launcher.ValidLogonSID(logon) {
+		return fmt.Errorf("%q is not a logon SID", logon)
+	}
+	svc := r.slot.service
+	for _, name := range runFolders {
+		if err := r.setFolder(name, RunList(svc, logon), false); err != nil {
+			return err
+		}
+	}
+	if err := r.setFolder(In, InList(svc, logon), true); err != nil {
+		return err
+	}
+	if r.key {
+		h, err := r.slot.makeFolder(Key, KeyList(svc, logon))
+		if err != nil {
+			return fmt.Errorf("making key: %w", err)
+		}
+		windows.CloseHandle(h)
+	}
+	return nil
+}
+
+// RemoveKeyEntry is the key/ entry removal, right after the
+// launcher-gone check: through one no-follow handle it checks key/ is a
+// folder and not a link, sets its list to BaseList (without the logon
+// SID's entry) and reads it back.
+func (r *Run) RemoveKeyEntry(logon string) error {
+	if !r.key {
+		return errors.New("the run does not take the key file's way")
+	}
+	return r.setFolder(Key, BaseList(r.slot.service), false)
+}
+
+// GrantSecret is the file secret's grant, the last step before the
+// program's resume: secret/ and its file get the logon SID's read. The
+// file must have been written by WriteSecret, and be the only entry.
+func (r *Run) GrantSecret(logon string) error {
+	if !launcher.ValidLogonSID(logon) {
+		return fmt.Errorf("%q is not a logon SID", logon)
+	}
+	if r.secret == "" {
+		return errors.New("no secret file was written")
+	}
+	h, err := r.open(Secret, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_LIST_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	names, err := listNames(h)
+	if err != nil {
+		return err
+	}
+	if len(names) != 1 || names[0] != r.secret {
+		return fmt.Errorf("secret holds %d entries, not only the secret's file", len(names))
+	}
+	sddl := SecretGranted(r.slot.service, logon)
+	if err := setList(h, sddl); err != nil {
+		return fmt.Errorf("secret: %w", err)
+	}
+	n := 0
+	if err := setInside(h, sddl, 1, &n); err != nil {
+		return fmt.Errorf("the secret's file: %w", err)
+	}
+	return nil
+}
+
+// Revoke sets every run folder, and what is in work\in and secret/, back
+// to BaseList's entries, for a refused run (runstart calls it whatever
+// GrantRun did). key/ is set back if it is there; its removal is
+// Clear's. Every folder is tried; the errors are joined.
+func (r *Run) Revoke(string) error {
+	base := BaseList(r.slot.service)
+	var errs []error
+	for _, name := range runFolders {
+		if err := r.setFolder(name, base, false); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, name := range []string{In, Secret} {
+		if err := r.setFolder(name, base, true); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r.key {
+		err := r.setFolder(Key, base, false)
+		if err != nil && !errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// createSD is a self-relative security descriptor owned by owner with the
+// list sddl, for a creation.
+func createSD(owner, sddl string) (*windows.SECURITY_DESCRIPTOR, error) {
+	sd, err := windows.SecurityDescriptorFromString("O:" + owner + sddl)
+	if err != nil {
+		return nil, fmt.Errorf("the list %s: %w", sddl, err)
+	}
+	return sd, nil
+}
+
+// setList sets the object's list to sddl through its handle, without the
+// system's propagation to what is inside (each object is set by the
+// walks above, through no-follow handles), and reads it back.
+func setList(h windows.Handle, sddl string) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return fmt.Errorf("the list %s: %w", sddl, err)
+	}
+	if err := windows.SetKernelObjectSecurity(h, windows.DACL_SECURITY_INFORMATION, sd); err != nil {
+		return fmt.Errorf("setting the list: %w", err)
+	}
+	return checkList(h, sddl)
+}
+
+// checkList reads the object's list through its handle and compares it,
+// in normal form, with sddl.
+func checkList(h windows.Handle, sddl string) error {
+	got, err := readList(h)
+	if err != nil {
+		return err
+	}
+	want, err := launcher.NormalList(sddl)
+	if err != nil {
+		return fmt.Errorf("the list %s: %w", sddl, err)
+	}
+	if !launcher.SameList(got, want) {
+		return fmt.Errorf("the list reads back as %s", got)
+	}
+	return nil
+}
+
+// readList is the object's list in normal form.
+func readList(h windows.Handle) (string, error) {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return "", fmt.Errorf("reading the list: %w", err)
+	}
+	s := sd.String()
+	if s == "" {
+		return "", errors.New("the list could not be read as SDDL")
+	}
+	return launcher.NormalList(s)
+}
+
+// checkOwner checks the object's owner is the SID owner.
+func checkOwner(h windows.Handle, owner string) error {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("reading the owner: %w", err)
+	}
+	o, _, err := sd.Owner()
+	if err != nil {
+		return fmt.Errorf("reading the owner: %w", err)
+	}
+	if o == nil || o.String() != owner {
+		return fmt.Errorf("owned by %v, not the service", o)
+	}
+	return nil
+}
+
+// attributes are the object's file attributes, read through its handle.
+func attributes(h windows.Handle) (uint32, error) {
+	var bi struct {
+		CreationTime, LastAccessTime, LastWriteTime, ChangeTime int64
+		FileAttributes                                          uint32
+		_                                                       uint32
+	}
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&bi)), uint32(unsafe.Sizeof(bi))); err != nil {
+		return 0, fmt.Errorf("reading the attributes: %w", err)
+	}
+	return bi.FileAttributes, nil
+}
+
+// isFolder checks that the handle is a folder and not a reparse point.
+func isFolder(h windows.Handle) error {
+	a, err := attributes(h)
+	if err != nil {
+		return err
+	}
+	if a&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("it is a link (a reparse point)")
+	}
+	if a&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return errors.New("it is not a folder")
+	}
+	return nil
+}
+
+// ntCreate opens or makes name relative to the folder handle root (the
+// folder itself when name is ""), never following a link
+// (FILE_OPEN_REPARSE_POINT), with sd for a creation; with SYNCHRONIZE in
+// rights the handle does synchronous I/O.
+func ntCreate(root windows.Handle, name string, rights, share, disposition, opts uint32, sd *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
+	n, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return 0, err
+	}
+	oa := windows.OBJECT_ATTRIBUTES{RootDirectory: root, ObjectName: n, SecurityDescriptor: sd}
+	oa.Length = uint32(unsafe.Sizeof(oa))
+	opts |= windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT
+	if rights&windows.SYNCHRONIZE != 0 {
+		// Synchronous I/O needs SYNCHRONIZE; the opens that delete or
+		// confirm a delete ask without it, which an object whose own list
+		// names nobody does not grant (its parent's delete right does
+		// the delete).
+		opts |= windows.FILE_SYNCHRONOUS_IO_NONALERT
+	}
+	var h windows.Handle
+	var iosb windows.IO_STATUS_BLOCK
+	if err := windows.NtCreateFile(&h, rights, &oa, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL, share, disposition, opts, 0, 0); err != nil {
+		return 0, err
+	}
+	return h, nil
+}
+
+// listNames reads every name in the folder h (opened with
+// FILE_LIST_DIRECTORY), but "." and "..".
+func listNames(h windows.Handle) ([]string, error) {
+	var names []string
+	buf := make([]uint64, 8192) // 64 KiB, 8-byte aligned
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
+	for class := uint32(windows.FileFullDirectoryRestartInfo); ; class = windows.FileFullDirectoryInfo {
+		err := windows.GetFileInformationByHandleEx(h, class, &b[0], uint32(len(b)))
+		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+			return names, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("listing a folder: %w", err)
+		}
+		for off := 0; ; {
+			// FILE_FULL_DIR_INFO: NextEntryOffset (0), FileNameLength
+			// (60), FileName (68).
+			next := *(*uint32)(unsafe.Pointer(&b[off]))
+			n := *(*uint32)(unsafe.Pointer(&b[off+60]))
+			name := windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&b[off+68])), n/2))
+			if name != "." && name != ".." {
+				names = append(names, name)
+			}
+			if next == 0 {
+				break
+			}
+			off += int(next)
+		}
+	}
+}

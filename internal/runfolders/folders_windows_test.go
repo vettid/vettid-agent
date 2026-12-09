@@ -1,0 +1,476 @@
+package runfolders
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/launcher"
+	"github.com/vettid/vettid-agent/internal/runstart"
+)
+
+// Run is the run folders' side of runstart's start.
+var _ runstart.Folders = (*Run)(nil)
+
+const otherUserEnv = "VETTID_AGENT_TEST_OTHER_USER"
+
+// selfSID is this process's user SID, which stands for the service in
+// the tests that do not run in a service.
+func selfSID(t *testing.T) string {
+	t.Helper()
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.User.Sid.String()
+}
+
+func openSlot(t *testing.T) (*Slot, string) {
+	t.Helper()
+	svc := selfSID(t)
+	dir := filepath.Join(t.TempDir(), "slot1")
+	s, err := OpenSlot(dir, svc)
+	if err != nil {
+		t.Fatalf("OpenSlot: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, svc
+}
+
+// pathList reads the list of the object at path, never following a link.
+func pathList(t *testing.T, path string) string {
+	t.Helper()
+	h := openPath(t, path, windows.READ_CONTROL)
+	defer windows.CloseHandle(h)
+	got, err := readList(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func openPath(t *testing.T, path string, rights uint32) windows.Handle {
+	t.Helper()
+	p, _ := windows.UTF16PtrFromString(path)
+	h, err := windows.CreateFile(p, rights, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatalf("opening %s: %v", path, err)
+	}
+	return h
+}
+
+func wantList(t *testing.T, path, sddl string) {
+	t.Helper()
+	want, err := launcher.NormalList(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pathList(t, path); got != want {
+		t.Errorf("%s:\n got %s\nwant %s", path, got, want)
+	}
+}
+
+func wantGone(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s: %v, want it gone", path, err)
+	}
+}
+
+func entries(t *testing.T, dir string) []string {
+	t.Helper()
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range es {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestOpenSlot(t *testing.T) {
+	s, svc := openSlot(t)
+	wantList(t, s.Path(), BaseList(svc))
+	s.Close()
+	// Opened again: the same folder, checked.
+	s2, err := OpenSlot(s.Path(), svc)
+	if err != nil {
+		t.Fatalf("OpenSlot again: %v", err)
+	}
+	s2.Close()
+	t.Run("another list", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "slot")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := OpenSlot(dir, svc); err == nil {
+			s.Close()
+			t.Fatal("a folder with an inherited list was opened as a slot")
+		}
+	})
+	t.Run("a link", func(t *testing.T) {
+		base := t.TempDir()
+		target := filepath.Join(base, "target")
+		if s, err := OpenSlot(target, svc); err != nil {
+			t.Fatal(err)
+		} else {
+			s.Close()
+		}
+		link := filepath.Join(base, "link")
+		junction(t, link, target)
+		if s, err := OpenSlot(link, svc); err == nil {
+			s.Close()
+			t.Fatal("a junction was opened as a slot")
+		}
+	})
+	t.Run("not a SID", func(t *testing.T) {
+		if _, err := OpenSlot(filepath.Join(t.TempDir(), "x"), "nobody"); err == nil {
+			t.Fatal("a bad service SID was taken")
+		}
+	})
+}
+
+func junction(t *testing.T, link, target string) {
+	t.Helper()
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v: %s", err, out)
+	}
+}
+
+func TestPrepareAndGrants(t *testing.T) {
+	s, svc := openSlot(t)
+	r, err := s.Prepare(true)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	for _, name := range made {
+		wantList(t, r.Path(name), BaseList(svc))
+	}
+	wantGone(t, r.Path(Key))
+	if kp := r.KeyPath(); filepath.Dir(kp) != r.Path(Key) || len(filepath.Base(kp)) != 32 {
+		t.Errorf("KeyPath %s", kp)
+	}
+	if _, err := s.Prepare(false); err == nil {
+		t.Fatal("a second Prepare over the first run's folders succeeded")
+	}
+
+	// Inputs already in work\in before the grant: a file and a subfolder
+	// with a file; they inherit the base list.
+	if err := os.WriteFile(filepath.Join(r.Path(In), "a.txt"), []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(r.Path(In), "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.Path(In), "sub", "b.txt"), []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secretPath, err := r.WriteSecret("token.txt", []byte("not a real secret"))
+	if err != nil {
+		t.Fatalf("WriteSecret: %v", err)
+	}
+	if _, err := r.WriteSecret("other.txt", []byte("x")); err == nil {
+		t.Error("a second secret file was written")
+	}
+	baseFile, _ := inherited(BaseList(svc), false)
+	wantList(t, secretPath, baseFile)
+
+	if err := r.GrantRun(testLogon); err != nil {
+		t.Fatalf("GrantRun: %v", err)
+	}
+	for _, name := range runFolders {
+		wantList(t, r.Path(name), RunList(svc, testLogon))
+	}
+	in := InList(svc, testLogon)
+	inFile, _ := inherited(in, false)
+	inDir, _ := inherited(in, true)
+	wantList(t, r.Path(In), in)
+	wantList(t, filepath.Join(r.Path(In), "a.txt"), inFile)
+	wantList(t, filepath.Join(r.Path(In), "sub"), inDir)
+	wantList(t, filepath.Join(r.Path(In), "sub", "b.txt"), inFile)
+	wantList(t, r.Path(Secret), BaseList(svc))
+	wantList(t, secretPath, baseFile)
+	wantList(t, r.Path(Key), KeyList(svc, testLogon))
+
+	if err := r.RemoveKeyEntry(testLogon); err != nil {
+		t.Fatalf("RemoveKeyEntry: %v", err)
+	}
+	wantList(t, r.Path(Key), BaseList(svc))
+
+	if err := r.GrantSecret(testLogon); err != nil {
+		t.Fatalf("GrantSecret: %v", err)
+	}
+	granted := SecretGranted(svc, testLogon)
+	grantedFile, _ := inherited(granted, false)
+	wantList(t, r.Path(Secret), granted)
+	wantList(t, secretPath, grantedFile)
+
+	if err := r.Revoke(testLogon); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	for _, name := range append(append([]string{}, made...), Key) {
+		wantList(t, r.Path(name), BaseList(svc))
+	}
+	wantList(t, filepath.Join(r.Path(In), "a.txt"), baseFile)
+	baseDir, _ := inherited(BaseList(svc), true)
+	wantList(t, filepath.Join(r.Path(In), "sub"), baseDir)
+	wantList(t, filepath.Join(r.Path(In), "sub", "b.txt"), baseFile)
+	wantList(t, secretPath, baseFile)
+
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	if n := entries(t, s.Path()); len(n) != 0 {
+		t.Fatalf("left after Clear: %v", n)
+	}
+	// The slot is used again.
+	if _, err := s.Prepare(false); err != nil {
+		t.Fatalf("Prepare after Clear: %v", err)
+	}
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+}
+
+func TestGrantRefusals(t *testing.T) {
+	s, svc := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	if err := r.GrantRun("S-1-5-21-1-2-3-1001"); err == nil {
+		t.Error("GrantRun took a SID that is not a logon SID")
+	}
+	if err := r.RemoveKeyEntry(testLogon); err == nil {
+		t.Error("RemoveKeyEntry on a run without key/")
+	}
+	if err := r.GrantSecret(testLogon); err == nil {
+		t.Error("GrantSecret with no secret file written")
+	}
+	for _, bad := range []string{"", ".", "..", "a/b", `a\b`, "con", "COM1.txt", "a:b", "x.", "lpt9"} {
+		if _, err := r.WriteSecret(bad, []byte("x")); err == nil {
+			t.Errorf("WriteSecret took the name %q", bad)
+		}
+	}
+	// A link in work\in is refused, never followed: the target keeps its
+	// list.
+	outside := t.TempDir()
+	before := pathList(t, outside)
+	junction(t, filepath.Join(r.Path(In), "j"), outside)
+	if err := r.GrantRun(testLogon); err == nil {
+		t.Error("GrantRun went over a link in work\\in")
+	}
+	if got := pathList(t, outside); got != before {
+		t.Errorf("the link's target's list changed:\n%s\n%s", before, got)
+	}
+	if err := r.Revoke(testLogon); err == nil {
+		t.Error("Revoke went over a link in work\\in")
+	}
+	// A run folder that became a link is refused.
+	if err := os.Remove(r.Path(Tmp)); err != nil {
+		t.Fatal(err)
+	}
+	junction(t, r.Path(Tmp), outside)
+	r2 := &Run{slot: s}
+	if err := r2.setFolder(Tmp, BaseList(svc), false); err == nil {
+		t.Error("a run folder become a link was set")
+	}
+	if got := pathList(t, outside); got != before {
+		t.Errorf("the link's target's list changed:\n%s\n%s", before, got)
+	}
+}
+
+// Clear never follows a link: each link is removed as itself and its
+// target, outside the slot, is left as it was.
+func TestClearDoesNotFollow(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A junction inside work, a junction in place of tmp, a hard link to
+	// a file outside, a read-only file, a nested tree.
+	junction(t, filepath.Join(r.Path(Work), "j"), outside)
+	if err := os.Remove(r.Path(Tmp)); err != nil {
+		t.Fatal(err)
+	}
+	junction(t, r.Path(Tmp), outside)
+	if err := os.Link(keep, filepath.Join(r.Path(Home), "hard.txt")); err != nil {
+		t.Fatal(err)
+	}
+	ro := filepath.Join(r.Path(AppData), "ro.txt")
+	if err := os.WriteFile(ro, []byte("ro"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	deep := r.Path(LocalAppData)
+	for i := 0; i < 20; i++ {
+		deep = filepath.Join(deep, "d")
+	}
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deep, "f"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinks := symlinksAllowed(t)
+	if symlinks {
+		if err := os.Symlink(outside, filepath.Join(r.Path(Work), "dirlink")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(keep, filepath.Join(r.Path(Out), "filelink")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// key/ made as a junction to the outside folder.
+	junction(t, filepath.Join(s.Path(), Key), outside)
+
+	err = s.Clear()
+	if !errors.Is(err, ErrKeyWasLink) {
+		t.Fatalf("Clear: %v, want key's link named", err)
+	}
+	var left Left
+	if !errors.As(err, &left) || left.Folder != Key {
+		t.Errorf("Clear: %v, want Left{key}", err)
+	}
+	if n := entries(t, s.Path()); len(n) != 0 {
+		t.Fatalf("left after Clear: %v", n)
+	}
+	if b, err := os.ReadFile(keep); err != nil || string(b) != "keep" {
+		t.Fatalf("the file outside: %q, %v", b, err)
+	}
+	if n := entries(t, outside); len(n) != 1 {
+		t.Errorf("outside holds %v, want only keep.txt", n)
+	}
+	if err := s.Clear(); err != nil {
+		t.Errorf("Clear on an empty slot: %v", err)
+	}
+}
+
+func symlinksAllowed(t *testing.T) bool {
+	t.Helper()
+	dir := t.TempDir()
+	err := os.Symlink(dir, filepath.Join(dir, "probe"))
+	if err == nil {
+		return true
+	}
+	if os.Getenv(otherUserEnv) == "1" {
+		t.Fatalf("symbolic links cannot be made here: %v", err)
+	}
+	t.Logf("symbolic links not tried: %v", err)
+	return false
+}
+
+// A file held open by another handle that shares deleting is removed (its
+// name goes at once); one held without sharing deleting is left, the
+// slot stays out of use, and the next Clear removes it.
+func TestClearHeldFile(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(r.Path(Work), "shared.txt")
+	held := filepath.Join(r.Path(Tmp), "held.txt")
+	for _, p := range []string{shared, held} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hs := openPath(t, shared, windows.GENERIC_READ)
+	defer windows.CloseHandle(hs)
+	hh := func() windows.Handle {
+		p, _ := windows.UTF16PtrFromString(held)
+		h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}()
+	err = s.Clear()
+	var left Left
+	if !errors.As(err, &left) || left.Folder != Tmp {
+		t.Fatalf("Clear: %v, want Left{tmp}", err)
+	}
+	wantGone(t, shared)
+	// The open handle still reads the deleted file (said plainly in the
+	// spec: POSIX semantics remove the name, not an open file).
+	var n uint32
+	b := make([]byte, 1)
+	if err := windows.ReadFile(hs, b, &n, nil); err != nil || n != 1 {
+		t.Errorf("reading through the handle held across the delete: %d, %v", n, err)
+	}
+	windows.CloseHandle(hh)
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear after the handle closed: %v", err)
+	}
+	if n := entries(t, s.Path()); len(n) != 0 {
+		t.Fatalf("left after Clear: %v", n)
+	}
+}
+
+// A folder the run made with its own protected list that does not name
+// the service: empty, it is removed through the parent's delete right;
+// with something in it, the service cannot list it, and it is left (the
+// slot stays out of use; the spec's runtime private folder).
+func TestClearPrivateFolder(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(r.Path(Work), "empty")
+	full := filepath.Join(r.Path(Tmp), "full")
+	for _, p := range []string{empty, full} {
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(full, "f"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Nobody named: only the owner's implicit rights stay.
+	for _, p := range []string{empty, full} {
+		setPathList(t, p, "D:P")
+	}
+	err = s.Clear()
+	var left Left
+	if !errors.As(err, &left) || left.Folder != Tmp {
+		t.Fatalf("Clear: %v, want Left{tmp}", err)
+	}
+	wantGone(t, empty)
+	// The test, as the owner, gives the folder back its list; then Clear
+	// removes it.
+	setPathList(t, full, "D:P(A;OICI;FA;;;"+selfSID(t)+")")
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+}
+
+func setPathList(t *testing.T, path, sddl string) {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
