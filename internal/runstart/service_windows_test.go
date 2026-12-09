@@ -339,6 +339,9 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	if err != nil {
 		o.Err = "wait: " + err.Error()
 	}
+	// The program has exited: its marker is written by now.
+	_, rerr = os.Stat(filepath.Join(cwd, "ran.txt"))
+	o.Ran = rerr == nil
 	o.Logon = r.Logon
 	res, err := r.End()
 	if err != nil {
