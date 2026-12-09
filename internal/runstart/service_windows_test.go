@@ -115,6 +115,7 @@ type outcome struct {
 	Facts     programFacts `json:"facts"`
 	Output    string       `json:"output,omitempty"`
 	EntryName string       `json:"entry_name,omitempty"`
+	GoneAfter string       `json:"gone_after,omitempty"`
 	Link      bool         `json:"link,omitempty"`
 	EndErr    string       `json:"end_err,omitempty"`
 	Calls     []string     `json:"calls"`
@@ -309,7 +310,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		o.StationClean = stationClean("")
 		return o
 	}
-	o.EntryName = r.EntryName
+	o.EntryName, o.GoneAfter = r.EntryName, r.GoneAfter.String()
 	out, _ := io.ReadAll(io.LimitReader(r.Output, 1<<16))
 	o.Output = string(out)
 	_ = json.Unmarshal(out, &o.Facts)

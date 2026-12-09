@@ -566,6 +566,10 @@ func creationTime(proc windows.Handle) (windows.Filetime, error) {
 	return c, err
 }
 
+// errStillThere is the launcher's process still open by its id, with
+// its creation time.
+var errStillThere = errors.New("the launcher is still there")
+
 // launcherGone is §2 step 9's check, once the service holds no handle to
 // the launcher: an open of its process id for
 // SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION must fail with
@@ -586,7 +590,7 @@ func launcherGone(pid uint32, created windows.Filetime) error {
 		return fmt.Errorf("reading the creation time of the process with its id: %w", err)
 	}
 	if c == created {
-		return errors.New("the launcher is still there")
+		return errStillThere
 	}
 	return nil
 }
