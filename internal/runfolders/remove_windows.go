@@ -42,6 +42,14 @@ const maxClear = 1 << 16
 // maxErrs bounds how many errors a removal keeps; the rest are counted.
 const maxErrs = 8
 
+// maxTop bounds how many entries of the slot's folder itself a Clear
+// lists (the run folders; chosen).
+const maxTop = 64
+
+// listChunk is how many entries a removal lists at a time before it
+// removes them (chosen).
+const listChunk = 64
+
 // errList keeps the first maxErrs errors and counts the rest; whether
 // any of them was a stop at the budget is kept apart, so ErrIncomplete
 // is never lost to the cap.
@@ -94,7 +102,10 @@ func (s *Slot) clear(budget int) error {
 	if err := s.clearKey(&budget); err != nil {
 		errs.add(Left{Folder: Key, Err: err})
 	}
-	names, err := listNames(s.root, &budget)
+	// The slot's folder holds only what the service made there (the run
+	// folders); its listing is bounded apart and not charged.
+	top := maxTop
+	names, err := listNames(s.root, &top)
 	if err != nil {
 		errs.add(Left{Folder: ".", Err: err})
 		if !errors.Is(err, errTooMany) {
@@ -134,7 +145,7 @@ var keySetBase = setList
 func (s *Slot) clearKey(budget *int) error {
 	var errs errList
 	var first fileIdentity
-	link, known := false, false
+	link, known, changed := false, false, false
 	h, err := ntCreate(s.root, Key, windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, 0, nil)
 	switch {
@@ -156,7 +167,11 @@ func (s *Slot) clearKey(budget *int) error {
 		case attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
 			known = true
 			errs.add(s.keyBase())
-			errs.add(s.emptyKey(budget))
+			same, err := s.emptyKey(budget, first)
+			if !same {
+				changed = true
+			}
+			errs.add(err)
 		default:
 			known = true
 		}
@@ -164,7 +179,6 @@ func (s *Slot) clearKey(budget *int) error {
 	if keyBeforeDelete != nil {
 		keyBeforeDelete() // tests only
 	}
-	changed := false
 	h, err = ntCreate(s.root, Key, windows.DELETE|windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, 0, nil)
 	switch {
@@ -208,33 +222,41 @@ var keyBeforeDelete func()
 
 // emptyKey deletes everything in key/ through a listing open of its own,
 // apart from the open that deletes key/ itself, so the key file goes even
-// when key/ cannot be opened for DELETE.
-func (s *Slot) emptyKey(budget *int) error {
+// when key/ cannot be opened for DELETE. It checks the folder it opened
+// is the one first read (same reports so); one that is not is not
+// emptied, and the DELETE open removes it as itself.
+func (s *Slot) emptyKey(budget *int, first fileIdentity) (same bool, err error) {
 	l, err := ntCreate(s.root, Key, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
 	if err != nil {
-		return fmt.Errorf("opening it to empty it: %w", err)
+		return true, fmt.Errorf("opening it to empty it: %w", err)
 	}
 	defer windows.CloseHandle(l)
 	if err := isFolder(l); err != nil {
-		return err
+		return true, err
 	}
-	return emptyListed(l, 1, budget)
+	if id, err := identityOf(l); err != nil {
+		return true, err
+	} else if id != first {
+		return false, nil
+	}
+	return true, emptyListed(l, 1, budget)
 }
 
-// fileIdentity is an object's volume serial number and file index.
+// fileIdentity is FILE_ID_INFO: the volume serial number and the 128-bit
+// file id, unique on ReFS as well as NTFS.
 type fileIdentity struct {
-	volume uint32
-	index  uint64
+	Volume uint64
+	ID     [16]byte
 }
 
 // identityOf reads the identity of the object open as h.
 func identityOf(h windows.Handle) (fileIdentity, error) {
-	var bi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &bi); err != nil {
+	var id fileIdentity
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id))); err != nil {
 		return fileIdentity{}, fmt.Errorf("reading its identity: %w", err)
 	}
-	return fileIdentity{volume: bi.VolumeSerialNumber, index: uint64(bi.FileIndexHigh)<<32 | uint64(bi.FileIndexLow)}, nil
+	return id, nil
 }
 
 // keyBase sets key/'s list back to BaseList through a no-follow open
@@ -314,19 +336,51 @@ func emptyFolder(h windows.Handle, depth int, budget *int) error {
 	return emptyListed(l, depth, budget)
 }
 
-// emptyListed deletes what it lists in the folder l, up to the budget:
-// past it, it still deletes the names it read, then stops with
-// errTooMany, so each pass makes progress. Otherwise it lists the folder
-// again: it must be empty.
+// emptyListed deletes what is in the folder l, a chunk at a time: it
+// lists at most listChunk entries it has not tried yet, removes each
+// (going down into a folder) before it lists again, and charges the
+// budget one for each entry it tries. So a leaf always goes before more
+// is listed, and each pass at any budget makes progress. Past the budget
+// it stops with errTooMany. An entry that could not be removed is kept
+// apart and not tried again in this pass. At the end the folder must
+// list empty.
 func emptyListed(l windows.Handle, depth int, budget *int) error {
-	names, lerr := listNames(l, budget)
-	if lerr != nil && !errors.Is(lerr, errTooMany) {
-		return lerr
-	}
 	var errs errList
-	errs.add(lerr)
-	for _, name := range names {
-		errs.add(removeEntry(l, name, depth+1, budget))
+	failed := map[string]bool{}
+	for {
+		if *budget <= 0 {
+			errs.add(errTooMany)
+			return errs.err()
+		}
+		// Enough to see past the entries already failed.
+		want := len(failed) + min(listChunk, *budget)
+		n := want
+		names, err := listNames(l, &n)
+		more := errors.Is(err, errTooMany)
+		if err != nil && !more {
+			errs.add(err)
+			return errs.err()
+		}
+		for _, name := range names {
+			if failed[name] {
+				continue
+			}
+			if *budget <= 0 {
+				errs.add(errTooMany) // untried entries are left
+				return errs.err()
+			}
+			*budget--
+			if err := removeEntry(l, name, depth+1, budget); err != nil {
+				failed[name] = true
+				errs.add(err)
+				if errors.Is(err, errTooMany) {
+					return errs.err()
+				}
+			}
+		}
+		if !more {
+			break
+		}
 	}
 	if err := errs.err(); err != nil {
 		return err

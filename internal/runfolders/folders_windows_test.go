@@ -734,6 +734,48 @@ func TestClearProgress(t *testing.T) {
 	}
 }
 
+// A wide folder of non-empty subfolders, one more than the budget:
+// every pass removes some, leaves first, until the slot is empty.
+func TestClearProgressWide(t *testing.T) {
+	const budget = 12
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < budget+1; i++ {
+		d := filepath.Join(r.Path(Work), fmt.Sprintf("d%d", i))
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "f"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subfolders := func() int { return len(entries(t, r.Path(Work))) }
+	before := subfolders()
+	for pass := 1; ; pass++ {
+		err := s.clear(budget)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrIncomplete) {
+			t.Fatalf("pass %d: %v, want ErrIncomplete", pass, err)
+		}
+		now := subfolders()
+		if now >= before {
+			t.Fatalf("pass %d made no progress: %d subfolders, %d before", pass, now, before)
+		}
+		before = now
+		if pass > 20 {
+			t.Fatal("no end after 20 passes")
+		}
+	}
+	if n := entries(t, s.Path()); len(n) != 0 {
+		t.Fatalf("left after the passes: %v", n)
+	}
+}
+
 // ErrIncomplete survives the cap on kept errors.
 func TestErrListKeepsIncomplete(t *testing.T) {
 	var l errList

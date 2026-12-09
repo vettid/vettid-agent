@@ -221,7 +221,7 @@ jobs:
                    TestPrepareRefusesALeftover TestRevokeKey TestGrantRunRefusesAnExistingKey TestGrantSecretRefusals \
                    TestGrantSecretRefusals/a_second_entry TestGrantSecretRefusals/a_hard_link TestGrantRunRefusesAHardLink \
                    TestClearKeyWhenItsListFails TestClearKeyWhenItsListFails/WRITE_DAC_refused \
-                   TestClearKeyWhenItsListFails/the_set_fails TestClearProgress TestErrListKeepsIncomplete \
+                   TestClearKeyWhenItsListFails/the_set_fails TestClearProgress TestClearProgressWide TestErrListKeepsIncomplete \
                    TestClearKeyHeldOpen TestClearKeyReplaced TestClearKeyReplaced/another_folder TestClearKeyReplaced/a_link \
                    TestGrantSecretIdentity TestGrantSecretIdentity/replaced TestGrantSecretIdentity/a_folder \
                    TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths; do
