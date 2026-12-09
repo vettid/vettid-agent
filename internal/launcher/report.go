@@ -67,8 +67,7 @@ type Report struct {
 	CwdEntryKind   string `json:"cwd_entry_kind,omitempty"`
 	CwdEntryNone   string `json:"cwd_entry_none,omitempty"`
 	// CwdListEnded says the launcher read the folder's listing to its
-	// end; with none held, "empty" and "only reparse points" are given
-	// only for such a listing.
+	// end; with none held, "empty" is given only for such a listing.
 	CwdListEnded bool `json:"cwd_list_ended,omitempty"`
 	// ReadOnlyChecked says the read-only check ran (the run asked for
 	// it); WriteGranted is its result: the program's token is granted

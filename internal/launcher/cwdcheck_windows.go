@@ -73,14 +73,15 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 // kind reported, and whose final path's parent is the folder's final
 // path, exactly. The reason and the entry must agree with the report's
 // listability: "not listable" exactly when the folder is not, and an
-// entry only in a listable folder; "empty" and "only reparse points"
-// only for a listing the launcher read to its end. It returns the service's duplicate
-// and the entry's name (from its final path), or 0 with none held.
+// entry only in a listable folder; "empty" only for a listing the
+// launcher read to its end. "Only reparse points" is refused in any
+// report (0.1.8). It returns the service's duplicate and the entry's name
+// (from its final path), or 0 with none held.
 func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, string, error) {
 	switch {
 	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "" && rep.CwdEntryKind == "":
 		switch rep.CwdEntryNone {
-		case NoEntryEmpty, NoEntryOnlyLinks:
+		case NoEntryEmpty:
 			if rep.CwdListable && rep.CwdListEnded {
 				return 0, "", nil
 			}
