@@ -139,6 +139,25 @@ type outcome struct {
 	Logon        string `json:"logon,omitempty"`
 	// Ran says the program's marker is in the working folder.
 	Ran bool `json:"ran"`
+	// HeldAtResume says the held folder had passed to the starter, and
+	// was not closed, when the program's resume was tried; Closes counts
+	// its closes (heldWrap). Tag is the link read's tag on a refusal.
+	HeldAtResume bool   `json:"held_at_resume,omitempty"`
+	Closes       int    `json:"closes,omitempty"`
+	Tag          uint32 `json:"tag,omitempty"`
+}
+
+// recHeld wraps the held folder: it counts the closes, and its link read
+// says "a link" with a fixed tag, so a refusal's carrying of it shows.
+type recHeld struct {
+	heldFolder
+	closes int
+}
+
+func (r *recHeld) BecameLink() (bool, uint32, error) { return true, 0x1234, nil }
+func (r *recHeld) Close() error {
+	r.closes++
+	return r.heldFolder.Close()
 }
 
 // serviceConfig is what the service reads.
@@ -326,6 +345,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 			kept, _ = windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
 		}
 	}
+	var rec *recHeld
 	switch sc.Resume {
 	case "0":
 		programResume = func(th windows.Handle) (uint32, error) {
@@ -335,7 +355,13 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	case "2":
 		programResume = func(windows.Handle) (uint32, error) { return 2, nil }
 	case "err":
-		programResume = func(windows.Handle) (uint32, error) { return 0, errors.New("a test fault") }
+		// The hold has passed to the starter, unclosed, when the resume
+		// is tried; the refusal then releases it once, after the job's end.
+		heldWrap = func(h heldFolder) heldFolder { rec = &recHeld{heldFolder: h}; return rec }
+		programResume = func(windows.Handle) (uint32, error) {
+			o.HeldAtResume = rec != nil && rec.closes == 0
+			return 0, errors.New("a test fault")
+		}
 	}
 	if sc.CtimeFail {
 		launcherCreated = func(windows.Handle) (windows.Filetime, error) {
@@ -353,7 +379,10 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		}
 	}
 	r, err := Start(spec)
-	programResume, launcherCreated, disableCheck = windows.ResumeThread, creationTime, disableVerified
+	programResume, launcherCreated, disableCheck, heldWrap = windows.ResumeThread, creationTime, disableVerified, nil
+	if rec != nil {
+		o.Closes = rec.closes
+	}
 	beforeGoneHook = nil
 	if kept != 0 {
 		windows.CloseHandle(kept)
@@ -366,6 +395,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		if errors.As(err, &e) {
 			o.Step, o.Code, o.Started, o.Pending = e.Step, e.Code, e.Started, e.Pending
 			o.Text, _ = e.Text()
+			o.Link, o.Tag = e.BecameLink, e.Tag
 		}
 		o.Err = err.Error()
 		o.StationClean = stationClean("")
@@ -700,6 +730,10 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		refused(StepProgramResume)
 		if !o.Started {
 			t.Error("not marked started")
+		}
+		if sc.Name == "resume-err" && (!o.HeldAtResume || o.Closes != 1 || !o.Link || o.Tag != 0x1234) {
+			t.Errorf("held at the resume %v, closes %d, link %v %#x; want held, closed once, the link read carried",
+				o.HeldAtResume, o.Closes, o.Link, o.Tag)
 		}
 		return
 	case "resume-2":

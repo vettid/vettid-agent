@@ -564,6 +564,13 @@ type createSpec struct {
 // only.
 func createLauncher(c createSpec) (windows.ProcessInformation, error) {
 	var pi windows.ProcessInformation
+	// The guard first: while an earlier disable is not verified, nothing
+	// of a create is made.
+	assignMu.Lock()
+	defer assignMu.Unlock()
+	if err := assignReady(); err != nil {
+		return pi, err
+	}
 	psa, err := launcher.SecurityAttributes(c.procList)
 	if err != nil {
 		return pi, err
@@ -619,11 +626,6 @@ func createLauncher(c createSpec) (windows.ProcessInformation, error) {
 	si.Flags = windows.STARTF_USESTDHANDLES
 	si.StdInput, si.StdOutput, si.StdErr = in, out, out
 
-	assignMu.Lock()
-	defer assignMu.Unlock()
-	if err := assignReady(); err != nil {
-		return pi, err
-	}
 	if err := setAssignPrimary(true); err != nil {
 		return pi, fmt.Errorf("enabling SeAssignPrimaryTokenPrivilege: %w", err)
 	}

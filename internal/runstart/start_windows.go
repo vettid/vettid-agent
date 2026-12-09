@@ -124,6 +124,10 @@ var (
 	launcherCreated = creationTime
 )
 
+// heldWrap, when set (tests only), wraps the held folder as it passes to
+// the starter, so a test sees that it did, and what is done to it.
+var heldWrap func(heldFolder) heldFolder
+
 // stepEnd is the step of Run.End's error: a pending end, for status and
 // the slot, never a member-facing refusal (Error.Text gives no text).
 const stepEnd = "end"
@@ -152,7 +156,10 @@ type Error struct {
 	// EndResult); for status and the Event Log.
 	BecameLink bool
 	Tag        uint32
-	Err        error
+	// LinkErr is that read's failure, if it failed: BecameLink is then
+	// not known, not false.
+	LinkErr error
+	Err     error
 
 	retry func() error
 }
@@ -371,6 +378,7 @@ type starter struct {
 	// once before its release.
 	link     bool
 	tag      uint32
+	linkErr  error
 	linkRead bool
 	// goneAfter is how long the launcher-gone check took.
 	goneAfter time.Duration
@@ -440,17 +448,7 @@ func Start(s Spec) (*Run, error) {
 		if !errors.As(err, &e) {
 			e = &Error{Step: launcher.StepReport, Err: err}
 		}
-		cerr := st.cleanup()
-		e.BecameLink, e.Tag = st.link, st.tag
-		if cerr != nil {
-			e.Pending = true
-			e.Err = errors.Join(e.Err, cerr)
-			e.retry = func() error {
-				err := st.cleanup()
-				e.BecameLink, e.Tag = st.link, st.tag
-				return err
-			}
-		}
+		st.refused(e)
 		st.log.Warn("run refused", "slot", s.Slot, "step", e.Step, "pending", e.Pending, "err", e.Err)
 		return nil, e
 	}
@@ -458,6 +456,24 @@ func Start(s Spec) (*Run, error) {
 }
 
 func refuse(step string, err error) error { return &Error{Step: step, Err: err} }
+
+// refused runs the cleanup for the refusal e and carries onto e what it
+// found of the held folder; if the cleanup is left pending, e.Finish runs
+// it again and carries that too.
+func (st *starter) refused(e *Error) {
+	carry := func() { e.BecameLink, e.Tag, e.LinkErr = st.link, st.tag, st.linkErr }
+	cerr := st.cleanup()
+	carry()
+	if cerr != nil {
+		e.Pending = true
+		e.Err = errors.Join(e.Err, cerr)
+		e.retry = func() error {
+			err := st.cleanup()
+			carry()
+			return err
+		}
+	}
+}
 
 // watchdog ends the job at deadline unless stopped first; stop returns
 // only once the watchdog can no longer act.
@@ -830,7 +846,11 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	// From here the program's handle and the held folder are the
 	// starter's: a refusal releases them as Run.End does, once the job's
 	// end is confirmed (and the check's worker has returned).
-	st.proc, st.held = proc, held
+	var hf heldFolder = held
+	if heldWrap != nil {
+		hf = heldWrap(hf) // tests only
+	}
+	st.proc, st.held = proc, hf
 	keepProc = true
 	if s.Way == WayFile {
 		if err := s.Folders.GrantSecret(st.logon); err != nil {
@@ -860,8 +880,8 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	st.pipes.inW = 0
 	run := &Run{
 		PID: rep.PID, Output: os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)),
-		EntryName: held.EntryName(), Logon: st.logon, GoneAfter: st.goneAfter,
-		job: st.job, proc: proc, held: held, checked: checked,
+		EntryName: hf.EntryName(), Logon: st.logon, GoneAfter: st.goneAfter,
+		job: st.job, proc: proc, held: hf, checked: checked,
 		ws: st.ws, desk: st.desk,
 	}
 	// Handed to the Run.
@@ -904,7 +924,7 @@ func (st *starter) cleanup() error {
 	// the job's end is confirmed and the worker has returned.
 	if st.job == 0 && st.checked == nil {
 		if st.held != nil && !st.linkRead {
-			st.link, st.tag, _ = st.held.BecameLink()
+			st.link, st.tag, st.linkErr = st.held.BecameLink()
 			st.linkRead = true
 		}
 		if st.held != nil {

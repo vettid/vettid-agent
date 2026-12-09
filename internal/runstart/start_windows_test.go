@@ -188,14 +188,15 @@ func TestCleanupKeepsTheProgramUntilTheWorker(t *testing.T) {
 
 // fakeHeld records the order of what is done to a held folder.
 type fakeHeld struct {
-	link   bool
-	tag    uint32
-	events []string
+	link    bool
+	tag     uint32
+	linkErr error
+	events  []string
 }
 
 func (f *fakeHeld) BecameLink() (bool, uint32, error) {
 	f.events = append(f.events, "link")
-	return f.link, f.tag, nil
+	return f.link, f.tag, f.linkErr
 }
 func (f *fakeHeld) EntryName() string { return "f.txt" }
 func (f *fakeHeld) Close() error {
@@ -337,5 +338,67 @@ func TestEndErrorHasNoText(t *testing.T) {
 	e := Error{Step: stepEnd, Started: true, Pending: true}
 	if got, ok := e.Text(); got != "" || ok {
 		t.Errorf("Text() = %q, %v", got, ok)
+	}
+}
+
+// TestRefusedCarriesTheLink: a refusal's cleanup carries the held
+// folder's link read onto the Error, at once, and, when it was left
+// pending, after Finish; a failed read is carried as LinkErr, with the
+// folder closed once.
+func TestRefusedCarriesTheLink(t *testing.T) {
+	saved := workerWait
+	workerWait = 50 * time.Millisecond
+	defer func() { workerWait = saved }()
+
+	// At once.
+	held := &fakeHeld{link: true, tag: 0x1234}
+	st := &starter{held: held}
+	e := &Error{Step: StepCwdAfterResume, Started: true, Err: errors.New("x")}
+	st.refused(e)
+	if e.Pending || !e.BecameLink || e.Tag != 0x1234 {
+		t.Errorf("at once: pending %v, link %v, tag %#x", e.Pending, e.BecameLink, e.Tag)
+	}
+
+	// Pending, then after Finish.
+	worker := make(chan struct{})
+	held = &fakeHeld{link: true, tag: 0x5678}
+	st = &starter{held: held, checked: worker}
+	e = &Error{Step: StepCwdAfterResume, Started: true, Err: errors.New("x")}
+	st.refused(e)
+	if !e.Pending || e.BecameLink || held.events != nil {
+		t.Fatalf("with the worker running: pending %v, link %v, events %v", e.Pending, e.BecameLink, held.events)
+	}
+	close(worker)
+	if err := e.Finish(); err != nil || e.Pending || !e.BecameLink || e.Tag != 0x5678 {
+		t.Errorf("after Finish: %v, pending %v, link %v, tag %#x", err, e.Pending, e.BecameLink, e.Tag)
+	}
+
+	// A failed read.
+	readErr := errors.New("a failed read")
+	held = &fakeHeld{linkErr: readErr}
+	st = &starter{held: held}
+	e = &Error{Step: StepProgramResume, Err: errors.New("x")}
+	st.refused(e)
+	if !errors.Is(e.LinkErr, readErr) || e.BecameLink {
+		t.Errorf("a failed read: link %v, err %v", e.BecameLink, e.LinkErr)
+	}
+	if want := []string{"link", "close"}; !slices.Equal(held.events, want) {
+		t.Errorf("events %v, want %v", held.events, want)
+	}
+}
+
+// TestCreateLauncherGuard: while a disable after an earlier create is not
+// verified, createLauncher itself refuses, before anything is made.
+func TestCreateLauncherGuard(t *testing.T) {
+	saved := disableCheck
+	defer func() { disableCheck = saved; assignHeld = false }()
+	disableErr := errors.New("not verified")
+	disableCheck = func() error { return disableErr }
+	assignMu.Lock()
+	assignHeld = true
+	assignMu.Unlock()
+	pi, err := createLauncher(createSpec{})
+	if !errors.Is(err, disableErr) || pi.Process != 0 {
+		t.Errorf("createLauncher: %v, process %#x; want the guard's refusal", err, pi.Process)
 	}
 }
