@@ -180,6 +180,29 @@ jobs:
       # as a runner, in five variants. It registers a throwaway service and two
       # users, checks what is known, prints what the service recorded, and
       # removes them.
+      # A run's start by the service (AGENT-PLAN A3.10c, part 2b), in a
+      # throwaway service holding SeChangeNotifyPrivilege and
+      # SeAssignPrimaryTokenPrivilege only, against a throwaway runner.
+      # The step fails unless each named test passed.
+      - name: run start in a service, verbose
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/runstart | tee "$RUNNER_TEMP/runstart.txt"
+          for t in TestClass TestMemberText TestStartRefusesAnIncompleteSpec TestErrorText TestErrorFinish TestStartInService \
+                   TestStartInService/plain TestStartInService/env TestStartInService/stdin TestStartInService/file \
+                   TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
+                   TestStartInService/bad-password TestStartInService/held-launcher \
+                   TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
+                   TestStartInService/ctime-fail TestStartInService/disable-fail TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
+                   TestRefusedCarriesTheLink TestCreateLauncherGuard \
+                   TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
+                   TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runstart.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: service account probe, verbose
         if: runner.os == 'Windows'
         shell: bash

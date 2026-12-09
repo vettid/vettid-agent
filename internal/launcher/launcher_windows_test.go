@@ -111,7 +111,7 @@ func programMain() int {
 	} else {
 		f.User = u.User.Sid.String()
 	}
-	if s, err := logonSID(tok); err != nil {
+	if s, err := LogonSID(tok); err != nil {
 		fail("logon SID", err)
 	} else {
 		f.LogonSID = s
@@ -134,12 +134,12 @@ func programMain() int {
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.READ_CONTROL|windows.TOKEN_QUERY, &own); err != nil {
 		fail("own token", err)
 	} else {
-		if l, err := objectList(windows.Handle(own)); err != nil {
+		if l, err := ObjectList(windows.Handle(own)); err != nil {
 			fail("token list", err)
 		} else {
 			f.TokenList = l
 		}
-		if l, err := defaultList(own); err != nil {
+		if l, err := DefaultList(own); err != nil {
 			fail("default list", err)
 		} else {
 			f.DefaultList = l
@@ -397,7 +397,7 @@ func newWorld(t *testing.T) *world {
 	w.tok = logon(t, acct.Name, pw)
 	clear(pw)
 	t.Cleanup(func() { w.tok.Close() })
-	if w.logon, err = logonSID(w.tok); err != nil {
+	if w.logon, err = LogonSID(w.tok); err != nil {
 		t.Fatal(err)
 	}
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -407,7 +407,7 @@ func newWorld(t *testing.T) *world {
 	w.service = u.User.Sid.String()
 	// §2 step 4: the launcher's default list, the logon SID's entry kept.
 	def := fmt.Sprintf("D:(A;;GA;;;%s)(A;;GA;;;SY)(A;;0x121001;;;%s)(A;;0x100000;;;OW)", w.logon, w.service)
-	if err := setDefaultList(w.tok, def); err != nil {
+	if err := SetDefaultList(w.tok, def); err != nil {
 		t.Fatalf("the default list: %v", err)
 	}
 
@@ -473,7 +473,7 @@ func logon(t *testing.T, name string, pw []byte) windows.Token {
 
 func (w *world) mkdir(path, sddl string) {
 	w.t.Helper()
-	sa, err := securityAttributes(sddl)
+	sa, err := SecurityAttributes(sddl)
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -485,7 +485,7 @@ func (w *world) mkdir(path, sddl string) {
 
 func (w *world) mkfile(path, sddl string) {
 	w.t.Helper()
-	sa, err := securityAttributes(sddl)
+	sa, err := SecurityAttributes(sddl)
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -517,7 +517,7 @@ type pipeServer struct {
 func (w *world) pipe(inbound bool, sddl string) *pipeServer {
 	w.t.Helper()
 	name := `\\.\pipe\vettid-run-` + randHex(w.t, 8)
-	sa, err := securityAttributes(sddl)
+	sa, err := SecurityAttributes(sddl)
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -737,8 +737,8 @@ func (w *world) start(o runOpts) *launch {
 		_ = windows.TerminateProcess(l.pi.Process, 1)
 		t.Fatalf("reading the launcher's token: %v", err)
 	}
-	ls, lerr := logonSID(lt)
-	dl, derr := defaultList(lt)
+	ls, lerr := LogonSID(lt)
+	dl, derr := DefaultList(lt)
 	lt.Close()
 	if lerr != nil || derr != nil || ls != w.logon {
 		_ = windows.TerminateProcess(l.pi.Process, 1)
@@ -949,9 +949,9 @@ func (w *world) finishAfter(l *launch, after func()) programFacts {
 		h    windows.Handle
 		want string
 	}{{"process", proc, ProgramProcessList(w.logon, w.service)}, {"first thread", th, ProgramThreadList(w.logon, w.service)}} {
-		got, err := objectList(c.h)
-		want, werr := normalList(c.want)
-		if err != nil || werr != nil || !sameList(got, want) {
+		got, err := ObjectList(c.h)
+		want, werr := NormalList(c.want)
+		if err != nil || werr != nil || !SameList(got, want) {
 			t.Errorf("the program's %s list: %s, %v; want %s, %v", c.what, got, err, want, werr)
 		}
 	}
@@ -1035,10 +1035,10 @@ func TestLaunch(t *testing.T) {
 	if !f.ConsoleDeny || !f.LocalEnabled {
 		t.Errorf("CONSOLE LOGON deny-only %v, LOCAL enabled %v", f.ConsoleDeny, f.LocalEnabled)
 	}
-	if want := mustNormal(t, ProgramTokenList(w.logon)); !sameList(f.TokenList, want) {
+	if want := mustNormal(t, ProgramTokenList(w.logon)); !SameList(f.TokenList, want) {
 		t.Errorf("the program's token list %s, want %s", f.TokenList, want)
 	}
-	if want := mustNormal(t, ProgramDefaultList(w.logon, w.service)); !sameList(f.DefaultList, want) {
+	if want := mustNormal(t, ProgramDefaultList(w.logon, w.service)); !SameList(f.DefaultList, want) {
 		t.Errorf("the program's default list %s, want %s", f.DefaultList, want)
 	}
 	if !strings.EqualFold(strings.TrimRight(f.Cwd, `\`), w.work) {
@@ -1100,7 +1100,7 @@ func TestLaunchKeyFile(t *testing.T) {
 	if f.KeyOwner != w.runner {
 		t.Errorf("the key file's owner %s, want the runner %s", f.KeyOwner, w.runner)
 	}
-	if want := mustNormal(t, KeyFileList(w.runner)); !sameList(f.KeyList, want) {
+	if want := mustNormal(t, KeyFileList(w.runner)); !SameList(f.KeyList, want) {
 		t.Errorf("the key file's list %s, want %s", f.KeyList, want)
 	}
 	if f.SecretPresent {
@@ -1109,7 +1109,7 @@ func TestLaunchKeyFile(t *testing.T) {
 }
 
 func mustNormal(t *testing.T, sddl string) string {
-	s, err := normalList(sddl)
+	s, err := NormalList(sddl)
 	if err != nil {
 		t.Fatal(err)
 	}
