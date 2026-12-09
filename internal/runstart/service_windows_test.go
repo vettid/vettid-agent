@@ -115,7 +115,6 @@ type outcome struct {
 	Facts     programFacts `json:"facts"`
 	Output    string       `json:"output,omitempty"`
 	EntryName string       `json:"entry_name,omitempty"`
-	GoneAfter string       `json:"gone_after,omitempty"`
 	Link      bool         `json:"link,omitempty"`
 	EndErr    string       `json:"end_err,omitempty"`
 	Calls     []string     `json:"calls"`
@@ -175,24 +174,6 @@ type testService struct{ c serviceConfig }
 
 func (s *testService) Execute(_ []string, _ <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
 	st <- svc.Status{State: svc.Running}
-	// Before a refusal at the launcher-gone check, the outer test sweeps
-	// for what holds the launcher (it alone can: an administrator with
-	// SeDebugPrivilege).
-	stillThereHook = func(pid, tid uint32, releases string) {
-		still, swept := filepath.Join(s.c.Dir, "still.txt"), filepath.Join(s.c.Dir, "swept.txt")
-		_ = os.WriteFile(still, []byte(fmt.Sprint(pid, tid)), 0o600)
-		defer func() {
-			// After the sweep: release the service's objects one by one.
-			_ = os.WriteFile(filepath.Join(s.c.Dir, fmt.Sprintf("releases-%d.txt", pid)), []byte(releases), 0o600)
-		}()
-		for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			if _, err := os.Stat(swept); err == nil {
-				break
-			}
-		}
-		_ = os.Remove(still)
-		_ = os.Remove(swept)
-	}
 	var out []outcome
 	for _, sc := range s.c.Scenarios {
 		out = append(out, runScenario(s.c, sc))
@@ -328,7 +309,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		o.StationClean = stationClean("")
 		return o
 	}
-	o.EntryName, o.GoneAfter = r.EntryName, r.GoneAfter.String()
+	o.EntryName = r.EntryName
 	out, _ := io.ReadAll(io.LimitReader(r.Output, 1<<16))
 	o.Output = string(out)
 	_ = json.Unmarshal(out, &o.Facts)
@@ -570,17 +551,9 @@ func TestStartInService(t *testing.T) {
 		t.Fatalf("starting the service: %v", err)
 	}
 	var rec []byte
-	swept := ""
-	for end := time.Now().Add(5 * time.Minute); ; time.Sleep(50 * time.Millisecond) {
+	for end := time.Now().Add(5 * time.Minute); ; time.Sleep(200 * time.Millisecond) {
 		if rec, err = os.ReadFile(c.Out); err == nil && len(rec) > 0 {
 			break
-		}
-		if b, err := os.ReadFile(filepath.Join(dir, "still.txt")); err == nil && len(b) > 0 && string(b) != swept {
-			swept = string(b)
-			var pid, tid uint32
-			_, _ = fmt.Sscan(swept, &pid, &tid)
-			t.Logf("the launcher %d is still there; its holders: %s; its first thread %d: %s", pid, holders(pid), tid, threadHolders(tid))
-			_ = os.WriteFile(filepath.Join(dir, "swept.txt"), []byte("1"), 0o600)
 		}
 		if time.Now().After(end) {
 			st, _ := s.Query()
@@ -588,12 +561,6 @@ func TestStartInService(t *testing.T) {
 		}
 	}
 	t.Logf("service %s, runner %s:\n%s", name, c.RunnerSID, rec)
-	if m, _ := filepath.Glob(filepath.Join(dir, "releases-*.txt")); len(m) > 0 {
-		for _, f := range m {
-			b, _ := os.ReadFile(f)
-			t.Logf("%s: %s", filepath.Base(f), b)
-		}
-	}
 	var out []outcome
 	if err := json.Unmarshal(rec, &out); err != nil {
 		t.Fatal(err)
@@ -677,196 +644,6 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 			t.Errorf("a value reached a program that has none: %+v", o.Facts)
 		}
 	}
-}
-
-// holders sweeps the system's handles for those to the process pid
-// (SystemExtendedHandleInformation, with SeDebugPrivilege enabled) and
-// names each holder's process, handle value and access.
-func holders(pid uint32) string {
-	var tok windows.Token
-	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err == nil {
-		var luid windows.LUID
-		if windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr("SeDebugPrivilege"), &luid) == nil {
-			tp := windows.Tokenprivileges{PrivilegeCount: 1}
-			tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
-			_ = windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil)
-		}
-		tok.Close()
-	}
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return "opening it: " + err.Error()
-	}
-	defer windows.CloseHandle(h)
-	// One of this process's own thread handles, open before the sweep,
-	// gives the thread type's index.
-	th, err := windows.OpenThread(windows.THREAD_QUERY_LIMITED_INFORMATION, false, windows.GetCurrentThreadId())
-	if err != nil {
-		return "opening this thread: " + err.Error()
-	}
-	defer windows.CloseHandle(th)
-	type entry struct {
-		Object, PID, Handle uintptr
-		Access              uint32
-		BackTrace, TypeIdx  uint16
-		Attributes, Reserve uint32
-	}
-	var buf []byte
-	for n := uint32(1 << 22); ; n *= 2 {
-		buf = make([]byte, n)
-		var ret uint32
-		err := windows.NtQuerySystemInformation(64 /* SystemExtendedHandleInformation */, unsafe.Pointer(&buf[0]), n, &ret)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, windows.STATUS_INFO_LENGTH_MISMATCH) || n > 1<<28 {
-			return "the sweep: " + err.Error()
-		}
-	}
-	count := *(*uintptr)(unsafe.Pointer(&buf[0]))
-	entries := unsafe.Slice((*entry)(unsafe.Pointer(&buf[2*unsafe.Sizeof(uintptr(0))])), count)
-	self := uintptr(windows.GetCurrentProcessId())
-	var obj uintptr
-	for _, e := range entries {
-		if e.PID == self && e.Handle == uintptr(h) {
-			obj = e.Object
-		}
-	}
-	if obj == 0 {
-		return fmt.Sprintf("its object address not found among %d handles", count)
-	}
-	var found []string
-	for _, e := range entries {
-		if e.Object != obj || (e.PID == self && e.Handle == uintptr(h)) {
-			continue
-		}
-		name := "?"
-		if p, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(e.PID)); err == nil {
-			b := make([]uint16, windows.MAX_PATH)
-			n := uint32(len(b))
-			if windows.QueryFullProcessImageName(p, 0, &b[0], &n) == nil {
-				name = windows.UTF16ToString(b[:n])
-			}
-			windows.CloseHandle(p)
-		}
-		found = append(found, fmt.Sprintf("pid %d (%s) handle %#x access %#x", e.PID, name, e.Handle, e.Access))
-	}
-	// Handles to the launcher's threads: each live thread object keeps
-	// its process. A thread handle's type index is read from one of this
-	// process's own; every thread handle elsewhere is duplicated here and
-	// asked for its process id.
-	var threadType uint16
-	for _, e := range entries {
-		if e.PID == self && e.Handle == uintptr(th) {
-			threadType = e.TypeIdx
-		}
-	}
-	owners := map[uintptr]windows.Handle{}
-	defer func() {
-		for _, p := range owners {
-			if p != 0 {
-				windows.CloseHandle(p)
-			}
-		}
-	}()
-	checked := 0
-	for _, e := range entries {
-		if e.TypeIdx != threadType || e.PID == self || threadType == 0 {
-			continue
-		}
-		src, ok := owners[e.PID]
-		if !ok {
-			src, _ = windows.OpenProcess(windows.PROCESS_DUP_HANDLE, false, uint32(e.PID))
-			owners[e.PID] = src
-		}
-		if src == 0 {
-			continue
-		}
-		var d windows.Handle
-		if windows.DuplicateHandle(src, windows.Handle(e.Handle), windows.CurrentProcess(), &d, windows.THREAD_QUERY_LIMITED_INFORMATION, false, 0) != nil {
-			continue
-		}
-		checked++
-		p, err := processIDOfThread(d)
-		windows.CloseHandle(d)
-		if err == nil && p == pid {
-			name := "?"
-			if q, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(e.PID)); err == nil {
-				b := make([]uint16, windows.MAX_PATH)
-				n := uint32(len(b))
-				if windows.QueryFullProcessImageName(q, 0, &b[0], &n) == nil {
-					name = windows.UTF16ToString(b[:n])
-				}
-				windows.CloseHandle(q)
-			}
-			found = append(found, fmt.Sprintf("a thread handle in pid %d (%s) handle %#x access %#x", e.PID, name, e.Handle, e.Access))
-		}
-	}
-	if len(found) == 0 {
-		return fmt.Sprintf("none found among %d handles (%d thread handles checked)", count, checked)
-	}
-	return strings.Join(found, "; ")
-}
-
-// threadHolders sweeps the system's handles for those to the thread tid
-// by its object's address (so a protected process's handles count too),
-// and names each holder.
-func threadHolders(tid uint32) string {
-	th, err := windows.OpenThread(windows.THREAD_QUERY_LIMITED_INFORMATION, false, tid)
-	if err != nil {
-		return "opening it: " + err.Error()
-	}
-	defer windows.CloseHandle(th)
-	type entry struct {
-		Object, PID, Handle uintptr
-		Access              uint32
-		BackTrace, TypeIdx  uint16
-		Attributes, Reserve uint32
-	}
-	var buf []byte
-	for n := uint32(1 << 22); ; n *= 2 {
-		buf = make([]byte, n)
-		var ret uint32
-		err := windows.NtQuerySystemInformation(64, unsafe.Pointer(&buf[0]), n, &ret)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, windows.STATUS_INFO_LENGTH_MISMATCH) || n > 1<<28 {
-			return "the sweep: " + err.Error()
-		}
-	}
-	count := *(*uintptr)(unsafe.Pointer(&buf[0]))
-	entries := unsafe.Slice((*entry)(unsafe.Pointer(&buf[2*unsafe.Sizeof(uintptr(0))])), count)
-	self := uintptr(windows.GetCurrentProcessId())
-	var obj uintptr
-	for _, e := range entries {
-		if e.PID == self && e.Handle == uintptr(th) {
-			obj = e.Object
-		}
-	}
-	if obj == 0 {
-		return "its object address not found"
-	}
-	var found []string
-	for _, e := range entries {
-		if e.Object != obj || (e.PID == self && e.Handle == uintptr(th)) {
-			continue
-		}
-		name := "?"
-		if p, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(e.PID)); err == nil {
-			b := make([]uint16, windows.MAX_PATH)
-			n := uint32(len(b))
-			if windows.QueryFullProcessImageName(p, 0, &b[0], &n) == nil {
-				name = windows.UTF16ToString(b[:n])
-			}
-			windows.CloseHandle(p)
-		}
-		found = append(found, fmt.Sprintf("pid %d (%s) handle %#x access %#x", e.PID, name, e.Handle, e.Access))
-	}
-	if len(found) == 0 {
-		return "no handle found"
-	}
-	return strings.Join(found, "; ")
 }
 
 // removeService stops and deletes the service, and removes the profile

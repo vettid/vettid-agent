@@ -136,8 +136,6 @@ type Run struct {
 	Output *os.File
 	// EntryName is the held entry's name, for status, or "".
 	EntryName string
-	// GoneAfter is how long the launcher-gone check took, for logs.
-	GoneAfter time.Duration
 
 	job      windows.Handle
 	proc     windows.Handle
@@ -255,41 +253,6 @@ type starter struct {
 	secret  *runPipe
 	pi      windows.ProcessInformation
 	record  bool // a durable record that is not cleared
-	// goneAfter is how long the launcher-gone check took.
-	goneAfter time.Duration
-}
-
-// goneWait bounds the launcher-gone check (chosen; not in the spec): a
-// launcher whose process object is still open by its id with the same
-// creation time is read again every 10 ms for this long, for a holder
-// the system releases just after the exit; then the run is refused as
-// "the lock". Any other result refuses at once.
-const goneWait = 2 * time.Second
-
-// stillThereHook, when set (tests only), is called with the launcher's
-// process id and first thread's id before a refusal at the launcher-gone check, so a test can
-// look for what holds it.
-var stillThereHook func(pid, tid uint32, releases string)
-
-// releases (tests only) closes, one at a time, what the service holds
-// of the run that could keep the launcher's process object, and reads
-// the launcher-gone check after each: which release lets it go.
-func (st *starter) releases(pid uint32, created windows.Filetime) string {
-	out := ""
-	try := func(name string, f func()) {
-		f()
-		err := launcherGone(pid, created)
-		out += fmt.Sprintf("%s: %v; ", name, err)
-	}
-	try("none", func() {})
-	try("report pipe", func() { st.report.close() })
-	try("secret pipe", func() { st.secret.close() })
-	try("output pipes", func() { st.pipes.close() })
-	try("desktop", func() { _ = closeDesktop(st.desk); st.desk = 0 })
-	try("station entry", func() { _ = stationEntrySet(st.ws, st.logon, true); st.stEntry = false })
-	try("job ended", func() { _ = endJob(st.job, 5*time.Second) })
-	try("job closed", func() { windows.CloseHandle(st.job); st.job = 0 })
-	return out
 }
 
 // Start starts the run (AGENT-SEPARATE-ACCOUNT §2 steps 1 to 9, the late
@@ -500,24 +463,18 @@ func (st *starter) start() (*Run, error) {
 	if err := windows.GetExitCodeProcess(pi.Process, &exit); err != nil || exit != 0 {
 		return nil, refuse(StepLauncherExit, fmt.Errorf("the launcher's exit code %d, %v", exit, err))
 	}
+	// The run pipes' server ends keep a reference to their client's
+	// process (measured: with the report pipe open, the exited launcher
+	// stayed openable by its id with no handle to it anywhere; closing
+	// the pipe let it go), so they are closed with the launcher's handles.
+	st.report.close()
+	st.secret.close()
 	windows.CloseHandle(pi.Thread)
 	windows.CloseHandle(pi.Process)
 	st.pi.Thread, st.pi.Process = 0, 0
-	goneStart := time.Now()
-	for {
-		err := launcherGone(pi.ProcessId, created)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, errStillThere) || time.Since(goneStart) > goneWait {
-			if stillThereHook != nil {
-				stillThereHook(pi.ProcessId, pi.ThreadId, st.releases(pi.ProcessId, created)) // tests only
-			}
-			return nil, refuse(StepLauncherGone, fmt.Errorf("%w (after %v)", err, time.Since(goneStart).Round(time.Millisecond)))
-		}
-		time.Sleep(10 * time.Millisecond)
+	if err := launcherGone(pi.ProcessId, created); err != nil {
+		return nil, refuse(StepLauncherGone, err)
 	}
-	st.goneAfter = time.Since(goneStart)
 	if s.Way == WayKey && s.Folders != nil {
 		if err := s.Folders.RemoveKeyEntry(st.logon); err != nil {
 			return nil, refuse(StepKeyEntry, err)
@@ -666,8 +623,8 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	st.pipes.inW = 0
 	run := &Run{
 		PID: rep.PID, Output: os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)),
-		EntryName: held.EntryName(), GoneAfter: st.goneAfter,
-		job: st.job, proc: proc, held: held, checked: checked,
+		EntryName: held.EntryName(),
+		job:       st.job, proc: proc, held: held, checked: checked,
 		ws: st.ws, desk: st.desk, logon: st.logon,
 	}
 	// Handed to the Run.
