@@ -734,8 +734,64 @@ func holders(pid uint32) string {
 		}
 		found = append(found, fmt.Sprintf("pid %d (%s) handle %#x access %#x", e.PID, name, e.Handle, e.Access))
 	}
+	// Handles to the launcher's threads: each live thread object keeps
+	// its process. A thread handle's type index is read from one of this
+	// process's own; every thread handle elsewhere is duplicated here and
+	// asked for its process id.
+	th, err := windows.OpenThread(windows.THREAD_QUERY_LIMITED_INFORMATION, false, windows.GetCurrentThreadId())
+	if err != nil {
+		return strings.Join(append(found, "own thread: "+err.Error()), "; ")
+	}
+	defer windows.CloseHandle(th)
+	var threadType uint16
+	for _, e := range entries {
+		if e.PID == self && e.Handle == uintptr(th) {
+			threadType = e.TypeIdx
+		}
+	}
+	owners := map[uintptr]windows.Handle{}
+	defer func() {
+		for _, p := range owners {
+			if p != 0 {
+				windows.CloseHandle(p)
+			}
+		}
+	}()
+	checked := 0
+	for _, e := range entries {
+		if e.TypeIdx != threadType || e.PID == self || threadType == 0 {
+			continue
+		}
+		src, ok := owners[e.PID]
+		if !ok {
+			src, _ = windows.OpenProcess(windows.PROCESS_DUP_HANDLE, false, uint32(e.PID))
+			owners[e.PID] = src
+		}
+		if src == 0 {
+			continue
+		}
+		var d windows.Handle
+		if windows.DuplicateHandle(src, windows.Handle(e.Handle), windows.CurrentProcess(), &d, windows.THREAD_QUERY_LIMITED_INFORMATION, false, 0) != nil {
+			continue
+		}
+		checked++
+		p, err := processIDOfThread(d)
+		windows.CloseHandle(d)
+		if err == nil && p == pid {
+			name := "?"
+			if q, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(e.PID)); err == nil {
+				b := make([]uint16, windows.MAX_PATH)
+				n := uint32(len(b))
+				if windows.QueryFullProcessImageName(q, 0, &b[0], &n) == nil {
+					name = windows.UTF16ToString(b[:n])
+				}
+				windows.CloseHandle(q)
+			}
+			found = append(found, fmt.Sprintf("a thread handle in pid %d (%s) handle %#x access %#x", e.PID, name, e.Handle, e.Access))
+		}
+	}
 	if len(found) == 0 {
-		return fmt.Sprintf("none found among %d handles", count)
+		return fmt.Sprintf("none found among %d handles (%d thread handles checked)", count, checked)
 	}
 	return strings.Join(found, "; ")
 }
