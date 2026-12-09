@@ -170,7 +170,7 @@ func (l *run) steps() int {
 	if !l.step(StepTokenOpen, windows.OpenProcessToken(windows.CurrentProcess(), ownTokenRights, &l.own)) {
 		return ExitFailed
 	}
-	logon, err := logonSID(l.own)
+	logon, err := LogonSID(l.own)
 	if !l.step(StepLogonSID, err) {
 		return ExitFailed
 	}
@@ -188,7 +188,7 @@ func (l *run) steps() int {
 	if !l.step(StepRestrictedToken, err) {
 		return ExitFailed
 	}
-	if !l.step(StepProgramDefault, setDefaultList(l.restricted, ProgramDefaultList(logon, l.c.ServiceSID))) {
+	if !l.step(StepProgramDefault, SetDefaultList(l.restricted, ProgramDefaultList(logon, l.c.ServiceSID))) {
 		return ExitFailed
 	}
 	if !l.step(StepProgramTokenList, setObjectList(windows.Handle(l.restricted), ProgramTokenList(logon))) {
@@ -371,11 +371,11 @@ func (l *run) secret() error {
 // creation, only its standard handles inherited, in the held folder's
 // final path, with the environment built.
 func (l *run) start(logon string) error {
-	psa, err := securityAttributes(ProgramProcessList(logon, l.c.ServiceSID))
+	psa, err := SecurityAttributes(ProgramProcessList(logon, l.c.ServiceSID))
 	if err != nil {
 		return fmt.Errorf("the process list: %w", err)
 	}
-	tsa, err := securityAttributes(ProgramThreadList(logon, l.c.ServiceSID))
+	tsa, err := SecurityAttributes(ProgramThreadList(logon, l.c.ServiceSID))
 	if err != nil {
 		return fmt.Errorf("the thread list: %w", err)
 	}
@@ -508,8 +508,8 @@ func readAll(h windows.Handle, limit int) ([]byte, error) {
 	}
 }
 
-// logonSID is the token's one logon SID (S-1-5-5-x-y).
-func logonSID(tok windows.Token) (string, error) {
+// LogonSID is the token's one logon SID (S-1-5-5-x-y).
+func LogonSID(tok windows.Token) (string, error) {
 	g, err := tok.GetTokenGroups()
 	if err != nil {
 		return "", err
@@ -623,18 +623,18 @@ func setObjectList(h windows.Handle, sddl string) error {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, a, nil); err != nil {
 		return fmt.Errorf("SetSecurityInfo: %w", err)
 	}
-	got, err := objectList(h)
+	got, err := ObjectList(h)
 	if err != nil {
 		return err
 	}
-	if want, err := normalList(sddl); err != nil || !sameList(got, want) {
+	if want, err := NormalList(sddl); err != nil || !SameList(got, want) {
 		return fmt.Errorf("the list reads back as %s", got)
 	}
 	return nil
 }
 
-// objectList reads a kernel object's list in normal form.
-func objectList(h windows.Handle) (string, error) {
+// ObjectList reads a kernel object's list in normal form.
+func ObjectList(h windows.Handle) (string, error) {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return "", fmt.Errorf("GetSecurityInfo: %w", err)
@@ -642,8 +642,8 @@ func objectList(h windows.Handle) (string, error) {
 	return listOf(sd)
 }
 
-// normalList is the SDDL's list in normal form.
-func normalList(sddl string) (string, error) {
+// NormalList is the SDDL's list in normal form.
+func NormalList(sddl string) (string, error) {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return "", err
@@ -685,12 +685,12 @@ func listOf(sd *windows.SECURITY_DESCRIPTOR) (string, error) {
 	return str, nil
 }
 
-// sameList reports whether two lists in normal form are the same; an
+// SameList reports whether two lists in normal form are the same; an
 // empty one (a failed read) is never the same as anything.
-func sameList(got, want string) bool { return got != "" && got == want }
+func SameList(got, want string) bool { return got != "" && got == want }
 
-// setDefaultList sets tok's default access list to the SDDL's.
-func setDefaultList(tok windows.Token, sddl string) error {
+// SetDefaultList sets tok's default access list to the SDDL's.
+func SetDefaultList(tok windows.Token, sddl string) error {
 	a, err := dacl(sddl)
 	if err != nil {
 		return err
@@ -699,18 +699,18 @@ func setDefaultList(tok windows.Token, sddl string) error {
 	if err := windows.SetTokenInformation(tok, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&dd)), uint32(unsafe.Sizeof(dd))); err != nil {
 		return fmt.Errorf("SetTokenInformation: %w", err)
 	}
-	got, err := defaultList(tok)
+	got, err := DefaultList(tok)
 	if err != nil {
 		return err
 	}
-	if want, err := normalList(sddl); err != nil || !sameList(got, want) {
+	if want, err := NormalList(sddl); err != nil || !SameList(got, want) {
 		return fmt.Errorf("the default list reads back as %s", got)
 	}
 	return nil
 }
 
-// defaultList reads tok's default access list in normal form.
-func defaultList(tok windows.Token) (string, error) {
+// DefaultList reads tok's default access list in normal form.
+func DefaultList(tok windows.Token) (string, error) {
 	var n uint32
 	_ = windows.GetTokenInformation(tok, windows.TokenDefaultDacl, nil, 0, &n)
 	if n == 0 {
@@ -741,22 +741,22 @@ func readBackTokenList(proc windows.Handle, want string) (bool, error) {
 		return false, fmt.Errorf("OpenProcessToken: %w", err)
 	}
 	defer t.Close()
-	got, err := objectList(windows.Handle(t))
+	got, err := ObjectList(windows.Handle(t))
 	if err != nil {
 		return false, err
 	}
-	w, err := normalList(want)
+	w, err := NormalList(want)
 	if err != nil {
 		return false, err
 	}
-	if sameList(got, w) {
+	if SameList(got, w) {
 		return false, nil
 	}
 	return true, setObjectList(windows.Handle(t), want)
 }
 
-// securityAttributes holds the SDDL's descriptor, not inheritable.
-func securityAttributes(sddl string) (*windows.SecurityAttributes, error) {
+// SecurityAttributes holds the SDDL's descriptor, not inheritable.
+func SecurityAttributes(sddl string) (*windows.SecurityAttributes, error) {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return nil, err
@@ -1047,7 +1047,7 @@ func holdImage(path string) (windows.Handle, uint32, uint64, error) {
 // the path fails the write), never following a link, with its protected
 // list given at creation, so its owner is the runner's user SID.
 func writeKey(path, sddl string, value []byte) error {
-	sa, err := securityAttributes(sddl)
+	sa, err := SecurityAttributes(sddl)
 	if err != nil {
 		return err
 	}

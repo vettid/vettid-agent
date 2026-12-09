@@ -88,8 +88,8 @@ func TestSameList(t *testing.T) {
 		got, want string
 		same      bool
 	}{{"", "", false}, {"", "D:P(A;;FA;;;SY)", false}, {"D:P(A;;FA;;;SY)", "", false}, {"D:P(A;;FA;;;SY)", "D:P(A;;FA;;;SY)", true}} {
-		if sameList(c.got, c.want) != c.same {
-			t.Errorf("sameList(%q, %q) = %v", c.got, c.want, !c.same)
+		if SameList(c.got, c.want) != c.same {
+			t.Errorf("SameList(%q, %q) = %v", c.got, c.want, !c.same)
 		}
 	}
 }
