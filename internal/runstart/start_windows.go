@@ -269,7 +269,28 @@ const goneWait = 2 * time.Second
 // stillThereHook, when set (tests only), is called with the launcher's
 // process id and first thread's id before a refusal at the launcher-gone check, so a test can
 // look for what holds it.
-var stillThereHook func(pid, tid uint32)
+var stillThereHook func(pid, tid uint32, releases string)
+
+// releases (tests only) closes, one at a time, what the service holds
+// of the run that could keep the launcher's process object, and reads
+// the launcher-gone check after each: which release lets it go.
+func (st *starter) releases(pid uint32, created windows.Filetime) string {
+	out := ""
+	try := func(name string, f func()) {
+		f()
+		err := launcherGone(pid, created)
+		out += fmt.Sprintf("%s: %v; ", name, err)
+	}
+	try("none", func() {})
+	try("report pipe", func() { st.report.close() })
+	try("secret pipe", func() { st.secret.close() })
+	try("output pipes", func() { st.pipes.close() })
+	try("desktop", func() { _ = closeDesktop(st.desk); st.desk = 0 })
+	try("station entry", func() { _ = stationEntrySet(st.ws, st.logon, true); st.stEntry = false })
+	try("job ended", func() { _ = endJob(st.job, 5*time.Second) })
+	try("job closed", func() { windows.CloseHandle(st.job); st.job = 0 })
+	return out
+}
 
 // Start starts the run (AGENT-SEPARATE-ACCOUNT §2 steps 1 to 9, the late
 // checks, the program's resume and the check after it). On a refusal it
@@ -490,7 +511,7 @@ func (st *starter) start() (*Run, error) {
 		}
 		if !errors.Is(err, errStillThere) || time.Since(goneStart) > goneWait {
 			if stillThereHook != nil {
-				stillThereHook(pi.ProcessId, pi.ThreadId) // tests only
+				stillThereHook(pi.ProcessId, pi.ThreadId, st.releases(pi.ProcessId, created)) // tests only
 			}
 			return nil, refuse(StepLauncherGone, fmt.Errorf("%w (after %v)", err, time.Since(goneStart).Round(time.Millisecond)))
 		}

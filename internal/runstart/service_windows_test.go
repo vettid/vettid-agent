@@ -178,9 +178,13 @@ func (s *testService) Execute(_ []string, _ <-chan svc.ChangeRequest, st chan<- 
 	// Before a refusal at the launcher-gone check, the outer test sweeps
 	// for what holds the launcher (it alone can: an administrator with
 	// SeDebugPrivilege).
-	stillThereHook = func(pid, tid uint32) {
+	stillThereHook = func(pid, tid uint32, releases string) {
 		still, swept := filepath.Join(s.c.Dir, "still.txt"), filepath.Join(s.c.Dir, "swept.txt")
 		_ = os.WriteFile(still, []byte(fmt.Sprint(pid, tid)), 0o600)
+		defer func() {
+			// After the sweep: release the service's objects one by one.
+			_ = os.WriteFile(filepath.Join(s.c.Dir, fmt.Sprintf("releases-%d.txt", pid)), []byte(releases), 0o600)
+		}()
 		for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 			if _, err := os.Stat(swept); err == nil {
 				break
@@ -584,6 +588,12 @@ func TestStartInService(t *testing.T) {
 		}
 	}
 	t.Logf("service %s, runner %s:\n%s", name, c.RunnerSID, rec)
+	if m, _ := filepath.Glob(filepath.Join(dir, "releases-*.txt")); len(m) > 0 {
+		for _, f := range m {
+			b, _ := os.ReadFile(f)
+			t.Logf("%s: %s", filepath.Base(f), b)
+		}
+	}
 	var out []outcome
 	if err := json.Unmarshal(rec, &out); err != nil {
 		t.Fatal(err)
