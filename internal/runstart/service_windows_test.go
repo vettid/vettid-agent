@@ -71,6 +71,9 @@ type programFacts struct {
 }
 
 func programMain() int {
+	// A marker in the working folder: the program ran (a refused run
+	// never resumes it).
+	_ = os.WriteFile("ran.txt", nil, 0o600)
 	var f programFacts
 	f.Cwd, _ = os.Getwd()
 	if u, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil {
@@ -99,6 +102,9 @@ type scenario struct {
 	BadImage    bool   `json:"bad_image,omitempty"`    // a file identity the program's image is not
 	BadPassword bool   `json:"bad_password,omitempty"` // a wrong password
 	Denied      bool   `json:"denied,omitempty"`       // cwd's only entry denied to the run
+	// HoldLauncher keeps one SYNCHRONIZE handle to the launcher through
+	// the launcher-gone check (beforeGoneHook).
+	HoldLauncher bool `json:"hold_launcher,omitempty"`
 }
 
 // outcome is what Start (and the run's end) gave for a scenario.
@@ -123,6 +129,8 @@ type outcome struct {
 	// logon SID after the start or the end.
 	StationClean bool   `json:"station_clean"`
 	Logon        string `json:"logon,omitempty"`
+	// Ran says the program's marker is in the working folder.
+	Ran bool `json:"ran"`
 }
 
 // serviceConfig is what the service reads.
@@ -150,6 +158,7 @@ var scenarios = []scenario{
 	{Name: "denied", Denied: true},
 	{Name: "bad-image", BadImage: true},
 	{Name: "bad-password", BadPassword: true},
+	{Name: "held-launcher", HoldLauncher: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -298,8 +307,20 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	if sc.Way == WayEnv || sc.Way == WayStdin {
 		spec.Value = []byte(testValue)
 	}
+	var kept windows.Handle
+	if sc.HoldLauncher {
+		beforeGoneHook = func(pid uint32) {
+			kept, _ = windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+		}
+	}
 	r, err := Start(spec)
+	beforeGoneHook = nil
+	if kept != 0 {
+		windows.CloseHandle(kept)
+	}
 	clear(pw)
+	_, rerr := os.Stat(filepath.Join(cwd, "ran.txt"))
+	o.Ran = rerr == nil
 	if err != nil {
 		var e *Error
 		if errors.As(err, &e) {
@@ -621,6 +642,15 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 	case "bad-image":
 		refused(StepProgramImage)
 		return
+	case "held-launcher":
+		// A process holding a handle to the launcher keeps it there: the
+		// run is refused at the launcher-gone check, and the program is
+		// never resumed.
+		refused(StepLauncherGone)
+		if o.Ran {
+			t.Error("the program ran")
+		}
+		return
 	case "bad-password":
 		if o.Step != StepSignIn || o.Code != 1326 {
 			t.Errorf("refused at %q, code %d: %s; want the sign-in, 1326", o.Step, o.Code, o.Err)
@@ -632,6 +662,9 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 	}
 	if o.Exit != 0 || o.Facts.User != c.RunnerSID || !strings.EqualFold(o.Facts.Cwd, o.Cwd) {
 		t.Errorf("exit %d, facts %+v (output %q); want the runner %s in %s", o.Exit, o.Facts, o.Output, c.RunnerSID, o.Cwd)
+	}
+	if !o.Ran {
+		t.Error("the program's marker is missing")
 	}
 	if o.EntryName != "f.txt" || o.Link {
 		t.Errorf("entry %q, link %v", o.EntryName, o.Link)

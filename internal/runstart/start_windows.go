@@ -108,10 +108,14 @@ type Spec struct {
 	Log *slog.Logger
 }
 
+// stepEnd is the step of Run.End's error: a pending end, for status and
+// the slot, never a member-facing refusal (Error.Text gives no text).
+const stepEnd = "end"
+
 // workerWait bounds the waits for the check after the resume's worker
 // (launcher.CwdAfterResume's workerDone), at a refusal and at the end; a
 // worker not returned by then leaves the slot's cleanup pending.
-const workerWait = 10 * time.Second
+var workerWait = 10 * time.Second
 
 // Error is a refused run.
 type Error struct {
@@ -139,6 +143,9 @@ func (e *Error) Unwrap() error { return e.Err }
 // started and whose end is not confirmed (Pending) is never said to be
 // stopped: the safe-start text with "the resume" is shown instead.
 func (e *Error) Text() (string, bool) {
+	if e.Step == stepEnd {
+		return "", false // the run's end, not a refusal: no member text
+	}
 	if e.Started && e.Pending {
 		return fmt.Sprintf(launcher.TextStartedSafely, ClassResume), true
 	}
@@ -288,7 +295,7 @@ func (r *Run) End() (EndResult, error) {
 	}
 	errs = append(errs, removeDesk(&r.ws, &r.desk, r.Logon)...)
 	if len(errs) > 0 {
-		return r.result, &Error{Step: "end", Pending: true, Err: errors.Join(errs...)}
+		return r.result, &Error{Step: stepEnd, Pending: true, Err: errors.Join(errs...)}
 	}
 	r.ended = true
 	return r.result, nil
@@ -332,6 +339,13 @@ type starter struct {
 	pi      windows.ProcessInformation
 	record  bool            // a durable record that is not cleared
 	checked <-chan struct{} // the check after the resume's worker
+	// proc and held are the program's handle and the held folder after a
+	// refusal that followed the resume, released once the job's end is
+	// confirmed and the worker has returned; stdinDone is a stdin writer
+	// that has not returned.
+	proc      windows.Handle
+	held      *launcher.HeldCwd
+	stdinDone <-chan struct{}
 	// goneAfter is how long the launcher-gone check took.
 	goneAfter time.Duration
 }
@@ -343,6 +357,36 @@ type starter struct {
 // their close; then the run is refused as "the lock". Any other result
 // refuses at once.
 const goneWait = 2 * time.Second
+
+// beforeGoneHook, when set (tests only), is called with the launcher's
+// process id before the service closes its handles to it, so a test can
+// keep one and see the run refused.
+var beforeGoneHook func(pid uint32)
+
+// waitGone reads check (the launcher-gone check) until it passes, every
+// 10 ms while it says errStillThere, within wait: a pass observed after
+// wait refuses too, and any other result refuses at once. It returns how
+// long it took.
+func waitGone(check func() error, wait time.Duration) (time.Duration, error) {
+	start := time.Now()
+	for {
+		err := check()
+		took := time.Since(start)
+		if took > wait {
+			if err == nil {
+				err = errors.New("the launcher was seen gone only after the bound")
+			}
+			return took, fmt.Errorf("%w (after %v)", err, took.Round(time.Millisecond))
+		}
+		if err == nil {
+			return took, nil
+		}
+		if !errors.Is(err, errStillThere) {
+			return took, fmt.Errorf("%w (after %v)", err, took.Round(time.Millisecond))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 // errBadSpec is a Spec Start does not take.
 var errBadSpec = errors.New("runstart: the spec is not complete")
@@ -505,26 +549,27 @@ func (st *starter) start() (*Run, error) {
 		threadList: fmt.Sprintf("D:P(A;;0x1fffff;;;%s)(A;;0x1fffff;;;SY)(A;;0x100802;;;%s)(A;;0x100800;;;OW)", st.logon, s.ServiceSID),
 		job:        st.job, stdin: st.pipes.inR, stdout: st.pipes.outW,
 	})
-	if err != nil {
-		if pi.Process != 0 {
-			// Created, but the privilege's disabling failed after it: the
-			// launcher is ended by the cleanup, its end confirmed before
-			// the record is cleared.
-			st.pi = pi
-			return nil, refuse(StepLauncherStart, err)
-		}
-		if cerr := s.Record.Clear(s.Slot); cerr == nil {
-			st.record = false
-		}
+	if pi.Process == 0 {
+		// No launcher: the record is cleared (by the cleanup, again if
+		// need be).
 		return nil, refuse(StepLauncherStart, err)
 	}
+	// A launcher exists, even when err is the privilege's disable after
+	// it: its id and creation time go into the record before anything
+	// else, and a refusal ends it by the cleanup, its end confirmed
+	// before the record is cleared. The record stays "creating" if the
+	// creation time can't be read.
+	createErr := err
 	st.pi = pi
-	created, cterr := creationTime(pi.Process)
-	if err := s.Record.Created(s.Slot, pi.ProcessId, created); err != nil {
-		return nil, refuse(StepRecord, err)
+	created, err := creationTime(pi.Process)
+	if err != nil {
+		return nil, refuse(StepLauncherStart, errors.Join(createErr, fmt.Errorf("the launcher's creation time: %w", err)))
 	}
-	if cterr != nil {
-		return nil, refuse(StepLauncherStart, fmt.Errorf("the launcher's creation time: %w", cterr))
+	if err := s.Record.Created(s.Slot, pi.ProcessId, created); err != nil {
+		return nil, refuse(StepRecord, errors.Join(createErr, err))
+	}
+	if createErr != nil {
+		return nil, refuse(StepLauncherStart, createErr)
 	}
 	// The service's ends stay here; the launcher has its duplicates.
 	windows.CloseHandle(st.pipes.inR)
@@ -584,23 +629,17 @@ func (st *starter) start() (*Run, error) {
 	// process (measured: with the report pipe open, the exited launcher
 	// stayed openable by its id with no handle to it anywhere; closing
 	// the pipe let it go), so they are closed with the launcher's handles.
+	if beforeGoneHook != nil {
+		beforeGoneHook(pi.ProcessId) // tests only
+	}
 	st.report.close()
 	st.secret.close()
 	windows.CloseHandle(pi.Thread)
 	windows.CloseHandle(pi.Process)
 	st.pi.Thread, st.pi.Process = 0, 0
-	goneStart := time.Now()
-	for {
-		err := launcherGone(pi.ProcessId, created)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, errStillThere) || time.Since(goneStart) > goneWait {
-			return nil, refuse(StepLauncherGone, fmt.Errorf("%w (after %v)", err, time.Since(goneStart).Round(time.Millisecond)))
-		}
-		time.Sleep(10 * time.Millisecond)
+	if st.goneAfter, err = waitGone(func() error { return launcherGone(pi.ProcessId, created) }, goneWait); err != nil {
+		return nil, refuse(StepLauncherGone, err)
 	}
-	st.goneAfter = time.Since(goneStart)
 	if s.Way == WayKey {
 		if err := s.Folders.RemoveKeyEntry(st.logon); err != nil {
 			return nil, refuse(StepKeyEntry, err)
@@ -665,20 +704,43 @@ func (st *starter) sendSecret(deadline time.Time) error {
 	return nil
 }
 
+// stdinWait bounds the wait for the stdin writer after the job is ended
+// at the timeout; a var so a test can shorten it.
+var stdinWait = 5 * time.Second
+
 // writeStdin writes the stdin value, within the spec's timeout: past it
-// the job is ended, which breaks the pipe, and the write is refused.
+// the job is ended, which breaks the pipe, and the write is refused. The
+// writer writes its own copy of the value, wiped when it returns; one
+// that has not returned within stdinWait is left to the cleanup
+// (st.stdinDone), which keeps the pipe open until it has.
 func (st *starter) writeStdin() error {
+	buf := append([]byte(nil), st.s.Value...)
 	done := make(chan error, 1)
-	go func() { done <- writeAll(st.pipes.inW, st.s.Value) }()
+	finished := make(chan struct{})
+	st.stdinDone = finished
+	h := st.pipes.inW
+	go func() {
+		err := writeAll(h, buf)
+		clear(buf)
+		done <- err
+		close(finished)
+	}()
 	select {
 	case err := <-done:
+		st.stdinDone = nil
 		return err
 	case <-time.After(st.s.Timeout):
-		_ = windows.TerminateJobObject(st.job, 1)
-		if err := <-done; err != nil {
-			return fmt.Errorf("the program did not read its standard input in time: %w", err)
-		}
-		return errors.New("the program did not read its standard input in time")
+	}
+	late := errors.New("the program did not read its standard input in time")
+	if err := windows.TerminateJobObject(st.job, 1); err != nil {
+		late = errors.Join(late, fmt.Errorf("ending the job: %w", err))
+	}
+	select {
+	case err := <-done:
+		st.stdinDone = nil
+		return errors.Join(late, err)
+	case <-time.After(stdinWait):
+		return errors.Join(late, errors.New("the writer has not returned"))
 	}
 }
 
@@ -750,13 +812,16 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	checked, err := launcher.CwdAfterResume(proc, st.job, rep)
 	if err != nil {
 		// The job's end (and so Pending, and the text) is decided by the
-		// cleanup, which waits for the worker.
-		st.checked = checked
+		// cleanup, which waits for the worker and then releases the
+		// program's handle and the held folder, as Run.End does.
+		st.checked, st.proc, st.held = checked, proc, held
+		keepProc, keepHeld = true, true
 		return nil, &Error{Step: StepCwdAfterResume, Started: true, Err: err}
 	}
 	if s.Way == WayStdin {
 		if err := st.writeStdin(); err != nil {
-			st.checked = checked
+			st.checked, st.proc, st.held = checked, proc, held
+			keepProc, keepHeld = true, true
 			return nil, &Error{Step: StepSecretWrite, Started: true, Err: err}
 		}
 	}
@@ -797,6 +862,35 @@ func (st *starter) cleanup() error {
 			errs = append(errs, errors.New("the check after the resume's worker has not returned"))
 		}
 	}
+	if st.stdinDone != nil {
+		if closedWithin(st.stdinDone, workerWait) {
+			st.stdinDone = nil
+		} else {
+			errs = append(errs, errors.New("the stdin writer has not returned"))
+		}
+	}
+	// As in Run.End: the held folder and the program's handle only once
+	// the job's end is confirmed and the worker has returned.
+	if st.job == 0 && st.checked == nil {
+		if st.held != nil {
+			if err := st.held.Close(); err != nil {
+				errs = append(errs, err)
+			} else {
+				st.held = nil
+			}
+		}
+		if st.proc != 0 {
+			windows.CloseHandle(st.proc)
+			st.proc = 0
+		}
+	}
+	if st.record && st.pi.Process == 0 {
+		// No launcher was made, or its handles are closed after its end
+		// was confirmed: the record is cleared (again).
+		if err := st.s.Record.Clear(st.s.Slot); err == nil {
+			st.record = false
+		}
+	}
 	if st.pi.Process != 0 {
 		if st.record {
 			// The launcher was created: its end is confirmed by a wait on
@@ -827,7 +921,7 @@ func (st *starter) cleanup() error {
 	errs = append(errs, removeDesk(&st.ws, &st.desk, st.logon)...)
 	st.report.close()
 	st.secret.close()
-	if st.pipes != nil {
+	if st.pipes != nil && st.stdinDone == nil {
 		st.pipes.close()
 	}
 	if st.tok != 0 {

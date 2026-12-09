@@ -4,7 +4,13 @@ package runstart
 
 import (
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/launcher"
 )
@@ -72,5 +78,187 @@ func TestErrorFinish(t *testing.T) {
 	}
 	if got, _ := e.Text(); got != TextStopped {
 		t.Errorf("after Finish: %q", got)
+	}
+}
+
+// startChild starts a short-lived child (cmd /c exit) and returns its
+// id, creation time and a handle the test keeps.
+func startChild(t *testing.T) (uint32, windows.Filetime, windows.Handle) {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"), "/d", "/c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := creationTime(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	return uint32(cmd.Process.Pid), created, h
+}
+
+// TestLauncherGone: an exited process kept by a handle is still there
+// (errStillThere); with another creation time it is not the launcher;
+// once the last handle is closed it is gone.
+func TestLauncherGone(t *testing.T) {
+	pid, created, h := startChild(t)
+	if err := launcherGone(pid, created); !errors.Is(err, errStillThere) {
+		t.Errorf("kept by a handle: %v, want %v", err, errStillThere)
+	}
+	other := created
+	other.LowDateTime++
+	if err := launcherGone(pid, other); err != nil {
+		t.Errorf("another creation time: %v, want gone", err)
+	}
+	windows.CloseHandle(h)
+	if err := launcherGone(pid, created); err != nil {
+		t.Errorf("after the last handle's close: %v, want gone", err)
+	}
+}
+
+// TestWaitGone: the re-read passes when the check passes within the
+// bound, refuses at once on another error, refuses at the bound while
+// still there, and refuses a pass seen only after the bound.
+func TestWaitGone(t *testing.T) {
+	other := errors.New("another failure")
+	n := 0
+	if _, err := waitGone(func() error {
+		n++
+		if n < 3 {
+			return errStillThere
+		}
+		return nil
+	}, time.Second); err != nil || n != 3 {
+		t.Errorf("gone on the third read: %v, %d reads", err, n)
+	}
+	n = 0
+	if _, err := waitGone(func() error { n++; return other }, time.Second); !errors.Is(err, other) || n != 1 {
+		t.Errorf("another error: %v, %d reads; want it at once", err, n)
+	}
+	if _, err := waitGone(func() error { return errStillThere }, 50*time.Millisecond); !errors.Is(err, errStillThere) {
+		t.Errorf("still there at the bound: %v", err)
+	}
+	if _, err := waitGone(func() error { time.Sleep(80 * time.Millisecond); return nil }, 50*time.Millisecond); err == nil {
+		t.Error("a pass seen after the bound was taken")
+	}
+}
+
+// TestCleanupKeepsTheProgramUntilTheWorker: after a refusal that
+// followed the resume, the program's handle is released only once the
+// job's end is confirmed and the check's worker has returned; until then
+// the cleanup is pending, and a later call finishes it.
+func TestCleanupKeepsTheProgramUntilTheWorker(t *testing.T) {
+	saved := workerWait
+	workerWait = 50 * time.Millisecond
+	defer func() { workerWait = saved }()
+	job, err := newJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proc windows.Handle
+	if err := windows.DuplicateHandle(windows.CurrentProcess(), windows.CurrentProcess(), windows.CurrentProcess(), &proc, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		t.Fatal(err)
+	}
+	worker := make(chan struct{})
+	st := &starter{job: job, checked: worker, proc: proc}
+	if err := st.cleanup(); err == nil || st.proc == 0 || st.job != 0 {
+		t.Fatalf("with the worker running: %v, proc %#x, job %#x; want pending, the program's handle kept, the job closed", err, st.proc, st.job)
+	}
+	close(worker)
+	if err := st.cleanup(); err != nil || st.proc != 0 {
+		t.Fatalf("after the worker returned: %v, proc %#x", err, st.proc)
+	}
+}
+
+// flakyRecord fails Clear until fails reaches 0.
+type flakyRecord struct {
+	testRecord
+	fails *int
+}
+
+func (f flakyRecord) Clear(slot int) error {
+	if *f.fails > 0 {
+		*f.fails--
+		return errors.New("a failed clear")
+	}
+	return f.testRecord.Clear(slot)
+}
+
+// TestCleanupClearsTheRecordAgain: with no launcher made, a record not
+// cleared is cleared by a later cleanup, so Finish can succeed.
+func TestCleanupClearsTheRecordAgain(t *testing.T) {
+	var calls []string
+	fails := 1
+	st := &starter{record: true, s: Spec{Record: flakyRecord{testRecord{&calls}, &fails}}}
+	if err := st.cleanup(); err == nil || !st.record {
+		t.Fatalf("first cleanup: %v, record %v; want pending", err, st.record)
+	}
+	if err := st.cleanup(); err != nil || st.record {
+		t.Fatalf("second cleanup: %v, record %v; want done", err, st.record)
+	}
+}
+
+// TestAssignHeld: after a disable that could not be verified, no launcher
+// is created until a disable is: assignReady refuses while the privilege
+// reads back enabled, and clears once it reads back disabled.
+func TestAssignHeld(t *testing.T) {
+	saved := privilegeEnabled
+	defer func() { privilegeEnabled = saved; assignHeld = false }()
+	assignMu.Lock()
+	defer assignMu.Unlock()
+	assignHeld = true
+	privilegeEnabled = func() (bool, error) { return true, nil }
+	if err := assignReady(); err == nil || !assignHeld {
+		t.Fatalf("enabled: %v, held %v; want refused and held", err, assignHeld)
+	}
+	privilegeEnabled = func() (bool, error) { return false, nil }
+	if err := assignReady(); err != nil || assignHeld {
+		t.Fatalf("disabled: %v, held %v; want cleared", err, assignHeld)
+	}
+}
+
+// TestWriteStdinBounded: a stdin value the program does not read is
+// refused at the timeout; a writer still blocked keeps the pipe and the
+// cleanup pending; once it returns, the cleanup finishes.
+func TestWriteStdinBounded(t *testing.T) {
+	savedWorker, savedStdin := workerWait, stdinWait
+	workerWait, stdinWait = 50*time.Millisecond, 50*time.Millisecond
+	defer func() { workerWait, stdinWait = savedWorker, savedStdin }()
+	job, err := newJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipes, err := newStdPipes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := make([]byte, 4<<20) // larger than any pipe buffer
+	st := &starter{job: job, pipes: pipes, s: Spec{Value: value, Timeout: 50 * time.Millisecond}}
+	if err := st.writeStdin(); err == nil || st.stdinDone == nil {
+		t.Fatalf("an unread value: %v, writer pending %v; want refused, the writer pending", err, st.stdinDone != nil)
+	}
+	if err := st.cleanup(); err == nil || st.pipes.inW == 0 {
+		t.Fatalf("with the writer blocked: %v, the pipe's write end %#x; want pending, the pipe kept", err, st.pipes.inW)
+	}
+	// The reader goes: the write fails and the writer returns.
+	windows.CloseHandle(st.pipes.inR)
+	st.pipes.inR = 0
+	if err := st.cleanup(); err != nil || st.stdinDone != nil {
+		t.Fatalf("after the writer returned: %v", err)
+	}
+}
+
+// TestEndErrorHasNoText: Run.End's pending error is not a refusal: no
+// member text.
+func TestEndErrorHasNoText(t *testing.T) {
+	e := Error{Step: stepEnd, Started: true, Pending: true}
+	if got, ok := e.Text(); got != "" || ok {
+		t.Errorf("Text() = %q, %v", got, ok)
 	}
 }

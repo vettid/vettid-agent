@@ -435,8 +435,71 @@ func hiveCheck(runner string) error {
 
 // assignMu serializes the enabling of SeAssignPrimaryTokenPrivilege, the
 // create and its disabling, so one slot never disables it under the
-// other's create (chosen; not in the spec).
-var assignMu sync.Mutex
+// other's create (chosen; not in the spec). assignHeld, under it, is a
+// disable after a create that could not be verified: no launcher is
+// created until a later disable is (assignReady).
+var (
+	assignMu   sync.Mutex
+	assignHeld bool
+)
+
+// privilegeEnabled reads back whether SeAssignPrimaryTokenPrivilege is
+// enabled in the service's token; a var so a test can replace it.
+var privilegeEnabled = func() (bool, error) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+		return false, err
+	}
+	defer tok.Close()
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr("SeAssignPrimaryTokenPrivilege"), &luid); err != nil {
+		return false, err
+	}
+	var n uint32
+	_ = windows.GetTokenInformation(tok, windows.TokenPrivileges, nil, 0, &n)
+	if n == 0 {
+		return false, errors.New("reading the token's privileges")
+	}
+	buf := make([]byte, n)
+	if err := windows.GetTokenInformation(tok, windows.TokenPrivileges, &buf[0], n, &n); err != nil {
+		return false, err
+	}
+	for _, p := range (*windows.Tokenprivileges)(unsafe.Pointer(&buf[0])).AllPrivileges() {
+		if p.Luid == luid {
+			return p.Attributes&windows.SE_PRIVILEGE_ENABLED != 0, nil
+		}
+	}
+	return false, nil
+}
+
+// disableVerified disables SeAssignPrimaryTokenPrivilege and reads it
+// back as disabled.
+func disableVerified() error {
+	if err := setAssignPrimary(false); err != nil {
+		return err
+	}
+	on, err := privilegeEnabled()
+	if err != nil {
+		return fmt.Errorf("reading it back: %w", err)
+	}
+	if on {
+		return errors.New("it reads back as enabled")
+	}
+	return nil
+}
+
+// assignReady, under assignMu, clears a held state once a disable is
+// verified, and refuses while it is not.
+func assignReady() error {
+	if !assignHeld {
+		return nil
+	}
+	if err := disableVerified(); err != nil {
+		return fmt.Errorf("SeAssignPrimaryTokenPrivilege's disable after an earlier create is not verified: %w", err)
+	}
+	assignHeld = false
+	return nil
+}
 
 func setAssignPrimary(enable bool) error {
 	var tok windows.Token
@@ -461,7 +524,9 @@ func setAssignPrimary(enable bool) error {
 	if r == 0 {
 		return e
 	}
-	if errors.Is(e, windows.ERROR_NOT_ALL_ASSIGNED) {
+	// To disable, a privilege the token does not hold is as disabled as
+	// it can be.
+	if enable && errors.Is(e, windows.ERROR_NOT_ALL_ASSIGNED) {
 		return errors.New("the service does not hold SeAssignPrimaryTokenPrivilege")
 	}
 	return nil
@@ -503,6 +568,8 @@ func createLauncher(c createSpec) (windows.ProcessInformation, error) {
 		return pi, err
 	}
 	defer windows.CloseHandle(out)
+	// §3 (a)'s three duplicates (standard input, output and error) are
+	// two handles here: output and error are one pipe end.
 	handles := []windows.Handle{in, out}
 	jobs := []windows.Handle{c.job}
 	al, err := windows.NewProcThreadAttributeList(2)
@@ -540,20 +607,27 @@ func createLauncher(c createSpec) (windows.ProcessInformation, error) {
 
 	assignMu.Lock()
 	defer assignMu.Unlock()
+	if err := assignReady(); err != nil {
+		return pi, err
+	}
 	if err := setAssignPrimary(true); err != nil {
 		return pi, fmt.Errorf("enabling SeAssignPrimaryTokenPrivilege: %w", err)
 	}
 	err = windows.CreateProcessAsUser(c.tok, exe, &cl[0], psa, tsa, true,
 		windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT,
 		&c.env[0], dir, &si.StartupInfo, &pi)
-	derr := setAssignPrimary(false)
+	derr := disableVerified()
+	if derr != nil {
+		assignHeld = true
+		derr = fmt.Errorf("disabling SeAssignPrimaryTokenPrivilege after the create: %w", derr)
+	}
 	if err != nil {
-		return windows.ProcessInformation{}, fmt.Errorf("CreateProcessAsUser: %w", err)
+		return windows.ProcessInformation{}, errors.Join(fmt.Errorf("CreateProcessAsUser: %w", err), derr)
 	}
 	if derr != nil {
 		// The launcher exists, suspended: the caller refuses the run and
 		// ends it (pi is returned for that).
-		return pi, fmt.Errorf("disabling SeAssignPrimaryTokenPrivilege after the create: %w", derr)
+		return pi, derr
 	}
 	return pi, nil
 }

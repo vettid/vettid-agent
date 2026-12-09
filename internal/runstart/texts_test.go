@@ -83,3 +83,62 @@ func TestMemberText(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceClassTable pins the whole step-to-<step> table
+// (AGENT-SEPARATE-ACCOUNT §3, "The step names"), entry by entry, and that
+// it holds nothing else.
+func TestServiceClassTable(t *testing.T) {
+	want := map[string]string{
+		StepJob:             "the job with its assignment and UI limits",
+		StepOutputPipes:     "the output pipes",
+		StepTokenLogonSID:   "an access list",
+		StepDesktop:         "the desktop",
+		StepStation:         "the station entry",
+		StepDefaultList:     "an access list",
+		StepRunGrant:        "an access list",
+		StepReportPipe:      "the report pipe",
+		StepSecretPipe:      "the start",
+		StepRecord:          "the start",
+		StepLauncherStart:   "the start",
+		StepLauncherJob:     "the job with its assignment and UI limits",
+		StepLauncherResume:  "the resume",
+		StepLauncherReport:  "the launcher's report",
+		StepSecretWrite:     "the start",
+		StepLauncherExit:    "the lock",
+		StepLauncherGone:    "the lock",
+		StepKeyEntry:        "an access list",
+		StepProgramIDs:      "the ids",
+		StepProgramJob:      "the job",
+		StepProgramImage:    "the image",
+		StepSecretGrant:     "an access list",
+		StepCwdBeforeResume: "the resume",
+		StepProgramResume:   "the resume",
+		StepCwdAfterResume:  "the resume",
+	}
+	if len(serviceClass) != len(want) {
+		t.Errorf("the table holds %d steps, want %d", len(serviceClass), len(want))
+	}
+	for step, c := range want {
+		if got := Class(step); got != c {
+			t.Errorf("Class(%q) = %q, want %q", step, got, c)
+		}
+	}
+}
+
+// TestSignInReason pins every reason AGENT-PLAN §11 names, by error
+// number, and the form for any other.
+func TestSignInReason(t *testing.T) {
+	for code, want := range map[uint32]string{
+		1385: "the runner account isn't allowed to sign in as a batch job (the batch sign-in right is missing). Reinstall the connector to grant it",
+		1330: "its password has expired",
+		1909: "it is locked out",
+		1326: "its password is wrong",
+		1907: "its password must be changed",
+		1058: "Windows error 1058",
+		5:    "Windows error 5",
+	} {
+		if got := SignInReason(code); got != want {
+			t.Errorf("SignInReason(%d) = %q, want %q", code, got, want)
+		}
+	}
+}
