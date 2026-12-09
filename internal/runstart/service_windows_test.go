@@ -688,6 +688,13 @@ func holders(pid uint32) string {
 		return "opening it: " + err.Error()
 	}
 	defer windows.CloseHandle(h)
+	// One of this process's own thread handles, open before the sweep,
+	// gives the thread type's index.
+	th, err := windows.OpenThread(windows.THREAD_QUERY_LIMITED_INFORMATION, false, windows.GetCurrentThreadId())
+	if err != nil {
+		return "opening this thread: " + err.Error()
+	}
+	defer windows.CloseHandle(th)
 	type entry struct {
 		Object, PID, Handle uintptr
 		Access              uint32
@@ -738,11 +745,6 @@ func holders(pid uint32) string {
 	// its process. A thread handle's type index is read from one of this
 	// process's own; every thread handle elsewhere is duplicated here and
 	// asked for its process id.
-	th, err := windows.OpenThread(windows.THREAD_QUERY_LIMITED_INFORMATION, false, windows.GetCurrentThreadId())
-	if err != nil {
-		return strings.Join(append(found, "own thread: "+err.Error()), "; ")
-	}
-	defer windows.CloseHandle(th)
 	var threadType uint16
 	for _, e := range entries {
 		if e.PID == self && e.Handle == uintptr(th) {
