@@ -764,7 +764,8 @@ func TestCwdEntriesBusy(t *testing.T) {
 }
 
 // TestCwdEntriesDenied: a working folder with entries none of which can
-// be held is refused, never run unheld (owner decision a, GC #24385):
+// be held is refused, never run unheld (owner decision a, GC #24385; and,
+// 0.1.8, one holding only junctions):
 // entries the runner may not open, all of them, at StepCwdEntriesDenied
 // with NoEntryDenied; with one of them held open for delete by another
 // handle, at StepCwdEntriesBusy with NoEntryBusy. No program, an empty
@@ -773,18 +774,30 @@ func TestCwdEntriesDenied(t *testing.T) {
 	w := newWorld(t)
 	deny := "D:P(A;;FA;;;SY)(A;;FA;;;BA)" // the runner granted nothing
 	for _, c := range []struct {
-		name       string
-		busy       bool
-		step, none string
+		name        string
+		busy, links bool
+		step, none  string
 	}{
-		{"all denied", false, StepCwdEntriesDenied, NoEntryDenied},
-		{"busy and denied", true, StepCwdEntriesBusy, NoEntryBusy},
+		{"all denied", false, false, StepCwdEntriesDenied, NoEntryDenied},
+		{"busy and denied", true, false, StepCwdEntriesBusy, NoEntryBusy},
+		// 0.1.8: a folder holding only reparse points is refused, never
+		// run unheld.
+		{"only junctions", false, true, StepCwdEntriesDenied, NoEntryDenied},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := filepath.Join(w.root, "denied-"+randHex(t, 4))
 			w.mkdir(dir, w.readList())
-			w.mkdir(filepath.Join(dir, "a"), deny)
-			w.mkfile(filepath.Join(dir, "b.txt"), deny)
+			if c.links {
+				for _, n := range []string{"j1", "j2"} {
+					w.mkdir(filepath.Join(dir, n), w.readList())
+					if err := setJunction(filepath.Join(dir, n), w.work, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				w.mkdir(filepath.Join(dir, "a"), deny)
+				w.mkfile(filepath.Join(dir, "b.txt"), deny)
+			}
 			if c.busy {
 				w.mkfile(filepath.Join(dir, "c.txt"), w.readList())
 				h := openForDelete(t, filepath.Join(dir, "c.txt"))

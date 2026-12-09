@@ -9,9 +9,10 @@ package launcher
 // hold to the program like the folder's: while the program runs the entry
 // cannot be deleted, renamed or moved, so the folder cannot become empty,
 // and no junction or symbolic link can be set on it (measured:
-// vettid/vettid-agent#89). An empty or unlistable folder, or one holding
-// only reparse points, is left as is, and the checks around the resume
-// apply.
+// vettid/vettid-agent#89). An empty or unlistable folder is left as is,
+// and the checks around the resume apply. A folder holding only reparse
+// points is refused as "the working folder not openable" (0.1.8, card
+// #24510's interim: no reparse point is held yet).
 //
 // A failure to open or read the listing of a listable folder refuses the
 // run (step "cwd_list", "the start"), and so does an AccessCheck that
@@ -58,7 +59,6 @@ const (
 const (
 	NoEntryNotListable = "none held: the folder is not listable"
 	NoEntryEmpty       = "none held: the folder is empty"
-	NoEntryOnlyLinks   = "none held: the folder holds only reparse points"
 	NoEntryBusy        = "none held: one or more entries are held open by another program"
 	NoEntryDenied      = "none held: the program may open no entry"
 )
@@ -132,13 +132,13 @@ func entryOrder(dirs, files []string) (order []string, isDir []bool) {
 // delete; it must not be a reparse point, and the program's token must be
 // granted the entry's rights (AccessCheck), else it is passed over. It
 // returns the entry, or none and the reason, and whether the listing was
-// read to its end. With none held, the reason is NoEntryEmpty or
-// NoEntryOnlyLinks only for a listing read to its end; otherwise it is
-// NoEntryBusy if one or more candidate was held open by another program,
-// else NoEntryDenied (which also covers a candidate whose id could not be
-// read or that became a reparse point since the listing, and a listing
-// stopped at entryReadLimit with no candidate; fail closed). The launcher
-// refuses either.
+// read to its end. With none held, the reason is NoEntryEmpty only for a
+// listing read to its end; otherwise it is NoEntryBusy if one or more
+// candidate was held open by another program, else NoEntryDenied (which
+// also covers a folder holding only reparse points, a candidate whose id
+// could not be read or that became a reparse point since the listing,
+// and a listing stopped at entryReadLimit with no candidate; fail
+// closed). The launcher refuses either.
 func holdEntry(folder windows.Handle, program windows.Token, listable bool) (e *heldEntry, none string, ended bool, err error) {
 	if !listable {
 		return nil, NoEntryNotListable, false, nil
@@ -168,10 +168,7 @@ func holdEntry(folder windows.Handle, program windows.Token, listable bool) (e *
 			busy++
 		}
 	}
-	switch {
-	case len(order) == 0 && ended:
-		return nil, NoEntryOnlyLinks, true, nil
-	case busy > 0:
+	if busy > 0 {
 		return nil, NoEntryBusy, ended, nil
 	}
 	return nil, NoEntryDenied, ended, nil
