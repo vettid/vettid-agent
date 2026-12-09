@@ -8,13 +8,15 @@
 package runslots
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/runfolders"
 )
 
 // record is a slot's durable record: "launcher being created", then the
@@ -29,33 +31,36 @@ type record struct {
 }
 
 // Records keeps the slots' durable records, one file per slot in a
-// folder of the service's state, and implements runstart.Recorder.
+// folder of the service's own state (runfolders.Store: owned by the
+// service, a protected list of SYSTEM, Administrators and the service,
+// every file opened relative to it, never following a link). It
+// implements runstart.Recorder.
 type Records struct {
-	dir string
+	store *runfolders.Store
 }
 
 // ErrBadSlot: a slot number other than 1 to Count.
 var ErrBadSlot = errors.New("runslots: no such slot")
 
-// NewRecords keeps the records in dir, which must be a folder of the
-// service's own state (only the service and administrators can write
-// there).
-func NewRecords(dir string) (*Records, error) {
-	fi, err := os.Lstat(dir)
+// NewRecords opens the records' folder at dir, a clean absolute path on
+// a drive, making it if it is missing, owned by the service SID service
+// with its protected list; a folder there that is not so is refused.
+func NewRecords(dir, service string) (*Records, error) {
+	st, err := runfolders.OpenStore(dir, service)
 	if err != nil {
 		return nil, fmt.Errorf("runslots: the records' folder: %w", err)
 	}
-	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("runslots: the records' folder is not a folder")
-	}
-	return &Records{dir: dir}, nil
+	return &Records{store: st}, nil
 }
 
-func (r *Records) path(slot int) (string, error) {
+// Close releases the records' folder.
+func (r *Records) Close() error { return r.store.Close() }
+
+func name(slot int) (string, error) {
 	if slot < 1 || slot > Count {
 		return "", ErrBadSlot
 	}
-	return filepath.Join(r.dir, fmt.Sprintf("slot%d.record", slot)), nil
+	return fmt.Sprintf("slot%d.record", slot), nil
 }
 
 // Creating records "launcher being created, slot N", durably, before the
@@ -67,29 +72,36 @@ func (r *Records) Creating(slot int) error {
 // Created adds the launcher's process id and creation time, durably,
 // right after the create returns.
 func (r *Records) Created(slot int, pid uint32, created windows.Filetime) error {
+	if pid == 0 || filetime(created) == 0 {
+		return fmt.Errorf("runslots: slot %d's launcher: an incomplete identity", slot)
+	}
 	return r.write(slot, record{Creating: true, PID: pid, Created: filetime(created)})
 }
 
-// Clear removes the slot's record. A record already gone is cleared.
+// Clear removes the slot's record, confirmed gone. A record already gone
+// is cleared.
 func (r *Records) Clear(slot int) error {
-	p, err := r.path(slot)
+	n, err := name(slot)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := r.store.Remove(n); err != nil {
 		return fmt.Errorf("runslots: clearing slot %d's record: %w", slot, err)
 	}
 	return nil
 }
 
 // read is the slot's record, or nil if there is none. A record that
-// cannot be read or parsed is an error: the slot stays out of use.
+// cannot be read, or that is not one of the two forms written (creating
+// alone, or creating with both a process id and a creation time), is an
+// error, and so is a store that cannot be reached: the slot stays out of
+// use.
 func (r *Records) read(slot int) (*record, error) {
-	p, err := r.path(slot)
+	n, err := name(slot)
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(p)
+	b, err := r.store.Read(n)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -97,16 +109,22 @@ func (r *Records) read(slot int) (*record, error) {
 		return nil, fmt.Errorf("reading the record: %w", err)
 	}
 	var rec record
-	if err := json.Unmarshal(b, &rec); err != nil || !rec.Creating {
-		return nil, fmt.Errorf("the record cannot be read as one (%v)", err)
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&rec); err != nil {
+		return nil, fmt.Errorf("the record cannot be read as one: %w", err)
+	}
+	if d.More() || !rec.Creating || (rec.PID == 0) != (rec.Created == 0) {
+		return nil, errors.New("the record is not one of the forms written (its launcher's identity is incomplete, or more follows)")
 	}
 	return &rec, nil
 }
 
-// write replaces the slot's record durably: a new file written and
-// flushed, then moved over the record with write-through.
+// write replaces the slot's record durably (runfolders.Store.Write: a
+// new file written and flushed, then renamed over the record and
+// flushed).
 func (r *Records) write(slot int, rec record) error {
-	p, err := r.path(slot)
+	n, err := name(slot)
 	if err != nil {
 		return err
 	}
@@ -114,22 +132,7 @@ func (r *Records) write(slot int, rec record) error {
 	if err != nil {
 		return err
 	}
-	tmp := p + ".new"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("runslots: writing slot %d's record: %w", slot, err)
-	}
-	_, werr := f.Write(b)
-	serr := f.Sync()
-	cerr := f.Close()
-	if err := errors.Join(werr, serr, cerr); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("runslots: writing slot %d's record: %w", slot, err)
-	}
-	from, _ := windows.UTF16PtrFromString(tmp)
-	to, _ := windows.UTF16PtrFromString(p)
-	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
-		os.Remove(tmp)
+	if err := r.store.Write(n, b); err != nil {
 		return fmt.Errorf("runslots: writing slot %d's record: %w", slot, err)
 	}
 	return nil

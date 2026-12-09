@@ -3,8 +3,10 @@ package runslots
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/vettid/vettid-agent/internal/runfolders"
@@ -45,13 +47,22 @@ type Config struct {
 	// its parents are the service's state, administrator-only (see
 	// runfolders.OpenSlot).
 	RunsDir string
-	// RecordsDir holds the durable records, one file per slot.
+	// RecordsDir holds the durable records, one file per slot, and the
+	// slots' key marks; NewRecords makes or checks it. It may not be, or
+	// be inside, RunsDir, nor hold it.
 	RecordsDir string
 	// ServiceSID is the service's own SID, named in the folders' lists.
 	ServiceSID string
 }
 
 // Slots are a pairing's run slots.
+//
+// One mutex guards them, and it is held across the waits of a run's end
+// (runstart.Run.End: up to about 15 s for the job and the check's
+// worker), a refused start's cleanup, and a recorded launcher's end
+// (recoverEndWait, 5 s): Status, Take and the other slot's Done wait
+// behind them, about 40 s at most (chosen; the service's wiring moves
+// these waits out of the lock when it serves Status).
 type Slots struct {
 	mu    sync.Mutex
 	recs  *Records
@@ -69,6 +80,19 @@ type slot struct {
 	run      *runstart.Run
 	refusal  finisher
 	recorded bool
+	// keyMark is set when key/ was found a link or replaced while it was
+	// removed (runfolders.ErrKeyWasLink, ErrKeyChanged). It keeps the
+	// slot out of use until Repaired, and is kept in the records' folder
+	// (slotN.keymark) so a restart keeps it too.
+	keyMark error
+	// gen is the slot's lease generation: each Take makes a new one, and
+	// only the lease of the current one may end the run (Done).
+	gen uint64
+	// lateEnd is what the run's end found when Tidy, not Done, confirmed
+	// it; kept for Status until the slot is taken again.
+	lateEnd *runstart.EndResult
+	// endErr is why Done could not confirm the run's end.
+	endErr error
 }
 
 // finisher is a refused start's pending cleanup (runstart.Error's
@@ -85,7 +109,10 @@ var ErrNoFreeSlot = errors.New("runslots: no free slot")
 // it fails is out of use, with the reason. Open fails only when a slot's
 // folder cannot be opened at all.
 func Open(c Config) (*Slots, error) {
-	recs, err := NewRecords(c.RecordsDir)
+	if overlap(c.RecordsDir, c.RunsDir) {
+		return nil, errors.New("runslots: the records' folder and the runs' folder overlap")
+	}
+	recs, err := NewRecords(c.RecordsDir, c.ServiceSID)
 	if err != nil {
 		return nil, err
 	}
@@ -98,13 +125,27 @@ func Open(c Config) (*Slots, error) {
 			return nil, fmt.Errorf("runslots: slot %d: %w", n, err)
 		}
 		s.slots[i] = &slot{n: n, folders: fs}
-		s.slots[i].recorded = true // read the record first
-		s.tidy(s.slots[i])
+		if in, err := recs.store.Within(fs); err != nil || in {
+			s.Close()
+			return nil, fmt.Errorf("runslots: the records' folder and slot %d's folder overlap (%v)", n, err)
+		}
+	}
+	for _, sl := range s.slots {
+		sl.keyMark = s.readKeyMark(sl.n)
+		sl.recorded = true // read the record first
+		s.tidy(sl, true)
 	}
 	return s, nil
 }
 
-// Close releases the slots' folders.
+// overlap says whether a and b, clean paths, are the same folder or one
+// is inside the other, by their names.
+func overlap(a, b string) bool {
+	a, b = strings.ToUpper(filepath.Clean(a)), strings.ToUpper(filepath.Clean(b))
+	return a == b || strings.HasPrefix(a, strings.TrimSuffix(b, `\`)+`\`) || strings.HasPrefix(b, strings.TrimSuffix(a, `\`)+`\`)
+}
+
+// Close releases the slots' folders and the records' folder.
 func (s *Slots) Close() error {
 	var errs []error
 	for _, sl := range s.slots {
@@ -112,6 +153,7 @@ func (s *Slots) Close() error {
 			errs = append(errs, sl.folders.Close())
 		}
 	}
+	errs = append(errs, s.recs.Close())
 	return errors.Join(errs...)
 }
 
@@ -124,7 +166,7 @@ type Lease struct {
 	sl *slot
 	// Folders is the run's folders, for runstart.Spec.Folders.
 	Folders *runfolders.Run
-	done    bool
+	gen     uint64
 }
 
 // Slot is the lease's slot number, for runstart.Spec.Slot and the
@@ -148,8 +190,9 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 			errs = append(errs, err)
 			continue
 		}
-		sl.state, sl.reason = InUse, nil
-		return &Lease{s: s, sl: sl, Folders: r}, nil
+		sl.gen++
+		sl.state, sl.reason, sl.lateEnd = InUse, nil, nil
+		return &Lease{s: s, sl: sl, Folders: r, gen: sl.gen}, nil
 	}
 	return nil, errors.Join(append([]error{ErrNoFreeSlot}, errs...)...)
 }
@@ -162,21 +205,27 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 // the slot is out of use until Tidy confirms the end. Otherwise every run
 // folder is removed, key/ first, and the slot is free again only if that
 // is confirmed. Done returns the run's EndResult (zero without a run) and
-// what keeps the slot out of use, if anything.
+// what keeps the slot out of use, if anything; an end Done could not
+// confirm is retried by Tidy, and what it found is then in Status.
+//
+// From Done on, the slot owns the run's end and the refused start's
+// cleanup (runstart.Error.Finish): the caller does not call them again.
+// Only the lease of the slot's current Take may end it, once: a lease
+// already done, or a copy of one, is refused and changes nothing.
 func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, error) {
 	s := l.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if l.done {
+	sl := l.sl
+	if sl.state != InUse || sl.gen != l.gen {
 		return runstart.EndResult{}, errors.New("runslots: the lease is already done")
 	}
-	l.done = true
-	sl := l.sl
+	sl.gen++ // this lease, and any copy of it, is done
 	var res runstart.EndResult
 	if run != nil {
 		var err error
 		if res, err = run.End(); err != nil {
-			sl.run = run
+			sl.run, sl.endErr = run, err // its end is retried by Tidy, not now
 		}
 	}
 	var re *runstart.Error
@@ -184,7 +233,7 @@ func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, err
 		sl.refusal = re
 	}
 	sl.state = OutOfUse // until tidy says otherwise
-	s.tidy(sl)
+	s.tidy(sl, false)
 	if sl.state == Free {
 		return res, nil
 	}
@@ -198,17 +247,19 @@ func (s *Slots) Tidy() []Status {
 	defer s.mu.Unlock()
 	for _, sl := range s.slots {
 		if sl.state == OutOfUse {
-			s.tidy(sl)
+			s.tidy(sl, true)
 		}
 	}
 	return s.status()
 }
 
 // tidy works through what keeps sl out of use, in order: the record, the
-// run's end, the refused start's cleanup, then the folders. key/ is
-// removed even while an end or a record is unresolved. sl is free only
-// when all of it is confirmed.
-func (s *Slots) tidy(sl *slot) {
+// run's end (only when end is set: Done has just tried it), the refused
+// start's cleanup, then the folders. key/ is removed even while an end
+// or a record is unresolved. A key/ found a link or replaced marks the
+// slot (keyMark). sl is free only when all of it is confirmed and it
+// carries no mark.
+func (s *Slots) tidy(sl *slot, end bool) {
 	var pending []error
 	if sl.recorded {
 		if err := s.resolveRecord(sl); err != nil {
@@ -216,10 +267,12 @@ func (s *Slots) tidy(sl *slot) {
 		}
 	}
 	if sl.run != nil {
-		if _, err := sl.run.End(); err != nil {
+		if !end {
+			pending = append(pending, fmt.Errorf("the run's end is not confirmed: %w", sl.endErr))
+		} else if res, err := sl.run.End(); err != nil {
 			pending = append(pending, fmt.Errorf("the run's end is not confirmed: %w", err))
 		} else {
-			sl.run = nil
+			sl.run, sl.lateEnd = nil, &res
 		}
 	}
 	if sl.refusal != nil {
@@ -229,18 +282,81 @@ func (s *Slots) tidy(sl *slot) {
 			sl.refusal = nil
 		}
 	}
-	if len(pending) > 0 {
+	if len(pending) > 0 || sl.keyMark != nil {
+		// key/ goes at once; the other folders wait for what is pending,
+		// or, under a mark, for the repair.
 		if err := sl.folders.ClearKey(); err != nil {
+			s.markKey(sl, err)
 			pending = append(pending, err)
+		}
+		if sl.keyMark != nil {
+			pending = append([]error{sl.keyMark}, pending...)
 		}
 		s.outOfUse(sl, errors.Join(pending...))
 		return
 	}
 	if err := sl.folders.Clear(); err != nil {
-		s.outOfUse(sl, fmt.Errorf("the run folders' removal: %w", err))
+		s.markKey(sl, err)
+		s.outOfUse(sl, errors.Join(sl.keyMark, fmt.Errorf("the run folders' removal: %w", err)))
 		return
 	}
 	sl.state, sl.reason = Free, nil
+}
+
+// errKeyMarked keeps a slot whose key/ was found a link or replaced out
+// of use until the elevated repair, or an administrator, has looked at
+// it (Repaired).
+var errKeyMarked = errors.New("key was found a link or replaced: the slot stays out of use until it is repaired")
+
+// markKey marks sl when err says key/ was found a link or replaced; the
+// mark is kept in the records' folder too. A mark that cannot be kept
+// there still holds until the service stops.
+func (s *Slots) markKey(sl *slot, err error) {
+	if !errors.Is(err, runfolders.ErrKeyWasLink) && !errors.Is(err, runfolders.ErrKeyChanged) {
+		return
+	}
+	if sl.keyMark == nil {
+		sl.keyMark = errKeyMarked
+	}
+	if werr := s.recs.store.Write(keyMarkName(sl.n), []byte(err.Error())); werr != nil {
+		sl.keyMark = fmt.Errorf("%w (and it could not be kept for a restart: %v)", errKeyMarked, werr)
+	}
+}
+
+func keyMarkName(n int) string { return fmt.Sprintf("slot%d.keymark", n) }
+
+// readKeyMark is the slot's kept mark, at Open: none when there is no
+// mark file, the mark when there is one, and the mark too when it cannot
+// be read.
+func (s *Slots) readKeyMark(n int) error {
+	_, err := s.recs.store.Read(keyMarkName(n))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w (its mark cannot be read: %v)", errKeyMarked, err)
+	}
+	return errKeyMarked
+}
+
+// Repaired drops slot n's key mark, once the elevated repair, or an
+// administrator, has looked at the slot, and tidies it. The mark file is
+// removed first; if that fails, the mark stays.
+func (s *Slots) Repaired(n int) error {
+	if n < 1 || n > Count {
+		return ErrBadSlot
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sl := s.slots[n-1]
+	if err := s.recs.store.Remove(keyMarkName(n)); err != nil {
+		return fmt.Errorf("runslots: removing slot %d's key mark: %w", n, err)
+	}
+	sl.keyMark = nil
+	if sl.state == OutOfUse {
+		s.tidy(sl, true)
+	}
+	return nil
 }
 
 // resolveRecord handles the slot's record, if there is one.
@@ -276,6 +392,9 @@ type Status struct {
 	Slot   int
 	State  State
 	Reason string
+	// LateEnd is what the slot's last run's end found when Tidy, not
+	// Done, confirmed it (nil otherwise), until the slot is taken again.
+	LateEnd *runstart.EndResult
 }
 
 // Status is the slots' status.
@@ -288,7 +407,7 @@ func (s *Slots) Status() []Status {
 func (s *Slots) status() []Status {
 	out := make([]Status, 0, Count)
 	for _, sl := range s.slots {
-		st := Status{Slot: sl.n, State: sl.state}
+		st := Status{Slot: sl.n, State: sl.state, LateEnd: sl.lateEnd}
 		if sl.reason != nil {
 			st.Reason = sl.reason.Error()
 		}

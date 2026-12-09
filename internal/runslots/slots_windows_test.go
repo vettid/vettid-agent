@@ -2,6 +2,7 @@ package runslots
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runstart"
 )
@@ -44,12 +46,21 @@ func config(t *testing.T) Config {
 	t.Helper()
 	base := t.TempDir()
 	c := Config{RunsDir: filepath.Join(base, "runs"), RecordsDir: filepath.Join(base, "records"), ServiceSID: selfSID(t)}
-	for _, d := range []string{c.RunsDir, c.RecordsDir} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Mkdir(c.RunsDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
 	return c
+}
+
+// records opens the records' folder as the service does (it makes it).
+func records(t *testing.T, c Config) *Records {
+	t.Helper()
+	r, err := NewRecords(c.RecordsDir, c.ServiceSID)
+	if err != nil {
+		t.Fatalf("NewRecords: %v", err)
+	}
+	t.Cleanup(func() { r.Close() })
+	return r
 }
 
 func open(t *testing.T, c Config) *Slots {
@@ -109,10 +120,7 @@ func setPathList(t *testing.T, path, sddl string) {
 
 func TestRecords(t *testing.T) {
 	c := config(t)
-	r, err := NewRecords(c.RecordsDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := records(t, c)
 	if rec, err := r.read(1); rec != nil || err != nil {
 		t.Fatalf("no record: %+v, %v", rec, err)
 	}
@@ -146,6 +154,132 @@ func TestRecords(t *testing.T) {
 			t.Errorf("slot %d: %v", bad, err)
 		}
 	}
+	if err := r.Created(1, 1234, windows.Filetime{}); err == nil {
+		t.Error("Created with no creation time")
+	}
+	if err := r.Created(1, 0, ft); err == nil {
+		t.Error("Created with no process id")
+	}
+	// Only the two forms written are records; anything else is an error.
+	for _, bad := range []string{
+		`{"creating":true,"pid":1234}`,
+		`{"creating":true,"created":5}`,
+		`{"creating":false}`,
+		`{"creating":true,"other":1}`,
+		`{"creating":true}{"creating":true}`,
+		`not a record`,
+	} {
+		if err := os.WriteFile(filepath.Join(c.RecordsDir, "slot1.record"), []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if rec, err := r.read(1); err == nil {
+			t.Errorf("%s read as %+v", bad, rec)
+		}
+	}
+	// A record that is a folder, or a link, is not read through.
+	if err := r.Clear(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(c.RecordsDir, "slot1.record"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := r.read(1); err == nil {
+		t.Errorf("a folder read as %+v", rec)
+	}
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte(`{"creating":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(target, filepath.Join(c.RecordsDir, "slot1.record.x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(c.RecordsDir, "slot1.record.x"), filepath.Join(c.RecordsDir, "slot2.record")); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := r.read(2); err == nil {
+		t.Errorf("a hard link read as %+v", rec)
+	}
+	if err := r.Clear(2); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(target); err != nil || len(b) == 0 {
+		t.Errorf("the hard link's other name: %q, %v", b, err)
+	}
+	if err := os.Symlink(target, filepath.Join(c.RecordsDir, "slot2.record")); err == nil {
+		if rec, err := r.read(2); err == nil {
+			t.Errorf("a link read as %+v", rec)
+		}
+	} else {
+		t.Logf("no symbolic link here (%v); the folder case stands", err)
+	}
+}
+
+// The records' folder is made with the service's protected list; a
+// folder already there with another list, or one that overlaps the runs'
+// folder, is refused.
+func TestRecordsFolder(t *testing.T) {
+	c := config(t)
+	records(t, c).Close()
+	assertList(t, c.RecordsDir, runfolders.BaseList(c.ServiceSID))
+	other := filepath.Join(filepath.Dir(c.RunsDir), "plain")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := NewRecords(other, c.ServiceSID); err == nil {
+		r.Close()
+		t.Error("a records' folder with an inherited list was taken")
+	}
+	for _, dir := range []string{c.RunsDir, filepath.Join(c.RunsDir, "1"), filepath.Join(c.RunsDir, "x"), filepath.Dir(c.RunsDir)} {
+		cc := c
+		cc.RecordsDir = dir
+		if s, err := Open(cc); err == nil {
+			s.Close()
+			t.Errorf("records in %s were taken", dir)
+		}
+	}
+}
+
+func assertList(t *testing.T, path, want string) {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := launcher.NormalList(sd.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := launcher.NormalList(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != w {
+		t.Errorf("%s's list: %s, want %s", path, got, w)
+	}
+}
+
+// A record whose launcher's identity is incomplete (an id without a
+// creation time) is not taken as "another creation time": the slot stays
+// out of use, the process is left alone, and the record is kept.
+func TestOpenIncompleteRecord(t *testing.T) {
+	c := config(t)
+	cmd, _ := child(t)
+	records(t, c)
+	if err := os.WriteFile(filepath.Join(c.RecordsDir, "slot1.record"),
+		[]byte(fmt.Sprintf(`{"creating":true,"pid":%d}`, cmd.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := open(t, c)
+	wantState(t, s, 1, OutOfUse)
+	wantState(t, s, 2, Free)
+	if exited(cmd, 300*time.Millisecond) {
+		t.Fatal("the process named by an incomplete record was ended")
+	}
+	if _, err := os.Lstat(filepath.Join(c.RecordsDir, "slot1.record")); err != nil {
+		t.Errorf("the record is gone: %v", err)
+	}
+	s.Tidy()
+	wantState(t, s, 1, OutOfUse)
 }
 
 // child starts a stand-in launcher and returns it with its creation
@@ -190,7 +324,7 @@ func exited(cmd *exec.Cmd, within time.Duration) bool {
 func TestOpenEndsARecordedLauncher(t *testing.T) {
 	c := config(t)
 	cmd, created := child(t)
-	r, _ := NewRecords(c.RecordsDir)
+	r := records(t, c)
 	if err := r.Created(1, uint32(cmd.Process.Pid), created); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +346,7 @@ func TestOpenAnotherCreationTime(t *testing.T) {
 	c := config(t)
 	cmd, created := child(t)
 	created.LowDateTime++
-	r, _ := NewRecords(c.RecordsDir)
+	r := records(t, c)
 	if err := r.Created(2, uint32(cmd.Process.Pid), created); err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +382,7 @@ func TestOpenUnresolvedRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs.Close()
-	r, _ := NewRecords(c.RecordsDir)
+	r := records(t, c)
 	if err := r.Creating(1); err != nil {
 		t.Fatal(err)
 	}
@@ -354,18 +488,90 @@ func TestTakeAndDone(t *testing.T) {
 	}
 }
 
-// fakeFinish is a refused start's cleanup that fails until ok is set.
-type fakeFinish struct{ ok bool }
-
-func (f *fakeFinish) Finish() error {
-	if f.ok {
-		return nil
+// A copy of a lease kept past its Done cannot end the slot's next run.
+func TestStaleLease(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return errors.New("the job is not confirmed ended")
+	stale := *l
+	if _, err := l.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.Take(false)
+	if err != nil || next.Slot() != 1 {
+		t.Fatalf("Take: %v, %v", next, err)
+	}
+	if _, err := stale.Done(nil, nil); err == nil {
+		t.Fatal("a stale lease ended the slot's next run")
+	}
+	wantState(t, s, 1, InUse)
+	if _, err := os.Lstat(next.Folders.Path(runfolders.Work)); err != nil {
+		t.Errorf("the next run's work: %v", err)
+	}
+	if _, err := next.Done(nil, nil); err != nil {
+		t.Fatalf("the current lease's Done: %v", err)
+	}
+	wantState(t, s, 1, Free)
 }
 
-// A refused start whose cleanup is pending: key/ goes at once, the other
-// folders wait, the slot is out of use until the cleanup finishes.
+// A key/ that became a link keeps its slot out of use through every
+// Tidy and a restart, until Repaired: found at the run's end, and found
+// by Open's start pass.
+func TestKeyLinkKeepsSlotOutOfUse(t *testing.T) {
+	c := config(t)
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	junction(t, filepath.Join(c.RunsDir, "1", runfolders.Key), outside)
+	if _, err := l.Done(nil, nil); !errors.Is(err, runfolders.ErrKeyWasLink) {
+		t.Fatalf("Done: %v, want ErrKeyWasLink", err)
+	}
+	for i := 0; i < 2; i++ {
+		st := wantState(t, s, 1, OutOfUse)
+		if !strings.Contains(st.Reason, "repaired") {
+			t.Errorf("the reason: %s", st.Reason)
+		}
+		s.Tidy()
+	}
+	s.Close()
+	// After a restart the mark still holds.
+	s = open(t, c)
+	wantState(t, s, 1, OutOfUse)
+	wantState(t, s, 2, Free)
+	if err := s.Repaired(1); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, s, 1, Free)
+	// Planted before the service's start: the start pass finds it.
+	s.Close()
+	junction(t, filepath.Join(c.RunsDir, "2", runfolders.Key), outside)
+	s = open(t, c)
+	wantState(t, s, 1, Free)
+	wantState(t, s, 2, OutOfUse)
+	s.Tidy()
+	wantState(t, s, 2, OutOfUse)
+	if err := s.Repaired(2); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, s, 2, Free)
+	if b, err := os.ReadFile(keep); err != nil || string(b) != "keep" {
+		t.Errorf("the junction's target: %q, %v", b, err)
+	}
+}
+
+// A refused start whose cleanup is pending (a *runstart.Error with
+// Pending, as Start returns it, here wrapped): key/ goes at once, the
+// other folders wait, the slot is out of use until its Finish succeeds.
 func TestDonePendingRefusal(t *testing.T) {
 	c := config(t)
 	s := open(t, c)
@@ -379,9 +585,14 @@ func TestDonePendingRefusal(t *testing.T) {
 	if err := os.WriteFile(l.Folders.KeyPath(), []byte("k"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeFinish{}
-	l.sl.refusal = f // as Done records a *runstart.Error with Pending
-	if _, err := l.Done(nil, nil); err == nil {
+	ok := false
+	refusal := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		if ok {
+			return nil
+		}
+		return errors.New("the job is not confirmed ended")
+	})
+	if _, err := l.Done(nil, fmt.Errorf("starting: %w", refusal)); err == nil {
 		t.Fatal("Done with a pending cleanup freed the slot")
 	}
 	wantState(t, s, 1, OutOfUse)
@@ -394,7 +605,7 @@ func TestDonePendingRefusal(t *testing.T) {
 	}
 	s.Tidy()
 	wantState(t, s, 1, OutOfUse)
-	f.ok = true
+	ok = true
 	s.Tidy()
 	wantState(t, s, 1, Free)
 	if n := entries(t, slot); len(n) != 0 {

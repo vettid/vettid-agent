@@ -241,7 +241,8 @@ jobs:
           go test -count=1 -v ./internal/runslots | tee "$RUNNER_TEMP/runslots.txt"
           for t in TestRecords TestOpenEndsARecordedLauncher TestOpenAnotherCreationTime TestOpenUnresolvedRecords \
                    TestOpenStartPass TestTakeAndDone TestDonePendingRefusal TestDoneRefusalFinished \
-                   TestDoneUnconfirmedEnd TestDoneLeft TestSlotsKeepRunsApart; do
+                   TestDoneUnconfirmedEnd TestDoneLeft TestSlotsKeepRunsApart TestRecordsFolder \
+                   TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: service account probe, verbose

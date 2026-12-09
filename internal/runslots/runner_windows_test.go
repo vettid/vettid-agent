@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"unsafe"
@@ -70,8 +71,9 @@ func as(t *testing.T, tok windows.Token, f func() error) error {
 }
 
 // TestSlotsKeepRunsApart: two runs in the two slots, each as its slot's
-// runner on a logon of its own: each reads its own secret, neither reads
-// the other's, nor writes in the other's folders.
+// runner on a logon of its own: each reads its own secret and writes its
+// own key file; neither reads the other's secret, writes in the other's
+// work or key, nor reads, replaces or adds a durable record.
 func TestSlotsKeepRunsApart(t *testing.T) {
 	requireElevated(t)
 	b := make([]byte, 4)
@@ -99,11 +101,12 @@ func TestSlotsKeepRunsApart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s := open(t, config(t))
+	c := config(t)
+	s := open(t, c)
 	var leases [Count]*Lease
 	var secrets [Count]string
 	for i := range leases {
-		l, err := s.Take(false)
+		l, err := s.Take(true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,6 +143,37 @@ func TestSlotsKeepRunsApart(t *testing.T) {
 		}); !denied(err) {
 			t.Errorf("slot %d writing in slot %d's work: %v", i+1, other+1, err)
 		}
+		if err := as(t, toks[i], func() error {
+			return os.WriteFile(leases[other].Folders.KeyPath(), []byte("k"), 0o600)
+		}); !denied(err) {
+			t.Errorf("slot %d writing slot %d's key file: %v", i+1, other+1, err)
+		}
+		if err := as(t, toks[i], func() error {
+			return os.WriteFile(leases[i].Folders.KeyPath(), []byte("k"), 0o600)
+		}); err != nil {
+			t.Errorf("slot %d writing its own key file: %v", i+1, err)
+		}
+	}
+	// The durable records: a runner reads none, replaces none, adds none.
+	if err := s.Records().Creating(1); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(c.RecordsDir, "slot1.record")
+	for i := range toks {
+		if err := as(t, toks[i], func() error { _, err := os.ReadFile(record); return err }); !denied(err) {
+			t.Errorf("slot %d's runner reading a record: %v", i+1, err)
+		}
+		if err := as(t, toks[i], func() error { return os.WriteFile(record, []byte(`{"creating":true}`), 0o600) }); !denied(err) {
+			t.Errorf("slot %d's runner replacing a record: %v", i+1, err)
+		}
+		if err := as(t, toks[i], func() error {
+			return os.WriteFile(filepath.Join(c.RecordsDir, "slot2.record"), []byte(`{"creating":true}`), 0o600)
+		}); !denied(err) {
+			t.Errorf("slot %d's runner adding a record: %v", i+1, err)
+		}
+	}
+	if err := s.Records().Clear(1); err != nil {
+		t.Fatal(err)
 	}
 	for i, l := range leases {
 		if _, err := l.Done(nil, nil); err != nil {

@@ -67,40 +67,54 @@ func OpenSlot(path, service string) (*Slot, error) {
 	if !launcher.ValidSID(service) {
 		return nil, fmt.Errorf("the service SID %q is not a SID", service)
 	}
-	if len(path) < 4 || path[1] != ':' || path[2] != '\\' || filepath.Clean(path) != path ||
-		!(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z') {
-		return nil, fmt.Errorf("the slot's folder %q is not a clean absolute path on a drive", path)
+	h, err := openOwned(path, service, "the slot's folder")
+	if err != nil {
+		return nil, err
+	}
+	return &Slot{path: path, root: h, service: service}, nil
+}
+
+// openOwned opens the folder at path (what names it in errors), making
+// it if it is missing, owned by service with BaseList, as OpenSlot says.
+func openOwned(path, service, what string) (windows.Handle, error) {
+	if !cleanDrivePath(path) {
+		return 0, fmt.Errorf("%s %q is not a clean absolute path on a drive", what, path)
 	}
 	sd, err := createSD(service, BaseList(service))
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	// Shared for reading and writing, not for deleting: the folder cannot
-	// be renamed or removed while the slot is open.
+	// be renamed or removed while it is open.
 	h, err := ntCreate(0, `\??\`+path, windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN_IF, windows.FILE_DIRECTORY_FILE, sd)
 	if err != nil {
-		return nil, fmt.Errorf("opening the slot's folder: %w", err)
+		return 0, fmt.Errorf("opening %s: %w", what, err)
 	}
-	s := &Slot{path: path, root: h, service: service}
-	if err := s.check(); err != nil {
+	if err := checkOwned(h, service); err != nil {
 		windows.CloseHandle(h)
-		return nil, err
+		return 0, fmt.Errorf("%s: %w", what, err)
 	}
-	return s, nil
+	return h, nil
 }
 
-func (s *Slot) check() error {
-	if err := isFolder(s.root); err != nil {
-		return fmt.Errorf("the slot's folder: %w", err)
+// cleanDrivePath says whether path is a clean absolute path on a drive
+// (X:\...).
+func cleanDrivePath(path string) bool {
+	return len(path) >= 4 && path[1] == ':' && path[2] == '\\' && filepath.Clean(path) == path &&
+		(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z')
+}
+
+// checkOwned checks that h is a folder, not a link, owned by service,
+// with exactly BaseList.
+func checkOwned(h windows.Handle, service string) error {
+	if err := isFolder(h); err != nil {
+		return err
 	}
-	if err := checkOwner(s.root, s.service); err != nil {
-		return fmt.Errorf("the slot's folder: %w", err)
+	if err := checkOwner(h, service); err != nil {
+		return err
 	}
-	if err := checkList(s.root, BaseList(s.service)); err != nil {
-		return fmt.Errorf("the slot's folder: %w", err)
-	}
-	return nil
+	return checkList(h, BaseList(service))
 }
 
 // Path is the slot's folder.
