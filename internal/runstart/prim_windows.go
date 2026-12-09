@@ -494,11 +494,25 @@ func assignReady() error {
 	if !assignHeld {
 		return nil
 	}
-	if err := disableVerified(); err != nil {
+	if err := disableCheck(); err != nil {
 		return fmt.Errorf("SeAssignPrimaryTokenPrivilege's disable after an earlier create is not verified: %w", err)
 	}
 	assignHeld = false
 	return nil
+}
+
+// disableCheck is disableVerified; a var, so a test can make it fail.
+var disableCheck = disableVerified
+
+// afterCreate, under assignMu, disables the privilege after a create and
+// reads it back: one not verified holds further creates (assignHeld).
+// Both errors, the create's and the disable's, are kept.
+func afterCreate(createErr error) error {
+	if derr := disableCheck(); derr != nil {
+		assignHeld = true
+		return errors.Join(createErr, fmt.Errorf("disabling SeAssignPrimaryTokenPrivilege after the create: %w", derr))
+	}
+	return createErr
 }
 
 func setAssignPrimary(enable bool) error {
@@ -616,18 +630,13 @@ func createLauncher(c createSpec) (windows.ProcessInformation, error) {
 	err = windows.CreateProcessAsUser(c.tok, exe, &cl[0], psa, tsa, true,
 		windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT,
 		&c.env[0], dir, &si.StartupInfo, &pi)
-	derr := disableVerified()
-	if derr != nil {
-		assignHeld = true
-		derr = fmt.Errorf("disabling SeAssignPrimaryTokenPrivilege after the create: %w", derr)
-	}
 	if err != nil {
-		return windows.ProcessInformation{}, errors.Join(fmt.Errorf("CreateProcessAsUser: %w", err), derr)
+		return windows.ProcessInformation{}, afterCreate(fmt.Errorf("CreateProcessAsUser: %w", err))
 	}
-	if derr != nil {
+	if err := afterCreate(nil); err != nil {
 		// The launcher exists, suspended: the caller refuses the run and
 		// ends it (pi is returned for that).
-		return pi, derr
+		return pi, err
 	}
 	return pi, nil
 }

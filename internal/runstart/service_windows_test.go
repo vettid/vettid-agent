@@ -105,6 +105,14 @@ type scenario struct {
 	// HoldLauncher keeps one SYNCHRONIZE handle to the launcher through
 	// the launcher-gone check (beforeGoneHook).
 	HoldLauncher bool `json:"hold_launcher,omitempty"`
+	// Resume fakes the program's ResumeThread: "0" (resumed, count 0
+	// reported), "2" (not resumed, count 2) or "err" (not resumed, an
+	// error).
+	Resume string `json:"resume,omitempty"`
+	// CtimeFail makes the launcher's creation-time read fail;
+	// DisableFail makes the disable after the create fail once.
+	CtimeFail   bool `json:"ctime_fail,omitempty"`
+	DisableFail bool `json:"disable_fail,omitempty"`
 }
 
 // outcome is what Start (and the run's end) gave for a scenario.
@@ -159,6 +167,11 @@ var scenarios = []scenario{
 	{Name: "bad-image", BadImage: true},
 	{Name: "bad-password", BadPassword: true},
 	{Name: "held-launcher", HoldLauncher: true},
+	{Name: "resume-0", Resume: "0"},
+	{Name: "resume-2", Resume: "2"},
+	{Name: "resume-err", Resume: "err"},
+	{Name: "ctime-fail", CtimeFail: true},
+	{Name: "disable-fail", DisableFail: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -313,7 +326,34 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 			kept, _ = windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
 		}
 	}
+	switch sc.Resume {
+	case "0":
+		programResume = func(th windows.Handle) (uint32, error) {
+			_, err := windows.ResumeThread(th)
+			return 0, err
+		}
+	case "2":
+		programResume = func(windows.Handle) (uint32, error) { return 2, nil }
+	case "err":
+		programResume = func(windows.Handle) (uint32, error) { return 0, errors.New("a test fault") }
+	}
+	if sc.CtimeFail {
+		launcherCreated = func(windows.Handle) (windows.Filetime, error) {
+			return windows.Filetime{}, errors.New("a test fault")
+		}
+	}
+	if sc.DisableFail {
+		once := false
+		disableCheck = func() error {
+			if !once {
+				once = true
+				return errors.New("a test fault")
+			}
+			return disableVerified()
+		}
+	}
 	r, err := Start(spec)
+	programResume, launcherCreated, disableCheck = windows.ResumeThread, creationTime, disableVerified
 	beforeGoneHook = nil
 	if kept != 0 {
 		windows.CloseHandle(kept)
@@ -652,6 +692,36 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		refused(StepLauncherGone)
 		if o.Ran {
 			t.Error("the program ran")
+		}
+		return
+	case "resume-0", "resume-err":
+		// The program may have run: Started, and the run refused once
+		// its job's end is confirmed.
+		refused(StepProgramResume)
+		if !o.Started {
+			t.Error("not marked started")
+		}
+		return
+	case "resume-2":
+		refused(StepProgramResume)
+		if o.Started || o.Ran {
+			t.Errorf("started %v, ran %v; the program was never resumed", o.Started, o.Ran)
+		}
+		return
+	case "ctime-fail":
+		// The creation time not read: the record stays "creating" (no
+		// "created"), and is cleared once the launcher's end is confirmed.
+		refused(StepLauncherStart)
+		if slices.ContainsFunc(o.Calls, func(c string) bool { return strings.HasPrefix(c, "created") }) {
+			t.Errorf("calls %v: the record got an id without a creation time", o.Calls)
+		}
+		return
+	case "disable-fail":
+		// The disable after the create not verified: the id and creation
+		// time are recorded before the refusal.
+		refused(StepLauncherStart)
+		if i, j := slices.Index(o.Calls, "created true"), slices.Index(o.Calls, "clear"); i < 0 || j < i {
+			t.Errorf("calls %v: want the id recorded before the clear", o.Calls)
 		}
 		return
 	case "bad-password":

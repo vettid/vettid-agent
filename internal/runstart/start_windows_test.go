@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,13 +168,88 @@ func TestCleanupKeepsTheProgramUntilTheWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := make(chan struct{})
-	st := &starter{job: job, checked: worker, proc: proc}
-	if err := st.cleanup(); err == nil || st.proc == 0 || st.job != 0 {
-		t.Fatalf("with the worker running: %v, proc %#x, job %#x; want pending, the program's handle kept, the job closed", err, st.proc, st.job)
+	held := &fakeHeld{link: true, tag: 0xA000000C}
+	st := &starter{job: job, checked: worker, proc: proc, held: held}
+	if err := st.cleanup(); err == nil || st.proc == 0 || st.job != 0 || held.events != nil {
+		t.Fatalf("with the worker running: %v, proc %#x, job %#x, held %v; want pending, the program's handle and the folder kept, the job closed", err, st.proc, st.job, held.events)
 	}
 	close(worker)
-	if err := st.cleanup(); err != nil || st.proc != 0 {
-		t.Fatalf("after the worker returned: %v, proc %#x", err, st.proc)
+	if err := st.cleanup(); err != nil || st.proc != 0 || st.held != nil {
+		t.Fatalf("after the worker returned: %v, proc %#x, held %v", err, st.proc, st.held)
+	}
+	// The folder is read for a link before its close, once.
+	if want := []string{"link", "close"}; !slices.Equal(held.events, want) {
+		t.Errorf("the held folder's events %v, want %v", held.events, want)
+	}
+	if !st.link || st.tag != 0xA000000C {
+		t.Errorf("the link read: %v, %#x", st.link, st.tag)
+	}
+}
+
+// fakeHeld records the order of what is done to a held folder.
+type fakeHeld struct {
+	link   bool
+	tag    uint32
+	events []string
+}
+
+func (f *fakeHeld) BecameLink() (bool, uint32, error) {
+	f.events = append(f.events, "link")
+	return f.link, f.tag, nil
+}
+func (f *fakeHeld) EntryName() string { return "f.txt" }
+func (f *fakeHeld) Close() error {
+	f.events = append(f.events, "close")
+	return nil
+}
+
+// TestAfterCreate: a disable after the create that can't be verified
+// holds further creates (assignHeld), keeps the create's error beside its
+// own, and the next create is refused while it is not verified.
+func TestAfterCreate(t *testing.T) {
+	saved := disableCheck
+	defer func() { disableCheck = saved; assignHeld = false }()
+	assignMu.Lock()
+	defer assignMu.Unlock()
+	disableErr := errors.New("not verified")
+	disableCheck = func() error { return disableErr }
+	createErr := errors.New("the create failed")
+	err := afterCreate(createErr)
+	if !errors.Is(err, createErr) || !errors.Is(err, disableErr) || !assignHeld {
+		t.Fatalf("afterCreate: %v, held %v; want both errors and held", err, assignHeld)
+	}
+	if err := assignReady(); !errors.Is(err, disableErr) {
+		t.Fatalf("the next create: %v; want refused", err)
+	}
+	disableCheck = func() error { return nil }
+	if err := assignReady(); err != nil || assignHeld {
+		t.Fatalf("verified: %v, held %v", err, assignHeld)
+	}
+	if err := afterCreate(nil); err != nil || assignHeld {
+		t.Fatalf("a verified disable: %v, held %v", err, assignHeld)
+	}
+}
+
+// TestWriteStdinCarriesTheJobsEnd: when the job can't be ended at the
+// stdin timeout, the refusal says so.
+func TestWriteStdinCarriesTheJobsEnd(t *testing.T) {
+	savedWorker, savedStdin := workerWait, stdinWait
+	workerWait, stdinWait = 50*time.Millisecond, 50*time.Millisecond
+	defer func() { workerWait, stdinWait = savedWorker, savedStdin }()
+	pipes, err := newStdPipes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No job: ending it fails.
+	st := &starter{pipes: pipes, s: Spec{Value: make([]byte, 4<<20), Timeout: 50 * time.Millisecond}}
+	err = st.writeStdin()
+	if err == nil || !strings.Contains(err.Error(), "ending the job") {
+		t.Errorf("the refusal: %v; want the job's failed end said", err)
+	}
+	windows.CloseHandle(st.pipes.inR)
+	st.pipes.inR = 0
+	if err := st.cleanup(); err != nil {
+		t.Fatalf("after the writer returned: %v", err)
 	}
 }
 

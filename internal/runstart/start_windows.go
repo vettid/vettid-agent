@@ -108,6 +108,22 @@ type Spec struct {
 	Log *slog.Logger
 }
 
+// heldFolder is the service's hold of the working folder after the
+// check before the resume (*launcher.HeldCwd); an interface so a test can
+// see the order of its release.
+type heldFolder interface {
+	BecameLink() (link bool, tag uint32, err error)
+	EntryName() string
+	Close() error
+}
+
+// programResume resumes the program's first thread; launcherCreated
+// reads the launcher's creation time. Vars, so a test can make them fail.
+var (
+	programResume   = windows.ResumeThread
+	launcherCreated = creationTime
+)
+
 // stepEnd is the step of Run.End's error: a pending end, for status and
 // the slot, never a member-facing refusal (Error.Text gives no text).
 const stepEnd = "end"
@@ -131,7 +147,12 @@ type Error struct {
 	// or desktop not removed, a grant not revoked, or the durable record
 	// not cleared): the slot stays out of use until Finish succeeds.
 	Pending bool
-	Err     error
+	// BecameLink and Tag are what a read of the held folder found once
+	// the job had ended, after a refusal that held it (as Run.End's
+	// EndResult); for status and the Event Log.
+	BecameLink bool
+	Tag        uint32
+	Err        error
 
 	retry func() error
 }
@@ -185,7 +206,7 @@ type Run struct {
 	job      windows.Handle
 	jobEnded bool
 	proc     windows.Handle
-	held     *launcher.HeldCwd
+	held     heldFolder
 	linkRead bool
 	checked  <-chan struct{}
 	ws       windows.Handle // the station, while its entry is to be removed
@@ -344,8 +365,13 @@ type starter struct {
 	// confirmed and the worker has returned; stdinDone is a stdin writer
 	// that has not returned.
 	proc      windows.Handle
-	held      *launcher.HeldCwd
+	held      heldFolder
 	stdinDone <-chan struct{}
+	// link, tag and linkRead are the held folder's read for a link, made
+	// once before its release.
+	link     bool
+	tag      uint32
+	linkRead bool
 	// goneAfter is how long the launcher-gone check took.
 	goneAfter time.Duration
 }
@@ -414,10 +440,16 @@ func Start(s Spec) (*Run, error) {
 		if !errors.As(err, &e) {
 			e = &Error{Step: launcher.StepReport, Err: err}
 		}
-		if cerr := st.cleanup(); cerr != nil {
+		cerr := st.cleanup()
+		e.BecameLink, e.Tag = st.link, st.tag
+		if cerr != nil {
 			e.Pending = true
 			e.Err = errors.Join(e.Err, cerr)
-			e.retry = st.cleanup
+			e.retry = func() error {
+				err := st.cleanup()
+				e.BecameLink, e.Tag = st.link, st.tag
+				return err
+			}
 		}
 		st.log.Warn("run refused", "slot", s.Slot, "step", e.Step, "pending", e.Pending, "err", e.Err)
 		return nil, e
@@ -561,7 +593,7 @@ func (st *starter) start() (*Run, error) {
 	// creation time can't be read.
 	createErr := err
 	st.pi = pi
-	created, err := creationTime(pi.Process)
+	created, err := launcherCreated(pi.Process)
 	if err != nil {
 		return nil, refuse(StepLauncherStart, errors.Join(createErr, fmt.Errorf("the launcher's creation time: %w", err)))
 	}
@@ -795,33 +827,32 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	if err != nil {
 		return nil, refuse(StepCwdBeforeResume, err)
 	}
-	keepHeld := false
-	defer func() {
-		if !keepHeld {
-			_ = held.Close()
-		}
-	}()
+	// From here the program's handle and the held folder are the
+	// starter's: a refusal releases them as Run.End does, once the job's
+	// end is confirmed (and the check's worker has returned).
+	st.proc, st.held = proc, held
+	keepProc = true
 	if s.Way == WayFile {
 		if err := s.Folders.GrantSecret(st.logon); err != nil {
 			return nil, refuse(StepSecretGrant, err)
 		}
 	}
-	if n, err := windows.ResumeThread(th); err != nil || n != 1 {
-		return nil, refuse(StepProgramResume, fmt.Errorf("ResumeThread: %d, %v", n, err))
+	if n, err := programResume(th); err != nil || n != 1 {
+		// A count of 0 says the thread was already running; with an error
+		// the count is unknown: either way the program may have run.
+		return nil, &Error{Step: StepProgramResume, Started: err != nil || n == 0,
+			Err: fmt.Errorf("ResumeThread: %d, %v", n, err)}
 	}
 	checked, err := launcher.CwdAfterResume(proc, st.job, rep)
 	if err != nil {
 		// The job's end (and so Pending, and the text) is decided by the
-		// cleanup, which waits for the worker and then releases the
-		// program's handle and the held folder, as Run.End does.
-		st.checked, st.proc, st.held = checked, proc, held
-		keepProc, keepHeld = true, true
+		// cleanup, which waits for the worker.
+		st.checked = checked
 		return nil, &Error{Step: StepCwdAfterResume, Started: true, Err: err}
 	}
 	if s.Way == WayStdin {
 		if err := st.writeStdin(); err != nil {
-			st.checked, st.proc, st.held = checked, proc, held
-			keepProc, keepHeld = true, true
+			st.checked = checked
 			return nil, &Error{Step: StepSecretWrite, Started: true, Err: err}
 		}
 	}
@@ -835,7 +866,7 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	}
 	// Handed to the Run.
 	st.pipes.outR, st.job, st.ws, st.desk, st.granted = 0, 0, 0, 0, false
-	keepProc, keepHeld = true, true
+	st.proc, st.held = 0, nil
 	return run, nil
 }
 
@@ -872,6 +903,10 @@ func (st *starter) cleanup() error {
 	// As in Run.End: the held folder and the program's handle only once
 	// the job's end is confirmed and the worker has returned.
 	if st.job == 0 && st.checked == nil {
+		if st.held != nil && !st.linkRead {
+			st.link, st.tag, _ = st.held.BecameLink()
+			st.linkRead = true
+		}
 		if st.held != nil {
 			if err := st.held.Close(); err != nil {
 				errs = append(errs, err)

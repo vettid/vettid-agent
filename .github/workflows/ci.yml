@@ -196,6 +196,8 @@ jobs:
                    TestStartInService/plain TestStartInService/env TestStartInService/stdin TestStartInService/file \
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password TestStartInService/held-launcher \
+                   TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
+                   TestStartInService/ctime-fail TestStartInService/disable-fail TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
                    TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runstart.txt" || { echo "::error::$t did not pass"; exit 1; }
