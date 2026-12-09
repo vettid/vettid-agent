@@ -78,6 +78,24 @@ func createAs(path string, data []byte) error {
 	return errors.Join(err, f.Close())
 }
 
+// createWithList makes a new file at path with the protected list sddl,
+// as the launcher writes the key file.
+func createWithList(path, sddl string, data []byte) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	p, _ := windows.UTF16PtrFromString(path)
+	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, &sa, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	var n uint32
+	return windows.WriteFile(h, data, &n, nil)
+}
+
 func denied(err error) bool {
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, os.ErrPermission)
 }
@@ -104,7 +122,8 @@ func TestRunnerReach(t *testing.T) {
 		}
 	})
 	tok := logonBatch(t, acct.Name, pw)
-	clear(pw)
+	// Kept for the second logon, cleared at the end.
+	defer clear(pw)
 	defer tok.Close()
 	logon, err := launcher.LogonSID(tok)
 	if err != nil {
@@ -165,6 +184,14 @@ func TestRunnerReach(t *testing.T) {
 			if err := as(t, tok, func() error { return os.Rename(r.Path(name), r.Path(name)+"-moved") }); !denied(err) {
 				t.Errorf("renaming %s: %v", name, err)
 			}
+			// What it made inside, it may remove.
+			if err := as(t, tok, func() error { return os.RemoveAll(filepath.Join(r.Path(name), "sub")) }); err != nil {
+				t.Errorf("removing a subfolder of %s: %v", name, err)
+			}
+		}
+		// An empty run folder cannot be removed either.
+		if err := as(t, tok, func() error { return os.Remove(r.Path(Tmp)) }); !denied(err) {
+			t.Errorf("removing tmp: %v", err)
 		}
 	})
 	t.Run("work in", func(t *testing.T) {
@@ -186,6 +213,9 @@ func TestRunnerReach(t *testing.T) {
 		if err := as(t, tok, func() error { return os.Remove(input) }); !denied(err) {
 			t.Errorf("removing an input: %v", err)
 		}
+		if err := as(t, tok, func() error { return os.Rename(r.Path(In), r.Path(Work)+`\in2`) }); !denied(err) {
+			t.Errorf(`renaming work\in: %v`, err)
+		}
 	})
 	t.Run("secret before its grant", func(t *testing.T) {
 		if err := as(t, tok, func() error { _, err := os.ReadFile(secretPath); return err }); !denied(err) {
@@ -193,9 +223,18 @@ func TestRunnerReach(t *testing.T) {
 		}
 	})
 	t.Run("key", func(t *testing.T) {
-		// The launcher's write: a new file, by its full path.
-		if err := as(t, tok, func() error { return createAs(r.KeyPath(), []byte("key")) }); err != nil {
+		// The launcher's write: a new file, by its full path, with the
+		// launcher's own list for it.
+		if err := as(t, tok, func() error {
+			return createWithList(r.KeyPath(), launcher.KeyFileList(acct.SID.String()), []byte("key"))
+		}); err != nil {
 			t.Fatalf("the key file's write: %v", err)
+		}
+		if err := as(t, tok, func() error { return os.Mkdir(filepath.Join(r.Path(Key), "sub"), 0o700) }); !denied(err) {
+			t.Errorf("a subfolder made in key: %v", err)
+		}
+		if err := as(t, tok, func() error { return os.Remove(r.Path(Key)) }); !denied(err) {
+			t.Errorf("removing key: %v", err)
 		}
 		if err := as(t, tok, func() error { _, err := os.ReadDir(r.Path(Key)); return err }); !denied(err) {
 			t.Errorf("listing key: %v", err)
@@ -225,6 +264,35 @@ func TestRunnerReach(t *testing.T) {
 		}
 		if err := as(t, tok, func() error { return createAs(filepath.Join(r.Path(Secret), "x"), nil) }); !denied(err) {
 			t.Errorf("a file made in secret: %v", err)
+		}
+	})
+	t.Run("another logon of the runner", func(t *testing.T) {
+		// What this run makes with inherited lists, and the secret, are
+		// refused to another logon of the same runner (wbl); a file the
+		// run makes with its own protected list naming the runner is not
+		// (said plainly in the spec).
+		inheritedFile := filepath.Join(r.Path(Work), "inherited.txt")
+		ownList := filepath.Join(r.Path(Work), "own-list.txt")
+		if err := as(t, tok, func() error {
+			if err := createAs(inheritedFile, []byte("x")); err != nil {
+				return err
+			}
+			return createWithList(ownList, "D:P(A;;FA;;;"+acct.SID.String()+")", []byte("y"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tok2 := logonBatch(t, acct.Name, pw)
+		defer tok2.Close()
+		if l2, err := launcher.LogonSID(tok2); err != nil || l2 == logon {
+			t.Fatalf("the second logon's SID %s, %v: want a new one", l2, err)
+		}
+		for _, p := range []string{inheritedFile, secretPath} {
+			if err := as(t, tok2, func() error { _, err := os.ReadFile(p); return err }); !denied(err) {
+				t.Errorf("another logon reading %s: %v", filepath.Base(p), err)
+			}
+		}
+		if err := as(t, tok2, func() error { _, err := os.ReadFile(ownList); return err }); err != nil {
+			t.Errorf("another logon reading a file with its own list: %v (the spec says it is reachable)", err)
 		}
 	})
 

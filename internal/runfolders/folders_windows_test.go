@@ -2,6 +2,7 @@ package runfolders
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -504,4 +505,210 @@ func logBackup(t *testing.T) {
 		}
 	}
 	t.Logf("SeBackupPrivilege: %s", state)
+}
+
+// Prepare refuses a slot that is not empty, a leftover key\ included;
+// after Clear the slot is used again.
+func TestPrepareRefusesALeftover(t *testing.T) {
+	s, _ := openSlot(t)
+	if err := os.Mkdir(filepath.Join(s.Path(), Key), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prepare(false); err == nil {
+		t.Fatal("Prepare took a slot holding a leftover key")
+	}
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	if _, err := s.Prepare(false); err != nil {
+		t.Fatalf("Prepare after Clear: %v", err)
+	}
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+}
+
+// A refused run whose key\ still has KeyList: Revoke sets it back to
+// BaseList.
+func TestRevokeKey(t *testing.T) {
+	s, svc := openSlot(t)
+	r, err := s.Prepare(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	if err := r.GrantRun(testLogon); err != nil {
+		t.Fatal(err)
+	}
+	wantList(t, r.Path(Key), KeyList(svc, testLogon))
+	if err := r.Revoke(testLogon); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	wantList(t, r.Path(Key), BaseList(svc))
+}
+
+// GrantRun refuses a key\ already there.
+func TestGrantRunRefusesAnExistingKey(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	if err := os.Mkdir(r.Path(Key), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.GrantRun(testLogon); err == nil {
+		t.Fatal("GrantRun took a key folder already there")
+	}
+}
+
+// GrantSecret refuses a second entry in secret\, and a secret file with a
+// second name (a hard link).
+func TestGrantSecretRefusals(t *testing.T) {
+	t.Run("a second entry", func(t *testing.T) {
+		s, _ := openSlot(t)
+		r, err := s.Prepare(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Clear() })
+		if _, err := r.WriteSecret("value", []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.Path(Secret), "other"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.GrantSecret(testLogon); err == nil {
+			t.Fatal("GrantSecret took a second entry in secret")
+		}
+	})
+	t.Run("a hard link", func(t *testing.T) {
+		s, _ := openSlot(t)
+		r, err := s.Prepare(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Clear() })
+		p, err := r.WriteSecret("value", []byte("x"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := filepath.Join(t.TempDir(), "second-name")
+		if err := os.Link(p, other); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Remove(other) })
+		if err := r.GrantSecret(testLogon); err == nil {
+			t.Fatal("GrantSecret took a secret file with a second name")
+		}
+	})
+}
+
+// GrantRun refuses a hard link in work\in, and leaves the other name's
+// file as it was.
+func TestGrantRunRefusesAHardLink(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := pathList(t, outside)
+	if err := os.Link(outside, filepath.Join(r.Path(In), "linked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.GrantRun(testLogon); err == nil {
+		t.Fatal(`GrantRun took a hard link in work\in`)
+	}
+	if got := pathList(t, outside); got != before {
+		t.Errorf("the other name's list changed:\n%s\n%s", before, got)
+	}
+}
+
+// key\ is deleted even when its list cannot be set back: through a real
+// list that refuses the service WRITE_DAC (an empty key\), and through a
+// failing set with the key file inside.
+func TestClearKeyWhenItsListFails(t *testing.T) {
+	t.Run("WRITE_DAC refused", func(t *testing.T) {
+		s, _ := openSlot(t)
+		key := filepath.Join(s.Path(), Key)
+		if err := os.Mkdir(key, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// An OWNER RIGHTS entry takes the owner's implicit WRITE_DAC; no
+		// entry names the service.
+		setPathList(t, key, "D:P(A;;FA;;;SY)(A;;0x120000;;;OW)")
+		err := s.Clear()
+		var left Left
+		if !errors.As(err, &left) || left.Folder != Key {
+			t.Fatalf("Clear: %v, want Left{key} for the list", err)
+		}
+		wantGone(t, key)
+	})
+	t.Run("the set fails", func(t *testing.T) {
+		s, _ := openSlot(t)
+		r, err := s.Prepare(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.GrantRun(testLogon); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(r.KeyPath(), []byte("k"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		keySetBase = func(windows.Handle, string) error { return errors.New("a test fault") }
+		defer func() { keySetBase = setList }()
+		err = s.Clear()
+		var left Left
+		if !errors.As(err, &left) || left.Folder != Key {
+			t.Fatalf("Clear: %v, want Left{key} for the list", err)
+		}
+		wantGone(t, r.KeyPath())
+		wantGone(t, r.Path(Key))
+		if n := entries(t, s.Path()); len(n) != 0 {
+			t.Fatalf("left after Clear: %v", n)
+		}
+	})
+}
+
+// Clear stops with ErrIncomplete past its budget, and the slot stays out
+// of use; a later Clear goes on.
+func TestClearBudget(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		if err := os.WriteFile(filepath.Join(r.Path(Work), fmt.Sprintf("f%d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	budget := 10
+	err = removeEntry(s.root, Work, 1, &budget)
+	if !errors.Is(err, errTooMany) {
+		t.Fatalf("removeEntry with a budget of 10: %v", err)
+	}
+	if !errors.Is(incomplete(err), ErrIncomplete) {
+		t.Fatalf("incomplete(%v) does not name ErrIncomplete", err)
+	}
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+}
+
+func TestOpenSlotRefusesBadPaths(t *testing.T) {
+	svc := selfSID(t)
+	for _, p := range []string{"", "slot", `\server\share\slot`, `C:relative`, `C:\a\..\b`, `\?\C:\slot`, `C:\a\`} {
+		if s, err := OpenSlot(p, svc); err == nil {
+			s.Close()
+			t.Errorf("OpenSlot took %q", p)
+		}
+	}
 }

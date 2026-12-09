@@ -41,7 +41,8 @@ var (
 // grant) or left behind (a removal), never followed further.
 const maxDepth = 256
 
-// maxEntries bounds how many entries a grant walks in work\in or secret.
+// maxEntries bounds how many entries a grant lists in work\in or secret
+// (chosen; not in the spec); past it the grant is refused.
 const maxEntries = 4096
 
 // fileAddFile is FILE_ADD_FILE.
@@ -55,30 +56,29 @@ type Slot struct {
 	service string
 }
 
-// OpenSlot opens the slot's folder at path, making it if it is missing,
-// owned by the service SID with BaseList. An existing folder must be a
-// folder, not a link, owned by the service, with exactly BaseList.
+// OpenSlot opens the slot's folder at path, a clean absolute path on a
+// local drive (X:\...), making it if it is missing, owned by the service
+// SID with BaseList. The folder itself is opened with NtCreateFile,
+// never following a link, without backup intent; it must be a folder,
+// not a link, owned by the service, with exactly BaseList, and it is
+// checked before anything is made below it. Its parents are the
+// service's state folder, administrator-only, and are taken as they are.
 func OpenSlot(path, service string) (*Slot, error) {
 	if !launcher.ValidSID(service) {
 		return nil, fmt.Errorf("the service SID %q is not a SID", service)
+	}
+	if len(path) < 4 || path[1] != ':' || path[2] != '\\' || filepath.Clean(path) != path ||
+		!(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z') {
+		return nil, fmt.Errorf("the slot's folder %q is not a clean absolute path on a drive", path)
 	}
 	sd, err := createSD(service, BaseList(service))
 	if err != nil {
 		return nil, err
 	}
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return nil, err
-	}
-	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
-	if err := windows.CreateDirectory(p, &sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-		return nil, fmt.Errorf("making the slot's folder: %w", err)
-	}
 	// Shared for reading and writing, not for deleting: the folder cannot
 	// be renamed or removed while the slot is open.
-	h, err := windows.CreateFile(p, windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	h, err := ntCreate(0, `\??\`+path, windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN_IF, windows.FILE_DIRECTORY_FILE, sd)
 	if err != nil {
 		return nil, fmt.Errorf("opening the slot's folder: %w", err)
 	}
@@ -127,11 +127,15 @@ type Run struct {
 
 // Prepare makes the run's folders in the slot, each owned by the service
 // with BaseList; key/ is made later, at the run's grant, when key is
-// true (the runner-owned key file). Every folder must be new: anything
-// already at one of the paths fails Prepare, and the slot stays out of
-// use until Clear has removed it. A failed Prepare may leave folders
+// true (the runner-owned key file). The slot's folder must be empty and
+// every folder new: anything already there fails Prepare, and the slot
+// stays out of use until Clear has removed it. A failed Prepare may leave folders
 // behind; the caller runs Clear.
 func (s *Slot) Prepare(key bool) (*Run, error) {
+	one := 1
+	if names, err := listNames(s.root, &one); err != nil || len(names) > 0 {
+		return nil, errors.Join(errors.New("the slot's folder is not empty"), err)
+	}
 	r := &Run{slot: s, key: key}
 	if key {
 		b := make([]byte, 16)
@@ -158,7 +162,7 @@ func (s *Slot) makeFolder(name, sddl string) (windows.Handle, error) {
 	if err != nil {
 		return 0, err
 	}
-	h, err := ntCreate(s.root, name, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+	h, err := openRel(s.root, name, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE, sd)
 	if err != nil {
 		return 0, err
@@ -256,7 +260,7 @@ func (r *Run) WriteSecret(name string, value []byte) (string, error) {
 // open opens one of the run's folders under the slot's folder, never
 // following a link, and checks it is a folder and not a link.
 func (r *Run) open(name string, rights uint32) (windows.Handle, error) {
-	h, err := ntCreate(r.slot.root, name, rights|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+	h, err := openRel(r.slot.root, name, rights|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
 	if err != nil {
 		return 0, fmt.Errorf("opening %s: %w", name, err)
@@ -282,7 +286,7 @@ func (r *Run) setFolder(name, sddl string, inside bool) error {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	if inside {
-		n := 0
+		n := maxEntries
 		if err := setInside(h, sddl, 1, &n); err != nil {
 			return fmt.Errorf("inside %s: %w", name, err)
 		}
@@ -291,13 +295,15 @@ func (r *Run) setFolder(name, sddl string, inside bool) error {
 }
 
 // setInside sets every entry inside the folder h to what it inherits
-// from the folder's list parent, never following a link: a link inside
-// is refused.
-func setInside(h windows.Handle, parent string, depth int, n *int) error {
+// from the folder's list parent, never following a link: a link inside,
+// a file with more than one name (a hard link) or anything that is not a
+// plain file or folder is refused. budget bounds how many entries are
+// listed in all.
+func setInside(h windows.Handle, parent string, depth int, budget *int) error {
 	if depth > maxDepth {
 		return errors.New("too deep")
 	}
-	names, err := listNames(h)
+	names, err := listNames(h, budget)
 	if err != nil {
 		return err
 	}
@@ -310,24 +316,19 @@ func setInside(h windows.Handle, parent string, depth int, n *int) error {
 		return err
 	}
 	for _, name := range names {
-		if *n++; *n > maxEntries {
-			return errors.New("too many entries")
-		}
 		c, err := ntCreate(h, name, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, 0, nil)
 		if err != nil {
 			return fmt.Errorf("opening an entry: %w", err)
 		}
-		attrs, err := attributes(c)
+		dir, err := plainEntry(c)
 		switch {
 		case err != nil:
-		case attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
-			err = errors.New("an entry is a link")
-		case attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
+		case dir:
 			if err = setList(c, dirList); err == nil {
 				// What is inside inherits from the subfolder's own list,
 				// which inherits the same entries.
-				err = setInsideOf(c, parent, depth+1, n)
+				err = setInsideOf(c, parent, depth+1, budget)
 			}
 		default:
 			err = setList(c, fileList)
@@ -342,14 +343,14 @@ func setInside(h windows.Handle, parent string, depth int, n *int) error {
 
 // setInsideOf lists the subfolder c (opened without FILE_LIST_DIRECTORY)
 // through a second no-follow handle and sets what is inside it.
-func setInsideOf(c windows.Handle, parent string, depth int, n *int) error {
+func setInsideOf(c windows.Handle, parent string, depth int, budget *int) error {
 	l, err := ntCreate(c, "", windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
 	if err != nil {
 		return fmt.Errorf("opening a subfolder to list it: %w", err)
 	}
 	defer windows.CloseHandle(l)
-	return setInside(l, parent, depth, n)
+	return setInside(l, parent, depth, budget)
 }
 
 // GrantRun is step 5's grant of the run folders to the run's logon SID:
@@ -406,19 +407,17 @@ func (r *Run) GrantSecret(logon string) error {
 		return err
 	}
 	defer windows.CloseHandle(h)
-	names, err := listNames(h)
-	if err != nil {
-		return err
-	}
-	if len(names) != 1 || names[0] != r.secret {
-		return fmt.Errorf("secret holds %d entries, not only the secret's file", len(names))
+	two := 2
+	names, err := listNames(h, &two)
+	if err != nil || len(names) != 1 || names[0] != r.secret {
+		return errors.Join(errors.New("secret does not hold only the secret's file"), err)
 	}
 	sddl := SecretGranted(r.slot.service, logon)
 	if err := setList(h, sddl); err != nil {
 		return fmt.Errorf("secret: %w", err)
 	}
-	n := 0
-	if err := setInside(h, sddl, 1, &n); err != nil {
+	one := 1
+	if err := setInside(h, sddl, 1, &one); err != nil {
 		return fmt.Errorf("the secret's file: %w", err)
 	}
 	return nil
@@ -548,6 +547,76 @@ func isFolder(h windows.Handle) error {
 	return nil
 }
 
+// openRel opens or makes name, one part or parts joined by `\`, under
+// the folder handle root one part at a time: each part before the last
+// is opened never following a link and checked to be a folder, not a
+// link, before the next is opened relative to it.
+func openRel(root windows.Handle, name string, rights, share, disposition, opts uint32, sd *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
+	parts := strings.Split(name, `\`)
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return 0, fmt.Errorf("%q is not a plain relative name", name)
+		}
+	}
+	dir := root
+	defer func() {
+		if dir != root {
+			windows.CloseHandle(dir)
+		}
+	}()
+	for i, p := range parts[:len(parts)-1] {
+		h, err := ntCreate(dir, p, windows.FILE_TRAVERSE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
+		if err != nil {
+			return 0, err
+		}
+		if dir != root {
+			windows.CloseHandle(dir)
+		}
+		dir = h
+		if err := isFolder(h); err != nil {
+			return 0, fmt.Errorf("%s: %w", strings.Join(parts[:i+1], `\`), err)
+		}
+	}
+	return ntCreate(dir, parts[len(parts)-1], rights, share, disposition, opts, sd)
+}
+
+// fileStandardInfo is FILE_STANDARD_INFO.
+type fileStandardInfo struct {
+	AllocationSize, EndOfFile int64
+	NumberOfLinks             uint32
+	DeletePending, Directory  byte
+	_                         [2]byte
+}
+
+// plainEntry reports whether the entry open as h is a folder; it refuses
+// a link (a reparse point), a file with more than one name (a hard link)
+// and anything that is neither a plain file nor a folder.
+func plainEntry(h windows.Handle) (dir bool, err error) {
+	attrs, err := attributes(h)
+	if err != nil {
+		return false, err
+	}
+	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false, errors.New("an entry is a link")
+	}
+	if attrs&windows.FILE_ATTRIBUTE_DEVICE != 0 {
+		return false, errors.New("an entry is a device")
+	}
+	var si fileStandardInfo
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&si)), uint32(unsafe.Sizeof(si))); err != nil {
+		return false, fmt.Errorf("reading an entry's links: %w", err)
+	}
+	dir = attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+	if (si.Directory != 0) != dir {
+		return false, errors.New("an entry's kind reads two ways")
+	}
+	if !dir && si.NumberOfLinks != 1 {
+		return false, fmt.Errorf("a file has %d names (a hard link)", si.NumberOfLinks)
+	}
+	return dir, nil
+}
+
 // ntCreate opens or makes name relative to the folder handle root (the
 // folder itself when name is ""), never following a link
 // (FILE_OPEN_REPARSE_POINT), with sd for a creation; with SYNCHRONIZE in
@@ -578,9 +647,13 @@ func ntCreate(root windows.Handle, name string, rights, share, disposition, opts
 	return h, nil
 }
 
-// listNames reads every name in the folder h (opened with
-// FILE_LIST_DIRECTORY), but "." and "..".
-func listNames(h windows.Handle) ([]string, error) {
+// errTooMany: a listing found more entries than its budget.
+var errTooMany = errors.New("more entries than allowed")
+
+// listNames reads the names in the folder h (opened with
+// FILE_LIST_DIRECTORY), but "." and "..", taking one from budget for
+// each; past the budget it stops with errTooMany.
+func listNames(h windows.Handle, budget *int) ([]string, error) {
 	var names []string
 	buf := make([]uint64, 8192) // 64 KiB, 8-byte aligned
 	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
@@ -599,6 +672,9 @@ func listNames(h windows.Handle) ([]string, error) {
 			n := *(*uint32)(unsafe.Pointer(&b[off+60]))
 			name := windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&b[off+68])), n/2))
 			if name != "." && name != ".." {
+				if *budget--; *budget < 0 {
+					return nil, errTooMany
+				}
 				names = append(names, name)
 			}
 			if next == 0 {
