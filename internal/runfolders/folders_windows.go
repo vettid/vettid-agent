@@ -559,7 +559,10 @@ func ntCreate(root windows.Handle, name string, rights, share, disposition, opts
 	}
 	oa := windows.OBJECT_ATTRIBUTES{RootDirectory: root, ObjectName: n, SecurityDescriptor: sd}
 	oa.Length = uint32(unsafe.Sizeof(oa))
-	opts |= windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT
+	// No FILE_OPEN_FOR_BACKUP_INTENT: a caller holding the backup or
+	// restore privilege enabled would pass every list with it. What the
+	// service reaches is what the lists grant it.
+	opts |= windows.FILE_OPEN_REPARSE_POINT
 	if rights&windows.SYNCHRONIZE != 0 {
 		// Synchronous I/O needs SYNCHRONIZE; the opens that delete or
 		// confirm a delete ask without it, which an object whose own list

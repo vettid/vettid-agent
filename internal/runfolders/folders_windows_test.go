@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -31,6 +32,7 @@ func selfSID(t *testing.T) string {
 
 func openSlot(t *testing.T) (*Slot, string) {
 	t.Helper()
+	logBackup(t)
 	svc := selfSID(t)
 	dir := filepath.Join(t.TempDir(), "slot1")
 	s, err := OpenSlot(dir, svc)
@@ -473,4 +475,33 @@ func setPathList(t *testing.T, path, sddl string) {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// logBackup logs whether this process holds the backup privilege
+// enabled, which the package must not rely on (it never asks for backup
+// intent).
+func logBackup(t *testing.T) {
+	t.Helper()
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr("SeBackupPrivilege"), &luid); err != nil {
+		t.Fatal(err)
+	}
+	tok := windows.GetCurrentProcessToken()
+	var n uint32
+	windows.GetTokenInformation(tok, windows.TokenPrivileges, nil, 0, &n)
+	b := make([]byte, n)
+	if err := windows.GetTokenInformation(tok, windows.TokenPrivileges, &b[0], n, &n); err != nil {
+		t.Fatal(err)
+	}
+	p := (*windows.Tokenprivileges)(unsafe.Pointer(&b[0]))
+	state := "not held"
+	for _, a := range p.AllPrivileges() {
+		if a.Luid == luid {
+			state = "held, disabled"
+			if a.Attributes&windows.SE_PRIVILEGE_ENABLED != 0 {
+				state = "held, enabled"
+			}
+		}
+	}
+	t.Logf("SeBackupPrivilege: %s", state)
 }
