@@ -136,6 +136,8 @@ type Run struct {
 	Output *os.File
 	// EntryName is the held entry's name, for status, or "".
 	EntryName string
+	// GoneAfter is how long the launcher-gone check took, for logs.
+	GoneAfter time.Duration
 
 	job      windows.Handle
 	proc     windows.Handle
@@ -253,7 +255,17 @@ type starter struct {
 	secret  *runPipe
 	pi      windows.ProcessInformation
 	record  bool // a durable record that is not cleared
+	// goneAfter is how long the launcher-gone check took.
+	goneAfter time.Duration
 }
+
+// goneWait bounds the launcher-gone check (chosen; not in the spec): a
+// launcher whose process object is still open by its id with the same
+// creation time is read again every 10 ms for this long, for the run
+// pipes' reference to it, which the system may release a little after
+// their close; then the run is refused as "the lock". Any other result
+// refuses at once.
+const goneWait = 2 * time.Second
 
 // Start starts the run (AGENT-SEPARATE-ACCOUNT §2 steps 1 to 9, the late
 // checks, the program's resume and the check after it). On a refusal it
@@ -472,9 +484,18 @@ func (st *starter) start() (*Run, error) {
 	windows.CloseHandle(pi.Thread)
 	windows.CloseHandle(pi.Process)
 	st.pi.Thread, st.pi.Process = 0, 0
-	if err := launcherGone(pi.ProcessId, created); err != nil {
-		return nil, refuse(StepLauncherGone, err)
+	goneStart := time.Now()
+	for {
+		err := launcherGone(pi.ProcessId, created)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errStillThere) || time.Since(goneStart) > goneWait {
+			return nil, refuse(StepLauncherGone, fmt.Errorf("%w (after %v)", err, time.Since(goneStart).Round(time.Millisecond)))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	st.goneAfter = time.Since(goneStart)
 	if s.Way == WayKey && s.Folders != nil {
 		if err := s.Folders.RemoveKeyEntry(st.logon); err != nil {
 			return nil, refuse(StepKeyEntry, err)
@@ -623,8 +644,8 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	st.pipes.inW = 0
 	run := &Run{
 		PID: rep.PID, Output: os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)),
-		EntryName: held.EntryName(),
-		job:       st.job, proc: proc, held: held, checked: checked,
+		EntryName: held.EntryName(), GoneAfter: st.goneAfter,
+		job: st.job, proc: proc, held: held, checked: checked,
 		ws: st.ws, desk: st.desk, logon: st.logon,
 	}
 	// Handed to the Run.
