@@ -304,7 +304,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		var e *Error
 		if errors.As(err, &e) {
 			o.Step, o.Code, o.Started, o.Pending = e.Step, e.Code, e.Started, e.Pending
-			o.Text, _ = MemberText(e.Step, e.Code)
+			o.Text, _ = e.Text()
 		}
 		o.Err = err.Error()
 		o.StationClean = stationClean("")
@@ -318,7 +318,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	if err != nil {
 		o.Err = "wait: " + err.Error()
 	}
-	o.Logon = r.logon
+	o.Logon = r.Logon
 	res, err := r.End()
 	if err != nil {
 		o.EndErr = err.Error()
@@ -594,6 +594,18 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 		if slices.Contains(o.Calls, "grant_run") && !slices.Contains(o.Calls, "revoke") {
 			t.Errorf("calls %v: granted, not revoked", o.Calls)
+		}
+		// A record made is cleared: the last record call is "clear".
+		if i := slices.Index(o.Calls, "creating"); i >= 0 {
+			last := ""
+			for _, c := range o.Calls[i:] {
+				if c == "creating" || c == "clear" || strings.HasPrefix(c, "created") {
+					last = c
+				}
+			}
+			if last != "clear" {
+				t.Errorf("calls %v: the record is not cleared", o.Calls)
+			}
 		}
 	}
 	switch sc.Name {

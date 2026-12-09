@@ -48,7 +48,9 @@ type Folders interface {
 	// GrantSecret is WayFile's grant (or the file's writing), the last
 	// step before the program's resume.
 	GrantSecret(logon string) error
-	// Revoke removes the grants made, on a refused run.
+	// Revoke removes the grants made, on a refused run. After a run that
+	// started, the grants are the slot cleanup's (part 3), with
+	// Run.Logon.
 	Revoke(logon string) error
 }
 
@@ -95,36 +97,66 @@ type Spec struct {
 	SecretName string
 	KeyPath    string
 	Value      []byte
-	// Folders and Record are the run folders' and the record's sides.
+	// Folders and Record are the run folders' and the record's sides;
+	// both are required.
 	Folders Folders
 	Record  Recorder
-	// Timeout bounds the launcher's part (its reports and exit); 0 is
-	// 30 s.
+	// Timeout bounds the launcher's part (its reports and exit), and the
+	// write of a stdin value; 0 is 30 s.
 	Timeout time.Duration
 	// Log receives ids, steps and errors, never values; nil discards.
 	Log *slog.Logger
 }
 
+// workerWait bounds the waits for the check after the resume's worker
+// (launcher.CwdAfterResume's workerDone), at a refusal and at the end; a
+// worker not returned by then leaves the slot's cleanup pending.
+const workerWait = 10 * time.Second
+
 // Error is a refused run.
 type Error struct {
 	// Step is the failed step, the service's (Step*) or the launcher's
-	// (launcher.Step*); MemberText(Step, Code) is the member's text.
+	// (launcher.Step*); Text gives the member's text.
 	Step string
 	// Code is LogonUser's error number, for StepSignIn.
 	Code uint32
-	// Started says the program had been resumed (StepCwdAfterResume):
-	// TextStopped is shown.
+	// Started says the program had been resumed before the refusal.
 	Started bool
 	// Pending says the run's cleanup did not finish (the job not
-	// confirmed ended, the station entry or desktop not removed, a grant
-	// not revoked, or the durable record not cleared): the slot stays
-	// out of use until it is done.
+	// confirmed ended, the check's worker not returned, the station entry
+	// or desktop not removed, a grant not revoked, or the durable record
+	// not cleared): the slot stays out of use until Finish succeeds.
 	Pending bool
 	Err     error
+
+	retry func() error
 }
 
 func (e *Error) Error() string { return "the run was refused at " + e.Step + ": " + e.Err.Error() }
 func (e *Error) Unwrap() error { return e.Err }
+
+// Text is what the member is told (MemberText). A program that had
+// started and whose end is not confirmed (Pending) is never said to be
+// stopped: the safe-start text with "the resume" is shown instead.
+func (e *Error) Text() (string, bool) {
+	if e.Started && e.Pending {
+		return fmt.Sprintf(launcher.TextStartedSafely, ClassResume), true
+	}
+	return MemberText(e.Step, e.Code)
+}
+
+// Finish tries the pending cleanup again; nil means it is done (Pending
+// is then false) or there was none.
+func (e *Error) Finish() error {
+	if e.retry == nil {
+		return nil
+	}
+	if err := e.retry(); err != nil {
+		return err
+	}
+	e.retry, e.Pending = nil, false
+	return nil
+}
 
 // Run is a started run: the program resumed in its job, its working
 // folder checked after the resume.
@@ -136,20 +168,24 @@ type Run struct {
 	Output *os.File
 	// EntryName is the held entry's name, for status, or "".
 	EntryName string
+	// Logon is the run's logon SID, for the slot cleanup's removal of the
+	// run folders' grants (End does not remove them).
+	Logon string
 	// GoneAfter is how long the launcher-gone check took, for logs.
 	GoneAfter time.Duration
 
+	mu       sync.Mutex
 	job      windows.Handle
+	jobEnded bool
 	proc     windows.Handle
 	held     *launcher.HeldCwd
+	linkRead bool
 	checked  <-chan struct{}
-	ws       windows.Handle
+	ws       windows.Handle // the station, while its entry is to be removed
 	desk     windows.Handle
-	logon    string
-	stdinW   windows.Handle
-	endOnce  sync.Once
-	endState EndResult
-	endErr   error
+	ended    bool
+	result   EndResult
+	exitRead bool
 }
 
 // EndResult is what the run's end found.
@@ -166,11 +202,12 @@ type EndResult struct {
 	LinkErr    error
 }
 
-// Wait waits up to d for the program to exit and returns its exit code.
+// Wait waits up to d (a negative d: without a limit) for the program to
+// exit and returns its exit code.
 func (r *Run) Wait(d time.Duration) (uint32, error) {
 	ms := uint32(windows.INFINITE)
 	if d >= 0 {
-		ms = uint32(d / time.Millisecond)
+		ms = uint32(min(d/time.Millisecond, windows.INFINITE-1))
 	}
 	ev, err := windows.WaitForSingleObject(r.proc, ms)
 	if err != nil {
@@ -184,55 +221,95 @@ func (r *Run) Wait(d time.Duration) (uint32, error) {
 	return c, err
 }
 
-// End ends the run: the job terminated and confirmed empty, then the
-// held folder read once for a link (BecameLink), then the held handles,
-// the job, the station entry and the desktop closed and removed. An
-// error means the slot's cleanup is pending (*Error with Pending).
+// closedWithin says whether ch is closed within d.
+func closedWithin(ch <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// End ends the run: the job terminated and confirmed empty, the check
+// after the resume's worker returned, then the held folder read once for
+// a link (BecameLink), then the held handles, the job, the station entry
+// and the desktop closed and removed. An error (*Error with Pending)
+// means some of it is left: the slot stays out of use, and End may be
+// called again to finish it. The run folders' grants are not removed
+// here (Run.Logon).
 func (r *Run) End() (EndResult, error) {
-	r.endOnce.Do(func() {
-		var res EndResult
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ended {
+		return r.result, nil
+	}
+	if !r.exitRead {
 		if c, err := r.Wait(0); err == nil {
-			res.ExitCode, res.Exited = c, true
+			r.result.ExitCode, r.result.Exited = c, true
 		}
-		var errs []error
+		r.exitRead = true
+	}
+	var errs []error
+	if !r.jobEnded {
 		if err := endJob(r.job, 5*time.Second); err != nil {
 			errs = append(errs, err)
+		} else {
+			r.jobEnded = true
 		}
-		<-r.checked // the check after the resume's worker has returned
-		if len(errs) == 0 && r.held != nil {
-			res.BecameLink, res.Tag, res.LinkErr = r.held.BecameLink()
+	}
+	if r.checked != nil {
+		if closedWithin(r.checked, workerWait) {
+			r.checked = nil
+		} else {
+			errs = append(errs, errors.New("the check after the resume's worker has not returned"))
+		}
+	}
+	if r.jobEnded && r.checked == nil {
+		if r.held != nil && !r.linkRead {
+			r.result.BecameLink, r.result.Tag, r.result.LinkErr = r.held.BecameLink()
+			r.linkRead = true
 		}
 		if r.held != nil {
 			if err := r.held.Close(); err != nil {
 				errs = append(errs, err)
+			} else {
+				r.held = nil
 			}
 		}
-		if len(errs) == 0 {
+		if r.job != 0 {
 			windows.CloseHandle(r.job)
+			r.job = 0
 		}
-		windows.CloseHandle(r.proc)
-		if r.stdinW != 0 {
-			windows.CloseHandle(r.stdinW)
-		}
-		errs = append(errs, removeDesk(r.ws, r.desk, r.logon)...)
-		r.endState = res
-		if len(errs) > 0 {
-			r.endErr = &Error{Step: "end", Pending: true, Err: errors.Join(errs...)}
-		}
-	})
-	return r.endState, r.endErr
-}
-
-func removeDesk(ws, desk windows.Handle, logon string) []error {
-	var errs []error
-	if logon != "" && ws != 0 {
-		if err := stationEntrySet(ws, logon, true); err != nil {
-			errs = append(errs, fmt.Errorf("removing the station entry: %w", err))
+		if r.proc != 0 {
+			windows.CloseHandle(r.proc)
+			r.proc = 0
 		}
 	}
-	if desk != 0 {
-		if err := closeDesktop(desk); err != nil {
+	errs = append(errs, removeDesk(&r.ws, &r.desk, r.Logon)...)
+	if len(errs) > 0 {
+		return r.result, &Error{Step: "end", Pending: true, Err: errors.Join(errs...)}
+	}
+	r.ended = true
+	return r.result, nil
+}
+
+// removeDesk removes the logon SID's station entry (ws non-zero) and
+// closes the desktop, zeroing each once done.
+func removeDesk(ws, desk *windows.Handle, logon string) []error {
+	var errs []error
+	if *ws != 0 {
+		if err := stationEntrySet(*ws, logon, true); err != nil {
+			errs = append(errs, fmt.Errorf("removing the station entry: %w", err))
+		} else {
+			*ws = 0
+		}
+	}
+	if *desk != 0 {
+		if err := closeDesktop(*desk); err != nil {
 			errs = append(errs, fmt.Errorf("closing the desktop: %w", err))
+		} else {
+			*desk = 0
 		}
 	}
 	return errs
@@ -247,14 +324,14 @@ type starter struct {
 	pipes   *stdPipes
 	tok     windows.Token
 	logon   string
-	ws      windows.Handle
-	stEntry bool
+	ws      windows.Handle // the station, while its entry is to be removed
 	desk    windows.Handle
 	granted bool
 	report  *runPipe
 	secret  *runPipe
 	pi      windows.ProcessInformation
-	record  bool // a durable record that is not cleared
+	record  bool            // a durable record that is not cleared
+	checked <-chan struct{} // the check after the resume's worker
 	// goneAfter is how long the launcher-gone check took.
 	goneAfter time.Duration
 }
@@ -267,11 +344,19 @@ type starter struct {
 // refuses at once.
 const goneWait = 2 * time.Second
 
+// errBadSpec is a Spec Start does not take.
+var errBadSpec = errors.New("runstart: the spec is not complete")
+
 // Start starts the run (AGENT-SEPARATE-ACCOUNT §2 steps 1 to 9, the late
 // checks, the program's resume and the check after it). On a refusal it
 // returns *Error, having removed what it made; with Pending set, some of
-// it could not be removed.
+// it could not be removed, and Error.Finish tries again. A Spec without
+// Folders or Record, or with an unknown Way, is refused before anything
+// is made (errBadSpec).
 func Start(s Spec) (*Run, error) {
+	if s.Folders == nil || s.Record == nil || s.Way < WayNone || s.Way > WayStdin {
+		return nil, errBadSpec
+	}
 	st := &starter{s: s, log: s.Log}
 	if st.log == nil {
 		st.log = slog.New(slog.DiscardHandler)
@@ -288,6 +373,7 @@ func Start(s Spec) (*Run, error) {
 		if cerr := st.cleanup(); cerr != nil {
 			e.Pending = true
 			e.Err = errors.Join(e.Err, cerr)
+			e.retry = st.cleanup
 		}
 		st.log.Warn("run refused", "slot", s.Slot, "step", e.Step, "pending", e.Pending, "err", e.Err)
 		return nil, e
@@ -296,6 +382,39 @@ func Start(s Spec) (*Run, error) {
 }
 
 func refuse(step string, err error) error { return &Error{Step: step, Err: err} }
+
+// watchdog ends the job at deadline unless stopped first; stop returns
+// only once the watchdog can no longer act.
+type watchdog struct {
+	mu      sync.Mutex
+	stopped bool
+	done    chan struct{}
+}
+
+func startWatchdog(job windows.Handle, deadline time.Time) *watchdog {
+	w := &watchdog{done: make(chan struct{})}
+	go func() {
+		select {
+		case <-w.done:
+		case <-time.After(time.Until(deadline)):
+			w.mu.Lock()
+			if !w.stopped {
+				_ = windows.TerminateJobObject(job, 1)
+			}
+			w.mu.Unlock()
+		}
+	}()
+	return w
+}
+
+func (w *watchdog) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.stopped {
+		w.stopped = true
+		close(w.done)
+	}
+}
 
 func (st *starter) start() (*Run, error) {
 	s := st.s
@@ -323,11 +442,10 @@ func (st *starter) start() (*Run, error) {
 	if err != nil {
 		return nil, refuse(StepStation, err)
 	}
-	st.ws = ws
 	if err := stationEntrySet(ws, st.logon, false); err != nil {
 		return nil, refuse(StepStation, err)
 	}
-	st.stEntry = true
+	st.ws = ws
 	desk, deskName, err := newDesktop(wsName, s.ServiceSID, st.logon)
 	if err != nil {
 		return nil, refuse(StepDesktop, err)
@@ -344,11 +462,9 @@ func (st *starter) start() (*Run, error) {
 		return nil, refuse(StepDefaultList, fmt.Errorf("it reads back as %s", got))
 	}
 	// Step 5: the run folders, then the pipes.
-	if s.Folders != nil {
-		st.granted = true
-		if err := s.Folders.GrantRun(st.logon); err != nil {
-			return nil, refuse(StepRunGrant, err)
-		}
+	st.granted = true
+	if err := s.Folders.GrantRun(st.logon); err != nil {
+		return nil, refuse(StepRunGrant, err)
 	}
 	if st.report, err = newRunPipe(true, fmt.Sprintf("D:P(A;;FA;;;%s)(A;;0x100002;;;%s)", s.ServiceSID, st.logon)); err != nil {
 		return nil, refuse(StepReportPipe, err)
@@ -363,11 +479,9 @@ func (st *starter) start() (*Run, error) {
 	if err := hiveCheck(s.RunnerSID); err != nil {
 		return nil, refuse(StepHive, err)
 	}
-	if s.Record != nil {
-		st.record = true
-		if err := s.Record.Creating(s.Slot); err != nil {
-			return nil, refuse(StepRecord, err)
-		}
+	st.record = true
+	if err := s.Record.Creating(s.Slot); err != nil {
+		return nil, refuse(StepRecord, err)
 	}
 	args := []string{s.Launcher, "-report", st.report.name, "-service", s.ServiceSID, "-cwd", s.Cwd,
 		"-program", s.Program, "-cmdline", s.CmdLine}
@@ -391,25 +505,23 @@ func (st *starter) start() (*Run, error) {
 		threadList: fmt.Sprintf("D:P(A;;0x1fffff;;;%s)(A;;0x1fffff;;;SY)(A;;0x100802;;;%s)(A;;0x100800;;;OW)", st.logon, s.ServiceSID),
 		job:        st.job, stdin: st.pipes.inR, stdout: st.pipes.outW,
 	})
-	var left *privilegeLeftEnabled
-	if errors.As(err, &left) {
-		st.log.Warn("SeAssignPrimaryTokenPrivilege left enabled", "slot", s.Slot, "err", left.err)
-		err = nil
-	}
 	if err != nil {
-		if s.Record != nil {
-			if cerr := s.Record.Clear(s.Slot); cerr == nil {
-				st.record = false
-			}
+		if pi.Process != 0 {
+			// Created, but the privilege's disabling failed after it: the
+			// launcher is ended by the cleanup, its end confirmed before
+			// the record is cleared.
+			st.pi = pi
+			return nil, refuse(StepLauncherStart, err)
+		}
+		if cerr := s.Record.Clear(s.Slot); cerr == nil {
+			st.record = false
 		}
 		return nil, refuse(StepLauncherStart, err)
 	}
 	st.pi = pi
 	created, cterr := creationTime(pi.Process)
-	if s.Record != nil {
-		if err := s.Record.Created(s.Slot, pi.ProcessId, created); err != nil {
-			return nil, refuse(StepRecord, err)
-		}
+	if err := s.Record.Created(s.Slot, pi.ProcessId, created); err != nil {
+		return nil, refuse(StepRecord, err)
 	}
 	if cterr != nil {
 		return nil, refuse(StepLauncherStart, fmt.Errorf("the launcher's creation time: %w", cterr))
@@ -423,12 +535,10 @@ func (st *starter) start() (*Run, error) {
 	if in, err := isInJob(pi.Process, st.job); err != nil || !in {
 		return nil, refuse(StepLauncherJob, fmt.Errorf("IsProcessInJob: %v, %v", in, err))
 	}
-	if s.Record != nil {
-		if err := s.Record.Clear(s.Slot); err != nil {
-			return nil, refuse(StepRecord, err)
-		}
-		st.record = false
+	if err := s.Record.Clear(s.Slot); err != nil {
+		return nil, refuse(StepRecord, err)
 	}
+	st.record = false
 	st.tok.Close()
 	st.tok = 0
 	// Step 8: the resume, count 1.
@@ -438,19 +548,14 @@ func (st *starter) start() (*Run, error) {
 	deadline := time.Now().Add(s.Timeout)
 	// A watchdog ends the job at the deadline, so a launcher that hangs
 	// breaks the pipes the service reads.
-	stop := make(chan struct{})
-	var stopOnce sync.Once
-	stopWatch := func() { stopOnce.Do(func() { close(stop) }) }
-	defer stopWatch()
-	go func() {
-		select {
-		case <-stop:
-		case <-time.After(time.Until(deadline)):
-			_ = windows.TerminateJobObject(st.job, 1)
-		}
-	}()
+	wd := startWatchdog(st.job, deadline)
+	defer wd.stop()
 	if err := st.report.accept(pi.Process, pi.ProcessId, deadline); err != nil {
-		return nil, refuse(StepLauncherReport, fmt.Errorf("the report pipe: %w", err))
+		step := StepLauncherReport
+		if errors.Is(err, errWrongClient) {
+			step = StepReportPipe
+		}
+		return nil, refuse(step, fmt.Errorf("the report pipe: %w", err))
 	}
 	if piped {
 		if err := st.sendSecret(deadline); err != nil {
@@ -496,7 +601,7 @@ func (st *starter) start() (*Run, error) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	st.goneAfter = time.Since(goneStart)
-	if s.Way == WayKey && s.Folders != nil {
+	if s.Way == WayKey {
 		if err := s.Folders.RemoveKeyEntry(st.logon); err != nil {
 			return nil, refuse(StepKeyEntry, err)
 		}
@@ -508,7 +613,7 @@ func (st *starter) start() (*Run, error) {
 	}
 	// The launcher's part is over: the watchdog stops before the program
 	// is checked and resumed.
-	stopWatch()
+	wd.stop()
 	return st.program(final)
 }
 
@@ -558,6 +663,23 @@ func (st *starter) sendSecret(deadline time.Time) error {
 	}
 	st.secret.close()
 	return nil
+}
+
+// writeStdin writes the stdin value, within the spec's timeout: past it
+// the job is ended, which breaks the pipe, and the write is refused.
+func (st *starter) writeStdin() error {
+	done := make(chan error, 1)
+	go func() { done <- writeAll(st.pipes.inW, st.s.Value) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(st.s.Timeout):
+		_ = windows.TerminateJobObject(st.job, 1)
+		if err := <-done; err != nil {
+			return fmt.Errorf("the program did not read its standard input in time: %w", err)
+		}
+		return errors.New("the program did not read its standard input in time")
+	}
 }
 
 // program checks the program the launcher reported, grants a file
@@ -617,7 +739,7 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 			_ = held.Close()
 		}
 	}()
-	if s.Way == WayFile && s.Folders != nil {
+	if s.Way == WayFile {
 		if err := s.Folders.GrantSecret(st.logon); err != nil {
 			return nil, refuse(StepSecretGrant, err)
 		}
@@ -627,16 +749,14 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	}
 	checked, err := launcher.CwdAfterResume(proc, st.job, rep)
 	if err != nil {
-		<-checked
-		e := &Error{Step: StepCwdAfterResume, Started: true, Err: err}
-		if errors.Is(err, launcher.ErrJobNotEnded) {
-			e.Pending = true
-		}
-		return nil, e
+		// The job's end (and so Pending, and the text) is decided by the
+		// cleanup, which waits for the worker.
+		st.checked = checked
+		return nil, &Error{Step: StepCwdAfterResume, Started: true, Err: err}
 	}
 	if s.Way == WayStdin {
-		if err := writeAll(st.pipes.inW, s.Value); err != nil {
-			<-checked
+		if err := st.writeStdin(); err != nil {
+			st.checked = checked
 			return nil, &Error{Step: StepSecretWrite, Started: true, Err: err}
 		}
 	}
@@ -644,21 +764,22 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	st.pipes.inW = 0
 	run := &Run{
 		PID: rep.PID, Output: os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)),
-		EntryName: held.EntryName(), GoneAfter: st.goneAfter,
+		EntryName: held.EntryName(), Logon: st.logon, GoneAfter: st.goneAfter,
 		job: st.job, proc: proc, held: held, checked: checked,
-		ws: st.ws, desk: st.desk, logon: st.logon,
+		ws: st.ws, desk: st.desk,
 	}
 	// Handed to the Run.
-	st.pipes.outR, st.job, st.desk, st.stEntry, st.granted = 0, 0, 0, false, false
+	st.pipes.outR, st.job, st.ws, st.desk, st.granted = 0, 0, 0, 0, false
 	keepProc, keepHeld = true, true
 	return run, nil
 }
 
 // cleanup removes what a refused start made: the job ended and
-// confirmed empty, the grants revoked, the station entry and desktop
-// removed, the pipes and token closed, and the record kept if it could
-// not be cleared. An error means some of it is left: the slot stays out
-// of use.
+// confirmed empty, the check's worker returned, the grants revoked, the
+// station entry and desktop removed, the pipes and token closed, and the
+// record kept if it could not be cleared. An error means some of it is
+// left: the slot stays out of use. It may be called again: what is done
+// is not done twice.
 func (st *starter) cleanup() error {
 	var errs []error
 	if st.job != 0 {
@@ -666,10 +787,18 @@ func (st *starter) cleanup() error {
 			errs = append(errs, err)
 		} else {
 			windows.CloseHandle(st.job)
+			st.job = 0
+		}
+	}
+	if st.checked != nil {
+		if closedWithin(st.checked, workerWait) {
+			st.checked = nil
+		} else {
+			errs = append(errs, errors.New("the check after the resume's worker has not returned"))
 		}
 	}
 	if st.pi.Process != 0 {
-		if st.record && st.s.Record != nil {
+		if st.record {
 			// The launcher was created: its end is confirmed by a wait on
 			// the create's handle before the record is cleared.
 			_ = windows.TerminateProcess(st.pi.Process, 1)
@@ -679,21 +808,23 @@ func (st *starter) cleanup() error {
 				}
 			}
 		}
-		windows.CloseHandle(st.pi.Thread)
-		windows.CloseHandle(st.pi.Process)
+		if !st.record {
+			windows.CloseHandle(st.pi.Thread)
+			windows.CloseHandle(st.pi.Process)
+			st.pi.Thread, st.pi.Process = 0, 0
+		}
 	}
 	if st.record {
 		errs = append(errs, errors.New("the durable record is not cleared"))
 	}
-	if st.granted && st.s.Folders != nil {
+	if st.granted {
 		if err := st.s.Folders.Revoke(st.logon); err != nil {
 			errs = append(errs, fmt.Errorf("revoking the run's grants: %w", err))
+		} else {
+			st.granted = false
 		}
 	}
-	if !st.stEntry {
-		st.ws = 0
-	}
-	errs = append(errs, removeDesk(st.ws, st.desk, st.logon)...)
+	errs = append(errs, removeDesk(&st.ws, &st.desk, st.logon)...)
 	st.report.close()
 	st.secret.close()
 	if st.pipes != nil {
@@ -701,6 +832,7 @@ func (st *starter) cleanup() error {
 	}
 	if st.tok != 0 {
 		st.tok.Close()
+		st.tok = 0
 	}
 	return errors.Join(errs...)
 }

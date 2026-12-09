@@ -27,6 +27,7 @@ var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 
 	procLogonUserW                  = advapi32.NewProc("LogonUserW")
+	procAdjustTokenPrivileges       = advapi32.NewProc("AdjustTokenPrivileges")
 	procIsProcessInJob              = kernel32.NewProc("IsProcessInJob")
 	procGetNamedPipeClientProcessID = kernel32.NewProc("GetNamedPipeClientProcessId")
 	procGetProcessIDOfThread        = kernel32.NewProc("GetProcessIdOfThread")
@@ -213,8 +214,11 @@ func (p *runPipe) close() {
 }
 
 // errLauncherExited is a pipe's accept given up because the launcher
-// exited first.
-var errLauncherExited = errors.New("the launcher exited before it connected")
+// exited first; errWrongClient is a client that is not the launcher.
+var (
+	errLauncherExited = errors.New("the launcher exited before it connected")
+	errWrongClient    = errors.New("the pipe's client is not the launcher")
+)
 
 // accept waits for the launcher to connect, until deadline or the
 // launcher's exit, and checks that the client is the launcher.
@@ -242,25 +246,25 @@ func (p *runPipe) accept(launcherProc windows.Handle, launcherPID uint32, deadli
 				return fmt.Errorf("GetNamedPipeClientProcessId: %w", e)
 			}
 			if pid != launcherPID {
-				return fmt.Errorf("the client is process %d, not the launcher %d", pid, launcherPID)
+				return fmt.Errorf("%w: process %d, not %d", errWrongClient, pid, launcherPID)
 			}
 			return nil
 		case <-time.After(20 * time.Millisecond):
 		}
-		if waitErr != nil {
-			continue
+		if waitErr == nil {
+			ev, _ := windows.WaitForSingleObject(launcherProc, 0)
+			switch {
+			case ev == windows.WAIT_OBJECT_0:
+				waitErr = errLauncherExited
+			case time.Now().After(deadline):
+				waitErr = errors.New("the launcher did not connect in time")
+			default:
+				continue
+			}
 		}
-		ev, _ := windows.WaitForSingleObject(launcherProc, 0)
-		switch {
-		case ev == windows.WAIT_OBJECT_0:
-			waitErr = errLauncherExited
-		case time.Now().After(deadline):
-			waitErr = errors.New("the launcher did not connect in time")
-		default:
-			continue
-		}
-		// Unblock the wait with a connection of the service's own; the
-		// pipe is then refused (waitErr).
+		// Unblock the wait with a connection of the service's own, tried
+		// again each round until the wait returns; the pipe is then
+		// refused (waitErr).
 		if n, err := windows.UTF16PtrFromString(p.name); err == nil {
 			if h, err := windows.CreateFile(n, windows.FILE_READ_ATTRIBUTES, 0, nil, windows.OPEN_EXISTING, 0, 0); err == nil {
 				windows.CloseHandle(h)
@@ -449,12 +453,15 @@ func setAssignPrimary(enable bool) error {
 	if enable {
 		tp.Privileges[0].Attributes = windows.SE_PRIVILEGE_ENABLED
 	}
-	if err := windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil); err != nil {
-		return err
-	}
 	// AdjustTokenPrivileges succeeds without the privilege, with
-	// ERROR_NOT_ALL_ASSIGNED as the last error.
-	if enable && windows.GetLastError() == windows.ERROR_NOT_ALL_ASSIGNED {
+	// ERROR_NOT_ALL_ASSIGNED as the call's own last error, read from the
+	// call itself (the x/sys wrapper drops it on success, and a separate
+	// GetLastError reads a cleared value).
+	r, _, e := procAdjustTokenPrivileges.Call(uintptr(tok), 0, uintptr(unsafe.Pointer(&tp)), 0, 0, 0)
+	if r == 0 {
+		return e
+	}
+	if errors.Is(e, windows.ERROR_NOT_ALL_ASSIGNED) {
 		return errors.New("the service does not hold SeAssignPrimaryTokenPrivilege")
 	}
 	return nil
@@ -541,22 +548,14 @@ func createLauncher(c createSpec) (windows.ProcessInformation, error) {
 		&c.env[0], dir, &si.StartupInfo, &pi)
 	derr := setAssignPrimary(false)
 	if err != nil {
-		return pi, fmt.Errorf("CreateProcessAsUser: %w", err)
+		return windows.ProcessInformation{}, fmt.Errorf("CreateProcessAsUser: %w", err)
 	}
 	if derr != nil {
-		// The launcher exists; the run goes on, and the privilege stays
-		// enabled until the next create disables it. Said, not hidden.
-		return pi, &privilegeLeftEnabled{derr}
+		// The launcher exists, suspended: the caller refuses the run and
+		// ends it (pi is returned for that).
+		return pi, fmt.Errorf("disabling SeAssignPrimaryTokenPrivilege after the create: %w", derr)
 	}
 	return pi, nil
-}
-
-// privilegeLeftEnabled is a create that succeeded with the privilege's
-// disabling failed after it.
-type privilegeLeftEnabled struct{ err error }
-
-func (p *privilegeLeftEnabled) Error() string {
-	return "disabling SeAssignPrimaryTokenPrivilege after the create: " + p.err.Error()
 }
 
 // creationTime is the process's creation time.

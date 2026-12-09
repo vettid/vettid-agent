@@ -192,7 +192,7 @@ jobs:
         run: |
           set -o pipefail
           go test -count=1 -v ./internal/runstart | tee "$RUNNER_TEMP/runstart.txt"
-          for t in TestClass TestMemberText TestStartInService \
+          for t in TestClass TestMemberText TestStartRefusesAnIncompleteSpec TestErrorText TestErrorFinish TestStartInService \
                    TestStartInService/plain TestStartInService/env TestStartInService/stdin TestStartInService/file \
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password; do
