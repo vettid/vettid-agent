@@ -677,9 +677,11 @@ func TestClearKeyWhenItsListFails(t *testing.T) {
 	})
 }
 
-// Clear stops with ErrIncomplete past its budget, and the slot stays out
-// of use; a later Clear goes on.
-func TestClearBudget(t *testing.T) {
+// Clear at a small budget deletes what it read, stops with
+// ErrIncomplete, and the next passes go on until the slot is empty; a
+// folder past the budget inside a run folder (emptyFolder's own stop)
+// shrinks the same way.
+func TestClearProgress(t *testing.T) {
 	s, _ := openSlot(t)
 	r, err := s.Prepare(false)
 	if err != nil {
@@ -690,16 +692,184 @@ func TestClearBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	budget := 10
-	err = removeEntry(s.root, Work, 1, &budget)
-	if !errors.Is(err, errTooMany) {
-		t.Fatalf("removeEntry with a budget of 10: %v", err)
+	deep := filepath.Join(r.Path(Tmp), "d")
+	if err := os.Mkdir(deep, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if !errors.Is(incomplete(err), ErrIncomplete) {
-		t.Fatalf("incomplete(%v) does not name ErrIncomplete", err)
+	for i := 0; i < 30; i++ {
+		if err := os.WriteFile(filepath.Join(deep, fmt.Sprintf("g%d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	count := func() int {
+		n := 0
+		filepath.WalkDir(s.Path(), func(string, os.DirEntry, error) error { n++; return nil })
+		return n
+	}
+	before := count()
+	passes := 0
+	for {
+		err := s.clear(12)
+		passes++
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrIncomplete) {
+			t.Fatalf("pass %d: %v, want ErrIncomplete", passes, err)
+		}
+		if now := count(); now >= before {
+			t.Fatalf("pass %d made no progress: %d entries, %d before", passes, now, before)
+		} else {
+			before = now
+		}
+		if passes > 30 {
+			t.Fatal("no end after 30 passes")
+		}
+	}
+	if passes < 3 {
+		t.Errorf("done in %d passes: the budget did not bind", passes)
+	}
+	if n := entries(t, s.Path()); len(n) != 0 {
+		t.Fatalf("left after the passes: %v", n)
+	}
+}
+
+// ErrIncomplete survives the cap on kept errors.
+func TestErrListKeepsIncomplete(t *testing.T) {
+	var l errList
+	for i := 0; i < maxErrs+5; i++ {
+		l.add(fmt.Errorf("error %d", i))
+	}
+	l.add(errTooMany)
+	err := l.err()
+	if !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("%v does not name ErrIncomplete", err)
+	}
+	if len(l.errs) != maxErrs || l.more != 6 {
+		t.Errorf("kept %d, counted %d", len(l.errs), l.more)
+	}
+}
+
+// key\ is emptied through its own listing open even when it cannot be
+// opened for DELETE; the folder is left (Left{key}) and the next Clear
+// removes it.
+func TestClearKeyHeldOpen(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.GrantRun(testLogon); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r.KeyPath(), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Held without sharing deleting, as a process outside the job might.
+	p, _ := windows.UTF16PtrFromString(r.Path(Key))
+	held, err := windows.CreateFile(p, windows.FILE_LIST_DIRECTORY, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.Clear()
+	var left Left
+	if !errors.As(err, &left) || left.Folder != Key {
+		windows.CloseHandle(held)
+		t.Fatalf("Clear: %v, want Left{key}", err)
+	}
+	wantGone(t, r.KeyPath())
+	windows.CloseHandle(held)
 	if err := s.Clear(); err != nil {
-		t.Fatalf("Clear: %v", err)
+		t.Fatalf("Clear after the handle closed: %v", err)
+	}
+	wantGone(t, r.Path(Key))
+}
+
+// key\ replaced between clearKey's two opens: by another folder
+// (ErrKeyChanged) or by a link (ErrKeyWasLink, seen only by the delete's
+// open). Either is removed as itself and keeps the slot out of use.
+func TestClearKeyReplaced(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		with func(t *testing.T, key string)
+		want error
+	}{
+		{"another folder", func(t *testing.T, key string) {
+			if err := os.Mkdir(key, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrKeyChanged},
+		{"a link", func(t *testing.T, key string) { junction(t, key, t.TempDir()) }, ErrKeyWasLink},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, _ := openSlot(t)
+			key := filepath.Join(s.Path(), Key)
+			if err := os.Mkdir(key, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			keyBeforeDelete = func() {
+				if err := os.Rename(key, filepath.Join(t.TempDir(), "moved")); err != nil {
+					t.Error(err)
+				}
+				c.with(t, key)
+			}
+			defer func() { keyBeforeDelete = nil }()
+			err := s.Clear()
+			if !errors.Is(err, c.want) {
+				t.Fatalf("Clear: %v, want %v", err, c.want)
+			}
+			wantGone(t, key)
+		})
+	}
+}
+
+// GrantSecret grants only the file WriteSecret made: a replaced file, a
+// folder in its place, or an empty secret\ is refused.
+func TestGrantSecretIdentity(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		do   func(t *testing.T, path string)
+	}{
+		{"replaced", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("other"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a folder", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"gone", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, svc := openSlot(t)
+			r, err := s.Prepare(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { s.Clear() })
+			p, err := r.WriteSecret("value", []byte("x"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.do(t, p)
+			if err := r.GrantSecret(testLogon); err == nil {
+				t.Fatal("GrantSecret granted what WriteSecret did not make")
+			}
+			wantList(t, r.Path(Secret), BaseList(svc))
+		})
 	}
 }
 

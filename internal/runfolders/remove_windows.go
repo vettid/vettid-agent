@@ -24,9 +24,16 @@ func (l Left) Unwrap() error { return l.Err }
 // followed; the slot still stays out of use.
 var ErrKeyWasLink = errors.New("key had become a link (a reparse point); it was removed as one")
 
-// ErrIncomplete: a Clear stopped after maxClear entries; what is left
-// keeps the slot out of use.
-var ErrIncomplete = fmt.Errorf("the cleanup stopped after %d entries", maxClear)
+// ErrKeyChanged: key/ was not the same object when it was deleted as
+// when it was first read (it was replaced in between). What was there
+// was removed as itself, never followed; the slot still stays out of
+// use.
+var ErrKeyChanged = errors.New("key was replaced while it was removed; what was there was removed as itself")
+
+// ErrIncomplete: a Clear listed its budget of entries and stopped; what
+// it read was deleted, the rest is left, and the slot stays out of use
+// until a later Clear goes on.
+var ErrIncomplete = errors.New("the cleanup stopped at its budget of entries")
 
 // maxClear bounds how many entries one Clear lists (chosen; not in the
 // spec).
@@ -35,13 +42,19 @@ const maxClear = 1 << 16
 // maxErrs bounds how many errors a removal keeps; the rest are counted.
 const maxErrs = 8
 
-// errList keeps the first maxErrs errors and counts the rest.
+// errList keeps the first maxErrs errors and counts the rest; whether
+// any of them was a stop at the budget is kept apart, so ErrIncomplete
+// is never lost to the cap.
 type errList struct {
-	errs []error
-	more int
+	errs       []error
+	more       int
+	incomplete bool
 }
 
 func (l *errList) add(err error) {
+	if errors.Is(err, errTooMany) || errors.Is(err, ErrIncomplete) {
+		l.incomplete = true
+	}
 	switch {
 	case err == nil:
 	case len(l.errs) < maxErrs:
@@ -52,10 +65,14 @@ func (l *errList) add(err error) {
 }
 
 func (l *errList) err() error {
+	errs := l.errs
 	if l.more > 0 {
-		return errors.Join(append(l.errs, fmt.Errorf("and %d more", l.more))...)
+		errs = append(errs, fmt.Errorf("and %d more", l.more))
 	}
-	return errors.Join(l.errs...)
+	if l.incomplete {
+		errs = append([]error{ErrIncomplete}, errs...)
+	}
+	return errors.Join(errs...)
 }
 
 // Clear removes everything in the slot's folder: key/ first, then the
@@ -68,24 +85,28 @@ func (l *errList) err() error {
 // confirmed by a no-follow open that must find nothing, and the slot's
 // folder by listing it empty. Every folder is tried; what is left is
 // returned as Left errors, joined, and the slot stays out of use. It
-// lists at most maxClear entries; past that it stops with ErrIncomplete.
-func (s *Slot) Clear() error {
+// lists at most maxClear entries: it deletes what it read, then stops
+// with ErrIncomplete, so each Clear makes progress.
+func (s *Slot) Clear() error { return s.clear(maxClear) }
+
+func (s *Slot) clear(budget int) error {
 	var errs errList
-	budget := maxClear
 	if err := s.clearKey(&budget); err != nil {
 		errs.add(Left{Folder: Key, Err: err})
 	}
 	names, err := listNames(s.root, &budget)
 	if err != nil {
-		errs.add(Left{Folder: ".", Err: incomplete(err)})
-		return errs.err()
+		errs.add(Left{Folder: ".", Err: err})
+		if !errors.Is(err, errTooMany) {
+			return errs.err()
+		}
 	}
 	for _, name := range names {
 		if strings.EqualFold(name, Key) {
 			continue // tried above; what is left is named there
 		}
 		if err := removeEntry(s.root, name, 1, &budget); err != nil {
-			errs.add(Left{Folder: name, Err: incomplete(err)})
+			errs.add(Left{Folder: name, Err: err})
 		}
 	}
 	left := 1
@@ -97,28 +118,23 @@ func (s *Slot) Clear() error {
 	return errs.err()
 }
 
-// incomplete marks a removal that ran out of its budget with
-// ErrIncomplete.
-func incomplete(err error) error {
-	if errors.Is(err, errTooMany) {
-		return errors.Join(ErrIncomplete, err)
-	}
-	return err
-}
-
 // keySetBase sets key/'s list back to BaseList; a variable so a test can
 // make it fail.
 var keySetBase = setList
 
-// clearKey removes key/. It first reads what is there through an open
-// asking only for its attributes: a link is removed as itself and the
-// slot stays out of use (ErrKeyWasLink). A folder gets its list set back
-// to BaseList (the logon SID's entry, if still there, removed) through
-// an open of its own; whatever fails before the delete is kept, and the
-// delete goes on, through removeEntry's own open.
+// clearKey removes key/. It first reads what is there, and its
+// identity, through an open asking only for its attributes. A folder
+// gets its list set back to BaseList (the logon SID's entry, if still
+// there, removed) through an open of its own, and is emptied through a
+// listing open of its own; then key/ itself is deleted through a DELETE
+// open. Whatever fails is kept and the next step goes on. A link, seen
+// by either open, is removed as itself and keeps the slot out of use
+// (ErrKeyWasLink), and so does an object whose identity changed between
+// the two opens (ErrKeyChanged).
 func (s *Slot) clearKey(budget *int) error {
 	var errs errList
-	link := false
+	var first fileIdentity
+	link, known := false, false
 	h, err := ntCreate(s.root, Key, windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, 0, nil)
 	switch {
@@ -128,21 +144,97 @@ func (s *Slot) clearKey(budget *int) error {
 		errs.add(fmt.Errorf("opening it to read what it is: %w", err))
 	default:
 		attrs, err := attributes(h)
+		if err == nil {
+			first, err = identityOf(h)
+		}
 		windows.CloseHandle(h)
 		switch {
 		case err != nil:
 			errs.add(err)
 		case attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
-			link = true
+			link, known = true, true
 		case attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
+			known = true
 			errs.add(s.keyBase())
+			errs.add(s.emptyKey(budget))
+		default:
+			known = true
 		}
 	}
-	errs.add(removeEntry(s.root, Key, 1, budget))
-	if link {
-		return errors.Join(ErrKeyWasLink, errs.err())
+	if keyBeforeDelete != nil {
+		keyBeforeDelete() // tests only
 	}
-	return errs.err()
+	changed := false
+	h, err = ntCreate(s.root, Key, windows.DELETE|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, 0, nil)
+	switch {
+	case errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND):
+	case err != nil:
+		errs.add(fmt.Errorf("opening it to delete it: %w", err))
+	default:
+		attrs, err := attributes(h)
+		var id fileIdentity
+		if err == nil {
+			id, err = identityOf(h)
+		}
+		if err == nil {
+			if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+				link = true
+			}
+			if known && id != first {
+				changed = true
+			}
+			err = deleteOpen(h, 1, budget)
+		}
+		// With POSIX semantics the name goes when this handle closes.
+		windows.CloseHandle(h)
+		if err == nil {
+			err = confirmGone(s.root, Key)
+		}
+		errs.add(err)
+	}
+	var marks []error
+	if link {
+		marks = append(marks, ErrKeyWasLink)
+	}
+	if changed {
+		marks = append(marks, ErrKeyChanged)
+	}
+	return errors.Join(append(marks, errs.err())...)
+}
+
+// keyBeforeDelete runs between clearKey's two opens; tests only.
+var keyBeforeDelete func()
+
+// emptyKey deletes everything in key/ through a listing open of its own,
+// apart from the open that deletes key/ itself, so the key file goes even
+// when key/ cannot be opened for DELETE.
+func (s *Slot) emptyKey(budget *int) error {
+	l, err := ntCreate(s.root, Key, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
+	if err != nil {
+		return fmt.Errorf("opening it to empty it: %w", err)
+	}
+	defer windows.CloseHandle(l)
+	if err := isFolder(l); err != nil {
+		return err
+	}
+	return emptyListed(l, 1, budget)
+}
+
+// fileIdentity is an object's volume serial number and file index.
+type fileIdentity struct {
+	volume uint32
+	index  uint64
+}
+
+// identityOf reads the identity of the object open as h.
+func identityOf(h windows.Handle) (fileIdentity, error) {
+	var bi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &bi); err != nil {
+		return fileIdentity{}, fmt.Errorf("reading its identity: %w", err)
+	}
+	return fileIdentity{volume: bi.VolumeSerialNumber, index: uint64(bi.FileIndexHigh)<<32 | uint64(bi.FileIndexLow)}, nil
 }
 
 // keyBase sets key/'s list back to BaseList through a no-follow open
@@ -211,7 +303,7 @@ func deleteOpen(h windows.Handle, depth int, budget *int) error {
 var errCannotList = errors.New("a folder could not be opened to list it")
 
 // emptyFolder removes everything in the folder h, listing it through a
-// second no-follow handle, then lists it again: it must be empty.
+// second no-follow handle (emptyListed).
 func emptyFolder(h windows.Handle, depth int, budget *int) error {
 	l, err := ntCreate(h, "", windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
@@ -219,17 +311,22 @@ func emptyFolder(h windows.Handle, depth int, budget *int) error {
 		return fmt.Errorf("%w: %w", errCannotList, err)
 	}
 	defer windows.CloseHandle(l)
-	names, err := listNames(l, budget)
-	if err != nil {
-		return err
+	return emptyListed(l, depth, budget)
+}
+
+// emptyListed deletes what it lists in the folder l, up to the budget:
+// past it, it still deletes the names it read, then stops with
+// errTooMany, so each pass makes progress. Otherwise it lists the folder
+// again: it must be empty.
+func emptyListed(l windows.Handle, depth int, budget *int) error {
+	names, lerr := listNames(l, budget)
+	if lerr != nil && !errors.Is(lerr, errTooMany) {
+		return lerr
 	}
 	var errs errList
+	errs.add(lerr)
 	for _, name := range names {
-		err := removeEntry(l, name, depth+1, budget)
-		if errors.Is(err, errTooMany) {
-			return err // out of budget: stop here
-		}
-		errs.add(err)
+		errs.add(removeEntry(l, name, depth+1, budget))
 	}
 	if err := errs.err(); err != nil {
 		return err

@@ -123,6 +123,8 @@ type Run struct {
 	key     bool
 	keyName string
 	secret  string
+	// secretID is the secret file's identity, read at its write.
+	secretID fileIdentity
 }
 
 // Prepare makes the run's folders in the slot, each owned by the service
@@ -235,7 +237,7 @@ func (r *Run) WriteSecret(name string, value []byte) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(dir)
-	f, err := ntCreate(dir, name, windows.FILE_WRITE_DATA|windows.DELETE|windows.SYNCHRONIZE, 0, windows.FILE_CREATE,
+	f, err := ntCreate(dir, name, windows.FILE_WRITE_DATA|windows.FILE_READ_ATTRIBUTES|windows.DELETE|windows.SYNCHRONIZE, 0, windows.FILE_CREATE,
 		windows.FILE_NON_DIRECTORY_FILE, nil)
 	if err != nil {
 		return "", fmt.Errorf("making the secret's file: %w", err)
@@ -253,7 +255,12 @@ func (r *Run) WriteSecret(name string, value []byte) (string, error) {
 		}
 		rest = rest[n:]
 	}
-	r.secret = name
+	id, err := identityOf(f)
+	if err != nil {
+		derr := deleteHandle(f)
+		return "", errors.Join(err, derr)
+	}
+	r.secret, r.secretID = name, id
 	return filepath.Join(r.slot.path, Secret, name), nil
 }
 
@@ -407,17 +414,34 @@ func (r *Run) GrantSecret(logon string) error {
 		return err
 	}
 	defer windows.CloseHandle(h)
+	// Through the held handle: secret/ holds exactly one entry, the file
+	// WriteSecret made (the same identity), a plain file with one name.
 	two := 2
 	names, err := listNames(h, &two)
 	if err != nil || len(names) != 1 || names[0] != r.secret {
 		return errors.Join(errors.New("secret does not hold only the secret's file"), err)
 	}
+	f, err := ntCreate(h, r.secret, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+	if err != nil {
+		return fmt.Errorf("opening the secret's file: %w", err)
+	}
+	defer windows.CloseHandle(f)
+	if dir, err := plainEntry(f); err != nil || dir {
+		return errors.Join(errors.New("the secret's file is not a plain file"), err)
+	}
+	if id, err := identityOf(f); err != nil || id != r.secretID {
+		return errors.Join(errors.New("the secret's file is not the one written"), err)
+	}
 	sddl := SecretGranted(r.slot.service, logon)
 	if err := setList(h, sddl); err != nil {
 		return fmt.Errorf("secret: %w", err)
 	}
-	one := 1
-	if err := setInside(h, sddl, 1, &one); err != nil {
+	fileList, err := inherited(sddl, false)
+	if err != nil {
+		return err
+	}
+	if err := setList(f, fileList); err != nil {
 		return fmt.Errorf("the secret's file: %w", err)
 	}
 	return nil
@@ -652,7 +676,8 @@ var errTooMany = errors.New("more entries than allowed")
 
 // listNames reads the names in the folder h (opened with
 // FILE_LIST_DIRECTORY), but "." and "..", taking one from budget for
-// each; past the budget it stops with errTooMany.
+// each; past the budget it stops with errTooMany, and returns the names
+// it read up to then.
 func listNames(h windows.Handle, budget *int) ([]string, error) {
 	var names []string
 	buf := make([]uint64, 8192) // 64 KiB, 8-byte aligned
@@ -673,7 +698,7 @@ func listNames(h windows.Handle, budget *int) ([]string, error) {
 			name := windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&b[off+68])), n/2))
 			if name != "." && name != ".." {
 				if *budget--; *budget < 0 {
-					return nil, errTooMany
+					return names, errTooMany
 				}
 				names = append(names, name)
 			}
