@@ -227,6 +227,23 @@ jobs:
                    TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The run slots (AGENT-PLAN A3.10c): the durable record, a recorded
+      # launcher ended at the service's start, the start pass, each end of
+      # a run, and two runs in the two slots kept apart (two throwaway
+      # runners).
+      - name: run slots, verbose
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/runslots | tee "$RUNNER_TEMP/runslots.txt"
+          for t in TestRecords TestOpenEndsARecordedLauncher TestOpenAnotherCreationTime TestOpenUnresolvedRecords \
+                   TestOpenStartPass TestTakeAndDone TestDonePendingRefusal TestDoneRefusalFinished \
+                   TestDoneUnconfirmedEnd TestDoneLeft TestSlotsKeepRunsApart; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: service account probe, verbose
         if: runner.os == 'Windows'
         shell: bash

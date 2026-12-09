@@ -129,6 +129,18 @@ func (s *Slot) clear(budget int) error {
 	return errs.err()
 }
 
+// ClearKey removes key/ alone, as Clear does first. At a run's end whose
+// job could not be confirmed empty, the key file is deleted at once while
+// the other run folders wait for the end to be confirmed (the slot stays
+// out of use). What is left is returned as Left{key}.
+func (s *Slot) ClearKey() error {
+	budget := maxClear
+	if err := s.clearKey(&budget); err != nil {
+		return Left{Folder: Key, Err: err}
+	}
+	return nil
+}
+
 // keySetBase sets key/'s list back to BaseList; a variable so a test can
 // make it fail.
 var keySetBase = setList

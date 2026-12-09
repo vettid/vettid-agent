@@ -1,0 +1,155 @@
+package runslots
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/launcher"
+	"github.com/vettid/vettid-agent/internal/runner"
+)
+
+const otherUserEnv = "VETTID_AGENT_TEST_OTHER_USER"
+
+var procLogonUserW = windows.NewLazySystemDLL("advapi32.dll").NewProc("LogonUserW")
+
+func requireElevated(t *testing.T) {
+	t.Helper()
+	if os.Getenv(otherUserEnv) != "1" {
+		t.Skipf("set %s=1 to make runner accounts (CI only)", otherUserEnv)
+	}
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Fatalf("%s=1 needs an elevated (administrator) process", otherUserEnv)
+	}
+}
+
+// logonBatch signs a runner in as a batch logon, as the service does.
+func logonBatch(t *testing.T, name string, password []byte) windows.Token {
+	t.Helper()
+	n, _ := windows.UTF16PtrFromString(name)
+	dot, _ := windows.UTF16PtrFromString(".")
+	p := make([]uint16, 0, len(password)+1)
+	for _, c := range password {
+		p = append(p, uint16(c))
+	}
+	p = append(p, 0)
+	defer clear(p)
+	var tok windows.Token
+	if r, _, e := procLogonUserW.Call(uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(dot)), uintptr(unsafe.Pointer(&p[0])),
+		4 /* LOGON32_LOGON_BATCH */, 0, uintptr(unsafe.Pointer(&tok))); r == 0 {
+		t.Fatalf("LogonUser: %v", e)
+	}
+	return tok
+}
+
+// as runs f on a thread impersonating tok.
+func as(t *testing.T, tok windows.Token, f func() error) error {
+	t.Helper()
+	var imp windows.Token
+	if err := windows.DuplicateTokenEx(tok, windows.MAXIMUM_ALLOWED, nil, windows.SecurityImpersonation, windows.TokenImpersonation, &imp); err != nil {
+		t.Fatal(err)
+	}
+	defer imp.Close()
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread() // never unlocked: the thread ends with the goroutine
+		if err := windows.SetThreadToken(nil, imp); err != nil {
+			done <- fmt.Errorf("SetThreadToken: %w", err)
+			return
+		}
+		done <- f()
+	}()
+	return <-done
+}
+
+// TestSlotsKeepRunsApart: two runs in the two slots, each as its slot's
+// runner on a logon of its own: each reads its own secret, neither reads
+// the other's, nor writes in the other's folders.
+func TestSlotsKeepRunsApart(t *testing.T) {
+	requireElevated(t)
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	pairing := "rs-" + hex.EncodeToString(b)
+	var toks [Count]windows.Token
+	var logons [Count]string
+	for i := range toks {
+		acct, pw, err := runner.Create(pairing, i+1)
+		if err != nil {
+			t.Fatalf("runner.Create %d: %v", i+1, err)
+		}
+		n := i + 1
+		t.Cleanup(func() {
+			if err := runner.Remove(pairing, n); err != nil {
+				t.Errorf("runner.Remove %d: %v", n, err)
+			}
+		})
+		toks[i] = logonBatch(t, acct.Name, pw)
+		clear(pw)
+		defer toks[i].Close()
+		if logons[i], err = launcher.LogonSID(toks[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := open(t, config(t))
+	var leases [Count]*Lease
+	var secrets [Count]string
+	for i := range leases {
+		l, err := s.Take(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Slot() != i+1 {
+			t.Fatalf("lease %d is slot %d", i, l.Slot())
+		}
+		if secrets[i], err = l.Folders.WriteSecret("value", []byte(fmt.Sprintf("not a real secret %d", i+1))); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Folders.GrantRun(logons[i]); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Folders.GrantSecret(logons[i]); err != nil {
+			t.Fatal(err)
+		}
+		leases[i] = l
+	}
+	for i := range leases {
+		other := 1 - i
+		if err := as(t, toks[i], func() error {
+			b, err := os.ReadFile(secrets[i])
+			if err != nil || string(b) != fmt.Sprintf("not a real secret %d", i+1) {
+				return fmt.Errorf("read %d bytes, %v", len(b), err)
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("slot %d reading its own secret: %v", i+1, err)
+		}
+		if err := as(t, toks[i], func() error { _, err := os.ReadFile(secrets[other]); return err }); !denied(err) {
+			t.Errorf("slot %d reading slot %d's secret: %v", i+1, other+1, err)
+		}
+		if err := as(t, toks[i], func() error {
+			return os.WriteFile(leases[other].Folders.Path("work")+`\from-the-other-slot`, nil, 0o600)
+		}); !denied(err) {
+			t.Errorf("slot %d writing in slot %d's work: %v", i+1, other+1, err)
+		}
+	}
+	for i, l := range leases {
+		if _, err := l.Done(nil, nil); err != nil {
+			t.Errorf("slot %d's Done: %v", i+1, err)
+		}
+	}
+	wantState(t, s, 1, Free)
+	wantState(t, s, 2, Free)
+}
+
+func denied(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, os.ErrPermission)
+}
