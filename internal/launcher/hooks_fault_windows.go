@@ -34,7 +34,12 @@ import (
 //   - leak: the launcher opens its own image with an inheritable handle
 //     before the start and gives the program the handle's value and the
 //     image's path in LeakEnv, so the program can show the handle list
-//     kept it out.
+//     kept it out;
+//   - sentinel: the launcher looks at the handle value the starting
+//     service names in SentinelEnv, a handle the service held open and
+//     inheritable while it created the launcher, and gives the program
+//     what it found in SentinelLauncherEnv ("held" when the value names
+//     the sentinel's file here).
 
 // HookEnv names the hooks, comma-separated, in the launcher's environment.
 const HookEnv = "VETTID_LAUNCHER_TEST_HOOK"
@@ -42,6 +47,36 @@ const HookEnv = "VETTID_LAUNCHER_TEST_HOOK"
 // LeakEnv is "<handle value> <image path>", or "0 <error>", for the
 // program.
 const LeakEnv = "VETTID_LAUNCHER_TEST_LEAK"
+
+// SentinelEnv is "<handle value> <final path>": a handle the starting
+// service holds, inheritable, through the launcher's create (set by the
+// runstart tests). SentinelLauncherEnv is what the launcher found at
+// that value, for the program to report.
+const (
+	SentinelEnv         = "VETTID_LAUNCHER_TEST_SENTINEL"
+	SentinelLauncherEnv = "VETTID_LAUNCHER_TEST_SENTINEL_LAUNCHER"
+)
+
+// HeldHere says whether v's handle value ("<value> <final path>") names
+// that file in this process: "held" if so, otherwise why not.
+func HeldHere(v string) string {
+	val, path, ok := strings.Cut(v, " ")
+	if !ok {
+		return "unreadable: " + v
+	}
+	var h uintptr
+	if _, err := fmt.Sscanf(val, "%d", &h); err != nil || h == 0 {
+		return "unreadable: " + v
+	}
+	got, err := finalPath(windows.Handle(h))
+	if err != nil {
+		return fmt.Sprintf("not held (%v)", err)
+	}
+	if strings.EqualFold(got, path) {
+		return "held"
+	}
+	return fmt.Sprintf("not held (the value names %q)", got)
+}
 
 func hook(name string) bool {
 	for _, h := range strings.Split(os.Getenv(HookEnv), ",") {
@@ -53,6 +88,9 @@ func hook(name string) bool {
 }
 
 func hookStart() {
+	if hook("sentinel") {
+		_ = os.Setenv(SentinelLauncherEnv, HeldHere(os.Getenv(SentinelEnv)))
+	}
 	if !hook("leak") {
 		return
 	}

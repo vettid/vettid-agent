@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -49,6 +50,10 @@ const (
 	// launcherHookEnv is launcher.HookEnv, which only the launchertest
 	// build defines.
 	launcherHookEnv = "VETTID_LAUNCHER_TEST_HOOK"
+	// sentinelEnv and sentinelLauncherEnv are launcher.SentinelEnv and
+	// SentinelLauncherEnv (the launchertest build's).
+	sentinelEnv         = "VETTID_LAUNCHER_TEST_SENTINEL"
+	sentinelLauncherEnv = "VETTID_LAUNCHER_TEST_SENTINEL_LAUNCHER"
 )
 
 // testValue is the tests' secret value: fixed and public.
@@ -58,7 +63,50 @@ func TestMain(m *testing.M) {
 	if os.Getenv(programEnv) == "1" {
 		os.Exit(programMain())
 	}
+	if os.Getenv(sentinelChildEnv) == "1" {
+		_, _ = os.Stdout.WriteString(heldHere(os.Getenv(sentinelEnv)))
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
+}
+
+// sentinelChildEnv makes this test binary report what it finds at the
+// sentinel's handle value (TestSentinelCheck).
+const sentinelChildEnv = "VETTID_RUNSTART_SENTINEL_CHILD"
+
+// TestSentinelCheck: the sentinel scenario's check finds the sentinel
+// in a process that did inherit it, and not in one that did not, so its
+// "not held" in the launcher and the program is a finding, not a check
+// that cannot fail.
+func TestSentinelCheck(t *testing.T) {
+	h, v, inherit, err := openSentinel(filepath.Join(t.TempDir(), "sentinel.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if !inherit {
+		t.Fatal("the sentinel's handle is not inheritable")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, inherits := range []bool{true, false} {
+		cmd := exec.Command(self)
+		cmd.Env = append(os.Environ(), sentinelChildEnv+"=1", sentinelEnv+"="+v)
+		want := "not held"
+		if inherits {
+			cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(h)}}
+			want = "held"
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("inherits %v: %v", inherits, err)
+		}
+		if got := string(out); got != want && !(want == "not held" && strings.HasPrefix(got, want)) {
+			t.Errorf("inherits %v: %q, want %q", inherits, got, want)
+		}
+	}
 }
 
 // programFacts is what the program reports about itself.
@@ -68,6 +116,10 @@ type programFacts struct {
 	EnvHash    string `json:"env_hash,omitempty"`
 	StdinHash  string `json:"stdin_hash,omitempty"`
 	StdinBytes int    `json:"stdin_bytes"`
+	// SentinelLauncher is what the launcher found at the sentinel's
+	// handle value, SentinelProgram what the program found there.
+	SentinelLauncher string `json:"sentinel_launcher,omitempty"`
+	SentinelProgram  string `json:"sentinel_program,omitempty"`
 }
 
 func programMain() int {
@@ -83,6 +135,10 @@ func programMain() int {
 		h := sha256.Sum256([]byte(v))
 		f.EnvHash = hex.EncodeToString(h[:])
 	}
+	if v, ok := os.LookupEnv(sentinelEnv); ok {
+		f.SentinelLauncher = os.Getenv(sentinelLauncherEnv)
+		f.SentinelProgram = heldHere(v)
+	}
 	in, _ := io.ReadAll(io.LimitReader(os.Stdin, 1<<16))
 	f.StdinBytes = len(in)
 	if len(in) > 0 {
@@ -92,6 +148,69 @@ func programMain() int {
 	b, _ := json.Marshal(f)
 	_, _ = os.Stdout.Write(b)
 	return 0
+}
+
+// heldHere is launcher.HeldHere, for the program (which is this test
+// binary, not the launchertest build).
+func heldHere(v string) string {
+	val, path, ok := strings.Cut(v, " ")
+	if !ok {
+		return "unreadable: " + v
+	}
+	var h uintptr
+	if _, err := fmt.Sscanf(val, "%d", &h); err != nil || h == 0 {
+		return "unreadable: " + v
+	}
+	got, err := finalPathOf(windows.Handle(h))
+	if err != nil {
+		return fmt.Sprintf("not held (%v)", err)
+	}
+	if strings.EqualFold(got, path) {
+		return "held"
+	}
+	return fmt.Sprintf("not held (the value names %q)", got)
+}
+
+func finalPathOf(h windows.Handle) (string, error) {
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+	if err != nil {
+		return "", err
+	}
+	if int(n) >= len(buf) {
+		return "", errors.New("the path is too long")
+	}
+	return windows.UTF16ToString(buf[:n]), nil
+}
+
+var procGetHandleInformation = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetHandleInformation")
+
+// openSentinel opens path with an inheritable handle, as a handle the
+// service holds while it starts the other slot's run, and returns it,
+// its "<value> <final path>", and whether the handle is inheritable.
+func openSentinel(path string) (windows.Handle, string, bool, error) {
+	if err := os.WriteFile(path, []byte("sentinel"), 0o600); err != nil {
+		return 0, "", false, err
+	}
+	n, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, "", false, err
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), InheritHandle: 1}
+	h, err := windows.CreateFile(n, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, sa, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return 0, "", false, err
+	}
+	fp, err := finalPathOf(h)
+	if err != nil {
+		windows.CloseHandle(h)
+		return 0, "", false, err
+	}
+	var flags uint32
+	r, _, _ := procGetHandleInformation.Call(uintptr(h), uintptr(unsafe.Pointer(&flags)))
+	inherit := r != 0 && flags&windows.HANDLE_FLAG_INHERIT != 0
+	return h, fmt.Sprintf("%d %s", h, fp), inherit, nil
 }
 
 // scenario is one start the service makes.
@@ -109,6 +228,9 @@ type scenario struct {
 	// reported), "2" (not resumed, count 2) or "err" (not resumed, an
 	// error).
 	Resume string `json:"resume,omitempty"`
+	// Sentinel holds an inheritable handle open through the start
+	// (openSentinel); with the sentinel hook.
+	Sentinel bool `json:"sentinel,omitempty"`
 	// CtimeFail makes the launcher's creation-time read fail;
 	// DisableFail makes the disable after the create fail once.
 	CtimeFail   bool `json:"ctime_fail,omitempty"`
@@ -145,6 +267,9 @@ type outcome struct {
 	HeldAtResume bool   `json:"held_at_resume,omitempty"`
 	Closes       int    `json:"closes,omitempty"`
 	Tag          uint32 `json:"tag,omitempty"`
+	// SentinelInheritable says the sentinel's handle was inheritable in
+	// the service through the start.
+	SentinelInheritable bool `json:"sentinel_inheritable,omitempty"`
 }
 
 // recHeld wraps the held folder: it counts the closes, and its link read
@@ -191,6 +316,7 @@ var scenarios = []scenario{
 	{Name: "resume-err", Resume: "err"},
 	{Name: "ctime-fail", CtimeFail: true},
 	{Name: "disable-fail", DisableFail: true},
+	{Name: "sentinel", Hooks: "sentinel", Sentinel: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -378,7 +504,20 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 			return disableVerified()
 		}
 	}
+	var sentinel windows.Handle
+	if sc.Sentinel {
+		var v string
+		var err error
+		if sentinel, v, o.SentinelInheritable, err = openSentinel(filepath.Join(c.Dir, "sentinel.txt")); err != nil {
+			o.Err = "the sentinel: " + err.Error()
+			return o
+		}
+		spec.Env = append(spec.Env, sentinelEnv+"="+v)
+	}
 	r, err := Start(spec)
+	if sentinel != 0 {
+		windows.CloseHandle(sentinel)
+	}
 	programResume, launcherCreated, disableCheck, heldWrap = windows.ResumeThread, creationTime, disableVerified, nil
 	if rec != nil {
 		o.Closes = rec.closes
@@ -680,6 +819,19 @@ func TestStartInService(t *testing.T) {
 func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh string) {
 	if !o.StationClean {
 		t.Errorf("the station keeps a run's entry")
+	}
+	if sc.Sentinel {
+		// A handle the service holds open and inheritable while it starts
+		// a run reaches neither the launcher nor the program.
+		if !o.SentinelInheritable {
+			t.Error("the sentinel's handle was not inheritable in the service")
+		}
+		for who, got := range map[string]string{"launcher": o.Facts.SentinelLauncher, "program": o.Facts.SentinelProgram} {
+			if !strings.HasPrefix(got, "not held") {
+				t.Errorf("the service's inheritable sentinel in the %s: %q", who, got)
+			}
+			t.Logf("the service's inheritable sentinel in the %s: %s", who, got)
+		}
 	}
 	refused := func(step string) {
 		t.Helper()
