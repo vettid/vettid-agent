@@ -11,8 +11,9 @@
 // process however its path is spelt. A value reads "held" only when the
 // handle is a file with that identity, and "not held" only when the
 // handle is positively not it: no such handle here, a handle to another
-// kind of object, or another file. Anything else reads "unknown", so a
-// check that cannot tell is never taken for "not held".
+// kind of object, a pipe or console, or another file. Anything else
+// reads "unknown", so a check that cannot tell is never taken for "not
+// held".
 package sentinel
 
 import (
@@ -51,14 +52,16 @@ func Check(v string) string {
 	if n, err := fmt.Sscanf(v, "%d %x %x", &h, &vol, &idx); err != nil || n != 3 || h == 0 {
 		return Unknown + " (unreadable: " + v + ")"
 	}
-	typ, err := objectType(windows.Handle(h))
-	switch {
-	case errors.Is(err, windows.STATUS_INVALID_HANDLE):
-		return NotHeld + " (no such handle here)"
-	case err != nil:
-		return fmt.Sprintf("%s (the handle's type: %v)", Unknown, err)
-	case typ != "File":
-		return fmt.Sprintf("%s (the value names an object of type %s)", NotHeld, typ)
+	if r, done := byType(objectType(windows.Handle(h))); done {
+		return r
+	}
+	// A File object that is not a file on disk (a pipe, a console) is
+	// not the sentinel; its identity may not be readable at all.
+	switch ft, err := windows.GetFileType(windows.Handle(h)); {
+	case ft == windows.FILE_TYPE_UNKNOWN:
+		return fmt.Sprintf("%s (the file's type: %v)", Unknown, err)
+	case ft != windows.FILE_TYPE_DISK:
+		return fmt.Sprintf("%s (a non-disk file, type %d)", NotHeld, ft)
 	}
 	gv, gi, err := identity(windows.Handle(h))
 	switch {
@@ -68,6 +71,23 @@ func Check(v string) string {
 		return Held
 	}
 	return fmt.Sprintf("%s (the value names another file)", NotHeld)
+}
+
+// byType is Check's answer from the handle's object type, or done false
+// for a File, which Check goes on to read. A failure other than
+// STATUS_INVALID_HANDLE is Unknown; Check cannot reach one with the
+// buffer it passes (no access is needed for the type), so the tests
+// call byType with one.
+func byType(typ string, err error) (r string, done bool) {
+	switch {
+	case errors.Is(err, windows.STATUS_INVALID_HANDLE):
+		return NotHeld + " (no such handle here)", true
+	case err != nil:
+		return fmt.Sprintf("%s (the handle's type: %v)", Unknown, err), true
+	case typ != "File":
+		return fmt.Sprintf("%s (the value names an object of type %s)", NotHeld, typ), true
+	}
+	return "", false
 }
 
 // Control is Check on a handle this process opens to its own image:

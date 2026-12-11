@@ -132,16 +132,36 @@ func TestSentinelCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	windows.CloseHandle(closed)
+	// A pipe is a File object, not a file on disk.
+	var pr, pw windows.Handle
+	if err := windows.CreatePipe(&pr, &pw, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(pr)
+	defer windows.CloseHandle(pw)
+	// A disk handle whose identity cannot be read (the sentinel's
+	// volume, opened with no access): unknown, never not held.
+	vn, err := windows.UTF16PtrFromString(`\\.\` + filepath.VolumeName(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume, err := windows.CreateFile(vn, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(volume)
 	for _, c := range []struct{ v, want string }{
 		{v, sentinel.Held},
 		{fmt.Sprintf("%d %x %x", val, vol, idx+1), sentinel.NotHeld},
 		{fmt.Sprintf("%d %x %x", ev, vol, idx), sentinel.NotHeld},
 		{fmt.Sprintf("%d %x %x", closed, vol, idx), sentinel.NotHeld},
+		{fmt.Sprintf("%d %x %x", pr, vol, idx), sentinel.NotHeld + " (a non-disk file"},
+		{fmt.Sprintf("%d %x %x", volume, vol, idx), sentinel.Unknown + " (the file's identity"},
 		{"1234 not-a-value", sentinel.Unknown},
 		{fmt.Sprintf("%d %x", val, vol), sentinel.Unknown},
 	} {
 		got := sentinel.Check(c.v)
-		if got != c.want && !strings.HasPrefix(got, c.want+" ") {
+		if got != c.want && !strings.HasPrefix(got, c.want+" ") && !(strings.Contains(c.want, " (") && strings.HasPrefix(got, c.want)) {
 			t.Errorf("%q: %q, want %s", c.v, got, c.want)
 		}
 	}
