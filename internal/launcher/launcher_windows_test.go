@@ -310,7 +310,8 @@ func TestHooksOnlyWithTag(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, s := range []string{hookEnv, leakEnv, "readback-fail", "image-mismatch", "final-report-fail", "cwd-handle-fail"} {
+		for _, s := range []string{hookEnv, leakEnv, "readback-fail", "image-mismatch", "final-report-fail", "cwd-handle-fail",
+			"VETTID_LAUNCHER_TEST_SENTINEL", "the value names another file"} {
 			if got := bytes.Contains(b, []byte(s)); got != c.want {
 				t.Errorf("%s holds %q: %v, want %v", filepath.Base(c.exe), s, got, c.want)
 			}
