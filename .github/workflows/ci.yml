@@ -197,7 +197,7 @@ jobs:
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password TestStartInService/held-launcher \
                    TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
-                   TestStartInService/ctime-fail TestStartInService/disable-fail TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
+                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
                    TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason; do
