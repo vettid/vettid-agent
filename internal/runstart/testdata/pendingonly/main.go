@@ -1,7 +1,7 @@
 //go:build windows
 
-// pendingonly calls runstart.PendingError outside a test binary, where
-// it must panic (TestPendingErrorTestsOnly).
+// pendingonly calls runstart.PendingError: it builds only with the
+// runtest tag (runslots' TestSeamsOnlyWithTag).
 package main
 
 import (

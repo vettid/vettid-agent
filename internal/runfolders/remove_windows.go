@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"testing"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -254,17 +253,6 @@ func keyMarks(link, changed bool) error {
 // keyBeforeList runs before emptyKey's listing open, and keyBeforeDelete
 // before the DELETE open; tests only.
 var keyBeforeList, keyBeforeDelete func()
-
-// SetKeyBeforeDelete sets a function run before a key/ removal's DELETE
-// open (nil: none). It is for the tests of what a slot does with a key/
-// replaced there (the run slots), as runstart.PendingError is; outside a
-// test binary it panics.
-func SetKeyBeforeDelete(f func()) {
-	if !testing.Testing() {
-		panic("runfolders: SetKeyBeforeDelete is for tests only")
-	}
-	keyBeforeDelete = f
-}
 
 // emptyKey deletes everything in key/ through a listing open of its own,
 // apart from the open that deletes key/ itself, so the key file goes even

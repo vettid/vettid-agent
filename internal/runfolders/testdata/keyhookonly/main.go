@@ -1,7 +1,7 @@
 //go:build windows
 
-// keyhookonly calls runfolders.SetKeyBeforeDelete outside a test binary,
-// where it must panic (TestSetKeyBeforeDeleteTestsOnly).
+// keyhookonly calls runfolders.SetKeyBeforeDelete: it builds only with
+// the runtest tag (runslots' TestSeamsOnlyWithTag).
 package main
 
 import "github.com/vettid/vettid-agent/internal/runfolders"
