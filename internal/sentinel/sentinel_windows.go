@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -55,13 +56,8 @@ func Check(v string) string {
 	if r, done := byType(objectType(windows.Handle(h))); done {
 		return r
 	}
-	// A File object that is not a file on disk (a pipe, a console) is
-	// not the sentinel; its identity may not be readable at all.
-	switch ft, err := windows.GetFileType(windows.Handle(h)); {
-	case ft == windows.FILE_TYPE_UNKNOWN:
-		return fmt.Sprintf("%s (the file's type: %v)", Unknown, err)
-	case ft != windows.FILE_TYPE_DISK:
-		return fmt.Sprintf("%s (a non-disk file, type %d)", NotHeld, ft)
+	if r, done := byFileType(windows.GetFileType(windows.Handle(h))); done {
+		return r
 	}
 	gv, gi, err := identity(windows.Handle(h))
 	switch {
@@ -88,6 +84,28 @@ func byType(typ string, err error) (r string, done bool) {
 		return fmt.Sprintf("%s (the value names an object of type %s)", NotHeld, typ), true
 	}
 	return "", false
+}
+
+// byFileType is Check's answer from a File's type (GetFileType), or done
+// false for a file on disk, which Check goes on to read. A pipe or a
+// character device (a console) is not the sentinel, and its identity may
+// not be readable at all; any other type, including one Windows adds
+// later, is Unknown, as is a failed query.
+func byFileType(ft uint32, err error) (r string, done bool) {
+	switch ft {
+	case windows.FILE_TYPE_DISK:
+		return "", false
+	case windows.FILE_TYPE_PIPE, windows.FILE_TYPE_CHAR:
+		return fmt.Sprintf("%s (a pipe or character device, type %d)", NotHeld, ft), true
+	case windows.FILE_TYPE_UNKNOWN:
+		// GetFileType returns FILE_TYPE_UNKNOWN with no error for a type
+		// it does not know; x/sys reports that as EINVAL.
+		if err == nil || errors.Is(err, syscall.EINVAL) {
+			return Unknown + " (the file's type is not known)", true
+		}
+		return fmt.Sprintf("%s (the file's type: %v)", Unknown, err), true
+	}
+	return fmt.Sprintf("%s (the file's type %#x is not one this check knows)", Unknown, ft), true
 }
 
 // Control is Check on a handle this process opens to its own image:

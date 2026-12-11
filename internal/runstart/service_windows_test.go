@@ -155,7 +155,7 @@ func TestSentinelCheck(t *testing.T) {
 		{fmt.Sprintf("%d %x %x", val, vol, idx+1), sentinel.NotHeld},
 		{fmt.Sprintf("%d %x %x", ev, vol, idx), sentinel.NotHeld},
 		{fmt.Sprintf("%d %x %x", closed, vol, idx), sentinel.NotHeld},
-		{fmt.Sprintf("%d %x %x", pr, vol, idx), sentinel.NotHeld + " (a non-disk file"},
+		{fmt.Sprintf("%d %x %x", pr, vol, idx), sentinel.NotHeld + " (a pipe or character device"},
 		{fmt.Sprintf("%d %x %x", volume, vol, idx), sentinel.Unknown + " (the file's identity"},
 		{"1234 not-a-value", sentinel.Unknown},
 		{fmt.Sprintf("%d %x", val, vol), sentinel.Unknown},
