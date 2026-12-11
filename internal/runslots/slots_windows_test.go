@@ -167,6 +167,12 @@ func TestRecords(t *testing.T) {
 		`{"creating":false}`,
 		`{"creating":true,"other":1}`,
 		`{"creating":true}{"creating":true}`,
+		`{"creating":true}}`,
+		`{"creating":true} x`,
+		`{"Creating":true}`,
+		`{"creating":true,"PID":1234,"created":5}`,
+		`{"creating":false,"creating":true}`,
+		`[{"creating":true}]`,
 		`not a record`,
 	} {
 		if err := os.WriteFile(filepath.Join(c.RecordsDir, "slot1.record"), []byte(bad), 0o600); err != nil {
@@ -684,5 +690,304 @@ func TestDoneLeft(t *testing.T) {
 	wantState(t, s, 1, OutOfUse)
 	setPathList(t, private, "D:P(A;OICI;FA;;;"+selfSID(t)+")")
 	s.Tidy()
+	wantState(t, s, 1, Free)
+}
+
+func markFile(c Config, n int) string {
+	return filepath.Join(c.RecordsDir, fmt.Sprintf("slot%d.keymark", n))
+}
+
+func wantThere(t *testing.T, path string, there bool) {
+	t.Helper()
+	_, err := os.Lstat(path)
+	switch {
+	case there && err != nil:
+		t.Errorf("%s: %v, want it there", filepath.Base(path), err)
+	case !there && !errors.Is(err, os.ErrNotExist):
+		t.Errorf("%s: %v, want it gone", filepath.Base(path), err)
+	}
+}
+
+// The key mark is written before key/ is deleted: a crash right after
+// the mark is written leaves the link and the mark, and the restart
+// keeps the slot out of use, removes the link, and waits for Repaired.
+func TestKeyMarkKeptBeforeDelete(t *testing.T) {
+	c := config(t)
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(c.RunsDir, "1", runfolders.Key)
+	junction(t, key, outside)
+	crash := errors.New("a crash after the mark is written")
+	keyMarkKept = func() { panic(crash) }
+	func() {
+		defer func() {
+			keyMarkKept = nil
+			if r := recover(); r != crash {
+				t.Fatalf("Done: recovered %v, want the crash", r)
+			}
+		}()
+		l.Done(nil, nil)
+	}()
+	wantThere(t, key, true)
+	wantThere(t, markFile(c, 1), true)
+	s.Close()
+	s = open(t, c)
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "repaired") {
+		t.Errorf("the reason: %s", st.Reason)
+	}
+	wantThere(t, key, false)
+	s.Tidy()
+	wantState(t, s, 1, OutOfUse)
+	if err := s.Repaired(1); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, s, 1, Free)
+	if b, err := os.ReadFile(keep); err != nil || string(b) != "keep" {
+		t.Errorf("the junction's target: %q, %v", b, err)
+	}
+}
+
+// A key mark that cannot be written keeps key/ where it is (the
+// evidence) and the slot out of use; once it can be written, Tidy writes
+// it, then removes key/, and the mark holds through a restart.
+func TestKeyMarkWriteFails(t *testing.T) {
+	c := config(t)
+	outside := t.TempDir()
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(c.RunsDir, "1", runfolders.Key)
+	junction(t, key, outside)
+	full := errors.New("the disk is full")
+	writeKeyMark = func(*runfolders.Store, string, []byte) error { return full }
+	defer func() { writeKeyMark = (*runfolders.Store).Write }()
+	if _, err := l.Done(nil, nil); !errors.Is(err, runfolders.ErrKeyWasLink) || !errors.Is(err, full) {
+		t.Fatalf("Done: %v, want ErrKeyWasLink and the write's error", err)
+	}
+	for i := 0; i < 2; i++ {
+		st := wantState(t, s, 1, OutOfUse)
+		if !strings.Contains(st.Reason, "could not be kept") {
+			t.Errorf("the reason: %s", st.Reason)
+		}
+		wantThere(t, key, true)
+		wantThere(t, markFile(c, 1), false)
+		s.Tidy()
+	}
+	writeKeyMark = (*runfolders.Store).Write
+	s.Tidy()
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "repaired") || strings.Contains(st.Reason, "could not be kept") {
+		t.Errorf("the reason: %s", st.Reason)
+	}
+	wantThere(t, key, false)
+	wantThere(t, markFile(c, 1), true)
+	s.Close()
+	s = open(t, c)
+	wantState(t, s, 1, OutOfUse)
+	if err := s.Repaired(1); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, s, 1, Free)
+}
+
+// failEnds makes the next n run ends fail, then succeed with exit code
+// 7, counting the calls.
+func failEnds(t *testing.T, n int) *int {
+	t.Helper()
+	calls := 0
+	orig := endRun
+	endRun = func(*runstart.Run) (runstart.EndResult, error) {
+		calls++
+		if calls <= n {
+			return runstart.EndResult{}, errors.New("the job is not confirmed empty")
+		}
+		return runstart.EndResult{ExitCode: 7, Exited: true}, nil
+	}
+	t.Cleanup(func() { endRun = orig })
+	return &calls
+}
+
+// A run's end that fails in Done is retried by Tidy, not again by Done;
+// what Tidy's end found is in Status (a copy) until the next Take.
+func TestDoneLateEnd(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	calls := failEnds(t, 1)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Done(&runstart.Run{}, nil); err == nil {
+		t.Fatal("Done freed a slot whose run's end failed")
+	}
+	if *calls != 1 {
+		t.Errorf("Done ended the run %d times, want once", *calls)
+	}
+	if st := wantState(t, s, 1, OutOfUse); st.LateEnd != nil {
+		t.Errorf("a late end before Tidy: %+v", st.LateEnd)
+	}
+	st := s.Tidy()[0]
+	if st.State != Free || *calls != 2 {
+		t.Fatalf("after Tidy: %v (%s), %d ends", st.State, st.Reason, *calls)
+	}
+	if st.LateEnd == nil || st.LateEnd.ExitCode != 7 || !st.LateEnd.Exited {
+		t.Fatalf("the late end: %+v", st.LateEnd)
+	}
+	st.LateEnd.ExitCode = 9
+	if got := s.Status()[0].LateEnd; got == nil || got.ExitCode != 7 {
+		t.Errorf("Status gave the slot's own late end: %+v", got)
+	}
+	if _, err := s.Take(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Status()[0].LateEnd; got != nil {
+		t.Errorf("a late end after the next Take: %+v", got)
+	}
+}
+
+// What a refused start's cleanup found about its held folder, once Tidy
+// finishes it, is in Status (a copy) until the next Take.
+func TestDoneRefusalLateLink(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := false
+	var refusal *runstart.Error
+	refusal = runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		if !ok {
+			return errors.New("the job is not confirmed ended")
+		}
+		refusal.BecameLink, refusal.Tag = true, windows.IO_REPARSE_TAG_MOUNT_POINT
+		return nil
+	})
+	if _, err := l.Done(nil, refusal); err == nil {
+		t.Fatal("Done with a pending cleanup freed the slot")
+	}
+	if st := wantState(t, s, 1, OutOfUse); st.LateRefusal != nil {
+		t.Errorf("a late result before the cleanup: %+v", st.LateRefusal)
+	}
+	ok = true
+	st := s.Tidy()[0]
+	if st.State != Free {
+		t.Fatalf("after Tidy: %v (%s)", st.State, st.Reason)
+	}
+	if r := st.LateRefusal; r == nil || !r.BecameLink || r.Tag != windows.IO_REPARSE_TAG_MOUNT_POINT || r.LinkErr != nil {
+		t.Fatalf("the late result: %+v", r)
+	}
+	st.LateRefusal.Tag = 0
+	if got := s.Status()[0].LateRefusal; got == nil || got.Tag != windows.IO_REPARSE_TAG_MOUNT_POINT {
+		t.Errorf("Status gave the slot's own late result: %+v", got)
+	}
+	if _, err := s.Take(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Status()[0].LateRefusal; got != nil {
+		t.Errorf("a late result after the next Take: %+v", got)
+	}
+}
+
+// A key/ found a link while the run's end is pending (ClearKey alone)
+// marks the slot: once the end is confirmed it stays out of use, its
+// other folders kept, until Repaired.
+func TestKeyLinkWhileEndPending(t *testing.T) {
+	c := config(t)
+	outside := t.TempDir()
+	s := open(t, c)
+	calls := failEnds(t, 1)
+	l, err := s.Take(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Folders.GrantRun(testLogon); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(c.RunsDir, "1")
+	key := filepath.Join(slot, runfolders.Key)
+	if err := os.RemoveAll(key); err != nil {
+		t.Fatal(err)
+	}
+	junction(t, key, outside)
+	_, err = l.Done(&runstart.Run{}, nil)
+	if !errors.Is(err, runfolders.ErrKeyWasLink) {
+		t.Fatalf("Done: %v, want ErrKeyWasLink", err)
+	}
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "repaired") || !strings.Contains(st.Reason, "end is not confirmed") {
+		t.Errorf("the reason: %s", st.Reason)
+	}
+	wantThere(t, key, false)
+	wantThere(t, markFile(c, 1), true)
+	s.Tidy()
+	if *calls != 2 {
+		t.Errorf("%d ends, want 2", *calls)
+	}
+	st = wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "repaired") || strings.Contains(st.Reason, "end is not confirmed") {
+		t.Errorf("the reason: %s", st.Reason)
+	}
+	wantThere(t, filepath.Join(slot, runfolders.Work), true)
+	if err := s.Repaired(1); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, s, 1, Free)
+	if n := entries(t, slot); len(n) != 0 {
+		t.Errorf("slot 1 holds %v after Repaired", n)
+	}
+}
+
+// A key/ replaced before its DELETE open (ErrKeyChanged) marks the slot,
+// through a restart, until Repaired.
+func TestKeyChangedMarksSlot(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Folders.GrantRun(testLogon); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(c.RunsDir, "1", runfolders.Key)
+	wantThere(t, key, true)
+	aside := filepath.Join(t.TempDir(), "moved")
+	runfolders.SetKeyBeforeDelete(func() {
+		if err := os.Rename(key, aside); err != nil {
+			t.Error(err)
+		}
+		if err := os.Mkdir(key, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	defer runfolders.SetKeyBeforeDelete(nil)
+	if _, err := l.Done(nil, nil); !errors.Is(err, runfolders.ErrKeyChanged) {
+		t.Fatalf("Done: %v, want ErrKeyChanged", err)
+	}
+	runfolders.SetKeyBeforeDelete(nil)
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "repaired") {
+		t.Errorf("the reason: %s", st.Reason)
+	}
+	wantThere(t, key, false)
+	wantThere(t, markFile(c, 1), true)
+	s.Close()
+	s = open(t, c)
+	wantState(t, s, 1, OutOfUse)
+	if err := s.Repaired(1); err != nil {
+		t.Fatal(err)
+	}
 	wantState(t, s, 1, Free)
 }

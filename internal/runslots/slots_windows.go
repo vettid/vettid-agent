@@ -61,8 +61,10 @@ type Config struct {
 // (runstart.Run.End: up to about 15 s for the job and the check's
 // worker), a refused start's cleanup, and a recorded launcher's end
 // (recoverEndWait, 5 s): Status, Take and the other slot's Done wait
-// behind them, about 40 s at most (chosen; the service's wiring moves
-// these waits out of the lock when it serves Status).
+// behind them, about 40 s for those, plus the waits of a refused
+// start's cleanup (runstart.Error.Finish), which are its own (chosen;
+// the service's wiring moves these waits out of the lock when it serves
+// Status).
 type Slots struct {
 	mu    sync.Mutex
 	recs  *Records
@@ -78,26 +80,41 @@ type slot struct {
 	// whose end is not confirmed, a refused start whose cleanup is
 	// pending, a record a crash left, or the folders' removal.
 	run      *runstart.Run
-	refusal  finisher
+	refusal  *runstart.Error
 	recorded bool
 	// keyMark is set when key/ was found a link or replaced while it was
 	// removed (runfolders.ErrKeyWasLink, ErrKeyChanged). It keeps the
 	// slot out of use until Repaired, and is kept in the records' folder
-	// (slotN.keymark) so a restart keeps it too.
-	keyMark error
+	// (slotN.keymark) so a restart keeps it too; it is written there
+	// before key/ is deleted (runfolders.Slot.KeyFound). markKept says
+	// the mark file is there.
+	keyMark  error
+	markKept bool
 	// gen is the slot's lease generation: each Take makes a new one, and
 	// only the lease of the current one may end the run (Done).
 	gen uint64
 	// lateEnd is what the run's end found when Tidy, not Done, confirmed
 	// it; kept for Status until the slot is taken again.
 	lateEnd *runstart.EndResult
+	// lateRefusal is what a refused start's held-folder read found when
+	// Tidy, not Done, finished its cleanup; kept for Status until the
+	// slot is taken again.
+	lateRefusal *LinkResult
 	// endErr is why Done could not confirm the run's end.
 	endErr error
 }
 
-// finisher is a refused start's pending cleanup (runstart.Error's
-// Finish).
-type finisher interface{ Finish() error }
+// LinkResult is what a refused start's read of its held folder found
+// (runstart.Error's BecameLink, Tag and LinkErr).
+type LinkResult struct {
+	BecameLink bool
+	Tag        uint32
+	LinkErr    error
+}
+
+// endRun ends a started run (runstart.Run.End); a variable so a test
+// can make the end fail, then succeed.
+var endRun = (*runstart.Run).End
 
 // ErrNoFreeSlot: both slots are in use or out of use.
 var ErrNoFreeSlot = errors.New("runslots: no free slot")
@@ -124,14 +141,16 @@ func Open(c Config) (*Slots, error) {
 			s.Close()
 			return nil, fmt.Errorf("runslots: slot %d: %w", n, err)
 		}
-		s.slots[i] = &slot{n: n, folders: fs}
+		sl := &slot{n: n, folders: fs}
+		fs.KeyFound = func(found error) error { return s.keepKeyMark(sl, found) }
+		s.slots[i] = sl
 		if in, err := recs.store.Within(fs); err != nil || in {
 			s.Close()
 			return nil, fmt.Errorf("runslots: the records' folder and slot %d's folder overlap (%v)", n, err)
 		}
 	}
 	for _, sl := range s.slots {
-		sl.keyMark = s.readKeyMark(sl.n)
+		sl.keyMark, sl.markKept = s.readKeyMark(sl.n)
 		sl.recorded = true // read the record first
 		s.tidy(sl, true)
 	}
@@ -164,7 +183,9 @@ func (s *Slots) Records() *Records { return s.recs }
 type Lease struct {
 	s  *Slots
 	sl *slot
-	// Folders is the run's folders, for runstart.Spec.Folders.
+	// Folders is the run's folders, for runstart.Spec.Folders. It is
+	// not used after Done: the slot removes them, and a later Take makes
+	// the next run's.
 	Folders *runfolders.Run
 	gen     uint64
 }
@@ -191,7 +212,7 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 			continue
 		}
 		sl.gen++
-		sl.state, sl.reason, sl.lateEnd = InUse, nil, nil
+		sl.state, sl.reason, sl.lateEnd, sl.lateRefusal = InUse, nil, nil, nil
 		return &Lease{s: s, sl: sl, Folders: r, gen: sl.gen}, nil
 	}
 	return nil, errors.Join(append([]error{ErrNoFreeSlot}, errs...)...)
@@ -209,7 +230,10 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 // confirm is retried by Tidy, and what it found is then in Status.
 //
 // From Done on, the slot owns the run's end and the refused start's
-// cleanup (runstart.Error.Finish): the caller does not call them again.
+// cleanup (runstart.Error.Finish): the caller does not call them again,
+// and does not read a pending refusal's BecameLink, Tag or LinkErr after
+// Done, since its cleanup, run by Tidy, writes them (Status.LateRefusal
+// has what it found).
 // Only the lease of the slot's current Take may end it, once: a lease
 // already done, or a copy of one, is refused and changes nothing.
 func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, error) {
@@ -224,7 +248,7 @@ func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, err
 	var res runstart.EndResult
 	if run != nil {
 		var err error
-		if res, err = run.End(); err != nil {
+		if res, err = endRun(run); err != nil {
 			sl.run, sl.endErr = run, err // its end is retried by Tidy, not now
 		}
 	}
@@ -269,7 +293,7 @@ func (s *Slots) tidy(sl *slot, end bool) {
 	if sl.run != nil {
 		if !end {
 			pending = append(pending, fmt.Errorf("the run's end is not confirmed: %w", sl.endErr))
-		} else if res, err := sl.run.End(); err != nil {
+		} else if res, err := endRun(sl.run); err != nil {
 			pending = append(pending, fmt.Errorf("the run's end is not confirmed: %w", err))
 		} else {
 			sl.run, sl.lateEnd = nil, &res
@@ -279,7 +303,8 @@ func (s *Slots) tidy(sl *slot, end bool) {
 		if err := sl.refusal.Finish(); err != nil {
 			pending = append(pending, fmt.Errorf("the refused run's cleanup is not done: %w", err))
 		} else {
-			sl.refusal = nil
+			e := sl.refusal
+			sl.refusal, sl.lateRefusal = nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr}
 		}
 	}
 	if len(pending) > 0 || sl.keyMark != nil {
@@ -309,34 +334,61 @@ func (s *Slots) tidy(sl *slot, end bool) {
 var errKeyMarked = errors.New("key was found a link or replaced: the slot stays out of use until it is repaired")
 
 // markKey marks sl when err says key/ was found a link or replaced; the
-// mark is kept in the records' folder too. A mark that cannot be kept
+// mark is kept in the records' folder too, unless it already is
+// (keepKeyMark, before key/ was deleted). A mark that cannot be kept
 // there still holds until the service stops.
 func (s *Slots) markKey(sl *slot, err error) {
 	if !errors.Is(err, runfolders.ErrKeyWasLink) && !errors.Is(err, runfolders.ErrKeyChanged) {
 		return
 	}
+	s.keepKeyMark(sl, err)
+}
+
+// keepKeyMark marks sl and writes the mark file; it is
+// runfolders.Slot.KeyFound, so the mark is kept before key/ is deleted.
+// A mark already kept is not written again. If the write fails, the
+// mark still holds in memory and the error is returned: key/ is then not
+// deleted.
+func (s *Slots) keepKeyMark(sl *slot, found error) error {
+	if sl.keyMark != nil && sl.markKept {
+		return nil
+	}
 	if sl.keyMark == nil {
 		sl.keyMark = errKeyMarked
 	}
-	if werr := s.recs.store.Write(keyMarkName(sl.n), []byte(err.Error())); werr != nil {
+	if werr := writeKeyMark(s.recs.store, keyMarkName(sl.n), []byte(found.Error())); werr != nil {
 		sl.keyMark = fmt.Errorf("%w (and it could not be kept for a restart: %v)", errKeyMarked, werr)
+		return werr
 	}
+	sl.keyMark, sl.markKept = errKeyMarked, true
+	if keyMarkKept != nil {
+		keyMarkKept() // tests only
+	}
+	return nil
 }
+
+// writeKeyMark writes a mark file (runfolders.Store.Write); a variable
+// so a test can make it fail.
+var writeKeyMark = (*runfolders.Store).Write
+
+// keyMarkKept runs once a mark file is written, before key/ is deleted;
+// tests only (a crash there).
+var keyMarkKept func()
 
 func keyMarkName(n int) string { return fmt.Sprintf("slot%d.keymark", n) }
 
 // readKeyMark is the slot's kept mark, at Open: none when there is no
 // mark file, the mark when there is one, and the mark too when it cannot
-// be read.
-func (s *Slots) readKeyMark(n int) error {
+// be read; kept says the mark file was read.
+func (s *Slots) readKeyMark(n int) (mark error, kept bool) {
 	_, err := s.recs.store.Read(keyMarkName(n))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, false
 	}
 	if err != nil {
-		return fmt.Errorf("%w (its mark cannot be read: %v)", errKeyMarked, err)
+		return fmt.Errorf("%w (its mark cannot be read: %v)", errKeyMarked, err), false
 	}
-	return errKeyMarked
+	return errKeyMarked, true
 }
 
 // Repaired drops slot n's key mark, once the elevated repair, or an
@@ -352,7 +404,7 @@ func (s *Slots) Repaired(n int) error {
 	if err := s.recs.store.Remove(keyMarkName(n)); err != nil {
 		return fmt.Errorf("runslots: removing slot %d's key mark: %w", n, err)
 	}
-	sl.keyMark = nil
+	sl.keyMark, sl.markKept = nil, false
 	if sl.state == OutOfUse {
 		s.tidy(sl, true)
 	}
@@ -394,7 +446,12 @@ type Status struct {
 	Reason string
 	// LateEnd is what the slot's last run's end found when Tidy, not
 	// Done, confirmed it (nil otherwise), until the slot is taken again.
+	// It is a copy.
 	LateEnd *runstart.EndResult
+	// LateRefusal is what the slot's last refused start's held-folder
+	// read found when Tidy, not Done, finished its cleanup (nil
+	// otherwise), until the slot is taken again. It is a copy.
+	LateRefusal *LinkResult
 }
 
 // Status is the slots' status.
@@ -407,7 +464,15 @@ func (s *Slots) Status() []Status {
 func (s *Slots) status() []Status {
 	out := make([]Status, 0, Count)
 	for _, sl := range s.slots {
-		st := Status{Slot: sl.n, State: sl.state, LateEnd: sl.lateEnd}
+		st := Status{Slot: sl.n, State: sl.state}
+		if sl.lateEnd != nil {
+			e := *sl.lateEnd
+			st.LateEnd = &e
+		}
+		if sl.lateRefusal != nil {
+			r := *sl.lateRefusal
+			st.LateRefusal = &r
+		}
 		if sl.reason != nil {
 			st.Reason = sl.reason.Error()
 		}

@@ -54,6 +54,13 @@ type Slot struct {
 	path    string
 	root    windows.Handle
 	service string
+	// KeyFound, if set, is called when a removal of key/ has found it a
+	// link or replaced (found is ErrKeyWasLink, ErrKeyChanged or both),
+	// before key/ is deleted: what was found is kept first, so a crash
+	// or a restart between the two never loses it. If KeyFound fails,
+	// key/ is not deleted and the removal fails with that error and
+	// found.
+	KeyFound func(found error) error
 }
 
 // OpenSlot opens the slot's folder at path, a clean absolute path on a

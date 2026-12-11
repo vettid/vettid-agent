@@ -242,7 +242,9 @@ jobs:
           for t in TestRecords TestOpenEndsARecordedLauncher TestOpenAnotherCreationTime TestOpenUnresolvedRecords \
                    TestOpenStartPass TestTakeAndDone TestDonePendingRefusal TestDoneRefusalFinished \
                    TestDoneUnconfirmedEnd TestDoneLeft TestSlotsKeepRunsApart TestRecordsFolder \
-                   TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse; do
+                   TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
+                   TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
+                   TestKeyLinkWhileEndPending TestKeyChangedMarksSlot; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: service account probe, verbose

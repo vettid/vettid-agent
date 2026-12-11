@@ -20,15 +20,16 @@ type Left struct {
 func (l Left) Error() string { return fmt.Sprintf("%s: %v", l.Folder, l.Err) }
 func (l Left) Unwrap() error { return l.Err }
 
-// ErrKeyWasLink: key/ had become a link. It was removed as one, never
-// followed; the slot still stays out of use.
-var ErrKeyWasLink = errors.New("key had become a link (a reparse point); it was removed as one")
+// ErrKeyWasLink: key/ had become a link. It is removed as one, never
+// followed (once what was found is kept, Slot.KeyFound); the slot still
+// stays out of use.
+var ErrKeyWasLink = errors.New("key had become a link (a reparse point); it is removed as one, never followed")
 
 // ErrKeyChanged: key/ was not the same object when it was deleted as
-// when it was first read (it was replaced in between). What was there
-// was removed as itself, never followed; the slot still stays out of
-// use.
-var ErrKeyChanged = errors.New("key was replaced while it was removed; what was there was removed as itself")
+// when it was first read (it was replaced in between). What is there is
+// removed as itself, never followed (once what was found is kept,
+// Slot.KeyFound); the slot still stays out of use.
+var ErrKeyChanged = errors.New("key was replaced while it was removed; what is there is removed as itself")
 
 // ErrIncomplete: a Clear listed its budget of entries and stopped; what
 // it read was deleted, the rest is left, and the slot stays out of use
@@ -213,6 +214,15 @@ func (s *Slot) clearKey(budget *int) error {
 			if known && id != first {
 				changed = true
 			}
+			// What was found is kept (KeyFound) before what shows it
+			// goes; if it cannot be kept, key/ stays.
+			if (link || changed) && s.KeyFound != nil {
+				if kerr := s.KeyFound(keyMarks(link, changed)); kerr != nil {
+					err = fmt.Errorf("it is kept until what was found is kept: %w", kerr)
+				}
+			}
+		}
+		if err == nil {
 			// A replacement is removed with what it holds, never
 			// following a link: it is in the slot's folder, which is the
 			// service's, and the slot stays out of use (ErrKeyChanged).
@@ -225,6 +235,11 @@ func (s *Slot) clearKey(budget *int) error {
 		}
 		errs.add(err)
 	}
+	return errors.Join(keyMarks(link, changed), errs.err())
+}
+
+// keyMarks is ErrKeyWasLink and ErrKeyChanged as found, joined.
+func keyMarks(link, changed bool) error {
 	var marks []error
 	if link {
 		marks = append(marks, ErrKeyWasLink)
@@ -232,12 +247,17 @@ func (s *Slot) clearKey(budget *int) error {
 	if changed {
 		marks = append(marks, ErrKeyChanged)
 	}
-	return errors.Join(append(marks, errs.err())...)
+	return errors.Join(marks...)
 }
 
 // keyBeforeList runs before emptyKey's listing open, and keyBeforeDelete
 // before the DELETE open; tests only.
 var keyBeforeList, keyBeforeDelete func()
+
+// SetKeyBeforeDelete sets a function run before a key/ removal's DELETE
+// open (nil: none). It is for the tests of what a slot does with a key/
+// replaced there (the run slots), as runstart.PendingError is.
+func SetKeyBeforeDelete(f func()) { keyBeforeDelete = f }
 
 // emptyKey deletes everything in key/ through a listing open of its own,
 // apart from the open that deletes key/ itself, so the key file goes even
