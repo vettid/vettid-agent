@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/sentinel"
 )
 
 // The launcher's test hooks, built only with the launchertest tag, which
@@ -34,7 +36,14 @@ import (
 //   - leak: the launcher opens its own image with an inheritable handle
 //     before the start and gives the program the handle's value and the
 //     image's path in LeakEnv, so the program can show the handle list
-//     kept it out.
+//     kept it out;
+//   - sentinel: the launcher looks at the handle value the starting
+//     service names in SentinelEnv, a handle the service held open and
+//     inheritable while it created the launcher, and gives the program
+//     what it found (sentinel.Check) in SentinelLauncherEnv; then it
+//     runs the same check on a handle of its own to its own image, which
+//     must read "held", and gives the program that in
+//     SentinelControlEnv.
 
 // HookEnv names the hooks, comma-separated, in the launcher's environment.
 const HookEnv = "VETTID_LAUNCHER_TEST_HOOK"
@@ -42,6 +51,18 @@ const HookEnv = "VETTID_LAUNCHER_TEST_HOOK"
 // LeakEnv is "<handle value> <image path>", or "0 <error>", for the
 // program.
 const LeakEnv = "VETTID_LAUNCHER_TEST_LEAK"
+
+// SentinelEnv is a handle the starting service holds, inheritable,
+// through the launcher's create, in sentinel.Value's form (set by the
+// runstart tests). SentinelLauncherEnv is what the launcher found at
+// that value (sentinel.Check), and SentinelControlEnv what the same
+// check found on the launcher's own handle to its image
+// (sentinel.Control), for the program to report.
+const (
+	SentinelEnv         = "VETTID_LAUNCHER_TEST_SENTINEL"
+	SentinelLauncherEnv = "VETTID_LAUNCHER_TEST_SENTINEL_LAUNCHER"
+	SentinelControlEnv  = "VETTID_LAUNCHER_TEST_SENTINEL_CONTROL"
+)
 
 func hook(name string) bool {
 	for _, h := range strings.Split(os.Getenv(HookEnv), ",") {
@@ -53,6 +74,10 @@ func hook(name string) bool {
 }
 
 func hookStart() {
+	if hook("sentinel") {
+		_ = os.Setenv(SentinelLauncherEnv, sentinel.Check(os.Getenv(SentinelEnv)))
+		_ = os.Setenv(SentinelControlEnv, sentinel.Control())
+	}
 	if !hook("leak") {
 		return
 	}
