@@ -193,6 +193,13 @@ func (e *Error) Finish() error {
 	return nil
 }
 
+// PendingError is a refusal at step whose cleanup is pending, with retry
+// as that cleanup (Finish). It is for the tests of what holds a refused
+// start until its cleanup is done (the run slots); Start makes its own.
+func PendingError(step string, err error, retry func() error) *Error {
+	return &Error{Step: step, Pending: true, Err: err, retry: retry}
+}
+
 // Run is a started run: the program resumed in its job, its working
 // folder checked after the resume.
 type Run struct {
