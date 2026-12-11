@@ -452,6 +452,10 @@ type Status struct {
 	// read found when Tidy, not Done, finished its cleanup (nil
 	// otherwise), until the slot is taken again. It is a copy.
 	LateRefusal *LinkResult
+	// PendingRefusal is what that read has found so far while the
+	// refused start's cleanup is still pending (nil otherwise). It is a
+	// copy.
+	PendingRefusal *LinkResult
 }
 
 // Status is the slots' status.
@@ -472,6 +476,9 @@ func (s *Slots) status() []Status {
 		if sl.lateRefusal != nil {
 			r := *sl.lateRefusal
 			st.LateRefusal = &r
+		}
+		if e := sl.refusal; e != nil {
+			st.PendingRefusal = &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr}
 		}
 		if sl.reason != nil {
 			st.Reason = sl.reason.Error()

@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -93,9 +92,9 @@ func (r *Records) Clear(slot int) error {
 }
 
 // read is the slot's record, or nil if there is none. A record that
-// cannot be read, or that is not one of the two forms written (creating
-// alone, or creating with both a process id and a creation time), is an
-// error, and so is a store that cannot be reached: the slot stays out of
+// cannot be read, or that is not byte for byte one of the two forms
+// write makes (creating alone, or creating with both a process id and a
+// creation time), is an error, and so is a store that cannot be reached: the slot stays out of
 // use.
 func (r *Records) read(slot int) (*record, error) {
 	n, err := name(slot)
@@ -109,49 +108,21 @@ func (r *Records) read(slot int) (*record, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading the record: %w", err)
 	}
-	if err := exactNames(b); err != nil {
-		return nil, fmt.Errorf("the record cannot be read as one: %w", err)
-	}
 	var rec record
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&rec); err != nil {
 		return nil, fmt.Errorf("the record cannot be read as one: %w", err)
 	}
-	if _, err := d.Token(); err != io.EOF || !rec.Creating || (rec.PID == 0) != (rec.Created == 0) {
-		return nil, errors.New("the record is not one of the forms written (its launcher's identity is incomplete, or more follows)")
+	if !rec.Creating || (rec.PID == 0) != (rec.Created == 0) {
+		return nil, errors.New("the record is not one of the forms written (its launcher's identity is incomplete)")
+	}
+	// Only the bytes write makes are a record: no other spelling, order,
+	// spacing, null or zero value, repeated name or anything after it.
+	if want, err := json.Marshal(rec); err != nil || !bytes.Equal(b, want) {
+		return nil, errors.New("the record is not in the form written")
 	}
 	return &rec, nil
-}
-
-// recordNames are the record's field names, exactly as written.
-var recordNames = map[string]bool{"creating": true, "pid": true, "created": true}
-
-// exactNames refuses a record whose object names a field other than
-// recordNames, in another case (encoding/json would match it), or twice
-// (encoding/json would keep the last).
-func exactNames(b []byte) error {
-	d := json.NewDecoder(bytes.NewReader(b))
-	if t, err := d.Token(); err != nil || t != json.Delim('{') {
-		return errors.New("not an object")
-	}
-	seen := map[string]bool{}
-	for d.More() {
-		t, err := d.Token()
-		if err != nil {
-			return err
-		}
-		k, _ := t.(string)
-		if !recordNames[k] || seen[k] {
-			return fmt.Errorf("the field %q is not one written, or is there twice", k)
-		}
-		seen[k] = true
-		var v json.RawMessage
-		if err := d.Decode(&v); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // write replaces the slot's record durably (runfolders.Store.Write: a

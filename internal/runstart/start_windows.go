@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"testing"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -196,7 +197,11 @@ func (e *Error) Finish() error {
 // PendingError is a refusal at step whose cleanup is pending, with retry
 // as that cleanup (Finish). It is for the tests of what holds a refused
 // start until its cleanup is done (the run slots); Start makes its own.
+// Outside a test binary it panics.
 func PendingError(step string, err error, retry func() error) *Error {
+	if !testing.Testing() {
+		panic("runstart: PendingError is for tests only")
+	}
 	return &Error{Step: step, Pending: true, Err: err, retry: retry}
 }
 

@@ -200,7 +200,7 @@ jobs:
                    TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
-                   TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason; do
+                   TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason TestPendingErrorTestsOnly; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runstart.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run folders (AGENT-PLAN A3.10c): their lists read back, the
@@ -224,7 +224,7 @@ jobs:
                    TestClearKeyWhenItsListFails/the_set_fails TestClearProgress TestClearProgressWide TestErrListKeepsIncomplete \
                    TestClearKeyHeldOpen TestClearKeyReplaced TestClearKeyReplaced/another_folder TestClearKeyReplaced/a_link TestClearKeyReplacedOnlyForTheListing \
                    TestGrantSecretIdentity TestGrantSecretIdentity/replaced TestGrantSecretIdentity/a_folder \
-                   TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths; do
+                   TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths TestSetKeyBeforeDeleteTestsOnly; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run slots (AGENT-PLAN A3.10c): the durable record, a recorded
@@ -244,7 +244,7 @@ jobs:
                    TestDoneUnconfirmedEnd TestDoneLeft TestSlotsKeepRunsApart TestRecordsFolder \
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
-                   TestKeyLinkWhileEndPending TestKeyChangedMarksSlot; do
+                   TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: service account probe, verbose

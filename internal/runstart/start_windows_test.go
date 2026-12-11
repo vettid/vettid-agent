@@ -405,3 +405,24 @@ func TestCreateLauncherGuard(t *testing.T) {
 		t.Errorf("createLauncher: %v, process %#x; want the guard's refusal", err, pi.Process)
 	}
 }
+
+// testsOnly builds the program in dir (a testdata package that calls a
+// test seam) as an ordinary binary and runs it: the seam must panic
+// there, saying it is for tests only.
+func testsOnly(t *testing.T, dir string) {
+	t.Helper()
+	exe := filepath.Join(t.TempDir(), "seam.exe")
+	if out, err := exec.Command("go", "build", "-o", exe, dir).CombinedOutput(); err != nil {
+		t.Fatalf("go build %s: %v: %s", dir, err, out)
+	}
+	out, err := exec.Command(exe).CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 2 || !strings.Contains(string(out), "is for tests only") {
+		t.Fatalf("%s outside a test binary: %v, said %q", dir, err, out)
+	}
+}
+
+// PendingError panics outside a test binary.
+func TestPendingErrorTestsOnly(t *testing.T) {
+	testsOnly(t, "./testdata/pendingonly")
+}
