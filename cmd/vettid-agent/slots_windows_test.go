@@ -98,7 +98,7 @@ func TestOpenSlots(t *testing.T) {
 	ss = openSlots("test", dir, svc, log)
 	got := strings.Join(ss.lines(), "\n")
 	if !strings.Contains(got, "Run slot 1: free.") || !strings.Contains(got, "Run slot 2: out of use:") || !strings.Contains(got, "refused its stored password") ||
-		!strings.Contains(got, "an administrator stores a new one") {
+		!strings.Contains(got, "incorrect; an administrator stores a new one.") {
 		t.Errorf("slot 2 refused: %q", got)
 	}
 	if logon.tries[2] != 2 {

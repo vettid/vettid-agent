@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/runner"
@@ -72,7 +73,7 @@ func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 			unusable[slot] = errors.New(why)
 		default:
 			if err := checkLogon(n, slot, pw); err != nil {
-				reason := err.Error() + "; an administrator stores a new one"
+				reason := strings.TrimSuffix(strings.TrimSpace(err.Error()), ".") + "; an administrator stores a new one"
 				if merr := pws.Refuse(slot, reason); merr != nil {
 					log.Warn("a refused runner password could not be marked", "slot", slot, "err", merr)
 				}
