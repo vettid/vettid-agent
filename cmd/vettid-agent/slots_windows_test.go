@@ -80,7 +80,8 @@ func testStateDir(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return t.TempDir(), u.User.Sid.String()
+	// Not made yet: openSlots makes it private, as on a first start.
+	return filepath.Join(t.TempDir(), "state"), u.User.Sid.String()
 }
 
 var testLog = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -343,6 +344,127 @@ func TestOpenSlotsEndFails(t *testing.T) {
 	ss.Close()
 	if logon.tries[2] != 1 || !strings.Contains(got, "has no known answer") {
 		t.Errorf("the next start: slot 2 tried %d times in all, %q", logon.tries[2], got)
+	}
+	logon.cleared(t)
+}
+
+// A state folder the state package's check refuses (here one any user
+// may change) holds nothing of the service's: no password store, no
+// slots, no logon, and no folder made in it; status says why.
+func TestOpenSlotsRefusedStateDir(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, _ := sd.DACL()
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	ss := openSlots("test", dir, svc, testLog)
+	defer ss.Close()
+	if ss.slots != nil || ss.pws != nil {
+		t.Errorf("a refused state folder: slots %v, password store %v", ss.slots != nil, ss.pws != nil)
+	}
+	if got := joined(ss); !strings.HasPrefix(got, "Runs: not set up: the state folder is refused: ") {
+		t.Errorf("status: %q", got)
+	}
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err == nil {
+		t.Error("setRunners under a refused state folder: no error")
+	}
+	if n, err := os.ReadDir(dir); err != nil || len(n) != 0 {
+		t.Errorf("the refused folder holds %d entries (%v), want none", len(n), err)
+	}
+	if logon.tries[1]+logon.tries[2] != 0 {
+		t.Errorf("logons under a refused state folder: %v", logon.tries)
+	}
+}
+
+// A failed End whose mark is gone after all (only its removal was not
+// confirmed) is tried again at the next start; one whose mark cannot be
+// read back says the removal is unconfirmed; and a failed End after an
+// accepted logon leaves the slot free now and its mark counted as an
+// unanswered attempt at the next start.
+func TestOpenSlotsEndUnconfirmed(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	origEnd, origMark := endAttempt, markOf
+	t.Cleanup(func() { endAttempt, markOf = origEnd, origMark })
+	// Removed, but reported unconfirmed.
+	endAttempt = func(p *runslots.Passwords, gen string, slot int) error {
+		if err := origEnd(p, gen, slot); err != nil {
+			return err
+		}
+		if slot == 2 {
+			return os.ErrDeadlineExceeded
+		}
+		return nil
+	}
+	logon.code[2] = 1909
+	ss = openSlots("test", dir, svc, testLog)
+	got := joined(ss)
+	ss.Close()
+	if !strings.Contains(got, "Run slot 2: out of use: the runner account vtdr-test-2 is locked out; it is tried again at the service's next start.") {
+		t.Errorf("a removal confirmed by the read back: %q", got)
+	}
+	// Not removed, and the read back fails.
+	endAttempt = func(p *runslots.Passwords, gen string, slot int) error {
+		if slot == 2 {
+			return os.ErrPermission
+		}
+		return origEnd(p, gen, slot)
+	}
+	markOf = func(*runslots.Passwords, string, int) (runslots.Mark, string, error) {
+		return runslots.Refused, "", os.ErrPermission
+	}
+	ss = openSlots("test", dir, svc, testLog)
+	got = joined(ss)
+	ss.Close()
+	if !strings.Contains(got, "the removal of its logon attempt mark is unconfirmed: if the mark remains, it is not tried again and an administrator stores a new pair.") {
+		t.Errorf("an unconfirmed removal: %q", got)
+	}
+	logon.cleared(t)
+
+	// After an accepted logon: free now, an unanswered attempt next.
+	dir2, _ := testStateDir(t)
+	logon.dir = dir2
+	endAttempt, markOf = origEnd, origMark
+	ss = openSlots("test", dir2, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	logon.code[2] = 0
+	endAttempt = func(p *runslots.Passwords, gen string, slot int) error {
+		if slot == 2 {
+			return os.ErrPermission
+		}
+		return origEnd(p, gen, slot)
+	}
+	ss = openSlots("test", dir2, svc, testLog)
+	got = joined(ss)
+	ss.Close()
+	if got != "Run slot 1: free.\nRun slot 2: free." {
+		t.Errorf("an accepted logon whose End failed: %q", got)
+	}
+	endAttempt = origEnd
+	before := logon.tries[2]
+	ss = openSlots("test", dir2, svc, testLog)
+	got = joined(ss)
+	ss.Close()
+	if logon.tries[2] != before || !strings.Contains(got, "Run slot 2: out of use: an earlier logon with its stored password has no known answer") {
+		t.Errorf("the next start: slot 2 tried %d more times, %q", logon.tries[2]-before, got)
 	}
 	logon.cleared(t)
 }

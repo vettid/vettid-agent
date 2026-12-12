@@ -721,8 +721,10 @@ func noCredential(t *testing.T, what, answer string, err error, pws [][]byte) {
 // does, and waits until it runs.
 func startByMember(t *testing.T, in *installed) {
 	t.Helper()
+	// A fixed diagnostic: this status may come after the runners op, so
+	// its output is not printed.
 	if rc, out, errOut := runAs(t, in.member, "status", "--name", in.n); rc != 0 {
-		t.Fatalf("status as the member: %d, stdout %q, stderr %q", rc, out, errOut)
+		t.Fatalf("status as the member: exit %d (%d bytes of stdout, %d of stderr, not printed)", rc, len(out), len(errOut))
 	}
 	in.waitState(t, windows.SERVICE_RUNNING, 10*time.Second)
 }

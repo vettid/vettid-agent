@@ -15,6 +15,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
+	"github.com/vettid/vettid-agent/internal/state"
 )
 
 // serviceSlots is the service's run slots and the runner passwords they
@@ -43,6 +44,10 @@ var checkLogon = runner.CheckLogon
 // attempt mark's removal fail.
 var endAttempt = (*runslots.Passwords).End
 
+// markOf is runslots.Passwords.MarkOf, for the read back after a failed
+// End; a variable so a test can make that read fail.
+var markOf = (*runslots.Passwords).MarkOf
+
 // openSlots opens pairing n's run slots and runner passwords in its
 // state directory dir (service is the service's SID): passwords in
 // dir\runners, records in dir\records (as the elevated sweep reads them),
@@ -62,6 +67,15 @@ var endAttempt = (*runslots.Passwords).End
 // account's lockout.
 func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 	ss := &serviceSlots{n: n, dir: dir, service: service, log: log}
+	// The state folder first, by the state package's own creation and
+	// check (its private list): on a first start it does not exist yet.
+	// A folder the check refuses holds nothing of the service's: no
+	// password store, no slots, no logon and no recovery under it.
+	if err := state.MakeDir(dir); err != nil {
+		log.Warn("the state folder is refused", "err", err)
+		ss.why = "the state folder is refused: " + err.Error()
+		return ss
+	}
 	unusable := map[int]error{}
 	setAll := func(reason string) {
 		for slot := 1; slot <= runslots.Count; slot++ {
@@ -155,10 +169,18 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 		case errors.As(lerr, &le) && !le.Lasting():
 			cause := strings.TrimSuffix(lerr.Error(), ".")
 			if err := endAttempt(ss.pws, gen, slot); err != nil {
-				// The mark left counts as refused at the next start: say
-				// so now, not that it is tried again.
+				// A mark left counts as refused at the next start. End may
+				// fail only to confirm the removal, so the mark is read
+				// back: status says what holds, not a guess.
 				ss.log.Warn("an attempt mark could not be cleared", "slot", slot, "err", err)
-				unusable[slot] = fmt.Errorf("%s, and its logon attempt mark could not be cleared, so it is not tried again; an administrator stores a new pair", cause)
+				switch m, _, merr := markOf(ss.pws, gen, slot); {
+				case merr == nil && m == runslots.NotTried:
+					unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)
+				case merr == nil:
+					unusable[slot] = fmt.Errorf("%s, and its logon attempt mark could not be cleared, so it is not tried again; an administrator stores a new pair", cause)
+				default:
+					unusable[slot] = fmt.Errorf("%s, and the removal of its logon attempt mark is unconfirmed: if the mark remains, it is not tried again and an administrator stores a new pair", cause)
+				}
 				break
 			}
 			unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)
