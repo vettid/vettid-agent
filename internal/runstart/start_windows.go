@@ -106,6 +106,12 @@ type Spec struct {
 	Timeout time.Duration
 	// Log receives ids, steps and errors, never values; nil discards.
 	Log *slog.Logger
+	// AfterLogon, when set, is called once the batch logon has returned,
+	// before anything else of the run: with LogonUser's error number and
+	// error (both zero on success). The password's bytes are already
+	// cleared then. A caller brackets the logon with it (the attempt
+	// mark of runslots.Passwords), so the bracket spans the logon only.
+	AfterLogon func(code uint32, err error)
 }
 
 // heldFolder is the service's hold of the working folder after the
@@ -120,6 +126,9 @@ type heldFolder interface {
 // programResume resumes the program's first thread; launcherCreated
 // reads the launcher's creation time. Vars, so a test can make them fail.
 var (
+	// logonUser is logonBatch; a variable so a test can answer for the
+	// runner account.
+	logonUser       = logonBatch
 	programResume   = windows.ResumeThread
 	launcherCreated = creationTime
 )
@@ -526,10 +535,13 @@ func (st *starter) start() (*Run, error) {
 		return nil, refuse(StepOutputPipes, err)
 	}
 	// Step 2: the batch logon.
-	tok, code, err := logonBatch(s.RunnerName, s.Password)
+	tok, code, err := logonUser(s.RunnerName, s.Password)
 	// The password is used up: its bytes (the caller's) are cleared now,
 	// not after the launcher's handshake (the caller clears them again).
 	clear(s.Password)
+	if s.AfterLogon != nil {
+		s.AfterLogon(code, err)
+	}
 	if err != nil {
 		return nil, &Error{Step: StepSignIn, Code: code, Err: err}
 	}

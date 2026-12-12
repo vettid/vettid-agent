@@ -214,10 +214,12 @@ func TestDoneRefusalPendingLink(t *testing.T) {
 	}
 }
 
-// A pending refusal's cleanup that a Tidy is finishing without the lock:
-// Status, read meanwhile, returns at once with the pending link result
-// copied when the last Finish returned, not read from the refusal the
-// Tidy is working on; once the cleanup finishes, the slot is free.
+// A pending refusal's cleanup that a Tidy is finishing without the lock
+// (and writing the link fields meanwhile): Status, read then, returns at
+// once with the pending link result copied when the last Finish returned,
+// not the fields being written; Unusable returns at once and the Tidy
+// applies it; once the cleanup finishes, the late link result is the
+// cleanup's and the slot is out of use for Unusable's reason.
 func TestStatusDuringFinish(t *testing.T) {
 	c := config(t)
 	s := open(t, c)
@@ -227,11 +229,15 @@ func TestStatusDuringFinish(t *testing.T) {
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
 	calls := 0
-	refusal := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+	var refusal *runstart.Error
+	refusal = runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
 		calls++
 		if calls == 1 {
 			return errors.New("the job is not confirmed ended")
 		}
+		// The cleanup writes the link fields while it runs, without the
+		// slots' lock: Status must not read them meanwhile.
+		refusal.BecameLink, refusal.Tag, refusal.LinkRead = true, 99, true
 		close(entered)
 		<-release
 		return nil
@@ -250,11 +256,23 @@ func TestStatusDuringFinish(t *testing.T) {
 	go func() { got <- s.Status() }()
 	select {
 	case st := <-got:
-		if st[0].State != OutOfUse || st[0].PendingRefusal == nil {
-			t.Errorf("Status during the cleanup: %+v", st[0])
+		if st[0].State != OutOfUse || st[0].PendingRefusal == nil || st[0].PendingRefusal.Tag != 0 || st[0].PendingRefusal.BecameLink {
+			t.Errorf("Status during the cleanup: %+v, want the copy taken before it (no link, tag 0)", st[0].PendingRefusal)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Status waited on the Tidy's cleanup")
+	}
+	// Unusable during the cleanup: it returns at once, and the Tidy
+	// applies it.
+	unusable := make(chan error, 1)
+	go func() { unusable <- s.Unusable(1, errors.New("its runner refused the password")) }()
+	select {
+	case err := <-unusable:
+		if err != nil {
+			t.Errorf("Unusable during the cleanup: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Unusable waited on the Tidy's cleanup")
 	}
 	close(release)
 	select {
@@ -262,8 +280,8 @@ func TestStatusDuringFinish(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the Tidy did not end")
 	}
-	st := wantState(t, s, 1, Free)
-	if st.PendingRefusal != nil || st.LateRefusal == nil {
-		t.Errorf("after the cleanup: pending %+v, late %+v", st.PendingRefusal, st.LateRefusal)
+	st := wantState(t, s, 1, OutOfUse)
+	if st.Reason != "its runner refused the password" || st.PendingRefusal != nil || st.LateRefusal == nil || st.LateRefusal.Tag != 99 {
+		t.Errorf("after the cleanup: reason %q, pending %+v, late %+v", st.Reason, st.PendingRefusal, st.LateRefusal)
 	}
 }

@@ -1106,3 +1106,32 @@ func TestTidyWaitsOutsideLock(t *testing.T) {
 	}
 	wantState(t, s, 2, Free)
 }
+
+// DoneUnusable ends the lease and makes the slot unusable in one step:
+// the slot is never free, and a Take finds the other slot; without a
+// reason it is refused.
+func TestDoneUnusable(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.DoneUnusable(nil, nil, nil); err == nil {
+		t.Error("DoneUnusable without a reason: no error")
+	}
+	why := errors.New("its runner refused the password")
+	if _, err := l.DoneUnusable(nil, nil, why); err == nil || !strings.Contains(err.Error(), "refused the password") {
+		t.Errorf("DoneUnusable: %v, want the reason", err)
+	}
+	if st := wantState(t, s, 1, OutOfUse); st.Reason != why.Error() {
+		t.Errorf("slot 1: %q", st.Reason)
+	}
+	l2, err := s.Take(false)
+	if err != nil || l2.Slot() != 2 {
+		t.Fatalf("Take after DoneUnusable: %v", err)
+	}
+	if _, err := l.DoneUnusable(nil, nil, why); err == nil {
+		t.Error("a done lease's DoneUnusable: no error")
+	}
+}

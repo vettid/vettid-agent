@@ -262,12 +262,29 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 // Only the lease of the slot's current Take may end it, once: a lease
 // already done, or a copy of one, is refused and changes nothing.
 func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, error) {
+	return l.done(run, startErr, nil)
+}
+
+// DoneUnusable is Done, and makes the slot unusable for why (as
+// Unusable) in the same step, under the lock: no Take finds it free in
+// between. why must not be nil.
+func (l *Lease) DoneUnusable(run *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+	if why == nil {
+		return runstart.EndResult{}, ErrBadSlot
+	}
+	return l.done(run, startErr, why)
+}
+
+func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndResult, error) {
 	s := l.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sl := l.sl
 	if sl.state != InUse || sl.gen != l.gen {
 		return runstart.EndResult{}, errors.New("runslots: the lease is already done")
+	}
+	if unusable != nil {
+		sl.unusable = unusable
 	}
 	sl.gen++ // this lease, and any copy of it, is done
 	sl.started, sl.live = true, nil
