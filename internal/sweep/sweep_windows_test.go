@@ -188,9 +188,20 @@ func startChild(t *testing.T, tok windows.Token, exe, mode string) child {
 	cwd, _ := windows.UTF16PtrFromString(filepath.Dir(exe))
 	si := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
 	var pi windows.ProcessInformation
-	if r, _, e := procCreateProcessWithTokenW.Call(uintptr(tok), 0, uintptr(unsafe.Pointer(app)), uintptr(unsafe.Pointer(&cmd[0])),
-		windows.CREATE_NO_WINDOW, 0, uintptr(unsafe.Pointer(cwd)), uintptr(unsafe.Pointer(&si)), uintptr(unsafe.Pointer(&pi))); r == 0 {
-		t.Fatalf("CreateProcessWithTokenW: %v", e)
+	create := func(flags uint32) error {
+		if r, _, e := procCreateProcessWithTokenW.Call(uintptr(tok), 0, uintptr(unsafe.Pointer(app)), uintptr(unsafe.Pointer(&cmd[0])),
+			uintptr(flags), 0, uintptr(unsafe.Pointer(cwd)), uintptr(unsafe.Pointer(&si)), uintptr(unsafe.Pointer(&pi))); r == 0 {
+			return e
+		}
+		return nil
+	}
+	// Out of the secondary logon service's job where it allows that, so
+	// a child can be in no job at all.
+	if err := create(windows.CREATE_NO_WINDOW | windows.CREATE_BREAKAWAY_FROM_JOB); err != nil {
+		t.Logf("the %s child cannot break away from the secondary logon service's job: %v", mode, err)
+		if err := create(windows.CREATE_NO_WINDOW); err != nil {
+			t.Fatalf("CreateProcessWithTokenW: %v", err)
+		}
 	}
 	windows.CloseHandle(pi.Thread)
 	c := child{h: pi.Process, pid: pi.ProcessId}
@@ -281,6 +292,7 @@ func TestSweepEndsLeftovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("first sweep: %+v", rep)
+	first := rep
 	if reads < 2 {
 		t.Errorf("the live jobs were read %d times, want a second read", reads)
 	}
@@ -312,16 +324,17 @@ func TestSweepEndsLeftovers(t *testing.T) {
 	if live.gone(0) {
 		t.Error("the child in a live job was ended")
 	}
-	// The record is cleared only if nothing keeps the slot: a process the
-	// sweep cannot identify anywhere on the machine keeps every slot.
+	// The first sweep clears the record only if nothing keeps the slot: a
+	// process the sweep cannot identify anywhere on the machine keeps
+	// every slot, and the second sweep then clears it.
 	has, err := recs.Has(1)
 	switch {
 	case err != nil:
-		t.Errorf("slot 1's record after the sweep: %v", err)
-	case len(rep.Unidentified) == 0 && (has || !slices.Equal(rep.Cleared, []int{1})):
-		t.Errorf("slot 1's record after the sweep: there %v, cleared %v, kept %v", has, rep.Cleared, rep.Kept)
-	case len(rep.Unidentified) > 0 && (!has || rep.Kept[1] == ""):
-		t.Errorf("slot 1's record with unidentified processes: there %v, kept %v", has, rep.Kept)
+		t.Errorf("slot 1's record after the sweeps: %v", err)
+	case len(first.Unidentified) == 0 && (has || !slices.Equal(first.Cleared, []int{1})):
+		t.Errorf("slot 1's record after the first sweep: there %v, cleared %v, kept %v", has, first.Cleared, first.Kept)
+	case len(first.Unidentified) > 0 && first.Kept[1] == "":
+		t.Errorf("slot 1's record with unidentified processes: kept %v", first.Kept)
 	}
 	t.Logf("looked at %d processes, %d could not be identified", rep.Listed, len(rep.Unidentified))
 }
