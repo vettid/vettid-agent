@@ -36,8 +36,8 @@ import (
 type Op string
 
 // The operations. Tools (OpMCP) are for the member only; OpPair,
-// OpForget and OpLive for an elevated administrator only; OpStatus for
-// either (Admit).
+// OpForget, OpLive and OpRunners for an elevated administrator only;
+// OpStatus for either (Admit).
 const (
 	OpMCP    Op = "mcp"
 	OpStatus Op = "status"
@@ -47,11 +47,14 @@ const (
 	// jobs and the slots with a create in progress
 	// (AGENT-SEPARATE-ACCOUNT §3, the elevated status and repair sweep).
 	OpLive Op = "live"
+	// OpRunners carries the pairing's runner passwords to the service,
+	// which keeps them under its own DPAPI (AGENT-PLAN A3.10c).
+	OpRunners Op = "runners"
 )
 
 func (o Op) valid() bool {
 	switch o {
-	case OpMCP, OpStatus, OpPair, OpForget, OpLive:
+	case OpMCP, OpStatus, OpPair, OpForget, OpLive, OpRunners:
 		return true
 	}
 	return false
@@ -93,7 +96,7 @@ func Admit(op Op, id Identity) error {
 		if id.Member || id.ElevatedAdmin {
 			return nil
 		}
-	case OpPair, OpForget, OpLive:
+	case OpPair, OpForget, OpLive, OpRunners:
 		if id.ElevatedAdmin {
 			return nil
 		}

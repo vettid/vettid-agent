@@ -939,3 +939,82 @@ func TestLive(t *testing.T) {
 		t.Error("a done lease marked a start")
 	}
 }
+
+// A slot made unusable (its runner refused the stored password) stays
+// out of use through Tidy, says why, and Take uses the other slot.
+func TestUnusable(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	why := errors.New("the runner account refused its stored password")
+	if err := s.Unusable(1, why); err != nil {
+		t.Fatal(err)
+	}
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "refused its stored password") {
+		t.Errorf("slot 1's reason: %q", st.Reason)
+	}
+	s.Tidy()
+	wantState(t, s, 1, OutOfUse)
+	l, err := s.Take(false)
+	if err != nil || l.Slot() != 2 {
+		t.Fatalf("Take with slot 1 unusable: %v", err)
+	}
+	if err := s.Unusable(2, why); err == nil {
+		t.Error("a slot in use made unusable")
+	}
+	if _, err := l.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 3} {
+		if err := s.Unusable(n, why); err == nil {
+			t.Errorf("Unusable(%d): no error", n)
+		}
+	}
+	if err := s.Unusable(2, nil); err == nil {
+		t.Error("Unusable without a reason: no error")
+	}
+}
+
+// An unusable slot that also holds a crash's record: once the record is
+// gone, Tidy goes on (the run folders are removed) and only the unusable
+// reason keeps it out of use.
+func TestUnusableTidiesOn(t *testing.T) {
+	c := config(t)
+	// A run's folders left by the crash.
+	fs, err := runfolders.OpenSlot(filepath.Join(c.RunsDir, "1"), c.ServiceSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Prepare(false); err != nil {
+		t.Fatal(err)
+	}
+	fs.Close()
+	r := records(t, c)
+	if err := r.Creating(1); err != nil {
+		t.Fatal(err)
+	}
+	s := open(t, c)
+	why := errors.New("the runner account refused its stored password")
+	if err := s.Unusable(1, why); err != nil {
+		t.Fatal(err)
+	}
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "refused its stored password") || !strings.Contains(st.Reason, "no process id") {
+		t.Errorf("slot 1 unusable with a record: %q", st.Reason)
+	}
+	slot1 := filepath.Join(c.RunsDir, "1")
+	if _, err := os.Lstat(filepath.Join(slot1, runfolders.Work)); err != nil {
+		t.Fatalf("work was removed while the record is unresolved: %v", err)
+	}
+	if err := r.Clear(1); err != nil {
+		t.Fatal(err)
+	}
+	s.Tidy()
+	st = wantState(t, s, 1, OutOfUse)
+	if st.Reason != why.Error() {
+		t.Errorf("slot 1 once the record is gone: %q, want only %q", st.Reason, why)
+	}
+	if n := entries(t, slot1); len(n) != 0 {
+		t.Errorf("the unusable slot 1 still holds %v after Tidy", n)
+	}
+}

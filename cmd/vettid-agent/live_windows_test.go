@@ -215,3 +215,39 @@ func TestQueryLiveStates(t *testing.T) {
 type eofReader struct{}
 
 func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
+
+// recordsHeld: no records folder, or one with nothing in it, holds
+// nothing; a record or a key mark in any slot holds it.
+func TestRecordsHeld(t *testing.T) {
+	if recordsHeld(nil) {
+		t.Error("no records folder: held")
+	}
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "records")
+	recs, err := runslots.NewRecords(dir, u.User.Sid.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recs.Close()
+	if recordsHeld(recs) {
+		t.Error("an empty records folder: held")
+	}
+	if err := recs.Creating(2); err != nil {
+		t.Fatal(err)
+	}
+	if !recordsHeld(recs) {
+		t.Error("slot 2's record: not held")
+	}
+	if err := recs.Clear(2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "slot1.keymark"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !recordsHeld(recs) {
+		t.Error("slot 1's key mark: not held")
+	}
+}

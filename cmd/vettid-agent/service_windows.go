@@ -157,10 +157,15 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// The service opens no run slots yet: it starts no runs (A3.10c part
-	// 5 opens them and passes them here), so the live query answers that
-	// it cannot say, and the elevated sweep ends nothing.
-	h := windowsHost(dir, cfg, logger, nil)
+	// The run slots and runner passwords, before any client is served:
+	// the live query answers from these slots, in which a slot with no
+	// usable password is out of use (with none, it answers that it
+	// cannot say).
+	ss := openSlots(s.name, dir, channel.ServiceAccount(s.name), logger)
+	defer ss.Close()
+	h := hostWithSlots(dir, cfg, logger, ss)
+	stopTick := ss.startTick(ctx, tidyEvery)
+	defer stopTick() // before ss.Close: the tick ends first
 	stopped := make(chan struct{})
 	defer close(stopped)
 	go func() {
@@ -317,6 +322,16 @@ func startService(n string) error {
 			return fmt.Errorf("the connector service did not start within %v", startWait)
 		}
 	}
+}
+
+// hostWithSlots is the service's host with its run slots and runner
+// passwords (ss): the live query, the runners op and status all read
+// them.
+func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, ss *serviceSlots) *serviceHost {
+	h := windowsHost(dir, cfg, logger, ss.slots)
+	h.SetRunners = ss.setRunners
+	h.SlotLines = ss.lines
+	return h
 }
 
 // windowsHost is the service's host for pairing state dir and its

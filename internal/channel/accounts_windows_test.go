@@ -219,7 +219,7 @@ func TestAdminWhoIsNotTheMember(t *testing.T) {
 			t.Fatalf("%s: the member seen as %+v", op, c.Identity)
 		}
 	}
-	for _, op := range []Op{OpPair, OpForget, OpLive} {
+	for _, op := range []Op{OpPair, OpForget, OpLive, OpRunners} {
 		if err := asMember(op); !errors.Is(err, ErrNotAllowed) {
 			t.Fatalf("%s from the member's normal process: %v, want ErrNotAllowed", op, err)
 		}

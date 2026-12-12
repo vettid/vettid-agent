@@ -90,6 +90,10 @@ type slot struct {
 	// the mark file is there.
 	keyMark  error
 	markKept bool
+	// unusable is why the slot can take no run while the service runs:
+	// its runner's stored password was refused (Unusable). Tidy never
+	// clears it.
+	unusable error
 	// gen is the slot's lease generation: each Take makes a new one, and
 	// only the lease of the current one may end the run (Done).
 	gen uint64
@@ -174,6 +178,8 @@ func overlap(a, b string) bool {
 
 // Close releases the slots' folders and the records' folder.
 func (s *Slots) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var errs []error
 	for _, sl := range s.slots {
 		if sl != nil {
@@ -275,6 +281,25 @@ func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, err
 	return res, sl.reason
 }
 
+// Unusable keeps slot n out of use for as long as these slots are open,
+// for reason: its runner's stored password was refused, so no run could
+// sign it on. Tidy never clears it. A slot in use is refused.
+func (s *Slots) Unusable(n int, reason error) error {
+	if n < 1 || n > Count || reason == nil {
+		return ErrBadSlot
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sl := s.slots[n-1]
+	if sl.state == InUse {
+		return fmt.Errorf("runslots: slot %d is in use", n)
+	}
+	sl.unusable = reason
+	s.outOfUse(sl, reason)
+	s.tidy(sl, false)
+	return nil
+}
+
 // Tidy retries what keeps each out-of-use slot out of use, and returns
 // the slots' status.
 func (s *Slots) Tidy() []Status {
@@ -328,12 +353,21 @@ func (s *Slots) tidy(sl *slot, end bool) {
 		if sl.keyMark != nil {
 			pending = append([]error{sl.keyMark}, pending...)
 		}
+		if sl.unusable != nil {
+			pending = append([]error{sl.unusable}, pending...)
+		}
 		s.outOfUse(sl, errors.Join(pending...))
 		return
 	}
+	// The folders are removed even in an unusable slot: only what keeps
+	// a run's leftovers (above) holds them back.
 	if err := sl.folders.Clear(); err != nil {
 		s.markKey(sl, err)
-		s.outOfUse(sl, errors.Join(sl.keyMark, fmt.Errorf("the run folders' removal: %w", err)))
+		s.outOfUse(sl, errors.Join(sl.unusable, sl.keyMark, fmt.Errorf("the run folders' removal: %w", err)))
+		return
+	}
+	if sl.unusable != nil {
+		s.outOfUse(sl, sl.unusable)
 		return
 	}
 	sl.state, sl.reason = Free, nil
