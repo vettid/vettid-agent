@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -85,9 +86,8 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 
 	sys := filepath.Join(os.Getenv("SystemRoot"), "System32")
 	cmd := finalPath(t, filepath.Join(sys, "cmd.exe"))
-	// A run to its end: its output and exit code come back, and whoami
-	// in it names the slot's runner.
-	text, code := sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo ran-as-the-runner& whoami& exit 7"}})
+	// A run to its end: its output and exit code come back.
+	text, code := sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo ran-as-the-runner& exit 7"}})
 	noCredential(t, "the test run", text, nil, pws)
 	var a testRunAnswer
 	if code != 0 || json.Unmarshal([]byte(text), &a) != nil {
@@ -97,9 +97,6 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		t.Errorf("the test run: %+v", a)
 	}
 	t.Logf("the test run: slot %d, exit %d, output %q", a.Slot, a.Exit, a.Output)
-	if name, err := runner.Name(in.n, a.Slot); err != nil || !strings.Contains(strings.ToLower(a.Output), `\`+strings.ToLower(name)) {
-		t.Errorf("whoami in slot %d's run: %q, want its runner %s (%v)", a.Slot, a.Output, name, err)
-	}
 	// Its slot is free again: Done ended the job and removed its folders.
 	rc, out, errOut := runAs(t, nil, "status", "--name", in.n)
 	noCredential(t, "status", out+errOut, nil, pws)
@@ -116,6 +113,19 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: ping, Args: []string{"-n", "25", "127.0.0.1"}, Detach: true})
 	if code != 0 || !strings.Contains(text, `"detached":true`) {
 		t.Fatalf("the detached test run: exit %d, %q", code, text)
+	}
+	// Who the program runs as, read from outside: its token's user is
+	// one of the pairing's runners, never the service or this account.
+	runners := map[string]bool{}
+	for slot := 1; slot <= runner.Slots; slot++ {
+		if sid, ok, err := runner.LocalSID(in.n, slot); err == nil && ok {
+			runners[sid.String()] = true
+		}
+	}
+	if user := processUser(t, ping); !runners[user] {
+		t.Errorf("the running program's token user: %q, want one of the pairing's runners %v", user, runners)
+	} else {
+		t.Logf("the running program's token user is a runner of this pairing (%s)", user)
 	}
 	var stoppedAt time.Duration
 	for end := start.Add(120 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
@@ -182,4 +192,45 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		t.Errorf("a run in the other slot: exit %d, %+v", code, a)
 	}
 	in.stop(t)
+}
+
+// processUser waits up to 10 s for a process of image (a full path) and
+// returns its token's user SID, read by this elevated administrator (the
+// run's token lists grant Administrators TOKEN_QUERY, for the elevated
+// sweep).
+func processUser(t *testing.T, image string) string {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pe windows.ProcessEntry32
+		pe.Size = uint32(unsafe.Sizeof(pe))
+		for err = windows.Process32First(snap, &pe); err == nil; err = windows.Process32Next(snap, &pe) {
+			if !strings.EqualFold(windows.UTF16ToString(pe.ExeFile[:]), filepath.Base(image)) {
+				continue
+			}
+			h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pe.ProcessID)
+			if err != nil {
+				continue
+			}
+			var tok windows.Token
+			err = windows.OpenProcessToken(h, windows.TOKEN_QUERY, &tok)
+			windows.CloseHandle(h)
+			if err != nil {
+				t.Logf("the program's token (pid %d): %v", pe.ProcessID, err)
+				continue
+			}
+			u, err := tok.GetTokenUser()
+			tok.Close()
+			if err == nil {
+				windows.CloseHandle(snap)
+				return u.User.Sid.String()
+			}
+		}
+		windows.CloseHandle(snap)
+	}
+	t.Fatalf("no process of %s found running", image)
+	return ""
 }
