@@ -163,6 +163,11 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 	// cannot say).
 	ss := openSlots(s.name, dir, channel.ServiceAccount(s.name), logger)
 	defer ss.Close()
+	if ss.stateRefused {
+		// Before the service reports itself running: a state folder it
+		// refuses is a start it refuses, said with its code.
+		return fail(codeChannel)
+	}
 	h := hostWithSlots(dir, cfg, logger, ss)
 	stopTick := ss.startTick(ctx, tidyEvery)
 	defer stopTick() // before ss.Close: the tick ends first
@@ -331,6 +336,7 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h := windowsHost(dir, cfg, logger, ss.slots)
 	h.SetRunners = ss.setRunners
 	h.SlotLines = ss.lines
+	h.runs = ss
 	return h
 }
 

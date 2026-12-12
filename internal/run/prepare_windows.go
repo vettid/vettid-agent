@@ -777,3 +777,15 @@ const (
 	fileNameNormalized = 0x0
 	volumeNameNT       = 0x2
 )
+
+// Image is the identity of the image the program's start runs (the
+// program file, or System32's cmd.exe for a batch file): its volume
+// serial number and file index, as the separate-account mode's image
+// check reads them (runstart.Spec.ImageVolume, ImageIndex). Batch says
+// the program is a batch file.
+func (p *Program) Image() (volume uint32, index uint64, batch bool) {
+	if p.plat.cmd != nil {
+		return p.plat.cmdID.serial, p.plat.cmdID.index, true
+	}
+	return p.plat.id.serial, p.plat.id.index, false
+}

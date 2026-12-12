@@ -17,6 +17,7 @@ var seamUsers = []string{
 	"../runstart/testdata/pendingonly",   // runstart.PendingError
 	"../runfolders/testdata/keyhookonly", // runfolders.SetKeyBeforeDelete
 	"./testdata/jobsonly",                // runslots.SetJobProcesses
+	"../channel/testdata/testrunonly",    // channel.OpTestRun
 }
 
 // TestSeamsOnlyWithTag: a default build (which release builds are) has

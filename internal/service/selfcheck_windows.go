@@ -15,10 +15,16 @@ import (
 
 var procLookupPrivilegeName = windows.NewLazySystemDLL("advapi32.dll").NewProc("LookupPrivilegeNameW")
 
-// The only privilege the service's token may hold (AGENT-SEPARATE-ACCOUNT
-// §3, "Windows privileges"): the installer cuts the required-privileges
-// list to it, with no LSA grant.
-const changeNotify = "SeChangeNotifyPrivilege"
+// The only privileges the service's token may hold (AGENT-SEPARATE-ACCOUNT
+// §3, "Windows privileges"; AGENT-PLAN A3.10b, A3.10c): SeChangeNotify,
+// and SeAssignPrimaryToken, which the service needs for a run's
+// CreateProcessAsUser. The installer grants SeAssignPrimaryToken (an LSA
+// right) and cuts the required-privileges list to these two; uninstall
+// removes the grant.
+const (
+	changeNotify       = "SeChangeNotifyPrivilege"
+	assignPrimaryToken = "SeAssignPrimaryTokenPrivilege"
+)
 
 // Why the self-check refused, as the service's exit code
 // (ServiceSpecificExitCode): the stub's `status` reads it from the
@@ -26,7 +32,7 @@ const changeNotify = "SeChangeNotifyPrivilege"
 const (
 	CodeTokenUnreadable uint32 = 101 // the token could not be read
 	CodeWrongAccount    uint32 = 102 // not NT SERVICE\vettid-agent-<n>
-	CodePrivileges      uint32 = 103 // a privilege beyond SeChangeNotifyPrivilege
+	CodePrivileges      uint32 = 103 // a privilege beyond SeChangeNotify and SeAssignPrimaryToken
 	CodeAdministrators  uint32 = 104 // in Administrators, in any form
 	CodeExtraGroup      uint32 = 105 // a group beyond the virtual account's defaults
 )
@@ -160,12 +166,12 @@ func Check(t Token, serviceSID string) error {
 	}
 	var extra []string
 	for _, p := range t.Privileges {
-		if p != changeNotify {
+		if p != changeNotify && p != assignPrimaryToken {
 			extra = append(extra, p)
 		}
 	}
 	if len(extra) > 0 {
-		return &CheckError{Code: CodePrivileges, Detail: "the service holds privileges beyond " + changeNotify + ": " + strings.Join(extra, ", "), Privileges: extra}
+		return &CheckError{Code: CodePrivileges, Detail: "the service holds privileges beyond " + changeNotify + " and " + assignPrimaryToken + ": " + strings.Join(extra, ", "), Privileges: extra}
 	}
 	var groups []string
 	logon, label := 0, 0
