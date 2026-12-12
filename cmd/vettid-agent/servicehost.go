@@ -11,6 +11,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -84,6 +85,11 @@ type serviceHost struct {
 	// Protectors gives the state's protector (DPAPI of the service's
 	// account on Windows). It never prompts.
 	Protectors *pairing.Protectors
+	// Slots is the service's run slots, which the live query reads
+	// (*runslots.Slots on Windows). Nil means the service holds no slots,
+	// so it starts no runs: the query then answers that nothing is live,
+	// which is so, since a run is started only from a slot.
+	Slots liveSlots
 	// pairOptions adjusts a pairing's options (tests).
 	pairOptions func(*pairing.Options)
 	// resolve replaces Protectors.Resolve, and runSessionFn session.run
@@ -326,6 +332,13 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 			return
 		}
 		h.status(c.rw)
+	case channel.OpLive:
+		defer c.close()
+		_ = c.setDeadline(time.Now().Add(requestWait))
+		if c.accept() != nil {
+			return
+		}
+		h.live(c.rw)
 	case channel.OpPair, channel.OpForget:
 		if !h.claimExclusive(ctx, c.op) {
 			_ = c.refuse(channel.ErrInUse)
@@ -607,6 +620,61 @@ func (h *serviceHost) forget(rw io.ReadWriter, requestRead func()) {
 // consoleWriter sends what is written to it as the console exchange's
 // text lines (channel.WriteText), one per line; exit flushes a last
 // partial line and sends the exit code.
+// liveSlots is the service's run slots as the live query reads them.
+type liveSlots interface {
+	LiveJobs() (liveAnswer, error)
+}
+
+// liveAnswer is the live query's answer (AGENT-SEPARATE-ACCOUNT §3, the
+// elevated status and repair sweep): the slots with a create in
+// progress, and the processes of every live run's job by id and
+// creation time (a FILETIME as one number). Its form is chosen here.
+type liveAnswer struct {
+	Creating []int     `json:"creating"`
+	Jobs     []liveJob `json:"jobs"`
+}
+
+type liveJob struct {
+	PID     uint32 `json:"pid"`
+	Created uint64 `json:"created"`
+}
+
+// live answers the elevated sweep's live query with one line of JSON
+// (liveAnswer) and exit 0, or the reason and exit 1 when the slots'
+// jobs cannot all be read: the sweep then ends nothing that is in some
+// job.
+func (h *serviceHost) live(rw io.ReadWriter) {
+	out := &consoleWriter{w: rw}
+	if _, err := channel.ReadRequest(rw); err != nil {
+		fmt.Fprintln(out, "The request could not be read.")
+		out.exit(1)
+		return
+	}
+	ans := liveAnswer{Creating: []int{}, Jobs: []liveJob{}}
+	if h.Slots != nil {
+		a, err := h.Slots.LiveJobs()
+		if err != nil {
+			fmt.Fprintln(out, "The live runs cannot all be read:", err)
+			out.exit(1)
+			return
+		}
+		if a.Creating != nil {
+			ans.Creating = a.Creating
+		}
+		if a.Jobs != nil {
+			ans.Jobs = a.Jobs
+		}
+	}
+	b, err := json.Marshal(ans)
+	if err != nil {
+		fmt.Fprintln(out, "The answer could not be written.")
+		out.exit(1)
+		return
+	}
+	fmt.Fprintln(out, string(b))
+	out.exit(0)
+}
+
 type consoleWriter struct {
 	w   io.Writer
 	buf []byte

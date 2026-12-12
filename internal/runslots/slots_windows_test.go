@@ -866,3 +866,76 @@ func TestKeyLinkWhileEndPending(t *testing.T) {
 		t.Errorf("slot 1 holds %v after Repaired", n)
 	}
 }
+
+// Live: a slot taken whose start has not returned is a create in
+// progress; a started run's job is live until Done, and a run whose end
+// Done could not confirm stays live until Tidy confirms it; a job that
+// cannot be read is an error, never "nothing live".
+func TestLive(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	jobs := map[*runstart.Run][]runstart.JobProcess{}
+	var readErr error
+	orig := jobProcessesOf
+	jobProcessesOf = func(r *runstart.Run) ([]runstart.JobProcess, error) { return jobs[r], readErr }
+	t.Cleanup(func() { jobProcessesOf = orig })
+	calls := failEnds(t, 1)
+
+	wantLive := func(creating []int, n int) Live {
+		t.Helper()
+		lv, err := s.Live()
+		if err != nil {
+			t.Fatalf("Live: %v", err)
+		}
+		if fmt.Sprint(lv.Creating) != fmt.Sprint(creating) || len(lv.Jobs) != n {
+			t.Fatalf("Live: %+v, want creating %v and %d job processes", lv, creating, n)
+		}
+		return lv
+	}
+	wantLive(nil, 0)
+	l1, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLive([]int{1}, 0)
+	run := &runstart.Run{}
+	jobs[run] = []runstart.JobProcess{{PID: 100, Created: 7}, {PID: 101, Created: 8}}
+	if err := l1.Started(run); err != nil {
+		t.Fatal(err)
+	}
+	lv := wantLive(nil, 2)
+	if lv.Jobs[0] != (runstart.JobProcess{PID: 100, Created: 7}) {
+		t.Errorf("the job's processes: %+v", lv.Jobs)
+	}
+	l2, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLive([]int{2}, 2)
+	readErr = errors.New("a process of the job cannot be opened")
+	if _, err := s.Live(); err == nil {
+		t.Error("Live answered with a job it could not read")
+	}
+	readErr = nil
+	if err := l2.Started(nil); err != nil { // its start was refused
+		t.Fatal(err)
+	}
+	wantLive(nil, 2)
+	if _, err := l2.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Run 1's end fails in Done: its job stays live until Tidy confirms it.
+	if _, err := l1.Done(run, nil); err == nil {
+		t.Fatal("Done freed a slot whose run's end failed")
+	}
+	wantLive(nil, 2)
+	if *calls != 1 {
+		t.Fatalf("%d ends", *calls)
+	}
+	s.Tidy()
+	wantLive(nil, 0)
+	// A lease already done cannot mark a start.
+	if err := l1.Started(run); err == nil {
+		t.Error("a done lease marked a start")
+	}
+}

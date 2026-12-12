@@ -35,19 +35,23 @@ import (
 // Op is what a client asks the service for.
 type Op string
 
-// The operations. Tools (OpMCP) are for the member only; OpPair and
-// OpForget for an elevated administrator only; OpStatus for either
-// (Admit).
+// The operations. Tools (OpMCP) are for the member only; OpPair,
+// OpForget and OpLive for an elevated administrator only; OpStatus for
+// either (Admit).
 const (
 	OpMCP    Op = "mcp"
 	OpStatus Op = "status"
 	OpPair   Op = "pair"
 	OpForget Op = "forget"
+	// OpLive is the elevated sweep's read-only query: the live runs'
+	// jobs and the slots with a create in progress
+	// (AGENT-SEPARATE-ACCOUNT §3, the elevated status and repair sweep).
+	OpLive Op = "live"
 )
 
 func (o Op) valid() bool {
 	switch o {
-	case OpMCP, OpStatus, OpPair, OpForget:
+	case OpMCP, OpStatus, OpPair, OpForget, OpLive:
 		return true
 	}
 	return false
@@ -72,9 +76,10 @@ type Identity struct {
 // the member is an administrator (ErrMemberIsAdmin: the connector's own
 // account protects its keys only from a standard account; owner decision
 // a, GC #15862); the member for status; an elevated administrator for
-// pair, forget and status, never for tools unless they are the member
-// too (AGENT-PLAN §6 A3.10a, the lead's call). pair and forget from the
-// member's normal process are refused whatever the client says.
+// pair, forget, the live query and status, never for tools unless they
+// are the member too (AGENT-PLAN §6 A3.10a, the lead's call). pair,
+// forget and the live query from the member's normal process are refused
+// whatever the client says.
 func Admit(op Op, id Identity) error {
 	switch op {
 	case OpMCP:
@@ -88,7 +93,7 @@ func Admit(op Op, id Identity) error {
 		if id.Member || id.ElevatedAdmin {
 			return nil
 		}
-	case OpPair, OpForget:
+	case OpPair, OpForget, OpLive:
 		if id.ElevatedAdmin {
 			return nil
 		}

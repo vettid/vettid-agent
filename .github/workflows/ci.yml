@@ -245,8 +245,20 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: elevated sweep, verbose
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/sweep | tee "$RUNNER_TEMP/sweep.txt"
+          for t in TestIdentify TestDecide TestSweepEndsLeftovers TestSweepWithoutDebug TestSweepRecords \
+                   TestSweepCountsUnidentified; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/sweep.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: service account probe, verbose
         if: runner.os == 'Windows'

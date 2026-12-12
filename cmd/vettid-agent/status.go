@@ -58,7 +58,14 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		if code := onlyName(fs, "status", *name, stderr, 0); code != 0 {
 			return code
 		}
-		return runChannelCommand("status", *name, channel.OpStatus, noRequest, stdout, stderr)
+		code := runChannelCommand("status", *name, channel.OpStatus, noRequest, stdout, stderr)
+		// From an elevated process, status also sweeps the runner
+		// processes (AGENT-SEPARATE-ACCOUNT §3), whether or not the
+		// service answered: with no service, no run is live.
+		if c := statusSweep(*name, stdout, stderr); c > code {
+			code = c
+		}
+		return code
 	}
 	if *dir == "" || fs.NArg() != 0 {
 		fs.Usage()

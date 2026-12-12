@@ -91,6 +91,41 @@ func (r *Records) Clear(slot int) error {
 	return nil
 }
 
+// Has says whether the slot has a record: a create in progress, or one a
+// crash left. An error (the record's file cannot be read: a link, a
+// folder, the store unreachable) is not "no record": the caller keeps the
+// slot out of use.
+func (r *Records) Has(slot int) (bool, error) {
+	n, err := name(slot)
+	if err != nil {
+		return false, err
+	}
+	_, err = r.store.Read(n)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return true, fmt.Errorf("runslots: reading slot %d's record: %w", slot, err)
+	}
+	return true, nil
+}
+
+// Marked says whether the slot carries a key mark (slotN.keymark): its
+// key/ was found a link or replaced, and only Repaired clears it.
+func (r *Records) Marked(slot int) (bool, error) {
+	if slot < 1 || slot > Count {
+		return false, ErrBadSlot
+	}
+	_, err := r.store.Read(keyMarkName(slot))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return true, fmt.Errorf("runslots: reading slot %d's key mark: %w", slot, err)
+	}
+	return true, nil
+}
+
 // read is the slot's record, or nil if there is none. A record that
 // cannot be read, or that is not byte for byte one of the two forms
 // write makes (creating alone, or creating with both a process id and a

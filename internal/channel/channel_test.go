@@ -49,6 +49,11 @@ func TestAdmit(t *testing.T) {
 		{OpForget, member, false},
 		{OpForget, admin, true},
 		{OpForget, nobody, false},
+		{OpLive, member, false}, // the member's normal process: never the live query
+		{OpLive, memberAdmin, false},
+		{OpLive, admin, true},
+		{OpLive, both, true},
+		{OpLive, nobody, false},
 		{Op("share"), both, false},
 		{Op(""), both, false},
 	}
