@@ -980,6 +980,15 @@ func TestUnusable(t *testing.T) {
 // reason keeps it out of use.
 func TestUnusableTidiesOn(t *testing.T) {
 	c := config(t)
+	// A run's folders left by the crash.
+	fs, err := runfolders.OpenSlot(filepath.Join(c.RunsDir, "1"), c.ServiceSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Prepare(false); err != nil {
+		t.Fatal(err)
+	}
+	fs.Close()
 	r := records(t, c)
 	if err := r.Creating(1); err != nil {
 		t.Fatal(err)
@@ -993,6 +1002,10 @@ func TestUnusableTidiesOn(t *testing.T) {
 	if !strings.Contains(st.Reason, "refused its stored password") || !strings.Contains(st.Reason, "no process id") {
 		t.Errorf("slot 1 unusable with a record: %q", st.Reason)
 	}
+	slot1 := filepath.Join(c.RunsDir, "1")
+	if _, err := os.Lstat(filepath.Join(slot1, runfolders.Work)); err != nil {
+		t.Fatalf("work was removed while the record is unresolved: %v", err)
+	}
 	if err := r.Clear(1); err != nil {
 		t.Fatal(err)
 	}
@@ -1000,5 +1013,8 @@ func TestUnusableTidiesOn(t *testing.T) {
 	st = wantState(t, s, 1, OutOfUse)
 	if st.Reason != why.Error() {
 		t.Errorf("slot 1 once the record is gone: %q, want only %q", st.Reason, why)
+	}
+	if n := entries(t, slot1); len(n) != 0 {
+		t.Errorf("the unusable slot 1 still holds %v after Tidy", n)
 	}
 }

@@ -28,6 +28,7 @@ import (
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/service"
+	"github.com/vettid/vettid-agent/internal/state"
 )
 
 // The service's exit codes beyond the self-check's (service.Code*),
@@ -161,6 +162,12 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 	// the live query answers from these slots, in which a slot with no
 	// usable password is out of use (with none, it answers that it
 	// cannot say).
+	// The state folder first, by the state package's own creation (its
+	// private list): on a first start it does not exist yet, and the
+	// slots' folders go in it.
+	if err := state.MakeDir(dir); err != nil {
+		logger.Warn("the state folder cannot be made", "err", err)
+	}
 	ss := openSlots(s.name, dir, channel.ServiceAccount(s.name), logger)
 	defer ss.Close()
 	h := hostWithSlots(dir, cfg, logger, ss)

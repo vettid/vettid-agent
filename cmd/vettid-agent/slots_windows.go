@@ -39,6 +39,10 @@ type serviceSlots struct {
 // the runner account.
 var checkLogon = runner.CheckLogon
 
+// endAttempt is runslots.Passwords.End; a variable so a test can make the
+// attempt mark's removal fail.
+var endAttempt = (*runslots.Passwords).End
+
 // openSlots opens pairing n's run slots and runner passwords in its
 // state directory dir (service is the service's SID): passwords in
 // dir\runners, records in dir\records (as the elevated sweep reads them),
@@ -143,14 +147,21 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 		var le *runner.LogonError
 		switch {
 		case lerr == nil:
-			if err := ss.pws.End(gen, slot); err != nil {
+			if err := endAttempt(ss.pws, gen, slot); err != nil {
+				// The slot is usable now; at the next start the mark
+				// left counts as refused, and status says so then.
 				ss.log.Warn("an attempt mark could not be cleared", "slot", slot, "err", err)
 			}
 		case errors.As(lerr, &le) && !le.Lasting():
-			if err := ss.pws.End(gen, slot); err != nil {
+			cause := strings.TrimSuffix(lerr.Error(), ".")
+			if err := endAttempt(ss.pws, gen, slot); err != nil {
+				// The mark left counts as refused at the next start: say
+				// so now, not that it is tried again.
 				ss.log.Warn("an attempt mark could not be cleared", "slot", slot, "err", err)
+				unusable[slot] = fmt.Errorf("%s, and its logon attempt mark could not be cleared, so it is not tried again; an administrator stores a new pair", cause)
+				break
 			}
-			unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", strings.TrimSuffix(lerr.Error(), "."))
+			unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)
 		default:
 			reason := strings.TrimSuffix(strings.TrimSpace(lerr.Error()), ".") + "; an administrator stores a new pair"
 			if err := ss.pws.Refuse(gen, slot, reason); err != nil {

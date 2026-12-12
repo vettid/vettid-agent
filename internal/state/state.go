@@ -161,6 +161,22 @@ type Store struct {
 	runSecrets map[string][]fileKey
 }
 
+// MakeDir creates the state directory dir (and missing parents) as Open
+// does, readable by the current user only, if it does not exist, and
+// checks that it is private to the current user. It takes no lock: for a
+// service that keeps other files of its own in dir before it opens the
+// store.
+func MakeDir(dir string) error {
+	if dir == "" {
+		return errors.New("state: empty state directory")
+	}
+	dir = filepath.Clean(dir)
+	if err := mkdirOwnerOnly(dir); err != nil {
+		return err
+	}
+	return checkDir(dir)
+}
+
 // Open opens the state directory dir, creating it (and missing parents)
 // readable by the current user only if it does not exist, checks that it
 // is private to the current user, and takes its exclusive lock. A second

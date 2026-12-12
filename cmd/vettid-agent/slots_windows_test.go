@@ -24,6 +24,9 @@ import (
 // each attempt's password must be want[slot], and the slice it was given
 // is kept so the test can check it was cleared afterwards.
 type fakeLogon struct {
+	// dir is the state directory: each logon must find its slot's
+	// attempt mark there.
+	dir   string
 	code  map[int]uint32
 	want  map[int]string
 	tries map[int]int
@@ -37,6 +40,9 @@ func useFakeLogon(t *testing.T, want map[int]string) *fakeLogon {
 	orig := checkLogon
 	checkLogon = func(_ string, slot int, pw []byte) error {
 		f.tries[slot]++
+		if m, _ := filepath.Glob(filepath.Join(f.dir, "runners", "slot"+string(rune('0'+slot))+".*.attempt")); len(m) != 1 {
+			f.bad = append(f.bad, "slot "+string(rune('0'+slot))+"'s logon came with no attempt mark written")
+		}
 		if string(pw) != f.want[slot] {
 			f.bad = append(f.bad, "slot "+string(rune('0'+slot))+" got another password")
 		}
@@ -88,6 +94,7 @@ func joined(ss *serviceSlots) string { return strings.Join(ss.lines(), "\n") }
 func TestOpenSlots(t *testing.T) {
 	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
 	dir, svc := testStateDir(t)
+	logon.dir = dir
 
 	ss := openSlots("test", dir, svc, testLog)
 	if ss.slots == nil {
@@ -148,6 +155,7 @@ func TestOpenSlotsRefusals(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
 			dir, svc := testStateDir(t)
+			logon.dir = dir
 			ss := openSlots("test", dir, svc, testLog)
 			if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
 				t.Fatal(err)
@@ -197,6 +205,7 @@ func TestOpenSlotsRefusals(t *testing.T) {
 func TestOpenSlotsAttemptMark(t *testing.T) {
 	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
 	dir, svc := testStateDir(t)
+	logon.dir = dir
 	ss := openSlots("test", dir, svc, testLog)
 	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
 		t.Fatal(err)
@@ -221,9 +230,10 @@ func TestOpenSlotsAttemptMark(t *testing.T) {
 		t.Errorf("a leftover attempt: slot 2 tried %d times, %q", logon.tries[2], got)
 	}
 
-	// The attempt mark cannot be written: the mark's name is taken by a
-	// folder, so no logon for slot 1.
+	// The attempt mark cannot be written (its write's temporary file is
+	// blocked by a folder that is not empty), so no logon for slot 1.
 	dir2, _ := testStateDir(t)
+	logon.dir = dir2
 	ss = openSlots("test", dir2, svc, testLog)
 	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
 		t.Fatal(err)
@@ -235,14 +245,18 @@ func TestOpenSlotsAttemptMark(t *testing.T) {
 	}
 	sealed, _, _ = pws.Load()
 	pws.Close()
-	if err := os.Mkdir(filepath.Join(dir2, "runners", "slot1."+sealed.Generation+".attempt"), 0o700); err != nil {
+	blocker := filepath.Join(dir2, "runners", "slot1."+sealed.Generation+".attempt.new")
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocker, "x"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	before := logon.tries[1]
 	ss = openSlots("test", dir2, svc, testLog)
 	got = joined(ss)
 	ss.Close()
-	if logon.tries[1] != before || !strings.Contains(got, "Run slot 1: out of use:") {
+	if logon.tries[1] != before || !strings.Contains(got, "Run slot 1: out of use: its logon attempt cannot be recorded, so it is not tried") {
 		t.Errorf("an attempt mark that cannot be written: slot 1 tried %d more times, %q", logon.tries[1]-before, got)
 	}
 	logon.cleared(t)
@@ -292,4 +306,43 @@ func TestTick(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the tick's stop did not return")
 	}
+}
+
+// A refusal for this start only whose attempt mark cannot be removed:
+// the mark left counts as refused at the next start, so status says the
+// slot needs a new pair now, not that it is tried again.
+func TestOpenSlotsEndFails(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	orig := endAttempt
+	endAttempt = func(p *runslots.Passwords, gen string, slot int) error {
+		if slot == 2 {
+			return os.ErrPermission
+		}
+		return orig(p, gen, slot)
+	}
+	t.Cleanup(func() { endAttempt = orig })
+	logon.code[2] = 1909 // locked out: for this start only
+	ss = openSlots("test", dir, svc, testLog)
+	got := joined(ss)
+	ss.Close()
+	if !strings.Contains(got, "Run slot 2: out of use: the runner account vtdr-test-2 is locked out, and its logon attempt mark could not be cleared, so it is not tried again; an administrator stores a new pair.") ||
+		strings.Contains(got, "tried again at the service's next start") {
+		t.Errorf("status: %q", got)
+	}
+	endAttempt = orig
+	logon.code[2] = 0
+	ss = openSlots("test", dir, svc, testLog)
+	got = joined(ss)
+	ss.Close()
+	if logon.tries[2] != 1 || !strings.Contains(got, "has no known answer") {
+		t.Errorf("the next start: slot 2 tried %d times in all, %q", logon.tries[2], got)
+	}
+	logon.cleared(t)
 }

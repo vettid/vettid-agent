@@ -247,14 +247,17 @@ func statusSweep(n string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	_, lerr := os.Lstat(dir)
-	if len(cfg.Runners) == 0 && errors.Is(lerr, os.ErrNotExist) {
-		return 0 // no runner account and no records: runs in separate accounts are not set up
+	if len(cfg.Runners) == 0 && (!elevated || errors.Is(lerr, os.ErrNotExist)) {
+		// No runner account, and no records folder (or none this account
+		// may look into): runs in separate accounts are not set up.
+		return 0
 	}
 	if !elevated {
 		return notSwept()
 	}
+	var recs *runslots.Records
 	if lerr == nil {
-		recs, err := runslots.NewRecords(dir, stubService(n))
+		recs, err = runslots.NewRecords(dir, stubService(n))
 		if err != nil {
 			fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", err)
 			return 1
@@ -264,6 +267,12 @@ func statusSweep(n string, stdout, stderr io.Writer) int {
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", lerr)
 		return 1
+	}
+	if len(cfg.Runners) == 0 && !recordsHeld(recs) {
+		// The service makes the records folder at every start: with no
+		// runner account and no record or key mark in it, runs in
+		// separate accounts are still not set up.
+		return 0
 	}
 	rep, err := sweep.Sweep(cfg)
 	if err != nil {
@@ -334,4 +343,21 @@ func sortedKeys(m map[int]string) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// recordsHeld says whether any slot has a record or a key mark in recs
+// (one that cannot be read counts as there).
+func recordsHeld(recs *runslots.Records) bool {
+	if recs == nil {
+		return false
+	}
+	for slot := 1; slot <= runslots.Count; slot++ {
+		if has, err := recs.Has(slot); has || err != nil {
+			return true
+		}
+		if m, err := recs.Marked(slot); m || err != nil {
+			return true
+		}
+	}
+	return false
 }
