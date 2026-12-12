@@ -114,7 +114,10 @@ func (r *Run) ReadOutputs(names []string, runner string) ([]files.Output, error)
 		}
 		h, err := openOutput(dir, o.Name)
 		switch {
-		case errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND):
+		case errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND), errors.Is(err, windows.STATUS_OBJECT_NAME_INVALID):
+			// A flat name NTFS cannot hold (`*`, `?`, `"`, `<`, `>`,
+			// `|`) cannot be in work\out either: missing (chosen; not in
+			// the spec).
 			o.Reason = files.ReasonMissing
 			continue
 		case errors.Is(err, windows.STATUS_FILE_IS_A_DIRECTORY):
@@ -257,17 +260,27 @@ func readExactly(h windows.Handle, size int64) ([]byte, error) {
 	for off := 0; off < len(b); {
 		var n uint32
 		if err := windows.ReadFile(h, b[off:], &n, nil); err != nil {
+			clear(b)
 			return nil, err
 		}
 		if n == 0 {
+			clear(b)
 			return nil, fmt.Errorf("%d bytes read of %d", off, size)
 		}
 		off += int(n)
 	}
+	// The end: a synchronous read at the end of a file reads nothing
+	// (or answers ERROR_HANDLE_EOF); anything else is not the end.
 	var one [1]byte
 	var n uint32
-	if err := windows.ReadFile(h, one[:], &n, nil); err == nil && n != 0 {
+	switch err := windows.ReadFile(h, one[:], &n, nil); {
+	case err == nil && n == 0, errors.Is(err, windows.ERROR_HANDLE_EOF):
+		return b, nil
+	case err == nil:
+		clear(b)
 		return nil, errors.New("the file grew while it was read")
+	default:
+		clear(b)
+		return nil, err
 	}
-	return b, nil
 }

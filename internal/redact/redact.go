@@ -4,11 +4,15 @@
 // hex (lower and upper case), its percent-encoding (RFC 3986 unreserved
 // characters kept, hex digits in either case) and form encoding (`+` for
 // a space), and its JSON string escaping as Go's encoding/json writes it
-// (with and without `\/`, and with control characters as `\u00XX`), is
-// replaced with [REDACTED]. It does not find other encodings: compressed
-// or encrypted bytes, base64 of a longer text holding the value at
-// another offset, or part of the value. A short value is still redacted,
-// and may also replace unrelated text.
+// (with and without its HTML escaping, with and without `\/`, and with
+// control characters as `\u00XX`), is replaced with [REDACTED]. The hex
+// digits of a percent escape and of a JSON `\uXXXX` escape match in either
+// case, digit by digit. It does not find other encodings: compressed or
+// encrypted bytes, base64 of a longer text holding the value at another
+// offset, or part of the value. A short value is still redacted, and may
+// also replace unrelated text. Its cost is about the data's length times
+// the number of forms at each byte where one starts, up to each form's
+// length: the caller bounds the value's length.
 package redact
 
 import (
@@ -25,75 +29,105 @@ import (
 // Mark replaces each occurrence.
 const Mark = "[REDACTED]"
 
-// Forms is every form of value Redact replaces, longest first, each
-// once; none for an empty value.
-func Forms(value []byte) [][]byte {
+// form is one form of the value: its bytes, and which of them are hex
+// digits of an escape, matched in either case.
+type form struct {
+	b    []byte
+	fold []bool
+}
+
+// match says whether data starts with f.
+func (f form) match(data []byte) bool {
+	if len(data) < len(f.b) {
+		return false
+	}
+	for k, c := range f.b {
+		d := data[k]
+		if d != c && (!f.fold[k] || lower(d) != lower(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func lower(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
+}
+
+// formsOf is every form of value, longest first, each once; none for an
+// empty value.
+func formsOf(value []byte) []form {
 	if len(value) == 0 {
 		return nil
 	}
-	var forms []string
-	add := func(f string) {
-		if f != "" {
-			forms = append(forms, f)
+	var all []form
+	plain := func(s string) {
+		if s != "" {
+			all = append(all, form{b: []byte(s), fold: make([]bool, len(s))})
 		}
 	}
-	add(string(value))
-	add(base64.StdEncoding.EncodeToString(value))
-	add(base64.RawStdEncoding.EncodeToString(value))
-	add(base64.URLEncoding.EncodeToString(value))
-	add(base64.RawURLEncoding.EncodeToString(value))
-	add(hex.EncodeToString(value))
-	add(strings.ToUpper(hex.EncodeToString(value)))
-	for _, upper := range []bool{true, false} {
-		add(percent(value, upper, false))
-		add(percent(value, upper, true))
-	}
-	for _, j := range jsonForms(value) {
-		add(j)
-	}
+	plain(string(value))
+	plain(base64.StdEncoding.EncodeToString(value))
+	plain(base64.RawStdEncoding.EncodeToString(value))
+	plain(base64.URLEncoding.EncodeToString(value))
+	plain(base64.RawURLEncoding.EncodeToString(value))
+	plain(hex.EncodeToString(value))
+	plain(strings.ToUpper(hex.EncodeToString(value)))
+	all = append(all, percent(value, false), percent(value, true))
+	all = append(all, jsonForms(value)...)
 	seen := map[string]bool{}
-	var out [][]byte
-	for _, f := range forms {
-		if !seen[f] {
-			seen[f] = true
-			out = append(out, []byte(f))
+	var out []form
+	for _, f := range all {
+		key := string(f.b) + "\x00" + fmt.Sprint(f.fold)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, f)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].b) > len(out[j].b) })
+	return out
+}
+
+// Forms is the bytes of every form of value (the hex digits of escapes in
+// upper case), longest first; none for an empty value.
+func Forms(value []byte) [][]byte {
+	var out [][]byte
+	for _, f := range formsOf(value) {
+		out = append(out, f.b)
+	}
 	return out
 }
 
 // percent is value percent-encoded (RFC 3986: unreserved characters
-// kept), with upper or lower case hex digits; form encodes a space as
+// kept), its hex digits matched in either case; form encodes a space as
 // `+` (application/x-www-form-urlencoded).
-func percent(value []byte, upper, form bool) string {
-	digits := "0123456789abcdef"
-	if upper {
-		digits = "0123456789ABCDEF"
-	}
-	var b strings.Builder
+func percent(value []byte, form_ bool) form {
+	const digits = "0123456789ABCDEF"
+	var f form
 	for _, c := range value {
 		switch {
 		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '.', c == '_', c == '~':
-			b.WriteByte(c)
-		case form && c == ' ':
-			b.WriteByte('+')
+			f.b, f.fold = append(f.b, c), append(f.fold, false)
+		case form_ && c == ' ':
+			f.b, f.fold = append(f.b, '+'), append(f.fold, false)
 		default:
-			b.WriteByte('%')
-			b.WriteByte(digits[c>>4])
-			b.WriteByte(digits[c&15])
+			f.b = append(f.b, '%', digits[c>>4], digits[c&15])
+			f.fold = append(f.fold, false, true, true)
 		}
 	}
-	return b.String()
+	return f
 }
 
 // jsonForms is value as a JSON string's contents (without its quotes):
 // as Go's encoding/json writes it, with and without its HTML escaping;
-// each with `/` also written `\/`; and each with every control character
-// written `\u00XX` (lower and upper case hex) instead of a short escape
-// (`\b`, `\f`, `\n`, `\r`, `\t`).
-func jsonForms(value []byte) []string {
-	var out []string
+// each also with every short escape (`\b`, `\f`, `\n`, `\r`, `\t`) written
+// `\u00XX`; and each of those with and without `/` written `\/`. The hex
+// digits of every `\uXXXX` match in either case.
+func jsonForms(value []byte) []form {
+	var out []form
 	for _, html := range []bool{true, false} {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
@@ -103,64 +137,63 @@ func jsonForms(value []byte) []string {
 		}
 		s := strings.TrimSuffix(buf.String(), "\n")
 		s = strings.TrimSuffix(strings.TrimPrefix(s, `"`), `"`)
-		for _, f := range []string{s, longControls(s, false), longControls(s, true)} {
-			out = append(out, f, strings.ReplaceAll(f, "/", `\/`))
+		for _, long := range []bool{false, true} {
+			for _, slash := range []bool{false, true} {
+				out = append(out, jsonForm(s, long, slash))
+			}
 		}
 	}
 	return out
 }
 
-// longControls rewrites each short escape of a JSON string's contents
-// (`\b`, `\f`, `\n`, `\r`, `\t`) as `\u00XX`, reading escape by escape so
-// an escaped backslash followed by a letter is left alone.
-func longControls(s string, upper bool) string {
+// jsonForm rewrites a JSON string's contents escape by escape (so an
+// escaped backslash followed by a letter is left alone): long writes each
+// short escape as `\u00XX`, slash writes `/` as `\/`; the four hex digits
+// of each `\uXXXX` are marked to match in either case.
+func jsonForm(s string, long, slash bool) form {
 	short := map[byte]byte{'b': 8, 'f': 12, 'n': 10, 'r': 13, 't': 9}
-	format := `\u%04x`
-	if upper {
-		format = `\u%04X`
+	var f form
+	add := func(b string, fold ...bool) {
+		f.b = append(f.b, b...)
+		for k := range len(b) {
+			f.fold = append(f.fold, k < len(fold) && fold[k])
+		}
 	}
-	var b strings.Builder
 	for i := 0; i < len(s); i++ {
-		if s[i] != '\\' || i+1 == len(s) {
-			b.WriteByte(s[i])
-			continue
+		c := s[i]
+		switch {
+		case c == '/' && slash:
+			add(`\/`)
+		case c != '\\' || i+1 == len(s):
+			add(s[i : i+1])
+		case s[i+1] == 'u' && i+6 <= len(s):
+			add(s[i:i+2]+strings.ToUpper(s[i+2:i+6]), false, false, true, true, true, true)
+			i += 5
+		default:
+			if v, ok := short[s[i+1]]; ok && long {
+				add(fmt.Sprintf(`\u%04X`, v), false, false, true, true, true, true)
+			} else {
+				add(s[i : i+2])
+			}
+			i++
 		}
-		if c, ok := short[s[i+1]]; ok {
-			fmt.Fprintf(&b, format, c)
-		} else {
-			b.WriteByte(s[i])
-			b.WriteByte(s[i+1])
-		}
-		i++
 	}
-	return b.String()
-}
-
-// Redact returns data with every occurrence of any of forms (Forms)
-// replaced with Mark, and whether any was found. Overlapping occurrences
-// are replaced together. One pass, keeping no list of matches: its memory
-// is the output's, whatever the data repeats.
-func Redact(data []byte, forms [][]byte) ([]byte, bool) {
-	out, found, _ := RedactMax(data, forms, -1)
-	return out, found
+	return f
 }
 
 // ErrTooLong: the redacted bytes would pass the limit.
 var ErrTooLong = errors.New("the redacted bytes pass the limit")
 
-// RedactMax is Redact, stopping with ErrTooLong as soon as the redacted
-// bytes would pass limit (a negative limit: none), so a short value
-// repeated cannot grow the output past it.
-func RedactMax(data []byte, forms [][]byte, limit int) ([]byte, bool, error) {
+// redactMax replaces every occurrence of any of forms with Mark, and says
+// whether any was found, stopping with ErrTooLong as soon as the result
+// would pass limit (a negative limit: none), whether or not anything was
+// found, so a short value repeated cannot grow the output past it.
+// Overlapping occurrences are replaced together, adjacent ones each. One
+// pass, keeping no list of matches: its memory is the output's.
+func redactMax(data []byte, forms []form, limit int) ([]byte, bool, error) {
 	var first [256]bool
-	any := false
 	for _, f := range forms {
-		if len(f) > 0 {
-			first[f[0]], any = true, true
-		}
-	}
-	if !any {
-		return data, false, nil
+		first[f.b[0]] = true // a form never starts with an escape's digit
 	}
 	// longest is the length of the longest form at data[i:], 0 for none.
 	longest := func(i int) int {
@@ -168,8 +201,8 @@ func RedactMax(data []byte, forms [][]byte, limit int) ([]byte, bool, error) {
 			return 0
 		}
 		for _, f := range forms { // longest first
-			if len(f) > 0 && bytes.HasPrefix(data[i:], f) {
-				return len(f)
+			if f.match(data[i:]) {
+				return len(f.b)
 			}
 		}
 		return 0
@@ -215,30 +248,35 @@ func RedactMax(data []byte, forms [][]byte, limit int) ([]byte, bool, error) {
 
 // Set is a value's forms, for redacting many outputs with one value. Its
 // forms sit behind a pointer, so a Set printed by reflection (inside a
-// struct that holds it unexported) shows an address, never the value.
+// struct that holds it unexported) shows an address, never the value. A
+// zero or cleared Set redacts nothing.
 type Set struct{ f *forms }
 
-type forms struct{ b [][]byte }
+type forms struct{ list []form }
 
-// NewSet is value's forms (Forms); the caller clears value, and Clear
-// clears the set's copies.
-func NewSet(value []byte) Set { return Set{f: &forms{b: Forms(value)}} }
+// NewSet is value's forms; the caller clears value, and Clear clears the
+// set's copies.
+func NewSet(value []byte) Set { return Set{f: &forms{list: formsOf(value)}} }
 
-// Redact is Redact with the set's forms; a zero or cleared Set redacts
-// nothing.
-func (s Set) Redact(data []byte) ([]byte, bool) {
+func (s Set) list() []form {
 	if s.f == nil {
-		return data, false
+		return nil
 	}
-	return Redact(data, s.f.b)
+	return s.f.list
 }
 
-// RedactMax is RedactMax with the set's forms.
+// Redact returns data with every occurrence of the value's forms
+// replaced with Mark, and whether any was found.
+func (s Set) Redact(data []byte) ([]byte, bool) {
+	out, found, _ := redactMax(data, s.list(), -1)
+	return out, found
+}
+
+// RedactMax is Redact, stopping with ErrTooLong as soon as the result
+// would pass limit (a negative limit: none); the limit applies whether or
+// not anything is found, and to a zero or cleared Set too.
 func (s Set) RedactMax(data []byte, limit int) ([]byte, bool, error) {
-	if s.f == nil {
-		return RedactMax(data, nil, limit)
-	}
-	return RedactMax(data, s.f.b, limit)
+	return redactMax(data, s.list(), limit)
 }
 
 // Clear overwrites the set's forms and empties it.
@@ -246,10 +284,10 @@ func (s Set) Clear() {
 	if s.f == nil {
 		return
 	}
-	for _, b := range s.f.b {
-		clear(b)
+	for _, f := range s.f.list {
+		clear(f.b)
 	}
-	s.f.b = nil
+	s.f.list = nil
 }
 
 // String keeps a value's forms out of a formatted string.

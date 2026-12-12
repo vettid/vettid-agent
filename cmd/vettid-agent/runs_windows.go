@@ -163,6 +163,33 @@ func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, 
 	return ss.startRunFiles(ctx, h, program, args, timeout, runFiles{})
 }
 
+// copyBack is a run's copy-back of its outputs: read reads them in the
+// slot's end, under the slots' lock (runslots.Lease.AfterEnd; bounded by
+// the caps, and no wait on another handle), and finish redacts what was
+// read into the outcome after Done, out of the lock.
+type copyBack struct {
+	names  []string
+	redact redact.Set
+	runner string
+	out    []files.Output
+	err    error
+}
+
+func (c *copyBack) read(r *runfolders.Run) {
+	c.out, c.err = readOutputs(r, c.names, c.runner)
+}
+
+func (c *copyBack) finish(o *runOutcome) {
+	if c.err != nil {
+		o.FilesErr = fmt.Errorf("no output was read: %w", c.err)
+		return
+	}
+	if c.out != nil {
+		files.RedactOutputs(c.out, c.redact)
+		o.Outputs = c.out
+	}
+}
+
 // startRunFiles is startRun with files handed in and out (runFiles;
 // AGENT-PLAN A3.10d). The inputs and output names are checked before a
 // slot is taken; the inputs are written into the run's work\in before
@@ -196,25 +223,9 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	defer time.AfterFunc(answerKept, h.Release)
 	slot := pr.lease.Slot()
 	if len(fl.Outputs) > 0 {
-		// Read under the slots' lock, in the slot's end (bounded: the
-		// caps, and no wait on another handle); redacted after it, out of
-		// the lock.
-		var read []files.Output
-		defer func() {
-			if read != nil {
-				files.RedactOutputs(read, fl.Redact)
-				o.Outputs = read
-			}
-		}()
-		runner := pr.spec.RunnerSID
-		pr.lease.AfterEnd(func(r *runfolders.Run) {
-			out, err := readOutputs(r, fl.Outputs, runner)
-			if err != nil {
-				o.FilesErr = fmt.Errorf("no output was read: %w", err)
-				return
-			}
-			read = out
-		})
+		cb := &copyBack{names: fl.Outputs, redact: fl.Redact, runner: pr.spec.RunnerSID}
+		pr.lease.AfterEnd(cb.read)
+		defer cb.finish(&o)
 	}
 	if err := writeInputs(pr.lease.Folders, fl.Inputs); err != nil {
 		pr.prog.Close()

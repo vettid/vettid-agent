@@ -5,6 +5,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,10 +19,11 @@ import (
 // (AGENT-PLAN A3.10d). The run reads its input from work\in and cannot
 // change it or add to it; its outputs come back, one holding the
 // stand-in secret redacted and listed, one never written reported
-// missing. A run that leaves a hard link or a junction among its outputs,
-// or turns work\out itself into a junction to the service's state
-// folder, gets nothing read for them (link), and the service and its
-// slots are intact after. cmd is cmd.exe's final path; the run's current
+// missing. A run that leaves hard links or a junction among its
+// outputs gets nothing read for them (link); whether the runner can make
+// a hard link to a state file, or turn work\out itself into a mount point
+// to the state's folder, is measured, and either way nothing is read
+// through it. The service and its slots are intact after. cmd is cmd.exe's final path; the run's current
 // directory is its work folder.
 func realRunFiles(t *testing.T, in *installed, cmd string) {
 	const stand = "STANDIN-secret-value-0451"
@@ -68,14 +72,22 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 
 	// Links among the outputs: a pair of hard links to one file (count
 	// 2), a junction to the service's state folder, and a hard link to a
-	// state file (the runner may not be allowed to make it: then it is
-	// missing). None is read.
+	// state file. Each command's outcome is checked: the pair and the
+	// junction must be made; the hard link to the state file is a
+	// measurement (the runner needs write-attributes on the file to make
+	// it, which the state's list does not give it): made, it is link; not
+	// made, it must be refused for access, and is missing. No quotes on the
+	// command line: Go escapes a quote as \", which cmd does not read, so
+	// the state's path must hold no space.
+	if strings.ContainsAny(in.stateDir, " \"") {
+		t.Fatalf("the state folder's path %q holds a space or a quote", in.stateDir)
+	}
 	runnersDir := in.stateDir + `\runners`
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd,
 		Args: []string{"/d", "/c", `echo one>out\a.txt` +
 			` & mklink /H out\b.txt out\a.txt` +
-			` & mklink /J out\j "` + in.stateDir + `"` +
-			` & mklink /H out\h.txt "` + runnersDir + `\passwords"`},
+			` & mklink /J out\j ` + in.stateDir +
+			` & mklink /H out\h.txt ` + runnersDir + `\passwords`},
 		Outputs: []string{"a.txt", "b.txt", "j", "h.txt"},
 	})
 	a = runAnswer(t, "a run leaving links", text, code)
@@ -83,7 +95,13 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 	if !strings.Contains(a.Output, `Hardlink created for out\b.txt`) || !strings.Contains(a.Output, `Junction created for out\j`) {
 		t.Errorf("the run could not make the hard link pair or the junction, so those cases are not tested: %q", a.Output)
 	}
+	if strings.Contains(a.Output, "syntax of the command is incorrect") {
+		t.Errorf("a link command was not understood: %q", a.Output)
+	}
 	stateLink := strings.Contains(a.Output, `Hardlink created for out\h.txt`)
+	if !stateLink && !strings.Contains(a.Output, "Access is denied") {
+		t.Errorf("the hard link to the state file was neither made nor refused for access: %q", a.Output)
+	}
 	t.Logf("a hard link to the state file made by the runner: %v", stateLink)
 	for _, o := range a.Outputs {
 		bad := o.Copied || o.Data != nil
@@ -107,16 +125,22 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 	}
 
 	// work\out itself turned into a junction to the state's runners
-	// folder. work\out's list gives the run no delete, so the runner is
-	// expected not to manage it (the outputs are then missing); if it
-	// does, nothing is read and every output is link.
-	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd,
-		Args:    []string{"/d", "/c", `rmdir out & mklink /J out "` + runnersDir + `"`},
+	// folder: the runner cannot delete work\out (its list gives the run no
+	// delete), so the helper sets a mount point on the existing empty
+	// folder (FSCTL_SET_REPARSE_POINT). Made, nothing is read and every
+	// output is link; refused, that is recorded and the outputs are
+	// missing.
+	helper := buildSetReparse(t)
+	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: helper,
+		Args:    []string{"out", runnersDir},
 		Outputs: []string{"passwords", "other"},
 	})
 	a = runAnswer(t, "a run turning work\\out into a junction", text, code)
-	made := strings.Contains(a.Output, "Junction created")
-	t.Logf("work\\out turned into a junction by the runner: %v (output %q)", made, a.Output)
+	made := strings.Contains(a.Output, "REPARSE-SET")
+	if !made && !strings.Contains(a.Output, "REPARSE-REFUSED") {
+		t.Errorf("the helper did not run: %+v", a)
+	}
+	t.Logf("work\\out turned into a mount point by the runner: %v (output %q)", made, a.Output)
 	if len(a.Outputs) != 2 {
 		t.Errorf("outputs with work\\out a junction: %+v (%s)", a.Outputs, a.FilesErr)
 	}
@@ -144,4 +168,22 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 	if !strings.Contains(out, "Run slot 1: free.") || !strings.Contains(out, "Run slot 2: free.") {
 		t.Errorf("status after the runs with files: exit %d, %q", rc, out)
 	}
+}
+
+// buildSetReparse builds testdata/setreparse into a new folder on the
+// system drive, which a runner can read (the system drive's root lets
+// Authenticated Users read what is made under it), and returns its final
+// path; the folder goes when the test ends.
+func buildSetReparse(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(os.Getenv("SystemDrive")+string(filepath.Separator), "vettid-e2e-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	exe := filepath.Join(dir, "setreparse.exe")
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", exe, "./testdata/setreparse").CombinedOutput(); err != nil {
+		t.Fatalf("building setreparse: %v: %s", err, out)
+	}
+	return finalPath(t, exe)
 }

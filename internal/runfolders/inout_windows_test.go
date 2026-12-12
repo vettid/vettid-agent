@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -320,4 +321,149 @@ func TestReadOutputsHeld(t *testing.T) {
 	if got, err := r.ReadOutputs([]string{"locked.txt"}, runner); err == nil || got != nil {
 		t.Errorf("an output held without read sharing: %+v, %v", got, err)
 	}
+}
+
+// Four outputs at the file cap are exactly the total cap: all copied.
+func TestReadOutputsAtTheTotalCap(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, n := range []string{"c1", "c2", "c3", "c4"} {
+		if err := os.WriteFile(filepath.Join(r.Path(Out), n), make([]byte, files.MaxFileBytes), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, n)
+	}
+	got, err := r.ReadOutputs(names, ownerOf(t, filepath.Join(r.Path(Out), "c1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range got {
+		if !o.Copied || o.Size != files.MaxFileBytes {
+			t.Errorf("%s at the total cap: copied %v, size %d", o.Name, o.Copied, o.Size)
+		}
+	}
+}
+
+// A name NTFS cannot hold is missing, and the other outputs are still
+// read.
+func TestReadOutputsNameNTFSRefuses(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(r.Path(Out), "ok.txt")
+	if err := os.WriteFile(p, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"a*b.txt", "q?.txt", `say"hi"`, "<x>", "p|q", "ok.txt"}
+	got, err := r.ReadOutputs(names, ownerOf(t, p))
+	if err != nil {
+		t.Fatalf("ReadOutputs: %v", err)
+	}
+	for _, o := range got[:5] {
+		if o.Copied || o.Reason != files.ReasonMissing {
+			t.Errorf("%q: %+v", o.Name, o)
+		}
+	}
+	if !got[5].Copied || string(got[5].Data) != "ok" {
+		t.Errorf("ok.txt beside them: %+v", got[5])
+	}
+}
+
+// An output another handle holds open for writing (a process that could
+// still change it) is not read: the open shares reading only, so the
+// copy-back fails and returns nothing.
+func TestReadOutputsHeldForWriting(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(r.Path(Out), "w.txt")
+	if err := os.WriteFile(p, []byte("w"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := windows.UTF16PtrFromString(p)
+	h, err := windows.CreateFile(u, windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if got, err := r.ReadOutputs([]string{"w.txt"}, ownerOf(t, p)); err == nil || got != nil {
+		t.Errorf("an output held for writing: %+v, %v", got, err)
+	}
+}
+
+// An output really owned by another account (SYSTEM, set with the
+// restore privilege) is owner, not read, while one owned by the runner
+// beside it is copied. Elevated only (CI).
+func TestReadOutputsAnotherOwner(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		if os.Getenv(otherUserEnv) == "1" {
+			t.Fatal("not elevated")
+		}
+		t.Skip("needs an elevated administrator (CI)")
+	}
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := filepath.Join(r.Path(Out), "mine.txt")
+	theirs := filepath.Join(r.Path(Out), "theirs.txt")
+	for _, p := range []string{mine, theirs} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := ownerOf(t, mine)
+	system, _ := windows.StringToSid("S-1-5-18")
+	withPrivilege(t, "SeRestorePrivilege", func() {
+		if err := windows.SetNamedSecurityInfo(theirs, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, system, nil, nil, nil); err != nil {
+			t.Fatalf("setting the owner: %v", err)
+		}
+	})
+	if o := ownerOf(t, theirs); o != "S-1-5-18" {
+		t.Fatalf("theirs.txt is owned by %s", o)
+	}
+	got, err := r.ReadOutputs([]string{"mine.txt", "theirs.txt"}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got[0].Copied || got[1].Copied || got[1].Reason != files.ReasonOwner || got[1].Data != nil || got[1].Size != 0 {
+		t.Errorf("mine.txt %+v; theirs.txt %+v", got[0], got[1])
+	}
+}
+
+// withPrivilege runs f on this thread impersonating the process's token
+// with privilege enabled, and reverts.
+func withPrivilege(t *testing.T, privilege string, f func()) {
+	t.Helper()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.ImpersonateSelf(windows.SecurityImpersonation); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.RevertToSelf()
+	var tok windows.Token
+	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, false, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr(privilege), &luid); err != nil {
+		t.Fatal(err)
+	}
+	tp := windows.Tokenprivileges{PrivilegeCount: 1}
+	tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
+	if err := windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	f()
 }

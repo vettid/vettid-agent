@@ -183,6 +183,7 @@ func testRun(ctx context.Context, h *serviceHost, rw io.ReadWriter, requestRead 
 		timeout = time.Duration(req.TimeoutSeconds) * time.Second
 	}
 	fl := runFiles{Outputs: req.Outputs, Redact: redact.NewSet([]byte(req.Redact))}
+	defer fl.Redact.Clear()
 	for _, in := range req.Inputs {
 		fl.Inputs = append(fl.Inputs, files.Input{Name: in.Name, Approved: in.Approved, Data: in.Data})
 	}

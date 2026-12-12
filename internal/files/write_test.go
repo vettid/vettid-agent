@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -83,4 +84,53 @@ func realDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// A folder that is not clean, or a file, is refused; when every numbered
+// name is taken, or a numbered name is no longer a flat name (past 255
+// bytes), nothing is written; a write that fails leaves no file.
+func TestWriteNewRefusals(t *testing.T) {
+	dir := realDir(t)
+	if _, err := WriteNew(dir+string(filepath.Separator)+"x"+string(filepath.Separator)+"..", "a.txt", nil); err == nil {
+		t.Error("a folder that is not clean: no error")
+	}
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteNew(file, "a.txt", nil); err == nil {
+		t.Error("a file as the folder: no error")
+	}
+
+	full := realDir(t)
+	for i := 0; i <= maxSuffix; i++ {
+		if err := os.WriteFile(filepath.Join(full, suffixed("r.txt", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := WriteNew(full, "r.txt", []byte("x")); err == nil {
+		t.Errorf("every numbered name taken: wrote %q", n)
+	}
+	if es, _ := os.ReadDir(full); len(es) != maxSuffix+1 {
+		t.Errorf("%d files after the refusal, want %d", len(es), maxSuffix+1)
+	}
+
+	clean := realDir(t)
+	failWrite = func() error { return errors.New("a test failure") }
+	t.Cleanup(func() { failWrite = nil })
+	if _, err := WriteNew(clean, "c.txt", []byte("part")); err == nil {
+		t.Error("a failed write: no error")
+	}
+	failWrite = nil
+	if es, _ := os.ReadDir(clean); len(es) != 0 {
+		t.Errorf("a failed write left %d files", len(es))
+	}
+
+	long := strings.Repeat("n", 255)
+	if err := os.WriteFile(filepath.Join(dir, long), nil, 0o600); err != nil {
+		t.Skipf("a 255-byte name cannot be made here: %v", err)
+	}
+	if n, err := WriteNew(dir, long, nil); err == nil || !strings.Contains(err.Error(), "no free name") {
+		t.Errorf("a numbered name past 255 bytes: %q, %v", n, err)
+	}
 }

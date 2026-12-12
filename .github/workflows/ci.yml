@@ -226,14 +226,14 @@ jobs:
                    TestGrantSecretIdentity TestGrantSecretIdentity/replaced TestGrantSecretIdentity/a_folder \
                    TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths TestPrivateStore \
                    TestWriteInputs TestReadOutputs TestReadOutputsWorkOutJunction TestReadOutputsWorkJunction TestReadOutputsSymlink \
-                   TestReadOutputsRedactAcrossReads TestReadOutputsHeld; do
+                   TestReadOutputsRedactAcrossReads TestReadOutputsHeld TestReadOutputsAtTheTotalCap TestReadOutputsNameNTFSRefuses TestReadOutputsHeldForWriting TestReadOutputsAnotherOwner; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # Files handed in and out (A3.10d): the names, caps and sizes,
           # the redaction, and the stub's writer over links.
           go test -count=1 -v ./internal/files ./internal/redact | tee "$RUNNER_TEMP/files.txt"
-          for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction \
-                   TestKey TestRedactOutputsCaps TestEachForm TestRedact TestJSONControlForms TestRedactMax; do
+          for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction TestWriteNewRefusals TestWriteNewSwappedAfterOpen TestWriteNewParentSwappedBeforeOpen \
+                   TestKey TestRedactOutputsCaps TestRedactOutputsClears TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/files.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run slots (AGENT-PLAN A3.10c): the durable record, a recorded
@@ -268,11 +268,11 @@ jobs:
           grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestCopyBackRedactsAfterTheRead$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
           for t in TestOpenSlots TestOpenSlotsRefusals TestOpenSlotsAttemptMark TestOpenSlotsEndFails TestOpenSlotsEndUnconfirmed \
                    TestOpenSlotsRefusedStateDir TestTick TestRecordsHeld TestHostRunners TestHostStatusSlots TestStartRunRefusals TestRunLogonOutcome \
                    TestRunHeldThroughStart TestRunSlotOwnRefusals TestRunOutput TestWaitRun TestRunStoppedBeforeLaunch TestRunOpenFails TestOutcomeApply \
-                   TestRunFolderRead TestRunFolderRead/pending,_read TestRunAttemptLeft TestRunFilesHandedIn TestRunFilesRefusedBeforeStart; do
+                   TestRunFolderRead TestRunFolderRead/pending,_read TestRunAttemptLeft TestRunFilesHandedIn TestRunFilesRefusedBeforeStart TestCopyBackRedactsAfterTheRead; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: elevated sweep, verbose

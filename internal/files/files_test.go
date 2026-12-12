@@ -131,14 +131,17 @@ func TestKey(t *testing.T) {
 func TestRedactOutputsCaps(t *testing.T) {
 	set := redact.NewSet([]byte("x"))
 	grows := bytes.Repeat([]byte("x"), MaxFileBytes/2)
-	half := make([]byte, MaxFileBytes)
+	full := make([]byte, MaxFileBytes)
+	short := make([]byte, MaxFileBytes-10)
+	// d leaves 10 bytes under the total, so e (a whole file) passes it,
+	// and f (1 byte) would fit after: f is dropped all the same.
 	out := []Output{
 		{Name: "grows", Copied: true, Data: grows, Size: int64(len(grows))},
-		{Name: "a", Copied: true, Data: half, Size: MaxFileBytes},
-		{Name: "b", Copied: true, Data: half, Size: MaxFileBytes},
-		{Name: "c", Copied: true, Data: half, Size: MaxFileBytes},
-		{Name: "d", Copied: true, Data: half, Size: MaxFileBytes},
-		{Name: "e", Copied: true, Data: []byte("1"), Size: 1},
+		{Name: "a", Copied: true, Data: full, Size: MaxFileBytes},
+		{Name: "b", Copied: true, Data: full, Size: MaxFileBytes},
+		{Name: "c", Copied: true, Data: full, Size: MaxFileBytes},
+		{Name: "d", Copied: true, Data: short, Size: int64(len(short))},
+		{Name: "e", Copied: true, Data: make([]byte, MaxFileBytes), Size: MaxFileBytes},
 		{Name: "f", Copied: true, Data: []byte("2"), Size: 1},
 	}
 	RedactOutputs(out, set)
@@ -147,5 +150,24 @@ func TestRedactOutputsCaps(t *testing.T) {
 		if o.Copied != wantCopied || (!wantCopied && (o.Reason != ReasonSize || o.Data != nil || o.Size != 0)) {
 			t.Errorf("%s: copied %v, reason %q, %d bytes, size %d", o.Name, o.Copied, o.Reason, len(o.Data), o.Size)
 		}
+	}
+}
+
+// The bytes read are cleared once they are replaced by the redacted
+// copy, and once an output is dropped.
+func TestRedactOutputsClears(t *testing.T) {
+	read := []byte("before secret after")
+	dropped := bytes.Repeat([]byte("secret"), MaxFileBytes/6+1)
+	out := []Output{{Name: "a", Copied: true, Data: read, Size: int64(len(read))},
+		{Name: "b", Copied: true, Data: dropped, Size: int64(len(dropped))}}
+	RedactOutputs(out, redact.NewSet([]byte("secret")))
+	if !bytes.Equal(read, make([]byte, len(read))) {
+		t.Errorf("the bytes read are not cleared: %q", read)
+	}
+	if string(out[0].Data) != "before "+redact.Mark+" after" {
+		t.Errorf("the redacted copy: %q", out[0].Data)
+	}
+	if out[1].Copied || !bytes.Equal(dropped, make([]byte, len(dropped))) {
+		t.Errorf("a dropped output: copied %v, cleared %v", out[1].Copied, bytes.Equal(dropped, make([]byte, len(dropped))))
 	}
 }

@@ -30,3 +30,67 @@ func TestWriteNewJunction(t *testing.T) {
 		t.Errorf("a folder under a junction: %v", err)
 	}
 }
+
+// The folder is used through its handle: swapped for a junction after it
+// was opened and checked, the file still lands in the folder that was
+// opened (moved aside), never in the junction's target.
+func TestWriteNewSwappedAfterOpen(t *testing.T) {
+	base := realDir(t)
+	dst := filepath.Join(base, "dst")
+	moved := filepath.Join(base, "moved")
+	other := realDir(t)
+	if err := os.Mkdir(dst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	afterOpen = func() {
+		if err := os.Rename(dst, moved); err != nil {
+			t.Errorf("moving the folder aside: %v", err)
+			return
+		}
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", dst, other).CombinedOutput(); err != nil {
+			t.Errorf("mklink /J: %v: %s", err, out)
+		}
+	}
+	t.Cleanup(func() { afterOpen = nil; os.Remove(dst) })
+	n, err := WriteNew(dst, "out.txt", []byte("result"))
+	afterOpen = nil
+	if err != nil || n != "out.txt" {
+		t.Fatalf("WriteNew: %q, %v", n, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(moved, "out.txt")); err != nil || string(b) != "result" {
+		t.Errorf("the opened folder: %q, %v", b, err)
+	}
+	if es, _ := os.ReadDir(other); len(es) != 0 {
+		t.Errorf("the junction's target got %d files", len(es))
+	}
+}
+
+// A folder above it swapped for a junction after the check by path and
+// before the open is refused on the handle's final path, and nothing is
+// written.
+func TestWriteNewParentSwappedBeforeOpen(t *testing.T) {
+	base := realDir(t)
+	parent := filepath.Join(base, "p")
+	elsewhere := filepath.Join(base, "elsewhere")
+	if err := os.MkdirAll(filepath.Join(parent, "dst"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	beforeOpen = func() {
+		if err := os.Rename(parent, elsewhere); err != nil {
+			t.Errorf("moving the parent aside: %v", err)
+			return
+		}
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", parent, elsewhere).CombinedOutput(); err != nil {
+			t.Errorf("mklink /J: %v: %s", err, out)
+		}
+	}
+	t.Cleanup(func() { beforeOpen = nil; os.Remove(parent) })
+	n, err := WriteNew(filepath.Join(parent, "dst"), "out.txt", []byte("result"))
+	beforeOpen = nil
+	if !errors.Is(err, ErrLinkInPath) {
+		t.Errorf("a parent swapped for a junction: %q, %v", n, err)
+	}
+	if es, _ := os.ReadDir(filepath.Join(elsewhere, "dst")); len(es) != 0 {
+		t.Errorf("written through the swapped parent: %d files", len(es))
+	}
+}

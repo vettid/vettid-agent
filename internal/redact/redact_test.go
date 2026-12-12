@@ -2,59 +2,93 @@ package redact
 
 import (
 	"bytes"
-	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 )
 
-// A stand-in secret with characters each encoding treats apart: a space,
-// a slash, a quote, a plus, an ampersand, a newline and a non-ASCII rune.
-const secret = "s3cr/et \"v+al&ue\"\né!"
-
-// Each form of §4.9 is replaced, in any text around it, and the text
-// around it is kept.
-func TestEachForm(t *testing.T) {
-	v := []byte(secret)
-	jsonGo, _ := json.Marshal(secret)
-	forms := map[string]string{
-		"bytes":             secret,
-		"base64 std":        base64.StdEncoding.EncodeToString(v),
-		"base64 std raw":    base64.RawStdEncoding.EncodeToString(v),
-		"base64 url":        base64.URLEncoding.EncodeToString(v),
-		"base64 url raw":    base64.RawURLEncoding.EncodeToString(v),
-		"hex lower":         hex.EncodeToString(v),
-		"hex upper":         strings.ToUpper(hex.EncodeToString(v)),
-		"percent upper":     percent(v, true, false),
-		"percent lower":     percent(v, false, false),
-		"form upper":        percent(v, true, true),
-		"form lower":        percent(v, false, true),
-		"json":              strings.Trim(string(jsonGo), `"`),
-		"json slash":        strings.ReplaceAll(strings.Trim(string(jsonGo), `"`), "/", `\/`),
-		"json control u00x": strings.ReplaceAll(strings.Trim(string(jsonGo), `"`), `\n`, `\u000a`),
-	}
-	set := NewSet(v)
-	for name, f := range forms {
-		in := []byte("before:" + f + ":after")
-		out, found := set.Redact(in)
-		if !found || string(out) != "before:"+Mark+":after" {
-			t.Errorf("%s: %q -> %q (found %v)", name, f, out, found)
+// redacts checks that set replaces each of forms, written out by hand,
+// wherever it stands, keeping the text around it.
+func redacts(t *testing.T, what string, set Set, forms ...string) {
+	t.Helper()
+	for _, f := range forms {
+		out, found := set.Redact([]byte("<<" + f + ">>"))
+		if !found || string(out) != "<<"+Mark+">>" {
+			t.Errorf("%s: %q -> %q", what, f, out)
 		}
 	}
-	// The percent forms keep unreserved characters and nothing else.
-	if p := percent([]byte("a b/~"), true, false); p != "a%20b%2F~" {
-		t.Errorf("percent: %q", p)
+}
+
+// The base64 forms, each apart, of a value whose base64 has `+`, `/` and
+// padding; and its hex, lower and upper case.
+func TestBase64AndHexForms(t *testing.T) {
+	set := NewSet([]byte{0xfb, 0xef, 0xbe, 0xff, 0x3e})
+	redacts(t, "base64 standard", set, "++++/z4=")
+	redacts(t, "base64 standard unpadded", set, "++++/z4")
+	redacts(t, "base64 URL-safe", set, "----_z4=")
+	redacts(t, "base64 URL-safe unpadded", set, "----_z4")
+	redacts(t, "hex lower", set, "fbefbeff3e")
+	redacts(t, "hex upper", set, "FBEFBEFF3E")
+	// Not a form: hex in mixed case (§4.9 names lower and upper case).
+	if _, found := set.Redact([]byte("fBefbeff3e")); found {
+		t.Error("hex in mixed case is redacted")
 	}
-	if p := percent([]byte("a b"), false, true); p != "a+b" {
-		t.Errorf("form: %q", p)
+}
+
+// A value with characters each encoding treats apart: a space, a slash,
+// a quote, `<`, `&`, `>`, a backspace, an escape, a newline and a
+// non-ASCII rune.
+const tricky = "a b/\"<&>\x08\x1b\né"
+
+// Its bytes, and its percent and form encodings, with hex digits in
+// either case, digit by digit.
+func TestPercentForms(t *testing.T) {
+	set := NewSet([]byte(tricky))
+	redacts(t, "bytes", set, tricky)
+	redacts(t, "percent", set,
+		"a%20b%2F%22%3C%26%3E%08%1B%0A%C3%A9",
+		"a%20b%2f%22%3c%26%3e%08%1b%0a%c3%a9",
+		"a%20b%2f%22%3C%26%3e%08%1B%0a%c3%A9")
+	redacts(t, "form", set,
+		"a+b%2F%22%3C%26%3E%08%1B%0A%C3%A9",
+		"a+b%2f%22%3c%26%3e%08%1b%0a%C3%a9")
+	// Only escape digits fold: an unreserved letter does not.
+	if _, found := set.Redact([]byte("A%20b%2F%22%3C%26%3E%08%1B%0A%C3%A9")); found {
+		t.Error("a letter outside an escape matched in the other case")
+	}
+}
+
+// Its JSON string forms: as Go writes it with HTML escaping and without;
+// with short escapes or `\u00XX`; with `/` or `\/`; and with any `\uXXXX`'s
+// digits in either case.
+func TestJSONForms(t *testing.T) {
+	set := NewSet([]byte(tricky))
+	redacts(t, "JSON, HTML escaped", set,
+		`a b/\"\u003c\u0026\u003e\b\u001b\n`+"é",
+		`a b\/\"\u003c\u0026\u003e\b\u001b\n`+"é",
+		`a b/\"\u003C\u0026\u003E\b\u001B\n`+"é")
+	redacts(t, "JSON, not HTML escaped", set,
+		`a b/\"<&>\b\u001b\n`+"é",
+		`a b\/\"<&>\b\u001B\n`+"é")
+	redacts(t, "JSON, controls written long", set,
+		`a b/\"\u003c\u0026\u003e\u0008\u001b\u000a`+"é",
+		`a b\/\"<&>\u0008\u001B\u000A`+"é",
+		`a b/\"<&>\u0008\u001b\u000A`+"é")
+	// An escaped backslash followed by a letter is not a short escape.
+	bs := NewSet([]byte(`x\ny`))
+	redacts(t, "JSON, an escaped backslash", bs, `x\\ny`)
+	for _, f := range Forms([]byte(`x\ny`)) {
+		if bytes.Contains(f, []byte(`\u000A`)) {
+			t.Errorf("a form takes an escaped backslash for a newline: %q", f)
+		}
 	}
 }
 
 // Every occurrence is replaced, overlapping ones together; text with no
-// occurrence is returned as it was; an empty value redacts nothing.
+// occurrence is returned as it was; an empty value redacts nothing; a set
+// formats no value, even held unexported, and a cleared set redacts
+// nothing.
 func TestRedact(t *testing.T) {
 	set := NewSet([]byte("abcabc"))
 	out, found := set.Redact([]byte("x abcabcabc y abcabc"))
@@ -71,8 +105,6 @@ func TestRedact(t *testing.T) {
 	if s := fmt.Sprintf("%v %+v %s", set, set, set); strings.Contains(s, "abcabc") {
 		t.Errorf("a set formats its value: %q", s)
 	}
-	// Held unexported, fmt prints it by reflection, without its Format:
-	// still no value.
 	type inner struct{ s Set }
 	type holder struct{ in inner }
 	h := holder{inner{set}}
@@ -85,32 +117,9 @@ func TestRedact(t *testing.T) {
 	}
 }
 
-// The `\u00XX` JSON forms cover every short escape Go writes (`\b` and
-// `\f` too), in lower and upper case hex; an escaped backslash followed
-// by a letter is not taken for one.
-func TestJSONControlForms(t *testing.T) {
-	v := []byte("a\bb\fc\nd\re\tf\\ng\x01")
-	set := NewSet(v)
-	for _, f := range []string{
-		`a\bb\fc\nd\re\tf\\ng\u0001`,
-		`a\u0008b\u000cc\u000ad\u000de\u0009f\\ng\u0001`,
-		`a\u0008b\u000Cc\u000Ad\u000De\u0009f\\ng\u0001`,
-	} {
-		if out, found := set.Redact([]byte("<" + f + ">")); !found || string(out) != "<"+Mark+">" {
-			t.Errorf("%s: %q", f, out)
-		}
-	}
-	for _, f := range Forms(v) {
-		if strings.Contains(string(f), `\\u000a`) {
-			t.Errorf("a bogus form from an escaped backslash: %q", f)
-		}
-	}
-}
-
-// RedactMax stops once the redacted bytes would pass the limit: a short
-// value repeated, which a mark longer than it would grow; within the
-// limit it is Redact. Overlapping occurrences are one mark, adjacent
-// ones a mark each.
+// RedactMax stops once the result would pass the limit: a short value
+// repeated, which a mark longer than it would grow; bytes with nothing to
+// redact; and with a zero or cleared set. Within the limit it is Redact.
 func TestRedactMax(t *testing.T) {
 	set := NewSet([]byte("x"))
 	data := []byte(strings.Repeat("x", 1000))
@@ -125,6 +134,16 @@ func TestRedactMax(t *testing.T) {
 	}
 	if _, _, err := NewSet([]byte("q")).RedactMax(data, 999); !errors.Is(err, ErrTooLong) {
 		t.Errorf("unredacted bytes past the limit: %v", err)
+	}
+	cleared := NewSet([]byte("q"))
+	cleared.Clear()
+	for name, s := range map[string]Set{"a zero set": {}, "a cleared set": cleared} {
+		if _, _, err := s.RedactMax(data, 999); !errors.Is(err, ErrTooLong) {
+			t.Errorf("%s past the limit: %v", name, err)
+		}
+		if out, found, err := s.RedactMax(data, 1000); err != nil || found || len(out) != 1000 {
+			t.Errorf("%s within the limit: %d bytes, %v, %v", name, len(out), found, err)
+		}
 	}
 	spaced := []byte(strings.Repeat("x.", 600))
 	if out, _, err := set.RedactMax(spaced, -1); err != nil || len(out) != 600*(len(Mark)+1) {
