@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -210,5 +211,59 @@ func TestDoneRefusalPendingLink(t *testing.T) {
 	}
 	if r := st.LateRefusal; r == nil || !r.LinkRead || !r.BecameLink {
 		t.Errorf("the late result: %+v", r)
+	}
+}
+
+// A pending refusal's cleanup that a Tidy is finishing without the lock:
+// Status, read meanwhile, returns at once with the pending link result
+// copied when the last Finish returned, not read from the refusal the
+// Tidy is working on; once the cleanup finishes, the slot is free.
+func TestStatusDuringFinish(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	calls := 0
+	refusal := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("the job is not confirmed ended")
+		}
+		close(entered)
+		<-release
+		return nil
+	})
+	if _, err := l.Done(nil, fmt.Errorf("starting: %w", refusal)); err == nil {
+		t.Fatal("Done with a pending cleanup freed the slot")
+	}
+	done := make(chan struct{})
+	go func() { s.Tidy(); close(done) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Tidy did not start the cleanup")
+	}
+	got := make(chan []Status, 1)
+	go func() { got <- s.Status() }()
+	select {
+	case st := <-got:
+		if st[0].State != OutOfUse || st[0].PendingRefusal == nil {
+			t.Errorf("Status during the cleanup: %+v", st[0])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Status waited on the Tidy's cleanup")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Tidy did not end")
+	}
+	st := wantState(t, s, 1, Free)
+	if st.PendingRefusal != nil || st.LateRefusal == nil {
+		t.Errorf("after the cleanup: pending %+v, late %+v", st.PendingRefusal, st.LateRefusal)
 	}
 }

@@ -524,6 +524,9 @@ func (st *starter) start() (*Run, error) {
 	}
 	// Step 2: the batch logon.
 	tok, code, err := logonBatch(s.RunnerName, s.Password)
+	// The password is used up: its bytes (the caller's) are cleared now,
+	// not after the launcher's handshake (the caller clears them again).
+	clear(s.Password)
 	if err != nil {
 		return nil, &Error{Step: StepSignIn, Code: code, Err: err}
 	}

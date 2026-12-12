@@ -384,6 +384,7 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 				return
 			}
 			f(h, c.rw, func() { _ = c.setDeadline(time.Time{}) })
+			return
 		}
 		_ = c.refuse(channel.ErrNotAllowed)
 	}

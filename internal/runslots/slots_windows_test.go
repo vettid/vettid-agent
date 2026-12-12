@@ -1021,8 +1021,10 @@ func TestUnusableTidiesOn(t *testing.T) {
 
 // Tidy's waits are made without the lock: while a Tidy waits on slot 1's
 // run end, Status, Take and Done of the other slot go on, a second Tidy
-// skips slot 1 (no second end of it), and Live answers that the jobs
-// cannot all be read. When the wait ends, slot 1 is free.
+// skips slot 1 (no second end of it), Live answers that the jobs cannot
+// all be read, and Unusable and Repaired of slot 1 return at once,
+// leaving the Tidy to apply them. When the wait ends, slot 1's run is
+// ended once and the slot is out of use for the reason Unusable gave.
 func TestTidyWaitsOutsideLock(t *testing.T) {
 	c := config(t)
 	s := open(t, c)
@@ -1078,6 +1080,18 @@ func TestTidyWaitsOutsideLock(t *testing.T) {
 			t.Errorf("Done of slot 2: %v", err)
 		}
 	})
+	// Unusable and Repaired of the slot being tidied: no second tidy of
+	// it (no second end), the Tidy under way applies them.
+	quick("Unusable during the Tidy", func() {
+		if err := s.Unusable(1, errors.New("its runner refused the password")); err != nil {
+			t.Errorf("Unusable during the Tidy: %v", err)
+		}
+	})
+	quick("Repaired during the Tidy", func() {
+		if err := s.Repaired(1); err != nil {
+			t.Errorf("Repaired during the Tidy: %v", err)
+		}
+	})
 	close(release)
 	select {
 	case <-done:
@@ -1087,6 +1101,8 @@ func TestTidyWaitsOutsideLock(t *testing.T) {
 	if ends != 1 {
 		t.Errorf("slot 1's run was ended %d times, want once", ends)
 	}
-	wantState(t, s, 1, Free)
+	if st := wantState(t, s, 1, OutOfUse); st.Reason != "its runner refused the password" {
+		t.Errorf("slot 1 after the Tidy, made unusable during it: %q", st.Reason)
+	}
 	wantState(t, s, 2, Free)
 }

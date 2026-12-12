@@ -111,6 +111,11 @@ type slot struct {
 	// is a create in progress (Live).
 	started bool
 	live    *runstart.Run
+	// pendingLink is a copy of the pending refusal's link result, taken
+	// under the lock when its Finish has returned (tidyApply): Status
+	// reads it, never the refusal itself, which a Tidy may be finishing
+	// without the lock.
+	pendingLink *LinkResult
 	// tidying is set while a Tidy waits on this slot without the lock
 	// (Tidy): no other tidy works it meanwhile, and Live answers that the
 	// slots' jobs cannot all be read.
@@ -402,11 +407,12 @@ func (s *Slots) tidyApply(sl *slot, end bool, r tidyResult) {
 			pending = append(pending, fmt.Errorf("the run's end is not confirmed: %w", r.runErr))
 		}
 	}
-	if sl.refusal != nil {
+	if e := sl.refusal; e != nil {
+		// Finish has returned: its fields are read here, under the lock.
 		if r.refusalDone {
-			e := sl.refusal
-			sl.refusal, sl.lateRefusal = nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
+			sl.refusal, sl.pendingLink, sl.lateRefusal = nil, nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
 		} else {
+			sl.pendingLink = &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
 			pending = append(pending, fmt.Errorf("the refused run's cleanup is not done: %w", r.refusalErr))
 		}
 	}
@@ -590,8 +596,9 @@ func (s *Slots) status() []Status {
 			r := *sl.lateRefusal
 			st.LateRefusal = &r
 		}
-		if e := sl.refusal; e != nil {
-			st.PendingRefusal = &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
+		if sl.pendingLink != nil {
+			r := *sl.pendingLink
+			st.PendingRefusal = &r
 		}
 		if sl.reason != nil {
 			st.Reason = sl.reason.Error()
