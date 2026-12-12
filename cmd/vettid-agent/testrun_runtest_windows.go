@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,12 +29,33 @@ const testRunTimeout = 2 * time.Minute
 
 // testRunAnswer is the test operation's answer, one line of JSON.
 type testRunAnswer struct {
-	Slot    int    `json:"slot"`
-	Started bool   `json:"started"`
-	Exit    uint32 `json:"exit"`
-	Exited  bool   `json:"exited"`
-	Output  string `json:"output"`
-	Err     string `json:"err,omitempty"`
+	Slot       int    `json:"slot"`
+	Started    bool   `json:"started"`
+	Exited     bool   `json:"exited"`
+	Exit       uint32 `json:"exit"`
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	Stopped    bool   `json:"stopped,omitempty"`
+	WaitErr    string `json:"wait_err,omitempty"`
+	BecameLink bool   `json:"became_link,omitempty"`
+	LinkErr    string `json:"link_err,omitempty"`
+	Output     string `json:"output"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Err        string `json:"err,omitempty"`
+}
+
+func answerOf(o runOutcome) testRunAnswer {
+	a := testRunAnswer{Slot: o.Slot, Started: o.Started, Exited: o.Exited, Exit: o.Exit, TimedOut: o.TimedOut, Stopped: o.Stopped,
+		BecameLink: o.BecameLink, Output: string(o.Output), Truncated: o.Truncated}
+	if o.WaitErr != nil {
+		a.WaitErr = o.WaitErr.Error()
+	}
+	if o.LinkErr != nil {
+		a.LinkErr = o.LinkErr.Error()
+	}
+	if o.Err != nil {
+		a.Err = o.Err.Error()
+	}
+	return a
 }
 
 func testRun(h *serviceHost, rw io.ReadWriter, requestRead func()) {
@@ -57,19 +79,15 @@ func testRun(h *serviceHost, rw io.ReadWriter, requestRead func()) {
 		h.Hold()
 		go func() {
 			defer h.Release()
-			o := ss.startRun(h, req.Program, req.Args, testRunTimeout)
-			h.Log.Info("a test run ended", "slot", o.Slot, "started", o.Started, "exit", o.Exit)
+			o := ss.startRun(context.Background(), h, req.Program, req.Args, testRunTimeout)
+			h.Log.Info("a test run ended", "slot", o.Slot, "started", o.Started, "exit", o.Exit, "stopped", o.Stopped)
 		}()
 		fmt.Fprintln(out, `{"detached":true}`)
 		out.exit(0)
 		return
 	}
-	o := ss.startRun(h, req.Program, req.Args, testRunTimeout)
-	a := testRunAnswer{Slot: o.Slot, Started: o.Started, Exit: o.Exit, Exited: o.Exited, Output: string(o.Output)}
-	if o.Err != nil {
-		a.Err = o.Err.Error()
-	}
-	b, _ := json.Marshal(a)
+	o := ss.startRun(context.Background(), h, req.Program, req.Args, testRunTimeout)
+	b, _ := json.Marshal(answerOf(o))
 	fmt.Fprintln(out, string(b))
 	out.exit(0)
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
+	"github.com/vettid/vettid-agent/internal/runstart"
 )
 
 // fakeLogon answers checkLogon for the test: code[slot] is the runner
@@ -496,20 +498,24 @@ func (c *countHolds) now() (int, int) {
 	return c.holds, c.max
 }
 
-// startRun's refusals before a run: no slots, and a batch file, refused
-// before any slot is taken or the service held; a run whose spec cannot
-// be built (here no runner account) gives its slot back free, and holds
-// the service from its Take until its answer's time has passed.
+// startRun's refusals before a run: no slots, a batch file and a missing
+// launcher are refused before any slot is taken or the service held; a
+// run whose spec cannot be built (here no runner account, and then a pair
+// stored since the service's start) gives its slot back free, and holds
+// the service from its Take until its answer's time has passed (still
+// held just before it, released after).
 func TestStartRunRefusals(t *testing.T) {
-	orig := answerKept
-	answerKept = 50 * time.Millisecond
-	t.Cleanup(func() { answerKept = orig })
+	origKept, origLauncher := answerKept, launcherPath
+	answerKept = 400 * time.Millisecond
+	t.Cleanup(func() { answerKept, launcherPath = origKept, origLauncher })
 	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
 	cmd := finalPath(t, filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"))
+	launcherPath = func() (string, error) { return cmd, nil } // any file that is there
 	h := &countHolds{}
+	bg := context.Background()
 
 	none := &serviceSlots{why: "a test"}
-	if o := none.startRun(h, cmd, nil, time.Second); o.Err == nil || o.Slot != 0 {
+	if o := none.startRun(bg, h, cmd, nil, time.Second); o.Err == nil || o.Slot != 0 {
 		t.Errorf("no slots: %+v", o)
 	}
 
@@ -527,19 +533,29 @@ func TestStartRunRefusals(t *testing.T) {
 	if err := os.WriteFile(batch, []byte("exit 0\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if o := ss.startRun(h, finalPath(t, batch), nil, time.Second); o.Err == nil || o.Slot != 0 || !strings.Contains(o.Err.Error(), "batch") {
+	if o := ss.startRun(bg, h, finalPath(t, batch), nil, time.Second); o.Err == nil || o.Slot != 0 || !strings.Contains(o.Err.Error(), "batch") {
 		t.Errorf("a batch file: %+v", o)
 	}
+	launcherPath = func() (string, error) { return filepath.Join(t.TempDir(), "no-launcher.exe"), nil }
+	if o := ss.startRun(bg, h, cmd, nil, time.Second); o.Err == nil || o.Slot != 0 || !strings.Contains(o.Err.Error(), "the launcher") {
+		t.Errorf("no launcher: %+v", o)
+	}
+	launcherPath = func() (string, error) { return cmd, nil }
 	if holds, most := h.now(); holds != 0 || most != 0 {
 		t.Errorf("refused before a Take: held %d (at most %d), want never", holds, most)
 	}
 
-	o := ss.startRun(h, cmd, []string{"/c", "exit 0"}, time.Second)
+	o := ss.startRun(bg, h, cmd, []string{"/c", "exit 0"}, time.Second)
+	returned := time.Now()
 	if o.Err == nil || o.Started || o.Slot == 0 || !strings.Contains(o.Err.Error(), "runner account") {
 		t.Errorf("no runner account: %+v", o)
 	}
-	if holds, most := h.now(); most != 1 {
-		t.Errorf("after the Take: held at most %d (now %d), want 1", most, holds)
+	if holds, most := h.now(); most != 1 || holds != 1 {
+		t.Errorf("from the Take: held %d now (at most %d), want 1", holds, most)
+	}
+	time.Sleep(answerKept/2 - time.Since(returned))
+	if holds, _ := h.now(); holds != 1 {
+		t.Errorf("before the answer's time: held %d, want 1", holds)
 	}
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if holds, _ := h.now(); holds == 0 {
@@ -549,8 +565,22 @@ func TestStartRunRefusals(t *testing.T) {
 			t.Fatal("the hold was not released after the answer's time")
 		}
 	}
+	if since := time.Since(returned); since < answerKept {
+		t.Errorf("the hold was released %v after the run, before its answer's time %v", since, answerKept)
+	}
 	if got := joined(ss); got != "Run slot 1: free.\nRun slot 2: free." {
 		t.Errorf("the slots after the refused run: %q", got)
+	}
+
+	// A pair stored since the start is not used before the next start.
+	if err := ss.setRunners([][]byte{[]byte("Cc3#-three"), []byte("Dd4$-four")}); err != nil {
+		t.Fatal(err)
+	}
+	if o := ss.startRun(bg, h, cmd, nil, time.Second); o.Err == nil || !strings.Contains(o.Err.Error(), "take effect at its next start") {
+		t.Errorf("a pair stored since the start: %+v", o)
+	}
+	if got := joined(ss); got != "Run slot 1: free.\nRun slot 2: free." {
+		t.Errorf("the slots after a run refused for a newer pair: %q", got)
 	}
 }
 
@@ -574,4 +604,70 @@ func finalPath(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`)
+}
+
+// A run's logon, read from Start's error: a lasting refusal (1326) marks
+// the password refused and makes the slot unusable after the run, as the
+// check at the start does; one for now (locked out) clears the attempt
+// mark and makes the slot unusable until the next start; a logon that
+// succeeded clears the attempt mark and leaves the slot as it is.
+func TestRunLogonOutcome(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	ss = openSlots("test", dir, svc, testLog)
+	defer ss.Close()
+	gen := ss.gen
+
+	if err := ss.pws.Begin(gen, 1); err != nil {
+		t.Fatal(err)
+	}
+	why := ss.logonOutcome(gen, 1, "vtdr-test-1", &runstart.Error{Step: runstart.StepSignIn, Code: 1326})
+	if why == nil || !strings.Contains(why.Error(), "a wrong password") || !strings.Contains(why.Error(), "stores a new pair") {
+		t.Errorf("a wrong password at a run: %v", why)
+	}
+	if m, _, err := ss.pws.MarkOf(gen, 1); m != runslots.Refused || err != nil {
+		t.Errorf("slot 1's mark after a wrong password at a run: %v %v", m, err)
+	}
+	ss.afterRun(1, why)
+	if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: the runner account vtdr-test-1 refused its stored password (a wrong password)") {
+		t.Errorf("status after a wrong password at a run: %q", got)
+	}
+
+	if err := ss.pws.Begin(gen, 2); err != nil {
+		t.Fatal(err)
+	}
+	why = ss.logonOutcome(gen, 2, "vtdr-test-2", &runstart.Error{Step: runstart.StepSignIn, Code: 1909})
+	if why == nil || !strings.Contains(why.Error(), "is locked out; it is tried again at the service's next start") {
+		t.Errorf("a locked-out runner at a run: %v", why)
+	}
+	if m, _, err := ss.pws.MarkOf(gen, 2); m != runslots.NotTried || err != nil {
+		t.Errorf("slot 2's mark after a refusal for now: %v %v", m, err)
+	}
+
+	// A logon that succeeded (Start refused later, or started): the mark
+	// goes, and the slot is not made unusable.
+	dir2, _ := testStateDir(t)
+	logon.dir = dir2
+	ss2 := openSlots("test", dir2, svc, testLog)
+	if err := ss2.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss2.Close()
+	ss2 = openSlots("test", dir2, svc, testLog)
+	defer ss2.Close()
+	if err := ss2.pws.Begin(ss2.gen, 1); err != nil {
+		t.Fatal(err)
+	}
+	if why := ss2.logonOutcome(ss2.gen, 1, "vtdr-test-1", &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a later refusal")}); why != nil {
+		t.Errorf("a refusal after the logon: %v", why)
+	}
+	if m, _, err := ss2.pws.MarkOf(ss2.gen, 1); m != runslots.NotTried || err != nil {
+		t.Errorf("slot 1's mark after a logon that succeeded: %v %v", m, err)
+	}
 }

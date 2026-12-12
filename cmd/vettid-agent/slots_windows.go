@@ -38,6 +38,15 @@ type serviceSlots struct {
 	// stateRefused says the state folder's check refused it (openSlots):
 	// the service then stops before it reports itself running.
 	stateRefused bool
+	// gen is the password generation checked at the start (tryPasswords):
+	// a run uses only it, and a pair stored since takes effect at the
+	// next start.
+	gen string
+	// runCtx ends with stopRuns (the service's stop), which also waits
+	// for every run (runs) to end before the slots close.
+	runCtx    context.Context
+	runCancel context.CancelFunc
+	runs      sync.WaitGroup
 }
 
 // checkLogon is runner.CheckLogon; a variable so a test can answer for
@@ -71,6 +80,7 @@ var markOf = (*runslots.Passwords).MarkOf
 // account's lockout.
 func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 	ss := &serviceSlots{n: n, dir: dir, service: service, log: log}
+	ss.runCtx, ss.runCancel = context.WithCancel(context.Background())
 	// The state folder first, by the state package's own creation and
 	// check (its private list): on a first start it does not exist yet.
 	// A folder the check refuses holds nothing of the service's: no
@@ -138,6 +148,7 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 		return
 	}
 	gen := sealed.Generation
+	ss.gen = gen
 	for slot := 1; slot <= runslots.Count; slot++ {
 		mark, why, err := ss.pws.MarkOf(gen, slot)
 		switch {
@@ -202,8 +213,22 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 	}
 }
 
-// Close releases the slots and the passwords' store.
+// stopRuns ends every run in flight (their jobs are ended by Done) and
+// waits until each has; no run starts after it.
+func (ss *serviceSlots) stopRuns() {
+	ss.runCancel()
+	// A run being set up under the read lock has counted itself in runs
+	// by the time the write lock is had; one set up after sees runCtx
+	// ended and does not start.
+	ss.mu.Lock()
+	ss.mu.Unlock()
+	ss.runs.Wait()
+}
+
+// Close ends the runs in flight (stopRuns), then releases the slots and
+// the passwords' store.
 func (ss *serviceSlots) Close() {
+	ss.stopRuns()
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	if ss.slots != nil {

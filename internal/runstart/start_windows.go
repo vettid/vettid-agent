@@ -241,8 +241,11 @@ type EndResult struct {
 	LinkErr    error
 }
 
+// ErrNotExited: Wait's time passed with the program still running.
+var ErrNotExited = errors.New("the program has not exited")
+
 // Wait waits up to d (a negative d: without a limit) for the program to
-// exit and returns its exit code.
+// exit and returns its exit code; ErrNotExited if it has not.
 func (r *Run) Wait(d time.Duration) (uint32, error) {
 	ms := uint32(windows.INFINITE)
 	if d >= 0 {
@@ -253,7 +256,7 @@ func (r *Run) Wait(d time.Duration) (uint32, error) {
 		return 0, err
 	}
 	if ev != windows.WAIT_OBJECT_0 {
-		return 0, errors.New("the program has not exited")
+		return 0, ErrNotExited
 	}
 	var c uint32
 	err = windows.GetExitCodeProcess(r.proc, &c)

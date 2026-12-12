@@ -777,6 +777,27 @@ func TestServiceEndToEnd(t *testing.T) {
 		t.Logf("the Event Log:\n%s", text)
 	})
 
+	t.Run("a refused state folder stops it from starting", func(t *testing.T) {
+		in.stop(t)
+		// An administrator takes the state folder: its owner is no longer
+		// the service's account, so the state package's check refuses it,
+		// and the service stops before it reports itself running.
+		if out, err := exec.Command("takeown", "/f", in.stateDir).CombinedOutput(); err != nil {
+			t.Fatalf("takeown: %v: %s", err, out)
+		}
+		if err := in.svc.Start(); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		ss := in.waitState(t, windows.SERVICE_STOPPED, 30*time.Second)
+		if ss.Win32ExitCode != uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) || ss.ServiceSpecificExitCode != codeChannel {
+			t.Fatalf("stopped with %d (service %d), want code %d", ss.Win32ExitCode, ss.ServiceSpecificExitCode, codeChannel)
+		}
+		rc, _, errOut := runAs(t, in.member, "status", "--name", in.n)
+		if rc != 1 || !strings.Contains(errOut, serviceRefusalText(codeChannel)) {
+			t.Fatalf("status: exit %d, stderr %q", rc, errOut)
+		}
+	})
+
 }
 
 // noCredential fails the test, printing neither value, if what an

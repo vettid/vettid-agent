@@ -245,18 +245,21 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The service's live query from its own run slots, with a run's
           # job read through the run slots' test seam.
           go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
           grep -q -- "--- PASS: TestHostLiveJobFromSlots " "$RUNNER_TEMP/hostlive.txt" || { echo "::error::TestHostLiveJobFromSlots did not pass"; exit 1; }
+          # The runtest build's test operation: an elevated administrator's only.
+          go test -count=1 -v -tags runtest -run 'TestTestRunAdmit$' ./internal/channel | tee "$RUNNER_TEMP/testrunadmit.txt"
+          grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
           for t in TestOpenSlots TestOpenSlotsRefusals TestOpenSlotsAttemptMark TestOpenSlotsEndFails TestOpenSlotsEndUnconfirmed \
-                   TestOpenSlotsRefusedStateDir TestTick TestRecordsHeld TestHostRunners TestHostStatusSlots TestStartRunRefusals; do
+                   TestOpenSlotsRefusedStateDir TestTick TestRecordsHeld TestHostRunners TestHostStatusSlots TestStartRunRefusals TestRunLogonOutcome; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: elevated sweep, verbose
@@ -327,7 +330,7 @@ jobs:
                    another_user_is_refused_at_the_channel an_elevated_administrator_gets_status \
                    "the_member_can't_reach_the_state_folder_or_the_process" it_stops_when_idle a_crash_restarts_it \
                    a_squatted_channel_name_stops_it_from_starting an_account_in_Administrators_refuses_to_run the_Event_Log \
-                   runner_passwords_and_the_run_slots a_real_run_and_the_stop_rule; do
+                   runner_passwords_and_the_run_slots a_real_run_and_the_stop_rule a_refused_state_folder_stops_it_from_starting; do
             grep -qF -- "--- PASS: TestServiceEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # A3.10b's second measurement, for the owner's decision B: the
