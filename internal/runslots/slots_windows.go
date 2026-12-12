@@ -301,6 +301,22 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 	}
 	sl.state = OutOfUse // until tidy says otherwise
 	s.tidy(sl, false)
+	if run == nil && re != nil {
+		// A refused start: its held folder's read, as far as it has gone.
+		// A refusal whose cleanup was not pending read it in Start; one
+		// pending gives what its cleanup has read, finished in this
+		// Done's tidy or not.
+		link := &LinkResult{BecameLink: re.BecameLink, Tag: re.Tag, LinkErr: re.LinkErr, LinkRead: re.LinkRead}
+		if re.Pending {
+			link = sl.pendingLink
+			if sl.refusal == nil {
+				link = sl.lateRefusal
+			}
+		}
+		if link != nil && link.LinkRead {
+			res.BecameLink, res.Tag, res.LinkErr, res.LinkRead = link.BecameLink, link.Tag, link.LinkErr, true
+		}
+	}
 	if sl.state == Free {
 		return res, nil
 	}

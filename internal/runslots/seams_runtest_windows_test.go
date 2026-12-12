@@ -285,3 +285,103 @@ func TestStatusDuringFinish(t *testing.T) {
 		t.Errorf("after the cleanup: reason %q, pending %+v, late %+v", st.Reason, st.PendingRefusal, st.LateRefusal)
 	}
 }
+
+// Done of a refused start gives the held folder's read through its
+// result: one already known while other cleanup is still pending, one
+// that Done's own tidy finishes, and one a refusal with nothing pending
+// read in Start; a refusal that has not read it says nothing.
+func TestDoneGivesTheRefusalsLink(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	done := func(e *runstart.Error) runstart.EndResult {
+		t.Helper()
+		l, err := s.Take(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, _ := l.Done(nil, fmt.Errorf("starting: %w", e))
+		return res
+	}
+
+	known := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		return errors.New("the job is not confirmed ended")
+	})
+	known.BecameLink, known.Tag, known.LinkRead = true, 5, true
+	if res := done(known); !res.LinkRead || !res.BecameLink || res.Tag != 5 {
+		t.Errorf("a known read with cleanup pending: %+v", res)
+	}
+
+	var byDone *runstart.Error
+	byDone = runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		byDone.BecameLink, byDone.Tag, byDone.LinkErr, byDone.LinkRead = false, 7, errors.New("a read error"), true
+		return nil
+	})
+	if res := done(byDone); !res.LinkRead || res.Tag != 7 || res.LinkErr == nil {
+		t.Errorf("a read Done finished: %+v", res)
+	}
+
+	plain := &runstart.Error{Step: runstart.StepLauncherResume, BecameLink: true, Tag: 9, LinkRead: true, Err: errors.New("a refusal")}
+	if res := done(plain); !res.LinkRead || res.Tag != 9 {
+		t.Errorf("a read made in Start: %+v", res)
+	}
+	unread := &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a refusal")}
+	if res := done(unread); res.LinkRead || res.BecameLink {
+		t.Errorf("no read made: %+v", res)
+	}
+}
+
+// No Take finds a slot free while DoneUnusable retires it: a Take made
+// while the retirement waits on a pending cleanup gets the other slot,
+// once the retirement is done, never this one.
+func TestDoneUnusableHoldsTheSlot(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	refusal := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		close(entered)
+		<-release
+		return nil
+	})
+	why := errors.New("its runner refused the password")
+	retired := make(chan struct{})
+	go func() {
+		_, _ = l.DoneUnusable(nil, fmt.Errorf("starting: %w", refusal), why)
+		close(retired)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retirement did not reach its cleanup")
+	}
+	took := make(chan int, 1)
+	go func() {
+		l2, err := s.Take(false)
+		if err != nil {
+			took <- 0
+			return
+		}
+		took <- l2.Slot()
+	}()
+	select {
+	case n := <-took:
+		t.Fatalf("a Take returned slot %d during the retirement", n)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-retired
+	select {
+	case n := <-took:
+		if n != 2 {
+			t.Errorf("the Take after the retirement got slot %d, want 2", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Take did not return after the retirement")
+	}
+	if st := wantState(t, s, 1, OutOfUse); st.Reason != why.Error() {
+		t.Errorf("slot 1 after the retirement: %q", st.Reason)
+	}
+}

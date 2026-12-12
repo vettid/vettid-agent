@@ -50,6 +50,10 @@ type serviceSlots struct {
 	runs      sync.WaitGroup
 }
 
+// errAttemptLeft is why a slot whose attempt mark is left is not used,
+// at the start and at a run alike.
+var errAttemptLeft = errors.New("an earlier logon with its stored password has no known answer, so it is not tried again; an administrator stores a new pair")
+
 // checkLogon is runner.CheckLogon; a variable so a test can answer for
 // the runner account.
 var checkLogon = runner.CheckLogon
@@ -160,7 +164,7 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 			unusable[slot] = errors.New(why)
 			continue
 		case mark == runslots.Attempted:
-			unusable[slot] = errors.New("an earlier logon with its stored password has no known answer, so it is not tried again; an administrator stores a new pair")
+			unusable[slot] = errAttemptLeft
 			continue
 		}
 		if err := ss.pws.Begin(gen, slot); err != nil {

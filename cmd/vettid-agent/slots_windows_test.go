@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -746,7 +747,7 @@ func (f *runFixture) attemptMarked(t *testing.T, slot int) bool {
 func TestRunHeldThroughStart(t *testing.T) {
 	f := newRunFixture(t)
 	var writeErr error
-	marked, sawPassword := false, false
+	marked, sawPassword, goneAtLogon := false, false, false
 	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
 		p, _ := windows.UTF16PtrFromString(f.prog)
 		h, err := windows.CreateFile(p, windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
@@ -759,6 +760,7 @@ func TestRunHeldThroughStart(t *testing.T) {
 		sawPassword = string(s.Password) == f.logon.want[s.Slot]
 		clear(s.Password)
 		s.AfterLogon(0, nil)
+		goneAtLogon = !f.attemptMarked(t, s.Slot)
 		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Started: true, LinkRead: true, BecameLink: true, Tag: 0xa000000c,
 			Err: errors.New("a test refusal after the resume")}
 	}
@@ -766,8 +768,8 @@ func TestRunHeldThroughStart(t *testing.T) {
 	if !errors.Is(writeErr, windows.ERROR_SHARING_VIOLATION) {
 		t.Errorf("a write to the program during Start: %v, want a sharing violation (held)", writeErr)
 	}
-	if !marked || !sawPassword {
-		t.Errorf("at the logon: attempt mark %v, the slot's password %v", marked, sawPassword)
+	if !marked || !sawPassword || !goneAtLogon {
+		t.Errorf("at the logon: attempt mark before it %v, gone right after it %v; the slot's password %v", marked, goneAtLogon, sawPassword)
 	}
 	if f.attemptMarked(t, o.Slot) {
 		t.Error("the attempt mark is still there after the logon")
@@ -881,5 +883,81 @@ func TestWaitRun(t *testing.T) {
 	}
 	if w := waitRun(bg, bg, running, time.Millisecond, 20*time.Millisecond); !w.timedOut || w.stopped {
 		t.Errorf("the time limit: %+v", w)
+	}
+}
+
+// A stop between the run's setup and its launch: nothing is started, the
+// attempt mark is gone, the slot is free, and the outcome says stopped.
+func TestRunStoppedBeforeLaunch(t *testing.T) {
+	f := newRunFixture(t)
+	orig := beforeLaunch
+	t.Cleanup(func() { beforeLaunch = orig })
+	beforeLaunch = func(ss *serviceSlots) { ss.runCancel() }
+	started := 0
+	startProgram = func(runstart.Spec) (*runstart.Run, error) { started++; return nil, errors.New("not to be called") }
+	o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second)
+	if started != 0 || !o.Stopped || o.Started || o.Slot == 0 {
+		t.Errorf("a stop before the launch: started %d times, %+v", started, o)
+	}
+	if f.attemptMarked(t, o.Slot) {
+		t.Error("the attempt mark is left after a stop before the launch")
+	}
+	if got := joined(f.ss); got != "Run slot 1: free.\nRun slot 2: free." {
+		t.Errorf("the slots after a stop before the launch: %q", got)
+	}
+}
+
+// A slot whose sealed password cannot be opened at a run (here its entry
+// altered after the start) is out of use, its mark gone; the other slot
+// runs.
+func TestRunOpenFails(t *testing.T) {
+	f := newRunFixture(t)
+	path := filepath.Join(f.dir, "runners", "passwords")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		Generation string   `json:"generation"`
+		Slots      [][]byte `json:"slots"`
+	}
+	if err := json.Unmarshal(b, &rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.Slots[0][len(rec.Slots[0])-1] ^= 1 // the blob's signature: its form is kept, DPAPI refuses it
+	b, _ = json.Marshal(rec)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := 0
+	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+		started++
+		clear(s.Password)
+		s.AfterLogon(0, nil)
+		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a test refusal")}
+	}
+	o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second)
+	if o.Slot != 1 || started != 0 || o.Err == nil {
+		t.Errorf("a run on an altered entry: %+v, started %d times", o, started)
+	}
+	if f.attemptMarked(t, 1) {
+		t.Error("the attempt mark is left after the password could not be opened")
+	}
+	if got := joined(f.ss); !strings.HasPrefix(got, "Run slot 1: out of use: ") || !strings.Contains(got, "runner password") {
+		t.Errorf("status after an altered entry: %q", got)
+	}
+	if o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second); o.Slot != 2 || started != 1 {
+		t.Errorf("the next run: slot %d, started %d times", o.Slot, started)
+	}
+}
+
+// How a run's wait ended reaches its outcome, each part apart.
+func TestOutcomeApply(t *testing.T) {
+	for _, w := range []waitResult{{exited: true, exit: 3}, {timedOut: true}, {stopped: true}, {err: os.ErrInvalid}} {
+		var o runOutcome
+		o.apply(w)
+		if o.Exited != w.exited || o.Exit != w.exit || o.TimedOut != w.timedOut || o.Stopped != w.stopped || o.WaitErr != w.err {
+			t.Errorf("apply(%+v): %+v", w, o)
+		}
 	}
 }

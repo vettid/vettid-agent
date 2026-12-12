@@ -47,6 +47,9 @@ var launcherPath = func() (string, error) {
 var (
 	localSID     = runner.LocalSID
 	startProgram = runstart.Start
+	// beforeLaunch runs just before the pre-launch stop check; a test
+	// stops the service there.
+	beforeLaunch = func(*serviceSlots) {}
 )
 
 // maxRunOutput bounds the output a run's outcome keeps (chosen); what
@@ -97,7 +100,8 @@ type runOutcome struct {
 	Output    []byte
 	Truncated bool
 	// Err is why the run did not start, or why its end is not confirmed
-	// (the slot then stays out of use until Tidy confirms it).
+	// (the slot then stays out of use until Tidy confirms it); it also
+	// carries why the slot is out of use after the run, once.
 	Err error
 }
 
@@ -146,6 +150,7 @@ func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, 
 	}
 	// Checked again just before the launch: a stop meanwhile starts
 	// nothing.
+	beforeLaunch(ss)
 	if ctx.Err() != nil || ss.runCtx.Err() != nil {
 		pr.prog.Close()
 		clear(pr.spec.Password)
@@ -163,13 +168,13 @@ func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, 
 	}
 	if err != nil {
 		var re *runstart.Error
-		if errors.As(err, &re) {
-			o.Started = re.Started
-			if !re.Pending && re.LinkRead {
-				o.BecameLink, o.Tag, o.LinkErr = re.BecameLink, re.Tag, re.LinkErr
-			}
+		o.Started = errors.As(err, &re) && re.Started
+		// The held folder's read comes through Done: made in Start, or
+		// by the cleanup Done finishes.
+		res, derr := ss.done(pr.lease, nil, err, unusable)
+		if res.LinkRead {
+			o.BecameLink, o.Tag, o.LinkErr = res.BecameLink, res.Tag, res.LinkErr
 		}
-		_, derr := ss.done(pr.lease, nil, err, unusable)
 		o.Err = errors.Join(err, derr)
 		return o
 	}
@@ -180,8 +185,7 @@ func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, 
 	}
 	read := make(chan outputRead, 1)
 	go func() { read <- readOutput(r.Output) }()
-	w := waitRun(ctx, ss.runCtx, r.Wait, waitStep, timeout)
-	o.Exited, o.Exit, o.TimedOut, o.Stopped, o.WaitErr = w.exited, w.exit, w.timedOut, w.stopped, w.err
+	o.apply(waitRun(ctx, ss.runCtx, r.Wait, waitStep, timeout))
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	if !o.Exited && res.Exited {
 		o.Exited, o.Exit = true, res.ExitCode
@@ -253,12 +257,17 @@ func (ss *serviceSlots) prepareRun(ctx context.Context, h holder, program string
 	spec, slotBad, err := ss.runSpec(lease, launcher, p.Path, args, vol, idx, gen)
 	if err != nil {
 		p.Close()
-		var why error
 		if slotBad {
-			why = err
+			// Done's error is the slot's out-of-use reason, err: once.
+			_, derr := ss.done(lease, nil, nil, err)
+			o.Err = derr
+			if o.Err == nil {
+				o.Err = err
+			}
+		} else {
+			_, derr := ss.done(lease, nil, nil, nil)
+			o.Err = errors.Join(err, derr)
 		}
-		_, derr := ss.done(lease, nil, nil, why)
-		o.Err = errors.Join(err, derr)
 		time.AfterFunc(answerKept, h.Release)
 		return
 	}
@@ -338,11 +347,13 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 	if err != nil || !ok {
 		return runstart.Spec{}, true, fmt.Errorf("slot %d's runner account: %v (there %v)", slot, err, ok)
 	}
-	if mark, why, err := ss.pws.MarkOf(gen, slot); err != nil || mark != runslots.NotTried {
-		if why == "" {
-			why = fmt.Sprintf("its stored password is marked (%v)", err)
-		}
+	switch mark, why, err := ss.pws.MarkOf(gen, slot); {
+	case err != nil:
+		return runstart.Spec{}, true, err
+	case mark == runslots.Refused:
 		return runstart.Spec{}, true, errors.New(why)
+	case mark == runslots.Attempted:
+		return runstart.Spec{}, true, errAttemptLeft
 	}
 	if err := ss.pws.Begin(gen, slot); err != nil {
 		return runstart.Spec{}, true, fmt.Errorf("its logon attempt cannot be recorded, so it is not tried: %w", err)
@@ -405,6 +416,11 @@ func awaitOutput(done <-chan outputRead, cut func(), wait time.Duration) outputR
 		rd.truncated = true
 		return rd
 	}
+}
+
+// apply copies how the run's wait ended into the outcome.
+func (o *runOutcome) apply(w waitResult) {
+	o.Exited, o.Exit, o.TimedOut, o.Stopped, o.WaitErr = w.exited, w.exit, w.timedOut, w.stopped, w.err
 }
 
 // waitResult is how a run's wait ended.

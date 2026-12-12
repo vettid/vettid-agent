@@ -248,6 +248,9 @@ type EndResult struct {
 	BecameLink bool
 	Tag        uint32
 	LinkErr    error
+	// LinkRead says the held folder's read has been made: until then
+	// BecameLink, Tag and LinkErr say nothing.
+	LinkRead bool
 }
 
 // ErrNotExited: Wait's time passed with the program still running.
@@ -319,7 +322,7 @@ func (r *Run) End() (EndResult, error) {
 	if r.jobEnded && r.checked == nil {
 		if r.held != nil && !r.linkRead {
 			r.result.BecameLink, r.result.Tag, r.result.LinkErr = r.held.BecameLink()
-			r.linkRead = true
+			r.linkRead, r.result.LinkRead = true, true
 		}
 		if r.held != nil {
 			if err := r.held.Close(); err != nil {

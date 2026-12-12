@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -66,31 +67,6 @@ func runAnswer(t *testing.T, what, text string, code int) testRunAnswer {
 		t.Fatalf("%s: exit %d, %v", what, code, err)
 	}
 	return a
-}
-
-// processGone waits up to 15 s until no process of image is left.
-func processGone(t *testing.T, image string) bool {
-	t.Helper()
-	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-		snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var pe windows.ProcessEntry32
-		pe.Size = uint32(unsafe.Sizeof(pe))
-		found := false
-		for err = windows.Process32First(snap, &pe); err == nil; err = windows.Process32Next(snap, &pe) {
-			if strings.EqualFold(windows.UTF16ToString(pe.ExeFile[:]), filepath.Base(image)) {
-				found = true
-				break
-			}
-		}
-		windows.CloseHandle(snap)
-		if !found {
-			return true
-		}
-	}
-	return false
 }
 
 // realRunAndStopRule: with two real runners and their passwords stored,
@@ -180,11 +156,8 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 			runners[sid.String()] = true
 		}
 	}
-	if user := processUser(t, ping); !runners[user] {
-		t.Errorf("the running program's token user: %q, want one of the pairing's runners %v", user, runners)
-	} else {
-		t.Logf("the running program's token user is a runner of this pairing (%s)", user)
-	}
+	_, user := runnerProcess(t, ping, runners)
+	t.Logf("the running program's token user is a runner of this pairing (%s)", user)
 	var stoppedAt time.Duration
 	for end := start.Add(120 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
 		if in.query(t).CurrentState == windows.SERVICE_STOPPED {
@@ -211,10 +184,9 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	if code != 0 || !strings.Contains(text, `"detached":true`) {
 		t.Fatalf("the detached run to stop: exit %d, %q", code, text)
 	}
-	// In flight before the stop, gone after it.
-	if user := processUser(t, ping); !runners[user] {
-		t.Errorf("the run to stop is not in flight as a runner: %q", user)
-	}
+	// In flight before the stop (this run's process, by its handle), gone
+	// after it.
+	inFlight, _ := runnerProcess(t, ping, runners)
 	stopAt := time.Now()
 	in.stop(t)
 	if took := time.Since(stopAt); took > 30*time.Second {
@@ -222,13 +194,15 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	} else {
 		t.Logf("the stop during a run took %v", took.Round(100*time.Millisecond))
 	}
-	if !processGone(t, ping) {
+	if !gone(inFlight, 15*time.Second) {
 		t.Error("the run's program is still there after the stop")
 	}
 
 	// A stop during a run the caller waits on (not detached): the stop
 	// reaches the run through the host's context, ends it, and the
-	// service stops promptly.
+	// service stops promptly. The run's "stopped" answer is not asserted
+	// here: the channel closes as the service stops, often before it is
+	// read; only that error is accepted besides an answer.
 	startByMember(t, in)
 	type result struct {
 		text string
@@ -240,9 +214,7 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		text, code, err := testRunErr(in.n, channel.TestRunRequest{Program: ping, Args: []string{"-n", "60", "127.0.0.1"}})
 		fg <- result{text, code, err}
 	}()
-	if user := processUser(t, ping); !runners[user] {
-		t.Errorf("the waited-on run is not in flight as a runner: %q", user)
-	}
+	waited, _ := runnerProcess(t, ping, runners)
 	stopAt = time.Now()
 	in.stop(t)
 	if took := time.Since(stopAt); took > 30*time.Second {
@@ -250,16 +222,19 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	}
 	select {
 	case r := <-fg:
-		if r.err == nil {
-			if a, err := parseTestRun(r.text); err == nil && !a.Stopped {
-				t.Errorf("the waited-on run's answer after the stop: %+v", a)
+		switch {
+		case r.err != nil && !strings.Contains(r.err.Error(), "stopped before it answered"):
+			t.Errorf("the waited-on run after the stop: %v", r.err)
+		case r.err == nil:
+			if a, err := parseTestRun(r.text); err != nil || !a.Stopped {
+				t.Errorf("the waited-on run's answer after the stop: %+v, %v", a, err)
 			}
 		}
-		t.Logf("the waited-on run after the stop: %v (stopped answer or a closed channel)", r.err)
+		t.Logf("the waited-on run after the stop: %v", r.err)
 	case <-time.After(30 * time.Second):
 		t.Error("the waited-on run's caller did not return after the stop")
 	}
-	if !processGone(t, ping) {
+	if !gone(waited, 15*time.Second) {
 		t.Error("the waited-on run's program is still there after the stop")
 	}
 	startByMember(t, in)
@@ -295,16 +270,18 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	in.stop(t)
 }
 
-// processUser waits up to 10 s for a process of image (a full path) and
-// returns its token's user SID, read by this elevated administrator (the
-// run's token lists grant Administrators TOKEN_QUERY, for the elevated
-// sweep).
-func processUser(t *testing.T, image string) string {
+// runnerProcess waits up to 10 s for the run's process: one of image (a
+// full path) whose token user is one of runners, read by this elevated
+// administrator (the run's token lists grant Administrators TOKEN_QUERY,
+// for the elevated sweep). It returns a handle to it (closed at the
+// test's end) and that user. Any other process of the image is not taken
+// for it, and a failed listing fails the test.
+func runnerProcess(t *testing.T, image string, runners map[string]bool) (windows.Handle, string) {
 	t.Helper()
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
 		snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("listing the processes: %v", err)
 		}
 		var pe windows.ProcessEntry32
 		pe.Size = uint32(unsafe.Sizeof(pe))
@@ -312,26 +289,33 @@ func processUser(t *testing.T, image string) string {
 			if !strings.EqualFold(windows.UTF16ToString(pe.ExeFile[:]), filepath.Base(image)) {
 				continue
 			}
-			h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pe.ProcessID)
-			if err != nil {
+			h, oerr := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pe.ProcessID)
+			if oerr != nil {
 				continue
 			}
 			var tok windows.Token
-			err = windows.OpenProcessToken(h, windows.TOKEN_QUERY, &tok)
+			if windows.OpenProcessToken(h, windows.TOKEN_QUERY, &tok) == nil {
+				u, uerr := tok.GetTokenUser()
+				tok.Close()
+				if uerr == nil && runners[u.User.Sid.String()] {
+					windows.CloseHandle(snap)
+					t.Cleanup(func() { windows.CloseHandle(h) })
+					return h, u.User.Sid.String()
+				}
+			}
 			windows.CloseHandle(h)
-			if err != nil {
-				t.Logf("the program's token (pid %d): %v", pe.ProcessID, err)
-				continue
-			}
-			u, err := tok.GetTokenUser()
-			tok.Close()
-			if err == nil {
-				windows.CloseHandle(snap)
-				return u.User.Sid.String()
-			}
 		}
 		windows.CloseHandle(snap)
+		if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+			t.Fatalf("listing the processes: %v", err)
+		}
 	}
-	t.Fatalf("no process of %s found running", image)
-	return ""
+	t.Fatalf("no process of %s running as a runner of this pairing", image)
+	return 0, ""
+}
+
+// gone says whether the process h has ended within d.
+func gone(h windows.Handle, d time.Duration) bool {
+	ev, err := windows.WaitForSingleObject(h, uint32(d.Milliseconds()))
+	return err == nil && ev == windows.WAIT_OBJECT_0
 }
