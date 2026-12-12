@@ -30,9 +30,9 @@ func askLive(t *testing.T, th *testHost) (string, int) {
 }
 
 // The live query answers from the service's slots: with none, it
-// cannot say what is live and answers exit 1 (the sweep then ends and
-// clears nothing); with slots, their live jobs, creates in progress and
-// held slots, every field present; and when the slots' jobs cannot all
+// cannot say what is live and answers exit 1 (the sweep then ends
+// nothing); with slots, their live jobs and creates in progress and
+// nothing else, every field present; and when the slots' jobs cannot all
 // be read, exit 1.
 func TestHostLive(t *testing.T) {
 	th := startHost(t, 0)
@@ -43,18 +43,17 @@ func TestHostLive(t *testing.T) {
 
 	th.h.Slots = fakeSlots{}
 	text, code = askLive(t, th)
-	if code != 0 || strings.TrimSpace(text) != `{"creating":[],"jobs":[],"held":[]}` {
+	if code != 0 || strings.TrimSpace(text) != `{"creating":[],"jobs":[]}` {
 		t.Errorf("slots with nothing live: %d %q", code, text)
 	}
 
-	th.h.Slots = fakeSlots{a: liveAnswer{Creating: []int{2}, Jobs: []liveJob{{PID: 4242, Created: 133000000000000000}}, Held: []int{1}}}
+	th.h.Slots = fakeSlots{a: liveAnswer{Creating: []int{2}, Jobs: []liveJob{{PID: 4242, Created: 133000000000000000}}}}
 	text, code = askLive(t, th)
 	var a liveAnswer
 	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(text)), &a) != nil {
 		t.Fatalf("slots: %d %q", code, text)
 	}
-	if len(a.Creating) != 1 || a.Creating[0] != 2 || len(a.Jobs) != 1 || a.Jobs[0] != (liveJob{PID: 4242, Created: 133000000000000000}) ||
-		len(a.Held) != 1 || a.Held[0] != 1 {
+	if len(a.Creating) != 1 || a.Creating[0] != 2 || len(a.Jobs) != 1 || a.Jobs[0] != (liveJob{PID: 4242, Created: 133000000000000000}) {
 		t.Errorf("slots: %+v", a)
 	}
 

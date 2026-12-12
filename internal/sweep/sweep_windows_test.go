@@ -387,8 +387,8 @@ func pids(fs []Found) []uint32 {
 //     the live jobs still leaves it out: a second read that lists it
 //     keeps it;
 //   - one in a live job is left alone;
-//   - slot 1's crash record is cleared once its runner's leftovers are
-//     ended.
+//   - slot 1's crash record is left for the service: the sweep clears no
+//     record.
 func TestSweepEndsLeftovers(t *testing.T) {
 	requireElevated(t)
 	sid, tok := testRunner(t)
@@ -416,18 +416,17 @@ func TestSweepEndsLeftovers(t *testing.T) {
 		Live: func() (Live, error) {
 			reads++
 			if reads == 2 { // the second read lists notLive: a live run's new child
-				return Live{Jobs: []Job{liveJob, {PID: notLive.pid, Created: notLive.created}}, Held: []int{1}}, nil
+				return Live{Jobs: []Job{liveJob, {PID: notLive.pid, Created: notLive.created}}}, nil
 			}
-			return Live{Jobs: []Job{liveJob}, Held: []int{1}}, nil
+			return Live{Jobs: []Job{liveJob}}, nil
 		},
-		Records: recs, CreateWait: 10 * time.Millisecond, CreateTries: 2,
+		Records: recs,
 	}
 	rep, err := Sweep(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("first sweep: %+v", rep)
-	first := rep
 	if reads < 2 {
 		t.Errorf("the live jobs were read %d times, want a second read", reads)
 	}
@@ -447,7 +446,7 @@ func TestSweepEndsLeftovers(t *testing.T) {
 	}
 	// Both reads leave notLive out now: it is ended.
 	reads = 0
-	cfg.Live = func() (Live, error) { reads++; return Live{Jobs: []Job{liveJob}, Held: []int{1}}, nil }
+	cfg.Live = func() (Live, error) { reads++; return Live{Jobs: []Job{liveJob}}, nil }
 	rep, err = Sweep(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -459,17 +458,8 @@ func TestSweepEndsLeftovers(t *testing.T) {
 	if live.gone(0) {
 		t.Error("the child in a live job was ended")
 	}
-	// The first sweep clears the record only if nothing keeps the slot: a
-	// process the sweep cannot identify anywhere on the machine keeps
-	// every slot, and the second sweep then clears it.
-	has, err := recs.Has(1)
-	switch {
-	case err != nil:
-		t.Errorf("slot 1's record after the sweeps: %v", err)
-	case len(first.Unidentified) == 0 && (has || !slices.Equal(first.Cleared, []int{1})):
-		t.Errorf("slot 1's record after the first sweep: there %v, cleared %v, kept %v", has, first.Cleared, first.Kept)
-	case len(first.Unidentified) > 0 && first.Kept[1] == "":
-		t.Errorf("slot 1's record with unidentified processes: kept %v", first.Kept)
+	if has, err := recs.Has(1); err != nil || !has {
+		t.Errorf("slot 1's crash record after the sweeps: there %v, %v; the sweep clears no record", has, err)
 	}
 	t.Logf("looked at %d processes, %d could not be identified", rep.Listed, len(rep.Unidentified))
 }
@@ -492,38 +482,27 @@ func testRecords(t *testing.T) *runslots.Records {
 
 // fakeRecords is a Recorder in memory.
 type fakeRecords struct {
-	has     map[int]bool
 	marked  map[int]bool
-	cleared []int
-	hasErr  error
 	markErr error
+	read    []int
 }
 
-func (f *fakeRecords) Has(s int) (bool, error) {
-	if f.hasErr != nil {
-		return true, f.hasErr
-	}
-	return f.has[s], nil
-}
 func (f *fakeRecords) Marked(s int) (bool, error) {
+	f.read = append(f.read, s)
 	if f.markErr != nil {
 		return true, f.markErr
 	}
 	return f.marked[s], nil
 }
-func (f *fakeRecords) Clear(s int) error {
-	f.cleared = append(f.cleared, s)
-	delete(f.has, s)
-	return nil
-}
 
-// Without SeDebugPrivilege nothing is opened, ended or cleared: a slot
-// with a record stays out of use, and a key mark is still reported.
+// Without SeDebugPrivilege nothing is opened or ended and the live jobs
+// are not read; the key marks are still reported, and the sweep is
+// degraded.
 func TestSweepWithoutDebug(t *testing.T) {
 	orig := debugOn
 	debugOn = func() error { return errors.New("SeDebugPrivilege is not held") }
 	t.Cleanup(func() { debugOn = orig })
-	recs := &fakeRecords{has: map[int]bool{1: true}, marked: map[int]bool{2: true}}
+	recs := &fakeRecords{marked: map[int]bool{2: true}}
 	reads := 0
 	rep, err := Sweep(Config{
 		Runners: map[string]int{"S-1-5-21-0-0-0-1001": 1, "S-1-5-21-0-0-0-1002": 2},
@@ -533,8 +512,8 @@ func TestSweepWithoutDebug(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.NoDebug || rep.Kept[1] == "" || len(recs.cleared) != 0 || rep.Listed != 0 || reads != 0 {
-		t.Errorf("without the privilege: %+v, cleared %v, live read %d times", rep, recs.cleared, reads)
+	if !rep.NoDebug || rep.Listed != 0 || reads != 0 || !rep.Degraded() {
+		t.Errorf("without the privilege: %+v, live read %d times", rep, reads)
 	}
 	if !slices.Equal(rep.Marked, []int{2}) {
 		t.Errorf("the key marks: %v", rep.Marked)
@@ -550,77 +529,36 @@ func noProcesses(t *testing.T) {
 	t.Cleanup(func() { debugOn, listProcesses = origDebug, origList })
 }
 
-// A record is cleared only while the service cannot be writing it: with
-// the service stopped, or for a slot it holds out of use for that
-// record. A slot it reports creating is waited for (and kept out of use
-// while it still is); a slot it reports neither creating nor holding
-// holds its own record, which is left alone; and a failed read of the
-// live answer, or an unreadable record, clears nothing.
-func TestSweepRecords(t *testing.T) {
+// The key marks are read for every slot of the pairing, whether or not
+// its runner account is there (here only slot 1's is): a mark found, or
+// one that cannot be read (taken as marked), makes the sweep degraded.
+// The sweep clears no record. A clean sweep is not degraded.
+func TestSweepMarks(t *testing.T) {
 	noProcesses(t)
-	runners := map[string]int{"S-1-5-21-0-0-0-1001": 1, "S-1-5-21-0-0-0-1002": 2}
-	sweepWith := func(recs *fakeRecords, live func() (Live, error)) Report {
+	runners := map[string]int{"S-1-5-21-0-0-0-1001": 1}
+	stopped := func() (Live, error) { return Live{Stopped: true}, nil }
+	sweepWith := func(recs Recorder) Report {
 		t.Helper()
-		rep, err := Sweep(Config{Runners: runners, Records: recs, CreateWait: 10 * time.Millisecond, CreateTries: 3, Live: live})
+		rep, err := Sweep(Config{Runners: runners, Records: recs, Live: stopped})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return rep
 	}
-
-	recs := &fakeRecords{has: map[int]bool{1: true, 2: true}}
-	reads := 0
-	rep := sweepWith(recs, func() (Live, error) {
-		reads++
-		if reads < 3 {
-			return Live{Creating: []int{2}, Held: []int{1}}, nil
-		}
-		delete(recs.has, 2) // the create finished; the service cleared its record
-		return Live{Held: []int{1}}, nil
-	})
-	if !slices.Equal(recs.cleared, []int{1}) || len(rep.Kept) != 0 || rep.Degraded() {
-		t.Errorf("slot 1 held, slot 2's create finishing: cleared %v, kept %v", recs.cleared, rep.Kept)
-	}
-
-	recs = &fakeRecords{has: map[int]bool{2: true}}
-	rep = sweepWith(recs, func() (Live, error) { return Live{Creating: []int{2}}, nil })
-	if len(recs.cleared) != 0 || rep.Kept[2] == "" || !rep.Degraded() {
-		t.Errorf("a create still in progress: cleared %v, kept %v", recs.cleared, rep.Kept)
-	}
-
-	recs = &fakeRecords{has: map[int]bool{1: true, 2: true}}
-	rep = sweepWith(recs, func() (Live, error) { return Live{}, nil })
-	if len(recs.cleared) != 0 || len(rep.Kept) != 0 {
-		t.Errorf("the service's own records (running, nothing held): cleared %v, kept %v", recs.cleared, rep.Kept)
-	}
-
-	recs = &fakeRecords{has: map[int]bool{1: true, 2: true}}
-	rep = sweepWith(recs, func() (Live, error) { return Live{Stopped: true}, nil })
-	if !slices.Equal(recs.cleared, []int{1, 2}) || len(rep.Kept) != 0 {
-		t.Errorf("the service stopped: cleared %v, kept %v", recs.cleared, rep.Kept)
-	}
-
-	recs = &fakeRecords{has: map[int]bool{1: true}}
-	rep = sweepWith(recs, func() (Live, error) { return Live{}, errors.New("the service does not answer") })
-	if len(recs.cleared) != 0 || rep.Kept[1] == "" {
-		t.Errorf("the live answer unreadable: cleared %v, kept %v", recs.cleared, rep.Kept)
-	}
-
-	recs = &fakeRecords{hasErr: errors.New("the record is a link")}
-	rep = sweepWith(recs, func() (Live, error) { return Live{Stopped: true}, nil })
-	if len(recs.cleared) != 0 || rep.Kept[1] == "" || rep.Kept[2] == "" {
-		t.Errorf("an unreadable record: cleared %v, kept %v", recs.cleared, rep.Kept)
-	}
-
-	recs = &fakeRecords{markErr: errors.New("the mark is a folder")}
-	rep = sweepWith(recs, func() (Live, error) { return Live{Stopped: true}, nil })
-	if rep.MarkUnread[1] == "" || rep.MarkUnread[2] == "" || len(rep.Marked) != 0 || !rep.Degraded() {
-		t.Errorf("an unreadable key mark: marked %v, unread %v", rep.Marked, rep.MarkUnread)
+	recs := &fakeRecords{}
+	if rep := sweepWith(recs); rep.Degraded() || !slices.Equal(recs.read, []int{1, 2}) {
+		t.Errorf("no mark: %+v, marks read for slots %v, want 1 and 2", rep, recs.read)
 	}
 	recs = &fakeRecords{marked: map[int]bool{2: true}}
-	rep = sweepWith(recs, func() (Live, error) { return Live{Stopped: true}, nil })
-	if !slices.Equal(rep.Marked, []int{2}) || !rep.Degraded() {
-		t.Errorf("a key mark: marked %v, degraded %v", rep.Marked, rep.Degraded())
+	if rep := sweepWith(recs); !slices.Equal(rep.Marked, []int{2}) || !rep.Degraded() {
+		t.Errorf("a mark on slot 2 (no runner account): marked %v, degraded %v", rep.Marked, rep.Degraded())
+	}
+	recs = &fakeRecords{markErr: errors.New("the mark is a folder")}
+	if rep := sweepWith(recs); rep.MarkUnread[1] == "" || rep.MarkUnread[2] == "" || len(rep.Marked) != 0 || !rep.Degraded() {
+		t.Errorf("an unreadable mark: marked %v, unread %v", rep.Marked, rep.MarkUnread)
+	}
+	if rep := sweepWith(nil); rep.Degraded() {
+		t.Errorf("no records folder: %+v", rep)
 	}
 }
 
@@ -655,11 +593,12 @@ func foundIDs(fs []Found) []uint32 {
 }
 
 // A sweep whose first read of the live jobs fails ends nothing, in a job
-// or not, clears no record and keeps the slots; one whose second read
-// fails ends what the first read alone decided (in no job) and keeps
-// what waited on the second. A process it cannot open to end is
-// reported not ended, never ended. A process in a job without its
-// creation time is kept. The sweep never looks at itself, the idle
+// or not, keeps the slots and is degraded; one whose second read fails
+// ends what the first read alone decided (in no job), keeps what waited
+// on the second and is degraded. A failed first read makes the sweep
+// degraded even with no runner process at all. A process it cannot open
+// to end is reported not ended, never ended. A process in a job without
+// its creation time is kept. The sweep never looks at itself, the idle
 // process or System.
 func TestSweepLiveFailsAndKeeps(t *testing.T) {
 	self := uint32(os.Getpid())
@@ -673,9 +612,8 @@ func TestSweepLiveFailsAndKeeps(t *testing.T) {
 	inspected := fakeProcs(t, []uint32{0, 4, self, 10, 11, 12, 13, 14}, procs)
 	runners := map[string]int{"S-1-5-21-0-0-0-1001": 1, "S-1-5-21-0-0-0-1002": 2}
 
-	recs := &fakeRecords{has: map[int]bool{1: true}}
 	reads := 0
-	rep, err := Sweep(Config{Runners: runners, Records: recs, Live: func() (Live, error) {
+	rep, err := Sweep(Config{Runners: runners, Live: func() (Live, error) {
 		reads++
 		return Live{}, errors.New("the service does not answer")
 	}})
@@ -685,8 +623,8 @@ func TestSweepLiveFailsAndKeeps(t *testing.T) {
 	if len(rep.Ended) != 0 || len(rep.NotEnded) != 0 || !slices.Equal(foundIDs(rep.Unsure), []uint32{10, 11, 12}) {
 		t.Errorf("first read failed: ended %v, not ended %v, unsure %v", foundIDs(rep.Ended), foundIDs(rep.NotEnded), foundIDs(rep.Unsure))
 	}
-	if len(recs.cleared) != 0 || rep.Kept[1] == "" || rep.Kept[2] == "" || !rep.Degraded() {
-		t.Errorf("first read failed: cleared %v, kept %v", recs.cleared, rep.Kept)
+	if rep.LiveErr == "" || rep.Kept[1] == "" || rep.Kept[2] == "" || !rep.Degraded() {
+		t.Errorf("first read failed: live error %q, kept %v", rep.LiveErr, rep.Kept)
 	}
 	if !slices.Equal(*inspected, []uint32{10, 11, 12, 13, 14}) {
 		t.Errorf("inspected %v: the sweep looked at itself, the idle process or System", *inspected)
@@ -696,11 +634,10 @@ func TestSweepLiveFailsAndKeeps(t *testing.T) {
 	}
 
 	reads = 0
-	recs = &fakeRecords{has: map[int]bool{1: true}}
-	rep, err = Sweep(Config{Runners: runners, Records: recs, Live: func() (Live, error) {
+	rep, err = Sweep(Config{Runners: runners, Live: func() (Live, error) {
 		reads++
 		if reads == 1 {
-			return Live{Held: []int{1}}, nil
+			return Live{}, nil
 		}
 		return Live{}, errors.New("the service stopped answering")
 	}})
@@ -721,8 +658,25 @@ func TestSweepLiveFailsAndKeeps(t *testing.T) {
 			t.Errorf("not ended %d: %q", f.PID, f.Why)
 		}
 	}
-	if len(recs.cleared) != 0 || rep.Kept[1] == "" {
-		t.Errorf("second read failed: cleared %v, kept %v", recs.cleared, rep.Kept)
+	if rep.LiveErr == "" || rep.Kept[1] == "" || !rep.Degraded() {
+		t.Errorf("second read failed: live error %q, kept %v", rep.LiveErr, rep.Kept)
+	}
+
+	// No runner process at all: a failed first read still degrades it.
+	fakeProcs(t, []uint32{13}, procs)
+	rep, err = Sweep(Config{Runners: runners, Live: func() (Live, error) { return Live{}, errors.New("the service does not answer") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.LiveErr == "" || !rep.Degraded() || len(rep.Unsure) != 0 {
+		t.Errorf("first read failed, no runner process: %+v", rep)
+	}
+	rep, err = Sweep(Config{Runners: runners, Live: func() (Live, error) { return Live{}, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Degraded() {
+		t.Errorf("a clean sweep: %+v", rep)
 	}
 }
 

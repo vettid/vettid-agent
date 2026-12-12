@@ -51,7 +51,7 @@ func TestHostLiveFromSlots(t *testing.T) {
 	if len(a.Creating) != 1 || a.Creating[0] != 1 {
 		t.Errorf("live with slot 1 taken: %+v", a)
 	}
-	if a.Jobs == nil || a.Held == nil {
+	if a.Jobs == nil {
 		t.Errorf("live with slot 1 taken: a field missing: %q", text)
 	}
 	if _, err := l.Done(nil, nil); err != nil {
@@ -100,12 +100,12 @@ func TestWindowsHostCarriesSlots(t *testing.T) {
 // The sweep reads the service's answer only in exactly the form the
 // service writes.
 func TestParseLive(t *testing.T) {
-	lv, err := parseLive([]byte(`{"creating":[2],"jobs":[{"pid":10,"created":20}],"held":[1]}` + "\n"))
-	if err != nil || len(lv.Creating) != 1 || lv.Creating[0] != 2 || len(lv.Jobs) != 1 || lv.Jobs[0].PID != 10 || lv.Jobs[0].Created != 20 ||
-		len(lv.Held) != 1 || lv.Held[0] != 1 || lv.Stopped {
+	lv, err := parseLive([]byte(`{"creating":[1,2],"jobs":[{"pid":10,"created":20}]}` + "\n"))
+	if err != nil || len(lv.Creating) != 2 || lv.Creating[1] != 2 || len(lv.Jobs) != 1 || lv.Jobs[0].PID != 10 || lv.Jobs[0].Created != 20 ||
+		lv.Stopped {
 		t.Fatalf("parseLive: %+v, %v", lv, err)
 	}
-	if lv, err := parseLive([]byte(`{"creating":[],"jobs":[],"held":[]}` + "\n")); err != nil || len(lv.Jobs) != 0 {
+	if lv, err := parseLive([]byte(`{"creating":[],"jobs":[]}` + "\n")); err != nil || len(lv.Jobs) != 0 {
 		t.Fatalf("parseLive of nothing live: %+v, %v", lv, err)
 	}
 	for _, bad := range []string{
@@ -114,26 +114,28 @@ func TestParseLive(t *testing.T) {
 		"not json\n",
 		"null\n",
 		"{}\n",
-		`{"creating":[],"jobs":[]}` + "\n",
-		`{"creating":null,"jobs":[],"held":[]}` + "\n",
-		`{"creating":[],"jobs":null,"held":[]}` + "\n",
-		`{"creating":[],"jobs":[],"held":null}` + "\n",
-		`{"creating":[null],"jobs":[],"held":[]}` + "\n",
-		`{"creating":[],"jobs":[null],"held":[]}` + "\n",
-		`{"creating":[],"jobs":[{"pid":1}],"held":[]}` + "\n",
-		`{"creating":[],"jobs":[{"created":2}],"held":[]}` + "\n",
-		`{"creating":[],"jobs":[{"pid":0,"created":2}],"held":[]}` + "\n",
-		`{"creating":[],"jobs":[{"pid":1,"created":0}],"held":[]}` + "\n",
-		`{"creating":[],"jobs":[{"pid":1,"created":2,"x":3}],"held":[]}` + "\n",
-		`{"creating":[3],"jobs":[],"held":[]}` + "\n",
-		`{"creating":[],"jobs":[],"held":[0]}` + "\n",
-		`{"creating":[],"jobs":[],"held":[],"other":1}` + "\n",
-		`{"jobs":[],"creating":[],"held":[]}` + "\n",
-		`{"creating":[],"creating":[],"jobs":[],"held":[]}` + "\n",
-		`{"creating": [],"jobs":[],"held":[]}` + "\n",
-		`{"creating":[],"jobs":[],"held":[]}`,
-		`{"creating":[],"jobs":[],"held":[]}` + "\n\n",
-		`{"creating":[],"jobs":[],"held":[]}{"creating":[],"jobs":[],"held":[]}` + "\n",
+		`{"creating":[]}` + "\n",
+		`{"jobs":[]}` + "\n",
+		`{"creating":null,"jobs":[]}` + "\n",
+		`{"creating":[],"jobs":null}` + "\n",
+		`{"creating":[null],"jobs":[]}` + "\n",
+		`{"creating":[],"jobs":[null]}` + "\n",
+		`{"creating":[],"jobs":[{"pid":1}]}` + "\n",
+		`{"creating":[],"jobs":[{"created":2}]}` + "\n",
+		`{"creating":[],"jobs":[{"pid":0,"created":2}]}` + "\n",
+		`{"creating":[],"jobs":[{"pid":1,"created":0}]}` + "\n",
+		`{"creating":[],"jobs":[{"pid":1,"created":2,"x":3}]}` + "\n",
+		`{"creating":[0],"jobs":[]}` + "\n",
+		`{"creating":[3],"jobs":[]}` + "\n",
+		`{"creating":[1,1],"jobs":[]}` + "\n",
+		`{"creating":[],"jobs":[],"held":[]}` + "\n",
+		`{"creating":[],"jobs":[],"other":1}` + "\n",
+		`{"jobs":[],"creating":[]}` + "\n",
+		`{"creating":[],"creating":[],"jobs":[]}` + "\n",
+		`{"creating": [],"jobs":[]}` + "\n",
+		`{"creating":[],"jobs":[]}`,
+		`{"creating":[],"jobs":[]}` + "\n\n",
+		`{"creating":[],"jobs":[]}{"creating":[],"jobs":[]}` + "\n",
 	} {
 		if lv, err := parseLive([]byte(bad)); err == nil {
 			t.Errorf("parseLive(%q): %+v", bad, lv)

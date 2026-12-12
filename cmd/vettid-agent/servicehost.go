@@ -87,7 +87,7 @@ type serviceHost struct {
 	Protectors *pairing.Protectors
 	// Slots is the service's run slots, which the live query reads
 	// (*runslots.Slots on Windows). With none, the live query answers an
-	// error, so the elevated sweep ends and clears nothing.
+	// error, so the elevated sweep ends nothing.
 	Slots liveSlots
 	// pairOptions adjusts a pairing's options (tests).
 	pairOptions func(*pairing.Options)
@@ -626,14 +626,12 @@ type liveSlots interface {
 
 // liveAnswer is the live query's answer (AGENT-SEPARATE-ACCOUNT §3, the
 // elevated status and repair sweep): the slots with a create in
-// progress, the processes of every live run's job by id and creation
-// time (a FILETIME as one number), and the slots held out of use for a
-// record a crash left. Its form is chosen here; every field is always
-// there.
+// progress and the processes of every live run's job by id and
+// creation time (a FILETIME as one number). Its form is chosen here;
+// every field is always there.
 type liveAnswer struct {
 	Creating []int     `json:"creating"`
 	Jobs     []liveJob `json:"jobs"`
-	Held     []int     `json:"held"`
 }
 
 type liveJob struct {
@@ -644,7 +642,7 @@ type liveJob struct {
 // live answers the elevated sweep's live query with one line of JSON
 // (liveAnswer) and exit 0, or the reason and exit 1: with no run slots
 // (the answer would be a guess) or when the slots' jobs cannot all be
-// read. The sweep then ends nothing and clears nothing.
+// read. The sweep then ends nothing.
 func (h *serviceHost) live(rw io.ReadWriter) {
 	out := &consoleWriter{w: rw}
 	if _, err := channel.ReadRequest(rw); err != nil {
@@ -663,15 +661,12 @@ func (h *serviceHost) live(rw io.ReadWriter) {
 		out.exit(1)
 		return
 	}
-	ans := liveAnswer{Creating: []int{}, Jobs: []liveJob{}, Held: []int{}}
+	ans := liveAnswer{Creating: []int{}, Jobs: []liveJob{}}
 	if a.Creating != nil {
 		ans.Creating = a.Creating
 	}
 	if a.Jobs != nil {
 		ans.Jobs = a.Jobs
-	}
-	if a.Held != nil {
-		ans.Held = a.Held
 	}
 	b, err := json.Marshal(ans)
 	if err != nil {

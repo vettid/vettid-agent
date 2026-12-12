@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sort"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -15,12 +13,11 @@ import (
 	"github.com/vettid/vettid-agent/internal/runslots"
 )
 
-// Recorder is the slots' durable records, as the sweep reads and clears
-// them (runslots.Records).
+// Recorder is the slots' records, as the sweep reads them
+// (runslots.Records): only the key marks. The sweep clears no crash
+// record; the service resolves those.
 type Recorder interface {
-	Has(slot int) (bool, error)
 	Marked(slot int) (bool, error)
-	Clear(slot int) error
 }
 
 // Config is what one sweep needs.
@@ -32,12 +29,9 @@ type Config struct {
 	// the service stopped; any other state, or an answer that cannot be
 	// read, is an error.
 	Live func() (Live, error)
-	// Records is the slots' records; nil if there is no records folder.
+	// Records is the slots' records, for their key marks; nil if there
+	// is no records folder.
 	Records Recorder
-	// CreateWait and CreateTries bound the wait for a create the service
-	// reports in progress (chosen: 1 s, 10 times).
-	CreateWait  time.Duration
-	CreateTries int
 }
 
 // Found is a process the sweep reports: its id, image and session, its
@@ -52,9 +46,12 @@ type Found struct {
 
 // Report is what a sweep did and found.
 type Report struct {
-	// NoDebug: SeDebugPrivilege could not be enabled; nothing was opened,
-	// ended or cleared, and every slot with a record stays out of use.
+	// NoDebug: SeDebugPrivilege could not be enabled; nothing was opened
+	// or ended.
 	NoDebug bool
+	// LiveErr is why the service's live answer could not be read, when it
+	// could not: nothing was ended that the answer would decide.
+	LiveErr string
 	// Listed is how many processes were looked at.
 	Listed int
 	// Ended: a runner's processes outside every live job, ended by the
@@ -74,8 +71,6 @@ type Report struct {
 	// Unidentified: processes whose owner and token user could both not
 	// be read. Left alone.
 	Unidentified []Found
-	// Cleared is the slots whose crash record was cleared.
-	Cleared []int
 	// Kept is why each slot stays out of use, for the slots that do.
 	Kept map[int]string
 	// Marked is the slots that carry a key mark (only the repair clears
@@ -87,10 +82,11 @@ type Report struct {
 }
 
 // Degraded says whether the sweep left something undone: it could not
-// run with SeDebugPrivilege, a slot stays out of use, a slot carries a
-// key mark or its mark could not be read, or a process was left alone.
+// run with SeDebugPrivilege, the live answer could not be read, a slot
+// stays out of use, a slot carries a key mark or its mark could not be
+// read, or a process was left alone.
 func (r Report) Degraded() bool {
-	return r.NoDebug || len(r.Kept) > 0 || len(r.Marked) > 0 || len(r.MarkUnread) > 0 ||
+	return r.NoDebug || r.LiveErr != "" || len(r.Kept) > 0 || len(r.Marked) > 0 || len(r.MarkUnread) > 0 ||
 		len(r.NotEnded) > 0 || len(r.Unsure) > 0 || len(r.Unidentified) > 0
 }
 
@@ -119,18 +115,15 @@ const endWait = 5000 // ms
 // report.
 func Sweep(c Config) (Report, error) {
 	var rep Report
-	slots := slotsOf(c.Runners)
 	if err := debugOn(); err != nil {
 		rep.NoDebug = true
-		for _, s := range slots {
-			if has, _ := hasRecord(c.Records, s); has {
-				rep.keep(s, "SeDebugPrivilege could not be enabled, so its record is not cleared")
-			}
-		}
-		marked(c.Records, slots, &rep)
+		marked(c.Records, &rep)
 		return rep, nil
 	}
 	live, lerr := c.Live()
+	if lerr != nil {
+		rep.LiveErr = lerr.Error()
+	}
 	ids, err := listProcesses()
 	if err != nil {
 		return rep, fmt.Errorf("listing the processes: %w", err)
@@ -160,6 +153,9 @@ func Sweep(c Config) (Report, error) {
 	}
 	if len(again) > 0 {
 		live2, lerr2 := c.Live()
+		if lerr2 != nil && rep.LiveErr == "" {
+			rep.LiveErr = lerr2.Error()
+		}
 		for _, p := range again {
 			switch Decide(p.Proc, live2, lerr2 == nil, true) {
 			case End:
@@ -172,8 +168,7 @@ func Sweep(c Config) (Report, error) {
 			}
 		}
 	}
-	clearRecords(c, slots, &rep)
-	marked(c.Records, slots, &rep)
+	marked(c.Records, &rep)
 	return rep, nil
 }
 
@@ -204,33 +199,14 @@ func keepProc(p *proc, lerr error, rep *Report) {
 // maxSlot is the highest slot number.
 const maxSlot = runslots.Count
 
-func slotsOf(runners map[string]int) []int {
-	seen := map[int]bool{}
-	var out []int
-	for _, s := range runners {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	sort.Ints(out)
-	return out
-}
-
-func hasRecord(r Recorder, slot int) (bool, error) {
-	if r == nil {
-		return false, nil
-	}
-	return r.Has(slot)
-}
-
-// marked reports each slot's key mark: a mark found, or a mark that
-// could not be read (taken as marked).
-func marked(r Recorder, slots []int, rep *Report) {
+// marked reports each of the pairing's slots' key mark, whether or not
+// its runner account is there: a mark found, or a mark that could not be
+// read (taken as marked).
+func marked(r Recorder, rep *Report) {
 	if r == nil {
 		return
 	}
-	for _, s := range slots {
+	for s := 1; s <= maxSlot; s++ {
 		m, err := r.Marked(s)
 		switch {
 		case err != nil:
@@ -241,78 +217,6 @@ func marked(r Recorder, slots []int, rep *Report) {
 		case m:
 			rep.Marked = append(rep.Marked, s)
 		}
-	}
-}
-
-// clearRecords clears each slot's crash record once nothing of that slot
-// is left: no process of its runner was left unended or unsure, and no
-// process at all is unidentified. A record is cleared only while the
-// service cannot be writing it: the service manager reports the service
-// stopped, or the service holds that slot out of use for its record
-// (Live.Held). A slot the service reports creating is waited for; a slot
-// it reports in use or free holds the service's own record, which is
-// left alone.
-func clearRecords(c Config, slots []int, rep *Report) {
-	for _, s := range slots {
-		has, err := hasRecord(c.Records, s)
-		if err != nil {
-			rep.keep(s, "its record could not be read: "+err.Error())
-			continue
-		}
-		if !has {
-			continue
-		}
-		if _, kept := rep.Kept[s]; kept {
-			continue // what keeps it is already said
-		}
-		held, creating, err := waitHeld(c, s)
-		switch {
-		case err != nil:
-			rep.keep(s, "which runs are live could not be read from the service, so its record is not cleared: "+err.Error())
-			continue
-		case creating:
-			rep.keep(s, "the service still reports a run starting in it")
-			continue
-		case !held:
-			continue // the service's own record, of a run it holds
-		}
-		if has, err := hasRecord(c.Records, s); err != nil {
-			rep.keep(s, "its record could not be read: "+err.Error())
-			continue
-		} else if !has {
-			continue // the service resolved it meanwhile
-		}
-		if err := c.Records.Clear(s); err != nil {
-			rep.keep(s, "its record could not be cleared: "+err.Error())
-			continue
-		}
-		rep.Cleared = append(rep.Cleared, s)
-	}
-}
-
-// waitHeld reads the live answer until slot's create is no longer in
-// progress, within the configured tries: held says its record may be
-// cleared (Live.held), creating that its create is still in progress.
-func waitHeld(c Config, slot int) (held, creating bool, err error) {
-	tries := c.CreateTries
-	if tries < 1 {
-		tries = 1
-	}
-	for i := 0; ; i++ {
-		lv, err := c.Live()
-		if err != nil {
-			return false, false, err
-		}
-		if lv.held(slot) {
-			return true, false, nil
-		}
-		if !lv.creating(slot) {
-			return false, false, nil
-		}
-		if i+1 >= tries {
-			return false, true, nil
-		}
-		time.Sleep(c.CreateWait)
 	}
 }
 

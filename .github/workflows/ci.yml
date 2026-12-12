@@ -245,7 +245,7 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestLiveHeld; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The service's live query from its own run slots, with a run's
@@ -260,7 +260,7 @@ jobs:
         run: |
           set -o pipefail
           go test -count=1 -v ./internal/sweep | tee "$RUNNER_TEMP/sweep.txt"
-          for t in TestIdentify TestDecide TestLiveHeld TestSweepEndsLeftovers TestSweepWithoutDebug TestSweepRecords \
+          for t in TestIdentify TestDecide TestSweepEndsLeftovers TestSweepWithoutDebug TestSweepMarks \
                    TestSweepLiveFailsAndKeeps TestSweepCountsUnidentified; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/sweep.txt" || { echo "::error::$t did not pass"; exit 1; }
           done

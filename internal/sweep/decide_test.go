@@ -65,24 +65,3 @@ func TestDecide(t *testing.T) {
 		}
 	}
 }
-
-// A record may be cleared only with the service stopped, or for a slot
-// the service holds out of use for its record.
-func TestLiveHeld(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		l    Live
-		slot int
-		want bool
-	}{
-		{"stopped", Live{Stopped: true}, 1, true},
-		{"held", Live{Held: []int{2}}, 2, true},
-		{"another slot held", Live{Held: []int{2}}, 1, false},
-		{"creating", Live{Creating: []int{1}}, 1, false},
-		{"running, nothing held", Live{}, 1, false},
-	} {
-		if got := c.l.held(c.slot); got != c.want {
-			t.Errorf("%s: held(%d) = %v, want %v", c.name, c.slot, got, c.want)
-		}
-	}
-}

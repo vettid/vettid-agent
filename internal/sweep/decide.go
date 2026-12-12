@@ -2,10 +2,10 @@
 // Windows (AGENT-SEPARATE-ACCOUNT §3, the elevated status and repair
 // sweep; AGENT-PLAN A3.10c): run as an elevated administrator, it ends
 // every process of the pairing's runner accounts that is outside every
-// live run's job, clears a crash's "launcher being created" record once
-// that slot's leftover processes are ended, and reports what it did and
-// what keeps a slot out of use. It fails closed: a process it cannot
-// identify or cannot end is left alone, and the slots stay out of use.
+// live run's job, and reports what it did, the slots' key marks and what
+// keeps a slot out of use. It fails closed: a process it cannot identify
+// or cannot end is left alone, and the slots stay out of use. It clears
+// no crash record: the service resolves those.
 //
 // This file is the decision, apart from Windows, so it is tested on its
 // own.
@@ -60,35 +60,18 @@ type Job struct {
 	Created uint64
 }
 
-// Live is the service's answer: the slots with a create in progress,
-// the processes of every live run's job, and the slots it holds out of
-// use for a record a crash left. Stopped says the service manager
-// reports the service stopped: then no job is live, nothing is being
-// created, and no record is being written.
+// Live is the service's answer: the slots with a create in progress and
+// the processes of every live run's job. Stopped says the service
+// manager reports the service stopped: then no job is live and nothing
+// is being created.
 type Live struct {
 	Creating []int
 	Jobs     []Job
-	Held     []int
 	Stopped  bool
 }
 
 func (l Live) creating(slot int) bool {
 	for _, s := range l.Creating {
-		if s == slot {
-			return true
-		}
-	}
-	return false
-}
-
-// held says whether slot's record may be cleared: the service is
-// stopped, or it holds the slot out of use for that record, so it writes
-// no record there until it reads that one gone.
-func (l Live) held(slot int) bool {
-	if l.Stopped {
-		return true
-	}
-	for _, s := range l.Held {
 		if s == slot {
 			return true
 		}

@@ -51,7 +51,7 @@ func TestHostLiveJobFromSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 	text, code := askLive(t, th)
-	if code != 0 || strings.TrimSpace(text) != `{"creating":[],"jobs":[{"pid":4321,"created":133000000000000001}],"held":[]}` {
+	if code != 0 || strings.TrimSpace(text) != `{"creating":[],"jobs":[{"pid":4321,"created":133000000000000001}]}` {
 		t.Fatalf("live with a run started: %d %q", code, text)
 	}
 	lv, err := parseLive([]byte(text))

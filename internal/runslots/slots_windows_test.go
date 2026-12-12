@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -938,31 +937,5 @@ func TestLive(t *testing.T) {
 	// A lease already done cannot mark a start.
 	if err := l1.Started(run); err == nil {
 		t.Error("a done lease marked a start")
-	}
-}
-
-// A slot out of use for a record a crash left is held: Live lists it, so
-// the sweep may clear that record (the service writes none there). A
-// free slot is not held; once the record is gone and Tidy has read that,
-// neither is.
-func TestLiveHeld(t *testing.T) {
-	c := config(t)
-	r := records(t, c)
-	if err := r.Creating(1); err != nil {
-		t.Fatal(err)
-	}
-	s := open(t, c)
-	wantState(t, s, 1, OutOfUse)
-	lv, err := s.Live()
-	if err != nil || !slices.Equal(lv.Held, []int{1}) || len(lv.Creating) != 0 {
-		t.Fatalf("Live with slot 1's record unresolved: %+v, %v", lv, err)
-	}
-	if err := r.Clear(1); err != nil {
-		t.Fatal(err)
-	}
-	s.Tidy()
-	wantState(t, s, 1, Free)
-	if lv, err := s.Live(); err != nil || len(lv.Held) != 0 {
-		t.Errorf("Live once the record is gone: %+v, %v", lv, err)
 	}
 }

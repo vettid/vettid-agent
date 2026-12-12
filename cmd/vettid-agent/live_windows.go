@@ -34,7 +34,7 @@ func (l slotsLive) LiveJobs() (liveAnswer, error) {
 	if err != nil {
 		return liveAnswer{}, err
 	}
-	a := liveAnswer{Creating: lv.Creating, Held: lv.Held}
+	a := liveAnswer{Creating: lv.Creating}
 	for _, j := range lv.Jobs {
 		a.Jobs = append(a.Jobs, liveJob{PID: j.PID, Created: j.Created})
 	}
@@ -158,8 +158,9 @@ func queryLive(n string) (sweep.Live, error) {
 
 // parseLive reads the live query's answer: exactly the line the service
 // writes (json.Marshal of a liveAnswer and a newline), with every field
-// present and no null, each slot 1 to runslots.Count and each job
-// process a non-zero id and creation time. Anything else is an error.
+// present and no null, each slot 1 to runslots.Count, listed once, and
+// each job process a non-zero id and creation time. Anything else is an
+// error.
 func parseLive(b []byte) (sweep.Live, error) {
 	bad := func(why string) (sweep.Live, error) {
 		return sweep.Live{}, fmt.Errorf("the service's answer cannot be read: %s", why)
@@ -174,15 +175,18 @@ func parseLive(b []byte) (sweep.Live, error) {
 	if err := d.Decode(&a); err != nil {
 		return bad(err.Error())
 	}
-	if a.Creating == nil || a.Jobs == nil || a.Held == nil {
+	if a.Creating == nil || a.Jobs == nil {
 		return bad("a field is missing or null")
 	}
-	for _, list := range [][]int{a.Creating, a.Held} {
-		for _, s := range list {
-			if s < 1 || s > runslots.Count {
-				return bad("a slot number out of range")
-			}
+	seen := map[int]bool{}
+	for _, s := range a.Creating {
+		if s < 1 || s > runslots.Count {
+			return bad("a slot number out of range")
 		}
+		if seen[s] {
+			return bad("a slot listed twice")
+		}
+		seen[s] = true
 	}
 	for _, j := range a.Jobs {
 		if j.PID == 0 || j.Created == 0 {
@@ -194,7 +198,7 @@ func parseLive(b []byte) (sweep.Live, error) {
 	if want, err := json.Marshal(a); err != nil || !bytes.Equal(line, want) {
 		return bad("it is not in the form the service writes")
 	}
-	lv := sweep.Live{Creating: a.Creating, Held: a.Held}
+	lv := sweep.Live{Creating: a.Creating}
 	for _, j := range a.Jobs {
 		lv.Jobs = append(lv.Jobs, sweep.Job{PID: j.PID, Created: j.Created})
 	}
@@ -204,11 +208,12 @@ func parseLive(b []byte) (sweep.Live, error) {
 // statusSweep is the elevated status's sweep of pairing n
 // (AGENT-SEPARATE-ACCOUNT §3, the elevated status and repair sweep): run
 // only from an elevated process, it ends the runner processes outside
-// every live job and clears a crash's record, and reports it. It returns
-// 1 when the sweep left something undone (a slot out of use, a key mark,
-// a process left alone, a runner account missing) or could not run, 0
-// otherwise. With no runner account it does nothing; not elevated, it
-// says the sweep did not run.
+// every live job and reports it, with the slots' key marks. It returns
+// 1 when the sweep left something undone (the live answer unread, a
+// slot out of use, a key mark, a process left alone, a runner account
+// missing) or could not run, 0 otherwise. With no runner account and no
+// records folder it does nothing; not elevated, it says the sweep did
+// not run.
 func statusSweep(n string, stdout, stderr io.Writer) int {
 	elevated := windows.GetCurrentProcessToken().IsElevated()
 	notSwept := func() int {
@@ -216,10 +221,8 @@ func statusSweep(n string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	cfg := sweep.Config{
-		Runners:     map[string]int{},
-		Live:        func() (sweep.Live, error) { return queryLive(n) },
-		CreateWait:  time.Second,
-		CreateTries: 10,
+		Runners: map[string]int{},
+		Live:    func() (sweep.Live, error) { return queryLive(n) },
 	}
 	var missing []int
 	for slot := 1; slot <= runslots.Count; slot++ {
@@ -237,18 +240,19 @@ func statusSweep(n string, stdout, stderr io.Writer) int {
 		}
 		cfg.Runners[sid.String()] = slot
 	}
-	if len(cfg.Runners) == 0 {
-		return 0 // no runner accounts: runs in separate accounts are not set up
-	}
-	if !elevated {
-		return notSwept()
-	}
 	dir, err := recordsDir(n)
 	if err != nil {
 		fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", err)
 		return 1
 	}
-	if _, err := os.Lstat(dir); err == nil {
+	_, lerr := os.Lstat(dir)
+	if len(cfg.Runners) == 0 && errors.Is(lerr, os.ErrNotExist) {
+		return 0 // no runner account and no records: runs in separate accounts are not set up
+	}
+	if !elevated {
+		return notSwept()
+	}
+	if lerr == nil {
 		recs, err := runslots.NewRecords(dir, stubService(n))
 		if err != nil {
 			fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", err)
@@ -256,8 +260,8 @@ func statusSweep(n string, stdout, stderr io.Writer) int {
 		}
 		defer recs.Close()
 		cfg.Records = recs
-	} else if !errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", err)
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", lerr)
 		return 1
 	}
 	rep, err := sweep.Sweep(cfg)
@@ -278,7 +282,10 @@ func statusSweep(n string, stdout, stderr io.Writer) int {
 func writeSweep(w io.Writer, r sweep.Report, missing []int) {
 	fmt.Fprintln(w, "Runner processes (elevated sweep):")
 	if r.NoDebug {
-		fmt.Fprintln(w, "  SeDebugPrivilege could not be enabled, so no process was opened, ended or cleared.")
+		fmt.Fprintln(w, "  SeDebugPrivilege could not be enabled, so no process was opened or ended.")
+	}
+	if r.LiveErr != "" {
+		fmt.Fprintf(w, "  Which runs are live could not be read from the service (%s), so nothing that depends on it was ended.\n", r.LiveErr)
 	}
 	proc := func(f sweep.Found) string {
 		s := fmt.Sprintf("process %d (%s, session %d", f.PID, f.Image, f.Session)
@@ -301,9 +308,6 @@ func writeSweep(w io.Writer, r sweep.Report, missing []int) {
 	}
 	for _, f := range r.Unidentified {
 		fmt.Fprintf(w, "  Left alone %s: %s.\n", proc(f), f.Why)
-	}
-	for _, s := range r.Cleared {
-		fmt.Fprintf(w, "  Cleared slot %d's record of a run that was starting when the service stopped.\n", s)
 	}
 	for _, s := range sortedKeys(r.Kept) {
 		fmt.Fprintf(w, "  Slot %d stays out of use: %s.\n", s, r.Kept[s])
