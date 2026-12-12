@@ -124,8 +124,9 @@ func TestRunnerAccount(t *testing.T) {
 	if err := CheckLogon(n, 1, pw); err != nil {
 		t.Errorf("CheckLogon with the runner's password: %v", err)
 	}
-	if err := CheckLogon(n, 1, []byte("not-the-password-1A!")); err == nil {
-		t.Error("CheckLogon with a wrong password: no error")
+	var le *LogonError
+	if err := CheckLogon(n, 1, []byte("not-the-password-1A!")); !errors.As(err, &le) || le.Code != 1326 || !le.Lasting() {
+		t.Errorf("CheckLogon with a wrong password: %v, want a lasting wrong-password refusal (1326)", err)
 	}
 
 	t.Run("not made twice", func(t *testing.T) {

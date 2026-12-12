@@ -108,7 +108,10 @@ func TestHostRunners(t *testing.T) {
 		"one password":    {pws[0]},
 		"three passwords": {pws[0], pws[1], pws[0]},
 		"an empty one":    {pws[0], {}},
-		"an overlong one": {pws[0], make([]byte, maxRunnerPassword+1)},
+		"an overlong one": {pws[0], []byte(strings.Repeat("a", maxRunnerPassword+1))},
+		"a space":         {pws[0], []byte("Aa1! with a space")},
+		"a control byte":  {pws[0], []byte("Aa1!" + string(rune(10)))},
+		"a non-ASCII one": {pws[0], []byte("Aa1!é")},
 	} {
 		stored = nil
 		text, code := askRunners(t, th, bad)

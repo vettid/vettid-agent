@@ -981,7 +981,8 @@ func TestPrivateStore(t *testing.T) {
 		t.Fatalf("OpenPrivateStore: %v", err)
 	}
 	defer s.Close()
-	if got, want := pathList(t, dir), sddlNorm(t, PrivateList(svc)); got != want {
+	// The list pinned as a literal, not built by PrivateList.
+	if got, want := pathList(t, dir), sddlNorm(t, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;"+svc+")"); got != want {
 		t.Errorf("the folder's list: %s, want %s", got, want)
 	}
 	if strings.Contains(PrivateList(svc), ";BA)") {

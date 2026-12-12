@@ -80,8 +80,11 @@ func OpenRunnerPassword(blob []byte) ([]byte, error) {
 	}
 	if err != nil {
 		var e windows.Errno
-		if errors.As(err, &e) && (e == windows.ERROR_INVALID_DATA || e == windows.Errno(0x80090005)) {
-			return nil, ErrRunnerPWRefused // NTE_BAD_DATA, or its integrity check failed
+		if errors.As(err, &e) && (e == windows.ERROR_INVALID_DATA || e == windows.Errno(0x80090005) || e == windows.ERROR_PASSWORD_RESTRICTION) {
+			// Its integrity check failed, NTE_BAD_DATA, or other entropy
+			// (ERROR_PASSWORD_RESTRICTION), as the DPAPI protector reads
+			// them.
+			return nil, ErrRunnerPWRefused
 		}
 		return nil, fmt.Errorf("Windows (DPAPI) could not open the stored runner password: %w", err)
 	}

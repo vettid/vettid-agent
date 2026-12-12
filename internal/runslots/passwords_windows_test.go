@@ -10,9 +10,11 @@ import (
 	"testing"
 )
 
-// The passwords' store: a password stored for a slot opens again (also
-// after the folder is reopened), its file holds no copy in the clear, a
-// refusal mark is kept until a new password is stored, and a bad slot is
+// The passwords' store: both passwords stored as one generation open
+// again (also after the folder is reopened); the file holds neither in
+// the clear; the marks of a generation (attempt, refused) are read back,
+// and a new generation starts with none and removes the old ones; a
+// wrong count, a bad slot or generation, and an altered file are
 // refused.
 func TestPasswords(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "runners")
@@ -21,17 +23,29 @@ func TestPasswords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := p.Get(1); ok || err != nil {
-		t.Fatalf("Get with nothing stored: %v, %v", ok, err)
+	if _, ok, err := p.Load(); ok || err != nil {
+		t.Fatalf("Load with nothing stored: %v, %v", ok, err)
 	}
-	pw := []byte("Aa1!-a-throwaway-test-password")
-	if err := p.Set(1, pw); err != nil {
+	pws := [][]byte{[]byte("Aa1!-first-test-password"), []byte("Bb2@-second-test-password")}
+	if err := p.Set(pws[:1]); err == nil {
+		t.Error("Set with one password: no error")
+	}
+	if err := p.Set(pws); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, "slot1.password")); err != nil || bytes.Contains(b, pw) {
-		t.Fatalf("the stored file: holds the password in the clear %v, %v", bytes.Contains(b, pw), err)
+	b, err := os.ReadFile(filepath.Join(dir, passwordsFile))
+	if err != nil || bytes.Contains(b, pws[0]) || bytes.Contains(b, pws[1]) {
+		t.Fatalf("the stored file: holds a password in the clear, or %v", err)
 	}
-	if err := p.Refuse(1, "the runner account refused its stored password"); err != nil {
+	s, ok, err := p.Load()
+	if err != nil || !ok {
+		t.Fatalf("Load: %v, %v", ok, err)
+	}
+	gen := s.Generation
+	if err := p.Begin(gen, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Refuse(gen, 1, "the runner account refused its stored password"); err != nil {
 		t.Fatal(err)
 	}
 	p.Close()
@@ -41,29 +55,69 @@ func TestPasswords(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	got, ok, err := p.Get(1)
-	if err != nil || !ok || !bytes.Equal(got, pw) {
-		t.Fatalf("Get after reopening: %v, %v (same bytes %v)", ok, err, bytes.Equal(got, pw))
+	s, ok, err = p.Load()
+	if err != nil || !ok || s.Generation != gen {
+		t.Fatalf("Load after reopening: %v, %v, generation %q (was %q)", ok, err, s.Generation, gen)
 	}
-	clear(got)
-	if why, refused, err := p.Refused(1); err != nil || !refused || !strings.Contains(why, "refused") {
-		t.Errorf("the refusal mark after reopening: %q %v %v", why, refused, err)
+	for i, want := range pws {
+		got, err := s.Open(i + 1)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("slot %d's password: %v (the same bytes %v)", i+1, err, bytes.Equal(got, want))
+		}
+		clear(got)
 	}
-	if _, refused, err := p.Refused(2); refused || err != nil {
-		t.Errorf("slot 2's mark: %v %v", refused, err)
+	if m, why, err := p.MarkOf(gen, 1); m != Refused || !strings.Contains(why, "refused") || err != nil {
+		t.Errorf("slot 1's mark: %v %q %v", m, why, err)
 	}
-	if err := p.Set(1, []byte("Bb2@-another-test-password")); err != nil {
+	if m, _, err := p.MarkOf(gen, 2); m != Attempted || err != nil {
+		t.Errorf("slot 2's mark (a leftover attempt): %v %v", m, err)
+	}
+	if err := p.End(gen, 2); err != nil {
 		t.Fatal(err)
 	}
-	if _, refused, err := p.Refused(1); refused || err != nil {
-		t.Errorf("the mark after a new password: %v %v", refused, err)
+	if m, _, err := p.MarkOf(gen, 2); m != NotTried || err != nil {
+		t.Errorf("slot 2's mark after End: %v %v", m, err)
 	}
+	if err := p.Begin(gen, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new generation: no marks, and the old ones are gone.
+	if err := p.Set([][]byte{[]byte("Cc3#-third"), []byte("Dd4$-fourth")}); err != nil {
+		t.Fatal(err)
+	}
+	s2, _, err := p.Load()
+	if err != nil || s2.Generation == gen {
+		t.Fatalf("a new generation: %q (was %q), %v", s2.Generation, gen, err)
+	}
+	for slot := 1; slot <= Count; slot++ {
+		if m, _, err := p.MarkOf(s2.Generation, slot); m != NotTried || err != nil {
+			t.Errorf("slot %d's mark in the new generation: %v %v", slot, m, err)
+		}
+		for _, kind := range []string{"attempt", "refused"} {
+			if _, err := os.Stat(filepath.Join(dir, markName(gen, slot, kind))); !os.IsNotExist(err) {
+				t.Errorf("the old generation's %s mark for slot %d: %v", kind, slot, err)
+			}
+		}
+	}
+
 	for _, slot := range []int{0, 3} {
-		if err := p.Set(slot, pw); err == nil {
-			t.Errorf("Set slot %d: no error", slot)
+		if _, err := s2.Open(slot); err == nil {
+			t.Errorf("Open slot %d: no error", slot)
 		}
-		if _, _, err := p.Get(slot); err == nil {
-			t.Errorf("Get slot %d: no error", slot)
+		if err := p.Begin(s2.Generation, slot); err == nil {
+			t.Errorf("Begin slot %d: no error", slot)
 		}
+	}
+	if err := p.Begin("not-a-generation", 1); err == nil {
+		t.Error("Begin with a bad generation: no error")
+	}
+
+	// An altered file is refused, not read.
+	if err := os.WriteFile(filepath.Join(dir, passwordsFile), append(b, ' '), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.Load(); err == nil {
+		t.Error("an altered passwords' file loaded")
 	}
 }

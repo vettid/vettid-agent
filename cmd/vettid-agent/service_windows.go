@@ -158,12 +158,14 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// The run slots and runner passwords, before any client is served:
-	// the live query answers from these slots (none when a password is
-	// missing, and then it answers that it cannot say).
+	// the live query answers from these slots, in which a slot with no
+	// usable password is out of use (with none, it answers that it
+	// cannot say).
 	ss := openSlots(s.name, dir, channel.ServiceAccount(s.name), logger)
 	defer ss.Close()
 	h := hostWithSlots(dir, cfg, logger, ss)
-	go ss.tidyWhileOutOfUse(ctx, tidyEvery)
+	stopTick := ss.startTick(ctx, tidyEvery)
+	defer stopTick() // before ss.Close: the tick ends first
 	stopped := make(chan struct{})
 	defer close(stopped)
 	go func() {

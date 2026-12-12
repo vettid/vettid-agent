@@ -26,45 +26,6 @@ type Request struct {
 	Relay string `json:"relay,omitempty"`
 }
 
-// RunnersRequest is the runners op's request (OpRunners): the runner
-// passwords, slot 1 then slot 2. Its own type keeps Request comparable.
-type RunnersRequest struct {
-	Runners [][]byte `json:"runners"`
-}
-
-// SendRunners writes r as one line, and zeroes the bytes it wrote from
-// (they hold the passwords).
-func SendRunners(w io.Writer, r RunnersRequest) error {
-	b, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
-	b = append(b, 10)
-	_, err = w.Write(b)
-	clear(b)
-	return err
-}
-
-// ReadRunners reads a client's RunnersRequest (the service's side); the
-// caller clears the passwords.
-func ReadRunners(r io.Reader) (RunnersRequest, error) {
-	var req RunnersRequest
-	line, err := readConsoleLine(r)
-	if err != nil {
-		return req, err
-	}
-	defer clear(line)
-	d := json.NewDecoder(bytes.NewReader(line))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&req); err != nil {
-		for _, pw := range req.Runners {
-			clear(pw)
-		}
-		return RunnersRequest{}, ErrBadHello
-	}
-	return req, nil
-}
-
 // maxConsoleLine bounds one line of the exchange.
 const maxConsoleLine = 64 << 10
 

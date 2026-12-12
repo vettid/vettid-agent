@@ -28,7 +28,6 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/mcp"
-	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runner"
 )
 
@@ -506,16 +505,28 @@ func TestServiceEndToEnd(t *testing.T) {
 				clear(pw)
 			}
 		}()
-		// Without passwords the service holds no slots, and says so.
+		// Without passwords the service opens its slots, each out of use,
+		// and says so.
 		startByMember(t, in)
 		rc, out, errOut := runAs(t, nil, "status", "--name", in.n)
-		if !strings.Contains(out, "Runs: not set up: no runner passwords are stored yet.") {
+		if !strings.Contains(out, "Run slot 1: out of use: no runner passwords are stored yet.") ||
+			!strings.Contains(out, "Run slot 2: out of use: no runner passwords are stored yet.") {
 			t.Fatalf("status before the passwords: exit %d, stdout %q, stderr %q", rc, out, errOut)
 		}
+		// Neither the answer nor the error is printed if one held a
+		// password: only which slot's it held.
 		answer, err := sendRunners(in.n, pws)
-		if err != nil || strings.Contains(answer, string(pws[0])) || strings.Contains(answer, string(pws[1])) {
-			t.Fatalf("sendRunners: %q, %v (holds a password: %v)", answer, err,
-				strings.Contains(answer, string(pws[0])) || strings.Contains(answer, string(pws[1])))
+		errText := ""
+		if err != nil {
+			errText = err.Error()
+		}
+		for i, pw := range pws {
+			if strings.Contains(answer, string(pw)) || strings.Contains(errText, string(pw)) {
+				t.Fatalf("sendRunners: the answer or its error holds slot %d's password", i+1)
+			}
+		}
+		if err != nil {
+			t.Fatalf("sendRunners: %v", err)
 		}
 		// The passwords' folder: SYSTEM and the service only, no
 		// Administrators entry, so even this elevated administrator can't
@@ -525,8 +536,10 @@ func TestServiceEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := runfolders.PrivateList(in.sid); !strings.Contains(sd.String(), want) || strings.Contains(sd.String(), ";BA)") {
-			t.Errorf("the passwords' folder: %s, want the list %s", sd.String(), want)
+		// The list pinned as a literal, compared whole.
+		_, dacl, _ := strings.Cut(sd.String(), "D:")
+		if want := "P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + in.sid + ")"; dacl != want {
+			t.Errorf("the passwords' folder's list: D:%s, want D:%s", dacl, want)
 		}
 		// Opened without FILE_FLAG_BACKUP_SEMANTICS (which Go's own open
 		// passes, so a token holding the backup privilege reads anything):
@@ -565,7 +578,7 @@ func TestServiceEndToEnd(t *testing.T) {
 		in.stop(t)
 		startByMember(t, in)
 		_, out, _ = runAs(t, nil, "status", "--name", in.n)
-		if !strings.Contains(out, "Run slot 1: free.") || !strings.Contains(out, "Run slot 2: out of use:") || !strings.Contains(out, "refused its stored password") {
+		if !strings.Contains(out, "Run slot 1: free.") || !strings.Contains(out, "Run slot 2: out of use:") || !strings.Contains(out, "refused its stored password (a wrong password); an administrator stores a new pair.") {
 			t.Errorf("status with slot 2's password refused: %q", out)
 		}
 		after1 := badPasswordCount(t, name2)

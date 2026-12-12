@@ -601,6 +601,13 @@ func (h *serviceHost) runners(rw io.ReadWriter) {
 			out.exit(1)
 			return
 		}
+		for _, c := range pw {
+			if c < 0x21 || c > 0x7e {
+				fmt.Fprintf(out, "Slot %d's runner password must be printable ASCII, without spaces.\n", i+1)
+				out.exit(1)
+				return
+			}
+		}
 	}
 	if err := h.SetRunners(req.Runners); err != nil {
 		fmt.Fprintln(out, "The runner passwords could not be stored:", err)

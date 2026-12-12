@@ -178,6 +178,8 @@ func overlap(a, b string) bool {
 
 // Close releases the slots' folders and the records' folder.
 func (s *Slots) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var errs []error
 	for _, sl := range s.slots {
 		if sl != nil {
@@ -341,7 +343,7 @@ func (s *Slots) tidy(sl *slot, end bool) {
 			sl.refusal, sl.lateRefusal = nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
 		}
 	}
-	if len(pending) > 0 || sl.keyMark != nil || sl.unusable != nil {
+	if len(pending) > 0 || sl.keyMark != nil {
 		// key/ goes at once; the other folders wait for what is pending,
 		// or, under a mark, for the repair.
 		if err := sl.folders.ClearKey(); err != nil {
@@ -357,9 +359,15 @@ func (s *Slots) tidy(sl *slot, end bool) {
 		s.outOfUse(sl, errors.Join(pending...))
 		return
 	}
+	// The folders are removed even in an unusable slot: only what keeps
+	// a run's leftovers (above) holds them back.
 	if err := sl.folders.Clear(); err != nil {
 		s.markKey(sl, err)
-		s.outOfUse(sl, errors.Join(sl.keyMark, fmt.Errorf("the run folders' removal: %w", err)))
+		s.outOfUse(sl, errors.Join(sl.unusable, sl.keyMark, fmt.Errorf("the run folders' removal: %w", err)))
+		return
+	}
+	if sl.unusable != nil {
+		s.outOfUse(sl, sl.unusable)
 		return
 	}
 	sl.state, sl.reason = Free, nil

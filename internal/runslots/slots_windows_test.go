@@ -974,3 +974,31 @@ func TestUnusable(t *testing.T) {
 		t.Error("Unusable without a reason: no error")
 	}
 }
+
+// An unusable slot that also holds a crash's record: once the record is
+// gone, Tidy goes on (the run folders are removed) and only the unusable
+// reason keeps it out of use.
+func TestUnusableTidiesOn(t *testing.T) {
+	c := config(t)
+	r := records(t, c)
+	if err := r.Creating(1); err != nil {
+		t.Fatal(err)
+	}
+	s := open(t, c)
+	why := errors.New("the runner account refused its stored password")
+	if err := s.Unusable(1, why); err != nil {
+		t.Fatal(err)
+	}
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "refused its stored password") || !strings.Contains(st.Reason, "no process id") {
+		t.Errorf("slot 1 unusable with a record: %q", st.Reason)
+	}
+	if err := r.Clear(1); err != nil {
+		t.Fatal(err)
+	}
+	s.Tidy()
+	st = wantState(t, s, 1, OutOfUse)
+	if st.Reason != why.Error() {
+		t.Errorf("slot 1 once the record is gone: %q, want only %q", st.Reason, why)
+	}
+}
