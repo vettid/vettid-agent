@@ -981,8 +981,8 @@ func TestPrivateStore(t *testing.T) {
 		t.Fatalf("OpenPrivateStore: %v", err)
 	}
 	defer s.Close()
-	if got := pathList(t, dir); got != PrivateList(svc) {
-		t.Errorf("the folder's list: %s, want %s", got, PrivateList(svc))
+	if got, want := pathList(t, dir), sddlNorm(t, PrivateList(svc)); got != want {
+		t.Errorf("the folder's list: %s, want %s", got, want)
 	}
 	if strings.Contains(PrivateList(svc), ";BA)") {
 		t.Errorf("PrivateList names Administrators: %s", PrivateList(svc))
@@ -997,7 +997,7 @@ func TestPrivateStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := pathList(t, filepath.Join(dir, "slot1")); got != want {
+	if got := pathList(t, filepath.Join(dir, "slot1")); got != sddlNorm(t, want) {
 		t.Errorf("the file's list: %s, want %s", got, want)
 	}
 	if st, err := OpenStore(dir, svc); err == nil {
@@ -1014,4 +1014,16 @@ func TestPrivateStore(t *testing.T) {
 		ps.Close()
 		t.Error("a base-list folder opened as a private store")
 	}
+}
+
+// sddlNorm is an SDDL list as Windows writes it back, with its own
+// abbreviations (a well-known account, such as the built-in
+// Administrator, is written by its alias, LA).
+func sddlNorm(t *testing.T, sddl string) string {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sd.String()
 }
