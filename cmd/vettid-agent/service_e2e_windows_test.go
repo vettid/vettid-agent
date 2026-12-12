@@ -528,8 +528,16 @@ func TestServiceEndToEnd(t *testing.T) {
 		if want := runfolders.PrivateList(in.sid); !strings.Contains(sd.String(), want) || strings.Contains(sd.String(), ";BA)") {
 			t.Errorf("the passwords' folder: %s, want the list %s", sd.String(), want)
 		}
-		if _, err := os.ReadFile(filepath.Join(dir, "slot1.password")); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			t.Errorf("an elevated administrator reading a sealed password: %v, want access denied", err)
+		// Opened without FILE_FLAG_BACKUP_SEMANTICS (which Go's own open
+		// passes, so a token holding the backup privilege reads anything):
+		// only the file's list decides.
+		p, _ := windows.UTF16PtrFromString(filepath.Join(dir, "slot1.password"))
+		h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err == nil {
+			windows.CloseHandle(h)
+		}
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Errorf("an elevated administrator opening a sealed password: %v, want access denied", err)
 		}
 		// From the service's next start, it holds both slots; the elevated
 		// status's sweep reads the service's own slots.
