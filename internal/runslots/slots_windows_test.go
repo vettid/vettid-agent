@@ -1135,3 +1135,51 @@ func TestDoneUnusable(t *testing.T) {
 		t.Error("a done lease's DoneUnusable: no error")
 	}
 }
+
+// AfterEnd's function runs once, after a confirmed end and while the
+// run's folders are still there; never for an end not confirmed (nor
+// when Tidy confirms it later), and never for a refused start.
+func TestAfterEnd(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	calls := failEnds(t, 1)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	l.AfterEnd(func(*runfolders.Run) { ran++ })
+	l.Done(&runstart.Run{}, nil)
+	s.Tidy()
+	if ran != 0 || *calls < 2 {
+		t.Errorf("an end not confirmed in Done: AfterEnd ran %d times (ends %d)", ran, *calls)
+	}
+	wantState(t, s, 1, Free)
+
+	l, err = s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	present := false
+	l.AfterEnd(func(r *runfolders.Run) {
+		ran++
+		_, err := os.Stat(r.Path(runfolders.Out))
+		present = err == nil
+	})
+	if _, err := l.Done(&runstart.Run{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ran != 1 || !present {
+		t.Errorf("a confirmed end: AfterEnd ran %d times, work\\out there %v", ran, present)
+	}
+
+	l, err = s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.AfterEnd(func(*runfolders.Run) { ran++ })
+	l.Done(nil, errors.New("refused"))
+	if ran != 1 {
+		t.Errorf("a refused start: AfterEnd ran")
+	}
+}

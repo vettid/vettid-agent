@@ -211,7 +211,17 @@ type Lease struct {
 	// the next run's.
 	Folders *runfolders.Run
 	gen     uint64
+	// afterEnd is AfterEnd's f.
+	afterEnd func(*runfolders.Run)
 }
+
+// AfterEnd has Done call f with the run's folders once the started run's
+// end is confirmed (runstart.Run.End: the job terminated, confirmed empty
+// and closed, so no process of the run is left to change them) and
+// before they are removed: the copy-back of the run's outputs (AGENT-PLAN
+// A3.10d). f runs under the slots' lock, once; it is not called for a
+// refused start or an end Done could not confirm. Set before Done.
+func (l *Lease) AfterEnd(f func(*runfolders.Run)) { l.afterEnd = f }
 
 // Slot is the lease's slot number, for runstart.Spec.Slot and the
 // runner account of that slot.
@@ -296,6 +306,8 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 		var err error
 		if res, err = endRun(run); err != nil {
 			sl.run, sl.endErr = run, err // its end is retried by Tidy, not now
+		} else if l.afterEnd != nil {
+			l.afterEnd(l.Folders)
 		}
 	}
 	var re *runstart.Error

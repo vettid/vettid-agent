@@ -35,4 +35,23 @@ func TestTestRunLines(t *testing.T) {
 			t.Errorf("%d bytes of output: read back %d bytes (same %v), %v", n, len(got.Output), got.Output == a.Output, err)
 		}
 	}
+	// The outputs' bytes come back with their file, past a line's bound.
+	big := strings.Repeat("x", 70<<10)
+	a := testRunAnswer{Output: "o", Outputs: []testRunOutput{{Name: "a", Copied: true, Size: 3, Data: []byte("abc")},
+		{Name: "b", Reason: "link"}, {Name: "c", Copied: true, Size: int64(len(big)), Data: []byte(big)}}}
+	var buf bytes.Buffer
+	w := &consoleWriter{w: &buf}
+	for _, l := range testRunLines(a) {
+		w.Write([]byte(l + "\n"))
+	}
+	w.exit(0)
+	var out bytes.Buffer
+	if _, err := channel.Relay(&buf, &out); err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseTestRun(out.String())
+	if err != nil || len(got.Outputs) != 3 || string(got.Outputs[0].Data) != "abc" || got.Outputs[1].Data != nil ||
+		string(got.Outputs[2].Data) != big || got.Outputs[1].Reason != "link" || got.Output != "o" {
+		t.Errorf("outputs read back: %+v, %v", got.Outputs, err)
+	}
 }

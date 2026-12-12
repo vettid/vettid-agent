@@ -147,6 +147,7 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	if !strings.Contains(out, "Run slot 1: free.") || !strings.Contains(out, "Run slot 2: free.") {
 		t.Errorf("status after the run: exit %d, %q", rc, out)
 	}
+	realRunFiles(t, in, cmd)
 
 	// The stop rule: a detached run of about 24 s. The configured idle
 	// stop is 10 s; the run holds the service while in flight and its

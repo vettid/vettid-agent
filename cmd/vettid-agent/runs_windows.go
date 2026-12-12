@@ -15,6 +15,8 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/vettid/vettid-agent/internal/files"
+	"github.com/vettid/vettid-agent/internal/redact"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runner"
@@ -50,7 +52,24 @@ var (
 	// beforeLaunch runs just before the pre-launch stop check; a test
 	// stops the service there.
 	beforeLaunch = func(*serviceSlots) {}
+	// writeInputs and readOutputs are runfolders.Run's WriteInputs and
+	// ReadOutputs; variables so a test can refuse a write.
+	writeInputs = (*runfolders.Run).WriteInputs
+	readOutputs = (*runfolders.Run).ReadOutputs
 )
+
+// runFiles is what a run is handed and hands back (AGENT-PLAN A3.10d):
+// the inputs, received by the service, written read-only into work\in
+// before the start; the names of work\out's files read back once the
+// run's job is confirmed empty and closed; and the value each output's
+// bytes are redacted for. The stub (the member) reads the inputs from
+// and writes the outputs to the member's folders; the service never
+// opens a member folder.
+type runFiles struct {
+	Inputs  []files.Input
+	Outputs []string
+	Redact  redact.Set
+}
 
 // maxRunOutput bounds the output a run's outcome keeps (chosen); what
 // comes after it is read and dropped, so the program never blocks on a
@@ -101,6 +120,11 @@ type runOutcome struct {
 	// cut off.
 	Output    []byte
 	Truncated bool
+	// Outputs is what the copy-back made of each named output (read,
+	// checked and redacted), in the order named; nil when none was read,
+	// and FilesErr then says why when outputs were named.
+	Outputs  []files.Output
+	FilesErr error
 	// Err is why the run did not start, or why its end is not confirmed
 	// (the slot then stays out of use until Tidy confirms it); it also
 	// carries why the slot is out of use after the run, once.
@@ -136,6 +160,27 @@ type preparedRun struct {
 // before the next start. A batch file is refused here: its command line
 // is A3.8b's.
 func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, args []string, timeout time.Duration) runOutcome {
+	return ss.startRunFiles(ctx, h, program, args, timeout, runFiles{})
+}
+
+// startRunFiles is startRun with files handed in and out (runFiles;
+// AGENT-PLAN A3.10d). The inputs and output names are checked before a
+// slot is taken; the inputs are written into the run's work\in before
+// the start (runstart.Start's grants then give the program read and
+// execute on them, nothing more), and a refused write stops the run
+// before it starts. The outputs are read in the slot's end, only once the
+// job is confirmed empty and closed (runslots.Lease.AfterEnd), on handles
+// that follow no link, then redacted. Nothing is read for a run that did
+// not start or whose end is not confirmed.
+func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program string, args []string, timeout time.Duration, fl runFiles) (o runOutcome) {
+	if err := files.CheckInputs(fl.Inputs); err != nil {
+		return runOutcome{Err: fmt.Errorf("the inputs: %w", err)}
+	}
+	if len(fl.Outputs) > 0 {
+		if err := files.CheckOutputNames(fl.Outputs); err != nil {
+			return runOutcome{Err: fmt.Errorf("the outputs: %w", err)}
+		}
+	}
 	pr, o, ok := ss.prepareRun(ctx, h, program, args)
 	if !ok {
 		return o
@@ -143,6 +188,31 @@ func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, 
 	defer ss.runs.Done()
 	defer time.AfterFunc(answerKept, h.Release)
 	slot := pr.lease.Slot()
+	if len(fl.Outputs) > 0 {
+		defer func() {
+			if o.Outputs == nil && o.FilesErr == nil {
+				o.FilesErr = errors.New("no output was read: the run did not start, or its end is not confirmed")
+			}
+		}()
+		runner := pr.spec.RunnerSID
+		pr.lease.AfterEnd(func(r *runfolders.Run) {
+			out, err := readOutputs(r, fl.Outputs, runner)
+			if err != nil {
+				o.FilesErr = fmt.Errorf("no output was read: %w", err)
+				return
+			}
+			files.RedactOutputs(out, fl.Redact)
+			o.Outputs = out
+		})
+	}
+	if err := writeInputs(pr.lease.Folders, fl.Inputs); err != nil {
+		pr.prog.Close()
+		clear(pr.spec.Password)
+		unusable := ss.endChecked(pr.gen, slot, "")
+		_, derr := ss.done(pr.lease, nil, nil, unusable)
+		o.Err = errors.Join(fmt.Errorf("the inputs could not be handed in: %w", err), derr)
+		return o
+	}
 
 	logonSeen := false
 	var unusable error

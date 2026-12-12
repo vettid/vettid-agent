@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/files"
+	"github.com/vettid/vettid-agent/internal/redact"
 )
 
 // The runtest build's test operation (channel.OpTestRun): it starts a run
@@ -44,8 +46,22 @@ type testRunAnswer struct {
 	LinkErr    string `json:"link_err,omitempty"`
 	Truncated  bool   `json:"truncated,omitempty"`
 	Err        string `json:"err,omitempty"`
+	// Outputs is the copy-back's outcome, each file's bytes sent apart
+	// (testRunLines); FilesErr why none was read.
+	Outputs  []testRunOutput `json:"outputs,omitempty"`
+	FilesErr string          `json:"files_err,omitempty"`
 	// Output is sent apart from the answer's line (testRunLines).
 	Output string `json:"-"`
+}
+
+// testRunOutput is one output's outcome.
+type testRunOutput struct {
+	Name     string `json:"name"`
+	Copied   bool   `json:"copied"`
+	Reason   string `json:"reason,omitempty"`
+	Size     int64  `json:"size"`
+	Redacted bool   `json:"redacted,omitempty"`
+	Data     []byte `json:"-"`
 }
 
 func answerOf(o runOutcome) testRunAnswer {
@@ -60,6 +76,12 @@ func answerOf(o runOutcome) testRunAnswer {
 	if o.Err != nil {
 		a.Err = o.Err.Error()
 	}
+	for _, f := range o.Outputs {
+		a.Outputs = append(a.Outputs, testRunOutput{Name: f.Name, Copied: f.Copied, Reason: f.Reason, Size: f.Size, Redacted: f.Redacted, Data: f.Data})
+	}
+	if o.FilesErr != nil {
+		a.FilesErr = o.FilesErr.Error()
+	}
 	return a
 }
 
@@ -69,7 +91,7 @@ const outChunk = 30000
 
 // testRunLines is the answer as the console exchange's text lines: the
 // answer's JSON (without the output), then the output in "out <base64>"
-// lines.
+// lines, then each copied output's bytes in "file <index> <base64>" lines.
 func testRunLines(a testRunAnswer) []string {
 	b, _ := json.Marshal(a)
 	lines := []string{string(b)}
@@ -78,6 +100,13 @@ func testRunLines(a testRunAnswer) []string {
 		n := min(len(out), outChunk)
 		lines = append(lines, "out "+base64.StdEncoding.EncodeToString(out[:n]))
 		out = out[n:]
+	}
+	for i, f := range a.Outputs {
+		for d := f.Data; len(d) > 0; {
+			n := min(len(d), outChunk)
+			lines = append(lines, fmt.Sprintf("file %d %s", i, base64.StdEncoding.EncodeToString(d[:n])))
+			d = d[n:]
+		}
 	}
 	return lines
 }
@@ -92,7 +121,21 @@ func parseTestRun(text string) (testRunAnswer, error) {
 	}
 	var out strings.Builder
 	for _, l := range lines[1:] {
-		enc, ok := strings.CutPrefix(strings.TrimSpace(l), "out ")
+		l = strings.TrimSpace(l)
+		if rest, ok := strings.CutPrefix(l, "file "); ok {
+			var i int
+			var enc string
+			if _, err := fmt.Sscanf(rest, "%d %s", &i, &enc); err != nil || i < 0 || i >= len(a.Outputs) {
+				return a, errors.New("a file line of the answer is not one")
+			}
+			b, err := base64.StdEncoding.DecodeString(enc)
+			if err != nil {
+				return a, err
+			}
+			a.Outputs[i].Data = append(a.Outputs[i].Data, b...)
+			continue
+		}
+		enc, ok := strings.CutPrefix(l, "out ")
 		if !ok {
 			return a, errors.New("a line of the answer is not output")
 		}
@@ -139,7 +182,11 @@ func testRun(ctx context.Context, h *serviceHost, rw io.ReadWriter, requestRead 
 	if req.TimeoutSeconds > 0 {
 		timeout = time.Duration(req.TimeoutSeconds) * time.Second
 	}
-	for _, l := range testRunLines(answerOf(ss.startRun(ctx, h, req.Program, req.Args, timeout))) {
+	fl := runFiles{Outputs: req.Outputs, Redact: redact.NewSet([]byte(req.Redact))}
+	for _, in := range req.Inputs {
+		fl.Inputs = append(fl.Inputs, files.Input{Name: in.Name, Approved: in.Approved, Data: in.Data})
+	}
+	for _, l := range testRunLines(answerOf(ss.startRunFiles(ctx, h, req.Program, req.Args, timeout, fl))) {
 		fmt.Fprintln(out, l)
 	}
 	out.exit(0)
