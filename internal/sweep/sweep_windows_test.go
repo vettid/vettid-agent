@@ -15,6 +15,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
@@ -28,6 +30,14 @@ const otherUserEnv = "VETTID_AGENT_TEST_OTHER_USER"
 const childArg = "vettid-sweep-child"
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 3 && os.Args[1] == childArg && os.Args[2] == "service" {
+		// Started by the service manager (ownedChild): serve until
+		// stopped or ended.
+		if err := svc.Run("", childService{}); err != nil {
+			os.Exit(3)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) == 3 && os.Args[1] == childArg {
 		if os.Args[2] == "strip" {
 			if err := stripAdmins(); err != nil {
@@ -148,27 +158,78 @@ func enablePrivilege(t *testing.T, name string) {
 	}
 }
 
-// ownedChild starts exe from this process, out of every job, and makes
-// the runner (runnerSID) its owner: a process in no job whose owner is
-// the runner's, which the sweep finds by its owner and ends. The
-// secondary logon service puts each process it starts as the runner in
-// a job of its own and refuses breakaway, so this is the test's process
-// in no job. It fails the test if the child is in a job.
-func ownedChild(t *testing.T, exe, runnerSID string) child {
-	t.Helper()
-	app, _ := windows.UTF16PtrFromString(exe)
-	cmd, _ := windows.UTF16PtrFromString(fmt.Sprintf(`"%s" %s plain`, exe, childArg))
-	si := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
-	var pi windows.ProcessInformation
-	err := windows.CreateProcess(app, cmd, nil, nil, false, windows.CREATE_NO_WINDOW|windows.CREATE_BREAKAWAY_FROM_JOB, nil, nil, &si, &pi)
-	if err != nil {
-		t.Logf("the test's child cannot break away from the test's job: %v", err)
-		if err := windows.CreateProcess(app, cmd, nil, nil, false, windows.CREATE_NO_WINDOW, nil, nil, &si, &pi); err != nil {
-			t.Fatalf("CreateProcess: %v", err)
+// childService is the test binary as a service: running until stopped.
+type childService struct{}
+
+func (childService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
+	st <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop}
+	for c := range reqs {
+		switch c.Cmd {
+		case svc.Interrogate:
+			st <- c.CurrentStatus
+		case svc.Stop, svc.Shutdown:
+			return false, 0
 		}
 	}
-	windows.CloseHandle(pi.Thread)
-	c := child{h: pi.Process, pid: pi.ProcessId}
+	return false, 0
+}
+
+// ownedChild starts exe as a throwaway service, which the service
+// manager starts out of every job, and makes the runner (runnerSID) its
+// owner: a process in no job whose owner is the runner's, which the
+// sweep finds by its owner and ends. (The secondary logon service puts
+// each process it starts as the runner in a job of its own, and this
+// test's own process is in a job: neither allows breakaway.) It fails
+// the test if the child is in a job.
+func ownedChild(t *testing.T, exe, runnerSID string) child {
+	t.Helper()
+	m, err := mgr.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Disconnect() })
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	name := "vettid-sweeptest-" + hex.EncodeToString(b)
+	s, err := m.CreateService(name, exe, mgr.Config{StartType: mgr.StartManual, ServiceType: windows.SERVICE_WIN32_OWN_PROCESS,
+		DisplayName: name}, childArg, "service")
+	if err != nil {
+		t.Fatalf("creating the child's service: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.Control(svc.Stop)
+		if err := s.Delete(); err != nil {
+			t.Errorf("deleting the child's service: %v", err)
+		}
+		s.Close()
+	})
+	if err := s.Start(); err != nil {
+		t.Fatalf("starting the child's service: %v", err)
+	}
+	var pid uint32
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		q, err := s.Query()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q.State == svc.Running && q.ProcessId != 0 {
+			pid = q.ProcessId
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the child's service did not run: state %d", q.State)
+		}
+	}
+	enablePrivilege(t, "SeDebugPrivilege")   // to open a SYSTEM process for its owner
+	enablePrivilege(t, "SeRestorePrivilege") // to make another account the owner
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE|
+		windows.WRITE_OWNER|windows.READ_CONTROL, false, pid)
+	if err != nil {
+		t.Fatalf("opening the child's service process: %v", err)
+	}
+	c := child{h: h, pid: pid}
 	t.Cleanup(func() {
 		_ = windows.TerminateProcess(c.h, 1)
 		windows.CloseHandle(c.h)
@@ -179,9 +240,8 @@ func ownedChild(t *testing.T, exe, runnerSID string) child {
 	}
 	c.created = uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
 	if js := jobState(c.h); js != InNoJob {
-		t.Fatalf("no child is in no job: the test's own child's job state is %v", js)
+		t.Fatalf("no child is in no job: the service's child's job state is %v", js)
 	}
-	enablePrivilege(t, "SeRestorePrivilege") // to make another account the owner
 	owner, err := windows.StringToSid(runnerSID)
 	if err != nil {
 		t.Fatal(err)
