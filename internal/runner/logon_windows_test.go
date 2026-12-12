@@ -102,11 +102,16 @@ func lockoutThreshold(t *testing.T) int {
 	return 0
 }
 
-// The account's own state stops a wrong password from counting: a wrong
-// password on a disabled runner, and on a locked-out one, leaves its bad
-// password count as it was (so the service's one try in those states
-// never walks the account further toward its lockout). The lockout
-// policy is set for this test and put back.
+// What a runner's state does to a logon and its bad password count
+// (measured on windows-2025):
+//   - disabled: its own password is refused as disabled (1331, for this
+//     start only) and not counted; a wrong one is refused as wrong
+//     (1326: Windows checks the password first) and counted once, and
+//     being lasting it is never tried again;
+//   - locked out: a wrong password is refused as locked out (1909, for
+//     this start only) and not counted.
+//
+// The lockout policy is set for this test and put back.
 func TestRefusedStatesKeepCount(t *testing.T) {
 	requireElevated(t)
 	n := testPairing(t)
@@ -114,17 +119,17 @@ func TestRefusedStatesKeepCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wipe(pw)
+	defer wipe(pw)
 	t.Cleanup(func() {
 		if err := Remove(n, 1); err != nil {
 			t.Errorf("cleanup: %v", err)
 		}
 	})
 	wrong := []byte("Not-the-password-7#")
-	try := func(what string) (*LogonError, uint32, uint32) {
+	try := func(what string, with []byte) (*LogonError, uint32, uint32) {
 		t.Helper()
 		before := badPasswordCount(t, acct.Name)
-		err := CheckLogon(n, 1, wrong)
+		err := CheckLogon(n, 1, with)
 		after := badPasswordCount(t, acct.Name)
 		var le *LogonError
 		if !errors.As(err, &le) {
@@ -141,8 +146,13 @@ func TestRefusedStatesKeepCount(t *testing.T) {
 	if err := setFlags(acct.Name, disabledFlags(u.flags)); err != nil {
 		t.Fatal(err)
 	}
-	if _, before, after := try("disabled"); after != before {
-		t.Errorf("a wrong password on a disabled runner: bad password count %d then %d, want unchanged", before, after)
+	if le, before, after := try("disabled, its own password", pw); le.Code != errAccountDisabled || le.Lasting() || after != before {
+		t.Errorf("a disabled runner's own password: code %d, lasting %v, bad password count %d then %d; want 1331, not lasting, unchanged",
+			uint32(le.Code), le.Lasting(), before, after)
+	}
+	if le, before, after := try("disabled, a wrong password", wrong); le.Code != errLogonFailure || !le.Lasting() || after != before+1 {
+		t.Errorf("a wrong password on a disabled runner: code %d, lasting %v, bad password count %d then %d; want 1326, lasting, counted once",
+			uint32(le.Code), le.Lasting(), before, after)
 	}
 	if err := setFlags(acct.Name, enabledFlags(u.flags)); err != nil {
 		t.Fatal(err)
@@ -167,7 +177,7 @@ func TestRefusedStatesKeepCount(t *testing.T) {
 	if u.flags&ufLockout == 0 {
 		t.Fatalf("the runner is not locked out after 3 wrong passwords at threshold 3 (flags %#x)", u.flags)
 	}
-	le, before, after := try("locked out")
+	le, before, after := try("locked out, a wrong password", wrong)
 	if after != before {
 		t.Errorf("a wrong password on a locked-out runner: bad password count %d then %d, want unchanged", before, after)
 	}
