@@ -527,7 +527,7 @@ func TestStartRunRefusals(t *testing.T) {
 	if err := os.WriteFile(batch, []byte("exit 0\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if o := ss.startRun(h, batch, nil, time.Second); o.Err == nil || o.Slot != 0 || !strings.Contains(o.Err.Error(), "batch") {
+	if o := ss.startRun(h, finalPath(t, batch), nil, time.Second); o.Err == nil || o.Slot != 0 || !strings.Contains(o.Err.Error(), "batch") {
 		t.Errorf("a batch file: %+v", o)
 	}
 	if holds, most := h.now(); holds != 0 || most != 0 {
