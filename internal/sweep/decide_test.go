@@ -42,7 +42,12 @@ func TestDecide(t *testing.T) {
 		{"not a runner's, live unread", Proc{Ident: NotRunner, Job: InSomeJob}, false, false, Skip},
 		{"unidentified", Proc{Ident: Unidentified, Job: InNoJob}, true, false, Keep},
 		{"in no job", runner(1, InNoJob, 5, 1), true, false, End},
-		{"in no job, live unread", runner(1, InNoJob, 5, 1), false, false, End},
+		{"in no job, live unread", runner(1, InNoJob, 5, 1), false, false, Keep},
+		{"in no job, second read failed", runner(1, InNoJob, 5, 1), false, true, Keep},
+		{"in no job, no creation time", runner(1, InNoJob, 5, 0), true, false, End},
+		{"in some job, no creation time", runner(1, InSomeJob, 5, 0), true, false, Keep},
+		{"in some job, no creation time, second read", runner(1, InSomeJob, 5, 0), true, true, Keep},
+		{"unidentified, live unread", Proc{Ident: Unidentified, Job: InNoJob}, false, false, Keep},
 		{"job unknown", runner(1, JobUnknown, 5, 1), true, false, Keep},
 		{"in a live job", runner(1, InSomeJob, 100, 7), true, false, LeaveLive},
 		{"its id in a live job, another creation time", runner(1, InSomeJob, 100, 8), true, false, ReadAgain},
@@ -57,6 +62,27 @@ func TestDecide(t *testing.T) {
 	} {
 		if got := Decide(c.p, live, c.liveOK, c.second); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// A record may be cleared only with the service stopped, or for a slot
+// the service holds out of use for its record.
+func TestLiveHeld(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		l    Live
+		slot int
+		want bool
+	}{
+		{"stopped", Live{Stopped: true}, 1, true},
+		{"held", Live{Held: []int{2}}, 2, true},
+		{"another slot held", Live{Held: []int{2}}, 1, false},
+		{"creating", Live{Creating: []int{1}}, 1, false},
+		{"running, nothing held", Live{}, 1, false},
+	} {
+		if got := c.l.held(c.slot); got != c.want {
+			t.Errorf("%s: held(%d) = %v, want %v", c.name, c.slot, got, c.want)
 		}
 	}
 }

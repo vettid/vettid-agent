@@ -26,6 +26,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	runs "github.com/vettid/vettid-agent/internal/run"
+	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/service"
 )
 
@@ -156,9 +157,10 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	h := &serviceHost{Dir: dir, AccessMinutes: cfg.AccessMinutes, Log: logger,
-		IdleStop:   time.Duration(cfg.IdleStopSeconds) * time.Second,
-		Protectors: serviceProtectors(dir)}
+	// The service opens no run slots yet: it starts no runs (A3.10c part
+	// 5 opens them and passes them here), so the live query answers that
+	// it cannot say, and the elevated sweep ends nothing.
+	h := windowsHost(dir, cfg, logger, nil)
 	stopped := make(chan struct{})
 	defer close(stopped)
 	go func() {
@@ -315,4 +317,17 @@ func startService(n string) error {
 			return fmt.Errorf("the connector service did not start within %v", startWait)
 		}
 	}
+}
+
+// windowsHost is the service's host for pairing state dir and its
+// configuration, with slots the run slots the live query answers from
+// (nil: none, and the live query answers an error).
+func windowsHost(dir string, cfg channel.ServiceConfig, logger *slog.Logger, slots *runslots.Slots) *serviceHost {
+	h := &serviceHost{Dir: dir, AccessMinutes: cfg.AccessMinutes, Log: logger,
+		IdleStop:   time.Duration(cfg.IdleStopSeconds) * time.Second,
+		Protectors: serviceProtectors(dir)}
+	if slots != nil {
+		h.Slots = slotsLive{slots}
+	}
+	return h
 }

@@ -528,6 +528,11 @@ type Live struct {
 	// holds: a started run until Done, and a run whose end Done could not
 	// confirm until Tidy does.
 	Jobs []runstart.JobProcess
+	// Held is the slots out of use for a record a crash left (§3 (e)):
+	// the service takes no run in such a slot, so writes no record there,
+	// until it reads that record gone. Only for these (or with the
+	// service stopped) may the sweep clear a slot's record.
+	Held []int
 }
 
 // Live reads what is live now. An error means a live job's processes
@@ -544,6 +549,9 @@ func (s *Slots) Live() (Live, error) {
 			lv.Creating = append(lv.Creating, sl.n)
 		case sl.state == InUse && sl.live != nil:
 			runs = append(runs, sl.live)
+		}
+		if sl.state == OutOfUse && sl.recorded {
+			lv.Held = append(lv.Held, sl.n)
 		}
 		if sl.run != nil {
 			runs = append(runs, sl.run) // its end is not confirmed yet

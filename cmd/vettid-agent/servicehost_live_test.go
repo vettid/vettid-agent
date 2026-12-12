@@ -29,28 +29,32 @@ func askLive(t *testing.T, th *testHost) (string, int) {
 	return c.console(t)
 }
 
-// The live query answers from the service's slots: with none (the
-// service starts no runs), nothing is live; with slots, their live jobs
-// and creates in progress; and when the slots' jobs cannot all be read,
-// exit 1, so the sweep ends nothing in a job.
+// The live query answers from the service's slots: with none, it
+// cannot say what is live and answers exit 1 (the sweep then ends and
+// clears nothing); with slots, their live jobs, creates in progress and
+// held slots, every field present; and when the slots' jobs cannot all
+// be read, exit 1.
 func TestHostLive(t *testing.T) {
 	th := startHost(t, 0)
 	text, code := askLive(t, th)
-	var a liveAnswer
-	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(text)), &a) != nil {
-		t.Fatalf("no slots: %d %q", code, text)
-	}
-	if a.Creating == nil || a.Jobs == nil || len(a.Creating) != 0 || len(a.Jobs) != 0 {
-		t.Errorf("no slots: %+v, want both empty, not missing", a)
+	if code != 1 || !strings.Contains(text, "holds no run slots") {
+		t.Errorf("no slots: %d %q, want exit 1", code, text)
 	}
 
-	th.h.Slots = fakeSlots{a: liveAnswer{Creating: []int{2}, Jobs: []liveJob{{PID: 4242, Created: 133000000000000000}}}}
+	th.h.Slots = fakeSlots{}
 	text, code = askLive(t, th)
-	a = liveAnswer{}
+	if code != 0 || strings.TrimSpace(text) != `{"creating":[],"jobs":[],"held":[]}` {
+		t.Errorf("slots with nothing live: %d %q", code, text)
+	}
+
+	th.h.Slots = fakeSlots{a: liveAnswer{Creating: []int{2}, Jobs: []liveJob{{PID: 4242, Created: 133000000000000000}}, Held: []int{1}}}
+	text, code = askLive(t, th)
+	var a liveAnswer
 	if code != 0 || json.Unmarshal([]byte(strings.TrimSpace(text)), &a) != nil {
 		t.Fatalf("slots: %d %q", code, text)
 	}
-	if len(a.Creating) != 1 || a.Creating[0] != 2 || len(a.Jobs) != 1 || a.Jobs[0] != (liveJob{PID: 4242, Created: 133000000000000000}) {
+	if len(a.Creating) != 1 || a.Creating[0] != 2 || len(a.Jobs) != 1 || a.Jobs[0] != (liveJob{PID: 4242, Created: 133000000000000000}) ||
+		len(a.Held) != 1 || a.Held[0] != 1 {
 		t.Errorf("slots: %+v", a)
 	}
 

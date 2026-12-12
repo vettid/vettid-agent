@@ -115,11 +115,84 @@ func testRunner(t *testing.T) (string, windows.Token) {
 	tok := logonBatch(t, acct.Name, pw)
 	clear(pw)
 	t.Cleanup(func() { tok.Close() })
-	sid, _, _, err := windows.LookupSID("", acct.Name)
+	// The status reads each runner's SID from the local account database
+	// only; it is the account's.
+	sid, ok, err := runner.LocalSID(pairing, 1)
+	if err != nil || !ok {
+		t.Fatalf("runner.LocalSID: %v, %v", ok, err)
+	}
+	looked, _, _, err := windows.LookupSID("", acct.Name)
+	if err != nil || !looked.Equals(sid) {
+		t.Fatalf("runner.LocalSID %v, the account's SID %v (%v)", sid, looked, err)
+	}
+	return sid.String(), tok
+}
+
+// enablePrivilege enables name in this process's token.
+func enablePrivilege(t *testing.T, name string) {
+	t.Helper()
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	n, _ := windows.UTF16PtrFromString(name)
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, n, &luid); err != nil {
+		t.Fatal(err)
+	}
+	tp := windows.Tokenprivileges{PrivilegeCount: 1}
+	tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
+	if err := windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil); err != nil {
+		t.Fatalf("enabling %s: %v", name, err)
+	}
+}
+
+// ownedChild starts exe from this process, out of every job, and makes
+// the runner (runnerSID) its owner: a process in no job whose owner is
+// the runner's, which the sweep finds by its owner and ends. The
+// secondary logon service puts each process it starts as the runner in
+// a job of its own and refuses breakaway, so this is the test's process
+// in no job. It fails the test if the child is in a job.
+func ownedChild(t *testing.T, exe, runnerSID string) child {
+	t.Helper()
+	app, _ := windows.UTF16PtrFromString(exe)
+	cmd, _ := windows.UTF16PtrFromString(fmt.Sprintf(`"%s" %s plain`, exe, childArg))
+	si := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	var pi windows.ProcessInformation
+	err := windows.CreateProcess(app, cmd, nil, nil, false, windows.CREATE_NO_WINDOW|windows.CREATE_BREAKAWAY_FROM_JOB, nil, nil, &si, &pi)
+	if err != nil {
+		t.Logf("the test's child cannot break away from the test's job: %v", err)
+		if err := windows.CreateProcess(app, cmd, nil, nil, false, windows.CREATE_NO_WINDOW, nil, nil, &si, &pi); err != nil {
+			t.Fatalf("CreateProcess: %v", err)
+		}
+	}
+	windows.CloseHandle(pi.Thread)
+	c := child{h: pi.Process, pid: pi.ProcessId}
+	t.Cleanup(func() {
+		_ = windows.TerminateProcess(c.h, 1)
+		windows.CloseHandle(c.h)
+	})
+	var created, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(c.h, &created, &exit, &kernel, &user); err != nil {
+		t.Fatal(err)
+	}
+	c.created = uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
+	if js := jobState(c.h); js != InNoJob {
+		t.Fatalf("no child is in no job: the test's own child's job state is %v", js)
+	}
+	enablePrivilege(t, "SeRestorePrivilege") // to make another account the owner
+	owner, err := windows.StringToSid(runnerSID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sid.String(), tok
+	if err := windows.SetSecurityInfo(c.h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION, owner, nil, nil, nil); err != nil {
+		t.Fatalf("making the runner the child's owner: %v", err)
+	}
+	if got := ownerOf(c.h); got != runnerSID {
+		t.Fatalf("the child's owner: %q, want the runner's", got)
+	}
+	return c
 }
 
 // childImage copies this test binary to a folder the runner may read and
@@ -246,7 +319,8 @@ func pids(fs []Found) []uint32 {
 }
 
 // TestSweepEndsLeftovers (elevated, real runner processes):
-//   - a runner process in no job is ended;
+//   - a runner process in no job (found by its owner) is ended at the
+//     first read, and so is one in a job that both reads leave out;
 //   - one that removed Administrators from its token's list is found by
 //     its owner and ended;
 //   - one in a job that is not live is ended only once the second read of
@@ -265,6 +339,7 @@ func TestSweepEndsLeftovers(t *testing.T) {
 	inJob(t, notLive)
 	live := startChild(t, tok, exe, "plain")
 	inJob(t, live)
+	free := ownedChild(t, exe, sid)
 	for name, c := range map[string]child{"plain": plain, "stripped": stripped} {
 		if js := jobState(c.h); js != InNoJob {
 			t.Logf("the %s child's job state through the secondary logon service: %v", name, js)
@@ -281,9 +356,9 @@ func TestSweepEndsLeftovers(t *testing.T) {
 		Live: func() (Live, error) {
 			reads++
 			if reads == 2 { // the second read lists notLive: a live run's new child
-				return Live{Jobs: []Job{liveJob, {PID: notLive.pid, Created: notLive.created}}}, nil
+				return Live{Jobs: []Job{liveJob, {PID: notLive.pid, Created: notLive.created}}, Held: []int{1}}, nil
 			}
-			return Live{Jobs: []Job{liveJob}}, nil
+			return Live{Jobs: []Job{liveJob}, Held: []int{1}}, nil
 		},
 		Records: recs, CreateWait: 10 * time.Millisecond, CreateTries: 2,
 	}
@@ -302,7 +377,7 @@ func TestSweepEndsLeftovers(t *testing.T) {
 	if live.gone(0) {
 		t.Error("the child in a live job was ended")
 	}
-	for name, c := range map[string]child{"plain": plain, "stripped": stripped} {
+	for name, c := range map[string]child{"plain": plain, "stripped": stripped, "in no job": free} {
 		if !c.gone(5 * time.Second) {
 			t.Errorf("the %s child was not ended", name)
 		}
@@ -312,7 +387,7 @@ func TestSweepEndsLeftovers(t *testing.T) {
 	}
 	// Both reads leave notLive out now: it is ended.
 	reads = 0
-	cfg.Live = func() (Live, error) { reads++; return Live{Jobs: []Job{liveJob}}, nil }
+	cfg.Live = func() (Live, error) { reads++; return Live{Jobs: []Job{liveJob}, Held: []int{1}}, nil }
 	rep, err = Sweep(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -361,6 +436,7 @@ type fakeRecords struct {
 	marked  map[int]bool
 	cleared []int
 	hasErr  error
+	markErr error
 }
 
 func (f *fakeRecords) Has(s int) (bool, error) {
@@ -369,7 +445,12 @@ func (f *fakeRecords) Has(s int) (bool, error) {
 	}
 	return f.has[s], nil
 }
-func (f *fakeRecords) Marked(s int) (bool, error) { return f.marked[s], nil }
+func (f *fakeRecords) Marked(s int) (bool, error) {
+	if f.markErr != nil {
+		return true, f.markErr
+	}
+	return f.marked[s], nil
+}
 func (f *fakeRecords) Clear(s int) error {
 	f.cleared = append(f.cleared, s)
 	delete(f.has, s)
@@ -400,50 +481,188 @@ func TestSweepWithoutDebug(t *testing.T) {
 	}
 }
 
-// A record whose create the service reports in progress is waited for:
-// once the service no longer reports it (and has cleared the record),
-// the sweep clears nothing; while it still does, the slot stays out of
-// use. A record with nothing left of its slot, and no create in
-// progress, is cleared. (No process is swept here.)
-func TestSweepRecords(t *testing.T) {
+// noProcesses makes the sweep run with the privilege and no process at
+// all (so only the records are swept).
+func noProcesses(t *testing.T) {
 	origDebug, origList := debugOn, listProcesses
 	debugOn = func() error { return nil }
 	listProcesses = func() ([]uint32, error) { return nil, nil }
 	t.Cleanup(func() { debugOn, listProcesses = origDebug, origList })
+}
+
+// A record is cleared only while the service cannot be writing it: with
+// the service stopped, or for a slot it holds out of use for that
+// record. A slot it reports creating is waited for (and kept out of use
+// while it still is); a slot it reports neither creating nor holding
+// holds its own record, which is left alone; and a failed read of the
+// live answer, or an unreadable record, clears nothing.
+func TestSweepRecords(t *testing.T) {
+	noProcesses(t)
 	runners := map[string]int{"S-1-5-21-0-0-0-1001": 1, "S-1-5-21-0-0-0-1002": 2}
+	sweepWith := func(recs *fakeRecords, live func() (Live, error)) Report {
+		t.Helper()
+		rep, err := Sweep(Config{Runners: runners, Records: recs, CreateWait: 10 * time.Millisecond, CreateTries: 3, Live: live})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+
 	recs := &fakeRecords{has: map[int]bool{1: true, 2: true}}
 	reads := 0
-	rep, err := Sweep(Config{Runners: runners, Records: recs, CreateWait: 10 * time.Millisecond, CreateTries: 5,
-		Live: func() (Live, error) {
-			reads++
-			if reads < 4 {
-				return Live{Creating: []int{2}}, nil
-			}
-			delete(recs.has, 2) // the create finished; the service cleared its record
-			return Live{}, nil
-		}})
-	if err != nil {
-		t.Fatal(err)
+	rep := sweepWith(recs, func() (Live, error) {
+		reads++
+		if reads < 3 {
+			return Live{Creating: []int{2}, Held: []int{1}}, nil
+		}
+		delete(recs.has, 2) // the create finished; the service cleared its record
+		return Live{Held: []int{1}}, nil
+	})
+	if !slices.Equal(recs.cleared, []int{1}) || len(rep.Kept) != 0 || rep.Degraded() {
+		t.Errorf("slot 1 held, slot 2's create finishing: cleared %v, kept %v", recs.cleared, rep.Kept)
 	}
-	if !slices.Equal(recs.cleared, []int{1}) || len(rep.Kept) != 0 {
-		t.Errorf("a finished create: cleared %v, kept %v", recs.cleared, rep.Kept)
-	}
+
 	recs = &fakeRecords{has: map[int]bool{2: true}}
-	rep, err = Sweep(Config{Runners: runners, Records: recs, CreateWait: 10 * time.Millisecond, CreateTries: 3,
-		Live: func() (Live, error) { return Live{Creating: []int{2}}, nil }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(recs.cleared) != 0 || rep.Kept[2] == "" {
+	rep = sweepWith(recs, func() (Live, error) { return Live{Creating: []int{2}}, nil })
+	if len(recs.cleared) != 0 || rep.Kept[2] == "" || !rep.Degraded() {
 		t.Errorf("a create still in progress: cleared %v, kept %v", recs.cleared, rep.Kept)
 	}
+
+	recs = &fakeRecords{has: map[int]bool{1: true, 2: true}}
+	rep = sweepWith(recs, func() (Live, error) { return Live{}, nil })
+	if len(recs.cleared) != 0 || len(rep.Kept) != 0 {
+		t.Errorf("the service's own records (running, nothing held): cleared %v, kept %v", recs.cleared, rep.Kept)
+	}
+
+	recs = &fakeRecords{has: map[int]bool{1: true, 2: true}}
+	rep = sweepWith(recs, func() (Live, error) { return Live{Stopped: true}, nil })
+	if !slices.Equal(recs.cleared, []int{1, 2}) || len(rep.Kept) != 0 {
+		t.Errorf("the service stopped: cleared %v, kept %v", recs.cleared, rep.Kept)
+	}
+
+	recs = &fakeRecords{has: map[int]bool{1: true}}
+	rep = sweepWith(recs, func() (Live, error) { return Live{}, errors.New("the service does not answer") })
+	if len(recs.cleared) != 0 || rep.Kept[1] == "" {
+		t.Errorf("the live answer unreadable: cleared %v, kept %v", recs.cleared, rep.Kept)
+	}
+
 	recs = &fakeRecords{hasErr: errors.New("the record is a link")}
-	rep, err = Sweep(Config{Runners: runners, Records: recs, Live: func() (Live, error) { return Live{}, nil }})
+	rep = sweepWith(recs, func() (Live, error) { return Live{Stopped: true}, nil })
+	if len(recs.cleared) != 0 || rep.Kept[1] == "" || rep.Kept[2] == "" {
+		t.Errorf("an unreadable record: cleared %v, kept %v", recs.cleared, rep.Kept)
+	}
+
+	recs = &fakeRecords{markErr: errors.New("the mark is a folder")}
+	rep = sweepWith(recs, func() (Live, error) { return Live{Stopped: true}, nil })
+	if rep.MarkUnread[1] == "" || rep.MarkUnread[2] == "" || len(rep.Marked) != 0 || !rep.Degraded() {
+		t.Errorf("an unreadable key mark: marked %v, unread %v", rep.Marked, rep.MarkUnread)
+	}
+	recs = &fakeRecords{marked: map[int]bool{2: true}}
+	rep = sweepWith(recs, func() (Live, error) { return Live{Stopped: true}, nil })
+	if !slices.Equal(rep.Marked, []int{2}) || !rep.Degraded() {
+		t.Errorf("a key mark: marked %v, degraded %v", rep.Marked, rep.Degraded())
+	}
+}
+
+// fakeProcs makes the sweep look at the given processes, by id, instead
+// of the machine's (with the privilege). Each is a runner's, open with
+// no handle: one the sweep would end it reports not ended ("could not
+// be opened to end it"). It returns the ids inspected.
+func fakeProcs(t *testing.T, ids []uint32, procs map[uint32]Proc) *[]uint32 {
+	origDebug, origList, origInspect := debugOn, listProcesses, inspectProc
+	var inspected []uint32
+	debugOn = func() error { return nil }
+	listProcesses = func() ([]uint32, error) { return ids, nil }
+	inspectProc = func(id uint32, _ map[string]int) (*proc, bool) {
+		inspected = append(inspected, id)
+		p, ok := procs[id]
+		if !ok {
+			return nil, false // exited
+		}
+		return &proc{Proc: p, image: "leftover.exe", session: 1}, true
+	}
+	t.Cleanup(func() { debugOn, listProcesses, inspectProc = origDebug, origList, origInspect })
+	return &inspected
+}
+
+func foundIDs(fs []Found) []uint32 {
+	out := []uint32{}
+	for _, f := range fs {
+		out = append(out, f.PID)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// A sweep whose first read of the live jobs fails ends nothing, in a job
+// or not, clears no record and keeps the slots; one whose second read
+// fails ends what the first read alone decided (in no job) and keeps
+// what waited on the second. A process it cannot open to end is
+// reported not ended, never ended. A process in a job without its
+// creation time is kept. The sweep never looks at itself, the idle
+// process or System.
+func TestSweepLiveFailsAndKeeps(t *testing.T) {
+	self := uint32(os.Getpid())
+	procs := map[uint32]Proc{
+		10:   {PID: 10, Created: 1, Ident: Runner, Slot: 1, Job: InNoJob},
+		11:   {PID: 11, Created: 2, Ident: Runner, Slot: 1, Job: InSomeJob},
+		12:   {PID: 12, Created: 0, Ident: Runner, Slot: 2, Job: InSomeJob},
+		13:   {PID: 13, Created: 3, Ident: NotRunner, Job: InNoJob},
+		self: {PID: self, Created: 4, Ident: Runner, Slot: 1, Job: InNoJob},
+	}
+	inspected := fakeProcs(t, []uint32{0, 4, self, 10, 11, 12, 13, 14}, procs)
+	runners := map[string]int{"S-1-5-21-0-0-0-1001": 1, "S-1-5-21-0-0-0-1002": 2}
+
+	recs := &fakeRecords{has: map[int]bool{1: true}}
+	reads := 0
+	rep, err := Sweep(Config{Runners: runners, Records: recs, Live: func() (Live, error) {
+		reads++
+		return Live{}, errors.New("the service does not answer")
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recs.cleared) != 0 || rep.Kept[1] == "" || rep.Kept[2] == "" {
-		t.Errorf("an unreadable record: cleared %v, kept %v", recs.cleared, rep.Kept)
+	if len(rep.Ended) != 0 || len(rep.NotEnded) != 0 || !slices.Equal(foundIDs(rep.Unsure), []uint32{10, 11, 12}) {
+		t.Errorf("first read failed: ended %v, not ended %v, unsure %v", foundIDs(rep.Ended), foundIDs(rep.NotEnded), foundIDs(rep.Unsure))
+	}
+	if len(recs.cleared) != 0 || rep.Kept[1] == "" || rep.Kept[2] == "" || !rep.Degraded() {
+		t.Errorf("first read failed: cleared %v, kept %v", recs.cleared, rep.Kept)
+	}
+	if !slices.Equal(*inspected, []uint32{10, 11, 12, 13, 14}) {
+		t.Errorf("inspected %v: the sweep looked at itself, the idle process or System", *inspected)
+	}
+	if rep.Listed != 4 {
+		t.Errorf("listed %d, want 4 (one exited)", rep.Listed)
+	}
+
+	reads = 0
+	recs = &fakeRecords{has: map[int]bool{1: true}}
+	rep, err = Sweep(Config{Runners: runners, Records: recs, Live: func() (Live, error) {
+		reads++
+		if reads == 1 {
+			return Live{Held: []int{1}}, nil
+		}
+		return Live{}, errors.New("the service stopped answering")
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads < 2 {
+		t.Errorf("the live jobs were read %d times", reads)
+	}
+	if len(rep.Ended) != 0 || !slices.Equal(foundIDs(rep.NotEnded), []uint32{10}) {
+		t.Errorf("second read failed: ended %v, not ended %v, want 10 not ended (no handle to end it)", foundIDs(rep.Ended), foundIDs(rep.NotEnded))
+	}
+	if !slices.Equal(foundIDs(rep.Unsure), []uint32{11, 12}) {
+		t.Errorf("second read failed: unsure %v, want 11 (waited on the second read) and 12 (no creation time)", foundIDs(rep.Unsure))
+	}
+	for _, f := range rep.NotEnded {
+		if f.Why != "it could not be opened to end it" {
+			t.Errorf("not ended %d: %q", f.PID, f.Why)
+		}
+	}
+	if len(recs.cleared) != 0 || rep.Kept[1] == "" {
+		t.Errorf("second read failed: cleared %v, kept %v", recs.cleared, rep.Kept)
 	}
 }
 

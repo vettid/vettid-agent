@@ -472,3 +472,14 @@ func TestFlagMasks(t *testing.T) {
 		}
 	}
 }
+
+// LocalSID finds no runner for a pairing that has none, and refuses a
+// name that is not a pairing's.
+func TestLocalSIDMissing(t *testing.T) {
+	if sid, ok, err := LocalSID(testPairing(t), 1); err != nil || ok || sid != nil {
+		t.Errorf("LocalSID of a pairing with no runner: %v, %v, %v", sid, ok, err)
+	}
+	if _, _, err := LocalSID("not a name", 1); err == nil {
+		t.Error("LocalSID of a bad pairing name: no error")
+	}
+}

@@ -245,9 +245,13 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestLiveHeld; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+          # The service's live query from its own run slots, with a run's
+          # job read through the run slots' test seam.
+          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
+          grep -q -- "--- PASS: TestHostLiveJobFromSlots " "$RUNNER_TEMP/hostlive.txt" || { echo "::error::TestHostLiveJobFromSlots did not pass"; exit 1; }
       - name: elevated sweep, verbose
         if: runner.os == 'Windows'
         shell: bash
@@ -256,8 +260,8 @@ jobs:
         run: |
           set -o pipefail
           go test -count=1 -v ./internal/sweep | tee "$RUNNER_TEMP/sweep.txt"
-          for t in TestIdentify TestDecide TestSweepEndsLeftovers TestSweepWithoutDebug TestSweepRecords \
-                   TestSweepCountsUnidentified; do
+          for t in TestIdentify TestDecide TestLiveHeld TestSweepEndsLeftovers TestSweepWithoutDebug TestSweepRecords \
+                   TestSweepLiveFailsAndKeeps TestSweepCountsUnidentified; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/sweep.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: service account probe, verbose

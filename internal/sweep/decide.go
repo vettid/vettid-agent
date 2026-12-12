@@ -60,16 +60,35 @@ type Job struct {
 	Created uint64
 }
 
-// Live is the service's answer: the slots with a create in progress and
-// the processes of every live run's job. With the service not running,
-// it is empty: no job is live.
+// Live is the service's answer: the slots with a create in progress,
+// the processes of every live run's job, and the slots it holds out of
+// use for a record a crash left. Stopped says the service manager
+// reports the service stopped: then no job is live, nothing is being
+// created, and no record is being written.
 type Live struct {
 	Creating []int
 	Jobs     []Job
+	Held     []int
+	Stopped  bool
 }
 
 func (l Live) creating(slot int) bool {
 	for _, s := range l.Creating {
+		if s == slot {
+			return true
+		}
+	}
+	return false
+}
+
+// held says whether slot's record may be cleared: the service is
+// stopped, or it holds the slot out of use for that record, so it writes
+// no record there until it reads that one gone.
+func (l Live) held(slot int) bool {
+	if l.Stopped {
+		return true
+	}
+	for _, s := range l.Held {
 		if s == slot {
 			return true
 		}
@@ -106,8 +125,9 @@ const (
 	// have made a new child since.
 	ReadAgain
 	// Keep: it cannot be told whether it is in a live job (its job state,
-	// or the live jobs, could not be read), or it cannot be identified:
-	// it is left alone and keeps the slots out of use.
+	// its creation time or the live jobs could not be read), or it cannot
+	// be identified: it is left alone and keeps the slots out of use. A
+	// failed read of the live jobs ends nothing, in a job or not.
 	Keep
 )
 
@@ -129,14 +149,18 @@ func Decide(p Proc, live Live, liveOK, second bool) Action {
 	case Unidentified:
 		return Keep
 	}
+	if !liveOK {
+		return Keep
+	}
 	switch p.Job {
 	case InNoJob:
 		return End
 	case JobUnknown:
 		return Keep
 	}
-	// In some job.
-	if !liveOK {
+	// In some job: without its creation time it cannot be matched to a
+	// live job.
+	if p.Created == 0 {
 		return Keep
 	}
 	if live.holds(p.PID, p.Created) {

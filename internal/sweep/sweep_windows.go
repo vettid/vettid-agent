@@ -11,6 +11,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/runslots"
 )
 
 // Recorder is the slots' durable records, as the sweep reads and clears
@@ -26,8 +28,9 @@ type Config struct {
 	// Runners is each of the pairing's runner SIDs and its slot.
 	Runners map[string]int
 	// Live asks the service what is live (the channel's live query). It
-	// returns an empty Live when the service is not running: then no job
-	// is live.
+	// returns Live{Stopped: true} only when the service manager reports
+	// the service stopped; any other state, or an answer that cannot be
+	// read, is an error.
 	Live func() (Live, error)
 	// Records is the slots' records; nil if there is no records folder.
 	Records Recorder
@@ -54,9 +57,13 @@ type Report struct {
 	NoDebug bool
 	// Listed is how many processes were looked at.
 	Listed int
-	// Ended: a runner's processes outside every live job, ended and the
-	// end confirmed.
+	// Ended: a runner's processes outside every live job, ended by the
+	// sweep and the end confirmed.
 	Ended []Found
+	// Exited: a runner's processes outside every live job that exited
+	// before the sweep could end them (its end failed, then the wait
+	// found it gone).
+	Exited []Found
 	// NotEnded: a runner's processes outside every live job that could
 	// not be ended, or whose end was not confirmed.
 	NotEnded []Found
@@ -74,6 +81,17 @@ type Report struct {
 	// Marked is the slots that carry a key mark (only the repair clears
 	// it).
 	Marked []int
+	// MarkUnread is why each slot's key mark could not be read, for the
+	// slots where it could not: such a slot is taken as marked.
+	MarkUnread map[int]string
+}
+
+// Degraded says whether the sweep left something undone: it could not
+// run with SeDebugPrivilege, a slot stays out of use, a slot carries a
+// key mark or its mark could not be read, or a process was left alone.
+func (r Report) Degraded() bool {
+	return r.NoDebug || len(r.Kept) > 0 || len(r.Marked) > 0 || len(r.MarkUnread) > 0 ||
+		len(r.NotEnded) > 0 || len(r.Unsure) > 0 || len(r.Unidentified) > 0
 }
 
 func (r *Report) keep(slot int, why string) {
@@ -109,7 +127,7 @@ func Sweep(c Config) (Report, error) {
 				rep.keep(s, "SeDebugPrivilege could not be enabled, so its record is not cleared")
 			}
 		}
-		rep.Marked = marked(c.Records, slots)
+		marked(c.Records, slots, &rep)
 		return rep, nil
 	}
 	live, lerr := c.Live()
@@ -123,7 +141,7 @@ func Sweep(c Config) (Report, error) {
 		if id == 0 || id == 4 || id == self {
 			continue
 		}
-		p, ok := inspect(id, c.Runners)
+		p, ok := inspectProc(id, c.Runners)
 		if !ok {
 			continue // exited
 		}
@@ -155,7 +173,7 @@ func Sweep(c Config) (Report, error) {
 		}
 	}
 	clearRecords(c, slots, &rep)
-	rep.Marked = marked(c.Records, slots)
+	marked(c.Records, slots, &rep)
 	return rep, nil
 }
 
@@ -168,18 +186,23 @@ func keepProc(p *proc, lerr error, rep *Report) {
 		for s := 1; s <= maxSlot; s++ {
 			rep.keep(s, "a process the sweep cannot identify")
 		}
+	case lerr != nil:
+		f.Why = "which runs are live could not be read from the service: " + lerr.Error()
+		rep.Unsure = append(rep.Unsure, f)
+		rep.keep(p.Slot, "a runner process left alone because which runs are live could not be read")
+	case p.Job == JobUnknown:
+		f.Why = "whether it is in a job could not be read"
+		rep.Unsure = append(rep.Unsure, f)
+		rep.keep(p.Slot, "a runner process the sweep could not tell apart from a live run's")
 	default:
-		f.Why = "it is in some job, and whether that job is live cannot be read"
-		if lerr != nil {
-			f.Why += fmt.Sprintf(" (the service's answer: %v)", lerr)
-		}
+		f.Why = "it is in a job, and its start time could not be read to match it to a live run's"
 		rep.Unsure = append(rep.Unsure, f)
 		rep.keep(p.Slot, "a runner process the sweep could not tell apart from a live run's")
 	}
 }
 
-// maxSlot is the highest slot number (runslots.Count).
-const maxSlot = 2
+// maxSlot is the highest slot number.
+const maxSlot = runslots.Count
 
 func slotsOf(runners map[string]int) []int {
 	seen := map[int]bool{}
@@ -201,28 +224,39 @@ func hasRecord(r Recorder, slot int) (bool, error) {
 	return r.Has(slot)
 }
 
-func marked(r Recorder, slots []int) []int {
-	var out []int
+// marked reports each slot's key mark: a mark found, or a mark that
+// could not be read (taken as marked).
+func marked(r Recorder, slots []int, rep *Report) {
 	if r == nil {
-		return nil
+		return
 	}
 	for _, s := range slots {
-		if m, _ := r.Marked(s); m {
-			out = append(out, s)
+		m, err := r.Marked(s)
+		switch {
+		case err != nil:
+			if rep.MarkUnread == nil {
+				rep.MarkUnread = map[int]string{}
+			}
+			rep.MarkUnread[s] = err.Error()
+		case m:
+			rep.Marked = append(rep.Marked, s)
 		}
 	}
-	return out
 }
 
 // clearRecords clears each slot's crash record once nothing of that slot
 // is left: no process of its runner was left unended or unsure, and no
-// process at all is unidentified. A slot the service reports creating is
-// waited for, and its record read again.
+// process at all is unidentified. A record is cleared only while the
+// service cannot be writing it: the service manager reports the service
+// stopped, or the service holds that slot out of use for its record
+// (Live.Held). A slot the service reports creating is waited for; a slot
+// it reports in use or free holds the service's own record, which is
+// left alone.
 func clearRecords(c Config, slots []int, rep *Report) {
 	for _, s := range slots {
 		has, err := hasRecord(c.Records, s)
 		if err != nil {
-			rep.keep(s, fmt.Sprintf("its record cannot be read: %v", err))
+			rep.keep(s, "its record could not be read: "+err.Error())
 			continue
 		}
 		if !has {
@@ -231,32 +265,35 @@ func clearRecords(c Config, slots []int, rep *Report) {
 		if _, kept := rep.Kept[s]; kept {
 			continue // what keeps it is already said
 		}
-		creating, err := waitCreate(c, s)
-		if err != nil {
-			rep.keep(s, fmt.Sprintf("whether its create is in progress cannot be read: %v", err))
+		held, creating, err := waitHeld(c, s)
+		switch {
+		case err != nil:
+			rep.keep(s, "which runs are live could not be read from the service, so its record is not cleared: "+err.Error())
 			continue
-		}
-		if creating {
-			rep.keep(s, "the service still reports its create in progress")
+		case creating:
+			rep.keep(s, "the service still reports a run starting in it")
 			continue
+		case !held:
+			continue // the service's own record, of a run it holds
 		}
-		if has, err := hasRecord(c.Records, s); err != nil || !has {
-			if err != nil {
-				rep.keep(s, fmt.Sprintf("its record cannot be read: %v", err))
-			}
-			continue // the create finished and the service cleared it
+		if has, err := hasRecord(c.Records, s); err != nil {
+			rep.keep(s, "its record could not be read: "+err.Error())
+			continue
+		} else if !has {
+			continue // the service resolved it meanwhile
 		}
 		if err := c.Records.Clear(s); err != nil {
-			rep.keep(s, fmt.Sprintf("its record could not be cleared: %v", err))
+			rep.keep(s, "its record could not be cleared: "+err.Error())
 			continue
 		}
 		rep.Cleared = append(rep.Cleared, s)
 	}
 }
 
-// waitCreate reads the live answer until slot's create is no longer in
-// progress, within the configured tries; creating says it still is.
-func waitCreate(c Config, slot int) (creating bool, err error) {
+// waitHeld reads the live answer until slot's create is no longer in
+// progress, within the configured tries: held says its record may be
+// cleared (Live.held), creating that its create is still in progress.
+func waitHeld(c Config, slot int) (held, creating bool, err error) {
 	tries := c.CreateTries
 	if tries < 1 {
 		tries = 1
@@ -264,13 +301,16 @@ func waitCreate(c Config, slot int) (creating bool, err error) {
 	for i := 0; ; i++ {
 		lv, err := c.Live()
 		if err != nil {
-			return false, err
+			return false, false, err
+		}
+		if lv.held(slot) {
+			return true, false, nil
 		}
 		if !lv.creating(slot) {
-			return false, nil
+			return false, false, nil
 		}
 		if i+1 >= tries {
-			return true, nil
+			return false, true, nil
 		}
 		time.Sleep(c.CreateWait)
 	}
@@ -296,26 +336,40 @@ func (p *proc) found() Found {
 	return Found{PID: p.PID, Image: p.image, Session: p.session, Slot: p.Slot}
 }
 
-// end ends p and confirms the end by a wait; p is closed.
+// end ends p and confirms the end by a wait; p is closed. A process is
+// reported ended only when the sweep's own end succeeded and the wait
+// confirmed it.
 func end(p *proc, rep *Report) {
 	defer p.close()
 	f := p.found()
 	if !p.canEnd {
 		f.Why = "it could not be opened to end it"
 		rep.NotEnded = append(rep.NotEnded, f)
-		rep.keep(p.Slot, "a runner process outside every live job that could not be ended")
+		rep.keep(p.Slot, "a runner process outside every live run that could not be ended")
 		return
 	}
 	terr := windows.TerminateProcess(p.h, 1)
 	ev, werr := windows.WaitForSingleObject(p.h, endWait)
-	if werr != nil || ev != windows.WAIT_OBJECT_0 {
-		f.Why = fmt.Sprintf("its end is not confirmed (terminate: %v, wait: %d, %v)", terr, ev, werr)
+	gone := werr == nil && ev == windows.WAIT_OBJECT_0
+	switch {
+	case terr != nil && gone:
+		rep.Exited = append(rep.Exited, f)
+	case terr != nil:
+		f.Why = "it could not be ended: " + terr.Error()
 		rep.NotEnded = append(rep.NotEnded, f)
-		rep.keep(p.Slot, "a runner process outside every live job whose end is not confirmed")
-		return
+		rep.keep(p.Slot, "a runner process outside every live run that could not be ended")
+	case !gone:
+		f.Why = fmt.Sprintf("its end was not confirmed within %d seconds", endWait/1000)
+		rep.NotEnded = append(rep.NotEnded, f)
+		rep.keep(p.Slot, "a runner process outside every live run whose end was not confirmed")
+	default:
+		rep.Ended = append(rep.Ended, f)
 	}
-	rep.Ended = append(rep.Ended, f)
 }
+
+// inspectProc is inspect; a variable so a test can sweep processes of
+// its own making.
+var inspectProc = inspect
 
 // inspect opens process id and reads what the decision needs; ok is false
 // for one that exited before it was opened.
@@ -353,12 +407,6 @@ func inspect(id uint32, runners map[string]int) (*proc, bool) {
 	}
 	_ = windows.ProcessIdToSessionId(id, &p.session)
 	p.Ident, p.Slot = Identify(owner, user, runners)
-	if p.Ident == Runner && p.Created == 0 {
-		// Without its creation time it cannot be matched to a live job.
-		if p.Job == InSomeJob {
-			p.Job = JobUnknown
-		}
-	}
 	return p, true
 }
 
