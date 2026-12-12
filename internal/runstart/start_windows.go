@@ -159,7 +159,11 @@ type Error struct {
 	// LinkErr is that read's failure, if it failed: BecameLink is then
 	// not known, not false.
 	LinkErr error
-	Err     error
+	// LinkRead says that read has been made: until then BecameLink, Tag
+	// and LinkErr say nothing (a refusal whose cleanup is pending may not
+	// have read the folder yet).
+	LinkRead bool
+	Err      error
 
 	retry func() error
 }
@@ -191,13 +195,6 @@ func (e *Error) Finish() error {
 	}
 	e.retry, e.Pending = nil, false
 	return nil
-}
-
-// PendingError is a refusal at step whose cleanup is pending, with retry
-// as that cleanup (Finish). It is for the tests of what holds a refused
-// start until its cleanup is done (the run slots); Start makes its own.
-func PendingError(step string, err error, retry func() error) *Error {
-	return &Error{Step: step, Pending: true, Err: err, retry: retry}
 }
 
 // Run is a started run: the program resumed in its job, its working
@@ -468,7 +465,7 @@ func refuse(step string, err error) error { return &Error{Step: step, Err: err} 
 // found of the held folder; if the cleanup is left pending, e.Finish runs
 // it again and carries that too.
 func (st *starter) refused(e *Error) {
-	carry := func() { e.BecameLink, e.Tag, e.LinkErr = st.link, st.tag, st.linkErr }
+	carry := func() { e.BecameLink, e.Tag, e.LinkErr, e.LinkRead = st.link, st.tag, st.linkErr, st.linkRead }
 	cerr := st.cleanup()
 	carry()
 	if cerr != nil {

@@ -358,8 +358,8 @@ func TestRefusedCarriesTheLink(t *testing.T) {
 	st := &starter{held: held}
 	e := &Error{Step: StepCwdAfterResume, Started: true, Err: errors.New("x")}
 	st.refused(e)
-	if e.Pending || !e.BecameLink || e.Tag != 0x1234 {
-		t.Errorf("at once: pending %v, link %v, tag %#x", e.Pending, e.BecameLink, e.Tag)
+	if e.Pending || !e.LinkRead || !e.BecameLink || e.Tag != 0x1234 {
+		t.Errorf("at once: pending %v, read %v, link %v, tag %#x", e.Pending, e.LinkRead, e.BecameLink, e.Tag)
 	}
 
 	// Pending, then after Finish.
@@ -368,12 +368,12 @@ func TestRefusedCarriesTheLink(t *testing.T) {
 	st = &starter{held: held, checked: worker}
 	e = &Error{Step: StepCwdAfterResume, Started: true, Err: errors.New("x")}
 	st.refused(e)
-	if !e.Pending || e.BecameLink || held.events != nil {
-		t.Fatalf("with the worker running: pending %v, link %v, events %v", e.Pending, e.BecameLink, held.events)
+	if !e.Pending || e.LinkRead || e.BecameLink || held.events != nil {
+		t.Fatalf("with the worker running: pending %v, read %v, link %v, events %v", e.Pending, e.LinkRead, e.BecameLink, held.events)
 	}
 	close(worker)
-	if err := e.Finish(); err != nil || e.Pending || !e.BecameLink || e.Tag != 0x5678 {
-		t.Errorf("after Finish: %v, pending %v, link %v, tag %#x", err, e.Pending, e.BecameLink, e.Tag)
+	if err := e.Finish(); err != nil || e.Pending || !e.LinkRead || !e.BecameLink || e.Tag != 0x5678 {
+		t.Errorf("after Finish: %v, pending %v, read %v, link %v, tag %#x", err, e.Pending, e.LinkRead, e.BecameLink, e.Tag)
 	}
 
 	// A failed read.
@@ -382,7 +382,7 @@ func TestRefusedCarriesTheLink(t *testing.T) {
 	st = &starter{held: held}
 	e = &Error{Step: StepProgramResume, Err: errors.New("x")}
 	st.refused(e)
-	if !errors.Is(e.LinkErr, readErr) || e.BecameLink {
+	if !errors.Is(e.LinkErr, readErr) || !e.LinkRead || e.BecameLink {
 		t.Errorf("a failed read: link %v, err %v", e.BecameLink, e.LinkErr)
 	}
 	if want := []string{"link", "close"}; !slices.Equal(held.events, want) {

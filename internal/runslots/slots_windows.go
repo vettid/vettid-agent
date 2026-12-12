@@ -96,9 +96,9 @@ type slot struct {
 	// lateEnd is what the run's end found when Tidy, not Done, confirmed
 	// it; kept for Status until the slot is taken again.
 	lateEnd *runstart.EndResult
-	// lateRefusal is what a refused start's held-folder read found when
-	// Tidy, not Done, finished its cleanup; kept for Status until the
-	// slot is taken again.
+	// lateRefusal is what a refused start's held-folder read found once
+	// the slot finished its pending cleanup (in Done or a later Tidy);
+	// kept for Status until the slot is taken again.
 	lateRefusal *LinkResult
 	// endErr is why Done could not confirm the run's end.
 	endErr error
@@ -110,6 +110,9 @@ type LinkResult struct {
 	BecameLink bool
 	Tag        uint32
 	LinkErr    error
+	// LinkRead says the read has been made; until then the other fields
+	// say nothing.
+	LinkRead bool
 }
 
 // endRun ends a started run (runstart.Run.End); a variable so a test
@@ -231,9 +234,10 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 //
 // From Done on, the slot owns the run's end and the refused start's
 // cleanup (runstart.Error.Finish): the caller does not call them again,
-// and does not read a pending refusal's BecameLink, Tag or LinkErr after
-// Done, since its cleanup, run by Tidy, writes them (Status.LateRefusal
-// has what it found).
+// and does not read a pending refusal's BecameLink, Tag, LinkErr or
+// LinkRead after Done, since its cleanup, run by Tidy, writes them:
+// Status.PendingRefusal has what it has found while the cleanup is
+// pending, and Status.LateRefusal what it found once it finished.
 // Only the lease of the slot's current Take may end it, once: a lease
 // already done, or a copy of one, is refused and changes nothing.
 func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, error) {
@@ -304,7 +308,7 @@ func (s *Slots) tidy(sl *slot, end bool) {
 			pending = append(pending, fmt.Errorf("the refused run's cleanup is not done: %w", err))
 		} else {
 			e := sl.refusal
-			sl.refusal, sl.lateRefusal = nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr}
+			sl.refusal, sl.lateRefusal = nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
 		}
 	}
 	if len(pending) > 0 || sl.keyMark != nil {
@@ -449,9 +453,14 @@ type Status struct {
 	// It is a copy.
 	LateEnd *runstart.EndResult
 	// LateRefusal is what the slot's last refused start's held-folder
-	// read found when Tidy, not Done, finished its cleanup (nil
-	// otherwise), until the slot is taken again. It is a copy.
+	// read found once the slot finished its pending cleanup (in Done or a
+	// later Tidy; nil otherwise), until the slot is taken again. It is a
+	// copy.
 	LateRefusal *LinkResult
+	// PendingRefusal is what that read has found so far while the
+	// refused start's cleanup is still pending (nil otherwise). It is a
+	// copy.
+	PendingRefusal *LinkResult
 }
 
 // Status is the slots' status.
@@ -472,6 +481,9 @@ func (s *Slots) status() []Status {
 		if sl.lateRefusal != nil {
 			r := *sl.lateRefusal
 			st.LateRefusal = &r
+		}
+		if e := sl.refusal; e != nil {
+			st.PendingRefusal = &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
 		}
 		if sl.reason != nil {
 			st.Reason = sl.reason.Error()

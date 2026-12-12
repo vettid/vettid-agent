@@ -1,0 +1,214 @@
+//go:build windows && runtest
+
+package runslots
+
+// The run slots' tests that use the run packages' test seams
+// (runstart.PendingError, runfolders.SetKeyBeforeDelete), built only
+// with the runtest tag; CI's run slots step runs them by name.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/runfolders"
+	"github.com/vettid/vettid-agent/internal/runstart"
+)
+
+// A refused start whose cleanup is pending (a *runstart.Error with
+// Pending, as Start returns it, here wrapped): key/ goes at once, the
+// other folders wait, the slot is out of use until its Finish succeeds.
+func TestDonePendingRefusal(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Folders.GrantRun(testLogon); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.Folders.KeyPath(), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok := false
+	refusal := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		if ok {
+			return nil
+		}
+		return errors.New("the job is not confirmed ended")
+	})
+	if _, err := l.Done(nil, fmt.Errorf("starting: %w", refusal)); err == nil {
+		t.Fatal("Done with a pending cleanup freed the slot")
+	}
+	wantState(t, s, 1, OutOfUse)
+	slot := filepath.Join(c.RunsDir, "1")
+	if _, err := os.Lstat(filepath.Join(slot, runfolders.Key)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("key is still there: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(slot, runfolders.Work)); err != nil {
+		t.Errorf("work was removed while the cleanup is pending: %v", err)
+	}
+	s.Tidy()
+	wantState(t, s, 1, OutOfUse)
+	ok = true
+	s.Tidy()
+	wantState(t, s, 1, Free)
+	if n := entries(t, slot); len(n) != 0 {
+		t.Errorf("slot 1 holds %v after Tidy", n)
+	}
+}
+
+// What a refused start's cleanup found about its held folder, once Tidy
+// finishes it, is in Status (a copy) until the next Take.
+func TestDoneRefusalLateLink(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := false
+	var refusal *runstart.Error
+	refusal = runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		if !ok {
+			return errors.New("the job is not confirmed ended")
+		}
+		refusal.LinkRead, refusal.BecameLink, refusal.Tag = true, true, windows.IO_REPARSE_TAG_MOUNT_POINT
+		return nil
+	})
+	if _, err := l.Done(nil, refusal); err == nil {
+		t.Fatal("Done with a pending cleanup freed the slot")
+	}
+	if st := wantState(t, s, 1, OutOfUse); st.LateRefusal != nil {
+		t.Errorf("a late result before the cleanup: %+v", st.LateRefusal)
+	}
+	ok = true
+	st := s.Tidy()[0]
+	if st.State != Free {
+		t.Fatalf("after Tidy: %v (%s)", st.State, st.Reason)
+	}
+	if r := st.LateRefusal; r == nil || !r.LinkRead || !r.BecameLink || r.Tag != windows.IO_REPARSE_TAG_MOUNT_POINT || r.LinkErr != nil {
+		t.Fatalf("the late result: %+v", r)
+	}
+	st.LateRefusal.Tag = 0
+	if got := s.Status()[0].LateRefusal; got == nil || got.Tag != windows.IO_REPARSE_TAG_MOUNT_POINT {
+		t.Errorf("Status gave the slot's own late result: %+v", got)
+	}
+	if _, err := s.Take(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Status()[0].LateRefusal; got != nil {
+		t.Errorf("a late result after the next Take: %+v", got)
+	}
+}
+
+// A key/ replaced before its DELETE open (ErrKeyChanged) marks the slot,
+// through a restart, until Repaired.
+func TestKeyChangedMarksSlot(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Folders.GrantRun(testLogon); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(c.RunsDir, "1", runfolders.Key)
+	wantThere(t, key, true)
+	aside := filepath.Join(t.TempDir(), "moved")
+	runfolders.SetKeyBeforeDelete(func() {
+		if err := os.Rename(key, aside); err != nil {
+			t.Error(err)
+		}
+		if err := os.Mkdir(key, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	defer runfolders.SetKeyBeforeDelete(nil)
+	// The mark is written while the replacement is still there.
+	kept := 0
+	keyMarkKept = func() {
+		kept++
+		wantThere(t, key, true)
+	}
+	defer func() { keyMarkKept = nil }()
+	if _, err := l.Done(nil, nil); !errors.Is(err, runfolders.ErrKeyChanged) {
+		t.Fatalf("Done: %v, want ErrKeyChanged", err)
+	}
+	runfolders.SetKeyBeforeDelete(nil)
+	keyMarkKept = nil
+	if kept != 1 {
+		t.Errorf("the mark was written %d times, want once", kept)
+	}
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "repaired") {
+		t.Errorf("the reason: %s", st.Reason)
+	}
+	wantThere(t, key, false)
+	wantThere(t, markFile(c, 1), true)
+	s.Close()
+	s = open(t, c)
+	wantState(t, s, 1, OutOfUse)
+	if err := s.Repaired(1); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, s, 1, Free)
+}
+
+// While a refused start's cleanup keeps failing, Status shows what its
+// held-folder read has found so far (a copy), and whether it has been
+// made at all (LinkRead); once Tidy finishes the cleanup, that moves to
+// LateRefusal.
+func TestDoneRefusalPendingLink(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	var refusal *runstart.Error
+	refusal = runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		calls++
+		switch calls {
+		case 1: // Done's: the job is not confirmed ended, so the folder is not read yet
+			return errors.New("the job is not confirmed ended")
+		case 2: // the first Tidy's: the folder is read, another step still fails
+			refusal.LinkRead, refusal.BecameLink, refusal.Tag = true, true, windows.IO_REPARSE_TAG_MOUNT_POINT
+			return errors.New("the station entry is not removed")
+		}
+		return nil
+	})
+	if _, err := l.Done(nil, refusal); err == nil {
+		t.Fatal("Done with a pending cleanup freed the slot")
+	}
+	st := wantState(t, s, 1, OutOfUse)
+	if r := st.PendingRefusal; r == nil || r.LinkRead || r.BecameLink {
+		t.Fatalf("the pending result before the read: %+v", r)
+	}
+	st = s.Tidy()[0]
+	if r := st.PendingRefusal; st.State != OutOfUse || r == nil || !r.LinkRead || !r.BecameLink || r.Tag != windows.IO_REPARSE_TAG_MOUNT_POINT {
+		t.Fatalf("after the read, still pending: %v, %+v", st.State, r)
+	}
+	if st.LateRefusal != nil {
+		t.Errorf("a late result while pending: %+v", st.LateRefusal)
+	}
+	st.PendingRefusal.Tag = 0
+	if got := s.Status()[0].PendingRefusal; got == nil || got.Tag != windows.IO_REPARSE_TAG_MOUNT_POINT {
+		t.Errorf("Status gave the refusal's own fields: %+v", got)
+	}
+	st = s.Tidy()[0]
+	if st.State != Free || st.PendingRefusal != nil {
+		t.Fatalf("after the cleanup: %v, pending %+v", st.State, st.PendingRefusal)
+	}
+	if r := st.LateRefusal; r == nil || !r.LinkRead || !r.BecameLink {
+		t.Errorf("the late result: %+v", r)
+	}
+}
