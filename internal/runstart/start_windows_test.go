@@ -405,3 +405,40 @@ func TestCreateLauncherGuard(t *testing.T) {
 		t.Errorf("createLauncher: %v, process %#x; want the guard's refusal", err, pi.Process)
 	}
 }
+
+// The password's bytes are cleared as soon as the logon returns, before
+// anything else of the run: AfterLogon sees them cleared, with the
+// logon's error number; the logon got them whole.
+func TestPasswordClearedAtTheLogon(t *testing.T) {
+	var calls []string
+	orig := logonUser
+	t.Cleanup(func() { logonUser = orig })
+	var got []byte
+	logonUser = func(_ string, pw []byte) (windows.Token, uint32, error) {
+		got = append([]byte(nil), pw...)
+		return 0, 1326, errors.New("a test refusal")
+	}
+	pw := []byte("Aa1!-a-test-password")
+	called := false
+	s := Spec{Slot: 1, RunnerName: "vtdr-test-1", Password: pw, Folders: testFolders{calls: &calls}, Record: testRecord{calls: &calls},
+		AfterLogon: func(code uint32, err error) {
+			called = true
+			for _, c := range pw {
+				if c != 0 {
+					t.Error("the password's bytes are not cleared when the logon returns")
+					break
+				}
+			}
+			if code != 1326 || err == nil {
+				t.Errorf("AfterLogon(%d, %v), want the logon's 1326", code, err)
+			}
+		}}
+	_, err := Start(s)
+	var e *Error
+	if !errors.As(err, &e) || e.Step != StepSignIn || e.Code != 1326 {
+		t.Errorf("Start: %v, want the sign-in refusal", err)
+	}
+	if !called || string(got) != "Aa1!-a-test-password" {
+		t.Errorf("AfterLogon called %v; the logon got the password whole: %v", called, string(got) == "Aa1!-a-test-password")
+	}
+}

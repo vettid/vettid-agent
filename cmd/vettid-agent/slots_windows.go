@@ -20,13 +20,15 @@ import (
 
 // serviceSlots is the service's run slots and the runner passwords they
 // need (AGENT-PLAN A3.10c): opened at the service's start, before any
-// client is served. One lock covers its calls (the runners op, status,
-// the tick and Close).
+// client is served. Its lock is taken for reading by its calls (the
+// runners op, status, the tick, and a run while it is set up, not across
+// its wait), which go on side by side, each store having its own lock;
+// for writing only by Close, after stopRuns has ended every run.
 type serviceSlots struct {
 	n, dir, service string
 	log             *slog.Logger
 
-	mu sync.Mutex
+	mu sync.RWMutex
 	// pws is the runner passwords' store; nil if it could not be opened.
 	pws *runslots.Passwords
 	// slots is nil only when the slots themselves could not be opened
@@ -34,6 +36,18 @@ type serviceSlots struct {
 	// slot with no usable password is out of use, with the reason.
 	slots *runslots.Slots
 	why   string
+	// stateRefused says the state folder's check refused it (openSlots):
+	// the service then stops before it reports itself running.
+	stateRefused bool
+	// gen is the password generation checked at the start (tryPasswords):
+	// a run uses only it, and a pair stored since takes effect at the
+	// next start.
+	gen string
+	// runCtx ends with stopRuns (the service's stop), which also waits
+	// for every run (runs) to end before the slots close.
+	runCtx    context.Context
+	runCancel context.CancelFunc
+	runs      sync.WaitGroup
 }
 
 // checkLogon is runner.CheckLogon; a variable so a test can answer for
@@ -67,13 +81,16 @@ var markOf = (*runslots.Passwords).MarkOf
 // account's lockout.
 func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 	ss := &serviceSlots{n: n, dir: dir, service: service, log: log}
+	ss.runCtx, ss.runCancel = context.WithCancel(context.Background())
 	// The state folder first, by the state package's own creation and
 	// check (its private list): on a first start it does not exist yet.
 	// A folder the check refuses holds nothing of the service's: no
 	// password store, no slots, no logon and no recovery under it.
 	if err := state.MakeDir(dir); err != nil {
-		log.Warn("the state folder is refused", "err", err)
+		// Logged without the error's text, which names the folder.
+		log.Warn("the state folder is refused")
 		ss.why = "the state folder is refused: " + err.Error()
+		ss.stateRefused = true
 		return ss
 	}
 	unusable := map[int]error{}
@@ -132,6 +149,7 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 		return
 	}
 	gen := sealed.Generation
+	ss.gen = gen
 	for slot := 1; slot <= runslots.Count; slot++ {
 		mark, why, err := ss.pws.MarkOf(gen, slot)
 		switch {
@@ -161,26 +179,15 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 		var le *runner.LogonError
 		switch {
 		case lerr == nil:
-			if err := endAttempt(ss.pws, gen, slot); err != nil {
-				// The slot is usable now; at the next start the mark
-				// left counts as refused, and status says so then.
-				ss.log.Warn("an attempt mark could not be cleared", "slot", slot, "err", err)
+			// A mark left (read back by endChecked) makes the slot
+			// unusable now: it would count as refused at the next start.
+			if why := ss.endChecked(gen, slot, ""); why != nil {
+				unusable[slot] = why
 			}
 		case errors.As(lerr, &le) && !le.Lasting():
 			cause := strings.TrimSuffix(lerr.Error(), ".")
-			if err := endAttempt(ss.pws, gen, slot); err != nil {
-				// A mark left counts as refused at the next start. End may
-				// fail only to confirm the removal, so the mark is read
-				// back: status says what holds, not a guess.
-				ss.log.Warn("an attempt mark could not be cleared", "slot", slot, "err", err)
-				switch m, _, merr := markOf(ss.pws, gen, slot); {
-				case merr == nil && m == runslots.NotTried:
-					unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)
-				case merr == nil:
-					unusable[slot] = fmt.Errorf("%s, and its logon attempt mark could not be cleared, so it is not tried again; an administrator stores a new pair", cause)
-				default:
-					unusable[slot] = fmt.Errorf("%s, and the removal of its logon attempt mark is unconfirmed: if the mark remains, it is not tried again and an administrator stores a new pair", cause)
-				}
+			if why := ss.endChecked(gen, slot, cause); why != nil {
+				unusable[slot] = why
 				break
 			}
 			unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)
@@ -196,8 +203,22 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 	}
 }
 
-// Close releases the slots and the passwords' store.
+// stopRuns ends every run in flight (their jobs are ended by Done) and
+// waits until each has; no run starts after it.
+func (ss *serviceSlots) stopRuns() {
+	ss.runCancel()
+	// A run being set up under the read lock has counted itself in runs
+	// by the time the write lock is had; one set up after sees runCtx
+	// ended and does not start.
+	ss.mu.Lock()
+	ss.mu.Unlock()
+	ss.runs.Wait()
+}
+
+// Close ends the runs in flight (stopRuns), then releases the slots and
+// the passwords' store.
 func (ss *serviceSlots) Close() {
+	ss.stopRuns()
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	if ss.slots != nil {
@@ -213,8 +234,8 @@ func (ss *serviceSlots) Close() {
 // setRunners stores the runners op's passwords as one new generation
 // (the host's SetRunners). They take effect at the service's next start.
 func (ss *serviceSlots) setRunners(pws [][]byte) error {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
 	if ss.pws == nil {
 		return errors.New("the runner passwords' folder could not be opened at the service's start")
 	}
@@ -225,8 +246,8 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 // each slot's state after a Tidy, or why there are none (plain lines;
 // chosen, not in the spec: the owner words the status texts).
 func (ss *serviceSlots) lines() []string {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
 	if ss.slots == nil {
 		return []string{"Runs: not set up: " + ss.why + "."}
 	}
@@ -274,8 +295,8 @@ func (ss *serviceSlots) startTick(ctx context.Context, every time.Duration) (sto
 }
 
 func (ss *serviceSlots) tidyIfOutOfUse() {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
 	if ss.slots == nil {
 		return
 	}

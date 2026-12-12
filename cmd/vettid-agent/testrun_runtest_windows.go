@@ -1,0 +1,141 @@
+//go:build windows && runtest
+
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// The runtest build's test operation (channel.OpTestRun): it starts a run
+// in the service before any tool can (A3.8b brings the tool), for the
+// end-to-end tests of runs and the stop rule. Absent from every other
+// build.
+
+func init() {
+	// The kept answer's time, shortened so the stop rule's test ends in
+	// seconds; 10 minutes in every other build.
+	answerKept = 15 * time.Second
+	testOpHandlers[channel.OpTestRun] = testRun
+}
+
+// testRunTimeout bounds a test run.
+const testRunTimeout = 2 * time.Minute
+
+// testRunAnswer is the test operation's answer.
+type testRunAnswer struct {
+	Slot       int    `json:"slot"`
+	Started    bool   `json:"started"`
+	Exited     bool   `json:"exited"`
+	Exit       uint32 `json:"exit"`
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	Stopped    bool   `json:"stopped,omitempty"`
+	WaitErr    string `json:"wait_err,omitempty"`
+	BecameLink bool   `json:"became_link,omitempty"`
+	LinkErr    string `json:"link_err,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Err        string `json:"err,omitempty"`
+	// Output is sent apart from the answer's line (testRunLines).
+	Output string `json:"-"`
+}
+
+func answerOf(o runOutcome) testRunAnswer {
+	a := testRunAnswer{Slot: o.Slot, Started: o.Started, Exited: o.Exited, Exit: o.Exit, TimedOut: o.TimedOut, Stopped: o.Stopped,
+		BecameLink: o.BecameLink, Output: string(o.Output), Truncated: o.Truncated}
+	if o.WaitErr != nil {
+		a.WaitErr = o.WaitErr.Error()
+	}
+	if o.LinkErr != nil {
+		a.LinkErr = o.LinkErr.Error()
+	}
+	if o.Err != nil {
+		a.Err = o.Err.Error()
+	}
+	return a
+}
+
+// outChunk is how many bytes of output each "out" line carries, base64
+// encoded: well within the console exchange's line bound (64 KiB).
+const outChunk = 30000
+
+// testRunLines is the answer as the console exchange's text lines: the
+// answer's JSON (without the output), then the output in "out <base64>"
+// lines.
+func testRunLines(a testRunAnswer) []string {
+	b, _ := json.Marshal(a)
+	lines := []string{string(b)}
+	out := []byte(a.Output)
+	for len(out) > 0 {
+		n := min(len(out), outChunk)
+		lines = append(lines, "out "+base64.StdEncoding.EncodeToString(out[:n]))
+		out = out[n:]
+	}
+	return lines
+}
+
+// parseTestRun reads testRunLines' text (the lines joined, as Relay
+// writes them) back into the answer.
+func parseTestRun(text string) (testRunAnswer, error) {
+	lines := strings.Split(strings.TrimRight(text, "\r\n"), "\n")
+	var a testRunAnswer
+	if len(lines) == 0 || json.Unmarshal([]byte(strings.TrimSpace(lines[0])), &a) != nil {
+		return a, fmt.Errorf("not a test run's answer: %.200q", text)
+	}
+	var out strings.Builder
+	for _, l := range lines[1:] {
+		enc, ok := strings.CutPrefix(strings.TrimSpace(l), "out ")
+		if !ok {
+			return a, errors.New("a line of the answer is not output")
+		}
+		b, err := base64.StdEncoding.DecodeString(enc)
+		if err != nil {
+			return a, err
+		}
+		out.Write(b)
+	}
+	a.Output = out.String()
+	return a, nil
+}
+
+func testRun(ctx context.Context, h *serviceHost, rw io.ReadWriter, requestRead func()) {
+	out := &consoleWriter{w: rw}
+	req, err := channel.ReadTestRun(rw)
+	if err != nil {
+		fmt.Fprintln(out, "The request could not be read.")
+		out.exit(1)
+		return
+	}
+	requestRead()
+	ss, ok := h.runs.(*serviceSlots)
+	if !ok {
+		fmt.Fprintln(out, "The service holds no run slots.")
+		out.exit(1)
+		return
+	}
+	if req.Detach {
+		// Held across the hand-over to the run, which holds the service
+		// itself from its Take until its answer is no longer kept; the
+		// service's stop ends it (stopRuns).
+		h.Hold()
+		go func() {
+			defer h.Release()
+			o := ss.startRun(context.Background(), h, req.Program, req.Args, testRunTimeout)
+			h.Log.Info("a test run ended", "slot", o.Slot, "started", o.Started, "exit", o.Exit, "stopped", o.Stopped)
+		}()
+		fmt.Fprintln(out, `{"detached":true}`)
+		out.exit(0)
+		return
+	}
+	for _, l := range testRunLines(answerOf(ss.startRun(ctx, h, req.Program, req.Args, testRunTimeout))) {
+		fmt.Fprintln(out, l)
+	}
+	out.exit(0)
+}

@@ -105,7 +105,7 @@ func serviceRefusalText(code uint32) string {
 	case 102:
 		return "it was started under an account other than its own"
 	case 103:
-		return "its account holds privileges beyond the one it needs; an administrator should run `vettid-agent install --upgrade`"
+		return "its account holds privileges beyond the two it needs; an administrator should run `vettid-agent install --upgrade`"
 	case 104:
 		return "its account is in the Administrators group; an administrator should remove it from that group"
 	case 105:

@@ -1,0 +1,436 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/windows"
+
+	runs "github.com/vettid/vettid-agent/internal/run"
+	"github.com/vettid/vettid-agent/internal/runfolders"
+	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/runslots"
+	"github.com/vettid/vettid-agent/internal/runstart"
+)
+
+// answerKept is how long the service is held after a run's end for its
+// answer (AGENT-SEPARATE-ACCOUNT §5: no idle stop while a run is in
+// flight or its answer is kept). Only the hold is built here: keeping the
+// answer itself, under its request, and giving it out comes with the tool
+// that asks for runs (A3.8b). A variable only so the runtest build can
+// shorten it.
+var answerKept = 10 * time.Minute
+
+// launcherPath is the launcher's path: vettid-agent-launcher.exe beside
+// this program, in its administrator-only folder, which is also the
+// launcher's current directory (chosen; not in the spec). A variable so a
+// test can name another.
+var launcherPath = func() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(exe), "vettid-agent-launcher.exe"), nil
+}
+
+// localSID and startProgram are runner.LocalSID and runstart.Start;
+// variables so a test can stand in for the runner account and the start.
+var (
+	localSID     = runner.LocalSID
+	startProgram = runstart.Start
+)
+
+// maxRunOutput bounds the output a run's outcome keeps (chosen); what
+// comes after it is read and dropped, so the program never blocks on a
+// full pipe.
+const maxRunOutput = 1 << 20
+
+// readerWait bounds the wait for the output's reader after Done: past it
+// the output pipe is closed under the reader (chosen).
+const readerWait = 5 * time.Second
+
+// waitStep is how often a run's wait looks at the service's stop and its
+// time limit (chosen).
+const waitStep = 200 * time.Millisecond
+
+// holder is what holds the service up (the host's Hold and Release).
+type holder interface {
+	Hold()
+	Release()
+}
+
+// runOutcome is what a run came to, each part kept apart.
+type runOutcome struct {
+	// Slot is the slot the run used; 0 if none was taken.
+	Slot int
+	// Started says the program was resumed: Start returned a run, or
+	// refused after the resume (runstart.Error.Started).
+	Started bool
+	// Exited and Exit: the program exited by itself, with that code.
+	Exited bool
+	Exit   uint32
+	// TimedOut: its time limit passed and the job was ended. Stopped: the
+	// service stopped (or the caller ended) and the job was ended, or the
+	// run was not launched. WaitErr: the wait failed.
+	TimedOut bool
+	Stopped  bool
+	WaitErr  error
+	// BecameLink, Tag and LinkErr are the read of the held working folder
+	// after the job ended (Done's runstart.EndResult, or a refusal's whose
+	// cleanup finished): a folder that became a link means the run's
+	// results need the folder warning.
+	BecameLink bool
+	Tag        uint32
+	LinkErr    error
+	// Output is the program's standard output and error, at most
+	// maxRunOutput; Truncated says more was dropped, or the reader was
+	// cut off.
+	Output    []byte
+	Truncated bool
+	// Err is why the run did not start, or why its end is not confirmed
+	// (the slot then stays out of use until Tidy confirms it).
+	Err error
+}
+
+// preparedRun is a run set up and not yet started.
+type preparedRun struct {
+	lease *runslots.Lease
+	spec  runstart.Spec
+	gen   string
+	// prog holds the program file open with read-only sharing until
+	// Start has returned: closed, it could be rewritten in place, keeping
+	// its file id, and the image check would pass on other bytes.
+	prog *runs.Program
+}
+
+// startRun runs program (an absolute path) with args in a free slot, as
+// that slot's runner (AGENT-PLAN A3.10c): Take, runstart.Start with the
+// slot's stored password of the generation checked at the service's
+// start, Started, the wait (until the program exits, timeout passes, ctx
+// ends or the service stops), then Done, which ends the job and removes
+// the run's folders. The service is held from the Take until answerKept
+// after Done (h).
+//
+// The run's logon is bracketed by the slot's attempt mark, as the check
+// at the start is (runslots.Passwords.Begin, then End once LogonUser
+// returns, through Spec.AfterLogon): a lasting refusal of the password
+// marks it refused and makes the slot unusable; one for now (the
+// account's own state) makes it unusable until the next start; a mark
+// left behind makes it unusable. A slot made unusable is made so by
+// Done itself (DoneUnusable). A pair stored since the start is not used
+// before the next start. A batch file is refused here: its command line
+// is A3.8b's.
+func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, args []string, timeout time.Duration) runOutcome {
+	pr, o, ok := ss.prepareRun(ctx, h, program, args)
+	if !ok {
+		return o
+	}
+	defer ss.runs.Done()
+	defer time.AfterFunc(answerKept, h.Release)
+	slot := pr.lease.Slot()
+
+	logonSeen := false
+	var unusable error
+	pr.spec.AfterLogon = func(code uint32, err error) {
+		logonSeen = true
+		unusable = ss.logonOutcome(pr.gen, slot, pr.spec.RunnerName, code, err)
+	}
+	// Checked again just before the launch: a stop meanwhile starts
+	// nothing.
+	if ctx.Err() != nil || ss.runCtx.Err() != nil {
+		pr.prog.Close()
+		clear(pr.spec.Password)
+		unusable = ss.endChecked(pr.gen, slot, "")
+		_, derr := ss.done(pr.lease, nil, nil, unusable)
+		o.Stopped, o.Err = true, errors.Join(errors.New("the service is stopping"), derr)
+		return o
+	}
+	r, err := startProgram(pr.spec)
+	pr.prog.Close() // held until Start returned
+	clear(pr.spec.Password)
+	if !logonSeen {
+		// Start refused before the logon: none was made, the mark goes.
+		unusable = ss.endChecked(pr.gen, slot, "")
+	}
+	if err != nil {
+		var re *runstart.Error
+		if errors.As(err, &re) {
+			o.Started = re.Started
+			if !re.Pending && re.LinkRead {
+				o.BecameLink, o.Tag, o.LinkErr = re.BecameLink, re.Tag, re.LinkErr
+			}
+		}
+		_, derr := ss.done(pr.lease, nil, err, unusable)
+		o.Err = errors.Join(err, derr)
+		return o
+	}
+	defer r.Output.Close()
+	o.Started = true
+	if err := pr.lease.Started(r); err != nil {
+		ss.log.Warn("a run's start could not be marked", "slot", slot, "err", err)
+	}
+	read := make(chan outputRead, 1)
+	go func() { read <- readOutput(r.Output) }()
+	w := waitRun(ctx, ss.runCtx, r.Wait, waitStep, timeout)
+	o.Exited, o.Exit, o.TimedOut, o.Stopped, o.WaitErr = w.exited, w.exit, w.timedOut, w.stopped, w.err
+	res, derr := ss.done(pr.lease, r, nil, unusable)
+	if !o.Exited && res.Exited {
+		o.Exited, o.Exit = true, res.ExitCode
+	}
+	o.BecameLink, o.Tag, o.LinkErr = res.BecameLink, res.Tag, res.LinkErr
+	o.Err = derr
+	rd := awaitOutput(read, func() { r.Output.Close() }, readerWait)
+	o.Output, o.Truncated = rd.b, rd.truncated
+	return o
+}
+
+// done ends the lease, making the slot unusable for why in the same step
+// when why is not nil.
+func (ss *serviceSlots) done(lease *runslots.Lease, r *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+	if why != nil {
+		return lease.DoneUnusable(r, startErr, why)
+	}
+	return lease.Done(r, startErr)
+}
+
+// prepareRun is startRun's part under the read lock: the program held
+// (and left held), the launcher there, a free slot taken, the service
+// held, the stored password of the checked generation opened after its
+// attempt mark is written, and the run's spec. ok false: o says why, and
+// nothing is left taken, held or open (a slot taken is given back by
+// Done, unusable when the refusal is the slot's own). ok true: the caller
+// owns the lease, the hold, the program, the spec's password and one
+// count of ss.runs. The read lock is not held after it.
+func (ss *serviceSlots) prepareRun(ctx context.Context, h holder, program string, args []string) (pr preparedRun, o runOutcome, ok bool) {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
+	if ss.slots == nil || ss.pws == nil {
+		o.Err = errors.New("the service holds no run slots: " + ss.why)
+		return
+	}
+	if ctx.Err() != nil || ss.runCtx.Err() != nil {
+		o.Stopped, o.Err = true, errors.New("the service is stopping")
+		return
+	}
+	p, err := runs.Prepare(program, "")
+	if err != nil {
+		o.Err = fmt.Errorf("the program: %w", err)
+		return
+	}
+	vol, idx, batch := p.Image()
+	if batch {
+		p.Close()
+		o.Err = errors.New("a batch file is not run here")
+		return
+	}
+	launcher, err := launcherPath()
+	if err == nil {
+		_, err = os.Stat(launcher)
+	}
+	if err != nil {
+		p.Close()
+		o.Err = fmt.Errorf("the launcher: %w", err)
+		return
+	}
+	lease, err := ss.slots.Take(false)
+	if err != nil {
+		p.Close()
+		o.Err = err
+		return
+	}
+	h.Hold()
+	o.Slot = lease.Slot()
+	gen := ss.gen
+	spec, slotBad, err := ss.runSpec(lease, launcher, p.Path, args, vol, idx, gen)
+	if err != nil {
+		p.Close()
+		var why error
+		if slotBad {
+			why = err
+		}
+		_, derr := ss.done(lease, nil, nil, why)
+		o.Err = errors.Join(err, derr)
+		time.AfterFunc(answerKept, h.Release)
+		return
+	}
+	ss.runs.Add(1)
+	return preparedRun{lease: lease, spec: spec, gen: gen, prog: p}, o, true
+}
+
+// endChecked removes slot's attempt mark of generation gen. If that fails
+// it reads the mark back: gone, nil; still there, or not readable, why
+// the slot is unusable, after cause (when not empty).
+func (ss *serviceSlots) endChecked(gen string, slot int, cause string) error {
+	err := endAttempt(ss.pws, gen, slot)
+	if err == nil {
+		return nil
+	}
+	ss.log.Warn("an attempt mark could not be cleared", "slot", slot, "err", err)
+	sep := ""
+	if cause != "" {
+		sep = ", and "
+	}
+	switch m, _, merr := markOf(ss.pws, gen, slot); {
+	case merr == nil && m == runslots.NotTried:
+		return nil
+	case merr == nil:
+		return fmt.Errorf("%s%sits logon attempt mark could not be cleared, so it is not tried again until an administrator stores a new pair", cause, sep)
+	default:
+		return fmt.Errorf("%s%sthe removal of its logon attempt mark is unconfirmed; if the mark remains, it is not tried again until an administrator stores a new pair", cause, sep)
+	}
+}
+
+// logonOutcome reads the run's logon (LogonUser's error number and error,
+// through Spec.AfterLogon): it removes the slot's attempt mark once the
+// logon's answer is known, and marks a lasting refusal refused. It
+// returns why the slot is unusable after the run, nil when it is not.
+func (ss *serviceSlots) logonOutcome(gen string, slot int, name string, code uint32, err error) error {
+	if err == nil {
+		return ss.endChecked(gen, slot, "")
+	}
+	le := &runner.LogonError{Name: name, Code: windows.Errno(code)}
+	cause := strings.TrimSuffix(le.Error(), ".")
+	if !le.Lasting() {
+		if why := ss.endChecked(gen, slot, cause); why != nil {
+			return why
+		}
+		return fmt.Errorf("%s; it is tried again at the service's next start", cause)
+	}
+	reason := cause + "; an administrator stores a new pair"
+	if rerr := ss.pws.Refuse(gen, slot, reason); rerr != nil {
+		// The attempt mark stays, so it is not tried again either.
+		ss.log.Warn("a refused runner password could not be marked", "slot", slot, "err", rerr)
+	}
+	ss.log.Warn("a runner password was refused at a run", "slot", slot)
+	return errors.New(reason)
+}
+
+// runSpec is the run's runstart.Spec for lease: the slot's runner and
+// its stored password of generation gen (refused if the stored pair is
+// another: it takes effect at the next start), whose attempt mark is
+// written before it is opened; the launcher; an environment the service
+// builds with the run's own profile folders (§3 (a)); and the run's work
+// folder as its current directory. slotBad says a refusal is the slot's
+// own (its runner, its mark, its password), so the slot goes unusable.
+func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string, args []string, vol uint32, idx uint64, gen string) (spec runstart.Spec, slotBad bool, err error) {
+	slot := lease.Slot()
+	sealed, ok, err := ss.pws.Load()
+	switch {
+	case err != nil || !ok:
+		return runstart.Spec{}, false, fmt.Errorf("the runner passwords: %v (stored %v)", err, ok)
+	case gen == "" || sealed.Generation != gen:
+		return runstart.Spec{}, false, errors.New("the runner passwords were stored again since the service started; they take effect at its next start")
+	}
+	name, err := runner.Name(ss.n, slot)
+	if err != nil {
+		return runstart.Spec{}, true, err
+	}
+	sid, ok, err := localSID(ss.n, slot)
+	if err != nil || !ok {
+		return runstart.Spec{}, true, fmt.Errorf("slot %d's runner account: %v (there %v)", slot, err, ok)
+	}
+	if mark, why, err := ss.pws.MarkOf(gen, slot); err != nil || mark != runslots.NotTried {
+		if why == "" {
+			why = fmt.Sprintf("its stored password is marked (%v)", err)
+		}
+		return runstart.Spec{}, true, errors.New(why)
+	}
+	if err := ss.pws.Begin(gen, slot); err != nil {
+		return runstart.Spec{}, true, fmt.Errorf("its logon attempt cannot be recorded, so it is not tried: %w", err)
+	}
+	pw, err := sealed.Open(slot)
+	if err != nil {
+		// No logon was made: the mark goes (or says why it stays).
+		if why := ss.endChecked(gen, slot, err.Error()); why != nil {
+			return runstart.Spec{}, true, why
+		}
+		return runstart.Spec{}, true, err
+	}
+	f := lease.Folders
+	sysRoot := os.Getenv("SystemRoot")
+	env := []string{
+		"SystemRoot=" + sysRoot, "windir=" + sysRoot, "SystemDrive=" + os.Getenv("SystemDrive"),
+		"PATH=" + filepath.Join(sysRoot, "System32"),
+		"USERPROFILE=" + f.Path(runfolders.Home), "HOME=" + f.Path(runfolders.Home),
+		"TEMP=" + f.Path(runfolders.Tmp), "TMP=" + f.Path(runfolders.Tmp),
+		"APPDATA=" + f.Path(runfolders.AppData), "LOCALAPPDATA=" + f.Path(runfolders.LocalAppData),
+	}
+	cmd := []string{windows.EscapeArg(program)}
+	for _, a := range args {
+		cmd = append(cmd, windows.EscapeArg(a))
+	}
+	return runstart.Spec{
+		Slot: slot, RunnerName: name, RunnerSID: sid.String(), Password: pw, ServiceSID: ss.service,
+		Launcher: launcher, LauncherDir: filepath.Dir(launcher), Env: env,
+		Program: program, CmdLine: strings.Join(cmd, " "), Cwd: f.Path(runfolders.Work),
+		ImageVolume: vol, ImageIndex: idx, Way: runstart.WayNone,
+		Folders: f, Record: ss.slots.Records(), Log: ss.log,
+	}, false, nil
+}
+
+// outputRead is what a run's output came to.
+type outputRead struct {
+	b         []byte
+	truncated bool
+}
+
+// readOutput reads r to its end, keeping at most maxRunOutput: what comes
+// after it is read and dropped, and says truncated.
+func readOutput(r io.Reader) outputRead {
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, io.LimitReader(r, maxRunOutput))
+	n, _ := io.Copy(io.Discard, r)
+	return outputRead{buf.Bytes(), n > 0}
+}
+
+// awaitOutput waits up to wait for the reader's result (done); past it,
+// cut closes the output under the reader, and what it had read so far is
+// kept, truncated.
+func awaitOutput(done <-chan outputRead, cut func(), wait time.Duration) outputRead {
+	select {
+	case rd := <-done:
+		return rd
+	case <-time.After(wait):
+		cut()
+		rd := <-done
+		rd.truncated = true
+		return rd
+	}
+}
+
+// waitResult is how a run's wait ended.
+type waitResult struct {
+	exited   bool
+	exit     uint32
+	timedOut bool
+	stopped  bool
+	err      error
+}
+
+// waitRun waits on a run (wait, its Run.Wait) a step at a time, until the
+// program exits, the wait fails, ctx or stop ends, or timeout passes.
+func waitRun(ctx, stop context.Context, wait func(time.Duration) (uint32, error), step, timeout time.Duration) waitResult {
+	deadline := time.Now().Add(timeout)
+	for {
+		exit, err := wait(step)
+		switch {
+		case err == nil:
+			return waitResult{exited: true, exit: exit}
+		case !errors.Is(err, runstart.ErrNotExited):
+			return waitResult{err: err}
+		case ctx.Err() != nil || stop.Err() != nil:
+			return waitResult{stopped: true}
+		case time.Now().After(deadline):
+			return waitResult{timedOut: true}
+		}
+	}
+}

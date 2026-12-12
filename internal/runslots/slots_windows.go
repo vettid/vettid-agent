@@ -111,6 +111,15 @@ type slot struct {
 	// is a create in progress (Live).
 	started bool
 	live    *runstart.Run
+	// pendingLink is a copy of the pending refusal's link result, taken
+	// under the lock when its Finish has returned (tidyApply): Status
+	// reads it, never the refusal itself, which a Tidy may be finishing
+	// without the lock.
+	pendingLink *LinkResult
+	// tidying is set while a Tidy waits on this slot without the lock
+	// (Tidy): no other tidy works it meanwhile, and Live answers that the
+	// slots' jobs cannot all be read.
+	tidying bool
 }
 
 // LinkResult is what a refused start's read of its held folder found
@@ -253,12 +262,29 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 // Only the lease of the slot's current Take may end it, once: a lease
 // already done, or a copy of one, is refused and changes nothing.
 func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, error) {
+	return l.done(run, startErr, nil)
+}
+
+// DoneUnusable is Done, and makes the slot unusable for why (as
+// Unusable) in the same step, under the lock: no Take finds it free in
+// between. why must not be nil.
+func (l *Lease) DoneUnusable(run *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+	if why == nil {
+		return runstart.EndResult{}, ErrBadSlot
+	}
+	return l.done(run, startErr, why)
+}
+
+func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndResult, error) {
 	s := l.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sl := l.sl
 	if sl.state != InUse || sl.gen != l.gen {
 		return runstart.EndResult{}, errors.New("runslots: the lease is already done")
+	}
+	if unusable != nil {
+		sl.unusable = unusable
 	}
 	sl.gen++ // this lease, and any copy of it, is done
 	sl.started, sl.live = true, nil
@@ -296,18 +322,40 @@ func (s *Slots) Unusable(n int, reason error) error {
 	}
 	sl.unusable = reason
 	s.outOfUse(sl, reason)
-	s.tidy(sl, false)
+	if !sl.tidying { // a Tidy under way applies it when it ends
+		s.tidy(sl, false)
+	}
 	return nil
 }
 
 // Tidy retries what keeps each out-of-use slot out of use, and returns
 // the slots' status.
+//
+// Its waits (a recorded launcher's end, a run's end, a refused start's
+// cleanup) are made without the lock: Tidy takes each out-of-use slot no
+// other Tidy is working (tidying), waits on it unlocked, then applies
+// what it found under the lock. Take, Done, Status and the other slot go
+// on meanwhile; an out-of-use slot is changed only by a tidy.
 func (s *Slots) Tidy() []Status {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var work []*slot
 	for _, sl := range s.slots {
+		if sl.state == OutOfUse && !sl.tidying {
+			sl.tidying = true
+			work = append(work, sl)
+		}
+	}
+	s.mu.Unlock()
+	results := make([]tidyResult, len(work))
+	for i, sl := range work {
+		results[i] = s.tidyWaits(sl, true)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, sl := range work {
+		sl.tidying = false
 		if sl.state == OutOfUse {
-			s.tidy(sl, true)
+			s.tidyApply(sl, true, results[i])
 		}
 	}
 	return s.status()
@@ -319,28 +367,70 @@ func (s *Slots) Tidy() []Status {
 // or a record is unresolved. A key/ found a link or replaced marks the
 // slot (keyMark). sl is free only when all of it is confirmed and it
 // carries no mark.
-func (s *Slots) tidy(sl *slot, end bool) {
+func (s *Slots) tidy(sl *slot, end bool) { s.tidyApply(sl, end, s.tidyWaits(sl, end)) }
+
+// tidyResult is what tidyWaits found.
+type tidyResult struct {
+	recordGone  bool
+	recordErr   error
+	runEnded    bool
+	runRes      runstart.EndResult
+	runErr      error
+	refusalDone bool
+	refusalErr  error
+}
+
+// tidyWaits makes tidy's waits: the record's launcher end, the run's end
+// (only when end is set: Done has just tried it) and the refused start's
+// cleanup. It changes none of the slot's fields, so Tidy can call it
+// without the lock while the slot is held for it (tidying).
+func (s *Slots) tidyWaits(sl *slot, end bool) tidyResult {
+	var r tidyResult
+	if sl.recorded {
+		r.recordGone, r.recordErr = s.resolveRecord(sl.n)
+	}
+	if sl.run != nil && end {
+		r.runRes, r.runErr = endRun(sl.run)
+		r.runEnded = r.runErr == nil
+	}
+	if sl.refusal != nil {
+		r.refusalErr = sl.refusal.Finish()
+		r.refusalDone = r.refusalErr == nil
+	}
+	return r
+}
+
+// tidyApply applies what tidyWaits found (under the lock), then works
+// through the folders: key/ is removed even while an end or a record is
+// unresolved; a key/ found a link or replaced marks the slot (keyMark);
+// sl is free only when all of it is confirmed and it carries no mark.
+func (s *Slots) tidyApply(sl *slot, end bool, r tidyResult) {
 	var pending []error
 	if sl.recorded {
-		if err := s.resolveRecord(sl); err != nil {
-			pending = append(pending, err)
+		if r.recordGone {
+			sl.recorded = false
+		} else if r.recordErr != nil {
+			pending = append(pending, r.recordErr)
 		}
 	}
 	if sl.run != nil {
-		if !end {
+		switch {
+		case !end:
 			pending = append(pending, fmt.Errorf("the run's end is not confirmed: %w", sl.endErr))
-		} else if res, err := endRun(sl.run); err != nil {
-			pending = append(pending, fmt.Errorf("the run's end is not confirmed: %w", err))
-		} else {
+		case r.runEnded:
+			res := r.runRes
 			sl.run, sl.lateEnd = nil, &res
+		default:
+			pending = append(pending, fmt.Errorf("the run's end is not confirmed: %w", r.runErr))
 		}
 	}
-	if sl.refusal != nil {
-		if err := sl.refusal.Finish(); err != nil {
-			pending = append(pending, fmt.Errorf("the refused run's cleanup is not done: %w", err))
+	if e := sl.refusal; e != nil {
+		// Finish has returned: its fields are read here, under the lock.
+		if r.refusalDone {
+			sl.refusal, sl.pendingLink, sl.lateRefusal = nil, nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
 		} else {
-			e := sl.refusal
-			sl.refusal, sl.lateRefusal = nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
+			sl.pendingLink = &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
+			pending = append(pending, fmt.Errorf("the refused run's cleanup is not done: %w", r.refusalErr))
 		}
 	}
 	if len(pending) > 0 || sl.keyMark != nil {
@@ -450,30 +540,30 @@ func (s *Slots) Repaired(n int) error {
 		return fmt.Errorf("runslots: removing slot %d's key mark: %w", n, err)
 	}
 	sl.keyMark, sl.markKept = nil, false
-	if sl.state == OutOfUse {
+	if sl.state == OutOfUse && !sl.tidying {
 		s.tidy(sl, true)
 	}
 	return nil
 }
 
-// resolveRecord handles the slot's record, if there is one.
-func (s *Slots) resolveRecord(sl *slot) error {
-	rec, err := s.recs.read(sl.n)
+// resolveRecord handles slot n's record, if there is one: gone says it
+// is resolved (there was none, or its launcher's end is confirmed and the
+// record cleared). It changes no slot field.
+func (s *Slots) resolveRecord(n int) (gone bool, err error) {
+	rec, err := s.recs.read(n)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if rec == nil {
-		sl.recorded = false
-		return nil
+		return true, nil
 	}
 	if _, err := recoverRecorded(rec); err != nil {
-		return err
+		return false, err
 	}
-	if err := s.recs.Clear(sl.n); err != nil {
-		return err
+	if err := s.recs.Clear(n); err != nil {
+		return false, err
 	}
-	sl.recorded = false
-	return nil
+	return true, nil
 }
 
 func (s *Slots) outOfUse(sl *slot, reason error) {
@@ -523,8 +613,9 @@ func (s *Slots) status() []Status {
 			r := *sl.lateRefusal
 			st.LateRefusal = &r
 		}
-		if e := sl.refusal; e != nil {
-			st.PendingRefusal = &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
+		if sl.pendingLink != nil {
+			r := *sl.pendingLink
+			st.PendingRefusal = &r
 		}
 		if sl.reason != nil {
 			st.Reason = sl.reason.Error()
@@ -580,6 +671,11 @@ func (s *Slots) Live() (Live, error) {
 			runs = append(runs, sl.live)
 		}
 		if sl.run != nil {
+			if sl.tidying {
+				// A Tidy is ending it without the lock: its job is not read
+				// meanwhile, so the answer cannot be whole.
+				return Live{}, fmt.Errorf("runslots: slot %d's run is being ended", sl.n)
+			}
 			runs = append(runs, sl.run) // its end is not confirmed yet
 		}
 		for _, r := range runs {

@@ -66,13 +66,26 @@ func TestCheck(t *testing.T) {
 	tok.Privileges = nil
 	checkCode(t, tok, 0)
 
-	for _, p := range []string{"SeImpersonatePrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege",
+	// SeAssignPrimaryToken, for a run's CreateProcessAsUser, is allowed
+	// beside ChangeNotify (AGENT-PLAN A3.10c), and alone.
+	tok = okToken()
+	tok.Privileges = append(tok.Privileges, assignPrimaryToken)
+	checkCode(t, tok, 0)
+	tok.Privileges = []string{assignPrimaryToken}
+	checkCode(t, tok, 0)
+
+	// Any third privilege is refused, with the two allowed or without.
+	for _, p := range []string{"SeImpersonatePrivilege", "SeIncreaseQuotaPrivilege",
 		"SeTcbPrivilege", "SeCreateGlobalPrivilege", "SeIncreaseWorkingSetPrivilege", "SeSomeFuturePrivilege"} {
-		tok := okToken()
-		tok.Privileges = append(tok.Privileges, p)
-		checkCode(t, tok, CodePrivileges)
-		if err := Check(tok, testServiceSID); !strings.Contains(err.Error(), p) {
-			t.Fatalf("%s: %v does not name it", p, err)
+		for _, base := range [][]string{{changeNotify}, {changeNotify, assignPrimaryToken}} {
+			tok := okToken()
+			tok.Privileges = append(append([]string(nil), base...), p)
+			checkCode(t, tok, CodePrivileges)
+			err := Check(tok, testServiceSID)
+			var ce *CheckError
+			if !strings.Contains(err.Error(), p) || !errors.As(err, &ce) || len(ce.Privileges) != 1 || ce.Privileges[0] != p {
+				t.Fatalf("%s beside %v: %v does not name exactly it", p, base, err)
+			}
 		}
 	}
 
