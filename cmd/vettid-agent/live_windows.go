@@ -215,7 +215,8 @@ func parseLive(b []byte) (sweep.Live, error) {
 // records folder it does nothing; not elevated, it says the sweep did
 // not run.
 func statusSweep(n string, stdout, stderr io.Writer) int {
-	elevated := windows.GetCurrentProcessToken().IsElevated()
+	// The effective token: a caller impersonating another user is that user.
+	elevated := windows.GetCurrentThreadEffectiveToken().IsElevated()
 	notSwept := func() int {
 		fmt.Fprintln(stdout, "Runner processes: not swept. Run status as an administrator to sweep them.")
 		return 0
