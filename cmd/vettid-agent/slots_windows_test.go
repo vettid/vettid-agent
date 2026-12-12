@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -336,7 +338,7 @@ func TestOpenSlotsEndFails(t *testing.T) {
 	ss = openSlots("test", dir, svc, testLog)
 	got := joined(ss)
 	ss.Close()
-	if !strings.Contains(got, "Run slot 2: out of use: the runner account vtdr-test-2 is locked out, and its logon attempt mark could not be cleared, so it is not tried again; an administrator stores a new pair.") ||
+	if !strings.Contains(got, "Run slot 2: out of use: the runner account vtdr-test-2 is locked out, and its logon attempt mark could not be cleared, so it is not tried again until an administrator stores a new pair.") ||
 		strings.Contains(got, "tried again at the service's next start") {
 		t.Errorf("status: %q", got)
 	}
@@ -434,7 +436,7 @@ func TestOpenSlotsEndUnconfirmed(t *testing.T) {
 	ss = openSlots("test", dir, svc, testLog)
 	got = joined(ss)
 	ss.Close()
-	if !strings.Contains(got, "the removal of its logon attempt mark is unconfirmed: if the mark remains, it is not tried again and an administrator stores a new pair.") {
+	if !strings.Contains(got, "the removal of its logon attempt mark is unconfirmed; if the mark remains, it is not tried again until an administrator stores a new pair.") {
 		t.Errorf("an unconfirmed removal: %q", got)
 	}
 	logon.cleared(t)
@@ -458,7 +460,9 @@ func TestOpenSlotsEndUnconfirmed(t *testing.T) {
 	ss = openSlots("test", dir2, svc, testLog)
 	got = joined(ss)
 	ss.Close()
-	if got != "Run slot 1: free.\nRun slot 2: free." {
+	// The mark is left: the slot is unusable at once, not only at the
+	// next start.
+	if got != "Run slot 1: free.\nRun slot 2: out of use: its logon attempt mark could not be cleared, so it is not tried again until an administrator stores a new pair." {
 		t.Errorf("an accepted logon whose End failed: %q", got)
 	}
 	endAttempt = origEnd
@@ -545,15 +549,16 @@ func TestStartRunRefusals(t *testing.T) {
 		t.Errorf("refused before a Take: held %d (at most %d), want never", holds, most)
 	}
 
+	// The hold starts at the Take, inside the call: timed from before it.
+	taken := time.Now()
 	o := ss.startRun(bg, h, cmd, []string{"/c", "exit 0"}, time.Second)
-	returned := time.Now()
 	if o.Err == nil || o.Started || o.Slot == 0 || !strings.Contains(o.Err.Error(), "runner account") {
 		t.Errorf("no runner account: %+v", o)
 	}
 	if holds, most := h.now(); most != 1 || holds != 1 {
 		t.Errorf("from the Take: held %d now (at most %d), want 1", holds, most)
 	}
-	time.Sleep(answerKept/2 - time.Since(returned))
+	time.Sleep(answerKept/2 - time.Since(taken))
 	if holds, _ := h.now(); holds != 1 {
 		t.Errorf("before the answer's time: held %d, want 1", holds)
 	}
@@ -565,10 +570,11 @@ func TestStartRunRefusals(t *testing.T) {
 			t.Fatal("the hold was not released after the answer's time")
 		}
 	}
-	if since := time.Since(returned); since < answerKept {
+	if since := time.Since(taken); since < answerKept {
 		t.Errorf("the hold was released %v after the run, before its answer's time %v", since, answerKept)
 	}
-	if got := joined(ss); got != "Run slot 1: free.\nRun slot 2: free." {
+	// The refusal is the slot's own (no runner account): it is unusable.
+	if got := joined(ss); !strings.HasPrefix(got, "Run slot 1: out of use: slot 1's runner account") || !strings.HasSuffix(got, "Run slot 2: free.") {
 		t.Errorf("the slots after the refused run: %q", got)
 	}
 
@@ -579,7 +585,8 @@ func TestStartRunRefusals(t *testing.T) {
 	if o := ss.startRun(bg, h, cmd, nil, time.Second); o.Err == nil || !strings.Contains(o.Err.Error(), "take effect at its next start") {
 		t.Errorf("a pair stored since the start: %+v", o)
 	}
-	if got := joined(ss); got != "Run slot 1: free.\nRun slot 2: free." {
+	// A newer pair is not the slot's own refusal: slot 2 stays free.
+	if got := joined(ss); !strings.HasSuffix(got, "Run slot 2: free.") {
 		t.Errorf("the slots after a run refused for a newer pair: %q", got)
 	}
 }
@@ -627,14 +634,16 @@ func TestRunLogonOutcome(t *testing.T) {
 	if err := ss.pws.Begin(gen, 1); err != nil {
 		t.Fatal(err)
 	}
-	why := ss.logonOutcome(gen, 1, "vtdr-test-1", &runstart.Error{Step: runstart.StepSignIn, Code: 1326})
+	why := ss.logonOutcome(gen, 1, "vtdr-test-1", 1326, errors.New("a test refusal"))
 	if why == nil || !strings.Contains(why.Error(), "a wrong password") || !strings.Contains(why.Error(), "stores a new pair") {
 		t.Errorf("a wrong password at a run: %v", why)
 	}
 	if m, _, err := ss.pws.MarkOf(gen, 1); m != runslots.Refused || err != nil {
 		t.Errorf("slot 1's mark after a wrong password at a run: %v %v", m, err)
 	}
-	ss.afterRun(1, why)
+	if err := ss.slots.Unusable(1, why); err != nil {
+		t.Fatal(err)
+	}
 	if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: the runner account vtdr-test-1 refused its stored password (a wrong password)") {
 		t.Errorf("status after a wrong password at a run: %q", got)
 	}
@@ -642,7 +651,7 @@ func TestRunLogonOutcome(t *testing.T) {
 	if err := ss.pws.Begin(gen, 2); err != nil {
 		t.Fatal(err)
 	}
-	why = ss.logonOutcome(gen, 2, "vtdr-test-2", &runstart.Error{Step: runstart.StepSignIn, Code: 1909})
+	why = ss.logonOutcome(gen, 2, "vtdr-test-2", 1909, errors.New("a test refusal"))
 	if why == nil || !strings.Contains(why.Error(), "is locked out; it is tried again at the service's next start") {
 		t.Errorf("a locked-out runner at a run: %v", why)
 	}
@@ -664,10 +673,213 @@ func TestRunLogonOutcome(t *testing.T) {
 	if err := ss2.pws.Begin(ss2.gen, 1); err != nil {
 		t.Fatal(err)
 	}
-	if why := ss2.logonOutcome(ss2.gen, 1, "vtdr-test-1", &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a later refusal")}); why != nil {
+	if why := ss2.logonOutcome(ss2.gen, 1, "vtdr-test-1", 0, nil); why != nil {
 		t.Errorf("a refusal after the logon: %v", why)
 	}
 	if m, _, err := ss2.pws.MarkOf(ss2.gen, 1); m != runslots.NotTried || err != nil {
 		t.Errorf("slot 1's mark after a logon that succeeded: %v %v", m, err)
+	}
+}
+
+// runFixture is a service's slots with a stored pair, a stand-in runner
+// SID and launcher, and a copy of cmd.exe as the program: startProgram
+// is replaced by each test.
+type runFixture struct {
+	ss    *serviceSlots
+	dir   string
+	prog  string
+	logon *fakeLogon
+	h     *countHolds
+}
+
+func newRunFixture(t *testing.T) *runFixture {
+	t.Helper()
+	origKept, origLauncher, origSID, origStart := answerKept, launcherPath, localSID, startProgram
+	t.Cleanup(func() { answerKept, launcherPath, localSID, startProgram = origKept, origLauncher, origSID, origStart })
+	answerKept = 20 * time.Millisecond
+	cmd := finalPath(t, filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"))
+	launcherPath = func() (string, error) { return cmd, nil }
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := u.User.Sid.String()
+	localSID = func(string, int) (*windows.SID, bool, error) {
+		s, err := windows.StringToSid(self)
+		return s, err == nil, err
+	}
+	b, err := os.ReadFile(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(progDir, "prog.exe"), b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := &runFixture{logon: useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"}), h: &countHolds{}}
+	f.prog = finalPath(t, filepath.Join(progDir, "prog.exe"))
+	var svc string
+	f.dir, svc = testStateDir(t)
+	f.logon.dir = f.dir
+	f.ss = openSlots("test", f.dir, svc, testLog)
+	if err := f.ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	f.ss.Close()
+	f.ss = openSlots("test", f.dir, svc, testLog)
+	t.Cleanup(f.ss.Close)
+	return f
+}
+
+// attemptMarked says whether slot's attempt mark is written.
+func (f *runFixture) attemptMarked(t *testing.T, slot int) bool {
+	t.Helper()
+	m, _ := filepath.Glob(filepath.Join(f.dir, "runners", fmt.Sprintf("slot%d.*.attempt", slot)))
+	return len(m) == 1
+}
+
+// The program file is held through Start (a write to it is refused while
+// Start runs, and taken after); the slot's attempt mark is written before
+// the logon and removed at it (AfterLogon), and the password's bytes are
+// whole until then; a refusal after the resume whose cleanup finished
+// gives its Started and its folder check to the outcome.
+func TestRunHeldThroughStart(t *testing.T) {
+	f := newRunFixture(t)
+	var writeErr error
+	marked, sawPassword := false, false
+	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+		p, _ := windows.UTF16PtrFromString(f.prog)
+		h, err := windows.CreateFile(p, windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err == nil {
+			windows.CloseHandle(h)
+		}
+		writeErr = err
+		marked = f.attemptMarked(t, s.Slot)
+		sawPassword = string(s.Password) == f.logon.want[s.Slot]
+		clear(s.Password)
+		s.AfterLogon(0, nil)
+		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Started: true, LinkRead: true, BecameLink: true, Tag: 0xa000000c,
+			Err: errors.New("a test refusal after the resume")}
+	}
+	o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second)
+	if !errors.Is(writeErr, windows.ERROR_SHARING_VIOLATION) {
+		t.Errorf("a write to the program during Start: %v, want a sharing violation (held)", writeErr)
+	}
+	if !marked || !sawPassword {
+		t.Errorf("at the logon: attempt mark %v, the slot's password %v", marked, sawPassword)
+	}
+	if f.attemptMarked(t, o.Slot) {
+		t.Error("the attempt mark is still there after the logon")
+	}
+	if !o.Started || !o.BecameLink || o.Tag != 0xa000000c || o.Err == nil {
+		t.Errorf("the outcome of a refusal after the resume: %+v", o)
+	}
+	if err := os.WriteFile(f.prog, []byte("x"), 0o755); err != nil {
+		t.Errorf("a write to the program after Start: %v", err)
+	}
+	if got := joined(f.ss); got != "Run slot 1: free.\nRun slot 2: free." {
+		t.Errorf("the slots after the refused run: %q", got)
+	}
+}
+
+// A slot whose password is marked refused is not run: the run is refused
+// and the slot made unusable in Done; the next run takes the other slot.
+// A failed End after a good logon, with the mark still there, makes the
+// slot unusable too.
+func TestRunSlotOwnRefusals(t *testing.T) {
+	f := newRunFixture(t)
+	if err := f.ss.pws.Refuse(f.ss.gen, 1, "the runner account vtdr-test-1 refused its stored password (a wrong password); an administrator stores a new pair"); err != nil {
+		t.Fatal(err)
+	}
+	started := 0
+	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+		started++
+		clear(s.Password)
+		s.AfterLogon(0, nil)
+		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a test refusal")}
+	}
+	o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second)
+	if o.Slot != 1 || started != 0 || o.Err == nil || !strings.Contains(o.Err.Error(), "refused its stored password") {
+		t.Errorf("a run on a marked slot: %+v, started %d times", o, started)
+	}
+	if got := joined(f.ss); !strings.Contains(got, "Run slot 1: out of use: the runner account vtdr-test-1 refused its stored password") {
+		t.Errorf("status after the marked slot's run: %q", got)
+	}
+	if o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second); o.Slot != 2 || started != 1 {
+		t.Errorf("the next run: slot %d, started %d times", o.Slot, started)
+	}
+
+	g := newRunFixture(t)
+	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+		clear(s.Password)
+		s.AfterLogon(0, nil)
+		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a test refusal")}
+	}
+	orig := endAttempt
+	t.Cleanup(func() { endAttempt = orig })
+	endAttempt = func(*runslots.Passwords, string, int) error { return os.ErrPermission }
+	o = g.ss.startRun(context.Background(), g.h, g.prog, nil, time.Second)
+	endAttempt = orig
+	if got := joined(g.ss); !strings.Contains(got, "Run slot 1: out of use: its logon attempt mark could not be cleared, so it is not tried again until an administrator stores a new pair.") {
+		t.Errorf("status after a failed End at a run: %q (outcome %+v)", got, o)
+	}
+	if o := g.ss.startRun(context.Background(), g.h, g.prog, nil, time.Second); o.Slot != 2 {
+		t.Errorf("the run after a failed End: slot %d", o.Slot)
+	}
+}
+
+// readOutput keeps at most maxRunOutput and reads the rest to its end;
+// awaitOutput cuts a reader that does not finish in time and says the
+// output is truncated.
+func TestRunOutput(t *testing.T) {
+	small := readOutput(strings.NewReader("hello"))
+	if string(small.b) != "hello" || small.truncated {
+		t.Errorf("a small output: %q %v", small.b, small.truncated)
+	}
+	exact := readOutput(bytes.NewReader(make([]byte, maxRunOutput)))
+	if len(exact.b) != maxRunOutput || exact.truncated {
+		t.Errorf("an output of exactly the bound: %d %v", len(exact.b), exact.truncated)
+	}
+	big := bytes.NewReader(make([]byte, maxRunOutput+12345))
+	over := readOutput(big)
+	if len(over.b) != maxRunOutput || !over.truncated || big.Len() != 0 {
+		t.Errorf("an output past the bound: kept %d, truncated %v, %d left unread", len(over.b), over.truncated, big.Len())
+	}
+
+	done := make(chan outputRead, 1)
+	done <- outputRead{b: []byte("in time")}
+	if rd := awaitOutput(done, func() { t.Error("cut a reader that finished") }, time.Second); string(rd.b) != "in time" || rd.truncated {
+		t.Errorf("a reader in time: %+v", rd)
+	}
+	late := make(chan outputRead, 1)
+	cut := false
+	rd := awaitOutput(late, func() { cut = true; late <- outputRead{b: []byte("part")} }, 20*time.Millisecond)
+	if !cut || string(rd.b) != "part" || !rd.truncated {
+		t.Errorf("a reader cut off: cut %v, %+v", cut, rd)
+	}
+}
+
+// waitRun ends at the program's exit, a failed wait, the caller's or the
+// service's stop, or the time limit, saying which.
+func TestWaitRun(t *testing.T) {
+	bg := context.Background()
+	running := func(time.Duration) (uint32, error) { time.Sleep(time.Millisecond); return 0, runstart.ErrNotExited }
+	if w := waitRun(bg, bg, func(time.Duration) (uint32, error) { return 7, nil }, time.Millisecond, time.Second); !w.exited || w.exit != 7 {
+		t.Errorf("an exit: %+v", w)
+	}
+	if w := waitRun(bg, bg, func(time.Duration) (uint32, error) { return 0, os.ErrInvalid }, time.Millisecond, time.Second); w.err == nil || w.exited {
+		t.Errorf("a failed wait: %+v", w)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+	if w := waitRun(ctx, bg, running, time.Millisecond, time.Minute); !w.stopped {
+		t.Errorf("the caller's stop: %+v", w)
+	}
+	if w := waitRun(bg, ctx, running, time.Millisecond, time.Minute); !w.stopped {
+		t.Errorf("the service's stop: %+v", w)
+	}
+	if w := waitRun(bg, bg, running, time.Millisecond, 20*time.Millisecond); !w.timedOut || w.stopped {
+		t.Errorf("the time limit: %+v", w)
 	}
 }

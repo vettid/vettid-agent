@@ -5,7 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -23,30 +23,74 @@ import (
 
 func init() { e2eRuns = realRunAndStopRule }
 
-// sendTestRun asks pairing n's running service for a test run (the
+// testRunErr asks pairing n's running service for a test run (the
 // runtest build's operation) and returns its answer's text and code.
-func sendTestRun(t *testing.T, n string, req channel.TestRunRequest) (string, int) {
-	t.Helper()
+func testRunErr(n string, req channel.TestRunRequest) (string, int, error) {
 	pipe, err := stubReadPipe(n)
 	if err != nil {
-		t.Fatal(err)
+		return "", 0, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	conn, err := stubDial(ctx, channel.DialConfig{Pipe: pipe, Service: stubService(n), Op: channel.OpTestRun, Version: readVersion().Version})
 	if err != nil {
-		t.Fatalf("dialling the test run: %v", err)
+		return "", 0, fmt.Errorf("dialling the test run: %w", err)
 	}
 	defer conn.Close()
 	if err := channel.SendTestRun(conn, req); err != nil {
-		t.Fatal(err)
+		return "", 0, err
 	}
 	var out bytes.Buffer
-	code, err := channel.Relay(io.LimitReader(conn, 2<<20), &out)
+	code, err := channel.Relay(io.LimitReader(conn, 4<<20), &out)
 	if err != nil {
-		t.Fatalf("the test run's answer: %v", err)
+		return "", 0, fmt.Errorf("the test run's answer: %w", err)
 	}
-	return strings.TrimSpace(out.String()), code
+	return strings.TrimSpace(out.String()), code, nil
+}
+
+// sendTestRun is testRunErr, failing the test on an error.
+func sendTestRun(t *testing.T, n string, req channel.TestRunRequest) (string, int) {
+	t.Helper()
+	text, code, err := testRunErr(n, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text, code
+}
+
+// runAnswer reads a test run's answer, failing the test if it is not one.
+func runAnswer(t *testing.T, what, text string, code int) testRunAnswer {
+	t.Helper()
+	a, err := parseTestRun(text)
+	if code != 0 || err != nil {
+		t.Fatalf("%s: exit %d, %v", what, code, err)
+	}
+	return a
+}
+
+// processGone waits up to 15 s until no process of image is left.
+func processGone(t *testing.T, image string) bool {
+	t.Helper()
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pe windows.ProcessEntry32
+		pe.Size = uint32(unsafe.Sizeof(pe))
+		found := false
+		for err = windows.Process32First(snap, &pe); err == nil; err = windows.Process32Next(snap, &pe) {
+			if strings.EqualFold(windows.UTF16ToString(pe.ExeFile[:]), filepath.Base(image)) {
+				found = true
+				break
+			}
+		}
+		windows.CloseHandle(snap)
+		if !found {
+			return true
+		}
+	}
+	return false
 }
 
 // realRunAndStopRule: with two real runners and their passwords stored,
@@ -89,14 +133,28 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	// A run to its end: its output and exit code come back.
 	text, code := sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo ran-as-the-runner& exit 7"}})
 	noCredential(t, "the test run", text, nil, pws)
-	var a testRunAnswer
-	if code != 0 || json.Unmarshal([]byte(text), &a) != nil {
-		t.Fatalf("the test run: exit %d, %q", code, text)
-	}
+	a := runAnswer(t, "the test run", text, code)
 	if !a.Started || !a.Exited || a.Exit != 7 || !strings.Contains(a.Output, "ran-as-the-runner") || a.Err != "" || a.Slot < 1 || a.Slot > 2 {
 		t.Errorf("the test run: %+v", a)
 	}
 	t.Logf("the test run: slot %d, exit %d, output %q", a.Slot, a.Exit, a.Output)
+	// Outputs past the console exchange's line bound come back whole (80
+	// KiB), or kept to 1 MiB and said truncated (past it).
+	line := "0123456789012345678901234567890123456789012345678901234567890"
+	for _, c := range []struct {
+		lines     int
+		truncated bool
+	}{{1300, false}, {17500, true}} {
+		text, code := sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", fmt.Sprintf("for /l %%i in (1,1,%d) do @echo %s", c.lines, line)}})
+		a := runAnswer(t, "a long output", text, code)
+		want := c.lines * (len(line) + 2)
+		if c.truncated {
+			want = 1 << 20
+		}
+		if !a.Exited || a.Exit != 0 || len(a.Output) != want || a.Truncated != c.truncated || !strings.HasPrefix(a.Output, line) {
+			t.Errorf("%d lines of output: exited %v (%d), %d bytes (want %d), truncated %v", c.lines, a.Exited, a.Exit, len(a.Output), want, a.Truncated)
+		}
+	}
 	// Its slot is free again: Done ended the job and removed its folders.
 	rc, out, errOut := runAs(t, nil, "status", "--name", in.n)
 	noCredential(t, "status", out+errOut, nil, pws)
@@ -153,13 +211,56 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	if code != 0 || !strings.Contains(text, `"detached":true`) {
 		t.Fatalf("the detached run to stop: exit %d, %q", code, text)
 	}
-	time.Sleep(3 * time.Second)
+	// In flight before the stop, gone after it.
+	if user := processUser(t, ping); !runners[user] {
+		t.Errorf("the run to stop is not in flight as a runner: %q", user)
+	}
 	stopAt := time.Now()
 	in.stop(t)
 	if took := time.Since(stopAt); took > 30*time.Second {
 		t.Errorf("the stop during a run took %v, want it to end the run", took)
 	} else {
 		t.Logf("the stop during a run took %v", took.Round(100*time.Millisecond))
+	}
+	if !processGone(t, ping) {
+		t.Error("the run's program is still there after the stop")
+	}
+
+	// A stop during a run the caller waits on (not detached): the stop
+	// reaches the run through the host's context, ends it, and the
+	// service stops promptly.
+	startByMember(t, in)
+	type result struct {
+		text string
+		code int
+		err  error
+	}
+	fg := make(chan result, 1)
+	go func() {
+		text, code, err := testRunErr(in.n, channel.TestRunRequest{Program: ping, Args: []string{"-n", "60", "127.0.0.1"}})
+		fg <- result{text, code, err}
+	}()
+	if user := processUser(t, ping); !runners[user] {
+		t.Errorf("the waited-on run is not in flight as a runner: %q", user)
+	}
+	stopAt = time.Now()
+	in.stop(t)
+	if took := time.Since(stopAt); took > 30*time.Second {
+		t.Errorf("the stop during a waited-on run took %v", took)
+	}
+	select {
+	case r := <-fg:
+		if r.err == nil {
+			if a, err := parseTestRun(r.text); err == nil && !a.Stopped {
+				t.Errorf("the waited-on run's answer after the stop: %+v", a)
+			}
+		}
+		t.Logf("the waited-on run after the stop: %v (stopped answer or a closed channel)", r.err)
+	case <-time.After(30 * time.Second):
+		t.Error("the waited-on run's caller did not return after the stop")
+	}
+	if !processGone(t, ping) {
+		t.Error("the waited-on run's program is still there after the stop")
 	}
 	startByMember(t, in)
 	rc, out, errOut = runAs(t, nil, "status", "--name", in.n)
@@ -177,9 +278,9 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	}
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "exit 0"}})
 	noCredential(t, "the refused run", text, nil, pws)
-	a = testRunAnswer{}
-	if code != 0 || json.Unmarshal([]byte(text), &a) != nil || a.Slot != 1 || a.Started || !strings.Contains(a.Err, "sign") {
-		t.Errorf("a run whose password was changed: exit %d, %+v", code, a)
+	a = runAnswer(t, "a run whose password was changed", text, code)
+	if a.Slot != 1 || a.Started || !strings.Contains(a.Err, "sign") {
+		t.Errorf("a run whose password was changed: %+v", a)
 	}
 	rc, out, errOut = runAs(t, nil, "status", "--name", in.n)
 	noCredential(t, "status", out+errOut, nil, pws)
@@ -187,9 +288,9 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		t.Errorf("status after the refused run: exit %d, %q", rc, out)
 	}
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "exit 3"}})
-	a = testRunAnswer{}
-	if code != 0 || json.Unmarshal([]byte(text), &a) != nil || a.Slot != 2 || !a.Exited || a.Exit != 3 {
-		t.Errorf("a run in the other slot: exit %d, %+v", code, a)
+	a = runAnswer(t, "a run in the other slot", text, code)
+	if a.Slot != 2 || !a.Exited || a.Exit != 3 {
+		t.Errorf("a run in the other slot: %+v", a)
 	}
 	in.stop(t)
 }

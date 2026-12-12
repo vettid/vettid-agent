@@ -21,8 +21,9 @@ import (
 // serviceSlots is the service's run slots and the runner passwords they
 // need (AGENT-PLAN A3.10c): opened at the service's start, before any
 // client is served. Its lock is taken for reading by its calls (the
-// runners op, status, the tick, a run), which go on side by side, each
-// store having its own lock, and for writing only by Close.
+// runners op, status, the tick, and a run while it is set up, not across
+// its wait), which go on side by side, each store having its own lock;
+// for writing only by Close, after stopRuns has ended every run.
 type serviceSlots struct {
 	n, dir, service string
 	log             *slog.Logger
@@ -178,26 +179,15 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 		var le *runner.LogonError
 		switch {
 		case lerr == nil:
-			if err := endAttempt(ss.pws, gen, slot); err != nil {
-				// The slot is usable now; at the next start the mark
-				// left counts as refused, and status says so then.
-				ss.log.Warn("an attempt mark could not be cleared", "slot", slot, "err", err)
+			// A mark left (read back by endChecked) makes the slot
+			// unusable now: it would count as refused at the next start.
+			if why := ss.endChecked(gen, slot, ""); why != nil {
+				unusable[slot] = why
 			}
 		case errors.As(lerr, &le) && !le.Lasting():
 			cause := strings.TrimSuffix(lerr.Error(), ".")
-			if err := endAttempt(ss.pws, gen, slot); err != nil {
-				// A mark left counts as refused at the next start. End may
-				// fail only to confirm the removal, so the mark is read
-				// back: status says what holds, not a guess.
-				ss.log.Warn("an attempt mark could not be cleared", "slot", slot, "err", err)
-				switch m, _, merr := markOf(ss.pws, gen, slot); {
-				case merr == nil && m == runslots.NotTried:
-					unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)
-				case merr == nil:
-					unusable[slot] = fmt.Errorf("%s, and its logon attempt mark could not be cleared, so it is not tried again; an administrator stores a new pair", cause)
-				default:
-					unusable[slot] = fmt.Errorf("%s, and the removal of its logon attempt mark is unconfirmed: if the mark remains, it is not tried again and an administrator stores a new pair", cause)
-				}
+			if why := ss.endChecked(gen, slot, cause); why != nil {
+				unusable[slot] = why
 				break
 			}
 			unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)

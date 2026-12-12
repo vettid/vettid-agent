@@ -383,7 +383,7 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 			if c.accept() != nil {
 				return
 			}
-			f(h, c.rw, func() { _ = c.setDeadline(time.Time{}) })
+			f(ctx, h, c.rw, func() { _ = c.setDeadline(time.Time{}) })
 			return
 		}
 		_ = c.refuse(channel.ErrNotAllowed)
@@ -565,9 +565,11 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 }
 
 // testOpHandlers answers the runtest build's test operations; empty in
-// every other build. A handler gets the host, the client and a function
-// that lifts the request's deadline once the request is read.
-var testOpHandlers = map[channel.Op]func(h *serviceHost, rw io.ReadWriter, requestRead func()){}
+// every other build. A handler gets the host's context (ended by the
+// service's stop, before Serve waits for its handlers), the host, the
+// client and a function that lifts the request's deadline once the
+// request is read.
+var testOpHandlers = map[channel.Op]func(ctx context.Context, h *serviceHost, rw io.ReadWriter, requestRead func()){}
 
 // writeSlots adds what the run slots say to status (SlotLines).
 func (h *serviceHost) writeSlots(w io.Writer) {

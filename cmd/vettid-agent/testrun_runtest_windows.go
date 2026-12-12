@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -27,7 +30,7 @@ func init() {
 // testRunTimeout bounds a test run.
 const testRunTimeout = 2 * time.Minute
 
-// testRunAnswer is the test operation's answer, one line of JSON.
+// testRunAnswer is the test operation's answer.
 type testRunAnswer struct {
 	Slot       int    `json:"slot"`
 	Started    bool   `json:"started"`
@@ -38,9 +41,10 @@ type testRunAnswer struct {
 	WaitErr    string `json:"wait_err,omitempty"`
 	BecameLink bool   `json:"became_link,omitempty"`
 	LinkErr    string `json:"link_err,omitempty"`
-	Output     string `json:"output"`
 	Truncated  bool   `json:"truncated,omitempty"`
 	Err        string `json:"err,omitempty"`
+	// Output is sent apart from the answer's line (testRunLines).
+	Output string `json:"-"`
 }
 
 func answerOf(o runOutcome) testRunAnswer {
@@ -58,7 +62,50 @@ func answerOf(o runOutcome) testRunAnswer {
 	return a
 }
 
-func testRun(h *serviceHost, rw io.ReadWriter, requestRead func()) {
+// outChunk is how many bytes of output each "out" line carries, base64
+// encoded: well within the console exchange's line bound (64 KiB).
+const outChunk = 30000
+
+// testRunLines is the answer as the console exchange's text lines: the
+// answer's JSON (without the output), then the output in "out <base64>"
+// lines.
+func testRunLines(a testRunAnswer) []string {
+	b, _ := json.Marshal(a)
+	lines := []string{string(b)}
+	out := []byte(a.Output)
+	for len(out) > 0 {
+		n := min(len(out), outChunk)
+		lines = append(lines, "out "+base64.StdEncoding.EncodeToString(out[:n]))
+		out = out[n:]
+	}
+	return lines
+}
+
+// parseTestRun reads testRunLines' text (the lines joined, as Relay
+// writes them) back into the answer.
+func parseTestRun(text string) (testRunAnswer, error) {
+	lines := strings.Split(strings.TrimRight(text, "\r\n"), "\n")
+	var a testRunAnswer
+	if len(lines) == 0 || json.Unmarshal([]byte(strings.TrimSpace(lines[0])), &a) != nil {
+		return a, fmt.Errorf("not a test run's answer: %.200q", text)
+	}
+	var out strings.Builder
+	for _, l := range lines[1:] {
+		enc, ok := strings.CutPrefix(strings.TrimSpace(l), "out ")
+		if !ok {
+			return a, errors.New("a line of the answer is not output")
+		}
+		b, err := base64.StdEncoding.DecodeString(enc)
+		if err != nil {
+			return a, err
+		}
+		out.Write(b)
+	}
+	a.Output = out.String()
+	return a, nil
+}
+
+func testRun(ctx context.Context, h *serviceHost, rw io.ReadWriter, requestRead func()) {
 	out := &consoleWriter{w: rw}
 	req, err := channel.ReadTestRun(rw)
 	if err != nil {
@@ -75,7 +122,8 @@ func testRun(h *serviceHost, rw io.ReadWriter, requestRead func()) {
 	}
 	if req.Detach {
 		// Held across the hand-over to the run, which holds the service
-		// itself from its Take until its answer is no longer kept.
+		// itself from its Take until its answer is no longer kept; the
+		// service's stop ends it (stopRuns).
 		h.Hold()
 		go func() {
 			defer h.Release()
@@ -86,8 +134,8 @@ func testRun(h *serviceHost, rw io.ReadWriter, requestRead func()) {
 		out.exit(0)
 		return
 	}
-	o := ss.startRun(context.Background(), h, req.Program, req.Args, testRunTimeout)
-	b, _ := json.Marshal(answerOf(o))
-	fmt.Fprintln(out, string(b))
+	for _, l := range testRunLines(answerOf(ss.startRun(ctx, h, req.Program, req.Args, testRunTimeout))) {
+		fmt.Fprintln(out, l)
+	}
 	out.exit(0)
 }
