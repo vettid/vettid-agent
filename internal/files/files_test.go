@@ -19,7 +19,7 @@ func TestValidName(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"", strings.Repeat("a", 256), ".", "..", "a.", "a ", "a/b", `a\b`, "a:b", "a\x00b", "a\nb",
-		"a​b", "a b", "a b", "\xff",
+		"a\u200bb", "a\u2028b", "a\u2029b", "\xff",
 		"CON", "con", "Con.txt", "PRN", "AUX", "NUL", "COM1", "LPT9",
 		"COM0", "LPT0", "COM¹", "COM²", "LPT³", "LPT³.txt", "CONIN$", "CONIN$.txt", "conout$", "CON .txt", "nul  .log"} {
 		if err := ValidName(bad); !errors.Is(err, ErrName) {
@@ -100,7 +100,52 @@ func TestRedactOutputs(t *testing.T) {
 		out[1].Size != int64(len(out[1].Data)) {
 		t.Errorf("split.bin: redacted %v, %d bytes", out[1].Redacted, out[1].Size)
 	}
-	if out[2].Data != nil || out[2].Copied || out[2].Redacted {
+	if out[2].Data != nil || out[2].Copied || out[2].Redacted || out[2].Size != 0 {
 		t.Errorf("big.bin past a cap: %+v", out[2])
+	}
+}
+
+// The uniqueness key is the spec's: NFC and NFD spellings, the Kelvin
+// sign and K, the dotless i and I, and ß against its upper case form
+// meet; distinct names do not.
+func TestKey(t *testing.T) {
+	for _, p := range [][2]string{{"\u00e9.txt", "e\u0301.txt"}, {"\u212a", "k"}, {"\u0131", "I"}, {"\u0131", "i"}, {"a.TXT", "A.txt"}, {"\u1fd3", "\u03b9\u0308\u0301"}, {"\u1e9e", "\u00df"}} {
+		if Key(p[0]) != Key(p[1]) {
+			t.Errorf("Key(%q) != Key(%q)", p[0], p[1])
+		}
+	}
+	for _, p := range [][2]string{{"a", "b"}, {"e.txt", "\u00e9.txt"}} {
+		if Key(p[0]) == Key(p[1]) {
+			t.Errorf("Key(%q) == Key(%q)", p[0], p[1])
+		}
+	}
+	if err := CheckOutputNames([]string{"\u00e9.txt", "e\u0301.txt"}); err == nil {
+		t.Error("an NFC and an NFD spelling of one name: no error")
+	}
+}
+
+// The caps apply again to the redacted bytes: an output a short value
+// grows past the file cap is not copied; once the redacted total passes
+// its cap, that output and every one after it are not copied; an output
+// not copied holds no bytes and no size.
+func TestRedactOutputsCaps(t *testing.T) {
+	set := redact.NewSet([]byte("x"))
+	grows := bytes.Repeat([]byte("x"), MaxFileBytes/2)
+	half := make([]byte, MaxFileBytes)
+	out := []Output{
+		{Name: "grows", Copied: true, Data: grows, Size: int64(len(grows))},
+		{Name: "a", Copied: true, Data: half, Size: MaxFileBytes},
+		{Name: "b", Copied: true, Data: half, Size: MaxFileBytes},
+		{Name: "c", Copied: true, Data: half, Size: MaxFileBytes},
+		{Name: "d", Copied: true, Data: half, Size: MaxFileBytes},
+		{Name: "e", Copied: true, Data: []byte("1"), Size: 1},
+		{Name: "f", Copied: true, Data: []byte("2"), Size: 1},
+	}
+	RedactOutputs(out, set)
+	for _, o := range out {
+		wantCopied := o.Name >= "a" && o.Name <= "d"
+		if o.Copied != wantCopied || (!wantCopied && (o.Reason != ReasonSize || o.Data != nil || o.Size != 0)) {
+			t.Errorf("%s: copied %v, reason %q, %d bytes, size %d", o.Name, o.Copied, o.Reason, len(o.Data), o.Size)
+		}
 	}
 }

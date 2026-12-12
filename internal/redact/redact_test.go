@@ -5,8 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"testing"
 )
@@ -71,35 +71,63 @@ func TestRedact(t *testing.T) {
 	if s := fmt.Sprintf("%v %+v %s", set, set, set); strings.Contains(s, "abcabc") {
 		t.Errorf("a set formats its value: %q", s)
 	}
-}
-
-// A secret split across the reads of its stream is still found, since
-// the whole stream is read before it is redacted.
-func TestSplitAcrossReads(t *testing.T) {
-	set := NewSet([]byte(secret))
-	data := []byte(strings.Repeat("x", 4093) + secret + strings.Repeat("y", 100))
-	got, err := io.ReadAll(&chunks{data: data, n: 4096})
-	if err != nil {
-		t.Fatal(err)
+	// Held unexported, fmt prints it by reflection, without its Format:
+	// still no value.
+	type inner struct{ s Set }
+	type holder struct{ in inner }
+	h := holder{inner{set}}
+	if s := fmt.Sprintf("%v %+v %#v", h, h, h); strings.Contains(s, "abcabc") || strings.Contains(s, "97 98 99") {
+		t.Errorf("a set held unexported formats its value: %q", s)
 	}
-	out, found := set.Redact(got)
-	if !found || bytes.Contains(out, []byte(secret)) || !bytes.HasPrefix(out, []byte(strings.Repeat("x", 4093)+Mark)) {
-		t.Errorf("a secret across a 4096-byte boundary: found %v", found)
+	set.Clear()
+	if out, found := set.Redact([]byte("abcabc")); found || string(out) != "abcabc" {
+		t.Errorf("a cleared set: %q %v", out, found)
 	}
 }
 
-// chunks reads data n bytes at a time.
-type chunks struct {
-	data []byte
-	n    int
+// The `\u00XX` JSON forms cover every short escape Go writes (`\b` and
+// `\f` too), in lower and upper case hex; an escaped backslash followed
+// by a letter is not taken for one.
+func TestJSONControlForms(t *testing.T) {
+	v := []byte("a\bb\fc\nd\re\tf\\ng\x01")
+	set := NewSet(v)
+	for _, f := range []string{
+		`a\bb\fc\nd\re\tf\\ng\u0001`,
+		`a\u0008b\u000cc\u000ad\u000de\u0009f\\ng\u0001`,
+		`a\u0008b\u000Cc\u000Ad\u000De\u0009f\\ng\u0001`,
+	} {
+		if out, found := set.Redact([]byte("<" + f + ">")); !found || string(out) != "<"+Mark+">" {
+			t.Errorf("%s: %q", f, out)
+		}
+	}
+	for _, f := range Forms(v) {
+		if strings.Contains(string(f), `\\u000a`) {
+			t.Errorf("a bogus form from an escaped backslash: %q", f)
+		}
+	}
 }
 
-func (c *chunks) Read(p []byte) (int, error) {
-	if len(c.data) == 0 {
-		return 0, io.EOF
+// RedactMax stops once the redacted bytes would pass the limit: a short
+// value repeated, which a mark longer than it would grow; within the
+// limit it is Redact. Overlapping occurrences are one mark, adjacent
+// ones a mark each.
+func TestRedactMax(t *testing.T) {
+	set := NewSet([]byte("x"))
+	data := []byte(strings.Repeat("x", 1000))
+	if out, _, err := set.RedactMax(data, 5000); !errors.Is(err, ErrTooLong) || out != nil {
+		t.Errorf("a short value repeated past the limit: %d bytes, %v", len(out), err)
 	}
-	k := min(len(p), c.n, len(c.data))
-	copy(p, c.data[:k])
-	c.data = c.data[k:]
-	return k, nil
+	if out, found, err := set.RedactMax([]byte("<x>"), 20); err != nil || !found || string(out) != "<"+Mark+">" {
+		t.Errorf("within the limit: %q, %v", out, err)
+	}
+	if out, _, err := NewSet([]byte("abab")).RedactMax([]byte("ababababab"), 20); err != nil || string(out) != Mark {
+		t.Errorf("overlapping occurrences: %q, %v", out, err)
+	}
+	if _, _, err := NewSet([]byte("q")).RedactMax(data, 999); !errors.Is(err, ErrTooLong) {
+		t.Errorf("unredacted bytes past the limit: %v", err)
+	}
+	spaced := []byte(strings.Repeat("x.", 600))
+	if out, _, err := set.RedactMax(spaced, -1); err != nil || len(out) != 600*(len(Mark)+1) {
+		t.Errorf("600 occurrences, no limit: %d bytes, %v", len(out), err)
+	}
 }

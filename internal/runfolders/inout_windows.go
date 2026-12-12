@@ -3,6 +3,7 @@ package runfolders
 import (
 	"errors"
 	"fmt"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -72,9 +73,12 @@ func writeAll(h windows.Handle, b []byte) error {
 // files.ReasonLink. Each output, opened relative to work\out, never
 // through a link, is copied only if it is a regular file, not a reparse
 // point, with a link count of 1, owned by runner (the slot's runner SID),
-// and within the caps; otherwise it gets the reason, and is not read.
-// Past a cap the rest is dropped (files.ReasonSize). The bytes are not
-// redacted here.
+// and within the caps; otherwise it gets the reason, is not read, and
+// reports no size. An output past the file cap is dropped; once one would
+// pass the total cap, it and every output after it are dropped
+// (files.ReasonSize; "the rest", chosen). Any other refusal to open or
+// read an output fails the whole copy-back: nothing is returned. The
+// bytes are not redacted here.
 func (r *Run) ReadOutputs(names []string, runner string) ([]files.Output, error) {
 	if err := files.CheckOutputNames(names); err != nil {
 		return nil, err
@@ -95,10 +99,20 @@ func (r *Run) ReadOutputs(names []string, runner string) ([]files.Output, error)
 	}
 	defer windows.CloseHandle(dir)
 	var total int64
+	full := false // the total cap is reached: the rest is dropped
+	fail := func(err error) ([]files.Output, error) {
+		for i := range out {
+			clear(out[i].Data)
+		}
+		return nil, err
+	}
 	for i := range out {
 		o := &out[i]
-		h, err := ntCreate(dir, o.Name, windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.SYNCHRONIZE,
-			windows.FILE_SHARE_READ, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+		if full {
+			o.Reason = files.ReasonSize
+			continue
+		}
+		h, err := openOutput(dir, o.Name)
 		switch {
 		case errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND):
 			o.Reason = files.ReasonMissing
@@ -112,13 +126,17 @@ func (r *Run) ReadOutputs(names []string, runner string) ([]files.Output, error)
 			o.Reason = files.ReasonOwner
 			continue
 		case err != nil:
-			return nil, fmt.Errorf("opening the output %q: %w", o.Name, err)
+			// Fails closed: nothing is copied (a sharing violation or an
+			// oplock means a process still holds the file).
+			return fail(fmt.Errorf("opening the output %q: %w", o.Name, err))
 		}
 		reason, size, err := checkOutput(h, runner)
 		if err == nil && reason == "" {
 			switch {
-			case size > files.MaxFileBytes || total+size > files.MaxTotalBytes:
+			case size > files.MaxFileBytes:
 				reason = files.ReasonSize
+			case total+size > files.MaxTotalBytes:
+				reason, full = files.ReasonSize, true
 			default:
 				o.Data, err = readExactly(h, size)
 				total += size
@@ -126,11 +144,58 @@ func (r *Run) ReadOutputs(names []string, runner string) ([]files.Output, error)
 		}
 		windows.CloseHandle(h)
 		if err != nil {
-			return nil, fmt.Errorf("the output %q: %w", o.Name, err)
+			return fail(fmt.Errorf("the output %q: %w", o.Name, err))
 		}
-		o.Reason, o.Size, o.Copied = reason, size, reason == ""
+		o.Reason, o.Copied = reason, reason == ""
+		if o.Copied {
+			o.Size = size // a file not copied reports no size
+		}
 	}
 	return out, nil
+}
+
+// statusOplockBreakInProgress is STATUS_OPLOCK_BREAK_IN_PROGRESS: with
+// FILE_COMPLETE_IF_OPLOCKED, the open completed while another handle's
+// oplock is being broken.
+const statusOplockBreakInProgress = windows.NTStatus(0x00000108)
+
+// errOplocked: another handle holds an oplock on the output.
+var errOplocked = errors.New("another handle holds an oplock on it")
+
+// openOutput opens a named output relative to work\out's handle: never
+// through a link (FILE_OPEN_REPARSE_POINT), not a folder, shared for
+// reading only, and without waiting on another handle's oplock
+// (FILE_COMPLETE_IF_OPLOCKED: an oplock held means a process still has
+// the file open, and the open is refused rather than waited on).
+func openOutput(dir windows.Handle, name string) (windows.Handle, error) {
+	n, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return 0, err
+	}
+	oa := windows.OBJECT_ATTRIBUTES{RootDirectory: dir, ObjectName: n}
+	oa.Length = uint32(unsafe.Sizeof(oa))
+	var h windows.Handle
+	var iosb windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&h, windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.SYNCHRONIZE,
+		&oa, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ, windows.FILE_OPEN,
+		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_NON_DIRECTORY_FILE|windows.FILE_COMPLETE_IF_OPLOCKED, 0, 0)
+	var st windows.NTStatus
+	switch {
+	case err == nil:
+		return h, nil
+	case errors.As(err, &st) && uint32(st) < 0x80000000:
+		// A success or information status: the file was opened, but not
+		// as asked (an oplock being broken).
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		if st == statusOplockBreakInProgress {
+			return 0, errOplocked
+		}
+		return 0, err
+	default:
+		return 0, err
+	}
 }
 
 // isLink says whether name (Work or Out) is a reparse point, read

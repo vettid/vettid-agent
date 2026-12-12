@@ -22,13 +22,18 @@ var ErrLinkInPath = errors.New("the output folder's path holds a link")
 // is created exclusively: a name taken, a link included, is not opened),
 // with a numbered suffix if the name is taken ("report (1).txt", up to
 // maxSuffix), and never through a link in the destination: the folder
-// and each folder above it must not be a symbolic link, a junction or
-// another reparse point (fs.ModeSymlink, fs.ModeIrregular). It returns the
-// name written. A file it created and could not fill is removed.
+// and each folder above it must not be a link (isLink: a symbolic link;
+// on Windows any name-surrogate reparse point, so a junction or a mount
+// point too, while a cloud-file placeholder folder is not a link). It
+// returns the name written. A file it created and could not fill is
+// removed.
 //
 // The stub runs as the member, who can write the folder anyway; the
 // checks keep a link made by the agent from turning the copy-back to
-// another place, and keep a member's file from being overwritten.
+// another place, and keep a member's file from being overwritten. The
+// folder is checked by path and then opened by path: a link swapped in
+// between by the member's own processes is not caught (the final name is,
+// since it is created exclusively).
 func WriteNew(folder, name string, data []byte) (string, error) {
 	if err := ValidName(name); err != nil {
 		return "", err
@@ -90,7 +95,11 @@ func noLinkIn(folder string) error {
 		if err != nil {
 			return err
 		}
-		if fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		link, err := isLink(p, fi)
+		if err != nil {
+			return err
+		}
+		if link {
 			return fmt.Errorf("%w: %q", ErrLinkInPath, p)
 		}
 		if !fi.IsDir() {

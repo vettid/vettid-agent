@@ -13,6 +13,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/vettid/vettid-agent/internal/redact"
 )
 
@@ -87,10 +89,27 @@ func ValidName(name string) error {
 	return nil
 }
 
-// Key is the key two names are compared on for uniqueness: upper-cased,
-// as Windows' file names compare (chosen; VAULT-MESSAGING §10.11 names
-// the key of "No entry may be equal to, under or above another").
-func Key(name string) string { return strings.ToUpper(name) }
+// Key is the key two names are compared on for uniqueness, the key of
+// VAULT-MESSAGING §10.11's "No entry may be equal to, under or above
+// another" for one element: NFD(fold(upper(NFD(e)))), where upper is each
+// rune's simple upper-case mapping (unicode.ToUpper) and fold maps each
+// rune to the smallest rune of its unicode.SimpleFold orbit.
+func Key(name string) string {
+	d := []rune(norm.NFD.String(name))
+	for i, r := range d {
+		d[i] = smallestFold(unicode.ToUpper(r))
+	}
+	return norm.NFD.String(string(d))
+}
+
+// smallestFold is the smallest rune of r's unicode.SimpleFold orbit.
+func smallestFold(r rune) rune {
+	m := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		m = min(m, f)
+	}
+	return m
+}
 
 // Input is one file a run is handed: its flat name in work\in, the size
 // the member approved, and the bytes the service received.
@@ -176,22 +195,41 @@ type Output struct {
 }
 
 // RedactOutputs redacts each copied output's bytes with set (AGENT-PLAN
-// §4.9 "Redaction"), over the whole file, before they leave the service:
-// Redacted says an occurrence was replaced, and Size becomes the size of
-// the bytes handed back (chosen; not in the spec). The bytes read are
-// cleared once replaced. Outputs not copied hold no bytes.
+// §4.9 "Redaction"), over the whole file, before they leave the service,
+// then applies the caps again to the redacted bytes (a mark is longer than
+// a short value): an output whose redacted bytes pass MaxFileBytes, and
+// every output after the redacted total passes MaxTotalBytes, is not
+// copied (ReasonSize; chosen, not in the spec). Redacted says an
+// occurrence was replaced, and Size is the size of the bytes handed back
+// (chosen; not in the spec). Bytes read and not handed back are cleared;
+// an output not copied holds no bytes and has Size 0.
 func RedactOutputs(out []Output, set redact.Set) {
+	var total int64
+	full := false
 	for i := range out {
 		o := &out[i]
-		if !o.Copied {
-			o.Data = nil
-			continue
+		if o.Copied && !full {
+			red, found, err := set.RedactMax(o.Data, MaxFileBytes)
+			switch {
+			case err != nil:
+				o.Copied, o.Reason = false, ReasonSize
+			case total+int64(len(red)) > MaxTotalBytes:
+				o.Copied, o.Reason, full = false, ReasonSize, true
+				if found {
+					clear(red)
+				}
+			default:
+				if found {
+					clear(o.Data)
+				}
+				o.Data, o.Redacted, o.Size = red, found, int64(len(red))
+				total += o.Size
+				continue
+			}
+		} else if o.Copied {
+			o.Copied, o.Reason = false, ReasonSize
 		}
-		red, found := set.Redact(o.Data)
-		if found {
-			clear(o.Data)
-			o.Data = red
-		}
-		o.Redacted, o.Size = found, int64(len(o.Data))
+		clear(o.Data)
+		o.Data, o.Redacted, o.Size = nil, false, 0
 	}
 }

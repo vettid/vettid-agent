@@ -80,11 +80,21 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 	})
 	a = runAnswer(t, "a run leaving links", text, code)
 	t.Logf("a run leaving links: output %q", a.Output)
+	if !strings.Contains(a.Output, `Hardlink created for out\b.txt`) || !strings.Contains(a.Output, `Junction created for out\j`) {
+		t.Errorf("the run could not make the hard link pair or the junction, so those cases are not tested: %q", a.Output)
+	}
+	stateLink := strings.Contains(a.Output, `Hardlink created for out\h.txt`)
+	t.Logf("a hard link to the state file made by the runner: %v", stateLink)
 	for _, o := range a.Outputs {
 		bad := o.Copied || o.Data != nil
 		switch o.Name {
 		case "h.txt":
-			bad = bad || (o.Reason != files.ReasonLink && o.Reason != files.ReasonMissing)
+			// Made, it is link (two names); not made, missing.
+			want := files.ReasonMissing
+			if stateLink {
+				want = files.ReasonLink
+			}
+			bad = bad || o.Reason != want
 		default:
 			bad = bad || o.Reason != files.ReasonLink
 		}
@@ -97,22 +107,26 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 	}
 
 	// work\out itself turned into a junction to the state's runners
-	// folder: nothing is read, every output is link.
+	// folder. work\out's list gives the run no delete, so the runner is
+	// expected not to manage it (the outputs are then missing); if it
+	// does, nothing is read and every output is link.
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd,
 		Args:    []string{"/d", "/c", `rmdir out & mklink /J out "` + runnersDir + `"`},
 		Outputs: []string{"passwords", "other"},
 	})
 	a = runAnswer(t, "a run turning work\\out into a junction", text, code)
-	t.Logf("work\\out a junction: output %q", a.Output)
-	if !strings.Contains(a.Output, "Junction created") {
-		t.Errorf("the run could not make work\\out a junction, so the case is not tested: %q", a.Output)
-	}
+	made := strings.Contains(a.Output, "Junction created")
+	t.Logf("work\\out turned into a junction by the runner: %v (output %q)", made, a.Output)
 	if len(a.Outputs) != 2 {
 		t.Errorf("outputs with work\\out a junction: %+v (%s)", a.Outputs, a.FilesErr)
 	}
+	wantReason := files.ReasonMissing
+	if made {
+		wantReason = files.ReasonLink
+	}
 	for _, o := range a.Outputs {
-		if o.Copied || o.Reason != files.ReasonLink || o.Data != nil {
-			t.Errorf("output %s through work\\out a junction: %+v", o.Name, o)
+		if o.Copied || o.Reason != wantReason || o.Data != nil {
+			t.Errorf("output %s with work\\out a junction (made %v): %+v", o.Name, made, o)
 		}
 	}
 	b, _ := json.Marshal(a.Outputs)

@@ -173,6 +173,13 @@ func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, 
 // that follow no link, then redacted. Nothing is read for a run that did
 // not start or whose end is not confirmed.
 func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program string, args []string, timeout time.Duration, fl runFiles) (o runOutcome) {
+	if len(fl.Outputs) > 0 {
+		defer func() {
+			if o.Outputs == nil && o.FilesErr == nil {
+				o.FilesErr = errors.New("no output was read: the run did not start, or its end is not confirmed")
+			}
+		}()
+	}
 	if err := files.CheckInputs(fl.Inputs); err != nil {
 		return runOutcome{Err: fmt.Errorf("the inputs: %w", err)}
 	}
@@ -189,9 +196,14 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	defer time.AfterFunc(answerKept, h.Release)
 	slot := pr.lease.Slot()
 	if len(fl.Outputs) > 0 {
+		// Read under the slots' lock, in the slot's end (bounded: the
+		// caps, and no wait on another handle); redacted after it, out of
+		// the lock.
+		var read []files.Output
 		defer func() {
-			if o.Outputs == nil && o.FilesErr == nil {
-				o.FilesErr = errors.New("no output was read: the run did not start, or its end is not confirmed")
+			if read != nil {
+				files.RedactOutputs(read, fl.Redact)
+				o.Outputs = read
 			}
 		}()
 		runner := pr.spec.RunnerSID
@@ -201,8 +213,7 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 				o.FilesErr = fmt.Errorf("no output was read: %w", err)
 				return
 			}
-			files.RedactOutputs(out, fl.Redact)
-			o.Outputs = out
+			read = out
 		})
 	}
 	if err := writeInputs(pr.lease.Folders, fl.Inputs); err != nil {
