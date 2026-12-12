@@ -9,8 +9,10 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
@@ -27,18 +29,38 @@ func main() {
 		os.Exit(2)
 	}
 	if err := set(os.Args[1], os.Args[2]); err != nil {
-		fmt.Printf("REPARSE-REFUSED: %v\n", err)
+		fmt.Printf("REPARSE-REFUSED: %v\n", strings.ReplaceAll(err.Error(), "\n", "; "))
 		os.Exit(1)
 	}
 	fmt.Println("REPARSE-SET")
 }
 
+// set tries each access a mount point could be set with: write-data
+// alone (a folder's add-file right), write-attributes alone, and both.
+// It returns nil once one sets it, or every refusal.
 func set(folder, target string) error {
+	var errs []error
+	for _, a := range []struct {
+		name   string
+		access uint32
+	}{{"write-data", windows.FILE_WRITE_DATA}, {"write-attributes", windows.FILE_WRITE_ATTRIBUTES},
+		{"both", windows.FILE_WRITE_DATA | windows.FILE_WRITE_ATTRIBUTES}} {
+		err := setWith(folder, target, a.access)
+		if err == nil {
+			fmt.Printf("set with %s\n", a.name)
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("with %s: %w", a.name, err))
+	}
+	return errors.Join(errs...)
+}
+
+func setWith(folder, target string, access uint32) error {
 	u, err := windows.UTF16PtrFromString(folder)
 	if err != nil {
 		return err
 	}
-	h, err := windows.CreateFile(u, windows.FILE_WRITE_DATA|windows.FILE_WRITE_ATTRIBUTES, 0, nil, windows.OPEN_EXISTING,
+	h, err := windows.CreateFile(u, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", folder, err)
