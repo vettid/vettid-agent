@@ -259,10 +259,11 @@ jobs:
           grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
           for t in TestOpenSlots TestOpenSlotsRefusals TestOpenSlotsAttemptMark TestOpenSlotsEndFails TestOpenSlotsEndUnconfirmed \
                    TestOpenSlotsRefusedStateDir TestTick TestRecordsHeld TestHostRunners TestHostStatusSlots TestStartRunRefusals TestRunLogonOutcome \
-                   TestRunHeldThroughStart TestRunSlotOwnRefusals TestRunOutput TestWaitRun TestRunStoppedBeforeLaunch TestRunOpenFails TestOutcomeApply; do
+                   TestRunHeldThroughStart TestRunSlotOwnRefusals TestRunOutput TestWaitRun TestRunStoppedBeforeLaunch TestRunOpenFails TestOutcomeApply \
+                   TestRunFolderRead TestRunFolderRead/pending,_read TestRunAttemptLeft; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: elevated sweep, verbose

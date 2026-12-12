@@ -39,6 +39,7 @@ type testRunAnswer struct {
 	TimedOut   bool   `json:"timed_out,omitempty"`
 	Stopped    bool   `json:"stopped,omitempty"`
 	WaitErr    string `json:"wait_err,omitempty"`
+	LinkRead   bool   `json:"link_read"`
 	BecameLink bool   `json:"became_link,omitempty"`
 	LinkErr    string `json:"link_err,omitempty"`
 	Truncated  bool   `json:"truncated,omitempty"`
@@ -49,7 +50,7 @@ type testRunAnswer struct {
 
 func answerOf(o runOutcome) testRunAnswer {
 	a := testRunAnswer{Slot: o.Slot, Started: o.Started, Exited: o.Exited, Exit: o.Exit, TimedOut: o.TimedOut, Stopped: o.Stopped,
-		BecameLink: o.BecameLink, Output: string(o.Output), Truncated: o.Truncated}
+		LinkRead: o.LinkRead, BecameLink: o.BecameLink, Output: string(o.Output), Truncated: o.Truncated}
 	if o.WaitErr != nil {
 		a.WaitErr = o.WaitErr.Error()
 	}
@@ -134,7 +135,11 @@ func testRun(ctx context.Context, h *serviceHost, rw io.ReadWriter, requestRead 
 		out.exit(0)
 		return
 	}
-	for _, l := range testRunLines(answerOf(ss.startRun(ctx, h, req.Program, req.Args, testRunTimeout))) {
+	timeout := testRunTimeout
+	if req.TimeoutSeconds > 0 {
+		timeout = time.Duration(req.TimeoutSeconds) * time.Second
+	}
+	for _, l := range testRunLines(answerOf(ss.startRun(ctx, h, req.Program, req.Args, timeout))) {
 		fmt.Fprintln(out, l)
 	}
 	out.exit(0)

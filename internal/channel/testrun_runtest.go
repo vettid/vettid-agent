@@ -26,6 +26,8 @@ type TestRunRequest struct {
 	Program string   `json:"program"`
 	Args    []string `json:"args"`
 	Detach  bool     `json:"detach,omitempty"`
+	// TimeoutSeconds bounds the run (0: the operation's own bound).
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 // SendTestRun writes r as one line.

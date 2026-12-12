@@ -114,6 +114,16 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		t.Errorf("the test run: %+v", a)
 	}
 	t.Logf("the test run: slot %d, exit %d, output %q", a.Slot, a.Exit, a.Output)
+	if !a.LinkRead || a.BecameLink {
+		t.Errorf("the test run's folder read after its end: read %v, link %v; want read and clean", a.LinkRead, a.BecameLink)
+	}
+	// A run past its time limit: the wait says so, the job is ended, and
+	// its folder is read after.
+	pingPath := finalPath(t, filepath.Join(sys, "PING.EXE"))
+	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: pingPath, Args: []string{"-n", "30", "127.0.0.1"}, TimeoutSeconds: 3})
+	if a := runAnswer(t, "a run past its time limit", text, code); !a.Started || !a.TimedOut || a.Exited || a.Stopped || a.WaitErr != "" || !a.LinkRead {
+		t.Errorf("a run past its time limit: %+v", a)
+	}
 	// Outputs past the console exchange's line bound come back whole (80
 	// KiB), or kept to 1 MiB and said truncated (past it).
 	line := "0123456789012345678901234567890123456789012345678901234567890"
