@@ -28,6 +28,20 @@ type TestRunRequest struct {
 	Detach  bool     `json:"detach,omitempty"`
 	// TimeoutSeconds bounds the run (0: the operation's own bound).
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	// Inputs are handed into the run's work\in, Outputs read back from
+	// its work\out, and Redact is a stand-in value their bytes are
+	// redacted for (AGENT-PLAN A3.10d's tests); the request's line bounds
+	// them (64 KiB).
+	Inputs  []TestRunInput `json:"inputs,omitempty"`
+	Outputs []string       `json:"outputs,omitempty"`
+	Redact  string         `json:"redact,omitempty"`
+}
+
+// TestRunInput is one input: its name, its approved size, and its bytes.
+type TestRunInput struct {
+	Name     string `json:"name"`
+	Approved int64  `json:"approved"`
+	Data     []byte `json:"data"`
 }
 
 // SendTestRun writes r as one line.
