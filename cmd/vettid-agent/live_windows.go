@@ -1,0 +1,336 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/runslots"
+	"github.com/vettid/vettid-agent/internal/sweep"
+)
+
+// slotsLive is the service's run slots as the live query reads them.
+type slotsLive struct{ s *runslots.Slots }
+
+func (l slotsLive) LiveJobs() (liveAnswer, error) {
+	if l.s == nil {
+		return liveAnswer{}, errors.New("no run slots")
+	}
+	lv, err := l.s.Live()
+	if err != nil {
+		return liveAnswer{}, err
+	}
+	a := liveAnswer{Creating: lv.Creating}
+	for _, j := range lv.Jobs {
+		a.Jobs = append(a.Jobs, liveJob{PID: j.PID, Created: j.Created})
+	}
+	return a, nil
+}
+
+// recordsDir is pairing n's slot records folder, records\ in its state
+// directory (chosen; not in the spec), which only administrators and the
+// service can change.
+func recordsDir(n string) (string, error) {
+	dir, err := stateDir(n)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "records"), nil
+}
+
+// liveWait bounds the live query, its dial and its exchange (chosen).
+const liveWait = 10 * time.Second
+
+// serviceState is scmState; a variable so a test can give each state.
+var serviceState = scmState
+
+// scmState is pairing n's service's state as the service manager
+// reports it (SERVICE_STOPPED, SERVICE_RUNNING and so on).
+func scmState(n string) (uint32, error) {
+	m, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return 0, fmt.Errorf("the service manager: %w", err)
+	}
+	defer windows.CloseServiceHandle(m)
+	p, err := windows.UTF16PtrFromString(channel.ServiceName(n))
+	if err != nil {
+		return 0, err
+	}
+	h, err := windows.OpenService(m, p, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return 0, fmt.Errorf("the connector service %s: %w", channel.ServiceName(n), err)
+	}
+	defer windows.CloseServiceHandle(h)
+	var ss windows.SERVICE_STATUS
+	if err := windows.QueryServiceStatus(h, &ss); err != nil {
+		return 0, fmt.Errorf("the connector service's state: %w", err)
+	}
+	return ss.CurrentState, nil
+}
+
+// stateNames are the service states as the report says them.
+var stateNames = map[uint32]string{
+	windows.SERVICE_STOPPED:          "stopped",
+	windows.SERVICE_START_PENDING:    "starting",
+	windows.SERVICE_STOP_PENDING:     "stopping",
+	windows.SERVICE_RUNNING:          "running",
+	windows.SERVICE_CONTINUE_PENDING: "resuming",
+	windows.SERVICE_PAUSE_PENDING:    "pausing",
+	windows.SERVICE_PAUSED:           "paused",
+}
+
+// notAnswering is the live answer when the service's channel is not
+// there: nothing is live only if the service manager reports the
+// service stopped; any other state, or a state that cannot be read, is
+// an error.
+func notAnswering(n string, cause error) (sweep.Live, error) {
+	st, err := serviceState(n)
+	if err != nil {
+		return sweep.Live{}, fmt.Errorf("the service does not answer (%v), and its state could not be read: %w", cause, err)
+	}
+	if st == windows.SERVICE_STOPPED {
+		return sweep.Live{Stopped: true}, nil
+	}
+	name, ok := stateNames[st]
+	if !ok {
+		name = "in an unknown state"
+	}
+	return sweep.Live{}, fmt.Errorf("the service is %s but does not answer: %w", name, cause)
+}
+
+// deadliner is a connection whose reads and writes can be bounded.
+type deadliner interface{ SetDeadline(time.Time) error }
+
+// queryLive asks pairing n's service what is live (channel.OpLive). The
+// service is never started for this.
+func queryLive(n string) (sweep.Live, error) {
+	pipe, err := stubReadPipe(n)
+	if errors.Is(err, channel.ErrNoService) {
+		return notAnswering(n, err)
+	}
+	if err != nil {
+		return sweep.Live{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), liveWait)
+	defer cancel()
+	conn, err := stubDial(ctx, channel.DialConfig{Pipe: pipe, Service: stubService(n), Op: channel.OpLive, Version: readVersion().Version})
+	if errors.Is(err, channel.ErrNoService) {
+		return notAnswering(n, err)
+	}
+	if err != nil {
+		return sweep.Live{}, fmt.Errorf("asking the service: %w", err)
+	}
+	defer conn.Close()
+	d, ok := conn.(deadliner)
+	if !ok {
+		return sweep.Live{}, errors.New("asking the service: the channel cannot bound its wait")
+	}
+	if err := d.SetDeadline(time.Now().Add(liveWait)); err != nil {
+		return sweep.Live{}, fmt.Errorf("asking the service: %w", err)
+	}
+	if err := channel.SendRequest(conn, channel.Request{}); err != nil {
+		return sweep.Live{}, fmt.Errorf("asking the service: %w", err)
+	}
+	var out bytes.Buffer
+	code, err := channel.Relay(io.LimitReader(conn, 1<<20), &out)
+	if err != nil {
+		return sweep.Live{}, fmt.Errorf("reading the service's answer: %w", err)
+	}
+	if code != 0 {
+		return sweep.Live{}, fmt.Errorf("the service could not answer: %s", strings.TrimSpace(out.String()))
+	}
+	return parseLive(out.Bytes())
+}
+
+// parseLive reads the live query's answer: exactly the line the service
+// writes (json.Marshal of a liveAnswer and a newline), with every field
+// present and no null, each slot 1 to runslots.Count, listed once, and
+// each job process a non-zero id and creation time. Anything else is an
+// error.
+func parseLive(b []byte) (sweep.Live, error) {
+	bad := func(why string) (sweep.Live, error) {
+		return sweep.Live{}, fmt.Errorf("the service's answer cannot be read: %s", why)
+	}
+	line, ok := bytes.CutSuffix(b, []byte("\n"))
+	if !ok {
+		return bad("it is not one line")
+	}
+	var a liveAnswer
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&a); err != nil {
+		return bad(err.Error())
+	}
+	if a.Creating == nil || a.Jobs == nil {
+		return bad("a field is missing or null")
+	}
+	seen := map[int]bool{}
+	for _, s := range a.Creating {
+		if s < 1 || s > runslots.Count {
+			return bad("a slot number out of range")
+		}
+		if seen[s] {
+			return bad("a slot listed twice")
+		}
+		seen[s] = true
+	}
+	for _, j := range a.Jobs {
+		if j.PID == 0 || j.Created == 0 {
+			return bad("a job process without its id or creation time")
+		}
+	}
+	// Only the bytes the service writes: no other spelling, order,
+	// spacing, repeated name, null or anything after it.
+	if want, err := json.Marshal(a); err != nil || !bytes.Equal(line, want) {
+		return bad("it is not in the form the service writes")
+	}
+	lv := sweep.Live{Creating: a.Creating}
+	for _, j := range a.Jobs {
+		lv.Jobs = append(lv.Jobs, sweep.Job{PID: j.PID, Created: j.Created})
+	}
+	return lv, nil
+}
+
+// statusSweep is the elevated status's sweep of pairing n
+// (AGENT-SEPARATE-ACCOUNT §3, the elevated status and repair sweep): run
+// only from an elevated process, it ends the runner processes outside
+// every live job and reports it, with the slots' key marks. It returns
+// 1 when the sweep left something undone (the live answer unread, a
+// slot out of use, a key mark, a process left alone, a runner account
+// missing) or could not run, 0 otherwise. With no runner account and no
+// records folder it does nothing; not elevated, it says the sweep did
+// not run.
+func statusSweep(n string, stdout, stderr io.Writer) int {
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	notSwept := func() int {
+		fmt.Fprintln(stdout, "Runner processes: not swept. Run status as an administrator to sweep them.")
+		return 0
+	}
+	cfg := sweep.Config{
+		Runners: map[string]int{},
+		Live:    func() (sweep.Live, error) { return queryLive(n) },
+	}
+	var missing []int
+	for slot := 1; slot <= runslots.Count; slot++ {
+		sid, ok, err := runner.LocalSID(n, slot)
+		if err != nil {
+			if !elevated {
+				return notSwept()
+			}
+			fmt.Fprintf(stderr, "vettid-agent status: the runner account of slot %d could not be read: %v\n", slot, err)
+			return 1
+		}
+		if !ok {
+			missing = append(missing, slot)
+			continue
+		}
+		cfg.Runners[sid.String()] = slot
+	}
+	dir, err := recordsDir(n)
+	if err != nil {
+		fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", err)
+		return 1
+	}
+	_, lerr := os.Lstat(dir)
+	if len(cfg.Runners) == 0 && errors.Is(lerr, os.ErrNotExist) {
+		return 0 // no runner account and no records: runs in separate accounts are not set up
+	}
+	if !elevated {
+		return notSwept()
+	}
+	if lerr == nil {
+		recs, err := runslots.NewRecords(dir, stubService(n))
+		if err != nil {
+			fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", err)
+			return 1
+		}
+		defer recs.Close()
+		cfg.Records = recs
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "vettid-agent status: the records' folder: %v\n", lerr)
+		return 1
+	}
+	rep, err := sweep.Sweep(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "vettid-agent status: the sweep: %v\n", err)
+		return 1
+	}
+	writeSweep(stdout, rep, missing)
+	if rep.Degraded() || len(missing) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// writeSweep prints the sweep's report and the slots whose runner
+// account is missing (plain lines; chosen, not in the spec: the owner
+// words the status texts).
+func writeSweep(w io.Writer, r sweep.Report, missing []int) {
+	fmt.Fprintln(w, "Runner processes (elevated sweep):")
+	if r.NoDebug {
+		fmt.Fprintln(w, "  SeDebugPrivilege could not be enabled, so no process was opened or ended.")
+	}
+	if r.LiveErr != "" {
+		fmt.Fprintf(w, "  Which runs are live could not be read from the service (%s), so nothing that depends on it was ended.\n", r.LiveErr)
+	}
+	proc := func(f sweep.Found) string {
+		s := fmt.Sprintf("process %d (%s, session %d", f.PID, f.Image, f.Session)
+		if f.Slot != 0 {
+			s += fmt.Sprintf(", slot %d", f.Slot)
+		}
+		return s + ")"
+	}
+	for _, f := range r.Ended {
+		fmt.Fprintf(w, "  Ended %s: it was outside every live run.\n", proc(f))
+	}
+	for _, f := range r.Exited {
+		fmt.Fprintf(w, "  Gone %s: it exited before the sweep could end it.\n", proc(f))
+	}
+	for _, f := range r.NotEnded {
+		fmt.Fprintf(w, "  Not ended %s: %s.\n", proc(f), f.Why)
+	}
+	for _, f := range r.Unsure {
+		fmt.Fprintf(w, "  Left alone %s: %s.\n", proc(f), f.Why)
+	}
+	for _, f := range r.Unidentified {
+		fmt.Fprintf(w, "  Left alone %s: %s.\n", proc(f), f.Why)
+	}
+	for _, s := range sortedKeys(r.Kept) {
+		fmt.Fprintf(w, "  Slot %d stays out of use: %s.\n", s, r.Kept[s])
+	}
+	for _, s := range r.Marked {
+		fmt.Fprintf(w, "  Slot %d's key folder was found a link or replaced; it stays out of use until it is repaired.\n", s)
+	}
+	for _, s := range sortedKeys(r.MarkUnread) {
+		fmt.Fprintf(w, "  Slot %d's key mark could not be read (%s), so it is taken as marked and stays out of use until it is repaired.\n", s, r.MarkUnread[s])
+	}
+	for _, s := range missing {
+		fmt.Fprintf(w, "  Slot %d has no runner account, so no run can use it.\n", s)
+	}
+	if !r.NoDebug {
+		fmt.Fprintf(w, "  Looked at %d processes; %d could not be identified.\n", r.Listed, len(r.Unidentified))
+	}
+}
+
+func sortedKeys(m map[int]string) []int {
+	var out []int
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Ints(out)
+	return out
+}

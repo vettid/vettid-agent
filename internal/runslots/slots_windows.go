@@ -102,6 +102,11 @@ type slot struct {
 	lateRefusal *LinkResult
 	// endErr is why Done could not confirm the run's end.
 	endErr error
+	// started is set once the lease's start has returned (Lease.Started)
+	// and live is its run, if it started one; until then a slot in use
+	// is a create in progress (Live).
+	started bool
+	live    *runstart.Run
 }
 
 // LinkResult is what a refused start's read of its held folder found
@@ -216,6 +221,7 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 		}
 		sl.gen++
 		sl.state, sl.reason, sl.lateEnd, sl.lateRefusal = InUse, nil, nil, nil
+		sl.started, sl.live = false, nil
 		return &Lease{s: s, sl: sl, Folders: r, gen: sl.gen}, nil
 	}
 	return nil, errors.Join(append([]error{ErrNoFreeSlot}, errs...)...)
@@ -249,6 +255,7 @@ func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, err
 		return runstart.EndResult{}, errors.New("runslots: the lease is already done")
 	}
 	sl.gen++ // this lease, and any copy of it, is done
+	sl.started, sl.live = true, nil
 	var res runstart.EndResult
 	if run != nil {
 		var err error
@@ -492,3 +499,66 @@ func (s *Slots) status() []Status {
 	}
 	return out
 }
+
+// Started marks the lease's start as returned, with run the started run
+// (nil if Start refused); from then on the slot is no longer a create in
+// progress, and run's job is reported live (Live) until Done. Only the
+// lease of the slot's current Take, not yet done, may mark it.
+func (l *Lease) Started(run *runstart.Run) error {
+	s := l.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sl := l.sl
+	if sl.state != InUse || sl.gen != l.gen {
+		return errors.New("runslots: the lease is already done")
+	}
+	sl.started, sl.live = true, run
+	return nil
+}
+
+// Live is what the elevated sweep asks the service for
+// (AGENT-SEPARATE-ACCOUNT §3, the elevated status and repair sweep):
+// the slots with a create in progress, and the processes of every live
+// run's job.
+type Live struct {
+	// Creating is the slots taken whose start has not returned yet: the
+	// launcher may be being created (it is in its job from creation).
+	Creating []int
+	// Jobs is the processes of every job a run of these slots still
+	// holds: a started run until Done, and a run whose end Done could not
+	// confirm until Tidy does.
+	Jobs []runstart.JobProcess
+}
+
+// Live reads what is live now. An error means a live job's processes
+// could not all be named: the sweep must then end nothing that is in
+// some job.
+func (s *Slots) Live() (Live, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var lv Live
+	for _, sl := range s.slots {
+		var runs []*runstart.Run
+		switch {
+		case sl.state == InUse && !sl.started:
+			lv.Creating = append(lv.Creating, sl.n)
+		case sl.state == InUse && sl.live != nil:
+			runs = append(runs, sl.live)
+		}
+		if sl.run != nil {
+			runs = append(runs, sl.run) // its end is not confirmed yet
+		}
+		for _, r := range runs {
+			ps, err := jobProcessesOf(r)
+			if err != nil {
+				return Live{}, fmt.Errorf("runslots: slot %d's job: %w", sl.n, err)
+			}
+			lv.Jobs = append(lv.Jobs, ps...)
+		}
+	}
+	return lv, nil
+}
+
+// jobProcessesOf is runstart.Run.JobProcesses; a variable so a test can
+// stand in for a run's job.
+var jobProcessesOf = (*runstart.Run).JobProcesses

@@ -492,6 +492,27 @@ func localUser(name string) (localUserInfo, bool, error) {
 	return localUserInfo{flags: buf.flags, sid: sid}, true, nil
 }
 
+// LocalSID is the SID of pairing n's runner in slot, read from this
+// computer's local account database only (NetUserGetInfo level 23): a
+// group, or a domain account of the same name, is never taken for it.
+// ok is false when there is no such local user. On a domain controller,
+// whose accounts are the domain's, it is refused (ErrDomainController),
+// as Create is.
+func LocalSID(n string, slot int) (sid *windows.SID, ok bool, err error) {
+	if err := refuseDomainController(); err != nil {
+		return nil, false, err
+	}
+	name, err := Name(n, slot)
+	if err != nil {
+		return nil, false, err
+	}
+	u, ok, err := localUser(name)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	return u.sid, true, nil
+}
+
 // setFlags sets the account's USER_INFO_1008 flags (enabling or
 // disabling it).
 func setFlags(name string, flags uint32) error {

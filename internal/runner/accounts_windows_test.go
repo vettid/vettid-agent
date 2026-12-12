@@ -284,7 +284,7 @@ func TestGroupNameNotAdopted(t *testing.T) {
 
 // TestDomainControllerRefused: on a domain controller the account calls
 // would act on the domain's directory, so Create, Remove and Check
-// refuse before any call.
+// refuse before any call, and LocalSID too.
 func TestDomainControllerRefused(t *testing.T) {
 	orig := productType
 	// A pairing name no real pairing uses: if the gate ever regressed,
@@ -327,6 +327,9 @@ func TestDomainControllerRefused(t *testing.T) {
 	name, _ := Name(n, 1)
 	if _, err := Check(name); !errors.Is(err, ErrDomainController) {
 		t.Errorf("Check on a domain controller: %v", err)
+	}
+	if sid, ok, err := LocalSID(n, 1); !errors.Is(err, ErrDomainController) || ok || sid != nil {
+		t.Errorf("LocalSID on a domain controller: %v, %v, %v", sid, ok, err)
 	}
 }
 
@@ -470,5 +473,19 @@ func TestFlagMasks(t *testing.T) {
 		if got := disabledFlags(f); got != f&keep|ufAccountDisable {
 			t.Errorf("disabledFlags(%#x) = %#x, want %#x", f, got, f&keep|ufAccountDisable)
 		}
+	}
+}
+
+// LocalSID finds no runner for a pairing that has none, and refuses a
+// name that is not a pairing's.
+func TestLocalSIDMissing(t *testing.T) {
+	if err := refuseDomainController(); err != nil {
+		t.Skipf("not on a workstation or member server: %v", err)
+	}
+	if sid, ok, err := LocalSID(testPairing(t), 1); err != nil || ok || sid != nil {
+		t.Errorf("LocalSID of a pairing with no runner: %v, %v, %v", sid, ok, err)
+	}
+	if _, _, err := LocalSID("not a name", 1); err == nil {
+		t.Error("LocalSID of a bad pairing name: no error")
 	}
 }
