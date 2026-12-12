@@ -249,9 +249,12 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 // confirmed, key/ is still removed at once, the other folders wait, and
 // the slot is out of use until Tidy confirms the end. Otherwise every run
 // folder is removed, key/ first, and the slot is free again only if that
-// is confirmed. Done returns the run's EndResult (zero without a run) and
-// what keeps the slot out of use, if anything; an end Done could not
-// confirm is retried by Tidy, and what it found is then in Status.
+// is confirmed. Done returns the run's EndResult and what keeps the slot
+// out of use, if anything; an end Done could not confirm is retried by
+// Tidy, and what it found is then in Status. Without a run, the EndResult
+// carries only a refused start's held-folder read, when it has been made
+// (LinkRead: read in Start, or by the cleanup Done finished), and is zero
+// otherwise.
 //
 // From Done on, the slot owns the run's end and the refused start's
 // cleanup (runstart.Error.Finish): the caller does not call them again,

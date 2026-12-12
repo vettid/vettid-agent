@@ -341,12 +341,17 @@ func TestDoneUnusableHoldsTheSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
+	why := errors.New("its runner refused the password")
+	// The cleanup runs under the slots' lock, inside DoneUnusable: the
+	// slot already carries its reason by then, so no step of the
+	// retirement finds it usable.
+	reasonFirst := false
 	refusal := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		reasonFirst = s.slots[0].unusable == why && s.slots[0].state != Free
 		close(entered)
 		<-release
 		return nil
 	})
-	why := errors.New("its runner refused the password")
 	retired := make(chan struct{})
 	go func() {
 		_, _ = l.DoneUnusable(nil, fmt.Errorf("starting: %w", refusal), why)
@@ -383,5 +388,8 @@ func TestDoneUnusableHoldsTheSlot(t *testing.T) {
 	}
 	if st := wantState(t, s, 1, OutOfUse); st.Reason != why.Error() {
 		t.Errorf("slot 1 after the retirement: %q", st.Reason)
+	}
+	if !reasonFirst {
+		t.Error("the retiring slot did not carry its unusable reason during the cleanup")
 	}
 }

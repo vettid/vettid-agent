@@ -802,8 +802,8 @@ func TestRunSlotOwnRefusals(t *testing.T) {
 		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a test refusal")}
 	}
 	o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second)
-	if o.Slot != 1 || started != 0 || o.Err == nil || !strings.Contains(o.Err.Error(), "refused its stored password") {
-		t.Errorf("a run on a marked slot: %+v, started %d times", o, started)
+	if o.Slot != 1 || started != 0 || o.Err == nil || strings.Count(o.Err.Error(), "refused its stored password") != 1 {
+		t.Errorf("a run on a marked slot: %+v (the reason once), started %d times", o, started)
 	}
 	if got := joined(f.ss); !strings.Contains(got, "Run slot 1: out of use: the runner account vtdr-test-1 refused its stored password") {
 		t.Errorf("status after the marked slot's run: %q", got)
@@ -959,5 +959,55 @@ func TestOutcomeApply(t *testing.T) {
 		if o.Exited != w.exited || o.Exit != w.exit || o.TimedOut != w.timedOut || o.Stopped != w.stopped || o.WaitErr != w.err {
 			t.Errorf("apply(%+v): %+v", w, o)
 		}
+	}
+}
+
+// A refused start's folder result at the caller: a refusal that made no
+// read says so (LinkRead false: not known clean), one read and clean
+// says read with no link, and a pending refusal's read, finished by
+// Done's cleanup, gives its link and tag.
+func TestRunFolderRead(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		e    *runstart.Error
+		read bool
+		link bool
+		tag  uint32
+	}{
+		{"not read", &runstart.Error{Step: runstart.StepLauncherResume, Started: true}, false, false, 0},
+		{"read and clean", &runstart.Error{Step: runstart.StepLauncherResume, Started: true, LinkRead: true}, true, false, 0},
+		{"pending, read", &runstart.Error{Step: runstart.StepLauncherResume, Started: true, Pending: true, LinkRead: true, BecameLink: true, Tag: 0xa0000003}, true, true, 0xa0000003},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newRunFixture(t)
+			startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+				clear(s.Password)
+				s.AfterLogon(0, nil)
+				c.e.Err = errors.New("a test refusal after the resume")
+				return nil, c.e
+			}
+			o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second)
+			if !o.Started || o.LinkRead != c.read || o.BecameLink != c.link || o.Tag != c.tag {
+				t.Errorf("the outcome: started %v, read %v, link %v, tag %#x; want read %v, link %v, tag %#x",
+					o.Started, o.LinkRead, o.BecameLink, o.Tag, c.read, c.link, c.tag)
+			}
+		})
+	}
+}
+
+// A slot whose attempt mark is left is not run, with the same words as
+// at the start, once in the outcome's error, and is out of use.
+func TestRunAttemptLeft(t *testing.T) {
+	f := newRunFixture(t)
+	if err := f.ss.pws.Begin(f.ss.gen, 1); err != nil {
+		t.Fatal(err)
+	}
+	startProgram = func(runstart.Spec) (*runstart.Run, error) { return nil, errors.New("not to be called") }
+	o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Second)
+	if o.Slot != 1 || o.Err == nil || o.Err.Error() != errAttemptLeft.Error() || strings.Count(o.Err.Error(), "no known answer") != 1 {
+		t.Errorf("a run on a slot with its mark left: %+v", o)
+	}
+	if got := joined(f.ss); !strings.Contains(got, "Run slot 1: out of use: "+errAttemptLeft.Error()+".") {
+		t.Errorf("status: %q", got)
 	}
 }

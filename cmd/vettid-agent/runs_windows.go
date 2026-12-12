@@ -87,10 +87,12 @@ type runOutcome struct {
 	TimedOut bool
 	Stopped  bool
 	WaitErr  error
-	// BecameLink, Tag and LinkErr are the read of the held working folder
-	// after the job ended (Done's runstart.EndResult, or a refusal's whose
-	// cleanup finished): a folder that became a link means the run's
-	// results need the folder warning.
+	// LinkRead says the held working folder has been read after the job
+	// ended (Done's runstart.EndResult): until then BecameLink, Tag and
+	// LinkErr say nothing, and the folder is not known clean (a refusal
+	// whose cleanup is still pending). A folder that became a link means
+	// the run's results need the folder warning.
+	LinkRead   bool
 	BecameLink bool
 	Tag        uint32
 	LinkErr    error
@@ -173,7 +175,7 @@ func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, 
 		// by the cleanup Done finishes.
 		res, derr := ss.done(pr.lease, nil, err, unusable)
 		if res.LinkRead {
-			o.BecameLink, o.Tag, o.LinkErr = res.BecameLink, res.Tag, res.LinkErr
+			o.LinkRead, o.BecameLink, o.Tag, o.LinkErr = true, res.BecameLink, res.Tag, res.LinkErr
 		}
 		o.Err = errors.Join(err, derr)
 		return o
@@ -190,7 +192,7 @@ func (ss *serviceSlots) startRun(ctx context.Context, h holder, program string, 
 	if !o.Exited && res.Exited {
 		o.Exited, o.Exit = true, res.ExitCode
 	}
-	o.BecameLink, o.Tag, o.LinkErr = res.BecameLink, res.Tag, res.LinkErr
+	o.LinkRead, o.BecameLink, o.Tag, o.LinkErr = res.LinkRead, res.BecameLink, res.Tag, res.LinkErr
 	o.Err = derr
 	rd := awaitOutput(read, func() { r.Output.Close() }, readerWait)
 	o.Output, o.Truncated = rd.b, rd.truncated
