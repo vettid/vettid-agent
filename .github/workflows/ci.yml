@@ -226,14 +226,14 @@ jobs:
                    TestGrantSecretIdentity TestGrantSecretIdentity/replaced TestGrantSecretIdentity/a_folder \
                    TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths TestPrivateStore \
                    TestWriteInputs TestReadOutputs TestReadOutputsWorkOutJunction TestReadOutputsWorkJunction TestReadOutputsSymlink \
-                   TestReadOutputsRedactAcrossReads TestReadOutputsHeld TestReadOutputsAtTheTotalCap TestReadOutputsNameNTFSRefuses TestReadOutputsHeldForWriting TestReadOutputsAnotherOwner; do
+                   TestReadOutputsRedactAcrossReads TestReadOutputsHeld TestReadOutputsAtTheTotalCap TestReadOutputsNameNTFSRefuses TestReadOutputsHeldForWriting TestReadOutputsAnotherOwner TestReadExactly; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # Files handed in and out (A3.10d): the names, caps and sizes,
           # the redaction, and the stub's writer over links.
           go test -count=1 -v ./internal/files ./internal/redact | tee "$RUNNER_TEMP/files.txt"
-          for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction TestWriteNewRefusals TestWriteNewSwappedAfterOpen TestWriteNewParentSwappedBeforeOpen \
-                   TestKey TestRedactOutputsCaps TestRedactOutputsClears TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax; do
+          for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction TestWriteNewRefusals TestWriteNewSwappedAfterOpen TestWriteNewParentSwappedBeforeOpen TestWriteNewNotCleanAbsolute TestWriteNewLastSuffix TestWriteNewOtherCase \
+                   TestKey TestRedactOutputsCaps TestRedactOutputsClears TestRedactOutputsTotal TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax TestRedactMaxFinalLimit TestClear; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/files.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run slots (AGENT-PLAN A3.10c): the durable record, a recorded

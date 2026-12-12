@@ -19,12 +19,14 @@ import (
 // (AGENT-PLAN A3.10d). The run reads its input from work\in and cannot
 // change it or add to it; its outputs come back, one holding the
 // stand-in secret redacted and listed, one never written reported
-// missing. A run that leaves hard links or a junction among its
-// outputs gets nothing read for them (link); whether the runner can make
-// a hard link to a state file, or turn work\out itself into a mount point
-// to the state's folder, is measured, and either way nothing is read
-// through it. The service and its slots are intact after. cmd is cmd.exe's final path; the run's current
-// directory is its work folder.
+// missing. A run that leaves hard links or a junction among its outputs
+// gets nothing read for them (link). A run turns work\out itself into a
+// mount point to the state's folder (measured: write-data alone does
+// it), and nothing is read through it (link). Whether the runner can
+// make a hard link to a state file is measured and logged (so far it is
+// refused for access); either way nothing is read through it. The
+// service and its slots are intact after. cmd is cmd.exe's final path;
+// the run's current directory is its work folder.
 func realRunFiles(t *testing.T, in *installed, cmd string) {
 	const stand = "STANDIN-secret-value-0451"
 	input := []byte("handed-in-bytes\r\n")
@@ -124,33 +126,28 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 		t.Errorf("outputs of the links run: %+v (%s)", a.Outputs, a.FilesErr)
 	}
 
-	// work\out itself turned into a junction to the state's runners
+	// work\out itself turned into a mount point to the state's runners
 	// folder: the runner cannot delete work\out (its list gives the run no
-	// delete), so the helper sets a mount point on the existing empty
-	// folder (FSCTL_SET_REPARSE_POINT). Made, nothing is read and every
-	// output is link; refused, that is recorded and the outputs are
-	// missing.
+	// delete), but sets a mount point on the existing empty folder with
+	// write-data alone (FSCTL_SET_REPARSE_POINT; measured). It must be
+	// made, so the case is tested; nothing is read and every output is
+	// link.
 	helper := buildSetReparse(t)
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: helper,
 		Args:    []string{"out", runnersDir},
 		Outputs: []string{"passwords", "other"},
 	})
-	a = runAnswer(t, "a run turning work\\out into a junction", text, code)
-	made := strings.Contains(a.Output, "REPARSE-SET")
-	if !made && !strings.Contains(a.Output, "REPARSE-REFUSED") {
-		t.Errorf("the helper did not run: %+v", a)
+	a = runAnswer(t, "a run turning work\\out into a mount point", text, code)
+	t.Logf("work\\out turned into a mount point by the runner: output %q", a.Output)
+	if !strings.Contains(a.Output, "REPARSE-SET") {
+		t.Errorf("the runner did not make work\\out a mount point, so the case is not tested: %+v", a)
 	}
-	t.Logf("work\\out turned into a mount point by the runner: %v (output %q)", made, a.Output)
 	if len(a.Outputs) != 2 {
-		t.Errorf("outputs with work\\out a junction: %+v (%s)", a.Outputs, a.FilesErr)
-	}
-	wantReason := files.ReasonMissing
-	if made {
-		wantReason = files.ReasonLink
+		t.Errorf("outputs with work\\out a mount point: %+v (%s)", a.Outputs, a.FilesErr)
 	}
 	for _, o := range a.Outputs {
-		if o.Copied || o.Reason != wantReason || o.Data != nil {
-			t.Errorf("output %s with work\\out a junction (made %v): %+v", o.Name, made, o)
+		if o.Copied || o.Reason != files.ReasonLink || o.Data != nil {
+			t.Errorf("output %s with work\\out a mount point: %+v", o.Name, o)
 		}
 	}
 	b, _ := json.Marshal(a.Outputs)

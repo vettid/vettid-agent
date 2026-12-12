@@ -171,3 +171,45 @@ func TestRedactOutputsClears(t *testing.T) {
 		t.Errorf("a dropped output: copied %v, cleared %v", out[1].Copied, bytes.Equal(dropped, make([]byte, len(dropped))))
 	}
 }
+
+// Outputs exactly at the total cap are all copied; outputs under every
+// cap as read, which redaction alone grows past the total, are dropped
+// from the one that passes it.
+func TestRedactOutputsTotal(t *testing.T) {
+	var out []Output
+	for _, n := range []string{"a", "b", "c", "d"} {
+		out = append(out, Output{Name: n, Copied: true, Data: make([]byte, MaxFileBytes), Size: MaxFileBytes})
+	}
+	RedactOutputs(out, redact.NewSet([]byte("x")))
+	for _, o := range out {
+		if !o.Copied || o.Size != MaxFileBytes {
+			t.Errorf("%s exactly at the total: copied %v, size %d", o.Name, o.Copied, o.Size)
+		}
+	}
+
+	grows := func(n int) []byte { return bytes.Repeat([]byte("x"), n) }
+	out = []Output{
+		{Name: "a", Copied: true, Data: make([]byte, MaxFileBytes-1)},
+		{Name: "b", Copied: true, Data: make([]byte, MaxFileBytes-1)},
+		{Name: "c", Copied: true, Data: make([]byte, MaxFileBytes-1)},
+		{Name: "d", Copied: true, Data: grows(1_000_000)}, // 10,000,000 bytes redacted
+		{Name: "e", Copied: true, Data: grows(800_000)},   // 8,000,000 bytes redacted: past the total
+	}
+	var raw int
+	for i := range out {
+		out[i].Size = int64(len(out[i].Data))
+		raw += len(out[i].Data)
+	}
+	if raw > MaxTotalBytes {
+		t.Fatalf("the raw outputs are %d bytes, past the total", raw)
+	}
+	RedactOutputs(out, redact.NewSet([]byte("x")))
+	for i, o := range out {
+		if want := i < 4; o.Copied != want || (!want && (o.Reason != ReasonSize || o.Data != nil)) {
+			t.Errorf("%s grown past the total: copied %v, reason %q", o.Name, o.Copied, o.Reason)
+		}
+		if o.Copied && o.Size > MaxFileBytes {
+			t.Errorf("%s past the file cap: %d", o.Name, o.Size)
+		}
+	}
+}

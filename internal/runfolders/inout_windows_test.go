@@ -467,3 +467,47 @@ func withPrivilege(t *testing.T, privilege string, f func()) {
 	}
 	f()
 }
+
+// readExactly reads exactly size bytes and the end: a file longer than
+// size is refused, and so is a read that fails (a handle without read
+// access); each returns no bytes.
+func TestReadExactly(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(p, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	open := func(access uint32) windows.Handle {
+		t.Helper()
+		u, _ := windows.UTF16PtrFromString(p)
+		h, err := windows.CreateFile(u, access, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	h := open(windows.GENERIC_READ)
+	b, err := readExactly(h, 10)
+	windows.CloseHandle(h)
+	if err != nil || string(b) != "0123456789" {
+		t.Errorf("the whole file: %q, %v", b, err)
+	}
+	h = open(windows.GENERIC_READ)
+	b, err = readExactly(h, 9)
+	windows.CloseHandle(h)
+	if err == nil || b != nil {
+		t.Errorf("a file longer than its size: %q, %v", b, err)
+	}
+	h = open(windows.FILE_READ_ATTRIBUTES)
+	b, err = readExactly(h, 10)
+	windows.CloseHandle(h)
+	if err == nil || b != nil {
+		t.Errorf("a read that fails: %q, %v", b, err)
+	}
+	// Size 0 reads nothing before the end: the final read itself fails.
+	h = open(windows.FILE_READ_ATTRIBUTES)
+	b, err = readExactly(h, 0)
+	windows.CloseHandle(h)
+	if err == nil || b != nil {
+		t.Errorf("a final read that fails: %q, %v", b, err)
+	}
+}

@@ -150,3 +150,31 @@ func TestRedactMax(t *testing.T) {
 		t.Errorf("600 occurrences, no limit: %d bytes, %v", len(out), err)
 	}
 }
+
+// The limit applies to the whole result, the bytes after the last mark
+// included, and a result exactly at the limit is kept.
+func TestRedactMaxFinalLimit(t *testing.T) {
+	set := NewSet([]byte("x"))
+	if _, _, err := set.RedactMax([]byte("x"+strings.Repeat("y", 30)), 20); !errors.Is(err, ErrTooLong) {
+		t.Errorf("past the limit only after the last mark: %v", err)
+	}
+	out, found, err := set.RedactMax([]byte("x"+strings.Repeat("y", 10)), 20)
+	if err != nil || !found || len(out) != 20 {
+		t.Errorf("exactly at the limit: %q, %v", out, err)
+	}
+}
+
+// Clear overwrites each form's bytes and empties the set: each half alone
+// is seen (the copies a set held are zero; a cleared set finds nothing,
+// not even in zero bytes).
+func TestClear(t *testing.T) {
+	set := NewSet([]byte("abc"))
+	held := set.f.list[0].b
+	set.Clear()
+	if !bytes.Equal(held, make([]byte, len(held))) {
+		t.Errorf("a form's bytes after Clear: %q", held)
+	}
+	if _, found := set.Redact(make([]byte, 64)); found {
+		t.Error("a cleared set still finds forms")
+	}
+}

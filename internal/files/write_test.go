@@ -134,3 +134,40 @@ func TestWriteNewRefusals(t *testing.T) {
 		t.Errorf("a numbered name past 255 bytes: %q, %v", n, err)
 	}
 }
+
+// A relative folder that exists, and an existing folder written with a
+// `..`, are refused as not clean absolute paths, and nothing is written.
+func TestWriteNewNotCleanAbsolute(t *testing.T) {
+	dir := realDir(t)
+	t.Chdir(dir)
+	if err := os.Mkdir("rel", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	for _, f := range []string{"rel", dir + sep + "x" + sep + "..", dir + sep + "." + sep + "x"} {
+		if _, err := WriteNew(f, "a.txt", []byte("a")); err == nil || !strings.Contains(err.Error(), "not a clean absolute path") {
+			t.Errorf("%q: %v", f, err)
+		}
+	}
+	for _, d := range []string{dir, filepath.Join(dir, "rel"), filepath.Join(dir, "x")} {
+		if _, err := os.Stat(filepath.Join(d, "a.txt")); err == nil {
+			t.Errorf("written into %s", d)
+		}
+	}
+}
+
+// The last numbered name is used when every other is taken.
+func TestWriteNewLastSuffix(t *testing.T) {
+	dir := realDir(t)
+	for i := 0; i < maxSuffix; i++ {
+		if err := os.WriteFile(filepath.Join(dir, suffixed("r.txt", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := WriteNew(dir, "r.txt", []byte("x")); err != nil || n != "r (99).txt" {
+		t.Errorf("WriteNew: %q, %v", n, err)
+	}
+}

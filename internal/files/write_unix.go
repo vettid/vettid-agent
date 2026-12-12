@@ -56,6 +56,13 @@ func (d *folder) create(name string, data []byte) error {
 		werr = writeFailed()
 	}
 	if werr != nil {
+		// The part written goes first through the file's own descriptor;
+		// then the name is removed only while it is still this file. The
+		// race left between that check and the unlink is within the
+		// member's own folder, by the member's own processes.
+		if err := unix.Ftruncate(fd, 0); err != nil {
+			werr = errors.Join(werr, fmt.Errorf("emptying the part written: %w", err))
+		}
 		var mine, now unix.Stat_t
 		if unix.Fstat(fd, &mine) == nil && unix.Fstatat(d.fd, name, &now, unix.AT_SYMLINK_NOFOLLOW) == nil &&
 			mine.Dev == now.Dev && mine.Ino == now.Ino {

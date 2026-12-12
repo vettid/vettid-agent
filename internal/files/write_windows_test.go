@@ -94,3 +94,19 @@ func TestWriteNewParentSwappedBeforeOpen(t *testing.T) {
 		t.Errorf("written through the swapped parent: %d files", len(es))
 	}
 }
+
+// The final path is compared exactly: the folder named in another case
+// is refused, and nothing is written.
+func TestWriteNewOtherCase(t *testing.T) {
+	base := realDir(t)
+	dst := filepath.Join(base, "dst")
+	if err := os.Mkdir(dst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := WriteNew(filepath.Join(base, "DST"), "out.txt", []byte("x")); !errors.Is(err, ErrLinkInPath) {
+		t.Errorf("the folder in another case: %q, %v", n, err)
+	}
+	if es, _ := os.ReadDir(dst); len(es) != 0 {
+		t.Errorf("written: %d files", len(es))
+	}
+}

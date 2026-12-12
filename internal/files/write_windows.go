@@ -40,7 +40,7 @@ func openFolder(path string) (*folder, error) {
 }
 
 // check refuses a handle that is not a folder, is a link, or whose final
-// path is not path (a folder above it swapped for a link).
+// path is not exactly path (a folder above it swapped for a link).
 func (d *folder) check(path string) error {
 	var info struct {
 		FileAttributes uint32
@@ -70,7 +70,12 @@ func (d *folder) check(path string) error {
 	case strings.HasPrefix(final, `\\?\`):
 		final = final[len(`\\?\`):]
 	}
-	if !strings.EqualFold(final, path) {
+	// Compared exactly, byte for byte: a folder in a case-sensitive
+	// directory may differ from another only by case. A path that is not
+	// the folder's final path (an 8.3 short name, a SUBST or mapped
+	// drive, a folder-mounted volume, another case) is refused; the stub
+	// resolves the chosen folder to its final path when it is chosen.
+	if final != path {
 		return fmt.Errorf("%w: %q is reached as %q", ErrLinkInPath, path, final)
 	}
 	return nil
