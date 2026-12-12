@@ -96,6 +96,9 @@ type serviceHost struct {
 	// SlotLines is what status says of the run slots (Windows); nil says
 	// nothing.
 	SlotLines func() []string
+	// runs is the platform's run starter (Windows: *serviceSlots), for
+	// the runtest build's test operation; nil where runs are not built.
+	runs any
 	// pairOptions adjusts a pairing's options (tests).
 	pairOptions func(*pairing.Options)
 	// resolve replaces Protectors.Resolve, and runSessionFn session.run
@@ -372,6 +375,16 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 			h.forget(c.rw, lift)
 		}
 	default:
+		// The runtest build's test operations; none in any other build,
+		// where the channel refuses them before they reach here.
+		if f := testOpHandlers[c.op]; f != nil {
+			defer c.close()
+			_ = c.setDeadline(time.Now().Add(requestWait))
+			if c.accept() != nil {
+				return
+			}
+			f(h, c.rw, func() { _ = c.setDeadline(time.Time{}) })
+		}
 		_ = c.refuse(channel.ErrNotAllowed)
 	}
 }
@@ -549,6 +562,11 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 	h.writeSlots(out)
 	out.exit(0)
 }
+
+// testOpHandlers answers the runtest build's test operations; empty in
+// every other build. A handler gets the host, the client and a function
+// that lifts the request's deadline once the request is read.
+var testOpHandlers = map[channel.Op]func(h *serviceHost, rw io.ReadWriter, requestRead func()){}
 
 // writeSlots adds what the run slots say to status (SlotLines).
 func (h *serviceHost) writeSlots(w io.Writer) {

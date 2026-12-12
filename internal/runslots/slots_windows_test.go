@@ -1018,3 +1018,75 @@ func TestUnusableTidiesOn(t *testing.T) {
 		t.Errorf("the unusable slot 1 still holds %v after Tidy", n)
 	}
 }
+
+// Tidy's waits are made without the lock: while a Tidy waits on slot 1's
+// run end, Status, Take and Done of the other slot go on, a second Tidy
+// skips slot 1 (no second end of it), and Live answers that the jobs
+// cannot all be read. When the wait ends, slot 1 is free.
+func TestTidyWaitsOutsideLock(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	calls := failEnds(t, 1)
+	l1, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l1.Done(&runstart.Run{}, nil); err == nil {
+		t.Fatal("Done with its end failing: no error")
+	}
+	wantState(t, s, 1, OutOfUse)
+	entered, release := make(chan struct{}), make(chan struct{})
+	ends := 0
+	endRun = func(*runstart.Run) (runstart.EndResult, error) {
+		*calls++
+		ends++
+		close(entered)
+		<-release
+		return runstart.EndResult{}, nil
+	}
+	done := make(chan []Status)
+	go func() { done <- s.Tidy() }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Tidy did not start slot 1's end")
+	}
+	quick := func(what string, f func()) {
+		t.Helper()
+		ok := make(chan struct{})
+		go func() { f(); close(ok) }()
+		select {
+		case <-ok:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s waited on the Tidy", what)
+		}
+	}
+	quick("Status", func() { s.Status() })
+	quick("a second Tidy", func() { s.Tidy() })
+	var l2 *Lease
+	quick("Take", func() { l2, err = s.Take(false) })
+	if err != nil || l2.Slot() != 2 {
+		t.Fatalf("Take during the Tidy: %v", err)
+	}
+	quick("Live", func() {
+		if _, err := s.Live(); err == nil || !strings.Contains(err.Error(), "being ended") {
+			t.Errorf("Live during the Tidy: %v, want that slot 1's run is being ended", err)
+		}
+	})
+	quick("Done of slot 2", func() {
+		if _, err := l2.Done(nil, nil); err != nil {
+			t.Errorf("Done of slot 2: %v", err)
+		}
+	})
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Tidy did not end")
+	}
+	if ends != 1 {
+		t.Errorf("slot 1's run was ended %d times, want once", ends)
+	}
+	wantState(t, s, 1, Free)
+	wantState(t, s, 2, Free)
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -368,8 +369,8 @@ func TestOpenSlotsRefusedStateDir(t *testing.T) {
 	}
 	ss := openSlots("test", dir, svc, testLog)
 	defer ss.Close()
-	if ss.slots != nil || ss.pws != nil {
-		t.Errorf("a refused state folder: slots %v, password store %v", ss.slots != nil, ss.pws != nil)
+	if ss.slots != nil || ss.pws != nil || !ss.stateRefused {
+		t.Errorf("a refused state folder: slots %v, password store %v, refused %v", ss.slots != nil, ss.pws != nil, ss.stateRefused)
 	}
 	if got := joined(ss); !strings.HasPrefix(got, "Runs: not set up: the state folder is refused: ") {
 		t.Errorf("status: %q", got)
@@ -467,4 +468,110 @@ func TestOpenSlotsEndUnconfirmed(t *testing.T) {
 		t.Errorf("the next start: slot 2 tried %d more times, %q", logon.tries[2]-before, got)
 	}
 	logon.cleared(t)
+}
+
+// countHolds counts Hold and Release.
+type countHolds struct {
+	mu    sync.Mutex
+	holds int
+	max   int
+}
+
+func (c *countHolds) Hold() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.holds++
+	c.max = max(c.max, c.holds)
+}
+
+func (c *countHolds) Release() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.holds--
+}
+
+func (c *countHolds) now() (int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.holds, c.max
+}
+
+// startRun's refusals before a run: no slots, and a batch file, refused
+// before any slot is taken or the service held; a run whose spec cannot
+// be built (here no runner account) gives its slot back free, and holds
+// the service from its Take until its answer's time has passed.
+func TestStartRunRefusals(t *testing.T) {
+	orig := answerKept
+	answerKept = 50 * time.Millisecond
+	t.Cleanup(func() { answerKept = orig })
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	cmd := finalPath(t, filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"))
+	h := &countHolds{}
+
+	none := &serviceSlots{why: "a test"}
+	if o := none.startRun(h, cmd, nil, time.Second); o.Err == nil || o.Slot != 0 {
+		t.Errorf("no slots: %+v", o)
+	}
+
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	ss = openSlots("test", dir, svc, testLog)
+	defer ss.Close()
+
+	batch := filepath.Join(t.TempDir(), "x.cmd")
+	if err := os.WriteFile(batch, []byte("exit 0\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if o := ss.startRun(h, batch, nil, time.Second); o.Err == nil || o.Slot != 0 || !strings.Contains(o.Err.Error(), "batch") {
+		t.Errorf("a batch file: %+v", o)
+	}
+	if holds, most := h.now(); holds != 0 || most != 0 {
+		t.Errorf("refused before a Take: held %d (at most %d), want never", holds, most)
+	}
+
+	o := ss.startRun(h, cmd, []string{"/c", "exit 0"}, time.Second)
+	if o.Err == nil || o.Started || o.Slot == 0 || !strings.Contains(o.Err.Error(), "runner account") {
+		t.Errorf("no runner account: %+v", o)
+	}
+	if holds, most := h.now(); most != 1 {
+		t.Errorf("after the Take: held at most %d (now %d), want 1", most, holds)
+	}
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if holds, _ := h.now(); holds == 0 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the hold was not released after the answer's time")
+		}
+	}
+	if got := joined(ss); got != "Run slot 1: free.\nRun slot 2: free." {
+		t.Errorf("the slots after the refused run: %q", got)
+	}
+}
+
+// finalPath is path's final name as Windows spells it (runs.Prepare
+// takes nothing else: %SystemRoot% may differ from it in case).
+func finalPath(t *testing.T, path string) string {
+	t.Helper()
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`)
 }

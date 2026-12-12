@@ -213,3 +213,21 @@ func TestHelloLeavesTheRest(t *testing.T) {
 		t.Fatalf("after the hello: %q, %v", line, err)
 	}
 }
+
+// A build without the runtest tag knows no test operation: "testrun" is
+// not an operation, and an elevated administrator is refused it.
+func TestNoTestOpsInRelease(t *testing.T) {
+	op := Op("testrun")
+	if testOps[op] && !runtestBuild {
+		t.Fatal("a build without the runtest tag knows testrun")
+	}
+	if runtestBuild {
+		t.Skip("a runtest build")
+	}
+	if op.valid() {
+		t.Error("testrun is an operation")
+	}
+	if err := Admit(op, Identity{ElevatedAdmin: true, HoldsAdmins: true}); err == nil {
+		t.Error("an elevated administrator was admitted to testrun")
+	}
+}

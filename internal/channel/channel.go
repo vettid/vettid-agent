@@ -57,8 +57,13 @@ func (o Op) valid() bool {
 	case OpMCP, OpStatus, OpPair, OpForget, OpLive, OpRunners:
 		return true
 	}
-	return false
+	return testOps[o]
 }
+
+// testOps are the operations only a runtest build knows (an elevated
+// administrator's, like OpLive): empty in every other build, which
+// refuses them as unknown.
+var testOps = map[Op]bool{}
 
 // Identity is who a client is, as the server reads it from the client's
 // token (never from anything the client says, and never by its process
@@ -98,6 +103,10 @@ func Admit(op Op, id Identity) error {
 		}
 	case OpPair, OpForget, OpLive, OpRunners:
 		if id.ElevatedAdmin {
+			return nil
+		}
+	default:
+		if testOps[op] && id.ElevatedAdmin {
 			return nil
 		}
 	}

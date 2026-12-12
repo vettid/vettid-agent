@@ -20,13 +20,14 @@ import (
 
 // serviceSlots is the service's run slots and the runner passwords they
 // need (AGENT-PLAN A3.10c): opened at the service's start, before any
-// client is served. One lock covers its calls (the runners op, status,
-// the tick and Close).
+// client is served. Its lock is taken for reading by its calls (the
+// runners op, status, the tick, a run), which go on side by side, each
+// store having its own lock, and for writing only by Close.
 type serviceSlots struct {
 	n, dir, service string
 	log             *slog.Logger
 
-	mu sync.Mutex
+	mu sync.RWMutex
 	// pws is the runner passwords' store; nil if it could not be opened.
 	pws *runslots.Passwords
 	// slots is nil only when the slots themselves could not be opened
@@ -34,6 +35,9 @@ type serviceSlots struct {
 	// slot with no usable password is out of use, with the reason.
 	slots *runslots.Slots
 	why   string
+	// stateRefused says the state folder's check refused it (openSlots):
+	// the service then stops before it reports itself running.
+	stateRefused bool
 }
 
 // checkLogon is runner.CheckLogon; a variable so a test can answer for
@@ -72,8 +76,10 @@ func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 	// A folder the check refuses holds nothing of the service's: no
 	// password store, no slots, no logon and no recovery under it.
 	if err := state.MakeDir(dir); err != nil {
-		log.Warn("the state folder is refused", "err", err)
+		// Logged without the error's text, which names the folder.
+		log.Warn("the state folder is refused")
 		ss.why = "the state folder is refused: " + err.Error()
+		ss.stateRefused = true
 		return ss
 	}
 	unusable := map[int]error{}
@@ -213,8 +219,8 @@ func (ss *serviceSlots) Close() {
 // setRunners stores the runners op's passwords as one new generation
 // (the host's SetRunners). They take effect at the service's next start.
 func (ss *serviceSlots) setRunners(pws [][]byte) error {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
 	if ss.pws == nil {
 		return errors.New("the runner passwords' folder could not be opened at the service's start")
 	}
@@ -225,8 +231,8 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 // each slot's state after a Tidy, or why there are none (plain lines;
 // chosen, not in the spec: the owner words the status texts).
 func (ss *serviceSlots) lines() []string {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
 	if ss.slots == nil {
 		return []string{"Runs: not set up: " + ss.why + "."}
 	}
@@ -274,8 +280,8 @@ func (ss *serviceSlots) startTick(ctx context.Context, every time.Duration) (sto
 }
 
 func (ss *serviceSlots) tidyIfOutOfUse() {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
 	if ss.slots == nil {
 		return
 	}

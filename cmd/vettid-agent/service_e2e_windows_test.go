@@ -35,6 +35,50 @@ import (
 // installs as a service; the CI step builds it.
 const serviceBinaryEnv = "VETTID_AGENT_TEST_SERVICE_BINARY"
 
+// launcherBinaryEnv names the launcher the CI step builds, installed
+// beside the service.
+const launcherBinaryEnv = "VETTID_AGENT_TEST_LAUNCHER_BINARY"
+
+// e2eRuns, set by the runtest build's test file, is the end-to-end check
+// of a real run and the stop rule (it needs the runtest build's test
+// operation); nil in other builds.
+var e2eRuns func(t *testing.T, in *installed)
+
+var (
+	procLsaOpenPolicyE2E          = windows.NewLazySystemDLL("advapi32.dll").NewProc("LsaOpenPolicy")
+	procLsaCloseE2E               = windows.NewLazySystemDLL("advapi32.dll").NewProc("LsaClose")
+	procLsaAddAccountRightsE2E    = windows.NewLazySystemDLL("advapi32.dll").NewProc("LsaAddAccountRights")
+	procLsaRemoveAccountRightsE2E = windows.NewLazySystemDLL("advapi32.dll").NewProc("LsaRemoveAccountRights")
+)
+
+// lsaUnicodeE2E is LSA_UNICODE_STRING.
+type lsaUnicodeE2E struct {
+	Length, MaximumLength uint16
+	Buffer                *uint16
+}
+
+// lsaRightE2E grants (add) or removes an account right of sid.
+func lsaRightE2E(sid *windows.SID, right string, add bool) error {
+	var attrs [12]uintptr // LSA_OBJECT_ATTRIBUTES, zeroed
+	var policy uintptr
+	if st, _, _ := procLsaOpenPolicyE2E.Call(0, uintptr(unsafe.Pointer(&attrs[0])), 0x00000800|0x00000010, uintptr(unsafe.Pointer(&policy))); st != 0 {
+		return fmt.Errorf("LsaOpenPolicy: NTSTATUS %#x", st)
+	}
+	defer procLsaCloseE2E.Call(policy)
+	u, _ := windows.UTF16FromString(right)
+	r := lsaUnicodeE2E{Length: uint16(2 * (len(u) - 1)), MaximumLength: uint16(2 * len(u)), Buffer: &u[0]}
+	var st uintptr
+	if add {
+		st, _, _ = procLsaAddAccountRightsE2E.Call(policy, uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(&r)), 1)
+	} else {
+		st, _, _ = procLsaRemoveAccountRightsE2E.Call(policy, uintptr(unsafe.Pointer(sid)), 0, uintptr(unsafe.Pointer(&r)), 1)
+	}
+	if st != 0 {
+		return fmt.Errorf("LSA account right %s: NTSTATUS %#x", right, st)
+	}
+	return nil
+}
+
 var (
 	modnetapi32e2e              = windows.NewLazySystemDLL("netapi32.dll")
 	procNetUserAddE2E           = modnetapi32e2e.NewProc("NetUserAdd")
@@ -236,6 +280,17 @@ func install(t *testing.T, m *mgr.Mgr) *installed {
 	if err := os.WriteFile(exe, b, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The launcher beside it, as the installer places it, when the CI step
+	// built one.
+	if lb := os.Getenv(launcherBinaryEnv); lb != "" {
+		b, err := os.ReadFile(lb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "vettid-agent-launcher.exe"), b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// The configuration: the pipe's name, the member, a short idle stop.
 	pipe := "vettid-agent-" + in.n + "-" + randomHex(16)
@@ -295,7 +350,23 @@ func install(t *testing.T, m *mgr.Mgr) *installed {
 		sp, _ := windows.UTF16PtrFromString(in.sid)
 		_, _, _ = procDeleteProfileE2E.Call(uintptr(unsafe.Pointer(sp)), 0, 0)
 	})
-	privs := utf16.Encode([]rune("SeChangeNotifyPrivilege\x00\x00"))
+	// The service's privileges, as the installer sets them (AGENT-PLAN
+	// A3.10c): SeAssignPrimaryToken granted to its account (an LSA right,
+	// removed at uninstall) and the required-privileges list cut to it and
+	// ChangeNotify.
+	svcSID, err := windows.StringToSid(in.sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lsaRightE2E(svcSID, "SeAssignPrimaryTokenPrivilege", true); err != nil {
+		t.Fatalf("granting SeAssignPrimaryTokenPrivilege: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := lsaRightE2E(svcSID, "SeAssignPrimaryTokenPrivilege", false); err != nil {
+			t.Errorf("removing SeAssignPrimaryTokenPrivilege: %v", err)
+		}
+	})
+	privs := utf16.Encode([]rune("SeChangeNotifyPrivilege\x00SeAssignPrimaryTokenPrivilege\x00\x00"))
 	rp := struct{ privileges *uint16 }{&privs[0]}
 	if err := windows.ChangeServiceConfig2(s.Handle, windows.SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, (*byte)(unsafe.Pointer(&rp))); err != nil {
 		t.Fatalf("required privileges: %v", err)
@@ -350,6 +421,9 @@ func TestServiceEndToEnd(t *testing.T) {
 	})
 
 	var pid uint32
+	// The pair the first start's runners op sends, before the runner
+	// accounts exist; every later output is checked for it too.
+	first := [][]byte{[]byte("First-start-test-1!"), []byte("First-start-test-2!")}
 	t.Run("started on demand by the member", func(t *testing.T) {
 		rc, out, errOut := runAs(t, in.member, "status", "--name", in.n)
 		if rc != 0 || !strings.Contains(out, "Not paired") {
@@ -367,7 +441,6 @@ func TestServiceEndToEnd(t *testing.T) {
 		}
 		// An installer that starts the service and then sends the pair: on
 		// this first start the op is taken.
-		first := [][]byte{[]byte("First-start-test-1!"), []byte("First-start-test-2!")}
 		answer, err := sendRunners(in.n, first)
 		noCredential(t, "the first start's runners op", answer, err, first)
 		if err != nil {
@@ -508,6 +581,7 @@ func TestServiceEndToEnd(t *testing.T) {
 		// nothing of them and exits 0.
 		startByMember(t, in)
 		rc, out, errOut := runAs(t, nil, "status", "--name", in.n)
+		noCredential(t, "status without runner accounts", out+errOut, nil, first)
 		if rc != 0 || strings.Contains(out, "has no runner account") || strings.Contains(out, "Runner processes") {
 			t.Fatalf("elevated status without runner accounts: exit %d, stdout %q, stderr %q", rc, out, errOut)
 		}
@@ -608,6 +682,10 @@ func TestServiceEndToEnd(t *testing.T) {
 		t.Logf("status with slot 2's password refused: %s", out)
 		in.stop(t)
 	})
+
+	if e2eRuns != nil {
+		t.Run("a real run and the stop rule", func(t *testing.T) { e2eRuns(t, in) })
+	}
 
 	t.Run("a squatted channel name stops it from starting", func(t *testing.T) {
 		in.stop(t)
