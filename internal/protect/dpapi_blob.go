@@ -121,8 +121,12 @@ func (i dpapiInfo) masterKeyGUID() string {
 
 // dpapiDescriptionBytes is dpapiDescription as DPAPI stores it: UTF-16LE
 // with a terminating NUL.
-func dpapiDescriptionBytes() []byte {
-	u := utf16.Encode([]rune(dpapiDescription + "\x00"))
+func dpapiDescriptionBytes() []byte { return utf16Description(dpapiDescription) }
+
+// utf16Description is a DPAPI description as DPAPI stores it: UTF-16LE
+// with a terminating NUL.
+func utf16Description(desc string) []byte {
+	u := utf16.Encode([]rune(desc + "\x00"))
 	b := make([]byte, 2*len(u))
 	for i, c := range u {
 		binary.LittleEndian.PutUint16(b[2*i:], c)
@@ -150,6 +154,12 @@ func encodeDPAPIBlob(inner []byte) []byte {
 
 // checkDPAPIInner checks a DPAPI blob as CryptProtectData returns it.
 func checkDPAPIInner(b []byte) (dpapiInfo, error) {
+	return checkDPAPIInnerDesc(b, dpapiDescriptionBytes())
+}
+
+// checkDPAPIInnerDesc is checkDPAPIInner for a blob whose description
+// must be desc (utf16Description).
+func checkDPAPIInnerDesc(b, desc []byte) (dpapiInfo, error) {
 	var info dpapiInfo
 	bad := ErrDPAPIBlobFormat
 	r := b
@@ -197,7 +207,7 @@ func checkDPAPIInner(b []byte) (dpapiInfo, error) {
 	if info.flags, ok = u32(); !ok || info.flags != dpapiBlobFlags {
 		return info, bad
 	}
-	if d, ok := field(false); !ok || !bytes.Equal(d, dpapiDescriptionBytes()) {
+	if d, ok := field(false); !ok || !bytes.Equal(d, desc) {
 		return info, bad
 	}
 	algCrypt, ok1 := u32()

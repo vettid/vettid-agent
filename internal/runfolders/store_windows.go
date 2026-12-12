@@ -39,6 +39,21 @@ func OpenStore(path, service string) (*Store, error) {
 	return &Store{path: path, root: h}, nil
 }
 
+// OpenPrivateStore is OpenStore with PrivateList: owned by service, and
+// only the service and SYSTEM reach it, not Administrators (the runner
+// passwords' folder). A folder there with any other owner or list is
+// refused.
+func OpenPrivateStore(path, service string) (*Store, error) {
+	if !launcher.ValidSID(service) {
+		return nil, fmt.Errorf("the service SID %q is not a SID", service)
+	}
+	h, err := openOwnedList(path, service, PrivateList(service), "the store's folder")
+	if err != nil {
+		return nil, err
+	}
+	return &Store{path: path, root: h}, nil
+}
+
 // Close releases the store's folder.
 func (s *Store) Close() error {
 	if s.root == 0 {

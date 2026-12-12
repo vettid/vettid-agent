@@ -40,6 +40,13 @@ func baseEntries(service string) string {
 	return fmt.Sprintf("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;%s)", service)
 }
 
+// PrivateList is a store's list that not even Administrators reach
+// directly: SYSTEM and the service, full control, inherited by files and
+// subfolders, protected (the runner passwords' folder; chosen).
+func PrivateList(service string) string {
+	return fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;%s)", service)
+}
+
 // BaseList is every run folder's list before step 5, and after the
 // run's grants are revoked: the service's own, protected.
 func BaseList(service string) string {

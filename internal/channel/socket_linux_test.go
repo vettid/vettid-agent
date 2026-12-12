@@ -258,7 +258,7 @@ func TestAcceptKnowsTheMember(t *testing.T) {
 	recv(t, s.ids)
 	// pair, forget and the live query from the member's normal process:
 	// refused.
-	for _, op := range []Op{OpPair, OpForget, OpLive} {
+	for _, op := range []Op{OpPair, OpForget, OpLive, OpRunners} {
 		if err := dialAs(t, path, op); !errors.Is(err, ErrNotAllowed) {
 			t.Errorf("%s from the member: %v, want ErrNotAllowed", op, err)
 		}

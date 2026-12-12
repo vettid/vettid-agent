@@ -28,6 +28,8 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/mcp"
+	"github.com/vettid/vettid-agent/internal/runfolders"
+	"github.com/vettid/vettid-agent/internal/runner"
 )
 
 // serviceBinaryEnv names the vettid-agent binary the end-to-end test
@@ -573,6 +575,136 @@ func TestServiceEndToEnd(t *testing.T) {
 		}
 		t.Logf("the Event Log:\n%s", text)
 	})
+
+	t.Run("runner passwords and the run slots", func(t *testing.T) {
+		in.stop(t)
+		var pws [][]byte
+		for slot := 1; slot <= runner.Slots; slot++ {
+			_, pw, err := runner.Create(in.n, slot)
+			if err != nil {
+				t.Fatalf("runner.Create(%d): %v", slot, err)
+			}
+			pws = append(pws, pw)
+			t.Cleanup(func() {
+				if err := runner.Remove(in.n, slot); err != nil {
+					t.Errorf("runner.Remove(%d): %v", slot, err)
+				}
+			})
+		}
+		defer func() {
+			for _, pw := range pws {
+				clear(pw)
+			}
+		}()
+		// Without passwords the service holds no slots, and says so.
+		startByMember(t, in)
+		rc, out, errOut := runAs(t, nil, "status", "--name", in.n)
+		if !strings.Contains(out, "Runs: not set up: no runner passwords are stored yet.") {
+			t.Fatalf("status before the passwords: exit %d, stdout %q, stderr %q", rc, out, errOut)
+		}
+		answer, err := sendRunners(in.n, pws)
+		if err != nil || strings.Contains(answer, string(pws[0])) || strings.Contains(answer, string(pws[1])) {
+			t.Fatalf("sendRunners: %q, %v (holds a password: %v)", answer, err,
+				strings.Contains(answer, string(pws[0])) || strings.Contains(answer, string(pws[1])))
+		}
+		// The passwords' folder: SYSTEM and the service only, no
+		// Administrators entry, so even this elevated administrator can't
+		// read a sealed password without the backup privilege.
+		dir := filepath.Join(in.stateDir, "runners")
+		sd, err := securityWithBackup(t, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := runfolders.PrivateList(in.sid); !strings.Contains(sd.String(), want) || strings.Contains(sd.String(), ";BA)") {
+			t.Errorf("the passwords' folder: %s, want the list %s", sd.String(), want)
+		}
+		if _, err := os.ReadFile(filepath.Join(dir, "slot1.password")); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Errorf("an elevated administrator reading a sealed password: %v, want access denied", err)
+		}
+		// From the service's next start, it holds both slots; the elevated
+		// status's sweep reads the service's own slots.
+		in.stop(t)
+		startByMember(t, in)
+		rc, out, errOut = runAs(t, nil, "status", "--name", in.n)
+		for _, want := range []string{"Run slot 1: free.", "Run slot 2: free.", "Runner processes (elevated sweep):"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("status with the passwords has no %q", want)
+			}
+		}
+		if rc != 0 || strings.Contains(out, "could not be read from the service") {
+			t.Errorf("status with the passwords: exit %d, stdout %q, stderr %q", rc, out, errOut)
+		}
+		t.Logf("status with the passwords: %s", out)
+
+		// A stored password the runner refuses: tried once, its slot
+		// unusable and said so, and never tried again at the next start.
+		wrong := [][]byte{pws[0], []byte("Not-the-runner-password-9!")}
+		if _, err := sendRunners(in.n, wrong); err != nil {
+			t.Fatal(err)
+		}
+		name2, _ := runner.Name(in.n, 2)
+		before := badPasswordCount(t, name2)
+		in.stop(t)
+		startByMember(t, in)
+		_, out, _ = runAs(t, nil, "status", "--name", in.n)
+		if !strings.Contains(out, "Run slot 1: free.") || !strings.Contains(out, "Run slot 2: out of use:") || !strings.Contains(out, "refused its stored password") {
+			t.Errorf("status with slot 2's password refused: %q", out)
+		}
+		after1 := badPasswordCount(t, name2)
+		in.stop(t)
+		startByMember(t, in)
+		_, out, _ = runAs(t, nil, "status", "--name", in.n)
+		if !strings.Contains(out, "refused its stored password") {
+			t.Errorf("status after another start: %q", out)
+		}
+		after2 := badPasswordCount(t, name2)
+		if after1 != before+1 || after2 != after1 {
+			t.Errorf("slot 2's runner's bad password count: %d, then %d, then %d; want one attempt only", before, after1, after2)
+		}
+		t.Logf("status with slot 2's password refused: %s", out)
+		in.stop(t)
+	})
+}
+
+// startByMember starts the service on demand, as the member's status
+// does, and waits until it runs.
+func startByMember(t *testing.T, in *installed) {
+	t.Helper()
+	if rc, _, errOut := runAs(t, in.member, "status", "--name", in.n); rc != 0 {
+		t.Fatalf("status as the member: %d %q", rc, errOut)
+	}
+	in.waitState(t, windows.SERVICE_RUNNING, 10*time.Second)
+}
+
+var procNetUserGetInfoE2E = modnetapi32e2e.NewProc("NetUserGetInfo")
+
+// userInfo2 is USER_INFO_2, up to its bad password count.
+type userInfo2 struct {
+	name, password                 *uint16
+	passwordAge, priv              uint32
+	homeDir, comment               *uint16
+	flags                          uint32
+	scriptPath                     *uint16
+	authFlags                      uint32
+	fullName, usrComment, parms    *uint16
+	workstations                   *uint16
+	lastLogon, lastLogoff, expires uint32
+	maxStorage, unitsPerWeek       uint32
+	logonHours                     *byte
+	badPwCount, numLogons          uint32
+}
+
+// badPasswordCount is the local user name's count of logons refused for
+// a wrong password.
+func badPasswordCount(t *testing.T, name string) uint32 {
+	t.Helper()
+	n, _ := windows.UTF16PtrFromString(name)
+	var buf *userInfo2
+	if r, _, _ := procNetUserGetInfoE2E.Call(0, uintptr(unsafe.Pointer(n)), 2, uintptr(unsafe.Pointer(&buf))); r != 0 {
+		t.Fatalf("NetUserGetInfo(%s): %d", name, r)
+	}
+	defer windows.NetApiBufferFree((*byte)(unsafe.Pointer(buf)))
+	return buf.badPwCount
 }
 
 // securityWithBackup reads path's owner and access list with this

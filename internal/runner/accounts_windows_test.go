@@ -118,6 +118,16 @@ func TestRunnerAccount(t *testing.T) {
 		t.Errorf("read back %+v, want exists, password never expires, enabled, hidden, not an administrator", r)
 	}
 
+	// The service's one logon check: the runner's own password signs it
+	// on; a wrong one is refused (once: one failed attempt, far from any
+	// lockout threshold).
+	if err := CheckLogon(n, 1, pw); err != nil {
+		t.Errorf("CheckLogon with the runner's password: %v", err)
+	}
+	if err := CheckLogon(n, 1, []byte("not-the-password-1A!")); err == nil {
+		t.Error("CheckLogon with a wrong password: no error")
+	}
+
 	t.Run("not made twice", func(t *testing.T) {
 		_, pw2, err := Create(n, 1)
 		wipe(pw2)

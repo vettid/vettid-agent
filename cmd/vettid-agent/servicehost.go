@@ -89,6 +89,13 @@ type serviceHost struct {
 	// (*runslots.Slots on Windows). With none, the live query answers an
 	// error, so the elevated sweep ends nothing.
 	Slots liveSlots
+	// SetRunners stores the runners op's passwords (slot 1, then slot 2;
+	// it does not keep or clear them) on Windows; nil where runs are not
+	// built, and the op is refused.
+	SetRunners func(pws [][]byte) error
+	// SlotLines is what status says of the run slots (Windows); nil says
+	// nothing.
+	SlotLines func() []string
 	// pairOptions adjusts a pairing's options (tests).
 	pairOptions func(*pairing.Options)
 	// resolve replaces Protectors.Resolve, and runSessionFn session.run
@@ -338,6 +345,13 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 			return
 		}
 		h.live(c.rw)
+	case channel.OpRunners:
+		defer c.close()
+		_ = c.setDeadline(time.Now().Add(requestWait))
+		if c.accept() != nil {
+			return
+		}
+		h.runners(c.rw)
 	case channel.OpPair, channel.OpForget:
 		if !h.claimExclusive(ctx, c.op) {
 			_ = c.refuse(channel.ErrInUse)
@@ -514,6 +528,7 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 	switch {
 	case errors.Is(err, state.ErrNotFound):
 		fmt.Fprintln(out, "Not paired. An administrator pairs it with `vettid-agent pair --name <name>`, as the README says.")
+		h.writeSlots(out)
 		out.exit(0)
 		return
 	case err != nil:
@@ -531,6 +546,68 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 	writeStatus(out, h.Dir, v, rec, time.Now())
 	clear(rec.Device)
 	clear(rec.Leash)
+	h.writeSlots(out)
+	out.exit(0)
+}
+
+// writeSlots adds what the run slots say to status (SlotLines).
+func (h *serviceHost) writeSlots(w io.Writer) {
+	if h.SlotLines == nil {
+		return
+	}
+	for _, l := range h.SlotLines() {
+		fmt.Fprintln(w, l)
+	}
+}
+
+// runnerSlots is how many runner passwords the runners op carries, one
+// per run slot (runner.Slots, runslots.Count).
+const runnerSlots = 2
+
+// maxRunnerPassword bounds each password the runners op carries.
+const maxRunnerPassword = 256
+
+// runners answers the runners op (an elevated administrator only,
+// Admit): it stores the two runner passwords the request carries
+// (SetRunners) and clears them. Nothing it says holds a password. The
+// passwords take effect when the service next starts (chosen; not in the
+// spec).
+func (h *serviceHost) runners(rw io.ReadWriter) {
+	out := &consoleWriter{w: rw}
+	req, err := channel.ReadRunners(rw)
+	defer func() {
+		for _, pw := range req.Runners {
+			clear(pw)
+		}
+	}()
+	if err != nil {
+		fmt.Fprintln(out, "The request could not be read.")
+		out.exit(1)
+		return
+	}
+	if h.SetRunners == nil {
+		fmt.Fprintln(out, "Runs in separate accounts are not built for this system.")
+		out.exit(1)
+		return
+	}
+	if len(req.Runners) != runnerSlots {
+		fmt.Fprintf(out, "The request must carry %d runner passwords.\n", runnerSlots)
+		out.exit(1)
+		return
+	}
+	for i, pw := range req.Runners {
+		if len(pw) == 0 || len(pw) > maxRunnerPassword {
+			fmt.Fprintf(out, "Slot %d's runner password must be 1 to %d bytes.\n", i+1, maxRunnerPassword)
+			out.exit(1)
+			return
+		}
+	}
+	if err := h.SetRunners(req.Runners); err != nil {
+		fmt.Fprintln(out, "The runner passwords could not be stored:", err)
+		out.exit(1)
+		return
+	}
+	fmt.Fprintln(out, "The runner passwords are stored. They take effect when the service next starts.")
 	out.exit(0)
 }
 

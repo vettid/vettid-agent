@@ -54,6 +54,11 @@ func TestAdmit(t *testing.T) {
 		{OpLive, admin, true},
 		{OpLive, both, true},
 		{OpLive, nobody, false},
+		{OpRunners, member, false}, // the runner passwords: an elevated administrator only
+		{OpRunners, memberAdmin, false},
+		{OpRunners, admin, true},
+		{OpRunners, both, true},
+		{OpRunners, nobody, false},
 		{Op("share"), both, false},
 		{Op(""), both, false},
 	}

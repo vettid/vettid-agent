@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -964,5 +965,53 @@ func TestOpenSlotRefusesBadPaths(t *testing.T) {
 			s.Close()
 			t.Errorf("OpenSlot took %q", p)
 		}
+	}
+}
+
+// A private store's folder has exactly PrivateList (SYSTEM and the
+// service, no Administrators entry), and a file written in it inherits
+// only those two; a folder with the base list is refused as a private
+// store, and a private folder as a base store.
+func TestPrivateStore(t *testing.T) {
+	svc := selfSID(t)
+	base := t.TempDir()
+	dir := filepath.Join(base, "runners")
+	s, err := OpenPrivateStore(dir, svc)
+	if err != nil {
+		t.Fatalf("OpenPrivateStore: %v", err)
+	}
+	defer s.Close()
+	if got := pathList(t, dir); got != PrivateList(svc) {
+		t.Errorf("the folder's list: %s, want %s", got, PrivateList(svc))
+	}
+	if strings.Contains(PrivateList(svc), ";BA)") {
+		t.Errorf("PrivateList names Administrators: %s", PrivateList(svc))
+	}
+	if err := s.Write("slot1", []byte("sealed")); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := s.Read("slot1"); err != nil || string(b) != "sealed" {
+		t.Fatalf("Read: %q, %v", b, err)
+	}
+	want, err := inherited(PrivateList(svc), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pathList(t, filepath.Join(dir, "slot1")); got != want {
+		t.Errorf("the file's list: %s, want %s", got, want)
+	}
+	if st, err := OpenStore(dir, svc); err == nil {
+		st.Close()
+		t.Error("a private folder opened as a base store")
+	}
+	other := filepath.Join(base, "records")
+	st, err := OpenStore(other, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if ps, err := OpenPrivateStore(other, svc); err == nil {
+		ps.Close()
+		t.Error("a base-list folder opened as a private store")
 	}
 }

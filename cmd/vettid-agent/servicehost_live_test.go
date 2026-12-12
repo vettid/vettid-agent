@@ -63,3 +63,89 @@ func TestHostLive(t *testing.T) {
 		t.Errorf("an unreadable job: %d %q", code, text)
 	}
 }
+
+// askRunners runs the runners op against th with pws and returns its
+// answer.
+func askRunners(t *testing.T, th *testHost, pws [][]byte) (string, int) {
+	t.Helper()
+	c := th.connect(t, channel.OpRunners)
+	if a := c.waitAnswer(t); a != "accept" {
+		t.Fatalf("runners: %s", a)
+	}
+	if err := channel.SendRunners(c, channel.RunnersRequest{Runners: pws}); err != nil {
+		t.Fatal(err)
+	}
+	return c.console(t)
+}
+
+// The runners op stores the two passwords it carries (SetRunners), and
+// its answer holds neither; it is refused where runs are not built, with
+// another count of passwords, or with an empty or overlong one, and
+// nothing is stored then.
+func TestHostRunners(t *testing.T) {
+	th := startHost(t, 0)
+	pws := [][]byte{[]byte("Aa1!-first-test-password"), []byte("Bb2@-second-test-password")}
+	text, code := askRunners(t, th, pws)
+	if code != 1 || !strings.Contains(text, "not built") {
+		t.Errorf("no SetRunners: %d %q", code, text)
+	}
+	var stored [][]byte
+	th.h.SetRunners = func(got [][]byte) error {
+		stored = nil
+		for _, pw := range got {
+			stored = append(stored, append([]byte(nil), pw...))
+		}
+		return nil
+	}
+	text, code = askRunners(t, th, pws)
+	if code != 0 || !strings.Contains(text, "are stored") || strings.Contains(text, "first-test") || strings.Contains(text, "second-test") {
+		t.Errorf("stored: %d %q", code, text)
+	}
+	if len(stored) != 2 || string(stored[0]) != string(pws[0]) || string(stored[1]) != string(pws[1]) {
+		t.Errorf("SetRunners got %d passwords, not the two sent", len(stored))
+	}
+	for name, bad := range map[string][][]byte{
+		"one password":    {pws[0]},
+		"three passwords": {pws[0], pws[1], pws[0]},
+		"an empty one":    {pws[0], {}},
+		"an overlong one": {pws[0], make([]byte, maxRunnerPassword+1)},
+	} {
+		stored = nil
+		text, code := askRunners(t, th, bad)
+		if code != 1 || stored != nil {
+			t.Errorf("%s: %d %q, stored %d", name, code, text, len(stored))
+		}
+	}
+	th.h.SetRunners = func([][]byte) error { return errors.New("the folder is gone") }
+	if text, code := askRunners(t, th, pws); code != 1 || !strings.Contains(text, "could not be stored") {
+		t.Errorf("SetRunners failing: %d %q", code, text)
+	}
+}
+
+// status ends with what the run slots say (SlotLines), and says nothing
+// of them without.
+func TestHostStatusSlots(t *testing.T) {
+	th := startHost(t, 0)
+	ask := func() string {
+		t.Helper()
+		c := th.connect(t, channel.OpStatus)
+		if a := c.waitAnswer(t); a != "accept" {
+			t.Fatalf("status: %s", a)
+		}
+		if err := channel.SendRequest(c, channel.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		text, code := c.console(t)
+		if code != 0 {
+			t.Fatalf("status: %d %q", code, text)
+		}
+		return text
+	}
+	if text := ask(); strings.Contains(text, "Run slot") {
+		t.Errorf("status without slots: %q", text)
+	}
+	th.h.SlotLines = func() []string { return []string{"Run slot 1: free.", "Run slot 2: out of use: a test."} }
+	if text := ask(); !strings.Contains(text, "Not paired") || !strings.HasSuffix(strings.TrimSpace(text), "Run slot 1: free.\nRun slot 2: out of use: a test.") {
+		t.Errorf("status with slots: %q", text)
+	}
+}

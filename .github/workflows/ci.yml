@@ -224,7 +224,7 @@ jobs:
                    TestClearKeyWhenItsListFails/the_set_fails TestClearProgress TestClearProgressWide TestErrListKeepsIncomplete \
                    TestClearKeyHeldOpen TestClearKeyReplaced TestClearKeyReplaced/another_folder TestClearKeyReplaced/a_link TestClearKeyReplacedOnlyForTheListing \
                    TestGrantSecretIdentity TestGrantSecretIdentity/replaced TestGrantSecretIdentity/a_folder \
-                   TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths; do
+                   TestGrantSecretIdentity/gone TestOpenSlotRefusesBadPaths TestPrivateStore; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run slots (AGENT-PLAN A3.10c): the durable record, a recorded
@@ -245,7 +245,7 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestPasswords; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The service's live query from its own run slots, with a run's
@@ -314,7 +314,8 @@ jobs:
           for t in "another_user_can't_start_it" started_on_demand_by_the_member "the_member's_tools:_not_paired,_from_the_service" \
                    another_user_is_refused_at_the_channel an_elevated_administrator_gets_status \
                    "the_member_can't_reach_the_state_folder_or_the_process" it_stops_when_idle a_crash_restarts_it \
-                   a_squatted_channel_name_stops_it_from_starting an_account_in_Administrators_refuses_to_run the_Event_Log; do
+                   a_squatted_channel_name_stops_it_from_starting an_account_in_Administrators_refuses_to_run the_Event_Log \
+                   runner_passwords_and_the_run_slots; do
             grep -qF -- "--- PASS: TestServiceEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # A3.10b's second measurement, for the owner's decision B: the

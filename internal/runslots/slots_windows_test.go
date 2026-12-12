@@ -939,3 +939,38 @@ func TestLive(t *testing.T) {
 		t.Error("a done lease marked a start")
 	}
 }
+
+// A slot made unusable (its runner refused the stored password) stays
+// out of use through Tidy, says why, and Take uses the other slot.
+func TestUnusable(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	why := errors.New("the runner account refused its stored password")
+	if err := s.Unusable(1, why); err != nil {
+		t.Fatal(err)
+	}
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "refused its stored password") {
+		t.Errorf("slot 1's reason: %q", st.Reason)
+	}
+	s.Tidy()
+	wantState(t, s, 1, OutOfUse)
+	l, err := s.Take(false)
+	if err != nil || l.Slot() != 2 {
+		t.Fatalf("Take with slot 1 unusable: %v", err)
+	}
+	if err := s.Unusable(2, why); err == nil {
+		t.Error("a slot in use made unusable")
+	}
+	if _, err := l.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 3} {
+		if err := s.Unusable(n, why); err == nil {
+			t.Errorf("Unusable(%d): no error", n)
+		}
+	}
+	if err := s.Unusable(2, nil); err == nil {
+		t.Error("Unusable without a reason: no error")
+	}
+}

@@ -84,10 +84,15 @@ func OpenSlot(path, service string) (*Slot, error) {
 // openOwned opens the folder at path (what names it in errors), making
 // it if it is missing, owned by service with BaseList, as OpenSlot says.
 func openOwned(path, service, what string) (windows.Handle, error) {
+	return openOwnedList(path, service, BaseList(service), what)
+}
+
+// openOwnedList is openOwned with the folder's list given (list, SDDL).
+func openOwnedList(path, service, list, what string) (windows.Handle, error) {
 	if !cleanDrivePath(path) {
 		return 0, fmt.Errorf("%s %q is not a clean absolute path on a drive", what, path)
 	}
-	sd, err := createSD(service, BaseList(service))
+	sd, err := createSD(service, list)
 	if err != nil {
 		return 0, err
 	}
@@ -98,7 +103,7 @@ func openOwned(path, service, what string) (windows.Handle, error) {
 	if err != nil {
 		return 0, fmt.Errorf("opening %s: %w", what, err)
 	}
-	if err := checkOwned(h, service); err != nil {
+	if err := checkOwnedList(h, service, list); err != nil {
 		windows.CloseHandle(h)
 		return 0, fmt.Errorf("%s: %w", what, err)
 	}
@@ -112,16 +117,16 @@ func cleanDrivePath(path string) bool {
 		(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z')
 }
 
-// checkOwned checks that h is a folder, not a link, owned by service,
-// with exactly BaseList.
-func checkOwned(h windows.Handle, service string) error {
+// checkOwnedList checks that h is a folder, not a link, owned by
+// service, with exactly list (SDDL).
+func checkOwnedList(h windows.Handle, service, list string) error {
 	if err := isFolder(h); err != nil {
 		return err
 	}
 	if err := checkOwner(h, service); err != nil {
 		return err
 	}
-	return checkList(h, BaseList(service))
+	return checkList(h, list)
 }
 
 // Path is the slot's folder.

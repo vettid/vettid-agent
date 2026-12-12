@@ -90,6 +90,10 @@ type slot struct {
 	// the mark file is there.
 	keyMark  error
 	markKept bool
+	// unusable is why the slot can take no run while the service runs:
+	// its runner's stored password was refused (Unusable). Tidy never
+	// clears it.
+	unusable error
 	// gen is the slot's lease generation: each Take makes a new one, and
 	// only the lease of the current one may end the run (Done).
 	gen uint64
@@ -275,6 +279,25 @@ func (l *Lease) Done(run *runstart.Run, startErr error) (runstart.EndResult, err
 	return res, sl.reason
 }
 
+// Unusable keeps slot n out of use for as long as these slots are open,
+// for reason: its runner's stored password was refused, so no run could
+// sign it on. Tidy never clears it. A slot in use is refused.
+func (s *Slots) Unusable(n int, reason error) error {
+	if n < 1 || n > Count || reason == nil {
+		return ErrBadSlot
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sl := s.slots[n-1]
+	if sl.state == InUse {
+		return fmt.Errorf("runslots: slot %d is in use", n)
+	}
+	sl.unusable = reason
+	s.outOfUse(sl, reason)
+	s.tidy(sl, false)
+	return nil
+}
+
 // Tidy retries what keeps each out-of-use slot out of use, and returns
 // the slots' status.
 func (s *Slots) Tidy() []Status {
@@ -318,7 +341,7 @@ func (s *Slots) tidy(sl *slot, end bool) {
 			sl.refusal, sl.lateRefusal = nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
 		}
 	}
-	if len(pending) > 0 || sl.keyMark != nil {
+	if len(pending) > 0 || sl.keyMark != nil || sl.unusable != nil {
 		// key/ goes at once; the other folders wait for what is pending,
 		// or, under a mark, for the repair.
 		if err := sl.folders.ClearKey(); err != nil {
@@ -327,6 +350,9 @@ func (s *Slots) tidy(sl *slot, end bool) {
 		}
 		if sl.keyMark != nil {
 			pending = append([]error{sl.keyMark}, pending...)
+		}
+		if sl.unusable != nil {
+			pending = append([]error{sl.unusable}, pending...)
 		}
 		s.outOfUse(sl, errors.Join(pending...))
 		return
