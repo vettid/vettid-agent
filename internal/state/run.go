@@ -227,16 +227,16 @@ func (s *Store) removeRunDir(dir string, known []fileKey) error {
 	return nil
 }
 
-// reservedName: a Windows device name (CON, NUL, COM1, ...), which can't
-// be a directory there; refused everywhere, so ids behave the same on
-// every system.
+// reservedName: a Windows device name (CON, PRN, AUX, NUL, COM0 to COM9,
+// LPT0 to LPT9), which can't be a directory there; refused everywhere,
+// so ids behave the same on every system, and as channel.ValidName does.
 func reservedName(id string) bool {
 	u := strings.ToUpper(id)
 	switch u {
 	case "CON", "PRN", "AUX", "NUL":
 		return true
 	}
-	if len(u) == 4 && (strings.HasPrefix(u, "COM") || strings.HasPrefix(u, "LPT")) && u[3] >= '1' && u[3] <= '9' {
+	if len(u) == 4 && (strings.HasPrefix(u, "COM") || strings.HasPrefix(u, "LPT")) && u[3] >= '0' && u[3] <= '9' {
 		return true
 	}
 	return false
