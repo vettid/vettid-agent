@@ -12,7 +12,7 @@ import (
 func TestRunIDValidation(t *testing.T) {
 	s := openTest(t)
 	bad := []string{"", ".", "..", "a/b", `a\b`, "a b", "a.b", "../x", "a:b", "é", "a\x00b", strings.Repeat("a", MaxRunIDLen+1),
-		"CON", "nul", "Com1", "LPT9"} // Windows device names, refused everywhere
+		"CON", "nul", "Com1", "LPT9", "com0", "LPT0"} // Windows device names, refused everywhere
 	for _, id := range bad {
 		if _, err := s.PrepareRun(id); !errors.Is(err, ErrBadRunID) {
 			t.Errorf("PrepareRun(%q) = %v, want ErrBadRunID", id, err)
@@ -21,7 +21,7 @@ func TestRunIDValidation(t *testing.T) {
 			t.Errorf("RemoveRun(%q) = %v, want ErrBadRunID", id, err)
 		}
 	}
-	for _, id := range []string{"a", "A-z_09", strings.Repeat("a", MaxRunIDLen)} {
+	for _, id := range []string{"a", "A-z_09", strings.Repeat("a", MaxRunIDLen), "com10", "lpt", "conn"} {
 		d, err := s.PrepareRun(id)
 		if err != nil {
 			t.Errorf("PrepareRun(%q): %v", id, err)
