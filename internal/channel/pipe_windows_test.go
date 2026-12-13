@@ -280,33 +280,50 @@ func TestPipeOpsByToken(t *testing.T) {
 	}
 	unproven := !uacInForce() || builtinAdministrator(meSID)
 	t.Logf("elevated %v, UAC in force %v, built-in Administrator %v", elevated, uacInForce(), builtinAdministrator(meSID))
-	opsByToken(t, me, me, elevated && !unproven)
+	// What pair and forget get: let in (nil), or the refusal the
+	// listener records.
+	refusal := func(weak bool) error {
+		switch {
+		case !elevated:
+			return ErrNotAllowed
+		case weak:
+			return ErrElevationUnproven
+		}
+		return nil
+	}
+	opsByToken(t, me, me, refusal(unproven))
 	old := uacInForce
+	t.Cleanup(func() { uacInForce = old })
 	uacInForce = func() bool { return false }
-	opsByToken(t, me, me, false)
+	opsByToken(t, me, me, refusal(true))
 	uacInForce = old
-	// A RID 500 member in this computer's own account domain, not this
-	// account: an elevated client is not the member, and is refused.
-	rid500 := me[:strings.LastIndex(me, "-")] + "-500"
-	if elevated && rid500 != me && strings.HasPrefix(me, "S-1-5-21-") {
-		opsByToken(t, me, rid500, false)
+	// A RID 500 member that is not this account (a made-up account
+	// domain's): an elevated client is not the member, and is refused. A
+	// client neither the member nor elevated can't open the pipe at all.
+	if elevated {
+		opsByToken(t, me, "S-1-5-21-1-2-3-500", ErrElevationUnproven)
 	}
 }
 
 // opsByToken dials status, pair and forget against a listener for member,
-// as this test's account; pairOK says whether pair and forget are let in.
-func opsByToken(t *testing.T, me, member string, pairOK bool) {
+// as this test's account. status is let in; pair and forget are let in
+// when refused is nil, and otherwise refused, the listener recording
+// refused.
+func opsByToken(t *testing.T, me, member string, refused error) {
 	t.Helper()
 	s := listen(t, member, "")
+	n := 0
 	for _, op := range []Op{OpStatus, OpPair, OpForget} {
-
 		cfg := s.dial(op)
 		cfg.Service = me
 		ch := dialAsync(cfg)
-		want := op == OpStatus || pairOK
-		if !want {
+		if op != OpStatus && refused != nil {
 			if r := <-ch; !errors.Is(r.err, ErrNotAllowed) {
 				t.Fatalf("%s: Dial = %v, want ErrNotAllowed", op, r.err)
+			}
+			n++
+			if got := s.refused.wait(t, n); !errors.Is(got[n-1], refused) {
+				t.Fatalf("%s: the listener recorded %v, want %v", op, got[n-1], refused)
 			}
 			continue
 		}

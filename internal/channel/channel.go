@@ -109,7 +109,7 @@ func Admit(op Op, id Identity) error {
 		if id.Member || id.ElevatedAdmin {
 			return nil
 		}
-	case OpPair, OpForget:
+	case OpPair, OpForget: // and share, when it comes (A5.5a)
 		// An elevated client is judged by its token's integrity, which
 		// means nothing when User Account Control is off or the member is
 		// the built-in Administrator: the member's own programs then run
