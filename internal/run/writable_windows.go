@@ -136,6 +136,37 @@ func folderEntries(dir string) error {
 	return nil
 }
 
+// installEntries is the strict check of the files and links directly in
+// the folder a program is installed in (AdminOnlyFolders): every one must
+// be a plain entry only Administrators, SYSTEM or TrustedInstaller can
+// change, with no other account allowed (no admincheck.BesideProgram) and
+// no system-directory exception, unlike folderEntries. Plain subfolders
+// are skipped, not walked.
+func installEntries(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("the folder %s can't be listed: %w", dir, err)
+	}
+	entries, err := f.ReadDir(maxFolderEntries + 1)
+	f.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("the folder %s can't be listed: %w", dir, err)
+	}
+	if len(entries) > maxFolderEntries {
+		return fmt.Errorf("the folder %s holds more than %d entries, too many to check", dir, maxFolderEntries)
+	}
+	for _, e := range entries {
+		if e.IsDir() && e.Type()&fs.ModeSymlink == 0 && e.Type()&fs.ModeIrregular == 0 {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if err := adminOnlyCheck(p, false, nil); err != nil {
+			return fmt.Errorf("%s, in the folder, %w; every file in it must be one only an administrator can change", p, err)
+		}
+	}
+	return nil
+}
+
 // refusedServices is the service SIDs refused beside a program: own (the
 // connector's account) and the SID of every installed service named
 // vettid-agent-* (channel.ServiceName), another pairing's connector. A SID

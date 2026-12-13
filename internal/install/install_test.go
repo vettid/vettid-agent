@@ -35,4 +35,10 @@ func TestRefusal(t *testing.T) {
 	if got := Refusal(fmt.Errorf("%w: DOM\\bob", ErrNotLocal), "DOM\\bob"); !strings.HasPrefix(got, "DOM\\bob is a domain or work account.") || !strings.Contains(got, "local standard account") {
 		t.Errorf("not local: %q", got)
 	}
+	if got := Refusal(fmt.Errorf("%w: this installer's elevation type is 3", ErrNotElevated), "bob"); !strings.HasPrefix(got, "This must be run from a prompt opened with \"Run as administrator\"") {
+		t.Errorf("not elevated: %q", got)
+	}
+	if got := Refusal(fmt.Errorf("%w: SeBackupPrivilege, through S-1-5-32-551", ErrPrivileged), `PC\bob`); !strings.HasPrefix(got, `PC\bob holds a right on this computer that lets a program read or replace other accounts' files (SeBackupPrivilege, through S-1-5-32-551).`) {
+		t.Errorf("privileged: %q", got)
+	}
 }

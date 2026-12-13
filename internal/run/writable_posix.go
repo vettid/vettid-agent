@@ -60,3 +60,9 @@ func adminOnlyLevel(dir string, _ bool) error {
 func folderEntries(dir string) error {
 	return fmt.Errorf("the program's folder %s can't be checked: the separate-account rule is built for Windows only", dir)
 }
+
+// installEntries is the strict check of an install folder's files, built
+// for Windows only: it refuses rather than passes.
+func installEntries(dir string) error {
+	return fmt.Errorf("the folder %s can't be checked: the separate-account rule is built for Windows only", dir)
+}

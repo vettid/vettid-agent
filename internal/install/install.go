@@ -33,7 +33,28 @@ var (
 	// ErrNotLocal: the member is a domain or Entra ID account, not one of
 	// this computer's own. (chosen; not in the spec)
 	ErrNotLocal = errors.New("not an account of this computer")
+	// ErrNotElevated: the installer's own token is not a full elevated
+	// one, so User Account Control is not in force for it (off but not yet
+	// restarted, or not run as administrator). (chosen; not in the spec)
+	ErrNotElevated = errors.New("not run with full elevated rights")
+	// ErrPrivileged: the member holds, itself or through a group, a
+	// privilege that reaches other accounts' keys (PrivilegesRefused).
+	// (chosen; not in the spec)
+	ErrPrivileged = errors.New("the member holds a privilege that reaches other accounts' keys")
 )
+
+// PrivilegesRefused are the privileges a member may not hold, itself or
+// through any of its groups: each lets a program read, replace or act as
+// another account's files and processes. (chosen; not in the spec)
+var PrivilegesRefused = []string{
+	"SeDebugPrivilege",
+	"SeBackupPrivilege",
+	"SeRestorePrivilege",
+	"SeTakeOwnershipPrivilege",
+	"SeLoadDriverPrivilege",
+	"SeTcbPrivilege",
+	"SeImpersonatePrivilege",
+}
 
 // Refusal is the text the installer shows for a refusal of CheckMember
 // (AGENT-PLAN §11, "Administrator member, install stops", GC #15862 a).
@@ -47,6 +68,12 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrAdministrator):
 		// For the built-in Administrator the first text is used (§11).
 		return user + " is an administrator on this computer. The connector's own account protects its keys only from a standard account, so it cannot be installed for this one. Make a standard account for daily use and the agent, and run this again naming it."
+	case errors.Is(err, ErrNotElevated):
+		// (chosen; not in the spec)
+		return "This must be run from a prompt opened with \"Run as administrator\", with User Account Control on. If User Account Control was turned on recently, restart the computer first."
+	case errors.Is(err, ErrPrivileged):
+		// (chosen; not in the spec)
+		return user + " holds a right on this computer that lets a program read or replace other accounts' files (" + detail(err) + "). The connector cannot protect its keys from such an account. Name a standard account with no such right, and run this again."
 	case errors.Is(err, ErrNotLocal):
 		// (chosen; not in the spec)
 		return user + " is a domain or work account. The connector can check administrator rights only for an account of this computer, so it cannot be installed for this one. Make a local standard account for the agent, and run this again naming it."
@@ -66,6 +93,8 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	s = strings.TrimPrefix(s, ErrNotChecked.Error()+": ")
+	for _, e := range []error{ErrNotChecked, ErrPrivileged} {
+		s = strings.TrimPrefix(s, e.Error()+": ")
+	}
 	return s
 }

@@ -99,7 +99,8 @@ func TestAdminOnlyFoldersOnDisk(t *testing.T) {
 	if pf == "" {
 		t.Fatal("no ProgramFiles")
 	}
-	for _, ok := range []string{pf, sys} {
+	t.Logf("System32, strictly: %v", AdminOnlyFolders(sys))
+	for _, ok := range []string{pf} {
 		if err := AdminOnlyFolders(ok); err != nil {
 			t.Errorf("%s: %v", ok, err)
 		}
@@ -208,6 +209,20 @@ func TestServiceRulesAdminFolder(t *testing.T) {
 	if err := programUnchangeable(prog); err != nil {
 		t.Errorf("the folder after the junction went: %v", err)
 	}
+	// The install folder's check is strict: the folder passes as it is, but
+	// a file in it that LOCAL SERVICE may change, which a program's folder
+	// allows (admincheck.BesideProgram), is refused.
+	if err := AdminOnlyFolders(dir); err != nil {
+		t.Errorf("an administrator-only install folder: %v", err)
+	}
+	set(other, "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;LS)")
+	if err := programUnchangeable(prog); err != nil {
+		t.Errorf("a file LOCAL SERVICE may change, beside a program: %v", err)
+	}
+	if err := AdminOnlyFolders(dir); err == nil || !strings.Contains(err.Error(), other+", in the folder, ") {
+		t.Errorf("a file LOCAL SERVICE may change, in an install folder: %v", err)
+	}
+	set(other, adminOnly)
 	// The same folder letting Users add a file is refused.
 	set(dir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200af;;;BU)")
 	if _, err := CheckRunPaths([]string{dir}); err == nil || !strings.Contains(err.Error(), "S-1-5-32-545") {

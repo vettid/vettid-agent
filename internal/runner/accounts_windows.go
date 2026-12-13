@@ -537,35 +537,53 @@ func IsAdministrator(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n, err := windows.UTF16PtrFromString(name)
+	groups, err := LocalGroups(name)
 	if err != nil {
 		return false, err
 	}
-	var buf *uint16 // LOCALGROUP_USERS_INFO_0: one *uint16 each
-	var read, total uint32
-	r, _, _ := procNetUserGetLocalGroups.Call(0, uintptr(unsafe.Pointer(n)), 0, lgIncludeIndirect,
-		uintptr(unsafe.Pointer(&buf)), 0xFFFFFFFF, uintptr(unsafe.Pointer(&read)), uintptr(unsafe.Pointer(&total)))
-	if uint32(r) != 0 {
-		return false, fmt.Errorf("reading %s's groups: NetUserGetLocalGroups: %w", name, windows.Errno(r))
-	}
-	if buf == nil {
-		return false, nil
-	}
-	defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
-	if read != total {
-		return false, fmt.Errorf("reading %s's groups: %d of %d read", name, read, total)
-	}
-	for _, g := range unsafe.Slice((**uint16)(unsafe.Pointer(buf)), read) {
-		sid, _, _, err := windows.LookupSID("", windows.UTF16PtrToString(g))
-		if err != nil {
-			return false, fmt.Errorf("looking up group %s: %w", windows.UTF16PtrToString(g), err)
-		}
+	for _, sid := range groups {
 		if sid.Equals(admins) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
+
+// LocalGroups is the SIDs of the local groups name is in, directly or
+// through another group. Any error is returned, never a partial list.
+func LocalGroups(name string) ([]*windows.SID, error) {
+	n, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	var buf *uint16 // LOCALGROUP_USERS_INFO_0: one *uint16 each
+	var read, total uint32
+	r, _, _ := procNetUserGetLocalGroups.Call(0, uintptr(unsafe.Pointer(n)), 0, lgIncludeIndirect,
+		uintptr(unsafe.Pointer(&buf)), 0xFFFFFFFF, uintptr(unsafe.Pointer(&read)), uintptr(unsafe.Pointer(&total)))
+	if uint32(r) != 0 {
+		return nil, fmt.Errorf("reading %s's groups: NetUserGetLocalGroups: %w", name, windows.Errno(r))
+	}
+	if buf == nil {
+		return nil, nil
+	}
+	defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+	if read != total {
+		return nil, fmt.Errorf("reading %s's groups: %d of %d read", name, read, total)
+	}
+	var out []*windows.SID
+	for _, g := range unsafe.Slice((**uint16)(unsafe.Pointer(buf)), read) {
+		sid, _, _, err := windows.LookupSID("", windows.UTF16PtrToString(g))
+		if err != nil {
+			return nil, fmt.Errorf("looking up group %s: %w", windows.UTF16PtrToString(g), err)
+		}
+		out = append(out, sid)
+	}
+	return out, nil
+}
+
+// Rights is the account rights and privileges the LSA policy gives sid
+// itself (not through its groups); none when it has no LSA account.
+func Rights(sid *windows.SID) ([]string, error) { return rights(sid) }
 
 func hide(name string) error {
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, userListKey, registry.SET_VALUE)
