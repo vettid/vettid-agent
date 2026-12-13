@@ -3,6 +3,7 @@ package channel
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -38,14 +39,14 @@ func TestAdmit(t *testing.T) {
 		{OpMCP, memberAdmin, false}, // also with Administrators deny-only
 		{OpStatus, memberAdmin, true},
 		{OpPair, memberAdmin, false},
-		{OpForget, both, true},
+		{OpForget, both, false}, // a member who is an administrator: not pair or forget either
 		{OpMCP, nobody, false},
 		{OpStatus, member, true},
 		{OpStatus, admin, true},
 		{OpStatus, nobody, false},
 		{OpPair, member, false}, // the member's normal process: never pair
 		{OpPair, admin, true},
-		{OpPair, both, true},
+		{OpPair, both, false},
 		{OpForget, member, false},
 		{OpForget, admin, true},
 		{OpForget, nobody, false},
@@ -68,7 +69,7 @@ func TestAdmit(t *testing.T) {
 			t.Errorf("Admit(%q, %+v) = %v, want allowed %v", c.op, c.id, err, c.want)
 		}
 		wantErr := ErrNotAllowed
-		if c.op == OpMCP && c.id.Member && c.id.HoldsAdmins {
+		if (c.op == OpMCP || c.op == OpPair || c.op == OpForget) && c.id.Member && c.id.HoldsAdmins {
 			wantErr = ErrMemberIsAdmin
 		}
 		if err != nil && !errors.Is(err, wantErr) {
@@ -269,5 +270,22 @@ func TestNoTestOpsInRelease(t *testing.T) {
 	}
 	if err := Admit(op, Identity{ElevatedAdmin: true, HoldsAdmins: true}); err == nil {
 		t.Error("an elevated administrator was admitted to testrun")
+	}
+}
+
+func TestRefusalClass(t *testing.T) {
+	for err, want := range map[error]string{
+		ErrElevationUnproven:                         "elevation_unproven",
+		fmt.Errorf("pair: %w", ErrElevationUnproven): "elevation_unproven",
+		ErrMemberIsAdmin:                             "member_is_admin",
+		ErrNotAllowed:                                "not_allowed",
+		ErrBusy:                                      "busy",
+		ErrVersionsDiffer:                            "versions_differ",
+		ErrBadHello:                                  "bad_hello",
+		errors.New(`\\.\pipe\secret S-1-5-21-1-2-3-1001`): "other",
+	} {
+		if got := RefusalClass(err); got != want {
+			t.Errorf("RefusalClass(%v) = %q, want %q", err, got, want)
+		}
 	}
 }

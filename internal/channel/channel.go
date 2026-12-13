@@ -118,6 +118,13 @@ func Admit(op Op, id Identity) error {
 		if id.ElevatedAdmin && (id.UACOff || id.MemberBuiltinAdmin) {
 			return ErrElevationUnproven
 		}
+		// A member whose token holds Administrators (added after install)
+		// is refused these as it is refused tools: a program of theirs can
+		// elevate through a known User Account Control bypass, without a
+		// prompt. (the lead's call; chosen, not in the spec)
+		if id.Member && id.HoldsAdmins {
+			return ErrMemberIsAdmin
+		}
 		if id.ElevatedAdmin {
 			return nil
 		}
@@ -409,4 +416,24 @@ type DialConfig struct {
 	dirUID    *uint32 // Linux tests only: the uid the socket's folder must have, in place of root
 	anonymous bool    // tests only: allow the server only anonymous
 	server    string  // tests only: open the pipe through this computer's name, as a remote client
+}
+
+// RefusalClass names why a client was refused, as a fixed word for a log:
+// never the error's own text, which can name a pipe, a path or a SID.
+func RefusalClass(err error) string {
+	switch {
+	case errors.Is(err, ErrElevationUnproven):
+		return "elevation_unproven"
+	case errors.Is(err, ErrMemberIsAdmin):
+		return "member_is_admin"
+	case errors.Is(err, ErrNotAllowed):
+		return "not_allowed"
+	case errors.Is(err, ErrBusy):
+		return "busy"
+	case errors.Is(err, ErrVersionsDiffer):
+		return "versions_differ"
+	case errors.Is(err, ErrBadHello):
+		return "bad_hello"
+	}
+	return "other"
 }

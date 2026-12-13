@@ -29,6 +29,7 @@ var eventLogKeys = map[string]bool{
 	"code":    true,
 	"result":  true,
 	"status":  true,
+	"refusal": true,
 }
 
 // maxLogValue bounds each attribute's value in the log (chosen; not in
