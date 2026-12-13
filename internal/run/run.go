@@ -511,6 +511,32 @@ func unchangeable(real string, own int) error {
 	}
 }
 
+// AdminOnlyFolders checks dir and every folder above it, up to the root,
+// by the separate-account rule (adminOnlyAt, whatever serviceRules says):
+// dir itself must be one no one but an administrator can change in any
+// way, adding a file included, and each folder above it one no one else
+// can replace. No link is followed: a junction or other reparse point at
+// any level is refused. dir must be a clean absolute path. It is the
+// installer's check of the folder it puts the program in (AGENT-PLAN §6
+// A5.5: "every folder up the path checked as the --run-path rule does").
+// It is built for Windows; elsewhere it refuses.
+func AdminOnlyFolders(dir string) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return fmt.Errorf("%q is not a clean absolute path", dir)
+	}
+	for p, i := dir, 0; ; p, i = filepath.Dir(p), i+1 {
+		if err := adminOnlyAt(p, i > 0); err != nil {
+			if i > 0 {
+				return fmt.Errorf("its folder %s %w; it must be one only an administrator can change", p, err)
+			}
+			return fmt.Errorf("%s %w; it must be one only an administrator can change", p, err)
+		}
+		if filepath.Dir(p) == p {
+			return nil
+		}
+	}
+}
+
 // writableAt is writable, replaced by tests of the levels.
 var writableAt = writable
 

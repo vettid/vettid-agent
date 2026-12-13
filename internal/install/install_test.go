@@ -1,0 +1,35 @@
+package install
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// The texts of AGENT-PLAN §11 ("Administrator member, install stops"),
+// word for word, with the member's name; the built-in Administrator gets
+// the administrator text; a check not made names what, never passes.
+func TestRefusal(t *testing.T) {
+	uac := "User Account Control is off on this computer, so every program runs with full rights and the connector cannot protect its keys. Turn it on and run this again."
+	if got := Refusal(ErrUACOff, "agent"); got != uac {
+		t.Errorf("UAC off: %q", got)
+	}
+	admin := `PC\bob is an administrator on this computer. The connector's own account protects its keys only from a standard account, so it cannot be installed for this one. Make a standard account for daily use and the agent, and run this again naming it.`
+	for _, err := range []error{ErrAdministrator, fmt.Errorf("%w: the built-in Administrator", ErrAdministrator), fmt.Errorf("%w: in Administrators", ErrAdministrator)} {
+		if got := Refusal(err, `PC\bob`); got != admin {
+			t.Errorf("%v: %q", err, got)
+		}
+	}
+	got := Refusal(fmt.Errorf("%w: the account's groups: NetUserGetLocalGroups: 2221", ErrNotChecked), "bob")
+	if !strings.HasPrefix(got, "The connector could not check bob's account (the account's groups: NetUserGetLocalGroups: 2221).") ||
+		!strings.Contains(got, "It installs only for an account it has checked.") {
+		t.Errorf("not checked: %q", got)
+	}
+	if got := Refusal(errors.New("something else"), "bob"); !strings.Contains(got, "could not check bob's account (something else)") {
+		t.Errorf("another error: %q", got)
+	}
+	if got := Refusal(fmt.Errorf("%w: no account %q", ErrNotUser, "bob"), "bob"); !strings.HasPrefix(got, "bob is not a user account on this computer.") {
+		t.Errorf("not a user: %q", got)
+	}
+}

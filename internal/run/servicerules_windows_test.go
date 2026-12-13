@@ -84,6 +84,43 @@ func TestServiceRulesOnDisk(t *testing.T) {
 	}
 }
 
+// AdminOnlyFolders on disk, with the service rules off: Program Files and
+// System32 pass, a folder this test's user owns is refused, and so is a
+// folder under it, through the parent rule.
+func TestAdminOnlyFoldersOnDisk(t *testing.T) {
+	if serviceRules.Load() {
+		t.Fatal("the service rules are on before the test")
+	}
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf := os.Getenv("ProgramFiles")
+	if pf == "" {
+		t.Fatal("no ProgramFiles")
+	}
+	for _, ok := range []string{pf, sys} {
+		if err := AdminOnlyFolders(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	own := t.TempDir()
+	if err := AdminOnlyFolders(own); err == nil || !strings.HasPrefix(err.Error(), own+" ") ||
+		!(strings.Contains(err.Error(), "is owned by") || strings.Contains(err.Error(), "can be changed by")) {
+		t.Errorf("the user's own folder: %v", err)
+	}
+	sub := filepath.Join(own, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := AdminOnlyFolders(sub); err == nil || !strings.Contains(err.Error(), sub+" ") && !strings.Contains(err.Error(), "its folder "+own+" ") {
+		t.Errorf("a folder under the user's own: %v", err)
+	}
+	if serviceRules.Load() {
+		t.Fatal("AdminOnlyFolders turned the service rules on")
+	}
+}
+
 // A folder made only for administrators (owner Administrators, full access
 // for Administrators and SYSTEM, read and execute for Users) passes, and a
 // program file in it too. Making it needs an elevated administrator (the

@@ -342,7 +342,7 @@ func Check(name string) (Report, error) {
 		return r, err
 	}
 	sort.Strings(r.Rights)
-	if r.Administrator, err = isAdministrator(name); err != nil {
+	if r.Administrator, err = IsAdministrator(name); err != nil {
 		return r, err
 	}
 	return r, nil
@@ -529,9 +529,10 @@ func setFlags(name string, flags uint32) error {
 	return nil
 }
 
-// isAdministrator reports whether name is in Administrators, directly or
-// through another group, by the group's SID (its name is localized).
-func isAdministrator(name string) (bool, error) {
+// IsAdministrator reports whether name is in Administrators, directly or
+// through another group, by the group's SID (its name is localized). The
+// installer uses it for the member (internal/install).
+func IsAdministrator(name string) (bool, error) {
 	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 	if err != nil {
 		return false, err

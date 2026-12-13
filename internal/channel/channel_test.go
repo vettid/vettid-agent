@@ -99,9 +99,16 @@ func TestAccountNames(t *testing.T) {
 }
 
 func TestNames(t *testing.T) {
-	for _, n := range []string{"a", "work", "claude-1", "0", strings.Repeat("a", 32)} {
+	for _, n := range []string{"a", "work", "claude-1", "0", strings.Repeat("a", 32),
+		"co", "conn", "con1", "nul-1", "com", "com10", "lpt", "lpta", "auxx", "prn0"} {
 		if !ValidName(n) {
 			t.Errorf("ValidName(%q) = false", n)
+		}
+	}
+	// Windows device names are refused on every platform.
+	for _, n := range []string{"con", "prn", "aux", "nul", "com0", "com1", "com9", "lpt0", "lpt5", "lpt9"} {
+		if ValidName(n) {
+			t.Errorf("ValidName(%q) = true, want the device name refused", n)
 		}
 	}
 	for _, n := range []string{"", "-a", "A", "a_b", "a.b", "a b", `a\b`, "a/b", strings.Repeat("a", 33), "é"} {
