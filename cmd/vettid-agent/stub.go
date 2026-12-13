@@ -47,6 +47,11 @@ const TextStubRunFlags = "--run-path and --run-env are set in the connector serv
 // normal process, which the service refuses (chosen; not in the spec).
 const TextNeedsAdmin = "This needs an administrator: start it as an administrator, as the README says."
 
+// TextMemberIsAdminPair answers `pair` or `forget` with --name from the
+// pairing's member when its account is in Administrators: the service
+// refuses them as it refuses it the tools (chosen; not in the spec).
+const TextMemberIsAdminPair = "This account is the pairing's member and an administrator on this computer, so the connector service refuses pair and forget from it: its programs can get an administrator's rights without asking. Ask another administrator of this computer to run it, or take this account out of Administrators."
+
 // stubStartService, where set (Windows), starts pairing name's service
 // and waits until it runs: the service is started on demand
 // (AGENT-SEPARATE-ACCOUNT §5, question 5). It returns a
@@ -218,6 +223,10 @@ func runChannelCommand(cmd, name string, op channel.Op, req func() (channel.Requ
 		return fail(mcp.TextVersionsDiffer)
 	case errors.Is(err, channel.ErrAccessDenied):
 		return fail(mcp.TextAccessDenied)
+	case errors.Is(err, channel.ErrMemberIsAdmin) && (op == channel.OpPair || op == channel.OpForget):
+		return fail(TextMemberIsAdminPair)
+	case errors.Is(err, channel.ErrMemberIsAdmin):
+		return fail(mcp.TextMemberIsAdmin)
 	case errors.Is(err, channel.ErrNotAllowed) && (op == channel.OpPair || op == channel.OpForget):
 		return fail(TextNeedsAdmin)
 	case errors.Is(err, channel.ErrNotAllowed):

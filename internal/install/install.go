@@ -82,9 +82,10 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrNotElevated):
 		// (chosen; not in the spec)
 		// What is required: a full token, given at a User Account Control
-		// prompt. The built-in Administrator and SYSTEM never get one that
-		// way (their tokens are not split), so they are refused here too.
-		return "This must run with an administrator's full rights, given at a User Account Control prompt: in an administrator account, open a prompt with \"Run as administrator\" and run this there. The built-in Administrator and SYSTEM don't get their rights through that prompt, so use another administrator account. If User Account Control was turned on recently, restart the computer first."
+		// prompt. SYSTEM never gets one that way, nor does the built-in
+		// Administrator unless Admin Approval Mode is on for it (by default
+		// its token is not split); a token that isn't Full is refused here.
+		return "This must run with an administrator's full rights, given at a User Account Control prompt: in an administrator account, open a prompt with \"Run as administrator\" and run this there. SYSTEM never gets its rights through that prompt, nor, unless Admin Approval Mode is turned on for it, does the built-in Administrator: use another administrator account. If User Account Control was turned on recently, restart the computer first."
 	case errors.Is(err, ErrServiceInAdministrators):
 		// (chosen; not in the spec)
 		return "Administrators on this computer holds a service account (" + detail(err) + "), so a program running as that service has every administrator's rights. The connector refuses to install while it is there. Remove it from Administrators, and run this again."
