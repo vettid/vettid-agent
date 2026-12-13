@@ -1,0 +1,475 @@
+//go:build windows
+
+package install
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+)
+
+func mustSID(t *testing.T, s string) *windows.SID {
+	t.Helper()
+	sid, err := windows.StringToSid(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sid
+}
+
+// fake is the computer the seams describe: by default User Account Control
+// in force and std a standard local account with no refused privilege.
+type fake struct {
+	lua       uint64
+	luaType   uint32
+	luaErr    error
+	elevation uint32
+	elevErr   error
+	domain    string
+	domainErr error
+	names     map[string]string // SID -> name
+	sids      map[string]string // name -> SID
+	admins    []string
+	adminsErr error
+	groups    []string
+	groupsErr error
+	rights    map[string][]string
+	rightsErr error
+	asked     []string // SIDs whose rights were read
+}
+
+var std = Member{Name: `PC\agent`, SID: "S-1-5-21-1-2-3-1001"}
+
+func install(t *testing.T) *fake {
+	t.Helper()
+	f := &fake{
+		lua: 1, luaType: registry.DWORD, elevation: tokenElevationTypeFull,
+		domain: "S-1-5-21-1-2-3",
+		names:  map[string]string{std.SID: std.Name},
+		sids:   map[string]string{std.Name: std.SID},
+		admins: []string{"S-1-5-21-1-2-3-500", "S-1-5-21-1-2-3-1000"},
+		groups: []string{"S-1-5-32-545"},
+		rights: map[string][]string{"S-1-1-0": {"SeChangeNotifyPrivilege", "SeNetworkLogonRight"}, "S-1-5-32-545": {"SeInteractiveLogonRight"}},
+	}
+	oldLUA, oldElev, oldDomain, oldName, oldSID := readEnableLUA, elevationType, localAccountDomain, accountName, accountSID
+	oldAdmins, oldGroups, oldRights := administratorsMembers, memberGroups, accountRights
+	t.Cleanup(func() {
+		readEnableLUA, elevationType, localAccountDomain, accountName, accountSID = oldLUA, oldElev, oldDomain, oldName, oldSID
+		administratorsMembers, memberGroups, accountRights = oldAdmins, oldGroups, oldRights
+	})
+	readEnableLUA = func() (uint64, uint32, error) { return f.lua, f.luaType, f.luaErr }
+	elevationType = func() (uint32, error) { return f.elevation, f.elevErr }
+	localAccountDomain = func() (*windows.SID, error) {
+		if f.domainErr != nil {
+			return nil, f.domainErr
+		}
+		return mustSID(t, f.domain), nil
+	}
+	accountName = func(s *windows.SID) (string, error) {
+		n, ok := f.names[s.String()]
+		if !ok {
+			return "", windows.ERROR_NONE_MAPPED
+		}
+		return n, nil
+	}
+	accountSID = func(n string) (*windows.SID, error) {
+		s, ok := f.sids[n]
+		if !ok {
+			return nil, windows.ERROR_NONE_MAPPED
+		}
+		return mustSID(t, s), nil
+	}
+	administratorsMembers = func() ([]*windows.SID, error) {
+		var out []*windows.SID
+		for _, s := range f.admins {
+			out = append(out, mustSID(t, s))
+		}
+		return out, f.adminsErr
+	}
+	memberGroups = func(n string) ([]*windows.SID, error) {
+		var out []*windows.SID
+		for _, s := range f.groups {
+			out = append(out, mustSID(t, s))
+		}
+		return out, f.groupsErr
+	}
+	accountRights = func(s *windows.SID) ([]string, error) {
+		f.asked = append(f.asked, s.String())
+		return f.rights[s.String()], f.rightsErr
+	}
+	return f
+}
+
+// User Account Control is in force only for the DWORD 1 and a full
+// elevated token; 0 is UAC off; anything else can't be taken as on.
+func TestCheckUAC(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		edit      func(*fake)
+		want      error
+		inMessage string
+	}{
+		{"in force", func(*fake) {}, nil, ""},
+		{"EnableLUA 0", func(f *fake) { f.lua = 0 }, ErrUACOff, ""},
+		{"EnableLUA missing", func(f *fake) { f.luaErr = registry.ErrNotExist }, ErrNotChecked, "EnableLUA"},
+		{"EnableLUA a QWORD 1", func(f *fake) { f.luaType = registry.QWORD }, ErrNotChecked, "not a DWORD"},
+		{"EnableLUA a string", func(f *fake) { f.luaType = registry.SZ }, ErrNotChecked, "not a DWORD"},
+		{"EnableLUA 2", func(f *fake) { f.lua = 2 }, ErrNotChecked, "neither 0 nor 1"},
+		{"EnableLUA 0x100000001", func(f *fake) { f.lua = 1<<32 + 1 }, ErrNotChecked, "neither 0 nor 1"},
+		{"default token (UAC off, not yet restarted)", func(f *fake) { f.elevation = 1 }, ErrNotElevated, ""},
+		{"limited token (not run as administrator)", func(f *fake) { f.elevation = 3 }, ErrNotElevated, ""},
+		{"elevation unreadable", func(f *fake) { f.elevErr = windows.ERROR_ACCESS_DENIED }, ErrNotChecked, "elevation"},
+	} {
+		f := install(t)
+		c.edit(f)
+		err := checkUAC()
+		if c.want == nil && err != nil || c.want != nil && (!errors.Is(err, c.want) || !strings.Contains(err.Error(), c.inMessage)) {
+			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		}
+		// CheckMember refuses on it before the account is read.
+		if c.want != nil {
+			administratorsMembers = func() ([]*windows.SID, error) { t.Errorf("%s: account read", c.name); return nil, nil }
+			if err := CheckMember(std); !errors.Is(err, c.want) {
+				t.Errorf("%s: CheckMember %v", c.name, err)
+			}
+		}
+	}
+}
+
+// A standard local account passes; each refusal is its own error; a check
+// that can't be made refuses.
+func TestCheckAccount(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		m         Member
+		edit      func(*fake)
+		want      error
+		inMessage string
+	}{
+		{"standard", std, func(*fake) {}, nil, ""},
+		{"others in Administrators: local, domain, Entra ID", std, func(f *fake) {
+			f.admins = append(f.admins, "S-1-5-21-1-2-3-1002", "S-1-5-21-9-9-9-512", "S-1-12-1-1-2-3-4")
+		}, nil, ""},
+		{"a bad SID", Member{Name: std.Name, SID: "x"}, func(*fake) {}, ErrNotChecked, "SID"},
+		{"RID 500", Member{Name: `PC\Admin`, SID: "S-1-5-21-1-2-3-500"}, func(f *fake) { f.domainErr = errors.New("domain read") }, ErrAdministrator, "built-in"},
+		{"a domain's RID 500", Member{Name: `DOM\Administrator`, SID: "S-1-5-21-7-8-9-500"}, func(*fake) {}, ErrAdministrator, "built-in"},
+		{"a domain account", Member{Name: `DOM\bob`, SID: "S-1-5-21-7-8-9-1001"}, func(f *fake) { f.groupsErr = errors.New("groups read") }, ErrNotLocal, ""},
+		{"an Entra ID account", Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}, func(*fake) {}, ErrNotLocal, ""},
+		{"domain unreadable", std, func(f *fake) { f.domainErr = windows.ERROR_ACCESS_DENIED }, ErrNotChecked, "this computer's accounts"},
+		{"SID unnamed", std, func(f *fake) { delete(f.names, std.SID) }, ErrNotChecked, "name"},
+		{"renamed", std, func(f *fake) { f.names[std.SID] = `PC\other`; f.sids[`PC\other`] = std.SID }, ErrNotChecked, "now named"},
+		{"name now another account's", std, func(f *fake) { f.sids[std.Name] = "S-1-5-21-1-2-3-1005" }, ErrNotChecked, "another account"},
+		{"name case differs", Member{Name: `pc\AGENT`, SID: std.SID}, func(*fake) {}, nil, ""},
+		{"directly in Administrators", std, func(f *fake) { f.admins = append(f.admins, std.SID) }, ErrAdministrator, "in Administrators"},
+		{"Administrators members unreadable", std, func(f *fake) { f.adminsErr = errors.New("NetLocalGroupGetMembers: 5") }, ErrNotChecked, "members of Administrators"},
+		{"in Administrators through a group", std, func(f *fake) { f.groups = append(f.groups, "S-1-5-32-544") }, ErrAdministrator, "in Administrators"},
+		{"groups unreadable", std, func(f *fake) { f.groupsErr = errors.New("NetUserGetLocalGroups: 2221") }, ErrNotChecked, "groups"},
+		{"holds SeDebugPrivilege", std, func(f *fake) { f.rights[std.SID] = []string{"SeDebugPrivilege"} }, ErrPrivileged, "SeDebugPrivilege"},
+		{"Backup Operators' SeBackupPrivilege", std, func(f *fake) {
+			f.groups = append(f.groups, "S-1-5-32-551")
+			f.rights["S-1-5-32-551"] = []string{"SeBackupPrivilege", "SeRestorePrivilege"}
+		}, ErrPrivileged, "SeBackupPrivilege, through S-1-5-32-551"},
+		{"Everyone given SeImpersonatePrivilege", std, func(f *fake) { f.rights["S-1-1-0"] = []string{"seimpersonateprivilege"} }, ErrPrivileged, "through S-1-1-0"},
+		{"Local account given SeTcbPrivilege", std, func(f *fake) { f.rights["S-1-5-113"] = []string{"SeTcbPrivilege"} }, ErrPrivileged, "SeTcbPrivilege"},
+		{"rights unreadable", std, func(f *fake) { f.rightsErr = errors.New("NTSTATUS 0xc0000022") }, ErrNotChecked, "rights"},
+	} {
+		f := install(t)
+		c.edit(f)
+		err := checkAccount(c.m)
+		if c.want == nil && err != nil || c.want != nil && (!errors.Is(err, c.want) || !strings.Contains(err.Error(), c.inMessage)) {
+			t.Errorf("%s: %v, want %v (%q)", c.name, err, c.want, c.inMessage)
+		}
+	}
+	// Each privilege refused, and the rights of the member, its groups and
+	// every implicit group read.
+	for _, p := range PrivilegesRefused {
+		f := install(t)
+		f.rights[std.SID] = []string{"SeShutdownPrivilege", p}
+		if err := checkAccount(std); !errors.Is(err, ErrPrivileged) {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+	f := install(t)
+	if err := checkAccount(std); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range append([]string{std.SID, "S-1-5-32-545"}, implicitGroups...) {
+		found := false
+		for _, a := range f.asked {
+			found = found || a == s
+		}
+		if !found {
+			t.Errorf("the rights of %s not read (read: %q)", s, f.asked)
+		}
+	}
+}
+
+// A built-in or well-known group in Administrators makes every account in
+// it an administrator: refused, whichever it is.
+func TestAdministratorsWellKnownMember(t *testing.T) {
+	for _, s := range []string{"S-1-1-0", "S-1-2-0", "S-1-5-4", "S-1-5-11", "S-1-5-113", "S-1-5-114", "S-1-5-32-545", "S-1-5-32-551", "S-1-5-80-1-2-3-4-5", "S-1-16-12288"} {
+		f := install(t)
+		f.admins = append(f.admins, s)
+		if err := checkAccount(std); !errors.Is(err, ErrAdministrator) || !strings.Contains(err.Error(), s) {
+			t.Errorf("%s in Administrators: %v", s, err)
+		}
+	}
+}
+
+func TestInDomain(t *testing.T) {
+	d := mustSID(t, "S-1-5-21-1-2-3")
+	for s, want := range map[string]bool{
+		"S-1-5-21-1-2-3-1001":   true,
+		"S-1-5-21-1-2-3-500":    true,
+		"S-1-5-21-1-2-3":        false, // the domain itself
+		"S-1-5-21-1-2-3-1001-7": false,
+		"S-1-5-21-1-2-4-1001":   false,
+		"S-1-5-21-9-2-3-1001":   false,
+		"S-1-12-21-1-2-3-1001":  false, // another authority
+		"S-1-5-22-1-2-3-1001":   false,
+		"S-1-5-32-545":          false,
+	} {
+		if got := inDomain(mustSID(t, s), d); got != want {
+			t.Errorf("%s: %v, want %v", s, got, want)
+		}
+	}
+}
+
+// RID 500 of an account domain only: not another RID, not a SID of
+// another shape.
+func TestBuiltinAdministrator(t *testing.T) {
+	for s, want := range map[string]bool{
+		"S-1-5-21-1-2-3-500":       true,
+		"S-1-5-21-111-222-333-500": true,
+		"S-1-5-21-1-2-3-501":       false,
+		"S-1-5-21-1-2-3-1001":      false,
+		"S-1-5-21-1-2-500":         false, // too few sub-authorities
+		"S-1-5-21-1-2-3-4-500":     false, // too many
+		"S-1-5-32-544":             false,
+		"S-1-5-22-1-2-3-500":       false, // not an account domain
+		"S-1-12-1-1-2-3-500":       false, // another authority's shape
+	} {
+		if got := builtinAdministrator(mustSID(t, s)); got != want {
+			t.Errorf("%s: %v, want %v", s, got, want)
+		}
+	}
+}
+
+// The account running the test resolves to itself; a group, a well-known
+// account and a name with no account are refused as not users.
+func TestResolveMember(t *testing.T) {
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct, domain, _, err := u.User.Sid.LookupAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, given := range []string{acct, domain + `\` + acct} {
+		m, err := ResolveMember(given)
+		if err != nil || m.SID != u.User.Sid.String() || !strings.EqualFold(m.Name, domain+`\`+acct) {
+			t.Errorf("%q: %+v, %v", given, m, err)
+		}
+	}
+	for _, bad := range []string{"", "Administrators", "SYSTEM", "Everyone", "vettid-no-such-account-7f3a"} {
+		if m, err := ResolveMember(bad); !errors.Is(err, ErrNotUser) {
+			t.Errorf("%q: %+v, %v; want ErrNotUser", bad, m, err)
+		}
+	}
+}
+
+// The real reads work on this computer: the LSA account domain is the one
+// the computer's name gives, Administrators' members are read, and the
+// account check agrees with this process's token about it.
+func TestCheckAccountReal(t *testing.T) {
+	d, err := lsaAccountDomain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cn, err := windows.ComputerName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byName, _, typ, err := windows.LookupSID("", cn); err != nil || typ != windows.SidTypeDomain || !byName.Equals(d) {
+		t.Errorf("the account domain %s; by the computer's name %v (type %d): %v", d, byName, typ, err)
+	}
+	members, err := localAdministrators()
+	if err != nil || len(members) == 0 {
+		t.Fatalf("Administrators' members: %d, %v", len(members), err)
+	}
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct, domain, _, err := u.User.Sid.LookupAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ResolveMember(domain + `\` + acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Whether the account is an administrator, from the token: the
+	// Administrators SID among its groups (deny-only when not elevated).
+	admins, _ := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	groups, err := windows.GetCurrentProcessToken().GetTokenGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := strings.HasSuffix(m.SID, "-500")
+	for _, g := range groups.AllGroups() {
+		admin = admin || g.Sid.Equals(admins)
+	}
+	err = checkAccount(m)
+	switch {
+	case !inDomain(u.User.Sid, d):
+		if !errors.Is(err, ErrNotLocal) {
+			t.Errorf("%s is not a local account, but: %v", m.Name, err)
+		}
+	case admin:
+		if !errors.Is(err, ErrAdministrator) {
+			t.Errorf("%s is an administrator, but: %v", m.Name, err)
+		}
+	default:
+		if err != nil && !errors.Is(err, ErrPrivileged) {
+			t.Errorf("%s is a standard user, but: %v", m.Name, err)
+		}
+	}
+	v, typ, lerr := readEnableLUA()
+	et, eerr := elevationType()
+	t.Logf("EnableLUA %d (type %d, %v), elevation type %d (%v); %s administrator %v: checkAccount %v; checkUAC %v",
+		v, typ, lerr, et, eerr, m.Name, admin, err, checkUAC())
+}
+
+// ---- With throwaway accounts (CI only: VETTID_AGENT_TEST_OTHER_USER=1 and
+// an elevated process). ----
+
+const otherUserEnv = "VETTID_AGENT_TEST_OTHER_USER"
+
+var (
+	procNetUserAdd              = modnetapi32.NewProc("NetUserAdd")
+	procNetUserDel              = modnetapi32.NewProc("NetUserDel")
+	procNetLocalGroupAddMembers = modnetapi32.NewProc("NetLocalGroupAddMembers")
+	procNetLocalGroupDelMembers = modnetapi32.NewProc("NetLocalGroupDelMembers")
+)
+
+type userInfo1 struct {
+	name, password *uint16
+	passwordAge    uint32
+	priv           uint32
+	homeDir        *uint16
+	comment        *uint16
+	flags          uint32
+	scriptPath     *uint16
+}
+
+// newStandardUser makes a throwaway standard local user, removed when the
+// test ends. Its password exists only in this process.
+func newStandardUser(t *testing.T) string {
+	t.Helper()
+	if os.Getenv(otherUserEnv) != "1" {
+		t.Skipf("set %s=1 to make test accounts (CI only)", otherUserEnv)
+	}
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Fatalf("%s=1 needs an elevated (administrator) process", otherUserEnv)
+	}
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	name := "vinst" + hex.EncodeToString(b)
+	pw := make([]byte, 18)
+	_, _ = rand.Read(pw)
+	n, _ := windows.UTF16PtrFromString(name)
+	p, _ := windows.UTF16PtrFromString(base64.RawURLEncoding.EncodeToString(pw) + "Aa1!")
+	info := userInfo1{name: n, password: p, priv: 1 /* USER_PRIV_USER */, flags: 0x1 | 0x10000 /* UF_SCRIPT | UF_DONT_EXPIRE_PASSWD */}
+	var parm uint32
+	if r, _, _ := procNetUserAdd.Call(0, 1, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&parm))); r != 0 {
+		t.Fatalf("NetUserAdd: %d (parameter %d)", r, parm)
+	}
+	t.Cleanup(func() {
+		if r, _, _ := procNetUserDel.Call(0, uintptr(unsafe.Pointer(n))); r != 0 {
+			t.Errorf("NetUserDel %s: %d", name, r)
+		}
+	})
+	return name
+}
+
+// addToGroup puts member (a SID) in the local group groupSID names, and
+// takes it out when the test ends, or at once by the returned call.
+func addToGroup(t *testing.T, groupSID string, member *windows.SID) func() {
+	t.Helper()
+	group, _, _, err := mustSID(t, groupSID).LookupAccount("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _ := windows.UTF16PtrFromString(group)
+	mem := member // LOCALGROUP_MEMBERS_INFO_0
+	if r, _, _ := procNetLocalGroupAddMembers.Call(0, uintptr(unsafe.Pointer(g)), 0, uintptr(unsafe.Pointer(&mem)), 1); r != 0 {
+		t.Fatalf("adding %s to %s: %d", member, group, r)
+	}
+	removed := false
+	remove := func() {
+		if removed {
+			return
+		}
+		removed = true
+		if r, _, _ := procNetLocalGroupDelMembers.Call(0, uintptr(unsafe.Pointer(g)), 0, uintptr(unsafe.Pointer(&mem)), 1); r != 0 {
+			t.Errorf("removing %s from %s: %d", member, group, r)
+		}
+	}
+	t.Cleanup(remove)
+	return remove
+}
+
+// A standard local user passes the account check; it is refused while in
+// Backup Operators (SeBackupPrivilege through the group), while
+// Administrators holds Local account (S-1-5-113) or Authenticated Users
+// (S-1-5-11), and while it is in Administrators itself; and passes again
+// after each. CheckMember gives what checkUAC does on this computer.
+func TestCheckMemberTestUsers(t *testing.T) {
+	name := newStandardUser(t)
+	m, err := ResolveMember(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkAccount(m); err != nil {
+		t.Fatalf("a standard user: %v", err)
+	}
+	uac := checkUAC()
+	v, typ, _ := readEnableLUA()
+	et, _ := elevationType()
+	t.Logf("EnableLUA %d (type %d), elevation type %d: checkUAC %v", v, typ, et, uac)
+	if err := CheckMember(m); (err == nil) != (uac == nil) || uac != nil && err.Error() != uac.Error() {
+		t.Errorf("CheckMember %v, checkUAC %v", err, uac)
+	}
+	sid := mustSID(t, m.SID)
+	for _, c := range []struct {
+		name   string
+		group  string
+		member *windows.SID
+		want   error
+	}{
+		{"in Backup Operators", "S-1-5-32-551", sid, ErrPrivileged},
+		{"Local account in Administrators", "S-1-5-32-544", mustSID(t, "S-1-5-113"), ErrAdministrator},
+		{"Authenticated Users in Administrators", "S-1-5-32-544", mustSID(t, "S-1-5-11"), ErrAdministrator},
+		{"in Administrators", "S-1-5-32-544", sid, ErrAdministrator},
+	} {
+		remove := addToGroup(t, c.group, c.member)
+		err := checkAccount(m)
+		remove()
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		}
+		if err := checkAccount(m); err != nil {
+			t.Errorf("after %s was undone: %v", c.name, err)
+		}
+	}
+}

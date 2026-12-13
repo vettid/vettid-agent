@@ -1,0 +1,368 @@
+//go:build windows
+
+package install
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+
+	"github.com/vettid/vettid-agent/internal/runner"
+)
+
+// uacKey holds EnableLUA, the setting that turns User Account Control on
+// (1) or off (0).
+const uacKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
+
+var (
+	modnetapi32                   = windows.NewLazySystemDLL("netapi32.dll")
+	procNetLocalGroupGetMembers   = modnetapi32.NewProc("NetLocalGroupGetMembers")
+	procNetAPIBufferFree          = modnetapi32.NewProc("NetApiBufferFree")
+	modadvapi32                   = windows.NewLazySystemDLL("advapi32.dll")
+	procLsaOpenPolicy             = modadvapi32.NewProc("LsaOpenPolicy")
+	procLsaQueryInformationPolicy = modadvapi32.NewProc("LsaQueryInformationPolicy")
+	procLsaClose                  = modadvapi32.NewProc("LsaClose")
+	procLsaFreeMemory             = modadvapi32.NewProc("LsaFreeMemory")
+)
+
+const (
+	tokenElevationTypeFull         = 2 // TOKEN_ELEVATION_TYPE
+	policyViewLocalInformation     = 0x1
+	policyAccountDomainInformation = 5 // POLICY_INFORMATION_CLASS
+	nerrSuccess                    = 0
+)
+
+// Test seams, the real calls outside tests.
+var (
+	// readEnableLUA reads EnableLUA and its registry type.
+	readEnableLUA = func() (uint64, uint32, error) {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, uacKey, registry.QUERY_VALUE)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer k.Close()
+		return k.GetIntegerValue("EnableLUA")
+	}
+	// elevationType is this process's TOKEN_ELEVATION_TYPE.
+	elevationType = func() (uint32, error) {
+		var t, n uint32
+		err := windows.GetTokenInformation(windows.GetCurrentProcessToken(), windows.TokenElevationType,
+			(*byte)(unsafe.Pointer(&t)), uint32(unsafe.Sizeof(t)), &n)
+		return t, err
+	}
+	// localAccountDomain is the SID of this computer's own accounts.
+	localAccountDomain = lsaAccountDomain
+	// accountName gives a SID's account name, DOMAIN\user.
+	accountName = func(sid *windows.SID) (string, error) {
+		acct, domain, _, err := sid.LookupAccount("")
+		if err != nil {
+			return "", err
+		}
+		return domain + `\` + acct, nil
+	}
+	// accountSID gives a name's SID.
+	accountSID = func(name string) (*windows.SID, error) {
+		sid, _, _, err := windows.LookupSID("", name)
+		return sid, err
+	}
+	// memberGroups is the SIDs of the local groups an account is in,
+	// directly or through another group.
+	memberGroups = runner.LocalGroups
+	// administratorsMembers is the SIDs of Administrators' direct members.
+	administratorsMembers = localAdministrators
+	// accountRights is the rights the LSA policy gives a SID itself.
+	accountRights = runner.Rights
+)
+
+// implicitGroups are the well-known groups a member logged on at the
+// computer has in its token without being added to them: their rights
+// are the member's too. Everyone, LOCAL, CONSOLE LOGON, INTERACTIVE,
+// Authenticated Users, This Organization, Local account, Users.
+var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-4", "S-1-5-11", "S-1-5-15", "S-1-5-113", "S-1-5-32-545"}
+
+// lsaUnicode is LSA_UNICODE_STRING.
+type lsaUnicode struct {
+	Length, MaximumLength uint16
+	Buffer                *uint16
+}
+
+// lsaAccountDomain reads the account domain of this computer from the LSA
+// policy (PolicyAccountDomainInformation): the SID its local accounts are
+// made under.
+func lsaAccountDomain() (*windows.SID, error) {
+	var attrs [12]uintptr // LSA_OBJECT_ATTRIBUTES, zeroed
+	var policy uintptr
+	if st, _, _ := procLsaOpenPolicy.Call(0, uintptr(unsafe.Pointer(&attrs[0])), policyViewLocalInformation, uintptr(unsafe.Pointer(&policy))); uint32(st) != 0 {
+		return nil, fmt.Errorf("LsaOpenPolicy: NTSTATUS %#x", uint32(st))
+	}
+	defer procLsaClose.Call(policy)
+	var info *struct {
+		Name lsaUnicode
+		SID  *windows.SID
+	}
+	if st, _, _ := procLsaQueryInformationPolicy.Call(policy, policyAccountDomainInformation, uintptr(unsafe.Pointer(&info))); uint32(st) != 0 {
+		return nil, fmt.Errorf("LsaQueryInformationPolicy: NTSTATUS %#x", uint32(st))
+	}
+	defer procLsaFreeMemory.Call(uintptr(unsafe.Pointer(info)))
+	if info == nil || info.SID == nil || !info.SID.IsValid() {
+		return nil, errors.New("LsaQueryInformationPolicy: no account domain SID")
+	}
+	return info.SID.Copy()
+}
+
+// localAdministrators reads Administrators' direct members by SID
+// (NetLocalGroupGetMembers, level 0). The group is named by its SID's
+// name, which Windows localizes.
+func localAdministrators() ([]*windows.SID, error) {
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return nil, err
+	}
+	group, _, _, err := admins.LookupAccount("")
+	if err != nil {
+		return nil, fmt.Errorf("naming Administrators: %w", err)
+	}
+	g, err := windows.UTF16PtrFromString(group)
+	if err != nil {
+		return nil, err
+	}
+	var buf *byte // LOCALGROUP_MEMBERS_INFO_0: one PSID each
+	var read, total uint32
+	var resume uintptr
+	r, _, _ := procNetLocalGroupGetMembers.Call(0, uintptr(unsafe.Pointer(g)), 0, uintptr(unsafe.Pointer(&buf)),
+		0xFFFFFFFF, uintptr(unsafe.Pointer(&read)), uintptr(unsafe.Pointer(&total)), uintptr(unsafe.Pointer(&resume)))
+	if buf != nil {
+		defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+	}
+	if uint32(r) != nerrSuccess {
+		return nil, fmt.Errorf("NetLocalGroupGetMembers: %w", windows.Errno(r))
+	}
+	if read != total {
+		return nil, fmt.Errorf("NetLocalGroupGetMembers: %d of %d read", read, total)
+	}
+	if read == 0 {
+		return nil, nil
+	}
+	var out []*windows.SID
+	for _, s := range unsafe.Slice((**windows.SID)(unsafe.Pointer(buf)), read) {
+		c, err := s.Copy()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// inDomain reports whether sid is an account of domain: domain's
+// sub-authorities followed by exactly one more, the account's RID.
+func inDomain(sid, domain *windows.SID) bool {
+	n, d := sid.SubAuthorityCount(), domain.SubAuthorityCount()
+	if n != d+1 || sid.IdentifierAuthority() != domain.IdentifierAuthority() {
+		return false
+	}
+	for i := uint32(0); i < uint32(d); i++ {
+		if sid.SubAuthority(i) != domain.SubAuthority(i) {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveMember looks up the account name as given (user, DOMAIN\user or
+// user@domain) and returns its name as Windows gives it back and its SID.
+// It refuses a name that is not a user account (ErrNotUser): a group, a
+// built-in or service account, a computer, or no account at all. The SID
+// is the member from then on: CheckMember checks the account by it.
+func ResolveMember(name string) (Member, error) {
+	if name == "" {
+		return Member{}, fmt.Errorf("%w: no account named", ErrNotUser)
+	}
+	sid, _, typ, err := windows.LookupSID("", name)
+	if errors.Is(err, windows.ERROR_NONE_MAPPED) {
+		return Member{}, fmt.Errorf("%w: no account %q", ErrNotUser, name)
+	}
+	if err != nil {
+		return Member{}, fmt.Errorf("%w: looking up the account: %v", ErrNotChecked, err)
+	}
+	if typ != windows.SidTypeUser {
+		return Member{}, fmt.Errorf("%w: %q is of type %d", ErrNotUser, name, typ)
+	}
+	acct, domain, _, err := sid.LookupAccount("")
+	if err != nil {
+		return Member{}, fmt.Errorf("%w: reading the account's name back: %v", ErrNotChecked, err)
+	}
+	return Member{Name: domain + `\` + acct, SID: sid.String()}, nil
+}
+
+// CheckMember refuses to install for m (AGENT-PLAN §6 A5.5, GC #15862 a)
+// unless User Account Control is in force (checkUAC) and m is a standard
+// account of this computer (checkAccount). Every check that can't be
+// made refuses (ErrNotChecked).
+func CheckMember(m Member) error {
+	if err := checkUAC(); err != nil {
+		return err
+	}
+	return checkAccount(m)
+}
+
+// checkUAC refuses unless User Account Control is in force: EnableLUA is
+// the DWORD 1 (0 is ErrUACOff; a missing value, another type or another
+// number is ErrNotChecked), and this installer's own token is a full
+// elevated one (ErrNotElevated): EnableLUA set to 1 takes effect only at
+// the next restart, and until then the token says what is in force.
+// (chosen; not in the spec: all but EnableLUA 0)
+func checkUAC() error {
+	v, typ, err := readEnableLUA()
+	if err != nil {
+		return fmt.Errorf("%w: the User Account Control setting (EnableLUA): %v", ErrNotChecked, err)
+	}
+	if typ != registry.DWORD {
+		return fmt.Errorf("%w: the User Account Control setting (EnableLUA) is of registry type %d, not a DWORD", ErrNotChecked, typ)
+	}
+	switch v {
+	case 0:
+		return ErrUACOff
+	case 1:
+	default:
+		return fmt.Errorf("%w: the User Account Control setting (EnableLUA) is %d, neither 0 nor 1", ErrNotChecked, v)
+	}
+	et, err := elevationType()
+	if err != nil {
+		return fmt.Errorf("%w: this installer's elevation: %v", ErrNotChecked, err)
+	}
+	if et != tokenElevationTypeFull {
+		return fmt.Errorf("%w: this installer's elevation type is %d", ErrNotElevated, et)
+	}
+	return nil
+}
+
+// checkAccount refuses m:
+//   - when it is the built-in Administrator (RID 500 of the computer's or
+//     a domain's accounts; ErrAdministrator);
+//   - when it is not an account of this computer (ErrNotLocal; chosen, not
+//     in the spec): a domain or Entra ID account's administrator rights
+//     can come through groups the local lookup does not see;
+//   - when its SID no longer names the account m names, or the other way
+//     round (ErrNotChecked): the account was renamed or replaced since it
+//     was resolved;
+//   - when Administrators has a well-known or built-in group as a member
+//     (Everyone, Authenticated Users, Local account, a BUILTIN group...):
+//     every account in it is an administrator, and the member's own group
+//     list does not show it (ErrAdministrator);
+//   - when m is in Administrators, directly or through another group
+//     (ErrAdministrator);
+//   - when m, one of its groups, or a group every logged-on account has
+//     (implicitGroups) holds a privilege of PrivilegesRefused
+//     (ErrPrivileged; chosen, not in the spec).
+func checkAccount(m Member) error {
+	sid, err := windows.StringToSid(m.SID)
+	if err != nil {
+		return fmt.Errorf("%w: the account's SID: %v", ErrNotChecked, err)
+	}
+	if builtinAdministrator(sid) {
+		return fmt.Errorf("%w: the built-in Administrator", ErrAdministrator)
+	}
+	local, err := localAccountDomain()
+	if err != nil {
+		return fmt.Errorf("%w: this computer's accounts: %v", ErrNotChecked, err)
+	}
+	if !inDomain(sid, local) {
+		return fmt.Errorf("%w: %s", ErrNotLocal, m.Name)
+	}
+	name, err := accountName(sid)
+	if err != nil {
+		return fmt.Errorf("%w: the account's name: %v", ErrNotChecked, err)
+	}
+	if !strings.EqualFold(name, m.Name) {
+		return fmt.Errorf("%w: the account %s is now named %s", ErrNotChecked, m.Name, name)
+	}
+	back, err := accountSID(name)
+	if err != nil {
+		return fmt.Errorf("%w: the account's SID: %v", ErrNotChecked, err)
+	}
+	if !back.Equals(sid) {
+		return fmt.Errorf("%w: %s now names another account", ErrNotChecked, name)
+	}
+	members, err := administratorsMembers()
+	if err != nil {
+		return fmt.Errorf("%w: the members of Administrators: %v", ErrNotChecked, err)
+	}
+	for _, s := range members {
+		if s.Equals(sid) {
+			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
+		}
+		if wellKnownGroup(s) {
+			return fmt.Errorf("%w: Administrators holds %s, which every account may be in", ErrAdministrator, s)
+		}
+	}
+	groups, err := memberGroups(name)
+	if err != nil {
+		return fmt.Errorf("%w: the account's groups: %v", ErrNotChecked, err)
+	}
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrNotChecked, err)
+	}
+	holders := []*windows.SID{sid}
+	for _, g := range groups {
+		if g.Equals(admins) {
+			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
+		}
+		holders = append(holders, g)
+	}
+	for _, s := range implicitGroups {
+		g, err := windows.StringToSid(s)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrNotChecked, err)
+		}
+		holders = append(holders, g)
+	}
+	for _, h := range holders {
+		rights, err := accountRights(h)
+		if err != nil {
+			return fmt.Errorf("%w: the rights of %s: %v", ErrNotChecked, h, err)
+		}
+		for _, r := range rights {
+			for _, refused := range PrivilegesRefused {
+				if strings.EqualFold(r, refused) {
+					if h.Equals(sid) {
+						return fmt.Errorf("%w: %s", ErrPrivileged, refused)
+					}
+					return fmt.Errorf("%w: %s, through %s", ErrPrivileged, refused, h)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// wellKnownGroup reports whether a member of Administrators is a group
+// that is not an account of a domain or of Entra ID: a world, local or NT
+// authority SID other than S-1-5-21-... (Everyone, INTERACTIVE,
+// Authenticated Users, Local account, a BUILTIN group, a service), or any
+// other authority. Such a group can take in the member without its group
+// list showing it.
+func wellKnownGroup(s *windows.SID) bool {
+	switch s.IdentifierAuthority() {
+	case windows.SECURITY_NT_AUTHORITY:
+		return !(s.SubAuthorityCount() >= 1 && s.SubAuthority(0) == 21)
+	case windows.SidIdentifierAuthority{Value: [6]byte{0, 0, 0, 0, 0, 12}}: // Entra ID
+		return false
+	default:
+		return true
+	}
+}
+
+// builtinAdministrator reports whether sid is an account domain's RID 500
+// (S-1-5-21-<three>-500): the computer's built-in Administrator, or a
+// domain's. It keeps its rights whatever its groups say.
+func builtinAdministrator(sid *windows.SID) bool {
+	n := sid.SubAuthorityCount()
+	return sid.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && n == 5 &&
+		sid.SubAuthority(0) == 21 && sid.SubAuthority(uint32(n-1)) == 500
+}

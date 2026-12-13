@@ -297,8 +297,21 @@ func accept(w io.Writer, version string) error {
 // of a service name, an account name and a pipe name.
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
-// ValidName reports whether n can name a pairing.
-func ValidName(n string) bool { return nameRE.MatchString(n) }
+// ValidName reports whether n can name a pairing. A name Windows reserves
+// for a device (con, prn, aux, nul, com0 to com9, lpt0 to lpt9) is
+// refused on every platform, so a name means the same everywhere: on
+// Windows `<n>.json` in the configuration folder would open the device
+// (AGENT-PLAN §6 A5.5).
+func ValidName(n string) bool { return nameRE.MatchString(n) && !reservedName(n) }
+
+// reservedName reports whether n is a Windows device name.
+func reservedName(n string) bool {
+	switch n {
+	case "con", "prn", "aux", "nul":
+		return true
+	}
+	return len(n) == 4 && (n[:3] == "com" || n[:3] == "lpt") && n[3] >= '0' && n[3] <= '9'
+}
 
 // AccountHash is the short hash in pairing n's account names: the first 8
 // hexadecimal digits of the SHA-256 of n (AGENT-PLAN §6 A3.10a (8)).

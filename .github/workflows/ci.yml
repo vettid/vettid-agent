@@ -128,6 +128,24 @@ jobs:
                    TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName TestFlagMasks TestRefusedStatesKeepCount; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The installer's member checks (AGENT-PLAN A5.5): a throwaway standard
+      # user passes the account check, and is refused while in Backup
+      # Operators, while Administrators holds Local account or Authenticated
+      # Users, and while it is in Administrators; each undone at once. The
+      # log records this runner's EnableLUA and elevation type. Only in this
+      # step, which fails unless each test passed (not skipped).
+      - name: installer member checks, verbose, with test users
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/install | tee "$RUNNER_TEMP/install.txt"
+          for t in TestCheckMemberTestUsers TestCheckAccountReal TestCheckUAC TestCheckAccount \
+                   TestAdministratorsWellKnownMember TestInDomain TestResolveMember TestRefusal; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
       # a throwaway runner signed in by batch, the launcher started on its
       # token with the service's pipes and job played by the test, and the

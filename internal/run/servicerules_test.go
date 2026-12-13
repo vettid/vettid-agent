@@ -89,6 +89,97 @@ func TestServiceRulesRefusal(t *testing.T) {
 	}
 }
 
+// AdminOnlyFolders uses the separate-account rule whether or not the
+// service rules are set: the folder itself with the full rule, every
+// folder above it with the parent rule, up to the root; a refusal names
+// the level; a path that is not clean and absolute is refused unchecked.
+func TestAdminOnlyFolders(t *testing.T) {
+	// The temporary folder by its full name: a CI runner's may hold a
+	// short name (RUNNER~1), which AdminOnlyFolders refuses.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "VettID", "work")
+	oldRules, oldAt, oldW, oldEntries := serviceRules.Load(), adminOnlyAt, writableAt, installEntriesAt
+	t.Cleanup(func() {
+		serviceRules.Store(oldRules)
+		adminOnlyAt, writableAt, installEntriesAt = oldAt, oldW, oldEntries
+	})
+	var listed []string
+	installEntriesAt = func(d string) error { listed = append(listed, d); return nil }
+	serviceRules.Store(false)
+	writableAt = func(string, bool) (bool, error) {
+		t.Fatal("the token check was used")
+		return false, nil
+	}
+	var seen []string
+	adminOnlyAt = func(p string, parent bool) error {
+		if parent {
+			seen = append(seen, p+" parent")
+		} else {
+			seen = append(seen, p)
+		}
+		return nil
+	}
+	if err := AdminOnlyFolders(dir); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) < 3 || seen[0] != dir || seen[1] != filepath.Dir(dir)+" parent" {
+		t.Fatalf("levels %q", seen)
+	}
+	last := strings.TrimSuffix(seen[len(seen)-1], " parent")
+	if filepath.Dir(last) != last {
+		t.Fatalf("the walk stopped before the root: %q", seen)
+	}
+	if serviceRules.Load() {
+		t.Fatal("AdminOnlyFolders set the service rules")
+	}
+	// The files already in the folder are checked, after the walk.
+	if len(listed) != 1 || listed[0] != dir {
+		t.Fatalf("entries checked in %q", listed)
+	}
+	installEntriesAt = func(string) error { return errors.New("helper.dll is owned by S-1-5-21-1") }
+	if err := AdminOnlyFolders(dir); err == nil || !strings.Contains(err.Error(), "helper.dll") {
+		t.Fatalf("a file in the folder: %v", err)
+	}
+	installEntriesAt = func(string) error { return nil }
+
+	adminOnlyAt = func(p string, _ bool) error {
+		if p == filepath.Dir(dir) {
+			return errors.New("can be changed by S-1-5-32-545 (access 0x40)")
+		}
+		return nil
+	}
+	err = AdminOnlyFolders(dir)
+	if err == nil || !strings.Contains(err.Error(), "its folder "+filepath.Dir(dir)+" can be changed by S-1-5-32-545") {
+		t.Fatalf("a parent others can replace: %v", err)
+	}
+	adminOnlyAt = func(p string, _ bool) error {
+		if p == dir {
+			return errors.New("is owned by S-1-5-21-1")
+		}
+		return nil
+	}
+	if err := AdminOnlyFolders(dir); err == nil || !strings.HasPrefix(err.Error(), dir+" is owned by") {
+		t.Fatalf("the folder itself: %v", err)
+	}
+
+	adminOnlyAt = func(string, bool) error { t.Fatal("checked a bad path"); return nil }
+	for _, bad := range []string{"relative", dir + string(filepath.Separator), filepath.Join(dir, "..", "work") + string(filepath.Separator) + "."} {
+		if err := AdminOnlyFolders(bad); err == nil || !strings.Contains(err.Error(), "clean absolute") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	// Names Windows reads as another folder are refused unchecked.
+	for _, bad := range []string{dir + ".", dir + " ", filepath.Join(dir, "x.", "y"), filepath.Join(dir, "a ", "b"),
+		dir + "::$INDEX_ALLOCATION", filepath.Join(filepath.Dir(dir), "VETTID~1", "work")} {
+		if err := AdminOnlyFolders(bad); err == nil || !strings.Contains(err.Error(), "full name") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
+
 // Under the service rules a pin no longer stands in for the check: the
 // pinned program is checked as any other (AGENT-PLAN §4.9).
 func TestServiceRulesCheckPinnedPrograms(t *testing.T) {
