@@ -265,16 +265,45 @@ func TestPipeAnonymousRefused(t *testing.T) {
 }
 
 // pair and forget are refused to a client that is not an elevated
-// administrator; status is the member's too.
+// administrator; status is the member's too. Then again with User Account
+// Control read as off, and with a member that is a built-in Administrator
+// (RID 500) other than this test's account: pair and forget are refused
+// even to an elevated client, and status is not. On CI's runner this
+// test's own account is the built-in Administrator, so the first round
+// refuses pair and forget there too.
 func TestPipeOpsByToken(t *testing.T) {
 	me := selfSID(t)
 	elevated := windows.GetCurrentProcessToken().IsElevated()
-	s := listen(t, me, "")
+	meSID, err := windows.StringToSid(me)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unproven := !uacInForce() || builtinAdministrator(meSID)
+	t.Logf("elevated %v, UAC in force %v, built-in Administrator %v", elevated, uacInForce(), builtinAdministrator(meSID))
+	opsByToken(t, me, me, elevated && !unproven)
+	old := uacInForce
+	uacInForce = func() bool { return false }
+	opsByToken(t, me, me, false)
+	uacInForce = old
+	// A RID 500 member in this computer's own account domain, not this
+	// account: an elevated client is not the member, and is refused.
+	rid500 := me[:strings.LastIndex(me, "-")] + "-500"
+	if elevated && rid500 != me && strings.HasPrefix(me, "S-1-5-21-") {
+		opsByToken(t, me, rid500, false)
+	}
+}
+
+// opsByToken dials status, pair and forget against a listener for member,
+// as this test's account; pairOK says whether pair and forget are let in.
+func opsByToken(t *testing.T, me, member string, pairOK bool) {
+	t.Helper()
+	s := listen(t, member, "")
 	for _, op := range []Op{OpStatus, OpPair, OpForget} {
+
 		cfg := s.dial(op)
 		cfg.Service = me
 		ch := dialAsync(cfg)
-		want := op == OpStatus || elevated
+		want := op == OpStatus || pairOK
 		if !want {
 			if r := <-ch; !errors.Is(r.err, ErrNotAllowed) {
 				t.Fatalf("%s: Dial = %v, want ErrNotAllowed", op, r.err)
@@ -731,4 +760,62 @@ func TestSilentClientDoesNotBlock(t *testing.T) {
 		t.Fatalf("the real client waited %v behind a silent one", d)
 	}
 	t.Logf("served in %v with a silent client queued ahead", time.Since(start))
+}
+
+// tokenIdentity sets UACOff from uacInForce, read for each client, and
+// MemberBuiltinAdmin from the member's SID alone, on this process's own
+// token at identification level.
+func TestTokenIdentityElevationProof(t *testing.T) {
+	var proc windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &proc); err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Close()
+	var tok windows.Token
+	if err := windows.DuplicateTokenEx(proc, windows.TOKEN_QUERY, nil,
+		windows.SecurityIdentification, windows.TokenImpersonation, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me, err := windows.StringToSid(selfSID(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := uacInForce
+	t.Cleanup(func() { uacInForce = old })
+	for _, c := range []struct {
+		member  string
+		uac     bool
+		wantOff bool
+		want500 bool
+	}{
+		{"S-1-5-21-1-2-3-1001", true, false, false},
+		{"S-1-5-21-1-2-3-1001", false, true, false},
+		{"S-1-5-21-1-2-3-500", true, false, true},
+		{"S-1-5-21-1-2-3-500", false, true, true},
+		{"S-1-5-32-544", true, false, false},
+	} {
+		uac := c.uac
+		uacInForce = func() bool { return uac }
+		member, err := windows.StringToSid(c.member)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := tokenIdentity(tok, member, admins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id.UACOff != c.wantOff || id.MemberBuiltinAdmin != c.want500 || id.Member {
+			t.Errorf("member %s, UAC in force %v: %+v", c.member, c.uac, id)
+		}
+	}
+	uacInForce = old
+	id, err := tokenIdentity(tok, me, admins)
+	if err != nil || !id.Member || id.UACOff != !uacInForce() {
+		t.Errorf("this account as the member: %+v, %v", id, err)
+	}
 }

@@ -44,6 +44,8 @@ type fake struct {
 	rights    map[string][]string
 	rightsErr error
 	asked     []string // SIDs whose rights were read
+	dcErr     error
+	onGroups  func() // called when the groups are read
 }
 
 var std = Member{Name: `PC\agent`, SID: "S-1-5-21-1-2-3-1001"}
@@ -60,11 +62,12 @@ func install(t *testing.T) *fake {
 		rights: map[string][]string{"S-1-1-0": {"SeChangeNotifyPrivilege", "SeNetworkLogonRight"}, "S-1-5-32-545": {"SeInteractiveLogonRight"}},
 	}
 	oldLUA, oldElev, oldDomain, oldName, oldSID := readEnableLUA, elevationType, localAccountDomain, accountName, accountSID
-	oldAdmins, oldGroups, oldRights := administratorsMembers, memberGroups, accountRights
+	oldAdmins, oldGroups, oldRights, oldDC := administratorsMembers, memberGroups, accountRights, refuseDomainController
 	t.Cleanup(func() {
 		readEnableLUA, elevationType, localAccountDomain, accountName, accountSID = oldLUA, oldElev, oldDomain, oldName, oldSID
-		administratorsMembers, memberGroups, accountRights = oldAdmins, oldGroups, oldRights
+		administratorsMembers, memberGroups, accountRights, refuseDomainController = oldAdmins, oldGroups, oldRights, oldDC
 	})
+	refuseDomainController = func() error { return f.dcErr }
 	readEnableLUA = func() (uint64, uint32, error) { return f.lua, f.luaType, f.luaErr }
 	elevationType = func() (uint32, error) { return f.elevation, f.elevErr }
 	localAccountDomain = func() (*windows.SID, error) {
@@ -95,6 +98,9 @@ func install(t *testing.T) *fake {
 		return out, f.adminsErr
 	}
 	memberGroups = func(n string) ([]*windows.SID, error) {
+		if f.onGroups != nil {
+			f.onGroups()
+		}
 		var out []*windows.SID
 		for _, s := range f.groups {
 			out = append(out, mustSID(t, s))
@@ -180,7 +186,16 @@ func TestCheckAccount(t *testing.T) {
 		{"Everyone given SeImpersonatePrivilege", std, func(f *fake) { f.rights["S-1-1-0"] = []string{"seimpersonateprivilege"} }, ErrPrivileged, "through S-1-1-0"},
 		{"Local account given SeTcbPrivilege", std, func(f *fake) { f.rights["S-1-5-113"] = []string{"SeTcbPrivilege"} }, ErrPrivileged, "SeTcbPrivilege"},
 		{"rights unreadable", std, func(f *fake) { f.rightsErr = errors.New("NTSTATUS 0xc0000022") }, ErrNotChecked, "rights"},
-	} {
+		{"a domain controller", std, func(f *fake) { f.dcErr = errors.New("this computer is a domain controller") }, ErrDomainController, ""},
+		{"renamed while the groups were read", std, func(f *fake) {
+			f.onGroups = func() { f.names[std.SID] = `PC\other`; f.sids[`PC\other`] = std.SID }
+		}, ErrNotChecked, "now named"},
+		{"name given to another account while the groups were read", std, func(f *fake) {
+			f.onGroups = func() { f.sids[std.Name] = "S-1-5-21-1-2-3-1005" }
+		}, ErrNotChecked, "another account"},
+		{"every account's group given SeDebugPrivilege", std, func(f *fake) { f.rights["S-1-5-21-1-2-3-513"] = []string{"SeDebugPrivilege"} }, ErrPrivileged, "through S-1-5-21-1-2-3-513"},
+		{"NTLM Authentication given SeTcbPrivilege", std, func(f *fake) { f.rights["S-1-5-64-10"] = []string{"SeTcbPrivilege"} }, ErrPrivileged, "through S-1-5-64-10"},
+		{"SYSTEM in Administrators", std, func(f *fake) { f.admins = append(f.admins, "S-1-5-18"); f.names["S-1-5-18"] = `NT AUTHORITY\SYSTEM` }, ErrServiceInAdministrators, `NT AUTHORITY\SYSTEM, S-1-5-18`}} {
 		f := install(t)
 		c.edit(f)
 		err := checkAccount(c.m)
@@ -201,7 +216,7 @@ func TestCheckAccount(t *testing.T) {
 	if err := checkAccount(std); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range append([]string{std.SID, "S-1-5-32-545"}, implicitGroups...) {
+	for _, s := range append([]string{std.SID, "S-1-5-32-545", "S-1-5-21-1-2-3-513"}, implicitGroups...) {
 		found := false
 		for _, a := range f.asked {
 			found = found || a == s
@@ -215,7 +230,7 @@ func TestCheckAccount(t *testing.T) {
 // A built-in or well-known group in Administrators makes every account in
 // it an administrator: refused, whichever it is.
 func TestAdministratorsWellKnownMember(t *testing.T) {
-	for _, s := range []string{"S-1-1-0", "S-1-2-0", "S-1-5-4", "S-1-5-11", "S-1-5-113", "S-1-5-114", "S-1-5-32-545", "S-1-5-32-551", "S-1-5-80-1-2-3-4-5", "S-1-16-12288"} {
+	for _, s := range []string{"S-1-1-0", "S-1-2-0", "S-1-5-4", "S-1-5-11", "S-1-5-113", "S-1-5-114", "S-1-5-32-545", "S-1-5-32-551", "S-1-16-12288", "S-1-5-21-1-2-3-513"} {
 		f := install(t)
 		f.admins = append(f.admins, s)
 		if err := checkAccount(std); !errors.Is(err, ErrAdministrator) || !strings.Contains(err.Error(), s) {
@@ -470,6 +485,38 @@ func TestCheckMemberTestUsers(t *testing.T) {
 		}
 		if err := checkAccount(m); err != nil {
 			t.Errorf("after %s was undone: %v", c.name, err)
+		}
+	}
+}
+
+// A service account in Administrators gets its own refusal, naming the
+// entry by name and SID, or by SID when it has no name.
+func TestServiceInAdministrators(t *testing.T) {
+	for _, s := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-80-1-2-3-4-5", "S-1-5-82-1-2-3-4-5", "S-1-5-83-0", "S-1-5-84-0-0-0-0-0", "S-1-5-90-0", "S-1-5-96-0"} {
+		f := install(t)
+		f.admins = append(f.admins, s)
+		err := checkAccount(std)
+		if !errors.Is(err, ErrServiceInAdministrators) || !strings.Contains(err.Error(), s) {
+			t.Errorf("%s in Administrators: %v", s, err)
+		}
+	}
+	for _, s := range []string{"S-1-5-32-544", "S-1-5-21-1-2-3-1002", "S-1-5-17"} {
+		if serviceAccount(mustSID(t, s)) {
+			t.Errorf("%s taken as a service account", s)
+		}
+	}
+}
+
+// Every implicit group named in the comment is checked: the logon-type
+// groups included.
+func TestImplicitGroups(t *testing.T) {
+	for _, s := range []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-14", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545"} {
+		found := false
+		for _, g := range implicitGroups {
+			found = found || g == s
+		}
+		if !found {
+			t.Errorf("%s is not an implicit group", s)
 		}
 	}
 }

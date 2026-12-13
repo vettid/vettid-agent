@@ -42,3 +42,33 @@ func TestRefusal(t *testing.T) {
 		t.Errorf("privileged: %q", got)
 	}
 }
+
+// The refused privileges, listed here apart from the code.
+func TestPrivilegesRefusedList(t *testing.T) {
+	want := []string{"SeDebugPrivilege", "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege",
+		"SeLoadDriverPrivilege", "SeTcbPrivilege", "SeImpersonatePrivilege", "SeCreateTokenPrivilege",
+		"SeAssignPrimaryTokenPrivilege", "SeManageVolumePrivilege", "SeRelabelPrivilege"}
+	if len(PrivilegesRefused) != len(want) {
+		t.Fatalf("%q", PrivilegesRefused)
+	}
+	for i, p := range want {
+		if PrivilegesRefused[i] != p {
+			t.Errorf("%d: %s, want %s", i, PrivilegesRefused[i], p)
+		}
+	}
+}
+
+// The texts of the refusals added with the service accounts, the domain
+// controller and the installer's own identity.
+func TestRefusalMore(t *testing.T) {
+	got := Refusal(fmt.Errorf("%w: NT AUTHORITY\\SYSTEM, S-1-5-18", ErrServiceInAdministrators), "bob")
+	if !strings.HasPrefix(got, `Administrators on this computer holds a service account (NT AUTHORITY\SYSTEM, S-1-5-18), so a program running as that service has every administrator's rights.`) {
+		t.Errorf("service in Administrators: %q", got)
+	}
+	if got := Refusal(fmt.Errorf("%w: x", ErrDomainController), "bob"); !strings.HasPrefix(got, "This computer is a domain controller") {
+		t.Errorf("domain controller: %q", got)
+	}
+	if got := Refusal(ErrNotElevated, "bob"); !strings.Contains(got, "It can't be run as the built-in Administrator or as SYSTEM.") {
+		t.Errorf("not elevated: %q", got)
+	}
+}

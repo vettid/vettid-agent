@@ -77,6 +77,39 @@ func TestAdmit(t *testing.T) {
 	}
 }
 
+// With User Account Control off, or the built-in Administrator as the
+// member, an elevated client's pair and forget are refused
+// (ErrElevationUnproven): elevation proves nothing then. status, the live
+// query and the runner passwords are unchanged, and so are refusals.
+func TestAdmitElevationUnproven(t *testing.T) {
+	for _, weak := range []Identity{{UACOff: true}, {MemberBuiltinAdmin: true}, {UACOff: true, MemberBuiltinAdmin: true}} {
+		admin, both, member := weak, weak, weak
+		admin.ElevatedAdmin, admin.HoldsAdmins = true, true
+		both.Member, both.ElevatedAdmin, both.HoldsAdmins = true, true, true
+		member.Member = true
+		for _, id := range []Identity{admin, both} {
+			for _, op := range []Op{OpPair, OpForget} {
+				if err := Admit(op, id); !errors.Is(err, ErrElevationUnproven) {
+					t.Errorf("Admit(%q, %+v) = %v, want ErrElevationUnproven", op, id, err)
+				}
+			}
+			for _, op := range []Op{OpStatus, OpLive, OpRunners} {
+				if err := Admit(op, id); err != nil {
+					t.Errorf("Admit(%q, %+v) = %v, want allowed", op, id, err)
+				}
+			}
+		}
+		for _, op := range []Op{OpPair, OpForget} {
+			if err := Admit(op, member); !errors.Is(err, ErrNotAllowed) {
+				t.Errorf("Admit(%q, %+v) = %v, want ErrNotAllowed", op, member, err)
+			}
+		}
+		if err := Admit(OpMCP, member); err != nil {
+			t.Errorf("tools for a standard member, %+v: %v", member, err)
+		}
+	}
+}
+
 // The account names of A3.10a (8): the first 8 hexadecimal digits of the
 // SHA-256 of the pairing's name (printf work | sha256sum).
 func TestAccountNames(t *testing.T) {

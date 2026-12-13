@@ -41,6 +41,13 @@ var (
 	// privilege that reaches other accounts' keys (PrivilegesRefused).
 	// (chosen; not in the spec)
 	ErrPrivileged = errors.New("the member holds a privilege that reaches other accounts' keys")
+	// ErrServiceInAdministrators: Administrators holds a service account
+	// (SYSTEM, LOCAL SERVICE, NETWORK SERVICE, an NT SERVICE account...).
+	// (chosen; not in the spec)
+	ErrServiceInAdministrators = errors.New("Administrators holds a service account")
+	// ErrDomainController: this computer is a domain controller, which has
+	// no accounts of its own. (chosen; not in the spec)
+	ErrDomainController = errors.New("this computer is a domain controller")
 )
 
 // PrivilegesRefused are the privileges a member may not hold, itself or
@@ -54,6 +61,10 @@ var PrivilegesRefused = []string{
 	"SeLoadDriverPrivilege",
 	"SeTcbPrivilege",
 	"SeImpersonatePrivilege",
+	"SeCreateTokenPrivilege",
+	"SeAssignPrimaryTokenPrivilege",
+	"SeManageVolumePrivilege",
+	"SeRelabelPrivilege",
 }
 
 // Refusal is the text the installer shows for a refusal of CheckMember
@@ -70,7 +81,15 @@ func Refusal(err error, user string) string {
 		return user + " is an administrator on this computer. The connector's own account protects its keys only from a standard account, so it cannot be installed for this one. Make a standard account for daily use and the agent, and run this again naming it."
 	case errors.Is(err, ErrNotElevated):
 		// (chosen; not in the spec)
-		return "This must be run from a prompt opened with \"Run as administrator\", with User Account Control on. If User Account Control was turned on recently, restart the computer first."
+		// The built-in Administrator and SYSTEM are refused here too: their
+		// tokens are never split by User Account Control.
+		return "This must be run from a prompt opened with \"Run as administrator\" by an administrator account other than the built-in Administrator, with User Account Control on. It can't be run as the built-in Administrator or as SYSTEM. If User Account Control was turned on recently, restart the computer first."
+	case errors.Is(err, ErrServiceInAdministrators):
+		// (chosen; not in the spec)
+		return "Administrators on this computer holds a service account (" + detail(err) + "), so a program running as that service has every administrator's rights. The connector refuses to install while it is there. Remove it from Administrators, and run this again."
+	case errors.Is(err, ErrDomainController):
+		// (chosen; not in the spec)
+		return "This computer is a domain controller, which has no accounts of its own, so the connector can't be installed on it for a local standard account. Install it on a workstation or a member server."
 	case errors.Is(err, ErrPrivileged):
 		// (chosen; not in the spec)
 		return user + " holds a right on this computer that lets a program read or replace other accounts' files (" + detail(err) + "). The connector cannot protect its keys from such an account. Name a standard account with no such right, and run this again."
@@ -93,7 +112,7 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrPrivileged} {
+	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

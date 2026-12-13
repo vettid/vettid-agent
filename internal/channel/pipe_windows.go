@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -565,7 +566,30 @@ func tokenIdentity(tok windows.Token, member, admins *windows.SID) (Identity, er
 		}
 		id.ElevatedAdmin = il >= integrityHigh
 	}
+	id.MemberBuiltinAdmin = builtinAdministrator(member)
+	id.UACOff = !uacInForce()
 	return id, nil
+}
+
+// uacInForce reports whether User Account Control is on: EnableLUA is the
+// DWORD 1. Anything else, a missing value or a read that fails included,
+// is not taken as on. Read again for every client; replaced by tests.
+var uacInForce = func() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	v, typ, err := k.GetIntegerValue("EnableLUA")
+	return err == nil && typ == registry.DWORD && v == 1
+}
+
+// builtinAdministrator reports whether sid is an account domain's RID 500
+// (S-1-5-21-<three>-500): a built-in Administrator.
+func builtinAdministrator(sid *windows.SID) bool {
+	n := sid.SubAuthorityCount()
+	return sid.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && n == 5 &&
+		sid.SubAuthority(0) == 21 && sid.SubAuthority(uint32(n-1)) == 500
 }
 
 func tokenUint32(tok windows.Token, class uint32) (uint32, error) {

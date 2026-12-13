@@ -78,6 +78,14 @@ type Identity struct {
 	// all, enabled or deny-only (an administrator's filtered token under
 	// UAC holds it deny-only).
 	HoldsAdmins bool
+	// UACOff: User Account Control is not in force on this computer, as
+	// the server reads it when it identifies the client (EnableLUA is not
+	// the DWORD 1, or can't be read): then an administrator's every
+	// program runs elevated.
+	UACOff bool
+	// MemberBuiltinAdmin: the member is the built-in Administrator (RID
+	// 500), whose every program runs elevated.
+	MemberBuiltinAdmin bool
 }
 
 // Admit reports whether a client may run op: the member for tools, unless
@@ -101,7 +109,19 @@ func Admit(op Op, id Identity) error {
 		if id.Member || id.ElevatedAdmin {
 			return nil
 		}
-	case OpPair, OpForget, OpLive, OpRunners:
+	case OpPair, OpForget:
+		// An elevated client is judged by its token's integrity, which
+		// means nothing when User Account Control is off or the member is
+		// the built-in Administrator: the member's own programs then run
+		// elevated (AGENT-PLAN §6 A5.5, "the service repeats the EnableLUA
+		// and RID 500 check").
+		if id.ElevatedAdmin && (id.UACOff || id.MemberBuiltinAdmin) {
+			return ErrElevationUnproven
+		}
+		if id.ElevatedAdmin {
+			return nil
+		}
+	case OpLive, OpRunners:
 		if id.ElevatedAdmin {
 			return nil
 		}
@@ -125,6 +145,11 @@ const (
 
 // Errors a client or server sees.
 var (
+	// ErrElevationUnproven: pair or forget from an elevated administrator,
+	// refused because User Account Control is off or the member is the
+	// built-in Administrator, so being elevated proves nothing. The client
+	// learns only not_allowed.
+	ErrElevationUnproven = errors.New("an elevated client can't be told from the member's own programs")
 	// ErrNoService: the channel does not exist (the service is not
 	// running, or is not installed).
 	ErrNoService = errors.New("the connector service is not running")

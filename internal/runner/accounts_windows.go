@@ -581,6 +581,11 @@ func LocalGroups(name string) ([]*windows.SID, error) {
 	return out, nil
 }
 
+// RefuseDomainController is refuseDomainController, for the installer's
+// member check: a domain controller has no local accounts of its own, so
+// no member can be a local standard account there.
+func RefuseDomainController() error { return refuseDomainController() }
+
 // Rights is the account rights and privileges the LSA policy gives sid
 // itself (not through its groups); none when it has no LSA account.
 func Rights(sid *windows.SID) ([]string, error) { return rights(sid) }
