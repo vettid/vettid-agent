@@ -519,10 +519,24 @@ func unchangeable(real string, own int) error {
 // any level is refused. dir must be a clean absolute path. It is the
 // installer's check of the folder it puts the program in (AGENT-PLAN §6
 // A5.5: "every folder up the path checked as the --run-path rule does").
+// The files and links already in dir are checked too (folderEntriesAt), as
+// for a program's folder: the program loads what sits beside it. A path
+// Windows would read as another (a name ending in a dot or a space, a
+// stream after a colon, a short name with a tilde) is refused, so the
+// folder checked is the one the path names when it is written down.
 // It is built for Windows; elsewhere it refuses.
 func AdminOnlyFolders(dir string) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return fmt.Errorf("%q is not a clean absolute path", dir)
+	}
+	rest := strings.TrimPrefix(dir, filepath.VolumeName(dir))
+	if strings.ContainsAny(rest, ":~") {
+		return fmt.Errorf("%q has a colon or a tilde in a name; name the folder by its full name", dir)
+	}
+	for _, name := range strings.Split(rest, string(filepath.Separator)) {
+		if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+			return fmt.Errorf("%q has a name ending in a dot or a space; name the folder by its full name", dir)
+		}
 	}
 	for p, i := dir, 0; ; p, i = filepath.Dir(p), i+1 {
 		if err := adminOnlyAt(p, i > 0); err != nil {
@@ -532,7 +546,7 @@ func AdminOnlyFolders(dir string) error {
 			return fmt.Errorf("%s %w; it must be one only an administrator can change", p, err)
 		}
 		if filepath.Dir(p) == p {
-			return nil
+			return folderEntriesAt(dir)
 		}
 	}
 }

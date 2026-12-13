@@ -31,7 +31,37 @@ var (
 	// isAdministrator reports whether an account is in Administrators,
 	// directly or through another group.
 	isAdministrator = runner.IsAdministrator
+	// localAccountDomain gives the SID of this computer's own accounts.
+	localAccountDomain = func() (*windows.SID, error) {
+		name, err := windows.ComputerName()
+		if err != nil {
+			return nil, err
+		}
+		sid, _, typ, err := windows.LookupSID("", name)
+		if err != nil {
+			return nil, err
+		}
+		if typ != windows.SidTypeDomain {
+			return nil, fmt.Errorf("%q is of type %d, not the computer's accounts", name, typ)
+		}
+		return sid, nil
+	}
 )
+
+// inDomain reports whether sid is an account of domain: domain's
+// sub-authorities followed by exactly one more, the account's RID.
+func inDomain(sid, domain *windows.SID) bool {
+	n, d := sid.SubAuthorityCount(), domain.SubAuthorityCount()
+	if n != d+1 || sid.IdentifierAuthority() != domain.IdentifierAuthority() {
+		return false
+	}
+	for i := uint32(0); i < uint32(d); i++ {
+		if sid.SubAuthority(i) != domain.SubAuthority(i) {
+			return false
+		}
+	}
+	return true
+}
 
 // ResolveMember looks up the account name as given (user, DOMAIN\user or
 // user@domain) and returns its name as Windows gives it back and its SID.
@@ -65,6 +95,9 @@ func ResolveMember(name string) (Member, error) {
 //   - when m is the built-in Administrator (RID 500 of the computer's or a
 //     domain's accounts) or is in Administrators, directly or through
 //     another group (ErrAdministrator): the mode needs a standard member;
+//   - when m is not an account of this computer (ErrNotLocal; chosen, not
+//     in the spec): a domain or Entra ID account's administrator rights
+//     can come through groups the local lookup does not see;
 //   - when its groups can't be read (ErrNotChecked).
 //
 // Other privileged groups (Backup Operators, for example) are not checked:
@@ -83,6 +116,17 @@ func CheckMember(m Member) error {
 	}
 	if builtinAdministrator(sid) {
 		return fmt.Errorf("%w: the built-in Administrator", ErrAdministrator)
+	}
+	// Only an account of this computer: a domain or Entra ID account can
+	// hold administrator rights through groups the local group lookup does
+	// not see (universal groups, another domain's, Entra ID role claims),
+	// so its check could pass an administrator. (chosen; not in the spec)
+	local, err := localAccountDomain()
+	if err != nil {
+		return fmt.Errorf("%w: this computer's accounts: %v", ErrNotChecked, err)
+	}
+	if !inDomain(sid, local) {
+		return fmt.Errorf("%w: %s", ErrNotLocal, m.Name)
 	}
 	admin, err := isAdministrator(m.Name)
 	if err != nil {

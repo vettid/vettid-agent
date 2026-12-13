@@ -15,9 +15,10 @@ import (
 // fakes replaces the registry read and the group check for one test.
 func fakes(t *testing.T, lua func() (uint64, error), admin func(string) (bool, error)) {
 	t.Helper()
-	oldLUA, oldAdmin := readEnableLUA, isAdministrator
+	oldLUA, oldAdmin, oldLocal := readEnableLUA, isAdministrator, localAccountDomain
 	readEnableLUA, isAdministrator = lua, admin
-	t.Cleanup(func() { readEnableLUA, isAdministrator = oldLUA, oldAdmin })
+	localAccountDomain = func() (*windows.SID, error) { return windows.StringToSid("S-1-5-21-1-2-3") }
+	t.Cleanup(func() { readEnableLUA, isAdministrator, localAccountDomain = oldLUA, oldAdmin, oldLocal })
 }
 
 func luaIs(v uint64) func() (uint64, error) { return func() (uint64, error) { return v, nil } }
@@ -64,6 +65,27 @@ func TestCheckMember(t *testing.T) {
 	fakes(t, luaIs(1), adminIs(false))
 	if err := CheckMember(Member{Name: `PC\x`, SID: "not a SID"}); !errors.Is(err, ErrNotChecked) {
 		t.Errorf("a bad SID: %v", err)
+	}
+
+	// Only this computer's accounts: a domain account, an Entra ID account
+	// and a SID one level off are refused before their groups are read; a
+	// domain's RID 500 is still an administrator.
+	fakes(t, luaIs(1), func(string) (bool, error) {
+		t.Error("groups read for an account not of this computer")
+		return false, nil
+	})
+	for _, s := range []string{"S-1-5-21-1-2-4-1001", "S-1-5-21-9-2-3-1001", "S-1-12-1-1-2-3-4", "S-1-5-21-1-2-3-1001-7", "S-1-5-21-1-2-1001"} {
+		if err := CheckMember(Member{Name: `DOM\bob`, SID: s}); !errors.Is(err, ErrNotLocal) {
+			t.Errorf("%s: %v, want ErrNotLocal", s, err)
+		}
+	}
+	if err := CheckMember(Member{Name: `DOM\Administrator`, SID: "S-1-5-21-7-8-9-500"}); !errors.Is(err, ErrAdministrator) {
+		t.Errorf("a domain's RID 500: %v", err)
+	}
+	fakes(t, luaIs(1), adminIs(false))
+	localAccountDomain = func() (*windows.SID, error) { return nil, windows.ERROR_ACCESS_DENIED }
+	if err := CheckMember(std); !errors.Is(err, ErrNotChecked) {
+		t.Errorf("the computer's accounts unreadable: %v", err)
 	}
 }
 
@@ -134,9 +156,23 @@ func TestCheckMemberReal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	admin, err := runner.IsAdministrator(m.Name)
+	// The expected answer comes from this process's token, not from the
+	// group lookup under test: Administrators is among its groups (deny
+	// only when not elevated) exactly when the account is in it.
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 	if err != nil {
 		t.Fatal(err)
+	}
+	groups, err := windows.GetCurrentProcessToken().GetTokenGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := false
+	for _, g := range groups.AllGroups() {
+		admin = admin || g.Sid.Equals(admins)
+	}
+	if got, err := runner.IsAdministrator(m.Name); err != nil || got != admin {
+		t.Errorf("runner.IsAdministrator(%s) = %v, %v; the token says %v", m.Name, got, err, admin)
 	}
 	err = CheckMember(m)
 	switch {
@@ -144,7 +180,7 @@ func TestCheckMemberReal(t *testing.T) {
 		if !errors.Is(err, ErrUACOff) {
 			t.Errorf("UAC is off here, but: %v", err)
 		}
-	case admin || builtinAdministrator(u.User.Sid):
+	case admin || strings.HasSuffix(u.User.Sid.String(), "-500"):
 		if !errors.Is(err, ErrAdministrator) {
 			t.Errorf("%s is an administrator, but: %v", m.Name, err)
 		}

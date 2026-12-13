@@ -32,4 +32,7 @@ func TestRefusal(t *testing.T) {
 	if got := Refusal(fmt.Errorf("%w: no account %q", ErrNotUser, "bob"), "bob"); !strings.HasPrefix(got, "bob is not a user account on this computer.") {
 		t.Errorf("not a user: %q", got)
 	}
+	if got := Refusal(fmt.Errorf("%w: DOM\\bob", ErrNotLocal), "DOM\\bob"); !strings.HasPrefix(got, "DOM\\bob is a domain or work account.") || !strings.Contains(got, "local standard account") {
+		t.Errorf("not local: %q", got)
+	}
 }

@@ -95,8 +95,13 @@ func TestServiceRulesRefusal(t *testing.T) {
 // the level; a path that is not clean and absolute is refused unchecked.
 func TestAdminOnlyFolders(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "VettID", "work")
-	oldRules, oldAt, oldW := serviceRules.Load(), adminOnlyAt, writableAt
-	t.Cleanup(func() { serviceRules.Store(oldRules); adminOnlyAt = oldAt; writableAt = oldW })
+	oldRules, oldAt, oldW, oldEntries := serviceRules.Load(), adminOnlyAt, writableAt, folderEntriesAt
+	t.Cleanup(func() {
+		serviceRules.Store(oldRules)
+		adminOnlyAt, writableAt, folderEntriesAt = oldAt, oldW, oldEntries
+	})
+	var listed []string
+	folderEntriesAt = func(d string) error { listed = append(listed, d); return nil }
 	serviceRules.Store(false)
 	writableAt = func(string, bool) (bool, error) {
 		t.Fatal("the token check was used")
@@ -124,6 +129,15 @@ func TestAdminOnlyFolders(t *testing.T) {
 	if serviceRules.Load() {
 		t.Fatal("AdminOnlyFolders set the service rules")
 	}
+	// The files already in the folder are checked, after the walk.
+	if len(listed) != 1 || listed[0] != dir {
+		t.Fatalf("entries checked in %q", listed)
+	}
+	folderEntriesAt = func(string) error { return errors.New("helper.dll is owned by S-1-5-21-1") }
+	if err := AdminOnlyFolders(dir); err == nil || !strings.Contains(err.Error(), "helper.dll") {
+		t.Fatalf("a file in the folder: %v", err)
+	}
+	folderEntriesAt = func(string) error { return nil }
 
 	adminOnlyAt = func(p string, _ bool) error {
 		if p == filepath.Dir(dir) {
@@ -148,6 +162,13 @@ func TestAdminOnlyFolders(t *testing.T) {
 	adminOnlyAt = func(string, bool) error { t.Fatal("checked a bad path"); return nil }
 	for _, bad := range []string{"relative", dir + string(filepath.Separator), filepath.Join(dir, "..", "work") + string(filepath.Separator) + "."} {
 		if err := AdminOnlyFolders(bad); err == nil || !strings.Contains(err.Error(), "clean absolute") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	// Names Windows reads as another folder are refused unchecked.
+	for _, bad := range []string{dir + ".", dir + " ", filepath.Join(dir, "x.", "y"), filepath.Join(dir, "a ", "b"),
+		dir + "::$INDEX_ALLOCATION", filepath.Join(filepath.Dir(dir), "VETTID~1", "work")} {
+		if err := AdminOnlyFolders(bad); err == nil || !strings.Contains(err.Error(), "full name") {
 			t.Errorf("%q: %v", bad, err)
 		}
 	}
