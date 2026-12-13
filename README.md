@@ -14,27 +14,31 @@ output**: the MCP client (an IDE assistant or an agent framework) starts
 it. There is no daemon, no local socket and no network listener; the
 only network traffic goes to the vault's relay.
 
-## Status: being rebuilt
+## Status: beta
 
-The 2026-05 connector, written for the retired vettid.dev service, has
-been removed. Its last state is kept at the tag `legacy-v1-final` and on
-the branch `legacy/v1`; its old releases do not work with the current
-vault.
+The connector has been rebuilt for the current vault and is in beta, with
+staging vaults only. The work follows the agent connector plan,
+[AGENT-PLAN](https://github.com/vettid/vettid.org/blob/master/docs/AGENT-PLAN.md).
 
-The rebuild follows the agent connector plan,
-[AGENT-PLAN](https://github.com/vettid/vettid.org/blob/master/docs/AGENT-PLAN.md),
-in small phases. Today the binary has `pair`, `version`, `status` and
-`mcp` (the MCP server with the five LEASH tools); `forget` is listed as
-not yet available. Running programs and opening proxies with a secret
-are not available yet: they will need the connector installed as a
-service in an account of its own (below, "The connector in its own
-account").
+**It needs a staging vault**, and the staging VettID app to pair it. Only
+vaults whose release channel lists the optional `leash` feature answer
+agent pairing. Staging images list it; production does not yet, so no
+production vault can pair a connector until a production release lists
+`leash`.
 
-**It needs a staging vault.** Only vaults whose release channel lists the
-optional `leash` feature answer agent pairing. Staging images list it;
-production does not yet, so no production vault can pair a connector
-until a production release lists `leash`. Until the phone app can pair
-agents, development runs against vettid-vault's local dev stack.
+**What works:** `pair`, `status`, `version` and `mcp` (the MCP server with
+the five LEASH tools).
+
+**Not available yet:** running programs and opening proxies with a
+secret. They will need the connector installed as a service in an account
+of its own (below, "The connector in its own account"). `forget` works
+only with that service, so not yet either.
+
+**No release of the rebuilt connector is published yet:** build it from
+source (below). The May 2026 releases are the earlier connector, written
+for the retired vettid.dev service, and do not work with the current
+vault. Its last state is kept at the tag `legacy-v1-final` and on the
+branch `legacy/v1`.
 
 ## Build and test
 
