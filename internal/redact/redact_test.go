@@ -164,8 +164,10 @@ func TestRedactMaxFinalLimit(t *testing.T) {
 	}
 }
 
-// The check made after each mark keeps a result that ends in a mark
-// exactly at the limit, and stops one a byte past it.
+// A result that ends in a mark exactly at the limit is kept: the check
+// made after each mark lets it through. One a byte past it is stopped;
+// which check stops it (after the mark, or at the end) does not show in
+// the result, only in how early the work stops.
 func TestRedactMaxLimitAtMark(t *testing.T) {
 	set := NewSet([]byte("x"))
 	data := []byte("ab x")
