@@ -75,8 +75,14 @@ func (d *folder) check(path string) error {
 	// the folder's final path (an 8.3 short name, a SUBST or mapped
 	// drive, a folder-mounted volume, another case) is refused; the stub
 	// resolves the chosen folder to its final path when it is chosen.
+	// The refusal is ErrLinkInPath when a link is now found in the path
+	// (one swapped in after the check by path), ErrNotFinalPath otherwise;
+	// either way nothing is written.
 	if final != path {
-		return fmt.Errorf("%w: %q is reached as %q", ErrLinkInPath, path, final)
+		if err := noLinkIn(path); errors.Is(err, ErrLinkInPath) {
+			return fmt.Errorf("%w: %q is reached as %q", ErrLinkInPath, path, final)
+		}
+		return fmt.Errorf("%w: %q is reached as %q", ErrNotFinalPath, path, final)
 	}
 	return nil
 }

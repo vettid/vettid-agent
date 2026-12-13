@@ -16,6 +16,13 @@ const maxSuffix = 99
 // ErrLinkInPath: the output folder, or a folder above it, is a link.
 var ErrLinkInPath = errors.New("the output folder's path holds a link")
 
+// ErrNotFinalPath: the output folder was named by a path other than its
+// final path, with no link found in it (another case, an 8.3 short name,
+// a \\?\ prefix, a SUBST or mapped drive, a folder-mounted volume). It is
+// refused like a link, and kept apart so the caller can say plainly to
+// choose the folder again.
+var ErrNotFinalPath = errors.New("the output folder is not named by its final path")
+
 // errExist: the name is taken (WriteNew tries the next).
 var errExist = errors.New("the name is taken")
 

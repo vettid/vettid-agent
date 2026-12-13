@@ -2,7 +2,7 @@
 
 // Command setreparse is a test helper for the end-to-end tests of the
 // copy-back (AGENT-PLAN A3.10d): run as a slot's runner, it tries to turn
-// an existing empty folder into a mount point (a junction) to another
+// an existing empty folder into a mount point to another
 // folder, with FSCTL_SET_REPARSE_POINT, and prints REPARSE-SET or
 // REPARSE-REFUSED with the reason. It is built only by the test.
 package main

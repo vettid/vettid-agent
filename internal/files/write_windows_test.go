@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 // A folder that is a junction, or lies under one, is refused (a junction
@@ -95,18 +97,45 @@ func TestWriteNewParentSwappedBeforeOpen(t *testing.T) {
 	}
 }
 
-// The final path is compared exactly: the folder named in another case
-// is refused, and nothing is written.
-func TestWriteNewOtherCase(t *testing.T) {
+// The final path is compared exactly: the folder named in another case,
+// by its 8.3 short name or with a \\?\ prefix is refused as
+// ErrNotFinalPath (no link in it), and nothing is written.
+func TestWriteNewNotFinalPath(t *testing.T) {
 	base := realDir(t)
-	dst := filepath.Join(base, "dst")
+	dst := filepath.Join(base, "a long folder name")
 	if err := os.Mkdir(dst, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := WriteNew(filepath.Join(base, "DST"), "out.txt", []byte("x")); !errors.Is(err, ErrLinkInPath) {
-		t.Errorf("the folder in another case: %q, %v", n, err)
+	paths := map[string]string{
+		"another case": filepath.Join(base, "A LONG FOLDER NAME"),
+		`\\?\`:         `\\?\` + dst,
+	}
+	if short, err := shortName(dst); err != nil || short == dst {
+		t.Logf("no 8.3 name for the folder (%q, %v): that case is not run", short, err)
+	} else {
+		paths["an 8.3 name"] = short
+	}
+	for what, p := range paths {
+		n, err := WriteNew(p, "out.txt", []byte("x"))
+		if !errors.Is(err, ErrNotFinalPath) || errors.Is(err, ErrLinkInPath) {
+			t.Errorf("%s (%q): %q, %v; want ErrNotFinalPath alone", what, p, n, err)
+		}
 	}
 	if es, _ := os.ReadDir(dst); len(es) != 0 {
 		t.Errorf("written: %d files", len(es))
 	}
+}
+
+// shortName is p's 8.3 short path (p itself where the volume makes none).
+func shortName(p string) (string, error) {
+	u, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return "", err
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetShortPathName(u, &buf[0], uint32(len(buf)))
+	if err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(buf[:n]), nil
 }
