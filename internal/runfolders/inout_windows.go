@@ -69,7 +69,7 @@ func writeAll(h windows.Handle, b []byte) error {
 // the run's job is confirmed empty and closed, so no process of the run
 // can change them meanwhile. Each element of the path is opened without
 // following a link; if work or work\out itself is a reparse point (a run
-// could turn either into a junction), nothing is read and every output is
+// could turn either into a mount point), nothing is read and every output is
 // files.ReasonLink. Each output, opened relative to work\out, never
 // through a link, is copied only if it is a regular file, not a reparse
 // point, with a link count of 1, owned by runner (the slot's runner SID),

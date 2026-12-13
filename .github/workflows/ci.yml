@@ -232,7 +232,7 @@ jobs:
           # Files handed in and out (A3.10d): the names, caps and sizes,
           # the redaction, and the stub's writer over links.
           go test -count=1 -v ./internal/files ./internal/redact | tee "$RUNNER_TEMP/files.txt"
-          for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction TestWriteNewRefusals TestWriteNewSwappedAfterOpen TestWriteNewParentSwappedBeforeOpen TestWriteNewNotCleanAbsolute TestWriteNewLastSuffix TestWriteNewOtherCase \
+          for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction TestWriteNewRefusals TestWriteNewSwappedAfterOpen TestWriteNewParentSwappedBeforeOpen TestWriteNewNotCleanAbsolute TestWriteNewLastSuffix TestWriteNewNotFinalPath \
                    TestKey TestRedactOutputsCaps TestRedactOutputsClears TestRedactOutputsTotal TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax TestRedactMaxFinalLimit TestClear; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/files.txt" || { echo "::error::$t did not pass"; exit 1; }
           done

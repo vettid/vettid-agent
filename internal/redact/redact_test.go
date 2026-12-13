@@ -164,6 +164,49 @@ func TestRedactMaxFinalLimit(t *testing.T) {
 	}
 }
 
+// The check made after each mark keeps a result that ends in a mark
+// exactly at the limit, and stops one a byte past it.
+func TestRedactMaxLimitAtMark(t *testing.T) {
+	set := NewSet([]byte("x"))
+	data := []byte("ab x")
+	want := "ab " + Mark
+	out, found, err := set.RedactMax(data, len(want))
+	if err != nil || !found || string(out) != want {
+		t.Errorf("a mark ending exactly at the limit: %q, %v, %v", out, found, err)
+	}
+	if out, _, err := set.RedactMax(data, len(want)-1); !errors.Is(err, ErrTooLong) || out != nil {
+		t.Errorf("a mark ending a byte past the limit: %q, %v", out, err)
+	}
+}
+
+// Every hex digit of a `\uXXXX` escape matches in either case, the first
+// two included. Go writes no escape with a letter there, so the form is
+// built directly.
+func TestJSONFormEscapeDigitsFolded(t *testing.T) {
+	f := jsonForm(`a\uabcd`, false, false)
+	if string(f.b) != `a\uABCD` {
+		t.Fatalf("the form: %q", f.b)
+	}
+	wantFold := []bool{false, false, false, true, true, true, true}
+	if fmt.Sprint(f.fold) != fmt.Sprint(wantFold) {
+		t.Errorf("the digits folded: %v, want %v", f.fold, wantFold)
+	}
+	for _, s := range []string{`a\uabcd`, `a\uABCD`, `a\uaBcD`, `a\uAbcd`, `a\uaBCD`} {
+		if !f.match([]byte(s)) {
+			t.Errorf("%q not matched", s)
+		}
+	}
+	for _, s := range []string{`A\uabcd`, `a\Uabcd`, `a\uabce`} {
+		if f.match([]byte(s)) {
+			t.Errorf("%q matched", s)
+		}
+	}
+	// A short escape written long folds its four digits the same way.
+	if l := jsonForm(`\n`, true, false); string(l.b) != `\u000A` || fmt.Sprint(l.fold) != fmt.Sprint(wantFold[1:]) {
+		t.Errorf("a short escape written long: %q, %v", l.b, l.fold)
+	}
+}
+
 // Clear overwrites each form's bytes and empties the set: each half alone
 // is seen (the copies a set held are zero; a cleared set finds nothing,
 // not even in zero bytes).

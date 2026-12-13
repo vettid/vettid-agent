@@ -152,7 +152,7 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 	}
 	b, _ := json.Marshal(a.Outputs)
 	if bytes.Contains(b, []byte(`"copied":true`)) {
-		t.Errorf("an output copied through the junction: %s", b)
+		t.Errorf("an output copied through the mount point: %s", b)
 	}
 
 	// The state is intact: the slots are free and a run still signs on
