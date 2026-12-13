@@ -94,7 +94,13 @@ func TestServiceRulesRefusal(t *testing.T) {
 // folder above it with the parent rule, up to the root; a refusal names
 // the level; a path that is not clean and absolute is refused unchecked.
 func TestAdminOnlyFolders(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "VettID", "work")
+	// The temporary folder by its full name: a CI runner's may hold a
+	// short name (RUNNER~1), which AdminOnlyFolders refuses.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "VettID", "work")
 	oldRules, oldAt, oldW, oldEntries := serviceRules.Load(), adminOnlyAt, writableAt, folderEntriesAt
 	t.Cleanup(func() {
 		serviceRules.Store(oldRules)
@@ -145,7 +151,7 @@ func TestAdminOnlyFolders(t *testing.T) {
 		}
 		return nil
 	}
-	err := AdminOnlyFolders(dir)
+	err = AdminOnlyFolders(dir)
 	if err == nil || !strings.Contains(err.Error(), "its folder "+filepath.Dir(dir)+" can be changed by S-1-5-32-545") {
 		t.Fatalf("a parent others can replace: %v", err)
 	}

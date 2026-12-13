@@ -104,7 +104,12 @@ func TestAdminOnlyFoldersOnDisk(t *testing.T) {
 			t.Errorf("%s: %v", ok, err)
 		}
 	}
-	own := t.TempDir()
+	// By its full name: a CI runner's temporary folder may hold a short
+	// name (RUNNER~1), which AdminOnlyFolders refuses.
+	own, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := AdminOnlyFolders(own); err == nil || !strings.HasPrefix(err.Error(), own+" ") ||
 		!(strings.Contains(err.Error(), "is owned by") || strings.Contains(err.Error(), "can be changed by")) {
 		t.Errorf("the user's own folder: %v", err)
