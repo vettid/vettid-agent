@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc/mgr"
 )
 
 // A shared folder: administrator-only, owned by Administrators, SYSTEM or
@@ -30,6 +32,8 @@ func TestSharedFolderAccess(t *testing.T) {
 		{"a service may make its state folder", "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;;0x1200ad;;;" + svc + ")", true, true},
 		{"not in VettID itself", "O:BAD:P(A;OICI;FA;;;BA)(A;;0x1200ad;;;" + svc + ")", false, false},
 		{"a service may not add files", "O:BAD:P(A;OICI;FA;;;BA)(A;;0x1200af;;;" + svc + ")", true, false},
+		{"a service's entry may not be inherited", "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;0x1200ad;;;" + svc + ")", true, false},
+		{"nor apply only to what is made in it", "O:BAD:P(A;OICI;FA;;;BA)(A;;0x1200ad;;;" + svc + ")(A;OICIIO;0x1200a9;;;" + svc + ")", true, false},
 		{"ALL SERVICES may not make folders", "O:BAD:P(A;OICI;FA;;;BA)(A;;0x1200ad;;;S-1-5-80-0)", true, false},
 		{"Users may not make folders", "O:BAD:P(A;OICI;FA;;;BA)(A;;0x1200ad;;;BU)", true, false},
 		{"Users may not add files", "O:BAD:P(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)", false, false},
@@ -205,6 +209,9 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 		knownFolder, configPath, serviceExists, eventSourceExists, installSteps, accountLeftovers = oldKnown, oldCfg, oldSvc, oldSrc, oldSteps, oldLeft
 	})
 	accountLeftovers = func(string) (string, error) { return "", nil }
+	oldLock := installLock
+	t.Cleanup(func() { installLock = oldLock })
+	installLock = func() (func(), error) { return func() {}, nil }
 	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return pf, nil }
 	configPath = func(n string) (string, error) { return filepath.Join(pd, "VettID", "agent", n+".json"), nil }
 	serviceExists = func(string) (bool, error) { return false, nil }
@@ -410,5 +417,100 @@ func TestAccountLeftovers(t *testing.T) {
 	}
 	if left, err := realAccountLeftovers(name); err != nil || !strings.Contains(left, "a profile folder of the service's account") {
 		t.Errorf("a profile folder: %q, %v", left, err)
+	}
+}
+
+// The configuration file: Administrators and SYSTEM change it, the member
+// and the service's account read it, and no one else has an entry.
+func TestConfigSDDL(t *testing.T) {
+	const member, service = "S-1-5-21-1-2-3-1001", "S-1-5-80-1-2-3-4-5"
+	sd, err := windows.SecurityDescriptorFromString(configSDDL(member, service))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner, _, _ := sd.Owner(); owner == nil || !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		t.Errorf("owner %v", owner)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]uint32{}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			t.Fatal(err)
+		}
+		got[(*windows.SID)(unsafe.Pointer(&ace.SidStart)).String()] = uint32(ace.Mask)
+	}
+	const all, read = 0x1f01ff, 0x120089
+	want := map[string]uint32{"S-1-5-32-544": all, "S-1-5-18": all, member: read, service: read}
+	if len(got) != len(want) {
+		t.Fatalf("entries %v, want %v", got, want)
+	}
+	for sid, m := range want {
+		if got[sid] != m {
+			t.Errorf("%s: %#x, want %#x", sid, got[sid], m)
+		}
+	}
+}
+
+// Three restarts, then nothing: Windows repeats the last action for every
+// failure after the list.
+func TestRecoveryActions(t *testing.T) {
+	if len(RecoveryActions) != 4 || RecoveryResetSeconds != 60 {
+		t.Fatalf("%+v, reset %d", RecoveryActions, RecoveryResetSeconds)
+	}
+	for i, a := range RecoveryActions[:3] {
+		if a.Type != mgr.ServiceRestart || a.Delay != time.Second {
+			t.Errorf("action %d: %+v", i, a)
+		}
+	}
+	if last := RecoveryActions[3]; last.Type != mgr.NoAction {
+		t.Errorf("the last action %+v, want none", last)
+	}
+}
+
+// realSteps' order: the program, the shared folders, the configuration,
+// the event source, the service, then its account's LSA grant (undone
+// first, before the service is deleted), then the service's handle closed.
+func TestRealStepsOrder(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := filepath.Join(dir, "vettid-agent.exe")
+	if err := os.WriteFile(prog, []byte("program"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in := Installed{Service: "vettid-agent-work", ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: `C:\PF\VettID\work`,
+		Program: `C:\PF\VettID\work\vettid-agent.exe`, Config: `C:\PD\VettID\agent\work.json`}
+	steps, err := realSteps(Options{Name: "work", Member: Member{SID: "S-1-5-21-1-2-3-1001"}, Program: prog}, &in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"the program folder ", "the shared folder ", "the configuration file ", "the event source ",
+		"the service ", "the service account's privilege ", "closing the service"}
+	if len(steps) != len(want) {
+		t.Fatalf("%d steps, want %d", len(steps), len(want))
+	}
+	for i, s := range steps {
+		if !strings.HasPrefix(s.what, want[i]) || (s.undo == nil) != (i == len(want)-1) {
+			t.Errorf("step %d: %q (undo %v), want %q", i, s.what, s.undo != nil, want[i])
+		}
+	}
+	if _, err := realSteps(Options{Name: "work", Program: filepath.Join(dir, "missing.exe")}, &in); !errors.Is(err, ErrInstallFailed) {
+		t.Errorf("a missing program: %v", err)
+	}
+}
+
+func TestWithCleanup(t *testing.T) {
+	base := errors.New("refused")
+	if got := withCleanup(base, nil); got != base {
+		t.Errorf("no cleanup error: %v", got)
+	}
+	got := withCleanup(base, errors.New("in use"))
+	if !errors.Is(got, base) || got.Error() != "refused; and its own part could not all be undone, so it is left: in use" {
+		t.Errorf("%v", got)
 	}
 }

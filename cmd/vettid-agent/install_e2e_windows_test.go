@@ -94,9 +94,23 @@ func TestInstallEndToEnd(t *testing.T) {
 		if want := []string{"SeAssignPrimaryTokenPrivilege", "SeChangeNotifyPrivilege"}; !slices.Equal(privs, want) {
 			t.Errorf("required privileges %v, want %v", privs, want)
 		}
+		// Three restarts a second apart, then nothing, the count reset
+		// after a minute with no failure.
 		ra, err := s.RecoveryActions()
-		if err != nil || len(ra) != 3 || ra[0].Type != mgr.ServiceRestart {
-			t.Errorf("recovery actions %+v, %v", ra, err)
+		if err != nil || len(ra) != 4 {
+			t.Fatalf("recovery actions %+v, %v", ra, err)
+		}
+		for i, a := range ra {
+			want := mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: time.Second}
+			if i == 3 {
+				want = mgr.RecoveryAction{Type: mgr.NoAction}
+			}
+			if a != want {
+				t.Errorf("recovery action %d: %+v, want %+v", i, a, want)
+			}
+		}
+		if reset, err := s.ResetPeriod(); err != nil || reset != 60 {
+			t.Errorf("reset period %d, %v", reset, err)
 		}
 	})
 
@@ -149,9 +163,37 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("the configuration: %+v, %v", c, err)
 		}
 		cfg, _ := channel.ConfigPath(n)
+		// The configuration: the member and the service's account read
+		// it; Users have no entry.
+		csd, err := windows.GetNamedSecurityInfo(cfg, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+		if err != nil || !strings.HasPrefix(csd.String(), "O:BAD:P") || strings.Contains(csd.String(), ";;;BU)") ||
+			!strings.Contains(csd.String(), ";;;"+member.sid.String()+")") || !strings.Contains(csd.String(), ";;;"+svcSID+")") {
+			t.Errorf("the configuration's access: %v, %v", csd, err)
+		}
+		// The shared folders: owned by Administrators, protected, with
+		// Administrators' and SYSTEM's full entries and Users' read; the
+		// agent folder also gives the service's account its entry, on that
+		// folder only.
+		for _, d := range []string{filepath.Dir(filepath.Dir(cfg)), filepath.Dir(cfg)} {
+			sd, err := windows.GetNamedSecurityInfo(d, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Fatalf("%s: %v", d, err)
+			}
+			s := sd.String()
+			t.Logf("%s: %s", d, s)
+			for _, e := range []string{"O:BAD:P", "(A;OICI;FA;;;BA)", "(A;OICI;FA;;;SY)", "(A;OICI;0x1200a9;;;BU)"} {
+				if !strings.Contains(s, e) {
+					t.Errorf("%s lacks %s: %s", d, e, s)
+				}
+			}
+		}
 		sd, err := windows.GetNamedSecurityInfo(filepath.Dir(cfg), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-		if err != nil || !strings.Contains(sd.String(), ";;;"+svcSID+")") {
+		if err != nil || !strings.Contains(sd.String(), "(A;;0x1200ad;;;"+svcSID+")") {
 			t.Errorf("the agent folder gives the service's account nothing: %v, %v", sd, err)
+		}
+		// The event source.
+		if out, err := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name).CombinedOutput(); err != nil {
+			t.Errorf("the event source: %v: %s", err, out)
 		}
 	})
 
@@ -219,23 +261,34 @@ func TestInstallEndToEnd(t *testing.T) {
 
 	// The first pairing's service made its state folder in the agent
 	// folder when it started; the agent folder's entry for the second
-	// pairing's account is added beside it, and the first's is kept.
-	t.Run("a second pairing installs beside the first", func(t *testing.T) {
+	// pairings' accounts are added beside it, and the first's is kept.
+	t.Run("two more pairings install beside the first, at once", func(t *testing.T) {
 		cfg, _ := channel.ConfigPath(n)
 		if _, err := os.Lstat(filepath.Join(filepath.Dir(cfg), n)); err != nil {
 			t.Logf("the first pairing's state folder: %v", err)
 		}
-		n2 := "inst" + randomHex(4)
-		rc, out, errOut := runAs(t, nil, "install", "--name", n2, "--member", member.name, "--yes")
-		t.Cleanup(func() { uninstallForTest(t, n2) })
-		if rc != 0 {
-			t.Fatalf("install: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		// Two more, at once: the install lock keeps each from losing the
+		// other's entry.
+		names := []string{"inst" + randomHex(4), "inst" + randomHex(4)}
+		errs := make(chan error, len(names))
+		for _, nn := range names {
+			t.Cleanup(func() { uninstallForTest(t, nn) })
+			go func() {
+				_, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
+					Program: filepath.Join(src, "vettid-agent.exe")})
+				errs <- err
+			}()
+		}
+		for range names {
+			if err := <-errs; err != nil {
+				t.Errorf("install: %v", err)
+			}
 		}
 		sd, err := windows.GetNamedSecurityInfo(filepath.Dir(cfg), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, sid := range []string{svcSID, channel.ServiceSID(channel.ServiceName(n2))} {
+		for _, sid := range []string{svcSID, channel.ServiceSID(channel.ServiceName(names[0])), channel.ServiceSID(channel.ServiceName(names[1]))} {
 			if !strings.Contains(sd.String(), ";;;"+sid+")") {
 				t.Errorf("the agent folder has no entry for %s: %s", sid, sd.String())
 			}
