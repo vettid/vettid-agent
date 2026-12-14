@@ -106,6 +106,14 @@ func (p *Passwords) Set(pws [][]byte) error {
 	return nil
 }
 
+// Flush flushes the stored generation again (after a Set that returned
+// runfolders.ErrNotDurable): nil once it is known to be durable.
+func (p *Passwords) Flush() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.store.Flush(passwordsFile)
+}
+
 // read reads passwordsFile: nil when there is none. A file that is not
 // byte for byte one this store writes is an error.
 func (p *Passwords) read() (*passwordsRecord, bool, error) {

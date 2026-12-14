@@ -130,6 +130,25 @@ func TestOpenSlots(t *testing.T) {
 	if got := joined(ss); !strings.Contains(got, "no runner passwords are stored yet") {
 		t.Errorf("after the write, before a restart, the slots: %q", got)
 	}
+	// Written but not known to be durable: not known while a flush
+	// fails; stored once one succeeds, and from then on.
+	origFlush := flushPasswords
+	t.Cleanup(func() { flushPasswords = origFlush })
+	flushes := 0
+	flushPasswords = func(*runslots.Passwords) error { flushes++; return errors.New("a disk error") }
+	ss.notDurable.Store(true)
+	if stored, err := ss.runnersStored(); err == nil || stored || !strings.Contains(err.Error(), "a disk error") {
+		t.Errorf("not durable, the flush failing: stored %v, %v", stored, err)
+	}
+	flushPasswords = origFlush
+	for i := 0; i < 2; i++ {
+		if stored, err := ss.runnersStored(); err != nil || !stored {
+			t.Errorf("not durable, flushed (%d): stored %v, %v", i, stored, err)
+		}
+	}
+	if flushes != 1 || ss.notDurable.Load() {
+		t.Errorf("flushes %d, still not durable %v", flushes, ss.notDurable.Load())
+	}
 	h := hostWithSlots(filepath.Join(dir, "state"), channel.ServiceConfig{}, testLog, ss)
 	if sl, ok := h.Slots.(slotsLive); !ok || sl.s != ss.slots || h.SetRunners == nil || h.RunnersStored == nil || h.SlotLines == nil {
 		t.Errorf("the host: slots %#v, runners op %v, status lines %v", h.Slots, h.SetRunners != nil, h.SlotLines != nil)

@@ -1069,3 +1069,32 @@ func TestStoreWriteFlushFails(t *testing.T) {
 		}
 	}
 }
+
+// Flush flushes a file again: nil when it can, the flush's error when
+// not, and an error for a file not there.
+func TestStoreFlush(t *testing.T) {
+	s, err := OpenPrivateStore(filepath.Join(t.TempDir(), "runners"), selfSID(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Write("f", []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush("f"); err != nil {
+		t.Errorf("Flush: %v", err)
+	}
+	old := flushFile
+	t.Cleanup(func() { flushFile = old })
+	flushFile = func(windows.Handle) error { return windows.ERROR_IO_DEVICE }
+	if err := s.Flush("f"); !errors.Is(err, windows.ERROR_IO_DEVICE) {
+		t.Errorf("Flush failing: %v", err)
+	}
+	flushFile = old
+	if err := s.Flush("missing"); err == nil {
+		t.Error("Flush of a missing file: no error")
+	}
+	if b, err := s.Read("f"); err != nil || string(b) != "data" {
+		t.Errorf("after the flushes: %q, %v", b, err)
+	}
+}

@@ -479,7 +479,7 @@ func runSteps(steps []step) error {
 					left = append(left, steps[j].what)
 				}
 			}
-			return fmt.Errorf("%w: %s: %v; nothing was undone, since %s, so these are left: %s", ErrInstallFailed, s.what, keep.err, keep.why, strings.Join(left, "; "))
+			return fmt.Errorf("%w: %s: %v; nothing was undone, since %s, so these are left: %s", ErrInstallKept, s.what, keep.err, keep.why, strings.Join(left, "; "))
 		}
 		var left []string
 		for j := i - 1; j >= 0; j-- {
@@ -772,7 +772,18 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 	if o.SendRunners != nil {
 		steps = append(steps, step{
 			what: "starting the service " + in.Service,
-			do:   func() error { return serviceStart(in) },
+			do: func() error {
+				// On the handle the install holds: no reconnect that could
+				// fail with the service's state unknown.
+				err := serviceStart(in, service)
+				// Kept: no later step closes the handle, so it is closed
+				// here.
+				var keep *keepError
+				if errors.As(err, &keep) {
+					windows.CloseServiceHandle(service)
+				}
+				return err
+			},
 		})
 	}
 	steps = append(steps, step{
@@ -1275,18 +1286,24 @@ var serviceWait = 30 * time.Second
 // started. If it does not run, it is stopped, and a state folder its
 // start made is named as left (only SYSTEM and the service can open it;
 // an install of the name is refused while it is there).
-func realServiceStart(in *Installed) error {
-	m, err := mgr.Connect()
-	if err != nil {
-		return fmt.Errorf("the service manager: %w", err)
+//
+// held is the install's own open handle to the service, used as it is
+// and left open (0: the service is opened here, for the re-ask after a
+// lost answer, which comes after the install closed its handle).
+func realServiceStart(in *Installed, held windows.Handle) error {
+	s := &mgr.Service{Name: in.Service, Handle: held}
+	if held == 0 {
+		m, err := mgr.Connect()
+		if err != nil {
+			return fmt.Errorf("the service manager: %w", err)
+		}
+		defer m.Disconnect()
+		if s, err = m.OpenService(in.Service); err != nil {
+			return fmt.Errorf("opening it: %w", err)
+		}
+		defer s.Close()
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(in.Service)
-	if err != nil {
-		return fmt.Errorf("opening it: %w", err)
-	}
-	defer s.Close()
-	err = s.Start()
+	err := s.Start()
 	if errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 		err = nil
 	}
@@ -1374,7 +1391,7 @@ func handOverOutcome(o Options, in *Installed) error {
 	qerr := errors.New("no way to ask it")
 	if o.RunnersStored != nil {
 		// Asked in the same start, or a new one if it stopped.
-		if qerr = serviceStart(in); qerr == nil {
+		if qerr = serviceStart(in, 0); qerr == nil {
 			stored, qerr = o.RunnersStored(o.Name)
 		}
 		// This install is kept: its state folder is meant to be there,

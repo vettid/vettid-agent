@@ -207,8 +207,17 @@ func TestRunSteps(t *testing.T) {
 	if got := strings.Join(log, ","); got != "do a,do n,do b,do starting it" {
 		t.Errorf("kept: %s", got)
 	}
-	if !errors.Is(err, ErrInstallFailed) || !strings.HasSuffix(err.Error(), "starting it: it stopped at once; nothing was undone, since it could not be confirmed stopped (timed out), so these are left: b; a") {
+	if !errors.Is(err, ErrInstallFailed) || !errors.Is(err, ErrInstallKept) || !strings.HasSuffix(err.Error(), "starting it: it stopped at once; nothing was undone, since it could not be confirmed stopped (timed out), so these are left: b; a") {
 		t.Errorf("kept: %v", err)
+	}
+	// Its text never says to run it again: that is refused while what it
+	// made is there.
+	if text := Refusal(err, `PC\bob`); strings.Contains(text, "Run this again") || !strings.HasPrefix(text, "The connector could not be installed, and what it made is kept, since its service could not be confirmed stopped (starting it: it stopped at once;") {
+		t.Errorf("kept, its text: %q", text)
+	}
+	// One undone still says to run it again.
+	if err := runSteps([]step{mk("a", false, false), mk("b", true, false)}); errors.Is(err, ErrInstallKept) || !strings.Contains(Refusal(err, `PC\bob`), "Run this again") {
+		t.Errorf("undone: %v", err)
 	}
 	// A step whose own cleanup failed: not "undone", and the steps
 	// before it reported apart.
@@ -888,7 +897,12 @@ func TestHandOverOutcomes(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			stops := 0
-			serviceStart = func(*Installed) error { return c.startErr }
+			serviceStart = func(_ *Installed, held windows.Handle) error {
+				if held != 0 {
+					t.Errorf("the re-ask started it on the install's handle %#x", held)
+				}
+				return c.startErr
+			}
 			serviceStop = func(name string) error {
 				if name != "vettid-agent-work" {
 					t.Errorf("stopped %s", name)

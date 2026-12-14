@@ -176,11 +176,20 @@ func Create(n string, slot int) (*Account, []byte, error) {
 		wipe(pw)
 		return nil, nil, err
 	}
+	// The SID it was made with, read at once: a half-made account is
+	// removed only while its name has that SID, and left (reported) when
+	// it can't be read.
+	made, there, serr := localUser(name)
 	acct, err := setUp(name)
 	if err != nil {
 		wipe(pw)
-		if rerr := removeByName(name, nil); rerr != nil {
-			return nil, nil, &HalfMadeError{Err: err, Name: name, Remove: rerr}
+		switch {
+		case serr != nil || !there:
+			return nil, nil, &HalfMadeError{Err: err, Name: name, Remove: fmt.Errorf("its SID could not be read when it was made, so it is not removed (%v)", serr)}
+		default:
+			if rerr := removeByName(name, made.sid); rerr != nil {
+				return nil, nil, &HalfMadeError{Err: err, Name: name, Remove: rerr}
+			}
 		}
 		return nil, nil, err
 	}

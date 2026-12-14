@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/runfolders"
@@ -49,7 +50,14 @@ type serviceSlots struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 	runs      sync.WaitGroup
+	// notDurable: the last stored pair was written, but its durability is
+	// not known (runfolders.ErrNotDurable); a query flushes it again
+	// before it answers stored.
+	notDurable atomic.Bool
 }
+
+// flushPasswords is Passwords.Flush; a variable so a test can make it fail.
+var flushPasswords = (*runslots.Passwords).Flush
 
 // errAttemptLeft is why a slot whose attempt mark is left is not used,
 // at the start and at a run alike.
@@ -244,16 +252,18 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 	if ss.pws == nil {
 		return errors.New("the runner passwords' folder could not be opened at the service's start")
 	}
-	if err := ss.pws.Set(pws); errors.Is(err, runfolders.ErrNotDurable) {
+	err := ss.pws.Set(pws)
+	ss.notDurable.Store(errors.Is(err, runfolders.ErrNotDurable))
+	if errors.Is(err, runfolders.ErrNotDurable) {
 		return fmt.Errorf("%w: %w", errRunnersMaybeStored, err)
-	} else if err != nil {
-		return err
 	}
-	return nil
+	return err
 }
 
 // runnersStored reports whether a generation of runner passwords is in the
-// store (the host's RunnersStored), whatever this start loaded.
+// store (the host's RunnersStored), whatever this start loaded. One whose
+// write was not known to be durable is flushed again first, and is an
+// error (not known) while that fails.
 func (ss *serviceSlots) runnersStored() (bool, error) {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
@@ -261,7 +271,18 @@ func (ss *serviceSlots) runnersStored() (bool, error) {
 		return false, errors.New("the runner passwords' folder could not be opened at the service's start")
 	}
 	_, ok, err := ss.pws.Load()
-	return ok, err
+	if err != nil || !ok {
+		return ok, err
+	}
+	// Written but not known to be durable: stored only once a flush
+	// succeeds; until then, not known (AGENT-PLAN A5.5, 0.1.32).
+	if ss.notDurable.Load() {
+		if err := flushPasswords(ss.pws); err != nil {
+			return false, fmt.Errorf("the runner passwords are written, but whether they would outlast a power loss is not known: %w", err)
+		}
+		ss.notDurable.Store(false)
+	}
+	return true, nil
 }
 
 // lines is what status says of the run slots (the host's SlotLines):

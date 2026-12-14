@@ -145,6 +145,24 @@ func (s *Store) Write(name string, data []byte) error {
 	return nil
 }
 
+// Flush flushes the file name again: for one Write left ErrNotDurable,
+// nil once it is known to be durable.
+func (s *Store) Flush(name string) error {
+	if !validFileName(name) {
+		return fmt.Errorf("the name %q", name)
+	}
+	h, err := ntCreate(s.root, name, windows.FILE_WRITE_DATA|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+	if err != nil {
+		return fmt.Errorf("opening %s to flush it: %w", name, err)
+	}
+	defer windows.CloseHandle(h)
+	if err := flushFile(h); err != nil {
+		return fmt.Errorf("flushing %s: %w", name, err)
+	}
+	return nil
+}
+
 // flushFile flushes a file (a test makes it fail).
 var flushFile = windows.FlushFileBuffers
 
