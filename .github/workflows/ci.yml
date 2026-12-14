@@ -25,6 +25,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The Windows image leaves its system drive nearly full, and a test
+      # user's profile is made there: Go's caches go on the larger drive,
+      # set before setup-go, which restores and saves them where they are.
+      - name: Go caches on the larger drive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "GOCACHE=$(Join-Path $env:RUNNER_TEMP 'go-build')" >> $env:GITHUB_ENV
+          "GOMODCACHE=$(Join-Path $env:RUNNER_TEMP 'go-mod')" >> $env:GITHUB_ENV
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -510,14 +519,8 @@ jobs:
           # (internal/run), and RUNNER_TEMP's drive may be another file
           # system on the runner image. Both drives are shown.
           Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystemType, FileSystemLabel -AutoSize | Out-String | Write-Host
-          # What takes the space, when it runs short.
-          Get-PSDrive -PSProvider FileSystem | ForEach-Object { Write-Host ("{0}: {1} MB free, {2} MB used" -f $_.Name, [int]($_.Free / 1MB), [int]($_.Used / 1MB)) }
-          $dirs = @(Get-ChildItem -Directory -Force (Join-Path $env:SystemDrive 'Users') | ForEach-Object FullName) + @(Get-ChildItem -Directory -Force $env:RUNNER_TEMP | ForEach-Object FullName)
-          foreach ($f in $dirs) {
-            $mb = [int]((Get-ChildItem -LiteralPath $f -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB)
-            if ($mb -ge 50) { Write-Host "${f}: ${mb} MB" }
-          }
-          Get-ChildItem -File -Force $env:RUNNER_TEMP | Sort-Object Length -Descending | Select-Object -First 5 | ForEach-Object { Write-Host ("{0}: {1} MB" -f $_.FullName, [int]($_.Length / 1MB)) }
+          # A test user's profile is made on the system drive.
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object { Write-Host ("{0}: {1} MB free" -f $_.Name, [int]($_.Free / 1MB)) }
           $base = Join-Path $env:SystemDrive 'vettid-runtest'
           $dir = Join-Path $base 'runtest'
           $tmp = Join-Path $base 'runtest-tmp'
