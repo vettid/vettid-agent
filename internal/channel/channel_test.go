@@ -3,6 +3,7 @@ package channel
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -38,14 +39,14 @@ func TestAdmit(t *testing.T) {
 		{OpMCP, memberAdmin, false}, // also with Administrators deny-only
 		{OpStatus, memberAdmin, true},
 		{OpPair, memberAdmin, false},
-		{OpForget, both, true},
+		{OpForget, both, false}, // a member who is an administrator: not pair or forget either
 		{OpMCP, nobody, false},
 		{OpStatus, member, true},
 		{OpStatus, admin, true},
 		{OpStatus, nobody, false},
 		{OpPair, member, false}, // the member's normal process: never pair
 		{OpPair, admin, true},
-		{OpPair, both, true},
+		{OpPair, both, false},
 		{OpForget, member, false},
 		{OpForget, admin, true},
 		{OpForget, nobody, false},
@@ -68,11 +69,44 @@ func TestAdmit(t *testing.T) {
 			t.Errorf("Admit(%q, %+v) = %v, want allowed %v", c.op, c.id, err, c.want)
 		}
 		wantErr := ErrNotAllowed
-		if c.op == OpMCP && c.id.Member && c.id.HoldsAdmins {
+		if (c.op == OpMCP || c.op == OpPair || c.op == OpForget) && c.id.Member && c.id.HoldsAdmins {
 			wantErr = ErrMemberIsAdmin
 		}
 		if err != nil && !errors.Is(err, wantErr) {
 			t.Errorf("Admit(%q, %+v) = %v, want %v", c.op, c.id, err, wantErr)
+		}
+	}
+}
+
+// With User Account Control off, or the built-in Administrator as the
+// member, an elevated client's pair and forget are refused
+// (ErrElevationUnproven): elevation proves nothing then. status, the live
+// query and the runner passwords are unchanged, and so are refusals.
+func TestAdmitElevationUnproven(t *testing.T) {
+	for _, weak := range []Identity{{UACOff: true}, {MemberBuiltinAdmin: true}, {UACOff: true, MemberBuiltinAdmin: true}} {
+		admin, both, member := weak, weak, weak
+		admin.ElevatedAdmin, admin.HoldsAdmins = true, true
+		both.Member, both.ElevatedAdmin, both.HoldsAdmins = true, true, true
+		member.Member = true
+		for _, id := range []Identity{admin, both} {
+			for _, op := range []Op{OpPair, OpForget} {
+				if err := Admit(op, id); !errors.Is(err, ErrElevationUnproven) {
+					t.Errorf("Admit(%q, %+v) = %v, want ErrElevationUnproven", op, id, err)
+				}
+			}
+			for _, op := range []Op{OpStatus, OpLive, OpRunners} {
+				if err := Admit(op, id); err != nil {
+					t.Errorf("Admit(%q, %+v) = %v, want allowed", op, id, err)
+				}
+			}
+		}
+		for _, op := range []Op{OpPair, OpForget} {
+			if err := Admit(op, member); !errors.Is(err, ErrNotAllowed) {
+				t.Errorf("Admit(%q, %+v) = %v, want ErrNotAllowed", op, member, err)
+			}
+		}
+		if err := Admit(OpMCP, member); err != nil {
+			t.Errorf("tools for a standard member, %+v: %v", member, err)
 		}
 	}
 }
@@ -236,5 +270,22 @@ func TestNoTestOpsInRelease(t *testing.T) {
 	}
 	if err := Admit(op, Identity{ElevatedAdmin: true, HoldsAdmins: true}); err == nil {
 		t.Error("an elevated administrator was admitted to testrun")
+	}
+}
+
+func TestRefusalClass(t *testing.T) {
+	for err, want := range map[error]string{
+		ErrElevationUnproven:                         "elevation_unproven",
+		fmt.Errorf("pair: %w", ErrElevationUnproven): "elevation_unproven",
+		ErrMemberIsAdmin:                             "member_is_admin",
+		ErrNotAllowed:                                "not_allowed",
+		ErrBusy:                                      "busy",
+		ErrVersionsDiffer:                            "versions_differ",
+		ErrBadHello:                                  "bad_hello",
+		errors.New(`\\.\pipe\secret S-1-5-21-1-2-3-1001`): "other",
+	} {
+		if got := RefusalClass(err); got != want {
+			t.Errorf("RefusalClass(%v) = %q, want %q", err, got, want)
+		}
 	}
 }

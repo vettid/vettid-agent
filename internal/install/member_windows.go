@@ -76,13 +76,22 @@ var (
 	administratorsMembers = localAdministrators
 	// accountRights is the rights the LSA policy gives a SID itself.
 	accountRights = runner.Rights
+	// refuseDomainController refuses on a domain controller.
+	refuseDomainController = runner.RefuseDomainController
 )
 
-// implicitGroups are the well-known groups a member logged on at the
-// computer has in its token without being added to them: their rights
-// are the member's too. Everyone, LOCAL, CONSOLE LOGON, INTERACTIVE,
-// Authenticated Users, This Organization, Local account, Users.
-var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-4", "S-1-5-11", "S-1-5-15", "S-1-5-113", "S-1-5-32-545"}
+// implicitGroups are the well-known groups a member's token can hold
+// without its being added to them, by how it signed in: their rights are
+// the member's too. Everyone, LOCAL, CONSOLE LOGON, NETWORK, BATCH,
+// INTERACTIVE, REMOTE INTERACTIVE LOGON, Authenticated Users, This
+// Organization, NTLM Authentication, Local account, Users. The account
+// domain's own group of every account (RID 513) is added by checkAccount.
+var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-14", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545"}
+
+// ridAllAccounts is the RID of an account domain's group of all its
+// accounts (None on a workstation, Domain Users on a domain): every local
+// account is in the computer's.
+const ridAllAccounts = 513
 
 // lsaUnicode is LSA_UNICODE_STRING.
 type lsaUnicode struct {
@@ -249,17 +258,28 @@ func checkUAC() error {
 //     can come through groups the local lookup does not see;
 //   - when its SID no longer names the account m names, or the other way
 //     round (ErrNotChecked): the account was renamed or replaced since it
-//     was resolved;
+//     was resolved; checked again after its groups are read;
+//   - when Administrators holds a service account (SYSTEM, LOCAL SERVICE,
+//     NETWORK SERVICE, an NT SERVICE account...; ErrServiceInAdministrators,
+//     naming it; chosen, not in the spec);
 //   - when Administrators has a well-known or built-in group as a member
-//     (Everyone, Authenticated Users, Local account, a BUILTIN group...):
-//     every account in it is an administrator, and the member's own group
-//     list does not show it (ErrAdministrator);
+//     (Everyone, Authenticated Users, Local account, a BUILTIN group...),
+//     or the computer's group of every account (RID 513): every account
+//     in it is an administrator, and the member's own group list does not
+//     show it (ErrAdministrator);
 //   - when m is in Administrators, directly or through another group
 //     (ErrAdministrator);
-//   - when m, one of its groups, or a group every logged-on account has
-//     (implicitGroups) holds a privilege of PrivilegesRefused
-//     (ErrPrivileged; chosen, not in the spec).
+//   - when m, one of its groups, the computer's group of every account, or
+//     a group its token can hold by how it signed in (implicitGroups)
+//     holds a privilege of PrivilegesRefused (ErrPrivileged; chosen, not
+//     in the spec).
+//
+// On a domain controller it refuses first (ErrDomainController): there are
+// no accounts of the computer's own.
 func checkAccount(m Member) error {
+	if err := refuseDomainController(); err != nil {
+		return fmt.Errorf("%w: %v", ErrDomainController, err)
+	}
 	sid, err := windows.StringToSid(m.SID)
 	if err != nil {
 		return fmt.Errorf("%w: the account's SID: %v", ErrNotChecked, err)
@@ -274,41 +294,44 @@ func checkAccount(m Member) error {
 	if !inDomain(sid, local) {
 		return fmt.Errorf("%w: %s", ErrNotLocal, m.Name)
 	}
-	name, err := accountName(sid)
+	if err := bound(sid, m.Name); err != nil {
+		return err
+	}
+	everyAccount, err := domainAccount(local, ridAllAccounts)
 	if err != nil {
-		return fmt.Errorf("%w: the account's name: %v", ErrNotChecked, err)
-	}
-	if !strings.EqualFold(name, m.Name) {
-		return fmt.Errorf("%w: the account %s is now named %s", ErrNotChecked, m.Name, name)
-	}
-	back, err := accountSID(name)
-	if err != nil {
-		return fmt.Errorf("%w: the account's SID: %v", ErrNotChecked, err)
-	}
-	if !back.Equals(sid) {
-		return fmt.Errorf("%w: %s now names another account", ErrNotChecked, name)
+		return fmt.Errorf("%w: %v", ErrNotChecked, err)
 	}
 	members, err := administratorsMembers()
 	if err != nil {
 		return fmt.Errorf("%w: the members of Administrators: %v", ErrNotChecked, err)
 	}
 	for _, s := range members {
-		if s.Equals(sid) {
+		switch {
+		case s.Equals(sid):
 			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
-		}
-		if wellKnownGroup(s) {
+		case serviceAccount(s):
+			entry := s.String()
+			if n, err := accountName(s); err == nil {
+				entry = n + ", " + entry
+			}
+			return fmt.Errorf("%w: %s", ErrServiceInAdministrators, entry)
+		case wellKnownGroup(s), s.Equals(everyAccount):
 			return fmt.Errorf("%w: Administrators holds %s, which every account may be in", ErrAdministrator, s)
 		}
 	}
-	groups, err := memberGroups(name)
+	groups, err := memberGroups(m.Name)
 	if err != nil {
 		return fmt.Errorf("%w: the account's groups: %v", ErrNotChecked, err)
+	}
+	// The groups were read by name: the name must still be the member's.
+	if err := bound(sid, m.Name); err != nil {
+		return err
 	}
 	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrNotChecked, err)
 	}
-	holders := []*windows.SID{sid}
+	holders := []*windows.SID{sid, everyAccount}
 	for _, g := range groups {
 		if g.Equals(admins) {
 			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
@@ -339,6 +362,47 @@ func checkAccount(m Member) error {
 		}
 	}
 	return nil
+}
+
+// bound checks that sid still names the account name names, and name
+// still gives sid (ErrNotChecked otherwise): the account was not renamed
+// or replaced.
+func bound(sid *windows.SID, name string) error {
+	now, err := accountName(sid)
+	if err != nil {
+		return fmt.Errorf("%w: the account's name: %v", ErrNotChecked, err)
+	}
+	if !strings.EqualFold(now, name) {
+		return fmt.Errorf("%w: the account %s is now named %s", ErrNotChecked, name, now)
+	}
+	back, err := accountSID(now)
+	if err != nil {
+		return fmt.Errorf("%w: the account's SID: %v", ErrNotChecked, err)
+	}
+	if !back.Equals(sid) {
+		return fmt.Errorf("%w: %s now names another account", ErrNotChecked, now)
+	}
+	return nil
+}
+
+// domainAccount is the SID of an account domain's account rid.
+func domainAccount(domain *windows.SID, rid uint32) (*windows.SID, error) {
+	return windows.StringToSid(fmt.Sprintf("%s-%d", domain, rid))
+}
+
+// serviceAccount reports whether s is a service's account: SYSTEM (18),
+// LOCAL SERVICE (19), NETWORK SERVICE (20), or a per-service SID (NT
+// SERVICE 80, IIS APPPOOL 82, virtual machines 83, user-mode drivers 84,
+// Window Manager 90, font drivers 96).
+func serviceAccount(s *windows.SID) bool {
+	if s.IdentifierAuthority() != windows.SECURITY_NT_AUTHORITY || s.SubAuthorityCount() < 1 {
+		return false
+	}
+	switch s.SubAuthority(0) {
+	case 18, 19, 20, 80, 82, 83, 84, 90, 96:
+		return true
+	}
+	return false
 }
 
 // wellKnownGroup reports whether a member of Administrators is a group

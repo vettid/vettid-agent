@@ -78,6 +78,14 @@ type Identity struct {
 	// all, enabled or deny-only (an administrator's filtered token under
 	// UAC holds it deny-only).
 	HoldsAdmins bool
+	// UACOff: User Account Control is not in force on this computer, as
+	// the server reads it when it identifies the client (EnableLUA is not
+	// the DWORD 1, or can't be read): then an administrator's every
+	// program runs elevated.
+	UACOff bool
+	// MemberBuiltinAdmin: the member is the built-in Administrator (RID
+	// 500), whose every program runs elevated.
+	MemberBuiltinAdmin bool
 }
 
 // Admit reports whether a client may run op: the member for tools, unless
@@ -101,7 +109,26 @@ func Admit(op Op, id Identity) error {
 		if id.Member || id.ElevatedAdmin {
 			return nil
 		}
-	case OpPair, OpForget, OpLive, OpRunners:
+	case OpPair, OpForget: // and share, when it comes (A5.5a)
+		// An elevated client is judged by its token's integrity, which
+		// means nothing when User Account Control is off or the member is
+		// the built-in Administrator: the member's own programs then run
+		// elevated (AGENT-PLAN §6 A5.5, "the service repeats the EnableLUA
+		// and RID 500 check").
+		if id.ElevatedAdmin && (id.UACOff || id.MemberBuiltinAdmin) {
+			return ErrElevationUnproven
+		}
+		// A member whose token holds Administrators (added after install)
+		// is refused these as it is refused tools: a program of theirs can
+		// elevate through a known User Account Control bypass, without a
+		// prompt. (the lead's call; chosen, not in the spec)
+		if id.Member && id.HoldsAdmins {
+			return ErrMemberIsAdmin
+		}
+		if id.ElevatedAdmin {
+			return nil
+		}
+	case OpLive, OpRunners:
 		if id.ElevatedAdmin {
 			return nil
 		}
@@ -125,6 +152,11 @@ const (
 
 // Errors a client or server sees.
 var (
+	// ErrElevationUnproven: pair or forget from an elevated administrator,
+	// refused because User Account Control is off or the member is the
+	// built-in Administrator, so being elevated proves nothing. The client
+	// learns only not_allowed.
+	ErrElevationUnproven = errors.New("an elevated client can't be told from the member's own programs")
 	// ErrNoService: the channel does not exist (the service is not
 	// running, or is not installed).
 	ErrNoService = errors.New("the connector service is not running")
@@ -384,4 +416,24 @@ type DialConfig struct {
 	dirUID    *uint32 // Linux tests only: the uid the socket's folder must have, in place of root
 	anonymous bool    // tests only: allow the server only anonymous
 	server    string  // tests only: open the pipe through this computer's name, as a remote client
+}
+
+// RefusalClass names why a client was refused, as a fixed word for a log:
+// never the error's own text, which can name a pipe, a path or a SID.
+func RefusalClass(err error) string {
+	switch {
+	case errors.Is(err, ErrElevationUnproven):
+		return "elevation_unproven"
+	case errors.Is(err, ErrMemberIsAdmin):
+		return "member_is_admin"
+	case errors.Is(err, ErrNotAllowed):
+		return "not_allowed"
+	case errors.Is(err, ErrBusy):
+		return "busy"
+	case errors.Is(err, ErrVersionsDiffer):
+		return "versions_differ"
+	case errors.Is(err, ErrBadHello):
+		return "bad_hello"
+	}
+	return "other"
 }

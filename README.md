@@ -202,6 +202,12 @@ yet. Its parts in this version:
 - `vettid-agent pair --name NAME`, `status --name NAME` and
   `forget --name NAME` send their request to that service and show its
   answer. `pair` and `forget` need an administrator; `status` does not.
+  On Windows the service refuses `pair` and `forget` even to an elevated
+  administrator when User Account Control is off, or when the pairing's
+  member is the built-in Administrator: an elevated program can't then be
+  told from the member's own. It also refuses them to the member when the
+  member's account is in Administrators (added after install), as it
+  refuses it the tools.
   An administrator who is not the member can use `pair`, `forget` and
   `status`, never the tools.
 

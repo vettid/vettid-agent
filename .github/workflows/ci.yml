@@ -104,7 +104,7 @@ jobs:
                    TestAppContainerRefused TestPipeRemoteRefused TestPipeRejectRemoteFlag TestPipeAnonymousRefused \
                    TestTokenIdentityElevation TestPipeFailedInstanceKeepsName TestPipeBusy \
                    TestNeitherMemberNorAdminRefusedBeforeHello TestSilentClientDoesNotBlock TestAdminReserveBeyondMaxConns TestAdmittedQueueHoldsTheReserve \
-                   TestElevatedPairEndToEnd TestStubOverPipe; do
+                   TestElevatedPairEndToEnd TestElevatedPairUnproven TestStubOverPipe TestPipeOpsByToken; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The runner accounts (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3):

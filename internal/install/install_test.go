@@ -35,10 +35,40 @@ func TestRefusal(t *testing.T) {
 	if got := Refusal(fmt.Errorf("%w: DOM\\bob", ErrNotLocal), "DOM\\bob"); !strings.HasPrefix(got, "DOM\\bob is a domain or work account.") || !strings.Contains(got, "local standard account") {
 		t.Errorf("not local: %q", got)
 	}
-	if got := Refusal(fmt.Errorf("%w: this installer's elevation type is 3", ErrNotElevated), "bob"); !strings.HasPrefix(got, "This must be run from a prompt opened with \"Run as administrator\"") {
+	if got := Refusal(fmt.Errorf("%w: this installer's elevation type is 3", ErrNotElevated), "bob"); got != "This must run with an administrator's full rights, given at a User Account Control prompt: in an administrator account, open a prompt with \"Run as administrator\" and run this there. The built-in Administrator and SYSTEM don't get their rights through that prompt, so use another administrator account. If User Account Control was turned on recently, restart the computer first." {
 		t.Errorf("not elevated: %q", got)
 	}
 	if got := Refusal(fmt.Errorf("%w: SeBackupPrivilege, through S-1-5-32-551", ErrPrivileged), `PC\bob`); !strings.HasPrefix(got, `PC\bob holds a right on this computer that lets a program read or replace other accounts' files (SeBackupPrivilege, through S-1-5-32-551).`) {
 		t.Errorf("privileged: %q", got)
+	}
+}
+
+// The refused privileges, listed here apart from the code.
+func TestPrivilegesRefusedList(t *testing.T) {
+	want := []string{"SeDebugPrivilege", "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege",
+		"SeLoadDriverPrivilege", "SeTcbPrivilege", "SeImpersonatePrivilege", "SeCreateTokenPrivilege",
+		"SeAssignPrimaryTokenPrivilege", "SeManageVolumePrivilege", "SeRelabelPrivilege"}
+	if len(PrivilegesRefused) != len(want) {
+		t.Fatalf("%q", PrivilegesRefused)
+	}
+	for i, p := range want {
+		if PrivilegesRefused[i] != p {
+			t.Errorf("%d: %s, want %s", i, PrivilegesRefused[i], p)
+		}
+	}
+}
+
+// The texts of the refusals added with the service accounts, the domain
+// controller and the installer's own identity.
+func TestRefusalMore(t *testing.T) {
+	got := Refusal(fmt.Errorf("%w: NT AUTHORITY\\SYSTEM, S-1-5-18", ErrServiceInAdministrators), "bob")
+	if !strings.HasPrefix(got, `Administrators on this computer holds a service account (NT AUTHORITY\SYSTEM, S-1-5-18), so a program running as that service has every administrator's rights.`) {
+		t.Errorf("service in Administrators: %q", got)
+	}
+	if got := Refusal(fmt.Errorf("%w: x", ErrDomainController), "bob"); !strings.HasPrefix(got, "This computer is a domain controller") {
+		t.Errorf("domain controller: %q", got)
+	}
+	if got := Refusal(ErrNotElevated, "bob"); !strings.Contains(got, "The built-in Administrator and SYSTEM don't get their rights through that prompt, so use another administrator account.") {
+		t.Errorf("not elevated: %q", got)
 	}
 }

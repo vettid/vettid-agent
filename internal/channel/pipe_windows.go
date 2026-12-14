@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -565,7 +566,80 @@ func tokenIdentity(tok windows.Token, member, admins *windows.SID) (Identity, er
 		}
 		id.ElevatedAdmin = il >= integrityHigh
 	}
+	id.MemberBuiltinAdmin = builtinAdministrator(member)
+	id.UACOff = !uacInForce()
 	return id, nil
+}
+
+// uacKeyPath holds EnableLUA, the setting that turns User Account Control
+// on (1) or off (0) at the next restart.
+const uacKeyPath = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
+
+// elevationUACEnabled is RtlQueryElevationFlags' ELEVATION_UAC_ENABLED:
+// User Account Control is running now.
+const elevationUACEnabled = 0x1
+
+var procRtlQueryElevationFlags = windows.NewLazySystemDLL("ntdll.dll").NewProc("RtlQueryElevationFlags")
+
+// Test seams, the real reads outside tests.
+var (
+	// readEnableLUA reads EnableLUA and its registry type.
+	readEnableLUA = func() (uint64, uint32, error) {
+		return readIntegerValue(registry.LOCAL_MACHINE, uacKeyPath, "EnableLUA")
+	}
+	// elevationFlags reads RtlQueryElevationFlags: how User Account
+	// Control runs now, whatever the registry says until the next restart.
+	elevationFlags = func() (uint32, error) {
+		if err := procRtlQueryElevationFlags.Find(); err != nil {
+			return 0, err
+		}
+		var f uint32
+		if st, _, _ := procRtlQueryElevationFlags.Call(uintptr(unsafe.Pointer(&f))); uint32(st) != 0 {
+			return 0, fmt.Errorf("RtlQueryElevationFlags: NTSTATUS %#x", uint32(st))
+		}
+		return f, nil
+	}
+)
+
+// readIntegerValue reads an integer registry value and its type.
+func readIntegerValue(root registry.Key, path, name string) (uint64, uint32, error) {
+	k, err := registry.OpenKey(root, path, registry.QUERY_VALUE)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer k.Close()
+	return k.GetIntegerValue(name)
+}
+
+// enableLUAOn reports whether a read of EnableLUA says on: the DWORD 1,
+// read without error. A missing value, another type or another number
+// is not on.
+func enableLUAOn(v uint64, typ uint32, err error) bool {
+	return err == nil && typ == registry.DWORD && v == 1
+}
+
+// uacInForce reports whether User Account Control is in force: configured
+// on (EnableLUA, enableLUAOn) and running now (RtlQueryElevationFlags; it
+// is set to 1 but not yet in force until the next restart). Whatever
+// can't be read is taken as not in force. Read again for every client;
+// replaced by tests.
+var uacInForce = func() bool {
+	if !enableLUAOn(readEnableLUA()) {
+		return false
+	}
+	f, err := elevationFlags()
+	return err == nil && f&elevationUACEnabled != 0
+}
+
+// UACInForce is uacInForce, for the service's log at start.
+func UACInForce() bool { return uacInForce() }
+
+// builtinAdministrator reports whether sid is an account domain's RID 500
+// (S-1-5-21-<three>-500): a built-in Administrator.
+func builtinAdministrator(sid *windows.SID) bool {
+	n := sid.SubAuthorityCount()
+	return sid.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && n == 5 &&
+		sid.SubAuthority(0) == 21 && sid.SubAuthority(uint32(n-1)) == 500
 }
 
 func tokenUint32(tok windows.Token, class uint32) (uint32, error) {

@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const testVersion = "v0.0.0-test"
@@ -265,19 +266,77 @@ func TestPipeAnonymousRefused(t *testing.T) {
 }
 
 // pair and forget are refused to a client that is not an elevated
-// administrator; status is the member's too.
+// administrator; status is the member's too. Then again with User Account
+// Control read as off, and with a member that is a built-in Administrator
+// (RID 500) other than this test's account: pair and forget are refused
+// even to an elevated client, and status is not. On CI's runner this
+// test's own account is the built-in Administrator, so the first round
+// refuses pair and forget there too.
 func TestPipeOpsByToken(t *testing.T) {
 	me := selfSID(t)
 	elevated := windows.GetCurrentProcessToken().IsElevated()
-	s := listen(t, me, "")
+	meSID, err := windows.StringToSid(me)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inForce := uacInForce()
+	holds := selfHoldsAdmins(t)
+	t.Logf("elevated %v, UAC in force %v, built-in Administrator %v, holds Administrators %v", elevated, inForce, builtinAdministrator(meSID), holds)
+	// What pair and forget get with this account as the member: refused
+	// as not elevated, as an administrator member, or as elevation proving
+	// nothing (UAC not in force, or the member the built-in Administrator).
+	asMember := func(weak bool) error {
+		switch {
+		case elevated && weak:
+			return ErrElevationUnproven
+		case holds:
+			return ErrMemberIsAdmin
+		}
+		return ErrNotAllowed
+	}
+	opsByToken(t, me, me, asMember(!inForce || builtinAdministrator(meSID)))
+	old := uacInForce
+	t.Cleanup(func() { uacInForce = old })
+	uacInForce = func() bool { return false }
+	opsByToken(t, me, me, asMember(true))
+	uacInForce = old
+	// Members that are not this account (made-up SIDs): a client neither
+	// the member nor elevated can't open the pipe at all, so these need an
+	// elevated client. A built-in Administrator member: refused. A
+	// standard member, with UAC in force: let in.
+	if elevated {
+		opsByToken(t, me, "S-1-5-21-1-2-3-500", ErrElevationUnproven)
+		if inForce {
+			opsByToken(t, me, "S-1-5-21-1-2-3-1001", nil)
+		} else {
+			opsByToken(t, me, "S-1-5-21-1-2-3-1001", ErrElevationUnproven)
+		}
+	}
+}
+
+// opsByToken dials status, pair and forget against a listener for member,
+// as this test's account. status is let in; pair and forget are let in
+// when refused is nil, and otherwise refused, the listener recording
+// refused and the client told member_is_admin or not_allowed.
+func opsByToken(t *testing.T, me, member string, refused error) {
+	t.Helper()
+	s := listen(t, member, "")
+	told := ErrNotAllowed
+	if errors.Is(refused, ErrMemberIsAdmin) {
+		told = ErrMemberIsAdmin
+	}
+	n := 0
 	for _, op := range []Op{OpStatus, OpPair, OpForget} {
 		cfg := s.dial(op)
 		cfg.Service = me
 		ch := dialAsync(cfg)
-		want := op == OpStatus || elevated
-		if !want {
-			if r := <-ch; !errors.Is(r.err, ErrNotAllowed) {
-				t.Fatalf("%s: Dial = %v, want ErrNotAllowed", op, r.err)
+		if op != OpStatus && refused != nil {
+			if r := <-ch; !errors.Is(r.err, told) {
+				t.Fatalf("%s for member %s: Dial = %v, want %v", op, member, r.err, told)
+			}
+			n++
+			if got := s.refused.wait(t, n); !errors.Is(got[n-1], refused) {
+				t.Fatalf("%s for member %s: the listener recorded %v, want %v", op, member, got[n-1], refused)
 			}
 			continue
 		}
@@ -287,7 +346,7 @@ func TestPipeOpsByToken(t *testing.T) {
 		}
 		_ = c.Accept()
 		if r := <-ch; r.err != nil {
-			t.Fatalf("%s: %v", op, r.err)
+			t.Fatalf("%s for member %s: %v", op, member, r.err)
 		} else {
 			r.f.Close()
 		}
@@ -731,4 +790,141 @@ func TestSilentClientDoesNotBlock(t *testing.T) {
 		t.Fatalf("the real client waited %v behind a silent one", d)
 	}
 	t.Logf("served in %v with a silent client queued ahead", time.Since(start))
+}
+
+// tokenIdentity sets UACOff from uacInForce, read for each client, and
+// MemberBuiltinAdmin from the member's SID alone, on this process's own
+// token at identification level.
+func TestTokenIdentityElevationProof(t *testing.T) {
+	var proc windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &proc); err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Close()
+	var tok windows.Token
+	if err := windows.DuplicateTokenEx(proc, windows.TOKEN_QUERY, nil,
+		windows.SecurityIdentification, windows.TokenImpersonation, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me, err := windows.StringToSid(selfSID(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := uacInForce
+	t.Cleanup(func() { uacInForce = old })
+	for _, c := range []struct {
+		member  string
+		uac     bool
+		wantOff bool
+		want500 bool
+	}{
+		{"S-1-5-21-1-2-3-1001", true, false, false},
+		{"S-1-5-21-1-2-3-1001", false, true, false},
+		{"S-1-5-21-1-2-3-500", true, false, true},
+		{"S-1-5-21-1-2-3-500", false, true, true},
+		{"S-1-5-32-544", true, false, false},
+	} {
+		uac := c.uac
+		uacInForce = func() bool { return uac }
+		member, err := windows.StringToSid(c.member)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := tokenIdentity(tok, member, admins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id.UACOff != c.wantOff || id.MemberBuiltinAdmin != c.want500 || id.Member {
+			t.Errorf("member %s, UAC in force %v: %+v", c.member, c.uac, id)
+		}
+	}
+	uacInForce = old
+	id, err := tokenIdentity(tok, me, admins)
+	if err != nil || !id.Member || id.UACOff != !uacInForce() {
+		t.Errorf("this account as the member: %+v, %v", id, err)
+	}
+}
+
+// The EnableLUA reader and its predicate, on a throwaway key under
+// HKEY_CURRENT_USER: only a DWORD 1 read without error is on; a missing
+// key or value, another type, and other numbers are not.
+func TestEnableLUAReader(t *testing.T) {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	path := `Software\vettid-agent-test-` + hex.EncodeToString(b)
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, path, registry.SET_VALUE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	t.Cleanup(func() { _ = registry.DeleteKey(registry.CURRENT_USER, path) })
+	set := []struct {
+		name string
+		put  func() error
+		on   bool
+	}{
+		{"one", func() error { return k.SetDWordValue("one", 1) }, true},
+		{"zero", func() error { return k.SetDWordValue("zero", 0) }, false},
+		{"two", func() error { return k.SetDWordValue("two", 2) }, false},
+		{"qword", func() error { return k.SetQWordValue("qword", 1) }, false},
+		{"string", func() error { return k.SetStringValue("string", "1") }, false},
+		{"binary", func() error { return k.SetBinaryValue("binary", []byte{1, 0, 0, 0}) }, false},
+	}
+	for _, c := range set {
+		if err := c.put(); err != nil {
+			t.Fatal(err)
+		}
+		if got := enableLUAOn(readIntegerValue(registry.CURRENT_USER, path, c.name)); got != c.on {
+			t.Errorf("%s: on %v, want %v", c.name, got, c.on)
+		}
+	}
+	if enableLUAOn(readIntegerValue(registry.CURRENT_USER, path, "missing")) {
+		t.Error("a missing value read as on")
+	}
+	if enableLUAOn(readIntegerValue(registry.CURRENT_USER, path+`\missing`, "one")) {
+		t.Error("a missing key read as on")
+	}
+	if enableLUAOn(1, registry.DWORD, errors.New("read failed")) {
+		t.Error("a failed read taken as on")
+	}
+}
+
+// User Account Control is in force only when EnableLUA is on and it is
+// running now: configured on but not yet restarted (no ELEVATION_UAC_ENABLED)
+// is not in force, nor is a failed flags read; EnableLUA 0 is not, whatever
+// the flags say. And tokenIdentity reads it so.
+func TestUACInForce(t *testing.T) {
+	oldLUA, oldFlags := readEnableLUA, elevationFlags
+	t.Cleanup(func() { readEnableLUA, elevationFlags = oldLUA, oldFlags })
+	for _, c := range []struct {
+		name     string
+		lua      uint64
+		flags    uint32
+		flagsErr error
+		want     bool
+	}{
+		{"configured on, running", 1, elevationUACEnabled | 0x6, nil, true},
+		{"configured on, not yet restarted", 1, 0x6, nil, false},
+		{"configured on, flags unreadable", 1, elevationUACEnabled, errors.New("no RtlQueryElevationFlags"), false},
+		{"configured off, still running until restart", 0, elevationUACEnabled, nil, false},
+	} {
+		lua, flags, ferr := c.lua, c.flags, c.flagsErr
+		readEnableLUA = func() (uint64, uint32, error) { return lua, registry.DWORD, nil }
+		elevationFlags = func() (uint32, error) { return flags, ferr }
+		if got := uacInForce(); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+	readEnableLUA, elevationFlags = oldLUA, oldFlags
+	f, err := elevationFlags()
+	v, typ, lerr := readEnableLUA()
+	t.Logf("this computer: EnableLUA %d (type %d, %v), elevation flags %#x (%v), in force %v", v, typ, lerr, f, err, uacInForce())
+	if err != nil {
+		t.Errorf("RtlQueryElevationFlags: %v", err)
+	}
 }

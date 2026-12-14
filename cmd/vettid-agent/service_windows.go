@@ -135,6 +135,9 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		}
 		return fail(service.CodeTokenUnreadable)
 	}
+	// Whether User Account Control reads as in force, as Admit will judge
+	// an elevated client: a fixed word, logged once at start.
+	logger.Info("user account control", "status", map[bool]string{true: "in_force", false: "not_in_force"}[channel.UACInForce()])
 	cfg, err := channel.ReadServiceConfig(s.name)
 	if err != nil {
 		return fail(codeConfig)
@@ -145,7 +148,9 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 	}
 	l, err := channel.Listen(channel.ListenConfig{
 		Pipe: cfg.Pipe, Owner: channel.ServiceAccount(s.name), Member: cfg.Member, Version: readVersion().Version,
-		OnRefused: func(op channel.Op, _ error) { logger.Warn("a client was refused", "op", string(op)) },
+		OnRefused: func(op channel.Op, err error) {
+			logger.Warn("a client was refused", "op", string(op), "refusal", channel.RefusalClass(err))
+		},
 	})
 	if errors.Is(err, channel.ErrNameTaken) {
 		return fail(codePipeTaken)
