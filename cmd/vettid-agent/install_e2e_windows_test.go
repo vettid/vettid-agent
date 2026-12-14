@@ -75,7 +75,14 @@ func TestInstallEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the service: %v", err)
 	}
-	defer s.Close()
+	// Closed early by the uninstall subtest: a service is deleted only
+	// once no one holds it open.
+	sOpen := true
+	defer func() {
+		if sOpen {
+			s.Close()
+		}
+	}()
 	pf, _ := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
 	dir := filepath.Join(pf, "VettID", n)
 	prog := filepath.Join(dir, "vettid-agent.exe")
@@ -521,15 +528,21 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Fatalf("start: %v", err)
 		}
 		waitRunning(t, s)
+		// The test's own handle is closed, as the service is deleted only
+		// once no one holds it open (and its account's profile only after).
+		s.Close()
+		sOpen = false
 		rc, uout, uerr := runAs(t, nil, "uninstall", "--name", n, "--yes")
 		t.Logf("uninstall: exit %d\nstdout %s\nstderr %s", rc, uout, uerr)
-		if rc != 0 || !strings.Contains(uout, "The service answered: Forgotten") || !strings.Contains(uout, "Uninstalled the connector for pairing "+n+".") {
+		// Never paired: the service has nothing to forget.
+		if rc != 0 || !strings.Contains(uout, "The service answered: Nothing to forget") || !strings.Contains(uout, "Uninstalled the connector for pairing "+n+".") {
 			t.Errorf("uninstall: exit %d", rc)
 		}
-		// This test holds the service open: it is marked for deletion,
-		// and gone once that handle is closed.
-		if err := windows.DeleteService(s.Handle); !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
-			t.Errorf("the service is not marked for deletion: %v", err)
+		if ss, err := m.OpenService(name); err == nil {
+			ss.Close()
+			t.Error("the service is left")
+		} else if !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			t.Errorf("the service: %v", err)
 		}
 		for i, sid := range sids {
 			if _, ok, err := runner.LocalSID(n, i+1); err != nil || ok {
