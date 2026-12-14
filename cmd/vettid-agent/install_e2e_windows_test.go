@@ -505,6 +505,62 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("install: %v", err)
 		}
 	})
+
+	// Last: the uninstaller removes everything the install made. The
+	// service is started first, so forget reaches it running.
+	t.Run("uninstall removes it all", func(t *testing.T) {
+		var sids []*windows.SID
+		for slot := 1; slot <= runner.Slots; slot++ {
+			sid, ok, err := runner.LocalSID(n, slot)
+			if err != nil || !ok {
+				t.Fatalf("slot %d's SID: %v %v", slot, ok, err)
+			}
+			sids = append(sids, sid)
+		}
+		if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			t.Fatalf("start: %v", err)
+		}
+		waitRunning(t, s)
+		rc, uout, uerr := runAs(t, nil, "uninstall", "--name", n, "--yes")
+		t.Logf("uninstall: exit %d\nstdout %s\nstderr %s", rc, uout, uerr)
+		if rc != 0 || !strings.Contains(uout, "The service answered: Forgotten") || !strings.Contains(uout, "Uninstalled the connector for pairing "+n+".") {
+			t.Errorf("uninstall: exit %d", rc)
+		}
+		// This test holds the service open: it is marked for deletion,
+		// and gone once that handle is closed.
+		if err := windows.DeleteService(s.Handle); !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+			t.Errorf("the service is not marked for deletion: %v", err)
+		}
+		for i, sid := range sids {
+			if _, ok, err := runner.LocalSID(n, i+1); err != nil || ok {
+				t.Errorf("the run account of slot %d: %v %v", i+1, ok, err)
+			}
+			if err := taskdeny.Check(sid); !errors.Is(err, taskdeny.ErrMissing) {
+				t.Errorf("slot %d's top deny entries: %v", i+1, err)
+			}
+		}
+		sid, _ := windows.StringToSid(svcSID)
+		if rights, err := runner.Rights(sid); err != nil || len(rights) > 0 {
+			t.Errorf("the service account's rights: %v, %v", rights, err)
+		}
+		if out, err := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name).CombinedOutput(); err == nil {
+			t.Errorf("the event source is left: %s", out)
+		}
+		if out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+svcSID).CombinedOutput(); err == nil {
+			t.Errorf("the service account's profile is left: %s", out)
+		}
+		cfg, _ := channel.ConfigPath(n)
+		win, _ := windows.GetSystemWindowsDirectory()
+		for _, p := range []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n), filepath.Join(win, "ServiceProfiles", name)} {
+			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s is left: %v", p, err)
+			}
+		}
+		if sd, err := windows.GetNamedSecurityInfo(filepath.Dir(cfg), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); err == nil &&
+			strings.Contains(sd.String(), ";;;"+svcSID+")") {
+			t.Errorf("the agent folder keeps an entry for the service's account: %s", sd.String())
+		}
+	})
 }
 
 func copyFile(t *testing.T, from, to string) {

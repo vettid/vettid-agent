@@ -1,0 +1,624 @@
+//go:build windows
+
+package install
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
+	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/sweep"
+)
+
+// UninstallOptions is what Uninstall needs.
+type UninstallOptions struct {
+	// Name is the pairing's.
+	Name string
+	// Forget asks the pairing's service, starting it if it is stopped, to
+	// delete the pairing's keys and state (the forget op), and returns
+	// its answer: an error unless it answered that it forgot them or held
+	// none.
+	Forget func(n string) (string, error)
+}
+
+// Uninstalled is what an uninstall did.
+type Uninstalled struct {
+	Service string
+	// Forgot is the service's answer to forget, when it was asked.
+	Forgot string
+	// Ended is how many runner processes the sweep ended.
+	Ended int
+	// Removed names what was removed, in order.
+	Removed []string
+	// Later names what is removed at the computer's next restart: a file
+	// in use (this program, when run from the program folder).
+	Later []string
+	// Left names what could not be removed, each with why.
+	Left []string
+}
+
+// ErrUninstallStopped: the uninstall stopped before removing anything,
+// because a step that everything after it relies on did not happen (the
+// pairing's keys deleted by its service, the service stopped, the runner
+// processes ended). What is installed is kept, and running uninstall again
+// tries again.
+var ErrUninstallStopped = errors.New("the connector was not uninstalled, and nothing was removed")
+
+// ErrUninstallLeft: the uninstall went through, but some things could not
+// be removed (Uninstalled.Left).
+var ErrUninstallLeft = errors.New("the connector was uninstalled, but some of what it made could not be removed")
+
+// Test seams for Uninstall, the real calls outside tests.
+var (
+	serviceDisableStop = realServiceDisableStop
+	serviceDelete      = realServiceDelete
+	sweepRunners       = realSweepRunners
+	serviceRights      = runner.RemoveAllRights
+	eventSourceRemove  = eventlog.Remove
+	stateRemove        = removeTree
+	agentFolderRevoke  = revokeAgentFolderAccess
+	profileDelete      = realProfileDelete
+	profileWait        = 2 * time.Minute
+)
+
+// Uninstall removes what Install made for pairing o.Name, under the
+// install lock, in this order (AGENT-PLAN A5.5):
+//
+//  1. the pairing's keys and state, deleted by its service (o.Forget),
+//     which alone can open them;
+//  2. the service's start disabled, so the member's agent can't start it
+//     again, then the service stopped, and confirmed stopped;
+//  3. the runner accounts' processes, ended and confirmed ended (the
+//     sweep);
+//  4. each runner account's scheduled-task deny entries, then the account,
+//     by the SID it has;
+//  5. the service account's rights, then the service, then its event
+//     source;
+//  6. what is left of the state folder, without following a link;
+//  7. the service's entry on the agent folder, the configuration file and
+//     the program folder;
+//  8. the service account's profile, which Windows may hold for a while
+//     after the service stopped.
+//
+// If 1, 2 or 3 does not happen, nothing is removed (ErrUninstallStopped):
+// a runner's deny entries stay while one of its processes may run, and
+// the state stays while its keys are not known to be deleted. From 4 on,
+// a failure is reported and the uninstall goes on (ErrUninstallLeft).
+func Uninstall(o UninstallOptions) (Uninstalled, error) {
+	u := Uninstalled{Service: channel.ServiceName(o.Name)}
+	if !channel.ValidName(o.Name) {
+		return u, fmt.Errorf("%w: %q is not a pairing's name", ErrUninstallStopped, o.Name)
+	}
+	cfg, err := configPath(o.Name)
+	if err != nil {
+		return u, fmt.Errorf("%w: the configuration file's path: %v", ErrUninstallStopped, err)
+	}
+	vettidPD := filepath.Dir(filepath.Dir(cfg))
+	unlock, err := installLock(vettidPD, true)
+	if err != nil {
+		return u, fmt.Errorf("%w: %w", ErrUninstallStopped, err)
+	}
+	err = uninstallLocked(o, cfg, &u)
+	uerr := unlock(true)
+	if err != nil {
+		return u, err
+	}
+	if uerr != nil {
+		u.Left = append(u.Left, uerr.Error())
+	}
+	// %ProgramData%\VettID, if nothing else is in it: another install may
+	// hold or have made it since, which leaves it.
+	if rerr := removeIfThere(vettidPD); rerr != nil && !inUse(rerr) {
+		u.Left = append(u.Left, fmt.Sprintf("the folder %s (%v)", vettidPD, rerr))
+	}
+	if len(u.Left) > 0 {
+		return u, ErrUninstallLeft
+	}
+	return u, nil
+}
+
+func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
+	n := o.Name
+	stop := func(format string, a ...any) error {
+		return fmt.Errorf("%w: %s", ErrUninstallStopped, fmt.Sprintf(format, a...))
+	}
+	agentDir := filepath.Dir(cfg)
+	state := filepath.Join(agentDir, n)
+	svcSID, err := windows.StringToSid(channel.ServiceSID(u.Service))
+	if err != nil {
+		return stop("the service's SID: %v", err)
+	}
+	exists, err := serviceExists(u.Service)
+	if err != nil {
+		return stop("whether the service %s is there could not be read: %v", u.Service, err)
+	}
+	_, serr := os.Lstat(state)
+	if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+		return stop("whether the state folder %s is there could not be read: %v", state, serr)
+	}
+	hasState := serr == nil
+
+	// 1. The keys, deleted by the service that holds them.
+	switch {
+	case exists:
+		answer, err := o.Forget(n)
+		u.Forgot = answer
+		if err != nil {
+			return stop("the service could not be confirmed to have deleted the pairing's keys and state (%v)", err)
+		}
+	case hasState:
+		return stop("the state folder %s is there but its service is not, so nothing can delete the pairing's keys in it", state)
+	}
+
+	// 2. The service: not to be started again, and stopped.
+	if exists {
+		if err := serviceDisableStop(u.Service); err != nil {
+			return stop("the service could not be confirmed stopped (%v)", err)
+		}
+	}
+
+	// 3. The runner accounts, by the SIDs they have, and their processes.
+	sids := map[int]*windows.SID{}
+	for slot := 1; slot <= runner.Slots; slot++ {
+		sid, ok, err := runnerLocalSID(n, slot)
+		if err != nil {
+			return stop("the run account of slot %d could not be looked up: %v", slot, err)
+		}
+		if ok {
+			sids[slot] = sid
+		}
+	}
+	if len(sids) > 0 {
+		ended, err := sweepRunners(u.Service, sids)
+		u.Ended = ended
+		if err != nil {
+			return stop("the run accounts' processes could not all be confirmed ended (%v)", err)
+		}
+	}
+
+	// From here on, every step is tried, and what fails is named.
+	left := func(what string, err error) { u.Left = append(u.Left, fmt.Sprintf("%s (%v)", what, err)) }
+	done := func(what string) { u.Removed = append(u.Removed, what) }
+
+	// 4. Each runner: its deny entries, then the account. An account
+	// whose entries could not all be taken off is kept with them.
+	for slot := 1; slot <= runner.Slots; slot++ {
+		sid := sids[slot]
+		if sid == nil {
+			continue
+		}
+		name, _ := runner.Name(n, slot)
+		if err := taskDenyRemove(sid); err != nil {
+			left(fmt.Sprintf("the scheduled-task deny entries for the run account %s (%s), and so the account", name, sid), err)
+			continue
+		}
+		done(fmt.Sprintf("the scheduled-task deny entries for the run account %s", name))
+		if err := runnerRemove(n, slot, sid); err != nil {
+			left(fmt.Sprintf("the run account %s (%s)", name, sid), err)
+			continue
+		}
+		done("the run account " + name)
+	}
+
+	// 5. The service account's rights, the service, its event source.
+	if err := serviceRights(svcSID); err != nil {
+		left("the service account's rights", err)
+	}
+	if exists {
+		if err := serviceDelete(u.Service); err != nil {
+			left("the service "+u.Service, err)
+		} else {
+			done("the service " + u.Service)
+		}
+	}
+	if there, err := eventSourceExists(u.Service); err != nil {
+		left("the event source "+u.Service, err)
+	} else if there {
+		if err := eventSourceRemove(u.Service); err != nil {
+			left("the event source "+u.Service, err)
+		} else {
+			done("the event source " + u.Service)
+		}
+	}
+
+	// 6. What forget left of the state folder.
+	if hasState {
+		if err := stateRemove(state); err != nil {
+			left("the state folder "+state, err)
+		} else {
+			done("the state folder " + state)
+		}
+	}
+
+	// 7. The agent folder's entry, the configuration, the program.
+	if err := agentFolderRevoke(n); err != nil {
+		left("the service's entry on the folder "+agentDir, err)
+	}
+	if _, err := os.Lstat(cfg); err == nil {
+		if err := os.Remove(cfg); err != nil {
+			left("the configuration file "+cfg, err)
+		} else {
+			done("the configuration file " + cfg)
+		}
+	}
+	if err := removeIfThere(agentDir); err != nil && !inUse(err) {
+		left("the folder "+agentDir, err)
+	}
+	removeProgramFolder(n, u)
+
+	// 8. The service account's profile.
+	if err := profileDelete(u.Service, svcSID, profileWait); err != nil {
+		left("the service account's profile", err)
+	}
+	return nil
+}
+
+// inUse: a folder not removed because something else is in it or holds
+// it, which is not this pairing's to remove.
+func inUse(err error) bool {
+	return errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+}
+
+// removeProgramFolder removes the files the install put in the pairing's
+// program folder, then the folder and %ProgramFiles%\VettID if nothing
+// else is in them. A file in use (the program running this uninstall)
+// and its folder are removed at the next restart.
+func removeProgramFolder(n string, u *Uninstalled) {
+	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
+	if err != nil {
+		u.Left = append(u.Left, fmt.Sprintf("the program folder (the Program Files folder: %v)", err))
+		return
+	}
+	dir := filepath.Join(pf, "VettID", n)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	later := false
+	for _, f := range []string{programName, launcherName} {
+		p := filepath.Join(dir, f)
+		err := removeIfThere(p)
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			if lerr := removeAtRestart(p); lerr == nil {
+				u.Later = append(u.Later, p)
+				later = true
+				continue
+			}
+		}
+		if err != nil {
+			u.Left = append(u.Left, fmt.Sprintf("%s (%v)", p, err))
+		}
+	}
+	if later {
+		if err := removeAtRestart(dir); err != nil {
+			u.Left = append(u.Left, fmt.Sprintf("the program folder %s (%v)", dir, err))
+		} else {
+			u.Later = append(u.Later, dir)
+		}
+		return
+	}
+	if err := removeIfThere(dir); err != nil {
+		u.Left = append(u.Left, fmt.Sprintf("the program folder %s (%v)", dir, err))
+		return
+	}
+	u.Removed = append(u.Removed, "the program folder "+dir)
+	if err := removeIfThere(filepath.Dir(dir)); err != nil && !inUse(err) {
+		u.Left = append(u.Left, fmt.Sprintf("the folder %s (%v)", filepath.Dir(dir), err))
+	}
+}
+
+// removeAtRestart has Windows remove path at the next restart.
+func removeAtRestart(path string) error {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	return windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
+}
+
+// realServiceDisableStop sets the service's start to disabled, so nobody
+// starts it again (the member may start it, but not change it), then
+// stops it and waits until the service manager reports it stopped.
+func realServiceDisableStop(name string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("the service manager: %w", err)
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if err != nil {
+		return fmt.Errorf("opening it: %w", err)
+	}
+	defer s.Close()
+	c, err := s.Config()
+	if err != nil {
+		return fmt.Errorf("reading its configuration: %w", err)
+	}
+	if c.StartType != mgr.StartDisabled {
+		c.StartType = mgr.StartDisabled
+		if err := s.UpdateConfig(c); err != nil {
+			return fmt.Errorf("disabling its start: %w", err)
+		}
+	}
+	return stopStarted(s)
+}
+
+// realServiceDelete deletes the service, which the service manager
+// finishes once no one holds it open.
+func realServiceDelete(name string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("the service manager: %w", err)
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("opening it: %w", err)
+	}
+	defer s.Close()
+	if err := s.Delete(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return err
+	}
+	return nil
+}
+
+// realSweepRunners ends every process of the runner accounts sids (by
+// slot), the service being stopped (or gone): none is in a live run. It
+// returns how many it ended, and an error unless every one is confirmed
+// ended: the sweep could not run with the debug privilege, or a process
+// could not be ended, or one could not be identified.
+func realSweepRunners(service string, sids map[int]*windows.SID) (int, error) {
+	c := sweep.Config{Runners: map[string]int{}, Live: func() (sweep.Live, error) { return stoppedLive(service) }}
+	for slot, sid := range sids {
+		c.Runners[sid.String()] = slot
+	}
+	r, err := sweep.Sweep(c)
+	if err != nil {
+		return 0, err
+	}
+	var why []string
+	if r.NoDebug {
+		why = append(why, "the debug privilege, which ending another account's processes needs, could not be enabled")
+	}
+	if r.LiveErr != "" {
+		why = append(why, "the service's state: "+r.LiveErr)
+	}
+	for _, f := range r.NotEnded {
+		why = append(why, fmt.Sprintf("process %d (%s) not ended: %s", f.PID, f.Image, f.Why))
+	}
+	for _, f := range r.Unsure {
+		why = append(why, fmt.Sprintf("process %d (%s) left: %s", f.PID, f.Image, f.Why))
+	}
+	for _, f := range r.Unidentified {
+		why = append(why, fmt.Sprintf("process %d (%s) not identified: %s", f.PID, f.Image, f.Why))
+	}
+	if len(why) > 0 {
+		return len(r.Ended), errors.New(strings.Join(why, "; "))
+	}
+	return len(r.Ended), nil
+}
+
+// stoppedLive is the sweep's live answer at uninstall: nothing is live
+// when the service manager reports the service stopped or gone; any
+// other state is an error.
+func stoppedLive(service string) (sweep.Live, error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return sweep.Live{}, fmt.Errorf("the service manager: %w", err)
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(service)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return sweep.Live{Stopped: true}, nil
+	}
+	if err != nil {
+		return sweep.Live{}, err
+	}
+	defer s.Close()
+	st, err := s.Query()
+	if err != nil {
+		return sweep.Live{}, err
+	}
+	if st.State != svc.Stopped {
+		return sweep.Live{}, fmt.Errorf("the service is in state %d, not stopped", st.State)
+	}
+	return sweep.Live{Stopped: true}, nil
+}
+
+var procDeleteProfile = windows.NewLazySystemDLL("userenv.dll").NewProc("DeleteProfileW")
+
+// realProfileDelete deletes the service account's profile (its folder
+// under ServiceProfiles and its registry entry), trying again for up to
+// wait while Windows still holds it after the service stopped. Neither
+// there is done.
+func realProfileDelete(service string, sid *windows.SID, wait time.Duration) error {
+	s, err := windows.UTF16PtrFromString(sid.String())
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		r, _, e := procDeleteProfile.Call(uintptr(unsafe.Pointer(s)), 0, 0)
+		if r != 0 || errors.Is(e, windows.ERROR_FILE_NOT_FOUND) || errors.Is(e, windows.ERROR_PATH_NOT_FOUND) {
+			// What Windows did not count as the profile: the folder
+			// without a registry entry, or the entry without a folder.
+			left, err := accountLeftovers(service)
+			if err != nil {
+				return fmt.Errorf("reading it back: %w", err)
+			}
+			if left == "" {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return errors.New(left)
+			}
+		} else if time.Now().After(deadline) {
+			return fmt.Errorf("still in use after %v: %w", wait, e)
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+// removeTree removes the folder root and everything in it as an
+// administrator: each entry opened relative to its open folder, as itself
+// (a link is removed, never followed), with the backup and restore
+// privileges on this thread only, so lists that name no administrator
+// (the service's state) don't stop it.
+func removeTree(root string) error {
+	return withPrivileges(func() error {
+		p, err := windows.UTF16PtrFromString(root)
+		if err != nil {
+			return err
+		}
+		h, err := windows.CreateFile(p, windows.DELETE|windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("opening it: %w", err)
+		}
+		defer windows.CloseHandle(h)
+		return removeOpen(h, root, 0)
+	})
+}
+
+// maxDepth bounds how deep removeTree goes (chosen).
+const maxDepth = 32
+
+// removeOpen empties h if it is a folder and not a link, then deletes it.
+func removeOpen(h windows.Handle, path string, depth int) error {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 && fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+		if depth >= maxDepth {
+			return fmt.Errorf("%s: more than %d folders deep", path, maxDepth)
+		}
+		names, err := listFolder(h)
+		if err != nil {
+			return fmt.Errorf("listing %s: %w", path, err)
+		}
+		for _, name := range names {
+			cp := filepath.Join(path, name)
+			ch, err := openRelative(h, name)
+			if err != nil {
+				return fmt.Errorf("opening %s: %w", cp, err)
+			}
+			err = removeOpen(ch, cp, depth+1)
+			windows.CloseHandle(ch)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	// FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE:
+	// the name goes at once, a read-only file included.
+	flags := uint32(0x1 | 0x2 | 0x10)
+	if err := windows.SetFileInformationByHandle(h, windows.FileDispositionInfoEx, (*byte)(unsafe.Pointer(&flags)), 4); err != nil {
+		return fmt.Errorf("deleting %s: %w", path, err)
+	}
+	return nil
+}
+
+// openRelative opens name in the folder dh as itself, to list and delete
+// it, with backup intent.
+func openRelative(dh windows.Handle, name string) (windows.Handle, error) {
+	n, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return 0, err
+	}
+	oa := windows.OBJECT_ATTRIBUTES{RootDirectory: dh, ObjectName: n}
+	oa.Length = uint32(unsafe.Sizeof(oa))
+	var h windows.Handle
+	var iosb windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&h, windows.DELETE|windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &oa, &iosb, nil, 0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
+		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+	if err != nil {
+		return 0, err
+	}
+	return h, nil
+}
+
+// listFolder reads the names in the folder h, but "." and "..".
+func listFolder(h windows.Handle) ([]string, error) {
+	var names []string
+	buf := make([]uint64, 8192) // 64 KiB, 8-byte aligned
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
+	for class := uint32(windows.FileFullDirectoryRestartInfo); ; class = windows.FileFullDirectoryInfo {
+		err := windows.GetFileInformationByHandleEx(h, class, &b[0], uint32(len(b)))
+		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+			return names, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		for off := 0; ; {
+			// FILE_FULL_DIR_INFO: NextEntryOffset (0), FileNameLength
+			// (60), FileName (68).
+			next := *(*uint32)(unsafe.Pointer(&b[off]))
+			n := *(*uint32)(unsafe.Pointer(&b[off+60]))
+			name := windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&b[off+68])), n/2))
+			if name != "." && name != ".." {
+				names = append(names, name)
+			}
+			if next == 0 {
+				break
+			}
+			off += int(next)
+		}
+	}
+}
+
+var procAdjustPrivileges = windows.NewLazySystemDLL("advapi32.dll").NewProc("AdjustTokenPrivileges")
+
+// withPrivileges runs fn on one thread impersonating this process, with
+// the backup and restore privileges enabled on that thread's token only
+// (the process token is not changed), and reverts before it returns. It
+// refuses to run fn if either can't be enabled.
+func withPrivileges(fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.ImpersonateSelf(windows.SecurityImpersonation); err != nil {
+		return fmt.Errorf("impersonating itself: %w", err)
+	}
+	defer windows.RevertToSelf()
+	var tok windows.Token
+	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, true, &tok); err != nil {
+		return fmt.Errorf("its thread's token: %w", err)
+	}
+	defer tok.Close()
+	for _, name := range []string{"SeBackupPrivilege", "SeRestorePrivilege"} {
+		var luid windows.LUID
+		p, _ := windows.UTF16PtrFromString(name)
+		if err := windows.LookupPrivilegeValue(nil, p, &luid); err != nil {
+			return err
+		}
+		tp := windows.Tokenprivileges{PrivilegeCount: 1}
+		tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
+		// It succeeds without the privilege, and says so only in the last
+		// error.
+		r, _, e := procAdjustPrivileges.Call(uintptr(tok), 0, uintptr(unsafe.Pointer(&tp)), 0, 0, 0)
+		if r == 0 || errors.Is(e, windows.ERROR_NOT_ALL_ASSIGNED) {
+			return fmt.Errorf("the privilege %s: %v", name, e)
+		}
+	}
+	return fn()
+}

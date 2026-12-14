@@ -1009,10 +1009,6 @@ func RevokeAgentFolderAccess(n string) error {
 	if err != nil {
 		return err
 	}
-	sid, err := windows.StringToSid(channel.ServiceSID(channel.ServiceName(n)))
-	if err != nil {
-		return err
-	}
 	// The same lock as installs: no shared folder, nothing to remove.
 	unlock, err := installLock(filepath.Dir(filepath.Dir(cfg)), false)
 	if errors.Is(err, errNoSharedFolder) {
@@ -1022,6 +1018,20 @@ func RevokeAgentFolderAccess(n string) error {
 		return err
 	}
 	defer unlock(false)
+	return revokeAgentFolderAccess(n)
+}
+
+// revokeAgentFolderAccess is RevokeAgentFolderAccess for a caller that
+// holds the install lock.
+func revokeAgentFolderAccess(n string) error {
+	cfg, err := configPath(n)
+	if err != nil {
+		return err
+	}
+	sid, err := windows.StringToSid(channel.ServiceSID(channel.ServiceName(n)))
+	if err != nil {
+		return err
+	}
 	// No agent folder: nothing to remove.
 	err = setFolderAccess(filepath.Dir(cfg), sid, windows.REVOKE_ACCESS)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
