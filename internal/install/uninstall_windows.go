@@ -31,6 +31,11 @@ type UninstallOptions struct {
 	// its answer: an error unless it answered that it forgot them or held
 	// none.
 	Forget func(n string) (string, error)
+	// KeysOverwrite: if the service can't delete the keys (forget fails,
+	// or there is no service), go on anyway, overwriting every file in
+	// the state folder as an administrator before removing it (the
+	// lead's call, GC #27920). Without it, the uninstall stops there.
+	KeysOverwrite bool
 }
 
 // Uninstalled is what an uninstall did.
@@ -38,6 +43,12 @@ type Uninstalled struct {
 	Service string
 	// Forgot is the service's answer to forget, when it was asked.
 	Forgot string
+	// NotForgotten is why the service did not delete the keys, when it
+	// did not and KeysOverwrite went on without it.
+	NotForgotten string
+	// Overwritten: the state folder's files were overwritten by this
+	// uninstall (KeysOverwrite), not wiped by the service.
+	Overwritten bool
 	// Ended is how many runner processes the sweep ended.
 	Ended int
 	// Removed names what was removed, in order.
@@ -150,16 +161,25 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	}
 	hasState := serr == nil
 
-	// 1. The keys, deleted by the service that holds them.
+	// 1. The keys, deleted by the service that holds them; with
+	// KeysOverwrite, overwritten by this uninstall if it can't.
+	forgotten := !hasState
 	switch {
 	case exists:
 		answer, err := o.Forget(n)
 		u.Forgot = answer
-		if err != nil {
+		switch {
+		case err == nil:
+			forgotten = true
+		case !o.KeysOverwrite:
 			return stop("the service could not be confirmed to have deleted the pairing's keys and state (%v)", err)
+		default:
+			u.NotForgotten = err.Error()
 		}
-	case hasState:
+	case hasState && !o.KeysOverwrite:
 		return stop("the state folder %s is there but its service is not, so nothing can delete the pairing's keys in it", state)
+	case hasState:
+		u.NotForgotten = "its service is not there"
 	}
 
 	// 2. The service: not to be started again, and stopped.
@@ -235,9 +255,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 
 	// 6. What forget left of the state folder.
 	if hasState {
-		if err := stateRemove(state, svcSID); err != nil {
+		overwrite := !forgotten
+		switch err := stateRemove(state, svcSID, overwrite); {
+		case err != nil && overwrite:
+			left("the state folder "+state+", whose keys may not all be overwritten", err)
+		case err != nil:
 			left("the state folder "+state, err)
-		} else {
+		default:
+			u.Overwritten = overwrite
 			done("the state folder " + state)
 		}
 	}
@@ -481,7 +506,12 @@ func realProfileDelete(service string, sid *windows.SID, wait time.Duration) err
 // a link, owned by owner (the pairing's service account, AGENT-PLAN
 // A5.5), checked on the handle that removes it; otherwise nothing in it
 // is touched.
-func removeTree(root string, owner *windows.SID) error {
+//
+// With overwrite, each file is overwritten with zeros and flushed before
+// it is removed; a file with more than one name (a hard link, whose other
+// name may be outside the tree) is neither overwritten nor removed, and is
+// an error.
+func removeTree(root string, owner *windows.SID, overwrite bool) error {
 	return withPrivileges(func() error {
 		p, err := windows.UTF16PtrFromString(root)
 		if err != nil {
@@ -500,7 +530,7 @@ func removeTree(root string, owner *windows.SID) error {
 		if err := ownFolder(h, owner); err != nil {
 			return fmt.Errorf("%v, so nothing in it was touched", err)
 		}
-		return removeOpen(h, root, 0)
+		return removeOpen(h, root, 0, overwrite)
 	})
 }
 
@@ -534,7 +564,7 @@ func ownFolder(h windows.Handle, owner *windows.SID) error {
 const maxDepth = 32
 
 // removeOpen empties h if it is a folder and not a link, then deletes it.
-func removeOpen(h windows.Handle, path string, depth int) error {
+func removeOpen(h windows.Handle, path string, depth int, overwrite bool) error {
 	var fi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
@@ -553,11 +583,19 @@ func removeOpen(h windows.Handle, path string, depth int) error {
 			if err != nil {
 				return fmt.Errorf("opening %s: %w", cp, err)
 			}
-			err = removeOpen(ch, cp, depth+1)
+			err = removeOpen(ch, cp, depth+1, overwrite)
 			windows.CloseHandle(ch)
 			if err != nil {
 				return err
 			}
+		}
+	}
+	if overwrite && fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+		if fi.NumberOfLinks != 1 {
+			return fmt.Errorf("%s has %d names (a hard link), so it is not overwritten", path, fi.NumberOfLinks)
+		}
+		if err := zeroFile(h, int64(fi.FileSizeHigh)<<32|int64(fi.FileSizeLow)); err != nil {
+			return fmt.Errorf("overwriting %s: %w", path, err)
 		}
 	}
 	// FILE_DISPOSITION_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE:
@@ -569,8 +607,31 @@ func removeOpen(h windows.Handle, path string, depth int) error {
 	return nil
 }
 
-// openRelative opens name in the folder dh as itself, to list and delete
-// it, with backup intent.
+// zeroFile writes size zero bytes over h from its start and flushes them.
+func zeroFile(h windows.Handle, size int64) error {
+	if _, err := windows.Seek(h, 0, 0); err != nil {
+		return err
+	}
+	buf := make([]byte, 64<<10)
+	for left := size; left > 0; {
+		n := int64(len(buf))
+		if left < n {
+			n = left
+		}
+		var done uint32
+		if err := windows.WriteFile(h, buf[:n], &done, nil); err != nil {
+			return err
+		}
+		if done == 0 {
+			return errors.New("nothing was written")
+		}
+		left -= int64(done)
+	}
+	return windows.FlushFileBuffers(h)
+}
+
+// openRelative opens name in the folder dh as itself, to list, overwrite
+// and delete it, with backup intent.
 func openRelative(dh windows.Handle, name string) (windows.Handle, error) {
 	n, err := windows.NewNTUnicodeString(name)
 	if err != nil {
@@ -580,7 +641,7 @@ func openRelative(dh windows.Handle, name string) (windows.Handle, error) {
 	oa.Length = uint32(unsafe.Sizeof(oa))
 	var h windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&h, windows.DELETE|windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &oa, &iosb, nil, 0,
+	err = windows.NtCreateFile(&h, windows.DELETE|windows.FILE_LIST_DIRECTORY|windows.FILE_WRITE_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &oa, &iosb, nil, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
 		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 	if err != nil {

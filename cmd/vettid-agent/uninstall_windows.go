@@ -71,8 +71,9 @@ func runUninstall(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	name := fs.String("name", "", "the `NAME` of the pairing")
 	yes := fs.Bool("yes", false, "uninstall without asking to confirm")
+	overwrite := fs.Bool("keys-overwrite", false, "if the service can't delete the pairing's keys, overwrite them as an administrator and go on")
 	fs.Usage = func() {
-		fmt.Fprint(stderr, `Usage: vettid-agent uninstall --name NAME [--yes]
+		fmt.Fprint(stderr, `Usage: vettid-agent uninstall --name NAME [--yes] [--keys-overwrite]
 
 Removes a pairing's connector service and everything its install made:
 first the service deletes the pairing's keys and state, then the
@@ -80,7 +81,11 @@ service is stopped, the run accounts' processes are ended, and the run
 accounts, the service, its configuration and its program are removed.
 Run it from a prompt opened with "Run as administrator". If the keys
 can't be confirmed deleted, or the service or a run can't be confirmed
-stopped, nothing is removed, and it can be run again.
+stopped, nothing is removed, and it can be run again. With
+--keys-overwrite, keys the service can't delete are overwritten by the
+uninstall instead, and it goes on.
+
+The vault is not told: remove the agent in the VettID app as well.
 
 `)
 		fs.PrintDefaults()
@@ -112,14 +117,17 @@ stopped, nothing is removed, and it can be run again.
 			return 1
 		}
 	}
-	u, err := uninstallRun(installer.UninstallOptions{Name: *name, Forget: forgetService})
+	u, err := uninstallRun(installer.UninstallOptions{Name: *name, Forget: forgetService, KeysOverwrite: *overwrite})
 	if u.Forgot != "" {
 		fmt.Fprintf(stdout, "The service answered: %s\n", u.Forgot)
 	}
 	if errors.Is(err, installer.ErrUninstallStopped) {
 		fmt.Fprintf(stderr, "vettid-agent uninstall: %v\n", err)
-		fmt.Fprintln(stdout, "Nothing was removed. Once the reason is dealt with, run uninstall again.")
+		fmt.Fprintln(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent. Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on.")
 		return 1
+	}
+	if u.NotForgotten != "" {
+		fmt.Fprintf(stdout, "The service did not delete the pairing's keys (%s).\n", u.NotForgotten)
 	}
 	if u.Ended > 0 {
 		fmt.Fprintf(stdout, "Ended %d processes of the run accounts.\n", u.Ended)
@@ -130,14 +138,18 @@ stopped, nothing is removed, and it can be run again.
 	for _, l := range u.Later {
 		fmt.Fprintf(stdout, "%s is removed when the computer restarts (it is in use).\n", l)
 	}
+	if u.Overwritten {
+		fmt.Fprintln(stdout, "The pairing's keys and state were overwritten by this uninstall, not deleted by the service.")
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "vettid-agent uninstall: %v:\n", err)
 		for _, l := range u.Left {
 			fmt.Fprintf(stderr, "  %s\n", l)
 		}
 		fmt.Fprintln(stdout, "An administrator removes what is listed as left; running uninstall again tries again.")
+		fmt.Fprintln(stdout, "The vault still lists the agent: remove it in the VettID app.")
 		return 1
 	}
-	fmt.Fprintf(stdout, "Uninstalled the connector for pairing %s. Remove the agent on your phone too.\n", *name)
+	fmt.Fprintf(stdout, "Uninstalled the connector for pairing %s. The vault still lists the agent: remove it in the VettID app.\n", *name)
 	return 0
 }

@@ -3,6 +3,7 @@
 package install
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -117,8 +118,12 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	serviceRights = func(*windows.SID) error { logf("rights"); return nil }
 	serviceDelete = func(string) error { logf("delete"); return f.delErr }
 	eventSourceRemove = func(string) error { logf("event"); return nil }
-	stateRemove = func(_ string, owner *windows.SID) error {
-		logf("state")
+	stateRemove = func(_ string, owner *windows.SID, overwrite bool) error {
+		if overwrite {
+			logf("state-overwrite")
+		} else {
+			logf("state")
+		}
 		if owner.String() != channel.ServiceSID("vettid-agent-work") {
 			t.Errorf("the state folder checked against %v, not the service's SID", owner)
 		}
@@ -302,7 +307,7 @@ func TestRemoveTree(t *testing.T) {
 	}
 	// Owned by another account: nothing in it is touched.
 	other, _ := windows.StringToSid("S-1-5-80-1-2-3-4-5")
-	err = removeTree(tree, other)
+	err = removeTree(tree, other, false)
 	if err != nil && strings.Contains(err.Error(), "privilege") {
 		t.Skipf("needs the backup and restore privileges (an elevated administrator): %v", err)
 	}
@@ -317,13 +322,13 @@ func TestRemoveTree(t *testing.T) {
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, out)
 	}
-	if err := removeTree(link, owner); err == nil || !strings.Contains(err.Error(), "it is a link") {
+	if err := removeTree(link, owner, false); err == nil || !strings.Contains(err.Error(), "it is a link") {
 		t.Errorf("a link: %v", err)
 	}
 	if _, err := os.Stat(keep); err != nil {
 		t.Errorf("a link: its target was changed: %v", err)
 	}
-	if err := removeTree(tree, owner); err != nil {
+	if err := removeTree(tree, owner, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(tree); !errors.Is(err, os.ErrNotExist) {
@@ -333,7 +338,124 @@ func TestRemoveTree(t *testing.T) {
 		t.Errorf("the link's target was followed: %v", err)
 	}
 	// Gone already: no error.
-	if err := removeTree(tree, owner); err != nil {
+	if err := removeTree(tree, owner, false); err != nil {
 		t.Errorf("again: %v", err)
+	}
+}
+
+// With KeysOverwrite, a forget that fails, or no service beside a state
+// folder, goes on: the state folder is overwritten, then removed, and the
+// uninstall says so.
+func TestUninstallKeysOverwrite(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		set    func(f *fakeUninstall)
+		steps  string
+		reason string
+	}{
+		{"forget fails", func(f *fakeUninstall) { f.forgetErr = errors.New("no answer") },
+			"lock forget stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event state-overwrite revoke profile unlock", "no answer"},
+		{"no service", func(f *fakeUninstall) { f.exists = false },
+			"lock sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights event state-overwrite revoke profile unlock", "its service is not there"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeUninstall(t)
+			c.set(f)
+			if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+			if err != nil {
+				t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
+			}
+			if got := strings.Join(f.log, " "); got != c.steps {
+				t.Errorf("steps\n got %s\nwant %s", got, c.steps)
+			}
+			if !u.Overwritten || !strings.Contains(u.NotForgotten, c.reason) {
+				t.Errorf("Overwritten %v, NotForgotten %q", u.Overwritten, u.NotForgotten)
+			}
+		})
+	}
+	// Forgotten by the service: nothing is overwritten, even with the flag.
+	f := newFakeUninstall(t)
+	if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+	if err != nil || u.Overwritten || u.NotForgotten != "" || !strings.Contains(strings.Join(f.log, " "), " state revoke") {
+		t.Errorf("forgotten: %v, Overwritten %v, %q, steps %v", err, u.Overwritten, u.NotForgotten, f.log)
+	}
+	// The stop and the sweep still stop it.
+	f = newFakeUninstall(t)
+	f.forgetErr, f.stopErr = errors.New("no answer"), errors.New("still running")
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true}); !errors.Is(err, ErrUninstallStopped) {
+		t.Errorf("not stopped: %v", err)
+	}
+}
+
+// removeTree with overwrite: each file is zeroed before its name goes
+// (read back through a handle the test keeps open), and a file with a
+// second name is refused, neither overwritten nor removed.
+func TestRemoveTreeOverwrite(t *testing.T) {
+	root := t.TempDir()
+	tree := filepath.Join(root, "state")
+	if err := os.MkdirAll(filepath.Join(tree, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("key material, not to be left")
+	f := filepath.Join(tree, "sub", "state.bin")
+	if err := os.WriteFile(f, secret, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(tree, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, _ := sd.Owner()
+	fp, _ := windows.UTF16PtrFromString(f)
+	kept, err := windows.CreateFile(fp, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(kept)
+	err = removeTree(tree, owner, true)
+	if err != nil && strings.Contains(err.Error(), "privilege") {
+		t.Skipf("needs the backup and restore privileges (an elevated administrator): %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(tree); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the tree: %v", err)
+	}
+	got := make([]byte, len(secret))
+	var n uint32
+	if _, err := windows.Seek(kept, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.ReadFile(kept, got, &n, nil); err != nil || int(n) != len(secret) {
+		t.Fatalf("reading it back: %d bytes, %v", n, err)
+	}
+	if !bytes.Equal(got, make([]byte, len(secret))) {
+		t.Errorf("not overwritten: %q", got)
+	}
+
+	// A file with a second name outside the tree.
+	tree2 := filepath.Join(root, "state2")
+	if err := os.Mkdir(tree2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(root, "outside.txt")
+	if err := os.WriteFile(outside, secret, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outside, filepath.Join(tree2, "link.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeTree(tree2, owner, true); err == nil || !strings.Contains(err.Error(), "2 names") {
+		t.Errorf("a hard link: %v", err)
+	}
+	if b, err := os.ReadFile(outside); err != nil || !bytes.Equal(b, secret) {
+		t.Errorf("the other name's file was changed: %q, %v", b, err)
 	}
 }
