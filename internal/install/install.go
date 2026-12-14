@@ -64,6 +64,14 @@ var (
 	// accounts' passwords could not be handed to the service, so runs stay
 	// off (the lead's call a); nothing is undone.
 	ErrRunnersNotStored = errors.New("the runner passwords were not stored")
+	// ErrRunnersUnknown: everything was installed, the runner passwords
+	// were sent, and whether the service stored them is not known: its
+	// answer was lost and it could not be asked again (AGENT-PLAN A5.5,
+	// 0.1.32); nothing is undone.
+	ErrRunnersUnknown = errors.New("whether the runner passwords were stored is not known")
+	// ErrHandOverNoAnswer: the runner passwords were written to the
+	// service, but its answer was lost (Options.SendRunners says so).
+	ErrHandOverNoAnswer = errors.New("the service's answer was lost")
 )
 
 // PrivilegesRefused are the privileges a member may not hold, itself or
@@ -119,7 +127,12 @@ func Refusal(err error, user string) string {
 		return "A connector of this name is already installed on this computer (" + detail(err) + "). Choose another name, or remove that one first."
 	case errors.Is(err, ErrRunnersNotStored):
 		// (chosen; not in the spec)
-		return "The connector is installed, but it can't run programs yet: its run accounts' passwords could not be handed to its service (" + detail(err) + "). Runs stay off until they are. Run `vettid-agent install --upgrade` for this pairing once it is available, or remove the pairing with `vettid-agent uninstall`."
+		// Only commands this release has are named, by the program's
+		// path, in the lines the install command prints after it.
+		return "The connector is installed, but it can't run programs yet: its run accounts' passwords could not be handed to its service (" + detail(err) + "). Runs stay held until they are; this release can't hand them over again."
+	case errors.Is(err, ErrRunnersUnknown):
+		// (chosen; not in the spec)
+		return "The connector is installed, but whether its run accounts' passwords reached its service is not known (" + detail(err) + "). Runs work only if they did."
 	case errors.Is(err, ErrSharedFolder):
 		// (chosen; not in the spec)
 		return "The connector's shared folder can be changed by an account that is not an administrator (" + detail(err) + "). The connector doesn't install into it or take it over. An administrator should check who made it, remove it, and run this again."
@@ -142,7 +155,7 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrInstallFailed, ErrRunnersNotStored} {
+	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

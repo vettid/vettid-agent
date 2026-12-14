@@ -93,6 +93,10 @@ type serviceHost struct {
 	// it does not keep or clear them) on Windows; nil where runs are not
 	// built, and the op is refused.
 	SetRunners func(pws [][]byte) error
+	// RunnersStored reports whether a generation of runner passwords is in
+	// the store (the runners op with no passwords); nil where runs are not
+	// built.
+	RunnersStored func() (bool, error)
 	// SlotLines is what status says of the run slots (Windows); nil says
 	// nothing.
 	SlotLines func() []string
@@ -588,11 +592,17 @@ const runnerSlots = 2
 // maxRunnerPassword bounds each password the runners op carries.
 const maxRunnerPassword = 256
 
+// runnersAbsent is the runners op's exit status when a query finds no
+// runner passwords stored (chosen; not in the spec).
+const runnersAbsent = 3
+
 // runners answers the runners op (an elevated administrator only,
 // Admit): it stores the two runner passwords the request carries
 // (SetRunners) and clears them. Nothing it says holds a password. The
 // passwords take effect when the service next starts (chosen; not in the
-// spec).
+// spec). A request with no passwords asks whether a generation is stored
+// (AGENT-PLAN A5.5, 0.1.32: a hand-over whose answer was lost is checked
+// against the store): exit 0 stored, runnersAbsent none, 1 unknown.
 func (h *serviceHost) runners(rw io.ReadWriter) {
 	out := &consoleWriter{w: rw}
 	req, err := channel.ReadRunners(rw)
@@ -606,9 +616,24 @@ func (h *serviceHost) runners(rw io.ReadWriter) {
 		out.exit(1)
 		return
 	}
-	if h.SetRunners == nil {
+	if h.SetRunners == nil || h.RunnersStored == nil {
 		fmt.Fprintln(out, "Runs in separate accounts are not built for this system.")
 		out.exit(1)
+		return
+	}
+	if len(req.Runners) == 0 {
+		stored, err := h.RunnersStored()
+		switch {
+		case err != nil:
+			fmt.Fprintln(out, "Whether runner passwords are stored could not be read:", err)
+			out.exit(1)
+		case stored:
+			fmt.Fprintln(out, "Runner passwords are stored.")
+			out.exit(0)
+		default:
+			fmt.Fprintln(out, "No runner passwords are stored.")
+			out.exit(runnersAbsent)
+		}
 		return
 	}
 	if len(req.Runners) != runnerSlots {

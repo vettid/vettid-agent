@@ -92,8 +92,9 @@ member's agent starts it when it needs it.
 	if err != nil {
 		return fail(installer.Refusal(fmt.Errorf("%w: finding this program: %v", installer.ErrInstallFailed, err), m.Name))
 	}
-	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog, SendRunners: sendRunners})
-	if err != nil && !errors.Is(err, installer.ErrRunnersNotStored) {
+	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog, SendRunners: sendRunners, RunnersStored: queryRunners})
+	kept := errors.Is(err, installer.ErrRunnersNotStored) || errors.Is(err, installer.ErrRunnersUnknown)
+	if err != nil && !kept {
 		return fail(installer.Refusal(err, m.Name))
 	}
 	fmt.Fprintf(stdout, "Installed the service %s, the program in %s and the configuration %s.\n", in.Service, in.ProgramDir, in.Config)
@@ -103,13 +104,18 @@ member's agent starts it when it needs it.
 	if !in.Launcher {
 		fmt.Fprintf(stdout, "The launcher was not beside this program, so it was not copied: runs need it.\n")
 	}
-	if err != nil {
-		// Installed, but runs stay off (the lead's call a).
-		return fail(installer.Refusal(err, m.Name))
-	}
 	if in.Note != "" {
 		fmt.Fprintln(stdout, in.Note)
 	}
+	if err != nil {
+		// Installed, but runs held or not known to work (the lead's call
+		// a): it can still be paired, and the status says which.
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.Refusal(err, m.Name))
+		fmt.Fprintf(stdout, "To see whether runs are held, from a prompt opened with \"Run as administrator\":\n  \"%s\" status --name %s\nIt says \"no runner passwords are stored yet\" while they are.\n", in.Program, *name)
+	}
 	fmt.Fprintf(stdout, "Next, pair it, from a prompt opened with \"Run as administrator\":\n  \"%s\" pair --name %s <pairing code>\n", in.Program, *name)
+	if err != nil {
+		return 1
+	}
 	return 0
 }

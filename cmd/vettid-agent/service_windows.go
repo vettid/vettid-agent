@@ -340,6 +340,7 @@ func startService(n string) error {
 func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, ss *serviceSlots) *serviceHost {
 	h := windowsHost(dir, cfg, logger, ss.slots)
 	h.SetRunners = ss.setRunners
+	h.RunnersStored = ss.runnersStored
 	h.SlotLines = ss.lines
 	h.runs = ss
 	return h

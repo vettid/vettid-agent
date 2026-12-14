@@ -367,7 +367,8 @@ jobs:
           done
           for t in "the_service's_configuration" one_LSA_grant "the_service's_access_list" the_files \
                    a_second_install_of_the_name_is_refused "the_member_may_start_and_query_it,_not_stop_or_change_it" it_starts_with_its_privileges \
-                   the_run_accounts_and_their_passwords a_failed_hand-over_keeps_the_install,_runs_off \
+                   the_run_accounts_and_their_passwords a_failed_first_start_is_undone \
+                   a_failed_hand-over_keeps_the_install,_runs_off \
                    two_more_pairings_install_beside_the_first,_at_once \
                    a_link_beside_VettID_in_Program_Files_does_not_stop_it; do
             grep -qF -- "--- PASS: TestInstallEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::install: $t did not pass"; exit 1; }

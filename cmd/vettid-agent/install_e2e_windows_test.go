@@ -308,6 +308,41 @@ func TestInstallEndToEnd(t *testing.T) {
 		}
 	})
 
+	// A first start that fails (the program is not a service) is undone
+	// with the rest: no service, run account, configuration or program
+	// folder is left.
+	t.Run("a failed first start is undone", func(t *testing.T) {
+		bad := t.TempDir()
+		copyFile(t, filepath.Join(os.Getenv("SystemRoot"), "System32", "whoami.exe"), filepath.Join(bad, "vettid-agent.exe"))
+		nn := "inst" + randomHex(4)
+		t.Cleanup(func() { uninstallForTest(t, nn) })
+		_, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
+			Program: filepath.Join(bad, "vettid-agent.exe"), SendRunners: func(string, [][]byte) (string, error) { return "", nil }})
+		if !errors.Is(err, installer.ErrInstallFailed) || !strings.Contains(err.Error(), "starting the service ") {
+			t.Fatalf("Install: %v", err)
+		}
+		t.Logf("install said: %v", err)
+		if strings.Contains(err.Error(), "could not be undone") {
+			t.Errorf("something was left: %v", err)
+		}
+		if ss, err := m.OpenService(channel.ServiceName(nn)); err == nil {
+			ss.Close()
+			t.Error("the service is left")
+		}
+		for slot := 1; slot <= runner.Slots; slot++ {
+			if _, ok, err := runner.LocalSID(nn, slot); err != nil || ok {
+				t.Errorf("the run account of slot %d: %v %v", slot, ok, err)
+			}
+		}
+		cfg, _ := channel.ConfigPath(nn)
+		pf, _ := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+		for _, p := range []string{cfg, filepath.Join(pf, "VettID", nn)} {
+			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s: %v", p, err)
+			}
+		}
+	})
+
 	// A hand-over that fails after the service's first start: the install
 	// is kept and says so; runs stay off; the state folder the service
 	// made is its own and SYSTEM's only; the service is stopped.

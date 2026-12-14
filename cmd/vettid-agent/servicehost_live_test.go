@@ -90,6 +90,7 @@ func TestHostRunners(t *testing.T) {
 		t.Errorf("no SetRunners: %d %q", code, text)
 	}
 	var stored [][]byte
+	th.h.RunnersStored = func() (bool, error) { return stored != nil, nil }
 	th.h.SetRunners = func(got [][]byte) error {
 		stored = nil
 		for _, pw := range got {
@@ -122,6 +123,27 @@ func TestHostRunners(t *testing.T) {
 	th.h.SetRunners = func([][]byte) error { return errors.New("the folder is gone") }
 	if text, code := askRunners(t, th, pws); code != 1 || !strings.Contains(text, "could not be stored") {
 		t.Errorf("SetRunners failing: %d %q", code, text)
+	}
+	// A request with no passwords asks whether a generation is stored:
+	// 0 stored, runnersAbsent none, 1 when the store can't be read.
+	for _, c := range []struct {
+		stored bool
+		err    error
+		code   int
+		text   string
+	}{
+		{true, nil, 0, "Runner passwords are stored."},
+		{false, nil, runnersAbsent, "No runner passwords are stored."},
+		{false, errors.New("the folder is gone"), 1, "could not be read: the folder is gone"},
+	} {
+		th.h.RunnersStored = func() (bool, error) { return c.stored, c.err }
+		if text, code := askRunners(t, th, nil); code != c.code || !strings.Contains(text, c.text) {
+			t.Errorf("the query (%v, %v): %d %q", c.stored, c.err, code, text)
+		}
+	}
+	th.h.RunnersStored = nil
+	if text, code := askRunners(t, th, nil); code != 1 || !strings.Contains(text, "not built") {
+		t.Errorf("the query, not built: %d %q", code, text)
 	}
 }
 

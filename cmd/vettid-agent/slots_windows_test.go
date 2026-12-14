@@ -120,7 +120,7 @@ func TestOpenSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := hostWithSlots(filepath.Join(dir, "state"), channel.ServiceConfig{}, testLog, ss)
-	if sl, ok := h.Slots.(slotsLive); !ok || sl.s != ss.slots || h.SetRunners == nil || h.SlotLines == nil {
+	if sl, ok := h.Slots.(slotsLive); !ok || sl.s != ss.slots || h.SetRunners == nil || h.RunnersStored == nil || h.SlotLines == nil {
 		t.Errorf("the host: slots %#v, runners op %v, status lines %v", h.Slots, h.SetRunners != nil, h.SlotLines != nil)
 	}
 	ss.Close()

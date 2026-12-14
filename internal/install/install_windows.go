@@ -42,6 +42,10 @@ type Options struct {
 	// service (the runners op) and returns its answer; nil, the hand-over
 	// is skipped (tests of the steps alone).
 	SendRunners func(n string, pws [][]byte) (string, error)
+	// RunnersStored asks pairing n's running service whether runner
+	// passwords are stored (the runners op with none), for a hand-over
+	// whose answer was lost (ErrHandOverNoAnswer).
+	RunnersStored func(n string) (bool, error)
 }
 
 // Installed is what Install made.
@@ -147,19 +151,20 @@ var (
 	adminOnlyAncestors = run.AdminOnlyAncestors
 	// lockWait is how long an install waits for another's lock.
 	lockWait = 5 * time.Minute
-	// runnerExists, runnerCreate, runnerRemove and runnerLogon are the
-	// runner package's: whether a local user has slot's runner name, and
-	// making, removing and signing on a runner.
-	runnerExists = func(n string, slot int) (bool, error) {
-		_, ok, err := runner.LocalSID(n, slot)
-		return ok, err
-	}
-	runnerCreate = runner.Create
-	runnerRemove = runner.Remove
-	runnerLogon  = runner.CheckLogon
-	// handOver starts the service, hands it the runner passwords and
-	// stops it.
+	// runnerLocalSID, runnerCreate, runnerRemove and runnerLogon are the
+	// runner package's: the SID of the local user with slot's runner name,
+	// and making, removing and signing on a runner.
+	runnerLocalSID = runner.LocalSID
+	runnerCreate   = runner.Create
+	runnerRemove   = runner.Remove
+	runnerLogon    = runner.CheckLogon
+	// handOver hands the started service the runner passwords and stops
+	// it.
 	handOver = realHandOver
+	// serviceStart starts the service and waits for it to run; serviceStop
+	// stops it and waits.
+	serviceStart = realServiceStart
+	serviceStop  = realServiceStop
 	// installSteps are the changes Install makes, in order.
 	installSteps = realSteps
 	// installLock waits for and takes the computer's install lock in the
@@ -171,14 +176,20 @@ var (
 // program in %ProgramFiles%\VettID\<n>\, the shared folders under
 // %ProgramData%\VettID, the configuration file, the Event Log source, and
 // the service vettid-agent-<n> in an account of its own with the one
-// privilege it is granted. The member's checks (CheckMember) come first,
-// and are the caller's. Nothing is started.
+// privilege it is granted, and the pairing's two run accounts. The
+// member's checks (CheckMember) come first, and are the caller's. With
+// o.SendRunners, the service is then started once and handed the run
+// accounts' passwords, and stopped.
 //
-// A name with a service, a configuration file, a program folder or an
-// event source of its own already is refused (ErrInstalled), and so is a
-// shared folder another account could change (ErrSharedFolder): the
-// installer never takes one over. Each change is undone if a later one
-// fails (ErrInstallFailed, naming what could not be undone).
+// A name with a service, a configuration file, a program folder, an
+// event source or a run account of its own already is refused
+// (ErrInstalled), and so is a shared folder another account could change
+// (ErrSharedFolder): the installer never takes one over. Each change, the
+// service's first start included, is undone if a later one fails
+// (ErrInstallFailed, naming what could not be undone). Once the service
+// runs nothing is undone: a hand-over that fails keeps the install, with
+// runs held (ErrRunnersNotStored) or its outcome not known
+// (ErrRunnersUnknown), and the Installed returned with the error.
 func Install(o Options) (Installed, error) {
 	if !channel.ValidName(o.Name) {
 		return Installed{}, fmt.Errorf("%w: %q is not a pairing's name", ErrInstallFailed, o.Name)
@@ -218,7 +229,7 @@ func Install(o Options) (Installed, error) {
 	// A failed install removes %ProgramData%\VettID if the lock made it
 	// and it is empty. One whose runner passwords were not handed over is
 	// installed, and keeps everything.
-	kept := errors.Is(err, ErrRunnersNotStored)
+	kept := errors.Is(err, ErrRunnersNotStored) || errors.Is(err, ErrRunnersUnknown)
 	uerr := unlock(err != nil && !kept)
 	if kept {
 		return in, err
@@ -243,13 +254,11 @@ func installLocked(o Options, in *Installed) error {
 	if o.SendRunners == nil {
 		return nil
 	}
-	// The hand-over starts the service, which makes its state folder: past
-	// it nothing is undone (the lead's call a). Runs stay off until the
-	// passwords are stored, and the error says so.
-	if err := handOver(o, in); err != nil {
-		return fmt.Errorf("%w: %w", ErrRunnersNotStored, err)
-	}
-	return nil
+	// The service is running (the last step started it, and made its
+	// state folder): past here nothing is undone (the lead's call a, GC
+	// #27521). Runs stay held until the passwords are stored, and the
+	// error says so.
+	return handOver(o, in)
 }
 
 // preflight refuses, before anything is changed, a name that is in use
@@ -286,7 +295,7 @@ func preflight(n string, in Installed) error {
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrInstallFailed, err)
 		}
-		exists, err := runnerExists(n, slot)
+		_, exists, err := runnerLocalSID(n, slot)
 		if err != nil {
 			return fmt.Errorf("%w: looking for the runner account %s: %v", ErrInstallFailed, name, err)
 		}
@@ -335,8 +344,12 @@ func checkSharedFolder(path string, agent bool) error {
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 		return os.ErrNotExist
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		return fmt.Errorf("%w: %s %w", errFolderUnchecked, path, err)
+	}
+	if err != nil {
+		// An administrator refused: a folder that keeps administrators out.
+		return refuse("refuses an administrator: %v", err)
 	}
 	defer windows.CloseHandle(h)
 	return folderRefusal(path, checkFolderHandle(h, agent))
@@ -373,6 +386,9 @@ func checkFolderHandle(h windows.Handle, agent bool) error {
 		return errors.New("is a link or not a folder")
 	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return fmt.Errorf("refuses an administrator its access: %v", err)
+	}
 	if err != nil {
 		return fmt.Errorf("%w (its access): %w", errFolderUnchecked, err)
 	}
@@ -663,24 +679,52 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			return nil, fmt.Errorf("%w: %v", ErrInstallFailed, err)
 		}
 		in.Runners = append(in.Runners, name)
+		// made is the SID Create gave the account: it is removed only
+		// while its name still has that SID.
+		var made *windows.SID
+		removeRunner := func() error {
+			sid, ok, err := runnerLocalSID(o.Name, slot)
+			switch {
+			case err != nil:
+				return fmt.Errorf("the run account %s could not be looked up to remove it: %w", name, err)
+			case !ok:
+				return nil
+			case made == nil || !sid.Equals(made):
+				return fmt.Errorf("the run account %s now has another SID (%s, not the one made, %v), so it is not this install's to remove", name, sid, made)
+			}
+			if err := runnerRemove(o.Name, slot); err != nil {
+				return fmt.Errorf("removing the run account %s: %w", name, err)
+			}
+			return nil
+		}
 		steps = append(steps, step{
 			what: "the runner account " + name,
 			do: func() error {
 				// A failed Create removes what it made, and makes nothing
 				// for a name another account holds.
-				_, pw, err := runnerCreate(o.Name, slot)
+				acct, pw, err := runnerCreate(o.Name, slot)
 				if err != nil {
 					return err
 				}
+				made = acct.SID
 				if err := runnerLogon(o.Name, slot, pw); err != nil {
 					clear(pw)
-					return withCleanup(fmt.Errorf("it could not sign in as a batch job, as each run does (a policy of this computer may deny it): %v", err),
-						runnerRemove(o.Name, slot))
+					return withCleanup(fmt.Errorf("it was made, but it could not sign in as a batch job, as each run does (a policy of this computer may deny it): %v", err),
+						removeRunner())
 				}
 				in.runnerPasswords = append(in.runnerPasswords, pw)
 				return nil
 			},
-			undo: func() error { return runnerRemove(o.Name, slot) },
+			undo: removeRunner,
+		})
+	}
+	// The service's first start, for the hand-over. A start that fails is
+	// undone with the rest; a state folder it made is named, being the
+	// service's to open only.
+	if o.SendRunners != nil {
+		steps = append(steps, step{
+			what: "starting the service " + in.Service,
+			do:   func() error { return serviceStart(in) },
 		})
 	}
 	steps = append(steps, step{
@@ -748,6 +792,10 @@ func holdFolder(path string, agent bool) (windows.Handle, error) {
 	}
 	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|fileTraverse, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		// An administrator refused: a folder that keeps administrators out.
+		return refuse("refuses an administrator: %v", err)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("%s %w: %w", path, errFolderUnchecked, err)
 	}
@@ -1163,12 +1211,12 @@ func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
 // hand-over (chosen).
 var serviceWait = 30 * time.Second
 
-// realHandOver starts the new service, hands it the runner passwords with
-// o.SendRunners (the runners op, which the service keeps under its own
-// DPAPI), and stops it, so they take effect at its next start: the
-// member's agent starts it when it needs it. A service that can't be
-// stopped is not an error: it stops itself when idle, and in.Note says so.
-func realHandOver(o Options, in *Installed) error {
+// realServiceStart starts the new service and waits for it to run. One
+// already running (the member may start it once it exists) counts as
+// started. If it does not run, it is stopped, and a state folder its
+// start made is named as left (only SYSTEM and the service can open it;
+// an install of the name is refused while it is there).
+func realServiceStart(in *Installed) error {
 	m, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("the service manager: %w", err)
@@ -1176,26 +1224,105 @@ func realHandOver(o Options, in *Installed) error {
 	defer m.Disconnect()
 	s, err := m.OpenService(in.Service)
 	if err != nil {
-		return fmt.Errorf("opening the service: %w", err)
+		return fmt.Errorf("opening it: %w", err)
 	}
 	defer s.Close()
-	if err := s.Start(); err != nil {
-		return fmt.Errorf("starting the service: %w", err)
+	err = s.Start()
+	if errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+		err = nil
 	}
-	if err := waitService(s, svc.Running); err != nil {
-		return fmt.Errorf("starting the service: %w", err)
+	if err == nil {
+		err = waitService(s, svc.Running)
 	}
-	_, serr := o.SendRunners(o.Name, in.runnerPasswords)
-	if _, err := s.Control(svc.Stop); err == nil {
-		err = waitService(s, svc.Stopped)
+	if err == nil {
+		return nil
 	}
-	if err != nil && serr == nil {
-		in.Note = fmt.Sprintf("The service could not be stopped after the hand-over (%v); the run accounts' passwords take effect when it next starts (it stops itself when idle).", err)
+	var left []error
+	if st, qerr := s.Query(); qerr != nil || st.State != svc.Stopped {
+		if _, cerr := s.Control(svc.Stop); cerr != nil {
+			left = append(left, fmt.Errorf("stopping it: %w", cerr))
+		} else if werr := waitService(s, svc.Stopped); werr != nil {
+			left = append(left, fmt.Errorf("stopping it: %w", werr))
+		}
 	}
-	if serr != nil {
-		return fmt.Errorf("handing over the runner passwords: %w", serr)
+	state := filepath.Join(filepath.Dir(in.Config), strings.TrimSuffix(filepath.Base(in.Config), ".json"))
+	if _, serr := os.Lstat(state); serr == nil {
+		left = append(left, fmt.Errorf("its state folder %s, made at its start, which only SYSTEM and the service can open", state))
 	}
-	return nil
+	return withCleanup(err, errors.Join(left...))
+}
+
+// realServiceStop stops the service and waits for it.
+func realServiceStop(name string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("the service manager: %w", err)
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if st, err := s.Query(); err == nil && st.State == svc.Stopped {
+		return nil
+	}
+	if _, err := s.Control(svc.Stop); err != nil {
+		return err
+	}
+	return waitService(s, svc.Stopped)
+}
+
+// realHandOver hands the running service the runner passwords with
+// o.SendRunners (the runners op; the service keeps them under its own
+// DPAPI) and stops it, so they take effect at its next start: the
+// member's agent starts it when it needs it. A refused or undelivered
+// hand-over leaves runs held (ErrRunnersNotStored); one written whose
+// answer was lost is checked against the store, by the runners op with no
+// passwords: stored is done, absent is held, and no answer is
+// ErrRunnersUnknown (AGENT-PLAN A5.5, 0.1.32). A service that can't be
+// stopped is not an error: it stops itself when idle, and in.Note says
+// so, whatever the hand-over's outcome.
+func realHandOver(o Options, in *Installed) error {
+	err := handOverOutcome(o, in)
+	if stopErr := serviceStop(in.Service); stopErr != nil {
+		in.Note = joinNote(in.Note, fmt.Sprintf("The service could not be stopped after the hand-over (%v); it stops itself when idle, and what was stored takes effect when it next starts.", stopErr))
+	}
+	return err
+}
+
+func handOverOutcome(o Options, in *Installed) error {
+	_, err := o.SendRunners(o.Name, in.runnerPasswords)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, ErrHandOverNoAnswer) {
+		return fmt.Errorf("%w: handing them over: %w", ErrRunnersNotStored, err)
+	}
+	var stored bool
+	qerr := errors.New("no way to ask it")
+	if o.RunnersStored != nil {
+		// Asked in the same start, or a new one if it stopped.
+		if qerr = serviceStart(in); qerr == nil {
+			stored, qerr = o.RunnersStored(o.Name)
+		}
+	}
+	switch {
+	case qerr != nil:
+		return fmt.Errorf("%w: handing them over: %w; asking it again: %v", ErrRunnersUnknown, err, qerr)
+	case stored:
+		in.Note = joinNote(in.Note, "The service's answer to the hand-over was lost; asked again, it holds the run accounts' passwords.")
+		return nil
+	}
+	return fmt.Errorf("%w: handing them over: %w; asked again, it holds none", ErrRunnersNotStored, err)
+}
+
+// joinNote adds b to note a.
+func joinNote(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + " " + b
 }
 
 // waitService waits up to serviceWait for s to reach want; a service that

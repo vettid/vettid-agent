@@ -227,9 +227,9 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 		knownFolder, configPath, serviceExists, eventSourceExists, installSteps, accountLeftovers = oldKnown, oldCfg, oldSvc, oldSrc, oldSteps, oldLeft
 	})
 	accountLeftovers = func(string) (string, error) { return "", nil }
-	oldExists := runnerExists
-	t.Cleanup(func() { runnerExists = oldExists })
-	runnerExists = func(string, int) (bool, error) { return false, nil }
+	oldSID := runnerLocalSID
+	t.Cleanup(func() { runnerLocalSID = oldSID })
+	runnerLocalSID = func(string, int) (*windows.SID, bool, error) { return nil, false, nil }
 	oldLock := installLock
 	t.Cleanup(func() { installLock = oldLock })
 	installLock = func(string, bool) (func(bool) error, error) { return func(bool) error { return nil }, nil }
@@ -320,13 +320,13 @@ func TestInstallPreflight(t *testing.T) {
 	})
 	t.Run("a runner account's name taken", func(t *testing.T) {
 		setup(t)
-		runnerExists = func(n string, slot int) (bool, error) { return slot == 2, nil }
+		runnerLocalSID = func(n string, slot int) (*windows.SID, bool, error) { return nil, slot == 2, nil }
 		name, _ := runner.Name("work", 2)
 		try(t, "work", ErrInstalled, "the runner account "+name+" exists")
 	})
 	t.Run("a runner account unreadable", func(t *testing.T) {
 		setup(t)
-		runnerExists = func(string, int) (bool, error) { return false, errors.New("SAM refused") }
+		runnerLocalSID = func(string, int) (*windows.SID, bool, error) { return nil, false, errors.New("SAM refused") }
 		try(t, "work", ErrInstallFailed, "SAM refused")
 	})
 	t.Run("the account's leftovers unreadable", func(t *testing.T) {
@@ -533,6 +533,17 @@ func TestRealStepsOrder(t *testing.T) {
 			t.Errorf("step %d: %q (undo %v), want %q", i, s.what, s.undo != nil, want[i])
 		}
 	}
+	// With a hand-over, the service's first start is the last step before
+	// its handle is closed, and has no undo of its own.
+	in.Runners = nil
+	steps, err = realSteps(Options{Name: "work", Member: Member{SID: "S-1-5-21-1-2-3-1001"}, Program: prog,
+		SendRunners: func(string, [][]byte) (string, error) { return "", nil }}, &in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != len(want)+1 || steps[len(want)-1].what != "starting the service vettid-agent-work" || steps[len(want)-1].undo != nil {
+		t.Errorf("with a hand-over: %d steps, %q", len(steps), steps[len(want)-1].what)
+	}
 	if _, err := realSteps(Options{Name: "work", Program: filepath.Join(dir, "missing.exe")}, &in); !errors.Is(err, ErrInstallFailed) {
 		t.Errorf("a missing program: %v", err)
 	}
@@ -620,9 +631,10 @@ func TestInstallLockRefusesSharedFolder(t *testing.T) {
 }
 
 // A runner step: made, then signed on with its new password, which is
-// kept for the hand-over; a refused sign-in removes the account and says
-// what its removal left; a refused Create removes nothing here; undo
-// removes it.
+// kept for the hand-over; a refused sign-in wipes the password and
+// removes the account, saying what its removal left; a refused Create
+// removes nothing here; undo removes it, but only while its name has the
+// SID Create gave it.
 func TestRunnerStep(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -632,16 +644,21 @@ func TestRunnerStep(t *testing.T) {
 	if err := os.WriteFile(prog, []byte("program"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	oc, or, ol := runnerCreate, runnerRemove, runnerLogon
-	t.Cleanup(func() { runnerCreate, runnerRemove, runnerLogon = oc, or, ol })
+	oc, or, ol, os2 := runnerCreate, runnerRemove, runnerLogon, runnerLocalSID
+	t.Cleanup(func() { runnerCreate, runnerRemove, runnerLogon, runnerLocalSID = oc, or, ol, os2 })
+	madeSID, _ := windows.StringToSid("S-1-5-21-1-2-3-2001")
+	otherSID, _ := windows.StringToSid("S-1-5-21-1-2-3-2002")
 	var log []string
 	var createErr, logonErr, removeErr error
+	var lastPW []byte
+	nowSID := madeSID
 	runnerCreate = func(n string, slot int) (*runner.Account, []byte, error) {
 		log = append(log, fmt.Sprintf("create %s %d", n, slot))
 		if createErr != nil {
 			return nil, nil, createErr
 		}
-		return &runner.Account{}, []byte(fmt.Sprintf("pw%d", slot)), nil
+		lastPW = []byte(fmt.Sprintf("pw%d", slot))
+		return &runner.Account{SID: madeSID}, lastPW, nil
 	}
 	runnerLogon = func(n string, slot int, pw []byte) error {
 		log = append(log, fmt.Sprintf("logon %s %d %s", n, slot, pw))
@@ -651,6 +668,7 @@ func TestRunnerStep(t *testing.T) {
 		log = append(log, fmt.Sprintf("remove %s %d", n, slot))
 		return removeErr
 	}
+	runnerLocalSID = func(string, int) (*windows.SID, bool, error) { return nowSID, nowSID != nil, nil }
 	mk := func() (step, *Installed) {
 		in := &Installed{Service: "vettid-agent-work", ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: `C:\PF\VettID\work`,
 			Program: `C:\PF\VettID\work\vettid-agent.exe`, Config: `C:\PD\VettID\agent\work.json`}
@@ -660,6 +678,7 @@ func TestRunnerStep(t *testing.T) {
 		}
 		return steps[7], in
 	}
+	name, _ := runner.Name("work", 2)
 	s, in := mk()
 	if err := s.do(); err != nil {
 		t.Fatal(err)
@@ -671,16 +690,30 @@ func TestRunnerStep(t *testing.T) {
 	if err := s.undo(); err != nil || strings.Join(log, ",") != "remove work 2" {
 		t.Errorf("undo: %v, %v", err, log)
 	}
+	// Its name now has another SID: not removed.
+	log, nowSID = nil, otherSID
+	if err := s.undo(); err == nil || !strings.Contains(err.Error(), "now has another SID") || len(log) != 0 {
+		t.Errorf("undo, another SID: %v, %v", err, log)
+	}
+	// Gone already: nothing to do.
+	log, nowSID = nil, nil
+	if err := s.undo(); err != nil || len(log) != 0 {
+		t.Errorf("undo, gone: %v, %v", err, log)
+	}
+	nowSID = madeSID
 	log, logonErr = nil, errors.New("logon type not granted")
 	s, in = mk()
 	err = s.do()
-	if err == nil || !strings.Contains(err.Error(), "could not sign in as a batch job") || !strings.Contains(err.Error(), "logon type not granted") ||
+	if err == nil || !strings.Contains(err.Error(), "it was made, but it could not sign in as a batch job") || !strings.Contains(err.Error(), "logon type not granted") ||
 		strings.Join(log, ",") != "create work 2,logon work 2 pw2,remove work 2" || len(in.runnerPasswords) != 0 {
 		t.Errorf("a refused sign-in: %v, %v", err, log)
 	}
+	if string(lastPW) != "\x00\x00\x00" {
+		t.Errorf("a refused sign-in left the password: %q", lastPW)
+	}
 	log, removeErr = nil, errors.New("in use")
 	s, _ = mk()
-	if err := s.do(); err == nil || !strings.Contains(err.Error(), "so it is left: in use") {
+	if err := s.do(); err == nil || !strings.Contains(err.Error(), "so it is left: removing the run account "+name+": in use") {
 		t.Errorf("a refused sign-in, its removal failed: %v", err)
 	}
 	log, logonErr, removeErr, createErr = nil, nil, nil, runner.ErrExists
@@ -712,14 +745,14 @@ func TestInstallHandOver(t *testing.T) {
 		if string(got[0]) != "secret" {
 			t.Errorf("handed %q", got[0])
 		}
-		return errors.New("the service refused them")
+		return fmt.Errorf("%w: handing them over: the service refused them", ErrRunnersNotStored)
 	}
 	send := func(string, [][]byte) (string, error) { return "", nil }
 	in, err := Install(Options{Name: "work", Member: Member{Name: `PC\bob`, SID: "S-1-5-21-1-2-3-1001"}, SendRunners: send})
 	if !errors.Is(err, ErrRunnersNotStored) || errors.Is(err, ErrInstallFailed) || in.Service != "vettid-agent-work" {
 		t.Fatalf("Install: %+v, %v", in, err)
 	}
-	if want := "The connector is installed, but it can't run programs yet: its run accounts' passwords could not be handed to its service (the service refused them)."; !strings.HasPrefix(Refusal(err, `PC\bob`), want) {
+	if want := "The connector is installed, but it can't run programs yet: its run accounts' passwords could not be handed to its service (handing them over: the service refused them)."; !strings.HasPrefix(Refusal(err, `PC\bob`), want) {
 		t.Errorf("text %q", Refusal(err, `PC\bob`))
 	}
 	if len(removed) != 1 || removed[0] {
@@ -764,9 +797,9 @@ func TestUncheckedSharedFolder(t *testing.T) {
 	}
 }
 
-// A folder whose handle can't read its access was not checked: it is
-// errFolderUnchecked, never ErrSharedFolder; one found unsafe is
-// ErrSharedFolder.
+// A folder that could not be read is errFolderUnchecked, never
+// ErrSharedFolder; one that refuses an administrator its access, or is
+// found unsafe, is ErrSharedFolder.
 func TestFolderRefusal(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -779,14 +812,139 @@ func TestFolderRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(h)
+	// Access denied to an administrator is a folder that keeps
+	// administrators out: unsafe, not a failure to retry.
 	err = folderRefusal(dir, checkFolderHandle(h, false))
-	if !errors.Is(err, errFolderUnchecked) || errors.Is(err, ErrSharedFolder) || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		t.Errorf("no READ_CONTROL: %v", err)
+	if !errors.Is(err, ErrSharedFolder) || errors.Is(err, errFolderUnchecked) {
+		t.Errorf("access denied: %v", err)
+	}
+	if err := folderRefusal(dir, fmt.Errorf("%w: %w", errFolderUnchecked, windows.ERROR_SHARING_VIOLATION)); !errors.Is(err, errFolderUnchecked) || errors.Is(err, ErrSharedFolder) {
+		t.Errorf("unchecked: %v", err)
 	}
 	if err := folderRefusal(dir, errors.New("is owned by S-1-5-21-1-2-3-1001")); !errors.Is(err, ErrSharedFolder) || errors.Is(err, errFolderUnchecked) {
 		t.Errorf("unsafe: %v", err)
 	}
 	if err := folderRefusal(dir, nil); err != nil {
 		t.Errorf("checked: %v", err)
+	}
+}
+
+// The hand-over's outcomes: delivered; refused or undelivered (held);
+// written with its answer lost, then asked again: stored (done), absent
+// (held), or no answer (unknown). The service is stopped after each, and
+// a stop that fails is noted whatever the outcome.
+func TestHandOverOutcomes(t *testing.T) {
+	oldStart, oldStop := serviceStart, serviceStop
+	t.Cleanup(func() { serviceStart, serviceStop = oldStart, oldStop })
+	lost := fmt.Errorf("reading its answer: %w: EOF", ErrHandOverNoAnswer)
+	for _, c := range []struct {
+		name               string
+		send               error
+		stored             *bool
+		queryErr, startErr error
+		stopErr            error
+		want               error
+		text, note         string
+	}{
+		{name: "delivered"},
+		{name: "delivered, the stop refused", stopErr: errors.New("access denied"), note: "could not be stopped after the hand-over (access denied)"},
+		{name: "refused", send: errors.New("the service refused the runner passwords"), want: ErrRunnersNotStored, text: "handing them over: the service refused"},
+		{name: "refused, the stop refused", send: errors.New("refused"), stopErr: errors.New("timed out"), want: ErrRunnersNotStored, note: "could not be stopped after the hand-over (timed out)"},
+		{name: "lost, stored", send: lost, stored: ptr(true), note: "asked again, it holds the run accounts' passwords"},
+		{name: "lost, absent", send: lost, stored: ptr(false), want: ErrRunnersNotStored, text: "asked again, it holds none"},
+		{name: "lost, the query failed", send: lost, stored: ptr(false), queryErr: errors.New("pipe busy"), want: ErrRunnersUnknown, text: "asking it again: pipe busy"},
+		{name: "lost, it can't be started again", send: lost, stored: ptr(true), startErr: errors.New("it stopped at once"), want: ErrRunnersUnknown, text: "asking it again: it stopped at once"},
+		{name: "lost, no way to ask", send: lost, want: ErrRunnersUnknown, text: "no way to ask it"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stops := 0
+			serviceStart = func(*Installed) error { return c.startErr }
+			serviceStop = func(name string) error {
+				if name != "vettid-agent-work" {
+					t.Errorf("stopped %s", name)
+				}
+				stops++
+				return c.stopErr
+			}
+			o := Options{Name: "work", SendRunners: func(n string, pws [][]byte) (string, error) {
+				if n != "work" || len(pws) != 2 {
+					t.Errorf("sent %s, %d", n, len(pws))
+				}
+				return "", c.send
+			}}
+			if c.stored != nil {
+				o.RunnersStored = func(string) (bool, error) { return *c.stored, c.queryErr }
+			}
+			in := &Installed{Service: "vettid-agent-work", runnerPasswords: [][]byte{[]byte("a"), []byte("b")}}
+			err := realHandOver(o, in)
+			if c.want == nil && err != nil || c.want != nil && !errors.Is(err, c.want) || c.text != "" && !strings.Contains(fmt.Sprint(err), c.text) {
+				t.Errorf("%v, want %v with %q", err, c.want, c.text)
+			}
+			if c.want == ErrRunnersNotStored && errors.Is(err, ErrRunnersUnknown) || c.want == ErrRunnersUnknown && errors.Is(err, ErrRunnersNotStored) {
+				t.Errorf("both outcomes: %v", err)
+			}
+			if stops != 1 || (c.note == "") != (in.Note == "") || !strings.Contains(in.Note, c.note) {
+				t.Errorf("stops %d, note %q, want %q", stops, in.Note, c.note)
+			}
+		})
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// An unknown hand-over keeps the install, as a held one does.
+func TestInstallKeepsUnknownHandOver(t *testing.T) {
+	withInstallSeams(t)
+	oldH := handOver
+	t.Cleanup(func() { handOver = oldH })
+	var removed []bool
+	installLock = func(string, bool) (func(bool) error, error) {
+		return func(remove bool) error { removed = append(removed, remove); return nil }, nil
+	}
+	installSteps = func(Options, *Installed) ([]step, error) { return nil, nil }
+	handOver = func(Options, *Installed) error { return fmt.Errorf("%w: lost", ErrRunnersUnknown) }
+	in, err := Install(Options{Name: "work", Member: Member{Name: `PC\bob`, SID: "S-1-5-21-1-2-3-1001"},
+		SendRunners: func(string, [][]byte) (string, error) { return "", nil }})
+	if !errors.Is(err, ErrRunnersUnknown) || in.Service == "" || len(removed) != 1 || removed[0] {
+		t.Errorf("%+v, %v, removed %v", in, err, removed)
+	}
+	if text := Refusal(err, `PC\bob`); !strings.HasPrefix(text, "The connector is installed, but whether its run accounts' passwords reached its service is not known (lost).") {
+		t.Errorf("text %q", text)
+	}
+}
+
+// A shared folder that refuses an administrator (here, the test's own
+// account, even as its owner) keeps administrators out: it is unsafe,
+// not a failure to retry.
+func TestSharedFolderRefusingAccess(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shut := filepath.Join(dir, "VettID")
+	// OWNER RIGHTS (OW) with no rights takes the owner's implicit ones.
+	if _, err := makeFolder(shut, "D:P(D;;FA;;;"+u.User.Sid.String()+")(A;;0;;;OW)", true); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		err  error
+	}{
+		{"checkSharedFolder", checkSharedFolder(shut, false)},
+		{"holdFolder", func() error {
+			h, err := holdFolder(shut, false)
+			if err == nil {
+				windows.CloseHandle(h)
+			}
+			return err
+		}()},
+	} {
+		if !errors.Is(c.err, ErrSharedFolder) || errors.Is(c.err, errFolderUnchecked) {
+			t.Errorf("%s: %v", c.name, c.err)
+		}
 	}
 }

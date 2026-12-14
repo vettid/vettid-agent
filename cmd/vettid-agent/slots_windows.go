@@ -246,6 +246,18 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 	return ss.pws.Set(pws)
 }
 
+// runnersStored reports whether a generation of runner passwords is in the
+// store (the host's RunnersStored), whatever this start loaded.
+func (ss *serviceSlots) runnersStored() (bool, error) {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
+	if ss.pws == nil {
+		return false, errors.New("the runner passwords' folder could not be opened at the service's start")
+	}
+	_, ok, err := ss.pws.Load()
+	return ok, err
+}
+
 // lines is what status says of the run slots (the host's SlotLines):
 // each slot's state after a Tidy, or why there are none (plain lines;
 // chosen, not in the spec: the owner words the status texts).

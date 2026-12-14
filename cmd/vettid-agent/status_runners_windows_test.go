@@ -51,7 +51,7 @@ func TestStatusRunnerAccounts(t *testing.T) {
 		t.Errorf("missing: %d %q", rc, out)
 	}
 	answers[1] = runnerAnswer{found: true, err: errors.New("access denied")}
-	if rc, _, errOut := check(true); rc != 1 || !strings.Contains(errOut, "the run account of slot 1 could not be read back: access denied") {
+	if rc, _, errOut := check(true); rc != 1 || !strings.Contains(errOut, "the run account vtdr-0000aaaa-1 (slot 1) could not be read back: access denied") {
 		t.Errorf("unreadable: %d %q", rc, errOut)
 	}
 }
