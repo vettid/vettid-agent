@@ -594,7 +594,7 @@ func removeOpen(h windows.Handle, path string, depth int, overwrite bool) error 
 		if fi.NumberOfLinks != 1 {
 			return fmt.Errorf("%s has %d names (a hard link), so it is not overwritten", path, fi.NumberOfLinks)
 		}
-		if err := zeroFile(h, int64(fi.FileSizeHigh)<<32|int64(fi.FileSizeLow)); err != nil {
+		if err := zeroFile(h, fi.FileAttributes, int64(fi.FileSizeHigh)<<32|int64(fi.FileSizeLow)); err != nil {
 			return fmt.Errorf("overwriting %s: %w", path, err)
 		}
 	}
@@ -607,11 +607,37 @@ func removeOpen(h windows.Handle, path string, depth int, overwrite bool) error 
 	return nil
 }
 
-// zeroFile writes size zero bytes over h from its start and flushes them.
-func zeroFile(h windows.Handle, size int64) error {
-	if _, err := windows.Seek(h, 0, 0); err != nil {
-		return err
+var procReOpenFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
+
+// zeroFile writes size zero bytes over the file h (whose attributes are
+// attrs) from its start and flushes them. A read-only file has the flag
+// taken off first: no privilege lets a write through it. The write goes
+// through a handle reopened from h (ReOpenFile), the same file, never a
+// name looked up again.
+func zeroFile(h windows.Handle, attrs uint32, size int64) error {
+	if attrs&windows.FILE_ATTRIBUTE_READONLY != 0 {
+		// FILE_BASIC_INFO: four times (0: unchanged), then the attributes.
+		var bi struct {
+			times [4]int64
+			attrs uint32
+			_     uint32
+		}
+		bi.attrs = attrs &^ windows.FILE_ATTRIBUTE_READONLY
+		if bi.attrs == 0 {
+			bi.attrs = windows.FILE_ATTRIBUTE_NORMAL
+		}
+		if err := windows.SetFileInformationByHandle(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&bi)), uint32(unsafe.Sizeof(bi))); err != nil {
+			return fmt.Errorf("taking off its read-only flag: %w", err)
+		}
 	}
+	r, _, e := procReOpenFile.Call(uintptr(h), uintptr(windows.FILE_WRITE_DATA|windows.SYNCHRONIZE),
+		uintptr(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE), uintptr(windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT))
+	if windows.Handle(r) == windows.InvalidHandle {
+		return fmt.Errorf("opening it to write: %w", e)
+	}
+	w := windows.Handle(r)
+	defer windows.CloseHandle(w)
+	h = w
 	buf := make([]byte, 64<<10)
 	for left := size; left > 0; {
 		n := int64(len(buf))
@@ -641,7 +667,7 @@ func openRelative(dh windows.Handle, name string) (windows.Handle, error) {
 	oa.Length = uint32(unsafe.Sizeof(oa))
 	var h windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&h, windows.DELETE|windows.FILE_LIST_DIRECTORY|windows.FILE_WRITE_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &oa, &iosb, nil, 0,
+	err = windows.NtCreateFile(&h, windows.DELETE|windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, &oa, &iosb, nil, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
 		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 	if err != nil {
