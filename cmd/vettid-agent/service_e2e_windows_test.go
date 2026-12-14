@@ -760,7 +760,9 @@ func TestServiceEndToEnd(t *testing.T) {
 			t.Fatalf("wevtutil: %v: %s", err, out)
 		}
 		text := string(out)
-		for _, want := range []string{"pairing " + in.n + ": started", "stopped: idle",
+		// "in_force": the service's own account read EnableLUA and the
+		// elevation flags (the runner has UAC on).
+		for _, want := range []string{"pairing " + in.n + ": started", "stopped: idle", "user account control status=in_force",
 			"the service refuses to run: " + serviceRefusalText(codePipeTaken), "the service refuses to run: " + serviceRefusalText(104)} {
 			if !strings.Contains(text, want) {
 				t.Errorf("the Event Log has no %q", want)

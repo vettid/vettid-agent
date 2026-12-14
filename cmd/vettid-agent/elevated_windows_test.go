@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,8 +95,12 @@ func TestElevatedPairEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	me := u.User.Sid.String()
+	// The member is a standard account of this computer's domain, not this
+	// test's: on CI that account is the built-in Administrator, and with
+	// it as the member an elevated pair is refused (TestElevatedPairUnproven).
+	member := me[:strings.LastIndex(me, "-")] + "-1999"
 	refused := make(chan error, 4)
-	l, err := channel.Listen(channel.ListenConfig{Pipe: pipe, Owner: me, Member: me, Version: readVersion().Version,
+	l, err := channel.Listen(channel.ListenConfig{Pipe: pipe, Owner: me, Member: member, Version: readVersion().Version,
 		OnRefused: func(_ channel.Op, err error) { refused <- err }})
 	if err != nil {
 		t.Fatal(err)
@@ -166,4 +171,66 @@ func TestElevatedPairEndToEnd(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the impostor's side saw nothing")
 	}
+}
+
+// An elevated administrator's `pair --name`, end to end, refused when the
+// pairing's member is the built-in Administrator (RID 500): its own
+// programs run elevated, so being elevated proves nothing (AGENT-PLAN
+// §6 A5.5). The service's side never sees a request, and gets
+// ErrElevationUnproven; the command fails.
+func TestElevatedPairUnproven(t *testing.T) {
+	requireElevated(t)
+	b := make([]byte, 20)
+	_, _ = rand.Read(b)
+	name := "ci-" + hex.EncodeToString(b[:4])
+	pipe := "vettid-agent-" + name + "-" + hex.EncodeToString(b[4:])
+	installConfig(t, name, pipe)
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := u.User.Sid.String()
+	rid500 := me[:strings.LastIndex(me, "-")] + "-500"
+	refused := make(chan error, 4)
+	l, err := channel.Listen(channel.ListenConfig{Pipe: pipe, Owner: me, Member: rid500, Version: readVersion().Version,
+		OnRefused: func(_ channel.Op, err error) { refused <- err }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan channel.Op, 4)
+	go func() {
+		for {
+			c, err := l.Accept(ctx)
+			if err != nil {
+				return
+			}
+			got <- c.Op
+			c.Close()
+		}
+	}()
+	oldService := stubService
+	stubService = func(string) string { return me }
+	t.Cleanup(func() { stubService = oldService })
+	var out, errOut bytes.Buffer
+	theCode, err := newVault(t).Code(invite.KindAgent, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc := run([]string{"pair", "--name", name, "--label", "CI", theCode}, &out, &errOut); rc == 0 {
+		t.Fatalf("elevated pair with a built-in Administrator member: exit 0, stderr %q", errOut.String())
+	}
+	select {
+	case err := <-refused:
+		if !errors.Is(err, channel.ErrElevationUnproven) {
+			t.Fatalf("the service's side refused with %v, want ErrElevationUnproven", err)
+		}
+	case op := <-got:
+		t.Fatalf("the service's side accepted %q", op)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the service's side saw nothing")
+	}
+	t.Logf("refused; the command said: %q", errOut.String())
 }
