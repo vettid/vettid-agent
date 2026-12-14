@@ -82,8 +82,7 @@ func TestInstallRollbackReal(t *testing.T) {
 }
 
 // The install lock: a second taker waits until the first releases it; a
-// failed install's release removes the folder the lock made, when it is
-// empty; and a lock not allowed to make the folder reports it absent.
+// failed install's release, alone, removes the folder the lock made; and a lock not allowed to make the folder reports it absent.
 // CI only (the folder is made owned by Administrators).
 func TestInstallLock(t *testing.T) {
 	requireElevatedInstall(t)
@@ -125,7 +124,17 @@ func TestInstallLock(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the second taker never got the lock")
 	}
-	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+	// Alone, a failed install's release removes the folder its lock made
+	// (with another install holding it, as above, it is left).
+	lone := filepath.Join(t.TempDir(), "VettID")
+	u3, err := realInstallLock(lone, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := u3(true); err != nil {
+		t.Fatalf("the release: %v", err)
+	}
+	if _, err := os.Lstat(lone); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the folder after a failed install's release: %v", err)
 	}
 }
