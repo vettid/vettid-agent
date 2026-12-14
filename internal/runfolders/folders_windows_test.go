@@ -1028,3 +1028,44 @@ func sddlNorm(t *testing.T, sddl string) string {
 	}
 	return sd.String()
 }
+
+// A flush that fails before the rename is a failed write, the old file
+// kept; one that fails after it is ErrNotDurable, the new file in place.
+func TestStoreWriteFlushFails(t *testing.T) {
+	svc := selfSID(t)
+	dir := filepath.Join(t.TempDir(), "runners")
+	s, err := OpenPrivateStore(dir, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Write("f", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	old := flushFile
+	t.Cleanup(func() { flushFile = old })
+	for _, c := range []struct {
+		failAt  int
+		durable bool
+		want    string
+	}{{1, true, "old"}, {2, false, "new"}} {
+		calls := 0
+		flushFile = func(h windows.Handle) error {
+			calls++
+			if calls == c.failAt {
+				return windows.ERROR_IO_DEVICE
+			}
+			return old(h)
+		}
+		err := s.Write("f", []byte("new"))
+		if err == nil || errors.Is(err, ErrNotDurable) == c.durable || !errors.Is(err, windows.ERROR_IO_DEVICE) {
+			t.Errorf("flush %d failing: %v", c.failAt, err)
+		}
+		if b, err := s.Read("f"); err != nil || string(b) != c.want {
+			t.Errorf("flush %d failing: read %q, %v", c.failAt, b, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "f.new")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("flush %d failing: the temporary file: %v", c.failAt, err)
+		}
+	}
+}

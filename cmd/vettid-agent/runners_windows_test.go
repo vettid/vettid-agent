@@ -37,8 +37,8 @@ func fakeRunnersService(t *testing.T, answer func(io.Writer, channel.RunnersRequ
 }
 
 // The hand-over's client: a dial that fails is not delivered; a request
-// written whose answer is lost is ErrHandOverNoAnswer; a refusal is
-// neither.
+// written whose answer is lost, or answered as maybe stored, is
+// ErrHandOverNoAnswer; a refusal is neither.
 func TestSendRunnersOutcomes(t *testing.T) {
 	pws := [][]byte{[]byte("Aa1!-first"), []byte("Bb2@-second")}
 	fakeRunnersService(t, nil)
@@ -51,6 +51,13 @@ func TestSendRunnersOutcomes(t *testing.T) {
 	})
 	if _, err := sendRunners("test", pws); err == nil || errors.Is(err, installer.ErrHandOverNoAnswer) {
 		t.Errorf("refused: %v", err)
+	}
+	fakeRunnersService(t, func(w io.Writer, _ channel.RunnersRequest) {
+		_ = channel.WriteText(w, "Whether the runner passwords are stored is not known: flushing passwords: a disk error")
+		_ = channel.WriteExit(w, runnersMaybe)
+	})
+	if _, err := sendRunners("test", pws); !errors.Is(err, installer.ErrHandOverNoAnswer) {
+		t.Errorf("maybe stored: %v", err)
 	}
 	fakeRunnersService(t, func(w io.Writer, _ channel.RunnersRequest) {
 		_ = channel.WriteText(w, "The runner passwords are stored.")

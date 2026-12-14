@@ -156,7 +156,7 @@ var (
 	// and making, removing and signing on a runner.
 	runnerLocalSID = runner.LocalSID
 	runnerCreate   = runner.Create
-	runnerRemove   = runner.Remove
+	runnerRemove   = runner.RemoveMade
 	runnerLogon    = runner.CheckLogon
 	// handOver hands the started service the runner passwords and stops
 	// it.
@@ -398,26 +398,37 @@ func checkFolderHandle(h windows.Handle, agent bool) error {
 // sharedFolderAccess is checkSharedFolder's check of the folder's
 // security descriptor.
 func sharedFolderAccess(sd *windows.SECURITY_DESCRIPTOR, agent bool) error {
+	// A descriptor that can't be read was not checked: never the unsafe
+	// text, which tells an administrator to remove the folder.
+	unchecked := func(err error) error {
+		if errors.Is(err, admincheck.ErrUnreadable) {
+			return fmt.Errorf("%w: %w", errFolderUnchecked, err)
+		}
+		return err
+	}
 	if !agent {
-		return admincheck.AdminOnly(sd, folderChangeRights)
+		return unchecked(admincheck.AdminOnly(sd, folderChangeRights))
 	}
 	if err := admincheck.AdminOnly(sd, folderChangeRights&^fileAddSubdirectory); err != nil {
-		return err
+		return unchecked(err)
 	}
 	if err := admincheck.AdminOnlyAllowing(sd, fileAddSubdirectory, singleService); err != nil {
-		return err
+		return unchecked(err)
 	}
 	// A service's entry applies to the agent folder only: one that is
 	// inherited by what is made in it would give that service rights in
 	// other pairings' state folders and configuration files.
 	acl, _, err := sd.DACL()
-	if err != nil || acl == nil {
-		return errors.New("its access list can't be read")
+	if err != nil && !errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return fmt.Errorf("%w: its access list can't be read: %w", errFolderUnchecked, err)
+	}
+	if acl == nil {
+		return errors.New("has no access list (anyone may change it)")
 	}
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(acl, i, &ace); err != nil {
-			return fmt.Errorf("its access list can't be read: %v", err)
+			return fmt.Errorf("%w: its access list can't be read: %w", errFolderUnchecked, err)
 		}
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
 			continue
@@ -453,6 +464,18 @@ func runSteps(steps []step) error {
 		err := s.do()
 		if err == nil {
 			continue
+		}
+		// A step that may have left something running keeps everything:
+		// nothing is undone under it, and what is left is named.
+		var keep *keepError
+		if errors.As(err, &keep) {
+			var left []string
+			for j := i - 1; j >= 0; j-- {
+				if steps[j].undo != nil {
+					left = append(left, steps[j].what)
+				}
+			}
+			return fmt.Errorf("%w: %s: %v; nothing was undone, since %s, so these are left: %s", ErrInstallFailed, s.what, keep.err, keep.why, strings.Join(left, "; "))
 		}
 		var left []string
 		for j := i - 1; j >= 0; j-- {
@@ -692,7 +715,9 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			case made == nil || !sid.Equals(made):
 				return fmt.Errorf("the run account %s now has another SID (%s, not the one made, %v), so it is not this install's to remove", name, sid, made)
 			}
-			if err := runnerRemove(o.Name, slot); err != nil {
+			// By the SID made: the remover checks it again itself, just
+			// before each change.
+			if err := runnerRemove(o.Name, slot, made); err != nil {
 				return fmt.Errorf("removing the run account %s: %w", name, err)
 			}
 			return nil
@@ -745,6 +770,17 @@ func withCleanup(err, cleanup error) error {
 	}
 	return &cleanupError{err: err, cleanup: cleanup}
 }
+
+// keepError is a step's error under which nothing may be undone (why
+// says so): runSteps keeps every step done and names them.
+type keepError struct {
+	err error
+	why string
+}
+
+func (e *keepError) Error() string { return fmt.Sprintf("%v; %s", e.err, e.why) }
+
+func (e *keepError) Unwrap() error { return e.err }
 
 // cleanupError is an error whose own cleanup failed (withCleanup).
 type cleanupError struct{ err, cleanup error }
@@ -1237,19 +1273,31 @@ func realServiceStart(in *Installed) error {
 	if err == nil {
 		return nil
 	}
-	var left []error
-	if st, qerr := s.Query(); qerr != nil || st.State != svc.Stopped {
-		if _, cerr := s.Control(svc.Stop); cerr != nil {
-			left = append(left, fmt.Errorf("stopping it: %w", cerr))
-		} else if werr := waitService(s, svc.Stopped); werr != nil {
-			left = append(left, fmt.Errorf("stopping it: %w", werr))
-		}
+	// Undone only once it is known to be stopped: a service that may
+	// still run keeps its accounts, files and grants (keepError).
+	if serr := stopStarted(s); serr != nil {
+		return &keepError{err: err, why: fmt.Sprintf("it could not be confirmed stopped (%v)", serr)}
 	}
 	state := filepath.Join(filepath.Dir(in.Config), strings.TrimSuffix(filepath.Base(in.Config), ".json"))
 	if _, serr := os.Lstat(state); serr == nil {
-		left = append(left, fmt.Errorf("its state folder %s, made at its start, which only SYSTEM and the service can open", state))
+		return withCleanup(err, fmt.Errorf("its state folder %s, made at its start, which only SYSTEM and the service can open", state))
 	}
-	return withCleanup(err, errors.Join(left...))
+	return err
+}
+
+// stopStarted stops a service whose start failed and confirms it
+// stopped: nil only when the service manager reports it so.
+func stopStarted(s *mgr.Service) error {
+	if st, err := s.Query(); err == nil && st.State == svc.Stopped {
+		return nil
+	}
+	if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+		return fmt.Errorf("stopping it: %w", err)
+	}
+	if err := waitService(s, svc.Stopped); err != nil {
+		return fmt.Errorf("stopping it: %w", err)
+	}
+	return nil
 }
 
 // realServiceStop stops the service and waits for it.
@@ -1311,7 +1359,7 @@ func handOverOutcome(o Options, in *Installed) error {
 	case qerr != nil:
 		return fmt.Errorf("%w: handing them over: %w; asking it again: %v", ErrRunnersUnknown, err, qerr)
 	case stored:
-		in.Note = joinNote(in.Note, "The service's answer to the hand-over was lost; asked again, it holds the run accounts' passwords.")
+		in.Note = joinNote(in.Note, fmt.Sprintf("The service's answer to the hand-over was lost or uncertain (%v); asked again, it holds the run accounts' passwords.", err))
 		return nil
 	}
 	return fmt.Errorf("%w: handing them over: %w; asked again, it holds none", ErrRunnersNotStored, err)

@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/runner"
 )
 
@@ -194,6 +195,20 @@ func TestRunSteps(t *testing.T) {
 	err = runSteps([]step{mk("a", false, false), mk("b", true, false)})
 	if !strings.Contains(err.Error(), "b: refused; what it had made was undone") {
 		t.Errorf("failed at b: %v", err)
+	}
+	// A step that may have left something running: nothing is undone,
+	// and each step done that has an undo is named as left.
+	log = nil
+	keeper := step{what: "starting it", do: func() error {
+		log = append(log, "do starting it")
+		return &keepError{err: errors.New("it stopped at once"), why: "it could not be confirmed stopped (timed out)"}
+	}}
+	err = runSteps([]step{mk("a", false, false), noUndo, mk("b", false, false), keeper, mk("d", false, false)})
+	if got := strings.Join(log, ","); got != "do a,do n,do b,do starting it" {
+		t.Errorf("kept: %s", got)
+	}
+	if !errors.Is(err, ErrInstallFailed) || !strings.HasSuffix(err.Error(), "starting it: it stopped at once; nothing was undone, since it could not be confirmed stopped (timed out), so these are left: b; a") {
+		t.Errorf("kept: %v", err)
 	}
 	// A step whose own cleanup failed: not "undone", and the steps
 	// before it reported apart.
@@ -664,8 +679,11 @@ func TestRunnerStep(t *testing.T) {
 		log = append(log, fmt.Sprintf("logon %s %d %s", n, slot, pw))
 		return logonErr
 	}
-	runnerRemove = func(n string, slot int) error {
+	runnerRemove = func(n string, slot int, sid *windows.SID) error {
 		log = append(log, fmt.Sprintf("remove %s %d", n, slot))
+		if !sid.Equals(madeSID) {
+			t.Errorf("removed by %v, not the SID made", sid)
+		}
 		return removeErr
 	}
 	runnerLocalSID = func(string, int) (*windows.SID, bool, error) { return nowSID, nowSID != nil, nil }
@@ -945,6 +963,26 @@ func TestSharedFolderRefusingAccess(t *testing.T) {
 	} {
 		if !errors.Is(c.err, ErrSharedFolder) || errors.Is(c.err, errFolderUnchecked) {
 			t.Errorf("%s: %v", c.name, c.err)
+		}
+	}
+}
+
+// A descriptor whose owner can't be read was not checked; one with a NULL
+// access list, or none (anyone may change it), was, and is unsafe.
+func TestSharedFolderAccessUnreadable(t *testing.T) {
+	for _, agent := range []bool{false, true} {
+		noOwner, _ := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)")
+		if err := sharedFolderAccess(noOwner, agent); !errors.Is(err, errFolderUnchecked) || !errors.Is(err, admincheck.ErrUnreadable) {
+			t.Errorf("agent %v, no owner: %v", agent, err)
+		}
+		for _, s := range []string{"O:BAD:NO_ACCESS_CONTROL", "O:BA"} {
+			sd, _ := windows.SecurityDescriptorFromString(s)
+			if err := sharedFolderAccess(sd, agent); err == nil || errors.Is(err, errFolderUnchecked) {
+				t.Errorf("agent %v, %s: %v", agent, s, err)
+			}
+		}
+		if err := folderRefusal(`C:\ProgramData\VettID`, sharedFolderAccess(noOwner, agent)); errors.Is(err, ErrSharedFolder) {
+			t.Errorf("agent %v, no owner, the refusal: %v", agent, err)
 		}
 	}
 }

@@ -114,16 +114,32 @@ func perServiceSID(s *windows.SID) bool {
 		s.SubAuthority(0) == 80
 }
 
+// ErrUnreadable: a security descriptor's owner or access list could not
+// be read, so it was not checked (not found to give rights it shouldn't).
+var ErrUnreadable = errors.New("could not be read")
+
+// unreadable is an ErrUnreadable with its own text.
+type unreadable string
+
+func (u unreadable) Error() string { return string(u) }
+
+func (u unreadable) Is(target error) bool { return target == ErrUnreadable }
+
 // AdminOnlyAllowing is AdminOnly with more accounts allowed (nil: none):
 // allowed may own the object and may hold change rights in its entries.
 func AdminOnlyAllowing(sd *windows.SECURITY_DESCRIPTOR, rights uint32, allowed func(*windows.SID) bool) error {
 	ok := func(s *windows.SID) bool { return administrator(s) || allowed != nil && allowed(s) }
 	owner, _, err := sd.Owner()
 	if err != nil || owner == nil {
-		return errors.New("has no owner that can be read")
+		return unreadable("has no owner that can be read")
 	}
+	// No access list present (DACL reports it as not found) or a NULL one
+	// gives everyone every right: unsafe, and known to be.
 	acl, _, err := sd.DACL()
-	if err != nil || acl == nil {
+	if err != nil && !errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return unreadable("its access list can't be read: " + err.Error())
+	}
+	if acl == nil {
 		return errors.New("has no access list (anyone may change it)")
 	}
 	if !ok(owner) {
@@ -132,7 +148,7 @@ func AdminOnlyAllowing(sd *windows.SECURITY_DESCRIPTOR, rights uint32, allowed f
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(acl, i, &ace); err != nil {
-			return fmt.Errorf("its access list can't be read: %v", err)
+			return unreadable("its access list can't be read: " + err.Error())
 		}
 		switch ace.Header.AceType {
 		case windows.ACCESS_DENIED_ACE_TYPE:

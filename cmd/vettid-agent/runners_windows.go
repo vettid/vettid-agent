@@ -55,10 +55,14 @@ func sendRunners(n string, pws [][]byte) (string, error) {
 		return "", fmt.Errorf("%w: reading its answer: %w", installer.ErrHandOverNoAnswer, err)
 	}
 	answer := strings.TrimSpace(out.String())
-	if code != 0 {
-		return answer, fmt.Errorf("the service refused the runner passwords: %s", answer)
+	switch code {
+	case 0:
+		return answer, nil
+	case runnersMaybe:
+		// Written, durability unknown: asked again, as a lost answer is.
+		return answer, fmt.Errorf("%w: %s", installer.ErrHandOverNoAnswer, answer)
 	}
-	return answer, nil
+	return answer, fmt.Errorf("the service refused the runner passwords: %s", answer)
 }
 
 // queryRunners asks pairing n's running service whether runner passwords

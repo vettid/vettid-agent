@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -343,6 +344,25 @@ func TestInstallEndToEnd(t *testing.T) {
 		}
 	})
 
+	// A hand-over the service stored, whose answer was lost: the install
+	// asks the real service again, which says they are stored, so the
+	// install is done and its note says what happened.
+	t.Run("a lost answer, stored, is asked again", func(t *testing.T) {
+		nn := "inst" + randomHex(4)
+		t.Cleanup(func() { uninstallForTest(t, nn) })
+		lost := func(n string, pws [][]byte) (string, error) {
+			if _, err := sendRunners(n, pws); err != nil {
+				return "", err
+			}
+			return "", fmt.Errorf("%w: its answer, dropped by the test", installer.ErrHandOverNoAnswer)
+		}
+		in, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
+			Program: filepath.Join(src, "vettid-agent.exe"), SendRunners: lost, RunnersStored: queryRunners})
+		if err != nil || !strings.Contains(in.Note, "dropped by the test); asked again, it holds the run accounts' passwords") {
+			t.Fatalf("Install: %+v, %v", in, err)
+		}
+		t.Logf("its note: %s", in.Note)
+	})
 	// A hand-over that fails after the service's first start: the install
 	// is kept and says so; runs stay off; the state folder the service
 	// made is its own and SYSTEM's only; the service is stopped.

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/state"
@@ -243,7 +244,12 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 	if ss.pws == nil {
 		return errors.New("the runner passwords' folder could not be opened at the service's start")
 	}
-	return ss.pws.Set(pws)
+	if err := ss.pws.Set(pws); errors.Is(err, runfolders.ErrNotDurable) {
+		return fmt.Errorf("%w: %w", errRunnersMaybeStored, err)
+	} else if err != nil {
+		return err
+	}
+	return nil
 }
 
 // runnersStored reports whether a generation of runner passwords is in the

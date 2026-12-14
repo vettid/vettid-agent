@@ -97,6 +97,8 @@ type serviceHost struct {
 	// the store (the runners op with no passwords); nil where runs are not
 	// built.
 	RunnersStored func() (bool, error)
+	// runnersMu serializes the runners op (handle).
+	runnersMu sync.Mutex
 	// SlotLines is what status says of the run slots (Windows); nil says
 	// nothing.
 	SlotLines func() []string
@@ -354,6 +356,12 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		h.live(c.rw)
 	case channel.OpRunners:
 		defer c.close()
+		// One runners op at a time, taken before the client is accepted:
+		// a client whose dial completed holds its place, so a query made
+		// after a write's answer was lost is answered only once that write
+		// has finished, never from before it (AGENT-PLAN A5.5, 0.1.32).
+		h.runnersMu.Lock()
+		defer h.runnersMu.Unlock()
 		_ = c.setDeadline(time.Now().Add(requestWait))
 		if c.accept() != nil {
 			return
@@ -593,8 +601,17 @@ const runnerSlots = 2
 const maxRunnerPassword = 256
 
 // runnersAbsent is the runners op's exit status when a query finds no
-// runner passwords stored (chosen; not in the spec).
-const runnersAbsent = 3
+// runner passwords stored, and runnersMaybe when a write's outcome is
+// not known: they may be stored (chosen; not in the spec).
+const (
+	runnersAbsent = 3
+	runnersMaybe  = 4
+)
+
+// errRunnersMaybeStored: SetRunners may have stored the passwords (they
+// were written, but not durably, as far as is known). The runners op
+// answers runnersMaybe, and the installer asks again.
+var errRunnersMaybeStored = errors.New("the runner passwords may be stored")
 
 // runners answers the runners op (an elevated administrator only,
 // Admit): it stores the two runner passwords the request carries
@@ -655,7 +672,11 @@ func (h *serviceHost) runners(rw io.ReadWriter) {
 			}
 		}
 	}
-	if err := h.SetRunners(req.Runners); err != nil {
+	if err := h.SetRunners(req.Runners); errors.Is(err, errRunnersMaybeStored) {
+		fmt.Fprintln(out, "Whether the runner passwords are stored is not known:", err)
+		out.exit(runnersMaybe)
+		return
+	} else if err != nil {
 		fmt.Fprintln(out, "The runner passwords could not be stored:", err)
 		out.exit(1)
 		return

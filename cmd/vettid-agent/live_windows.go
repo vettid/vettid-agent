@@ -307,10 +307,14 @@ func sweepStatus(n string, stdout, stderr io.Writer) int {
 	}
 	// Elevated, the pairing's state folder is checked and held before
 	// anything in it is looked at or opened (AGENT-PLAN A5.5, 0.1.32).
+	// With no state folder, there are no records: nothing under it is
+	// looked at.
+	noState := false
 	if elevated {
 		h, err := holdStateFolder(n)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
+			noState = true
 		case err != nil:
 			fmt.Fprintf(stderr, "vettid-agent status: the state folder: %v\n", err)
 			return 1
@@ -318,7 +322,10 @@ func sweepStatus(n string, stdout, stderr io.Writer) int {
 			defer windows.CloseHandle(h)
 		}
 	}
-	_, lerr := os.Lstat(dir)
+	lerr := os.ErrNotExist
+	if !noState {
+		_, lerr = os.Lstat(dir)
+	}
 	if len(cfg.Runners) == 0 && (!elevated || errors.Is(lerr, os.ErrNotExist)) {
 		// No runner account, and no records folder (or none this account
 		// may look into): runs in separate accounts are not set up.

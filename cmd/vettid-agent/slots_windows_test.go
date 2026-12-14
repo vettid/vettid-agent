@@ -116,8 +116,19 @@ func TestOpenSlots(t *testing.T) {
 	if err := ss.setRunners([][]byte{[]byte("Aa1!-one")}); err == nil {
 		t.Error("setRunners with one password: no error")
 	}
+	// The store's own answer, before and after a write, with no restart
+	// between: the query reads the store, not what this start loaded.
+	if stored, err := ss.runnersStored(); err != nil || stored {
+		t.Errorf("before the write: stored %v, %v", stored, err)
+	}
 	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
 		t.Fatal(err)
+	}
+	if stored, err := ss.runnersStored(); err != nil || !stored {
+		t.Errorf("after the write: stored %v, %v", stored, err)
+	}
+	if got := joined(ss); !strings.Contains(got, "no runner passwords are stored yet") {
+		t.Errorf("after the write, before a restart, the slots: %q", got)
 	}
 	h := hostWithSlots(filepath.Join(dir, "state"), channel.ServiceConfig{}, testLog, ss)
 	if sl, ok := h.Slots.(slotsLive); !ok || sl.s != ss.slots || h.SetRunners == nil || h.RunnersStored == nil || h.SlotLines == nil {

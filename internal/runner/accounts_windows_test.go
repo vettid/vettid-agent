@@ -313,7 +313,7 @@ func TestDomainControllerRefused(t *testing.T) {
 			}
 			if found {
 				t.Errorf("the gate let %s be made", name)
-				if err := removeByName(name); err != nil {
+				if err := removeByName(name, nil); err != nil {
 					t.Errorf("removing %s: %v", name, err)
 				}
 			}
@@ -498,5 +498,50 @@ func TestLocalSIDMissing(t *testing.T) {
 	}
 	if _, _, err := LocalSID("not a name", 1); err == nil {
 		t.Error("LocalSID of a bad pairing name: no error")
+	}
+}
+
+// RemoveMade removes a runner only by the SID it was made with: under
+// another SID the account is left as it was, untouched; by its own it is
+// removed; one already gone is removed.
+func TestRemoveMade(t *testing.T) {
+	requireElevated(t)
+	n := testPairing(t)
+	acct, pw, err := Create(n, 1)
+	wipe(pw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, _ := Name(n, 1)
+	sid, err := acct.SID.Copy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = removeByName(name, nil) })
+	before, _, err := localUser(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := windows.StringToSid("S-1-5-21-1-2-3-4242")
+	for _, s := range []*windows.SID{other, nil} {
+		if err := RemoveMade(n, 1, s); !errors.Is(err, ErrNotMade) {
+			t.Errorf("by %v: %v", s, err)
+		}
+	}
+	after, found, err := localUser(name)
+	if err != nil || !found || after.flags != before.flags {
+		t.Errorf("left as it was: found %v, flags %#x then %#x, %v", found, before.flags, after.flags, err)
+	}
+	if got, err := rights(sid); err != nil || len(got) == 0 {
+		t.Errorf("its rights, left: %v, %v", got, err)
+	}
+	if err := RemoveMade(n, 1, sid); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := localUser(name); err != nil || found {
+		t.Errorf("removed: found %v, %v", found, err)
+	}
+	if err := RemoveMade(n, 1, sid); err != nil {
+		t.Errorf("already gone: %v", err)
 	}
 }
