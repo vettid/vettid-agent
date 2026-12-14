@@ -545,3 +545,27 @@ func TestRemoveMade(t *testing.T) {
 		t.Errorf("already gone: %v", err)
 	}
 }
+
+// stillMade accepts a name with the SID it was made with, and names a
+// missing account and one whose SID changed.
+func TestStillMade(t *testing.T) {
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, dom, _, err := u.User.Sid.LookupAccount("")
+	host, _ := os.Hostname()
+	if err != nil || !strings.EqualFold(dom, host) {
+		t.Skipf("this user is not a local account (%q, %v)", dom, err)
+	}
+	if err := stillMade(name, u.User.Sid); err != nil {
+		t.Errorf("this user: %v", err)
+	}
+	other, _ := windows.StringToSid("S-1-5-21-1-2-3-1001")
+	if err := stillMade(name, other); err == nil || !strings.Contains(err.Error(), "its SID changed") {
+		t.Errorf("another SID: %v", err)
+	}
+	if err := stillMade("vtdr-no-such-account", other); err == nil || !strings.Contains(err.Error(), "is no longer there") {
+		t.Errorf("missing: %v", err)
+	}
+}

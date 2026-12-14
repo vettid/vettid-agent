@@ -245,9 +245,10 @@ var runnerAccount = func(n string, slot int) (name string, found bool, problems 
 		return name, true, nil, err
 	}
 	problems = r.Problems()
-	// Scheduled tasks denied to it (AGENT-PLAN A3.10c, A5.5).
-	if err := taskdeny.Check(sid); errors.Is(err, taskdeny.ErrMissing) {
-		problems = append(problems, "it is not denied scheduled tasks ("+err.Error()+")")
+	// Scheduled tasks denied to it: the top entries and every task file
+	// and folder under them (AGENT-SEPARATE-ACCOUNT §3).
+	if err := taskdeny.CheckTree(sid); errors.Is(err, taskdeny.ErrMissing) {
+		problems = append(problems, "it is not denied scheduled tasks ("+taskdeny.Detail(err)+")")
 	} else if err != nil {
 		return name, true, nil, err
 	}

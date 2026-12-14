@@ -1089,3 +1089,20 @@ func TestTaskDenyStep(t *testing.T) {
 		t.Errorf("a refused deny, undone: %s", got)
 	}
 }
+
+// A step's left names what it made in the lists of what is left: kept,
+// and not undone.
+func TestStepLeftNames(t *testing.T) {
+	made := step{what: "the entries", do: func() error { return nil }, undo: func() error { return errors.New("refused") },
+		left: func() string { return "the entries for S-1-5-21-1-2-3-1001" }}
+	keep := step{what: "starting it", do: func() error {
+		return &keepError{err: errors.New("it stopped at once"), why: "it could not be confirmed stopped"}
+	}}
+	if err := runSteps([]step{made, keep}); !errors.Is(err, ErrInstallKept) || !strings.HasSuffix(err.Error(), "these are left: the entries for S-1-5-21-1-2-3-1001") {
+		t.Errorf("kept: %v", err)
+	}
+	fail := step{what: "the next", do: func() error { return errors.New("refused") }}
+	if err := runSteps([]step{made, fail}); !strings.Contains(err.Error(), "are left: the entries for S-1-5-21-1-2-3-1001 (refused)") {
+		t.Errorf("not undone: %v", err)
+	}
+}

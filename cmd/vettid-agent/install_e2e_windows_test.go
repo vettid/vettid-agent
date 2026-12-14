@@ -279,13 +279,14 @@ func TestInstallEndToEnd(t *testing.T) {
 				t.Errorf("%s: %+v, %v", r, rep.Problems(), err)
 			}
 		}
-		// Each is denied scheduled tasks on both task folders.
+		// Each is denied scheduled tasks: both task folders, and every task
+		// file and folder under them it could change.
 		for slot := 1; slot <= runner.Slots; slot++ {
 			sid, ok, err := runner.LocalSID(n, slot)
 			if err != nil || !ok {
 				t.Fatalf("slot %d's SID: %v %v", slot, ok, err)
 			}
-			if err := taskdeny.Check(sid); err != nil {
+			if err := taskdeny.CheckTree(sid); err != nil {
 				t.Errorf("slot %d not denied scheduled tasks: %v", slot, err)
 			}
 		}

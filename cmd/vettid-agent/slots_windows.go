@@ -11,13 +11,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/state"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // serviceSlots is the service's run slots and the runner passwords they
@@ -50,10 +50,30 @@ type serviceSlots struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 	runs      sync.WaitGroup
-	// notDurable: the last stored pair was written, but its durability is
-	// not known (runfolders.ErrNotDurable); a query flushes it again
-	// before it answers stored.
-	notDurable atomic.Bool
+}
+
+// holdTasks holds runs after one was refused because a run account was
+// not denied scheduled tasks (AGENT-SEPARATE-ACCOUNT §3): the hold is
+// kept in the runner passwords' store, so a restart keeps it, until
+// install --upgrade or the repair clears it; every other slot is put out
+// of use now. It returns why, for the refused run's slot. A hold that
+// can't be written is logged: every run still reads the store first,
+// and is refused at its own check meanwhile.
+func (ss *serviceSlots) holdTasks(cause error, slot int) error {
+	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); an administrator restores its entries with install --upgrade", taskdeny.Detail(cause))
+	if err := ss.pws.HoldTasks(why); err != nil && !errors.Is(err, runfolders.ErrNotDurable) {
+		ss.log.Warn("runs could not be kept held across a restart", "err", err)
+	}
+	reason := errors.New(why)
+	for other := 1; other <= runslots.Count; other++ {
+		if other == slot {
+			continue
+		}
+		if err := ss.slots.Unusable(other, reason); err != nil {
+			ss.log.Warn("a slot could not be put out of use for the hold", "slot", other, "err", err)
+		}
+	}
+	return reason
 }
 
 // flushPasswords is Passwords.Flush; a variable so a test can make it fail.
@@ -118,7 +138,12 @@ func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 		setAll("the runner passwords cannot be read: " + err.Error())
 	} else {
 		ss.pws = pws
-		ss.tryPasswords(unusable, setAll)
+		// Held runs stay held across a restart: no logon is tried.
+		if why, held := pws.TaskHold(); held {
+			setAll(why)
+		} else {
+			ss.tryPasswords(unusable, setAll)
+		}
 	}
 	runs := filepath.Join(dir, "runs")
 	if err := os.Mkdir(runs, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -253,7 +278,6 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 		return errors.New("the runner passwords' folder could not be opened at the service's start")
 	}
 	err := ss.pws.Set(pws)
-	ss.notDurable.Store(errors.Is(err, runfolders.ErrNotDurable))
 	if errors.Is(err, runfolders.ErrNotDurable) {
 		return fmt.Errorf("%w: %w", errRunnersMaybeStored, err)
 	}
@@ -261,9 +285,9 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 }
 
 // runnersStored reports whether a generation of runner passwords is in the
-// store (the host's RunnersStored), whatever this start loaded. One whose
-// write was not known to be durable is flushed again first, and is an
-// error (not known) while that fails.
+// store (the host's RunnersStored), whatever this start loaded. It is
+// flushed first, under the host's runners lock: stored only once that
+// succeeds, an error (not known) while it fails.
 func (ss *serviceSlots) runnersStored() (bool, error) {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
@@ -274,13 +298,11 @@ func (ss *serviceSlots) runnersStored() (bool, error) {
 	if err != nil || !ok {
 		return ok, err
 	}
-	// Written but not known to be durable: stored only once a flush
-	// succeeds; until then, not known (AGENT-PLAN A5.5, 0.1.32).
-	if ss.notDurable.Load() {
-		if err := flushPasswords(ss.pws); err != nil {
-			return false, fmt.Errorf("the runner passwords are written, but whether they would outlast a power loss is not known: %w", err)
-		}
-		ss.notDurable.Store(false)
+	// Stored only once known durable: flushed before every "stored", as
+	// a write before a restart may not have been (AGENT-PLAN A5.5). A
+	// flush that fails answers not known.
+	if err := flushPasswords(ss.pws); err != nil {
+		return false, fmt.Errorf("the runner passwords are written, but whether they would outlast a power loss is not known: %w", err)
 	}
 	return true, nil
 }

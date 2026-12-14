@@ -263,6 +263,11 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	if err != nil {
 		var re *runstart.Error
 		o.Started = errors.As(err, &re) && re.Started
+		// Not denied scheduled tasks: runs are held until install
+		// --upgrade or the repair, not only refused this once.
+		if errors.As(err, &re) && re.Step == runstart.StepTaskDeny {
+			unusable = errors.Join(unusable, ss.holdTasks(re.Err, slot))
+		}
 		// The held folder's read comes through Done: made in Start, or
 		// by the cleanup Done finishes.
 		res, derr := ss.done(pr.lease, nil, err, unusable)
@@ -317,6 +322,12 @@ func (ss *serviceSlots) prepareRun(ctx context.Context, h holder, program string
 	}
 	if ctx.Err() != nil || ss.runCtx.Err() != nil {
 		o.Stopped, o.Err = true, errors.New("the service is stopping")
+		return
+	}
+	// Held after a run account was found not denied scheduled tasks:
+	// read at every run, so a slot busy when the hold began is held too.
+	if why, held := ss.pws.TaskHold(); held {
+		o.Err = errors.New(why)
 		return
 	}
 	p, err := runs.Prepare(program, "")

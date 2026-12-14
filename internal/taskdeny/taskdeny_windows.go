@@ -1,36 +1,68 @@
 //go:build windows
 
-// Package taskdeny keeps a run account from scheduling tasks: a deny
-// entry for the account's SID on Windows' two task folders, set at
-// install, checked by the service before each run and by the elevated
-// status, and removed at uninstall (AGENT-PLAN A3.10c, A5.5: "scheduled-
-// task creation and changes to existing task files are denied to runners
-// at install, checked by the service before each run and by the elevated
-// status").
+// Package taskdeny keeps a run account from scheduling tasks or changing
+// existing ones (AGENT-PLAN A3.10c, A5.5; AGENT-SEPARATE-ACCOUNT §3,
+// "Scheduled tasks").
 //
-// The entry is (D;CI;Mask;;;<runner SID>) on %SystemRoot%\System32\Tasks
+// The top entry is (D;CI;Mask;;;<runner SID>) on %SystemRoot%\System32\Tasks
 // and %SystemRoot%\Tasks, as measured by vettid-agent#77 (the taskblock
 // probe): with it, every route a runner had to register a task (schtasks,
 // the Task Scheduler's COM API, a new or existing task folder, /xml, /ru
 // with and without /np) was refused, and an undenied runner's were not.
-// CI makes it reach the folders themselves and the subfolders that
-// inherit; task files keep their own lists (existing task files closed
-// by design, not measured; #21903).
+// It does not reach protected subfolders (Tasks\Microsoft) or the task
+// files themselves, so Add also walks both trees and puts a deny entry
+// for the runner (ItemMask) on every existing task file and folder whose
+// list would still let the runner change it, judged by the runner's
+// effective access (Authz). Whether that closes every such file is the
+// design, not measured (#21903).
+//
+// The service checks only the two top entries before each run (Check:
+// it can read them); the elevated status checks the whole set
+// (CheckTree). Remove takes off only the entries Add makes, one by one,
+// never putting back a saved list.
 package taskdeny
 
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// Mask is the rights denied: adding a file (0x2) or a folder (0x4),
-// writing extended attributes (0x10) or attributes (0x100), and changing
-// the list (WRITE_DAC, 0x40000).
+// Mask is the rights the top entry denies: adding a file (0x2) or a
+// folder (0x4), writing extended attributes (0x10) or attributes
+// (0x100), and changing the list (WRITE_DAC, 0x40000).
 const Mask = 0x40116
+
+// ItemMask is what the entry on a task file or folder of the walk
+// denies, and what counts as being able to change one: Mask, and also
+// deleting a child (0x40), deleting it (DELETE) and taking it over
+// (WRITE_OWNER) (chosen; not in the spec, which says "the same runner
+// deny": an owner may rewrite the list it holds).
+const ItemMask = Mask | 0x40 | windows.DELETE | windows.WRITE_OWNER
+
+const (
+	ciFlag        = 0x2 // CONTAINER_INHERIT_ACE
+	noPropagate   = 0x4 // NO_PROPAGATE_INHERIT_ACE
+	inheritOnly   = 0x8 // INHERIT_ONLY_ACE
+	inheritedFlag = 0x10
+)
+
+// The ACE types that can allow: the plain one, compound, object and
+// callback ones. One of them before the deny entry means it is not
+// first.
+func allowType(t uint8) bool {
+	switch t {
+	case 0x0, 0x4, 0x5, 0x9, 0xB:
+		return true
+	}
+	return false
+}
 
 // Folders are Windows' task folders: System32\Tasks, where the Task
 // Scheduler keeps its tasks, and Tasks, the older one.
@@ -44,37 +76,114 @@ func Folders() ([]string, error) {
 
 // ErrMissing: a task folder has no deny entry for the account, or one
 // that doesn't deny all of Mask to it and its subfolders, or one that an
-// allow entry comes before.
+// allow entry comes before; or (CheckTree) a task file or folder the
+// account could still change.
 var ErrMissing = errors.New("the run account is not denied scheduled tasks")
 
-// Add gives each task folder the deny entry for sid, unless it has one
-// Check accepts. The folder's other entries and its protection are kept.
-// Callers serialize Add and Remove (the install lock): each reads the
-// list, then writes it whole.
+// Detail is err's text without ErrMissing's own words.
+func Detail(err error) string {
+	return strings.TrimPrefix(err.Error(), ErrMissing.Error()+": ")
+}
+
+// target is one file or folder Add changed: its entry is the one Add
+// makes there (top: the top entry; otherwise the item entry).
+type target struct {
+	path     string
+	dir, top bool
+}
+
+// Add denies sid scheduled tasks: the top entry on each task folder that
+// lacks one Check accepts, then the item entry on every task file and
+// folder under them that the account could still change. It reads both
+// trees first and changes nothing if a list is missing (NULL), can't be
+// read, or a file can't be opened. If a change fails, the entries it
+// made are taken off again. Callers serialize Add and Remove (the install
+// lock).
 func Add(sid *windows.SID) error {
 	folders, err := Folders()
 	if err != nil {
+		return err
+	}
+	// Read everything first: nothing is written until every list is
+	// known to be there and readable.
+	for _, f := range folders {
+		if _, err := readSD(f, false); err != nil {
+			return fmt.Errorf("the task folder %s: %w", f, err)
+		}
+		under, err := walk(f)
+		if err != nil {
+			return err
+		}
+		for _, it := range under {
+			if _, err := readSD(it.path, false); err != nil {
+				return fmt.Errorf("the task file or folder %s: %w", it.path, err)
+			}
+		}
+	}
+	ac, err := newRunnerAccess(sid)
+	if err != nil {
+		return err
+	}
+	defer ac.close()
+	var done []target
+	fail := func(err error) error {
+		var errs []error
+		for i := len(done) - 1; i >= 0; i-- {
+			if _, rerr := dropOwn(done[i], sid); rerr != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", done[i].path, rerr))
+			}
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("%w; the entries already made could not all be taken off again: %w", err, errors.Join(errs...))
+		}
 		return err
 	}
 	for _, f := range folders {
 		if err := checkFolder(f, sid); err == nil {
 			continue
 		} else if !errors.Is(err, ErrMissing) {
-			return err
+			return fail(err)
 		}
-		if err := change(f, windows.EXPLICIT_ACCESS{AccessPermissions: Mask, AccessMode: windows.DENY_ACCESS,
-			Inheritance: windows.SUB_CONTAINERS_ONLY_INHERIT, Trustee: trustee(sid)}); err != nil {
-			return fmt.Errorf("denying the run account %s scheduled tasks in %s: %w", sid, f, err)
+		t := target{path: f, dir: true, top: true}
+		if err := addOwn(t, sid); err != nil {
+			return fail(fmt.Errorf("denying the run account %s scheduled tasks in %s: %w", sid, f, err))
 		}
+		done = append(done, t)
 		if err := checkFolder(f, sid); err != nil {
-			return fmt.Errorf("denying the run account %s scheduled tasks in %s: read back: %w", sid, f, err)
+			return fail(fmt.Errorf("denying the run account %s scheduled tasks in %s: read back: %w", sid, f, err))
+		}
+	}
+	// The walk again, after the top entries: a subfolder that inherits
+	// one needs none of its own.
+	for _, f := range folders {
+		under, err := walk(f)
+		if err != nil {
+			return fail(err)
+		}
+		for _, it := range under {
+			can, err := ac.canChange(it.path)
+			if err != nil {
+				return fail(fmt.Errorf("the task file or folder %s: %w", it.path, err))
+			}
+			if !can {
+				continue
+			}
+			if err := addOwn(it, sid); err != nil {
+				return fail(fmt.Errorf("denying the run account %s changes to %s: %w", sid, it.path, err))
+			}
+			done = append(done, it)
+			if can, err := ac.canChange(it.path); err != nil || can {
+				return fail(fmt.Errorf("denying the run account %s changes to %s: it could still change it (%v)", sid, it.path, err))
+			}
 		}
 	}
 	return nil
 }
 
-// Remove takes every explicit entry for sid off each task folder (what
-// Add made; a run account has no other), and confirms none is left.
+// Remove takes the entries Add makes for sid off both task folders and
+// every task file and folder under them, one by one, and confirms no
+// explicit entry for sid is left. It goes on past a failure and returns
+// them all.
 func Remove(sid *windows.SID) error {
 	folders, err := Folders()
 	if err != nil {
@@ -82,21 +191,30 @@ func Remove(sid *windows.SID) error {
 	}
 	var errs []error
 	for _, f := range folders {
-		if err := drop(f, sid); err != nil {
-			errs = append(errs, fmt.Errorf("removing the run account %s's deny entry from %s: %w", sid, f, err))
-			continue
+		all := []target{{path: f, dir: true, top: true}}
+		under, err := walk(f)
+		if err != nil {
+			errs = append(errs, err)
 		}
-		if left, err := entries(f, sid); err != nil || left > 0 {
-			errs = append(errs, fmt.Errorf("removing the run account %s's deny entry from %s: %d left (%v)", sid, f, left, err))
+		all = append(all, under...)
+		for _, t := range all {
+			left, err := dropOwn(t, sid)
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Errorf("removing the run account %s's deny entry from %s: %w", sid, t.path, err))
+			case left > 0:
+				errs = append(errs, fmt.Errorf("removing the run account %s's deny entry from %s: %d entries for it are left", sid, t.path, left))
+			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// Check reports whether both task folders deny sid scheduled tasks:
+// Check reports whether both task folders have the top entry for sid:
 // nil, or an error that is ErrMissing for a folder read whose entry is
 // not there or not enough, and another error for a folder that could not
-// be read (not known either way).
+// be read (not known either way). It is the service's check before each
+// run.
 func Check(sid *windows.SID) error {
 	folders, err := Folders()
 	if err != nil {
@@ -110,25 +228,167 @@ func Check(sid *windows.SID) error {
 	return nil
 }
 
-func trustee(sid *windows.SID) windows.TRUSTEE {
-	return windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_USER, TrusteeValue: windows.TrusteeValueFromSID(sid)}
+// CheckTree is Check, and also that sid can change no task file or folder
+// under them: the elevated status's check of the whole set. The files it
+// could change are named (ErrMissing).
+func CheckTree(sid *windows.SID) error {
+	if err := Check(sid); err != nil {
+		return err
+	}
+	folders, err := Folders()
+	if err != nil {
+		return err
+	}
+	ac, err := newRunnerAccess(sid)
+	if err != nil {
+		return err
+	}
+	defer ac.close()
+	var open []string
+	for _, f := range folders {
+		under, err := walk(f)
+		if err != nil {
+			return err
+		}
+		for _, it := range under {
+			can, err := ac.canChange(it.path)
+			if err != nil {
+				return fmt.Errorf("the task file or folder %s could not be checked: %w", it.path, err)
+			}
+			if can {
+				open = append(open, it.path)
+			}
+		}
+	}
+	if len(open) > 0 {
+		shown := open
+		if len(shown) > 5 {
+			shown = shown[:5]
+		}
+		more := ""
+		if len(open) > len(shown) {
+			more = fmt.Sprintf(" and %d more", len(open)-len(shown))
+		}
+		return fmt.Errorf("%w: it could change %d task files or folders: %s%s", ErrMissing, len(open), strings.Join(shown, ", "), more)
+	}
+	return nil
 }
 
-// change applies e to folder's list, keeping its protection.
-func change(folder string, e windows.EXPLICIT_ACCESS) error {
-	sd, err := windows.GetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+// walk lists every file and folder under root, root excluded. A link
+// (reparse point) is listed as itself and never followed.
+func walk(root string) ([]target, error) {
+	var out []target
+	var visit func(dir string) error
+	visit = func(dir string) error {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return fmt.Errorf("listing the task folder %s: %w", dir, err)
+		}
+		for _, e := range ents {
+			p := filepath.Join(dir, e.Name())
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return fmt.Errorf("reading %s: %w", p, err)
+			}
+			attrs := fi.Sys().(*syscall.Win32FileAttributeData).FileAttributes
+			isDir := attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+			out = append(out, target{path: p, dir: isDir})
+			if isDir && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+				if err := visit(p); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := visit(root); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// open opens path itself (never a link's target), to read its list, and
+// to write it when write is set.
+func open(path string, write bool) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	access := uint32(windows.READ_CONTROL)
+	if write {
+		access |= windows.WRITE_DAC
+	}
+	return windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+}
+
+// readSD reads path's owner, group and list, refusing a list that is
+// missing or NULL (everyone may do anything: a deny entry would replace
+// that, so it is not touched).
+func readSD(path string, write bool) (*windows.SECURITY_DESCRIPTOR, error) {
+	h, err := open(path, write)
+	if err != nil {
+		return nil, fmt.Errorf("opening it: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	return readHandle(h)
+}
+
+func readHandle(h windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return nil, fmt.Errorf("reading its access list: %w", err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		return nil, fmt.Errorf("it has no access list: %w", err)
+	}
+	if acl == nil {
+		return nil, errors.New("its access list is NULL (anyone may do anything), so it is not changed")
+	}
+	return sd, nil
+}
+
+// own is the entry Add makes on t: the top entry, or the item entry
+// (container-inherit on a folder).
+func own(t target) (mask uint32, flags uint8) {
+	switch {
+	case t.top:
+		return Mask, ciFlag
+	case t.dir:
+		return ItemMask, ciFlag
+	}
+	return ItemMask, 0
+}
+
+// addOwn puts Add's entry for sid on t, through one open handle,
+// keeping the list's protection and other entries.
+func addOwn(t target, sid *windows.SID) error {
+	h, err := open(t.path, true)
+	if err != nil {
+		return fmt.Errorf("opening it: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	sd, err := readHandle(h)
 	if err != nil {
 		return err
 	}
-	dacl, _, err := sd.DACL()
+	dacl, _, _ := sd.DACL()
+	mask, flags := own(t)
+	inh := windows.NO_INHERITANCE
+	if flags&ciFlag != 0 {
+		inh = windows.SUB_CONTAINERS_ONLY_INHERIT
+	}
+	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{AccessPermissions: windows.ACCESS_MASK(mask), AccessMode: windows.DENY_ACCESS,
+		Inheritance: uint32(inh), Trustee: trustee(sid)}}, dacl)
 	if err != nil {
 		return err
 	}
+	return setList(h, sd, acl)
+}
+
+func setList(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, acl *windows.ACL) error {
 	ctl, _, err := sd.Control()
-	if err != nil {
-		return err
-	}
-	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{e}, dacl)
 	if err != nil {
 		return err
 	}
@@ -136,49 +396,82 @@ func change(folder string, e windows.EXPLICIT_ACCESS) error {
 	if ctl&windows.SE_DACL_PROTECTED != 0 {
 		prot = windows.PROTECTED_DACL_SECURITY_INFORMATION
 	}
-	return windows.SetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|prot, nil, nil, acl, nil)
+	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|prot, nil, nil, acl, nil)
 }
 
 var procDeleteAce = windows.NewLazySystemDLL("advapi32.dll").NewProc("DeleteAce")
 
-// drop deletes sid's explicit entries from folder's list, keeping its
-// protection and every other entry. (REVOKE_ACCESS would take away only
-// allow entries, never a deny entry.)
-func drop(folder string, sid *windows.SID) error {
-	sd, err := windows.GetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+// basicSID is the SID of an allow or deny entry of the plain layout, the
+// only ones read for their SID (an object or callback entry has another
+// layout, and is never Add's).
+func basicSID(ace *windows.ACCESS_ALLOWED_ACE) (*windows.SID, bool) {
+	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE && ace.Header.AceType != windows.ACCESS_DENIED_ACE_TYPE {
+		return nil, false
+	}
+	return (*windows.SID)(unsafe.Pointer(&ace.SidStart)), true
+}
+
+// dropOwn deletes from t's list the entries for sid of exactly the
+// layout Add makes there, keeping every other entry and the protection,
+// and returns how many explicit entries for sid are left.
+func dropOwn(t target, sid *windows.SID) (int, error) {
+	h, err := open(t.path, true)
 	if err != nil {
-		return err
+		return 0, fmt.Errorf("opening it: %w", err)
 	}
-	acl, _, err := sd.DACL()
-	if err != nil || acl == nil {
-		return errors.New("no access list that can be read")
-	}
-	ctl, _, err := sd.Control()
+	defer windows.CloseHandle(h)
+	sd, err := readHandle(h)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	acl, _, _ := sd.DACL()
+	mask, flags := own(t)
 	dropped := false
 	for i := int(acl.AceCount) - 1; i >= 0; i-- {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(acl, uint32(i), &ace); err != nil {
-			return err
+			return 0, err
 		}
-		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 || !(*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(sid) {
+		s, ok := basicSID(ace)
+		if !ok || ace.Header.AceType != windows.ACCESS_DENIED_ACE_TYPE || ace.Header.AceFlags != flags || uint32(ace.Mask) != mask || !s.Equals(sid) {
 			continue
 		}
 		if r, _, e := procDeleteAce.Call(uintptr(unsafe.Pointer(acl)), uintptr(i)); r == 0 {
-			return fmt.Errorf("deleting entry %d: %w", i, e)
+			return 0, fmt.Errorf("deleting entry %d: %w", i, e)
 		}
 		dropped = true
 	}
-	if !dropped {
-		return nil
+	if dropped {
+		if err := setList(h, sd, acl); err != nil {
+			return 0, err
+		}
 	}
-	prot := windows.SECURITY_INFORMATION(windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
-	if ctl&windows.SE_DACL_PROTECTED != 0 {
-		prot = windows.PROTECTED_DACL_SECURITY_INFORMATION
+	return entries(t.path, sid)
+}
+
+// entries counts the explicit plain allow and deny entries for sid in
+// path's list.
+func entries(path string, sid *windows.SID) (int, error) {
+	sd, err := readSD(path, false)
+	if err != nil {
+		return 0, err
 	}
-	return windows.SetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|prot, nil, nil, acl, nil)
+	acl, _, _ := sd.DACL()
+	n := 0
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			return n, err
+		}
+		if s, ok := basicSID(ace); ok && ace.Header.AceFlags&inheritedFlag == 0 && s.Equals(sid) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func trustee(sid *windows.SID) windows.TRUSTEE {
+	return windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_USER, TrusteeValue: windows.TrusteeValueFromSID(sid)}
 }
 
 // checkFolder is Check for one folder.
@@ -194,8 +487,9 @@ func checkFolder(folder string, sid *windows.SID) error {
 }
 
 // denies checks a task folder's descriptor: an explicit deny entry for
-// sid, denying all of Mask, applying to the folder and its subfolders
-// (CI, not inherit-only), before every allow entry.
+// sid, denying all of Mask, applying to the folder and all its
+// subfolders (CI; not inherit-only, not limited to one level), before
+// every entry that can allow.
 func denies(sd *windows.SECURITY_DESCRIPTOR, sid *windows.SID) error {
 	acl, _, err := sd.DACL()
 	if err != nil || acl == nil {
@@ -206,43 +500,17 @@ func denies(sd *windows.SECURITY_DESCRIPTOR, sid *windows.SID) error {
 		if err := windows.GetAce(acl, i, &ace); err != nil {
 			return fmt.Errorf("has an access list that can't be read: %v", err)
 		}
-		switch ace.Header.AceType {
-		case windows.ACCESS_ALLOWED_ACE_TYPE:
+		if allowType(ace.Header.AceType) {
 			return errors.New("has no deny entry for it before its first allow entry")
-		case windows.ACCESS_DENIED_ACE_TYPE:
-		default:
-			continue
 		}
-		if !(*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(sid) {
+		s, ok := basicSID(ace)
+		if !ok || !s.Equals(sid) {
 			continue
 		}
 		f := ace.Header.AceFlags
-		if ace.Mask&Mask == Mask && f&windows.CONTAINER_INHERIT_ACE != 0 && f&windows.INHERIT_ONLY_ACE == 0 && f&windows.INHERITED_ACE == 0 {
+		if uint32(ace.Mask)&Mask == Mask && f&ciFlag != 0 && f&(inheritOnly|inheritedFlag|noPropagate) == 0 {
 			return nil
 		}
 	}
 	return errors.New("has no deny entry for it")
-}
-
-// entries counts the explicit entries for sid in folder's list.
-func entries(folder string, sid *windows.SID) (int, error) {
-	sd, err := windows.GetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		return 0, err
-	}
-	acl, _, err := sd.DACL()
-	if err != nil || acl == nil {
-		return 0, errors.New("no access list that can be read")
-	}
-	n := 0
-	for i := uint32(0); i < uint32(acl.AceCount); i++ {
-		var ace *windows.ACCESS_ALLOWED_ACE
-		if err := windows.GetAce(acl, i, &ace); err != nil {
-			return n, err
-		}
-		if ace.Header.AceFlags&windows.INHERITED_ACE == 0 && (*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(sid) {
-			n++
-		}
-	}
-	return n, nil
 }

@@ -458,6 +458,17 @@ type step struct {
 	what string
 	do   func() error
 	undo func() error
+	// left, if set, names what the step made, once done, where it is
+	// listed as left (by what it made, not only by the step).
+	left func() string
+}
+
+// name is what s made, for the lists of what is left.
+func (s step) name() string {
+	if s.left != nil {
+		return s.left()
+	}
+	return s.what
 }
 
 // runSteps does steps in order. When one fails, those done are undone,
@@ -476,7 +487,7 @@ func runSteps(steps []step) error {
 			var left []string
 			for j := i - 1; j >= 0; j-- {
 				if steps[j].undo != nil {
-					left = append(left, steps[j].what)
+					left = append(left, steps[j].name())
 				}
 			}
 			return fmt.Errorf("%w: %s: %v; nothing was undone, since %s, so these are left: %s", ErrInstallKept, s.what, keep.err, keep.why, strings.Join(left, "; "))
@@ -487,7 +498,7 @@ func runSteps(steps []step) error {
 				continue
 			}
 			if uerr := steps[j].undo(); uerr != nil {
-				left = append(left, fmt.Sprintf("%s (%v)", steps[j].what, uerr))
+				left = append(left, fmt.Sprintf("%s (%v)", steps[j].name(), uerr))
 			}
 		}
 		msg := fmt.Sprintf("%s: %v", s.what, err)
@@ -764,6 +775,10 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				return nil
 			},
 			undo: func() error { return taskDenyRemove(made) },
+			left: func() string {
+				folders, _ := taskdeny.Folders()
+				return fmt.Sprintf("the scheduled-task deny entries for the run account %s (%s) on %s and on the task files and folders under them", name, made, strings.Join(folders, " and "))
+			},
 		})
 	}
 	// The service's first start, for the hand-over. A start that fails is
