@@ -1,0 +1,1042 @@
+//go:build windows
+
+package install
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc/eventlog"
+	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/run"
+	"github.com/vettid/vettid-agent/internal/runner"
+)
+
+// Options is what Install installs.
+type Options struct {
+	// Name is the pairing's name (channel.ValidName).
+	Name string
+	// Member is the account it is installed for, as ResolveMember gave it
+	// and CheckMember passed it.
+	Member Member
+	// Program is the vettid-agent program to copy. The launcher is copied
+	// from beside it when it is there.
+	Program string
+}
+
+// Installed is what Install made.
+type Installed struct {
+	// Service is the service's name, vettid-agent-<n>, and ServiceSID its
+	// account's SID (NT SERVICE\vettid-agent-<n>).
+	Service, ServiceSID string
+	// ProgramDir is %ProgramFiles%\VettID\<n>, and Program the program in it.
+	ProgramDir, Program string
+	// Launcher reports whether the launcher was copied beside the program.
+	Launcher bool
+	// Config is the pairing's configuration file.
+	Config string
+}
+
+const (
+	programName  = "vettid-agent.exe"
+	launcherName = "vettid-agent-launcher.exe"
+	// assignPrimaryToken is the one privilege the service's account is
+	// granted through the LSA policy (AGENT-PLAN A3.10c, A5.5).
+	assignPrimaryToken = "SeAssignPrimaryTokenPrivilege"
+)
+
+// The access lists the installer sets.
+const (
+	// sharedFolderSDDL: %ProgramData%\VettID and its agent folder, when
+	// the installer makes them: Administrators and SYSTEM change them,
+	// Users read them.
+	sharedFolderSDDL = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
+	// ownedByAdministrators: the program's folders and files: owned by
+	// Administrators, whoever runs the installer (the built-in
+	// Administrator's own objects are otherwise owned by that account,
+	// which the program folder's check refuses), their access list
+	// inherited from Program Files.
+	ownedByAdministrators = "O:BA"
+
+	// stateFolderRights: the service's account on the agent folder, that
+	// folder only: list and read it, and make its own state folder in it
+	// (FILE_ADD_SUBDIRECTORY).
+	stateFolderRights = 0x1200ad
+	// folderChangeRights are the rights over a folder that would let
+	// their holder change it or what is in it.
+	folderChangeRights = fileAddFile | fileAddSubdirectory | fileWriteEA | fileDeleteChild | fileWriteAttributes |
+		windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER
+
+	// A folder's specific rights (winnt.h).
+	fileAddFile         = 0x2
+	fileAddSubdirectory = 0x4
+	fileWriteEA         = 0x10
+	fileDeleteChild     = 0x40
+	fileWriteAttributes = 0x100
+	fileTraverse        = 0x20
+
+	// Access entry flags (winnt.h).
+	aceObjectInherit    = 0x1
+	aceContainerInherit = 0x2
+	aceInheritOnly      = 0x8
+)
+
+// configSDDL is the pairing's configuration file's access list:
+// Administrators and SYSTEM change it, and the member and the service's
+// account read it (AGENT-SEPARATE-ACCOUNT §4, "readable by the member"):
+// another user of the computer can't read the channel's name.
+func configSDDL(member, service string) string {
+	return "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;" + member + ")(A;;FR;;;" + service + ")"
+}
+
+// serviceSDDL is the service's own access list (the lead's call d):
+// Windows' default for a new service without its INTERACTIVE entry, and
+// the member, who may start it and query its status, nothing more, so the
+// agent can't stop, reconfigure or repoint it (AGENT-PLAN A5.5).
+func serviceSDDL(member string) string {
+	return "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;SU)(A;;RPLC;;;" + member + ")"
+}
+
+// Test seams, the real calls outside tests.
+var (
+	// knownFolder is Windows' path of a known folder, never one taken from
+	// an environment variable.
+	knownFolder = func(id *windows.KNOWNFOLDERID) (string, error) { return windows.KnownFolderPath(id, 0) }
+	// configPath is pairing n's configuration file.
+	configPath = channel.ConfigPath
+	// serviceExists reports whether a service of that name exists.
+	serviceExists = realServiceExists
+	// eventSourceExists reports whether an Event Log source of that name
+	// exists in the Application log.
+	eventSourceExists = realEventSourceExists
+	// accountLeftovers names what the service's account has left
+	// from an earlier install: a profile, or rights through LSA.
+	accountLeftovers = realAccountLeftovers
+	// adminOnlyFolders is the program folder's check (run.AdminOnlyFolders).
+	adminOnlyFolders = run.AdminOnlyFolders
+	// adminOnlyAncestors is the check of the folders above
+	// %ProgramFiles%\VettID (run.AdminOnlyAncestors).
+	adminOnlyAncestors = run.AdminOnlyAncestors
+	// lockWait is how long an install waits for another's lock.
+	lockWait = 5 * time.Minute
+	// installSteps are the changes Install makes, in order.
+	installSteps = realSteps
+	// installLock waits for and takes the computer's install lock in the
+	// shared folder (making it if create), and returns its release.
+	installLock = realInstallLock
+)
+
+// Install installs pairing o.Name for o.Member (AGENT-PLAN §6 A5.5): the
+// program in %ProgramFiles%\VettID\<n>\, the shared folders under
+// %ProgramData%\VettID, the configuration file, the Event Log source, and
+// the service vettid-agent-<n> in an account of its own with the one
+// privilege it is granted. The member's checks (CheckMember) come first,
+// and are the caller's. Nothing is started.
+//
+// A name with a service, a configuration file, a program folder or an
+// event source of its own already is refused (ErrInstalled), and so is a
+// shared folder another account could change (ErrSharedFolder): the
+// installer never takes one over. Each change is undone if a later one
+// fails (ErrInstallFailed, naming what could not be undone).
+func Install(o Options) (Installed, error) {
+	if !channel.ValidName(o.Name) {
+		return Installed{}, fmt.Errorf("%w: %q is not a pairing's name", ErrInstallFailed, o.Name)
+	}
+	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
+	if err != nil {
+		return Installed{}, fmt.Errorf("%w: the Program Files folder: %v", ErrInstallFailed, err)
+	}
+	cfg, err := configPath(o.Name)
+	if err != nil {
+		return Installed{}, fmt.Errorf("%w: the configuration file's path: %v", ErrInstallFailed, err)
+	}
+	in := Installed{
+		Service:    channel.ServiceName(o.Name),
+		ProgramDir: filepath.Join(pf, "VettID", o.Name),
+		Config:     cfg,
+	}
+	in.ServiceSID = channel.ServiceSID(in.Service)
+	in.Program = filepath.Join(in.ProgramDir, programName)
+	// One install or uninstall at a time: they change the shared agent
+	// folder's access list, and each must see what the other made.
+	unlock, err := installLock(filepath.Dir(filepath.Dir(cfg)), true)
+	if errors.Is(err, ErrSharedFolder) {
+		// Its own refusal, with the shared folder's text.
+		return Installed{}, err
+	}
+	if err != nil {
+		return Installed{}, fmt.Errorf("%w: %w", ErrInstallFailed, err)
+	}
+	err = installLocked(o, &in)
+	// A failed install removes %ProgramData%\VettID if the lock made it
+	// and it is empty.
+	if uerr := unlock(err != nil); err != nil {
+		return Installed{}, withCleanup(err, uerr)
+	}
+	return in, nil
+}
+
+func installLocked(o Options, in *Installed) error {
+	if err := preflight(*in); err != nil {
+		return err
+	}
+	steps, err := installSteps(o, in)
+	if err != nil {
+		return err
+	}
+	return runSteps(steps)
+}
+
+// preflight refuses, before anything is changed, a name that is in use
+// and a shared folder another account could change.
+func preflight(in Installed) error {
+	exists, err := serviceExists(in.Service)
+	if err != nil {
+		return fmt.Errorf("%w: looking for the service %s: %v", ErrInstallFailed, in.Service, err)
+	}
+	if exists {
+		return fmt.Errorf("%w: the service %s exists", ErrInstalled, in.Service)
+	}
+	exists, err = eventSourceExists(in.Service)
+	if err != nil {
+		return fmt.Errorf("%w: looking for the event source %s: %v", ErrInstallFailed, in.Service, err)
+	}
+	if exists {
+		return fmt.Errorf("%w: the event source %s exists", ErrInstalled, in.Service)
+	}
+	// The service's account comes from the name alone, so a state folder,
+	// a profile or a grant left by an earlier install of the name would be
+	// the new service's: the state of a pairing made for another member.
+	left, err := accountLeftovers(in.Service)
+	if err != nil {
+		return fmt.Errorf("%w: looking for what an earlier install of the name left: %v", ErrInstallFailed, err)
+	}
+	if left != "" {
+		return fmt.Errorf("%w: %s", ErrInstalled, left)
+	}
+	state := filepath.Join(filepath.Dir(in.Config), strings.TrimSuffix(filepath.Base(in.Config), ".json"))
+	for _, p := range []string{in.Config, in.ProgramDir, state} {
+		if _, err := os.Lstat(p); err == nil {
+			return fmt.Errorf("%w: %s exists", ErrInstalled, p)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: looking for %s: %v", ErrInstallFailed, p, err)
+		}
+	}
+	agentDir := filepath.Dir(in.Config)
+	for _, p := range []string{filepath.Dir(agentDir), agentDir} {
+		if err := checkSharedFolder(p, p == agentDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkSharedFolder refuses (ErrSharedFolder) a shared folder that is a
+// link, isn't a folder, or can be changed by anyone but Administrators,
+// SYSTEM or TrustedInstaller. The agent folder (agent) may also let a
+// single service's account make a folder in it: each pairing's service
+// makes its state folder there. A folder that doesn't exist is
+// os.ErrNotExist.
+func checkSharedFolder(path string, agent bool) error {
+	refuse := func(why string, a ...any) error {
+		return fmt.Errorf("%w: %s %s", ErrSharedFolder, path, fmt.Sprintf(why, a...))
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return refuse("is not a valid path")
+	}
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return os.ErrNotExist
+	}
+	if err != nil {
+		return refuse("can't be opened: %v", err)
+	}
+	defer windows.CloseHandle(h)
+	if err := checkFolderHandle(h, agent); err != nil {
+		return refuse("%v", err)
+	}
+	return nil
+}
+
+// checkFolderHandle is checkSharedFolder's check of an opened folder: not
+// a link, a folder, and its security descriptor passing
+// sharedFolderAccess.
+func checkFolderHandle(h windows.Handle, agent bool) error {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return fmt.Errorf("can't be read: %v", err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return errors.New("is a link or not a folder")
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("its access can't be read: %v", err)
+	}
+	return sharedFolderAccess(sd, agent)
+}
+
+// sharedFolderAccess is checkSharedFolder's check of the folder's
+// security descriptor.
+func sharedFolderAccess(sd *windows.SECURITY_DESCRIPTOR, agent bool) error {
+	if !agent {
+		return admincheck.AdminOnly(sd, folderChangeRights)
+	}
+	if err := admincheck.AdminOnly(sd, folderChangeRights&^fileAddSubdirectory); err != nil {
+		return err
+	}
+	if err := admincheck.AdminOnlyAllowing(sd, fileAddSubdirectory, singleService); err != nil {
+		return err
+	}
+	// A service's entry applies to the agent folder only: one that is
+	// inherited by what is made in it would give that service rights in
+	// other pairings' state folders and configuration files.
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil {
+		return errors.New("its access list can't be read")
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			return fmt.Errorf("its access list can't be read: %v", err)
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			continue
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if singleService(sid) && ace.Header.AceFlags&(aceObjectInherit|aceContainerInherit|aceInheritOnly) != 0 {
+			return fmt.Errorf("gives the service account %s rights that are inherited", sid)
+		}
+	}
+	return nil
+}
+
+// singleService reports whether s is one Windows service's own account
+// (NT SERVICE\<name>: S-1-5-80 and exactly five more sub-authorities).
+// ALL SERVICES (S-1-5-80-0) has another shape and is not one.
+func singleService(s *windows.SID) bool {
+	return s.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && s.SubAuthorityCount() == 6 && s.SubAuthority(0) == 80
+}
+
+// step is one change Install makes, and how to undo it (nil: nothing).
+// A do that fails undoes its own part before it returns.
+type step struct {
+	what string
+	do   func() error
+	undo func() error
+}
+
+// runSteps does steps in order. When one fails, those done are undone,
+// last first, and the error names the step that failed and anything that
+// could not be undone.
+func runSteps(steps []step) error {
+	for i, s := range steps {
+		err := s.do()
+		if err == nil {
+			continue
+		}
+		var left []string
+		for j := i - 1; j >= 0; j-- {
+			if steps[j].undo == nil {
+				continue
+			}
+			if uerr := steps[j].undo(); uerr != nil {
+				left = append(left, fmt.Sprintf("%s (%v)", steps[j].what, uerr))
+			}
+		}
+		msg := fmt.Sprintf("%s: %v", s.what, err)
+		var own *cleanupError
+		switch {
+		case len(left) > 0:
+			msg += "; of the steps done before it, these could not be undone and are left: " + strings.Join(left, "; ")
+		case errors.As(err, &own) && i > 0:
+			msg += "; the steps done before it were undone"
+		case errors.As(err, &own):
+		default:
+			msg += "; what it had made was undone"
+		}
+		return fmt.Errorf("%w: %s", ErrInstallFailed, msg)
+	}
+	return nil
+}
+
+// realSteps are Install's changes on this computer.
+func realSteps(o Options, in *Installed) ([]step, error) {
+	program, err := os.ReadFile(o.Program)
+	if err != nil {
+		return nil, fmt.Errorf("%w: reading the program %s: %v", ErrInstallFailed, o.Program, err)
+	}
+	launcher, err := os.ReadFile(filepath.Join(filepath.Dir(o.Program), launcherName))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: reading the launcher: %v", ErrInstallFailed, err)
+	}
+	pipe, err := newPipeName(o.Name)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInstallFailed, err)
+	}
+	svcSID, err := windows.StringToSid(in.ServiceSID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: the service's SID: %v", ErrInstallFailed, err)
+	}
+	vettidPF := filepath.Dir(in.ProgramDir)
+	agentDir := filepath.Dir(in.Config)
+	vettidPD := filepath.Dir(agentDir)
+	var madePF, madeDir, madeAgent bool
+	var madeFiles []string
+	var service windows.Handle
+
+	// removeProgram removes what the program step made, and only that: the
+	// files it wrote, then its folder and %ProgramFiles%\VettID if it made
+	// them, each only if it is empty.
+	removeProgram := func() error {
+		var errs []error
+		for i := len(madeFiles) - 1; i >= 0; i-- {
+			errs = append(errs, removeIfThere(madeFiles[i]))
+		}
+		if madeDir {
+			errs = append(errs, removeIfThere(in.ProgramDir))
+		}
+		if madePF {
+			errs = append(errs, removeIfThere(vettidPF))
+		}
+		return errors.Join(errs...)
+	}
+	removeAgent := func() error {
+		if !madeAgent {
+			return nil
+		}
+		return removeIfThere(agentDir)
+	}
+
+	return []step{{
+		what: "the program folder " + in.ProgramDir,
+		do: func() error {
+			var held holds
+			defer held.close()
+			fail := func(err error) error {
+				held.close()
+				return withCleanup(err, removeProgram())
+			}
+			// The folders above %ProgramFiles%\VettID, as they are, before
+			// anything is made in them.
+			if err := adminOnlyAncestors(filepath.Dir(vettidPF)); err != nil {
+				return err
+			}
+			var err error
+			if madePF, err = makeFolder(vettidPF, ownedByAdministrators, false); err != nil {
+				return err
+			}
+			// %ProgramFiles%\VettID, made now or found, must be one only an
+			// administrator can change, and is held open so it can't be
+			// renamed or replaced while the program goes in.
+			h, err := holdFolder(vettidPF, false)
+			if err != nil {
+				return fail(err)
+			}
+			held.add(h)
+			// The folder is new: a folder of that name, made since the
+			// check, is refused and left as it is.
+			if madeDir, err = makeFolder(in.ProgramDir, ownedByAdministrators, true); err != nil {
+				return fail(err)
+			}
+			if h, err = holdFolder(in.ProgramDir, false); err != nil {
+				return fail(err)
+			}
+			held.add(h)
+			files := map[string][]byte{programName: program}
+			if launcher != nil {
+				files[launcherName] = launcher
+				in.Launcher = true
+			}
+			for name, b := range files {
+				f := filepath.Join(in.ProgramDir, name)
+				if err := writeNewWithAccess(f, b, ownedByAdministrators); err != nil {
+					return fail(err)
+				}
+				madeFiles = append(madeFiles, f)
+			}
+			// The folder, every folder above it and what is in it: only an
+			// administrator can change them (AGENT-PLAN A5.5).
+			if err := adminOnlyFolders(in.ProgramDir); err != nil {
+				return fail(err)
+			}
+			return nil
+		},
+		undo: removeProgram,
+	}, {
+		what: "the shared folder " + agentDir,
+		do: func() error {
+			var held holds
+			defer held.close()
+			fail := func(err error) error {
+				held.close()
+				return withCleanup(err, removeAgent())
+			}
+			// %ProgramData%\VettID was made or found, checked and held by
+			// the install lock; it is checked again, and each folder is
+			// held open, before anything is made through it.
+			h, err := holdFolder(vettidPD, false)
+			if err != nil {
+				return err
+			}
+			held.add(h)
+			if madeAgent, err = makeFolder(agentDir, sharedFolderSDDL, false); err != nil {
+				return fail(err)
+			}
+			if h, err = holdFolder(agentDir, true); err != nil {
+				return fail(err)
+			}
+			held.add(h)
+			if err := setFolderAccess(agentDir, svcSID, windows.GRANT_ACCESS); err != nil {
+				return fail(err)
+			}
+			return nil
+		},
+		undo: func() error {
+			return errors.Join(setFolderAccess(agentDir, svcSID, windows.REVOKE_ACCESS), removeAgent())
+		},
+	}, {what: "the configuration file " + in.Config,
+		do: func() error {
+			b, err := json.Marshal(channel.ServiceConfig{Pipe: pipe, Member: o.Member.SID})
+			if err != nil {
+				return err
+			}
+			if err := writeNewWithAccess(in.Config, b, configSDDL(o.Member.SID, in.ServiceSID)); err != nil {
+				return err
+			}
+			// Read back as the service reads it.
+			if _, err := channel.ReadServiceConfig(o.Name); err != nil {
+				return withCleanup(fmt.Errorf("reading it back: %v", err), os.Remove(in.Config))
+			}
+			return nil
+		},
+		undo: func() error { return os.Remove(in.Config) },
+	}, {
+		what: "the event source " + in.Service,
+		do: func() error {
+			err := eventlog.InstallAsEventCreate(in.Service, eventlog.Error|eventlog.Warning|eventlog.Info)
+			if err != nil {
+				// Its key may be made before a value fails; it was not there
+				// before (preflight), so it is this install's.
+				if rerr := eventlog.Remove(in.Service); rerr != nil {
+					if exists, xerr := eventSourceExists(in.Service); exists || xerr != nil {
+						return withCleanup(err, fmt.Errorf("its registry key may be left: %v", rerr))
+					}
+				}
+			}
+			return err
+		},
+		undo: func() error { return eventlog.Remove(in.Service) },
+	}, {
+		what: "the service " + in.Service,
+		do: func() error {
+			var err error
+			service, err = createService(o.Name, in.Service, in.Program, o.Member.SID)
+			return err
+		},
+		undo: func() error {
+			defer windows.CloseServiceHandle(service)
+			return windows.DeleteService(service)
+		},
+	}, {
+		what: "the service account's privilege " + assignPrimaryToken,
+		do: func() error {
+			if err := runner.AddRights(svcSID, []string{assignPrimaryToken}); err != nil {
+				// A grant made before the failure is this install's: the
+				// account had none (preflight).
+				return withCleanup(err, runner.RemoveAllRights(svcSID))
+			}
+			return nil
+		},
+		undo: func() error { return runner.RemoveAllRights(svcSID) },
+	}, {
+		what: "closing the service",
+		do: func() error {
+			windows.CloseServiceHandle(service)
+			return nil
+		},
+	}}, nil
+}
+
+// withCleanup is err, with what its own cleanup could not undo named
+// after it (nil cleanup: err alone).
+func withCleanup(err, cleanup error) error {
+	if cleanup == nil {
+		return err
+	}
+	return &cleanupError{err: err, cleanup: cleanup}
+}
+
+// cleanupError is an error whose own cleanup failed (withCleanup).
+type cleanupError struct{ err, cleanup error }
+
+func (e *cleanupError) Error() string {
+	return fmt.Sprintf("%v; and its own part could not all be undone, so it is left: %v", e.err, e.cleanup)
+}
+
+func (e *cleanupError) Unwrap() error { return e.err }
+
+// holds are folders held open; close closes each once.
+type holds []windows.Handle
+
+func (h *holds) add(x windows.Handle) { *h = append(*h, x) }
+
+func (h *holds) close() {
+	for i := len(*h) - 1; i >= 0; i-- {
+		windows.CloseHandle((*h)[i])
+	}
+	*h = nil
+}
+
+// removeIfThere removes a file or an empty folder; one already gone is
+// not an error.
+func removeIfThere(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// holdFolder checks a folder as checkSharedFolder does (agent: the agent
+// folder's rule) and returns a handle that keeps it open without
+// FILE_SHARE_DELETE, so it can't be renamed, removed or replaced by a link
+// while the install makes things in it. It asks for FILE_TRAVERSE: a
+// handle with only attribute and security rights is not checked against
+// sharing, and would block nothing. The check is made on that same handle.
+func holdFolder(path string, agent bool) (windows.Handle, error) {
+	refuse := func(why string, a ...any) (windows.Handle, error) {
+		return 0, fmt.Errorf("%w: %s %s", ErrSharedFolder, path, fmt.Sprintf(why, a...))
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return refuse("is not a valid path")
+	}
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|fileTraverse, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s can't be opened: %w", ErrSharedFolder, path, err)
+	}
+	if err := checkFolderHandle(h, agent); err != nil {
+		windows.CloseHandle(h)
+		return refuse("%v", err)
+	}
+	return h, nil
+}
+
+// newPipeName is a new random channel name for pairing n,
+// vettid-agent-<n>-<32 hex>.
+func newPipeName(n string) (string, error) {
+	b := make([]byte, 16)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return "", fmt.Errorf("a random channel name: %v", err)
+	}
+	return "vettid-agent-" + n + "-" + hex.EncodeToString(b), nil
+}
+
+// makeFolder makes path with the security descriptor sddl and reports
+// whether it made it. A folder that exists is left as it is, unless
+// mustBeNew, which refuses it.
+func makeFolder(path, sddl string, mustBeNew bool) (bool, error) {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return false, err
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	err = windows.CreateDirectory(p, sa)
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !mustBeNew {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("making %s: %w", path, err)
+	}
+	return true, nil
+}
+
+// setFolderAccess grants the service's account stateFolderRights on the
+// agent folder, that folder only, or revokes what it holds there. The
+// folder's other entries, its protection from inheritance and its
+// auto-inherit flag are kept. It is written through the folder's own
+// handle (SetKernelObjectSecurity), which changes that folder only: the
+// folders in it, other pairings' state folders included, which an
+// administrator may not be able to open, are left as they are.
+func setFolderAccess(path string, sid *windows.SID, mode windows.ACCESS_MODE) error {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return fmt.Errorf("%s is a link or not a folder", path)
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	old, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		return err
+	}
+	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
+		AccessPermissions: stateFolderRights,
+		AccessMode:        mode,
+		Inheritance:       windows.NO_INHERITANCE,
+		Trustee: windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+			TrusteeValue: windows.TrusteeValueFromSID(sid),
+		},
+	}}, old)
+	if err != nil {
+		return err
+	}
+	nsd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return err
+	}
+	if err := nsd.SetDACL(acl, true, false); err != nil {
+		return err
+	}
+	keep := windows.SECURITY_DESCRIPTOR_CONTROL(windows.SE_DACL_PROTECTED | windows.SE_DACL_AUTO_INHERITED)
+	if err := nsd.SetControl(keep, control&keep); err != nil {
+		return err
+	}
+	return windows.SetKernelObjectSecurity(h, windows.DACL_SECURITY_INFORMATION, nsd)
+}
+
+// RevokeAgentFolderAccess removes pairing n's service account's entry
+// from the agent folder (%ProgramData%\VettID\agent), changing that
+// folder only, for the uninstaller.
+func RevokeAgentFolderAccess(n string) error {
+	cfg, err := configPath(n)
+	if err != nil {
+		return err
+	}
+	sid, err := windows.StringToSid(channel.ServiceSID(channel.ServiceName(n)))
+	if err != nil {
+		return err
+	}
+	// The same lock as installs: no shared folder, nothing to remove.
+	unlock, err := installLock(filepath.Dir(filepath.Dir(cfg)), false)
+	if errors.Is(err, errNoSharedFolder) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock(false)
+	// No agent folder: nothing to remove.
+	err = setFolderAccess(filepath.Dir(cfg), sid, windows.REVOKE_ACCESS)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return nil
+	}
+	return err
+}
+
+// writeNewWithAccess writes a new file made with the access list sddl,
+// refusing one that exists.
+func writeNewWithAccess(path string, b []byte, sddl string) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, sa, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(h), path)
+	_, werr := f.Write(b)
+	if err := errors.Join(werr, f.Close()); err != nil {
+		return withCleanup(err, removeIfThere(path))
+	}
+	return nil
+}
+
+// createService creates the service for pairing n (AGENT-PLAN A3.10b,
+// A3.10c, A5.5): started on demand, in its own account NT SERVICE\<name>
+// with an unrestricted service SID, its program path quoted, its required
+// privileges exactly SeChangeNotifyPrivilege and
+// SeAssignPrimaryTokenPrivilege, restarted after a crash at most three
+// times a minute, and its access list serviceSDDL. On a failure the
+// service is deleted again.
+func createService(n, name, program, member string) (windows.Handle, error) {
+	m, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT|windows.SC_MANAGER_CREATE_SERVICE)
+	if err != nil {
+		return 0, fmt.Errorf("the service manager: %w", err)
+	}
+	defer windows.CloseServiceHandle(m)
+	u := func(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
+	// The program's path is quoted whatever it holds, so a space in it
+	// can't be read as the end of the program's name.
+	cmdline := `"` + program + `" service --name ` + n
+	h, err := windows.CreateService(m, u(name), u("VettID agent connector ("+n+")"), windows.SERVICE_ALL_ACCESS,
+		windows.SERVICE_WIN32_OWN_PROCESS, windows.SERVICE_DEMAND_START, windows.SERVICE_ERROR_NORMAL,
+		u(cmdline), nil, nil, nil, u(`NT SERVICE\`+name), nil)
+	if err != nil {
+		return 0, fmt.Errorf("creating it: %w", err)
+	}
+	fail := func(what string, err error) (windows.Handle, error) {
+		derr := windows.DeleteService(h)
+		windows.CloseServiceHandle(h)
+		if derr != nil {
+			derr = fmt.Errorf("deleting the service: %v", derr)
+		}
+		return 0, withCleanup(fmt.Errorf("%s: %w", what, err), derr)
+	}
+	sidType := uint32(windows.SERVICE_SID_TYPE_UNRESTRICTED)
+	if err := windows.ChangeServiceConfig2(h, windows.SERVICE_CONFIG_SERVICE_SID_INFO, (*byte)(unsafe.Pointer(&sidType))); err != nil {
+		return fail("its SID type", err)
+	}
+	desc := windows.SERVICE_DESCRIPTION{Description: u("The VettID agent connector for pairing " + n + ", in an account of its own.")}
+	if err := windows.ChangeServiceConfig2(h, windows.SERVICE_CONFIG_DESCRIPTION, (*byte)(unsafe.Pointer(&desc))); err != nil {
+		return fail("its description", err)
+	}
+	privs := multiString("SeChangeNotifyPrivilege", assignPrimaryToken)
+	rp := struct{ privileges *uint16 }{&privs[0]}
+	if err := windows.ChangeServiceConfig2(h, windows.SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, (*byte)(unsafe.Pointer(&rp))); err != nil {
+		return fail("its required privileges", err)
+	}
+	// A crash restarts it, at most three times until a minute passes with
+	// no failure: Windows repeats the last action for every failure after
+	// the list, so the list ends with none. A refusal of its own (an exit
+	// code) is not a crash and is not restarted.
+	s := &mgr.Service{Name: name, Handle: h}
+	if err := s.SetRecoveryActions(RecoveryActions, RecoveryResetSeconds); err != nil {
+		return fail("its recovery actions", err)
+	}
+	sd, err := windows.SecurityDescriptorFromString(serviceSDDL(member))
+	if err != nil {
+		return fail("its access list", err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return fail("its access list", err)
+	}
+	if err := windows.SetSecurityInfo(h, windows.SE_SERVICE, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return fail("its access list", err)
+	}
+	return h, nil
+}
+
+// RecoveryActions and RecoveryResetSeconds are the service's recovery
+// settings (chosen; not in the spec).
+var RecoveryActions = []mgr.RecoveryAction{
+	{Type: mgr.ServiceRestart, Delay: time.Second},
+	{Type: mgr.ServiceRestart, Delay: time.Second},
+	{Type: mgr.ServiceRestart, Delay: time.Second},
+	{Type: mgr.NoAction},
+}
+
+// RecoveryResetSeconds: the failure count resets after this long with no
+// failure.
+const RecoveryResetSeconds = 60
+
+// multiString is names as a REG_MULTI_SZ-style list: each name ended by
+// a zero, and one more zero at the end.
+func multiString(names ...string) []uint16 {
+	var out []uint16
+	for _, n := range names {
+		out = append(out, utf16.Encode([]rune(n))...)
+		out = append(out, 0)
+	}
+	return append(out, 0)
+}
+
+func realServiceExists(name string) (bool, error) {
+	m, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseServiceHandle(m)
+	p, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return false, err
+	}
+	h, err := windows.OpenService(m, p, windows.SERVICE_QUERY_STATUS)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	windows.CloseServiceHandle(h)
+	return true, nil
+}
+
+func realEventSourceExists(name string) (bool, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	k.Close()
+	return true, nil
+}
+
+// realAccountLeftovers looks for what service's account has left: its
+// profile folder under %SystemRoot%\ServiceProfiles (it can hold the
+// account's protected keys), its profile's registry entry, and rights
+// through LSA. The account's name can't be looked up once its service
+// is gone, so it is taken from the service's name.
+func realAccountLeftovers(service string) (string, error) {
+	sidText := channel.ServiceSID(service)
+	win, err := knownFolder(windows.FOLDERID_Windows)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(win, "ServiceProfiles", service)
+	if _, err := os.Lstat(dir); err == nil {
+		return "a profile folder of the service's account, " + dir + ", exists", nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+sidText, registry.QUERY_VALUE)
+	if err == nil {
+		k.Close()
+		return "a profile of the service's account " + sidText + " exists", nil
+	}
+	if !errors.Is(err, registry.ErrNotExist) {
+		return "", err
+	}
+	sid, err := windows.StringToSid(sidText)
+	if err != nil {
+		return "", err
+	}
+	rights, err := runner.Rights(sid)
+	if err != nil {
+		return "", err
+	}
+	if len(rights) > 0 {
+		return "the service's account " + sidText + " holds rights (" + strings.Join(rights, ", ") + ")", nil
+	}
+	return "", nil
+}
+
+// errNoSharedFolder: the lock was asked not to make %ProgramData%\VettID,
+// and it is not there.
+var errNoSharedFolder = errors.New("the shared folder is not there")
+
+// lockSDDL is the lock file's: Administrators and SYSTEM only, so no other
+// account can open it and keep installs waiting.
+const lockSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)"
+
+// realInstallLock takes the computer's install lock: the file
+// install.lock in %ProgramData%\VettID, made new by one install at a time
+// and removed when it is closed; a file of that name made by anything else
+// is never opened or removed, only waited for. The folder is made if
+// create and absent, and checked and held as a shared folder, so only an
+// administrator can make or hold the lock. It waits up to lockWait.
+// The release closes the lock and the folder; with remove, it also
+// removes the folder if the lock made it and it is empty.
+func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
+	lockPath := filepath.Join(dir, "install.lock")
+	lp, err := windows.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return nil, err
+	}
+	sd, err := windows.SecurityDescriptorFromString(lockSDDL)
+	if err != nil {
+		return nil, err
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	deadline := time.Now().Add(lockWait)
+	for {
+		made := false
+		if create {
+			if made, err = makeFolder(dir, sharedFolderSDDL, false); err != nil {
+				return nil, err
+			}
+		}
+		hold, err := holdFolder(dir, false)
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			if !create {
+				return nil, errNoSharedFolder
+			}
+			// Removed by an install releasing the lock since it was made:
+			// make it again.
+			if time.Now().After(deadline) {
+				return nil, err
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		h, err := windows.CreateFile(lp, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE, 0, sa, windows.CREATE_NEW,
+			windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_DELETE_ON_CLOSE|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err == nil {
+			var info windows.ByHandleFileInformation
+			if ierr := windows.GetFileInformationByHandle(h, &info); ierr != nil || info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+				windows.CloseHandle(h)
+				windows.CloseHandle(hold)
+				return nil, fmt.Errorf("the install lock %s is a link or not a file", lockPath)
+			}
+			return func(remove bool) error {
+				windows.CloseHandle(h)
+				windows.CloseHandle(hold)
+				if !remove || !made {
+					return nil
+				}
+				// Not empty, or held by another install: it is in use.
+				err := removeIfThere(dir)
+				if errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("the folder %s: %v", dir, err)
+				}
+				return nil
+			}, nil
+		}
+		windows.CloseHandle(hold)
+		// Held by another install, or being removed as it releases it.
+		if !errors.Is(err, windows.ERROR_FILE_EXISTS) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil, fmt.Errorf("the install lock %s: %v", lockPath, err)
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("the install lock %s stayed there for %v: another install holds it, or, if none is running, it was left (an administrator may remove it)", lockPath, lockWait)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}

@@ -35,7 +35,7 @@ func TestRefusal(t *testing.T) {
 	if got := Refusal(fmt.Errorf("%w: DOM\\bob", ErrNotLocal), "DOM\\bob"); !strings.HasPrefix(got, "DOM\\bob is a domain or work account.") || !strings.Contains(got, "local standard account") {
 		t.Errorf("not local: %q", got)
 	}
-	if got := Refusal(fmt.Errorf("%w: this installer's elevation type is 3", ErrNotElevated), "bob"); got != "This must run with an administrator's full rights, given at a User Account Control prompt: in an administrator account, open a prompt with \"Run as administrator\" and run this there. The built-in Administrator and SYSTEM don't get their rights through that prompt, so use another administrator account. If User Account Control was turned on recently, restart the computer first." {
+	if got := Refusal(fmt.Errorf("%w: this installer's elevation type is 3", ErrNotElevated), "bob"); got != "This must run with an administrator's full rights, given at a User Account Control prompt: in an administrator account, open a prompt with \"Run as administrator\" and run this there. SYSTEM never gets its rights through that prompt, nor, unless Admin Approval Mode is turned on for it, does the built-in Administrator: use another administrator account. If User Account Control was turned on recently, restart the computer first." {
 		t.Errorf("not elevated: %q", got)
 	}
 	if got := Refusal(fmt.Errorf("%w: SeBackupPrivilege, through S-1-5-32-551", ErrPrivileged), `PC\bob`); !strings.HasPrefix(got, `PC\bob holds a right on this computer that lets a program read or replace other accounts' files (SeBackupPrivilege, through S-1-5-32-551).`) {
@@ -68,7 +68,7 @@ func TestRefusalMore(t *testing.T) {
 	if got := Refusal(fmt.Errorf("%w: x", ErrDomainController), "bob"); !strings.HasPrefix(got, "This computer is a domain controller") {
 		t.Errorf("domain controller: %q", got)
 	}
-	if got := Refusal(ErrNotElevated, "bob"); !strings.Contains(got, "The built-in Administrator and SYSTEM don't get their rights through that prompt, so use another administrator account.") {
+	if got := Refusal(ErrNotElevated, "bob"); !strings.Contains(got, "SYSTEM never gets its rights through that prompt, nor, unless Admin Approval Mode is turned on for it, does the built-in Administrator: use another administrator account.") {
 		t.Errorf("not elevated: %q", got)
 	}
 }

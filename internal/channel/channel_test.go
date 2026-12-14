@@ -39,7 +39,8 @@ func TestAdmit(t *testing.T) {
 		{OpMCP, memberAdmin, false}, // also with Administrators deny-only
 		{OpStatus, memberAdmin, true},
 		{OpPair, memberAdmin, false},
-		{OpForget, both, false}, // a member who is an administrator: not pair or forget either
+		{OpForget, both, true}, // a member who is an administrator may still forget, elevated
+		{OpForget, memberAdmin, false},
 		{OpMCP, nobody, false},
 		{OpStatus, member, true},
 		{OpStatus, admin, true},
@@ -69,7 +70,7 @@ func TestAdmit(t *testing.T) {
 			t.Errorf("Admit(%q, %+v) = %v, want allowed %v", c.op, c.id, err, c.want)
 		}
 		wantErr := ErrNotAllowed
-		if (c.op == OpMCP || c.op == OpPair || c.op == OpForget) && c.id.Member && c.id.HoldsAdmins {
+		if (c.op == OpMCP || c.op == OpPair) && c.id.Member && c.id.HoldsAdmins {
 			wantErr = ErrMemberIsAdmin
 		}
 		if err != nil && !errors.Is(err, wantErr) {

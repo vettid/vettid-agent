@@ -408,6 +408,8 @@ func TestChannelCommands(t *testing.T) {
 	}{
 		{[]string{"pair", "--name", "work", theCode}, channel.ErrNotAllowed, TextNeedsAdmin},
 		{[]string{"forget", "--name", "work"}, channel.ErrNotAllowed, TextNeedsAdmin},
+		{[]string{"pair", "--name", "work", theCode}, channel.ErrMemberIsAdmin, "This account is the pairing's member and an administrator on this computer, so the connector service refuses to pair from it"},
+		{[]string{"status", "--name", "work"}, channel.ErrMemberIsAdmin, mcp.TextMemberIsAdmin},
 		{[]string{"status", "--name", "work"}, channel.ErrNotAllowed, mcp.TextNotTheMember},
 		{[]string{"status", "--name", "work"}, channel.ErrAccessDenied, mcp.TextAccessDenied},
 		{[]string{"pair", "--name", "work", theCode}, channel.ErrAccessDenied, mcp.TextAccessDenied},

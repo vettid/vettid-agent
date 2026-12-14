@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	installer "github.com/vettid/vettid-agent/internal/install"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/runner"
 )
@@ -373,11 +374,7 @@ func install(t *testing.T, m *mgr.Mgr) *installed {
 	}
 	// Crash restart, at most three times a minute; a refusal of its own
 	// (a code) is not a crash and is not restarted.
-	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
-		{Type: mgr.ServiceRestart, Delay: time.Second},
-		{Type: mgr.ServiceRestart, Delay: time.Second},
-		{Type: mgr.ServiceRestart, Delay: time.Second},
-	}, 60); err != nil {
+	if err := s.SetRecoveryActions(installer.RecoveryActions, installer.RecoveryResetSeconds); err != nil {
 		t.Fatalf("recovery actions: %v", err)
 	}
 	// The service's own access list: Windows' default, plus the member,

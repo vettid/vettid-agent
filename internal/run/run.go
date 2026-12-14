@@ -526,7 +526,17 @@ func unchangeable(real string, own int) error {
 // stream after a colon, a short name with a tilde) is refused, so the
 // folder checked is the one the path names when it is written down.
 // It is built for Windows; elsewhere it refuses.
-func AdminOnlyFolders(dir string) error {
+func AdminOnlyFolders(dir string) error { return adminOnlyWalk(dir, false) }
+
+// AdminOnlyAncestors is AdminOnlyFolders for the folders above one the
+// installer is about to make: dir and each folder above it must be one no
+// one but an administrator can replace, and what dir already holds is not
+// checked (other programs' folders sit beside the one it makes).
+func AdminOnlyAncestors(dir string) error { return adminOnlyWalk(dir, true) }
+
+// adminOnlyWalk is AdminOnlyFolders' walk; with ancestors, every level
+// gets the rule for a folder above and dir's entries are not checked.
+func adminOnlyWalk(dir string, ancestors bool) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return fmt.Errorf("%q is not a clean absolute path", dir)
 	}
@@ -540,13 +550,16 @@ func AdminOnlyFolders(dir string) error {
 		}
 	}
 	for p, i := dir, 0; ; p, i = filepath.Dir(p), i+1 {
-		if err := adminOnlyAt(p, i > 0); err != nil {
-			if i > 0 {
+		if err := adminOnlyAt(p, ancestors || i > 0); err != nil {
+			if ancestors || i > 0 {
 				return fmt.Errorf("its folder %s %w; it must be one only an administrator can change", p, err)
 			}
 			return fmt.Errorf("%s %w; it must be one only an administrator can change", p, err)
 		}
 		if filepath.Dir(p) == p {
+			if ancestors {
+				return nil
+			}
 			return installEntriesAt(dir)
 		}
 	}

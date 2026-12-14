@@ -1,0 +1,102 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+
+	installer "github.com/vettid/vettid-agent/internal/install"
+)
+
+// fakeInstall replaces install's seams: the member resolves to bob, the
+// checks pass unless checkErr is set, and the install is recorded.
+type fakeInstall struct {
+	checkErr, runErr error
+	ran              []installer.Options
+}
+
+func withFakeInstall(t *testing.T, answer string) *fakeInstall {
+	t.Helper()
+	f := &fakeInstall{}
+	oldR, oldC, oldRun, oldP, oldIn := installResolve, installCheck, installRun, installProgram, installStdin
+	t.Cleanup(func() {
+		installResolve, installCheck, installRun, installProgram, installStdin = oldR, oldC, oldRun, oldP, oldIn
+	})
+	installResolve = func(name string) (installer.Member, error) {
+		if name != "bob" {
+			return installer.Member{}, fmt.Errorf("%w: no account %q", installer.ErrNotUser, name)
+		}
+		return installer.Member{Name: `PC\bob`, SID: "S-1-5-21-1-2-3-1001"}, nil
+	}
+	installCheck = func(installer.Member) error { return f.checkErr }
+	installProgram = func() (string, error) { return `C:\build\vettid-agent.exe`, nil }
+	installRun = func(o installer.Options) (installer.Installed, error) {
+		f.ran = append(f.ran, o)
+		if f.runErr != nil {
+			return installer.Installed{}, f.runErr
+		}
+		return installer.Installed{Service: "vettid-agent-" + o.Name, ProgramDir: `C:\Program Files\VettID\` + o.Name,
+			Program: `C:\Program Files\VettID\` + o.Name + `\vettid-agent.exe`, Config: `C:\ProgramData\VettID\agent\` + o.Name + ".json", Launcher: true}, nil
+	}
+	installStdin = strings.NewReader(answer)
+	return f
+}
+
+func TestInstallCommand(t *testing.T) {
+	const account = `the account PC\bob (S-1-5-21-1-2-3-1001)`
+	for _, c := range []struct {
+		name     string
+		args     []string
+		answer   string
+		checkErr error
+		runErr   error
+		rc       int
+		ran      bool
+		out, err string
+	}{
+		{name: "no flags", args: nil, rc: 2, err: "Usage: vettid-agent install"},
+		{name: "no member", args: []string{"--name", "work"}, rc: 2, err: "Usage:"},
+		{name: "an extra argument", args: []string{"--name", "work", "--member", "bob", "x"}, rc: 2, err: "Usage:"},
+		{name: "a reserved name", args: []string{"--name", "com0", "--member", "bob"}, rc: 2, err: `"com0" is not a pairing's name`},
+		{name: "no such account", args: []string{"--name", "work", "--member", "eve"}, rc: 1, err: "eve is not a user account on this computer"},
+		{name: "an administrator", args: []string{"--name", "work", "--member", "bob"}, checkErr: installer.ErrAdministrator, rc: 1, err: `PC\bob is an administrator on this computer.`},
+		{name: "answered no", args: []string{"--name", "work", "--member", "bob"}, answer: "n\n", rc: 1, out: account + ".\nIs this the account the agent runs in? Install it? [y/N] Nothing was installed.\n"},
+		{name: "no answer", args: []string{"--name", "work", "--member", "bob"}, answer: "", rc: 1, out: "Nothing was installed."},
+		{name: "answered yes", args: []string{"--name", "work", "--member", "bob"}, answer: " Yes \n", rc: 0, ran: true, out: "Installed the service vettid-agent-work"},
+		{name: "--yes", args: []string{"--name", "work", "--member", "bob", "--yes"}, rc: 0, ran: true, out: account},
+		{name: "a name in use", args: []string{"--name", "work", "--member", "bob", "--yes"}, runErr: fmt.Errorf("%w: the service vettid-agent-work exists", installer.ErrInstalled), rc: 1, ran: true,
+			err: "A connector of this name is already installed on this computer (the service vettid-agent-work exists)."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := withFakeInstall(t, c.answer)
+			f.checkErr, f.runErr = c.checkErr, c.runErr
+			var out, errOut bytes.Buffer
+			rc := run(append([]string{"install"}, c.args...), &out, &errOut)
+			if rc != c.rc || (len(f.ran) > 0) != c.ran || !strings.Contains(out.String(), c.out) || !strings.Contains(errOut.String(), c.err) {
+				t.Errorf("exit %d (want %d), ran %v (want %v)\nstdout %q\nstderr %q", rc, c.rc, len(f.ran) > 0, c.ran, out.String(), errOut.String())
+			}
+			if c.ran && (f.ran[0].Name != "work" || f.ran[0].Member.SID != "S-1-5-21-1-2-3-1001" || f.ran[0].Program != `C:\build\vettid-agent.exe`) {
+				t.Errorf("installed %+v", f.ran[0])
+			}
+		})
+	}
+}
+
+// --yes still prints the account and its SID; without it, nothing is
+// installed until the person answers.
+func TestInstallPrintsAccountEitherWay(t *testing.T) {
+	f := withFakeInstall(t, "")
+	var out, errOut bytes.Buffer
+	if rc := run([]string{"install", "--name", "work", "--member", "bob", "--yes"}, &out, &errOut); rc != 0 {
+		t.Fatalf("exit %d: %s", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), `PC\bob (S-1-5-21-1-2-3-1001)`) || strings.Contains(out.String(), "[y/N]") || len(f.ran) != 1 {
+		t.Errorf("stdout %q", out.String())
+	}
+	if !strings.Contains(out.String(), `"C:\Program Files\VettID\work\vettid-agent.exe" pair --name work`) {
+		t.Errorf("no pair line: %q", out.String())
+	}
+}
