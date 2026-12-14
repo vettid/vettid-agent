@@ -467,7 +467,7 @@ func realProfileDelete(service string, sid *windows.SID, wait time.Duration) err
 				return errors.New(left)
 			}
 		} else if time.Now().After(deadline) {
-			return fmt.Errorf("still in use after %v: %w", wait, e)
+			return fmt.Errorf("Windows still holds it %v after the service was deleted (%w); running uninstall again after the computer restarts tries again", wait, e)
 		}
 		time.Sleep(5 * time.Second)
 	}

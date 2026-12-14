@@ -543,24 +543,11 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("uninstall: exit %d", rc)
 		}
 		if profileLeft {
-			// How long Windows holds it (measured, for the uninstaller's
-			// retry): its hive loaded or not, then tried again until it goes.
-			out, _ := exec.Command("reg", "query", `HKU\`+svcSID).CombinedOutput()
-			t.Logf("the profile's hive after uninstall: %q", strings.SplitN(string(out), "\n", 3)[0])
-			sp, _ := windows.UTF16PtrFromString(svcSID)
-			start := time.Now()
-			for {
-				r, _, e := procDeleteProfileE2E.Call(uintptr(unsafe.Pointer(sp)), 0, 0)
-				if r != 0 {
-					t.Logf("the profile went %v after uninstall returned", time.Since(start).Round(time.Second))
-					break
-				}
-				if time.Since(start) > 8*time.Minute {
-					t.Errorf("the profile is still held 8m after uninstall returned: %v", e)
-					break
-				}
-				time.Sleep(10 * time.Second)
-			}
+			// Measured on CI's image: its hive stays loaded, and it was
+			// still held more than 10 minutes after the service was
+			// deleted, so it is reported, not waited for.
+			_, err := exec.Command("reg", "query", `HKU\`+svcSID).CombinedOutput()
+			t.Logf("the profile is left; its hive is loaded: %v", err == nil)
 		}
 		if ss, err := m.OpenService(name); err == nil {
 			ss.Close()
@@ -583,12 +570,16 @@ func TestInstallEndToEnd(t *testing.T) {
 		if out, err := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name).CombinedOutput(); err == nil {
 			t.Errorf("the event source is left: %s", out)
 		}
-		if out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+svcSID).CombinedOutput(); err == nil {
-			t.Errorf("the service account's profile is left: %s", out)
-		}
 		cfg, _ := channel.ConfigPath(n)
-		win, _ := windows.GetSystemWindowsDirectory()
-		for _, p := range []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n), filepath.Join(win, "ServiceProfiles", name)} {
+		gone := []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n)}
+		if !profileLeft {
+			if out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+svcSID).CombinedOutput(); err == nil {
+				t.Errorf("the service account's profile is left, and uninstall did not say so: %s", out)
+			}
+			win, _ := windows.GetSystemWindowsDirectory()
+			gone = append(gone, filepath.Join(win, "ServiceProfiles", name))
+		}
+		for _, p := range gone {
 			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("%s is left: %v", p, err)
 			}
