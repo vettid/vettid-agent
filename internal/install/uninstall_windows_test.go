@@ -23,6 +23,7 @@ import (
 type fakeUninstall struct {
 	log                                           []string
 	exists, hasEvent, disabled, forgetMakesState  bool
+	sweepMakesState                               bool
 	forgetErr, stopErr, sweepErr, denyErr, delErr error
 	checkErr, stateErr                            error
 	sids                                          map[int]*windows.SID
@@ -68,8 +69,8 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		})
 	}
 	{
-		a, b, c := serviceCheck, serviceEnable, serviceStopConfirm
-		save(func() { serviceCheck, serviceEnable, serviceStopConfirm = a, b, c })
+		a, b, c, d := serviceCheck, serviceEnable, serviceStopConfirm, serviceRightsBack
+		save(func() { serviceCheck, serviceEnable, serviceStopConfirm, serviceRightsBack = a, b, c, d })
 	}
 	{
 		a, b, c, d, e, g := sweepRunners, serviceRights, eventSourceRemove, stateRemove, agentFolderRevoke, profileDelete
@@ -122,6 +123,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	serviceStopConfirm = func(string) error { logf("stop"); return f.stopErr }
 	sweepRunners = func(_ string, sids map[int]*windows.SID) (int, error) {
 		logf("sweep %d", len(sids))
+		if f.sweepMakesState {
+			_ = os.Mkdir(f.state(), 0o755)
+		}
 		return 1, f.sweepErr
 	}
 	taskDenyRemove = func(sid *windows.SID) error {
@@ -139,6 +143,7 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		return nil
 	}
 	serviceRights = func(*windows.SID) error { logf("rights"); return nil }
+	serviceRightsBack = func(*windows.SID) error { logf("rights-back"); return nil }
 	serviceDelete = func(string) error { logf("delete"); return f.delErr }
 	eventSourceRemove = func(string) error { logf("event"); return nil }
 	stateRemove = func(_ string, owner *windows.SID, overwrite bool) error {
@@ -261,7 +266,6 @@ func TestUninstallStops(t *testing.T) {
 func TestUninstallLeft(t *testing.T) {
 	f := newFakeUninstall(t)
 	f.denyErr = errors.New("a task file refused")
-	f.delErr = errors.New("access denied")
 	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v", err)
@@ -271,7 +275,7 @@ func TestUninstallLeft(t *testing.T) {
 		t.Errorf("steps\n got %s\nwant %s", got, want)
 	}
 	left := strings.Join(u.Left, "\n")
-	for _, s := range []string{"and so the account (a task file refused)", "the service vettid-agent-work (access denied)"} {
+	for _, s := range []string{"and so the account (a task file refused)"} {
 		if !strings.Contains(left, s) {
 			t.Errorf("left does not say %q:\n%s", s, left)
 		}
@@ -635,4 +639,90 @@ func TestUninstallProgramFolderLink(t *testing.T) {
 		t.Errorf("the link's target was changed: %v", err)
 	}
 	os.Remove(dir)
+}
+
+// A state folder seen only at the second lookup, with no forget: never
+// overwritten without the flag; the uninstall stops before the state and
+// the accounts. With the flag, it is overwritten.
+func TestUninstallStateAppears(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.exists, f.sweepMakesState = false, true
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !errors.Is(err, ErrKeysNotDeleted) || !strings.Contains(err.Error(), "no service deleted") {
+		t.Errorf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock sweep 2 unlock" {
+		t.Errorf("steps: %s", got)
+	}
+	if _, err := os.Lstat(f.state()); err != nil {
+		t.Errorf("the state folder: %v", err)
+	}
+	f.log = nil
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+	if err != nil || !u.Overwritten {
+		t.Fatalf("with the flag: %v, Overwritten %v (left %v)", err, u.Overwritten, u.Left)
+	}
+	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock sweep 2 state-overwrite undeny 1") {
+		t.Errorf("with the flag: steps %s", got)
+	}
+}
+
+// A service that can't be deleted keeps what a rerun's forget needs:
+// its grant back, its event source, configuration and program. A plain
+// rerun then finishes.
+func TestUninstallDeleteFails(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.delErr = errors.New("access denied")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	want := "lock check forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete rights-back unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	left := strings.Join(u.Left, "\n")
+	if !strings.Contains(left, "the service vettid-agent-work (access denied)") || !strings.Contains(left, "once the service can be deleted") {
+		t.Errorf("left:\n%s", left)
+	}
+	if !f.programThere() {
+		t.Error("the program folder was removed")
+	}
+	if _, err := os.Lstat(f.cfg); err != nil {
+		t.Errorf("the configuration file: %v", err)
+	}
+	f.log, f.delErr = nil, nil
+	f.sids = map[int]*windows.SID{}
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatalf("rerun: %v (left %v)", err, u.Left)
+	}
+	want = "lock check enable forget disable stop rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
+	}
+}
+
+// No service, and a state folder that can't be removed (with the flag):
+// nothing is kept for a forget, so the rest goes on.
+func TestUninstallNoServiceStateRefused(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.exists = false
+	if err := os.Mkdir(f.state(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.stateErr = errors.New("a file refused")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	want := "lock sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	if !strings.Contains(strings.Join(u.Left, "\n"), "whose keys may not all be overwritten (a file refused)") {
+		t.Errorf("left: %v", u.Left)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
 }

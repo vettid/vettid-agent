@@ -70,7 +70,7 @@ type Uninstalled struct {
 // pairing's keys deleted by its service, the service stopped, the runner
 // processes ended). What is installed is kept, and running uninstall again
 // tries again.
-var ErrUninstallStopped = errors.New("the connector was not uninstalled, and nothing was removed")
+var ErrUninstallStopped = errors.New("the connector was not uninstalled")
 
 // ErrKeysNotDeleted: the uninstall stopped because the pairing's keys
 // could not be confirmed deleted by its service (with
@@ -90,6 +90,7 @@ var (
 	serviceDelete      = realServiceDelete
 	sweepRunners       = realSweepRunners
 	serviceRights      = runner.RemoveAllRights
+	serviceRightsBack  = func(sid *windows.SID) error { return runner.AddRights(sid, []string{assignPrimaryToken}) }
 	eventSourceRemove  = eventlog.Remove
 	stateRemove        = removeTree
 	agentFolderRevoke  = revokeAgentFolderAccess
@@ -125,8 +126,11 @@ var (
 // entries stay while one of its processes may run, and the state stays
 // while its keys are not known to be deleted. From 4 on, a failure is
 // reported and the uninstall goes on (ErrUninstallLeft), but a state
-// folder that can't be removed keeps the service and what it needs to
-// start, so that running uninstall again can ask it to forget again.
+// folder that can't be removed, or a service that can't be deleted (its
+// grant given back), keeps the service and what it needs to start, so
+// that running uninstall again can ask it to forget again. A state folder
+// seen only at 4, with no forget, is overwritten only with
+// KeysOverwrite; without it the uninstall stops there.
 func Uninstall(o UninstallOptions) (Uninstalled, error) {
 	u := Uninstalled{Service: channel.ServiceName(o.Name)}
 	if !channel.ValidName(o.Name) {
@@ -259,7 +263,12 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	// made it), while the service is still there: if it can't be removed,
 	// the service is kept, so a later uninstall can forget again.
 	stateKept := false
-	if there, err := stateThere(state); err != nil {
+	there, err := stateThere(state)
+	if err == nil && there && !u.Forgotten && !o.KeysOverwrite {
+		// Seen only now, with no forget: overwritten only with the flag.
+		return stopKeys("the state folder %s is there, and no service deleted the pairing's keys in it", state)
+	}
+	if err != nil {
 		left("the state folder "+state, err)
 		stateKept = true
 	} else if there {
@@ -297,26 +306,33 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		done("the run account " + name)
 	}
 
-	if stateKept {
-		// What the service needs to start again, for a later uninstall's
-		// forget: its rights, the service, its event source, the agent
-		// folder's entry, its configuration and its program.
-		if exists {
-			left("the service "+u.Service+", its rights, event source, configuration and program", errors.New("kept, disabled, so that uninstall can be run again once the state folder can be removed"))
-		}
+	// kept: what the service needs to start again, for a later
+	// uninstall's forget: its rights, the service, its event source, the
+	// agent folder's entry, its configuration and its program.
+	keep := func(why string) {
+		left("the service "+u.Service+", its rights, event source, configuration and program", errors.New("kept, disabled, so that uninstall can be run again "+why))
+	}
+	if stateKept && exists {
+		keep("once the state folder can be removed")
 		return nil
 	}
 
-	// 6. The service account's rights, the service, its event source.
+	// 6. The service account's rights, the service, its event source. A
+	// service that can't be deleted gets its grant back, and keeps the
+	// rest.
 	if err := serviceRights(svcSID); err != nil {
 		left("the service account's rights", err)
 	}
 	if exists {
 		if err := serviceDelete(u.Service); err != nil {
 			left("the service "+u.Service, err)
-		} else {
-			done("the service " + u.Service)
+			if rerr := serviceRightsBack(svcSID); rerr != nil {
+				left("the service account's grant of "+assignPrimaryToken+", taken off before the deletion and not given back, so the service can't start for a later uninstall's forget", rerr)
+			}
+			keep("once the service can be deleted")
+			return nil
 		}
+		done("the service " + u.Service)
 	}
 	if there, err := eventSourceExists(u.Service); err != nil {
 		left("the event source "+u.Service, err)
@@ -650,7 +666,7 @@ func realProfileDelete(service string, sid *windows.SID, wait time.Duration) err
 				return nil
 			}
 			if time.Now().After(deadline) {
-				return errors.New(left)
+				return errors.New(left + "; running uninstall again after the computer restarts tries again")
 			}
 		} else if time.Now().After(deadline) {
 			return fmt.Errorf("Windows still holds it %v after the service was deleted (%w); running uninstall again after the computer restarts tries again", wait, e)

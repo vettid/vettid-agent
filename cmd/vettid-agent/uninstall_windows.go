@@ -123,18 +123,22 @@ The vault is not told: remove the agent in the VettID app as well.
 	}
 	if errors.Is(err, installer.ErrUninstallStopped) {
 		fmt.Fprintf(stderr, "vettid-agent uninstall: %v\n", err)
+		disabled := ""
+		if u.Disabled {
+			disabled = " The service's start is disabled, so the agent can't use it."
+		}
 		switch {
 		case u.Forgotten:
 			// Forget done, then a later step stopped it.
-			disabled := ""
-			if u.Disabled {
-				disabled = ", and its start is disabled"
+			did := "The service deleted the pairing's keys and state"
+			if strings.TrimSpace(u.Forgot) == textNothingToForget {
+				did = "The service held no pairing's keys"
 			}
-			fmt.Fprintf(stdout, "The service deleted the pairing's keys and state%s; nothing else was removed yet. The vault still lists the agent: remove it in the VettID app. Once the reason is dealt with, run uninstall again to remove the rest.\n", disabled)
+			fmt.Fprintf(stdout, "%s; nothing else was removed yet.%s The vault still lists the agent: remove it in the VettID app. Once the reason is dealt with, run uninstall again to remove the rest.\n", did, disabled)
 		case errors.Is(err, installer.ErrKeysNotDeleted):
-			fmt.Fprintln(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent. Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on.")
+			fmt.Fprintf(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent.%s Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on.\n", disabled)
 		default:
-			fmt.Fprintln(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent. Once the reason is dealt with, run uninstall again.")
+			fmt.Fprintf(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent.%s Once the reason is dealt with, run uninstall again.\n", disabled)
 		}
 		return 1
 	}
