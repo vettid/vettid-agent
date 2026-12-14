@@ -121,3 +121,35 @@ func TestPasswords(t *testing.T) {
 		t.Error("an altered passwords' file loaded")
 	}
 }
+
+// A task hold is kept across a reopen until cleared, with its reason.
+func TestTaskHold(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "runners")
+	svc := selfSID(t)
+	p, err := OpenPasswords(dir, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why, held := p.TaskHold(); held {
+		t.Fatalf("held from the start: %q", why)
+	}
+	if err := p.HoldTasks("runs are held: a test"); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if p, err = OpenPasswords(dir, svc); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if why, held := p.TaskHold(); !held || why != "runs are held: a test" {
+		t.Errorf("after a reopen: %v %q", held, why)
+	}
+	for i := 0; i < 2; i++ {
+		if err := p.ClearTaskHold(); err != nil {
+			t.Fatalf("ClearTaskHold %d: %v", i+1, err)
+		}
+	}
+	if why, held := p.TaskHold(); held {
+		t.Errorf("after ClearTaskHold: %q", why)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/state"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // serviceSlots is the service's run slots and the runner passwords they
@@ -49,7 +50,55 @@ type serviceSlots struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 	runs      sync.WaitGroup
+	// held is the task hold this start latched (holdTasks), set before
+	// it is written to the store: a write that fails still holds runs.
+	heldMu sync.Mutex
+	held   string
 }
+
+// holdTasks holds runs after one was refused because a run account was
+// not denied scheduled tasks (AGENT-SEPARATE-ACCOUNT §3). The hold is
+// latched in memory first, then kept in the runner passwords' store, so
+// a restart keeps it; nothing in this release clears it (install
+// --upgrade and the repair will). Every other slot is put out of use
+// now. It returns why, for the refused run's slot. A hold that can't be
+// written is logged; this start still holds runs by its latch.
+func (ss *serviceSlots) holdTasks(cause error, slot int) error {
+	// (chosen; not in the spec) This release has no upgrade or repair:
+	// the text says what it allows.
+	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator removes this pairing and installs it again", taskdeny.Detail(cause))
+	ss.heldMu.Lock()
+	ss.held = why
+	ss.heldMu.Unlock()
+	if err := ss.pws.HoldTasks(why); err != nil && !errors.Is(err, runfolders.ErrNotDurable) {
+		ss.log.Warn("runs could not be kept held across a restart", "err", err)
+	}
+	reason := errors.New(why)
+	for other := 1; other <= runslots.Count; other++ {
+		if other == slot {
+			continue
+		}
+		if err := ss.slots.Unusable(other, reason); err != nil {
+			ss.log.Warn("a slot could not be put out of use for the hold", "slot", other, "err", err)
+		}
+	}
+	return reason
+}
+
+// taskHeld says whether runs are held, and why: by this start's latch,
+// or by the hold kept in the store.
+func (ss *serviceSlots) taskHeld() (string, bool) {
+	ss.heldMu.Lock()
+	why := ss.held
+	ss.heldMu.Unlock()
+	if why != "" {
+		return why, true
+	}
+	return ss.pws.TaskHold()
+}
+
+// flushPasswords is Passwords.Flush; a variable so a test can make it fail.
+var flushPasswords = (*runslots.Passwords).Flush
 
 // errAttemptLeft is why a slot whose attempt mark is left is not used,
 // at the start and at a run alike.
@@ -110,7 +159,12 @@ func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 		setAll("the runner passwords cannot be read: " + err.Error())
 	} else {
 		ss.pws = pws
-		ss.tryPasswords(unusable, setAll)
+		// Held runs stay held across a restart: no logon is tried.
+		if why, held := pws.TaskHold(); held {
+			setAll(why)
+		} else {
+			ss.tryPasswords(unusable, setAll)
+		}
 	}
 	runs := filepath.Join(dir, "runs")
 	if err := os.Mkdir(runs, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -244,16 +298,17 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 	if ss.pws == nil {
 		return errors.New("the runner passwords' folder could not be opened at the service's start")
 	}
-	if err := ss.pws.Set(pws); errors.Is(err, runfolders.ErrNotDurable) {
+	err := ss.pws.Set(pws)
+	if errors.Is(err, runfolders.ErrNotDurable) {
 		return fmt.Errorf("%w: %w", errRunnersMaybeStored, err)
-	} else if err != nil {
-		return err
 	}
-	return nil
+	return err
 }
 
 // runnersStored reports whether a generation of runner passwords is in the
-// store (the host's RunnersStored), whatever this start loaded.
+// store (the host's RunnersStored), whatever this start loaded. It is
+// flushed first, under the host's runners lock: stored only once that
+// succeeds, an error (not known) while it fails.
 func (ss *serviceSlots) runnersStored() (bool, error) {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
@@ -261,7 +316,16 @@ func (ss *serviceSlots) runnersStored() (bool, error) {
 		return false, errors.New("the runner passwords' folder could not be opened at the service's start")
 	}
 	_, ok, err := ss.pws.Load()
-	return ok, err
+	if err != nil || !ok {
+		return ok, err
+	}
+	// Stored only once known durable: flushed before every "stored", as
+	// a write before a restart may not have been (AGENT-PLAN A5.5). A
+	// flush that fails answers not known.
+	if err := flushPasswords(ss.pws); err != nil {
+		return false, fmt.Errorf("the runner passwords are written, but whether they would outlast a power loss is not known: %w", err)
+	}
+	return true, nil
 }
 
 // lines is what status says of the run slots (the host's SlotLines):

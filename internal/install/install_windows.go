@@ -26,6 +26,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // Options is what Install installs.
@@ -153,10 +154,13 @@ var (
 	lockWait = 5 * time.Minute
 	// runnerLocalSID, runnerCreate, runnerRemove and runnerLogon are the
 	// runner package's: the SID of the local user with slot's runner name,
-	// and making, removing and signing on a runner.
+	// and making, removing and signing on a runner; taskDenyAdd and
+	// taskDenyRemove, taskdeny's: a runner's scheduled-task deny entries.
 	runnerLocalSID = runner.LocalSID
 	runnerCreate   = runner.Create
 	runnerRemove   = runner.RemoveMade
+	taskDenyAdd    = taskdeny.Add
+	taskDenyRemove = taskdeny.Remove
 	runnerLogon    = runner.CheckLogon
 	// handOver hands the started service the runner passwords and stops
 	// it.
@@ -454,6 +458,17 @@ type step struct {
 	what string
 	do   func() error
 	undo func() error
+	// left, if set, names what the step made, once done, where it is
+	// listed as left (by what it made, not only by the step).
+	left func() string
+}
+
+// name is what s made, for the lists of what is left.
+func (s step) name() string {
+	if s.left != nil {
+		return s.left()
+	}
+	return s.what
 }
 
 // runSteps does steps in order. When one fails, those done are undone,
@@ -472,10 +487,10 @@ func runSteps(steps []step) error {
 			var left []string
 			for j := i - 1; j >= 0; j-- {
 				if steps[j].undo != nil {
-					left = append(left, steps[j].what)
+					left = append(left, steps[j].name())
 				}
 			}
-			return fmt.Errorf("%w: %s: %v; nothing was undone, since %s, so these are left: %s", ErrInstallFailed, s.what, keep.err, keep.why, strings.Join(left, "; "))
+			return fmt.Errorf("%w: %s: %v; nothing was undone, since %s, so these are left: %s", ErrInstallKept, s.what, keep.err, keep.why, strings.Join(left, "; "))
 		}
 		var left []string
 		for j := i - 1; j >= 0; j-- {
@@ -483,7 +498,7 @@ func runSteps(steps []step) error {
 				continue
 			}
 			if uerr := steps[j].undo(); uerr != nil {
-				left = append(left, fmt.Sprintf("%s (%v)", steps[j].what, uerr))
+				left = append(left, fmt.Sprintf("%s (%v)", steps[j].name(), uerr))
 			}
 		}
 		msg := fmt.Sprintf("%s: %v", s.what, err)
@@ -747,6 +762,24 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			},
 			undo: removeRunner,
 		})
+		// Scheduled tasks denied to it (AGENT-PLAN A3.10c, A5.5): undone
+		// before the account is removed, never left on a SID reused.
+		steps = append(steps, step{
+			what: "the scheduled-task deny entry for the run account " + name,
+			do: func() error {
+				// One folder may have it when the other refuses: taken off
+				// again here, as no undo runs for a step that failed.
+				if err := taskDenyAdd(made); err != nil {
+					return withCleanup(err, taskDenyRemove(made))
+				}
+				return nil
+			},
+			undo: func() error { return taskDenyRemove(made) },
+			left: func() string {
+				folders, _ := taskdeny.Folders()
+				return fmt.Sprintf("the scheduled-task deny entries for the run account %s (%s) on %s and on the task files and folders under them", name, made, strings.Join(folders, " and "))
+			},
+		})
 	}
 	// The service's first start, for the hand-over. A start that fails is
 	// undone with the rest; a state folder it made is named, being the
@@ -754,7 +787,18 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 	if o.SendRunners != nil {
 		steps = append(steps, step{
 			what: "starting the service " + in.Service,
-			do:   func() error { return serviceStart(in) },
+			do: func() error {
+				// On the handle the install holds: no reconnect that could
+				// fail with the service's state unknown.
+				err := serviceStart(in, service)
+				// Kept: no later step closes the handle, so it is closed
+				// here.
+				var keep *keepError
+				if errors.As(err, &keep) {
+					windows.CloseServiceHandle(service)
+				}
+				return err
+			},
 		})
 	}
 	steps = append(steps, step{
@@ -1257,18 +1301,24 @@ var serviceWait = 30 * time.Second
 // started. If it does not run, it is stopped, and a state folder its
 // start made is named as left (only SYSTEM and the service can open it;
 // an install of the name is refused while it is there).
-func realServiceStart(in *Installed) error {
-	m, err := mgr.Connect()
-	if err != nil {
-		return fmt.Errorf("the service manager: %w", err)
+//
+// held is the install's own open handle to the service, used as it is
+// and left open (0: the service is opened here, for the re-ask after a
+// lost answer, which comes after the install closed its handle).
+func realServiceStart(in *Installed, held windows.Handle) error {
+	s := &mgr.Service{Name: in.Service, Handle: held}
+	if held == 0 {
+		m, err := mgr.Connect()
+		if err != nil {
+			return fmt.Errorf("the service manager: %w", err)
+		}
+		defer m.Disconnect()
+		if s, err = m.OpenService(in.Service); err != nil {
+			return fmt.Errorf("opening it: %w", err)
+		}
+		defer s.Close()
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(in.Service)
-	if err != nil {
-		return fmt.Errorf("opening it: %w", err)
-	}
-	defer s.Close()
-	err = s.Start()
+	err := s.Start()
 	if errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 		err = nil
 	}
@@ -1356,7 +1406,7 @@ func handOverOutcome(o Options, in *Installed) error {
 	qerr := errors.New("no way to ask it")
 	if o.RunnersStored != nil {
 		// Asked in the same start, or a new one if it stopped.
-		if qerr = serviceStart(in); qerr == nil {
+		if qerr = serviceStart(in, 0); qerr == nil {
 			stored, qerr = o.RunnersStored(o.Name)
 		}
 		// This install is kept: its state folder is meant to be there,

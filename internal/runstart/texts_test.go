@@ -22,7 +22,7 @@ func TestClass(t *testing.T) {
 			t.Errorf("Class(%q) = %q, not an approved <step> name", step, c)
 		}
 	}
-	for _, step := range []string{StepSignIn, StepHive} {
+	for _, step := range []string{StepSignIn, StepHive, StepTaskDeny} {
 		if c := Class(step); c != "" {
 			t.Errorf("Class(%q) = %q, want none", step, c)
 		}
@@ -71,6 +71,7 @@ func TestMemberText(t *testing.T) {
 		{StepSignIn, 1385, "The account the program runs in could not sign in: the runner account isn't allowed to sign in as a batch job (the batch sign-in right is missing). Reinstall the connector to grant it. Tell your administrator.", true},
 		{StepSignIn, 1058, "The account the program runs in could not sign in: Windows error 1058. Tell your administrator.", true},
 		{StepHive, 0, "", false},
+		{StepTaskDeny, 0, "", false},
 	} {
 		got, ok := MemberText(c.step, c.code)
 		if got != c.want || ok != c.ok {

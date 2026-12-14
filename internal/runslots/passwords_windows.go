@@ -106,6 +106,14 @@ func (p *Passwords) Set(pws [][]byte) error {
 	return nil
 }
 
+// Flush flushes the stored generation again (after a Set that returned
+// runfolders.ErrNotDurable): nil once it is known to be durable.
+func (p *Passwords) Flush() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.store.Flush(passwordsFile)
+}
+
 // read reads passwordsFile: nil when there is none. A file that is not
 // byte for byte one this store writes is an error.
 func (p *Passwords) read() (*passwordsRecord, bool, error) {
@@ -176,6 +184,45 @@ const (
 	// Refused: the runner account refused it as wrong.
 	Refused
 )
+
+// taskHoldFile holds runs after one was refused because a run account
+// was not denied scheduled tasks (AGENT-SEPARATE-ACCOUNT §3: "kept in the
+// service's state until install --upgrade or the repair restores it").
+const taskHoldFile = "taskhold"
+
+// HoldTasks keeps runs held, with why (no secret in it), across
+// restarts, until ClearTaskHold.
+func (p *Passwords) HoldTasks(why string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.store.Write(taskHoldFile, []byte(why)); err != nil {
+		return fmt.Errorf("keeping runs held: %w", err)
+	}
+	return nil
+}
+
+// TaskHold says whether runs are held (HoldTasks), and why. A hold that
+// can't be read counts as held.
+func (p *Passwords) TaskHold() (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b, err := p.store.Read(taskHoldFile)
+	switch {
+	case err == nil:
+		return string(b), true
+	case errors.Is(err, os.ErrNotExist):
+		return "", false
+	}
+	return "whether runs are held could not be read: " + err.Error(), true
+}
+
+// ClearTaskHold ends the hold: for install --upgrade or the repair,
+// once the run accounts' scheduled-task entries are restored.
+func (p *Passwords) ClearTaskHold() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.store.Remove(taskHoldFile)
+}
 
 func markName(gen string, slot int, kind string) string {
 	return fmt.Sprintf("slot%d.%s.%s", slot, gen, kind)

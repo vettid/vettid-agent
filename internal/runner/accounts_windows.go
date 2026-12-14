@@ -176,10 +176,24 @@ func Create(n string, slot int) (*Account, []byte, error) {
 		wipe(pw)
 		return nil, nil, err
 	}
-	acct, err := setUp(name)
+	// The SID it was made with, read at once. Nothing more is done to an
+	// account whose SID can't be read: it is left, disabled as made, and
+	// reported. Otherwise every later step, and the removal of a
+	// half-made one, is bound to that SID.
+	made, there, serr := localUser(name)
+	if serr != nil || !there {
+		wipe(pw)
+		why := "its name no longer finds a local user"
+		if serr != nil {
+			why = serr.Error()
+		}
+		return nil, nil, &HalfMadeError{Err: fmt.Errorf("runner %s was made, but its SID could not be read (%s)", name, why), Name: name,
+			Remove: errors.New("it is not removed, since which account has its name is not known; it is left disabled")}
+	}
+	acct, err := setUp(name, made)
 	if err != nil {
 		wipe(pw)
-		if rerr := removeByName(name, nil); rerr != nil {
+		if rerr := removeByName(name, made.sid); rerr != nil {
 			return nil, nil, &HalfMadeError{Err: err, Name: name, Remove: rerr}
 		}
 		return nil, nil, err
@@ -187,17 +201,28 @@ func Create(n string, slot int) (*Account, []byte, error) {
 	return acct, pw, nil
 }
 
+// stillMade checks that name is still the local user made with sid,
+// before and after each step setUp makes by name.
+func stillMade(name string, sid *windows.SID) error {
+	info, found, err := localUser(name)
+	switch {
+	case err != nil:
+		return fmt.Errorf("runner %s could not be read again: %w", name, err)
+	case !found:
+		return fmt.Errorf("runner %s is no longer there", name)
+	case !info.sid.Equals(sid):
+		return fmt.Errorf("runner %s is no longer the account made (its SID changed from %s to %s)", name, sid, info.sid)
+	}
+	return nil
+}
+
 // setUp gives a new, disabled account its rights and hides it, reads it
 // back, enables it, and reads it back again.
-func setUp(name string) (*Account, error) {
-	info, found, err := localUser(name)
-	if err != nil {
+func setUp(name string, info localUserInfo) (*Account, error) {
+	if err := addRights(info.sid, runnerRights); err != nil {
 		return nil, err
 	}
-	if !found {
-		return nil, fmt.Errorf("runner %s does not exist as a local user after it was made", name)
-	}
-	if err := addRights(info.sid, runnerRights); err != nil {
+	if err := stillMade(name, info.sid); err != nil {
 		return nil, err
 	}
 	if err := hide(name); err != nil {
@@ -207,12 +232,20 @@ func setUp(name string) (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The read-back was by name: it read the account made only if the
+	// name still has its SID now.
+	if err := stillMade(name, info.sid); err != nil {
+		return nil, err
+	}
 	if !r.Disabled {
 		return nil, fmt.Errorf("runner %s was enabled before its read-back", name)
 	}
 	r.Disabled = false
 	if p := r.Problems(); len(p) > 0 {
 		return nil, fmt.Errorf("runner %s read back wrong: %v", name, p)
+	}
+	if err := stillMade(name, info.sid); err != nil {
+		return nil, err
 	}
 	if err := setFlags(name, enabledFlags(info.flags)); err != nil {
 		return nil, err
@@ -221,9 +254,16 @@ func setUp(name string) (*Account, error) {
 	if err == nil && len(r.Problems()) > 0 {
 		err = fmt.Errorf("runner %s read back wrong after it was enabled: %v", name, r.Problems())
 	}
+	if err == nil {
+		err = stillMade(name, info.sid)
+	}
 	if err != nil {
 		// Disabled again before anything else, so a failed cleanup
-		// never leaves it enabled.
+		// never leaves it enabled; by name, so only while the name still
+		// has its SID.
+		if serr := stillMade(name, info.sid); serr != nil {
+			return nil, errors.Join(err, fmt.Errorf("runner %s is not disabled again: %w", name, serr))
+		}
 		if derr := setFlags(name, disabledFlags(info.flags)); derr != nil {
 			return nil, errors.Join(err, fmt.Errorf("disabling runner %s again: %w", name, derr))
 		}

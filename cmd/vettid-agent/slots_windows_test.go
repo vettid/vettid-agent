@@ -23,6 +23,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // fakeLogon answers checkLogon for the test: code[slot] is the runner
@@ -129,6 +130,30 @@ func TestOpenSlots(t *testing.T) {
 	}
 	if got := joined(ss); !strings.Contains(got, "no runner passwords are stored yet") {
 		t.Errorf("after the write, before a restart, the slots: %q", got)
+	}
+	// Every "stored" is flushed first: not known while the flush fails,
+	// stored once it succeeds, and flushed again at each query.
+	origFlush := flushPasswords
+	t.Cleanup(func() { flushPasswords = origFlush })
+	flushes, fail := 0, true
+	flushPasswords = func(p *runslots.Passwords) error {
+		flushes++
+		if fail {
+			return errors.New("a disk error")
+		}
+		return origFlush(p)
+	}
+	if stored, err := ss.runnersStored(); err == nil || stored || !strings.Contains(err.Error(), "a disk error") {
+		t.Errorf("the flush failing: stored %v, %v", stored, err)
+	}
+	fail = false
+	for i := 0; i < 2; i++ {
+		if stored, err := ss.runnersStored(); err != nil || !stored {
+			t.Errorf("flushed (%d): stored %v, %v", i, stored, err)
+		}
+	}
+	if flushes != 3 {
+		t.Errorf("flushes %d, want 3", flushes)
 	}
 	h := hostWithSlots(filepath.Join(dir, "state"), channel.ServiceConfig{}, testLog, ss)
 	if sl, ok := h.Slots.(slotsLive); !ok || sl.s != ss.slots || h.SetRunners == nil || h.RunnersStored == nil || h.SlotLines == nil {
@@ -1021,4 +1046,52 @@ func TestRunAttemptLeft(t *testing.T) {
 	if got := joined(f.ss); !strings.Contains(got, "Run slot 1: out of use: "+errAttemptLeft.Error()+".") {
 		t.Errorf("status: %q", got)
 	}
+}
+
+// A run refused because a run account is not denied scheduled tasks
+// holds runs: the other slot goes out of use, every later run is refused
+// before it takes a slot, and a restart keeps the hold, with no logon
+// tried, until it is cleared.
+func TestTaskHoldKept(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	ss = openSlots("test", dir, svc, testLog)
+	if logon.tries[1] != 1 || logon.tries[2] != 1 {
+		t.Fatalf("logons: %v", logon.tries)
+	}
+	cause := fmt.Errorf("%w: C:\\Windows\\Tasks has no deny entry for it", taskdeny.ErrMissing)
+	why := ss.holdTasks(cause, 1)
+	if why == nil || !strings.HasPrefix(why.Error(), "runs are held: a run was refused because a run account is not denied scheduled tasks (C:\\Windows\\Tasks has no deny entry for it)") {
+		t.Errorf("why: %v", why)
+	}
+	if got := joined(ss); !strings.Contains(got, "Run slot 2: out of use: runs are held:") {
+		t.Errorf("slots after the hold: %q", got)
+	}
+	if _, o, ok := ss.prepareRun(context.Background(), nil, `C:\Windows\System32\cmd.exe`, nil); ok || o.Err == nil || !strings.HasPrefix(o.Err.Error(), "runs are held:") {
+		t.Errorf("a run while held: ok %v, %v", ok, o.Err)
+	}
+	ss.Close()
+	ss = openSlots("test", dir, svc, testLog)
+	if logon.tries[1] != 1 || logon.tries[2] != 1 {
+		t.Errorf("a restart while held tried a logon: %v", logon.tries)
+	}
+	if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: runs are held:") || !strings.Contains(got, "Run slot 2: out of use: runs are held:") {
+		t.Errorf("slots after a restart: %q", got)
+	}
+	if err := ss.pws.ClearTaskHold(); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	ss = openSlots("test", dir, svc, testLog)
+	defer ss.Close()
+	if logon.tries[1] != 2 || logon.tries[2] != 2 || strings.Contains(joined(ss), "held") {
+		t.Errorf("after the hold was cleared: logons %v, slots %q", logon.tries, joined(ss))
+	}
+	logon.cleared(t)
 }

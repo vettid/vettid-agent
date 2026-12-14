@@ -4,6 +4,7 @@ package runstart
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/launcher"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // TestStartRefusesAnIncompleteSpec: without Folders or Record, or with an
@@ -411,8 +413,9 @@ func TestCreateLauncherGuard(t *testing.T) {
 // logon's error number; the logon got them whole.
 func TestPasswordClearedAtTheLogon(t *testing.T) {
 	var calls []string
-	orig := logonUser
-	t.Cleanup(func() { logonUser = orig })
+	orig, origDeny := logonUser, taskDenyCheck
+	t.Cleanup(func() { logonUser, taskDenyCheck = orig, origDeny })
+	taskDenyCheck = func(string) error { return nil }
 	var got []byte
 	logonUser = func(_ string, pw []byte) (windows.Token, uint32, error) {
 		got = append([]byte(nil), pw...)
@@ -440,5 +443,42 @@ func TestPasswordClearedAtTheLogon(t *testing.T) {
 	}
 	if !called || string(got) != "Aa1!-a-test-password" {
 		t.Errorf("AfterLogon called %v; the logon got the password whole: %v", called, string(got) == "Aa1!-a-test-password")
+	}
+}
+
+// A runner not denied scheduled tasks, or whose deny can't be read, is
+// refused before anything else of the run: no logon, nothing made, and
+// no text for the member yet.
+func TestTaskDenyRefused(t *testing.T) {
+	var calls []string
+	orig, origDeny := logonUser, taskDenyCheck
+	t.Cleanup(func() { logonUser, taskDenyCheck = orig, origDeny })
+	logonUser = func(string, []byte) (windows.Token, uint32, error) {
+		t.Error("signed in")
+		return 0, 0, errors.New("not to be called")
+	}
+	var asked string
+	for _, deny := range []error{fmt.Errorf("%w: a test", taskdeny.ErrMissing), errors.New("the folder could not be read")} {
+		taskDenyCheck = func(sid string) error { asked = sid; return deny }
+		calls = nil
+		s := Spec{Slot: 1, RunnerName: "vtdr-test-1", RunnerSID: "S-1-5-21-1-2-3-2001", Password: []byte("Aa1!-a-test-password"),
+			Folders: testFolders{calls: &calls}, Record: testRecord{calls: &calls},
+			AfterLogon: func(uint32, error) { t.Error("AfterLogon called") }}
+		_, err := Start(s)
+		var e *Error
+		if !errors.As(err, &e) || e.Step != StepTaskDeny || !errors.Is(err, deny) || asked != "S-1-5-21-1-2-3-2001" {
+			t.Errorf("Start: %v (asked for %q), want the task-deny refusal", err, asked)
+		}
+		if text, ok := MemberText(e.Step, 0); ok || text != "" {
+			t.Errorf("member text %q", text)
+		}
+	}
+	// The real check, for a SID that no folder denies, and for a malformed
+	// SID.
+	if err := checkTaskDeny("S-1-5-21-1-2-3-2001"); !errors.Is(err, taskdeny.ErrMissing) {
+		t.Errorf("checkTaskDeny, undenied: %v", err)
+	}
+	if err := checkTaskDeny("not a SID"); err == nil || errors.Is(err, taskdeny.ErrMissing) {
+		t.Errorf("checkTaskDeny, malformed: %v", err)
 	}
 }

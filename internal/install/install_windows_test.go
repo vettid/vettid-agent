@@ -207,8 +207,17 @@ func TestRunSteps(t *testing.T) {
 	if got := strings.Join(log, ","); got != "do a,do n,do b,do starting it" {
 		t.Errorf("kept: %s", got)
 	}
-	if !errors.Is(err, ErrInstallFailed) || !strings.HasSuffix(err.Error(), "starting it: it stopped at once; nothing was undone, since it could not be confirmed stopped (timed out), so these are left: b; a") {
+	if !errors.Is(err, ErrInstallFailed) || !errors.Is(err, ErrInstallKept) || !strings.HasSuffix(err.Error(), "starting it: it stopped at once; nothing was undone, since it could not be confirmed stopped (timed out), so these are left: b; a") {
 		t.Errorf("kept: %v", err)
+	}
+	// Its text never says to run it again: that is refused while what it
+	// made is there.
+	if text := Refusal(err, `PC\bob`); strings.Contains(text, "Run this again") || !strings.HasPrefix(text, "The connector could not be installed, and what it made is kept, since its service could not be confirmed stopped (starting it: it stopped at once;") {
+		t.Errorf("kept, its text: %q", text)
+	}
+	// One undone still says to run it again.
+	if err := runSteps([]step{mk("a", false, false), mk("b", true, false)}); errors.Is(err, ErrInstallKept) || !strings.Contains(Refusal(err, `PC\bob`), "Run this again") {
+		t.Errorf("undone: %v", err)
 	}
 	// A step whose own cleanup failed: not "undone", and the steps
 	// before it reported apart.
@@ -539,7 +548,8 @@ func TestRealStepsOrder(t *testing.T) {
 	r1, _ := runner.Name("work", 1)
 	r2, _ := runner.Name("work", 2)
 	want := []string{"the program folder ", "the shared folder ", "the configuration file ", "the event source ",
-		"the service ", "the service account's privilege ", "the runner account " + r1, "the runner account " + r2, "closing the service"}
+		"the service ", "the service account's privilege ", "the runner account " + r1, "the scheduled-task deny entry for the run account " + r1,
+		"the runner account " + r2, "the scheduled-task deny entry for the run account " + r2, "closing the service"}
 	if len(steps) != len(want) {
 		t.Fatalf("%d steps, want %d", len(steps), len(want))
 	}
@@ -694,7 +704,7 @@ func TestRunnerStep(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return steps[7], in
+		return steps[8], in
 	}
 	name, _ := runner.Name("work", 2)
 	s, in := mk()
@@ -887,7 +897,12 @@ func TestHandOverOutcomes(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			stops := 0
-			serviceStart = func(*Installed) error { return c.startErr }
+			serviceStart = func(_ *Installed, held windows.Handle) error {
+				if held != 0 {
+					t.Errorf("the re-ask started it on the install's handle %#x", held)
+				}
+				return c.startErr
+			}
 			serviceStop = func(name string) error {
 				if name != "vettid-agent-work" {
 					t.Errorf("stopped %s", name)
@@ -998,5 +1013,96 @@ func TestSharedFolderAccessUnreadable(t *testing.T) {
 		if err := folderRefusal(`C:\ProgramData\VettID`, sharedFolderAccess(noOwner, agent)); errors.Is(err, ErrSharedFolder) {
 			t.Errorf("agent %v, no owner, the refusal: %v", agent, err)
 		}
+	}
+}
+
+// Each run account's scheduled-task deny entry is added by the SID made,
+// right after the account, and taken off by that SID before the account
+// is removed; one that can't be added undoes both.
+func TestTaskDenyStep(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := filepath.Join(dir, "vettid-agent.exe")
+	if err := os.WriteFile(prog, []byte("program"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oc, or, ol, os2, oa, od := runnerCreate, runnerRemove, runnerLogon, runnerLocalSID, taskDenyAdd, taskDenyRemove
+	t.Cleanup(func() {
+		runnerCreate, runnerRemove, runnerLogon, runnerLocalSID, taskDenyAdd, taskDenyRemove = oc, or, ol, os2, oa, od
+	})
+	sids := map[int]*windows.SID{}
+	for slot, s := range map[int]string{1: "S-1-5-21-1-2-3-2001", 2: "S-1-5-21-1-2-3-2002"} {
+		sids[slot], _ = windows.StringToSid(s)
+	}
+	var log []string
+	var addErr error
+	runnerCreate = func(n string, slot int) (*runner.Account, []byte, error) {
+		log = append(log, fmt.Sprintf("create %d", slot))
+		return &runner.Account{SID: sids[slot]}, []byte("pw"), nil
+	}
+	runnerLogon = func(string, int, []byte) error { return nil }
+	runnerLocalSID = func(_ string, slot int) (*windows.SID, bool, error) { return sids[slot], true, nil }
+	runnerRemove = func(_ string, slot int, _ *windows.SID) error {
+		log = append(log, fmt.Sprintf("remove %d", slot))
+		return nil
+	}
+	slotOf := func(sid *windows.SID) int {
+		for slot, s := range sids {
+			if s.Equals(sid) {
+				return slot
+			}
+		}
+		return 0
+	}
+	taskDenyAdd = func(sid *windows.SID) error {
+		log = append(log, fmt.Sprintf("deny %d", slotOf(sid)))
+		if slotOf(sid) == 2 {
+			return addErr
+		}
+		return nil
+	}
+	taskDenyRemove = func(sid *windows.SID) error {
+		log = append(log, fmt.Sprintf("undeny %d", slotOf(sid)))
+		return nil
+	}
+	in := &Installed{Service: "vettid-agent-work", ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: `C:\PF\VettID\work`,
+		Program: `C:\PF\VettID\work\vettid-agent.exe`, Config: `C:\PD\VettID\agent\work.json`}
+	steps, err := realSteps(Options{Name: "work", Member: Member{SID: "S-1-5-21-1-2-3-1001"}, Program: prog}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerSteps := steps[6:10]
+	if err := runSteps(runnerSteps); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(log, ","); got != "create 1,deny 1,create 2,deny 2" {
+		t.Errorf("made: %s", got)
+	}
+	log, addErr = nil, errors.New("access denied")
+	err = runSteps(runnerSteps)
+	if !strings.Contains(fmt.Sprint(err), "the scheduled-task deny entry for the run account") || !strings.Contains(fmt.Sprint(err), "access denied") {
+		t.Errorf("a refused deny: %v", err)
+	}
+	if got := strings.Join(log, ","); got != "create 1,deny 1,create 2,deny 2,undeny 2,remove 2,undeny 1,remove 1" {
+		t.Errorf("a refused deny, undone: %s", got)
+	}
+}
+
+// A step's left names what it made in the lists of what is left: kept,
+// and not undone.
+func TestStepLeftNames(t *testing.T) {
+	made := step{what: "the entries", do: func() error { return nil }, undo: func() error { return errors.New("refused") },
+		left: func() string { return "the entries for S-1-5-21-1-2-3-1001" }}
+	keep := step{what: "starting it", do: func() error {
+		return &keepError{err: errors.New("it stopped at once"), why: "it could not be confirmed stopped"}
+	}}
+	if err := runSteps([]step{made, keep}); !errors.Is(err, ErrInstallKept) || !strings.HasSuffix(err.Error(), "these are left: the entries for S-1-5-21-1-2-3-1001") {
+		t.Errorf("kept: %v", err)
+	}
+	fail := step{what: "the next", do: func() error { return errors.New("refused") }}
+	if err := runSteps([]step{made, fail}); !strings.Contains(err.Error(), "are left: the entries for S-1-5-21-1-2-3-1001 (refused)") {
+		t.Errorf("not undone: %v", err)
 	}
 }

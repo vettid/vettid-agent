@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/redact"
 	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runstart"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // The inputs are in the run's work\in when the start begins; outputs
@@ -126,5 +128,44 @@ func TestCopyBackRedactsAfterTheRead(t *testing.T) {
 	failed.finish(&o2)
 	if o2.Outputs != nil || o2.FilesErr == nil {
 		t.Errorf("a refused read: %+v, %v", o2.Outputs, o2.FilesErr)
+	}
+}
+
+// A run refused because a run account is not denied scheduled tasks
+// holds runs: the next run is refused before it takes a slot, and no
+// start is made. Task folders that could not be read refuse that run
+// only. The hold is latched before it is written: one whose write fails
+// still holds this start.
+func TestTaskDenyRunHolds(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		f := newRunFixture(t)
+		starts := 0
+		cause := errors.New("the task folder C:\\Windows\\Tasks could not be read: Access is denied.")
+		if missing {
+			cause = fmt.Errorf("%w: C:\\Windows\\Tasks has no deny entry for it", taskdeny.ErrMissing)
+		}
+		startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+			starts++
+			clear(s.Password)
+			return nil, &runstart.Error{Step: runstart.StepTaskDeny, Err: cause}
+		}
+		o := f.ss.startRunFiles(context.Background(), f.h, f.prog, nil, time.Second, runFiles{})
+		if o.Err == nil || !strings.Contains(o.Err.Error(), "refused at task_deny") {
+			t.Fatalf("missing %v: the refused run: %v", missing, o.Err)
+		}
+		o = f.ss.startRunFiles(context.Background(), f.h, f.prog, nil, time.Second, runFiles{})
+		held := o.Err != nil && strings.HasPrefix(o.Err.Error(), "runs are held: ")
+		if held != missing || (missing && starts != 1) || (!missing && starts != 2) {
+			t.Errorf("missing %v: the next run: held %v, starts %d, %v", missing, held, starts, o.Err)
+		}
+		if missing && (strings.Contains(o.Err.Error(), "--upgrade") || !strings.Contains(o.Err.Error(), "removes this pairing and installs it again")) {
+			t.Errorf("the hold's text: %v", o.Err)
+		}
+	}
+	f := newRunFixture(t)
+	f.ss.pws.Close() // the hold can't be written
+	why := f.ss.holdTasks(fmt.Errorf("%w: C:\\Windows\\Tasks has no deny entry for it", taskdeny.ErrMissing), 1)
+	if got, held := f.ss.taskHeld(); !held || got != why.Error() {
+		t.Errorf("latched: %v %q, want %q", held, got, why)
 	}
 }

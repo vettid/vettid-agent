@@ -20,6 +20,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 func init() { e2eRuns = realRunAndStopRule }
@@ -79,7 +80,7 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	in.stop(t)
 	var pws [][]byte
 	for slot := 1; slot <= runner.Slots; slot++ {
-		_, pw, err := runner.Create(in.n, slot)
+		acct, pw, err := runner.Create(in.n, slot)
 		if err != nil {
 			t.Fatalf("runner.Create(%d): %v", slot, err)
 		}
@@ -87,6 +88,15 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		t.Cleanup(func() {
 			if err := runner.Remove(in.n, slot); err != nil {
 				t.Errorf("runner.Remove(%d): %v", slot, err)
+			}
+		})
+		// Denied scheduled tasks, as install does: a run checks it first.
+		if err := taskdeny.Add(acct.SID); err != nil {
+			t.Fatalf("taskdeny.Add(%d): %v", slot, err)
+		}
+		t.Cleanup(func() {
+			if err := taskdeny.Remove(acct.SID); err != nil {
+				t.Errorf("taskdeny.Remove(%d): %v", slot, err)
 			}
 		})
 	}
@@ -114,6 +124,20 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		t.Errorf("the test run: %+v", a)
 	}
 	t.Logf("the test run: slot %d, exit %d, output %q", a.Slot, a.Exit, a.Output)
+	// A run can't schedule a task: schtasks, run as the runner, fails,
+	// and no task of that name exists after.
+	schtasks := finalPath(t, filepath.Join(sys, "schtasks.exe"))
+	task := `\vtdrtest` + randomHex(4)
+	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: schtasks, Args: []string{"/create", "/tn", task, "/tr", cmd, "/sc", "once", "/st", "23:59", "/f"}})
+	if a := runAnswer(t, "schtasks /create as the runner", text, code); !a.Started || !a.Exited || a.Exit == 0 {
+		t.Errorf("schtasks /create as the runner: %+v", a)
+	} else {
+		t.Logf("schtasks /create as the runner: exit %d, %q", a.Exit, a.Output)
+	}
+	if out, err := exec.Command(schtasks, "/query", "/tn", task).CombinedOutput(); err == nil {
+		t.Errorf("the runner's task %s exists: %s", task, out)
+		_ = exec.Command(schtasks, "/delete", "/tn", task, "/f").Run()
+	}
 	if !a.LinkRead || a.BecameLink {
 		t.Errorf("the test run's folder read after its end: read %v, link %v; want read and clean", a.LinkRead, a.BecameLink)
 	}
@@ -277,6 +301,46 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	a = runAnswer(t, "a run in the other slot", text, code)
 	if a.Slot != 2 || !a.Exited || a.Exit != 3 {
 		t.Errorf("a run in the other slot: %+v", a)
+	}
+
+	// With the runners' scheduled-task deny entries taken off, a run is
+	// refused before its sign-in, and runs are held: put back, the next
+	// run is refused still, and a restart keeps the hold (until install
+	// --upgrade or the repair).
+	var sids []*windows.SID
+	for slot := 1; slot <= runner.Slots; slot++ {
+		sid, ok, err := runner.LocalSID(in.n, slot)
+		if err != nil || !ok {
+			t.Fatalf("slot %d's SID: %v %v", slot, ok, err)
+		}
+		if err := taskdeny.Remove(sid); err != nil {
+			t.Fatal(err)
+		}
+		sids = append(sids, sid)
+	}
+	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo not-to-run"}})
+	for _, sid := range sids {
+		if err := taskdeny.Add(sid); err != nil {
+			t.Errorf("putting the deny entries back: %v", err)
+		}
+	}
+	if a := runAnswer(t, "a run without the deny", text, code); a.Started || !strings.Contains(a.Err, "refused at task_deny") || strings.Contains(a.Output, "not-to-run") {
+		t.Errorf("a run without the deny: %+v", a)
+	}
+	for _, restart := range []bool{false, true} {
+		if restart {
+			in.stop(t)
+			startByMember(t, in)
+		}
+		text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo not-to-run"}})
+		if a := runAnswer(t, "a run with the deny back", text, code); a.Started || !strings.HasPrefix(a.Err, "runs are held: ") {
+			t.Errorf("a run with the deny back (restarted %v): %+v", restart, a)
+		}
+	}
+	rc, out, errOut = runAs(t, nil, "status", "--name", in.n)
+	noCredential(t, "status", out+errOut, nil, pws)
+	if !strings.Contains(out, "Run slot 2: out of use: runs are held: a run was refused because a run account is not denied scheduled tasks (") {
+		t.Errorf("status while held: exit %d, %q", rc, out)
 	}
 	in.stop(t)
 }

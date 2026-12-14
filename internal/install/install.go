@@ -8,6 +8,7 @@ package install
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -60,6 +61,10 @@ var (
 	// ErrInstallFailed: a step of the install failed; what it made has
 	// been undone, or what is left is named.
 	ErrInstallFailed = errors.New("the install failed")
+	// ErrInstallKept: a step failed with the service perhaps still
+	// running, so nothing was undone; what is left is named. It is
+	// ErrInstallFailed too.
+	ErrInstallKept = fmt.Errorf("%w; what it made is kept", ErrInstallFailed)
 	// ErrRunnersNotStored: everything was installed, but the runner
 	// accounts' passwords could not be handed to the service, so runs stay
 	// off (the lead's call a); nothing is undone.
@@ -136,6 +141,10 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrSharedFolder):
 		// (chosen; not in the spec)
 		return "The connector's shared folder can be changed by an account that is not an administrator (" + detail(err) + "). The connector doesn't install into it or take it over. An administrator should check who made it, remove it, and run this again."
+	case errors.Is(err, ErrInstallKept):
+		// (chosen; not in the spec) Running it again is refused while
+		// what it made is there.
+		return "The connector could not be installed, and what it made is kept, since its service could not be confirmed stopped (" + detail(err) + "). Installing it again is refused while those are there; an administrator removes what the reason in parentheses names."
 	case errors.Is(err, ErrInstallFailed):
 		// (chosen; not in the spec)
 		return "The connector could not be installed (" + detail(err) + "). Run this again; if it keeps failing, the reason in parentheses says which step failed."
@@ -155,7 +164,7 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
+	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

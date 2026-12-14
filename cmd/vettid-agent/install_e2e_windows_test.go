@@ -22,6 +22,7 @@ import (
 	installer "github.com/vettid/vettid-agent/internal/install"
 	runpkg "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // The installer for real (AGENT-PLAN §6 A5.5), for a throwaway standard
@@ -278,6 +279,17 @@ func TestInstallEndToEnd(t *testing.T) {
 				t.Errorf("%s: %+v, %v", r, rep.Problems(), err)
 			}
 		}
+		// Each is denied scheduled tasks: both task folders, and every task
+		// file and folder under them it could change.
+		for slot := 1; slot <= runner.Slots; slot++ {
+			sid, ok, err := runner.LocalSID(n, slot)
+			if err != nil || !ok {
+				t.Fatalf("slot %d's SID: %v %v", slot, ok, err)
+			}
+			if err := taskdeny.CheckTree(sid); err != nil {
+				t.Errorf("slot %d not denied scheduled tasks: %v", slot, err)
+			}
+		}
 		// Started by an earlier subtest or not, any start after the
 		// hand-over holds both slots.
 		stopService(t, s)
@@ -306,6 +318,22 @@ func TestInstallEndToEnd(t *testing.T) {
 		rc, sout, _ = runAs(t, nil, "status", "--name", n)
 		if rc != 1 || !strings.Contains(sout, "Run account "+r2+" (slot 2) is not as installed: its account rights are ") {
 			t.Errorf("status after a change: exit %d\n%s", rc, sout)
+		}
+		// One whose scheduled-task deny entry is taken off is named too;
+		// then it is put back.
+		sid1, ok, err := runner.LocalSID(n, 1)
+		if err != nil || !ok {
+			t.Fatalf("slot 1's SID: %v %v", ok, err)
+		}
+		if err := taskdeny.Remove(sid1); err != nil {
+			t.Fatal(err)
+		}
+		rc, sout, _ = runAs(t, nil, "status", "--name", n)
+		if err := taskdeny.Add(sid1); err != nil {
+			t.Errorf("putting slot 1's deny entries back: %v", err)
+		}
+		if rc != 1 || !strings.Contains(sout, "Run account "+r1+" (slot 1) is not as installed: it is not denied scheduled tasks (") {
+			t.Errorf("status without the deny: exit %d\n%s", rc, sout)
 		}
 	})
 
@@ -540,6 +568,14 @@ func uninstallForTest(t *testing.T, n string) {
 	}
 	// The run accounts: random names, so they are this test's.
 	for slot := 1; slot <= runner.Slots; slot++ {
+		// Its scheduled-task deny entries first, by the account's SID.
+		if sid, ok, err := runner.LocalSID(n, slot); err != nil {
+			t.Errorf("the run account of slot %d: %v", slot, err)
+		} else if ok {
+			if err := taskdeny.Remove(sid); err != nil {
+				t.Errorf("the run account of slot %d's deny entries: %v", slot, err)
+			}
+		}
 		if err := runner.Remove(n, slot); err != nil {
 			t.Errorf("the run account of slot %d: %v", slot, err)
 		}
