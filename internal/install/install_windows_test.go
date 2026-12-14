@@ -669,8 +669,8 @@ func TestRunnerStep(t *testing.T) {
 	if err := os.WriteFile(prog, []byte("program"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	oc, or, ol, os2 := runnerCreate, runnerRemove, runnerLogon, runnerLocalSID
-	t.Cleanup(func() { runnerCreate, runnerRemove, runnerLogon, runnerLocalSID = oc, or, ol, os2 })
+	oc, or, ol, os2 := runnerCreate, runnerRemove, runnerToken, runnerLocalSID
+	t.Cleanup(func() { runnerCreate, runnerRemove, runnerToken, runnerLocalSID = oc, or, ol, os2 })
 	madeSID, _ := windows.StringToSid("S-1-5-21-1-2-3-2001")
 	otherSID, _ := windows.StringToSid("S-1-5-21-1-2-3-2002")
 	var log []string
@@ -685,9 +685,9 @@ func TestRunnerStep(t *testing.T) {
 		lastPW = []byte(fmt.Sprintf("pw%d", slot))
 		return &runner.Account{SID: madeSID}, lastPW, nil
 	}
-	runnerLogon = func(n string, slot int, pw []byte) error {
+	runnerToken = func(n string, slot int, pw []byte) (windows.Token, error) {
 		log = append(log, fmt.Sprintf("logon %s %d %s", n, slot, pw))
-		return logonErr
+		return 0, logonErr
 	}
 	runnerRemove = func(n string, slot int, sid *windows.SID) error {
 		log = append(log, fmt.Sprintf("remove %s %d", n, slot))
@@ -1028,9 +1028,9 @@ func TestTaskDenyStep(t *testing.T) {
 	if err := os.WriteFile(prog, []byte("program"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	oc, or, ol, os2, oa, od := runnerCreate, runnerRemove, runnerLogon, runnerLocalSID, taskDenyAdd, taskDenyRemove
+	oc, or, ol, os2, oa, od := runnerCreate, runnerRemove, runnerToken, runnerLocalSID, taskDenyAdd, taskDenyRemove
 	t.Cleanup(func() {
-		runnerCreate, runnerRemove, runnerLogon, runnerLocalSID, taskDenyAdd, taskDenyRemove = oc, or, ol, os2, oa, od
+		runnerCreate, runnerRemove, runnerToken, runnerLocalSID, taskDenyAdd, taskDenyRemove = oc, or, ol, os2, oa, od
 	})
 	sids := map[int]*windows.SID{}
 	for slot, s := range map[int]string{1: "S-1-5-21-1-2-3-2001", 2: "S-1-5-21-1-2-3-2002"} {
@@ -1042,7 +1042,16 @@ func TestTaskDenyStep(t *testing.T) {
 		log = append(log, fmt.Sprintf("create %d", slot))
 		return &runner.Account{SID: sids[slot]}, []byte("pw"), nil
 	}
-	runnerLogon = func(string, int, []byte) error { return nil }
+	// A real token (this process's), so the deny step's close is real.
+	toks := map[int]windows.Token{}
+	runnerToken = func(_ string, slot int, _ []byte) (windows.Token, error) {
+		var tk windows.Token
+		if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tk); err != nil {
+			t.Fatal(err)
+		}
+		toks[slot] = tk
+		return tk, nil
+	}
 	runnerLocalSID = func(_ string, slot int) (*windows.SID, bool, error) { return sids[slot], true, nil }
 	runnerRemove = func(_ string, slot int, _ *windows.SID) error {
 		log = append(log, fmt.Sprintf("remove %d", slot))
@@ -1056,8 +1065,11 @@ func TestTaskDenyStep(t *testing.T) {
 		}
 		return 0
 	}
-	taskDenyAdd = func(sid *windows.SID) error {
+	taskDenyAdd = func(sid *windows.SID, tok windows.Token) error {
 		log = append(log, fmt.Sprintf("deny %d", slotOf(sid)))
+		if tok == 0 || tok != toks[slotOf(sid)] {
+			t.Errorf("slot %d's deny step got the token %v, not its logon's %v", slotOf(sid), tok, toks[slotOf(sid)])
+		}
 		if slotOf(sid) == 2 {
 			return addErr
 		}

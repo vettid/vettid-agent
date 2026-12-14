@@ -302,7 +302,7 @@ func TestAddToRoots(t *testing.T) {
 	if err := checkTreeIn(guest, []string{root}); !errors.Is(err, ErrMissing) {
 		t.Errorf("checkTreeIn before: %v", err)
 	}
-	if err := addTo(guest, []string{root}); err != nil {
+	if err := addTo(guest, 0, []string{root}); err != nil {
 		t.Fatalf("addTo: %v", err)
 	}
 	if err := checkTreeIn(guest, []string{root}); err != nil {
@@ -317,7 +317,7 @@ func TestAddToRoots(t *testing.T) {
 	unchanged(lists)
 
 	root, lists = tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)(A;;SD;;;%G)", guest)
-	if err := addTo(guest, []string{root}); err == nil || !strings.Contains(err.Error(), "could still change the task folder") {
+	if err := addTo(guest, 0, []string{root}); err == nil || !strings.Contains(err.Error(), "could still change the task folder") {
 		t.Errorf("addTo, a root it may delete: %v", err)
 	}
 	unchanged(lists)

@@ -13,6 +13,7 @@ var (
 	modAuthz           = windows.NewLazySystemDLL("authz.dll")
 	procInitRM         = modAuthz.NewProc("AuthzInitializeResourceManager")
 	procInitFromSid    = modAuthz.NewProc("AuthzInitializeContextFromSid")
+	procInitFromToken  = modAuthz.NewProc("AuthzInitializeContextFromToken")
 	procAddSids        = modAuthz.NewProc("AuthzAddSidsToContext")
 	procAccessCheck    = modAuthz.NewProc("AuthzAccessCheck")
 	procFreeContext    = modAuthz.NewProc("AuthzFreeContext")
@@ -45,6 +46,30 @@ type authzReply struct {
 // Authz's access check for a client context of its SID, its local
 // groups and the batch logon's groups.
 type runnerAccess struct{ rm, ctx uintptr }
+
+// newAccess is the run account's access check: from tok, its own batch
+// logon token, when given (every group Windows gave that logon);
+// otherwise from its SID (newRunnerAccess).
+func newAccess(sid *windows.SID, tok windows.Token) (*runnerAccess, error) {
+	if tok == 0 {
+		return newRunnerAccess(sid)
+	}
+	var rm uintptr
+	if r, _, e := procInitRM.Call(authzRMFlagNoAudit, 0, 0, 0, 0, uintptr(unsafe.Pointer(&rm))); r == 0 {
+		return nil, fmt.Errorf("the access check (AuthzInitializeResourceManager): %w", e)
+	}
+	args := []uintptr{0, uintptr(tok), rm, 0, 0}
+	if unsafe.Sizeof(uintptr(0)) == 4 {
+		args = append(args, 0)
+	}
+	var ctx uintptr
+	args = append(args, 0, uintptr(unsafe.Pointer(&ctx)))
+	if r, _, e := procInitFromToken.Call(args...); r == 0 {
+		procFreeRM.Call(rm)
+		return nil, fmt.Errorf("the run account %s's access check from its logon (AuthzInitializeContextFromToken): %w", sid, e)
+	}
+	return &runnerAccess{rm: rm, ctx: ctx}, nil
+}
 
 func newRunnerAccess(sid *windows.SID) (*runnerAccess, error) {
 	var rm uintptr
@@ -103,7 +128,17 @@ func (a *runnerAccess) granted(sd *windows.SECURITY_DESCRIPTOR) (uint32, error) 
 // canChange says whether the run account could change path (any of
 // ItemMask), by its list as read now.
 func (a *runnerAccess) canChange(path string) (bool, error) {
-	sd, err := readSD(path, false)
+	h, err := open(path, false)
+	if err != nil {
+		return false, fmt.Errorf("opening it: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	return a.canChangeH(h)
+}
+
+// canChangeH is canChange for an open handle.
+func (a *runnerAccess) canChangeH(h windows.Handle) (bool, error) {
+	sd, err := readHandle(h)
 	if err != nil {
 		return false, err
 	}
