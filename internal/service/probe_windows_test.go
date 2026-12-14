@@ -51,6 +51,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
@@ -510,8 +511,50 @@ func protectDir(t *testing.T, path, sddl string) {
 // a profile is unloaded a little after its last process ends, so it is
 // tried for 30 s, and a failure is reported.
 func deleteProfile(t *testing.T, sid string) {
-	if err := tryDeleteProfile(sid, 30*time.Second); err != nil {
-		t.Errorf("DeleteProfile %s: %v", sid, err)
+	// End every process of this user first, so the profile is not held open.
+	killed := p4KillByUser(sid)
+	folder := profileFolder(sid)
+	var mb int64
+	if folder != "" {
+		mb = dirSizeMB(folder)
+	}
+	err := tryDeleteProfile(sid, 30*time.Second)
+	// If DeleteProfileW left the folder, remove it so the disk is freed. A
+	// failed DeleteProfileW can leave the ProfileList registry entry
+	// whether or not the folder is still there, so whenever it failed the
+	// entry is deleted too (absent is fine) and a failed delete is an error.
+	fallback, listLeft, listDel := 0, 0, ""
+	if folder != "" {
+		if rerr := profileFolderRemovable(folder); rerr != nil {
+			t.Logf("profile folder of %s not removed: %v", sid, rerr)
+		} else if _, serr := os.Stat(folder); serr == nil {
+			if os.RemoveAll(folder) == nil {
+				fallback = 1
+			}
+		}
+	}
+	if err != nil {
+		lerr := registry.DeleteKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+sid)
+		switch {
+		case lerr == nil:
+			listLeft, listDel = 1, "ok"
+		case errors.Is(lerr, windows.ERROR_FILE_NOT_FOUND):
+			listDel = "absent"
+		default:
+			listLeft, listDel = 1, lerr.Error()
+			t.Errorf("deleting the ProfileList entry of %s after DeleteProfileW failed (%v): %v", sid, err, lerr)
+		}
+	}
+	gone := folder == ""
+	if folder != "" {
+		if _, serr := os.Stat(folder); errors.Is(serr, os.ErrNotExist) {
+			gone = true
+		}
+	}
+	t.Logf("probe profile sid=%q folder=%q size_mb=%d killed=%d profile_deleted=%q profile_fallback=%d profile_list_entry_left=%d profile_list_delete=%q",
+		sid, folder, mb, killed, errString(err), fallback, listLeft, listDel)
+	if !gone {
+		t.Errorf("profile %s (%s) still present after DeleteProfileW (%v) and fallback remove", sid, folder, err)
 	}
 }
 
@@ -877,7 +920,10 @@ func removeService(t *testing.T, m *mgr.Mgr, s *mgr.Service, name, sid string) {
 		}
 	}
 	if err := tryDeleteProfile(sid, 10*time.Second); err != nil {
-		t.Logf("the profile of %s (%s) is left behind: %v", name, sid, err)
+		t.Logf("the profile of %s (%s) is left behind for now, retried after the tests: %v", name, sid, err)
+		leftProfilesMu.Lock()
+		leftProfiles = append(leftProfiles, sid)
+		leftProfilesMu.Unlock()
 	}
 }
 
