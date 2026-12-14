@@ -49,14 +49,21 @@ func TestRunUninstall(t *testing.T) {
 			out: "The service answered: Forgotten.\nEnded 2 processes of the run accounts.\nRemoved the service vettid-agent-work.\nUninstalled the connector for pairing work."},
 		{name: "stopped", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrUninstallStopped),
-			out: "Nothing was removed: the connector is still installed, and the vault still lists the agent.", eout: "confirmed stopped"},
+			out: "Nothing was removed: the connector is still installed, and the vault still lists the agent. Once the reason is dealt with, run uninstall again.\n", eout: "confirmed stopped"},
+		{name: "stopped at forget", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: %w: no answer", installer.ErrUninstallStopped, installer.ErrKeysNotDeleted),
+			out: "run uninstall again; or run it with --keys-overwrite"},
+		{name: "stopped after forget", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Uninstalled{Forgotten: true, Disabled: true},
+			err: fmt.Errorf("%w: the run accounts' processes could not all be confirmed ended (x)", installer.ErrUninstallStopped),
+			out: "The service deleted the pairing's keys and state, and its start is disabled; nothing else was removed yet. The vault still lists the agent: remove it in the VettID app. Once the reason is dealt with, run uninstall again to remove the rest."},
 		{name: "overwritten", args: []string{"--name", "work", "--yes", "--keys-overwrite"}, elevated: true, calls: 1, code: 0,
 			u:   installer.Uninstalled{NotForgotten: "its service is not there", Overwritten: true},
 			out: "The service did not delete the pairing's keys (its service is not there).\nThe pairing's keys and state were overwritten by this uninstall, not deleted by the service.\nUninstalled the connector for pairing work. The vault still lists the agent: remove it in the VettID app."},
 		{name: "left", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
 			u:   installer.Uninstalled{Left: []string{"the service vettid-agent-work (access denied)"}, Later: []string{`C:\PF\VettID\work`}},
 			err: installer.ErrUninstallLeft,
-			out: `C:\PF\VettID\work is removed when the computer restarts`, eout: "  the service vettid-agent-work (access denied)"},
+			out: "C:\\PF\\VettID\\work is removed when the computer restarts (it is in use).\nInstalling pairing work again waits until then.", eout: "  the service vettid-agent-work (access denied)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			calls := fakeUninstallCmd(t, c.elevated, c.answer, c.u, c.err)

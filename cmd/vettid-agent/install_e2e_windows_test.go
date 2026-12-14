@@ -514,7 +514,9 @@ func TestInstallEndToEnd(t *testing.T) {
 	})
 
 	// Last: the uninstaller removes everything the install made. The
-	// service is started first, so forget reaches it running.
+	// service is left stopped and disabled first, as an uninstall that
+	// stopped after its forget leaves it: this one sets it to start on
+	// demand for its forget, which starts it.
 	t.Run("uninstall removes it all", func(t *testing.T) {
 		var sids []*windows.SID
 		for slot := 1; slot <= runner.Slots; slot++ {
@@ -524,10 +526,10 @@ func TestInstallEndToEnd(t *testing.T) {
 			}
 			sids = append(sids, sid)
 		}
-		if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
-			t.Fatalf("start: %v", err)
+		stopService(t, s)
+		if err := windows.ChangeServiceConfig(s.Handle, windows.SERVICE_NO_CHANGE, windows.SERVICE_DISABLED, windows.SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil); err != nil {
+			t.Fatalf("disabling it: %v", err)
 		}
-		waitRunning(t, s)
 		// The test's own handle is closed, as the service is deleted only
 		// once no one holds it open (and its account's profile only after).
 		s.Close()

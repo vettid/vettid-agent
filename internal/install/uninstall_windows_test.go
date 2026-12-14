@@ -22,11 +22,14 @@ import (
 // over a program folder and a configuration file in temporary folders.
 type fakeUninstall struct {
 	log                                           []string
-	exists, hasEvent                              bool
+	exists, hasEvent, disabled, forgetMakesState  bool
 	forgetErr, stopErr, sweepErr, denyErr, delErr error
+	checkErr, stateErr                            error
 	sids                                          map[int]*windows.SID
 	pf, cfg                                       string
 }
+
+func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
 
 func newFakeUninstall(t *testing.T) *fakeUninstall {
 	t.Helper()
@@ -59,10 +62,14 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		save(func() { installLock, knownFolder, configPath, serviceExists, eventSourceExists = a, b, c, d, e })
 	}
 	{
-		a, b, c, d, e := runnerLocalSID, runnerRemove, taskDenyRemove, serviceDisableStop, serviceDelete
+		a, b, c, d, e := runnerLocalSID, runnerRemove, taskDenyRemove, serviceDisable, serviceDelete
 		save(func() {
-			runnerLocalSID, runnerRemove, taskDenyRemove, serviceDisableStop, serviceDelete = a, b, c, d, e
+			runnerLocalSID, runnerRemove, taskDenyRemove, serviceDisable, serviceDelete = a, b, c, d, e
 		})
+	}
+	{
+		a, b, c := serviceCheck, serviceEnable, serviceStopConfirm
+		save(func() { serviceCheck, serviceEnable, serviceStopConfirm = a, b, c })
 	}
 	{
 		a, b, c, d, e, g := sweepRunners, serviceRights, eventSourceRemove, stateRemove, agentFolderRevoke, profileDelete
@@ -96,7 +103,23 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		s := f.sids[slot]
 		return s, s != nil, nil
 	}
-	serviceDisableStop = func(string) error { logf("stop"); return f.stopErr }
+	serviceCheck = func(name, n string) error {
+		logf("check")
+		if name != "vettid-agent-work" || n != "work" {
+			t.Errorf("checked %s for %s", name, n)
+		}
+		return f.checkErr
+	}
+	serviceEnable = func(string) (bool, error) {
+		if !f.disabled {
+			return false, nil
+		}
+		logf("enable")
+		f.disabled = false
+		return true, nil
+	}
+	serviceDisable = func(string) error { logf("disable"); f.disabled = true; return nil }
+	serviceStopConfirm = func(string) error { logf("stop"); return f.stopErr }
 	sweepRunners = func(_ string, sids map[int]*windows.SID) (int, error) {
 		logf("sweep %d", len(sids))
 		return 1, f.sweepErr
@@ -127,7 +150,10 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		if owner.String() != channel.ServiceSID("vettid-agent-work") {
 			t.Errorf("the state folder checked against %v, not the service's SID", owner)
 		}
-		return nil
+		if f.stateErr != nil {
+			return f.stateErr
+		}
+		return os.RemoveAll(f.state())
 	}
 	agentFolderRevoke = func(string) error { logf("revoke"); return nil }
 	profileDelete = func(string, *windows.SID, time.Duration) error { logf("profile"); return nil }
@@ -136,6 +162,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 
 func (f *fakeUninstall) forget(string) (string, error) {
 	f.log = append(f.log, "forget")
+	if f.forgetMakesState {
+		_ = os.Mkdir(f.state(), 0o755)
+	}
 	return "Forgotten.", f.forgetErr
 }
 
@@ -150,7 +179,7 @@ func TestUninstallOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
 	}
-	want := "lock forget stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	want := "lock check forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("steps\n got %s\nwant %s", got, want)
 	}
@@ -165,7 +194,8 @@ func TestUninstallOrder(t *testing.T) {
 	}
 }
 
-// A state folder is removed after the service, never before forget.
+// A state folder is removed after forget, the stop and the sweep, and
+// before the accounts and the service.
 func TestUninstallState(t *testing.T) {
 	f := newFakeUninstall(t)
 	if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
@@ -174,7 +204,7 @@ func TestUninstallState(t *testing.T) {
 	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(f.log, " "); !strings.Contains(got, "forget stop") || !strings.Contains(got, "event state revoke") {
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "forget disable stop sweep 2 state undeny 1") {
 		t.Errorf("steps: %s", got)
 	}
 
@@ -202,9 +232,9 @@ func TestUninstallStops(t *testing.T) {
 		steps string
 		says  string
 	}{
-		{"forget", func(f *fakeUninstall) { f.forgetErr = errors.New("no answer") }, "lock forget unlock", "deleted the pairing's keys"},
-		{"stop", func(f *fakeUninstall) { f.stopErr = errors.New("still running") }, "lock forget stop unlock", "confirmed stopped"},
-		{"sweep", func(f *fakeUninstall) { f.sweepErr = errors.New("process 7 not ended") }, "lock forget stop sweep 2 unlock", "process 7"},
+		{"forget", func(f *fakeUninstall) { f.forgetErr = errors.New("no answer") }, "lock check forget unlock", "deleted the pairing's keys"},
+		{"stop", func(f *fakeUninstall) { f.stopErr = errors.New("still running") }, "lock check forget disable stop unlock", "confirmed stopped"},
+		{"sweep", func(f *fakeUninstall) { f.sweepErr = errors.New("process 7 not ended") }, "lock check forget disable stop sweep 2 unlock", "process 7"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeUninstall(t)
@@ -236,7 +266,7 @@ func TestUninstallLeft(t *testing.T) {
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	want := "lock forget stop sweep 2 undeny 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	want := "lock check forget disable stop sweep 2 undeny 1 undeny 2 remove 2 rights delete event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("steps\n got %s\nwant %s", got, want)
 	}
@@ -354,9 +384,9 @@ func TestUninstallKeysOverwrite(t *testing.T) {
 		reason string
 	}{
 		{"forget fails", func(f *fakeUninstall) { f.forgetErr = errors.New("no answer") },
-			"lock forget stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event state-overwrite revoke profile unlock", "no answer"},
+			"lock check forget disable stop sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock", "no answer"},
 		{"no service", func(f *fakeUninstall) { f.exists = false },
-			"lock sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights event state-overwrite revoke profile unlock", "its service is not there"},
+			"lock sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights event revoke profile unlock", "its service is not there"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeUninstall(t)
@@ -382,7 +412,7 @@ func TestUninstallKeysOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
-	if err != nil || u.Overwritten || u.NotForgotten != "" || !strings.Contains(strings.Join(f.log, " "), " state revoke") {
+	if err != nil || u.Overwritten || u.NotForgotten != "" || !strings.Contains(strings.Join(f.log, " "), " sweep 2 state undeny") {
 		t.Errorf("forgotten: %v, Overwritten %v, %q, steps %v", err, u.Overwritten, u.NotForgotten, f.log)
 	}
 	// The stop and the sweep still stop it.
@@ -452,10 +482,157 @@ func TestRemoveTreeOverwrite(t *testing.T) {
 	if err := os.Link(outside, filepath.Join(tree2, "link.bin")); err != nil {
 		t.Fatal(err)
 	}
+	// Beside it, a plain file: overwritten and removed all the same.
+	other := filepath.Join(tree2, "z-state.bin")
+	if err := os.WriteFile(other, secret, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	op, _ := windows.UTF16PtrFromString(other)
+	kept2, err := windows.CreateFile(op, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(kept2)
 	if err := removeTree(tree2, owner, true); err == nil || !strings.Contains(err.Error(), "2 names") {
 		t.Errorf("a hard link: %v", err)
 	}
 	if b, err := os.ReadFile(outside); err != nil || !bytes.Equal(b, secret) {
 		t.Errorf("the other name's file was changed: %q, %v", b, err)
 	}
+	if _, err := os.Lstat(filepath.Join(tree2, "link.bin")); err != nil {
+		t.Errorf("the hard link's name: %v", err)
+	}
+	if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the plain file beside it: %v", err)
+	}
+	if _, err := windows.Seek(kept2, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.ReadFile(kept2, got, &n, nil); err != nil || !bytes.Equal(got[:n], make([]byte, n)) || int(n) != len(secret) {
+		t.Errorf("the plain file beside it was not overwritten: %q, %v", got[:n], err)
+	}
+}
+
+// A rerun after a stop at the sweep: the first run left the service
+// disabled; the rerun sets it to start on demand for forget, and goes
+// through.
+func TestUninstallRerun(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.sweepErr = errors.New("process 7 not ended")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || errors.Is(err, ErrKeysNotDeleted) || !u.Forgotten || !u.Disabled {
+		t.Fatalf("first run: %v, Forgotten %v, Disabled %v", err, u.Forgotten, u.Disabled)
+	}
+	f.log, f.sweepErr = nil, nil
+	u, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if err != nil {
+		t.Fatalf("rerun: %v (left %v)", err, u.Left)
+	}
+	want := "lock check enable forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
+	}
+
+	// A forget that fails after the start was enabled for it: disabled
+	// again, and the stop says the keys are why.
+	f = newFakeUninstall(t)
+	f.disabled, f.forgetErr = true, errors.New("no answer")
+	_, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrKeysNotDeleted) {
+		t.Errorf("forget failed: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check enable forget disable unlock" || !f.disabled {
+		t.Errorf("forget failed: steps %s, disabled %v", got, f.disabled)
+	}
+}
+
+// A state folder that can't be removed keeps the service and what it
+// needs to start, for a rerun's forget; the accounts go. The rerun
+// finishes.
+func TestUninstallStateKept(t *testing.T) {
+	f := newFakeUninstall(t)
+	if err := os.Mkdir(f.state(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.stateErr = errors.New("a file refused")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	want := "lock check forget disable stop sweep 2 state undeny 1 remove 1 undeny 2 remove 2 unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	if left := strings.Join(u.Left, "\n"); !strings.Contains(left, "a file refused") || !strings.Contains(left, "kept, disabled, so that uninstall can be run again") {
+		t.Errorf("left:\n%s", left)
+	}
+	if !f.programThere() {
+		t.Error("the program folder was removed")
+	}
+	if _, err := os.Lstat(f.cfg); err != nil {
+		t.Errorf("the configuration file: %v", err)
+	}
+	f.log, f.stateErr = nil, nil
+	f.sids = map[int]*windows.SID{}
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatalf("rerun: %v (left %v)", err, u.Left)
+	}
+	want = "lock check enable forget disable stop state rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
+	}
+}
+
+// A state folder made by forget's own start is looked up again, and
+// removed.
+func TestUninstallStateFromForget(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.forgetMakesState = true
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 state undeny 1") {
+		t.Errorf("steps: %s", got)
+	}
+	if _, err := os.Lstat(f.state()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the state folder: %v", err)
+	}
+}
+
+// A service of the name that is not install's is not touched.
+func TestUninstallServiceNotOurs(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.checkErr = errors.New(`it runs "C:\other.exe"`)
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "not as install makes it") {
+		t.Errorf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check unlock" {
+		t.Errorf("steps: %s", got)
+	}
+}
+
+// A link in place of the program folder is not followed.
+func TestUninstallProgramFolderLink(t *testing.T) {
+	f := newFakeUninstall(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	target := t.TempDir()
+	keep := filepath.Join(target, programName)
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", dir, target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) || !strings.Contains(strings.Join(u.Left, "\n"), "is a link, so nothing in it was touched") {
+		t.Errorf("Uninstall: %v, left %v", err, u.Left)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("the link's target was changed: %v", err)
+	}
+	os.Remove(dir)
 }

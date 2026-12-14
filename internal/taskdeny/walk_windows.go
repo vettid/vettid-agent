@@ -22,10 +22,11 @@ type item struct {
 	h    windows.Handle
 }
 
-// The rights each walk's open asks for: to read the list and to list a
-// folder (FILE_READ_DATA on a file); with write, to change the list.
+// The rights each walk's open asks for: to read the list; with write, to
+// change it. A folder is listed through a handle reopened from its own
+// with the list right (listUnder), so no file is opened to read its data.
 const (
-	readRights  = windows.READ_CONTROL | windows.SYNCHRONIZE | windows.FILE_READ_ATTRIBUTES | windows.FILE_LIST_DIRECTORY
+	readRights  = windows.READ_CONTROL | windows.SYNCHRONIZE | windows.FILE_READ_ATTRIBUTES
 	writeRights = readRights | windows.WRITE_DAC
 )
 
@@ -63,7 +64,16 @@ func walkHeld(root string, write bool, fn func(it item) error) error {
 	return visitUnder(rh, root, rights, fn)
 }
 
-func visitUnder(dh windows.Handle, dirPath string, rights uint32, fn func(it item) error) error {
+// visitUnder visits what is in the folder held open as h. It lists and
+// opens through a handle reopened from h with the list right: an open of
+// the empty name relative to h, the same folder, never its name looked up
+// again.
+func visitUnder(h windows.Handle, dirPath string, rights uint32, fn func(it item) error) error {
+	dh, err := openChild(h, "", windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE|windows.SYNCHRONIZE)
+	if err != nil {
+		return fmt.Errorf("opening the task folder %s to list it: %w", dirPath, err)
+	}
+	defer windows.CloseHandle(dh)
 	names, err := listNames(dh)
 	if err != nil {
 		return fmt.Errorf("listing the task folder %s: %w", dirPath, err)

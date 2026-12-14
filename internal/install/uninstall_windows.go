@@ -43,6 +43,11 @@ type Uninstalled struct {
 	Service string
 	// Forgot is the service's answer to forget, when it was asked.
 	Forgot string
+	// Forgotten: the service confirmed it deleted the keys and state (or
+	// held none).
+	Forgotten bool
+	// Disabled: the service's start was set to disabled.
+	Disabled bool
 	// NotForgotten is why the service did not delete the keys, when it
 	// did not and KeysOverwrite went on without it.
 	NotForgotten string
@@ -67,13 +72,21 @@ type Uninstalled struct {
 // tries again.
 var ErrUninstallStopped = errors.New("the connector was not uninstalled, and nothing was removed")
 
+// ErrKeysNotDeleted: the uninstall stopped because the pairing's keys
+// could not be confirmed deleted by its service (with
+// ErrUninstallStopped); KeysOverwrite goes on instead.
+var ErrKeysNotDeleted = errors.New("the pairing's keys were not deleted")
+
 // ErrUninstallLeft: the uninstall went through, but some things could not
 // be removed (Uninstalled.Left).
 var ErrUninstallLeft = errors.New("the connector was uninstalled, but some of what it made could not be removed")
 
 // Test seams for Uninstall, the real calls outside tests.
 var (
-	serviceDisableStop = realServiceDisableStop
+	serviceCheck       = realServiceCheck
+	serviceEnable      = realServiceEnable
+	serviceDisable     = realServiceDisable
+	serviceStopConfirm = realServiceStopConfirm
 	serviceDelete      = realServiceDelete
 	sweepRunners       = realSweepRunners
 	serviceRights      = runner.RemoveAllRights
@@ -87,26 +100,33 @@ var (
 // Uninstall removes what Install made for pairing o.Name, under the
 // install lock, in this order (AGENT-PLAN A5.5):
 //
+//  0. a service of the name is checked to be the one install makes (its
+//     program and account), or nothing is touched;
 //  1. the pairing's keys and state, deleted by its service (o.Forget),
-//     which alone can open them;
+//     which alone can open them; a service an earlier uninstall disabled
+//     is set to start on demand for it;
 //  2. the service's start disabled, so the member's agent can't start it
 //     again, then the service stopped, and confirmed stopped;
 //  3. the runner accounts' processes, ended and confirmed ended (the
 //     sweep);
-//  4. each runner account's scheduled-task deny entries, then the account,
+//  4. the state folder, looked up again, removed without following a link
+//     (overwritten first if the service did not delete the keys);
+//  5. each runner account's scheduled-task deny entries, then the account,
 //     by the SID it has;
-//  5. the service account's rights, then the service, then its event
+//  6. the service account's rights, then the service, then its event
 //     source;
-//  6. what is left of the state folder, without following a link;
 //  7. the service's entry on the agent folder, the configuration file and
 //     the program folder;
 //  8. the service account's profile, which Windows may hold for a while
-//     after the service stopped.
+//     after the service is deleted.
 //
-// If 1, 2 or 3 does not happen, nothing is removed (ErrUninstallStopped):
-// a runner's deny entries stay while one of its processes may run, and
-// the state stays while its keys are not known to be deleted. From 4 on,
-// a failure is reported and the uninstall goes on (ErrUninstallLeft).
+// If 0 to 3 do not happen, nothing more is removed (ErrUninstallStopped;
+// with ErrKeysNotDeleted when the keys were the reason): a runner's deny
+// entries stay while one of its processes may run, and the state stays
+// while its keys are not known to be deleted. From 4 on, a failure is
+// reported and the uninstall goes on (ErrUninstallLeft), but a state
+// folder that can't be removed keeps the service and what it needs to
+// start, so that running uninstall again can ask it to forget again.
 func Uninstall(o UninstallOptions) (Uninstalled, error) {
 	u := Uninstalled{Service: channel.ServiceName(o.Name)}
 	if !channel.ValidName(o.Name) {
@@ -145,6 +165,9 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	stop := func(format string, a ...any) error {
 		return fmt.Errorf("%w: %s", ErrUninstallStopped, fmt.Sprintf(format, a...))
 	}
+	stopKeys := func(format string, a ...any) error {
+		return fmt.Errorf("%w: %w: %s", ErrUninstallStopped, ErrKeysNotDeleted, fmt.Sprintf(format, a...))
+	}
 	agentDir := filepath.Dir(cfg)
 	state := filepath.Join(agentDir, n)
 	svcSID, err := windows.StringToSid(channel.ServiceSID(u.Service))
@@ -155,36 +178,56 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err != nil {
 		return stop("whether the service %s is there could not be read: %v", u.Service, err)
 	}
-	_, serr := os.Lstat(state)
-	if serr != nil && !errors.Is(serr, os.ErrNotExist) {
-		return stop("whether the state folder %s is there could not be read: %v", state, serr)
+	hasState, err := stateThere(state)
+	if err != nil {
+		return stop("%v", err)
 	}
-	hasState := serr == nil
+	// A service of the name that is not the one install makes (its
+	// program or its account differs) is not touched.
+	if exists {
+		if err := serviceCheck(u.Service, n); err != nil {
+			return stop("the service %s is not as install makes it (%v), so nothing was touched", u.Service, err)
+		}
+	}
 
 	// 1. The keys, deleted by the service that holds them; with
-	// KeysOverwrite, overwritten by this uninstall if it can't.
-	forgotten := !hasState
+	// KeysOverwrite, overwritten by this uninstall if it can't. A service
+	// an earlier uninstall left disabled is set to start on demand for
+	// forget, and disabled again if the uninstall stops here.
 	switch {
 	case exists:
+		enabled, err := serviceEnable(u.Service)
+		if err != nil {
+			return stop("the service's start could not be enabled for forget (%v)", err)
+		}
 		answer, err := o.Forget(n)
 		u.Forgot = answer
 		switch {
 		case err == nil:
-			forgotten = true
+			u.Forgotten = true
 		case !o.KeysOverwrite:
-			return stop("the service could not be confirmed to have deleted the pairing's keys and state (%v)", err)
+			if enabled {
+				if derr := serviceDisable(u.Service); derr != nil {
+					return stopKeys("the service could not be confirmed to have deleted the pairing's keys and state (%v); and its start, enabled for forget, could not be disabled again (%v)", err, derr)
+				}
+			}
+			return stopKeys("the service could not be confirmed to have deleted the pairing's keys and state (%v)", err)
 		default:
 			u.NotForgotten = err.Error()
 		}
 	case hasState && !o.KeysOverwrite:
-		return stop("the state folder %s is there but its service is not, so nothing can delete the pairing's keys in it", state)
+		return stopKeys("the state folder %s is there but its service is not, so nothing can delete the pairing's keys in it", state)
 	case hasState:
 		u.NotForgotten = "its service is not there"
 	}
 
 	// 2. The service: not to be started again, and stopped.
 	if exists {
-		if err := serviceDisableStop(u.Service); err != nil {
+		if err := serviceDisable(u.Service); err != nil {
+			return stop("the service's start could not be disabled (%v)", err)
+		}
+		u.Disabled = true
+		if err := serviceStopConfirm(u.Service); err != nil {
 			return stop("the service could not be confirmed stopped (%v)", err)
 		}
 	}
@@ -212,7 +255,29 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	left := func(what string, err error) { u.Left = append(u.Left, fmt.Sprintf("%s (%v)", what, err)) }
 	done := func(what string) { u.Removed = append(u.Removed, what) }
 
-	// 4. Each runner: its deny entries, then the account. An account
+	// 4. The state folder, looked up again (forget's own start may have
+	// made it), while the service is still there: if it can't be removed,
+	// the service is kept, so a later uninstall can forget again.
+	stateKept := false
+	if there, err := stateThere(state); err != nil {
+		left("the state folder "+state, err)
+		stateKept = true
+	} else if there {
+		overwrite := !u.Forgotten
+		switch err := stateRemove(state, svcSID, overwrite); {
+		case err != nil && overwrite:
+			left("the state folder "+state+", whose keys may not all be overwritten", err)
+			stateKept = true
+		case err != nil:
+			left("the state folder "+state, err)
+			stateKept = true
+		default:
+			u.Overwritten = overwrite
+			done("the state folder " + state)
+		}
+	}
+
+	// 5. Each runner: its deny entries, then the account. An account
 	// whose entries could not all be taken off is kept with them.
 	for slot := 1; slot <= runner.Slots; slot++ {
 		sid := sids[slot]
@@ -232,7 +297,17 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		done("the run account " + name)
 	}
 
-	// 5. The service account's rights, the service, its event source.
+	if stateKept {
+		// What the service needs to start again, for a later uninstall's
+		// forget: its rights, the service, its event source, the agent
+		// folder's entry, its configuration and its program.
+		if exists {
+			left("the service "+u.Service+", its rights, event source, configuration and program", errors.New("kept, disabled, so that uninstall can be run again once the state folder can be removed"))
+		}
+		return nil
+	}
+
+	// 6. The service account's rights, the service, its event source.
 	if err := serviceRights(svcSID); err != nil {
 		left("the service account's rights", err)
 	}
@@ -250,20 +325,6 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			left("the event source "+u.Service, err)
 		} else {
 			done("the event source " + u.Service)
-		}
-	}
-
-	// 6. What forget left of the state folder.
-	if hasState {
-		overwrite := !forgotten
-		switch err := stateRemove(state, svcSID, overwrite); {
-		case err != nil && overwrite:
-			left("the state folder "+state+", whose keys may not all be overwritten", err)
-		case err != nil:
-			left("the state folder "+state, err)
-		default:
-			u.Overwritten = overwrite
-			done("the state folder " + state)
 		}
 	}
 
@@ -290,6 +351,19 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	return nil
 }
 
+// stateThere says whether the state folder's name is there (as itself,
+// a link included: the removal refuses one).
+func stateThere(state string) (bool, error) {
+	_, err := os.Lstat(state)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	}
+	return false, fmt.Errorf("whether the state folder %s is there could not be read: %v", state, err)
+}
+
 // inUse: a folder not removed because something else is in it or holds
 // it, which is not this pairing's to remove.
 func inUse(err error) bool {
@@ -309,6 +383,14 @@ func removeProgramFolder(n string, u *Uninstalled) {
 	dir := filepath.Join(pf, "VettID", n)
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return
+	}
+	// A link in place of the folder, or of VettID above it, is not
+	// followed: nothing in it is touched.
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		if err := notLink(d); err != nil {
+			u.Left = append(u.Left, fmt.Sprintf("the program folder %s (%v, so nothing in it was touched)", dir, err))
+			return
+		}
 	}
 	later := false
 	for _, f := range []string{programName, launcherName} {
@@ -343,6 +425,25 @@ func removeProgramFolder(n string, u *Uninstalled) {
 	}
 }
 
+// notLink checks that path is a folder and not a link (a reparse point).
+func notLink(path string) error {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	a, err := windows.GetFileAttributes(p)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if a&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("%s is a link", path)
+	}
+	if a&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return fmt.Errorf("%s is not a folder", path)
+	}
+	return nil
+}
+
 // removeAtRestart has Windows remove path at the next restart.
 func removeAtRestart(path string) error {
 	p, err := windows.UTF16PtrFromString(path)
@@ -352,31 +453,91 @@ func removeAtRestart(path string) error {
 	return windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
 }
 
-// realServiceDisableStop sets the service's start to disabled, so nobody
-// starts it again (the member may start it, but not change it), then
-// stops it and waits until the service manager reports it stopped.
-func realServiceDisableStop(name string) error {
-	m, err := mgr.Connect()
+// openService opens the service name for access, for f.
+func openService(name string, access uint32, f func(h windows.Handle) error) error {
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return fmt.Errorf("the service manager: %w", err)
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(name)
+	defer windows.CloseServiceHandle(scm)
+	p, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	h, err := windows.OpenService(scm, p, access)
 	if err != nil {
 		return fmt.Errorf("opening it: %w", err)
 	}
-	defer s.Close()
-	c, err := s.Config()
+	defer windows.CloseServiceHandle(h)
+	return f(h)
+}
+
+// realServiceCheck checks that the service runs the program install
+// puts in the pairing's program folder, as install writes its command
+// line, in its own virtual account.
+func realServiceCheck(name, n string) error {
+	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
 	if err != nil {
-		return fmt.Errorf("reading its configuration: %w", err)
+		return fmt.Errorf("the Program Files folder: %w", err)
 	}
-	if c.StartType != mgr.StartDisabled {
-		c.StartType = mgr.StartDisabled
-		if err := s.UpdateConfig(c); err != nil {
-			return fmt.Errorf("disabling its start: %w", err)
+	want := `"` + filepath.Join(pf, "VettID", n, programName) + `" service --name ` + n
+	return openService(name, windows.SERVICE_QUERY_CONFIG, func(h windows.Handle) error {
+		s := &mgr.Service{Name: name, Handle: h}
+		c, err := s.Config()
+		if err != nil {
+			return fmt.Errorf("reading its configuration: %w", err)
 		}
-	}
-	return stopStarted(s)
+		if c.BinaryPathName != want {
+			return fmt.Errorf("it runs %s, not %s", c.BinaryPathName, want)
+		}
+		if c.ServiceStartName != `NT SERVICE\`+name {
+			return fmt.Errorf("it runs as %s, not NT SERVICE\\%s", c.ServiceStartName, name)
+		}
+		return nil
+	})
+}
+
+// setStartType changes only the service's start type.
+func setStartType(h windows.Handle, t uint32) error {
+	return windows.ChangeServiceConfig(h, windows.SERVICE_NO_CHANGE, t, windows.SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil)
+}
+
+// realServiceEnable sets a disabled service to start on demand, as
+// install makes it, and says whether it did.
+func realServiceEnable(name string) (bool, error) {
+	changed := false
+	err := openService(name, windows.SERVICE_QUERY_CONFIG|windows.SERVICE_CHANGE_CONFIG, func(h windows.Handle) error {
+		s := &mgr.Service{Name: name, Handle: h}
+		c, err := s.Config()
+		if err != nil {
+			return fmt.Errorf("reading its configuration: %w", err)
+		}
+		if c.StartType != mgr.StartDisabled {
+			return nil
+		}
+		if err := setStartType(h, windows.SERVICE_DEMAND_START); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	return changed, err
+}
+
+// realServiceDisable sets the service's start to disabled, so nobody
+// starts it again (the member may start it, but not change it).
+func realServiceDisable(name string) error {
+	return openService(name, windows.SERVICE_CHANGE_CONFIG, func(h windows.Handle) error {
+		return setStartType(h, windows.SERVICE_DISABLED)
+	})
+}
+
+// realServiceStopConfirm stops the service and waits until the service
+// manager reports it stopped.
+func realServiceStopConfirm(name string) error {
+	return openService(name, windows.SERVICE_STOP|windows.SERVICE_QUERY_STATUS, func(h windows.Handle) error {
+		return stopStarted(&mgr.Service{Name: name, Handle: h})
+	})
 }
 
 // realServiceDelete deletes the service, which the service manager
@@ -517,7 +678,7 @@ func removeTree(root string, owner *windows.SID, overwrite bool) error {
 		if err != nil {
 			return err
 		}
-		h, err := windows.CreateFile(p, windows.DELETE|windows.READ_CONTROL|windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		h, err := windows.CreateFile(p, windows.DELETE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
 			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
@@ -564,6 +725,9 @@ func ownFolder(h windows.Handle, owner *windows.SID) error {
 const maxDepth = 32
 
 // removeOpen empties h if it is a folder and not a link, then deletes it.
+// It goes on past an entry it can't remove (or, with overwrite, can't
+// overwrite), and returns them all; a folder left not empty is not
+// deleted.
 func removeOpen(h windows.Handle, path string, depth int, overwrite bool) error {
 	var fi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
@@ -573,21 +737,25 @@ func removeOpen(h windows.Handle, path string, depth int, overwrite bool) error 
 		if depth >= maxDepth {
 			return fmt.Errorf("%s: more than %d folders deep", path, maxDepth)
 		}
-		names, err := listFolder(h)
+		names, err := listOpen(h)
 		if err != nil {
 			return fmt.Errorf("listing %s: %w", path, err)
 		}
+		var errs []error
 		for _, name := range names {
 			cp := filepath.Join(path, name)
 			ch, err := openRelative(h, name)
 			if err != nil {
-				return fmt.Errorf("opening %s: %w", cp, err)
+				errs = append(errs, fmt.Errorf("opening %s: %w", cp, err))
+				continue
 			}
-			err = removeOpen(ch, cp, depth+1, overwrite)
+			if err := removeOpen(ch, cp, depth+1, overwrite); err != nil {
+				errs = append(errs, err)
+			}
 			windows.CloseHandle(ch)
-			if err != nil {
-				return err
-			}
+		}
+		if len(errs) > 0 {
+			return errors.Join(errs...)
 		}
 	}
 	if overwrite && fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
@@ -656,9 +824,28 @@ func zeroFile(h windows.Handle, attrs uint32, size int64) error {
 	return windows.FlushFileBuffers(h)
 }
 
-// openRelative opens name in the folder dh as itself, to list, overwrite
-// and delete it, with backup intent.
+// listOpen lists the folder h through a handle reopened from it with the
+// list right (an open of the empty name relative to h: the same folder):
+// only a folder is opened to be listed.
+func listOpen(h windows.Handle) ([]string, error) {
+	lh, err := openRelativeAs(h, "", windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE)
+	if err != nil {
+		return nil, fmt.Errorf("opening it to list: %w", err)
+	}
+	defer windows.CloseHandle(lh)
+	return listFolder(lh)
+}
+
+// openRelative opens name in the folder dh as itself, to read its
+// attributes, change them and delete it, with backup intent (listing and
+// overwriting reopen it).
 func openRelative(dh windows.Handle, name string) (windows.Handle, error) {
+	return openRelativeAs(dh, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
+}
+
+// openRelativeAs opens name in the folder dh (dh itself for "") as
+// itself, with rights and backup intent.
+func openRelativeAs(dh windows.Handle, name string, rights uint32) (windows.Handle, error) {
 	n, err := windows.NewNTUnicodeString(name)
 	if err != nil {
 		return 0, err
@@ -667,7 +854,7 @@ func openRelative(dh windows.Handle, name string) (windows.Handle, error) {
 	oa.Length = uint32(unsafe.Sizeof(oa))
 	var h windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&h, windows.DELETE|windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, &oa, &iosb, nil, 0,
+	err = windows.NtCreateFile(&h, rights, &oa, &iosb, nil, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
 		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 	if err != nil {

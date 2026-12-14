@@ -123,7 +123,19 @@ The vault is not told: remove the agent in the VettID app as well.
 	}
 	if errors.Is(err, installer.ErrUninstallStopped) {
 		fmt.Fprintf(stderr, "vettid-agent uninstall: %v\n", err)
-		fmt.Fprintln(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent. Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on.")
+		switch {
+		case u.Forgotten:
+			// Forget done, then a later step stopped it.
+			disabled := ""
+			if u.Disabled {
+				disabled = ", and its start is disabled"
+			}
+			fmt.Fprintf(stdout, "The service deleted the pairing's keys and state%s; nothing else was removed yet. The vault still lists the agent: remove it in the VettID app. Once the reason is dealt with, run uninstall again to remove the rest.\n", disabled)
+		case errors.Is(err, installer.ErrKeysNotDeleted):
+			fmt.Fprintln(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent. Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on.")
+		default:
+			fmt.Fprintln(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent. Once the reason is dealt with, run uninstall again.")
+		}
 		return 1
 	}
 	if u.NotForgotten != "" {
@@ -137,6 +149,9 @@ The vault is not told: remove the agent in the VettID app as well.
 	}
 	for _, l := range u.Later {
 		fmt.Fprintf(stdout, "%s is removed when the computer restarts (it is in use).\n", l)
+	}
+	if len(u.Later) > 0 {
+		fmt.Fprintf(stdout, "Installing pairing %s again waits until then.\n", *name)
 	}
 	if u.Overwritten {
 		fmt.Fprintln(stdout, "The pairing's keys and state were overwritten by this uninstall, not deleted by the service.")
