@@ -428,7 +428,7 @@ jobs:
           go build -buildvcs=false -ldflags -H=windowsgui -o "$RUNNER_TEMP/vettid-agent-launcher-e2e.exe" ./cmd/vettid-agent-launcher
           VETTID_AGENT_TEST_SERVICE_BINARY="$RUNNER_TEMP/vettid-agent-e2e.exe" \
           VETTID_AGENT_TEST_LAUNCHER_BINARY="$RUNNER_TEMP/vettid-agent-launcher-e2e.exe" \
-            go test -count=1 -v -tags runtest -run 'TestServiceEndToEnd$|TestInstallEndToEnd$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/service-e2e.txt"
+            go test -count=1 -v -timeout 30m -tags runtest -run 'TestServiceEndToEnd$|TestInstallEndToEnd$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/service-e2e.txt"
           for t in "another_user_can't_start_it" started_on_demand_by_the_member "the_member's_tools:_not_paired,_from_the_service" \
                    another_user_is_refused_at_the_channel an_elevated_administrator_gets_status \
                    "the_member_can't_reach_the_state_folder_or_the_process" it_stops_when_idle a_crash_restarts_it \

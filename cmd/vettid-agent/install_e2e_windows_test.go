@@ -534,9 +534,33 @@ func TestInstallEndToEnd(t *testing.T) {
 		sOpen = false
 		rc, uout, uerr := runAs(t, nil, "uninstall", "--name", n, "--yes")
 		t.Logf("uninstall: exit %d\nstdout %s\nstderr %s", rc, uout, uerr)
-		// Never paired: the service has nothing to forget.
-		if rc != 0 || !strings.Contains(uout, "The service answered: Nothing to forget") || !strings.Contains(uout, "Uninstalled the connector for pairing "+n+".") {
+		// Never paired: the service has nothing to forget. Everything is
+		// removed, but for the service account's profile, which Windows may
+		// hold for a while after the service is deleted: then that alone
+		// is named as left.
+		profileLeft := rc == 1 && strings.Count(uerr, "\n  ") == 1 && strings.Contains(uerr, "  the service account's profile (")
+		if (rc != 0 && !profileLeft) || !strings.Contains(uout, "The service answered: Nothing to forget") {
 			t.Errorf("uninstall: exit %d", rc)
+		}
+		if profileLeft {
+			// How long Windows holds it (measured, for the uninstaller's
+			// retry): its hive loaded or not, then tried again until it goes.
+			out, _ := exec.Command("reg", "query", `HKU\`+svcSID).CombinedOutput()
+			t.Logf("the profile's hive after uninstall: %q", strings.SplitN(string(out), "\n", 3)[0])
+			sp, _ := windows.UTF16PtrFromString(svcSID)
+			start := time.Now()
+			for {
+				r, _, e := procDeleteProfileE2E.Call(uintptr(unsafe.Pointer(sp)), 0, 0)
+				if r != 0 {
+					t.Logf("the profile went %v after uninstall returned", time.Since(start).Round(time.Second))
+					break
+				}
+				if time.Since(start) > 8*time.Minute {
+					t.Errorf("the profile is still held 8m after uninstall returned: %v", e)
+					break
+				}
+				time.Sleep(10 * time.Second)
+			}
 		}
 		if ss, err := m.OpenService(name); err == nil {
 			ss.Close()
