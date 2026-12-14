@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/launcher"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // Way is how a run's secret is used (AGENT-SEPARATE-ACCOUNT §2, "The
@@ -128,7 +129,10 @@ type heldFolder interface {
 var (
 	// logonUser is logonBatch; a variable so a test can answer for the
 	// runner account.
-	logonUser       = logonBatch
+	logonUser = logonBatch
+	// taskDenyCheck is checkTaskDeny; a variable so a test of a later step
+	// can pass it.
+	taskDenyCheck   = checkTaskDeny
 	programResume   = windows.ResumeThread
 	launcherCreated = creationTime
 )
@@ -530,6 +534,12 @@ func (w *watchdog) stop() {
 func (st *starter) start() (*Run, error) {
 	s := st.s
 	var err error
+	// Before anything is made or signed in: the runner denied scheduled
+	// tasks (AGENT-PLAN A3.10c: denied at install, checked by the service
+	// before each run). One not denied, or not read, is refused.
+	if err := taskDenyCheck(s.RunnerSID); err != nil {
+		return nil, refuse(StepTaskDeny, err)
+	}
 	// Step 1: the job with its UI limits, and the output pipes.
 	if st.job, err = newJob(); err != nil {
 		return nil, refuse(StepJob, err)
@@ -1009,4 +1019,13 @@ func (st *starter) cleanup() error {
 		st.tok = 0
 	}
 	return errors.Join(errs...)
+}
+
+// checkTaskDeny is taskdeny.Check for the runner's SID, as a string.
+func checkTaskDeny(runner string) error {
+	sid, err := windows.StringToSid(runner)
+	if err != nil {
+		return fmt.Errorf("the runner's SID %q: %w", runner, err)
+	}
+	return taskdeny.Check(sid)
 }

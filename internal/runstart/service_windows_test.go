@@ -40,6 +40,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/sentinel"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 const (
@@ -774,6 +775,15 @@ func TestStartInService(t *testing.T) {
 	t.Cleanup(func() {
 		if err := runner.Remove(pairing, 1); err != nil {
 			t.Errorf("runner.Remove: %v", err)
+		}
+	})
+	// Denied scheduled tasks, as install does: Start checks it first.
+	if err := taskdeny.Add(acct.SID); err != nil {
+		t.Fatalf("taskdeny.Add: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := taskdeny.Remove(acct.SID); err != nil {
+			t.Errorf("taskdeny.Remove: %v", err)
 		}
 	})
 	self, err := os.Executable()

@@ -30,6 +30,7 @@ import (
 	installer "github.com/vettid/vettid-agent/internal/install"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // serviceBinaryEnv names the vettid-agent binary the end-to-end test
@@ -585,7 +586,7 @@ func TestServiceEndToEnd(t *testing.T) {
 		in.stop(t)
 		var pws [][]byte
 		for slot := 1; slot <= runner.Slots; slot++ {
-			_, pw, err := runner.Create(in.n, slot)
+			acct, pw, err := runner.Create(in.n, slot)
 			if err != nil {
 				t.Fatalf("runner.Create(%d): %v", slot, err)
 			}
@@ -593,6 +594,15 @@ func TestServiceEndToEnd(t *testing.T) {
 			t.Cleanup(func() {
 				if err := runner.Remove(in.n, slot); err != nil {
 					t.Errorf("runner.Remove(%d): %v", slot, err)
+				}
+			})
+			// Denied scheduled tasks, as install does: a run checks it first.
+			if err := taskdeny.Add(acct.SID); err != nil {
+				t.Fatalf("taskdeny.Add(%d): %v", slot, err)
+			}
+			t.Cleanup(func() {
+				if err := taskdeny.Remove(acct.SID); err != nil {
+					t.Errorf("taskdeny.Remove(%d): %v", slot, err)
 				}
 			})
 		}

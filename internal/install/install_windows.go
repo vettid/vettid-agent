@@ -26,6 +26,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // Options is what Install installs.
@@ -153,10 +154,13 @@ var (
 	lockWait = 5 * time.Minute
 	// runnerLocalSID, runnerCreate, runnerRemove and runnerLogon are the
 	// runner package's: the SID of the local user with slot's runner name,
-	// and making, removing and signing on a runner.
+	// and making, removing and signing on a runner; taskDenyAdd and
+	// taskDenyRemove, taskdeny's: a runner's scheduled-task deny entries.
 	runnerLocalSID = runner.LocalSID
 	runnerCreate   = runner.Create
 	runnerRemove   = runner.RemoveMade
+	taskDenyAdd    = taskdeny.Add
+	taskDenyRemove = taskdeny.Remove
 	runnerLogon    = runner.CheckLogon
 	// handOver hands the started service the runner passwords and stops
 	// it.
@@ -746,6 +750,20 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				return nil
 			},
 			undo: removeRunner,
+		})
+		// Scheduled tasks denied to it (AGENT-PLAN A3.10c, A5.5): undone
+		// before the account is removed, never left on a SID reused.
+		steps = append(steps, step{
+			what: "the scheduled-task deny entry for the run account " + name,
+			do: func() error {
+				// One folder may have it when the other refuses: taken off
+				// again here, as no undo runs for a step that failed.
+				if err := taskDenyAdd(made); err != nil {
+					return withCleanup(err, taskDenyRemove(made))
+				}
+				return nil
+			},
+			undo: func() error { return taskDenyRemove(made) },
 		})
 	}
 	// The service's first start, for the hand-over. A start that fails is

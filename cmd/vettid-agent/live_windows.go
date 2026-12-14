@@ -21,6 +21,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/sweep"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // slotsLive is the service's run slots as the live query reads them.
@@ -227,14 +228,15 @@ func statusSweep(n string, stdout, stderr io.Writer) int {
 // runnerAccount reads back pairing n's runner in slot: whether a local
 // user has its name, and how it differs from a runner as installed
 // (runner.Check's problems: its rights and denies, its flags, hidden,
-// not an administrator). A test replaces it.
+// not an administrator; and taskdeny's: denied scheduled tasks). A test
+// replaces it.
 var runnerAccount = func(n string, slot int) (name string, found bool, problems []string, err error) {
 	name, err = runner.Name(n, slot)
 	if err != nil {
 		return "", false, nil, err
 	}
 	// An account that can't be looked up is the sweep's to report.
-	_, found, err = runner.LocalSID(n, slot)
+	sid, found, err := runner.LocalSID(n, slot)
 	if err != nil || !found {
 		return name, false, nil, nil
 	}
@@ -242,7 +244,14 @@ var runnerAccount = func(n string, slot int) (name string, found bool, problems 
 	if err != nil {
 		return name, true, nil, err
 	}
-	return name, true, r.Problems(), nil
+	problems = r.Problems()
+	// Scheduled tasks denied to it (AGENT-PLAN A3.10c, A5.5).
+	if err := taskdeny.Check(sid); errors.Is(err, taskdeny.ErrMissing) {
+		problems = append(problems, "it is not denied scheduled tasks ("+err.Error()+")")
+	} else if err != nil {
+		return name, true, nil, err
+	}
+	return name, true, problems, nil
 }
 
 // statusRunnerAccounts is the elevated status's re-check of pairing n's
@@ -250,8 +259,8 @@ var runnerAccount = func(n string, slot int) (name string, found bool, problems 
 // denies are re-checked only by the elevated status and at install and
 // upgrade; the service can't read account rights). A runner that is not
 // as installed, or can't be read back, is named, with exit status 1; a
-// missing one, or one that can't be looked up, is the sweep's to report. Not elevated, it says nothing. The texts
-// are chosen, not in the spec.
+// missing one, or one that can't be looked up, is the sweep's to report.
+// Not elevated, it says nothing. The texts are chosen, not in the spec.
 func statusRunnerAccounts(n string, elevated bool, stdout, stderr io.Writer) int {
 	if !elevated {
 		return 0

@@ -20,6 +20,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 func init() { e2eRuns = realRunAndStopRule }
@@ -79,7 +80,7 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	in.stop(t)
 	var pws [][]byte
 	for slot := 1; slot <= runner.Slots; slot++ {
-		_, pw, err := runner.Create(in.n, slot)
+		acct, pw, err := runner.Create(in.n, slot)
 		if err != nil {
 			t.Fatalf("runner.Create(%d): %v", slot, err)
 		}
@@ -87,6 +88,15 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		t.Cleanup(func() {
 			if err := runner.Remove(in.n, slot); err != nil {
 				t.Errorf("runner.Remove(%d): %v", slot, err)
+			}
+		})
+		// Denied scheduled tasks, as install does: a run checks it first.
+		if err := taskdeny.Add(acct.SID); err != nil {
+			t.Fatalf("taskdeny.Add(%d): %v", slot, err)
+		}
+		t.Cleanup(func() {
+			if err := taskdeny.Remove(acct.SID); err != nil {
+				t.Errorf("taskdeny.Remove(%d): %v", slot, err)
 			}
 		})
 	}
@@ -114,6 +124,32 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 		t.Errorf("the test run: %+v", a)
 	}
 	t.Logf("the test run: slot %d, exit %d, output %q", a.Slot, a.Exit, a.Output)
+	// With the runners' scheduled-task deny entries taken off, a run is
+	// refused before its sign-in; put back, runs start again.
+	var sids []*windows.SID
+	for slot := 1; slot <= runner.Slots; slot++ {
+		sid, ok, err := runner.LocalSID(in.n, slot)
+		if err != nil || !ok {
+			t.Fatalf("slot %d's SID: %v %v", slot, ok, err)
+		}
+		if err := taskdeny.Remove(sid); err != nil {
+			t.Fatal(err)
+		}
+		sids = append(sids, sid)
+	}
+	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo not-to-run"}})
+	for _, sid := range sids {
+		if err := taskdeny.Add(sid); err != nil {
+			t.Errorf("putting the deny entries back: %v", err)
+		}
+	}
+	if a := runAnswer(t, "a run without the deny", text, code); a.Started || !strings.Contains(a.Err, "refused at task_deny") || strings.Contains(a.Output, "not-to-run") {
+		t.Errorf("a run without the deny: %+v", a)
+	}
+	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo ran-again& exit 0"}})
+	if a := runAnswer(t, "a run with the deny back", text, code); !a.Started || !strings.Contains(a.Output, "ran-again") {
+		t.Errorf("a run with the deny back: %+v", a)
+	}
 	if !a.LinkRead || a.BecameLink {
 		t.Errorf("the test run's folder read after its end: read %v, link %v; want read and clean", a.LinkRead, a.BecameLink)
 	}

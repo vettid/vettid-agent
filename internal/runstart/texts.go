@@ -28,6 +28,7 @@ const (
 	StepRunGrant        = "run_grant"          // a run folder's grant, or key/'s creation
 	StepReportPipe      = "report_pipe"        // its creation, or a client not the launcher
 	StepSecretPipe      = "secret_pipe"        // its creation, or a client not the launcher
+	StepTaskDeny        = "task_deny"          // the runner not denied scheduled tasks, or not read
 	StepHive            = "hive"               // the runner's hive found loaded, or not read
 	StepRecord          = "record"             // the durable record
 	StepLauncherStart   = "launcher_start"     // CreateProcessAsUser of the launcher
@@ -92,10 +93,10 @@ var serviceClass = map[string]string{
 
 // Class is the §11 <step> name of a failed step, the service's or the
 // launcher's. The sign-in and the hive have texts of their own, not a
-// <step> name; for them Class is "".
+// <step> name; for them Class is "". So has the scheduled-task deny.
 func Class(step string) string {
 	switch step {
-	case StepSignIn, StepHive:
+	case StepSignIn, StepHive, StepTaskDeny:
 		return ""
 	}
 	if c, ok := serviceClass[step]; ok {
@@ -143,12 +144,13 @@ func SignInReason(code uint32) string {
 // working-folder texts for their two steps, TextStopped for the check
 // after the resume, the sign-in text (with code, LogonUser's error
 // number) for the sign-in, and the safe-start text with the step's §11
-// name otherwise. For a loaded hive no text is approved yet (its text is
-// owed to the owner, AGENT-SEPARATE-ACCOUNT §2 step 6): ok is false and
+// name otherwise. For a loaded hive, and for a runner not denied
+// scheduled tasks, no text is approved yet (owed to the owner:
+// AGENT-SEPARATE-ACCOUNT §2 step 6; AGENT-PLAN A3.10c): ok is false and
 // the caller says nothing more than that the run was refused.
 func MemberText(step string, code uint32) (text string, ok bool) {
 	switch step {
-	case StepHive:
+	case StepHive, StepTaskDeny:
 		return "", false
 	case StepSignIn:
 		return fmt.Sprintf(TextSignIn, SignInReason(code)), true
