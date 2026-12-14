@@ -82,7 +82,7 @@ func Remove(sid *windows.SID) error {
 	}
 	var errs []error
 	for _, f := range folders {
-		if err := change(f, windows.EXPLICIT_ACCESS{AccessMode: windows.REVOKE_ACCESS, Trustee: trustee(sid)}); err != nil {
+		if err := drop(f, sid); err != nil {
 			errs = append(errs, fmt.Errorf("removing the run account %s's deny entry from %s: %w", sid, f, err))
 			continue
 		}
@@ -131,6 +131,48 @@ func change(folder string, e windows.EXPLICIT_ACCESS) error {
 	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{e}, dacl)
 	if err != nil {
 		return err
+	}
+	prot := windows.SECURITY_INFORMATION(windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
+	if ctl&windows.SE_DACL_PROTECTED != 0 {
+		prot = windows.PROTECTED_DACL_SECURITY_INFORMATION
+	}
+	return windows.SetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|prot, nil, nil, acl, nil)
+}
+
+var procDeleteAce = windows.NewLazySystemDLL("advapi32.dll").NewProc("DeleteAce")
+
+// drop deletes sid's explicit entries from folder's list, keeping its
+// protection and every other entry. (REVOKE_ACCESS would take away only
+// allow entries, never a deny entry.)
+func drop(folder string, sid *windows.SID) error {
+	sd, err := windows.GetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil {
+		return errors.New("no access list that can be read")
+	}
+	ctl, _, err := sd.Control()
+	if err != nil {
+		return err
+	}
+	dropped := false
+	for i := int(acl.AceCount) - 1; i >= 0; i-- {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, uint32(i), &ace); err != nil {
+			return err
+		}
+		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 || !(*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(sid) {
+			continue
+		}
+		if r, _, e := procDeleteAce.Call(uintptr(unsafe.Pointer(acl)), uintptr(i)); r == 0 {
+			return fmt.Errorf("deleting entry %d: %w", i, e)
+		}
+		dropped = true
+	}
+	if !dropped {
+		return nil
 	}
 	prot := windows.SECURITY_INFORMATION(windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
 	if ctl&windows.SE_DACL_PROTECTED != 0 {

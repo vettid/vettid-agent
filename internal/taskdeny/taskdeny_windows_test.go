@@ -128,3 +128,58 @@ func TestAddRemove(t *testing.T) {
 		}
 	}
 }
+
+// drop takes away a deny entry (and an allow entry) for the SID on a
+// folder this user owns, leaving the list as it was, protected or not;
+// with none there, it changes nothing.
+func TestDrop(t *testing.T) {
+	sid, err := windows.StringToSid("S-1-5-21-424242-424242-424242-4243")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, protected := range []bool{false, true} {
+		dir := t.TempDir()
+		if protected {
+			sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dacl, _, _ := sd.DACL()
+			if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sddl := func() string {
+			sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The list only; Windows marks a list it writes auto-inherited
+			// (AI), which changes no entry.
+			s := sd.String()
+			if i := strings.Index(s, "D:"); i >= 0 {
+				s = s[i:]
+			}
+			return strings.Replace(strings.Replace(s, "D:PAI", "D:P", 1), "D:AI", "D:", 1)
+		}
+		before := sddl()
+		if err := drop(dir, sid); err != nil || sddl() != before {
+			t.Errorf("protected %v, nothing to drop: %v\n%s\n%s", protected, err, before, sddl())
+		}
+		// The allow entry first: a grant takes back a deny's rights.
+		for _, mode := range []windows.ACCESS_MODE{windows.GRANT_ACCESS, windows.DENY_ACCESS} {
+			if err := change(dir, windows.EXPLICIT_ACCESS{AccessPermissions: Mask, AccessMode: mode, Inheritance: windows.SUB_CONTAINERS_ONLY_INHERIT, Trustee: trustee(sid)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n, err := entries(dir, sid); err != nil || n != 2 {
+			t.Fatalf("protected %v, after adding: %d entries, %v\n%s", protected, n, err, sddl())
+		}
+		if err := drop(dir, sid); err != nil {
+			t.Fatalf("protected %v: drop: %v", protected, err)
+		}
+		if n, err := entries(dir, sid); err != nil || n != 0 || sddl() != before {
+			t.Errorf("protected %v, after drop: %d entries, %v\nbefore %s\nafter  %s", protected, n, err, before, sddl())
+		}
+	}
+}
