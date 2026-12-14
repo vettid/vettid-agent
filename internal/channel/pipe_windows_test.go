@@ -283,17 +283,24 @@ func TestPipeOpsByToken(t *testing.T) {
 	holds := selfHoldsAdmins(t)
 	t.Logf("elevated %v, UAC in force %v, built-in Administrator %v, holds Administrators %v", elevated, inForce, builtinAdministrator(meSID), holds)
 	// What pair and forget get with this account as the member: refused
-	// as not elevated, as an administrator member, or as elevation proving
-	// nothing (UAC not in force, or the member the built-in Administrator).
-	asMember := func(weak bool) error {
-		switch {
-		case elevated && weak:
-			return ErrElevationUnproven
-		case holds:
-			return ErrMemberIsAdmin
+	// as elevation proving nothing (UAC not in force, or the member the
+	// built-in Administrator), pair as an administrator member, forget let
+	// in when elevated (an administrator member may still forget), and
+	// otherwise refused as not elevated.
+	asMember := func(weak bool) func(Op) error {
+		return func(op Op) error {
+			switch {
+			case elevated && weak:
+				return ErrElevationUnproven
+			case op == OpPair && holds:
+				return ErrMemberIsAdmin
+			case elevated:
+				return nil
+			}
+			return ErrNotAllowed
 		}
-		return ErrNotAllowed
 	}
+	same := func(err error) func(Op) error { return func(Op) error { return err } }
 	opsByToken(t, me, me, asMember(!inForce || builtinAdministrator(meSID)))
 	old := uacInForce
 	t.Cleanup(func() { uacInForce = old })
@@ -305,38 +312,38 @@ func TestPipeOpsByToken(t *testing.T) {
 	// elevated client. A built-in Administrator member: refused. A
 	// standard member, with UAC in force: let in.
 	if elevated {
-		opsByToken(t, me, "S-1-5-21-1-2-3-500", ErrElevationUnproven)
+		opsByToken(t, me, "S-1-5-21-1-2-3-500", same(ErrElevationUnproven))
 		if inForce {
-			opsByToken(t, me, "S-1-5-21-1-2-3-1001", nil)
+			opsByToken(t, me, "S-1-5-21-1-2-3-1001", same(nil))
 		} else {
-			opsByToken(t, me, "S-1-5-21-1-2-3-1001", ErrElevationUnproven)
+			opsByToken(t, me, "S-1-5-21-1-2-3-1001", same(ErrElevationUnproven))
 		}
 	}
 }
 
 // opsByToken dials status, pair and forget against a listener for member,
 // as this test's account. status is let in; pair and forget are let in
-// when refused is nil, and otherwise refused, the listener recording
-// refused and the client told member_is_admin or not_allowed.
-func opsByToken(t *testing.T, me, member string, refused error) {
+// when refused(op) is nil, and otherwise refused, the listener recording
+// refused(op) and the client told member_is_admin or not_allowed.
+func opsByToken(t *testing.T, me, member string, refused func(Op) error) {
 	t.Helper()
 	s := listen(t, member, "")
-	told := ErrNotAllowed
-	if errors.Is(refused, ErrMemberIsAdmin) {
-		told = ErrMemberIsAdmin
-	}
 	n := 0
 	for _, op := range []Op{OpStatus, OpPair, OpForget} {
 		cfg := s.dial(op)
 		cfg.Service = me
 		ch := dialAsync(cfg)
-		if op != OpStatus && refused != nil {
+		if want := refused(op); op != OpStatus && want != nil {
+			told := ErrNotAllowed
+			if errors.Is(want, ErrMemberIsAdmin) {
+				told = ErrMemberIsAdmin
+			}
 			if r := <-ch; !errors.Is(r.err, told) {
 				t.Fatalf("%s for member %s: Dial = %v, want %v", op, member, r.err, told)
 			}
 			n++
-			if got := s.refused.wait(t, n); !errors.Is(got[n-1], refused) {
-				t.Fatalf("%s for member %s: the listener recorded %v, want %v", op, member, got[n-1], refused)
+			if got := s.refused.wait(t, n); !errors.Is(got[n-1], want) {
+				t.Fatalf("%s for member %s: the listener recorded %v, want %v", op, member, got[n-1], want)
 			}
 			continue
 		}

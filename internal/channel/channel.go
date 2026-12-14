@@ -119,10 +119,11 @@ func Admit(op Op, id Identity) error {
 			return ErrElevationUnproven
 		}
 		// A member whose token holds Administrators (added after install)
-		// is refused these as it is refused tools: a program of theirs can
+		// is refused pair, as it is refused tools: a program of theirs can
 		// elevate through a known User Account Control bypass, without a
-		// prompt. (the lead's call; chosen, not in the spec)
-		if id.Member && id.HoldsAdmins {
+		// prompt. It may still forget the pairing, elevated (owner decision
+		// a, GC #15862).
+		if op == OpPair && id.Member && id.HoldsAdmins {
 			return ErrMemberIsAdmin
 		}
 		if id.ElevatedAdmin {
