@@ -1,7 +1,10 @@
 package vaultconn
 
 import (
+	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,4 +56,30 @@ func TestCollectWaitsTheRelaysRetryAfter(t *testing.T) {
 	}
 	e.v.SetCollectError(nil)
 	eventually(t, "the collect asked again after the wait", func() bool { return collects(e.v) > refused })
+}
+
+// TestRefusedDrainNotHeldByRetryAfter: once the relay refused this agent,
+// a collect refused 429 with a long retry_after does not hold the drain
+// past drainMaxTime: Run still ends with the refused text within it,
+// rather than after the wait.
+func TestRefusedDrainNotHeldByRetryAfter(t *testing.T) {
+	oldMax := drainMaxTime
+	drainMaxTime = 300 * time.Millisecond
+	t.Cleanup(func() { drainMaxTime = oldMax })
+	old := deviceRefused
+	deviceRefused = func(*client.Device) error { return fmt.Errorf("%w: test", client.ErrRefused) }
+	t.Cleanup(func() { deviceRefused = old })
+	e := newPaired(t)
+	e.v.CollectError = &pairtest.RelayError{Status: 429, Code: "rate_limited", RetryAfter: 3600}
+	o := e.open(nil)
+	start := time.Now()
+	if err := o.runUntilEnd(t); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Run: %v", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the drain took %v with drainMaxTime %v (the scaled retry_after is 3.6 s)", took, drainMaxTime)
+	}
+	if !strings.Contains(e.out.String(), TextRefused) {
+		t.Error("no refused text")
+	}
 }

@@ -552,8 +552,13 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			// or the relay's retry_after (at most an hour) when the
 			// collect was refused with one, whichever is longer. The
 			// relay client waits out only a short retry_after itself.
+			// Once refused, never past the drain's drainMaxTime.
 			c.collectFailed(perr)
-			pause(ctx, pollBackoff(c.collectFails, perr))
+			d := pollBackoff(c.collectFails, perr)
+			if c.refused {
+				d = min(d, max(drainMaxTime-c.o.Now().Sub(c.refusedAt), 0))
+			}
+			pause(ctx, d)
 		}
 		if perr == nil {
 			c.collectOK()
