@@ -342,7 +342,7 @@ func TestSetFolderAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := makeFolder(agent, strings.TrimPrefix(sharedFolderSDDL, "O:BA")+"(A;OICI;FA;;;"+u.User.Sid.String()+")"); err != nil {
+	if _, err := makeFolder(agent, strings.TrimPrefix(sharedFolderSDDL, "O:BA")+"(A;OICI;FA;;;"+u.User.Sid.String()+")", false); err != nil {
 		t.Fatal(err)
 	}
 	child := filepath.Join(agent, "other")

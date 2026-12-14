@@ -66,6 +66,12 @@ const (
 	// the installer makes them: Administrators and SYSTEM change them,
 	// Users read them.
 	sharedFolderSDDL = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
+	// ownedByAdministrators: the program's folders and files: owned by
+	// Administrators, whoever runs the installer (the built-in
+	// Administrator's own objects are otherwise owned by that account,
+	// which the program folder's check refuses), their access list
+	// inherited from Program Files.
+	ownedByAdministrators = "O:BA"
 	// configSDDL: the pairing's configuration file: Administrators and
 	// SYSTEM change it, Users read it.
 	configSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;BU)"
@@ -327,7 +333,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 		what: "the program folder " + in.ProgramDir,
 		do: func() error {
 			var err error
-			if madePF, err = makeFolder(vettidPF, ""); err != nil {
+			if madePF, err = makeFolder(vettidPF, ownedByAdministrators, false); err != nil {
 				return err
 			}
 			undo := func() {
@@ -338,7 +344,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			}
 			// The folder is new: a folder of that name, made since the
 			// check, is refused and left as it is.
-			if _, err := makeFolder(in.ProgramDir, "new"); err != nil {
+			if _, err := makeFolder(in.ProgramDir, ownedByAdministrators, true); err != nil {
 				if madePF {
 					os.Remove(vettidPF)
 				}
@@ -350,7 +356,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				in.Launcher = true
 			}
 			for name, b := range files {
-				if err := writeNew(filepath.Join(in.ProgramDir, name), b); err != nil {
+				if err := writeNewWithAccess(filepath.Join(in.ProgramDir, name), b, ownedByAdministrators); err != nil {
 					undo()
 					return err
 				}
@@ -376,7 +382,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 		what: "the shared folder " + agentDir,
 		do: func() error {
 			var err error
-			if madePD, err = makeFolder(vettidPD, sharedFolderSDDL); err != nil {
+			if madePD, err = makeFolder(vettidPD, sharedFolderSDDL, false); err != nil {
 				return err
 			}
 			// Each checked again before anything is made through it: made by
@@ -386,7 +392,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				removeMade(false, agentDir, madePD, vettidPD)
 				return err
 			}
-			if madeAgent, err = makeFolder(agentDir, sharedFolderSDDL); err != nil {
+			if madeAgent, err = makeFolder(agentDir, sharedFolderSDDL, false); err != nil {
 				removeMade(false, agentDir, madePD, vettidPD)
 				return err
 			}
@@ -477,24 +483,21 @@ func newPipeName(n string) (string, error) {
 	return "vettid-agent-" + n + "-" + hex.EncodeToString(b), nil
 }
 
-// makeFolder makes path with the access list sddl ("": inherited) and
-// reports whether it made it. A folder that exists is left as it is,
-// unless sddl is "new", which refuses it.
-func makeFolder(path, sddl string) (bool, error) {
-	var sa *windows.SecurityAttributes
-	if sddl != "" && sddl != "new" {
-		sd, err := windows.SecurityDescriptorFromString(sddl)
-		if err != nil {
-			return false, err
-		}
-		sa = &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+// makeFolder makes path with the security descriptor sddl and reports
+// whether it made it. A folder that exists is left as it is, unless
+// mustBeNew, which refuses it.
+func makeFolder(path, sddl string, mustBeNew bool) (bool, error) {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return false, err
 	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return false, err
 	}
 	err = windows.CreateDirectory(p, sa)
-	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) && sddl != "new" {
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !mustBeNew {
 		return false, nil
 	}
 	if err != nil {
@@ -600,20 +603,6 @@ func RevokeAgentFolderAccess(n string) error {
 		return nil
 	}
 	return err
-}
-
-// writeNew writes a new file, refusing one that exists.
-func writeNew(path string, b []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(path)
-		return err
-	}
-	return f.Close()
 }
 
 // writeNewWithAccess writes a new file made with the access list sddl,
