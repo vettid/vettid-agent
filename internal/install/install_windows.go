@@ -106,7 +106,7 @@ var (
 	// eventSourceExists reports whether an Event Log source of that name
 	// exists in the Application log.
 	eventSourceExists = realEventSourceExists
-	// accountLeftovers names what the service's account (sid) has left
+	// accountLeftovers names what the service's account has left
 	// from an earlier install: a profile, or rights through LSA.
 	accountLeftovers = realAccountLeftovers
 	// adminOnlyFolders is the program folder's check (run.AdminOnlyFolders).
@@ -179,7 +179,7 @@ func preflight(in Installed) error {
 	// The service's account comes from the name alone, so a state folder,
 	// a profile or a grant left by an earlier install of the name would be
 	// the new service's: the state of a pairing made for another member.
-	left, err := accountLeftovers(in.ServiceSID)
+	left, err := accountLeftovers(in.Service)
 	if err != nil {
 		return fmt.Errorf("%w: looking for what an earlier install of the name left: %v", ErrInstallFailed, err)
 	}
@@ -433,8 +433,8 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				// Its key may be made before a value fails; it was not there
 				// before (preflight), so it is this install's.
 				if rerr := eventlog.Remove(in.Service); rerr != nil {
-					if exists, _ := eventSourceExists(in.Service); exists {
-						return fmt.Errorf("%v; its registry key is left: %v", err, rerr)
+					if exists, xerr := eventSourceExists(in.Service); exists || xerr != nil {
+						return fmt.Errorf("%v; its registry key may be left: %v", err, rerr)
 					}
 				}
 			}
@@ -594,7 +594,12 @@ func RevokeAgentFolderAccess(n string) error {
 	if err != nil {
 		return err
 	}
-	return setFolderAccess(filepath.Dir(cfg), sid, windows.REVOKE_ACCESS)
+	// No agent folder: nothing to remove.
+	err = setFolderAccess(filepath.Dir(cfg), sid, windows.REVOKE_ACCESS)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return nil
+	}
+	return err
 }
 
 // writeNew writes a new file, refusing one that exists.
@@ -745,7 +750,23 @@ func realEventSourceExists(name string) (bool, error) {
 	return true, nil
 }
 
-func realAccountLeftovers(sidText string) (string, error) {
+// realAccountLeftovers looks for what service's account has left: its
+// profile folder under %SystemRoot%\ServiceProfiles (it can hold the
+// account's protected keys), its profile's registry entry, and rights
+// through LSA. The account's name can't be looked up once its service
+// is gone, so it is taken from the service's name.
+func realAccountLeftovers(service string) (string, error) {
+	sidText := channel.ServiceSID(service)
+	win, err := knownFolder(windows.FOLDERID_Windows)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(win, "ServiceProfiles", service)
+	if _, err := os.Lstat(dir); err == nil {
+		return "a profile folder of the service's account, " + dir + ", exists", nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+sidText, registry.QUERY_VALUE)
 	if err == nil {
 		k.Close()

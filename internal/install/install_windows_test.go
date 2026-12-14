@@ -282,13 +282,13 @@ func TestInstallPreflight(t *testing.T) {
 	})
 	t.Run("the account's profile or rights left", func(t *testing.T) {
 		setup(t)
-		accountLeftovers = func(sid string) (string, error) {
-			if !strings.HasPrefix(sid, "S-1-5-80-") {
-				t.Errorf("asked about %s", sid)
+		accountLeftovers = func(service string) (string, error) {
+			if service != "vettid-agent-work" {
+				t.Errorf("asked about %s", service)
 			}
-			return "a profile of the service's account " + sid + " exists", nil
+			return "a profile folder of the service's account exists", nil
 		}
-		try(t, "work", ErrInstalled, "a profile of the service's account S-1-5-80-")
+		try(t, "work", ErrInstalled, "a profile folder of the service's account exists")
 	})
 	t.Run("the account's leftovers unreadable", func(t *testing.T) {
 		setup(t)
@@ -387,5 +387,28 @@ func TestSetFolderAccess(t *testing.T) {
 	}
 	if err := setFolderAccess(link, sid, windows.GRANT_ACCESS); err == nil || !strings.Contains(err.Error(), "link") {
 		t.Errorf("a junction: %v", err)
+	}
+}
+
+// The real look for leftovers, with Windows' folder pointed at a folder
+// of the test's: a profile folder of the service's name is found; a name
+// with none, and no LSA account or profile entry, has nothing left.
+func TestAccountLeftovers(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := knownFolder
+	t.Cleanup(func() { knownFolder = old })
+	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return dir, nil }
+	name := "vettid-agent-none" + strings.ToLower(filepath.Base(dir))
+	if left, err := realAccountLeftovers(name); err != nil || left != "" {
+		t.Errorf("nothing left: %q, %v", left, err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "ServiceProfiles", name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := realAccountLeftovers(name); err != nil || !strings.Contains(left, "a profile folder of the service's account") {
+		t.Errorf("a profile folder: %q, %v", left, err)
 	}
 }
