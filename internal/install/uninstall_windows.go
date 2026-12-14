@@ -235,7 +235,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 
 	// 6. What forget left of the state folder.
 	if hasState {
-		if err := stateRemove(state); err != nil {
+		if err := stateRemove(state, svcSID); err != nil {
 			left("the state folder "+state, err)
 		} else {
 			done("the state folder " + state)
@@ -477,14 +477,17 @@ func realProfileDelete(service string, sid *windows.SID, wait time.Duration) err
 // administrator: each entry opened relative to its open folder, as itself
 // (a link is removed, never followed), with the backup and restore
 // privileges on this thread only, so lists that name no administrator
-// (the service's state) don't stop it.
-func removeTree(root string) error {
+// (the service's state) don't stop it. Root itself must be a folder, not
+// a link, owned by owner (the pairing's service account, AGENT-PLAN
+// A5.5), checked on the handle that removes it; otherwise nothing in it
+// is touched.
+func removeTree(root string, owner *windows.SID) error {
 	return withPrivileges(func() error {
 		p, err := windows.UTF16PtrFromString(root)
 		if err != nil {
 			return err
 		}
-		h, err := windows.CreateFile(p, windows.DELETE|windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		h, err := windows.CreateFile(p, windows.DELETE|windows.READ_CONTROL|windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
 			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
@@ -494,8 +497,37 @@ func removeTree(root string) error {
 			return fmt.Errorf("opening it: %w", err)
 		}
 		defer windows.CloseHandle(h)
+		if err := ownFolder(h, owner); err != nil {
+			return fmt.Errorf("%v, so nothing in it was touched", err)
+		}
 		return removeOpen(h, root, 0)
 	})
+}
+
+// ownFolder checks that h is a folder, not a link, owned by owner.
+func ownFolder(h windows.Handle, owner *windows.SID) error {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return err
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("it is a link")
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return errors.New("it is not a folder")
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("its owner could not be read: %w", err)
+	}
+	o, _, err := sd.Owner()
+	if err != nil || o == nil {
+		return fmt.Errorf("its owner could not be read: %v", err)
+	}
+	if !o.Equals(owner) {
+		return fmt.Errorf("it is owned by %s, not the service's account %s", o, owner)
+	}
+	return nil
 }
 
 // maxDepth bounds how deep removeTree goes (chosen).

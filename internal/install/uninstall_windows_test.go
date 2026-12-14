@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/channel"
 )
 
 // fakeUninstall replaces every step Uninstall takes with one that logs it,
@@ -115,7 +117,13 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	serviceRights = func(*windows.SID) error { logf("rights"); return nil }
 	serviceDelete = func(string) error { logf("delete"); return f.delErr }
 	eventSourceRemove = func(string) error { logf("event"); return nil }
-	stateRemove = func(string) error { logf("state"); return nil }
+	stateRemove = func(_ string, owner *windows.SID) error {
+		logf("state")
+		if owner.String() != channel.ServiceSID("vettid-agent-work") {
+			t.Errorf("the state folder checked against %v, not the service's SID", owner)
+		}
+		return nil
+	}
 	agentFolderRevoke = func(string) error { logf("revoke"); return nil }
 	profileDelete = func(string, *windows.SID, time.Duration) error { logf("profile"); return nil }
 	return f
@@ -284,11 +292,38 @@ func TestRemoveTree(t *testing.T) {
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(tree, "a", "j"), outside).CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, out)
 	}
-	err := removeTree(tree)
+	sd, err := windows.GetNamedSecurityInfo(tree, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Owned by another account: nothing in it is touched.
+	other, _ := windows.StringToSid("S-1-5-80-1-2-3-4-5")
+	err = removeTree(tree, other)
 	if err != nil && strings.Contains(err.Error(), "privilege") {
 		t.Skipf("needs the backup and restore privileges (an elevated administrator): %v", err)
 	}
-	if err != nil {
+	if err == nil || !strings.Contains(err.Error(), "nothing in it was touched") {
+		t.Errorf("another owner: %v", err)
+	}
+	if _, err := os.Lstat(ro); err != nil {
+		t.Errorf("another owner: the tree was changed: %v", err)
+	}
+	// A link in its place: refused, its target untouched.
+	link := filepath.Join(root, "link")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	if err := removeTree(link, owner); err == nil || !strings.Contains(err.Error(), "it is a link") {
+		t.Errorf("a link: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("a link: its target was changed: %v", err)
+	}
+	if err := removeTree(tree, owner); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(tree); !errors.Is(err, os.ErrNotExist) {
@@ -298,7 +333,7 @@ func TestRemoveTree(t *testing.T) {
 		t.Errorf("the link's target was followed: %v", err)
 	}
 	// Gone already: no error.
-	if err := removeTree(tree); err != nil {
+	if err := removeTree(tree, owner); err != nil {
 		t.Errorf("again: %v", err)
 	}
 }
