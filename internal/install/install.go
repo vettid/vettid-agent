@@ -1,8 +1,9 @@
-// Package install holds the installer's checks for the separate-account
-// mode (AGENT-PLAN §6 A5.5; AGENT-SEPARATE-ACCOUNT §3): the member the
-// pairing is installed for, and the folder the program goes in. The
-// checks change nothing on the computer. They fail closed: a check that
-// can't be made refuses the install.
+// Package install holds the installer for the separate-account mode
+// (AGENT-PLAN §6 A5.5; AGENT-SEPARATE-ACCOUNT §3): the checks of the
+// member the pairing is installed for and of the folder the program goes
+// in, which change nothing on the computer, and the install itself
+// (Install). They fail closed: a check that can't be made refuses the
+// install.
 package install
 
 import (
@@ -48,6 +49,17 @@ var (
 	// ErrDomainController: this computer is a domain controller, which has
 	// no accounts of its own. (chosen; not in the spec)
 	ErrDomainController = errors.New("this computer is a domain controller")
+	// ErrInstalled: a pairing of this name is installed already, or has
+	// left its service, its configuration or its program folder (AGENT-PLAN
+	// A5.5: a second install of a name is refused).
+	ErrInstalled = errors.New("a pairing of this name is installed")
+	// ErrSharedFolder: %ProgramData%\VettID or its agent folder exists
+	// and is not one only an administrator can change; the installer
+	// never takes it over (the lead's call c).
+	ErrSharedFolder = errors.New("the shared folder is not administrator-only")
+	// ErrInstallFailed: a step of the install failed; what it made has
+	// been undone, or what is left is named.
+	ErrInstallFailed = errors.New("the install failed")
 )
 
 // PrivilegesRefused are the privileges a member may not hold, itself or
@@ -98,6 +110,15 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrNotLocal):
 		// (chosen; not in the spec)
 		return user + " is a domain or work account. The connector can check administrator rights only for an account of this computer, so it cannot be installed for this one. Make a local standard account for the agent, and run this again naming it."
+	case errors.Is(err, ErrInstalled):
+		// (chosen; not in the spec)
+		return "A connector of this name is already installed on this computer (" + detail(err) + "). Choose another name, or remove that one first."
+	case errors.Is(err, ErrSharedFolder):
+		// (chosen; not in the spec)
+		return "The connector's shared folder can be changed by an account that is not an administrator (" + detail(err) + "). The connector doesn't install into it or take it over. An administrator should check who made it, remove it, and run this again."
+	case errors.Is(err, ErrInstallFailed):
+		// (chosen; not in the spec)
+		return "The connector could not be installed (" + detail(err) + "). Run this again; if it keeps failing, the reason above says which step failed."
 	case errors.Is(err, ErrNotUser):
 		// (chosen; not in the spec)
 		return user + " is not a user account on this computer. Name the standard account the agent runs in, and run this again."
@@ -114,7 +135,7 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators} {
+	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrInstallFailed} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

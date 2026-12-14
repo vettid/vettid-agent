@@ -356,13 +356,17 @@ jobs:
           go build -buildvcs=false -ldflags -H=windowsgui -o "$RUNNER_TEMP/vettid-agent-launcher-e2e.exe" ./cmd/vettid-agent-launcher
           VETTID_AGENT_TEST_SERVICE_BINARY="$RUNNER_TEMP/vettid-agent-e2e.exe" \
           VETTID_AGENT_TEST_LAUNCHER_BINARY="$RUNNER_TEMP/vettid-agent-launcher-e2e.exe" \
-            go test -count=1 -v -tags runtest -run 'TestServiceEndToEnd$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/service-e2e.txt"
+            go test -count=1 -v -tags runtest -run 'TestServiceEndToEnd$|TestInstallEndToEnd$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/service-e2e.txt"
           for t in "another_user_can't_start_it" started_on_demand_by_the_member "the_member's_tools:_not_paired,_from_the_service" \
                    another_user_is_refused_at_the_channel an_elevated_administrator_gets_status \
                    "the_member_can't_reach_the_state_folder_or_the_process" it_stops_when_idle a_crash_restarts_it \
                    a_squatted_channel_name_stops_it_from_starting an_account_in_Administrators_refuses_to_run the_Event_Log \
                    runner_passwords_and_the_run_slots a_real_run_and_the_stop_rule a_refused_state_folder_stops_it_from_starting; do
             grep -qF -- "--- PASS: TestServiceEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          for t in "the_service's_configuration" one_LSA_grant "the_service's_access_list" the_files \
+                   a_second_install_of_the_name_is_refused "the_member_may_start_and_query_it,_not_stop_or_change_it" it_starts_with_its_privileges; do
+            grep -qF -- "--- PASS: TestInstallEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::install: $t did not pass"; exit 1; }
           done
       # A3.10b's second measurement, for the owner's decision B: the
       # launcher hop, the image check, a window station and desktop of

@@ -590,6 +590,13 @@ func RefuseDomainController() error { return refuseDomainController() }
 // itself (not through its groups); none when it has no LSA account.
 func Rights(sid *windows.SID) ([]string, error) { return rights(sid) }
 
+// AddRights grants sid the named account rights or privileges through
+// the LSA policy, for the installer's grant to a service's account.
+func AddRights(sid *windows.SID, names []string) error { return addRights(sid, names) }
+
+// RemoveAllRights removes every account right sid holds through the LSA
+// policy, and its LSA account object; none held is not an error.
+func RemoveAllRights(sid *windows.SID) error { return removeAllRights(sid) }
 func hide(name string) error {
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, userListKey, registry.SET_VALUE)
 	if err != nil {

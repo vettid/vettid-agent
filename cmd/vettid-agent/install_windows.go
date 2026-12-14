@@ -1,0 +1,103 @@
+//go:build windows
+
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	installer "github.com/vettid/vettid-agent/internal/install"
+)
+
+// installStdin is where install reads the person's answer; replaced by
+// tests.
+var installStdin io.Reader = os.Stdin
+
+// Test seams for install, the real calls outside tests.
+var (
+	installResolve = installer.ResolveMember
+	installCheck   = installer.CheckMember
+	installRun     = installer.Install
+	installProgram = func() (string, error) {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		return filepath.EvalSymlinks(exe)
+	}
+)
+
+// runInstall installs a pairing's connector service for a member account
+// (AGENT-PLAN §6 A5.5), as an administrator with full rights. The member
+// is named explicitly, checked (installer.CheckMember), and confirmed: the
+// account and its SID are printed, and the install asks y/N unless --yes
+// is given (the lead's call e). The texts are chosen, not in the spec.
+func runInstall(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	name := fs.String("name", "", "the `NAME` of the pairing: 1 to 32 lowercase letters, digits or hyphens")
+	member := fs.String("member", "", "the standard `ACCOUNT` the agent runs in (user or COMPUTER\\user)")
+	yes := fs.Bool("yes", false, "install without asking to confirm the account (it is still printed)")
+	fs.Usage = func() {
+		fmt.Fprint(stderr, `Usage: vettid-agent install --name NAME --member ACCOUNT [--yes]
+
+Installs a pairing's connector as a service in an account of its own, for
+the standard account the agent runs in. Run it from a prompt opened with
+"Run as administrator". Nothing is started: the member's agent starts it
+when it needs it.
+
+`)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *name == "" || *member == "" || fs.NArg() > 0 {
+		fs.Usage()
+		return 2
+	}
+	fail := func(text string) int {
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", text)
+		return 1
+	}
+	if !channel.ValidName(*name) {
+		fmt.Fprintf(stderr, "vettid-agent install: %q is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not a Windows device name.\n", *name)
+		return 2
+	}
+	m, err := installResolve(*member)
+	if err != nil {
+		return fail(installer.Refusal(err, *member))
+	}
+	if err := installCheck(m); err != nil {
+		return fail(installer.Refusal(err, m.Name))
+	}
+	fmt.Fprintf(stdout, "The connector for pairing %s will be installed for the account %s (%s).\n", *name, m.Name, m.SID)
+	if !*yes {
+		fmt.Fprint(stdout, "Is this the account the agent runs in? Install it? [y/N] ")
+		line, _ := bufio.NewReader(installStdin).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
+			fmt.Fprintln(stdout, "Nothing was installed.")
+			return 1
+		}
+	}
+	prog, err := installProgram()
+	if err != nil {
+		return fail(installer.Refusal(fmt.Errorf("%w: finding this program: %v", installer.ErrInstallFailed, err), m.Name))
+	}
+	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog})
+	if err != nil {
+		return fail(installer.Refusal(err, m.Name))
+	}
+	fmt.Fprintf(stdout, "Installed the service %s, the program in %s and the configuration %s.\n", in.Service, in.ProgramDir, in.Config)
+	if !in.Launcher {
+		fmt.Fprintf(stdout, "The launcher was not beside this program, so it was not copied: runs need it.\n")
+	}
+	fmt.Fprintf(stdout, "Next, pair it, from a prompt opened with \"Run as administrator\":\n  \"%s\" pair --name %s <pairing code>\n", in.Program, *name)
+	return 0
+}
