@@ -129,6 +129,11 @@ var (
 	accountLeftovers = realAccountLeftovers
 	// adminOnlyFolders is the program folder's check (run.AdminOnlyFolders).
 	adminOnlyFolders = run.AdminOnlyFolders
+	// adminOnlyAncestors is the check of the folders above
+	// %ProgramFiles%\VettID (run.AdminOnlyAncestors).
+	adminOnlyAncestors = run.AdminOnlyAncestors
+	// lockWait is how long an install waits for another's lock.
+	lockWait = 5 * time.Minute
 	// installSteps are the changes Install makes, in order.
 	installSteps = realSteps
 	// installLock waits for and takes the computer's install lock in the
@@ -170,8 +175,12 @@ func Install(o Options) (Installed, error) {
 	// One install or uninstall at a time: they change the shared agent
 	// folder's access list, and each must see what the other made.
 	unlock, err := installLock(filepath.Dir(filepath.Dir(cfg)), true)
+	if errors.Is(err, ErrSharedFolder) {
+		// Its own refusal, with the shared folder's text.
+		return Installed{}, err
+	}
 	if err != nil {
-		return Installed{}, fmt.Errorf("%w: %v", ErrInstallFailed, err)
+		return Installed{}, fmt.Errorf("%w: %w", ErrInstallFailed, err)
 	}
 	err = installLocked(o, &in)
 	// A failed install removes %ProgramData%\VettID if the lock made it
@@ -353,9 +362,14 @@ func runSteps(steps []step) error {
 			}
 		}
 		msg := fmt.Sprintf("%s: %v", s.what, err)
-		if len(left) > 0 {
-			msg += "; these could not be undone and are left: " + strings.Join(left, "; ")
-		} else {
+		var own *cleanupError
+		switch {
+		case len(left) > 0:
+			msg += "; of the steps done before it, these could not be undone and are left: " + strings.Join(left, "; ")
+		case errors.As(err, &own) && i > 0:
+			msg += "; the steps done before it were undone"
+		case errors.As(err, &own):
+		default:
 			msg += "; what it had made was undone"
 		}
 		return fmt.Errorf("%w: %s", ErrInstallFailed, msg)
@@ -422,7 +436,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			}
 			// The folders above %ProgramFiles%\VettID, as they are, before
 			// anything is made in them.
-			if err := adminOnlyFolders(filepath.Dir(vettidPF)); err != nil {
+			if err := adminOnlyAncestors(filepath.Dir(vettidPF)); err != nil {
 				return err
 			}
 			var err error
@@ -567,8 +581,17 @@ func withCleanup(err, cleanup error) error {
 	if cleanup == nil {
 		return err
 	}
-	return fmt.Errorf("%w; and its own part could not all be undone, so it is left: %v", err, cleanup)
+	return &cleanupError{err: err, cleanup: cleanup}
 }
+
+// cleanupError is an error whose own cleanup failed (withCleanup).
+type cleanupError struct{ err, cleanup error }
+
+func (e *cleanupError) Error() string {
+	return fmt.Sprintf("%v; and its own part could not all be undone, so it is left: %v", e.err, e.cleanup)
+}
+
+func (e *cleanupError) Unwrap() error { return e.err }
 
 // holds are folders held open; close closes each once.
 type holds []windows.Handle
@@ -939,10 +962,11 @@ var errNoSharedFolder = errors.New("the shared folder is not there")
 const lockSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)"
 
 // realInstallLock takes the computer's install lock: the file
-// install.lock in %ProgramData%\VettID, opened by one install at a time
-// (no sharing) and removed when it is closed. The folder is made if
+// install.lock in %ProgramData%\VettID, made new by one install at a time
+// and removed when it is closed; a file of that name made by anything else
+// is never opened or removed, only waited for. The folder is made if
 // create and absent, and checked and held as a shared folder, so only an
-// administrator can make or hold the lock. It waits up to five minutes.
+// administrator can make or hold the lock. It waits up to lockWait.
 // The release closes the lock and the folder; with remove, it also
 // removes the folder if the lock made it and it is empty.
 func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
@@ -956,7 +980,7 @@ func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
 		return nil, err
 	}
 	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
-	deadline := time.Now().Add(5 * time.Minute)
+	deadline := time.Now().Add(lockWait)
 	for {
 		made := false
 		if create {
@@ -979,7 +1003,7 @@ func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
 		if err != nil {
 			return nil, err
 		}
-		h, err := windows.CreateFile(lp, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE, 0, sa, windows.OPEN_ALWAYS,
+		h, err := windows.CreateFile(lp, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE, 0, sa, windows.CREATE_NEW,
 			windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_DELETE_ON_CLOSE|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 		if err == nil {
 			var info windows.ByHandleFileInformation
@@ -1007,11 +1031,11 @@ func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
 		}
 		windows.CloseHandle(hold)
 		// Held by another install, or being removed as it releases it.
-		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		if !errors.Is(err, windows.ERROR_FILE_EXISTS) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			return nil, fmt.Errorf("the install lock %s: %v", lockPath, err)
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("another install held the lock %s for five minutes", lockPath)
+			return nil, fmt.Errorf("the install lock %s stayed there for %v: another install holds it, or, if none is running, it was left (an administrator may remove it)", lockPath, lockWait)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

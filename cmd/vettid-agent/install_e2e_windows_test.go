@@ -294,6 +294,26 @@ func TestInstallEndToEnd(t *testing.T) {
 			}
 		}
 	})
+
+	// Program Files holds other programs' folders and links: one beside
+	// VettID doesn't stop an install.
+	t.Run("a link beside VettID in Program Files doesn't stop it", func(t *testing.T) {
+		pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(pf, "vtest"+randomHex(4))
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, t.TempDir()).CombinedOutput(); err != nil {
+			t.Fatalf("mklink: %v: %s", err, out)
+		}
+		t.Cleanup(func() { os.Remove(link) })
+		nn := "inst" + randomHex(4)
+		t.Cleanup(func() { uninstallForTest(t, nn) })
+		if _, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
+			Program: filepath.Join(src, "vettid-agent.exe")}); err != nil {
+			t.Errorf("install: %v", err)
+		}
+	})
 }
 
 func copyFile(t *testing.T, from, to string) {

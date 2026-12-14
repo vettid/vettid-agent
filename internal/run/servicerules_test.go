@@ -196,3 +196,46 @@ func TestServiceRulesCheckPinnedPrograms(t *testing.T) {
 		t.Fatalf("same-account mode, pinned: %q %v", got, err)
 	}
 }
+
+// AdminOnlyAncestors checks every level, the named folder included, with
+// the rule for a folder above, up to the root, and never what the named
+// folder holds; an unsafe level is refused by name.
+func TestAdminOnlyAncestors(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "Program Files")
+	oldAt, oldEntries := adminOnlyAt, installEntriesAt
+	t.Cleanup(func() { adminOnlyAt, installEntriesAt = oldAt, oldEntries })
+	installEntriesAt = func(d string) error {
+		t.Errorf("the entries of %s were checked", d)
+		return nil
+	}
+	var seen []string
+	adminOnlyAt = func(p string, parent bool) error {
+		if !parent {
+			t.Errorf("%s checked as the folder itself", p)
+		}
+		seen = append(seen, p)
+		return nil
+	}
+	if err := AdminOnlyAncestors(dir); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) < 2 || seen[0] != dir || filepath.Dir(seen[len(seen)-1]) != seen[len(seen)-1] {
+		t.Fatalf("levels %q", seen)
+	}
+	adminOnlyAt = func(p string, _ bool) error {
+		if p == tmp {
+			return errors.New("can be changed by S-1-5-32-545")
+		}
+		return nil
+	}
+	if err := AdminOnlyAncestors(dir); err == nil || !strings.Contains(err.Error(), "its folder "+tmp+" can be changed") {
+		t.Errorf("an unsafe folder above: %v", err)
+	}
+	if err := AdminOnlyAncestors("relative"); err == nil {
+		t.Error("a relative path was accepted")
+	}
+}

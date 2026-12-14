@@ -149,8 +149,9 @@ func TestProgramStepRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := adminOnlyFolders
-	t.Cleanup(func() { adminOnlyFolders = old })
+	old, oldA := adminOnlyFolders, adminOnlyAncestors
+	t.Cleanup(func() { adminOnlyFolders, adminOnlyAncestors = old, oldA })
+	adminOnlyAncestors = func(string) error { return nil }
 	steps := func(t *testing.T, root string) (step, Installed) {
 		in := Installed{Service: "vettid-agent-roll", ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: filepath.Join(root, "VettID", "roll"),
 			Config: filepath.Join(root, "PD", "VettID", "agent", "roll.json")}
@@ -246,5 +247,29 @@ func TestConfigStepRollback(t *testing.T) {
 	}
 	if _, err := os.Lstat(in.Config); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the configuration: %v", err)
+	}
+}
+
+// A file named install.lock that the lock did not make is waited for,
+// never opened or removed: after the wait it is still there, unchanged.
+// CI only (the folder is made owned by Administrators).
+func TestInstallLockKeepsOtherFile(t *testing.T) {
+	requireElevatedInstall(t)
+	dir := filepath.Join(t.TempDir(), "VettID")
+	if _, err := makeFolder(dir, sharedFolderSDDL, true); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "install.lock")
+	if err := os.WriteFile(other, []byte("not the lock"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := lockWait
+	t.Cleanup(func() { lockWait = old })
+	lockWait = time.Second
+	if _, err := realInstallLock(dir, true); err == nil || !strings.Contains(err.Error(), "stayed there") {
+		t.Fatalf("the lock: %v", err)
+	}
+	if b, err := os.ReadFile(other); err != nil || string(b) != "not the lock" {
+		t.Errorf("the other file: %q, %v", b, err)
 	}
 }

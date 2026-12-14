@@ -144,7 +144,7 @@ jobs:
           go test -count=1 -v ./internal/install | tee "$RUNNER_TEMP/install.txt"
           for t in TestCheckMemberTestUsers TestCheckAccountReal TestCheckUAC TestCheckAccount \
                    TestAdministratorsWellKnownMember TestInDomain TestResolveMember TestRefusal \
-                   TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback; do
+                   TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback TestInstallLockKeepsOtherFile; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
@@ -367,7 +367,8 @@ jobs:
           done
           for t in "the_service's_configuration" one_LSA_grant "the_service's_access_list" the_files \
                    a_second_install_of_the_name_is_refused "the_member_may_start_and_query_it,_not_stop_or_change_it" it_starts_with_its_privileges \
-                   two_more_pairings_install_beside_the_first,_at_once; do
+                   two_more_pairings_install_beside_the_first,_at_once \
+                   a_link_beside_VettID_in_Program_Files_doesn't_stop_it; do
             grep -qF -- "--- PASS: TestInstallEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::install: $t did not pass"; exit 1; }
           done
       # A3.10b's second measurement, for the owner's decision B: the

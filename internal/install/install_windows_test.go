@@ -192,6 +192,21 @@ func TestRunSteps(t *testing.T) {
 	if !strings.Contains(err.Error(), "b: refused; what it had made was undone") {
 		t.Errorf("failed at b: %v", err)
 	}
+	// A step whose own cleanup failed: not "undone", and the steps
+	// before it reported apart.
+	own := step{what: "o", do: func() error { return withCleanup(errors.New("refused"), errors.New("in use")) }}
+	err = runSteps([]step{mk("a", false, false), own})
+	if s := err.Error(); strings.Contains(s, "what it had made was undone") || !strings.Contains(s, "so it is left: in use; the steps done before it were undone") {
+		t.Errorf("own cleanup failed: %v", err)
+	}
+	err = runSteps([]step{own})
+	if s := err.Error(); strings.Contains(s, "undone;") || strings.Contains(s, "was undone") || !strings.HasSuffix(s, "so it is left: in use") {
+		t.Errorf("own cleanup failed, first step: %v", err)
+	}
+	err = runSteps([]step{mk("a", false, true), own})
+	if s := err.Error(); !strings.Contains(s, "of the steps done before it, these could not be undone and are left: a (stuck)") {
+		t.Errorf("both: %v", err)
+	}
 }
 
 // withInstallSeams points Install's paths at a folder of the test's and
@@ -534,9 +549,10 @@ func TestProgramStepRefusesWritableVettID(t *testing.T) {
 	if err := os.WriteFile(prog, []byte("program"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	old := adminOnlyFolders
-	t.Cleanup(func() { adminOnlyFolders = old })
+	old, oldA := adminOnlyFolders, adminOnlyAncestors
+	t.Cleanup(func() { adminOnlyFolders, adminOnlyAncestors = old, oldA })
 	adminOnlyFolders = func(string) error { return nil }
+	adminOnlyAncestors = func(string) error { return nil }
 	in := Installed{Service: "vettid-agent-work", ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: filepath.Join(vettid, "work"),
 		Config: filepath.Join(dir, "work.json")}
 	steps, err := realSteps(Options{Name: "work", Member: Member{SID: "S-1-5-21-1-2-3-1001"}, Program: prog}, &in)
@@ -551,5 +567,35 @@ func TestProgramStepRefusesWritableVettID(t *testing.T) {
 	}
 	if _, err := os.Lstat(vettid); err != nil {
 		t.Errorf("VettID, found, was removed: %v", err)
+	}
+}
+
+// The real lock refuses a %ProgramData%\VettID a non-administrator may
+// change, and Install gives that refusal the shared folder's text.
+func TestInstallLockRefusesSharedFolder(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vettid := filepath.Join(dir, "VettID")
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := makeFolder(vettid, "D:P(A;OICI;FA;;;"+u.User.Sid.String()+")(A;OICI;FA;;;BU)", true); err != nil {
+		t.Fatal(err)
+	}
+	_, lerr := realInstallLock(vettid, true)
+	if !errors.Is(lerr, ErrSharedFolder) {
+		t.Fatalf("the lock: %v", lerr)
+	}
+	if _, err := os.Lstat(filepath.Join(vettid, "install.lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the lock file: %v", err)
+	}
+	withInstallSeams(t)
+	installLock = func(string, bool) (func(bool) error, error) { return nil, lerr }
+	_, err = Install(Options{Name: "work", Member: Member{Name: `PC\bob`, SID: "S-1-5-21-1-2-3-1001"}, Program: `C:\x\vettid-agent.exe`})
+	if !errors.Is(err, ErrSharedFolder) || Refusal(err, `PC\bob`) != Refusal(lerr, `PC\bob`) {
+		t.Errorf("Install: %v", err)
 	}
 }
