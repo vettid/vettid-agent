@@ -81,24 +81,32 @@ func TestInstallRollbackReal(t *testing.T) {
 	}
 }
 
-// The install lock: a second taker waits until the first releases it.
-// CI only (only an administrator may make the global lock).
+// The install lock: a second taker waits until the first releases it; a
+// failed install's release removes the folder the lock made, when it is
+// empty; and a lock not allowed to make the folder reports it absent.
+// CI only (the folder is made owned by Administrators).
 func TestInstallLock(t *testing.T) {
 	requireElevatedInstall(t)
-	unlock, err := realInstallLock()
+	dir := filepath.Join(t.TempDir(), "VettID")
+	if _, err := realInstallLock(dir, false); !errors.Is(err, errNoSharedFolder) {
+		t.Fatalf("no folder, not made: %v", err)
+	}
+	unlock, err := realInstallLock(dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := make(chan time.Time, 1)
 	go func() {
-		u2, err := realInstallLock()
+		u2, err := realInstallLock(dir, true)
 		if err != nil {
 			t.Errorf("the second taker: %v", err)
 			got <- time.Time{}
 			return
 		}
 		got <- time.Now()
-		u2()
+		if err := u2(true); err != nil {
+			t.Errorf("the second release: %v", err)
+		}
 	}()
 	select {
 	case <-got:
@@ -106,7 +114,9 @@ func TestInstallLock(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 	}
 	released := time.Now()
-	unlock()
+	if err := unlock(true); err != nil {
+		t.Fatalf("the first release: %v", err)
+	}
 	select {
 	case at := <-got:
 		if at.Before(released) {
@@ -114,5 +124,118 @@ func TestInstallLock(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the second taker never got the lock")
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the folder after a failed install's release: %v", err)
+	}
+}
+
+// A failure inside the program step undoes only what it made: with
+// %ProgramFiles%\VettID found, its files and its folder; with it made by
+// the step, that folder too. A file it did not make keeps its folder. CI
+// only (the folders are made owned by Administrators).
+func TestProgramStepRollback(t *testing.T) {
+	requireElevatedInstall(t)
+	prog, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := adminOnlyFolders
+	t.Cleanup(func() { adminOnlyFolders = old })
+	steps := func(t *testing.T, root string) (step, Installed) {
+		in := Installed{Service: "vettid-agent-roll", ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: filepath.Join(root, "VettID", "roll"),
+			Config: filepath.Join(root, "PD", "VettID", "agent", "roll.json")}
+		in.Program = filepath.Join(in.ProgramDir, programName)
+		s, err := realSteps(Options{Name: "roll", Member: Member{SID: "S-1-5-21-1-2-3-1001"}, Program: prog}, &in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s[0], in
+	}
+	t.Run("the last check fails, VettID found", func(t *testing.T) {
+		root := t.TempDir()
+		if _, err := makeFolder(filepath.Join(root, "VettID"), sharedFolderSDDL, true); err != nil {
+			t.Fatal(err)
+		}
+		s, in := steps(t, root)
+		adminOnlyFolders = func(p string) error {
+			if p == in.ProgramDir {
+				return errors.New("made to fail")
+			}
+			return nil
+		}
+		if err := s.do(); err == nil || !strings.Contains(err.Error(), "made to fail") {
+			t.Fatalf("do: %v", err)
+		}
+		if _, err := os.Lstat(in.ProgramDir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the program folder: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "VettID")); err != nil {
+			t.Errorf("VettID, found, was removed: %v", err)
+		}
+	})
+	t.Run("VettID made and refused", func(t *testing.T) {
+		// Made in the test's own folder, it inherits that folder's access
+		// list, which the hold refuses.
+		root := t.TempDir()
+		s, _ := steps(t, root)
+		adminOnlyFolders = func(string) error { return nil }
+		if err := s.do(); !errors.Is(err, ErrSharedFolder) {
+			t.Fatalf("do: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "VettID")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("VettID, made, was left: %v", err)
+		}
+	})
+	t.Run("undo leaves a file it did not make", func(t *testing.T) {
+		root := t.TempDir()
+		if _, err := makeFolder(filepath.Join(root, "VettID"), sharedFolderSDDL, true); err != nil {
+			t.Fatal(err)
+		}
+		s, in := steps(t, root)
+		adminOnlyFolders = func(string) error { return nil }
+		if err := s.do(); err != nil {
+			t.Fatalf("do: %v", err)
+		}
+		other := filepath.Join(in.ProgramDir, "other.txt")
+		if err := os.WriteFile(other, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.undo(); err == nil {
+			t.Error("undo removed a folder holding a file it did not make")
+		}
+		if _, err := os.Lstat(other); err != nil {
+			t.Errorf("the other file: %v", err)
+		}
+		if _, err := os.Lstat(in.Program); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the program: %v", err)
+		}
+	})
+}
+
+// A configuration that can't be read back as the service reads it is
+// removed. CI only (it is made owned by Administrators).
+func TestConfigStepRollback(t *testing.T) {
+	requireElevatedInstall(t)
+	prog, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	n := "conf" + hex.EncodeToString(b)
+	in := Installed{Service: channel.ServiceName(n), ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: filepath.Join(root, "VettID", n),
+		Config: filepath.Join(root, n+".json")}
+	s, err := realSteps(Options{Name: n, Member: Member{SID: "S-1-5-21-1-2-3-1001"}, Program: prog}, &in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Written to the test's folder, it is not where the service reads it.
+	if err := s[2].do(); err == nil || !strings.Contains(err.Error(), "reading it back") {
+		t.Fatalf("do: %v", err)
+	}
+	if _, err := os.Lstat(in.Config); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the configuration: %v", err)
 	}
 }

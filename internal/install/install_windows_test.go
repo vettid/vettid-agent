@@ -211,7 +211,7 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 	accountLeftovers = func(string) (string, error) { return "", nil }
 	oldLock := installLock
 	t.Cleanup(func() { installLock = oldLock })
-	installLock = func() (func(), error) { return func() {}, nil }
+	installLock = func(string, bool) (func(bool) error, error) { return func(bool) error { return nil }, nil }
 	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return pf, nil }
 	configPath = func(n string) (string, error) { return filepath.Join(pd, "VettID", "agent", n+".json"), nil }
 	serviceExists = func(string) (bool, error) { return false, nil }
@@ -512,5 +512,44 @@ func TestWithCleanup(t *testing.T) {
 	got := withCleanup(base, errors.New("in use"))
 	if !errors.Is(got, base) || got.Error() != "refused; and its own part could not all be undone, so it is left: in use" {
 		t.Errorf("%v", got)
+	}
+}
+
+// A %ProgramFiles%\VettID that a non-administrator may change is refused
+// before anything is made in it.
+func TestProgramStepRefusesWritableVettID(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vettid := filepath.Join(dir, "VettID")
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := makeFolder(vettid, "D:P(A;OICI;FA;;;"+u.User.Sid.String()+")(A;OICI;FA;;;BU)", true); err != nil {
+		t.Fatal(err)
+	}
+	prog := filepath.Join(dir, "vettid-agent.exe")
+	if err := os.WriteFile(prog, []byte("program"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := adminOnlyFolders
+	t.Cleanup(func() { adminOnlyFolders = old })
+	adminOnlyFolders = func(string) error { return nil }
+	in := Installed{Service: "vettid-agent-work", ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: filepath.Join(vettid, "work"),
+		Config: filepath.Join(dir, "work.json")}
+	steps, err := realSteps(Options{Name: "work", Member: Member{SID: "S-1-5-21-1-2-3-1001"}, Program: prog}, &in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := steps[0].do(); !errors.Is(err, ErrSharedFolder) || !strings.Contains(err.Error(), vettid) {
+		t.Fatalf("do: %v", err)
+	}
+	if _, err := os.Lstat(in.ProgramDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the program folder was made: %v", err)
+	}
+	if _, err := os.Lstat(vettid); err != nil {
+		t.Errorf("VettID, found, was removed: %v", err)
 	}
 }

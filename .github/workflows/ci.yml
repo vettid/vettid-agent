@@ -144,7 +144,7 @@ jobs:
           go test -count=1 -v ./internal/install | tee "$RUNNER_TEMP/install.txt"
           for t in TestCheckMemberTestUsers TestCheckAccountReal TestCheckUAC TestCheckAccount \
                    TestAdministratorsWellKnownMember TestInDomain TestResolveMember TestRefusal \
-                   TestInstallRollbackReal TestInstallLock; do
+                   TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
