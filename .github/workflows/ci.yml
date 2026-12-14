@@ -509,7 +509,13 @@ jobs:
           # On the system drive: a batch file is run only from NTFS
           # (internal/run), and RUNNER_TEMP's drive may be another file
           # system on the runner image. Both drives are shown.
-          Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystemType, FileSystemLabel -AutoSize | Out-String | Write-Host
+          Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystemType, FileSystemLabel, @{n='FreeMB';e={[int](.SizeRemaining/1MB)}}, @{n='SizeMB';e={[int](.Size/1MB)}} -AutoSize | Out-String | Write-Host
+          # What takes the system drive, when its space runs short.
+          foreach ($d in 'Users', 'ProgramData\Microsoft\Windows\WER', 'Windows\Temp') {
+            $f = Join-Path $env:SystemDrive $d
+            $mb = [int]((Get-ChildItem -LiteralPath $f -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB)
+            Write-Host "${f}: ${mb} MB"
+          }
           $base = Join-Path $env:SystemDrive 'vettid-runtest'
           $dir = Join-Path $base 'runtest'
           $tmp = Join-Path $base 'runtest-tmp'
