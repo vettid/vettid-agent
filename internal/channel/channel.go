@@ -122,7 +122,7 @@ func Admit(op Op, id Identity) error {
 		// is refused pair, as it is refused tools: a program of theirs can
 		// elevate through a known User Account Control bypass, without a
 		// prompt. It may still forget the pairing, elevated (owner decision
-		// a, GC #15862).
+		// a, GC #27295; AGENT-PLAN 0.1.31, A5.5).
 		if op == OpPair && id.Member && id.HoldsAdmins {
 			return ErrMemberIsAdmin
 		}

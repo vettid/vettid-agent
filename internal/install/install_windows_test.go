@@ -200,10 +200,11 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 		t.Fatal(err)
 	}
 	pf, pd = filepath.Join(dir, "pf"), filepath.Join(dir, "pd")
-	oldKnown, oldCfg, oldSvc, oldSrc, oldSteps := knownFolder, configPath, serviceExists, eventSourceExists, installSteps
+	oldKnown, oldCfg, oldSvc, oldSrc, oldSteps, oldLeft := knownFolder, configPath, serviceExists, eventSourceExists, installSteps, accountLeftovers
 	t.Cleanup(func() {
-		knownFolder, configPath, serviceExists, eventSourceExists, installSteps = oldKnown, oldCfg, oldSvc, oldSrc, oldSteps
+		knownFolder, configPath, serviceExists, eventSourceExists, installSteps, accountLeftovers = oldKnown, oldCfg, oldSvc, oldSrc, oldSteps, oldLeft
 	})
+	accountLeftovers = func(string) (string, error) { return "", nil }
 	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return pf, nil }
 	configPath = func(n string) (string, error) { return filepath.Join(pd, "VettID", "agent", n+".json"), nil }
 	serviceExists = func(string) (bool, error) { return false, nil }
@@ -271,6 +272,29 @@ func TestInstallPreflight(t *testing.T) {
 		}
 		try(t, "work", ErrInstalled, d)
 	})
+	t.Run("a state folder left by an earlier install", func(t *testing.T) {
+		_, pd := setup(t)
+		d := filepath.Join(pd, "VettID", "agent", "work")
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		try(t, "work", ErrInstalled, d)
+	})
+	t.Run("the account's profile or rights left", func(t *testing.T) {
+		setup(t)
+		accountLeftovers = func(sid string) (string, error) {
+			if !strings.HasPrefix(sid, "S-1-5-80-") {
+				t.Errorf("asked about %s", sid)
+			}
+			return "a profile of the service's account " + sid + " exists", nil
+		}
+		try(t, "work", ErrInstalled, "a profile of the service's account S-1-5-80-")
+	})
+	t.Run("the account's leftovers unreadable", func(t *testing.T) {
+		setup(t)
+		accountLeftovers = func(string) (string, error) { return "", errors.New("LSA refused") }
+		try(t, "work", ErrInstallFailed, "LSA refused")
+	})
 	t.Run("a shared folder this account made", func(t *testing.T) {
 		_, pd := setup(t)
 		if err := os.MkdirAll(filepath.Join(pd, "VettID"), 0o755); err != nil {
@@ -299,5 +323,69 @@ func TestNewPipeName(t *testing.T) {
 	b, _ := newPipeName("work")
 	if a == b || !strings.HasPrefix(a, "vettid-agent-work-") || len(a) != len("vettid-agent-work-")+32 {
 		t.Errorf("%q, %q", a, b)
+	}
+}
+
+// setFolderAccess grants the service's account its entry on the agent
+// folder, that folder only, keeping the folder's other entries and
+// changing nothing in the folders inside it; revoking removes that
+// entry only. On a folder of this test's own.
+func TestSetFolderAccess(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := filepath.Join(dir, "agent")
+	// The installer's access list, and this test's account, which owns it
+	// (it can't make Administrators the owner unelevated) and may change it.
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := makeFolder(agent, strings.TrimPrefix(sharedFolderSDDL, "O:BA")+"(A;OICI;FA;;;"+u.User.Sid.String()+")"); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(agent, "other")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	read := func(p string) string {
+		t.Helper()
+		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sd.String()
+	}
+	before, childBefore := read(agent), read(child)
+	sid, _ := windows.StringToSid("S-1-5-80-1-2-3-4-5")
+	if err := setFolderAccess(agent, sid, windows.GRANT_ACCESS); err != nil {
+		t.Fatal(err)
+	}
+	granted := read(agent)
+	if !strings.Contains(granted, "(A;;0x1200ad;;;S-1-5-80-1-2-3-4-5)") || !strings.HasPrefix(granted, "D:P") {
+		t.Errorf("granted: %s", granted)
+	}
+	for _, e := range []string{"(A;OICI;FA;;;BA)", "(A;OICI;FA;;;SY)", "(A;OICI;0x1200a9;;;BU)"} {
+		if !strings.Contains(granted, e) {
+			t.Errorf("lost %s: %s", e, granted)
+		}
+	}
+	if got := read(child); got != childBefore {
+		t.Errorf("the folder inside changed: %s, was %s", got, childBefore)
+	}
+	if err := setFolderAccess(agent, sid, windows.REVOKE_ACCESS); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(agent); got != before {
+		t.Errorf("revoked: %s, was %s", got, before)
+	}
+	// A junction is refused, not followed.
+	link := filepath.Join(dir, "link")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, agent).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	if err := setFolderAccess(link, sid, windows.GRANT_ACCESS); err == nil || !strings.Contains(err.Error(), "link") {
+		t.Errorf("a junction: %v", err)
 	}
 }

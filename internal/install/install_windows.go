@@ -106,6 +106,9 @@ var (
 	// eventSourceExists reports whether an Event Log source of that name
 	// exists in the Application log.
 	eventSourceExists = realEventSourceExists
+	// accountLeftovers names what the service's account (sid) has left
+	// from an earlier install: a profile, or rights through LSA.
+	accountLeftovers = realAccountLeftovers
 	// adminOnlyFolders is the program folder's check (run.AdminOnlyFolders).
 	adminOnlyFolders = run.AdminOnlyFolders
 	// installSteps are the changes Install makes, in order.
@@ -173,7 +176,18 @@ func preflight(in Installed) error {
 	if exists {
 		return fmt.Errorf("%w: the event source %s exists", ErrInstalled, in.Service)
 	}
-	for _, p := range []string{in.Config, in.ProgramDir} {
+	// The service's account comes from the name alone, so a state folder,
+	// a profile or a grant left by an earlier install of the name would be
+	// the new service's: the state of a pairing made for another member.
+	left, err := accountLeftovers(in.ServiceSID)
+	if err != nil {
+		return fmt.Errorf("%w: looking for what an earlier install of the name left: %v", ErrInstallFailed, err)
+	}
+	if left != "" {
+		return fmt.Errorf("%w: %s", ErrInstalled, left)
+	}
+	state := filepath.Join(filepath.Dir(in.Config), strings.TrimSuffix(filepath.Base(in.Config), ".json"))
+	for _, p := range []string{in.Config, in.ProgramDir, state} {
 		if _, err := os.Lstat(p); err == nil {
 			return fmt.Errorf("%w: %s exists", ErrInstalled, p)
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -323,9 +337,11 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				}
 			}
 			// The folder is new: a folder of that name, made since the
-			// check, is refused.
+			// check, is refused and left as it is.
 			if _, err := makeFolder(in.ProgramDir, "new"); err != nil {
-				undo()
+				if madePF {
+					os.Remove(vettidPF)
+				}
 				return err
 			}
 			files := map[string][]byte{programName: program}
@@ -363,19 +379,20 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			if madePD, err = makeFolder(vettidPD, sharedFolderSDDL); err != nil {
 				return err
 			}
-			if madeAgent, err = makeFolder(agentDir, sharedFolderSDDL); err != nil {
-				if madePD {
-					os.Remove(vettidPD)
-				}
+			// Each checked again before anything is made through it: made by
+			// this install, or found and checked before, it must still be an
+			// administrator-only folder and not a link.
+			if err := checkSharedFolder(vettidPD, false); err != nil {
+				removeMade(false, agentDir, madePD, vettidPD)
 				return err
 			}
-			// Checked again: made by this install, or found and checked
-			// before, it must still be administrator-only.
-			for _, p := range []string{vettidPD, agentDir} {
-				if err := checkSharedFolder(p, p == agentDir); err != nil {
-					removeMade(madeAgent, agentDir, madePD, vettidPD)
-					return err
-				}
+			if madeAgent, err = makeFolder(agentDir, sharedFolderSDDL); err != nil {
+				removeMade(false, agentDir, madePD, vettidPD)
+				return err
+			}
+			if err := checkSharedFolder(agentDir, true); err != nil {
+				removeMade(madeAgent, agentDir, madePD, vettidPD)
+				return err
 			}
 			if err := setFolderAccess(agentDir, svcSID, windows.GRANT_ACCESS); err != nil {
 				removeMade(madeAgent, agentDir, madePD, vettidPD)
@@ -411,7 +428,17 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 	}, {
 		what: "the event source " + in.Service,
 		do: func() error {
-			return eventlog.InstallAsEventCreate(in.Service, eventlog.Error|eventlog.Warning|eventlog.Info)
+			err := eventlog.InstallAsEventCreate(in.Service, eventlog.Error|eventlog.Warning|eventlog.Info)
+			if err != nil {
+				// Its key may be made before a value fails; it was not there
+				// before (preflight), so it is this install's.
+				if rerr := eventlog.Remove(in.Service); rerr != nil {
+					if exists, _ := eventSourceExists(in.Service); exists {
+						return fmt.Errorf("%v; its registry key is left: %v", err, rerr)
+					}
+				}
+			}
+			return err
 		},
 		undo: func() error { return eventlog.Remove(in.Service) },
 	}, {
@@ -491,14 +518,40 @@ func removeMade(madeAgent bool, agentDir string, madePD bool, vettidPD string) e
 }
 
 // setFolderAccess grants the service's account stateFolderRights on the
-// agent folder, that folder only, or revokes what it holds there; the
-// folder's other entries are kept.
+// agent folder, that folder only, or revokes what it holds there. The
+// folder's other entries, its protection from inheritance and its
+// auto-inherit flag are kept. It is written through the folder's own
+// handle (SetKernelObjectSecurity), which changes that folder only: the
+// folders in it, other pairings' state folders included, which an
+// administrator may not be able to open, are left as they are.
 func setFolderAccess(path string, sid *windows.SID, mode windows.ACCESS_MODE) error {
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return fmt.Errorf("%s is a link or not a folder", path)
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
 	old, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	control, _, err := sd.Control()
 	if err != nil {
 		return err
 	}
@@ -515,14 +568,33 @@ func setFolderAccess(path string, sid *windows.SID, mode windows.ACCESS_MODE) er
 	if err != nil {
 		return err
 	}
-	// Inheritance from above stays as it was found.
-	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
-	if control, _, err := sd.Control(); err != nil {
+	nsd, err := windows.NewSecurityDescriptor()
+	if err != nil {
 		return err
-	} else if control&windows.SE_DACL_PROTECTED != 0 {
-		info = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
 	}
-	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, info, nil, nil, acl, nil)
+	if err := nsd.SetDACL(acl, true, false); err != nil {
+		return err
+	}
+	keep := windows.SECURITY_DESCRIPTOR_CONTROL(windows.SE_DACL_PROTECTED | windows.SE_DACL_AUTO_INHERITED)
+	if err := nsd.SetControl(keep, control&keep); err != nil {
+		return err
+	}
+	return windows.SetKernelObjectSecurity(h, windows.DACL_SECURITY_INFORMATION, nsd)
+}
+
+// RevokeAgentFolderAccess removes pairing n's service account's entry
+// from the agent folder (%ProgramData%\VettID\agent), changing that
+// folder only, for the uninstaller.
+func RevokeAgentFolderAccess(n string) error {
+	cfg, err := configPath(n)
+	if err != nil {
+		return err
+	}
+	sid, err := windows.StringToSid(channel.ServiceSID(channel.ServiceName(n)))
+	if err != nil {
+		return err
+	}
+	return setFolderAccess(filepath.Dir(cfg), sid, windows.REVOKE_ACCESS)
 }
 
 // writeNew writes a new file, refusing one that exists.
@@ -671,4 +743,27 @@ func realEventSourceExists(name string) (bool, error) {
 	}
 	k.Close()
 	return true, nil
+}
+
+func realAccountLeftovers(sidText string) (string, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+sidText, registry.QUERY_VALUE)
+	if err == nil {
+		k.Close()
+		return "a profile of the service's account " + sidText + " exists", nil
+	}
+	if !errors.Is(err, registry.ErrNotExist) {
+		return "", err
+	}
+	sid, err := windows.StringToSid(sidText)
+	if err != nil {
+		return "", err
+	}
+	rights, err := runner.Rights(sid)
+	if err != nil {
+		return "", err
+	}
+	if len(rights) > 0 {
+		return "the service's account " + sidText + " holds rights (" + strings.Join(rights, ", ") + ")", nil
+	}
+	return "", nil
 }

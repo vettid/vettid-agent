@@ -365,7 +365,8 @@ jobs:
             grep -qF -- "--- PASS: TestServiceEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           for t in "the_service's_configuration" one_LSA_grant "the_service's_access_list" the_files \
-                   a_second_install_of_the_name_is_refused "the_member_may_start_and_query_it,_not_stop_or_change_it" it_starts_with_its_privileges; do
+                   a_second_install_of_the_name_is_refused "the_member_may_start_and_query_it,_not_stop_or_change_it" it_starts_with_its_privileges \
+                   a_second_pairing_installs_beside_the_first; do
             grep -qF -- "--- PASS: TestInstallEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::install: $t did not pass"; exit 1; }
           done
       # A3.10b's second measurement, for the owner's decision B: the

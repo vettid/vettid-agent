@@ -113,10 +113,27 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := sd.String()
-		t.Logf("%s", got)
-		if strings.Contains(got, ";;;IU)") || !strings.Contains(got, "(A;;RPLC;;;"+member.sid.String()+")") {
-			t.Errorf("access list %s", got)
+		t.Logf("%s", sd.String())
+		acl, _, err := sd.DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		masks := map[string]uint32{}
+		for i := uint32(0); i < uint32(acl.AceCount); i++ {
+			var ace *windows.ACCESS_ALLOWED_ACE
+			if err := windows.GetAce(acl, i, &ace); err != nil {
+				t.Fatal(err)
+			}
+			if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+				t.Errorf("entry %d is of type %d", i, ace.Header.AceType)
+			}
+			masks[(*windows.SID)(unsafe.Pointer(&ace.SidStart)).String()] |= uint32(ace.Mask)
+		}
+		if m := masks[member.sid.String()]; m != windows.SERVICE_START|windows.SERVICE_QUERY_STATUS {
+			t.Errorf("the member's rights %#x, want start and query status only", m)
+		}
+		if _, ok := masks["S-1-5-4"]; ok {
+			t.Error("INTERACTIVE has an entry")
 		}
 	})
 
@@ -199,6 +216,31 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("stop: %v", err)
 		}
 	})
+
+	// The first pairing's service made its state folder in the agent
+	// folder when it started; the agent folder's entry for the second
+	// pairing's account is added beside it, and the first's is kept.
+	t.Run("a second pairing installs beside the first", func(t *testing.T) {
+		cfg, _ := channel.ConfigPath(n)
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(cfg), n)); err != nil {
+			t.Logf("the first pairing's state folder: %v", err)
+		}
+		n2 := "inst" + randomHex(4)
+		rc, out, errOut := runAs(t, nil, "install", "--name", n2, "--member", member.name, "--yes")
+		t.Cleanup(func() { uninstallForTest(t, n2) })
+		if rc != 0 {
+			t.Fatalf("install: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		sd, err := windows.GetNamedSecurityInfo(filepath.Dir(cfg), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sid := range []string{svcSID, channel.ServiceSID(channel.ServiceName(n2))} {
+			if !strings.Contains(sd.String(), ";;;"+sid+")") {
+				t.Errorf("the agent folder has no entry for %s: %s", sid, sd.String())
+			}
+		}
+	})
 }
 
 func copyFile(t *testing.T, from, to string) {
@@ -268,8 +310,8 @@ func uninstallForTest(t *testing.T, n string) {
 		t.Errorf("the configuration file: %v", err)
 	}
 	agentDir := filepath.Dir(cfg)
-	if out, err := exec.Command("icacls", agentDir, "/remove", "*"+svcSID).CombinedOutput(); err != nil {
-		t.Errorf("the agent folder's entry: %v: %s", err, out)
+	if err := installer.RevokeAgentFolderAccess(n); err != nil {
+		t.Errorf("the agent folder's entry: %v", err)
 	}
 	state := filepath.Join(agentDir, n)
 	if _, err := os.Stat(state); err == nil {
