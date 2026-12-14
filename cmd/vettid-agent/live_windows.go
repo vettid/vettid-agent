@@ -213,8 +213,66 @@ func parseLive(b []byte) (sweep.Live, error) {
 // slot out of use, a key mark, a process left alone, a runner account
 // missing) or could not run, 0 otherwise. With no runner account and no
 // records folder it does nothing; not elevated, it says the sweep did
-// not run.
+// not run. Elevated, it then reads the runner accounts back
+// (statusRunnerAccounts).
 func statusSweep(n string, stdout, stderr io.Writer) int {
+	elevated := windows.GetCurrentThreadEffectiveToken().IsElevated()
+	code := sweepStatus(n, stdout, stderr)
+	if c := statusRunnerAccounts(n, elevated, stdout, stderr); c > code {
+		code = c
+	}
+	return code
+}
+
+// runnerAccount reads back pairing n's runner in slot: whether a local
+// user has its name, and how it differs from a runner as installed
+// (runner.Check's problems: its rights and denies, its flags, hidden,
+// not an administrator). A test replaces it.
+var runnerAccount = func(n string, slot int) (name string, found bool, problems []string, err error) {
+	name, err = runner.Name(n, slot)
+	if err != nil {
+		return "", false, nil, err
+	}
+	_, found, err = runner.LocalSID(n, slot)
+	if err != nil || !found {
+		return name, found, nil, err
+	}
+	r, err := runner.Check(name)
+	if err != nil {
+		return name, true, nil, err
+	}
+	return name, true, r.Problems(), nil
+}
+
+// statusRunnerAccounts is the elevated status's re-check of pairing n's
+// runner accounts (AGENT-PLAN A3.10c: the console, RDP and network logon
+// denies are re-checked only by the elevated status and at install and
+// upgrade; the service can't read account rights). A runner that is not
+// as installed, or can't be read, is named, with exit status 1; a missing
+// one is the sweep's to report. Not elevated, it says nothing. The texts
+// are chosen, not in the spec.
+func statusRunnerAccounts(n string, elevated bool, stdout, stderr io.Writer) int {
+	if !elevated {
+		return 0
+	}
+	code := 0
+	for slot := 1; slot <= runslots.Count; slot++ {
+		name, found, problems, err := runnerAccount(n, slot)
+		switch {
+		case err != nil:
+			fmt.Fprintf(stderr, "vettid-agent status: the run account of slot %d could not be read back: %v\n", slot, err)
+			code = 1
+		case !found:
+		case len(problems) > 0:
+			fmt.Fprintf(stdout, "Run account %s (slot %d) is not as installed: %s.\n", name, slot, strings.Join(problems, "; "))
+			code = 1
+		}
+	}
+	return code
+}
+
+// sweepStatus is the elevated status's sweep (statusSweep's first part).
+func sweepStatus(n string, stdout, stderr io.Writer) int {
 	// The effective token: a caller impersonating another user is that user.
 	elevated := windows.GetCurrentThreadEffectiveToken().IsElevated()
 	notSwept := func() int {

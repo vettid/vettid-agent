@@ -60,6 +60,10 @@ var (
 	// ErrInstallFailed: a step of the install failed; what it made has
 	// been undone, or what is left is named.
 	ErrInstallFailed = errors.New("the install failed")
+	// ErrRunnersNotStored: everything was installed, but the runner
+	// accounts' passwords could not be handed to the service, so runs stay
+	// off (the lead's call a); nothing is undone.
+	ErrRunnersNotStored = errors.New("the runner passwords were not stored")
 )
 
 // PrivilegesRefused are the privileges a member may not hold, itself or
@@ -113,12 +117,15 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrInstalled):
 		// (chosen; not in the spec)
 		return "A connector of this name is already installed on this computer (" + detail(err) + "). Choose another name, or remove that one first."
+	case errors.Is(err, ErrRunnersNotStored):
+		// (chosen; not in the spec)
+		return "The connector is installed, but it can't run programs yet: its run accounts' passwords could not be handed to its service (" + detail(err) + "). Runs stay off until they are. Run `vettid-agent install --upgrade` for this pairing once it is available, or remove the pairing with `vettid-agent uninstall`."
 	case errors.Is(err, ErrSharedFolder):
 		// (chosen; not in the spec)
 		return "The connector's shared folder can be changed by an account that is not an administrator (" + detail(err) + "). The connector doesn't install into it or take it over. An administrator should check who made it, remove it, and run this again."
 	case errors.Is(err, ErrInstallFailed):
 		// (chosen; not in the spec)
-		return "The connector could not be installed (" + detail(err) + "). Run this again; if it keeps failing, the reason above says which step failed."
+		return "The connector could not be installed (" + detail(err) + "). Run this again; if it keeps failing, the reason in parentheses says which step failed."
 	case errors.Is(err, ErrNotUser):
 		// (chosen; not in the spec)
 		return user + " is not a user account on this computer. Name the standard account the agent runs in, and run this again."
@@ -135,7 +142,7 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrInstallFailed} {
+	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrInstallFailed, ErrRunnersNotStored} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

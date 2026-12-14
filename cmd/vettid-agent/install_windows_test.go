@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 // checks pass unless checkErr is set, and the install is recorded.
 type fakeInstall struct {
 	checkErr, runErr error
+	note             string
 	ran              []installer.Options
 }
 
@@ -35,11 +37,17 @@ func withFakeInstall(t *testing.T, answer string) *fakeInstall {
 	installProgram = func() (string, error) { return `C:\build\vettid-agent.exe`, nil }
 	installRun = func(o installer.Options) (installer.Installed, error) {
 		f.ran = append(f.ran, o)
+		in := installer.Installed{Service: "vettid-agent-" + o.Name, ProgramDir: `C:\Program Files\VettID\` + o.Name,
+			Program: `C:\Program Files\VettID\` + o.Name + `\vettid-agent.exe`, Config: `C:\ProgramData\VettID\agent\` + o.Name + ".json", Launcher: true,
+			Runners: []string{"vtdr-0000aaaa-1", "vtdr-0000aaaa-2"}, Note: f.note}
+		if errors.Is(f.runErr, installer.ErrRunnersNotStored) {
+			// Installed, and the error says runs stay off.
+			return in, f.runErr
+		}
 		if f.runErr != nil {
 			return installer.Installed{}, f.runErr
 		}
-		return installer.Installed{Service: "vettid-agent-" + o.Name, ProgramDir: `C:\Program Files\VettID\` + o.Name,
-			Program: `C:\Program Files\VettID\` + o.Name + `\vettid-agent.exe`, Config: `C:\ProgramData\VettID\agent\` + o.Name + ".json", Launcher: true}, nil
+		return in, nil
 	}
 	installStdin = strings.NewReader(answer)
 	return f
@@ -67,6 +75,11 @@ func TestInstallCommand(t *testing.T) {
 		{name: "no answer", args: []string{"--name", "work", "--member", "bob"}, answer: "", rc: 1, out: "Nothing was installed."},
 		{name: "answered yes", args: []string{"--name", "work", "--member", "bob"}, answer: " Yes \n", rc: 0, ran: true, out: "Installed the service vettid-agent-work"},
 		{name: "--yes", args: []string{"--name", "work", "--member", "bob", "--yes"}, rc: 0, ran: true, out: account},
+		{name: "the run accounts", args: []string{"--name", "work", "--member", "bob", "--yes"}, rc: 0, ran: true, out: "Made the run accounts vtdr-0000aaaa-1 and vtdr-0000aaaa-2.\n"},
+		{name: "the hand-over failed", args: []string{"--name", "work", "--member", "bob", "--yes"},
+			runErr: fmt.Errorf("%w: handing over the runner passwords: the service refused them", installer.ErrRunnersNotStored), rc: 1, ran: true,
+			out: "Installed the service vettid-agent-work",
+			err: "The connector is installed, but it can't run programs yet: its run accounts' passwords could not be handed to its service (handing over the runner passwords: the service refused them). Runs stay off until they are."},
 		{name: "a name in use", args: []string{"--name", "work", "--member", "bob", "--yes"}, runErr: fmt.Errorf("%w: the service vettid-agent-work exists", installer.ErrInstalled), rc: 1, ran: true,
 			err: "A connector of this name is already installed on this computer (the service vettid-agent-work exists)."},
 	} {
@@ -78,7 +91,7 @@ func TestInstallCommand(t *testing.T) {
 			if rc != c.rc || (len(f.ran) > 0) != c.ran || !strings.Contains(out.String(), c.out) || !strings.Contains(errOut.String(), c.err) {
 				t.Errorf("exit %d (want %d), ran %v (want %v)\nstdout %q\nstderr %q", rc, c.rc, len(f.ran) > 0, c.ran, out.String(), errOut.String())
 			}
-			if c.ran && (f.ran[0].Name != "work" || f.ran[0].Member.SID != "S-1-5-21-1-2-3-1001" || f.ran[0].Program != `C:\build\vettid-agent.exe`) {
+			if c.ran && (f.ran[0].Name != "work" || f.ran[0].Member.SID != "S-1-5-21-1-2-3-1001" || f.ran[0].Program != `C:\build\vettid-agent.exe` || f.ran[0].SendRunners == nil) {
 				t.Errorf("installed %+v", f.ran[0])
 			}
 		})
@@ -98,5 +111,25 @@ func TestInstallPrintsAccountEitherWay(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"C:\Program Files\VettID\work\vettid-agent.exe" pair --name work`) {
 		t.Errorf("no pair line: %q", out.String())
+	}
+}
+
+// A failed hand-over prints what was installed, then the refusal; the
+// pair line is not printed. A note is printed after a good install.
+func TestInstallHandOverOutput(t *testing.T) {
+	f := withFakeInstall(t, "")
+	f.runErr = fmt.Errorf("%w: starting the service: it stopped at once", installer.ErrRunnersNotStored)
+	var out, errOut bytes.Buffer
+	if rc := run([]string{"install", "--name", "work", "--member", "bob", "--yes"}, &out, &errOut); rc != 1 {
+		t.Fatalf("exit %d", rc)
+	}
+	if strings.Contains(out.String(), " pair --name") || !strings.Contains(out.String(), "Made the run accounts") {
+		t.Errorf("stdout %q", out.String())
+	}
+	f = withFakeInstall(t, "")
+	f.note = "The service could not be stopped after the hand-over."
+	out.Reset()
+	if rc := run([]string{"install", "--name", "work", "--member", "bob", "--yes"}, &out, &errOut); rc != 0 || !strings.Contains(out.String(), f.note+"\n") {
+		t.Errorf("exit %d, stdout %q", rc, out.String())
 	}
 }
