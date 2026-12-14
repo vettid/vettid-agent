@@ -223,13 +223,15 @@ type Conn struct {
 	statusBackoff time.Duration
 	// collectFails counts consecutive failed collects (an episode);
 	// collectLogged is when one was last logged and collectCodes the codes
-	// already warned about in the episode (at most maxCollectCodes).
-	collectFails  int
-	collectLogged time.Time
-	collectCodes  map[string]bool
-	refreshAt     time.Time
-	statusID      string
-	ownerCheck    string
+	// already warned about in the episode (at most maxCollectCodes);
+	// longWaitLogged: a wait longer than longWait was logged in it.
+	collectFails   int
+	collectLogged  time.Time
+	collectCodes   map[string]bool
+	longWaitLogged bool
+	refreshAt      time.Time
+	statusID       string
+	ownerCheck     string
 
 	// The access session (VAULT-MESSAGING §6.8) as saved with each
 	// batch. accMu guards it: Access and CompareAndSetAccess are called from other
@@ -466,6 +468,10 @@ var deviceRefused = (*client.Device).Refused
 // wrap it.
 var dropResponse = func(body []byte) { clear(body) }
 
+// pollBackoff is the wait after n consecutive failed polls, err the
+// last one's (client.PollBackoff); tests shorten it.
+var pollBackoff = client.PollBackoff
+
 // Pauses after failures; tests shorten them.
 var (
 	retryBase       = time.Second
@@ -532,6 +538,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		drainOver := false
 		switch {
 		case c.persistErr != nil:
 			// No vault.status here: it would add a response to the
@@ -544,8 +551,21 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			c.persistErr = nil
 			pause(ctx, backoff(retryBase, retryMax, c.saveFails))
 		case perr != nil:
+			// The vault client's wait after a failed poll: its backoff,
+			// or the relay's retry_after (at most an hour) when the
+			// collect was refused with one, whichever is longer. The
+			// relay client waits out only a short retry_after itself.
+			// Once refused, a wait that would reach the end of the
+			// drain's drainMaxTime ends the drain now instead.
 			c.collectFailed(perr)
-			pause(ctx, retryBase)
+			d := pollBackoff(c.collectFails, perr)
+			c.noteLongWait(d)
+			if c.refused {
+				if drainOver = drainEnds(d, drainMaxTime-c.o.Now().Sub(c.refusedAt)); drainOver {
+					break
+				}
+			}
+			pause(ctx, d)
 		}
 		if perr == nil {
 			c.collectOK()
@@ -557,7 +577,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			// drainMaxTime, even if collects or saves keep failing.
 			c.drains++
 			empty := perr == nil && !c.collected
-			if empty || c.drains >= drainMaxCollect || c.o.Now().Sub(c.refusedAt) >= drainMaxTime {
+			if empty || drainOver || c.drains >= drainMaxCollect || c.o.Now().Sub(c.refusedAt) >= drainMaxTime {
 				fmt.Fprintln(c.o.Out, TextRefused)
 				return ErrRefused
 			}
@@ -597,7 +617,44 @@ func (c *Conn) collectOK() {
 		return
 	}
 	c.log.Info("collect works again", "after_failures", c.collectFails)
-	c.collectFails, c.collectCodes = 0, nil
+	c.collectFails, c.collectCodes, c.longWaitLogged = 0, nil, false
+}
+
+// longWait is the wait after a failed collect from which it is logged
+// (once an episode): longer than the vault client's own backoff ever is,
+// so only a relay's retry_after.
+const longWait = 30 * time.Second
+
+// noteLongWait logs, once an episode of failed collects, a wait after a
+// failed collect longer than longWait, with its length.
+func (c *Conn) noteLongWait(d time.Duration) {
+	if d <= longWait || c.longWaitLogged {
+		return
+	}
+	c.longWaitLogged = true
+	c.log.Info("the relay asked to wait before collecting again", "wait", d.Round(time.Second).String())
+}
+
+// drainEnds reports whether a wait d after a failed collect, during the
+// refused drain with left of its drainMaxTime to go, ends the drain at
+// once: the wait would reach the drain's end anyway.
+func drainEnds(d, left time.Duration) bool { return d >= left }
+
+// maxRelayWait caps a relay's retry_after (VAULT-MESSAGING: an hour), as
+// the vault client caps it in PollBackoff.
+const maxRelayWait = time.Hour
+
+// relayRetryAfter is the retry_after of a relay's 429 or 5xx in err, at
+// most maxRelayWait; 0 without one.
+func relayRetryAfter(err error) time.Duration {
+	var re *relayclient.Error
+	if !errors.As(err, &re) || re.RetryAfter <= 0 || re.Status != http.StatusTooManyRequests && re.Status < 500 {
+		return 0
+	}
+	if re.RetryAfter >= int(maxRelayWait/time.Second) { // before multiplying: no overflow
+		return maxRelayWait
+	}
+	return time.Duration(re.RetryAfter) * time.Second
 }
 
 // logReason adds the reason clock_wrong to a log line's attributes when
@@ -649,7 +706,8 @@ func (c *Conn) sendStatus(ctx context.Context) {
 		} else {
 			c.statusBackoff = min(2*c.statusBackoff, statusRetryMax)
 		}
-		c.refreshAt = c.o.Now().Add(c.statusBackoff)
+		// The later of the backoff and the relay's retry_after.
+		c.refreshAt = c.o.Now().Add(max(c.statusBackoff, relayRetryAfter(err)))
 		return
 	}
 	c.noteRelay(nil)
