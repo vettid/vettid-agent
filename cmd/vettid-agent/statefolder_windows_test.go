@@ -75,7 +75,26 @@ func TestHoldStateFolder(t *testing.T) {
 	if err := windows.CreateDirectory(p, sa); err != nil {
 		t.Fatal(err)
 	}
-	h, err := holdStateFolderAt(own, me)
+	// Its owner is the test's account, or Administrators when the test
+	// runs elevated: whichever it is plays the service's account.
+	osd, err := windows.GetNamedSecurityInfo(own, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerSID, _, err := osd.Owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := ownerSID.String()
+	if owner != me {
+		// The list must name that owner too.
+		sd, _ := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + me + ")(A;OICI;FA;;;" + owner + ")")
+		dacl, _, _ := sd.DACL()
+		if err := windows.SetNamedSecurityInfo(own, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := holdStateFolderAt(own, owner)
 	if err != nil {
 		t.Fatalf("its own: %v", err)
 	}
@@ -83,14 +102,14 @@ func TestHoldStateFolder(t *testing.T) {
 		t.Error("renamed while held")
 	}
 	windows.CloseHandle(h)
-	if _, err := holdStateFolderAt(own, "S-1-5-80-1-2-3-4-5"); err == nil || !strings.Contains(err.Error(), "is owned by "+me) {
+	if _, err := holdStateFolderAt(own, "S-1-5-80-1-2-3-4-5"); err == nil || !strings.Contains(err.Error(), "is owned by "+owner) {
 		t.Errorf("another service's: %v", err)
 	}
 	link := filepath.Join(root, "link")
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, own).CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, out)
 	}
-	if _, err := holdStateFolderAt(link, me); err == nil || !strings.Contains(err.Error(), "is a link or not a folder") {
+	if _, err := holdStateFolderAt(link, owner); err == nil || !strings.Contains(err.Error(), "is a link or not a folder") {
 		t.Errorf("a link: %v", err)
 	}
 }
