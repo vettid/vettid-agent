@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 )
@@ -90,6 +94,7 @@ func TestHostRunners(t *testing.T) {
 		t.Errorf("no SetRunners: %d %q", code, text)
 	}
 	var stored [][]byte
+	th.h.RunnersStored = func() (bool, error) { return stored != nil, nil }
 	th.h.SetRunners = func(got [][]byte) error {
 		stored = nil
 		for _, pw := range got {
@@ -123,6 +128,31 @@ func TestHostRunners(t *testing.T) {
 	if text, code := askRunners(t, th, pws); code != 1 || !strings.Contains(text, "could not be stored") {
 		t.Errorf("SetRunners failing: %d %q", code, text)
 	}
+	th.h.SetRunners = func([][]byte) error { return fmt.Errorf("%w: flushing passwords: a disk error", errRunnersMaybeStored) }
+	if text, code := askRunners(t, th, pws); code != runnersMaybe || !strings.Contains(text, "is not known") {
+		t.Errorf("maybe stored: %d %q", code, text)
+	}
+	// A request with no passwords asks whether a generation is stored:
+	// 0 stored, runnersAbsent none, 1 when the store can't be read.
+	for _, c := range []struct {
+		stored bool
+		err    error
+		code   int
+		text   string
+	}{
+		{true, nil, 0, "Runner passwords are stored."},
+		{false, nil, runnersAbsent, "No runner passwords are stored."},
+		{false, errors.New("the folder is gone"), 1, "could not be read: the folder is gone"},
+	} {
+		th.h.RunnersStored = func() (bool, error) { return c.stored, c.err }
+		if text, code := askRunners(t, th, nil); code != c.code || !strings.Contains(text, c.text) {
+			t.Errorf("the query (%v, %v): %d %q", c.stored, c.err, code, text)
+		}
+	}
+	th.h.RunnersStored = nil
+	if text, code := askRunners(t, th, nil); code != 1 || !strings.Contains(text, "not built") {
+		t.Errorf("the query, not built: %d %q", code, text)
+	}
 }
 
 // status ends with what the run slots say (SlotLines), and says nothing
@@ -150,5 +180,74 @@ func TestHostStatusSlots(t *testing.T) {
 	th.h.SlotLines = func() []string { return []string{"Run slot 1: free.", "Run slot 2: out of use: a test."} }
 	if text := ask(); !strings.Contains(text, "Not paired") || !strings.HasSuffix(strings.TrimSpace(text), "Run slot 1: free.\nRun slot 2: out of use: a test.") {
 		t.Errorf("status with slots: %q", text)
+	}
+}
+
+// A query made while a write is still being stored waits for it: its
+// answer is the write's outcome, never "none" from before it (a query
+// after a write whose answer was lost).
+func TestHostRunnersQueryWaitsForWrite(t *testing.T) {
+	th := startHost(t, 0)
+	var mu sync.Mutex
+	stored := false
+	th.h.RunnersStored = func() (bool, error) { mu.Lock(); defer mu.Unlock(); return stored, nil }
+	entered, release := make(chan struct{}), make(chan struct{})
+	th.h.SetRunners = func([][]byte) error {
+		close(entered)
+		<-release
+		mu.Lock()
+		stored = true
+		mu.Unlock()
+		return nil
+	}
+	pws := [][]byte{[]byte("Aa1!-first-test-password"), []byte("Bb2@-second-test-password")}
+	// The write: accepted and sent; its answer is never read.
+	w := th.connect(t, channel.OpRunners)
+	if a := w.waitAnswer(t); a != "accept" {
+		t.Fatalf("write: %s", a)
+	}
+	if err := channel.SendRunners(w, channel.RunnersRequest{Runners: pws}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	// Its client gave up waiting and closed, as a lost answer's does.
+	w.Close()
+	type answer struct {
+		text string
+		code int
+	}
+	// The query, with no t calls off the test goroutine.
+	q := th.connect(t, channel.OpRunners)
+	got := make(chan answer, 1)
+	go func() {
+		if a := <-q.answer; a != "accept" {
+			got <- answer{a, -1}
+			return
+		}
+		if err := channel.SendRunners(q, channel.RunnersRequest{}); err != nil {
+			got <- answer{err.Error(), -1}
+			return
+		}
+		var out bytes.Buffer
+		code, err := channel.Relay(q, &out)
+		if err != nil {
+			got <- answer{err.Error(), -1}
+			return
+		}
+		got <- answer{out.String(), code}
+	}()
+	select {
+	case a := <-got:
+		t.Fatalf("the query answered before the write ended: %d %q", a.code, a.text)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case a := <-got:
+		if a.code != 0 {
+			t.Errorf("after the write: %d %q", a.code, a.text)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the query never answered")
 	}
 }

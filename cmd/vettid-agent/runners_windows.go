@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	installer "github.com/vettid/vettid-agent/internal/install"
 )
 
 // runnersWait bounds the runners op, its dial and its exchange (chosen).
@@ -42,17 +43,62 @@ func sendRunners(n string, pws [][]byte) (string, error) {
 	if err := d.SetDeadline(time.Now().Add(runnersWait)); err != nil {
 		return "", fmt.Errorf("asking the service: %w", err)
 	}
+	// From the write on, the service may have the passwords: a failure
+	// there is a lost answer, which the installer checks against the
+	// store (AGENT-PLAN A5.5, 0.1.32), never "not stored".
 	if err := channel.SendRunners(conn, channel.RunnersRequest{Runners: pws}); err != nil {
-		return "", fmt.Errorf("asking the service: %w", err)
+		return "", fmt.Errorf("%w: sending them: %w", installer.ErrHandOverNoAnswer, err)
 	}
 	var out bytes.Buffer
 	code, err := channel.Relay(io.LimitReader(conn, 64<<10), &out)
 	if err != nil {
-		return "", fmt.Errorf("reading the service's answer: %w", err)
+		return "", fmt.Errorf("%w: reading its answer: %w", installer.ErrHandOverNoAnswer, err)
 	}
 	answer := strings.TrimSpace(out.String())
-	if code != 0 {
-		return answer, fmt.Errorf("the service refused the runner passwords: %s", answer)
+	switch code {
+	case 0:
+		return answer, nil
+	case runnersMaybe:
+		// Written, durability unknown: asked again, as a lost answer is.
+		return answer, fmt.Errorf("%w: %s", installer.ErrHandOverNoAnswer, answer)
 	}
-	return answer, nil
+	return answer, fmt.Errorf("the service refused the runner passwords: %s", answer)
+}
+
+// queryRunners asks pairing n's running service whether runner passwords
+// are stored: the runners op with none (exit 0 stored, runnersAbsent
+// none; anything else is an error).
+func queryRunners(n string) (bool, error) {
+	pipe, err := stubReadPipe(n)
+	if err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), runnersWait)
+	defer cancel()
+	conn, err := stubDial(ctx, channel.DialConfig{Pipe: pipe, Service: stubService(n), Op: channel.OpRunners, Version: readVersion().Version})
+	if err != nil {
+		return false, fmt.Errorf("asking the service: %w", err)
+	}
+	defer conn.Close()
+	d, ok := conn.(deadliner)
+	if !ok {
+		return false, errors.New("asking the service: the channel cannot bound its wait")
+	}
+	if err := d.SetDeadline(time.Now().Add(runnersWait)); err != nil {
+		return false, fmt.Errorf("asking the service: %w", err)
+	}
+	if err := channel.SendRunners(conn, channel.RunnersRequest{}); err != nil {
+		return false, fmt.Errorf("asking the service: %w", err)
+	}
+	var out bytes.Buffer
+	code, err := channel.Relay(io.LimitReader(conn, 64<<10), &out)
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("reading the service's answer: %w", err)
+	case code == 0:
+		return true, nil
+	case code == runnersAbsent:
+		return false, nil
+	}
+	return false, fmt.Errorf("the service could not say: %s", strings.TrimSpace(out.String()))
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -262,6 +263,168 @@ func TestInstallEndToEnd(t *testing.T) {
 	// The first pairing's service made its state folder in the agent
 	// folder when it started; the agent folder's entry for the second
 	// pairings' accounts are added beside it, and the first's is kept.
+	// The run accounts: made, as specified, and their passwords handed to
+	// the service, which was stopped again: from its next start it holds
+	// both slots, and the elevated status reads the accounts back.
+	t.Run("the run accounts and their passwords", func(t *testing.T) {
+		r1, _ := runner.Name(n, 1)
+		r2, _ := runner.Name(n, 2)
+		if !strings.Contains(out, "Made the run accounts "+r1+" and "+r2+".") {
+			t.Errorf("install's output: %q", out)
+		}
+		for _, r := range []string{r1, r2} {
+			rep, err := runner.Check(r)
+			if err != nil || len(rep.Problems()) > 0 {
+				t.Errorf("%s: %+v, %v", r, rep.Problems(), err)
+			}
+		}
+		// Started by an earlier subtest or not, any start after the
+		// hand-over holds both slots.
+		stopService(t, s)
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer stopService(t, s)
+		waitRunning(t, s)
+		rc, sout, serr := runAs(t, nil, "status", "--name", n)
+		for _, want := range []string{"Run slot 1: free.", "Run slot 2: free."} {
+			if !strings.Contains(sout, want) {
+				t.Errorf("status lacks %q: exit %d\nstdout %s\nstderr %s", want, rc, sout, serr)
+			}
+		}
+		if strings.Contains(sout, "is not as installed") {
+			t.Errorf("status: %s", sout)
+		}
+		// A run account changed after install is named, with exit 1.
+		sid, ok, err := runner.LocalSID(n, 2)
+		if err != nil || !ok {
+			t.Fatalf("slot 2's SID: %v %v", ok, err)
+		}
+		if err := runner.AddRights(sid, []string{"SeInteractiveLogonRight"}); err != nil {
+			t.Fatal(err)
+		}
+		rc, sout, _ = runAs(t, nil, "status", "--name", n)
+		if rc != 1 || !strings.Contains(sout, "Run account "+r2+" (slot 2) is not as installed: its account rights are ") {
+			t.Errorf("status after a change: exit %d\n%s", rc, sout)
+		}
+	})
+
+	// A first start that fails (the program is not a service) is undone
+	// with the rest: no service, run account, configuration or program
+	// folder is left.
+	t.Run("a failed first start is undone", func(t *testing.T) {
+		bad := t.TempDir()
+		copyFile(t, filepath.Join(os.Getenv("SystemRoot"), "System32", "whoami.exe"), filepath.Join(bad, "vettid-agent.exe"))
+		nn := "inst" + randomHex(4)
+		t.Cleanup(func() { uninstallForTest(t, nn) })
+		_, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
+			Program: filepath.Join(bad, "vettid-agent.exe"), SendRunners: func(string, [][]byte) (string, error) { return "", nil }})
+		if !errors.Is(err, installer.ErrInstallFailed) || !strings.Contains(err.Error(), "starting the service ") {
+			t.Fatalf("Install: %v", err)
+		}
+		t.Logf("install said: %v", err)
+		if strings.Contains(err.Error(), "could not be undone") {
+			t.Errorf("something was left: %v", err)
+		}
+		if ss, err := m.OpenService(channel.ServiceName(nn)); err == nil {
+			ss.Close()
+			t.Error("the service is left")
+		}
+		for slot := 1; slot <= runner.Slots; slot++ {
+			if _, ok, err := runner.LocalSID(nn, slot); err != nil || ok {
+				t.Errorf("the run account of slot %d: %v %v", slot, ok, err)
+			}
+		}
+		cfg, _ := channel.ConfigPath(nn)
+		pf, _ := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+		for _, p := range []string{cfg, filepath.Join(pf, "VettID", nn)} {
+			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s: %v", p, err)
+			}
+		}
+	})
+
+	// A hand-over the service stored, whose answer was lost: the install
+	// asks the real service again, which says they are stored, so the
+	// install is done and its note says what happened.
+	t.Run("a lost answer, stored, is asked again", func(t *testing.T) {
+		nn := "inst" + randomHex(4)
+		t.Cleanup(func() { uninstallForTest(t, nn) })
+		lost := func(n string, pws [][]byte) (string, error) {
+			if _, err := sendRunners(n, pws); err != nil {
+				return "", err
+			}
+			return "", fmt.Errorf("%w: its answer, dropped by the test", installer.ErrHandOverNoAnswer)
+		}
+		in, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
+			Program: filepath.Join(src, "vettid-agent.exe"), SendRunners: lost, RunnersStored: queryRunners})
+		if err != nil || !strings.Contains(in.Note, "dropped by the test); asked again, it holds the run accounts' passwords") {
+			t.Fatalf("Install: %+v, %v", in, err)
+		}
+		t.Logf("its note: %s", in.Note)
+	})
+	// A hand-over that fails after the service's first start: the install
+	// is kept and says so; runs stay off; the state folder the service
+	// made is its own and SYSTEM's only; the service is stopped.
+	t.Run("a failed hand-over keeps the install, runs off", func(t *testing.T) {
+		nn := "inst" + randomHex(4)
+		t.Cleanup(func() { uninstallForTest(t, nn) })
+		in, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
+			Program:     filepath.Join(src, "vettid-agent.exe"),
+			SendRunners: func(string, [][]byte) (string, error) { return "", errors.New("made to fail") }})
+		if !errors.Is(err, installer.ErrRunnersNotStored) || !strings.Contains(err.Error(), "made to fail") || in.Service == "" {
+			t.Fatalf("Install: %+v, %v", in, err)
+		}
+		ss, err := m.OpenService(in.Service)
+		if err != nil {
+			t.Fatalf("the service: %v", err)
+		}
+		defer ss.Close()
+		if st, err := ss.Query(); err != nil || st.State != svc.Stopped {
+			t.Errorf("the service is %+v, %v", st, err)
+		}
+		for slot := 1; slot <= runner.Slots; slot++ {
+			if _, ok, err := runner.LocalSID(nn, slot); err != nil || !ok {
+				t.Errorf("the run account of slot %d: %v %v", slot, ok, err)
+			}
+		}
+		cfg, _ := channel.ConfigPath(nn)
+		state := filepath.Join(filepath.Dir(cfg), nn)
+		sd, err := securityWithBackup(t, state)
+		if err != nil {
+			t.Fatalf("the state folder: %v", err)
+		}
+		t.Logf("the state folder: %s", sd)
+		if c, _, _ := sd.Control(); c&windows.SE_DACL_PROTECTED == 0 {
+			t.Errorf("the state folder's list is not protected: %s", sd)
+		}
+		acl, _, err := sd.DACL()
+		if err != nil || acl == nil {
+			t.Fatalf("the state folder's list: %v", err)
+		}
+		own := channel.ServiceSID(in.Service)
+		for i := uint32(0); i < uint32(acl.AceCount); i++ {
+			var ace *windows.ACCESS_ALLOWED_ACE
+			if err := windows.GetAce(acl, i, &ace); err != nil {
+				t.Fatal(err)
+			}
+			if sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart)).String(); sid != "S-1-5-18" && sid != own {
+				t.Errorf("the state folder gives %s an entry: %s", sid, sd)
+			}
+		}
+		// Started again, it holds no passwords: runs are out of use,
+		// plainly, not a fault.
+		if err := ss.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer stopService(t, ss)
+		waitRunning(t, ss)
+		_, sout, _ := runAs(t, nil, "status", "--name", nn)
+		if !strings.Contains(sout, "no runner passwords are stored yet") {
+			t.Errorf("status: %s", sout)
+		}
+	})
+
 	t.Run("two more pairings install beside the first, at once", func(t *testing.T) {
 		cfg, _ := channel.ConfigPath(n)
 		if _, err := os.Lstat(filepath.Join(filepath.Dir(cfg), n)); err != nil {
@@ -349,7 +512,7 @@ func requiredPrivileges(t *testing.T, h windows.Handle) []string {
 // uninstallForTest removes what an install of pairing n made: the
 // service (its LSA grant first), the event source, the configuration
 // file, the program folder, the service's entry on the agent folder, its
-// state folder and its account's profile. Each failure is reported.
+// state folder, its account's profile and the two run accounts. Each failure is reported.
 func uninstallForTest(t *testing.T, n string) {
 	name := channel.ServiceName(n)
 	svcSID := channel.ServiceSID(name)
@@ -374,6 +537,12 @@ func uninstallForTest(t *testing.T, n string) {
 			s.Close()
 		}
 		m.Disconnect()
+	}
+	// The run accounts: random names, so they are this test's.
+	for slot := 1; slot <= runner.Slots; slot++ {
+		if err := runner.Remove(n, slot); err != nil {
+			t.Errorf("the run account of slot %d: %v", slot, err)
+		}
 	}
 	if out, err := exec.Command("reg", "delete", `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name, "/f").CombinedOutput(); err != nil && !strings.Contains(string(out), "unable to find") {
 		t.Logf("the event source: %v: %s", err, out)
@@ -400,4 +569,37 @@ func uninstallForTest(t *testing.T, n string) {
 	}
 	sp, _ := windows.UTF16PtrFromString(svcSID)
 	_, _, _ = procDeleteProfileE2E.Call(uintptr(unsafe.Pointer(sp)), 0, 0)
+}
+
+// waitRunning waits up to 30 seconds for s to run.
+func waitRunning(t *testing.T, s *mgr.Service) {
+	t.Helper()
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		st, err := s.Query()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State == svc.Running {
+			return
+		}
+		if st.State == svc.Stopped {
+			t.Fatalf("it stopped: %+v", st)
+		}
+	}
+	t.Fatal("it did not start within 30 seconds")
+}
+
+// stopService stops s and waits up to 30 seconds for it.
+func stopService(t *testing.T, s *mgr.Service) {
+	t.Helper()
+	if st, err := s.Query(); err != nil || st.State == svc.Stopped {
+		return
+	}
+	_, _ = s.Control(svc.Stop)
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		if st, err := s.Query(); err != nil || st.State == svc.Stopped {
+			return
+		}
+	}
+	t.Errorf("%s did not stop", s.Name)
 }

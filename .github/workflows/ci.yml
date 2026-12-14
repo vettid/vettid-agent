@@ -25,6 +25,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The Windows image leaves its system drive nearly full, and a test
+      # user's profile is made there: Go's caches go on the larger drive,
+      # set before setup-go, which restores and saves them where they are.
+      - name: Go caches on the larger drive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "GOCACHE=$(Join-Path $env:RUNNER_TEMP 'go-build')" >> $env:GITHUB_ENV
+          "GOMODCACHE=$(Join-Path $env:RUNNER_TEMP 'go-mod')" >> $env:GITHUB_ENV
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -39,6 +48,67 @@ jobs:
         run: go mod verify
       - name: go vet
         run: go vet ./...
+      # The runner's user is an administrator, for whom every folder can be
+      # changed, so internal/run's on-disk access checks skip in "go test".
+      # Here the package's tests run again as a new standard user, and the
+      # step fails if any of them skipped as elevated.
+      # Early in the job: a test user's profile is made on the system
+      # drive, which the later steps leave with little space.
+      - name: internal/run as a standard user
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # On the system drive: a batch file is run only from NTFS
+          # (internal/run), and RUNNER_TEMP's drive may be another file
+          # system on the runner image. Both drives are shown.
+          Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystemType, FileSystemLabel -AutoSize | Out-String | Write-Host
+          # A test user's profile is made on the system drive.
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object { Write-Host ("{0}: {1} MB free" -f $_.Name, [int]($_.Free / 1MB)) }
+          $base = Join-Path $env:SystemDrive 'vettid-runtest'
+          $dir = Join-Path $base 'runtest'
+          $tmp = Join-Path $base 'runtest-tmp'
+          New-Item -ItemType Directory -Force $dir, $tmp | Out-Null
+          go test -c -o (Join-Path $dir 'run.test.exe') ./internal/run
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $name = 'vettidrunci'
+          $pw = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(18)) + 'aA1!'
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name $name -Password $sec -AccountNeverExpires | Out-Null
+          $failed = $null
+          try {
+            # The test binary's folder readable, and a temporary folder of
+            # the user's own: Start-Process -Credential passes this
+            # environment, whose TEMP the user can't write. Full control,
+            # as in a profile's TEMP: a test sets the owner of its own file.
+            icacls $dir /grant "${name}:(OI)(CI)RX" | Out-Null
+            icacls $tmp /grant "${name}:(OI)(CI)F" | Out-Null
+            sc.exe config seclogon start= demand | Out-Null
+            sc.exe start seclogon | Out-Null
+            $cred = New-Object Management.Automation.PSCredential($name, $sec)
+            $out = Join-Path $env:RUNNER_TEMP 'runtest-out.txt'
+            $err = Join-Path $env:RUNNER_TEMP 'runtest-err.txt'
+            $exe = Join-Path $dir 'run.test.exe'
+            $cmdline = "/c set TMP=$tmp&& set TEMP=$tmp&& `"$exe`" -test.v -test.count=1"
+            $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList $cmdline `
+              -Credential $cred -LoadUserProfile -WorkingDirectory $dir `
+              -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+            $null = $p.Handle # kept, so ExitCode is readable after the exit
+            $p.WaitForExit()
+            Get-Content $out, $err
+            if ($p.ExitCode -ne 0) { $failed = "internal/run failed as a standard user (exit $($p.ExitCode))" }
+            elseif (Select-String -Path $out -Pattern 'running as an administrator' -Quiet) {
+              $failed = "a test skipped as elevated under the standard user"
+            }
+            elseif (-not (Select-String -Path $out -Pattern '--- PASS: TestAccessCheckIsReal' -Quiet)) {
+              $failed = "TestAccessCheckIsReal did not pass"
+            }
+          } finally {
+            try { Remove-LocalUser -Name $name } catch { Write-Warning "removing ${name}: $_" }
+            try { Remove-Item -Recurse -Force $base } catch { Write-Warning "removing ${base}: $_" }
+          }
+          if ($failed) { Write-Error $failed }
+          exit 0
       # On Windows, a test binary that crashes outside Go's handler (as
       # internal/state's did once, 0xc0000005) leaves a full dump here,
       # kept as an artifact below. Only this module's test binaries
@@ -124,7 +194,7 @@ jobs:
           go test -count=1 -v ./internal/runner | tee "$RUNNER_TEMP/runner.txt"
           for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
-                   TestRemoveRightsOfRemovedSID TestGroupNameNotAdopted TestRunnerRightsPinned \
+                   TestRemoveRightsOfRemovedSID TestRemoveMade TestGroupNameNotAdopted TestRunnerRightsPinned \
                    TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName TestFlagMasks TestRefusedStatesKeepCount; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
@@ -367,6 +437,8 @@ jobs:
           done
           for t in "the_service's_configuration" one_LSA_grant "the_service's_access_list" the_files \
                    a_second_install_of_the_name_is_refused "the_member_may_start_and_query_it,_not_stop_or_change_it" it_starts_with_its_privileges \
+                   the_run_accounts_and_their_passwords a_failed_first_start_is_undone a_lost_answer,_stored,_is_asked_again \
+                   a_failed_hand-over_keeps_the_install,_runs_off \
                    two_more_pairings_install_beside_the_first,_at_once \
                    a_link_beside_VettID_in_Program_Files_does_not_stop_it; do
             grep -qF -- "--- PASS: TestInstallEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::install: $t did not pass"; exit 1; }
@@ -495,63 +567,6 @@ jobs:
             ${{ runner.temp }}/nilderef-*.txt
           retention-days: 7
           if-no-files-found: ignore
-      # The runner's user is an administrator, for whom every folder can be
-      # changed, so internal/run's on-disk access checks skip in "go test"
-      # above. Here the package's tests run again as a new standard user,
-      # and the step fails if any of them skipped as elevated.
-      - name: internal/run as a standard user
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # On the system drive: a batch file is run only from NTFS
-          # (internal/run), and RUNNER_TEMP's drive may be another file
-          # system on the runner image. Both drives are shown.
-          Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystemType, FileSystemLabel -AutoSize | Out-String | Write-Host
-          $base = Join-Path $env:SystemDrive 'vettid-runtest'
-          $dir = Join-Path $base 'runtest'
-          $tmp = Join-Path $base 'runtest-tmp'
-          New-Item -ItemType Directory -Force $dir, $tmp | Out-Null
-          go test -c -o (Join-Path $dir 'run.test.exe') ./internal/run
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $name = 'vettidrunci'
-          $pw = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(18)) + 'aA1!'
-          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
-          New-LocalUser -Name $name -Password $sec -AccountNeverExpires | Out-Null
-          $failed = $null
-          try {
-            # The test binary's folder readable, and a temporary folder of
-            # the user's own: Start-Process -Credential passes this
-            # environment, whose TEMP the user can't write. Full control,
-            # as in a profile's TEMP: a test sets the owner of its own file.
-            icacls $dir /grant "${name}:(OI)(CI)RX" | Out-Null
-            icacls $tmp /grant "${name}:(OI)(CI)F" | Out-Null
-            sc.exe config seclogon start= demand | Out-Null
-            sc.exe start seclogon | Out-Null
-            $cred = New-Object Management.Automation.PSCredential($name, $sec)
-            $out = Join-Path $env:RUNNER_TEMP 'runtest-out.txt'
-            $err = Join-Path $env:RUNNER_TEMP 'runtest-err.txt'
-            $exe = Join-Path $dir 'run.test.exe'
-            $cmdline = "/c set TMP=$tmp&& set TEMP=$tmp&& `"$exe`" -test.v -test.count=1"
-            $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList $cmdline `
-              -Credential $cred -LoadUserProfile -WorkingDirectory $dir `
-              -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
-            $null = $p.Handle # kept, so ExitCode is readable after the exit
-            $p.WaitForExit()
-            Get-Content $out, $err
-            if ($p.ExitCode -ne 0) { $failed = "internal/run failed as a standard user (exit $($p.ExitCode))" }
-            elseif (Select-String -Path $out -Pattern 'running as an administrator' -Quiet) {
-              $failed = "a test skipped as elevated under the standard user"
-            }
-            elseif (-not (Select-String -Path $out -Pattern '--- PASS: TestAccessCheckIsReal' -Quiet)) {
-              $failed = "TestAccessCheckIsReal did not pass"
-            }
-          } finally {
-            try { Remove-LocalUser -Name $name } catch { Write-Warning "removing ${name}: $_" }
-            try { Remove-Item -Recurse -Force $base } catch { Write-Warning "removing ${base}: $_" }
-          }
-          if ($failed) { Write-Error $failed }
-          exit 0
       # The Keychain tests again, verbose, as the record of what macOS
       # answers a binary without the keychain-access-groups entitlement
       # (a test binary is one); the round trip needs the signed app (A5).

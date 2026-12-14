@@ -93,6 +93,12 @@ type serviceHost struct {
 	// it does not keep or clear them) on Windows; nil where runs are not
 	// built, and the op is refused.
 	SetRunners func(pws [][]byte) error
+	// RunnersStored reports whether a generation of runner passwords is in
+	// the store (the runners op with no passwords); nil where runs are not
+	// built.
+	RunnersStored func() (bool, error)
+	// runnersMu serializes the runners op (handle).
+	runnersMu sync.Mutex
 	// SlotLines is what status says of the run slots (Windows); nil says
 	// nothing.
 	SlotLines func() []string
@@ -350,6 +356,12 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		h.live(c.rw)
 	case channel.OpRunners:
 		defer c.close()
+		// One runners op at a time, taken before the client is accepted:
+		// a client whose dial completed holds its place, so a query made
+		// after a write's answer was lost is answered only once that write
+		// has finished, never from before it (AGENT-PLAN A5.5, 0.1.32).
+		h.runnersMu.Lock()
+		defer h.runnersMu.Unlock()
 		_ = c.setDeadline(time.Now().Add(requestWait))
 		if c.accept() != nil {
 			return
@@ -588,11 +600,26 @@ const runnerSlots = 2
 // maxRunnerPassword bounds each password the runners op carries.
 const maxRunnerPassword = 256
 
+// runnersAbsent is the runners op's exit status when a query finds no
+// runner passwords stored, and runnersMaybe when a write's outcome is
+// not known: they may be stored (chosen; not in the spec).
+const (
+	runnersAbsent = 3
+	runnersMaybe  = 4
+)
+
+// errRunnersMaybeStored: SetRunners may have stored the passwords (they
+// were written, but not durably, as far as is known). The runners op
+// answers runnersMaybe, and the installer asks again.
+var errRunnersMaybeStored = errors.New("the runner passwords may be stored")
+
 // runners answers the runners op (an elevated administrator only,
 // Admit): it stores the two runner passwords the request carries
 // (SetRunners) and clears them. Nothing it says holds a password. The
 // passwords take effect when the service next starts (chosen; not in the
-// spec).
+// spec). A request with no passwords asks whether a generation is stored
+// (AGENT-PLAN A5.5, 0.1.32: a hand-over whose answer was lost is checked
+// against the store): exit 0 stored, runnersAbsent none, 1 unknown.
 func (h *serviceHost) runners(rw io.ReadWriter) {
 	out := &consoleWriter{w: rw}
 	req, err := channel.ReadRunners(rw)
@@ -606,9 +633,24 @@ func (h *serviceHost) runners(rw io.ReadWriter) {
 		out.exit(1)
 		return
 	}
-	if h.SetRunners == nil {
+	if h.SetRunners == nil || h.RunnersStored == nil {
 		fmt.Fprintln(out, "Runs in separate accounts are not built for this system.")
 		out.exit(1)
+		return
+	}
+	if len(req.Runners) == 0 {
+		stored, err := h.RunnersStored()
+		switch {
+		case err != nil:
+			fmt.Fprintln(out, "Whether runner passwords are stored could not be read:", err)
+			out.exit(1)
+		case stored:
+			fmt.Fprintln(out, "Runner passwords are stored.")
+			out.exit(0)
+		default:
+			fmt.Fprintln(out, "No runner passwords are stored.")
+			out.exit(runnersAbsent)
+		}
 		return
 	}
 	if len(req.Runners) != runnerSlots {
@@ -630,7 +672,11 @@ func (h *serviceHost) runners(rw io.ReadWriter) {
 			}
 		}
 	}
-	if err := h.SetRunners(req.Runners); err != nil {
+	if err := h.SetRunners(req.Runners); errors.Is(err, errRunnersMaybeStored) {
+		fmt.Fprintln(out, "Whether the runner passwords are stored is not known:", err)
+		out.exit(runnersMaybe)
+		return
+	} else if err != nil {
 		fmt.Fprintln(out, "The runner passwords could not be stored:", err)
 		out.exit(1)
 		return

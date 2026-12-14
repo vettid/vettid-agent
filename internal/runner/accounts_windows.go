@@ -179,8 +179,8 @@ func Create(n string, slot int) (*Account, []byte, error) {
 	acct, err := setUp(name)
 	if err != nil {
 		wipe(pw)
-		if rerr := removeByName(name); rerr != nil {
-			return nil, nil, errors.Join(err, fmt.Errorf("removing the half-made runner %s: %w", name, rerr))
+		if rerr := removeByName(name, nil); rerr != nil {
+			return nil, nil, &HalfMadeError{Err: err, Name: name, Remove: rerr}
 		}
 		return nil, nil, err
 	}
@@ -254,13 +254,62 @@ func Remove(n string, slot int) error {
 	if err := refuseDomainController(); err != nil {
 		return err
 	}
-	return removeByName(name)
+	return removeByName(name, nil)
 }
 
-func removeByName(name string) error {
+// RemoveMade is Remove for the account Create made, by the SID Create
+// returned: it removes the runner only while its name has that SID,
+// checked before each change and again just before the account is
+// deleted. One under another SID is left as it is, with an error
+// (ErrNotMade); one already gone is removed.
+func RemoveMade(n string, slot int, sid *windows.SID) error {
+	if sid == nil || !sid.IsValid() {
+		return fmt.Errorf("%w: no SID to remove it by", ErrNotMade)
+	}
+	name, err := Name(n, slot)
+	if err != nil {
+		return err
+	}
+	if err := refuseDomainController(); err != nil {
+		return err
+	}
+	return removeByName(name, sid)
+}
+
+// HalfMadeError is Create's failure after it made the account, when its
+// own removal of that half-made account failed too: Err is why Create
+// failed, Remove why the account is left (disabled, as Remove leaves it).
+type HalfMadeError struct {
+	Err    error
+	Name   string
+	Remove error
+}
+
+func (e *HalfMadeError) Error() string {
+	return fmt.Sprintf("%v; removing the half-made runner %s: %v", e.Err, e.Name, e.Remove)
+}
+
+func (e *HalfMadeError) Unwrap() []error { return []error{e.Err, e.Remove} }
+
+// ErrNotMade: the runner's name has another SID than the account Create
+// made, so it is not this install's to remove; it is left as it is.
+var ErrNotMade = errors.New("the account under the runner's name is not the one made")
+
+// removeByName removes the runner name; with made, only while the name
+// has that SID.
+func removeByName(name string, made *windows.SID) error {
+	same := func(info localUserInfo, found bool) error {
+		if made != nil && found && !info.sid.Equals(made) {
+			return fmt.Errorf("%w: %s has the SID %s, not %s; it is left as it is", ErrNotMade, name, info.sid, made)
+		}
+		return nil
+	}
 	info, found, err := localUser(name)
 	if err != nil {
 		return fmt.Errorf("removing runner %s: %w", name, err)
+	}
+	if err := same(info, found); err != nil {
+		return err
 	}
 	if found {
 		if err := setFlags(name, disabledFlags(info.flags)); err != nil {
@@ -277,6 +326,19 @@ func removeByName(name string) error {
 		return err
 	}
 	if found {
+		// Checked again just before it is deleted, which goes by name.
+		if made != nil {
+			again, there, err := localUser(name)
+			if err != nil {
+				return fmt.Errorf("removing runner %s: %w (the account remains, disabled)", name, err)
+			}
+			if err := same(again, there); err != nil {
+				return err
+			}
+			if !there {
+				return nil
+			}
+		}
 		if err := netUserDel(name); err != nil {
 			return fmt.Errorf("%w (the account remains, disabled)", err)
 		}

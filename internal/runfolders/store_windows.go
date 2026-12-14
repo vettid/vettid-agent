@@ -125,7 +125,7 @@ func (s *Store) Write(name string, data []byte) error {
 		if err := windows.WriteFile(h, data, &put, nil); err != nil || int(put) != len(data) {
 			return fmt.Errorf("writing %s: %d of %d bytes, %v", tmp, put, len(data), err)
 		}
-		if err := windows.FlushFileBuffers(h); err != nil {
+		if err := flushFile(h); err != nil {
 			return fmt.Errorf("flushing %s: %w", tmp, err)
 		}
 		return renameIn(h, s.root, name)
@@ -137,12 +137,21 @@ func (s *Store) Write(name string, data []byte) error {
 		return fmt.Errorf("writing %s: %w", name, err)
 	}
 	// Renamed: the rename is the file's metadata, flushed with it. A
-	// failed flush leaves the new file in place (never deleted here).
-	if err := windows.FlushFileBuffers(h); err != nil {
-		return fmt.Errorf("flushing %s: %w", name, err)
+	// failed flush leaves the new file in place (never deleted here): it
+	// is ErrNotDurable, not a failed write.
+	if err := flushFile(h); err != nil {
+		return fmt.Errorf("%w: flushing %s: %w", ErrNotDurable, name, err)
 	}
 	return nil
 }
+
+// flushFile flushes a file (a test makes it fail).
+var flushFile = windows.FlushFileBuffers
+
+// ErrNotDurable: Write put the new file in place, but whether it would
+// outlast a power loss is not known (its last flush failed). Readers see
+// it now.
+var ErrNotDurable = errors.New("written, but whether it is durable is not known")
 
 // Remove removes the file name, as itself, never following a link, and
 // confirms it gone. A file already gone is removed.

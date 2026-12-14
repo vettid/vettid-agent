@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -49,8 +50,9 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 
 Installs a pairing's connector as a service in an account of its own, for
 the standard account the agent runs in. Run it from a prompt opened with
-"Run as administrator". Nothing is started: the member's agent starts it
-when it needs it.
+"Run as administrator". It makes the pairing's two run accounts and
+starts the service once, to hand it their passwords; after that, the
+member's agent starts it when it needs it.
 
 `)
 		fs.PrintDefaults()
@@ -90,14 +92,30 @@ when it needs it.
 	if err != nil {
 		return fail(installer.Refusal(fmt.Errorf("%w: finding this program: %v", installer.ErrInstallFailed, err), m.Name))
 	}
-	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog})
-	if err != nil {
+	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog, SendRunners: sendRunners, RunnersStored: queryRunners})
+	kept := errors.Is(err, installer.ErrRunnersNotStored) || errors.Is(err, installer.ErrRunnersUnknown)
+	if err != nil && !kept {
 		return fail(installer.Refusal(err, m.Name))
 	}
 	fmt.Fprintf(stdout, "Installed the service %s, the program in %s and the configuration %s.\n", in.Service, in.ProgramDir, in.Config)
+	if len(in.Runners) > 0 {
+		fmt.Fprintf(stdout, "Made the run accounts %s.\n", strings.Join(in.Runners, " and "))
+	}
 	if !in.Launcher {
 		fmt.Fprintf(stdout, "The launcher was not beside this program, so it was not copied: runs need it.\n")
 	}
+	if in.Note != "" {
+		fmt.Fprintln(stdout, in.Note)
+	}
+	if err != nil {
+		// Installed, but runs held or not known to work (the lead's call
+		// a): it can still be paired, and the status says which.
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.Refusal(err, m.Name))
+		fmt.Fprintf(stdout, "To see whether runs are held, from a prompt opened with \"Run as administrator\":\n  \"%s\" status --name %s\nIt says \"no runner passwords are stored yet\" while they are.\n", in.Program, *name)
+	}
 	fmt.Fprintf(stdout, "Next, pair it, from a prompt opened with \"Run as administrator\":\n  \"%s\" pair --name %s <pairing code>\n", in.Program, *name)
+	if err != nil {
+		return 1
+	}
 	return 0
 }
