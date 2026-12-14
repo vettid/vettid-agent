@@ -87,8 +87,8 @@ func TestHoldStateFolder(t *testing.T) {
 	}
 	owner := ownerSID.String()
 	if owner != me {
-		// The list must name that owner too.
-		sd, _ := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + me + ")(A;OICI;FA;;;" + owner + ")")
+		// The list names that owner alone (the test's token holds it).
+		sd, _ := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + owner + ")")
 		dacl, _, _ := sd.DACL()
 		if err := windows.SetNamedSecurityInfo(own, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 			t.Fatal(err)
