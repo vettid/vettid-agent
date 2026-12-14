@@ -297,7 +297,7 @@ func TestInstallEndToEnd(t *testing.T) {
 
 	// Program Files holds other programs' folders and links: one beside
 	// VettID doesn't stop an install.
-	t.Run("a link beside VettID in Program Files doesn't stop it", func(t *testing.T) {
+	t.Run("a link beside VettID in Program Files does not stop it", func(t *testing.T) {
 		pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
 		if err != nil {
 			t.Fatal(err)
