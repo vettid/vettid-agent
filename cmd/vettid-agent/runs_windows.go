@@ -22,6 +22,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // answerKept is how long the service is held after a run's end for its
@@ -263,9 +264,10 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	if err != nil {
 		var re *runstart.Error
 		o.Started = errors.As(err, &re) && re.Started
-		// Not denied scheduled tasks: runs are held until install
-		// --upgrade or the repair, not only refused this once.
-		if errors.As(err, &re) && re.Step == runstart.StepTaskDeny {
+		// A run account found not denied scheduled tasks holds runs, not
+		// only this one. Folders that could not be read refuse this run
+		// only: whether an entry is missing is not known.
+		if errors.As(err, &re) && re.Step == runstart.StepTaskDeny && errors.Is(re.Err, taskdeny.ErrMissing) {
 			unusable = errors.Join(unusable, ss.holdTasks(re.Err, slot))
 		}
 		// The held folder's read comes through Done: made in Start, or
@@ -324,9 +326,10 @@ func (ss *serviceSlots) prepareRun(ctx context.Context, h holder, program string
 		o.Stopped, o.Err = true, errors.New("the service is stopping")
 		return
 	}
-	// Held after a run account was found not denied scheduled tasks:
-	// read at every run, so a slot busy when the hold began is held too.
-	if why, held := ss.pws.TaskHold(); held {
+	// Held after a run account was found not denied scheduled tasks: the
+	// hold this start latched, then the one kept in the store, read at
+	// every run, so a slot busy when the hold began is held too.
+	if why, held := ss.taskHeld(); held {
 		o.Err = errors.New(why)
 		return
 	}

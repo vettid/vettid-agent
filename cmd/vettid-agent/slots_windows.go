@@ -50,17 +50,26 @@ type serviceSlots struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 	runs      sync.WaitGroup
+	// held is the task hold this start latched (holdTasks), set before
+	// it is written to the store: a write that fails still holds runs.
+	heldMu sync.Mutex
+	held   string
 }
 
 // holdTasks holds runs after one was refused because a run account was
-// not denied scheduled tasks (AGENT-SEPARATE-ACCOUNT §3): the hold is
-// kept in the runner passwords' store, so a restart keeps it, until
-// install --upgrade or the repair clears it; every other slot is put out
-// of use now. It returns why, for the refused run's slot. A hold that
-// can't be written is logged: every run still reads the store first,
-// and is refused at its own check meanwhile.
+// not denied scheduled tasks (AGENT-SEPARATE-ACCOUNT §3). The hold is
+// latched in memory first, then kept in the runner passwords' store, so
+// a restart keeps it; nothing in this release clears it (install
+// --upgrade and the repair will). Every other slot is put out of use
+// now. It returns why, for the refused run's slot. A hold that can't be
+// written is logged; this start still holds runs by its latch.
 func (ss *serviceSlots) holdTasks(cause error, slot int) error {
-	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); an administrator restores its entries with install --upgrade", taskdeny.Detail(cause))
+	// (chosen; not in the spec) This release has no upgrade or repair:
+	// the text says what it allows.
+	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator removes this pairing and installs it again", taskdeny.Detail(cause))
+	ss.heldMu.Lock()
+	ss.held = why
+	ss.heldMu.Unlock()
 	if err := ss.pws.HoldTasks(why); err != nil && !errors.Is(err, runfolders.ErrNotDurable) {
 		ss.log.Warn("runs could not be kept held across a restart", "err", err)
 	}
@@ -74,6 +83,18 @@ func (ss *serviceSlots) holdTasks(cause error, slot int) error {
 		}
 	}
 	return reason
+}
+
+// taskHeld says whether runs are held, and why: by this start's latch,
+// or by the hold kept in the store.
+func (ss *serviceSlots) taskHeld() (string, bool) {
+	ss.heldMu.Lock()
+	why := ss.held
+	ss.heldMu.Unlock()
+	if why != "" {
+		return why, true
+	}
+	return ss.pws.TaskHold()
 }
 
 // flushPasswords is Passwords.Flush; a variable so a test can make it fail.

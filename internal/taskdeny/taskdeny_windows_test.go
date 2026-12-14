@@ -253,6 +253,76 @@ func TestWalk(t *testing.T) {
 	}
 }
 
+// tree makes a disposable task root with dacl (SDDL, %G for the
+// account), a subfolder and a task file in it, and returns the root and
+// every path's list.
+func tree(t *testing.T, dacl string, guest *windows.SID) (string, map[string]string) {
+	t.Helper()
+	root := t.TempDir()
+	sd, err := windows.SecurityDescriptorFromString(strings.ReplaceAll(dacl, "%G", guest.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _, _ := sd.DACL()
+	if err := windows.SetNamedSecurityInfo(root, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, d, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "Microsoft", "Windows"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Microsoft", "Windows", "task"), []byte("<Task/>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lists := map[string]string{root: listOf(t, root)}
+	under, err := walk(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range under {
+		lists[it.path] = listOf(t, it.path)
+	}
+	return root, lists
+}
+
+// Add and Remove on disposable roots: a root where the account may write
+// is denied, with the files under it, passes checkTreeIn, and is as
+// before after Remove; a root whose list also lets it delete is refused,
+// and nothing is left changed.
+func TestAddToRoots(t *testing.T) {
+	guest := localGuest(t)
+	unchanged := func(lists map[string]string) {
+		t.Helper()
+		for p, was := range lists {
+			if got := listOf(t, p); got != was {
+				t.Errorf("%s: %s, was %s", p, got, was)
+			}
+		}
+	}
+	root, lists := tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)", guest)
+	if err := checkTreeIn(guest, []string{root}); !errors.Is(err, ErrMissing) {
+		t.Errorf("checkTreeIn before: %v", err)
+	}
+	if err := addTo(guest, []string{root}); err != nil {
+		t.Fatalf("addTo: %v", err)
+	}
+	if err := checkTreeIn(guest, []string{root}); err != nil {
+		t.Errorf("checkTreeIn after: %v", err)
+	}
+	if n, err := entries(filepath.Join(root, "Microsoft", "Windows", "task"), guest); err != nil || n != 1 {
+		t.Errorf("the task file: %d entries, %v", n, err)
+	}
+	if err := removeFrom(guest, []string{root}); err != nil {
+		t.Errorf("removeFrom: %v", err)
+	}
+	unchanged(lists)
+
+	root, lists = tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)(A;;SD;;;%G)", guest)
+	if err := addTo(guest, []string{root}); err == nil || !strings.Contains(err.Error(), "could still change the task folder") {
+		t.Errorf("addTo, a root it may delete: %v", err)
+	}
+	unchanged(lists)
+}
+
 // Add, Check, CheckTree, Remove on the real task trees, for a real run
 // account made for the test: every list is as before afterwards, and
 // Add twice changes nothing more. Elevated, CI only: it changes Windows'
