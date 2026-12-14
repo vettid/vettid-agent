@@ -466,6 +466,10 @@ var deviceRefused = (*client.Device).Refused
 // wrap it.
 var dropResponse = func(body []byte) { clear(body) }
 
+// pollBackoff is the wait after n consecutive failed polls, err the
+// last one's (client.PollBackoff); tests shorten it.
+var pollBackoff = client.PollBackoff
+
 // Pauses after failures; tests shorten them.
 var (
 	retryBase       = time.Second
@@ -544,8 +548,12 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			c.persistErr = nil
 			pause(ctx, backoff(retryBase, retryMax, c.saveFails))
 		case perr != nil:
+			// The vault client's wait after a failed poll: its backoff,
+			// or the relay's retry_after (at most an hour) when the
+			// collect was refused with one, whichever is longer. The
+			// relay client waits out only a short retry_after itself.
 			c.collectFailed(perr)
-			pause(ctx, retryBase)
+			pause(ctx, pollBackoff(c.collectFails, perr))
 		}
 		if perr == nil {
 			c.collectOK()

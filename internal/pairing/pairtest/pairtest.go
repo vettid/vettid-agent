@@ -37,10 +37,12 @@ import (
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
-// RelayError is a relay error answer.
+// RelayError is a relay error answer, with the relay's retry_after
+// (seconds) when RetryAfter is set.
 type RelayError struct {
-	Status int
-	Code   string
+	Status     int
+	Code       string
+	RetryAfter int
 }
 
 // Decision is what the simulated owner does once hs.fin checks out.
@@ -682,6 +684,15 @@ func relayError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]string{"code": code, "message": code})
 }
 
+// writeRelayError answers with e, its retry_after included when set.
+func writeRelayError(w http.ResponseWriter, e *RelayError) {
+	if e.RetryAfter == 0 {
+		relayError(w, e.Status, e.Code)
+		return
+	}
+	writeJSON(w, e.Status, map[string]any{"code": e.Code, "message": e.Code, "retry_after": e.RetryAfter})
+}
+
 func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 	v.mu.Lock()
 	v.requests = append(v.requests, r.Method+" "+r.URL.Path)
@@ -693,7 +704,7 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 		fail := v.RegisterError
 		v.mu.Unlock()
 		if fail != nil {
-			relayError(w, fail.Status, fail.Code)
+			writeRelayError(w, fail)
 			return
 		}
 		var in struct {
@@ -750,7 +761,7 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 				onInit()
 			}
 			if fail != nil {
-				relayError(w, fail.Status, fail.Code)
+				writeRelayError(w, fail)
 				return
 			}
 			v.mu.Lock()
@@ -769,7 +780,7 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 		fail := v.CollectError
 		v.mu.Unlock()
 		if fail != nil {
-			relayError(w, fail.Status, fail.Code)
+			writeRelayError(w, fail)
 			return
 		}
 		v.collect(w, r)
