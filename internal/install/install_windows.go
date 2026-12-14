@@ -728,6 +728,11 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				// A failed Create removes what it made, and makes nothing
 				// for a name another account holds.
 				acct, pw, err := runnerCreate(o.Name, slot)
+				// One it made but could not remove again is left: its own
+				// cleanup failed, never "undone".
+				if half := (*runner.HalfMadeError)(nil); errors.As(err, &half) {
+					return withCleanup(half.Err, fmt.Errorf("the run account %s, made but not removed again (%v)", half.Name, half.Remove))
+				}
 				if err != nil {
 					return err
 				}
@@ -1353,6 +1358,12 @@ func handOverOutcome(o Options, in *Installed) error {
 		// Asked in the same start, or a new one if it stopped.
 		if qerr = serviceStart(in); qerr == nil {
 			stored, qerr = o.RunnersStored(o.Name)
+		}
+		// This install is kept: its state folder is meant to be there,
+		// not a part left over by a failed undo.
+		var own *cleanupError
+		if errors.As(qerr, &own) {
+			qerr = own.err
 		}
 	}
 	switch {

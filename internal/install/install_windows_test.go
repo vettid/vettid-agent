@@ -739,6 +739,15 @@ func TestRunnerStep(t *testing.T) {
 	if err := s.do(); !errors.Is(err, runner.ErrExists) || strings.Join(log, ",") != "create work 2" {
 		t.Errorf("a refused Create: %v, %v", err, log)
 	}
+	// Create failed after making the account, and could not remove it:
+	// the step's own cleanup failed, so the install never says "undone".
+	createErr = &runner.HalfMadeError{Err: errors.New("hiding it failed"), Name: name, Remove: errors.New("in use")}
+	s, _ = mk()
+	err = runSteps([]step{s})
+	if err == nil || strings.Contains(err.Error(), "was undone") || !strings.Contains(err.Error(), "hiding it failed") ||
+		!strings.Contains(err.Error(), "so it is left: the run account "+name+", made but not removed again (in use)") {
+		t.Errorf("a half-made account left: %v", err)
+	}
 }
 
 // A failed hand-over keeps the install: Install returns what it made with
@@ -872,6 +881,8 @@ func TestHandOverOutcomes(t *testing.T) {
 		{name: "lost, absent", send: lost, stored: ptr(false), want: ErrRunnersNotStored, text: "asked again, it holds none"},
 		{name: "lost, the query failed", send: lost, stored: ptr(false), queryErr: errors.New("pipe busy"), want: ErrRunnersUnknown, text: "asking it again: pipe busy"},
 		{name: "lost, it can't be started again", send: lost, stored: ptr(true), startErr: errors.New("it stopped at once"), want: ErrRunnersUnknown, text: "asking it again: it stopped at once"},
+		{name: "lost, its start fails beside its state folder", send: lost, stored: ptr(true),
+			startErr: withCleanup(errors.New("it stopped at once"), errors.New("its state folder X")), want: ErrRunnersUnknown, text: "asking it again: it stopped at once"},
 		{name: "lost, no way to ask", send: lost, want: ErrRunnersUnknown, text: "no way to ask it"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -897,6 +908,9 @@ func TestHandOverOutcomes(t *testing.T) {
 			err := realHandOver(o, in)
 			if c.want == nil && err != nil || c.want != nil && !errors.Is(err, c.want) || c.text != "" && !strings.Contains(fmt.Sprint(err), c.text) {
 				t.Errorf("%v, want %v with %q", err, c.want, c.text)
+			}
+			if strings.Contains(fmt.Sprint(err), "could not all be undone") {
+				t.Errorf("a kept install's error speaks of an undo: %v", err)
 			}
 			if c.want == ErrRunnersNotStored && errors.Is(err, ErrRunnersUnknown) || c.want == ErrRunnersUnknown && errors.Is(err, ErrRunnersNotStored) {
 				t.Errorf("both outcomes: %v", err)

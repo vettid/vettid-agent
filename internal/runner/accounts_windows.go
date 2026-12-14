@@ -180,7 +180,7 @@ func Create(n string, slot int) (*Account, []byte, error) {
 	if err != nil {
 		wipe(pw)
 		if rerr := removeByName(name, nil); rerr != nil {
-			return nil, nil, errors.Join(err, fmt.Errorf("removing the half-made runner %s: %w", name, rerr))
+			return nil, nil, &HalfMadeError{Err: err, Name: name, Remove: rerr}
 		}
 		return nil, nil, err
 	}
@@ -275,6 +275,21 @@ func RemoveMade(n string, slot int, sid *windows.SID) error {
 	}
 	return removeByName(name, sid)
 }
+
+// HalfMadeError is Create's failure after it made the account, when its
+// own removal of that half-made account failed too: Err is why Create
+// failed, Remove why the account is left (disabled, as Remove leaves it).
+type HalfMadeError struct {
+	Err    error
+	Name   string
+	Remove error
+}
+
+func (e *HalfMadeError) Error() string {
+	return fmt.Sprintf("%v; removing the half-made runner %s: %v", e.Err, e.Name, e.Remove)
+}
+
+func (e *HalfMadeError) Unwrap() []error { return []error{e.Err, e.Remove} }
 
 // ErrNotMade: the runner's name has another SID than the account Create
 // made, so it is not this install's to remove; it is left as it is.
