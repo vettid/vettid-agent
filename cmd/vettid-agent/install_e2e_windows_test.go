@@ -538,11 +538,6 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// From a folder the test's account can change: refused.
-		rc, out, errOut := runAs(t, nil, "install", "--upgrade", "--name", n)
-		if rc != 1 || !strings.Contains(errOut, "must be one only an administrator can change") {
-			t.Errorf("from a folder others can change: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
-		}
 		// The new version, in a folder only administrators can change.
 		pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
 		if err != nil {
@@ -588,7 +583,7 @@ func TestInstallEndToEnd(t *testing.T) {
 		oldProg := installProgram
 		installProgram = func() (string, error) { return filepath.Join(staged, "vettid-agent.exe"), nil }
 		defer func() { installProgram = oldProg }()
-		rc, out, errOut = runAs(t, nil, "install", "--upgrade", "--name", n)
+		rc, out, errOut := runAs(t, nil, "install", "--upgrade", "--name", n)
 		if rc != 1 || !strings.Contains(out, "was not upgraded") || !strings.Contains(errOut, "SeInteractiveLogonRight") {
 			t.Errorf("with a run account changed: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
 		}
@@ -611,6 +606,13 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err := runner.AddRights(sids[2], keep); err != nil {
 			t.Fatal(err)
 		}
+		// From a folder the test's account can change: refused.
+		installProgram = oldProg
+		rc, out, errOut = runAs(t, nil, "install", "--upgrade", "--name", n)
+		if rc != 1 || !strings.Contains(errOut, "must be one only an administrator can change") {
+			t.Errorf("from a folder others can change: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		installProgram = func() (string, error) { return filepath.Join(staged, "vettid-agent.exe"), nil }
 		if err := taskdeny.Remove(sids[1]); err != nil {
 			t.Fatal(err)
 		}
