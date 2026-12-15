@@ -1,0 +1,72 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	installer "github.com/vettid/vettid-agent/internal/install"
+)
+
+func TestRunUpgrade(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		args      []string
+		elevated  bool
+		u         installer.Upgraded
+		err       error
+		code      int
+		calls     int
+		out, eout string
+	}{
+		{name: "no name", args: []string{"--upgrade"}, elevated: true, code: 2, eout: "Usage:"},
+		{name: "with a member", args: []string{"--upgrade", "--name", "work", "--member", "agent"}, elevated: true, code: 2, eout: "Usage:"},
+		{name: "bad name", args: []string{"--upgrade", "--name", "Work"}, elevated: true, code: 2, eout: "lowercase"},
+		{name: "not elevated", args: []string{"--upgrade", "--name", "work"}, code: 1, eout: "needs an administrator"},
+		{name: "done", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 0,
+			u:   installer.Upgraded{Replaced: []string{`C:\PF\VettID\work\vettid-agent.exe`}, Recorded: true},
+			out: "Recorded the run accounts' SIDs, which this install had not.\nReplaced C:\\PF\\VettID\\work\\vettid-agent.exe.\nUpgraded pairing work. The run accounts have new passwords, and their scheduled-task entries were checked again.\n"},
+		{name: "stopped", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrUpgradeStopped),
+			out: "Pairing work was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", eout: "confirmed stopped"},
+		{name: "half", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: x; and putting the old files back failed: y", installer.ErrUpgradeHalf),
+			out: "upgrade failed part way", eout: "putting the old files back failed"},
+		{name: "runs held", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Upgraded{Replaced: []string{`C:\PF\VettID\work\vettid-agent.exe`}, Later: []string{`C:\PF\VettID\work\vettid-agent.exe.old`}},
+			err: fmt.Errorf("%w: the service kept its hold on runs: z", errors.Join(installer.ErrUpgradeRunsHeld)),
+			out: "vettid-agent.exe.old, the old version, is removed when the computer restarts (it is in use).\nPairing work is upgraded, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", eout: "kept its hold"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			oldU, oldE, oldP := installUpgrade, uninstallElevated, installProgram
+			t.Cleanup(func() { installUpgrade, uninstallElevated, installProgram = oldU, oldE, oldP })
+			calls := 0
+			installUpgrade = func(o installer.UpgradeOptions) (installer.Upgraded, error) {
+				calls++
+				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.RunnersStored == nil {
+					t.Errorf("options %+v", o)
+				}
+				return c.u, c.err
+			}
+			uninstallElevated = func() bool { return c.elevated }
+			installProgram = func() (string, error) { return `C:\new\vettid-agent.exe`, nil }
+			var out, eout bytes.Buffer
+			if code := runInstall(c.args, &out, &eout); code != c.code {
+				t.Errorf("exit %d, want %d\nout: %s\nerr: %s", code, c.code, out.String(), eout.String())
+			}
+			if calls != c.calls {
+				t.Errorf("upgrade ran %d times, want %d", calls, c.calls)
+			}
+			if !strings.Contains(out.String(), c.out) {
+				t.Errorf("out does not say %q:\n%s", c.out, out.String())
+			}
+			if !strings.Contains(eout.String(), c.eout) {
+				t.Errorf("err does not say %q:\n%s", c.eout, eout.String())
+			}
+		})
+	}
+}

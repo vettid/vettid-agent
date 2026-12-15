@@ -13,6 +13,8 @@ import (
 //
 //	{"runners":["<base64>","<base64>"]}
 //
+// or, from an upgrade that has restored the run accounts' scheduled-task
+// entries, {"runners":[...],"tasks_restored":true} (TasksRestored),
 // built and read by hand in buffers the caller can clear, on success and
 // on error, so no encoder, decoder or grown buffer keeps a copy of a
 // password. Its own type keeps Request comparable.
@@ -20,11 +22,16 @@ import (
 // RunnersRequest is the runners op's request.
 type RunnersRequest struct {
 	Runners [][]byte
+	// TasksRestored asks the service to end a hold on runs kept because a
+	// run account was not denied scheduled tasks, once its own check of
+	// the entries passes (AGENT-SEPARATE-ACCOUNT §3).
+	TasksRestored bool
 }
 
 const (
-	runnersPrefix = `{"runners":[`
-	runnersSuffix = `]}`
+	runnersPrefix         = `{"runners":[`
+	runnersSuffix         = `]}`
+	runnersRestoredSuffix = `],"tasks_restored":true}`
 	// maxRunnersLine bounds the request's line, and maxRunners the
 	// passwords it may carry.
 	maxRunnersLine = 4096
@@ -40,7 +47,11 @@ func SendRunners(w io.Writer, r RunnersRequest) error {
 	if len(r.Runners) > maxRunners {
 		return ErrBadRunners
 	}
-	n := len(runnersPrefix) + len(runnersSuffix) + 1
+	suffix := runnersSuffix
+	if r.TasksRestored {
+		suffix = runnersRestoredSuffix
+	}
+	n := len(runnersPrefix) + len(suffix) + 1
 	for i, pw := range r.Runners {
 		n += base64.StdEncoding.EncodedLen(len(pw)) + 2
 		if i > 0 {
@@ -63,7 +74,7 @@ func SendRunners(w io.Writer, r RunnersRequest) error {
 		base64.StdEncoding.Encode(line[start:], pw)
 		line = append(line, '"')
 	}
-	line = append(line, runnersSuffix...)
+	line = append(line, suffix...)
 	line = append(line, 10)
 	_, err := w.Write(line)
 	return err
@@ -94,11 +105,12 @@ func ReadRunners(r io.Reader) (RunnersRequest, error) {
 	if !ok {
 		return RunnersRequest{}, ErrBadRunners
 	}
-	rest, ok = bytes.CutSuffix(rest, []byte(runnersSuffix))
-	if !ok {
+	var req RunnersRequest
+	if r, ok := bytes.CutSuffix(rest, []byte(runnersRestoredSuffix)); ok {
+		rest, req.TasksRestored = r, true
+	} else if rest, ok = bytes.CutSuffix(rest, []byte(runnersSuffix)); !ok {
 		return RunnersRequest{}, ErrBadRunners
 	}
-	var req RunnersRequest
 	fail := func() (RunnersRequest, error) {
 		for _, pw := range req.Runners {
 			clear(pw)

@@ -194,6 +194,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		}
 	}
 
+	// The run accounts, by the SIDs install recorded: a name that now
+	// has another SID is not this install's, and nothing is touched.
+	if pf, err := knownFolder(windows.FOLDERID_ProgramFiles); err != nil {
+		return stop("the Program Files folder: %v", err)
+	} else if err := checkRecorded(filepath.Join(pf, "VettID", n), n); err != nil {
+		return stop("%v", err)
+	}
+
 	// 1. The keys, deleted by the service that holds them; with
 	// KeysOverwrite, overwritten by this uninstall if it can't. A service
 	// an earlier uninstall left disabled is set to start on demand for
@@ -409,7 +417,7 @@ func removeProgramFolder(n string, u *Uninstalled) {
 		}
 	}
 	later := false
-	for _, f := range []string{programName, launcherName} {
+	for _, f := range []string{programName, launcherName, sidRecordName} {
 		p := filepath.Join(dir, f)
 		err := removeIfThere(p)
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {

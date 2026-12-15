@@ -251,3 +251,58 @@ func TestHostRunnersQueryWaitsForWrite(t *testing.T) {
 		t.Fatal("the query never answered")
 	}
 }
+
+// askRunnersRestored is askRunners for an upgrade's request.
+func askRunnersRestored(t *testing.T, th *testHost, pws [][]byte) (string, int) {
+	t.Helper()
+	c := th.connect(t, channel.OpRunners)
+	if a := c.waitAnswer(t); a != "accept" {
+		t.Fatalf("runners: %s", a)
+	}
+	if err := channel.SendRunners(c, channel.RunnersRequest{Runners: pws, TasksRestored: true}); err != nil {
+		t.Fatal(err)
+	}
+	return c.console(t)
+}
+
+// An upgrade's request ends a hold only through the service's own
+// ClearTaskHold, after the pair is stored; a hold it keeps is
+// runnersHeld, and a request with no passwords is refused.
+func TestHostRunnersRestored(t *testing.T) {
+	th := startHost(t, 0)
+	pws := [][]byte{[]byte("Aa1!-first-test-password"), []byte("Bb2@-second-test-password")}
+	var log []string
+	th.h.RunnersStored = func() (bool, error) { return true, nil }
+	th.h.SetRunners = func([][]byte) error { log = append(log, "set"); return nil }
+	if text, code := askRunnersRestored(t, th, pws); code != runnersHeld || !strings.Contains(text, "Runs stay held") {
+		t.Errorf("no ClearTaskHold: %d %q", code, text)
+	}
+	clearErr, was := error(nil), true
+	th.h.ClearTaskHold = func() (bool, error) { log = append(log, "clear"); return was, clearErr }
+	log = nil
+	if text, code := askRunnersRestored(t, th, pws); code != 0 || !strings.Contains(text, "hold on runs is ended") || strings.Join(log, " ") != "set clear" {
+		t.Errorf("cleared: %d %q, %v", code, text, log)
+	}
+	was = false
+	if text, code := askRunnersRestored(t, th, pws); code != 0 || strings.Contains(text, "hold") {
+		t.Errorf("no hold: %d %q", code, text)
+	}
+	clearErr = errors.New("slot 1's run account is not denied scheduled tasks (x)")
+	if text, code := askRunnersRestored(t, th, pws); code != runnersHeld || !strings.Contains(text, "Runs stay held: slot 1") {
+		t.Errorf("hold kept: %d %q", code, text)
+	}
+	// Not stored: the hold is not touched.
+	th.h.SetRunners = func([][]byte) error { return errors.New("the folder is gone") }
+	log = nil
+	if _, code := askRunnersRestored(t, th, pws); code != 1 || len(log) != 0 {
+		t.Errorf("not stored: %d, %v", code, log)
+	}
+	// A plain hand-over never asks.
+	th.h.SetRunners = func([][]byte) error { return nil }
+	if _, code := askRunners(t, th, pws); code != 0 || len(log) != 0 {
+		t.Errorf("plain: %d, %v", code, log)
+	}
+	if text, code := askRunnersRestored(t, th, nil); code != 1 || !strings.Contains(text, "only with a new pair") {
+		t.Errorf("no passwords: %d %q", code, text)
+	}
+}

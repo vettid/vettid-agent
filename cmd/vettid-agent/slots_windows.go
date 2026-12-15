@@ -66,7 +66,7 @@ type serviceSlots struct {
 func (ss *serviceSlots) holdTasks(cause error, slot int) error {
 	// (chosen; not in the spec) This release has no upgrade or repair:
 	// the text says what it allows.
-	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator removes this pairing and installs it again", taskdeny.Detail(cause))
+	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator runs vettid-agent install --upgrade --name %s, which restores the entries, or removes this pairing and installs it again", taskdeny.Detail(cause), ss.n)
 	ss.heldMu.Lock()
 	ss.held = why
 	ss.heldMu.Unlock()
@@ -304,6 +304,42 @@ func (ss *serviceSlots) setRunners(pws [][]byte) error {
 	}
 	return err
 }
+
+// clearTaskHold ends the hold kept in the store (the host's
+// ClearTaskHold), only once each run account has its deny entries on the
+// two scheduled-task folders, by this service's own check (the one each
+// run makes); it says whether there was a hold. This start's latch is
+// kept: the hold ends at the next start.
+func (ss *serviceSlots) clearTaskHold() (bool, error) {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
+	if ss.pws == nil {
+		return false, errors.New("the runner passwords' folder could not be opened at the service's start")
+	}
+	if _, held := ss.pws.TaskHold(); !held {
+		return false, nil
+	}
+	for slot := 1; slot <= runslots.Count; slot++ {
+		sid, ok, err := localSID(ss.n, slot)
+		switch {
+		case err != nil:
+			return true, fmt.Errorf("slot %d's run account could not be looked up: %w", slot, err)
+		case !ok:
+			return true, fmt.Errorf("slot %d's run account is not there", slot)
+		}
+		if err := taskDenyCheck(sid); err != nil {
+			return true, fmt.Errorf("slot %d's run account is not denied scheduled tasks (%s)", slot, taskdeny.Detail(err))
+		}
+	}
+	if err := ss.pws.ClearTaskHold(); err != nil {
+		return true, fmt.Errorf("the hold could not be ended: %w", err)
+	}
+	return true, nil
+}
+
+// taskDenyCheck is taskdeny.Check; a variable so a test can answer for
+// the folders.
+var taskDenyCheck = taskdeny.Check
 
 // runnersStored reports whether a generation of runner passwords is in the
 // store (the host's RunnersStored), whatever this start loaded. It is

@@ -1095,3 +1095,53 @@ func TestTaskHoldKept(t *testing.T) {
 	}
 	logon.cleared(t)
 }
+
+// clearTaskHold ends a kept hold only when the service's own check of
+// both run accounts' entries passes; with no hold it changes nothing.
+func TestClearTaskHoldChecks(t *testing.T) {
+	useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	ss := openSlots("test", dir, svc, testLog)
+	defer ss.Close()
+	sids := map[int]*windows.SID{}
+	for slot, s := range map[int]string{1: "S-1-5-21-1-2-3-2001", 2: "S-1-5-21-1-2-3-2002"} {
+		sids[slot], _ = windows.StringToSid(s)
+	}
+	saveSID, saveCheck := localSID, taskDenyCheck
+	t.Cleanup(func() { localSID, taskDenyCheck = saveSID, saveCheck })
+	localSID = func(n string, slot int) (*windows.SID, bool, error) {
+		if n != "test" {
+			t.Errorf("looked up pairing %q", n)
+		}
+		return sids[slot], true, nil
+	}
+	var checked []string
+	missing := map[string]bool{}
+	taskDenyCheck = func(sid *windows.SID) error {
+		checked = append(checked, sid.String())
+		if missing[sid.String()] {
+			return fmt.Errorf("%w: C:\\Windows\\Tasks has no deny entry for it", taskdeny.ErrMissing)
+		}
+		return nil
+	}
+	if was, err := ss.clearTaskHold(); was || err != nil || len(checked) != 0 {
+		t.Errorf("no hold: %v, %v, checked %v", was, err, checked)
+	}
+	if err := ss.pws.HoldTasks("runs are held: x"); err != nil {
+		t.Fatal(err)
+	}
+	missing["S-1-5-21-1-2-3-2002"] = true
+	if was, err := ss.clearTaskHold(); !was || err == nil || !strings.Contains(err.Error(), "slot 2's run account is not denied scheduled tasks (C:\\Windows\\Tasks has no deny entry for it)") {
+		t.Errorf("an entry missing: %v, %v", was, err)
+	}
+	if _, held := ss.pws.TaskHold(); !held {
+		t.Error("the hold was ended with an entry missing")
+	}
+	delete(missing, "S-1-5-21-1-2-3-2002")
+	if was, err := ss.clearTaskHold(); !was || err != nil {
+		t.Errorf("entries there: %v, %v", was, err)
+	}
+	if _, held := ss.pws.TaskHold(); held {
+		t.Error("the hold is still kept")
+	}
+}

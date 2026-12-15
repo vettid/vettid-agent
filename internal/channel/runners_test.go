@@ -60,3 +60,28 @@ func TestRunnersLine(t *testing.T) {
 		t.Error("SendRunners with an overlong line: no error")
 	}
 }
+
+// An upgrade's request also carries tasks_restored, read back as sent; a
+// plain one reads back without it.
+func TestRunnersLineRestored(t *testing.T) {
+	pws := [][]byte{[]byte("Aa1!-first"), []byte("Bb2@-second")}
+	for _, restored := range []bool{false, true} {
+		var b bytes.Buffer
+		if err := SendRunners(&b, RunnersRequest{Runners: pws, TasksRestored: restored}); err != nil {
+			t.Fatal(err)
+		}
+		req, err := ReadRunners(&b)
+		if err != nil || len(req.Runners) != 2 || req.TasksRestored != restored {
+			t.Errorf("restored %v: %d passwords, restored %v, %v", restored, len(req.Runners), req.TasksRestored, err)
+		}
+	}
+	for _, bad := range []string{
+		`{"runners":["QQ=="],"tasks_restored":false}` + "\n",
+		`{"runners":["QQ=="],"tasks_restored":true,}` + "\n",
+		`{"runners":["QQ=="]],"tasks_restored":true}` + "\n",
+	} {
+		if _, err := ReadRunners(strings.NewReader(bad)); !errors.Is(err, ErrBadRunners) {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
