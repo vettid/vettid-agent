@@ -147,3 +147,96 @@ func linkInfo(path string) []byte {
 	le(uint16(0)) // the Unicode suffix, empty
 	return b.Bytes()
 }
+
+// errLinkShape: a file is not a link in the shape Bytes writes.
+var errLinkShape = errors.New("not a shortcut as the installer writes it")
+
+// parseLink reads a link in the shape Bytes writes, and refuses (never
+// panics on) anything else: a link another program wrote is put back.
+func parseLink(b []byte) (Link, error) {
+	var l Link
+	bad := func() (Link, error) { return Link{}, errLinkShape }
+	u32 := func(off int) (uint32, bool) {
+		if off < 0 || off+4 > len(b) {
+			return 0, false
+		}
+		return binary.LittleEndian.Uint32(b[off:]), true
+	}
+	u16 := func(off int) (uint16, bool) {
+		if off < 0 || off+2 > len(b) {
+			return 0, false
+		}
+		return binary.LittleEndian.Uint16(b[off:]), true
+	}
+	if len(b) < linkHeaderSize || binary.LittleEndian.Uint32(b) != linkHeaderSize || !bytes.Equal(b[4:20], linkCLSID) {
+		return bad()
+	}
+	flags := binary.LittleEndian.Uint32(b[20:])
+	want := uint32(linkHasIDList | linkHasLinkInfo | linkHasName | linkHasWorkingDir | linkHasArguments | linkIsUnicode)
+	if flags&^linkRunAsUser != want || binary.LittleEndian.Uint32(b[60:]) != swShowNormal {
+		return bad()
+	}
+	l.RunAs = flags&linkRunAsUser != 0
+	off := linkHeaderSize
+	n, ok := u16(off)
+	if !ok || n < 2 || off+2+int(n) > len(b) {
+		return bad()
+	}
+	l.IDList = append([]byte(nil), b[off+2:off+2+int(n)]...)
+	off += 2 + int(n)
+
+	// LinkInfo, with its Unicode path.
+	size, ok := u32(off)
+	if !ok || size < linkInfoHeaderSize || int(size) > len(b)-off {
+		return bad()
+	}
+	info := b[off : off+int(size)]
+	if binary.LittleEndian.Uint32(info[4:]) < linkInfoHeaderSize || binary.LittleEndian.Uint32(info[8:])&1 == 0 {
+		return bad()
+	}
+	baseUni := int(binary.LittleEndian.Uint32(info[28:]))
+	var u []uint16
+	for i := baseUni; ; i += 2 {
+		if i < linkInfoHeaderSize || i+2 > len(info) {
+			return bad()
+		}
+		c := binary.LittleEndian.Uint16(info[i:])
+		if c == 0 {
+			break
+		}
+		u = append(u, c)
+	}
+	l.Target = string(utf16.Decode(u))
+	off += int(size)
+
+	read := func() (string, bool) {
+		n, ok := u16(off)
+		if !ok || off+2+2*int(n) > len(b) {
+			return "", false
+		}
+		s := make([]uint16, n)
+		for i := range s {
+			s[i] = binary.LittleEndian.Uint16(b[off+2+2*i:])
+		}
+		off += 2 + 2*int(n)
+		return string(utf16.Decode(s)), true
+	}
+	for _, f := range []*string{&l.Description, &l.Dir, &l.Args} {
+		s, ok := read()
+		if !ok {
+			return bad()
+		}
+		*f = s
+	}
+	if end, ok := u32(off); !ok || end != 0 || off+4 != len(b) {
+		return bad()
+	}
+	return l, nil
+}
+
+// sameLink: a and b do the same, whatever their item ID lists (which
+// carry the target file's size and times, so change when it is
+// replaced).
+func sameLink(a, b Link) bool {
+	return a.Target == b.Target && a.Args == b.Args && a.Dir == b.Dir && a.Description == b.Description && a.RunAs == b.RunAs
+}

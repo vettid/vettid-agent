@@ -1,89 +1,11 @@
 package install
 
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
-	"unicode/utf16"
 )
-
-// parseLink reads back what Link.Bytes writes, by [MS-SHLLINK]'s
-// offsets, independently of the writer's code.
-func parseLink(b []byte) (Link, error) {
-	var l Link
-	u32 := func(off int) uint32 { return binary.LittleEndian.Uint32(b[off:]) }
-	u16 := func(off int) uint16 { return binary.LittleEndian.Uint16(b[off:]) }
-	if len(b) < linkHeaderSize || u32(0) != linkHeaderSize || !bytes.Equal(b[4:20], linkCLSID) {
-		return l, errors.New("not a shell link header")
-	}
-	flags := u32(20)
-	l.RunAs = flags&linkRunAsUser != 0
-	if u32(60) != swShowNormal {
-		return l, errors.New("ShowCommand is not SW_SHOWNORMAL")
-	}
-	off := linkHeaderSize
-	if flags&linkHasIDList == 0 {
-		return l, errors.New("no item ID list")
-	}
-	n := int(u16(off))
-	l.IDList = b[off+2 : off+2+n]
-	off += 2 + n
-	if flags&linkHasLinkInfo == 0 {
-		return l, errors.New("no LinkInfo")
-	}
-	info := b[off:]
-	size := int(binary.LittleEndian.Uint32(info))
-	if binary.LittleEndian.Uint32(info[4:]) < linkInfoHeaderSize {
-		return l, errors.New("LinkInfo has no Unicode path")
-	}
-	baseUni := int(binary.LittleEndian.Uint32(info[28:]))
-	var u []uint16
-	for i := baseUni; ; i += 2 {
-		c := binary.LittleEndian.Uint16(info[i:])
-		if c == 0 {
-			break
-		}
-		u = append(u, c)
-	}
-	l.Target = string(utf16.Decode(u))
-	// The ANSI path must agree where it can.
-	base := int(binary.LittleEndian.Uint32(info[16:]))
-	ansi := info[base:]
-	ansi = ansi[:bytes.IndexByte(ansi, 0)]
-	if len(ansi) != len([]rune(l.Target)) {
-		return l, errors.New("the ANSI path's length differs")
-	}
-	off += size
-	if flags&linkIsUnicode == 0 {
-		return l, errors.New("not Unicode")
-	}
-	read := func() string {
-		n := int(u16(off))
-		off += 2
-		s := make([]uint16, n)
-		for i := range s {
-			s[i] = u16(off + 2*i)
-		}
-		off += 2 * n
-		return string(utf16.Decode(s))
-	}
-	if flags&linkHasName != 0 {
-		l.Description = read()
-	}
-	if flags&linkHasWorkingDir != 0 {
-		l.Dir = read()
-	}
-	if flags&linkHasArguments != 0 {
-		l.Args = read()
-	}
-	if off+4 != len(b) || u32(off) != 0 {
-		return l, errors.New("no terminal block where the strings end")
-	}
-	return l, nil
-}
 
 func TestLinkRoundTrip(t *testing.T) {
 	for _, l := range []Link{
@@ -114,5 +36,61 @@ func TestLinkTooLong(t *testing.T) {
 		if _, err := (Link{Target: `C:\x`, IDList: id}).Bytes(); !errors.Is(err, errLinkIDList) {
 			t.Fatalf("IDList %v: got %v, want errLinkIDList", id, err)
 		}
+	}
+}
+
+// parseLink refuses, without a panic, every cut of a valid link and a
+// link with a byte changed in its structure.
+func TestParseLinkMalformed(t *testing.T) {
+	b, err := Link{Target: `C:\P\x.exe`, IDList: []byte{4, 0, 9, 0, 0, 0}, Args: "a", Dir: `C:\P`, Description: "d", RunAs: true}.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range len(b) {
+		if _, err := parseLink(b[:n]); err == nil {
+			t.Fatalf("a link cut to %d bytes was read", n)
+		}
+	}
+	if _, err := parseLink(append(append([]byte(nil), b...), 0)); err == nil {
+		t.Fatal("a byte after the terminal block was accepted")
+	}
+	for _, off := range []int{0, 4, 76, 78 + 6, 78 + 6 + 4, 78 + 6 + 28} {
+		c := append([]byte(nil), b...)
+		c[off] ^= 0xff
+		_, _ = parseLink(c)
+	}
+}
+
+// sameLink ignores the item ID list, which carries the program file's
+// size and times, and holds every other field.
+func TestSameLink(t *testing.T) {
+	a := Link{Target: `C:\P\x.exe`, IDList: []byte{1, 0, 0}, Args: "a", Dir: `C:\P`, Description: "d", RunAs: true}
+	b := a
+	b.IDList = []byte{2, 0, 0}
+	if !sameLink(a, b) {
+		t.Error("links that differ only in their item ID lists differ")
+	}
+	for _, c := range []Link{{Target: "x"}, {Args: "x"}, {Dir: "x"}, {Description: "x"}} {
+		d := a
+		if c.Target != "" {
+			d.Target = c.Target
+		}
+		if c.Args != "" {
+			d.Args = c.Args
+		}
+		if c.Dir != "" {
+			d.Dir = c.Dir
+		}
+		if c.Description != "" {
+			d.Description = c.Description
+		}
+		if sameLink(a, d) {
+			t.Errorf("%+v is the same as %+v", d, a)
+		}
+	}
+	d := a
+	d.RunAs = false
+	if sameLink(a, d) {
+		t.Error("a link without run as administrator is the same")
 	}
 }

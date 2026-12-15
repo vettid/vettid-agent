@@ -218,7 +218,7 @@ jobs:
                    TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback TestInstallLockKeepsOtherFile TestRemoveTree TestRemoveTreeOverwrite TestSIDRecordReal \
                    TestSettleOldInUse TestUpgradeOrder TestUpgradeInheritedHold TestUpgradePublishHalf TestUpgradeHoldNotRemoved TestUninstallRecordAncestor TestUninstallSecondLookupErr \
                    TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair \
-                   TestLinkRoundTrip TestLinkShellReads TestUpgradeShortcuts TestUninstallShortcuts; do
+                   TestLinkRoundTrip TestLinkShellReads TestParseLinkMalformed TestSameLink TestUpgradeShortcuts TestUninstallShortcuts; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):

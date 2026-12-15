@@ -1,7 +1,6 @@
 package install
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -49,9 +48,10 @@ func shortcutPaths(n, folder string) []string {
 	return ps
 }
 
-// shortcut is one shortcut's path and its file.
+// shortcut is one shortcut's path, its link and its file.
 type shortcut struct {
 	path string
+	link Link
 	b    []byte
 }
 
@@ -65,18 +65,19 @@ func shortcutsFor(n, programDir, folder string) ([]shortcut, error) {
 	}
 	var out []shortcut
 	for i, c := range shortcutCommands {
-		b, err := Link{
+		l := Link{
 			Target:      program,
 			IDList:      id,
 			Args:        c.cmd + " --name " + n + " " + WaitKeyFlag,
 			Dir:         programDir,
 			Description: fmt.Sprintf(c.about, n),
 			RunAs:       true,
-		}.Bytes()
+		}
+		b, err := l.Bytes()
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, shortcut{shortcutPaths(n, folder)[i], b})
+		out = append(out, shortcut{shortcutPaths(n, folder)[i], l, b})
 	}
 	return out, nil
 }
@@ -145,7 +146,9 @@ func removeShortcuts(madeFolder bool, made []string) error {
 }
 
 // RefreshShortcuts puts back pairing n's shortcuts where they are missing
-// or differ, for an upgrade or a repair: each written as <name>.new and
+// or do something else (another target, arguments, folder, comment, or
+// not run as an administrator; a file not in the shape the installer
+// writes), for an upgrade or a repair: each written as <name>.new and
 // moved over the one there. It reports what it put back.
 func RefreshShortcuts(n, programDir string) ([]string, error) {
 	folder, err := shortcutsFolder()
@@ -163,8 +166,12 @@ func RefreshShortcuts(n, programDir string) ([]string, error) {
 	defer windows.CloseHandle(h)
 	var put []string
 	for _, c := range cuts {
-		if old, err := readNoLink(c.path); err == nil && bytes.Equal(old, c.b) {
-			continue
+		// One that does the same is kept: its item ID list may differ
+		// only by the program file's size and times.
+		if old, err := readNoLink(c.path); err == nil {
+			if l, err := parseLink(old); err == nil && sameLink(l, c.link) {
+				continue
+			}
 		}
 		next := c.path + ".new"
 		if err := removeIfThere(next); err != nil {
