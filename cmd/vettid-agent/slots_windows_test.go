@@ -1124,7 +1124,15 @@ func TestClearTaskHoldChecks(t *testing.T) {
 		}
 		return nil
 	}
-	if was, err := ss.clearTaskHold(); was || err != nil || len(checked) != 0 {
+	// With no hold kept, both slots are still checked, and a missing
+	// entry is refused.
+	missing["S-1-5-21-1-2-3-2001"] = true
+	if was, err := ss.clearTaskHold(); was || err == nil || !strings.Contains(err.Error(), "slot 1's run account is not denied") {
+		t.Errorf("no hold, an entry missing: %v, %v", was, err)
+	}
+	delete(missing, "S-1-5-21-1-2-3-2001")
+	checked = nil
+	if was, err := ss.clearTaskHold(); was || err != nil || len(checked) != 2 {
 		t.Errorf("no hold: %v, %v, checked %v", was, err, checked)
 	}
 	if err := ss.pws.HoldTasks("runs are held: x"); err != nil {
@@ -1146,7 +1154,7 @@ func TestClearTaskHoldChecks(t *testing.T) {
 	}
 }
 
-// An upgrade's hold, beside the state folder, holds runs at the start
+// An upgrade's hold, in the program folder, holds runs at the start
 // (no logon tried) and at each run, across restarts, until it is
 // removed; one whose presence can't be read holds too.
 func TestUpgradeHold(t *testing.T) {
@@ -1158,7 +1166,11 @@ func TestUpgradeHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	ss.Close()
-	hold := filepath.Join(filepath.Dir(dir), "test"+channel.UpgradeHoldSuffix)
+	progDir := t.TempDir()
+	savedPD := serviceProgramDir
+	t.Cleanup(func() { serviceProgramDir = savedPD })
+	serviceProgramDir = func() (string, error) { return progDir, nil }
+	hold := filepath.Join(progDir, channel.UpgradeHoldName)
 	if err := os.WriteFile(hold, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1187,8 +1199,10 @@ func TestUpgradeHold(t *testing.T) {
 	if _, o, ok := ss.prepareRun(context.Background(), nil, `C:\Windows\System32\cmd.exe`, nil); ok || o.Err == nil || !strings.Contains(o.Err.Error(), "install --upgrade --name test") {
 		t.Errorf("a run while held: ok %v, %v", ok, o.Err)
 	}
-	if why, held := upgradeHeld(filepath.Join(t.TempDir(), "a\x00b", "x"), "test"); !held || !strings.Contains(why, "could not be read") {
+	serviceProgramDir = func() (string, error) { return "", errors.New("no program path") }
+	if why, held := upgradeHeld("test"); !held || !strings.Contains(why, "could not be read: no program path") {
 		t.Errorf("an unreadable hold: %v %q", held, why)
 	}
+	serviceProgramDir = func() (string, error) { return progDir, nil }
 	logon.cleared(t)
 }

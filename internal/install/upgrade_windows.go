@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runner"
@@ -94,10 +95,11 @@ var (
 	recordWrite = writeSIDRecord
 	// programFileSDDL is the access the new program files are written
 	// with, and holdSDDL the upgrade's hold's.
-	programFileSDDL   = ownedByAdministrators
-	holdSDDL          = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
-	runnerNewPassword = runner.SetNewPassword
-	holdWrite         = writeHold
+	programFileSDDL    = ownedByAdministrators
+	holdSDDL           = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
+	runnerNewPassword  = runner.SetNewPassword
+	holdWrite          = writeHold
+	serviceDisabledNow = realServiceDisabledNow
 	// sourceCheck checks the folder the new program is read from.
 	sourceCheck = func(dir string) error { return adminOnlyFolders(dir) }
 )
@@ -251,10 +253,13 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		return stop("%w", err)
 	}
 
-	// 2. The hold on runs. Removed again on a stop that changed nothing
-	// (or put it all back); kept otherwise.
-	hold := filepath.Join(filepath.Dir(cfg), n+channel.UpgradeHoldSuffix)
-	if err := holdWrite(hold); err != nil {
+	// 2. The hold on runs, in the program folder: written by this attempt,
+	// or kept from an earlier one that stopped part way. It is removed on
+	// success; on a stop that changed nothing (or put it all back), only
+	// if this attempt wrote it.
+	hold := filepath.Join(u.ProgramDir, channel.UpgradeHoldName)
+	created, err := holdWrite(hold)
+	if err != nil {
 		return stop("the upgrade's hold on runs %s: %w", hold, err)
 	}
 	keepHold := true
@@ -266,11 +271,22 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			err = errors.Join(err, fmt.Errorf("%w: the upgrade's hold on runs %s could not be removed, so runs stay held: %w", ErrUpgradeRunsHeld, hold, herr))
 		}
 	}()
-	release := func(e error) error { keepHold = false; return e }
+	release := func(e error) error {
+		if created {
+			keepHold = false
+		}
+		return e
+	}
 
 	// 3. The service not to be started part way, stopped, and the runs'
-	// processes ended. Its start is set back to on demand at 5, or as
-	// the upgrade returns, unless the files are left half.
+	// processes ended. Its start is set to on demand at 5, and as the
+	// upgrade returns: on success; on a failure, as it was found (one an
+	// earlier attempt left disabled stays so); never when the files are
+	// left half.
+	wasDisabled, err := serviceDisabledNow(u.Service)
+	if err != nil {
+		return release(stop("the service's start could not be read (%w)", err))
+	}
 	if err := serviceDisable(u.Service); err != nil {
 		return release(stop("the service's start could not be disabled (%w)", err))
 	}
@@ -287,6 +303,14 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	defer func() {
 		if keepDisabled {
+			return
+		}
+		if err != nil && wasDisabled {
+			if !disabled {
+				if derr := serviceDisable(u.Service); derr != nil {
+					err = errors.Join(err, fmt.Errorf("the service's start, disabled before this upgrade, could not be disabled again: %w", derr))
+				}
+			}
 			return
 		}
 		if eerr := enable(); eerr != nil {
@@ -402,19 +426,34 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	return nil
 }
 
-// writeHold writes the upgrade's hold, new or kept from an earlier
-// upgrade that stopped part way (then checked as the record is).
-func writeHold(path string) error {
+// writeHold writes the upgrade's hold and says it did, or finds one kept
+// from an earlier upgrade that stopped part way (then checked as the
+// record is).
+func writeHold(path string) (bool, error) {
 	err := writeNewWithAccess(path, []byte("an upgrade of this pairing is under way\n"), holdSDDL)
 	if !errors.Is(err, windows.ERROR_FILE_EXISTS) {
-		return err
+		return err == nil, err
 	}
 	h, err := openNoLink(path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer windows.CloseHandle(h)
-	return adminOnlyFile(h)
+	return false, adminOnlyFile(h)
+}
+
+// realServiceDisabledNow says whether the service's start is disabled.
+func realServiceDisabledNow(name string) (bool, error) {
+	var disabled bool
+	err := openService(name, windows.SERVICE_QUERY_CONFIG, func(h windows.Handle) error {
+		c, err := (&mgr.Service{Name: name, Handle: h}).Config()
+		if err != nil {
+			return fmt.Errorf("reading its configuration: %w", err)
+		}
+		disabled = c.StartType == mgr.StartDisabled
+		return nil
+	})
+	return disabled, err
 }
 
 // lookupMember names the account of sid s.
@@ -550,18 +589,16 @@ func swapFiles(dir string, files map[string][]byte) ([]string, error) {
 		} else if err != nil {
 			return swapped, withCleanup(fmt.Errorf("moving %s aside: %w", cur, err), removeIfThere(nw))
 		}
-		if err := rename(nw, cur); err != nil {
-			var back error
-			if had {
-				back = rename(old, cur)
-			}
-			return swapped, withCleanup(fmt.Errorf("putting %s in place: %w", cur, err), errors.Join(back, removeIfThere(nw)))
-		}
+		// Recorded before the new one goes in: from here unswap puts the
+		// old one back (or, for a launcher new to this install, removes
+		// what is there), and a put-back that fails counts as half.
 		if !had {
-			// Nothing to put back: a launcher new to this install.
 			name = "+" + name
 		}
 		swapped = append(swapped, name)
+		if err := rename(nw, cur); err != nil {
+			return swapped, withCleanup(fmt.Errorf("putting %s in place: %w", cur, err), removeIfThere(nw))
+		}
 	}
 	return swapped, nil
 }
@@ -634,8 +671,17 @@ func dropOld(dir string, swapped []string) []string {
 	return later
 }
 
+// renameHook, for tests, runs after each rename that succeeds.
+var renameHook = func(from, to string) {}
+
 // rename renames from to to, which must not be there, written through.
-func rename(from, to string) error { return move(from, to, 0) }
+func rename(from, to string) error {
+	err := move(from, to, 0)
+	if err == nil {
+		renameHook(from, to)
+	}
+	return err
+}
 
 // renameOver is rename, replacing to.
 func renameOver(from, to string) error { return move(from, to, windows.MOVEFILE_REPLACE_EXISTING) }

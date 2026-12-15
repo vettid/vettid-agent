@@ -421,11 +421,21 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 		}
 	}
 	later := false
-	names := []string{programName, launcherName, sidRecordName}
+	names := []string{programName, launcherName}
 	if keepRecord {
 		// A later uninstall checks the accounts left against it.
-		names = names[:2]
 		u.Left = append(u.Left, fmt.Sprintf("%s (kept while a run account is left)", filepath.Join(dir, sidRecordName)))
+	} else {
+		names = append(names, sidRecordName)
+	}
+	// An upgrade's hold, kept while anything else is left: the service
+	// may still be there to start.
+	if hold := filepath.Join(dir, channel.UpgradeHoldName); len(u.Left) > 0 {
+		if _, err := os.Lstat(hold); err == nil {
+			u.Left = append(u.Left, fmt.Sprintf("%s (an upgrade's hold on runs, kept while the rest is left)", hold))
+		}
+	} else {
+		names = append(names, channel.UpgradeHoldName)
 	}
 	for _, f := range names {
 		p := filepath.Join(dir, f)

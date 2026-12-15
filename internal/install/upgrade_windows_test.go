@@ -235,10 +235,12 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		b, c, d, e := memberLookup, readConfig, runnerProblems, runnerNewPassword
 		g, h, i, j, k := recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken
 		l, m, n, o, q := taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite
+		r := serviceDisabledNow
 		t.Cleanup(func() {
 			memberLookup, readConfig, runnerProblems, runnerNewPassword = b, c, d, e
 			recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken = g, h, i, j, k
 			taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite = l, m, n, o, q
+			serviceDisabledNow = r
 		})
 	}
 	f.checkMember = func(Member) error { logf("member"); return nil }
@@ -261,7 +263,14 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		f.record, f.recordErr = s, nil
 		return nil
 	}
-	holdWrite = func(path string) error { logf("hold"); return os.WriteFile(path, []byte("x"), 0o644) }
+	holdWrite = func(path string) (bool, error) {
+		logf("hold")
+		if _, err := os.Lstat(path); err == nil {
+			return false, nil
+		}
+		return true, os.WriteFile(path, []byte("x"), 0o644)
+	}
+	serviceDisabledNow = func(string) (bool, error) { return f.disabled, nil }
 	runnerNewPassword = func(_ string, slot int, sid *windows.SID) ([]byte, error) {
 		logf("password %d", slot)
 		if !sid.Equals(f.sids[slot]) {
@@ -312,7 +321,9 @@ func (f *fakeUpgrade) upgrade() (Upgraded, error) {
 
 func (f *fakeUpgrade) t() *testing.T { return f.tt }
 
-func (f *fakeUpgrade) hold() string { return filepath.Join(filepath.Dir(f.cfg), "work.upgrading") }
+func (f *fakeUpgrade) hold() string {
+	return filepath.Join(f.pf, "VettID", "work", channel.UpgradeHoldName)
+}
 
 func (f *fakeUpgrade) programIs(t *testing.T, want string) {
 	t.Helper()
@@ -526,13 +537,6 @@ func TestUpgradeRunsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.log, f.denyAddErr = nil, nil
-	holdWrite = func(path string) error {
-		f.log = append(f.log, "hold")
-		if _, err := os.Lstat(path); err != nil {
-			t.Errorf("the hold kept: %v", err)
-		}
-		return nil
-	}
 	writeFiles(t, f.src, map[string]string{programName: "newer program", launcherName: "newer launcher"})
 	if _, err := f.upgrade(); err != nil {
 		t.Fatalf("rerun: %v", err)
@@ -577,5 +581,70 @@ func TestSettleOldInUse(t *testing.T) {
 	m, _ := filepath.Glob(old + "-*")
 	if len(m) != 1 {
 		t.Errorf("moved aside: %v", m)
+	}
+}
+
+// An inherited hold stays: upgrade 1 fails after the passwords (hold
+// kept), upgrade 2 stops early, and neither the hold nor a start the
+// earlier attempt left disabled is undone; upgrade 3 succeeds and clears
+// both.
+func TestUpgradeInheritedHold(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.denyAddErr = errors.New("a task file refused")
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) {
+		t.Fatal(err)
+	}
+	f.holdIs(t, true)
+	f.log, f.denyAddErr, f.sweepErr = nil, nil, errors.New("process 7")
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
+		t.Fatal(err)
+	}
+	f.holdIs(t, true)
+
+	// Found disabled (by a half-done earlier attempt): a stop leaves it so.
+	f.disabled = true
+	f.log = nil
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
+		t.Fatal(err)
+	}
+	if !f.disabled || strings.Contains(strings.Join(f.log, " "), "enable") {
+		t.Errorf("a start found disabled was set back: steps %v", f.log)
+	}
+	f.holdIs(t, true)
+
+	f.log, f.sweepErr = nil, nil
+	if _, err := f.upgrade(); err != nil {
+		t.Fatal(err)
+	}
+	f.holdIs(t, false)
+	if f.disabled {
+		t.Error("the start stays disabled after a success")
+	}
+}
+
+// A file whose new version can't be published after the old one was
+// moved aside, and whose old one can't be put back, is half: the start
+// stays disabled and the hold stays.
+func TestUpgradePublishHalf(t *testing.T) {
+	f := newFakeUpgrade(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	// A folder in the program's place once it is moved aside: the new one
+	// can't be renamed in, and the old one can't be renamed back.
+	origRename := renameHook
+	t.Cleanup(func() { renameHook = origRename })
+	renameHook = func(from, to string) {
+		if strings.HasSuffix(from, programName) && strings.HasSuffix(to, ".old") {
+			if err := os.MkdirAll(filepath.Join(dir, programName, "x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeHalf) {
+		t.Errorf("Upgrade: %v", err)
+	}
+	f.holdIs(t, true)
+	if !f.disabled {
+		t.Error("the start was set back")
 	}
 }

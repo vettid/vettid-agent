@@ -628,8 +628,7 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err := runpkg.AdminOnlyFolders(dir); err != nil {
 			t.Errorf("the program folder after the upgrade: %v", err)
 		}
-		cfg, _ := channel.ConfigPath(n)
-		for _, f := range []string{prog + ".old", prog + ".new", filepath.Join(filepath.Dir(cfg), n+channel.UpgradeHoldSuffix)} {
+		for _, f := range []string{prog + ".old", prog + ".new", filepath.Join(dir, channel.UpgradeHoldName)} {
 			if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("%s is left: %v", f, err)
 			}

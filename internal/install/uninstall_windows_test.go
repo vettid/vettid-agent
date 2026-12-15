@@ -774,3 +774,47 @@ func TestUninstallRecord(t *testing.T) {
 		t.Errorf("the record: %v", err)
 	}
 }
+
+// An upgrade's hold in the program folder goes with a completed
+// uninstall, and is kept while anything else is left.
+func TestUninstallUpgradeHold(t *testing.T) {
+	f := newFakeUninstall(t)
+	hold := filepath.Join(f.pf, "VettID", "work", channel.UpgradeHoldName)
+	if err := os.WriteFile(hold, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.delErr = errors.New("access denied")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(hold); err != nil {
+		t.Errorf("the hold went while the service is kept: %v (left %v)", err, u.Left)
+	}
+	f.log, f.delErr = nil, nil
+	f.sids = map[int]*windows.SID{}
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(hold); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the hold after a completed uninstall: %v", err)
+	}
+}
+
+// A link in place of VettID above a missing pairing folder is not "no
+// record": the uninstall stops.
+func TestUninstallRecordAncestor(t *testing.T) {
+	f := newFakeUninstall(t)
+	vettid := filepath.Join(f.pf, "VettID")
+	if err := os.RemoveAll(vettid); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", vettid, t.TempDir()).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	t.Cleanup(func() { os.Remove(vettid) })
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "can't be inspected") {
+		t.Errorf("Uninstall: %v", err)
+	}
+}

@@ -179,6 +179,11 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 // link, or the record is not as written) refuses, so nothing is removed
 // by name that the record might say is another account.
 func checkRecorded(dir, n string) error {
+	// The folder above it first: a link there would hide a record, so a
+	// pairing's folder missing through one is not "no record".
+	if err := notLink(filepath.Dir(dir)); err != nil && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return fmt.Errorf("the record of the run accounts' SIDs can't be inspected: %w", err)
+	}
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
