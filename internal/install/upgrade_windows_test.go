@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -224,6 +225,9 @@ type fakeUpgrade struct {
 	problems                                              []string
 	stopEndErr                                            error
 	tt                                                    *testing.T
+	refreshed                                             int
+	cutsPut                                               []string
+	cutsErr                                               error
 }
 
 func newFakeUpgrade(t *testing.T) *fakeUpgrade {
@@ -238,15 +242,22 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		b, c, d, e := memberLookup, readConfig, runnerProblems, runnerNewPassword
 		g, h, i, j, k := recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken
 		l, m, n, o, q := taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite
-		r := serviceDisabledNow
+		r, u := serviceDisabledNow, refreshShortcuts
 		t.Cleanup(func() {
 			memberLookup, readConfig, runnerProblems, runnerNewPassword = b, c, d, e
 			recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken = g, h, i, j, k
 			taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite = l, m, n, o, q
-			serviceDisabledNow = r
+			serviceDisabledNow, refreshShortcuts = r, u
 		})
 	}
 	f.checkMember = func(Member) error { logf("member"); return nil }
+	refreshShortcuts = func(n, dir string) ([]string, error) {
+		f.refreshed++
+		if n != "work" || dir != filepath.Join(f.pf, "VettID", "work") {
+			f.t().Errorf("shortcuts refreshed for %q in %s", n, dir)
+		}
+		return f.cutsPut, f.cutsErr
+	}
 	readConfig = func(string) (channel.ServiceConfig, error) {
 		return channel.ServiceConfig{Member: "S-1-5-21-1-2-3-1001"}, nil
 	}
@@ -744,6 +755,28 @@ func TestUpgradeAnswered(t *testing.T) {
 	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
 	if u, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) || u.Answered != "" {
 		t.Errorf("held: %q, %v", u.Answered, err)
+	}
+}
+
+// The Start menu's shortcuts are put back after an upgrade or a repair
+// that passed, never after one that failed; a failure to put them back is
+// only said.
+func TestUpgradeShortcuts(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.cutsPut = []string{`C:\PD\Start Menu\Programs\VettID\Pair work.lnk`}
+	u, err := f.upgrade()
+	if err != nil || f.refreshed != 1 || !slices.Equal(u.Shortcuts, f.cutsPut) || u.Note != "" {
+		t.Fatalf("upgrade: %v, %d refreshes, %q, note %q", err, f.refreshed, u.Shortcuts, u.Note)
+	}
+	f.cutsPut, f.cutsErr = nil, errors.New("refused")
+	u, err = f.repair()
+	if err != nil || f.refreshed != 2 || u.Note != "The Start menu shortcuts could not be put back (refused)." {
+		t.Fatalf("repair: %v, %d refreshes, note %q", err, f.refreshed, u.Note)
+	}
+	f.cutsErr = nil
+	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) || f.refreshed != 2 {
+		t.Fatalf("a failed upgrade: %v, %d refreshes", err, f.refreshed)
 	}
 }
 

@@ -399,6 +399,33 @@ func TestChannelCommands(t *testing.T) {
 			t.Fatalf("service got %+v", r)
 		}
 	})
+	// --wait-key, which the Start menu's shortcuts give: the window stays
+	// open until Enter, after the answer or a refusal; only with --name.
+	t.Run("wait-key", func(t *testing.T) {
+		oldWait := waitStdin
+		t.Cleanup(func() { waitStdin = oldWait })
+		in := strings.NewReader("\nleft")
+		waitStdin = in
+		f := withFakeService(t)
+		serve(f, t, "Forgotten", 0)
+		var out, errOut bytes.Buffer
+		if rc := run([]string{"forget", "--name", "work", "--wait-key"}, &out, &errOut); rc != 0 || out.String() != "Forgotten\n" ||
+			errOut.String() != "Press Enter to close this window." || in.Len() == 5 {
+			t.Fatalf("forget: exit %d, stdout %q, stderr %q, %d unread", rc, out.String(), errOut.String(), in.Len())
+		}
+		waitStdin = strings.NewReader("")
+		f = withFakeService(t)
+		f.dialErr = channel.ErrNotAllowed
+		errOut.Reset()
+		if rc := run([]string{"pair", "--name", "work", "--wait-key", theCode}, &out, &errOut); rc != 1 ||
+			!strings.HasSuffix(errOut.String(), TextNeedsAdmin+"\nPress Enter to close this window.") {
+			t.Fatalf("pair refused: exit %d, stderr %q", rc, errOut.String())
+		}
+		errOut.Reset()
+		if rc := run([]string{"pair", "--state-dir", t.TempDir(), "--wait-key", theCode}, &out, &errOut); rc != 2 {
+			t.Fatalf("pair --state-dir --wait-key: exit %d, stderr %q", rc, errOut.String())
+		}
+	})
 	// Refusals: pair and forget from a process that isn't an elevated
 	// administrator, and a service of another version.
 	for _, c := range []struct {

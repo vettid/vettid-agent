@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ type fakeUninstall struct {
 	forgetErr, stopErr, sweepErr, denyErr, delErr error
 	checkErr, stateErr                            error
 	sids                                          map[int]*windows.SID
-	pf, cfg                                       string
+	pf, cfg, programs                             string
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -40,6 +41,10 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	}
 	root := t.TempDir()
 	f.pf = filepath.Join(root, "PF")
+	f.programs = filepath.Join(root, "Programs")
+	if err := os.MkdirAll(f.programs, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(f.pf, "VettID", "work"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +101,12 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		logf("lock")
 		return func(bool) error { logf("unlock"); return nil }, nil
 	}
-	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return f.pf, nil }
+	knownFolder = func(id *windows.KNOWNFOLDERID) (string, error) {
+		if id == windows.FOLDERID_CommonPrograms {
+			return f.programs, nil
+		}
+		return f.pf, nil
+	}
 	configPath = func(n string) (string, error) { return f.cfg, nil }
 	serviceExists = func(string) (bool, error) { return f.exists, nil }
 	eventSourceExists = func(string) (bool, error) { return f.hasEvent, nil }
@@ -872,5 +882,69 @@ func TestUninstallUpgradeLeftovers(t *testing.T) {
 		if got := isUpgradeLeftover(name); got != want {
 			t.Errorf("isUpgradeLeftover(%q) = %v", name, got)
 		}
+	}
+}
+
+// Uninstall removes the pairing's Start menu shortcuts (and a .new left by
+// a refresh), keeps another pairing's, and removes the VettID folder once
+// it is empty.
+func TestUninstallShortcuts(t *testing.T) {
+	f := newFakeUninstall(t)
+	cuts := filepath.Join(f.programs, shortcutsFolderName)
+	if err := os.MkdirAll(cuts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ours := shortcutPaths("work", cuts)
+	other := shortcutPaths("home", cuts)
+	writeAll := func(ps ...string) {
+		for _, p := range ps {
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	writeAll(append(append([]string{ours[0] + ".new"}, ours...), other...)...)
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range append([]string{ours[0] + ".new"}, ours...) {
+		gone(t, p)
+	}
+	for _, p := range other {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("another pairing's shortcut: %v", err)
+		}
+	}
+	for _, p := range ours {
+		if !slices.Contains(u.Removed, "the Start menu shortcut "+p) {
+			t.Errorf("%s not named as removed: %q", p, u.Removed)
+		}
+	}
+	if len(u.Left) != 0 || slices.Contains(u.Removed, "the Start menu folder "+cuts) {
+		t.Errorf("left %q, removed %q", u.Left, u.Removed)
+	}
+
+	// The last pairing's: the folder goes too.
+	f = newFakeUninstall(t)
+	cuts = filepath.Join(f.programs, shortcutsFolderName)
+	if err := os.MkdirAll(cuts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeAll(shortcutPaths("work", cuts)...)
+	if u, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, cuts)
+	if !slices.Contains(u.Removed, "the Start menu folder "+cuts) {
+		t.Errorf("removed %q", u.Removed)
+	}
+}
+
+func TestShortcutPaths(t *testing.T) {
+	got := shortcutPaths("work", `C:\S`)
+	want := []string{`C:\S\Pair work.lnk`, `C:\S\Forget work.lnk`}
+	if !slices.Equal(got, want) {
+		t.Errorf("%q, want %q", got, want)
 	}
 }

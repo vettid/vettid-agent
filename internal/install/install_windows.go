@@ -64,6 +64,8 @@ type Installed struct {
 	Runners []string
 	// Note is what the hand-over leaves to say, if anything.
 	Note string
+	// Shortcuts are the Start menu's shortcuts made for pair and forget.
+	Shortcuts []string
 
 	// runnerPasswords are the runners' new passwords, slot 1 then 2, for
 	// the hand-over to the service; Install wipes them before it returns.
@@ -308,7 +310,11 @@ func preflight(n string, in Installed) error {
 		}
 	}
 	state := filepath.Join(filepath.Dir(in.Config), strings.TrimSuffix(filepath.Base(in.Config), ".json"))
-	for _, p := range []string{in.Config, in.ProgramDir, state} {
+	folder, err := shortcutsFolder()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInstallFailed, err)
+	}
+	for _, p := range append([]string{in.Config, in.ProgramDir, state}, shortcutPaths(n, folder)...) {
 		if _, err := os.Lstat(p); err == nil {
 			return fmt.Errorf("%w: %s exists", ErrInstalled, p)
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -803,6 +809,23 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 		what: "the record of the run accounts' SIDs " + record,
 		do:   func() error { return recordWrite(in.ProgramDir, madeSIDs) },
 		undo: func() error { return removeIfThere(record) },
+	})
+	// The Start menu's shortcuts for pair and forget, to the program put
+	// in place.
+	var cutsFolder bool
+	var cuts []string
+	steps = append(steps, step{
+		what: "the Start menu shortcuts",
+		do: func() error {
+			var err error
+			cutsFolder, cuts, err = makeShortcuts(o.Name, in.ProgramDir)
+			if err != nil {
+				return withCleanup(err, removeShortcuts(cutsFolder, cuts))
+			}
+			in.Shortcuts = cuts
+			return nil
+		},
+		undo: func() error { return removeShortcuts(cutsFolder, cuts) },
 	})
 	// The service's first start, for the hand-over. A start that fails is
 	// undone with the rest; a state folder it made is named, being the

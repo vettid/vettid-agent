@@ -217,7 +217,8 @@ jobs:
                    TestAdministratorsWellKnownMember TestInDomain TestResolveMember TestRefusal \
                    TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback TestInstallLockKeepsOtherFile TestRemoveTree TestRemoveTreeOverwrite TestSIDRecordReal \
                    TestSettleOldInUse TestUpgradeOrder TestUpgradeInheritedHold TestUpgradePublishHalf TestUpgradeHoldNotRemoved TestUninstallRecordAncestor TestUninstallSecondLookupErr \
-                   TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair; do
+                   TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair \
+                   TestLinkRoundTrip TestLinkShellReads TestUpgradeShortcuts TestUninstallShortcuts; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
@@ -360,12 +361,12 @@ jobs:
           grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
           for t in TestOpenSlots TestOpenSlotsRefusals TestOpenSlotsAttemptMark TestOpenSlotsEndFails TestOpenSlotsEndUnconfirmed \
                    TestOpenSlotsRefusedStateDir TestTick TestRecordsHeld TestHostRunners TestHostStatusSlots TestStartRunRefusals TestRunLogonOutcome \
                    TestRunHeldThroughStart TestRunSlotOwnRefusals TestRunOutput TestWaitRun TestRunStoppedBeforeLaunch TestRunOpenFails TestOutcomeApply \
                    TestRunFolderRead TestRunFolderRead/pending,_read TestRunAttemptLeft TestRunFilesHandedIn TestRunFilesRefusedBeforeStart TestCopyBackRedactsAfterTheRead \
-                   TestHostRunnersRestored TestClearTaskHoldChecks TestUpgradeHold TestRunUpgrade TestRunRepair; do
+                   TestHostRunnersRestored TestClearTaskHoldChecks TestUpgradeHold TestRunUpgrade TestRunRepair TestChannelCommands/wait-key; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: elevated sweep, verbose

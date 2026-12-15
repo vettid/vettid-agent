@@ -130,6 +130,9 @@ check passes.
 	if !in.Launcher {
 		fmt.Fprintf(stdout, "The launcher was not beside this program, so it was not copied: runs need it.\n")
 	}
+	if len(in.Shortcuts) > 0 {
+		fmt.Fprintf(stdout, textShortcutsMade, filepath.Dir(in.Shortcuts[0]), *name, *name, in.Program)
+	}
 	if in.Note != "" {
 		fmt.Fprintln(stdout, in.Note)
 	}
@@ -187,6 +190,7 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 	for _, l := range u.Later {
 		fmt.Fprintf(stdout, "%s, the old version, is removed when the computer restarts (it is in use).\n", l)
 	}
+	printShortcutsPut(stdout, u.Shortcuts)
 	if a := strings.TrimSpace(u.Answered); a != "" {
 		fmt.Fprintf(stdout, "The service answered: %s\n", a)
 	}
@@ -224,6 +228,7 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 	if u.Recorded {
 		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
 	}
+	printShortcutsPut(stdout, u.Shortcuts)
 	if a := strings.TrimSpace(u.Answered); a != "" {
 		fmt.Fprintf(stdout, "The service answered: %s\n", a)
 	}
@@ -249,4 +254,18 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Pairing %s's runs stay held. Once the reason is dealt with, run the repair again.\n", name)
 	}
 	return 1
+}
+
+// textShortcutsMade names the Start menu's shortcuts install made, and
+// the program the consent prompt must name (AGENT-PLAN A5.5): another
+// program's shortcut of the same name, in the member's own Start menu,
+// asks for the same consent. (chosen; not in the spec)
+const textShortcutsMade = "Made the Start menu shortcuts in %s: \"Pair %s\" and \"Forget %s\". Each asks for an administrator's consent; before giving it, select \"Show more details\" and check that the program is %s.\n"
+
+// printShortcutsPut names the Start menu's shortcuts an upgrade or a
+// repair put back.
+func printShortcutsPut(stdout io.Writer, put []string) {
+	for _, p := range put {
+		fmt.Fprintf(stdout, "Put back the Start menu shortcut %s.\n", p)
+	}
 }

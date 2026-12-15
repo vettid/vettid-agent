@@ -57,6 +57,7 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 	label := fs.String("label", "", "the `LABEL` your phone shows for this agent (default \"Agent on <host name>\")")
 	usePass := fs.Bool("passphrase", false, "protect the keys with a passphrase (not bound to this computer) instead of the computer's TPM, Keychain or DPAPI")
 	relayFlag := fs.String("relay", "", "the relay `HOST` your phone shows under the code, if it shows one (default relay.vettid.org; a link ignores it)")
+	wait := fs.Bool("wait-key", false, waitKeyUsage)
 	restart := fs.Bool("restart", false, "discard what the state directory holds (an unfinished or completed pairing, or a file that does not open) and pair again")
 	prot := &pairing.Protectors{}
 	prot.Source.AddFlags(fs)
@@ -83,8 +84,11 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 	}
 	code := func() (string, error) { return readPairingCode(fs, stderr) }
 	if *name != "" {
-		if rc := onlyName(fs, "pair", *name, stderr, 1, "label", "relay", "restart"); rc != 0 {
+		if rc := onlyName(fs, "pair", *name, stderr, 1, "label", "relay", "restart", "wait-key"); rc != 0 {
 			return rc
+		}
+		if *wait {
+			defer waitKey(stderr)
 		}
 		if *label != "" {
 			if err := pairing.CheckName(*label); err != nil {
@@ -125,7 +129,7 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 			return channel.Request{Code: c, Label: *label, Restart: *restart, Relay: relay}, nil
 		}, stderr, stderr)
 	}
-	if *dir == "" || fs.NArg() > 1 {
+	if *dir == "" || fs.NArg() > 1 || *wait {
 		fs.Usage()
 		return 2
 	}

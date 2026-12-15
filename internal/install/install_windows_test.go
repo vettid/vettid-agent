@@ -530,7 +530,8 @@ func TestRecoveryActions(t *testing.T) {
 // realSteps' order: the program, the shared folders, the configuration,
 // the event source, the service, then its account's LSA grant (undone
 // first, before the service is deleted), the run accounts and their
-// entries, the record of their SIDs, then the service's handle closed.
+// entries, the record of their SIDs, the Start menu's shortcuts, then the
+// service's handle closed.
 func TestRealStepsOrder(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -551,7 +552,7 @@ func TestRealStepsOrder(t *testing.T) {
 	want := []string{"the program folder ", "the shared folder ", "the configuration file ", "the event source ",
 		"the service ", "the service account's privilege ", "the runner account " + r1, "the scheduled-task deny entry for the run account " + r1,
 		"the runner account " + r2, "the scheduled-task deny entry for the run account " + r2,
-		"the record of the run accounts' SIDs ", "closing the service"}
+		"the record of the run accounts' SIDs ", "the Start menu shortcuts", "closing the service"}
 	if len(steps) != len(want) {
 		t.Fatalf("%d steps, want %d", len(steps), len(want))
 	}

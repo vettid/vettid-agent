@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -203,6 +204,41 @@ func TestInstallEndToEnd(t *testing.T) {
 		// The event source.
 		if out, err := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name).CombinedOutput(); err != nil {
 			t.Errorf("the event source: %v: %s", err, out)
+		}
+	})
+
+	programs, err := windows.KnownFolderPath(windows.FOLDERID_CommonPrograms, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cuts := filepath.Join(programs, "VettID")
+	pairLink, forgetLink := filepath.Join(cuts, "Pair "+n+".lnk"), filepath.Join(cuts, "Forget "+n+".lnk")
+	t.Run("the Start menu shortcuts", func(t *testing.T) {
+		if !strings.Contains(out, "Made the Start menu shortcuts in "+cuts+`: "Pair `+n+`" and "Forget `+n+`".`) {
+			t.Errorf("install doesn't name the shortcuts: %q", out)
+		}
+		// The folder: owned by Administrators, protected, Users read it.
+		sd, err := windows.GetNamedSecurityInfo(cuts, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range []string{"O:BAD:P", "(A;OICI;FA;;;BA)", "(A;OICI;FA;;;SY)", "(A;OICI;0x1200a9;;;BU)"} {
+			if !strings.Contains(sd.String(), e) {
+				t.Errorf("%s lacks %s: %s", cuts, e, sd.String())
+			}
+		}
+		if psd, err := windows.GetNamedSecurityInfo(programs, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); err == nil {
+			t.Logf("%s (Windows' own): %s", programs, psd.String())
+		}
+		for link, cmd := range map[string]string{pairLink: "pair", forgetLink: "forget"} {
+			target, args := shellLink(t, link)
+			if !strings.EqualFold(target, prog) || args != cmd+" --name "+n+" --wait-key" {
+				t.Errorf("%s: the shell reads %q %q", link, target, args)
+			}
+			b, err := os.ReadFile(link)
+			if err != nil || len(b) < 24 || binary.LittleEndian.Uint32(b[20:])&0x2000 == 0 {
+				t.Errorf("%s does not run as an administrator: %v", link, err)
+			}
 		}
 	})
 
@@ -648,9 +684,19 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// A shortcut removed is put back by the repair.
+		if err := os.Remove(pairLink); err != nil {
+			t.Fatal(err)
+		}
 		rc, out, errOut = runAs(t, nil, "install", "--repair", "--name", n)
 		if rc != 0 || !strings.Contains(out, "Repaired pairing "+n+".") {
 			t.Fatalf("repair: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		if !strings.Contains(out, "Put back the Start menu shortcut "+pairLink+".") || strings.Contains(out, forgetLink) {
+			t.Errorf("the repair's shortcuts: %q", out)
+		}
+		if target, _ := shellLink(t, pairLink); !strings.EqualFold(target, prog) {
+			t.Errorf("the shortcut put back reads %q", target)
 		}
 		if after, err := os.Stat(prog); err != nil || !after.ModTime().Equal(before.ModTime()) {
 			t.Errorf("the program was changed by the repair: %v", err)
@@ -738,7 +784,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("the event source is left: %s", out)
 		}
 		cfg, _ := channel.ConfigPath(n)
-		gone := []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n)}
+		gone := []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n), pairLink, forgetLink}
 		if !profileLeft {
 			if out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+svcSID).CombinedOutput(); err == nil {
 				t.Errorf("the service account's profile is left, and uninstall did not say so: %s", out)
@@ -894,4 +940,23 @@ func stopService(t *testing.T, s *mgr.Service) {
 		}
 	}
 	t.Errorf("%s did not stop", s.Name)
+}
+
+// shellLink is a shortcut's target and arguments as Windows' own shell
+// reads them (WScript.Shell).
+func shellLink(t *testing.T, path string) (target, args string) {
+	t.Helper()
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK); "$($s.TargetPath)|$($s.Arguments)"`
+	cmd := exec.Command(filepath.Join(sys, `WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Env = append(os.Environ(), "LNK="+path)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("reading %s with the shell: %v: %s", path, err, out)
+	}
+	target, args, _ = strings.Cut(strings.TrimSpace(string(out)), "|")
+	return target, args
 }

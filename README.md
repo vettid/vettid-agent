@@ -183,9 +183,10 @@ keys; `vettid-agent forget` (to come) deletes them.
 
 Programs run with a secret, and proxies, will work only when the
 connector runs as a service in an account of its own, so that the agent
-cannot read the connector's keys, a run's secret or a proxy's value. The
-service, its installer and its runs are being built; nothing installs it
-yet. Its parts in this version:
+cannot read the connector's keys, a run's secret or a proxy's value. On
+Windows, `vettid-agent install` installs the service (below, "Installing
+on Windows"); running programs and opening proxies through it are still
+being built. Its parts in this version:
 
 - `vettid-agent mcp --name NAME` is what the MCP client starts in that
   mode. It holds no keys, no state and no values: it passes the MCP
@@ -213,6 +214,126 @@ yet. Its parts in this version:
 
 On Linux and macOS this mode is not built yet: `--name` finds no
 service.
+
+### Installing on Windows
+
+Each pairing is installed by an administrator, with its own name, for
+one member: the Windows account the agent runs in. Below, `<n>` is the
+pairing's name (1 to 32 lowercase letters, digits or hyphens) and
+`<account>` the member.
+
+**Before you start.**
+
+- The member must be a local standard account: not an administrator, not
+  in Administrators (directly or through a group), and holding none of
+  the privileges that let a program act as another account (for example
+  through Backup Operators). Domain and work (Entra ID) accounts are
+  refused in this version. Make a standard account for daily use and the
+  agent if you don't have one.
+- User Account Control must be on. Install from an administrator account
+  through its consent prompt: the built-in Administrator and SYSTEM are
+  refused as installers. With User Account Control set to "never
+  notify", the elevation below protects nothing, since the agent can
+  elevate the same way.
+- The build is not signed yet, so Windows shows "Unknown publisher" and
+  SmartScreen may warn before it runs.
+- Copy `vettid-agent.exe` and `vettid-agent-launcher.exe` into a folder
+  only administrators can change (for example a new folder under
+  `C:\Program Files`), and run them from there, not from Downloads.
+
+**Install.** From a prompt opened with "Run as administrator":
+
+    "<folder>\vettid-agent.exe" install --name <n> --member <account>
+
+It prints the account and its SID and asks you to confirm (`--yes`
+skips the question; the account is printed either way). It makes:
+
+- the program folder `C:\Program Files\VettID\<n>\`, which only an
+  administrator can change;
+- the configuration `C:\ProgramData\VettID\agent\<n>.json`, which the
+  member and the service can read and only an administrator can change;
+- the service `vettid-agent-<n>`, which runs as
+  `NT SERVICE\vettid-agent-<n>`, starts on demand, and has one granted
+  privilege (`SeAssignPrimaryTokenPrivilege`); the member may start it
+  and query its status, nothing more. Its access list leaves out
+  Windows' usual entry for interactive users, so `sc qc` and `sc sdshow`
+  on it need an administrator; `sc query` works for the member;
+- its event source in the Application log;
+- two run accounts, `vtdr-<8 hex>-1` and `-2`, hidden from the sign-in
+  screen, each allowed to sign in as a batch job only, with a random
+  password only the service holds, and denied the scheduled-task
+  folders;
+- the Start menu shortcuts "Pair <n>" and "Forget <n>", in the Start
+  menu's VettID folder, which only an administrator can change.
+
+The service starts once to take the run accounts' passwords. If that
+hand-over fails, the install is kept, runs stay held, and it says what
+to do.
+
+**Pair.** Use the Start menu's "Pair <n>", or, from a prompt opened with
+"Run as administrator",
+
+    "C:\Program Files\VettID\<n>\vettid-agent.exe" pair --name <n>
+
+and type the pairing code when asked. Start `pair` and `forget` only
+these two ways: a program in the member's account can put its own
+`vettid-agent` first on the member's `PATH`, or its own "Pair <n>"
+shortcut in the member's Start menu. When Windows asks for consent,
+select "Show more details" and check that the program is
+`C:\Program Files\VettID\<n>\vettid-agent.exe`. The shortcut's window
+stays open until you press Enter.
+
+**Status.** `vettid-agent status --name <n>` needs no administrator.
+Run elevated, it also checks the run accounts' sign-in rights and
+scheduled-task entries.
+
+**Upgrade.** Put the new version's two files in a folder only
+administrators can change, and from a prompt opened with "Run as
+administrator" run that new program:
+
+    "<folder>\vettid-agent.exe" install --upgrade --name <n>
+
+It stops the service, replaces the program, starts the new one, and
+hands the service new passwords for the run accounts; the pairing
+stays, and the service starts on demand as before. Runs are held while
+it works, and stay held if it stops part way, until an upgrade or a
+repair finishes.
+
+**Repair.** If `status` says runs are held (for example because a
+scheduled-task folder's permissions changed), run, elevated,
+
+    "C:\Program Files\VettID\<n>\vettid-agent.exe" install --repair --name <n>
+
+It gives the run accounts new passwords and restores their
+scheduled-task entries; the program files stay. Whether a Windows
+feature update or an organization's policy resets those permissions is
+not measured: if one does, runs stop until an administrator runs the
+repair.
+
+**Uninstall.** From a prompt opened with "Run as administrator":
+
+    "C:\Program Files\VettID\<n>\vettid-agent.exe" uninstall --name <n>
+
+The service deletes the pairing's keys first. If it can't, uninstall
+stops and removes nothing; `--keys-overwrite` then overwrites the keys
+as an administrator instead and goes on. Then it removes the run
+accounts and their rights and entries, the service, its grant and event
+source, the state and configuration, the program folder and the
+shortcuts. Your vault still lists the agent until you remove it in the
+VettID app. Uninstall stopped part way can be run again; it resumes.
+
+What may be left, and is named when it is:
+
+- the service account's profile, which Windows can keep in use well
+  after the service is gone (more than 10 minutes on a test runner):
+  run uninstall again after a restart;
+- a program file in use (for example by the member's MCP client), which
+  Windows removes at the next restart.
+
+**A stuck install lock.** Installs, upgrades, repairs and uninstalls
+take `C:\ProgramData\VettID\install.lock`, and wait up to 5 minutes for
+another to finish. A lock left by a power loss blocks them until an
+administrator deletes that file.
 
 ## Configuring an MCP client
 

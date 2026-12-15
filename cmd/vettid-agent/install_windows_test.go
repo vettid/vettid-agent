@@ -39,7 +39,9 @@ func withFakeInstall(t *testing.T, answer string) *fakeInstall {
 		f.ran = append(f.ran, o)
 		in := installer.Installed{Service: "vettid-agent-" + o.Name, ProgramDir: `C:\Program Files\VettID\` + o.Name,
 			Program: `C:\Program Files\VettID\` + o.Name + `\vettid-agent.exe`, Config: `C:\ProgramData\VettID\agent\` + o.Name + ".json", Launcher: true,
-			Runners: []string{"vtdr-0000aaaa-1", "vtdr-0000aaaa-2"}, Note: f.note}
+			Runners: []string{"vtdr-0000aaaa-1", "vtdr-0000aaaa-2"}, Note: f.note,
+			Shortcuts: []string{`C:\ProgramData\Microsoft\Windows\Start Menu\Programs\VettID\Pair ` + o.Name + `.lnk`,
+				`C:\ProgramData\Microsoft\Windows\Start Menu\Programs\VettID\Forget ` + o.Name + `.lnk`}}
 		if errors.Is(f.runErr, installer.ErrRunnersNotStored) || errors.Is(f.runErr, installer.ErrRunnersUnknown) {
 			// Installed, and the error says runs stay off.
 			return in, f.runErr
@@ -76,6 +78,8 @@ func TestInstallCommand(t *testing.T) {
 		{name: "answered yes", args: []string{"--name", "work", "--member", "bob"}, answer: " Yes \n", rc: 0, ran: true, out: "Installed the service vettid-agent-work"},
 		{name: "--yes", args: []string{"--name", "work", "--member", "bob", "--yes"}, rc: 0, ran: true, out: account},
 		{name: "the run accounts", args: []string{"--name", "work", "--member", "bob", "--yes"}, rc: 0, ran: true, out: "Made the run accounts vtdr-0000aaaa-1 and vtdr-0000aaaa-2.\n"},
+		{name: "the shortcuts", args: []string{"--name", "work", "--member", "bob", "--yes"}, rc: 0, ran: true,
+			out: `Made the Start menu shortcuts in C:\ProgramData\Microsoft\Windows\Start Menu\Programs\VettID: "Pair work" and "Forget work". Each asks for an administrator's consent; before giving it, select "Show more details" and check that the program is C:\Program Files\VettID\work\vettid-agent.exe.` + "\n"},
 		{name: "the hand-over failed", args: []string{"--name", "work", "--member", "bob", "--yes"},
 			runErr: fmt.Errorf("%w: handing over the runner passwords: the service refused them", installer.ErrRunnersNotStored), rc: 1, ran: true,
 			out: "Installed the service vettid-agent-work",

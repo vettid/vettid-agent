@@ -22,6 +22,7 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("forget", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	name := fs.String("name", "", "the `NAME` of a pairing whose connector runs as a service (needs an administrator)")
+	wait := fs.Bool("wait-key", false, waitKeyUsage)
 	fs.Usage = func() {
 		fmt.Fprint(stderr, forgetUsage)
 		fs.PrintDefaults()
@@ -36,8 +37,12 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if rc := onlyName(fs, "forget", *name, stderr, 0); rc != 0 {
+	if rc := onlyName(fs, "forget", *name, stderr, 0, "wait-key"); rc != 0 {
 		return rc
 	}
-	return runChannelCommand("forget", *name, channel.OpForget, noRequest, stdout, stderr)
+	rc := runChannelCommand("forget", *name, channel.OpForget, noRequest, stdout, stderr)
+	if *wait {
+		waitKey(stderr)
+	}
+	return rc
 }
