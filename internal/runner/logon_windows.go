@@ -88,13 +88,26 @@ func (e *LogonError) Cause() string {
 // logon (the logon a run makes), and signs it off at once. A refusal by
 // the account is a *LogonError. The caller clears pw.
 func CheckLogon(n string, slot int, pw []byte) error {
-	name, err := Name(n, slot)
+	tok, err := BatchToken(n, slot, pw)
 	if err != nil {
 		return err
 	}
+	tok.Close()
+	return nil
+}
+
+// BatchToken signs pairing n's slot runner on with pw by a batch logon,
+// as a run does, and returns the logon's token for the caller to close
+// (its groups are what a run gets). A refusal by the account is a
+// *LogonError. The caller clears pw.
+func BatchToken(n string, slot int, pw []byte) (windows.Token, error) {
+	name, err := Name(n, slot)
+	if err != nil {
+		return 0, err
+	}
 	u, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	dot, _ := windows.UTF16PtrFromString(".")
 	p := utf16Password(pw)
@@ -107,8 +120,7 @@ func CheckLogon(n string, slot int, pw []byte) error {
 		if !errors.As(e, &code) {
 			code = windows.Errno(0)
 		}
-		return &LogonError{Name: name, Code: code}
+		return 0, &LogonError{Name: name, Code: code}
 	}
-	tok.Close()
-	return nil
+	return tok, nil
 }

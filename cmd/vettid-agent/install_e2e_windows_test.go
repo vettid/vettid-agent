@@ -75,7 +75,14 @@ func TestInstallEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the service: %v", err)
 	}
-	defer s.Close()
+	// Closed early by the uninstall subtest: a service is deleted only
+	// once no one holds it open.
+	sOpen := true
+	defer func() {
+		if sOpen {
+			s.Close()
+		}
+	}()
 	pf, _ := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
 	dir := filepath.Join(pf, "VettID", n)
 	prog := filepath.Join(dir, "vettid-agent.exe")
@@ -503,6 +510,85 @@ func TestInstallEndToEnd(t *testing.T) {
 		if _, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
 			Program: filepath.Join(src, "vettid-agent.exe")}); err != nil {
 			t.Errorf("install: %v", err)
+		}
+	})
+
+	// Last: the uninstaller removes everything the install made. The
+	// service is left stopped and disabled first, as an uninstall that
+	// stopped after its forget leaves it: this one sets it to start on
+	// demand for its forget, which starts it.
+	t.Run("uninstall removes it all", func(t *testing.T) {
+		var sids []*windows.SID
+		for slot := 1; slot <= runner.Slots; slot++ {
+			sid, ok, err := runner.LocalSID(n, slot)
+			if err != nil || !ok {
+				t.Fatalf("slot %d's SID: %v %v", slot, ok, err)
+			}
+			sids = append(sids, sid)
+		}
+		stopService(t, s)
+		if err := windows.ChangeServiceConfig(s.Handle, windows.SERVICE_NO_CHANGE, windows.SERVICE_DISABLED, windows.SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil); err != nil {
+			t.Fatalf("disabling it: %v", err)
+		}
+		// The test's own handle is closed, as the service is deleted only
+		// once no one holds it open (and its account's profile only after).
+		s.Close()
+		sOpen = false
+		rc, uout, uerr := runAs(t, nil, "uninstall", "--name", n, "--yes")
+		t.Logf("uninstall: exit %d\nstdout %s\nstderr %s", rc, uout, uerr)
+		// Never paired: the service has nothing to forget. Everything is
+		// removed, but for the service account's profile, which Windows may
+		// hold for a while after the service is deleted: then that alone
+		// is named as left.
+		profileLeft := rc == 1 && strings.Count(uerr, "\n  ") == 1 && strings.Contains(uerr, "  the service account's profile (")
+		if (rc != 0 && !profileLeft) || !strings.Contains(uout, "The service answered: Nothing to forget") {
+			t.Errorf("uninstall: exit %d", rc)
+		}
+		if profileLeft {
+			// Measured on CI's image: its hive stays loaded, and it was
+			// still held more than 10 minutes after the service was
+			// deleted, so it is reported, not waited for.
+			_, err := exec.Command("reg", "query", `HKU\`+svcSID).CombinedOutput()
+			t.Logf("the profile is left; its hive is loaded: %v", err == nil)
+		}
+		if ss, err := m.OpenService(name); err == nil {
+			ss.Close()
+			t.Error("the service is left")
+		} else if !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			t.Errorf("the service: %v", err)
+		}
+		for i, sid := range sids {
+			if _, ok, err := runner.LocalSID(n, i+1); err != nil || ok {
+				t.Errorf("the run account of slot %d: %v %v", i+1, ok, err)
+			}
+			if err := taskdeny.Check(sid); !errors.Is(err, taskdeny.ErrMissing) {
+				t.Errorf("slot %d's top deny entries: %v", i+1, err)
+			}
+		}
+		sid, _ := windows.StringToSid(svcSID)
+		if rights, err := runner.Rights(sid); err != nil || len(rights) > 0 {
+			t.Errorf("the service account's rights: %v, %v", rights, err)
+		}
+		if out, err := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name).CombinedOutput(); err == nil {
+			t.Errorf("the event source is left: %s", out)
+		}
+		cfg, _ := channel.ConfigPath(n)
+		gone := []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n)}
+		if !profileLeft {
+			if out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+svcSID).CombinedOutput(); err == nil {
+				t.Errorf("the service account's profile is left, and uninstall did not say so: %s", out)
+			}
+			win, _ := windows.GetSystemWindowsDirectory()
+			gone = append(gone, filepath.Join(win, "ServiceProfiles", name))
+		}
+		for _, p := range gone {
+			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s is left: %v", p, err)
+			}
+		}
+		if sd, err := windows.GetNamedSecurityInfo(filepath.Dir(cfg), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); err == nil &&
+			strings.Contains(sd.String(), ";;;"+svcSID+")") {
+			t.Errorf("the agent folder keeps an entry for the service's account: %s", sd.String())
 		}
 	})
 }

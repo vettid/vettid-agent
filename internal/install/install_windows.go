@@ -152,16 +152,16 @@ var (
 	adminOnlyAncestors = run.AdminOnlyAncestors
 	// lockWait is how long an install waits for another's lock.
 	lockWait = 5 * time.Minute
-	// runnerLocalSID, runnerCreate, runnerRemove and runnerLogon are the
+	// runnerLocalSID, runnerCreate, runnerRemove and runnerToken are the
 	// runner package's: the SID of the local user with slot's runner name,
 	// and making, removing and signing on a runner; taskDenyAdd and
 	// taskDenyRemove, taskdeny's: a runner's scheduled-task deny entries.
 	runnerLocalSID = runner.LocalSID
 	runnerCreate   = runner.Create
 	runnerRemove   = runner.RemoveMade
-	taskDenyAdd    = taskdeny.Add
+	taskDenyAdd    = taskdeny.AddFor
 	taskDenyRemove = taskdeny.Remove
-	runnerLogon    = runner.CheckLogon
+	runnerToken    = runner.BatchToken
 	// handOver hands the started service the runner passwords and stops
 	// it.
 	handOver = realHandOver
@@ -720,6 +720,9 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 		// made is the SID Create gave the account: it is removed only
 		// while its name still has that SID.
 		var made *windows.SID
+		// tok is its batch logon's token, from the runner step to the
+		// deny step.
+		var tok windows.Token
 		removeRunner := func() error {
 			sid, ok, err := runnerLocalSID(o.Name, slot)
 			switch {
@@ -752,7 +755,9 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 					return err
 				}
 				made = acct.SID
-				if err := runnerLogon(o.Name, slot, pw); err != nil {
+				// Its logon's token is kept for the deny step's access
+				// check, which closes it.
+				if tok, err = runnerToken(o.Name, slot, pw); err != nil {
 					clear(pw)
 					return withCleanup(fmt.Errorf("it was made, but it could not sign in as a batch job, as each run does (a policy of this computer may deny it): %v", err),
 						removeRunner())
@@ -769,7 +774,14 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			do: func() error {
 				// One folder may have it when the other refuses: taken off
 				// again here, as no undo runs for a step that failed.
-				if err := taskDenyAdd(made); err != nil {
+				// What the account could change is judged with its own
+				// logon's token: every group Windows gives a run.
+				err := taskDenyAdd(made, tok)
+				if tok != 0 {
+					tok.Close()
+					tok = 0
+				}
+				if err != nil {
 					return withCleanup(err, taskDenyRemove(made))
 				}
 				return nil
@@ -997,10 +1009,6 @@ func RevokeAgentFolderAccess(n string) error {
 	if err != nil {
 		return err
 	}
-	sid, err := windows.StringToSid(channel.ServiceSID(channel.ServiceName(n)))
-	if err != nil {
-		return err
-	}
 	// The same lock as installs: no shared folder, nothing to remove.
 	unlock, err := installLock(filepath.Dir(filepath.Dir(cfg)), false)
 	if errors.Is(err, errNoSharedFolder) {
@@ -1010,6 +1018,20 @@ func RevokeAgentFolderAccess(n string) error {
 		return err
 	}
 	defer unlock(false)
+	return revokeAgentFolderAccess(n)
+}
+
+// revokeAgentFolderAccess is RevokeAgentFolderAccess for a caller that
+// holds the install lock.
+func revokeAgentFolderAccess(n string) error {
+	cfg, err := configPath(n)
+	if err != nil {
+		return err
+	}
+	sid, err := windows.StringToSid(channel.ServiceSID(channel.ServiceName(n)))
+	if err != nil {
+		return err
+	}
 	// No agent folder: nothing to remove.
 	err = setFolderAccess(filepath.Dir(cfg), sid, windows.REVOKE_ACCESS)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {

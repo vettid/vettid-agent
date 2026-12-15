@@ -732,6 +732,10 @@ func (h *serviceHost) pair(ctx context.Context, rw io.ReadWriter, requestRead fu
 	out.exit(0)
 }
 
+// textNothingToForget is forget's answer when the connector holds no
+// pairing (uninstall tells it apart).
+const textNothingToForget = "Nothing to forget: this connector holds no pairing."
+
 // forget answers `forget --name`: the state's keys and files are
 // deleted, through every protector that could hold its key. requestRead
 // lifts the request's deadline once it is read, so that a slow wipe
@@ -747,7 +751,7 @@ func (h *serviceHost) forget(rw io.ReadWriter, requestRead func()) {
 	err := h.store.Wipe(h.resolver())
 	switch {
 	case errors.Is(err, state.ErrNothingToWipe):
-		fmt.Fprintln(out, "Nothing to forget: this connector holds no pairing.")
+		fmt.Fprintln(out, textNothingToForget)
 		out.exit(0)
 	case errors.Is(err, state.ErrProtectorUnknown):
 		// Wipe removed the files but knew no protector: ask every one.

@@ -1,0 +1,728 @@
+//go:build windows
+
+package install
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// fakeUninstall replaces every step Uninstall takes with one that logs it,
+// over a program folder and a configuration file in temporary folders.
+type fakeUninstall struct {
+	log                                           []string
+	exists, hasEvent, disabled, forgetMakesState  bool
+	sweepMakesState                               bool
+	forgetErr, stopErr, sweepErr, denyErr, delErr error
+	checkErr, stateErr                            error
+	sids                                          map[int]*windows.SID
+	pf, cfg                                       string
+}
+
+func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
+
+func newFakeUninstall(t *testing.T) *fakeUninstall {
+	t.Helper()
+	f := &fakeUninstall{exists: true, hasEvent: true, sids: map[int]*windows.SID{}}
+	for slot, s := range map[int]string{1: "S-1-5-21-1-2-3-2001", 2: "S-1-5-21-1-2-3-2002"} {
+		f.sids[slot], _ = windows.StringToSid(s)
+	}
+	root := t.TempDir()
+	f.pf = filepath.Join(root, "PF")
+	if err := os.MkdirAll(filepath.Join(f.pf, "VettID", "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{programName, launcherName} {
+		if err := os.WriteFile(filepath.Join(f.pf, "VettID", "work", n), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.cfg = filepath.Join(root, "PD", "VettID", "agent", "work.json")
+	if err := os.MkdirAll(filepath.Dir(f.cfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.cfg, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	saved := []func(){}
+	save := func(restore func()) { saved = append(saved, restore) }
+	{
+		a, b, c, d, e := installLock, knownFolder, configPath, serviceExists, eventSourceExists
+		save(func() { installLock, knownFolder, configPath, serviceExists, eventSourceExists = a, b, c, d, e })
+	}
+	{
+		a, b, c, d, e := runnerLocalSID, runnerRemove, taskDenyRemove, serviceDisable, serviceDelete
+		save(func() {
+			runnerLocalSID, runnerRemove, taskDenyRemove, serviceDisable, serviceDelete = a, b, c, d, e
+		})
+	}
+	{
+		a, b, c, d := serviceCheck, serviceEnable, serviceStopConfirm, serviceRightsBack
+		save(func() { serviceCheck, serviceEnable, serviceStopConfirm, serviceRightsBack = a, b, c, d })
+	}
+	{
+		a, b, c, d, e, g := sweepRunners, serviceRights, eventSourceRemove, stateRemove, agentFolderRevoke, profileDelete
+		save(func() {
+			sweepRunners, serviceRights, eventSourceRemove, stateRemove, agentFolderRevoke, profileDelete = a, b, c, d, e, g
+		})
+	}
+	t.Cleanup(func() {
+		for _, r := range saved {
+			r()
+		}
+	})
+	logf := func(format string, a ...any) { f.log = append(f.log, fmt.Sprintf(format, a...)) }
+	slotOf := func(sid *windows.SID) int {
+		for slot, s := range f.sids {
+			if s.Equals(sid) {
+				return slot
+			}
+		}
+		return 0
+	}
+	installLock = func(string, bool) (func(bool) error, error) {
+		logf("lock")
+		return func(bool) error { logf("unlock"); return nil }, nil
+	}
+	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return f.pf, nil }
+	configPath = func(n string) (string, error) { return f.cfg, nil }
+	serviceExists = func(string) (bool, error) { return f.exists, nil }
+	eventSourceExists = func(string) (bool, error) { return f.hasEvent, nil }
+	runnerLocalSID = func(_ string, slot int) (*windows.SID, bool, error) {
+		s := f.sids[slot]
+		return s, s != nil, nil
+	}
+	serviceCheck = func(name, n string) error {
+		logf("check")
+		if name != "vettid-agent-work" || n != "work" {
+			t.Errorf("checked %s for %s", name, n)
+		}
+		return f.checkErr
+	}
+	serviceEnable = func(string) (bool, error) {
+		if !f.disabled {
+			return false, nil
+		}
+		logf("enable")
+		f.disabled = false
+		return true, nil
+	}
+	serviceDisable = func(string) error { logf("disable"); f.disabled = true; return nil }
+	serviceStopConfirm = func(string) error { logf("stop"); return f.stopErr }
+	sweepRunners = func(_ string, sids map[int]*windows.SID) (int, error) {
+		logf("sweep %d", len(sids))
+		if f.sweepMakesState {
+			_ = os.Mkdir(f.state(), 0o755)
+		}
+		return 1, f.sweepErr
+	}
+	taskDenyRemove = func(sid *windows.SID) error {
+		logf("undeny %d", slotOf(sid))
+		if slotOf(sid) == 1 {
+			return f.denyErr
+		}
+		return nil
+	}
+	runnerRemove = func(_ string, slot int, sid *windows.SID) error {
+		logf("remove %d", slot)
+		if !sid.Equals(f.sids[slot]) {
+			t.Errorf("slot %d removed by %v, not its SID", slot, sid)
+		}
+		return nil
+	}
+	serviceRights = func(*windows.SID) error { logf("rights"); return nil }
+	serviceRightsBack = func(*windows.SID) error { logf("rights-back"); return nil }
+	serviceDelete = func(string) error { logf("delete"); return f.delErr }
+	eventSourceRemove = func(string) error { logf("event"); return nil }
+	stateRemove = func(_ string, owner *windows.SID, overwrite bool) error {
+		if overwrite {
+			logf("state-overwrite")
+		} else {
+			logf("state")
+		}
+		if owner.String() != channel.ServiceSID("vettid-agent-work") {
+			t.Errorf("the state folder checked against %v, not the service's SID", owner)
+		}
+		if f.stateErr != nil {
+			return f.stateErr
+		}
+		return os.RemoveAll(f.state())
+	}
+	agentFolderRevoke = func(string) error { logf("revoke"); return nil }
+	profileDelete = func(string, *windows.SID, time.Duration) error { logf("profile"); return nil }
+	return f
+}
+
+func (f *fakeUninstall) forget(string) (string, error) {
+	f.log = append(f.log, "forget")
+	if f.forgetMakesState {
+		_ = os.Mkdir(f.state(), 0o755)
+	}
+	return "Forgotten.", f.forgetErr
+}
+
+func (f *fakeUninstall) programThere() bool {
+	_, err := os.Lstat(filepath.Join(f.pf, "VettID", "work"))
+	return err == nil
+}
+
+func TestUninstallOrder(t *testing.T) {
+	f := newFakeUninstall(t)
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if err != nil {
+		t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
+	}
+	want := "lock check forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	if u.Forgot != "Forgotten." || u.Ended != 1 {
+		t.Errorf("Forgot %q, Ended %d", u.Forgot, u.Ended)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+	if _, err := os.Lstat(f.cfg); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the configuration file: %v", err)
+	}
+}
+
+// A state folder is removed after forget, the stop and the sweep, and
+// before the accounts and the service.
+func TestUninstallState(t *testing.T) {
+	f := newFakeUninstall(t)
+	if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "forget disable stop sweep 2 state undeny 1") {
+		t.Errorf("steps: %s", got)
+	}
+
+	// A state folder with no service: nothing can delete its keys.
+	f = newFakeUninstall(t)
+	f.exists = false
+	if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "its service is not") {
+		t.Errorf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock unlock" {
+		t.Errorf("steps: %s", got)
+	}
+}
+
+// Forget, the stop and the sweep: if one does not happen, nothing is
+// removed.
+func TestUninstallStops(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		set   func(f *fakeUninstall)
+		steps string
+		says  string
+	}{
+		{"forget", func(f *fakeUninstall) { f.forgetErr = errors.New("no answer") }, "lock check forget unlock", "deleted the pairing's keys"},
+		{"stop", func(f *fakeUninstall) { f.stopErr = errors.New("still running") }, "lock check forget disable stop unlock", "confirmed stopped"},
+		{"sweep", func(f *fakeUninstall) { f.sweepErr = errors.New("process 7 not ended") }, "lock check forget disable stop sweep 2 unlock", "process 7"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeUninstall(t)
+			c.set(f)
+			_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+			if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), c.says) {
+				t.Errorf("Uninstall: %v", err)
+			}
+			if got := strings.Join(f.log, " "); got != c.steps {
+				t.Errorf("steps\n got %s\nwant %s", got, c.steps)
+			}
+			if !f.programThere() {
+				t.Error("the program folder was removed")
+			}
+			if _, err := os.Lstat(f.cfg); err != nil {
+				t.Errorf("the configuration file: %v", err)
+			}
+		})
+	}
+}
+
+// Past the sweep, a failure is named and the rest goes on; an account
+// whose deny entries are left is kept.
+func TestUninstallLeft(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.denyErr = errors.New("a task file refused")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	want := "lock check forget disable stop sweep 2 undeny 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	left := strings.Join(u.Left, "\n")
+	for _, s := range []string{"and so the account (a task file refused)"} {
+		if !strings.Contains(left, s) {
+			t.Errorf("left does not say %q:\n%s", s, left)
+		}
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+}
+
+// Nothing installed: nothing asked, nothing removed.
+func TestUninstallNothing(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.exists, f.hasEvent = false, false
+	f.sids = map[int]*windows.SID{}
+	if err := os.RemoveAll(filepath.Join(f.pf, "VettID")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.cfg); err != nil {
+		t.Fatal(err)
+	}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if err != nil {
+		t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
+	}
+	if got := strings.Join(f.log, " "); got != "lock rights revoke profile unlock" {
+		t.Errorf("steps: %s", got)
+	}
+	if len(u.Removed) != 0 {
+		t.Errorf("removed %v", u.Removed)
+	}
+}
+
+// removeTree removes a folder tree, a read-only file in it, and a link in
+// it without following it.
+func TestRemoveTree(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside")
+	if err := os.Mkdir(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(outside, "keep.txt")
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(root, "state")
+	if err := os.MkdirAll(filepath.Join(tree, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ro := filepath.Join(tree, "a", "b", "ro.txt")
+	if err := os.WriteFile(ro, []byte("x"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(tree, "a", "j"), outside).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	sd, err := windows.GetNamedSecurityInfo(tree, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Owned by another account: nothing in it is touched.
+	other, _ := windows.StringToSid("S-1-5-80-1-2-3-4-5")
+	err = removeTree(tree, other, false)
+	if err != nil && strings.Contains(err.Error(), "privilege") {
+		t.Skipf("needs the backup and restore privileges (an elevated administrator): %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "nothing in it was touched") {
+		t.Errorf("another owner: %v", err)
+	}
+	if _, err := os.Lstat(ro); err != nil {
+		t.Errorf("another owner: the tree was changed: %v", err)
+	}
+	// A link in its place: refused, its target untouched.
+	link := filepath.Join(root, "link")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	if err := removeTree(link, owner, false); err == nil || !strings.Contains(err.Error(), "it is a link") {
+		t.Errorf("a link: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("a link: its target was changed: %v", err)
+	}
+	if err := removeTree(tree, owner, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(tree); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the tree: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("the link's target was followed: %v", err)
+	}
+	// Gone already: no error.
+	if err := removeTree(tree, owner, false); err != nil {
+		t.Errorf("again: %v", err)
+	}
+}
+
+// With KeysOverwrite, a forget that fails, or no service beside a state
+// folder, goes on: the state folder is overwritten, then removed, and the
+// uninstall says so.
+func TestUninstallKeysOverwrite(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		set    func(f *fakeUninstall)
+		steps  string
+		reason string
+	}{
+		{"forget fails", func(f *fakeUninstall) { f.forgetErr = errors.New("no answer") },
+			"lock check forget disable stop sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock", "no answer"},
+		{"no service", func(f *fakeUninstall) { f.exists = false },
+			"lock sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights event revoke profile unlock", "its service is not there"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeUninstall(t)
+			c.set(f)
+			if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+			if err != nil {
+				t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
+			}
+			if got := strings.Join(f.log, " "); got != c.steps {
+				t.Errorf("steps\n got %s\nwant %s", got, c.steps)
+			}
+			if !u.Overwritten || !strings.Contains(u.NotForgotten, c.reason) {
+				t.Errorf("Overwritten %v, NotForgotten %q", u.Overwritten, u.NotForgotten)
+			}
+		})
+	}
+	// Forgotten by the service: nothing is overwritten, even with the flag.
+	f := newFakeUninstall(t)
+	if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+	if err != nil || u.Overwritten || u.NotForgotten != "" || !strings.Contains(strings.Join(f.log, " "), " sweep 2 state undeny") {
+		t.Errorf("forgotten: %v, Overwritten %v, %q, steps %v", err, u.Overwritten, u.NotForgotten, f.log)
+	}
+	// The stop and the sweep still stop it.
+	f = newFakeUninstall(t)
+	f.forgetErr, f.stopErr = errors.New("no answer"), errors.New("still running")
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true}); !errors.Is(err, ErrUninstallStopped) {
+		t.Errorf("not stopped: %v", err)
+	}
+}
+
+// removeTree with overwrite: each file is zeroed before its name goes
+// (read back through a handle the test keeps open), and a file with a
+// second name is refused, neither overwritten nor removed.
+func TestRemoveTreeOverwrite(t *testing.T) {
+	root := t.TempDir()
+	tree := filepath.Join(root, "state")
+	if err := os.MkdirAll(filepath.Join(tree, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("key material, not to be left")
+	f := filepath.Join(tree, "sub", "state.bin")
+	if err := os.WriteFile(f, secret, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(tree, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, _ := sd.Owner()
+	fp, _ := windows.UTF16PtrFromString(f)
+	kept, err := windows.CreateFile(fp, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(kept)
+	err = removeTree(tree, owner, true)
+	if err != nil && strings.Contains(err.Error(), "privilege") {
+		t.Skipf("needs the backup and restore privileges (an elevated administrator): %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(tree); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the tree: %v", err)
+	}
+	got := make([]byte, len(secret))
+	var n uint32
+	if _, err := windows.Seek(kept, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.ReadFile(kept, got, &n, nil); err != nil || int(n) != len(secret) {
+		t.Fatalf("reading it back: %d bytes, %v", n, err)
+	}
+	if !bytes.Equal(got, make([]byte, len(secret))) {
+		t.Errorf("not overwritten: %q", got)
+	}
+
+	// A file with a second name outside the tree.
+	tree2 := filepath.Join(root, "state2")
+	if err := os.Mkdir(tree2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(root, "outside.txt")
+	if err := os.WriteFile(outside, secret, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outside, filepath.Join(tree2, "link.bin")); err != nil {
+		t.Fatal(err)
+	}
+	// Beside it, a plain file: overwritten and removed all the same.
+	other := filepath.Join(tree2, "z-state.bin")
+	if err := os.WriteFile(other, secret, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	op, _ := windows.UTF16PtrFromString(other)
+	kept2, err := windows.CreateFile(op, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(kept2)
+	if err := removeTree(tree2, owner, true); err == nil || !strings.Contains(err.Error(), "2 names") {
+		t.Errorf("a hard link: %v", err)
+	}
+	if b, err := os.ReadFile(outside); err != nil || !bytes.Equal(b, secret) {
+		t.Errorf("the other name's file was changed: %q, %v", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(tree2, "link.bin")); err != nil {
+		t.Errorf("the hard link's name: %v", err)
+	}
+	if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the plain file beside it: %v", err)
+	}
+	if _, err := windows.Seek(kept2, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.ReadFile(kept2, got, &n, nil); err != nil || !bytes.Equal(got[:n], make([]byte, n)) || int(n) != len(secret) {
+		t.Errorf("the plain file beside it was not overwritten: %q, %v", got[:n], err)
+	}
+}
+
+// A rerun after a stop at the sweep: the first run left the service
+// disabled; the rerun sets it to start on demand for forget, and goes
+// through.
+func TestUninstallRerun(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.sweepErr = errors.New("process 7 not ended")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || errors.Is(err, ErrKeysNotDeleted) || !u.Forgotten || !u.Disabled {
+		t.Fatalf("first run: %v, Forgotten %v, Disabled %v", err, u.Forgotten, u.Disabled)
+	}
+	f.log, f.sweepErr = nil, nil
+	u, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if err != nil {
+		t.Fatalf("rerun: %v (left %v)", err, u.Left)
+	}
+	want := "lock check enable forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
+	}
+
+	// A forget that fails after the start was enabled for it: disabled
+	// again, and the stop says the keys are why.
+	f = newFakeUninstall(t)
+	f.disabled, f.forgetErr = true, errors.New("no answer")
+	_, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrKeysNotDeleted) {
+		t.Errorf("forget failed: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check enable forget disable unlock" || !f.disabled {
+		t.Errorf("forget failed: steps %s, disabled %v", got, f.disabled)
+	}
+}
+
+// A state folder that can't be removed keeps the service and what it
+// needs to start, for a rerun's forget; the accounts go. The rerun
+// finishes.
+func TestUninstallStateKept(t *testing.T) {
+	f := newFakeUninstall(t)
+	if err := os.Mkdir(f.state(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.stateErr = errors.New("a file refused")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	want := "lock check forget disable stop sweep 2 state undeny 1 remove 1 undeny 2 remove 2 unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	if left := strings.Join(u.Left, "\n"); !strings.Contains(left, "a file refused") || !strings.Contains(left, "kept, disabled, so that uninstall can be run again") {
+		t.Errorf("left:\n%s", left)
+	}
+	if !f.programThere() {
+		t.Error("the program folder was removed")
+	}
+	if _, err := os.Lstat(f.cfg); err != nil {
+		t.Errorf("the configuration file: %v", err)
+	}
+	f.log, f.stateErr = nil, nil
+	f.sids = map[int]*windows.SID{}
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatalf("rerun: %v (left %v)", err, u.Left)
+	}
+	want = "lock check enable forget disable stop state rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
+	}
+}
+
+// A state folder made by forget's own start is looked up again, and
+// removed.
+func TestUninstallStateFromForget(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.forgetMakesState = true
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 state undeny 1") {
+		t.Errorf("steps: %s", got)
+	}
+	if _, err := os.Lstat(f.state()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the state folder: %v", err)
+	}
+}
+
+// A service of the name that is not install's is not touched.
+func TestUninstallServiceNotOurs(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.checkErr = errors.New(`it runs "C:\other.exe"`)
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "not as install makes it") {
+		t.Errorf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check unlock" {
+		t.Errorf("steps: %s", got)
+	}
+}
+
+// A link in place of the program folder is not followed.
+func TestUninstallProgramFolderLink(t *testing.T) {
+	f := newFakeUninstall(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	target := t.TempDir()
+	keep := filepath.Join(target, programName)
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", dir, target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) || !strings.Contains(strings.Join(u.Left, "\n"), "is a link, so nothing in it was touched") {
+		t.Errorf("Uninstall: %v, left %v", err, u.Left)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("the link's target was changed: %v", err)
+	}
+	os.Remove(dir)
+}
+
+// A state folder seen only at the second lookup, with no forget: never
+// overwritten without the flag; the uninstall stops before the state and
+// the accounts. With the flag, it is overwritten.
+func TestUninstallStateAppears(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.exists, f.sweepMakesState = false, true
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !errors.Is(err, ErrKeysNotDeleted) || !strings.Contains(err.Error(), "no service deleted") {
+		t.Errorf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock sweep 2 unlock" {
+		t.Errorf("steps: %s", got)
+	}
+	if _, err := os.Lstat(f.state()); err != nil {
+		t.Errorf("the state folder: %v", err)
+	}
+	f.log = nil
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+	if err != nil || !u.Overwritten {
+		t.Fatalf("with the flag: %v, Overwritten %v (left %v)", err, u.Overwritten, u.Left)
+	}
+	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock sweep 2 state-overwrite undeny 1") {
+		t.Errorf("with the flag: steps %s", got)
+	}
+}
+
+// A service that can't be deleted keeps what a rerun's forget needs:
+// its grant back, its event source, configuration and program. A plain
+// rerun then finishes.
+func TestUninstallDeleteFails(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.delErr = errors.New("access denied")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	want := "lock check forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete rights-back unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	left := strings.Join(u.Left, "\n")
+	if !strings.Contains(left, "the service vettid-agent-work (access denied)") || !strings.Contains(left, "once the service can be deleted") {
+		t.Errorf("left:\n%s", left)
+	}
+	if !f.programThere() {
+		t.Error("the program folder was removed")
+	}
+	if _, err := os.Lstat(f.cfg); err != nil {
+		t.Errorf("the configuration file: %v", err)
+	}
+	f.log, f.delErr = nil, nil
+	f.sids = map[int]*windows.SID{}
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatalf("rerun: %v (left %v)", err, u.Left)
+	}
+	want = "lock check enable forget disable stop rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
+	}
+}
+
+// No service, and a state folder that can't be removed (with the flag):
+// nothing is kept for a forget, so the rest goes on.
+func TestUninstallNoServiceStateRefused(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.exists = false
+	if err := os.Mkdir(f.state(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.stateErr = errors.New("a file refused")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	want := "lock sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	if !strings.Contains(strings.Join(u.Left, "\n"), "whose keys may not all be overwritten (a file refused)") {
+		t.Errorf("left: %v", u.Left)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+}

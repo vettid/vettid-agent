@@ -1,0 +1,93 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+
+	installer "github.com/vettid/vettid-agent/internal/install"
+)
+
+func fakeUninstallCmd(t *testing.T, elevated bool, answer string, u installer.Uninstalled, err error) *int {
+	t.Helper()
+	oldRun, oldE, oldIn := uninstallRun, uninstallElevated, installStdin
+	t.Cleanup(func() { uninstallRun, uninstallElevated, installStdin = oldRun, oldE, oldIn })
+	calls := 0
+	uninstallRun = func(o installer.UninstallOptions) (installer.Uninstalled, error) {
+		calls++
+		if o.Name != "work" || o.Forget == nil {
+			t.Errorf("options %+v", o)
+		}
+		return u, err
+	}
+	uninstallElevated = func() bool { return elevated }
+	installStdin = strings.NewReader(answer)
+	return &calls
+}
+
+func TestRunUninstall(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		args      []string
+		elevated  bool
+		answer    string
+		u         installer.Uninstalled
+		err       error
+		code      int
+		calls     int
+		out, eout string
+	}{
+		{name: "no name", args: nil, elevated: true, code: 2, eout: "Usage:"},
+		{name: "bad name", args: []string{"--name", "Work"}, elevated: true, code: 2, eout: "lowercase"},
+		{name: "not elevated", args: []string{"--name", "work"}, code: 1, eout: "needs an administrator"},
+		{name: "declined", args: []string{"--name", "work"}, elevated: true, answer: "n\n", code: 1, out: "Nothing was removed."},
+		{name: "done", args: []string{"--name", "work"}, elevated: true, answer: "y\n", calls: 1, code: 0,
+			u:   installer.Uninstalled{Forgot: "Forgotten.", Ended: 2, Removed: []string{"the service vettid-agent-work"}},
+			out: "The service answered: Forgotten.\nEnded 2 processes of the run accounts.\nRemoved the service vettid-agent-work.\nUninstalled the connector for pairing work."},
+		{name: "stopped", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrUninstallStopped),
+			out: "Nothing was removed: the connector is still installed, and the vault still lists the agent. Once the reason is dealt with, run uninstall again.\n", eout: "confirmed stopped"},
+		{name: "stopped at forget", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: %w: no answer", installer.ErrUninstallStopped, installer.ErrKeysNotDeleted),
+			out: "run uninstall again; or run it with --keys-overwrite"},
+		{name: "stopped after forget", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Uninstalled{Forgotten: true, Disabled: true},
+			err: fmt.Errorf("%w: the run accounts' processes could not all be confirmed ended (x)", installer.ErrUninstallStopped),
+			out: "The service deleted the pairing's keys and state; nothing else was removed yet. The service's start is disabled, so the agent can't use it. The vault still lists the agent: remove it in the VettID app. Once the reason is dealt with, run uninstall again to remove the rest."},
+		{name: "stopped after nothing to forget", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Uninstalled{Forgotten: true, Disabled: true, Forgot: textNothingToForget},
+			err: fmt.Errorf("%w: the run accounts' processes could not all be confirmed ended (x)", installer.ErrUninstallStopped),
+			out: "The service held no pairing's keys; nothing else was removed yet. The service's start is disabled"},
+		{name: "stopped at the stop, disabled", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Uninstalled{Disabled: true},
+			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrUninstallStopped),
+			out: "the vault still lists the agent. The service's start is disabled, so the agent can't use it. Once the reason is dealt with, run uninstall again.\n"},
+		{name: "overwritten", args: []string{"--name", "work", "--yes", "--keys-overwrite"}, elevated: true, calls: 1, code: 0,
+			u:   installer.Uninstalled{NotForgotten: "its service is not there", Overwritten: true},
+			out: "The service did not delete the pairing's keys (its service is not there).\nThe pairing's keys and state were overwritten by this uninstall, not deleted by the service.\nUninstalled the connector for pairing work. The vault still lists the agent: remove it in the VettID app."},
+		{name: "left", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Uninstalled{Left: []string{"the service vettid-agent-work (access denied)"}, Later: []string{`C:\PF\VettID\work`}},
+			err: installer.ErrUninstallLeft,
+			out: "C:\\PF\\VettID\\work is removed when the computer restarts (it is in use).\nInstalling pairing work again waits until then.", eout: "  the service vettid-agent-work (access denied)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			calls := fakeUninstallCmd(t, c.elevated, c.answer, c.u, c.err)
+			var out, eout bytes.Buffer
+			if code := runUninstall(c.args, &out, &eout); code != c.code {
+				t.Errorf("exit %d, want %d\nout: %s\nerr: %s", code, c.code, out.String(), eout.String())
+			}
+			if *calls != c.calls {
+				t.Errorf("uninstall ran %d times, want %d", *calls, c.calls)
+			}
+			if !strings.Contains(out.String(), c.out) {
+				t.Errorf("out does not say %q:\n%s", c.out, out.String())
+			}
+			if !strings.Contains(eout.String(), c.eout) {
+				t.Errorf("err does not say %q:\n%s", c.eout, eout.String())
+			}
+		})
+	}
+}

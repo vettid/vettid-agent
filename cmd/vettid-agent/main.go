@@ -28,6 +28,7 @@ var commands = []command{
 	{name: "status", summary: "show the saved pairing and access state", run: runStatus},
 	{name: "forget", summary: "delete this connector's keys and state (not yet available; with --name, a connector service's)", run: runForget},
 	{name: "install", summary: "install a pairing's connector as a service for a member account (Windows, as an administrator)", run: runInstall},
+	{name: "uninstall", summary: "remove a pairing's connector service and what its install made (Windows, as an administrator)", run: runUninstall},
 	{name: "service", summary: "run as a pairing's connector service (started by the system's service manager only)", run: runService},
 	{name: "version", summary: "print the version, commit and Go version", run: runVersion},
 }

@@ -215,7 +215,7 @@ jobs:
           go test -count=1 -v ./internal/install | tee "$RUNNER_TEMP/install.txt"
           for t in TestCheckMemberTestUsers TestCheckAccountReal TestCheckUAC TestCheckAccount \
                    TestAdministratorsWellKnownMember TestInDomain TestResolveMember TestRefusal \
-                   TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback TestInstallLockKeepsOtherFile; do
+                   TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback TestInstallLockKeepsOtherFile TestRemoveTree TestRemoveTreeOverwrite; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
@@ -428,7 +428,7 @@ jobs:
           go build -buildvcs=false -ldflags -H=windowsgui -o "$RUNNER_TEMP/vettid-agent-launcher-e2e.exe" ./cmd/vettid-agent-launcher
           VETTID_AGENT_TEST_SERVICE_BINARY="$RUNNER_TEMP/vettid-agent-e2e.exe" \
           VETTID_AGENT_TEST_LAUNCHER_BINARY="$RUNNER_TEMP/vettid-agent-launcher-e2e.exe" \
-            go test -count=1 -v -tags runtest -run 'TestServiceEndToEnd$|TestInstallEndToEnd$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/service-e2e.txt"
+            go test -count=1 -v -timeout 30m -tags runtest -run 'TestServiceEndToEnd$|TestInstallEndToEnd$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/service-e2e.txt"
           for t in "another_user_can't_start_it" started_on_demand_by_the_member "the_member's_tools:_not_paired,_from_the_service" \
                    another_user_is_refused_at_the_channel an_elevated_administrator_gets_status \
                    "the_member_can't_reach_the_state_folder_or_the_process" it_stops_when_idle a_crash_restarts_it \
@@ -441,7 +441,7 @@ jobs:
                    the_run_accounts_and_their_passwords a_failed_first_start_is_undone a_lost_answer,_stored,_is_asked_again \
                    a_failed_hand-over_keeps_the_install,_runs_off \
                    two_more_pairings_install_beside_the_first,_at_once \
-                   a_link_beside_VettID_in_Program_Files_does_not_stop_it; do
+                   a_link_beside_VettID_in_Program_Files_does_not_stop_it uninstall_removes_it_all; do
             grep -qF -- "--- PASS: TestInstallEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::install: $t did not pass"; exit 1; }
           done
       # A3.10b's second measurement, for the owner's decision B: the
