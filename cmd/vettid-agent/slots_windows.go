@@ -60,13 +60,14 @@ type serviceSlots struct {
 // holdTasks holds runs after one was refused because a run account was
 // not denied scheduled tasks (AGENT-SEPARATE-ACCOUNT §3). The hold is
 // latched in memory first, then kept in the runner passwords' store, so
-// a restart keeps it; nothing in this release clears it (install
-// --upgrade and the repair will). Every other slot is put out of use
-// now. It returns why, for the refused run's slot. A hold that can't be
-// written is logged; this start still holds runs by its latch.
+// a restart keeps it; install --upgrade ends it (clearTaskHold), once
+// the service's own check of the entries passes. Every other slot is
+// put out of use now. It returns why, for the refused run's slot. A hold
+// that can't be written is logged; this start still holds runs by its
+// latch.
 func (ss *serviceSlots) holdTasks(cause error, slot int) error {
-	// (chosen; not in the spec) This release has no upgrade or repair:
-	// the text says what it allows.
+	// (chosen; not in the spec) The text names the ways out this release
+	// has.
 	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator runs vettid-agent install --upgrade --name %s, which restores the entries, or removes this pairing and installs it again", taskdeny.Detail(cause), ss.n)
 	ss.heldMu.Lock()
 	ss.held = why

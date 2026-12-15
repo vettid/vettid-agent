@@ -613,7 +613,10 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("from a folder others can change: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
 		}
 		installProgram = func() (string, error) { return filepath.Join(staged, "vettid-agent.exe"), nil }
-		if err := taskdeny.Remove(sids[1]); err != nil {
+		if e2eTaskHold != nil {
+			// A hold the service kept in its store, across a restart.
+			e2eTaskHold(t, s, n, sids)
+		} else if err := taskdeny.Remove(sids[1]); err != nil {
 			t.Fatal(err)
 		}
 		rc, out, errOut = runAs(t, nil, "install", "--upgrade", "--name", n)
@@ -827,6 +830,11 @@ func uninstallForTest(t *testing.T, n string) {
 	sp, _ := windows.UTF16PtrFromString(svcSID)
 	_, _, _ = procDeleteProfileE2E.Call(uintptr(unsafe.Pointer(sp)), 0, 0)
 }
+
+// e2eTaskHold, set by the runtest build's test file, makes the service
+// hold runs for a missing deny entry and checks the hold is kept across a
+// restart, before the upgrade ends it.
+var e2eTaskHold func(t *testing.T, s *mgr.Service, n string, sids map[int]*windows.SID)
 
 // waitRunning waits up to 30 seconds for s to run.
 func waitRunning(t *testing.T, s *mgr.Service) {

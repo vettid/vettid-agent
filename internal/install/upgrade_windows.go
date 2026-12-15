@@ -623,20 +623,32 @@ func settleLeftovers(cur, nw, old string) error {
 	if err := removeIfThere(nw); err != nil {
 		return fmt.Errorf("removing %s, left by an earlier upgrade: %w", nw, err)
 	}
+	if _, err := removeOrAside(old); err != nil {
+		return fmt.Errorf("removing %s, left by an earlier upgrade: %w", old, err)
+	}
+	return nil
+}
+
+// removeOrAside removes an old file; one that can't be removed now (in
+// use) is moved aside under a fresh name, which is then scheduled for
+// removal at the next restart, so the old file's own name is free at
+// once and a restart never removes what a later upgrade puts there. It
+// returns the name moved aside to, or "" when the file is gone.
+func removeOrAside(old string) (string, error) {
 	err := removeIfThere(old)
 	if err == nil {
-		return nil
+		return "", nil
 	}
 	var r [4]byte
 	if _, rerr := rand.Read(r[:]); rerr != nil {
-		return fmt.Errorf("removing %s, left by an earlier upgrade: %w", old, err)
+		return "", err
 	}
 	aside := old + "-" + hex.EncodeToString(r[:])
 	if merr := rename(old, aside); merr != nil {
-		return fmt.Errorf("removing %s, left by an earlier upgrade (%v), or moving it aside: %w", old, err, merr)
+		return "", fmt.Errorf("%w; and moving it aside: %w", err, merr)
 	}
 	_ = removeAtRestart(aside)
-	return nil
+	return aside, nil
 }
 
 // unswap puts back the files swapFiles replaced, last first.
@@ -657,8 +669,8 @@ func unswap(dir string, swapped []string) error {
 }
 
 // dropOld removes the old files once the new ones run; one in use (a
-// stub of the old version still running) is removed at the next restart,
-// and returned.
+// stub of the old version still running) is moved aside and removed at
+// the next restart, and the name it was moved to returned.
 func dropOld(dir string, swapped []string) []string {
 	var later []string
 	for _, s := range swapped {
@@ -666,11 +678,11 @@ func dropOld(dir string, swapped []string) []string {
 			continue
 		}
 		old := filepath.Join(dir, s) + ".old"
-		if err := removeIfThere(old); err != nil {
-			if removeAtRestart(old) == nil {
-				later = append(later, old)
-			}
+		if aside, err := removeOrAside(old); err == nil && aside != "" {
+			later = append(later, aside)
 		}
+		// One that can be neither removed nor moved aside is settled by
+		// the next upgrade (settleLeftovers) or by uninstall.
 	}
 	return later
 }

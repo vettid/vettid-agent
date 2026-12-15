@@ -846,3 +846,31 @@ func TestUninstallSecondLookupErr(t *testing.T) {
 		t.Error("the program folder went")
 	}
 }
+
+// What an upgrade left in the program folder goes with it; other names
+// are not taken for leftovers.
+func TestUninstallUpgradeLeftovers(t *testing.T) {
+	f := newFakeUninstall(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	for _, n := range []string{programName + ".new", programName + ".old", launcherName + ".old-0a1b2c3d"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+	for name, want := range map[string]bool{
+		programName + ".new": true, programName + ".old": true, launcherName + ".old-0a1b2c3d": true,
+		strings.ToUpper(programName) + ".OLD": true,
+		programName + ".old-0a1b2c3":          false, programName + ".old-0a1b2c3g": false,
+		programName + ".bak": false, "other.exe.old": false, programName: false,
+	} {
+		if got := isUpgradeLeftover(name); got != want {
+			t.Errorf("isUpgradeLeftover(%q) = %v", name, got)
+		}
+	}
+}

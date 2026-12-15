@@ -677,3 +677,36 @@ func TestUpgradeHoldNotRemoved(t *testing.T) {
 	}
 	f.holdIs(t, true)
 }
+
+// An old file in use when the new program runs is moved aside under a
+// fresh name before its removal is scheduled, so its own name is free.
+func TestDropOldInUse(t *testing.T) {
+	dir := t.TempDir()
+	ping, err := exec.LookPath("ping")
+	if err != nil {
+		t.Skip(err)
+	}
+	b, err := os.ReadFile(ping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, programName+".old")
+	if err := os.WriteFile(old, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(old, "-n", "30", "127.0.0.1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	later := dropOld(dir, []string{programName, "+" + launcherName})
+	if len(later) != 1 || !strings.HasPrefix(later[0], old+"-") {
+		t.Fatalf("later: %v", later)
+	}
+	if _, err := os.Lstat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the old name is still taken: %v", err)
+	}
+	if _, err := os.Lstat(later[0]); err != nil {
+		t.Errorf("the file moved aside: %v", err)
+	}
+}

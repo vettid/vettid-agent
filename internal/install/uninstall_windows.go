@@ -3,6 +3,7 @@
 package install
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -435,6 +436,13 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 	} else {
 		names = append(names, sidRecordName)
 	}
+	// What an upgrade left: a staged .new, an .old not yet dropped, and
+	// an .old moved aside while in use.
+	extra, err := upgradeLeftovers(dir)
+	if err != nil {
+		u.Left = append(u.Left, fmt.Sprintf("the program folder %s (its files could not be listed: %v)", dir, err))
+	}
+	names = append(names, extra...)
 	// An upgrade's hold, kept while anything else is left: the service
 	// may still be there to start.
 	if hold := filepath.Join(dir, channel.UpgradeHoldName); len(u.Left) > 0 {
@@ -474,6 +482,42 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 	if err := removeIfThere(filepath.Dir(dir)); err != nil && !inUse(err) {
 		u.Left = append(u.Left, fmt.Sprintf("the folder %s (%v)", filepath.Dir(dir), err))
 	}
+}
+
+// upgradeLeftovers lists the files in the program folder dir that an
+// upgrade leaves: <file>.new, <file>.old and <file>.old-<8 hex>, for the
+// program and the launcher.
+func upgradeLeftovers(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if isUpgradeLeftover(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
+// isUpgradeLeftover says whether name is one of upgradeLeftovers' forms.
+func isUpgradeLeftover(name string) bool {
+	for _, f := range []string{programName, launcherName} {
+		rest, ok := strings.CutPrefix(strings.ToLower(name), strings.ToLower(f))
+		if !ok {
+			continue
+		}
+		if rest == ".new" || rest == ".old" {
+			return true
+		}
+		if h, ok := strings.CutPrefix(rest, ".old-"); ok && len(h) == 8 {
+			if _, err := hex.DecodeString(h); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // notLink checks that path is a folder and not a link (a reparse point).

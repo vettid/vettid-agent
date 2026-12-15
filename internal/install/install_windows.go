@@ -519,11 +519,12 @@ func runSteps(steps []step) error {
 
 // realSteps are Install's changes on this computer.
 func realSteps(o Options, in *Installed) ([]step, error) {
-	program, err := os.ReadFile(o.Program)
+	// Read by handles that refuse a link, as the upgrade reads them.
+	program, err := readNoLink(o.Program)
 	if err != nil {
 		return nil, fmt.Errorf("%w: reading the program %s: %v", ErrInstallFailed, o.Program, err)
 	}
-	launcher, err := os.ReadFile(filepath.Join(filepath.Dir(o.Program), launcherName))
+	launcher, err := readNoLink(filepath.Join(filepath.Dir(o.Program), launcherName))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: reading the launcher: %v", ErrInstallFailed, err)
 	}
