@@ -636,6 +636,33 @@ func TestInstallEndToEnd(t *testing.T) {
 				t.Errorf("%s is left: %v", f, err)
 			}
 		}
+		// The repair, the way out of a hold: from the installed program,
+		// no file changing.
+		installProgram = func() (string, error) { return prog, nil }
+		if e2eTaskHold != nil {
+			e2eTaskHold(t, s, n, sids)
+		} else if err := taskdeny.Remove(sids[2]); err != nil {
+			t.Fatal(err)
+		}
+		before, err = os.Stat(prog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc, out, errOut = runAs(t, nil, "install", "--repair", "--name", n)
+		if rc != 0 || !strings.Contains(out, "Repaired pairing "+n+".") {
+			t.Fatalf("repair: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		if after, err := os.Stat(prog); err != nil || !after.ModTime().Equal(before.ModTime()) {
+			t.Errorf("the program was changed by the repair: %v", err)
+		}
+		for slot, sid := range sids {
+			if err := taskdeny.CheckTree(sid); err != nil {
+				t.Errorf("slot %d after the repair: %v", slot, err)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(dir, channel.UpgradeHoldName)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the hold is left after the repair: %v", err)
+		}
 		// The service signs in with the new pair at its start.
 		stopService(t, s)
 		if err := s.Start(); err != nil {

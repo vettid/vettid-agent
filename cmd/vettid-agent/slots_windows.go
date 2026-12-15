@@ -60,15 +60,15 @@ type serviceSlots struct {
 // holdTasks holds runs after one was refused because a run account was
 // not denied scheduled tasks (AGENT-SEPARATE-ACCOUNT §3). The hold is
 // latched in memory first, then kept in the runner passwords' store, so
-// a restart keeps it; install --upgrade ends it (clearTaskHold), once
-// the service's own check of the entries passes. Every other slot is
-// put out of use now. It returns why, for the refused run's slot. A hold
+// a restart keeps it; install --repair or --upgrade ends it
+// (clearTaskHold), once the service's own check of the entries passes.
+// Every other slot is put out of use now. It returns why, for the refused run's slot. A hold
 // that can't be written is logged; this start still holds runs by its
 // latch.
 func (ss *serviceSlots) holdTasks(cause error, slot int) error {
 	// (chosen; not in the spec) The text names the ways out this release
 	// has.
-	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator runs vettid-agent install --upgrade --name %s, which restores the entries, or removes this pairing and installs it again", taskdeny.Detail(cause), ss.n)
+	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator runs vettid-agent install --repair --name %s, which restores the entries, or removes this pairing and installs it again", taskdeny.Detail(cause), ss.n)
 	ss.heldMu.Lock()
 	ss.held = why
 	ss.heldMu.Unlock()
@@ -108,11 +108,11 @@ func upgradeHeld(n string) (string, bool) {
 	}
 	switch {
 	case err == nil:
-		return fmt.Sprintf("runs are held: an upgrade of this pairing is under way or stopped part way; runs stay held until an administrator runs vettid-agent install --upgrade --name %s and it finishes", n), true
+		return fmt.Sprintf("runs are held: an upgrade or repair of this pairing is under way or stopped part way; runs stay held until an administrator runs vettid-agent install --repair --name %s (or the upgrade again) and it finishes", n), true
 	case errors.Is(err, os.ErrNotExist):
 		return "", false
 	}
-	return "runs are held: whether an upgrade of this pairing is under way could not be read: " + err.Error(), true
+	return "runs are held: whether an upgrade or repair of this pairing is under way could not be read: " + err.Error(), true
 }
 
 // taskHeld says whether runs are held, and why: by an upgrade's hold, by

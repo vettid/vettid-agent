@@ -1179,7 +1179,7 @@ func TestUpgradeHold(t *testing.T) {
 		if logon.tries[1] != 0 || logon.tries[2] != 0 {
 			t.Errorf("start %d tried a logon while held: %v", i, logon.tries)
 		}
-		if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: runs are held: an upgrade of this pairing is under way") {
+		if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: runs are held: an upgrade or repair of this pairing is under way") {
 			t.Errorf("start %d: %q", i, got)
 		}
 		ss.Close()
@@ -1196,7 +1196,7 @@ func TestUpgradeHold(t *testing.T) {
 	if err := os.WriteFile(hold, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, o, ok := ss.prepareRun(context.Background(), nil, `C:\Windows\System32\cmd.exe`, nil); ok || o.Err == nil || !strings.Contains(o.Err.Error(), "install --upgrade --name test") {
+	if _, o, ok := ss.prepareRun(context.Background(), nil, `C:\Windows\System32\cmd.exe`, nil); ok || o.Err == nil || !strings.Contains(o.Err.Error(), "install --repair --name test") {
 		t.Errorf("a run while held: ok %v, %v", ok, o.Err)
 	}
 	serviceProgramDir = func() (string, error) { return "", errors.New("no program path") }

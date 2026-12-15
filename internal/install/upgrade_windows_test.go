@@ -3,6 +3,7 @@
 package install
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -214,6 +215,7 @@ func TestSIDRecordReal(t *testing.T) {
 type fakeUpgrade struct {
 	*fakeUninstall
 	afterSend                                             func()
+	repairing                                             bool
 	src                                                   string
 	checkMember                                           func(Member) error
 	record                                                map[int]*windows.SID
@@ -296,7 +298,7 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		if in.Config != f.cfg {
 			t.Errorf("started with the configuration %s", in.Config)
 		}
-		if !f.disabled && f.startErr == nil {
+		if !f.disabled && f.startErr == nil && !f.repairing {
 			// The new program runs: the files in place are the new ones.
 			want, _ := os.ReadFile(filepath.Join(f.src, programName))
 			if b, _ := os.ReadFile(filepath.Join(f.pf, "VettID", "work", programName)); string(b) != string(want) {
@@ -743,4 +745,86 @@ func TestUpgradeAnswered(t *testing.T) {
 	if u, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) || u.Answered != "" {
 		t.Errorf("held: %q, %v", u.Answered, err)
 	}
+}
+
+// repair is upgrade's call as Repair.
+func (f *fakeUpgrade) repair() (Upgraded, error) {
+	f.repairing = true
+	return Repair(RepairOptions{Name: "work", CheckMember: f.checkMember,
+		SendRunners: func(_ string, pws [][]byte) (string, error) {
+			f.log = append(f.log, fmt.Sprintf("handover %d", len(pws)))
+			if _, err := os.Lstat(f.hold()); err != nil {
+				f.t().Errorf("the hand-over without the hold: %v", err)
+			}
+			if f.sendErr != nil {
+				return "Runs stay held: x", f.sendErr
+			}
+			return "Stored.", nil
+		}})
+}
+
+// A repair is the upgrade's run without files: the program stays, the
+// service is started as it is, and the run accounts get a new pair; its
+// outcomes are the repair's own.
+func TestRepair(t *testing.T) {
+	f := newFakeUpgrade(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	before, err := os.ReadFile(filepath.Join(dir, programName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.repair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "lock check member folders hold disable stop sweep 2 folders enable start password 1 deny 1 password 2 deny 2 handover 2 end unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	if len(u.Replaced) != 0 || len(u.Later) != 0 || u.Answered != "Stored." {
+		t.Errorf("Repaired: %+v", u)
+	}
+	if after, err := os.ReadFile(filepath.Join(dir, programName)); err != nil || !bytes.Equal(after, before) {
+		t.Errorf("the program changed: %v", err)
+	}
+	f.holdIs(t, false)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".old") || strings.HasSuffix(e.Name(), ".new") {
+			t.Errorf("left in the program folder: %s", e.Name())
+		}
+	}
+
+	// Its outcomes are the repair's, not the upgrade's.
+	f.log, f.sweepErr = nil, errors.New("process 7")
+	if _, err := f.repair(); !errors.Is(err, ErrRepairStopped) || errors.Is(err, ErrUpgradeStopped) {
+		t.Errorf("a stop: %v", err)
+	}
+	f.holdIs(t, false)
+	f.log, f.sweepErr, f.startErr = nil, nil, errors.New("the service did not respond")
+	if _, err := f.repair(); !errors.Is(err, ErrRepairNoStart) || strings.Contains(err.Error(), "old files") {
+		t.Errorf("no start: %v", err)
+	}
+	f.holdIs(t, false)
+	if f.disabled {
+		t.Error("the start stays disabled after a repair that did not start")
+	}
+	f.log, f.startErr, f.sendErr = nil, nil, fmt.Errorf("%w: x", ErrTasksStillHeld)
+	if _, err := f.repair(); !errors.Is(err, ErrRepairRunsHeld) {
+		t.Errorf("held: %v", err)
+	}
+	f.holdIs(t, true)
+	f.log, f.sendErr = nil, fmt.Errorf("%w: lost", ErrHandOverNoAnswer)
+	if _, err := f.repair(); !errors.Is(err, ErrRepairUnknown) {
+		t.Errorf("lost: %v", err)
+	}
+	f.holdIs(t, true)
+	f.log, f.sendErr = nil, nil
+	if _, err := f.repair(); err != nil {
+		t.Fatal(err)
+	}
+	f.holdIs(t, false)
 }

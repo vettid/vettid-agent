@@ -31,6 +31,17 @@ type UpgradeOptions struct {
 	// CheckMember is the member's checks, as for Install the caller's
 	// (nil: CheckMember).
 	CheckMember func(Member) error
+
+	// repair: Repair's run, with no program files (Program is unused).
+	repair bool
+}
+
+// RepairOptions is what Repair needs: the pairing's name, and as for
+// Upgrade the hand-over and the member's checks.
+type RepairOptions struct {
+	Name        string
+	SendRunners func(n string, pws [][]byte) (string, error)
+	CheckMember func(Member) error
 }
 
 // Upgraded is what Upgrade did.
@@ -76,6 +87,34 @@ var (
 	// uncertain, so whether it holds the new passwords is not known; runs
 	// stay held until upgrade is run again.
 	ErrUpgradeUnknown = errors.New("the connector was upgraded, but whether the service holds the run accounts' new passwords is not known")
+)
+
+// The repair's outcomes other than success, as the upgrade's.
+var (
+	// ErrRepairStopped: the repair stopped before it changed anything,
+	// or changed only what it set back; the connector is as it was.
+	ErrRepairStopped = errors.New("the connector was not repaired")
+	// ErrRepairHalf: the service did not start and could not be confirmed
+	// stopped; its start stays disabled and runs stay held.
+	ErrRepairHalf = errors.New("the connector's repair failed part way")
+	// ErrRepairNoStart: the service did not start; the connector is as it
+	// was.
+	ErrRepairNoStart = errors.New("the connector's program does not start as its service")
+	// ErrRepairRunsHeld: the run accounts' new passwords or entries are
+	// not in place, or the service kept a hold: runs stay held.
+	ErrRepairRunsHeld = errors.New("the connector's runs stay held")
+	// ErrRepairUnknown: the service's answer to the hand-over was lost or
+	// uncertain; runs stay held.
+	ErrRepairUnknown = errors.New("whether the service holds the run accounts' new passwords is not known")
+)
+
+// outcomes are the errors one run of upgradeLocked returns: the
+// upgrade's or the repair's.
+type outcomes struct{ stopped, half, noStart, runsHeld, unknown error }
+
+var (
+	upgradeOutcomes = outcomes{ErrUpgradeStopped, ErrUpgradeHalf, ErrUpgradeNoStart, ErrUpgradeRunsHeld, ErrUpgradeUnknown}
+	repairOutcomes  = outcomes{ErrRepairStopped, ErrRepairHalf, ErrRepairNoStart, ErrRepairRunsHeld, ErrRepairUnknown}
 )
 
 // ErrTasksStillHeld: the runner passwords were stored, but the service
@@ -145,9 +184,13 @@ var (
 // install from before the record of the run accounts' SIDs gets it at 1,
 // once its run accounts pass the other checks.
 func Upgrade(o UpgradeOptions) (Upgraded, error) {
+	oc := upgradeOutcomes
+	if o.repair {
+		oc = repairOutcomes
+	}
 	u := Upgraded{Service: channel.ServiceName(o.Name)}
 	stop := func(format string, a ...any) (Upgraded, error) {
-		return u, fmt.Errorf("%w: "+format, append([]any{ErrUpgradeStopped}, a...)...)
+		return u, fmt.Errorf("%w: "+format, append([]any{oc.stopped}, a...)...)
 	}
 	if !channel.ValidName(o.Name) {
 		return stop("%q is not a pairing's name", o.Name)
@@ -173,10 +216,26 @@ func Upgrade(o UpgradeOptions) (Upgraded, error) {
 	return u, err
 }
 
+// Repair gives pairing o.Name's run accounts a new pair of passwords and
+// walks their scheduled-task entries again, the program files staying
+// (AGENT-PLAN A5.5 part 7b): `install --repair`, the way out of a hold on
+// runs. It is Upgrade's run without its files: the checks, the hold, the
+// stop and sweep, the service started as it is, the new pair, the
+// hand-over with the entries restored (the service ends a hold of its own
+// only on its own check of them), and the hold removed. Its outcomes are
+// the upgrade's, as ErrRepair*.
+func Repair(o RepairOptions) (Upgraded, error) {
+	return Upgrade(UpgradeOptions{Name: o.Name, SendRunners: o.SendRunners, CheckMember: o.CheckMember, repair: true})
+}
+
 func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	n := o.Name
+	oc := upgradeOutcomes
+	if o.repair {
+		oc = repairOutcomes
+	}
 	stop := func(format string, a ...any) error {
-		return fmt.Errorf("%w: "+format, append([]any{ErrUpgradeStopped}, a...)...)
+		return fmt.Errorf("%w: "+format, append([]any{oc.stopped}, a...)...)
 	}
 
 	// 1. The checks.
@@ -239,9 +298,11 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			return stop("the run account %s is not as install makes it: %s", name, strings.Join(p, "; "))
 		}
 	}
-	files, err := newFiles(o.Program, u.ProgramDir)
-	if err != nil {
-		return stop("%w", err)
+	var files map[string][]byte
+	if !o.repair {
+		if files, err = newFiles(o.Program, u.ProgramDir); err != nil {
+			return stop("%w", err)
+		}
 	}
 	if o.SendRunners == nil {
 		return stop("no way to hand the service the new passwords")
@@ -271,7 +332,7 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			return
 		}
 		if herr := removeIfThere(hold); herr != nil {
-			err = errors.Join(err, fmt.Errorf("%w: the upgrade's hold on runs %s could not be removed, so runs stay held: %w", ErrUpgradeRunsHeld, hold, herr))
+			err = errors.Join(err, fmt.Errorf("%w: the upgrade's hold on runs %s could not be removed, so runs stay held: %w", oc.runsHeld, hold, herr))
 		}
 	}()
 	release := func(e error) error {
@@ -341,20 +402,28 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		err = checkPlaced(u.ProgramDir, files)
 	}
 	putBack := func(why error, outcome error) error {
+		if o.repair {
+			// No file was changed.
+			return release(fmt.Errorf("%w: %w", outcome, why))
+		}
 		if rerr := unswap(u.ProgramDir, swapped); rerr != nil {
 			keepDisabled = true
-			return fmt.Errorf("%w: %w; and putting the old files back failed, so the files named may be the new or the old version: %v", ErrUpgradeHalf, why, rerr)
+			return fmt.Errorf("%w: %w; and putting the old files back failed, so the files named may be the new or the old version: %v", oc.half, why, rerr)
 		}
 		return release(fmt.Errorf("%w: %w; the old files were put back", outcome, why))
 	}
 	if err != nil {
-		return putBack(err, ErrUpgradeStopped)
+		return putBack(err, oc.stopped)
+	}
+	prog := "the new program"
+	if o.repair {
+		prog = "the connector's program"
 	}
 
 	// 5. The new program's first start; the old files are kept until it
 	// runs.
 	if err := enable(); err != nil {
-		return putBack(err, ErrUpgradeStopped)
+		return putBack(err, oc.stopped)
 	}
 	in := &Installed{Service: u.Service, ProgramDir: u.ProgramDir, Program: filepath.Join(u.ProgramDir, programName), Config: cfg}
 	if err := serviceStart(in, 0); err != nil {
@@ -365,14 +434,14 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			if derr := serviceDisable(u.Service); derr != nil {
 				err = errors.Join(err, derr)
 			}
-			return fmt.Errorf("%w: the new program did not start as the service, and it could not be confirmed stopped to put the old files back: %w", ErrUpgradeHalf, err)
+			return fmt.Errorf("%w: %s did not start as the service, and it could not be confirmed stopped: %w", oc.half, prog, err)
 		}
 		if derr := serviceDisable(u.Service); derr != nil {
 			keepDisabled = true
-			return fmt.Errorf("%w: the new program did not start as the service (%w), and the start could not be disabled again to put the old files back: %v", ErrUpgradeHalf, err, derr)
+			return fmt.Errorf("%w: %s did not start as the service (%w), and the start could not be disabled again: %v", oc.half, prog, err, derr)
 		}
 		disabled = true
-		return putBack(err, ErrUpgradeNoStart)
+		return putBack(err, oc.noStart)
 	}
 	for _, name := range swapped {
 		u.Replaced = append(u.Replaced, filepath.Join(u.ProgramDir, strings.TrimPrefix(name, "+")))
@@ -387,7 +456,7 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		}
 	}()
 	held := func(format string, a ...any) error {
-		return fmt.Errorf("%w: "+format, append([]any{ErrUpgradeRunsHeld}, a...)...)
+		return fmt.Errorf("%w: "+format, append([]any{oc.runsHeld}, a...)...)
 	}
 
 	// 6. New passwords, and the entries walked again with each new
@@ -422,7 +491,7 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	answer, err := o.SendRunners(n, pws)
 	switch {
 	case errors.Is(err, ErrHandOverNoAnswer):
-		return fmt.Errorf("%w: %w", ErrUpgradeUnknown, err)
+		return fmt.Errorf("%w: %w", oc.unknown, err)
 	case errors.Is(err, ErrTasksStillHeld):
 		return held("the service stored the new passwords but kept its hold on runs: %w", err)
 	case err != nil:

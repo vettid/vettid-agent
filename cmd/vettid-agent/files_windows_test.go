@@ -158,7 +158,7 @@ func TestTaskDenyRunHolds(t *testing.T) {
 		if held != missing || (missing && starts != 1) || (!missing && starts != 2) {
 			t.Errorf("missing %v: the next run: held %v, starts %d, %v", missing, held, starts, o.Err)
 		}
-		if missing && (!strings.Contains(o.Err.Error(), "install --upgrade --name ") || !strings.Contains(o.Err.Error(), "removes this pairing and installs it again")) {
+		if missing && (!strings.Contains(o.Err.Error(), "install --repair --name ") || !strings.Contains(o.Err.Error(), "removes this pairing and installs it again")) {
 			t.Errorf("the hold's text: %v", o.Err)
 		}
 	}
