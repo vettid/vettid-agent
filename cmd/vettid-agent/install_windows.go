@@ -149,7 +149,7 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "vettid-agent install: finding this program: %v\n", err)
 		return 1
 	}
-	u, err := installUpgrade(installer.UpgradeOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, RunnersStored: queryRunners})
+	u, err := installUpgrade(installer.UpgradeOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, RunnersStored: queryRunners, CheckMember: installCheck})
 	if u.Recorded {
 		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
 	}

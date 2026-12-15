@@ -25,6 +25,9 @@ type UpgradeOptions struct {
 	// RunnersStored asks whether a pair is stored (as for Install).
 	SendRunners   func(n string, pws [][]byte) (string, error)
 	RunnersStored func(n string) (bool, error)
+	// CheckMember is the member's checks, as for Install the caller's
+	// (nil: CheckMember).
+	CheckMember func(Member) error
 }
 
 // Upgraded is what Upgrade did.
@@ -65,7 +68,6 @@ var ErrTasksStillHeld = errors.New("runs stay held")
 
 // Test seams for the upgrade, the real calls outside tests.
 var (
-	memberCheck    = CheckMember
 	memberLookup   = lookupMember
 	readConfig     = channel.ReadServiceConfig
 	runnerProblems = func(name string) ([]string, error) {
@@ -165,7 +167,11 @@ func upgradeLocked(o UpgradeOptions, u *Upgraded) (err error) {
 	if err != nil {
 		return stop("the member account %s could not be looked up: %v", c.Member, err)
 	}
-	if err := memberCheck(m); err != nil {
+	check := o.CheckMember
+	if check == nil {
+		check = CheckMember
+	}
+	if err := check(m); err != nil {
 		return stop("the member account %s (%s) no longer passes install's checks: %v", m.Name, m.SID, err)
 	}
 	vettidPF := filepath.Dir(u.ProgramDir)

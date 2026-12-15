@@ -47,7 +47,7 @@ func TestRunUpgrade(t *testing.T) {
 			calls := 0
 			installUpgrade = func(o installer.UpgradeOptions) (installer.Upgraded, error) {
 				calls++
-				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.RunnersStored == nil {
+				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.RunnersStored == nil || o.CheckMember == nil {
 					t.Errorf("options %+v", o)
 				}
 				return c.u, c.err

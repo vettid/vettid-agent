@@ -210,6 +210,7 @@ func TestSIDRecordReal(t *testing.T) {
 type fakeUpgrade struct {
 	*fakeUninstall
 	src                                         string
+	checkMember                                 func(Member) error
 	record                                      map[int]*windows.SID
 	recordErr, problemsErr, denyAddErr, sendErr error
 	problems                                    []string
@@ -224,11 +225,11 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 	writeFiles(t, f.src, map[string]string{programName: "new program", launcherName: "new launcher"})
 	logf := func(format string, a ...any) { f.log = append(f.log, fmt.Sprintf(format, a...)) }
 	{
-		a, b, c, d, e := memberCheck, memberLookup, readConfig, runnerProblems, runnerNewPassword
+		b, c, d, e := memberLookup, readConfig, runnerProblems, runnerNewPassword
 		g, h, i, j, k := recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken
 		l, m, n := taskDenyAdd, serviceStart, handOver
 		t.Cleanup(func() {
-			memberCheck, memberLookup, readConfig, runnerProblems, runnerNewPassword = a, b, c, d, e
+			memberLookup, readConfig, runnerProblems, runnerNewPassword = b, c, d, e
 			recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken = g, h, i, j, k
 			taskDenyAdd, serviceStart, handOver = l, m, n
 		})
@@ -237,7 +238,7 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		return channel.ServiceConfig{Member: "S-1-5-21-1-2-3-1001"}, nil
 	}
 	memberLookup = func(s string) (Member, error) { return Member{Name: `PC\agent`, SID: s}, nil }
-	memberCheck = func(Member) error { logf("member"); return nil }
+	f.checkMember = func(Member) error { logf("member"); return nil }
 	adminOnlyAncestors = func(string) error { return nil }
 	adminOnlyFolders = func(string) error { logf("folders"); return nil }
 	runnerProblems = func(string) ([]string, error) { return f.problems, f.problemsErr }
@@ -278,7 +279,7 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 
 func (f *fakeUpgrade) upgrade() (Upgraded, error) {
 	return Upgrade(UpgradeOptions{Name: "work", Program: filepath.Join(f.src, programName),
-		SendRunners: func(string, [][]byte) (string, error) { return "", nil }})
+		SendRunners: func(string, [][]byte) (string, error) { return "", nil }, CheckMember: f.checkMember})
 }
 
 func (f *fakeUpgrade) programIs(t *testing.T, want string) {
@@ -314,6 +315,7 @@ func TestUpgradeChecks(t *testing.T) {
 		want string
 	}{
 		"no service":      {func(f *fakeUpgrade) { f.exists = false }, "the pairing is not installed"},
+		"the member":      {func(f *fakeUpgrade) { f.checkMember = func(Member) error { return ErrAdministrator } }, "no longer passes install's checks"},
 		"not install's":   {func(f *fakeUpgrade) { f.checkErr = errors.New("another program") }, "not as install makes it"},
 		"a run account":   {func(f *fakeUpgrade) { f.problems = []string{"its password expires"} }, "its password expires"},
 		"no run account":  {func(f *fakeUpgrade) { delete(f.sids, 2) }, "is not there"},
