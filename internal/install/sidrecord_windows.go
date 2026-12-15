@@ -25,11 +25,15 @@ import (
 // account can't change it (chosen; not in the spec).
 const sidRecordName = "runners.sid"
 
+// recordSDDL is the record's access: owned by Administrators, its list
+// protected (nothing inherited), Administrators and SYSTEM only.
+const recordSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)"
+
 // errNoRecord: the record is not there (an install from before it).
 var errNoRecord = errors.New("no record of the run accounts' SIDs")
 
 // writeSIDRecord writes the record in dir, new, with access for
-// administrators only.
+// administrators and SYSTEM only (recordSDDL).
 func writeSIDRecord(dir string, sids map[int]*windows.SID) error {
 	var b strings.Builder
 	for slot := 1; slot <= runner.Slots; slot++ {
@@ -39,7 +43,7 @@ func writeSIDRecord(dir string, sids map[int]*windows.SID) error {
 		}
 		fmt.Fprintf(&b, "%d %s\n", slot, s)
 	}
-	return writeNewWithAccess(filepath.Join(dir, sidRecordName), []byte(b.String()), ownedByAdministrators)
+	return writeNewWithAccess(filepath.Join(dir, sidRecordName), []byte(b.String()), recordSDDL)
 }
 
 // readSIDRecord reads the record in dir: not a link, owned by

@@ -191,10 +191,10 @@ func TestSIDRecordReal(t *testing.T) {
 		t.Errorf("a SID changed: %v", err)
 	}
 	for name, c := range map[string]struct{ body, sddl, want string }{
-		"Everyone may write": {"1 S-1-5-21-1-2-3-2001\n2 S-1-5-21-1-2-3-2002\n", "O:BAD:(A;;FA;;;BA)(A;;FW;;;WD)", "lets S-1-1-0 change it"},
-		"one slot":           {"1 S-1-5-21-1-2-3-2001\n", ownedByAdministrators, "not of its form"},
-		"a bad SID":          {"1 S-1-5-21-1-2-3-2001\n2 nonsense\n", ownedByAdministrators, "not of its form"},
-		"a slot twice":       {"1 S-1-5-21-1-2-3-2001\n1 S-1-5-21-1-2-3-2002\n", ownedByAdministrators, "not of its form"},
+		"Everyone may write": {"1 S-1-5-21-1-2-3-2001\n2 S-1-5-21-1-2-3-2002\n", "O:BAD:P(A;;FA;;;BA)(A;;FW;;;WD)", "lets S-1-1-0 change it"},
+		"one slot":           {"1 S-1-5-21-1-2-3-2001\n", recordSDDL, "not of its form"},
+		"a bad SID":          {"1 S-1-5-21-1-2-3-2001\n2 nonsense\n", recordSDDL, "not of its form"},
+		"a slot twice":       {"1 S-1-5-21-1-2-3-2001\n1 S-1-5-21-1-2-3-2002\n", recordSDDL, "not of its form"},
 	} {
 		d := t.TempDir()
 		if err := writeNewWithAccess(filepath.Join(d, sidRecordName), []byte(c.body), c.sddl); err != nil {
