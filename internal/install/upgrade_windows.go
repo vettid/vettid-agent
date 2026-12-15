@@ -39,6 +39,9 @@ type Upgraded struct {
 	ProgramDir string
 	// Replaced lists the files put in place.
 	Replaced []string
+	// Answered is the service's answer to a hand-over that passed (it
+	// says whether the service ended a hold it kept).
+	Answered string
 	// Later lists the old files Windows removes at the next restart (in
 	// use, by a member's stub still running the old program).
 	Later []string
@@ -243,12 +246,12 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	if o.SendRunners == nil {
 		return stop("no way to hand the service the new passwords")
 	}
+	// A record missing (an install from before it) is written once the
+	// hold is there: the checks change nothing.
+	needRecord := false
 	switch err := checkSIDRecord(u.ProgramDir, sids); {
 	case errors.Is(err, errNoRecord):
-		if err := recordWrite(u.ProgramDir, sids); err != nil {
-			return stop("writing the record of the run accounts' SIDs: %w", err)
-		}
-		u.Recorded = true
+		needRecord = true
 	case err != nil:
 		return stop("%w", err)
 	}
@@ -276,6 +279,12 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			keepHold = false
 		}
 		return e
+	}
+	if needRecord {
+		if err := recordWrite(u.ProgramDir, sids); err != nil {
+			return release(stop("writing the record of the run accounts' SIDs: %w", err))
+		}
+		u.Recorded = true
 	}
 
 	// 3. The service not to be started part way, stopped, and the runs'
@@ -419,7 +428,8 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	case err != nil:
 		return held("the service did not store the new passwords: %w", err)
 	}
-	_ = answer
+	// A failure's answer is in its error; this one is printed.
+	u.Answered = answer
 
 	// 8. The hold removed here, before the start is set as the upgrade
 	// returns: one that stays is a failure, so a start found disabled

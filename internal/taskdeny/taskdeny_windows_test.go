@@ -402,3 +402,25 @@ func TestAddRemove(t *testing.T) {
 		}
 	}
 }
+
+// An item whose list is NULL after Add (set so by something else) holds
+// no entry of ours: Remove passes over it, and it keeps nothing.
+func TestRemoveNullListItem(t *testing.T) {
+	guest := localGuest(t)
+	root, _ := tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)", guest)
+	if err := addTo(guest, 0, []string{root}); err != nil {
+		t.Fatalf("addTo: %v", err)
+	}
+	task := filepath.Join(root, "Microsoft", "Windows", "task")
+	if err := windows.SetNamedSecurityInfo(task, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeFrom(guest, []string{root}); err != nil {
+		t.Errorf("removeFrom: %v", err)
+	}
+	for _, p := range []string{root, filepath.Join(root, "Microsoft")} {
+		if n, err := denyEntries(p, guest); err != nil || n != 0 {
+			t.Errorf("%s after removeFrom: %d deny entries, %v", p, n, err)
+		}
+	}
+}

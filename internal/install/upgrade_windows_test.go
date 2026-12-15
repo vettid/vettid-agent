@@ -319,7 +319,10 @@ func (f *fakeUpgrade) upgrade() (Upgraded, error) {
 			if f.afterSend != nil {
 				f.afterSend()
 			}
-			return "", f.sendErr
+			if f.sendErr != nil {
+				return "Runs stay held: x", f.sendErr
+			}
+			return "Stored.", nil
 		}})
 }
 
@@ -430,13 +433,30 @@ func TestUpgradeRecords(t *testing.T) {
 	if err != nil || !u.Recorded {
 		t.Fatalf("Upgrade: %v, recorded %v", err, u.Recorded)
 	}
-	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock check member folders record hold disable stop") {
+	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock check member folders hold record disable stop") {
 		t.Errorf("steps: %s", got)
 	}
 	f = newFakeUpgrade(t)
 	f.recordErr, f.problems = errNoRecord, []string{"it is disabled"}
 	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || strings.Contains(strings.Join(f.log, " "), "record") {
 		t.Errorf("a run account wrong: %v, steps %v", err, f.log)
+	}
+	// A record that can't be written stops the upgrade, and the hold it
+	// wrote goes.
+	f = newFakeUpgrade(t)
+	f.recordErr = errNoRecord
+	saved := recordWrite
+	t.Cleanup(func() { recordWrite = saved })
+	recordWrite = func(string, map[int]*windows.SID) error {
+		f.log = append(f.log, "record")
+		return errors.New("access denied")
+	}
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !strings.Contains(err.Error(), "access denied") {
+		t.Errorf("a record not written: %v", err)
+	}
+	f.holdIs(t, false)
+	if got := strings.Join(f.log, " "); strings.Contains(got, "disable") {
+		t.Errorf("steps after a record not written: %s", got)
 	}
 }
 
@@ -708,5 +728,19 @@ func TestDropOldInUse(t *testing.T) {
 	}
 	if _, err := os.Lstat(later[0]); err != nil {
 		t.Errorf("the file moved aside: %v", err)
+	}
+}
+
+// The service's answer to a hand-over that passed is kept, to be
+// printed; a failure's is in its error.
+func TestUpgradeAnswered(t *testing.T) {
+	f := newFakeUpgrade(t)
+	u, err := f.upgrade()
+	if err != nil || u.Answered != "Stored." {
+		t.Errorf("Upgrade: %q, %v", u.Answered, err)
+	}
+	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
+	if u, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) || u.Answered != "" {
+		t.Errorf("held: %q, %v", u.Answered, err)
 	}
 }

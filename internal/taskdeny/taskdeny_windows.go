@@ -221,7 +221,10 @@ func addTop(ac *runnerAccess, it item, sid *windows.SID, done map[string]bool) e
 // Remove takes the entries Add makes for sid off both task folders and
 // every task file and folder under them, one by one, and confirms no
 // deny entry for sid is left. It goes on past a file it can't change, and
-// returns every failure.
+// returns every failure. An entry of Add's form for sid is taken as
+// Add's own: sid is a run account install made (its SID recorded, and
+// checked by uninstall), and a SID is never reused, so no entry for it
+// can be older than its account. An item whose list is NULL holds none.
 func Remove(sid *windows.SID) error {
 	folders, err := Folders()
 	if err != nil {
@@ -381,10 +384,13 @@ func readHandle(h windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) {
 		return nil, fmt.Errorf("it has no access list: %w", err)
 	}
 	if acl == nil {
-		return nil, errors.New("its access list is NULL (anyone may do anything), so it is not changed")
+		return nil, errNullList
 	}
 	return sd, nil
 }
+
+// errNullList is readHandle's refusal of a NULL list.
+var errNullList = errors.New("its access list is NULL (anyone may do anything), so it is not changed")
 
 // own is the entry Add makes: the top entry on a task folder, or the item
 // entry (container-inherit on a folder).
@@ -469,6 +475,12 @@ func dropOwn(t target, sid *windows.SID) (int, error) {
 // entry for it that was there before is not Add's).
 func dropOwnH(it item, sid *windows.SID) (int, error) {
 	sd, err := readHandle(it.h)
+	if errors.Is(err, errNullList) {
+		// No entry can be there (Add refuses a NULL list, and one set
+		// NULL later took any entry with it): nothing to remove, and it
+		// doesn't keep the account.
+		return 0, nil
+	}
 	if err != nil {
 		return 0, err
 	}

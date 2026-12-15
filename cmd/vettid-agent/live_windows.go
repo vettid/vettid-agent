@@ -246,7 +246,12 @@ var runnerAccount = func(n string, slot int) (name string, found bool, problems 
 	}
 	problems = r.Problems()
 	// Scheduled tasks denied to it: the top entries and every task file
-	// and folder under them (AGENT-SEPARATE-ACCOUNT §3).
+	// and folder under them (AGENT-SEPARATE-ACCOUNT §3). Judged from the
+	// account's SID, its local groups and the batch logon's groups, not
+	// from a real batch logon's token as install and upgrade judge it:
+	// status holds no runner password. A group only a real logon adds
+	// (one a policy of this computer gives batch logons) is not seen
+	// here; install and upgrade's walk sees it.
 	if err := taskdeny.CheckTree(sid); errors.Is(err, taskdeny.ErrMissing) {
 		problems = append(problems, "it is not denied scheduled tasks ("+taskdeny.Detail(err)+")")
 	} else if err != nil {

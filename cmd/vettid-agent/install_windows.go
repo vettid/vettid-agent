@@ -173,6 +173,9 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 	for _, l := range u.Later {
 		fmt.Fprintf(stdout, "%s, the old version, is removed when the computer restarts (it is in use).\n", l)
 	}
+	if a := strings.TrimSpace(u.Answered); a != "" {
+		fmt.Fprintf(stdout, "The service answered: %s\n", a)
+	}
 	if u.Note != "" {
 		fmt.Fprintln(stdout, u.Note)
 	}
