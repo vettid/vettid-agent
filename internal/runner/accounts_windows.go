@@ -811,3 +811,54 @@ func rights(sid *windows.SID) ([]string, error) {
 	}
 	return out, nil
 }
+
+// SetNewPassword gives pairing n's runner in slot, the local user with
+// SID sid, a new random password and returns it; the caller wipes it
+// after use. The account is changed only while its name has that SID:
+// checked before the change and again after it (an account found
+// changed after it is reported, its new password not returned).
+func SetNewPassword(n string, slot int, sid *windows.SID) ([]byte, error) {
+	name, err := Name(n, slot)
+	if err != nil {
+		return nil, err
+	}
+	if err := refuseDomainController(); err != nil {
+		return nil, err
+	}
+	if err := stillMade(name, sid); err != nil {
+		return nil, err
+	}
+	pw, err := newPassword()
+	if err != nil {
+		return nil, err
+	}
+	if err := netUserSetPassword(name, pw); err != nil {
+		wipe(pw)
+		return nil, err
+	}
+	if err := stillMade(name, sid); err != nil {
+		wipe(pw)
+		return nil, fmt.Errorf("after its password was set: %w", err)
+	}
+	return pw, nil
+}
+
+// netUserSetPassword sets the account's password (USER_INFO_1003).
+func netUserSetPassword(name string, pw []byte) error {
+	n, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	p := utf16Password(pw)
+	defer wipe16(p)
+	info := struct{ password *uint16 }{&p[0]}
+	var parm uint32
+	r, _, _ := procNetUserSetInfo.Call(0, uintptr(unsafe.Pointer(n)), 1003, uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&parm)))
+	switch uint32(r) {
+	case 0:
+		return nil
+	case nerrPasswordPolicy:
+		return fmt.Errorf("setting runner %s's password: the computer's password policy refused a random %d-character password (NERR %d)", name, passwordLength, r)
+	}
+	return fmt.Errorf("setting runner %s's password: NetUserSetInfo: %w", name, windows.Errno(r))
+}

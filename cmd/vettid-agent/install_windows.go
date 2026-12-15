@@ -25,6 +25,7 @@ var (
 	installResolve = installer.ResolveMember
 	installCheck   = installer.CheckMember
 	installRun     = installer.Install
+	installUpgrade = installer.Upgrade
 	installProgram = func() (string, error) {
 		exe, err := os.Executable()
 		if err != nil {
@@ -45,20 +46,31 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 	name := fs.String("name", "", "the `NAME` of the pairing: 1 to 32 lowercase letters, digits or hyphens")
 	member := fs.String("member", "", "the standard `ACCOUNT` the agent runs in (user or COMPUTER\\user)")
 	yes := fs.Bool("yes", false, "install without asking to confirm the account (it is still printed)")
+	upgrade := fs.Bool("upgrade", false, "replace an installed pairing's program with this one, its state staying")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, `Usage: vettid-agent install --name NAME --member ACCOUNT [--yes]
+       vettid-agent install --upgrade --name NAME
 
 Installs a pairing's connector as a service in an account of its own, for
 the standard account the agent runs in. Run it from a prompt opened with
 "Run as administrator". It makes the pairing's two run accounts and
 starts the service once, to hand it their passwords; after that, the
-member's agent starts it when it needs it.
+member's agent starts it when it needs it. With --upgrade, it replaces
+the program of a pairing installed already with this one, gives the run
+accounts new passwords and hands them over, the pairing's state staying.
 
 `)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *upgrade {
+		if *name == "" || *member != "" || *yes || fs.NArg() > 0 {
+			fs.Usage()
+			return 2
+		}
+		return runUpgrade(*name, stdout, stderr)
 	}
 	if *name == "" || *member == "" || fs.NArg() > 0 {
 		fs.Usage()
@@ -117,5 +129,63 @@ member's agent starts it when it needs it.
 	if err != nil {
 		return 1
 	}
+	return 0
+}
+
+// runUpgrade answers `install --upgrade --name <n>` (AGENT-PLAN A5.5):
+// this program replaces the installed one, the state staying. The texts
+// are chosen, not in the spec.
+func runUpgrade(name string, stdout, stderr io.Writer) int {
+	if !channel.ValidName(name) {
+		fmt.Fprintf(stderr, "vettid-agent install: %q is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not a Windows device name.\n", name)
+		return 2
+	}
+	if !uninstallElevated() {
+		fmt.Fprintln(stderr, "vettid-agent install: upgrading needs an administrator: run it from a prompt opened with \"Run as administrator\".")
+		return 1
+	}
+	prog, err := installProgram()
+	if err != nil {
+		fmt.Fprintf(stderr, "vettid-agent install: finding this program: %v\n", err)
+		return 1
+	}
+	u, err := installUpgrade(installer.UpgradeOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, CheckMember: installCheck})
+	if u.Recorded {
+		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
+	}
+	switch {
+	case errors.Is(err, installer.ErrUpgradeStopped):
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		fmt.Fprintf(stdout, "Pairing %s was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", name)
+		return 1
+	case errors.Is(err, installer.ErrUpgradeHalf):
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		fmt.Fprintf(stdout, "Pairing %s's upgrade failed part way: the connector's start is disabled and its runs are held. An administrator puts the files named back, or runs the upgrade again.\n", name)
+		return 1
+	case errors.Is(err, installer.ErrUpgradeNoStart):
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		fmt.Fprintf(stdout, "Pairing %s was not upgraded: the new program does not start as its connector, so the old one was put back and the connector is as it was.\n", name)
+		return 1
+	}
+	for _, f := range u.Replaced {
+		fmt.Fprintf(stdout, "Replaced %s.\n", f)
+	}
+	for _, l := range u.Later {
+		fmt.Fprintf(stdout, "%s, the old version, is removed when the computer restarts (it is in use).\n", l)
+	}
+	if u.Note != "" {
+		fmt.Fprintln(stdout, u.Note)
+	}
+	switch {
+	case errors.Is(err, installer.ErrUpgradeUnknown):
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		fmt.Fprintf(stdout, "Pairing %s is upgraded, but the service's answer to the hand-over was lost, so whether it holds the run accounts' new passwords is not known. Its runs stay held: run the upgrade again.\n", name)
+		return 1
+	case err != nil:
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		fmt.Fprintf(stdout, "Pairing %s is upgraded, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", name)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Upgraded pairing %s. The run accounts have new passwords, and their scheduled-task entries were checked again.\n", name)
 	return 0
 }

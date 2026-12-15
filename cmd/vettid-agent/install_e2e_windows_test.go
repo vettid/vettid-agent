@@ -513,6 +513,141 @@ func TestInstallEndToEnd(t *testing.T) {
 		}
 	})
 
+	// The upgrade: refused while a run account is not as install makes it
+	// (an earlier subtest gave slot 2 a logon right), with nothing
+	// changed; then, with that undone and slot 1's scheduled-task entries
+	// taken off, it replaces the program, gives the run accounts new
+	// passwords the service then signs in with, and puts the entries back.
+	t.Run("upgrade replaces the program and restores the entries", func(t *testing.T) {
+		rec, err := os.ReadFile(filepath.Join(dir, "runners.sid"))
+		if err != nil {
+			t.Fatalf("the record of the run accounts' SIDs: %v", err)
+		}
+		sids := map[int]*windows.SID{}
+		for slot := 1; slot <= runner.Slots; slot++ {
+			sid, ok, err := runner.LocalSID(n, slot)
+			if err != nil || !ok {
+				t.Fatalf("slot %d's SID: %v %v", slot, ok, err)
+			}
+			sids[slot] = sid
+			if !strings.Contains(string(rec), fmt.Sprintf("%d %s\n", slot, sid)) {
+				t.Errorf("the record lacks slot %d's SID %s: %q", slot, sid, rec)
+			}
+		}
+		before, err := os.Stat(prog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The new version, in a folder only administrators can change.
+		pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		staged := filepath.Join(pf, "vtest-src-"+randomHex(4))
+		sd, err := windows.SecurityDescriptorFromString("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp, _ := windows.UTF16PtrFromString(staged)
+		if err := windows.CreateDirectory(sp, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(staged) })
+		fsd, err := windows.SecurityDescriptorFromString("O:BA")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{"vettid-agent.exe", "vettid-agent-launcher.exe"} {
+			b, err := os.ReadFile(filepath.Join(src, f))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			fp, _ := windows.UTF16PtrFromString(filepath.Join(staged, f))
+			h, err := windows.CreateFile(fp, windows.GENERIC_WRITE, 0, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: fsd},
+				windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fh := os.NewFile(uintptr(h), f)
+			if _, err := fh.Write(b); err != nil {
+				t.Fatal(err)
+			}
+			fh.Close()
+		}
+		if err := runpkg.AdminOnlyFolders(staged); err != nil {
+			t.Fatalf("the staged folder: %v", err)
+		}
+		oldProg := installProgram
+		installProgram = func() (string, error) { return filepath.Join(staged, "vettid-agent.exe"), nil }
+		defer func() { installProgram = oldProg }()
+		rc, out, errOut := runAs(t, nil, "install", "--upgrade", "--name", n)
+		if rc != 1 || !strings.Contains(out, "was not upgraded") || !strings.Contains(errOut, "SeInteractiveLogonRight") {
+			t.Errorf("with a run account changed: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		if after, err := os.Stat(prog); err != nil || !after.ModTime().Equal(before.ModTime()) {
+			t.Errorf("the program was changed by a refused upgrade: %v", err)
+		}
+		rights, err := runner.Rights(sids[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keep []string
+		for _, r := range rights {
+			if r != "SeInteractiveLogonRight" {
+				keep = append(keep, r)
+			}
+		}
+		if err := runner.RemoveAllRights(sids[2]); err != nil {
+			t.Fatal(err)
+		}
+		if err := runner.AddRights(sids[2], keep); err != nil {
+			t.Fatal(err)
+		}
+		// From a folder the test's account can change: refused.
+		installProgram = oldProg
+		rc, out, errOut = runAs(t, nil, "install", "--upgrade", "--name", n)
+		if rc != 1 || !strings.Contains(errOut, "must be one only an administrator can change") {
+			t.Errorf("from a folder others can change: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		installProgram = func() (string, error) { return filepath.Join(staged, "vettid-agent.exe"), nil }
+		if err := taskdeny.Remove(sids[1]); err != nil {
+			t.Fatal(err)
+		}
+		rc, out, errOut = runAs(t, nil, "install", "--upgrade", "--name", n)
+		if rc != 0 || !strings.Contains(out, "Upgraded pairing "+n+".") || !strings.Contains(out, "Replaced "+prog+".") {
+			t.Fatalf("upgrade: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		for slot, sid := range sids {
+			if err := taskdeny.CheckTree(sid); err != nil {
+				t.Errorf("slot %d after the upgrade: %v", slot, err)
+			}
+		}
+		if err := runpkg.AdminOnlyFolders(dir); err != nil {
+			t.Errorf("the program folder after the upgrade: %v", err)
+		}
+		for _, f := range []string{prog + ".old", prog + ".new", filepath.Join(dir, channel.UpgradeHoldName)} {
+			if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s is left: %v", f, err)
+			}
+		}
+		// The service signs in with the new pair at its start.
+		stopService(t, s)
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitRunning(t, s)
+		rc, sout, serr := runAs(t, nil, "status", "--name", n)
+		for _, want := range []string{"Run slot 1: free.", "Run slot 2: free."} {
+			if !strings.Contains(sout, want) {
+				t.Errorf("status after the upgrade lacks %q: exit %d\nstdout %s\nstderr %s", want, rc, sout, serr)
+			}
+		}
+		stopService(t, s)
+	})
+
 	// Last: the uninstaller removes everything the install made. The
 	// service is left stopped and disabled first, as an uninstall that
 	// stopped after its forget leaves it: this one sets it to start on

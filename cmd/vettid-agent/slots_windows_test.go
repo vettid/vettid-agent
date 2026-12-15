@@ -1095,3 +1095,114 @@ func TestTaskHoldKept(t *testing.T) {
 	}
 	logon.cleared(t)
 }
+
+// clearTaskHold ends a kept hold only when the service's own check of
+// both run accounts' entries passes; with no hold it changes nothing.
+func TestClearTaskHoldChecks(t *testing.T) {
+	useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	ss := openSlots("test", dir, svc, testLog)
+	defer ss.Close()
+	sids := map[int]*windows.SID{}
+	for slot, s := range map[int]string{1: "S-1-5-21-1-2-3-2001", 2: "S-1-5-21-1-2-3-2002"} {
+		sids[slot], _ = windows.StringToSid(s)
+	}
+	saveSID, saveCheck := localSID, taskDenyCheck
+	t.Cleanup(func() { localSID, taskDenyCheck = saveSID, saveCheck })
+	localSID = func(n string, slot int) (*windows.SID, bool, error) {
+		if n != "test" {
+			t.Errorf("looked up pairing %q", n)
+		}
+		return sids[slot], true, nil
+	}
+	var checked []string
+	missing := map[string]bool{}
+	taskDenyCheck = func(sid *windows.SID) error {
+		checked = append(checked, sid.String())
+		if missing[sid.String()] {
+			return fmt.Errorf("%w: C:\\Windows\\Tasks has no deny entry for it", taskdeny.ErrMissing)
+		}
+		return nil
+	}
+	// With no hold kept, both slots are still checked, and a missing
+	// entry is refused.
+	missing["S-1-5-21-1-2-3-2001"] = true
+	if was, err := ss.clearTaskHold(); was || err == nil || !strings.Contains(err.Error(), "slot 1's run account is not denied") {
+		t.Errorf("no hold, an entry missing: %v, %v", was, err)
+	}
+	delete(missing, "S-1-5-21-1-2-3-2001")
+	checked = nil
+	if was, err := ss.clearTaskHold(); was || err != nil || len(checked) != 2 {
+		t.Errorf("no hold: %v, %v, checked %v", was, err, checked)
+	}
+	if err := ss.pws.HoldTasks("runs are held: x"); err != nil {
+		t.Fatal(err)
+	}
+	missing["S-1-5-21-1-2-3-2002"] = true
+	if was, err := ss.clearTaskHold(); !was || err == nil || !strings.Contains(err.Error(), "slot 2's run account is not denied scheduled tasks (C:\\Windows\\Tasks has no deny entry for it)") {
+		t.Errorf("an entry missing: %v, %v", was, err)
+	}
+	if _, held := ss.pws.TaskHold(); !held {
+		t.Error("the hold was ended with an entry missing")
+	}
+	delete(missing, "S-1-5-21-1-2-3-2002")
+	if was, err := ss.clearTaskHold(); !was || err != nil {
+		t.Errorf("entries there: %v, %v", was, err)
+	}
+	if _, held := ss.pws.TaskHold(); held {
+		t.Error("the hold is still kept")
+	}
+}
+
+// An upgrade's hold, in the program folder, holds runs at the start
+// (no logon tried) and at each run, across restarts, until it is
+// removed; one whose presence can't be read holds too.
+func TestUpgradeHold(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	progDir := t.TempDir()
+	savedPD := serviceProgramDir
+	t.Cleanup(func() { serviceProgramDir = savedPD })
+	serviceProgramDir = func() (string, error) { return progDir, nil }
+	hold := filepath.Join(progDir, channel.UpgradeHoldName)
+	if err := os.WriteFile(hold, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		ss = openSlots("test", dir, svc, testLog)
+		if logon.tries[1] != 0 || logon.tries[2] != 0 {
+			t.Errorf("start %d tried a logon while held: %v", i, logon.tries)
+		}
+		if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: runs are held: an upgrade of this pairing is under way") {
+			t.Errorf("start %d: %q", i, got)
+		}
+		ss.Close()
+	}
+	// Made while the service runs: the next run is refused.
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	ss = openSlots("test", dir, svc, testLog)
+	defer ss.Close()
+	if logon.tries[1] != 1 || logon.tries[2] != 1 {
+		t.Errorf("after the hold: logons %v", logon.tries)
+	}
+	if err := os.WriteFile(hold, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, o, ok := ss.prepareRun(context.Background(), nil, `C:\Windows\System32\cmd.exe`, nil); ok || o.Err == nil || !strings.Contains(o.Err.Error(), "install --upgrade --name test") {
+		t.Errorf("a run while held: ok %v, %v", ok, o.Err)
+	}
+	serviceProgramDir = func() (string, error) { return "", errors.New("no program path") }
+	if why, held := upgradeHeld("test"); !held || !strings.Contains(why, "could not be read: no program path") {
+		t.Errorf("an unreadable hold: %v %q", held, why)
+	}
+	serviceProgramDir = func() (string, error) { return progDir, nil }
+	logon.cleared(t)
+}

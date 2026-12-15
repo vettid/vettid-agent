@@ -194,6 +194,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		}
 	}
 
+	// The run accounts, by the SIDs install recorded: a name that now
+	// has another SID is not this install's, and nothing is touched.
+	if pf, err := knownFolder(windows.FOLDERID_ProgramFiles); err != nil {
+		return stop("the Program Files folder: %v", err)
+	} else if err := checkRecorded(filepath.Join(pf, "VettID", n), n); err != nil {
+		return stop("%v", err)
+	}
+
 	// 1. The keys, deleted by the service that holds them; with
 	// KeysOverwrite, overwritten by this uninstall if it can't. A service
 	// an earlier uninstall left disabled is set to start on demand for
@@ -287,7 +295,9 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	}
 
 	// 5. Each runner: its deny entries, then the account. An account
-	// whose entries could not all be taken off is kept with them.
+	// whose entries could not all be taken off is kept with them, and the
+	// record of the run accounts' SIDs is kept while any is left.
+	runnerLeft := false
 	for slot := 1; slot <= runner.Slots; slot++ {
 		sid := sids[slot]
 		if sid == nil {
@@ -296,11 +306,13 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		name, _ := runner.Name(n, slot)
 		if err := taskDenyRemove(sid); err != nil {
 			left(fmt.Sprintf("the scheduled-task deny entries for the run account %s (%s), and so the account", name, sid), err)
+			runnerLeft = true
 			continue
 		}
 		done(fmt.Sprintf("the scheduled-task deny entries for the run account %s", name))
 		if err := runnerRemove(n, slot, sid); err != nil {
 			left(fmt.Sprintf("the run account %s (%s)", name, sid), err)
+			runnerLeft = true
 			continue
 		}
 		done("the run account " + name)
@@ -358,7 +370,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err := removeIfThere(agentDir); err != nil && !inUse(err) {
 		left("the folder "+agentDir, err)
 	}
-	removeProgramFolder(n, u)
+	removeProgramFolder(n, u, runnerLeft)
 
 	// 8. The service account's profile.
 	if err := profileDelete(u.Service, svcSID, profileWait); err != nil {
@@ -390,7 +402,7 @@ func inUse(err error) bool {
 // program folder, then the folder and %ProgramFiles%\VettID if nothing
 // else is in them. A file in use (the program running this uninstall)
 // and its folder are removed at the next restart.
-func removeProgramFolder(n string, u *Uninstalled) {
+func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
 	if err != nil {
 		u.Left = append(u.Left, fmt.Sprintf("the program folder (the Program Files folder: %v)", err))
@@ -409,7 +421,23 @@ func removeProgramFolder(n string, u *Uninstalled) {
 		}
 	}
 	later := false
-	for _, f := range []string{programName, launcherName} {
+	names := []string{programName, launcherName}
+	if keepRecord {
+		// A later uninstall checks the accounts left against it.
+		u.Left = append(u.Left, fmt.Sprintf("%s (kept while a run account is left)", filepath.Join(dir, sidRecordName)))
+	} else {
+		names = append(names, sidRecordName)
+	}
+	// An upgrade's hold, kept while anything else is left: the service
+	// may still be there to start.
+	if hold := filepath.Join(dir, channel.UpgradeHoldName); len(u.Left) > 0 {
+		if _, err := os.Lstat(hold); err == nil {
+			u.Left = append(u.Left, fmt.Sprintf("%s (an upgrade's hold on runs, kept while the rest is left)", hold))
+		}
+	} else {
+		names = append(names, channel.UpgradeHoldName)
+	}
+	for _, f := range names {
 		p := filepath.Join(dir, f)
 		err := removeIfThere(p)
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {

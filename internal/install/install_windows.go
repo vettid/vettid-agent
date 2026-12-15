@@ -539,6 +539,8 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 	agentDir := filepath.Dir(in.Config)
 	vettidPD := filepath.Dir(agentDir)
 	var madePF, madeDir, madeAgent bool
+	// madeSIDs are the SIDs the runner steps made, for the record.
+	madeSIDs := map[int]*windows.SID{}
 	var madeFiles []string
 	var service windows.Handle
 
@@ -755,6 +757,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 					return err
 				}
 				made = acct.SID
+				madeSIDs[slot] = made
 				// Its logon's token is kept for the deny step's access
 				// check, which closes it.
 				if tok, err = runnerToken(o.Name, slot, pw); err != nil {
@@ -793,6 +796,13 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			},
 		})
 	}
+	// The record of the run accounts' SIDs, for uninstall and upgrade.
+	record := filepath.Join(in.ProgramDir, sidRecordName)
+	steps = append(steps, step{
+		what: "the record of the run accounts' SIDs " + record,
+		do:   func() error { return recordWrite(in.ProgramDir, madeSIDs) },
+		undo: func() error { return removeIfThere(record) },
+	})
 	// The service's first start, for the hand-over. A start that fails is
 	// undone with the rest; a state folder it made is named, being the
 	// service's to open only.
@@ -1418,8 +1428,9 @@ func realHandOver(o Options, in *Installed) error {
 
 func handOverOutcome(o Options, in *Installed) error {
 	_, err := o.SendRunners(o.Name, in.runnerPasswords)
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, ErrTasksStillHeld) {
+		// Stored; a hold the service kept is the caller's to report.
+		return err
 	}
 	if !errors.Is(err, ErrHandOverNoAnswer) {
 		return fmt.Errorf("%w: handing them over: %w", ErrRunnersNotStored, err)

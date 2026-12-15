@@ -97,6 +97,11 @@ type serviceHost struct {
 	// the store (the runners op with no passwords); nil where runs are not
 	// built.
 	RunnersStored func() (bool, error)
+	// ClearTaskHold ends a hold on runs kept because a run account was
+	// not denied scheduled tasks, once the service's own check of the
+	// entries passes; it says whether there was one. Nil where runs in
+	// separate accounts are not built.
+	ClearTaskHold func() (bool, error)
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
 	// SlotLines is what status says of the run slots (Windows); nil says
@@ -601,11 +606,13 @@ const runnerSlots = 2
 const maxRunnerPassword = 256
 
 // runnersAbsent is the runners op's exit status when a query finds no
-// runner passwords stored, and runnersMaybe when a write's outcome is
-// not known: they may be stored (chosen; not in the spec).
+// runner passwords stored, runnersMaybe when a write's outcome is not
+// known: they may be stored, and runnersHeld when they are stored but a
+// hold the request asked to end is kept (chosen; not in the spec).
 const (
 	runnersAbsent = 3
 	runnersMaybe  = 4
+	runnersHeld   = 5
 )
 
 // errRunnersMaybeStored: SetRunners may have stored the passwords (they
@@ -635,6 +642,11 @@ func (h *serviceHost) runners(rw io.ReadWriter) {
 	}
 	if h.SetRunners == nil || h.RunnersStored == nil {
 		fmt.Fprintln(out, "Runs in separate accounts are not built for this system.")
+		out.exit(1)
+		return
+	}
+	if len(req.Runners) == 0 && req.TasksRestored {
+		fmt.Fprintln(out, "A hold on runs is ended only with a new pair of runner passwords.")
 		out.exit(1)
 		return
 	}
@@ -682,6 +694,23 @@ func (h *serviceHost) runners(rw io.ReadWriter) {
 		return
 	}
 	fmt.Fprintln(out, "The runner passwords are stored. They take effect when the service next starts.")
+	if req.TasksRestored {
+		// Ended only on the service's own check of the entries, not on
+		// the request's word (AGENT-SEPARATE-ACCOUNT §3).
+		var was bool
+		err := errors.New("this service can't end it")
+		if h.ClearTaskHold != nil {
+			was, err = h.ClearTaskHold()
+		}
+		if err != nil {
+			fmt.Fprintln(out, "Runs stay held:", err)
+			out.exit(runnersHeld)
+			return
+		}
+		if was {
+			fmt.Fprintln(out, "The hold on runs is ended from the service's next start.")
+		}
+	}
 	out.exit(0)
 }
 

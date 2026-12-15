@@ -39,6 +39,14 @@ func ConfigPath(n string) (string, error) {
 	return filepath.Join(pd, "VettID", "agent", n+".json"), nil
 }
 
+// UpgradeHoldName names the upgrade's hold on runs, in the pairing's
+// program folder (%ProgramFiles%\VettID\<n>, which only an administrator
+// can change and the service reads): install --upgrade writes it before it
+// changes anything, and removes it only once the new runner passwords are
+// stored and the service's own checks passed. While it is there the
+// service starts no run.
+const UpgradeHoldName = "upgrading"
+
 // ReadPipe returns pairing n's pipe name from its configuration file.
 // The stub reads only the name: the pairing's other settings are the
 // service's. The file must be one only an administrator can change

@@ -341,6 +341,7 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h := windowsHost(dir, cfg, logger, ss.slots)
 	h.SetRunners = ss.setRunners
 	h.RunnersStored = ss.runnersStored
+	h.ClearTaskHold = ss.clearTaskHold
 	h.SlotLines = ss.lines
 	h.runs = ss
 	return h

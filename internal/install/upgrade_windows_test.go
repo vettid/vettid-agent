@@ -1,0 +1,650 @@
+//go:build windows
+
+package install
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// testFileSDDL lets the test's own account write the files: the real
+// access, owned by Administrators, needs an elevated process.
+const testFileSDDL = "D:(A;;FA;;;WD)"
+
+func useTestFileSDDL(t *testing.T) {
+	saved := programFileSDDL
+	programFileSDDL = testFileSDDL
+	t.Cleanup(func() { programFileSDDL = saved })
+}
+
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for n, b := range files {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(b), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func fileIs(t *testing.T, path, want string) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != want {
+		t.Errorf("%s: %q, %v; want %q", filepath.Base(path), b, err, want)
+	}
+}
+
+func gone(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s is still there (%v)", filepath.Base(path), err)
+	}
+}
+
+// The files are swapped with the old ones kept until dropOld; a launcher
+// new to the install is added; a failure part way puts back what was
+// swapped.
+func TestSwapFiles(t *testing.T) {
+	useTestFileSDDL(t)
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{programName: "old program", launcherName: "old launcher"})
+	swapped, err := swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
+	if err != nil || strings.Join(swapped, " ") != programName+" "+launcherName {
+		t.Fatalf("swapFiles: %v, %v", swapped, err)
+	}
+	fileIs(t, filepath.Join(dir, programName), "new program")
+	fileIs(t, filepath.Join(dir, programName+".old"), "old program")
+	fileIs(t, filepath.Join(dir, launcherName+".old"), "old launcher")
+	if later := dropOld(dir, swapped); len(later) != 0 {
+		t.Errorf("later: %v", later)
+	}
+	gone(t, filepath.Join(dir, programName+".old"))
+	gone(t, filepath.Join(dir, launcherName+".old"))
+
+	// The launcher's write fails (a folder in its .new's place, which
+	// settleLeftovers can't remove as it is not empty): the program is
+	// put back.
+	dir = t.TempDir()
+	writeFiles(t, dir, map[string]string{programName: "old program", launcherName: "old launcher"})
+	block := filepath.Join(dir, launcherName+".new")
+	if err := os.MkdirAll(filepath.Join(block, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	swapped, err = swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
+	if err == nil || strings.Join(swapped, " ") != programName {
+		t.Fatalf("a failed launcher: %v, %v", swapped, err)
+	}
+	if err := unswap(dir, swapped); err != nil {
+		t.Fatal(err)
+	}
+	fileIs(t, filepath.Join(dir, programName), "old program")
+	fileIs(t, filepath.Join(dir, launcherName), "old launcher")
+	gone(t, filepath.Join(dir, programName+".old"))
+
+	// A launcher new to the install: added, and taken out again by unswap.
+	dir = t.TempDir()
+	writeFiles(t, dir, map[string]string{programName: "old program"})
+	swapped, err = swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
+	if err != nil || strings.Join(swapped, " ") != programName+" +"+launcherName {
+		t.Fatalf("a new launcher: %v, %v", swapped, err)
+	}
+	if err := unswap(dir, swapped); err != nil {
+		t.Fatal(err)
+	}
+	fileIs(t, filepath.Join(dir, programName), "old program")
+	gone(t, filepath.Join(dir, launcherName))
+}
+
+// What an upgrade stopped part way left is settled first: an old file
+// with no current one is put back, and .new and .old files removed.
+func TestSettleLeftovers(t *testing.T) {
+	useTestFileSDDL(t)
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{programName + ".old": "old program", programName + ".new": "half", launcherName: "old launcher", launcherName + ".old": "older"})
+	swapped, err := swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
+	if err != nil || len(swapped) != 2 {
+		t.Fatalf("swapFiles: %v, %v", swapped, err)
+	}
+	fileIs(t, filepath.Join(dir, programName), "new program")
+	fileIs(t, filepath.Join(dir, programName+".old"), "old program")
+	fileIs(t, filepath.Join(dir, launcherName+".old"), "old launcher")
+	gone(t, filepath.Join(dir, programName+".new"))
+}
+
+// The new program must not be the installed one, and a launcher installed
+// needs a new one beside the program.
+func TestNewFiles(t *testing.T) {
+	saved := sourceCheck
+	t.Cleanup(func() { sourceCheck = saved })
+	sourceCheck = func(string) error { return nil }
+	installed, src := t.TempDir(), t.TempDir()
+	writeFiles(t, installed, map[string]string{programName: "old", launcherName: "old"})
+	writeFiles(t, src, map[string]string{programName: "new"})
+	if _, err := newFiles(filepath.Join(installed, programName), installed); err == nil || !strings.Contains(err.Error(), "is the installed program") {
+		t.Errorf("the installed program: %v", err)
+	}
+	if _, err := newFiles(filepath.Join(src, programName), installed); err == nil || !strings.Contains(err.Error(), "the launcher is not beside") {
+		t.Errorf("no launcher: %v", err)
+	}
+	writeFiles(t, src, map[string]string{launcherName: "new launcher"})
+	if f, err := newFiles(filepath.Join(src, programName), installed); err != nil || string(f[launcherName]) != "new launcher" || string(f[programName]) != "new" {
+		t.Errorf("both: %v", err)
+	}
+	if err := os.Remove(filepath.Join(installed, launcherName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(src, launcherName)); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := newFiles(filepath.Join(src, programName), installed); err != nil || len(f) != 1 {
+		t.Errorf("neither has a launcher: %v, %v", f, err)
+	}
+}
+
+// A record owned by the test's own account is refused, as one the
+// service's account could have written.
+func TestSIDRecordOwner(t *testing.T) {
+	dir := t.TempDir()
+	tok := windows.GetCurrentProcessToken()
+	u, err := tok.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNewWithAccess(filepath.Join(dir, sidRecordName), []byte("1 S-1-5-21-1-2-3-2001\n2 S-1-5-21-1-2-3-2002\n"), "O:"+u.User.Sid.String()+"D:(A;;FA;;;WD)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSIDRecord(dir); err == nil || !strings.Contains(err.Error(), "not by Administrators or SYSTEM") {
+		t.Errorf("readSIDRecord: %v", err)
+	}
+	if _, err := readSIDRecord(t.TempDir()); !errors.Is(err, errNoRecord) {
+		t.Errorf("no record: %v", err)
+	}
+}
+
+// The record as install writes it reads back; one whose list lets
+// Everyone write, or not of its form, is refused; a SID changed since is
+// refused. CI only (owned by Administrators needs an elevated process).
+func TestSIDRecordReal(t *testing.T) {
+	requireElevatedInstall(t)
+	dir := t.TempDir()
+	sids := map[int]*windows.SID{}
+	for slot, s := range map[int]string{1: "S-1-5-21-1-2-3-2001", 2: "S-1-5-21-1-2-3-2002"} {
+		sids[slot], _ = windows.StringToSid(s)
+	}
+	if err := writeSIDRecord(dir, sids); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := readSIDRecord(dir)
+	if err != nil || !rec[1].Equals(sids[1]) || !rec[2].Equals(sids[2]) {
+		t.Fatalf("readSIDRecord: %v, %v", rec, err)
+	}
+	if err := checkSIDRecord(dir, sids); err != nil {
+		t.Errorf("the same SIDs: %v", err)
+	}
+	other, _ := windows.StringToSid("S-1-5-21-1-2-3-2009")
+	if err := checkSIDRecord(dir, map[int]*windows.SID{1: sids[1], 2: other}); err == nil || !strings.Contains(err.Error(), "not this install's account") {
+		t.Errorf("a SID changed: %v", err)
+	}
+	for name, c := range map[string]struct{ body, sddl, want string }{
+		"Everyone may write": {"1 S-1-5-21-1-2-3-2001\n2 S-1-5-21-1-2-3-2002\n", "O:BAD:P(A;;FA;;;BA)(A;;FW;;;WD)", "lets S-1-1-0 change it"},
+		"one slot":           {"1 S-1-5-21-1-2-3-2001\n", recordSDDL, "not of its form"},
+		"a bad SID":          {"1 S-1-5-21-1-2-3-2001\n2 nonsense\n", recordSDDL, "not of its form"},
+		"a slot twice":       {"1 S-1-5-21-1-2-3-2001\n1 S-1-5-21-1-2-3-2002\n", recordSDDL, "not of its form"},
+	} {
+		d := t.TempDir()
+		if err := writeNewWithAccess(filepath.Join(d, sidRecordName), []byte(c.body), c.sddl); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readSIDRecord(d); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// fakeUpgrade is fakeUninstall's world with the upgrade's own seams.
+type fakeUpgrade struct {
+	*fakeUninstall
+	src                                                   string
+	checkMember                                           func(Member) error
+	record                                                map[int]*windows.SID
+	recordErr, problemsErr, denyAddErr, sendErr, startErr error
+	passwordErrSlot                                       int
+	problems                                              []string
+	stopEndErr                                            error
+	tt                                                    *testing.T
+}
+
+func newFakeUpgrade(t *testing.T) *fakeUpgrade {
+	t.Helper()
+	useTestFileSDDL(t)
+	f := &fakeUpgrade{fakeUninstall: newFakeUninstall(t), tt: t}
+	f.record = f.sids
+	f.src = t.TempDir()
+	writeFiles(t, f.src, map[string]string{programName: "new program", launcherName: "new launcher"})
+	logf := func(format string, a ...any) { f.log = append(f.log, fmt.Sprintf(format, a...)) }
+	{
+		b, c, d, e := memberLookup, readConfig, runnerProblems, runnerNewPassword
+		g, h, i, j, k := recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken
+		l, m, n, o, q := taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite
+		r := serviceDisabledNow
+		t.Cleanup(func() {
+			memberLookup, readConfig, runnerProblems, runnerNewPassword = b, c, d, e
+			recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken = g, h, i, j, k
+			taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite = l, m, n, o, q
+			serviceDisabledNow = r
+		})
+	}
+	f.checkMember = func(Member) error { logf("member"); return nil }
+	readConfig = func(string) (channel.ServiceConfig, error) {
+		return channel.ServiceConfig{Member: "S-1-5-21-1-2-3-1001"}, nil
+	}
+	memberLookup = func(s string) (Member, error) { return Member{Name: `PC\agent`, SID: s}, nil }
+	adminOnlyAncestors = func(string) error { return nil }
+	adminOnlyFolders = func(string) error { logf("folders"); return nil }
+	sourceCheck = func(string) error { return nil }
+	runnerProblems = func(string) ([]string, error) { return f.problems, f.problemsErr }
+	recordRead = func(string) (map[int]*windows.SID, error) {
+		if f.recordErr != nil {
+			return nil, f.recordErr
+		}
+		return f.record, nil
+	}
+	recordWrite = func(_ string, s map[int]*windows.SID) error {
+		logf("record")
+		f.record, f.recordErr = s, nil
+		return nil
+	}
+	holdWrite = func(path string) (bool, error) {
+		logf("hold")
+		if _, err := os.Lstat(path); err == nil {
+			return false, nil
+		}
+		return true, os.WriteFile(path, []byte("x"), 0o644)
+	}
+	serviceDisabledNow = func(string) (bool, error) { return f.disabled, nil }
+	runnerNewPassword = func(_ string, slot int, sid *windows.SID) ([]byte, error) {
+		logf("password %d", slot)
+		if !sid.Equals(f.sids[slot]) {
+			t.Errorf("slot %d: a password for %s", slot, sid)
+		}
+		if slot == f.passwordErrSlot {
+			return nil, errors.New("the policy refused it")
+		}
+		return []byte("Aa1!-test"), nil
+	}
+	runnerToken = func(string, int, []byte) (windows.Token, error) { return 0, nil }
+	taskDenyAdd = func(sid *windows.SID, _ windows.Token) error {
+		for slot, s := range f.sids {
+			if s.Equals(sid) {
+				logf("deny %d", slot)
+			}
+		}
+		return f.denyAddErr
+	}
+	serviceStart = func(in *Installed, _ windows.Handle) error {
+		logf("start")
+		if in.Config != f.cfg {
+			t.Errorf("started with the configuration %s", in.Config)
+		}
+		if !f.disabled && f.startErr == nil {
+			// The new program runs: the files in place are the new ones.
+			want, _ := os.ReadFile(filepath.Join(f.src, programName))
+			if b, _ := os.ReadFile(filepath.Join(f.pf, "VettID", "work", programName)); string(b) != string(want) {
+				t.Errorf("started with %q in place, not %q", b, want)
+			}
+		}
+		return f.startErr
+	}
+	serviceStop = func(string) error { logf("end"); return f.stopEndErr }
+	return f
+}
+
+func (f *fakeUpgrade) upgrade() (Upgraded, error) {
+	return Upgrade(UpgradeOptions{Name: "work", Program: filepath.Join(f.src, programName), CheckMember: f.checkMember,
+		SendRunners: func(_ string, pws [][]byte) (string, error) {
+			f.log = append(f.log, fmt.Sprintf("handover %d", len(pws)))
+			if _, err := os.Lstat(f.hold()); err != nil {
+				f.t().Errorf("the hand-over without the hold: %v", err)
+			}
+			return "", f.sendErr
+		}})
+}
+
+func (f *fakeUpgrade) t() *testing.T { return f.tt }
+
+func (f *fakeUpgrade) hold() string {
+	return filepath.Join(f.pf, "VettID", "work", channel.UpgradeHoldName)
+}
+
+func (f *fakeUpgrade) programIs(t *testing.T, want string) {
+	t.Helper()
+	fileIs(t, filepath.Join(f.pf, "VettID", "work", programName), want)
+}
+
+func (f *fakeUpgrade) holdIs(t *testing.T, there bool) {
+	t.Helper()
+	_, err := os.Lstat(f.hold())
+	if (err == nil) != there {
+		t.Errorf("the hold: there %v, want %v (%v)", err == nil, there, err)
+	}
+}
+
+// The upgrade's order: the checks, the hold, the stop and the sweep, the
+// files, the new program's start, each run account's new password and
+// entries, the hand-over, the service stopped and the hold removed.
+func TestUpgradeOrder(t *testing.T) {
+	f := newFakeUpgrade(t)
+	u, err := f.upgrade()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "lock check member folders hold disable stop sweep 2 folders enable start password 1 deny 1 password 2 deny 2 handover 2 end unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	f.programIs(t, "new program")
+	f.holdIs(t, false)
+	if len(u.Replaced) != 2 || u.Recorded || f.disabled {
+		t.Errorf("replaced %v, recorded %v, disabled %v", u.Replaced, u.Recorded, f.disabled)
+	}
+	gone(t, filepath.Join(f.pf, "VettID", "work", programName+".old"))
+}
+
+// Each check stops the upgrade before anything is changed: no hold, the
+// start as it was, the program as it was.
+func TestUpgradeChecks(t *testing.T) {
+	other, _ := windows.StringToSid("S-1-5-21-1-2-3-2009")
+	for name, c := range map[string]struct {
+		set  func(f *fakeUpgrade)
+		want string
+	}{
+		"no service":      {func(f *fakeUpgrade) { f.exists = false }, "the pairing is not installed"},
+		"the member":      {func(f *fakeUpgrade) { f.checkMember = func(Member) error { return ErrAdministrator } }, "no longer passes install's checks"},
+		"not install's":   {func(f *fakeUpgrade) { f.checkErr = errors.New("another program") }, "not as install makes it"},
+		"a run account":   {func(f *fakeUpgrade) { f.problems = []string{"its password expires"} }, "its password expires"},
+		"no run account":  {func(f *fakeUpgrade) { delete(f.sids, 2) }, "is not there"},
+		"another SID":     {func(f *fakeUpgrade) { f.record = map[int]*windows.SID{1: f.sids[1], 2: other} }, "not this install's account"},
+		"a bad record":    {func(f *fakeUpgrade) { f.recordErr = errors.New("it lets S-1-1-0 change it") }, "lets S-1-1-0"},
+		"the same folder": {func(f *fakeUpgrade) { f.src = filepath.Join(f.pf, "VettID", "work") }, "is the installed program"},
+		"the source folder": {func(f *fakeUpgrade) {
+			sourceCheck = func(string) error { return errors.New("Users may add files to it") }
+		}, "only an administrator can change"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeUpgrade(t)
+			c.set(f)
+			_, err := f.upgrade()
+			if !errors.Is(err, ErrUpgradeStopped) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("Upgrade: %v", err)
+			}
+			if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "disable") {
+				t.Errorf("steps: %s", got)
+			}
+			f.programIs(t, "x")
+			f.holdIs(t, false)
+		})
+	}
+}
+
+// A stop at the stop or the sweep changed nothing: the hold is removed
+// and the start set back.
+func TestUpgradeStopsAfterHold(t *testing.T) {
+	for name, set := range map[string]func(f *fakeUpgrade){
+		"the stop":  func(f *fakeUpgrade) { f.stopErr = errors.New("still running") },
+		"the sweep": func(f *fakeUpgrade) { f.sweepErr = errors.New("process 7") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeUpgrade(t)
+			set(f)
+			if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
+				t.Errorf("Upgrade: %v", err)
+			}
+			f.holdIs(t, false)
+			f.programIs(t, "x")
+			if f.disabled {
+				t.Error("the start was left disabled")
+			}
+		})
+	}
+}
+
+// An install from before the record gets it, after its run accounts pass
+// the other checks.
+func TestUpgradeRecords(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.recordErr = errNoRecord
+	u, err := f.upgrade()
+	if err != nil || !u.Recorded {
+		t.Fatalf("Upgrade: %v, recorded %v", err, u.Recorded)
+	}
+	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock check member folders record hold disable stop") {
+		t.Errorf("steps: %s", got)
+	}
+	f = newFakeUpgrade(t)
+	f.recordErr, f.problems = errNoRecord, []string{"it is disabled"}
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || strings.Contains(strings.Join(f.log, " "), "record") {
+		t.Errorf("a run account wrong: %v, steps %v", err, f.log)
+	}
+}
+
+// A new program that does not start: stopped (by the start itself), the
+// start disabled, the old files put back, the hold removed, the start set
+// back; no password is changed.
+func TestUpgradeNoStart(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.startErr = errors.New("the service did not respond")
+	_, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeNoStart) || !strings.Contains(err.Error(), "did not respond") || !strings.Contains(err.Error(), "the old files were put back") {
+		t.Errorf("Upgrade: %v", err)
+	}
+	want := "lock check member folders hold disable stop sweep 2 folders enable start disable enable unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	f.programIs(t, "x")
+	f.holdIs(t, false)
+
+	// One that may still run: nothing is put back, the start stays
+	// disabled and the hold stays.
+	f = newFakeUpgrade(t)
+	f.startErr = &keepError{err: errors.New("it did not start"), why: "it could not be confirmed stopped"}
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeHalf) {
+		t.Errorf("not confirmed stopped: %v", err)
+	}
+	f.holdIs(t, true)
+	if !f.disabled {
+		t.Error("the start was set back")
+	}
+}
+
+// Old files that can't be put back: half, the start disabled, the hold
+// kept, and the error never says the old ones are back.
+func TestUpgradeHalf(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.startErr = errors.New("it did not start")
+	dir := filepath.Join(f.pf, "VettID", "work")
+	// The program's .old is held open without delete sharing: it can't
+	// be renamed back.
+	p, _ := windows.UTF16PtrFromString(filepath.Join(dir, programName+".old"))
+	serviceStartReal := serviceStart
+	serviceStart = func(in *Installed, h windows.Handle) error {
+		hh, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { windows.CloseHandle(hh) })
+		return serviceStartReal(in, h)
+	}
+	_, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeHalf) || strings.Contains(err.Error(), "the old files were put back") {
+		t.Errorf("Upgrade: %v", err)
+	}
+	f.holdIs(t, true)
+	if !f.disabled {
+		t.Error("the start was set back after a failed put-back")
+	}
+}
+
+// After the new program runs, a failure keeps the files and the hold,
+// with runs held or not known, and the service is stopped: before the
+// first password, between the slots, at the entries, and at the
+// hand-over.
+func TestUpgradeRunsHeld(t *testing.T) {
+	for name, c := range map[string]struct {
+		set  func(f *fakeUpgrade)
+		is   error
+		want string
+	}{
+		"slot 1's password": {func(f *fakeUpgrade) { f.passwordErrSlot = 1 }, ErrUpgradeRunsHeld, "the policy refused it"},
+		"slot 2's password": {func(f *fakeUpgrade) { f.passwordErrSlot = 2 }, ErrUpgradeRunsHeld, "the policy refused it"},
+		"the entries":       {func(f *fakeUpgrade) { f.denyAddErr = errors.New("a task file refused") }, ErrUpgradeRunsHeld, "a task file refused"},
+		"a hold kept":       {func(f *fakeUpgrade) { f.sendErr = fmt.Errorf("%w: slot 1", ErrTasksStillHeld) }, ErrTasksStillHeld, "kept its hold"},
+		"not stored":        {func(f *fakeUpgrade) { f.sendErr = errors.New("refused") }, ErrUpgradeRunsHeld, "did not store"},
+		"a lost answer":     {func(f *fakeUpgrade) { f.sendErr = fmt.Errorf("%w: reading its answer", ErrHandOverNoAnswer) }, ErrUpgradeUnknown, "reading its answer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeUpgrade(t)
+			c.set(f)
+			_, err := f.upgrade()
+			if !errors.Is(err, c.is) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("Upgrade: %v", err)
+			}
+			if errors.Is(err, ErrUpgradeUnknown) && errors.Is(err, ErrUpgradeRunsHeld) {
+				t.Errorf("a lost answer reported as held: %v", err)
+			}
+			f.programIs(t, "new program")
+			f.holdIs(t, true)
+			got := strings.Join(f.log, " ")
+			if !strings.HasSuffix(got, "end unlock") || f.disabled {
+				t.Errorf("steps: %s (disabled %v)", got, f.disabled)
+			}
+		})
+	}
+	// A rerun after a hold kept goes through and removes the hold: the
+	// hold already there is taken over.
+	f := newFakeUpgrade(t)
+	f.denyAddErr = errors.New("a task file refused")
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) {
+		t.Fatal(err)
+	}
+	f.log, f.denyAddErr = nil, nil
+	writeFiles(t, f.src, map[string]string{programName: "newer program", launcherName: "newer launcher"})
+	if _, err := f.upgrade(); err != nil {
+		t.Fatalf("rerun: %v", err)
+	}
+	f.programIs(t, "newer program")
+	f.holdIs(t, false)
+}
+
+// An .old left in use by an earlier upgrade (a program of it still
+// running, which can't be deleted but can be renamed) is moved aside,
+// not a stop.
+func TestSettleOldInUse(t *testing.T) {
+	useTestFileSDDL(t)
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{programName: "current"})
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, programName+".old")
+	b, err := os.ReadFile(filepath.Join(sys, "ping.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(old, "-n", "30", "127.0.0.1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	if err := os.Remove(old); err == nil {
+		t.Skip("a running program's file could be deleted here")
+	}
+	swapped, err := swapFiles(dir, map[string][]byte{programName: []byte("new")})
+	if err != nil || len(swapped) != 1 {
+		t.Fatalf("swapFiles: %v, %v", swapped, err)
+	}
+	fileIs(t, filepath.Join(dir, programName), "new")
+	fileIs(t, old, "current")
+	m, _ := filepath.Glob(old + "-*")
+	if len(m) != 1 {
+		t.Errorf("moved aside: %v", m)
+	}
+}
+
+// An inherited hold stays: upgrade 1 fails after the passwords (hold
+// kept), upgrade 2 stops early, and neither the hold nor a start the
+// earlier attempt left disabled is undone; upgrade 3 succeeds and clears
+// both.
+func TestUpgradeInheritedHold(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.denyAddErr = errors.New("a task file refused")
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) {
+		t.Fatal(err)
+	}
+	f.holdIs(t, true)
+	f.log, f.denyAddErr, f.sweepErr = nil, nil, errors.New("process 7")
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
+		t.Fatal(err)
+	}
+	f.holdIs(t, true)
+
+	// Found disabled (by a half-done earlier attempt): a stop leaves it so.
+	f.disabled = true
+	f.log = nil
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
+		t.Fatal(err)
+	}
+	if !f.disabled || strings.Contains(strings.Join(f.log, " "), "enable") {
+		t.Errorf("a start found disabled was set back: steps %v", f.log)
+	}
+	f.holdIs(t, true)
+
+	f.log, f.sweepErr = nil, nil
+	if _, err := f.upgrade(); err != nil {
+		t.Fatal(err)
+	}
+	f.holdIs(t, false)
+	if f.disabled {
+		t.Error("the start stays disabled after a success")
+	}
+}
+
+// A file whose new version can't be published after the old one was
+// moved aside, and whose old one can't be put back, is half: the start
+// stays disabled and the hold stays.
+func TestUpgradePublishHalf(t *testing.T) {
+	f := newFakeUpgrade(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	// A folder in the program's place once it is moved aside: the new one
+	// can't be renamed in, and the old one can't be renamed back.
+	origRename := renameHook
+	t.Cleanup(func() { renameHook = origRename })
+	renameHook = func(from, to string) {
+		if strings.HasSuffix(from, programName) && strings.HasSuffix(to, ".old") {
+			if err := os.MkdirAll(filepath.Join(dir, programName, "x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeHalf) {
+		t.Errorf("Upgrade: %v", err)
+	}
+	f.holdIs(t, true)
+	if !f.disabled {
+		t.Error("the start was set back")
+	}
+}

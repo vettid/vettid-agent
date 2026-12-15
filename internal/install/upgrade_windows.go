@@ -1,0 +1,699 @@
+//go:build windows
+
+package install
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runner"
+)
+
+// UpgradeOptions is what Upgrade needs: the pairing's name, and the new
+// program (the launcher is beside it).
+type UpgradeOptions struct {
+	Name    string
+	Program string
+	// SendRunners hands the run accounts' new passwords to the service,
+	// asking it to end a hold on runs once its own check passes.
+	SendRunners func(n string, pws [][]byte) (string, error)
+	// CheckMember is the member's checks, as for Install the caller's
+	// (nil: CheckMember).
+	CheckMember func(Member) error
+}
+
+// Upgraded is what Upgrade did.
+type Upgraded struct {
+	Service    string
+	ProgramDir string
+	// Replaced lists the files put in place.
+	Replaced []string
+	// Later lists the old files Windows removes at the next restart (in
+	// use, by a member's stub still running the old program).
+	Later []string
+	// Ended counts the run accounts' processes ended.
+	Ended int
+	// Recorded: the record of the run accounts' SIDs was written now (an
+	// install from before it).
+	Recorded bool
+	// Note says what else the person should know.
+	Note string
+}
+
+// The upgrade's outcomes other than success. Each wraps the inner error,
+// which stays matchable.
+var (
+	// ErrUpgradeStopped: the upgrade stopped before it changed anything,
+	// or put back what it changed; the connector is as it was.
+	ErrUpgradeStopped = errors.New("the connector was not upgraded")
+	// ErrUpgradeHalf: the upgrade changed the program files and could not
+	// put them all back, or could not confirm the service stopped to do
+	// so; the service's start stays disabled and runs stay held. The
+	// error names what is where.
+	ErrUpgradeHalf = errors.New("the connector's upgrade failed part way")
+	// ErrUpgradeNoStart: the new program did not start as the service; the
+	// old files were put back, and the connector is as it was.
+	ErrUpgradeNoStart = errors.New("the new program does not start as the connector's service")
+	// ErrUpgradeRunsHeld: the new program is in place and starts, but the
+	// run accounts' new passwords or scheduled-task entries are not, or
+	// the service kept a hold: runs stay held until upgrade is run again.
+	ErrUpgradeRunsHeld = errors.New("the connector was upgraded, but its runs stay held")
+	// ErrUpgradeUnknown: the service's answer to the hand-over was lost or
+	// uncertain, so whether it holds the new passwords is not known; runs
+	// stay held until upgrade is run again.
+	ErrUpgradeUnknown = errors.New("the connector was upgraded, but whether the service holds the run accounts' new passwords is not known")
+)
+
+// ErrTasksStillHeld: the runner passwords were stored, but the service
+// kept its hold on runs: its own check of the run accounts' scheduled-task
+// entries did not pass.
+var ErrTasksStillHeld = errors.New("runs stay held")
+
+// Test seams for the upgrade, the real calls outside tests.
+var (
+	memberLookup   = lookupMember
+	readConfig     = channel.ReadServiceConfig
+	runnerProblems = func(name string) ([]string, error) {
+		r, err := runner.Check(name)
+		if err != nil {
+			return nil, err
+		}
+		return r.Problems(), nil
+	}
+	recordRead  = readSIDRecord
+	recordWrite = writeSIDRecord
+	// programFileSDDL is the access the new program files are written
+	// with, and holdSDDL the upgrade's hold's.
+	programFileSDDL    = ownedByAdministrators
+	holdSDDL           = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
+	runnerNewPassword  = runner.SetNewPassword
+	holdWrite          = writeHold
+	serviceDisabledNow = realServiceDisabledNow
+	// sourceCheck checks the folder the new program is read from.
+	sourceCheck = func(dir string) error { return adminOnlyFolders(dir) }
+)
+
+// Upgrade replaces pairing o.Name's program files with o.Program and the
+// launcher beside it, the state staying (AGENT-PLAN A5.5): `install
+// --upgrade`. Under the install lock, in this order:
+//
+//  1. checks, with nothing changed if one fails: the service is the one
+//     install makes, its configuration reads and its member passes the
+//     member checks again, the program folder and the folders above it
+//     are ones only an administrator can change, the run accounts are as
+//     specified with the SIDs install recorded, and the new program and
+//     launcher are read, without following a link, from a folder only an
+//     administrator can change;
+//  2. the upgrade's hold on runs written (channel.UpgradeHoldSuffix): the
+//     service starts no run while it is there, across restarts;
+//  3. the service's start disabled (so the member's agent can't start it
+//     part way), the service stopped and confirmed stopped, and the run
+//     accounts' processes ended;
+//  4. each file written beside the old one and renamed over it, the old
+//     one kept; the files in place and the folder's lists checked again;
+//  5. the start set back to on demand and the new program started as the
+//     service: if it doesn't run, it is stopped, the old files are put
+//     back (ErrUpgradeNoStart), and nothing else has changed; once it
+//     runs, the old files are removed;
+//  6. each run account given a new password, signed on as a batch job
+//     with it, and its scheduled-task entries walked again with that
+//     logon's token (the lead's call a1);
+//  7. the new pair handed to the running service with the entries
+//     restored (it ends a hold of its own only on its own check of them),
+//     and the service stopped; the new pair takes effect at its next
+//     start;
+//  8. the upgrade's hold removed.
+//
+// A stop at 1 to 4 puts back what was changed and removes the hold
+// (ErrUpgradeStopped); one that can't put the files back keeps the start
+// disabled and the hold (ErrUpgradeHalf). A failure at 6 or 7 keeps the
+// hold (ErrUpgradeRunsHeld; ErrUpgradeUnknown for a lost answer). An
+// install from before the record of the run accounts' SIDs gets it at 1,
+// once its run accounts pass the other checks.
+func Upgrade(o UpgradeOptions) (Upgraded, error) {
+	u := Upgraded{Service: channel.ServiceName(o.Name)}
+	stop := func(format string, a ...any) (Upgraded, error) {
+		return u, fmt.Errorf("%w: "+format, append([]any{ErrUpgradeStopped}, a...)...)
+	}
+	if !channel.ValidName(o.Name) {
+		return stop("%q is not a pairing's name", o.Name)
+	}
+	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
+	if err != nil {
+		return stop("the Program Files folder: %v", err)
+	}
+	u.ProgramDir = filepath.Join(pf, "VettID", o.Name)
+	cfg, err := configPath(o.Name)
+	if err != nil {
+		return stop("the configuration file's path: %v", err)
+	}
+	// An install is there to upgrade: the lock's folder is not made.
+	unlock, err := installLock(filepath.Dir(filepath.Dir(cfg)), false)
+	if err != nil {
+		return stop("%v", err)
+	}
+	err = upgradeLocked(o, cfg, &u)
+	if uerr := unlock(false); uerr != nil {
+		u.Note = joinNote(u.Note, fmt.Sprintf("The install lock could not be released (%v).", uerr))
+	}
+	return u, err
+}
+
+func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
+	n := o.Name
+	stop := func(format string, a ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{ErrUpgradeStopped}, a...)...)
+	}
+
+	// 1. The checks.
+	exists, err := serviceExists(u.Service)
+	switch {
+	case err != nil:
+		return stop("whether the service %s is there could not be read: %w", u.Service, err)
+	case !exists:
+		return stop("the service %s is not there: the pairing is not installed", u.Service)
+	}
+	if err := serviceCheck(u.Service, n); err != nil {
+		return stop("the service %s is not as install makes it (%w), so nothing was touched", u.Service, err)
+	}
+	c, err := readConfig(n)
+	if err != nil {
+		return stop("the configuration file could not be read: %w", err)
+	}
+	m, err := memberLookup(c.Member)
+	if err != nil {
+		return stop("the member account %s could not be looked up: %w", c.Member, err)
+	}
+	check := o.CheckMember
+	if check == nil {
+		check = CheckMember
+	}
+	if err := check(m); err != nil {
+		return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, err)
+	}
+	vettidPF := filepath.Dir(u.ProgramDir)
+	for _, d := range []string{vettidPF, u.ProgramDir} {
+		if err := notLink(d); err != nil {
+			return stop("the program folder: %w", err)
+		}
+	}
+	if err := adminOnlyAncestors(filepath.Dir(vettidPF)); err != nil {
+		return stop("a folder above the program: %w", err)
+	}
+	if err := adminOnlyFolders(u.ProgramDir); err != nil {
+		return stop("the program folder: %w", err)
+	}
+	sids := map[int]*windows.SID{}
+	for slot := 1; slot <= runner.Slots; slot++ {
+		name, err := runner.Name(n, slot)
+		if err != nil {
+			return stop("%w", err)
+		}
+		sid, ok, err := runnerLocalSID(n, slot)
+		switch {
+		case err != nil:
+			return stop("the run account %s could not be looked up: %w", name, err)
+		case !ok:
+			return stop("the run account %s is not there", name)
+		}
+		sids[slot] = sid
+		p, err := runnerProblems(name)
+		if err != nil {
+			return stop("the run account %s could not be checked: %w", name, err)
+		}
+		if len(p) > 0 {
+			return stop("the run account %s is not as install makes it: %s", name, strings.Join(p, "; "))
+		}
+	}
+	files, err := newFiles(o.Program, u.ProgramDir)
+	if err != nil {
+		return stop("%w", err)
+	}
+	if o.SendRunners == nil {
+		return stop("no way to hand the service the new passwords")
+	}
+	switch err := checkSIDRecord(u.ProgramDir, sids); {
+	case errors.Is(err, errNoRecord):
+		if err := recordWrite(u.ProgramDir, sids); err != nil {
+			return stop("writing the record of the run accounts' SIDs: %w", err)
+		}
+		u.Recorded = true
+	case err != nil:
+		return stop("%w", err)
+	}
+
+	// 2. The hold on runs, in the program folder: written by this attempt,
+	// or kept from an earlier one that stopped part way. It is removed on
+	// success; on a stop that changed nothing (or put it all back), only
+	// if this attempt wrote it.
+	hold := filepath.Join(u.ProgramDir, channel.UpgradeHoldName)
+	created, err := holdWrite(hold)
+	if err != nil {
+		return stop("the upgrade's hold on runs %s: %w", hold, err)
+	}
+	keepHold := true
+	defer func() {
+		if keepHold {
+			return
+		}
+		if herr := removeIfThere(hold); herr != nil {
+			err = errors.Join(err, fmt.Errorf("%w: the upgrade's hold on runs %s could not be removed, so runs stay held: %w", ErrUpgradeRunsHeld, hold, herr))
+		}
+	}()
+	release := func(e error) error {
+		if created {
+			keepHold = false
+		}
+		return e
+	}
+
+	// 3. The service not to be started part way, stopped, and the runs'
+	// processes ended. Its start is set to on demand at 5, and as the
+	// upgrade returns: on success; on a failure, as it was found (one an
+	// earlier attempt left disabled stays so); never when the files are
+	// left half.
+	wasDisabled, err := serviceDisabledNow(u.Service)
+	if err != nil {
+		return release(stop("the service's start could not be read (%w)", err))
+	}
+	if err := serviceDisable(u.Service); err != nil {
+		return release(stop("the service's start could not be disabled (%w)", err))
+	}
+	keepDisabled, disabled := false, true
+	enable := func() error {
+		if !disabled {
+			return nil
+		}
+		if _, err := serviceEnable(u.Service); err != nil {
+			return fmt.Errorf("the service's start, disabled for the upgrade, could not be set back to on demand, so the agent can't start it (%w)", err)
+		}
+		disabled = false
+		return nil
+	}
+	defer func() {
+		if keepDisabled {
+			return
+		}
+		if err != nil && wasDisabled {
+			if !disabled {
+				if derr := serviceDisable(u.Service); derr != nil {
+					err = errors.Join(err, fmt.Errorf("the service's start, disabled before this upgrade, could not be disabled again: %w", derr))
+				}
+			}
+			return
+		}
+		if eerr := enable(); eerr != nil {
+			err = errors.Join(err, eerr)
+		}
+	}()
+	if err := serviceStopConfirm(u.Service); err != nil {
+		return release(stop("the service could not be confirmed stopped (%w)", err))
+	}
+	ended, err := sweepRunners(u.Service, sids)
+	u.Ended = ended
+	if err != nil {
+		return release(stop("the run accounts' processes could not all be confirmed ended (%w)", err))
+	}
+
+	// 4. The files, then what is in place checked again.
+	swapped, err := swapFiles(u.ProgramDir, files)
+	if err == nil {
+		err = checkPlaced(u.ProgramDir, files)
+	}
+	putBack := func(why error, outcome error) error {
+		if rerr := unswap(u.ProgramDir, swapped); rerr != nil {
+			keepDisabled = true
+			return fmt.Errorf("%w: %w; and putting the old files back failed, so the files named may be the new or the old version: %v", ErrUpgradeHalf, why, rerr)
+		}
+		return release(fmt.Errorf("%w: %w; the old files were put back", outcome, why))
+	}
+	if err != nil {
+		return putBack(err, ErrUpgradeStopped)
+	}
+
+	// 5. The new program's first start; the old files are kept until it
+	// runs.
+	if err := enable(); err != nil {
+		return putBack(err, ErrUpgradeStopped)
+	}
+	in := &Installed{Service: u.Service, ProgramDir: u.ProgramDir, Program: filepath.Join(u.ProgramDir, programName), Config: cfg}
+	if err := serviceStart(in, 0); err != nil {
+		var keep *keepError
+		if errors.As(err, &keep) {
+			// It may still run the new files: they are not swapped back.
+			keepDisabled = true
+			if derr := serviceDisable(u.Service); derr != nil {
+				err = errors.Join(err, derr)
+			}
+			return fmt.Errorf("%w: the new program did not start as the service, and it could not be confirmed stopped to put the old files back: %w", ErrUpgradeHalf, err)
+		}
+		if derr := serviceDisable(u.Service); derr != nil {
+			keepDisabled = true
+			return fmt.Errorf("%w: the new program did not start as the service (%w), and the start could not be disabled again to put the old files back: %v", ErrUpgradeHalf, err, derr)
+		}
+		disabled = true
+		return putBack(err, ErrUpgradeNoStart)
+	}
+	for _, name := range swapped {
+		u.Replaced = append(u.Replaced, filepath.Join(u.ProgramDir, strings.TrimPrefix(name, "+")))
+	}
+	u.Later = dropOld(u.ProgramDir, swapped)
+
+	// From here the service runs the new program: it is stopped as the
+	// upgrade returns, and the hold stays unless all of 6 and 7 pass.
+	defer func() {
+		if serr := serviceStop(u.Service); serr != nil {
+			u.Note = joinNote(u.Note, fmt.Sprintf("The service could not be stopped after the hand-over (%v); it stops itself when idle, and what was stored takes effect when it next starts.", serr))
+		}
+	}()
+	held := func(format string, a ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{ErrUpgradeRunsHeld}, a...)...)
+	}
+
+	// 6. New passwords, and the entries walked again with each new
+	// logon's token.
+	var pws [][]byte
+	defer func() {
+		for _, pw := range pws {
+			clear(pw)
+		}
+	}()
+	for slot := 1; slot <= runner.Slots; slot++ {
+		name, _ := runner.Name(n, slot)
+		pw, err := runnerNewPassword(n, slot, sids[slot])
+		if err != nil {
+			return held("a new password for the run account %s: %w", name, err)
+		}
+		pws = append(pws, pw)
+		tok, err := runnerToken(n, slot, pw)
+		if err != nil {
+			return held("the run account %s could not sign in as a batch job with its new password, as each run does (a policy of this computer may deny it): %w", name, err)
+		}
+		err = taskDenyAdd(sids[slot], tok)
+		tok.Close()
+		if err != nil {
+			return held("the scheduled-task deny entries for the run account %s: %w", name, err)
+		}
+	}
+
+	// 7. The hand-over. A lost or uncertain answer is not known: the old
+	// pair is stored too, so asking whether a pair is stored proves
+	// nothing.
+	answer, err := o.SendRunners(n, pws)
+	switch {
+	case errors.Is(err, ErrHandOverNoAnswer):
+		return fmt.Errorf("%w: %w", ErrUpgradeUnknown, err)
+	case errors.Is(err, ErrTasksStillHeld):
+		return held("the service stored the new passwords but kept its hold on runs: %w", err)
+	case err != nil:
+		return held("the service did not store the new passwords: %w", err)
+	}
+	_ = answer
+
+	// 8. The hold removed (by the deferred release).
+	keepHold = false
+	return nil
+}
+
+// writeHold writes the upgrade's hold and says it did, or finds one kept
+// from an earlier upgrade that stopped part way (then checked as the
+// record is).
+func writeHold(path string) (bool, error) {
+	err := writeNewWithAccess(path, []byte("an upgrade of this pairing is under way\n"), holdSDDL)
+	if !errors.Is(err, windows.ERROR_FILE_EXISTS) {
+		return err == nil, err
+	}
+	h, err := openNoLink(path)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(h)
+	return false, adminOnlyFile(h)
+}
+
+// realServiceDisabledNow says whether the service's start is disabled.
+func realServiceDisabledNow(name string) (bool, error) {
+	var disabled bool
+	err := openService(name, windows.SERVICE_QUERY_CONFIG, func(h windows.Handle) error {
+		c, err := (&mgr.Service{Name: name, Handle: h}).Config()
+		if err != nil {
+			return fmt.Errorf("reading its configuration: %w", err)
+		}
+		disabled = c.StartType == mgr.StartDisabled
+		return nil
+	})
+	return disabled, err
+}
+
+// lookupMember names the account of sid s.
+func lookupMember(s string) (Member, error) {
+	sid, err := windows.StringToSid(s)
+	if err != nil {
+		return Member{}, err
+	}
+	acct, domain, _, err := sid.LookupAccount("")
+	if err != nil {
+		return Member{}, err
+	}
+	return Member{Name: domain + `\` + acct, SID: s}, nil
+}
+
+// newFiles reads the new program and its launcher, each by a handle that
+// is not a link, from a folder only an administrator can change
+// (sourceCheck, as install's program folder is checked). The program must
+// not be the installed one, and a launcher installed must have a new one
+// beside the program: the two are one version (chosen; not in the spec).
+func newFiles(program, dir string) (map[string][]byte, error) {
+	src, err := filepath.Abs(program)
+	if err != nil {
+		return nil, err
+	}
+	srcDir := filepath.Dir(src)
+	if strings.EqualFold(filepath.Clean(srcDir), filepath.Clean(dir)) {
+		return nil, fmt.Errorf("%s is the installed program: run the new version's vettid-agent", src)
+	}
+	if err := sourceCheck(srcDir); err != nil {
+		return nil, fmt.Errorf("the new program's folder %s must be one only an administrator can change, so that what is read from it is what an administrator put there: %w", srcDir, err)
+	}
+	b, err := readNoLink(src)
+	if err != nil {
+		return nil, fmt.Errorf("reading the program %s: %w", src, err)
+	}
+	files := map[string][]byte{programName: b}
+	l, err := readNoLink(filepath.Join(srcDir, launcherName))
+	switch {
+	case err == nil:
+		files[launcherName] = l
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("reading the launcher: %w", err)
+	default:
+		if _, err := os.Lstat(filepath.Join(dir, launcherName)); err == nil {
+			return nil, fmt.Errorf("the launcher is not beside %s, and the installed one would be left at the old version", src)
+		}
+	}
+	return files, nil
+}
+
+// openNoLink opens path to read, refusing a link (a reparse point) or a
+// folder.
+func openNoLink(path string) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		return 0, fmt.Errorf("%s: %w", path, os.ErrNotExist)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", path, err)
+	}
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%s: %w", path, err)
+	}
+	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%s is a link or a folder, not a plain file", path)
+	}
+	return h, nil
+}
+
+// readNoLink reads the plain file path through openNoLink's handle.
+func readNoLink(path string) ([]byte, error) {
+	h, err := openNoLink(path)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// checkPlaced checks what swapFiles put in dir: each file reads back as
+// written, and the folder and what is in it are still ones only an
+// administrator can change.
+func checkPlaced(dir string, files map[string][]byte) error {
+	for name, want := range files {
+		got, err := readNoLink(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("reading back %s: %w", name, err)
+		}
+		if !bytes.Equal(got, want) {
+			return fmt.Errorf("%s does not read back as written", filepath.Join(dir, name))
+		}
+	}
+	if err := adminOnlyFolders(dir); err != nil {
+		return fmt.Errorf("the program folder after the files were put in: %w", err)
+	}
+	return nil
+}
+
+// swapFiles puts each file in dir: written as <name>.new with access
+// only for administrators, the old one renamed to <name>.old, the new one
+// renamed in. It returns the names swapped, the one that failed not among
+// them (put back by swapFiles itself). Leftovers of an earlier upgrade
+// stopped part way are dealt with first.
+func swapFiles(dir string, files map[string][]byte) ([]string, error) {
+	var swapped []string
+	// Program first, then launcher: a fixed order for the tests and for
+	// what an error names.
+	for _, name := range []string{programName, launcherName} {
+		b, ok := files[name]
+		if !ok {
+			continue
+		}
+		cur := filepath.Join(dir, name)
+		nw, old := cur+".new", cur+".old"
+		if err := settleLeftovers(cur, nw, old); err != nil {
+			return swapped, err
+		}
+		if err := writeNewWithAccess(nw, b, programFileSDDL); err != nil {
+			return swapped, fmt.Errorf("writing %s: %w", nw, err)
+		}
+		had := true
+		if err := rename(cur, old); errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			had = false
+		} else if err != nil {
+			return swapped, withCleanup(fmt.Errorf("moving %s aside: %w", cur, err), removeIfThere(nw))
+		}
+		// Recorded before the new one goes in: from here unswap puts the
+		// old one back (or, for a launcher new to this install, removes
+		// what is there), and a put-back that fails counts as half.
+		if !had {
+			name = "+" + name
+		}
+		swapped = append(swapped, name)
+		if err := rename(nw, cur); err != nil {
+			return swapped, withCleanup(fmt.Errorf("putting %s in place: %w", cur, err), removeIfThere(nw))
+		}
+	}
+	return swapped, nil
+}
+
+// settleLeftovers finishes what an earlier upgrade stopped part way left:
+// an old file with no current one is put back, then any .new removed and
+// any .old removed, or, if it is in use (a stub of an older version still
+// running), moved aside under a fresh name and removed at the next
+// restart.
+func settleLeftovers(cur, nw, old string) error {
+	if _, err := os.Lstat(cur); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(old); err == nil {
+			if err := rename(old, cur); err != nil {
+				return fmt.Errorf("putting back %s, left by an earlier upgrade: %w", old, err)
+			}
+		}
+	}
+	if err := removeIfThere(nw); err != nil {
+		return fmt.Errorf("removing %s, left by an earlier upgrade: %w", nw, err)
+	}
+	err := removeIfThere(old)
+	if err == nil {
+		return nil
+	}
+	var r [4]byte
+	if _, rerr := rand.Read(r[:]); rerr != nil {
+		return fmt.Errorf("removing %s, left by an earlier upgrade: %w", old, err)
+	}
+	aside := old + "-" + hex.EncodeToString(r[:])
+	if merr := rename(old, aside); merr != nil {
+		return fmt.Errorf("removing %s, left by an earlier upgrade (%v), or moving it aside: %w", old, err, merr)
+	}
+	_ = removeAtRestart(aside)
+	return nil
+}
+
+// unswap puts back the files swapFiles replaced, last first.
+func unswap(dir string, swapped []string) error {
+	var errs []error
+	for i := len(swapped) - 1; i >= 0; i-- {
+		name, added := strings.CutPrefix(swapped[i], "+")
+		cur := filepath.Join(dir, name)
+		if added {
+			errs = append(errs, removeIfThere(cur))
+			continue
+		}
+		if err := renameOver(cur+".old", cur); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w (the old file is %s.old)", cur, err, cur))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// dropOld removes the old files once the new ones run; one in use (a
+// stub of the old version still running) is removed at the next restart,
+// and returned.
+func dropOld(dir string, swapped []string) []string {
+	var later []string
+	for _, s := range swapped {
+		if strings.HasPrefix(s, "+") {
+			continue
+		}
+		old := filepath.Join(dir, s) + ".old"
+		if err := removeIfThere(old); err != nil {
+			if removeAtRestart(old) == nil {
+				later = append(later, old)
+			}
+		}
+	}
+	return later
+}
+
+// renameHook, for tests, runs after each rename that succeeds.
+var renameHook = func(from, to string) {}
+
+// rename renames from to to, which must not be there, written through.
+func rename(from, to string) error {
+	err := move(from, to, 0)
+	if err == nil {
+		renameHook(from, to)
+	}
+	return err
+}
+
+// renameOver is rename, replacing to.
+func renameOver(from, to string) error { return move(from, to, windows.MOVEFILE_REPLACE_EXISTING) }
+
+func move(from, to string, flags uint32) error {
+	f, err := windows.UTF16PtrFromString(from)
+	if err != nil {
+		return err
+	}
+	t, err := windows.UTF16PtrFromString(to)
+	if err != nil {
+		return err
+	}
+	return windows.MoveFileEx(f, t, flags|windows.MOVEFILE_WRITE_THROUGH)
+}

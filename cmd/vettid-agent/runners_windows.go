@@ -25,6 +25,18 @@ const runnersWait = 30 * time.Second
 // The service is never started for this. It returns the service's
 // answer, which holds no password. The caller clears pws.
 func sendRunners(n string, pws [][]byte) (string, error) {
+	return sendRunnersRequest(n, channel.RunnersRequest{Runners: pws})
+}
+
+// sendRunnersRestored is sendRunners for an upgrade that has restored the
+// run accounts' scheduled-task entries: the service also ends a hold on
+// runs, once its own check of them passes. A hold it keeps is
+// installer.ErrTasksStillHeld, the passwords stored.
+func sendRunnersRestored(n string, pws [][]byte) (string, error) {
+	return sendRunnersRequest(n, channel.RunnersRequest{Runners: pws, TasksRestored: true})
+}
+
+func sendRunnersRequest(n string, req channel.RunnersRequest) (string, error) {
 	pipe, err := stubReadPipe(n)
 	if err != nil {
 		return "", err
@@ -46,7 +58,7 @@ func sendRunners(n string, pws [][]byte) (string, error) {
 	// From the write on, the service may have the passwords: a failure
 	// there is a lost answer, which the installer checks against the
 	// store (AGENT-PLAN A5.5, 0.1.32), never "not stored".
-	if err := channel.SendRunners(conn, channel.RunnersRequest{Runners: pws}); err != nil {
+	if err := channel.SendRunners(conn, req); err != nil {
 		return "", fmt.Errorf("%w: sending them: %w", installer.ErrHandOverNoAnswer, err)
 	}
 	var out bytes.Buffer
@@ -61,6 +73,8 @@ func sendRunners(n string, pws [][]byte) (string, error) {
 	case runnersMaybe:
 		// Written, durability unknown: asked again, as a lost answer is.
 		return answer, fmt.Errorf("%w: %s", installer.ErrHandOverNoAnswer, answer)
+	case runnersHeld:
+		return answer, fmt.Errorf("%w: %s", installer.ErrTasksStillHeld, answer)
 	}
 	return answer, fmt.Errorf("the service refused the runner passwords: %s", answer)
 }
