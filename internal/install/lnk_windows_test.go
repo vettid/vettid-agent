@@ -10,6 +10,21 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// longPath is path with every 8.3 short name expanded.
+func longPath(t *testing.T, path string) string {
+	t.Helper()
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetLongPathName(p, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 || int(n) > len(buf) {
+		t.Fatalf("the long name of %s: %v", path, err)
+	}
+	return windows.UTF16ToString(buf[:n])
+}
+
 // TestLinkShellReads has Windows' own shell (WScript.Shell) read a link
 // Link.Bytes wrote: its target, arguments, working folder and comment.
 func TestLinkShellReads(t *testing.T) {
@@ -21,7 +36,9 @@ func TestLinkShellReads(t *testing.T) {
 	if _, err := os.Stat(ps); err != nil {
 		t.Skipf("no Windows PowerShell: %v", err)
 	}
-	dir := t.TempDir()
+	// The folder's long name: the shell gives the target in that form, so
+	// a temporary folder under an 8.3 short name (as on CI) compares by it.
+	dir := longPath(t, t.TempDir())
 	target := filepath.Join(dir, "vettid-agent.exe")
 	if err := os.WriteFile(target, []byte("not a program"), 0o600); err != nil {
 		t.Fatal(err)
