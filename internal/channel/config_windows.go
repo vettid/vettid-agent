@@ -39,6 +39,15 @@ func ConfigPath(n string) (string, error) {
 	return filepath.Join(pd, "VettID", "agent", n+".json"), nil
 }
 
+// UpgradeHoldSuffix names the upgrade's hold on runs, beside a pairing's
+// configuration file and state folder in the agent folder: install
+// --upgrade writes <n>.upgrading before it changes anything, and removes
+// it only once the new runner passwords are stored and the service's own
+// checks passed. While it is there the service starts no run. Only an
+// administrator can write or remove it: the service's account may add
+// files to the agent folder, not remove them.
+const UpgradeHoldSuffix = ".upgrading"
+
 // ReadPipe returns pairing n's pipe name from its configuration file.
 // The stub reads only the name: the pairing's other settings are the
 // service's. The file must be one only an administrator can change

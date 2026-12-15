@@ -174,16 +174,19 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 }
 
 // checkRecorded is checkSIDRecord for pairing n's run accounts as they
-// are now. No record (an install from before it) passes; a program
-// folder that is not there, or is a link, passes here (uninstall deals
-// with it), and no record is read through a link.
+// are now. No record (an install from before it) and no program folder
+// pass; a record that can't be inspected (its folder can't be read, is a
+// link, or the record is not as written) refuses, so nothing is removed
+// by name that the record might say is another account.
 func checkRecorded(dir, n string) error {
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
+	} else if err != nil {
+		return fmt.Errorf("the program folder %s, which holds the record of the run accounts' SIDs, could not be read: %w", dir, err)
 	}
 	for _, d := range []string{filepath.Dir(dir), dir} {
-		if notLink(d) != nil {
-			return nil
+		if err := notLink(d); err != nil {
+			return fmt.Errorf("the record of the run accounts' SIDs can't be inspected: %w", err)
 		}
 	}
 	now := map[int]*windows.SID{}

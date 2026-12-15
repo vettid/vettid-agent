@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
@@ -85,9 +86,26 @@ func (ss *serviceSlots) holdTasks(cause error, slot int) error {
 	return reason
 }
 
-// taskHeld says whether runs are held, and why: by this start's latch,
-// or by the hold kept in the store.
+// upgradeHeld says whether an upgrade's hold on runs is there
+// (channel.UpgradeHoldSuffix, beside the state folder dir), and why; one
+// whose presence can't be read counts as there.
+func upgradeHeld(dir, n string) (string, bool) {
+	_, err := os.Lstat(filepath.Join(filepath.Dir(dir), n+channel.UpgradeHoldSuffix))
+	switch {
+	case err == nil:
+		return fmt.Sprintf("runs are held: an upgrade of this pairing is under way or stopped part way; runs stay held until an administrator runs vettid-agent install --upgrade --name %s and it finishes", n), true
+	case errors.Is(err, os.ErrNotExist):
+		return "", false
+	}
+	return "runs are held: whether an upgrade of this pairing is under way could not be read: " + err.Error(), true
+}
+
+// taskHeld says whether runs are held, and why: by an upgrade's hold, by
+// this start's latch, or by the hold kept in the store.
 func (ss *serviceSlots) taskHeld() (string, bool) {
+	if why, held := upgradeHeld(ss.dir, ss.n); held {
+		return why, true
+	}
 	ss.heldMu.Lock()
 	why := ss.held
 	ss.heldMu.Unlock()
@@ -159,8 +177,11 @@ func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 		setAll("the runner passwords cannot be read: " + err.Error())
 	} else {
 		ss.pws = pws
-		// Held runs stay held across a restart: no logon is tried.
-		if why, held := pws.TaskHold(); held {
+		// Held runs stay held across a restart: no logon is tried. An
+		// upgrade's hold first: its new passwords may not be stored yet.
+		if why, held := upgradeHeld(dir, n); held {
+			setAll(why)
+		} else if why, held := pws.TaskHold(); held {
 			setAll(why)
 		} else {
 			ss.tryPasswords(unusable, setAll)

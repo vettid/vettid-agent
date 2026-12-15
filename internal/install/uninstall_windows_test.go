@@ -616,7 +616,8 @@ func TestUninstallServiceNotOurs(t *testing.T) {
 	}
 }
 
-// A link in place of the program folder is not followed.
+// A link in place of the program folder is not followed: the record of
+// the run accounts' SIDs in it can't be inspected, so nothing is touched.
 func TestUninstallProgramFolderLink(t *testing.T) {
 	f := newFakeUninstall(t)
 	dir := filepath.Join(f.pf, "VettID", "work")
@@ -631,9 +632,12 @@ func TestUninstallProgramFolderLink(t *testing.T) {
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", dir, target).CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, out)
 	}
-	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
-	if !errors.Is(err, ErrUninstallLeft) || !strings.Contains(strings.Join(u.Left, "\n"), "is a link, so nothing in it was touched") {
-		t.Errorf("Uninstall: %v, left %v", err, u.Left)
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "can't be inspected") || !strings.Contains(err.Error(), "is a link") {
+		t.Errorf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check unlock" {
+		t.Errorf("steps: %s", got)
 	}
 	if _, err := os.Stat(keep); err != nil {
 		t.Errorf("the link's target was changed: %v", err)
@@ -724,5 +728,49 @@ func TestUninstallNoServiceStateRefused(t *testing.T) {
 	}
 	if f.programThere() {
 		t.Error("the program folder is still there")
+	}
+}
+
+// A record of the run accounts' SIDs that can't be read stops the
+// uninstall before anything is touched; one there is kept while a run
+// account is left.
+func TestUninstallRecord(t *testing.T) {
+	f := newFakeUninstall(t)
+	saved := recordRead
+	t.Cleanup(func() { recordRead = saved })
+	recordRead = func(string) (map[int]*windows.SID, error) { return nil, errors.New("it is owned by S-1-5-21-9") }
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "owned by S-1-5-21-9") {
+		t.Errorf("an unreadable record: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check unlock" {
+		t.Errorf("steps: %s", got)
+	}
+
+	f = newFakeUninstall(t)
+	recordRead = func(string) (map[int]*windows.SID, error) { return f.sids, nil }
+	rec := filepath.Join(f.pf, "VettID", "work", sidRecordName)
+	if err := os.WriteFile(rec, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.denyErr = errors.New("a task file refused")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) || !strings.Contains(strings.Join(u.Left, "\n"), sidRecordName+" (kept while a run account is left)") {
+		t.Errorf("a run account left: %v, %v", err, u.Left)
+	}
+	if _, err := os.Lstat(rec); err != nil {
+		t.Errorf("the record: %v", err)
+	}
+	// With every run account gone, it goes with the program.
+	f = newFakeUninstall(t)
+	recordRead = func(string) (map[int]*windows.SID, error) { return f.sids, nil }
+	rec = filepath.Join(f.pf, "VettID", "work", sidRecordName)
+	if err := os.WriteFile(rec, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(rec); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the record: %v", err)
 	}
 }

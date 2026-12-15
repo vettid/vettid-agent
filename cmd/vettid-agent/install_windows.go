@@ -149,7 +149,7 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "vettid-agent install: finding this program: %v\n", err)
 		return 1
 	}
-	u, err := installUpgrade(installer.UpgradeOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, RunnersStored: queryRunners, CheckMember: installCheck})
+	u, err := installUpgrade(installer.UpgradeOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, CheckMember: installCheck})
 	if u.Recorded {
 		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
 	}
@@ -160,7 +160,11 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 		return 1
 	case errors.Is(err, installer.ErrUpgradeHalf):
 		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
-		fmt.Fprintf(stdout, "Pairing %s's upgrade failed part way: an administrator puts the files named back, or runs the upgrade again.\n", name)
+		fmt.Fprintf(stdout, "Pairing %s's upgrade failed part way: the connector's start is disabled and its runs are held. An administrator puts the files named back, or runs the upgrade again.\n", name)
+		return 1
+	case errors.Is(err, installer.ErrUpgradeNoStart):
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		fmt.Fprintf(stdout, "Pairing %s was not upgraded: the new program does not start as its connector, so the old one was put back and the connector is as it was.\n", name)
 		return 1
 	}
 	for _, f := range u.Replaced {
@@ -172,7 +176,12 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 	if u.Note != "" {
 		fmt.Fprintln(stdout, u.Note)
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, installer.ErrUpgradeUnknown):
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		fmt.Fprintf(stdout, "Pairing %s is upgraded, but the service's answer to the hand-over was lost, so whether it holds the run accounts' new passwords is not known. Its runs stay held: run the upgrade again.\n", name)
+		return 1
+	case err != nil:
 		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
 		fmt.Fprintf(stdout, "Pairing %s is upgraded, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", name)
 		return 1

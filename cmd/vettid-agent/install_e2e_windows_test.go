@@ -538,7 +538,57 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// From a folder the test's account can change: refused.
 		rc, out, errOut := runAs(t, nil, "install", "--upgrade", "--name", n)
+		if rc != 1 || !strings.Contains(errOut, "must be one only an administrator can change") {
+			t.Errorf("from a folder others can change: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		// The new version, in a folder only administrators can change.
+		pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		staged := filepath.Join(pf, "vtest-src-"+randomHex(4))
+		sd, err := windows.SecurityDescriptorFromString("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp, _ := windows.UTF16PtrFromString(staged)
+		if err := windows.CreateDirectory(sp, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(staged) })
+		fsd, err := windows.SecurityDescriptorFromString("O:BA")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{"vettid-agent.exe", "vettid-agent-launcher.exe"} {
+			b, err := os.ReadFile(filepath.Join(src, f))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			fp, _ := windows.UTF16PtrFromString(filepath.Join(staged, f))
+			h, err := windows.CreateFile(fp, windows.GENERIC_WRITE, 0, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: fsd},
+				windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fh := os.NewFile(uintptr(h), f)
+			if _, err := fh.Write(b); err != nil {
+				t.Fatal(err)
+			}
+			fh.Close()
+		}
+		if err := runpkg.AdminOnlyFolders(staged); err != nil {
+			t.Fatalf("the staged folder: %v", err)
+		}
+		oldProg := installProgram
+		installProgram = func() (string, error) { return filepath.Join(staged, "vettid-agent.exe"), nil }
+		defer func() { installProgram = oldProg }()
+		rc, out, errOut = runAs(t, nil, "install", "--upgrade", "--name", n)
 		if rc != 1 || !strings.Contains(out, "was not upgraded") || !strings.Contains(errOut, "SeInteractiveLogonRight") {
 			t.Errorf("with a run account changed: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
 		}
@@ -576,7 +626,8 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err := runpkg.AdminOnlyFolders(dir); err != nil {
 			t.Errorf("the program folder after the upgrade: %v", err)
 		}
-		for _, f := range []string{prog + ".old", prog + ".new"} {
+		cfg, _ := channel.ConfigPath(n)
+		for _, f := range []string{prog + ".old", prog + ".new", filepath.Join(filepath.Dir(cfg), n+channel.UpgradeHoldSuffix)} {
 			if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("%s is left: %v", f, err)
 			}

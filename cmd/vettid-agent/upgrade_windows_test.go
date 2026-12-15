@@ -35,7 +35,14 @@ func TestRunUpgrade(t *testing.T) {
 			out: "Pairing work was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", eout: "confirmed stopped"},
 		{name: "half", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: x; and putting the old files back failed: y", installer.ErrUpgradeHalf),
-			out: "upgrade failed part way", eout: "putting the old files back failed"},
+			out: "upgrade failed part way: the connector's start is disabled and its runs are held.", eout: "putting the old files back failed"},
+		{name: "no start", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: the service did not start; the old files were put back", installer.ErrUpgradeNoStart),
+			out: "Pairing work was not upgraded: the new program does not start as its connector, so the old one was put back and the connector is as it was.\n", eout: "did not start"},
+		{name: "unknown", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Upgraded{Replaced: []string{`C:\PF\VettID\work\vettid-agent.exe`}},
+			err: fmt.Errorf("%w: %w: its answer was lost", installer.ErrUpgradeUnknown, installer.ErrHandOverNoAnswer),
+			out: "whether it holds the run accounts' new passwords is not known. Its runs stay held: run the upgrade again.\n", eout: "answer was lost"},
 		{name: "runs held", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			u:   installer.Upgraded{Replaced: []string{`C:\PF\VettID\work\vettid-agent.exe`}, Later: []string{`C:\PF\VettID\work\vettid-agent.exe.old`}},
 			err: fmt.Errorf("%w: the service kept its hold on runs: z", errors.Join(installer.ErrUpgradeRunsHeld)),
@@ -47,7 +54,7 @@ func TestRunUpgrade(t *testing.T) {
 			calls := 0
 			installUpgrade = func(o installer.UpgradeOptions) (installer.Upgraded, error) {
 				calls++
-				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.RunnersStored == nil || o.CheckMember == nil {
+				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil {
 					t.Errorf("options %+v", o)
 				}
 				return c.u, c.err

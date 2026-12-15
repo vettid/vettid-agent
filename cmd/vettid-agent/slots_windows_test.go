@@ -1145,3 +1145,50 @@ func TestClearTaskHoldChecks(t *testing.T) {
 		t.Error("the hold is still kept")
 	}
 }
+
+// An upgrade's hold, beside the state folder, holds runs at the start
+// (no logon tried) and at each run, across restarts, until it is
+// removed; one whose presence can't be read holds too.
+func TestUpgradeHold(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	hold := filepath.Join(filepath.Dir(dir), "test"+channel.UpgradeHoldSuffix)
+	if err := os.WriteFile(hold, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		ss = openSlots("test", dir, svc, testLog)
+		if logon.tries[1] != 0 || logon.tries[2] != 0 {
+			t.Errorf("start %d tried a logon while held: %v", i, logon.tries)
+		}
+		if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: runs are held: an upgrade of this pairing is under way") {
+			t.Errorf("start %d: %q", i, got)
+		}
+		ss.Close()
+	}
+	// Made while the service runs: the next run is refused.
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
+	}
+	ss = openSlots("test", dir, svc, testLog)
+	defer ss.Close()
+	if logon.tries[1] != 1 || logon.tries[2] != 1 {
+		t.Errorf("after the hold: logons %v", logon.tries)
+	}
+	if err := os.WriteFile(hold, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, o, ok := ss.prepareRun(context.Background(), nil, `C:\Windows\System32\cmd.exe`, nil); ok || o.Err == nil || !strings.Contains(o.Err.Error(), "install --upgrade --name test") {
+		t.Errorf("a run while held: ok %v, %v", ok, o.Err)
+	}
+	if why, held := upgradeHeld(filepath.Join(t.TempDir(), "a\x00b", "x"), "test"); !held || !strings.Contains(why, "could not be read") {
+		t.Errorf("an unreadable hold: %v %q", held, why)
+	}
+	logon.cleared(t)
+}
