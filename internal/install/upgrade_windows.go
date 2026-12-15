@@ -421,8 +421,12 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	_ = answer
 
-	// 8. The hold removed (by the deferred release).
-	keepHold = false
+	// 8. The hold removed here, before the start is set as the upgrade
+	// returns: one that stays is a failure, so a start found disabled
+	// stays so.
+	if herr := removeIfThere(hold); herr != nil {
+		return held("the upgrade's hold on runs %s could not be removed: %w", hold, herr)
+	}
 	return nil
 }
 

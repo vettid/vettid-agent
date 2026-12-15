@@ -213,6 +213,7 @@ func TestSIDRecordReal(t *testing.T) {
 // fakeUpgrade is fakeUninstall's world with the upgrade's own seams.
 type fakeUpgrade struct {
 	*fakeUninstall
+	afterSend                                             func()
 	src                                                   string
 	checkMember                                           func(Member) error
 	record                                                map[int]*windows.SID
@@ -314,6 +315,9 @@ func (f *fakeUpgrade) upgrade() (Upgraded, error) {
 			f.log = append(f.log, fmt.Sprintf("handover %d", len(pws)))
 			if _, err := os.Lstat(f.hold()); err != nil {
 				f.t().Errorf("the hand-over without the hold: %v", err)
+			}
+			if f.afterSend != nil {
+				f.afterSend()
 			}
 			return "", f.sendErr
 		}})
@@ -647,4 +651,29 @@ func TestUpgradePublishHalf(t *testing.T) {
 	if !f.disabled {
 		t.Error("the start was set back")
 	}
+}
+
+// A hold that can't be removed after a hand-over that passed is a
+// failure: runs stay held, and a start found disabled stays so.
+func TestUpgradeHoldNotRemoved(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.disabled = true
+	f.afterSend = func() {
+		// A folder with something in it in the hold's place can't be
+		// removed.
+		if err := os.Remove(f.hold()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(f.hold(), "x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeRunsHeld) || !strings.Contains(err.Error(), "could not be removed") {
+		t.Errorf("Upgrade: %v", err)
+	}
+	if !f.disabled {
+		t.Errorf("a start found disabled was set to on demand: steps %v", f.log)
+	}
+	f.holdIs(t, true)
 }

@@ -93,6 +93,7 @@ var (
 	serviceRightsBack  = func(sid *windows.SID) error { return runner.AddRights(sid, []string{assignPrimaryToken}) }
 	eventSourceRemove  = eventlog.Remove
 	stateRemove        = removeTree
+	stateLook          = stateThere
 	agentFolderRevoke  = revokeAgentFolderAccess
 	profileDelete      = realProfileDelete
 	profileWait        = 2 * time.Minute
@@ -182,7 +183,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err != nil {
 		return stop("whether the service %s is there could not be read: %v", u.Service, err)
 	}
-	hasState, err := stateThere(state)
+	hasState, err := stateLook(state)
 	if err != nil {
 		return stop("%v", err)
 	}
@@ -271,8 +272,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	// made it), while the service is still there: if it can't be removed,
 	// the service is kept, so a later uninstall can forget again.
 	stateKept := false
-	there, err := stateThere(state)
-	if err == nil && there && !u.Forgotten && !o.KeysOverwrite {
+	there, err := stateLook(state)
+	switch {
+	case u.Forgotten || o.KeysOverwrite:
+	case err != nil:
+		// Not known, with no forget: the keys may be there, so nothing
+		// else is removed.
+		return stopKeys("%v, and no service deleted the pairing's keys", err)
+	case there:
 		// Seen only now, with no forget: overwritten only with the flag.
 		return stopKeys("the state folder %s is there, and no service deleted the pairing's keys in it", state)
 	}

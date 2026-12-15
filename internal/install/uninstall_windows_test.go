@@ -818,3 +818,31 @@ func TestUninstallRecordAncestor(t *testing.T) {
 		t.Errorf("Uninstall: %v", err)
 	}
 }
+
+// With no service and no state at first, a second lookup that can't be
+// read stops the uninstall before accounts, config or program are
+// removed: the keys may be there, and no one deleted them.
+func TestUninstallSecondLookupErr(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.exists = false
+	saved := stateLook
+	t.Cleanup(func() { stateLook = saved })
+	calls := 0
+	stateLook = func(state string) (bool, error) {
+		calls++
+		if calls == 2 {
+			return false, errors.New("whether the state folder is there could not be read: access denied")
+		}
+		return saved(state)
+	}
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "no service deleted the pairing's keys") {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); strings.Contains(got, "remove ") || strings.Contains(got, "revoke") {
+		t.Errorf("removed after an inconclusive lookup: %s", got)
+	}
+	if !f.programThere() {
+		t.Error("the program folder went")
+	}
+}

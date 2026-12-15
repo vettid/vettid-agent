@@ -125,7 +125,7 @@ The vault is not told: remove the agent in the VettID app as well.
 		fmt.Fprintf(stderr, "vettid-agent uninstall: %v\n", err)
 		disabled := ""
 		if u.Disabled {
-			disabled = " The service's start is disabled, so the agent can't use it."
+			disabled = " The service's start is disabled."
 		}
 		switch {
 		case u.Forgotten:
