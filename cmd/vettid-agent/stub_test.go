@@ -549,6 +549,45 @@ func TestStubStartsService(t *testing.T) {
 		t.Fatalf("status: exit %d, stderr %q", rc, serr.String())
 	}
 
+	// A start the service manager refused for want of a privilege the
+	// service requires (1297): most likely the right install gave, with
+	// the repair that gives it back; where the rights are read (an
+	// elevated administrator), the one missing.
+	oldHeld := startGrantHeld
+	defer func() { startGrantHeld = oldHeld }()
+	stubStartService = func(name string) error { return startError(name, errIncompatiblePrivilege) }
+	repairs := "`vettid-agent install --repair --name work`"
+	for _, c := range []struct {
+		held, known bool
+		want, not   string
+	}{
+		{false, false, "its account lacks a privilege the service requires (Windows error 1297), most likely the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which install gave it", ""},
+		{false, true, "its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297)", ""},
+		{true, true, "so the next to check is the other privilege the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege)", repairs},
+	} {
+		startGrantHeld = func(string) (bool, bool) { return c.held, c.known }
+		for _, args := range [][]string{{"status", "--name", "work"}, {"forget", "--name", "work"}} {
+			out.Reset()
+			serr.Reset()
+			rc := run(args, &out, &serr)
+			e := serr.String()
+			if rc == 0 || !strings.Contains(e, c.want) || (c.not == "") != strings.Contains(e, repairs) {
+				t.Errorf("held %v, known %v, %q: exit %d, stderr %q", c.held, c.known, args, rc, e)
+			}
+		}
+	}
+	startGrantHeld = func(string) (bool, bool) { return false, false }
+	rc, _, _, errOut = mcpSession(t, []string{"mcp", "--name", "work"}, msgInit, msgCall)
+	if rc != 1 || !strings.Contains(errOut, "(Windows error 1297), most likely the right") {
+		t.Errorf("mcp: exit %d, stderr %q", rc, errOut)
+	}
+	if err := startError("work", errors.New("access is denied")); err.Error() != "starting the connector service: access is denied" {
+		t.Errorf("another refusal: %v", err)
+	}
+	if err := startError("work", errIncompatiblePrivilege); !errors.Is(err, errIncompatiblePrivilege) {
+		t.Errorf("1297 not kept: %v", err)
+	}
+
 	// A squatted name (a channel that isn't the service's) with the
 	// service stopped by its own refusal: said with that reason.
 	f.dialErr = channel.ErrNotService

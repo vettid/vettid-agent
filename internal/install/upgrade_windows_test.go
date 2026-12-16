@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runner"
 )
 
 // testFileSDDL lets the test's own account write the files: the real
@@ -228,6 +229,15 @@ type fakeUpgrade struct {
 	refreshed                                             int
 	cutsPut                                               []string
 	cutsErr                                               error
+	// The service account's LSA rights; errors for its reads (readErrs,
+	// one per read, then none), its add and its removal; an extra right
+	// the add gives too; how often the right was taken off.
+	rights            []string
+	readErrs          []error
+	addErr, removeErr error
+	addPreWrite       bool // addErr comes before any write: nothing given
+	addExtra          string
+	undone            int
 }
 
 func newFakeUpgrade(t *testing.T) *fakeUpgrade {
@@ -243,12 +253,47 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		g, h, i, j, k := recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken
 		l, m, n, o, q := taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite
 		r, u, v, w := serviceDisabledNow, refreshShortcuts, holdUpdate, holdRead
+		x, y, z1, z2, z3 := serviceGrant, serviceGrantUndo, lsaRights, lsaAddRights, lsaRemoveRights
 		t.Cleanup(func() {
 			memberLookup, readConfig, runnerProblems, runnerNewPassword = b, c, d, e
 			recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken = g, h, i, j, k
 			taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite = l, m, n, o, q
 			serviceDisabledNow, refreshShortcuts, holdUpdate, holdRead = r, u, v, w
+			serviceGrant, serviceGrantUndo, lsaRights, lsaAddRights, lsaRemoveRights = x, y, z1, z2, z3
 		})
+	}
+	// The right is there unless a test says otherwise; reads aren't
+	// logged.
+	f.rights = []string{assignPrimaryToken}
+	lsaRights = func(*windows.SID) ([]string, error) {
+		if len(f.readErrs) > 0 {
+			e := f.readErrs[0]
+			f.readErrs = f.readErrs[1:]
+			if e != nil {
+				return nil, e
+			}
+		}
+		return slices.Clone(f.rights), nil
+	}
+	lsaAddRights = func(_ *windows.SID, names []string) error {
+		logf("grant")
+		if f.addPreWrite {
+			return fmt.Errorf("%w: %w", runner.ErrRightsNotWritten, f.addErr)
+		}
+		f.rights = append(f.rights, names...)
+		if f.addExtra != "" {
+			f.rights = append(f.rights, f.addExtra)
+		}
+		return f.addErr
+	}
+	lsaRemoveRights = func(_ *windows.SID, names []string) error {
+		logf("ungrant")
+		f.undone++
+		if f.removeErr != nil {
+			return f.removeErr
+		}
+		f.rights = slices.DeleteFunc(f.rights, func(r string) bool { return slices.Contains(names, r) })
+		return nil
 	}
 	f.checkMember = func(Member) error { logf("member"); return nil }
 	refreshShortcuts = func(n, dir string) ([]string, error) {
@@ -1288,5 +1333,148 @@ func TestHoldFilesReal(t *testing.T) {
 	}
 	if _, _, err := writeHold(open, holdState{}); err == nil {
 		t.Error("a hold others can change was taken over")
+	}
+}
+
+// A repair gives the service's account back its right before the start,
+// read back; one that then fails takes it off again, and that right only;
+// one refused (other rights, a read or read-back that fails) stops before
+// the start; an undo that fails keeps the hold, whoever wrote it; an
+// upgrade never gives it.
+func TestRepairRegrants(t *testing.T) {
+	f := newFakeUpgrade(t)
+	hold := f.hold()
+	steps := func() string { return strings.Join(f.log, " ") }
+	noHold := func(what string) {
+		t.Helper()
+		if _, err := os.Lstat(hold); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: the hold is left (%v)", what, err)
+		}
+	}
+	reset := func() {
+		f.log, f.rights, f.readErrs, f.addErr, f.removeErr, f.addExtra, f.undone, f.sendErr, f.startErr, f.addPreWrite = nil, nil, nil, nil, nil, "", 0, nil, nil, false
+		os.Remove(hold)
+	}
+
+	// Taken off: given back before the start.
+	reset()
+	u, err := f.repair()
+	if err != nil || !u.Regranted || f.undone != 0 || !slices.Equal(f.rights, []string{assignPrimaryToken}) {
+		t.Fatalf("repair: %v, regranted %v, undone %d, rights %v", err, u.Regranted, f.undone, f.rights)
+	}
+	if got := steps(); !strings.Contains(got, "sweep 2 grant") || strings.Index(got, "grant") > strings.Index(got, "start") {
+		t.Errorf("not given before the start: %s", got)
+	}
+	noHold("a repair that gave it")
+
+	// Held already: nothing given.
+	f.log, f.undone = nil, 0
+	if u, err := f.repair(); err != nil || u.Regranted || strings.Contains(steps(), "grant") {
+		t.Errorf("held already: %v, regranted %v, steps %s", err, u.Regranted, steps())
+	}
+
+	// The repair fails after it: that right is taken off again.
+	reset()
+	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
+	u, err = f.repair()
+	if !errors.Is(err, ErrRepairRunsHeld) || u.Regranted || f.undone != 1 || len(f.rights) != 0 {
+		t.Errorf("a failed repair: %v, regranted %v, undone %d, rights %v", err, u.Regranted, f.undone, f.rights)
+	}
+
+	// Refused before the start, nothing given: other rights, or a read
+	// that fails.
+	for _, c := range []struct {
+		what   string
+		rights []string
+		reads  []error
+		want   string
+	}{
+		{"other rights", []string{"SeDebugPrivilege", assignPrimaryToken}, nil, "it holds SeDebugPrivilege, SeAssignPrimaryTokenPrivilege, not SeAssignPrimaryTokenPrivilege only"},
+		{"a read that fails", nil, []error{errors.New("NTSTATUS 0xc0000022")}, "its rights could not be read: NTSTATUS 0xc0000022"},
+	} {
+		reset()
+		f.rights, f.readErrs = c.rights, c.reads
+		_, err := f.repair()
+		if !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), c.want) || strings.Contains(steps(), "start") || strings.Contains(steps(), "grant") {
+			t.Errorf("%s: %v, steps %s", c.what, err, steps())
+		}
+		noHold(c.what)
+	}
+
+	// Given, then refused: taken off again (that right only: one someone
+	// else added stays, for the next repair to refuse), and stopped
+	// before the start.
+	for _, c := range []struct {
+		what  string
+		set   func()
+		want  string
+		after []string
+	}{
+		{"an add that fails", func() { f.addErr = errors.New("NTSTATUS 0xc0000001") }, "it may have been given (the add failed: NTSTATUS 0xc0000001); the right this repair may have given it was taken off again", nil},
+		{"a read-back that fails", func() { f.readErrs = []error{nil, errors.New("NTSTATUS 0xc0000022")} }, "it was given, but could not be read back: NTSTATUS 0xc0000022; the right this repair gave it was taken off again", nil},
+		{"a read-back with another right", func() { f.addExtra = "SeDebugPrivilege" }, "it was given, but read back as [SeAssignPrimaryTokenPrivilege, SeDebugPrivilege]; the right this repair gave it was taken off again", []string{"SeDebugPrivilege"}},
+	} {
+		reset()
+		c.set()
+		_, err := f.repair()
+		if !errors.Is(err, ErrRepairStopped) || err.Error() != "the connector was not repaired: the service account's right SeAssignPrimaryTokenPrivilege: "+c.want ||
+			strings.Contains(steps(), "start") || f.undone != 1 || !slices.Equal(f.rights, c.after) {
+			t.Errorf("%s: %v, steps %s, undone %d, rights %v", c.what, err, steps(), f.undone, f.rights)
+		}
+		noHold(c.what)
+	}
+
+	// An add that fails before it writes (the policy not opened): nothing
+	// given, nothing taken off, nothing said as given.
+	reset()
+	f.addErr, f.addPreWrite = errors.New("LsaOpenPolicy: NTSTATUS 0xc0000022"), true
+	if u, err := f.repair(); !errors.Is(err, ErrRepairStopped) || u.Regranted || f.undone != 0 || strings.Contains(steps(), "start") ||
+		!strings.Contains(err.Error(), "it could not be given: no right was written: LsaOpenPolicy") || strings.Contains(err.Error(), "taken off") {
+		t.Errorf("an add that fails before it writes: %v, regranted %v, undone %d, steps %s", err, u.Regranted, f.undone, steps())
+	}
+	noHold("an add that fails before it writes")
+
+	// An undo that fails, on each path, with no earlier hold: the hold
+	// this attempt wrote stays, and runs are said to stay held. A failed
+	// start releases the hold before the deferred undo runs: kept all the
+	// same.
+	for _, c := range []struct {
+		what      string
+		set       func()
+		regranted bool
+		also      error
+	}{
+		{"refused at once", func() { f.addExtra = "SeDebugPrivilege" }, true, nil},
+		{"an add that may have given it", func() { f.addErr = errors.New("NTSTATUS 0xc0000001") }, false, nil},
+		{"a later failure", func() { f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld) }, true, nil},
+		{"a failed start", func() { f.startErr = errors.New("it did not start") }, true, ErrRepairNoStart},
+	} {
+		reset()
+		c.set()
+		f.removeErr = errors.New("NTSTATUS 0xc0000022")
+		u, err := f.repair()
+		if !errors.Is(err, ErrRepairRunsHeld) || u.Regranted != c.regranted || !strings.Contains(err.Error(), "could not be taken off again (NTSTATUS 0xc0000022)") ||
+			(c.also != nil && !errors.Is(err, c.also)) || (!c.regranted && !strings.Contains(err.Error(), "may have given it could not be taken off again")) {
+			t.Errorf("%s, the undo failing: %v, regranted %v", c.what, err, u.Regranted)
+		}
+		if _, herr := os.Lstat(hold); herr != nil {
+			t.Errorf("%s, the undo failing: the hold is gone (%v)", c.what, herr)
+		}
+	}
+
+	// Held, and the start still refused with 1297: the other required
+	// privilege is named.
+	reset()
+	f.rights = []string{assignPrimaryToken}
+	f.startErr = fmt.Errorf("starting: %w", errIncompatiblePrivilege)
+	if _, err := f.repair(); !errors.Is(err, errIncompatiblePrivilege) || !strings.Contains(err.Error(), "when this repair read it back, the service's account held SeAssignPrimaryTokenPrivilege, so the next to check is the other privilege the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege)") {
+		t.Errorf("1297 with the right held: %v", err)
+	}
+	f.startErr = nil
+
+	// An upgrade never gives it.
+	reset()
+	if _, err := f.upgrade(); err != nil || strings.Contains(steps(), "grant") {
+		t.Errorf("upgrade: %v, steps %v", err, f.log)
 	}
 }

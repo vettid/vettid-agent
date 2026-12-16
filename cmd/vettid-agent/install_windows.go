@@ -240,6 +240,9 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 	if u.Recorded {
 		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
 	}
+	if u.Regranted {
+		fmt.Fprintln(stdout, "Gave the service's account back its right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which had been taken off.")
+	}
 	printShortcutsPut(stdout, u.Shortcuts)
 	if a := strings.TrimSpace(u.Answered); a != "" {
 		fmt.Fprintf(stdout, "The service answered: %s\n", a)

@@ -18,6 +18,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -26,9 +27,29 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	runs "github.com/vettid/vettid-agent/internal/run"
+	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/service"
 )
+
+func init() { startGrantHeld = lsaGrantHeld }
+
+// lsaGrantHeld reads pairing n's service account's rights from the LSA
+// policy, which only an elevated administrator can.
+func lsaGrantHeld(n string) (held, known bool) {
+	if !windows.GetCurrentThreadEffectiveToken().IsElevated() {
+		return false, false
+	}
+	sid, err := windows.StringToSid(channel.ServiceSID(channel.ServiceName(n)))
+	if err != nil {
+		return false, false
+	}
+	r, err := runner.Rights(sid)
+	if err != nil {
+		return false, false
+	}
+	return slices.Contains(r, "SeAssignPrimaryTokenPrivilege"), true
+}
 
 // The service's exit codes beyond the self-check's (service.Code*),
 // read by `status` from the service manager (chosen; not in the spec).
@@ -293,7 +314,7 @@ func startService(n string) error {
 	defer windows.CloseServiceHandle(h)
 	start := func() error {
 		if err := windows.StartService(h, 0, nil); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
-			return fmt.Errorf("starting the connector service: %w", err)
+			return startError(n, err)
 		}
 		return nil
 	}
