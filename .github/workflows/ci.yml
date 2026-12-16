@@ -369,7 +369,8 @@ jobs:
                    TestRunHeldThroughStart TestRunSlotOwnRefusals TestRunOutput TestWaitRun TestRunStoppedBeforeLaunch TestRunOpenFails TestOutcomeApply \
                    TestRunFolderRead TestRunFolderRead/pending,_read TestRunAttemptLeft TestRunFilesHandedIn TestRunFilesRefusedBeforeStart TestCopyBackRedactsAfterTheRead \
                    TestHostRunnersRestored TestClearTaskHoldChecks TestUpgradeHold TestRunUpgrade TestRunRepair TestOpenSlotsStopsAtRefusal \
-                   TestStatusUpgradeHold TestOpenSlotsStopsAtLaterMark TestParseEventXML TestStartRefusedNoGrant TestSameService TestStatusMissingGrant \n                   TestMissingGrantLogsRead; do
+                   TestStatusUpgradeHold TestOpenSlotsStopsAtLaterMark TestParseEventXML TestStartRefusedNoGrant TestSameService TestStatusMissingGrant \
+                   TestMissingGrantLogsRead; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: elevated sweep, verbose
