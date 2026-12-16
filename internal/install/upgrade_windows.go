@@ -39,7 +39,11 @@ type UpgradeOptions struct {
 // RepairOptions is what Repair needs: the pairing's name, and as for
 // Upgrade the hand-over and the member's checks.
 type RepairOptions struct {
-	Name        string
+	Name string
+	// Program is the program the repair runs from: it must be the
+	// installed one, so that a repair never pairs an installed program
+	// with another version's checks and hand-over.
+	Program     string
 	SendRunners func(n string, pws [][]byte) (string, error)
 	CheckMember func(Member) error
 }
@@ -225,7 +229,7 @@ func Upgrade(o UpgradeOptions) (Upgraded, error) {
 // only on its own check of them), and the hold removed. Its outcomes are
 // the upgrade's, as ErrRepair*.
 func Repair(o RepairOptions) (Upgraded, error) {
-	return Upgrade(UpgradeOptions{Name: o.Name, SendRunners: o.SendRunners, CheckMember: o.CheckMember, repair: true})
+	return Upgrade(UpgradeOptions{Name: o.Name, Program: o.Program, SendRunners: o.SendRunners, CheckMember: o.CheckMember, repair: true})
 }
 
 func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
@@ -236,6 +240,10 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	stop := func(format string, a ...any) error {
 		return fmt.Errorf("%w: "+format, append([]any{oc.stopped}, a...)...)
+	}
+	what := "upgrade"
+	if o.repair {
+		what = "repair"
 	}
 
 	// 1. The checks.
@@ -303,6 +311,8 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		if files, err = newFiles(o.Program, u.ProgramDir); err != nil {
 			return stop("%w", err)
 		}
+	} else if err := repairChecks(o.Program, u.ProgramDir); err != nil {
+		return stop("%w", err)
 	}
 	if o.SendRunners == nil {
 		return stop("no way to hand the service the new passwords")
@@ -360,31 +370,41 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	if err := serviceDisable(u.Service); err != nil {
 		return release(stop("the service's start could not be disabled (%w)", err))
 	}
-	keepDisabled, disabled := false, true
+	// A start found disabled with no hold of an earlier attempt was
+	// disabled by someone else: it is disabled again on success too. One
+	// found with such a hold was disabled by that attempt, and success
+	// sets it to on demand.
+	restoreDisabled := wasDisabled && created
+	keepDisabled, disabled, startSet := false, true, false
 	enable := func() error {
 		if !disabled {
 			return nil
 		}
 		if _, err := serviceEnable(u.Service); err != nil {
-			return fmt.Errorf("the service's start, disabled for the upgrade, could not be set back to on demand, so the agent can't start it (%w)", err)
+			return fmt.Errorf("the service's start, disabled for the %s, could not be set back to on demand, so the agent can't start it (%w)", what, err)
 		}
 		disabled = false
 		return nil
 	}
+	// On a failure, the start is set back as found; one that can't be
+	// keeps the hold, so runs stay held while the start is not as found.
 	defer func() {
-		if keepDisabled {
+		if keepDisabled || startSet {
 			return
 		}
-		if err != nil && wasDisabled {
+		var serr error
+		if wasDisabled {
 			if !disabled {
 				if derr := serviceDisable(u.Service); derr != nil {
-					err = errors.Join(err, fmt.Errorf("the service's start, disabled before this upgrade, could not be disabled again: %w", derr))
+					serr = fmt.Errorf("the service's start, disabled before this %s, could not be disabled again: %w", what, derr)
 				}
 			}
-			return
+		} else {
+			serr = enable()
 		}
-		if eerr := enable(); eerr != nil {
-			err = errors.Join(err, eerr)
+		if serr != nil {
+			keepHold = true
+			err = errors.Join(err, fmt.Errorf("%w: %w", oc.runsHeld, serr))
 		}
 	}()
 	if err := serviceStopConfirm(u.Service); err != nil {
@@ -446,7 +466,11 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	for _, name := range swapped {
 		u.Replaced = append(u.Replaced, filepath.Join(u.ProgramDir, strings.TrimPrefix(name, "+")))
 	}
-	u.Later = dropOld(u.ProgramDir, swapped)
+	later, notes := dropOld(u.ProgramDir, swapped)
+	u.Later = later
+	for _, n := range notes {
+		u.Note = joinNote(u.Note, n)
+	}
 
 	// From here the service runs the new program: it is stopped as the
 	// upgrade returns, and the hold stays unless all of 6 and 7 pass.
@@ -500,9 +524,19 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	// A failure's answer is in its error; this one is printed.
 	u.Answered = answer
 
-	// 8. The hold removed here, before the start is set as the upgrade
-	// returns: one that stays is a failure, so a start found disabled
-	// stays so.
+	// 8. The start set (on demand, or disabled again when someone else
+	// had disabled it), then the hold removed: a start that can't be set,
+	// or a hold that stays, is a failure and runs stay held.
+	if restoreDisabled {
+		if derr := serviceDisable(u.Service); derr != nil {
+			return held("the service's start, disabled before this %s, could not be disabled again: %w", what, derr)
+		}
+		disabled = true
+		u.Note = joinNote(u.Note, fmt.Sprintf("The service's start was disabled before this %s, so it is disabled again: the agent can't start the connector until an administrator sets its start to on demand (sc config %s start= demand).", what, u.Service))
+	} else if eerr := enable(); eerr != nil {
+		return held("%w", eerr)
+	}
+	startSet = true
 	if herr := removeIfThere(hold); herr != nil {
 		return held("the upgrade's hold on runs %s could not be removed: %w", hold, herr)
 	}
@@ -702,7 +736,7 @@ func settleLeftovers(cur, nw, old string) error {
 	if err := removeIfThere(nw); err != nil {
 		return fmt.Errorf("removing %s, left by an earlier upgrade: %w", nw, err)
 	}
-	if _, err := removeOrAside(old); err != nil {
+	if _, err := removeOrAside(old); err != nil && !errors.Is(err, errNotScheduled) {
 		return fmt.Errorf("removing %s, left by an earlier upgrade: %w", old, err)
 	}
 	return nil
@@ -726,9 +760,24 @@ func removeOrAside(old string) (string, error) {
 	if merr := rename(old, aside); merr != nil {
 		return "", fmt.Errorf("%w; and moving it aside: %w", err, merr)
 	}
-	_ = removeAtRestart(aside)
+	if serr := scheduleRemoval(aside); serr != nil {
+		return aside, &notScheduledError{serr}
+	}
 	return aside, nil
 }
+
+// errNotScheduled: removeOrAside moved the file aside, but its removal at
+// the next restart could not be set (a *notScheduledError, with why).
+var errNotScheduled = errors.New("moved aside, but its removal at the next restart could not be set")
+
+type notScheduledError struct{ cause error }
+
+func (e *notScheduledError) Error() string        { return errNotScheduled.Error() + ": " + e.cause.Error() }
+func (e *notScheduledError) Is(target error) bool { return target == errNotScheduled }
+func (e *notScheduledError) Unwrap() error        { return e.cause }
+
+// scheduleRemoval is removeAtRestart; a test replaces it.
+var scheduleRemoval = removeAtRestart
 
 // unswap puts back the files swapFiles replaced, last first.
 func unswap(dir string, swapped []string) error {
@@ -749,21 +798,49 @@ func unswap(dir string, swapped []string) error {
 
 // dropOld removes the old files once the new ones run; one in use (a
 // stub of the old version still running) is moved aside and removed at
-// the next restart, and the name it was moved to returned.
-func dropOld(dir string, swapped []string) []string {
-	var later []string
+// the next restart, and the name it was moved to returned in later. One
+// moved aside whose removal could not be set is named in a note instead.
+func dropOld(dir string, swapped []string) (later, notes []string) {
 	for _, s := range swapped {
 		if strings.HasPrefix(s, "+") {
 			continue
 		}
 		old := filepath.Join(dir, s) + ".old"
-		if aside, err := removeOrAside(old); err == nil && aside != "" {
+		aside, err := removeOrAside(old)
+		switch {
+		case err == nil && aside != "":
 			later = append(later, aside)
+		case errors.Is(err, errNotScheduled):
+			var ns *notScheduledError
+			errors.As(err, &ns)
+			notes = append(notes, fmt.Sprintf("%s, the old version, is in use: it was moved aside, but Windows could not be set to remove it at the next restart (%v). Uninstall removes it, or an administrator deletes it once it is no longer in use.", aside, ns.cause))
 		}
 		// One that can be neither removed nor moved aside is settled by
 		// the next upgrade (settleLeftovers) or by uninstall.
 	}
-	return later
+	return later, notes
+}
+
+// repairChecks are the repair's own checks, before the hold: it runs from
+// the installed program, and finds no upgrade stopped part way (a staged
+// <file>.new or an old <file>.old in the program folder), whose files
+// may be of two versions; the upgrade settles those.
+func repairChecks(program, dir string) error {
+	installed := filepath.Join(dir, programName)
+	src, err := filepath.Abs(program)
+	if err != nil || !strings.EqualFold(filepath.Clean(src), installed) {
+		return fmt.Errorf("the repair runs from the installed program, %s, not %s", installed, program)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("the program folder could not be read: %w", err)
+	}
+	for _, e := range entries {
+		if n := e.Name(); strings.HasSuffix(n, ".new") || strings.HasSuffix(n, ".old") {
+			return fmt.Errorf("an upgrade stopped part way (%s is in the program folder), so the files may be of two versions: run the upgrade again", filepath.Join(dir, n))
+		}
+	}
+	return nil
 }
 
 // renameHook, for tests, runs after each rename that succeeds.

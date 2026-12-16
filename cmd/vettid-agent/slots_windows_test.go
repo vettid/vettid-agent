@@ -262,7 +262,7 @@ func TestOpenSlotsStopsAtRefusal(t *testing.T) {
 			t.Errorf("start %d: logons %v, want slot 1 once and slot 2 never", i, logon.tries)
 		}
 		if !strings.Contains(got, "Run slot 1: out of use:") || !strings.Contains(got, "a wrong password") ||
-			!strings.Contains(got, "Run slot 2: out of use: not tried, since slot 1's password of the same pair was refused; an administrator stores a new pair") {
+			!strings.Contains(got, "Run slot 2: out of use: not tried, since slot 1's password of the same pair was refused or has no known answer; an administrator stores a new pair (vettid-agent install --repair --name test)") {
 			t.Errorf("start %d: %q", i, got)
 		}
 	}
@@ -280,6 +280,50 @@ func TestOpenSlotsStopsAtRefusal(t *testing.T) {
 	}
 	ss.Close()
 	logon.cleared(t)
+}
+
+// A later slot's mark stops an earlier untried one too: slot 2 marked
+// refused (or left attempted) and slot 1 untried, slot 1 is not tried.
+func TestOpenSlotsStopsAtLaterMark(t *testing.T) {
+	for _, mark := range []string{"refused", "attempted"} {
+		t.Run(mark, func(t *testing.T) {
+			logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+			dir, svc := testStateDir(t)
+			logon.dir = dir
+			ss := openSlots("test", dir, svc, testLog)
+			if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+				t.Fatal(err)
+			}
+			ss.Close()
+			pws, err := runslots.OpenPasswords(filepath.Join(dir, "runners"), svc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sealed, _, err := pws.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mark == "refused" {
+				err = pws.Refuse(sealed.Generation, 2, "a wrong password")
+			} else {
+				err = pws.Begin(sealed.Generation, 2)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pws.Close()
+			ss = openSlots("test", dir, svc, testLog)
+			got := joined(ss)
+			ss.Close()
+			if logon.tries[1] != 0 || logon.tries[2] != 0 {
+				t.Errorf("logons %v, want none", logon.tries)
+			}
+			if !strings.Contains(got, "Run slot 1: out of use: not tried, since slot 2's password of the same pair was refused or has no known answer") {
+				t.Errorf("%q", got)
+			}
+			logon.cleared(t)
+		})
+	}
 }
 
 // A logon whose answer was never kept (the service crashed with its

@@ -247,12 +247,13 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 	gen := sealed.Generation
 	ss.gen = gen
 	// A pair with one password refused is stale as a whole (the passwords
-	// are stored and changed together): once one is refused, the rest
-	// are not tried, at this start or a later one, so no other account
-	// takes a wrong password toward its lockout (chosen; not in the spec).
+	// are stored and changed together): once one is refused, or left with
+	// no known answer, or its mark can't be read, the rest are not tried,
+	// at this start or a later one, so no other account takes a wrong
+	// password toward its lockout (chosen; not in the spec).
 	refused := 0
 	for slot := 1; slot <= runslots.Count; slot++ {
-		if m, _, err := ss.pws.MarkOf(gen, slot); err == nil && m == runslots.Refused {
+		if m, _, err := ss.pws.MarkOf(gen, slot); err != nil || m != runslots.NotTried {
 			refused = slot
 			break
 		}
@@ -270,7 +271,7 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 			unusable[slot] = errAttemptLeft
 			continue
 		case refused != 0:
-			reason := fmt.Sprintf("not tried, since slot %d's password of the same pair was refused; an administrator stores a new pair", refused)
+			reason := fmt.Sprintf("not tried, since slot %d's password of the same pair was refused or has no known answer; an administrator stores a new pair (vettid-agent install --repair --name %s)", refused, ss.n)
 			if err := ss.pws.Refuse(gen, slot, reason); err != nil {
 				ss.log.Warn("an untried runner password could not be marked refused", "slot", slot, "err", err)
 			}
@@ -306,7 +307,7 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 			}
 			unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)
 		default:
-			reason := strings.TrimSuffix(strings.TrimSpace(lerr.Error()), ".") + "; an administrator stores a new pair"
+			reason := strings.TrimSuffix(strings.TrimSpace(lerr.Error()), ".") + fmt.Sprintf("; an administrator stores a new pair (vettid-agent install --repair --name %s)", ss.n)
 			if err := ss.pws.Refuse(gen, slot, reason); err != nil {
 				// The attempt mark stays, so it is not tried again either.
 				ss.log.Warn("a refused runner password could not be marked", "slot", slot, "err", err)

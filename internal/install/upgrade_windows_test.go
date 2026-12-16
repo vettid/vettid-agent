@@ -65,8 +65,8 @@ func TestSwapFiles(t *testing.T) {
 	fileIs(t, filepath.Join(dir, programName), "new program")
 	fileIs(t, filepath.Join(dir, programName+".old"), "old program")
 	fileIs(t, filepath.Join(dir, launcherName+".old"), "old launcher")
-	if later := dropOld(dir, swapped); len(later) != 0 {
-		t.Errorf("later: %v", later)
+	if later, notes := dropOld(dir, swapped); len(later) != 0 || len(notes) != 0 {
+		t.Errorf("later: %v, notes %v", later, notes)
 	}
 	gone(t, filepath.Join(dir, programName+".old"))
 	gone(t, filepath.Join(dir, launcherName+".old"))
@@ -731,15 +731,35 @@ func TestDropOldInUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-	later := dropOld(dir, []string{programName, "+" + launcherName})
-	if len(later) != 1 || !strings.HasPrefix(later[0], old+"-") {
-		t.Fatalf("later: %v", later)
+	saved := scheduleRemoval
+	t.Cleanup(func() { scheduleRemoval = saved })
+	var scheduled []string
+	scheduleRemoval = func(p string) error { scheduled = append(scheduled, p); return nil }
+	later, notes := dropOld(dir, []string{programName, "+" + launcherName})
+	if len(later) != 1 || !strings.HasPrefix(later[0], old+"-") || len(notes) != 0 || len(scheduled) != 1 || scheduled[0] != later[0] {
+		t.Fatalf("later: %v, notes %v, scheduled %v", later, notes, scheduled)
 	}
 	if _, err := os.Lstat(old); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the old name is still taken: %v", err)
 	}
 	if _, err := os.Lstat(later[0]); err != nil {
 		t.Errorf("the file moved aside: %v", err)
+	}
+
+	// A removal at restart that can't be set: not listed as later, but
+	// named in a note.
+	if err := os.WriteFile(old, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command(old, "-n", "30", "127.0.0.1")
+	if err := cmd2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd2.Process.Kill(); cmd2.Wait() })
+	scheduleRemoval = func(string) error { return errors.New("access is denied") }
+	later, notes = dropOld(dir, []string{programName})
+	if len(later) != 0 || len(notes) != 1 || !strings.Contains(notes[0], old+"-") || !strings.Contains(notes[0], "could not be set to remove it at the next restart (access is denied)") {
+		t.Errorf("not scheduled: later %v, notes %q", later, notes)
 	}
 }
 
@@ -759,8 +779,12 @@ func TestUpgradeAnswered(t *testing.T) {
 
 // repair is upgrade's call as Repair.
 func (f *fakeUpgrade) repair() (Upgraded, error) {
+	return f.repairFrom(filepath.Join(f.pf, "VettID", "work", programName))
+}
+
+func (f *fakeUpgrade) repairFrom(program string) (Upgraded, error) {
 	f.repairing = true
-	return Repair(RepairOptions{Name: "work", CheckMember: f.checkMember,
+	return Repair(RepairOptions{Name: "work", Program: program, CheckMember: f.checkMember,
 		SendRunners: func(_ string, pws [][]byte) (string, error) {
 			f.log = append(f.log, fmt.Sprintf("handover %d", len(pws)))
 			if _, err := os.Lstat(f.hold()); err != nil {
@@ -837,4 +861,101 @@ func TestRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.holdIs(t, false)
+}
+
+// The repair's own checks stop it before the hold: a program other than
+// the installed one, and files an upgrade stopped part way left.
+func TestRepairChecks(t *testing.T) {
+	f := newFakeUpgrade(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	if _, err := f.repairFrom(filepath.Join(f.src, programName)); !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), "the repair runs from the installed program") {
+		t.Errorf("another program: %v", err)
+	}
+	for _, left := range []string{programName + ".old", launcherName + ".new"} {
+		f.log = nil
+		writeFiles(t, dir, map[string]string{left: "x"})
+		_, err := f.repair()
+		if !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), "an upgrade stopped part way ("+filepath.Join(dir, left)+" is in the program folder)") {
+			t.Errorf("%s left: %v", left, err)
+		}
+		if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "disable") {
+			t.Errorf("%s left: steps %s", left, got)
+		}
+		f.holdIs(t, false)
+		if err := os.Remove(filepath.Join(dir, left)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A file moved aside by an earlier upgrade is not a stop.
+	writeFiles(t, dir, map[string]string{programName + ".old-0a1b2c3d": "x"})
+	f.log = nil
+	if _, err := f.repair(); err != nil {
+		t.Errorf("with a file moved aside: %v", err)
+	}
+}
+
+// A start found disabled with no earlier hold was disabled by someone
+// else: it is disabled again on success, and said so. One found with an
+// earlier attempt's hold was disabled by that attempt: success sets it
+// to on demand. For the upgrade and the repair.
+func TestStartAsFound(t *testing.T) {
+	for _, run := range []string{"upgrade", "repair"} {
+		t.Run(run, func(t *testing.T) {
+			f := newFakeUpgrade(t)
+			do := f.upgrade
+			if run == "repair" {
+				do = f.repair
+			}
+			f.disabled = true
+			u, err := do()
+			if err != nil || !f.disabled || !strings.Contains(u.Note, "The service's start was disabled before this "+run+", so it is disabled again") {
+				t.Errorf("disabled by someone else: disabled %v, note %q, %v", f.disabled, u.Note, err)
+			}
+			f.holdIs(t, false)
+			if err := os.WriteFile(f.hold(), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.disabled = true
+			u, err = do()
+			if err != nil || f.disabled || strings.Contains(u.Note, "disabled again") {
+				t.Errorf("disabled by an earlier attempt: disabled %v, note %q, %v", f.disabled, u.Note, err)
+			}
+			f.holdIs(t, false)
+		})
+	}
+}
+
+// A start that can't be set back keeps the hold: on success (disabled
+// again) and on a stop (on demand again).
+func TestStartNotSetBackKeepsHold(t *testing.T) {
+	f := newFakeUpgrade(t)
+	saved := serviceDisable
+	f.disabled = true
+	calls := 0
+	serviceDisable = func(s string) error {
+		calls++
+		if calls > 1 {
+			return errors.New("access is denied")
+		}
+		return saved(s)
+	}
+	if _, err := f.repair(); !errors.Is(err, ErrRepairRunsHeld) || !strings.Contains(err.Error(), "could not be disabled again: access is denied") {
+		t.Errorf("not disabled again: %v", err)
+	}
+	f.holdIs(t, true)
+	serviceDisable = saved
+	if err := os.Remove(f.hold()); err != nil {
+		t.Fatal(err)
+	}
+
+	f.disabled = false
+	f.sweepErr = errors.New("process 7")
+	enable := serviceEnable
+	t.Cleanup(func() { serviceEnable = enable })
+	serviceEnable = func(string) (bool, error) { return false, errors.New("access is denied") }
+	_, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrUpgradeRunsHeld) || !strings.Contains(err.Error(), "could not be set back to on demand") {
+		t.Errorf("not enabled again: %v", err)
+	}
+	f.holdIs(t, true)
 }

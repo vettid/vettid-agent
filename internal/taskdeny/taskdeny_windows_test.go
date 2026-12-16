@@ -415,6 +415,14 @@ func TestRemoveNullListItem(t *testing.T) {
 	if err := windows.SetNamedSecurityInfo(task, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
+	// The list is NULL, not merely empty: the case removal passes over.
+	sd, err := windows.GetNamedSecurityInfo(task, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dacl, _, err := sd.DACL(); dacl != nil || err != nil {
+		t.Fatalf("the task's list is not NULL: %v, %v", dacl, err)
+	}
 	if err := removeFrom(guest, []string{root}); err != nil {
 		t.Errorf("removeFrom: %v", err)
 	}
