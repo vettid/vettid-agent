@@ -679,7 +679,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		tampered := append([]byte(nil), forgetWas...)
-		tampered[0x4c+2+8] ^= 0xff
+		tampered[0x4c+2+8] ^= 0xff // in the first item, the computer's class
 		if err := os.WriteFile(forgetLink, tampered, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -695,8 +695,15 @@ func TestInstallEndToEnd(t *testing.T) {
 		if target, _ := shellLink(t, pairLink); !strings.EqualFold(target, prog) {
 			t.Errorf("the shortcut written again reads %q", target)
 		}
-		if b, err := os.ReadFile(forgetLink); err != nil || !bytes.Equal(b, forgetWas) {
-			t.Errorf("the tampered shortcut was not written as install wrote it: %v", err)
+		// The byte changed is in the item ID list's first item (the
+		// computer's class, which holds no file times): it is as install
+		// wrote it again. The rest of the list may differ, by the program
+		// file's times.
+		const at = 0x4c + 2 + 8
+		if b, err := os.ReadFile(forgetLink); err != nil || len(b) <= at || b[at] != forgetWas[at] || bytes.Equal(b, tampered) {
+			t.Errorf("the tampered shortcut was not written again: %v", err)
+		} else if !bytes.Equal(b, forgetWas) {
+			t.Logf("written again; it differs from install's by %d bytes (the program file's times)", len(b)-len(forgetWas))
 		}
 		if after, err := os.Stat(prog); err != nil || !after.ModTime().Equal(before.ModTime()) {
 			t.Errorf("the program was changed by the repair: %v", err)
