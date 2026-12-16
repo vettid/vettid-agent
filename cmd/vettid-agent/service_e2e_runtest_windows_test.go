@@ -116,14 +116,18 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 
 	sys := filepath.Join(os.Getenv("SystemRoot"), "System32")
 	cmd := finalPath(t, filepath.Join(sys, "cmd.exe"))
-	// A run to its end: its output and exit code come back.
-	text, code := sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo ran-as-the-runner& exit 7"}})
+	// A run to its end: its output and exit code come back, standard
+	// output and standard error apart.
+	text, code := sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "echo ran-as-the-runner& echo to-standard-error 1>&2& exit 7"}})
 	noCredential(t, "the test run", text, nil, pws)
 	a := runAnswer(t, "the test run", text, code)
-	if !a.Started || !a.Exited || a.Exit != 7 || !strings.Contains(a.Output, "ran-as-the-runner") || a.Err != "" || a.Slot < 1 || a.Slot > 2 {
+	if !a.Started || !a.Exited || a.Exit != 7 || !strings.Contains(a.text(), "ran-as-the-runner") || a.Err != "" || a.Slot < 1 || a.Slot > 2 {
 		t.Errorf("the test run: %+v", a)
 	}
-	t.Logf("the test run: slot %d, exit %d, output %q", a.Slot, a.Exit, a.Output)
+	t.Logf("the test run: slot %d, exit %d, output %q", a.Slot, a.Exit, a.text())
+	if !strings.Contains(a.Output, "ran-as-the-runner") || strings.Contains(a.Output, "to-standard-error") || !strings.Contains(a.ErrOutput, "to-standard-error") {
+		t.Errorf("standard output %q, standard error %q: want each line on its own", a.Output, a.ErrOutput)
+	}
 	// A run can't schedule a task: schtasks, run as the runner, fails,
 	// and no task of that name exists after.
 	schtasks := finalPath(t, filepath.Join(sys, "schtasks.exe"))
@@ -132,7 +136,7 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	if a := runAnswer(t, "schtasks /create as the runner", text, code); !a.Started || !a.Exited || a.Exit == 0 {
 		t.Errorf("schtasks /create as the runner: %+v", a)
 	} else {
-		t.Logf("schtasks /create as the runner: exit %d, %q", a.Exit, a.Output)
+		t.Logf("schtasks /create as the runner: exit %d, %q", a.Exit, a.text())
 	}
 	if out, err := exec.Command(schtasks, "/query", "/tn", task).CombinedOutput(); err == nil {
 		t.Errorf("the runner's task %s exists: %s", task, out)
@@ -324,7 +328,7 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 			t.Errorf("putting the deny entries back: %v", err)
 		}
 	}
-	if a := runAnswer(t, "a run without the deny", text, code); a.Started || !strings.Contains(a.Err, "refused at task_deny") || strings.Contains(a.Output, "not-to-run") {
+	if a := runAnswer(t, "a run without the deny", text, code); a.Started || !strings.Contains(a.Err, "refused at task_deny") || strings.Contains(a.text(), "not-to-run") {
 		t.Errorf("a run without the deny: %+v", a)
 	}
 	for _, restart := range []bool{false, true} {

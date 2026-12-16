@@ -50,9 +50,15 @@ type testRunAnswer struct {
 	// (testRunLines); FilesErr why none was read.
 	Outputs  []testRunOutput `json:"outputs,omitempty"`
 	FilesErr string          `json:"files_err,omitempty"`
-	// Output is sent apart from the answer's line (testRunLines).
-	Output string `json:"-"`
+	// Output (standard output) and ErrOutput (standard error) are sent
+	// apart from the answer's line (testRunLines).
+	Output    string `json:"-"`
+	ErrOutput string `json:"-"`
 }
+
+// text is the run's standard output then its standard error, for tests
+// that look for a line in either.
+func (a testRunAnswer) text() string { return a.Output + a.ErrOutput }
 
 // testRunOutput is one output's outcome.
 type testRunOutput struct {
@@ -66,7 +72,7 @@ type testRunOutput struct {
 
 func answerOf(o runOutcome) testRunAnswer {
 	a := testRunAnswer{Slot: o.Slot, Started: o.Started, Exited: o.Exited, Exit: o.Exit, TimedOut: o.TimedOut, Stopped: o.Stopped,
-		LinkRead: o.LinkRead, BecameLink: o.BecameLink, Output: string(o.Output), Truncated: o.Truncated}
+		LinkRead: o.LinkRead, BecameLink: o.BecameLink, Output: string(o.Output), ErrOutput: string(o.ErrOutput), Truncated: o.Truncated}
 	if o.WaitErr != nil {
 		a.WaitErr = o.WaitErr.Error()
 	}
@@ -90,16 +96,18 @@ func answerOf(o runOutcome) testRunAnswer {
 const outChunk = 30000
 
 // testRunLines is the answer as the console exchange's text lines: the
-// answer's JSON (without the output), then the output in "out <base64>"
-// lines, then each copied output's bytes in "file <index> <base64>" lines.
+// answer's JSON (without the output), then standard output in
+// "out <base64>" lines and standard error in "err <base64>" lines, then
+// each copied output's bytes in "file <index> <base64>" lines.
 func testRunLines(a testRunAnswer) []string {
 	b, _ := json.Marshal(a)
 	lines := []string{string(b)}
-	out := []byte(a.Output)
-	for len(out) > 0 {
-		n := min(len(out), outChunk)
-		lines = append(lines, "out "+base64.StdEncoding.EncodeToString(out[:n]))
-		out = out[n:]
+	for _, s := range []struct{ kind, text string }{{"out ", a.Output}, {"err ", a.ErrOutput}} {
+		for out := []byte(s.text); len(out) > 0; {
+			n := min(len(out), outChunk)
+			lines = append(lines, s.kind+base64.StdEncoding.EncodeToString(out[:n]))
+			out = out[n:]
+		}
 	}
 	for i, f := range a.Outputs {
 		for d := f.Data; len(d) > 0; {
@@ -119,7 +127,7 @@ func parseTestRun(text string) (testRunAnswer, error) {
 	if len(lines) == 0 || json.Unmarshal([]byte(strings.TrimSpace(lines[0])), &a) != nil {
 		return a, fmt.Errorf("not a test run's answer: %.200q", text)
 	}
-	var out strings.Builder
+	var out, errOut strings.Builder
 	for _, l := range lines[1:] {
 		l = strings.TrimSpace(l)
 		if rest, ok := strings.CutPrefix(l, "file "); ok {
@@ -135,7 +143,12 @@ func parseTestRun(text string) (testRunAnswer, error) {
 			a.Outputs[i].Data = append(a.Outputs[i].Data, b...)
 			continue
 		}
+		to := &out
 		enc, ok := strings.CutPrefix(l, "out ")
+		if !ok {
+			to = &errOut
+			enc, ok = strings.CutPrefix(l, "err ")
+		}
 		if !ok {
 			return a, errors.New("a line of the answer is not output")
 		}
@@ -143,9 +156,9 @@ func parseTestRun(text string) (testRunAnswer, error) {
 		if err != nil {
 			return a, err
 		}
-		out.Write(b)
+		to.Write(b)
 	}
-	a.Output = out.String()
+	a.Output, a.ErrOutput = out.String(), errOut.String()
 	return a, nil
 }
 

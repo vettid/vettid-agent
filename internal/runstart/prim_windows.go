@@ -129,11 +129,13 @@ func isInJob(proc, job windows.Handle) (bool, error) {
 }
 
 // stdPipes are the run's standard handles: input from a pipe whose write
-// end stays with the service, output and error to one pipe whose read end
-// stays with the service. Every end is non-inheritable; the launcher gets
-// inheritable duplicates for its create alone.
+// end stays with the service, and output and error each to a pipe of its
+// own whose read end stays with the service, so the two are read, bounded
+// and redacted apart (AGENT-PLAN §4.9, "The output"). Every end is
+// non-inheritable; the launcher gets inheritable duplicates for its create
+// alone.
 type stdPipes struct {
-	inR, inW, outR, outW windows.Handle
+	inR, inW, outR, outW, errR, errW windows.Handle
 }
 
 func newStdPipes() (*stdPipes, error) {
@@ -145,11 +147,15 @@ func newStdPipes() (*stdPipes, error) {
 		p.close()
 		return nil, err
 	}
+	if err := windows.CreatePipe(&p.errR, &p.errW, nil, 0); err != nil {
+		p.close()
+		return nil, err
+	}
 	return p, nil
 }
 
 func (p *stdPipes) close() {
-	for _, h := range []*windows.Handle{&p.inR, &p.inW, &p.outR, &p.outW} {
+	for _, h := range []*windows.Handle{&p.inR, &p.inW, &p.outR, &p.outW, &p.errR, &p.errW} {
 		if *h != 0 {
 			windows.CloseHandle(*h)
 			*h = 0
@@ -548,13 +554,13 @@ func setAssignPrimary(enable bool) error {
 
 // createSpec is the launcher's create.
 type createSpec struct {
-	tok                  windows.Token
-	exe, cmdLine, dir    string
-	desktop              string
-	env                  []uint16 // an environment block
-	procList, threadList string   // SDDL, given at creation
-	job                  windows.Handle
-	stdin, stdout        windows.Handle // the service's ends to duplicate for the child
+	tok                   windows.Token
+	exe, cmdLine, dir     string
+	desktop               string
+	env                   []uint16 // an environment block
+	procList, threadList  string   // SDDL, given at creation
+	job                   windows.Handle
+	stdin, stdout, stderr windows.Handle // the service's ends to duplicate for the child
 }
 
 // createLauncher calls CreateProcessAsUser for the launcher, suspended,
@@ -589,9 +595,13 @@ func createLauncher(c createSpec) (windows.ProcessInformation, error) {
 		return pi, err
 	}
 	defer windows.CloseHandle(out)
-	// §3 (a)'s three duplicates (standard input, output and error) are
-	// two handles here: output and error are one pipe end.
-	handles := []windows.Handle{in, out}
+	errh, err := inheritable(c.stderr)
+	if err != nil {
+		return pi, err
+	}
+	defer windows.CloseHandle(errh)
+	// §3 (a)'s three duplicates: standard input, output and error.
+	handles := []windows.Handle{in, out, errh}
 	jobs := []windows.Handle{c.job}
 	al, err := windows.NewProcThreadAttributeList(2)
 	if err != nil {
@@ -624,7 +634,7 @@ func createLauncher(c createSpec) (windows.ProcessInformation, error) {
 	si.Cb = uint32(unsafe.Sizeof(*si))
 	si.Desktop = dsk
 	si.Flags = windows.STARTF_USESTDHANDLES
-	si.StdInput, si.StdOutput, si.StdErr = in, out, out
+	si.StdInput, si.StdOutput, si.StdErr = in, out, errh
 
 	if err := setAssignPrimary(true); err != nil {
 		return pi, fmt.Errorf("enabling SeAssignPrimaryTokenPrivilege: %w", err)
