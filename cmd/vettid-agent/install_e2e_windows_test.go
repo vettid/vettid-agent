@@ -365,7 +365,7 @@ func TestInstallEndToEnd(t *testing.T) {
 		nn := "inst" + randomHex(4)
 		t.Cleanup(func() { uninstallForTest(t, nn) })
 		_, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-			Program: filepath.Join(bad, "vettid-agent.exe"), SendRunners: func(string, [][]byte) (string, error) { return "", nil }})
+			Program: filepath.Join(stageAdminOnly(t, bad), "vettid-agent.exe"), SendRunners: func(string, [][]byte) (string, error) { return "", nil }})
 		if !errors.Is(err, installer.ErrInstallFailed) || !strings.Contains(err.Error(), "starting the service ") {
 			t.Fatalf("Install: %v", err)
 		}
@@ -404,7 +404,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			return "", fmt.Errorf("%w: its answer, dropped by the test", installer.ErrHandOverNoAnswer)
 		}
 		in, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-			Program: filepath.Join(src, "vettid-agent.exe"), SendRunners: lost, RunnersStored: queryRunners})
+			Program: filepath.Join(installSrc, "vettid-agent.exe"), SendRunners: lost, RunnersStored: queryRunners})
 		if err != nil || !strings.Contains(in.Note, "dropped by the test); asked again, it holds the run accounts' passwords") {
 			t.Fatalf("Install: %+v, %v", in, err)
 		}
@@ -417,7 +417,7 @@ func TestInstallEndToEnd(t *testing.T) {
 		nn := "inst" + randomHex(4)
 		t.Cleanup(func() { uninstallForTest(t, nn) })
 		in, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-			Program:     filepath.Join(src, "vettid-agent.exe"),
+			Program:     filepath.Join(installSrc, "vettid-agent.exe"),
 			SendRunners: func(string, [][]byte) (string, error) { return "", errors.New("made to fail") }})
 		if !errors.Is(err, installer.ErrRunnersNotStored) || !strings.Contains(err.Error(), "made to fail") || in.Service == "" {
 			t.Fatalf("Install: %+v, %v", in, err)
@@ -485,7 +485,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Cleanup(func() { uninstallForTest(t, nn) })
 			go func() {
 				_, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-					Program: filepath.Join(src, "vettid-agent.exe")})
+					Program: filepath.Join(installSrc, "vettid-agent.exe")})
 				errs <- err
 			}()
 		}
@@ -520,7 +520,7 @@ func TestInstallEndToEnd(t *testing.T) {
 		nn := "inst" + randomHex(4)
 		t.Cleanup(func() { uninstallForTest(t, nn) })
 		if _, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-			Program: filepath.Join(src, "vettid-agent.exe")}); err != nil {
+			Program: filepath.Join(installSrc, "vettid-agent.exe")}); err != nil {
 			t.Errorf("install: %v", err)
 		}
 	})
