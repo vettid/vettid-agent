@@ -280,6 +280,55 @@ func TestInstallEndToEnd(t *testing.T) {
 		}
 	})
 
+	// Without its grant the service manager refuses the start (1314), and
+	// status, run by the member, names it from the System log; with the
+	// grant back it starts, and status no longer says so.
+	t.Run("a missing grant is named by status", func(t *testing.T) {
+		sid, _ := windows.StringToSid(svcSID)
+		if err := runner.RemoveAllRights(sid); err != nil {
+			t.Fatal(err)
+		}
+		granted := false
+		t.Cleanup(func() {
+			if !granted {
+				runner.AddRights(sid, []string{"SeAssignPrimaryTokenPrivilege"})
+			}
+		})
+		err := s.Start()
+		t.Logf("start without the grant: %v", err)
+		if !errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+			t.Errorf("start without the grant: %v, want error 1314", err)
+		}
+		if x, xerr := newestEventXML("System", "*[System[Provider[@Name='Service Control Manager'] and EventID=7000]]"); xerr == nil {
+			t.Logf("the newest start failure:\n%s", x)
+		}
+		want := "The connector service for pairing " + n + " can't start"
+		var out, errOut string
+		var rc int
+		// The event may be written a moment after the start returns.
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(250 * time.Millisecond) {
+			rc, out, errOut = runAs(t, member, "status", "--name", n)
+			if strings.Contains(out, want) || time.Now().After(end) {
+				break
+			}
+		}
+		if rc != 1 || !strings.Contains(out, want) || !strings.Contains(out, "SeAssignPrimaryTokenPrivilege, Windows error 1314") {
+			t.Errorf("status as the member: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		if err := runner.AddRights(sid, []string{"SeAssignPrimaryTokenPrivilege"}); err != nil {
+			t.Fatal(err)
+		}
+		granted = true
+		if err := s.Start(); err != nil {
+			t.Fatalf("start with the grant back: %v", err)
+		}
+		waitRunning(t, s)
+		stopService(t, s)
+		if _, out, errOut := runAs(t, member, "status", "--name", n); strings.Contains(out, want) {
+			t.Errorf("status after a start since: stdout %s\nstderr %s", out, errOut)
+		}
+	})
+
 	// The first pairing's service made its state folder in the agent
 	// folder when it started; the agent folder's entry for the second
 	// pairings' accounts are added beside it, and the first's is kept.
