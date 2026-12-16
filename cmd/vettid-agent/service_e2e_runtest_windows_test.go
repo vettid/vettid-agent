@@ -294,7 +294,7 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	}
 	rc, out, errOut = runAs(t, nil, "status", "--name", in.n)
 	noCredential(t, "status", out+errOut, nil, pws)
-	if !strings.Contains(out, "Run slot 1: out of use: the runner account "+name1+" refused its stored password (a wrong password); an administrator stores a new pair.") {
+	if !strings.Contains(out, "Run slot 1: out of use: the runner account "+name1+" refused its stored password (a wrong password); an administrator stores a new pair (vettid-agent install --repair --name "+in.n+").") {
 		t.Errorf("status after the refused run: exit %d, %q", rc, out)
 	}
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", "exit 3"}})

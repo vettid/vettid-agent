@@ -246,7 +246,12 @@ var runnerAccount = func(n string, slot int) (name string, found bool, problems 
 	}
 	problems = r.Problems()
 	// Scheduled tasks denied to it: the top entries and every task file
-	// and folder under them (AGENT-SEPARATE-ACCOUNT §3).
+	// and folder under them (AGENT-SEPARATE-ACCOUNT §3). Judged from the
+	// account's SID, its local groups and the batch logon's groups, not
+	// from a real batch logon's token as install and upgrade judge it:
+	// status holds no runner password. A group only a real logon adds
+	// (one a policy of this computer gives batch logons) is not seen
+	// here; install and upgrade's walk sees it.
 	if err := taskdeny.CheckTree(sid); errors.Is(err, taskdeny.ErrMissing) {
 		problems = append(problems, "it is not denied scheduled tasks ("+taskdeny.Detail(err)+")")
 	} else if err != nil {
@@ -449,4 +454,32 @@ func recordsHeld(recs *runslots.Records) bool {
 		}
 	}
 	return false
+}
+
+// programFilesDir is the Program Files folder; a test replaces it.
+var programFilesDir = func() (string, error) {
+	return windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+}
+
+// statusUpgradeHold says, from any account, whether an upgrade's or a
+// repair's hold is in pairing n's program folder (which every account
+// may read). One there means that an upgrade or repair is running, or
+// stopped part way without saying so (its process ended), leaving runs
+// held and perhaps the service's start disabled, with exit status 1; one
+// whose presence can't be read is said too. The texts are chosen, not in
+// the spec.
+func statusUpgradeHold(n string, stdout, stderr io.Writer) int {
+	pf, err := programFilesDir()
+	if err == nil {
+		_, err = os.Lstat(filepath.Join(pf, "VettID", n, channel.UpgradeHoldName))
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return 0
+	case err != nil:
+		fmt.Fprintf(stderr, "vettid-agent status: whether an upgrade or repair of pairing %s holds its runs could not be read: %v\n", n, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Pairing %s's runs are held by an upgrade or repair, and its service's start may be disabled: one is running, or one stopped part way. If none is running, an administrator runs the upgrade again, or, from the installed program, vettid-agent install --repair --name %s.\n", n, n)
+	return 1
 }

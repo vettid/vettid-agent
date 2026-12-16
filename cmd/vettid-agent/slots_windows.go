@@ -60,14 +60,15 @@ type serviceSlots struct {
 // holdTasks holds runs after one was refused because a run account was
 // not denied scheduled tasks (AGENT-SEPARATE-ACCOUNT §3). The hold is
 // latched in memory first, then kept in the runner passwords' store, so
-// a restart keeps it; nothing in this release clears it (install
-// --upgrade and the repair will). Every other slot is put out of use
-// now. It returns why, for the refused run's slot. A hold that can't be
-// written is logged; this start still holds runs by its latch.
+// a restart keeps it; install --repair or --upgrade ends it
+// (clearTaskHold), once the service's own check of the entries passes.
+// Every other slot is put out of use now. It returns why, for the refused run's slot. A hold
+// that can't be written is logged; this start still holds runs by its
+// latch.
 func (ss *serviceSlots) holdTasks(cause error, slot int) error {
-	// (chosen; not in the spec) This release has no upgrade or repair:
-	// the text says what it allows.
-	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator runs vettid-agent install --upgrade --name %s, which restores the entries, or removes this pairing and installs it again", taskdeny.Detail(cause), ss.n)
+	// (chosen; not in the spec) The text names the ways out this release
+	// has.
+	why := fmt.Sprintf("runs are held: a run was refused because a run account is not denied scheduled tasks (%s); runs stay held until an administrator runs vettid-agent install --repair --name %s, which restores the entries, or removes this pairing and installs it again", taskdeny.Detail(cause), ss.n)
 	ss.heldMu.Lock()
 	ss.held = why
 	ss.heldMu.Unlock()
@@ -107,11 +108,11 @@ func upgradeHeld(n string) (string, bool) {
 	}
 	switch {
 	case err == nil:
-		return fmt.Sprintf("runs are held: an upgrade of this pairing is under way or stopped part way; runs stay held until an administrator runs vettid-agent install --upgrade --name %s and it finishes", n), true
+		return fmt.Sprintf("runs are held: an upgrade or repair of this pairing is under way or stopped part way; runs stay held until an administrator runs vettid-agent install --repair --name %s (or the upgrade again) and it finishes", n), true
 	case errors.Is(err, os.ErrNotExist):
 		return "", false
 	}
-	return "runs are held: whether an upgrade of this pairing is under way could not be read: " + err.Error(), true
+	return "runs are held: whether an upgrade or repair of this pairing is under way could not be read: " + err.Error(), true
 }
 
 // taskHeld says whether runs are held, and why: by an upgrade's hold, by
@@ -164,7 +165,8 @@ var markOf = (*runslots.Passwords).MarkOf
 // its slot unusable until a new pair is stored; the account's own state
 // (locked out, disabled, expired) keeps the slot out of use for this
 // start only. So the service never retries a password against the
-// account's lockout.
+// account's lockout; and once one password of the pair is refused, the
+// others are marked refused untried.
 func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 	ss := &serviceSlots{n: n, dir: dir, service: service, log: log}
 	ss.runCtx, ss.runCancel = context.WithCancel(context.Background())
@@ -244,6 +246,18 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 	}
 	gen := sealed.Generation
 	ss.gen = gen
+	// A pair with one password refused is stale as a whole (the passwords
+	// are stored and changed together): once one is refused, or left with
+	// no known answer, or its mark can't be read, the rest are not tried,
+	// at this start or a later one, so no other account takes a wrong
+	// password toward its lockout (chosen; not in the spec).
+	refused := 0
+	for slot := 1; slot <= runslots.Count; slot++ {
+		if m, _, err := ss.pws.MarkOf(gen, slot); err != nil || m != runslots.NotTried {
+			refused = slot
+			break
+		}
+	}
 	for slot := 1; slot <= runslots.Count; slot++ {
 		mark, why, err := ss.pws.MarkOf(gen, slot)
 		switch {
@@ -255,6 +269,13 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 			continue
 		case mark == runslots.Attempted:
 			unusable[slot] = errAttemptLeft
+			continue
+		case refused != 0:
+			reason := fmt.Sprintf("not tried, since slot %d's password of the same pair was refused or has no known answer; an administrator stores a new pair (vettid-agent install --repair --name %s)", refused, ss.n)
+			if err := ss.pws.Refuse(gen, slot, reason); err != nil {
+				ss.log.Warn("an untried runner password could not be marked refused", "slot", slot, "err", err)
+			}
+			unusable[slot] = errors.New(reason)
 			continue
 		}
 		if err := ss.pws.Begin(gen, slot); err != nil {
@@ -286,13 +307,14 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 			}
 			unusable[slot] = fmt.Errorf("%s; it is tried again at the service's next start", cause)
 		default:
-			reason := strings.TrimSuffix(strings.TrimSpace(lerr.Error()), ".") + "; an administrator stores a new pair"
+			reason := strings.TrimSuffix(strings.TrimSpace(lerr.Error()), ".") + fmt.Sprintf("; an administrator stores a new pair (vettid-agent install --repair --name %s)", ss.n)
 			if err := ss.pws.Refuse(gen, slot, reason); err != nil {
 				// The attempt mark stays, so it is not tried again either.
 				ss.log.Warn("a refused runner password could not be marked", "slot", slot, "err", err)
 			}
 			unusable[slot] = errors.New(reason)
 			ss.log.Warn("a runner password was refused", "slot", slot)
+			refused = slot
 		}
 	}
 }

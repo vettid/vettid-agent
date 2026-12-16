@@ -29,10 +29,16 @@ func TestRunUpgrade(t *testing.T) {
 		{name: "not elevated", args: []string{"--upgrade", "--name", "work"}, code: 1, eout: "needs an administrator"},
 		{name: "done", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 0,
 			u:   installer.Upgraded{Replaced: []string{`C:\PF\VettID\work\vettid-agent.exe`}, Recorded: true},
-			out: "Recorded the run accounts' SIDs, which this install had not.\nReplaced C:\\PF\\VettID\\work\\vettid-agent.exe.\nUpgraded pairing work. The run accounts have new passwords, and their scheduled-task entries were checked again.\n"},
+			out: "Recorded the run accounts' SIDs, which this install had not.\nReplaced C:\\PF\\VettID\\work\\vettid-agent.exe.\nUpgraded pairing work. The run accounts have new passwords, their scheduled-task entries were checked again, and runs are no longer held.\n"},
+		{name: "done, a hold ended", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 0,
+			u:   installer.Upgraded{Replaced: []string{`C:\PF\VettID\work\vettid-agent.exe`}, Answered: "Stored.\nThe hold on runs is ended from the service's next start.\n"},
+			out: "Replaced C:\\PF\\VettID\\work\\vettid-agent.exe.\nThe service answered: Stored.\nThe hold on runs is ended from the service's next start.\nUpgraded pairing work."},
 		{name: "stopped", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrUpgradeStopped),
 			out: "Pairing work was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", eout: "confirmed stopped"},
+		{name: "stopped, held", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: errors.Join(fmt.Errorf("%w: x", installer.ErrUpgradeStopped), fmt.Errorf("%w: the start", installer.ErrUpgradeRunsHeld)),
+			out: "Pairing work was not upgraded: its program is as it was, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", eout: "the start"},
 		{name: "half", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: x; and putting the old files back failed: y", installer.ErrUpgradeHalf),
 			out: "upgrade failed part way: the connector's start is disabled and its runs are held.", eout: "putting the old files back failed"},
@@ -67,6 +73,77 @@ func TestRunUpgrade(t *testing.T) {
 			}
 			if calls != c.calls {
 				t.Errorf("upgrade ran %d times, want %d", calls, c.calls)
+			}
+			if !strings.Contains(out.String(), c.out) {
+				t.Errorf("out does not say %q:\n%s", c.out, out.String())
+			}
+			if !strings.Contains(eout.String(), c.eout) {
+				t.Errorf("err does not say %q:\n%s", c.eout, eout.String())
+			}
+		})
+	}
+}
+
+func TestRunRepair(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		args      []string
+		elevated  bool
+		u         installer.Upgraded
+		err       error
+		code      int
+		calls     int
+		out, eout string
+	}{
+		{name: "with --upgrade", args: []string{"--repair", "--upgrade", "--name", "work"}, elevated: true, code: 2, eout: "Usage:"},
+		{name: "no name", args: []string{"--repair"}, elevated: true, code: 2, eout: "Usage:"},
+		{name: "with a member", args: []string{"--repair", "--name", "work", "--member", "agent"}, elevated: true, code: 2, eout: "Usage:"},
+		{name: "not elevated", args: []string{"--repair", "--name", "work"}, code: 1, eout: "repairing needs an administrator"},
+		{name: "done", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1,
+			u:   installer.Upgraded{Answered: "The hold on runs is ended from the service's next start."},
+			out: "The service answered: The hold on runs is ended from the service's next start.\nRepaired pairing work. The run accounts have new passwords, their scheduled-task entries were checked again, and runs are no longer held.\n"},
+		{name: "stopped", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrRepairStopped),
+			out: "Pairing work was not repaired: no password or file was changed, and its runs are as they were.", eout: "confirmed stopped"},
+		{name: "stopped, held", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: errors.Join(fmt.Errorf("%w: x", installer.ErrRepairStopped), fmt.Errorf("%w: the start", installer.ErrRepairRunsHeld)),
+			out: "Pairing work's runs stay held. Once the reason is dealt with, run the repair again.\n", eout: "the start"},
+		{name: "no start", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: it did not respond", installer.ErrRepairNoStart),
+			out: "Pairing work was not repaired: its connector does not start", eout: "did not respond"},
+		{name: "half", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: x", installer.ErrRepairHalf),
+			out: "Pairing work's repair failed part way: the connector's start is disabled and its runs are held."},
+		{name: "unknown", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: %w: lost", installer.ErrRepairUnknown, installer.ErrHandOverNoAnswer),
+			out: "whether it holds them is not known. Its runs stay held: run the repair again.\n", eout: "lost"},
+		{name: "runs held", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: fmt.Errorf("%w: kept its hold", installer.ErrRepairRunsHeld),
+			out: "Pairing work's runs stay held. Once the reason is dealt with, run the repair again.\n", eout: "kept its hold"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			oldR, oldU, oldE, oldP := installRepair, installUpgrade, uninstallElevated, installProgram
+			t.Cleanup(func() { installRepair, installUpgrade, uninstallElevated, installProgram = oldR, oldU, oldE, oldP })
+			installProgram = func() (string, error) { return `C:\PF\VettID\work\vettid-agent.exe`, nil }
+			calls := 0
+			installRepair = func(o installer.RepairOptions) (installer.Upgraded, error) {
+				calls++
+				if o.Name != "work" || o.Program != `C:\PF\VettID\work\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil {
+					t.Errorf("options %+v", o)
+				}
+				return c.u, c.err
+			}
+			installUpgrade = func(installer.UpgradeOptions) (installer.Upgraded, error) {
+				t.Error("an upgrade ran")
+				return installer.Upgraded{}, nil
+			}
+			uninstallElevated = func() bool { return c.elevated }
+			var out, eout bytes.Buffer
+			if code := runInstall(c.args, &out, &eout); code != c.code {
+				t.Errorf("exit %d, want %d\nout: %s\nerr: %s", code, c.code, out.String(), eout.String())
+			}
+			if calls != c.calls {
+				t.Errorf("repair ran %d times, want %d", calls, c.calls)
 			}
 			if !strings.Contains(out.String(), c.out) {
 				t.Errorf("out does not say %q:\n%s", c.out, out.String())

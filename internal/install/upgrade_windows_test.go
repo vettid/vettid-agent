@@ -3,6 +3,7 @@
 package install
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -57,15 +58,15 @@ func TestSwapFiles(t *testing.T) {
 	useTestFileSDDL(t)
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{programName: "old program", launcherName: "old launcher"})
-	swapped, err := swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
+	swapped, _, err := swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
 	if err != nil || strings.Join(swapped, " ") != programName+" "+launcherName {
 		t.Fatalf("swapFiles: %v, %v", swapped, err)
 	}
 	fileIs(t, filepath.Join(dir, programName), "new program")
 	fileIs(t, filepath.Join(dir, programName+".old"), "old program")
 	fileIs(t, filepath.Join(dir, launcherName+".old"), "old launcher")
-	if later := dropOld(dir, swapped); len(later) != 0 {
-		t.Errorf("later: %v", later)
+	if later, notes := dropOld(dir, swapped); len(later) != 0 || len(notes) != 0 {
+		t.Errorf("later: %v, notes %v", later, notes)
 	}
 	gone(t, filepath.Join(dir, programName+".old"))
 	gone(t, filepath.Join(dir, launcherName+".old"))
@@ -79,7 +80,7 @@ func TestSwapFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(block, "x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	swapped, err = swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
+	swapped, _, err = swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
 	if err == nil || strings.Join(swapped, " ") != programName {
 		t.Fatalf("a failed launcher: %v, %v", swapped, err)
 	}
@@ -93,7 +94,7 @@ func TestSwapFiles(t *testing.T) {
 	// A launcher new to the install: added, and taken out again by unswap.
 	dir = t.TempDir()
 	writeFiles(t, dir, map[string]string{programName: "old program"})
-	swapped, err = swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
+	swapped, _, err = swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
 	if err != nil || strings.Join(swapped, " ") != programName+" +"+launcherName {
 		t.Fatalf("a new launcher: %v, %v", swapped, err)
 	}
@@ -110,7 +111,7 @@ func TestSettleLeftovers(t *testing.T) {
 	useTestFileSDDL(t)
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{programName + ".old": "old program", programName + ".new": "half", launcherName: "old launcher", launcherName + ".old": "older"})
-	swapped, err := swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
+	swapped, _, err := swapFiles(dir, map[string][]byte{programName: []byte("new program"), launcherName: []byte("new launcher")})
 	if err != nil || len(swapped) != 2 {
 		t.Fatalf("swapFiles: %v, %v", swapped, err)
 	}
@@ -213,6 +214,8 @@ func TestSIDRecordReal(t *testing.T) {
 // fakeUpgrade is fakeUninstall's world with the upgrade's own seams.
 type fakeUpgrade struct {
 	*fakeUninstall
+	afterSend                                             func()
+	repairing                                             bool
 	src                                                   string
 	checkMember                                           func(Member) error
 	record                                                map[int]*windows.SID
@@ -235,12 +238,12 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		b, c, d, e := memberLookup, readConfig, runnerProblems, runnerNewPassword
 		g, h, i, j, k := recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken
 		l, m, n, o, q := taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite
-		r := serviceDisabledNow
+		r, v, w := serviceDisabledNow, holdUpdate, holdRead
 		t.Cleanup(func() {
 			memberLookup, readConfig, runnerProblems, runnerNewPassword = b, c, d, e
 			recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken = g, h, i, j, k
 			taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite = l, m, n, o, q
-			serviceDisabledNow = r
+			serviceDisabledNow, holdUpdate, holdRead = r, v, w
 		})
 	}
 	f.checkMember = func(Member) error { logf("member"); return nil }
@@ -263,16 +266,29 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		f.record, f.recordErr = s, nil
 		return nil
 	}
-	holdWrite = func(path string) (bool, error) {
+	holdWrite = func(path string, st holdState) (bool, holdState, error) {
 		logf("hold")
-		if _, err := os.Lstat(path); err == nil {
-			return false, nil
+		if b, err := os.ReadFile(path); err == nil {
+			return false, parseHold(b), nil
 		}
-		return true, os.WriteFile(path, []byte("x"), 0o644)
+		return true, st, os.WriteFile(path, st.bytes(), 0o644)
+	}
+	holdUpdate = func(path string, st holdState) error { return os.WriteFile(path, st.bytes(), 0o644) }
+	holdRead = func(path string) (holdState, bool, error) {
+		b, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return holdState{}, false, nil
+		}
+		return parseHold(b), err == nil, err
 	}
 	serviceDisabledNow = func(string) (bool, error) { return f.disabled, nil }
 	runnerNewPassword = func(_ string, slot int, sid *windows.SID) ([]byte, error) {
 		logf("password %d", slot)
+		// A password changed while the hold is there: a failure from
+		// here on keeps it, so the service never logs on with the old.
+		if _, err := os.Lstat(f.hold()); err != nil {
+			t.Errorf("slot %d's password changed without the hold: %v", slot, err)
+		}
 		if !sid.Equals(f.sids[slot]) {
 			t.Errorf("slot %d: a password for %s", slot, sid)
 		}
@@ -292,10 +308,15 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 	}
 	serviceStart = func(in *Installed, _ windows.Handle) error {
 		logf("start")
+		// The service starts held: it tries no stored password and
+		// starts no run until the hand-over passes and the hold goes.
+		if _, err := os.Lstat(f.hold()); err != nil {
+			t.Errorf("the service started without the hold: %v", err)
+		}
 		if in.Config != f.cfg {
 			t.Errorf("started with the configuration %s", in.Config)
 		}
-		if !f.disabled && f.startErr == nil {
+		if !f.disabled && f.startErr == nil && !f.repairing {
 			// The new program runs: the files in place are the new ones.
 			want, _ := os.ReadFile(filepath.Join(f.src, programName))
 			if b, _ := os.ReadFile(filepath.Join(f.pf, "VettID", "work", programName)); string(b) != string(want) {
@@ -315,7 +336,13 @@ func (f *fakeUpgrade) upgrade() (Upgraded, error) {
 			if _, err := os.Lstat(f.hold()); err != nil {
 				f.t().Errorf("the hand-over without the hold: %v", err)
 			}
-			return "", f.sendErr
+			if f.afterSend != nil {
+				f.afterSend()
+			}
+			if f.sendErr != nil {
+				return "Runs stay held: x", f.sendErr
+			}
+			return "Stored.", nil
 		}})
 }
 
@@ -426,13 +453,30 @@ func TestUpgradeRecords(t *testing.T) {
 	if err != nil || !u.Recorded {
 		t.Fatalf("Upgrade: %v, recorded %v", err, u.Recorded)
 	}
-	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock check member folders record hold disable stop") {
+	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock check member folders hold record disable stop") {
 		t.Errorf("steps: %s", got)
 	}
 	f = newFakeUpgrade(t)
 	f.recordErr, f.problems = errNoRecord, []string{"it is disabled"}
 	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || strings.Contains(strings.Join(f.log, " "), "record") {
 		t.Errorf("a run account wrong: %v, steps %v", err, f.log)
+	}
+	// A record that can't be written stops the upgrade, and the hold it
+	// wrote goes.
+	f = newFakeUpgrade(t)
+	f.recordErr = errNoRecord
+	saved := recordWrite
+	t.Cleanup(func() { recordWrite = saved })
+	recordWrite = func(string, map[int]*windows.SID) error {
+		f.log = append(f.log, "record")
+		return errors.New("access denied")
+	}
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !strings.Contains(err.Error(), "access denied") {
+		t.Errorf("a record not written: %v", err)
+	}
+	f.holdIs(t, false)
+	if got := strings.Join(f.log, " "); strings.Contains(got, "disable") {
+		t.Errorf("steps after a record not written: %s", got)
 	}
 }
 
@@ -572,7 +616,7 @@ func TestSettleOldInUse(t *testing.T) {
 	if err := os.Remove(old); err == nil {
 		t.Skip("a running program's file could be deleted here")
 	}
-	swapped, err := swapFiles(dir, map[string][]byte{programName: []byte("new")})
+	swapped, _, err := swapFiles(dir, map[string][]byte{programName: []byte("new")})
 	if err != nil || len(swapped) != 1 {
 		t.Fatalf("swapFiles: %v, %v", swapped, err)
 	}
@@ -601,14 +645,30 @@ func TestUpgradeInheritedHold(t *testing.T) {
 	}
 	f.holdIs(t, true)
 
-	// Found disabled (by a half-done earlier attempt): a stop leaves it so.
+	// Found disabled by an earlier attempt whose hold says it found the
+	// start on demand and the files in place: a stop sets it to on demand.
+	f.disabled = true
+	f.log = nil
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
+		t.Fatal(err)
+	}
+	if f.disabled {
+		t.Errorf("a start the hold found on demand stays disabled: steps %v", f.log)
+	}
+	f.holdIs(t, true)
+
+	// One whose hold marks the files as changing (a half-done attempt): a
+	// stop leaves it disabled.
+	if err := os.WriteFile(f.hold(), holdState{filesChanging: true}.bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	f.disabled = true
 	f.log = nil
 	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
 		t.Fatal(err)
 	}
 	if !f.disabled || strings.Contains(strings.Join(f.log, " "), "enable") {
-		t.Errorf("a start found disabled was set back: steps %v", f.log)
+		t.Errorf("a start disabled while the files may be of two versions was set back: steps %v", f.log)
 	}
 	f.holdIs(t, true)
 
@@ -646,5 +706,547 @@ func TestUpgradePublishHalf(t *testing.T) {
 	f.holdIs(t, true)
 	if !f.disabled {
 		t.Error("the start was set back")
+	}
+}
+
+// A hold that can't be removed after a hand-over that passed is a
+// failure: runs stay held, and a start found disabled stays so.
+func TestUpgradeHoldNotRemoved(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.disabled = true
+	f.afterSend = func() {
+		// A folder with something in it in the hold's place can't be
+		// removed.
+		if err := os.Remove(f.hold()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(f.hold(), "x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeRunsHeld) || !strings.Contains(err.Error(), "could not be removed") {
+		t.Errorf("Upgrade: %v", err)
+	}
+	if !f.disabled {
+		t.Errorf("a start found disabled was set to on demand: steps %v", f.log)
+	}
+	f.holdIs(t, true)
+}
+
+// An old file in use when the new program runs is moved aside under a
+// fresh name before its removal is scheduled, so its own name is free.
+func TestDropOldInUse(t *testing.T) {
+	dir := t.TempDir()
+	ping, err := exec.LookPath("ping")
+	if err != nil {
+		t.Skip(err)
+	}
+	b, err := os.ReadFile(ping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, programName+".old")
+	if err := os.WriteFile(old, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(old, "-n", "30", "127.0.0.1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	saved := scheduleRemoval
+	t.Cleanup(func() { scheduleRemoval = saved })
+	var scheduled []string
+	scheduleRemoval = func(p string) error { scheduled = append(scheduled, p); return nil }
+	later, notes := dropOld(dir, []string{programName, "+" + launcherName})
+	if len(later) != 1 || !strings.HasPrefix(later[0], old+"-") || len(notes) != 0 || len(scheduled) != 1 || scheduled[0] != later[0] {
+		t.Fatalf("later: %v, notes %v, scheduled %v", later, notes, scheduled)
+	}
+	if _, err := os.Lstat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the old name is still taken: %v", err)
+	}
+	if _, err := os.Lstat(later[0]); err != nil {
+		t.Errorf("the file moved aside: %v", err)
+	}
+
+	// A removal at restart that can't be set: not listed as later, but
+	// named in a note.
+	if err := os.WriteFile(old, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command(old, "-n", "30", "127.0.0.1")
+	if err := cmd2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd2.Process.Kill(); cmd2.Wait() })
+	scheduleRemoval = func(string) error { return errors.New("access is denied") }
+	later, notes = dropOld(dir, []string{programName})
+	if len(later) != 0 || len(notes) != 1 || !strings.Contains(notes[0], old+"-") || !strings.Contains(notes[0], "could not be set to remove it at the next restart (access is denied)") {
+		t.Errorf("not scheduled: later %v, notes %q", later, notes)
+	}
+}
+
+// The service's answer to a hand-over that passed is kept, to be
+// printed; a failure's is in its error.
+func TestUpgradeAnswered(t *testing.T) {
+	f := newFakeUpgrade(t)
+	u, err := f.upgrade()
+	if err != nil || u.Answered != "Stored." {
+		t.Errorf("Upgrade: %q, %v", u.Answered, err)
+	}
+	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
+	if u, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) || u.Answered != "" {
+		t.Errorf("held: %q, %v", u.Answered, err)
+	}
+}
+
+// repair is upgrade's call as Repair.
+func (f *fakeUpgrade) repair() (Upgraded, error) {
+	return f.repairFrom(filepath.Join(f.pf, "VettID", "work", programName))
+}
+
+func (f *fakeUpgrade) repairFrom(program string) (Upgraded, error) {
+	f.repairing = true
+	return Repair(RepairOptions{Name: "work", Program: program, CheckMember: f.checkMember,
+		SendRunners: func(_ string, pws [][]byte) (string, error) {
+			f.log = append(f.log, fmt.Sprintf("handover %d", len(pws)))
+			if _, err := os.Lstat(f.hold()); err != nil {
+				f.t().Errorf("the hand-over without the hold: %v", err)
+			}
+			if f.sendErr != nil {
+				return "Runs stay held: x", f.sendErr
+			}
+			return "Stored.", nil
+		}})
+}
+
+// A repair is the upgrade's run without files: the program stays, the
+// service is started as it is, and the run accounts get a new pair; its
+// outcomes are the repair's own.
+func TestRepair(t *testing.T) {
+	f := newFakeUpgrade(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	before, err := os.ReadFile(filepath.Join(dir, programName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.repair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "lock check member folders hold disable stop sweep 2 folders enable start password 1 deny 1 password 2 deny 2 handover 2 end unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	if len(u.Replaced) != 0 || len(u.Later) != 0 || u.Answered != "Stored." {
+		t.Errorf("Repaired: %+v", u)
+	}
+	if after, err := os.ReadFile(filepath.Join(dir, programName)); err != nil || !bytes.Equal(after, before) {
+		t.Errorf("the program changed: %v", err)
+	}
+	f.holdIs(t, false)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".old") || strings.HasSuffix(e.Name(), ".new") {
+			t.Errorf("left in the program folder: %s", e.Name())
+		}
+	}
+
+	// Its outcomes are the repair's, not the upgrade's.
+	f.log, f.sweepErr = nil, errors.New("process 7")
+	if _, err := f.repair(); !errors.Is(err, ErrRepairStopped) || errors.Is(err, ErrUpgradeStopped) {
+		t.Errorf("a stop: %v", err)
+	}
+	f.holdIs(t, false)
+	f.log, f.sweepErr, f.startErr = nil, nil, errors.New("the service did not respond")
+	if _, err := f.repair(); !errors.Is(err, ErrRepairNoStart) || strings.Contains(err.Error(), "old files") {
+		t.Errorf("no start: %v", err)
+	}
+	f.holdIs(t, false)
+	if f.disabled {
+		t.Error("the start stays disabled after a repair that did not start")
+	}
+	f.log, f.startErr, f.sendErr = nil, nil, fmt.Errorf("%w: x", ErrTasksStillHeld)
+	if _, err := f.repair(); !errors.Is(err, ErrRepairRunsHeld) {
+		t.Errorf("held: %v", err)
+	}
+	f.holdIs(t, true)
+	f.log, f.sendErr = nil, fmt.Errorf("%w: lost", ErrHandOverNoAnswer)
+	if _, err := f.repair(); !errors.Is(err, ErrRepairUnknown) {
+		t.Errorf("lost: %v", err)
+	}
+	f.holdIs(t, true)
+	f.log, f.sendErr = nil, nil
+	if _, err := f.repair(); err != nil {
+		t.Fatal(err)
+	}
+	f.holdIs(t, false)
+}
+
+// The repair's own checks stop it before the hold: a program other than
+// the installed one, and files an upgrade stopped part way left.
+func TestRepairChecks(t *testing.T) {
+	f := newFakeUpgrade(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	if _, err := f.repairFrom(filepath.Join(f.src, programName)); !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), "the repair runs from the installed program") {
+		t.Errorf("another program: %v", err)
+	}
+	for _, left := range []string{programName + ".old", launcherName + ".new"} {
+		f.log = nil
+		writeFiles(t, dir, map[string]string{left: "x"})
+		_, err := f.repair()
+		want := ", left by an earlier upgrade, was in use and could not be removed: remove it after a restart, then run the repair again"
+		if strings.HasSuffix(left, ".new") {
+			want = ", left by an earlier upgrade, is in the program folder: run the upgrade again, which settles it"
+		}
+		if !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), filepath.Join(dir, left)+want) {
+			t.Errorf("%s left: %v", left, err)
+		}
+		if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "disable") {
+			t.Errorf("%s left: steps %s", left, got)
+		}
+		f.holdIs(t, false)
+		if err := os.Remove(filepath.Join(dir, left)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A file moved aside by an earlier upgrade is not a stop.
+	writeFiles(t, dir, map[string]string{programName + ".old-0a1b2c3d": "x"})
+	f.log = nil
+	if _, err := f.repair(); err != nil {
+		t.Errorf("with a file moved aside: %v", err)
+	}
+}
+
+// A start found disabled with no earlier hold was disabled by someone
+// else: it is disabled again on success, and said so. One found with an
+// earlier attempt's hold was disabled by that attempt: success sets it
+// to on demand. For the upgrade and the repair.
+func TestStartAsFound(t *testing.T) {
+	for _, run := range []string{"upgrade", "repair"} {
+		t.Run(run, func(t *testing.T) {
+			f := newFakeUpgrade(t)
+			do := f.upgrade
+			if run == "repair" {
+				do = f.repair
+			}
+			f.disabled = true
+			u, err := do()
+			if err != nil || !f.disabled || !strings.Contains(u.Note, "The service's start was disabled before this "+run+", so it is disabled again") {
+				t.Errorf("disabled by someone else: disabled %v, note %q, %v", f.disabled, u.Note, err)
+			}
+			f.holdIs(t, false)
+			if err := os.WriteFile(f.hold(), holdState{}.bytes(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.disabled = true
+			u, err = do()
+			if err != nil || f.disabled || strings.Contains(u.Note, "disabled again") {
+				t.Errorf("disabled by an earlier attempt: disabled %v, note %q, %v", f.disabled, u.Note, err)
+			}
+			f.holdIs(t, false)
+		})
+	}
+}
+
+// A start that can't be set back keeps the hold: on success (disabled
+// again) and on a stop (on demand again).
+func TestStartNotSetBackKeepsHold(t *testing.T) {
+	f := newFakeUpgrade(t)
+	saved := serviceDisable
+	t.Cleanup(func() { serviceDisable = saved })
+	f.disabled = true
+	calls := 0
+	serviceDisable = func(s string) error {
+		calls++
+		if calls > 1 {
+			return errors.New("access is denied")
+		}
+		return saved(s)
+	}
+	if _, err := f.repair(); !errors.Is(err, ErrRepairRunsHeld) || strings.Count(err.Error(), "could not be disabled again: access is denied") != 1 {
+		t.Errorf("not disabled again (said once): %v", err)
+	}
+	f.holdIs(t, true)
+	serviceDisable = saved
+	if err := os.Remove(f.hold()); err != nil {
+		t.Fatal(err)
+	}
+
+	f.disabled = false
+	f.sweepErr = errors.New("process 7")
+	enable := serviceEnable
+	t.Cleanup(func() { serviceEnable = enable })
+	serviceEnable = func(string) (bool, error) { return false, errors.New("access is denied") }
+	_, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrUpgradeRunsHeld) || !strings.Contains(err.Error(), "could not be set back to on demand") {
+		t.Errorf("not enabled again: %v", err)
+	}
+	f.holdIs(t, true)
+}
+
+// The hold's state: written as read, and a line missing or not as
+// written counts as yes.
+func TestHoldState(t *testing.T) {
+	for _, st := range []holdState{{}, {startDisabled: true}, {filesChanging: true}, {startDisabled: true, filesChanging: true}} {
+		if got := parseHold(st.bytes()); got != st {
+			t.Errorf("%+v read back as %+v", st, got)
+		}
+	}
+	yes := holdState{startDisabled: true, filesChanging: true, defaulted: true}
+	for what, b := range badHolds() {
+		if got := parseHold(b); got != yes {
+			t.Errorf("%s: %+v", what, got)
+		}
+	}
+}
+
+// badHolds are holds in no form the writer makes.
+func badHolds() map[string][]byte {
+	ok := string(holdState{}.bytes())
+	return map[string][]byte{
+		"an older hold":         []byte(holdFirstLine + "\n"),
+		"a field missing":       []byte(holdFirstLine + "\n" + holdStartDisabled + "no\n"),
+		"conflicting repeats":   []byte(ok + holdFilesChanging + "yes\n"),
+		"torn":                  []byte(ok[:len(ok)-4]),
+		"trailing data":         []byte(ok + "x"),
+		"a value not yes or no": []byte(holdFirstLine + "\n" + holdStartDisabled + "no\n" + holdFilesChanging + "maybe\n"),
+		"oversized":             append([]byte(ok), bytes.Repeat([]byte(" "), holdCap)...),
+		"empty":                 nil,
+	}
+}
+
+// A hold in no form the writer makes stops the repair before anything
+// changes: it is kept as it is, and nothing is handed over.
+func TestRepairRefusedOnBadHold(t *testing.T) {
+	for what, b := range badHolds() {
+		t.Run(what, func(t *testing.T) {
+			f := newFakeUpgrade(t)
+			if err := os.WriteFile(f.hold(), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := f.repair()
+			if !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), "may be of two versions") {
+				t.Errorf("repair: %v", err)
+			}
+			if got := strings.Join(f.log, " "); strings.Contains(got, "handover") || strings.Contains(got, "disable") {
+				t.Errorf("steps %s", got)
+			}
+			if after, err := os.ReadFile(f.hold()); err != nil || !bytes.Equal(after, b) {
+				t.Errorf("the hold changed: %v", err)
+			}
+		})
+	}
+}
+
+// A mark that can't be written before the swap stops the upgrade; one
+// that can't be cleared after it is a note.
+func TestHoldUpdateFails(t *testing.T) {
+	f := newFakeUpgrade(t)
+	upd := holdUpdate
+	calls, failAt := 0, 1
+	holdUpdate = func(path string, st holdState) error {
+		calls++
+		if calls == failAt {
+			return errors.New("access is denied")
+		}
+		return upd(path, st)
+	}
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !strings.Contains(err.Error(), "marking the files as changing") {
+		t.Errorf("the mark not written: %v", err)
+	}
+	f.holdIs(t, false)
+	if _, err := os.Lstat(filepath.Join(f.pf, "VettID", "work", programName+".new")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a file was staged: %v", err)
+	}
+	calls, failAt, f.log = 0, 2, nil
+	u, err := f.upgrade()
+	if err != nil || !strings.Contains(u.Note, "The upgrade's hold could not be updated (access is denied)") {
+		t.Errorf("the mark not cleared: note %q, %v", u.Note, err)
+	}
+	f.holdIs(t, false)
+}
+
+// A hold taken over that was in no form the writer makes: the start is
+// disabled again on success, and the note says it may have been.
+func TestStartDefaultedHold(t *testing.T) {
+	f := newFakeUpgrade(t)
+	if err := os.WriteFile(f.hold(), []byte(holdFirstLine+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.upgrade()
+	if err != nil || !f.disabled || !strings.Contains(u.Note, "The service's start may have been (the upgrade's hold could not be read as written) disabled before this upgrade") {
+		t.Errorf("disabled %v, note %q, %v", f.disabled, u.Note, err)
+	}
+}
+
+// An upgrade marks the files as changing before the first rename and
+// clears it once both new files run: a retry whose launcher fails after
+// the program's .old was settled leaves no .new or .old, and the repair
+// is still refused; an upgrade that completes lets it run.
+func TestRepairRefusedAfterMixedRetry(t *testing.T) {
+	f := newFakeUpgrade(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	var marks []bool
+	upd := holdUpdate
+	holdUpdate = func(path string, st holdState) error {
+		marks = append(marks, st.filesChanging)
+		return upd(path, st)
+	}
+	// Attempt 1 stops after the passwords: the hold stays, its mark
+	// cleared (both files were in place and ran).
+	f.denyAddErr = errors.New("a task file refused")
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(marks) != "[true false]" {
+		t.Errorf("marks %v, want set then cleared", marks)
+	}
+	// Attempt 2: the launcher can't be staged (a folder with something
+	// in it in the way of its .new), after the program was swapped.
+	f.denyAddErr = nil
+	block := filepath.Join(dir, launcherName+".new")
+	origRename := renameHook
+	t.Cleanup(func() { renameHook = origRename })
+	renameHook = func(from, to string) {
+		if strings.HasSuffix(to, programName) && strings.HasSuffix(from, ".new") {
+			if err := os.MkdirAll(filepath.Join(block, "x"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := f.upgrade(); err == nil {
+		t.Fatal("the retry passed with its launcher blocked")
+	}
+	renameHook = origRename
+	if err := os.RemoveAll(block); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []string{programName + ".new", programName + ".old", launcherName + ".new", launcherName + ".old"} {
+		if _, err := os.Lstat(filepath.Join(dir, e)); err == nil {
+			os.Remove(filepath.Join(dir, e))
+		}
+	}
+	f.holdIs(t, true)
+	f.log = nil
+	_, err := f.repair()
+	if !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), "an upgrade stopped part way while it changed the program files") {
+		t.Errorf("repair after a mixed retry: %v", err)
+	}
+	if strings.Contains(strings.Join(f.log, " "), "handover") {
+		t.Errorf("the repair handed over: %v", f.log)
+	}
+	f.holdIs(t, true)
+	// An upgrade that completes clears it all; the repair then runs.
+	f.log = nil
+	if _, err := f.upgrade(); err != nil {
+		t.Fatal(err)
+	}
+	f.holdIs(t, false)
+	if _, err := f.repair(); err != nil {
+		t.Errorf("repair after a completed upgrade: %v", err)
+	}
+}
+
+// A start an administrator disabled stays disabled across attempts: the
+// first attempt's hold keeps it, a failed hand-over keeps the hold, and
+// the repair that then succeeds disables the start again.
+func TestStartDisabledAcrossAttempts(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.disabled = true
+	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) {
+		t.Fatal(err)
+	}
+	f.holdIs(t, true)
+	f.sendErr = nil
+	f.log = nil
+	u, err := f.repair()
+	if err != nil || !f.disabled || !strings.Contains(u.Note, "so it is disabled again") || !strings.Contains(u.Note, "sc.exe config") {
+		t.Errorf("the repair after: disabled %v, note %q, %v", f.disabled, u.Note, err)
+	}
+	f.holdIs(t, false)
+}
+
+// A moved-aside old file whose removal at restart can't be set, met by
+// settleLeftovers, is named in a note.
+func TestSettleLeftoversNotScheduled(t *testing.T) {
+	useTestFileSDDL(t)
+	dir := t.TempDir()
+	ping, err := exec.LookPath("ping")
+	if err != nil {
+		t.Skip(err)
+	}
+	b, err := os.ReadFile(ping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, programName+".old")
+	if err := os.WriteFile(old, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, map[string]string{programName: "current"})
+	cmd := exec.Command(old, "-n", "30", "127.0.0.1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	if err := os.Remove(old); err == nil {
+		t.Skip("a running program's file could be deleted here")
+	}
+	saved := scheduleRemoval
+	t.Cleanup(func() { scheduleRemoval = saved })
+	scheduleRemoval = func(string) error { return errors.New("access is denied") }
+	_, notes, err := swapFiles(dir, map[string][]byte{programName: []byte("new")})
+	if err != nil || len(notes) != 1 || !strings.Contains(notes[0], old+"-") || !strings.Contains(notes[0], "(access is denied)") {
+		t.Errorf("notes %q, %v", notes, err)
+	}
+}
+
+// The real hold functions: written, found again with its state, replaced
+// through its -next copy (one a stop left is replaced too), read back;
+// a hold others can change is refused. CI only (owned by Administrators).
+func TestHoldFilesReal(t *testing.T) {
+	requireElevatedInstall(t)
+	dir := t.TempDir()
+	hold := filepath.Join(dir, channel.UpgradeHoldName)
+	created, st, err := writeHold(hold, holdState{startDisabled: true})
+	if err != nil || !created || st != (holdState{startDisabled: true}) {
+		t.Fatalf("writeHold: %v, %+v, %v", created, st, err)
+	}
+	created, st, err = writeHold(hold, holdState{})
+	if err != nil || created || st != (holdState{startDisabled: true}) {
+		t.Errorf("writeHold again: %v, %+v, %v", created, st, err)
+	}
+	if err := os.WriteFile(hold+"-next", []byte("left by a stop"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateHold(hold, holdState{startDisabled: true, filesChanging: true}); err != nil {
+		t.Fatalf("updateHold: %v", err)
+	}
+	if _, err := os.Lstat(hold + "-next"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the -next copy is left: %v", err)
+	}
+	st, there, err := readHold(hold)
+	if err != nil || !there || st != (holdState{startDisabled: true, filesChanging: true}) {
+		t.Errorf("readHold: %+v, %v, %v", st, there, err)
+	}
+	if _, there, err := readHold(filepath.Join(dir, "none")); err != nil || there {
+		t.Errorf("readHold of none: %v, %v", there, err)
+	}
+	// One the Users group may change.
+	open := filepath.Join(dir, "open")
+	if err := writeNewWithAccess(open, holdState{}.bytes(), "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;BU)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readHold(open); err == nil {
+		t.Error("a hold others can change was read")
+	}
+	if _, _, err := writeHold(open, holdState{}); err == nil {
+		t.Error("a hold others can change was taken over")
 	}
 }

@@ -818,3 +818,59 @@ func TestUninstallRecordAncestor(t *testing.T) {
 		t.Errorf("Uninstall: %v", err)
 	}
 }
+
+// With no service and no state at first, a second lookup that can't be
+// read stops the uninstall before accounts, config or program are
+// removed: the keys may be there, and no one deleted them.
+func TestUninstallSecondLookupErr(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.exists = false
+	saved := stateLook
+	t.Cleanup(func() { stateLook = saved })
+	calls := 0
+	stateLook = func(state string) (bool, error) {
+		calls++
+		if calls == 2 {
+			return false, errors.New("whether the state folder is there could not be read: access denied")
+		}
+		return saved(state)
+	}
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "no service deleted the pairing's keys") {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); strings.Contains(got, "remove ") || strings.Contains(got, "revoke") {
+		t.Errorf("removed after an inconclusive lookup: %s", got)
+	}
+	if !f.programThere() {
+		t.Error("the program folder went")
+	}
+}
+
+// What an upgrade left in the program folder goes with it; other names
+// are not taken for leftovers.
+func TestUninstallUpgradeLeftovers(t *testing.T) {
+	f := newFakeUninstall(t)
+	dir := filepath.Join(f.pf, "VettID", "work")
+	for _, n := range []string{programName + ".new", programName + ".old", launcherName + ".old-0a1b2c3d"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+	for name, want := range map[string]bool{
+		programName + ".new": true, programName + ".old": true, launcherName + ".old-0a1b2c3d": true,
+		strings.ToUpper(programName) + ".OLD": true,
+		programName + ".old-0a1b2c3":          false, programName + ".old-0a1b2c3g": false,
+		programName + ".bak": false, "other.exe.old": false, programName: false,
+	} {
+		if got := isUpgradeLeftover(name); got != want {
+			t.Errorf("isUpgradeLeftover(%q) = %v", name, got)
+		}
+	}
+}

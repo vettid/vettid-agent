@@ -519,11 +519,23 @@ func runSteps(steps []step) error {
 
 // realSteps are Install's changes on this computer.
 func realSteps(o Options, in *Installed) ([]step, error) {
-	program, err := os.ReadFile(o.Program)
+	// From a folder only an administrator can change, and by handles that
+	// refuse a link, as the upgrade reads them: so that what is installed
+	// is what an administrator put there, not a file swapped in by
+	// another account between the check and the read.
+	src, err := filepath.Abs(o.Program)
+	if err != nil {
+		return nil, fmt.Errorf("%w: the program %s: %v", ErrInstallFailed, o.Program, err)
+	}
+	if err := sourceCheck(filepath.Dir(src)); err != nil {
+		return nil, fmt.Errorf("%w: the program's folder %s must be one only an administrator can change, so that what is installed is what an administrator put there; copy the installer into such a folder (for example a new folder under %%ProgramFiles%%) and run it from there: %v", ErrInstallFailed, filepath.Dir(src), err)
+	}
+	o.Program = src
+	program, err := readNoLink(o.Program)
 	if err != nil {
 		return nil, fmt.Errorf("%w: reading the program %s: %v", ErrInstallFailed, o.Program, err)
 	}
-	launcher, err := os.ReadFile(filepath.Join(filepath.Dir(o.Program), launcherName))
+	launcher, err := readNoLink(filepath.Join(filepath.Dir(o.Program), launcherName))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: reading the launcher: %v", ErrInstallFailed, err)
 	}

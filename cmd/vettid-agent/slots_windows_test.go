@@ -242,6 +242,90 @@ func TestOpenSlotsRefusals(t *testing.T) {
 	}
 }
 
+// Once one password of the pair is refused, the others are not tried,
+// at that start or a later one, until a new pair is stored.
+func TestOpenSlotsStopsAtRefusal(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	logon.code[1] = 1326
+	for i := 0; i < 2; i++ {
+		ss = openSlots("test", dir, svc, testLog)
+		got := joined(ss)
+		ss.Close()
+		if logon.tries[1] != 1 || logon.tries[2] != 0 {
+			t.Errorf("start %d: logons %v, want slot 1 once and slot 2 never", i, logon.tries)
+		}
+		if !strings.Contains(got, "Run slot 1: out of use:") || !strings.Contains(got, "a wrong password") ||
+			!strings.Contains(got, "Run slot 2: out of use: not tried, since slot 1's password of the same pair was refused or has no known answer; an administrator stores a new pair (vettid-agent install --repair --name test)") {
+			t.Errorf("start %d: %q", i, got)
+		}
+	}
+	// A new pair is tried again in full.
+	logon.code[1] = 0
+	ss = openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Cc3#-three"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	logon.want[1] = "Cc3#-three"
+	ss.Close()
+	ss = openSlots("test", dir, svc, testLog)
+	if got := joined(ss); got != "Run slot 1: free.\nRun slot 2: free." || logon.tries[2] != 1 {
+		t.Errorf("a new pair: logons %v, lines %q", logon.tries, got)
+	}
+	ss.Close()
+	logon.cleared(t)
+}
+
+// A later slot's mark stops an earlier untried one too: slot 2 marked
+// refused (or left attempted) and slot 1 untried, slot 1 is not tried.
+func TestOpenSlotsStopsAtLaterMark(t *testing.T) {
+	for _, mark := range []string{"refused", "attempted"} {
+		t.Run(mark, func(t *testing.T) {
+			logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+			dir, svc := testStateDir(t)
+			logon.dir = dir
+			ss := openSlots("test", dir, svc, testLog)
+			if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+				t.Fatal(err)
+			}
+			ss.Close()
+			pws, err := runslots.OpenPasswords(filepath.Join(dir, "runners"), svc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sealed, _, err := pws.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mark == "refused" {
+				err = pws.Refuse(sealed.Generation, 2, "a wrong password")
+			} else {
+				err = pws.Begin(sealed.Generation, 2)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pws.Close()
+			ss = openSlots("test", dir, svc, testLog)
+			got := joined(ss)
+			ss.Close()
+			if logon.tries[1] != 0 || logon.tries[2] != 0 {
+				t.Errorf("logons %v, want none", logon.tries)
+			}
+			if !strings.Contains(got, "Run slot 1: out of use: not tried, since slot 2's password of the same pair was refused or has no known answer") {
+				t.Errorf("%q", got)
+			}
+			logon.cleared(t)
+		})
+	}
+}
+
 // A logon whose answer was never kept (the service crashed with its
 // attempt mark written) counts as refused: not tried again; and when
 // the attempt mark cannot be written, no logon is made.
@@ -1179,7 +1263,7 @@ func TestUpgradeHold(t *testing.T) {
 		if logon.tries[1] != 0 || logon.tries[2] != 0 {
 			t.Errorf("start %d tried a logon while held: %v", i, logon.tries)
 		}
-		if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: runs are held: an upgrade of this pairing is under way") {
+		if got := joined(ss); !strings.Contains(got, "Run slot 1: out of use: runs are held: an upgrade or repair of this pairing is under way") {
 			t.Errorf("start %d: %q", i, got)
 		}
 		ss.Close()
@@ -1196,7 +1280,7 @@ func TestUpgradeHold(t *testing.T) {
 	if err := os.WriteFile(hold, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, o, ok := ss.prepareRun(context.Background(), nil, `C:\Windows\System32\cmd.exe`, nil); ok || o.Err == nil || !strings.Contains(o.Err.Error(), "install --upgrade --name test") {
+	if _, o, ok := ss.prepareRun(context.Background(), nil, `C:\Windows\System32\cmd.exe`, nil); ok || o.Err == nil || !strings.Contains(o.Err.Error(), "install --repair --name test") {
 		t.Errorf("a run while held: ok %v, %v", ok, o.Err)
 	}
 	serviceProgramDir = func() (string, error) { return "", errors.New("no program path") }

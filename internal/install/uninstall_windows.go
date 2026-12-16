@@ -3,6 +3,7 @@
 package install
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -93,6 +94,7 @@ var (
 	serviceRightsBack  = func(sid *windows.SID) error { return runner.AddRights(sid, []string{assignPrimaryToken}) }
 	eventSourceRemove  = eventlog.Remove
 	stateRemove        = removeTree
+	stateLook          = stateThere
 	agentFolderRevoke  = revokeAgentFolderAccess
 	profileDelete      = realProfileDelete
 	profileWait        = 2 * time.Minute
@@ -182,7 +184,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err != nil {
 		return stop("whether the service %s is there could not be read: %v", u.Service, err)
 	}
-	hasState, err := stateThere(state)
+	hasState, err := stateLook(state)
 	if err != nil {
 		return stop("%v", err)
 	}
@@ -271,8 +273,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	// made it), while the service is still there: if it can't be removed,
 	// the service is kept, so a later uninstall can forget again.
 	stateKept := false
-	there, err := stateThere(state)
-	if err == nil && there && !u.Forgotten && !o.KeysOverwrite {
+	there, err := stateLook(state)
+	switch {
+	case u.Forgotten || o.KeysOverwrite:
+	case err != nil:
+		// Not known, with no forget: the keys may be there, so nothing
+		// else is removed.
+		return stopKeys("%v, and no service deleted the pairing's keys", err)
+	case there:
 		// Seen only now, with no forget: overwritten only with the flag.
 		return stopKeys("the state folder %s is there, and no service deleted the pairing's keys in it", state)
 	}
@@ -428,6 +436,13 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 	} else {
 		names = append(names, sidRecordName)
 	}
+	// What an upgrade left: a staged .new, an .old not yet dropped, and
+	// an .old moved aside while in use.
+	extra, err := upgradeLeftovers(dir)
+	if err != nil {
+		u.Left = append(u.Left, fmt.Sprintf("the program folder %s (its files could not be listed: %v)", dir, err))
+	}
+	names = append(names, extra...)
 	// An upgrade's hold, kept while anything else is left: the service
 	// may still be there to start.
 	if hold := filepath.Join(dir, channel.UpgradeHoldName); len(u.Left) > 0 {
@@ -435,7 +450,8 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 			u.Left = append(u.Left, fmt.Sprintf("%s (an upgrade's hold on runs, kept while the rest is left)", hold))
 		}
 	} else {
-		names = append(names, channel.UpgradeHoldName)
+		// With its update's next copy, if a stop left one.
+		names = append(names, channel.UpgradeHoldName, channel.UpgradeHoldName+"-next")
 	}
 	for _, f := range names {
 		p := filepath.Join(dir, f)
@@ -467,6 +483,42 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 	if err := removeIfThere(filepath.Dir(dir)); err != nil && !inUse(err) {
 		u.Left = append(u.Left, fmt.Sprintf("the folder %s (%v)", filepath.Dir(dir), err))
 	}
+}
+
+// upgradeLeftovers lists the files in the program folder dir that an
+// upgrade leaves: <file>.new, <file>.old and <file>.old-<8 hex>, for the
+// program and the launcher.
+func upgradeLeftovers(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if isUpgradeLeftover(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
+// isUpgradeLeftover says whether name is one of upgradeLeftovers' forms.
+func isUpgradeLeftover(name string) bool {
+	for _, f := range []string{programName, launcherName} {
+		rest, ok := strings.CutPrefix(strings.ToLower(name), strings.ToLower(f))
+		if !ok {
+			continue
+		}
+		if rest == ".new" || rest == ".old" {
+			return true
+		}
+		if h, ok := strings.CutPrefix(rest, ".old-"); ok && len(h) == 8 {
+			if _, err := hex.DecodeString(h); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // notLink checks that path is a folder and not a link (a reparse point).
