@@ -249,12 +249,29 @@ pairing's name (1 to 32 lowercase letters, digits or hyphens) and
     "<folder>\vettid-agent.exe" install --name <n> --member <account>
 
 It prints the account and its SID and asks you to confirm (`--yes`
-skips the question; the account is printed either way). It makes:
+skips the question; the account is printed either way).
+
+For runs, add `--run-path <folder>` (at most 16) for each folder where
+a program named without its path is also looked for, after Windows'
+own folders. Each must be one only an administrator can change, as must
+every folder above it. Add `--run-env <NAME>=<VALUE>` (at most 32) for
+each variable every run is given. A run variable is for a setting a
+program needs, not for a secret: secrets come from the vault. Install
+checks both before it changes anything, and the service checks them
+again each time it starts; if they no longer pass, it refuses to start,
+and `status` says so. Install, `status` and the service's log name the
+variables but never show their values.
+
+It makes:
 
 - the program folder `C:\Program Files\VettID\<n>\`, which only an
   administrator can change;
 - the configuration `C:\ProgramData\VettID\agent\<n>.json`, which the
   member and the service can read and only an administrator can change;
+- the run configuration `C:\ProgramData\VettID\agent\<n>.run.json`,
+  holding the run path and variables, which only the service can read
+  and only an administrator can change; an upgrade or a repair leaves it
+  as it is;
 - the service `vettid-agent-<n>`, which runs as
   `NT SERVICE\vettid-agent-<n>`, starts on demand, and has one granted
   privilege (`SeAssignPrimaryTokenPrivilege`); the member may start it
@@ -327,8 +344,8 @@ The service deletes the pairing's keys first. If it can't, uninstall
 stops and removes nothing; `--keys-overwrite` then overwrites the keys
 as an administrator instead and goes on. Then it removes the run
 accounts and their rights and entries, the service, its grant and event
-source, the state and configuration, the program folder and the
-shortcuts. Your vault still lists the agent until you remove it in the
+source, the state, the run configuration and the configuration, the
+program folder and the shortcuts. Your vault still lists the agent until you remove it in the
 VettID app. Uninstall stopped part way can be run again; it resumes.
 
 What may be left, and is named when it is:

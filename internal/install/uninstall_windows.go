@@ -118,8 +118,8 @@ var (
 //     by the SID it has;
 //  6. the service account's rights, then the service, then its event
 //     source;
-//  7. the service's entry on the agent folder, the configuration file and
-//     the program folder;
+//  7. the service's entry on the agent folder, the run configuration, the
+//     configuration file and the program folder;
 //  8. the service account's profile, which Windows may hold for a while
 //     after the service is deleted.
 //
@@ -364,9 +364,18 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		}
 	}
 
-	// 7. The agent folder's entry, the configuration, the program.
+	// 7. The agent folder's entry, the run configuration and the
+	// configuration, the program.
 	if err := agentFolderRevoke(n); err != nil {
 		left("the service's entry on the folder "+agentDir, err)
+	}
+	rc := runConfigPathFor(cfg)
+	if _, err := os.Lstat(rc); err == nil {
+		if err := os.Remove(rc); err != nil {
+			left("the run configuration "+rc, err)
+		} else {
+			done("the run configuration " + rc)
+		}
 	}
 	if _, err := os.Lstat(cfg); err == nil {
 		if err := os.Remove(cfg); err != nil {

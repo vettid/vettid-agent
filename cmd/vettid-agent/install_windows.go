@@ -49,8 +49,12 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 	yes := fs.Bool("yes", false, "install without asking to confirm the account (it is still printed)")
 	upgrade := fs.Bool("upgrade", false, "replace an installed pairing's program with this one, its state staying")
 	repair := fs.Bool("repair", false, "run from the installed program: give an installed pairing's run accounts new passwords and restore their scheduled-task entries, ending a hold on its runs")
+	var runPath runPathFlag
+	var runEnv runEnvFlag
+	fs.Var(&runPath, "run-path", "a `FOLDER` a program named without its path is also looked up in, after Windows' own; one only an administrator can change (repeat it, at most 16)")
+	fs.Var(&runEnv, "run-env", "a `NAME=VALUE` variable every run is given: a setting, not a secret (repeat it, at most 32)")
 	fs.Usage = func() {
-		fmt.Fprint(stderr, `Usage: vettid-agent install --name NAME --member ACCOUNT [--yes]
+		fmt.Fprint(stderr, `Usage: vettid-agent install --name NAME --member ACCOUNT [--yes] [--run-path FOLDER]... [--run-env NAME=VALUE]...
        vettid-agent install --upgrade --name NAME
        vettid-agent install --repair --name NAME
 
@@ -66,6 +70,11 @@ file: it gives the run accounts new passwords, restores their
 scheduled-task entries and hands the passwords over, which ends a hold
 on the pairing's runs once the service's own check passes.
 
+--run-path and --run-env are written to the pairing's run configuration,
+which only an administrator can change and only the service reads. A
+run variable is for a setting a program needs; a secret comes from the
+vault, never from here.
+
 `)
 		fs.PrintDefaults()
 	}
@@ -77,7 +86,7 @@ on the pairing's runs once the service's own check passes.
 		return 2
 	}
 	if *upgrade || *repair {
-		if *name == "" || *member != "" || *yes || fs.NArg() > 0 {
+		if *name == "" || *member != "" || *yes || fs.NArg() > 0 || len(runPath) > 0 || len(runEnv.vars) > 0 || runEnv.badForm {
 			fs.Usage()
 			return 2
 		}
@@ -96,6 +105,22 @@ on the pairing's runs once the service's own check passes.
 	}
 	if !channel.ValidName(*name) {
 		fmt.Fprintf(stderr, "vettid-agent install: %q is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not a Windows device name.\n", *name)
+		return 2
+	}
+	// The run path and variables, checked as the service checks them at
+	// each start, by the separate-account rules (AGENT-PLAN §4.9), which
+	// only the run path's check uses.
+	if len(runPath) > 0 {
+		useServiceRules()
+	}
+	vars, err := runEnv.get()
+	if err != nil {
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		return 2
+	}
+	rc := channel.RunConfig{RunPath: runPath, RunEnv: vars}
+	if _, err := checkRunSettings(rc); err != nil {
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
 		return 2
 	}
 	m, err := installResolve(*member)
@@ -118,12 +143,13 @@ on the pairing's runs once the service's own check passes.
 	if err != nil {
 		return fail(installer.Refusal(fmt.Errorf("%w: finding this program: %v", installer.ErrInstallFailed, err), m.Name))
 	}
-	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog, SendRunners: sendRunners, RunnersStored: queryRunners})
+	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog, SendRunners: sendRunners, RunnersStored: queryRunners, Run: rc})
 	kept := errors.Is(err, installer.ErrRunnersNotStored) || errors.Is(err, installer.ErrRunnersUnknown)
 	if err != nil && !kept {
 		return fail(installer.Refusal(err, m.Name))
 	}
 	fmt.Fprintf(stdout, "Installed the service %s, the program in %s and the configuration %s.\n", in.Service, in.ProgramDir, in.Config)
+	fmt.Fprintln(stdout, runConfigLine(in.RunConfig, rc))
 	if len(in.Runners) > 0 {
 		fmt.Fprintf(stdout, "Made the run accounts %s.\n", strings.Join(in.Runners, " and "))
 	}

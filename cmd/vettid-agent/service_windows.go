@@ -57,6 +57,7 @@ const (
 	codeConfig    uint32 = 110 // the configuration file is missing or fails its check
 	codePipeTaken uint32 = 111 // the channel's name is taken (AGENT-SEPARATE-ACCOUNT §4)
 	codeChannel   uint32 = 112 // the channel or the state directory failed
+	codeRunConfig uint32 = 113 // the run configuration fails its check
 )
 
 // The power events that end a sleep (WM_POWERBROADCAST's PBT_*):
@@ -167,6 +168,15 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 	if err != nil {
 		return fail(codeConfig)
 	}
+	// The run path and variables, checked by the separate-account rules
+	// set above: a refused one refuses the start (AGENT-PLAN §4.9). The
+	// reason names a folder or a variable, never a value.
+	runSet, err := loadRunSettings(s.name)
+	if err != nil {
+		logger.Error("the run configuration is refused", "reason", err.Error())
+		return fail(codeRunConfig)
+	}
+	logger.Info("run configuration", "run_path", len(runSet.path), "run_env", runVarNames(runSet.vars))
 	l, err := channel.Listen(channel.ListenConfig{
 		Pipe: cfg.Pipe, Owner: channel.ServiceAccount(s.name), Member: cfg.Member, Version: readVersion().Version,
 		OnRefused: func(op channel.Op, err error) {
@@ -194,6 +204,7 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		// refuses is a start it refuses, said with its code.
 		return fail(codeChannel)
 	}
+	ss.run = runSet
 	h := hostWithSlots(dir, cfg, logger, ss)
 	stopTick := ss.startTick(ctx, tidyEvery)
 	defer stopTick() // before ss.Close: the tick ends first
@@ -363,7 +374,7 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h.SetRunners = ss.setRunners
 	h.RunnersStored = ss.runnersStored
 	h.ClearTaskHold = ss.clearTaskHold
-	h.SlotLines = ss.lines
+	h.SlotLines = func() []string { return append(ss.lines(), ss.run.statusLine()) }
 	h.runs = ss
 	return h
 }

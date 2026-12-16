@@ -134,52 +134,65 @@ func checkServiceConfig(c ServiceConfig, path string) (ServiceConfig, error) {
 
 func readConfigAt(path, n string) (ServiceConfig, error) {
 	var c ServiceConfig
-	noService := func(why string, a ...any) error {
-		return fmt.Errorf("%w: %s %s", ErrNoService, path, fmt.Sprintf(why, a...))
+	b, err := readAdminFile(path)
+	if err != nil {
+		return c, fmt.Errorf("%w: %s %v", ErrNoService, path, err)
 	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return c, fmt.Errorf("%w: %s is not valid JSON", ErrNoService, path)
+	}
+	if !validPipe(n, c.Pipe) {
+		return c, fmt.Errorf("%w: %s does not name this pairing's channel", ErrNoService, path)
+	}
+	return c, nil
+}
+
+// errFileMissing: readAdminFile's file is not there.
+var errFileMissing = errors.New("does not exist")
+
+// readAdminFile reads the file at path, at most maxConfig bytes, through
+// a handle that does not follow a link: a link or a folder is refused, and
+// so is a file that anyone but an administrator can change (adminOnly).
+// Its errors say why, to follow the path; a missing file is
+// errFileMissing.
+func readAdminFile(path string) ([]byte, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return c, noService("is not a valid path")
+		return nil, errors.New("is not a valid path")
 	}
 	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-			return c, noService("does not exist")
+			return nil, errFileMissing
 		}
-		return c, noService("can't be opened: %v", err)
+		return nil, fmt.Errorf("can't be opened: %v", err)
 	}
 	f := os.NewFile(uintptr(h), path)
 	defer f.Close()
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return c, noService("can't be read: %v", err)
+		return nil, fmt.Errorf("can't be read: %v", err)
 	}
 	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
-		return c, noService("is a link or a folder")
+		return nil, errors.New("is a link or a folder")
 	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return c, noService("its access can't be read: %v", err)
+		return nil, fmt.Errorf("its access can't be read: %v", err)
 	}
 	if err := adminOnly(sd); err != nil {
-		return c, noService("%v", err)
+		return nil, err
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
 	if err != nil {
-		return c, noService("can't be read: %v", err)
+		return nil, fmt.Errorf("can't be read: %v", err)
 	}
 	if len(b) > maxConfig {
-		return c, noService("is too large")
+		return nil, errors.New("is too large")
 	}
-	if err := json.Unmarshal(b, &c); err != nil {
-		return c, noService("is not valid JSON")
-	}
-	if !validPipe(n, c.Pipe) {
-		return c, noService("does not name this pairing's channel")
-	}
-	return c, nil
+	return b, nil
 }
 
 // adminOnly reports whether an object of sd can be changed only by an

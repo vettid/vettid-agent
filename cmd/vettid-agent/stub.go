@@ -168,6 +168,8 @@ func serviceRefusalText(code uint32) string {
 		return "the name of its channel is taken by another program; restart the computer, and tell your administrator if it happens again"
 	case 112:
 		return "its channel or its state folder failed"
+	case 113:
+		return "its run configuration is refused (the service's log says why); an administrator should run `vettid-agent install --upgrade` with the run path and variables again"
 	default:
 		return fmt.Sprintf("code %d", code)
 	}
