@@ -276,6 +276,11 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 	serviceDisabledNow = func(string) (bool, error) { return f.disabled, nil }
 	runnerNewPassword = func(_ string, slot int, sid *windows.SID) ([]byte, error) {
 		logf("password %d", slot)
+		// A password changed while the hold is there: a failure from
+		// here on keeps it, so the service never logs on with the old.
+		if _, err := os.Lstat(f.hold()); err != nil {
+			t.Errorf("slot %d's password changed without the hold: %v", slot, err)
+		}
 		if !sid.Equals(f.sids[slot]) {
 			t.Errorf("slot %d: a password for %s", slot, sid)
 		}
@@ -295,6 +300,11 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 	}
 	serviceStart = func(in *Installed, _ windows.Handle) error {
 		logf("start")
+		// The service starts held: it tries no stored password and
+		// starts no run until the hand-over passes and the hold goes.
+		if _, err := os.Lstat(f.hold()); err != nil {
+			t.Errorf("the service started without the hold: %v", err)
+		}
 		if in.Config != f.cfg {
 			t.Errorf("started with the configuration %s", in.Config)
 		}

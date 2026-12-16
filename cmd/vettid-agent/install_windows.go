@@ -203,7 +203,7 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Pairing %s is upgraded, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", name)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Upgraded pairing %s. The run accounts have new passwords, and their scheduled-task entries were checked again.\n", name)
+	fmt.Fprintf(stdout, "Upgraded pairing %s. The run accounts have new passwords, their scheduled-task entries were checked again, and runs are no longer held.\n", name)
 	return 0
 }
 
@@ -235,7 +235,7 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 	}
 	switch {
 	case err == nil:
-		fmt.Fprintf(stdout, "Repaired pairing %s. The run accounts have new passwords, and their scheduled-task entries were checked again.\n", name)
+		fmt.Fprintf(stdout, "Repaired pairing %s. The run accounts have new passwords, their scheduled-task entries were checked again, and runs are no longer held.\n", name)
 		return 0
 	case errors.Is(err, installer.ErrRepairStopped):
 		fmt.Fprintf(stdout, "Pairing %s was not repaired: nothing was changed, and its runs are as they were. Once the reason is dealt with, run the repair again.\n", name)
