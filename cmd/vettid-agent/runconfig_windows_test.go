@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +19,22 @@ import (
 
 const settingVal = "setting-never-shown"
 
+// passRunPaths makes checkRunPaths pass any folder that exists, as the
+// run path's own rules would pass an administrator-only one.
+func passRunPaths(t *testing.T) {
+	t.Helper()
+	old := checkRunPaths
+	t.Cleanup(func() { checkRunPaths = old })
+	checkRunPaths = func(paths []string) ([]string, error) {
+		for _, p := range paths {
+			if _, err := os.Stat(p); err != nil || !filepath.IsAbs(p) {
+				return old(paths)
+			}
+		}
+		return paths, nil
+	}
+}
+
 // The service's check of its run configuration: the run path by
 // run.CheckRunPaths, the variables by run.CheckRunVars and never one the
 // service sets itself. Its errors name, never show a value.
@@ -27,6 +44,7 @@ func TestCheckRunSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	sys32 := filepath.Join(win, "System32")
+	passRunPaths(t)
 	set, err := checkRunSettings(channel.RunConfig{RunPath: []string{sys32}, RunEnv: []channel.RunVar{{Name: "NODE_ENV", Value: settingVal}}})
 	if err != nil || len(set.path) != 1 || !strings.EqualFold(set.path[0], sys32) || len(set.vars) != 1 || set.vars[0] != (runs.Var{Name: "NODE_ENV", Value: settingVal}) {
 		t.Fatalf("%v, %v", set.path, err)
@@ -139,6 +157,7 @@ func TestInstallRunFlags(t *testing.T) {
 	t.Cleanup(func() { useServiceRules = old })
 	rules := false
 	useServiceRules = func() { rules = true }
+	passRunPaths(t)
 
 	f := withFakeInstall(t, "")
 	var out, errOut bytes.Buffer

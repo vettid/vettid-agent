@@ -22,8 +22,14 @@ type runSettings struct {
 	vars []runs.Var
 }
 
-// readRunConfig is channel.ReadRunConfig, replaced by tests.
-var readRunConfig = channel.ReadRunConfig
+// readRunConfig is channel.ReadRunConfig and checkRunPaths
+// run.CheckRunPaths, replaced by tests: the folder rules are run's own
+// tests' (an elevated test process could change any folder, without the
+// separate-account rules, which a test can't turn off again).
+var (
+	readRunConfig = channel.ReadRunConfig
+	checkRunPaths = runs.CheckRunPaths
+)
 
 // loadRunSettings reads and checks pairing n's run configuration. Its
 // error refuses the service's start: the spec has the connector refuse to
@@ -43,7 +49,7 @@ func loadRunSettings(n string) (runSettings, error) {
 // and each variable is checked as run.CheckRunVars checks it and may not
 // be one the service sets itself (serviceEnvNames).
 func checkRunSettings(c channel.RunConfig) (runSettings, error) {
-	path, err := runs.CheckRunPaths(c.RunPath)
+	path, err := checkRunPaths(c.RunPath)
 	if err != nil {
 		return runSettings{}, err
 	}
