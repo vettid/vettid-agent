@@ -96,34 +96,75 @@ func shortcutsFor(n, programDir, folder string) ([]shortcut, error) {
 const shortcutsParentRights = fileAddFile | fileAddSubdirectory | windows.WRITE_DAC | windows.WRITE_OWNER
 
 // checkShortcutsParent checks the shared programs folder, as Windows
-// made it: a folder, not a link, in which no one but an administrator
-// may add a file or a folder, or change its permissions or owner; and
-// each folder above it, up to the drive's root, as the program folder's
-// are (adminOnlyAncestors: no link, and only an administrator can
-// replace it). (Windows lets some accounts delete what is in the
-// programs folder; the VettID folder in it has its own list.) A refusal
-// is ErrProgramsFolder: its permissions are fixed, it is never removed.
+// made it, and each folder above it up to the drive's root, each a
+// folder and not a link:
+//   - the programs folder: no one but an administrator may add a file or
+//     a folder to it, or change its permissions or owner (Windows lets
+//     some accounts delete what is in it; the VettID folder in it has its
+//     own list);
+//   - the Start Menu folder above it: no one but an administrator may
+//     replace it or add a folder to it, so no one else can put a new
+//     programs folder there;
+//   - each folder above that: no one but an administrator may replace it
+//     (Windows lets Users add folders to C:\ and C:\ProgramData).
+//
+// Then the rest of the program folder's rule (adminOnlyAncestors). A
+// link is ErrProgramsLink, a folder others can change ErrProgramsFolder,
+// one that could not be read errFolderUnchecked; each names the folder.
 var checkShortcutsParent = func(parent string) error {
-	h, err := openNoLinkFolder(parent, 0)
-	if errors.Is(err, ErrSharedFolder) {
-		return fmt.Errorf("%w: %s is a link or not a folder", ErrProgramsFolder, parent)
-	}
-	if err != nil {
+	if err := checkProgramsLevel(parent, shortcutsParentRights, "add to it or change its permissions"); err != nil {
 		return err
 	}
+	menu := filepath.Dir(parent)
+	if err := checkProgramsLevel(menu, admincheck.ReplaceRights|fileAddSubdirectory, "replace it or add a folder to it"); err != nil {
+		return err
+	}
+	for d := menu; filepath.Dir(d) != d; {
+		d = filepath.Dir(d)
+		if err := checkProgramsLevel(d, admincheck.ReplaceRights, "replace it"); err != nil {
+			return err
+		}
+	}
+	if err := adminOnlyAncestors(menu); err != nil {
+		return fmt.Errorf("above %s, a folder %w: %v", parent, errFolderUnchecked, err)
+	}
+	return nil
+}
+
+// checkProgramsLevel checks one folder of checkShortcutsParent's walk, by
+// one handle that follows no link: a folder, not a link, that no one but
+// an administrator holds rights on (what says what they would allow).
+func checkProgramsLevel(dir string, rights uint32, what string) error {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
+	}
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
+	}
 	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("%w: %s is a link or junction", ErrProgramsLink, dir)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return fmt.Errorf("%w: %s is not a folder", ErrProgramsLink, dir)
+	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return fmt.Errorf("%s %w (its access): %w", parent, errFolderUnchecked, err)
+		return fmt.Errorf("%s %w (its access): %w", dir, errFolderUnchecked, err)
 	}
-	if err := admincheck.AdminOnly(sd, shortcutsParentRights); err != nil {
+	if err := admincheck.AdminOnly(sd, rights); err != nil {
 		if errors.Is(err, admincheck.ErrUnreadable) {
-			return fmt.Errorf("%s %w: %w", parent, errFolderUnchecked, err)
+			return fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
 		}
-		return fmt.Errorf("%w: %s lets someone other than an administrator add to it or change its permissions (%v)", ErrProgramsFolder, parent, err)
-	}
-	if err := adminOnlyAncestors(filepath.Dir(parent)); err != nil {
-		return fmt.Errorf("%w: above %s, %v", ErrProgramsFolder, parent, err)
+		return fmt.Errorf("%w: %s lets someone other than an administrator %s (%v)", ErrProgramsFolder, dir, what, err)
 	}
 	return nil
 }
@@ -331,7 +372,7 @@ func RefreshShortcuts(n, programDir string) ([]string, error) {
 	}
 	defer windows.CloseHandle(h)
 	var put []string
-	for _, c := range cuts {
+	for i, c := range cuts {
 		next := c.path + ".new"
 		if _, err := removeInHeld(h, filepath.Base(next)); err != nil {
 			return put, fmt.Errorf("removing %s: %w", next, err)
@@ -349,7 +390,11 @@ func RefreshShortcuts(n, programDir string) ([]string, error) {
 		}
 		put = append(put, c.path)
 		if err := checkShortcutFile(c.path); err != nil {
-			return put, fmt.Errorf("%w: %s: %w", errShortcutUnchecked, c.path, err)
+			err = fmt.Errorf("%w: %s: %w", errShortcutUnchecked, c.path, err)
+			for _, r := range cuts[i+1:] {
+				err = fmt.Errorf("%w; %s was not written again", err, r.path)
+			}
+			return put, err
 		}
 	}
 	return put, nil

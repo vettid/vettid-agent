@@ -240,8 +240,17 @@ func TestInstallEndToEnd(t *testing.T) {
 				t.Errorf("%s lacks %s: %s", cuts, e, sd.String())
 			}
 		}
-		if psd, err := windows.GetNamedSecurityInfo(programs, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); err == nil {
-			t.Logf("%s (Windows' own): %s", programs, psd.String())
+		// Windows' own: the programs folder and each above it, which
+		// install checked.
+		for d := programs; ; d = filepath.Dir(d) {
+			if psd, err := windows.GetNamedSecurityInfo(d, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION); err == nil {
+				t.Logf("%s (Windows' own): %s", d, psd.String())
+			} else {
+				t.Logf("%s: %v", d, err)
+			}
+			if filepath.Dir(d) == d {
+				break
+			}
 		}
 		for link, cmd := range map[string]string{pairLink: "pair", forgetLink: "forget"} {
 			target, args := shellLink(t, link)

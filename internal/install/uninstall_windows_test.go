@@ -974,8 +974,16 @@ func TestShortcutChecksRefuse(t *testing.T) {
 	if !errors.Is(err, ErrProgramsFolder) || errors.Is(err, ErrSharedFolder) || !strings.Contains(err.Error(), "lets someone other than an administrator add to it or change its permissions") {
 		t.Errorf("the folder above: %v", err)
 	}
-	if r := Refusal(err, "agent"); !strings.Contains(r, "don't remove it") || !strings.Contains(r, "set its permissions back") {
+	if r := Refusal(err, "agent"); !strings.Contains(r, "don't remove the Start menu folder") || !strings.Contains(r, "compare the permissions of the folder named") || !strings.Contains(r, dir) {
 		t.Errorf("its text: %s", r)
+	}
+	if r := Refusal(fmt.Errorf("%w: C:\\x is a link or junction", ErrProgramsLink), "agent"); !strings.Contains(r, "is a link or junction, or not a folder (C:\\x is a link or junction)") || !strings.Contains(r, "find out why the folder named is one") {
+		t.Errorf("a link's text: %s", r)
+	}
+	// One that can't be read: a failure to retry, neither text.
+	missing := filepath.Join(dir, "missing")
+	if err := checkShortcutsParent(missing); !errors.Is(err, errFolderUnchecked) || errors.Is(err, ErrProgramsFolder) || errors.Is(err, ErrProgramsLink) || !strings.Contains(err.Error(), missing) {
+		t.Errorf("a folder not there: %v", err)
 	}
 	if r := Refusal(fmt.Errorf("%w: x", ErrSharedFolder), "agent"); !strings.Contains(r, "remove it") {
 		t.Errorf("the VettID folder's text: %s", r)
@@ -984,7 +992,7 @@ func TestShortcutChecksRefuse(t *testing.T) {
 	if err := os.WriteFile(f, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkShortcutsParent(f); !errors.Is(err, ErrProgramsFolder) || !strings.Contains(err.Error(), "is a link or not a folder") {
+	if err := checkShortcutsParent(f); !errors.Is(err, ErrProgramsLink) || !strings.Contains(err.Error(), f+" is not a folder") {
 		t.Errorf("the folder above, a file: %v", err)
 	}
 
@@ -1194,7 +1202,51 @@ func TestShortcutsParentReal(t *testing.T) {
 	if err := checkShortcutsParent(filepath.Join(real, "leaf")); err != nil {
 		t.Errorf("the folder by its own path: %v", err)
 	}
-	if err := checkShortcutsParent(filepath.Join(root, "j", "leaf")); !errors.Is(err, ErrProgramsFolder) || !strings.Contains(err.Error(), "junction") {
+	if err := checkShortcutsParent(filepath.Join(root, "j", "leaf")); !errors.Is(err, ErrProgramsLink) || !strings.Contains(err.Error(), filepath.Join(root, "j")+" is a link or junction") {
 		t.Errorf("through a junction: %v", err)
+	}
+
+	// The folder above the programs folder (Start Menu): one where Users
+	// may add a folder is refused, so no one else can put a new programs
+	// folder there; one where they may only add a file is not.
+	menuAdd := filepath.Join(root, "menu-add")
+	mkdir(menuAdd, "(A;;0x4;;;BU)")
+	mkdir(filepath.Join(menuAdd, "progs"), "")
+	if err := checkShortcutsParent(filepath.Join(menuAdd, "progs")); !errors.Is(err, ErrProgramsFolder) || !strings.Contains(err.Error(), menuAdd+" lets someone other than an administrator replace it or add a folder to it") {
+		t.Errorf("Users may add a folder above it: %v", err)
+	}
+	menuFile := filepath.Join(root, "menu-file")
+	mkdir(menuFile, "(A;;0x2;;;BU)")
+	mkdir(filepath.Join(menuFile, "progs"), "")
+	if err := checkShortcutsParent(filepath.Join(menuFile, "progs")); err != nil {
+		t.Errorf("Users may add only a file above it: %v", err)
+	}
+}
+
+// A shortcut written again whose check in place fails: the refresh stops,
+// says that one was written, and names the one not written again.
+func TestRefreshShortcutsCheckFails(t *testing.T) {
+	f := newFakeUninstall(t)
+	prog := t.TempDir()
+	if err := os.WriteFile(filepath.Join(prog, programName), []byte("program"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cuts := filepath.Join(f.programs, shortcutsFolderName)
+	if err := os.Mkdir(cuts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ps := shortcutPaths("work", cuts)
+	checkShortcutFile = func(p string) error {
+		if p == ps[0] {
+			return errors.New("not administrator-only")
+		}
+		return nil
+	}
+	put, err := RefreshShortcuts("work", prog)
+	if !errors.Is(err, errShortcutUnchecked) || !slices.Equal(put, ps[:1]) || !strings.Contains(err.Error(), ps[1]+" was not written again") {
+		t.Errorf("put %q, %v", put, err)
+	}
+	if _, err := os.Lstat(ps[1]); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the second was written: %v", err)
 	}
 }
