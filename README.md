@@ -239,7 +239,9 @@ pairing's name (1 to 32 lowercase letters, digits or hyphens) and
   SmartScreen may warn before it runs.
 - Copy `vettid-agent.exe` and `vettid-agent-launcher.exe` into a folder
   only administrators can change (for example a new folder under
-  `C:\Program Files`), and run them from there, not from Downloads.
+  `C:\Program Files`), and run them from there. Install refuses any other
+  folder, such as Downloads: another account could swap the file there
+  before it is read.
 
 **Install.** From a prompt opened with "Run as administrator":
 
@@ -280,12 +282,15 @@ these two ways: a program in the member's account can put its own
 `vettid-agent` first on the member's `PATH`, or its own "Pair <n>"
 shortcut in the member's Start menu. When Windows asks for consent,
 select "Show more details" and check that the program is
-`C:\Program Files\VettID\<n>\vettid-agent.exe`. The shortcut's window
-stays open until you press Enter.
+`C:\Program Files\VettID\<n>\vettid-agent.exe`. Pair then prints its
+own path first, so you can check it again. The shortcut's window stays
+open until you press Enter.
 
 **Status.** `vettid-agent status --name <n>` needs no administrator.
 Run elevated, it also checks the run accounts' sign-in rights and
-scheduled-task entries.
+scheduled-task entries. It says when an upgrade or repair holds runs:
+one that stopped part way (its window closed, say) may also have left
+the service's start disabled; run the upgrade or the repair again.
 
 **Upgrade.** Put the new version's two files in a folder only
 administrators can change, and from a prompt opened with "Run as

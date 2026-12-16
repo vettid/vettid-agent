@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -311,6 +312,10 @@ func TestChannelCommands(t *testing.T) {
 		}
 		if strings.Contains(errOut.String(), theCode) {
 			t.Fatal("the code was shown")
+		}
+		// Its own path first, for the administrator to compare.
+		if exe, err := os.Executable(); err == nil && !strings.HasPrefix(errOut.String(), "This is "+exe+".\n") {
+			t.Errorf("the path not first: %q", errOut.String())
 		}
 	})
 	// A short code with --relay: the request carries the relay in its

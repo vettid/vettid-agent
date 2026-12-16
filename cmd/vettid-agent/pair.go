@@ -96,6 +96,12 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 		}
+		// The program's own path first, before the code is asked for: the
+		// administrator compares it with the installed one, as with the
+		// path the consent prompt showed (chosen; not in the spec).
+		if exe, err := os.Executable(); err == nil {
+			fmt.Fprintf(stderr, "This is %s.\n", exe)
+		}
 		// The service pairs. This command reads the code first, before it
 		// opens the channel: nothing is typed while the service holds a
 		// stub's session off for it, and the service's request deadline
