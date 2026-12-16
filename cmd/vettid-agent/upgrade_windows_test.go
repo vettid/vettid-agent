@@ -36,6 +36,9 @@ func TestRunUpgrade(t *testing.T) {
 		{name: "stopped", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrUpgradeStopped),
 			out: "Pairing work was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", eout: "confirmed stopped"},
+		{name: "stopped, held", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: errors.Join(fmt.Errorf("%w: x", installer.ErrUpgradeStopped), fmt.Errorf("%w: the start", installer.ErrUpgradeRunsHeld)),
+			out: "Pairing work was not upgraded: its program is as it was, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", eout: "the start"},
 		{name: "half", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: x; and putting the old files back failed: y", installer.ErrUpgradeHalf),
 			out: "upgrade failed part way: the connector's start is disabled and its runs are held.", eout: "putting the old files back failed"},
@@ -101,7 +104,10 @@ func TestRunRepair(t *testing.T) {
 			out: "The service answered: The hold on runs is ended from the service's next start.\nRepaired pairing work. The run accounts have new passwords, their scheduled-task entries were checked again, and runs are no longer held.\n"},
 		{name: "stopped", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrRepairStopped),
-			out: "Pairing work was not repaired: nothing was changed, and its runs are as they were.", eout: "confirmed stopped"},
+			out: "Pairing work was not repaired: no password or file was changed, and its runs are as they were.", eout: "confirmed stopped"},
+		{name: "stopped, held", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			err: errors.Join(fmt.Errorf("%w: x", installer.ErrRepairStopped), fmt.Errorf("%w: the start", installer.ErrRepairRunsHeld)),
+			out: "Pairing work's runs stay held. Once the reason is dealt with, run the repair again.\n", eout: "the start"},
 		{name: "no start", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: it did not respond", installer.ErrRepairNoStart),
 			out: "Pairing work was not repaired: its connector does not start", eout: "did not respond"},
@@ -116,12 +122,13 @@ func TestRunRepair(t *testing.T) {
 			out: "Pairing work's runs stay held. Once the reason is dealt with, run the repair again.\n", eout: "kept its hold"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			oldR, oldU, oldE := installRepair, installUpgrade, uninstallElevated
-			t.Cleanup(func() { installRepair, installUpgrade, uninstallElevated = oldR, oldU, oldE })
+			oldR, oldU, oldE, oldP := installRepair, installUpgrade, uninstallElevated, installProgram
+			t.Cleanup(func() { installRepair, installUpgrade, uninstallElevated, installProgram = oldR, oldU, oldE, oldP })
+			installProgram = func() (string, error) { return `C:\PF\VettID\work\vettid-agent.exe`, nil }
 			calls := 0
 			installRepair = func(o installer.RepairOptions) (installer.Upgraded, error) {
 				calls++
-				if o.Name != "work" || o.SendRunners == nil || o.CheckMember == nil {
+				if o.Name != "work" || o.Program != `C:\PF\VettID\work\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil {
 					t.Errorf("options %+v", o)
 				}
 				return c.u, c.err

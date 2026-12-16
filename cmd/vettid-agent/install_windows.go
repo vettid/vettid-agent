@@ -48,7 +48,7 @@ func runInstall(args []string, stdout, stderr io.Writer) int {
 	member := fs.String("member", "", "the standard `ACCOUNT` the agent runs in (user or COMPUTER\\user)")
 	yes := fs.Bool("yes", false, "install without asking to confirm the account (it is still printed)")
 	upgrade := fs.Bool("upgrade", false, "replace an installed pairing's program with this one, its state staying")
-	repair := fs.Bool("repair", false, "give an installed pairing's run accounts new passwords and restore their scheduled-task entries, ending a hold on its runs")
+	repair := fs.Bool("repair", false, "run from the installed program: give an installed pairing's run accounts new passwords and restore their scheduled-task entries, ending a hold on its runs")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, `Usage: vettid-agent install --name NAME --member ACCOUNT [--yes]
        vettid-agent install --upgrade --name NAME
@@ -61,10 +61,10 @@ starts the service once, to hand it their passwords; after that, the
 member's agent starts it when it needs it. With --upgrade, it replaces
 the program of a pairing installed already with this one, gives the run
 accounts new passwords and hands them over, the pairing's state staying.
-With --repair, it changes no program file: it gives the run accounts new
-passwords, restores their scheduled-task entries and hands the passwords
-over, which ends a hold on the pairing's runs once the service's own
-check passes.
+With --repair, run from the installed program, it changes no program
+file: it gives the run accounts new passwords, restores their
+scheduled-task entries and hands the passwords over, which ends a hold
+on the pairing's runs once the service's own check passes.
 
 `)
 		fs.PrintDefaults()
@@ -170,16 +170,23 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 	if u.Recorded {
 		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
 	}
+	// A stop can carry a hold that stays (the start not set back): the
+	// half and held outcomes are read first.
+	stopped := errors.Is(err, installer.ErrUpgradeStopped) && !errors.Is(err, installer.ErrUpgradeRunsHeld) && !errors.Is(err, installer.ErrUpgradeHalf)
 	switch {
-	case errors.Is(err, installer.ErrUpgradeStopped):
+	case stopped:
 		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
 		fmt.Fprintf(stdout, "Pairing %s was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", name)
+		return 1
+	case (errors.Is(err, installer.ErrUpgradeStopped) || errors.Is(err, installer.ErrUpgradeNoStart)) && errors.Is(err, installer.ErrUpgradeRunsHeld):
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		fmt.Fprintf(stdout, "Pairing %s was not upgraded: its program is as it was, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", name)
 		return 1
 	case errors.Is(err, installer.ErrUpgradeHalf):
 		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
 		fmt.Fprintf(stdout, "Pairing %s's upgrade failed part way: the connector's start is disabled and its runs are held. An administrator puts the files named back, or runs the upgrade again.\n", name)
 		return 1
-	case errors.Is(err, installer.ErrUpgradeNoStart):
+	case errors.Is(err, installer.ErrUpgradeNoStart) && !errors.Is(err, installer.ErrUpgradeRunsHeld):
 		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
 		fmt.Fprintf(stdout, "Pairing %s was not upgraded: the new program does not start as its connector, so the old one was put back and the connector is as it was.\n", name)
 		return 1
@@ -224,7 +231,12 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vettid-agent install: repairing needs an administrator: run it from a prompt opened with \"Run as administrator\".")
 		return 1
 	}
-	u, err := installRepair(installer.RepairOptions{Name: name, SendRunners: sendRunnersRestored, CheckMember: installCheck})
+	prog, err := installProgram()
+	if err != nil {
+		fmt.Fprintf(stderr, "vettid-agent install: finding this program: %v\n", err)
+		return 1
+	}
+	u, err := installRepair(installer.RepairOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, CheckMember: installCheck})
 	if u.Recorded {
 		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
 	}
@@ -242,12 +254,14 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 	case err == nil:
 		fmt.Fprintf(stdout, "Repaired pairing %s. The run accounts have new passwords, their scheduled-task entries were checked again, and runs are no longer held.\n", name)
 		return 0
-	case errors.Is(err, installer.ErrRepairStopped):
-		fmt.Fprintf(stdout, "Pairing %s was not repaired: nothing was changed, and its runs are as they were. Once the reason is dealt with, run the repair again.\n", name)
-	case errors.Is(err, installer.ErrRepairNoStart):
-		fmt.Fprintf(stdout, "Pairing %s was not repaired: its connector does not start, so nothing was changed and its runs are as they were.\n", name)
 	case errors.Is(err, installer.ErrRepairHalf):
 		fmt.Fprintf(stdout, "Pairing %s's repair failed part way: the connector's start is disabled and its runs are held. Once the reason is dealt with, run the repair again.\n", name)
+	case errors.Is(err, installer.ErrRepairRunsHeld):
+		fmt.Fprintf(stdout, "Pairing %s's runs stay held. Once the reason is dealt with, run the repair again.\n", name)
+	case errors.Is(err, installer.ErrRepairStopped):
+		fmt.Fprintf(stdout, "Pairing %s was not repaired: no password or file was changed, and its runs are as they were. Once the reason is dealt with, run the repair again.\n", name)
+	case errors.Is(err, installer.ErrRepairNoStart):
+		fmt.Fprintf(stdout, "Pairing %s was not repaired: its connector does not start, so no password or file was changed and its runs are as they were.\n", name)
 	case errors.Is(err, installer.ErrRepairUnknown):
 		fmt.Fprintf(stdout, "Pairing %s's run accounts have new passwords, but the service's answer to the hand-over was lost, so whether it holds them is not known. Its runs stay held: run the repair again.\n", name)
 	default:
