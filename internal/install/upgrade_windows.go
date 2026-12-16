@@ -379,8 +379,17 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	// A start the first attempt found disabled (this one, or the one
 	// whose hold this takes over, as its hold says) was disabled by
 	// someone else: it is disabled again on success too. One disabled
-	// only by an earlier attempt is set to on demand.
+	// only by an earlier attempt is set to on demand. The first recorded
+	// start wins: a hold taken over keeps its own, whatever this attempt
+	// read.
 	restoreDisabled := st.startDisabled
+	// On a failure, the start is set back as this attempt found it when
+	// it wrote the hold; with a hold taken over, as the hold says, kept
+	// disabled while the files may be of two versions.
+	failDisabled := wasDisabled
+	if !created {
+		failDisabled = st.startDisabled || st.filesChanging
+	}
 	keepDisabled, disabled, startSet := false, true, false
 	enable := func() error {
 		if !disabled {
@@ -399,7 +408,7 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			return
 		}
 		var serr error
-		if wasDisabled {
+		if failDisabled {
 			if !disabled {
 				if derr := serviceDisable(u.Service); derr != nil {
 					serr = fmt.Errorf("the service's start, disabled before this %s, could not be disabled again: %w", what, derr)
@@ -559,7 +568,11 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			return held("the service's start, disabled before this %s, could not be disabled again: %w", what, derr)
 		}
 		disabled = true
-		u.Note = joinNote(u.Note, fmt.Sprintf("The service's start was disabled before this %s, so it is disabled again: the agent can't start the connector until an administrator sets its start to on demand (sc.exe config %s start= demand).", what, u.Service))
+		was := "was"
+		if st.defaulted {
+			was = "may have been (the upgrade's hold could not be read as written)"
+		}
+		u.Note = joinNote(u.Note, fmt.Sprintf("The service's start %s disabled before this %s, so it is disabled again: the agent can't start the connector until an administrator sets its start to on demand (sc.exe config %s start= demand).", was, what, u.Service))
 	} else if eerr := enable(); eerr != nil {
 		return held("%w", eerr)
 	}
@@ -572,9 +585,15 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 // holdState is what the upgrade's hold keeps for a later attempt that
 // takes it over: whether the first attempt found the service's start
 // disabled, and whether the program files are being changed.
-type holdState struct{ startDisabled, filesChanging bool }
+type holdState struct {
+	startDisabled, filesChanging bool
+	// defaulted: the hold was not in a form the writer makes, so both
+	// are taken as yes.
+	defaulted bool
+}
 
 const (
+	holdCap           = 4096
 	holdFirstLine     = "an upgrade of this pairing is under way"
 	holdStartDisabled = "start found disabled: "
 	holdFilesChanging = "files changing: "
@@ -591,20 +610,18 @@ func (h holdState) bytes() []byte {
 	return []byte(holdFirstLine + "\n" + holdStartDisabled + yesNo(h.startDisabled) + "\n" + holdFilesChanging + yesNo(h.filesChanging) + "\n")
 }
 
-// parseHold reads a hold's state. A line missing or not as written counts
-// as yes: a start kept disabled and files that may be of two versions.
+// parseHold reads a hold's state. Only the exact forms the writer makes
+// are read as written; anything else (a line missing, torn, repeated or
+// added, a value other than yes or no, an older hold of the first line
+// only) counts as yes for both: a start kept disabled, and files that may
+// be of two versions.
 func parseHold(b []byte) holdState {
-	st := holdState{startDisabled: true, filesChanging: true}
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if v, ok := strings.CutPrefix(line, holdStartDisabled); ok && v == "no" {
-			st.startDisabled = false
-		}
-		if v, ok := strings.CutPrefix(line, holdFilesChanging); ok && v == "no" {
-			st.filesChanging = false
+	for _, st := range []holdState{{}, {startDisabled: true}, {filesChanging: true}, {startDisabled: true, filesChanging: true}} {
+		if bytes.Equal(b, st.bytes()) {
+			return st
 		}
 	}
-	return st
+	return holdState{startDisabled: true, filesChanging: true, defaulted: true}
 }
 
 // writeHold writes the upgrade's hold with st and says it did, or finds
@@ -637,7 +654,9 @@ func readHold(path string) (holdState, bool, error) {
 	if err := adminOnlyFile(h); err != nil {
 		return holdState{}, true, err
 	}
-	b, err := io.ReadAll(io.LimitReader(f, 4096))
+	// One byte over the cap is read, so an oversized hold is not read as
+	// its first part.
+	b, err := io.ReadAll(io.LimitReader(f, holdCap+1))
 	if err != nil {
 		return holdState{}, true, err
 	}
@@ -960,8 +979,11 @@ func repairChecks(program, dir, hold string) error {
 		return fmt.Errorf("the program folder could not be read: %w", err)
 	}
 	for _, e := range entries {
-		if n := e.Name(); strings.HasSuffix(n, ".new") || strings.HasSuffix(n, ".old") {
+		switch n := e.Name(); {
+		case strings.HasSuffix(n, ".old"):
 			return fmt.Errorf("%s, left by an earlier upgrade, was in use and could not be removed: remove it after a restart, then run the repair again", filepath.Join(dir, n))
+		case strings.HasSuffix(n, ".new"):
+			return fmt.Errorf("%s, left by an earlier upgrade, is in the program folder: run the upgrade again, which settles it", filepath.Join(dir, n))
 		}
 	}
 	return nil

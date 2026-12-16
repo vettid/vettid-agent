@@ -645,14 +645,30 @@ func TestUpgradeInheritedHold(t *testing.T) {
 	}
 	f.holdIs(t, true)
 
-	// Found disabled (by a half-done earlier attempt): a stop leaves it so.
+	// Found disabled by an earlier attempt whose hold says it found the
+	// start on demand and the files in place: a stop sets it to on demand.
+	f.disabled = true
+	f.log = nil
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
+		t.Fatal(err)
+	}
+	if f.disabled {
+		t.Errorf("a start the hold found on demand stays disabled: steps %v", f.log)
+	}
+	f.holdIs(t, true)
+
+	// One whose hold marks the files as changing (a half-done attempt): a
+	// stop leaves it disabled.
+	if err := os.WriteFile(f.hold(), holdState{filesChanging: true}.bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	f.disabled = true
 	f.log = nil
 	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) {
 		t.Fatal(err)
 	}
 	if !f.disabled || strings.Contains(strings.Join(f.log, " "), "enable") {
-		t.Errorf("a start found disabled was set back: steps %v", f.log)
+		t.Errorf("a start disabled while the files may be of two versions was set back: steps %v", f.log)
 	}
 	f.holdIs(t, true)
 
@@ -883,7 +899,11 @@ func TestRepairChecks(t *testing.T) {
 		f.log = nil
 		writeFiles(t, dir, map[string]string{left: "x"})
 		_, err := f.repair()
-		if !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), filepath.Join(dir, left)+", left by an earlier upgrade, was in use and could not be removed: remove it after a restart, then run the repair again") {
+		want := ", left by an earlier upgrade, was in use and could not be removed: remove it after a restart, then run the repair again"
+		if strings.HasSuffix(left, ".new") {
+			want = ", left by an earlier upgrade, is in the program folder: run the upgrade again, which settles it"
+		}
+		if !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), filepath.Join(dir, left)+want) {
 			t.Errorf("%s left: %v", left, err)
 		}
 		if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "disable") {
@@ -972,16 +992,95 @@ func TestStartNotSetBackKeepsHold(t *testing.T) {
 // The hold's state: written as read, and a line missing or not as
 // written counts as yes.
 func TestHoldState(t *testing.T) {
-	for _, st := range []holdState{{}, {startDisabled: true}, {filesChanging: true}, {true, true}} {
+	for _, st := range []holdState{{}, {startDisabled: true}, {filesChanging: true}, {startDisabled: true, filesChanging: true}} {
 		if got := parseHold(st.bytes()); got != st {
 			t.Errorf("%+v read back as %+v", st, got)
 		}
 	}
-	if got := parseHold([]byte("an upgrade of this pairing is under way\n")); got != (holdState{true, true}) {
-		t.Errorf("an older hold: %+v", got)
+	yes := holdState{startDisabled: true, filesChanging: true, defaulted: true}
+	for what, b := range badHolds() {
+		if got := parseHold(b); got != yes {
+			t.Errorf("%s: %+v", what, got)
+		}
 	}
-	if got := parseHold([]byte("start found disabled: no\nfiles changing: maybe\n")); got != (holdState{false, true}) {
-		t.Errorf("a line not as written: %+v", got)
+}
+
+// badHolds are holds in no form the writer makes.
+func badHolds() map[string][]byte {
+	ok := string(holdState{}.bytes())
+	return map[string][]byte{
+		"an older hold":         []byte(holdFirstLine + "\n"),
+		"a field missing":       []byte(holdFirstLine + "\n" + holdStartDisabled + "no\n"),
+		"conflicting repeats":   []byte(ok + holdFilesChanging + "yes\n"),
+		"torn":                  []byte(ok[:len(ok)-4]),
+		"trailing data":         []byte(ok + "x"),
+		"a value not yes or no": []byte(holdFirstLine + "\n" + holdStartDisabled + "no\n" + holdFilesChanging + "maybe\n"),
+		"oversized":             append([]byte(ok), bytes.Repeat([]byte(" "), holdCap)...),
+		"empty":                 nil,
+	}
+}
+
+// A hold in no form the writer makes stops the repair before anything
+// changes: it is kept as it is, and nothing is handed over.
+func TestRepairRefusedOnBadHold(t *testing.T) {
+	for what, b := range badHolds() {
+		t.Run(what, func(t *testing.T) {
+			f := newFakeUpgrade(t)
+			if err := os.WriteFile(f.hold(), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := f.repair()
+			if !errors.Is(err, ErrRepairStopped) || !strings.Contains(err.Error(), "may be of two versions") {
+				t.Errorf("repair: %v", err)
+			}
+			if got := strings.Join(f.log, " "); strings.Contains(got, "handover") || strings.Contains(got, "disable") {
+				t.Errorf("steps %s", got)
+			}
+			if after, err := os.ReadFile(f.hold()); err != nil || !bytes.Equal(after, b) {
+				t.Errorf("the hold changed: %v", err)
+			}
+		})
+	}
+}
+
+// A mark that can't be written before the swap stops the upgrade; one
+// that can't be cleared after it is a note.
+func TestHoldUpdateFails(t *testing.T) {
+	f := newFakeUpgrade(t)
+	upd := holdUpdate
+	calls, failAt := 0, 1
+	holdUpdate = func(path string, st holdState) error {
+		calls++
+		if calls == failAt {
+			return errors.New("access is denied")
+		}
+		return upd(path, st)
+	}
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !strings.Contains(err.Error(), "marking the files as changing") {
+		t.Errorf("the mark not written: %v", err)
+	}
+	f.holdIs(t, false)
+	if _, err := os.Lstat(filepath.Join(f.pf, "VettID", "work", programName+".new")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a file was staged: %v", err)
+	}
+	calls, failAt, f.log = 0, 2, nil
+	u, err := f.upgrade()
+	if err != nil || !strings.Contains(u.Note, "The upgrade's hold could not be updated (access is denied)") {
+		t.Errorf("the mark not cleared: note %q, %v", u.Note, err)
+	}
+	f.holdIs(t, false)
+}
+
+// A hold taken over that was in no form the writer makes: the start is
+// disabled again on success, and the note says it may have been.
+func TestStartDefaultedHold(t *testing.T) {
+	f := newFakeUpgrade(t)
+	if err := os.WriteFile(f.hold(), []byte(holdFirstLine+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.upgrade()
+	if err != nil || !f.disabled || !strings.Contains(u.Note, "The service's start may have been (the upgrade's hold could not be read as written) disabled before this upgrade") {
+		t.Errorf("disabled %v, note %q, %v", f.disabled, u.Note, err)
 	}
 }
 
@@ -1105,5 +1204,49 @@ func TestSettleLeftoversNotScheduled(t *testing.T) {
 	_, notes, err := swapFiles(dir, map[string][]byte{programName: []byte("new")})
 	if err != nil || len(notes) != 1 || !strings.Contains(notes[0], old+"-") || !strings.Contains(notes[0], "(access is denied)") {
 		t.Errorf("notes %q, %v", notes, err)
+	}
+}
+
+// The real hold functions: written, found again with its state, replaced
+// through its -next copy (one a stop left is replaced too), read back;
+// a hold others can change is refused. CI only (owned by Administrators).
+func TestHoldFilesReal(t *testing.T) {
+	requireElevatedInstall(t)
+	dir := t.TempDir()
+	hold := filepath.Join(dir, channel.UpgradeHoldName)
+	created, st, err := writeHold(hold, holdState{startDisabled: true})
+	if err != nil || !created || st != (holdState{startDisabled: true}) {
+		t.Fatalf("writeHold: %v, %+v, %v", created, st, err)
+	}
+	created, st, err = writeHold(hold, holdState{})
+	if err != nil || created || st != (holdState{startDisabled: true}) {
+		t.Errorf("writeHold again: %v, %+v, %v", created, st, err)
+	}
+	if err := os.WriteFile(hold+"-next", []byte("left by a stop"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateHold(hold, holdState{startDisabled: true, filesChanging: true}); err != nil {
+		t.Fatalf("updateHold: %v", err)
+	}
+	if _, err := os.Lstat(hold + "-next"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the -next copy is left: %v", err)
+	}
+	st, there, err := readHold(hold)
+	if err != nil || !there || st != (holdState{startDisabled: true, filesChanging: true}) {
+		t.Errorf("readHold: %+v, %v, %v", st, there, err)
+	}
+	if _, there, err := readHold(filepath.Join(dir, "none")); err != nil || there {
+		t.Errorf("readHold of none: %v, %v", there, err)
+	}
+	// One the Users group may change.
+	open := filepath.Join(dir, "open")
+	if err := writeNewWithAccess(open, holdState{}.bytes(), "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;BU)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readHold(open); err == nil {
+		t.Error("a hold others can change was read")
+	}
+	if _, _, err := writeHold(open, holdState{}); err == nil {
+		t.Error("a hold others can change was taken over")
 	}
 }
