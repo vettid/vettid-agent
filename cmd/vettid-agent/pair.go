@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -57,6 +58,7 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 	label := fs.String("label", "", "the `LABEL` your phone shows for this agent (default \"Agent on <host name>\")")
 	usePass := fs.Bool("passphrase", false, "protect the keys with a passphrase (not bound to this computer) instead of the computer's TPM, Keychain or DPAPI")
 	relayFlag := fs.String("relay", "", "the relay `HOST` your phone shows under the code, if it shows one (default relay.vettid.org; a link ignores it)")
+	wait := fs.Bool("wait-key", false, waitKeyUsage)
 	restart := fs.Bool("restart", false, "discard what the state directory holds (an unfinished or completed pairing, or a file that does not open) and pair again")
 	prot := &pairing.Protectors{}
 	prot.Source.AddFlags(fs)
@@ -69,6 +71,10 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 		return 2
+	}
+	// With --wait-key the window stays open after a refusal too.
+	if *wait && *name != "" {
+		defer waitKey(stderr)
 	}
 	relay := ""
 	if *relayFlag != "" {
@@ -83,7 +89,7 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 	}
 	code := func() (string, error) { return readPairingCode(fs, stderr) }
 	if *name != "" {
-		if rc := onlyName(fs, "pair", *name, stderr, 1, "label", "relay", "restart"); rc != 0 {
+		if rc := onlyName(fs, "pair", *name, stderr, 1, "label", "relay", "restart", "wait-key"); rc != 0 {
 			return rc
 		}
 		if *label != "" {
@@ -91,6 +97,15 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stderr, "vettid-agent pair: --label: %v\n", err)
 				return 1
 			}
+		}
+		// The program's own path first, before the code is asked for, its
+		// links resolved (chosen; not in the spec). The check is the path
+		// the consent prompt showed: this line only repeats it.
+		if exe, err := os.Executable(); err == nil {
+			if real, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = real
+			}
+			fmt.Fprintf(stderr, "This is %s.\n", exe)
 		}
 		// The service pairs. This command reads the code first, before it
 		// opens the channel: nothing is typed while the service holds a
@@ -125,7 +140,7 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 			return channel.Request{Code: c, Label: *label, Restart: *restart, Relay: relay}, nil
 		}, stderr, stderr)
 	}
-	if *dir == "" || fs.NArg() > 1 {
+	if *dir == "" || fs.NArg() > 1 || *wait {
 		fs.Usage()
 		return 2
 	}

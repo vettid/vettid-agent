@@ -258,6 +258,7 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 	t.Cleanup(func() { installLock = oldLock })
 	installLock = func(string, bool) (func(bool) error, error) { return func(bool) error { return nil }, nil }
 	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return pf, nil }
+	useTestShortcutChecks(t)
 	configPath = func(n string) (string, error) { return filepath.Join(pd, "VettID", "agent", n+".json"), nil }
 	serviceExists = func(string) (bool, error) { return false, nil }
 	eventSourceExists = func(string) (bool, error) { return false, nil }
@@ -530,7 +531,8 @@ func TestRecoveryActions(t *testing.T) {
 // realSteps' order: the program, the shared folders, the configuration,
 // the event source, the service, then its account's LSA grant (undone
 // first, before the service is deleted), the run accounts and their
-// entries, the record of their SIDs, then the service's handle closed.
+// entries, the record of their SIDs, the Start menu's shortcuts, then the
+// service's handle closed.
 func TestRealStepsOrder(t *testing.T) {
 	anySource(t)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -552,7 +554,7 @@ func TestRealStepsOrder(t *testing.T) {
 	want := []string{"the program folder ", "the shared folder ", "the configuration file ", "the event source ",
 		"the service ", "the service account's privilege ", "the runner account " + r1, "the scheduled-task deny entry for the run account " + r1,
 		"the runner account " + r2, "the scheduled-task deny entry for the run account " + r2,
-		"the record of the run accounts' SIDs ", "closing the service"}
+		"the record of the run accounts' SIDs ", "the Start menu shortcuts", "closing the service"}
 	if len(steps) != len(want) {
 		t.Fatalf("%d steps, want %d", len(steps), len(want))
 	}

@@ -226,6 +226,9 @@ type fakeUpgrade struct {
 	problems                                              []string
 	stopEndErr                                            error
 	tt                                                    *testing.T
+	refreshed                                             int
+	cutsPut                                               []string
+	cutsErr                                               error
 	// The service account's LSA rights; errors for its reads (readErrs,
 	// one per read, then none), its add and its removal; an extra right
 	// the add gives too; how often the right was taken off.
@@ -249,13 +252,13 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		b, c, d, e := memberLookup, readConfig, runnerProblems, runnerNewPassword
 		g, h, i, j, k := recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken
 		l, m, n, o, q := taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite
-		r, v, w := serviceDisabledNow, holdUpdate, holdRead
+		r, u, v, w := serviceDisabledNow, refreshShortcuts, holdUpdate, holdRead
 		x, y, z1, z2, z3 := serviceGrant, serviceGrantUndo, lsaRights, lsaAddRights, lsaRemoveRights
 		t.Cleanup(func() {
 			memberLookup, readConfig, runnerProblems, runnerNewPassword = b, c, d, e
 			recordRead, recordWrite, adminOnlyAncestors, adminOnlyFolders, runnerToken = g, h, i, j, k
 			taskDenyAdd, serviceStart, serviceStop, sourceCheck, holdWrite = l, m, n, o, q
-			serviceDisabledNow, holdUpdate, holdRead = r, v, w
+			serviceDisabledNow, refreshShortcuts, holdUpdate, holdRead = r, u, v, w
 			serviceGrant, serviceGrantUndo, lsaRights, lsaAddRights, lsaRemoveRights = x, y, z1, z2, z3
 		})
 	}
@@ -293,6 +296,13 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		return nil
 	}
 	f.checkMember = func(Member) error { logf("member"); return nil }
+	refreshShortcuts = func(n, dir string) ([]string, error) {
+		f.refreshed++
+		if n != "work" || dir != filepath.Join(f.pf, "VettID", "work") {
+			f.t().Errorf("shortcuts refreshed for %q in %s", n, dir)
+		}
+		return f.cutsPut, f.cutsErr
+	}
 	readConfig = func(string) (channel.ServiceConfig, error) {
 		return channel.ServiceConfig{Member: "S-1-5-21-1-2-3-1001"}, nil
 	}
@@ -844,6 +854,35 @@ func TestUpgradeAnswered(t *testing.T) {
 	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
 	if u, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) || u.Answered != "" {
 		t.Errorf("held: %q, %v", u.Answered, err)
+	}
+}
+
+// The Start menu's shortcuts are written again after an upgrade or a
+// repair that passed, never after one that failed; a failure to write
+// them is only said.
+func TestUpgradeShortcuts(t *testing.T) {
+	f := newFakeUpgrade(t)
+	f.cutsPut = []string{`C:\PD\Start Menu\Programs\VettID\Pair work.lnk`}
+	u, err := f.upgrade()
+	if err != nil || f.refreshed != 1 || !slices.Equal(u.Shortcuts, f.cutsPut) || u.Note != "" {
+		t.Fatalf("upgrade: %v, %d refreshes, %q, note %q", err, f.refreshed, u.Shortcuts, u.Note)
+	}
+	f.cutsPut, f.cutsErr = nil, errors.New("refused")
+	u, err = f.repair()
+	if err != nil || f.refreshed != 2 || u.Note != "The Start menu shortcuts could not be written again (refused)." {
+		t.Fatalf("repair: %v, %d refreshes, note %q", err, f.refreshed, u.Note)
+	}
+	// Written again, but its check in place failed: said as that.
+	f.cutsPut, f.cutsErr = []string{`C:\PD\Start Menu\Programs\VettID\Pair work.lnk`}, fmt.Errorf("%w: x", errShortcutUnchecked)
+	u, err = f.repair()
+	if err != nil || !slices.Equal(u.Shortcuts, f.cutsPut) || !strings.HasPrefix(u.Note, "A Start menu shortcut was written again, but the check that only an administrator can change it failed (") {
+		t.Fatalf("repair, a check in place failing: %v, %q, note %q", err, u.Shortcuts, u.Note)
+	}
+	f.refreshed = 2
+	f.cutsPut, f.cutsErr = nil, nil
+	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) || f.refreshed != 2 {
+		t.Fatalf("a failed upgrade: %v, %d refreshes", err, f.refreshed)
 	}
 }
 

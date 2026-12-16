@@ -379,6 +379,9 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		left("the folder "+agentDir, err)
 	}
 	removeProgramFolder(n, u, runnerLeft)
+	// After the program folder: a shortcut left does not keep the
+	// upgrade's hold.
+	uninstallShortcuts(n, u)
 
 	// 8. The service account's profile.
 	if err := profileDelete(u.Service, svcSID, profileWait); err != nil {

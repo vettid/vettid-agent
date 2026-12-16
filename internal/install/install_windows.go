@@ -64,6 +64,8 @@ type Installed struct {
 	Runners []string
 	// Note is what the hand-over leaves to say, if anything.
 	Note string
+	// Shortcuts are the Start menu's shortcuts made for pair and forget.
+	Shortcuts []string
 
 	// runnerPasswords are the runners' new passwords, slot 1 then 2, for
 	// the hand-over to the service; Install wipes them before it returns.
@@ -308,12 +310,38 @@ func preflight(n string, in Installed) error {
 		}
 	}
 	state := filepath.Join(filepath.Dir(in.Config), strings.TrimSuffix(filepath.Base(in.Config), ".json"))
-	for _, p := range []string{in.Config, in.ProgramDir, state} {
+	folder, err := shortcutsFolder()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInstallFailed, err)
+	}
+	for _, p := range append([]string{in.Config, in.ProgramDir, state}, shortcutPaths(n, folder)...) {
 		if _, err := os.Lstat(p); err == nil {
 			return fmt.Errorf("%w: %s exists", ErrInstalled, p)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("%w: looking for %s: %v", ErrInstallFailed, p, err)
 		}
+	}
+	// The Start menu: the shared programs folder lets no one else add a
+	// folder or a file in VettID's place, and a VettID folder already
+	// there is one only an administrator can change; refused before any
+	// account is made.
+	if err := checkShortcutsParent(filepath.Dir(folder)); err != nil {
+		if errors.Is(err, ErrProgramsFolder) || errors.Is(err, ErrProgramsLink) {
+			return err
+		}
+		return fmt.Errorf("%w: %v", ErrInstallFailed, err)
+	}
+	if _, err := os.Lstat(folder); err == nil {
+		h, err := holdShortcuts(folder)
+		if err != nil {
+			if errors.Is(err, ErrSharedFolder) || errors.Is(err, ErrProgramsFolder) || errors.Is(err, ErrProgramsLink) {
+				return err
+			}
+			return fmt.Errorf("%w: %v", ErrInstallFailed, err)
+		}
+		windows.CloseHandle(h)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: looking for %s: %v", ErrInstallFailed, folder, err)
 	}
 	agentDir := filepath.Dir(in.Config)
 	for _, p := range []string{filepath.Dir(agentDir), agentDir} {
@@ -814,6 +842,22 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 		what: "the record of the run accounts' SIDs " + record,
 		do:   func() error { return recordWrite(in.ProgramDir, madeSIDs) },
 		undo: func() error { return removeIfThere(record) },
+	})
+	// The Start menu's shortcuts for pair and forget, to the program put
+	// in place.
+	var cuts madeShortcuts
+	steps = append(steps, step{
+		what: "the Start menu shortcuts",
+		do: func() error {
+			var err error
+			cuts, err = makeShortcuts(o.Name, in.ProgramDir)
+			if err != nil {
+				return withCleanup(err, removeShortcuts(cuts))
+			}
+			in.Shortcuts = cuts.files
+			return nil
+		},
+		undo: func() error { return removeShortcuts(cuts) },
 	})
 	// The service's first start, for the hand-over. A start that fails is
 	// undone with the rest; a state folder it made is named, being the

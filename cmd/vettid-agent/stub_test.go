@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -312,6 +314,14 @@ func TestChannelCommands(t *testing.T) {
 		if strings.Contains(errOut.String(), theCode) {
 			t.Fatal("the code was shown")
 		}
+		// Its own path first, links (and short names) resolved.
+		exe, err := os.Executable()
+		if err == nil {
+			exe, err = filepath.EvalSymlinks(exe)
+		}
+		if err == nil && !strings.HasPrefix(errOut.String(), "This is "+exe+".\n") {
+			t.Errorf("the path not first: %q", errOut.String())
+		}
 	})
 	// A short code with --relay: the request carries the relay in its
 	// canonical form.
@@ -397,6 +407,45 @@ func TestChannelCommands(t *testing.T) {
 		}
 		if r := <-got; r.err != nil || f.cfgs[0].Op != channel.OpForget {
 			t.Fatalf("service got %+v", r)
+		}
+	})
+	// --wait-key, which the Start menu's shortcuts give: the window stays
+	// open until Enter, after the answer or a refusal; only with --name.
+	t.Run("wait-key", func(t *testing.T) {
+		oldWait := waitStdin
+		t.Cleanup(func() { waitStdin = oldWait })
+		in := strings.NewReader("\nleft")
+		waitStdin = in
+		f := withFakeService(t)
+		serve(f, t, "Forgotten", 0)
+		var out, errOut bytes.Buffer
+		if rc := run([]string{"forget", "--name", "work", "--wait-key"}, &out, &errOut); rc != 0 || out.String() != "Forgotten\n" ||
+			errOut.String() != "Press Enter to close this window." || in.Len() == 5 {
+			t.Fatalf("forget: exit %d, stdout %q, stderr %q, %d unread", rc, out.String(), errOut.String(), in.Len())
+		}
+		waitStdin = strings.NewReader("")
+		f = withFakeService(t)
+		f.dialErr = channel.ErrNotAllowed
+		errOut.Reset()
+		if rc := run([]string{"pair", "--name", "work", "--wait-key", theCode}, &out, &errOut); rc != 1 ||
+			!strings.HasSuffix(errOut.String(), TextNeedsAdmin+"\nPress Enter to close this window.") {
+			t.Fatalf("pair refused: exit %d, stderr %q", rc, errOut.String())
+		}
+		// Refused before anything is asked (a name not allowed, a relay
+		// with no canonical form): the window still waits.
+		for _, args := range [][]string{
+			{"forget", "--name", "no/such", "--wait-key"},
+			{"pair", "--name", "no/such", "--wait-key", theCode},
+			{"pair", "--name", "work", "--relay", "a b", "--wait-key", theCode},
+		} {
+			errOut.Reset()
+			if rc := run(args, &out, &errOut); rc == 0 || !strings.HasSuffix(errOut.String(), "Press Enter to close this window.") {
+				t.Errorf("%q: exit %d, stderr %q", args, rc, errOut.String())
+			}
+		}
+		errOut.Reset()
+		if rc := run([]string{"pair", "--state-dir", t.TempDir(), "--wait-key", theCode}, &out, &errOut); rc != 2 {
+			t.Fatalf("pair --state-dir --wait-key: exit %d, stderr %q", rc, errOut.String())
 		}
 	})
 	// Refusals: pair and forget from a process that isn't an elevated

@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -215,6 +217,61 @@ func TestInstallEndToEnd(t *testing.T) {
 		// The event source.
 		if out, err := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name).CombinedOutput(); err != nil {
 			t.Errorf("the event source: %v: %s", err, out)
+		}
+	})
+
+	programs, err := windows.KnownFolderPath(windows.FOLDERID_CommonPrograms, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cuts := filepath.Join(programs, "VettID")
+	pairLink, forgetLink := filepath.Join(cuts, "Pair "+n+".lnk"), filepath.Join(cuts, "Forget "+n+".lnk")
+	t.Run("the Start menu shortcuts", func(t *testing.T) {
+		if !strings.Contains(out, "Made the Start menu shortcuts in "+cuts+`: "Pair `+n+`" and "Forget `+n+`".`) {
+			t.Errorf("install doesn't name the shortcuts: %q", out)
+		}
+		// The folder: owned by Administrators, protected, Users read it.
+		sd, err := windows.GetNamedSecurityInfo(cuts, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range []string{"O:BAD:P", "(A;OICI;FA;;;BA)", "(A;OICI;FA;;;SY)", "(A;OICI;0x1200a9;;;BU)"} {
+			if !strings.Contains(sd.String(), e) {
+				t.Errorf("%s lacks %s: %s", cuts, e, sd.String())
+			}
+		}
+		// Windows' own: the programs folder and each above it, which
+		// install checked.
+		for d := programs; ; d = filepath.Dir(d) {
+			if psd, err := windows.GetNamedSecurityInfo(d, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION); err == nil {
+				t.Logf("%s (Windows' own): %s", d, psd.String())
+			} else {
+				t.Logf("%s: %v", d, err)
+			}
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
+		for link, cmd := range map[string]string{pairLink: "pair", forgetLink: "forget"} {
+			target, args := shellLink(t, link)
+			if !strings.EqualFold(target, prog) || args != cmd+" --name "+n+" --wait-key" {
+				t.Errorf("%s: the shell reads %q %q", link, target, args)
+			}
+			b, err := os.ReadFile(link)
+			if err != nil || len(b) < 24 || binary.LittleEndian.Uint32(b[20:])&0x2000 == 0 {
+				t.Errorf("%s does not run as an administrator: %v", link, err)
+			}
+			if err == nil && binary.LittleEndian.Uint32(b[20:])&0x40000 == 0 {
+				t.Errorf("%s may be searched for when its target is missing (no ForceNoLinkTrack)", link)
+			}
+			// The file's own list, protected from the folder's.
+			lsd, err := windows.GetNamedSecurityInfo(link, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := lsd.String(); got != "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)" {
+				t.Errorf("%s's list: %s", link, got)
+			}
 		}
 	})
 
@@ -620,9 +677,48 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The repair writes both shortcuts again, whatever is there: one
+		// removed, and one whose item ID list (what Windows launches by)
+		// was changed while its text was kept.
+		forgetWas, err := os.ReadFile(forgetLink)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(pairLink); err != nil {
+			t.Fatal(err)
+		}
+		tampered := append([]byte(nil), forgetWas...)
+		tampered[0x4c+2+8] ^= 0xff // in the first item, the computer's class
+		if err := os.WriteFile(forgetLink, tampered, 0o644); err != nil {
+			t.Fatal(err)
+		}
 		rc, out, errOut = runAs(t, nil, "install", "--repair", "--name", n)
 		if rc != 0 || !strings.Contains(out, "Repaired pairing "+n+".") {
 			t.Fatalf("repair: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		for _, l := range []string{pairLink, forgetLink} {
+			if !strings.Contains(out, "Wrote the Start menu shortcut "+l+" again.") {
+				t.Errorf("the repair's shortcuts: %q", out)
+			}
+		}
+		if target, _ := shellLink(t, pairLink); !strings.EqualFold(target, prog) {
+			t.Errorf("the shortcut written again reads %q", target)
+		}
+		// The byte changed is in the item ID list's first item (the
+		// computer's class, which holds no file times): it is as install
+		// wrote it again. The rest of the list may differ, by the program
+		// file's times.
+		const at = 0x4c + 2 + 8
+		if b, err := os.ReadFile(forgetLink); err != nil || len(b) <= at || b[at] != forgetWas[at] || bytes.Equal(b, tampered) {
+			t.Errorf("the tampered shortcut was not written again: %v", err)
+		} else if !bytes.Equal(b, forgetWas) {
+			n := 0
+			for i := range min(len(b), len(forgetWas)) {
+				if b[i] != forgetWas[i] {
+					n++
+				}
+			}
+			t.Logf("written again; it is %d bytes long (install's %d), and %d of the bytes both have differ (the program file's times)", len(b), len(forgetWas), n)
 		}
 		if after, err := os.Stat(prog); err != nil || !after.ModTime().Equal(before.ModTime()) {
 			t.Errorf("the program was changed by the repair: %v", err)
@@ -756,7 +852,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("the event source is left: %s", out)
 		}
 		cfg, _ := channel.ConfigPath(n)
-		gone := []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n)}
+		gone := []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n), pairLink, forgetLink}
 		if !profileLeft {
 			if out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+svcSID).CombinedOutput(); err == nil {
 				t.Errorf("the service account's profile is left, and uninstall did not say so: %s", out)
@@ -912,6 +1008,25 @@ func stopService(t *testing.T, s *mgr.Service) {
 		}
 	}
 	t.Errorf("%s did not stop", s.Name)
+}
+
+// shellLink is a shortcut's target and arguments as Windows' own shell
+// reads them (WScript.Shell).
+func shellLink(t *testing.T, path string) (target, args string) {
+	t.Helper()
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK); "$($s.TargetPath)|$($s.Arguments)"`
+	cmd := exec.Command(filepath.Join(sys, `WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Env = append(os.Environ(), "LNK="+path)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("reading %s with the shell: %v: %s", path, err, out)
+	}
+	target, args, _ = strings.Cut(strings.TrimSpace(string(out)), "|")
+	return target, args
 }
 
 // stageAdminOnly copies the program and the launcher from src into a new

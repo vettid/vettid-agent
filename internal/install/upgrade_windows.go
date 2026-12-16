@@ -66,6 +66,8 @@ type Upgraded struct {
 	// Recorded: the record of the run accounts' SIDs was written now (an
 	// install from before it).
 	Recorded bool
+	// Shortcuts are the Start menu shortcuts written again.
+	Shortcuts []string
 	// Regranted: a repair gave the service's account back its one right,
 	// SeAssignPrimaryTokenPrivilege, which had been taken off.
 	Regranted bool
@@ -220,6 +222,18 @@ func Upgrade(o UpgradeOptions) (Upgraded, error) {
 		return stop("%v", err)
 	}
 	err = upgradeLocked(o, cfg, &u)
+	if err == nil {
+		// The Start menu's shortcuts, both written again: a failure is
+		// only said, the upgrade having passed.
+		put, serr := refreshShortcuts(o.Name, u.ProgramDir)
+		u.Shortcuts = put
+		switch {
+		case errors.Is(serr, errShortcutUnchecked):
+			u.Note = joinNote(u.Note, fmt.Sprintf("A Start menu shortcut was written again, but the check that only an administrator can change it failed (%v).", serr))
+		case serr != nil:
+			u.Note = joinNote(u.Note, fmt.Sprintf("The Start menu shortcuts could not be written again (%v).", serr))
+		}
+	}
 	if uerr := unlock(false); uerr != nil {
 		u.Note = joinNote(u.Note, fmt.Sprintf("The install lock could not be released (%v).", uerr))
 	}
@@ -1046,6 +1060,9 @@ func repairChecks(program, dir, hold string) error {
 
 // renameHook, for tests, runs after each rename that succeeds.
 var renameHook = func(from, to string) {}
+
+// refreshShortcuts is RefreshShortcuts (a test seam).
+var refreshShortcuts = RefreshShortcuts
 
 // rename renames from to to, which must not be there, written through.
 func rename(from, to string) error {
