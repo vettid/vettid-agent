@@ -257,10 +257,16 @@ own folders. Each must be one only an administrator can change, as must
 every folder above it. Add `--run-env <NAME>=<VALUE>` (at most 32) for
 each variable every run is given. A run variable is for a setting a
 program needs, not for a secret: secrets come from the vault. Install
-checks both before it changes anything, and the service checks them
-again each time it starts; if they no longer pass, it refuses to start,
-and `status` says so. Install, `status` and the service's log name the
-variables but never show their values.
+checks both before it changes anything and writes the folders with any
+links resolved. The service checks them again each time it starts. If
+the file, a folder or a variable no longer passes, it refuses to start,
+and `status` says which and what an administrator can do: restore the
+folder's or the file's permissions, or uninstall and install the pairing
+again. In this version the run path and variables of an installed
+pairing can't be changed otherwise. Install names the variables but
+never shows their values; `status` shows the run path and the names to
+an elevated administrator only, and the service's log says only which
+part was refused.
 
 It makes:
 

@@ -376,6 +376,8 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		} else {
 			done("the run configuration " + rc)
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		left("the run configuration "+rc, err)
 	}
 	if _, err := os.Lstat(cfg); err == nil {
 		if err := os.Remove(cfg); err != nil {

@@ -134,7 +134,7 @@ func checkServiceConfig(c ServiceConfig, path string) (ServiceConfig, error) {
 
 func readConfigAt(path, n string) (ServiceConfig, error) {
 	var c ServiceConfig
-	b, err := readAdminFile(path)
+	b, err := readAdminFile(path, maxConfig, nil)
 	if err != nil {
 		return c, fmt.Errorf("%w: %s %v", ErrNoService, path, err)
 	}
@@ -150,12 +150,12 @@ func readConfigAt(path, n string) (ServiceConfig, error) {
 // errFileMissing: readAdminFile's file is not there.
 var errFileMissing = errors.New("does not exist")
 
-// readAdminFile reads the file at path, at most maxConfig bytes, through
-// a handle that does not follow a link: a link or a folder is refused, and
-// so is a file that anyone but an administrator can change (adminOnly).
-// Its errors say why, to follow the path; a missing file is
-// errFileMissing.
-func readAdminFile(path string) ([]byte, error) {
+// readAdminFile reads the file at path, at most max bytes, through a
+// handle that does not follow a link: a link or a folder is refused, and
+// so is a file that anyone but an administrator can change (adminOnly),
+// or that extra (when not nil) refuses, given the file's descriptor. Its
+// errors say why, to follow the path; a missing file is errFileMissing.
+func readAdminFile(path string, max int, extra func(*windows.SECURITY_DESCRIPTOR) error) ([]byte, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, errors.New("is not a valid path")
@@ -185,11 +185,16 @@ func readAdminFile(path string) ([]byte, error) {
 	if err := adminOnly(sd); err != nil {
 		return nil, err
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
+	if extra != nil {
+		if err := extra(sd); err != nil {
+			return nil, err
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
 	if err != nil {
 		return nil, fmt.Errorf("can't be read: %v", err)
 	}
-	if len(b) > maxConfig {
+	if len(b) > max {
 		return nil, errors.New("is too large")
 	}
 	return b, nil

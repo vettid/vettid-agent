@@ -735,8 +735,12 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			if err := writeNewWithAccess(in.RunConfig, b, runConfigSDDL(in.ServiceSID)); err != nil {
 				return err
 			}
-			// Read back as the service reads it.
-			if _, err := channel.ReadRunConfig(o.Name); err != nil {
+			// Read back as the service reads it: there, and as written.
+			got, err := channel.ReadRunConfig(o.Name)
+			if err == nil && (!got.Found || len(got.RunPath) != len(o.Run.RunPath) || len(got.RunEnv) != len(o.Run.RunEnv)) {
+				err = errors.New("it is not as written")
+			}
+			if err != nil {
 				return withCleanup(fmt.Errorf("reading it back: %v", err), os.Remove(in.RunConfig))
 			}
 			return nil

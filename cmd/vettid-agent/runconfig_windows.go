@@ -31,14 +31,32 @@ var (
 	checkRunPaths = runs.CheckRunPaths
 )
 
+// runConfigError is a refused run configuration: which part (class, for
+// the log, and the service's exit code), and why (err, which names a file,
+// a folder or a variable, never a value, and is not logged: the system
+// log holds codes only).
+type runConfigError struct {
+	class string
+	code  uint32
+	err   error
+}
+
+func (e *runConfigError) Error() string { return e.err.Error() }
+func (e *runConfigError) Unwrap() error { return e.err }
+
+// runFileRefused, runPathRefused and runVarRefused are the parts a run
+// configuration is refused for: the file, a run path folder, a variable.
+func runFileRefused(err error) error { return &runConfigError{"run_config_file", codeRunConfig, err} }
+func runPathRefused(err error) error { return &runConfigError{"run_path", codeRunPath, err} }
+func runVarRefused(err error) error  { return &runConfigError{"run_env", codeRunEnv, err} }
+
 // loadRunSettings reads and checks pairing n's run configuration. Its
-// error refuses the service's start: the spec has the connector refuse to
-// start on a bad value. The error names a folder or a variable, never a
-// value.
+// error, a *runConfigError, refuses the service's start: the spec has the
+// connector refuse to start on a bad value.
 func loadRunSettings(n string) (runSettings, error) {
 	c, err := readRunConfig(n)
 	if err != nil {
-		return runSettings{}, err
+		return runSettings{}, runFileRefused(err)
 	}
 	return checkRunSettings(c)
 }
@@ -51,19 +69,19 @@ func loadRunSettings(n string) (runSettings, error) {
 func checkRunSettings(c channel.RunConfig) (runSettings, error) {
 	path, err := checkRunPaths(c.RunPath)
 	if err != nil {
-		return runSettings{}, err
+		return runSettings{}, runPathRefused(err)
 	}
 	vars := make([]runs.Var, len(c.RunEnv))
 	for i, v := range c.RunEnv {
 		vars[i] = runs.Var{Name: v.Name, Value: v.Value}
 	}
 	if err := runs.CheckRunVars(vars); err != nil {
-		return runSettings{}, err
+		return runSettings{}, runVarRefused(err)
 	}
 	for _, v := range vars {
 		for _, n := range serviceEnvNames {
 			if strings.EqualFold(v.Name, n) {
-				return runSettings{}, fmt.Errorf("--run-env %s: the service sets it itself", v.Name)
+				return runSettings{}, runVarRefused(fmt.Errorf("--run-env %s: the service sets it itself", v.Name))
 			}
 		}
 	}

@@ -396,10 +396,21 @@ func TestInstallEndToEnd(t *testing.T) {
 		defer stopService(t, s)
 		waitRunning(t, s)
 		rc, sout, serr := runAs(t, nil, "status", "--name", n)
-		for _, want := range []string{"Run slot 1: free.", "Run slot 2: free.", "Run variables: VETTID_E2E (values not shown)."} {
+		for _, want := range []string{"Run slot 1: free.", "Run slot 2: free."} {
 			if !strings.Contains(sout, want) {
 				t.Errorf("status lacks %q: exit %d\nstdout %s\nstderr %s", want, rc, sout, serr)
 			}
+		}
+		// The run configuration's line goes to an elevated administrator
+		// only, proven as pair proves it: with User Account Control off,
+		// every process of the member's is elevated, so no one is shown it.
+		const runLine = "Run variables: VETTID_E2E (values not shown)."
+		if uac := channel.UACInForce(); strings.Contains(sout, runLine) != uac {
+			t.Errorf("status, User Account Control in force %v: the run line shown %v\n%s", uac, !uac, sout)
+		}
+		// The member is never shown it.
+		if _, mout, _ := runAs(t, member, "status", "--name", n); strings.Contains(mout, "Run variables:") || strings.Contains(mout, "Run path:") {
+			t.Errorf("the member's status shows the run configuration: %s", mout)
 		}
 		if strings.Contains(sout+serr, e2eSetting) {
 			t.Errorf("status shows the run variable's value: %s", sout)
@@ -437,6 +448,38 @@ func TestInstallEndToEnd(t *testing.T) {
 		}
 	})
 
+	// A run configuration that someone other than the service may read
+	// refuses the start, with its code; the status names the cause. Its
+	// list is put back after.
+	t.Run("a refused run configuration refuses the start", func(t *testing.T) {
+		rcPath, _ := channel.RunConfigPath(n)
+		stopService(t, s)
+		installed := "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;" + svcSID + ")"
+		setSecurity(t, rcPath, installed+"(A;;FR;;;BU)")
+		defer setSecurity(t, rcPath, installed)
+		if err := s.Start(); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		var st svc.Status
+		for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+			var err error
+			if st, err = s.Query(); err != nil {
+				t.Fatal(err)
+			}
+			if st.State == svc.Stopped {
+				break
+			}
+		}
+		if st.State != svc.Stopped || st.Win32ExitCode != uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) || st.ServiceSpecificExitCode != codeRunConfig {
+			t.Fatalf("state %d, exit %d (service %d), want stopped with code %d", st.State, st.Win32ExitCode, st.ServiceSpecificExitCode, codeRunConfig)
+		}
+		rc, _, errOut := runAs(t, nil, "status", "--name", n)
+		if rc != 1 || !strings.Contains(errOut, serviceRefusalText(codeRunConfig)) || strings.Contains(errOut, e2eSetting) {
+			t.Fatalf("status: exit %d, stderr %q", rc, errOut)
+		}
+		t.Logf("status, the run configuration refused: %s", errOut)
+	})
+
 	// A first start that fails (the program is not a service) is undone
 	// with the rest: no service, run account, configuration or program
 	// folder is left.
@@ -464,8 +507,9 @@ func TestInstallEndToEnd(t *testing.T) {
 			}
 		}
 		cfg, _ := channel.ConfigPath(nn)
+		rcPath, _ := channel.RunConfigPath(nn)
 		pf, _ := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
-		for _, p := range []string{cfg, filepath.Join(pf, "VettID", nn)} {
+		for _, p := range []string{cfg, rcPath, filepath.Join(pf, "VettID", nn)} {
 			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("%s: %v", p, err)
 			}

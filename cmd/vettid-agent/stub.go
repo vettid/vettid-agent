@@ -169,7 +169,11 @@ func serviceRefusalText(code uint32) string {
 	case 112:
 		return "its channel or its state folder failed"
 	case 113:
-		return "its run configuration is refused (the service's log says why); an administrator should run `vettid-agent install --upgrade` with the run path and variables again"
+		return "its run configuration file is refused: it is not as install wrote it, or someone other than an administrator can change it, or someone other than its service can read it. An administrator puts the file back as install made it, or uninstalls and installs the pairing again; a later version changes the run path and variables of an installed pairing"
+	case 114:
+		return "a folder of its run path is gone, or someone other than an administrator can now change it or a folder above it. An administrator restores that folder's permissions"
+	case 115:
+		return "a variable of its run configuration is refused, which install does not write: the file was changed after install. An administrator puts the file back as install made it, or uninstalls and installs the pairing again"
 	default:
 		return fmt.Sprintf("code %d", code)
 	}

@@ -119,7 +119,15 @@ vault, never from here.
 		return 2
 	}
 	rc := channel.RunConfig{RunPath: runPath, RunEnv: vars}
-	if _, err := checkRunSettings(rc); err != nil {
+	set, err := checkRunSettings(rc)
+	if err != nil {
+		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
+		return 2
+	}
+	// What was checked is what is written: the folders with their links
+	// resolved, which the service checks again at each start.
+	rc.RunPath = set.path
+	if _, err := channel.MarshalRunConfig(rc); err != nil {
 		fmt.Fprintf(stderr, "vettid-agent install: %v\n", err)
 		return 2
 	}

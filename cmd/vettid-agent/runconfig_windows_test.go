@@ -222,24 +222,66 @@ func TestRunSettingsStatusLine(t *testing.T) {
 	}
 }
 
-// The service refuses to start on a refused run configuration, before it
-// opens its channel; the stub's text for the code says what to do.
+// The service refuses to start on a refused run configuration, with the
+// code of the part refused (the file, a run path folder, a variable) and
+// a class for the log; the stub's text for each code says what an
+// administrator can do now, and none sends them to a command that
+// refuses it.
 func TestLoadRunSettings(t *testing.T) {
-	old := readRunConfig
-	t.Cleanup(func() { readRunConfig = old })
-	readRunConfig = func(string) (channel.RunConfig, error) {
-		return channel.RunConfig{}, channel.ErrRunConfig
+	oldRead, oldPaths := readRunConfig, checkRunPaths
+	t.Cleanup(func() { readRunConfig, checkRunPaths = oldRead, oldPaths })
+	for _, c := range []struct {
+		name  string
+		read  func(string) (channel.RunConfig, error)
+		paths func([]string) ([]string, error)
+		class string
+		code  uint32
+	}{
+		{name: "the file", read: func(string) (channel.RunConfig, error) { return channel.RunConfig{}, channel.ErrRunConfig },
+			class: "run_config_file", code: codeRunConfig},
+		{name: "a folder", read: func(string) (channel.RunConfig, error) {
+			return channel.RunConfig{RunPath: []string{"C:/tools"}, Found: true}, nil
+		}, paths: func([]string) ([]string, error) { return nil, errors.New("--run-path: can be changed") },
+			class: "run_path", code: codeRunPath},
+		{name: "a variable the service sets", read: func(string) (channel.RunConfig, error) {
+			return channel.RunConfig{RunEnv: []channel.RunVar{{Name: "TEMP", Value: settingVal}}, Found: true}, nil
+		}, class: "run_env", code: codeRunEnv},
+		{name: "a refused name", read: func(string) (channel.RunConfig, error) {
+			return channel.RunConfig{RunEnv: []channel.RunVar{{Name: "LD_PRELOAD", Value: settingVal}}, Found: true}, nil
+		}, class: "run_env", code: codeRunEnv},
+	} {
+		readRunConfig, checkRunPaths = c.read, oldPaths
+		if c.paths != nil {
+			checkRunPaths = c.paths
+		}
+		_, err := loadRunSettings("work")
+		var rce *runConfigError
+		if !errors.As(err, &rce) || rce.class != c.class || rce.code != c.code || strings.Contains(err.Error(), settingVal) {
+			t.Errorf("%s: %v", c.name, err)
+		}
 	}
-	if _, err := loadRunSettings("work"); !errors.Is(err, channel.ErrRunConfig) {
-		t.Fatalf("a refused file: %v", err)
+	for _, code := range []uint32{codeRunConfig, codeRunPath, codeRunEnv} {
+		s := serviceRefusalText(code)
+		if strings.HasPrefix(s, "code ") || strings.Contains(s, "install --upgrade") || !strings.Contains(s, "An administrator") {
+			t.Errorf("code %d: %q", code, s)
+		}
 	}
-	readRunConfig = func(string) (channel.RunConfig, error) {
-		return channel.RunConfig{RunEnv: []channel.RunVar{{Name: "TEMP", Value: settingVal}}}, nil
+}
+
+// Status shows the run configuration's line to an elevated administrator
+// only: the member's agent is not told the run path or the names.
+func TestStatusRunLineAdminOnly(t *testing.T) {
+	h := &serviceHost{
+		SlotLines: func() []string { return []string{"Run slot 1: free."} },
+		RunLine:   runSettings{path: []string{"C:/tools"}, vars: []runs.Var{{Name: "NODE_ENV", Value: settingVal}}}.statusLine,
 	}
-	if _, err := loadRunSettings("work"); err == nil || strings.Contains(err.Error(), settingVal) {
-		t.Fatalf("a variable the service sets: %v", err)
+	var member, admin bytes.Buffer
+	h.writeSlots(&member, false)
+	h.writeSlots(&admin, true)
+	if member.String() != "Run slot 1: free.\n" {
+		t.Errorf("to the member: %q", member.String())
 	}
-	if s := serviceRefusalText(codeRunConfig); !strings.Contains(s, "run configuration") || !strings.Contains(s, "install --upgrade") {
-		t.Errorf("text %q", s)
+	if !strings.Contains(admin.String(), "Run path: C:/tools. Run variables: NODE_ENV (values not shown).") || strings.Contains(admin.String(), settingVal) {
+		t.Errorf("to an administrator: %q", admin.String())
 	}
 }
