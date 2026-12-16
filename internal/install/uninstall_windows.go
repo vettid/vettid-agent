@@ -453,7 +453,8 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 			u.Left = append(u.Left, fmt.Sprintf("%s (an upgrade's hold on runs, kept while the rest is left)", hold))
 		}
 	} else {
-		names = append(names, channel.UpgradeHoldName)
+		// With its update's next copy, if a stop left one.
+		names = append(names, channel.UpgradeHoldName, channel.UpgradeHoldName+"-next")
 	}
 	for _, f := range names {
 		p := filepath.Join(dir, f)
