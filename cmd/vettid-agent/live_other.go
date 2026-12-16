@@ -7,3 +7,7 @@ import "io"
 // statusSweep is the elevated status's sweep of the runner processes,
 // built on Windows only so far (AGENT-SEPARATE-ACCOUNT §3).
 func statusSweep(n string, stdout, stderr io.Writer) int { return 0 }
+
+// statusUpgradeHold is the status's look for an upgrade's hold, built on
+// Windows only so far.
+func statusUpgradeHold(n string, stdout, stderr io.Writer) int { return 0 }

@@ -33,6 +33,7 @@ func requireElevatedInstall(t *testing.T) {
 // is left (the service, its grant, the event source, the configuration,
 // the program folder, the agent folder's entry). CI only.
 func TestInstallRollbackReal(t *testing.T) {
+	anySource(t)
 	requireElevatedInstall(t)
 	prog, err := os.Executable()
 	if err != nil {
@@ -144,6 +145,7 @@ func TestInstallLock(t *testing.T) {
 // the step, that folder too. A file it did not make keeps its folder. CI
 // only (the folders are made owned by Administrators).
 func TestProgramStepRollback(t *testing.T) {
+	anySource(t)
 	requireElevatedInstall(t)
 	prog, err := os.Executable()
 	if err != nil {
@@ -226,6 +228,7 @@ func TestProgramStepRollback(t *testing.T) {
 // A configuration that can't be read back as the service reads it is
 // removed. CI only (it is made owned by Administrators).
 func TestConfigStepRollback(t *testing.T) {
+	anySource(t)
 	requireElevatedInstall(t)
 	prog, err := os.Executable()
 	if err != nil {

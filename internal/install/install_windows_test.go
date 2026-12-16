@@ -533,6 +533,7 @@ func TestRecoveryActions(t *testing.T) {
 // entries, the record of their SIDs, the Start menu's shortcuts, then the
 // service's handle closed.
 func TestRealStepsOrder(t *testing.T) {
+	anySource(t)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -591,6 +592,7 @@ func TestWithCleanup(t *testing.T) {
 // A %ProgramFiles%\VettID that a non-administrator may change is refused
 // before anything is made in it.
 func TestProgramStepRefusesWritableVettID(t *testing.T) {
+	anySource(t)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -664,6 +666,7 @@ func TestInstallLockRefusesSharedFolder(t *testing.T) {
 // removes nothing here; undo removes it, but only while its name has the
 // SID Create gave it.
 func TestRunnerStep(t *testing.T) {
+	anySource(t)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1023,6 +1026,7 @@ func TestSharedFolderAccessUnreadable(t *testing.T) {
 // right after the account, and taken off by that SID before the account
 // is removed; one that can't be added undoes both.
 func TestTaskDenyStep(t *testing.T) {
+	anySource(t)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1119,5 +1123,34 @@ func TestStepLeftNames(t *testing.T) {
 	fail := step{what: "the next", do: func() error { return errors.New("refused") }}
 	if err := runSteps([]step{made, fail}); !strings.Contains(err.Error(), "are left: the entries for S-1-5-21-1-2-3-1001 (refused)") {
 		t.Errorf("not undone: %v", err)
+	}
+}
+
+// anySource lets realSteps read the program from a test's own folder:
+// the check that its folder is one only an administrator can change is
+// TestRealStepsSource's.
+func anySource(t *testing.T) {
+	saved := sourceCheck
+	sourceCheck = func(string) error { return nil }
+	t.Cleanup(func() { sourceCheck = saved })
+}
+
+// Install reads its program only from a folder only an administrator can
+// change: a folder the check refuses stops it before any step.
+func TestRealStepsSource(t *testing.T) {
+	dir := t.TempDir()
+	prog := filepath.Join(dir, programName)
+	writeFiles(t, dir, map[string]string{programName: "program"})
+	saved := sourceCheck
+	t.Cleanup(func() { sourceCheck = saved })
+	var checked string
+	sourceCheck = func(d string) error { checked = d; return errors.New("the Users group may write it") }
+	in := Installed{ServiceSID: "S-1-5-80-1", ProgramDir: filepath.Join(dir, "VettID", "work"), Config: filepath.Join(dir, "agent", "work", "config.json")}
+	steps, err := realSteps(Options{Name: "work", Member: Member{SID: "S-1-5-21-1-2-3-1001"}, Program: prog}, &in)
+	if !errors.Is(err, ErrInstallFailed) || !strings.Contains(err.Error(), "only an administrator can change") || !strings.Contains(err.Error(), "may write it") || steps != nil {
+		t.Errorf("%d steps, %v", len(steps), err)
+	}
+	if !strings.EqualFold(checked, dir) {
+		t.Errorf("checked %q, not the program's folder %q", checked, dir)
 	}
 }

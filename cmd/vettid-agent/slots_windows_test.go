@@ -242,6 +242,46 @@ func TestOpenSlotsRefusals(t *testing.T) {
 	}
 }
 
+// Once one password of the pair is refused, the others are not tried,
+// at that start or a later one, until a new pair is stored.
+func TestOpenSlotsStopsAtRefusal(t *testing.T) {
+	logon := useFakeLogon(t, map[int]string{1: "Aa1!-one", 2: "Bb2@-two"})
+	dir, svc := testStateDir(t)
+	logon.dir = dir
+	ss := openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	ss.Close()
+	logon.code[1] = 1326
+	for i := 0; i < 2; i++ {
+		ss = openSlots("test", dir, svc, testLog)
+		got := joined(ss)
+		ss.Close()
+		if logon.tries[1] != 1 || logon.tries[2] != 0 {
+			t.Errorf("start %d: logons %v, want slot 1 once and slot 2 never", i, logon.tries)
+		}
+		if !strings.Contains(got, "Run slot 1: out of use:") || !strings.Contains(got, "a wrong password") ||
+			!strings.Contains(got, "Run slot 2: out of use: not tried, since slot 1's password of the same pair was refused; an administrator stores a new pair") {
+			t.Errorf("start %d: %q", i, got)
+		}
+	}
+	// A new pair is tried again in full.
+	logon.code[1] = 0
+	ss = openSlots("test", dir, svc, testLog)
+	if err := ss.setRunners([][]byte{[]byte("Cc3#-three"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	logon.want[1] = "Cc3#-three"
+	ss.Close()
+	ss = openSlots("test", dir, svc, testLog)
+	if got := joined(ss); got != "Run slot 1: free.\nRun slot 2: free." || logon.tries[2] != 1 {
+		t.Errorf("a new pair: logons %v, lines %q", logon.tries, got)
+	}
+	ss.Close()
+	logon.cleared(t)
+}
+
 // A logon whose answer was never kept (the service crashed with its
 // attempt mark written) counts as refused: not tried again; and when
 // the attempt mark cannot be written, no logon is made.

@@ -65,6 +65,11 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		if c := statusSweep(*name, stdout, stderr); c > code {
 			code = c
 		}
+		// An upgrade's hold is said whether or not the service answered:
+		// one that stopped part way may have left its start disabled.
+		if c := statusUpgradeHold(*name, stdout, stderr); c > code {
+			code = c
+		}
 		return code
 	}
 	if *dir == "" || fs.NArg() != 0 {

@@ -165,7 +165,8 @@ var markOf = (*runslots.Passwords).MarkOf
 // its slot unusable until a new pair is stored; the account's own state
 // (locked out, disabled, expired) keeps the slot out of use for this
 // start only. So the service never retries a password against the
-// account's lockout.
+// account's lockout; and once one password of the pair is refused, the
+// others are marked refused untried.
 func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 	ss := &serviceSlots{n: n, dir: dir, service: service, log: log}
 	ss.runCtx, ss.runCancel = context.WithCancel(context.Background())
@@ -245,6 +246,17 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 	}
 	gen := sealed.Generation
 	ss.gen = gen
+	// A pair with one password refused is stale as a whole (the passwords
+	// are stored and changed together): once one is refused, the rest
+	// are not tried, at this start or a later one, so no other account
+	// takes a wrong password toward its lockout (chosen; not in the spec).
+	refused := 0
+	for slot := 1; slot <= runslots.Count; slot++ {
+		if m, _, err := ss.pws.MarkOf(gen, slot); err == nil && m == runslots.Refused {
+			refused = slot
+			break
+		}
+	}
 	for slot := 1; slot <= runslots.Count; slot++ {
 		mark, why, err := ss.pws.MarkOf(gen, slot)
 		switch {
@@ -256,6 +268,13 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 			continue
 		case mark == runslots.Attempted:
 			unusable[slot] = errAttemptLeft
+			continue
+		case refused != 0:
+			reason := fmt.Sprintf("not tried, since slot %d's password of the same pair was refused; an administrator stores a new pair", refused)
+			if err := ss.pws.Refuse(gen, slot, reason); err != nil {
+				ss.log.Warn("an untried runner password could not be marked refused", "slot", slot, "err", err)
+			}
+			unusable[slot] = errors.New(reason)
 			continue
 		}
 		if err := ss.pws.Begin(gen, slot); err != nil {
@@ -294,6 +313,7 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 			}
 			unusable[slot] = errors.New(reason)
 			ss.log.Warn("a runner password was refused", "slot", slot)
+			refused = slot
 		}
 	}
 }

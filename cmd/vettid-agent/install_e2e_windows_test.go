@@ -55,7 +55,19 @@ func TestInstallEndToEnd(t *testing.T) {
 	oldR, oldC, oldP := installResolve, installCheck, installProgram
 	t.Cleanup(func() { installResolve, installCheck, installProgram = oldR, oldC, oldP })
 	installCheck = func(installer.Member) error { return nil }
+	// From a folder others can change, install is refused before it
+	// changes anything.
 	installProgram = func() (string, error) { return filepath.Join(src, "vettid-agent.exe"), nil }
+	if rc, _, errOut := runAs(t, nil, "install", "--name", n, "--member", member.name, "--yes"); rc != 1 || !strings.Contains(errOut, "only an administrator can change") {
+		t.Errorf("an install from %s: exit %d, stderr %q", src, rc, errOut)
+	}
+	if pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0); err != nil {
+		t.Fatal(err)
+	} else if _, err := os.Lstat(filepath.Join(pf, "VettID", n)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused install left its program folder: %v", err)
+	}
+	installSrc := stageAdminOnly(t, src)
+	installProgram = func() (string, error) { return filepath.Join(installSrc, "vettid-agent.exe"), nil }
 
 	rc, out, errOut := runAs(t, nil, "install", "--name", n, "--member", member.name, "--yes")
 	t.Cleanup(func() { uninstallForTest(t, n) })
@@ -389,7 +401,7 @@ func TestInstallEndToEnd(t *testing.T) {
 		nn := "inst" + randomHex(4)
 		t.Cleanup(func() { uninstallForTest(t, nn) })
 		_, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-			Program: filepath.Join(bad, "vettid-agent.exe"), SendRunners: func(string, [][]byte) (string, error) { return "", nil }})
+			Program: filepath.Join(stageAdminOnly(t, bad), "vettid-agent.exe"), SendRunners: func(string, [][]byte) (string, error) { return "", nil }})
 		if !errors.Is(err, installer.ErrInstallFailed) || !strings.Contains(err.Error(), "starting the service ") {
 			t.Fatalf("Install: %v", err)
 		}
@@ -428,7 +440,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			return "", fmt.Errorf("%w: its answer, dropped by the test", installer.ErrHandOverNoAnswer)
 		}
 		in, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-			Program: filepath.Join(src, "vettid-agent.exe"), SendRunners: lost, RunnersStored: queryRunners})
+			Program: filepath.Join(installSrc, "vettid-agent.exe"), SendRunners: lost, RunnersStored: queryRunners})
 		if err != nil || !strings.Contains(in.Note, "dropped by the test); asked again, it holds the run accounts' passwords") {
 			t.Fatalf("Install: %+v, %v", in, err)
 		}
@@ -441,7 +453,7 @@ func TestInstallEndToEnd(t *testing.T) {
 		nn := "inst" + randomHex(4)
 		t.Cleanup(func() { uninstallForTest(t, nn) })
 		in, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-			Program:     filepath.Join(src, "vettid-agent.exe"),
+			Program:     filepath.Join(installSrc, "vettid-agent.exe"),
 			SendRunners: func(string, [][]byte) (string, error) { return "", errors.New("made to fail") }})
 		if !errors.Is(err, installer.ErrRunnersNotStored) || !strings.Contains(err.Error(), "made to fail") || in.Service == "" {
 			t.Fatalf("Install: %+v, %v", in, err)
@@ -509,7 +521,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Cleanup(func() { uninstallForTest(t, nn) })
 			go func() {
 				_, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-					Program: filepath.Join(src, "vettid-agent.exe")})
+					Program: filepath.Join(installSrc, "vettid-agent.exe")})
 				errs <- err
 			}()
 		}
@@ -544,7 +556,7 @@ func TestInstallEndToEnd(t *testing.T) {
 		nn := "inst" + randomHex(4)
 		t.Cleanup(func() { uninstallForTest(t, nn) })
 		if _, err := installer.Install(installer.Options{Name: nn, Member: installer.Member{Name: member.name, SID: member.sid.String()},
-			Program: filepath.Join(src, "vettid-agent.exe")}); err != nil {
+			Program: filepath.Join(installSrc, "vettid-agent.exe")}); err != nil {
 			t.Errorf("install: %v", err)
 		}
 	})
@@ -575,47 +587,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The new version, in a folder only administrators can change.
-		pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		staged := filepath.Join(pf, "vtest-src-"+randomHex(4))
-		sd, err := windows.SecurityDescriptorFromString("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		sp, _ := windows.UTF16PtrFromString(staged)
-		if err := windows.CreateDirectory(sp, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.RemoveAll(staged) })
-		fsd, err := windows.SecurityDescriptorFromString("O:BA")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, f := range []string{"vettid-agent.exe", "vettid-agent-launcher.exe"} {
-			b, err := os.ReadFile(filepath.Join(src, f))
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			fp, _ := windows.UTF16PtrFromString(filepath.Join(staged, f))
-			h, err := windows.CreateFile(fp, windows.GENERIC_WRITE, 0, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: fsd},
-				windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fh := os.NewFile(uintptr(h), f)
-			if _, err := fh.Write(b); err != nil {
-				t.Fatal(err)
-			}
-			fh.Close()
-		}
-		if err := runpkg.AdminOnlyFolders(staged); err != nil {
-			t.Fatalf("the staged folder: %v", err)
-		}
+		staged := stageAdminOnly(t, src)
 		oldProg := installProgram
 		installProgram = func() (string, error) { return filepath.Join(staged, "vettid-agent.exe"), nil }
 		defer func() { installProgram = oldProg }()
@@ -643,7 +615,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		// From a folder the test's account can change: refused.
-		installProgram = oldProg
+		installProgram = func() (string, error) { return filepath.Join(src, "vettid-agent.exe"), nil }
 		rc, out, errOut = runAs(t, nil, "install", "--upgrade", "--name", n)
 		if rc != 1 || !strings.Contains(errOut, "must be one only an administrator can change") {
 			t.Errorf("from a folder others can change: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
@@ -959,4 +931,53 @@ func shellLink(t *testing.T, path string) (target, args string) {
 	}
 	target, args, _ = strings.Cut(strings.TrimSpace(string(out)), "|")
 	return target, args
+}
+
+// stageAdminOnly copies the program and the launcher from src into a new
+// folder under Program Files that only administrators can change, as an
+// installer's source must be, and returns the folder.
+func stageAdminOnly(t *testing.T, src string) string {
+	t.Helper()
+	pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(pf, "vtest-src-"+randomHex(4))
+	sd, err := windows.SecurityDescriptorFromString("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, _ := windows.UTF16PtrFromString(staged)
+	if err := windows.CreateDirectory(sp, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(staged) })
+	fsd, err := windows.SecurityDescriptorFromString("O:BA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"vettid-agent.exe", "vettid-agent-launcher.exe"} {
+		b, err := os.ReadFile(filepath.Join(src, f))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp, _ := windows.UTF16PtrFromString(filepath.Join(staged, f))
+		h, err := windows.CreateFile(fp, windows.GENERIC_WRITE, 0, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: fsd},
+			windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fh := os.NewFile(uintptr(h), f)
+		if _, err := fh.Write(b); err != nil {
+			t.Fatal(err)
+		}
+		fh.Close()
+	}
+	if err := runpkg.AdminOnlyFolders(staged); err != nil {
+		t.Fatalf("the staged folder: %v", err)
+	}
+	return staged
 }
