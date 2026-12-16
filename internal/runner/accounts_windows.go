@@ -694,8 +694,13 @@ func RefuseDomainController() error { return refuseDomainController() }
 func Rights(sid *windows.SID) ([]string, error) { return rights(sid) }
 
 // AddRights grants sid the named account rights or privileges through
-// the LSA policy, for the installer's grant to a service's account.
+// the LSA policy, for the installer's grant to a service's account. A
+// failure before any right was written (the policy could not be opened)
+// is ErrRightsNotWritten; any other may have written some.
 func AddRights(sid *windows.SID, names []string) error { return addRights(sid, names) }
+
+// ErrRightsNotWritten: AddRights failed before it wrote any right.
+var ErrRightsNotWritten = errors.New("no right was written")
 
 // RemoveAllRights removes every account right sid holds through the LSA
 // policy, and its LSA account object; none held is not an error.
@@ -761,19 +766,22 @@ func lsaPolicy(access uint32) (uintptr, error) {
 }
 
 func addRights(sid *windows.SID, names []string) error {
-	policy, err := lsaPolicy(policyLookupNames | policyCreateAccount)
-	if err != nil {
-		return err
-	}
-	defer procLsaClose.Call(policy)
+	list := make([]lsaUnicode, 0, len(names))
 	for _, right := range names {
 		u, err := windows.UTF16FromString(right)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrRightsNotWritten, err)
 		}
-		s := lsaUnicode{Length: uint16(2 * (len(u) - 1)), MaximumLength: uint16(2 * len(u)), Buffer: &u[0]}
-		if st, _, _ := procLsaAddAccountRights.Call(policy, uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(&s)), 1); uint32(st) != 0 {
-			return fmt.Errorf("granting %s: NTSTATUS %#x", right, uint32(st))
+		list = append(list, lsaUnicode{Length: uint16(2 * (len(u) - 1)), MaximumLength: uint16(2 * len(u)), Buffer: &u[0]})
+	}
+	policy, err := lsaPolicy(policyLookupNames | policyCreateAccount)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRightsNotWritten, err)
+	}
+	defer procLsaClose.Call(policy)
+	for i := range list {
+		if st, _, _ := procLsaAddAccountRights.Call(policy, uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(&list[i])), 1); uint32(st) != 0 {
+			return fmt.Errorf("granting %s: NTSTATUS %#x", names[i], uint32(st))
 		}
 	}
 	return nil

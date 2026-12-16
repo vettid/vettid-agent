@@ -450,13 +450,19 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			if !gave {
 				return release(stop("the service account's right %s: %w", assignPrimaryToken, gerr))
 			}
-			// A right this repair gave, taken off again; if it can't
-			// be, the hold stays, whoever wrote it (fail closed).
-			if uerr := serviceGrantUndo(svcSID); uerr != nil {
-				u.Regranted = true
-				return fmt.Errorf("%w: the service account's right %s: %w; and the right this repair gave it could not be taken off again (%v)", oc.runsHeld, assignPrimaryToken, gerr, uerr)
+			// A right this repair gave (or may have: an add that failed
+			// part way), taken off again; if it can't be, the hold
+			// stays, whoever wrote it (fail closed).
+			uncertain := errors.Is(gerr, errGrantUncertain)
+			gaveWhat := "gave"
+			if uncertain {
+				gaveWhat = "may have given"
 			}
-			return release(stop("the service account's right %s: %w; the right this repair gave it was taken off again", assignPrimaryToken, gerr))
+			if uerr := serviceGrantUndo(svcSID); uerr != nil {
+				u.Regranted = !uncertain
+				return fmt.Errorf("%w: the service account's right %s: %w; and the right this repair %s it could not be taken off again (%v)", oc.runsHeld, assignPrimaryToken, gerr, gaveWhat, uerr)
+			}
+			return release(stop("the service account's right %s: %w; the right this repair %s it was taken off again", assignPrimaryToken, gerr, gaveWhat))
 		}
 		if gave {
 			u.Regranted = true
@@ -519,9 +525,9 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	in := &Installed{Service: u.Service, ProgramDir: u.ProgramDir, Program: filepath.Join(u.ProgramDir, programName), Config: cfg}
 	if err := serviceStart(in, 0); err != nil {
 		if o.repair && errors.Is(err, errIncompatiblePrivilege) {
-			// The repair read the account's right back: the privilege
-			// missing is the other one the service requires.
-			err = fmt.Errorf("%w (Windows error 1297: the service's account holds %s, so the privilege missing is the other one the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege), which Windows gives through groups such as Everyone: an administrator checks that policy in Local Security Policy)", err, assignPrimaryToken)
+			// The repair read the account's right back: the next to
+			// check is the other privilege the service requires.
+			err = fmt.Errorf("%w (Windows error 1297: when this repair read it back, the service's account held %s, so the next to check is the other privilege the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege), which Windows gives through groups such as Everyone: an administrator checks that policy in Local Security Policy)", err, assignPrimaryToken)
 		}
 		var keep *keepError
 		if errors.As(err, &keep) {
@@ -1080,10 +1086,14 @@ var serviceGrant = func(sid *windows.SID) (gave bool, err error) {
 	case len(have) != 0:
 		return false, fmt.Errorf("it holds %s, not %s only: an administrator takes the others off", strings.Join(have, ", "), assignPrimaryToken)
 	}
-	// A failed add may have given it all the same: counted as given, so
-	// it is taken off again.
+	// An add that failed before it wrote (the policy could not be
+	// opened) gave nothing. Any other may have given it: counted as
+	// given (errGrantUncertain), so it is taken off again.
 	if err := lsaAddRights(sid, []string{assignPrimaryToken}); err != nil {
-		return true, fmt.Errorf("it could not be given: %w", err)
+		if errors.Is(err, runner.ErrRightsNotWritten) {
+			return false, fmt.Errorf("it could not be given: %w", err)
+		}
+		return true, fmt.Errorf("%w (the add failed: %w)", errGrantUncertain, err)
 	}
 	have, err = lsaRights(sid)
 	if err != nil {
@@ -1094,6 +1104,10 @@ var serviceGrant = func(sid *windows.SID) (gave bool, err error) {
 	}
 	return true, nil
 }
+
+// errGrantUncertain: the add of the right failed after it may have
+// written it.
+var errGrantUncertain = errors.New("it may have been given")
 
 // serviceGrantUndo takes the right serviceGrant gave off again, and no
 // other: a right someone else added stays, for the next repair to

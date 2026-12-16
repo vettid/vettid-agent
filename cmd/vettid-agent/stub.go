@@ -123,7 +123,7 @@ type missingGrantError struct {
 func (e *missingGrantError) Error() string {
 	switch {
 	case e.known && e.held:
-		return "the connector service can't start: Windows refuses it because its account lacks a privilege the service requires (Windows error 1297). Its account holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), so the privilege missing is the other one the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege), which Windows gives through groups such as Everyone: an administrator checks that policy in Local Security Policy"
+		return "the connector service can't start: Windows refuses it because its account lacks a privilege the service requires (Windows error 1297). Its account holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), so the next to check is the other privilege the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege), which Windows gives through groups such as Everyone: an administrator checks that policy in Local Security Policy"
 	case e.known:
 		return fmt.Sprintf("the connector service can't start: Windows refuses it because its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297), which install gave it. An administrator gives it back by running `vettid-agent install --repair --name %s` from the installed program", e.name)
 	}

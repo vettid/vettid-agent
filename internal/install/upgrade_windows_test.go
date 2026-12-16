@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runner"
 )
 
 // testFileSDDL lets the test's own account write the files: the real
@@ -231,6 +232,7 @@ type fakeUpgrade struct {
 	rights            []string
 	readErrs          []error
 	addErr, removeErr error
+	addPreWrite       bool // addErr comes before any write: nothing given
 	addExtra          string
 	undone            int
 }
@@ -272,6 +274,9 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 	}
 	lsaAddRights = func(_ *windows.SID, names []string) error {
 		logf("grant")
+		if f.addPreWrite {
+			return fmt.Errorf("%w: %w", runner.ErrRightsNotWritten, f.addErr)
+		}
 		f.rights = append(f.rights, names...)
 		if f.addExtra != "" {
 			f.rights = append(f.rights, f.addExtra)
@@ -1308,7 +1313,7 @@ func TestRepairRegrants(t *testing.T) {
 		}
 	}
 	reset := func() {
-		f.log, f.rights, f.readErrs, f.addErr, f.removeErr, f.addExtra, f.undone, f.sendErr = nil, nil, nil, nil, nil, "", 0, nil
+		f.log, f.rights, f.readErrs, f.addErr, f.removeErr, f.addExtra, f.undone, f.sendErr, f.startErr, f.addPreWrite = nil, nil, nil, nil, nil, "", 0, nil, nil, false
 		os.Remove(hold)
 	}
 
@@ -1366,7 +1371,7 @@ func TestRepairRegrants(t *testing.T) {
 		want  string
 		after []string
 	}{
-		{"an add that fails", func() { f.addErr = errors.New("NTSTATUS 0xc0000001") }, "it could not be given: NTSTATUS 0xc0000001; the right this repair gave it was taken off again", nil},
+		{"an add that fails", func() { f.addErr = errors.New("NTSTATUS 0xc0000001") }, "it may have been given (the add failed: NTSTATUS 0xc0000001); the right this repair may have given it was taken off again", nil},
 		{"a read-back that fails", func() { f.readErrs = []error{nil, errors.New("NTSTATUS 0xc0000022")} }, "it was given, but could not be read back: NTSTATUS 0xc0000022; the right this repair gave it was taken off again", nil},
 		{"a read-back with another right", func() { f.addExtra = "SeDebugPrivilege" }, "it was given, but read back as [SeAssignPrimaryTokenPrivilege, SeDebugPrivilege]; the right this repair gave it was taken off again", []string{"SeDebugPrivilege"}},
 	} {
@@ -1380,20 +1385,37 @@ func TestRepairRegrants(t *testing.T) {
 		noHold(c.what)
 	}
 
-	// An undo that fails, on both paths, with no earlier hold: the hold
-	// this attempt wrote stays, and runs are said to stay held.
+	// An add that fails before it writes (the policy not opened): nothing
+	// given, nothing taken off, nothing said as given.
+	reset()
+	f.addErr, f.addPreWrite = errors.New("LsaOpenPolicy: NTSTATUS 0xc0000022"), true
+	if u, err := f.repair(); !errors.Is(err, ErrRepairStopped) || u.Regranted || f.undone != 0 || strings.Contains(steps(), "start") ||
+		!strings.Contains(err.Error(), "it could not be given: no right was written: LsaOpenPolicy") || strings.Contains(err.Error(), "taken off") {
+		t.Errorf("an add that fails before it writes: %v, regranted %v, undone %d, steps %s", err, u.Regranted, f.undone, steps())
+	}
+	noHold("an add that fails before it writes")
+
+	// An undo that fails, on each path, with no earlier hold: the hold
+	// this attempt wrote stays, and runs are said to stay held. A failed
+	// start releases the hold before the deferred undo runs: kept all the
+	// same.
 	for _, c := range []struct {
-		what string
-		set  func()
+		what      string
+		set       func()
+		regranted bool
+		also      error
 	}{
-		{"refused at once", func() { f.addExtra = "SeDebugPrivilege" }},
-		{"a later failure", func() { f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld) }},
+		{"refused at once", func() { f.addExtra = "SeDebugPrivilege" }, true, nil},
+		{"an add that may have given it", func() { f.addErr = errors.New("NTSTATUS 0xc0000001") }, false, nil},
+		{"a later failure", func() { f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld) }, true, nil},
+		{"a failed start", func() { f.startErr = errors.New("it did not start") }, true, ErrRepairNoStart},
 	} {
 		reset()
 		c.set()
 		f.removeErr = errors.New("NTSTATUS 0xc0000022")
 		u, err := f.repair()
-		if !errors.Is(err, ErrRepairRunsHeld) || !u.Regranted || !strings.Contains(err.Error(), "could not be taken off again (NTSTATUS 0xc0000022)") {
+		if !errors.Is(err, ErrRepairRunsHeld) || u.Regranted != c.regranted || !strings.Contains(err.Error(), "could not be taken off again (NTSTATUS 0xc0000022)") ||
+			(c.also != nil && !errors.Is(err, c.also)) || (!c.regranted && !strings.Contains(err.Error(), "may have given it could not be taken off again")) {
 			t.Errorf("%s, the undo failing: %v, regranted %v", c.what, err, u.Regranted)
 		}
 		if _, herr := os.Lstat(hold); herr != nil {
@@ -1406,7 +1428,7 @@ func TestRepairRegrants(t *testing.T) {
 	reset()
 	f.rights = []string{assignPrimaryToken}
 	f.startErr = fmt.Errorf("starting: %w", errIncompatiblePrivilege)
-	if _, err := f.repair(); !errors.Is(err, errIncompatiblePrivilege) || !strings.Contains(err.Error(), "the service's account holds SeAssignPrimaryTokenPrivilege, so the privilege missing is the other one the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege)") {
+	if _, err := f.repair(); !errors.Is(err, errIncompatiblePrivilege) || !strings.Contains(err.Error(), "when this repair read it back, the service's account held SeAssignPrimaryTokenPrivilege, so the next to check is the other privilege the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege)") {
 		t.Errorf("1297 with the right held: %v", err)
 	}
 	f.startErr = nil

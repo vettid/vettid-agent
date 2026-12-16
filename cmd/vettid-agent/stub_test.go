@@ -514,7 +514,7 @@ func TestStubStartsService(t *testing.T) {
 	}{
 		{false, false, "its account lacks a privilege the service requires (Windows error 1297), most likely the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which install gave it", ""},
 		{false, true, "its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297)", ""},
-		{true, true, "so the privilege missing is the other one the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege)", repairs},
+		{true, true, "so the next to check is the other privilege the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege)", repairs},
 	} {
 		startGrantHeld = func(string) (bool, bool) { return c.held, c.known }
 		for _, args := range [][]string{{"status", "--name", "work"}, {"forget", "--name", "work"}} {
