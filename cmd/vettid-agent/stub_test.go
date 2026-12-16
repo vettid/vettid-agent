@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -313,8 +314,12 @@ func TestChannelCommands(t *testing.T) {
 		if strings.Contains(errOut.String(), theCode) {
 			t.Fatal("the code was shown")
 		}
-		// Its own path first, for the administrator to compare.
-		if exe, err := os.Executable(); err == nil && !strings.HasPrefix(errOut.String(), "This is "+exe+".\n") {
+		// Its own path first, links (and short names) resolved.
+		exe, err := os.Executable()
+		if err == nil {
+			exe, err = filepath.EvalSymlinks(exe)
+		}
+		if err == nil && !strings.HasPrefix(errOut.String(), "This is "+exe+".\n") {
 			t.Errorf("the path not first: %q", errOut.String())
 		}
 	})
