@@ -654,6 +654,52 @@ func TestInstallEndToEnd(t *testing.T) {
 	// service is left stopped and disabled first, as an uninstall that
 	// stopped after its forget leaves it: this one sets it to start on
 	// demand for its forget, which starts it.
+	// Without its grant the service manager refuses the start at once
+	// (1297, measured; no event in the System log), and status, run by the
+	// member, names the missing grant; the repair gives it back, read
+	// back, and the service starts.
+	t.Run("a missing grant is named by status and given back by the repair", func(t *testing.T) {
+		sid, _ := windows.StringToSid(svcSID)
+		if err := runner.RemoveAllRights(sid); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if r, _ := runner.Rights(sid); len(r) == 0 {
+				runner.AddRights(sid, []string{"SeAssignPrimaryTokenPrivilege"})
+			}
+		})
+		if err := s.Start(); !errors.Is(err, errIncompatiblePrivilege) {
+			t.Errorf("start without the grant: %v, measured error 1297", err)
+		}
+		// The member can't read the account's rights: "most likely".
+		want := "the connector service can't start: Windows refuses it because its account lacks a privilege the service requires (Windows error 1297), most likely the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which install gave it"
+		rc, out, errOut := runAs(t, member, "status", "--name", n)
+		if rc == 0 || !strings.Contains(errOut, want) || !strings.Contains(errOut, "install --repair --name "+n) {
+			t.Errorf("status as the member: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		// An elevated administrator's reads them: the one missing.
+		want = "the connector service can't start: Windows refuses it because its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297), which install gave it"
+		rc, out, errOut = runAs(t, nil, "status", "--name", n)
+		if rc == 0 || !strings.Contains(errOut, want) || !strings.Contains(errOut, "install --repair --name "+n) {
+			t.Errorf("status as an elevated administrator: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		oldProg := installProgram
+		installProgram = func() (string, error) { return prog, nil }
+		defer func() { installProgram = oldProg }()
+		rc, out, errOut = runAs(t, nil, "install", "--repair", "--name", n)
+		if rc != 0 || !strings.Contains(out, "Gave the service's account back its right") {
+			t.Fatalf("repair: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		if r, err := runner.Rights(sid); err != nil || !slices.Equal(r, []string{"SeAssignPrimaryTokenPrivilege"}) {
+			t.Errorf("the service account's rights after the repair: %v, %v", r, err)
+		}
+		if err := s.Start(); err != nil {
+			t.Fatalf("start after the repair: %v", err)
+		}
+		waitRunning(t, s)
+		stopService(t, s)
+	})
+
 	t.Run("uninstall removes it all", func(t *testing.T) {
 		var sids []*windows.SID
 		for slot := 1; slot <= runner.Slots; slot++ {

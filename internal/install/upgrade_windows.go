@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -65,6 +66,9 @@ type Upgraded struct {
 	// Recorded: the record of the run accounts' SIDs was written now (an
 	// install from before it).
 	Recorded bool
+	// Regranted: a repair gave the service's account back its one right,
+	// SeAssignPrimaryTokenPrivilege, which had been taken off.
+	Regranted bool
 	// Note says what else the person should know.
 	Note string
 }
@@ -431,6 +435,52 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		return release(stop("the run accounts' processes could not all be confirmed ended (%w)", err))
 	}
 
+	// A repair gives the service's account back its one right if it was
+	// taken off (without it the service manager refuses the start, error
+	// 1297), reads it back, and stops unless the account then holds that
+	// right only. A right this repair gave is taken off again if the
+	// repair then fails.
+	if o.repair {
+		svcSID, serr := windows.StringToSid(channel.ServiceSID(u.Service))
+		if serr != nil {
+			return release(stop("the service account's SID: %w", serr))
+		}
+		gave, gerr := serviceGrant(svcSID)
+		if gerr != nil {
+			if !gave {
+				return release(stop("the service account's right %s: %w", assignPrimaryToken, gerr))
+			}
+			// A right this repair gave (or may have: an add that failed
+			// part way), taken off again; if it can't be, the hold
+			// stays, whoever wrote it (fail closed).
+			uncertain := errors.Is(gerr, errGrantUncertain)
+			gaveWhat := "gave"
+			if uncertain {
+				gaveWhat = "may have given"
+			}
+			if uerr := serviceGrantUndo(svcSID); uerr != nil {
+				u.Regranted = !uncertain
+				return fmt.Errorf("%w: the service account's right %s: %w; and the right this repair %s it could not be taken off again (%v)", oc.runsHeld, assignPrimaryToken, gerr, gaveWhat, uerr)
+			}
+			return release(stop("the service account's right %s: %w; the right this repair %s it was taken off again", assignPrimaryToken, gerr, gaveWhat))
+		}
+		if gave {
+			u.Regranted = true
+			defer func() {
+				if err == nil {
+					return
+				}
+				if uerr := serviceGrantUndo(svcSID); uerr != nil {
+					// The hold stays, whoever wrote it (fail closed).
+					keepHold = true
+					err = fmt.Errorf("%w: %w; and the right %s this repair gave the service's account could not be taken off again (%v)", oc.runsHeld, err, assignPrimaryToken, uerr)
+				} else {
+					u.Regranted = false
+				}
+			}()
+		}
+	}
+
 	// 4. The files, then what is in place checked again. The hold marks
 	// them as changing first, until an upgrade has both new files in
 	// place and running: a repair refuses while it does, since the files
@@ -474,6 +524,11 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	in := &Installed{Service: u.Service, ProgramDir: u.ProgramDir, Program: filepath.Join(u.ProgramDir, programName), Config: cfg}
 	if err := serviceStart(in, 0); err != nil {
+		if o.repair && errors.Is(err, errIncompatiblePrivilege) {
+			// The repair read the account's right back: the next to
+			// check is the other privilege the service requires.
+			err = fmt.Errorf("%w (Windows error 1297: when this repair read it back, the service's account held %s, so the next to check is the other privilege the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege), which Windows gives through groups such as Everyone: an administrator checks that policy in Local Security Policy)", err, assignPrimaryToken)
+		}
 		var keep *keepError
 		if errors.As(err, &keep) {
 			// It may still run the new files: they are not swapped back.
@@ -1015,3 +1070,58 @@ func move(from, to string, flags uint32) error {
 	}
 	return windows.MoveFileEx(f, t, flags|windows.MOVEFILE_WRITE_THROUGH)
 }
+
+// serviceGrant gives the service's account sid its one right,
+// assignPrimaryToken, if it holds no right, and reads it back: gave says
+// it gave it (even when the read-back then fails). An account that holds
+// other rights is refused, as is a read-back other than that one right.
+var serviceGrant = func(sid *windows.SID) (gave bool, err error) {
+	have, err := lsaRights(sid)
+	if err != nil {
+		return false, fmt.Errorf("its rights could not be read: %w", err)
+	}
+	switch {
+	case slices.Equal(have, []string{assignPrimaryToken}):
+		return false, nil
+	case len(have) != 0:
+		return false, fmt.Errorf("it holds %s, not %s only: an administrator takes the others off", strings.Join(have, ", "), assignPrimaryToken)
+	}
+	// An add that failed before it wrote (the policy could not be
+	// opened) gave nothing. Any other may have given it: counted as
+	// given (errGrantUncertain), so it is taken off again.
+	if err := lsaAddRights(sid, []string{assignPrimaryToken}); err != nil {
+		if errors.Is(err, runner.ErrRightsNotWritten) {
+			return false, fmt.Errorf("it could not be given: %w", err)
+		}
+		return true, fmt.Errorf("%w (the add failed: %w)", errGrantUncertain, err)
+	}
+	have, err = lsaRights(sid)
+	if err != nil {
+		return true, fmt.Errorf("it was given, but could not be read back: %w", err)
+	}
+	if !slices.Equal(have, []string{assignPrimaryToken}) {
+		return true, fmt.Errorf("it was given, but read back as [%s]", strings.Join(have, ", "))
+	}
+	return true, nil
+}
+
+// errGrantUncertain: the add of the right failed after it may have
+// written it.
+var errGrantUncertain = errors.New("it may have been given")
+
+// serviceGrantUndo takes the right serviceGrant gave off again, and no
+// other: a right someone else added stays, for the next repair to
+// refuse.
+var serviceGrantUndo = func(sid *windows.SID) error { return lsaRemoveRights(sid, []string{assignPrimaryToken}) }
+
+// The LSA policy's rights of an account (test seams).
+var (
+	lsaRights       = runner.Rights
+	lsaAddRights    = runner.AddRights
+	lsaRemoveRights = runner.RemoveRights
+)
+
+// errIncompatiblePrivilege is ERROR_INCOMPATIBLE_SERVICE_PRIVILEGE (1297):
+// the service control manager refuses the start of a service whose
+// account lacks a privilege of its required-privileges list.
+const errIncompatiblePrivilege = windows.Errno(1297)

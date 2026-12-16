@@ -194,7 +194,7 @@ jobs:
           go test -count=1 -v ./internal/runner ./internal/taskdeny | tee "$RUNNER_TEMP/runner.txt"
           for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
-                   TestRemoveRightsOfRemovedSID TestRemoveMade TestGroupNameNotAdopted TestRunnerRightsPinned \
+                   TestRemoveRightsOfRemovedSID TestRemoveRightsOnly TestRemoveMade TestGroupNameNotAdopted TestRunnerRightsPinned \
                    TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName TestFlagMasks TestRefusedStatesKeepCount \
                    TestDenies TestFolders TestCheckUndenied TestAddRemove TestOwnEntries TestNullListRefused TestWalk TestAddToRoots TestStillMade TestRemoveNullListItem; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
@@ -220,7 +220,7 @@ jobs:
                    TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair TestRealStepsSource \
                    TestRepairChecks TestStartAsFound TestStartNotSetBackKeepsHold TestHoldState TestRepairRefusedAfterMixedRetry \
                    TestStartDisabledAcrossAttempts TestSettleLeftoversNotScheduled TestRepairRefusedOnBadHold TestHoldUpdateFails \
-                   TestStartDefaultedHold TestHoldFilesReal; do
+                   TestStartDefaultedHold TestHoldFilesReal TestRepairRegrants; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
@@ -448,7 +448,7 @@ jobs:
                    the_run_accounts_and_their_passwords a_failed_first_start_is_undone a_lost_answer,_stored,_is_asked_again \
                    a_failed_hand-over_keeps_the_install,_runs_off \
                    two_more_pairings_install_beside_the_first,_at_once \
-                   a_link_beside_VettID_in_Program_Files_does_not_stop_it upgrade_replaces_the_program_and_restores_the_entries uninstall_removes_it_all; do
+                   a_link_beside_VettID_in_Program_Files_does_not_stop_it upgrade_replaces_the_program_and_restores_the_entries "a_missing_grant_is_named_by_status_and_given_back_by_the_repair" uninstall_removes_it_all; do
             grep -qF -- "--- PASS: TestInstallEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::install: $t did not pass"; exit 1; }
           done
       # A3.10b's second measurement, for the owner's decision B: the

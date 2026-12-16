@@ -120,6 +120,13 @@ func TestRunRepair(t *testing.T) {
 		{name: "runs held", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: kept its hold", installer.ErrRepairRunsHeld),
 			out: "Pairing work's runs stay held. Once the reason is dealt with, run the repair again.\n", eout: "kept its hold"},
+		{name: "regranted", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1,
+			u:   installer.Upgraded{Regranted: true},
+			out: "Gave the service's account back its right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which had been taken off.\nRepaired pairing work."},
+		{name: "regranted, not taken off again", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Upgraded{Regranted: true},
+			err: fmt.Errorf("%w: %w; and the right SeAssignPrimaryTokenPrivilege this repair gave the service's account could not be taken off again (x)", installer.ErrRepairRunsHeld, fmt.Errorf("%w: y", installer.ErrRepairNoStart)),
+			out: "Gave the service's account back its right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which had been taken off.\nPairing work's runs stay held. Once the reason is dealt with, run the repair again.\n", eout: "could not be taken off again (x)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			oldR, oldU, oldE, oldP := installRepair, installUpgrade, uninstallElevated, installProgram
