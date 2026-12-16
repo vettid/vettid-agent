@@ -579,7 +579,7 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		// From a folder the test's account can change: refused.
-		installProgram = oldProg
+		installProgram = func() (string, error) { return filepath.Join(src, "vettid-agent.exe"), nil }
 		rc, out, errOut = runAs(t, nil, "install", "--upgrade", "--name", n)
 		if rc != 1 || !strings.Contains(errOut, "must be one only an administrator can change") {
 			t.Errorf("from a folder others can change: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
