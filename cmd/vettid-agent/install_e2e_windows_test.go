@@ -671,10 +671,17 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err := s.Start(); !errors.Is(err, errIncompatiblePrivilege) {
 			t.Errorf("start without the grant: %v, measured error 1297", err)
 		}
-		want := "the connector service can't start: Windows refuses it because its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297), which install gave it"
+		// The member can't read the account's rights: "most likely".
+		want := "the connector service can't start: Windows refuses it because its account lacks a privilege the service requires (Windows error 1297), most likely the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which install gave it"
 		rc, out, errOut := runAs(t, member, "status", "--name", n)
 		if rc == 0 || !strings.Contains(errOut, want) || !strings.Contains(errOut, "install --repair --name "+n) {
 			t.Errorf("status as the member: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		// An elevated administrator's reads them: the one missing.
+		want = "the connector service can't start: Windows refuses it because its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297), which install gave it"
+		rc, out, errOut = runAs(t, nil, "status", "--name", n)
+		if rc == 0 || !strings.Contains(errOut, want) || !strings.Contains(errOut, "install --repair --name "+n) {
+			t.Errorf("status as an elevated administrator: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
 		}
 		oldProg := installProgram
 		installProgram = func() (string, error) { return prog, nil }

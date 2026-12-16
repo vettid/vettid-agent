@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"slices"
 	"sort"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -699,6 +700,10 @@ func AddRights(sid *windows.SID, names []string) error { return addRights(sid, n
 // RemoveAllRights removes every account right sid holds through the LSA
 // policy, and its LSA account object; none held is not an error.
 func RemoveAllRights(sid *windows.SID) error { return removeAllRights(sid) }
+
+// RemoveRights removes the named account rights from sid through the LSA
+// policy, and no other; a right sid doesn't hold is not an error.
+func RemoveRights(sid *windows.SID, names []string) error { return removeRights(sid, names) }
 func hide(name string) error {
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, userListKey, registry.SET_VALUE)
 	if err != nil {
@@ -785,6 +790,32 @@ func removeAllRights(sid *windows.SID) error {
 	st, _, _ := procLsaRemoveAccountRights.Call(policy, uintptr(unsafe.Pointer(sid)), 1, 0, 0)
 	if uint32(st) != 0 && uint32(st) != statusObjectNameNotFound {
 		return fmt.Errorf("removing account rights: NTSTATUS %#x", uint32(st))
+	}
+	return nil
+}
+
+// removeRights removes the named rights from sid, one call for all of
+// them (LsaRemoveAccountRights with AllRights false).
+func removeRights(sid *windows.SID, names []string) error {
+	policy, err := lsaPolicy(policyLookupNames)
+	if err != nil {
+		return err
+	}
+	defer procLsaClose.Call(policy)
+	list := make([]lsaUnicode, 0, len(names))
+	for _, right := range names {
+		u, err := windows.UTF16FromString(right)
+		if err != nil {
+			return err
+		}
+		list = append(list, lsaUnicode{Length: uint16(2 * (len(u) - 1)), MaximumLength: uint16(2 * len(u)), Buffer: &u[0]})
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	st, _, _ := procLsaRemoveAccountRights.Call(policy, uintptr(unsafe.Pointer(sid)), 0, uintptr(unsafe.Pointer(&list[0])), uintptr(len(list)))
+	if uint32(st) != 0 && uint32(st) != statusObjectNameNotFound {
+		return fmt.Errorf("removing %s: NTSTATUS %#x", strings.Join(names, ", "), uint32(st))
 	}
 	return nil
 }

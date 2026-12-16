@@ -447,10 +447,16 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		}
 		gave, gerr := serviceGrant(svcSID)
 		if gerr != nil {
-			if gave {
-				gerr = withCleanup(gerr, serviceGrantUndo(svcSID))
+			if !gave {
+				return release(stop("the service account's right %s: %w", assignPrimaryToken, gerr))
 			}
-			return release(stop("the service account's right %s: %w", assignPrimaryToken, gerr))
+			// A right this repair gave, taken off again; if it can't
+			// be, the hold stays, whoever wrote it (fail closed).
+			if uerr := serviceGrantUndo(svcSID); uerr != nil {
+				u.Regranted = true
+				return fmt.Errorf("%w: the service account's right %s: %w; and the right this repair gave it could not be taken off again (%v)", oc.runsHeld, assignPrimaryToken, gerr, uerr)
+			}
+			return release(stop("the service account's right %s: %w; the right this repair gave it was taken off again", assignPrimaryToken, gerr))
 		}
 		if gave {
 			u.Regranted = true
@@ -459,7 +465,9 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 					return
 				}
 				if uerr := serviceGrantUndo(svcSID); uerr != nil {
-					err = fmt.Errorf("%w; and the right %s this repair gave the service's account could not be taken off again: %v", err, assignPrimaryToken, uerr)
+					// The hold stays, whoever wrote it (fail closed).
+					keepHold = true
+					err = fmt.Errorf("%w: %w; and the right %s this repair gave the service's account could not be taken off again (%v)", oc.runsHeld, err, assignPrimaryToken, uerr)
 				} else {
 					u.Regranted = false
 				}
@@ -510,6 +518,11 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	in := &Installed{Service: u.Service, ProgramDir: u.ProgramDir, Program: filepath.Join(u.ProgramDir, programName), Config: cfg}
 	if err := serviceStart(in, 0); err != nil {
+		if o.repair && errors.Is(err, errIncompatiblePrivilege) {
+			// The repair read the account's right back: the privilege
+			// missing is the other one the service requires.
+			err = fmt.Errorf("%w (Windows error 1297: the service's account holds %s, so the privilege missing is the other one the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege), which Windows gives through groups such as Everyone: an administrator checks that policy in Local Security Policy)", err, assignPrimaryToken)
+		}
 		var keep *keepError
 		if errors.As(err, &keep) {
 			// It may still run the new files: they are not swapped back.
@@ -1057,7 +1070,7 @@ func move(from, to string, flags uint32) error {
 // it gave it (even when the read-back then fails). An account that holds
 // other rights is refused, as is a read-back other than that one right.
 var serviceGrant = func(sid *windows.SID) (gave bool, err error) {
-	have, err := runner.Rights(sid)
+	have, err := lsaRights(sid)
 	if err != nil {
 		return false, fmt.Errorf("its rights could not be read: %w", err)
 	}
@@ -1067,15 +1080,34 @@ var serviceGrant = func(sid *windows.SID) (gave bool, err error) {
 	case len(have) != 0:
 		return false, fmt.Errorf("it holds %s, not %s only: an administrator takes the others off", strings.Join(have, ", "), assignPrimaryToken)
 	}
-	if err := runner.AddRights(sid, []string{assignPrimaryToken}); err != nil {
-		return false, fmt.Errorf("it could not be given: %w", err)
+	// A failed add may have given it all the same: counted as given, so
+	// it is taken off again.
+	if err := lsaAddRights(sid, []string{assignPrimaryToken}); err != nil {
+		return true, fmt.Errorf("it could not be given: %w", err)
 	}
-	if have, err = runner.Rights(sid); err != nil || !slices.Equal(have, []string{assignPrimaryToken}) {
-		return true, fmt.Errorf("it was given, but read back as %v (%v)", have, err)
+	have, err = lsaRights(sid)
+	if err != nil {
+		return true, fmt.Errorf("it was given, but could not be read back: %w", err)
+	}
+	if !slices.Equal(have, []string{assignPrimaryToken}) {
+		return true, fmt.Errorf("it was given, but read back as [%s]", strings.Join(have, ", "))
 	}
 	return true, nil
 }
 
-// serviceGrantUndo takes the right serviceGrant gave off again (the
-// account held no right before it).
-var serviceGrantUndo = func(sid *windows.SID) error { return runner.RemoveAllRights(sid) }
+// serviceGrantUndo takes the right serviceGrant gave off again, and no
+// other: a right someone else added stays, for the next repair to
+// refuse.
+var serviceGrantUndo = func(sid *windows.SID) error { return lsaRemoveRights(sid, []string{assignPrimaryToken}) }
+
+// The LSA policy's rights of an account (test seams).
+var (
+	lsaRights       = runner.Rights
+	lsaAddRights    = runner.AddRights
+	lsaRemoveRights = runner.RemoveRights
+)
+
+// errIncompatiblePrivilege is ERROR_INCOMPATIBLE_SERVICE_PRIVILEGE (1297):
+// the service control manager refuses the start of a service whose
+// account lacks a privilege of its required-privileges list.
+const errIncompatiblePrivilege = windows.Errno(1297)

@@ -194,7 +194,7 @@ jobs:
           go test -count=1 -v ./internal/runner ./internal/taskdeny | tee "$RUNNER_TEMP/runner.txt"
           for t in TestRunnerAccount "TestRunnerAccount/not_made_twice" "TestRunnerAccount/batch_sign-in_works" \
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
-                   TestRemoveRightsOfRemovedSID TestRemoveMade TestGroupNameNotAdopted TestRunnerRightsPinned \
+                   TestRemoveRightsOfRemovedSID TestRemoveRightsOnly TestRemoveMade TestGroupNameNotAdopted TestRunnerRightsPinned \
                    TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName TestFlagMasks TestRefusedStatesKeepCount \
                    TestDenies TestFolders TestCheckUndenied TestAddRemove TestOwnEntries TestNullListRefused TestWalk TestAddToRoots TestStillMade TestRemoveNullListItem; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }

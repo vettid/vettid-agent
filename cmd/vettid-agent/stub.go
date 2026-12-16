@@ -108,16 +108,32 @@ func (e *serviceRefusedError) Error() string {
 const errIncompatiblePrivilege = syscall.Errno(1297)
 
 // missingGrantError: the service control manager refused pairing n's
-// service its start because the service's account no longer holds the
-// privilege install granted it (AGENT-PLAN A5.5). The text is owed.
+// service its start because the service's account lacks a privilege the
+// service requires (AGENT-PLAN A5.5): most likely the one install
+// granted it, SeAssignPrimaryTokenPrivilege; the other is
+// SeChangeNotifyPrivilege, which Windows gives through groups. Where the
+// account's rights could be read (known), it says which. The texts are
+// owed.
 type missingGrantError struct {
-	name string
-	err  error
+	name        string
+	err         error
+	held, known bool
 }
 
 func (e *missingGrantError) Error() string {
-	return fmt.Sprintf("the connector service can't start: Windows refuses it because its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297), which install gave it. An administrator gives it back by running `vettid-agent install --repair --name %s` from the installed program", e.name)
+	switch {
+	case e.known && e.held:
+		return "the connector service can't start: Windows refuses it because its account lacks a privilege the service requires (Windows error 1297). Its account holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), so the privilege missing is the other one the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege), which Windows gives through groups such as Everyone: an administrator checks that policy in Local Security Policy"
+	case e.known:
+		return fmt.Sprintf("the connector service can't start: Windows refuses it because its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297), which install gave it. An administrator gives it back by running `vettid-agent install --repair --name %s` from the installed program", e.name)
+	}
+	return fmt.Sprintf("the connector service can't start: Windows refuses it because its account lacks a privilege the service requires (Windows error 1297), most likely the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which install gave it. An administrator gives it back by running `vettid-agent install --repair --name %s` from the installed program", e.name)
 }
+
+// startGrantHeld says whether pairing n's service account holds the
+// right install gave it, read from the LSA policy; known only where it
+// can be read (by an elevated administrator, on Windows).
+var startGrantHeld = func(n string) (held, known bool) { return false, false }
 
 func (e *missingGrantError) Unwrap() error { return e.err }
 
@@ -125,7 +141,8 @@ func (e *missingGrantError) Unwrap() error { return e.err }
 // the service control manager refused with err.
 func startError(n string, err error) error {
 	if errors.Is(err, errIncompatiblePrivilege) {
-		return &missingGrantError{name: n, err: err}
+		held, known := startGrantHeld(n)
+		return &missingGrantError{name: n, err: err, held: held, known: known}
 	}
 	return fmt.Errorf("starting the connector service: %w", err)
 }

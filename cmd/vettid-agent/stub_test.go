@@ -500,19 +500,36 @@ func TestStubStartsService(t *testing.T) {
 		t.Fatalf("status: exit %d, stderr %q", rc, serr.String())
 	}
 
-	// A start the service manager refused for want of the service's
-	// right (1297): named, with the repair that gives it back.
+	// A start the service manager refused for want of a privilege the
+	// service requires (1297): most likely the right install gave, with
+	// the repair that gives it back; where the rights are read (an
+	// elevated administrator), the one missing.
+	oldHeld := startGrantHeld
+	defer func() { startGrantHeld = oldHeld }()
 	stubStartService = func(name string) error { return startError(name, errIncompatiblePrivilege) }
-	for _, args := range [][]string{{"status", "--name", "work"}, {"forget", "--name", "work"}} {
-		out.Reset()
-		serr.Reset()
-		if rc := run(args, &out, &serr); rc == 0 || !strings.Contains(serr.String(), "its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297)") ||
-			!strings.Contains(serr.String(), "`vettid-agent install --repair --name work`") {
-			t.Errorf("%q: exit %d, stderr %q", args, rc, serr.String())
+	repairs := "`vettid-agent install --repair --name work`"
+	for _, c := range []struct {
+		held, known bool
+		want, not   string
+	}{
+		{false, false, "its account lacks a privilege the service requires (Windows error 1297), most likely the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which install gave it", ""},
+		{false, true, "its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297)", ""},
+		{true, true, "so the privilege missing is the other one the service requires, \"Bypass traverse checking\" (SeChangeNotifyPrivilege)", repairs},
+	} {
+		startGrantHeld = func(string) (bool, bool) { return c.held, c.known }
+		for _, args := range [][]string{{"status", "--name", "work"}, {"forget", "--name", "work"}} {
+			out.Reset()
+			serr.Reset()
+			rc := run(args, &out, &serr)
+			e := serr.String()
+			if rc == 0 || !strings.Contains(e, c.want) || (c.not == "") != strings.Contains(e, repairs) {
+				t.Errorf("held %v, known %v, %q: exit %d, stderr %q", c.held, c.known, args, rc, e)
+			}
 		}
 	}
+	startGrantHeld = func(string) (bool, bool) { return false, false }
 	rc, _, _, errOut = mcpSession(t, []string{"mcp", "--name", "work"}, msgInit, msgCall)
-	if rc != 1 || !strings.Contains(errOut, "SeAssignPrimaryTokenPrivilege, Windows error 1297") {
+	if rc != 1 || !strings.Contains(errOut, "(Windows error 1297), most likely the right") {
 		t.Errorf("mcp: exit %d, stderr %q", rc, errOut)
 	}
 	if err := startError("work", errors.New("access is denied")); err.Error() != "starting the connector service: access is denied" {

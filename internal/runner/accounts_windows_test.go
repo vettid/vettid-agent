@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -237,6 +238,48 @@ var wantRights = []string{
 	"SeDenyInteractiveLogonRight",
 	"SeDenyNetworkLogonRight",
 	"SeDenyRemoteInteractiveLogonRight",
+}
+
+// TestRemoveRightsOnly checks that RemoveRights takes off the rights
+// named and no other, on a service-style SID (S-1-5-80) no service has.
+func TestRemoveRightsOnly(t *testing.T) {
+	requireElevated(t)
+	b := make([]byte, 20)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	str := "S-1-5-80"
+	for i := 0; i < 20; i += 4 {
+		str += fmt.Sprintf("-%d", uint32(b[i])|uint32(b[i+1])<<8|uint32(b[i+2])<<16|uint32(b[i+3])<<24)
+	}
+	sid, err := windows.StringToSid(str)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := RemoveAllRights(sid); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+	if err := AddRights(sid, []string{"SeAssignPrimaryTokenPrivilege", "SeBatchLogonRight"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveRights(sid, []string{"SeAssignPrimaryTokenPrivilege"}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := Rights(sid); err != nil || !slices.Equal(r, []string{"SeBatchLogonRight"}) {
+		t.Errorf("after removing one: %v, %v", r, err)
+	}
+	// Removing one not held is not an error.
+	if err := RemoveRights(sid, []string{"SeAssignPrimaryTokenPrivilege"}); err != nil {
+		t.Errorf("removing one not held: %v", err)
+	}
+	if err := RemoveAllRights(sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveRights(sid, []string{"SeAssignPrimaryTokenPrivilege"}); err != nil {
+		t.Errorf("removing from an account with none: %v", err)
+	}
 }
 
 func TestRunnerRightsPinned(t *testing.T) {
