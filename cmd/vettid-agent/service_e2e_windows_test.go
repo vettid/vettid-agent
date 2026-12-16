@@ -671,16 +671,24 @@ func TestServiceEndToEnd(t *testing.T) {
 		startByMember(t, in)
 		_, out, _ = runAs(t, nil, "status", "--name", in.n)
 		noCredential(t, "status", out, nil, append(wrong, pws[1]))
-		if !strings.Contains(out, "Run slot 1: free.") || !strings.Contains(out, "Run slot 2: out of use:") || !strings.Contains(out, "refused its stored password (a wrong password); an administrator stores a new pair.") {
+		if !strings.Contains(out, "Run slot 1: free.") || !strings.Contains(out, "Run slot 2: out of use:") ||
+			!strings.Contains(out, "refused its stored password (a wrong password); an administrator stores a new pair (vettid-agent install --repair --name "+in.n+").") {
 			t.Errorf("status with slot 2's password refused: %q", out)
 		}
+		name1, _ := runner.Name(in.n, 1)
+		before1 := badPasswordCount(t, name1)
 		after1 := badPasswordCount(t, name2)
 		in.stop(t)
 		startByMember(t, in)
 		_, out, _ = runAs(t, nil, "status", "--name", in.n)
 		noCredential(t, "status", out, nil, append(wrong, pws[1]))
-		if !strings.Contains(out, "refused its stored password") {
+		// The pair is stale as a whole: slot 1 is not tried either.
+		if !strings.Contains(out, "refused its stored password") ||
+			!strings.Contains(out, "Run slot 1: out of use: not tried, since slot 2's password of the same pair was refused or has no known answer") {
 			t.Errorf("status after another start: %q", out)
+		}
+		if n := badPasswordCount(t, name1); n != before1 {
+			t.Errorf("slot 1's runner's bad password count: %d, then %d; want no attempt", before1, n)
 		}
 		after2 := badPasswordCount(t, name2)
 		if after1 != before+1 || after2 != after1 {

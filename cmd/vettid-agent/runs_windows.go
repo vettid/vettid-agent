@@ -422,7 +422,7 @@ func (ss *serviceSlots) logonOutcome(gen string, slot int, name string, code uin
 		}
 		return fmt.Errorf("%s; it is tried again at the service's next start", cause)
 	}
-	reason := cause + "; an administrator stores a new pair"
+	reason := cause + fmt.Sprintf("; an administrator stores a new pair (vettid-agent install --repair --name %s)", ss.n)
 	if rerr := ss.pws.Refuse(gen, slot, reason); rerr != nil {
 		// The attempt mark stays, so it is not tried again either.
 		ss.log.Warn("a refused runner password could not be marked", "slot", slot, "err", rerr)
