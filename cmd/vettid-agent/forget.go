@@ -37,12 +37,12 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	// With --wait-key the window stays open after a refusal too.
+	if *wait && *name != "" {
+		defer waitKey(stderr)
+	}
 	if rc := onlyName(fs, "forget", *name, stderr, 0, "wait-key"); rc != 0 {
 		return rc
 	}
-	rc := runChannelCommand("forget", *name, channel.OpForget, noRequest, stdout, stderr)
-	if *wait {
-		waitKey(stderr)
-	}
-	return rc
+	return runChannelCommand("forget", *name, channel.OpForget, noRequest, stdout, stderr)
 }

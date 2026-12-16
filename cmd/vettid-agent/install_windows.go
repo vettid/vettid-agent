@@ -277,9 +277,9 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 const textShortcutsMade = "Made the Start menu shortcuts in %s: \"Pair %s\" and \"Forget %s\". Each asks for an administrator's consent; before giving it, select \"Show more details\" and check that the program is %s.\n"
 
 // printShortcutsPut names the Start menu's shortcuts an upgrade or a
-// repair put back.
+// repair wrote again.
 func printShortcutsPut(stdout io.Writer, put []string) {
 	for _, p := range put {
-		fmt.Fprintf(stdout, "Put back the Start menu shortcut %s.\n", p)
+		fmt.Fprintf(stdout, "Wrote the Start menu shortcut %s again.\n", p)
 	}
 }

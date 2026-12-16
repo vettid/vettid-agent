@@ -231,8 +231,9 @@ pairing's name (1 to 32 lowercase letters, digits or hyphens) and
   refused in this version. Make a standard account for daily use and the
   agent if you don't have one.
 - User Account Control must be on. Install from an administrator account
-  through its consent prompt: the built-in Administrator and SYSTEM are
-  refused as installers. With User Account Control set to "never
+  through its consent prompt: SYSTEM is refused as an installer, and so
+  is the built-in Administrator unless Admin Approval Mode is on for it.
+  With User Account Control set to "never
   notify", the elevation below protects nothing, since the agent can
   elevate the same way.
 - The build is not signed yet, so Windows shows "Unknown publisher" and
@@ -266,7 +267,9 @@ skips the question; the account is printed either way). It makes:
   password only the service holds, and denied the scheduled-task
   folders;
 - the Start menu shortcuts "Pair <n>" and "Forget <n>", in the Start
-  menu's VettID folder, which only an administrator can change.
+  menu's VettID folder. Only an administrator can change what is in it;
+  some accounts can move the folder away, and an upgrade or a repair
+  puts it back.
 
 The service starts once to take the run accounts' passwords. If that
 hand-over fails, the install is kept, runs stay held, and it says what
@@ -282,9 +285,10 @@ these two ways: a program in the member's account can put its own
 `vettid-agent` first on the member's `PATH`, or its own "Pair <n>"
 shortcut in the member's Start menu. When Windows asks for consent,
 select "Show more details" and check that the program is
-`C:\Program Files\VettID\<n>\vettid-agent.exe`. Pair then prints its
-own path first, so you can check it again. The shortcut's window stays
-open until you press Enter.
+`C:\Program Files\VettID\<n>\vettid-agent.exe`. That path is the
+check: pair also prints its own path first, but another program in its
+place could print anything. The shortcut's window stays open until you
+press Enter.
 
 **Status.** `vettid-agent status --name <n>` needs no administrator.
 Run elevated, it also checks the run accounts' sign-in rights and

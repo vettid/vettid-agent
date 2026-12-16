@@ -60,37 +60,3 @@ func TestParseLinkMalformed(t *testing.T) {
 		_, _ = parseLink(c)
 	}
 }
-
-// sameLink ignores the item ID list, which carries the program file's
-// size and times, and holds every other field.
-func TestSameLink(t *testing.T) {
-	a := Link{Target: `C:\P\x.exe`, IDList: []byte{1, 0, 0}, Args: "a", Dir: `C:\P`, Description: "d", RunAs: true}
-	b := a
-	b.IDList = []byte{2, 0, 0}
-	if !sameLink(a, b) {
-		t.Error("links that differ only in their item ID lists differ")
-	}
-	for _, c := range []Link{{Target: "x"}, {Args: "x"}, {Dir: "x"}, {Description: "x"}} {
-		d := a
-		if c.Target != "" {
-			d.Target = c.Target
-		}
-		if c.Args != "" {
-			d.Args = c.Args
-		}
-		if c.Dir != "" {
-			d.Dir = c.Dir
-		}
-		if c.Description != "" {
-			d.Description = c.Description
-		}
-		if sameLink(a, d) {
-			t.Errorf("%+v is the same as %+v", d, a)
-		}
-	}
-	d := a
-	d.RunAs = false
-	if sameLink(a, d) {
-		t.Error("a link without run as administrator is the same")
-	}
-}

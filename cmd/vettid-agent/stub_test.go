@@ -426,6 +426,18 @@ func TestChannelCommands(t *testing.T) {
 			!strings.HasSuffix(errOut.String(), TextNeedsAdmin+"\nPress Enter to close this window.") {
 			t.Fatalf("pair refused: exit %d, stderr %q", rc, errOut.String())
 		}
+		// Refused before anything is asked (a name not allowed, a relay
+		// with no canonical form): the window still waits.
+		for _, args := range [][]string{
+			{"forget", "--name", "no/such", "--wait-key"},
+			{"pair", "--name", "no/such", "--wait-key", theCode},
+			{"pair", "--name", "work", "--relay", "a b", "--wait-key", theCode},
+		} {
+			errOut.Reset()
+			if rc := run(args, &out, &errOut); rc == 0 || !strings.HasSuffix(errOut.String(), "Press Enter to close this window.") {
+				t.Errorf("%q: exit %d, stderr %q", args, rc, errOut.String())
+			}
+		}
 		errOut.Reset()
 		if rc := run([]string{"pair", "--state-dir", t.TempDir(), "--wait-key", theCode}, &out, &errOut); rc != 2 {
 			t.Fatalf("pair --state-dir --wait-key: exit %d, stderr %q", rc, errOut.String())

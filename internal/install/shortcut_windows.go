@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
 )
 
 // The Start menu's shortcuts (AGENT-PLAN A5.5, AGENT-SEPARATE-ACCOUNT §5):
@@ -28,6 +31,10 @@ var shortcutCommands = []struct{ cmd, title, about string }{
 // WaitKeyFlag is the flag the shortcuts give their command, so that the
 // window Windows opened for it stays open until a key is pressed.
 const WaitKeyFlag = "--wait-key"
+
+// shortcutSDDL is each shortcut file's own list, protected from the
+// folder's: Administrators and SYSTEM change it, Users read and run it.
+const shortcutSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
 
 // shortcutsFolder is the Start menu's VettID folder, shared by every
 // user: %ProgramData%\Microsoft\Windows\Start Menu\Programs\VettID.
@@ -82,21 +89,92 @@ func shortcutsFor(n, programDir, folder string) ([]shortcut, error) {
 	return out, nil
 }
 
+// shortcutsParentRights are the rights on the shared programs folder that
+// would let someone else put a folder or file in VettID's place.
+const shortcutsParentRights = fileAddFile | fileAddSubdirectory
+
+// checkShortcutsParent checks the shared programs folder, as Windows
+// made it: a folder, not a link, in which no one but an administrator
+// may add a file or a folder. (Windows lets some accounts delete what is
+// in it; the VettID folder in it has its own list.)
+var checkShortcutsParent = func(parent string) error {
+	h, err := openNoLinkFolder(parent, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("%s %w (its access): %w", parent, errFolderUnchecked, err)
+	}
+	if err := admincheck.AdminOnly(sd, shortcutsParentRights); err != nil {
+		if errors.Is(err, admincheck.ErrUnreadable) {
+			return fmt.Errorf("%s %w: %w", parent, errFolderUnchecked, err)
+		}
+		return fmt.Errorf("%w: %s lets someone other than an administrator add to it (%v)", ErrSharedFolder, parent, err)
+	}
+	return nil
+}
+
+// openNoLinkFolder opens path as a folder, never through a link, with
+// READ_CONTROL and extra, sharing no delete (so it can't be moved or
+// removed while it is held), and refuses a link or a file.
+func openNoLinkFolder(path string, extra uint32) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|fileTraverse|extra, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return 0, fmt.Errorf("%s %w: %w", path, errFolderUnchecked, err)
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%s %w: %w", path, errFolderUnchecked, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%w: %s is a link or not a folder", ErrSharedFolder, path)
+	}
+	return h, nil
+}
+
+// holdShortcuts opens the VettID folder in the Start menu (with DELETE,
+// so it can be removed through this handle), checks that only an
+// administrator can change it, and holds it: while it is held it can't
+// be moved or replaced, so names in it are its own.
+func holdShortcuts(folder string) (windows.Handle, error) {
+	h, err := openNoLinkFolder(folder, windows.DELETE)
+	if err != nil {
+		return 0, err
+	}
+	if err := shortcutsFolderCheck(folder, h); err != nil {
+		windows.CloseHandle(h)
+		return 0, err
+	}
+	return h, nil
+}
+
+// shortcutsFolderCheck checks the held VettID folder h as one only an
+// administrator can change (a test seam).
+var shortcutsFolderCheck = func(folder string, h windows.Handle) error {
+	return folderRefusal(folder, checkFolderHandle(h, false))
+}
+
 // holdShortcutsFolder makes the VettID folder in the Start menu if it is
 // not there, with an access list of its own (Administrators and SYSTEM
-// change it, Users read it; the shared programs folder above it lets some
-// accounts delete what is in it), checks that only an administrator can
-// change it, and holds it open. made: this call made it.
+// change it, Users read it), after checking the shared programs folder
+// above it, and holds it (holdShortcuts). made: this call made it.
 func holdShortcutsFolder(folder string) (h windows.Handle, made bool, err error) {
-	// The folder above, as Windows made it: a folder, not a link. Its own
-	// access list is Windows'.
-	if err := notLink(filepath.Dir(folder)); err != nil {
+	if err := checkShortcutsParent(filepath.Dir(folder)); err != nil {
 		return 0, false, err
 	}
 	if made, err = makeFolder(folder, sharedFolderSDDL, false); err != nil {
 		return 0, false, err
 	}
-	if h, err = holdFolder(folder, false); err != nil {
+	if h, err = holdShortcuts(folder); err != nil {
 		if made {
 			err = withCleanup(err, removeIfThere(folder))
 		}
@@ -105,51 +183,124 @@ func holdShortcutsFolder(folder string) (h windows.Handle, made bool, err error)
 	return h, made, nil
 }
 
+// writeShortcut writes b at path new, with shortcutSDDL, and checks the
+// file it wrote, by handle: owned by Administrators or SYSTEM, and no one
+// else may change it.
+func writeShortcut(path string, b []byte) error {
+	if err := writeNewWithAccess(path, b, shortcutSDDL); err != nil {
+		return err
+	}
+	return checkShortcutFile(path)
+}
+
+// checkShortcutFile checks the shortcut at path, not through a link, as
+// only an administrator can change it.
+func checkShortcutFile(path string) error {
+	h, err := openNoLink(path)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	if err := adminOnlyFile(h); err != nil {
+		return fmt.Errorf("the shortcut %s: %w", path, err)
+	}
+	return nil
+}
+
+// madeShortcuts is what makeShortcuts made, for removeShortcuts.
+type madeShortcuts struct {
+	folder     string
+	madeFolder bool
+	files      []string
+}
+
 // makeShortcuts makes pairing n's shortcuts, refusing any that is there.
 // What it made is returned, for removeShortcuts, also when it fails.
-func makeShortcuts(n, programDir string) (madeFolder bool, made []string, err error) {
+func makeShortcuts(n, programDir string) (m madeShortcuts, err error) {
 	folder, err := shortcutsFolder()
 	if err != nil {
-		return false, nil, err
+		return m, err
 	}
 	cuts, err := shortcutsFor(n, programDir, folder)
 	if err != nil {
-		return false, nil, err
+		return m, err
 	}
 	h, madeFolder, err := holdShortcutsFolder(folder)
 	if err != nil {
-		return false, nil, err
+		return m, err
 	}
 	defer windows.CloseHandle(h)
+	m = madeShortcuts{folder: folder, madeFolder: madeFolder}
 	for _, c := range cuts {
-		// Made new, as the program's files are: owned by Administrators,
-		// the folder's list inherited.
-		if err := writeNewWithAccess(c.path, c.b, ownedByAdministrators); err != nil {
-			return madeFolder, made, err
+		if err := writeShortcut(c.path, c.b); err != nil {
+			// A file written and then refused is removed with the rest.
+			if _, lerr := os.Lstat(c.path); lerr == nil {
+				m.files = append(m.files, c.path)
+			}
+			return m, err
 		}
-		made = append(made, c.path)
+		m.files = append(m.files, c.path)
 	}
-	return madeFolder, made, nil
+	return m, nil
 }
 
-// removeShortcuts removes the shortcuts made, and the folder if it was
-// made and is empty.
-func removeShortcuts(madeFolder bool, made []string) error {
-	var errs []error
-	for i := len(made) - 1; i >= 0; i-- {
-		errs = append(errs, removeIfThere(made[i]))
+// removeShortcuts removes the shortcuts made, by their names in the
+// held folder, and the folder if it was made and is empty, through its
+// handle.
+func removeShortcuts(m madeShortcuts) error {
+	if !m.madeFolder && len(m.files) == 0 {
+		return nil
 	}
-	if madeFolder && len(made) > 0 {
-		errs = append(errs, removeIfThere(filepath.Dir(made[0])))
+	h, err := holdShortcuts(m.folder)
+	if err != nil {
+		return fmt.Errorf("the Start menu folder %s was not touched: %w", m.folder, err)
+	}
+	defer windows.CloseHandle(h)
+	var errs []error
+	for i := len(m.files) - 1; i >= 0; i-- {
+		if _, err := removeInHeld(h, filepath.Base(m.files[i])); err != nil {
+			errs = append(errs, fmt.Errorf("removing %s: %w", m.files[i], err))
+		}
+	}
+	if m.madeFolder && len(errs) == 0 {
+		if err := removeHeldFolder(h); err != nil {
+			errs = append(errs, fmt.Errorf("removing %s: %w", m.folder, err))
+		}
 	}
 	return errors.Join(errs...)
 }
 
-// RefreshShortcuts puts back pairing n's shortcuts where they are missing
-// or do something else (another target, arguments, folder, comment, or
-// not run as an administrator; a file not in the shape the installer
-// writes), for an upgrade or a repair: each written as <name>.new and
-// moved over the one there. It reports what it put back.
+// removeInHeld removes name, a file or a link (never what it points to),
+// from the held folder dh; gone is false when it was not there.
+func removeInHeld(dh windows.Handle, name string) (gone bool, err error) {
+	h, err := openRelative(dh, name)
+	if errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(h)
+	// FILE_DISPOSITION_DELETE | POSIX_SEMANTICS: the name goes at once.
+	flags := uint32(0x1 | 0x2)
+	if err := windows.SetFileInformationByHandle(h, windows.FileDispositionInfoEx, (*byte)(unsafe.Pointer(&flags)), 4); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// removeHeldFolder removes the held folder h if it is empty
+// (ERROR_DIR_NOT_EMPTY otherwise).
+func removeHeldFolder(h windows.Handle) error {
+	flags := uint32(0x1 | 0x2)
+	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfoEx, (*byte)(unsafe.Pointer(&flags)), 4)
+}
+
+// RefreshShortcuts writes pairing n's shortcuts again, both of them, for
+// an upgrade or a repair: each written as <name>.new and moved over the
+// one there, whatever is there (what a shortcut runs is its item ID
+// list, which a compare of its text would miss). It reports what it
+// wrote.
 func RefreshShortcuts(n, programDir string) ([]string, error) {
 	folder, err := shortcutsFolder()
 	if err != nil {
@@ -166,30 +317,29 @@ func RefreshShortcuts(n, programDir string) ([]string, error) {
 	defer windows.CloseHandle(h)
 	var put []string
 	for _, c := range cuts {
-		// One that does the same is kept: its item ID list may differ
-		// only by the program file's size and times.
-		if old, err := readNoLink(c.path); err == nil {
-			if l, err := parseLink(old); err == nil && sameLink(l, c.link) {
-				continue
-			}
-		}
 		next := c.path + ".new"
-		if err := removeIfThere(next); err != nil {
-			return put, err
+		if _, err := removeInHeld(h, filepath.Base(next)); err != nil {
+			return put, fmt.Errorf("removing %s: %w", next, err)
 		}
-		if err := writeNewWithAccess(next, c.b, ownedByAdministrators); err != nil {
-			return put, err
+		if err := writeShortcut(next, c.b); err != nil {
+			_, rerr := removeInHeld(h, filepath.Base(next))
+			return put, withCleanup(err, rerr)
 		}
 		if err := renameOver(next, c.path); err != nil {
-			return put, withCleanup(err, removeIfThere(next))
+			_, rerr := removeInHeld(h, filepath.Base(next))
+			return put, withCleanup(err, rerr)
+		}
+		if err := checkShortcutFile(c.path); err != nil {
+			return put, err
 		}
 		put = append(put, c.path)
 	}
 	return put, nil
 }
 
-// uninstallShortcuts removes pairing n's shortcuts, and the VettID folder
-// once no other pairing's are in it, naming what is left.
+// uninstallShortcuts removes pairing n's shortcuts, by their names in
+// the held VettID folder, and that folder once no other pairing's are in
+// it, naming what is left.
 func uninstallShortcuts(n string, u *Uninstalled) {
 	folder, err := shortcutsFolder()
 	if err != nil {
@@ -199,26 +349,26 @@ func uninstallShortcuts(n string, u *Uninstalled) {
 	if _, err := os.Lstat(folder); errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	if err := notLink(folder); err != nil {
+	h, err := holdShortcuts(folder)
+	if err != nil {
 		u.Left = append(u.Left, fmt.Sprintf("the Start menu shortcuts in %s (%v, so nothing in it was touched)", folder, err))
 		return
 	}
+	defer windows.CloseHandle(h)
 	for _, p := range shortcutPaths(n, folder) {
 		for _, f := range []string{p + ".new", p} {
-			if _, err := os.Lstat(f); errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err := os.Remove(f); err != nil {
+			gone, err := removeInHeld(h, filepath.Base(f))
+			if err != nil {
 				u.Left = append(u.Left, fmt.Sprintf("%s (%v)", f, err))
 				continue
 			}
-			if f == p {
+			if gone && f == p {
 				u.Removed = append(u.Removed, "the Start menu shortcut "+p)
 			}
 		}
 	}
 	// Another pairing's shortcuts keep it.
-	if err := os.Remove(folder); err == nil {
+	if err := removeHeldFolder(h); err == nil {
 		u.Removed = append(u.Removed, "the Start menu folder "+folder)
 	} else if !errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) {
 		u.Left = append(u.Left, fmt.Sprintf("the Start menu folder %s (%v)", folder, err))

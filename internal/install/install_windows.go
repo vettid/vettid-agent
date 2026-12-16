@@ -321,6 +321,28 @@ func preflight(n string, in Installed) error {
 			return fmt.Errorf("%w: looking for %s: %v", ErrInstallFailed, p, err)
 		}
 	}
+	// The Start menu: the shared programs folder lets no one else add a
+	// folder or a file in VettID's place, and a VettID folder already
+	// there is one only an administrator can change; refused before any
+	// account is made.
+	if err := checkShortcutsParent(filepath.Dir(folder)); err != nil {
+		if errors.Is(err, ErrSharedFolder) {
+			return err
+		}
+		return fmt.Errorf("%w: %v", ErrInstallFailed, err)
+	}
+	if _, err := os.Lstat(folder); err == nil {
+		h, err := holdShortcuts(folder)
+		if err != nil {
+			if errors.Is(err, ErrSharedFolder) {
+				return err
+			}
+			return fmt.Errorf("%w: %v", ErrInstallFailed, err)
+		}
+		windows.CloseHandle(h)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: looking for %s: %v", ErrInstallFailed, folder, err)
+	}
 	agentDir := filepath.Dir(in.Config)
 	for _, p := range []string{filepath.Dir(agentDir), agentDir} {
 		err := checkSharedFolder(p, p == agentDir)
@@ -823,20 +845,19 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 	})
 	// The Start menu's shortcuts for pair and forget, to the program put
 	// in place.
-	var cutsFolder bool
-	var cuts []string
+	var cuts madeShortcuts
 	steps = append(steps, step{
 		what: "the Start menu shortcuts",
 		do: func() error {
 			var err error
-			cutsFolder, cuts, err = makeShortcuts(o.Name, in.ProgramDir)
+			cuts, err = makeShortcuts(o.Name, in.ProgramDir)
 			if err != nil {
-				return withCleanup(err, removeShortcuts(cutsFolder, cuts))
+				return withCleanup(err, removeShortcuts(cuts))
 			}
-			in.Shortcuts = cuts
+			in.Shortcuts = cuts.files
 			return nil
 		},
-		undo: func() error { return removeShortcuts(cutsFolder, cuts) },
+		undo: func() error { return removeShortcuts(cuts) },
 	})
 	// The service's first start, for the hand-over. A start that fails is
 	// undone with the rest; a state folder it made is named, being the

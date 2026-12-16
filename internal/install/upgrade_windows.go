@@ -65,7 +65,7 @@ type Upgraded struct {
 	// Recorded: the record of the run accounts' SIDs was written now (an
 	// install from before it).
 	Recorded bool
-	// Shortcuts are the Start menu shortcuts put back.
+	// Shortcuts are the Start menu shortcuts written again.
 	Shortcuts []string
 	// Note says what else the person should know.
 	Note string
@@ -219,12 +219,12 @@ func Upgrade(o UpgradeOptions) (Upgraded, error) {
 	}
 	err = upgradeLocked(o, cfg, &u)
 	if err == nil {
-		// The Start menu's shortcuts, put back if missing or changed: a
-		// failure is only said, the upgrade having passed.
+		// The Start menu's shortcuts, both written again: a failure is
+		// only said, the upgrade having passed.
 		put, serr := refreshShortcuts(o.Name, u.ProgramDir)
 		u.Shortcuts = put
 		if serr != nil {
-			u.Note = joinNote(u.Note, fmt.Sprintf("The Start menu shortcuts could not be put back (%v).", serr))
+			u.Note = joinNote(u.Note, fmt.Sprintf("The Start menu shortcuts could not be written again (%v).", serr))
 		}
 	}
 	if uerr := unlock(false); uerr != nil {

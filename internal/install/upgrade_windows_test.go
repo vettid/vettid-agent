@@ -812,9 +812,9 @@ func TestUpgradeAnswered(t *testing.T) {
 	}
 }
 
-// The Start menu's shortcuts are put back after an upgrade or a repair
-// that passed, never after one that failed; a failure to put them back is
-// only said.
+// The Start menu's shortcuts are written again after an upgrade or a
+// repair that passed, never after one that failed; a failure to write
+// them is only said.
 func TestUpgradeShortcuts(t *testing.T) {
 	f := newFakeUpgrade(t)
 	f.cutsPut = []string{`C:\PD\Start Menu\Programs\VettID\Pair work.lnk`}
@@ -824,7 +824,7 @@ func TestUpgradeShortcuts(t *testing.T) {
 	}
 	f.cutsPut, f.cutsErr = nil, errors.New("refused")
 	u, err = f.repair()
-	if err != nil || f.refreshed != 2 || u.Note != "The Start menu shortcuts could not be put back (refused)." {
+	if err != nil || f.refreshed != 2 || u.Note != "The Start menu shortcuts could not be written again (refused)." {
 		t.Fatalf("repair: %v, %d refreshes, note %q", err, f.refreshed, u.Note)
 	}
 	f.cutsErr = nil

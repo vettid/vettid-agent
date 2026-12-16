@@ -107,6 +107,7 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		}
 		return f.pf, nil
 	}
+	useTestShortcutChecks(t)
 	configPath = func(n string) (string, error) { return f.cfg, nil }
 	serviceExists = func(string) (bool, error) { return f.exists, nil }
 	eventSourceExists = func(string) (bool, error) { return f.hasEvent, nil }
@@ -946,5 +947,94 @@ func TestShortcutPaths(t *testing.T) {
 	want := []string{`C:\S\Pair work.lnk`, `C:\S\Forget work.lnk`}
 	if !slices.Equal(got, want) {
 		t.Errorf("%q, want %q", got, want)
+	}
+}
+
+// useTestShortcutChecks takes the Start menu's checks off for a test's
+// folders, which this account made (so they are not administrator-only)
+// and whose parent may not be there.
+func useTestShortcutChecks(t *testing.T) {
+	p, c := checkShortcutsParent, shortcutsFolderCheck
+	t.Cleanup(func() { checkShortcutsParent, shortcutsFolderCheck = p, c })
+	checkShortcutsParent = func(string) error { return nil }
+	shortcutsFolderCheck = func(string, windows.Handle) error { return nil }
+}
+
+// The real checks refuse a Start menu folder, and a folder above it,
+// that this account made: it may change them.
+func TestShortcutChecksRefuse(t *testing.T) {
+	dir := t.TempDir()
+	if err := checkShortcutsParent(dir); !errors.Is(err, ErrSharedFolder) || !strings.Contains(err.Error(), "lets someone other than an administrator add to it") {
+		t.Errorf("the folder above: %v", err)
+	}
+	if _, err := holdShortcuts(dir); !errors.Is(err, ErrSharedFolder) {
+		t.Errorf("the VettID folder: %v", err)
+	}
+	f := filepath.Join(dir, "file")
+	if err := os.WriteFile(f, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holdShortcuts(f); !errors.Is(err, ErrSharedFolder) || !strings.Contains(err.Error(), "is a link or not a folder") {
+		t.Errorf("a file: %v", err)
+	}
+}
+
+// Uninstall touches nothing in a Start menu folder it can't hold as
+// administrator-only, and names it.
+func TestUninstallShortcutsFolderRefused(t *testing.T) {
+	f := newFakeUninstall(t)
+	cuts := filepath.Join(f.programs, shortcutsFolderName)
+	if err := os.MkdirAll(cuts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ours := shortcutPaths("work", cuts)
+	for _, p := range ours {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shortcutsFolderCheck = func(string, windows.Handle) error { return fmt.Errorf("%w: not administrator-only", ErrSharedFolder) }
+	u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	for _, p := range ours {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s was touched: %v", p, err)
+		}
+	}
+	if !slices.ContainsFunc(u.Left, func(s string) bool { return strings.Contains(s, "so nothing in it was touched") }) {
+		t.Errorf("left %q", u.Left)
+	}
+}
+
+// A rollback removes the shortcuts made and a VettID folder it made, even
+// when no shortcut was written; a folder it did not make is kept.
+func TestRemoveShortcutsMadeFolder(t *testing.T) {
+	useTestShortcutChecks(t)
+	for _, c := range []struct {
+		what       string
+		madeFolder bool
+		files      int
+	}{{"the folder only", true, 0}, {"the folder and one shortcut", true, 1}, {"a shortcut in a folder kept", false, 2}} {
+		t.Run(c.what, func(t *testing.T) {
+			folder := filepath.Join(t.TempDir(), shortcutsFolderName)
+			if err := os.Mkdir(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			m := madeShortcuts{folder: folder, madeFolder: c.madeFolder}
+			for _, p := range shortcutPaths("work", folder)[:c.files] {
+				if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				m.files = append(m.files, p)
+			}
+			if err := removeShortcuts(m); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range m.files {
+				gone(t, p)
+			}
+			if _, err := os.Lstat(folder); c.madeFolder != errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the folder: %v", err)
+			}
+		})
 	}
 }

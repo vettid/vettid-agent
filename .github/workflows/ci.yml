@@ -218,7 +218,8 @@ jobs:
                    TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback TestInstallLockKeepsOtherFile TestRemoveTree TestRemoveTreeOverwrite TestSIDRecordReal \
                    TestSettleOldInUse TestUpgradeOrder TestUpgradeInheritedHold TestUpgradePublishHalf TestUpgradeHoldNotRemoved TestUninstallRecordAncestor TestUninstallSecondLookupErr \
                    TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair \
-                   TestLinkRoundTrip TestLinkShellReads TestParseLinkMalformed TestSameLink TestUpgradeShortcuts TestUninstallShortcuts TestRealStepsSource \
+                   TestLinkRoundTrip TestLinkShellReads TestParseLinkMalformed TestUpgradeShortcuts TestUninstallShortcuts TestRealStepsSource \
+                   TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder \
                    TestRepairChecks TestStartAsFound TestStartNotSetBackKeepsHold TestHoldState TestRepairRefusedAfterMixedRetry \
                    TestStartDisabledAcrossAttempts TestSettleLeftoversNotScheduled TestRepairRefusedOnBadHold TestHoldUpdateFails \
                    TestStartDefaultedHold TestHoldFilesReal; do

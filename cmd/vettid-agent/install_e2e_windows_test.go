@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -250,6 +251,17 @@ func TestInstallEndToEnd(t *testing.T) {
 			b, err := os.ReadFile(link)
 			if err != nil || len(b) < 24 || binary.LittleEndian.Uint32(b[20:])&0x2000 == 0 {
 				t.Errorf("%s does not run as an administrator: %v", link, err)
+			}
+			if err == nil && binary.LittleEndian.Uint32(b[20:])&0x40000 == 0 {
+				t.Errorf("%s may be searched for when its target is missing (no ForceNoLinkTrack)", link)
+			}
+			// The file's own list, protected from the folder's.
+			lsd, err := windows.GetNamedSecurityInfo(link, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := lsd.String(); got != "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)" {
+				t.Errorf("%s's list: %s", link, got)
 			}
 		}
 	})
@@ -656,19 +668,35 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// A shortcut removed is put back by the repair.
+		// The repair writes both shortcuts again, whatever is there: one
+		// removed, and one whose item ID list (what Windows launches by)
+		// was changed while its text was kept.
+		forgetWas, err := os.ReadFile(forgetLink)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Remove(pairLink); err != nil {
+			t.Fatal(err)
+		}
+		tampered := append([]byte(nil), forgetWas...)
+		tampered[0x4c+2+8] ^= 0xff
+		if err := os.WriteFile(forgetLink, tampered, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		rc, out, errOut = runAs(t, nil, "install", "--repair", "--name", n)
 		if rc != 0 || !strings.Contains(out, "Repaired pairing "+n+".") {
 			t.Fatalf("repair: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
 		}
-		if !strings.Contains(out, "Put back the Start menu shortcut "+pairLink+".") || strings.Contains(out, forgetLink) {
-			t.Errorf("the repair's shortcuts: %q", out)
+		for _, l := range []string{pairLink, forgetLink} {
+			if !strings.Contains(out, "Wrote the Start menu shortcut "+l+" again.") {
+				t.Errorf("the repair's shortcuts: %q", out)
+			}
 		}
 		if target, _ := shellLink(t, pairLink); !strings.EqualFold(target, prog) {
-			t.Errorf("the shortcut put back reads %q", target)
+			t.Errorf("the shortcut written again reads %q", target)
+		}
+		if b, err := os.ReadFile(forgetLink); err != nil || !bytes.Equal(b, forgetWas) {
+			t.Errorf("the tampered shortcut was not written as install wrote it: %v", err)
 		}
 		if after, err := os.Stat(prog); err != nil || !after.ModTime().Equal(before.ModTime()) {
 			t.Errorf("the program was changed by the repair: %v", err)

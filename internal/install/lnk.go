@@ -40,6 +40,9 @@ const (
 	linkHasArguments  = 0x20
 	linkIsUnicode     = 0x80
 	linkRunAsUser     = 0x2000
+	// linkForceNoLinkTrack: the shell never searches for another target
+	// when this one is missing.
+	linkForceNoLinkTrack = 0x40000
 
 	linkHeaderSize = 0x4c
 	// linkInfoHeaderSize is LinkInfo's header with the Unicode offsets.
@@ -64,7 +67,7 @@ func (l Link) Bytes() ([]byte, error) {
 	if len(l.IDList) < 2 || len(l.IDList) > 0xffff || l.IDList[len(l.IDList)-2] != 0 || l.IDList[len(l.IDList)-1] != 0 {
 		return nil, errLinkIDList
 	}
-	flags := uint32(linkHasIDList | linkHasLinkInfo | linkHasName | linkHasWorkingDir | linkHasArguments | linkIsUnicode)
+	flags := uint32(linkHasIDList | linkHasLinkInfo | linkHasName | linkHasWorkingDir | linkHasArguments | linkIsUnicode | linkForceNoLinkTrack)
 	if l.RunAs {
 		flags |= linkRunAsUser
 	}
@@ -172,7 +175,7 @@ func parseLink(b []byte) (Link, error) {
 		return bad()
 	}
 	flags := binary.LittleEndian.Uint32(b[20:])
-	want := uint32(linkHasIDList | linkHasLinkInfo | linkHasName | linkHasWorkingDir | linkHasArguments | linkIsUnicode)
+	want := uint32(linkHasIDList | linkHasLinkInfo | linkHasName | linkHasWorkingDir | linkHasArguments | linkIsUnicode | linkForceNoLinkTrack)
 	if flags&^linkRunAsUser != want || binary.LittleEndian.Uint32(b[60:]) != swShowNormal {
 		return bad()
 	}
@@ -187,14 +190,18 @@ func parseLink(b []byte) (Link, error) {
 
 	// LinkInfo, with its Unicode path.
 	size, ok := u32(off)
-	if !ok || size < linkInfoHeaderSize || int(size) > len(b)-off {
+	if !ok || size < linkInfoHeaderSize || uint64(size) > uint64(len(b)-off) {
 		return bad()
 	}
 	info := b[off : off+int(size)]
 	if binary.LittleEndian.Uint32(info[4:]) < linkInfoHeaderSize || binary.LittleEndian.Uint32(info[8:])&1 == 0 {
 		return bad()
 	}
-	baseUni := int(binary.LittleEndian.Uint32(info[28:]))
+	baseUni32 := binary.LittleEndian.Uint32(info[28:])
+	if uint64(baseUni32) >= uint64(len(info)) {
+		return bad()
+	}
+	baseUni := int(baseUni32)
 	var u []uint16
 	for i := baseUni; ; i += 2 {
 		if i < linkInfoHeaderSize || i+2 > len(info) {
@@ -232,11 +239,4 @@ func parseLink(b []byte) (Link, error) {
 		return bad()
 	}
 	return l, nil
-}
-
-// sameLink: a and b do the same, whatever their item ID lists (which
-// carry the target file's size and times, so change when it is
-// replaced).
-func sameLink(a, b Link) bool {
-	return a.Target == b.Target && a.Args == b.Args && a.Dir == b.Dir && a.Description == b.Description && a.RunAs == b.RunAs
 }

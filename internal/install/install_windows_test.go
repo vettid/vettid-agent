@@ -258,6 +258,7 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 	t.Cleanup(func() { installLock = oldLock })
 	installLock = func(string, bool) (func(bool) error, error) { return func(bool) error { return nil }, nil }
 	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return pf, nil }
+	useTestShortcutChecks(t)
 	configPath = func(n string) (string, error) { return filepath.Join(pd, "VettID", "agent", n+".json"), nil }
 	serviceExists = func(string) (bool, error) { return false, nil }
 	eventSourceExists = func(string) (bool, error) { return false, nil }

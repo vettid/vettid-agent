@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -71,6 +72,10 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	// With --wait-key the window stays open after a refusal too.
+	if *wait && *name != "" {
+		defer waitKey(stderr)
+	}
 	relay := ""
 	if *relayFlag != "" {
 		// Checked before the code is read: a --relay with no canonical
@@ -87,19 +92,19 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 		if rc := onlyName(fs, "pair", *name, stderr, 1, "label", "relay", "restart", "wait-key"); rc != 0 {
 			return rc
 		}
-		if *wait {
-			defer waitKey(stderr)
-		}
 		if *label != "" {
 			if err := pairing.CheckName(*label); err != nil {
 				fmt.Fprintf(stderr, "vettid-agent pair: --label: %v\n", err)
 				return 1
 			}
 		}
-		// The program's own path first, before the code is asked for: the
-		// administrator compares it with the installed one, as with the
-		// path the consent prompt showed (chosen; not in the spec).
+		// The program's own path first, before the code is asked for, its
+		// links resolved (chosen; not in the spec). The check is the path
+		// the consent prompt showed: this line only repeats it.
 		if exe, err := os.Executable(); err == nil {
+			if real, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = real
+			}
 			fmt.Fprintf(stderr, "This is %s.\n", exe)
 		}
 		// The service pairs. This command reads the code first, before it
