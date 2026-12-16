@@ -70,12 +70,6 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		if c := statusUpgradeHold(*name, stdout, stderr); c > code {
 			code = c
 		}
-		// A start the service manager refused for want of the service's
-		// privilege (AGENT-PLAN A5.5): said from the System log, which
-		// any interactive user may read.
-		if c := statusMissingGrant(*name, stdout, stderr); c > code {
-			code = c
-		}
 		return code
 	}
 	if *dir == "" || fs.NArg() != 0 {

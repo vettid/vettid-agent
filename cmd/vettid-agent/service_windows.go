@@ -293,7 +293,7 @@ func startService(n string) error {
 	defer windows.CloseServiceHandle(h)
 	start := func() error {
 		if err := windows.StartService(h, 0, nil); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
-			return fmt.Errorf("starting the connector service: %w", err)
+			return startError(n, err)
 		}
 		return nil
 	}

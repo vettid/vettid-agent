@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/leash/request"
@@ -98,6 +99,35 @@ type serviceRefusedError struct{ code uint32 }
 func (e *serviceRefusedError) Error() string {
 	return "the connector service refused to start: " + serviceRefusalText(e.code) +
 		". Windows' Event Log (Application) has an entry from it."
+}
+
+// errIncompatiblePrivilege is ERROR_INCOMPATIBLE_SERVICE_PRIVILEGE (1297):
+// the service control manager refuses to start a service whose account
+// does not hold a privilege in its required-privileges list, at once and
+// with no event in the System log (measured on Windows Server 2025).
+const errIncompatiblePrivilege = syscall.Errno(1297)
+
+// missingGrantError: the service control manager refused pairing n's
+// service its start because the service's account no longer holds the
+// privilege install granted it (AGENT-PLAN A5.5). The text is owed.
+type missingGrantError struct {
+	name string
+	err  error
+}
+
+func (e *missingGrantError) Error() string {
+	return fmt.Sprintf("the connector service can't start: Windows refuses it because its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297), which install gave it. An administrator gives it back by running `vettid-agent install --repair --name %s` from the installed program", e.name)
+}
+
+func (e *missingGrantError) Unwrap() error { return e.err }
+
+// startError is the stub's error for a start of pairing n's service that
+// the service control manager refused with err.
+func startError(n string, err error) error {
+	if errors.Is(err, errIncompatiblePrivilege) {
+		return &missingGrantError{name: n, err: err}
+	}
+	return fmt.Errorf("starting the connector service: %w", err)
 }
 
 // serviceRefusalText says why the service refused to start, by its exit

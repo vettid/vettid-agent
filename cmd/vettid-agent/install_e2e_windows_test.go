@@ -280,55 +280,6 @@ func TestInstallEndToEnd(t *testing.T) {
 		}
 	})
 
-	// Without its grant the service manager refuses the start (1314), and
-	// status, run by the member, names it from the System log; with the
-	// grant back it starts, and status no longer says so.
-	t.Run("a missing grant is named by status", func(t *testing.T) {
-		sid, _ := windows.StringToSid(svcSID)
-		if err := runner.RemoveAllRights(sid); err != nil {
-			t.Fatal(err)
-		}
-		granted := false
-		t.Cleanup(func() {
-			if !granted {
-				runner.AddRights(sid, []string{"SeAssignPrimaryTokenPrivilege"})
-			}
-		})
-		err := s.Start()
-		t.Logf("start without the grant: %v", err)
-		if !errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
-			t.Errorf("start without the grant: %v, want error 1314", err)
-		}
-		if x, xerr := newestEventXML("System", "*[System[Provider[@Name='Service Control Manager'] and EventID=7000]]"); xerr == nil {
-			t.Logf("the newest start failure:\n%s", x)
-		}
-		want := "The connector service for pairing " + n + " can't start"
-		var out, errOut string
-		var rc int
-		// The event may be written a moment after the start returns.
-		for end := time.Now().Add(10 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-			rc, out, errOut = runAs(t, member, "status", "--name", n)
-			if strings.Contains(out, want) || time.Now().After(end) {
-				break
-			}
-		}
-		if rc != 1 || !strings.Contains(out, want) || !strings.Contains(out, "SeAssignPrimaryTokenPrivilege, Windows error 1314") {
-			t.Errorf("status as the member: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
-		}
-		if err := runner.AddRights(sid, []string{"SeAssignPrimaryTokenPrivilege"}); err != nil {
-			t.Fatal(err)
-		}
-		granted = true
-		if err := s.Start(); err != nil {
-			t.Fatalf("start with the grant back: %v", err)
-		}
-		waitRunning(t, s)
-		stopService(t, s)
-		if _, out, errOut := runAs(t, member, "status", "--name", n); strings.Contains(out, want) {
-			t.Errorf("status after a start since: stdout %s\nstderr %s", out, errOut)
-		}
-	})
-
 	// The first pairing's service made its state folder in the agent
 	// folder when it started; the agent folder's entry for the second
 	// pairings' accounts are added beside it, and the first's is kept.
@@ -703,6 +654,45 @@ func TestInstallEndToEnd(t *testing.T) {
 	// service is left stopped and disabled first, as an uninstall that
 	// stopped after its forget leaves it: this one sets it to start on
 	// demand for its forget, which starts it.
+	// Without its grant the service manager refuses the start at once
+	// (1297, measured; no event in the System log), and status, run by the
+	// member, names the missing grant; the repair gives it back, read
+	// back, and the service starts.
+	t.Run("a missing grant is named by status and given back by the repair", func(t *testing.T) {
+		sid, _ := windows.StringToSid(svcSID)
+		if err := runner.RemoveAllRights(sid); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if r, _ := runner.Rights(sid); len(r) == 0 {
+				runner.AddRights(sid, []string{"SeAssignPrimaryTokenPrivilege"})
+			}
+		})
+		if err := s.Start(); !errors.Is(err, errIncompatiblePrivilege) {
+			t.Errorf("start without the grant: %v, measured error 1297", err)
+		}
+		want := "the connector service can't start: Windows refuses it because its account no longer holds the right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege, Windows error 1297), which install gave it"
+		rc, out, errOut := runAs(t, member, "status", "--name", n)
+		if rc == 0 || !strings.Contains(errOut, want) || !strings.Contains(errOut, "install --repair --name "+n) {
+			t.Errorf("status as the member: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		oldProg := installProgram
+		installProgram = func() (string, error) { return prog, nil }
+		defer func() { installProgram = oldProg }()
+		rc, out, errOut = runAs(t, nil, "install", "--repair", "--name", n)
+		if rc != 0 || !strings.Contains(out, "Gave the service's account back its right") {
+			t.Fatalf("repair: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
+		}
+		if r, err := runner.Rights(sid); err != nil || !slices.Equal(r, []string{"SeAssignPrimaryTokenPrivilege"}) {
+			t.Errorf("the service account's rights after the repair: %v, %v", r, err)
+		}
+		if err := s.Start(); err != nil {
+			t.Fatalf("start after the repair: %v", err)
+		}
+		waitRunning(t, s)
+		stopService(t, s)
+	})
+
 	t.Run("uninstall removes it all", func(t *testing.T) {
 		var sids []*windows.SID
 		for slot := 1; slot <= runner.Slots; slot++ {

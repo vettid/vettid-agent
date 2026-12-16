@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -65,6 +66,9 @@ type Upgraded struct {
 	// Recorded: the record of the run accounts' SIDs was written now (an
 	// install from before it).
 	Recorded bool
+	// Regranted: a repair gave the service's account back its one right,
+	// SeAssignPrimaryTokenPrivilege, which had been taken off.
+	Regranted bool
 	// Note says what else the person should know.
 	Note string
 }
@@ -429,6 +433,38 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	u.Ended = ended
 	if err != nil {
 		return release(stop("the run accounts' processes could not all be confirmed ended (%w)", err))
+	}
+
+	// A repair gives the service's account back its one right if it was
+	// taken off (without it the service manager refuses the start, error
+	// 1297), reads it back, and stops unless the account then holds that
+	// right only. A right this repair gave is taken off again if the
+	// repair then fails.
+	if o.repair {
+		svcSID, serr := windows.StringToSid(channel.ServiceSID(u.Service))
+		if serr != nil {
+			return release(stop("the service account's SID: %w", serr))
+		}
+		gave, gerr := serviceGrant(svcSID)
+		if gerr != nil {
+			if gave {
+				gerr = withCleanup(gerr, serviceGrantUndo(svcSID))
+			}
+			return release(stop("the service account's right %s: %w", assignPrimaryToken, gerr))
+		}
+		if gave {
+			u.Regranted = true
+			defer func() {
+				if err == nil {
+					return
+				}
+				if uerr := serviceGrantUndo(svcSID); uerr != nil {
+					err = fmt.Errorf("%w; and the right %s this repair gave the service's account could not be taken off again: %v", err, assignPrimaryToken, uerr)
+				} else {
+					u.Regranted = false
+				}
+			}()
+		}
 	}
 
 	// 4. The files, then what is in place checked again. The hold marks
@@ -1015,3 +1051,31 @@ func move(from, to string, flags uint32) error {
 	}
 	return windows.MoveFileEx(f, t, flags|windows.MOVEFILE_WRITE_THROUGH)
 }
+
+// serviceGrant gives the service's account sid its one right,
+// assignPrimaryToken, if it holds no right, and reads it back: gave says
+// it gave it (even when the read-back then fails). An account that holds
+// other rights is refused, as is a read-back other than that one right.
+var serviceGrant = func(sid *windows.SID) (gave bool, err error) {
+	have, err := runner.Rights(sid)
+	if err != nil {
+		return false, fmt.Errorf("its rights could not be read: %w", err)
+	}
+	switch {
+	case slices.Equal(have, []string{assignPrimaryToken}):
+		return false, nil
+	case len(have) != 0:
+		return false, fmt.Errorf("it holds %s, not %s only: an administrator takes the others off", strings.Join(have, ", "), assignPrimaryToken)
+	}
+	if err := runner.AddRights(sid, []string{assignPrimaryToken}); err != nil {
+		return false, fmt.Errorf("it could not be given: %w", err)
+	}
+	if have, err = runner.Rights(sid); err != nil || !slices.Equal(have, []string{assignPrimaryToken}) {
+		return true, fmt.Errorf("it was given, but read back as %v (%v)", have, err)
+	}
+	return true, nil
+}
+
+// serviceGrantUndo takes the right serviceGrant gave off again (the
+// account held no right before it).
+var serviceGrantUndo = func(sid *windows.SID) error { return runner.RemoveAllRights(sid) }
