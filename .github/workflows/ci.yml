@@ -219,7 +219,7 @@ jobs:
                    TestSettleOldInUse TestUpgradeOrder TestUpgradeInheritedHold TestUpgradePublishHalf TestUpgradeHoldNotRemoved TestUninstallRecordAncestor TestUninstallSecondLookupErr \
                    TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair \
                    TestLinkRoundTrip TestLinkShellReads TestParseLinkMalformed TestUpgradeShortcuts TestUninstallShortcuts TestRealStepsSource \
-                   TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder \
+                   TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder TestMakeShortcutsKeepsExisting TestShortcutsParentReal \
                    TestRepairChecks TestStartAsFound TestStartNotSetBackKeepsHold TestHoldState TestRepairRefusedAfterMixedRetry \
                    TestStartDisabledAcrossAttempts TestSettleLeftoversNotScheduled TestRepairRefusedOnBadHold TestHoldUpdateFails \
                    TestStartDefaultedHold TestHoldFilesReal; do

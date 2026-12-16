@@ -155,7 +155,8 @@ func linkInfo(path string) []byte {
 var errLinkShape = errors.New("not a shortcut as the installer writes it")
 
 // parseLink reads a link in the shape Bytes writes, and refuses (never
-// panics on) anything else: a link another program wrote is put back.
+// panics on) anything else; the tests read the installer's links with
+// it.
 func parseLink(b []byte) (Link, error) {
 	var l Link
 	bad := func() (Link, error) { return Link{}, errLinkShape }

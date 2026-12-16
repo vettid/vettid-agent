@@ -827,7 +827,14 @@ func TestUpgradeShortcuts(t *testing.T) {
 	if err != nil || f.refreshed != 2 || u.Note != "The Start menu shortcuts could not be written again (refused)." {
 		t.Fatalf("repair: %v, %d refreshes, note %q", err, f.refreshed, u.Note)
 	}
-	f.cutsErr = nil
+	// Written again, but its check in place failed: said as that.
+	f.cutsPut, f.cutsErr = []string{`C:\PD\Start Menu\Programs\VettID\Pair work.lnk`}, fmt.Errorf("%w: x", errShortcutUnchecked)
+	u, err = f.repair()
+	if err != nil || !slices.Equal(u.Shortcuts, f.cutsPut) || !strings.HasPrefix(u.Note, "A Start menu shortcut was written again, but the check that only an administrator can change it failed (") {
+		t.Fatalf("repair, a check in place failing: %v, %q, note %q", err, u.Shortcuts, u.Note)
+	}
+	f.refreshed = 2
+	f.cutsPut, f.cutsErr = nil, nil
 	f.sendErr = fmt.Errorf("%w: x", ErrTasksStillHeld)
 	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeRunsHeld) || f.refreshed != 2 {
 		t.Fatalf("a failed upgrade: %v, %d refreshes", err, f.refreshed)

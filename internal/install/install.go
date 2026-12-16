@@ -58,6 +58,13 @@ var (
 	// and is not one only an administrator can change; the installer
 	// never takes it over (the lead's call c).
 	ErrSharedFolder = errors.New("the shared folder is not administrator-only")
+	// ErrProgramsFolder: Windows' Start menu folder shared by every user
+	// (%ProgramData%\Microsoft\Windows\Start Menu\Programs), or a folder
+	// above it, is a link or lets someone other than an administrator
+	// change what is in VettID's place. It holds every program's
+	// shortcuts: its permissions are fixed, it is never removed.
+	// (chosen; not in the spec)
+	ErrProgramsFolder = errors.New("the Start menu's shared programs folder is not administrator-only")
 	// ErrInstallFailed: a step of the install failed; what it made has
 	// been undone, or what is left is named.
 	ErrInstallFailed = errors.New("the install failed")
@@ -138,6 +145,9 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrRunnersUnknown):
 		// (chosen; not in the spec)
 		return "The connector is installed, but whether its run accounts' passwords reached its service is not known (" + detail(err) + "). Runs work only if they did."
+	case errors.Is(err, ErrProgramsFolder):
+		// (chosen; not in the spec)
+		return "Windows' Start menu folder shared by every user, or a folder above it, is a link or can be changed by an account that is not an administrator (" + detail(err) + "). It holds every program's shortcuts: don't remove it. An administrator should set its permissions back to Windows' own (only administrators and SYSTEM may add to it or change its permissions), and run this again."
 	case errors.Is(err, ErrSharedFolder):
 		// (chosen; not in the spec)
 		return "The connector's shared folder can be changed by an account that is not an administrator (" + detail(err) + "). The connector doesn't install into it or take it over. An administrator should check who made it, remove it, and run this again."
@@ -164,7 +174,7 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
+	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

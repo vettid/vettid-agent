@@ -339,6 +339,10 @@ What may be left, and is named when it is:
 - a program file in use (for example by the member's MCP client), which
   Windows removes at the next restart.
 
+Not named: a `VettID` folder in the Start menu that was moved or renamed
+keeps its shortcuts, since uninstall looks for that folder only by its
+name.
+
 **A stuck install lock.** Installs, upgrades, repairs and uninstalls
 take `C:\ProgramData\VettID\install.lock`, and wait up to 5 minutes for
 another to finish. A lock left by a power loss blocks them until an

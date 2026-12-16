@@ -326,7 +326,7 @@ func preflight(n string, in Installed) error {
 	// there is one only an administrator can change; refused before any
 	// account is made.
 	if err := checkShortcutsParent(filepath.Dir(folder)); err != nil {
-		if errors.Is(err, ErrSharedFolder) {
+		if errors.Is(err, ErrProgramsFolder) {
 			return err
 		}
 		return fmt.Errorf("%w: %v", ErrInstallFailed, err)
@@ -334,7 +334,7 @@ func preflight(n string, in Installed) error {
 	if _, err := os.Lstat(folder); err == nil {
 		h, err := holdShortcuts(folder)
 		if err != nil {
-			if errors.Is(err, ErrSharedFolder) {
+			if errors.Is(err, ErrSharedFolder) || errors.Is(err, ErrProgramsFolder) {
 				return err
 			}
 			return fmt.Errorf("%w: %v", ErrInstallFailed, err)

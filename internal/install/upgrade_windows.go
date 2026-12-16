@@ -223,7 +223,10 @@ func Upgrade(o UpgradeOptions) (Upgraded, error) {
 		// only said, the upgrade having passed.
 		put, serr := refreshShortcuts(o.Name, u.ProgramDir)
 		u.Shortcuts = put
-		if serr != nil {
+		switch {
+		case errors.Is(serr, errShortcutUnchecked):
+			u.Note = joinNote(u.Note, fmt.Sprintf("A Start menu shortcut was written again, but the check that only an administrator can change it failed (%v).", serr))
+		case serr != nil:
 			u.Note = joinNote(u.Note, fmt.Sprintf("The Start menu shortcuts could not be written again (%v).", serr))
 		}
 	}

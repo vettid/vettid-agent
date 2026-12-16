@@ -703,7 +703,13 @@ func TestInstallEndToEnd(t *testing.T) {
 		if b, err := os.ReadFile(forgetLink); err != nil || len(b) <= at || b[at] != forgetWas[at] || bytes.Equal(b, tampered) {
 			t.Errorf("the tampered shortcut was not written again: %v", err)
 		} else if !bytes.Equal(b, forgetWas) {
-			t.Logf("written again; it differs from install's by %d bytes (the program file's times)", len(b)-len(forgetWas))
+			n := 0
+			for i := range min(len(b), len(forgetWas)) {
+				if b[i] != forgetWas[i] {
+					n++
+				}
+			}
+			t.Logf("written again; it is %d bytes long (install's %d), and %d of the bytes both have differ (the program file's times)", len(b), len(forgetWas), n)
 		}
 		if after, err := os.Stat(prog); err != nil || !after.ModTime().Equal(before.ModTime()) {
 			t.Errorf("the program was changed by the repair: %v", err)

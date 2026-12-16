@@ -33,8 +33,9 @@ var shortcutCommands = []struct{ cmd, title, about string }{
 const WaitKeyFlag = "--wait-key"
 
 // shortcutSDDL is each shortcut file's own list, protected from the
-// folder's: Administrators and SYSTEM change it, Users read and run it.
-const shortcutSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
+// folder's: Administrators and SYSTEM change it, Users read and run it
+// (a test seam).
+var shortcutSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
 
 // shortcutsFolder is the Start menu's VettID folder, shared by every
 // user: %ProgramData%\Microsoft\Windows\Start Menu\Programs\VettID.
@@ -90,15 +91,23 @@ func shortcutsFor(n, programDir, folder string) ([]shortcut, error) {
 }
 
 // shortcutsParentRights are the rights on the shared programs folder that
-// would let someone else put a folder or file in VettID's place.
-const shortcutsParentRights = fileAddFile | fileAddSubdirectory
+// would let someone else put a folder or file in VettID's place, or give
+// themselves those rights.
+const shortcutsParentRights = fileAddFile | fileAddSubdirectory | windows.WRITE_DAC | windows.WRITE_OWNER
 
 // checkShortcutsParent checks the shared programs folder, as Windows
 // made it: a folder, not a link, in which no one but an administrator
-// may add a file or a folder. (Windows lets some accounts delete what is
-// in it; the VettID folder in it has its own list.)
+// may add a file or a folder, or change its permissions or owner; and
+// each folder above it, up to the drive's root, as the program folder's
+// are (adminOnlyAncestors: no link, and only an administrator can
+// replace it). (Windows lets some accounts delete what is in the
+// programs folder; the VettID folder in it has its own list.) A refusal
+// is ErrProgramsFolder: its permissions are fixed, it is never removed.
 var checkShortcutsParent = func(parent string) error {
 	h, err := openNoLinkFolder(parent, 0)
+	if errors.Is(err, ErrSharedFolder) {
+		return fmt.Errorf("%w: %s is a link or not a folder", ErrProgramsFolder, parent)
+	}
 	if err != nil {
 		return err
 	}
@@ -111,7 +120,10 @@ var checkShortcutsParent = func(parent string) error {
 		if errors.Is(err, admincheck.ErrUnreadable) {
 			return fmt.Errorf("%s %w: %w", parent, errFolderUnchecked, err)
 		}
-		return fmt.Errorf("%w: %s lets someone other than an administrator add to it (%v)", ErrSharedFolder, parent, err)
+		return fmt.Errorf("%w: %s lets someone other than an administrator add to it or change its permissions (%v)", ErrProgramsFolder, parent, err)
+	}
+	if err := adminOnlyAncestors(filepath.Dir(parent)); err != nil {
+		return fmt.Errorf("%w: above %s, %v", ErrProgramsFolder, parent, err)
 	}
 	return nil
 }
@@ -141,11 +153,15 @@ func openNoLinkFolder(path string, extra uint32) (windows.Handle, error) {
 	return h, nil
 }
 
-// holdShortcuts opens the VettID folder in the Start menu (with DELETE,
-// so it can be removed through this handle), checks that only an
-// administrator can change it, and holds it: while it is held it can't
-// be moved or replaced, so names in it are its own.
+// holdShortcuts checks the folders above the VettID folder in the Start
+// menu (checkShortcutsParent), opens it (with DELETE, so it can be
+// removed through this handle), checks that only an administrator can
+// change it, and holds it: while it is held it can't be moved or
+// replaced, so names in it are its own.
 func holdShortcuts(folder string) (windows.Handle, error) {
+	if err := checkShortcutsParent(filepath.Dir(folder)); err != nil {
+		return 0, err
+	}
 	h, err := openNoLinkFolder(folder, windows.DELETE)
 	if err != nil {
 		return 0, err
@@ -165,8 +181,9 @@ var shortcutsFolderCheck = func(folder string, h windows.Handle) error {
 
 // holdShortcutsFolder makes the VettID folder in the Start menu if it is
 // not there, with an access list of its own (Administrators and SYSTEM
-// change it, Users read it), after checking the shared programs folder
-// above it, and holds it (holdShortcuts). made: this call made it.
+// change it, Users read it), after checking the folders above it, and
+// holds it (holdShortcuts, which checks them again). made: this call
+// made it.
 func holdShortcutsFolder(folder string) (h windows.Handle, made bool, err error) {
 	if err := checkShortcutsParent(filepath.Dir(folder)); err != nil {
 		return 0, false, err
@@ -183,19 +200,9 @@ func holdShortcutsFolder(folder string) (h windows.Handle, made bool, err error)
 	return h, made, nil
 }
 
-// writeShortcut writes b at path new, with shortcutSDDL, and checks the
-// file it wrote, by handle: owned by Administrators or SYSTEM, and no one
-// else may change it.
-func writeShortcut(path string, b []byte) error {
-	if err := writeNewWithAccess(path, b, shortcutSDDL); err != nil {
-		return err
-	}
-	return checkShortcutFile(path)
-}
-
 // checkShortcutFile checks the shortcut at path, not through a link, as
-// only an administrator can change it.
-func checkShortcutFile(path string) error {
+// only an administrator can change it (a test seam).
+var checkShortcutFile = func(path string) error {
 	h, err := openNoLink(path)
 	if err != nil {
 		return err
@@ -232,14 +239,18 @@ func makeShortcuts(n, programDir string) (m madeShortcuts, err error) {
 	defer windows.CloseHandle(h)
 	m = madeShortcuts{folder: folder, madeFolder: madeFolder}
 	for _, c := range cuts {
-		if err := writeShortcut(c.path, c.b); err != nil {
-			// A file written and then refused is removed with the rest.
-			if _, lerr := os.Lstat(c.path); lerr == nil {
-				m.files = append(m.files, c.path)
-			}
-			return m, err
+		// Made new (CREATE_NEW): a file there already, ERROR_FILE_EXISTS,
+		// is not this attempt's, and stays; nothing is left of a write
+		// that fails.
+		if err := writeNewWithAccess(c.path, c.b, shortcutSDDL); err != nil {
+			return m, fmt.Errorf("writing %s: %w", c.path, err)
 		}
 		m.files = append(m.files, c.path)
+		// Checked by handle, apart from its making: a file this attempt
+		// made and then refused is removed with the rest.
+		if err := checkShortcutFile(c.path); err != nil {
+			return m, err
+		}
 	}
 	return m, nil
 }
@@ -296,6 +307,10 @@ func removeHeldFolder(h windows.Handle) error {
 	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfoEx, (*byte)(unsafe.Pointer(&flags)), 4)
 }
 
+// errShortcutUnchecked: a shortcut was written again, but the check of
+// the file in place failed.
+var errShortcutUnchecked = errors.New("written again, but its check in place failed")
+
 // RefreshShortcuts writes pairing n's shortcuts again, both of them, for
 // an upgrade or a repair: each written as <name>.new and moved over the
 // one there, whatever is there (what a shortcut runs is its item ID
@@ -321,7 +336,10 @@ func RefreshShortcuts(n, programDir string) ([]string, error) {
 		if _, err := removeInHeld(h, filepath.Base(next)); err != nil {
 			return put, fmt.Errorf("removing %s: %w", next, err)
 		}
-		if err := writeShortcut(next, c.b); err != nil {
+		if err := writeNewWithAccess(next, c.b, shortcutSDDL); err != nil {
+			return put, fmt.Errorf("writing %s: %w", next, err)
+		}
+		if err := checkShortcutFile(next); err != nil {
 			_, rerr := removeInHeld(h, filepath.Base(next))
 			return put, withCleanup(err, rerr)
 		}
@@ -329,10 +347,10 @@ func RefreshShortcuts(n, programDir string) ([]string, error) {
 			_, rerr := removeInHeld(h, filepath.Base(next))
 			return put, withCleanup(err, rerr)
 		}
-		if err := checkShortcutFile(c.path); err != nil {
-			return put, err
-		}
 		put = append(put, c.path)
+		if err := checkShortcutFile(c.path); err != nil {
+			return put, fmt.Errorf("%w: %s: %w", errShortcutUnchecked, c.path, err)
+		}
 	}
 	return put, nil
 }
