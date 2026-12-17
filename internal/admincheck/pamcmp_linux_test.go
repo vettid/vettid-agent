@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -95,10 +96,13 @@ func TestWalkAgreesWithLibpam(t *testing.T) {
 
 func dumpPamFiles(files map[string]string) string {
 	var b strings.Builder
-	for _, n := range []string{"svc", "f1", "f2", "f3"} {
-		if text, ok := files[n]; ok {
-			fmt.Fprintf(&b, "--- %s\n%q\n", n, text)
-		}
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(&b, "--- %s\n%q\n", n, files[n])
 	}
 	return b.String()
 }
@@ -120,7 +124,36 @@ func randomPamFiles(r *rand.Rand) map[string]string {
 	for i, name := range names {
 		files[name] = randomPamText(r, names[i+1:])
 	}
+	// A name libpam reads otherwise than a plain split (see randomPamLine)
+	// is also written as a file of its own, mostly a clear one: a walk
+	// that opened it, while libpam opens the plain name, would then call
+	// clear a stack libpam reads differently.
+	var decoys []string
+	for _, base := range names[1:] {
+		for _, odd := range oddPamNames(base) {
+			for _, text := range files {
+				if strings.Contains(text, odd) {
+					decoys = append(decoys, odd)
+					break
+				}
+			}
+		}
+	}
+	for _, d := range decoys {
+		if r.Intn(3) == 0 {
+			files[d] = randomPamText(r, nil)
+		} else {
+			files[d] = "auth sufficient pam_permit.so\n"
+		}
+	}
 	return files
+}
+
+// oddPamNames gives the forms of an include's name that libpam reads
+// otherwise than a plain split: it ends a line at `#`, and its Debian
+// patch strips an @include name's brackets.
+func oddPamNames(name string) []string {
+	return []string{name + "#x", name + "#", "[" + name + "]", name + "[x]", "#" + name}
 }
 
 func randomPamText(r *rand.Rand, later []string) string {
@@ -148,7 +181,8 @@ func randomPamLine(r *rand.Rand, later []string) string {
 		// Now and then a name libpam reads otherwise than a plain split:
 		// with a `#` (libpam ends the line there) or brackets.
 		if r.Intn(4) == 0 {
-			name = []string{name + "#x", name + "#", "[" + name + "]", name + "[x]", "#" + name}[r.Intn(5)]
+			odd := oddPamNames(name)
+			name = odd[r.Intn(len(odd))]
 		}
 		if r.Intn(5) == 0 {
 			// Debian's @include. Under pam_start_confdir its patch still
