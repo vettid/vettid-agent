@@ -140,12 +140,7 @@ func RunLauncher() int {
 		// InaccessiblePaths= or the folder's own mode). Only a refused
 		// open (EACCES, EPERM) or an absent folder is accepted; an open
 		// that works, or any other error, fails the run.
-		fd, err := unix.Open(req.Home, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err == nil {
-			unix.Close(fd)
-			return answer(launchAns{Err: lErrHome})
-		}
-		if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.ENOENT) {
+		if !homeClosed(req.Home) {
 			return answer(launchAns{Err: lErrHome})
 		}
 	}
@@ -222,6 +217,28 @@ func openFolder(path string) (fd int, final string, writable bool, code string) 
 		return -1, "", false, lErrReadlink
 	}
 	return cur, final, w, ""
+}
+
+// homeClosed says whether the runner can neither list nor search the
+// member's home: the folder opens only as a path (O_PATH needs no right on
+// the folder itself), and faccessat2 on that descriptor, with the
+// effective ids, must refuse both read and search (a home of mode 0711 is
+// searchable, so a known name inside it can be opened). A path that does
+// not open because of a refused or absent component counts as closed; any
+// other error, or a faccessat2 that is missing, is not.
+func homeClosed(home string) bool {
+	fd, err := unix.Open(home, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENOENT)
+	}
+	defer unix.Close(fd)
+	for _, mode := range []uint32{unix.R_OK, unix.X_OK} {
+		ok, err := faccessat2Self(fd, mode)
+		if err != nil || ok {
+			return false
+		}
+	}
+	return true
 }
 
 // faccessat2Self asks whether the calling user has mode on the folder fd

@@ -147,3 +147,24 @@ func MemberHoldsAdminGroup(uid uint32) (bool, error) {
 	}
 	return false, nil
 }
+
+// HomeOf is the home folder the local user database (the same reader the
+// accounts check uses) gives the account with this uid. The uid must be
+// in the database once.
+func HomeOf(uid uint32) (string, error) {
+	db, err := readAccountDB()
+	if err != nil {
+		return "", fmt.Errorf("the local account databases can't be read: %w", err)
+	}
+	home, n := "", 0
+	for _, u := range db.users {
+		if u.uid == uid {
+			home = u.home
+			n++
+		}
+	}
+	if n != 1 {
+		return "", errors.New("the account is not in the user database exactly once")
+	}
+	return home, nil
+}

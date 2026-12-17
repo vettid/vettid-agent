@@ -30,12 +30,20 @@ import (
 // ReasonKeys: the runner's keyrings could not be cleared or confirmed.
 const ReasonKeys = "keys"
 
+// A limit, measured on Linux 6.8: a run that gives up the right to set its
+// keyring's rights (setattr) locks its own @u or @us for good, since
+// neither the owner nor root can then change or clear them (the kernel
+// checks setattr on every one). The sweeper's setperm fails, the slot stays
+// out of use with reason `keys` (fail closed), and the locked keyring can
+// be neither read nor searched by anyone. Only a reboot frees the uid's
+// keyrings. This is not tested as a root test: it would lock the kernel's
+// keyrings of a uid the test machine reuses (chosen; not in the spec).
 const (
-	keyctlGetPersistent = 22
-	keyctlInvalidate    = 21
-	keyringUser         = -4 // KEY_SPEC_USER_KEYRING
-	keyringUserSession  = -5 // KEY_SPEC_USER_SESSION_KEYRING
-	keyringSession      = -3 // KEY_SPEC_SESSION_KEYRING
+	// keyOwnerAll is the owner's and the possessor's full rights on a key.
+	keyOwnerAll        = 0x3f3f0000
+	keyringUser        = -4 // KEY_SPEC_USER_KEYRING
+	keyringUserSession = -5 // KEY_SPEC_USER_SESSION_KEYRING
+	keyringSession     = -3 // KEY_SPEC_SESSION_KEYRING
 
 	// keysBaseline is what a uid holds when nothing of a run is left: its
 	// user keyring and its user session keyring, which the kernel makes on
@@ -53,35 +61,45 @@ func RunKeySweep() int {
 		return 2 // never as root
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		return 1
+		return 10
 	}
+	// Nothing of this process can be read through ptrace or a core file.
+	_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
 	// A session keyring of its own, so nothing it does touches another's.
 	// (KEYCTL_JOIN_SESSION_KEYRING with a NULL name, on one thread: the
 	// session keyring is the calling thread's.)
 	runtime.LockOSThread()
 	if _, _, e := syscall.Syscall(syscall.SYS_KEYCTL, unix.KEYCTL_JOIN_SESSION_KEYRING, 0, 0); e != 0 {
-		return 1
+		return 11
 	}
 	for _, k := range []int{keyringUser, keyringUserSession} {
 		id, err := unix.KeyctlGetKeyringID(k, true)
 		if err != nil {
-			return 1
+			return 12
+		}
+		// A run may have taken its own rights away (KEYCTL_SETPERM); the
+		// owner can always set them back, and then the keyring is cleared.
+		if err := unix.KeyctlSetperm(id, keyOwnerAll); err != nil {
+			return 13
 		}
 		if _, err := unix.KeyctlInt(unix.KEYCTL_CLEAR, id, 0, 0, 0); err != nil {
-			return 1
+			return 14
 		}
 	}
 	// The persistent keyring (made if absent, linked into the session
 	// keyring): invalidated. A kernel without them has nothing to clear.
-	id, err := unix.KeyctlInt(keyctlGetPersistent, -1, keyringSession, 0, 0)
+	id, err := unix.KeyctlInt(unix.KEYCTL_GET_PERSISTENT, -1, keyringSession, 0, 0)
 	switch {
 	case err == nil:
-		if _, err := unix.KeyctlInt(keyctlInvalidate, id, 0, 0, 0); err != nil {
-			return 1
+		// (No setperm here: the kernel makes the persistent keyring with
+		// no setattr right for anyone, so a run can't change its rights,
+		// and nobody can set them; invalidating needs only search.)
+		if _, err := unix.KeyctlInt(unix.KEYCTL_INVALIDATE, id, 0, 0, 0); err != nil {
+			return 16
 		}
 	case errors.Is(err, unix.ENOSYS), errors.Is(err, unix.EOPNOTSUPP):
 	default:
-		return 1
+		return 17
 	}
 	return 0
 }

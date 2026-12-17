@@ -110,6 +110,11 @@ func (c *Cleaner) Run() []string {
 	if c.Keys == nil || !c.Keys() {
 		add(ReasonKeys)
 	}
+	// The scan again after the sweeper has exited: nothing of the runner
+	// may be there but what the sweeper's own end left.
+	for _, r := range c.endProcesses() {
+		add(r)
+	}
 	if !c.ipcAndQueues() {
 		add(ReasonIPC)
 	}

@@ -61,6 +61,7 @@ const maxDBLine = 1 << 20
 type pwEntry struct {
 	name     string
 	uid, gid uint32
+	home     string
 }
 
 type grEntry struct {
@@ -125,7 +126,7 @@ func parseAccountDB(passwd, group io.Reader) (*accountDB, error) {
 		if !ok1 || !ok2 {
 			return nil, errUser
 		}
-		db.users = append(db.users, pwEntry{name: f[0], uid: uid, gid: gid})
+		db.users = append(db.users, pwEntry{name: f[0], uid: uid, gid: gid, home: f[5]})
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err

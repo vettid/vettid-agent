@@ -407,25 +407,37 @@ func (h *Helper) admit(m Message, files []*os.File, used map[string]bool) (*runS
 }
 
 // retrySlot tries a slot's cleanup again when it is out of use and idle.
+// The slot is marked busy for the time, and the helper's lock is not held
+// while the cleanup runs (it can wait on the kernel's key GC and on the
+// sweeper), so admitting a run on the other slot, a run's end and a new
+// connection are not stuck behind it.
 func (h *Helper) retrySlot(slot int) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	s := &h.slots[slot-1]
 	if s.busy || len(s.reasons) == 0 {
+		h.mu.Unlock()
 		return
 	}
-	s.reasons = h.finishSlot(slot, s)
+	s.busy = true
+	cg, dir := s.cg, s.dir
+	h.mu.Unlock()
+	reasons, cg, dir := h.finishSlot(slot, cg, dir)
+	h.mu.Lock()
+	s.reasons, s.cg, s.dir = reasons, cg, dir
+	s.busy = false
+	h.mu.Unlock()
 }
 
 // finishSlot removes what a run left (a cgroup, a run folder) and runs the
-// cleaner; it returns the reasons the slot is not clean. The lock is held.
-func (h *Helper) finishSlot(slot int, s *slotState) []string {
+// cleaner; it returns the reasons the slot is not clean and what is still
+// left to remove. It takes no lock: the caller has the slot marked busy.
+func (h *Helper) finishSlot(slot int, cg *RunCgroup, dir *RunDir) ([]string, *RunCgroup, *RunDir) {
 	var reasons []string
-	if s.cg != nil {
-		if err := s.cg.Close(); err != nil {
+	if cg != nil {
+		if err := cg.Close(); err != nil {
 			reasons = append(reasons, ReasonCgroup)
 		} else {
-			s.cg = nil
+			cg = nil
 		}
 	}
 	// Processes first, so nothing still running writes behind the removal.
@@ -434,11 +446,11 @@ func (h *Helper) finishSlot(slot int, s *slotState) []string {
 			reasons = append(reasons, r)
 		}
 	}
-	if s.dir != nil {
-		if err := s.dir.Remove(); err != nil {
+	if dir != nil {
+		if err := dir.Remove(); err != nil {
 			reasons = append(reasons, ReasonRunDir)
 		} else {
-			s.dir = nil
+			dir = nil
 		}
 	}
 	for _, r := range h.cfg.Cleaners[slot-1].Run() {
@@ -446,5 +458,5 @@ func (h *Helper) finishSlot(slot int, s *slotState) []string {
 			reasons = append(reasons, r)
 		}
 	}
-	return reasons
+	return reasons, cg, dir
 }

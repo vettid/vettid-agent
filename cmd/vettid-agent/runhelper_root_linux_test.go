@@ -255,7 +255,7 @@ func TestRootHelperConnector(t *testing.T) {
 		}
 		return lr.startRun(t.Context(), &fakeHolder{}, runRequest{
 			Argv0: self, Args: []string{"-test.run=^TestRootProgram$", "-test.count=1"}, Pinned: self,
-			Listed: []string{"VT_ROLE", "VT_SECS", "VT_PID"}, Env: env, Timeout: 60 * time.Second,
+			Listed: []string{"VT_ROLE", "VT_SECS", "VT_PID", "VT_PERM"}, Env: env, Timeout: 60 * time.Second,
 		})
 	}
 	scenario := os.Getenv("VETTID_TEST_SCENARIO")
@@ -271,7 +271,16 @@ func TestRootHelperConnector(t *testing.T) {
 		printOutcome(o)
 	case "slots":
 		// What the helper told at connect, what status says, and a run.
-		cl, err := lr.helper(t.Context())
+		// The helper serves one connection at a time and the last one may
+		// still be ending (it retries the slots out of use): tried again.
+		var cl *runhelper.Client
+		var err error
+		for i := 0; i < 40; i++ {
+			if cl, err = lr.helper(t.Context()); err == nil {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -320,6 +329,13 @@ func TestRootHelperConnector(t *testing.T) {
 		// Run 1 puts a key in the user keyring, the user session keyring
 		// and the persistent keyring (keyctl, as the runner); run 2, on the
 		// same slot, must find none.
+		printOutcome(step("addkeys"))
+		printOutcome(step("readkeys"))
+	case "keysperm":
+		// Run 1 adds a key and takes its own rights on @u and @us away;
+		// run 2 on the same slot must find the rights back (it can add a
+		// key) and the old key gone.
+		printOutcome(step("dropperm", "VT_PERM", os.Getenv("VT_PERM")))
 		printOutcome(step("addkeys"))
 		printOutcome(step("readkeys"))
 	case "second":
@@ -421,6 +437,8 @@ func TestRootProgram(t *testing.T) {
 		t.Skip("a program of the root tests")
 	}
 	switch role {
+	case "fdsonly":
+		pf("fds", strings.Join(fds, ","))
 	case "whoami":
 		pf("fds", strings.Join(fds, ","))
 		groups, _ := os.Getgroups()
@@ -478,6 +496,16 @@ func TestRootProgram(t *testing.T) {
 			pf("added_persistent", fmt.Sprint(id > 0, err))
 		} else {
 			pf("persistent_unavailable", perr)
+		}
+	case "dropperm":
+		for _, ring := range []int{-4, -5} {
+			id, err := unix.AddKey("user", "vt-key", []byte("secret"), ring)
+			pf(fmt.Sprintf("added_%d", ring), fmt.Sprint(id > 0, err))
+			rid, err := unix.KeyctlGetKeyringID(ring, false)
+			if err == nil {
+				perm, _ := strconv.ParseUint(os.Getenv("VT_PERM"), 16, 32)
+				pf(fmt.Sprintf("setperm_%d", ring), unix.KeyctlSetperm(rid, uint32(perm)))
+			}
 		}
 	case "readkeys":
 		for _, ring := range []int{-4, -5} {
@@ -623,10 +651,12 @@ func TestRootRunHelperRunsAsARunner(t *testing.T) {
 	}
 	// Only the standard streams.
 	// The list was taken first thing, by raw calls. Besides 0, 1 and 2 the
-	// Go runtime holds one epoll and one eventfd of its own (it makes them
-	// for the standard streams, which are non-blocking pipes here); any
-	// other descriptor, or a second epoll or eventfd, was leaked to the
-	// run (a pidfd or a socket of the helper's, say).
+	// Go runtime may hold an epoll and an eventfd of its own: it makes them
+	// for non-blocking standard streams. How many it makes is measured by
+	// the same program started with pipes like the connector's and no
+	// helper; a run may hold no more than that, and any other descriptor
+	// (a pidfd or a socket of the helper's, say) is a leak.
+	wantEpoll, wantEvfd := baselineRuntimeFDs(t)
 	epoll, evfd := 0, 0
 	for _, f := range strings.Split(p["fds"], ",") {
 		switch {
@@ -639,8 +669,8 @@ func TestRootRunHelperRunsAsARunner(t *testing.T) {
 			t.Errorf("descriptor %q: a run inherits only its standard streams (all: %q)", f, p["fds"])
 		}
 	}
-	if epoll > 1 || evfd > 1 {
-		t.Errorf("%d epoll and %d eventfd descriptors: more than the runtime's own (%q)", epoll, evfd, p["fds"])
+	if epoll > wantEpoll || evfd > wantEvfd {
+		t.Errorf("%d epoll and %d eventfd descriptors, the runtime alone makes %d and %d (%q)", epoll, evfd, wantEpoll, wantEvfd, p["fds"])
 	}
 	// Only the environment the connector built.
 	for _, name := range strings.Split(p["env"], ",") {
@@ -1383,6 +1413,15 @@ func TestRootRunHelperMemberHomeMustBeClosed(t *testing.T) {
 	if len(res) != 1 || res[0].Started || res[0].Err == "" {
 		t.Fatalf("a readable home: %+v", res)
 	}
+	// Search without read (0711): a known name inside can still be opened.
+	if err := os.Chmod(home, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	h.stopHelper()
+	res = h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Started || res[0].Err == "" {
+		t.Fatalf("a searchable home (0711): %+v", res)
+	}
 	if err := os.Chmod(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1397,4 +1436,65 @@ func TestRootRunHelperMemberHomeMustBeClosed(t *testing.T) {
 	if len(res) != 1 || res[0].Err != "" || !res[0].Exited {
 		t.Errorf("an absent home: %+v", res)
 	}
+}
+
+// A run that takes some of its own rights on @u and @us away (KEYCTL_SETPERM)
+// does not make the slot unclean or keep a key when it keeps the right to
+// set them back (setattr): the sweeper, as the owner, resets the rights
+// first and then clears.
+func TestRootRunHelperKeyringRightsAreReset(t *testing.T) {
+	h := setupHelper(t)
+	// User rights without write (view, read, search, link, setattr).
+	res := h.connector("keysperm", "VT_PERM=3b0000")
+	if len(res) != 3 || res[0].Err != "" || res[1].Err != "" || res[2].Err != "" {
+		t.Fatalf("%+v", res)
+	}
+	drop := res[0].prog()
+	if drop["setperm_-4"] != "<nil>" {
+		t.Skipf("the program could not drop its rights: %v", drop)
+	}
+	if res[1].Slot != res[0].Slot || res[1].Unclean != "" || res[0].Unclean != "" {
+		t.Fatalf("slots %d %d, unclean %q %q", res[0].Slot, res[1].Slot, res[0].Unclean, res[1].Unclean)
+	}
+	if add := res[1].prog(); add["added_-4"] != "true <nil>" || add["added_-5"] != "true <nil>" {
+		t.Errorf("the next run can't add to its keyrings: the rights were not reset: %v", add)
+	}
+	for _, k := range []string{"found_-4", "found_-5"} {
+		if res[2].prog()[k] == "true" {
+			t.Errorf("%s: a key was found by the next run", k)
+		}
+	}
+}
+
+// baselineRuntimeFDs starts this test binary as the program, with pipes
+// from os.Pipe like the connector's (non-blocking) and nothing of the
+// helper, and counts the epoll and eventfd descriptors its runtime makes.
+func baselineRuntimeFDs(t *testing.T) (epoll, evfd int) {
+	t.Helper()
+	self, _ := os.Executable()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	null, _ := os.Open(os.DevNull)
+	defer null.Close()
+	c := exec.Command(self, "-test.run=^TestRootProgram$", "-test.count=1")
+	c.Env = []string{"VT_ROLE=fdsonly"}
+	c.Stdin, c.Stdout, c.Stderr = null, w, w
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	out, _ := io.ReadAll(r)
+	_ = c.Wait()
+	for _, l := range strings.Split(string(out), "\n") {
+		if v, ok := strings.CutPrefix(l, "PROG fds="); ok {
+			epoll = strings.Count(v, "=anon_inode:[eventpoll]")
+			evfd = strings.Count(v, "=anon_inode:[eventfd]")
+			return
+		}
+	}
+	t.Fatalf("the baseline program printed no descriptors: %q", out)
+	return
 }

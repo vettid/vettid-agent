@@ -29,6 +29,7 @@ const (
 	ExitProgram  = 125 // the helper's program is not in a root-owned place
 	ExitCore     = 126 // the core handler is one the helper refuses
 	ExitNotUnit  = 127 // not started by its socket
+	ExitKernel   = 128 // the kernel is older than 5.8
 )
 
 // Start is the helper's own start (AGENT-LINUX-RUNTIME §6): it checks its
@@ -62,6 +63,14 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 	if err := channel.CheckAccountsFor(name, cfg); err != nil {
 		return notReady(ExitAccounts, CodeHelperNotReady, err)
 	}
+	// The run path needs faccessat2 (Linux 5.8), and the key baseline of
+	// the sweeper's confirmation (two keys, @u and @us, in /proc/key-users)
+	// was measured on kernels that make the user keyrings the way 5.8 and
+	// later do; an older kernel is refused, not guessed at (chosen; not in
+	// the spec).
+	if !kernelAtLeast(5, 8) {
+		return notReady(ExitKernel, CodeHelperNotReady, errors.New("the kernel is older than 5.8"))
+	}
 	var gids [2]uint32
 	for i := range gids {
 		u, err := user.LookupId(strconv.FormatUint(uint64(cfg.RunnerUIDs[i]), 10))
@@ -74,7 +83,7 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 		}
 		gids[i] = uint32(g)
 	}
-	mu, err := user.LookupId(strconv.FormatUint(uint64(cfg.MemberUID), 10))
+	memberHome, err := channel.HomeOf(cfg.MemberUID)
 	if err != nil {
 		return notReady(ExitAccounts, CodeHelperNotReady, err)
 	}
@@ -102,7 +111,7 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 		return notReady(ExitCgroup, CodeHelperNotReady, err)
 	}
 	h := New(Config{
-		Name: name, Svc: cfg, MemberHome: mu.HomeDir, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
+		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
 		LauncherPath: exe, Admin: GroupCheck, CorePattern: read, Log: log,
 		Cleaners: [2]*Cleaner{
 			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),

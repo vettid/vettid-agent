@@ -86,7 +86,7 @@ func TestCleanerKeepsTheSlotOutWhenAProcessSurvives(t *testing.T) {
 	rounds := 0
 	c.Kill = func(int, uint32) error { rounds++; return nil } // never dies
 	r := c.Run()
-	if len(r) != 1 || r[0] != ReasonProcess || rounds != killRounds {
+	if len(r) != 1 || r[0] != ReasonProcess || rounds != 2*killRounds { // the scan runs again after the sweeper
 		t.Errorf("%v after %d rounds", r, rounds)
 	}
 }
@@ -354,5 +354,32 @@ func TestCleanerSweepSurvivesASwap(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(other, "keep")); err != nil {
 		t.Error("a file behind the link was removed")
+	}
+}
+
+// A slow cleanup of one slot (the sweeper, the key GC wait) does not hold
+// the helper's lock: the lock is free while it runs, the slot is busy, and
+// the state is written back when it ends.
+func TestRetrySlotDoesNotHoldTheLock(t *testing.T) {
+	c := testCleaner(t, uint32(os.Getuid()))
+	entered, release := make(chan struct{}), make(chan struct{})
+	c.Keys = func() bool { close(entered); <-release; return true }
+	h := &Helper{}
+	h.cfg.Cleaners[0] = c
+	h.slots[0].reasons = []string{ReasonKeys}
+	done := make(chan struct{})
+	go func() { h.retrySlot(1); close(done) }()
+	<-entered
+	if !h.mu.TryLock() {
+		t.Fatal("the helper's lock is held during the cleanup")
+	}
+	if !h.slots[0].busy {
+		t.Error("the slot is not busy during its cleanup")
+	}
+	h.mu.Unlock()
+	close(release)
+	<-done
+	if h.slots[0].busy || len(h.slots[0].reasons) != 0 {
+		t.Errorf("after: busy %v reasons %v", h.slots[0].busy, h.slots[0].reasons)
 	}
 }
