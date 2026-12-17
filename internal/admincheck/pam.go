@@ -137,7 +137,7 @@ func parseControl(c string) (succ action, fail []action, ign action, err error) 
 	}
 	def := action{kind: actBad}
 	succ = def
-	haveSucc, haveIgn := false, false
+	haveSucc, haveIgn, haveDef := false, false, false
 	var named []action
 	for _, kv := range strings.Fields(c[1 : len(c)-1]) {
 		k, v, ok := strings.Cut(kv, "=")
@@ -150,7 +150,10 @@ func parseControl(c string) (succ action, fail []action, ign action, err error) 
 		}
 		switch {
 		case k == "default":
-			def = a
+			// Two of them: the first wins, as in Linux-PAM.
+			if !haveDef {
+				def, haveDef = a, true
+			}
 		case k == "success":
 			succ, haveSucc = a, true
 		case k == "ignore":
@@ -299,6 +302,8 @@ func expand(files PamFiles, name string, depth int, b *pamBudget) ([]PamLine, er
 var (
 	errNoPamFile = errors.New("a PAM file is missing")
 	errPamWork   = errors.New("the PAM includes are too many to walk")
+	errPamIgnore = errors.New("a PAM module's ignore result meets ok or done")
+	errPamJump   = errors.New("a PAM jump leaves its substack")
 )
 
 // moduleClass is how the walk treats a module.
@@ -413,8 +418,9 @@ func WalkStack(files PamFiles, service string, rootokSucceeds bool) (StackResult
 // substack it is in, or the whole stack).
 type flatLine struct {
 	PamLine
-	level int
-	end   int
+	level  int
+	end    int
+	subEnd int // for a substack's own line: the index after its lines
 }
 
 // flatten puts the lines of every substack inline after the substack's own
@@ -428,6 +434,7 @@ func flatten(lines []PamLine) []flatLine {
 			if l.Substack {
 				first := len(out)
 				rec(l.sub, level+1)
+				out[first-1].subEnd = len(out)
 				for j := first; j < len(out); j++ {
 					if out[j].level == level+1 {
 						out[j].end = len(out)
@@ -580,15 +587,18 @@ func (w *walker) run(lines []flatLine, rootokSucceeds bool) (map[outcome]bool, e
 			switch n.a.kind {
 			case actIgnore:
 			case actOK:
-				// A module that returned PAM_IGNORE leaves the status
-				// alone, whatever the action says (Linux-PAM).
-				if !n.ign {
-					ns.status = okRule()
+				// PAM_IGNORE under ok or done: what the library does with
+				// it is not settled here, so the stack is not judged (not
+				// checked, chosen; not in the spec).
+				if n.ign {
+					return errPamIgnore
 				}
+				ns.status = okRule()
 			case actDone:
-				if !n.ign {
-					ns.status = okRule()
+				if n.ign {
+					return errPamIgnore
 				}
+				ns.status = okRule()
 				if !ns.neg {
 					if l.level == 0 {
 						finish(ns, false)
@@ -616,12 +626,32 @@ func (w *walker) run(lines []flatLine, rootokSucceeds bool) (map[outcome]bool, e
 				}
 			case actJump:
 				// Linux-PAM's pam_authenticate leaves the impression and
-				// the status as they were and only skips modules; a jump
-				// does not leave the substack it is in.
-				ns.pc += n.a.n
-				if ns.pc > l.end {
-					ns.pc = l.end
+				// the status as they were and only skips modules; a
+				// substack counts as one module however many lines it
+				// has. A jump past the end of the stack fails it, as in
+				// Linux-PAM; past the end of a substack it is not judged
+				// (chosen; not in the spec).
+				pos := s.pc + 1
+				out := false
+				for i := 0; i < n.a.n; i++ {
+					if pos >= l.end {
+						out = true
+						break
+					}
+					if lines[pos].Substack {
+						pos = lines[pos].subEnd
+					} else {
+						pos++
+					}
 				}
+				if out {
+					if l.level == 0 {
+						finish(wstate{status: 2, tainted: ns.tainted}, true)
+						continue
+					}
+					return errPamJump
+				}
+				ns.pc = pos
 			}
 			if err := step(ns); err != nil {
 				return err

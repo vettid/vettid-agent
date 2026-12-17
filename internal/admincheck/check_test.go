@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -157,6 +158,7 @@ func runCheck(t *testing.T, s *fakeSys, mod func(*Config)) Outcome {
 	if mod != nil {
 		mod(&cf)
 	}
+	waitWorkerIdle(t)
 	return cf.Run(context.Background())
 }
 
@@ -383,6 +385,24 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 			s.exec = func(p string, a []string) (ExecResult, error) {
 				if len(a) > 0 && a[0] == "-ll" {
 					return ExecResult{Code: 0, Stdout: "\n"}, nil
+				}
+				return b(p, a)
+			}
+		}, []string{"unparsed:sudo_ll"}},
+		"exit 0 with only defaults": {func(s *fakeSys) {
+			b := s.exec
+			s.exec = func(p string, a []string) (ExecResult, error) {
+				if len(a) > 0 && a[0] == "-ll" {
+					return ExecResult{Code: 0, Stdout: "Matching Defaults entries for fxuser on h:\n    env_reset\n"}, nil
+				}
+				return b(p, a)
+			}
+		}, []string{"unparsed:sudo_ll"}},
+		"exit 0 with a header and no rules": {func(s *fakeSys) {
+			b := s.exec
+			s.exec = func(p string, a []string) (ExecResult, error) {
+				if len(a) > 0 && a[0] == "-ll" {
+					return ExecResult{Code: 0, Stdout: "User fxuser may run the following commands on h:\n"}, nil
 				}
 				return b(p, a)
 			}
@@ -820,9 +840,24 @@ func TestOverallBound(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
+	waitWorkerIdle(t)
 	o := baseCfg(s).Run(ctx)
+	t.Cleanup(func() { waitWorkerIdle(t) })
 	if o.Result != OutNotChecked || !contains(o.Reasons, "timeout") {
 		t.Errorf("%+v", o)
+	}
+}
+
+// waitWorkerIdle waits for the work of an earlier check that timed out to
+// return (a check is refused while it has not).
+func waitWorkerIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for workerBusy.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("an earlier check's work did not return")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -1056,7 +1091,8 @@ func (b *blockedSys) Input(p string, max int) ([]byte, []FileInfo, error) {
 // caller gets not checked at the deadline, and every caller with it.
 func TestOverallBoundHoldsWhileAReadIsBlocked(t *testing.T) {
 	b := &blockedSys{fakeSys: baseSys(t), path: "/etc/shadow", entered: make(chan struct{}, 1), release: make(chan struct{})}
-	t.Cleanup(func() { close(b.release) })
+	waitWorkerIdle(t)
+	t.Cleanup(func() { close(b.release); waitWorkerIdle(t) })
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -1167,5 +1203,77 @@ func TestPamIncludeWalkHasALineLimit(t *testing.T) {
 	text := strings.Repeat("auth required pam_permit.so\n", maxPamLines+1)
 	if _, err := WalkStack(pamFiles(map[string]string{"svc": text}), "svc", false); !errors.Is(err, errPamWork) {
 		t.Errorf("%v", err)
+	}
+}
+
+// While a timed-out check's work has not returned, a new check is refused
+// at once (not checked), so workers don't pile up; once it returns, checks
+// run again.
+func TestAbandonedWorkKeepsTheSlot(t *testing.T) {
+	b := &blockedSys{fakeSys: baseSys(t), path: "/etc/shadow", entered: make(chan struct{}, 1), release: make(chan struct{})}
+	waitWorkerIdle(t)
+	t.Cleanup(func() { waitWorkerIdle(t) })
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			close(b.release)
+		}
+	}
+	t.Cleanup(release)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if o := baseCfg(b).Run(ctx); o.Result != OutNotChecked {
+		t.Fatalf("the blocked check: %+v", o)
+	}
+	// Refused without waiting for any bound, and without reading anything.
+	start := time.Now()
+	o := baseCfg(baseSys(t)).Run(context.Background())
+	if o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"timeout"}) || time.Since(start) > time.Second {
+		t.Errorf("a check while the slot is held: %+v after %v", o, time.Since(start))
+	}
+	release()
+	waitWorkerIdle(t)
+	if o := baseCfg(baseSys(t)).Run(context.Background()); o.Result != OutClear {
+		t.Errorf("after the work returned: %+v", o)
+	}
+}
+
+// exitSys is a Sys whose read ends its goroutine, as a fake's t.Fatal does.
+type exitSys struct{ *fakeSys }
+
+func (e exitSys) Input(p string, max int) ([]byte, []FileInfo, error) {
+	if p == "/etc/passwd" {
+		runtime.Goexit()
+	}
+	return e.fakeSys.Input(p, max)
+}
+
+// Work that ends without an answer gives not checked at once, not after the
+// bound.
+func TestWorkThatEndsWithoutAnAnswerDoesNotHoldTheCheck(t *testing.T) {
+	waitWorkerIdle(t)
+	start := time.Now()
+	o := baseCfg(exitSys{baseSys(t)}).Run(context.Background())
+	if o.Result != OutNotChecked || time.Since(start) > 2*time.Second {
+		t.Errorf("%+v after %v", o, time.Since(start))
+	}
+	waitWorkerIdle(t)
+}
+
+// The sudoers include walk has a total limit: includes that fan out are
+// not read to the end.
+func TestSudoersIncludeWalkHasATotalLimit(t *testing.T) {
+	s := baseSys(t)
+	var names []string
+	for i := 0; i < 2*maxSudoersReads; i++ {
+		n := fmt.Sprintf("f%d", i)
+		names = append(names, n)
+		s.files["/etc/sudoers.d/"+n] = fakeFile{data: "# nothing\n"}
+	}
+	s.dirs["/etc/sudoers.d"] = names
+	o := runCheck(t, s, nil)
+	if o.Result != OutNotChecked || !contains(o.Reasons, "unparsed:sudoers_include") {
+		t.Errorf("%+v", o)
 	}
 }

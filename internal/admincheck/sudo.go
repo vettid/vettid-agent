@@ -168,6 +168,7 @@ type LLRule struct {
 // LL is `sudo -ll -U <user>` read.
 type LL struct {
 	NotAllowed  bool
+	MayRun      bool    // the line that says the user may run commands
 	Defaults    []entry // "Matching Defaults entries"
 	CmdDefaults []entry // "Runas and Command-specific defaults"
 	Rules       []LLRule
@@ -247,6 +248,7 @@ func ParseLL(out string) (*LL, error) {
 			ll.NotAllowed = true
 		case llMayRunRE.MatchString(l):
 			// The rules follow.
+			ll.MayRun = true
 		case strings.HasPrefix(l, "Sudoers entry:") || strings.HasPrefix(l, "LDAP Role:") || strings.HasPrefix(l, "sssd Role:"):
 			r := LLRule{}
 			cmds := false
@@ -600,6 +602,18 @@ func parseItem(raw json.RawMessage) (item, error) {
 	return it, nil
 }
 
+// sameName compares a name in a rule with an account's. A positive item
+// matches without regard to case (sudo's case_insensitive_user and
+// case_insensitive_group are on by default); a negation matches only the
+// exact name, so a setting that turns the option off, or sudo-rs, can't
+// make an exclusion wider than what it excludes (chosen; not in the spec).
+func sameName(it item, name string) bool {
+	if it.Negated {
+		return it.Value == name
+	}
+	return strings.EqualFold(it.Value, name)
+}
+
 // matches says whether a user list applies to the subject: the last item
 // that matches decides, so "ALL, !bob" leaves bob out. A netgroup or a
 // non-Unix group, which this build can't resolve, counts as a match, and
@@ -617,7 +631,7 @@ func matches(list []json.RawMessage, s Subject) (bool, error) {
 			// sudo compares user and group names without regard to case
 			// (case_insensitive_user and case_insensitive_group are on by
 			// default, sudoers(5)).
-			m = it.Value == "ALL" || strings.EqualFold(it.Value, s.User.Name)
+			m = it.Value == "ALL" || sameName(it, s.User.Name)
 			if strings.HasPrefix(it.Value, "#") {
 				if id, ok := parseHashID(it.Value); ok {
 					m = id == s.User.UID
@@ -628,7 +642,7 @@ func matches(list []json.RawMessage, s Subject) (bool, error) {
 		case "usergroup":
 			m = it.Value == "ALL"
 			for _, g := range s.Groups {
-				if strings.EqualFold(g, it.Value) {
+				if sameName(it, g) {
 					m = true
 				}
 			}

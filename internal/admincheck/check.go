@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -147,6 +148,10 @@ func ResolvedHidden(eval func(string) (string, error)) []string {
 	return out
 }
 
+// maxSudoersReads bounds the files and folders one check's sudoers include
+// walk reads in all (chosen; not in the spec).
+const maxSudoersReads = 512
+
 // Bounds of §11.3 and §11.2.
 const (
 	// Overall is the checks' whole time; each sudo call's 4 s is inside it.
@@ -168,29 +173,53 @@ var pamServices = []string{"sudo", "sudo-i", "su", "su-l", "doas", "polkit-1"}
 
 var consoleAppRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
+// workerBusy is set while a check's work is running, a timed-out one
+// included: a check that finds it set is refused at once, so work that does
+// not return (a read that blocks) can't pile up behind the bound.
+var workerBusy atomic.Bool
+
 // Run makes the checks of §11.1 that need no bus, under Overall.
 func (cf Config) Run(ctx context.Context) Outcome {
 	ctx, cancel := context.WithTimeout(ctx, Overall)
 	defer cancel()
-	k := &checkRun{cf: cf, c: &Collector{}}
+	late := func() Outcome {
+		c := &Collector{}
+		c.NotChecked(NTimeout, "")
+		return c.Outcome()
+	}
+	if !workerBusy.CompareAndSwap(false, true) {
+		return late() // an earlier check's work has not returned yet
+	}
+	k := &checkRun{cf: cf, c: &Collector{}, ctx: ctx}
 	// The checks run apart from the bound: at the deadline the caller gets
 	// not checked without waiting for a read that does not return (the
-	// work left behind is not looked at again).
+	// work left behind is not looked at again, and keeps the slot until it
+	// returns).
 	done := make(chan Outcome, 1)
 	go func() {
+		finished := false
+		defer func() {
+			workerBusy.Store(false)
+			if !finished {
+				// The work ended without an answer (a runtime exit of the
+				// goroutine): not checked, not a wait for the bound.
+				done <- late()
+			}
+		}()
 		k.all(ctx)
 		if ctx.Err() != nil {
 			k.c.NotChecked(NTimeout, "")
 		}
-		done <- k.c.Outcome()
+		out := k.c.Outcome()
+		finished = true
+		workerBusy.Store(false)
+		done <- out
 	}()
 	var out Outcome
 	select {
 	case out = <-done:
 	case <-ctx.Done():
-		late := &Collector{}
-		late.NotChecked(NTimeout, "")
-		out = late.Outcome()
+		out = late()
 	}
 	if !cf.Report {
 		out.Reported = nil
@@ -215,7 +244,11 @@ func (o Outcome) MemberAdmin() bool {
 type checkRun struct {
 	cf  Config
 	c   *Collector
-	acc *Accounts
+	ctx context.Context // the check's bound, for the walks that read many files
+	// sudoersReads counts the files and folders the sudoers include walk has
+	// read; it is bounded in all (maxSudoersReads).
+	sudoersReads int
+	acc          *Accounts
 	// facts gathered for the empty-password judgment
 	member     Subject
 	rules      []*Rules
@@ -575,9 +608,10 @@ func (k *checkRun) listFor(ctx context.Context, b sudoBin, s Subject) (*LL, bool
 	}
 	ll, perr := ParseLL(er.Stdout)
 	switch {
-	case perr == nil && ll != nil && !ll.NotAllowed && len(ll.Rules) == 0 && er.Code == 0 && strings.TrimSpace(er.Stdout) == "":
-		// An answer with nothing in it says neither "not allowed" nor what
-		// is allowed: not judged (§11.1, fail closed).
+	case perr == nil && ll != nil && er.Code == 0 && !ll.NotAllowed && !(ll.MayRun && len(ll.Rules) > 0):
+		// An answer that says neither "not allowed" nor what is allowed
+		// (nothing, only defaults, or a header with no rules) is not
+		// judged (§11.1, fail closed).
 		k.c.NotChecked(NUnparsed, "sudo_ll")
 		return nil, false
 	case perr != nil:
@@ -669,10 +703,11 @@ func logicalLines(text string) []logicalLine {
 
 // sudoersInputs reads the sudoers file and its includes as inputs.
 func (k *checkRun) sudoersInputs(file string, depth int) {
-	if depth > maxIncludeDepth {
+	if depth > maxIncludeDepth || k.sudoersReads >= maxSudoersReads || (k.ctx != nil && k.ctx.Err() != nil) {
 		k.c.NotChecked(NUnparsed, "sudoers_include")
 		return
 	}
+	k.sudoersReads++
 	b, ok := k.input("sudoers", file, maxInput)
 	if !ok {
 		return
@@ -704,6 +739,11 @@ func (k *checkRun) sudoersInputs(file string, depth int) {
 			k.sudoersInputs(arg, depth+1)
 			continue
 		}
+		if k.sudoersReads >= maxSudoersReads || (k.ctx != nil && k.ctx.Err() != nil) {
+			k.c.NotChecked(NUnparsed, "sudoers_include")
+			return
+		}
+		k.sudoersReads++
 		names, ch, err := k.cf.Sys.InputDir(arg)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):

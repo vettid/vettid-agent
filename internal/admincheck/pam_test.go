@@ -1,6 +1,7 @@
 package admincheck
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -133,15 +134,11 @@ func TestStacksThatSkipThePassword(t *testing.T) {
 		{"die in a substack still fails what follows", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_permit.so\n", "inner": "auth [default=die] pam_deny.so\n"}, false, false},
 		{"reset in a substack returns to its start", "sudo", map[string]string{"sudo": "auth required pam_wheel.so\nauth substack inner\n", "inner": "auth required pam_deny.so\nauth [success=reset] pam_permit.so\n"}, false, true},
 		{"reset at the top clears", "sudo", map[string]string{"sudo": "auth required pam_wheel.so\nauth required pam_deny.so\nauth [success=reset] pam_permit.so\n"}, false, false},
-		{"a jump does not leave the substack", "sudo", map[string]string{"sudo": "auth required pam_permit.so\nauth substack inner\nauth required pam_unix.so\n", "inner": "auth [success=2 default=ignore] pam_permit.so\nauth required pam_permit.so\n"}, false, false},
 		// PAM_IGNORE stays neutral for required and requisite (pam.conf(5)'s
 		// ignore=ignore), and an ok or done on it sets no status.
 		{"required ignore_unknown_user then permit", "sudo", map[string]string{"sudo": "auth required pam_sss.so ignore_unknown_user\nauth required pam_permit.so\n"}, false, true},
 		{"requisite ignore then permit", "sudo", map[string]string{"sudo": "auth requisite pam_sss.so ignore_unknown_user\nauth required pam_permit.so\n"}, false, true},
 		{"explicit ignore=ignore then permit", "sudo", map[string]string{"sudo": "auth [success=ok default=bad ignore=ignore] pam_sss.so\nauth required pam_permit.so\n"}, false, true},
-		{"ignore=ok is neutral", "sudo", map[string]string{"sudo": "auth [success=bad default=bad ignore=ok] pam_succeed_if.so user = x\nauth required pam_permit.so\n"}, false, true},
-		{"ignore=done sets no status", "sudo", map[string]string{"sudo": "auth [success=ok default=bad ignore=done] pam_succeed_if.so user = x\nauth required pam_unix.so\n"}, false, false},
-		{"default=ok on ignore is neutral", "sudo", map[string]string{"sudo": "auth [success=bad default=ok] pam_succeed_if.so user = x\nauth required pam_permit.so\n"}, false, true},
 		{"an ignored required is no success by itself", "sudo", map[string]string{"sudo": "auth required pam_sss.so ignore_unknown_user\n"}, false, false},
 		{"a required failure after a sufficient is not undone", "sudo", map[string]string{"sudo": "auth required pam_deny.so\nauth sufficient pam_permit.so\n"}, false, false},
 		{"include inlines the lines", "sudo", map[string]string{"sudo": "auth include inner\nauth required pam_deny.so\n", "inner": "auth sufficient pam_permit.so\n"}, false, true},
@@ -287,5 +284,45 @@ func TestServiceWithNoAuthLinesUsesOther(t *testing.T) {
 		if (err != nil) != c.err || r.NoPassword != c.counted {
 			t.Errorf("%s: %+v %v", c.name, r, err)
 		}
+	}
+}
+
+// A jump counts a substack as one module, as Linux-PAM does, however many
+// lines it has; one past the end of the stack fails it, and one past the end
+// of a substack is not judged.
+func TestPamJumpCountsASubstackAsOneModule(t *testing.T) {
+	skip := "auth [success=1 default=ignore] pam_succeed_if.so user ingroup wheel\n"
+	for _, c := range []struct {
+		name    string
+		files   map[string]string
+		counted bool
+		err     error
+	}{
+		// A real libpam 1.7.2 false clear: the jump passes the whole substack.
+		{"over a substack", map[string]string{"sudo": skip + "auth substack inner\nauth required pam_permit.so\n", "inner": "auth requisite pam_deny.so\nauth required pam_unix.so\n"}, true, nil},
+		{"over a nested substack", map[string]string{"sudo": skip + "auth substack a\nauth required pam_permit.so\n", "a": "auth substack b\nauth required pam_unix.so\n", "b": "auth requisite pam_deny.so\nauth required pam_unix.so\n"}, true, nil},
+		{"over a nested one inside a substack", map[string]string{"sudo": "auth required pam_permit.so\nauth substack a\n", "a": skip + "auth substack b\nauth required pam_unix.so\n", "b": "auth requisite pam_deny.so\nauth required pam_unix.so\n"}, false, nil},
+		{"two over a substack and a line", map[string]string{"sudo": "auth [success=2 default=ignore] pam_succeed_if.so user ingroup wheel\nauth substack inner\nauth required pam_unix.so\nauth required pam_permit.so\n", "inner": "auth required pam_unix.so\nauth required pam_unix.so\n"}, true, nil},
+		{"past the end of the stack fails it", map[string]string{"sudo": "auth required pam_permit.so\nauth [success=2 default=bad] pam_succeed_if.so user ingroup wheel\nauth required pam_permit.so\n"}, false, nil},
+		{"to the end of the stack", map[string]string{"sudo": "auth required pam_permit.so\nauth [success=1 default=ignore] pam_succeed_if.so user ingroup wheel\nauth required pam_unix.so\n"}, true, nil},
+		{"past the end of a substack", map[string]string{"sudo": "auth required pam_permit.so\nauth substack inner\nauth required pam_unix.so\n", "inner": "auth [success=2 default=ignore] pam_permit.so\nauth required pam_permit.so\n"}, false, errPamJump},
+		// PAM_IGNORE under ok or done is not judged.
+		{"ignore=ok", map[string]string{"sudo": "auth [success=bad default=bad ignore=ok] pam_succeed_if.so user = x\nauth required pam_permit.so\n"}, false, errPamIgnore},
+		{"ignore=done", map[string]string{"sudo": "auth [success=bad default=bad ignore=done] pam_succeed_if.so user = x\nauth required pam_unix.so\n"}, false, errPamIgnore},
+		{"default=ok", map[string]string{"sudo": "auth [success=bad default=ok] pam_succeed_if.so user = x\nauth required pam_permit.so\n"}, false, errPamIgnore},
+		{"an unreached ignore=ok is not walked", map[string]string{"sudo": "auth requisite pam_deny.so\nauth [success=bad default=bad ignore=ok] pam_succeed_if.so user = x\n"}, false, nil},
+	} {
+		r, err := WalkStack(pamFiles(c.files), "sudo", false)
+		if !errors.Is(err, c.err) || (c.err == nil && r.NoPassword != c.counted) {
+			t.Errorf("%s: counted %v err %v, want %v / %v", c.name, r.NoPassword, err, c.counted, c.err)
+		}
+	}
+}
+
+// Two default= in one bracket: the first wins.
+func TestPamFirstDefaultWins(t *testing.T) {
+	s, f, ign, err := parseControl("[success=ok default=die default=ignore]")
+	if err != nil || s.kind != actOK || len(f) != 1 || f[0].kind != actDie || ign.kind != actDie {
+		t.Errorf("%+v %+v %+v %v", s, f, ign, err)
 	}
 }
