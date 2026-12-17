@@ -372,15 +372,29 @@ func TestResultsAreOrderedByTheHelpersGeneration(t *testing.T) {
 }
 
 // The helper's numbers start again with each connection to it: a later
-// connection's answers are later.
+// connection's answers are later, and an answer is ordered by the
+// connection it came on, not the one in use when it is applied.
 func TestGenerationsStartAgainWithANewConnection(t *testing.T) {
 	lr := newAdminRuns()
-	lr.epoch = 1
-	lr.applyAdmin(adminMsgGen(50, runhelper.AdminAdmin, "group:docker"))
-	lr.epoch = 2
-	lr.applyAdmin(adminMsgGen(1, runhelper.AdminClear))
+	lr.applyAdminFrom(adminMsgGen(50, runhelper.AdminAdmin, "group:docker"), 1)
+	lr.applyAdminFrom(adminMsgGen(1, runhelper.AdminClear), 2)
 	if lr.memberAdmin.Load() {
 		t.Error("a clear on a later connection did not lift it")
+	}
+	// The helper started again: its new admin is numbered 1, and a clear
+	// numbered 57 from the connection before, applied late, is older.
+	lr.applyAdminFrom(adminMsgGen(1, runhelper.AdminAdmin, "group:docker"), 3)
+	lr.applyAdminFrom(adminMsgGen(57, runhelper.AdminClear), 2)
+	if !lr.memberAdmin.Load() {
+		t.Error("a late clear from an earlier connection lifted a later admin")
+	}
+	// applyAdmin takes the epoch of the connection in use.
+	lr.mu.Lock()
+	lr.clientEpoch = 3
+	lr.mu.Unlock()
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminClear))
+	if lr.memberAdmin.Load() {
+		t.Error("a later clear on the connection in use did not lift it")
 	}
 }
 

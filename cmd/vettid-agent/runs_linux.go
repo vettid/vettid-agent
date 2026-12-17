@@ -82,6 +82,10 @@ type runRequest struct {
 
 // runOutcome is what a run came to, each part kept apart.
 type runOutcome struct {
+	// epoch is the helper connection the run's messages came on: an
+	// `admin` among them is ordered by it, not by the connection in use
+	// when it is applied.
+	epoch    uint64
 	Slot     int
 	Started  bool
 	Exited   bool
@@ -138,6 +142,7 @@ type linuxRuns struct {
 	adminInForce bool
 	adminOrd     adminOrder
 	epoch        uint64
+	clientEpoch  uint64 // the epoch of client
 
 	mu       sync.Mutex
 	svcAdmin []string // the service's own accounts' reasons, from the newest result
@@ -223,12 +228,19 @@ const (
 // complete and clear) lifts the member's flag. The service's accounts'
 // reasons are kept from any result that carries them.
 func (lr *linuxRuns) applyAdmin(m runhelper.Message) {
+	lr.mu.Lock()
+	epoch := lr.clientEpoch
+	lr.mu.Unlock()
+	lr.applyAdminFrom(m, epoch)
+}
+
+// applyAdminFrom applies an `admin` answer that came on the helper
+// connection of the given epoch.
+func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 	lr.applyMu.Lock()
 	defer lr.applyMu.Unlock()
 	defer lr.signalChecked()
-	lr.mu.Lock()
-	ord := adminOrder{epoch: lr.epoch, gen: m.Gen}
-	lr.mu.Unlock()
+	ord := adminOrder{epoch: epoch, gen: m.Gen}
 	var svc []string
 	member := false
 	for _, r := range m.Reasons {
@@ -321,7 +333,7 @@ const adminWait = admincheck.Overall + 5*time.Second
 
 // askHelper sends `check` and applies the answer.
 func (lr *linuxRuns) askHelper(ctx context.Context) (runhelper.Message, error) {
-	cl, err := lr.helper(ctx)
+	cl, epoch, err := lr.helperEpoch(ctx)
 	if err != nil {
 		return runhelper.Message{}, err
 	}
@@ -340,7 +352,7 @@ func (lr *linuxRuns) askHelper(ctx context.Context) (runhelper.Message, error) {
 		if m.Type != runhelper.TypeAdmin {
 			continue
 		}
-		lr.applyAdmin(m)
+		lr.applyAdminFrom(m, epoch)
 		return m, nil
 	}
 }
@@ -515,12 +527,18 @@ func (lr *linuxRuns) slotLines() []string {
 // helper returns the connection to the helper, a new one if there is none
 // or it has ended.
 func (lr *linuxRuns) helper(ctx context.Context) (*runhelper.Client, error) {
+	c, _, err := lr.helperEpoch(ctx)
+	return c, err
+}
+
+// helperEpoch is helper, with the epoch of the connection it gives.
+func (lr *linuxRuns) helperEpoch(ctx context.Context) (*runhelper.Client, uint64, error) {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 	if lr.client != nil {
 		// A connection that has ended is replaced.
 		if lr.client.Alive() {
-			return lr.client, nil
+			return lr.client, lr.clientEpoch, nil
 		}
 		lr.client = nil
 	}
@@ -533,21 +551,21 @@ func (lr *linuxRuns) helper(ctx context.Context) (*runhelper.Client, error) {
 		switch {
 		case errors.As(err, &se):
 			if text, ok := textHelperCodes[se.Code]; ok {
-				return nil, errors.New(strings.ToUpper(text[:1]) + text[1:] + ".")
+				return nil, 0, errors.New(strings.ToUpper(text[:1]) + text[1:] + ".")
 			}
 		case lr.limit(lr.n):
 			lr.limited = true
-			return nil, errors.New(textHelperLimit)
+			return nil, 0, errors.New(textHelperLimit)
 		}
 		lr.limited = false
-		return nil, fmt.Errorf("the run helper can't be reached: %w", err)
+		return nil, 0, fmt.Errorf("the run helper can't be reached: %w", err)
 	}
 	lr.limited = false
-	lr.client = c
+	lr.client, lr.clientEpoch = c, lr.epoch
 	for s := 1; s <= 2; s++ {
 		lr.out[s] = c.SlotState(s)
 	}
-	return c, nil
+	return c, lr.clientEpoch, nil
 }
 
 // takeSlot picks a free slot: not busy here and not out of use.
@@ -585,10 +603,11 @@ func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) (o r
 		return runOutcome{Err: fmt.Errorf("the program: %w", err)}
 	}
 	defer prog.Close()
-	cl, err := lr.helper(ctx)
+	cl, epoch, err := lr.helperEpoch(ctx)
 	if err != nil {
 		return runOutcome{Err: err}
 	}
+	o.epoch = epoch
 	slot := lr.takeSlot()
 	if slot == 0 {
 		return runOutcome{Err: errors.New(textSlotsBusy)}
@@ -831,7 +850,7 @@ func (lr *linuxRuns) converse(ctx context.Context, run helperRun, dir string, ti
 			case runhelper.TypeAdmin:
 				// The result is kept for every tool; a result other than
 				// clear is followed by an error (member_is_admin).
-				lr.applyAdmin(m)
+				lr.applyAdminFrom(m, o.epoch)
 				adminResult = m.Result
 			case runhelper.TypeCwd:
 				// The folder the helper holds must be the one this run's
