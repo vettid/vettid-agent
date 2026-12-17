@@ -1,0 +1,217 @@
+package admincheck
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func pamFiles(m map[string]string) PamFiles {
+	return func(name string) (string, bool, error) {
+		t, ok := m[name]
+		return t, ok, nil
+	}
+}
+
+// The stock stacks of the measured distributions (§13): none counts.
+const (
+	debianCommonAuth = `
+# here are the per-package modules (the "Primary" block)
+auth	[success=1 default=ignore]	pam_unix.so nullok
+# here's the fallback if no module succeeds
+auth	requisite			pam_deny.so
+# prime the stack with a positive return value if there isn't one already;
+# this avoids us returning an error just because nothing sets a success code
+# since the modules above will each just jump around
+auth	required			pam_permit.so
+# and here are more per-package modules (the "Additional" block)
+auth	optional			pam_cap.so
+`
+	debianSudo       = "#%PAM-1.0\nsession    required   pam_env.so readenv=1 user_readenv=0\n@include common-auth\n@include common-account\n@include common-session-noninteractive\n"
+	ubuntuSu         = "auth       sufficient pam_rootok.so\nsession       required   pam_env.so readenv=1\n@include common-auth\n@include common-account\n"
+	fedoraSystemAuth = `
+auth        required                                     pam_env.so
+auth        required                                     pam_faildelay.so delay=2000000
+auth        [default=1 ignore=ignore success=ok]         pam_usertype.so isregular
+auth        [default=1 ignore=ignore success=ok]         pam_localuser.so
+auth        sufficient                                   pam_unix.so nullok
+auth        [default=1 ignore=ignore success=ok]         pam_usertype.so isregular
+auth        sufficient                                   pam_sss.so forward_pass
+auth        required                                     pam_deny.so
+account     required                                     pam_unix.so
+`
+	fedoraSudo     = "auth       include      system-auth\naccount    include      system-auth\n"
+	archSystemAuth = `
+auth       required                    pam_faillock.so      preauth
+auth       [success=2 default=ignore]  pam_unix.so          try_first_pass nullok
+-auth      [success=1 default=ignore]  pam_systemd_home.so
+auth       [default=die]               pam_faillock.so      authfail
+auth       optional                    pam_permit.so
+auth       required                    pam_env.so
+auth       required                    pam_faillock.so      authsucc
+`
+	archSudo = "auth       include    system-auth\n"
+	other    = "auth required pam_deny.so\n"
+)
+
+func stock(m map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func TestStockStacksDoNotCount(t *testing.T) {
+	for name, files := range map[string]map[string]string{
+		"debian": {"sudo": debianSudo, "su": ubuntuSu, "common-auth": debianCommonAuth, "common-account": "account required pam_permit.so\n", "common-session-noninteractive": "session required pam_permit.so\n"},
+		"fedora": {"sudo": fedoraSudo, "system-auth": fedoraSystemAuth},
+		"arch":   {"sudo": archSudo, "system-auth": archSystemAuth},
+	} {
+		for _, svc := range []string{"sudo", "su"} {
+			if _, ok := files[svc]; !ok {
+				continue
+			}
+			r, err := WalkStack(pamFiles(files), svc, false)
+			if err != nil || r.NoPassword {
+				t.Errorf("%s %s: %+v %v", name, svc, r, err)
+			}
+			if !r.Nullok && name != "arch" && name != "fedora" {
+				t.Errorf("%s %s: nullok not seen", name, svc)
+			}
+		}
+	}
+	// The Debian stack, as polkit would run it, is no different.
+	r, err := WalkStack(pamFiles(map[string]string{"polkit-1": "@include common-auth\n", "common-auth": debianCommonAuth}), "polkit-1", true)
+	if err != nil || r.NoPassword {
+		t.Errorf("%+v %v", r, err)
+	}
+}
+
+func TestStacksThatSkipThePassword(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		svc     string
+		files   map[string]string
+		rootok  bool
+		counted bool
+	}{
+		{"pam_permit sufficient first", "sudo", map[string]string{"sudo": "auth sufficient pam_permit.so\n@include common-auth\n", "common-auth": debianCommonAuth}, false, true},
+		{"pam_permit alone", "sudo", map[string]string{"sudo": "auth required pam_permit.so\n"}, false, true},
+		{"pam_deny alone", "sudo", map[string]string{"sudo": "auth required pam_deny.so\n"}, false, false},
+		{"pam_wheel trust", "su", map[string]string{"su": "auth sufficient pam_wheel.so trust use_uid\n@include common-auth\n", "common-auth": debianCommonAuth}, false, true},
+		{"pam_succeed_if sufficient", "su", map[string]string{"su": "auth sufficient pam_succeed_if.so user ingroup wheel\nauth required pam_deny.so\n"}, false, true},
+		{"pam_ssh_agent_auth sufficient", "sudo", map[string]string{"sudo": "auth sufficient pam_ssh_agent_auth.so file=/etc/security/authorized_keys\nauth required pam_unix.so\n"}, false, true},
+		{"pam_u2f userpresence=0", "sudo", map[string]string{"sudo": "auth sufficient pam_u2f.so userpresence=0\nauth required pam_unix.so\n"}, false, true},
+		{"pam_u2f nouserok", "sudo", map[string]string{"sudo": "auth sufficient pam_u2f.so nouserok\nauth required pam_unix.so\n"}, false, true},
+		{"pam_u2f plain", "sudo", map[string]string{"sudo": "auth sufficient pam_u2f.so\nauth required pam_unix.so\n"}, false, false},
+		{"pam_rootok in sudo", "sudo", map[string]string{"sudo": "auth sufficient pam_rootok.so\nauth required pam_unix.so\n"}, false, false},
+		{"pam_rootok in polkit-1", "polkit-1", map[string]string{"polkit-1": "auth sufficient pam_rootok.so\nauth required pam_unix.so\n"}, true, true},
+		{"only a decider", "sudo", map[string]string{"sudo": "auth required pam_unix.so\n"}, false, false},
+		{"decider or permit by control", "sudo", map[string]string{"sudo": "auth [success=ok default=ignore] pam_unix.so\nauth required pam_permit.so\n"}, false, true},
+		{"permit after a jump over deny", "sudo", map[string]string{"sudo": "auth [success=1 default=ignore] pam_succeed_if.so user = x\nauth requisite pam_deny.so\nauth required pam_permit.so\n"}, false, true},
+		{"a substack that skips", "sudo", map[string]string{"sudo": "auth substack inner\n", "inner": "auth sufficient pam_permit.so\n"}, false, true},
+		{"a substack that asks", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_deny.so\n", "inner": "auth required pam_unix.so\n"}, false, false},
+		{"done inside a substack ends only it", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_unix.so\n", "inner": "auth sufficient pam_permit.so\n"}, false, false},
+		{"a required failure after a sufficient is not undone", "sudo", map[string]string{"sudo": "auth required pam_deny.so\nauth sufficient pam_permit.so\n"}, false, false},
+		{"include inlines the lines", "sudo", map[string]string{"sudo": "auth include inner\nauth required pam_deny.so\n", "inner": "auth sufficient pam_permit.so\n"}, false, true},
+		{"optional pam_permit alone", "sudo", map[string]string{"sudo": "auth optional pam_permit.so\n"}, false, true},
+		{"a dash module may be missing", "sudo", map[string]string{"sudo": "-auth [success=1 default=ignore] pam_systemd_home.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n"}, false, false},
+	} {
+		r, err := WalkStack(pamFiles(c.files), c.svc, c.rootok)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if r.NoPassword != c.counted {
+			t.Errorf("%s: counted %v, want %v", c.name, r.NoPassword, c.counted)
+		}
+	}
+}
+
+func TestPamUnknownAndBrokenFailClosed(t *testing.T) {
+	r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required pam_unix.so\nauth required pam_google_authenticator.so\n"}), "sudo", false)
+	if err == nil || r.Unknown != "pam_google_authenticator" {
+		t.Errorf("%+v %v", r, err)
+	}
+	// An unknown module no path reaches is still told.
+	r, err = WalkStack(pamFiles(map[string]string{"sudo": "auth requisite pam_deny.so\nauth required pam_mystery.so\n"}), "sudo", false)
+	if err == nil || r.Unknown != "pam_mystery" {
+		t.Errorf("unreachable: %+v %v", r, err)
+	}
+	for name, files := range map[string]map[string]string{
+		"a missing include":   {"sudo": "auth include nothere\n"},
+		"a loop":              {"sudo": "auth include sudo\n"},
+		"an absolute include": {"sudo": "auth include /etc/pam.d/x\n"},
+		"a short line":        {"sudo": "auth required\n"},
+		"a bad type":          {"sudo": "wat required pam_unix.so\n"},
+		"a bad control":       {"sudo": "auth maybe pam_unix.so\n"},
+		"a bad bracket":       {"sudo": "auth [success=1 default=ignore pam_unix.so\n"},
+		"a bad action":        {"sudo": "auth [success=jump default=ignore] pam_unix.so\n"},
+		"a bad value":         {"sudo": "auth [nonsense=ok] pam_unix.so\n"},
+	} {
+		if _, err := WalkStack(pamFiles(files), "sudo", false); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestPamTimestampIsWalkedAsFailingAndReported(t *testing.T) {
+	r, err := WalkStack(pamFiles(map[string]string{"x": "auth sufficient pam_timestamp.so timestamp_timeout=300\nauth include system-auth\n", "system-auth": fedoraSystemAuth}), "x", false)
+	if err != nil || r.NoPassword || !r.Timestamp {
+		t.Errorf("%+v %v", r, err)
+	}
+}
+
+func TestPamControlsTable(t *testing.T) {
+	cases := map[string]struct {
+		succ action
+		fail []action
+	}{
+		"required":                   {action{kind: actOK}, []action{{kind: actBad}}},
+		"requisite":                  {action{kind: actOK}, []action{{kind: actDie}}},
+		"sufficient":                 {action{kind: actDone}, []action{{kind: actIgnore}}},
+		"optional":                   {action{kind: actOK}, []action{{kind: actIgnore}}},
+		"[success=2 default=ignore]": {action{kind: actJump, n: 2}, []action{{kind: actIgnore}}},
+		"[default=die]":              {action{kind: actDie}, []action{{kind: actDie}}},
+		"[default=bad]":              {action{kind: actBad}, []action{{kind: actBad}}},
+		"[success=ok auth_err=die default=ignore]": {action{kind: actOK}, []action{{kind: actDie}, {kind: actIgnore}}},
+		"[default=1 ignore=ignore success=ok]":     {action{kind: actOK}, []action{{kind: actIgnore}, {kind: actJump, n: 1}}},
+	}
+	for in, want := range cases {
+		s, f, err := parseControl(in)
+		if err != nil || s != want.succ || !reflect.DeepEqual(f, want.fail) {
+			t.Errorf("%s: %+v %+v %v", in, s, f, err)
+		}
+	}
+}
+
+// The module lists of §11.1 live in the code; this is the test that
+// pins them.
+func TestPamModuleClasses(t *testing.T) {
+	want := map[string]moduleClass{
+		"pam_permit": classPermit, "pam_deny": classDeny, "pam_rootok": classRootok, "pam_timestamp": classTimestamp,
+		"pam_unix": classDecider, "pam_sss": classDecider, "pam_systemd_home": classDecider, "pam_fprintd": classDecider, "pam_u2f": classDecider,
+	}
+	for _, m := range []string{"pam_env", "pam_faildelay", "pam_faillock", "pam_usertype", "pam_localuser", "pam_cap", "pam_gnome_keyring", "pam_kwallet5", "pam_ecryptfs", "pam_succeed_if", "pam_wheel", "pam_ssh_agent_auth"} {
+		want[m] = classBoth
+	}
+	if !reflect.DeepEqual(moduleClasses, want) {
+		t.Errorf("%v", moduleClasses)
+	}
+}
+
+func TestParsePamDetails(t *testing.T) {
+	// A continuation line, a comment, a quoted bracket value and "account"
+	// lines (not read).
+	lines, err := ParsePam("# c\nauth  required \\\n   pam_unix.so  nullok  # trailing?\naccount required pam_unix.so\nauth [success=1 default=ignore] /lib/security/pam_succeed_if.so user = \"a b\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 || lines[0].Module != "pam_unix" || lines[1].Module != "pam_succeed_if" {
+		t.Errorf("%+v", lines)
+	}
+	if !strings.Contains(strings.Join(lines[0].Args, " "), "nullok") {
+		t.Errorf("%+v", lines[0].Args)
+	}
+}

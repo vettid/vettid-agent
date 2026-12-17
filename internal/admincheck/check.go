@@ -1,0 +1,790 @@
+package admincheck
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"path"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// The administrator check of the run helper (AGENT-LINUX-RUNTIME §11.1,
+// §11.2, §11.3 and §11.5), without the system bus: no polkit and no logind
+// (those come from the policy checker's result file, a later part; the
+// seam is Config.External). Everything it reads or runs goes through Sys,
+// so the logic is tested with fixtures and the real reads in the root
+// tests.
+
+// Sys is what the checks touch. Every method that reads a file judges its
+// path as §11.1 asks: links resolved, and the file and every folder above
+// it root-owned and not writable by the member or by every user.
+type Sys interface {
+	// Input reads a file the checks rely on, up to max bytes, with the
+	// owner and mode of the file and of every folder on its resolved path
+	// (the chain, judged by ChainChangeable). A file that is not there is
+	// fs.ErrNotExist.
+	Input(path string, max int) (data []byte, chain []FileInfo, err error)
+	// InputDir lists a folder the checks rely on, with its chain.
+	InputDir(path string) (names []string, chain []FileInfo, err error)
+	// Chain is the chain of path, or of its nearest folder that exists.
+	Chain(path string) ([]FileInfo, error)
+	// Stat is the owner and mode of path, links followed; absent is
+	// fs.ErrNotExist.
+	Stat(path string) (FileInfo, error)
+	// FindSetuid gives the resolved paths of the setuid programs with
+	// these names in the folders of §11.2, each once.
+	FindSetuid(names []string) ([]string, error)
+	// CheckRoot is §6's folder checks on path (a root-owned file in
+	// root-owned folders no other account can change).
+	CheckRoot(path string) error
+	// Exec runs a program by its absolute path with only LC_ALL=C and
+	// PATH=/usr/bin:/bin, standard input from /dev/null, at most 4 s and
+	// 1 MiB of output (inside ctx).
+	Exec(ctx context.Context, program string, args []string) (ExecResult, error)
+	// Probe makes the access probes of §11.5 as the member.
+	Probe(ctx context.Context, who Subject, targets []ProbeTarget) []ProbeResult
+}
+
+// FileInfo is a file's owner and mode.
+type FileInfo struct {
+	UID, GID uint32
+	Mode     uint32 // the permission bits, setuid, setgid and sticky
+}
+
+// ExecResult is a finished program.
+type ExecResult struct {
+	Stdout, Stderr string
+	Code           int
+	TimedOut       bool
+	TooLong        bool
+}
+
+// ProbeTarget is a root service's socket or a root-only file the member
+// must not reach.
+type ProbeTarget struct {
+	Name   string // the service's name for a reason
+	Path   string
+	Socket bool // a socket to connect to; else a file to open for reading
+}
+
+// ProbeStatus is what a probe found.
+type ProbeStatus int
+
+// The statuses: reached, not reachable, or could not be judged (a timeout,
+// a denial the file's owner, mode and access list would not make, an error).
+const (
+	ProbeNo ProbeStatus = iota
+	ProbeReached
+	ProbeCouldNot
+)
+
+// ProbeResult is one probe's answer.
+type ProbeResult struct {
+	Target   ProbeTarget
+	Status   ProbeStatus
+	Resolved string // the path with its links resolved
+}
+
+// External is a part of the check that is not made here, from a file the
+// policy checker writes (§11.4): reasons and not-checked words already in
+// their code form. A helper that has none passes nil; a missing, stale or
+// unreadable result is then that part's to report as not checked.
+type External func(ctx context.Context) ExternalResult
+
+// ExternalResult is what External gives.
+type ExternalResult struct {
+	Admin, NotChecked, Reported []string
+}
+
+// Config is one check's inputs.
+type Config struct {
+	Sys Sys
+	// MemberUID is the member's; Service are the connector's and the
+	// runners' uids (§11.3, "held to more").
+	MemberUID uint32
+	Service   []uint32
+	// Refusing is the list of refusing groups (the channel's).
+	Refusing []string
+	// Report collects the reported settings too (install and the elevated
+	// status); a run start asks only what refuses.
+	Report   bool
+	External External
+}
+
+// Bounds of §11.3 and §11.2.
+const (
+	// Overall is the checks' whole time; each sudo call's 4 s is inside it.
+	Overall = 10 * time.Second
+	// RetryAfter is the least time between two checks after one could not
+	// be completed (chosen in §11.3).
+	RetryAfter = time.Minute
+)
+
+const (
+	nobodyUID  = 65534
+	maxInput   = 8 << 20
+	pamMaxName = 64
+)
+
+var sudoDirsNames = []string{"sudo", "sudo.ws", "sudo-rs"}
+
+var pamServices = []string{"sudo", "sudo-i", "su", "su-l", "doas", "polkit-1"}
+
+var consoleAppRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// Run makes the checks of §11.1 that need no bus, under Overall.
+func (cf Config) Run(ctx context.Context) Outcome {
+	ctx, cancel := context.WithTimeout(ctx, Overall)
+	defer cancel()
+	k := &checkRun{cf: cf, c: &Collector{}}
+	k.all(ctx)
+	if ctx.Err() != nil {
+		k.c.NotChecked(NTimeout, "")
+	}
+	out := k.c.Outcome()
+	if !cf.Report {
+		out.Reported = nil
+	}
+	return out
+}
+
+// MemberAdmin says whether an outcome is admin for the member: a reason
+// other than the service accounts' own.
+func (o Outcome) MemberAdmin() bool {
+	if o.Result != OutAdmin {
+		return false
+	}
+	for _, r := range o.Reasons {
+		if !ServiceReason(r) {
+			return true
+		}
+	}
+	return false
+}
+
+type checkRun struct {
+	cf  Config
+	c   *Collector
+	acc *Accounts
+	// facts gathered for the empty-password judgment
+	member     Subject
+	rules      []*Rules
+	doas       []DoasRule
+	sudoJudge  sudoJudge
+	sawNullok  bool
+	bin        *sudoBin // the sudo whose rules were read
+	pending    []pendingChain
+	shadow     map[string][]string
+	haveShadow bool
+}
+
+// ChainChangeable says whether the subject can change what a chain
+// describes: a file or folder that is not root's, or that the subject or
+// every user can write (§11.1, "an input the checks read that the member
+// can change"; polkit's own account for its rules folders comes with the
+// polkit part).
+func ChainChangeable(s Subject, chain []FileInfo) bool {
+	for _, fi := range chain {
+		if fi.UID != 0 || canWrite(s, fi) {
+			return true
+		}
+	}
+	return false
+}
+
+type pendingChain struct {
+	class string
+	chain []FileInfo
+}
+
+// judge records that class's chain was read: judged now, or when the
+// member is known (the first files read are the account files).
+func (k *checkRun) judge(class string, chain []FileInfo) {
+	if k.acc == nil {
+		k.pending = append(k.pending, pendingChain{class, chain})
+		return
+	}
+	if ChainChangeable(k.member, chain) {
+		k.c.Admin(RInputChangeable, class)
+	}
+}
+
+func (k *checkRun) input(class, p string, max int) ([]byte, bool) {
+	data, chain, err := k.cf.Sys.Input(p, max)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, false
+	case err != nil:
+		k.c.NotChecked(NUnreadable, class)
+		return nil, false
+	}
+	k.judge(class, chain)
+	return data, true
+}
+
+func (k *checkRun) all(ctx context.Context) {
+	cf := k.cf
+	if cf.MemberUID == 0 {
+		k.c.Admin(RUIDZero, "")
+		return
+	}
+	if cf.MemberUID == nobodyUID {
+		k.c.Admin(RUIDOverflow, "")
+		return
+	}
+	pw, ok1 := k.input("passwd", "/etc/passwd", maxInput)
+	gr, ok2 := k.input("group", "/etc/group", maxInput)
+	if !ok1 || !ok2 {
+		// Either file is always there; one that is not is not judged.
+		k.c.NotChecked(NUnreadable, "accounts")
+		return
+	}
+	acc, err := ParseAccounts(string(pw), string(gr))
+	if err != nil {
+		k.c.NotChecked(NUnparsed, "accounts")
+		return
+	}
+	member, ok := acc.SubjectByUID(cf.MemberUID)
+	if !ok {
+		k.c.NotChecked(NGroups, "")
+		return
+	}
+	k.acc, k.member = acc, member
+	for _, p := range k.pending {
+		k.judge(p.class, p.chain)
+	}
+	k.pending = nil
+	k.groups()
+	k.usrLocal()
+	k.shadowFile()
+	if ctx.Err() != nil {
+		return
+	}
+	k.sudo(ctx)
+	k.doasRules()
+	k.pam()
+	if ctx.Err() != nil {
+		return
+	}
+	k.emptyPasswords()
+	k.serviceAccounts(ctx)
+	k.probes(ctx)
+	if cf.External != nil {
+		ex := cf.External(ctx)
+		for _, r := range ex.Admin {
+			k.c.addTo(&k.c.admin, r)
+		}
+		for _, r := range ex.NotChecked {
+			k.c.addTo(&k.c.notChecked, r)
+		}
+		for _, r := range ex.Reported {
+			k.c.addTo(&k.c.reported, r)
+		}
+	}
+}
+
+// groups: the refusing groups, and the reported ones.
+func (k *checkRun) groups() {
+	if g := k.acc.RefusingGroup(k.member, k.cf.Refusing); g != "" {
+		k.c.Admin(RGroup, g)
+	}
+	for _, g := range k.member.Groups {
+		switch g {
+		case "adm":
+			k.c.Report("group", "adm")
+		case "systemd-journal":
+			k.c.Report("group", "systemd-journal")
+		case "video":
+			k.c.Report("group", "video")
+		case "tty":
+			k.c.Report("group", "tty")
+		}
+	}
+}
+
+// canWrite: the member can write a file with this owner and mode: it is
+// the owner, or holds the file's group with group write, or every user can
+// (sticky or not: fail closed).
+func canWrite(s Subject, fi FileInfo) bool {
+	switch {
+	case fi.Mode&0o002 != 0:
+		return true
+	case fi.UID == s.User.UID && fi.Mode&0o200 != 0:
+		return true
+	case fi.Mode&0o020 != 0 && s.InGID(fi.GID):
+		return true
+	}
+	return false
+}
+
+// usrLocal: /usr/local, /usr/local/bin and /usr/local/sbin the member can
+// write (the staff case of §11.1, decided from the folders' group and
+// mode).
+func (k *checkRun) usrLocal() {
+	for _, p := range []string{"/usr/local", "/usr/local/bin", "/usr/local/sbin"} {
+		fi, err := k.cf.Sys.Stat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			k.c.NotChecked(NInput, "usr_local")
+		case canWrite(k.member, fi):
+			k.c.Admin(RUsrLocalWritable, "")
+		}
+	}
+}
+
+func (k *checkRun) shadowFile() {
+	b, ok := k.input("shadow", "/etc/shadow", maxInput)
+	if !ok {
+		return
+	}
+	m, err := ParseShadow(string(b))
+	if err != nil {
+		k.c.NotChecked(NUnparsed, "shadow")
+		return
+	}
+	k.shadow, k.haveShadow = m, true
+}
+
+// resolveSudo finds the setuid sudos and, for each, runs `sudo -V`.
+type sudoBin struct {
+	path string
+	ver  Version
+}
+
+func (k *checkRun) sudo(ctx context.Context) {
+	sys := k.cf.Sys
+	if b, ok := k.input("sudo_conf", "/etc/sudo.conf", maxInput); ok {
+		JudgeSudoConf(string(b), k.c)
+	}
+	paths, err := sys.FindSetuid(sudoDirsNames)
+	if err != nil {
+		k.c.NotChecked(NInput, "sudo_path")
+		return
+	}
+	var bins []sudoBin
+	for _, p := range paths {
+		if err := sys.CheckRoot(p); err != nil {
+			k.c.NotChecked(NInput, "sudo_path")
+			continue
+		}
+		er, err := sys.Exec(ctx, p, []string{"-V"})
+		if bad := k.execFailed(er, err); bad {
+			continue
+		}
+		if er.Stderr != "" || er.Code != 0 {
+			k.c.NotChecked(NSudo, "v")
+			continue
+		}
+		v := ParseSudoV(er.Stdout)
+		if !v.Original {
+			k.c.NotChecked(NSudoImpl, v.Other)
+			continue
+		}
+		bins = append(bins, sudoBin{p, v})
+	}
+	if len(bins) == 0 {
+		return
+	}
+	if len(bins) > 1 {
+		// Two original sudos judge alike; the first one's view of the
+		// rules is read, the other's setuid file only has to be a good one.
+		bins = bins[:1]
+	}
+	b := bins[0]
+	k.bin = &b
+	k.sudoJudge = sudoJudge{f: Facts{Subject: k.member, DefaultTimeout: b.ver.TimeoutMinutes, DirChangeable: func(d string) (bool, error) {
+		ch, err := sys.Chain(d)
+		return err == nil && ChainChangeable(k.member, ch), err
+	}}, c: k.c}
+	// This host's view, for the member.
+	if ll, ok := k.listFor(ctx, b, k.member); ok {
+		k.sudoJudge.ll(ll)
+	}
+	// Every host's rules.
+	k.allHosts(ctx, b)
+}
+
+// execFailed reports an exec that did not finish, as "could not check".
+func (k *checkRun) execFailed(er ExecResult, err error) bool {
+	switch {
+	case err != nil && errors.Is(err, context.DeadlineExceeded), er.TimedOut:
+		k.c.NotChecked(NSudo, "timeout")
+	case er.TooLong:
+		k.c.NotChecked(NSudo, "output")
+	case err != nil:
+		k.c.NotChecked(NSudo, "run")
+	default:
+		return false
+	}
+	return true
+}
+
+// safeUserArg: a user name that can't be taken for an option.
+func safeUserArg(n string) bool { return n != "" && !strings.HasPrefix(n, "-") }
+
+func (k *checkRun) listFor(ctx context.Context, b sudoBin, s Subject) (*LL, bool) {
+	if !safeUserArg(s.User.Name) {
+		k.c.NotChecked(NUnparsed, "user_name")
+		return nil, false
+	}
+	er, err := k.cf.Sys.Exec(ctx, b.path, []string{"-ll", "-U", s.User.Name})
+	if k.execFailed(er, err) {
+		return nil, false
+	}
+	if er.Stderr != "" {
+		k.c.NotChecked(NSudo, "stderr")
+		return nil, false
+	}
+	ll, perr := ParseLL(er.Stdout)
+	switch {
+	case perr != nil:
+		k.c.NotChecked(NUnparsed, "sudo_ll")
+		return nil, false
+	case er.Code == 0, er.Code == 1 && ll.NotAllowed:
+		return ll, true
+	}
+	k.c.NotChecked(NSudo, "exit")
+	return nil, false
+}
+
+// siblingConvert is the cvtsudoers beside a sudo.
+func siblingConvert(sudo string) string {
+	dir, base := path.Dir(sudo), path.Base(sudo)
+	if base == "sudo.ws" {
+		return path.Join(dir, "cvtsudoers.ws")
+	}
+	return path.Join(dir, "cvtsudoers")
+}
+
+func (k *checkRun) allHosts(ctx context.Context, b sudoBin) {
+	sys := k.cf.Sys
+	cv := siblingConvert(b.path)
+	if err := sys.CheckRoot(cv); err != nil {
+		k.c.NotChecked(NSudoersHosts, "")
+		return
+	}
+	file := b.ver.SudoersPath
+	if file == "" {
+		file = "/etc/sudoers"
+	}
+	// The file is named: cvtsudoers reads standard input otherwise, which
+	// is /dev/null here and would read as no rules (chosen; not in the
+	// spec).
+	er, err := sys.Exec(ctx, cv, []string{"-f", "json", "-e", file})
+	if k.execFailed(er, err) {
+		return
+	}
+	if er.Stderr != "" || er.Code != 0 {
+		k.c.NotChecked(NSudoersHosts, "")
+		return
+	}
+	r, perr := ParseRulesJSON([]byte(er.Stdout))
+	if perr != nil {
+		k.c.NotChecked(NUnparsed, "sudoers_json")
+		return
+	}
+	k.rules = append(k.rules, r)
+	if err := r.judgeInto(&k.sudoJudge); err != nil {
+		k.c.NotChecked(NUnparsed, "sudoers_json")
+	}
+	k.sudoersInputs(file, 0)
+}
+
+const maxIncludeDepth = 32
+
+var includeRE = regexp.MustCompile(`^[#@]include(dir)?[ \t]+(.+)$`)
+
+// sudoersInputs reads the sudoers file and its includes as inputs.
+func (k *checkRun) sudoersInputs(file string, depth int) {
+	if depth > maxIncludeDepth {
+		k.c.NotChecked(NUnparsed, "sudoers_include")
+		return
+	}
+	b, ok := k.input("sudoers", file, maxInput)
+	if !ok {
+		return
+	}
+	for _, raw := range strings.Split(string(b), "\n") {
+		l := strings.TrimSpace(raw)
+		m := includeRE.FindStringSubmatch(l)
+		if m == nil {
+			continue
+		}
+		arg := strings.Trim(strings.TrimSpace(m[2]), `"`)
+		if strings.Contains(arg, "%") || arg == "" {
+			k.c.NotChecked(NUnparsed, "sudoers_include")
+			continue
+		}
+		if !strings.HasPrefix(arg, "/") {
+			arg = path.Join(path.Dir(file), arg)
+		}
+		if m[1] == "" {
+			k.sudoersInputs(arg, depth+1)
+			continue
+		}
+		names, ch, err := k.cf.Sys.InputDir(arg)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue
+		case err != nil:
+			k.c.NotChecked(NUnreadable, "sudoers")
+			continue
+		}
+		k.judge("sudoers", ch)
+		sort.Strings(names)
+		for _, n := range names {
+			if strings.Contains(n, ".") || strings.HasSuffix(n, "~") {
+				continue
+			}
+			k.sudoersInputs(path.Join(arg, n), depth+1)
+		}
+	}
+}
+
+func (k *checkRun) doasRules() {
+	sys := k.cf.Sys
+	found, err := sys.FindSetuid([]string{"doas"})
+	if err != nil {
+		k.c.NotChecked(NInput, "doas_path")
+		return
+	}
+	if len(found) == 0 {
+		return
+	}
+	for _, f := range []string{"/etc/doas.conf", "/usr/local/etc/doas.conf"} {
+		b, ok := k.input("doas", f, maxInput)
+		if !ok {
+			continue
+		}
+		rules, err := ParseDoas(string(b))
+		if err != nil {
+			k.c.NotChecked(NUnparsed, "doas")
+			continue
+		}
+		k.doas = append(k.doas, rules...)
+	}
+	for _, r := range k.doas {
+		if !r.Permit || !r.AppliesTo(k.member) {
+			continue
+		}
+		if r.Nopass {
+			k.c.Admin(RDoasNopass, "")
+		}
+		if r.Persist {
+			k.c.Report("doas_persist", "")
+		}
+	}
+}
+
+func (k *checkRun) pamFiles() PamFiles {
+	return func(name string) (string, bool, error) {
+		for _, dir := range []string{"/etc/pam.d", "/usr/lib/pam.d", "/usr/share/pam.d"} {
+			b, ch, err := k.cf.Sys.Input(dir+"/"+name, maxInput)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				continue
+			case err != nil:
+				return "", false, err
+			}
+			k.judge("pam", ch)
+			return string(b), true, nil
+		}
+		return "", false, nil
+	}
+}
+
+func (k *checkRun) pam() {
+	files := k.pamFiles()
+	services := slices.Clone(pamServices)
+	names, ch, err := k.cf.Sys.InputDir("/etc/security/console.apps")
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		k.c.NotChecked(NUnreadable, "console_apps")
+	default:
+		k.judge("console_apps", ch)
+		for _, n := range names {
+			if !consoleAppRE.MatchString(n) || len(n) > pamMaxName {
+				k.c.NotChecked(NUnparsed, "console_apps")
+				continue
+			}
+			k.input("console_apps", "/etc/security/console.apps/"+n, 1<<16)
+			if !slices.Contains(services, n) {
+				services = append(services, n)
+			}
+		}
+	}
+	for _, svc := range services {
+		top := svc
+		if _, found, err := files(svc); err != nil {
+			k.c.NotChecked(NUnreadable, "pam")
+			continue
+		} else if !found {
+			// A service with no file is judged by `other`; with none of
+			// that either there is no stack to count (chosen).
+			top = "other"
+			if _, found, err := files("other"); err != nil {
+				k.c.NotChecked(NUnreadable, "pam")
+				continue
+			} else if !found {
+				continue
+			}
+		}
+		res, err := WalkStack(files, top, svc == "polkit-1")
+		switch {
+		case res.Unknown != "":
+			k.c.NotChecked(NUnknownPam, res.Unknown)
+		case err != nil:
+			k.c.NotChecked(NUnparsed, "pam")
+		case res.NoPassword:
+			k.c.Admin(RPamNoPassword, svc)
+		}
+		if res.Timestamp {
+			k.c.Report("pam_timestamp", svc)
+		}
+		if res.Nullok && (svc == "su" || svc == "su-l" || svc == "sudo" || svc == "sudo-i") {
+			k.sawNullok = true
+		}
+	}
+}
+
+// emptyPasswords applies §11.1's empty-password rules.
+func (k *checkRun) emptyPasswords() {
+	empty := EmptyPasswords(k.acc, k.shadow)
+	if len(empty) == 0 {
+		return
+	}
+	if empty[k.member.User.Name] {
+		k.c.Admin(REmptyPassword, "member")
+	}
+	holders := func(s Subject) bool {
+		for _, r := range k.rules {
+			if ok, err := r.Holds(s); err == nil && ok {
+				return true
+			}
+		}
+		for _, r := range k.doas {
+			if r.Permit && r.AppliesTo(s) {
+				return true
+			}
+		}
+		return false
+	}
+	adminGroups := append(slices.Clone(k.cf.Refusing), "sudo", "wheel", "admin")
+	for _, u := range k.acc.Users {
+		if !empty[u.Name] || u.UID == k.member.User.UID {
+			continue
+		}
+		switch {
+		case u.Name == "root":
+			k.c.Admin(REmptyPassword, "root")
+			continue
+		case k.sudoJudge.targetpw:
+			k.c.Admin(REmptyPassword, "target")
+			continue
+		case k.sudoJudge.runaspw && (u.Name == k.sudoJudge.runasDefault || (k.sudoJudge.runasDefault == "" && u.UID == 0)):
+			k.c.Admin(REmptyPassword, "runas")
+			continue
+		}
+		s, ok := k.acc.SubjectByUID(u.UID)
+		if !ok {
+			// A uid with two names: both are judged by their own lines.
+			s = Subject{User: u, GIDs: k.acc.GIDs(u), Groups: k.acc.GroupNames(k.acc.GIDs(u))}
+		}
+		counts := u.UID == 0 || k.acc.RefusingGroup(s, k.cf.Refusing) != "" || holds(s, adminGroups) || holders(s)
+		if counts && k.sawNullok {
+			k.c.Admin(REmptyPassword, "other")
+		} else {
+			k.c.Report("empty_password_other", "")
+		}
+	}
+}
+
+func holds(s Subject, groups []string) bool {
+	for _, g := range s.Groups {
+		if slices.Contains(groups, g) {
+			return true
+		}
+	}
+	return false
+}
+
+// serviceAccounts: the connector's and the runners' accounts, held to more
+// (§11.3): any sudo or doas rule, or sudo, wheel, admin or a refusing
+// group.
+func (k *checkRun) serviceAccounts(ctx context.Context) {
+	if len(k.cf.Service) == 0 {
+		return
+	}
+	bin := k.bin
+	for _, uid := range k.cf.Service {
+		s, ok := k.acc.SubjectByUID(uid)
+		if !ok {
+			k.c.NotChecked(NGroups, "service")
+			continue
+		}
+		if holds(s, append(slices.Clone(k.cf.Refusing), "sudo", "wheel", "admin")) || s.InGID(0) {
+			k.c.Admin(RSvcGroup, "")
+		}
+		for _, r := range k.doas {
+			if r.Permit && r.AppliesTo(s) {
+				k.c.Admin(RSvcDoas, "")
+			}
+		}
+		for _, r := range k.rules {
+			if ok, err := r.Holds(s); err != nil {
+				k.c.NotChecked(NUnparsed, "sudoers_json")
+			} else if ok {
+				k.c.Admin(RSvcSudo, "")
+			}
+		}
+		if bin != nil {
+			if ll, ok := k.listFor(ctx, *bin, s); ok && !ll.NotAllowed && len(ll.Rules) > 0 {
+				k.c.Admin(RSvcSudo, "")
+			}
+		}
+	}
+}
+
+// socketTargets and fileTargets are the root services of §11.1.
+var probeTargets = []ProbeTarget{
+	{Name: "docker", Path: "/run/docker.sock", Socket: true},
+	{Name: "podman", Path: "/run/podman/podman.sock", Socket: true},
+	{Name: "containerd", Path: "/run/containerd/containerd.sock", Socket: true},
+	{Name: "lxd", Path: "/var/lib/lxd/unix.socket", Socket: true},
+	{Name: "lxd", Path: "/var/snap/lxd/common/lxd/unix.socket", Socket: true},
+	{Name: "incus", Path: "/var/lib/incus/unix.socket", Socket: true},
+	{Name: "kubernetes", Path: "/etc/kubernetes/admin.conf"},
+	{Name: "kubernetes", Path: "/etc/rancher/k3s/k3s.yaml"},
+}
+
+// knownSockets name a service by where its socket resolves to (so
+// /run/docker.sock pointing at Podman's is Podman's).
+var knownSockets = map[string]string{
+	"/run/docker.sock":                     "docker",
+	"/run/podman/podman.sock":              "podman",
+	"/run/containerd/containerd.sock":      "containerd",
+	"/var/lib/lxd/unix.socket":             "lxd",
+	"/var/snap/lxd/common/lxd/unix.socket": "lxd",
+	"/var/lib/incus/unix.socket":           "incus",
+}
+
+func (k *checkRun) probes(ctx context.Context) {
+	for _, r := range k.cf.Sys.Probe(ctx, k.member, probeTargets) {
+		name := r.Target.Name
+		if n, ok := knownSockets[r.Resolved]; ok && r.Target.Socket {
+			name = n
+		}
+		switch r.Status {
+		case ProbeReached:
+			k.c.Admin(RRootService, name)
+		case ProbeCouldNot:
+			k.c.NotChecked(NProbe, name)
+		}
+	}
+}
