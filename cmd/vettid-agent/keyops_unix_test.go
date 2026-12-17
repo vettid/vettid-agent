@@ -762,8 +762,8 @@ func TestForgetOldCopyWarningOnEveryEnding(t *testing.T) {
 			if c.name == "seal folder sync failure" {
 				// Its own sentence: the old file is unlinked, not linked twice.
 				named = "may come back"
-				if strings.Contains(text, "second hard link") || strings.Count(text, "overwritten") > 1 {
-					t.Errorf("%s, old held %v: the link text, or \"overwritten\" twice: %q", c.name, withOld, text)
+				if withOld && (!strings.Contains(text, "If another link or backup of the old credential exists, remove that copy too.") || strings.Count(text, "overwritten") > 1) {
+					t.Errorf("%s, old held %v: no word on another link or backup, or \"overwritten\" twice: %q", c.name, withOld, text)
 				}
 			}
 			remains := strings.Contains(text, named) && strings.Contains(text, "/etc/vettid-agent/work/data-key.cred")
