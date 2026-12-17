@@ -41,6 +41,7 @@ type PamLine struct {
 	Optional  bool // the type had a leading "-": the module may not be installed
 	succ      action
 	fail      []action
+	ign       action    // the action for a module that returns PAM_IGNORE
 	sub       []PamLine // a substack's lines, after expansion
 	rawModule string
 }
@@ -88,7 +89,7 @@ var failureValues = map[string]bool{
 	"user_unknown": true, "maxtries": true, "new_authtok_reqd": true, "acct_expired": true,
 	"session_err": true, "cred_unavail": true, "cred_expired": true, "cred_err": true,
 	"no_module_data": true, "conv_err": true, "authtok_err": true, "authtok_recover_err": true,
-	"authtok_lock_busy": true, "authtok_disable_aging": true, "try_again": true, "ignore": true,
+	"authtok_lock_busy": true, "authtok_disable_aging": true, "try_again": true,
 	"abort": true, "authtok_expired": true, "module_unknown": true, "bad_item": true,
 	"conv_again": true, "incomplete": true,
 }
@@ -114,51 +115,60 @@ func parseAction(s string) (action, error) {
 	return action{}, errPam
 }
 
-// parseControl gives the action for success and the actions a failure
-// may take (every value named other than success, and default).
-func parseControl(c string) (succ action, fail []action, err error) {
+// parseControl gives the action for success, the actions a failure may
+// take (every value named other than success and ignore, and default), and
+// the action for PAM_IGNORE: pam.conf(5)'s expansion of the four keywords
+// has ignore=ignore for required and requisite, and default=ignore for
+// sufficient and optional; in the bracket form it is the ignore value, else
+// default.
+func parseControl(c string) (succ action, fail []action, ign action, err error) {
 	switch c {
 	case "required":
-		return action{kind: actOK}, []action{{kind: actBad}}, nil
+		return action{kind: actOK}, []action{{kind: actBad}}, action{kind: actIgnore}, nil
 	case "requisite":
-		return action{kind: actOK}, []action{{kind: actDie}}, nil
+		return action{kind: actOK}, []action{{kind: actDie}}, action{kind: actIgnore}, nil
 	case "sufficient":
-		return action{kind: actDone}, []action{{kind: actIgnore}}, nil
+		return action{kind: actDone}, []action{{kind: actIgnore}}, action{kind: actIgnore}, nil
 	case "optional":
-		return action{kind: actOK}, []action{{kind: actIgnore}}, nil
+		return action{kind: actOK}, []action{{kind: actIgnore}}, action{kind: actIgnore}, nil
 	}
 	if !strings.HasPrefix(c, "[") || !strings.HasSuffix(c, "]") {
-		return action{}, nil, errPam
+		return action{}, nil, action{}, errPam
 	}
 	def := action{kind: actBad}
 	succ = def
-	haveSucc := false
+	haveSucc, haveIgn := false, false
 	var named []action
 	for _, kv := range strings.Fields(c[1 : len(c)-1]) {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
-			return action{}, nil, errPam
+			return action{}, nil, action{}, errPam
 		}
 		a, err := parseAction(v)
 		if err != nil {
-			return action{}, nil, err
+			return action{}, nil, action{}, err
 		}
 		switch {
 		case k == "default":
 			def = a
 		case k == "success":
 			succ, haveSucc = a, true
+		case k == "ignore":
+			ign, haveIgn = a, true
 		case failureValues[k]:
 			named = append(named, a)
 		default:
-			return action{}, nil, errPam
+			return action{}, nil, action{}, errPam
 		}
 	}
 	if !haveSucc {
 		succ = def
 	}
+	if !haveIgn {
+		ign = def
+	}
 	fail = append(named, def)
-	return succ, fail, nil
+	return succ, fail, ign, nil
 }
 
 // ParsePam reads the `auth` lines of one file.
@@ -208,9 +218,9 @@ func ParsePam(text string) ([]PamLine, error) {
 			// The substack's result is counted as one module's, with the
 			// actions of `required` (chosen; not in the spec: the manual
 			// says only that it counts as one module).
-			line.succ, line.fail, _ = parseControl("required")
+			line.succ, line.fail, line.ign, _ = parseControl("required")
 		default:
-			line.succ, line.fail, err = parseControl(f[1])
+			line.succ, line.fail, line.ign, err = parseControl(f[1])
 			if err != nil {
 				return nil, err
 			}
@@ -229,14 +239,29 @@ type PamFiles func(name string) (text string, found bool, err error)
 
 const maxPamDepth = 8
 
+// maxPamReads bounds the files and lines one service's include walk reads
+// in all: includes that fan out (each file naming several others) are
+// refused, not walked to the end, so the work is bounded whatever the files
+// say.
+const (
+	maxPamReads = 128
+	maxPamLines = 20000
+)
+
+// pamBudget is what is left of the include walk's work.
+type pamBudget struct{ reads, lines int }
+
 // expand reads a service's lines with each include inlined (a substack's
 // lines kept as a unit).
-func expand(files PamFiles, name string, depth int) ([]PamLine, error) {
+func expand(files PamFiles, name string, depth int, b *pamBudget) ([]PamLine, error) {
 	if depth > maxPamDepth {
 		return nil, fmt.Errorf("PAM includes nest too deep")
 	}
 	if name == "" || strings.Contains(name, "/") || strings.HasPrefix(name, ".") {
 		return nil, errPam
+	}
+	if b.reads++; b.reads > maxPamReads {
+		return nil, errPamWork
 	}
 	text, found, err := files(name)
 	if err != nil {
@@ -249,18 +274,21 @@ func expand(files PamFiles, name string, depth int) ([]PamLine, error) {
 	if err != nil {
 		return nil, err
 	}
+	if b.lines += len(lines); b.lines > maxPamLines {
+		return nil, errPamWork
+	}
 	var out []PamLine
 	for _, l := range lines {
 		if l.Include == "" {
 			out = append(out, l)
 			continue
 		}
-		sub, err := expand(files, l.Include, depth+1)
+		sub, err := expand(files, l.Include, depth+1, b)
 		if err != nil {
 			return nil, err
 		}
 		if l.Substack {
-			out = append(out, PamLine{Substack: true, sub: sub, Include: l.Include, succ: l.succ, fail: l.fail})
+			out = append(out, PamLine{Substack: true, sub: sub, Include: l.Include, succ: l.succ, fail: l.fail, ign: l.ign})
 			continue
 		}
 		out = append(out, sub...)
@@ -268,7 +296,10 @@ func expand(files PamFiles, name string, depth int) ([]PamLine, error) {
 	return out, nil
 }
 
-var errNoPamFile = errors.New("a PAM file is missing")
+var (
+	errNoPamFile = errors.New("a PAM file is missing")
+	errPamWork   = errors.New("the PAM includes are too many to walk")
+)
 
 // moduleClass is how the walk treats a module.
 type moduleClass int
@@ -336,15 +367,26 @@ type wstate struct {
 	status  int  // 0 unset, 1 success, 2 failure
 	neg     bool // the impression is negative: a bad or die came first (until a reset)
 	tainted bool
+	// saved[l] is the status and impression at the start of the substack of
+	// level l (1 set, 2 failure, 4 negative, 8 recorded), for its `reset`.
+	saved [maxPamDepth + 2]uint8
 }
 
 // WalkStack walks one service's stack. rootokSucceeds is true for
 // polkit-1 (pam_rootok counts as always succeeding there; elsewhere it
-// always fails for the member).
+// always fails for the member). A service with no `auth` line at all uses
+// the stack of `other`, as Linux-PAM does.
 func WalkStack(files PamFiles, service string, rootokSucceeds bool) (StackResult, error) {
-	lines, err := expand(files, service, 0)
+	b := &pamBudget{}
+	lines, err := expand(files, service, 0, b)
 	if err != nil {
 		return StackResult{}, err
+	}
+	if len(lines) == 0 && service != "other" {
+		lines, err = expand(files, "other", 0, b)
+		if err != nil {
+			return StackResult{}, err
+		}
 	}
 	res := StackResult{}
 	// Every line is looked at for modules the code does not know, whether
@@ -354,7 +396,7 @@ func WalkStack(files PamFiles, service string, rootokSucceeds bool) (StackResult
 		return res, fmt.Errorf("unknown PAM module")
 	}
 	w := &walker{service: service, res: &res}
-	outs, err := w.run(lines, rootokSucceeds, 0)
+	outs, err := w.run(flatten(lines), rootokSucceeds)
 	if err != nil {
 		return res, err
 	}
@@ -364,6 +406,43 @@ func WalkStack(files PamFiles, service string, rootokSucceeds bool) (StackResult
 		}
 	}
 	return res, nil
+}
+
+// flatLine is a line of the stack with a substack's lines inline: level is
+// how many substacks deep it is, end the index just after its block (the
+// substack it is in, or the whole stack).
+type flatLine struct {
+	PamLine
+	level int
+	end   int
+}
+
+// flatten puts the lines of every substack inline after the substack's own
+// line, which stays as a marker.
+func flatten(lines []PamLine) []flatLine {
+	var out []flatLine
+	var rec func(ls []PamLine, level int)
+	rec = func(ls []PamLine, level int) {
+		for _, l := range ls {
+			out = append(out, flatLine{PamLine: l, level: level})
+			if l.Substack {
+				first := len(out)
+				rec(l.sub, level+1)
+				for j := first; j < len(out); j++ {
+					if out[j].level == level+1 {
+						out[j].end = len(out)
+					}
+				}
+			}
+		}
+	}
+	rec(lines, 0)
+	for j := range out {
+		if out[j].level == 0 {
+			out[j].end = len(out)
+		}
+	}
+	return out
 }
 
 func scanModules(lines []PamLine, res *StackResult) {
@@ -397,17 +476,25 @@ func scanModules(lines []PamLine, res *StackResult) {
 	}
 }
 
-// run walks lines and returns the set of ways the stack can end.
-func (w *walker) run(lines []PamLine, rootokSucceeds bool, depth int) (map[outcome]bool, error) {
-	if depth > maxPamDepth {
-		return nil, errPam
-	}
+// run walks the flattened lines and returns the set of ways the stack can
+// end. A substack's lines are walked against the state of the lines
+// before it: its `done` and `die` end only the substack, and its `reset`
+// returns to the state at its start (the substack's own line is a marker,
+// with no result of its own).
+func (w *walker) run(lines []flatLine, rootokSucceeds bool) (map[outcome]bool, error) {
 	finals := map[outcome]bool{}
 	seen := map[wstate]bool{}
 	var step func(s wstate) error
 	finish := func(s wstate, forcedFail bool) {
 		ok := !forcedFail && s.status == 1
 		finals[outcome{success: ok, tainted: s.tainted}] = true
+	}
+	encode := func(status int, neg bool) uint8 {
+		v := uint8(8 | status)
+		if neg {
+			v |= 4
+		}
+		return v
 	}
 	step = func(s wstate) error {
 		if s.pc >= len(lines) {
@@ -419,57 +506,67 @@ func (w *walker) run(lines []PamLine, rootokSucceeds bool, depth int) (map[outco
 		}
 		seen[s] = true
 		l := lines[s.pc]
-		var mods []outcome // what the line's module may return
 		if l.Substack {
-			sub, err := w.run(l.sub, rootokSucceeds, depth+1)
-			if err != nil {
-				return err
+			ns := s
+			ns.pc++
+			if l.level+1 < len(ns.saved) {
+				ns.saved[l.level+1] = encode(s.status, s.neg)
 			}
-			for o := range sub {
-				mods = append(mods, o)
+			return step(ns)
+		}
+		type modResult struct{ success, ignore, tainted bool }
+		var mods []modResult // what the line's module may return
+		switch classOf(l.PamLine) {
+		case classPermit:
+			mods = []modResult{{success: true}}
+		case classDeny:
+			mods = []modResult{{success: false}}
+		case classRootok:
+			mods = []modResult{{success: rootokSucceeds}}
+		case classTimestamp:
+			mods = []modResult{{success: false}}
+		case classDecider:
+			mods = []modResult{{success: true, tainted: true}, {success: false}}
+			// pam_unix's authentication never returns PAM_IGNORE; the
+			// other modules that ask for a factor can (pam_sss with
+			// ignore_unknown_user, for one) (chosen; not in the spec).
+			if l.Module != "pam_unix" {
+				mods = append(mods, modResult{ignore: true})
 			}
-		} else {
-			switch classOf(l) {
-			case classPermit:
-				mods = []outcome{{success: true}}
-			case classDeny:
-				mods = []outcome{{success: false}}
-			case classRootok:
-				mods = []outcome{{success: rootokSucceeds}}
-			case classTimestamp:
-				mods = []outcome{{success: false}}
-			case classDecider:
-				mods = []outcome{{success: true, tainted: true}, {success: false}}
-			case classBoth:
-				mods = []outcome{{success: true}, {success: false}}
-			default:
-				if w.res.Unknown == "" {
-					w.res.Unknown = l.Module
-				}
-				return fmt.Errorf("unknown PAM module")
+		case classBoth:
+			mods = []modResult{{success: true}, {success: false}, {ignore: true}}
+		default:
+			if w.res.Unknown == "" {
+				w.res.Unknown = l.Module
 			}
+			return fmt.Errorf("unknown PAM module")
 		}
 		type next struct {
-			a  action
-			ok bool // the module result
-			t  bool
+			a   action
+			ok  bool // the module result
+			ign bool // the module returned PAM_IGNORE
+			t   bool
 		}
 		var nexts []next
 		for _, m := range mods {
-			if m.success {
-				nexts = append(nexts, next{l.succ, true, m.tainted})
-			} else {
+			switch {
+			case m.ignore:
+				nexts = append(nexts, next{l.ign, false, true, m.tainted})
+			case m.success:
+				nexts = append(nexts, next{l.succ, true, false, m.tainted})
+			default:
 				for _, a := range l.fail {
-					nexts = append(nexts, next{a, false, m.tainted})
+					nexts = append(nexts, next{a, false, false, m.tainted})
 				}
 			}
 		}
 		if l.Optional {
 			// The module may not be installed: the line is then skipped.
-			nexts = append(nexts, next{action{kind: actIgnore}, false, false})
+			nexts = append(nexts, next{action{kind: actIgnore}, false, false, false})
 		}
 		for _, n := range nexts {
-			ns := wstate{pc: s.pc + 1, status: s.status, neg: s.neg, tainted: s.tainted || n.t}
+			ns := s
+			ns.pc, ns.tainted = s.pc+1, s.tainted || n.t
 			result := 2
 			if n.ok {
 				result = 1
@@ -483,12 +580,22 @@ func (w *walker) run(lines []PamLine, rootokSucceeds bool, depth int) (map[outco
 			switch n.a.kind {
 			case actIgnore:
 			case actOK:
-				ns.status = okRule()
+				// A module that returned PAM_IGNORE leaves the status
+				// alone, whatever the action says (Linux-PAM).
+				if !n.ign {
+					ns.status = okRule()
+				}
 			case actDone:
-				ns.status = okRule()
+				if !n.ign {
+					ns.status = okRule()
+				}
 				if !ns.neg {
-					finish(ns, false)
-					continue
+					if l.level == 0 {
+						finish(ns, false)
+						continue
+					}
+					// Only the substack ends.
+					ns.pc = l.end
 				}
 				// Linux-PAM: with a negative impression `done` is only
 				// `ok`: the stack goes on, and a later `reset` can still
@@ -496,14 +603,25 @@ func (w *walker) run(lines []PamLine, rootokSucceeds bool, depth int) (map[outco
 			case actBad:
 				ns.status, ns.neg = 2, true
 			case actDie:
-				finish(wstate{status: 2, tainted: ns.tainted}, true)
-				continue
+				if l.level == 0 {
+					finish(wstate{status: 2, tainted: ns.tainted}, true)
+					continue
+				}
+				ns.status, ns.neg, ns.pc = 2, true, l.end
 			case actReset:
 				ns.status, ns.neg = 0, false
+				if l.level > 0 && l.level < len(ns.saved) && ns.saved[l.level]&8 != 0 {
+					v := ns.saved[l.level]
+					ns.status, ns.neg = int(v&3), v&4 != 0
+				}
 			case actJump:
 				// Linux-PAM's pam_authenticate leaves the impression and
-				// the status as they were and only skips modules.
+				// the status as they were and only skips modules; a jump
+				// does not leave the substack it is in.
 				ns.pc += n.a.n
+				if ns.pc > l.end {
+					ns.pc = l.end
+				}
 			}
 			if err := step(ns); err != nil {
 				return err

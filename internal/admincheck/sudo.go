@@ -602,8 +602,8 @@ func parseItem(raw json.RawMessage) (item, error) {
 
 // matches says whether a user list applies to the subject: the last item
 // that matches decides, so "ALL, !bob" leaves bob out. A netgroup or a
-// non-Unix group, which this build can't resolve, counts as a match
-// (§11.2: "one it can't resolve counts").
+// non-Unix group, which this build can't resolve, counts as a match, and
+// a negated one excludes nobody (§11.2: "one it can't resolve counts").
 func matches(list []json.RawMessage, s Subject) (bool, error) {
 	res := false
 	for _, raw := range list {
@@ -632,7 +632,11 @@ func matches(list []json.RawMessage, s Subject) (bool, error) {
 		case "usergid":
 			m = it.Number >= 0 && it.Number <= math.MaxUint32 && s.InGID(uint32(it.Number))
 		case "netgroup", "nonunixgroup":
-			m = true
+			// Unresolved: a positive one may include the subject, so it
+			// counts as a match; a negated one may not exclude it, so it
+			// does not apply (chosen; not in the spec: §11.2 says only that
+			// one it can't resolve counts).
+			m = !it.Negated
 		default:
 			return false, errUnclassified
 		}

@@ -200,22 +200,23 @@ func ParseShadow(s string) (map[string][]string, error) {
 	return m, err
 }
 
-// EmptyPasswords lists the accounts whose password field is empty (not
-// "!", "*", "!!" or a "!" before a hash, which lock it): from the shadow
-// line, or, for an account with no shadow line, from the passwd field.
-// An account whose shadow field appears twice counts if either is empty
-// (§11.1). shadow may be nil when the file is absent.
+// EmptyPasswords lists the accounts whose password is empty (not "!", "*",
+// "!!" or a "!" before a hash, which lock it), judged as pam_unix does: the
+// hash is the passwd field, except that when the field is "x" or "##name"
+// it is the shadow line's. An empty field counts wherever it is read: an
+// empty passwd field counts whatever the shadow file says, and a shadow
+// field that appears twice counts if either is empty (§11.1). shadow may be
+// nil when the file is absent.
 func EmptyPasswords(a *Accounts, shadow map[string][]string) map[string]bool {
 	empty := map[string]bool{}
 	for _, u := range a.Users {
-		fields, ok := shadow[u.Name]
-		if !ok {
-			if u.Password == "" {
+		if u.Password == "x" || u.Password == "##"+u.Name {
+			if slices.Contains(shadow[u.Name], "") {
 				empty[u.Name] = true
 			}
 			continue
 		}
-		if slices.Contains(fields, "") {
+		if u.Password == "" {
 			empty[u.Name] = true
 		}
 	}

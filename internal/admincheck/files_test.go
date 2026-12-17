@@ -182,6 +182,27 @@ func TestEmptyPasswords(t *testing.T) {
 	}
 }
 
+// pam_unix reads the shadow line only when the passwd field is "x" or
+// "##name"; an empty field counts wherever it is read.
+func TestEmptyPasswordsAreJudgedAsPamUnixReadsThem(t *testing.T) {
+	passwd := "alice::1000:1000:::\nbob:x:1001:1001:::\ncarol:##carol:1002:1002:::\ndave:$6$h:1003:1003:::\nerin:x:1004:1004:::\n"
+	a, err := ParseAccounts(passwd, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := ParseShadow("alice:$6$h:1\nbob::1\ncarol::1\ndave::1\nerin:$6$h:1\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := EmptyPasswords(a, sh)
+	want := map[string]bool{"alice": true, "bob": true, "carol": true, "dave": false, "erin": false}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: got %v, want %v", k, got[k], v)
+		}
+	}
+}
+
 func TestName(t *testing.T) {
 	for in, want := range map[string]string{
 		"pam_unix.so": "pam_unix", "Docker": "docker", "a b": "other", "": "other", "x/y": "other",

@@ -3,6 +3,7 @@ package admincheck
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"reflect"
 	"strings"
@@ -1020,5 +1021,79 @@ func TestResolvedHidden(t *testing.T) {
 	})
 	if !reflect.DeepEqual(got, []string{"/var/home", "/var/roothome"}) {
 		t.Errorf("%v", got)
+	}
+}
+
+// blockedSys is a Sys whose read of one file does not return until released.
+type blockedSys struct {
+	*fakeSys
+	path    string
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockedSys) Input(p string, max int) ([]byte, []FileInfo, error) {
+	if p == b.path {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		<-b.release
+	}
+	return b.fakeSys.Input(p, max)
+}
+
+// A read that does not return does not hold the check past its bound: the
+// caller gets not checked at the deadline, and every caller with it.
+func TestOverallBoundHoldsWhileAReadIsBlocked(t *testing.T) {
+	b := &blockedSys{fakeSys: baseSys(t), path: "/etc/shadow", entered: make(chan struct{}, 1), release: make(chan struct{})}
+	t.Cleanup(func() { close(b.release) })
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res := make(chan Outcome, 3)
+	for i := 0; i < 3; i++ {
+		go func() { res <- baseCfg(b).Run(ctx) }()
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case o := <-res:
+			if o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"timeout"}) {
+				t.Errorf("%+v", o)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the check did not return at its bound")
+		}
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("took %v", d)
+	}
+	select {
+	case <-b.entered:
+	default:
+		t.Error("the blocked read was never reached")
+	}
+}
+
+// Includes that fan out are refused by a total limit on the work, not
+// walked to the end.
+func TestPamIncludeWalkHasATotalWorkLimit(t *testing.T) {
+	files := map[string]string{}
+	// Each file includes the next level twice: 2^8 reads by depth 8.
+	for i := 0; i < 8; i++ {
+		files[fmt.Sprintf("l%d", i)] = fmt.Sprintf("auth include l%d\nauth include l%d\n", i+1, i+1)
+	}
+	files["l8"] = "auth required pam_deny.so\n"
+	reads := 0
+	f := func(name string) (string, bool, error) {
+		reads++
+		t, ok := files[name]
+		return t, ok, nil
+	}
+	if _, err := WalkStack(f, "l0", false); err == nil || !errors.Is(err, errPamWork) {
+		t.Errorf("a fan-out walked: %v", err)
+	}
+	if reads > maxPamReads+2 {
+		t.Errorf("%d reads", reads)
 	}
 }

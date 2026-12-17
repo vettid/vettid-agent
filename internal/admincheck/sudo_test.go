@@ -330,6 +330,9 @@ func TestRulesMatching(t *testing.T) {
 		{"a gid", `{"usergid":1002}`, true},
 		{"a netgroup counts", `{"netgroup":"anyone"}`, true},
 		{"a non-Unix group counts", `{"nonunixgroup":"x"}`, true},
+		{"a negated netgroup excludes nobody", `{"username":"ALL"},{"netgroup":"anyone","negated":true}`, true},
+		{"a negated non-Unix group excludes nobody", `{"username":"ALL"},{"nonunixgroup":"x","negated":true}`, true},
+		{"a negation alone selects nobody", `{"netgroup":"anyone","negated":true}`, false},
 	} {
 		r, err := ParseRulesJSON([]byte(rule(c.users)))
 		if err != nil {
@@ -414,6 +417,21 @@ func TestEntriesOutsideTheListAreNotChecked(t *testing.T) {
 		(&sudoJudge{f: facts(), c: col}).entry(entry{Name: n, Op: "=", Value: "x"})
 		if !reflect.DeepEqual(col.notChecked, []string{"unknown_entry:" + n}) {
 			t.Errorf("%s: %v", n, col.notChecked)
+		}
+	}
+}
+
+// The service accounts' check (Holds) treats an unresolved negated group as
+// excluding nobody too.
+func TestHoldsNegatedUnresolvedGroupsExcludeNobody(t *testing.T) {
+	s := Subject{User: User{Name: "svc", UID: 2000}}
+	for _, users := range []string{`{"username":"ALL"},{"netgroup":"x","negated":true}`, `{"username":"ALL"},{"nonunixgroup":"x","negated":true}`} {
+		r, err := ParseRulesJSON([]byte(`{"User_Specs":[{"User_List":[` + users + `],"Cmnd_Specs":[{"Options":[]}]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := r.Holds(s); err != nil || !ok {
+			t.Errorf("%s: %v %v", users, ok, err)
 		}
 	}
 }

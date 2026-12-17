@@ -173,11 +173,25 @@ func (cf Config) Run(ctx context.Context) Outcome {
 	ctx, cancel := context.WithTimeout(ctx, Overall)
 	defer cancel()
 	k := &checkRun{cf: cf, c: &Collector{}}
-	k.all(ctx)
-	if ctx.Err() != nil {
-		k.c.NotChecked(NTimeout, "")
+	// The checks run apart from the bound: at the deadline the caller gets
+	// not checked without waiting for a read that does not return (the
+	// work left behind is not looked at again).
+	done := make(chan Outcome, 1)
+	go func() {
+		k.all(ctx)
+		if ctx.Err() != nil {
+			k.c.NotChecked(NTimeout, "")
+		}
+		done <- k.c.Outcome()
+	}()
+	var out Outcome
+	select {
+	case out = <-done:
+	case <-ctx.Done():
+		late := &Collector{}
+		late.NotChecked(NTimeout, "")
+		out = late.Outcome()
 	}
-	out := k.c.Outcome()
 	if !cf.Report {
 		out.Reported = nil
 	}

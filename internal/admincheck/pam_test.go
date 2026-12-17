@@ -124,6 +124,24 @@ func TestStacksThatSkipThePassword(t *testing.T) {
 		{"a substack that skips", "sudo", map[string]string{"sudo": "auth substack inner\n", "inner": "auth sufficient pam_permit.so\n"}, false, true},
 		{"a substack that asks", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_deny.so\n", "inner": "auth required pam_unix.so\n"}, false, false},
 		{"done inside a substack ends only it", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_unix.so\n", "inner": "auth sufficient pam_permit.so\n"}, false, false},
+		// A substack's lines are walked against the lines before it: with
+		// `required pam_wheel` before it, a substack whose only `sufficient
+		// pam_unix` fails leaves the success of pam_wheel.
+		{"substack walked against the parent's state", "su", map[string]string{"su": "auth required pam_wheel.so use_uid\nauth substack system-auth\n", "system-auth": "auth sufficient pam_unix.so nullok\n"}, false, true},
+		{"substack with a deny after the sufficient", "su", map[string]string{"su": "auth required pam_wheel.so use_uid\nauth substack system-auth\n", "system-auth": "auth sufficient pam_unix.so nullok\nauth required pam_deny.so\n"}, false, false},
+		{"die in a substack ends only it", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_permit.so\n", "inner": "auth [default=die] pam_deny.so\n"}, false, false},
+		{"reset in a substack returns to its start", "sudo", map[string]string{"sudo": "auth required pam_wheel.so\nauth substack inner\n", "inner": "auth required pam_deny.so\nauth [success=reset] pam_permit.so\n"}, false, true},
+		{"reset at the top clears", "sudo", map[string]string{"sudo": "auth required pam_wheel.so\nauth required pam_deny.so\nauth [success=reset] pam_permit.so\n"}, false, false},
+		{"a jump does not leave the substack", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_unix.so\n", "inner": "auth [success=2 default=ignore] pam_permit.so\nauth required pam_permit.so\n"}, false, false},
+		// PAM_IGNORE stays neutral for required and requisite (pam.conf(5)'s
+		// ignore=ignore), and an ok or done on it sets no status.
+		{"required ignore_unknown_user then permit", "sudo", map[string]string{"sudo": "auth required pam_sss.so ignore_unknown_user\nauth required pam_permit.so\n"}, false, true},
+		{"requisite ignore then permit", "sudo", map[string]string{"sudo": "auth requisite pam_sss.so ignore_unknown_user\nauth required pam_permit.so\n"}, false, true},
+		{"explicit ignore=ignore then permit", "sudo", map[string]string{"sudo": "auth [success=ok default=bad ignore=ignore] pam_sss.so\nauth required pam_permit.so\n"}, false, true},
+		{"ignore=ok sets no status", "sudo", map[string]string{"sudo": "auth [success=ok default=bad ignore=ok] pam_succeed_if.so user = x\nauth required pam_deny.so\n"}, false, false},
+		{"ignore=done sets no status", "sudo", map[string]string{"sudo": "auth [success=ok default=bad ignore=done] pam_succeed_if.so user = x\nauth required pam_unix.so\n"}, false, false},
+		{"default=ok on ignore sets no status", "sudo", map[string]string{"sudo": "auth [default=ok] pam_succeed_if.so user = x\nauth required pam_unix.so\n"}, false, false},
+		{"an ignored required is no success by itself", "sudo", map[string]string{"sudo": "auth required pam_sss.so ignore_unknown_user\n"}, false, false},
 		{"a required failure after a sufficient is not undone", "sudo", map[string]string{"sudo": "auth required pam_deny.so\nauth sufficient pam_permit.so\n"}, false, false},
 		{"include inlines the lines", "sudo", map[string]string{"sudo": "auth include inner\nauth required pam_deny.so\n", "inner": "auth sufficient pam_permit.so\n"}, false, true},
 		{"optional pam_permit alone", "sudo", map[string]string{"sudo": "auth optional pam_permit.so\n"}, false, true},
@@ -187,10 +205,10 @@ func TestPamControlsTable(t *testing.T) {
 		"[default=die]":              {action{kind: actDie}, []action{{kind: actDie}}},
 		"[default=bad]":              {action{kind: actBad}, []action{{kind: actBad}}},
 		"[success=ok auth_err=die default=ignore]": {action{kind: actOK}, []action{{kind: actDie}, {kind: actIgnore}}},
-		"[default=1 ignore=ignore success=ok]":     {action{kind: actOK}, []action{{kind: actIgnore}, {kind: actJump, n: 1}}},
+		"[default=1 ignore=ignore success=ok]":     {action{kind: actOK}, []action{{kind: actJump, n: 1}}},
 	}
 	for in, want := range cases {
-		s, f, err := parseControl(in)
+		s, f, _, err := parseControl(in)
 		if err != nil || s != want.succ || !reflect.DeepEqual(f, want.fail) {
 			t.Errorf("%s: %+v %+v %v", in, s, f, err)
 		}
@@ -244,6 +262,29 @@ func TestPamModuleByPath(t *testing.T) {
 		r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required " + path + "\n"}), "sudo", false)
 		if (r.Unknown != "") != unknown || (err != nil) != unknown {
 			t.Errorf("%s: %+v %v", path, r, err)
+		}
+	}
+}
+
+// A service with no `auth` line uses the stack of `other`.
+func TestServiceWithNoAuthLinesUsesOther(t *testing.T) {
+	account := "account required pam_permit.so\n"
+	for _, c := range []struct {
+		name    string
+		files   map[string]string
+		counted bool
+		err     bool
+	}{
+		{"other permits", map[string]string{"svc": account, "other": "auth sufficient pam_permit.so\n"}, true, false},
+		{"other denies", map[string]string{"svc": account, "other": other}, false, false},
+		{"other asks", map[string]string{"svc": "# nothing\n", "other": "auth required pam_unix.so\n"}, false, false},
+		{"an include with no auth lines", map[string]string{"svc": "auth include inner\n", "inner": account, "other": "auth sufficient pam_permit.so\n"}, true, false},
+		{"no other file", map[string]string{"svc": account}, false, true},
+		{"the service's own lines win", map[string]string{"svc": "auth required pam_deny.so\n", "other": "auth sufficient pam_permit.so\n"}, false, false},
+	} {
+		r, err := WalkStack(pamFiles(c.files), "svc", false)
+		if (err != nil) != c.err || r.NoPassword != c.counted {
+			t.Errorf("%s: %+v %v", c.name, r, err)
 		}
 	}
 }
