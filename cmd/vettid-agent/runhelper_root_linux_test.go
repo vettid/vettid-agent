@@ -1627,6 +1627,72 @@ func TestRootRunHelperCannotSetLinger(t *testing.T) {
 	}
 }
 
+// The helper's administrator check, in its own unit with the real sudo: a
+// sudo rule that asks the member for no password refuses the run (so sudo
+// ran there and was read), and a rule for one of the service's own
+// accounts refuses with the service's word, not the member's.
+func TestRootRunHelperChecksSudoRules(t *testing.T) {
+	h := setupHelper(t)
+	if _, err := os.Stat("/usr/bin/sudo"); err != nil {
+		t.Skip("no sudo here")
+	}
+	rule := func(user string) {
+		f := "/etc/sudoers.d/90-vt-test-" + user
+		if err := os.WriteFile(f, []byte(user+" ALL=(ALL) NOPASSWD: ALL\n"), 0o440); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(f) })
+	}
+	res := h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Err != "" || !res[0].Exited {
+		t.Fatalf("with no rule: %+v", res)
+	}
+	rule(h.member)
+	res = h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, "administrator") {
+		t.Errorf("a NOPASSWD rule for the member: %+v", res)
+	}
+	_ = os.Remove("/etc/sudoers.d/90-vt-test-" + h.member)
+	rule(h.runners[0])
+	res = h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, "sudo or doas rule") {
+		t.Errorf("a rule for a run account: %+v", res)
+	}
+}
+
+// The helper itself can't reach the system bus either: its unit hides
+// /run/dbus and /run/systemd/private from it, so it can't ask polkit or
+// logind (those are asked by a separate checker, AGENT-LINUX-RUNTIME
+// §11.4), and a helper that is led astray can't set linger, start units
+// or call any other bus method. The same socket, from outside, answers.
+func TestRootRunHelperCannotReachTheBus(t *testing.T) {
+	h := setupHelper(t)
+	const sock = "/run/dbus/system_bus_socket"
+	if c, err := net.DialTimeout("unix", sock, 2*time.Second); err != nil {
+		t.Skipf("this computer has no system bus socket to compare with: %v", err)
+	} else {
+		c.Close()
+	}
+	// A run keeps the helper up while it is looked at.
+	done := make(chan []outcome, 1)
+	go func() { done <- h.connector("hold", "VT_SECRET=x") }()
+	defer func() { <-done }()
+	var pid int
+	waitFor(t, "the helper", 20*time.Second, func() bool { pid = h.mainPID(); return pid != 0 })
+	for _, p := range []string{sock, "/run/systemd/private"} {
+		via := fmt.Sprintf("/proc/%d/root%s", pid, p)
+		if c, err := net.DialTimeout("unix", via, 2*time.Second); err == nil {
+			c.Close()
+			t.Errorf("a connection to %s from inside the helper's unit succeeded", p)
+		}
+		// What the unit leaves in its place is an inaccessible node (mode
+		// 0000), not the service's socket.
+		if fi, err := os.Stat(via); err == nil && fi.Mode().Perm() != 0 {
+			t.Errorf("%s is visible to the helper: mode %v", p, fi.Mode())
+		}
+	}
+}
+
 func TestRootRunHelperKeyringRightsAreReset(t *testing.T) {
 	h := setupHelper(t)
 	// User rights without write (view, read, search, link, setattr).

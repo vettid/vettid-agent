@@ -26,6 +26,35 @@ import (
 // probe gives up (a service whose queue is full or that never answers).
 const probeShare = 1500 * time.Millisecond
 
+// onEndableThread runs f on a locked thread that ends with it (never
+// unlocked, so the thread goes with the goroutine and its ids with it).
+// The process's main thread is the one the runtime keeps, parked for good,
+// when a locked goroutine exits on it: a goroutine that finds itself there
+// holds that thread, locked and unchanged, while another goroutine, which
+// can not be given the main thread meanwhile, does the work on a thread
+// that ends (chosen; not in the spec).
+func onEndableThread(f func() []answer) []answer {
+	done := make(chan []answer, 1)
+	go func() {
+		runtime.LockOSThread()
+		if unix.Gettid() == unix.Getpid() {
+			r := onEndableThread(f)
+			runtime.UnlockOSThread()
+			done <- r
+			return
+		}
+		done <- f()
+	}()
+	return <-done
+}
+
+// answer is one probe's result from the thread.
+type answer struct {
+	i   int
+	err error // nil: reached; otherwise the errno
+	bad bool  // the probe itself could not be made
+}
+
 // Probe makes the probes of targets as who.
 func (System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) []ProbeResult {
 	// The parent, as root, resolves each target and describes its chain.
@@ -74,22 +103,13 @@ func (System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) []P
 	if len(work) == 0 {
 		return out
 	}
-	type answer struct {
-		i   int
-		err error // nil: reached; otherwise the errno
-		bad bool  // the probe itself could not be made
-	}
-	done := make(chan []answer, 1)
-	go func() {
-		// Never unlocked: the thread goes with this goroutine.
-		runtime.LockOSThread()
+	probes := func() []answer {
 		ans := make([]answer, 0, len(work))
 		if err := becomeMember(who); err != nil {
 			for _, w := range work {
 				ans = append(ans, answer{i: w.i, bad: true})
 			}
-			done <- ans
-			return
+			return ans
 		}
 		for _, w := range work {
 			var err error
@@ -100,8 +120,10 @@ func (System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) []P
 			}
 			ans = append(ans, answer{i: w.i, err: err})
 		}
-		done <- ans
-	}()
+		return ans
+	}
+	done := make(chan []answer, 1)
+	go func() { done <- onEndableThread(probes) }()
 	var ans []answer
 	select {
 	case ans = <-done:

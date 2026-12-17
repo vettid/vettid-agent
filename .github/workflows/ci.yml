@@ -272,6 +272,21 @@ jobs:
           for t in TestRootChannel TestRootMemberIsAdmin TestRootHeldAdminGroup TestRootClientRefusesImpostors TestRootNotStarved TestRootDialRootSocketRefusals; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The member's administrator check on Linux (AGENT-PLAN A5.6, part
+      # 3b), against the real sudo, doas, PAM files and accounts, with the
+      # access probes made on a thread of another account and test accounts
+      # removed in cleanup. The step fails unless each root test passed
+      # (not skipped).
+      - name: administrator check tests as root, with the real sudo and doas
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          sudo apt-get install -y --no-install-recommends opendoas
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/admincheck.test" ./internal/admincheck
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/admincheck.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/admincheck-root.txt"
+          for t in TestRootRealSystemDecisions TestRootRealDoas TestRootProbeActsAsTheMember TestRootProbeThreadIsDiscarded TestRootDropTicketOnTheRealFolder; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/admincheck-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       # The connector service on Linux as root (AGENT-PLAN A5.6): the real
       # units of install.ConnectorServiceText on a throwaway pairing, its
       # accounts and its configuration, removed in cleanup. The step fails
@@ -296,9 +311,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -o pipefail
-          sudo apt-get install -y --no-install-recommends acl at cron
+          sudo apt-get install -y --no-install-recommends acl at cron opendoas
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootRunHelper' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/runhelper-root.txt"
-          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
+          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperCannotReachTheBus TestRootRunHelperChecksSudoRules TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
                    "TestRootRunHelperRefusals/a_member_in_a_refusing_group" "TestRootRunHelperRefusals/core_handler:_apport" "TestRootRunHelperRefusals/core_handler:_an_unknown_handler" "TestRootRunHelperRefusals/core_handler:_a_socket" \
                    "TestRootRunHelperRefusals/core_handler:_systemd-coredump" "TestRootRunHelperRefusals/core_handler:_a_file_pattern" "TestRootRunHelperRefusals/a_pinned_program_in_a_folder_the_member_can_change"; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-root.txt" || { echo "::error::$t did not pass"; exit 1; }

@@ -1,0 +1,361 @@
+//go:build linux
+
+package admincheck
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Root tests: run as root with VETTID_TEST_LINUX_ROOT=1 on a Linux VM or
+// the ubuntu CI runner (they read the real sudo, doas and PAM setup, make
+// the probes as another account, and create and remove test accounts).
+func needRoot(t *testing.T) {
+	t.Helper()
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+}
+
+func rootCmd(t *testing.T, name string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+		t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+	}
+}
+
+// testMember makes an account with a locked password and removes it (and
+// its rule files) at the end.
+func testMember(t *testing.T, name string) uint32 {
+	t.Helper()
+	rootCmd(t, "useradd", "-M", "-s", "/usr/sbin/nologin", name)
+	t.Cleanup(func() {
+		_ = os.Remove("/etc/sudoers.d/90-vt-" + name)
+		_ = exec.Command("userdel", name).Run()
+	})
+	out, err := exec.Command("id", "-u", name).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return uint32(n)
+}
+
+func runReal(uid uint32) Outcome {
+	return Config{Sys: System{}, MemberUID: uid, Refusing: []string{"docker", "disk", "root", "shadow"}, Report: true}.Run(context.Background())
+}
+
+func hasReason(o Outcome, prefix string) bool {
+	return slices.ContainsFunc(o.Reasons, func(r string) bool { return r == prefix || strings.HasPrefix(r, prefix+":") })
+}
+
+// The real sudo, cvtsudoers, PAM files and accounts: an account with no
+// rules is clear, and each way of being an administrator is found.
+func TestRootRealSystemDecisions(t *testing.T) {
+	needRoot(t)
+	if _, err := os.Stat("/usr/bin/sudo"); err != nil {
+		t.Skip("no sudo here")
+	}
+	name := "vtadmtest"
+	uid := testMember(t, name)
+	if o := runReal(uid); o.Result != OutClear {
+		t.Fatalf("an account with no rules: %+v", o)
+	}
+	rule := "/etc/sudoers.d/90-vt-" + name
+	put := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(rule, []byte(body), 0o440); err != nil {
+			t.Fatal(err)
+		}
+		rootCmd(t, "visudo", "-c", "-q", "-f", rule)
+	}
+	put(name + " ALL=(ALL) NOPASSWD: ALL\n")
+	if o := runReal(uid); o.Result != OutAdmin || !hasReason(o, RSudoNoPassword) {
+		t.Errorf("NOPASSWD: %+v", o)
+	}
+	put(name + " ALL=(ALL) ALL\n")
+	if o := runReal(uid); o.Result != OutClear {
+		t.Errorf("a rule with a password: %+v", o)
+	}
+	put("Defaults:" + name + " !authenticate\n" + name + " ALL=(ALL) ALL\n")
+	if o := runReal(uid); o.Result != OutAdmin || !hasReason(o, RSudoNoPassword) {
+		t.Errorf("!authenticate: %+v", o)
+	}
+	put("Defaults:" + name + " timestamp_timeout=-1\n" + name + " ALL=(ALL) ALL\n")
+	if o := runReal(uid); o.Result != OutAdmin || !hasReason(o, RSudoTimeout) {
+		t.Errorf("timestamp_timeout=-1: %+v", o)
+	}
+	_ = os.Remove(rule)
+	rootCmd(t, "usermod", "-aG", "disk", name)
+	if o := runReal(uid); o.Result != OutAdmin || !hasReason(o, RGroup+":disk") && !hasReason(o, RGroup) {
+		t.Errorf("a refusing group: %+v", o)
+	}
+	rootCmd(t, "gpasswd", "-d", name, "disk")
+	rootCmd(t, "usermod", "-p", "", name)
+	if o := runReal(uid); o.Result != OutAdmin || !hasReason(o, REmptyPassword) {
+		t.Errorf("an empty password: %+v", o)
+	}
+	rootCmd(t, "usermod", "-L", name)
+	if o := runReal(uid); o.Result != OutClear {
+		t.Errorf("after locking again: %+v", o)
+	}
+	if o := runReal(0); o.Result != OutAdmin || !hasReason(o, RUIDZero) {
+		t.Errorf("uid 0: %+v", o)
+	}
+}
+
+// doas, when it is installed: a permit nopass rule is found.
+func TestRootRealDoas(t *testing.T) {
+	needRoot(t)
+	if _, err := exec.LookPath("doas"); err != nil {
+		t.Skip("no doas here")
+	}
+	name := "vtdoastest"
+	uid := testMember(t, name)
+	old, oerr := os.ReadFile("/etc/doas.conf")
+	t.Cleanup(func() {
+		if oerr == nil {
+			_ = os.WriteFile("/etc/doas.conf", old, 0o600)
+		} else {
+			_ = os.Remove("/etc/doas.conf")
+		}
+	})
+	if err := os.WriteFile("/etc/doas.conf", []byte("permit nopass "+name+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if o := runReal(uid); o.Result != OutAdmin || !hasReason(o, RDoasNopass) {
+		t.Errorf("permit nopass: %+v", o)
+	}
+	if err := os.WriteFile("/etc/doas.conf", []byte("permit "+name+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if o := runReal(uid); hasReason(o, RDoasNopass) {
+		t.Errorf("a rule with a password: %+v", o)
+	}
+}
+
+// A folder with one root-only file, one world-readable file and sockets,
+// reachable by the probe's account or not.
+func probeFolder(t *testing.T) string {
+	t.Helper()
+	_ = os.MkdirAll("/usr/local/libexec", 0o755)
+	d, err := os.MkdirTemp("/usr/local/libexec", "vt-probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	if err := os.Chmod(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func nobody() Subject {
+	return Subject{User: User{Name: "nobody", UID: 65534, GID: 65534}, GIDs: []uint32{65534}, Groups: []string{"nogroup"}}
+}
+
+func listenAt(t *testing.T, p string, mode os.FileMode) net.Listener {
+	t.Helper()
+	l, err := net.Listen("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	if err := os.Chmod(p, mode); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// The probe thread acts as the member: it can't open a file only root can
+// read, and it can open one the member could (§13). A socket answers by
+// its mode, and one that never answers ends in "could not check" within
+// the time limit.
+func TestRootProbeActsAsTheMember(t *testing.T) {
+	needRoot(t)
+	d := probeFolder(t)
+	secret := filepath.Join(d, "secret")
+	open := filepath.Join(d, "open")
+	for p, m := range map[string]os.FileMode{secret: 0o600, open: 0o644} {
+		if err := os.WriteFile(p, []byte("x"), m); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(p, m)
+	}
+	sockOpen := filepath.Join(d, "s-open")
+	sockShut := filepath.Join(d, "s-shut")
+	listenAt(t, sockOpen, 0o666)
+	listenAt(t, sockShut, 0o600)
+	// A socket that never accepts, with its queue full: a connect would
+	// block for ever.
+	sockFull := filepath.Join(d, "s-full")
+	fullFD, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Close(fullFD) })
+	if err := unix.Bind(fullFD, &unix.SockaddrUnix{Name: sockFull}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sockFull, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Listen(fullFD, 0); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; ; i++ {
+		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { unix.Close(fd) })
+		if err := unix.Connect(fd, &unix.SockaddrUnix{Name: sockFull}); err == unix.EAGAIN {
+			break // the queue is full
+		} else if err != nil || i > 100 {
+			t.Fatalf("filling the queue: %v after %d", err, i)
+		}
+	}
+	gone := filepath.Join(d, "gone")
+	targets := []ProbeTarget{
+		{Name: "secret", Path: secret}, {Name: "open", Path: open},
+		{Name: "sockopen", Path: sockOpen, Socket: true}, {Name: "sockshut", Path: sockShut, Socket: true},
+		{Name: "sockfull", Path: sockFull, Socket: true}, {Name: "gone", Path: gone, Socket: true},
+	}
+	t0 := time.Now()
+	res := System{}.Probe(context.Background(), nobody(), targets)
+	took := time.Since(t0)
+	want := map[string]ProbeStatus{
+		"secret": ProbeNo, "open": ProbeReached, "sockopen": ProbeReached, "sockshut": ProbeNo, "sockfull": ProbeCouldNot, "gone": ProbeNo,
+	}
+	for _, r := range res {
+		if r.Status != want[r.Target.Name] {
+			t.Errorf("%s: status %d, want %d", r.Target.Name, r.Status, want[r.Target.Name])
+		}
+	}
+	if took > 4*time.Second {
+		t.Errorf("the probes took %s", took)
+	}
+	// As root, the same file opens: the difference is the thread's, not
+	// the file's.
+	if fd, err := unix.Open(secret, unix.O_RDONLY, 0); err != nil {
+		t.Errorf("root can't open it: %v", err)
+	} else {
+		unix.Close(fd)
+	}
+	// A member's mode that gives the access through its group.
+	if err := os.Chown(secret, 0, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(secret, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	res = System{}.Probe(context.Background(), nobody(), targets[:1])
+	if res[0].Status != ProbeReached {
+		t.Errorf("a file the member's group can read: %d", res[0].Status)
+	}
+}
+
+// After the probes the thread is gone with its goroutine: no thread of
+// this process keeps the member's file-system uid, and every other thread
+// still reads root's files.
+func TestRootProbeThreadIsDiscarded(t *testing.T) {
+	needRoot(t)
+	d := probeFolder(t)
+	secret := filepath.Join(d, "secret")
+	if err := os.WriteFile(secret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		System{}.Probe(context.Background(), nobody(), []ProbeTarget{{Name: "secret", Path: secret}})
+	}
+	leaked := func() []string {
+		var l []string
+		ents, _ := os.ReadDir("/proc/self/task")
+		for _, e := range ents {
+			b, err := os.ReadFile("/proc/self/task/" + e.Name() + "/status")
+			if err != nil {
+				continue
+			}
+			for _, line := range strings.Split(string(b), "\n") {
+				if f, ok := strings.CutPrefix(line, "Uid:"); ok {
+					v := strings.Fields(f)
+					if len(v) == 4 && v[3] != "0" {
+						l = append(l, fmt.Sprintf("%s fsuid %s", e.Name(), v[3]))
+					}
+				}
+			}
+		}
+		return l
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var l []string
+	for time.Now().Before(deadline) {
+		if l = leaked(); len(l) == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(l) > 0 {
+		t.Errorf("threads still the member's: %v", l)
+	}
+	// Goroutines on every thread the runtime has: all read the file.
+	errs := make(chan error, 64)
+	for i := 0; i < 64; i++ {
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			fd, err := unix.Open(secret, unix.O_RDONLY, 0)
+			if err == nil {
+				unix.Close(fd)
+			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < 64; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("a thread of this process can't open root's file: %v", err)
+			break
+		}
+	}
+}
+
+// The elevated commands' ticket drop, on the real folder: root's file for
+// the invoking account goes, a link in its place is removed as a link.
+func TestRootDropTicketOnTheRealFolder(t *testing.T) {
+	needRoot(t)
+	name := "vttickettest"
+	uid := testMember(t, name)
+	if err := os.MkdirAll(TicketDir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(TicketDir, name)
+	other := filepath.Join(TicketDir, "vt-other-keep")
+	for _, p := range []string{f, other} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _ = os.Remove(f); _ = os.Remove(other) })
+	t.Setenv("SUDO_UID", strconv.Itoa(int(uid)))
+	if err := DropInvokerTicket(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(f); err == nil {
+		t.Error("the member's time stamp is still there")
+	}
+	if _, err := os.Lstat(other); err != nil {
+		t.Error("another account's time stamp was removed")
+	}
+}
