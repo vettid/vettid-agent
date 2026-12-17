@@ -133,7 +133,7 @@ func (p *SystemdCred) ReadKey() ([]byte, error) {
 		return nil, errors.New("the credential has more than one link")
 	case st.Uid != 0 && st.Uid != self:
 		return nil, errors.New("the credential is owned by another account")
-	case st.Mode&0o277 != 0 && !(st.Mode&0o277 == st.Mode&0o070 && (st.Gid == 0 || st.Gid == uint32(os.Getgid()))):
+	case st.Mode&0o277 != 0 && !(st.Mode&0o277 == st.Mode&0o040 && (st.Gid == 0 || st.Gid == uint32(os.Getgid()))):
 		// systemd's file is 0400 or, with the ACL's mask, 0440 (read for
 		// the group, root's or this account's, none for others, no write).
 		return nil, errors.New("the credential can be read by other accounts")

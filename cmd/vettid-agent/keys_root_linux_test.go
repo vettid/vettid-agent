@@ -125,6 +125,8 @@ func (e *svcEnv) credKey() []byte {
 // makeState makes the pairing's state file under key, as the connector.
 func (e *svcEnv) makeState(key []byte) {
 	e.t.Helper()
+	// The service holds the state folder's lock while it runs.
+	_ = exec.Command("systemctl", "stop", e.service).Run()
 	c := exec.Command(e.bin, "-test.run=^TestRootHelperMakeState$", "-test.count=1")
 	c.Env = []string{"PATH=/usr/bin:/bin", rootRoleVar + "=makestate", "VETTID_TEST_NAME=" + e.name, "VETTID_TEST_KEYHEX=" + hex.EncodeToString(key)}
 	c.Dir = "/"
