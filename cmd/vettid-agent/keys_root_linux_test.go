@@ -246,10 +246,13 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 		}
 	}
 	before := mustRead(t, e.credPath())
-	old := filepath.Join(e.cfgDir, "old-link") // the same file system
-	if err := os.Link(e.credPath(), old); err != nil {
+	// The old file held open from outside, to see its bytes after the
+	// rename (a second name for it would make the overwrite skip it).
+	old, err := os.Open(e.credPath())
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer old.Close()
 	oldKey := e.credKey()
 
 	// pair --restart: the state and the key are replaced; the sealed file is
@@ -270,7 +273,7 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 	if bytes.Equal(before, after) || bytes.Equal(oldKey, e.credKey()) {
 		t.Error("the key was not replaced")
 	}
-	if b := mustRead(t, old); !bytes.Equal(b, make([]byte, len(b))) {
+	if b, _ := io.ReadAll(old); len(b) == 0 || !bytes.Equal(b, make([]byte, len(b))) {
 		t.Error("the old sealed bytes were not overwritten")
 	}
 	if !e.active(e.service) || !e.active(e.socket) {
