@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -97,8 +98,11 @@ func dialService(ctx context.Context, name string, op channel.Op) (io.ReadWriteC
 type serviceRefusedError struct{ code uint32 }
 
 func (e *serviceRefusedError) Error() string {
-	return "the connector service refused to start: " + serviceRefusalText(e.code) +
-		". Windows' Event Log (Application) has an entry from it."
+	where := "Windows' Event Log (Application)"
+	if runtime.GOOS == "linux" {
+		where = "The system journal"
+	}
+	return "the connector service refused to start: " + serviceRefusalText(e.code) + ". " + where + " has an entry from it."
 }
 
 // errIncompatiblePrivilege is ERROR_INCOMPATIBLE_SERVICE_PRIVILEGE (1297):
@@ -151,6 +155,19 @@ func startError(n string, err error) error {
 // code (chosen; not in the spec; the codes are service.Code* and
 // service_windows.go's).
 func serviceRefusalText(code uint32) string {
+	if runtime.GOOS == "linux" {
+		// The Linux service's own codes (service_linux.go); the others
+		// are the Windows service's.
+		switch code {
+		case 110:
+			return "its configuration file is missing, or can be changed by someone other than root"
+		case 111:
+			return "the socket systemd gave it is not its channel's; an administrator should run the installer again"
+		case 112:
+			return "its channel or its state folder failed"
+		}
+		return fmt.Sprintf("code %d", code)
+	}
 	switch code {
 	case 101:
 		return "it could not read its own account's token"

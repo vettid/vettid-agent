@@ -85,6 +85,10 @@ type serviceHost struct {
 	// Protectors gives the state's protector (DPAPI of the service's
 	// account on Windows). It never prompts.
 	Protectors *pairing.Protectors
+	// NewProtector, if set, picks the protector for a new pairing in
+	// place of Protectors.New (on Linux, the key's seam: the data key
+	// comes with a later part of A5.6).
+	NewProtector func() (state.Protector, string, error)
 	// Slots is the service's run slots, which the live query reads
 	// (*runslots.Slots on Windows). With none, the live query answers an
 	// error, so the elevated sweep ends nothing.
@@ -104,8 +108,8 @@ type serviceHost struct {
 	ClearTaskHold func() (bool, error)
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
-	// SlotLines is what status says of the run slots (Windows); nil says
-	// nothing.
+	// SlotLines is what status says of the run slots (Windows) and of a
+	// refusal of runs and proxies (Linux); nil says nothing.
 	SlotLines func() []string
 	// runs is the platform's run starter (Windows: *serviceSlots), for
 	// the runtest build's test operation; nil where runs are not built.
@@ -138,6 +142,14 @@ func (h *serviceHost) resolver() state.Resolver {
 		return h.resolve
 	}
 	return h.Protectors.Resolve
+}
+
+// newProtector picks the protector for a new pairing.
+func (h *serviceHost) newProtector() (state.Protector, string, error) {
+	if h.NewProtector != nil {
+		return h.NewProtector()
+	}
+	return h.Protectors.New()
 }
 
 // Hold keeps the host from stopping until the matching Release: each
@@ -733,7 +745,7 @@ func (h *serviceHost) pair(ctx context.Context, rw io.ReadWriter, requestRead fu
 		Resolve:       h.resolver(),
 		ResolveErr:    h.Protectors.ResolveErr,
 		AllProtectors: protect.All(h.Dir),
-		Protector:     h.Protectors.New,
+		Protector:     h.newProtector,
 		Code: func() (string, error) {
 			c := code
 			code = ""
