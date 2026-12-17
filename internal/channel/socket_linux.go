@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -110,6 +111,12 @@ type ListenConfig struct {
 	// only root can read, so the member is an administrator whatever its
 	// groups.
 	MemberAdmin bool
+	// MemberAdminNow, if set, is the same fact kept up to date while the
+	// service runs: the run helper's newest administrator check says admin
+	// (the service sets it on `admin`, clears it on a later `clear`;
+	// AGENT-LINUX-RUNTIME §11.3, "Between checks"). It is read at each
+	// connection.
+	MemberAdminNow *atomic.Bool
 	// Version is this program's version; a client of another version is
 	// refused.
 	Version string
@@ -539,7 +546,7 @@ func (l *Listener) identify(cred *unix.Ucred, gids []uint32) (Identity, error) {
 	if !id.Member {
 		return id, nil
 	}
-	if l.cfg.MemberAdmin || cred.Gid == 0 || slices.Contains(gids, 0) {
+	if l.cfg.MemberAdmin || (l.cfg.MemberAdminNow != nil && l.cfg.MemberAdminNow.Load()) || cred.Gid == 0 || slices.Contains(gids, 0) {
 		id.HoldsAdmins = true
 		return id, nil
 	}

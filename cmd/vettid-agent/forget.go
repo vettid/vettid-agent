@@ -47,6 +47,10 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 	if *wait && *name != "" {
 		defer waitKey(stderr)
 	}
+	if *name != "" {
+		dropSudoTicket()
+		defer dropSudoTicket()
+	}
 	if rc := onlyName(fs, "forget", *name, stderr, 0, "wait-key"); rc != 0 {
 		return rc
 	}

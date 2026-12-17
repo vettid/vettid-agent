@@ -24,12 +24,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/install"
+	"github.com/vettid/vettid-agent/internal/mcp"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
@@ -110,16 +113,27 @@ type linuxRuns struct {
 	prepare func(path string) (*runs.Program, error)
 	limit   func(n string) bool // the helper's units hit systemd's start limit
 
-	mu      sync.Mutex
-	client  *runhelper.Client
-	busy    [3]bool
-	out     [3]string // the helper's last word on a slot out of use
-	limited bool      // the last connection failed with the start limit hit
+	// memberAdmin is the helper's newest administrator result for the
+	// member, read at each connection of the channel (§11.3): set by an
+	// `admin` result, cleared by a later `clear`.
+	memberAdmin *atomic.Bool
+
+	mu       sync.Mutex
+	svcAdmin []string // the service's own accounts' reasons, from the newest result
+	// notCheckedAt is when the newest check could not be completed (zero:
+	// it could, or none was made): runs and proxies are refused without a
+	// check for admincheck.RetryAfter after it (§11.3).
+	notCheckedAt time.Time
+	now          func() time.Time // the clock; tests replace it
+	client       *runhelper.Client
+	busy         [3]bool
+	out          [3]string // the helper's last word on a slot out of use
+	limited      bool      // the last connection failed with the start limit hit
 }
 
 func newLinuxRuns(n string, cfg channel.ServiceConfig, acc *accountsState, log interface{ Warn(string, ...any) }) *linuxRuns {
 	return &linuxRuns{
-		n: n, cfg: cfg, acc: acc, log: log,
+		n: n, cfg: cfg, acc: acc, log: log, memberAdmin: &atomic.Bool{}, now: time.Now,
 		connect: runhelper.Connect,
 		resolve: func(argv0, pinned string) (string, error) { return runs.ResolvePinned(argv0, cfg.RunPath, pinned) },
 		limit:   startLimitHit,
@@ -132,7 +146,109 @@ func (lr *linuxRuns) gate() error {
 	if err := lr.acc.RunsRefused(); err != nil {
 		return errors.New(textRunsRefused(err))
 	}
+	// The newest administrator result, until a later check is clear
+	// (AGENT-LINUX-RUNTIME §11.3): the member's refuses every tool, the
+	// service accounts' refuse runs and proxies.
+	if lr.memberAdmin.Load() {
+		return errors.New(mcp.TextMemberIsAdmin)
+	}
+	lr.mu.Lock()
+	svc := len(lr.svcAdmin) > 0
+	wait := !lr.notCheckedAt.IsZero() && lr.now().Sub(lr.notCheckedAt) < admincheck.RetryAfter
+	lr.mu.Unlock()
+	switch {
+	case svc:
+		return errors.New(textServiceAdmin)
+	case wait:
+		// A check that could not be completed is not made again for a
+		// minute: the run or proxy is refused without one (chosen in §11.3).
+		return errors.New(textAdminNotChecked)
+	}
 	return nil
+}
+
+// Texts of the administrator check (NEW; chosen; not in the spec).
+const (
+	// textServiceAdmin is said when the connector's or a runner's account
+	// holds a sudo or doas rule or an administrator's group (§11.3).
+	textServiceAdmin = "Runs and proxies are off: the connector's account or a run account of this pairing holds a sudo or doas rule, or is in a group that gives an administrator's rights. Tell your administrator."
+	// textAdminNotChecked is said when the check could not be completed;
+	// the next run or proxy checks again, at most once a minute.
+	textAdminNotChecked = "A check of this computer's administrator settings could not be completed, so this run or proxy is refused. Try again in a minute."
+)
+
+// applyAdmin keeps the helper's `admin` result (§11.3): admin applies to
+// every tool until a later check is clear; not_checked changes nothing (it
+// refuses that run only).
+func (lr *linuxRuns) applyAdmin(m runhelper.Message) {
+	switch m.Result {
+	case runhelper.AdminNotChecked:
+		lr.mu.Lock()
+		lr.notCheckedAt = lr.now()
+		lr.mu.Unlock()
+		return
+	case runhelper.AdminClear:
+		lr.memberAdmin.Store(false)
+		lr.mu.Lock()
+		lr.svcAdmin, lr.notCheckedAt = nil, time.Time{}
+		lr.mu.Unlock()
+	case runhelper.AdminAdmin:
+		var svc []string
+		member := false
+		for _, r := range m.Reasons {
+			if admincheck.ServiceReason(r) {
+				svc = append(svc, r)
+			} else {
+				member = true
+			}
+		}
+		lr.memberAdmin.Store(member)
+		lr.mu.Lock()
+		lr.svcAdmin, lr.notCheckedAt = svc, time.Time{}
+		lr.mu.Unlock()
+	}
+}
+
+// adminWait bounds the wait for the helper's answer to a `check`: the
+// checks' own bound and a margin (chosen; not in the spec).
+const adminWait = admincheck.Overall + 5*time.Second
+
+// checkAdmin is the connector's side of a proxy's opening (§11.3, §7): it
+// sends `check`, applies the answer, and returns nil only on a clear
+// result, so a proxy opens only on one. The proxy that calls it is not
+// built on Linux yet (A5.6's later parts); this is its seam.
+func (lr *linuxRuns) checkAdmin(ctx context.Context) error {
+	if err := lr.gate(); err != nil {
+		return err
+	}
+	cl, err := lr.helper(ctx)
+	if err != nil {
+		return err
+	}
+	run, err := cl.Check()
+	if err != nil {
+		return fmt.Errorf("the request could not be sent to the run helper: %w", err)
+	}
+	defer run.Done()
+	ctx, cancel := context.WithTimeout(ctx, adminWait)
+	defer cancel()
+	for {
+		m, err := run.Next(ctx)
+		if err != nil {
+			return errors.New("the run helper did not answer the administrator check")
+		}
+		if m.Type != runhelper.TypeAdmin {
+			continue
+		}
+		lr.applyAdmin(m)
+		switch m.Result {
+		case runhelper.AdminClear:
+			return nil
+		case runhelper.AdminNotChecked:
+			return errors.New(textAdminNotChecked)
+		}
+		return lr.gate()
+	}
 }
 
 // Texts of the helper's slot and error codes (NEW; chosen; not in the
@@ -146,6 +262,7 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeBadRun:         "the run's id was not accepted",
 	runhelper.CodeCwdNotAllowed:  "the folder the run asked for can't be used",
 	runhelper.CodeMemberIsAdmin:  "the member is an administrator of this computer, so no run is made",
+	runhelper.CodeServiceAdmin:   "the connector's account or a run account holds a sudo or doas rule or an administrator's group, so no run is made",
 	runhelper.CodeRunFailed:      "the run could not be made or started",
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
@@ -488,6 +605,7 @@ func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir strin
 		}
 	}()
 	terminated := false
+	adminResult := ""
 	expected := filepath.Join(dir, "work")
 	for {
 		select {
@@ -513,7 +631,10 @@ func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir strin
 			m := n.m
 			switch m.Type {
 			case runhelper.TypeAdmin:
-				// A result other than clear is followed by member_is_admin.
+				// The result is kept for every tool; a result other than
+				// clear is followed by an error (member_is_admin).
+				lr.applyAdmin(m)
+				adminResult = m.Result
 			case runhelper.TypeCwd:
 				// The folder the helper holds must be the one this run's
 				// work/ is, as the descriptor says (§8).
@@ -540,6 +661,9 @@ func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir strin
 					text, ok := textHelperCodes[m.ErrorCode()]
 					if !ok {
 						text = "the run helper refused the run"
+					}
+					if m.ErrorCode() == runhelper.CodeMemberIsAdmin && adminResult == runhelper.AdminNotChecked {
+						text = textAdminNotChecked
 					}
 					o.Err = errors.New(text)
 				}

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func newLinuxFixture(t *testing.T) *linuxFixture {
 		},
 		stateDir: func(string) (string, error) { return dir, nil },
 		accounts: func(string, channel.ServiceConfig) error { return nil },
-		listen: func(string, channel.ServiceConfig, *slog.Logger) (func(context.Context) (*hostConn, error), func() error, error) {
+		listen: func(string, channel.ServiceConfig, *slog.Logger, *atomic.Bool) (func(context.Context) (*hostConn, error), func() error, error) {
 			f.listened++
 			return func(ctx context.Context) (*hostConn, error) {
 				select {
@@ -195,12 +196,12 @@ func TestServeLinuxRefusals(t *testing.T) {
 			f.parts.stateDir = func(string) (string, error) { return "", errors.New(secret) }
 		}, 112, "its channel or its state folder failed"},
 		{"not activated", func(f *linuxFixture) {
-			f.parts.listen = func(string, channel.ServiceConfig, *slog.Logger) (func(context.Context) (*hostConn, error), func() error, error) {
+			f.parts.listen = func(string, channel.ServiceConfig, *slog.Logger, *atomic.Bool) (func(context.Context) (*hostConn, error), func() error, error) {
 				return nil, nil, fmt.Errorf("%w: %s", channel.ErrNotActivated, secret)
 			}
 		}, 111, "the socket systemd gave it is not its channel's"},
 		{"socket failed", func(f *linuxFixture) {
-			f.parts.listen = func(string, channel.ServiceConfig, *slog.Logger) (func(context.Context) (*hostConn, error), func() error, error) {
+			f.parts.listen = func(string, channel.ServiceConfig, *slog.Logger, *atomic.Bool) (func(context.Context) (*hostConn, error), func() error, error) {
 				return nil, nil, errors.New(secret)
 			}
 		}, 112, "its channel or its state folder failed"},

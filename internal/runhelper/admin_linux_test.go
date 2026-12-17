@@ -1,0 +1,128 @@
+//go:build linux
+
+package runhelper
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// unreadableSys fails every read: a check on it can't be completed.
+type unreadableSys struct{ admincheck.Sys }
+
+var inputs int
+
+func (unreadableSys) Input(string, int) ([]byte, []admincheck.FileInfo, error) {
+	inputs++
+	return nil, nil, errors.New("EIO")
+}
+func (unreadableSys) InputDir(string) ([]string, []admincheck.FileInfo, error) {
+	return nil, nil, fs.ErrNotExist
+}
+
+// After a check that could not be completed, none is made for a minute:
+// the run or proxy is refused, as not checked, without one; an answer that
+// is complete starts the checks again (AGENT-LINUX-RUNTIME §11.3).
+func TestAdminCheckerChecksAtMostOnceAMinuteAfterAFailure(t *testing.T) {
+	a := NewAdminChecker(channel.ServiceConfig{MemberUID: 1001, ConnectorUID: 990, RunnerUIDs: []uint32{991, 992}}, unreadableSys{}, nil)
+	at := time.Unix(1_000_000, 0)
+	a.now = func() time.Time { return at }
+	inputs = 0
+	if r := a.Check(1001); r.Result != AdminNotChecked || inputs == 0 {
+		t.Fatalf("the first check: %+v (%d reads)", r, inputs)
+	}
+	reads := inputs
+	at = at.Add(59 * time.Second)
+	if r := a.Check(1001); r.Result != AdminNotChecked || len(r.Reasons) != 1 || r.Reasons[0] != "retry_later" || inputs != reads {
+		t.Errorf("within the minute: %+v (%d reads, was %d)", r, inputs, reads)
+	}
+	at = at.Add(2 * time.Second)
+	if r := a.Check(1001); r.Result != AdminNotChecked || r.Reasons[0] == "retry_later" || inputs == reads {
+		t.Errorf("after the minute: %+v (%d reads)", r, inputs)
+	}
+	// The minute counts from the check that failed.
+	reads = inputs
+	at = at.Add(30 * time.Second)
+	if r := a.Check(1001); r.Reasons[0] != "retry_later" || inputs != reads {
+		t.Errorf("half a minute after the second failure: %+v", r)
+	}
+	// A complete answer (here: admin, uid 0) ends the wait.
+	at = at.Add(time.Minute)
+	if r := a.Check(0); r.Result != AdminAdmin {
+		t.Fatalf("%+v", r)
+	}
+	at = at.Add(time.Second)
+	reads = inputs
+	if r := a.Check(1001); r.Reasons[0] == "retry_later" || inputs == reads {
+		t.Errorf("after a complete answer: %+v", r)
+	}
+}
+
+// A helper with no checker refuses (never clear).
+func TestNoCheckerIsNeverClear(t *testing.T) {
+	h := New(Config{})
+	if r := h.cfg.Admin(1001); r.Result != AdminNotChecked {
+		t.Errorf("%+v", r)
+	}
+}
+
+// The three answers that refuse: the member's administrator result and one
+// that could not be completed end the run with member_is_admin; a result
+// that is only about the service's accounts ends it with its own code.
+func TestRunStartRefusalCodes(t *testing.T) {
+	old := kernelRelease
+	t.Cleanup(func() { kernelRelease = old })
+	kernelRelease = func() string { return "6.1.0" } // before F_SEAL_EXEC
+	for name, c := range map[string]struct {
+		res  AdminResult
+		code string
+	}{
+		"admin":        {AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}}, CodeMemberIsAdmin},
+		"not checked":  {AdminResult{Result: AdminNotChecked, Reasons: []string{"timeout"}}, CodeMemberIsAdmin},
+		"service only": {AdminResult{Result: AdminAdmin, Reasons: []string{"svc_group"}}, CodeServiceAdmin},
+		"both":         {AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker", "svc_sudo_rule"}}, CodeMemberIsAdmin},
+	} {
+		h := testHelper(t)
+		h.cfg.Admin = func(uint32) AdminResult { return c.res }
+		conn := serve(t, h)
+		id, _ := NewRunID()
+		m := goodStart()
+		m.Run = id
+		cwd := "/var/lib/vettid-agent-run/work/1-" + id + "/work"
+		m.Cwd = &cwd
+		m.SecretFile = false
+		files := append([]*os.File{memfd(t, elf, fourSeals)}, pipeFiles(t, 3)...)
+		if err := conn.Send(m, files...); err != nil {
+			t.Fatal(err)
+		}
+		seen := readUntil(t, conn, TypeEnded)
+		if len(seen) != 3 || seen[0].Type != TypeAdmin || seen[0].Result != c.res.Result ||
+			seen[1].Type != TypeError || seen[1].ErrorCode() != c.code {
+			t.Errorf("%s: %+v", name, seen)
+		}
+	}
+}
+
+// A `check` is answered with `admin` only, with the result as the checker
+// gave it.
+func TestCheckIsAnsweredWithAdminOnly(t *testing.T) {
+	h := testHelper(t)
+	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}} }
+	c := serve(t, h)
+	id, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := c.Read()
+	if err != nil || m.Type != TypeAdmin || m.Run != id || m.Result != AdminAdmin || len(m.Reasons) != 1 || m.Reasons[0] != "group:docker" {
+		t.Errorf("%+v %v", m, err)
+	}
+	_ = context.Background()
+}

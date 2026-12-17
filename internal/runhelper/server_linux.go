@@ -41,8 +41,8 @@ type Config struct {
 	// (root's file, never the connector's word): the launcher checks that
 	// the runner can't open it (§8, step 2). Empty: the member has none.
 	MemberHome string
-	// Admin is the member's administrator check (§11.5); GroupCheck for
-	// now.
+	// Admin is the member's administrator check (§11.5); AdminChecker.Check is the
+	// real one; nil refuses every run (not checked).
 	Admin func(memberUID uint32) AdminResult
 	// CorePattern reads /proc/sys/kernel/core_pattern.
 	CorePattern func() (string, error)
@@ -70,7 +70,10 @@ func (c *Config) defaults() {
 		c.RetryEvery = 30 * time.Second
 	}
 	if c.Admin == nil {
-		c.Admin = GroupCheck
+		// No checker is never "clear".
+		c.Admin = func(uint32) AdminResult {
+			return AdminResult{Result: AdminNotChecked, Reasons: []string{"no_checker"}}
+		}
 	}
 }
 

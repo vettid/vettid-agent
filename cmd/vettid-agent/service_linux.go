@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -104,7 +105,7 @@ type serveParts struct {
 	stateDir   func(n string) (string, error) // the checked state folder
 	accounts   func(n string, cfg channel.ServiceConfig) error
 	// listen takes the channel's socket; the function closes it.
-	listen func(n string, cfg channel.ServiceConfig, logger *slog.Logger) (accept func(context.Context) (*hostConn, error), closeFn func() error, err error)
+	listen func(n string, cfg channel.ServiceConfig, logger *slog.Logger, memberAdmin *atomic.Bool) (accept func(context.Context) (*hostConn, error), closeFn func() error, err error)
 	key    func(n string, cfg channel.ServiceConfig) keyProtection
 	// idleStop, if not 0, replaces the configuration's.
 	idleStop time.Duration
@@ -120,9 +121,10 @@ func productionServe(n string, logger *slog.Logger) serveParts {
 		accounts: func(n string, cfg channel.ServiceConfig) error {
 			return channel.CheckAccounts(n, cfg, uint32(os.Getuid()))
 		},
-		listen: func(n string, cfg channel.ServiceConfig, logger *slog.Logger) (func(context.Context) (*hostConn, error), func() error, error) {
+		listen: func(n string, cfg channel.ServiceConfig, logger *slog.Logger, memberAdmin *atomic.Bool) (func(context.Context) (*hostConn, error), func() error, error) {
 			l, err := channel.Listen(channel.ListenConfig{
 				Socket: channel.SocketPath(n), MemberUID: cfg.MemberUID, Version: readVersion().Version,
+				MemberAdminNow: memberAdmin,
 				OnRefused: func(op channel.Op, err error) {
 					logger.Warn("a client was refused", "op", string(op), "refusal", channel.RefusalClass(err))
 				},
@@ -186,7 +188,10 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 		logger.Warn("runs and proxies are refused", "code", acc.code())
 	}
 	lr := newLinuxRuns(n, cfg, acc, logger)
-	accept, closeListener, err := p.listen(n, cfg, logger)
+	// The member is an administrator for every tool, new connections
+	// included, from the helper's `admin` result until a later `clear`
+	// (AGENT-LINUX-RUNTIME §11.3).
+	accept, closeListener, err := p.listen(n, cfg, logger, lr.memberAdmin)
 	switch {
 	case errors.Is(err, channel.ErrNotActivated):
 		return fail(codeSocket)

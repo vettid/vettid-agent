@@ -58,6 +58,8 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		if code := onlyName(fs, "status", *name, stderr, 0); code != 0 {
 			return code
 		}
+		dropSudoTicket()
+		defer dropSudoTicket()
 		code := runChannelCommand("status", *name, channel.OpStatus, noRequest, stdout, stderr)
 		// From an elevated process, status also sweeps the runner
 		// processes (AGENT-SEPARATE-ACCOUNT §3), whether or not the

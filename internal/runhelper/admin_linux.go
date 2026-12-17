@@ -3,37 +3,70 @@
 package runhelper
 
 import (
+	"context"
+	"sync"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
 // AdminResult is what the administrator check of the member says
 // (AGENT-LINUX-RUNTIME §11.3): admin, clear or not_checked, with fixed
 // reason codes.
-type AdminResult struct {
-	Result   string
-	Reasons  []string
-	Reported []string
+type AdminResult = admincheck.Outcome
+
+// AdminChecker is the helper's administrator check (§11.5): the checks of
+// §11.1 that need no bus, one at a time, and after one that could not be
+// completed, none for a minute (§11.3, chosen there): until then a run or a
+// proxy is refused without a check, as "not checked".
+//
+// The polkit and logind half of §11.1 is not here: it will come from the
+// policy checker's result file through External (a missing, stale or
+// unreadable result refuses runs there), and the helper never touches the
+// system bus. Until it is built, "clear" from this check does not cover
+// polkit.
+type AdminChecker struct {
+	mu   sync.Mutex
+	base admincheck.Config
+	// now is the clock, replaced by tests.
+	now func() time.Time
+
+	failed bool
+	at     time.Time
 }
 
-// GroupCheck is the checker this part of the helper has (AGENT-LINUX-RUNTIME
-// §11.5; the rest of §11 is not built yet): the member is an
-// administrator if it holds a refusing group (§11.1's group list) or uid 0;
-// a group database that can't be read is "not checked". It does NOT look
-// at sudo, doas, polkit, PAM or the services the member can command, so
-// `clear` from it means "no refusing group" only. It is the seam
-// (AdminCheck in Config) the full checker plugs into.
-func GroupCheck(memberUID uint32) AdminResult {
-	admin, err := channel.MemberHoldsAdminGroup(memberUID)
-	switch {
-	case err != nil:
-		return AdminResult{Result: AdminNotChecked, Reasons: []string{"groups_unread"}}
-	case admin:
-		return AdminResult{Result: AdminAdmin, Reasons: []string{"admin_group"}}
+// NewAdminChecker makes the checker for a pairing: the member's account,
+// the connector's and the runners' (§11.3, "held to more"). external is
+// the seam for the part that comes from the policy checker's result; nil
+// for none.
+func NewAdminChecker(svc channel.ServiceConfig, sys admincheck.Sys, external admincheck.External) *AdminChecker {
+	var service []uint32
+	service = append(service, svc.ConnectorUID)
+	service = append(service, svc.RunnerUIDs...)
+	return &AdminChecker{
+		base: admincheck.Config{
+			Sys: sys, MemberUID: svc.MemberUID, Service: service,
+			Refusing: channel.AdminGroups(), External: external,
+		},
+		now: time.Now,
 	}
-	return AdminResult{Result: AdminClear}
 }
 
-// now is the clock, replaced by tests.
+// Check makes the checks for the member (the helper's Config.Admin).
+func (a *AdminChecker) Check(memberUID uint32) AdminResult {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failed && a.now().Sub(a.at) < admincheck.RetryAfter {
+		return AdminResult{Result: AdminNotChecked, Reasons: []string{"retry_later"}}
+	}
+	cf := a.base
+	cf.MemberUID = memberUID
+	out := cf.Run(context.Background())
+	a.failed = out.Result == AdminNotChecked
+	a.at = a.now()
+	return out
+}
+
+// now is the clock of the protocol's time stamps, replaced by tests.
 var now = time.Now

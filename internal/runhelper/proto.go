@@ -64,12 +64,16 @@ const (
 // The helper's error codes (short and fixed; the connector maps them to
 // its own texts).
 const (
-	CodeBadRequest     = "bad_request"      // a frame or a field the helper does not accept
-	CodeBadDescriptors = "bad_descriptors"  // the wrong descriptors, or of the wrong kind
-	CodeBadSlot        = "bad_slot"         // slot not 1 or 2, or busy, or out of use
-	CodeBadRun         = "bad_run"          // a run id that is malformed, used, or not this connection's
-	CodeCwdNotAllowed  = "cwd_not_allowed"  // §7: cwd not acceptable
-	CodeMemberIsAdmin  = "member_is_admin"  // the administrator check (§11.5)
+	CodeBadRequest     = "bad_request"     // a frame or a field the helper does not accept
+	CodeBadDescriptors = "bad_descriptors" // the wrong descriptors, or of the wrong kind
+	CodeBadSlot        = "bad_slot"        // slot not 1 or 2, or busy, or out of use
+	CodeBadRun         = "bad_run"         // a run id that is malformed, used, or not this connection's
+	CodeCwdNotAllowed  = "cwd_not_allowed" // §7: cwd not acceptable
+	CodeMemberIsAdmin  = "member_is_admin" // the administrator check (§11.5)
+	// CodeServiceAdmin: the connector's or a runner's account holds a sudo
+	// or doas rule, or an administrator's group (§11.3, "held to more")
+	// (chosen; not in the spec: §11.3 says only that runs are refused).
+	CodeServiceAdmin   = "service_account_admin"
 	CodeRunFailed      = "run_failed"       // the run could not be made or started
 	CodeNotSupported   = "not_supported"    // a field this part of the helper does not take
 	CodeSlotOutOfUse   = "slot_out_of_use"  // the slot's cleanup was not confirmed

@@ -148,7 +148,7 @@ func baseCfg(s Sys) Config {
 	return Config{Sys: s, MemberUID: 1001, Service: []uint32{2001, 2002, 2003}, Refusing: []string{"docker", "lxd", "disk"}, Report: true}
 }
 
-func run(t *testing.T, s *fakeSys, mod func(*Config)) Outcome {
+func runCheck(t *testing.T, s *fakeSys, mod func(*Config)) Outcome {
 	t.Helper()
 	cf := baseCfg(s)
 	if mod != nil {
@@ -159,7 +159,7 @@ func run(t *testing.T, s *fakeSys, mod func(*Config)) Outcome {
 
 func TestStockMemberIsClear(t *testing.T) {
 	s := baseSys(t)
-	o := run(t, s, nil)
+	o := runCheck(t, s, nil)
 	if o.Result != OutClear {
 		t.Fatalf("%+v", o)
 	}
@@ -184,7 +184,7 @@ func adminReasons(o Outcome) []string {
 
 func TestMemberUIDs(t *testing.T) {
 	for uid, want := range map[uint32]string{0: "uid_zero", 65534: "uid_overflow"} {
-		o := run(t, baseSys(t), func(c *Config) { c.MemberUID = uid })
+		o := runCheck(t, baseSys(t), func(c *Config) { c.MemberUID = uid })
 		if !reflect.DeepEqual(adminReasons(o), []string{want}) {
 			t.Errorf("%d: %+v", uid, o)
 		}
@@ -194,17 +194,17 @@ func TestMemberUIDs(t *testing.T) {
 func TestRefusingGroupsAndReported(t *testing.T) {
 	s := baseSys(t)
 	s.files["/etc/group"] = fakeFile{data: strings.Replace(fxGroup, "docker:x:998:", "docker:x:998:fxuser", 1)}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"group:docker"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"group:docker"}) {
 		t.Errorf("%+v", o)
 	}
 	s = baseSys(t)
 	s.files["/etc/group"] = fakeFile{data: fxGroup + "adm:x:4:fxuser\nvideo:x:44:fxuser\ntty:x:5:fxuser\nsystemd-journal:x:990:fxuser\n"}
-	o := run(t, s, nil)
+	o := runCheck(t, s, nil)
 	if o.Result != OutClear || !reflect.DeepEqual(o.Reported, []string{"group:adm", "group:systemd-journal", "group:tty", "group:video"}) {
 		t.Errorf("%+v", o)
 	}
 	// The reported settings are left out when not asked for.
-	if o := run(t, s, func(c *Config) { c.Report = false }); o.Reported != nil {
+	if o := runCheck(t, s, func(c *Config) { c.Report = false }); o.Reported != nil {
 		t.Errorf("%+v", o)
 	}
 }
@@ -224,7 +224,7 @@ func TestUsrLocalWritable(t *testing.T) {
 	} {
 		s := baseSys(t)
 		s.stats = map[string]FileInfo{"/usr/local/bin": c.fi}
-		o := run(t, s, nil)
+		o := runCheck(t, s, nil)
 		got := reflect.DeepEqual(adminReasons(o), []string{"usr_local_writable"})
 		if got != c.want || (!c.want && o.Result != OutClear) {
 			t.Errorf("%s: %+v", name, o)
@@ -263,7 +263,7 @@ func TestEmptyPasswordRules(t *testing.T) {
 		if c.mod != nil {
 			c.mod(s)
 		}
-		o := run(t, s, nil)
+		o := runCheck(t, s, nil)
 		if c.admin != nil {
 			if !reflect.DeepEqual(adminReasons(o), c.admin) {
 				t.Errorf("%s: %+v", name, o)
@@ -287,7 +287,7 @@ func TestEmptyPasswordOfASudoRuleHolder(t *testing.T) {
 		}
 		return base(p, a)
 	}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"empty_password:other"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"empty_password:other"}) {
 		t.Errorf("%+v", o)
 	}
 }
@@ -306,7 +306,7 @@ func TestEmptyPasswordWhenSudoAsksForAnotherPassword(t *testing.T) {
 			}
 			return base(p, a)
 		}
-		o := run(t, s, nil)
+		o := runCheck(t, s, nil)
 		if !reflect.DeepEqual(adminReasons(o), []string{want}) && !(entry == "runaspw" && reflect.DeepEqual(adminReasons(o), []string{"empty_password:root"})) {
 			t.Errorf("%s: %+v", entry, o)
 		}
@@ -329,19 +329,19 @@ func execWith(t *testing.T, s *fakeSys, ll string, jsonDoc string) {
 func TestSudoRulesFromTheFixtures(t *testing.T) {
 	s := baseSys(t)
 	execWith(t, s, strings.TrimSuffix(fixture(t, "nopasswd.ll"), "exit=0\n"), fixture(t, "nopasswd.json"))
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"sudo_nopasswd"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"sudo_nopasswd"}) {
 		t.Errorf("%+v", o)
 	}
 	// A password-asking group rule keeps the tools.
 	s = baseSys(t)
 	execWith(t, s, strings.TrimSuffix(fixture(t, "group.ll"), "exit=0\n"), fixture(t, "group.json"))
-	if o := run(t, s, nil); o.Result != OutClear {
+	if o := runCheck(t, s, nil); o.Result != OutClear {
 		t.Errorf("%+v", o)
 	}
 	// A rule for another host only, from the sudoers files.
 	s = baseSys(t)
 	execWith(t, s, "", fixture(t, "nopasswd.json"))
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"sudo_nopasswd"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"sudo_nopasswd"}) {
 		t.Errorf("another host: %+v", o)
 	}
 }
@@ -467,7 +467,7 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 	} {
 		s := baseSys(t)
 		c.mod(s)
-		o := run(t, s, nil)
+		o := runCheck(t, s, nil)
 		if c.want == nil {
 			if o.Result != OutClear {
 				t.Errorf("%s: %+v", name, o)
@@ -483,7 +483,7 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 func TestNoSetuidSudoMeansNoSudoRules(t *testing.T) {
 	s := baseSys(t)
 	s.setuid = nil
-	if o := run(t, s, nil); o.Result != OutClear || len(s.calls) != 0 {
+	if o := runCheck(t, s, nil); o.Result != OutClear || len(s.calls) != 0 {
 		t.Errorf("%+v %v", o, s.calls)
 	}
 }
@@ -492,25 +492,25 @@ func TestSudoersIncludesAreInputs(t *testing.T) {
 	s := baseSys(t)
 	// An include file the member can write.
 	s.files["/etc/sudoers.d/90-x"] = fakeFile{data: "", chain: []FileInfo{{UID: 0, Mode: 0o755}, {UID: 0, Mode: 0o755}, {UID: 0, GID: 1002, Mode: 0o660}}}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:sudoers"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:sudoers"}) {
 		t.Errorf("%+v", o)
 	}
 	// An include file owned by another account.
 	s = baseSys(t)
 	s.files["/etc/sudoers.d/90-x"] = fakeFile{chain: []FileInfo{{UID: 0, Mode: 0o755}, {UID: 77, Mode: 0o644}}}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:sudoers"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:sudoers"}) {
 		t.Errorf("%+v", o)
 	}
 	// A folder the member can write.
 	s = baseSys(t)
 	s.dirCh = map[string][]FileInfo{"/etc/sudoers.d": {{UID: 0, Mode: 0o755}, {UID: 0, GID: 1002, Mode: 0o775}}}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:sudoers"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:sudoers"}) {
 		t.Errorf("%+v", o)
 	}
 	// A group the member isn't in, with group write, is fine.
 	s = baseSys(t)
 	s.files["/etc/sudoers.d/90-x"] = fakeFile{chain: []FileInfo{{UID: 0, Mode: 0o755}, {UID: 0, GID: 50, Mode: 0o660}}}
-	if o := run(t, s, nil); o.Result != OutClear {
+	if o := runCheck(t, s, nil); o.Result != OutClear {
 		t.Errorf("%+v", o)
 	}
 	// Relative and nested includes, a name with a dot skipped, %h refused.
@@ -520,18 +520,18 @@ func TestSudoersIncludesAreInputs(t *testing.T) {
 	s.files["/etc/more"] = fakeFile{data: "Defaults env_reset\n"}
 	s.dirs["/etc/sudoers.d"] = []string{"skipped.bak", "tilde~", "README"}
 	s.files["/etc/sudoers.d/skipped.bak"] = fakeFile{chain: []FileInfo{{UID: 9}}}
-	o := run(t, s, nil)
+	o := runCheck(t, s, nil)
 	if o.Result != OutAdmin || !reflect.DeepEqual(o.Reasons, []string{"input_changeable:sudoers"}) {
 		t.Errorf("%+v", o)
 	}
 	s.files["/etc/extra"] = fakeFile{data: ""}
-	if o := run(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:sudoers_include"}) {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:sudoers_include"}) {
 		t.Errorf("%+v", o)
 	}
 	// An include loop ends as "could not check".
 	s = baseSys(t)
 	s.files["/etc/sudoers"] = fakeFile{data: "@include /etc/sudoers\n"}
-	if o := run(t, s, nil); o.Result != OutNotChecked {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked {
 		t.Errorf("loop: %+v", o)
 	}
 }
@@ -554,7 +554,7 @@ func TestInputsTheMemberCanChange(t *testing.T) {
 		}
 		f.chain = c.chain
 		s.files[c.path] = f
-		o := run(t, s, nil)
+		o := runCheck(t, s, nil)
 		if !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:" + c.class}) {
 			t.Errorf("%s: %+v", name, o)
 		}
@@ -565,28 +565,28 @@ func TestUnreadableInputsAreNotChecked(t *testing.T) {
 	for _, p := range []string{"/etc/passwd", "/etc/group", "/etc/shadow", "/etc/sudoers"} {
 		s := baseSys(t)
 		s.read = map[string]error{p: errors.New("EIO")}
-		o := run(t, s, nil)
+		o := runCheck(t, s, nil)
 		if o.Result != OutNotChecked {
 			t.Errorf("%s: %+v", p, o)
 		}
 	}
 	s := baseSys(t)
 	delete(s.files, "/etc/passwd")
-	if o := run(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unreadable:accounts"}) {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unreadable:accounts"}) {
 		t.Errorf("%+v", o)
 	}
 	s = baseSys(t)
 	s.files["/etc/passwd"] = fakeFile{data: "+::::::\n"}
-	if o := run(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:accounts"}) {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:accounts"}) {
 		t.Errorf("%+v", o)
 	}
 	s = baseSys(t)
 	s.files["/etc/shadow"] = fakeFile{data: "broken\n"}
-	if o := run(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:shadow"}) {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:shadow"}) {
 		t.Errorf("%+v", o)
 	}
 	// A member that is not in the user database exactly once.
-	if o := run(t, baseSys(t), func(c *Config) { c.MemberUID = 4242 }); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"groups"}) {
+	if o := runCheck(t, baseSys(t), func(c *Config) { c.MemberUID = 4242 }); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"groups"}) {
 		t.Errorf("%+v", o)
 	}
 }
@@ -594,31 +594,31 @@ func TestUnreadableInputsAreNotChecked(t *testing.T) {
 func TestSudoConfAndDoas(t *testing.T) {
 	s := baseSys(t)
 	s.files["/etc/sudo.conf"] = fakeFile{data: "Plugin evil_policy evil.so\n"}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"sudo_plugin"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"sudo_plugin"}) {
 		t.Errorf("%+v", o)
 	}
 	// doas: a nopass rule for a group of the member, where a setuid doas is
 	// installed; the same file without the program says nothing.
 	s = baseSys(t)
 	s.files["/etc/doas.conf"] = fakeFile{data: "permit nopass :fxgrp\n"}
-	if o := run(t, s, nil); o.Result != OutClear {
+	if o := runCheck(t, s, nil); o.Result != OutClear {
 		t.Errorf("no doas installed: %+v", o)
 	}
 	s.setuid["doas"] = []string{"/usr/bin/doas"}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"doas_nopass"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"doas_nopass"}) {
 		t.Errorf("%+v", o)
 	}
 	s.files["/etc/doas.conf"] = fakeFile{data: "permit persist :fxgrp\npermit nopass bob\n"}
-	if o := run(t, s, nil); o.Result != OutClear || !reflect.DeepEqual(o.Reported, []string{"doas_persist"}) {
+	if o := runCheck(t, s, nil); o.Result != OutClear || !reflect.DeepEqual(o.Reported, []string{"doas_persist"}) {
 		t.Errorf("%+v", o)
 	}
 	delete(s.files, "/etc/doas.conf")
 	s.files["/usr/local/etc/doas.conf"] = fakeFile{data: "permit nopass fxuser\n"}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"doas_nopass"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"doas_nopass"}) {
 		t.Errorf("/usr/local/etc: %+v", o)
 	}
 	s.files["/usr/local/etc/doas.conf"] = fakeFile{data: "garbage here\n"}
-	if o := run(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:doas"}) {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:doas"}) {
 		t.Errorf("%+v", o)
 	}
 }
@@ -626,7 +626,7 @@ func TestSudoConfAndDoas(t *testing.T) {
 func TestPamServices(t *testing.T) {
 	s := baseSys(t)
 	s.files["/etc/pam.d/sudo"] = fakeFile{data: "auth sufficient pam_permit.so\n"}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"pam_nopassword:sudo"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"pam_nopassword:sudo"}) {
 		t.Errorf("%+v", o)
 	}
 	// A console.apps service (Fedora's userhelper).
@@ -637,42 +637,42 @@ func TestPamServices(t *testing.T) {
 	s.files["/etc/pam.d/vpnc"] = fakeFile{data: "auth sufficient pam_timestamp.so\nauth include system-auth\n"}
 	s.files["/etc/pam.d/config-util"] = fakeFile{data: "auth required pam_permit.so\n"}
 	s.files["/etc/pam.d/system-auth"] = fakeFile{data: fedoraSystemAuth}
-	o := run(t, s, nil)
+	o := runCheck(t, s, nil)
 	if !reflect.DeepEqual(adminReasons(o), []string{"pam_nopassword:config-util"}) || !reflect.DeepEqual(o.Reported, []string{"pam_timestamp:vpnc"}) {
 		t.Errorf("%+v", o)
 	}
 	// An unknown module in polkit-1, a name that is not a service name.
 	s = baseSys(t)
 	s.files["/etc/pam.d/polkit-1"] = fakeFile{data: "auth required pam_weird.so\n"}
-	if o := run(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unknown_pam:pam_weird"}) {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unknown_pam:pam_weird"}) {
 		t.Errorf("%+v", o)
 	}
 	s = baseSys(t)
 	s.dirs["/etc/security/console.apps"] = []string{"../evil"}
-	if o := run(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:console_apps"}) {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:console_apps"}) {
 		t.Errorf("%+v", o)
 	}
 	// polkit-1 with pam_rootok counts there only.
 	s = baseSys(t)
 	s.files["/etc/pam.d/polkit-1"] = fakeFile{data: "auth sufficient pam_rootok.so\nauth required pam_unix.so\n"}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"pam_nopassword:polkit-1"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"pam_nopassword:polkit-1"}) {
 		t.Errorf("%+v", o)
 	}
 	// A service with no file is judged by `other`; with none of that, skipped.
 	s = baseSys(t)
 	s.files["/etc/pam.d/other"] = fakeFile{data: "auth sufficient pam_permit.so\n"}
-	o = run(t, s, nil)
+	o = runCheck(t, s, nil)
 	if o.Result != OutAdmin {
 		t.Errorf("other: %+v", o)
 	}
 	delete(s.files, "/etc/pam.d/other")
-	if o := run(t, s, nil); o.Result != OutClear {
+	if o := runCheck(t, s, nil); o.Result != OutClear {
 		t.Errorf("no other: %+v", o)
 	}
 	// The next directories are tried.
 	s = baseSys(t)
 	s.files["/usr/lib/pam.d/doas"] = fakeFile{data: "auth required pam_permit.so\n"}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"pam_nopassword:doas"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"pam_nopassword:doas"}) {
 		t.Errorf("/usr/lib: %+v", o)
 	}
 }
@@ -691,7 +691,7 @@ func TestProbes(t *testing.T) {
 		}
 		return r
 	}
-	o := run(t, s, nil)
+	o := runCheck(t, s, nil)
 	if o.Result != OutAdmin || !reflect.DeepEqual(o.Reasons, []string{"root_service:kubernetes", "root_service:podman"}) {
 		t.Errorf("%+v", o)
 	}
@@ -699,7 +699,7 @@ func TestProbes(t *testing.T) {
 	s.probes = func(t ProbeTarget) ProbeResult {
 		return ProbeResult{Target: t, Status: map[bool]ProbeStatus{true: ProbeCouldNot, false: ProbeNo}[t.Name == "incus"]}
 	}
-	if o := run(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"probe:incus"}) {
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"probe:incus"}) {
 		t.Errorf("%+v", o)
 	}
 }
@@ -708,7 +708,7 @@ func TestServiceAccountsAreHeldToMore(t *testing.T) {
 	// A runner in sudo.
 	s := baseSys(t)
 	s.files["/etc/group"] = fakeFile{data: strings.Replace(fxGroup, "sudo:x:27:", "sudo:x:27:run1", 1)}
-	o := run(t, s, nil)
+	o := runCheck(t, s, nil)
 	// (The stock rules give the sudo group a rule too: both are told.)
 	if o.Result != OutAdmin || !reflect.DeepEqual(o.Reasons, []string{"svc_group", "svc_sudo_rule"}) || o.MemberAdmin() {
 		t.Errorf("%+v", o)
@@ -716,7 +716,7 @@ func TestServiceAccountsAreHeldToMore(t *testing.T) {
 	// The connector in a refusing group.
 	s = baseSys(t)
 	s.files["/etc/group"] = fakeFile{data: strings.Replace(fxGroup, "docker:x:998:", "docker:x:998:conn", 1)}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"svc_group"}) || o.MemberAdmin() {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"svc_group"}) || o.MemberAdmin() {
 		t.Errorf("%+v", o)
 	}
 	// A sudo rule for a runner, found by `sudo -ll -U`.
@@ -728,31 +728,31 @@ func TestServiceAccountsAreHeldToMore(t *testing.T) {
 		}
 		return base(p, a)
 	}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"svc_sudo_rule"}) || o.MemberAdmin() {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"svc_sudo_rule"}) || o.MemberAdmin() {
 		t.Errorf("%+v", o)
 	}
 	// A rule for the connector in the sudoers files (a rule of another host).
 	s = baseSys(t)
 	execWith(t, s, "", `{"User_Specs":[{"User_List":[{"username":"conn"}],"Host_List":[{"hostname":"elsewhere"}],"Cmnd_Specs":[{"Options":[]}]}]}`)
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"svc_sudo_rule"}) {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"svc_sudo_rule"}) {
 		t.Errorf("%+v", o)
 	}
 	// A doas rule for a runner.
 	s = baseSys(t)
 	s.setuid["doas"] = []string{"/usr/bin/doas"}
 	s.files["/etc/doas.conf"] = fakeFile{data: "permit run1\n"}
-	if o := run(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"svc_doas_rule"}) || o.MemberAdmin() {
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"svc_doas_rule"}) || o.MemberAdmin() {
 		t.Errorf("%+v", o)
 	}
 	// The member is also an administrator: the result is the member's.
 	s = baseSys(t)
 	s.files["/etc/group"] = fakeFile{data: strings.Replace(fxGroup, "docker:x:998:", "docker:x:998:fxuser,run1", 1)}
-	o = run(t, s, nil)
+	o = runCheck(t, s, nil)
 	if !o.MemberAdmin() || !reflect.DeepEqual(o.Reasons, []string{"group:docker", "svc_group"}) {
 		t.Errorf("%+v", o)
 	}
 	// A service uid that is not in the database once is not checked.
-	if o := run(t, baseSys(t), func(c *Config) { c.Service = []uint32{9999} }); o.Result != OutNotChecked {
+	if o := runCheck(t, baseSys(t), func(c *Config) { c.Service = []uint32{9999} }); o.Result != OutNotChecked {
 		t.Errorf("%+v", o)
 	}
 }
@@ -760,7 +760,7 @@ func TestServiceAccountsAreHeldToMore(t *testing.T) {
 func TestExternalSeam(t *testing.T) {
 	// The polkit and logind half comes from a result file in a later part;
 	// until then a helper passes nil and nothing is added.
-	o := run(t, baseSys(t), func(c *Config) {
+	o := runCheck(t, baseSys(t), func(c *Config) {
 		c.External = func(context.Context) ExternalResult {
 			return ExternalResult{Admin: []string{"polkit:x"}, NotChecked: []string{"external:stale"}, Reported: []string{"polkit_keep"}}
 		}
@@ -768,7 +768,7 @@ func TestExternalSeam(t *testing.T) {
 	if o.Result != OutAdmin || !reflect.DeepEqual(o.Reasons, []string{"polkit:x"}) || !reflect.DeepEqual(o.Reported, []string{"polkit_keep"}) {
 		t.Errorf("%+v", o)
 	}
-	o = run(t, baseSys(t), func(c *Config) {
+	o = runCheck(t, baseSys(t), func(c *Config) {
 		c.External = func(context.Context) ExternalResult { return ExternalResult{NotChecked: []string{"external:stale"}} }
 	})
 	if o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"external:stale"}) {

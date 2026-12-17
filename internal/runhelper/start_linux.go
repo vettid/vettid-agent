@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
@@ -125,7 +126,7 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 	}
 	h := New(Config{
 		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
-		LauncherPath: exe, Admin: GroupCheck, CorePattern: read, Log: log,
+		LauncherPath: exe, Admin: NewAdminChecker(cfg, admincheck.System{}, nil).Check, CorePattern: read, Log: log,
 		Cleaners: [2]*Cleaner{
 			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),
 			NewCleaner(cfg.RunnerUIDs[1], gids[1], channel.RunnerUser(name, 2), exe),

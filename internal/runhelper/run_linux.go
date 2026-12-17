@@ -115,7 +115,14 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	res := h.cfg.Admin(h.cfg.Svc.MemberUID)
 	send(Message{Type: TypeAdmin, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
 	if res.Result != AdminClear {
-		failWith(CodeMemberIsAdmin)
+		// A result that is only about the service's own accounts is not the
+		// member's (the connector tells them apart); anything else, a result
+		// that could not be completed included, is member_is_admin (§7).
+		if res.Result == AdminAdmin && !res.MemberAdmin() {
+			failWith(CodeServiceAdmin)
+		} else {
+			failWith(CodeMemberIsAdmin)
+		}
 		end(false)
 		return
 	}

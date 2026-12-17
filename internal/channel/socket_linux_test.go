@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -323,6 +324,24 @@ func TestAcceptMemberIsAdmin(t *testing.T) {
 		t.Errorf("MemberAdmin: %v, want ErrMemberIsAdmin", err)
 	}
 	recv(t, s.refused)
+	// The same fact kept up to date while the service runs (the run
+	// helper's newest result): read at each connection.
+	var live atomic.Bool
+	path, s = serve(t, ListenConfig{MemberUID: uid, MemberAdminNow: &live, groupsOf: none})
+	if err := dialAs(t, path, OpMCP); err != nil {
+		t.Errorf("the flag clear: %v", err)
+	}
+	recv(t, s.ids)
+	live.Store(true)
+	if err := dialAs(t, path, OpMCP); !errors.Is(err, ErrMemberIsAdmin) {
+		t.Errorf("the flag set: %v, want ErrMemberIsAdmin", err)
+	}
+	recv(t, s.refused)
+	live.Store(false)
+	if err := dialAs(t, path, OpMCP); err != nil {
+		t.Errorf("the flag cleared again: %v", err)
+	}
+	recv(t, s.ids)
 	// A group the client holds, though the group database doesn't list it.
 	held := func([]uint32) ([]string, error) { return []string{"docker"}, nil }
 	path, s = serve(t, ListenConfig{MemberUID: uid, groupsOf: none, peerNames: held})
