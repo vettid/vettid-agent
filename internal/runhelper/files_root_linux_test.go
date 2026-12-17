@@ -68,8 +68,47 @@ func TestRunRootNeedsATmpfs(t *testing.T) {
 		t.Fatalf("a tmpfs run root refused: %v", err)
 	}
 	r.Close()
-	// A tmpfs of a bind mount of a folder of the same device is not a case
-	// (a bind mount keeps the device): a tmpfs mounted over the folder is.
+}
+
+// Each half of the tmpfs rule alone: a folder inside a tmpfs is of the
+// tmpfs magic but on the device of its parent (not a mount of its own),
+// and a ramfs is a mount of its own but not a tmpfs.
+func TestRunRootTmpfsRuleHalves(t *testing.T) {
+	rootTest(t)
+	base, err := os.MkdirTemp("/usr/local/libexec", "vettid-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	_ = os.Chmod(base, 0o755)
+	mnt := filepath.Join(base, "mnt")
+	if err := os.Mkdir(mnt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mount", "-t", "tmpfs", "-o", "mode=0755,size=1m", "tmpfs", mnt).CombinedOutput(); err != nil {
+		t.Skipf("a tmpfs can't be mounted here: %v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("umount", mnt).Run() })
+	inner := filepath.Join(mnt, "run")
+	if err := os.Mkdir(inner, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(inner, 0o711)
+	if _, err := OpenRunRoot(inner); err == nil {
+		t.Error("a folder inside a tmpfs accepted: it is not a mount of its own")
+	}
+	ram := filepath.Join(base, "ram")
+	if err := os.Mkdir(ram, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mount", "-t", "ramfs", "-o", "mode=0711", "ramfs", ram).CombinedOutput(); err != nil {
+		t.Skipf("a ramfs can't be mounted here: %v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("umount", ram).Run() })
+	_ = os.Chmod(ram, 0o711)
+	if _, err := OpenRunRoot(ram); err == nil {
+		t.Error("a ramfs accepted as the run root")
+	}
 }
 
 func TestRunRootRefusals(t *testing.T) {
