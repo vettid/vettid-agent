@@ -32,19 +32,25 @@ func memfd(t *testing.T, b []byte, seals int) *os.File {
 
 var elf = append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, 60)...)
 
+// The four seals, spelled here and not taken from the code under test.
+const fourSeals = unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK | unix.F_SEAL_SEAL
+
 func TestCheckProgramFile(t *testing.T) {
 	old := kernelRelease
 	t.Cleanup(func() { kernelRelease = old })
 	kernelRelease = func() string { return "6.1.0" } // before F_SEAL_EXEC
-	if err := CheckProgramFile(memfd(t, elf, sealsNeeded)); err != nil {
+	if err := CheckProgramFile(memfd(t, elf, fourSeals)); err != nil {
 		t.Errorf("a sealed ELF: %v", err)
 	}
 	for name, f := range map[string]*os.File{
 		"unsealed":        memfd(t, elf, 0),
 		"write seal only": memfd(t, elf, unix.F_SEAL_WRITE),
 		"no seal seal":    memfd(t, elf, unix.F_SEAL_WRITE|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK),
-		"not ELF":         memfd(t, []byte("#!/bin/sh\nexit 0\n    "), sealsNeeded),
-		"empty":           memfd(t, nil, sealsNeeded),
+		"no write seal":   memfd(t, elf, unix.F_SEAL_GROW|unix.F_SEAL_SHRINK|unix.F_SEAL_SEAL),
+		"no grow seal":    memfd(t, elf, unix.F_SEAL_WRITE|unix.F_SEAL_SHRINK|unix.F_SEAL_SEAL),
+		"no shrink seal":  memfd(t, elf, unix.F_SEAL_WRITE|unix.F_SEAL_GROW|unix.F_SEAL_SEAL),
+		"not ELF":         memfd(t, []byte("#!/bin/sh\nexit 0\n    "), fourSeals),
+		"empty":           memfd(t, nil, fourSeals),
 	} {
 		if err := CheckProgramFile(f); err == nil {
 			t.Errorf("%s accepted", name)
@@ -73,7 +79,7 @@ func TestCheckProgramFile(t *testing.T) {
 	// S_IXOTH.
 	noexec := memfd(t, elf, 0)
 	if err := noexec.Chmod(0o660); err == nil {
-		if _, err := unix.FcntlInt(noexec.Fd(), unix.F_ADD_SEALS, sealsNeeded); err == nil {
+		if _, err := unix.FcntlInt(noexec.Fd(), unix.F_ADD_SEALS, fourSeals); err == nil {
 			if err := CheckProgramFile(noexec); err == nil {
 				t.Error("a file without S_IXOTH accepted")
 			}
@@ -85,7 +91,7 @@ func TestCheckProgramFile(t *testing.T) {
 func TestCheckProgramFileNeedsExecSealOnNewKernels(t *testing.T) {
 	old := kernelRelease
 	t.Cleanup(func() { kernelRelease = old })
-	f := memfd(t, elf, sealsNeeded)
+	f := memfd(t, elf, fourSeals)
 	kernelRelease = func() string { return "6.8.0-100-generic" }
 	if err := CheckProgramFile(f); err == nil || !strings.Contains(err.Error(), "sealed") {
 		t.Errorf("on 6.8 without F_SEAL_EXEC: %v", err)
@@ -161,7 +167,7 @@ func TestCheckDescriptors(t *testing.T) {
 	const need = unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK
 	mk := func() []*os.File {
 		p := pipeFiles(t, 3)
-		return append([]*os.File{memfd(t, elf, sealsNeeded)}, p...)
+		return append([]*os.File{memfd(t, elf, fourSeals)}, p...)
 	}
 	m := goodStart()
 	m.SecretFile = false

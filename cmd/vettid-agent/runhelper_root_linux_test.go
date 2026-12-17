@@ -93,6 +93,12 @@ func setupHelper(t *testing.T) *hEnv {
 	// after each connection: systemd's default start limit (five in ten
 	// seconds) would stop the unit (the real unit keeps the note's text).
 	lines[0] = lines[0] + "\nStartLimitIntervalSec=0"
+	// The helper itself holds a supplementary group, which no run may keep.
+	for i, l := range lines {
+		if l == "[Service]" {
+			lines[i] = l + "\nSupplementaryGroups=disk"
+		}
+	}
 	for name, body := range map[string]string{h.hService: strings.Join(lines, "\n"), h.hSocket: install.RunHelperSocketText(e.name)} {
 		if err := os.WriteFile(units+name, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
