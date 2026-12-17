@@ -170,7 +170,7 @@ jobs:
           set -o pipefail
           go test -count=1 -v ./internal/channel | tee "$RUNNER_TEMP/channel.txt"
           go test -count=1 -v -run "TestElevated|TestStubOverPipe" ./cmd/vettid-agent | tee -a "$RUNNER_TEMP/channel.txt"
-          for t in TestOtherUserRefused TestAdminWhoIsNotTheMember TestSquatterRefused TestReadPipeAdminOnly \
+          for t in TestOtherUserRefused TestAdminWhoIsNotTheMember TestSquatterRefused TestReadPipeAdminOnly TestReadRunConfigAdminOnly \
                    TestAppContainerRefused TestPipeRemoteRefused TestPipeRejectRemoteFlag TestPipeAnonymousRefused \
                    TestTokenIdentityElevation TestPipeFailedInstanceKeepsName TestPipeBusy \
                    TestNeitherMemberNorAdminRefusedBeforeHello TestSilentClientDoesNotBlock TestAdminReserveBeyondMaxConns TestAdmittedQueueHoldsTheReserve \

@@ -551,7 +551,7 @@ func TestRealStepsOrder(t *testing.T) {
 	}
 	r1, _ := runner.Name("work", 1)
 	r2, _ := runner.Name("work", 2)
-	want := []string{"the program folder ", "the shared folder ", "the configuration file ", "the event source ",
+	want := []string{"the program folder ", "the shared folder ", "the configuration file ", "the run configuration ", "the event source ",
 		"the service ", "the service account's privilege ", "the runner account " + r1, "the scheduled-task deny entry for the run account " + r1,
 		"the runner account " + r2, "the scheduled-task deny entry for the run account " + r2,
 		"the record of the run accounts' SIDs ", "the Start menu shortcuts", "closing the service"}
@@ -577,6 +577,24 @@ func TestRealStepsOrder(t *testing.T) {
 	if _, err := realSteps(Options{Name: "work", Program: filepath.Join(dir, "missing.exe")}, &in); !errors.Is(err, ErrInstallFailed) {
 		t.Errorf("a missing program: %v", err)
 	}
+}
+
+// stepIndex is the index of the one step whose name starts with what.
+func stepIndex(t *testing.T, steps []step, what string) int {
+	t.Helper()
+	at := -1
+	for i, s := range steps {
+		if strings.HasPrefix(s.what, what) {
+			if at >= 0 {
+				t.Fatalf("two steps named %q", what)
+			}
+			at = i
+		}
+	}
+	if at < 0 {
+		t.Fatalf("no step named %q", what)
+	}
+	return at
 }
 
 func TestWithCleanup(t *testing.T) {
@@ -711,7 +729,8 @@ func TestRunnerStep(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return steps[8], in
+		r2, _ := runner.Name("work", 2)
+		return steps[stepIndex(t, steps, "the runner account "+r2)], in
 	}
 	name, _ := runner.Name("work", 2)
 	s, in := mk()
@@ -1093,7 +1112,9 @@ func TestTaskDenyStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runnerSteps := steps[6:10]
+	r1, _ := runner.Name("work", 1)
+	first := stepIndex(t, steps, "the runner account "+r1)
+	runnerSteps := steps[first : first+4]
 	if err := runSteps(runnerSteps); err != nil {
 		t.Fatal(err)
 	}

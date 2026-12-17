@@ -60,6 +60,10 @@ type hostConn struct {
 	refuse      func(err error) error // refused, and closed
 	close       func() error          // may be called more than once
 	setDeadline func(time.Time) error
+	// admin says the client is an elevated administrator, by the proof
+	// pair takes (channel.Admit): User Account Control in force and the
+	// member not the built-in Administrator.
+	admin bool
 }
 
 // serviceProtectors is the service's protector choice for its state in
@@ -107,6 +111,9 @@ type serviceHost struct {
 	// SlotLines is what status says of the run slots (Windows); nil says
 	// nothing.
 	SlotLines func() []string
+	// RunLine is what status tells an elevated administrator of the run
+	// configuration (Windows); nil says nothing.
+	RunLine func() string
 	// runs is the platform's run starter (Windows: *serviceSlots), for
 	// the runtest build's test operation; nil where runs are not built.
 	runs any
@@ -351,7 +358,7 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		if c.accept() != nil {
 			return
 		}
-		h.status(c.rw)
+		h.status(c.rw, c.admin)
 	case channel.OpLive:
 		defer c.close()
 		_ = c.setDeadline(time.Now().Add(requestWait))
@@ -546,7 +553,7 @@ func (h *serviceHost) loadRecord() (*pairing.Record, error) {
 
 // status answers `status --name`: what status shows for a state
 // directory, read without the vault.
-func (h *serviceHost) status(rw io.ReadWriter) {
+func (h *serviceHost) status(rw io.ReadWriter, admin bool) {
 	out := &consoleWriter{w: rw}
 	// The client sends its request line before it reads the answer: read
 	// it first, so the answer and the close never race its write.
@@ -559,7 +566,7 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 	switch {
 	case errors.Is(err, state.ErrNotFound):
 		fmt.Fprintln(out, "Not paired. An administrator pairs it with `vettid-agent pair --name <name>`, as the README says.")
-		h.writeSlots(out)
+		h.writeSlots(out, admin)
 		out.exit(0)
 		return
 	case err != nil:
@@ -577,7 +584,7 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 	writeStatus(out, h.Dir, v, rec, time.Now())
 	clear(rec.Device)
 	clear(rec.Leash)
-	h.writeSlots(out)
+	h.writeSlots(out, admin)
 	out.exit(0)
 }
 
@@ -588,13 +595,17 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 // request is read.
 var testOpHandlers = map[channel.Op]func(ctx context.Context, h *serviceHost, rw io.ReadWriter, requestRead func()){}
 
-// writeSlots adds what the run slots say to status (SlotLines).
-func (h *serviceHost) writeSlots(w io.Writer) {
-	if h.SlotLines == nil {
-		return
+// writeSlots adds what the run slots say to status (SlotLines), and for
+// an elevated administrator the run configuration (RunLine): the member's
+// agent is not shown the run path's folders or the variables' names.
+func (h *serviceHost) writeSlots(w io.Writer, admin bool) {
+	if h.SlotLines != nil {
+		for _, l := range h.SlotLines() {
+			fmt.Fprintln(w, l)
+		}
 	}
-	for _, l := range h.SlotLines() {
-		fmt.Fprintln(w, l)
+	if admin && h.RunLine != nil {
+		fmt.Fprintln(w, h.RunLine())
 	}
 }
 

@@ -55,6 +55,9 @@ type serviceSlots struct {
 	// it is written to the store: a write that fails still holds runs.
 	heldMu sync.Mutex
 	held   string
+	// run is the run configuration's settings (loadRunSettings), set at
+	// the start before any client is served, and not changed after.
+	run runSettings
 }
 
 // holdTasks holds runs after one was refused because a run account was

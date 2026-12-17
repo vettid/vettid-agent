@@ -617,6 +617,36 @@ func CheckRunEnv(names []string) error {
 	return nil
 }
 
+// CheckRunVars checks the run variables of the separate-account mode,
+// which come with their values from the service's run configuration,
+// never from its environment (AGENT-SEPARATE-ACCOUNT §3): the names as
+// CheckRunEnv checks them, each once, and each value at most
+// MaxEnvValueLen bytes with no NUL byte. Its errors name a variable, never
+// its value.
+func CheckRunVars(vars []Var) error {
+	names := make([]string, len(vars))
+	for i, v := range vars {
+		names[i] = v.Name
+	}
+	if err := CheckRunEnv(names); err != nil {
+		return err
+	}
+	for i, v := range vars {
+		for _, w := range vars[:i] {
+			if sameName(v.Name, w.Name) {
+				return fmt.Errorf("--run-env %s: named twice", v.Name)
+			}
+		}
+		if len(v.Value) > MaxEnvValueLen {
+			return fmt.Errorf("--run-env %s: its value is longer than %d bytes", v.Name, MaxEnvValueLen)
+		}
+		if strings.IndexByte(v.Value, 0) >= 0 {
+			return fmt.Errorf("--run-env %s: its value holds a NUL byte", v.Name)
+		}
+	}
+	return nil
+}
+
 func checkAbsDir(p string) error {
 	if p == "" || strings.IndexByte(p, 0) >= 0 {
 		return errors.New("is empty or invalid")

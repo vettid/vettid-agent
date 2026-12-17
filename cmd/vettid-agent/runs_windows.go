@@ -759,14 +759,7 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 		return runstart.Spec{}, true, err
 	}
 	f := lease.Folders
-	sysRoot := os.Getenv("SystemRoot")
-	env := []string{
-		"SystemRoot=" + sysRoot, "windir=" + sysRoot, "SystemDrive=" + os.Getenv("SystemDrive"),
-		"PATH=" + filepath.Join(sysRoot, "System32"),
-		"USERPROFILE=" + f.Path(runfolders.Home), "HOME=" + f.Path(runfolders.Home),
-		"TEMP=" + f.Path(runfolders.Tmp), "TMP=" + f.Path(runfolders.Tmp),
-		"APPDATA=" + f.Path(runfolders.AppData), "LOCALAPPDATA=" + f.Path(runfolders.LocalAppData),
-	}
+	env := serviceRunEnv(f.Path, os.Getenv("SystemRoot"), os.Getenv("SystemDrive"), ss.run)
 	cmd := []string{windows.EscapeArg(program)}
 	for _, a := range args {
 		cmd = append(cmd, windows.EscapeArg(a))
