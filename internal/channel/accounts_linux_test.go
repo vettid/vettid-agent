@@ -119,6 +119,52 @@ func TestAccountsRefusals(t *testing.T) {
 		{"the connector is in gid 0 by a second name", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
 			b.group = append(b.group, "wheel0:x:0:"+cu)
 		}, ReasonConnectorAdmin},
+		{"the connector is in sudo", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) { b.group = append(b.group, "sudo:x:27:"+cu) }, ReasonConnectorAdmin},
+		{"the connector is in wheel", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) { b.group = append(b.group, "wheel:x:10:"+cu) }, ReasonConnectorAdmin},
+		{"the connector is in admin", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) { b.group = append(b.group, "admin:x:120:"+cu) }, ReasonConnectorAdmin},
+		{"the connector is in sudo's gid by another name", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.group = append(b.group, "sudo:x:27:", "ops:x:27:"+cu)
+		}, ReasonConnectorAdmin},
+		{"a runner is in sudo", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) { b.group = append(b.group, "sudo:x:27:"+r1) }, ReasonRunnerAdmin},
+		{"a runner is in wheel", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) { b.group = append(b.group, "wheel:x:10:"+r2) }, ReasonRunnerAdmin},
+		{"a runner is in admin", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) { b.group = append(b.group, "admin:x:120:"+r1) }, ReasonRunnerAdmin},
+		{"a runner's primary group is wheel's gid", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.group = append(b.group, "wheel:x:10:")
+			b.replace(&b.passwd, r2, r2+":x:992:10::/:/usr/sbin/nologin")
+		}, ReasonRunnerAdmin},
+		{"the connector's primary group is not its own", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.group = append(b.group, "other:x:4242:")
+			b.replace(&b.passwd, cu, cu+":x:990:4242::/nonexistent:/usr/sbin/nologin")
+		}, ReasonAccountMissing},
+		{"the connector's account is in the database twice", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, cu+":x:5000:990::/:/usr/sbin/nologin")
+		}, ReasonAccountAliased},
+		{"a runner's account is in the database twice", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, r2+":x:5000:992::/:/usr/sbin/nologin")
+		}, ReasonAccountAliased},
+		{"the connector's group is in the database twice", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.group = append(b.group, cu+":x:5000:")
+		}, ReasonAccountAliased},
+		{"a runner's group is in the database twice", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.group = append(b.group, r1+":x:5000:")
+		}, ReasonAccountAliased},
+		{"the member group is in the database twice", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.group = append(b.group, mg+":x:5000:")
+		}, ReasonAccountAliased},
+		{"the connector's group lists a member", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, "bob:x:1002:1002::/home/bob:/bin/bash")
+			b.replace(&b.group, cu+":", cu+":x:990:bob")
+		}, ReasonConnectorGroup},
+		{"the connector lists itself in its group", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.replace(&b.group, cu+":", cu+":x:990:"+cu)
+		}, ReasonConnectorGroup},
+		{"the connector's group is another user's primary group", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, "bob:x:1002:990::/home/bob:/bin/bash")
+		}, ReasonConnectorGroup},
+		{"a second name for the connector's gid has a member", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, "bob:x:1002:1002::/home/bob:/bin/bash")
+			b.group = append(b.group, "again:x:990:bob")
+		}, ReasonConnectorGroup},
 		{"a runner is in docker", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) { b.group = append(b.group, "docker:x:998:"+r2) }, ReasonRunnerAdmin},
 		{"a runner is in the connector's group", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
 			b.replace(&b.group, cu+":", cu+":x:990:"+r1)
@@ -175,11 +221,23 @@ func TestAccountsRefusals(t *testing.T) {
 }
 
 func TestParseAccountDB(t *testing.T) {
-	db, err := parseAccountDB(strings.NewReader("# c\n\n+@nis\nroot:x:0:0::/root:/bin/sh\n"), strings.NewReader("root:x:0:\nadm:x:4:a,b\n"))
+	db, err := parseAccountDB(strings.NewReader("# c\n\nroot:x:0:0::/root:/bin/sh\n"), strings.NewReader("root:x:0:\nadm:x:4:a,b\n"))
 	if err != nil || len(db.users) != 1 || len(db.groups) != 2 || len(db.groups[1].members) != 2 {
 		t.Fatalf("%+v %v", db, err)
 	}
-	for _, bad := range [][2]string{{"root:x:zero:0::/:/\n", ""}, {"root:x\n", ""}, {"", "g:x:y:\n"}, {"", "g:x\n"}} {
+	for _, bad := range [][2]string{
+		{"root:x:zero:0::/:/\n", ""}, {"root:x\n", ""}, {"", "g:x:y:\n"}, {"", "g:x\n"},
+		// Field counts: all 7 and all 4, no more, no fewer.
+		{"root:x:0:0\n", ""}, {"root:x:0:0:r:/root\n", ""}, {"root:x:0:0:r:/root:/bin/sh:extra\n", ""},
+		{"", "g:x:4\n"}, {"", "g:x:4:a:extra\n"},
+		// NIS compat lines, with or without a uid, are refused.
+		{"+@nis\n", ""}, {"+::::::\n", ""}, {"+bob:x:0:0::/:/bin/sh\n", ""}, {"-bob\n", ""}, {"-bob:x:0:0::/:/bin/sh\n", ""},
+		{"", "+@nis\n"}, {"", "+:::\n"}, {"", "+g:x:4:\n"}, {"", "-g\n"},
+		// White space around a name or a member.
+		{" root:x:0:0::/root:/bin/sh\n", ""}, {"root :x:0:0::/root:/bin/sh\n", ""},
+		{"", " adm:x:4:\n"}, {"", "adm :x:4:\n"}, {"", "adm:x:4:a, b\n"}, {"", "adm:x:4:a ,b\n"}, {"", "adm:x:4: a\n"},
+		{":x:0:0::/:/bin/sh\n", ""}, {"", ":x:4:\n"},
+	} {
 		if _, err := parseAccountDB(strings.NewReader(bad[0]), strings.NewReader(bad[1])); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
@@ -189,7 +247,7 @@ func TestParseAccountDB(t *testing.T) {
 func TestHeldGroups(t *testing.T) {
 	const n = "work"
 	b := newDB(n)
-	b.group = append(b.group, "docker:x:998:", "storage:x:6:")
+	b.group = append(b.group, "docker:x:998:", "storage:x:6:", "sudo:x:27:")
 	db := b.db(t)
 	for _, tc := range []struct {
 		name string
@@ -197,7 +255,12 @@ func TestHeldGroups(t *testing.T) {
 		want bool
 	}{
 		{"its own group only", []uint32{990, 990}, false},
-		{"an unrelated group", []uint32{990, 4242}, false},
+		{"an unnamed group, effective", []uint32{990, 4242}, true},
+		{"an unnamed group, supplementary", []uint32{990, 990, 990, 4242}, true},
+		{"an unnamed real gid", []uint32{4242, 990}, true},
+		{"an unrelated named group", []uint32{990, 1001}, true},
+		{"sudo's gid", []uint32{990, 27}, true},
+		{"no gids at all", nil, false},
 		{"gid 0 as the effective gid", []uint32{990, 0}, true},
 		{"gid 0 supplementary", []uint32{990, 990, 0}, true},
 		{"docker", []uint32{990, 998}, true},

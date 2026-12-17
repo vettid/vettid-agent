@@ -32,11 +32,41 @@ func systemctlPath() (string, bool) {
 	return "", false
 }
 
+// How long systemctl may take, and how long after that its output pipe
+// may stay open (a program it started that holds the pipe is cut off);
+// tests shorten them.
+var (
+	systemctlTimeout   = 5 * time.Second
+	systemctlWaitDelay = 2 * time.Second
+)
+
+// maxSystemctlOutput bounds what is read of systemctl's answer; four
+// properties fit in far less. More than that is no answer.
+const maxSystemctlOutput = 64 << 10
+
+// cappedBuffer keeps at most max bytes and notes any more, still taking
+// every write so the program never blocks on a full pipe.
+type cappedBuffer struct {
+	buf  []byte
+	max  int
+	over bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := c.max - len(c.buf); len(p) <= room {
+		c.buf = append(c.buf, p...)
+	} else {
+		c.buf = append(c.buf, p[:room]...)
+		c.over = true
+	}
+	return len(p), nil
+}
+
 // serviceRefusal: a *serviceRefusedError if pairing n's service is failed
 // with one of its own exit codes (as systemd's properties say), else nil,
 // also when the state can't be read. `systemctl show` answers any user.
 func serviceRefusal(n string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), systemctlTimeout)
 	defer cancel()
 	path, ok := systemctlPath()
 	if !ok {
@@ -44,11 +74,13 @@ func serviceRefusal(n string) error {
 	}
 	c := exec.CommandContext(ctx, path, "show", "--property=ActiveState,SubState,Result,ExecMainStatus", "--", install.ConnectorServiceUnit(n))
 	c.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
-	out, err := c.Output()
-	if err != nil {
+	c.WaitDelay = systemctlWaitDelay
+	out := &cappedBuffer{max: maxSystemctlOutput}
+	c.Stdout = out
+	if err := c.Run(); err != nil || out.over {
 		return nil
 	}
-	return parseRefusal(string(out))
+	return parseRefusal(string(out.buf))
 }
 
 // parseRefusal reads `systemctl show`'s properties: the unit failed, or

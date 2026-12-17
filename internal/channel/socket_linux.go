@@ -43,6 +43,10 @@ const (
 	activationFD = 3
 )
 
+// rootOps are the operations root (an elevated command) may ask for on
+// Linux.
+var rootOps = map[Op]bool{OpPair: true, OpForget: true, OpStatus: true}
+
 // adminGroups are the refusing groups the service checks at each
 // connection (owner decisions a, GC #16214 and #16258;
 // AGENT-LINUX-RUNTIME §11.1 and §11.3): groups that give root, or what
@@ -495,6 +499,13 @@ func (l *Listener) hello(c *ServerConn, busy bool, cred *unix.Ucred, gids []uint
 		err = fmt.Errorf("the client's groups can't be read: %w", gerr)
 	} else if id, err = l.identify(cred, gids); err == nil {
 		err = Admit(op, id)
+		// On Linux root asks for pair, forget and status only: the live
+		// query and the runners op are the Windows service's (and a later
+		// part's), and root's hello is never refused as busy, so nothing
+		// else is offered to it (chosen; not in the spec).
+		if err == nil && id.ElevatedAdmin && !rootOps[op] {
+			err = ErrNotAllowed
+		}
 	}
 	if err != nil {
 		// The client learns only not_allowed, or member_is_admin.

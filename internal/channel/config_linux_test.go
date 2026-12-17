@@ -3,6 +3,7 @@
 package channel
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +69,13 @@ func TestConfigRefusals(t *testing.T) {
 		{name: "unknown field", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"extra":1}`, text: "not valid configuration"},
 		{name: "not JSON", mode: 0o640, body: `member=1`, text: "not valid configuration"},
 		{name: "trailing data", mode: 0o640, body: goodConfig + `{}`, text: "not valid configuration"},
+		{name: "trailing garbage", mode: 0o640, body: goodConfig + ` x`, text: "not valid configuration"},
+		{name: "trailing comma", mode: 0o640, body: goodConfig + `,`, text: "not valid configuration"},
+		{name: "trailing value", mode: 0o640, body: goodConfig + "\n1", text: "not valid configuration"},
+		{name: "trailing NUL", mode: 0o640, body: goodConfig + "\x00", text: "not valid configuration"},
+		{name: "path too long", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_path":["/` + strings.Repeat("a", 4096) + `"]}`, text: "run_path"},
+		{name: "idle stop just under the floor", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"idle_stop_seconds":29}`, text: "idle_stop_seconds"},
+		{name: "idle stop negative", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"idle_stop_seconds":-30}`, text: "idle_stop_seconds"},
 		{name: "member root", mode: 0o640, body: `{"member_uid":0,"connector_uid":990,"runner_uids":[991,992]}`, text: "member_uid"},
 		{name: "member nobody", mode: 0o640, body: `{"member_uid":65534,"connector_uid":990,"runner_uids":[991,992]}`, text: "member_uid"},
 		{name: "connector root", mode: 0o640, body: `{"member_uid":1001,"connector_uid":0,"runner_uids":[991,992]}`, text: "connector_uid"},
@@ -168,5 +176,70 @@ func TestCheckRootFolders(t *testing.T) {
 	}
 	if err := CheckRootFolders("/usr"); err != nil {
 		t.Errorf("/usr: %v", err)
+	}
+}
+
+// Trailing white space after the object is fine; the idle floor is 30.
+func TestConfigTrailingSpaceAndIdleFloor(t *testing.T) {
+	if _, err := readServiceConfigAt(writeConfig(t, goodConfig+" \n\t\r\n", 0o640), testWant()); err != nil {
+		t.Errorf("trailing white space: %v", err)
+	}
+	c, err := readServiceConfigAt(writeConfig(t, `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"idle_stop_seconds":30}`, 0o640), testWant())
+	if err != nil || c.IdleStopSeconds != 30 {
+		t.Errorf("idle_stop_seconds 30: %+v %v", c, err)
+	}
+}
+
+// maximalConfig is the largest valid configuration text: 32 run_env names
+// of 64 bytes, each value 4,096 bytes escaped as \u0001 (six bytes for
+// one), and 16 run_path entries of 4,096 bytes each, every byte but the
+// first escaped as \u0061.
+func maximalConfig() string {
+	var b strings.Builder
+	b.WriteString(`{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"idle_stop_seconds":86400,"access_minutes":1440,"no_tpm":true,"run_path":[`)
+	for i := 0; i < 16; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`"/` + strings.Repeat(`\u0061`, 4095) + `"`)
+	}
+	b.WriteString(`],"run_env":{`)
+	for i := 0; i < 32; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		name := fmt.Sprintf("V%02d", i)
+		name += strings.Repeat("A", 64-len(name))
+		b.WriteString(`"` + name + `":"` + strings.Repeat(`\u0001`, 4096) + `"`)
+	}
+	b.WriteString(`}}`)
+	return b.String()
+}
+
+// The cap holds the largest valid file, and a byte more is refused.
+func TestConfigSizeCap(t *testing.T) {
+	max := maximalConfig()
+	if len(max) > maxConfig {
+		t.Fatalf("the largest valid configuration is %d bytes, the cap %d", len(max), maxConfig)
+	}
+	c, err := readServiceConfigAt(writeConfig(t, max, 0o640), testWant())
+	if err != nil {
+		t.Fatalf("the largest valid configuration: %v", err)
+	}
+	if len(c.RunEnv) != 32 || len(c.RunPath) != 16 || len(c.RunEnv["V00"+strings.Repeat("A", 61)]) != 4096 {
+		t.Errorf("read %d names, %d paths", len(c.RunEnv), len(c.RunPath))
+	}
+	// Padded with white space to exactly the cap: accepted. One byte more:
+	// refused as too large.
+	at := max + strings.Repeat(" ", maxConfig-len(max))
+	if len(at) != maxConfig {
+		t.Fatalf("padded to %d", len(at))
+	}
+	if _, err := readServiceConfigAt(writeConfig(t, at, 0o640), testWant()); err != nil {
+		t.Errorf("a file of exactly the cap: %v", err)
+	}
+	_, err = readServiceConfigAt(writeConfig(t, at+" ", 0o640), testWant())
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("one byte over the cap: %v", err)
 	}
 }
