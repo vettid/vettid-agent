@@ -57,6 +57,9 @@ const (
 	codeConfig    uint32 = 110 // the configuration file is missing or fails its check
 	codePipeTaken uint32 = 111 // the channel's name is taken (AGENT-SEPARATE-ACCOUNT §4)
 	codeChannel   uint32 = 112 // the channel or the state directory failed
+	codeRunConfig uint32 = 113 // the run configuration file is refused
+	codeRunPath   uint32 = 114 // a run path folder is refused
+	codeRunEnv    uint32 = 115 // a run variable is refused
 )
 
 // The power events that end a sleep (WM_POWERBROADCAST's PBT_*):
@@ -167,6 +170,20 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 	if err != nil {
 		return fail(codeConfig)
 	}
+	// The run path and variables, checked by the separate-account rules
+	// set above: a refused one refuses the start (AGENT-PLAN §4.9). The
+	// reason names a folder or a variable, never a value.
+	runSet, err := loadRunSettings(s.name)
+	if err != nil {
+		// The class only: the error's text names folders and files,
+		// which the system log does not hold.
+		var rce *runConfigError
+		if !errors.As(err, &rce) {
+			rce = &runConfigError{class: "run_config_file", code: codeRunConfig, err: err}
+		}
+		logger.Error("the run configuration is refused", "refusal", rce.class)
+		return fail(rce.code)
+	}
 	l, err := channel.Listen(channel.ListenConfig{
 		Pipe: cfg.Pipe, Owner: channel.ServiceAccount(s.name), Member: cfg.Member, Version: readVersion().Version,
 		OnRefused: func(op channel.Op, err error) {
@@ -194,6 +211,7 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		// refuses is a start it refuses, said with its code.
 		return fail(codeChannel)
 	}
+	ss.run = runSet
 	h := hostWithSlots(dir, cfg, logger, ss)
 	stopTick := ss.startTick(ctx, tidyEvery)
 	defer stopTick() // before ss.Close: the tick ends first
@@ -229,7 +247,9 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		if err != nil {
 			return nil, err
 		}
-		return &hostConn{rw: c, op: c.Op, accept: c.Accept, refuse: c.Refuse, close: c.Close, setDeadline: c.SetDeadline}, nil
+		id := c.Identity
+		return &hostConn{rw: c, op: c.Op, accept: c.Accept, refuse: c.Refuse, close: c.Close, setDeadline: c.SetDeadline,
+			admin: id.ElevatedAdmin && !id.UACOff && !id.MemberBuiltinAdmin}, nil
 	})
 	st <- svc.Status{State: svc.StopPending}
 	switch {
@@ -364,6 +384,7 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h.RunnersStored = ss.runnersStored
 	h.ClearTaskHold = ss.clearTaskHold
 	h.SlotLines = ss.lines
+	h.RunLine = ss.run.statusLine
 	h.runs = ss
 	return h
 }

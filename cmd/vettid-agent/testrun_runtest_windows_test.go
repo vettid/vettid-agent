@@ -15,7 +15,8 @@ import (
 // bound, read back whole through Relay.
 func TestTestRunLines(t *testing.T) {
 	for _, n := range []int{0, 100, 80 << 10, 1<<20 + 5000} {
-		a := testRunAnswer{Slot: 2, Started: true, Exited: true, Exit: 3, Truncated: n > 1<<20, Output: strings.Repeat("0123456789abcdef", n/16+1)[:n]}
+		a := testRunAnswer{Slot: 2, Started: true, Exited: true, Exit: 3, Truncated: n > 1<<20, Output: strings.Repeat("0123456789abcdef", n/16+1)[:n],
+			ErrOutput: strings.Repeat("ERR-", n/8+1)[:n/2]}
 		var buf bytes.Buffer
 		w := &consoleWriter{w: &buf}
 		for _, l := range testRunLines(a) {
@@ -31,8 +32,9 @@ func TestTestRunLines(t *testing.T) {
 			t.Fatalf("%d bytes of output: Relay %d, %v", n, code, err)
 		}
 		got, err := parseTestRun(out.String())
-		if err != nil || got.Output != a.Output || got.Slot != 2 || got.Exit != 3 || got.Truncated != a.Truncated {
-			t.Errorf("%d bytes of output: read back %d bytes (same %v), %v", n, len(got.Output), got.Output == a.Output, err)
+		if err != nil || got.Output != a.Output || got.ErrOutput != a.ErrOutput || got.Slot != 2 || got.Exit != 3 || got.Truncated != a.Truncated {
+			t.Errorf("%d bytes of output: read back %d bytes (same %v), %d of standard error (same %v), %v",
+				n, len(got.Output), got.Output == a.Output, len(got.ErrOutput), got.ErrOutput == a.ErrOutput, err)
 		}
 	}
 	// The outputs' bytes come back with their file, past a line's bound.

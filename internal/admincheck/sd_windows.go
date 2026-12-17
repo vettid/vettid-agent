@@ -169,3 +169,61 @@ func AdminOnlyAllowing(sd *windows.SECURITY_DESCRIPTOR, rights uint32, allowed f
 	}
 	return nil
 }
+
+// The rights over a folder that would let their holder change it or what
+// is in it, and the one of them a pairing's service holds on the agent
+// folder (winnt.h).
+const (
+	FolderChangeRights    = 0x2 | FolderAddSubdirectory | 0x10 | 0x40 | 0x100 | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER
+	FolderAddSubdirectory = 0x4
+)
+
+// SharedFolder checks the security descriptor of a folder that VettID
+// shares among its pairings (%ProgramData%\VettID and its agent folder):
+// no one but Administrators, SYSTEM and TrustedInstaller may change it,
+// and it is owned by one of those. In the agent folder (agent), any single
+// service's account (each pairing's service makes its state folder
+// there) may also hold FILE_ADD_SUBDIRECTORY, on that folder only and
+// nothing more. A descriptor that can't be read is ErrUnreadable.
+func SharedFolder(sd *windows.SECURITY_DESCRIPTOR, agent bool) error {
+	if !agent {
+		return AdminOnly(sd, FolderChangeRights)
+	}
+	if err := AdminOnly(sd, FolderChangeRights&^FolderAddSubdirectory); err != nil {
+		return err
+	}
+	if err := AdminOnlyAllowing(sd, FolderAddSubdirectory, SingleService); err != nil {
+		return err
+	}
+	// A service's entry applies to the agent folder only: one that is
+	// inherited by what is made in it would give that service rights in
+	// other pairings' state folders and configuration files.
+	acl, _, err := sd.DACL()
+	if err != nil && !errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return unreadable("its access list can't be read: " + err.Error())
+	}
+	if acl == nil {
+		return errors.New("has no access list (anyone may change it)")
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			return unreadable("its access list can't be read: " + err.Error())
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			continue
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if SingleService(sid) && ace.Header.AceFlags&(windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE|windows.INHERIT_ONLY_ACE) != 0 {
+			return fmt.Errorf("gives the service account %s rights that are inherited", sid)
+		}
+	}
+	return nil
+}
+
+// SingleService reports whether s is one Windows service's own account
+// (NT SERVICE\<name>: S-1-5-80 and exactly five more sub-authorities).
+// ALL SERVICES (S-1-5-80-0) has another shape and is not one.
+func SingleService(s *windows.SID) bool {
+	return s.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && s.SubAuthorityCount() == 6 && s.SubAuthority(0) == 80
+}
