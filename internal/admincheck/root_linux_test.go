@@ -72,9 +72,13 @@ func TestRootRealSystemDecisions(t *testing.T) {
 	}
 	name := "vtadmtest"
 	uid := testMember(t, name)
-	if o := runReal(uid); o.Result != OutClear {
-		t.Fatalf("an account with no rules: %+v", o)
+	base := runReal(uid)
+	if base.Result != OutClear && !usrLocalOpenHere(base) {
+		t.Fatalf("an account with no rules: %+v", base)
 	}
+	// clear: what an account with no rules gets on this host (clear, or only
+	// a /usr/local folder this host leaves open to every account).
+	clear := func(o Outcome) bool { return o.Result == base.Result && slices.Equal(o.Reasons, base.Reasons) }
 	rule := "/etc/sudoers.d/90-vt-" + name
 	put := func(body string) {
 		t.Helper()
@@ -88,7 +92,7 @@ func TestRootRealSystemDecisions(t *testing.T) {
 		t.Errorf("NOPASSWD: %+v", o)
 	}
 	put(name + " ALL=(ALL) ALL\n")
-	if o := runReal(uid); o.Result != OutClear {
+	if o := runReal(uid); !clear(o) {
 		t.Errorf("a rule with a password: %+v", o)
 	}
 	put("Defaults:" + name + " !authenticate\n" + name + " ALL=(ALL) ALL\n")
@@ -110,12 +114,35 @@ func TestRootRealSystemDecisions(t *testing.T) {
 		t.Errorf("an empty password: %+v", o)
 	}
 	rootCmd(t, "usermod", "-L", name)
-	if o := runReal(uid); o.Result != OutClear {
+	if o := runReal(uid); !clear(o) {
 		t.Errorf("after locking again: %+v", o)
 	}
 	if o := runReal(0); o.Result != OutAdmin || !hasReason(o, RUIDZero) {
 		t.Errorf("uid 0: %+v", o)
 	}
+}
+
+// usrLocalOpenHere is true when the result's only reason is a /usr/local
+// folder that this host itself leaves writable beyond root (a CI runner's
+// image does): a mode with group or other write, another owner, or an access
+// list. It is checked here apart from the code under test.
+func usrLocalOpenHere(o Outcome) bool {
+	if o.Result != OutAdmin || !slices.Equal(o.Reasons, []string{RUsrLocalWritable}) {
+		return false
+	}
+	for _, p := range []string{"/usr/local", "/usr/local/bin", "/usr/local/sbin"} {
+		var st unix.Stat_t
+		if unix.Stat(p, &st) != nil {
+			continue
+		}
+		if st.Uid != 0 || st.Mode&0o022 != 0 {
+			return true
+		}
+		if n, err := unix.Getxattr(p, "system.posix_acl_access", nil); err == nil && n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // doas, when it is installed: a permit nopass rule is found.

@@ -5,3 +5,6 @@ testdata/** -text
 # systemd unit goldens are compared byte for byte: always LF.
 *.service text eol=lf
 *.socket text eol=lf
+# The administrator check's fixtures are real tool output, parsed byte for
+# byte: always LF.
+internal/admincheck/testdata/** text eol=lf
