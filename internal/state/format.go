@@ -25,6 +25,7 @@ import (
 //
 //	{"v":1,"protector":"<name>","wrapped_key":"<base64>","nonce":"<base64>","created_at":<unix seconds>}
 //
+// (for the protector KeyHeldName the wrapped_key member is absent)
 // with exactly these members, in this order, no white space, standard
 // base64 with padding, as encoding/json writes the header struct below.
 // A header that is not byte-for-byte that canonical encoding of its own
@@ -44,6 +45,12 @@ const (
 	// is a few kilobytes).
 	MaxStateLen = 16 << 20
 
+	// KeyHeldName is the one protector name whose data key is not in the
+	// file at all: the systemd credential of the Linux separate-account
+	// mode (AGENT-LINUX-RUNTIME §5). Its header has no wrapped_key member
+	// (absent, not empty); every other protector's header must have one.
+	KeyHeldName = "systemd-cred"
+
 	// DataKeyLen is the length of the data key (256 bits).
 	DataKeyLen = chacha20poly1305.KeySize
 	// NonceLen is the XChaCha20-Poly1305 nonce length.
@@ -62,7 +69,7 @@ var protectorName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 type header struct {
 	V          int    `json:"v"`
 	Protector  string `json:"protector"`
-	WrappedKey []byte `json:"wrapped_key"`
+	WrappedKey []byte `json:"wrapped_key,omitempty"`
 	Nonce      []byte `json:"nonce"`
 	CreatedAt  int64  `json:"created_at"`
 }
@@ -74,7 +81,14 @@ func (h *header) validate() error {
 	if !protectorName.MatchString(h.Protector) {
 		return formatErr("protector name")
 	}
-	if len(h.WrappedKey) == 0 || len(h.WrappedKey) > MaxWrappedKeyLen {
+	if h.Protector == KeyHeldName {
+		// No wrapped key; with omitempty the canonical encoding has no
+		// member, so a header that names one (even an empty one) is not
+		// canonical and is refused.
+		if len(h.WrappedKey) != 0 {
+			return formatErr("wrapped key length")
+		}
+	} else if len(h.WrappedKey) == 0 || len(h.WrappedKey) > MaxWrappedKeyLen {
 		return formatErr("wrapped key length")
 	}
 	if len(h.Nonce) != NonceLen {
@@ -204,6 +218,10 @@ func decodeFile(raw []byte, resolve Resolver) (plaintext []byte, h *header, p Pr
 	// A typed nil counts as no protector: none of its methods is called
 	// (see safeWipe).
 	if p == nil || typedNil(p) || p.Name() != h.Protector {
+		return nil, nil, nil, nil, ErrUnknownProtector
+	}
+	if _, holds := p.(KeyHolder); holds != (h.Protector == KeyHeldName) {
+		// The key-holding protector and its header go together.
 		return nil, nil, nil, nil, ErrUnknownProtector
 	}
 	dataKey, err = p.Unwrap(h.WrappedKey)

@@ -29,7 +29,9 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/protect"
 	"github.com/vettid/vettid-agent/internal/state"
+	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
 // The service's exit codes, read by the stub from systemd (Result and
@@ -39,6 +41,16 @@ const (
 	codeConfig  uint32 = 110 // the configuration file is missing or fails its check
 	codeSocket  uint32 = 111 // the socket systemd passed is not the pairing's channel
 	codeChannel uint32 = 112 // the channel or the state folder failed
+	codeKey     uint32 = 113 // the data key credential is missing or not 32 bytes
+	// codeKeyUnsafe: the credential's folder or file is not as systemd makes
+	// it (a link, another owner, a mode others can use, another kind of
+	// file). A new key does not mend that (chosen; not in the spec).
+	codeKeyUnsafe uint32 = 114
+	// codeCredentials is systemd's own exit status for a unit whose
+	// credentials could not be set up (EXIT_CREDENTIALS): the sealed key
+	// can't be unsealed on this computer. The service never runs then; the
+	// stub reads it from systemd as it does the codes above.
+	codeCredentials uint32 = 243
 )
 
 // StateRoot is the folder systemd's StateDirectory=vettid-agent/<n> makes
@@ -92,7 +104,7 @@ type serveParts struct {
 	accounts   func(n string, cfg channel.ServiceConfig) error
 	// listen takes the channel's socket; the function closes it.
 	listen func(n string, cfg channel.ServiceConfig, logger *slog.Logger) (accept func(context.Context) (*hostConn, error), closeFn func() error, err error)
-	key    func(dir string, cfg channel.ServiceConfig) keyProtection
+	key    func(n string, cfg channel.ServiceConfig) keyProtection
 	// idleStop, if not 0, replaces the configuration's.
 	idleStop time.Duration
 	// clocks and resumeEvery: the suspend watcher's (resume_linux.go).
@@ -144,6 +156,18 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 	if err != nil {
 		return fail(codeConfig)
 	}
+	key := p.key(n, cfg)
+	// The data key must be there, whole, before anything else runs: no
+	// state is opened and no pairing made without it, and a service whose
+	// key is unreadable says so by its exit code.
+	if key.Check != nil {
+		if err := key.Check(); err != nil {
+			if errors.Is(err, protect.ErrCredentialUnsafe) {
+				return fail(codeKeyUnsafe)
+			}
+			return fail(codeKey)
+		}
+	}
 	dir, err := p.stateDir(n)
 	if err != nil {
 		return fail(codeChannel)
@@ -164,13 +188,14 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 	}
 	defer closeListener()
 
-	key := p.key(dir, cfg)
 	h := &serviceHost{
 		Dir: dir, AccessMinutes: cfg.AccessMinutes, Log: logger,
 		IdleStop:     time.Duration(cfg.IdleStopSeconds) * time.Second,
 		Protectors:   serviceProtectors(dir),
 		resolve:      key.Resolve,
 		NewProtector: key.New,
+		KeyLine:      key.Line,
+		KeyNotPaired: key.NotPaired,
 		SlotLines:    acc.lines,
 	}
 	if p.idleStop != 0 {
@@ -223,27 +248,67 @@ func checkStateDirAt(dir string, uid uint32, walk bool) (string, error) {
 	return dir, nil
 }
 
-// keyProtection is the service's protector on Linux: the seam where the
-// systemd credential protector comes (AGENT-LINUX-RUNTIME §5, a later
-// part of A5.6).
+// keyProtection is the service's protector on Linux: the systemd
+// credential (AGENT-LINUX-RUNTIME §5).
 type keyProtection struct {
-	// Resolve gives the protector of an existing state file's header.
+	// Resolve gives the protector of an existing state file's header: the
+	// systemd credential for a header that names it, and none for any
+	// other name, so that a state file of another protector is refused.
 	Resolve state.Resolver
-	// New gives the protector of a new pairing.
+	// New gives the protector of a new pairing, and the notice about it
+	// that pair shows.
 	New func() (state.Protector, string, error)
+	// Check reads the key once and says whether it can be read (never its
+	// value); nil checks nothing.
+	Check func() error
+	// Line is what status says of the keys, and NotPaired what it adds
+	// when there is no pairing.
+	Line, NotPaired string
 }
 
-// errKeyLater is what the service's protector answers in this part.
-var errKeyLater = errors.New("the data key comes with part 2")
+// Texts about the keys (NEW; chosen; not in the spec) beside the ones of
+// AGENT-PLAN §11 in internal/syscred.
+const (
+	textKeysTPM = "Keys: sealed to this computer's TPM 2.0 as a systemd credential, bound to this computer."
+	noticeTPM   = "Keys are bound to this computer: sealed to its TPM 2.0 as a systemd credential."
+	noticeHost  = "Keys are protected by this computer's host key, not a TPM 2.0 (installed with --no-tpm): an administrator can read it, and it is not tied to this hardware."
+	// textKeptAfterUnlink is status's line when there is no pairing: a
+	// pairing removed on the phone leaves its sealed key (NEW).
+	textKeptAfterUnlink = "If this pairing was removed from your vault, its sealed key stays on this computer until an administrator runs `vettid-agent forget --name <name>`."
+	textKeysGone        = "The connector's data key can't be read. Its sealed credential may not open on this computer any more (its TPM was cleared or replaced, or the host key was removed): an administrator makes a new key and a new pairing with `vettid-agent pair --name <name> --restart`."
+)
 
-// serviceKey is the production protector: none yet. Nothing is sealed or
-// read here, so no pairing can be made and no state file opened; forget
-// still removes files.
-func serviceKey(string, channel.ServiceConfig) keyProtection {
-	return keyProtection{
-		Resolve: func(string) state.Protector { return nil },
-		New:     func() (state.Protector, string, error) { return nil, "", errKeyLater },
+// serviceKey is the production protector of pairing n's service: the
+// systemd credential, read only from $CREDENTIALS_DIRECTORY.
+func serviceKey(n string, cfg channel.ServiceConfig) keyProtection {
+	p := protect.NewSystemdCred(n)
+	k := keyProtection{
+		Resolve: func(name string) state.Protector {
+			if name == protect.SystemdCredName {
+				return p
+			}
+			return nil
+		},
+		Check: func() error {
+			key, err := p.ReadKey()
+			clear(key)
+			return err
+		},
+		Line:      textKeysTPM,
+		NotPaired: textKeptAfterUnlink,
 	}
+	notice := noticeTPM
+	if cfg.NoTPM {
+		k.Line, notice = syscred.TextHostKeyStatus, noticeHost
+	}
+	k.New = func() (state.Protector, string, error) {
+		// The key is there now or the pairing is not started.
+		if err := k.Check(); err != nil {
+			return nil, "", errors.New(textKeysGone)
+		}
+		return p, notice, nil
+	}
+	return k
 }
 
 // journalSink writes the service's log to standard error, which systemd
