@@ -85,7 +85,8 @@ func TestSystemdCredRefusals(t *testing.T) {
 		{"33 bytes", in(append(append([]byte{}, good...), 1), 0o400), "not 32 bytes", false},
 		{"empty", in(nil, 0o400), "not 32 bytes", false},
 		{"readable by others", in(good, 0o644), "read by other accounts", false},
-		{"group readable", in(good, 0o440), "read by other accounts", false},
+		{"writable", in(good, 0o600), "read by other accounts", false},
+		{"others read, group too", in(good, 0o404), "read by other accounts", false},
 		{"no file", func(t *testing.T) (string, string) { return "work", tmp700(t) }, "no file", true},
 		{"no folder", func(t *testing.T) (string, string) { return "work", filepath.Join(tmp700(t), "gone") }, "folder is missing", true},
 		{"no variable", func(t *testing.T) (string, string) { return "work", "" }, "no credentials folder", true},
@@ -146,6 +147,13 @@ func TestSystemdCredRefusals(t *testing.T) {
 		{"a folder others can change", func(t *testing.T) (string, string) {
 			d := credDir(t, "work", good)
 			if err := os.Chmod(d, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			return "work", d
+		}, "changed by other accounts", false},
+		{"a folder others can read", func(t *testing.T) (string, string) {
+			d := credDir(t, "work", good)
+			if err := os.Chmod(d, 0o705); err != nil {
 				t.Fatal(err)
 			}
 			return "work", d
@@ -250,4 +258,34 @@ func tmp700(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// systemd's own shapes: the folder 0550 and the file 0440 (an ACL's mask
+// shows in the group bits), with the group this account's or root's.
+func TestSystemdCredAcceptsSystemdsModes(t *testing.T) {
+	dir := credDir(t, "work", credKey(6))
+	f := filepath.Join(dir, CredentialName("work"))
+	if err := os.Chown(f, -1, os.Getgid()); err != nil {
+		t.Skip("can't set the group")
+	}
+	if err := os.Chmod(f, 0o440); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(dir, -1, os.Getgid()); err != nil {
+		t.Skip("can't set the group")
+	}
+	if err := os.Chmod(dir, 0o550); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	k, err := credProtector("work", dir).Unwrap(nil)
+	if err != nil || !bytes.Equal(k, credKey(6)) {
+		t.Fatalf("%v", err)
+	}
+	// Writable by the group: refused.
+	os.Chmod(dir, 0o700)
+	os.Chmod(f, 0o460)
+	if _, err := credProtector("work", dir).Unwrap(nil); err == nil {
+		t.Error("a file the group can write was read")
+	}
 }

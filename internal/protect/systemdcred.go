@@ -16,7 +16,8 @@ package protect
 //   - the folder is opened without following a link, the file relative to
 //     it without following one either, and the file must be a regular
 //     file with one link, owned by this account or root, readable by no
-//     one else, and exactly 32 bytes.
+//     one else (systemd shows its ACL's mask in the group bits, which are
+//     allowed for root's group or this account's), and exactly 32 bytes.
 //
 // The key is not in the state file: its header has no wrapped_key member
 // (state.KeyHeldName, state.KeyHolder). Wrap only checks that the key it
@@ -103,7 +104,11 @@ func (p *SystemdCred) ReadKey() ([]byte, error) {
 	if dst.Uid != 0 && dst.Uid != self {
 		return nil, errors.New("the credentials folder is owned by another account")
 	}
-	if dst.Mode&0o022 != 0 {
+	// systemd makes the folder root's, mode 0550, with an ACL for the
+	// service's account; a file mode shows that ACL's mask in its group
+	// bits, so the group bits are allowed when the group is root's or this
+	// account's, and nothing for others.
+	if dst.Mode&0o027 != 0 || (dst.Mode&0o050 != 0 && dst.Gid != 0 && dst.Gid != uint32(os.Getgid())) {
 		return nil, errors.New("the credentials folder can be changed by other accounts")
 	}
 	fd, err := unix.Openat(dfd, CredentialName(p.name), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -128,7 +133,9 @@ func (p *SystemdCred) ReadKey() ([]byte, error) {
 		return nil, errors.New("the credential has more than one link")
 	case st.Uid != 0 && st.Uid != self:
 		return nil, errors.New("the credential is owned by another account")
-	case st.Mode&0o077 != 0:
+	case st.Mode&0o277 != 0 && !(st.Mode&0o277 == st.Mode&0o070 && (st.Gid == 0 || st.Gid == uint32(os.Getgid()))):
+		// systemd's file is 0400 or, with the ACL's mask, 0440 (read for
+		// the group, root's or this account's, none for others, no write).
 		return nil, errors.New("the credential can be read by other accounts")
 	case st.Size != state.DataKeyLen:
 		return nil, fmt.Errorf("the credential is not %d bytes", state.DataKeyLen)

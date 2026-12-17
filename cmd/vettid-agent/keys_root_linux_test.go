@@ -752,4 +752,3 @@ func TestRootKeyTPMCleared(t *testing.T) {
 		t.Errorf("forget with the TPM gone: %d %q", rc, errOut.String())
 	}
 }
-
