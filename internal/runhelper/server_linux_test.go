@@ -486,13 +486,19 @@ func TestEndRunDirOrderAndKeepingTheSlotOut(t *testing.T) {
 	}
 }
 
+// beforeSealExec sets the kernel release to one before F_SEAL_EXEC, so the
+// descriptors startFor sends need no exec seal. Call it before serve.
+func beforeSealExec(t *testing.T) {
+	t.Helper()
+	old := kernelRelease
+	t.Cleanup(func() { kernelRelease = old })
+	kernelRelease = func() string { return "6.1.0" }
+}
+
 // startFor sends a good start for a run id on slot 1 (its descriptors are
 // the helper's to close).
 func startFor(t *testing.T, c *Conn, id string) {
 	t.Helper()
-	old := kernelRelease
-	t.Cleanup(func() { kernelRelease = old })
-	kernelRelease = func() string { return "6.1.0" } // before F_SEAL_EXEC, as the descriptors are made
 	m := goodStart()
 	m.Run = id
 	cwd := "/var/lib/vettid-agent-run/work/1-" + id + "/work"
@@ -509,6 +515,7 @@ func startFor(t *testing.T, c *Conn, id string) {
 // it has finished, a check or a start with it is refused with the error and
 // `ended`.
 func TestRefusedIDsEndOnlyWhenNotGoing(t *testing.T) {
+	beforeSealExec(t)
 	h := testHelper(t)
 	release := make(chan struct{})
 	var once sync.Once
@@ -553,6 +560,7 @@ func TestRefusedIDsEndOnlyWhenNotGoing(t *testing.T) {
 // A run that has ended has its id spent and its entry gone before `ended`
 // is sent: what the client sends next for it is refused at once.
 func TestEndedRunIDIsSpentBeforeEnded(t *testing.T) {
+	beforeSealExec(t)
 	h := testHelper(t)
 	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}} }
 	c := serve(t, h)

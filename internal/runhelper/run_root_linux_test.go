@@ -17,6 +17,7 @@ import (
 // next try removes the folder through the kept descriptor.
 func TestRunDirEndKeepsTheFolderAndTheReasons(t *testing.T) {
 	rootTest(t)
+	beforeSealExec(t)
 	h := testHelper(t)
 	h.cfg.Root = testRunRoot(t)
 	h.cfg.Svc.RunnerUIDs = []uint32{23456, 23457}
