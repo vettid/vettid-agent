@@ -511,12 +511,16 @@ type outputRead struct {
 }
 
 // readOutput reads r to its end, keeping at most maxRunOutput: what comes
-// after it is read and dropped, and says truncated.
+// after it is read and dropped, and says truncated. A read that fails
+// before the end keeps what it read and says truncated too, so a cut
+// output is never taken for the whole of it.
 func readOutput(r io.Reader) outputRead {
 	var buf bytes.Buffer
-	_, _ = io.Copy(&buf, io.LimitReader(r, maxRunOutput))
-	n, _ := io.Copy(io.Discard, r)
-	return outputRead{buf.Bytes(), n > 0}
+	if _, err := io.Copy(&buf, io.LimitReader(r, maxRunOutput)); err != nil {
+		return outputRead{buf.Bytes(), true}
+	}
+	n, err := io.Copy(io.Discard, r)
+	return outputRead{buf.Bytes(), n > 0 || err != nil}
 }
 
 // awaitOutput waits up to wait for the reader's result (done); past it,

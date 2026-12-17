@@ -140,16 +140,15 @@ type stdPipes struct {
 
 func newStdPipes() (*stdPipes, error) {
 	p := &stdPipes{}
-	if err := windows.CreatePipe(&p.inR, &p.inW, nil, 0); err != nil {
-		return nil, err
-	}
-	if err := windows.CreatePipe(&p.outR, &p.outW, nil, 0); err != nil {
-		p.close()
-		return nil, err
-	}
-	if err := windows.CreatePipe(&p.errR, &p.errW, nil, 0); err != nil {
-		p.close()
-		return nil, err
+	// Each pair is made in locals and given to p only once made, so a
+	// failed create leaves close nothing but handles that are p's own.
+	for _, ends := range [][2]*windows.Handle{{&p.inR, &p.inW}, {&p.outR, &p.outW}, {&p.errR, &p.errW}} {
+		var r, w windows.Handle
+		if err := windows.CreatePipe(&r, &w, nil, 0); err != nil {
+			p.close()
+			return nil, err
+		}
+		*ends[0], *ends[1] = r, w
 	}
 	return p, nil
 }

@@ -169,6 +169,13 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 			t.Errorf("%d lines of output: exited %v (%d), %d bytes (want %d), truncated %v", c.lines, a.Exited, a.Exit, len(a.Output), want, a.Truncated)
 		}
 	}
+	// About 1.1 MiB on standard error alone, while standard output stays
+	// open and idle: standard error is kept to 1 MiB and said truncated,
+	// and the run still exits.
+	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", fmt.Sprintf("for /l %%i in (1,1,17500) do @echo %s 1>&2", line)}})
+	if a := runAnswer(t, "a long standard error", text, code); !a.Exited || a.Exit != 0 || a.Output != "" || len(a.ErrOutput) != 1<<20 || !a.Truncated || !strings.HasPrefix(a.ErrOutput, line) {
+		t.Errorf("a long standard error: exited %v (%d), %d bytes of output, %d of standard error, truncated %v", a.Exited, a.Exit, len(a.Output), len(a.ErrOutput), a.Truncated)
+	}
 	// Its slot is free again: Done ended the job and removed its folders.
 	rc, out, errOut := runAs(t, nil, "status", "--name", in.n)
 	noCredential(t, "status", out+errOut, nil, pws)
