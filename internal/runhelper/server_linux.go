@@ -104,6 +104,19 @@ type Helper struct {
 	mu     sync.Mutex
 	slots  [2]slotState
 	active bool
+
+	// adminGen numbers the `admin` messages whose result has no number of
+	// its own (a fake checker, a cached answer).
+	adminGen atomic.Uint64
+}
+
+// genOf is the number an `admin` message carries: the result's own (the
+// order its check completed in), else a fresh one.
+func (h *Helper) genOf(res AdminResult) uint64 {
+	if res.Gen != 0 {
+		return res.Gen
+	}
+	return h.adminGen.Add(1)
 }
 
 // New makes a helper. Call StartCleanup before Serve.
@@ -477,7 +490,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				// blocked in the send.
 				defer outstanding.Add(-1)
 				beforeCheckAnswer()
-				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
+				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Gen: h.genOf(res), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
 			}(m.Run)
 		case TypeGo, TypeRefuse, TypeTerminate, TypeCollected:
 			if len(files) > 0 {

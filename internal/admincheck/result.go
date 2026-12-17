@@ -27,6 +27,10 @@ type Outcome struct {
 	Result   string
 	Reasons  []string // for admin: why; for not_checked: what could not be checked
 	Reported []string // settings that refuse nothing (§11.1, "Reported, not counted")
+	// Gen is the helper's count of the checks it has completed, set by the
+	// helper's checker (0: not set). It orders results that were computed at
+	// different times, which a clock can't (the protocol's `gen`).
+	Gen uint64
 }
 
 // maxName is the longest name a code carries.

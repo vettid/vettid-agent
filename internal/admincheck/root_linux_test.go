@@ -415,10 +415,10 @@ func TestRootDropTicketOnTheRealFolder(t *testing.T) {
 			t.Cleanup(func() { _ = os.Remove(dir) })
 		}
 	}
-	mine := []string{filepath.Join(TicketDir, name), filepath.Join(SudoRsTickets, strconv.Itoa(int(uid)))}
-	// The uid in the original sudo's folder and the name in sudo-rs's are not
-	// the invoker's files there (a login name can be a number).
-	other := []string{filepath.Join(TicketDir, "vt-other-keep"), filepath.Join(SudoRsTickets, "65001"), filepath.Join(TicketDir, strconv.Itoa(int(uid))), filepath.Join(SudoRsTickets, name)}
+	// Sudo since 1.9.15 names its time stamp by the uid, older sudo by the
+	// login name; sudo-rs by the uid.
+	mine := []string{filepath.Join(TicketDir, name), filepath.Join(TicketDir, strconv.Itoa(int(uid))), filepath.Join(SudoRsTickets, strconv.Itoa(int(uid)))}
+	other := []string{filepath.Join(TicketDir, "vt-other-keep"), filepath.Join(SudoRsTickets, "65001")}
 	files = append(mine, other...)
 	for _, p := range files {
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
@@ -440,5 +440,59 @@ func TestRootDropTicketOnTheRealFolder(t *testing.T) {
 		if _, err := os.Lstat(p); err != nil {
 			t.Errorf("another account's time stamp %s was removed", p)
 		}
+	}
+}
+
+// A time stamp made by the real sudo is removed by the drop: the member
+// authenticates once against a throwaway rule (with a password set for the
+// test account), the file appears in sudo's folder, and the drop removes
+// it. Whatever way the installed sudo names it (by uid since 1.9.15, by the
+// login name before, sudo-rs by uid), it is gone afterwards.
+func TestRootDropTicketRemovesARealSudoTicket(t *testing.T) {
+	needRoot(t)
+	sudo, err := exec.LookPath("sudo")
+	if err != nil {
+		t.Skip("no sudo")
+	}
+	name := "vtrealticket"
+	uid := testMember(t, name)
+	rootCmd(t, "sh", "-c", "echo "+name+":vt-pass-1 | chpasswd")
+	if err := os.WriteFile("/etc/sudoers.d/90-vt-"+name, []byte(name+" ALL=(root) /bin/true\n"), 0o440); err != nil {
+		t.Fatal(err)
+	}
+	list := func() []string {
+		var out []string
+		for _, d := range []string{TicketDir, SudoRsTickets} {
+			ents, err := os.ReadDir(d)
+			if err != nil {
+				continue
+			}
+			for _, e := range ents {
+				if e.Name() == name || e.Name() == strconv.Itoa(int(uid)) {
+					out = append(out, filepath.Join(d, e.Name()))
+				}
+			}
+		}
+		return out
+	}
+	cmd := exec.Command(sudo, "-u", name, sudo, "-S", "true")
+	cmd.Stdin = strings.NewReader("vt-pass-1\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the member's own sudo: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		for _, p := range list() {
+			_ = os.Remove(p)
+		}
+	})
+	if len(list()) == 0 {
+		t.Fatal("sudo made no time stamp to remove")
+	}
+	t.Setenv("SUDO_UID", strconv.Itoa(int(uid)))
+	if err := DropInvokerTicket(); err != nil {
+		t.Fatal(err)
+	}
+	if left := list(); len(left) != 0 {
+		t.Errorf("a real time stamp is left: %v", left)
 	}
 }

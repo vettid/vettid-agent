@@ -33,6 +33,7 @@ type AdminChecker struct {
 	now func() time.Time
 
 	failed  bool
+	gen     uint64 // checks completed
 	at      time.Time
 	running *flight
 }
@@ -84,6 +85,8 @@ func (a *AdminChecker) Check(memberUID uint32) AdminResult {
 	out := cf.Run(context.Background())
 
 	a.mu.Lock()
+	a.gen++
+	out.Gen = a.gen
 	a.failed = out.Result == AdminNotChecked
 	a.at = a.now()
 	a.running = nil

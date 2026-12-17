@@ -306,7 +306,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends opendoas
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/admincheck.test" ./internal/admincheck
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/admincheck.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/admincheck-root.txt"
-          for t in TestRootRealSystemDecisions TestRootRealDoas TestRootProbeActsAsTheMember TestRootProbeThreadIsDiscarded TestRootDropTicketOnTheRealFolder; do
+          for t in TestRootRealSystemDecisions TestRootRealDoas TestRootProbeActsAsTheMember TestRootProbeThreadIsDiscarded TestRootDropTicketOnTheRealFolder TestRootDropTicketRemovesARealSudoTicket; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/admincheck-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The connector service on Linux as root (AGENT-PLAN A5.6): the real

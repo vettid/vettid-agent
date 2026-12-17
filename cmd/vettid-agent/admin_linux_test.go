@@ -16,8 +16,16 @@ import (
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
+// adminGen numbers the messages the tests make, in the order they are made,
+// as the helper numbers its checks.
+var adminGen atomic.Uint64
+
 func adminMsg(result string, reasons ...string) runhelper.Message {
-	return runhelper.Message{Type: runhelper.TypeAdmin, Result: result, Reasons: reasons}
+	return runhelper.Message{Type: runhelper.TypeAdmin, Gen: adminGen.Add(1), Result: result, Reasons: reasons}
+}
+
+func adminMsgGen(gen uint64, result string, reasons ...string) runhelper.Message {
+	return runhelper.Message{Type: runhelper.TypeAdmin, Gen: gen, Result: result, Reasons: reasons}
 }
 
 func newAdminRuns() *linuxRuns {
@@ -326,29 +334,80 @@ func TestNotCheckedTextWhenThereIsNoChecker(t *testing.T) {
 	}
 }
 
-func adminMsgAt(at time.Time, result string, reasons ...string) runhelper.Message {
-	m := adminMsg(result, reasons...)
-	m.At = at.UTC().Format(time.RFC3339)
-	return m
+// Results are ordered by the helper's count of its checks, not by a time
+// stamp: an admin answer is never dropped, a clear lifts an admin only when
+// it is later than it, and one whose order is not clear leaves it.
+func TestResultsAreOrderedByTheHelpersGeneration(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(5, runhelper.AdminAdmin, "group:docker"))
+	for _, gen := range []uint64{3, 5, 0} {
+		lr.applyAdmin(adminMsgGen(gen, runhelper.AdminClear))
+		if !lr.memberAdmin.Load() {
+			t.Errorf("a clear numbered %d lifted an admin numbered 5", gen)
+		}
+	}
+	lr.applyAdmin(adminMsgGen(6, runhelper.AdminClear))
+	if lr.memberAdmin.Load() {
+		t.Error("a later clear did not lift it")
+	}
+	// A late admin answer is applied, though an earlier check than the clear.
+	lr.applyAdmin(adminMsgGen(4, runhelper.AdminAdmin, "group:docker"))
+	if !lr.memberAdmin.Load() {
+		t.Error("an admin answer was dropped")
+	}
+	// An older admin that is only the service's does not lift a newer
+	// member's.
+	lr.applyAdmin(adminMsgGen(9, runhelper.AdminAdmin, "group:docker"))
+	lr.applyAdmin(adminMsgGen(8, runhelper.AdminAdmin, "svc_group"))
+	if !lr.memberAdmin.Load() {
+		t.Error("an older service-only admin lifted the member's")
+	}
+	if err := lr.gate(); err == nil || err.Error() != mcp.TextMemberIsAdmin {
+		t.Errorf("gate: %v", err)
+	}
+	lr.applyAdmin(adminMsgGen(10, runhelper.AdminClear))
+	if lr.memberAdmin.Load() || lr.gate() != nil {
+		t.Errorf("a later clear: %v", lr.gate())
+	}
 }
 
-// A result older than the newest one applied is dropped, so an older clear
-// can't undo a newer admin, and an older admin can't undo a newer clear.
-func TestOlderResultIsDropped(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+// The helper's numbers start again with each connection to it: a later
+// connection's answers are later.
+func TestGenerationsStartAgainWithANewConnection(t *testing.T) {
 	lr := newAdminRuns()
-	lr.applyAdmin(adminMsgAt(t0.Add(10*time.Second), runhelper.AdminAdmin, "group:docker"))
-	lr.applyAdmin(adminMsgAt(t0, runhelper.AdminClear))
-	if !lr.memberAdmin.Load() {
-		t.Error("an older clear undid a newer admin")
-	}
-	lr.applyAdmin(adminMsgAt(t0.Add(20*time.Second), runhelper.AdminClear))
+	lr.epoch = 1
+	lr.applyAdmin(adminMsgGen(50, runhelper.AdminAdmin, "group:docker"))
+	lr.epoch = 2
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminClear))
 	if lr.memberAdmin.Load() {
-		t.Error("a newer clear did not lift it")
+		t.Error("a clear on a later connection did not lift it")
 	}
-	lr.applyAdmin(adminMsgAt(t0.Add(5*time.Second), runhelper.AdminAdmin, "group:docker"))
-	if lr.memberAdmin.Load() {
-		t.Error("an older admin undid a newer clear")
+}
+
+// checkAdmin refuses whenever its own answer is not clear, and when a clear
+// is not the latest word.
+func TestCheckAdminRefusesWhenItsAnswerIsNotClear(t *testing.T) {
+	for name, c := range map[string]struct {
+		pre  []runhelper.Message
+		ans  runhelper.Message
+		want bool // refused
+	}{
+		"clear":                       {nil, adminMsgGen(1, runhelper.AdminClear), false},
+		"admin":                       {nil, adminMsgGen(1, runhelper.AdminAdmin, "group:docker"), true},
+		"admin, no reasons":           {nil, adminMsgGen(1, runhelper.AdminAdmin), true},
+		"service-only admin":          {nil, adminMsgGen(1, runhelper.AdminAdmin, "svc_group"), true},
+		"not checked":                 {nil, adminMsgGen(1, runhelper.AdminNotChecked, "timeout"), true},
+		"a clear after a newer admin": {[]runhelper.Message{adminMsgGen(9, runhelper.AdminAdmin, "group:docker")}, adminMsgGen(3, runhelper.AdminClear), true},
+	} {
+		lr := newAdminRuns()
+		for _, m := range c.pre {
+			lr.applyAdmin(m)
+		}
+		lr.applyAdmin(c.ans)
+		err := lr.refuseAfter(c.ans)
+		if (err != nil) != c.want {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 
@@ -358,5 +417,36 @@ func TestAdminWithNoReasonsSetsTheFlag(t *testing.T) {
 	lr.applyAdmin(adminMsg(runhelper.AdminAdmin))
 	if !lr.memberAdmin.Load() {
 		t.Error("an admin result with no reason stored false")
+	}
+}
+
+// The first check is asked again until an answer that was complete has
+// come: one that could not be completed leaves the member's connections
+// held, and the next try is made after the retry time.
+func TestStartupCheckAsksAgainOnNotChecked(t *testing.T) {
+	old := startupRetry
+	startupRetry = 5 * time.Millisecond
+	defer func() { startupRetry = old }()
+	lr := newAdminRuns()
+	calls := 0
+	lr.ask = func(context.Context) (runhelper.Message, error) {
+		calls++
+		m := adminMsg(runhelper.AdminNotChecked, "timeout")
+		if calls == 3 {
+			m = adminMsg(runhelper.AdminClear)
+		}
+		lr.applyAdmin(m)
+		return m, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	lr.startupCheck(ctx)
+	if calls != 3 {
+		t.Errorf("asked %d times, want 3", calls)
+	}
+	select {
+	case <-lr.checked:
+	default:
+		t.Error("the signal is still open")
 	}
 }

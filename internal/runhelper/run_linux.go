@@ -113,7 +113,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 
 	// The administrator check comes first, before anything is made.
 	res := h.cfg.Admin(h.cfg.Svc.MemberUID)
-	send(Message{Type: TypeAdmin, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
+	send(Message{Type: TypeAdmin, At: now().UTC().Format(time.RFC3339), Gen: h.genOf(res), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
 	if res.Result != AdminClear {
 		// A result that is only about the service's own accounts is not the
 		// member's (the connector tells them apart); anything else, a result

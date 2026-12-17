@@ -239,3 +239,32 @@ func TestCheckStartCaps(t *testing.T) {
 	ok("a temporary folder itself", cwd("/var/tmp"), false)
 	ok("a NUL", cwd("/a\x00b"), false)
 }
+
+// An `admin` message carries its generation, from 1: one without it, with
+// zero or a negative one is not a message, and no other type may carry one.
+func TestAdminGenerationIsValidatedOnRead(t *testing.T) {
+	b, err := Marshal(Message{Type: TypeAdmin, Run: goodRun, Gen: 7, Result: "clear"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := Unmarshal(b[4:])
+	if err != nil || m.Gen != 7 {
+		t.Errorf("%+v %v", m, err)
+	}
+	for name, body := range map[string]string{
+		"no gen":          `{"type":"admin","result":"clear"}`,
+		"zero":            `{"type":"admin","gen":0,"result":"clear"}`,
+		"negative":        `{"type":"admin","gen":-1,"result":"clear"}`,
+		"a string":        `{"type":"admin","gen":"1","result":"clear"}`,
+		"a fraction":      `{"type":"admin","gen":1.5,"result":"clear"}`,
+		"too large":       `{"type":"admin","gen":18446744073709551616,"result":"clear"}`,
+		"on another type": `{"type":"ended","gen":1}`,
+	} {
+		if _, err := Unmarshal([]byte(body)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := Unmarshal([]byte(`{"type":"admin","gen":1,"result":"clear"}`)); err != nil {
+		t.Error(err)
+	}
+}
