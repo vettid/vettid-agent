@@ -21,7 +21,7 @@ func TestAnswerOutput(t *testing.T) {
 	defer set.Clear()
 
 	small := []byte("ok " + v + "\n")
-	got, n, cut := answerOutput(set, small)
+	got, n, cut := answerOutput(set, small, true)
 	if string(got) != "ok "+redact.Mark+"\n" || n != 1 || cut {
 		t.Errorf("a small output: %q, %d, cut %v", got, n, cut)
 	}
@@ -31,36 +31,36 @@ func TestAnswerOutput(t *testing.T) {
 
 	// The value straddles the 64 KiB mark, and once more far past it.
 	raw := []byte(strings.Repeat("x", maxAnswerOutput-5) + v + strings.Repeat("y", 200<<10) + v)
-	got, n, cut = answerOutput(set, raw)
+	got, n, cut = answerOutput(set, raw, true)
 	if n != 2 || !cut || len(got) != maxAnswerOutput || bytes.Contains(got, []byte(v[:5])) {
 		t.Errorf("past the cut: %d replacements, cut %v, %d bytes, tail %q", n, cut, len(got), got[len(got)-20:])
 	}
 
 	// Exactly the bound, all ASCII: whole.
-	got, n, cut = answerOutput(set, bytes.Repeat([]byte("a"), maxAnswerOutput))
+	got, n, cut = answerOutput(set, bytes.Repeat([]byte("a"), maxAnswerOutput), true)
 	if len(got) != maxAnswerOutput || n != 0 || cut {
 		t.Errorf("at the bound: %d bytes, cut %v", len(got), cut)
 	}
 
 	// An invalid byte becomes U+FFFD; a three-byte character is never
 	// split by the cut.
-	got, _, _ = answerOutput(set, []byte("a\xffb"))
+	got, _, _ = answerOutput(set, []byte("a\xffb"), true)
 	if string(got) != "a\uFFFDb" {
 		t.Errorf("an invalid byte: %q", got)
 	}
 	euro := strings.Repeat("a", maxAnswerOutput-2) + "\u20ac" + "tail"
-	got, _, cut = answerOutput(set, []byte(euro))
+	got, _, cut = answerOutput(set, []byte(euro), true)
 	if !utf8.Valid(got) || len(got) != maxAnswerOutput-2 || !cut {
 		t.Errorf("a character across the cut: %d bytes, valid %v, cut %v", len(got), utf8.Valid(got), cut)
 	}
 	// Invalid bytes that grow by replacement are cut by what they become.
-	got, _, cut = answerOutput(set, bytes.Repeat([]byte{0xff}, maxAnswerOutput))
+	got, _, cut = answerOutput(set, bytes.Repeat([]byte{0xff}, maxAnswerOutput), true)
 	if len(got) > maxAnswerOutput || !utf8.Valid(got) || !cut {
 		t.Errorf("invalid bytes: %d bytes, cut %v", len(got), cut)
 	}
 
 	// With no value, nothing is replaced.
-	got, n, _ = answerOutput(redact.Set{}, []byte("plain "+v))
+	got, n, _ = answerOutput(redact.Set{}, []byte("plain "+v), true)
 	if string(got) != "plain "+v || n != 0 {
 		t.Errorf("no value: %q, %d", got, n)
 	}

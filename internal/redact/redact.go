@@ -330,3 +330,53 @@ func (Set) String() string { return "redact.Set" }
 
 // Format writes String for every verb.
 func (s Set) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(s.String())) }
+
+// PartialTail is how many bytes at the end of data could be the start
+// of one of the value's forms: the longest end of data that is a proper
+// prefix of a form, compared with case folded everywhere (so it is never
+// shorter than the exact answer). A capture that is not the whole of
+// what the program wrote can end inside an occurrence, which redaction
+// does not replace: the caller withholds this many bytes. Its cost is
+// linear in the forms' lengths.
+func (s Set) PartialTail(data []byte) int {
+	longest := 0
+	for _, f := range s.list() {
+		if k := prefixTail(data, f.b); k > longest {
+			longest = k
+		}
+	}
+	return longest
+}
+
+// prefixTail is the length of the longest end of data that is a proper
+// prefix of p (len(p)-1 at most), bytes compared with ASCII case folded:
+// Knuth-Morris-Pratt over the last len(p)-1 bytes of data.
+func prefixTail(data, p []byte) int {
+	if len(p) < 2 || len(data) == 0 {
+		return 0
+	}
+	fail := make([]int, len(p))
+	for i, k := 1, 0; i < len(p); i++ {
+		for k > 0 && lower(p[i]) != lower(p[k]) {
+			k = fail[k-1]
+		}
+		if lower(p[i]) == lower(p[k]) {
+			k++
+		}
+		fail[i] = k
+	}
+	start := max(0, len(data)-(len(p)-1))
+	k := 0
+	for _, c := range data[start:] {
+		for k > 0 && (k == len(p) || lower(c) != lower(p[k])) {
+			k = fail[k-1]
+		}
+		if lower(c) == lower(p[k]) {
+			k++
+		}
+	}
+	if k == len(p) {
+		k = fail[k-1]
+	}
+	return k
+}

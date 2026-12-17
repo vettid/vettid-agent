@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -325,10 +324,14 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	// first's time too: neither waits less than readerWait.
 	rd := awaitOutput(readOut, func() { r.Stdout.Close() }, readerWait)
 	re := awaitOutput(readErr, func() { r.Stderr.Close() }, readerWait)
+	// A stream is all the program wrote only when it was read to its end
+	// and the program exited by itself: a killed program may have been
+	// mid-write.
+	whole := o.Exited && !o.TimedOut && !o.Stopped
 	var nOut, nErr int
 	var cutOut, cutErr bool
-	o.Output, nOut, cutOut = answerOutput(fl.Redact, rd.b)
-	o.ErrOutput, nErr, cutErr = answerOutput(fl.Redact, re.b)
+	o.Output, nOut, cutOut = answerOutput(fl.Redact, rd.b, whole && !rd.truncated)
+	o.ErrOutput, nErr, cutErr = answerOutput(fl.Redact, re.b, whole && !re.truncated)
 	o.Redacted = nOut + nErr
 	o.Truncated = rd.truncated || re.truncated || cutOut || cutErr
 	return o
@@ -339,33 +342,53 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 const maxAnswerOutput = 64 << 10
 
 // answerOutput is what a run's answer holds of one stream read (raw, at
-// most maxRunOutput): redacted with set over all of it, then as UTF-8
-// with each invalid byte replaced (U+FFFD), cut at a character's end to
-// at most maxAnswerOutput bytes. It says how many occurrences were
-// replaced and whether the cut dropped anything. raw is cleared: it may
+// most maxRunOutput; complete says it is all the program wrote):
+//  1. redacted with set over all of it;
+//  2. as UTF-8, each invalid byte replaced with U+FFFD, and redacted
+//     again (a replacement can complete a value that holds U+FFFD);
+//  3. when not complete, the longest end that could be the start of an
+//     occurrence (redact.Set.PartialTail) withheld;
+//  4. cut at a character's end to at most maxAnswerOutput bytes.
+//
+// It says how many occurrences were replaced, and whether what it returns
+// is short of all the program wrote (not complete, or cut). raw, and every buffer between, is cleared: they may
 // hold the value.
-func answerOutput(set redact.Set, raw []byte) ([]byte, int, bool) {
+func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool) {
 	red, n := set.RedactCount(raw)
-	var out bytes.Buffer
-	cut := false
+	valid := make([]byte, 0, len(red))
 	for i := 0; i < len(red); {
 		c, size := utf8.DecodeRune(red[i:])
-		piece := red[i : i+size]
 		if c == utf8.RuneError && size == 1 {
-			piece = []byte(string(utf8.RuneError))
+			valid = utf8.AppendRune(valid, utf8.RuneError)
+		} else {
+			valid = append(valid, red[i:i+size]...)
 		}
-		if out.Len()+len(piece) > maxAnswerOutput {
-			cut = true
-			break
-		}
-		out.Write(piece)
 		i += size
 	}
 	if n > 0 {
 		clear(red)
 	}
 	clear(raw)
-	return out.Bytes(), n, cut
+	text, n2 := set.RedactCount(valid)
+	if n2 > 0 {
+		clear(valid)
+	}
+	// Not all the program wrote: said truncated, whatever is withheld.
+	cut := !complete
+	end := len(text)
+	if !complete {
+		end -= set.PartialTail(text)
+	}
+	if end > maxAnswerOutput {
+		end = maxAnswerOutput
+		for end > 0 && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		cut = true
+	}
+	out := append(make([]byte, 0, end), text[:end]...)
+	clear(text)
+	return out, n + n2, cut
 }
 
 // done ends the lease, making the slot unusable for why in the same step
@@ -572,14 +595,35 @@ type outputRead struct {
 // readOutput reads r to its end, keeping at most maxRunOutput: what comes
 // after it is read and dropped, and says truncated. A read that fails
 // before the end keeps what it read and says truncated too, so a cut
-// output is never taken for the whole of it.
+// output is never taken for the whole of it. What it reads may hold the
+// value, so it goes only into buffers of its own, never grown or pooled:
+// the one it returns (the caller clears it) and the drain's, cleared.
 func readOutput(r io.Reader) outputRead {
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, io.LimitReader(r, maxRunOutput)); err != nil {
-		return outputRead{buf.Bytes(), true}
+	buf := make([]byte, maxRunOutput)
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err == io.EOF {
+			return outputRead{buf[:n], false}
+		}
+		if err != nil {
+			return outputRead{buf[:n], true}
+		}
 	}
-	n, err := io.Copy(io.Discard, r)
-	return outputRead{buf.Bytes(), n > 0 || err != nil}
+	drain := make([]byte, 32<<10)
+	defer clear(drain)
+	more := false
+	for {
+		m, err := r.Read(drain)
+		more = more || m > 0
+		if err == io.EOF {
+			return outputRead{buf, more}
+		}
+		if err != nil {
+			return outputRead{buf, true}
+		}
+	}
 }
 
 // awaitOutput waits up to wait for the reader's result (done); past it,

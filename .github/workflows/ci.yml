@@ -356,8 +356,8 @@ jobs:
           done
           # The service's live query from its own run slots, with a run's
           # job read through the run slots' test seam.
-          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$|TestTestRunLines$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
-          for t in TestHostLiveJobFromSlots TestTestRunLines; do
+          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$|TestTestRunLines$|TestTestRunTimeoutOf$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
+          for t in TestHostLiveJobFromSlots TestTestRunLines TestTestRunTimeoutOf; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/hostlive.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The runtest build's test operation: an elevated administrator's only.

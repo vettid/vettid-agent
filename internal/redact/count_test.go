@@ -3,6 +3,7 @@ package redact
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -62,5 +63,47 @@ func TestNewRunSet(t *testing.T) {
 	}
 	if !(Set{}).Empty() || !NewSet(nil).Empty() {
 		t.Error("a zero Set, or one for an empty value, is not empty")
+	}
+}
+
+// PartialTail finds the longest end that is a proper prefix of any form,
+// case folded: never a whole occurrence, never less than the exact one.
+func TestPartialTail(t *testing.T) {
+	const v = "Partial-Tail-Value-0451"
+	s := NewSet([]byte(v))
+	defer s.Clear()
+	hexForm := strings.ToUpper(fmt.Sprintf("%x", v))
+	for _, c := range []struct {
+		data string
+		want int
+	}{
+		{"", 0},
+		{"no relation", 0},
+		{"x" + v[:1], 1},
+		{"x" + v[:10], 10},
+		{"x" + v[:len(v)-1], len(v) - 1},
+		{"x" + strings.ToLower(v[:10]), 10},
+		{"x" + hexForm[:30], 30},
+		{"x" + strings.ToLower(hexForm[:30]), 30},
+		{v[:5] + " then text", 0},
+	} {
+		if got := s.PartialTail([]byte(c.data)); got != c.want {
+			t.Errorf("%q: %d, want %d", c.data, got, c.want)
+		}
+	}
+	// A whole occurrence at the end is not a partial one; the longest
+	// proper prefix that ends there still counts (here, none).
+	if got := s.PartialTail([]byte("x" + v)); got >= len(v) {
+		t.Errorf("a whole occurrence: %d", got)
+	}
+	// A repeating value: the longest proper prefix, found in linear time.
+	rep := NewSet(bytes.Repeat([]byte("ab"), 4000))
+	defer rep.Clear()
+	data := append([]byte("z"), bytes.Repeat([]byte("ab"), 3999)...)
+	if got := rep.PartialTail(data); got != 7998 {
+		t.Errorf("a repeating value: %d, want 7998", got)
+	}
+	if (Set{}).PartialTail([]byte(v[:5])) != 0 {
+		t.Error("a zero Set finds a tail")
 	}
 }
