@@ -301,6 +301,20 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		lr.svcAdmin, lr.notCheckedAt, lr.noChecker = nil, time.Time{}, false
 		lr.mu.Unlock()
 	case runhelper.AdminAdmin:
+		if !member && !soft {
+			// Only the service's reasons: its member part is clear, and
+			// older than an answer already applied it changes nothing of
+			// the member's (no flag, no verdict, no latch). Its reasons
+			// are still added, as an older admin's are.
+			lr.mu.Lock()
+			for _, r := range svc {
+				if !slices.Contains(lr.svcAdmin, r) {
+					lr.svcAdmin = append(lr.svcAdmin, r)
+				}
+			}
+			lr.mu.Unlock()
+			return
+		}
 		// An admin answer is never dropped. One older than the newest
 		// only adds to what is in force; a newer one replaces it.
 		stale := lr.adminInForce && !ord.after(lr.adminOrd)

@@ -298,11 +298,11 @@ func TestIDSetIsBounded(t *testing.T) {
 		s.begin(id)
 		s.finish(id)
 	}
-	if !s.going("going") || s.begin("going") {
+	if _, g := s.state("going"); !g || s.begin("going") {
 		t.Error("a going id was dropped")
 	}
 	s.finish("going")
-	if s.going("going") || !s.known("going") {
+	if k, g := s.state("going"); g || !k {
 		t.Error("a finished id is not in the window")
 	}
 }
@@ -647,4 +647,53 @@ func TestCheckPermitIsHeldUntilTheAnswerIsSent(t *testing.T) {
 		t.Fatalf("a check while every answer waits to be sent: %+v %v", m, err)
 	}
 	release()
+}
+
+// The decision whether a refused id is going is made before the error is
+// sent: a run that finishes in between gets no second `ended`.
+func TestRefusedIDDecidedBeforeTheErrorIsSent(t *testing.T) {
+	beforeSealExec(t)
+	h := testHelper(t)
+	release := make(chan struct{})
+	var once sync.Once
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
+	old := beforeRefusalSent
+	t.Cleanup(func() { beforeRefusalSent = old; once.Do(func() { close(release) }) })
+	beforeRefusalSent = func(used *idSet, id string) {
+		once.Do(func() { close(release) })
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, going := used.state(id); !going {
+				return
+			}
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	c := serve(t, h)
+	id, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	var types []string
+	for i := 0; i < 2; i++ {
+		m, _, err := c.Read()
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		types = append(types, m.Type)
+	}
+	if !(types[0] == TypeAdmin && types[1] == TypeError) && !(types[0] == TypeError && types[1] == TypeAdmin) {
+		t.Fatalf("messages %v", types)
+	}
+	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if m, _, err := c.Read(); err == nil {
+		t.Errorf("a second ended for the going one: %+v", m)
+	}
 }

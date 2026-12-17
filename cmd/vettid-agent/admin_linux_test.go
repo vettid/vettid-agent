@@ -687,3 +687,34 @@ func TestAStaleClearLiftsNoAdmin(t *testing.T) {
 		t.Error("the newest clear did not lift it")
 	}
 }
+
+// An admin answer with only service reasons has a clear member part: older
+// than an answer already applied, it sets no verdict and opens no latch,
+// and it clears no admin of the member; its reasons are still added.
+func TestAStaleServiceOnlyAdminChangesNothingOfTheMembers(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(5, runhelper.AdminNotChecked, "timeout"))
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminAdmin, "svc_group"))
+	select {
+	case <-lr.checked:
+		t.Fatal("a stale service-only admin opened the latch")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if lr.verdict {
+		t.Error("a stale service-only admin made a verdict")
+	}
+	lr.mu.Lock()
+	kept := slices.Equal(lr.svcAdmin, []string{"svc_group"})
+	lr.mu.Unlock()
+	if !kept {
+		t.Errorf("its reasons were not added: %v", lr.svcAdmin)
+	}
+
+	lr = newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminAdmin, "group:docker"))
+	lr.applyAdmin(adminMsgGen(5, runhelper.AdminNotChecked, "timeout"))
+	lr.applyAdmin(adminMsgGen(3, runhelper.AdminAdmin, "svc_x"))
+	if !lr.memberAdmin.Load() {
+		t.Error("a stale service-only admin cleared the member's admin")
+	}
+}

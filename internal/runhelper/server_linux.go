@@ -291,19 +291,14 @@ func (s *idSet) begin(id string) bool {
 	return true
 }
 
-// going says whether id belongs to a run or check that has not finished.
-func (s *idSet) going(id string) bool {
+// state answers, in one locked read, whether id is known (going or in the
+// window of the finished) and whether it is going: two reads could see a
+// run finish in between.
+func (s *idSet) state(id string) (known, going bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.m[id]
-}
-
-// known says whether id is going or in the window of the finished.
-func (s *idSet) known(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.m[id]
-	return ok
+	going, known = s.m[id]
+	return known, going
 }
 
 // finish moves id to the window, and drops the oldest finished ones past
@@ -321,6 +316,20 @@ func (s *idSet) finish(id string) {
 		s.recent = s.recent[1:]
 	}
 }
+
+// usedError is the refusal of an id already used on the connection, with
+// whether it was going when it was read (the same read that found it used).
+type usedError struct {
+	err   error
+	going bool
+}
+
+func (e *usedError) Error() string { return e.err.Error() }
+func (e *usedError) Unwrap() error { return e.err }
+
+// beforeRefusalSent is called before a refusal's error is sent, replaced
+// by tests.
+var beforeRefusalSent = func(*idSet, string) {}
 
 // runState is a run the connection holds.
 type runState struct {
@@ -417,7 +426,9 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				// finish in between, and its `ended` would then be sent for
 				// it, not for this refusal.
 				rid := runIfValid(m.Run)
-				endIt := rid != "" && !used.going(rid)
+				var ue *usedError
+				endIt := rid != "" && !(errors.As(serr, &ue) && ue.going)
+				beforeRefusalSent(used, rid)
 				_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
 				if endIt {
 					clean := true
@@ -460,9 +471,10 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			// `ended`: the connector waits for the end of what it asked.
 			// Whether the id is going is decided before the error is sent,
 			// as for a start.
-			refuseCheck := func(code string) {
+			refuseCheck := func(code string, going bool) {
 				rid := runIfValid(m.Run)
-				endIt := rid != "" && len(files) == 0 && !used.going(rid)
+				endIt := rid != "" && len(files) == 0 && !going
+				beforeRefusalSent(used, rid)
 				_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
 				if endIt {
 					clean := true
@@ -473,12 +485,12 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
 				return
 			}
-			if !ValidRun(m.Run) || used.known(m.Run) {
-				refuseCheck(CodeBadRun)
+			if known, going := used.state(m.Run); !ValidRun(m.Run) || known {
+				refuseCheck(CodeBadRun, going)
 				continue
 			}
 			if outstanding.Load() >= maxOutstandingChecks {
-				refuseCheck(CodeBadRequest)
+				refuseCheck(CodeBadRequest, false)
 				continue
 			}
 			used.begin(m.Run)
@@ -552,8 +564,8 @@ func (h *Helper) admit(m Message, files []*os.File, used *idSet) (*runState, err
 	if err := CheckDescriptors(m, files); err != nil {
 		return nil, err
 	}
-	if used.known(m.Run) {
-		return nil, bad(CodeBadRun, "the run id was used")
+	if known, going := used.state(m.Run); known {
+		return nil, &usedError{err: bad(CodeBadRun, "the run id was used"), going: going}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
