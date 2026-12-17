@@ -1040,3 +1040,27 @@ func TestAdminGroupsCountByGid(t *testing.T) {
 		t.Error("userGroups with a failing lookup: no error")
 	}
 }
+
+// Root's operations on Linux are pair, forget and status exactly; Admit
+// would allow root the live query and the runners op, so the listener
+// narrows it (TestRootChannel dials them as root).
+func TestChannelRootOpsAreExactlyThree(t *testing.T) {
+	want := map[Op]bool{OpPair: true, OpForget: true, OpStatus: true}
+	if len(rootOps) != len(want) {
+		t.Errorf("rootOps %v", rootOps)
+	}
+	for op := range want {
+		if !rootOps[op] {
+			t.Errorf("root can't ask for %s", op)
+		}
+	}
+	root := Identity{ElevatedAdmin: true}
+	for _, op := range []Op{OpMCP, OpLive, OpRunners, Op("other")} {
+		if rootOps[op] {
+			t.Errorf("root may ask for %s", op)
+		}
+	}
+	if Admit(OpLive, root) != nil || Admit(OpRunners, root) != nil {
+		t.Error("Admit no longer allows root's live and runners ops: the narrowing is stale")
+	}
+}

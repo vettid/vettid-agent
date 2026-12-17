@@ -1,0 +1,11 @@
+[Socket]
+ListenStream=/run/vettid-agent/work.sock
+SocketUser=vettid-c-HASH
+SocketGroup=vettid-m-HASH
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

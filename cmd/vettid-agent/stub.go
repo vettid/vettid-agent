@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -74,7 +75,11 @@ func dialService(ctx context.Context, name string, op channel.Op) (io.ReadWriteC
 	}
 	cfg := channel.DialConfig{Pipe: pipe, Service: stubService(name), Op: op, Version: readVersion().Version}
 	conn, err := stubDial(ctx, cfg)
-	if errors.Is(err, channel.ErrNotService) && stubServiceRefusal != nil {
+	// A channel that isn't the service's (Windows), and on Linux also a
+	// socket that is gone or one whose service hung up at the hello: a
+	// service that refused to start has its reason in systemd's state.
+	if stubServiceRefusal != nil && (errors.Is(err, channel.ErrNotService) ||
+		(runtime.GOOS == "linux" && (errors.Is(err, channel.ErrNoService) || errors.Is(err, channel.ErrBadHello)))) {
 		if r := stubServiceRefusal(name); r != nil {
 			return nil, fmt.Errorf("%w: %w", err, r)
 		}
@@ -97,8 +102,11 @@ func dialService(ctx context.Context, name string, op channel.Op) (io.ReadWriteC
 type serviceRefusedError struct{ code uint32 }
 
 func (e *serviceRefusedError) Error() string {
-	return "the connector service refused to start: " + serviceRefusalText(e.code) +
-		". Windows' Event Log (Application) has an entry from it."
+	where := "Windows' Event Log (Application)"
+	if runtime.GOOS == "linux" {
+		where = "The system journal"
+	}
+	return "the connector service refused to start: " + serviceRefusalText(e.code) + ". " + where + " has an entry from it."
 }
 
 // noService is the "No service" answer for err: the generic one, which
@@ -162,6 +170,19 @@ func startError(n string, err error) error {
 // code (chosen; not in the spec; the codes are service.Code* and
 // service_windows.go's).
 func serviceRefusalText(code uint32) string {
+	if runtime.GOOS == "linux" {
+		// The Linux service's own codes (service_linux.go); the others
+		// are the Windows service's.
+		switch code {
+		case 110:
+			return "its configuration file is missing, is not valid, or can be changed by someone other than root"
+		case 111:
+			return "the socket systemd gave it is not its channel's; an administrator should run the installer again"
+		case 112:
+			return "its channel or its state folder failed"
+		}
+		return fmt.Sprintf("code %d", code)
+	}
 	switch code {
 	case 101:
 		return "it could not read its own account's token"
