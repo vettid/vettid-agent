@@ -50,6 +50,13 @@ func Prepare(path, _ string) (*Program, error) {
 	if err != nil {
 		return nil, err
 	}
+	// F_SEAL_EXEC, where the kernel has it (Linux 6.3 and later), so the
+	// file's execute bits can't change either; it comes first, since
+	// F_SEAL_SEAL stops any later seal. The run helper requires it on such
+	// kernels (AGENT-LINUX-RUNTIME §7).
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_ADD_SEALS, unix.F_SEAL_EXEC); err != nil && !errors.Is(err, unix.EINVAL) {
+		return nil, runFailed("the program's memory file can't be sealed: %v", err)
+	}
 	if _, err := unix.FcntlInt(uintptr(fd), unix.F_ADD_SEALS, programSeals); err != nil {
 		return nil, runFailed("the program's memory file can't be sealed: %v", err)
 	}
@@ -102,3 +109,8 @@ func checkFormat(head []byte) error {
 	}
 	return errors.New("is not an ELF program")
 }
+
+// File is the program's sealed memory file, read only, for the run helper
+// (AGENT-LINUX-RUNTIME §7). It stays the Program's; the caller sends it
+// and does not close it.
+func (p *Program) File() *os.File { return p.plat.exe }

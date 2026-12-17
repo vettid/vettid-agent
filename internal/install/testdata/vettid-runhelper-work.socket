@@ -1,0 +1,13 @@
+[Socket]
+ListenStream=/run/vettid-runhelper/work.sock
+SocketUser=root
+SocketGroup=vettid-c-HASH
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=30
+
+[Install]
+WantedBy=sockets.target

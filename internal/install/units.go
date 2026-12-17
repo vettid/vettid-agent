@@ -5,10 +5,13 @@ package install
 // part); it is plain text, so it is built and tested on every platform.
 
 import (
+	"errors"
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
 // ProgramPath is the installed program on Linux, root-owned in a folder
@@ -26,8 +29,19 @@ func ConnectorServiceUnit(n string) string { return "vettid-agent-" + n + ".serv
 func ConnectorSocketUnit(n string) string { return "vettid-agent-" + n + ".socket" }
 
 // RunHelperSocketUnit is the unit's name for pairing n's run helper's
-// socket (§6; the helper itself comes with a later part).
+// socket (§6).
 func RunHelperSocketUnit(n string) string { return "vettid-runhelper-" + n + ".socket" }
+
+// RunHelperServiceUnit is the unit's name for pairing n's run helper.
+func RunHelperServiceUnit(n string) string { return "vettid-runhelper-" + n + ".service" }
+
+// RunHelperSocketPath is the helper's socket, root:vettid-c-<h>, 0660
+// (§2).
+func RunHelperSocketPath(n string) string { return runhelper.SocketPath(n) }
+
+// RunRootPath is the helper's run root: the mount point of a tmpfs in the
+// helper's mount namespace only (§2, §6).
+func RunRootPath(n string) string { return runhelper.RunRootPath(n) }
 
 // ConnectorSocketText is the channel's socket unit (§3): systemd makes
 // /run/vettid-agent/<n>.sock for the connector's account and the member's
@@ -105,4 +119,139 @@ func ConnectorServiceText(n string) string {
 		w("%s", l)
 	}
 	return b.String()
+}
+
+// RunHelperSocketText is the helper's socket unit (§6): systemd makes
+// /run/vettid-runhelper/<n>.sock for root and the connector's group.
+//
+// TriggerLimit*: every connection starts the helper, and the socket's own
+// default (a few seconds, a small burst) would stop it sooner than the
+// service's start limit does; both are thirty in a minute (chosen; not in
+// the spec).
+func RunHelperSocketText(n string) string {
+	return fmt.Sprintf(`[Socket]
+ListenStream=%s
+SocketUser=root
+SocketGroup=%s
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=30
+
+[Install]
+WantedBy=sockets.target
+`, RunHelperSocketPath(n), channel.ConnectorUser(n))
+}
+
+// HelperOptions are what the helper's unit takes from the computer it is
+// written for (§6): whether the kernel takes `noswap` on a tmpfs
+// (install probes it), and the member's home folder from /etc/passwd.
+type HelperOptions struct {
+	NoSwap bool
+	// MemberHome, when it is outside /home, /root and /run/user (which
+	// ProtectHome=yes already hides), is made inaccessible to runs; the
+	// leading "-" keeps an absent NFS or autofs home from stopping the
+	// helper. It must be a clean absolute path with no space or control
+	// character, or the text is not made (HelperServiceText returns an
+	// error).
+	MemberHome string
+}
+
+// homeHidden says whether ProtectHome=yes already hides home.
+func homeHidden(home string) bool {
+	for _, p := range []string{"/home", "/root", "/run/user"} {
+		if home == p || strings.HasPrefix(home, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// RunHelperServiceText is the helper's service unit (§6). Runs are the
+// helper's children and inherit its sandbox, so every option is chosen
+// for runs: no RestrictAddressFamilies, no MemoryDenyWriteExecute, no
+// RestrictNamespaces (§6, "No RestrictNamespaces="). It is an error if
+// opt.MemberHome can't be written into a unit safely.
+func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	home := opt.MemberHome
+	if home != "" {
+		if !path.IsAbs(home) || path.Clean(home) != home || home == "/" || strings.ContainsFunc(home, func(r rune) bool {
+			return r <= ' ' || r == 0x7f || r == '%' || r == '$' || r == '\\' || r == '"' || r == '\''
+		}) {
+			return "", errors.New("the member's home folder can't be written into a unit")
+		}
+	}
+	noswap := ""
+	if opt.NoSwap {
+		noswap = ",noswap"
+	}
+	w("[Unit]")
+	w("Description=VettID agent run helper (%s)", n)
+	w("Requires=%s", RunHelperSocketUnit(n))
+	w("After=%s", RunHelperSocketUnit(n))
+	// The helper exits after each connection, so every run is a start:
+	// thirty in a minute (systemd's default is five in ten seconds). Past
+	// that systemd stops the units, and the connector says so (chosen; not
+	// in the spec).
+	w("StartLimitIntervalSec=60")
+	w("StartLimitBurst=30")
+	w("")
+	w("[Service]")
+	w("Type=simple")
+	w("ExecStart=%s runhelper --name %s", ProgramPath, n)
+	for _, l := range []string{
+		"Restart=on-failure",
+		"RestartSec=5",
+		"Delegate=yes",
+		"KillMode=control-group",
+		"UMask=0077",
+		"NoNewPrivileges=yes",
+		"RestrictSUIDSGID=yes",
+		"RestrictRealtime=yes",
+		"LockPersonality=yes",
+		"ProtectKernelTunables=yes",
+		"ProtectKernelModules=yes",
+		"ProtectKernelLogs=yes",
+		"ProtectClock=yes",
+		"ProtectHostname=yes",
+		"SystemCallFilter=~@mount @module @reboot @swap @raw-io @clock",
+		"SystemCallErrorNumber=EPERM",
+		"PrivateDevices=yes",
+		"KeyringMode=private",
+		"LimitCORE=1",
+		"PrivateTmp=yes",
+		"PrivateIPC=yes",
+		"TemporaryFileSystem=/dev/shm:mode=1777,size=256M",
+	} {
+		w("%s", l)
+	}
+	w("TemporaryFileSystem=%s:mode=0711,size=1G%s", RunRootPath(n), noswap)
+	for _, l := range []string{
+		"ProtectSystem=strict",
+		"ProtectHome=yes",
+		// Measured on systemd 255: with ProtectKernelTunables=yes,
+		// ProtectSystem=strict leaves /run/lock (1777) writable, which
+		// §6 says is read only to runs; this line makes it so (chosen;
+		// not in the spec).
+		"ReadOnlyPaths=-/run/lock",
+		// The system bus and systemd's private socket are out of reach of
+		// runs (and of the helper, which needs neither): systemd's polkit
+		// lets any account set linger for itself over the bus, and a
+		// lingering account gets a user manager outside the run's cgroup
+		// and sandbox that can keep the secret past the run (chosen; not in
+		// the spec).
+		"InaccessiblePaths=-/run/dbus -/run/systemd/private",
+	} {
+		w("%s", l)
+	}
+	if home != "" && !homeHidden(home) {
+		w("InaccessiblePaths=-%s", home)
+	}
+	w("CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL")
+	w("SyslogIdentifier=vettid-runhelper-%s", n)
+	return b.String(), nil
 }
