@@ -1356,3 +1356,19 @@ func TestSudoersWalkStopsAtTheBound(t *testing.T) {
 		}
 	}
 }
+
+// @include opens a relative name only in /etc/pam.d: a file that is only in
+// /usr/lib/pam.d is not found, while an `include` line finds it.
+func TestAtIncludeLooksOnlyInEtcPamD(t *testing.T) {
+	for name, c := range map[string]struct {
+		line string
+		want string
+	}{"@include": {"@include vt-extra", OutNotChecked}, "include": {"auth include vt-extra", OutClear}} {
+		s := baseSys(t)
+		s.files["/etc/pam.d/sudo"] = fakeFile{data: c.line + "\nauth required pam_unix.so\n"}
+		s.files["/usr/lib/pam.d/vt-extra"] = fakeFile{data: "auth required pam_env.so\n"}
+		if o := runCheck(t, s, nil); o.Result != c.want {
+			t.Errorf("%s: %+v", name, o)
+		}
+	}
+}

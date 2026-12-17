@@ -411,7 +411,7 @@ func TestLinesLibpamAssemblesDifferentlyAreNotJudged(t *testing.T) {
 // Debian's patch takes a whole first word @include, and opens a relative
 // name only as /etc/pam.d/<name>.
 func TestAtIncludeForms(t *testing.T) {
-	for _, text := range []string{"@includefoo\n", "@include\n", "@include a b\n", "@includecommon-auth\nauth required pam_deny.so\n"} {
+	for _, text := range []string{"@includefoo\n", "@includefoo common-auth\n", "@include\n", "@include a b\n", "@includecommon-auth\nauth required pam_deny.so\n"} {
 		files := map[string]string{"sudo": text, "foo": "auth required pam_deny.so\n", "common-auth": debianCommonAuth}
 		if _, err := WalkStack(pamFiles(files), "sudo", false, true); err == nil {
 			t.Errorf("%q: judged", text)
