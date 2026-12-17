@@ -258,6 +258,28 @@ jobs:
                    TestLauncherIsGUI TestNoArgsExits2 TestPipeOpenExact TestListsPinned TestParseArgs TestReportRoundTrip TestReportRefused TestStepClass; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/launcher.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The member's administrator check (AGENT-LINUX-RUNTIME §11) judges
+      # this machine as it is. This image makes every account an
+      # administrator, so every run of the root tests below would be
+      # refused:
+      # - its sudo is sudo-rs, whose rules the check can't read;
+      # - it leaves /usr/local open to every account.
+      # So, on this throwaway runner only, the original sudo is chosen,
+      # sudo-rs is removed, and the three /usr/local folders the check reads
+      # are made root's alone. The admincheck root tests cover sudo-rs and an
+      # open /usr/local on their own.
+      - name: a runner shaped like a standard computer (the original sudo, /usr/local closed)
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          sudo apt-get install -y --no-install-recommends acl
+          if [ -x /usr/bin/sudo.ws ]; then sudo update-alternatives --set sudo /usr/bin/sudo.ws; fi
+          if dpkg -s sudo-rs >/dev/null 2>&1; then sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y sudo-rs; fi
+          for d in /usr/local /usr/local/bin /usr/local/sbin; do
+            if [ -d "$d" ]; then sudo chown root:root "$d"; sudo chmod go-w "$d"; sudo setfacl -b "$d"; fi
+          done
+          sudo -V | head -1
+          ls -ld /usr/local /usr/local/bin /usr/local/sbin
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway
       # users and groups and a transient systemd socket unit, removed in
       # cleanup. The step fails unless each root test passed (not skipped).
