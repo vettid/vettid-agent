@@ -758,7 +758,15 @@ func TestForgetOldCopyWarningOnEveryEnding(t *testing.T) {
 			var out, errOut bytes.Buffer
 			rc := r.k.forget("work", &out, &errOut)
 			text := errOut.String()
-			remains := strings.Contains(text, "a copy of it may remain") && strings.Contains(text, "/etc/vettid-agent/work/data-key.cred")
+			named := "a copy of it may remain"
+			if c.name == "seal folder sync failure" {
+				// Its own sentence: the old file is unlinked, not linked twice.
+				named = "may come back"
+				if strings.Contains(text, "second hard link") || strings.Count(text, "overwritten") > 1 {
+					t.Errorf("%s, old held %v: the link text, or \"overwritten\" twice: %q", c.name, withOld, text)
+				}
+			}
+			remains := strings.Contains(text, named) && strings.Contains(text, "/etc/vettid-agent/work/data-key.cred")
 			if rc != 1 || !strings.Contains(text, c.want) || remains != withOld {
 				t.Errorf("%s, old held %v: rc %d %q", c.name, withOld, rc, text)
 			}
@@ -784,5 +792,12 @@ func TestPairNotDurableSaysRunAgain(t *testing.T) {
 	var out bytes.Buffer
 	if rc := r.k.pairDone("work", false, &out); rc != 1 || !strings.HasSuffix(strings.TrimSpace(out.String()), "may not be durable (EIO). Run the command again.") || r.has("systemctl restart") {
 		t.Errorf("rc %d %q", rc, out.String())
+	}
+	// With an old file held, pair names it as not overwritten too.
+	r = newOpsRig("none")
+	r.k.sealer.(*protect.CredSealer).FS = &rigFS{r: r, syncErr: errors.New("EIO"), oldErr: errors.New("unused")}
+	out.Reset()
+	if rc := r.k.pairDone("work", false, &out); rc != 1 || !strings.Contains(out.String(), "/etc/vettid-agent/work/data-key.cred may come back") || !strings.HasSuffix(strings.TrimSpace(out.String()), "Run the command again.") || strings.Count(out.String(), "overwritten") != 1 {
+		t.Errorf("old held: rc %d %q", rc, out.String())
 	}
 }

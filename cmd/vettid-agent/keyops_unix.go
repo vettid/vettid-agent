@@ -168,7 +168,7 @@ func (k *keyOps) pairLocked(n string, cfg keyConfig, restart bool, out io.Writer
 	}
 	sr := k.sealNew(n, mode)
 	if sr.notDurable {
-		return fail(gone + sr.stop + " Run the command again.")
+		return fail(gone + sr.stop + k.oldKeyText(n, sr) + " Run the command again.")
 	}
 	if sr.stop != "" {
 		return fail(gone + sr.stop)
@@ -183,12 +183,17 @@ func (k *keyOps) pairLocked(n string, cfg keyConfig, restart bool, out io.Writer
 	return 0
 }
 
-// textWipeNotDurable is said when the state's files are removed and only the
-// folder's sync failed.
 // textOldKeyCopy is added where forget stops early and the old sealed key's
-// bytes were not overwritten.
+// bytes could not be overwritten under another link or owner.
 const textOldKeyCopy = "The old sealed key could not be overwritten (%v), so a copy of it may remain: remove any other copy of the old %s (a second hard link to it, or a backup)."
 
+// textOldKeyUnsynced is added instead when the seal's folder could not be
+// synced: the old file is then usually unlinked, with its bytes in freed
+// blocks rather than under a second link.
+const textOldKeyUnsynced = "The old sealed key's bytes were not overwritten, because the folder could not be synced: after a crash the old %s may come back, and its bytes may stay in the disk's free space until it is reused."
+
+// textWipeNotDurable is said when the state's files are removed and only the
+// folder's sync failed.
 const textWipeNotDurable = "the old state's files are removed, but the folder could not be synced, so the removal may not be durable (%v)."
 
 // textOldKeyKept ends forget when the old sealed key's bytes were not
@@ -238,7 +243,7 @@ func (k *keyOps) forget(n string, out, errOut io.Writer) int {
 	keySaid := "The key is replaced, so what is left of the state can't be opened."
 	oldCopy := ""
 	if sr.warn != nil {
-		oldCopy = " " + fmt.Sprintf(textOldKeyCopy, sr.warn, filepath.Join(k.configDir(n), protect.SealedCredFile))
+		oldCopy = k.oldKeyText(n, sr)
 		// A copy of the old key may remain, so that is not true.
 		keySaid = "The key is replaced."
 	}
@@ -317,6 +322,19 @@ type sealResult struct {
 	stop       string
 	notDurable bool
 	warn       error
+}
+
+// oldKeyText is the sentence, with a leading space, that names an old sealed
+// key the seal could not overwrite, or "" when there is none.
+func (k *keyOps) oldKeyText(n string, sr sealResult) string {
+	if sr.warn == nil {
+		return ""
+	}
+	path := filepath.Join(k.configDir(n), protect.SealedCredFile)
+	if sr.notDurable {
+		return " " + fmt.Sprintf(textOldKeyUnsynced, path)
+	}
+	return " " + fmt.Sprintf(textOldKeyCopy, sr.warn, path)
 }
 
 // sealNew seals a new random key (the pairing's, or forget's placeholder);
