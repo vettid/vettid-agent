@@ -1,0 +1,151 @@
+//go:build linux
+
+package channel
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const goodConfig = `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_path":["/opt/tools/bin"],"run_env":["LANG"],"no_tpm":true}`
+
+// A folder of the test's own, owned by this user: the file's and folder's
+// owner checks are made against this user's uid and gid, as a real start
+// makes them against root's and the connector's.
+func testWant() configWant {
+	return configWant{fileUID: uint32(os.Getuid()), fileGID: uint32(os.Getgid()), dirUID: uint32(os.Getuid())}
+}
+
+func writeConfig(t *testing.T, body string, mode os.FileMode) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "service.json")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, mode); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestConfigRead(t *testing.T) {
+	c, err := readServiceConfigAt(writeConfig(t, goodConfig, 0o640), testWant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MemberUID != 1001 || c.ConnectorUID != 990 || c.RunnerUIDs[0] != 991 || c.RunnerUIDs[1] != 992 ||
+		c.RunPath[0] != "/opt/tools/bin" || c.RunEnv[0] != "LANG" || !c.NoTPM || c.AccessMinutes != 60 {
+		t.Errorf("read %+v", c)
+	}
+	// A stricter mode is fine: the service reads through its group only
+	// if the file allows it, which is the installer's to give.
+	if _, err := readServiceConfigAt(writeConfig(t, goodConfig, 0o440), testWant()); err != nil {
+		t.Errorf("mode 0440: %v", err)
+	}
+}
+
+func TestConfigRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		body string
+		want func(*configWant)
+		text string
+	}{
+		{name: "group-writable", mode: 0o660, body: goodConfig, text: "mode beyond 0640"},
+		{name: "world-readable", mode: 0o644, body: goodConfig, text: "mode beyond 0640"},
+		{name: "executable", mode: 0o740, body: goodConfig, text: "mode beyond 0640"},
+		{name: "setgid", mode: os.ModeSetgid | 0o640, body: goodConfig, text: "mode beyond 0640"},
+		{name: "another owner", mode: 0o640, body: goodConfig, want: func(w *configWant) { w.fileUID++ }, text: "not owned by root"},
+		{name: "another group", mode: 0o640, body: goodConfig, want: func(w *configWant) { w.fileGID++ }, text: "not in the connector's group"},
+		{name: "folder of another owner", mode: 0o640, body: goodConfig, want: func(w *configWant) { w.dirUID++ }, text: "is not owned by root"},
+		{name: "unknown field", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"extra":1}`, text: "not valid configuration"},
+		{name: "not JSON", mode: 0o640, body: `member=1`, text: "not valid configuration"},
+		{name: "trailing data", mode: 0o640, body: goodConfig + `{}`, text: "not valid configuration"},
+		{name: "member root", mode: 0o640, body: `{"member_uid":0,"connector_uid":990,"runner_uids":[991,992]}`, text: "member_uid"},
+		{name: "member nobody", mode: 0o640, body: `{"member_uid":65534,"connector_uid":990,"runner_uids":[991,992]}`, text: "member_uid"},
+		{name: "connector root", mode: 0o640, body: `{"member_uid":1001,"connector_uid":0,"runner_uids":[991,992]}`, text: "connector_uid"},
+		{name: "one runner", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991]}`, text: "runner_uids"},
+		{name: "runner root", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,0]}`, text: "runner_uids"},
+		{name: "relative run path", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_path":["bin"]}`, text: "run_path"},
+		{name: "access minutes", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"access_minutes":2000}`, text: "access_minutes"},
+		{name: "idle stop", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"idle_stop_seconds":3}`, text: "idle_stop_seconds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := testWant()
+			if tc.want != nil {
+				tc.want(&w)
+			}
+			_, err := readServiceConfigAt(writeConfig(t, tc.body, tc.mode), w)
+			if err == nil || !strings.Contains(err.Error(), tc.text) {
+				t.Errorf("error %v, want one holding %q", err, tc.text)
+			}
+		})
+	}
+}
+
+func TestConfigRefusesLinkFifoFolderAndGroupWritableFolder(t *testing.T) {
+	p := writeConfig(t, goodConfig, 0o640)
+	dir := filepath.Dir(p)
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(p, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readServiceConfigAt(link, testWant()); err == nil {
+		t.Error("a link was read")
+	}
+	if err := os.Mkdir(filepath.Join(dir, "d.json"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readServiceConfigAt(filepath.Join(dir, "d.json"), testWant()); err == nil {
+		t.Error("a folder was read")
+	}
+	if _, err := readServiceConfigAt(filepath.Join(dir, "missing.json"), testWant()); err == nil {
+		t.Error("a missing file was read")
+	}
+	for _, mode := range []os.FileMode{0o775, 0o757} {
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readServiceConfigAt(p, testWant())
+		if err == nil || !strings.Contains(err.Error(), "can be changed by other accounts") {
+			t.Errorf("a folder of mode %o: %v", mode, err)
+		}
+	}
+	if _, err := readServiceConfigAt("relative.json", testWant()); err == nil {
+		t.Error("a relative path was read")
+	}
+}
+
+// The walk up to / needs every folder above to be root's; a folder of
+// this user's is not.
+func TestConfigWalkRefusesFoldersAboveThatAreNotRoots(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("as root every folder above is root's")
+	}
+	p := writeConfig(t, goodConfig, 0o640)
+	w := testWant()
+	w.walk = true
+	_, err := readServiceConfigAt(p, w)
+	if err == nil || !strings.Contains(err.Error(), "not owned by root") {
+		t.Errorf("a walk through this user's temporary folders: %v", err)
+	}
+}
+
+func TestConfigPath(t *testing.T) {
+	p, err := ConfigPath("work")
+	if err != nil || p != "/etc/vettid-agent/work/service.json" {
+		t.Errorf("%q %v", p, err)
+	}
+	for _, n := range []string{"", "../x", "A", "a/b", strings.Repeat("a", 33)} {
+		if _, err := ConfigPath(n); err == nil {
+			t.Errorf("%q accepted", n)
+		}
+	}
+}

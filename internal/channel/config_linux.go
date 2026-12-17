@@ -1,0 +1,222 @@
+//go:build linux
+
+package channel
+
+// The connector service's configuration on Linux (AGENT-LINUX-RUNTIME §2,
+// "Configuration"): /etc/vettid-agent/<n>/service.json, owned by root and
+// the connector's group, mode 0640, in a folder owned by root. It holds
+// the member's uid, the uids of the three accounts, the --run-path
+// folders, the --run-env names and whether --no-tpm was given. The stub
+// reads none of it (§10); the service reads it at each start.
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+
+	"golang.org/x/sys/unix"
+)
+
+// ConfigRoot is the folder of the pairings' configuration folders, owned
+// by root.
+const ConfigRoot = "/etc/vettid-agent"
+
+// maxConfig bounds the configuration file.
+const maxConfig = 64 << 10
+
+// Bounds of the operator's lists, as internal/run's startup checks
+// (MaxRunPathDirs, MaxRunEnvNames); the run's own checks judge each entry.
+const (
+	maxConfigRunPaths = 16
+	maxConfigRunEnv   = 32
+)
+
+// ConfigDir is pairing n's configuration folder.
+func ConfigDir(n string) string { return filepath.Join(ConfigRoot, n) }
+
+// ConfigPath is pairing n's configuration file.
+func ConfigPath(n string) (string, error) {
+	if !ValidName(n) {
+		return "", fmt.Errorf("%q is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit", n)
+	}
+	return filepath.Join(ConfigDir(n), "service.json"), nil
+}
+
+// ServiceConfig is what the connector service reads from its pairing's
+// configuration file. Only root can change the file.
+type ServiceConfig struct {
+	// MemberUID is the member's uid: only that user's processes may use
+	// the channel's tools.
+	MemberUID uint32 `json:"member_uid"`
+	// ConnectorUID is the connector's account's uid, the service's own.
+	ConnectorUID uint32 `json:"connector_uid"`
+	// RunnerUIDs are the two runner accounts' uids, slot 1 then slot 2.
+	RunnerUIDs []uint32 `json:"runner_uids"`
+	// RunPath and RunEnv are the operator's --run-path folders and
+	// --run-env names.
+	RunPath []string `json:"run_path,omitempty"`
+	RunEnv  []string `json:"run_env,omitempty"`
+	// NoTPM: install was given --no-tpm (AGENT-LINUX-RUNTIME §5).
+	NoTPM bool `json:"no_tpm,omitempty"`
+	// AccessMinutes is the access session asked for (1 to 1440; 0 means
+	// 60, as mcp's --access-minutes) (chosen; not in the spec: as the
+	// Windows configuration's).
+	AccessMinutes int `json:"access_minutes,omitempty"`
+	// IdleStopSeconds is how long the service runs once nothing holds it
+	// (10 to 86400; 0 means the service's default) (chosen; not in the
+	// spec: as the Windows configuration's).
+	IdleStopSeconds int `json:"idle_stop_seconds,omitempty"`
+}
+
+// configWant is what the file and its folders must be: the owner of the
+// file (root) and its group (the connector's), and the owner of the
+// folder holding it. With walk, every folder above it, up to /, must be
+// owned by root with no group or other write; tests turn that off for a
+// folder of their own.
+type configWant struct {
+	fileUID, fileGID, dirUID uint32
+	walk                     bool
+}
+
+// ReadServiceConfig reads pairing n's configuration file as the service
+// (AGENT-LINUX-RUNTIME §2, §4): a regular file, not a link, owned by root
+// with the connector's group and no mode beyond 0640, in a folder owned
+// by root with no group or other write, and every folder above it too.
+// Nothing in a refusal's text names a value.
+func ReadServiceConfig(n string) (ServiceConfig, error) {
+	path, err := ConfigPath(n)
+	if err != nil {
+		return ServiceConfig{}, err
+	}
+	g, err := user.LookupGroup(ConnectorUser(n))
+	if err != nil {
+		return ServiceConfig{}, fmt.Errorf("the connector's group: %w", err)
+	}
+	gid, err := strconv.ParseUint(g.Gid, 10, 32)
+	if err != nil {
+		return ServiceConfig{}, fmt.Errorf("the connector's group: %w", err)
+	}
+	return readServiceConfigAt(path, configWant{fileUID: 0, fileGID: uint32(gid), dirUID: 0, walk: true})
+}
+
+func readServiceConfigAt(path string, want configWant) (ServiceConfig, error) {
+	var c ServiceConfig
+	bad := func(why string, a ...any) error {
+		return fmt.Errorf("%s %s", path, fmt.Sprintf(why, a...))
+	}
+	if !cleanAbs(path) {
+		return c, bad("is not an absolute, clean path")
+	}
+	// O_NOFOLLOW: a link is refused; O_NONBLOCK: a FIFO does not hold
+	// the open (it is then refused as not a regular file).
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return c, bad("can't be opened: %v", err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	// Everything is judged on the opened file, not on its name.
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return c, bad("can't be read: %v", err)
+	}
+	switch {
+	case st.Mode&unix.S_IFMT != unix.S_IFREG:
+		return c, bad("is not a regular file")
+	case st.Uid != want.fileUID:
+		return c, bad("is not owned by root")
+	case st.Gid != want.fileGID:
+		return c, bad("is not in the connector's group")
+	case st.Mode&0o7777&^0o640 != 0:
+		return c, bad("has a mode beyond 0640")
+	}
+	if err := checkConfigFolders(filepath.Dir(path), want); err != nil {
+		return c, err
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
+	if err != nil {
+		return c, bad("can't be read: %v", err)
+	}
+	if len(b) > maxConfig {
+		return c, bad("is too large")
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return ServiceConfig{}, bad("is not valid configuration")
+	}
+	if dec.More() {
+		return ServiceConfig{}, bad("is not valid configuration")
+	}
+	return checkServiceConfig(c, path)
+}
+
+// checkConfigFolders checks dir (owner want.dirUID) and, with want.walk,
+// every folder above it: a folder, not a link, owned by root, with no
+// group or other write, so no other account can swap the file.
+func checkConfigFolders(dir string, want configWant) error {
+	uid := want.dirUID
+	for {
+		var st unix.Stat_t
+		if err := unix.Lstat(dir, &st); err != nil {
+			return fmt.Errorf("%s can't be read: %v", dir, err)
+		}
+		switch {
+		case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+			return fmt.Errorf("%s is not a folder", dir)
+		case st.Uid != uid:
+			return fmt.Errorf("%s is not owned by root", dir)
+		case st.Mode&0o022 != 0:
+			return fmt.Errorf("%s can be changed by other accounts", dir)
+		}
+		if !want.walk || dir == "/" {
+			return nil
+		}
+		dir, uid = filepath.Dir(dir), 0
+	}
+}
+
+// checkServiceConfig checks what the service needs of the values.
+func checkServiceConfig(c ServiceConfig, path string) (ServiceConfig, error) {
+	bad := func(why string) (ServiceConfig, error) {
+		return ServiceConfig{}, fmt.Errorf("%s: %s", path, why)
+	}
+	switch c.MemberUID {
+	case 0:
+		return bad(`"member_uid" is missing or root's`)
+	case nobodyUID:
+		return bad(`"member_uid" is the overflow uid 65534`)
+	}
+	if c.ConnectorUID == 0 {
+		return bad(`"connector_uid" is missing or root's`)
+	}
+	if len(c.RunnerUIDs) != 2 || c.RunnerUIDs[0] == 0 || c.RunnerUIDs[1] == 0 {
+		return bad(`"runner_uids" must be two uids other than root's`)
+	}
+	if len(c.RunPath) > maxConfigRunPaths {
+		return bad(`"run_path" has too many folders`)
+	}
+	for _, p := range c.RunPath {
+		if !cleanAbs(p) {
+			return bad(`"run_path" holds a path that is not absolute and clean`)
+		}
+	}
+	if len(c.RunEnv) > maxConfigRunEnv {
+		return bad(`"run_env" has too many names`)
+	}
+	switch {
+	case c.AccessMinutes == 0:
+		c.AccessMinutes = 60
+	case c.AccessMinutes < 1 || c.AccessMinutes > 1440:
+		return bad(`"access_minutes" must be 1 to 1440`)
+	}
+	if c.IdleStopSeconds != 0 && (c.IdleStopSeconds < 10 || c.IdleStopSeconds > 86400) {
+		return bad(`"idle_stop_seconds" must be 10 to 86400`)
+	}
+	return c, nil
+}
