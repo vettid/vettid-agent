@@ -311,3 +311,36 @@ func TestRemoveRetriesAFailedOverwrite(t *testing.T) {
 		t.Errorf("a third remove: %v", err)
 	}
 }
+
+// A run folder that fails to be made and can't be removed is handed back
+// with the error, so its removal is tried again, and then succeeds.
+func TestMakeRunDirKeepsAFolderItCouldNotRemove(t *testing.T) {
+	rootTest(t)
+	root := testRunRoot(t)
+	oldOwn, oldUnlink := ownDir, unlinkat
+	t.Cleanup(func() { ownDir, unlinkat = oldOwn, oldUnlink })
+	ownDir = func(int, uint32, uint32, uint32) error { return unix.EIO }
+	unlinkat = func(int, string, int) error { return unix.EIO }
+	d, err := MakeRunDir(root, 1, goodRun, 23456, 23457)
+	if err == nil || d == nil {
+		t.Fatalf("%v %v: a folder that could not be removed was dropped", d, err)
+	}
+	if _, serr := os.Lstat(d.Path()); serr != nil {
+		t.Fatalf("the folder is gone: %v", serr)
+	}
+	ownDir, unlinkat = oldOwn, oldUnlink
+	if err := d.Remove(); err != nil {
+		t.Fatalf("the retry: %v", err)
+	}
+	if _, serr := os.Lstat(d.Path()); !os.IsNotExist(serr) {
+		t.Errorf("the folder is left: %v", serr)
+	}
+	// One that is removed on the spot is not handed back.
+	ownDir = func(int, uint32, uint32, uint32) error { return unix.EIO }
+	if d, err := MakeRunDir(root, 1, goodRun, 23456, 23457); err == nil || d != nil {
+		t.Fatalf("%v %v", d, err)
+	}
+	if _, serr := os.Lstat(filepath.Join(root.Path(), RunDirName(1, goodRun))); !os.IsNotExist(serr) {
+		t.Errorf("the folder is left: %v", serr)
+	}
+}

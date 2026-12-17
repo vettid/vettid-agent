@@ -25,6 +25,10 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
+// beforeEnded is a test seam: between a connection's end and the signal
+// that tells Serve of it.
+var beforeEnded = func() {}
+
 // Config is what the helper runs on.
 type Config struct {
 	Name string
@@ -175,6 +179,7 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 			h.mu.Lock()
 			h.active = false
 			h.mu.Unlock()
+			beforeEnded()
 			ended <- struct{}{}
 		}()
 	}
@@ -236,12 +241,67 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 }
 
 // The bounds of one connection's bookkeeping (chosen; not in the spec): the
-// administrator checks asked for and not yet answered, and the run ids it
-// has used (kept so that an id is never used twice).
+// administrator checks asked for and not yet answered, and the finished run
+// ids remembered (the ids of runs and checks still going are always kept;
+// the ids are 128 bits of randomness, so one that has left the window
+// can't come again but by a connector that repeats itself).
 const (
 	maxOutstandingChecks = 8
-	maxUsedRunIDs        = 4096
+	maxRecentRunIDs      = 1024
 )
+
+// idSet is a connection's run ids: those going, and a bounded window of
+// those finished. It is safe for use from the run goroutines.
+type idSet struct {
+	mu     sync.Mutex
+	m      map[string]bool // true: going; false: finished
+	recent []string        // the finished ones, oldest first
+	max    int
+}
+
+func newIDSet(max int) *idSet { return &idSet{m: map[string]bool{}, max: max} }
+
+// begin records id as going; false if it is already known.
+func (s *idSet) begin(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.m[id]; ok {
+		return false
+	}
+	s.m[id] = true
+	return true
+}
+
+// going says whether id belongs to a run or check that has not finished.
+func (s *idSet) going(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.m[id]
+}
+
+// known says whether id is going or in the window of the finished.
+func (s *idSet) known(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[id]
+	return ok
+}
+
+// finish moves id to the window, and drops the oldest finished ones past
+// its size.
+func (s *idSet) finish(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.m[id]; !ok || !v {
+		return
+	}
+	s.m[id] = false
+	s.recent = append(s.recent, id)
+	for len(s.recent) > s.max {
+		delete(s.m, s.recent[0])
+		s.recent = s.recent[1:]
+	}
+}
 
 // runState is a run the connection holds.
 type runState struct {
@@ -271,7 +331,16 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 	// A new connection finds out about both slots, and the helper tries
 	// the cleanup of one that is out of use again first.
 	for i := 1; i <= 2; i++ {
-		h.retrySlot(i)
+		// A slot whose cgroup could not be emptied is not tried again
+		// here: the try waits for the cgroup for up to emptyWait, and the
+		// connector waits only so long for these messages. The idle tries
+		// below do it.
+		h.mu.Lock()
+		stuck := contains(h.slots[i-1].reasons, ReasonCgroup)
+		h.mu.Unlock()
+		if !stuck {
+			h.retrySlot(i)
+		}
 		h.mu.Lock()
 		reasons := append([]string(nil), h.slots[i-1].reasons...)
 		h.mu.Unlock()
@@ -284,7 +353,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 	}
 	runs := map[string]*runState{}
 	var rmu sync.Mutex // guards runs, which a run's end prunes
-	used := map[string]bool{}
+	used := newIDSet(maxRecentRunIDs)
 	var outstanding atomic.Int32 // administrator checks not yet answered
 	// Idle points: a slot that is out of use is tried again every so often
 	// while the connection is open, not only at its start and when the
@@ -322,7 +391,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				// the connector waits for `ended`: it gets one, clean (no
 				// slot was touched), unless the id belongs to a run of this
 				// connection that is going (chosen; not in the spec).
-				if rid := runIfValid(m.Run); rid != "" && !used[rid] {
+				if rid := runIfValid(m.Run); rid != "" && !used.going(rid) {
 					clean := true
 					_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
 				}
@@ -335,6 +404,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			go func() {
 				defer wg.Done()
 				h.runOne(ctx, conn, rs)
+				used.finish(rs.run)
 				// The run is over: forget it, so a late message for it is
 				// answered bad_run and does not pile up behind a reader
 				// that is gone; its argv and environment are let go.
@@ -347,25 +417,38 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			}()
 		case TypeCheck:
 			closeAll(files)
-			if len(files) == 0 && ValidRun(m.Run) && !used[m.Run] &&
-				(outstanding.Load() >= maxOutstandingChecks || len(used) >= maxUsedRunIDs) {
-				_ = conn.Send(Message{Type: TypeError, Run: m.Run, Code: CodeWord(CodeBadRequest)})
-				continue
-			}
-			if len(files) > 0 || !ValidRun(m.Run) || used[m.Run] {
-				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
-				if len(files) > 0 {
-					return
+			// A check refused gets its error and, unless its id is one going,
+			// `ended`: the connector waits for the end of what it asked.
+			refuseCheck := func(code string) {
+				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(code)})
+				if rid := runIfValid(m.Run); rid != "" && len(files) == 0 && !used.going(rid) {
+					clean := true
+					_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
 				}
+			}
+			if len(files) > 0 {
+				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
+				return
+			}
+			if !ValidRun(m.Run) || used.known(m.Run) {
+				refuseCheck(CodeBadRun)
 				continue
 			}
-			used[m.Run] = true
+			if outstanding.Load() >= maxOutstandingChecks {
+				refuseCheck(CodeBadRequest)
+				continue
+			}
+			used.begin(m.Run)
 			outstanding.Add(1)
 			wg.Add(1)
 			go func(run string) {
 				defer wg.Done()
-				defer outstanding.Add(-1)
 				res := h.cfg.Admin(h.cfg.Svc.MemberUID)
+				// Finished before the answer is sent, so a check asked
+				// for on the answer finds the count and the window as
+				// they are.
+				used.finish(run)
+				outstanding.Add(-1)
 				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
 			}(m.Run)
 		case TypeGo, TypeRefuse, TypeTerminate, TypeCollected:
@@ -412,7 +495,7 @@ func runIfValid(s string) string {
 
 // admit checks a `start` and takes its slot: the fields, the descriptors,
 // the run id unused on this connection, the slot free.
-func (h *Helper) admit(m Message, files []*os.File, used map[string]bool) (*runState, error) {
+func (h *Helper) admit(m Message, files []*os.File, used *idSet) (*runState, error) {
 	if err := CheckStart(m); err != nil {
 		return nil, err
 	}
@@ -422,11 +505,8 @@ func (h *Helper) admit(m Message, files []*os.File, used map[string]bool) (*runS
 	if err := CheckDescriptors(m, files); err != nil {
 		return nil, err
 	}
-	if used[m.Run] {
+	if used.known(m.Run) {
 		return nil, bad(CodeBadRun, "the run id was used")
-	}
-	if len(used) >= maxUsedRunIDs {
-		return nil, bad(CodeBadRequest, "too many run ids were used on this connection")
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -438,7 +518,7 @@ func (h *Helper) admit(m Message, files []*os.File, used map[string]bool) (*runS
 		return nil, bad(CodeSlotOutOfUse, "the slot is out of use")
 	}
 	s.busy = true
-	used[m.Run] = true
+	used.begin(m.Run)
 	return &runState{slot: m.Slot, run: m.Run, argv: m.Argv, env: m.Env, cwd: m.Cwd, files: files, in: make(chan Message, 8)}, nil
 }
 

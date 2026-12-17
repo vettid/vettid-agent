@@ -127,3 +127,46 @@ func TestWalkBeneathDevice(t *testing.T) {
 		t.Error("a mount point crossed")
 	}
 }
+
+// A removal that fails on one entry leaves the folder's list to be read
+// again from its start by the next attempt, which then removes everything.
+func TestRemoveTreeRetryReadsTheListAgain(t *testing.T) {
+	dir := t.TempDir()
+	for _, n := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.MkdirAll(filepath.Join(dir, "sub", "deep"), 0o700)
+	_ = os.WriteFile(filepath.Join(dir, "sub", "deep", "f"), nil, 0o600)
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	old := unlinkat
+	t.Cleanup(func() { unlinkat = old })
+	failed := false
+	unlinkat = func(d int, name string, flags int) error {
+		if name == "b" && !failed {
+			failed = true
+			return unix.EIO
+		}
+		return old(d, name, flags)
+	}
+	if err := removeTree(fd, 0); err == nil {
+		t.Fatal("a failed entry was not reported")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "b")); err != nil {
+		t.Fatalf("b should be left: %v", err)
+	}
+	if err := removeTree(fd, 0); err != nil {
+		t.Fatalf("the retry: %v", err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Errorf("%d entries left after the retry", len(ents))
+	}
+	if err := removeTree(fd, 0); err != nil {
+		t.Errorf("an empty folder: %v", err)
+	}
+}

@@ -163,6 +163,13 @@ func openBeneath(dirfd int, name string, flags int, mode uint32) (int, error) {
 	return walkBeneath(dirfd, name, flags, mode)
 }
 
+// Test seams: the removal of an entry, and the owner change of a new run
+// folder.
+var (
+	unlinkat = unix.Unlinkat
+	ownDir   = own
+)
+
 // RunDir is a run's folder.
 type RunDir struct {
 	root     *RunRoot
@@ -182,7 +189,9 @@ func (d *RunDir) Path(sub ...string) string {
 
 // MakeRunDir makes the run's folder and its home/, tmp/, work/ and
 // secret/, each owned by the runner (uid, gid), 0700. A folder of that
-// name that exists is an error.
+// name that exists is an error. When it fails after making the folder and
+// the folder could not be removed, the RunDir is returned with the error
+// (never nil then), so its removal is tried again; otherwise it is nil.
 func MakeRunDir(root *RunRoot, slot int, run string, uid, gid uint32) (*RunDir, error) {
 	if !ValidRun(run) || (slot != 1 && slot != 2) || uid == 0 {
 		return nil, errors.New("not a run of a runner")
@@ -191,17 +200,19 @@ func MakeRunDir(root *RunRoot, slot int, run string, uid, gid uint32) (*RunDir, 
 	if err := unix.Mkdirat(root.fd, name, 0o700); err != nil {
 		return nil, err
 	}
+	d := &RunDir{root: root, name: name, fd: -1, uid: uid, gid: gid}
+	fail := func(err error) (*RunDir, error) {
+		if rerr := d.Remove(); rerr != nil {
+			return d, errors.Join(err, rerr)
+		}
+		return nil, err
+	}
 	fd, err := openBeneath(root.fd, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
-		_ = unix.Unlinkat(root.fd, name, unix.AT_REMOVEDIR)
-		return nil, err
+		return fail(err)
 	}
-	d := &RunDir{root: root, name: name, fd: fd, uid: uid, gid: gid}
-	fail := func(err error) (*RunDir, error) {
-		_ = d.Remove()
-		return nil, err
-	}
-	if err := own(fd, uid, gid, 0o700); err != nil {
+	d.fd = fd
+	if err := ownDir(fd, uid, gid, 0o700); err != nil {
 		return fail(err)
 	}
 	for _, sub := range runSubdirs {
@@ -297,7 +308,7 @@ func (d *RunDir) Remove() error {
 		}
 	}
 	if len(errs) == 0 {
-		if err := unix.Unlinkat(d.root.fd, d.name, unix.AT_REMOVEDIR); err != nil && err != unix.ENOENT {
+		if err := unlinkat(d.root.fd, d.name, unix.AT_REMOVEDIR); err != nil && err != unix.ENOENT {
 			errs = append(errs, err)
 		}
 	}
@@ -331,7 +342,10 @@ func removeTree(dirfd, depth int) error {
 	if depth > maxTreeDepth {
 		return errors.New("a folder is nested too deep")
 	}
-	dup, err := unix.FcntlInt(uintptr(dirfd), unix.F_DUPFD_CLOEXEC, 0)
+	// A new open of the held folder, so each attempt reads the list from
+	// its start (a duplicate of the descriptor would share the read offset
+	// with the last attempt's, which a failed entry can leave at the end).
+	dup, err := unix.Openat(dirfd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
@@ -360,12 +374,12 @@ func removeTree(dirfd, depth int) error {
 				errs = append(errs, err)
 				continue
 			}
-			if err := unix.Unlinkat(dirfd, name, unix.AT_REMOVEDIR); err != nil {
+			if err := unlinkat(dirfd, name, unix.AT_REMOVEDIR); err != nil {
 				errs = append(errs, err)
 			}
 			continue
 		}
-		if err := unix.Unlinkat(dirfd, name, 0); err != nil {
+		if err := unlinkat(dirfd, name, 0); err != nil {
 			errs = append(errs, err)
 		}
 	}

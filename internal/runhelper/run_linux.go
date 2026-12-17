@@ -55,39 +55,35 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 				reasons = append(reasons, ReasonCgroup)
 			}
 		}
-		// Every process of the runner is ended before the run's folder is
-		// removed (and before its outputs are read): one that is still
-		// there could write behind the removal.
-		if made {
-			for _, r := range h.cfg.Cleaners[idx].endProcesses() {
-				if !contains(reasons, r) {
-					reasons = append(reasons, r)
-				}
-			}
-		}
-		if collect && ctx.Err() == nil {
-			// No outputs in this part (inputs and outputs come later): an
-			// empty list, and the connector's `collected`.
-			send(Message{Type: TypeOutputs})
-			timeout := time.After(h.cfg.CollectWait)
-		collected:
-			for {
-				select {
-				case m := <-rs.in:
-					if m.Type == TypeCollected {
+		// Every process of the runner is ended before the outputs are read
+		// and the run's folder is removed: one that is still there could
+		// write behind the removal.
+		collectOutputs := func() {
+			if collect && ctx.Err() == nil {
+				// No outputs in this part (inputs and outputs come later):
+				// an empty list, and the connector's `collected`.
+				send(Message{Type: TypeOutputs})
+				timeout := time.After(h.cfg.CollectWait)
+			collected:
+				for {
+					select {
+					case m := <-rs.in:
+						if m.Type == TypeCollected {
+							break collected
+						}
+					case <-ctx.Done():
+						break collected
+					case <-timeout:
 						break collected
 					}
-				case <-ctx.Done():
-					break collected
-				case <-timeout:
-					break collected
 				}
 			}
 		}
-		if rd != nil {
-			if err := rd.Remove(); err != nil {
-				leftDir = rd
-				reasons = append(reasons, ReasonRunDir)
+		var more []string
+		more, leftDir = endRunDir(h.cfg.Cleaners[idx], rd, made, collectOutputs)
+		for _, r := range more {
+			if !contains(reasons, r) {
+				reasons = append(reasons, r)
 			}
 		}
 		if made {
@@ -139,10 +135,12 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	rd, err = MakeRunDir(h.cfg.Root, slot, rs.run, uid, gid)
 	if err != nil {
 		code := CodeRunFailed
-		if errors.Is(err, unix.EEXIST) {
+		if errors.Is(err, unix.EEXIST) && rd == nil {
 			code = CodeBadRun
 		}
-		rd = nil // a folder that was there is not this run's to remove
+		// A folder that was there is not this run's to remove (rd is nil);
+		// one this run made and could not remove is kept for the end,
+		// which tries again and keeps the slot out of use if it can't.
 		if code == CodeBadRun {
 			made = false
 		}
@@ -306,4 +304,22 @@ func awaitGo(ctx context.Context, in <-chan Message, launcherDone <-chan struct{
 			return false, true
 		}
 	}
+}
+
+// endRunDir ends every process of the runner, then calls between (the
+// outputs are read), then removes the run's folder. It returns the reasons
+// the slot can't be used (a process left, the folder not removed) and the
+// folder if it is still there, to be tried again.
+func endRunDir(c *Cleaner, rd *RunDir, made bool, between func()) (reasons []string, left *RunDir) {
+	if made {
+		reasons = append(reasons, c.endProcesses()...)
+	}
+	between()
+	if rd != nil {
+		if err := rd.Remove(); err != nil {
+			left = rd
+			reasons = append(reasons, ReasonRunDir)
+		}
+	}
+	return reasons, left
 }

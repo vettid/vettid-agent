@@ -4,13 +4,17 @@ package runhelper
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // serve starts the helper's side of one connection on a socket pair and
@@ -178,6 +182,9 @@ func TestAwaitGoIsNotResetByOtherMessages(t *testing.T) {
 func TestChecksAndUsedIDsAreBounded(t *testing.T) {
 	h := testHelper(t)
 	release := make(chan struct{})
+	var once sync.Once
+	releaseAll := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll) // a failed test must not leave the checks blocked
 	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear} }
 	c := serve(t, h)
 	send := func() string {
@@ -190,28 +197,92 @@ func TestChecksAndUsedIDsAreBounded(t *testing.T) {
 	for i := 0; i < maxOutstandingChecks; i++ {
 		send()
 	}
-	send()
+	over := send()
 	m, _, err := c.Read()
-	if err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
-		t.Fatalf("the check over the bound: %+v %v", m, err)
+	m2, _, err2 := c.Read()
+	if err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest || err2 != nil || m2.Type != TypeEnded || m2.Run != over {
+		t.Fatalf("the check over the bound: %+v %v / %+v %v", m, err, m2, err2)
 	}
-	close(release)
+	releaseAll()
 	for i := 0; i < maxOutstandingChecks; i++ {
 		if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
 			t.Fatalf("answer %d: %+v %v", i, m, err)
 		}
 	}
-	// With the answers in (the released check answers at once), the used
-	// ids fill up to their bound.
-	for used := maxOutstandingChecks; used < maxUsedRunIDs; used++ {
-		send()
+	// Far past the window of remembered ids, checks and starts are still
+	// taken: the ids of finished runs do not run out.
+	var first string
+	for i := 0; i < 3*maxRecentRunIDs; i++ {
+		id := send()
+		if i == 0 {
+			first = id
+		}
 		if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
-			t.Fatalf("check %d: %+v %v", used, m, err)
+			t.Fatalf("check %d: %+v %v", i, m, err)
 		}
 	}
-	send()
-	if m, _, err := c.Read(); err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
-		t.Fatalf("the check over the bound of ids: %+v %v", m, err)
+	// A finished id still in the window is refused with the error and then
+	// `ended`.
+	last := send()
+	if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
+		t.Fatal(m, err)
+	}
+	if err := c.Send(Message{Type: TypeCheck, Run: last}); err != nil {
+		t.Fatal(err)
+	}
+	m1, _, e1 := c.Read()
+	m2, _, e2 := c.Read()
+	if e1 != nil || e2 != nil || m1.Type != TypeError || m1.ErrorCode() != CodeBadRun || m2.Type != TypeEnded || m2.Run != last {
+		t.Fatalf("a finished id used again: %+v %v / %+v %v", m1, e1, m2, e2)
+	}
+	// One that left the window is not remembered (and the memory is
+	// bounded).
+	if err := c.Send(Message{Type: TypeCheck, Run: first}); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
+		t.Fatalf("an id out of the window: %+v %v", m, err)
+	}
+	// A start is not refused for the number of ids used: it reaches the
+	// descriptor check.
+	id, _ := NewRunID()
+	st := goodStart()
+	st.Run = id
+	cwd := "/var/lib/vettid-agent-run/work/1-" + id + "/work"
+	st.Cwd = &cwd
+	if err := c.Send(st); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, err := c.Read(); err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadDescriptors {
+		t.Fatalf("a start after many ids: %+v %v", m, err)
+	}
+}
+
+func TestIDSetIsBounded(t *testing.T) {
+	s := newIDSet(4)
+	for i := 0; i < 100; i++ {
+		id := string(rune('a'+i%26)) + string(rune('A'+i/26))
+		if !s.begin(id) {
+			t.Fatalf("%d: refused", i)
+		}
+		s.finish(id)
+	}
+	if len(s.m) > 4 || len(s.recent) > 4 {
+		t.Errorf("%d ids kept", len(s.m))
+	}
+	// A going id is never dropped.
+	s.begin("going")
+	for i := 0; i < 50; i++ {
+		id := "x" + string(rune('a'+i%26)) + string(rune('A'+i/26))
+		s.begin(id)
+		s.finish(id)
+	}
+	if !s.going("going") || s.begin("going") {
+		t.Error("a going id was dropped")
+	}
+	s.finish("going")
+	if s.going("going") || !s.known("going") {
+		t.Error("a finished id is not in the window")
 	}
 }
 
@@ -261,10 +332,135 @@ func TestServeRefusesASecondConnectionAndExitsAfterTheLast(t *testing.T) {
 
 func listenUnix(t *testing.T) *net.UnixListener {
 	t.Helper()
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(t.TempDir(), "s"), Net: "unix"})
+	// A short folder: a socket's path has about a hundred bytes, which a
+	// long TMPDIR would exceed.
+	dir, err := os.MkdirTemp("/tmp", "vt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, "s"), Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
 	return l
+}
+
+// A connection that came in while the last one's end was on its way to
+// Serve keeps the helper: it does not exit under it.
+func TestServeStaysForAConnectionAcceptedBeforeTheEnd(t *testing.T) {
+	h := testHelper(t)
+	h.cfg.Svc.ConnectorUID = uint32(os.Getuid())
+	l := listenUnix(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	hold := make(chan struct{})
+	entered := make(chan struct{})
+	old := beforeEnded
+	t.Cleanup(func() { beforeEnded = old })
+	var first sync.Once
+	beforeEnded = func() {
+		first.Do(func() { close(entered); <-hold })
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.Serve(ctx, l) }()
+	dial := func() *Conn {
+		uc, err := net.DialUnix("unix", nil, l.Addr().(*net.UnixAddr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { uc.Close() })
+		c := NewConn(uc)
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		return c
+	}
+	c1 := dial()
+	for i := 0; i < 2; i++ {
+		if _, _, err := c1.Read(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c1.Close()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first connection did not end")
+	}
+	// The second is accepted and served while the end is held back.
+	c2 := dial()
+	for i := 0; i < 2; i++ {
+		if _, _, err := c2.Read(); err != nil {
+			t.Fatalf("the second connection was not served: %v", err)
+		}
+	}
+	close(hold)
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned under an open connection: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	c2.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return after the last connection")
+	}
+}
+
+// A slot whose cgroup could not be emptied is not tried again at connect:
+// the slot messages come at once.
+func TestConnectSkipsTheRetryOfAStuckCgroup(t *testing.T) {
+	h := testHelper(t)
+	h.slots[0].reasons = []string{ReasonCgroup}
+	// A cgroup that stays populated: closing it would wait emptyWait.
+	cg, _ := fakeCgroup(t, nil)
+	_ = os.WriteFile(filepath.Join(cg.path, "cgroup.events"), []byte("populated 1\nfrozen 0\n"), 0o644)
+	h.slots[0].cg = cg
+	start := time.Now()
+	a, b := connPair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { h.serveConn(ctx, NewConn(a)); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	c := NewConn(b)
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	m, _, err := c.Read()
+	if err != nil || m.Type != TypeSlot || m.Slot != 1 || m.Reason != ReasonCgroup {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the slot message took %v", d)
+	}
+}
+
+func TestEndRunDirOrderAndKeepingTheSlotOut(t *testing.T) {
+	c := testCleaner(t, uint32(os.Getuid()))
+	var events []string
+	c.Proc = fakeProc(t, map[int]string{10: fmt.Sprintf("%d\t%d\t%d\t%d", c.UID, c.UID, c.UID, c.UID)})
+	c.Kill = func(pid int, uid uint32) error {
+		events = append(events, "kill")
+		_ = os.RemoveAll(filepath.Join(c.Proc, "10"))
+		return nil
+	}
+	old := unlinkat
+	t.Cleanup(func() { unlinkat = old })
+	unlinkat = func(int, string, int) error { events = append(events, "remove"); return unix.EIO }
+	rd := &RunDir{root: &RunRoot{fd: -1}, name: "x", fd: -1}
+	reasons, left := endRunDir(c, rd, true, func() { events = append(events, "between") })
+	if fmt.Sprint(events) != "[kill between remove]" {
+		t.Errorf("order %v", events)
+	}
+	if left != rd || len(reasons) != 1 || reasons[0] != ReasonRunDir {
+		t.Errorf("a folder that could not be removed: %v %v", reasons, left)
+	}
+	// Nothing made: no process scan.
+	events = nil
+	_, _ = endRunDir(c, nil, false, func() {})
+	if len(events) != 0 {
+		t.Errorf("%v", events)
+	}
 }

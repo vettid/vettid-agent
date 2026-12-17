@@ -63,15 +63,17 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 	if err != nil {
 		return fail(ExitConfig, err)
 	}
+	return startWith(name, l, cfg, log)
+}
+
+// startWith is Start from the point the configuration is read.
+func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log *slog.Logger) (*Helper, *net.UnixListener, int, error) {
 	// From here the connector's uid is known: a start that fails is
 	// answered to the connection that started it (NotReady) before the
 	// helper exits with the code, so the connector refuses at once and
 	// does not wait for a helper that is not coming.
 	notReady := func(code int, word string, err error) (*Helper, *net.UnixListener, int, error) {
 		return nil, nil, code, &NotReady{L: l, UID: cfg.ConnectorUID, Code: word, Err: err}
-	}
-	if err := channel.CheckAccountsFor(name, cfg); err != nil {
-		return notReady(ExitAccounts, CodeHelperNotReady, err)
 	}
 	// The helper needs cgroup.kill (Linux 5.14): without it a run that
 	// ignores SIGTERM could not be ended as a whole, and the run path needs
@@ -81,6 +83,9 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 	// spec).
 	if err := kernelGate(); err != nil {
 		return notReady(ExitKernel, CodeHelperNotReady, err)
+	}
+	if err := channel.CheckAccountsFor(name, cfg); err != nil {
+		return notReady(ExitAccounts, CodeHelperNotReady, err)
 	}
 	var gids [2]uint32
 	for i := range gids {

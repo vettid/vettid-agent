@@ -576,6 +576,25 @@ func setEnv(env []string, name, value string) []string {
 	return append(env, name+"="+value)
 }
 
+// decider is the part of a run the connector answers the helper's folder
+// with.
+type decider interface {
+	Go(final string) error
+	Refuse() error
+}
+
+// approveCwd approves the folder the helper holds only when it is exactly
+// the run's own work/ folder; any other is refused and the run's error says
+// so.
+func approveCwd(run decider, final, expected string, o *runOutcome) {
+	if final == expected {
+		_ = run.Go(final)
+		return
+	}
+	_ = run.Refuse()
+	o.Err = errors.New(textHelperCodes[runhelper.CodeCwdNotAllowed])
+}
+
 // converse reads the helper's messages for the run until `ended`.
 func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir string, timeout time.Duration, o *runOutcome) {
 	var limit <-chan time.Time
@@ -638,12 +657,7 @@ func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir strin
 			case runhelper.TypeCwd:
 				// The folder the helper holds must be the one this run's
 				// work/ is, as the descriptor says (§8).
-				if m.Final == expected {
-					_ = run.Go(m.Final)
-				} else {
-					_ = run.Refuse()
-					o.Err = errors.New(textHelperCodes[runhelper.CodeCwdNotAllowed])
-				}
+				approveCwd(run, m.Final, expected, o)
 			case runhelper.TypeStarted:
 				o.Started = true
 			case runhelper.TypeExited:
