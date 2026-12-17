@@ -22,6 +22,19 @@ const (
 	wipeWiped   = "state-wipe: wiped"
 )
 
+// wipePartialError is a wipe that failed after it began to change files, or
+// whose outcome is not known (the program was killed, or timed out): some of
+// the state may be gone and some not. A refusal before anything was touched
+// is a plain error.
+type wipePartialError struct{ err error }
+
+func (e *wipePartialError) Error() string { return e.err.Error() }
+func (e *wipePartialError) Unwrap() error { return e.err }
+
+// wipePartialExit is state-wipe's exit code for a partial or unknown erase;
+// 1 is a refusal that touched nothing.
+const wipePartialExit = 3
+
 // wipeStateFolder checks and wipes (or, with check, looks at) the state
 // file and the temporary files of a write in dir, which must be a folder
 // owned by uid, mode 0700, reached without following a link at its last
@@ -112,16 +125,21 @@ func wipeStateFolder(dir string, uid uint32, check bool) (string, error) {
 	if check {
 		return wipePresent, nil
 	}
+	// From here on something may have been changed: a failure is partial,
+	// and says so by its type and exit code, so that a caller does not take
+	// it for a refusal that touched nothing. The overwrite is best effort
+	// (a copy-on-write file system or an SSD can keep the old bytes); the
+	// removal is what is certain.
 	for _, h := range files {
 		if err := zeroFile(h.f); err != nil {
-			return "", fmt.Errorf("%s could not be overwritten: %w", shown(h.name), err)
+			return "", &wipePartialError{fmt.Errorf("%s could not be overwritten: %w", shown(h.name), err)}
 		}
 		if err := unix.Unlinkat(dfd, h.name, 0); err != nil {
-			return "", fmt.Errorf("%s could not be removed: %w", shown(h.name), err)
+			return "", &wipePartialError{fmt.Errorf("%s could not be removed: %w", shown(h.name), err)}
 		}
 	}
 	if err := df.Sync(); err != nil {
-		return "", fmt.Errorf("the state folder could not be synced: %w", err)
+		return "", &wipePartialError{fmt.Errorf("the state folder could not be synced, so the removal may not be durable: %w", err)}
 	}
 	return wipeWiped, nil
 }
