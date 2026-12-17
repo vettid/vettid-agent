@@ -449,6 +449,10 @@ func TestRootKeyStateWipeNeedsTheConnectorAccount(t *testing.T) {
 			t.Errorf("%s: %v %q", who, err, out)
 		}
 	}
+	// A configuration that names another uid than the account's.
+	if _, err := e.keys().wipe(e.name, keyConfig{ConnectorUID: e.connUID + 1}, true); err == nil || !strings.Contains(err.Error(), "not the one its configuration names") {
+		t.Errorf("another uid in the configuration: %v", err)
+	}
 	// With the connector's uid but a supplementary group held, refused.
 	c := exec.Command(e.bin, "-test.run=^TestRootHelperStateWipe$", "-test.count=1")
 	c.Env = []string{"PATH=/usr/bin:/bin", rootRoleVar + "=statewipe", "VETTID_TEST_NAME=" + e.name}
@@ -754,5 +758,58 @@ func TestRootKeyTPMCleared(t *testing.T) {
 	var errOut bytes.Buffer
 	if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), syscred.TextTPMGone) {
 		t.Errorf("forget with the TPM gone: %d %q", rc, errOut.String())
+	}
+}
+
+// The elevated commands take the pairing's lock, root's, mode 0600: a second
+// one is refused while the first holds it, and gets it after.
+func TestRootKeyLockExcludes(t *testing.T) {
+	e := setupSvc(t)
+	k := e.keys()
+	unlock, err := k.lock(e.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Lstat(filepath.Join(e.cfgDir, "lock"))
+	if err != nil || st.Mode().Perm() != 0o600 || st.Sys().(*syscall.Stat_t).Uid != 0 {
+		t.Errorf("the lock file: %v %v", st, err)
+	}
+	if _, err := k.lock(e.name); err == nil || err.Error() != textKeyBusy {
+		t.Errorf("a second lock: %v", err)
+	}
+	// pair and forget meet it too, and change nothing.
+	before := mustRead(t, e.credPath())
+	var out, errOut bytes.Buffer
+	if rc := k.pair(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), textKeyBusy) {
+		t.Errorf("pair: %d %q", rc, out.String())
+	}
+	if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), textKeyBusy) {
+		t.Errorf("forget: %d %q", rc, errOut.String())
+	}
+	if !bytes.Equal(before, mustRead(t, e.credPath())) {
+		t.Error("the key changed under the lock")
+	}
+	unlock()
+	u2, err := k.lock(e.name)
+	if err != nil {
+		t.Fatalf("after unlock: %v", err)
+	}
+	u2()
+	// A link where the lock file is: refused, and followed by nothing.
+	if err := os.Remove(filepath.Join(e.cfgDir, "lock")); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(e.cfgDir, "elsewhere")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(e.cfgDir, "lock")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.lock(e.name); err == nil {
+		t.Error("a linked lock file was taken")
+	}
+	if st, _ := os.Stat(target); st.Mode().Perm() != 0o644 {
+		t.Error("the link's target was changed")
 	}
 }

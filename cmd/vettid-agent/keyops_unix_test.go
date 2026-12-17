@@ -26,6 +26,7 @@ type opsRig struct {
 	sealErr error
 	key     []byte // the key the tool was given
 	tool    []string
+	made    [][]byte // every key the random source filled, to see it zeroed
 }
 
 func newOpsRig(state string) *opsRig {
@@ -57,6 +58,7 @@ func newOpsRig(state string) *opsRig {
 			return wipeNone, nil
 		},
 		random: func(b []byte) error {
+			r.made = append(r.made, b)
 			for i := range b {
 				b[i] = 0x5A
 			}
@@ -308,5 +310,32 @@ func TestBoundedText(t *testing.T) {
 	}
 	if boundedText("") == "" {
 		t.Error("empty")
+	}
+}
+
+// The keys made for a seal, and for a trial seal, are zeroed in memory
+// once the command is done with them.
+func TestKeysAreZeroedAfterUse(t *testing.T) {
+	for name, run := range map[string]func(r *opsRig){
+		"pair":   func(r *opsRig) { r.k.pair("work", true, &bytes.Buffer{}) },
+		"forget": func(r *opsRig) { r.k.forget("work", &bytes.Buffer{}, &bytes.Buffer{}) },
+		"pair, trial seal": func(r *opsRig) {
+			r.tpm, r.tpmExit = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1
+			r.k.pair("work", true, &bytes.Buffer{})
+		},
+		"pair, failed seal": func(r *opsRig) { r.sealErr = errors.New("no"); r.k.pair("work", true, &bytes.Buffer{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newOpsRig("present")
+			run(r)
+			if len(r.made) == 0 {
+				t.Fatal("no key was made")
+			}
+			for i, k := range r.made {
+				if !bytes.Equal(k, make([]byte, len(k))) {
+					t.Errorf("key %d is not zeroed", i)
+				}
+			}
+		})
 	}
 }
