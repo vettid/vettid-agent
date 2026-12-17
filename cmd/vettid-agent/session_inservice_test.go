@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/state"
 )
@@ -82,5 +83,49 @@ func TestSessionInServiceHidesRun(t *testing.T) {
 		}
 		cancel()
 		store.Close()
+	}
+}
+
+// TestHostSessionHidesRun: a paired service's session, as the service
+// wires it (runSession, with no runs set for the tool yet), does not list
+// leash.run_with_secret: no run can be asked of it.
+func TestHostSessionHidesRun(t *testing.T) {
+	v := newVault(t)
+	dir := pairedDir(t, v)
+	withTestMCP(t, v, nil)
+	pairOptions = nil
+	h := &serviceHost{Dir: dir, IdleStop: time.Minute, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Protectors: serviceProtectors(dir),
+		resolve:    func(string) state.Protector { return cmdTestProtector{} }}
+	th := &testHost{h: h, clients: make(chan *hostConn), done: make(chan error, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	th.cancel = cancel
+	go func() {
+		th.done <- h.Serve(ctx, func(ctx context.Context) (*hostConn, error) {
+			select {
+			case c := <-th.clients:
+				return c, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+	}()
+	t.Cleanup(func() { cancel(); <-th.done })
+	fc := th.connect(t, channel.OpMCP)
+	fc.waitAnswer(t)
+	_ = fc.SetDeadline(time.Now().Add(20 * time.Second))
+	go func() { _, _ = io.WriteString(fc, msgInit+"\n"+msgList+"\n") }()
+	names := toolNames(t, fc)
+	if len(names) == 0 || slices.Contains(names, "leash.run_with_secret") {
+		t.Errorf("the service's session lists %v", names)
+	}
+	// The paired session's, which asks the vault (not the not-paired
+	// answer's).
+	deadline := time.Now().Add(10 * time.Second)
+	for !slices.Contains(v.Received(), "vault.status") {
+		if time.Now().After(deadline) {
+			t.Fatalf("not the paired session: the vault received %v", v.Received())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

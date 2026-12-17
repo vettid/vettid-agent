@@ -71,6 +71,11 @@ type Requests interface {
 // Options configure New.
 type Options struct {
 	Requests Requests
+	// Runs runs programs for leash.run_with_secret: set only in the
+	// service, and only once it runs them (part 3b-2b of A3.8b). Without
+	// it the tool answers separate_account_required, and with InService
+	// it is not listed.
+	Runs Runs
 	// Info returns what leash.connection_info shows (internal/leash).
 	Info func() leash.Info
 	// Held reports whether the vault waits for the member's daily check
@@ -92,7 +97,7 @@ type Options struct {
 	// without the service. Outside it
 	// leash.run_with_secret is listed and answers
 	// separate_account_required; in it the tool is not listed until the
-	// service runs programs for it (chosen; not in the spec).
+	// service runs programs for it, with Runs (chosen; not in the spec).
 	InService bool
 	// Log is for diagnostics; nil discards.
 	Log *slog.Logger

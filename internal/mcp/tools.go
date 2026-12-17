@@ -137,10 +137,14 @@ func (s *Server) toolSet() []*tool {
 			run: s.executeAction,
 		},
 		{
-			def:   runWithSecretDef,
-			run:   s.runWithSecret,
-			hide:  s.o.InService,
-			local: true,
+			def: runWithSecretDef,
+			run: s.runWithSecret,
+			// Run only in the service with Runs (runsHere). Otherwise it
+			// answers here and asks the vault nothing, listed outside the
+			// service and hidden in it; when it runs, it asks the vault, so
+			// BeforeCall runs for it as for any tool that does.
+			hide:  s.o.InService && !s.runsHere(),
+			local: !s.runsHere(),
 		},
 		{
 			def: toolDef{
@@ -226,7 +230,13 @@ func decodeArgs(args json.RawMessage, v any, allowed ...string) bool {
 // names are among allowed, exactly, each at most once, with no null
 // value.
 func checkMembers(args json.RawMessage, allowed []string) bool {
-	d := json.NewDecoder(bytes.NewReader(args))
+	return checkObject(args, func(name string) bool { return slices.Contains(allowed, name) })
+}
+
+// checkObject reports whether raw is one JSON object whose member names
+// each pass allowed and appear at most once, with no null value.
+func checkObject(raw json.RawMessage, allowed func(string) bool) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
 		return false
 	}
@@ -237,7 +247,7 @@ func checkMembers(args json.RawMessage, allowed []string) bool {
 			return false
 		}
 		name, ok := t.(string)
-		if !ok || seen[name] || !slices.Contains(allowed, name) {
+		if !ok || seen[name] || !allowed(name) {
 			return false
 		}
 		seen[name] = true
@@ -303,6 +313,13 @@ type errorBody struct {
 	// §4.9), so that the agent can choose again; present for that code
 	// only, and then always, an empty list included.
 	Ways *[]string `json:"ways,omitempty"`
+	// Names is env_not_allowed's: the variables refused (VAULT-MESSAGING
+	// §10.11), present for that code only, and then always. Where is
+	// cwd_not_allowed's: "cwd", "input" or "output", never the path
+	// (chosen; not in the spec, which gives the vault's body {names} and
+	// {where, path}).
+	Names *[]string `json:"names,omitempty"`
+	Where string    `json:"where,omitempty"`
 }
 
 // errorOut is the tool error for err (AGENT-PLAN §4.1: a stable code,
@@ -317,12 +334,21 @@ func errorOut(err error, now time.Time) *toolOut {
 	switch {
 	case errors.As(err, &re):
 		b.Code, b.Message, b.RequestID, until = re.Code, re.Text, re.RequestID, re.Until
-		if re.Code == "way_not_allowed" {
+		switch re.Code {
+		case "way_not_allowed":
 			ways := re.Ways
 			if ways == nil {
 				ways = []string{}
 			}
 			b.Ways = &ways
+		case "env_not_allowed":
+			names := re.Names
+			if names == nil {
+				names = []string{}
+			}
+			b.Names = &names
+		case "cwd_not_allowed":
+			b.Where = re.Where
 		}
 	case errors.As(err, &ae):
 		b.Code, b.Message, until = ae.Code, ae.Text, ae.Until
@@ -386,6 +412,13 @@ func resultOut(r *request.Result) *toolOut {
 		out.body, out.secret, out.textOnly = itemJSON(r.Item), true, true
 	case r.Op == request.OpUse && r.Use != nil:
 		out.body, out.secret = useJSON(r.Use), true
+	case r.Op == request.OpRun:
+		// A run's value is never an answer (the run's answer is collected
+		// by leash.run_with_secret itself), and the request client never
+		// hands one to leash.check_status: a backstop, with the same
+		// fixed error.
+		r.Wipe()
+		return errorOut(request.ErrRunNotStarted, time.Time{})
 	default:
 		r.Wipe()
 		return errorOut(nil, time.Time{})
