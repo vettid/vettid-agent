@@ -184,7 +184,7 @@ func TestChecksAndUsedIDsAreBounded(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	releaseAll := func() { once.Do(func() { close(release) }) }
-	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear} }
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
 	c := serve(t, h)
 	// After serve, so it runs before serve's cleanup, which waits for the
 	// connection's checks: a failed test must not leave them blocked and
@@ -519,7 +519,7 @@ func TestRefusedIDsEndOnlyWhenNotGoing(t *testing.T) {
 	h := testHelper(t)
 	release := make(chan struct{})
 	var once sync.Once
-	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear} }
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
 	c := serve(t, h)
 	t.Cleanup(func() { once.Do(func() { close(release) }) })
 	id, _ := NewRunID()
@@ -567,7 +567,9 @@ func TestEndedRunIDIsSpentBeforeEnded(t *testing.T) {
 	t.Cleanup(func() { afterEndedSent = oldAfter })
 	afterEndedSent = func() { time.Sleep(100 * time.Millisecond) }
 	h := testHelper(t)
-	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}} }
+	h.cfg.Admin = func(uint32) AdminResult {
+		return AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}, Gen: 1}
+	}
 	c := serve(t, h)
 	for i := 0; i < 5; i++ {
 		id, _ := NewRunID()
@@ -620,7 +622,7 @@ func TestCheckPermitIsHeldUntilTheAnswerIsSent(t *testing.T) {
 	reached := make(chan struct{}, maxOutstandingChecks+1)
 	beforeCheckAnswer = func() { reached <- struct{}{}; <-hold }
 	h := testHelper(t)
-	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminClear} }
+	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminClear, Gen: 1} }
 	c := serve(t, h)
 	t.Cleanup(release)
 	for i := 0; i < maxOutstandingChecks; i++ {

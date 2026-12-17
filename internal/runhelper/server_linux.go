@@ -85,7 +85,7 @@ func (c *Config) defaults() {
 	if c.Admin == nil {
 		// No checker is never "clear".
 		c.Admin = func(uint32) AdminResult {
-			return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NNoChecker}}
+			return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NNoChecker}, Gen: 1}
 		}
 	}
 }
@@ -104,19 +104,16 @@ type Helper struct {
 	mu     sync.Mutex
 	slots  [2]slotState
 	active bool
-
-	// adminGen numbers the `admin` messages whose result has no number of
-	// its own (a fake checker, a cached answer).
-	adminGen atomic.Uint64
 }
 
-// genOf is the number an `admin` message carries: the result's own (the
-// order its check completed in), else a fresh one.
-func (h *Helper) genOf(res AdminResult) uint64 {
-	if res.Gen != 0 {
-		return res.Gen
+// adminMessage is the `admin` message for a result: every result carries
+// the number of its checker's one count (the connector orders answers by
+// it); a result with none is not trusted as one, and says so.
+func adminMessage(run string, res AdminResult) Message {
+	if res.Gen == 0 {
+		res = AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NNoChecker}, Gen: 1}
 	}
-	return h.adminGen.Add(1)
+	return Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Gen: res.Gen, Result: res.Result, Reasons: res.Reasons, Reported: res.Reported}
 }
 
 // New makes a helper. Call StartCleanup before Serve.
@@ -490,7 +487,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				// blocked in the send.
 				defer outstanding.Add(-1)
 				beforeCheckAnswer()
-				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Gen: h.genOf(res), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
+				_ = conn.Send(adminMessage(run, res))
 			}(m.Run)
 		case TypeGo, TypeRefuse, TypeTerminate, TypeCollected:
 			if len(files) > 0 {

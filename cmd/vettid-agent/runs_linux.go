@@ -141,6 +141,11 @@ type linuxRuns struct {
 	verdict      bool
 	adminInForce bool
 	adminOrd     adminOrder
+	// softOrd is the order of the answer the not-checked and service state
+	// (notCheckedAt, noChecker, svcAdmin) comes from, and latestOrd the
+	// newest answer of any kind applied: an older answer never overwrites
+	// what a newer one set, a clear no more than a not-checked one.
+	softOrd, latestOrd adminOrder
 	epoch        uint64
 	clientEpoch  uint64 // the epoch of client
 
@@ -241,6 +246,12 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 	defer lr.applyMu.Unlock()
 	defer lr.signalChecked()
 	ord := adminOrder{epoch: epoch, gen: m.Gen}
+	// soft: this answer is the newest to speak for the not-checked and
+	// service state.
+	soft := ord.after(lr.softOrd)
+	if ord.after(lr.latestOrd) {
+		lr.latestOrd = ord
+	}
 	var svc []string
 	member := false
 	for _, r := range m.Reasons {
@@ -254,6 +265,13 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 	member = member || (m.Result == runhelper.AdminAdmin && len(m.Reasons) == 0)
 	switch m.Result {
 	case runhelper.AdminNotChecked:
+		if !soft {
+			// Older than an answer that has been applied: it changes
+			// nothing (a stale one must not wipe a newer one's state, nor
+			// start a wait the newer one has ended).
+			return
+		}
+		lr.softOrd = ord
 		lr.mu.Lock()
 		lr.notCheckedAt = lr.now()
 		lr.noChecker = slices.Contains(m.Reasons, admincheck.NExternal+":polkit")
@@ -270,9 +288,12 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		}
 		lr.verdict, lr.adminInForce = true, false
 		lr.memberAdmin.Store(false)
-		lr.mu.Lock()
-		lr.svcAdmin, lr.notCheckedAt, lr.noChecker = nil, time.Time{}, false
-		lr.mu.Unlock()
+		if soft {
+			lr.softOrd = ord
+			lr.mu.Lock()
+			lr.svcAdmin, lr.notCheckedAt, lr.noChecker = nil, time.Time{}, false
+			lr.mu.Unlock()
+		}
 	case runhelper.AdminAdmin:
 		// An admin answer is never dropped. One older than the newest
 		// only adds to what is in force; a newer one replaces it.
@@ -285,7 +306,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 			lr.memberAdmin.Store(true)
 		}
 		lr.mu.Lock()
-		if stale {
+		if stale || !soft {
 			for _, r := range svc {
 				if !slices.Contains(lr.svcAdmin, r) {
 					lr.svcAdmin = append(lr.svcAdmin, r)
@@ -294,7 +315,10 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		} else {
 			lr.svcAdmin = svc
 		}
-		lr.notCheckedAt, lr.noChecker = time.Time{}, false
+		if soft {
+			lr.softOrd = ord
+			lr.notCheckedAt, lr.noChecker = time.Time{}, false
+		}
 		lr.mu.Unlock()
 		if member && lr.onAdmin != nil {
 			// An open session loses its tools at once, not at its next
@@ -316,6 +340,9 @@ func (o adminOrder) after(p adminOrder) bool {
 	return o.epoch > p.epoch || (o.epoch == p.epoch && o.gen > p.gen)
 }
 
+// before says whether o is known to be earlier than p.
+func (o adminOrder) before(p adminOrder) bool { return p.after(o) }
+
 // signalChecked opens the member's connections: only once a result that
 // was complete has come (or the flag is otherwise known). A first answer
 // that could not be completed leaves them held, and then refused, as for no
@@ -333,13 +360,20 @@ const adminWait = admincheck.Overall + 5*time.Second
 
 // askHelper sends `check` and applies the answer.
 func (lr *linuxRuns) askHelper(ctx context.Context) (runhelper.Message, error) {
+	m, _, err := lr.askHelperFrom(ctx)
+	return m, err
+}
+
+// askHelperFrom is askHelper with the epoch of the connection the answer
+// came on.
+func (lr *linuxRuns) askHelperFrom(ctx context.Context) (runhelper.Message, uint64, error) {
 	cl, epoch, err := lr.helperEpoch(ctx)
 	if err != nil {
-		return runhelper.Message{}, err
+		return runhelper.Message{}, 0, err
 	}
 	run, err := cl.Check()
 	if err != nil {
-		return runhelper.Message{}, fmt.Errorf("the request could not be sent to the run helper: %w", err)
+		return runhelper.Message{}, 0, fmt.Errorf("the request could not be sent to the run helper: %w", err)
 	}
 	defer run.Done()
 	ctx, cancel := context.WithTimeout(ctx, adminWait)
@@ -347,13 +381,13 @@ func (lr *linuxRuns) askHelper(ctx context.Context) (runhelper.Message, error) {
 	for {
 		m, err := run.Next(ctx)
 		if err != nil {
-			return runhelper.Message{}, errors.New("the run helper did not answer the administrator check")
+			return runhelper.Message{}, 0, errors.New("the run helper did not answer the administrator check")
 		}
 		if m.Type != runhelper.TypeAdmin {
 			continue
 		}
 		lr.applyAdminFrom(m, epoch)
-		return m, nil
+		return m, epoch, nil
 	}
 }
 
@@ -401,21 +435,28 @@ func (lr *linuxRuns) checkAdmin(ctx context.Context) error {
 	if err := lr.gate(); err != nil {
 		return err
 	}
-	m, err := lr.askHelper(ctx)
+	m, epoch, err := lr.askHelperFrom(ctx)
 	if err != nil {
 		return err
 	}
-	return lr.refuseAfter(m)
+	return lr.refuseAfter(m, epoch)
 }
 
 // refuseAfter is checkAdmin's decision on the answer it asked for (which
 // applyAdmin has already applied): nil only for a clear answer with nothing
 // newer in force.
-func (lr *linuxRuns) refuseAfter(m runhelper.Message) error {
+func (lr *linuxRuns) refuseAfter(m runhelper.Message, epoch uint64) error {
 	switch m.Result {
 	case runhelper.AdminClear:
-		// Its own answer is clear; what is in force may be a newer admin
-		// (a clear that is not the latest changes nothing).
+		// Its own answer is clear and must be the newest: a newer answer
+		// of any kind (an admin, or a check that could not be completed)
+		// that came while this one was on its way has the last word.
+		lr.applyMu.Lock()
+		newer := adminOrder{epoch: epoch, gen: m.Gen}.before(lr.latestOrd)
+		lr.applyMu.Unlock()
+		if newer {
+			return errors.New(textAdminNotChecked)
+		}
 		return lr.gate()
 	case runhelper.AdminNotChecked:
 		lr.mu.Lock()

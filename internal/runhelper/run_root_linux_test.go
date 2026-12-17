@@ -23,7 +23,7 @@ func TestRunDirEndKeepsTheFolderAndTheReasons(t *testing.T) {
 	h.cfg.Svc.RunnerUIDs = []uint32{23456, 23457}
 	h.cfg.RunnerGIDs = [2]uint32{23456, 23457}
 	h.cfg.CorePattern = func() (string, error) { return "core", nil }
-	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminClear} }
+	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminClear, Gen: 1} }
 	// The run's cgroup can't be made: the run fails after its folder.
 	h.cfg.Cg = &Cgroups{base: "/nonexistent-vettid-test/cg", root: "/"}
 	keysOK := false

@@ -68,8 +68,12 @@ type flight struct {
 func (a *AdminChecker) Check(memberUID uint32) AdminResult {
 	a.mu.Lock()
 	if a.failed && a.now().Sub(a.at) < admincheck.RetryAfter {
+		// A reply from the same count as the answers: the connector orders
+		// them all by it.
+		a.gen++
+		gen := a.gen
 		a.mu.Unlock()
-		return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NRetryLater}}
+		return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NRetryLater}, Gen: gen}
 	}
 	if f := a.running; f != nil {
 		a.mu.Unlock()

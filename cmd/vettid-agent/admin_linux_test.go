@@ -411,6 +411,7 @@ func TestCheckAdminRefusesWhenItsAnswerIsNotClear(t *testing.T) {
 		"admin, no reasons":           {nil, adminMsgGen(1, runhelper.AdminAdmin), true},
 		"service-only admin":          {nil, adminMsgGen(1, runhelper.AdminAdmin, "svc_group"), true},
 		"not checked":                 {nil, adminMsgGen(1, runhelper.AdminNotChecked, "timeout"), true},
+		"a clear after a newer not-checked": {[]runhelper.Message{adminMsgGen(9, runhelper.AdminNotChecked, "timeout")}, adminMsgGen(3, runhelper.AdminClear), true},
 		"a clear after a newer admin": {[]runhelper.Message{adminMsgGen(9, runhelper.AdminAdmin, "group:docker")}, adminMsgGen(3, runhelper.AdminClear), true},
 	} {
 		lr := newAdminRuns()
@@ -418,7 +419,7 @@ func TestCheckAdminRefusesWhenItsAnswerIsNotClear(t *testing.T) {
 			lr.applyAdmin(m)
 		}
 		lr.applyAdmin(c.ans)
-		err := lr.refuseAfter(c.ans)
+		err := lr.refuseAfter(c.ans, lr.clientEpoch)
 		if (err != nil) != c.want {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -540,5 +541,41 @@ func TestARunsAdminIsOrderedByItsConnection(t *testing.T) {
 	lr.converse(context.Background(), s, "/var/lib/vettid-agent-run/work/1-abc", time.Second, &o)
 	if !lr.memberAdmin.Load() {
 		t.Error("a run's late clear from an earlier connection lifted a later admin")
+	}
+}
+
+// An older clear does not wipe a newer answer that could not be completed
+// (its wait, its service reasons), and an older not-checked answer does not
+// start a wait the newer clear has ended.
+func TestOlderAnswersDoNotOverwriteNewerNotChecked(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(5, runhelper.AdminNotChecked, "timeout", "svc_group"))
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminClear))
+	lr.mu.Lock()
+	kept := !lr.notCheckedAt.IsZero() && len(lr.svcAdmin) == 1
+	lr.mu.Unlock()
+	if !kept {
+		t.Error("an older clear wiped a newer not-checked answer")
+	}
+	if err := lr.gate(); err == nil {
+		t.Error("the gate opened on an older clear")
+	}
+	// An older admin merges into the newer not-checked state.
+	lr.applyAdmin(adminMsgGen(3, runhelper.AdminAdmin, "svc_sudo_rule"))
+	lr.mu.Lock()
+	merged := !lr.notCheckedAt.IsZero() && len(lr.svcAdmin) == 2
+	lr.mu.Unlock()
+	if !merged {
+		t.Errorf("svc reasons %v", lr.svcAdmin)
+	}
+	// A newer clear lifts it; then an older not-checked changes nothing.
+	lr = newAdminRuns()
+	lr.applyAdmin(adminMsgGen(7, runhelper.AdminClear))
+	lr.applyAdmin(adminMsgGen(4, runhelper.AdminNotChecked, "timeout", "svc_group"))
+	lr.mu.Lock()
+	idle := lr.notCheckedAt.IsZero() && len(lr.svcAdmin) == 0
+	lr.mu.Unlock()
+	if !idle {
+		t.Error("an older not-checked answer started a wait after a newer clear")
 	}
 }

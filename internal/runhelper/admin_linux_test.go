@@ -171,3 +171,32 @@ func TestAdminCheckerSharesARunningCheck(t *testing.T) {
 		t.Errorf("%d reads: a second check ran", n)
 	}
 }
+
+// Every answer, a retry reply too, carries the next number of the
+// checker's one count: the connector orders the answers by it.
+func TestAdminCheckerNumbersEveryAnswer(t *testing.T) {
+	a := NewAdminChecker(channel.ServiceConfig{MemberUID: 1001, ConnectorUID: 990, RunnerUIDs: []uint32{991, 992}}, unreadableSys{}, nil)
+	at := time.Unix(1_000_000, 0)
+	a.now = func() time.Time { return at }
+	var last uint64
+	for i, step := range []time.Duration{0, time.Second, 2 * time.Minute, time.Second} {
+		at = at.Add(step)
+		r := a.Check(1001)
+		if r.Gen != last+1 {
+			t.Errorf("answer %d: gen %d after %d (%+v)", i, r.Gen, last, r)
+		}
+		last = r.Gen
+	}
+	if last != 4 {
+		t.Errorf("count %d", last)
+	}
+	// A result with no number is not taken as an answer.
+	m := adminMessage("", AdminResult{Result: AdminClear})
+	if m.Result != AdminNotChecked || m.Gen == 0 {
+		t.Errorf("%+v", m)
+	}
+	m = adminMessage("", AdminResult{Result: AdminClear, Gen: 9})
+	if m.Result != AdminClear || m.Gen != 9 {
+		t.Errorf("%+v", m)
+	}
+}
