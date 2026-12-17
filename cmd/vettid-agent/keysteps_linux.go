@@ -109,8 +109,9 @@ func (k *keyOps) takeLock(n string) (func(), error) {
 	return func() { f.Close() }, nil
 }
 
-// systemctlTimeout bounds one systemctl run.
-const systemctlTimeout = 2 * time.Minute
+// keyStepTimeout bounds one systemctl run of the elevated key steps (a
+// stop or restart may take longer than a status read) (chosen; not in the spec).
+const keyStepTimeout = 2 * time.Minute
 
 // runSystemctl runs systemctl by absolute path with a fixed environment.
 func runSystemctl(args ...string) error {
@@ -118,12 +119,16 @@ func runSystemctl(args ...string) error {
 	if !ok {
 		return errors.New("systemctl was not found")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), systemctlTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), keyStepTimeout)
 	defer cancel()
 	c := exec.CommandContext(ctx, path, args...)
 	c.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	c.Dir = "/"
-	out, err := c.CombinedOutput()
+	c.WaitDelay = systemctlWaitDelay
+	var buf limitedBuffer
+	c.Stdout, c.Stderr = &buf, &buf
+	err := c.Run()
+	out := buf.b
 	if err != nil {
 		return fmt.Errorf("systemctl %s: %s", args[0], boundedText(string(out)))
 	}
