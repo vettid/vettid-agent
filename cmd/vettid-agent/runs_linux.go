@@ -288,6 +288,12 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		if lr.adminInForce && !ord.after(lr.adminOrd) {
 			return
 		}
+		if !soft && !lr.adminInForce {
+			// Older than a not-checked answer already applied, and no admin
+			// to lift: it changes nothing, and is no verdict (the latch
+			// stays shut until an answer that is the newest is complete).
+			return
+		}
 		lr.verdict, lr.adminInForce = true, false
 		lr.memberAdmin.Store(false)
 		if soft {

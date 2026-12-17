@@ -649,3 +649,25 @@ func TestCheckAdminNeedsItsClearToBeTheNewest(t *testing.T) {
 		t.Errorf("the newest clear: %v", err)
 	}
 }
+
+// A clear older than the newest not-checked answer, with no admin to lift,
+// is no verdict: the member's connections stay held.
+func TestAStaleClearDoesNotOpenTheLatch(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(5, runhelper.AdminNotChecked, "timeout"))
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminClear))
+	select {
+	case <-lr.checked:
+		t.Fatal("an older clear opened the latch")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if lr.verdict {
+		t.Error("an older clear made a verdict")
+	}
+	lr.applyAdmin(adminMsgGen(6, runhelper.AdminClear))
+	select {
+	case <-lr.checked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a newer clear did not open the latch")
+	}
+}
