@@ -192,3 +192,50 @@ func TestValidName(t *testing.T) {
 		}
 	}
 }
+
+// The caps of a `start`: argv, environment and the folder's path.
+func TestCheckStartCaps(t *testing.T) {
+	ok := func(name string, edit func(*Message), want bool) {
+		t.Helper()
+		m := goodStart()
+		edit(&m)
+		if got := CheckStart(m) == nil; got != want {
+			t.Errorf("%s: accepted %v, want %v", name, got, want)
+		}
+	}
+	ok("a good start", func(*Message) {}, true)
+	many := func(n int) []string {
+		var s []string
+		for i := 0; i < n; i++ {
+			s = append(s, "A=b")
+		}
+		return s
+	}
+	ok("128 environment strings", func(m *Message) { m.Env = many(maxEnv) }, true)
+	ok("129 environment strings", func(m *Message) { m.Env = many(maxEnv + 1) }, false)
+	ok("an environment string at the cap", func(m *Message) { m.Env = []string{"A=" + strings.Repeat("x", maxEnvBytes+maxArgBytes-2)} }, true)
+	ok("an environment string over the cap", func(m *Message) { m.Env = []string{"A=" + strings.Repeat("x", maxEnvBytes+maxArgBytes-1)} }, false)
+	ok("an environment string with no name", func(m *Message) { m.Env = []string{"=x"} }, false)
+	ok("an environment string with a NUL", func(m *Message) { m.Env = []string{"A=b\x00"} }, false)
+	args := func(n int) []string {
+		s := []string{"/usr/bin/true"}
+		for len(s) < n {
+			s = append(s, "a")
+		}
+		return s
+	}
+	ok("1024 arguments", func(m *Message) { m.Argv = args(maxArgv) }, true)
+	ok("1025 arguments", func(m *Message) { m.Argv = args(maxArgv + 1) }, false)
+	ok("an argument at the cap", func(m *Message) { m.Argv = []string{"/x", strings.Repeat("a", maxArgBytes)} }, true)
+	ok("an argument over the cap", func(m *Message) { m.Argv = []string{"/x", strings.Repeat("a", maxArgBytes+1)} }, false)
+	cwd := func(s string) func(*Message) { return func(m *Message) { m.Cwd = &s } }
+	long := "/" + strings.Repeat("a", 4095)
+	ok("a path of 4096 bytes", cwd(long), true)
+	ok("a path of 4097 bytes", cwd(long+"a"), false)
+	ok("a relative path", cwd("work"), false)
+	ok("a dot dot", cwd("/var/lib/../x"), false)
+	ok("an empty element", cwd("/var//x"), false)
+	ok("a temporary folder", cwd("/tmp/x"), false)
+	ok("a temporary folder itself", cwd("/var/tmp"), false)
+	ok("a NUL", cwd("/a\x00b"), false)
+}

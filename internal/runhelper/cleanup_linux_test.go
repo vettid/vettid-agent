@@ -3,8 +3,10 @@
 package runhelper
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -436,5 +438,74 @@ func TestIPCIDs(t *testing.T) {
 	}
 	if ipcIDs(p, "msqid", 1000) != nil || ipcIDs(p+"x", "shmid", 1000) != nil {
 		t.Error("a wrong column or a missing table gave ids")
+	}
+}
+
+// A process that has the runner's uid as its real or its saved uid is one
+// kill reaches and is killed; as only its effective or file-system uid it
+// is not killed and keeps the slot out of use.
+func TestCleanerScanBranches(t *testing.T) {
+	for _, tc := range []struct {
+		uids   string
+		killed bool
+		reason string
+	}{
+		{"990\t0\t0\t0", true, ""},
+		{"0\t0\t990\t0", true, ""},
+		{"0\t990\t0\t0", false, ReasonProcUID},
+		{"0\t0\t0\t990", false, ReasonProcUID},
+		{"0\t0\t0\t0", false, ""},
+		{"991\t991\t991\t991", false, ""},
+	} {
+		c := testCleaner(t, 990)
+		dir := fakeProc(t, map[int]string{10: tc.uids})
+		c.Proc = dir
+		killed := false
+		c.Kill = func(pid int, uid uint32) error {
+			killed = true
+			// The process is gone after the kill.
+			_ = os.RemoveAll(filepath.Join(dir, "10"))
+			return nil
+		}
+		r := c.endProcesses()
+		want := []string(nil)
+		if tc.reason != "" {
+			want = []string{tc.reason}
+		}
+		if killed != tc.killed || fmt.Sprint(r) != fmt.Sprint(want) {
+			t.Errorf("%q: killed %v reasons %v, want %v %v", tc.uids, killed, r, tc.killed, want)
+		}
+	}
+}
+
+// killPID signals a process only when it has the runner's uid, real or
+// saved, checked after its pidfd is open.
+func TestKillPIDChecksTheUID(t *testing.T) {
+	uid := uint32(os.Getuid())
+	// Not the runner's: refused, and the process (this one) is untouched.
+	if err := killPID(os.Getpid(), uid+1); err == nil {
+		t.Fatal("a process of another uid was signaled")
+	}
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	if err := killPID(cmd.Process.Pid, uid+1); err == nil {
+		t.Error("a process of another uid was signaled")
+	}
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("the process died: %v", err)
+	}
+	if err := killPID(cmd.Process.Pid, uid); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.Wait()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != -1 {
+		t.Errorf("the process was not killed: %v", err)
+	}
+	if err := killPID(1<<22+7, uid); err == nil {
+		t.Error("a pid that is not there was signaled")
 	}
 }

@@ -523,6 +523,12 @@ func TestRootProgram(t *testing.T) {
 			_, err := unix.KeyctlSearch(pr, "user", "vt-pkey", 0)
 			pf("found_persistent", err == nil)
 		}
+	case "addsess":
+		id, err := unix.AddKey("user", "vt-sess", []byte("secret"), -3)
+		pf("added_sess", fmt.Sprint(id > 0, err))
+	case "readsess":
+		_, err := unix.KeyctlSearch(-3, "user", "vt-sess", 0)
+		pf("found_sess", err == nil)
 	case "linger":
 		// A run asks login1 to keep its own account's manager (and so its
 		// processes) past the run: allowed to any account by systemd's
@@ -1574,6 +1580,23 @@ func TestRootRunHelperMemberHomeMustBeClosed(t *testing.T) {
 // does not make the slot unclean or keep a key when it keeps the right to
 // set them back (setattr): the sweeper, as the owner, resets the rights
 // first and then clears.
+// Each run joins a session keyring of its own: a key one run puts in its
+// session keyring is not found by the next run of the same slot (which
+// would share the helper's keyring if the launcher did not join).
+func TestRootRunHelperSessionKeyringIsPerRun(t *testing.T) {
+	h := setupHelper(t)
+	res := h.connector("steps", "VT_STEPS=addsess,readsess")
+	if len(res) != 2 || res[0].Err != "" || res[1].Err != "" {
+		t.Fatalf("%+v", res)
+	}
+	if res[0].prog()["added_sess"] != "true <nil>" {
+		t.Skipf("the program could not add a key to its session keyring: %v", res[0].prog())
+	}
+	if res[1].prog()["found_sess"] != "false" {
+		t.Errorf("the next run found the last run's session key: %v", res[1].prog())
+	}
+}
+
 // A run can't reach the system bus, so it can't set linger for its own
 // account: a lingering account's user manager would hold the run's
 // processes and secrets outside the run's cgroup and sandbox.

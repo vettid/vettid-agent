@@ -137,3 +137,50 @@ func TestPeerCred(t *testing.T) {
 		t.Fatalf("%v %v", cred, err)
 	}
 }
+
+// A frame of no bytes or over MaxFrame is refused before its body is read.
+func TestConnRefusesFramesOutsideTheLimit(t *testing.T) {
+	for _, n := range []uint32{0, MaxFrame + 1, 1 << 31, 0xffffffff} {
+		a, b := connPair(t)
+		cb := NewConn(b)
+		if _, err := a.Write([]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}); err != nil {
+			t.Fatal(err)
+		}
+		_ = b.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, _, err := cb.Read(); !errors.Is(err, ErrFrame) {
+			t.Errorf("length %d: %v", n, err)
+		}
+	}
+	// One of exactly MaxFrame is read to its end (and then refused as
+	// not a message, not as too long).
+	a, b := connPair(t)
+	cb := NewConn(b)
+	go func() {
+		hdr := []byte{0, 0x10, 0, 0}
+		_, _ = a.Write(hdr)
+		_, _ = a.Write(make([]byte, MaxFrame))
+	}()
+	_ = b.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, _, err := cb.Read(); err == nil {
+		t.Errorf("a frame of MaxFrame zero bytes: %v", err)
+	}
+}
+
+// The first byte of a frame is read alone: descriptors sent with the
+// header's second byte are refused as arriving on a later read.
+func TestConnByteZeroAlone(t *testing.T) {
+	a, b := connPair(t)
+	cb := NewConn(b)
+	frame, _ := Marshal(Message{Type: TypeRefuse, Run: goodRun})
+	if _, err := a.Write(frame[:1]); err != nil {
+		t.Fatal(err)
+	}
+	f := pipeFiles(t, 1)[0]
+	if _, _, err := a.WriteMsgUnix(frame[1:], unix.UnixRights(int(f.Fd())), nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, files, err := cb.Read(); err == nil || len(files) != 0 {
+		t.Fatalf("descriptors with byte one accepted: %v %d", err, len(files))
+	}
+}

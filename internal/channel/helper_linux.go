@@ -52,6 +52,10 @@ func ActivatedUnixListener(path string) (*net.UnixListener, error) {
 	return ul, nil
 }
 
+// dialHook is a test seam: called between the connect and the second look
+// at the socket.
+var dialHook = func() {}
+
 // DialRootSocket opens the run helper's socket as the connector does
 // (AGENT-LINUX-RUNTIME §4): path is not a link and is a socket owned by
 // root with group gid and mode 0660, every folder above it is root's with
@@ -75,6 +79,7 @@ func DialRootSocket(ctx context.Context, path string, gid uint32) (*net.UnixConn
 	if err := checkServer(f, 0); err != nil {
 		return nil, err
 	}
+	dialHook()
 	// The socket checked is the socket connected to: the same file again.
 	var st2 unix.Stat_t
 	if err := unix.Lstat(path, &st2); err != nil || st2.Ino != st.Ino || st2.Dev != st.Dev {

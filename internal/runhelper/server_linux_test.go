@@ -4,7 +4,11 @@ package runhelper
 
 import (
 	"context"
+	"io"
+	"log/slog"
+	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -48,7 +52,7 @@ func readUntil(t *testing.T, c *Conn, typ string) []Message {
 func testHelper(t *testing.T) *Helper {
 	c1 := testCleaner(t, uint32(os.Getuid()))
 	c2 := testCleaner(t, uint32(os.Getuid()))
-	h := New(Config{Cleaners: [2]*Cleaner{c1, c2}})
+	h := New(Config{Cleaners: [2]*Cleaner{c1, c2}, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	return h
 }
 
@@ -113,4 +117,142 @@ func TestLateMessageForAnEndedRunIsBadRun(t *testing.T) {
 			t.Errorf("%s: %+v %v", typ, got, err)
 		}
 	}
+}
+
+// The wait for the connector's decision is counted from its start: other
+// messages arriving meanwhile do not start it again.
+func TestAwaitGoIsNotResetByOtherMessages(t *testing.T) {
+	in := make(chan Message, 1)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case in <- Message{Type: TypeCollected}:
+				time.Sleep(20 * time.Millisecond)
+			case <-stop:
+				return
+			}
+		}
+	}()
+	start := time.Now()
+	approved, gone := awaitGo(context.Background(), in, make(chan struct{}), "/x", 200*time.Millisecond)
+	if approved || gone {
+		t.Errorf("approved %v gone %v", approved, gone)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("the wait took %v", d)
+	}
+	// The decisions.
+	for _, tc := range []struct {
+		m        Message
+		approved bool
+	}{{Message{Type: TypeGo, Final: "/x"}, true}, {Message{Type: TypeGo, Final: "/y"}, false}, {Message{Type: TypeRefuse}, false}, {Message{Type: TypeTerminate}, false}} {
+		ch := make(chan Message, 1)
+		ch <- tc.m
+		if a, g := awaitGo(context.Background(), ch, make(chan struct{}), "/x", time.Minute); a != tc.approved || g {
+			t.Errorf("%+v: %v %v", tc.m, a, g)
+		}
+	}
+	done := make(chan struct{})
+	close(done)
+	if _, g := awaitGo(context.Background(), make(chan Message), done, "/x", time.Minute); !g {
+		t.Error("an ended launcher was not noticed")
+	}
+}
+
+// Administrator checks asked for and not yet answered, and the run ids
+// used on a connection, are bounded.
+func TestChecksAndUsedIDsAreBounded(t *testing.T) {
+	h := testHelper(t)
+	release := make(chan struct{})
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear} }
+	c := serve(t, h)
+	send := func() string {
+		id, _ := NewRunID()
+		if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	for i := 0; i < maxOutstandingChecks; i++ {
+		send()
+	}
+	send()
+	m, _, err := c.Read()
+	if err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
+		t.Fatalf("the check over the bound: %+v %v", m, err)
+	}
+	close(release)
+	for i := 0; i < maxOutstandingChecks; i++ {
+		if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
+			t.Fatalf("answer %d: %+v %v", i, m, err)
+		}
+	}
+	// With the answers in, the used ids fill up to their bound.
+	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminClear} }
+	for used := maxOutstandingChecks; used < maxUsedRunIDs; used++ {
+		send()
+		if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
+			t.Fatalf("check %d: %+v %v", used, m, err)
+		}
+	}
+	send()
+	if m, _, err := c.Read(); err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
+		t.Fatalf("the check over the bound of ids: %+v %v", m, err)
+	}
+}
+
+// A second connection is refused while one is open, and the helper exits
+// once the last one has closed and both slots are clean.
+func TestServeRefusesASecondConnectionAndExitsAfterTheLast(t *testing.T) {
+	h := testHelper(t)
+	h.cfg.Svc.ConnectorUID = uint32(os.Getuid())
+	l := listenUnix(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- h.Serve(ctx, l) }()
+	dial := func() *Conn {
+		uc, err := net.DialUnix("unix", nil, l.Addr().(*net.UnixAddr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { uc.Close() })
+		return NewConn(uc)
+	}
+	c1 := dial()
+	_ = c1.SetDeadline(time.Now().Add(10 * time.Second))
+	for i := 0; i < 2; i++ {
+		if _, _, err := c1.Read(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The second connection is refused while the first is open.
+	c2 := dial()
+	_ = c2.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, _, err := c2.Read(); err == nil {
+		t.Fatal("a second connection was served")
+	}
+	c1.Close()
+	// A new one after the first ended is served by this helper or by the
+	// socket's next start; if the helper has exited, Serve returned nil.
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the helper did not exit after the last connection")
+	}
+}
+
+func listenUnix(t *testing.T) *net.UnixListener {
+	t.Helper()
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(t.TempDir(), "s"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	return l
 }

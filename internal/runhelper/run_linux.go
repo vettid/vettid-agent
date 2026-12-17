@@ -202,31 +202,11 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	send(Message{Type: TypeCwd, Final: final, Writable: writable})
 
 	// The connector's decision.
-	approved := false
-	// One timer for the whole wait: a message that is not the decision
-	// does not start it again.
-	goTimer := time.NewTimer(h.cfg.GoWait)
-	defer goTimer.Stop()
-wait:
-	for {
-		select {
-		case m := <-rs.in:
-			switch m.Type {
-			case TypeGo:
-				approved = m.Final == final
-				break wait
-			case TypeRefuse, TypeTerminate:
-				break wait
-			}
-		case <-ctx.Done():
-			break wait
-		case <-goTimer.C:
-			break wait
-		case <-l.Done:
-			failWith(CodeRunFailed)
-			end(false)
-			return
-		}
+	approved, gone := awaitGo(ctx, rs.in, l.Done, final, h.cfg.GoWait)
+	if gone {
+		failWith(CodeRunFailed)
+		end(false)
+		return
 	}
 	if !approved {
 		_ = l.Decide(false)
@@ -293,4 +273,30 @@ running:
 		kill.Stop()
 	}
 	end(true)
+}
+
+// awaitGo waits for the connector's `go` for the folder named, or its
+// refusal or terminate, for at most wait counted from now: a message that
+// is not the decision does not start the wait again. gone says that the
+// launcher ended first.
+func awaitGo(ctx context.Context, in <-chan Message, launcherDone <-chan struct{}, final string, wait time.Duration) (approved, gone bool) {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case m := <-in:
+			switch m.Type {
+			case TypeGo:
+				return m.Final == final, false
+			case TypeRefuse, TypeTerminate:
+				return false, false
+			}
+		case <-ctx.Done():
+			return false, false
+		case <-timer.C:
+			return false, false
+		case <-launcherDone:
+			return false, true
+		}
+	}
 }
