@@ -61,6 +61,8 @@ func (r Result) String() string {
 		return fmt.Sprintf("Result{op: %q, item: %s}", r.Op, r.Item.String())
 	case r.Use != nil:
 		return fmt.Sprintf("Result{op: %q, use: %s}", r.Op, r.Use.String())
+	case r.Run != nil:
+		return fmt.Sprintf("Result{op: %q, run: %s}", r.Op, r.Run.String())
 	default:
 		return fmt.Sprintf("Result{op: %q, catalog: %d items}", r.Op, len(r.Catalog))
 	}
@@ -77,6 +79,8 @@ func (r Result) LogValue() slog.Value {
 		attrs = append(attrs, slog.Any("item", r.Item.LogValue()))
 	case r.Use != nil:
 		attrs = append(attrs, slog.Any("use", r.Use.LogValue()))
+	case r.Run != nil:
+		attrs = append(attrs, slog.Any("run", r.Run.LogValue()))
 	default:
 		attrs = append(attrs, slog.Int("catalog", len(r.Catalog)))
 	}
@@ -120,4 +124,28 @@ func (u Use) MarshalJSON() ([]byte, error) {
 		FieldID string `json:"field_id"`
 		Action  string `json:"action"`
 	}{u.ItemID, u.FieldID, u.Action})
+}
+
+// String summarises the run's value without it.
+func (v RunValue) String() string {
+	return fmt.Sprintf("RunValue{item_id: %q, field_id: %q, value: %s}", v.ItemID, v.FieldID, redacted(v.Value))
+}
+
+// Format writes String for every verb.
+func (v RunValue) Format(s fmt.State, _ rune) { _, _ = s.Write([]byte(v.String())) }
+
+// LogValue logs the run's ids and the value's size, never the value.
+func (v RunValue) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("item_id", v.ItemID), slog.String("field_id", v.FieldID),
+		slog.Int("value_bytes", len(v.Value)))
+}
+
+// MarshalJSON writes the ids and the value's size (value_bytes), never
+// the value.
+func (v RunValue) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		ItemID     string `json:"item_id"`
+		FieldID    string `json:"field_id"`
+		ValueBytes int    `json:"value_bytes"`
+	}{v.ItemID, v.FieldID, len(v.Value)})
 }

@@ -129,6 +129,11 @@ type Error struct {
 	// Ways, for way_not_allowed (VAULT-MESSAGING §10.11, 0.42.0): the
 	// ways the item allows this agent, as the vault sent them.
 	Ways []string
+	// Names, for env_not_allowed (VAULT-MESSAGING 0.85.3): the variables
+	// the vault refused. Where, for cwd_not_allowed (0.93.0): "cwd",
+	// "input" or "output".
+	Names []string
+	Where string
 }
 
 func (e *Error) Error() string { return e.Text }
@@ -276,12 +281,13 @@ type Use struct {
 }
 
 // Result is an answered request. Exactly one of Catalog (for catalog,
-// possibly empty), Item and Use is set, by Op.
+// possibly empty), Item, Use and Run is set, by Op.
 type Result struct {
 	Op      string
 	Catalog []CatalogItem
 	Item    *Item
 	Use     *Use
+	Run     *RunValue
 }
 
 // Wipe zeroes the item's values and notes and the HMAC. The caller that
@@ -298,6 +304,9 @@ func (r *Result) Wipe() {
 	}
 	if r.Use != nil {
 		clear(r.Use.Result)
+	}
+	if r.Run != nil {
+		clear(r.Run.Value)
 	}
 }
 
@@ -1016,8 +1025,13 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 	// way_not_allowed's body names the ways the item allows: parsed
 	// before the body is zeroed (its strings are copies).
 	var notAllowed *Error
-	if code == "way_not_allowed" {
+	switch code {
+	case "way_not_allowed":
 		notAllowed = wayNotAllowed(resp.Body)
+	case "env_not_allowed":
+		notAllowed = envNotAllowed(resp.Body)
+	case "cwd_not_allowed":
+		notAllowed = cwdNotAllowed(resp.Body)
 	}
 	clear(resp.Body)
 	c.log.Info("agent.request refused", "op", e.op, "id", e.id, "code", code)
@@ -1047,8 +1061,10 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 		err = ErrNotFound
 	case "limit":
 		err = ErrLimit
-	case "way_not_allowed":
+	case "way_not_allowed", "env_not_allowed", "cwd_not_allowed":
 		err = notAllowed
+	case "program_not_allowed":
+		err = ErrProgramNotAllowed
 	case "bad_request":
 		err = badInput("your vault refused it")
 	default:
