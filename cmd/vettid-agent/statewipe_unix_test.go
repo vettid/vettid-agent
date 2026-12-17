@@ -213,8 +213,8 @@ func TestStateWipeCheckOpensReadOnly(t *testing.T) {
 // type, whichever step failed; a refusal before that is a plain error. The
 // files already removed stay removed.
 func TestStateWipeFailuresAfterTheFirstChangeArePartial(t *testing.T) {
-	oldZ, oldU := wipeZero, wipeUnlink
-	defer func() { wipeZero, wipeUnlink = oldZ, oldU }()
+	oldZ, oldU, oldS := wipeZero, wipeUnlink, wipeSync
+	defer func() { wipeZero, wipeUnlink, wipeSync = oldZ, oldU, oldS }()
 	for _, c := range []struct {
 		name string
 		zero func(*os.File) error
@@ -223,6 +223,7 @@ func TestStateWipeFailuresAfterTheFirstChangeArePartial(t *testing.T) {
 	}{
 		{"the overwrite fails", func(*os.File) error { return syscall.EIO }, oldU, "overwritten"},
 		{"the removal fails", oldZ, func(int, string, int) error { return syscall.EIO }, "removed"},
+		{"the folder's sync fails", oldZ, oldU, "synced"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d := wipeDir(t)
@@ -230,6 +231,9 @@ func TestStateWipeFailuresAfterTheFirstChangeArePartial(t *testing.T) {
 				os.WriteFile(filepath.Join(d, n), []byte("S"), 0o600)
 			}
 			wipeZero, wipeUnlink = c.zero, c.unl
+			if strings.Contains(c.name, "sync") {
+				wipeSync = func(*os.File) error { return syscall.EIO }
+			}
 			_, err := wipeStateFolder(d, me(), false)
 			var partial *wipePartialError
 			if !errors.As(err, &partial) || !strings.Contains(err.Error(), c.want) {

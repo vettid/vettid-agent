@@ -40,6 +40,7 @@ const wipePartialExit = 3
 var (
 	wipeZero   = zeroFile
 	wipeUnlink = unix.Unlinkat
+	wipeSync   = func(f *os.File) error { return f.Sync() }
 )
 
 // wipeStateFolder checks and wipes (or, with check, looks at) the state
@@ -145,7 +146,7 @@ func wipeStateFolder(dir string, uid uint32, check bool) (string, error) {
 			return "", &wipePartialError{fmt.Errorf("%s could not be removed: %w", shown(h.name), err)}
 		}
 	}
-	if err := df.Sync(); err != nil {
+	if err := wipeSync(df); err != nil {
 		return "", &wipePartialError{fmt.Errorf("the state folder could not be synced, so the removal may not be durable: %w", err)}
 	}
 	return wipeWiped, nil
