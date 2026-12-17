@@ -14,6 +14,7 @@ package runstart
 // removes the service, the right it granted, the runner and the folder.
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -51,6 +52,10 @@ const (
 	// its job; outliveChildEnv makes this test binary that child.
 	outliveEnv      = "VETTID_RUNSTART_OUTLIVE"
 	outliveChildEnv = "VETTID_RUNSTART_OUTLIVE_CHILD"
+	// writeFirstEnv makes the program write writeFirst bytes to its
+	// standard output before it reads its standard input.
+	writeFirstEnv = "VETTID_RUNSTART_WRITE_FIRST"
+	writeFirst    = 128 << 10
 	// testSecretName is the env secret's variable in the tests.
 	testSecretName = "VETTID_RUNSTART_SECRET"
 	// launcherHookEnv is launcher.HookEnv, which only the launchertest
@@ -66,6 +71,17 @@ const (
 
 // testValue is the tests' secret value: fixed and public.
 const testValue = "runstart-test-value-0123456789"
+
+// scenarioValue is a scenario's value: testValue, or for WriteFirst one
+// of 16 KiB, more than the empty stdin pipe holds, so its write can end
+// only once the program reads, after its output (Spec.Output's order is
+// what lets it).
+func scenarioValue(sc scenario) []byte {
+	if sc.WriteFirst {
+		return bytes.Repeat([]byte(testValue), 16<<10/len(testValue)+1)[:16<<10]
+	}
+	return []byte(testValue)
+}
 
 func TestMain(m *testing.M) {
 	if os.Getenv(outliveChildEnv) == "1" {
@@ -226,6 +242,9 @@ func programMain() int {
 		f.SentinelProgram = sentinel.Check(v)
 		f.SentinelProgramControl = sentinel.Control()
 	}
+	if os.Getenv(writeFirstEnv) == "1" {
+		_, _ = os.Stdout.Write(bytes.Repeat([]byte("w"), writeFirst))
+	}
 	in, _ := io.ReadAll(io.LimitReader(os.Stdin, 1<<16))
 	f.StdinBytes = len(in)
 	if len(in) > 0 {
@@ -305,6 +324,10 @@ type scenario struct {
 	DisableFail bool `json:"disable_fail,omitempty"`
 	// Outlive: the program leaves a child running when it exits.
 	Outlive bool `json:"outlive,omitempty"`
+	// WriteFirst makes the program write writeFirst bytes, more than a
+	// pipe holds, before it reads its standard input; the outputs are
+	// then read from Spec.Output.
+	WriteFirst bool `json:"write_first,omitempty"`
 }
 
 // outcome is what Start (and the run's end) gave for a scenario.
@@ -321,12 +344,14 @@ type outcome struct {
 	Facts     programFacts `json:"facts"`
 	Output    string       `json:"output,omitempty"`
 	ErrOutput string       `json:"err_output,omitempty"`
-	EntryName string       `json:"entry_name,omitempty"`
-	GoneAfter string       `json:"gone_after,omitempty"`
-	Link      bool         `json:"link,omitempty"`
-	JobEmpty  bool         `json:"job_empty,omitempty"`
-	EndErr    string       `json:"end_err,omitempty"`
-	Calls     []string     `json:"calls"`
+	// WrittenFirst is how many bytes the program wrote before its facts.
+	WrittenFirst int      `json:"written_first,omitempty"`
+	EntryName    string   `json:"entry_name,omitempty"`
+	GoneAfter    string   `json:"gone_after,omitempty"`
+	Link         bool     `json:"link,omitempty"`
+	JobEmpty     bool     `json:"job_empty,omitempty"`
+	EndErr       string   `json:"end_err,omitempty"`
+	Calls        []string `json:"calls"`
 	// StationClean says the station's list holds no entry for the run's
 	// logon SID after the start or the end.
 	StationClean bool   `json:"station_clean"`
@@ -377,6 +402,7 @@ var scenarios = []scenario{
 	{Name: "plain"},
 	{Name: "env", Way: WayEnv},
 	{Name: "stdin", Way: WayStdin},
+	{Name: "stdin-after-output", Way: WayStdin, WriteFirst: true},
 	{Name: "file", Way: WayFile},
 	{Name: "readback-fail", Hooks: "readback-fail"},
 	{Name: "denied", Denied: true},
@@ -539,7 +565,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		spec.ImageIndex++
 	}
 	if sc.Way == WayEnv || sc.Way == WayStdin {
-		spec.Value = []byte(testValue)
+		spec.Value = scenarioValue(sc)
 	}
 	var kept windows.Handle
 	if sc.HoldLauncher {
@@ -590,6 +616,15 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		}
 		spec.Env = append(spec.Env, sentinelEnv+"="+v)
 	}
+	readOut, readErr := make(chan []byte, 1), make(chan []byte, 1)
+	if sc.WriteFirst {
+		env = append(env, writeFirstEnv+"=1")
+		spec.Env = env
+		spec.Output = func(stdout, stderr *os.File) {
+			go func() { b, _ := io.ReadAll(io.LimitReader(stdout, 1<<20)); readOut <- b }()
+			go func() { b, _ := io.ReadAll(io.LimitReader(stderr, 1<<16)); readErr <- b }()
+		}
+	}
 	r, err := Start(spec)
 	if sentinel != 0 {
 		windows.CloseHandle(sentinel)
@@ -617,15 +652,18 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		return o
 	}
 	o.EntryName, o.GoneAfter = r.EntryName, r.GoneAfter.String()
-	// Both read at once, as the service does.
-	errOut := make(chan []byte, 1)
-	go func() {
-		b, _ := io.ReadAll(io.LimitReader(r.Stderr, 1<<16))
-		errOut <- b
-	}()
-	out, _ := io.ReadAll(io.LimitReader(r.Stdout, 1<<16))
+	// Both read at once, as the service does: from Spec.Output when it
+	// was given.
+	if !sc.WriteFirst {
+		go func() { b, _ := io.ReadAll(io.LimitReader(r.Stderr, 1<<16)); readErr <- b }()
+		go func() { b, _ := io.ReadAll(io.LimitReader(r.Stdout, 1<<16)); readOut <- b }()
+	}
+	out := <-readOut
+	trimmed := bytes.TrimLeft(out, "w")
+	o.WrittenFirst = len(out) - len(trimmed)
+	out = trimmed
 	o.Output = string(out)
-	o.ErrOutput = string(<-errOut)
+	o.ErrOutput = string(<-readErr)
 	_ = json.Unmarshal(out, &o.Facts)
 	o.Exit, err = r.Wait(30 * time.Second)
 	if err != nil {
@@ -897,14 +935,14 @@ func TestStartInService(t *testing.T) {
 	for _, o := range out {
 		got[o.Name] = o
 	}
-	valueHash := sha256.Sum256([]byte(testValue))
-	vh := hex.EncodeToString(valueHash[:])
 	for _, sc := range scenarios {
 		t.Run(sc.Name, func(t *testing.T) {
 			o, ok := got[sc.Name]
 			if !ok {
 				t.Fatal("no outcome")
 			}
+			valueHash := sha256.Sum256(scenarioValue(sc))
+			vh := hex.EncodeToString(valueHash[:])
 			checkOutcome(t, c, sc, o, vh)
 		})
 	}
@@ -1059,6 +1097,12 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 	case WayStdin:
 		if o.Facts.StdinHash != vh {
 			t.Errorf("the stdin value did not reach the program: %+v", o.Facts)
+		}
+		// Read from Spec.Output, before the stdin write: the program's
+		// output past a pipe's size, written before it read its input,
+		// did not block the write.
+		if want := map[bool]int{true: writeFirst}[sc.WriteFirst]; o.WrittenFirst != want {
+			t.Errorf("written before the input: %d bytes, want %d", o.WrittenFirst, want)
 		}
 	default:
 		if o.Facts.EnvHash != "" || o.Facts.StdinBytes != 0 {

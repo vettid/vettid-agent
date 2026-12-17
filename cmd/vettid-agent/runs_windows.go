@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -279,6 +280,16 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 		o.Stopped, o.Err = true, errors.Join(errors.New("the service is stopping"), derr)
 		return o
 	}
+	// Both outputs are read at once, from the program's first byte
+	// (Spec.Output, before any stdin write): a program that fills the
+	// pipe no one reads would block.
+	readOut, readErr := make(chan outputRead, 1), make(chan outputRead, 1)
+	var reading atomic.Bool
+	pr.spec.Output = func(stdout, stderr *os.File) {
+		reading.Store(true)
+		go func() { readOut <- readOutput(stdout) }()
+		go func() { readErr <- readOutput(stderr) }()
+	}
 	r, err := startProgram(pr.spec)
 	pr.prog.Close() // held until Start returned
 	clear(pr.spec.Password)
@@ -302,6 +313,12 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 			o.LinkRead, o.BecameLink, o.Tag, o.LinkErr = true, res.BecameLink, res.Tag, res.LinkErr
 		}
 		o.Err = errors.Join(err, derr)
+		if reading.Load() {
+			// The starter closed the outputs it gave: the readers end, and
+			// what they read (which may hold the value) is cleared.
+			discardOutput(readOut, readerWait)
+			discardOutput(readErr, readerWait)
+		}
 		return o
 	}
 	defer r.Stdout.Close()
@@ -310,11 +327,10 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	if err := pr.lease.Started(r); err != nil {
 		ss.log.Warn("a run's start could not be marked", "slot", slot, "err", err)
 	}
-	// Both read at once, from the start: a program that fills the pipe
-	// no one reads would block.
-	readOut, readErr := make(chan outputRead, 1), make(chan outputRead, 1)
-	go func() { readOut <- readOutput(r.Stdout) }()
-	go func() { readErr <- readOutput(r.Stderr) }()
+	if !reading.Load() {
+		go func() { readOut <- readOutput(r.Stdout) }()
+		go func() { readErr <- readOutput(r.Stderr) }()
+	}
 	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, timeout))
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	if !o.Exited && res.Exited {
@@ -810,6 +826,21 @@ func readOutput(r io.Reader) outputRead {
 		if err != nil {
 			return outputRead{buf, true}
 		}
+	}
+}
+
+// discardOutput clears a reader's result that will not be used (a
+// refused start's): received within wait, or, when its reader has not
+// ended by then, as soon as it does.
+func discardOutput(done <-chan outputRead, wait time.Duration) {
+	select {
+	case rd := <-done:
+		clear(rd.b)
+	case <-time.After(wait):
+		go func() {
+			rd := <-done
+			clear(rd.b)
+		}()
 	}
 }
 
