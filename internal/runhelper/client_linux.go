@@ -27,6 +27,11 @@ var ErrClosed = errors.New("the run helper's connection has ended")
 // connectWait bounds a whole connect (chosen; not in the spec).
 const connectWait = 10 * time.Second
 
+// connectContext is ctx with the bound of a whole connect.
+func connectContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, connectWait)
+}
+
 // Client is the connector's connection to its helper.
 type Client struct {
 	conn *Conn
@@ -55,7 +60,7 @@ func Connect(ctx context.Context, n string) (*Client, error) {
 func ConnectTo(ctx context.Context, path string, gid uint32) (*Client, error) {
 	// The whole connect (the retries of a full queue included) takes at
 	// most connectWait, not that for the dial and again for the answer.
-	ctx, cancel := context.WithTimeout(ctx, connectWait)
+	ctx, cancel := connectContext(ctx)
 	defer cancel()
 	uc, err := channel.DialRootSocket(ctx, path, gid)
 	if err != nil {
@@ -116,6 +121,8 @@ func (c *Client) SlotState(slot int) string {
 // from the helper in this part; one that does ends the connection.
 func (c *Client) reader() {
 	defer func() {
+		// The reader ending is the connection's end: the socket is let go.
+		c.conn.Close()
 		close(c.done)
 		c.mu.Lock()
 		for _, ch := range c.runs {

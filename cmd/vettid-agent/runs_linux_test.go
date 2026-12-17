@@ -182,3 +182,30 @@ func TestHelperUnreachable(t *testing.T) {
 		}
 	}
 }
+
+type fakeDecider struct {
+	goes, refuses int
+	final         string
+}
+
+func (f *fakeDecider) Go(final string) error { f.goes++; f.final = final; return nil }
+func (f *fakeDecider) Refuse() error         { f.refuses++; return nil }
+
+// The folder the helper holds must be the run's own work/ exactly.
+func TestApproveCwdOnlyTheRunsOwnFolder(t *testing.T) {
+	const want = "/var/lib/vettid-agent-run/work/1-abc/work"
+	var o runOutcome
+	f := &fakeDecider{}
+	approveCwd(f, want, want, &o)
+	if f.goes != 1 || f.refuses != 0 || f.final != want || o.Err != nil {
+		t.Errorf("%+v %v", f, o.Err)
+	}
+	for _, other := range []string{want + "/", want + "x", "/var/lib/vettid-agent-run/work/2-abc/work", "", "/"} {
+		var o runOutcome
+		f := &fakeDecider{}
+		approveCwd(f, other, want, &o)
+		if f.goes != 0 || f.refuses != 1 || o.Err == nil {
+			t.Errorf("%q: %+v %v", other, f, o.Err)
+		}
+	}
+}

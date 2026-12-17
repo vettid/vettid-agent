@@ -25,6 +25,10 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
+// beforeEnded is a test seam: between a connection's end and the signal
+// that tells Serve of it.
+var beforeEnded = func() {}
+
 // Config is what the helper runs on.
 type Config struct {
 	Name string
@@ -172,6 +176,7 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 			h.mu.Lock()
 			h.active = false
 			h.mu.Unlock()
+			beforeEnded()
 			ended <- struct{}{}
 		}()
 	}
@@ -323,7 +328,16 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 	// A new connection finds out about both slots, and the helper tries
 	// the cleanup of one that is out of use again first.
 	for i := 1; i <= 2; i++ {
-		h.retrySlot(i)
+		// A slot whose cgroup could not be emptied is not tried again
+		// here: the try waits for the cgroup for up to emptyWait, and the
+		// connector waits only so long for these messages. The idle tries
+		// below do it.
+		h.mu.Lock()
+		stuck := contains(h.slots[i-1].reasons, ReasonCgroup)
+		h.mu.Unlock()
+		if !stuck {
+			h.retrySlot(i)
+		}
 		h.mu.Lock()
 		reasons := append([]string(nil), h.slots[i-1].reasons...)
 		h.mu.Unlock()

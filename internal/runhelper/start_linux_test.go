@@ -1,0 +1,72 @@
+//go:build linux
+
+package runhelper
+
+import (
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"testing"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// A kernel older than 5.14 (or one whose release can't be read) is refused
+// by the start itself, with the kernel's exit code and a word for the
+// connector, before the accounts or anything else is looked at.
+func TestStartRefusesAnOldKernel(t *testing.T) {
+	old := kernelRelease
+	t.Cleanup(func() { kernelRelease = old })
+	for _, rel := range []string{"5.10.0", "4.19", "", "junk"} {
+		kernelRelease = func() string { return rel }
+		l := listenUnix(t)
+		h, _, code, err := startWith("t", l, channel.ServiceConfig{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		var nr *NotReady
+		if h != nil || code != ExitKernel || !errors.As(err, &nr) || nr.Code != CodeHelperNotReady {
+			t.Errorf("%q: %v %d %v", rel, h, code, err)
+		}
+	}
+}
+
+// The cgroup of a helper on a kernel with no cgroup.kill is refused when
+// the cgroups are opened.
+func TestOpenCgroupsRefusesNoCgroupKill(t *testing.T) {
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Skip(err)
+	}
+	var rel string
+	for _, l := range splitLines(string(b)) {
+		if len(l) > 3 && l[:3] == "0::" {
+			rel = l[3:]
+		}
+	}
+	if rel == "" {
+		t.Skip("no unified hierarchy")
+	}
+	root := t.TempDir()
+	base := root + rel
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenCgroups(root); err == nil {
+		t.Fatal("a cgroup with no cgroup.kill was opened")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("not the missing cgroup.kill: %v", err)
+	}
+}
+
+func splitLines(s string) []string {
+	var out []string
+	cur := ""
+	for _, r := range s {
+		if r == '\n' {
+			out = append(out, cur)
+			cur = ""
+			continue
+		}
+		cur += string(r)
+	}
+	return append(out, cur)
+}

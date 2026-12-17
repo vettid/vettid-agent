@@ -179,8 +179,17 @@ func TestConnByteZeroAlone(t *testing.T) {
 	if _, _, err := a.WriteMsgUnix(frame[1:], unix.UnixRights(int(f.Fd())), nil); err != nil {
 		t.Fatal(err)
 	}
-	_ = b.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, files, err := cb.Read(); err == nil || len(files) != 0 {
-		t.Fatalf("descriptors with byte one accepted: %v %d", err, len(files))
+	_ = b.SetReadDeadline(time.Now().Add(3 * time.Second))
+	done := make(chan struct{})
+	var files []*os.File
+	var rerr error
+	go func() { _, files, rerr = cb.Read(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatal("the read did not end")
+	}
+	if rerr == nil || len(files) != 0 {
+		t.Fatalf("descriptors with byte one accepted: %v %d", rerr, len(files))
 	}
 }
