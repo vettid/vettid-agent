@@ -54,6 +54,10 @@ func runRunHelper(args []string, _, stderr io.Writer) int {
 	if err != nil {
 		// The error's own text can name a path; the log carries the code.
 		logger.Error("the run helper did not start", "code", code)
+		var nr *runhelper.NotReady
+		if errors.As(err, &nr) {
+			nr.Answer()
+		}
 		return code
 	}
 	defer l.Close()

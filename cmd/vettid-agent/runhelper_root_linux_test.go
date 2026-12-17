@@ -89,10 +89,6 @@ func setupHelper(t *testing.T) *hEnv {
 		lines = append(lines, l)
 	}
 	units := "/etc/systemd/system/"
-	// The tests connect many times in a few seconds, and the helper exits
-	// after each connection: systemd's default start limit (five in ten
-	// seconds) would stop the unit (the real unit keeps the note's text).
-	lines[0] = lines[0] + "\nStartLimitIntervalSec=0"
 	// The helper itself holds a supplementary group, which no run may keep.
 	for i, l := range lines {
 		if l == "[Service]" {
@@ -259,7 +255,9 @@ func TestRootHelperConnector(t *testing.T) {
 	switch scenario {
 	case "steps":
 		for _, role := range strings.Split(os.Getenv("VT_STEPS"), ",") {
-			printOutcome(step(role))
+			t0 := time.Now()
+			o := step(role)
+			printOutcome(o, fmt.Sprintf("took_ms=%d", time.Since(t0).Milliseconds()))
 		}
 	case "hold":
 		o := runRequestWithSecret(t, lr, self, "sleep", []string{"VT_ROLE", "VT_SECS"}, os.Getenv("VT_SECRET"))
@@ -281,6 +279,36 @@ func TestRootHelperConnector(t *testing.T) {
 		})
 		printOutcome(o)
 		printOutcome(step("alive"))
+	case "burst":
+		// Start the helper again and again: every connection is a start.
+		n0 := 0
+		var last error
+		for i := 0; i < 80; i++ {
+			cl, err := lr.helper(t.Context())
+			if err != nil {
+				last = err
+				break
+			}
+			n0++
+			cl.Close()
+			lr.mu.Lock()
+			lr.client = nil
+			lr.mu.Unlock()
+			// The helper ends with the connection: the next start is a
+			// new one, not a second connection to this one.
+			for j := 0; j < 100 && exec.Command("systemctl", "is-active", "--quiet", install.RunHelperServiceUnit(n)).Run() == nil; j++ {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		if last != nil {
+			fmt.Println("BURST ended by:", last)
+		}
+		// Past the limit: a run is refused at once, with the text, and
+		// status says so.
+		t0 := time.Now()
+		o := step("whoami")
+		printOutcome(o, fmt.Sprintf("starts=%d", n0), fmt.Sprintf("took_ms=%d", time.Since(t0).Milliseconds()),
+			strings.Join(lr.slotLines(), "\n"))
 	case "second":
 		// A second connection while the first is open is closed at once.
 		cl, err := lr.helper(t.Context())
@@ -855,6 +883,9 @@ func rawScenarios(t *testing.T, n string, cfg channel.ServiceConfig) {
 	// still be ending, in which case this one is closed unanswered: that is
 	// tried again.
 	ask := func(m runhelper.Message, files ...*os.File) string {
+		// Each connection is a start of the helper, and the unit's start
+		// limit is thirty in a minute: the asks are spaced out.
+		time.Sleep(2500 * time.Millisecond)
 		for i := 0; ; i++ {
 			got := ask1(m, files...)
 			if (strings.HasPrefix(got, "no slot message") || strings.HasPrefix(got, "send:")) && i < 50 {
@@ -1080,8 +1111,18 @@ func TestRootRunHelperRefusals(t *testing.T) {
 			switch {
 			case c.ok && (len(res) != 1 || res[0].Err != "" || !res[0].Exited):
 				t.Errorf("refused: %+v", res)
-			case !c.ok && (len(res) != 1 || res[0].Started || res[0].Err == ""):
-				t.Errorf("accepted: %+v", res)
+			case !c.ok && (len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, "crash handler")):
+				t.Errorf("accepted, or not refused with the helper's word: %+v", res)
+			}
+			if !c.ok && len(res) == 1 && res[0].Slot == 0 {
+				// At once: the helper answers the connection that started it.
+				for _, l := range res[0].Lines {
+					if ms, ok := strings.CutPrefix(l, "took_ms="); ok {
+						if n, _ := strconv.Atoi(ms); n > 4000 {
+							t.Errorf("the refusal took %s ms", ms)
+						}
+					}
+				}
 			}
 			if !c.ok {
 				if j := h.journal(); !strings.Contains(j, "code="+strconv.Itoa(runhelper.ExitCore)) {
@@ -1124,4 +1165,37 @@ func TestRootRunHelperRefusals(t *testing.T) {
 			t.Errorf("after the folder became root's: %+v", res)
 		}
 	})
+}
+
+// Past the unit's start limit (thirty starts in a minute) systemd stops the
+// helper's units: the connector refuses at once with its text, status says
+// so, and nothing waits.
+func TestRootRunHelperStartLimit(t *testing.T) {
+	h := setupHelper(t)
+	res := h.connector("burst")
+	if len(res) != 1 {
+		t.Fatalf("%+v", res)
+	}
+	o := res[0]
+	lines := strings.Join(o.Lines, "\n")
+	if o.Started || o.Slot != 0 || !strings.Contains(o.Err, "started too often") {
+		t.Errorf("no refusal with the start-limit text: %+v", o)
+	}
+	if !strings.Contains(lines, "started too often") {
+		t.Errorf("status does not say it: %q", lines)
+	}
+	var n, ms int
+	for _, l := range o.Lines {
+		fmt.Sscanf(l, "starts=%d", &n)
+		fmt.Sscanf(l, "took_ms=%d", &ms)
+	}
+	if n < 25 || n > 40 {
+		t.Errorf("the limit was hit after %d starts, want about thirty", n)
+	}
+	if ms > 5000 {
+		t.Errorf("the refusal took %d ms", ms)
+	}
+	t.Logf("service: %s", h.cmdOut("systemctl", "show", "-p", "Result,ActiveState", h.hService))
+	t.Logf("socket: %s", h.cmdOut("systemctl", "show", "-p", "Result,ActiveState", h.hSocket))
+	t.Logf("journal: %s", h.cmdOut("journalctl", "-u", h.hService, "-u", h.hSocket, "--no-pager", "-o", "cat", "-n", "12"))
 }

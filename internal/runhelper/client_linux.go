@@ -32,6 +32,7 @@ type Client struct {
 	slots  map[int]string // the slots' state as the helper told it at connect: "" clean
 	nslots chan struct{}
 	done   chan struct{}
+	refuse string // the helper's word when it could not start, set before done closes
 }
 
 // Connect dials pairing n's helper socket with the checks of §4 (not a
@@ -57,6 +58,12 @@ func ConnectTo(ctx context.Context, path string, gid uint32) (*Client, error) {
 	select {
 	case <-c.nslots:
 	case <-c.done:
+		c.mu.Lock()
+		w := c.refuse
+		c.mu.Unlock()
+		if w != "" {
+			return nil, &StartError{Code: w, Msg: "the run helper did not start"}
+		}
 		return nil, ErrClosed
 	case <-ctx.Done():
 		c.Close()
@@ -110,6 +117,13 @@ func (c *Client) reader() {
 		}
 		if len(files) > 0 {
 			closeAll(files)
+			return
+		}
+		if m.Type == TypeError && m.Run == "" && seen == 0 {
+			// The helper could not start and says so (NotReady).
+			c.mu.Lock()
+			c.refuse = m.ErrorCode()
+			c.mu.Unlock()
 			return
 		}
 		if m.Type == TypeSlot {

@@ -5,7 +5,7 @@ package runhelper
 // How the helper reaches files (AGENT-LINUX-RUNTIME §7, "How the helper
 // reaches files"). It holds a descriptor of the run root. To reach
 // anything below it, it opens the parent beneath a held descriptor (one
-// element, no links, no crossing a mount; see openBeneath), makes with
+// element, no links, no crossing a mount; see walkBeneath), makes with
 // mkdirat and O_EXCL|O_NOFOLLOW creates, removes with unlinkat, and sets
 // owners and modes through descriptors, never by name. Each name is one
 // element, so nothing a run changes is followed and no name climbs out.
@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -66,36 +67,83 @@ func oneElement(name string) error {
 	return nil
 }
 
-// openBeneath opens name, one element, in dirfd: no link followed
-// (O_NOFOLLOW) and no mount crossed (the device is compared). The design
-// note has openat2 with RESOLVE_BENEATH here (§7), but the unit's
-// RestrictSUIDSGID=yes makes systemd's system-call filter answer ENOSYS to
-// openat2, which it can't inspect (measured on systemd 255): with a name
-// that is one element (no "/" and not "."/".."), openat with O_NOFOLLOW
-// reaches nothing but that entry of dirfd, which is what openat2's flags
-// would have enforced.
+// afterStep is a test seam: called after each component's open, with the
+// number of components opened so far.
+var afterStep = func(int) {}
+
+// walkBeneath opens path, relative to dirfd, one component at a time, and
+// is exactly as strict as openat2 with RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS
+// (AGENT-LINUX-RUNTIME §7 names that call; the helper's unit has
+// RestrictSUIDSGID=yes, which makes systemd's system-call filter answer
+// ENOSYS to openat2, measured on systemd 255, so the same guarantees are
+// had by walking per element with openat):
+//   - every component is opened with O_NOFOLLOW, so a link at any depth is
+//     refused, and a component swapped for a link between two steps is
+//     refused at its own step (the walk holds the previous step's
+//     descriptor, never a name);
+//   - a folder is opened O_DIRECTORY, a folder it only walks through is
+//     opened O_PATH too; the last component takes the caller's flags;
+//   - ".", ".." and empty components, and an absolute path, are refused;
+//   - a component on another device than the one before is refused (the
+//     RESOLVE_NO_XDEV of the old call).
+//
+// The descriptor returned is close-on-exec.
+func walkBeneath(dirfd int, path string, flags int, mode uint32) (int, error) {
+	if path == "" || path[0] == '/' {
+		return -1, errors.New("not a path beneath the folder")
+	}
+	parts := strings.Split(path, "/")
+	for _, c := range parts {
+		if !ValidName(c) {
+			return -1, errors.New("not one path element")
+		}
+	}
+	cur := dirfd
+	closeCur := func() {
+		if cur != dirfd {
+			unix.Close(cur)
+		}
+	}
+	for n, c := range parts {
+		fl := flags | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY
+		m := uint32(0)
+		if n < len(parts)-1 {
+			fl = unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+		} else {
+			m = mode
+		}
+		var fd int
+		for {
+			var err error
+			fd, err = unix.Openat(cur, c, fl, m)
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil {
+				closeCur()
+				return -1, err
+			}
+			break
+		}
+		var a, b unix.Stat_t
+		if unix.Fstat(fd, &a) != nil || unix.Fstat(cur, &b) != nil || a.Dev != b.Dev {
+			unix.Close(fd)
+			closeCur()
+			return -1, unix.EXDEV
+		}
+		closeCur()
+		cur = fd
+		afterStep(n + 1)
+	}
+	return cur, nil
+}
+
+// openBeneath opens one element of dirfd (see walkBeneath).
 func openBeneath(dirfd int, name string, flags int, mode uint32) (int, error) {
 	if err := oneElement(name); err != nil {
 		return -1, err
 	}
-	var fd int
-	for {
-		var err error
-		fd, err = unix.Openat(dirfd, name, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY, mode)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil {
-			return -1, err
-		}
-		break
-	}
-	var a, b unix.Stat_t
-	if unix.Fstat(fd, &a) != nil || unix.Fstat(dirfd, &b) != nil || a.Dev != b.Dev {
-		unix.Close(fd)
-		return -1, unix.EXDEV
-	}
-	return fd, nil
+	return walkBeneath(dirfd, name, flags, mode)
 }
 
 // RunDir is a run's folder.

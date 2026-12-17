@@ -2,6 +2,8 @@
 Description=VettID agent run helper (work)
 Requires=vettid-runhelper-work.socket
 After=vettid-runhelper-work.socket
+StartLimitIntervalSec=60
+StartLimitBurst=30
 
 [Service]
 Type=simple

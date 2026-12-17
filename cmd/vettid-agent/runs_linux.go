@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/install"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
@@ -106,11 +108,13 @@ type linuxRuns struct {
 	connect func(ctx context.Context, n string) (*runhelper.Client, error)
 	resolve func(argv0, pinned string) (string, error)
 	prepare func(path string) (*runs.Program, error)
+	limit   func(n string) bool // the helper's units hit systemd's start limit
 
-	mu     sync.Mutex
-	client *runhelper.Client
-	busy   [3]bool
-	out    [3]string // the helper's last word on a slot out of use
+	mu      sync.Mutex
+	client  *runhelper.Client
+	busy    [3]bool
+	out     [3]string // the helper's last word on a slot out of use
+	limited bool      // the last connection failed with the start limit hit
 }
 
 func newLinuxRuns(n string, cfg channel.ServiceConfig, acc *accountsState, log interface{ Warn(string, ...any) }) *linuxRuns {
@@ -118,6 +122,7 @@ func newLinuxRuns(n string, cfg channel.ServiceConfig, acc *accountsState, log i
 		n: n, cfg: cfg, acc: acc, log: log,
 		connect: runhelper.Connect,
 		resolve: func(argv0, pinned string) (string, error) { return runs.ResolvePinned(argv0, cfg.RunPath, pinned) },
+		limit:   startLimitHit,
 		prepare: func(p string) (*runs.Program, error) { return runs.Prepare(p, "") },
 	}
 }
@@ -145,6 +150,29 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
 	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
+	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
+}
+
+// textHelperLimit is said when systemd has stopped the helper's units for
+// being started too often (NEW text; chosen; not in the spec).
+const textHelperLimit = "The run helper was started too often in a short time, so systemd has stopped it. Tell your administrator: runs work again once it is cleared with `systemctl reset-failed` for the run helper's units."
+
+// startLimitHit says whether systemd has stopped the helper's service or
+// socket for being started too often: their Result reads start-limit-hit,
+// service-start-limit-hit or trigger-limit-hit. `systemctl show` answers
+// any user.
+func startLimitHit(n string) bool {
+	for _, unit := range []string{install.RunHelperServiceUnit(n), install.RunHelperSocketUnit(n)} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, "systemctl", "show", "--property=Result", "--value", "--", unit)
+		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		out, err := cmd.Output()
+		cancel()
+		if err == nil && strings.HasSuffix(strings.TrimSpace(string(out)), "limit-hit") {
+			return true
+		}
+	}
+	return false
 }
 
 // textSlotReason says why a slot is out of use, for status (NEW texts).
@@ -182,6 +210,9 @@ func (lr *linuxRuns) slotLines() []string {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 	var out []string
+	if lr.limited {
+		out = append(out, textHelperLimit)
+	}
 	for s := 1; s <= 2; s++ {
 		if lr.out[s] != "" {
 			out = append(out, fmt.Sprintf("Run slot %d is out of use: %s. Tell your administrator; the slot is used again once that is cleared.", s, textSlotReason(lr.out[s])))
@@ -204,8 +235,20 @@ func (lr *linuxRuns) helper(ctx context.Context) (*runhelper.Client, error) {
 	}
 	c, err := lr.connect(ctx, lr.n)
 	if err != nil {
+		var se *runhelper.StartError
+		switch {
+		case errors.As(err, &se):
+			if text, ok := textHelperCodes[se.Code]; ok {
+				return nil, errors.New(strings.ToUpper(text[:1]) + text[1:] + ".")
+			}
+		case lr.limit(lr.n):
+			lr.limited = true
+			return nil, errors.New(textHelperLimit)
+		}
+		lr.limited = false
 		return nil, fmt.Errorf("the run helper can't be reached: %w", err)
 	}
+	lr.limited = false
 	lr.client = c
 	for s := 1; s <= 2; s++ {
 		lr.out[s] = c.SlotState(s)

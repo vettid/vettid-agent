@@ -123,6 +123,11 @@ func ConnectorServiceText(n string) string {
 
 // RunHelperSocketText is the helper's socket unit (§6): systemd makes
 // /run/vettid-runhelper/<n>.sock for root and the connector's group.
+//
+// TriggerLimit*: every connection starts the helper, and the socket's own
+// default (a few seconds, a small burst) would stop it sooner than the
+// service's start limit does; both are thirty in a minute (chosen; not in
+// the spec).
 func RunHelperSocketText(n string) string {
 	return fmt.Sprintf(`[Socket]
 ListenStream=%s
@@ -132,6 +137,8 @@ SocketMode=0660
 DirectoryMode=0755
 Accept=no
 RemoveOnStop=yes
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=30
 
 [Install]
 WantedBy=sockets.target
@@ -186,6 +193,12 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w("Description=VettID agent run helper (%s)", n)
 	w("Requires=%s", RunHelperSocketUnit(n))
 	w("After=%s", RunHelperSocketUnit(n))
+	// The helper exits after each connection, so every run is a start:
+	// thirty in a minute (systemd's default is five in ten seconds). Past
+	// that systemd stops the units, and the connector says so (chosen; not
+	// in the spec).
+	w("StartLimitIntervalSec=60")
+	w("StartLimitBurst=30")
 	w("")
 	w("[Service]")
 	w("Type=simple")

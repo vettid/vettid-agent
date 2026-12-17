@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +140,45 @@ func TestSlotTexts(t *testing.T) {
 	for _, r := range []string{"process", "process_uid", "ipc", "files", "crash", "jobs", "run_folder", "cgroup", "unconfirmed", "x"} {
 		if textSlotReason(r) == "" {
 			t.Errorf("no text for %s", r)
+		}
+	}
+}
+
+// A helper that systemd has stopped for its start limit is refused at once
+// with the limit's text, and status says it until a connection works; a
+// helper that said why it could not start is refused with that word; any
+// other failure keeps the plain text.
+func TestHelperUnreachable(t *testing.T) {
+	lr := newLinuxRuns("work", channel.ServiceConfig{}, newAccountsState("work", nil), nopLog{})
+	self, _ := os.Executable()
+	lr.resolve = func(string, string) (string, error) { return self, nil }
+	connErr := errors.New("connect: connection refused")
+	lr.connect = func(context.Context, string) (*runhelper.Client, error) { return nil, connErr }
+	run := func() error {
+		return lr.startRun(context.Background(), &fakeHolder{}, runRequest{Argv0: "/usr/bin/true"}).Err
+	}
+	lr.limit = func(string) bool { return false }
+	if err := run(); err == nil || !strings.Contains(err.Error(), "can't be reached") || len(lr.slotLines()) != 0 {
+		t.Errorf("plain failure: %v %q", err, lr.slotLines())
+	}
+	lr.limit = func(string) bool { return true }
+	if err := run(); err == nil || err.Error() != textHelperLimit {
+		t.Errorf("limit: %v", err)
+	}
+	if l := lr.slotLines(); len(l) != 1 || l[0] != textHelperLimit {
+		t.Errorf("status: %q", l)
+	}
+	lr.limit = func(string) bool { return false }
+	if err := run(); err == nil || len(lr.slotLines()) != 0 {
+		t.Errorf("after the limit cleared: %v %q", err, lr.slotLines())
+	}
+	for code, want := range map[string]string{runhelper.CodeCoreHandler: "crash handler", runhelper.CodeHelperNotReady: "could not start"} {
+		lr.connect = func(context.Context, string) (*runhelper.Client, error) {
+			return nil, &runhelper.StartError{Code: code, Msg: "x"}
+		}
+		lr.limit = func(string) bool { t.Error("the limit was probed for a helper's own word"); return false }
+		if err := run(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", code, err)
 		}
 	}
 }

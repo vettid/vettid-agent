@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -51,18 +52,25 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 	if err != nil {
 		return fail(ExitConfig, err)
 	}
+	// From here the connector's uid is known: a start that fails is
+	// answered to the connection that started it (NotReady) before the
+	// helper exits with the code, so the connector refuses at once and
+	// does not wait for a helper that is not coming.
+	notReady := func(code int, word string, err error) (*Helper, *net.UnixListener, int, error) {
+		return nil, nil, code, &NotReady{L: l, UID: cfg.ConnectorUID, Code: word, Err: err}
+	}
 	if err := channel.CheckAccountsFor(name, cfg); err != nil {
-		return fail(ExitAccounts, err)
+		return notReady(ExitAccounts, CodeHelperNotReady, err)
 	}
 	var gids [2]uint32
 	for i := range gids {
 		u, err := user.LookupId(strconv.FormatUint(uint64(cfg.RunnerUIDs[i]), 10))
 		if err != nil {
-			return fail(ExitAccounts, err)
+			return notReady(ExitAccounts, CodeHelperNotReady, err)
 		}
 		g, err := strconv.ParseUint(u.Gid, 10, 32)
 		if err != nil || g == 0 {
-			return fail(ExitAccounts, errors.New("a runner's group is not usable"))
+			return notReady(ExitAccounts, CodeHelperNotReady, errors.New("a runner's group is not usable"))
 		}
 		gids[i] = uint32(g)
 	}
@@ -71,23 +79,23 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 		err = checkProgram(exe)
 	}
 	if err != nil {
-		return fail(ExitProgram, err)
+		return notReady(ExitProgram, CodeHelperNotReady, err)
 	}
 	read := func() (string, error) {
 		b, err := os.ReadFile("/proc/sys/kernel/core_pattern")
 		return string(b), err
 	}
 	if p, err := read(); err != nil || CheckCorePattern(p) != nil {
-		return fail(ExitCore, errors.New("the core handler is one the helper refuses"))
+		return notReady(ExitCore, CodeCoreHandler, errors.New("the core handler is one the helper refuses"))
 	}
 	root, err := OpenRunRoot(RunRootPath(name))
 	if err != nil {
-		return fail(ExitRunRoot, err)
+		return notReady(ExitRunRoot, CodeHelperNotReady, err)
 	}
 	cg, err := OpenCgroups("/sys/fs/cgroup")
 	if err != nil {
 		root.Close()
-		return fail(ExitCgroup, err)
+		return notReady(ExitCgroup, CodeHelperNotReady, err)
 	}
 	h := New(Config{
 		Name: name, Svc: cfg, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
@@ -115,4 +123,41 @@ func checkProgram(exe string) error {
 		return fmt.Errorf("the helper's program is not a root-owned file others can't change")
 	}
 	return nil
+}
+
+// NotReady is the error of a start that failed after the configuration was
+// read. The listener is still open: Answer serves the one connection that
+// started the helper with the refusal, so the connector does not wait
+// (chosen; not in the spec: §6 has the helper exit; the exit code is the
+// same).
+type NotReady struct {
+	L    *net.UnixListener
+	UID  uint32 // the connector's uid
+	Code string // the refusal's word, for the connector
+	Err  error
+}
+
+func (e *NotReady) Error() string { return e.Err.Error() }
+func (e *NotReady) Unwrap() error { return e.Err }
+
+// Answer waits a few seconds for the connection that started the helper,
+// sends an `error` message with the word if the peer is the connector, and
+// closes the listener. Anyone else is closed on, unanswered.
+func (e *NotReady) Answer() {
+	defer e.L.Close()
+	for i := 0; i < 3; i++ {
+		_ = e.L.SetDeadline(time.Now().Add(2 * time.Second))
+		c, err := e.L.AcceptUnix()
+		if err != nil {
+			return
+		}
+		conn := NewConn(c)
+		if cred, err := conn.PeerCred(); err == nil && cred.Uid == e.UID {
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_ = conn.Send(Message{Type: TypeError, Code: CodeWord(e.Code)})
+			conn.Close()
+			return
+		}
+		conn.Close()
+	}
 }
