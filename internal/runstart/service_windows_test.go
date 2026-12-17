@@ -226,8 +226,14 @@ func programMain() int {
 	}
 	b, _ := json.Marshal(f)
 	_, _ = os.Stdout.Write(b)
+	// Standard error is a pipe of its own: the marker must arrive there,
+	// and only there.
+	_, _ = os.Stderr.WriteString(stderrMarker)
 	return 0
 }
+
+// stderrMarker is what the test program writes to its standard error.
+const stderrMarker = "written-to-standard-error"
 
 var procGetHandleInformation = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetHandleInformation")
 
@@ -296,6 +302,7 @@ type outcome struct {
 	Exit      uint32       `json:"exit"`
 	Facts     programFacts `json:"facts"`
 	Output    string       `json:"output,omitempty"`
+	ErrOutput string       `json:"err_output,omitempty"`
 	EntryName string       `json:"entry_name,omitempty"`
 	GoneAfter string       `json:"gone_after,omitempty"`
 	Link      bool         `json:"link,omitempty"`
@@ -587,8 +594,15 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		return o
 	}
 	o.EntryName, o.GoneAfter = r.EntryName, r.GoneAfter.String()
-	out, _ := io.ReadAll(io.LimitReader(r.Output, 1<<16))
+	// Both read at once, as the service does.
+	errOut := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(io.LimitReader(r.Stderr, 1<<16))
+		errOut <- b
+	}()
+	out, _ := io.ReadAll(io.LimitReader(r.Stdout, 1<<16))
 	o.Output = string(out)
+	o.ErrOutput = string(<-errOut)
 	_ = json.Unmarshal(out, &o.Facts)
 	o.Exit, err = r.Wait(30 * time.Second)
 	if err != nil {
@@ -603,7 +617,8 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		o.EndErr = err.Error()
 	}
 	o.Link = res.BecameLink
-	_ = r.Output.Close()
+	_ = r.Stdout.Close()
+	_ = r.Stderr.Close()
 	o.StationClean = stationClean(o.Logon)
 	return o
 }
@@ -987,6 +1002,9 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 	}
 	if !o.Ran {
 		t.Error("the program's marker is missing")
+	}
+	if o.ErrOutput != stderrMarker || strings.Contains(o.Output, stderrMarker) {
+		t.Errorf("standard error %q, standard output %q: want the marker on standard error alone", o.ErrOutput, o.Output)
 	}
 	if o.EntryName != "f.txt" || o.Link {
 		t.Errorf("entry %q, link %v", o.EntryName, o.Link)
