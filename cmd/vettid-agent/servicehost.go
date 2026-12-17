@@ -583,7 +583,7 @@ func (h *serviceHost) status(rw io.ReadWriter, admin bool) {
 		return
 	case err != nil:
 		fmt.Fprintf(out, "The state file cannot be read: %v\n", err)
-		h.writeSlots(out)
+		h.writeSlots(out, admin)
 		out.exit(1)
 		return
 	}
@@ -591,7 +591,7 @@ func (h *serviceHost) status(rw io.ReadWriter, admin bool) {
 	clear(v.State)
 	if err != nil {
 		fmt.Fprintln(out, err)
-		h.writeSlots(out)
+		h.writeSlots(out, admin)
 		out.exit(1)
 		return
 	}
