@@ -30,6 +30,10 @@ import (
 // that tells Serve of it.
 var beforeEnded = func() {}
 
+// beforeCheckAnswer is a test seam: after a check's result is known, before
+// its answer is sent.
+var beforeCheckAnswer = func() {}
+
 // Config is what the helper runs on.
 type Config struct {
 	Name string
@@ -468,6 +472,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				// that does not read its answers cannot pile up checks
 				// blocked in the send.
 				defer outstanding.Add(-1)
+				beforeCheckAnswer()
 				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
 			}(m.Run)
 		case TypeGo, TypeRefuse, TypeTerminate, TypeCollected:

@@ -591,3 +591,42 @@ func TestConnectSkipsTheRetryOfStuckKeys(t *testing.T) {
 		t.Errorf("the keys were tried again at connect: %d tries, %v", tries, h.slots[0].reasons)
 	}
 }
+
+// A check's permit is held until its answer is sent: with every answer
+// waiting to be sent, one more check is refused, and is taken once they
+// are sent.
+func TestCheckPermitIsHeldUntilTheAnswerIsSent(t *testing.T) {
+	old := beforeCheckAnswer
+	t.Cleanup(func() { beforeCheckAnswer = old })
+	hold := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hold) }) }
+	reached := make(chan struct{}, maxOutstandingChecks+1)
+	beforeCheckAnswer = func() { reached <- struct{}{}; <-hold }
+	h := testHelper(t)
+	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminClear} }
+	c := serve(t, h)
+	t.Cleanup(release)
+	for i := 0; i < maxOutstandingChecks; i++ {
+		id, _ := NewRunID()
+		if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < maxOutstandingChecks; i++ {
+		select {
+		case <-reached:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the checks did not finish")
+		}
+	}
+	over, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: over}); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := c.Read()
+	if err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
+		t.Fatalf("a check while every answer waits to be sent: %+v %v", m, err)
+	}
+	release()
+}
