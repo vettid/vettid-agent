@@ -457,7 +457,9 @@ func TestRootDropTicketRemovesARealSudoTicket(t *testing.T) {
 	name := "vtrealticket"
 	uid := testMember(t, name)
 	rootCmd(t, "sh", "-c", "echo "+name+":vt-pass-1 | chpasswd")
-	if err := os.WriteFile("/etc/sudoers.d/90-vt-"+name, []byte(name+" ALL=(root) /bin/true\n"), 0o440); err != nil {
+	rule := "/etc/sudoers.d/90-vt-" + name
+	t.Cleanup(func() { _ = os.Remove(rule) })
+	if err := os.WriteFile(rule, []byte(name+" ALL=(root) /bin/true\n"), 0o440); err != nil {
 		t.Fatal(err)
 	}
 	list := func() []string {
