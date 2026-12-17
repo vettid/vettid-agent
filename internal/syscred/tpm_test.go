@@ -1,0 +1,130 @@
+package syscred
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestClassifyHasTPM2(t *testing.T) {
+	const (
+		yes = "yes\n+firmware\n+driver\n+system\n+subsystem\n+libraries\n+device /dev/tpmrm0 (/sys/devices/pnp0/00:06/tpmrm/tpmrm0)\n"
+	)
+	tests := []struct {
+		name string
+		out  string
+		exit int
+		want Kind
+	}{
+		{"yes", yes, 0, TPMUsable},
+		{"yes without the detail lines", "yes\n", 0, TPMUsable},
+		{"yes with a crlf", strings.ReplaceAll(yes, "\n", "\r\n"), 0, TPMUsable},
+		{"yes, exit not 0", yes, 1, TPMUnreadable},
+		{"yes but a minus line", "yes\n+firmware\n-driver\n", 0, TPMUnreadable},
+		{"no", "no\n-firmware\n-driver\n-system\n-subsystem\n+libraries\n", 15, TPMNone},
+		{"no, bare", "no\n-firmware\n-driver\n", 3, TPMNone},
+		{"no but exit 0", "no\n-firmware\n-driver\n", 0, TPMUnreadable},
+		{"no with a driver", "no\n-firmware\n+driver\n", 1, TPMUnreadable},
+		{"no with no lines", "no\n", 1, TPMUnreadable},
+		{"libraries missing", "partial\n+firmware\n+driver\n+system\n+subsystem\n-libraries\n", 8, TPMNoLibraries},
+		{"system missing", "partial\n+firmware\n+driver\n-system\n+subsystem\n+libraries\n", 4, TPMNoSystem},
+		{"both missing: libraries first", "partial\n+firmware\n+driver\n-system\n+subsystem\n-libraries\n", 12, TPMNoLibraries},
+		{"driver, no firmware", "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1, TPMTrial},
+		{"driver, no firmware, no libraries", "partial\n-firmware\n+driver\n+system\n+subsystem\n-libraries\n", 9, TPMNoLibraries},
+		{"driver, no firmware, no system", "partial\n-firmware\n+driver\n-system\n+subsystem\n+libraries\n", 5, TPMNoSystem},
+		{"firmware, no driver", "partial\n+firmware\n-driver\n+system\n+subsystem\n+libraries\n", 2, TPMUnusable},
+		{"all found but the device", "partial\n+firmware\n+driver\n+system\n-subsystem\n+libraries\n", 16, TPMUnusable},
+		{"partial with nothing found", "partial\n-firmware\n-driver\n", 3, TPMUnreadable},
+		{"partial, exit 0", "partial\n+firmware\n+driver\n-libraries\n+system\n", 0, TPMUnreadable},
+		{"partial, libraries line missing", "partial\n+firmware\n+driver\n+system\n", 1, TPMUnreadable},
+		{"partial, driver line missing", "partial\n+firmware\n+system\n+libraries\n", 1, TPMUnreadable},
+		{"empty", "", 1, TPMUnreadable},
+		{"only blank lines", "\n\n", 1, TPMUnreadable},
+		{"unknown first line", "maybe\n+firmware\n+driver\n", 1, TPMUnreadable},
+		{"first line in capitals", "YES\n", 0, TPMUnreadable},
+		{"the first line has more", "yes please\n", 0, TPMUnreadable},
+		{"a line without a sign", "partial\nfirmware\n+driver\n", 1, TPMUnreadable},
+		{"a bare sign", "partial\n+\n+driver\n", 1, TPMUnreadable},
+		{"a repeated name", "partial\n-firmware\n+firmware\n+driver\n", 1, TPMUnreadable},
+		{"a message instead", "Failed to determine whether a TPM2 is present.\n", 1, TPMUnreadable},
+		{"a blank line in the middle", "partial\n+firmware\n\n+driver\n+system\n+libraries\n", 1, TPMUnreadable},
+	}
+	for _, c := range tests {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ClassifyHasTPM2(c.out, c.exit); got != c.want {
+				t.Errorf("%v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func fail() error { return errors.New("nope") }
+func ok() error   { return nil }
+
+func TestDecideInstall(t *testing.T) {
+	tests := []struct {
+		name  string
+		k     Kind
+		noTPM bool
+		trial func() error
+		mode  Mode
+		stop  string // "" means none
+	}{
+		{"usable", TPMUsable, false, nil, ModeTPM, ""},
+		{"usable, --no-tpm refused", TPMUsable, true, nil, 0, TextNoTPMWithTPM},
+		{"none stops", TPMNone, false, nil, 0, TextNoTPM},
+		{"none, --no-tpm", TPMNone, true, nil, ModeHost, ""},
+		{"trial ok", TPMTrial, false, ok, ModeTPM, ""},
+		{"trial ok, --no-tpm refused", TPMTrial, true, ok, 0, TextNoTPMWithTPM},
+		{"trial fails stops", TPMTrial, false, fail, 0, TextNoTPM},
+		{"trial fails, --no-tpm", TPMTrial, true, fail, ModeHost, ""},
+		{"libraries", TPMNoLibraries, false, nil, 0, TextNoLibraries},
+		{"libraries, --no-tpm refused", TPMNoLibraries, true, nil, 0, TextNoLibraries},
+		{"system", TPMNoSystem, false, nil, 0, TextNoSystem},
+		{"system, --no-tpm refused", TPMNoSystem, true, nil, 0, TextNoSystem},
+		{"unusable, --no-tpm refused", TPMUnusable, true, nil, 0, TextUnusable},
+		{"unreadable stops", TPMUnreadable, false, nil, 0, TextUnreadable},
+		{"unreadable, --no-tpm still stops", TPMUnreadable, true, nil, 0, TextUnreadable},
+	}
+	for _, c := range tests {
+		t.Run(c.name, func(t *testing.T) {
+			v := DecideInstall(c.k, c.noTPM, c.trial)
+			if v.Stop != c.stop || (c.stop == "" && v.Mode != c.mode) {
+				t.Errorf("%+v, want mode %v stop %q", v, c.mode, c.stop)
+			}
+		})
+	}
+	// The trial runs only for TPMTrial.
+	for _, k := range []Kind{TPMUsable, TPMNone, TPMNoLibraries, TPMNoSystem, TPMUnusable, TPMUnreadable} {
+		DecideInstall(k, false, func() error { t.Errorf("trial for %v", k); return nil })
+	}
+}
+
+func TestDecidePair(t *testing.T) {
+	tests := []struct {
+		name        string
+		noTPM       bool
+		k           Kind
+		trial       func() error
+		mode        Mode
+		stop        string
+		mustNotCall bool
+	}{
+		{"installed with a TPM, usable", false, TPMUsable, nil, ModeTPM, "", false},
+		{"installed with a TPM, gone", false, TPMNone, nil, 0, TextTPMGone, false},
+		{"installed with a TPM, trial ok", false, TPMTrial, ok, ModeTPM, "", false},
+		{"installed with a TPM, trial fails", false, TPMTrial, fail, 0, TextTPMGone, false},
+		{"installed with a TPM, libraries gone", false, TPMNoLibraries, nil, 0, TextNoLibraries, false},
+		{"installed with a TPM, unreadable", false, TPMUnreadable, nil, 0, TextUnreadable, false},
+		{"installed with --no-tpm, none", true, TPMNone, nil, ModeHost, "", true},
+		{"installed with --no-tpm, a TPM appeared", true, TPMUsable, nil, ModeHost, "", true},
+	}
+	for _, c := range tests {
+		t.Run(c.name, func(t *testing.T) {
+			v := DecidePair(c.noTPM, c.k, c.trial)
+			if v.Stop != c.stop || (c.stop == "" && v.Mode != c.mode) {
+				t.Errorf("%+v, want mode %v stop %q", v, c.mode, c.stop)
+			}
+		})
+	}
+}
