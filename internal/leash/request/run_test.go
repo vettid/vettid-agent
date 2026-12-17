@@ -3,6 +3,7 @@ package request
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/vaultconn"
 )
@@ -62,6 +64,10 @@ func TestRunSendsAndParses(t *testing.T) {
 	}
 	j, _ := json.Marshal(out.Result.Run)
 	noSecretIn(t, "JSON", string(j))
+	// Nor as encoding/json writes a []byte: base64.
+	if b64 := base64.StdEncoding.EncodeToString(v); strings.Contains(string(j), b64) || strings.Contains(string(j), b64[:len(b64)-4]) {
+		t.Errorf("the JSON form holds the value in base64: %s", j)
+	}
 	var lb bytes.Buffer
 	slog.New(slog.NewTextHandler(&lb, nil)).Info("x", "res", *out.Result)
 	noSecretIn(t, "slog", lb.String())
@@ -354,6 +360,7 @@ func TestAnswerTypeChecked(t *testing.T) {
 		{Type: "item.run", OK: true, Body: json.RawMessage(runBody(`"` + secret + `"`))},
 		{Type: "", OK: true, Body: json.RawMessage(runBody(`"` + secret + `"`))},
 		{Type: "agent.request.x", ErrorCode: "forbidden"},
+		{Type: "agent.request.x", ErrorCode: "env_not_allowed", Body: json.RawMessage(`{"names":["` + secret + `"]}`)},
 	} {
 		body := resp.Body
 		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return resp, nil }, nil)
@@ -404,5 +411,85 @@ func TestDecodeValue(t *testing.T) {
 		}
 		b.WriteByte('"')
 		check(b.String())
+	}
+}
+
+// TestRunReferredValueZeroedOnArrival: a run referred to the phone whose
+// tool call returned pending is not started by this build: its value,
+// when the approval brings it, is zeroed as it arrives (the whole buffer
+// it was decoded into), and Status answers run_not_started, with nothing
+// handed on. One never approved stays pending, then lapses as any
+// request does.
+func TestRunReferredValueZeroedOnArrival(t *testing.T) {
+	var bufs [][]byte
+	valueBuf = func(n int) []byte {
+		b := make([]byte, 0, n)
+		bufs = append(bufs, b[:n])
+		return b
+	}
+	t.Cleanup(func() { valueBuf = func(n int) []byte { return make([]byte, 0, n) } })
+	approve := make(chan struct{})
+	var e *env
+	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		waiting(e, id, time.Now().Add(2*time.Second))
+		<-approve
+		return ok(runBody(`"` + secret + `"`)), nil
+	}, nil)
+	out, err := e.c.Run(context.Background(), runReq())
+	if err != nil || !out.Pending || out.RequestID == "" {
+		t.Fatalf("Run: %+v, %v", out, err)
+	}
+	close(approve)
+	eventually(t, "the value's arrival", func() bool { return len(bufs) == 1 })
+	res, err := status(t, e, out.RequestID)
+	if !errors.Is(err, ErrRunNotStarted) || err.Error() != TextRunNotStarted || res != nil {
+		t.Fatalf("Status: %+v, %v", res, err)
+	}
+	if !bytes.Equal(bufs[0], make([]byte, len(bufs[0]))) {
+		t.Error("the value was not zeroed on arrival")
+	}
+	noSecretIn(t, "the log", e.log.String())
+
+	// Never approved: pending while held, then the hold lapses.
+	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		waiting(e, id, time.Now().Add(300*time.Millisecond))
+		time.Sleep(time.Second)
+		return nil, context.DeadlineExceeded
+	}, nil)
+	out, err = e.c.Run(context.Background(), runReq())
+	if err != nil || !out.Pending {
+		t.Fatalf("Run, never approved: %+v, %v", out, err)
+	}
+	if o, err := e.c.Status(context.Background(), out.RequestID); err != nil || !o.Pending {
+		t.Fatalf("Status while held: %+v, %v", o, err)
+	}
+	if res, err := status(t, e, out.RequestID); err == nil || errors.Is(err, ErrRunNotStarted) {
+		t.Fatalf("Status after the hold: %+v, %v", res, err)
+	}
+}
+
+// TestRunAnsweredInTimeHandedOn: a run whose value comes within the tool
+// call's wait is handed to the caller, not zeroed.
+func TestRunAnsweredInTimeHandedOn(t *testing.T) {
+	var e *env
+	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		waiting(e, id, time.Now().Add(2*time.Second))
+		return ok(runBody(`"` + secret + `"`)), nil
+	}, nil)
+	out, err := e.c.Run(context.Background(), runReq())
+	if err != nil || out.Pending || out.Result == nil || string(out.Result.Run.Value) != secret {
+		t.Fatalf("Run: %+v, %v", out, err)
+	}
+	out.Result.Wipe()
+}
+
+// TestRunWipeClearsCapacity: Wipe clears the value's whole buffer, past
+// its length.
+func TestRunWipeClearsCapacity(t *testing.T) {
+	buf := []byte("0123456789")
+	r := &Result{Op: OpRun, Run: &RunValue{Value: buf[:3]}}
+	r.Wipe()
+	if !bytes.Equal(buf, make([]byte, len(buf))) {
+		t.Errorf("after Wipe: %q", buf)
 	}
 }

@@ -1,9 +1,9 @@
 // Package request makes the agent's LEASH requests to the vault
 // (AGENT-PLAN §2 AG5, AG9, §4.1, §4.4, §6 A3.2; VAULT-MESSAGING §6.8,
 // §8.1, §8.2, §8.6, §10.11): agent.request with op `catalog`,
-// `item.get` and `item.use`, for the MCP tools of A3.3
-// (leash.list_available, leash.request_secret, leash.execute_action and
-// leash.check_status).
+// `item.get`, `item.use` and `item.run`, for the MCP tools
+// (leash.list_available, leash.request_secret, leash.execute_action,
+// leash.run_with_secret and leash.check_status).
 //
 // A request runs in a goroutine of its own. The tool call that made it
 // waits up to Options.Wait (AG9: 20 s) and then returns a pending
@@ -163,7 +163,15 @@ var (
 	ErrRefused     = &Error{Code: "refused", Text: vaultconn.TextRefused}
 	ErrSuperseded  = &Error{Code: "superseded", Text: TextSuperseded}
 	ErrWithheld    = &Error{Code: "withheld", Text: TextWithheld}
+	// ErrRunNotStarted is a run approved after its tool call returned
+	// pending: this build cannot start it then (A3.8b part 4 will), so
+	// its value is zeroed on arrival and nothing is run (chosen; not in
+	// the spec).
+	ErrRunNotStarted = &Error{Code: "run_not_started", Text: TextRunNotStarted}
 )
+
+// TextRunNotStarted answers ErrRunNotStarted (chosen; not in the spec).
+const TextRunNotStarted = "Your phone approved the run, but this version of the connector cannot start a run after an approval yet. Nothing was run."
 
 // Conn is what this package uses of *vaultconn.Conn.
 type Conn interface {
@@ -306,7 +314,9 @@ func (r *Result) Wipe() {
 		clear(r.Use.Result)
 	}
 	if r.Run != nil {
-		clear(r.Run.Value)
+		// The whole buffer, not only the value: it was allocated for the
+		// most the value could take (decodeValue).
+		clear(r.Run.Value[:cap(r.Run.Value)])
 	}
 }
 
@@ -1110,6 +1120,14 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(e.body)
+	if e.handed && e.op == OpRun && res != nil {
+		// A run's value that arrives once its tool call returned pending
+		// has no run to go to: zeroed now, never kept for Status
+		// (ErrRunNotStarted).
+		res.Wipe()
+		res, err = nil, ErrRunNotStarted
+		c.log.Warn("agent.request: a run approved after its tool call ended was not started", "id", e.id)
+	}
 	e.done, e.res, e.err = true, res, err
 	if finishHook != nil {
 		finishHook()

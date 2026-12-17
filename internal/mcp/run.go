@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/leash/request"
 )
 
 // runNameSchema is the rule for a variable's name (AGENT-PLAN §4.9
@@ -49,10 +51,134 @@ var runWithSecretDef = toolDef{
 	Annotations: annotations{Title: "Run a program with a field's value", OpenWorldHint: true},
 }
 
-// runWithSecret answers leash.run_with_secret outside the service: runs
-// need the separate-account mode (AGENT-PLAN AG14, §4.9 "Only there"),
-// and a connector never runs a program in its own process. Nothing is
-// sent to the vault.
-func (s *Server) runWithSecret(context.Context, json.RawMessage) *toolOut {
-	return errorOut(SeparateAccountRequired(), time.Time{})
+// Runs runs a program with one field's value: the service's (AGENT-PLAN
+// §4.9 "Run", AG14). Run checks the call, asks the vault (item.run), runs
+// the program and returns its answer, which holds no value; or pending,
+// when the vault referred the run to the member's phone; or an error
+// (*request.Error, the vault's or the connector's own code and §11's
+// text). Run owns the value: it never reaches this package.
+type Runs interface {
+	Run(ctx context.Context, c RunCall) (*RunOutcome, error)
+}
+
+// RunCall is a leash.run_with_secret call, its arguments as the agent
+// gave them (checked for their types and the schema's bounds here, and
+// for the rest by Runs).
+type RunCall struct {
+	ItemID, FieldID string
+	Argv            []string
+	// Cwd is empty when absent; Name too, and Env is nil.
+	Cwd       string
+	How, Name string
+	Env       map[string]string
+	Timeout   time.Duration
+}
+
+// RunOutcome is a run's outcome: Pending (the vault referred it; the
+// request's id, as request.Outcome) or Answer.
+type RunOutcome struct {
+	Pending *request.Outcome
+	Answer  *RunAnswer
+}
+
+// RunAnswer is a run's answer (AGENT-PLAN §4.9 "The output"): Stdout and
+// Stderr already redacted and cut, as UTF-8.
+type RunAnswer struct {
+	// Exited says the program exited by itself, with ExitCode.
+	Exited    bool
+	ExitCode  uint32
+	TimedOut  bool
+	Stdout    []byte
+	Stderr    []byte
+	Truncated bool
+	Redacted  int
+}
+
+// The bounds of timeout_seconds (AGENT-PLAN §4.9 "The process").
+const (
+	MinRunTimeout     = 1
+	MaxRunTimeout     = 600
+	DefaultRunTimeout = 60
+)
+
+// runWithSecret answers leash.run_with_secret. Without Runs (outside the
+// service: runs need the separate-account mode, AGENT-PLAN AG14, §4.9
+// "Only there") every call answers separate_account_required, and nothing
+// is sent to the vault: a connector never runs a program in its own
+// process. With Runs, the call is checked here for its types and the
+// schema's bounds, and run; its answer is collected here, in this call,
+// never through leash.check_status.
+func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolOut {
+	if s.o.Runs == nil {
+		return errorOut(SeparateAccountRequired(), time.Time{})
+	}
+	var a struct {
+		ItemID         *string            `json:"item_id"`
+		FieldID        *string            `json:"field_id"`
+		Argv           *[]string          `json:"argv"`
+		Cwd            *string            `json:"cwd"`
+		How            *string            `json:"how"`
+		Name           *string            `json:"name"`
+		Env            *map[string]string `json:"env"`
+		TimeoutSeconds *int               `json:"timeout_seconds"`
+	}
+	if !decodeArgs(args, &a, "item_id", "field_id", "argv", "cwd", "how", "name", "env", "timeout_seconds") ||
+		a.ItemID == nil || a.FieldID == nil || a.Argv == nil || a.How == nil {
+		return badArguments()
+	}
+	c := RunCall{ItemID: *a.ItemID, FieldID: *a.FieldID, Argv: *a.Argv, How: *a.How,
+		Timeout: DefaultRunTimeout * time.Second}
+	if a.Cwd != nil {
+		c.Cwd = *a.Cwd
+	}
+	if a.Name != nil {
+		c.Name = *a.Name
+	}
+	if a.Env != nil {
+		c.Env = *a.Env
+	}
+	if a.TimeoutSeconds != nil {
+		if *a.TimeoutSeconds < MinRunTimeout || *a.TimeoutSeconds > MaxRunTimeout {
+			return badArguments()
+		}
+		c.Timeout = time.Duration(*a.TimeoutSeconds) * time.Second
+	}
+	o, err := s.o.Runs.Run(ctx, c)
+	switch {
+	case err != nil:
+		return errorOut(err, s.o.Now())
+	case o == nil:
+		return errorOut(nil, s.o.Now())
+	case o.Pending != nil:
+		return pendingOut(o.Pending)
+	case o.Answer == nil:
+		return errorOut(nil, s.o.Now())
+	}
+	return runAnswerOut(o.Answer)
+}
+
+// runAnswerOut is a run's answer as the tool's result: {status: "ok",
+// exit_code, timed_out, stdout, stderr, truncated, redacted}. exit_code
+// is null when the program did not exit by itself (its time limit, or
+// the service's stop, ended it) (chosen; not in the spec, which has no
+// signal on Windows). It holds no value, so it is sent in both forms as
+// other results are (AGENT-PLAN §4.9 "The output").
+func runAnswerOut(a *RunAnswer) *toolOut {
+	var exit *uint32
+	if a.Exited {
+		exit = &a.ExitCode
+	}
+	body, err := json.Marshal(struct {
+		Status    string  `json:"status"`
+		ExitCode  *uint32 `json:"exit_code"`
+		TimedOut  bool    `json:"timed_out"`
+		Stdout    string  `json:"stdout"`
+		Stderr    string  `json:"stderr"`
+		Truncated bool    `json:"truncated"`
+		Redacted  int     `json:"redacted"`
+	}{"ok", exit, a.TimedOut, string(a.Stdout), string(a.Stderr), a.Truncated, a.Redacted})
+	if err != nil {
+		return errorOut(nil, time.Time{})
+	}
+	return &toolOut{body: body, logCode: "ok"}
 }

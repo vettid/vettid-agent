@@ -8,13 +8,13 @@ import (
 )
 
 // TestRunResultNotShown: a run's value is never written as a tool's
-// result. Until the service runs programs with it, a Result of item.run
-// that reaches the MCP layer (leash.check_status) is zeroed and answered
-// as an error.
+// result. A Result of item.run that reaches the MCP layer (through
+// leash.check_status, which the request client never allows) is zeroed
+// and answered run_not_started.
 func TestRunResultNotShown(t *testing.T) {
 	v := []byte("run-S3cret-value")
 	out := resultOut(&request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testItem, FieldID: "pw", Value: v}})
-	if !out.isError || bytes.Contains(out.body, []byte("S3cret")) {
+	if !out.isError || bytes.Contains(out.body, []byte("S3cret")) || !bytes.Contains(out.body, []byte(`"code":"run_not_started"`)) {
 		t.Errorf("answer %s (error %v)", out.body, out.isError)
 	}
 	if !bytes.Equal(v, make([]byte, len(v))) {

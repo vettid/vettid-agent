@@ -1,12 +1,18 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/leash/request"
 )
 
 const runArgs = `{"item_id":"` + testItem + `","field_id":"password","argv":["git","push"],"how":"env","name":"GH_TOKEN",` +
@@ -119,6 +125,12 @@ func TestSeparateAccountRequiredText(t *testing.T) {
 	}
 }
 
+func errorsAs(err error, target **request.Error) bool {
+	e, ok := err.(*request.Error)
+	*target = e
+	return ok
+}
+
 // TestRunSkipsBeforeCall: the local refusal runs no BeforeCall (which may
 // ask the vault, such as the hold's recheck); another tool's call does.
 func TestRunSkipsBeforeCall(t *testing.T) {
@@ -136,5 +148,159 @@ func TestRunSkipsBeforeCall(t *testing.T) {
 	s.toolCall(20, ToolConnectionInfo, `{}`)
 	if n := before.Load(); n != 1 {
 		t.Errorf("BeforeCall ran %d times after another tool's call, want 1", n)
+	}
+}
+
+// fakeRuns records the calls and answers with run.
+type fakeRuns struct {
+	mu    sync.Mutex
+	calls []RunCall
+	run   func(RunCall) (*RunOutcome, error)
+}
+
+func (f *fakeRuns) Run(_ context.Context, c RunCall) (*RunOutcome, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, c)
+	f.mu.Unlock()
+	return f.run(c)
+}
+
+func (f *fakeRuns) seen() []RunCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+func answered(a RunAnswer) func(RunCall) (*RunOutcome, error) {
+	return func(RunCall) (*RunOutcome, error) { return &RunOutcome{Answer: &a}, nil }
+}
+
+// TestRunInTheService: with Runs (the service, once it runs programs)
+// the tool is listed in AG13's order, it asks Runs with the call's
+// arguments (timeout_seconds 60 when absent), BeforeCall runs for it as
+// for every tool that asks the vault, and its answer is the run's, in
+// both forms: exit_code, null when the program did not exit by itself.
+func TestRunInTheService(t *testing.T) {
+	var before atomic.Int32
+	r := &fakeRuns{run: answered(RunAnswer{Exited: true, ExitCode: 3, Stdout: []byte("out [REDACTED]\n"), Stderr: []byte("é"),
+		Truncated: true, Redacted: 1})}
+	s := newSession(t, &fakeRequests{}, func(o *Options) {
+		o.InService, o.Runs = true, r
+		o.BeforeCall = func() { before.Add(1) }
+	})
+	s.init()
+	names, _ := listTools(t, s)
+	want := []string{ToolListAvailable, ToolExecuteAction, ToolRunWithSecret, ToolRequestSecret, ToolCheckStatus, ToolConnectionInfo}
+	if !slices.Equal(names, want) {
+		t.Fatalf("tools %v, want %v", names, want)
+	}
+	sc, isErr := s.toolCall(10, ToolRunWithSecret, runArgs)
+	if isErr || sc["status"] != "ok" || sc["exit_code"] != float64(3) || sc["timed_out"] != false || sc["stdout"] != "out [REDACTED]\n" ||
+		sc["stderr"] != "é" || sc["truncated"] != true || sc["redacted"] != float64(1) {
+		t.Fatalf("answer %v (error %v)", sc, isErr)
+	}
+	if n := before.Load(); n != 1 {
+		t.Errorf("BeforeCall ran %d times, want 1", n)
+	}
+	wantCall := RunCall{ItemID: testItem, FieldID: "password", Argv: []string{"git", "push"}, How: "env", Name: "GH_TOKEN",
+		Env: map[string]string{"GH_HOST": "example.com"}, Timeout: 30 * time.Second}
+	if got := r.seen(); len(got) != 1 || fmt.Sprint(got[0]) != fmt.Sprint(wantCall) {
+		t.Errorf("calls %+v, want %+v", got, wantCall)
+	}
+
+	// Defaults: no cwd, name or env; 60 s.
+	r.run = answered(RunAnswer{TimedOut: true})
+	sc, isErr = s.toolCall(11, ToolRunWithSecret, `{"item_id":"`+testItem+`","field_id":"pw","argv":["/usr/bin/x"],"how":"stdin","cwd":"/w"}`)
+	if isErr || sc["exit_code"] != nil || sc["timed_out"] != true || sc["stdout"] != "" || sc["redacted"] != float64(0) {
+		t.Fatalf("timed-out answer %v (error %v)", sc, isErr)
+	}
+	if _, has := sc["exit_code"]; !has {
+		t.Error("exit_code left out; want null")
+	}
+	got := r.seen()[1]
+	if got.Timeout != DefaultRunTimeout*time.Second || got.Cwd != "/w" || got.Name != "" || got.Env != nil || got.How != "stdin" {
+		t.Errorf("call %+v", got)
+	}
+}
+
+// TestRunInTheServicePendingAndErrors: a referred run answers pending,
+// with its request id; errors carry their code and text, with
+// env_not_allowed's names (always a list) and cwd_not_allowed's where.
+func TestRunInTheServicePendingAndErrors(t *testing.T) {
+	r := &fakeRuns{}
+	s := newSession(t, &fakeRequests{}, func(o *Options) { o.InService, o.Runs = true, r })
+	s.init()
+	r.run = func(RunCall) (*RunOutcome, error) {
+		return &RunOutcome{Pending: &request.Outcome{Pending: true, RequestID: "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", Waiting: true, Text: request.TextWaiting}}, nil
+	}
+	if sc, isErr := s.toolCall(1, ToolRunWithSecret, runArgs); isErr || sc["status"] != "pending" ||
+		sc["request_id"] != "01JB2Z6V9K3M4N5P6Q7R8S9XYZ" || sc["waiting_for_approval"] != true {
+		t.Fatalf("pending: %v (error %v)", sc, isErr)
+	}
+	for i, c := range []struct {
+		err  error
+		want map[string]any
+	}{
+		{&request.Error{Code: "env_not_allowed", Text: "t1", Names: []string{"NODE_OPTIONS"}}, map[string]any{"names": []any{"NODE_OPTIONS"}}},
+		{&request.Error{Code: "env_not_allowed", Text: "t2"}, map[string]any{"names": []any{}}},
+		{&request.Error{Code: "cwd_not_allowed", Text: "t3", Where: "input"}, map[string]any{"where": "input"}},
+		{&request.Error{Code: "rate_limited_local", Text: "t4"}, map[string]any{}},
+		{request.ErrProgramNotAllowed, map[string]any{}},
+	} {
+		r.run = func(RunCall) (*RunOutcome, error) { return nil, c.err }
+		sc, isErr := s.toolCall(10+i, ToolRunWithSecret, runArgs)
+		var re *request.Error
+		_ = errorsAs(c.err, &re)
+		if !isErr || sc["code"] != re.Code || sc["message"] != re.Text {
+			t.Errorf("%v: %v (error %v)", c.err, sc, isErr)
+		}
+		for _, k := range []string{"names", "where", "ways"} {
+			if fmt.Sprint(sc[k]) != fmt.Sprint(c.want[k]) {
+				t.Errorf("%v: %s = %v, want %v", c.err, k, sc[k], c.want[k])
+			}
+		}
+	}
+	for i, o := range []*RunOutcome{nil, {}} {
+		r.run = func(RunCall) (*RunOutcome, error) { return o, nil }
+		if sc, isErr := s.toolCall(20+i, ToolRunWithSecret, runArgs); !isErr || sc["code"] != "internal_error" {
+			t.Errorf("outcome %+v: %v", o, sc)
+		}
+	}
+}
+
+// TestRunInTheServiceBadArguments: a call whose arguments do not have the
+// schema's types or bounds is bad_request, and Runs is not asked.
+func TestRunInTheServiceBadArguments(t *testing.T) {
+	r := &fakeRuns{run: answered(RunAnswer{Exited: true})}
+	s := newSession(t, &fakeRequests{}, func(o *Options) { o.InService, o.Runs = true, r })
+	s.init()
+	base := `"item_id":"` + testItem + `","field_id":"pw","argv":["git"],"how":"stdin"`
+	for i, args := range []string{
+		`{}`,
+		`{"field_id":"pw","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":["git"]}`,
+		`{` + base + `,"timeout_seconds":0}`,
+		`{` + base + `,"timeout_seconds":601}`,
+		`{` + base + `,"timeout_seconds":1.5}`,
+		`{` + base + `,"argv2":1}`,
+		`{` + base + `,"Cwd":"/w"}`,
+		`{` + base + `,"cwd":null}`,
+		`{` + base + `,"env":{"A":1}}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":"git","how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":["git"],"how":"stdin","argv":["x"]}`,
+	} {
+		if sc, isErr := s.toolCall(i+1, ToolRunWithSecret, args); !isErr || sc["code"] != "bad_request" {
+			t.Errorf("%s: %v", args, sc)
+		}
+	}
+	for _, sec := range []int{1, 600} {
+		if sc, isErr := s.toolCall(100+sec, ToolRunWithSecret, `{`+base+`,"timeout_seconds":`+itoa(sec)+`}`); isErr {
+			t.Errorf("timeout %d: %v", sec, sc)
+		}
+	}
+	if got := r.seen(); len(got) != 2 || got[0].Timeout != time.Second || got[1].Timeout != 600*time.Second {
+		t.Errorf("Runs asked %+v; want only the two in bounds", got)
 	}
 }
