@@ -1,0 +1,140 @@
+//go:build !windows
+
+package main
+
+// The state folder's checks and wipe of `vettid-agent state-wipe`
+// (statewipe_linux.go), apart from the account checks so that they run
+// wherever the unprivileged tests do.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/state"
+)
+
+const (
+	wipeNone    = "state-wipe: none"
+	wipePresent = "state-wipe: present"
+	wipeWiped   = "state-wipe: wiped"
+)
+
+// wipeStateFolder checks and wipes (or, with check, looks at) the state
+// file and the temporary files of a write in dir, which must be a folder
+// owned by uid, mode 0700, reached without following a link at its last
+// element; every file must be a regular file with one link owned by uid
+// (AGENT-LINUX-RUNTIME §5, step 4; §13). Nothing is touched before every
+// file passed its checks, so a refusal leaves the folder as it was.
+func wipeStateFolder(dir string, uid uint32, check bool) (string, error) {
+	dfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return "", errors.New("the state folder is not a folder")
+		}
+		return "", fmt.Errorf("the state folder can't be opened: %w", err)
+	}
+	df := os.NewFile(uintptr(dfd), "state folder")
+	defer df.Close()
+	var dst unix.Stat_t
+	if err := unix.Fstat(dfd, &dst); err != nil {
+		return "", fmt.Errorf("the state folder can't be read: %w", err)
+	}
+	switch {
+	case dst.Mode&unix.S_IFMT != unix.S_IFDIR:
+		return "", errors.New("the state folder is not a folder")
+	case dst.Uid != uid:
+		return "", errors.New("the state folder is not this account's")
+	case dst.Mode&0o7777 != 0o700:
+		return "", errors.New("the state folder's mode is not 0700")
+	}
+	entries, err := df.ReadDir(-1)
+	if err != nil {
+		return "", fmt.Errorf("the state folder can't be listed: %w", err)
+	}
+	type held struct {
+		name string
+		f    *os.File
+	}
+	var files []held
+	defer func() {
+		for _, h := range files {
+			h.f.Close()
+		}
+	}()
+	for _, e := range entries {
+		n := e.Name()
+		if n != state.StateFileName && !state.IsTempName(n) {
+			continue
+		}
+		fd, err := unix.Openat(dfd, n, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, unix.ELOOP) {
+				return "", fmt.Errorf("%s is a link: refused, and nothing was changed", shown(n))
+			}
+			return "", fmt.Errorf("%s can't be opened (%v): refused, and nothing was changed", shown(n), err)
+		}
+		f := os.NewFile(uintptr(fd), n)
+		files = append(files, held{n, f})
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return "", fmt.Errorf("%s can't be read: %w", shown(n), err)
+		}
+		switch {
+		case st.Mode&unix.S_IFMT != unix.S_IFREG:
+			return "", fmt.Errorf("%s is not a regular file: refused, and nothing was changed", shown(n))
+		case st.Nlink != 1:
+			return "", fmt.Errorf("%s has more than one link: refused, and nothing was changed", shown(n))
+		case st.Uid != uid:
+			return "", fmt.Errorf("%s is not owned by this account: refused, and nothing was changed", shown(n))
+		}
+	}
+	if len(files) == 0 {
+		return wipeNone, nil
+	}
+	if check {
+		return wipePresent, nil
+	}
+	for _, h := range files {
+		if err := zeroFile(h.f); err != nil {
+			return "", fmt.Errorf("%s could not be overwritten: %w", shown(h.name), err)
+		}
+		if err := unix.Unlinkat(dfd, h.name, 0); err != nil {
+			return "", fmt.Errorf("%s could not be removed: %w", shown(h.name), err)
+		}
+	}
+	if err := df.Sync(); err != nil {
+		return "", fmt.Errorf("the state folder could not be synced: %w", err)
+	}
+	return wipeWiped, nil
+}
+
+func shown(n string) string {
+	if n == state.StateFileName {
+		return "the state file"
+	}
+	return "a temporary state file"
+}
+
+// zeroFile writes zeros over all of f and syncs it.
+func zeroFile(f *os.File) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	zeros := make([]byte, 64<<10)
+	for off, left := int64(0), st.Size(); left > 0; {
+		n := int64(len(zeros))
+		if left < n {
+			n = left
+		}
+		if _, err := f.WriteAt(zeros[:n], off); err != nil {
+			return err
+		}
+		off += n
+		left -= n
+	}
+	return f.Sync()
+}

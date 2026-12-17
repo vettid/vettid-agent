@@ -97,7 +97,10 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 	case drv == 0 || fw == 0:
 		return TPMUnreadable
 	case drv == '-' && fw == '-':
-		return TPMUnreadable // "partial" with nothing found
+		// "partial" because only the system or its libraries are there:
+		// no TPM (measured: Ubuntu 24.04 in a VM with no TPM prints
+		// partial, -firmware, -driver, +system, +subsystem, -libraries).
+		return TPMNone
 	case drv == '-':
 		return TPMUnusable // firmware only
 	}

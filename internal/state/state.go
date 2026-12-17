@@ -712,6 +712,12 @@ func (s *Store) removeFiles() []error {
 	return errs
 }
 
+// IsTempName reports whether name is the name of a temporary state file
+// (a write in progress, or one a crash left).
+func IsTempName(name string) bool {
+	return strings.HasPrefix(name, tempPrefix) && strings.HasSuffix(name, tempSuffix)
+}
+
 // hasTemps reports whether temporary state files are present.
 func (s *Store) hasTemps() bool {
 	entries, err := os.ReadDir(s.dir)
