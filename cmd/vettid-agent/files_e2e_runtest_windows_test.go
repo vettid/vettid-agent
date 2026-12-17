@@ -44,12 +44,12 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 		t.Error("the stand-in secret is in the test run's answer")
 	}
 	a := runAnswer(t, "a run with files", text, code)
-	t.Logf("a run with files: exit %d, output %q, files_err %q", a.Exit, a.Output, a.FilesErr)
-	if !a.Exited || a.Exit != 0 || !strings.Contains(a.Output, "handed-in-bytes") {
+	t.Logf("a run with files: exit %d, output %q, files_err %q", a.Exit, a.text(), a.FilesErr)
+	if !a.Exited || a.Exit != 0 || !strings.Contains(a.text(), "handed-in-bytes") {
 		t.Errorf("the run did not read its input: %+v", a)
 	}
-	if !strings.Contains(a.Output, "IN-UNCHANGED") || !strings.Contains(a.Output, "IN-NOT-ADDED") {
-		t.Errorf("work\\in is not read-only to the program: %q", a.Output)
+	if !strings.Contains(a.text(), "IN-UNCHANGED") || !strings.Contains(a.text(), "IN-NOT-ADDED") {
+		t.Errorf("work\\in is not read-only to the program: %q", a.text())
 	}
 	want := map[string]struct {
 		copied   bool
@@ -93,16 +93,16 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 		Outputs: []string{"a.txt", "b.txt", "j", "h.txt"},
 	})
 	a = runAnswer(t, "a run leaving links", text, code)
-	t.Logf("a run leaving links: output %q", a.Output)
-	if !strings.Contains(a.Output, `Hardlink created for out\b.txt`) || !strings.Contains(a.Output, `Junction created for out\j`) {
-		t.Errorf("the run could not make the hard link pair or the junction, so those cases are not tested: %q", a.Output)
+	t.Logf("a run leaving links: output %q", a.text())
+	if !strings.Contains(a.text(), `Hardlink created for out\b.txt`) || !strings.Contains(a.text(), `Junction created for out\j`) {
+		t.Errorf("the run could not make the hard link pair or the junction, so those cases are not tested: %q", a.text())
 	}
-	if strings.Contains(a.Output, "syntax of the command is incorrect") {
-		t.Errorf("a link command was not understood: %q", a.Output)
+	if strings.Contains(a.text(), "syntax of the command is incorrect") {
+		t.Errorf("a link command was not understood: %q", a.text())
 	}
-	stateLink := strings.Contains(a.Output, `Hardlink created for out\h.txt`)
-	if !stateLink && !strings.Contains(a.Output, "Access is denied") {
-		t.Errorf("the hard link to the state file was neither made nor refused for access: %q", a.Output)
+	stateLink := strings.Contains(a.text(), `Hardlink created for out\h.txt`)
+	if !stateLink && !strings.Contains(a.text(), "Access is denied") {
+		t.Errorf("the hard link to the state file was neither made nor refused for access: %q", a.text())
 	}
 	t.Logf("a hard link to the state file made by the runner: %v", stateLink)
 	for _, o := range a.Outputs {
@@ -138,8 +138,8 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 		Outputs: []string{"passwords", "other"},
 	})
 	a = runAnswer(t, "a run turning work\\out into a mount point", text, code)
-	t.Logf("work\\out turned into a mount point by the runner: output %q", a.Output)
-	if !strings.Contains(a.Output, "REPARSE-SET") {
+	t.Logf("work\\out turned into a mount point by the runner: output %q", a.text())
+	if !strings.Contains(a.text(), "REPARSE-SET") {
 		t.Errorf("the runner did not make work\\out a mount point, so the case is not tested: %+v", a)
 	}
 	if len(a.Outputs) != 2 {

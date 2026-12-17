@@ -437,6 +437,46 @@ func TestCheckRunEnv(t *testing.T) {
 	sort.Strings(names)
 }
 
+// The separate-account mode's run variables: names as CheckRunEnv checks
+// them, each once, and values bounded with no NUL. No error holds a value.
+func TestCheckRunVars(t *testing.T) {
+	const val = "value-not-for-errors"
+	if err := CheckRunVars([]Var{{"NODE_ENV", "production"}, {"MY_VAR", ""}, {"LONG", strings.Repeat("v", MaxEnvValueLen)}}); err != nil {
+		t.Errorf("good: %v", err)
+	}
+	dup := "MY_VAR"
+	if runtime.GOOS == "windows" {
+		dup = "my_var"
+	}
+	for name, vars := range map[string][]Var{
+		"a refused name":     {{"LD_PRELOAD", val}},
+		"PATH":               {{"PATH", val}},
+		"named twice":        {{"MY_VAR", val}, {dup, val}},
+		"a value too long":   {{"MY_VAR", val + strings.Repeat("v", MaxEnvValueLen)}},
+		"a NUL in the value": {{"MY_VAR", val + string(rune(0))}},
+	} {
+		err := CheckRunVars(vars)
+		if name == "named twice" && runtime.GOOS != "windows" {
+			// Names differ in case: two variables on POSIX.
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if strings.Contains(err.Error(), val) {
+			t.Errorf("%s: the error shows the value: %v", name, err)
+		}
+	}
+	many := make([]Var, MaxRunEnvNames+1)
+	for i := range many {
+		many[i] = Var{"V" + string(rune('A'+i%26)) + string(rune('A'+i/26)), "x"}
+	}
+	if err := CheckRunVars(many); err == nil {
+		t.Error("33 accepted")
+	}
+}
+
 // Owner decision 2026-11-05: a --run-path the connector's own user can
 // change (the directory, or a parent) is refused, with the reason.
 func TestCheckRunPathsRefusesWritable(t *testing.T) {

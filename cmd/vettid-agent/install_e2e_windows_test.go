@@ -70,12 +70,22 @@ func TestInstallEndToEnd(t *testing.T) {
 	installSrc := stageAdminOnly(t, src)
 	installProgram = func() (string, error) { return filepath.Join(installSrc, "vettid-agent.exe"), nil }
 
-	rc, out, errOut := runAs(t, nil, "install", "--name", n, "--member", member.name, "--yes")
+	// A run path and a run variable: the service started at the hand-over
+	// reads and checks them, so a refused one fails the install.
+	win, err := windows.GetSystemWindowsDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, out, errOut := runAs(t, nil, "install", "--name", n, "--member", member.name, "--yes",
+		"--run-path", filepath.Join(win, "System32"), "--run-env", "VETTID_E2E="+e2eSetting)
 	t.Cleanup(func() { uninstallForTest(t, n) })
 	if rc != 0 {
 		t.Fatalf("install: exit %d\nstdout %s\nstderr %s", rc, out, errOut)
 	}
 	t.Logf("install said:\n%s", out)
+	if strings.Contains(out+errOut, e2eSetting) || !strings.Contains(out, "the run variables VETTID_E2E (values not shown)") {
+		t.Errorf("install's output on the run configuration: %q", out)
+	}
 	if !strings.Contains(out, member.sid.String()) {
 		t.Errorf("the output doesn't name the member's SID: %q", out)
 	}
@@ -186,6 +196,17 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("the configuration: %+v, %v", c, err)
 		}
 		cfg, _ := channel.ConfigPath(n)
+		// The run configuration: Administrators and SYSTEM change it, and
+		// only the service's account reads it; not the member, not Users.
+		rc, err := channel.ReadRunConfig(n)
+		if err != nil || len(rc.RunPath) != 1 || len(rc.RunEnv) != 1 || rc.RunEnv[0].Name != "VETTID_E2E" || rc.RunEnv[0].Value != e2eSetting {
+			t.Errorf("the run configuration: %v, %v", rc.Names(), err)
+		}
+		rcPath, _ := channel.RunConfigPath(n)
+		rsd, err := windows.GetNamedSecurityInfo(rcPath, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+		if err != nil || rsd.String() != "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;"+svcSID+")" {
+			t.Errorf("the run configuration's access: %v, %v", rsd, err)
+		}
 		// The configuration: the member and the service's account read
 		// it; Users have no entry.
 		csd, err := windows.GetNamedSecurityInfo(cfg, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
@@ -380,6 +401,20 @@ func TestInstallEndToEnd(t *testing.T) {
 				t.Errorf("status lacks %q: exit %d\nstdout %s\nstderr %s", want, rc, sout, serr)
 			}
 		}
+		// The run configuration's line goes to an elevated administrator
+		// only, proven as pair proves it: with User Account Control off,
+		// every process of the member's is elevated, so no one is shown it.
+		const runLine = "Run variables: VETTID_E2E (values not shown)."
+		if uac := channel.UACInForce(); strings.Contains(sout, runLine) != uac {
+			t.Errorf("status, User Account Control in force %v: the run line shown %v\n%s", uac, !uac, sout)
+		}
+		// The member is never shown it.
+		if _, mout, _ := runAs(t, member, "status", "--name", n); strings.Contains(mout, "Run variables:") || strings.Contains(mout, "Run path:") {
+			t.Errorf("the member's status shows the run configuration: %s", mout)
+		}
+		if strings.Contains(sout+serr, e2eSetting) {
+			t.Errorf("status shows the run variable's value: %s", sout)
+		}
 		if strings.Contains(sout, "is not as installed") {
 			t.Errorf("status: %s", sout)
 		}
@@ -413,6 +448,38 @@ func TestInstallEndToEnd(t *testing.T) {
 		}
 	})
 
+	// A run configuration that someone other than the service may read
+	// refuses the start, with its code; the status names the cause. Its
+	// list is put back after.
+	t.Run("a refused run configuration refuses the start", func(t *testing.T) {
+		rcPath, _ := channel.RunConfigPath(n)
+		stopService(t, s)
+		installed := "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;" + svcSID + ")"
+		setSecurity(t, rcPath, installed+"(A;;FR;;;BU)")
+		defer setSecurity(t, rcPath, installed)
+		if err := s.Start(); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		var st svc.Status
+		for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+			var err error
+			if st, err = s.Query(); err != nil {
+				t.Fatal(err)
+			}
+			if st.State == svc.Stopped {
+				break
+			}
+		}
+		if st.State != svc.Stopped || st.Win32ExitCode != uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) || st.ServiceSpecificExitCode != codeRunConfig {
+			t.Fatalf("state %d, exit %d (service %d), want stopped with code %d", st.State, st.Win32ExitCode, st.ServiceSpecificExitCode, codeRunConfig)
+		}
+		rc, _, errOut := runAs(t, nil, "status", "--name", n)
+		if rc != 1 || !strings.Contains(errOut, serviceRefusalText(codeRunConfig)) || strings.Contains(errOut, e2eSetting) {
+			t.Fatalf("status: exit %d, stderr %q", rc, errOut)
+		}
+		t.Logf("status, the run configuration refused: %s", errOut)
+	})
+
 	// A first start that fails (the program is not a service) is undone
 	// with the rest: no service, run account, configuration or program
 	// folder is left.
@@ -440,8 +507,9 @@ func TestInstallEndToEnd(t *testing.T) {
 			}
 		}
 		cfg, _ := channel.ConfigPath(nn)
+		rcPath, _ := channel.RunConfigPath(nn)
 		pf, _ := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
-		for _, p := range []string{cfg, filepath.Join(pf, "VettID", nn)} {
+		for _, p := range []string{cfg, rcPath, filepath.Join(pf, "VettID", nn)} {
 			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("%s: %v", p, err)
 			}
@@ -852,7 +920,8 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("the event source is left: %s", out)
 		}
 		cfg, _ := channel.ConfigPath(n)
-		gone := []string{cfg, dir, filepath.Join(filepath.Dir(cfg), n), pairLink, forgetLink}
+		rcPath, _ := channel.RunConfigPath(n)
+		gone := []string{cfg, rcPath, dir, filepath.Join(filepath.Dir(cfg), n), pairLink, forgetLink}
 		if !profileLeft {
 			if out, err := exec.Command("reg", "query", `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+svcSID).CombinedOutput(); err == nil {
 				t.Errorf("the service account's profile is left, and uninstall did not say so: %s", out)
@@ -906,6 +975,10 @@ func requiredPrivileges(t *testing.T, h windows.Handle) []string {
 // service (its LSA grant first), the event source, the configuration
 // file, the program folder, the service's entry on the agent folder, its
 // state folder, its account's profile and the two run accounts. Each failure is reported.
+// e2eSetting is the run variable's value in the install test: it is
+// never printed.
+const e2eSetting = "e2e-setting-value"
+
 func uninstallForTest(t *testing.T, n string) {
 	name := channel.ServiceName(n)
 	svcSID := channel.ServiceSID(name)
@@ -949,6 +1022,11 @@ func uninstallForTest(t *testing.T, n string) {
 		t.Logf("the event source: %v: %s", err, out)
 	}
 	cfg, _ := channel.ConfigPath(n)
+	if rcPath, _ := channel.RunConfigPath(n); rcPath != "" {
+		if err := os.Remove(rcPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the run configuration: %v", err)
+		}
+	}
 	if err := os.Remove(cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the configuration file: %v", err)
 	}

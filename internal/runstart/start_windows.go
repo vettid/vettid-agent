@@ -215,9 +215,10 @@ func (e *Error) Finish() error {
 type Run struct {
 	// PID is the program's process id.
 	PID uint32
-	// Output is the program's standard output and error; read it to its
-	// end.
-	Output *os.File
+	// Stdout and Stderr are the program's standard output and error,
+	// each a pipe of its own; read both to their ends, at once (a program
+	// can block writing to the one not read).
+	Stdout, Stderr *os.File
 	// EntryName is the held entry's name, for status, or "".
 	EntryName string
 	// Logon is the run's logon SID, for the slot cleanup's removal of the
@@ -630,7 +631,7 @@ func (st *starter) start() (*Run, error) {
 		desktop: deskName, env: env,
 		procList:   fmt.Sprintf("D:P(A;;0x1fffff;;;%s)(A;;0x1fffff;;;SY)(A;;0x121001;;;%s)(A;;0x100000;;;OW)", st.logon, s.ServiceSID),
 		threadList: fmt.Sprintf("D:P(A;;0x1fffff;;;%s)(A;;0x1fffff;;;SY)(A;;0x100802;;;%s)(A;;0x100800;;;OW)", st.logon, s.ServiceSID),
-		job:        st.job, stdin: st.pipes.inR, stdout: st.pipes.outW,
+		job:        st.job, stdin: st.pipes.inR, stdout: st.pipes.outW, stderr: st.pipes.errW,
 	})
 	if pi.Process == 0 {
 		// No launcher: the record is cleared (by the cleanup, again if
@@ -659,6 +660,8 @@ func (st *starter) start() (*Run, error) {
 	st.pipes.inR = 0
 	windows.CloseHandle(st.pipes.outW)
 	st.pipes.outW = 0
+	windows.CloseHandle(st.pipes.errW)
+	st.pipes.errW = 0
 	// Step 7: the launcher in its job; the record cleared only then.
 	if in, err := isInJob(pi.Process, st.job); err != nil || !in {
 		return nil, refuse(StepLauncherJob, fmt.Errorf("IsProcessInJob: %v, %v", in, err))
@@ -914,13 +917,15 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	windows.CloseHandle(st.pipes.inW)
 	st.pipes.inW = 0
 	run := &Run{
-		PID: rep.PID, Output: os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)),
+		PID:       rep.PID,
+		Stdout:    os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)+"-stdout"),
+		Stderr:    os.NewFile(uintptr(st.pipes.errR), "run-"+strconv.Itoa(s.Slot)+"-stderr"),
 		EntryName: hf.EntryName(), Logon: st.logon, GoneAfter: st.goneAfter,
 		job: st.job, proc: proc, held: hf, checked: checked,
 		ws: st.ws, desk: st.desk,
 	}
 	// Handed to the Run.
-	st.pipes.outR, st.job, st.ws, st.desk, st.granted = 0, 0, 0, 0, false
+	st.pipes.outR, st.pipes.errR, st.job, st.ws, st.desk, st.granted = 0, 0, 0, 0, 0, false
 	st.proc, st.held = 0, nil
 	return run, nil
 }
