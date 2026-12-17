@@ -1,0 +1,631 @@
+//go:build linux
+
+package main
+
+// The connector's side of a run on Linux (AGENT-LINUX-RUNTIME §4, §7, §8;
+// AGENT-PLAN A5.6): the Linux counterpart of runs_windows.go. It resolves
+// and seals the program, builds the environment, hands the helper the
+// descriptors and the request, approves the folder the helper names, waits
+// for the end, and reads the output. It starts nothing itself: the helper
+// does, as the slot's runner.
+//
+// A service whose accounts are not kept apart refuses every run and proxy
+// here, before anything is resolved, sealed or sent (§4, "The accounts
+// check"). Inputs and outputs, `cwd` and the tool that asks for runs
+// (A3.8b) come with later parts: a run here uses work/ only.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/install"
+	runs "github.com/vettid/vettid-agent/internal/run"
+	"github.com/vettid/vettid-agent/internal/runhelper"
+)
+
+// answerKept is how long the service is held after a run's end
+// (AGENT-SEPARATE-ACCOUNT §5), as on Windows.
+const answerKept = 10 * time.Minute
+
+// maxRunOutput bounds the output a run's outcome keeps, and readerWait the
+// wait for the output's reader after the run's end (chosen; as Windows).
+const (
+	maxRunOutput = 1 << 20
+	readerWait   = 5 * time.Second
+)
+
+// holder is what holds the service up (the host's Hold and Release).
+type holder interface {
+	Hold()
+	Release()
+}
+
+// secretWay is how a run gets its secret (AGENT-PLAN §4.9).
+type secretWay int
+
+const (
+	wayNone secretWay = iota
+	wayEnv
+	wayFile
+	wayStdin
+)
+
+// runRequest is one run asked of the connector.
+type runRequest struct {
+	Argv0  string   // the program: a path or a bare name
+	Args   []string // argv[1:]
+	Pinned string   // the catalog entry's pinned path, "" for none
+	Listed []string // the bound program's env allowlist
+	Env    []runs.Var
+	// The secret: its way, its variable (env, file) and its value, which
+	// the caller clears once the run has returned.
+	Way     secretWay
+	SecName string
+	Secret  []byte
+	Timeout time.Duration
+}
+
+// runOutcome is what a run came to, each part kept apart.
+type runOutcome struct {
+	Slot     int
+	Started  bool
+	Exited   bool
+	Exit     int
+	Signal   string
+	TimedOut bool
+	Stopped  bool
+	// Output is the program's standard output and error, at most
+	// maxRunOutput; Truncated says more was dropped.
+	Output    []byte
+	Truncated bool
+	// Err is why the run did not start or why it did not end well; a
+	// helper's `error` is a fixed text here, never its detail.
+	Err error
+	// Unclean is why the slot is out of use after the run (the helper's
+	// `ended`), "" when it is clean.
+	Unclean string
+}
+
+// linuxRuns is the connector's run starter.
+type linuxRuns struct {
+	n   string
+	cfg channel.ServiceConfig
+	acc *accountsState
+	log interface{ Warn(string, ...any) }
+
+	// Seams for tests.
+	connect func(ctx context.Context, n string) (*runhelper.Client, error)
+	resolve func(argv0, pinned string) (string, error)
+	prepare func(path string) (*runs.Program, error)
+	limit   func(n string) bool // the helper's units hit systemd's start limit
+
+	mu      sync.Mutex
+	client  *runhelper.Client
+	busy    [3]bool
+	out     [3]string // the helper's last word on a slot out of use
+	limited bool      // the last connection failed with the start limit hit
+}
+
+func newLinuxRuns(n string, cfg channel.ServiceConfig, acc *accountsState, log interface{ Warn(string, ...any) }) *linuxRuns {
+	return &linuxRuns{
+		n: n, cfg: cfg, acc: acc, log: log,
+		connect: runhelper.Connect,
+		resolve: func(argv0, pinned string) (string, error) { return runs.ResolvePinned(argv0, cfg.RunPath, pinned) },
+		limit:   startLimitHit,
+		prepare: func(p string) (*runs.Program, error) { return runs.Prepare(p, "") },
+	}
+}
+
+// errRunsRefused is the refusal of runs and proxies, with status's text.
+func (lr *linuxRuns) gate() error {
+	if err := lr.acc.RunsRefused(); err != nil {
+		return errors.New(textRunsRefused(err))
+	}
+	return nil
+}
+
+// Texts of the helper's slot and error codes (NEW; chosen; not in the
+// spec): they name what to fix and nothing of the request.
+const textSlotsBusy = "Both run slots are in use or out of use, so this run can't start now."
+
+var textHelperCodes = map[string]string{
+	runhelper.CodeBadRequest:     "the run helper did not accept the request",
+	runhelper.CodeBadDescriptors: "the run helper did not accept the program or the streams",
+	runhelper.CodeBadSlot:        "the run slot is busy",
+	runhelper.CodeBadRun:         "the run's id was not accepted",
+	runhelper.CodeCwdNotAllowed:  "the folder the run asked for can't be used",
+	runhelper.CodeMemberIsAdmin:  "the member is an administrator of this computer, so no run is made",
+	runhelper.CodeRunFailed:      "the run could not be made or started",
+	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
+	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
+	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
+	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
+}
+
+// textHelperLimit is said when systemd has stopped the helper's units for
+// being started too often (NEW text; chosen; not in the spec).
+const textHelperLimit = "The run helper was started too often in a short time, so systemd has stopped it. Tell your administrator: runs work again once it is cleared with `systemctl reset-failed` for the run helper's units."
+
+// startLimitHit says whether systemd has stopped the helper's service or
+// socket for being started too often: their Result reads start-limit-hit,
+// service-start-limit-hit or trigger-limit-hit. `systemctl show` answers
+// any user.
+func startLimitHit(n string) bool {
+	sc, ok := systemctlPath()
+	if !ok {
+		return false
+	}
+	for _, unit := range []string{install.RunHelperServiceUnit(n), install.RunHelperSocketUnit(n)} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, sc, "show", "--property=Result", "--value", "--", unit)
+		cmd.Env = []string{}
+		cmd.WaitDelay = 2 * time.Second
+		out, err := cmd.Output()
+		cancel()
+		if err == nil && strings.HasSuffix(strings.TrimSpace(string(out)), "limit-hit") {
+			return true
+		}
+	}
+	return false
+}
+
+// textSlotReason says why a slot is out of use, for status (NEW texts).
+func textSlotReason(reason string) string {
+	var parts []string
+	for _, r := range strings.Split(reason, ",") {
+		switch r {
+		case runhelper.ReasonProcess:
+			parts = append(parts, "a process of its run account could not be ended")
+		case runhelper.ReasonProcUID:
+			parts = append(parts, "a process of another program holds its run account's user id")
+		case runhelper.ReasonIPC:
+			parts = append(parts, "shared memory, a semaphore or a message queue of its run account is left")
+		case runhelper.ReasonFiles:
+			parts = append(parts, "a file of its run account is left in a temporary folder")
+		case runhelper.ReasonCrash:
+			parts = append(parts, "a crash report of its run account is left")
+		case runhelper.ReasonJobs:
+			parts = append(parts, "a scheduled job of its run account (cron, at or a user timer) is left")
+		case runhelper.ReasonKeys:
+			parts = append(parts, "a key in the kernel's keyrings of its run account could not be cleared (a keyring a run has locked is cleared only by restarting this computer)")
+		case runhelper.ReasonRunDir:
+			parts = append(parts, "the run's folder could not be removed")
+		case runhelper.ReasonCgroup:
+			parts = append(parts, "the run's cgroup could not be emptied and removed")
+		default:
+			parts = append(parts, "its cleanup could not be confirmed")
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// slotLines are what status adds about slots out of use, as the helper
+// last said (only a connection to the helper learns it, so a service that
+// has not asked for a run since it started has nothing to say).
+func (lr *linuxRuns) slotLines() []string {
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	var out []string
+	if lr.limited {
+		out = append(out, textHelperLimit)
+	}
+	for s := 1; s <= 2; s++ {
+		if lr.out[s] != "" {
+			out = append(out, fmt.Sprintf("Run slot %d is out of use: %s. Tell your administrator; the slot is used again once that is cleared.", s, textSlotReason(lr.out[s])))
+		}
+	}
+	return out
+}
+
+// helper returns the connection to the helper, a new one if there is none
+// or it has ended.
+func (lr *linuxRuns) helper(ctx context.Context) (*runhelper.Client, error) {
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	if lr.client != nil {
+		// A connection that has ended is replaced.
+		if lr.client.Alive() {
+			return lr.client, nil
+		}
+		lr.client = nil
+	}
+	c, err := lr.connect(ctx, lr.n)
+	if err != nil {
+		var se *runhelper.StartError
+		switch {
+		case errors.As(err, &se):
+			if text, ok := textHelperCodes[se.Code]; ok {
+				return nil, errors.New(strings.ToUpper(text[:1]) + text[1:] + ".")
+			}
+		case lr.limit(lr.n):
+			lr.limited = true
+			return nil, errors.New(textHelperLimit)
+		}
+		lr.limited = false
+		return nil, fmt.Errorf("the run helper can't be reached: %w", err)
+	}
+	lr.limited = false
+	lr.client = c
+	for s := 1; s <= 2; s++ {
+		lr.out[s] = c.SlotState(s)
+	}
+	return c, nil
+}
+
+// takeSlot picks a free slot: not busy here and not out of use.
+func (lr *linuxRuns) takeSlot() int {
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	for s := 1; s <= 2; s++ {
+		if !lr.busy[s] && lr.out[s] == "" {
+			lr.busy[s] = true
+			return s
+		}
+	}
+	return 0
+}
+
+func (lr *linuxRuns) giveSlot(s int) {
+	lr.mu.Lock()
+	lr.busy[s] = false
+	lr.mu.Unlock()
+}
+
+// startRun runs the request in a free slot: it holds the service from the
+// slot's taking until answerKept after the end.
+func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) (o runOutcome) {
+	// First of all: a service whose accounts are not kept apart refuses.
+	if err := lr.gate(); err != nil {
+		return runOutcome{Err: err}
+	}
+	path, err := lr.resolve(rq.Argv0, rq.Pinned)
+	if err != nil {
+		return runOutcome{Err: fmt.Errorf("the program: %w", err)}
+	}
+	prog, err := lr.prepare(path)
+	if err != nil {
+		return runOutcome{Err: fmt.Errorf("the program: %w", err)}
+	}
+	defer prog.Close()
+	cl, err := lr.helper(ctx)
+	if err != nil {
+		return runOutcome{Err: err}
+	}
+	slot := lr.takeSlot()
+	if slot == 0 {
+		return runOutcome{Err: errors.New(textSlotsBusy)}
+	}
+	defer lr.giveSlot(slot)
+	o.Slot = slot
+	h.Hold()
+	defer time.AfterFunc(answerKept, h.Release)
+
+	id, err := runhelper.NewRunID()
+	if err != nil {
+		o.Err = err
+		return o
+	}
+	dir := filepath.Join(runhelper.RunRootPath(lr.n), runhelper.RunDirName(slot, id))
+	argv, env, err := lr.build(rq, path, dir, slot)
+	if err != nil {
+		o.Err = err
+		return o
+	}
+	// The descriptors: stdin (the null device, or a pipe for the secret),
+	// one pipe for the output (stdout and stderr), and a sealed memory
+	// file for a `file` secret.
+	var (
+		toClose []*os.File
+		req     = runhelper.Request{Run: id, Slot: slot, Argv: argv, Env: env, Program: prog.File()}
+	)
+	defer func() { closeFiles(toClose) }()
+	stdinW, err := lr.streams(&req, rq, &toClose)
+	if err != nil {
+		o.Err = err
+		return o
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		o.Err = errors.New("a pipe for the run's output can't be made")
+		return o
+	}
+	defer outR.Close()
+	toClose = append(toClose, outW)
+	req.Streams[1], req.Streams[2] = outW, outW
+	if rq.Way == wayFile {
+		sec, err := sealedSecret(rq.Secret)
+		if err != nil {
+			o.Err = err
+			return o
+		}
+		toClose = append(toClose, sec)
+		req.SecretFile, req.Secret = true, sec
+	}
+	run, err := cl.Start(req)
+	if err != nil {
+		o.Err = fmt.Errorf("the request could not be sent to the run helper: %w", err)
+		return o
+	}
+	defer run.Done()
+	// The helper has the descriptors now; the connector's copies of the
+	// write ends go, so the output's reader sees the end.
+	closeFiles(toClose)
+	toClose = nil
+	if stdinW != nil {
+		go func() {
+			_, _ = stdinW.Write(rq.Secret)
+			stdinW.Close()
+		}()
+	}
+	read := make(chan outputRead, 1)
+	go func() { read <- readOutput(outR) }()
+	lr.converse(ctx, run, dir, rq.Timeout, &o)
+	rd := awaitOutput(read, func() { outR.Close() }, readerWait)
+	o.Output, o.Truncated = rd.b, rd.truncated
+	lr.mu.Lock()
+	lr.out[slot] = o.Unclean
+	lr.mu.Unlock()
+	return o
+}
+
+// streams sets stdin: the null device, or the read end of a pipe the
+// secret is written to for the stdin way (the write end is returned).
+func (lr *linuxRuns) streams(req *runhelper.Request, rq runRequest, toClose *[]*os.File) (*os.File, error) {
+	if rq.Way != wayStdin {
+		nul, err := os.Open(os.DevNull)
+		if err != nil {
+			return nil, errors.New("the null device can't be opened")
+		}
+		*toClose = append(*toClose, nul)
+		req.Streams[0] = nul
+		return nil, nil
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, errors.New("a pipe for the secret can't be made")
+	}
+	*toClose = append(*toClose, r)
+	req.Streams[0] = r
+	return w, nil
+}
+
+// build makes the argv and the environment the helper passes on
+// unchanged: the minimal environment of AGENT-PLAN §4.9 with the run's
+// own HOME, TMPDIR, USER and LOGNAME (AGENT-LINUX-RUNTIME §7), the
+// operator's --run-env values from the configuration, the request's, and
+// the secret's variable.
+func (lr *linuxRuns) build(rq runRequest, program, dir string, slot int) (argv, env []string, err error) {
+	runner := channel.RunnerUser(lr.n, slot)
+	home, tmp := filepath.Join(dir, "home"), filepath.Join(dir, "tmp")
+	var names []string
+	for k := range lr.cfg.RunEnv {
+		names = append(names, k)
+	}
+	lookup := func(name string) (string, bool) {
+		switch name {
+		case "HOME":
+			return home, true
+		case "USER", "LOGNAME":
+			return runner, true
+		}
+		if v, ok := lr.cfg.RunEnv[name]; ok {
+			return v, true
+		}
+		return os.LookupEnv(name)
+	}
+	spec := runs.Spec{Tmp: tmp, RunPath: lr.cfg.RunPath, RunEnv: names, Listed: rq.Listed, Request: rq.Env}
+	if rq.Way == wayEnv || rq.Way == wayFile {
+		spec.SecretName = rq.SecName
+	}
+	env, err = runs.Env(spec, lookup)
+	if err != nil {
+		return nil, nil, err
+	}
+	// HOME, USER and LOGNAME are the run's, whatever the lookup was asked.
+	env = setEnv(env, "HOME", home)
+	env = setEnv(env, "USER", runner)
+	env = setEnv(env, "LOGNAME", runner)
+	switch rq.Way {
+	case wayEnv:
+		env = append(env, rq.SecName+"="+string(rq.Secret))
+	case wayFile:
+		env = append(env, rq.SecName+"="+filepath.Join(dir, "secret", "value"))
+	}
+	argv = append([]string{program}, rq.Args...)
+	if rq.Way == wayFile {
+		argv = runs.SubstituteSecretFile(argv, filepath.Join(dir, "secret", "value"))
+	}
+	return argv, env, nil
+}
+
+func setEnv(env []string, name, value string) []string {
+	for i, e := range env {
+		if strings.HasPrefix(e, name+"=") {
+			env[i] = name + "=" + value
+			return env
+		}
+	}
+	return append(env, name+"="+value)
+}
+
+// decider is the part of a run the connector answers the helper's folder
+// with.
+type decider interface {
+	Go(final string) error
+	Refuse() error
+}
+
+// approveCwd approves the folder the helper holds only when it is exactly
+// the run's own work/ folder; any other is refused and the run's error says
+// so.
+func approveCwd(run decider, final, expected string, o *runOutcome) {
+	if final == expected {
+		_ = run.Go(final)
+		return
+	}
+	_ = run.Refuse()
+	o.Err = errors.New(textHelperCodes[runhelper.CodeCwdNotAllowed])
+}
+
+// converse reads the helper's messages for the run until `ended`.
+func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir string, timeout time.Duration, o *runOutcome) {
+	var limit <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		limit = t.C
+	}
+	type next struct {
+		m   runhelper.Message
+		err error
+	}
+	msgs := make(chan next)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			m, err := run.Next(context.Background())
+			select {
+			case msgs <- next{m, err}:
+			case <-stop:
+				return
+			}
+			if err != nil || m.Type == runhelper.TypeEnded {
+				return
+			}
+		}
+	}()
+	terminated := false
+	expected := filepath.Join(dir, "work")
+	for {
+		select {
+		case <-limit:
+			limit = nil
+			o.TimedOut = true
+			_ = run.Terminate()
+			terminated = true
+		case <-ctx.Done():
+			if !terminated {
+				o.Stopped = true
+				_ = run.Terminate()
+				terminated = true
+			}
+			ctx = context.Background()
+		case n := <-msgs:
+			if n.err != nil {
+				if o.Err == nil {
+					o.Err = errors.New("the run helper's connection ended")
+				}
+				return
+			}
+			m := n.m
+			switch m.Type {
+			case runhelper.TypeAdmin:
+				// A result other than clear is followed by member_is_admin.
+			case runhelper.TypeCwd:
+				// The folder the helper holds must be the one this run's
+				// work/ is, as the descriptor says (§8).
+				approveCwd(run, m.Final, expected, o)
+			case runhelper.TypeStarted:
+				o.Started = true
+			case runhelper.TypeExited:
+				if c, ok := m.ExitCode(); ok {
+					o.Exited, o.Exit = true, c
+				}
+				o.Signal = m.Signal
+				if m.Signal != "" {
+					o.Exited = true
+				}
+			case runhelper.TypeOutputs:
+				_ = run.Collected()
+			case runhelper.TypeError:
+				if o.Err == nil {
+					text, ok := textHelperCodes[m.ErrorCode()]
+					if !ok {
+						text = "the run helper refused the run"
+					}
+					o.Err = errors.New(text)
+				}
+			case runhelper.TypeEnded:
+				if m.Clean != nil && !*m.Clean {
+					o.Unclean = m.Reason
+					if o.Unclean == "" {
+						o.Unclean = "unconfirmed"
+					}
+				}
+				return
+			}
+		}
+	}
+}
+
+func closeFiles(fs []*os.File) {
+	for _, f := range fs {
+		if f != nil {
+			f.Close()
+		}
+	}
+}
+
+// sealedSecret puts value in a sealed memory file, read only, for the
+// helper to write the `file` secret from.
+func sealedSecret(value []byte) (*os.File, error) {
+	fd, err := unix.MemfdCreate("vettid-secret", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		return nil, errors.New("a memory file for the secret can't be made")
+	}
+	w := os.NewFile(uintptr(fd), "secret")
+	defer w.Close()
+	if _, err := w.Write(value); err != nil {
+		return nil, errors.New("the secret can't be written")
+	}
+	if _, err := unix.FcntlInt(w.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_WRITE|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK|unix.F_SEAL_SEAL); err != nil {
+		return nil, errors.New("the secret's memory file can't be sealed")
+	}
+	ro, err := os.OpenFile(fmt.Sprintf("/proc/self/fd/%d", fd), os.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, errors.New("the secret's memory file can't be reopened")
+	}
+	return ro, nil
+}
+
+// outputRead is what a run's output came to.
+type outputRead struct {
+	b         []byte
+	truncated bool
+}
+
+// readOutput reads r to its end, keeping at most maxRunOutput: what comes
+// after it is read and dropped, and says truncated.
+func readOutput(r io.Reader) outputRead {
+	var buf strings.Builder
+	_, _ = io.Copy(&buf, io.LimitReader(r, maxRunOutput))
+	n, _ := io.Copy(io.Discard, r)
+	return outputRead{[]byte(buf.String()), n > 0}
+}
+
+// awaitOutput waits up to wait for the reader's result (done); past it,
+// cut closes the output under the reader, and what it had read so far is
+// kept, truncated.
+func awaitOutput(done <-chan outputRead, cut func(), wait time.Duration) outputRead {
+	select {
+	case rd := <-done:
+		return rd
+	case <-time.After(wait):
+		cut()
+		rd := <-done
+		rd.truncated = true
+		return rd
+	}
+}

@@ -48,21 +48,7 @@ func plainPath(string) error { return nil }
 // samePath compares two resolved paths exactly.
 func samePath(a, b string) bool { return a == b }
 
-// adminOnlyLevel is the separate-account rule for one level. It is built
-// for Windows only: nothing sets serviceRules here, and a walk that
-// reached this would refuse rather than pass.
-func adminOnlyLevel(dir string, _ bool) error {
-	return fmt.Errorf("can't be checked: the separate-account rule is built for Windows only")
-}
-
-// folderEntries is the separate-account check of a program's folder,
-// built for Windows only: it refuses rather than passes.
-func folderEntries(dir string) error {
-	return fmt.Errorf("the program's folder %s can't be checked: the separate-account rule is built for Windows only", dir)
-}
-
-// installEntries is the strict check of an install folder's files, built
-// for Windows only: it refuses rather than passes.
-func installEntries(dir string) error {
-	return fmt.Errorf("the folder %s can't be checked: the separate-account rule is built for Windows only", dir)
-}
+// UseServiceRules puts this package in the separate-account mode's rules
+// (serviceRules): the connector service calls it at start, before it
+// resolves a program or checks a --run-path folder (AGENT-PLAN §4.9).
+func UseServiceRules() { serviceRules.Store(true) }

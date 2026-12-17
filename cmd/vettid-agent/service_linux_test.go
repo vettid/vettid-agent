@@ -578,7 +578,7 @@ func TestRunsRefusedTexts(t *testing.T) {
 	for _, r := range []channel.Reason{channel.ReasonAccountMissing, channel.ReasonMemberIsRoot, channel.ReasonConnectorIsMember,
 		channel.ReasonRunnerIsMember, channel.ReasonRunnersNotApart, channel.ReasonConnectorAdmin, channel.ReasonRunnerAdmin,
 		channel.ReasonRunnerGrouped, channel.ReasonConnectorInMember, channel.ReasonMemberInConnector, channel.ReasonRunnerGroupShared,
-		channel.ReasonAccountAliased, channel.ReasonServiceGroups, channel.ReasonConnectorGroup} {
+		channel.ReasonAccountAliased, channel.ReasonServiceGroups, channel.ReasonConnectorGroup, channel.ReasonMemberGroup} {
 		text := textRunsRefused(&channel.AccountsError{Reason: r})
 		if !strings.HasPrefix(text, "Runs and proxies are off: ") || strings.Contains(text, string(r)) || strings.Contains(text, "its accounts are not kept apart") {
 			t.Errorf("%s: %q", r, text)

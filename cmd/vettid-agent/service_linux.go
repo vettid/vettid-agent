@@ -30,6 +30,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/protect"
+	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/state"
 	"github.com/vettid/vettid-agent/internal/syscred"
 )
@@ -152,6 +153,11 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 		logger.Error(refusalMessage(code, nil), "code", code)
 		return int(code)
 	}
+	// Runs and --run-path folders follow the separate-account rules from
+	// here on: a program passes only if no one but an administrator can
+	// change it, judged on its owner and mode (AGENT-PLAN §4.9). Set
+	// before anything can resolve a program.
+	runs.UseServiceRules()
 	cfg, err := p.readConfig(n)
 	if err != nil {
 		return fail(codeConfig)
@@ -179,6 +185,7 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 	if acc.err != nil {
 		logger.Warn("runs and proxies are refused", "code", acc.code())
 	}
+	lr := newLinuxRuns(n, cfg, acc, logger)
 	accept, closeListener, err := p.listen(n, cfg, logger)
 	switch {
 	case errors.Is(err, channel.ErrNotActivated):
@@ -196,7 +203,8 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 		NewProtector: key.New,
 		KeyLine:      key.Line,
 		KeyNotPaired: key.NotPaired,
-		SlotLines:    acc.lines,
+		SlotLines:    func() []string { return append(acc.lines(), lr.slotLines()...) },
+		runs:         lr,
 	}
 	if p.idleStop != 0 {
 		h.IdleStop = p.idleStop
