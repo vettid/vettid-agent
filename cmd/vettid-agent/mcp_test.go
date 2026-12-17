@@ -592,3 +592,71 @@ func TestMCPSignalUnreadStdoutFile(t *testing.T) {
 		t.Errorf("the write deadline did not end the write: %q", errOut)
 	}
 }
+
+// TestMCPRunAsksTheVaultNothing: leash.run_with_secret outside the
+// service is refused here, and while the vault is held (its vault.status
+// at start says so) the call does not recheck the hold either: the vault
+// receives nothing at all from it. The next call of another tool does
+// recheck: the vault was held, and a recheck was due.
+func TestMCPRunAsksTheVaultNothing(t *testing.T) {
+	v := newVault(t)
+	dir := pairedDir(t, v)
+	v.GrantListError = "owner_check_required"
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	withTestMCP(t, v, inR)
+	var errOut syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run([]string{"mcp", "--state-dir", dir}, outW, &errOut)
+		outW.Close()
+	}()
+	client := sdk.NewClient(&sdk.Implementation{Name: "vettid-agent-test", Version: "1"}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cs, err := client.Connect(ctx, &sdk.IOTransport{Reader: outR, Writer: inW}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := func() int { return strings.Count(strings.Join(v.Received(), ","), "vault.status") }
+	// The start's two vault.status (the connection's, the session check),
+	// each answered "held"; then time for their answers to be taken.
+	deadline := time.Now().Add(10 * time.Second)
+	for statuses() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("start not seen: %v", v.Received())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	before := len(v.Received())
+	args := map[string]any{"item_id": toolItem, "field_id": "password", "argv": []string{"git", "push"}, "how": "stdin"}
+	for range 3 {
+		sc, isErr := callTool(t, cs, "leash.run_with_secret", args)
+		if !isErr || sc["code"] != "separate_account_required" {
+			t.Fatalf("run: %v", sc)
+		}
+	}
+	// A recheck is sent from a goroutine at once: well within this.
+	time.Sleep(200 * time.Millisecond)
+	if after := v.Received(); len(after) != before {
+		t.Errorf("the vault received %v after the run calls", after[before:])
+	}
+	// Another tool's call rechecks the hold: one was due all along.
+	n := statuses()
+	callTool(t, cs, "leash.list_available", nil)
+	deadline = time.Now().Add(10 * time.Second)
+	for statuses() <= n {
+		if time.Now().After(deadline) {
+			t.Fatalf("no hold recheck after another tool's call: the test proves nothing\n%s", errOut.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = cs.Close()
+	inW.Close()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("mcp did not exit")
+	}
+}

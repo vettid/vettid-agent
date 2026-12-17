@@ -371,9 +371,13 @@ type outcome struct {
 	// the service through the start.
 	SentinelInheritable bool `json:"sentinel_inheritable,omitempty"`
 	// OutputGiven says Spec.Output was called; OutputsEnded that both of
-	// its readers ended after a refused start.
-	OutputGiven  bool `json:"output_given,omitempty"`
-	OutputsEnded bool `json:"outputs_ended,omitempty"`
+	// its readers ended after a refused start; OutputsClosed that the
+	// starter closed both files (fileClosed): a
+	// reader also ends at the program's end, so its end alone does not
+	// show the starter's close.
+	OutputGiven   bool `json:"output_given,omitempty"`
+	OutputsEnded  bool `json:"outputs_ended,omitempty"`
+	OutputsClosed bool `json:"outputs_closed,omitempty"`
 }
 
 // recHeld wraps the held folder: it counts the closes, and its link read
@@ -632,10 +636,12 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		}
 	}
 	given := make(chan struct{}, 2)
+	var givenFiles []*os.File
 	if sc.GiveOutput {
 		spec.Output = func(stdout, stderr *os.File) {
 			o.OutputGiven = true
-			for _, f := range []*os.File{stdout, stderr} {
+			givenFiles = []*os.File{stdout, stderr}
+			for _, f := range givenFiles {
 				go func() { _, _ = io.Copy(io.Discard, f); given <- struct{}{} }()
 			}
 		}
@@ -672,6 +678,19 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 				case <-given:
 				case <-time.After(10 * time.Second):
 					o.OutputsEnded = false
+				}
+			}
+			// The starter may close them from a goroutine: looked at, without
+			// closing them here, for up to 5 s.
+			o.OutputsClosed = len(givenFiles) == 2
+			for _, f := range givenFiles {
+				deadline := time.Now().Add(5 * time.Second)
+				for !fileClosed(f) {
+					if time.Now().After(deadline) {
+						o.OutputsClosed = false
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
 				}
 			}
 		}
@@ -1064,9 +1083,9 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 			t.Errorf("held at the resume %v, closes %d, link %v %#x; want held, closed once, the link read carried",
 				o.HeldAtResume, o.Closes, o.Link, o.Tag)
 		}
-		if sc.GiveOutput && (!o.OutputGiven || !o.OutputsEnded) {
-			t.Errorf("outputs given %v, readers ended %v; want both: the refused start closes what it gave",
-				o.OutputGiven, o.OutputsEnded)
+		if sc.GiveOutput && (!o.OutputGiven || !o.OutputsEnded || !o.OutputsClosed) {
+			t.Errorf("outputs given %v, readers ended %v, closed by the starter %v; want all: the refused start closes what it gave",
+				o.OutputGiven, o.OutputsEnded, o.OutputsClosed)
 		}
 		return
 	case "resume-2":
@@ -1168,4 +1187,11 @@ func removeService(t *testing.T, m *mgr.Mgr, s *mgr.Service, name, sid string) {
 			return
 		}
 	}
+}
+
+// fileClosed reports whether f has been closed, without closing it: its
+// handle can no longer be used (Control fails, "use of closed file").
+func fileClosed(f *os.File) bool {
+	rc, err := f.SyscallConn()
+	return err != nil || rc.Control(func(uintptr) {}) != nil
 }

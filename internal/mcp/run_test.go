@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -115,5 +116,25 @@ func TestSeparateAccountRequiredText(t *testing.T) {
 	}
 	if runtime.GOOS == "windows" && e.Text != TextSeparateAccountRequired || runtime.GOOS != "windows" && e.Text != TextSeparateAccountNotHere {
 		t.Errorf("%s: text %q", runtime.GOOS, e.Text)
+	}
+}
+
+// TestRunSkipsBeforeCall: the local refusal runs no BeforeCall (which may
+// ask the vault, such as the hold's recheck); another tool's call does.
+func TestRunSkipsBeforeCall(t *testing.T) {
+	var before atomic.Int32
+	s := newSession(t, &fakeRequests{}, func(o *Options) { o.BeforeCall = func() { before.Add(1) } })
+	s.init()
+	for i := range 3 {
+		if sc, isErr := s.toolCall(10+i, ToolRunWithSecret, runArgs); !isErr || sc["code"] != CodeSeparateAccountRequired {
+			t.Fatalf("run: %v", sc)
+		}
+	}
+	if n := before.Load(); n != 0 {
+		t.Errorf("BeforeCall ran %d times for the run tool", n)
+	}
+	s.toolCall(20, ToolConnectionInfo, `{}`)
+	if n := before.Load(); n != 1 {
+		t.Errorf("BeforeCall ran %d times after another tool's call, want 1", n)
 	}
 }

@@ -56,6 +56,10 @@ type tool struct {
 	// hide: the tool is left out of this server's tools (as if it did
 	// not exist).
 	hide bool
+	// local: the tool answers here and asks the vault nothing, so
+	// Options.BeforeCall (which may ask the vault, such as the hold's
+	// recheck) is not run for it.
+	local bool
 }
 
 // toolOut is a tool's result: body is its structured content (a JSON
@@ -133,9 +137,10 @@ func (s *Server) toolSet() []*tool {
 			run: s.executeAction,
 		},
 		{
-			def:  runWithSecretDef,
-			run:  s.runWithSecret,
-			hide: s.o.InService,
+			def:   runWithSecretDef,
+			run:   s.runWithSecret,
+			hide:  s.o.InService,
+			local: true,
 		},
 		{
 			def: toolDef{

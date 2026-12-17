@@ -395,26 +395,33 @@ func TestHostIdleRaceServesClient(t *testing.T) {
 }
 
 // Without a finished pairing, a stub gets every tool answered
-// not_paired, from the service.
+// not_paired, from the service, which lists the service's tools.
 func TestHostNotPaired(t *testing.T) {
 	th := startHost(t, time.Minute)
 	fc := th.connect(t, channel.OpMCP)
 	fc.waitAnswer(t)
 	_ = fc.SetDeadline(time.Now().Add(10 * time.Second))
-	go func() { _, _ = io.WriteString(fc, msgInit+"\n"+msgCall+"\n") }()
+	go func() { _, _ = io.WriteString(fc, msgInit+"\n"+msgList+"\n"+msgCall+"\n") }()
 	sc := bufio.NewScanner(fc)
+	sc.Buffer(nil, 1<<20)
 	var answers []map[string]any
-	for len(answers) < 2 && sc.Scan() {
+	for len(answers) < 3 && sc.Scan() {
 		var m map[string]any
 		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
 			t.Fatalf("not JSON: %q", sc.Text())
 		}
 		answers = append(answers, m)
 	}
-	if len(answers) != 2 {
+	if len(answers) != 3 {
 		t.Fatalf("answers %v (%v)", answers, sc.Err())
 	}
-	res := answers[1]["result"].(map[string]any)
+	// The service's tools: not leash.run_with_secret yet.
+	for _, tl := range answers[1]["result"].(map[string]any)["tools"].([]any) {
+		if tl.(map[string]any)["name"] == "leash.run_with_secret" {
+			t.Error("the not-paired service lists leash.run_with_secret")
+		}
+	}
+	res := answers[2]["result"].(map[string]any)
 	sc2 := res["structuredContent"].(map[string]any)
 	if res["isError"] != true || sc2["code"] != codeNotPaired || sc2["message"] != textNotPaired {
 		t.Fatalf("tool answer %v", res)
@@ -545,7 +552,7 @@ func TestHostDrainTakesClientsAgain(t *testing.T) {
 }
 
 // The decrypted record's device and grants are cleared once a stub's
-// session has ended.
+// session has ended. The session is the service's (InService).
 func TestHostClearsRecordAfterSession(t *testing.T) {
 	v := newVault(t)
 	dir := pairedDir(t, v)
@@ -558,6 +565,9 @@ func TestHostClearsRecordAfterSession(t *testing.T) {
 		runSessionFn: func(_ context.Context, s session) error {
 			rec = s.Record
 			device = rec.Device
+			if !s.InService {
+				t.Error("the service's session is not marked InService")
+			}
 			if len(device) == 0 || bytes.Count(device, []byte{0}) == len(device) {
 				t.Error("the session got no device")
 			}

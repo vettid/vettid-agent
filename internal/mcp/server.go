@@ -510,7 +510,7 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 
 // runTool runs the tool (the rate limit was applied by call).
 func (s *Server) runTool(ctx context.Context, t *tool, args json.RawMessage) *toolOut {
-	if s.o.BeforeCall != nil {
+	if s.o.BeforeCall != nil && !t.local {
 		s.o.BeforeCall()
 	}
 	return t.run(ctx, args)
