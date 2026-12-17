@@ -1,6 +1,7 @@
 package syscred
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -44,10 +45,17 @@ func (k Kind) String() string {
 	return [...]string{"usable", "none", "trial", "no-libraries", "no-system", "unusable", "incomplete", "unreadable"}[k]
 }
 
+// maxHasTPM2Output bounds the output that is read: the real one is a few
+// hundred bytes (chosen; not in the spec).
+const maxHasTPM2Output = 4096
+
 // ClassifyHasTPM2 reads `systemd-creds has-tpm2`'s standard output and
 // exit code. It fails closed: anything it can not read is TPMUnreadable,
 // never TPMNone.
 func ClassifyHasTPM2(stdout string, exit int) Kind {
+	if len(stdout) > maxHasTPM2Output {
+		return TPMUnreadable
+	}
 	lines := strings.Split(strings.ReplaceAll(stdout, "\r", ""), "\n")
 	// Blank lines at the end are the output's end; none in the middle.
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
@@ -81,6 +89,12 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 	case "yes":
 		if exit != 0 {
 			return TPMUnreadable
+		}
+		// A report that lacks a line it always has is cut short.
+		for _, name := range []string{"firmware", "driver", "system", "libraries"} {
+			if found[name] == 0 {
+				return TPMUnreadable
+			}
 		}
 		for _, name := range []string{"firmware", "driver", "system", "libraries", "subsystem", "device"} {
 			if found[name] == '-' {
@@ -176,6 +190,13 @@ const (
 	ModeHost
 )
 
+// ErrTrialSealFailed is what a trial seal's func returns when systemd-creds
+// ran and failed the seal: only that counts as the TPM not working. Any
+// other error (a missing tool, a timeout, no random bytes) says nothing
+// about the TPM, so the check stops with TextUnreadable (chosen; not in the
+// spec).
+var ErrTrialSealFailed = errors.New("the trial seal failed")
+
 // Verdict is what the check decided: a mode, or a reason to stop.
 type Verdict struct {
 	Mode Mode
@@ -200,11 +221,14 @@ func DecideInstall(k Kind, noTPM bool, trial func() error) Verdict {
 		}
 		return stop(TextNoTPM)
 	case TPMTrial:
-		if trial() == nil {
+		switch err := trial(); {
+		case err == nil:
 			if noTPM {
 				return stop(TextNoTPMWithTPM)
 			}
 			return Verdict{Mode: ModeTPM}
+		case !errors.Is(err, ErrTrialSealFailed):
+			return stop(TextUnreadable)
 		}
 		if noTPM {
 			return Verdict{Mode: ModeHost}
@@ -236,8 +260,11 @@ func DecidePair(installedNoTPM bool, k Kind, trial func() error) Verdict {
 	case TPMUsable:
 		return Verdict{Mode: ModeTPM}
 	case TPMTrial:
-		if trial() == nil {
+		switch err := trial(); {
+		case err == nil:
 			return Verdict{Mode: ModeTPM}
+		case !errors.Is(err, ErrTrialSealFailed):
+			return Verdict{Stop: TextUnreadable}
 		}
 		return Verdict{Stop: TextTPMGone}
 	case TPMNone:

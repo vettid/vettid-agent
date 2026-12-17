@@ -76,6 +76,8 @@ func CredentialName(n string) string { return "vettid-" + n + "-data-key" }
 type SystemdCred struct {
 	name   string
 	getenv func(string) string
+	// acl reads an open file's POSIX ACL; tests replace it.
+	acl func(fd int) ([]byte, error)
 }
 
 var _ state.KeyHolder = (*SystemdCred)(nil)
@@ -83,7 +85,7 @@ var _ state.KeyHolder = (*SystemdCred)(nil)
 // NewSystemdCred returns the protector of pairing n's service, which
 // reads $CREDENTIALS_DIRECTORY/vettid-<n>-data-key.
 func NewSystemdCred(n string) *SystemdCred {
-	return &SystemdCred{name: n, getenv: os.Getenv}
+	return &SystemdCred{name: n, getenv: os.Getenv, acl: readACL}
 }
 
 // Name returns "systemd-cred".
@@ -125,6 +127,9 @@ func (p *SystemdCred) ReadKey() ([]byte, error) {
 	if dst.Mode&0o027 != 0 || (dst.Mode&0o050 != 0 && dst.Gid != 0 && dst.Gid != uint32(os.Getgid())) {
 		return nil, credUnsafe("the credentials folder can be changed by other accounts")
 	}
+	if err := p.checkACL(dfd, true, self, dst.Uid); err != nil {
+		return nil, err
+	}
 	fd, err := unix.Openat(dfd, CredentialName(p.name), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	switch {
 	case errors.Is(err, unix.ENOENT):
@@ -153,6 +158,9 @@ func (p *SystemdCred) ReadKey() ([]byte, error) {
 		return nil, credUnsafe("the credential can be read by other accounts")
 	case st.Size != state.DataKeyLen:
 		return nil, fmt.Errorf("%w: the credential is not %d bytes", ErrCredentialSize, state.DataKeyLen)
+	}
+	if err := p.checkACL(int(f.Fd()), false, self, st.Uid); err != nil {
+		return nil, err
 	}
 	// One byte more than the key, so that a file that grew is seen.
 	buf := make([]byte, state.DataKeyLen+1)
@@ -199,3 +207,28 @@ func (p *SystemdCred) Unwrap(wrapped []byte) ([]byte, error) {
 // Wipe deletes nothing: the service can not remove the sealed credential,
 // which an elevated `forget` replaces with a placeholder.
 func (*SystemdCred) Wipe() error { return nil }
+
+// checkACL checks the POSIX ACL of the open folder or file, if it has one:
+// only systemd's grant to the service's own uid is accepted, and then the
+// owner must be root (systemd makes both root's; without an ACL the service
+// account may own the file instead).
+func (p *SystemdCred) checkACL(fd int, folder bool, self, owner uint32) error {
+	read := p.acl
+	if read == nil {
+		read = readACL
+	}
+	blob, err := read(fd)
+	if err != nil {
+		return credUnsafeErr("the ACL can't be read", err)
+	}
+	if blob == nil {
+		return nil
+	}
+	if owner != 0 {
+		return credUnsafe("a folder or file with an ACL is not root's")
+	}
+	if err := checkCredACL(blob, folder, self); err != nil {
+		return credUnsafe(err.Error())
+	}
+	return nil
+}

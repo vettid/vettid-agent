@@ -43,6 +43,10 @@ var credToolPaths = []string{"/usr/bin/systemd-creds", "/bin/systemd-creds"}
 // credFixedEnv is the tool's whole environment.
 var credFixedEnv = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 
+// credWaitDelay is how long after the timeout the tool's output pipes may
+// stay open.
+var credWaitDelay = 2 * time.Second
+
 // credRunTimeout bounds one run of the tool.
 const credRunTimeout = 60 * time.Second
 
@@ -165,6 +169,17 @@ func (s *CredSealer) tool() (string, error) {
 	return findCredTool(credToolPaths)
 }
 
+// CredNotDurableError: the new sealed key is in place, and syncing the
+// folder failed, so it may not survive a crash. It is not "could not be
+// sealed".
+type CredNotDurableError struct{ Err error }
+
+func (e *CredNotDurableError) Error() string {
+	return "the folder could not be synced after the sealed key was put in place: " + e.Err.Error()
+}
+
+func (e *CredNotDurableError) Unwrap() error { return e.Err }
+
 // CredSealError is a failed run of systemd-creds; Text is the tool's own
 // error text, bounded and with control characters removed.
 type CredSealError struct{ Text string }
@@ -278,7 +293,7 @@ func (s *CredSealer) seal(dir, n string, mode syscred.Mode, key []byte) (warn, e
 		if old != nil {
 			_ = old.Close()
 		}
-		return nil, fmt.Errorf("the folder could not be synced after the sealed key was put in place: %w", err)
+		return nil, &CredNotDurableError{Err: err}
 	}
 	if old != nil {
 		if err := old.Overwrite(); err != nil {
@@ -294,6 +309,10 @@ func credRealExec(ctx context.Context, tool string, args, env []string, stdin []
 	c := exec.CommandContext(ctx, tool, args...)
 	c.Env = env
 	c.Dir = "/"
+	// A program the tool started that keeps its output open is cut off
+	// after the timeout, and does not hold this command (chosen; not in the
+	// spec).
+	c.WaitDelay = credWaitDelay
 	if stdin != nil {
 		c.Stdin = bytes.NewReader(stdin)
 	}
