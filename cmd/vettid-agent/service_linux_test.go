@@ -312,38 +312,6 @@ func TestServeLinuxStatusThroughTheKeySeam(t *testing.T) {
 	f.wait(done)
 }
 
-// In production the key seam gives no protector in this part: a pairing
-// can't be made, and no state file is opened, with the reason said.
-func TestProductionKeySeamIsClosed(t *testing.T) {
-	k := serviceKey(t.TempDir(), channel.ServiceConfig{})
-	if p := k.Resolve("systemd-cred"); p != nil {
-		t.Errorf("a protector was resolved: %v", p)
-	}
-	if _, _, err := k.New(); err == nil || !strings.Contains(err.Error(), "the data key comes with part 2") {
-		t.Errorf("New: %v", err)
-	}
-	// Through the service's pair: the request fails with that reason, and
-	// nothing is written.
-	f := newLinuxFixture(t)
-	f.parts.key = serviceKey
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := f.run(ctx)
-	pc := f.connect(channel.OpPair)
-	if err := channel.SendRequest(pc, channel.Request{Code: "ABCDEFGH"}); err != nil {
-		t.Fatal(err)
-	}
-	out, code := consoleOf(t, pc)
-	if code != 1 || !strings.Contains(out, "the data key comes with part 2") {
-		t.Fatalf("pair: %d %q", code, out)
-	}
-	if _, err := os.Stat(filepath.Join(f.dir, "state")); err == nil {
-		t.Error("a state file was written")
-	}
-	cancel()
-	f.wait(done)
-}
-
 func TestCheckedStateDir(t *testing.T) {
 	uid := uint32(os.Getuid())
 	dir := filepath.Join(t.TempDir(), "s")

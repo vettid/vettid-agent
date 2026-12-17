@@ -108,6 +108,14 @@ type serviceHost struct {
 	ClearTaskHold func() (bool, error)
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
+	// KeyLine is what status says of the keys where the protector's name
+	// is not enough (Linux: the systemd credential, sealed to a TPM 2.0 or
+	// to the host key only); "" says nothing more.
+	KeyLine string
+	// KeyNotPaired is what status adds when there is no pairing: the sealed
+	// key stays until an elevated forget (AGENT-PLAN §4.2, "Wipe in the
+	// separate-account mode").
+	KeyNotPaired string
 	// SlotLines is what status says of the run slots (Windows) and of a
 	// refusal of runs and proxies (Linux); nil says nothing.
 	SlotLines func() []string
@@ -571,11 +579,20 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 	switch {
 	case errors.Is(err, state.ErrNotFound):
 		fmt.Fprintln(out, "Not paired. An administrator pairs it with `vettid-agent pair --name <name>`, as the README says.")
+		if h.KeyLine != "" {
+			fmt.Fprintln(out, h.KeyLine)
+		}
+		if h.KeyNotPaired != "" {
+			fmt.Fprintln(out, h.KeyNotPaired)
+		}
 		h.writeSlots(out)
 		out.exit(0)
 		return
 	case err != nil:
 		fmt.Fprintf(out, "The state file cannot be read: %v\n", err)
+		if h.KeyLine != "" && (errors.Is(err, state.ErrUnknownProtector) || errors.Is(err, state.ErrUnwrap) || errors.Is(err, state.ErrDecrypt)) {
+			fmt.Fprintln(out, textStateKeyMismatch)
+		}
 		out.exit(1)
 		return
 	}
@@ -586,7 +603,7 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 		out.exit(1)
 		return
 	}
-	writeStatus(out, h.Dir, v, rec, time.Now())
+	writeStatusKeys(out, h.Dir, v, rec, time.Now(), h.KeyLine)
 	clear(rec.Device)
 	clear(rec.Leash)
 	h.writeSlots(out)
@@ -772,6 +789,11 @@ func (h *serviceHost) pair(ctx context.Context, rw io.ReadWriter, requestRead fu
 	}
 	out.exit(0)
 }
+
+// textStateKeyMismatch is status's line when the state file does not open
+// with the service's key (the key was replaced, or the state is another
+// protector's). NEW; chosen; not in the spec.
+const textStateKeyMismatch = "This state file was not sealed under this connector's data key, so it can't be opened. An administrator makes a new key and a new pairing with `vettid-agent pair --name <name> --restart`."
 
 // textNothingToForget is forget's answer when the connector holds no
 // pairing (uninstall tells it apart).
