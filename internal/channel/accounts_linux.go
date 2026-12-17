@@ -39,6 +39,7 @@ const (
 	ReasonAccountAliased    Reason = "account_aliased"        // the member's, the connector's or a runner's uid has more than one entry in the user database, or one of the pairing's own names is in a database twice
 	ReasonServiceGroups     Reason = "service_groups"         // the service itself holds a group other than the connector's own
 	ReasonConnectorGroup    Reason = "connector_group_shared" // the connector's own group has a listed member, or is another user's primary group (chosen; not in the spec)
+	ReasonMemberGroup       Reason = "member_group_shared"    // the member group lists a user other than the member, or is another user's primary group (AGENT-LINUX-RUNTIME §2: it holds only the member)
 )
 
 // AccountsError is a failed accounts check.
@@ -97,7 +98,10 @@ func plain(s string) bool { return strings.TrimSpace(s) == s }
 // passwd, 4 for group), and a name or a member has no white space around
 // it. A line of NIS compat ("+" or "-") is refused whether or not it
 // carries a uid: the build reads no NIS (AGENT-LINUX-RUNTIME §1), and a
-// stock local database has none (chosen; not in the spec).
+// stock local database has none (chosen; not in the spec). A NUL byte in
+// a line refuses the database too: the C readers stop a line at it, so
+// they would read another account than this check does (chosen; not in
+// the spec).
 func parseAccountDB(passwd, group io.Reader) (*accountDB, error) {
 	db := &accountDB{}
 	errUser := errors.New("a line of the user database does not parse")
@@ -109,7 +113,7 @@ func parseAccountDB(passwd, group io.Reader) (*accountDB, error) {
 		if l == "" || strings.HasPrefix(l, "#") {
 			continue
 		}
-		if strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-") {
+		if strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-") || strings.IndexByte(l, 0) >= 0 {
 			return nil, errUser
 		}
 		f := strings.Split(l, ":")
@@ -133,7 +137,7 @@ func parseAccountDB(passwd, group io.Reader) (*accountDB, error) {
 		if l == "" || strings.HasPrefix(l, "#") {
 			continue
 		}
-		if strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-") {
+		if strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-") || strings.IndexByte(l, 0) >= 0 {
 			return nil, errGroup
 		}
 		f := strings.Split(l, ":")
@@ -422,6 +426,29 @@ func checkAccounts(db *accountDB, n string, cfg ServiceConfig, own uint32) error
 			if u.name != r.name && u.gid == r.gid {
 				return fail(ReasonRunnerGroupShared)
 			}
+		}
+		// The primary group is the group of the runner's own name (§2:
+		// "each with its own primary group"): the gid the account carries
+		// must be that group's.
+		if rg, ok := db.groupNamed(r.name); !ok || rg.gid != r.gid {
+			return fail(ReasonAccountMissing)
+		}
+	}
+	// The member group holds only the member (§2): no other listed
+	// member, and no other user has it as a primary group.
+	for _, g := range db.groups {
+		if g.gid != memberGroup.gid {
+			continue
+		}
+		for _, m := range g.members {
+			if m != member.name {
+				return fail(ReasonMemberGroup)
+			}
+		}
+	}
+	for _, u := range db.users {
+		if u.name != member.name && u.gid == memberGroup.gid {
+			return fail(ReasonMemberGroup)
 		}
 	}
 	// The connector's own group is read through by service.json (0640,
