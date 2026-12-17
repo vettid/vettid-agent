@@ -509,3 +509,52 @@ func TestNullokForms(t *testing.T) {
 		t.Error("nullok without an argument")
 	}
 }
+
+// libpam ends a line at a `#` and strips an @include name's brackets, so
+// it reads `common#strict` as `common` and `[f1]` as `f1`; the walk would
+// open the other file. Such a name, and any `#` after a line's start, is
+// not judged: with both files present it would be a false clear.
+func TestIncludeNamesLibpamReadsOtherwise(t *testing.T) {
+	clear := "auth sufficient pam_permit.so\n"
+	deny := "auth required pam_deny.so\n"
+	for _, c := range []struct{ name, text string }{
+		{"include with #", "auth include common#strict\n"},
+		{"substack with #", "auth substack common#strict\n"},
+		{"include ending in #", "auth include common#\n"},
+		{"@include with #", "@include f1#x\n"},
+		{"@include with brackets", "@include [f1]\n"},
+	} {
+		files := map[string]string{
+			"sudo": c.text, "common": deny, "common#strict": clear, "common#": clear,
+			"f1": deny, "f1#x": clear, "[f1]": clear,
+		}
+		if _, err := ParsePam(c.text); !errors.Is(err, errPam) {
+			t.Errorf("%s: parsed: %v", c.name, err)
+		}
+		if _, err := WalkStack(pamFiles(files), "sudo", false, true); err == nil {
+			t.Errorf("%s: judged", c.name)
+		}
+	}
+	for _, text := range []string{
+		"auth required pam_deny.so # x\n",
+		"auth required pam_unix.so try_first_pass#nullok\n",
+		"auth include common-auth#\n",
+		"@include ..\n",
+		"auth include .\n",
+		"auth include a/b\n",
+	} {
+		if _, err := ParsePam(text); !errors.Is(err, errPam) {
+			t.Errorf("%q: parsed: %v", text, err)
+		}
+	}
+	// Plain names, and a comment line, are judged as before.
+	for _, text := range []string{
+		"# a comment\nauth include common-auth\n",
+		"  # indented comment\nauth substack system_auth.d-1\n",
+		"@include common-auth\n",
+	} {
+		if _, err := ParsePam(text); err != nil {
+			t.Errorf("%q: %v", text, err)
+		}
+	}
+}

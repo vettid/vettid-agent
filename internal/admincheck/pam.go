@@ -206,6 +206,23 @@ func plainText(text string) bool {
 	return true
 }
 
+// pamIncludeName says whether an include's, a substack's or an @include's
+// file name is one the walk reads as libpam does: letters, digits, `.`,
+// `_` and `-` only, and not `.` or `..` (chosen; not in the spec). Any
+// other name is not judged.
+func pamIncludeName(n string) bool {
+	if n == "" || n == "." || n == ".." {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // maxPamLineBytes is the length from which a line is not judged.
 const maxPamLineBytes = 1000
 
@@ -220,12 +237,17 @@ func ParsePam(text string) ([]PamLine, error) {
 		if l == "" || strings.HasPrefix(l, "#") {
 			continue
 		}
+		// A `#` after a line's start: libpam ends the line there (an
+		// include's name included), the plain split does not; not judged.
+		if strings.Contains(l, "#") {
+			return nil, errPam
+		}
 		if strings.HasPrefix(strings.ToLower(l), "@include") {
 			// Debian's patch takes a whole first word "@include" (any
 			// case) and one name; "@includefoo" and the like are not the
 			// directive, and libpam would read them as a module line.
 			f := strings.Fields(l)
-			if !strings.EqualFold(f[0], "@include") || len(f) != 2 {
+			if !strings.EqualFold(f[0], "@include") || len(f) != 2 || !pamIncludeName(f[1]) {
 				return nil, errPam
 			}
 			out = append(out, PamLine{Include: f[1], AtInclude: true})
@@ -259,7 +281,7 @@ func ParsePam(text string) ([]PamLine, error) {
 		line := PamLine{Optional: opt}
 		switch f[1] {
 		case "include", "substack":
-			if len(f) != 3 {
+			if len(f) != 3 || !pamIncludeName(f[2]) {
 				return nil, errPam
 			}
 			line.Include, line.Substack = f[2], f[1] == "substack"

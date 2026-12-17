@@ -144,8 +144,20 @@ func randomPamLine(r *rand.Rand, later []string) string {
 		kind = "-auth"
 	}
 	if len(later) > 0 && r.Intn(6) == 0 {
+		name := later[r.Intn(len(later))]
+		// Now and then a name libpam reads otherwise than a plain split:
+		// with a `#` (libpam ends the line there) or brackets.
+		if r.Intn(4) == 0 {
+			name = []string{name + "#x", name + "#", "[" + name + "]", name + "[x]", "#" + name}[r.Intn(5)]
+		}
+		if r.Intn(5) == 0 {
+			// Debian's @include. Under pam_start_confdir its patch still
+			// opens /etc/pam.d/<name>, so the walk is given no @include
+			// support and must not judge it at all.
+			return "@include " + name
+		}
 		how := []string{"include", "substack"}[r.Intn(2)]
-		return kind + " " + how + " " + later[r.Intn(len(later))]
+		return kind + " " + how + " " + name
 	}
 	var control string
 	if r.Intn(2) == 0 {

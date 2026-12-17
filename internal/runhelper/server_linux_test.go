@@ -650,17 +650,23 @@ func TestCheckPermitIsHeldUntilTheAnswerIsSent(t *testing.T) {
 	release()
 }
 
-// The decision whether a refused id is going is made before the error is
-// sent: a run that finishes in between gets no second `ended`.
+// Whether a refused id is going is read once, with whether it is known: a
+// run that finishes just after that read (before a second read, or before
+// the error is sent) gets no second `ended`.
 func TestRefusedIDDecidedBeforeTheErrorIsSent(t *testing.T) {
 	beforeSealExec(t)
 	// The hook is set once, for both runs: the first run's server is still
 	// serving while the second runs, and reads it. It is put back after
-	// every server has stopped (cleanups run last first).
+	// every server has stopped (cleanups run last first). Just after the
+	// lookup of an id that is going, it lets that id finish and waits until
+	// it has.
 	var release atomic.Pointer[func()]
-	old := beforeRefusalSent
-	t.Cleanup(func() { beforeRefusalSent = old })
-	beforeRefusalSent = func(used *idSet, id string) {
+	old := afterIDState
+	t.Cleanup(func() { afterIDState = old })
+	afterIDState = func(used *idSet, id string) {
+		if _, going := used.state(id); !going {
+			return
+		}
 		if f := release.Load(); f != nil {
 			(*f)()
 		}
@@ -718,5 +724,44 @@ func refusedWhileItEnds(t *testing.T, second string, hook *atomic.Pointer[func()
 	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
 	if m, _, err := c.Read(); err == nil {
 		t.Errorf("%s: a second ended for the going one: %+v", second, m)
+	}
+}
+
+// A start that reuses a going id and is refused for another reason first
+// (here a slot that does not exist) gets its error and no `ended`.
+func TestAStartRefusedForItsSlotDoesNotEndAGoingID(t *testing.T) {
+	beforeSealExec(t)
+	h := testHelper(t)
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	defer free()
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
+	c := serve(t, h)
+	id, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	m := goodStart()
+	m.Run, m.Slot = id, 3
+	cwd := "/var/lib/vettid-agent-run/work/3-" + id + "/work"
+	m.Cwd = &cwd
+	m.SecretFile = false
+	files := append([]*os.File{memfd(t, elf, fourSeals)}, pipeFiles(t, 3)...)
+	if err := c.Send(m, files...); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if e, _, err := c.Read(); err != nil || e.Type != TypeError || e.Run != id {
+		t.Fatalf("the refusal: %+v %v", e, err)
+	}
+	free()
+	// Next is the going check's own answer, and nothing more.
+	if a, _, err := c.Read(); err != nil || a.Type != TypeAdmin || a.Run != id {
+		t.Fatalf("after the refusal: %+v %v", a, err)
+	}
+	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if x, _, err := c.Read(); err == nil {
+		t.Errorf("an ended for the going id: %+v", x)
 	}
 }

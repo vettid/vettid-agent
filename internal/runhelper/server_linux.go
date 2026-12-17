@@ -327,9 +327,10 @@ type usedError struct {
 func (e *usedError) Error() string { return e.err.Error() }
 func (e *usedError) Unwrap() error { return e.err }
 
-// beforeRefusalSent is called before a refusal's error is sent, replaced
-// by tests.
-var beforeRefusalSent = func(*idSet, string) {}
+// afterIDState is called just after a start's or a check's id has been
+// looked up (known and going, in one read), replaced by tests: whatever
+// happens to the id after it, the refusal goes by that one read.
+var afterIDState = func(*idSet, string) {}
 
 // runState is a run the connection holds.
 type runState struct {
@@ -428,7 +429,6 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				rid := runIfValid(m.Run)
 				var ue *usedError
 				endIt := rid != "" && !(errors.As(serr, &ue) && ue.going)
-				beforeRefusalSent(used, rid)
 				_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
 				if endIt {
 					clean := true
@@ -474,7 +474,6 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			refuseCheck := func(code string, going bool) {
 				rid := runIfValid(m.Run)
 				endIt := rid != "" && len(files) == 0 && !going
-				beforeRefusalSent(used, rid)
 				_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
 				if endIt {
 					clean := true
@@ -485,7 +484,9 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
 				return
 			}
-			if known, going := used.state(m.Run); !ValidRun(m.Run) || known {
+			known, going := used.state(m.Run)
+			afterIDState(used, m.Run)
+			if !ValidRun(m.Run) || known {
 				refuseCheck(CodeBadRun, going)
 				continue
 			}
@@ -555,26 +556,32 @@ func runIfValid(s string) string {
 // admit checks a `start` and takes its slot: the fields, the descriptors,
 // the run id unused on this connection, the slot free.
 func (h *Helper) admit(m Message, files []*os.File, used *idSet) (*runState, error) {
+	// The id is looked up once, first: every refusal carries whether it
+	// was going, whatever the refusal's reason, so a start that reuses a
+	// going id is never given an `ended`.
+	known, going := used.state(m.Run)
+	afterIDState(used, m.Run)
+	refuse := func(err error) error { return &usedError{err: err, going: going} }
 	if err := CheckStart(m); err != nil {
-		return nil, err
+		return nil, refuse(err)
 	}
 	if err := StartSupported(m); err != nil {
-		return nil, err
+		return nil, refuse(err)
 	}
 	if err := CheckDescriptors(m, files); err != nil {
-		return nil, err
+		return nil, refuse(err)
 	}
-	if known, going := used.state(m.Run); known {
-		return nil, &usedError{err: bad(CodeBadRun, "the run id was used"), going: going}
+	if known {
+		return nil, refuse(bad(CodeBadRun, "the run id was used"))
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := &h.slots[m.Slot-1]
 	switch {
 	case s.busy:
-		return nil, bad(CodeBadSlot, "the slot is busy")
+		return nil, refuse(bad(CodeBadSlot, "the slot is busy"))
 	case len(s.reasons) > 0:
-		return nil, bad(CodeSlotOutOfUse, "the slot is out of use")
+		return nil, refuse(bad(CodeSlotOutOfUse, "the slot is out of use"))
 	}
 	s.busy = true
 	used.begin(m.Run)
