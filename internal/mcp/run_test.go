@@ -410,3 +410,98 @@ func TestRunGate(t *testing.T) {
 		}
 	}
 }
+
+// TestRunChecksBeforeHook: through the MCP entry point, every argument is
+// checked before Options.BeforeCall (which may send vault.status while the
+// vault is held) and before Runs: an invalid call leaves both untouched;
+// a valid one runs the hook, then Runs.
+func TestRunChecksBeforeHook(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	note := func(s string) {
+		mu.Lock()
+		order = append(order, s)
+		mu.Unlock()
+	}
+	seen := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(order)
+	}
+	r := &fakeRuns{run: func(RunCall) (*RunOutcome, error) {
+		note("run")
+		return &RunOutcome{Answer: &RunAnswer{Exited: true}}, nil
+	}}
+	s := newSession(t, &fakeRequests{}, func(o *Options) {
+		o.InService, o.Runs = true, r
+		o.BeforeCall = func() { note("hook") }
+	})
+	s.init()
+	ids := `"item_id":"` + testItem + `","field_id":"pw"`
+	for i, args := range []string{
+		`{"item_id":"not-a-ulid","field_id":"pw","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"8` + testItem[1:] + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"Z` + testItem[1:] + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"` + strings.ToLower(testItem) + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"a b","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"` + strings.Repeat("f", 33) + `","argv":["git"],"how":"stdin"}`,
+		`{` + ids + `,"argv":["git","a\u0000b"],"how":"stdin"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"/w\u0000"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","env":{"V":"\u0000"}}`,
+		`{` + ids + `,"argv":["git"],"how":"env"}`,
+		`{` + ids + `,"argv":["git"],"how":"file"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","name":"V"}`,
+		`{` + ids + `,"argv":["git"],"how":"env","name":"V","env":{"V":"x"}}`,
+		`{` + ids + `,"argv":["git"],"how":"env","name":"` + strings.Repeat("N", 65) + `"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":""}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"/` + strings.Repeat("c", 4096) + `"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","timeout_seconds":0}`,
+	} {
+		if sc, isErr := s.toolCall(i+1, ToolRunWithSecret, args); !isErr || sc["code"] != "bad_request" {
+			t.Errorf("%.100s: %v", args, sc)
+		}
+	}
+	if got := seen(); len(got) != 0 {
+		t.Fatalf("an invalid call reached %v", got)
+	}
+	for i, args := range []string{
+		`{` + ids + `,"argv":["git"],"how":"env","name":"` + strings.Repeat("N", 64) + `"}`,
+		`{` + ids + `,"argv":["git"],"how":"file","name":"_","cwd":"/` + strings.Repeat("c", 4095) + `"}`,
+		`{"item_id":"7` + testItem[1:] + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
+	} {
+		if sc, isErr := s.toolCall(100+i, ToolRunWithSecret, args); isErr {
+			t.Errorf("%.100s: %v", args, sc)
+		}
+	}
+	if got := seen(); !slices.Equal(got, []string{"hook", "run", "hook", "run", "hook", "run"}) {
+		t.Errorf("order %v, want the hook before Runs, each call", got)
+	}
+}
+
+// TestRunPendingEncoding: a run's pending answer is exactly {status,
+// request_id, waiting_for_approval, message}, with the run's own text,
+// whatever text the vault's outcome carried: nothing of a run's answer
+// (stdout, exit_code) can be in it. An outcome with both Pending and
+// Answer is not one.
+func TestRunPendingEncoding(t *testing.T) {
+	r := &fakeRuns{}
+	s := newSession(t, &fakeRequests{}, func(o *Options) { o.InService, o.Runs = true, r })
+	s.init()
+	for i, waiting := range []bool{true, false} {
+		r.run = func(RunCall) (*RunOutcome, error) {
+			return &RunOutcome{Pending: &RunPending{RequestID: "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", Waiting: waiting, Text: "approve on your phone"}}, nil
+		}
+		sc, isErr := s.toolCall(i+1, ToolRunWithSecret, runArgs)
+		want := map[string]any{"status": "pending", "request_id": "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", "waiting_for_approval": waiting,
+			"message": "Your vault has not answered this run yet; it may be asking your phone. This version of the connector cannot start a run once this call has ended, so this run will not happen, even if you approve it. Try again later."}
+		if isErr || fmt.Sprint(sc) != fmt.Sprint(want) {
+			t.Errorf("waiting %v: %v"+"; want %v", waiting, sc, want)
+		}
+	}
+	r.run = func(RunCall) (*RunOutcome, error) {
+		return &RunOutcome{Pending: &RunPending{RequestID: "01JB2Z6V9K3M4N5P6Q7R8S9XYZ"}, Answer: &RunAnswer{Exited: true, Stdout: []byte("x")}}, nil
+	}
+	if sc, isErr := s.toolCall(9, ToolRunWithSecret, runArgs); !isErr || sc["code"] != "internal_error" {
+		t.Errorf("both: %v", sc)
+	}
+}

@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/leash/request"
+
+	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
 // runNameSchema is the rule for a variable's name (AGENT-PLAN §4.9
@@ -42,12 +45,12 @@ var runWithSecretDef = toolDef{
 		`"field_id":` + fieldIDSchema + `,` +
 		`"argv":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":1,"maxItems":64,` +
 		`"description":"The program and its arguments: argv[0] an absolute path or a bare name; at most 4096 bytes each and 32768 in all."},` +
-		`"cwd":{"type":"string","description":"The working folder, an absolute path the item's folders allow; the run's own folder if absent."},` +
+		`"cwd":{"type":"string","description":"The working folder, an absolute path the item's folders allow, at most 4096 bytes; the run's own folder if absent."},` +
 		`"how":{"type":"string","enum":["env","stdin","file"],"description":"How the value is given to the program."},` +
 		`"name":` + runNameSchema[:len(runNameSchema)-1] + `,"description":"The variable for how env or file; not with stdin."},` +
 		`"env":{"type":"object","maxProperties":32,"propertyNames":` + runNameSchema + `,` +
 		`"additionalProperties":{"type":"string","maxLength":4096},` +
-		`"description":"More variables for the program, each one the item allows for this program."},` +
+		`"description":"More variables for the program, each one the item allows for this program; each value at most 4096 bytes."},` +
 		`"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"default":60}` +
 		`},"required":["item_id","field_id","argv","how"],"additionalProperties":false}`),
 	Annotations: annotations{Title: "Run a program with a field's value", OpenWorldHint: true},
@@ -119,12 +122,29 @@ const (
 // it was given.
 func (s *Server) runsHere() bool { return s.o.InService && s.o.Runs != nil }
 
+// checkRun is the run tool's check before anything else of a call
+// (tool.check): an invalid call is answered bad_request before
+// Options.BeforeCall, which may ask the vault (the hold's recheck), and
+// before Runs.
+func checkRun(args json.RawMessage) *toolOut {
+	if _, ok := parseRunArgs(args); !ok {
+		return badArguments()
+	}
+	return nil
+}
+
+// TextRunPending is a run's pending text, whatever the vault said: until
+// A3.8b part 4, a run answered after its tool call has ended is never
+// started (request.ErrRunNotStarted), so approving it on the phone must
+// not seem to start it (chosen; not in the spec).
+const TextRunPending = "Your vault has not answered this run yet; it may be asking your phone. This version of the connector cannot start a run once this call has ended, so this run will not happen, even if you approve it. Try again later."
+
 // runWithSecret answers leash.run_with_secret. Where this server does not
 // run programs (runsHere) every call answers separate_account_required,
 // and nothing is sent to the vault: a connector never runs a program in
-// its own process. Otherwise the call is checked here against the input
-// schema, its members' contents included (parseRunArgs), and run; its answer
-// is collected here, in this call, never through leash.check_status.
+// its own process. Otherwise the call has passed checkRun, and is run;
+// its answer is collected here, in this call, never through
+// leash.check_status.
 func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolOut {
 	if !s.runsHere() {
 		return errorOut(SeparateAccountRequired(), time.Time{})
@@ -137,30 +157,34 @@ func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolO
 	switch {
 	case err != nil:
 		return errorOut(err, s.o.Now())
-	case o == nil:
+	case o == nil || (o.Pending == nil) == (o.Answer == nil):
+		// Neither, or both: not an outcome.
 		return errorOut(nil, s.o.Now())
 	case o.Pending != nil:
 		return pendingOut(&request.Outcome{Pending: true, RequestID: o.Pending.RequestID, Waiting: o.Pending.Waiting,
-			Text: o.Pending.Text})
-	case o.Answer == nil:
-		return errorOut(nil, s.o.Now())
+			Text: TextRunPending})
 	}
 	return runAnswerOut(o.Answer)
 }
 
-var runNameRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
+var (
+	runNameRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
+	fieldIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+)
 
-// parseRunArgs reads a call's arguments as the input schema has them, before
-// anything is converted: one object of the schema's members, each once
-// and never null, item_id, field_id, argv and how present; valid UTF-8
-// with no lone surrogate escape (encoding/json would turn either into
-// U+FFFD, a string other than the one sent); argv 1 to 64 strings, none
-// null, each at most 4,096 bytes and 32,768 in all; how env, stdin or
-// file; name and each env name by the name rule; env an object of at
-// most 32 strings, each name once, none null, each at most 4,096 bytes;
+// parseRunArgs reads a call's arguments as the input schema and
+// item.run have them (VAULT-MESSAGING §10.11), before anything is
+// converted: one object of the schema's members, each once and never
+// null, item_id, field_id, argv and how present; valid UTF-8 with no lone
+// surrogate escape (encoding/json would turn either into U+FFFD, a string
+// other than the one sent), and no NUL in any string; item_id a ULID and
+// field_id a field id; argv 1 to 64 strings, none null, each at most
+// 4,096 bytes and 32,768 in all; how env, stdin or file, with name by the
+// name rule for env and file and absent for stdin; cwd, when present, 1
+// to 4,096 bytes; env an object of at most 32 strings, each name by the
+// name rule, once, and not name, none null, each at most 4,096 bytes;
 // timeout_seconds an integer from 1 to 600 (60 when absent). The rest
-// (the ids, the request's other rules, cwd, the program) is Runs' to
-// check.
+// (cwd's form, the refused names, the program) is Runs' to check.
 func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 	if !utf8.Valid(args) || loneSurrogate(args) {
 		return RunCall{}, false
@@ -180,12 +204,15 @@ func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 		return RunCall{}, false
 	}
 	c := RunCall{ItemID: *a.ItemID, FieldID: *a.FieldID, How: *a.How, Timeout: DefaultRunTimeout * time.Second}
+	if !envelope.ValidULID(c.ItemID) || !fieldIDRE.MatchString(c.FieldID) {
+		return RunCall{}, false
+	}
 	if n := len(*a.Argv); n < 1 || n > request.MaxArgv {
 		return RunCall{}, false
 	}
 	total := 0
 	for _, p := range *a.Argv {
-		if p == nil || len(*p) > request.MaxArg {
+		if p == nil || len(*p) > request.MaxArg || strings.ContainsRune(*p, 0) {
 			return RunCall{}, false
 		}
 		total += len(*p)
@@ -200,6 +227,10 @@ func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 		return RunCall{}, false
 	}
 	if a.Cwd != nil {
+		// Present, it names a folder: "" is not one, nor absent.
+		if *a.Cwd == "" || len(*a.Cwd) > request.MaxPath || strings.ContainsRune(*a.Cwd, 0) {
+			return RunCall{}, false
+		}
 		c.Cwd = *a.Cwd
 	}
 	if a.Name != nil {
@@ -207,6 +238,10 @@ func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 			return RunCall{}, false
 		}
 		c.Name = *a.Name
+	}
+	if (c.How == request.HowStdin) != (c.Name == "") {
+		// env and file need the variable; stdin has none.
+		return RunCall{}, false
 	}
 	if a.Env != nil {
 		if !checkObject(*a.Env, runNameRE.MatchString) {
@@ -216,8 +251,8 @@ func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 		if json.Unmarshal(*a.Env, &env) != nil || len(env) > request.MaxRunEnv {
 			return RunCall{}, false
 		}
-		for _, v := range env {
-			if len(v) > request.MaxEnvValue {
+		for k, v := range env {
+			if len(v) > request.MaxEnvValue || strings.ContainsRune(v, 0) || k == c.Name {
 				return RunCall{}, false
 			}
 		}

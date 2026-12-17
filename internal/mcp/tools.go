@@ -60,6 +60,9 @@ type tool struct {
 	// Options.BeforeCall (which may ask the vault, such as the hold's
 	// recheck) is not run for it.
 	local bool
+	// check, when set, runs first: a call it answers (an invalid one)
+	// gets that answer, and neither BeforeCall nor run runs.
+	check func(args json.RawMessage) *toolOut
 }
 
 // toolOut is a tool's result: body is its structured content (a JSON
@@ -89,7 +92,7 @@ func (o *toolOut) wipe() {
 // base32, VAULT-MESSAGING §3); a field id is 1 to 32 letters, digits,
 // `_` or `-` (VAULT-ITEMS).
 const (
-	ulidSchema    = `{"type":"string","pattern":"^[0-9A-HJKMNP-TV-Z]{26}$"}`
+	ulidSchema    = `{"type":"string","pattern":"^[0-7][0-9A-HJKMNP-TV-Z]{25}$"}`
 	fieldIDSchema = `{"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"}`
 	emptySchema   = `{"type":"object","properties":{},"additionalProperties":false}`
 )
@@ -145,6 +148,12 @@ func (s *Server) toolSet() []*tool {
 			// BeforeCall runs for it as for any tool that does.
 			hide:  s.o.InService && !s.runsHere(),
 			local: !s.runsHere(),
+			check: func() func(json.RawMessage) *toolOut {
+				if s.runsHere() {
+					return checkRun
+				}
+				return nil
+			}(),
 		},
 		{
 			def: toolDef{
@@ -415,10 +424,10 @@ func resultOut(r *request.Result) *toolOut {
 	case r.Op == request.OpRun:
 		// A run's value is never an answer (the run's answer is collected
 		// by leash.run_with_secret itself), and the request client never
-		// hands one to leash.check_status: a backstop, with the same
-		// fixed error.
+		// hands one to leash.check_status: a backstop, zeroed, with the
+		// neutral text (how it came here is not known).
 		r.Wipe()
-		return errorOut(request.ErrRunNotStarted, time.Time{})
+		return errorOut(request.ErrRunLate, time.Time{})
 	default:
 		r.Wipe()
 		return errorOut(nil, time.Time{})
