@@ -292,8 +292,11 @@ func (s *CredSealer) seal(dir, n string, mode syscred.Mode, key []byte) (warn, e
 		// start loads, and the old bytes are left alone until it is.
 		if old != nil {
 			_ = old.Close()
+			// Not overwritten, and a rerun would hold the new file as the
+			// old one: say that the old bytes may remain.
+			warn = fmt.Errorf("the old sealed key's bytes were not overwritten, because the folder could not be synced")
 		}
-		return nil, &CredNotDurableError{Err: err}
+		return warn, &CredNotDurableError{Err: err}
 	}
 	if old != nil {
 		if err := old.Overwrite(); err != nil {

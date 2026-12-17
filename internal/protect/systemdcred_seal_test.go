@@ -421,6 +421,20 @@ func TestSealSyncFailureIsNotASealFailure(t *testing.T) {
 	}
 }
 
+// With an old file held, a failed folder sync leaves its bytes unoverwritten
+// and says so (a warning beside the error); with none, there is no warning.
+func TestSealSyncFailureWarnsOfTheOldFile(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		var log []string
+		s := newSealer(&log, fakeFS{failAt: "sync-dir", hasOld: held}, &execRec{})
+		warn, err := s.seal("/d", "work", syscred.ModeTPM, sealTestKey())
+		var nd *CredNotDurableError
+		if !errors.As(err, &nd) || (warn != nil) != held {
+			t.Errorf("held %v: warn %v err %v", held, warn, err)
+		}
+	}
+}
+
 // The tool's runner does not wait for ever on a program that holds its
 // output open.
 func TestCredRealExecWaitDelay(t *testing.T) {
