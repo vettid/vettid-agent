@@ -5,6 +5,7 @@ package runhelper
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 )
@@ -21,8 +22,8 @@ func TestClientClosesWhenItGivesUp(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	_ = hc.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, _, err := hc.Read(); err == nil {
-		t.Error("the helper's side still reads a message: the socket was not closed")
+	if _, _, err := hc.Read(); !errors.Is(err, io.EOF) {
+		t.Errorf("the socket was not closed: %v", err)
 	}
 
 	a, b = connPair(t)
@@ -33,8 +34,8 @@ func TestClientClosesWhenItGivesUp(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	_ = hc.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, _, err := hc.Read(); err == nil {
-		t.Error("a client that gave up after the wait left its socket open")
+	if _, _, err := hc.Read(); !errors.Is(err, io.EOF) {
+		t.Errorf("a client that gave up after the wait left its socket open: %v", err)
 	}
 }
 
