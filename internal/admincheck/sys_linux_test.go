@@ -198,3 +198,43 @@ func TestCheckRootChainCountsAccessLists(t *testing.T) {
 		}
 	}
 }
+
+// A probe thread that is left behind at the deadline keeps the check slot
+// until it has returned: the check that comes meanwhile is refused (not
+// checked), and one after it runs again.
+func TestProbeThreadKeepsTheSlotUntilItReturns(t *testing.T) {
+	waitWorkerIdle(t)
+	file := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	block, entered := make(chan struct{}), make(chan struct{}, 1)
+	probeHook = func() {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-block
+	}
+	defer func() { probeHook = nil }()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	var sy System
+	res := sy.Probe(ctx, nobody2(), []ProbeTarget{{Name: "x", Path: file}})
+	if res[0].Status != ProbeCouldNot {
+		t.Errorf("at the deadline: %d", res[0].Status)
+	}
+	<-entered
+	if !slotBusy() {
+		t.Fatal("the slot was given back while the probe thread is still blocked")
+	}
+	cf := baseCfg(baseSys(t))
+	if o := cf.Run(context.Background()); o.Result != OutNotChecked {
+		t.Errorf("a check while the probe thread blocks: %+v", o)
+	}
+	close(block)
+	waitWorkerIdle(t)
+	if slotBusy() {
+		t.Error("the slot was not given back")
+	}
+}

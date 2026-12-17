@@ -48,6 +48,9 @@ func onEndableThread(f func() []answer) []answer {
 	return <-done
 }
 
+// probeHook is called before each probe, replaced by tests.
+var probeHook func()
+
 // answer is one probe's result from the thread.
 type answer struct {
 	i   int
@@ -112,6 +115,9 @@ func (sy System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) 
 	}
 	probes := func() []answer {
 		ans := make([]answer, 0, len(work))
+		if probeHook != nil {
+			probeHook()
+		}
 		if err := becomeMember(who); err != nil {
 			for _, w := range work {
 				ans = append(ans, answer{i: w.i, bad: true})
@@ -129,8 +135,17 @@ func (sy System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) 
 		}
 		return ans
 	}
+	// The probe thread keeps the check slot until it has returned, even
+	// when the deadline has passed and its answer is no longer wanted; it
+	// gives the slot back before it answers, so a check that follows an
+	// answered probe finds the slot free.
 	done := make(chan []answer, 1)
-	go func() { done <- onEndableThread(probes) }()
+	holdSlot()
+	go func() {
+		a := onEndableThread(probes)
+		giveSlot()
+		done <- a
+	}()
 	var ans []answer
 	select {
 	case ans = <-done:

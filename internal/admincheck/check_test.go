@@ -854,7 +854,7 @@ func TestOverallBound(t *testing.T) {
 func waitWorkerIdle(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for workerBusy.Load() {
+	for slotBusy() {
 		if time.Now().After(deadline) {
 			t.Fatal("an earlier check's work did not return")
 		}

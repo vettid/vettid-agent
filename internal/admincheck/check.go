@@ -9,7 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -176,7 +176,33 @@ var consoleAppRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // workerBusy is set while a check's work is running, a timed-out one
 // included: a check that finds it set is refused at once, so work that does
 // not return (a read that blocks) can't pile up behind the bound.
-var workerBusy atomic.Bool
+//
+// The slot has one holder for the check's work and one more for each probe
+// thread that was left behind at the deadline: it is free only when every
+// one of them has returned (AGENT-LINUX-RUNTIME §11.5: a probe that does
+// not return, a connect or open that blocks, must not pile up either).
+var slot struct {
+	mu    sync.Mutex
+	users int
+}
+
+// takeSlot takes the slot for a check's work; false: it is in use.
+func takeSlot() bool {
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.users > 0 {
+		return false
+	}
+	slot.users = 1
+	return true
+}
+
+// holdSlot adds a holder (a probe thread); giveSlot ends one.
+func holdSlot() { slot.mu.Lock(); slot.users++; slot.mu.Unlock() }
+func giveSlot() { slot.mu.Lock(); slot.users--; slot.mu.Unlock() }
+
+// slotBusy says whether any holder is left.
+func slotBusy() bool { slot.mu.Lock(); defer slot.mu.Unlock(); return slot.users > 0 }
 
 // Run makes the checks of §11.1 that need no bus, under Overall.
 func (cf Config) Run(ctx context.Context) Outcome {
@@ -187,7 +213,7 @@ func (cf Config) Run(ctx context.Context) Outcome {
 		c.NotChecked(NTimeout, "")
 		return c.Outcome()
 	}
-	if !workerBusy.CompareAndSwap(false, true) {
+	if !takeSlot() {
 		return late() // an earlier check's work has not returned yet
 	}
 	k := &checkRun{cf: cf, c: &Collector{}, ctx: ctx}
@@ -205,7 +231,7 @@ func (cf Config) Run(ctx context.Context) Outcome {
 			if !finished {
 				// The work ended without an answer (a runtime exit of the
 				// goroutine): not checked, not a wait for the bound.
-				workerBusy.Store(false)
+				giveSlot()
 				done <- late()
 			}
 		}()
@@ -215,7 +241,7 @@ func (cf Config) Run(ctx context.Context) Outcome {
 		}
 		out := k.c.Outcome()
 		finished = true
-		workerBusy.Store(false)
+		giveSlot()
 		done <- out
 	}()
 	var out Outcome
