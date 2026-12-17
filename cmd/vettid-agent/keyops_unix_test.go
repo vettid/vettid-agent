@@ -107,13 +107,23 @@ func newOpsRig(state string) *opsRig {
 type rigFS struct {
 	r       *opsRig
 	syncErr error
+	// oldErr: the old sealed file is held and its overwrite fails.
+	oldErr error
 }
 
 func (f *rigFS) Remove(string) error { return nil }
 func (f *rigFS) OpenOld(string) (protect.CredOld, error) {
 	f.r.log = append(f.r.log, "open-old")
+	if f.oldErr != nil {
+		return rigOld{f.oldErr}, nil
+	}
 	return nil, nil
 }
+
+type rigOld struct{ err error }
+
+func (o rigOld) Overwrite() error      { return o.err }
+func (o rigOld) Close() error          { return nil }
 func (f *rigFS) CheckNew(string) error { return nil }
 func (f *rigFS) Rename(string, string) error {
 	f.r.log = append(f.r.log, "rename")
@@ -194,7 +204,7 @@ func TestPairRefusesAnExistingPairingFirst(t *testing.T) {
 // for a pairing installed with one, and no key is sealed to the host key.
 func TestPairRefusesWhenTheTPMIsGone(t *testing.T) {
 	r := newOpsRig("present")
-	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n", 3
+	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n", 3
 	var out bytes.Buffer
 	if rc := r.k.pairDone("work", true, &out); rc != 1 || !strings.Contains(out.String(), syscred.TextTPMGone) {
 		t.Fatalf("rc %d: %q", rc, out.String())
@@ -313,7 +323,7 @@ func TestForgetFailures(t *testing.T) {
 	}
 	// A partial erase: the same, and it says some of the state may be gone.
 	r = newOpsRig("present")
-	r.wipeErr[false] = &wipePartialError{errors.New("the state file could not be removed: EIO")}
+	r.wipeErr[false] = &wipePartialError{err: errors.New("the state file could not be removed: EIO")}
 	errOut.Reset()
 	if rc := r.k.forget("work", &out, &errOut); rc != 1 || !r.has("seal") || r.has("systemctl start") ||
 		!strings.Contains(errOut.String(), "partly erased") || !strings.Contains(errOut.String(), "key is replaced") {
@@ -330,7 +340,7 @@ func TestForgetFailures(t *testing.T) {
 	}
 	// A wipe whose end is not known (killed, timed out) is a partial one.
 	r = newOpsRig("present")
-	r.wipeErr[false] = &wipePartialError{errors.New("state-wipe did not end as it should (signal: killed)")}
+	r.wipeErr[false] = &wipePartialError{err: errors.New("state-wipe did not end as it should (signal: killed)")}
 	errOut.Reset()
 	if rc := r.k.forget("work", &out, &errOut); rc != 1 || r.has("systemctl start") || !strings.Contains(errOut.String(), "partly erased") {
 		t.Errorf("unknown: rc %d %q", rc, errOut.String())
@@ -338,7 +348,7 @@ func TestForgetFailures(t *testing.T) {
 	// The TPM is gone: forget erases first, as AGENT-LINUX-RUNTIME §5 orders,
 	// and then can't replace the key; the connector stays stopped.
 	r = newOpsRig("present")
-	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n", 3
+	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n", 3
 	errOut.Reset()
 	if rc := r.k.forget("work", &out, &errOut); rc != 1 || r.has("seal") || r.has("systemctl start") || !r.has("state-wipe") ||
 		!strings.Contains(errOut.String(), "the state is deleted") || !strings.Contains(errOut.String(), "TPM 2.0") || strings.Contains(errOut.String(), "Nothing was changed") {
@@ -369,7 +379,7 @@ func TestForgetFailures(t *testing.T) {
 	// Installed with --no-tpm the host key placeholder is sealed whatever the TPM says.
 	r = newOpsRig("present")
 	r.cfg.NoTPM = true
-	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n", 3
+	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n", 3
 	if rc := r.k.forget("work", &out, &errOut); rc != 0 || !r.has("seal host") || r.has("seal host+tpm2") {
 		t.Errorf("rc %d %q", rc, r.log)
 	}
@@ -562,7 +572,7 @@ func TestPairFailureBranches(t *testing.T) {
 	})
 	t.Run("a partial wipe keeps the units stopped", func(t *testing.T) {
 		r := newOpsRig("present")
-		r.wipeErr[false] = &wipePartialError{errors.New("could not be removed: EIO")}
+		r.wipeErr[false] = &wipePartialError{err: errors.New("could not be removed: EIO")}
 		var out bytes.Buffer
 		if rc := r.k.pairDone("work", true, &out); rc != 1 || !strings.Contains(out.String(), "partly erased") ||
 			!strings.Contains(out.String(), "stays stopped") || r.has("systemctl start") || r.has("systemctl restart") || r.has("seal") {
@@ -638,4 +648,90 @@ func TestPairFailureBranches(t *testing.T) {
 			t.Errorf("rc %d %q", rc, r.log)
 		}
 	})
+}
+
+// An old sealed key that was not overwritten: pair notes it and succeeds;
+// forget finishes its steps and ends non-zero, naming the copy to remove.
+func TestOldSealedKeyNotOverwritten(t *testing.T) {
+	notDone := errors.New("the old file has more than one link")
+	r := newOpsRig("none")
+	r.k.sealer.(*protect.CredSealer).FS = &rigFS{r: r, oldErr: notDone}
+	var out bytes.Buffer
+	if rc := r.k.pairDone("work", false, &out); rc != 0 || !strings.Contains(out.String(), "more than one link") || !strings.Contains(out.String(), "Note:") {
+		t.Errorf("pair: rc %d %q", rc, out.String())
+	}
+	r = newOpsRig("present")
+	r.k.sealer.(*protect.CredSealer).FS = &rigFS{r: r, oldErr: notDone}
+	var errOut bytes.Buffer
+	out.Reset()
+	if rc := r.k.forget("work", &out, &errOut); rc != 1 || strings.Contains(out.String(), "Forgotten") ||
+		!strings.Contains(errOut.String(), "the state is deleted") || !strings.Contains(errOut.String(), "more than one link") ||
+		!strings.Contains(errOut.String(), "/etc/vettid-agent/work/data-key.cred") || !strings.Contains(errOut.String(), "Remove any other copy") {
+		t.Errorf("forget: rc %d %q %q", rc, out.String(), errOut.String())
+	}
+	// The steps were all done: the placeholder sealed, the channel started.
+	if !r.has("rename") || !r.has("systemctl start -- vettid-agent-work.socket") {
+		t.Errorf("steps: %q", r.log)
+	}
+}
+
+// Each failure of a folder sync has its own sentence, and none says the key
+// could and could not be replaced.
+func TestForgetNotDurableTexts(t *testing.T) {
+	// The wipe's sync fails: the files are removed, the key is replaced.
+	r := newOpsRig("present")
+	r.wipeErr[false] = &wipePartialError{err: errors.New("the state folder could not be synced: EIO"), notDurable: true}
+	var out, errOut bytes.Buffer
+	if rc := r.k.forget("work", &out, &errOut); rc != 1 || r.has("systemctl start") ||
+		!strings.Contains(errOut.String(), "files are removed, but the folder could not be synced") || strings.Contains(errOut.String(), "partly") ||
+		!strings.Contains(errOut.String(), "key is replaced") || strings.Contains(errOut.String(), "could not be replaced") {
+		t.Errorf("wipe sync: rc %d %q", rc, errOut.String())
+	}
+	// The seal's sync fails: the new key is in place, said once.
+	r = newOpsRig("present")
+	r.k.sealer.(*protect.CredSealer).FS = &rigFS{r: r, syncErr: errors.New("EIO")}
+	errOut.Reset()
+	if rc := r.k.forget("work", &out, &errOut); rc != 1 || r.has("systemctl start") ||
+		!strings.Contains(errOut.String(), "new key is in place, but its folder could not be synced") || strings.Contains(errOut.String(), "could not be replaced") {
+		t.Errorf("seal sync: rc %d %q", rc, errOut.String())
+	}
+	// Both fail.
+	r = newOpsRig("present")
+	r.wipeErr[false] = &wipePartialError{err: errors.New("EIO"), notDurable: true}
+	r.k.sealer.(*protect.CredSealer).FS = &rigFS{r: r, syncErr: errors.New("EIO")}
+	errOut.Reset()
+	if rc := r.k.forget("work", &out, &errOut); rc != 1 || strings.Contains(errOut.String(), "could not be replaced") || strings.Contains(errOut.String(), "key is replaced") {
+		t.Errorf("both: rc %d %q", rc, errOut.String())
+	}
+	// pair --restart with the wipe's sync failing keeps the units stopped.
+	r = newOpsRig("present")
+	r.wipeErr[false] = &wipePartialError{err: errors.New("EIO"), notDurable: true}
+	out.Reset()
+	if rc := r.k.pairDone("work", true, &out); rc != 1 || !strings.Contains(out.String(), "may not be durable") || r.has("systemctl restart") || r.has("seal") {
+		t.Errorf("pair: rc %d %q", rc, out.String())
+	}
+	// A TPM-gone text has no double space.
+	r = newOpsRig("present")
+	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n", 15
+	errOut.Reset()
+	r.k.forget("work", &out, &errOut)
+	if strings.Contains(errOut.String(), "  ") || !strings.Contains(errOut.String(), "can't be sealed. To use this computer") {
+		t.Errorf("spaces: %q", errOut.String())
+	}
+}
+
+// pair --restart says the old pairing is deleted only when a wipe removed
+// one: not when the wipe found nothing.
+func TestPairRestartDeletedOnlyWhenSomethingWas(t *testing.T) {
+	for _, c := range []struct {
+		state string
+		want  bool
+	}{{"present", true}, {"none", false}} {
+		r := newOpsRig(c.state)
+		r.sealErr = errors.New("TPM refused")
+		var out bytes.Buffer
+		if rc := r.k.pairDone("work", true, &out); rc != 1 || strings.Contains(out.String(), "The old pairing is deleted.") != c.want {
+			t.Errorf("state %s: rc %d %q", c.state, rc, out.String())
+		}
+	}
 }

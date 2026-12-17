@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -137,6 +138,8 @@ func (k *keyOps) pairLocked(n string, cfg keyConfig, restart bool, out io.Writer
 		got, err := k.wipe(n, cfg, false)
 		var partial *wipePartialError
 		switch {
+		case errors.As(err, &partial) && partial.notDurable:
+			return fail(fmt.Sprintf(textWipeNotDurable, err) + " The connector stays stopped; run the command again.")
 		case errors.As(err, &partial):
 			return fail(fmt.Sprintf(textWipePartial, err) + " The connector stays stopped; run the command again.")
 		case err != nil:
@@ -163,8 +166,15 @@ func (k *keyOps) pairLocked(n string, cfg keyConfig, restart bool, out io.Writer
 	if wiped {
 		gone = "The old pairing is deleted. "
 	}
-	if text := k.sealNew(n, mode, out); text != "" {
-		return fail(gone + text)
+	sr := k.sealNew(n, mode)
+	if sr.notDurable {
+		return fail(gone + sr.stop + " Run the command again.")
+	}
+	if sr.stop != "" {
+		return fail(gone + sr.stop)
+	}
+	if sr.warn != nil {
+		fmt.Fprintf(out, "Note: %v. The new key is in place.\n", sr.warn)
 	}
 	k.resetFailed(n, out)
 	if err := k.systemctl("restart", "--", service); err != nil {
@@ -176,6 +186,13 @@ func (k *keyOps) pairLocked(n string, cfg keyConfig, restart bool, out io.Writer
 // textWipePartial begins what is said of an erase that may have changed
 // some of the state: it says what may have happened, since a refusal that
 // touched nothing says so differently.
+const textWipeNotDurable = "the old state's files are removed, but the folder could not be synced, so the removal may not be durable (%v)."
+
+// textOldKeyKept ends forget when the old sealed key's bytes were not
+// overwritten: the state is gone and the placeholder is in place, and a copy
+// of the old key may remain under another name.
+const textOldKeyKept = "the state is deleted and a new placeholder key is in place, but the old sealed key could not be overwritten (%v), so a copy of it may remain. Remove any other copy of the old %s (a second hard link to it, or a backup), and the old key is gone."
+
 const textWipePartial = "the old state may be partly erased: some of it may be gone and some may remain (%v)."
 
 func (k *keyOps) forget(n string, out, errOut io.Writer) int {
@@ -198,39 +215,55 @@ func (k *keyOps) forget(n string, out, errOut io.Writer) int {
 	}
 	res, werr := k.wipe(n, cfg, false)
 	if werr == nil && res != wipeWiped && res != wipeNone {
-		werr = &wipePartialError{fmt.Errorf("state-wipe answered %q", res)}
+		werr = &wipePartialError{err: fmt.Errorf("state-wipe answered %q", res)}
 	}
 	// The placeholder replaces the key, whether or not the state could be
 	// erased: root owns the configuration folder, and with another key
 	// whatever is left of the state can't be opened.
-	var sealFailed string
+	var sr sealResult
 	mode, text := k.mode(n, cfg)
 	if text == "" {
-		text = k.sealNew(n, mode, out)
+		sr = k.sealNew(n, mode)
 	} else {
 		// These texts end "Nothing was changed.", which is not true here.
-		text = strings.TrimSpace(strings.ReplaceAll(text, "Nothing was changed.", ""))
+		sr.stop = strings.Join(strings.Fields(strings.ReplaceAll(text, "Nothing was changed.", "")), " ")
 	}
-	sealFailed = text
+	// What is said of the key, in the three ways it can end.
+	keySaid := "The key is replaced, so what is left of the state can't be opened."
+	switch {
+	case sr.notDurable:
+		keySaid = sr.stop
+	case sr.stop != "":
+		keySaid = "The key could not be replaced either: " + sr.stop
+	}
 	if werr != nil {
 		var partial *wipePartialError
 		var what string
-		if errors.As(werr, &partial) {
+		switch {
+		case errors.As(werr, &partial) && partial.notDurable:
+			what = fmt.Sprintf(textWipeNotDurable, werr)
+		case errors.As(werr, &partial):
 			what = fmt.Sprintf(textWipePartial, werr)
-		} else {
+		default:
 			what = fmt.Sprintf("the state could not be erased, and nothing of it was changed (%v).", werr)
 		}
-		if sealFailed != "" {
-			return fail(what + " The key could not be replaced either: " + sealFailed + " The connector stays stopped. Remove what is named, and run forget again.")
-		}
-		return fail(what + " The key is replaced, so what is left of the state can't be opened. The connector stays stopped. Remove what is named, and run forget again.")
+		return fail(what + " " + keySaid + " The connector stays stopped. Remove what is named, and run forget again.")
 	}
-	if sealFailed != "" {
-		return fail("the state is deleted, but the key could not be replaced, and the connector stays stopped: " + sealFailed)
+	switch {
+	case sr.notDurable:
+		return fail("the state is deleted. " + sr.stop + " The connector stays stopped; run forget again.")
+	case sr.stop != "":
+		return fail("the state is deleted, but the key could not be replaced, and the connector stays stopped: " + sr.stop)
 	}
 	k.resetFailed(n, out)
 	if err := k.systemctl("start", "--", socket); err != nil {
 		return fail(fmt.Sprintf("the pairing is forgotten, but the connector's channel could not be started: %v", err))
+	}
+	if sr.warn != nil {
+		// The state is gone and a new placeholder is in place, but a copy of
+		// the old sealed key may remain: forget does not end well until it is
+		// removed.
+		return fail(fmt.Sprintf(textOldKeyKept, sr.warn, filepath.Join(k.configDir(n), protect.SealedCredFile)))
 	}
 	if res == wipeNone {
 		say("%s", textNothingToForget)
@@ -264,29 +297,35 @@ func (k *keyOps) mode(n string, cfg keyConfig) (syscred.Mode, string) {
 	return v.Mode, v.Stop
 }
 
+// sealResult is how a seal ended: stop is the text that stops the command
+// (empty if it did not stop), notDurable that the new key is in place and
+// only the folder's sync failed, and warn that the old sealed bytes were not
+// overwritten.
+type sealResult struct {
+	stop       string
+	notDurable bool
+	warn       error
+}
+
 // sealNew seals a new random key (the pairing's, or forget's placeholder);
-// the sealer makes it and zeroes it. It returns the text that stops the
-// command, or "".
-func (k *keyOps) sealNew(n string, mode syscred.Mode, out io.Writer) string {
+// the sealer makes it and zeroes it.
+func (k *keyOps) sealNew(n string, mode syscred.Mode) sealResult {
 	warn, err := k.sealer.SealNew(k.configDir(n), n, mode)
 	if err != nil {
 		var nd *protect.CredNotDurableError
 		var se *protect.CredSealError
 		switch {
 		case errors.As(err, &nd):
-			return fmt.Sprintf("the new key is in place, but the folder could not be synced, so the write may not be durable (%v). Run the command again.", nd.Err)
+			return sealResult{notDurable: true, stop: fmt.Sprintf("The new key is in place, but its folder could not be synced, so the write may not be durable (%v).", nd.Err)}
 		case errors.As(err, &se):
 			if mode == syscred.ModeTPM {
-				return syscred.TextSealFailed(se.Text)
+				return sealResult{stop: syscred.TextSealFailed(se.Text)}
 			}
-			return "systemd could not seal the connector's key: " + se.Text
+			return sealResult{stop: "systemd could not seal the connector's key: " + se.Text}
 		}
-		return "the connector's key could not be sealed: " + err.Error()
+		return sealResult{stop: "the connector's key could not be sealed: " + err.Error()}
 	}
-	if warn != nil {
-		fmt.Fprintf(out, "Note: %v. The new key is in place.\n", warn)
-	}
-	return ""
+	return sealResult{warn: warn}
 }
 
 // resetFailed clears a failed state on both units, so that the next start

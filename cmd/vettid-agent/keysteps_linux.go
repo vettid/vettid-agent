@@ -16,8 +16,10 @@ package main
 //	        key, sealed; reset-failed; restart the service. The lock is held
 //	        through the console exchange with the service (A3.10a, in
 //	        pair.go) and given up after it.
-//	forget: lock; the TPM check; stop; state-wipe; a placeholder sealed in
-//	        place of the key; reset-failed; start the socket only.
+//	forget: lock; stop; state-wipe (whatever it says, the key is replaced);
+//	        the TPM decision and a placeholder sealed in place of the key;
+//	        reset-failed; start the socket only. A failed or partial wipe, or
+//	        a failed seal, leaves the units stopped.
 //
 // Root never opens a path inside the state folder: state-wipe does, started
 // through a uid and gid drop to the connector's account.
@@ -228,8 +230,8 @@ func wipeAsConnector(n string, cfg keyConfig, check bool) (string, error) {
 		case check:
 			// A check changes nothing, whatever happened to it.
 			return "", errors.New(text)
-		case errors.As(err, &ee) && ee.ExitCode() == wipePartialExit:
-			return "", &wipePartialError{errors.New(strings.TrimPrefix(text, "PARTIAL: "))}
+		case errors.As(err, &ee) && (ee.ExitCode() == wipePartialExit || ee.ExitCode() == wipeNotDurableExit):
+			return "", &wipePartialError{err: errors.New(strings.TrimPrefix(text, "PARTIAL: ")), notDurable: ee.ExitCode() == wipeNotDurableExit}
 		case errors.As(err, &ee) && ee.Exited() && ee.ExitCode() == 1:
 			// A refusal before anything was touched.
 			return "", errors.New(text)
@@ -239,11 +241,11 @@ func wipeAsConnector(n string, cfg keyConfig, check bool) (string, error) {
 		}
 		// Killed, timed out, or an exit code that is not its own: what it
 		// did is not known.
-		return "", &wipePartialError{fmt.Errorf("state-wipe did not end as it should (%v), so what it did is not known", err)}
+		return "", &wipePartialError{err: fmt.Errorf("state-wipe did not end as it should (%v), so what it did is not known", err)}
 	}
 	res, err := parseWipeAnswer(stdout.String(), check)
 	if err != nil && !check {
-		return "", &wipePartialError{err}
+		return "", &wipePartialError{err: err}
 	}
 	return res, err
 }

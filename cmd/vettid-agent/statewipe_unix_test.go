@@ -252,3 +252,34 @@ func TestStateWipeFailuresAfterTheFirstChangeArePartial(t *testing.T) {
 		t.Errorf("a refusal: %v", err)
 	}
 }
+
+// After a failed folder sync the files are gone, and a retry has nothing to
+// remove: it still syncs, and says none only once the sync works.
+func TestStateWipeRetryAfterAFailedSync(t *testing.T) {
+	oldS := wipeSync
+	defer func() { wipeSync = oldS }()
+	d := wipeDir(t)
+	os.WriteFile(filepath.Join(d, state.StateFileName), []byte("S"), 0o600)
+	fail := true
+	wipeSync = func(*os.File) error {
+		if fail {
+			return syscall.EIO
+		}
+		return nil
+	}
+	for i := 0; i < 2; i++ { // the first removes the files; the second has none
+		_, err := wipeStateFolder(d, me(), false)
+		var partial *wipePartialError
+		if !errors.As(err, &partial) || !partial.notDurable {
+			t.Fatalf("attempt %d: %v", i+1, err)
+		}
+	}
+	// A check does not sync, and sees nothing.
+	if got, err := wipeStateFolder(d, me(), true); err != nil || got != wipeNone {
+		t.Errorf("check: %q %v", got, err)
+	}
+	fail = false
+	if got, err := wipeStateFolder(d, me(), false); err != nil || got != wipeNone {
+		t.Errorf("the third: %q %v", got, err)
+	}
+}
