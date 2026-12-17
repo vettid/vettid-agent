@@ -32,6 +32,15 @@ const (
 	ExitKernel   = 128 // the kernel is older than 5.14
 )
 
+// kernelGate refuses a kernel older than 5.14 or one whose release can't
+// be read.
+func kernelGate() error {
+	if !kernelAtLeastStrict(5, 14) {
+		return errors.New("the kernel is older than 5.14 or its release is not readable")
+	}
+	return nil
+}
+
 // Start is the helper's own start (AGENT-LINUX-RUNTIME §6): it checks its
 // socket, reads its root-owned configuration, checks the accounts as the
 // service does, the program it will start the launcher from, the core
@@ -69,8 +78,8 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 	// version is read strictly), and the key baseline of the sweeper's
 	// confirmation was measured on kernels of this age (chosen; not in the
 	// spec).
-	if !kernelAtLeastStrict(5, 14) {
-		return notReady(ExitKernel, CodeHelperNotReady, errors.New("the kernel is older than 5.14 or its release is not readable"))
+	if err := kernelGate(); err != nil {
+		return notReady(ExitKernel, CodeHelperNotReady, err)
 	}
 	var gids [2]uint32
 	for i := range gids {

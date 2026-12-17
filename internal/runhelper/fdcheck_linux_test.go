@@ -211,3 +211,14 @@ func TestKernelAtLeastStrict(t *testing.T) {
 		}
 	}
 }
+
+func TestKernelGate(t *testing.T) {
+	old := kernelRelease
+	t.Cleanup(func() { kernelRelease = old })
+	for rel, want := range map[string]bool{"6.8.0-1": true, "5.14.21": true, "5.10.0": false, "": false, "nonsense": false} {
+		kernelRelease = func() string { return rel }
+		if err := kernelGate(); (err == nil) != want {
+			t.Errorf("%q: %v", rel, err)
+		}
+	}
+}
