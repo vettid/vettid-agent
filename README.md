@@ -409,6 +409,7 @@ over standard input and output only. It offers these tools:
 |---|---|
 | `leash.list_available` | The items you shared with this agent: id, name, category and field labels, never values, and how you allow the agent to use each (`ways`: `use`, and where you allowed them `run`, `proxy` or `reveal`; the `programs` it may be run with and the `hosts` of its proxy, when your vault sends them) |
 | `leash.execute_action` | HMAC-SHA-256 of the agent's data keyed with one field's value, computed in your vault: the value never reaches the agent (the best way where it suffices) |
+| `leash.run_with_secret` | Runs one program with one field's value, given to that program only, and returns its exit code and its output with the value redacted. Only with the connector installed in its own account (`vettid-agent install`): here it answers `separate_account_required`, and nothing is sent to your vault |
 | `leash.request_secret` | An item's values (all fields, or those named), as the last resort: only for an item you allowed to be shown to this agent (`reveal`), asked on your phone every time |
 | `leash.check_status` | The outcome of a request that answered `pending` |
 | `leash.connection_info` | The vault and device ids, last contact, access session, grants, whether the agent is paused, whether your vault waits for your daily check |

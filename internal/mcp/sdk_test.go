@@ -108,7 +108,7 @@ func TestSDKClient(t *testing.T) {
 			for _, tl := range lt.Tools {
 				names = append(names, tl.Name)
 			}
-			if !slices.Equal(names, []string{ToolListAvailable, ToolExecuteAction, ToolRequestSecret, ToolCheckStatus, ToolConnectionInfo}) {
+			if !slices.Equal(names, []string{ToolListAvailable, ToolExecuteAction, ToolRunWithSecret, ToolRequestSecret, ToolCheckStatus, ToolConnectionInfo}) {
 				t.Fatalf("tools: %v", names)
 			}
 
