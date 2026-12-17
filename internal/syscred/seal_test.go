@@ -284,4 +284,3 @@ func TestSealRealFiles(t *testing.T) {
 		t.Errorf("the old bytes: %q", old)
 	}
 }
-
