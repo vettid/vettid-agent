@@ -931,3 +931,16 @@ func (c *consoleWriter) exit(code int) {
 		_ = channel.WriteExit(c.w, code)
 	}
 }
+
+// endMCP ends the stub's session, if one runs: its client loses its tools
+// at once, as a check that found the member an administrator says
+// (AGENT-LINUX-RUNTIME §11.3).
+func (h *serviceHost) endMCP() {
+	h.mu.Lock()
+	end := h.mcpEnd
+	active := h.mcpActive
+	h.mu.Unlock()
+	if active && end != nil {
+		end()
+	}
+}

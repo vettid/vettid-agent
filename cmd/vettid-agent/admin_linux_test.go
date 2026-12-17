@@ -142,3 +142,112 @@ func TestHelperCodesHaveTexts(t *testing.T) {
 		}
 	}
 }
+
+// A result that could not be completed keeps the member's flag and starts
+// the minute's wait, and its service reasons are kept; a result that is
+// admin only through the service accounts (the member's part complete and
+// clear) lifts the member's flag.
+func TestMembersNotCheckedPartIsKept(t *testing.T) {
+	lr := newAdminRuns()
+	at := time.Unix(7_000_000, 0)
+	lr.now = func() time.Time { return at }
+	lr.applyAdmin(adminMsg(runhelper.AdminAdmin, "group:docker"))
+	lr.applyAdmin(adminMsg(runhelper.AdminNotChecked, "unreadable:pam", "svc_group:docker"))
+	if !lr.memberAdmin.Load() {
+		t.Error("a result that could not be completed lifted the member's refusal")
+	}
+	lr.mu.Lock()
+	svc, nc := lr.svcAdmin, lr.notCheckedAt
+	lr.mu.Unlock()
+	if len(svc) != 1 || svc[0] != "svc_group:docker" || !nc.Equal(at) {
+		t.Errorf("service reasons %v, not checked at %v", svc, nc)
+	}
+	lr.applyAdmin(adminMsg(runhelper.AdminAdmin, "svc_group:docker"))
+	if lr.memberAdmin.Load() {
+		t.Error("a complete result with the member clear did not lift the flag")
+	}
+	lr.mu.Lock()
+	nc = lr.notCheckedAt
+	lr.mu.Unlock()
+	if !nc.IsZero() {
+		t.Error("a complete answer left the wait")
+	}
+	// Without the member's part complete, the wait starts again.
+	lr.applyAdmin(adminMsg(runhelper.AdminNotChecked, "unreadable:pam"))
+	if err := lr.gate(); err == nil {
+		t.Error("no wait after a not checked result")
+	}
+}
+
+// An answer that says admin ends the member's open sessions at once; one
+// that is only about the service's accounts does not.
+func TestAdminAnswerEndsOpenSessions(t *testing.T) {
+	lr := newAdminRuns()
+	n := 0
+	lr.onAdmin = func() { n++ }
+	lr.applyAdmin(adminMsg(runhelper.AdminAdmin, "svc_group"))
+	lr.applyAdmin(adminMsg(runhelper.AdminNotChecked, "timeout"))
+	lr.applyAdmin(adminMsg(runhelper.AdminClear))
+	if n != 0 {
+		t.Errorf("sessions ended %d times", n)
+	}
+	lr.applyAdmin(adminMsg(runhelper.AdminAdmin, "sudo_nopasswd"))
+	if n != 1 {
+		t.Errorf("sessions ended %d times, want 1", n)
+	}
+}
+
+func TestEndMCPEndsTheSession(t *testing.T) {
+	h := &serviceHost{}
+	ended := 0
+	h.endMCP() // none: nothing happens
+	h.mcpActive, h.mcpEnd = true, func() { ended++ }
+	h.endMCP()
+	if ended != 1 {
+		t.Errorf("ended %d times", ended)
+	}
+}
+
+// Until the first answer since the start the member's connections wait:
+// any answer closes the signal, and a service with its accounts refused
+// has no helper to ask.
+func TestFirstAnswerClosesTheSignal(t *testing.T) {
+	lr := newAdminRuns()
+	select {
+	case <-lr.checked:
+		t.Fatal("closed before an answer")
+	default:
+	}
+	lr.applyAdmin(adminMsg(runhelper.AdminNotChecked, "timeout"))
+	select {
+	case <-lr.checked:
+	default:
+		t.Error("not closed by an answer")
+	}
+	lr2 := newLinuxRuns("work", channel.ServiceConfig{}, newAccountsState("work", errors.New("not apart")), nopLog{})
+	lr2.startupCheck(context.Background())
+	select {
+	case <-lr2.checked:
+	default:
+		t.Error("a service with no helper to ask kept its members waiting")
+	}
+	// With a helper that can't be reached the check is tried again until
+	// the service stops, and the signal stays open.
+	lr3 := newAdminRuns()
+	old := startupRetry
+	startupRetry = 10 * time.Millisecond
+	defer func() { startupRetry = old }()
+	tries := 0
+	lr3.connect = func(context.Context, string) (*runhelper.Client, error) { tries++; return nil, errors.New("no helper") }
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	lr3.startupCheck(ctx)
+	select {
+	case <-lr3.checked:
+		t.Error("closed with no answer")
+	default:
+	}
+	if tries < 2 {
+		t.Errorf("tried %d times", tries)
+	}
+}

@@ -1660,6 +1660,71 @@ func TestRootRunHelperChecksSudoRules(t *testing.T) {
 	}
 }
 
+// With the run helper installed, the service asks it for the first
+// administrator check when it starts, and the member's tools wait for the
+// answer and then work, or are refused when the answer is admin.
+func TestRootRunHelperFirstCheckAdmitsTools(t *testing.T) {
+	h := setupHelper(t)
+	if got := h.as(h.member, "client", channel.OpMCP); got != "ok" {
+		t.Errorf("the member's tools with a helper: %q, want ok", got)
+	}
+	// A service that starts with a NOPASSWD rule in place finds it in its
+	// first check, and gives the member no tools (new connections wait for
+	// that answer).
+	_ = exec.Command("systemctl", "stop", h.service).Run()
+	f := "/etc/sudoers.d/90-vt-test-first-" + h.member
+	if err := os.WriteFile(f, []byte(h.member+" ALL=(ALL) NOPASSWD: ALL\n"), 0o440); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(f) })
+	if got := h.as(h.member, "client", channel.OpMCP); got != "member_is_admin" {
+		t.Errorf("the member's tools after the rule: %q, want member_is_admin", got)
+	}
+	// Status still answers the member.
+	if got := h.as(h.member, "client", channel.OpStatus); !strings.HasPrefix(got, "ok") {
+		t.Errorf("status for the member: %q", got)
+	}
+	_ = os.Remove(f)
+}
+
+// Paths the helper's unit hides (a home, /tmp, ...) are not read as empty:
+// an include or a time stamp folder under one is "could not check", so the
+// run is refused with the not-checked text, and sudo, which reads them in
+// the same unit, is not trusted on them.
+func TestRootRunHelperHiddenInputsAreNotChecked(t *testing.T) {
+	h := setupHelper(t)
+	if _, err := os.Stat("/usr/bin/sudo"); err != nil {
+		t.Skip("no sudo here")
+	}
+	inc := "/tmp/vt-hidden-include"
+	if err := os.WriteFile(inc, []byte(h.member+" ALL=(ALL) NOPASSWD: ALL\n"), 0o440); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(inc) })
+	for name, body := range map[string]string{
+		"an include under /tmp":        "@include " + inc + "\n",
+		"an include under /var/tmp":    "@include /var/tmp/vt-none\n",
+		"a time stamp folder in /home": "Defaults timestampdir=/home/vt-ts-none\n",
+		"a time stamp folder in /tmp":  "Defaults timestampdir=/tmp/vt-ts-none\n",
+	} {
+		f := "/etc/sudoers.d/90-vt-test-hidden"
+		if err := os.WriteFile(f, []byte(body), 0o440); err != nil {
+			t.Fatal(err)
+		}
+		_ = exec.Command("visudo", "-c", "-q", "-f", f).Run()
+		res := h.connector("steps", "VT_STEPS=whoami")
+		_ = os.Remove(f)
+		if len(res) != 1 || res[0].Started || res[0].Err != textAdminNotChecked {
+			t.Errorf("%s: %+v", name, res)
+		}
+		// The minute's wait is per connector process, so the next one asks again.
+	}
+	res := h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Err != "" || !res[0].Exited {
+		t.Errorf("with the files gone: %+v", res)
+	}
+}
+
 // The helper itself can't reach the system bus either: its unit hides
 // /run/dbus and /run/systemd/private from it, so it can't ask polkit or
 // logind (those are asked by a separate checker, AGENT-LINUX-RUNTIME

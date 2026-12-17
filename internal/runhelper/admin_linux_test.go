@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,17 +42,17 @@ func TestAdminCheckerChecksAtMostOnceAMinuteAfterAFailure(t *testing.T) {
 	}
 	reads := inputs
 	at = at.Add(59 * time.Second)
-	if r := a.Check(1001); r.Result != AdminNotChecked || len(r.Reasons) != 1 || r.Reasons[0] != "retry_later" || inputs != reads {
+	if r := a.Check(1001); r.Result != AdminNotChecked || len(r.Reasons) != 1 || r.Reasons[0] != admincheck.NRetryLater || inputs != reads {
 		t.Errorf("within the minute: %+v (%d reads, was %d)", r, inputs, reads)
 	}
 	at = at.Add(2 * time.Second)
-	if r := a.Check(1001); r.Result != AdminNotChecked || r.Reasons[0] == "retry_later" || inputs == reads {
+	if r := a.Check(1001); r.Result != AdminNotChecked || r.Reasons[0] == admincheck.NRetryLater || inputs == reads {
 		t.Errorf("after the minute: %+v (%d reads)", r, inputs)
 	}
 	// The minute counts from the check that failed.
 	reads = inputs
 	at = at.Add(30 * time.Second)
-	if r := a.Check(1001); r.Reasons[0] != "retry_later" || inputs != reads {
+	if r := a.Check(1001); r.Reasons[0] != admincheck.NRetryLater || inputs != reads {
 		t.Errorf("half a minute after the second failure: %+v", r)
 	}
 	// A complete answer (here: admin, uid 0) ends the wait.
@@ -60,7 +62,7 @@ func TestAdminCheckerChecksAtMostOnceAMinuteAfterAFailure(t *testing.T) {
 	}
 	at = at.Add(time.Second)
 	reads = inputs
-	if r := a.Check(1001); r.Reasons[0] == "retry_later" || inputs == reads {
+	if r := a.Check(1001); r.Reasons[0] == admincheck.NRetryLater || inputs == reads {
 		t.Errorf("after a complete answer: %+v", r)
 	}
 }
@@ -125,4 +127,39 @@ func TestCheckIsAnsweredWithAdminOnly(t *testing.T) {
 		t.Errorf("%+v %v", m, err)
 	}
 	_ = context.Background()
+}
+
+type slowSys struct {
+	unreadableSys
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (s *slowSys) Input(string, int) ([]byte, []admincheck.FileInfo, error) {
+	if s.calls.Add(1) == 1 {
+		close(s.started)
+	}
+	<-s.release
+	return nil, nil, errors.New("EIO")
+}
+
+// A request that arrives while a check runs shares its result: no second
+// run is queued behind it.
+func TestAdminCheckerSharesARunningCheck(t *testing.T) {
+	sys := &slowSys{started: make(chan struct{}), release: make(chan struct{})}
+	a := NewAdminChecker(channel.ServiceConfig{MemberUID: 1001, ConnectorUID: 990, RunnerUIDs: []uint32{991, 992}}, sys, nil)
+	res := make(chan AdminResult, 2)
+	go func() { res <- a.Check(1001) }()
+	<-sys.started
+	go func() { res <- a.Check(1001) }()
+	time.Sleep(100 * time.Millisecond)
+	close(sys.release)
+	r1, r2 := <-res, <-res
+	if !reflect.DeepEqual(r1, r2) || r1.Result != AdminNotChecked {
+		t.Errorf("%+v %+v", r1, r2)
+	}
+	if n := sys.calls.Load(); n > 2 { // passwd and group of the one run
+		t.Errorf("%d reads: a second check ran", n)
+	}
 }

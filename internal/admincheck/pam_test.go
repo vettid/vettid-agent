@@ -110,6 +110,17 @@ func TestStacksThatSkipThePassword(t *testing.T) {
 		{"only a decider", "sudo", map[string]string{"sudo": "auth required pam_unix.so\n"}, false, false},
 		{"decider or permit by control", "sudo", map[string]string{"sudo": "auth [success=ok default=ignore] pam_unix.so\nauth required pam_permit.so\n"}, false, true},
 		{"permit after a jump over deny", "sudo", map[string]string{"sudo": "auth [success=1 default=ignore] pam_succeed_if.so user = x\nauth requisite pam_deny.so\nauth required pam_permit.so\n"}, false, true},
+		// A jump leaves the status as it was and only skips modules
+		// (Linux-PAM's pam_authenticate): a user who fails the test is
+		// let in without the password.
+		{"a failing jump skips the password", "su", map[string]string{"su": "auth required pam_env.so\nauth [success=ok default=1] pam_succeed_if.so user ingroup wheel\nauth required pam_unix.so\n"}, false, true},
+		{"a succeeding jump skips the password", "su", map[string]string{"su": "auth required pam_env.so\nauth [success=1 default=ignore] pam_succeed_if.so user ingroup wheel\nauth required pam_unix.so\n"}, false, true},
+		{"a jump over a module that fails the stack", "su", map[string]string{"su": "auth [success=1 default=ignore] pam_succeed_if.so user ingroup wheel\nauth required pam_deny.so\nauth required pam_permit.so\n"}, false, true},
+		{"a failing jump is not a failure of the stack", "su", map[string]string{"su": "auth required pam_unix.so\nauth [success=ok default=1] pam_succeed_if.so user ingroup wheel\nauth required pam_permit.so\n"}, false, false},
+		// `done` with a negative impression only acts as `ok`: the stack
+		// goes on and a later reset can reach success.
+		{"done after a bad goes on", "sudo", map[string]string{"sudo": "auth [default=bad] pam_deny.so\nauth sufficient pam_permit.so\nauth [success=reset] pam_permit.so\nauth required pam_permit.so\n"}, false, true},
+		{"done after a bad, no reset", "sudo", map[string]string{"sudo": "auth [default=bad] pam_deny.so\nauth sufficient pam_permit.so\nauth required pam_permit.so\n"}, false, false},
 		{"a substack that skips", "sudo", map[string]string{"sudo": "auth substack inner\n", "inner": "auth sufficient pam_permit.so\n"}, false, true},
 		{"a substack that asks", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_deny.so\n", "inner": "auth required pam_unix.so\n"}, false, false},
 		{"done inside a substack ends only it", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_unix.so\n", "inner": "auth sufficient pam_permit.so\n"}, false, false},
@@ -213,5 +224,26 @@ func TestParsePamDetails(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(lines[0].Args, " "), "nullok") {
 		t.Errorf("%+v", lines[0].Args)
+	}
+}
+
+// A module given by a path outside the system's module folders is not one
+// the code knows, whatever it is called.
+func TestPamModuleByPath(t *testing.T) {
+	for path, unknown := range map[string]bool{
+		"/lib/security/pam_unix.so":                      false,
+		"/usr/lib/x86_64-linux-gnu/security/pam_unix.so": false,
+		"/usr/lib64/security/pam_unix.so":                false,
+		"/lib/aarch64-linux-gnu/security/pam_unix.so":    false,
+		"/opt/x/pam_unix.so":                             true,
+		"/tmp/security/pam_unix.so":                      true,
+		"/usr/lib/security/../x/pam_unix.so":             true,
+		"../security/pam_unix.so":                        true,
+		"/usr/lib/security/sub/pam_unix.so":              true,
+	} {
+		r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required " + path + "\n"}), "sudo", false)
+		if (r.Unknown != "") != unknown || (err != nil) != unknown {
+			t.Errorf("%s: %+v %v", path, r, err)
+		}
 	}
 }

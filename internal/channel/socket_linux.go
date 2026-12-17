@@ -117,6 +117,14 @@ type ListenConfig struct {
 	// AGENT-LINUX-RUNTIME §11.3, "Between checks"). It is read at each
 	// connection.
 	MemberAdminNow *atomic.Bool
+	// Checked, if set, is closed once the run helper's first administrator
+	// check has answered since the service started. Until then the member's
+	// connection waits (up to CheckedWait) and is refused if it is still
+	// not answered: a service that has just started has no result, and a
+	// flag that is false only for want of one must not read as clear
+	// (§11.3; chosen; not in the spec).
+	Checked     <-chan struct{}
+	CheckedWait time.Duration
 	// Version is this program's version; a client of another version is
 	// refused.
 	Version string
@@ -504,7 +512,7 @@ func (l *Listener) hello(c *ServerConn, busy bool, cred *unix.Ucred, gids []uint
 	var id Identity
 	if gerr != nil {
 		err = fmt.Errorf("the client's groups can't be read: %w", gerr)
-	} else if id, err = l.identify(cred, gids); err == nil {
+	} else if id, err = l.identify(cred, gids, op); err == nil {
 		err = Admit(op, id)
 		// On Linux root asks for pair, forget and status only: the live
 		// query and the runners op are the Windows service's (and a later
@@ -520,6 +528,8 @@ func (l *Listener) hello(c *ServerConn, busy bool, cred *unix.Ucred, gids []uint
 		if errors.Is(err, ErrMemberIsAdmin) {
 			why = ErrMemberIsAdmin
 		}
+		// The wait for the first check may have used up the hello's time.
+		_ = c.File.SetDeadline(time.Now().Add(l.cfg.helloWait))
 		_ = refuse(c.File, l.cfg.Version, why)
 		c.Close()
 		l.refused(op, err)
@@ -541,10 +551,27 @@ func (l *Listener) hello(c *ServerConn, busy bool, cred *unix.Ucred, gids []uint
 // gid 0, or if the group database or the groups the client holds (gids,
 // SO_PEERGROUPS) name one of adminGroups: both are read at each
 // connection, and if either can't be, the client is refused.
-func (l *Listener) identify(cred *unix.Ucred, gids []uint32) (Identity, error) {
+func (l *Listener) identify(cred *unix.Ucred, gids []uint32, op Op) (Identity, error) {
 	id := Identity{Member: cred.Uid == l.cfg.MemberUID, ElevatedAdmin: cred.Uid == 0}
 	if !id.Member {
 		return id, nil
+	}
+	if l.cfg.Checked != nil && op == OpMCP {
+		// Only tools depend on the answer. The wait is shorter than the
+		// client's hello limit, so the client is refused, not left hanging.
+		wait := l.cfg.CheckedWait
+		if wait == 0 {
+			wait = 8 * time.Second
+		}
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-l.cfg.Checked:
+		case <-t.C:
+			return Identity{}, errors.New("the administrator check has not answered yet")
+		case <-l.done:
+			return Identity{}, ErrNotAllowed
+		}
 	}
 	if l.cfg.MemberAdmin || (l.cfg.MemberAdminNow != nil && l.cfg.MemberAdminNow.Load()) || cred.Gid == 0 || slices.Contains(gids, 0) {
 		id.HoldsAdmins = true

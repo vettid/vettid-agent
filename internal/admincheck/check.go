@@ -53,6 +53,11 @@ type Sys interface {
 type FileInfo struct {
 	UID, GID uint32
 	Mode     uint32 // the permission bits, setuid, setgid and sticky
+	// ACL is the access list (the system.posix_acl_access attribute's
+	// bytes), if the entry has one; ACLBad says it has an attribute that
+	// could not be read, so no judgment can be made of it.
+	ACL    string
+	ACLBad bool
 }
 
 // ExecResult is a finished program.
@@ -115,6 +120,14 @@ type Config struct {
 	External External
 }
 
+// UnitHidden are the paths the helper's unit hides from it (its own
+// ProtectHome=yes, PrivateTmp=yes, InaccessiblePaths= and
+// TemporaryFileSystem=): a program that reads them there sees an empty or
+// missing place, so what the check reads, or sudo reads for it, under one
+// would be judged on nothing. The list is kept in step with
+// install.RunHelperServiceText by a test there.
+var UnitHidden = []string{"/home", "/root", "/run/user", "/tmp", "/var/tmp", "/dev/shm", "/run/dbus", "/run/systemd/private"}
+
 // Bounds of §11.3 and §11.2.
 const (
 	// Overall is the checks' whole time; each sudo call's 4 s is inside it.
@@ -176,7 +189,7 @@ type checkRun struct {
 	doas       []DoasRule
 	sudoJudge  sudoJudge
 	sawNullok  bool
-	bin        *sudoBin // the sudo whose rules were read
+	bins       []sudoBin // the original sudos whose rules were read
 	pending    []pendingChain
 	shadow     map[string][]string
 	haveShadow bool
@@ -188,12 +201,25 @@ type checkRun struct {
 // can change"; polkit's own account for its rules folders comes with the
 // polkit part).
 func ChainChangeable(s Subject, chain []FileInfo) bool {
+	yes, unknown := ChainState(s, chain)
+	return yes || unknown
+}
+
+// ChainState is ChainChangeable with what can't be judged told apart: an
+// access list that can't be read or parsed on some entry is unknown, unless
+// another entry already makes the chain changeable.
+func ChainState(s Subject, chain []FileInfo) (changeable, unknown bool) {
 	for _, fi := range chain {
-		if fi.UID != 0 || canWrite(s, fi) {
-			return true
+		if fi.UID != 0 {
+			return true, false
 		}
+		yes, unk := canWriteACL(s, fi)
+		if yes {
+			return true, false
+		}
+		unknown = unknown || unk
 	}
-	return false
+	return false, unknown
 }
 
 type pendingChain struct {
@@ -208,8 +234,12 @@ func (k *checkRun) judge(class string, chain []FileInfo) {
 		k.pending = append(k.pending, pendingChain{class, chain})
 		return
 	}
-	if ChainChangeable(k.member, chain) {
+	yes, unknown := ChainState(k.member, chain)
+	switch {
+	case yes:
 		k.c.Admin(RInputChangeable, class)
+	case unknown:
+		k.c.NotChecked(NInput, class)
 	}
 }
 
@@ -273,18 +303,36 @@ func (k *checkRun) all(ctx context.Context) {
 	k.emptyPasswords()
 	k.serviceAccounts(ctx)
 	k.probes(ctx)
-	if cf.External != nil {
-		ex := cf.External(ctx)
-		for _, r := range ex.Admin {
-			k.c.addTo(&k.c.admin, r)
-		}
-		for _, r := range ex.NotChecked {
-			k.c.addTo(&k.c.notChecked, r)
-		}
-		for _, r := range ex.Reported {
-			k.c.addTo(&k.c.reported, r)
-		}
+	if cf.External == nil {
+		// Polkit and logind are asked by the policy checker, whose result
+		// a later part reads; until a helper has one, that half of the
+		// check is not made, so nothing it reads can be clear (§11.1:
+		// every check fails closed).
+		k.c.NotChecked(NExternal, "polkit")
+		return
 	}
+	ex := cf.External(ctx)
+	// Whatever the source gives goes through Name: a code is a word and a
+	// short name from a fixed alphabet, never a file's text.
+	for _, r := range ex.Admin {
+		k.c.addTo(&k.c.admin, normalCode(r))
+	}
+	for _, r := range ex.NotChecked {
+		k.c.addTo(&k.c.notChecked, normalCode(r))
+	}
+	for _, r := range ex.Reported {
+		k.c.addTo(&k.c.reported, normalCode(r))
+	}
+}
+
+// normalCode makes a code of an outside source safe: word and name each
+// through Name.
+func normalCode(s string) string {
+	w, n, has := strings.Cut(s, ":")
+	if !has {
+		return Name(w)
+	}
+	return Name(w) + ":" + Name(n)
 }
 
 // groups: the refusing groups, and the reported ones.
@@ -304,6 +352,26 @@ func (k *checkRun) groups() {
 			k.c.Report("group", "tty")
 		}
 	}
+}
+
+// canWriteACL is canWrite for an entry that may have an access list: the
+// list can give the member write access the mode bits do not show. unknown
+// says the list could not be judged.
+func canWriteACL(s Subject, fi FileInfo) (yes, unknown bool) {
+	if canWrite(s, fi) {
+		return true, false
+	}
+	if fi.ACLBad {
+		return false, true
+	}
+	if fi.ACL == "" {
+		return false, false
+	}
+	ok, err := aclMayWrite(s, fi.UID, fi.GID, fi.ACL)
+	if err != nil {
+		return false, true
+	}
+	return ok, false
 }
 
 // canWrite: the member can write a file with this owner and mode: it is
@@ -331,8 +399,14 @@ func (k *checkRun) usrLocal() {
 		case errors.Is(err, fs.ErrNotExist):
 		case err != nil:
 			k.c.NotChecked(NInput, "usr_local")
-		case canWrite(k.member, fi):
-			k.c.Admin(RUsrLocalWritable, "")
+		default:
+			yes, unknown := canWriteACL(k.member, fi)
+			switch {
+			case yes:
+				k.c.Admin(RUsrLocalWritable, "")
+			case unknown:
+				k.c.NotChecked(NInput, "usr_local")
+			}
 		}
 	}
 }
@@ -390,23 +464,35 @@ func (k *checkRun) sudo(ctx context.Context) {
 	if len(bins) == 0 {
 		return
 	}
-	if len(bins) > 1 {
-		// Two original sudos judge alike; the first one's view of the
-		// rules is read, the other's setuid file only has to be a good one.
-		bins = bins[:1]
+	// Every setuid sudo is judged (§11.2): a second one can read other
+	// rules or have other built-in settings. The rules of one sudoers file
+	// are read once, whoever asks for them.
+	k.bins = bins
+	seen := map[string]bool{}
+	for _, b := range bins {
+		b := b
+		j := sudoJudge{f: Facts{Subject: k.member, DefaultTimeout: b.ver.TimeoutMinutes, DirChangeable: func(d string) (bool, error) {
+			ch, err := sys.Chain(d)
+			if err != nil {
+				return false, err
+			}
+			yes, unknown := ChainState(k.member, ch)
+			if unknown && !yes {
+				return false, errUnclassified // an access list that can't be judged
+			}
+			return yes, nil
+		}}, c: k.c}
+		// This host's view, for the member.
+		if ll, ok := k.listFor(ctx, b, k.member); ok {
+			j.ll(ll)
+		}
+		// Every host's rules.
+		if key := siblingConvert(b.path) + " " + b.ver.SudoersPath; !seen[key] {
+			seen[key] = true
+			k.allHosts(ctx, b, &j)
+		}
+		k.sudoJudge.merge(j)
 	}
-	b := bins[0]
-	k.bin = &b
-	k.sudoJudge = sudoJudge{f: Facts{Subject: k.member, DefaultTimeout: b.ver.TimeoutMinutes, DirChangeable: func(d string) (bool, error) {
-		ch, err := sys.Chain(d)
-		return err == nil && ChainChangeable(k.member, ch), err
-	}}, c: k.c}
-	// This host's view, for the member.
-	if ll, ok := k.listFor(ctx, b, k.member); ok {
-		k.sudoJudge.ll(ll)
-	}
-	// Every host's rules.
-	k.allHosts(ctx, b)
 }
 
 // execFailed reports an exec that did not finish, as "could not check".
@@ -461,7 +547,7 @@ func siblingConvert(sudo string) string {
 	return path.Join(dir, "cvtsudoers")
 }
 
-func (k *checkRun) allHosts(ctx context.Context, b sudoBin) {
+func (k *checkRun) allHosts(ctx context.Context, b sudoBin, j *sudoJudge) {
 	sys := k.cf.Sys
 	cv := siblingConvert(b.path)
 	if err := sys.CheckRoot(cv); err != nil {
@@ -489,7 +575,7 @@ func (k *checkRun) allHosts(ctx context.Context, b sudoBin) {
 		return
 	}
 	k.rules = append(k.rules, r)
-	if err := r.judgeInto(&k.sudoJudge); err != nil {
+	if err := r.judgeInto(j); err != nil {
 		k.c.NotChecked(NUnparsed, "sudoers_json")
 	}
 	k.sudoersInputs(file, 0)
@@ -498,6 +584,36 @@ func (k *checkRun) allHosts(ctx context.Context, b sudoBin) {
 const maxIncludeDepth = 32
 
 var includeRE = regexp.MustCompile(`^[#@]include(dir)?[ \t]+(.+)$`)
+
+// includeLikeRE is a line that is, or can be, an include directive.
+var includeLikeRE = regexp.MustCompile(`^[#@]include(dir)?([ \t\\"]|$)`)
+
+type logicalLine struct {
+	text   string
+	joined bool // made of more than one line (a trailing backslash)
+}
+
+// logicalLines joins lines that end in a backslash, as sudo reads them.
+func logicalLines(text string) []logicalLine {
+	var out []logicalLine
+	var cur strings.Builder
+	joined := false
+	for _, l := range strings.Split(text, "\n") {
+		if strings.HasSuffix(l, "\\") {
+			cur.WriteString(strings.TrimSuffix(l, "\\"))
+			joined = true
+			continue
+		}
+		cur.WriteString(l)
+		out = append(out, logicalLine{cur.String(), joined})
+		cur.Reset()
+		joined = false
+	}
+	if cur.Len() > 0 {
+		out = append(out, logicalLine{cur.String(), true})
+	}
+	return out
+}
 
 // sudoersInputs reads the sudoers file and its includes as inputs.
 func (k *checkRun) sudoersInputs(file string, depth int) {
@@ -509,14 +625,23 @@ func (k *checkRun) sudoersInputs(file string, depth int) {
 	if !ok {
 		return
 	}
-	for _, raw := range strings.Split(string(b), "\n") {
-		l := strings.TrimSpace(raw)
+	for _, raw := range logicalLines(string(b)) {
+		l := strings.TrimSpace(raw.text)
 		m := includeRE.FindStringSubmatch(l)
 		if m == nil {
+			if includeLikeRE.MatchString(l) {
+				// An include the reading can't take apart is not skipped.
+				k.c.NotChecked(NUnparsed, "sudoers_include")
+			}
 			continue
 		}
-		arg := strings.Trim(strings.TrimSpace(m[2]), `"`)
-		if strings.Contains(arg, "%") || arg == "" {
+		arg := strings.TrimSpace(m[2])
+		if len(arg) >= 2 && arg[0] == '"' && arg[len(arg)-1] == '"' {
+			arg = arg[1 : len(arg)-1]
+		}
+		if raw.joined || strings.ContainsAny(arg, "%\\\"' \t") || arg == "" {
+			// A "%h" or "%H", an escape, a quote, a space or a line
+			// continuation: what sudo reads may not be what the text says.
 			k.c.NotChecked(NUnparsed, "sudoers_include")
 			continue
 		}
@@ -656,6 +781,14 @@ func (k *checkRun) pam() {
 // emptyPasswords applies §11.1's empty-password rules.
 func (k *checkRun) emptyPasswords() {
 	empty := EmptyPasswords(k.acc, k.shadow)
+	for _, u := range k.acc.Users {
+		// Another account with uid 0 (beside root) that is not empty is
+		// reported: it has a password, or is locked (§11.1, reported, not
+		// counted; chosen: "another" means beside root).
+		if u.UID == 0 && u.Name != "root" && !empty[u.Name] {
+			k.c.Report("uid_zero_other", "")
+		}
+	}
 	if len(empty) == 0 {
 		return
 	}
@@ -721,7 +854,6 @@ func (k *checkRun) serviceAccounts(ctx context.Context) {
 	if len(k.cf.Service) == 0 {
 		return
 	}
-	bin := k.bin
 	for _, uid := range k.cf.Service {
 		s, ok := k.acc.SubjectByUID(uid)
 		if !ok {
@@ -743,8 +875,8 @@ func (k *checkRun) serviceAccounts(ctx context.Context) {
 				k.c.Admin(RSvcSudo, "")
 			}
 		}
-		if bin != nil {
-			if ll, ok := k.listFor(ctx, *bin, s); ok && !ll.NotAllowed && len(ll.Rules) > 0 {
+		for _, bin := range k.bins {
+			if ll, ok := k.listFor(ctx, bin, s); ok && !ll.NotAllowed && len(ll.Rules) > 0 {
 				k.c.Admin(RSvcSudo, "")
 			}
 		}

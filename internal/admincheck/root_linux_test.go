@@ -337,25 +337,38 @@ func TestRootDropTicketOnTheRealFolder(t *testing.T) {
 	needRoot(t)
 	name := "vttickettest"
 	uid := testMember(t, name)
-	if err := os.MkdirAll(TicketDir, 0o711); err != nil {
-		t.Fatal(err)
+	var files []string
+	for _, d := range []string{TicketDir, SudoRsTickets} {
+		if _, err := os.Stat(d); err != nil {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			dir := d
+			t.Cleanup(func() { _ = os.Remove(dir) })
+		}
 	}
-	f := filepath.Join(TicketDir, name)
-	other := filepath.Join(TicketDir, "vt-other-keep")
-	for _, p := range []string{f, other} {
+	mine := []string{filepath.Join(TicketDir, name), filepath.Join(SudoRsTickets, strconv.Itoa(int(uid)))}
+	other := []string{filepath.Join(TicketDir, "vt-other-keep"), filepath.Join(SudoRsTickets, "65001")}
+	files = append(mine, other...)
+	for _, p := range files {
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		p := p
+		t.Cleanup(func() { _ = os.Remove(p) })
 	}
-	t.Cleanup(func() { _ = os.Remove(f); _ = os.Remove(other) })
 	t.Setenv("SUDO_UID", strconv.Itoa(int(uid)))
 	if err := DropInvokerTicket(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(f); err == nil {
-		t.Error("the member's time stamp is still there")
+	for _, p := range mine {
+		if _, err := os.Lstat(p); err == nil {
+			t.Errorf("%s is still there", p)
+		}
 	}
-	if _, err := os.Lstat(other); err != nil {
-		t.Error("another account's time stamp was removed")
+	for _, p := range other {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("another account's time stamp %s was removed", p)
+		}
 	}
 }

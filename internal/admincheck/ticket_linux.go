@@ -12,8 +12,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TicketDir is sudo's time stamp folder (AGENT-LINUX-RUNTIME §11.5).
-const TicketDir = "/run/sudo/ts"
+// The time stamp folders (AGENT-LINUX-RUNTIME §11.5): the original sudo's,
+// whose files are named by the user's name, and sudo-rs's, whose files are
+// named by uid (its BASE_PATH is /var/run/sudo-rs/ts, which is this one).
+const (
+	TicketDir     = "/run/sudo/ts"
+	SudoRsTickets = "/run/sudo-rs/ts"
+)
 
 // DropTicket removes the invoking member's sudo time stamp, as the
 // elevated commands (pair, forget, the elevated status) do when they start
@@ -67,13 +72,21 @@ func DropTicket(sudoUID string, euid int, lookup func(uid string) (string, error
 }
 
 // DropInvokerTicket is DropTicket for this process: SUDO_UID from the
-// environment, the account database by uid, the real folder.
+// environment, the account database by uid, both real folders. The first
+// error is returned, and the other folder is tried all the same.
 func DropInvokerTicket() error {
-	return DropTicket(os.Getenv("SUDO_UID"), os.Geteuid(), func(uid string) (string, error) {
+	lookup := func(uid string) (string, error) {
 		u, err := user.LookupId(uid)
 		if err != nil {
 			return "", err
 		}
 		return u.Username, nil
-	}, TicketDir, 0)
+	}
+	var first error
+	for _, d := range []string{TicketDir, SudoRsTickets} {
+		if err := DropTicket(os.Getenv("SUDO_UID"), os.Geteuid(), lookup, d, 0); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }

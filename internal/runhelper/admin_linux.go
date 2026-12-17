@@ -32,8 +32,9 @@ type AdminChecker struct {
 	// now is the clock, replaced by tests.
 	now func() time.Time
 
-	failed bool
-	at     time.Time
+	failed  bool
+	at      time.Time
+	running *flight
 }
 
 // NewAdminChecker makes the checker for a pairing: the member's account,
@@ -53,18 +54,42 @@ func NewAdminChecker(svc channel.ServiceConfig, sys admincheck.Sys, external adm
 	}
 }
 
+// flight is a check that is running; a second request for one shares its
+// result instead of queueing a second run, so the time a request waits
+// stays inside the checks' own bound (Overall), which the connector's wait
+// is longer than.
+type flight struct {
+	done chan struct{}
+	res  AdminResult
+}
+
 // Check makes the checks for the member (the helper's Config.Admin).
 func (a *AdminChecker) Check(memberUID uint32) AdminResult {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.failed && a.now().Sub(a.at) < admincheck.RetryAfter {
-		return AdminResult{Result: AdminNotChecked, Reasons: []string{"retry_later"}}
+		a.mu.Unlock()
+		return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NRetryLater}}
 	}
+	if f := a.running; f != nil {
+		a.mu.Unlock()
+		<-f.done
+		return f.res
+	}
+	f := &flight{done: make(chan struct{})}
+	a.running = f
+	a.mu.Unlock()
+
 	cf := a.base
 	cf.MemberUID = memberUID
 	out := cf.Run(context.Background())
+
+	a.mu.Lock()
 	a.failed = out.Result == AdminNotChecked
 	a.at = a.now()
+	a.running = nil
+	f.res = out
+	close(f.done)
+	a.mu.Unlock()
 	return out
 }
 

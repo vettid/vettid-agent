@@ -25,7 +25,33 @@ import (
 // resolves links itself so every folder on the way is looked at, reads
 // without following a link at the end, and runs programs by their fixed
 // paths.
-type System struct{}
+type System struct {
+	// ExtraHidden are further paths the helper's unit hides (the member's
+	// home when install hid it beside ProtectHome=); with UnitHidden they
+	// are never read, and any input, include or time stamp folder under
+	// one is "could not check".
+	ExtraHidden []string
+}
+
+// errHidden is a read or a walk that reaches a path the unit hides.
+var errHidden = errors.New("a path the helper's unit hides")
+
+func under(p, dir string) bool { return p == dir || strings.HasPrefix(p, dir+"/") }
+
+// hidden says whether p is under a path the unit hides.
+func (sy System) hidden(p string) bool {
+	for _, d := range UnitHidden {
+		if under(p, d) {
+			return true
+		}
+	}
+	for _, d := range sy.ExtraHidden {
+		if d != "" && d != "/" && under(p, d) {
+			return true
+		}
+	}
+	return false
+}
 
 // CallBound is each program's time (§11.2: 4 s), and MaxOutput its output
 // (1 MiB).
@@ -42,6 +68,34 @@ func infoOf(st *unix.Stat_t) FileInfo {
 	return FileInfo{UID: st.Uid, GID: st.Gid, Mode: st.Mode & 0o7777}
 }
 
+// infoAt is infoOf with the entry's access list.
+func infoAt(p string, st *unix.Stat_t) FileInfo { return infoAtFollow(p, st, false) }
+
+func infoAtFollow(p string, st *unix.Stat_t, follow bool) FileInfo {
+	fi := infoOf(st)
+	if !follow && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return fi
+	}
+	buf := make([]byte, 4096)
+	get := unix.Lgetxattr
+	if follow {
+		get = unix.Getxattr
+	}
+	n, err := get(p, "system.posix_acl_access", buf)
+	switch {
+	case err == nil:
+		fi.ACL = string(buf[:n])
+	case errors.Is(err, unix.ENODATA), errors.Is(err, unix.ENOTSUP):
+	default:
+		// Too long, or not readable: no judgment can be made of it.
+		fi.ACLBad = true
+	}
+	return fi
+}
+
+// sameFile compares owner and mode (not the access list).
+func sameFile(a, b FileInfo) bool { return a.UID == b.UID && a.GID == b.GID && a.Mode == b.Mode }
+
 const maxLinks = 40
 
 // walk resolves an absolute path component by component, as the kernel
@@ -49,7 +103,7 @@ const maxLinks = 40
 // non-link entry on the way, "/" first. A missing entry is fs.ErrNotExist;
 // missingOK lets the walk end at the last entry that exists (resolved is
 // that entry's path).
-func walk(p string, missingOK bool) (resolved string, chain []FileInfo, isDir bool, err error) {
+func (sy System) walk(p string, missingOK bool) (resolved string, chain []FileInfo, isDir bool, err error) {
 	if !strings.HasPrefix(p, "/") || strings.IndexByte(p, 0) >= 0 {
 		return "", nil, false, errors.New("not an absolute path")
 	}
@@ -57,7 +111,7 @@ func walk(p string, missingOK bool) (resolved string, chain []FileInfo, isDir bo
 	if err := unix.Lstat("/", &st); err != nil {
 		return "", nil, false, err
 	}
-	chain = []FileInfo{infoOf(&st)}
+	chain = []FileInfo{infoAt("/", &st)}
 	cur := "/"
 	isDir = true
 	comps := strings.Split(p, "/")
@@ -73,6 +127,11 @@ func walk(p string, missingOK bool) (resolved string, chain []FileInfo, isDir bo
 			continue
 		}
 		next := path.Join(cur, c)
+		if sy.hidden(next) {
+			// Read in the unit, the path is an empty mount or missing:
+			// never "not there".
+			return "", nil, false, errHidden
+		}
 		if err := unix.Lstat(next, &st); err != nil {
 			if missingOK && errors.Is(err, unix.ENOENT) {
 				return cur, chain, true, nil
@@ -97,7 +156,7 @@ func walk(p string, missingOK bool) (resolved string, chain []FileInfo, isDir bo
 			comps = append(strings.Split(target, "/"), comps...)
 			continue
 		}
-		chain = append(chain, infoOf(&st))
+		chain = append(chain, infoAt(next, &st))
 		cur = next
 		isDir = st.Mode&unix.S_IFMT == unix.S_IFDIR
 		if len(comps) > 0 && !isDir && !allEmpty(comps) {
@@ -117,8 +176,8 @@ func allEmpty(c []string) bool {
 }
 
 // Input reads a regular file without following a link at its end.
-func (System) Input(p string, max int) ([]byte, []FileInfo, error) {
-	res, chain, isDir, err := walk(p, false)
+func (sy System) Input(p string, max int) ([]byte, []FileInfo, error) {
+	res, chain, isDir, err := sy.walk(p, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -139,7 +198,7 @@ func (System) Input(p string, max int) ([]byte, []FileInfo, error) {
 		return nil, nil, errors.New("not a regular file")
 	}
 	// The file read is the file the chain describes.
-	if last := chain[len(chain)-1]; last != infoOf(&st) {
+	if last := chain[len(chain)-1]; !sameFile(last, infoOf(&st)) {
 		return nil, nil, errors.New("the file changed while it was read")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
@@ -153,8 +212,8 @@ func (System) Input(p string, max int) ([]byte, []FileInfo, error) {
 }
 
 // InputDir lists a folder.
-func (System) InputDir(p string) ([]string, []FileInfo, error) {
-	res, chain, isDir, err := walk(p, false)
+func (sy System) InputDir(p string) ([]string, []FileInfo, error) {
+	res, chain, isDir, err := sy.walk(p, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -173,13 +232,13 @@ func (System) InputDir(p string) ([]string, []FileInfo, error) {
 }
 
 // Chain is the chain of p, or of the nearest folder that exists.
-func (System) Chain(p string) ([]FileInfo, error) {
-	_, chain, _, err := walk(p, true)
+func (sy System) Chain(p string) ([]FileInfo, error) {
+	_, chain, _, err := sy.walk(p, true)
 	return chain, err
 }
 
 // Stat follows links.
-func (System) Stat(p string) (FileInfo, error) {
+func (sy System) Stat(p string) (FileInfo, error) {
 	var st unix.Stat_t
 	if err := unix.Stat(p, &st); err != nil {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
@@ -187,16 +246,16 @@ func (System) Stat(p string) (FileInfo, error) {
 		}
 		return FileInfo{}, err
 	}
-	return infoOf(&st), nil
+	return infoAtFollow(p, &st, true), nil
 }
 
 // FindSetuid gives the resolved paths of the setuid regular files with
 // these names in SetuidDirs.
-func (System) FindSetuid(names []string) ([]string, error) {
+func (sy System) FindSetuid(names []string) ([]string, error) {
 	var out []string
 	for _, d := range SetuidDirs {
 		for _, n := range names {
-			res, chain, isDir, err := walk(path.Join(d, n), false)
+			res, chain, isDir, err := sy.walk(path.Join(d, n), false)
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
 				continue
@@ -224,8 +283,8 @@ func (System) FindSetuid(names []string) ([]string, error) {
 // CheckRoot is §6's folder checks on p's resolved path: every folder
 // root's with no group or other write, and the file root's, regular, with
 // no group or other write.
-func (System) CheckRoot(p string) error {
-	_, chain, isDir, err := walk(p, false)
+func (sy System) CheckRoot(p string) error {
+	_, chain, isDir, err := sy.walk(p, false)
 	if err != nil {
 		return err
 	}
@@ -266,7 +325,7 @@ func (l *limited) Write(p []byte) (int, error) {
 // Exec runs a program by its absolute path: no PATH search, only LC_ALL=C
 // and PATH=/usr/bin:/bin, standard input from /dev/null, its own process
 // group (ended with it), at most CallBound and MaxOutput.
-func (System) Exec(ctx context.Context, program string, args []string) (ExecResult, error) {
+func (sy System) Exec(ctx context.Context, program string, args []string) (ExecResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, CallBound)
 	defer cancel()
 	devnull, err := os.Open(os.DevNull)
@@ -280,13 +339,31 @@ func (System) Exec(ctx context.Context, program string, args []string) (ExecResu
 	out, errb := &limited{max: MaxOutput}, &limited{max: MaxOutput}
 	cmd.Stdout, cmd.Stderr = out, errb
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
-	runErr := cmd.Run()
-	// Whatever the program left in its group goes with it.
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if err := cmd.Start(); err != nil {
+		return ExecResult{}, err
 	}
+	// The program's whole group is ended before its leader is reaped, so
+	// the group id can't have gone to another process: wait for the leader
+	// to exit without reaping it (WNOWAIT), kill the group, then reap.
+	pid := cmd.Process.Pid
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		var info unix.Siginfo
+		for {
+			if err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil); err != unix.EINTR {
+				return
+			}
+		}
+	}()
+	select {
+	case <-exited:
+	case <-ctx.Done():
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	<-exited
+	runErr := cmd.Wait()
 	res := ExecResult{Stdout: out.buf.String(), Stderr: errb.buf.String(), TooLong: out.over || errb.over}
 	var ee *exec.ExitError
 	switch {

@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
@@ -76,7 +77,7 @@ func (c *Config) defaults() {
 	if c.Admin == nil {
 		// No checker is never "clear".
 		c.Admin = func(uint32) AdminResult {
-			return AdminResult{Result: AdminNotChecked, Reasons: []string{"no_checker"}}
+			return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NNoChecker}}
 		}
 	}
 }

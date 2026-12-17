@@ -56,7 +56,7 @@ type answer struct {
 }
 
 // Probe makes the probes of targets as who.
-func (System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) []ProbeResult {
+func (sy System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) []ProbeResult {
 	// The parent, as root, resolves each target and describes its chain.
 	type job struct {
 		t        ProbeTarget
@@ -68,7 +68,7 @@ func (System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) []P
 	jobs := make([]job, len(targets))
 	for i, t := range targets {
 		j := job{t: t}
-		res, chain, isDir, err := walk(t.Path, false)
+		res, chain, isDir, err := sy.walk(t.Path, false)
 		switch {
 		case err != nil || isDir:
 			j.missing = true
@@ -78,7 +78,14 @@ func (System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) []P
 			}
 		default:
 			j.resolved, j.chain = res, chain
-			j.acl = hasACL(res)
+			j.acl = false
+			for _, fi := range chain {
+				// Any entry on the way with an access list, or one that could
+				// not be read, is not judged from mode bits alone.
+				if fi.ACL != "" || fi.ACLBad {
+					j.acl = true
+				}
+			}
 		}
 		jobs[i] = j
 	}
@@ -207,23 +214,6 @@ func openProbe(p string) error {
 	}
 	unix.Close(fd)
 	return nil
-}
-
-// hasACL says whether a path carries a POSIX access list (or whether that
-// can't be told).
-func hasACL(p string) bool {
-	buf := make([]byte, 1)
-	for _, name := range []string{"system.posix_acl_access"} {
-		_, err := unix.Getxattr(p, name, buf)
-		switch {
-		case err == nil, errors.Is(err, unix.ERANGE):
-			return true
-		case errors.Is(err, unix.ENODATA), errors.Is(err, unix.ENOTSUP):
-		default:
-			return true
-		}
-	}
-	return false
 }
 
 // modeAllows says whether the owner and mode bits of every folder (search)

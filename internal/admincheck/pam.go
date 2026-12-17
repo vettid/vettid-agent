@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -293,6 +294,12 @@ var moduleClasses = map[string]moduleClass{
 	"pam_ecryptfs": classBoth, "pam_succeed_if": classBoth, "pam_wheel": classBoth, "pam_ssh_agent_auth": classBoth,
 }
 
+var moduleDirRE = regexp.MustCompile(`^/(usr/)?lib(64|32|x32)?(/[a-z0-9_]+-linux-[a-z0-9_]+)?/security$`)
+
+// systemModuleDir says whether d is a folder the distributions keep PAM
+// modules in (a module in another folder may be any program).
+func systemModuleDir(d string) bool { return moduleDirRE.MatchString(d) }
+
 func classOf(l PamLine) moduleClass {
 	c := moduleClasses[l.Module]
 	if l.Module == "pam_u2f" {
@@ -326,7 +333,8 @@ type walker struct {
 
 type wstate struct {
 	pc      int
-	status  int // 0 unset, 1 success, 2 failure
+	status  int  // 0 unset, 1 success, 2 failure
+	neg     bool // the impression is negative: a bad or die came first (until a reset)
 	tainted bool
 }
 
@@ -363,6 +371,13 @@ func scanModules(lines []PamLine, res *StackResult) {
 		if l.Substack {
 			scanModules(l.sub, res)
 			continue
+		}
+		if strings.Contains(l.rawModule, "/") && !systemModuleDir(path.Dir(l.rawModule)) {
+			// A module outside the system's module folders is not one the
+			// code knows, whatever its name (§11.1).
+			if res.Unknown == "" {
+				res.Unknown = l.Module
+			}
 		}
 		switch classOf(l) {
 		case classUnknown:
@@ -454,7 +469,7 @@ func (w *walker) run(lines []PamLine, rootokSucceeds bool, depth int) (map[outco
 			nexts = append(nexts, next{action{kind: actIgnore}, false, false})
 		}
 		for _, n := range nexts {
-			ns := wstate{pc: s.pc + 1, status: s.status, tainted: s.tainted || n.t}
+			ns := wstate{pc: s.pc + 1, status: s.status, neg: s.neg, tainted: s.tainted || n.t}
 			result := 2
 			if n.ok {
 				result = 1
@@ -471,17 +486,23 @@ func (w *walker) run(lines []PamLine, rootokSucceeds bool, depth int) (map[outco
 				ns.status = okRule()
 			case actDone:
 				ns.status = okRule()
-				finish(ns, false)
-				continue
+				if !ns.neg {
+					finish(ns, false)
+					continue
+				}
+				// Linux-PAM: with a negative impression `done` is only
+				// `ok`: the stack goes on, and a later `reset` can still
+				// reach success.
 			case actBad:
-				ns.status = 2
+				ns.status, ns.neg = 2, true
 			case actDie:
 				finish(wstate{status: 2, tainted: ns.tainted}, true)
 				continue
 			case actReset:
-				ns.status = 0
+				ns.status, ns.neg = 0, false
 			case actJump:
-				ns.status = okRule()
+				// Linux-PAM's pam_authenticate leaves the impression and
+				// the status as they were and only skips modules.
 				ns.pc += n.a.n
 			}
 			if err := step(ns); err != nil {

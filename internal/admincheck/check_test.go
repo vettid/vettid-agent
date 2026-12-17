@@ -145,7 +145,9 @@ func baseSys(t *testing.T) *fakeSys {
 }
 
 func baseCfg(s Sys) Config {
-	return Config{Sys: s, MemberUID: 1001, Service: []uint32{2001, 2002, 2003}, Refusing: []string{"docker", "lxd", "disk"}, Report: true}
+	return Config{Sys: s, MemberUID: 1001, Service: []uint32{2001, 2002, 2003}, Refusing: []string{"docker", "lxd", "disk"}, Report: true,
+		// The policy checker's part: a clear one, as the tests are about the rest.
+		External: func(context.Context) ExternalResult { return ExternalResult{} }}
 }
 
 func runCheck(t *testing.T, s *fakeSys, mod func(*Config)) Outcome {
@@ -253,6 +255,12 @@ func TestEmptyPasswordRules(t *testing.T) {
 		"another uid 0 account, with nullok": {shadow: "root:!:1\ntoor::1\n", mod: func(s *fakeSys) {
 			s.files["/etc/passwd"] = fakeFile{data: fxPasswd + "toor:x:0:0:::\n"}
 		}, admin: []string{"empty_password:other"}},
+		"another uid 0 account with a password": {shadow: "root:!:1\ntoor:$6$x:1\n", mod: func(s *fakeSys) {
+			s.files["/etc/passwd"] = fakeFile{data: fxPasswd + "toor:x:0:0:::\n"}
+		}, rep: []string{"uid_zero_other"}},
+		"another uid 0 account, locked": {shadow: "root:!:1\ntoor:!:1\n", mod: func(s *fakeSys) {
+			s.files["/etc/passwd"] = fakeFile{data: fxPasswd + "toor:x:0:0:::\n"}
+		}, rep: []string{"uid_zero_other"}},
 		"another account's, without nullok": {shadow: "root:!:1\nother::1\n", mod: func(s *fakeSys) {
 			s.files["/etc/pam.d/common-auth"] = fakeFile{data: strings.Replace(debianCommonAuth, " nullok", "", 1)}
 			s.files["/etc/group"] = fakeFile{data: fxGroup + "wheel:x:10:other\n"}
@@ -776,6 +784,24 @@ func TestExternalSeam(t *testing.T) {
 	}
 }
 
+// With no policy checker's result (a helper before the checker lands), the
+// polkit and logind half is not checked: nothing reads as clear, and the
+// outside source's codes go through Name.
+func TestNoExternalResultIsNotChecked(t *testing.T) {
+	o := runCheck(t, baseSys(t), func(c *Config) { c.External = nil })
+	if o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"external:polkit"}) {
+		t.Errorf("%+v", o)
+	}
+	o = runCheck(t, baseSys(t), func(c *Config) {
+		c.External = func(context.Context) ExternalResult {
+			return ExternalResult{Admin: []string{"Polkit:Some Rule/x"}, NotChecked: []string{"external:" + strings.Repeat("a", 60)}, Reported: []string{"ok:fine.so"}}
+		}
+	})
+	if !reflect.DeepEqual(o.Reasons, []string{"polkit:other"}) || !reflect.DeepEqual(o.Reported, []string{"ok:fine"}) {
+		t.Errorf("%+v", o)
+	}
+}
+
 func TestOverallBound(t *testing.T) {
 	s := baseSys(t)
 	s.exec = func(p string, a []string) (ExecResult, error) {
@@ -816,5 +842,168 @@ func TestChainChangeable(t *testing.T) {
 		if got := ChainChangeable(s, c.chain); got != c.want {
 			t.Errorf("%s: %v", name, got)
 		}
+	}
+}
+
+// An include that the reading can't take apart is "could not check", never
+// skipped: an escaped space, a quote, a line continuation, a %h.
+func TestUnparsableIncludesAreNotChecked(t *testing.T) {
+	for name, text := range map[string]string{
+		"an escaped space": "@include /etc/a\\ b\n",
+		"a continuation":   "@include /etc/\\\nmore\n",
+		"a quote inside":   "@include \"/etc/a b\"\n",
+		"no argument":      "@include\n",
+		"a bad dir":        "#includedir\n",
+		"a joined name":    "#inc\\\nlude /etc/more\n",
+	} {
+		s := baseSys(t)
+		s.files["/etc/sudoers"] = fakeFile{data: text}
+		s.files["/etc/more"] = fakeFile{data: "Defaults env_reset\n"}
+		o := runCheck(t, s, nil)
+		if o.Result != OutNotChecked || !contains(o.Reasons, "unparsed:sudoers_include") {
+			t.Errorf("%s: %+v", name, o)
+		}
+	}
+	// A plain include and a comment that only starts alike are read.
+	s := baseSys(t)
+	s.files["/etc/sudoers"] = fakeFile{data: "#includes are explained in the manual\n@include /etc/more\n"}
+	s.files["/etc/more"] = fakeFile{data: "Defaults env_reset\n"}
+	if o := runCheck(t, s, nil); o.Result != OutClear {
+		t.Errorf("%+v", o)
+	}
+}
+
+func aclRaw(es ...[3]uint32) string {
+	b := []byte{2, 0, 0, 0}
+	for _, e := range es {
+		b = append(b, byte(e[0]), byte(e[0]>>8), byte(e[1]), byte(e[1]>>8), byte(e[2]), byte(e[2]>>8), byte(e[2]>>16), byte(e[2]>>24))
+	}
+	return string(b)
+}
+
+const none = 0xFFFFFFFF
+
+// An access list on an input or a folder on its way counts as the mode bits
+// do; one that can't be judged is "could not check".
+func TestAccessListsOfInputs(t *testing.T) {
+	memberRW := aclRaw([3]uint32{aclUserObj, 6, none}, [3]uint32{aclUser, 6, 1001}, [3]uint32{aclGroupObj, 4, none}, [3]uint32{aclMask, 6, none}, [3]uint32{aclOther, 4, none})
+	maskedOff := aclRaw([3]uint32{aclUserObj, 6, none}, [3]uint32{aclUser, 6, 1001}, [3]uint32{aclGroupObj, 4, none}, [3]uint32{aclMask, 4, none}, [3]uint32{aclOther, 4, none})
+	groupW := aclRaw([3]uint32{aclUserObj, 6, none}, [3]uint32{aclGroupObj, 4, none}, [3]uint32{aclGroup, 6, 1002}, [3]uint32{aclMask, 6, none}, [3]uint32{aclOther, 4, none})
+	otherW := aclRaw([3]uint32{aclUserObj, 6, none}, [3]uint32{aclGroupObj, 4, none}, [3]uint32{aclOther, 6, none})
+	for name, c := range map[string]struct {
+		fi      FileInfo
+		changed bool
+		unknown bool
+	}{
+		"a named user with write":             {FileInfo{UID: 0, Mode: 0o644, ACL: memberRW}, true, false},
+		"a named user cut off by the mask":    {FileInfo{UID: 0, Mode: 0o644, ACL: maskedOff}, false, false},
+		"a named group the member is in":      {FileInfo{UID: 0, Mode: 0o664, ACL: groupW}, true, false},
+		"other with write":                    {FileInfo{UID: 0, Mode: 0o646, ACL: otherW}, true, false},
+		"an attribute that could not be read": {FileInfo{UID: 0, Mode: 0o644, ACLBad: true}, false, true},
+		"an attribute that does not parse":    {FileInfo{UID: 0, Mode: 0o644, ACL: "junk"}, false, true},
+	} {
+		chain := []FileInfo{{UID: 0, Mode: 0o755}, c.fi}
+		ch, unk := ChainState(Subject{User: User{Name: "fxuser", UID: 1001, GID: 1001}, GIDs: []uint32{1001, 1002}}, chain)
+		if ch != c.changed || unk != c.unknown {
+			t.Errorf("%s: changeable %v unknown %v", name, ch, unk)
+		}
+	}
+	// In a run: the include file and its folder.
+	s := baseSys(t)
+	s.files["/etc/sudoers.d/90-x"] = fakeFile{chain: []FileInfo{{UID: 0, Mode: 0o755}, {UID: 0, Mode: 0o755}, {UID: 0, Mode: 0o644, ACL: memberRW}}}
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:sudoers"}) {
+		t.Errorf("a file with an access list: %+v", o)
+	}
+	s = baseSys(t)
+	s.dirCh = map[string][]FileInfo{"/etc/sudoers.d": {{UID: 0, Mode: 0o755}, {UID: 0, Mode: 0o755, ACL: memberRW}}}
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"input_changeable:sudoers"}) {
+		t.Errorf("a folder with an access list: %+v", o)
+	}
+	s = baseSys(t)
+	s.files["/etc/sudoers.d/90-x"] = fakeFile{chain: []FileInfo{{UID: 0, Mode: 0o755}, {UID: 0, Mode: 0o755, ACLBad: true}, {UID: 0, Mode: 0o644}}}
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !contains(o.Reasons, "input:sudoers") {
+		t.Errorf("an access list that can't be read: %+v", o)
+	}
+	// /usr/local and the time stamp folder.
+	s = baseSys(t)
+	s.stats = map[string]FileInfo{"/usr/local/bin": {UID: 0, Mode: 0o755, ACL: memberRW}}
+	if o := runCheck(t, s, nil); !reflect.DeepEqual(adminReasons(o), []string{"usr_local_writable"}) {
+		t.Errorf("/usr/local: %+v", o)
+	}
+	s = baseSys(t)
+	s.stats = map[string]FileInfo{"/usr/local/bin": {UID: 0, Mode: 0o755, ACLBad: true}}
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked || !contains(o.Reasons, "input:usr_local") {
+		t.Errorf("/usr/local, unreadable list: %+v", o)
+	}
+}
+
+// A result that is admin only through the service's accounts is that only
+// when the member's part was complete and clear; otherwise the member's
+// not-checked part stays (and the service's reasons ride along).
+func TestServiceAdminDoesNotHideTheMembersNotChecked(t *testing.T) {
+	c := &Collector{}
+	c.Admin(RSvcGroup, "docker")
+	c.NotChecked(NUnreadable, "pam")
+	o := c.Outcome()
+	if o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"svc_group:docker", "unreadable:pam"}) {
+		t.Errorf("%+v", o)
+	}
+	if o.MemberAdmin() || !reflect.DeepEqual(o.ServiceReasons(), []string{"svc_group:docker"}) {
+		t.Errorf("%+v", o)
+	}
+	c = &Collector{}
+	c.Admin(RSvcGroup, "docker")
+	if o := c.Outcome(); o.Result != OutAdmin || o.MemberAdmin() {
+		t.Errorf("%+v", o)
+	}
+	// The member's own admin reason wins over not checked, as before.
+	c = &Collector{}
+	c.Admin(RGroup, "docker")
+	c.NotChecked(NUnreadable, "pam")
+	c.Admin(RSvcGroup, "docker")
+	if o := c.Outcome(); o.Result != OutAdmin || !o.MemberAdmin() {
+		t.Errorf("%+v", o)
+	}
+}
+
+// Every setuid sudo is judged: a second one that reads other rules finds
+// what the first does not (§11.2), and a sudo that reads the same file is
+// not read twice.
+func TestEverySudoIsJudged(t *testing.T) {
+	s := baseSys(t)
+	s.setuid["sudo"] = []string{"/usr/bin/sudo", "/usr/local/bin/sudo"}
+	s.files["/usr/local/etc/sudoers"] = fakeFile{data: "Defaults env_reset\n"}
+	base := s.exec
+	s.exec = func(p string, a []string) (ExecResult, error) {
+		switch {
+		case p == "/usr/local/bin/sudo" && len(a) == 1:
+			return ExecResult{Stdout: strings.Replace(fixture(t, "Vroot.txt"), "Sudoers path: /etc/sudoers", "Sudoers path: /usr/local/etc/sudoers", 1)}, nil
+		case p == "/usr/local/bin/cvtsudoers":
+			return ExecResult{Stdout: fixture(t, "nopasswd.json")}, nil
+		case p == "/usr/local/bin/sudo" && a[0] == "-ll":
+			return ExecResult{Stdout: "User " + a[2] + " is not allowed to run sudo on testhost.\n"}, nil
+		}
+		return base(p, a)
+	}
+	o := runCheck(t, s, nil)
+	if o.Result != OutAdmin || !contains(o.Reasons, "sudo_nopasswd") {
+		t.Errorf("%+v", o)
+	}
+	// The same file twice is read once.
+	s = baseSys(t)
+	s.setuid["sudo"] = []string{"/usr/bin/sudo", "/usr/bin/sudo.again"}
+	n := 0
+	base = s.exec
+	s.exec = func(p string, a []string) (ExecResult, error) {
+		if strings.HasSuffix(p, "cvtsudoers") {
+			n++
+		}
+		if p == "/usr/bin/sudo.again" {
+			p = "/usr/bin/sudo"
+		}
+		return base(p, a)
+	}
+	if o := runCheck(t, s, nil); o.Result != OutClear || n != 1 {
+		t.Errorf("%+v, cvtsudoers called %d times", o, n)
 	}
 }

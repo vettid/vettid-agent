@@ -298,9 +298,9 @@ func ParseLL(out string) (*LL, error) {
 // touch authentication (§11.2). A name maps to the polarities it is on the
 // list with: "both", or "neg" (only its negation).
 var benign = map[string]string{
-	"env_reset": "both", "env_keep": "both", "env_delete": "both", "env_check": "both",
+	"env_reset": "both", "env_keep": "both", "env_delete": "both",
 	"mail_badpass": "both", "secure_path": "both", "use_pty": "both", "lecture": "both",
-	"lecture_file": "both", "lecture_status_dir": "both", "insults": "both", "logfile": "both",
+	"insults": "both", "logfile": "both",
 	"visiblepw": "neg", "badpass_message": "both", "passwd_tries": "both", "passwd_timeout": "both",
 	"pwfeedback": "both", "editor": "both", "requiretty": "both", "always_set_home": "both",
 	"set_home": "both", "match_group_by_gid": "both", "always_query_group_plugin": "both",
@@ -351,6 +351,17 @@ type sudoJudge struct {
 	rootpw, targetpw, runaspw bool
 	// runasDefault is the value of runas_default, "" for root.
 	runasDefault string
+}
+
+// merge takes what another sudo's judging found out about the passwords of
+// other accounts.
+func (j *sudoJudge) merge(o sudoJudge) {
+	j.rootpw = j.rootpw || o.rootpw
+	j.targetpw = j.targetpw || o.targetpw
+	j.runaspw = j.runaspw || o.runaspw
+	if o.runasDefault != "" {
+		j.runasDefault = o.runasDefault
+	}
 }
 
 // maxTimeoutMinutes is a day: past it, after one use, sudo does not ask
@@ -693,29 +704,21 @@ func optionEntries(raws []json.RawMessage) ([]entry, error) {
 	return out, nil
 }
 
-// Judge applies §11.1 to the rules of every host: a Defaults entry bound
-// to the subject (or to no user: a host, a command or a run-as binding
-// counts whatever it names) and every option of every rule that applies
+// Judge applies §11.1 to the rules of every host: every Defaults entry,
+// whatever it is bound to, and every option of every rule that applies
 // to the subject, whatever its host, command and run-as user.
 func (r *Rules) judgeInto(j *sudoJudge) error {
 	for _, d := range r.doc.Defaults {
-		applies := true
-		if len(d.Binding) > 0 {
-			// The kind of the binding: a user binding is matched to the
-			// subject; any other kind counts whatever it names.
-			it0, err := parseItem(d.Binding[0])
-			if err != nil {
+		// A binding is not matched to the subject: in the JSON a user
+		// binding (Defaults:name) and a run-as binding (Defaults>name)
+		// have the same shape, and a run-as binding applies to the member
+		// whoever it names. Every entry counts, whatever it is bound to
+		// (chosen; not in the spec: §11.2 says only that a binding to a
+		// host, a command or a run-as user counts whatever it names).
+		for _, raw := range d.Binding {
+			if _, err := parseItem(raw); err != nil {
 				return err
 			}
-			switch it0.Kind {
-			case "username", "usergroup", "netgroup", "nonunixgroup", "userid", "usergid":
-				if applies, err = matches(d.Binding, j.f.Subject); err != nil {
-					return err
-				}
-			}
-		}
-		if !applies {
-			continue
 		}
 		es, err := optionEntries(d.Options)
 		if err != nil {

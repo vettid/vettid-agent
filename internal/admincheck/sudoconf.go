@@ -1,6 +1,21 @@
 package admincheck
 
-import "strings"
+import (
+	"path"
+	"regexp"
+	"strings"
+)
+
+var sudoModuleDirRE = regexp.MustCompile(`^/usr/(local/)?lib(exec|64|32)?(/[a-z0-9_-]+-linux-[a-z0-9_]+)?/sudo$`)
+
+// sudoersModule says whether m is sudo's own sudoers module: sudoers.so by
+// name (found in sudo's module folder) or by a path in one of the system's.
+func sudoersModule(m string) bool {
+	if m == "sudoers.so" {
+		return true
+	}
+	return path.Base(m) == "sudoers.so" && sudoModuleDirRE.MatchString(path.Dir(m))
+}
 
 // JudgeSudoConf judges /etc/sudo.conf (AGENT-LINUX-RUNTIME §11.1: "a policy
 // plugin in /etc/sudo.conf other than sudoers_policy"). Directives are
@@ -24,7 +39,12 @@ func JudgeSudoConf(text string, c *Collector) {
 			}
 			switch f[1] {
 			case "sudoers_policy":
-				if len(f) > 3 {
+				switch {
+				case !sudoersModule(f[2]):
+					// The name is sudoers_policy but the module is not the
+					// sudoers one: another policy, whatever it is called.
+					c.Admin(RSudoPlugin, "")
+				case len(f) > 3:
 					c.NotChecked(NUnknownEntry, "sudoers_policy_args")
 				}
 			case "sudoers_io", "sudoers_audit", "sudoers_approval":

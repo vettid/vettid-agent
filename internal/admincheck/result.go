@@ -1,6 +1,7 @@
 package admincheck
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -95,10 +96,11 @@ const (
 	NSudoersHosts = "sudoers_other_hosts"
 	NTimeout      = "timeout"
 	NRetryLater   = "retry_later"
-	NProbe        = "probe"    // :service a root service's probe could not be judged
-	NInput        = "input"    // :class an input's owner or mode could not be read
-	NExternal     = "external" // :what a part of the check that is not built here
-	NGroups       = "groups"   // the group database can't name the member's groups
+	NNoChecker    = "no_checker" // a helper started with no checker
+	NProbe        = "probe"      // :service a root service's probe could not be judged
+	NInput        = "input"      // :class an input's owner or mode could not be read
+	NExternal     = "external"   // :what a part of the check that is not built here
+	NGroups       = "groups"     // the group database can't name the member's groups
 )
 
 // Collector gathers findings.
@@ -127,20 +129,47 @@ func (c *Collector) Report(word, name string) { c.addTo(&c.reported, code(word, 
 // AnyAdmin says whether a reason was added.
 func (c *Collector) AnyAdmin() bool { return len(c.admin) > 0 }
 
-// Outcome is the verdict: admin if any reason was found (an administrator
-// stays one though something else could not be checked), else not checked
-// if anything could not be, else clear.
+// Outcome is the verdict. The member's part decides first: admin if a
+// reason that is the member's own was found (an administrator stays one
+// though something else could not be checked), else not checked if
+// anything could not be. Only when the member's part is clear is a
+// result admin through the service's own accounts alone (the "svc_"
+// reasons): a result that is not complete never reads as one about the
+// service only, and never lifts the member's refusal. The service's
+// reasons ride along in the not-checked result too, so they are not lost.
 func (c *Collector) Outcome() Outcome {
 	r := Outcome{Reported: sorted(c.reported)}
+	var member, svc []string
+	for _, a := range c.admin {
+		if ServiceReason(a) {
+			svc = append(svc, a)
+		} else {
+			member = append(member, a)
+		}
+	}
 	switch {
-	case len(c.admin) > 0:
+	case len(member) > 0:
 		r.Result, r.Reasons = OutAdmin, sorted(c.admin)
 	case len(c.notChecked) > 0:
-		r.Result, r.Reasons = OutNotChecked, sorted(c.notChecked)
+		r.Result, r.Reasons = OutNotChecked, sorted(append(slices.Clone(c.notChecked), svc...))
+	case len(svc) > 0:
+		r.Result, r.Reasons = OutAdmin, sorted(svc)
 	default:
 		r.Result = OutClear
 	}
 	return r
+}
+
+// ServiceReasons are the service accounts' reasons of an outcome, whatever
+// its result.
+func (o Outcome) ServiceReasons() []string {
+	var out []string
+	for _, r := range o.Reasons {
+		if ServiceReason(r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func sorted(l []string) []string {

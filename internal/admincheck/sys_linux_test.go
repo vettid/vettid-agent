@@ -1,0 +1,123 @@
+//go:build linux
+
+package admincheck
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// A program that is still running at its time limit is killed with its
+// whole group, and what it left behind goes when it exits.
+func TestExecEndsTheGroup(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	// A background child that outlives the shell, and a shell that exits.
+	sh := "/bin/sh"
+	res, err := System{}.Exec(context.Background(), sh, []string{"-c", "sleep 60 & echo $! > " + pidFile + "; echo out"})
+	if err != nil || res.Code != 0 || !strings.Contains(res.Stdout, "out") {
+		t.Fatalf("%+v %v", res, err)
+	}
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := unix.Kill(pid, 0); errors.Is(err, unix.ESRCH) {
+			break
+		}
+		// A killed child may stay a zombie until init reaps it.
+		if st, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); strings.Contains(string(st), ") Z ") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := unix.Kill(pid, 0); err == nil {
+		if st, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); !strings.Contains(string(st), ") Z ") {
+			t.Errorf("the child %d of the program is still running", pid)
+			_ = unix.Kill(pid, unix.SIGKILL)
+		}
+	}
+	// The limit.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	t0 := time.Now()
+	res, err = System{}.Exec(ctx, sh, []string{"-c", "sleep 30"})
+	if !res.TimedOut && err == nil {
+		t.Errorf("not timed out: %+v", res)
+	}
+	if time.Since(t0) > 3*time.Second {
+		t.Errorf("took %s", time.Since(t0))
+	}
+}
+
+// A path under one the unit hides is never read as "not there": the walk
+// says so, and so does a link into one.
+func TestWalkRefusesHiddenPaths(t *testing.T) {
+	// The unit's own list first; then it is emptied, as the test's folders
+	// are under /tmp, which it hides.
+	for _, p := range []string{"/home/x", "/root/.x", "/run/user/1000/x", "/tmp/x", "/var/tmp/x"} {
+		if !(System{}).hidden(p) {
+			t.Errorf("%s is not hidden", p)
+		}
+		if _, _, err := (System{}).Input(p, 10); !errors.Is(err, errHidden) {
+			t.Errorf("Input %s: %v", p, err)
+		}
+	}
+	for _, p := range []string{"/etc/sudoers", "/homework", "/tmpx", "/usr/local/etc"} {
+		if (System{}).hidden(p) {
+			t.Errorf("%s is hidden", p)
+		}
+	}
+	old := UnitHidden
+	UnitHidden = nil
+	defer func() { UnitHidden = old }()
+	hidden := t.TempDir()
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hidden, "f"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "g"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hidden, filepath.Join(other, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(hidden, "f"), filepath.Join(other, "flink")); err != nil {
+		t.Fatal(err)
+	}
+	sy := System{ExtraHidden: []string{hidden}}
+	for _, p := range []string{hidden, filepath.Join(hidden, "f"), filepath.Join(other, "link"), filepath.Join(other, "link", "f"), filepath.Join(other, "flink"), filepath.Join(hidden, "missing")} {
+		if _, _, err := sy.Input(p, 100); !errors.Is(err, errHidden) {
+			t.Errorf("Input %s: %v", p, err)
+		}
+		if _, err := sy.Chain(p); !errors.Is(err, errHidden) {
+			t.Errorf("Chain %s: %v", p, err)
+		}
+	}
+	if _, _, err := sy.InputDir(filepath.Join(other, "link")); !errors.Is(err, errHidden) {
+		t.Errorf("InputDir: %v", err)
+	}
+	if _, _, err := sy.Input(filepath.Join(other, "g"), 100); err != nil {
+		t.Errorf("a path that is not hidden: %v", err)
+	}
+	// A broken link inside a hidden place, and the probe's view of one.
+	res := sy.Probe(context.Background(), nobody2(), []ProbeTarget{{Name: "x", Path: filepath.Join(other, "flink")}})
+	if res[0].Status != ProbeCouldNot {
+		t.Errorf("a probe through a hidden path: %d", res[0].Status)
+	}
+}
+
+func nobody2() Subject {
+	return Subject{User: User{Name: "nobody", UID: 65534, GID: 65534}, GIDs: []uint32{65534}}
+}

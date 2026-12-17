@@ -374,8 +374,9 @@ func TestRulesJSONFailsClosed(t *testing.T) {
 	}
 }
 
-// A Defaults entry bound to another user is not the member's; one bound to
-// a host, a command or a run-as user counts whatever it names.
+// A Defaults entry counts whatever it is bound to: the JSON shows a user
+// binding (Defaults:name) and a run-as binding (Defaults>name) alike, and a
+// run-as binding applies to the member whoever it names.
 func TestDefaultsBindings(t *testing.T) {
 	doc := func(binding string) string {
 		return `{"Defaults":[{"Binding":[` + binding + `],"Options":[{"authenticate":false}]}]}`
@@ -385,11 +386,11 @@ func TestDefaultsBindings(t *testing.T) {
 		want    bool
 	}{
 		{`{"username":"fxuser"}`, true},
-		{`{"username":"bob"}`, false},
+		{`{"username":"bob"}`, true},
 		{`{"usergroup":"fxgrp"}`, true},
 		{`{"hostname":"otherhost"}`, true},
 		{`{"command":"/bin/ls"}`, true},
-		{`{"username":"root"}`, false},
+		{`{"username":"root"}`, true},
 	} {
 		r, err := ParseRulesJSON([]byte(doc(c.binding)))
 		if err != nil {
@@ -401,6 +402,18 @@ func TestDefaultsBindings(t *testing.T) {
 		}
 		if got := len(col.admin) > 0; got != c.want {
 			t.Errorf("%s: %v", c.binding, got)
+		}
+	}
+}
+
+// §11.2's list of harmless entries grows only by a revision of the note:
+// entries it does not list are not checked.
+func TestEntriesOutsideTheListAreNotChecked(t *testing.T) {
+	for _, n := range []string{"lecture_file", "lecture_status_dir", "env_check"} {
+		col := &Collector{}
+		(&sudoJudge{f: facts(), c: col}).entry(entry{Name: n, Op: "=", Value: "x"})
+		if !reflect.DeepEqual(col.notChecked, []string{"unknown_entry:" + n}) {
+			t.Errorf("%s: %v", n, col.notChecked)
 		}
 	}
 }
