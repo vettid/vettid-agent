@@ -209,6 +209,12 @@ func TestHeldGroups(t *testing.T) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
+	// Gid 0 counts with no group of that gid in the database.
+	nb := newDB(n)
+	nb.group = nb.group[1:]
+	if err := checkHeldGroups(nb.db(t), n, []uint32{990, 0}); err == nil {
+		t.Error("gid 0 held, with no group 0 in the database, passed")
+	}
 	// Through CheckAccounts, with the databases of the test's own.
 	dir := t.TempDir()
 	pw, gr := dir+"/passwd", dir+"/group"
