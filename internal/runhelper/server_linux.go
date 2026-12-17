@@ -1,0 +1,407 @@
+//go:build linux
+
+package runhelper
+
+// The helper's server (AGENT-LINUX-RUNTIME §6, §7, §9): one connection at
+// a time, the connector's uid only, a run per `start` with its own
+// goroutine, and the end of every run (kill the cgroup, remove the run's
+// folder, clean the slot) whatever way it ended.
+//
+// Every run ends with an `ended` message, after an `error` if there was
+// one, except a `start` refused before any run existed (the error alone).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// Config is what the helper runs on.
+type Config struct {
+	Name string
+	Svc  channel.ServiceConfig
+	// RunnerGIDs are the runners' primary gids, slot 1 then 2, read from
+	// the account database at the helper's start.
+	RunnerGIDs [2]uint32
+	Root       *RunRoot
+	Cg         *Cgroups
+	CgroupRoot string
+	// LauncherPath is the program the launcher is started from.
+	LauncherPath string
+	// Admin is the member's administrator check (§11.5); GroupCheck for
+	// now.
+	Admin func(memberUID uint32) AdminResult
+	// CorePattern reads /proc/sys/kernel/core_pattern.
+	CorePattern func() (string, error)
+	Cleaners    [2]*Cleaner
+	Log         *slog.Logger
+
+	// Waits; zero means the default.
+	LaunchWait  time.Duration // the launcher's answer (30 s; chosen)
+	GoWait      time.Duration // the connector's go or refuse (60 s; chosen)
+	CollectWait time.Duration // the connector's `collected` (30 s; chosen)
+}
+
+func (c *Config) defaults() {
+	if c.LaunchWait == 0 {
+		c.LaunchWait = 30 * time.Second
+	}
+	if c.GoWait == 0 {
+		c.GoWait = 60 * time.Second
+	}
+	if c.CollectWait == 0 {
+		c.CollectWait = 30 * time.Second
+	}
+	if c.Admin == nil {
+		c.Admin = GroupCheck
+	}
+}
+
+type slotState struct {
+	busy    bool
+	reasons []string   // not empty: out of use
+	dir     *RunDir    // a run's folder that could not be removed
+	cg      *RunCgroup // a cgroup that could not be removed
+}
+
+// Helper is the helper's state.
+type Helper struct {
+	cfg Config
+
+	mu     sync.Mutex
+	slots  [2]slotState
+	active bool
+}
+
+// New makes a helper. Call StartCleanup before Serve.
+func New(cfg Config) *Helper {
+	cfg.defaults()
+	return &Helper{cfg: cfg}
+}
+
+// StartCleanup is the helper's start (§6): it ends every process of both
+// runners and runs the rest of the cleanup before it takes a connection.
+// A slot that does not come out clean is out of use.
+func (h *Helper) StartCleanup() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := range h.slots {
+		h.slots[i].reasons = h.cfg.Cleaners[i].Run()
+		if len(h.slots[i].reasons) > 0 {
+			h.cfg.Log.Warn(fmt.Sprintf("slot %d is out of use", i+1), "code", strings.Join(h.slots[i].reasons, ","))
+		}
+	}
+}
+
+// Clean reports whether both slots are clean.
+func (h *Helper) Clean() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.slots[0].reasons) == 0 && len(h.slots[1].reasons) == 0
+}
+
+// Serve takes connections from l until ctx ends, or until a connection
+// has closed and both slots are clean (it then returns nil, so the
+// next connection finds a fresh helper; §6). A caller that is not the
+// connector's uid, and a second connection while one is open, are closed
+// at once.
+func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
+	go func() {
+		<-ctx.Done()
+		l.Close()
+	}()
+	stop := make(chan struct{})
+	defer close(stop)
+	accepted := make(chan *net.UnixConn)
+	acceptErr := make(chan error, 1)
+	startAccept := func() {
+		go func() {
+			for {
+				c, err := l.AcceptUnix()
+				if err != nil {
+					acceptErr <- err
+					return
+				}
+				select {
+				case accepted <- c:
+				case <-stop:
+					c.Close()
+					return
+				}
+			}
+		}()
+	}
+	startAccept()
+	ended := make(chan struct{}, 1)
+	handle := func(c *net.UnixConn) {
+		conn := NewConn(c)
+		cred, err := conn.PeerCred()
+		if err != nil || cred.Uid != h.cfg.Svc.ConnectorUID {
+			conn.Close()
+			h.cfg.Log.Warn("a caller that is not the connector was refused")
+			return
+		}
+		h.mu.Lock()
+		if h.active {
+			h.mu.Unlock()
+			conn.Close()
+			h.cfg.Log.Warn("a second connection was refused")
+			return
+		}
+		h.active = true
+		h.mu.Unlock()
+		go func() {
+			h.serveConn(ctx, conn)
+			h.mu.Lock()
+			h.active = false
+			h.mu.Unlock()
+			ended <- struct{}{}
+		}()
+	}
+	for {
+		select {
+		case c := <-accepted:
+			handle(c)
+		case <-ended:
+			if !h.Clean() {
+				continue
+			}
+			// Done, unless a caller came in at this moment: a connection
+			// this process has accepted would be lost with it, so the
+			// accepting stops first (a deadline), what it had already
+			// accepted is served, and only then does the helper exit;
+			// what has not been accepted waits in the socket unit, which
+			// starts the helper again for it (chosen; not in the spec).
+			_ = l.SetDeadline(time.Now())
+			var late []*net.UnixConn
+		drain:
+			for {
+				select {
+				case c := <-accepted:
+					late = append(late, c)
+				case err := <-acceptErr:
+					if !errors.Is(err, os.ErrDeadlineExceeded) {
+						for _, c := range late {
+							c.Close()
+						}
+						if ctx.Err() != nil {
+							return nil
+						}
+						return err
+					}
+					break drain
+				}
+			}
+			if len(late) == 0 {
+				l.Close()
+				return nil
+			}
+			_ = l.SetDeadline(time.Time{})
+			startAccept()
+			for _, c := range late {
+				handle(c)
+			}
+		case err := <-acceptErr:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+// runState is a run the connection holds.
+type runState struct {
+	slot  int
+	run   string
+	argv  []string
+	env   []string
+	cwd   *string
+	files []*os.File
+	in    chan Message
+}
+
+// serveConn is one connection's life.
+func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		// The connection closing kills every run of it (§7).
+		cancel()
+		wg.Wait()
+		conn.Close()
+	}()
+	go func() {
+		<-ctx.Done()
+		conn.Close()
+	}()
+	// A new connection finds out about both slots, and the helper tries
+	// the cleanup of one that is out of use again first.
+	for i := 1; i <= 2; i++ {
+		h.retrySlot(i)
+		h.mu.Lock()
+		reasons := append([]string(nil), h.slots[i-1].reasons...)
+		h.mu.Unlock()
+		clean := len(reasons) == 0
+		m := Message{Type: TypeSlot, Slot: i, Clean: &clean}
+		if !clean {
+			m.Reason = strings.Join(reasons, ",")
+		}
+		_ = conn.Send(m)
+	}
+	runs := map[string]*runState{}
+	used := map[string]bool{}
+	for {
+		m, files, err := conn.Read()
+		if err != nil {
+			return
+		}
+		switch m.Type {
+		case TypeStart:
+			rs, serr := h.admit(m, files, used)
+			if serr != nil {
+				closeAll(files)
+				var se *StartError
+				code := CodeBadRequest
+				if errors.As(serr, &se) {
+					code = se.Code
+				}
+				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(code)})
+				continue
+			}
+			runs[rs.run] = rs
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h.runOne(ctx, conn, rs)
+			}()
+		case TypeCheck:
+			closeAll(files)
+			if len(files) > 0 || !ValidRun(m.Run) || used[m.Run] {
+				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
+				if len(files) > 0 {
+					return
+				}
+				continue
+			}
+			used[m.Run] = true
+			wg.Add(1)
+			go func(run string) {
+				defer wg.Done()
+				res := h.cfg.Admin(h.cfg.Svc.MemberUID)
+				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
+			}(m.Run)
+		case TypeGo, TypeRefuse, TypeTerminate, TypeCollected:
+			if len(files) > 0 {
+				closeAll(files)
+				_ = conn.Send(Message{Type: TypeError, Code: CodeWord(CodeBadDescriptors)})
+				return
+			}
+			rs := runs[m.Run]
+			if rs == nil {
+				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
+				continue
+			}
+			select {
+			case rs.in <- m:
+			default:
+				_ = conn.Send(Message{Type: TypeError, Run: rs.run, Code: CodeWord(CodeBadRequest)})
+				return
+			}
+		default:
+			// A helper's own type, or any other: not for the helper to read.
+			closeAll(files)
+			_ = conn.Send(Message{Type: TypeError, Code: CodeWord(CodeBadRequest)})
+			return
+		}
+	}
+}
+
+// runIfValid is the run id for an error message, or "" if it is not one
+// (a bad id is not echoed).
+func runIfValid(s string) string {
+	if ValidRun(s) {
+		return s
+	}
+	return ""
+}
+
+// admit checks a `start` and takes its slot: the fields, the descriptors,
+// the run id unused on this connection, the slot free.
+func (h *Helper) admit(m Message, files []*os.File, used map[string]bool) (*runState, error) {
+	if err := CheckStart(m); err != nil {
+		return nil, err
+	}
+	if err := StartSupported(m); err != nil {
+		return nil, err
+	}
+	if err := CheckDescriptors(m, files); err != nil {
+		return nil, err
+	}
+	if used[m.Run] {
+		return nil, bad(CodeBadRun, "the run id was used")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := &h.slots[m.Slot-1]
+	switch {
+	case s.busy:
+		return nil, bad(CodeBadSlot, "the slot is busy")
+	case len(s.reasons) > 0:
+		return nil, bad(CodeSlotOutOfUse, "the slot is out of use")
+	}
+	s.busy = true
+	used[m.Run] = true
+	return &runState{slot: m.Slot, run: m.Run, argv: m.Argv, env: m.Env, cwd: m.Cwd, files: files, in: make(chan Message, 8)}, nil
+}
+
+// retrySlot tries a slot's cleanup again when it is out of use and idle.
+func (h *Helper) retrySlot(slot int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := &h.slots[slot-1]
+	if s.busy || len(s.reasons) == 0 {
+		return
+	}
+	s.reasons = h.finishSlot(slot, s)
+}
+
+// finishSlot removes what a run left (a cgroup, a run folder) and runs the
+// cleaner; it returns the reasons the slot is not clean. The lock is held.
+func (h *Helper) finishSlot(slot int, s *slotState) []string {
+	var reasons []string
+	if s.cg != nil {
+		if err := s.cg.Close(); err != nil {
+			reasons = append(reasons, ReasonCgroup)
+		} else {
+			s.cg = nil
+		}
+	}
+	// Processes first, so nothing still running writes behind the removal.
+	if len(reasons) == 0 {
+		for _, r := range h.cfg.Cleaners[slot-1].endProcesses() {
+			reasons = append(reasons, r)
+		}
+	}
+	if s.dir != nil {
+		if err := s.dir.Remove(); err != nil {
+			reasons = append(reasons, ReasonRunDir)
+		} else {
+			s.dir = nil
+		}
+	}
+	for _, r := range h.cfg.Cleaners[slot-1].Run() {
+		if !contains(reasons, r) {
+			reasons = append(reasons, r)
+		}
+	}
+	return reasons
+}

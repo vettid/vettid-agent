@@ -1,0 +1,282 @@
+//go:build linux
+
+package runhelper
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// runOne is one run, from its `start` to its `ended`.
+func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
+	slot := rs.slot
+	idx := slot - 1
+	defer closeAll(rs.files)
+	send := func(m Message) {
+		m.Run = rs.run
+		_ = conn.Send(m)
+	}
+	// stage is a fixed word for the log: where the run failed, never why in
+	// the error's own words (which can name a path).
+	stage := ""
+	failWith := func(code string) {
+		if stage != "" {
+			h.cfg.Log.Warn("a run failed", "code", code+":"+stage)
+		}
+		send(Message{Type: TypeError, Code: CodeWord(code)})
+	}
+
+	var (
+		rd   *RunDir
+		cg   *RunCgroup
+		l    *Launched
+		made bool // anything the cleanup must look at was made
+	)
+	// The end: whatever the way, the cgroup is killed and removed, the
+	// folder removed, the slot cleaned, and then `ended` is sent.
+	end := func(collect bool) {
+		var (
+			reasons []string
+			leftCg  *RunCgroup
+			leftDir *RunDir
+		)
+		if l != nil {
+			l.Close()
+		}
+		if cg != nil {
+			if err := cg.Close(); err != nil {
+				leftCg = cg
+				reasons = append(reasons, ReasonCgroup)
+			}
+		}
+		if collect && ctx.Err() == nil {
+			// No outputs in this part (inputs and outputs come later): an
+			// empty list, and the connector's `collected`.
+			send(Message{Type: TypeOutputs})
+			timeout := time.After(h.cfg.CollectWait)
+		collected:
+			for {
+				select {
+				case m := <-rs.in:
+					if m.Type == TypeCollected {
+						break collected
+					}
+				case <-ctx.Done():
+					break collected
+				case <-timeout:
+					break collected
+				}
+			}
+		}
+		if rd != nil {
+			if err := rd.Remove(); err != nil {
+				leftDir = rd
+				reasons = append(reasons, ReasonRunDir)
+			}
+		}
+		if made {
+			if leftCg != nil {
+				// A process may still be there: end the runner's processes
+				// first, as the retry does, then the rest.
+				for _, r := range h.cfg.Cleaners[idx].endProcesses() {
+					if !contains(reasons, r) {
+						reasons = append(reasons, r)
+					}
+				}
+			}
+			for _, r := range h.cfg.Cleaners[idx].Run() {
+				if !contains(reasons, r) {
+					reasons = append(reasons, r)
+				}
+			}
+		}
+		h.mu.Lock()
+		s := &h.slots[idx]
+		s.reasons, s.cg, s.dir = reasons, leftCg, leftDir
+		s.busy = false
+		h.mu.Unlock()
+		clean := len(reasons) == 0
+		m := Message{Type: TypeEnded, Clean: &clean}
+		if !clean {
+			m.Reason = strings.Join(reasons, ",")
+			h.cfg.Log.Warn(fmt.Sprintf("slot %d is out of use", slot), "code", m.Reason)
+		}
+		send(m)
+	}
+
+	// The administrator check comes first, before anything is made.
+	res := h.cfg.Admin(h.cfg.Svc.MemberUID)
+	send(Message{Type: TypeAdmin, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
+	if res.Result != AdminClear {
+		failWith(CodeMemberIsAdmin)
+		end(false)
+		return
+	}
+	if p, err := h.cfg.CorePattern(); err != nil || CheckCorePattern(p) != nil {
+		failWith(CodeCoreHandler)
+		end(false)
+		return
+	}
+
+	made = true
+	uid, gid := h.cfg.Svc.RunnerUIDs[idx], h.cfg.RunnerGIDs[idx]
+	var err error
+	stage = "folder"
+	defer func() {
+		if err != nil {
+		}
+	}()
+	rd, err = MakeRunDir(h.cfg.Root, slot, rs.run, uid, gid)
+	if err != nil {
+		code := CodeRunFailed
+		if errors.Is(err, unix.EEXIST) {
+			code = CodeBadRun
+		}
+		rd = nil // a folder that was there is not this run's to remove
+		if code == CodeBadRun {
+			made = false
+		}
+		failWith(code)
+		end(false)
+		return
+	}
+	if m := rs.files; len(m) > 4 {
+		stage = "secret"
+		if err := rd.WriteSecret(m[4]); err != nil {
+			failWith(CodeRunFailed)
+			end(false)
+			return
+		}
+	}
+	stage = "cgroup"
+	cg, err = h.cfg.Cg.NewRun(slot)
+	if err != nil {
+		failWith(CodeRunFailed)
+		end(false)
+		return
+	}
+	stage = "launcher"
+	l, err = StartLauncher(LaunchSpec{
+		Path: h.cfg.LauncherPath, UID: uid, GID: gid, CgroupFD: cg.FD(),
+		Program: rs.files[0], Streams: [3]*os.File{rs.files[1], rs.files[2], rs.files[3]},
+	})
+	if err != nil {
+		failWith(CodeRunFailed)
+		end(false)
+		return
+	}
+	// The program's descriptor and the streams are the launcher's now.
+	closeAll(rs.files)
+	rs.files = nil
+	stage = "placement"
+	if err := cg.ConfirmPlaced(h.cfg.CgroupRoot, l.Cmd.Process.Pid); err != nil {
+		failWith(CodeRunFailed)
+		end(false)
+		return
+	}
+	cwd := rd.Path("work")
+	if rs.cwd != nil {
+		cwd = *rs.cwd
+	}
+	stage = "open"
+	final, writable, code, err := l.Open(ctx, cwd, rs.argv, rs.env, h.cfg.LaunchWait)
+	switch {
+	case err != nil:
+		failWith(CodeRunFailed)
+		end(false)
+		return
+	case code != "":
+		switch code {
+		case lErrOpen, lErrSearch:
+			failWith(CodeCwdNotAllowed)
+		default:
+			failWith(CodeRunFailed)
+		}
+		_ = l.Decide(false)
+		end(false)
+		return
+	}
+	send(Message{Type: TypeCwd, Final: final, Writable: writable})
+
+	// The connector's decision.
+	approved := false
+wait:
+	for {
+		select {
+		case m := <-rs.in:
+			switch m.Type {
+			case TypeGo:
+				approved = m.Final == final
+				break wait
+			case TypeRefuse, TypeTerminate:
+				break wait
+			}
+		case <-ctx.Done():
+			break wait
+		case <-time.After(h.cfg.GoWait):
+			break wait
+		case <-l.Done:
+			failWith(CodeRunFailed)
+			end(false)
+			return
+		}
+	}
+	if !approved {
+		_ = l.Decide(false)
+		end(false)
+		return
+	}
+	if err := l.Decide(true); err != nil {
+		failWith(CodeRunFailed)
+		end(false)
+		return
+	}
+	send(Message{Type: TypeStarted})
+
+	var kill *time.Timer
+	defer func() {
+		if kill != nil {
+			kill.Stop()
+		}
+	}()
+	waited := false
+running:
+	for {
+		select {
+		case <-l.Done:
+			waited = true
+			break running
+		case m := <-rs.in:
+			if m.Type == TypeTerminate && kill == nil {
+				_ = cg.Terminate()
+				kill = time.AfterFunc(termWait, func() { _ = cg.Kill() })
+			}
+		case <-ctx.Done():
+			_ = cg.Kill()
+			select {
+			case <-l.Done:
+				waited = true
+			case <-time.After(emptyWait):
+			}
+			break running
+		}
+	}
+	x := Message{Type: TypeExited}
+	switch {
+	case !waited:
+		// Not waited for (the exit status is not settled): killed.
+		x.Signal = "KILL"
+	case l.Signal != "":
+		x.Signal = l.Signal
+	default:
+		x.Code = CodeNumber(l.ExitCode)
+	}
+	send(x)
+	end(true)
+}

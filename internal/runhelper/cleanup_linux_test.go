@@ -1,0 +1,276 @@
+//go:build linux
+
+package runhelper
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// A fake /proc with the given processes' Uid lines.
+func fakeProc(t *testing.T, procs map[int]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for pid, uids := range procs {
+		d := filepath.Join(dir, strconv.Itoa(pid))
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := "Name:\tx\nUid:\t" + uids + "\nGid:\t0\t0\t0\t0\n"
+		if err := os.WriteFile(filepath.Join(d, "status"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A non-process entry.
+	_ = os.Mkdir(filepath.Join(dir, "sys"), 0o755)
+	return dir
+}
+
+// testCleaner has every place pointing at an empty folder of its own, so
+// a test changes only the one it is about.
+func testCleaner(t *testing.T, uid uint32) *Cleaner {
+	t.Helper()
+	d := t.TempDir()
+	mk := func(n string) string {
+		p := filepath.Join(d, n)
+		if err := os.Mkdir(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	return &Cleaner{
+		UID: uid, Name: "r", Proc: fakeProc(t, nil), TempDirs: []string{mk("tmp"), mk("vtmp"), mk("shm")},
+		Mqueue: mk("mq"), SysVIPC: nil, CrashDirs: []string{mk("crash")},
+		CronFiles: []string{filepath.Join(d, "cron", "r")}, AtDirs: []string{mk("at")},
+		LingerFile: filepath.Join(d, "linger", "r"), UserMgr: filepath.Join(d, "user", "r"),
+		Kill: func(int, uint32) error { return nil }, Pause: func() {},
+	}
+}
+
+func TestCleanSlotIsClean(t *testing.T) {
+	c := testCleaner(t, uint32(os.Getuid()))
+	if r := c.Run(); len(r) != 0 {
+		t.Fatalf("reasons %v", r)
+	}
+}
+
+func TestCleanerEndsProcessesUntilNoneIsLeft(t *testing.T) {
+	c := testCleaner(t, 990)
+	c.Proc = fakeProc(t, map[int]string{10: "990\t990\t990\t990", 11: "5\t5\t5\t5", 12: "990\t0\t990\t0"})
+	var killed []int
+	c.Kill = func(pid int, uid uint32) error {
+		killed = append(killed, pid)
+		// The kill takes effect: the process is gone from the next scan.
+		_ = os.RemoveAll(filepath.Join(c.Proc, strconv.Itoa(pid)))
+		return nil
+	}
+	if r := c.Run(); len(r) != 0 {
+		t.Fatalf("reasons %v", r)
+	}
+	if fmt.Sprint(killed) != "[10 12]" && fmt.Sprint(killed) != "[12 10]" {
+		t.Errorf("killed %v (never the other user's 11)", killed)
+	}
+}
+
+func TestCleanerKeepsTheSlotOutWhenAProcessSurvives(t *testing.T) {
+	c := testCleaner(t, 990)
+	c.Proc = fakeProc(t, map[int]string{10: "990\t990\t990\t990"})
+	rounds := 0
+	c.Kill = func(int, uint32) error { rounds++; return nil } // never dies
+	r := c.Run()
+	if len(r) != 1 || r[0] != ReasonProcess || rounds != killRounds {
+		t.Errorf("%v after %d rounds", r, rounds)
+	}
+}
+
+// A process with the uid only as its effective or file-system uid is not
+// killed here, and the slot stays out of use.
+func TestCleanerEffectiveOnlyProcess(t *testing.T) {
+	c := testCleaner(t, 990)
+	c.Proc = fakeProc(t, map[int]string{10: "0\t990\t0\t0", 11: "0\t0\t0\t990"})
+	c.Kill = func(int, uint32) error { t.Error("killed a process it must not"); return nil }
+	if r := c.Run(); len(r) != 1 || r[0] != ReasonProcUID {
+		t.Errorf("%v", r)
+	}
+}
+
+func TestCleanerUnreadableProcIsNotConfirmed(t *testing.T) {
+	c := testCleaner(t, 990)
+	c.Proc = filepath.Join(t.TempDir(), "absent")
+	if r := c.Run(); len(r) != 1 || r[0] != ReasonUnread {
+		t.Errorf("%v", r)
+	}
+	// A status that can't be parsed.
+	c = testCleaner(t, 990)
+	c.Proc = fakeProc(t, map[int]string{10: "bad"})
+	if r := c.Run(); len(r) != 1 || r[0] != ReasonUnread {
+		t.Errorf("%v", r)
+	}
+}
+
+func TestCleanerIPC(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	hdr := "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n"
+	clean := write("shm-clean", hdr+"         0          0   600 1 2 3 4 1000 1000 1000 1000 0 0 0 0 0\n")
+	byOwner := write("shm-owner", hdr+"         0          0   600 1 2 3 4 990 1000 1000 1000 0 0 0 0 0\n")
+	byCreator := write("shm-creator", hdr+"         0          0   600 1 2 3 4 1000 1000 990 1000 0 0 0 0 0\n")
+	nocols := write("shm-nocols", "key shmid\n1 2\n")
+	short := write("shm-short", hdr+"0 0 600\n")
+	for name, tc := range map[string]struct {
+		p    string
+		want bool
+	}{"clean": {clean, true}, "owner": {byOwner, false}, "creator": {byCreator, false}, "no columns": {nocols, false}, "short row": {short, false}, "absent": {filepath.Join(dir, "none"), true}} {
+		c := testCleaner(t, 990)
+		c.SysVIPC = []string{tc.p}
+		if got := c.ipcAndQueues(); got != tc.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
+
+func TestCleanerRemovesItsFilesAndOnlyItsFiles(t *testing.T) {
+	uid := uint32(os.Getuid())
+	c := testCleaner(t, uid)
+	tmp := c.TempDirs[0]
+	// Files and folders the runner owns, nested; a FIFO; a link; and one
+	// that is another owner's (a root test makes that).
+	_ = os.MkdirAll(filepath.Join(tmp, "a", "b"), 0o755)
+	_ = os.WriteFile(filepath.Join(tmp, "a", "b", "f"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(c.TempDirs[1], "g"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(c.TempDirs[2], "h"), []byte("x"), 0o644)
+	if err := unix.Mkfifo(filepath.Join(tmp, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink("/etc/passwd", filepath.Join(tmp, "link"))
+	if !c.temps() {
+		t.Fatal("not clean")
+	}
+	for _, d := range c.TempDirs {
+		ents, _ := os.ReadDir(d)
+		if len(ents) != 0 {
+			t.Errorf("%s still has %d entries", d, len(ents))
+		}
+	}
+	// A file of another owner stays, and does not keep the slot out. As
+	// a user other than the runner: use a uid no file here has.
+	c2 := testCleaner(t, uid+12345)
+	f := filepath.Join(c2.TempDirs[0], "mine")
+	_ = os.WriteFile(f, []byte("x"), 0o644)
+	if !c2.temps() {
+		t.Error("another owner's file kept the slot out")
+	}
+	if _, err := os.Stat(f); err != nil {
+		t.Error("another owner's file was removed")
+	}
+}
+
+// A link to a folder is not followed: what it leads to is not removed.
+func TestCleanerDoesNotFollowLinks(t *testing.T) {
+	uid := uint32(os.Getuid())
+	c := testCleaner(t, uid)
+	outside := t.TempDir()
+	_ = os.WriteFile(filepath.Join(outside, "keep"), []byte("x"), 0o644)
+	_ = os.Symlink(outside, filepath.Join(c.TempDirs[0], "dirlink"))
+	if !c.temps() {
+		t.Fatal("not clean")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
+		t.Error("a file behind a link was removed")
+	}
+}
+
+func TestCleanerCrashAndJobs(t *testing.T) {
+	uid := uint32(os.Getuid())
+	// A crash report naming the uid, by owner and by name.
+	c := testCleaner(t, uid)
+	_ = os.WriteFile(filepath.Join(c.CrashDirs[0], "x.crash"), nil, 0o644)
+	if c.crash() {
+		t.Error("a file of the runner in the crash folder accepted")
+	}
+	c = testCleaner(t, uid+54321)
+	_ = os.WriteFile(filepath.Join(c.CrashDirs[0], "core.prog."+strconv.Itoa(int(uid)+54321)+".boot.1.zst"), nil, 0o644)
+	if c.crash() {
+		t.Error("a core naming the uid accepted")
+	}
+	_ = os.WriteFile(filepath.Join(c.CrashDirs[0], "_usr_bin_prog."+strconv.Itoa(int(uid)+54321)+".crash"), nil, 0o644)
+	c = testCleaner(t, uid+54321)
+	_ = os.WriteFile(filepath.Join(c.CrashDirs[0], "_usr_bin_prog."+strconv.Itoa(int(uid)+54321)+".crash"), nil, 0o644)
+	if c.crash() {
+		t.Error("an apport report naming the uid accepted")
+	}
+	c = testCleaner(t, uid+54321)
+	_ = os.WriteFile(filepath.Join(c.CrashDirs[0], "core.prog.1.boot.1.zst"), nil, 0o644)
+	if !c.crash() {
+		t.Error("another user's core kept the slot out")
+	}
+	// Jobs.
+	for name, mutate := range map[string]func(c *Cleaner){
+		"crontab": func(c *Cleaner) {
+			_ = os.MkdirAll(filepath.Dir(c.CronFiles[0]), 0o755)
+			_ = os.WriteFile(c.CronFiles[0], nil, 0o600)
+		},
+		"at job": func(c *Cleaner) { _ = os.WriteFile(filepath.Join(c.AtDirs[0], "a0001"), nil, 0o700) },
+		"linger": func(c *Cleaner) {
+			_ = os.MkdirAll(filepath.Dir(c.LingerFile), 0o755)
+			_ = os.WriteFile(c.LingerFile, nil, 0o644)
+		},
+		"user manager": func(c *Cleaner) { _ = os.MkdirAll(c.UserMgr, 0o755) },
+	} {
+		c := testCleaner(t, uid)
+		mutate(c)
+		if c.jobs() {
+			t.Errorf("%s accepted", name)
+		}
+		if r := c.Run(); !containsStr(r, ReasonJobs) {
+			t.Errorf("%s: reasons %v", name, r)
+		}
+	}
+	// An unreadable spool is not confirmed.
+	c = testCleaner(t, uid)
+	c.AtDirs = []string{filepath.Join(c.CronFiles[0], "notadir")}
+	_ = os.MkdirAll(filepath.Dir(c.CronFiles[0]), 0o755)
+	_ = os.WriteFile(c.CronFiles[0], nil, 0o600)
+	_ = os.Remove(c.CronFiles[0])
+	if !c.jobs() {
+		t.Error("clean spools refused")
+	}
+}
+
+func containsStr(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// The mqueue: a queue of the runner is unlinked; one that can't be is
+// "not clean" (a test can only make the first kind: a directory entry
+// owned by the test's user).
+func TestCleanerMqueue(t *testing.T) {
+	c := testCleaner(t, uint32(os.Getuid()))
+	_ = os.WriteFile(filepath.Join(c.Mqueue, "q"), nil, 0o600)
+	if !c.ipcAndQueues() {
+		t.Error("a removable queue kept the slot out")
+	}
+	if _, err := os.Stat(filepath.Join(c.Mqueue, "q")); err == nil {
+		t.Error("the queue was not removed")
+	}
+	_ = syscall.Getpid
+	_ = strings.Join
+}

@@ -1,0 +1,191 @@
+//go:build linux
+
+package runhelper
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func rootTest(t *testing.T) {
+	t.Helper()
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+}
+
+// A run root as install makes it, in a folder of root's.
+func testRunRoot(t *testing.T) *RunRoot {
+	t.Helper()
+	base, err := os.MkdirTemp("/usr/local/libexec", "vettid-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	_ = os.Chmod(base, 0o755)
+	p := filepath.Join(base, "run")
+	if err := os.Mkdir(p, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(p, 0o711)
+	r, err := OpenRunRoot(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	return r
+}
+
+func TestRunRootRefusals(t *testing.T) {
+	rootTest(t)
+	base, err := os.MkdirTemp("/usr/local/libexec", "vettid-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	_ = os.Chmod(base, 0o755)
+	mk := func(name string, mode os.FileMode, uid int) string {
+		p := filepath.Join(base, name)
+		_ = os.Mkdir(p, 0o700)
+		_ = os.Chmod(p, mode)
+		_ = os.Chown(p, uid, 0)
+		return p
+	}
+	if _, err := OpenRunRoot(mk("mode", 0o755, 0)); err == nil {
+		t.Error("a run root of mode 0755 accepted")
+	}
+	if _, err := OpenRunRoot(mk("own", 0o711, 12345)); err == nil {
+		t.Error("a run root of another owner accepted")
+	}
+	link := filepath.Join(base, "link")
+	_ = os.Symlink(mk("real", 0o711, 0), link)
+	if _, err := OpenRunRoot(link); err == nil {
+		t.Error("a link accepted as the run root")
+	}
+	// A folder above that others can change.
+	open := mk("open", 0o777, 0)
+	_ = os.Mkdir(filepath.Join(open, "run"), 0o711)
+	_ = os.Chmod(filepath.Join(open, "run"), 0o711)
+	if _, err := OpenRunRoot(filepath.Join(open, "run")); err == nil {
+		t.Error("a run root under a writable folder accepted")
+	}
+	if _, err := OpenRunRoot("relative/run"); err == nil {
+		t.Error("a relative path accepted")
+	}
+}
+
+// The run's folders, owned by the runner, 0700; the secret written from
+// the descriptor, 0600; removal overwrites the secret through the held
+// descriptor even if the run linked it elsewhere, and leaves nothing.
+func TestRunDirMakeAndRemove(t *testing.T) {
+	rootTest(t)
+	root := testRunRoot(t)
+	const uid, gid = 23456, 23457
+	d, err := MakeRunDir(root, 1, goodRun, uid, gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"", "home", "tmp", "work", "secret"} {
+		var st unix.Stat_t
+		if err := unix.Lstat(d.Path(sub), &st); err != nil || st.Uid != uid || st.Gid != gid || st.Mode&0o7777 != 0o700 || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			t.Errorf("%q: %v uid %d mode %o", sub, err, st.Uid, st.Mode)
+		}
+	}
+	if _, err := MakeRunDir(root, 1, goodRun, uid, gid); err == nil {
+		t.Error("a run folder that exists was made again")
+	}
+	if _, err := MakeRunDir(root, 3, goodRun, uid, gid); err == nil {
+		t.Error("slot 3 accepted")
+	}
+	if _, err := MakeRunDir(root, 1, "../x", uid, gid); err == nil {
+		t.Error("a bad run id accepted")
+	}
+	if _, err := MakeRunDir(root, 1, "ffffffffffffffffffffffffffffffff", 0, 0); err == nil {
+		t.Error("a run as uid 0 accepted")
+	}
+	sec := memfd(t, []byte("the-secret-value"), unix.F_SEAL_WRITE|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK)
+	if err := d.WriteSecret(sec); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(d.Path("secret", "value"), &st); err != nil || st.Uid != uid || st.Mode&0o7777 != 0o600 {
+		t.Errorf("secret: %v %d %o", err, st.Uid, st.Mode)
+	}
+	if b, _ := os.ReadFile(d.Path("secret", "value")); string(b) != "the-secret-value" {
+		t.Errorf("secret content %q", b)
+	}
+	if err := d.WriteSecret(sec); err == nil {
+		t.Error("the secret was written twice")
+	}
+	// The run links the secret out of its folder, moves a file into a
+	// folder, plants a link to a folder outside, and a FIFO.
+	outside := t.TempDir()
+	_ = os.WriteFile(filepath.Join(outside, "keep"), []byte("keep"), 0o644)
+	if err := os.Link(d.Path("secret", "value"), filepath.Join(d.Path("work"), "alias")); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(d.Path("work", "a", "b"), 0o700)
+	_ = os.WriteFile(d.Path("work", "a", "b", "f"), nil, 0o600)
+	_ = os.Symlink(outside, d.Path("work", "outlink"))
+	_ = unix.Mkfifo(d.Path("work", "fifo"), 0o600)
+	// The alias shares the inode; overwrite zeroes the content for it too.
+	if err := d.Remove(); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := os.Lstat(d.Path()); !os.IsNotExist(err) {
+		t.Errorf("the run's folder is left: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
+		t.Error("a file behind a link was removed")
+	}
+	// Remove again is harmless.
+	if err := d.Remove(); err != nil {
+		t.Errorf("a second remove: %v", err)
+	}
+	_ = strings.TrimSpace
+}
+
+// The secret is zeroed through the held descriptor even when the run has
+// moved the file out of the folder (a hard link kept by the test stands
+// for it).
+func TestSecretIsOverwrittenWhereverItWent(t *testing.T) {
+	rootTest(t)
+	root := testRunRoot(t)
+	d, err := MakeRunDir(root, 2, goodRun, 23456, 23457)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := memfd(t, []byte("zero-me-please"), unix.F_SEAL_WRITE|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK)
+	if err := d.WriteSecret(sec); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(filepath.Dir(root.Path()), "kept-link")
+	if err := os.Link(d.Path("secret", "value"), keep); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(keep)
+	if err != nil || string(b) != strings.Repeat("\x00", len("zero-me-please")) {
+		t.Errorf("the kept link holds %q (%v)", b, err)
+	}
+}
+
+func TestSecretTooBigOrShort(t *testing.T) {
+	rootTest(t)
+	root := testRunRoot(t)
+	d, err := MakeRunDir(root, 1, goodRun, 23456, 23457)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Remove() })
+	big := memfd(t, make([]byte, MaxSecretFile+1), 0)
+	if err := d.WriteSecret(big); err == nil {
+		t.Error("a secret past the cap written")
+	}
+}

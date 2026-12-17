@@ -1,0 +1,194 @@
+package runhelper
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+const goodRun = "0123456789abcdef0123456789abcdef"
+
+func goodStart() Message {
+	cwd := "/var/lib/vettid-agent-run/work/1-" + goodRun + "/work"
+	return Message{Type: TypeStart, V: 1, Slot: 1, Run: goodRun, Argv: []string{"/usr/bin/true", "a"}, Env: []string{"A=b"}, Cwd: &cwd, SecretFile: true}
+}
+
+func TestFrameRoundTrip(t *testing.T) {
+	m := goodStart()
+	b, err := Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := ReadFrame(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Unmarshal(body)
+	if err != nil || got.Run != goodRun || got.Slot != 1 || *got.Cwd != *m.Cwd || !got.SecretFile {
+		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+func TestFrameRefusals(t *testing.T) {
+	// A length of 0, or over the limit, and a truncated frame.
+	for _, h := range [][]byte{{0, 0, 0, 0}, {0, 0x10, 0, 1}, {0xff, 0xff, 0xff, 0xff}} {
+		if _, err := ReadFrame(bytes.NewReader(h)); err == nil {
+			t.Errorf("header %x accepted", h)
+		}
+	}
+	if _, err := ReadFrame(bytes.NewReader([]byte{0, 0, 0, 9, '{'})); err == nil {
+		t.Error("a short body accepted")
+	}
+	for name, body := range map[string]string{
+		"not json":           `nope`,
+		"no type":            `{"run":"x"}`,
+		"unknown type":       `{"type":"hello"}`,
+		"unknown field":      `{"type":"refuse","run":"` + goodRun + `","x":1}`,
+		"a field of another": `{"type":"refuse","run":"` + goodRun + `","argv":["/x"]}`,
+		"a helper type":      `{"type":"cwd","run":"` + goodRun + `","final":"/x","bogus":true}`,
+		"trailing data":      `{"type":"refuse","run":"` + goodRun + `"} {"type":"refuse"}`,
+		"invalid utf-8":      "{\"type\":\"refuse\",\"run\":\"\xff\"}",
+		"empty":              ``,
+		"type not string":    `{"type":1}`,
+	} {
+		if _, err := Unmarshal([]byte(body)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := Marshal(Message{Type: "nope"}); err == nil {
+		t.Error("an unknown type was marshaled")
+	}
+	big := Message{Type: TypeStart, Argv: []string{strings.Repeat("a", MaxFrame)}}
+	if _, err := Marshal(big); err == nil {
+		t.Error("a frame over the limit was marshaled")
+	}
+}
+
+func TestCodes(t *testing.T) {
+	e := Message{Type: TypeError, Code: CodeWord("bad_run")}
+	b, _ := Marshal(e)
+	body, _ := ReadFrame(bytes.NewReader(b))
+	m, err := Unmarshal(body)
+	if err != nil || m.ErrorCode() != "bad_run" {
+		t.Fatalf("%v %q", err, m.ErrorCode())
+	}
+	if _, ok := m.ExitCode(); ok {
+		t.Error("a word is not an exit code")
+	}
+	x := Message{Type: TypeExited, Code: CodeNumber(3)}
+	if c, ok := x.ExitCode(); !ok || c != 3 || x.ErrorCode() != "" {
+		t.Errorf("%v %v", c, ok)
+	}
+	// The slot message the helper sends at connect.
+	clean := false
+	if _, err := Marshal(Message{Type: TypeSlot, Slot: 2, Clean: &clean, Reason: "files"}); err != nil {
+		t.Error(err)
+	}
+	_ = json.Valid
+}
+
+func TestCheckStart(t *testing.T) {
+	if err := CheckStart(goodStart()); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]func(*Message){
+		"version":         func(m *Message) { m.V = 2 },
+		"type":            func(m *Message) { m.Type = TypeCheck },
+		"slot 0":          func(m *Message) { m.Slot = 0 },
+		"slot 3":          func(m *Message) { m.Slot = 3 },
+		"short run":       func(m *Message) { m.Run = "abc" },
+		"upper run":       func(m *Message) { m.Run = strings.ToUpper(goodRun) },
+		"run with path":   func(m *Message) { m.Run = "../" + goodRun[:29] },
+		"no argv":         func(m *Message) { m.Argv = nil },
+		"relative argv0":  func(m *Message) { m.Argv = []string{"true"} },
+		"argv NUL":        func(m *Message) { m.Argv = []string{"/x", "a\x00b"} },
+		"many argv":       func(m *Message) { m.Argv = make([]string, 2000); m.Argv[0] = "/x" },
+		"env no equals":   func(m *Message) { m.Env = []string{"A"} },
+		"env empty name":  func(m *Message) { m.Env = []string{"=b"} },
+		"env NUL":         func(m *Message) { m.Env = []string{"A=b\x00"} },
+		"many env":        func(m *Message) { m.Env = make([]string, 200) },
+		"cwd relative":    func(m *Message) { s := "work"; m.Cwd = &s },
+		"cwd dotdot":      func(m *Message) { s := "/a/../b"; m.Cwd = &s },
+		"cwd dot":         func(m *Message) { s := "/a/./b"; m.Cwd = &s },
+		"cwd empty el":    func(m *Message) { s := "/a//b"; m.Cwd = &s },
+		"cwd slash end":   func(m *Message) { s := "/a/"; m.Cwd = &s },
+		"cwd tmp":         func(m *Message) { s := "/tmp"; m.Cwd = &s },
+		"cwd under tmp":   func(m *Message) { s := "/tmp/x"; m.Cwd = &s },
+		"cwd var tmp":     func(m *Message) { s := "/var/tmp/x"; m.Cwd = &s },
+		"cwd shm":         func(m *Message) { s := "/dev/shm/x"; m.Cwd = &s },
+		"cwd NUL":         func(m *Message) { s := "/a\x00"; m.Cwd = &s },
+		"input slash":     func(m *Message) { m.Inputs = []string{"a/b"} },
+		"input dotdot":    func(m *Message) { m.Inputs = []string{".."} },
+		"input empty":     func(m *Message) { m.Inputs = []string{""} },
+		"input colon":     func(m *Message) { m.Inputs = []string{"a:b"} },
+		"input backslash": func(m *Message) { m.Inputs = []string{`a\b`} },
+		"input long":      func(m *Message) { m.Inputs = []string{strings.Repeat("a", 256)} },
+	}
+	for name, mut := range cases {
+		m := goodStart()
+		mut(&m)
+		if err := CheckStart(m); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	// /tmpfoo is not under /tmp.
+	m := goodStart()
+	s := "/tmpfoo/x"
+	m.Cwd = &s
+	if err := CheckStart(m); err != nil {
+		t.Errorf("/tmpfoo: %v", err)
+	}
+	// The refusal says cwd_not_allowed.
+	s = "/tmp/x"
+	if se, ok := CheckStart(m).(*StartError); !ok || se.Code != CodeCwdNotAllowed {
+		t.Errorf("code: %v", CheckStart(m))
+	}
+	// 255 bytes is the longest name.
+	m = goodStart()
+	m.Inputs = []string{strings.Repeat("a", 255)}
+	if err := CheckStart(m); err != nil {
+		t.Errorf("a 255-byte name: %v", err)
+	}
+}
+
+func TestDescriptorCount(t *testing.T) {
+	m := goodStart()
+	if Descriptors(m) != 5 {
+		t.Errorf("%d", Descriptors(m))
+	}
+	m.SecretFile = false
+	m.Inputs = []string{"a", "b"}
+	if Descriptors(m) != 6 {
+		t.Errorf("%d", Descriptors(m))
+	}
+	if RunDirName(2, goodRun) != "2-"+goodRun {
+		t.Error("the run's folder name")
+	}
+}
+
+func TestCheckCorePattern(t *testing.T) {
+	for _, ok := range []string{"core", "core.%p", "/var/crash/core.%e.%p", "|/lib/systemd/systemd-coredump %P %u %g %s %t %c %h", "|/usr/lib/systemd/systemd-coredump %P\n"} {
+		if err := CheckCorePattern(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "\n", "|/usr/share/apport/apport -p%p -s%s -c%c -d%d -P%P -u%u -g%g -- %E", "|/usr/bin/other", "|", "| ", "@/run/coredump.sock", "@@/run/x", "|/lib/systemd/systemd-coredump-evil"} {
+		if err := CheckCorePattern(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestValidName(t *testing.T) {
+	for _, ok := range []string{"a", "a.txt", "..a", "a b", "é"} {
+		if !ValidName(ok) {
+			t.Errorf("%q refused", ok)
+		}
+	}
+	for _, bad := range []string{"", ".", "..", "a/b", `a\b`, "a:b", "a\x00", "\xff"} {
+		if ValidName(bad) {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}

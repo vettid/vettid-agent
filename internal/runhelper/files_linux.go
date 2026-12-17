@@ -1,0 +1,299 @@
+//go:build linux
+
+package runhelper
+
+// How the helper reaches files (AGENT-LINUX-RUNTIME §7, "How the helper
+// reaches files"). It holds a descriptor of the run root. To reach
+// anything below it, it opens the parent beneath a held descriptor (one
+// element, no links, no crossing a mount; see openBeneath), makes with
+// mkdirat and O_EXCL|O_NOFOLLOW creates, removes with unlinkat, and sets
+// owners and modes through descriptors, never by name. Each name is one
+// element, so nothing a run changes is followed and no name climbs out.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// maxTreeDepth bounds the removal walk of a run's folder (chosen; not in
+// the spec); a deeper tree leaves the slot out of use.
+const maxTreeDepth = 512
+
+// RunRoot is the helper's descriptor of the run root.
+type RunRoot struct {
+	fd   int
+	path string
+}
+
+// OpenRunRoot opens the run root at path (§2): a folder, not a link,
+// owned by root, mode 0711, in folders only root can change.
+func OpenRunRoot(path string) (*RunRoot, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, errors.New("the run root's path is not clean")
+	}
+	if err := channel.CheckRootFolders(filepath.Dir(path)); err != nil {
+		return nil, fmt.Errorf("the run root's folders: %w", err)
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("the run root can't be opened: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || st.Uid != 0 || st.Mode&0o7777 != 0o711 {
+		unix.Close(fd)
+		return nil, errors.New("the run root is not owned by root with mode 0711")
+	}
+	return &RunRoot{fd: fd, path: path}, nil
+}
+
+// Close closes the run root.
+func (r *RunRoot) Close() error { return unix.Close(r.fd) }
+
+// Path is the run root's path.
+func (r *RunRoot) Path() string { return r.path }
+
+// oneElement refuses a name that is not one path element.
+func oneElement(name string) error {
+	if !ValidName(name) {
+		return errors.New("not one path element")
+	}
+	return nil
+}
+
+// openBeneath opens name, one element, in dirfd: no link followed
+// (O_NOFOLLOW) and no mount crossed (the device is compared). The design
+// note has openat2 with RESOLVE_BENEATH here (§7), but the unit's
+// RestrictSUIDSGID=yes makes systemd's system-call filter answer ENOSYS to
+// openat2, which it can't inspect (measured on systemd 255): with a name
+// that is one element (no "/" and not "."/".."), openat with O_NOFOLLOW
+// reaches nothing but that entry of dirfd, which is what openat2's flags
+// would have enforced.
+func openBeneath(dirfd int, name string, flags int, mode uint32) (int, error) {
+	if err := oneElement(name); err != nil {
+		return -1, err
+	}
+	var fd int
+	for {
+		var err error
+		fd, err = unix.Openat(dirfd, name, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY, mode)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return -1, err
+		}
+		break
+	}
+	var a, b unix.Stat_t
+	if unix.Fstat(fd, &a) != nil || unix.Fstat(dirfd, &b) != nil || a.Dev != b.Dev {
+		unix.Close(fd)
+		return -1, unix.EXDEV
+	}
+	return fd, nil
+}
+
+// RunDir is a run's folder.
+type RunDir struct {
+	root     *RunRoot
+	name     string
+	fd       int
+	uid, gid uint32
+	secret   *os.File // the secret's file, held to overwrite it at the end
+}
+
+// The folders of a run's folder (§7).
+var runSubdirs = []string{"home", "tmp", "work", "secret"}
+
+// Path is the run's folder, or a folder of it by name.
+func (d *RunDir) Path(sub ...string) string {
+	return filepath.Join(append([]string{d.root.path, d.name}, sub...)...)
+}
+
+// MakeRunDir makes the run's folder and its home/, tmp/, work/ and
+// secret/, each owned by the runner (uid, gid), 0700. A folder of that
+// name that exists is an error.
+func MakeRunDir(root *RunRoot, slot int, run string, uid, gid uint32) (*RunDir, error) {
+	if !ValidRun(run) || (slot != 1 && slot != 2) || uid == 0 {
+		return nil, errors.New("not a run of a runner")
+	}
+	name := RunDirName(slot, run)
+	if err := unix.Mkdirat(root.fd, name, 0o700); err != nil {
+		return nil, err
+	}
+	fd, err := openBeneath(root.fd, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		_ = unix.Unlinkat(root.fd, name, unix.AT_REMOVEDIR)
+		return nil, err
+	}
+	d := &RunDir{root: root, name: name, fd: fd, uid: uid, gid: gid}
+	fail := func(err error) (*RunDir, error) {
+		_ = d.Remove()
+		return nil, err
+	}
+	if err := own(fd, uid, gid, 0o700); err != nil {
+		return fail(err)
+	}
+	for _, sub := range runSubdirs {
+		if err := unix.Mkdirat(fd, sub, 0o700); err != nil {
+			return fail(err)
+		}
+		sfd, err := openBeneath(fd, sub, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			return fail(err)
+		}
+		err = own(sfd, uid, gid, 0o700)
+		unix.Close(sfd)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	return d, nil
+}
+
+// own sets a descriptor's owner and mode.
+func own(fd int, uid, gid uint32, mode uint32) error {
+	if err := unix.Fchown(fd, int(uid), int(gid)); err != nil {
+		return err
+	}
+	return unix.Fchmod(fd, mode)
+}
+
+// WriteSecret writes the `file` secret from src (a sealed memory file,
+// at most MaxSecretFile bytes) into secret/value, owned by the runner,
+// 0600, and keeps the file's descriptor to overwrite it at the end.
+func (d *RunDir) WriteSecret(src *os.File) error {
+	st, err := fstat(src)
+	if err != nil || st.Size < 0 || st.Size > MaxSecretFile {
+		return errors.New("the secret can't be read")
+	}
+	buf := make([]byte, st.Size)
+	defer clear(buf)
+	for off := 0; off < len(buf); {
+		n, err := unix.Pread(int(src.Fd()), buf[off:], int64(off))
+		if err != nil {
+			return errors.New("the secret can't be read")
+		}
+		if n == 0 {
+			return errors.New("the secret is shorter than it said")
+		}
+		off += n
+	}
+	sfd, err := openBeneath(d.fd, "secret", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(sfd)
+	vfd, err := openBeneath(sfd, "value", unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(vfd), "secret")
+	d.secret = f
+	for off := 0; off < len(buf); {
+		n, err := unix.Write(vfd, buf[off:])
+		if err != nil {
+			return err
+		}
+		off += n
+	}
+	return own(vfd, d.uid, d.gid, 0o600)
+}
+
+// Remove overwrites the secret's file through the descriptor held (wherever
+// a run moved or linked it), then removes the run's folder. An error means
+// something is left; it is not the errors of a file that was not there.
+func (d *RunDir) Remove() error {
+	var errs []error
+	if d.secret != nil {
+		if err := overwrite(d.secret); err != nil {
+			errs = append(errs, err)
+		}
+		d.secret.Close()
+		d.secret = nil
+	}
+	if d.fd >= 0 {
+		if err := removeTree(d.fd, 0); err != nil {
+			errs = append(errs, err)
+		}
+		unix.Close(d.fd)
+		d.fd = -1
+	}
+	if err := unix.Unlinkat(d.root.fd, d.name, unix.AT_REMOVEDIR); err != nil && err != unix.ENOENT {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// overwrite writes zeros over a regular file's bytes, through f.
+func overwrite(f *os.File) error {
+	st, err := fstat(f)
+	if err != nil {
+		return err
+	}
+	zero := make([]byte, 4096)
+	for off := int64(0); off < st.Size; {
+		n := int64(len(zero))
+		if st.Size-off < n {
+			n = st.Size - off
+		}
+		w, err := unix.Pwrite(int(f.Fd()), zero[:n], off)
+		if err != nil {
+			return err
+		}
+		off += int64(w)
+	}
+	return nil
+}
+
+// removeTree removes everything in the folder dirfd: folders are opened
+// beneath it and not followed, files are unlinked, never opened.
+func removeTree(dirfd, depth int) error {
+	if depth > maxTreeDepth {
+		return errors.New("a folder is nested too deep")
+	}
+	dup, err := unix.Dup(dirfd)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(dup), "dir")
+	names, err := f.Readdirnames(-1)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range names {
+		var st unix.Stat_t
+		if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			sub, err := openBeneath(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			err = removeTree(sub, depth+1)
+			unix.Close(sub)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if err := unix.Unlinkat(dirfd, name, unix.AT_REMOVEDIR); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if err := unix.Unlinkat(dirfd, name, 0); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
