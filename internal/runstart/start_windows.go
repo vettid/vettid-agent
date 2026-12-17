@@ -1043,13 +1043,21 @@ func (st *starter) cleanup() error {
 	if st.pipes != nil && st.stdinDone == nil {
 		st.pipes.close()
 	}
-	// Outputs given to Spec.Output: closed as the pipes are, so the
-	// caller's reads end.
+	// Outputs given to Spec.Output: closed so the caller's reads end.
+	// os.File.Close waits for a read in progress, which ends only when
+	// the program's side of the pipe is gone: with the job's end
+	// confirmed it is, and the close is done here; otherwise it is done
+	// in a goroutine, so the cleanup never waits on it.
 	for _, f := range []**os.File{&st.outF, &st.errF} {
-		if *f != nil {
-			(*f).Close()
-			*f = nil
+		if *f == nil {
+			continue
 		}
+		if st.job == 0 {
+			(*f).Close()
+		} else {
+			go (*f).Close()
+		}
+		*f = nil
 	}
 	if st.tok != 0 {
 		st.tok.Close()

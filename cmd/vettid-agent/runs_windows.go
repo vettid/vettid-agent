@@ -311,6 +311,12 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 			o.LinkRead, o.BecameLink, o.Tag, o.LinkErr = true, res.BecameLink, res.Tag, res.LinkErr
 		}
 		o.Err = errors.Join(err, derr)
+		if reading.Load() {
+			// The starter closed the outputs it gave: the readers end, and
+			// what they read (which may hold the value) is cleared.
+			discardOutput(readOut, readerWait)
+			discardOutput(readErr, readerWait)
+		}
 		return o
 	}
 	defer r.Stdout.Close()
@@ -633,6 +639,21 @@ func readOutput(r io.Reader) outputRead {
 		if err != nil {
 			return outputRead{buf, true}
 		}
+	}
+}
+
+// discardOutput clears a reader's result that will not be used (a
+// refused start's): received within wait, or, when its reader has not
+// ended by then, as soon as it does.
+func discardOutput(done <-chan outputRead, wait time.Duration) {
+	select {
+	case rd := <-done:
+		clear(rd.b)
+	case <-time.After(wait):
+		go func() {
+			rd := <-done
+			clear(rd.b)
+		}()
 	}
 }
 

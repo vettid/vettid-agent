@@ -68,6 +68,17 @@ const (
 // testValue is the tests' secret value: fixed and public.
 const testValue = "runstart-test-value-0123456789"
 
+// scenarioValue is a scenario's value: testValue, or for WriteFirst one
+// of 16 KiB, more than the empty stdin pipe holds, so its write can end
+// only once the program reads, after its output (Spec.Output's order is
+// what lets it).
+func scenarioValue(sc scenario) []byte {
+	if sc.WriteFirst {
+		return bytes.Repeat([]byte(testValue), 16<<10/len(testValue)+1)[:16<<10]
+	}
+	return []byte(testValue)
+}
+
 func TestMain(m *testing.M) {
 	if os.Getenv(programEnv) == "1" {
 		os.Exit(programMain())
@@ -531,7 +542,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		spec.ImageIndex++
 	}
 	if sc.Way == WayEnv || sc.Way == WayStdin {
-		spec.Value = []byte(testValue)
+		spec.Value = scenarioValue(sc)
 	}
 	var kept windows.Handle
 	if sc.HoldLauncher {
@@ -900,14 +911,14 @@ func TestStartInService(t *testing.T) {
 	for _, o := range out {
 		got[o.Name] = o
 	}
-	valueHash := sha256.Sum256([]byte(testValue))
-	vh := hex.EncodeToString(valueHash[:])
 	for _, sc := range scenarios {
 		t.Run(sc.Name, func(t *testing.T) {
 			o, ok := got[sc.Name]
 			if !ok {
 				t.Fatal("no outcome")
 			}
+			valueHash := sha256.Sum256(scenarioValue(sc))
+			vh := hex.EncodeToString(valueHash[:])
 			checkOutcome(t, c, sc, o, vh)
 		})
 	}
