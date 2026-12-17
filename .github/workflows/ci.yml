@@ -269,7 +269,7 @@ jobs:
           # os/user reads /etc/passwd and /etc/group as it will there.
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/channel.test" ./internal/channel
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/channel.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/channel-root.txt"
-          for t in TestRootChannel TestRootMemberIsAdmin TestRootHeldAdminGroup TestRootClientRefusesImpostors TestRootNotStarved; do
+          for t in TestRootChannel TestRootMemberIsAdmin TestRootHeldAdminGroup TestRootClientRefusesImpostors TestRootNotStarved TestRootDialRootSocketRefusals; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The connector service on Linux as root (AGENT-PLAN A5.6): the real
@@ -298,15 +298,15 @@ jobs:
           set -o pipefail
           sudo apt-get install -y --no-install-recommends acl at cron
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootRunHelper' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/runhelper-root.txt"
-          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed \
+          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
                    "TestRootRunHelperRefusals/a_member_in_a_refusing_group" "TestRootRunHelperRefusals/core_handler:_apport" "TestRootRunHelperRefusals/core_handler:_an_unknown_handler" "TestRootRunHelperRefusals/core_handler:_a_socket" \
                    "TestRootRunHelperRefusals/core_handler:_systemd-coredump" "TestRootRunHelperRefusals/core_handler:_a_file_pattern" "TestRootRunHelperRefusals/a_pinned_program_in_a_folder_the_member_can_change"; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/runhelper.test" ./internal/runhelper
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/run.test" ./internal/run
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
-          for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort; do
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
+          for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/run.test" -test.run 'TestAdminOnlyLevelRoot|TestFolderEntriesRoot|TestPinnedProgramNeedsAnAdminFolder' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/run-root.txt"
