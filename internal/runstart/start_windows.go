@@ -105,6 +105,15 @@ type Spec struct {
 	// Timeout bounds the launcher's part (its reports and exit), and the
 	// write of a stdin value; 0 is 30 s.
 	Timeout time.Duration
+	// Output, when set, is called once, just before the program is
+	// resumed, with its standard output and standard error: the Run's
+	// Stdout and Stderr, given early so the caller reads them from the
+	// program's first byte. A program that writes more than a pipe holds
+	// before it reads its standard input would otherwise block, and a
+	// stdin value would never be written. Until Start returns the files
+	// stay the starter's: a refused start closes them, and a read then
+	// ends with an error. Output must not block.
+	Output func(stdout, stderr *os.File)
 	// Log receives ids, steps and errors, never values; nil discards.
 	Log *slog.Logger
 	// AfterLogon, when set, is called once the batch logon has returned,
@@ -239,6 +248,8 @@ type Run struct {
 	ended    bool
 	result   EndResult
 	exitRead bool
+	// emptyRead: JobEmpty has been read (at the first End).
+	emptyRead bool
 }
 
 // EndResult is what the run's end found.
@@ -256,6 +267,11 @@ type EndResult struct {
 	// LinkRead says the held folder's read has been made: until then
 	// BecameLink, Tag and LinkErr say nothing.
 	LinkRead bool
+	// JobEmpty says the job held no process when the first End began,
+	// read before the job was ended: nothing of the run was still
+	// running, so its outputs were closed by the processes themselves.
+	// False when it held one, or could not be read.
+	JobEmpty bool
 }
 
 // ErrNotExited: Wait's time passed with the program still running.
@@ -310,6 +326,11 @@ func (r *Run) End() (EndResult, error) {
 		r.exitRead = true
 	}
 	var errs []error
+	if !r.jobEnded && !r.emptyRead {
+		ids, err := jobProcesses(r.job)
+		r.result.JobEmpty = err == nil && len(ids) == 0
+		r.emptyRead = true
+	}
 	if !r.jobEnded {
 		if err := endJob(r.job, 5*time.Second); err != nil {
 			errs = append(errs, err)
@@ -398,6 +419,9 @@ type starter struct {
 	proc      windows.Handle
 	held      heldFolder
 	stdinDone <-chan struct{}
+	// outF and errF are the outputs once given to Spec.Output: the
+	// starter's to close on a refusal, the Run's once it is returned.
+	outF, errF *os.File
 	// link, tag and linkRead are the held folder's read for a link, made
 	// once before its release.
 	link     bool
@@ -491,6 +515,10 @@ func (st *starter) refused(e *Error) {
 	if cerr != nil {
 		e.Pending = true
 		e.Err = errors.Join(e.Err, cerr)
+		// The retry keeps only what the cleanup reads: not the start's
+		// own fields (Output, AfterLogon, the value, the password), which
+		// would otherwise live on as long as the Error.
+		st.s = Spec{Slot: st.s.Slot, Folders: st.s.Folders, Record: st.s.Record, Log: st.s.Log}
 		e.retry = func() error {
 			err := st.cleanup()
 			carry()
@@ -895,6 +923,13 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 			return nil, refuse(StepSecretGrant, err)
 		}
 	}
+	if s.Output != nil {
+		// Read from the program's first byte, before any stdin write.
+		st.outF = os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)+"-stdout")
+		st.errF = os.NewFile(uintptr(st.pipes.errR), "run-"+strconv.Itoa(s.Slot)+"-stderr")
+		st.pipes.outR, st.pipes.errR = 0, 0
+		s.Output(st.outF, st.errF)
+	}
 	if n, err := programResume(th); err != nil || n != 1 {
 		// A count of 0 says the thread was already running; with an error
 		// the count is unknown: either way the program may have run.
@@ -916,16 +951,21 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	}
 	windows.CloseHandle(st.pipes.inW)
 	st.pipes.inW = 0
+	if st.outF == nil {
+		st.outF = os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)+"-stdout")
+		st.errF = os.NewFile(uintptr(st.pipes.errR), "run-"+strconv.Itoa(s.Slot)+"-stderr")
+	}
 	run := &Run{
 		PID:       rep.PID,
-		Stdout:    os.NewFile(uintptr(st.pipes.outR), "run-"+strconv.Itoa(s.Slot)+"-stdout"),
-		Stderr:    os.NewFile(uintptr(st.pipes.errR), "run-"+strconv.Itoa(s.Slot)+"-stderr"),
+		Stdout:    st.outF,
+		Stderr:    st.errF,
 		EntryName: hf.EntryName(), Logon: st.logon, GoneAfter: st.goneAfter,
 		job: st.job, proc: proc, held: hf, checked: checked,
 		ws: st.ws, desk: st.desk,
 	}
 	// Handed to the Run.
 	st.pipes.outR, st.pipes.errR, st.job, st.ws, st.desk, st.granted = 0, 0, 0, 0, 0, false
+	st.outF, st.errF = nil, nil
 	st.proc, st.held = 0, nil
 	return run, nil
 }
@@ -1018,6 +1058,22 @@ func (st *starter) cleanup() error {
 	st.secret.close()
 	if st.pipes != nil && st.stdinDone == nil {
 		st.pipes.close()
+	}
+	// Outputs given to Spec.Output: closed so the caller's reads end.
+	// On Windows, os.File.Close on a pipe cancels a read in progress
+	// (CancelIoEx) and then waits for that read to return. With the
+	// job's end confirmed the close is done here; otherwise it is done
+	// in a goroutine, so the cleanup never waits on a reader.
+	for _, f := range []**os.File{&st.outF, &st.errF} {
+		if *f == nil {
+			continue
+		}
+		if st.job == 0 {
+			(*f).Close()
+		} else {
+			go (*f).Close()
+		}
+		*f = nil
 	}
 	if st.tok != 0 {
 		st.tok.Close()

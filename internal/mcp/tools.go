@@ -21,6 +21,7 @@ const (
 	ToolListAvailable  = "leash.list_available"
 	ToolRequestSecret  = "leash.request_secret"
 	ToolExecuteAction  = "leash.execute_action"
+	ToolRunWithSecret  = "leash.run_with_secret"
 	ToolCheckStatus    = "leash.check_status"
 	ToolConnectionInfo = "leash.connection_info"
 )
@@ -52,6 +53,16 @@ type tool struct {
 	// tool has one form of answer (leash.request_secret; chosen, not in
 	// the spec).
 	textOnly bool
+	// hide: the tool is left out of this server's tools (as if it did
+	// not exist).
+	hide bool
+	// local: the tool answers here and asks the vault nothing, so
+	// Options.BeforeCall (which may ask the vault, such as the hold's
+	// recheck) is not run for it.
+	local bool
+	// check, when set, runs first: a call it answers (an invalid one)
+	// gets that answer, and neither BeforeCall nor run runs.
+	check func(args json.RawMessage) *toolOut
 }
 
 // toolOut is a tool's result: body is its structured content (a JSON
@@ -81,7 +92,7 @@ func (o *toolOut) wipe() {
 // base32, VAULT-MESSAGING §3); a field id is 1 to 32 letters, digits,
 // `_` or `-` (VAULT-ITEMS).
 const (
-	ulidSchema    = `{"type":"string","pattern":"^[0-9A-HJKMNP-TV-Z]{26}$"}`
+	ulidSchema    = `{"type":"string","pattern":"^[0-7][0-9A-HJKMNP-TV-Z]{25}$"}`
 	fieldIDSchema = `{"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"}`
 	emptySchema   = `{"type":"object","properties":{},"additionalProperties":false}`
 )
@@ -127,6 +138,22 @@ func (s *Server) toolSet() []*tool {
 				Annotations: annotations{Title: "Use a field without revealing it", ReadOnlyHint: true},
 			},
 			run: s.executeAction,
+		},
+		{
+			def: runWithSecretDef,
+			run: s.runWithSecret,
+			// Run only in the service with Runs (runsHere). Otherwise it
+			// answers here and asks the vault nothing, listed outside the
+			// service and hidden in it; when it runs, it asks the vault, so
+			// BeforeCall runs for it as for any tool that does.
+			hide:  s.o.InService && !s.runsHere(),
+			local: !s.runsHere(),
+			check: func() func(json.RawMessage) *toolOut {
+				if s.runsHere() {
+					return checkRun
+				}
+				return nil
+			}(),
 		},
 		{
 			def: toolDef{
@@ -212,7 +239,13 @@ func decodeArgs(args json.RawMessage, v any, allowed ...string) bool {
 // names are among allowed, exactly, each at most once, with no null
 // value.
 func checkMembers(args json.RawMessage, allowed []string) bool {
-	d := json.NewDecoder(bytes.NewReader(args))
+	return checkObject(args, func(name string) bool { return slices.Contains(allowed, name) })
+}
+
+// checkObject reports whether raw is one JSON object whose member names
+// each pass allowed and appear at most once, with no null value.
+func checkObject(raw json.RawMessage, allowed func(string) bool) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
 		return false
 	}
@@ -223,7 +256,7 @@ func checkMembers(args json.RawMessage, allowed []string) bool {
 			return false
 		}
 		name, ok := t.(string)
-		if !ok || seen[name] || !slices.Contains(allowed, name) {
+		if !ok || seen[name] || !allowed(name) {
 			return false
 		}
 		seen[name] = true
@@ -289,6 +322,13 @@ type errorBody struct {
 	// §4.9), so that the agent can choose again; present for that code
 	// only, and then always, an empty list included.
 	Ways *[]string `json:"ways,omitempty"`
+	// Names is env_not_allowed's: the variables refused (VAULT-MESSAGING
+	// §10.11), present for that code only, and then always. Where is
+	// cwd_not_allowed's: "cwd", "input" or "output", never the path
+	// (chosen; not in the spec, which gives the vault's body {names} and
+	// {where, path}).
+	Names *[]string `json:"names,omitempty"`
+	Where string    `json:"where,omitempty"`
 }
 
 // errorOut is the tool error for err (AGENT-PLAN §4.1: a stable code,
@@ -303,12 +343,21 @@ func errorOut(err error, now time.Time) *toolOut {
 	switch {
 	case errors.As(err, &re):
 		b.Code, b.Message, b.RequestID, until = re.Code, re.Text, re.RequestID, re.Until
-		if re.Code == "way_not_allowed" {
+		switch re.Code {
+		case "way_not_allowed":
 			ways := re.Ways
 			if ways == nil {
 				ways = []string{}
 			}
 			b.Ways = &ways
+		case "env_not_allowed":
+			names := re.Names
+			if names == nil {
+				names = []string{}
+			}
+			b.Names = &names
+		case "cwd_not_allowed":
+			b.Where = re.Where
 		}
 	case errors.As(err, &ae):
 		b.Code, b.Message, until = ae.Code, ae.Text, ae.Until
@@ -372,6 +421,13 @@ func resultOut(r *request.Result) *toolOut {
 		out.body, out.secret, out.textOnly = itemJSON(r.Item), true, true
 	case r.Op == request.OpUse && r.Use != nil:
 		out.body, out.secret = useJSON(r.Use), true
+	case r.Op == request.OpRun:
+		// A run's value is never an answer (the run's answer is collected
+		// by leash.run_with_secret itself), and the request client never
+		// hands one to leash.check_status: a backstop, zeroed, with the
+		// neutral text (how it came here is not known).
+		r.Wipe()
+		return errorOut(request.ErrRunLate, time.Time{})
 	default:
 		r.Wipe()
 		return errorOut(nil, time.Time{})

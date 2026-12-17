@@ -515,7 +515,8 @@ func (h *serviceHost) runSession(ctx context.Context, rw io.ReadWriter) {
 	rec, err := h.loadRecord()
 	if err != nil {
 		logger.Warn("no MCP session", "code", codeNotPaired)
-		srv := mcp.New(mcp.Options{Unavailable: &request.Error{Code: codeNotPaired, Text: textNotPaired}, Version: readVersion().Version, Log: logger})
+		srv := mcp.New(mcp.Options{Unavailable: &request.Error{Code: codeNotPaired, Text: textNotPaired}, Version: readVersion().Version, Log: logger,
+			InService: true})
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -552,6 +553,7 @@ func (h *serviceHost) runSession(ctx context.Context, rw io.ReadWriter) {
 			h.mgr = m
 			h.mu.Unlock()
 		},
+		InService: true,
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		logger.Warn("the MCP session ended", "err", err)

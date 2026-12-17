@@ -28,7 +28,7 @@
           "properties": {
             "item_id": {
               "type": "string",
-              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
             },
             "field_id": {
               "type": "string",
@@ -63,6 +63,83 @@
         }
       },
       {
+        "name": "leash.run_with_secret",
+        "title": "Run a program with a field's value",
+        "description": "Runs one program with one field's value from the member's VettID vault, given to that program only: in the environment variable name (how \"env\"), written to its standard input (how \"stdin\"), or in an owner-only file whose path is in the variable name and replaces each argument that is exactly {secret_file} (how \"file\"). The value never enters this conversation: use leash.execute_action where it suffices, then this, and leash.request_secret only as the last resort. argv[0] is an absolute path, or a bare name looked up on the connector's fixed search path only; no shell is involved unless argv[0] is one. Only for an item whose ways (leash.list_available) include run, with a program the item allows; the member's phone may be asked first, and shows the program, every argument, the folder and how the value is passed. The program gets a minimal environment plus env. It is ended after timeout_seconds (1 to 600, default 60). Result: {\"status\":\"ok\",\"exit_code\",\"timed_out\",\"stdout\",\"stderr\",\"truncated\",\"redacted\"}: standard output and standard error are each read up to 1 MiB, every occurrence of the value and of its common encodings is replaced with [REDACTED] (redacted counts them), and each is cut to 64 KiB (truncated says something was left out). Or {\"status\":\"pending\",\"request_id\"} or the error vault_unreachable with a request_id, as for leash.request_secret. Runs need the connector installed in its own account; otherwise the error is separate_account_required.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "item_id": {
+              "type": "string",
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+            },
+            "field_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,32}$"
+            },
+            "argv": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "minItems": 1,
+              "maxItems": 64,
+              "description": "The program and its arguments: argv[0] an absolute path or a bare name; at most 4096 bytes each and 32768 in all."
+            },
+            "cwd": {
+              "type": "string",
+              "description": "The working folder, an absolute path the item's folders allow, at most 4096 bytes; the run's own folder if absent."
+            },
+            "how": {
+              "type": "string",
+              "enum": [
+                "env",
+                "stdin",
+                "file"
+              ],
+              "description": "How the value is given to the program."
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Z_][A-Z0-9_]{0,63}$",
+              "description": "The variable for how env or file; not with stdin."
+            },
+            "env": {
+              "type": "object",
+              "maxProperties": 32,
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "description": "More variables for the program, each one the item allows for this program; each value at most 4096 bytes."
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 600,
+              "default": 60
+            }
+          },
+          "required": [
+            "item_id",
+            "field_id",
+            "argv",
+            "how"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "title": "Run a program with a field's value",
+          "openWorldHint": true,
+          "idempotentHint": false
+        }
+      },
+      {
         "name": "leash.request_secret",
         "title": "Show an item's values (last resort)",
         "description": "Shows you an item's values from the member's VettID vault, as text: all its fields, or only those named in fields. The last resort: only for an item whose ways (leash.list_available) include reveal, and the member is asked on their phone every time. The values may stay in your app's chat history or logs after the task, so use leash.execute_action instead whenever it does the job. The values are the member's secrets: use them only for the task at hand and do not repeat them in your answers. While the member is asked, the result is {\"status\":\"pending\",\"request_id\"} and leash.check_status gives the outcome later (the member has up to 5 minutes to answer). If the vault sends nothing at all within about 20 seconds (it may be locked), the error is vault_unreachable with a request_id: the request goes on, and leash.check_status gives its outcome too. Result: {\"status\":\"ok\",\"item\":{\"item_id\",\"name\",\"category\",\"fields\":[{\"field_id\",\"label\",\"kind\",\"value\"}],\"notes\"}}. An item that does not allow reveal is refused with the code way_not_allowed and the ways it allows.",
@@ -71,7 +148,7 @@
           "properties": {
             "item_id": {
               "type": "string",
-              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
             },
             "fields": {
               "type": "array",
@@ -105,7 +182,7 @@
           "properties": {
             "request_id": {
               "type": "string",
-              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
             }
           },
           "required": [

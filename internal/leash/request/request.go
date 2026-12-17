@@ -1,9 +1,9 @@
 // Package request makes the agent's LEASH requests to the vault
 // (AGENT-PLAN §2 AG5, AG9, §4.1, §4.4, §6 A3.2; VAULT-MESSAGING §6.8,
 // §8.1, §8.2, §8.6, §10.11): agent.request with op `catalog`,
-// `item.get` and `item.use`, for the MCP tools of A3.3
-// (leash.list_available, leash.request_secret, leash.execute_action and
-// leash.check_status).
+// `item.get`, `item.use` and `item.run`, for the MCP tools
+// (leash.list_available, leash.request_secret, leash.execute_action,
+// leash.run_with_secret and leash.check_status).
 //
 // A request runs in a goroutine of its own. The tool call that made it
 // waits up to Options.Wait (AG9: 20 s) and then returns a pending
@@ -129,6 +129,11 @@ type Error struct {
 	// Ways, for way_not_allowed (VAULT-MESSAGING §10.11, 0.42.0): the
 	// ways the item allows this agent, as the vault sent them.
 	Ways []string
+	// Names, for env_not_allowed (VAULT-MESSAGING 0.85.3): the variables
+	// the vault refused. Where, for cwd_not_allowed (0.93.0): "cwd",
+	// "input" or "output".
+	Names []string
+	Where string
 }
 
 func (e *Error) Error() string { return e.Text }
@@ -158,6 +163,20 @@ var (
 	ErrRefused     = &Error{Code: "refused", Text: vaultconn.TextRefused}
 	ErrSuperseded  = &Error{Code: "superseded", Text: TextSuperseded}
 	ErrWithheld    = &Error{Code: "withheld", Text: TextWithheld}
+	// ErrRunNotStarted is a run approved on the phone after its tool call
+	// returned: this build cannot start it then (A3.8b part 4 will), so
+	// its value is zeroed on arrival and nothing is run. ErrRunLate is the
+	// same for a run whose value came late without a referral (a slow
+	// vault). (chosen; not in the spec)
+	ErrRunNotStarted = &Error{Code: "run_not_started", Text: TextRunNotStarted}
+	ErrRunLate       = &Error{Code: "run_not_started", Text: TextRunLate}
+)
+
+// TextRunNotStarted and TextRunLate answer ErrRunNotStarted and
+// ErrRunLate (chosen; not in the spec).
+const (
+	TextRunNotStarted = "Your phone approved the run, but this version of the connector cannot start a run after an approval yet. Nothing was run."
+	TextRunLate       = "Your vault's answer came after this call ended, so nothing was run. Try again."
 )
 
 // Conn is what this package uses of *vaultconn.Conn.
@@ -276,12 +295,13 @@ type Use struct {
 }
 
 // Result is an answered request. Exactly one of Catalog (for catalog,
-// possibly empty), Item and Use is set, by Op.
+// possibly empty), Item, Use and Run is set, by Op.
 type Result struct {
 	Op      string
 	Catalog []CatalogItem
 	Item    *Item
 	Use     *Use
+	Run     *RunValue
 }
 
 // Wipe zeroes the item's values and notes and the HMAC. The caller that
@@ -298,6 +318,11 @@ func (r *Result) Wipe() {
 	}
 	if r.Use != nil {
 		clear(r.Use.Result)
+	}
+	if r.Run != nil {
+		// The whole buffer, not only the value: it was allocated for the
+		// most the value could take (decodeValue).
+		clear(r.Run.Value[:cap(r.Run.Value)])
 	}
 }
 
@@ -992,6 +1017,15 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 	// what it keeps (a json.RawMessage field is a copy), so nothing of the
 	// result shares the body's memory.
 	defer clear(resp.Body) // a backstop, for a panic on the way
+	// A response has its request's type (VAULT-MESSAGING §8.1): any other
+	// is not this request's answer, whatever it says, and nothing of it is
+	// read, for every op.
+	if resp.Type != "agent.request" {
+		clear(resp.Body)
+		c.log.Warn("agent.request answered with another type", "op", e.op, "id", e.id)
+		c.finish(e, nil, ErrProtocol)
+		return false
+	}
 	if resp.OK {
 		res, err := parse(e, resp.Body)
 		clear(resp.Body)
@@ -1016,8 +1050,13 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 	// way_not_allowed's body names the ways the item allows: parsed
 	// before the body is zeroed (its strings are copies).
 	var notAllowed *Error
-	if code == "way_not_allowed" {
+	switch code {
+	case "way_not_allowed":
 		notAllowed = wayNotAllowed(resp.Body)
+	case "env_not_allowed":
+		notAllowed = envNotAllowed(resp.Body)
+	case "cwd_not_allowed":
+		notAllowed = cwdNotAllowed(resp.Body)
 	}
 	clear(resp.Body)
 	c.log.Info("agent.request refused", "op", e.op, "id", e.id, "code", code)
@@ -1047,8 +1086,10 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 		err = ErrNotFound
 	case "limit":
 		err = ErrLimit
-	case "way_not_allowed":
+	case "way_not_allowed", "env_not_allowed", "cwd_not_allowed":
 		err = notAllowed
+	case "program_not_allowed":
+		err = ErrProgramNotAllowed
 	case "bad_request":
 		err = badInput("your vault refused it")
 	default:
@@ -1085,6 +1126,18 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(e.body)
+	if e.handed && e.op == OpRun && res != nil {
+		// A run's value that arrives once its tool call returned (pending,
+		// or vault_unreachable with the id) has no run to go to: zeroed
+		// now, never kept for Status. The text says the phone approved it
+		// only when the vault referred it (approval.waiting).
+		res.Wipe()
+		res, err = nil, ErrRunLate
+		if e.waiting {
+			err = ErrRunNotStarted
+		}
+		c.log.Warn("agent.request: a run whose value came after its tool call ended was not started", "id", e.id, "referred", e.waiting)
+	}
 	e.done, e.res, e.err = true, res, err
 	if finishHook != nil {
 		finishHook()

@@ -32,6 +32,15 @@ func init() {
 // testRunTimeout bounds a test run.
 const testRunTimeout = 2 * time.Minute
 
+// testRunTimeoutOf is a test run's time limit for the seconds it asked
+// for: testRunTimeout when none or more was asked.
+func testRunTimeoutOf(seconds int) time.Duration {
+	if seconds <= 0 || seconds >= int(testRunTimeout/time.Second) {
+		return testRunTimeout
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // testRunAnswer is the test operation's answer.
 type testRunAnswer struct {
 	Slot       int    `json:"slot"`
@@ -45,6 +54,7 @@ type testRunAnswer struct {
 	BecameLink bool   `json:"became_link,omitempty"`
 	LinkErr    string `json:"link_err,omitempty"`
 	Truncated  bool   `json:"truncated,omitempty"`
+	Redacted   int    `json:"redacted,omitempty"`
 	Err        string `json:"err,omitempty"`
 	// Outputs is the copy-back's outcome, each file's bytes sent apart
 	// (testRunLines); FilesErr why none was read.
@@ -72,7 +82,7 @@ type testRunOutput struct {
 
 func answerOf(o runOutcome) testRunAnswer {
 	a := testRunAnswer{Slot: o.Slot, Started: o.Started, Exited: o.Exited, Exit: o.Exit, TimedOut: o.TimedOut, Stopped: o.Stopped,
-		LinkRead: o.LinkRead, BecameLink: o.BecameLink, Output: string(o.Output), ErrOutput: string(o.ErrOutput), Truncated: o.Truncated}
+		LinkRead: o.LinkRead, BecameLink: o.BecameLink, Output: string(o.Output), ErrOutput: string(o.ErrOutput), Truncated: o.Truncated, Redacted: o.Redacted}
 	if o.WaitErr != nil {
 		a.WaitErr = o.WaitErr.Error()
 	}
@@ -191,10 +201,7 @@ func testRun(ctx context.Context, h *serviceHost, rw io.ReadWriter, requestRead 
 		out.exit(0)
 		return
 	}
-	timeout := testRunTimeout
-	if req.TimeoutSeconds > 0 {
-		timeout = time.Duration(req.TimeoutSeconds) * time.Second
-	}
+	timeout := testRunTimeoutOf(req.TimeoutSeconds)
 	fl := runFiles{Outputs: req.Outputs, Redact: redact.NewSet([]byte(req.Redact))}
 	defer fl.Redact.Clear()
 	for _, in := range req.Inputs {

@@ -14,6 +14,7 @@ package runstart
 // removes the service, the right it granted, the runner and the folder.
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,6 +48,14 @@ const (
 	otherUserEnv = "VETTID_AGENT_TEST_OTHER_USER"
 	// programEnv makes this test binary the run's program.
 	programEnv = "VETTID_RUNSTART_PROGRAM"
+	// outliveEnv makes the program start a child that outlives it, in
+	// its job; outliveChildEnv makes this test binary that child.
+	outliveEnv      = "VETTID_RUNSTART_OUTLIVE"
+	outliveChildEnv = "VETTID_RUNSTART_OUTLIVE_CHILD"
+	// writeFirstEnv makes the program write writeFirst bytes to its
+	// standard output before it reads its standard input.
+	writeFirstEnv = "VETTID_RUNSTART_WRITE_FIRST"
+	writeFirst    = 128 << 10
 	// testSecretName is the env secret's variable in the tests.
 	testSecretName = "VETTID_RUNSTART_SECRET"
 	// launcherHookEnv is launcher.HookEnv, which only the launchertest
@@ -63,7 +72,22 @@ const (
 // testValue is the tests' secret value: fixed and public.
 const testValue = "runstart-test-value-0123456789"
 
+// scenarioValue is a scenario's value: testValue, or for WriteFirst one
+// of 16 KiB, more than the empty stdin pipe holds, so its write can end
+// only once the program reads, after its output (Spec.Output's order is
+// what lets it).
+func scenarioValue(sc scenario) []byte {
+	if sc.WriteFirst {
+		return bytes.Repeat([]byte(testValue), 16<<10/len(testValue)+1)[:16<<10]
+	}
+	return []byte(testValue)
+}
+
 func TestMain(m *testing.M) {
+	if os.Getenv(outliveChildEnv) == "1" {
+		time.Sleep(2 * time.Minute) // until the job's end kills it
+		os.Exit(0)
+	}
 	if os.Getenv(programEnv) == "1" {
 		os.Exit(programMain())
 	}
@@ -218,6 +242,9 @@ func programMain() int {
 		f.SentinelProgram = sentinel.Check(v)
 		f.SentinelProgramControl = sentinel.Control()
 	}
+	if os.Getenv(writeFirstEnv) == "1" {
+		_, _ = os.Stdout.Write(bytes.Repeat([]byte("w"), writeFirst))
+	}
 	in, _ := io.ReadAll(io.LimitReader(os.Stdin, 1<<16))
 	f.StdinBytes = len(in)
 	if len(in) > 0 {
@@ -229,6 +256,14 @@ func programMain() int {
 	// Standard error is a pipe of its own: the marker must arrive there,
 	// and only there.
 	_, _ = os.Stderr.WriteString(stderrMarker)
+	if os.Getenv(outliveEnv) == "1" {
+		// A child that holds neither output, so they end with the
+		// program, and is still running at the run's end.
+		exe, _ := os.Executable()
+		cmd := exec.Command(exe)
+		cmd.Env = []string{outliveChildEnv + "=1", "SystemRoot=" + os.Getenv("SystemRoot")}
+		_ = cmd.Start()
+	}
 	return 0
 }
 
@@ -287,6 +322,15 @@ type scenario struct {
 	// DisableFail makes the disable after the create fail once.
 	CtimeFail   bool `json:"ctime_fail,omitempty"`
 	DisableFail bool `json:"disable_fail,omitempty"`
+	// Outlive: the program leaves a child running when it exits.
+	Outlive bool `json:"outlive,omitempty"`
+	// WriteFirst makes the program write writeFirst bytes, more than a
+	// pipe holds, before it reads its standard input; the outputs are
+	// then read from Spec.Output.
+	WriteFirst bool `json:"write_first,omitempty"`
+	// GiveOutput sets Spec.Output, whose readers must end once a refused
+	// start's cleanup closes the outputs it gave.
+	GiveOutput bool `json:"give_output,omitempty"`
 }
 
 // outcome is what Start (and the run's end) gave for a scenario.
@@ -303,11 +347,14 @@ type outcome struct {
 	Facts     programFacts `json:"facts"`
 	Output    string       `json:"output,omitempty"`
 	ErrOutput string       `json:"err_output,omitempty"`
-	EntryName string       `json:"entry_name,omitempty"`
-	GoneAfter string       `json:"gone_after,omitempty"`
-	Link      bool         `json:"link,omitempty"`
-	EndErr    string       `json:"end_err,omitempty"`
-	Calls     []string     `json:"calls"`
+	// WrittenFirst is how many bytes the program wrote before its facts.
+	WrittenFirst int      `json:"written_first,omitempty"`
+	EntryName    string   `json:"entry_name,omitempty"`
+	GoneAfter    string   `json:"gone_after,omitempty"`
+	Link         bool     `json:"link,omitempty"`
+	JobEmpty     bool     `json:"job_empty,omitempty"`
+	EndErr       string   `json:"end_err,omitempty"`
+	Calls        []string `json:"calls"`
 	// StationClean says the station's list holds no entry for the run's
 	// logon SID after the start or the end.
 	StationClean bool   `json:"station_clean"`
@@ -323,6 +370,14 @@ type outcome struct {
 	// SentinelInheritable says the sentinel's handle was inheritable in
 	// the service through the start.
 	SentinelInheritable bool `json:"sentinel_inheritable,omitempty"`
+	// OutputGiven says Spec.Output was called; OutputsEnded that both of
+	// its readers ended after a refused start; OutputsClosed that the
+	// starter closed both files (fileClosed): a
+	// reader also ends at the program's end, so its end alone does not
+	// show the starter's close.
+	OutputGiven   bool `json:"output_given,omitempty"`
+	OutputsEnded  bool `json:"outputs_ended,omitempty"`
+	OutputsClosed bool `json:"outputs_closed,omitempty"`
 }
 
 // recHeld wraps the held folder: it counts the closes, and its link read
@@ -358,6 +413,7 @@ var scenarios = []scenario{
 	{Name: "plain"},
 	{Name: "env", Way: WayEnv},
 	{Name: "stdin", Way: WayStdin},
+	{Name: "stdin-after-output", Way: WayStdin, WriteFirst: true},
 	{Name: "file", Way: WayFile},
 	{Name: "readback-fail", Hooks: "readback-fail"},
 	{Name: "denied", Denied: true},
@@ -366,10 +422,11 @@ var scenarios = []scenario{
 	{Name: "held-launcher", HoldLauncher: true},
 	{Name: "resume-0", Resume: "0"},
 	{Name: "resume-2", Resume: "2"},
-	{Name: "resume-err", Resume: "err"},
+	{Name: "resume-err", Resume: "err", GiveOutput: true},
 	{Name: "ctime-fail", CtimeFail: true},
 	{Name: "disable-fail", DisableFail: true},
 	{Name: "sentinel", Hooks: "sentinel", Sentinel: true},
+	{Name: "outlive", Outlive: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -494,6 +551,9 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		"USERPROFILE=" + tmp, "HOME=" + tmp, "TEMP=" + tmp, "TMP=" + tmp, "APPDATA=" + tmp, "LOCALAPPDATA=" + tmp,
 		programEnv + "=1",
 	}
+	if sc.Outlive {
+		env = append(env, outliveEnv+"=1")
+	}
 	exe := c.Launcher
 	if sc.Hooks != "" {
 		exe = c.Hooks
@@ -516,7 +576,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		spec.ImageIndex++
 	}
 	if sc.Way == WayEnv || sc.Way == WayStdin {
-		spec.Value = []byte(testValue)
+		spec.Value = scenarioValue(sc)
 	}
 	var kept windows.Handle
 	if sc.HoldLauncher {
@@ -567,6 +627,25 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		}
 		spec.Env = append(spec.Env, sentinelEnv+"="+v)
 	}
+	readOut, readErr := make(chan []byte, 1), make(chan []byte, 1)
+	if sc.WriteFirst {
+		spec.Env = append(spec.Env, writeFirstEnv+"=1")
+		spec.Output = func(stdout, stderr *os.File) {
+			go func() { b, _ := io.ReadAll(io.LimitReader(stdout, 1<<20)); readOut <- b }()
+			go func() { b, _ := io.ReadAll(io.LimitReader(stderr, 1<<16)); readErr <- b }()
+		}
+	}
+	given := make(chan struct{}, 2)
+	var givenFiles []*os.File
+	if sc.GiveOutput {
+		spec.Output = func(stdout, stderr *os.File) {
+			o.OutputGiven = true
+			givenFiles = []*os.File{stdout, stderr}
+			for _, f := range givenFiles {
+				go func() { _, _ = io.Copy(io.Discard, f); given <- struct{}{} }()
+			}
+		}
+	}
 	r, err := Start(spec)
 	if sentinel != 0 {
 		windows.CloseHandle(sentinel)
@@ -591,18 +670,45 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		}
 		o.Err = err.Error()
 		o.StationClean = stationClean("")
+		if o.OutputGiven {
+			// The starter closed the outputs it gave: both readers end.
+			o.OutputsEnded = true
+			for range 2 {
+				select {
+				case <-given:
+				case <-time.After(10 * time.Second):
+					o.OutputsEnded = false
+				}
+			}
+			// The starter may close them from a goroutine: looked at, without
+			// closing them here, for up to 5 s.
+			o.OutputsClosed = len(givenFiles) == 2
+			for _, f := range givenFiles {
+				deadline := time.Now().Add(5 * time.Second)
+				for !fileClosed(f) {
+					if time.Now().After(deadline) {
+						o.OutputsClosed = false
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+		}
 		return o
 	}
 	o.EntryName, o.GoneAfter = r.EntryName, r.GoneAfter.String()
-	// Both read at once, as the service does.
-	errOut := make(chan []byte, 1)
-	go func() {
-		b, _ := io.ReadAll(io.LimitReader(r.Stderr, 1<<16))
-		errOut <- b
-	}()
-	out, _ := io.ReadAll(io.LimitReader(r.Stdout, 1<<16))
+	// Both read at once, as the service does: from Spec.Output when it
+	// was given.
+	if !sc.WriteFirst {
+		go func() { b, _ := io.ReadAll(io.LimitReader(r.Stderr, 1<<16)); readErr <- b }()
+		go func() { b, _ := io.ReadAll(io.LimitReader(r.Stdout, 1<<16)); readOut <- b }()
+	}
+	out := <-readOut
+	trimmed := bytes.TrimLeft(out, "w")
+	o.WrittenFirst = len(out) - len(trimmed)
+	out = trimmed
 	o.Output = string(out)
-	o.ErrOutput = string(<-errOut)
+	o.ErrOutput = string(<-readErr)
 	_ = json.Unmarshal(out, &o.Facts)
 	o.Exit, err = r.Wait(30 * time.Second)
 	if err != nil {
@@ -617,6 +723,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		o.EndErr = err.Error()
 	}
 	o.Link = res.BecameLink
+	o.JobEmpty = res.JobEmpty
 	_ = r.Stdout.Close()
 	_ = r.Stderr.Close()
 	o.StationClean = stationClean(o.Logon)
@@ -873,14 +980,14 @@ func TestStartInService(t *testing.T) {
 	for _, o := range out {
 		got[o.Name] = o
 	}
-	valueHash := sha256.Sum256([]byte(testValue))
-	vh := hex.EncodeToString(valueHash[:])
 	for _, sc := range scenarios {
 		t.Run(sc.Name, func(t *testing.T) {
 			o, ok := got[sc.Name]
 			if !ok {
 				t.Fatal("no outcome")
 			}
+			valueHash := sha256.Sum256(scenarioValue(sc))
+			vh := hex.EncodeToString(valueHash[:])
 			checkOutcome(t, c, sc, o, vh)
 		})
 	}
@@ -933,6 +1040,17 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	}
 	switch sc.Name {
+	case "plain":
+		// Nothing of the run is left at its end.
+		if !o.JobEmpty {
+			t.Error("the job held a process at the end of a run whose program exited alone")
+		}
+	case "outlive":
+		// A child still running at the end: the job is not empty, so the
+		// outputs are not known to be all the run wrote.
+		if o.JobEmpty || !o.Ran {
+			t.Errorf("a child that outlives the program: job empty %v, ran %v", o.JobEmpty, o.Ran)
+		}
 	case "readback-fail":
 		refused(launcher.StepTokenReadBack)
 		return
@@ -964,6 +1082,10 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		if sc.Name == "resume-err" && (!o.HeldAtResume || o.Closes != 1 || !o.Link || o.Tag != 0x1234) {
 			t.Errorf("held at the resume %v, closes %d, link %v %#x; want held, closed once, the link read carried",
 				o.HeldAtResume, o.Closes, o.Link, o.Tag)
+		}
+		if sc.GiveOutput && (!o.OutputGiven || !o.OutputsEnded || !o.OutputsClosed) {
+			t.Errorf("outputs given %v, readers ended %v, closed by the starter %v; want all: the refused start closes what it gave",
+				o.OutputGiven, o.OutputsEnded, o.OutputsClosed)
 		}
 		return
 	case "resume-2":
@@ -1025,6 +1147,12 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		if o.Facts.StdinHash != vh {
 			t.Errorf("the stdin value did not reach the program: %+v", o.Facts)
 		}
+		// Read from Spec.Output, before the stdin write: the program's
+		// output past a pipe's size, written before it read its input,
+		// did not block the write.
+		if want := map[bool]int{true: writeFirst}[sc.WriteFirst]; o.WrittenFirst != want {
+			t.Errorf("written before the input: %d bytes, want %d", o.WrittenFirst, want)
+		}
 	default:
 		if o.Facts.EnvHash != "" || o.Facts.StdinBytes != 0 {
 			t.Errorf("a value reached a program that has none: %+v", o.Facts)
@@ -1059,4 +1187,11 @@ func removeService(t *testing.T, m *mgr.Mgr, s *mgr.Service, name, sid string) {
 			return
 		}
 	}
+}
+
+// fileClosed reports whether f has been closed, without closing it: its
+// handle can no longer be used (Control fails, "use of closed file").
+func fileClosed(f *os.File) bool {
+	rc, err := f.SyscallConn()
+	return err != nil || rc.Control(func(uintptr) {}) != nil
 }

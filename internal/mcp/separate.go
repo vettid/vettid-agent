@@ -92,3 +92,15 @@ func RunSettingsRefused() *request.Error {
 func VersionsDiffer() *request.Error {
 	return &request.Error{Code: CodeVersionsDiffer, Text: TextVersionsDiffer}
 }
+
+// SeparateAccountRequired is the answer of a run or proxy tool outside
+// the service (AGENT-PLAN §4.9 "Only there", §11). The mode exists on
+// Windows; elsewhere runs are not built yet, so the text says they are
+// not available on this system (chosen; not in the spec: §11 gives that
+// text where the mode does not exist yet).
+func SeparateAccountRequired() *request.Error {
+	if runtime.GOOS == "windows" {
+		return &request.Error{Code: CodeSeparateAccountRequired, Text: TextSeparateAccountRequired}
+	}
+	return &request.Error{Code: CodeSeparateAccountRequired, Text: TextSeparateAccountNotHere}
+}
