@@ -60,7 +60,11 @@ func noswapWorks() bool {
 }
 
 // setupHelper is setupSvc plus the helper's run root, units and socket.
-func setupHelper(t *testing.T) *hEnv {
+func setupHelper(t *testing.T) *hEnv { return setupHelperWith(t, nil) }
+
+// setupHelperWith is setupHelper with a change to the unit's lines: a
+// test that needs a unit unlike install's says so here.
+func setupHelperWith(t *testing.T, change func([]string) []string) *hEnv {
 	e := setupSvc(t)
 	// The helper refuses apport (§6, "Core dumps"), which a stock Ubuntu
 	// has: for the test a plain file pattern, put back in cleanup.
@@ -87,6 +91,9 @@ func setupHelper(t *testing.T) *hEnv {
 			l = "ExecStart=" + e.bin + " runhelper --name " + e.name
 		}
 		lines = append(lines, l)
+	}
+	if change != nil {
+		lines = change(lines)
 	}
 	units := "/etc/systemd/system/"
 	// The helper itself holds a supplementary group, which no run may keep.
@@ -309,6 +316,12 @@ func TestRootHelperConnector(t *testing.T) {
 		o := step("whoami")
 		printOutcome(o, fmt.Sprintf("starts=%d", n0), fmt.Sprintf("took_ms=%d", time.Since(t0).Milliseconds()),
 			strings.Join(lr.slotLines(), "\n"))
+	case "keys":
+		// Run 1 puts a key in the user keyring, the user session keyring
+		// and the persistent keyring (keyctl, as the runner); run 2, on the
+		// same slot, must find none.
+		printOutcome(step("addkeys"))
+		printOutcome(step("readkeys"))
 	case "second":
 		// A second connection while the first is open is closed at once.
 		cl, err := lr.helper(t.Context())
@@ -360,15 +373,56 @@ func status(key string) string {
 
 func pf(k string, v any) { fmt.Printf("PROG %s=%v\n", k, v) }
 
+// earlyFDs lists the descriptors this process holds, by raw system calls
+// that open nothing of the Go runtime's (no epoll or eventfd exists yet),
+// every kind counted: an epoll, an eventfd or a pidfd the helper leaked
+// would be listed. The listing's own descriptor is left out.
+func earlyFDs() []string {
+	d, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return []string{"error:" + err.Error()}
+	}
+	defer unix.Close(d)
+	var names []string
+	buf := make([]byte, 8192)
+	for {
+		n, err := unix.ReadDirent(d, buf)
+		if err != nil || n <= 0 {
+			break
+		}
+		_, _, names = unix.ParseDirent(buf[:n], -1, names)
+	}
+	var out []string
+	for _, nm := range names {
+		if nm == "." || nm == ".." || nm == strconv.Itoa(d) {
+			continue
+		}
+		tgt := make([]byte, 256)
+		n, err := unix.Readlink("/proc/self/fd/"+nm, tgt)
+		if err != nil {
+			n = 0
+		}
+		if t := string(tgt[:n]); strings.HasPrefix(t, "anon_inode:") {
+			nm += "=" + t
+		}
+		out = append(out, nm)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // TestRootProgram is the program the helper starts, in the role its
 // environment names.
 func TestRootProgram(t *testing.T) {
+	fds := earlyFDs() // before anything of the test binary opens a file
+	_ = fds
 	role := os.Getenv("VT_ROLE")
 	if role == "" {
 		t.Skip("a program of the root tests")
 	}
 	switch role {
 	case "whoami":
+		pf("fds", strings.Join(fds, ","))
 		groups, _ := os.Getgroups()
 		pf("uid", fmt.Sprint(os.Getuid(), ",", os.Geteuid()))
 		pf("gid", fmt.Sprint(os.Getgid(), ",", os.Getegid()))
@@ -391,16 +445,6 @@ func TestRootProgram(t *testing.T) {
 		}
 		sort.Strings(names)
 		pf("env", strings.Join(names, ","))
-		ents, _ := os.ReadDir("/proc/self/fd")
-		var fds []string
-		for _, e := range ents {
-			tgt, err := os.Readlink("/proc/self/fd/" + e.Name())
-			if err != nil || strings.HasSuffix(tgt, "/fd") || strings.HasPrefix(tgt, "anon_inode:") {
-				continue
-			}
-			fds = append(fds, e.Name())
-		}
-		sort.Strings(fds)
 		pf("fds", strings.Join(fds, ","))
 		if p := os.Getenv("TOKEN_FILE"); p != "" {
 			b, err := os.ReadFile(p)
@@ -421,6 +465,34 @@ func TestRootProgram(t *testing.T) {
 			}
 			f.Close()
 			os.Remove(f.Name())
+		}
+	case "addkeys":
+		// Keys in every keyring that outlives a run, made by raw keyctl.
+		for _, ring := range []int{-4, -5} { // @u, @us
+			id, err := unix.AddKey("user", "vt-key", []byte("secret"), ring)
+			pf(fmt.Sprintf("added_%d", ring), fmt.Sprint(id > 0, err))
+		}
+		pr, perr := unix.KeyctlInt(22, -1, -3, 0, 0) // KEYCTL_GET_PERSISTENT into the session keyring
+		if perr == nil {
+			id, err := unix.AddKey("user", "vt-pkey", []byte("secret"), pr)
+			pf("added_persistent", fmt.Sprint(id > 0, err))
+		} else {
+			pf("persistent_unavailable", perr)
+		}
+	case "readkeys":
+		for _, ring := range []int{-4, -5} {
+			rid, err := unix.KeyctlGetKeyringID(ring, false)
+			if err != nil {
+				pf(fmt.Sprintf("ring_%d", ring), "none")
+				continue
+			}
+			_, err = unix.KeyctlSearch(rid, "user", "vt-key", 0)
+			pf(fmt.Sprintf("found_%d", ring), err == nil)
+		}
+		pr, perr := unix.KeyctlInt(22, -1, -3, 0, 0)
+		if perr == nil {
+			_, err := unix.KeyctlSearch(pr, "user", "vt-pkey", 0)
+			pf("found_persistent", err == nil)
 		}
 	case "sleep":
 		d, _ := strconv.Atoi(os.Getenv("VT_SECS"))
@@ -550,8 +622,25 @@ func TestRootRunHelperRunsAsARunner(t *testing.T) {
 		t.Errorf("home %q tmpdir %q", p["home"], p["tmpdir"])
 	}
 	// Only the standard streams.
-	if p["fds"] != "0,1,2" {
-		t.Errorf("descriptors %q: a run inherits only its standard streams", p["fds"])
+	// The list was taken first thing, by raw calls. Besides 0, 1 and 2 the
+	// Go runtime holds one epoll and one eventfd of its own (it makes them
+	// for the standard streams, which are non-blocking pipes here); any
+	// other descriptor, or a second epoll or eventfd, was leaked to the
+	// run (a pidfd or a socket of the helper's, say).
+	epoll, evfd := 0, 0
+	for _, f := range strings.Split(p["fds"], ",") {
+		switch {
+		case f == "0" || f == "1" || f == "2":
+		case strings.HasSuffix(f, "=anon_inode:[eventpoll]"):
+			epoll++
+		case strings.HasSuffix(f, "=anon_inode:[eventfd]"):
+			evfd++
+		default:
+			t.Errorf("descriptor %q: a run inherits only its standard streams (all: %q)", f, p["fds"])
+		}
+	}
+	if epoll > 1 || evfd > 1 {
+		t.Errorf("%d epoll and %d eventfd descriptors: more than the runtime's own (%q)", epoll, evfd, p["fds"])
 	}
 	// Only the environment the connector built.
 	for _, name := range strings.Split(p["env"], ",") {
@@ -967,6 +1056,37 @@ func rawScenarios(t *testing.T, n string, cfg channel.ServiceConfig) {
 				}
 			}
 			_ = c.Send(runhelper.Message{Type: runhelper.TypeRefuse, Run: m.Run})
+			// Until the run ends; then a message for the finished run is
+			// answered bad_run, and the connection stays open.
+			_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+			for {
+				got, fs, err := c.Read()
+				for _, f := range fs {
+					f.Close()
+				}
+				if err != nil {
+					out("late_go", "no ended: "+err.Error())
+					break
+				}
+				if got.Type == runhelper.TypeEnded {
+					_ = c.Send(runhelper.Message{Type: runhelper.TypeGo, Run: m.Run, Final: "/x"})
+					for {
+						got, fs, err := c.Read()
+						for _, f := range fs {
+							f.Close()
+						}
+						if err != nil {
+							out("late_go", "connection ended: "+err.Error())
+							break
+						}
+						if got.Type == runhelper.TypeError {
+							out("late_go", "error "+got.ErrorCode())
+							break
+						}
+					}
+					break
+				}
+			}
 			break
 		}
 	}
@@ -1074,7 +1194,7 @@ func TestRootRunHelperRefusesBadStarts(t *testing.T) {
 		"unsealed": "error bad_descriptors", "not_elf": "error bad_descriptors", "fewer": "error bad_descriptors", "more": "error bad_descriptors",
 		"stream_not_pipe": "error bad_descriptors", "bad_run": "error bad_run", "slot3": "error bad_slot", "cwd_tmp": "error cwd_not_allowed",
 		"input_slash": "error bad_request", "env": "error bad_request", "secret_missing": "error bad_descriptors",
-		"go_unknown_run": "error bad_run", "refuse_with_fds": "error bad_descriptors", "helper_type": "error bad_request", "reuse": "error bad_run",
+		"go_unknown_run": "error bad_run", "late_go": "error bad_run", "refuse_with_fds": "error bad_descriptors", "helper_type": "error bad_request", "reuse": "error bad_run",
 	} {
 		if got[name] != want {
 			t.Errorf("%s: %q, want %q", name, got[name], want)
@@ -1198,4 +1318,83 @@ func TestRootRunHelperStartLimit(t *testing.T) {
 	t.Logf("service: %s", h.cmdOut("systemctl", "show", "-p", "Result,ActiveState", h.hService))
 	t.Logf("socket: %s", h.cmdOut("systemctl", "show", "-p", "Result,ActiveState", h.hSocket))
 	t.Logf("journal: %s", h.cmdOut("journalctl", "-u", h.hService, "-u", h.hSocket, "--no-pager", "-o", "cat", "-n", "12"))
+}
+
+// A key a run adds to the user keyring, the user session keyring or the
+// persistent keyring is not there for the next run on the slot: the
+// sweeper (as the runner) clears them, or the slot stays out of use
+// (AGENT-LINUX-RUNTIME §9, step 3).
+func TestRootRunHelperKeyringsAreCleared(t *testing.T) {
+	h := setupHelper(t)
+	res := h.connector("keys")
+	if len(res) != 2 || res[0].Err != "" || res[1].Err != "" {
+		t.Fatalf("%+v", res)
+	}
+	add, read := res[0].prog(), res[1].prog()
+	if add["added_-4"] != "true <nil>" || add["added_-5"] != "true <nil>" {
+		t.Skipf("the program could not add keys to its keyrings: %v", add)
+	}
+	if res[1].Slot != res[0].Slot {
+		t.Fatalf("the second run was on slot %d, the first on %d: nothing proved", res[1].Slot, res[0].Slot)
+	}
+	for _, k := range []string{"found_-4", "found_-5", "found_persistent"} {
+		if read[k] == "true" {
+			t.Errorf("%s: a key of the last run was found by the next", k)
+		}
+	}
+	if add["persistent_unavailable"] != "" {
+		t.Logf("not checked: the persistent keyring is unavailable here (%s)", add["persistent_unavailable"])
+	}
+}
+
+// A helper whose run root is not a tmpfs of its own (the unit without its
+// TemporaryFileSystem= line) refuses to start, and says so at once.
+func TestRootRunHelperRefusesARunRootThatIsNotATmpfs(t *testing.T) {
+	h := setupHelperWith(t, func(lines []string) []string {
+		var out []string
+		for _, l := range lines {
+			if !strings.HasPrefix(l, "TemporaryFileSystem="+runhelper.RunRootBase+"/") {
+				out = append(out, l)
+			}
+		}
+		return out
+	})
+	res := h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, "could not start") {
+		t.Errorf("%+v", res)
+	}
+	if j := h.journal(); !strings.Contains(j, "code="+strconv.Itoa(runhelper.ExitRunRoot)) {
+		t.Errorf("the helper did not exit with %d:\n%s", runhelper.ExitRunRoot, j)
+	}
+}
+
+// The member's home must not open for a runner: a home of mode 0755 fails
+// the run, and once it is closed the run goes on. A home that is absent is
+// fine.
+func TestRootRunHelperMemberHomeMustBeClosed(t *testing.T) {
+	h := setupHelper(t)
+	home := "/var/lib/vtmhome-" + h.name
+	if err := os.Mkdir(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(home) })
+	h.cmd("usermod", "-d", home, h.member)
+	res := h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Started || res[0].Err == "" {
+		t.Fatalf("a readable home: %+v", res)
+	}
+	if err := os.Chmod(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.stopHelper()
+	res = h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Err != "" || !res[0].Exited {
+		t.Errorf("a closed home: %+v", res)
+	}
+	os.Remove(home)
+	h.stopHelper()
+	res = h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Err != "" || !res[0].Exited {
+		t.Errorf("an absent home: %+v", res)
+	}
 }

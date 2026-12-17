@@ -74,6 +74,10 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 		}
 		gids[i] = uint32(g)
 	}
+	mu, err := user.LookupId(strconv.FormatUint(uint64(cfg.MemberUID), 10))
+	if err != nil {
+		return notReady(ExitAccounts, CodeHelperNotReady, err)
+	}
 	exe, err := os.Executable()
 	if err == nil {
 		err = checkProgram(exe)
@@ -98,11 +102,11 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 		return notReady(ExitCgroup, CodeHelperNotReady, err)
 	}
 	h := New(Config{
-		Name: name, Svc: cfg, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
+		Name: name, Svc: cfg, MemberHome: mu.HomeDir, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
 		LauncherPath: exe, Admin: GroupCheck, CorePattern: read, Log: log,
 		Cleaners: [2]*Cleaner{
-			NewCleaner(cfg.RunnerUIDs[0], channel.RunnerUser(name, 1)),
-			NewCleaner(cfg.RunnerUIDs[1], channel.RunnerUser(name, 2)),
+			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),
+			NewCleaner(cfg.RunnerUIDs[1], gids[1], channel.RunnerUser(name, 2), exe),
 		},
 	})
 	return h, l, 0, nil

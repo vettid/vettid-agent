@@ -128,10 +128,6 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	uid, gid := h.cfg.Svc.RunnerUIDs[idx], h.cfg.RunnerGIDs[idx]
 	var err error
 	stage = "folder"
-	defer func() {
-		if err != nil {
-		}
-	}()
 	rd, err = MakeRunDir(h.cfg.Root, slot, rs.run, uid, gid)
 	if err != nil {
 		code := CodeRunFailed
@@ -185,7 +181,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		cwd = *rs.cwd
 	}
 	stage = "open"
-	final, writable, code, err := l.Open(ctx, cwd, rs.argv, rs.env, h.cfg.LaunchWait)
+	final, writable, code, err := l.Open(ctx, cwd, rs.argv, rs.env, h.cfg.MemberHome, h.cfg.LaunchWait)
 	switch {
 	case err != nil:
 		failWith(CodeRunFailed)
@@ -278,5 +274,10 @@ running:
 		x.Code = CodeNumber(l.ExitCode)
 	}
 	send(x)
+	// The terminate timer ends here, before the cgroup does: a kill that
+	// fires later must find nothing to reach.
+	if kill != nil {
+		kill.Stop()
+	}
 	end(true)
 }

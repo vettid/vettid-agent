@@ -36,6 +36,10 @@ type Config struct {
 	CgroupRoot string
 	// LauncherPath is the program the launcher is started from.
 	LauncherPath string
+	// MemberHome is the member's home folder from the account database
+	// (root's file, never the connector's word): the launcher checks that
+	// the runner can't open it (§8, step 2). Empty: the member has none.
+	MemberHome string
 	// Admin is the member's administrator check (§11.5); GroupCheck for
 	// now.
 	Admin func(memberUID uint32) AdminResult
@@ -48,6 +52,7 @@ type Config struct {
 	LaunchWait  time.Duration // the launcher's answer (30 s; chosen)
 	GoWait      time.Duration // the connector's go or refuse (60 s; chosen)
 	CollectWait time.Duration // the connector's `collected` (30 s; chosen)
+	RetryEvery  time.Duration // a slot out of use is tried again (30 s; chosen)
 }
 
 func (c *Config) defaults() {
@@ -59,6 +64,9 @@ func (c *Config) defaults() {
 	}
 	if c.CollectWait == 0 {
 		c.CollectWait = 30 * time.Second
+	}
+	if c.RetryEvery == 0 {
+		c.RetryEvery = 30 * time.Second
 	}
 	if c.Admin == nil {
 		c.Admin = GroupCheck
@@ -258,7 +266,24 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 		_ = conn.Send(m)
 	}
 	runs := map[string]*runState{}
+	var rmu sync.Mutex // guards runs, which a run's end prunes
 	used := map[string]bool{}
+	// Idle points: a slot that is out of use is tried again every so often
+	// while the connection is open, not only at its start and when the
+	// other slot's run ends (chosen; not in the spec).
+	go func() {
+		t := time.NewTicker(h.cfg.RetryEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				h.retrySlot(1)
+				h.retrySlot(2)
+			}
+		}
+	}()
 	for {
 		m, files, err := conn.Read()
 		if err != nil {
@@ -277,11 +302,22 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(code)})
 				continue
 			}
+			rmu.Lock()
 			runs[rs.run] = rs
+			rmu.Unlock()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				h.runOne(ctx, conn, rs)
+				// The run is over: forget it, so a late message for it is
+				// answered bad_run and does not pile up behind a reader
+				// that is gone; its argv and environment are let go.
+				rmu.Lock()
+				delete(runs, rs.run)
+				rs.argv, rs.env, rs.cwd, rs.files = nil, nil, nil, nil
+				rmu.Unlock()
+				// The other slot, if it is out of use, is tried again now.
+				h.retrySlot(3 - rs.slot)
 			}()
 		case TypeCheck:
 			closeAll(files)
@@ -305,14 +341,21 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				_ = conn.Send(Message{Type: TypeError, Code: CodeWord(CodeBadDescriptors)})
 				return
 			}
+			rmu.Lock()
 			rs := runs[m.Run]
-			if rs == nil {
-				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
-				continue
+			delivered := false
+			if rs != nil {
+				select {
+				case rs.in <- m:
+					delivered = true
+				default:
+				}
 			}
-			select {
-			case rs.in <- m:
-			default:
+			rmu.Unlock()
+			switch {
+			case rs == nil:
+				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
+			case !delivered:
 				_ = conn.Send(Message{Type: TypeError, Run: rs.run, Code: CodeWord(CodeBadRequest)})
 				return
 			}

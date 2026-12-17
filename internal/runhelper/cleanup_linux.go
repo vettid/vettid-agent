@@ -12,9 +12,8 @@ package runhelper
 // as the runner, so SysV IPC objects and message queues the runner owns
 // are found and keep the slot out of use rather than being removed
 // (removing another uid's SysV objects needs CAP_IPC_OWNER, which the
-// helper's unit does not give), and the runner's keyrings are not looked
-// at (a session keyring is new for each run, §8; the user keyrings are
-// left to a later part).
+// helper's unit does not give). The runner's user keyrings are cleared by a
+// sweeper run as the runner (keys_linux.go).
 
 import (
 	"bufio"
@@ -61,6 +60,11 @@ type Cleaner struct {
 	LingerFile string
 	UserMgr    string // the user manager's cgroup folder
 
+	// Keys clears the runner's keyrings and confirms it (the real one runs
+	// the sweeper as the runner: ClearKeys); a variable for tests. Nil
+	// means this cleaner has no sweeper, and the slot is not confirmed.
+	Keys func() bool
+
 	// Kill ends a process of the runner by a pidfd it checks (the real
 	// one is killPID); a variable for tests.
 	Kill func(pid int, uid uint32) error
@@ -70,7 +74,7 @@ type Cleaner struct {
 
 // NewCleaner is the cleaner of the runner uid, name, with the system's
 // places.
-func NewCleaner(uid uint32, name string) *Cleaner {
+func NewCleaner(uid, gid uint32, name, exe string) *Cleaner {
 	u := strconv.FormatUint(uint64(uid), 10)
 	return &Cleaner{
 		UID: uid, Name: name, Proc: "/proc",
@@ -82,6 +86,7 @@ func NewCleaner(uid uint32, name string) *Cleaner {
 		AtDirs:     []string{"/var/spool/cron/atjobs", "/var/spool/at"},
 		LingerFile: "/var/lib/systemd/linger/" + name,
 		UserMgr:    "/sys/fs/cgroup/user.slice/user-" + u + ".slice/user@" + u + ".service",
+		Keys:       func() bool { return ClearKeys(exe, uid, gid, "/proc/key-users") },
 		Kill:       killPID, Pause: func() { time.Sleep(killRoundPause) },
 	}
 }
@@ -101,6 +106,9 @@ func (c *Cleaner) Run() []string {
 	}
 	for _, r := range c.endProcesses() {
 		add(r)
+	}
+	if c.Keys == nil || !c.Keys() {
+		add(ReasonKeys)
 	}
 	if !c.ipcAndQueues() {
 		add(ReasonIPC)
@@ -306,20 +314,44 @@ func ipcOwned(path string, uid uint32) (bool, error) {
 // run shares these folders and could move a file behind it), and a file
 // of the runner still found is "not clean".
 func (c *Cleaner) temps() bool {
-	for pass := 0; pass < 2; pass++ {
-		for _, d := range c.TempDirs {
-			if err := sweepOwned(d, c.UID); err != nil {
-				return false
+	// A folder swapped for a link, or a name that vanished, between the
+	// look and the open is not an error of the walk: it is the other
+	// slot's run moving things, and the pass is made again (at most
+	// tempAttempts times); what is still there after that is not clean.
+	for attempt := 0; attempt < tempAttempts; attempt++ {
+		for pass := 0; pass < 2; pass++ {
+			for _, d := range c.TempDirs {
+				if err := sweepOwned(d, c.UID); err != nil {
+					return false
+				}
 			}
 		}
-	}
-	for _, d := range c.TempDirs {
-		left, err := ownedLeft(d, c.UID)
-		if err != nil || left {
-			return false
+		left := false
+		for _, d := range c.TempDirs {
+			l, err := ownedLeft(d, c.UID)
+			if err != nil {
+				return false
+			}
+			left = left || l
+		}
+		if !left {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// afterLook is a test seam: called between the look at a folder and its
+// open.
+var afterLook = func(string) {}
+
+// tempAttempts bounds the passes of temps (chosen; not in the spec).
+const tempAttempts = 3
+
+// moved says that a name changed under the walk: gone, or no longer the
+// folder it was a moment ago.
+func moved(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR)
 }
 
 // sweepOwned removes what uid owns under dir (dir itself stays).
@@ -343,7 +375,7 @@ func sweepFD(fd int, uid uint32, depth int) (nonEmpty bool, err error) {
 	if depth > maxTreeDepth {
 		return true, errors.New("a folder is nested too deep")
 	}
-	dup, err := unix.Dup(fd)
+	dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return true, err
 	}
@@ -364,9 +396,14 @@ func sweepFD(fd int, uid uint32, depth int) (nonEmpty bool, err error) {
 		}
 		isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
 		if isDir {
+			afterLook(name)
 			sub, err := openBeneath(fd, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 			if err != nil {
-				errs = append(errs, err)
+				if !moved(err) {
+					errs = append(errs, err)
+				}
+				// What it is now is looked at by the verification.
+				nonEmpty = true
 				continue
 			}
 			left, serr := sweepFD(sub, uid, depth+1)
@@ -414,7 +451,7 @@ func ownedLeftFD(fd int, uid uint32, depth int) (bool, error) {
 	if depth > maxTreeDepth {
 		return true, errors.New("a folder is nested too deep")
 	}
-	dup, err := unix.Dup(fd)
+	dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return true, err
 	}
@@ -438,6 +475,9 @@ func ownedLeftFD(fd int, uid uint32, depth int) (bool, error) {
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			sub, err := openBeneath(fd, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 			if err != nil {
+				if moved(err) {
+					return true, nil // changed under the look: not confirmed, the pass is made again
+				}
 				return true, err
 			}
 			left, err := ownedLeftFD(sub, uid, depth+1)

@@ -50,6 +50,7 @@ func testCleaner(t *testing.T, uid uint32) *Cleaner {
 		Mqueue: mk("mq"), SysVIPC: nil, CrashDirs: []string{mk("crash")},
 		CronFiles: []string{filepath.Join(d, "cron", "r")}, AtDirs: []string{mk("at")},
 		LingerFile: filepath.Join(d, "linger", "r"), UserMgr: filepath.Join(d, "user", "r"),
+		Keys: func() bool { return true },
 		Kill: func(int, uint32) error { return nil }, Pause: func() {},
 	}
 }
@@ -273,4 +274,85 @@ func TestCleanerMqueue(t *testing.T) {
 	}
 	_ = syscall.Getpid
 	_ = strings.Join
+}
+
+func TestCleanerKeysNotConfirmedKeepsTheSlotOut(t *testing.T) {
+	c := testCleaner(t, uint32(os.Getuid()))
+	c.Keys = func() bool { return false }
+	if r := c.Run(); len(r) != 1 || r[0] != ReasonKeys {
+		t.Errorf("reasons %v", r)
+	}
+	c.Keys = nil
+	if r := c.Run(); len(r) != 1 || r[0] != ReasonKeys {
+		t.Errorf("a cleaner with no sweeper: %v", r)
+	}
+}
+
+func TestKeyCount(t *testing.T) {
+	d := t.TempDir()
+	p := filepath.Join(d, "ku")
+	body := "    0:     5 3/3 3/1000000 54/25000000\n 1234:     9 7/7 7/200 120/20000\n"
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for uid, want := range map[uint32]int{0: 3, 1234: 7, 77: 0} {
+		if n, err := keyCount(p, uid); err != nil || n != want {
+			t.Errorf("uid %d: %d %v", uid, n, err)
+		}
+	}
+	if confirmKeys(p, 1234, 0) {
+		t.Error("7 keys confirmed")
+	}
+	if !confirmKeys(p, 77, 0) {
+		t.Error("a uid with no line not confirmed")
+	}
+	if confirmKeys(p, 0, 0) {
+		t.Error("three keys are over the baseline of two")
+	}
+	os.WriteFile(p, []byte("1234: x y\n"), 0o644)
+	if _, err := keyCount(p, 1234); err == nil {
+		t.Error("a line that does not parse")
+	}
+	if confirmKeys(filepath.Join(d, "none"), 1, 0) {
+		t.Error("an unreadable file confirmed")
+	}
+}
+
+// A folder the runner owns that is swapped for a link between the look and
+// the open (the other slot's run, or the runner's own leftover) does not
+// fail the sweep: the pass is made again, the link is removed and what it
+// pointed at is not touched.
+func TestCleanerSweepSurvivesASwap(t *testing.T) {
+	c := testCleaner(t, uint32(os.Getuid()))
+	tmp := c.TempDirs[0]
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, "keep"), []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "d", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := afterLook
+	t.Cleanup(func() { afterLook = old })
+	swapped := false
+	afterLook = func(name string) {
+		if name != "d" || swapped {
+			return
+		}
+		swapped = true
+		os.RemoveAll(filepath.Join(tmp, "d"))
+		os.Symlink(other, filepath.Join(tmp, "d"))
+	}
+	if r := c.Run(); len(r) != 0 {
+		t.Errorf("reasons %v", r)
+	}
+	if !swapped {
+		t.Error("the seam did not run")
+	}
+	if _, err := os.Lstat(filepath.Join(tmp, "d")); !os.IsNotExist(err) {
+		t.Errorf("the link is left: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(other, "keep")); err != nil {
+		t.Error("a file behind the link was removed")
+	}
 }

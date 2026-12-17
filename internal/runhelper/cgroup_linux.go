@@ -14,11 +14,12 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -79,8 +80,17 @@ func OpenCgroups(cgroupRoot string) (*Cgroups, error) {
 
 // RunCgroup is a run's cgroup.
 type RunCgroup struct {
-	path string
-	fd   int // for UseCgroupFD
+	path   string
+	mu     sync.Mutex // guards fd and closed
+	closed bool       // Close has run: nothing is reached by name any more
+	fd     int        // for UseCgroupFD; the cgroup's files are reached through it
+	rel    string     // the cgroup's path as /proc/<pid>/cgroup shows it
+
+	// Seams for tests: where /proc is, how a process is pinned, and how it
+	// is signaled.
+	procRoot string
+	pidfd    func(pid int) (int, error)
+	signal   func(pidfd int, sig unix.Signal) error
 }
 
 // NewRun makes <unit>/run-<slot> fresh, with the run's limits, and opens
@@ -94,7 +104,7 @@ func (g *Cgroups) NewRun(slot int) (*RunCgroup, error) {
 	if err := os.Mkdir(p, 0o755); err != nil {
 		return nil, err
 	}
-	r := &RunCgroup{path: p, fd: -1}
+	r := &RunCgroup{path: p, fd: -1, rel: "/" + strings.TrimPrefix(strings.TrimPrefix(p, g.root), "/")}
 	fail := func(err error) (*RunCgroup, error) {
 		_ = os.Remove(p)
 		return nil, err
@@ -110,6 +120,35 @@ func (g *Cgroups) NewRun(slot int) (*RunCgroup, error) {
 	}
 	r.fd = fd
 	return r, nil
+}
+
+// file opens one of the cgroup's control files. It goes through the held
+// descriptor, so a cgroup removed and made again under the same name is
+// never reached by a stale run's end; without one (tests) by path.
+func (r *RunCgroup) file(name string, flags int) (*os.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, os.ErrClosed
+	}
+	if r.fd < 0 {
+		return os.OpenFile(filepath.Join(r.path, name), flags, 0)
+	}
+	fd, err := unix.Openat(r.fd, name, flags|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+func (r *RunCgroup) write(name, v string) error {
+	f, err := r.file(name, os.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(v)
+	return err
 }
 
 // FD is the cgroup's descriptor for SysProcAttr.CgroupFD.
@@ -142,12 +181,12 @@ func (r *RunCgroup) ConfirmPlaced(cgroupRoot string, pid int) error {
 // Kill writes cgroup.kill: every process of the run ends, a `setsid nohup`
 // daemon included.
 func (r *RunCgroup) Kill() error {
-	return os.WriteFile(filepath.Join(r.path, "cgroup.kill"), []byte("1"), 0o644)
+	return r.write("cgroup.kill", "1")
 }
 
 // populated reads cgroup.events.
 func (r *RunCgroup) populated() (bool, error) {
-	f, err := os.Open(filepath.Join(r.path, "cgroup.events"))
+	f, err := r.file("cgroup.events", os.O_RDONLY)
 	if err != nil {
 		return false, err
 	}
@@ -182,6 +221,12 @@ func (r *RunCgroup) Empty() error {
 // Close kills what is left, waits for the cgroup to be empty and removes
 // it. An error means the cgroup is still there or not empty.
 func (r *RunCgroup) Close() error {
+	r.mu.Lock()
+	done := r.closed
+	r.mu.Unlock()
+	if done {
+		return nil
+	}
 	var errs []error
 	if err := r.Kill(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		errs = append(errs, err)
@@ -189,31 +234,87 @@ func (r *RunCgroup) Close() error {
 	if err := r.Empty(); err != nil {
 		errs = append(errs, err)
 	}
+	if len(errs) > 0 {
+		// Still held by its descriptor, so a retry reaches this cgroup and
+		// no other of the same name.
+		return errors.Join(errs...)
+	}
+	if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	r.mu.Lock()
 	if r.fd >= 0 {
 		unix.Close(r.fd)
 		r.fd = -1
 	}
-	if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	r.closed = true
+	r.mu.Unlock()
+	return nil
 }
 
 // Terminate is the connector's time limit (§7): freeze the cgroup, send
 // SIGTERM to every process in it, thaw it, and after termWait write
 // cgroup.kill (the caller's Close does that if the run has not ended).
+// Each process is signaled through a pidfd, opened first and confirmed to
+// be in this cgroup (§9: a targeted kill never goes by a bare pid). A
+// freeze that fails, a process that can't be pinned or confirmed, or a
+// signal that fails ends the run with cgroup.kill at once, and the error
+// says so.
 func (r *RunCgroup) Terminate() error {
-	freeze := filepath.Join(r.path, "cgroup.freeze")
-	_ = os.WriteFile(freeze, []byte("1"), 0o644)
-	defer func() { _ = os.WriteFile(freeze, []byte("0"), 0o644) }()
-	b, err := os.ReadFile(filepath.Join(r.path, "cgroup.procs"))
+	if err := r.write("cgroup.freeze", "1"); err != nil {
+		_ = r.Kill()
+		return fmt.Errorf("the run's cgroup can't be frozen (it was killed): %w", err)
+	}
+	defer func() { _ = r.write("cgroup.freeze", "0") }()
+	f, err := r.file("cgroup.procs", os.O_RDONLY)
 	if err != nil {
+		_ = r.Kill()
 		return err
 	}
-	for _, f := range strings.Fields(string(b)) {
-		if pid, err := strconv.Atoi(f); err == nil && pid > 1 {
-			_ = syscall.Kill(pid, syscall.SIGTERM)
-		}
+	b, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		_ = r.Kill()
+		return err
 	}
-	return nil
+	open, send, proc := r.pidfd, r.signal, r.procRoot
+	if open == nil {
+		open = func(pid int) (int, error) { return unix.PidfdOpen(pid, 0) }
+	}
+	if send == nil {
+		send = func(fd int, sig unix.Signal) error { return unix.PidfdSendSignal(fd, sig, nil, 0) }
+	}
+	if proc == "" {
+		proc = "/proc"
+	}
+	var failed error
+	for _, fld := range strings.Fields(string(b)) {
+		pid, err := strconv.Atoi(fld)
+		if err != nil || pid <= 1 {
+			continue
+		}
+		fd, err := open(pid)
+		if err != nil {
+			if !errors.Is(err, unix.ESRCH) {
+				failed = err
+			}
+			continue
+		}
+		cg, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "cgroup"))
+		switch {
+		case err != nil:
+			failed = err
+		case !strings.Contains("\n"+string(cg), "\n0::"+r.rel+"\n"):
+			failed = errors.New("a process is not in the run's cgroup")
+		default:
+			if err := send(fd, unix.SIGTERM); err != nil && !errors.Is(err, unix.ESRCH) {
+				failed = err
+			}
+		}
+		unix.Close(fd)
+	}
+	if failed != nil {
+		_ = r.Kill()
+	}
+	return failed
 }

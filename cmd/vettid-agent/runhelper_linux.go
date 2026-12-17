@@ -78,3 +78,9 @@ func runRunHelper(args []string, _, stderr io.Writer) int {
 func runRunLauncher(_ []string, _, _ io.Writer) int {
 	return runhelper.RunLauncher()
 }
+
+// runRunKeySweep is the key sweeper's entry (AGENT-LINUX-RUNTIME §9, step
+// 3): started by the helper as the runner, with no arguments.
+func runRunKeySweep(_ []string, _, _ io.Writer) int {
+	return runhelper.RunKeySweep()
+}

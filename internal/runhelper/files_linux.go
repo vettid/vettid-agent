@@ -34,7 +34,11 @@ type RunRoot struct {
 
 // OpenRunRoot opens the run root at path (§2): a folder, not a link,
 // owned by root, mode 0711, in folders only root can change.
-func OpenRunRoot(path string) (*RunRoot, error) {
+func OpenRunRoot(path string) (*RunRoot, error) { return openRunRoot(path, true) }
+
+// openRunRoot is OpenRunRoot; needTmpfs false is for tests that have no
+// mount to make.
+func openRunRoot(path string, needTmpfs bool) (*RunRoot, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, errors.New("the run root's path is not clean")
 	}
@@ -49,6 +53,19 @@ func OpenRunRoot(path string) (*RunRoot, error) {
 	if err := unix.Fstat(fd, &st); err != nil || st.Uid != 0 || st.Mode&0o7777 != 0o711 {
 		unix.Close(fd)
 		return nil, errors.New("the run root is not owned by root with mode 0711")
+	}
+	if needTmpfs {
+		// The run root is a tmpfs of the helper's own mount namespace
+		// (TemporaryFileSystem= in its unit, §6): a memory file system, on
+		// another device than the folder it is mounted in. Without it the
+		// runs' folders would be on the disk.
+		var fs unix.Statfs_t
+		var parent unix.Stat_t
+		if err := unix.Fstatfs(fd, &fs); err != nil || fs.Type != unix.TMPFS_MAGIC ||
+			unix.Stat(filepath.Dir(path), &parent) != nil || parent.Dev == st.Dev {
+			unix.Close(fd)
+			return nil, errors.New("the run root is not a tmpfs of its own")
+		}
 	}
 	return &RunRoot{fd: fd, path: path}, nil
 }
@@ -305,7 +322,7 @@ func removeTree(dirfd, depth int) error {
 	if depth > maxTreeDepth {
 		return errors.New("a folder is nested too deep")
 	}
-	dup, err := unix.Dup(dirfd)
+	dup, err := unix.FcntlInt(uintptr(dirfd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}

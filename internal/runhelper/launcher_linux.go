@@ -46,6 +46,9 @@ type launchReq struct {
 	Cwd  string   `json:"cwd"`
 	Argv []string `json:"argv"`
 	Env  []string `json:"env"`
+	// Home is the member's home folder (from the helper's own reading of
+	// the account database): the runner must not be able to open it.
+	Home string `json:"home,omitempty"`
 }
 
 // launchAns is the launcher's answer: the final path of the held folder
@@ -102,6 +105,7 @@ const (
 	lErrKeyring  = "keyring"
 	lErrPrivs    = "no_new_privs"
 	lErrRequest  = "request"
+	lErrHome     = "member_home_open"
 	lErrReadlink = "readlink"
 )
 
@@ -130,6 +134,20 @@ func RunLauncher() int {
 	var req launchReq
 	if err := readJSON(ctl, &req); err != nil {
 		return answer(launchAns{Err: lErrRequest})
+	}
+	if req.Home != "" {
+		// §8 step 2: the member's home is closed to the runner (the unit's
+		// InaccessiblePaths= or the folder's own mode). Only a refused
+		// open (EACCES, EPERM) or an absent folder is accepted; an open
+		// that works, or any other error, fails the run.
+		fd, err := unix.Open(req.Home, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err == nil {
+			unix.Close(fd)
+			return answer(launchAns{Err: lErrHome})
+		}
+		if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.ENOENT) {
+			return answer(launchAns{Err: lErrHome})
+		}
 	}
 	dirfd, final, writable, code := openFolder(req.Cwd)
 	if code != "" {
@@ -316,10 +334,10 @@ func StartLauncher(s LaunchSpec) (*Launched, error) {
 
 // Open sends the folder to open and the program's argv and env, and reads
 // the launcher's answer, within wait.
-func (l *Launched) Open(ctx context.Context, cwd string, argv, env []string, wait time.Duration) (final string, writable bool, code string, err error) {
+func (l *Launched) Open(ctx context.Context, cwd string, argv, env []string, home string, wait time.Duration) (final string, writable bool, code string, err error) {
 	_ = l.ctl.SetDeadline(time.Now().Add(wait))
 	defer l.ctl.SetDeadline(time.Time{})
-	if err := writeJSON(l.ctl, launchReq{Cwd: cwd, Argv: argv, Env: env}); err != nil {
+	if err := writeJSON(l.ctl, launchReq{Cwd: cwd, Argv: argv, Env: env, Home: home}); err != nil {
 		return "", false, "", fmt.Errorf("the launcher can't be written to: %w", err)
 	}
 	var a launchAns

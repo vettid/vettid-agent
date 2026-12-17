@@ -12,7 +12,7 @@ import (
 // helper starts `<program> run-launcher` and systemd starts `<program>
 // runhelper --name <n>`. No flag of `go test` is spelled like these.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && (os.Args[1] == "run-launcher" || os.Args[1] == "runhelper") {
+	if len(os.Args) > 1 && (os.Args[1] == "run-launcher" || os.Args[1] == "run-keysweep" || os.Args[1] == "runhelper") {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
 	os.Exit(m.Run())

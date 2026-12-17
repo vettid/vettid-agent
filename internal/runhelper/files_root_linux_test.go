@@ -4,6 +4,7 @@ package runhelper
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,12 +33,43 @@ func testRunRoot(t *testing.T) *RunRoot {
 		t.Fatal(err)
 	}
 	_ = os.Chmod(p, 0o711)
-	r, err := OpenRunRoot(p)
+	r, err := openRunRoot(p, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.Close() })
 	return r
+}
+
+// The run root must be a tmpfs mount of its own: a plain folder is refused,
+// a tmpfs mounted there is accepted.
+func TestRunRootNeedsATmpfs(t *testing.T) {
+	rootTest(t)
+	base, err := os.MkdirTemp("/usr/local/libexec", "vettid-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	_ = os.Chmod(base, 0o755)
+	p := filepath.Join(base, "run")
+	if err := os.Mkdir(p, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(p, 0o711)
+	if _, err := OpenRunRoot(p); err == nil {
+		t.Error("a plain folder accepted as the run root")
+	}
+	if out, err := exec.Command("mount", "-t", "tmpfs", "-o", "mode=0711,size=1m", "tmpfs", p).CombinedOutput(); err != nil {
+		t.Skipf("a tmpfs can't be mounted here: %v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("umount", p).Run() })
+	r, err := OpenRunRoot(p)
+	if err != nil {
+		t.Fatalf("a tmpfs run root refused: %v", err)
+	}
+	r.Close()
+	// A tmpfs of a bind mount of a folder of the same device is not a case
+	// (a bind mount keeps the device): a tmpfs mounted over the folder is.
 }
 
 func TestRunRootRefusals(t *testing.T) {
@@ -55,25 +87,25 @@ func TestRunRootRefusals(t *testing.T) {
 		_ = os.Chown(p, uid, 0)
 		return p
 	}
-	if _, err := OpenRunRoot(mk("mode", 0o755, 0)); err == nil {
+	if _, err := openRunRoot(mk("mode", 0o755, 0), false); err == nil {
 		t.Error("a run root of mode 0755 accepted")
 	}
-	if _, err := OpenRunRoot(mk("own", 0o711, 12345)); err == nil {
+	if _, err := openRunRoot(mk("own", 0o711, 12345), false); err == nil {
 		t.Error("a run root of another owner accepted")
 	}
 	link := filepath.Join(base, "link")
 	_ = os.Symlink(mk("real", 0o711, 0), link)
-	if _, err := OpenRunRoot(link); err == nil {
+	if _, err := openRunRoot(link, false); err == nil {
 		t.Error("a link accepted as the run root")
 	}
 	// A folder above that others can change.
 	open := mk("open", 0o777, 0)
 	_ = os.Mkdir(filepath.Join(open, "run"), 0o711)
 	_ = os.Chmod(filepath.Join(open, "run"), 0o711)
-	if _, err := OpenRunRoot(filepath.Join(open, "run")); err == nil {
+	if _, err := openRunRoot(filepath.Join(open, "run"), false); err == nil {
 		t.Error("a run root under a writable folder accepted")
 	}
-	if _, err := OpenRunRoot("relative/run"); err == nil {
+	if _, err := openRunRoot("relative/run", false); err == nil {
 		t.Error("a relative path accepted")
 	}
 }

@@ -162,10 +162,15 @@ const textHelperLimit = "The run helper was started too often in a short time, s
 // service-start-limit-hit or trigger-limit-hit. `systemctl show` answers
 // any user.
 func startLimitHit(n string) bool {
+	sc, ok := systemctlPath()
+	if !ok {
+		return false
+	}
 	for _, unit := range []string{install.RunHelperServiceUnit(n), install.RunHelperSocketUnit(n)} {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, "systemctl", "show", "--property=Result", "--value", "--", unit)
-		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		cmd := exec.CommandContext(ctx, sc, "show", "--property=Result", "--value", "--", unit)
+		cmd.Env = []string{}
+		cmd.WaitDelay = 2 * time.Second
 		out, err := cmd.Output()
 		cancel()
 		if err == nil && strings.HasSuffix(strings.TrimSpace(string(out)), "limit-hit") {
@@ -192,6 +197,8 @@ func textSlotReason(reason string) string {
 			parts = append(parts, "a crash report of its run account is left")
 		case runhelper.ReasonJobs:
 			parts = append(parts, "a scheduled job of its run account (cron, at or a user timer) is left")
+		case runhelper.ReasonKeys:
+			parts = append(parts, "a key in the kernel's keyrings of its run account could not be cleared")
 		case runhelper.ReasonRunDir:
 			parts = append(parts, "the run's folder could not be removed")
 		case runhelper.ReasonCgroup:
