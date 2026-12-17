@@ -7,7 +7,7 @@ package install
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
+	"path"
 	"strings"
 
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -179,7 +179,7 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	home := opt.MemberHome
 	if home != "" {
-		if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" || strings.ContainsFunc(home, func(r rune) bool {
+		if !path.IsAbs(home) || path.Clean(home) != home || home == "/" || strings.ContainsFunc(home, func(r rune) bool {
 			return r <= ' ' || r == 0x7f || r == '%' || r == '$' || r == '\\' || r == '"' || r == '\''
 		}) {
 			return "", errors.New("the member's home folder can't be written into a unit")
