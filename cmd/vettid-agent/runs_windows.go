@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 
@@ -58,6 +58,17 @@ var (
 	// ReadOutputs; variables so a test can refuse a write.
 	writeInputs = (*runfolders.Run).WriteInputs
 	readOutputs = (*runfolders.Run).ReadOutputs
+	// leaseDone ends a lease (runslots.Lease.Done, or DoneUnusable when
+	// why is not nil), and runWait is a started run's Wait; variables so a
+	// test can tell the end's result apart from a refusal's own fields,
+	// and run a stand-in program.
+	leaseDone = func(lease *runslots.Lease, r *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+		if why != nil {
+			return lease.DoneUnusable(r, startErr, why)
+		}
+		return lease.Done(r, startErr)
+	}
+	runWait = func(r *runstart.Run) func(time.Duration) (uint32, error) { return r.Wait }
 )
 
 // runFiles is what a run is handed and hands back (AGENT-PLAN A3.10d):
@@ -119,10 +130,16 @@ type runOutcome struct {
 	Tag        uint32
 	LinkErr    error
 	// Output is the program's standard output and ErrOutput its standard
-	// error, read apart, each at most maxRunOutput; Truncated says more of
-	// either was dropped, or a reader was cut off.
+	// error, read apart, each at most maxRunOutput, then redacted and cut
+	// to maxAnswerOutput as UTF-8 (answerOutput); Truncated says more of
+	// either was dropped, a reader was cut off, or the cut dropped bytes
+	// (what is returned is then shorter than what was written, less what
+	// redaction replaced).
 	Output, ErrOutput []byte
 	Truncated         bool
+	// Redacted counts the occurrences of the value's forms replaced in
+	// the two (the answer's `redacted`).
+	Redacted int
 	// Outputs is what the copy-back made of each named output (read,
 	// checked and redacted), in the order named; nil when none was read,
 	// and FilesErr then says why when outputs were named.
@@ -217,6 +234,11 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 		if err := files.CheckOutputNames(fl.Outputs); err != nil {
 			return runOutcome{Err: fmt.Errorf("the outputs: %w", err)}
 		}
+		// A Set that redacts nothing would hand the outputs back as they
+		// are: none is read without one (chosen; not in the spec).
+		if fl.Redact.Empty() {
+			return runOutcome{Err: errors.New("the outputs: there is no value to redact them for")}
+		}
 	}
 	pr, o, ok := ss.prepareRun(ctx, h, program, args)
 	if !ok {
@@ -301,7 +323,7 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 		go func() { readOut <- readOutput(r.Stdout) }()
 		go func() { readErr <- readOutput(r.Stderr) }()
 	}
-	o.apply(waitRun(ctx, ss.runCtx, r.Wait, waitStep, timeout))
+	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, timeout))
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	if !o.Exited && res.Exited {
 		o.Exited, o.Exit = true, res.ExitCode
@@ -312,17 +334,77 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	// first's time too: neither waits less than readerWait.
 	rd := awaitOutput(readOut, func() { r.Stdout.Close() }, readerWait)
 	re := awaitOutput(readErr, func() { r.Stderr.Close() }, readerWait)
-	o.Output, o.ErrOutput, o.Truncated = rd.b, re.b, rd.truncated || re.truncated
+	// A stream is all the program wrote only when it was read to its end
+	// and the program exited by itself: a killed program may have been
+	// mid-write.
+	whole := o.Exited && !o.TimedOut && !o.Stopped
+	var nOut, nErr int
+	var cutOut, cutErr bool
+	o.Output, nOut, cutOut = answerOutput(fl.Redact, rd.b, whole && !rd.truncated)
+	o.ErrOutput, nErr, cutErr = answerOutput(fl.Redact, re.b, whole && !re.truncated)
+	o.Redacted = nOut + nErr
+	o.Truncated = rd.truncated || re.truncated || cutOut || cutErr
 	return o
+}
+
+// maxAnswerOutput bounds each of standard output and standard error in a
+// run's answer, after redaction (AGENT-PLAN §4.9, "The output").
+const maxAnswerOutput = 64 << 10
+
+// answerOutput is what a run's answer holds of one stream read (raw, at
+// most maxRunOutput; complete says it is all the program wrote):
+//  1. redacted with set over all of it;
+//  2. as UTF-8, each invalid byte replaced with U+FFFD, and redacted
+//     again (a replacement can complete a value that holds U+FFFD);
+//  3. when not complete, the longest end that could be the start of an
+//     occurrence (redact.Set.PartialTail) withheld;
+//  4. cut at a character's end to at most maxAnswerOutput bytes.
+//
+// It says how many occurrences were replaced, and whether what it returns
+// is short of all the program wrote (not complete, or cut). raw, and every buffer between, is cleared: they may
+// hold the value.
+func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool) {
+	red, n := set.RedactCount(raw)
+	valid := make([]byte, 0, len(red))
+	for i := 0; i < len(red); {
+		c, size := utf8.DecodeRune(red[i:])
+		if c == utf8.RuneError && size == 1 {
+			valid = utf8.AppendRune(valid, utf8.RuneError)
+		} else {
+			valid = append(valid, red[i:i+size]...)
+		}
+		i += size
+	}
+	if n > 0 {
+		clear(red)
+	}
+	clear(raw)
+	text, n2 := set.RedactCount(valid)
+	if n2 > 0 {
+		clear(valid)
+	}
+	// Not all the program wrote: said truncated, whatever is withheld.
+	cut := !complete
+	end := len(text)
+	if !complete {
+		end -= set.PartialTail(text)
+	}
+	if end > maxAnswerOutput {
+		end = maxAnswerOutput
+		for end > 0 && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		cut = true
+	}
+	out := append(make([]byte, 0, end), text[:end]...)
+	clear(text)
+	return out, n + n2, cut
 }
 
 // done ends the lease, making the slot unusable for why in the same step
 // when why is not nil.
 func (ss *serviceSlots) done(lease *runslots.Lease, r *runstart.Run, startErr, why error) (runstart.EndResult, error) {
-	if why != nil {
-		return lease.DoneUnusable(r, startErr, why)
-	}
-	return lease.Done(r, startErr)
+	return leaseDone(lease, r, startErr, why)
 }
 
 // prepareRun is startRun's part under the read lock: the program held
@@ -523,14 +605,35 @@ type outputRead struct {
 // readOutput reads r to its end, keeping at most maxRunOutput: what comes
 // after it is read and dropped, and says truncated. A read that fails
 // before the end keeps what it read and says truncated too, so a cut
-// output is never taken for the whole of it.
+// output is never taken for the whole of it. What it reads may hold the
+// value, so it goes only into buffers of its own, never grown or pooled:
+// the one it returns (the caller clears it) and the drain's, cleared.
 func readOutput(r io.Reader) outputRead {
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, io.LimitReader(r, maxRunOutput)); err != nil {
-		return outputRead{buf.Bytes(), true}
+	buf := make([]byte, maxRunOutput)
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err == io.EOF {
+			return outputRead{buf[:n], false}
+		}
+		if err != nil {
+			return outputRead{buf[:n], true}
+		}
 	}
-	n, err := io.Copy(io.Discard, r)
-	return outputRead{buf.Bytes(), n > 0 || err != nil}
+	drain := make([]byte, 32<<10)
+	defer clear(drain)
+	more := false
+	for {
+		m, err := r.Read(drain)
+		more = more || m > 0
+		if err == io.EOF {
+			return outputRead{buf, more}
+		}
+		if err != nil {
+			return outputRead{buf, true}
+		}
+	}
 }
 
 // awaitOutput waits up to wait for the reader's result (done); past it,
