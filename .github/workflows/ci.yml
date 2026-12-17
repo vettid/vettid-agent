@@ -330,7 +330,7 @@ jobs:
           # the redaction, and the stub's writer over links.
           go test -count=1 -v ./internal/files ./internal/redact | tee "$RUNNER_TEMP/files.txt"
           for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction TestWriteNewRefusals TestWriteNewSwappedAfterOpen TestWriteNewParentSwappedBeforeOpen TestWriteNewNotCleanAbsolute TestWriteNewLastSuffix TestWriteNewNotFinalPath \
-                   TestKey TestRedactOutputsCaps TestRedactOutputsClears TestRedactOutputsTotal TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax TestRedactMaxFinalLimit TestRedactMaxLimitAtMark TestJSONFormEscapeDigitsFolded TestClear; do
+                   TestKey TestFormsOfAnInvalidValue TestPartialTail TestSpans TestRedactOutputsCaps TestRedactOutputsClears TestRedactOutputsTotal TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax TestRedactMaxFinalLimit TestRedactMaxLimitAtMark TestJSONFormEscapeDigitsFolded TestClear; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/files.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run slots (AGENT-PLAN A3.10c): the durable record, a recorded
@@ -375,6 +375,9 @@ jobs:
                    TestReadOutputOwnBuffer TestToValidUTF8Exact TestRunCompleteOnlyWithJobEmpty \
                    TestAnswerOutputUnfinishedCharacter TestAnswerOutputConvertedPartialOverlapsAMatch TestAnswerOutputWholeMatchAtTheHoldBack \
                    TestAnswerOutputRandomCaptures TestAnswerOutputMarkWidenedToACharacter \
+                   TestAnswerOutputEveryFormWritten TestAnswerOutputStrayByteBeforeTheValue TestAnswerOutputNamedValue \
+                   TestAnswerOutputRawAndConvertedOverlap TestAnswerOutputMatchesAReference TestAnswerOutputTransformedOverlaps \
+                   TestAnswerOutputInvalidValueWrittenDifferently TestAnswerOutputInvalidAndReplacementInTheValue TestAnswerOutputTruncatedSequenceInTheValue \
                    TestHostRunnersRestored TestClearTaskHoldChecks TestUpgradeHold TestRunUpgrade TestRunRepair TestChannelCommands/wait-key TestOpenSlotsStopsAtRefusal \
                    TestStatusUpgradeHold TestOpenSlotsStopsAtLaterMark; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }

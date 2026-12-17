@@ -109,7 +109,7 @@ func TestAnswerOutputMarksNotRescanned(t *testing.T) {
 	}
 }
 
-// toValidUTF8 replaces each invalid byte with U+FFFD, and allocates
+// A rune map's conversion replaces each invalid byte with U+FFFD, and allocates
 // exactly what it returns.
 func TestToValidUTF8Exact(t *testing.T) {
 	r := string(utf8.RuneError)
@@ -120,7 +120,8 @@ func TestToValidUTF8Exact(t *testing.T) {
 		{"\xff\xff\xff", r + r + r},
 		{"ключ\xc0", "ключ" + r},
 	} {
-		got := toValidUTF8([]byte(c.in))
+		b := []byte(c.in)
+		got := newRuneMap(b).convert(b)
 		if string(got) != c.want || len(got) != cap(got) {
 			t.Errorf("%q: %q (len %d, cap %d)", c.in, got, len(got), cap(got))
 		}

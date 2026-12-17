@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -347,90 +349,102 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 const maxAnswerOutput = 64 << 10
 
 // answerOutput is what a run's answer holds of one stream read (raw, at
-// most maxRunOutput; complete says it is all the program wrote):
-//  1. on the bytes as read, the whole occurrences of set's forms, kept
-//     and counted wherever they are. When not complete, the start of
-//     what is unresolved at the end: the longest end that could begin an
-//     occurrence (redact.Set.PartialTail), or an unfinished UTF-8
-//     sequence, whichever starts first. Plain bytes from that start on
-//     are withheld;
-//  2. each plain part as UTF-8, each invalid byte replaced with U+FFFD,
-//     and redacted again on its own (a replacement can complete a value
-//     that holds U+FFFD), with the marks widened to whole characters.
-//     The part that reaches the unresolved start has its own unresolved
-//     end found across the whole converted part, before it is split, and
-//     withheld too. Marks are not scanned again;
-//  3. the occurrences replaced with redact.Mark, and the whole cut at a
-//     character's end to at most maxAnswerOutput bytes.
+// most maxRunOutput; complete says it is all the program wrote). Each
+// position is a position in raw:
+//  1. the whole occurrences of set's forms in raw as read, and in raw
+//     as UTF-8 (each invalid byte replaced with U+FFFD, which can
+//     complete a value that holds U+FFFD), each widened to whole
+//     characters of raw, and those that overlap joined: each is one
+//     mark, counted once;
+//  2. when not complete, the start of what is unresolved at the end:
+//     the earliest of a UTF-8 sequence raw ends before finishing, and the
+//     longest end that could begin an occurrence (redact.Set.PartialTail)
+//     of raw, or of the converted text before that sequence, moved back
+//     to a character's start. Plain bytes
+//     from it on are withheld; marks are kept wherever they are;
+//  3. the plain bytes between marks as UTF-8, the marks as redact.Mark,
+//     and the whole cut at a character's end to at most maxAnswerOutput
+//     bytes. Marks are not scanned again.
 //
-// It says how many occurrences were replaced, and whether what it
-// returns is short of all the program wrote (not complete, or cut). raw,
-// and every buffer between, sized exactly, is cleared: they may hold the
-// value.
+// It says how many marks it gave, and whether what it returns is short
+// of all the program wrote (not complete, or cut). raw, and every buffer
+// between, sized exactly, is cleared: they may hold the value.
 func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool) {
 	defer clear(raw)
 	// Not all the program wrote: said truncated, whatever is withheld.
 	cut := !complete
-	spans, n := set.Spans(raw, len(raw))
+	rm := newRuneMap(raw)
+	defer rm.clear()
+	// A capture that is UTF-8 already is its own conversion: one scan.
+	conv := raw
+	if len(rm.invalid) > 0 {
+		conv = rm.convert(raw)
+		defer clear(conv)
+	}
+
+	var marks []redact.Span
+	rawSpans, _ := set.Spans(raw, len(raw))
+	for _, sp := range rawSpans {
+		if sp.Mark {
+			marks = append(marks, redact.Span{Start: rm.startAtOrBefore(sp.Start), End: rm.startAtOrAfter(sp.End), Mark: true})
+		}
+	}
+	if len(rm.invalid) > 0 {
+		convSpans, _ := set.Spans(conv, len(conv))
+		for _, sp := range convSpans {
+			if sp.Mark {
+				marks = append(marks, redact.Span{Start: rm.source(sp.Start), End: rm.sourceEnd(sp.End), Mark: true})
+			}
+		}
+	}
+	marks = joinMarks(marks)
+
 	hold := len(raw)
 	if !complete {
-		hold = min(len(raw)-set.PartialTail(raw), unfinishedRune(raw))
-	}
-	type seg struct {
-		b    []byte
-		mark bool
-	}
-	var segs []seg
-	var bufs [][]byte
-	defer func() {
-		for _, b := range bufs {
-			clear(b)
-		}
-	}()
-	for _, sp := range spans {
-		if sp.Mark {
-			segs = append(segs, seg{mark: true})
-			continue
-		}
-		e := min(sp.End, hold)
-		if sp.Start >= e {
-			continue
-		}
-		piece := toValidUTF8(raw[sp.Start:e])
-		bufs = append(bufs, piece)
-		pieceHold := len(piece)
-		if !complete && e == hold {
-			pieceHold = runeStartAtOrBefore(piece, len(piece)-set.PartialTail(piece))
-		}
-		sub, m := set.Spans(piece, len(piece))
-		n += m
-		for _, q := range wholeRunes(piece, sub) {
-			if q.Mark {
-				segs = append(segs, seg{mark: true})
-				continue
-			}
-			if qe := min(q.End, pieceHold); q.Start < qe {
-				segs = append(segs, seg{b: piece[q.Start:qe]})
+		u := unfinishedRune(raw)
+		hold = min(len(raw)-set.PartialTail(raw), u)
+		// The converted text up to an unfinished sequence: converted, its
+		// bytes would be U+FFFD, though the program was writing a character
+		// the capture ends inside, so a form's start is looked for before
+		// it.
+		if len(rm.invalid) > 0 {
+			cu := u + 2*rm.invalidBefore(u)
+			if l := set.PartialTail(conv[:cu]); l > 0 {
+				hold = min(hold, rm.source(cu-l))
 			}
 		}
+		hold = rm.startAtOrBefore(hold)
 	}
-	size := 0
-	for _, g := range segs {
-		if g.mark {
-			size += len(redact.Mark)
-		} else {
-			size += len(g.b)
+
+	size, pos := 0, 0
+	plainLen := func(from, to int) int {
+		to = min(to, hold)
+		if from >= to {
+			return 0
 		}
+		return rm.convLen(from, to)
 	}
+	for _, m := range marks {
+		size += plainLen(pos, m.Start) + len(redact.Mark)
+		pos = m.End
+	}
+	size += plainLen(pos, len(raw))
 	text := make([]byte, 0, size)
 	defer clear(text[:cap(text)])
-	for _, g := range segs {
-		if g.mark {
-			text = append(text, redact.Mark...)
-		} else {
-			text = append(text, g.b...)
+	appendPlain := func(from, to int) {
+		to = min(to, hold)
+		if from < to {
+			text = rm.appendConv(text, raw, from, to)
 		}
 	}
+	pos = 0
+	for _, m := range marks {
+		appendPlain(pos, m.Start)
+		text = append(text, redact.Mark...)
+		pos = m.End
+	}
+	appendPlain(pos, len(raw))
+
 	end := len(text)
 	if end > maxAnswerOutput {
 		end = maxAnswerOutput
@@ -439,7 +453,122 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 		}
 		cut = true
 	}
-	return append(make([]byte, 0, end), text[:end]...), n, cut
+	return append(make([]byte, 0, end), text[:end]...), len(marks), cut
+}
+
+// joinMarks sorts marks by start and joins those that overlap; adjacent
+// ones stay apart.
+func joinMarks(marks []redact.Span) []redact.Span {
+	slices.SortFunc(marks, func(a, b redact.Span) int { return a.Start - b.Start })
+	var out []redact.Span
+	for _, m := range marks {
+		if k := len(out); k > 0 && m.Start < out[k-1].End {
+			out[k-1].End = max(out[k-1].End, m.End)
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// runeMap relates positions in b to its characters as utf8.DecodeRune
+// reads them (an invalid byte is a character of one byte), and to b as
+// UTF-8, where each invalid byte is U+FFFD, two bytes longer.
+type runeMap struct {
+	n       int
+	starts  []uint64 // a bit per position in b, and len(b): a character starts there
+	invalid []int    // positions of invalid bytes, ascending
+}
+
+func newRuneMap(b []byte) runeMap {
+	rm := runeMap{n: len(b), starts: make([]uint64, len(b)/64+1)}
+	for i := 0; i < len(b); {
+		rm.starts[i>>6] |= 1 << (i & 63)
+		c, w := utf8.DecodeRune(b[i:])
+		if c == utf8.RuneError && w == 1 {
+			rm.invalid = append(rm.invalid, i)
+		}
+		i += w
+	}
+	rm.starts[len(b)>>6] |= 1 << (len(b) & 63)
+	return rm
+}
+
+// clear clears what the map says of b: where its characters start and
+// which bytes are not UTF-8.
+func (rm runeMap) clear() {
+	clear(rm.starts)
+	clear(rm.invalid)
+}
+
+func (rm runeMap) isStart(i int) bool { return rm.starts[i>>6]>>(i&63)&1 == 1 }
+
+// startAtOrBefore and startAtOrAfter move i to a character's start.
+func (rm runeMap) startAtOrBefore(i int) int {
+	i = min(max(i, 0), rm.n)
+	for !rm.isStart(i) {
+		i--
+	}
+	return i
+}
+
+func (rm runeMap) startAtOrAfter(i int) int {
+	i = min(max(i, 0), rm.n)
+	for !rm.isStart(i) {
+		i++
+	}
+	return i
+}
+
+// invalidBefore is how many invalid bytes are before position i of b.
+func (rm runeMap) invalidBefore(i int) int {
+	k, _ := slices.BinarySearch(rm.invalid, i)
+	return k
+}
+
+// convLen is the length of b[from:to] as UTF-8; from and to are
+// characters' starts.
+func (rm runeMap) convLen(from, to int) int {
+	return to - from + 2*(rm.invalidBefore(to)-rm.invalidBefore(from))
+}
+
+// source is the start of the character of b that the byte at position c
+// of b as UTF-8 comes from.
+func (rm runeMap) source(c int) int {
+	// The last invalid byte whose U+FFFD starts at or before c.
+	k := sort.Search(len(rm.invalid), func(k int) bool { return rm.invalid[k]+2*k > c }) - 1
+	if k < 0 {
+		return rm.startAtOrBefore(c)
+	}
+	if at := rm.invalid[k] + 2*k; c < at+utf8.RuneLen(utf8.RuneError) {
+		return rm.invalid[k]
+	}
+	return rm.startAtOrBefore(c - 2*(k+1))
+}
+
+// sourceEnd is the end of the character of b that the byte before
+// position e (> 0) of b as UTF-8 comes from.
+func (rm runeMap) sourceEnd(e int) int {
+	return rm.startAtOrAfter(rm.source(e-1) + 1)
+}
+
+// convert is b as UTF-8, in a buffer of exactly its size.
+func (rm runeMap) convert(b []byte) []byte {
+	return rm.appendConv(make([]byte, 0, rm.convLen(0, len(b))), b, 0, len(b))
+}
+
+// appendConv appends b[from:to] as UTF-8 to dst.
+func (rm runeMap) appendConv(dst, b []byte, from, to int) []byte {
+	for i := from; i < to; {
+		c, w := utf8.DecodeRune(b[i:to])
+		if c == utf8.RuneError && w == 1 {
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+		} else {
+			dst = append(dst, b[i:i+w]...)
+		}
+		i += w
+	}
+	return dst
 }
 
 // unfinishedRune is where a UTF-8 sequence that b ends before finishing
@@ -454,77 +583,6 @@ func unfinishedRune(b []byte) int {
 		}
 	}
 	return len(b)
-}
-
-// runeStartAtOrBefore is i, moved back to a character's start in b.
-func runeStartAtOrBefore(b []byte, i int) int {
-	for i > 0 && i < len(b) && !utf8.RuneStart(b[i]) {
-		i--
-	}
-	return i
-}
-
-// wholeRunes is spans over valid UTF-8 b with each occurrence widened to
-// whole characters (a binary form can start or end inside one), marks
-// that come to overlap joined, and the plain parts between them.
-func wholeRunes(b []byte, spans []redact.Span) []redact.Span {
-	var marks []redact.Span
-	for _, s := range spans {
-		if !s.Mark {
-			continue
-		}
-		st, en := s.Start, s.End
-		for st > 0 && !utf8.RuneStart(b[st]) {
-			st--
-		}
-		for en < len(b) && !utf8.RuneStart(b[en]) {
-			en++
-		}
-		if k := len(marks); k > 0 && st < marks[k-1].End {
-			marks[k-1].End = max(marks[k-1].End, en)
-			continue
-		}
-		marks = append(marks, redact.Span{Start: st, End: en, Mark: true})
-	}
-	var out []redact.Span
-	pos := 0
-	for _, m := range marks {
-		if pos < m.Start {
-			out = append(out, redact.Span{Start: pos, End: m.Start})
-		}
-		out = append(out, m)
-		pos = m.End
-	}
-	if pos < len(b) {
-		out = append(out, redact.Span{Start: pos, End: len(b)})
-	}
-	return out
-}
-
-// toValidUTF8 is b with each invalid byte replaced by U+FFFD, in a
-// buffer of exactly its size.
-func toValidUTF8(b []byte) []byte {
-	size := 0
-	for i := 0; i < len(b); {
-		c, w := utf8.DecodeRune(b[i:])
-		if c == utf8.RuneError && w == 1 {
-			size += utf8.RuneLen(utf8.RuneError)
-		} else {
-			size += w
-		}
-		i += w
-	}
-	out := make([]byte, 0, size)
-	for i := 0; i < len(b); {
-		c, w := utf8.DecodeRune(b[i:])
-		if c == utf8.RuneError && w == 1 {
-			out = utf8.AppendRune(out, utf8.RuneError)
-		} else {
-			out = append(out, b[i:i+w]...)
-		}
-		i += w
-	}
-	return out
 }
 
 // done ends the lease, making the slot unusable for why in the same step
