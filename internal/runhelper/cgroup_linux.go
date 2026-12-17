@@ -74,8 +74,8 @@ func OpenCgroups(cgroupRoot string) (*Cgroups, error) {
 	}
 	// cgroup.kill is how a run is ended as a whole (Linux 5.14): its
 	// absence is a refusal to start.
-	if _, err := os.Stat(filepath.Join(base, "cgroup.kill")); err != nil {
-		return nil, fmt.Errorf("the cgroups have no cgroup.kill: %w", err)
+	if err := requireKill(base); err != nil {
+		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(base, "cgroup.subtree_control"), []byte("+pids +memory"), 0o644); err != nil {
 		return nil, fmt.Errorf("the controllers can't be enabled for the runs: %w", err)
@@ -181,6 +181,14 @@ func (r *RunCgroup) ConfirmPlaced(cgroupRoot string, pid int) error {
 		}
 	}
 	return errors.New("the run's process is not in the run's cgroup")
+}
+
+// requireKill refuses a cgroup that has no cgroup.kill (Linux before 5.14).
+func requireKill(base string) error {
+	if _, err := os.Stat(filepath.Join(base, "cgroup.kill")); err != nil {
+		return fmt.Errorf("the cgroups have no cgroup.kill: %w", err)
+	}
+	return nil
 }
 
 // Kill writes cgroup.kill: every process of the run ends, a `setsid nohup`

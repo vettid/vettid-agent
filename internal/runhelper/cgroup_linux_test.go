@@ -3,6 +3,7 @@
 package runhelper
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -96,5 +97,25 @@ func TestClosedCgroupIsNotReachedByName(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(r.path, "cgroup.kill")); string(b) != "" {
 		t.Errorf("cgroup.kill written: %q", b)
+	}
+}
+
+// A cgroup with no cgroup.kill is refused at the start, and a run's cgroup
+// whose cgroup.kill is missing is not taken as ended.
+func TestNoCgroupKillIsRefused(t *testing.T) {
+	d := t.TempDir()
+	if err := requireKill(d); err == nil {
+		t.Error("a cgroup with no cgroup.kill was accepted")
+	}
+	_ = os.WriteFile(filepath.Join(d, "cgroup.kill"), nil, 0o644)
+	if err := requireKill(d); err != nil {
+		t.Errorf("a cgroup with cgroup.kill: %v", err)
+	}
+	r, _ := fakeCgroup(t, nil)
+	_ = os.WriteFile(filepath.Join(r.path, "cgroup.events"), []byte("populated 0\nfrozen 0\n"), 0o644)
+	_ = os.Remove(filepath.Join(r.path, "cgroup.kill"))
+	// The error is the missing cgroup.kill's own, not a later one.
+	if err := r.Close(); err == nil || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a cgroup with no cgroup.kill was closed as ended: %v", err)
 	}
 }
