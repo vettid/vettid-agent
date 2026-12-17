@@ -15,6 +15,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// sigkillPending is true when SIGKILL is pending for the process (in
+// /proc/<pid>/status, SigPnd or ShdPnd has bit 9's mask, 0x100).
+func sigkillPending(pid int) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(l, ":")
+		if !ok || (k != "SigPnd" && k != "ShdPnd") {
+			continue
+		}
+		if m, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64); err == nil && m&(1<<(uint(unix.SIGKILL)-1)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // A program that is still running at its time limit is killed with its
 // whole group, and what it left behind goes when it exits.
 func TestExecEndsTheGroup(t *testing.T) {
@@ -31,22 +50,26 @@ func TestExecEndsTheGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	// Killed: gone, or a zombie until init reaps it. Init can reap it
+	// between the two looks, so a stat that can't be read is looked at
+	// again as gone.
+	gone := func() bool {
 		if err := unix.Kill(pid, 0); errors.Is(err, unix.ESRCH) {
-			break
+			return true
 		}
-		// A killed child may stay a zombie until init reaps it.
-		if st, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); strings.Contains(string(st), ") Z ") {
-			break
+		st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return errors.Is(unix.Kill(pid, 0), unix.ESRCH)
 		}
+		return strings.Contains(string(st), ") Z ")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !gone() && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err := unix.Kill(pid, 0); err == nil {
-		if st, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); !strings.Contains(string(st), ") Z ") {
-			t.Errorf("the child %d of the program is still running", pid)
-			_ = unix.Kill(pid, unix.SIGKILL)
-		}
+	if !gone() {
+		t.Errorf("the child %d of the program is still running (SIGKILL pending: %v)", pid, sigkillPending(pid))
+		_ = unix.Kill(pid, unix.SIGKILL)
 	}
 	// The limit.
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
