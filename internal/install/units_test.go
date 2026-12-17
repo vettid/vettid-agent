@@ -59,3 +59,59 @@ func TestServiceUnitKeepsItsGuards(t *testing.T) {
 		}
 	}
 }
+
+// The helper's units, written from AGENT-LINUX-RUNTIME §6.
+func TestRunHelperUnitGoldens(t *testing.T) {
+	if got, want := RunHelperSocketText("work"), golden(t, "vettid-runhelper-work.socket", "work"); got != want {
+		t.Errorf("socket unit:\n%s\nwant:\n%s", got, want)
+	}
+	got, err := RunHelperServiceText("work", HelperOptions{NoSwap: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := golden(t, "vettid-runhelper-work.service", "work"); got != want {
+		t.Errorf("service unit:\n%s\nwant:\n%s", got, want)
+	}
+	for _, n := range []string{"a", "my-agent-2"} {
+		g, _ := RunHelperServiceText(n, HelperOptions{NoSwap: true})
+		if want := strings.ReplaceAll(golden(t, "vettid-runhelper-work.service", n), "work", n); g != want {
+			t.Errorf("%q: the helper's unit differs from the golden with the name replaced", n)
+		}
+	}
+	if RunHelperServiceUnit("x") != "vettid-runhelper-x.service" {
+		t.Error("unit name")
+	}
+}
+
+// What a run needs is never taken away by a later edit of the helper's
+// unit, and what protects the host is never dropped (§6).
+func TestRunHelperUnitOptions(t *testing.T) {
+	s, _ := RunHelperServiceText("work", HelperOptions{})
+	if strings.Contains(s, "noswap") {
+		t.Error("noswap without the probe")
+	}
+	for _, bad := range []string{"RestrictAddressFamilies", "MemoryDenyWriteExecute", "RestrictNamespaces", "ProtectControlGroups", "ProtectProc", "PrivatePIDs", "AmbientCapabilities"} {
+		if strings.Contains(s, bad) {
+			t.Errorf("the helper's unit has %s: runs inherit it", bad)
+		}
+	}
+	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes"} {
+		if !strings.Contains(s, "\n"+l+"\n") {
+			t.Errorf("the helper's unit has no %s", l)
+		}
+	}
+	// A home outside the folders ProtectHome hides is made inaccessible.
+	if s, err := RunHelperServiceText("work", HelperOptions{MemberHome: "/var/home/alice"}); err != nil || !strings.Contains(s, "\nInaccessiblePaths=-/var/home/alice\n") {
+		t.Errorf("a home outside /home: %v\n%s", err, s)
+	}
+	for _, home := range []string{"/home/alice", "/root", "/run/user/1000", ""} {
+		if s, err := RunHelperServiceText("work", HelperOptions{MemberHome: home}); err != nil || strings.Contains(s, "InaccessiblePaths") {
+			t.Errorf("home %q: %v", home, err)
+		}
+	}
+	for _, home := range []string{"relative", "/a b", "/a\nExecStart=/bin/sh", "/a/../b", "/home/../etc", "/", "/srv/%h", "/srv/$x"} {
+		if _, err := RunHelperServiceText("work", HelperOptions{MemberHome: home}); err == nil {
+			t.Errorf("home %q accepted", home)
+		}
+	}
+}
