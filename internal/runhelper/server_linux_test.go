@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -653,14 +654,16 @@ func TestCheckPermitIsHeldUntilTheAnswerIsSent(t *testing.T) {
 // sent: a run that finishes in between gets no second `ended`.
 func TestRefusedIDDecidedBeforeTheErrorIsSent(t *testing.T) {
 	beforeSealExec(t)
-	h := testHelper(t)
-	release := make(chan struct{})
-	var once sync.Once
-	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
+	// The hook is set once, for both runs: the first run's server is still
+	// serving while the second runs, and reads it. It is put back after
+	// every server has stopped (cleanups run last first).
+	var release atomic.Pointer[func()]
 	old := beforeRefusalSent
-	t.Cleanup(func() { beforeRefusalSent = old; once.Do(func() { close(release) }) })
+	t.Cleanup(func() { beforeRefusalSent = old })
 	beforeRefusalSent = func(used *idSet, id string) {
-		once.Do(func() { close(release) })
+		if f := release.Load(); f != nil {
+			(*f)()
+		}
 		deadline := time.Now().Add(5 * time.Second)
 		for {
 			if _, going := used.state(id); !going {
@@ -672,28 +675,48 @@ func TestRefusedIDDecidedBeforeTheErrorIsSent(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
+	for _, second := range []string{TypeCheck, TypeStart} {
+		refusedWhileItEnds(t, second, &release)
+	}
+}
+
+// refusedWhileItEnds sends a check, then a second message of the given
+// type with the same id, which is refused while the check is going; the
+// check ends between the refusal's decision and its error.
+func refusedWhileItEnds(t *testing.T, second string, hook *atomic.Pointer[func()]) {
+	h := testHelper(t)
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	defer free()
+	hook.Store(&free)
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
 	c := serve(t, h)
 	id, _ := NewRunID()
 	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
-		t.Fatal(err)
+	if second == TypeCheck {
+		if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		startFor(t, c, id)
 	}
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	var types []string
 	for i := 0; i < 2; i++ {
 		m, _, err := c.Read()
 		if err != nil {
-			t.Fatalf("%v", err)
+			t.Fatalf("%s: %v", second, err)
 		}
 		types = append(types, m.Type)
 	}
 	if !(types[0] == TypeAdmin && types[1] == TypeError) && !(types[0] == TypeError && types[1] == TypeAdmin) {
-		t.Fatalf("messages %v", types)
+		t.Fatalf("%s: messages %v", second, types)
 	}
 	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
 	if m, _, err := c.Read(); err == nil {
-		t.Errorf("a second ended for the going one: %+v", m)
+		t.Errorf("%s: a second ended for the going one: %+v", second, m)
 	}
 }
