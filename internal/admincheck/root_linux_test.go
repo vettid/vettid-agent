@@ -54,7 +54,9 @@ func testMember(t *testing.T, name string) uint32 {
 }
 
 func runReal(uid uint32) Outcome {
-	return Config{Sys: System{}, MemberUID: uid, Refusing: []string{"docker", "disk", "root", "shadow"}, Report: true}.Run(context.Background())
+	return Config{Sys: System{}, MemberUID: uid, Refusing: []string{"docker", "disk", "root", "shadow"}, Report: true,
+		// The policy checker's half is not built: a clear fake stands for it.
+		External: func(context.Context) ExternalResult { return ExternalResult{} }}.Run(context.Background())
 }
 
 func hasReason(o Outcome, prefix string) bool {
