@@ -35,6 +35,13 @@ func (e *wipePartialError) Unwrap() error { return e.err }
 // 1 is a refusal that touched nothing.
 const wipePartialExit = 3
 
+// The overwrite and the removal; tests replace them to make a failure part
+// way through.
+var (
+	wipeZero   = zeroFile
+	wipeUnlink = unix.Unlinkat
+)
+
 // wipeStateFolder checks and wipes (or, with check, looks at) the state
 // file and the temporary files of a write in dir, which must be a folder
 // owned by uid, mode 0700, reached without following a link at its last
@@ -131,10 +138,10 @@ func wipeStateFolder(dir string, uid uint32, check bool) (string, error) {
 	// (a copy-on-write file system or an SSD can keep the old bytes); the
 	// removal is what is certain.
 	for _, h := range files {
-		if err := zeroFile(h.f); err != nil {
+		if err := wipeZero(h.f); err != nil {
 			return "", &wipePartialError{fmt.Errorf("%s could not be overwritten: %w", shown(h.name), err)}
 		}
-		if err := unix.Unlinkat(dfd, h.name, 0); err != nil {
+		if err := wipeUnlink(dfd, h.name, 0); err != nil {
 			return "", &wipePartialError{fmt.Errorf("%s could not be removed: %w", shown(h.name), err)}
 		}
 	}

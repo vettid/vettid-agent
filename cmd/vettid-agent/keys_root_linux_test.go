@@ -1008,3 +1008,38 @@ func TestRootKeyCredentialOwnerAndGroupChecks(t *testing.T) {
 		})
 	}
 }
+
+// An old sealed key that is not a root-owned regular file with one link is
+// not written to; the new key is put in place all the same, and the note
+// says the overwrite was not done.
+func TestRootKeyOldFileOfAnotherOwnerIsNotOverwritten(t *testing.T) {
+	e := setupSvc(t)
+	k := e.keys()
+	if err := os.Chown(e.credPath(), int(e.runnerUID[0]), 0); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Open(e.credPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	before, _ := io.ReadAll(old)
+	var out bytes.Buffer
+	if rc := k.pairDone(e.name, true, &out); rc != 0 {
+		t.Fatalf("pair --restart: %d %s", rc, out.String())
+	}
+	if !strings.Contains(out.String(), "not owned by root") {
+		t.Errorf("no note about the overwrite: %q", out.String())
+	}
+	if after, _ := old.ReadAt(make([]byte, 1), 0); after < 0 {
+		t.Fatal("unreadable")
+	}
+	b := make([]byte, len(before))
+	old.ReadAt(b, 0)
+	if !bytes.Equal(b, before) {
+		t.Error("a file of another owner was overwritten")
+	}
+	if st, err := os.Stat(e.credPath()); err != nil || st.Sys().(*syscall.Stat_t).Uid != 0 {
+		t.Errorf("the new file: %v %v", st, err)
+	}
+}

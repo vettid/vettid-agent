@@ -299,7 +299,7 @@ jobs:
         run: |
           set -o pipefail
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootKey' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/key-root.txt"
-          for t in TestRootKeyHostKeyPath TestRootKeyLockExcludes TestRootKeyWipeOutcomes TestRootKeyCredentialOwnerAndGroupChecks TestRootKeyStoppedSealKeepsTheOldKey TestRootKeyStateWipeRefusals TestRootKeyStateWipeNeedsTheConnectorAccount TestRootKeyNameBindsTheCredential; do
+          for t in TestRootKeyHostKeyPath TestRootKeyLockExcludes TestRootKeyWipeOutcomes TestRootKeyCredentialOwnerAndGroupChecks TestRootKeyOldFileOfAnotherOwnerIsNotOverwritten TestRootKeyStoppedSealKeepsTheOldKey TestRootKeyStateWipeRefusals TestRootKeyStateWipeNeedsTheConnectorAccount TestRootKeyNameBindsTheCredential; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/key-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # Each TPM test must PASS, or SKIP with the reason "swtpm is not

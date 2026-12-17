@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -205,5 +206,45 @@ func TestStateWipeCheckOpensReadOnly(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(sf); string(b) != "STATE" {
 		t.Error("the file changed")
+	}
+}
+
+// A failure after the first file was touched is partial, and says so by its
+// type, whichever step failed; a refusal before that is a plain error. The
+// files already removed stay removed.
+func TestStateWipeFailuresAfterTheFirstChangeArePartial(t *testing.T) {
+	oldZ, oldU := wipeZero, wipeUnlink
+	defer func() { wipeZero, wipeUnlink = oldZ, oldU }()
+	for _, c := range []struct {
+		name string
+		zero func(*os.File) error
+		unl  func(int, string, int) error
+		want string
+	}{
+		{"the overwrite fails", func(*os.File) error { return syscall.EIO }, oldU, "overwritten"},
+		{"the removal fails", oldZ, func(int, string, int) error { return syscall.EIO }, "removed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := wipeDir(t)
+			for _, n := range []string{state.StateFileName, state.LockFileName} {
+				os.WriteFile(filepath.Join(d, n), []byte("S"), 0o600)
+			}
+			wipeZero, wipeUnlink = c.zero, c.unl
+			_, err := wipeStateFolder(d, me(), false)
+			var partial *wipePartialError
+			if !errors.As(err, &partial) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+	// A refusal before the first change is not partial.
+	d := wipeDir(t)
+	os.WriteFile(filepath.Join(d, state.StateFileName), []byte("S"), 0o600)
+	os.Symlink("x", filepath.Join(d, "."+state.StateFileName+".0123456789abcdef0123456789abcdef.tmp"))
+	wipeZero, wipeUnlink = func(*os.File) error { return syscall.EIO }, oldU
+	_, err := wipeStateFolder(d, me(), false)
+	var partial *wipePartialError
+	if err == nil || errors.As(err, &partial) {
+		t.Errorf("a refusal: %v", err)
 	}
 }
