@@ -409,12 +409,17 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				if errors.As(serr, &se) {
 					code = se.Code
 				}
-				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(code)})
 				// A start refused before admission has no run to end, but
 				// the connector waits for `ended`: it gets one, clean (no
 				// slot was touched), unless the id belongs to a run of this
-				// connection that is going (chosen; not in the spec).
-				if rid := runIfValid(m.Run); rid != "" && !used.going(rid) {
+				// connection that is going (chosen; not in the spec). That
+				// is decided before the error is sent: what is going could
+				// finish in between, and its `ended` would then be sent for
+				// it, not for this refusal.
+				rid := runIfValid(m.Run)
+				endIt := rid != "" && !used.going(rid)
+				_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
+				if endIt {
 					clean := true
 					_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
 				}
@@ -453,9 +458,13 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			closeAll(files)
 			// A check refused gets its error and, unless its id is one going,
 			// `ended`: the connector waits for the end of what it asked.
+			// Whether the id is going is decided before the error is sent,
+			// as for a start.
 			refuseCheck := func(code string) {
-				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(code)})
-				if rid := runIfValid(m.Run); rid != "" && len(files) == 0 && !used.going(rid) {
+				rid := runIfValid(m.Run)
+				endIt := rid != "" && len(files) == 0 && !used.going(rid)
+				_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
+				if endIt {
 					clean := true
 					_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
 				}
