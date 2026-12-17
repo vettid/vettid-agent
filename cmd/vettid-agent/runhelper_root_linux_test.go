@@ -1422,6 +1422,15 @@ func TestRootRunHelperMemberHomeMustBeClosed(t *testing.T) {
 	if len(res) != 1 || res[0].Started || res[0].Err == "" {
 		t.Fatalf("a searchable home (0711): %+v", res)
 	}
+	// Read without search (0744): the names can be listed.
+	if err := os.Chmod(home, 0o744); err != nil {
+		t.Fatal(err)
+	}
+	h.stopHelper()
+	res = h.connector("steps", "VT_STEPS=whoami")
+	if len(res) != 1 || res[0].Started || res[0].Err == "" {
+		t.Fatalf("a listable home (0744): %+v", res)
+	}
 	if err := os.Chmod(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
