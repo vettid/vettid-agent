@@ -285,6 +285,43 @@ jobs:
           for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real
+      # units loading a key sealed by systemd-creds to the host key, the
+      # elevated pair's and forget's key steps with the real uid drop of
+      # state-wipe, and the planted link, FIFO and file of another owner it
+      # refuses. The step fails unless each of these passed (not skipped).
+      # The TPM tests need a TPM 2.0 and make a software one with swtpm and
+      # the kernel's vtpm proxy; this runner has neither, so each must PASS or
+      # SKIP with the reason "swtpm is not installed", which the step checks
+      # per test, so that a skip is never taken for a pass.
+      - name: data key tests as root, with systemd credentials
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootKey' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/key-root.txt"
+          for t in TestRootKeyHostKeyPath TestRootKeyLockExcludes TestRootKeyWipeOutcomes TestRootKeyCredentialOwnerAndGroupChecks TestRootKeyOldFileOfAnotherOwnerIsNotOverwritten TestRootKeyStoppedSealKeepsTheOldKey TestRootKeyStateWipeRefusals TestRootKeyStateWipeNeedsTheConnectorAccount TestRootKeyNameBindsTheCredential; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/key-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          # Each TPM test must PASS, or SKIP with the reason "swtpm is not
+          # installed" printed under its own name: any other skip, or none of
+          # the two, fails the step.
+          for t in TestRootKeyTPMHasTPM2Output TestRootKeyTPMSealSurvivesPCR11 TestRootKeyTPMCleared; do
+            res=$(awk -v t="$t" '
+              $0 == "=== RUN   " t { on = 1; reason = ""; next }
+              on && /^--- / {
+                if ($2 == "PASS:" && $3 == t) print "pass"
+                else if ($2 == "SKIP:" && $3 == t && index(reason, "swtpm is not installed")) print "skip-ok"
+                else print "bad"
+                on = 0; next
+              }
+              on && /^=== / { on = 0 }
+              on { reason = reason $0 "\n" }
+            ' "$RUNNER_TEMP/key-root.txt" | head -n 1)
+            case "$res" in
+              pass|skip-ok) echo "$t: $res" ;;
+              *) echo "::error::$t neither passed nor skipped because swtpm is not installed"; exit 1 ;;
+            esac
+          done
       # AGENT-PLAN A3.10b's first check, measured: what a virtual service
       # account (NT SERVICE\<name>) holds, and how it can start a program
       # as a runner, in five variants. It registers a throwaway service and two

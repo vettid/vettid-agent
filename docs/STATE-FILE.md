@@ -38,10 +38,17 @@ members, in this order, without white space:
 | Member | Value |
 |---|---|
 | `v` | `1` |
-| `protector` | the protector's name: `[a-z][a-z0-9-]{0,31}` (`passphrase`, `tpm`, `dpapi`, `keychain`) |
-| `wrapped_key` | the data key as the protector wrapped it, standard base64 with padding, 1 to 4096 bytes before encoding; its inner format is the protector's |
+| `protector` | the protector's name: `[a-z][a-z0-9-]{0,31}` (`passphrase`, `tpm`, `dpapi`, `keychain`, `systemd-cred`) |
+| `wrapped_key` | the data key as the protector wrapped it, standard base64 with padding, 1 to 4096 bytes before encoding; its inner format is the protector's. **Absent, not empty, for `systemd-cred`, and only there** (below) |
 | `nonce` | the AEAD nonce for `ct`, standard base64 with padding, 24 bytes before encoding |
 | `created_at` | when the data key was made (the pairing), Unix seconds, positive |
+
+**`systemd-cred`** (Linux, the separate-account mode, AGENT-LINUX-RUNTIME
+§5) holds the data key itself: root seals the 32-byte key as a systemd
+credential, and the service reads it from `$CREDENTIALS_DIRECTORY`. So
+its header has no `wrapped_key` member at all, and the header of every
+other protector must have one. The vectors are
+`testdata/vectors/statefile-systemd-cred.json`.
 
 The header must be exactly the bytes Go's `encoding/json` writes for
 these values (the canonical form). A reader decodes it, re-encodes it and

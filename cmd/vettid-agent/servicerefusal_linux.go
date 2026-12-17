@@ -101,7 +101,7 @@ func parseRefusal(out string) error {
 		return nil
 	}
 	code, err := strconv.ParseUint(props["ExecMainStatus"], 10, 32)
-	if err != nil || code < uint64(codeConfig) || code > uint64(codeChannel) {
+	if err != nil || !((code >= uint64(codeConfig) && code <= uint64(codeKeyUnsafe)) || code == uint64(codeCredentials)) {
 		return nil
 	}
 	return &serviceRefusedError{code: uint32(code)}
