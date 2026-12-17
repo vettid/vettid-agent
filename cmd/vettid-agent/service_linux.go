@@ -229,6 +229,7 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 	// member's connections wait for it (§11.3). admin.json of a later
 	// part will feed this too.
 	lr.onAdmin = h.endMCP
+	h.MemberAdmin = lr.memberAdmin.Load
 	go lr.startupCheck(ctx)
 	logger.Info("started")
 	stopFollowing := followResume(ctx, logger, p.clocks, p.resumeEvery, func() { h.Resumed() })

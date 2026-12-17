@@ -111,6 +111,31 @@ func TestWalkRefusesHiddenPaths(t *testing.T) {
 	if _, _, err := sy.Input(filepath.Join(other, "g"), 100); err != nil {
 		t.Errorf("a path that is not hidden: %v", err)
 	}
+	// A probe path directly under a hidden folder, there or not, can't be
+	// told "not reachable".
+	for _, p := range []string{filepath.Join(hidden, "f"), filepath.Join(hidden, "missing")} {
+		for _, sock := range []bool{false, true} {
+			res := sy.Probe(context.Background(), nobody2(), []ProbeTarget{{Name: "x", Path: p, Socket: sock}})
+			if res[0].Status != ProbeCouldNot {
+				t.Errorf("a probe of %s (socket %v): %d, want could not check", p, sock, res[0].Status)
+			}
+		}
+	}
+	// With the member's home unknown nothing is read.
+	if _, _, err := (System{AllHidden: true}).Input("/etc/passwd", 100); !errors.Is(err, errHidden) {
+		t.Errorf("AllHidden: %v", err)
+	}
+	if _, err := (System{AllHidden: true}).Stat("/usr/local/bin"); !errors.Is(err, errHidden) {
+		t.Errorf("AllHidden Stat: %v", err)
+	}
+	// A link in /usr/local style: Stat goes through the walk, so a link into
+	// a hidden folder is "could not check", never "not there".
+	if _, err := sy.Stat(filepath.Join(other, "link")); !errors.Is(err, errHidden) {
+		t.Errorf("Stat through a link into a hidden folder: %v", err)
+	}
+	if fi, err := sy.Stat(filepath.Join(other, "g")); err != nil || fi.Mode == 0 {
+		t.Errorf("Stat of a plain file: %+v %v", fi, err)
+	}
 	// A broken link inside a hidden place, and the probe's view of one.
 	res := sy.Probe(context.Background(), nobody2(), []ProbeTarget{{Name: "x", Path: filepath.Join(other, "flink")}})
 	if res[0].Status != ProbeCouldNot {

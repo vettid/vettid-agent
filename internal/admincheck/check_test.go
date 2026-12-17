@@ -1007,3 +1007,18 @@ func TestEverySudoIsJudged(t *testing.T) {
 		t.Errorf("%+v, cvtsudoers called %d times", o, n)
 	}
 }
+
+// A path reached by the link-resolved name of a hidden folder is as hidden
+// as the name the unit uses.
+func TestResolvedHidden(t *testing.T) {
+	links := map[string]string{"/home": "/var/home", "/tmp": "/tmp", "/root": "/var/roothome"}
+	got := ResolvedHidden(func(p string) (string, error) {
+		if r, ok := links[p]; ok {
+			return r, nil
+		}
+		return "", fs.ErrNotExist
+	})
+	if !reflect.DeepEqual(got, []string{"/var/home", "/var/roothome"}) {
+		t.Errorf("%v", got)
+	}
+}

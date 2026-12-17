@@ -126,7 +126,26 @@ type Config struct {
 // missing place, so what the check reads, or sudo reads for it, under one
 // would be judged on nothing. The list is kept in step with
 // install.RunHelperServiceText by a test there.
-var UnitHidden = []string{"/home", "/root", "/run/user", "/tmp", "/var/tmp", "/dev/shm", "/run/dbus", "/run/systemd/private"}
+//
+// "/dev" is there for PrivateDevices=yes, which gives the unit a minimal
+// /dev of its own (no input lives there; listing it keeps the test that
+// derives the list from the unit honest about every option that hides).
+var UnitHidden = []string{"/home", "/root", "/run/user", "/tmp", "/var/tmp", "/dev", "/dev/shm", "/run/dbus", "/run/systemd/private"}
+
+// ResolvedHidden gives the link-resolved form of each UnitHidden entry that
+// differs from it (/home -> /var/home on some systems): a path reached by
+// the resolved name is as hidden as the one the unit names. eval is
+// filepath.EvalSymlinks; an entry that can't be resolved (it is not there)
+// adds nothing.
+func ResolvedHidden(eval func(string) (string, error)) []string {
+	var out []string
+	for _, d := range UnitHidden {
+		if r, err := eval(d); err == nil && r != d && r != "" && r != "/" && !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
 
 // Bounds of §11.3 and §11.2.
 const (

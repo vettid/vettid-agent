@@ -13,5 +13,7 @@ import (
 // real unit while the polkit half is not built. A release is never built
 // with this tag.
 func startExternal() admincheck.External {
-	return func(context.Context) admincheck.ExternalResult { return admincheck.ExternalResult{} }
+	return func(context.Context) admincheck.ExternalResult {
+		return admincheck.ExternalResult{Reported: []string{"external:runtest_standin"}}
+	}
 }

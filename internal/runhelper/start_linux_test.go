@@ -70,3 +70,15 @@ func splitLines(s string) []string {
 	}
 	return append(out, cur)
 }
+
+// The helper's view of its unit: the link-resolved forms of what it hides,
+// and the member's home; a member that can't be looked up hides everything.
+func TestUnitSystem(t *testing.T) {
+	sy := unitSystem(uint32(os.Getuid()))
+	if sy.AllHidden {
+		t.Error("the current user is not in the user database")
+	}
+	if sy := unitSystem(4000000123); !sy.AllHidden {
+		t.Error("an unknown member's home left readable on a guess")
+	}
+}

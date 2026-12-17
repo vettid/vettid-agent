@@ -135,8 +135,14 @@ func TestHelperUnitHiddenPathsAreTheChecksList(t *testing.T) {
 		}
 		switch k {
 		case "ProtectHome":
-			if v == "yes" || v == "true" {
-				got["/home"], got["/root"], got["/run/user"] = true, true, true
+			if v != "yes" {
+				// read-only and tmpfs hide differently: the list needs a look.
+				t.Errorf("ProtectHome=%s is not one the check's list accounts for", v)
+			}
+			got["/home"], got["/root"], got["/run/user"] = true, true, true
+		case "PrivateDevices":
+			if v == "yes" {
+				got["/dev"] = true
 			}
 		case "PrivateTmp":
 			if v == "yes" || v == "true" {
@@ -149,8 +155,13 @@ func TestHelperUnitHiddenPathsAreTheChecksList(t *testing.T) {
 					got[p] = true
 				}
 			}
-		case "ProtectSystem", "ReadOnlyPaths", "ReadWritePaths", "BindPaths", "BindReadOnlyPaths":
-			// Read-only or bound paths stay readable.
+		case "ProtectSystem", "ReadOnlyPaths":
+			// Read-only paths stay readable.
+		case "ProtectProc", "ProcSubset", "PrivateUsers", "PrivateMounts", "RootDirectory", "RootImage",
+			"BindPaths", "BindReadOnlyPaths", "ReadWritePaths", "MountImages", "ExtensionImages", "NoExecPaths", "ExecPaths":
+			// Options that change what the unit sees: the list must be
+			// looked at before one is added.
+			t.Errorf("the unit has %s, which the check's list does not account for", k)
 		}
 	}
 	want := map[string]bool{}

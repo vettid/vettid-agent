@@ -39,6 +39,11 @@ const (
 	maxConns = 16
 	// helloWait bounds each end's hello (chosen; not in the spec).
 	helloWait = 10 * time.Second
+	// clientHelloWait is how long the client waits for the server's hello:
+	// longer than helloWait, because the service holds a member's tools
+	// connection for its first administrator check (up to 13 s) before it
+	// answers (chosen; not in the spec).
+	clientHelloWait = 16 * time.Second
 	// activationFD is the first descriptor systemd passes
 	// (SD_LISTEN_FDS_START).
 	activationFD = 3
@@ -561,7 +566,11 @@ func (l *Listener) identify(cred *unix.Ucred, gids []uint32, op Op) (Identity, e
 		// client's hello limit, so the client is refused, not left hanging.
 		wait := l.cfg.CheckedWait
 		if wait == 0 {
-			wait = 8 * time.Second
+			// The check's own bound and the helper's start: a first check
+			// that is slow must not refuse the first connection after every
+			// idle restart. The client waits longer than this
+			// (clientHelloWait).
+			wait = 13 * time.Second
 		}
 		t := time.NewTimer(wait)
 		defer t.Stop()
@@ -720,7 +729,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*os.File, error) {
 		f.Close()
 		return nil, err
 	}
-	_ = f.SetDeadline(time.Now().Add(helloWait))
+	_ = f.SetDeadline(time.Now().Add(clientHelloWait))
 	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		_ = f.SetDeadline(longAgo)

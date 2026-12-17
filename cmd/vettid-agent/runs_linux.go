@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,11 +132,15 @@ type linuxRuns struct {
 	// it could, or none was made): runs and proxies are refused without a
 	// check for admincheck.RetryAfter after it (§11.3).
 	notCheckedAt time.Time
-	now          func() time.Time // the clock; tests replace it
-	client       *runhelper.Client
-	busy         [3]bool
-	out          [3]string // the helper's last word on a slot out of use
-	limited      bool      // the last connection failed with the start limit hit
+	// noChecker: the newest not-checked result is the one of a build that
+	// has no policy checker yet (external:polkit), which a minute's wait
+	// does not change.
+	noChecker bool
+	now       func() time.Time // the clock; tests replace it
+	client    *runhelper.Client
+	busy      [3]bool
+	out       [3]string // the helper's last word on a slot out of use
+	limited   bool      // the last connection failed with the start limit hit
 }
 
 func newLinuxRuns(n string, cfg channel.ServiceConfig, acc *accountsState, log interface{ Warn(string, ...any) }) *linuxRuns {
@@ -162,6 +167,7 @@ func (lr *linuxRuns) gate() error {
 	lr.mu.Lock()
 	svc := len(lr.svcAdmin) > 0
 	wait := !lr.notCheckedAt.IsZero() && lr.now().Sub(lr.notCheckedAt) < admincheck.RetryAfter
+	text := lr.notCheckedText()
 	lr.mu.Unlock()
 	switch {
 	case svc:
@@ -169,9 +175,20 @@ func (lr *linuxRuns) gate() error {
 	case wait:
 		// A check that could not be completed is not made again for a
 		// minute: the run or proxy is refused without one (chosen in §11.3).
-		return errors.New(textAdminNotChecked)
+		return errors.New(text)
 	}
 	return nil
+}
+
+// notCheckedText is what a refusal for a check that could not be completed
+// says: to try again in a minute, or, when the cause is that this build has
+// no policy checker yet, that the check is not available (a minute does not
+// change that). lr.mu is held.
+func (lr *linuxRuns) notCheckedText() string {
+	if lr.noChecker {
+		return textAdminNotAvailable
+	}
+	return textAdminNotChecked
 }
 
 // Texts of the administrator check (NEW; chosen; not in the spec).
@@ -181,7 +198,8 @@ const (
 	textServiceAdmin = "Runs and proxies are off: the connector's account or a run account of this pairing holds a sudo or doas rule, or is in a group that gives an administrator's rights. Tell your administrator."
 	// textAdminNotChecked is said when the check could not be completed;
 	// the next run or proxy checks again, at most once a minute.
-	textAdminNotChecked = "A check of this computer's administrator settings could not be completed, so this run or proxy is refused. Try again in a minute."
+	textAdminNotAvailable = "This computer's administrator check is not available in this build, so runs and proxies are refused."
+	textAdminNotChecked   = "A check of this computer's administrator settings could not be completed, so this run or proxy is refused. Try again in a minute."
 )
 
 // applyAdmin keeps the helper's `admin` result (§11.3). The member's own
@@ -206,6 +224,7 @@ func (lr *linuxRuns) applyAdmin(m runhelper.Message) {
 	case runhelper.AdminNotChecked:
 		lr.mu.Lock()
 		lr.notCheckedAt = lr.now()
+		lr.noChecker = slices.Contains(m.Reasons, admincheck.NExternal+":polkit")
 		if len(svc) > 0 {
 			lr.svcAdmin = svc
 		}
@@ -213,12 +232,12 @@ func (lr *linuxRuns) applyAdmin(m runhelper.Message) {
 	case runhelper.AdminClear:
 		lr.memberAdmin.Store(false)
 		lr.mu.Lock()
-		lr.svcAdmin, lr.notCheckedAt = nil, time.Time{}
+		lr.svcAdmin, lr.notCheckedAt, lr.noChecker = nil, time.Time{}, false
 		lr.mu.Unlock()
 	case runhelper.AdminAdmin:
 		lr.memberAdmin.Store(member)
 		lr.mu.Lock()
-		lr.svcAdmin, lr.notCheckedAt = svc, time.Time{}
+		lr.svcAdmin, lr.notCheckedAt, lr.noChecker = svc, time.Time{}, false
 		lr.mu.Unlock()
 		if member && lr.onAdmin != nil {
 			// An open session loses its tools at once, not at its next
@@ -262,12 +281,12 @@ func (lr *linuxRuns) askHelper(ctx context.Context) (runhelper.Message, error) {
 // and again every few seconds until one has come: until then the member's
 // connections are held back and then refused (§11.3: a flag that is false
 // only for want of a result must not read as clear). A service whose
-// accounts are refused has no helper to ask; its tools are judged by the
-// channel's own checks alone (chosen; not in the spec), and runs and
-// proxies are refused anyway.
+// accounts are refused has no helper to ask: the signal stays open, so the
+// member's tools are refused (not_allowed) until the accounts are fixed
+// and the service has started again and a check has answered (chosen; not
+// in the spec: fail closed). Status and the elevated commands still work.
 func (lr *linuxRuns) startupCheck(ctx context.Context) {
 	if lr.acc.RunsRefused() != nil {
-		lr.checkedOnce.Do(func() { close(lr.checked) })
 		return
 	}
 	for {
@@ -301,7 +320,10 @@ func (lr *linuxRuns) checkAdmin(ctx context.Context) error {
 	case runhelper.AdminClear:
 		return nil
 	case runhelper.AdminNotChecked:
-		return errors.New(textAdminNotChecked)
+		lr.mu.Lock()
+		text := lr.notCheckedText()
+		lr.mu.Unlock()
+		return errors.New(text)
 	}
 	return lr.gate()
 }
@@ -732,7 +754,9 @@ func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir strin
 						text = "the run helper refused the run"
 					}
 					if m.ErrorCode() == runhelper.CodeMemberIsAdmin && adminResult == runhelper.AdminNotChecked {
-						text = textAdminNotChecked
+						lr.mu.Lock()
+						text = lr.notCheckedText()
+						lr.mu.Unlock()
 					}
 					o.Err = errors.New(text)
 				}

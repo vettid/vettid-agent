@@ -210,7 +210,7 @@ func TestEndMCPEndsTheSession(t *testing.T) {
 
 // Until the first answer since the start the member's connections wait:
 // any answer closes the signal, and a service with its accounts refused
-// has no helper to ask.
+// has no helper to ask, so the signal stays open (fail closed).
 func TestFirstAnswerClosesTheSignal(t *testing.T) {
 	lr := newAdminRuns()
 	select {
@@ -228,8 +228,8 @@ func TestFirstAnswerClosesTheSignal(t *testing.T) {
 	lr2.startupCheck(context.Background())
 	select {
 	case <-lr2.checked:
+		t.Error("a service whose accounts are refused admitted the member's tools with no check")
 	default:
-		t.Error("a service with no helper to ask kept its members waiting")
 	}
 	// With a helper that can't be reached the check is tried again until
 	// the service stops, and the signal stays open.
@@ -249,5 +249,49 @@ func TestFirstAnswerClosesTheSignal(t *testing.T) {
 	}
 	if tries < 2 {
 		t.Errorf("tried %d times", tries)
+	}
+}
+
+// A session is claimed only if the helper's newest result, read again then,
+// does not make the member an administrator: a result that came after the
+// channel admitted the connection is not missed.
+func TestSessionIsRefusedWhenTheFlagCameAfterAdmission(t *testing.T) {
+	var admin atomic.Bool
+	h := &serviceHost{MemberAdmin: admin.Load}
+	for _, set := range []bool{true, false} {
+		admin.Store(set)
+		var refused error
+		accepted := false
+		c := &hostConn{op: channel.OpMCP,
+			accept: func() error { accepted = true; return errors.New("stop here") },
+			refuse: func(err error) error { refused = err; return nil },
+			close:  func() error { return nil },
+		}
+		h.handle(context.Background(), c)
+		switch {
+		case set && (!errors.Is(refused, channel.ErrMemberIsAdmin) || accepted):
+			t.Errorf("flag set: refused %v, accepted %v", refused, accepted)
+		case !set && (refused != nil || !accepted):
+			t.Errorf("flag clear: refused %v, accepted %v", refused, accepted)
+		}
+	}
+}
+
+// While the build has no policy checker the refusal says so (a minute's
+// wait does not change it); any other not-checked result says to try again.
+func TestNotCheckedTextWhenThereIsNoChecker(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsg(runhelper.AdminNotChecked, "external:polkit"))
+	if err := lr.gate(); err == nil || err.Error() != textAdminNotAvailable {
+		t.Errorf("%v", err)
+	}
+	lr.applyAdmin(adminMsg(runhelper.AdminNotChecked, "timeout"))
+	if err := lr.gate(); err == nil || err.Error() != textAdminNotChecked {
+		t.Errorf("%v", err)
+	}
+	lr.applyAdmin(adminMsg(runhelper.AdminNotChecked, "external:polkit"))
+	lr.applyAdmin(adminMsg(runhelper.AdminClear))
+	if err := lr.gate(); err != nil {
+		t.Errorf("%v", err)
 	}
 }

@@ -106,6 +106,11 @@ type serviceHost struct {
 	// entries passes; it says whether there was one. Nil where runs in
 	// separate accounts are not built.
 	ClearTaskHold func() (bool, error)
+	// MemberAdmin, if set, says whether the run helper's newest result
+	// makes the member an administrator (Linux): read again when a session
+	// is claimed, so a result that came between the channel's admission
+	// and the session is not missed (§11.3).
+	MemberAdmin func() bool
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
 	// KeyLine is what status says of the keys where the protector's name
@@ -353,6 +358,10 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		sessCtx, end := context.WithCancel(ctx)
 		defer end()
 		done := make(chan struct{})
+		if h.MemberAdmin != nil && h.MemberAdmin() {
+			_ = c.refuse(channel.ErrMemberIsAdmin)
+			return
+		}
 		if !h.claimSession(end, done) {
 			_ = c.refuse(channel.ErrInUse)
 			return

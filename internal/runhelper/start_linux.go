@@ -131,7 +131,7 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	}
 	h := New(Config{
 		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
-		LauncherPath: exe, Admin: NewAdminChecker(cfg, admincheck.System{ExtraHidden: memberHomeDirs(cfg.MemberUID)}, startExternal()).Check, CorePattern: read, Log: log,
+		LauncherPath: exe, Admin: NewAdminChecker(cfg, unitSystem(cfg.MemberUID), startExternal()).Check, CorePattern: read, Log: log,
 		Cleaners: [2]*Cleaner{
 			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),
 			NewCleaner(cfg.RunnerUIDs[1], gids[1], channel.RunnerUser(name, 2), exe),
@@ -194,13 +194,22 @@ func (e *NotReady) Answer() {
 	}
 }
 
-// memberHomeDirs is the member's home folder, which install makes inaccessible
-// to the unit when it is outside what ProtectHome= hides: what the check
-// reads under it is read on nothing, so it is "could not check".
-func memberHomeDirs(uid uint32) []string {
+// unitSystem is the checker's view of the machine from inside the helper's
+// unit: what the unit hides (its list, the link-resolved forms, and the
+// member's home, which install makes inaccessible when it is outside what
+// ProtectHome= hides). A member whose home can't be looked up leaves the
+// helper starting but every check "could not check" (AllHidden): the
+// helper does not refuse to start (status says why runs are refused), and
+// nothing is read on a guess.
+func unitSystem(uid uint32) admincheck.System {
+	sy := admincheck.System{ExtraHidden: admincheck.ResolvedHidden(filepath.EvalSymlinks)}
 	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	if err != nil || u.HomeDir == "" {
-		return nil
+	if err != nil {
+		sy.AllHidden = true
+		return sy
 	}
-	return []string{u.HomeDir}
+	if u.HomeDir != "" {
+		sy.ExtraHidden = append(sy.ExtraHidden, u.HomeDir)
+	}
+	return sy
 }

@@ -31,6 +31,11 @@ type System struct {
 	// are never read, and any input, include or time stamp folder under
 	// one is "could not check".
 	ExtraHidden []string
+	// AllHidden says the member's home could not be looked up, so what the
+	// unit hides of it is unknown: nothing is read (every read is "could
+	// not check", and the run is refused as not checked), never read on a
+	// guess (chosen; not in the spec).
+	AllHidden bool
 }
 
 // errHidden is a read or a walk that reaches a path the unit hides.
@@ -40,6 +45,9 @@ func under(p, dir string) bool { return p == dir || strings.HasPrefix(p, dir+"/"
 
 // hidden says whether p is under a path the unit hides.
 func (sy System) hidden(p string) bool {
+	if sy.AllHidden {
+		return true
+	}
 	for _, d := range UnitHidden {
 		if under(p, d) {
 			return true
@@ -239,14 +247,13 @@ func (sy System) Chain(p string) ([]FileInfo, error) {
 
 // Stat follows links.
 func (sy System) Stat(p string) (FileInfo, error) {
-	var st unix.Stat_t
-	if err := unix.Stat(p, &st); err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
-			return FileInfo{}, fs.ErrNotExist
-		}
+	// Resolved by the walk, so a link into a path the unit hides is "could
+	// not check" (never "not there") and the entry's access list is read.
+	_, chain, _, err := sy.walk(p, false)
+	if err != nil {
 		return FileInfo{}, err
 	}
-	return infoAtFollow(p, &st, true), nil
+	return chain[len(chain)-1], nil
 }
 
 // FindSetuid gives the resolved paths of the setuid regular files with
