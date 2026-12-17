@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -421,11 +423,20 @@ func TestDecodeValue(t *testing.T) {
 // handed on. One never approved stays pending, then lapses as any
 // request does.
 func TestRunReferredValueZeroedOnArrival(t *testing.T) {
+	// valueBuf runs on the request's goroutine.
+	var mu sync.Mutex
 	var bufs [][]byte
 	valueBuf = func(n int) []byte {
 		b := make([]byte, 0, n)
+		mu.Lock()
 		bufs = append(bufs, b[:n])
+		mu.Unlock()
 		return b
+	}
+	got := func() [][]byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(bufs)
 	}
 	t.Cleanup(func() { valueBuf = func(n int) []byte { return make([]byte, 0, n) } })
 	approve := make(chan struct{})
@@ -440,12 +451,12 @@ func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 		t.Fatalf("Run: %+v, %v", out, err)
 	}
 	close(approve)
-	eventually(t, "the value's arrival", func() bool { return len(bufs) == 1 })
+	eventually(t, "the value's arrival", func() bool { return len(got()) == 1 })
 	res, err := status(t, e, out.RequestID)
 	if !errors.Is(err, ErrRunNotStarted) || err.Error() != TextRunNotStarted || res != nil {
 		t.Fatalf("Status: %+v, %v", res, err)
 	}
-	if !bytes.Equal(bufs[0], make([]byte, len(bufs[0]))) {
+	if b := got()[0]; !bytes.Equal(b, make([]byte, len(b))) {
 		t.Error("the value was not zeroed on arrival")
 	}
 	noSecretIn(t, "the log", e.log.String())
