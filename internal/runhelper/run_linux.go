@@ -108,6 +108,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			h.cfg.Log.Warn(fmt.Sprintf("slot %d is out of use", slot), "code", m.Reason)
 		}
 		send(m)
+		afterEndedSent()
 	}
 
 	// The administrator check comes first, before anything is made.

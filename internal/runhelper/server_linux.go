@@ -30,6 +30,10 @@ import (
 // that tells Serve of it.
 var beforeEnded = func() {}
 
+// afterEndedSent is a test seam: after a run's `ended` is sent, before the
+// run's goroutine goes on.
+var afterEndedSent = func() {}
+
 // beforeCheckAnswer is a test seam: after a check's result is known, before
 // its answer is sent.
 var beforeCheckAnswer = func() {}

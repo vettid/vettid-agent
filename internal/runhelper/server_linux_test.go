@@ -561,10 +561,15 @@ func TestRefusedIDsEndOnlyWhenNotGoing(t *testing.T) {
 // is sent: what the client sends next for it is refused at once.
 func TestEndedRunIDIsSpentBeforeEnded(t *testing.T) {
 	beforeSealExec(t)
+	// The run's goroutine is held after `ended`, so what the client finds
+	// is what the end itself did, not what the goroutine does afterwards.
+	oldAfter := afterEndedSent
+	t.Cleanup(func() { afterEndedSent = oldAfter })
+	afterEndedSent = func() { time.Sleep(100 * time.Millisecond) }
 	h := testHelper(t)
 	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}} }
 	c := serve(t, h)
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 5; i++ {
 		id, _ := NewRunID()
 		startFor(t, c, id)
 		seen := readUntil(t, c, TypeEnded)
