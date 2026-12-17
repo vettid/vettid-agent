@@ -77,8 +77,9 @@ func TestRootRealSystemDecisions(t *testing.T) {
 	t.Logf("sudo: %s", strings.SplitN(string(sv), "\n", 2)[0])
 	if sudoIsRS() {
 		// The system's sudo is sudo-rs (Ubuntu 26.04's default): its rules
-		// are not read, so every result is not checked, never clear.
-		if base.Result != OutNotChecked || !hasReason(base, "sudo_impl") {
+		// are not read, so every result is not checked, never clear (or
+		// admin, which wins, where this host leaves /usr/local open).
+		if !(base.Result == OutNotChecked && hasReason(base, "sudo_impl")) && !usrLocalOpenHere(base) {
 			t.Fatalf("with sudo-rs as sudo: %+v", base)
 		}
 		return
