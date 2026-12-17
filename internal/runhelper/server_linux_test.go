@@ -190,10 +190,11 @@ func TestChecksAndUsedIDsAreBounded(t *testing.T) {
 	for i := 0; i < maxOutstandingChecks; i++ {
 		send()
 	}
-	send()
+	over := send()
 	m, _, err := c.Read()
-	if err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
-		t.Fatalf("the check over the bound: %+v %v", m, err)
+	m2, _, err2 := c.Read()
+	if err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest || err2 != nil || m2.Type != TypeEnded || m2.Run != over {
+		t.Fatalf("the check over the bound: %+v %v / %+v %v", m, err, m2, err2)
 	}
 	close(release)
 	for i := 0; i < maxOutstandingChecks; i++ {
@@ -201,17 +202,80 @@ func TestChecksAndUsedIDsAreBounded(t *testing.T) {
 			t.Fatalf("answer %d: %+v %v", i, m, err)
 		}
 	}
-	// With the answers in (the released check answers at once), the used
-	// ids fill up to their bound.
-	for used := maxOutstandingChecks; used < maxUsedRunIDs; used++ {
-		send()
+	// Far past the window of remembered ids, checks and starts are still
+	// taken: the ids of finished runs do not run out.
+	var first string
+	for i := 0; i < 3*maxRecentRunIDs; i++ {
+		id := send()
+		if i == 0 {
+			first = id
+		}
 		if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
-			t.Fatalf("check %d: %+v %v", used, m, err)
+			t.Fatalf("check %d: %+v %v", i, m, err)
 		}
 	}
-	send()
-	if m, _, err := c.Read(); err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
-		t.Fatalf("the check over the bound of ids: %+v %v", m, err)
+	// A finished id still in the window is refused with the error and then
+	// `ended`.
+	last := send()
+	if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
+		t.Fatal(m, err)
+	}
+	if err := c.Send(Message{Type: TypeCheck, Run: last}); err != nil {
+		t.Fatal(err)
+	}
+	m1, _, e1 := c.Read()
+	m2, _, e2 := c.Read()
+	if e1 != nil || e2 != nil || m1.Type != TypeError || m1.ErrorCode() != CodeBadRun || m2.Type != TypeEnded || m2.Run != last {
+		t.Fatalf("a finished id used again: %+v %v / %+v %v", m1, e1, m2, e2)
+	}
+	// One that left the window is not remembered (and the memory is
+	// bounded).
+	if err := c.Send(Message{Type: TypeCheck, Run: first}); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
+		t.Fatalf("an id out of the window: %+v %v", m, err)
+	}
+	// A start is not refused for the number of ids used: it reaches the
+	// descriptor check.
+	id, _ := NewRunID()
+	st := goodStart()
+	st.Run = id
+	cwd := "/var/lib/vettid-agent-run/work/1-" + id + "/work"
+	st.Cwd = &cwd
+	if err := c.Send(st); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, err := c.Read(); err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadDescriptors {
+		t.Fatalf("a start after many ids: %+v %v", m, err)
+	}
+}
+
+func TestIDSetIsBounded(t *testing.T) {
+	s := newIDSet(4)
+	for i := 0; i < 100; i++ {
+		id := string(rune('a'+i%26)) + string(rune('A'+i/26))
+		if !s.begin(id) {
+			t.Fatalf("%d: refused", i)
+		}
+		s.finish(id)
+	}
+	if len(s.m) > 4 || len(s.recent) > 4 {
+		t.Errorf("%d ids kept", len(s.m))
+	}
+	// A going id is never dropped.
+	s.begin("going")
+	for i := 0; i < 50; i++ {
+		id := "x" + string(rune('a'+i%26)) + string(rune('A'+i/26))
+		s.begin(id)
+		s.finish(id)
+	}
+	if !s.going("going") || s.begin("going") {
+		t.Error("a going id was dropped")
+	}
+	s.finish("going")
+	if s.going("going") || !s.known("going") {
+		t.Error("a finished id is not in the window")
 	}
 }
 
