@@ -109,6 +109,17 @@ func (e *serviceRefusedError) Error() string {
 	return "the connector service refused to start: " + serviceRefusalText(e.code) + ". " + where + " has an entry from it."
 }
 
+// noService is the "No service" answer for err: the generic one, which
+// says to start the service or upgrade it, or for a service that refused
+// its run settings (codes 113 to 115), one that says neither helps.
+func noService(err error) *request.Error {
+	var re *serviceRefusedError
+	if errors.As(err, &re) && re.code >= 113 && re.code <= 115 {
+		return mcp.RunSettingsRefused()
+	}
+	return mcp.NoService()
+}
+
 // errIncompatiblePrivilege is ERROR_INCOMPATIBLE_SERVICE_PRIVILEGE (1297):
 // the service control manager refuses to start a service whose account
 // does not hold a privilege in its required-privileges list, at once and
@@ -195,6 +206,12 @@ func serviceRefusalText(code uint32) string {
 		return "the name of its channel is taken by another program; restart the computer, and tell your administrator if it happens again"
 	case 112:
 		return "its channel or its state folder failed"
+	case 113:
+		return "its run configuration file is refused: it is not as install wrote it, or someone other than an administrator can change it, or someone other than its service can read it. An administrator puts the file back as install made it, or uninstalls and installs the pairing again; a later version changes the run path and variables of an installed pairing"
+	case 114:
+		return "a folder of its run path is gone, or someone other than an administrator can now change it or a folder above it. An administrator makes the folder again, or restores its permissions, so that only an administrator can change it and the folders above it; or uninstalls the pairing and installs it again without that folder"
+	case 115:
+		return "a variable of its run configuration is refused, which install does not write: the file was changed after install. An administrator puts the file back as install made it, or uninstalls and installs the pairing again"
 	default:
 		return fmt.Sprintf("code %d", code)
 	}
@@ -232,7 +249,7 @@ func runStub(name string, verbose bool, stdout, stderr io.Writer) int {
 		// No channel, a configuration file that fails its check, or a
 		// channel that isn't the service's: "No service". The connector
 		// never runs in this process instead.
-		return serveUnavailable(ctx, mcp.NoService(), err, logger, stdout, stderr)
+		return serveUnavailable(ctx, noService(err), err, logger, stdout, stderr)
 	}
 	return pump(ctx, conn, mcpIn, stdout, stderr)
 }
@@ -308,7 +325,7 @@ func runChannelCommand(cmd, name string, op channel.Op, req func() (channel.Requ
 	case errors.Is(err, channel.ErrInUse), errors.Is(err, channel.ErrBusy):
 		return fail(err.Error())
 	default:
-		fmt.Fprintf(stderr, "vettid-agent %s: %s (%v)\n", cmd, mcp.NoService().Text, err)
+		fmt.Fprintf(stderr, "vettid-agent %s: %s (%v)\n", cmd, noService(err).Text, err)
 		return 1
 	}
 	defer conn.Close()

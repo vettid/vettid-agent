@@ -47,6 +47,9 @@ type Options struct {
 	// passwords are stored (the runners op with none), for a hand-over
 	// whose answer was lost (ErrHandOverNoAnswer).
 	RunnersStored func(n string) (bool, error)
+	// Run is the run path and variables written to the run configuration
+	// (runConfigSDDL), checked by the caller as the service checks them.
+	Run channel.RunConfig
 }
 
 // Installed is what Install made.
@@ -58,8 +61,9 @@ type Installed struct {
 	ProgramDir, Program string
 	// Launcher reports whether the launcher was copied beside the program.
 	Launcher bool
-	// Config is the pairing's configuration file.
-	Config string
+	// Config is the pairing's configuration file, and RunConfig its run
+	// configuration beside it.
+	Config, RunConfig string
 	// Runners are the pairing's two runner accounts, slot 1 then 2.
 	Runners []string
 	// Note is what the hand-over leaves to say, if anything.
@@ -109,11 +113,6 @@ const (
 	fileDeleteChild     = 0x40
 	fileWriteAttributes = 0x100
 	fileTraverse        = 0x20
-
-	// Access entry flags (winnt.h).
-	aceObjectInherit    = 0x1
-	aceContainerInherit = 0x2
-	aceInheritOnly      = 0x8
 )
 
 // configSDDL is the pairing's configuration file's access list:
@@ -123,6 +122,17 @@ const (
 func configSDDL(member, service string) string {
 	return "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;" + member + ")(A;;FR;;;" + service + ")"
 }
+
+// runConfigSDDL is the run configuration's access list: Administrators
+// and SYSTEM change it, and only the service's account reads it, so the
+// member's agent sees neither the run path nor the variables' values.
+func runConfigSDDL(service string) string {
+	return "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;" + service + ")"
+}
+
+// runConfigPathFor is the run configuration beside configuration file
+// cfg (channel.RunConfigPath).
+func runConfigPathFor(cfg string) string { return strings.TrimSuffix(cfg, ".json") + ".run.json" }
 
 // serviceSDDL is the service's own access list (the lead's call d):
 // Windows' default for a new service without its INTERACTIVE entry, and
@@ -212,6 +222,7 @@ func Install(o Options) (Installed, error) {
 		Service:    channel.ServiceName(o.Name),
 		ProgramDir: filepath.Join(pf, "VettID", o.Name),
 		Config:     cfg,
+		RunConfig:  runConfigPathFor(cfg),
 	}
 	in.ServiceSID = channel.ServiceSID(in.Service)
 	in.Program = filepath.Join(in.ProgramDir, programName)
@@ -314,7 +325,7 @@ func preflight(n string, in Installed) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInstallFailed, err)
 	}
-	for _, p := range append([]string{in.Config, in.ProgramDir, state}, shortcutPaths(n, folder)...) {
+	for _, p := range append([]string{in.Config, in.RunConfig, in.ProgramDir, state}, shortcutPaths(n, folder)...) {
 		if _, err := os.Lstat(p); err == nil {
 			return fmt.Errorf("%w: %s exists", ErrInstalled, p)
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -428,56 +439,17 @@ func checkFolderHandle(h windows.Handle, agent bool) error {
 }
 
 // sharedFolderAccess is checkSharedFolder's check of the folder's
-// security descriptor.
+// security descriptor: admincheck.SharedFolder, which the service also
+// applies to the agent folder before it takes a missing run configuration
+// as none.
 func sharedFolderAccess(sd *windows.SECURITY_DESCRIPTOR, agent bool) error {
 	// A descriptor that can't be read was not checked: never the unsafe
 	// text, which tells an administrator to remove the folder.
-	unchecked := func(err error) error {
-		if errors.Is(err, admincheck.ErrUnreadable) {
-			return fmt.Errorf("%w: %w", errFolderUnchecked, err)
-		}
-		return err
+	err := admincheck.SharedFolder(sd, agent)
+	if errors.Is(err, admincheck.ErrUnreadable) {
+		return fmt.Errorf("%w: %w", errFolderUnchecked, err)
 	}
-	if !agent {
-		return unchecked(admincheck.AdminOnly(sd, folderChangeRights))
-	}
-	if err := admincheck.AdminOnly(sd, folderChangeRights&^fileAddSubdirectory); err != nil {
-		return unchecked(err)
-	}
-	if err := admincheck.AdminOnlyAllowing(sd, fileAddSubdirectory, singleService); err != nil {
-		return unchecked(err)
-	}
-	// A service's entry applies to the agent folder only: one that is
-	// inherited by what is made in it would give that service rights in
-	// other pairings' state folders and configuration files.
-	acl, _, err := sd.DACL()
-	if err != nil && !errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
-		return fmt.Errorf("%w: its access list can't be read: %w", errFolderUnchecked, err)
-	}
-	if acl == nil {
-		return errors.New("has no access list (anyone may change it)")
-	}
-	for i := uint32(0); i < uint32(acl.AceCount); i++ {
-		var ace *windows.ACCESS_ALLOWED_ACE
-		if err := windows.GetAce(acl, i, &ace); err != nil {
-			return fmt.Errorf("%w: its access list can't be read: %w", errFolderUnchecked, err)
-		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			continue
-		}
-		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if singleService(sid) && ace.Header.AceFlags&(aceObjectInherit|aceContainerInherit|aceInheritOnly) != 0 {
-			return fmt.Errorf("gives the service account %s rights that are inherited", sid)
-		}
-	}
-	return nil
-}
-
-// singleService reports whether s is one Windows service's own account
-// (NT SERVICE\<name>: S-1-5-80 and exactly five more sub-authorities).
-// ALL SERVICES (S-1-5-80-0) has another shape and is not one.
-func singleService(s *windows.SID) bool {
-	return s.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && s.SubAuthorityCount() == 6 && s.SubAuthority(0) == 80
+	return err
 }
 
 // step is one change Install makes, and how to undo it (nil: nothing).
@@ -710,6 +682,26 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			return nil
 		},
 		undo: func() error { return os.Remove(in.Config) },
+	}, {what: "the run configuration " + in.RunConfig,
+		do: func() error {
+			b, err := channel.MarshalRunConfig(o.Run)
+			if err != nil {
+				return err
+			}
+			if err := writeNewWithAccess(in.RunConfig, b, runConfigSDDL(in.ServiceSID)); err != nil {
+				return err
+			}
+			// Read back as the service reads it: there, and as written.
+			got, err := channel.ReadRunConfig(o.Name)
+			if err == nil && (!got.Found || len(got.RunPath) != len(o.Run.RunPath) || len(got.RunEnv) != len(o.Run.RunEnv)) {
+				err = errors.New("it is not as written")
+			}
+			if err != nil {
+				return withCleanup(fmt.Errorf("reading it back: %v", err), os.Remove(in.RunConfig))
+			}
+			return nil
+		},
+		undo: func() error { return os.Remove(in.RunConfig) },
 	}, {
 		what: "the event source " + in.Service,
 		do: func() error {
