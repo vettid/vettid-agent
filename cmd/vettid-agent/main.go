@@ -30,6 +30,8 @@ var commands = []command{
 	{name: "install", summary: "install a pairing's connector as a service for a member account (Windows, as an administrator)", run: runInstall},
 	{name: "uninstall", summary: "remove a pairing's connector service and what its install made (Windows, as an administrator)", run: runUninstall},
 	{name: "service", summary: "run as a pairing's connector service (started by the system's service manager only)", run: runService},
+	{name: "runhelper", summary: "(internal) run as a pairing's run helper, the one root component (started by its socket only; Linux)", run: runRunHelper},
+	{name: "run-launcher", summary: "(internal) the program the run helper starts as a runner for each run (Linux)", run: runRunLauncher},
 	{name: "state-wipe", summary: "(internal) overwrite and remove a pairing's state file as its connector account; run by pair and forget on Linux only", run: runStateWipe},
 	{name: "version", summary: "print the version, commit and Go version", run: runVersion},
 }

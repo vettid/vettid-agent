@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
 // ProgramPath is the installed program on Linux, root-owned in a folder
@@ -36,11 +37,11 @@ func RunHelperServiceUnit(n string) string { return "vettid-runhelper-" + n + ".
 
 // RunHelperSocketPath is the helper's socket, root:vettid-c-<h>, 0660
 // (§2).
-func RunHelperSocketPath(n string) string { return "/run/vettid-runhelper/" + n + ".sock" }
+func RunHelperSocketPath(n string) string { return runhelper.SocketPath(n) }
 
 // RunRootPath is the helper's run root: the mount point of a tmpfs in the
 // helper's mount namespace only (§2, §6).
-func RunRootPath(n string) string { return "/var/lib/vettid-agent-run/" + n }
+func RunRootPath(n string) string { return runhelper.RunRootPath(n) }
 
 // ConnectorSocketText is the channel's socket unit (§3): systemd makes
 // /run/vettid-agent/<n>.sock for the connector's account and the member's
@@ -219,6 +220,11 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	for _, l := range []string{
 		"ProtectSystem=strict",
 		"ProtectHome=yes",
+		// Measured on systemd 255: with ProtectKernelTunables=yes,
+		// ProtectSystem=strict leaves /run/lock (1777) writable, which
+		// §6 says is read only to runs; this line makes it so (chosen;
+		// not in the spec).
+		"ReadOnlyPaths=-/run/lock",
 	} {
 		w("%s", l)
 	}

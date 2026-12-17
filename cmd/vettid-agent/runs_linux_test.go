@@ -1,0 +1,144 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	runs "github.com/vettid/vettid-agent/internal/run"
+	"github.com/vettid/vettid-agent/internal/runhelper"
+)
+
+type fakeHolder struct{ held, released int }
+
+func (f *fakeHolder) Hold()    { f.held++ }
+func (f *fakeHolder) Release() { f.released++ }
+
+type nopLog struct{}
+
+func (nopLog) Warn(string, ...any) {}
+
+// A service whose accounts are not kept apart refuses every run before it
+// resolves, seals or sends anything, and says why with status's text
+// (AGENT-LINUX-RUNTIME §4).
+func TestRunsRefusedWhenAccountsAreNotApart(t *testing.T) {
+	for _, reason := range []channel.Reason{channel.ReasonRunnerIsMember, channel.ReasonMemberGroup, channel.ReasonAccountMissing} {
+		acc := newAccountsState("work", &channel.AccountsError{Reason: reason})
+		lr := newLinuxRuns("work", channel.ServiceConfig{}, acc, nopLog{})
+		called := ""
+		lr.resolve = func(string, string) (string, error) { called += "resolve "; return "", errors.New("x") }
+		lr.prepare = func(string) (*runs.Program, error) { called += "prepare "; return nil, errors.New("x") }
+		lr.connect = func(context.Context, string) (*runhelper.Client, error) {
+			called += "connect "
+			return nil, errors.New("x")
+		}
+		h := &fakeHolder{}
+		o := lr.startRun(context.Background(), h, runRequest{Argv0: "/usr/bin/true", Timeout: time.Second})
+		if o.Err == nil || !strings.HasPrefix(o.Err.Error(), "Runs and proxies are off: ") {
+			t.Errorf("%s: %v", reason, o.Err)
+		}
+		if called != "" || o.Started || o.Slot != 0 || h.held != 0 {
+			t.Errorf("%s: reached %q (held %d) past the refusal", reason, called, h.held)
+		}
+	}
+	// Unread databases refuse too.
+	lr := newLinuxRuns("work", channel.ServiceConfig{}, newAccountsState("work", errors.New("unreadable")), nopLog{})
+	if o := lr.startRun(context.Background(), &fakeHolder{}, runRequest{Argv0: "/usr/bin/true"}); o.Err == nil {
+		t.Error("an unread accounts check ran a program")
+	}
+}
+
+// With the accounts kept apart the run goes on to resolve the program.
+func TestRunsGoOnWhenAccountsPass(t *testing.T) {
+	lr := newLinuxRuns("work", channel.ServiceConfig{}, newAccountsState("work", nil), nopLog{})
+	resolved := false
+	lr.resolve = func(string, string) (string, error) { resolved = true; return "", errors.New("not found") }
+	o := lr.startRun(context.Background(), &fakeHolder{}, runRequest{Argv0: "/nope"})
+	if !resolved || o.Err == nil || !strings.Contains(o.Err.Error(), "the program") {
+		t.Errorf("resolved %v: %v", resolved, o.Err)
+	}
+}
+
+func TestBuildEnvironment(t *testing.T) {
+	cfg := channel.ServiceConfig{RunEnv: map[string]string{"MYVAR": "private-value"}, RunPath: []string{"/opt/tools/bin"}}
+	lr := newLinuxRuns("work", cfg, newAccountsState("work", nil), nopLog{})
+	rq := runRequest{Argv0: "/x", Args: []string{"a", "{secret_file}"}, Way: wayFile, SecName: "TOKEN_FILE", Secret: []byte("s"),
+		Listed: []string{"VT_ONE"}, Env: []runs.Var{{Name: "VT_ONE", Value: "1"}}}
+	dir := "/var/lib/vettid-agent-run/work/1-" + strings.Repeat("a", 32)
+	argv, env, err := lr.build(rq, "/usr/bin/prog", dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range env {
+		k, v, _ := strings.Cut(e, "=")
+		got[k] = v
+	}
+	want := map[string]string{
+		"HOME": dir + "/home", "TMPDIR": dir + "/tmp", "USER": channel.RunnerUser("work", 1), "LOGNAME": channel.RunnerUser("work", 1),
+		"MYVAR": "private-value", "VT_ONE": "1", "TOKEN_FILE": dir + "/secret/value",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	if !strings.HasSuffix(got["PATH"], ":/opt/tools/bin") || !strings.HasPrefix(got["PATH"], "/usr/local/bin:") {
+		t.Errorf("PATH %q", got["PATH"])
+	}
+	// Nothing else: no variable of the connector's environment but the
+	// minimal set.
+	for k := range got {
+		if _, ok := want[k]; !ok && k != "PATH" && k != "LANG" && k != "LC_ALL" && k != "LC_CTYPE" && k != "TZ" {
+			t.Errorf("an unexpected variable %s", k)
+		}
+	}
+	if len(argv) != 3 || argv[0] != "/usr/bin/prog" || argv[2] != dir+"/secret/value" {
+		t.Errorf("argv %q", argv)
+	}
+	// The env way adds the secret's variable with its value; a request
+	// naming HOME is refused.
+	rq = runRequest{Argv0: "/x", Way: wayEnv, SecName: "TOKEN", Secret: []byte("sek")}
+	_, env, err = lr.build(rq, "/usr/bin/prog", dir, 2)
+	if err != nil || !contains(env, "TOKEN=sek") || !contains(env, "USER="+channel.RunnerUser("work", 2)) {
+		t.Errorf("%v %q", err, env)
+	}
+	rq = runRequest{Argv0: "/x", Listed: []string{"HOME"}, Env: []runs.Var{{Name: "HOME", Value: "/root"}}}
+	if _, _, err := lr.build(rq, "/usr/bin/prog", dir, 1); err == nil {
+		t.Error("a request's HOME accepted")
+	}
+}
+
+func contains(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSlotTexts(t *testing.T) {
+	lr := newLinuxRuns("work", channel.ServiceConfig{}, newAccountsState("work", nil), nopLog{})
+	lr.out[2] = "files,jobs"
+	lines := lr.slotLines()
+	if len(lines) != 1 || !strings.Contains(lines[0], "Run slot 2 is out of use") || !strings.Contains(lines[0], "temporary folder") || !strings.Contains(lines[0], "scheduled job") {
+		t.Errorf("%q", lines)
+	}
+	if s := lr.takeSlot(); s != 1 {
+		t.Errorf("slot %d", s)
+	}
+	if s := lr.takeSlot(); s != 0 {
+		t.Errorf("a slot out of use or busy was taken: %d", s)
+	}
+	for _, r := range []string{"process", "process_uid", "ipc", "files", "crash", "jobs", "run_folder", "cgroup", "unconfirmed", "x"} {
+		if textSlotReason(r) == "" {
+			t.Errorf("no text for %s", r)
+		}
+	}
+}

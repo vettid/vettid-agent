@@ -31,5 +31,6 @@ TemporaryFileSystem=/dev/shm:mode=1777,size=256M
 TemporaryFileSystem=/var/lib/vettid-agent-run/work:mode=0711,size=1G,noswap
 ProtectSystem=strict
 ProtectHome=yes
+ReadOnlyPaths=-/run/lock
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
 SyslogIdentifier=vettid-runhelper-work

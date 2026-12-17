@@ -95,7 +95,7 @@ func TestRunHelperUnitOptions(t *testing.T) {
 			t.Errorf("the helper's unit has %s: runs inherit it", bad)
 		}
 	}
-	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes"} {
+	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=-/run/lock"} {
 		if !strings.Contains(s, "\n"+l+"\n") {
 			t.Errorf("the helper's unit has no %s", l)
 		}

@@ -1,0 +1,18 @@
+//go:build !linux
+
+package main
+
+import (
+	"fmt"
+	"io"
+)
+
+func runRunHelper(_ []string, _, stderr io.Writer) int {
+	fmt.Fprintln(stderr, "vettid-agent runhelper: the run helper is built for Linux only")
+	return 2
+}
+
+func runRunLauncher(_ []string, _, stderr io.Writer) int {
+	fmt.Fprintln(stderr, "vettid-agent run-launcher: built for Linux only")
+	return 2
+}

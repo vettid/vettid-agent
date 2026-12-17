@@ -285,6 +285,34 @@ jobs:
           for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The run helper on Linux as root (AGENT-PLAN A5.6, part 3): the real
+      # socket and service units of install.RunHelperSocketText and
+      # RunHelperServiceText with this test binary as the program, on a
+      # throwaway pairing, removed in cleanup; and the run root, the folder
+      # rule for programs and the cleanup of a slot. The tools the tests use
+      # (setfacl, at, cron) are installed first so none of them skips. The
+      # step fails unless each root test passed (not skipped).
+      - name: run helper tests as root, with test users and systemd units
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          sudo apt-get install -y --no-install-recommends acl at cron
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootRunHelper' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/runhelper-root.txt"
+          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts \
+                   "TestRootRunHelperRefusals/a_member_in_a_refusing_group" "TestRootRunHelperRefusals/core_handler:_apport" "TestRootRunHelperRefusals/core_handler:_an_unknown_handler" "TestRootRunHelperRefusals/core_handler:_a_socket" \
+                   "TestRootRunHelperRefusals/core_handler:_systemd-coredump" "TestRootRunHelperRefusals/core_handler:_a_file_pattern" "TestRootRunHelperRefusals/a_pinned_program_in_a_folder_the_member_can_change"; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/runhelper.test" ./internal/runhelper
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/run.test" ./internal/run
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
+          for t in TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/run.test" -test.run 'TestAdminOnlyLevelRoot|TestFolderEntriesRoot|TestPinnedProgramNeedsAnAdminFolder' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/run-root.txt"
+          for t in TestAdminOnlyLevelRoot TestFolderEntriesRoot TestPinnedProgramNeedsAnAdminFolder; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/run-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real
       # units loading a key sealed by systemd-creds to the host key, the
       # elevated pair's and forget's key steps with the real uid drop of
