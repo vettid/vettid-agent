@@ -34,6 +34,9 @@ type session struct {
 	// exists, and nil when the session ends (the service, which tells it
 	// of a resume from sleep).
 	OnManager func(*access.Manager)
+	// InService: the session is the service's (the separate-account
+	// mode), not the connector's in the agent's own account.
+	InService bool
 }
 
 // run runs the session until In ends or ctx ends (it then returns
@@ -114,8 +117,9 @@ func (s session) run(ctx context.Context) error {
 				mgr.CheckHold()
 			}
 		},
-		Version: readVersion().Version,
-		Log:     logger,
+		Version:   readVersion().Version,
+		Log:       logger,
+		InService: s.InService,
 	})
 
 	ctx, cancel := context.WithCancel(ctx)

@@ -263,7 +263,7 @@ func TestMCPTools(t *testing.T) {
 	for _, tl := range lt.Tools {
 		names = append(names, tl.Name)
 	}
-	if strings.Join(names, " ") != "leash.list_available leash.execute_action leash.request_secret leash.check_status leash.connection_info" {
+	if strings.Join(names, " ") != "leash.list_available leash.execute_action leash.run_with_secret leash.request_secret leash.check_status leash.connection_info" {
 		t.Fatalf("tools: %v", names)
 	}
 

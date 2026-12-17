@@ -87,6 +87,13 @@ type Options struct {
 	// A3.10a: service_not_running, versions_differ). Requests, Info and
 	// Held may then be nil.
 	Unavailable *request.Error
+	// InService says the server is the separate-account mode's (AGENT-PLAN
+	// AG14): the service's, or the stub's own when it serves MCP itself
+	// without the service. Outside it
+	// leash.run_with_secret is listed and answers
+	// separate_account_required; in it the tool is not listed until the
+	// service runs programs for it (chosen; not in the spec).
+	InService bool
 	// Log is for diagnostics; nil discards.
 	Log *slog.Logger
 	// Now, Rate, Burst and MaxLine default to time.Now, DefaultRate,
@@ -154,6 +161,9 @@ func New(o Options) *Server {
 	s.tools = map[string]*tool{}
 	var defs []toolDef
 	for _, t := range s.toolSet() {
+		if t.hide {
+			continue
+		}
 		s.tools[t.def.Name] = t
 		defs = append(defs, t.def)
 	}
