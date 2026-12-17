@@ -86,6 +86,12 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 	if *wait && *name != "" {
 		defer waitKey(stderr)
 	}
+	if *name != "" {
+		// The elevated command makes the member type sudo's password: its
+		// caching window is closed when it starts and before it exits.
+		dropSudoTicket()
+		defer dropSudoTicket()
+	}
 	relay := ""
 	if *relayFlag != "" {
 		// Checked before the code is read: a --relay with no canonical

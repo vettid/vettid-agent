@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -119,5 +121,82 @@ func TestClientReaderEndClosesTheSocket(t *testing.T) {
 	}
 	if err := c.conn.c.SetDeadline(time.Now()); err == nil {
 		t.Error("the connection is still open after the reader ended")
+	}
+}
+
+// ConnectTo bounds the dial and the wait for the helper's word together:
+// the dial gets the connect's context, and a helper that never speaks ends
+// the connect at that bound with the not-answering error.
+func TestConnectToUsesTheWholeConnectBound(t *testing.T) {
+	a, b := connPair(t)
+	defer b.Close()
+	old := dialRootSocket
+	t.Cleanup(func() { dialRootSocket = old })
+	var deadline time.Time
+	dialRootSocket = func(ctx context.Context, path string, gid uint32) (*net.UnixConn, error) {
+		deadline, _ = ctx.Deadline()
+		return a, nil
+	}
+	parent, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := ConnectTo(parent, "/x", 1)
+	if err == nil || !strings.Contains(err.Error(), "did not answer") && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a helper that never speaks: %v", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Errorf("the connect took %v", time.Since(start))
+	}
+	if deadline.IsZero() {
+		t.Error("the dial had no deadline")
+	}
+	// Without a nearer parent the bound is connectWait.
+	dialRootSocket = func(ctx context.Context, path string, gid uint32) (*net.UnixConn, error) {
+		deadline, _ = ctx.Deadline()
+		return nil, errors.New("stop")
+	}
+	_, _ = ConnectTo(context.Background(), "/x", 1)
+	if d := time.Until(deadline); d > connectWait || d < connectWait-time.Second {
+		t.Errorf("the dial's bound is %v", d)
+	}
+}
+
+// A run's cleanup lets go of its own registration only: a later
+// registration of the same id is not touched.
+func TestClientForgetsOnlyItsOwnRegistration(t *testing.T) {
+	a, b := connPair(t)
+	hc := NewConn(b)
+	for i := 1; i <= 2; i++ {
+		clean := true
+		_ = hc.Send(Message{Type: TypeSlot, Slot: i, Clean: &clean})
+	}
+	c, err := newClient(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	r1, err := c.register("same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.Done()
+	r2, err := c.register("same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.Done()
+	c.forget(r1)
+	c.mu.Lock()
+	cur := c.runs["same"]
+	c.mu.Unlock()
+	if cur != r2.ch {
+		t.Error("a finished run's cleanup dropped a later registration of its id")
+	}
+	r2.Done()
+	c.mu.Lock()
+	n := len(c.runs)
+	c.mu.Unlock()
+	if n != 0 {
+		t.Errorf("%d runs still held", n)
 	}
 }

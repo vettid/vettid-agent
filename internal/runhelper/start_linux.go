@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
@@ -130,7 +131,7 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	}
 	h := New(Config{
 		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
-		LauncherPath: exe, Admin: GroupCheck, CorePattern: read, Log: log,
+		LauncherPath: exe, Admin: NewAdminChecker(cfg, unitSystem(cfg.MemberUID), startExternal()).Check, CorePattern: read, Log: log,
 		Cleaners: [2]*Cleaner{
 			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),
 			NewCleaner(cfg.RunnerUIDs[1], gids[1], channel.RunnerUser(name, 2), exe),
@@ -191,4 +192,36 @@ func (e *NotReady) Answer() {
 		}
 		conn.Close()
 	}
+}
+
+// unitSystem is the checker's view of the machine from inside the helper's
+// unit: what the unit hides (its list, the link-resolved forms, and the
+// member's home, which install makes inaccessible when it is outside what
+// ProtectHome= hides). A member whose home can't be looked up leaves the
+// helper starting but every check "could not check" (AllHidden): the
+// helper does not refuse to start (status says why runs are refused), and
+// nothing is read on a guess.
+func unitSystem(uid uint32) admincheck.System {
+	sy := admincheck.System{ExtraHidden: admincheck.ResolvedHidden(filepath.EvalSymlinks)}
+	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	if err != nil {
+		sy.AllHidden = true
+		return sy
+	}
+	sy.ExtraHidden = append(sy.ExtraHidden, homeHidden(u.HomeDir, filepath.EvalSymlinks)...)
+	return sy
+}
+
+// homeHidden is the member's home as the unit hides it: the home as the
+// account database names it and its link-resolved form (a home that is a
+// link, or under one, is read by either name).
+func homeHidden(home string, eval func(string) (string, error)) []string {
+	if home == "" {
+		return nil
+	}
+	out := []string{home}
+	if r, err := eval(home); err == nil && r != "" && r != home && r != "/" {
+		out = append(out, r)
+	}
+	return out
 }

@@ -22,14 +22,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/install"
+	"github.com/vettid/vettid-agent/internal/mcp"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
@@ -78,6 +82,10 @@ type runRequest struct {
 
 // runOutcome is what a run came to, each part kept apart.
 type runOutcome struct {
+	// epoch is the helper connection the run's messages came on: an
+	// `admin` among them is ordered by it, not by the connection in use
+	// when it is applied.
+	epoch    uint64
 	Slot     int
 	Started  bool
 	Exited   bool
@@ -106,20 +114,63 @@ type linuxRuns struct {
 
 	// Seams for tests.
 	connect func(ctx context.Context, n string) (*runhelper.Client, error)
-	resolve func(argv0, pinned string) (string, error)
-	prepare func(path string) (*runs.Program, error)
-	limit   func(n string) bool // the helper's units hit systemd's start limit
+	// startCheck sends `check` on a connection (tests replace it).
+	startCheck func(*runhelper.Client) (checkConv, error)
+	resolve    func(argv0, pinned string) (string, error)
+	prepare    func(path string) (*runs.Program, error)
+	limit      func(n string) bool                                  // the helper's units hit systemd's start limit
+	ask        func(ctx context.Context) (runhelper.Message, error) // askHelper; the start check's seam
 
-	mu      sync.Mutex
-	client  *runhelper.Client
-	busy    [3]bool
-	out     [3]string // the helper's last word on a slot out of use
-	limited bool      // the last connection failed with the start limit hit
+	// memberAdmin is the helper's newest administrator result for the
+	// member, read at each connection of the channel (§11.3): set by an
+	// `admin` result, cleared by a later `clear`.
+	memberAdmin *atomic.Bool
+
+	// checked is closed when the first administrator answer since the
+	// service started has come; onAdmin ends the member's open sessions
+	// when an answer says admin (set by the service).
+	checked     chan struct{}
+	checkedOnce sync.Once
+	onAdmin     func()
+
+	// applyMu serializes the results applied. verdict says a result that
+	// was complete (admin or clear) has been applied since the start.
+	// adminInForce says the newest admin has not been lifted by a clear,
+	// and adminOrd is the order of the newest admin answer; epoch counts the
+	// connections made to the helper (the helper's generation numbers start
+	// again with each one).
+	applyMu      sync.Mutex
+	verdict      bool
+	adminInForce bool
+	adminOrd     adminOrder
+	// softOrd is the order of the answer the not-checked and service state
+	// (notCheckedAt, noChecker, svcAdmin) comes from, and latestOrd the
+	// newest answer of any kind applied: an older answer never overwrites
+	// what a newer one set, a clear no more than a not-checked one.
+	softOrd, latestOrd adminOrder
+	epoch              uint64
+	clientEpoch        uint64 // the epoch of client
+
+	mu       sync.Mutex
+	svcAdmin []string // the service's own accounts' reasons, from the newest result
+	// notCheckedAt is when the newest check could not be completed (zero:
+	// it could, or none was made): runs and proxies are refused without a
+	// check for admincheck.RetryAfter after it (§11.3).
+	notCheckedAt time.Time
+	// noChecker: the newest not-checked result is the one of a build that
+	// has no policy checker yet (external:polkit), which a minute's wait
+	// does not change.
+	noChecker bool
+	now       func() time.Time // the clock; tests replace it
+	client    *runhelper.Client
+	busy      [3]bool
+	out       [3]string // the helper's last word on a slot out of use
+	limited   bool      // the last connection failed with the start limit hit
 }
 
 func newLinuxRuns(n string, cfg channel.ServiceConfig, acc *accountsState, log interface{ Warn(string, ...any) }) *linuxRuns {
 	return &linuxRuns{
-		n: n, cfg: cfg, acc: acc, log: log,
+		n: n, cfg: cfg, acc: acc, log: log, memberAdmin: &atomic.Bool{}, checked: make(chan struct{}), now: time.Now,
 		connect: runhelper.Connect,
 		resolve: func(argv0, pinned string) (string, error) { return runs.ResolvePinned(argv0, cfg.RunPath, pinned) },
 		limit:   startLimitHit,
@@ -132,7 +183,322 @@ func (lr *linuxRuns) gate() error {
 	if err := lr.acc.RunsRefused(); err != nil {
 		return errors.New(textRunsRefused(err))
 	}
+	// The newest administrator result, until a later check is clear
+	// (AGENT-LINUX-RUNTIME §11.3): the member's refuses every tool, the
+	// service accounts' refuse runs and proxies.
+	if lr.memberAdmin.Load() {
+		return errors.New(mcp.TextMemberIsAdmin)
+	}
+	lr.mu.Lock()
+	svc := len(lr.svcAdmin) > 0
+	wait := !lr.notCheckedAt.IsZero() && lr.now().Sub(lr.notCheckedAt) < admincheck.RetryAfter
+	text := lr.notCheckedText()
+	lr.mu.Unlock()
+	switch {
+	case svc:
+		return errors.New(textServiceAdmin)
+	case wait:
+		// A check that could not be completed is not made again for a
+		// minute: the run or proxy is refused without one (chosen in §11.3).
+		return errors.New(text)
+	}
 	return nil
+}
+
+// notCheckedText is what a refusal for a check that could not be completed
+// says: to try again in a minute, or, when the cause is that this build has
+// no policy checker yet, that the check is not available (a minute does not
+// change that). lr.mu is held.
+func (lr *linuxRuns) notCheckedText() string {
+	if lr.noChecker {
+		return textAdminNotAvailable
+	}
+	return textAdminNotChecked
+}
+
+// Texts of the administrator check (NEW; chosen; not in the spec).
+const (
+	// textServiceAdmin is said when the connector's or a runner's account
+	// holds a sudo or doas rule or an administrator's group (§11.3).
+	textServiceAdmin = "Runs and proxies are off: the connector's account or a run account of this pairing holds a sudo or doas rule, or is in a group that gives an administrator's rights. Tell your administrator."
+	// textAdminNotChecked is said when the check could not be completed;
+	// the next run or proxy checks again, at most once a minute.
+	textAdminNotAvailable = "This computer's administrator check is not available in this build, so runs and proxies are refused."
+	textAdminNotChecked   = "A check of this computer's administrator settings could not be completed, so this run or proxy is refused. Try again in a minute."
+)
+
+// applyAdmin keeps the helper's `admin` result (§11.3). The member's own
+// part decides the member's flag: admin sets it, a clear result lifts it,
+// and a result that could not be completed changes it neither way and
+// starts the minute's wait. A result that is admin only through the
+// service's accounts (the outcome says so only when the member's part was
+// complete and clear) lifts the member's flag. The service's accounts'
+// reasons are kept from any result that carries them.
+func (lr *linuxRuns) applyAdmin(m runhelper.Message) {
+	lr.mu.Lock()
+	epoch := lr.clientEpoch
+	lr.mu.Unlock()
+	lr.applyAdminFrom(m, epoch)
+}
+
+// applyAdminFrom applies an `admin` answer that came on the helper
+// connection of the given epoch.
+func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
+	lr.applyMu.Lock()
+	defer lr.applyMu.Unlock()
+	defer lr.signalChecked()
+	ord := adminOrder{epoch: epoch, gen: m.Gen}
+	// soft: this answer is the newest to speak for the not-checked and
+	// service state.
+	soft := ord.after(lr.softOrd)
+	if ord.after(lr.latestOrd) {
+		lr.latestOrd = ord
+	}
+	var svc []string
+	member := false
+	for _, r := range m.Reasons {
+		if admincheck.ServiceReason(r) {
+			svc = append(svc, r)
+		} else {
+			member = true
+		}
+	}
+	// An admin result with no reason is the member's (fail closed).
+	member = member || (m.Result == runhelper.AdminAdmin && len(m.Reasons) == 0)
+	switch m.Result {
+	case runhelper.AdminNotChecked:
+		if !soft {
+			// Older than an answer that has been applied: it changes
+			// nothing (a stale one must not wipe a newer one's state, nor
+			// start a wait the newer one has ended).
+			return
+		}
+		lr.softOrd = ord
+		lr.mu.Lock()
+		lr.notCheckedAt = lr.now()
+		lr.noChecker = slices.Contains(m.Reasons, admincheck.NExternal+":polkit")
+		if len(svc) > 0 {
+			lr.svcAdmin = svc
+		}
+		lr.mu.Unlock()
+	case runhelper.AdminClear:
+		// A clear lifts an admin only when it was computed after it, by the
+		// helper's own count of its checks, not by a clock; when the order
+		// is not clear the admin stays.
+		if lr.adminInForce && !ord.after(lr.adminOrd) {
+			return
+		}
+		if !soft {
+			// Older than an answer already applied: it changes nothing. It
+			// lifts no admin, and it is no verdict (the latch stays shut
+			// until an answer that is the newest is complete).
+			return
+		}
+		lr.verdict, lr.adminInForce = true, false
+		lr.memberAdmin.Store(false)
+		lr.softOrd = ord
+		lr.mu.Lock()
+		lr.svcAdmin, lr.notCheckedAt, lr.noChecker = nil, time.Time{}, false
+		lr.mu.Unlock()
+	case runhelper.AdminAdmin:
+		if !member && !soft {
+			// Only the service's reasons: its member part is clear, and
+			// older than an answer already applied it changes nothing of
+			// the member's (no flag, no verdict, no latch). Its reasons
+			// are still added, as an older admin's are.
+			lr.mu.Lock()
+			for _, r := range svc {
+				if !slices.Contains(lr.svcAdmin, r) {
+					lr.svcAdmin = append(lr.svcAdmin, r)
+				}
+			}
+			lr.mu.Unlock()
+			return
+		}
+		// An admin answer is never dropped. One older than the newest
+		// only adds to what is in force; a newer one replaces it.
+		stale := lr.adminInForce && !ord.after(lr.adminOrd)
+		lr.verdict, lr.adminInForce = true, true
+		if !stale {
+			lr.adminOrd = ord
+			lr.memberAdmin.Store(member)
+		} else if member {
+			lr.memberAdmin.Store(true)
+		}
+		lr.mu.Lock()
+		if stale || !soft {
+			for _, r := range svc {
+				if !slices.Contains(lr.svcAdmin, r) {
+					lr.svcAdmin = append(lr.svcAdmin, r)
+				}
+			}
+		} else {
+			lr.svcAdmin = svc
+		}
+		if soft {
+			lr.softOrd = ord
+			lr.notCheckedAt, lr.noChecker = time.Time{}, false
+		}
+		lr.mu.Unlock()
+		if member && lr.onAdmin != nil {
+			// An open session loses its tools at once, not at its next
+			// connection.
+			lr.onAdmin()
+		}
+	}
+}
+
+// adminOrder is the order of an `admin` answer: the connection it came on
+// and the helper's count of completed checks (0: not known).
+type adminOrder struct{ epoch, gen uint64 }
+
+// after says whether o is known to be later than p.
+func (o adminOrder) after(p adminOrder) bool {
+	if o.gen == 0 {
+		return false
+	}
+	return o.epoch > p.epoch || (o.epoch == p.epoch && o.gen > p.gen)
+}
+
+// before says whether o is known to be earlier than p.
+func (o adminOrder) before(p adminOrder) bool { return p.after(o) }
+
+// signalChecked opens the member's connections: only once a result that
+// was complete has come (or the flag is otherwise known). A first answer
+// that could not be completed leaves them held, and then refused, as for no
+// answer (chosen; not in the spec: a flag that is false only for want of a
+// result must not read as clear, §11.3).
+func (lr *linuxRuns) signalChecked() {
+	if lr.verdict {
+		lr.checkedOnce.Do(func() { close(lr.checked) })
+	}
+}
+
+// adminWait bounds the wait for the helper's answer to a `check`: the
+// checks' own bound and a margin (chosen; not in the spec).
+const adminWait = admincheck.Overall + 5*time.Second
+
+// checkConv is the conversation of one `check`.
+type checkConv interface {
+	Next(ctx context.Context) (runhelper.Message, error)
+	Done()
+}
+
+// askHelper sends `check` and applies the answer.
+func (lr *linuxRuns) askHelper(ctx context.Context) (runhelper.Message, error) {
+	m, _, err := lr.askHelperFrom(ctx)
+	return m, err
+}
+
+// askHelperFrom is askHelper with the epoch of the connection the answer
+// came on.
+func (lr *linuxRuns) askHelperFrom(ctx context.Context) (runhelper.Message, uint64, error) {
+	cl, epoch, err := lr.helperEpoch(ctx)
+	if err != nil {
+		return runhelper.Message{}, 0, err
+	}
+	start := lr.startCheck
+	if start == nil {
+		start = func(c *runhelper.Client) (checkConv, error) { return c.Check() }
+	}
+	run, err := start(cl)
+	if err != nil {
+		return runhelper.Message{}, 0, fmt.Errorf("the request could not be sent to the run helper: %w", err)
+	}
+	defer run.Done()
+	ctx, cancel := context.WithTimeout(ctx, adminWait)
+	defer cancel()
+	for {
+		m, err := run.Next(ctx)
+		if err != nil {
+			return runhelper.Message{}, 0, errors.New("the run helper did not answer the administrator check")
+		}
+		if m.Type != runhelper.TypeAdmin {
+			continue
+		}
+		lr.applyAdminFrom(m, epoch)
+		return m, epoch, nil
+	}
+}
+
+// startupCheck asks the helper for the first result at the service's start,
+// and again every few seconds until one has come: until then the member's
+// connections are held back and then refused (§11.3: a flag that is false
+// only for want of a result must not read as clear). A service whose
+// accounts are refused has no helper to ask: the signal stays open, so the
+// member's tools are refused (not_allowed) until the accounts are fixed
+// and the service has started again and a check has answered (chosen; not
+// in the spec: fail closed). Status and the elevated commands still work.
+func (lr *linuxRuns) startupCheck(ctx context.Context) {
+	if lr.acc.RunsRefused() != nil {
+		return
+	}
+	for {
+		ask := lr.askHelper
+		if lr.ask != nil {
+			ask = lr.ask
+		}
+		if _, err := ask(ctx); err == nil {
+			// An answer that could not be completed is asked for again.
+			select {
+			case <-lr.checked:
+				return
+			default:
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(startupRetry):
+		}
+	}
+}
+
+// startupRetry is the time between the first check's attempts.
+var startupRetry = 5 * time.Second
+
+// checkAdmin is the connector's side of a proxy's opening (§11.3, §7): it
+// sends `check`, applies the answer, and returns nil only on a clear
+// result, so a proxy opens only on one. The proxy that calls it is not
+// built on Linux yet (A5.6's later parts); this is its seam.
+func (lr *linuxRuns) checkAdmin(ctx context.Context) error {
+	if err := lr.gate(); err != nil {
+		return err
+	}
+	m, epoch, err := lr.askHelperFrom(ctx)
+	if err != nil {
+		return err
+	}
+	return lr.refuseAfter(m, epoch)
+}
+
+// refuseAfter is checkAdmin's decision on the answer it asked for (which
+// applyAdmin has already applied): nil only for a clear answer with nothing
+// newer in force.
+func (lr *linuxRuns) refuseAfter(m runhelper.Message, epoch uint64) error {
+	switch m.Result {
+	case runhelper.AdminClear:
+		// Its own answer is clear and must be the newest: a newer answer
+		// of any kind (an admin, or a check that could not be completed)
+		// that came while this one was on its way has the last word.
+		lr.applyMu.Lock()
+		newer := adminOrder{epoch: epoch, gen: m.Gen}.before(lr.latestOrd)
+		lr.applyMu.Unlock()
+		if newer {
+			return errors.New(textAdminNotChecked)
+		}
+		return lr.gate()
+	case runhelper.AdminNotChecked:
+		lr.mu.Lock()
+		text := lr.notCheckedText()
+		lr.mu.Unlock()
+		return errors.New(text)
+	}
+	// Its own answer is admin: refused, whatever else is in force.
+	if err := lr.gate(); err != nil {
+		return err
+	}
+	return errors.New(mcp.TextMemberIsAdmin)
 }
 
 // Texts of the helper's slot and error codes (NEW; chosen; not in the
@@ -146,6 +512,7 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeBadRun:         "the run's id was not accepted",
 	runhelper.CodeCwdNotAllowed:  "the folder the run asked for can't be used",
 	runhelper.CodeMemberIsAdmin:  "the member is an administrator of this computer, so no run is made",
+	runhelper.CodeServiceAdmin:   "the connector's account or a run account holds a sudo or doas rule or an administrator's group, so no run is made",
 	runhelper.CodeRunFailed:      "the run could not be made or started",
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
@@ -231,36 +598,45 @@ func (lr *linuxRuns) slotLines() []string {
 // helper returns the connection to the helper, a new one if there is none
 // or it has ended.
 func (lr *linuxRuns) helper(ctx context.Context) (*runhelper.Client, error) {
+	c, _, err := lr.helperEpoch(ctx)
+	return c, err
+}
+
+// helperEpoch is helper, with the epoch of the connection it gives.
+func (lr *linuxRuns) helperEpoch(ctx context.Context) (*runhelper.Client, uint64, error) {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 	if lr.client != nil {
 		// A connection that has ended is replaced.
 		if lr.client.Alive() {
-			return lr.client, nil
+			return lr.client, lr.clientEpoch, nil
 		}
 		lr.client = nil
 	}
 	c, err := lr.connect(ctx, lr.n)
+	if err == nil {
+		lr.epoch++
+	}
 	if err != nil {
 		var se *runhelper.StartError
 		switch {
 		case errors.As(err, &se):
 			if text, ok := textHelperCodes[se.Code]; ok {
-				return nil, errors.New(strings.ToUpper(text[:1]) + text[1:] + ".")
+				return nil, 0, errors.New(strings.ToUpper(text[:1]) + text[1:] + ".")
 			}
 		case lr.limit(lr.n):
 			lr.limited = true
-			return nil, errors.New(textHelperLimit)
+			return nil, 0, errors.New(textHelperLimit)
 		}
 		lr.limited = false
-		return nil, fmt.Errorf("the run helper can't be reached: %w", err)
+		return nil, 0, fmt.Errorf("the run helper can't be reached: %w", err)
 	}
 	lr.limited = false
-	lr.client = c
+	lr.client, lr.clientEpoch = c, lr.epoch
 	for s := 1; s <= 2; s++ {
 		lr.out[s] = c.SlotState(s)
 	}
-	return c, nil
+	return c, lr.clientEpoch, nil
 }
 
 // takeSlot picks a free slot: not busy here and not out of use.
@@ -298,10 +674,11 @@ func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) (o r
 		return runOutcome{Err: fmt.Errorf("the program: %w", err)}
 	}
 	defer prog.Close()
-	cl, err := lr.helper(ctx)
+	cl, epoch, err := lr.helperEpoch(ctx)
 	if err != nil {
 		return runOutcome{Err: err}
 	}
+	o.epoch = epoch
 	slot := lr.takeSlot()
 	if slot == 0 {
 		return runOutcome{Err: errors.New(textSlotsBusy)}
@@ -478,8 +855,17 @@ func approveCwd(run decider, final, expected string, o *runOutcome) {
 	o.Err = errors.New(textHelperCodes[runhelper.CodeCwdNotAllowed])
 }
 
+// helperRun is a run's end of the conversation with the helper
+// (*runhelper.Run); a seam for tests.
+type helperRun interface {
+	decider
+	Next(ctx context.Context) (runhelper.Message, error)
+	Terminate() error
+	Collected() error
+}
+
 // converse reads the helper's messages for the run until `ended`.
-func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir string, timeout time.Duration, o *runOutcome) {
+func (lr *linuxRuns) converse(ctx context.Context, run helperRun, dir string, timeout time.Duration, o *runOutcome) {
 	var limit <-chan time.Time
 	if timeout > 0 {
 		t := time.NewTimer(timeout)
@@ -507,6 +893,7 @@ func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir strin
 		}
 	}()
 	terminated := false
+	adminResult := ""
 	expected := filepath.Join(dir, "work")
 	for {
 		select {
@@ -532,7 +919,10 @@ func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir strin
 			m := n.m
 			switch m.Type {
 			case runhelper.TypeAdmin:
-				// A result other than clear is followed by member_is_admin.
+				// The result is kept for every tool; a result other than
+				// clear is followed by an error (member_is_admin).
+				lr.applyAdminFrom(m, o.epoch)
+				adminResult = m.Result
 			case runhelper.TypeCwd:
 				// The folder the helper holds must be the one this run's
 				// work/ is, as the descriptor says (§8).
@@ -554,6 +944,11 @@ func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir strin
 					text, ok := textHelperCodes[m.ErrorCode()]
 					if !ok {
 						text = "the run helper refused the run"
+					}
+					if m.ErrorCode() == runhelper.CodeMemberIsAdmin && adminResult == runhelper.AdminNotChecked {
+						lr.mu.Lock()
+						text = lr.notCheckedText()
+						lr.mu.Unlock()
 					}
 					o.Err = errors.New(text)
 				}

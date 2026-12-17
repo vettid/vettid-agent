@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -97,6 +98,14 @@ func runService(args []string, _, stderr io.Writer) int {
 	return serveLinux(ctx, *name, logger, productionServe(*name, logger))
 }
 
+// listenAdmin is what the channel's listener reads of the run helper's
+// administrator check (§11.3): the member's flag, kept up to date, and
+// the signal that the first answer since the start has come.
+type listenAdmin struct {
+	Now     *atomic.Bool
+	Checked <-chan struct{}
+}
+
 // serveParts are what serveLinux takes from the system, so that tests
 // give it others.
 type serveParts struct {
@@ -104,7 +113,7 @@ type serveParts struct {
 	stateDir   func(n string) (string, error) // the checked state folder
 	accounts   func(n string, cfg channel.ServiceConfig) error
 	// listen takes the channel's socket; the function closes it.
-	listen func(n string, cfg channel.ServiceConfig, logger *slog.Logger) (accept func(context.Context) (*hostConn, error), closeFn func() error, err error)
+	listen func(n string, cfg channel.ServiceConfig, logger *slog.Logger, admin listenAdmin) (accept func(context.Context) (*hostConn, error), closeFn func() error, err error)
 	key    func(n string, cfg channel.ServiceConfig) keyProtection
 	// idleStop, if not 0, replaces the configuration's.
 	idleStop time.Duration
@@ -120,9 +129,10 @@ func productionServe(n string, logger *slog.Logger) serveParts {
 		accounts: func(n string, cfg channel.ServiceConfig) error {
 			return channel.CheckAccounts(n, cfg, uint32(os.Getuid()))
 		},
-		listen: func(n string, cfg channel.ServiceConfig, logger *slog.Logger) (func(context.Context) (*hostConn, error), func() error, error) {
+		listen: func(n string, cfg channel.ServiceConfig, logger *slog.Logger, admin listenAdmin) (func(context.Context) (*hostConn, error), func() error, error) {
 			l, err := channel.Listen(channel.ListenConfig{
 				Socket: channel.SocketPath(n), MemberUID: cfg.MemberUID, Version: readVersion().Version,
+				MemberAdminNow: admin.Now, Checked: admin.Checked,
 				OnRefused: func(op channel.Op, err error) {
 					logger.Warn("a client was refused", "op", string(op), "refusal", channel.RefusalClass(err))
 				},
@@ -186,7 +196,10 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 		logger.Warn("runs and proxies are refused", "code", acc.code())
 	}
 	lr := newLinuxRuns(n, cfg, acc, logger)
-	accept, closeListener, err := p.listen(n, cfg, logger)
+	// The member is an administrator for every tool, new connections
+	// included, from the helper's `admin` result until a later `clear`
+	// (AGENT-LINUX-RUNTIME §11.3).
+	accept, closeListener, err := p.listen(n, cfg, logger, listenAdmin{Now: lr.memberAdmin, Checked: lr.checked})
 	switch {
 	case errors.Is(err, channel.ErrNotActivated):
 		return fail(codeSocket)
@@ -211,6 +224,13 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// The member's open sessions end when a check finds an administrator,
+	// and the first check is asked for at once: until it answers, the
+	// member's connections wait for it (§11.3). admin.json of a later
+	// part will feed this too.
+	lr.onAdmin = h.endMCP
+	h.MemberAdmin = lr.memberAdmin.Load
+	go lr.startupCheck(ctx)
 	logger.Info("started")
 	stopFollowing := followResume(ctx, logger, p.clocks, p.resumeEvery, func() { h.Resumed() })
 	defer stopFollowing()

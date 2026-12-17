@@ -22,12 +22,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
 // beforeEnded is a test seam: between a connection's end and the signal
 // that tells Serve of it.
 var beforeEnded = func() {}
+
+// afterEndedSent is a test seam: after a run's `ended` is sent, before the
+// run's goroutine goes on.
+var afterEndedSent = func() {}
+
+// beforeCheckAnswer is a test seam: after a check's result is known, before
+// its answer is sent.
+var beforeCheckAnswer = func() {}
 
 // Config is what the helper runs on.
 type Config struct {
@@ -45,8 +54,8 @@ type Config struct {
 	// (root's file, never the connector's word): the launcher checks that
 	// the runner can't open it (§8, step 2). Empty: the member has none.
 	MemberHome string
-	// Admin is the member's administrator check (§11.5); GroupCheck for
-	// now.
+	// Admin is the member's administrator check (§11.5); AdminChecker.Check is the
+	// real one; nil refuses every run (not checked).
 	Admin func(memberUID uint32) AdminResult
 	// CorePattern reads /proc/sys/kernel/core_pattern.
 	CorePattern func() (string, error)
@@ -74,7 +83,10 @@ func (c *Config) defaults() {
 		c.RetryEvery = 30 * time.Second
 	}
 	if c.Admin == nil {
-		c.Admin = GroupCheck
+		// No checker is never "clear".
+		c.Admin = func(uint32) AdminResult {
+			return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NNoChecker}, Gen: 1}
+		}
 	}
 }
 
@@ -92,6 +104,16 @@ type Helper struct {
 	mu     sync.Mutex
 	slots  [2]slotState
 	active bool
+}
+
+// adminMessage is the `admin` message for a result: every result carries
+// the number of its checker's one count (the connector orders answers by
+// it); a result with none is not trusted as one, and says so.
+func adminMessage(run string, res AdminResult) Message {
+	if res.Gen == 0 {
+		res = AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NNoChecker}, Gen: 1}
+	}
+	return Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Gen: res.Gen, Result: res.Result, Reasons: res.Reasons, Reported: res.Reported}
 }
 
 // New makes a helper. Call StartCleanup before Serve.
@@ -269,19 +291,14 @@ func (s *idSet) begin(id string) bool {
 	return true
 }
 
-// going says whether id belongs to a run or check that has not finished.
-func (s *idSet) going(id string) bool {
+// state answers, in one locked read, whether id is known (going or in the
+// window of the finished) and whether it is going: two reads could see a
+// run finish in between.
+func (s *idSet) state(id string) (known, going bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.m[id]
-}
-
-// known says whether id is going or in the window of the finished.
-func (s *idSet) known(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.m[id]
-	return ok
+	going, known = s.m[id]
+	return known, going
 }
 
 // finish moves id to the window, and drops the oldest finished ones past
@@ -300,6 +317,21 @@ func (s *idSet) finish(id string) {
 	}
 }
 
+// usedError is the refusal of an id already used on the connection, with
+// whether it was going when it was read (the same read that found it used).
+type usedError struct {
+	err   error
+	going bool
+}
+
+func (e *usedError) Error() string { return e.err.Error() }
+func (e *usedError) Unwrap() error { return e.err }
+
+// afterIDState is called just after a start's or a check's id has been
+// looked up (known and going, in one read), replaced by tests: whatever
+// happens to the id after it, the refusal goes by that one read.
+var afterIDState = func(*idSet, string) {}
+
 // runState is a run the connection holds.
 type runState struct {
 	slot  int
@@ -309,6 +341,9 @@ type runState struct {
 	cwd   *string
 	files []*os.File
 	in    chan Message
+	// retire forgets the run: it is called by the run's end before `ended`
+	// is sent, so a client that has seen `ended` finds the id spent.
+	retire func()
 }
 
 // serveConn is one connection's life.
@@ -328,12 +363,13 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 	// A new connection finds out about both slots, and the helper tries
 	// the cleanup of one that is out of use again first.
 	for i := 1; i <= 2; i++ {
-		// A slot whose cgroup could not be emptied is not tried again
-		// here: the try waits for the cgroup for up to emptyWait, and the
-		// connector waits only so long for these messages. The idle tries
-		// below do it.
+		// A slot whose cgroup could not be emptied, or whose keyrings
+		// could not be cleared, is not tried again here: the try waits for
+		// the cgroup for up to emptyWait or for the kernel's key cleanup,
+		// and the connector waits only so long for these messages. The
+		// idle tries below do it.
 		h.mu.Lock()
-		stuck := contains(h.slots[i-1].reasons, ReasonCgroup)
+		stuck := contains(h.slots[i-1].reasons, ReasonCgroup) || contains(h.slots[i-1].reasons, ReasonKeys)
 		h.mu.Unlock()
 		if !stuck {
 			h.retrySlot(i)
@@ -383,12 +419,18 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				if errors.As(serr, &se) {
 					code = se.Code
 				}
-				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(code)})
 				// A start refused before admission has no run to end, but
 				// the connector waits for `ended`: it gets one, clean (no
 				// slot was touched), unless the id belongs to a run of this
-				// connection that is going (chosen; not in the spec).
-				if rid := runIfValid(m.Run); rid != "" && !used.going(rid) {
+				// connection that is going (chosen; not in the spec). That
+				// is decided before the error is sent: what is going could
+				// finish in between, and its `ended` would then be sent for
+				// it, not for this refusal.
+				rid := runIfValid(m.Run)
+				var ue *usedError
+				endIt := rid != "" && !(errors.As(serr, &ue) && ue.going)
+				_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
+				if endIt {
 					clean := true
 					_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
 				}
@@ -397,18 +439,29 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			rmu.Lock()
 			runs[rs.run] = rs
 			rmu.Unlock()
+			var once sync.Once
+			rs.retire = func() {
+				once.Do(func() {
+					// The run is over: forget it (only this run's own entry),
+					// so a late message for it is answered bad_run and does
+					// not pile up behind a reader that is gone; its argv and
+					// environment are let go. Then the id is spent, before
+					// `ended` is sent.
+					rmu.Lock()
+					if runs[rs.run] == rs {
+						delete(runs, rs.run)
+					}
+					rs.argv, rs.env, rs.cwd = nil, nil, nil
+					rmu.Unlock()
+					used.finish(rs.run)
+				})
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				h.runOne(ctx, conn, rs)
-				used.finish(rs.run)
-				// The run is over: forget it, so a late message for it is
-				// answered bad_run and does not pile up behind a reader
-				// that is gone; its argv and environment are let go.
-				rmu.Lock()
-				delete(runs, rs.run)
-				rs.argv, rs.env, rs.cwd, rs.files = nil, nil, nil, nil
-				rmu.Unlock()
+				rs.retire()
+				rs.files = nil
 				// The other slot, if it is out of use, is tried again now.
 				h.retrySlot(3 - rs.slot)
 			}()
@@ -416,9 +469,13 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			closeAll(files)
 			// A check refused gets its error and, unless its id is one going,
 			// `ended`: the connector waits for the end of what it asked.
-			refuseCheck := func(code string) {
-				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(code)})
-				if rid := runIfValid(m.Run); rid != "" && len(files) == 0 && !used.going(rid) {
+			// Whether the id is going is decided before the error is sent,
+			// as for a start.
+			refuseCheck := func(code string, going bool) {
+				rid := runIfValid(m.Run)
+				endIt := rid != "" && len(files) == 0 && !going
+				_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
+				if endIt {
 					clean := true
 					_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
 				}
@@ -427,12 +484,14 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
 				return
 			}
-			if !ValidRun(m.Run) || used.known(m.Run) {
-				refuseCheck(CodeBadRun)
+			known, going := used.state(m.Run)
+			afterIDState(used, m.Run)
+			if !ValidRun(m.Run) || known {
+				refuseCheck(CodeBadRun, going)
 				continue
 			}
 			if outstanding.Load() >= maxOutstandingChecks {
-				refuseCheck(CodeBadRequest)
+				refuseCheck(CodeBadRequest, false)
 				continue
 			}
 			used.begin(m.Run)
@@ -445,8 +504,12 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				// for on the answer finds the count and the window as
 				// they are.
 				used.finish(run)
-				outstanding.Add(-1)
-				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
+				// The permit is held until the answer is sent: a client
+				// that does not read its answers cannot pile up checks
+				// blocked in the send.
+				defer outstanding.Add(-1)
+				beforeCheckAnswer()
+				_ = conn.Send(adminMessage(run, res))
 			}(m.Run)
 		case TypeGo, TypeRefuse, TypeTerminate, TypeCollected:
 			if len(files) > 0 {
@@ -493,26 +556,32 @@ func runIfValid(s string) string {
 // admit checks a `start` and takes its slot: the fields, the descriptors,
 // the run id unused on this connection, the slot free.
 func (h *Helper) admit(m Message, files []*os.File, used *idSet) (*runState, error) {
+	// The id is looked up once, first: every refusal carries whether it
+	// was going, whatever the refusal's reason, so a start that reuses a
+	// going id is never given an `ended`.
+	known, going := used.state(m.Run)
+	afterIDState(used, m.Run)
+	refuse := func(err error) error { return &usedError{err: err, going: going} }
 	if err := CheckStart(m); err != nil {
-		return nil, err
+		return nil, refuse(err)
 	}
 	if err := StartSupported(m); err != nil {
-		return nil, err
+		return nil, refuse(err)
 	}
 	if err := CheckDescriptors(m, files); err != nil {
-		return nil, err
+		return nil, refuse(err)
 	}
-	if used.known(m.Run) {
-		return nil, bad(CodeBadRun, "the run id was used")
+	if known {
+		return nil, refuse(bad(CodeBadRun, "the run id was used"))
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := &h.slots[m.Slot-1]
 	switch {
 	case s.busy:
-		return nil, bad(CodeBadSlot, "the slot is busy")
+		return nil, refuse(bad(CodeBadSlot, "the slot is busy"))
 	case len(s.reasons) > 0:
-		return nil, bad(CodeSlotOutOfUse, "the slot is out of use")
+		return nil, refuse(bad(CodeSlotOutOfUse, "the slot is out of use"))
 	}
 	s.busy = true
 	used.begin(m.Run)

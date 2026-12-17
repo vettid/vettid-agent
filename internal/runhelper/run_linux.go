@@ -98,6 +98,9 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		s.reasons, s.cg, s.dir = reasons, leftCg, leftDir
 		s.busy = false
 		h.mu.Unlock()
+		if rs.retire != nil {
+			rs.retire()
+		}
 		clean := len(reasons) == 0
 		m := Message{Type: TypeEnded, Clean: &clean}
 		if !clean {
@@ -105,13 +108,21 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			h.cfg.Log.Warn(fmt.Sprintf("slot %d is out of use", slot), "code", m.Reason)
 		}
 		send(m)
+		afterEndedSent()
 	}
 
 	// The administrator check comes first, before anything is made.
 	res := h.cfg.Admin(h.cfg.Svc.MemberUID)
-	send(Message{Type: TypeAdmin, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
+	send(adminMessage("", res))
 	if res.Result != AdminClear {
-		failWith(CodeMemberIsAdmin)
+		// A result that is only about the service's own accounts is not the
+		// member's (the connector tells them apart); anything else, a result
+		// that could not be completed included, is member_is_admin (§7).
+		if res.Result == AdminAdmin && !res.MemberAdmin() {
+			failWith(CodeServiceAdmin)
+		} else {
+			failWith(CodeMemberIsAdmin)
+		}
 		end(false)
 		return
 	}
