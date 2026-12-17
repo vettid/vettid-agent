@@ -73,6 +73,16 @@ func TestRootRealSystemDecisions(t *testing.T) {
 	name := "vtadmtest"
 	uid := testMember(t, name)
 	base := runReal(uid)
+	sv, _ := exec.Command("/usr/bin/sudo", "-V").CombinedOutput()
+	t.Logf("sudo: %s", strings.SplitN(string(sv), "\n", 2)[0])
+	if sudoIsRS() {
+		// The system's sudo is sudo-rs (Ubuntu 26.04's default): its rules
+		// are not read, so every result is not checked, never clear.
+		if base.Result != OutNotChecked || !hasReason(base, "sudo_impl") {
+			t.Fatalf("with sudo-rs as sudo: %+v", base)
+		}
+		return
+	}
 	if base.Result != OutClear && !usrLocalOpenHere(base) {
 		t.Fatalf("an account with no rules: %+v", base)
 	}
@@ -85,7 +95,7 @@ func TestRootRealSystemDecisions(t *testing.T) {
 		if err := os.WriteFile(rule, []byte(body), 0o440); err != nil {
 			t.Fatal(err)
 		}
-		rootCmd(t, "visudo", "-c", "-q", "-f", rule)
+		rootCmd(t, originalVisudo(t), "-c", "-q", "-f", rule)
 	}
 	put(name + " ALL=(ALL) NOPASSWD: ALL\n")
 	if o := runReal(uid); o.Result != OutAdmin || !hasReason(o, RSudoNoPassword) {
@@ -120,6 +130,34 @@ func TestRootRealSystemDecisions(t *testing.T) {
 	if o := runReal(0); o.Result != OutAdmin || !hasReason(o, RUIDZero) {
 		t.Errorf("uid 0: %+v", o)
 	}
+}
+
+// sudoIsRS is true when a setuid sudo-rs is installed: the check judges
+// every setuid sudo, and sudo-rs's rules are not read.
+func sudoIsRS() bool {
+	for _, p := range []string{"/usr/bin/sudo", "/usr/bin/sudo-rs", "/usr/lib/cargo/bin/sudo"} {
+		out, err := exec.Command(p, "-V").CombinedOutput()
+		if err == nil && strings.HasPrefix(string(out), "sudo-rs") {
+			return true
+		}
+	}
+	return false
+}
+
+// originalVisudo is the visudo of the original sudo, which the rules here
+// are written for: where sudo-rs is the default (Ubuntu 26.04), plain visudo
+// is sudo-rs's, which refuses settings such as !authenticate.
+func originalVisudo(t *testing.T) string {
+	t.Helper()
+	for _, p := range []string{"/usr/sbin/visudo.ws", "/usr/bin/visudo.ws", "/usr/sbin/visudo", "/usr/bin/visudo"} {
+		out, err := exec.Command(p, "-V").CombinedOutput()
+		if err == nil && strings.HasPrefix(string(out), "visudo version") {
+			t.Logf("visudo: %s", p)
+			return p
+		}
+	}
+	t.Skip("no visudo of the original sudo here")
+	return ""
 }
 
 // usrLocalOpenHere is true when the result's only reason is a /usr/local
