@@ -347,3 +347,40 @@ func TestAnswerOutputInvalidAndReplacementInTheValue(t *testing.T) {
 		t.Errorf("cut: %q", got)
 	}
 }
+
+// A value holding a truncated UTF-8 sequence, written by a decoder that
+// makes each maximal ill-formed subpart one U+FFFD (.NET, Python, Rust,
+// browsers), or by one that makes each invalid byte one (Go): found
+// either way, complete and cut at every byte.
+func TestAnswerOutputTruncatedSequenceInTheValue(t *testing.T) {
+	fffd := string(utf8.RuneError)
+	for _, c := range []struct{ value, written string }{
+		{"key-\xe2\x82-s3cret", "key-" + fffd + "-s3cret"},
+		{"key-\xe2\x82-s3cret", "key-" + fffd + fffd + "-s3cret"},
+		{"key-\xe2\x82-s3cret", "key-\xe2\x82-s3cret"},
+		{"\xf0\x90\x80key-s3cret", fffd + "key-s3cret"},
+		{"\xf0\x90\x80key-s3cret", "\xf0\x90\x80key-s3cret"},
+		// Both: a truncated sequence and lone invalid bytes.
+		{"\xffkey-\xe2\x82-s\x80cret", fffd + "key-" + fffd + "-s" + fffd + "cret"},
+		{"\xffkey-\xe2\x82-s\x80cret", "\xfekey-\xff\xff-s\xffcret"},
+		// A U+FFFD, then text, then a truncated sequence, back to back.
+		{fffd + "ab\xc3", fffd + "ab" + fffd},
+		{fffd + "ab\xc3", "\xffab\xc3"},
+	} {
+		set := redact.NewSet([]byte(c.value))
+		capture := "log: " + c.written
+		got, n, _ := answerOutput(set, []byte(capture), true)
+		if string(got) != "log: "+redact.Mark || n != 1 {
+			t.Errorf("value %q, capture %q: %q, %d", c.value, capture, got, n)
+		}
+		for cut := len("log: ") + 1; cut < len(capture); cut++ {
+			// Nothing of the value, marked or withheld (a cut can end in
+			// a sequence that converts to a whole form).
+			got, _, _ = answerOutput(set, []byte(capture[:cut]), false)
+			if g := string(got); g != "log: " && g != "log: "+redact.Mark {
+				t.Errorf("value %q, capture %q cut at %d: %q", c.value, capture, cut, got)
+			}
+		}
+		set.Clear()
+	}
+}

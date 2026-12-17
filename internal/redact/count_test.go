@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -147,22 +149,57 @@ func TestSpans(t *testing.T) {
 	}
 }
 
-// A value that is not UTF-8 has, whatever the Go version, its form with
-// each invalid byte as U+FFFD, and its JSON forms with U+FFFD both as
-// the character and as the escape.
+// A value that is not UTF-8 has, on every Go version, its bytes with the
+// invalid ones as U+FFFD, one per byte and one per maximal ill-formed
+// subpart, and JSON forms with U+FFFD and invalid parts each as the
+// character or the escape.
 func TestFormsOfAnInvalidValue(t *testing.T) {
-	value := []byte("\x80key-\xffЀ")
 	fffd := "\uFFFD"
-	have := map[string]bool{}
-	for _, f := range Forms(value) {
-		have[string(f)] = true
-	}
-	for _, want := range []string{
-		fffd + "key-" + fffd + "Ѐ",
-		"\\uFFFDkey-\\uFFFDЀ",
+	for _, c := range []struct {
+		value string
+		want  []string
+	}{
+		{"\x80key-\xffЀ", []string{fffd + "key-" + fffd + "Ѐ", "\\uFFFDkey-\\uFFFDЀ"}},
+		{"\x80key" + fffd + "more", []string{"\\uFFFDkey" + fffd + "more", fffd + "key" + fffd + "more"}},
+		// Maximal subparts: a truncated sequence is one U+FFFD.
+		{"key-\xe2\x82-s3cret", []string{"key-" + fffd + "-s3cret", "key-" + fffd + fffd + "-s3cret"}},
+		{"\xf0\x90\x80key-s3cret", []string{fffd + "key-s3cret", fffd + fffd + fffd + "key-s3cret"}},
+		{"\xe0\x80x", []string{fffd + fffd + "x"}}, // E0 80: two subparts (Table 3-7)
+		{"\xed\xa0\x80x", []string{fffd + fffd + fffd + "x"}},
 	} {
-		if !have[want] {
-			t.Errorf("no form %q in %q", want, Forms(value))
+		have := map[string]bool{}
+		for _, f := range Forms([]byte(c.value)) {
+			have[string(f)] = true
 		}
+		for _, w := range c.want {
+			if !have[w] {
+				t.Errorf("%q: no form %q in %q", c.value, w, Forms([]byte(c.value)))
+			}
+		}
+	}
+	// The whole set for a value holding an invalid byte and a U+FFFD, the
+	// same on Go 1.26 and 1.27.
+	var got []string
+	for _, f := range Forms([]byte("\x80key" + fffd + "more")) {
+		got = append(got, string(f))
+	}
+	sort.Strings(got)
+	want := []string{
+		"%80key%EF%BF%BDmore",
+		"806B6579EFBFBD6D6F7265",
+		"806b6579efbfbd6d6f7265",
+		"\\uFFFDkey\\uFFFDmore",
+		"\\uFFFDkey�more",
+		"\x80key�more",
+		"gGtlee+/vW1vcmU",
+		"gGtlee+/vW1vcmU=",
+		"gGtlee-_vW1vcmU",
+		"gGtlee-_vW1vcmU=",
+		"�key\\uFFFDmore",
+		"�key�more",
+	}
+	sort.Strings(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("the forms:\n%q\nwant\n%q", got, want)
 	}
 }

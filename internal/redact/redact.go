@@ -5,7 +5,13 @@
 // characters kept, hex digits in either case) and form encoding (`+` for
 // a space), and its JSON string escaping as Go's encoding/json writes it
 // (with and without its HTML escaping, with and without `\/`, and with
-// control characters as `\u00XX`), is replaced with [REDACTED]. The hex
+// control characters as `\u00XX`), is replaced with [REDACTED]. A U+FFFD
+// in a JSON form is matched written as the character and as the escape
+// `\uFFFD`. A value that is not UTF-8 also has its bytes with the invalid
+// ones as U+FFFD, one per invalid byte (Go's rule) and one per maximal
+// ill-formed subpart (Unicode's recommended practice), and the JSON forms
+// of each, an invalid part written either way; these are built here, not
+// by encoding/json, so they are the same on every Go version. The hex
 // digits of a percent escape and of a JSON `\uXXXX` escape match in either
 // case, digit by digit. It does not find other encodings: compressed or
 // encrypted bytes, base64 of a longer text holding the value at another
@@ -71,14 +77,26 @@ func formsOf(value []byte) []form {
 		}
 	}
 	plain(string(value))
-	// A value that is not UTF-8, with each invalid byte as U+FFFD (as
-	// utf8.DecodeRune reads it): what a program, or a reader of its
-	// output, often makes of it. Built here, not by a library, so it is
-	// the same whatever the Go version.
-	var valid []byte
+	// A value that is not UTF-8, with its invalid bytes as U+FFFD, as a
+	// program, or a reader of its output, often makes of it: one per
+	// invalid byte (Go's rule), and one per maximal ill-formed subpart
+	// (Unicode's recommended practice, used by .NET, Python, Rust and
+	// browsers). Built here, so the same on every Go version.
+	decodings := [][]token{tokens(value, false)}
+	defer func() {
+		for _, d := range decodings {
+			for _, t := range d {
+				clear(t.b)
+			}
+		}
+	}()
 	if !utf8.Valid(value) {
-		valid = validRunes(value)
-		plain(string(valid))
+		decodings = append(decodings, tokens(value, true))
+		for _, d := range decodings {
+			v := joinTokens(d)
+			plain(string(v))
+			clear(v)
+		}
 	}
 	plain(base64.StdEncoding.EncodeToString(value))
 	plain(base64.RawStdEncoding.EncodeToString(value))
@@ -87,9 +105,8 @@ func formsOf(value []byte) []form {
 	plain(hex.EncodeToString(value))
 	plain(strings.ToUpper(hex.EncodeToString(value)))
 	all = append(all, percent(value, false), percent(value, true))
-	all = append(all, jsonForms(value)...)
-	if valid != nil {
-		all = append(all, jsonForms(valid)...)
+	for _, d := range decodings {
+		all = append(all, jsonForms(d)...)
 	}
 	seen := map[string]bool{}
 	var out []form
@@ -134,49 +151,149 @@ func percent(value []byte, form_ bool) form {
 	return f
 }
 
-// validRunes is b with each byte utf8.DecodeRune reads as invalid
-// replaced with U+FFFD.
-func validRunes(b []byte) []byte {
-	var out []byte
-	for i := 0; i < len(b); {
-		c, w := utf8.DecodeRune(b[i:])
-		if c == utf8.RuneError && w == 1 {
-			out = utf8.AppendRune(out, utf8.RuneError)
-		} else {
-			out = append(out, b[i:i+w]...)
+// token is a part of a value: valid UTF-8 holding no U+FFFD (tokText),
+// a U+FFFD the value holds (tokFFFD), or invalid bytes that a decoder
+// writes as one U+FFFD (tokInvalid).
+type token struct {
+	kind int
+	b    []byte
+}
+
+const (
+	tokText = iota
+	tokFFFD
+	tokInvalid
+)
+
+// tokens splits value into tokens. Invalid bytes are one token each, as
+// utf8.DecodeRune reads them, or, when maximal, one token per maximal
+// ill-formed subpart (Unicode §3.9, "U+FFFD Substitution of Maximal
+// Subparts"): the longest start of a well-formed sequence (Table 3-7)
+// that does not finish, or a single byte that starts none.
+func tokens(value []byte, maximal bool) []token {
+	var out []token
+	add := func(kind int, b []byte) {
+		if k := len(out); kind == tokText && k > 0 && out[k-1].kind == tokText {
+			out[k-1].b = append(out[k-1].b, b...)
+			return
 		}
-		i += w
+		out = append(out, token{kind, append([]byte(nil), b...)})
+	}
+	for i := 0; i < len(value); {
+		c, w := utf8.DecodeRune(value[i:])
+		switch {
+		case c == utf8.RuneError && w == 1:
+			n := 1
+			if maximal {
+				n = illFormedSubpart(value[i:])
+			}
+			add(tokInvalid, value[i:i+n])
+			i += n
+		case c == utf8.RuneError:
+			add(tokFFFD, value[i:i+w])
+			i += w
+		default:
+			add(tokText, value[i:i+w])
+			i += w
+		}
 	}
 	return out
 }
 
-// jsonForms is value as a JSON string's contents (without its quotes):
-// as Go's encoding/json writes it, with and without its HTML escaping,
-// each with every U+FFFD written as the character and as the escape
-// `\uFFFD`. encoding/json writes an invalid byte one way or the other
-// depending on the Go version (1.26 the escape, 1.27 the character):
-// of all the forms, these alone come from a library that may change, and
-// both spellings are made so neither version misses one;
-// each also with every short escape (`\b`, `\f`, `\n`, `\r`, `\t`) written
-// `\u00XX`; and each of those with and without `/` written `\/`. The hex
-// digits of every `\uXXXX` match in either case.
-func jsonForms(value []byte) []form {
+// illFormedSubpart is the length of the maximal ill-formed subpart at
+// the start of b, which does not start a well-formed sequence: its lead
+// byte and the continuation bytes after it that Table 3-7 allows there,
+// or 1.
+func illFormedSubpart(b []byte) int {
+	lo, hi, need := byte(0x80), byte(0xBF), 0
+	switch c := b[0]; {
+	case c >= 0xC2 && c <= 0xDF:
+		need = 1
+	case c == 0xE0:
+		lo, need = 0xA0, 2
+	case c >= 0xE1 && c <= 0xEC, c == 0xEE, c == 0xEF:
+		need = 2
+	case c == 0xED:
+		hi, need = 0x9F, 2
+	case c == 0xF0:
+		lo, need = 0x90, 3
+	case c >= 0xF1 && c <= 0xF3:
+		need = 3
+	case c == 0xF4:
+		hi, need = 0x8F, 3
+	default:
+		return 1
+	}
+	n := 1
+	for ; n <= need && n < len(b); n++ {
+		if b[n] < lo || b[n] > hi {
+			break
+		}
+		lo, hi = 0x80, 0xBF
+	}
+	return n
+}
+
+// joinTokens is the tokens with each invalid token as U+FFFD.
+func joinTokens(ts []token) []byte {
+	var out []byte
+	for _, t := range ts {
+		if t.kind == tokInvalid {
+			out = utf8.AppendRune(out, utf8.RuneError)
+		} else {
+			out = append(out, t.b...)
+		}
+	}
+	return out
+}
+
+// jsonForms is the value split into tokens as a JSON string's contents
+// (without its quotes), joined here: its text as encoding/json writes it
+// (valid UTF-8, the same on every Go version), with and without HTML
+// escaping; each U+FFFD it holds, and each invalid token, written as the
+// character or as the escape `\uFFFD`, each kind either way (encoding/json
+// writes an invalid byte as the escape in Go 1.26 and as the character in
+// 1.27, and a U+FFFD as the character); and each of those through
+// jsonForm.
+func jsonForms(ts []token) []form {
 	var out []form
 	for _, html := range []bool{true, false} {
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		enc.SetEscapeHTML(html)
-		if err := enc.Encode(string(value)); err != nil {
+		text := make([]string, len(ts))
+		ok := true
+		for k, t := range ts {
+			if t.kind != tokText {
+				continue
+			}
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(html)
+			if err := enc.Encode(string(t.b)); err != nil {
+				ok = false
+				break
+			}
+			e := strings.TrimSuffix(buf.String(), "\n")
+			text[k] = strings.TrimSuffix(strings.TrimPrefix(e, `"`), `"`)
+		}
+		if !ok {
 			continue
 		}
-		enc0 := strings.TrimSuffix(buf.String(), "\n")
-		enc0 = strings.TrimSuffix(strings.TrimPrefix(enc0, `"`), `"`)
-		fffd := string(utf8.RuneError)
-		asChar := strings.ReplaceAll(strings.ReplaceAll(enc0, `\ufffd`, fffd), `\uFFFD`, fffd)
-		for _, s := range []string{enc0, asChar, strings.ReplaceAll(asChar, fffd, `\ufffd`)} {
-			for _, long := range []bool{false, true} {
-				for _, slash := range []bool{false, true} {
-					out = append(out, jsonForm(s, long, slash))
+		for _, escFFFD := range []bool{false, true} {
+			for _, escInvalid := range []bool{false, true} {
+				var sb strings.Builder
+				for k, t := range ts {
+					switch esc := (t.kind == tokFFFD && escFFFD) || (t.kind == tokInvalid && escInvalid); {
+					case t.kind == tokText:
+						sb.WriteString(text[k])
+					case esc:
+						sb.WriteString(`\ufffd`)
+					default:
+						sb.WriteRune(utf8.RuneError)
+					}
+				}
+				for _, long := range []bool{false, true} {
+					for _, slash := range []bool{false, true} {
+						out = append(out, jsonForm(sb.String(), long, slash))
+					}
 				}
 			}
 		}

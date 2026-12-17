@@ -403,8 +403,10 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 	if !complete {
 		u := unfinishedRune(raw)
 		hold = min(len(raw)-set.PartialTail(raw), u)
-		// The converted text before an unfinished character, which would
-		// otherwise end in a U+FFFD no form starts with.
+		// The converted text up to an unfinished sequence: converted, its
+		// bytes would be U+FFFD, though the program was writing a character
+		// the capture ends inside, so a form's start is looked for before
+		// it.
 		if len(rm.invalid) > 0 {
 			cu := u + 2*rm.invalidBefore(u)
 			if l := set.PartialTail(conv[:cu]); l > 0 {
