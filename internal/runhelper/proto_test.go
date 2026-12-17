@@ -211,10 +211,10 @@ func TestCheckStartCaps(t *testing.T) {
 		}
 		return s
 	}
-	ok("128 environment strings", func(m *Message) { m.Env = many(maxEnv) }, true)
-	ok("129 environment strings", func(m *Message) { m.Env = many(maxEnv + 1) }, false)
-	ok("an environment string at the cap", func(m *Message) { m.Env = []string{"A=" + strings.Repeat("x", maxEnvBytes+maxArgBytes-2)} }, true)
-	ok("an environment string over the cap", func(m *Message) { m.Env = []string{"A=" + strings.Repeat("x", maxEnvBytes+maxArgBytes-1)} }, false)
+	ok("128 environment strings", func(m *Message) { m.Env = many(128) }, true)
+	ok("129 environment strings", func(m *Message) { m.Env = many(129) }, false)
+	ok("an environment string at the cap", func(m *Message) { m.Env = []string{"A=" + strings.Repeat("x", 4161+131072-2)} }, true)
+	ok("an environment string over the cap", func(m *Message) { m.Env = []string{"A=" + strings.Repeat("x", 4161+131072-1)} }, false)
 	ok("an environment string with no name", func(m *Message) { m.Env = []string{"=x"} }, false)
 	ok("an environment string with a NUL", func(m *Message) { m.Env = []string{"A=b\x00"} }, false)
 	args := func(n int) []string {
@@ -224,10 +224,10 @@ func TestCheckStartCaps(t *testing.T) {
 		}
 		return s
 	}
-	ok("1024 arguments", func(m *Message) { m.Argv = args(maxArgv) }, true)
-	ok("1025 arguments", func(m *Message) { m.Argv = args(maxArgv + 1) }, false)
-	ok("an argument at the cap", func(m *Message) { m.Argv = []string{"/x", strings.Repeat("a", maxArgBytes)} }, true)
-	ok("an argument over the cap", func(m *Message) { m.Argv = []string{"/x", strings.Repeat("a", maxArgBytes+1)} }, false)
+	ok("1024 arguments", func(m *Message) { m.Argv = args(1024) }, true)
+	ok("1025 arguments", func(m *Message) { m.Argv = args(1025) }, false)
+	ok("an argument at the cap", func(m *Message) { m.Argv = []string{"/x", strings.Repeat("a", 131072)} }, true)
+	ok("an argument over the cap", func(m *Message) { m.Argv = []string{"/x", strings.Repeat("a", 131073)} }, false)
 	cwd := func(s string) func(*Message) { return func(m *Message) { m.Cwd = &s } }
 	long := "/" + strings.Repeat("a", 4095)
 	ok("a path of 4096 bytes", cwd(long), true)

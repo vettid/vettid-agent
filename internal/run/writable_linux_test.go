@@ -188,7 +188,16 @@ func TestFolderEntriesRoot(t *testing.T) {
 		t.Error("a link through a writable folder's link accepted")
 	}
 	_ = os.Remove(filepath.Join(d, "l5"))
+	// A link in the chain that another uid owns, in a folder that passes.
 	_ = os.Chmod(wf, 0o755)
+	_ = os.Symlink(good, filepath.Join(wf, "hop2"))
+	_ = os.Lchown(filepath.Join(wf, "hop2"), 12345, 0)
+	_ = os.Symlink(filepath.Join(wf, "hop2"), filepath.Join(d, "l6"))
+	if err := folderEntries(d); err == nil {
+		t.Error("a link in the chain owned by another uid accepted")
+	}
+	_ = os.Remove(filepath.Join(d, "l6"))
+	_ = os.Remove(filepath.Join(wf, "hop2"))
 	if err := folderEntries(d); err != nil {
 		t.Errorf("after the folder was made safe: %v", err)
 	}

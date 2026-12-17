@@ -136,7 +136,19 @@ func TestAwaitGoIsNotResetByOtherMessages(t *testing.T) {
 		}
 	}()
 	start := time.Now()
-	approved, gone := awaitGo(context.Background(), in, make(chan struct{}), "/x", 200*time.Millisecond)
+	type result struct{ approved, gone bool }
+	res := make(chan result, 1)
+	go func() {
+		a, g := awaitGo(context.Background(), in, make(chan struct{}), "/x", 200*time.Millisecond)
+		res <- result{a, g}
+	}()
+	var r result
+	select {
+	case r = <-res:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait was started again by each message and never ended")
+	}
+	approved, gone := r.approved, r.gone
 	if approved || gone {
 		t.Errorf("approved %v gone %v", approved, gone)
 	}
