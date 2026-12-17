@@ -33,6 +33,12 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
+// The check of the drop and the state's root, which tests replace.
+var (
+	wipeVerify    = verifyDropped
+	wipeStateRoot = stateRoot
+)
+
 func runStateWipe(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("state-wipe", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -51,16 +57,19 @@ func runStateWipe(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	uid, err := verifyDropped(*name)
+	uid, err := wipeVerify(*name)
 	if err != nil {
 		fmt.Fprintf(stderr, "vettid-agent state-wipe: %v\n", err)
 		return 1
 	}
-	res, err := wipeStateFolder(filepath.Join(stateRoot, *name), uid, *check)
+	res, err := wipeStateFolder(filepath.Join(wipeStateRoot, *name), uid, *check)
 	if err != nil {
 		var partial *wipePartialError
 		if errors.As(err, &partial) {
 			fmt.Fprintf(stderr, "vettid-agent state-wipe: PARTIAL: %v\n", err)
+			if partial.notDurable {
+				return wipeNotDurableExit
+			}
 			return wipePartialExit
 		}
 		fmt.Fprintf(stderr, "vettid-agent state-wipe: %v\n", err)

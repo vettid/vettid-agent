@@ -22,7 +22,10 @@ func TestClassifyHasTPM2(t *testing.T) {
 		{"yes, exit not 0", yes, 1, TPMUnreadable},
 		{"yes but a minus line", "yes\n+firmware\n-driver\n", 0, TPMUnreadable},
 		{"no", "no\n-firmware\n-driver\n-system\n-subsystem\n+libraries\n", 15, TPMNone},
-		{"no, bare", "no\n-firmware\n-driver\n", 3, TPMNone},
+		{"no, bare is cut short", "no\n-firmware\n-driver\n", 3, TPMUnreadable},
+		{"no, complete", "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n", 15, TPMNone},
+		{"no, with a device line after it", "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n+device /dev/tpm0\n", 15, TPMUnreadable},
+		{"partial, no firmware and no driver, with a device", "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n+device /dev/tpm0\n", 3, TPMUnreadable},
 		{"no but exit 0", "no\n-firmware\n-driver\n", 0, TPMUnreadable},
 		{"no with a driver", "no\n-firmware\n+driver\n", 1, TPMUnreadable},
 		{"no with no lines", "no\n", 1, TPMUnreadable},
@@ -38,7 +41,7 @@ func TestClassifyHasTPM2(t *testing.T) {
 		{"all found, nothing missing, yet partial", "partial\n+firmware\n+driver\n+system\n+subsystem\n+libraries\n+device\n", 1, TPMUnreadable},
 		{"measured: Ubuntu 26.04, systemd 259, a VM with no TPM, with the libraries' names", "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n  +libtss2-esys.so.0\n  +libtss2-rc.so.0\n  +libtss2-mu.so.0\n", 3, TPMNone},
 		{"measured: Ubuntu 24.04, systemd 255, the kernel's vtpm proxy with swtpm", "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1, TPMTrial},
-		{"partial, no firmware and no driver", "partial\n-firmware\n-driver\n", 3, TPMNone},
+		{"partial, no firmware and no driver, cut short", "partial\n-firmware\n-driver\n", 3, TPMUnreadable},
 		{"measured: Ubuntu 24.04, systemd 255, a VM with no TPM", "partial\n-firmware\n-driver\n+system\n+subsystem\n-libraries\n", 19, TPMNone},
 		{"partial, exit 0", "partial\n+firmware\n+driver\n-libraries\n+system\n", 0, TPMUnreadable},
 		{"partial, libraries line missing", "partial\n+firmware\n+driver\n+system\n", 1, TPMUnreadable},
@@ -46,10 +49,10 @@ func TestClassifyHasTPM2(t *testing.T) {
 		{"yes with no lines (cut short)", "yes\n", 0, TPMUnreadable},
 		{"yes without the libraries line", "yes\n+firmware\n+driver\n+system\n+subsystem\n", 0, TPMUnreadable},
 		{"yes without the driver line", "yes\n+firmware\n+system\n+libraries\n", 0, TPMUnreadable},
-		{"yes, complete", "yes\n+firmware\n+driver\n+system\n+libraries\n", 0, TPMUsable},
+		{"yes without the subsystem line", "yes\n+firmware\n+driver\n+system\n+libraries\n", 0, TPMUnreadable},
 		{"both + and - for one name", "yes\n+firmware\n-firmware\n+driver\n+system\n+libraries\n", 0, TPMUnreadable},
 		{"the same line twice", "partial\n+firmware\n+firmware\n-driver\n+system\n+libraries\n", 2, TPMUnreadable},
-		{"no, but firmware found", "no\n+firmware\n-driver\n", 3, TPMUnreadable},
+		{"no, but firmware found", "no\n+firmware\n-driver\n-system\n-subsystem\n-libraries\n", 15, TPMUnreadable},
 		{"no, with no lines", "no\n", 3, TPMUnreadable},
 		{"no, driver line missing", "no\n-firmware\n", 3, TPMUnreadable},
 		{"empty", "", 1, TPMUnreadable},
@@ -161,5 +164,33 @@ func TestClassifyHasTPM2Cap(t *testing.T) {
 	}
 	if got := ClassifyHasTPM2(long[:200], 3); got == TPMUnreadable {
 		t.Log("a short one is read:", got)
+	}
+}
+
+// A report cut short at any line is not read, whatever its first line says:
+// each full report, with each of its lines taken out in turn.
+func TestClassifyHasTPM2CutShortAtEachLine(t *testing.T) {
+	reports := map[string]struct {
+		lines []string
+		exit  int
+		want  Kind
+	}{
+		"yes":                {[]string{"yes", "+firmware", "+driver", "+system", "+subsystem", "+libraries"}, 0, TPMUsable},
+		"no":                 {[]string{"no", "-firmware", "-driver", "-system", "-subsystem", "-libraries"}, 15, TPMNone},
+		"partial, none":      {[]string{"partial", "-firmware", "-driver", "+system", "+subsystem", "+libraries"}, 3, TPMNone},
+		"partial, trial":     {[]string{"partial", "-firmware", "+driver", "+system", "+subsystem", "+libraries"}, 1, TPMTrial},
+		"partial, libraries": {[]string{"partial", "+firmware", "+driver", "+system", "+subsystem", "-libraries"}, 8, TPMNoLibraries},
+		"partial, firmware":  {[]string{"partial", "+firmware", "-driver", "+system", "+subsystem", "+libraries"}, 2, TPMUnusable},
+	}
+	for name, r := range reports {
+		if got := ClassifyHasTPM2(strings.Join(r.lines, "\n")+"\n", r.exit); got != r.want {
+			t.Errorf("%s: the full report is %v, want %v", name, got, r.want)
+		}
+		for i := 1; i < len(r.lines); i++ {
+			cut := append(append([]string{}, r.lines[:i]...), r.lines[i+1:]...)
+			if got := ClassifyHasTPM2(strings.Join(cut, "\n")+"\n", r.exit); got != TPMUnreadable {
+				t.Errorf("%s without %q: %v", name, r.lines[i], got)
+			}
+		}
 	}
 }

@@ -86,15 +86,27 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 	}
 	fw, drv, sys, lib := found["firmware"], found["driver"], found["system"], found["libraries"]
 	switch first {
+	case "yes", "no", "partial":
+	default:
+		return TPMUnreadable
+	}
+	// Every report has all of these lines: one that lacks any is cut short,
+	// whatever its first line says (chosen; not in the spec). The device
+	// line is newer than the others and is not required.
+	for _, name := range []string{"firmware", "driver", "system", "subsystem", "libraries"} {
+		if found[name] == 0 {
+			return TPMUnreadable
+		}
+	}
+	// No firmware and no driver is no TPM, and a device after that
+	// contradicts it.
+	if fw == '-' && drv == '-' && found["device"] == '+' {
+		return TPMUnreadable
+	}
+	switch first {
 	case "yes":
 		if exit != 0 {
 			return TPMUnreadable
-		}
-		// A report that lacks a line it always has is cut short.
-		for _, name := range []string{"firmware", "driver", "system", "libraries"} {
-			if found[name] == 0 {
-				return TPMUnreadable
-			}
 		}
 		for _, name := range []string{"firmware", "driver", "system", "libraries", "subsystem", "device"} {
 			if found[name] == '-' {
@@ -107,17 +119,12 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 			return TPMUnreadable
 		}
 		return TPMNone
-	case "partial":
-		if exit == 0 {
-			return TPMUnreadable
-		}
-	default:
-		return TPMUnreadable
 	}
 	// partial
-	switch {
-	case drv == 0 || fw == 0:
+	if exit == 0 {
 		return TPMUnreadable
+	}
+	switch {
 	case drv == '-' && fw == '-':
 		// "partial" because only the system or its libraries are there:
 		// no TPM (measured: Ubuntu 24.04 in a VM with no TPM prints
@@ -131,9 +138,6 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 	// these two for firmware and driver together, and a trial seal could
 	// only fail here, which would let --no-tpm through on a computer with
 	// a TPM).
-	if lib == 0 || sys == 0 {
-		return TPMUnreadable
-	}
 	switch {
 	case lib == '-':
 		return TPMNoLibraries

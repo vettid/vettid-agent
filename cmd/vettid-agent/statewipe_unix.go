@@ -26,14 +26,23 @@ const (
 // whose outcome is not known (the program was killed, or timed out): some of
 // the state may be gone and some not. A refusal before anything was touched
 // is a plain error.
-type wipePartialError struct{ err error }
+type wipePartialError struct {
+	err error
+	// notDurable: every file is removed and only the folder's sync failed,
+	// so the removal may not survive a crash.
+	notDurable bool
+}
 
 func (e *wipePartialError) Error() string { return e.err.Error() }
 func (e *wipePartialError) Unwrap() error { return e.err }
 
 // wipePartialExit is state-wipe's exit code for a partial or unknown erase;
-// 1 is a refusal that touched nothing.
-const wipePartialExit = 3
+// 1 is a refusal that touched nothing. wipeNotDurableExit is its code for
+// the files removed and the folder's sync failed.
+const (
+	wipePartialExit    = 3
+	wipeNotDurableExit = 4
+)
 
 // The overwrite and the removal; tests replace them to make a failure part
 // way through.
@@ -127,11 +136,19 @@ func wipeStateFolder(dir string, uid uint32, check bool) (string, error) {
 			return "", fmt.Errorf("%s is not owned by this account: refused, and nothing was changed", shown(n))
 		}
 	}
-	if len(files) == 0 {
-		return wipeNone, nil
-	}
 	if check {
+		if len(files) == 0 {
+			return wipeNone, nil
+		}
 		return wipePresent, nil
+	}
+	if len(files) == 0 {
+		// Nothing is left, but a retry after a failed sync must sync before
+		// it says so: the earlier removal may not be durable yet.
+		if err := wipeSync(df); err != nil {
+			return "", &wipePartialError{err: fmt.Errorf("the state folder could not be synced, so the removal may not be durable: %w", err), notDurable: true}
+		}
+		return wipeNone, nil
 	}
 	// From here on something may have been changed: a failure is partial,
 	// and says so by its type and exit code, so that a caller does not take
@@ -140,14 +157,14 @@ func wipeStateFolder(dir string, uid uint32, check bool) (string, error) {
 	// removal is what is certain.
 	for _, h := range files {
 		if err := wipeZero(h.f); err != nil {
-			return "", &wipePartialError{fmt.Errorf("%s could not be overwritten: %w", shown(h.name), err)}
+			return "", &wipePartialError{err: fmt.Errorf("%s could not be overwritten: %w", shown(h.name), err)}
 		}
 		if err := wipeUnlink(dfd, h.name, 0); err != nil {
-			return "", &wipePartialError{fmt.Errorf("%s could not be removed: %w", shown(h.name), err)}
+			return "", &wipePartialError{err: fmt.Errorf("%s could not be removed: %w", shown(h.name), err)}
 		}
 	}
 	if err := wipeSync(df); err != nil {
-		return "", &wipePartialError{fmt.Errorf("the state folder could not be synced, so the removal may not be durable: %w", err)}
+		return "", &wipePartialError{err: fmt.Errorf("the state folder could not be synced, so the removal may not be durable: %w", err), notDurable: true}
 	}
 	return wipeWiped, nil
 }
