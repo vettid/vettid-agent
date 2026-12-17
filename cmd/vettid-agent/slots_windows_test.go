@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -967,6 +968,16 @@ func TestRunOutput(t *testing.T) {
 	over := readOutput(big)
 	if len(over.b) != maxRunOutput || !over.truncated || big.Len() != 0 {
 		t.Errorf("an output past the bound: kept %d, truncated %v, %d left unread", len(over.b), over.truncated, big.Len())
+	}
+	// A read that fails, under the bound or past it, keeps what was read
+	// and says truncated.
+	failed := readOutput(io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errors.New("read failed"))))
+	if string(failed.b) != "partial" || !failed.truncated {
+		t.Errorf("a read that fails under the bound: %q %v", failed.b, failed.truncated)
+	}
+	failedPast := readOutput(io.MultiReader(bytes.NewReader(make([]byte, maxRunOutput)), iotest.ErrReader(errors.New("read failed"))))
+	if len(failedPast.b) != maxRunOutput || !failedPast.truncated {
+		t.Errorf("a read that fails at the bound: %d %v", len(failedPast.b), failedPast.truncated)
 	}
 
 	done := make(chan outputRead, 1)

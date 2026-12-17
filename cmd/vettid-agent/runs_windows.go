@@ -72,13 +72,14 @@ type runFiles struct {
 	Redact  redact.Set
 }
 
-// maxRunOutput bounds the output a run's outcome keeps (chosen); what
-// comes after it is read and dropped, so the program never blocks on a
-// full pipe.
+// maxRunOutput bounds what a run's outcome keeps of each of standard
+// output and standard error (AGENT-PLAN §4.9, "The output"); what comes
+// after it is read and dropped, so the program never blocks on a full
+// pipe.
 const maxRunOutput = 1 << 20
 
-// readerWait bounds the wait for the output's reader after Done: past it
-// the output pipe is closed under the reader (chosen).
+// readerWait bounds the wait for each output's reader after Done: past it
+// that pipe is closed under its reader (chosen).
 const readerWait = 5 * time.Second
 
 // waitStep is how often a run's wait looks at the service's stop and its
@@ -116,11 +117,11 @@ type runOutcome struct {
 	BecameLink bool
 	Tag        uint32
 	LinkErr    error
-	// Output is the program's standard output and error, at most
-	// maxRunOutput; Truncated says more was dropped, or the reader was
-	// cut off.
-	Output    []byte
-	Truncated bool
+	// Output is the program's standard output and ErrOutput its standard
+	// error, read apart, each at most maxRunOutput; Truncated says more of
+	// either was dropped, or a reader was cut off.
+	Output, ErrOutput []byte
+	Truncated         bool
 	// Outputs is what the copy-back made of each named output (read,
 	// checked and redacted), in the order named; nil when none was read,
 	// and FilesErr then says why when outputs were named.
@@ -279,13 +280,17 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 		o.Err = errors.Join(err, derr)
 		return o
 	}
-	defer r.Output.Close()
+	defer r.Stdout.Close()
+	defer r.Stderr.Close()
 	o.Started = true
 	if err := pr.lease.Started(r); err != nil {
 		ss.log.Warn("a run's start could not be marked", "slot", slot, "err", err)
 	}
-	read := make(chan outputRead, 1)
-	go func() { read <- readOutput(r.Output) }()
+	// Both read at once, from the start: a program that fills the pipe
+	// no one reads would block.
+	readOut, readErr := make(chan outputRead, 1), make(chan outputRead, 1)
+	go func() { readOut <- readOutput(r.Stdout) }()
+	go func() { readErr <- readOutput(r.Stderr) }()
 	o.apply(waitRun(ctx, ss.runCtx, r.Wait, waitStep, timeout))
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	if !o.Exited && res.Exited {
@@ -293,8 +298,11 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	}
 	o.LinkRead, o.BecameLink, o.Tag, o.LinkErr = res.LinkRead, res.BecameLink, res.Tag, res.LinkErr
 	o.Err = derr
-	rd := awaitOutput(read, func() { r.Output.Close() }, readerWait)
-	o.Output, o.Truncated = rd.b, rd.truncated
+	// The two waits run one after the other, so the second has had the
+	// first's time too: neither waits less than readerWait.
+	rd := awaitOutput(readOut, func() { r.Stdout.Close() }, readerWait)
+	re := awaitOutput(readErr, func() { r.Stderr.Close() }, readerWait)
+	o.Output, o.ErrOutput, o.Truncated = rd.b, re.b, rd.truncated || re.truncated
 	return o
 }
 
@@ -496,12 +504,16 @@ type outputRead struct {
 }
 
 // readOutput reads r to its end, keeping at most maxRunOutput: what comes
-// after it is read and dropped, and says truncated.
+// after it is read and dropped, and says truncated. A read that fails
+// before the end keeps what it read and says truncated too, so a cut
+// output is never taken for the whole of it.
 func readOutput(r io.Reader) outputRead {
 	var buf bytes.Buffer
-	_, _ = io.Copy(&buf, io.LimitReader(r, maxRunOutput))
-	n, _ := io.Copy(io.Discard, r)
-	return outputRead{buf.Bytes(), n > 0}
+	if _, err := io.Copy(&buf, io.LimitReader(r, maxRunOutput)); err != nil {
+		return outputRead{buf.Bytes(), true}
+	}
+	n, err := io.Copy(io.Discard, r)
+	return outputRead{buf.Bytes(), n > 0 || err != nil}
 }
 
 // awaitOutput waits up to wait for the reader's result (done); past it,
