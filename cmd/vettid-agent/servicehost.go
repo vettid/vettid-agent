@@ -366,6 +366,14 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 			_ = c.refuse(channel.ErrInUse)
 			return
 		}
+		// Read again once the place is held: the flag is set before the
+		// open session is ended, so a result that came between the first
+		// read and the claim is seen here, or its end reaches this session.
+		if h.MemberAdmin != nil && h.MemberAdmin() {
+			h.releaseSession(done)
+			_ = c.refuse(channel.ErrMemberIsAdmin)
+			return
+		}
 		// The stub's connection is closed before its place is given back:
 		// a pair or forget that ended it then runs with the stub gone.
 		defer h.releaseSession(done)

@@ -277,6 +277,28 @@ func TestSessionIsRefusedWhenTheFlagCameAfterAdmission(t *testing.T) {
 	}
 }
 
+// A result that makes the member an administrator between the first read and
+// the claim is seen by the read after the claim: the connection is refused
+// and the stub's place is given back.
+func TestSessionIsRefusedWhenTheFlagCameDuringTheClaim(t *testing.T) {
+	reads := 0
+	h := &serviceHost{MemberAdmin: func() bool { reads++; return reads > 1 }}
+	var refused error
+	accepted := false
+	c := &hostConn{op: channel.OpMCP,
+		accept: func() error { accepted = true; return errors.New("stop here") },
+		refuse: func(err error) error { refused = err; return nil },
+		close:  func() error { return nil },
+	}
+	h.handle(context.Background(), c)
+	if !errors.Is(refused, channel.ErrMemberIsAdmin) || accepted || reads != 2 {
+		t.Errorf("refused %v, accepted %v, reads %d", refused, accepted, reads)
+	}
+	if h.mcpActive {
+		t.Error("the stub's place was not given back")
+	}
+}
+
 // While the build has no policy checker the refusal says so (a minute's
 // wait does not change it); any other not-checked result says to try again.
 func TestNotCheckedTextWhenThereIsNoChecker(t *testing.T) {
