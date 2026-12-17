@@ -309,6 +309,18 @@ jobs:
           for t in TestRootRealSystemDecisions TestRootRealDoas TestRootProbeActsAsTheMember TestRootProbeThreadIsDiscarded TestRootDropTicketOnTheRealFolder TestRootDropTicketRemovesARealSudoTicket; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/admincheck-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The PAM walk of the administrator check compared with the system's
+      # own libpam (AGENT-LINUX-RUNTIME §11.1): random stacks and line forms,
+      # read by libpam through pam_start_confdir and by the walk; any stack
+      # libpam lets through that the walk calls clear fails the step. A
+      # fixed seed and count here; larger runs are made before a push.
+      - name: PAM walk against libpam
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          sudo apt-get install -y --no-install-recommends libpam0g-dev
+          CGO_ENABLED=1 go test -tags pamlib -run '^TestWalkAgreesWithLibpam$' -count=1 -v ./internal/admincheck | tee "$RUNNER_TEMP/pamcmp.txt"
+          grep -q -- "--- PASS: TestWalkAgreesWithLibpam " "$RUNNER_TEMP/pamcmp.txt" || { echo "::error::TestWalkAgreesWithLibpam did not pass"; exit 1; }
       # The connector service on Linux as root (AGENT-PLAN A5.6): the real
       # units of install.ConnectorServiceText on a throwaway pairing, its
       # accounts and its configuration, removed in cleanup. The step fails
