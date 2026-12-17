@@ -309,6 +309,9 @@ func install(t *testing.T, m *mgr.Mgr) *installed {
 	}
 	// The agent folder: administrators and SYSTEM change it, Users read
 	// it, and the service's account may also make its state folder in it.
+	// The VettID folder above it as install makes it: administrators and
+	// SYSTEM change it, Users read it.
+	setSecurity(t, filepath.Dir(agentDir), "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)")
 	setSecurity(t, agentDir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;;0x1200ad;;;"+in.sid+")")
 	if err := os.WriteFile(cfg, []byte(fmt.Sprintf(`{"pipe":%q,"member":%q,"idle_stop_seconds":10}`, pipe, in.member.sid.String())), 0o644); err != nil {
 		t.Fatal(err)

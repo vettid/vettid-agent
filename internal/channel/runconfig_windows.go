@@ -85,8 +85,9 @@ const MaxRunConfig = 1 << 20
 // service can read it. It must be one JSON object, with no field it does
 // not know, so a mistyped name is not quietly ignored. A missing file is
 // no run path and no variables (as an install from before it), but only
-// once its folder is one only an administrator or the service can change:
-// otherwise it could have been removed. Its errors
+// once its folder and the one above it are ones only an administrator
+// can change (a pairing's service may make its state folder in the agent
+// folder): otherwise it could have been removed. Its errors
 // never hold a value.
 func ReadRunConfig(n string) (RunConfig, error) {
 	path, err := RunConfigPath(n)
@@ -106,10 +107,16 @@ func readRunConfigAt(path string, svc *windows.SID) (RunConfig, error) {
 	})
 	if errors.Is(err, errFileMissing) {
 		// Missing, so no run path and no variables, only if no one but an
-		// administrator or the service could have removed it: its folder,
-		// the shared agent folder, is checked as install made it.
-		if err := adminOnlyFolder(filepath.Dir(path), svc); err != nil {
-			return RunConfig{}, fmt.Errorf("%w: %s is missing, and its folder %v", ErrRunConfig, path, err)
+		// administrator could have removed it: the agent folder, and the
+		// VettID folder above it, are checked as install checks them.
+		agent := filepath.Dir(path)
+		for _, d := range []struct {
+			path  string
+			agent bool
+		}{{filepath.Dir(agent), false}, {agent, true}} {
+			if err := sharedFolder(d.path, d.agent); err != nil {
+				return RunConfig{}, fmt.Errorf("%w: %s is missing, and the folder %s %v", ErrRunConfig, path, d.path, err)
+			}
 		}
 		return RunConfig{}, nil
 	}
@@ -156,18 +163,11 @@ func onlyReaders(sd *windows.SECURITY_DESCRIPTOR, svc *windows.SID) error {
 	return nil
 }
 
-// folderChangeRights are the rights over a folder that would let their
-// holder add, remove or replace what is in it, or change its access.
-const folderChangeRights = configChangeRights | fileDeleteChild
-
-// fileDeleteChild is FILE_DELETE_CHILD, which x/sys/windows does not name.
-const fileDeleteChild = 0x40
-
-// adminOnlyFolder checks the folder at path, opened without following a
-// link: a plain folder that no one but Administrators, SYSTEM,
-// TrustedInstaller and svc (which makes its state folder there) can
-// change, owned by one of those.
-func adminOnlyFolder(path string, svc *windows.SID) error {
+// sharedFolder checks the folder at path, opened without following a
+// link: a plain folder that passes admincheck.SharedFolder (agent: the
+// agent folder, where any single pairing's service may make its state
+// folder).
+func sharedFolder(path string, agent bool) error {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return errors.New("is not a valid path")
@@ -190,7 +190,7 @@ func adminOnlyFolder(path string, svc *windows.SID) error {
 	if err != nil {
 		return fmt.Errorf("its access can't be read: %v", err)
 	}
-	if err := admincheck.AdminOnlyAllowing(sd, folderChangeRights, func(s *windows.SID) bool { return s.Equals(svc) }); err != nil {
+	if err := admincheck.SharedFolder(sd, agent); err != nil {
 		return fmt.Errorf("is not one only an administrator can change: %v", err)
 	}
 	return nil

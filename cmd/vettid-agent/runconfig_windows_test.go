@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/mcp"
 	runs "github.com/vettid/vettid-agent/internal/run"
 )
 
@@ -265,6 +267,18 @@ func TestLoadRunSettings(t *testing.T) {
 		if strings.HasPrefix(s, "code ") || strings.Contains(s, "install --upgrade") || !strings.Contains(s, "An administrator") {
 			t.Errorf("code %d: %q", code, s)
 		}
+		// The member's answer for these codes doesn't send them to start
+		// the service or to an upgrade, which don't help.
+		e := noService(fmt.Errorf("dial: %w", &serviceRefusedError{code: code}))
+		if e.Text != mcp.TextRunSettingsRefused || strings.Contains(e.Text, "install --upgrade") || e.Code != mcp.CodeServiceNotRunning {
+			t.Errorf("code %d: the answer %+v", code, e)
+		}
+	}
+	if e := noService(&serviceRefusedError{code: 110}); e.Text != mcp.TextNoServiceWindows {
+		t.Errorf("code 110: the answer %+v", e)
+	}
+	if e := noService(errors.New("no channel")); e.Text != mcp.TextNoServiceWindows {
+		t.Errorf("no channel: the answer %+v", e)
 	}
 }
 

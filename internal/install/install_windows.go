@@ -113,11 +113,6 @@ const (
 	fileDeleteChild     = 0x40
 	fileWriteAttributes = 0x100
 	fileTraverse        = 0x20
-
-	// Access entry flags (winnt.h).
-	aceObjectInherit    = 0x1
-	aceContainerInherit = 0x2
-	aceInheritOnly      = 0x8
 )
 
 // configSDDL is the pairing's configuration file's access list:
@@ -444,56 +439,17 @@ func checkFolderHandle(h windows.Handle, agent bool) error {
 }
 
 // sharedFolderAccess is checkSharedFolder's check of the folder's
-// security descriptor.
+// security descriptor: admincheck.SharedFolder, which the service also
+// applies to the agent folder before it takes a missing run configuration
+// as none.
 func sharedFolderAccess(sd *windows.SECURITY_DESCRIPTOR, agent bool) error {
 	// A descriptor that can't be read was not checked: never the unsafe
 	// text, which tells an administrator to remove the folder.
-	unchecked := func(err error) error {
-		if errors.Is(err, admincheck.ErrUnreadable) {
-			return fmt.Errorf("%w: %w", errFolderUnchecked, err)
-		}
-		return err
+	err := admincheck.SharedFolder(sd, agent)
+	if errors.Is(err, admincheck.ErrUnreadable) {
+		return fmt.Errorf("%w: %w", errFolderUnchecked, err)
 	}
-	if !agent {
-		return unchecked(admincheck.AdminOnly(sd, folderChangeRights))
-	}
-	if err := admincheck.AdminOnly(sd, folderChangeRights&^fileAddSubdirectory); err != nil {
-		return unchecked(err)
-	}
-	if err := admincheck.AdminOnlyAllowing(sd, fileAddSubdirectory, singleService); err != nil {
-		return unchecked(err)
-	}
-	// A service's entry applies to the agent folder only: one that is
-	// inherited by what is made in it would give that service rights in
-	// other pairings' state folders and configuration files.
-	acl, _, err := sd.DACL()
-	if err != nil && !errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
-		return fmt.Errorf("%w: its access list can't be read: %w", errFolderUnchecked, err)
-	}
-	if acl == nil {
-		return errors.New("has no access list (anyone may change it)")
-	}
-	for i := uint32(0); i < uint32(acl.AceCount); i++ {
-		var ace *windows.ACCESS_ALLOWED_ACE
-		if err := windows.GetAce(acl, i, &ace); err != nil {
-			return fmt.Errorf("%w: its access list can't be read: %w", errFolderUnchecked, err)
-		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			continue
-		}
-		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if singleService(sid) && ace.Header.AceFlags&(aceObjectInherit|aceContainerInherit|aceInheritOnly) != 0 {
-			return fmt.Errorf("gives the service account %s rights that are inherited", sid)
-		}
-	}
-	return nil
-}
-
-// singleService reports whether s is one Windows service's own account
-// (NT SERVICE\<name>: S-1-5-80 and exactly five more sub-authorities).
-// ALL SERVICES (S-1-5-80-0) has another shape and is not one.
-func singleService(s *windows.SID) bool {
-	return s.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && s.SubAuthorityCount() == 6 && s.SubAuthority(0) == 80
+	return err
 }
 
 // step is one change Install makes, and how to undo it (nil: nothing).

@@ -99,7 +99,7 @@ func TestReadRunConfigAt(t *testing.T) {
 	svc := testServiceSID(t)
 	dir := t.TempDir()
 	_, err := readRunConfigAt(filepath.Join(dir, "none.run.json"), svc)
-	if !errors.Is(err, ErrRunConfig) || !strings.Contains(err.Error(), "is missing, and its folder") {
+	if !errors.Is(err, ErrRunConfig) || !strings.Contains(err.Error(), "is missing, and the folder") {
 		t.Fatalf("missing, in a folder this user can change: %v", err)
 	}
 	p := filepath.Join(dir, "work.run.json")
@@ -158,14 +158,26 @@ func TestMarshalRunConfigSize(t *testing.T) {
 	}
 }
 
-// adminFolder makes a folder owned by Administrators with the protected
-// list given (elevated only).
-func adminFolder(t *testing.T, dacl string) string {
+// sharedFolderDACL is the installer's list for the VettID folder.
+const sharedFolderDACL = "(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
+
+// adminFolder makes an agent folder owned by Administrators with the
+// protected list given, in a VettID folder with the list above it given
+// (elevated only).
+func adminFolder(t *testing.T, above, dacl string) string {
 	t.Helper()
-	d := filepath.Join(t.TempDir(), "agent")
-	if err := os.Mkdir(d, 0o755); err != nil {
+	v := filepath.Join(t.TempDir(), "VettID")
+	d := filepath.Join(v, "agent")
+	if err := os.MkdirAll(d, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	setFolderList(t, v, above)
+	setFolderList(t, d, dacl)
+	return d
+}
+
+func setFolderList(t *testing.T, d, dacl string) {
+	t.Helper()
 	sd, err := windows.SecurityDescriptorFromString("O:BAD:P" + dacl)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +192,6 @@ func adminFolder(t *testing.T, dacl string) string {
 		owner, nil, acl, nil); err != nil {
 		t.Fatal(err)
 	}
-	return d
 }
 
 // An administrator-owned file with the install's list is read; one the
@@ -209,14 +220,29 @@ func TestReadRunConfigAdminOnly(t *testing.T) {
 			t.Errorf("%s: %v", what, err)
 		}
 	}
-	// Missing: accepted in a folder as install makes it (the service may
-	// make its state folder there), refused where Users may add files.
-	good := adminFolder(t, "(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;;0x1200ad;;;"+svc.String()+")")
-	if c, err := readRunConfigAt(filepath.Join(good, "work.run.json"), svc); err != nil || c.Found || len(c.RunPath)+len(c.RunEnv) != 0 {
-		t.Fatalf("missing, in an administrator-only folder: %v (found %v)", err, c.Found)
-	}
-	open := adminFolder(t, "(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)")
-	if _, err := readRunConfigAt(filepath.Join(open, "work.run.json"), svc); !errors.Is(err, ErrRunConfig) {
-		t.Fatalf("missing, in a folder Users may change: %v", err)
+	// Missing: accepted in folders as install makes them, where this
+	// pairing's service and another's may each make a state folder;
+	// refused where Users may add files, where a service holds more than
+	// that, or where the folder above may be changed.
+	other := ServiceSID(ServiceName("other"))
+	for _, c := range []struct {
+		what, above, agent string
+		ok                 bool
+	}{
+		{"as install makes them, two pairings", sharedFolderDACL, sharedFolderDACL + "(A;;0x1200ad;;;" + svc.String() + ")(A;;0x1200ad;;;" + other + ")", true},
+		{"Users may add files", sharedFolderDACL, "(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)", false},
+		{"a service may add files", sharedFolderDACL, sharedFolderDACL + "(A;;0x1200af;;;" + other + ")", false},
+		{"this service may add files", sharedFolderDACL, sharedFolderDACL + "(A;;0x1200af;;;" + svc.String() + ")", false},
+		{"a service's entry is inherited", sharedFolderDACL, sharedFolderDACL + "(A;CI;0x1200ad;;;" + other + ")", false},
+		{"Users may change the folder above", "(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)", sharedFolderDACL, false},
+	} {
+		d := adminFolder(t, c.above, c.agent)
+		got, err := readRunConfigAt(filepath.Join(d, "work.run.json"), svc)
+		if c.ok && (err != nil || got.Found || len(got.RunPath)+len(got.RunEnv) != 0) {
+			t.Errorf("missing, %s: %v (found %v)", c.what, err, got.Found)
+		}
+		if !c.ok && !errors.Is(err, ErrRunConfig) {
+			t.Errorf("missing, %s: accepted (%v)", c.what, err)
+		}
 	}
 }

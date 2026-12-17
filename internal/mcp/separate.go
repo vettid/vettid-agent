@@ -18,6 +18,11 @@ const (
 	// when the channel is missing ("No service").
 	TextNoServiceWindows = "The connector service is not running. Start it from Services, or ask your administrator to run `vettid-agent install --upgrade`."
 	TextNoServicePOSIX   = "The connector service is not running. Tell your administrator."
+	// TextRunSettingsRefused: the stub, when the service refused to start
+	// on its run settings (its run configuration file, a run path folder
+	// or a run variable), which neither starting it again nor an upgrade
+	// fixes.
+	TextRunSettingsRefused = "The connector service is not running: it refused its run settings. Tell your administrator; the service's status says which and what to do."
 	// TextVersionsDiffer: the stub, when the service is another version.
 	TextVersionsDiffer = "The connector service and this program are different versions. Ask your administrator to run `vettid-agent install --upgrade`."
 	// TextSeparateAccountRequired: a run or proxy tool of the connector
@@ -74,6 +79,12 @@ func NoService() *request.Error {
 		return &request.Error{Code: CodeServiceNotRunning, Text: TextNoServiceWindows}
 	}
 	return &request.Error{Code: CodeServiceNotRunning, Text: TextNoServicePOSIX}
+}
+
+// RunSettingsRefused is the stub's answer to every tool when the service
+// refused to start on its run settings.
+func RunSettingsRefused() *request.Error {
+	return &request.Error{Code: CodeServiceNotRunning, Text: TextRunSettingsRefused}
 }
 
 // VersionsDiffer is the stub's answer to every tool when the service
