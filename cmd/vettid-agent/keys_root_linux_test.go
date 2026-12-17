@@ -812,4 +812,17 @@ func TestRootKeyLockExcludes(t *testing.T) {
 	if st, _ := os.Stat(target); st.Mode().Perm() != 0o644 {
 		t.Error("the link's target was changed")
 	}
+	// A configuration folder other accounts can write to: refused.
+	if err := os.Remove(filepath.Join(e.cfgDir, "lock")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.cfgDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.lock(e.name); err == nil {
+		t.Error("a lock in a folder others can write to was taken")
+	}
+	if _, err := os.Lstat(filepath.Join(e.cfgDir, "lock")); err == nil {
+		t.Error("the lock file was made there")
+	}
 }
