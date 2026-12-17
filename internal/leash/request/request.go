@@ -1001,6 +1001,15 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 	// what it keeps (a json.RawMessage field is a copy), so nothing of the
 	// result shares the body's memory.
 	defer clear(resp.Body) // a backstop, for a panic on the way
+	// A response has its request's type (VAULT-MESSAGING §8.1): any other
+	// is not this request's answer, whatever it says, and nothing of it is
+	// read, for every op.
+	if resp.Type != "agent.request" {
+		clear(resp.Body)
+		c.log.Warn("agent.request answered with another type", "op", e.op, "id", e.id)
+		c.finish(e, nil, ErrProtocol)
+		return false
+	}
 	if resp.OK {
 		res, err := parse(e, resp.Body)
 		clear(resp.Body)

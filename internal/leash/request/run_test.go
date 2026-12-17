@@ -123,6 +123,9 @@ func TestRunWithheldAskedAgain(t *testing.T) {
 			if !errors.Is(err, ErrWithheld) {
 				t.Errorf("twice without a value: %+v, %v", out, err)
 			}
+			if c := e.conn.copies(); len(c) != 2 || c[0].id == c[1].id {
+				t.Errorf("withheld every time: copies %v, want two requests", c)
+			}
 		})
 	}
 }
@@ -137,6 +140,15 @@ func TestRunAnswerChecked(t *testing.T) {
 		runBody(`null`),
 		runBody(`42`),
 		`not json`,
+		// A second value member, in any case: encoding/json would take the
+		// last, and the first is never copied.
+		runBody(`"` + stale + `","value":"` + secret + `"`),
+		runBody(`"` + stale + `","Value":"` + secret + `"`),
+		`{"VALUE":"` + stale + `","item_id":"` + itemID + `","field_id":"pw","value":"` + secret + `"}`,
+		// Over §10.7's 16,384 bytes, decoded.
+		runBody(`"` + strings.Repeat("a", MaxRunValue+1) + `"`),
+		runBody(`"` + strings.Repeat(`\u00e9`, MaxRunValue/2) + `a"`),
+		runBody("\"" + strings.Repeat("\xff", MaxRunValue/3+1) + "\""),
 	} {
 		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(body), nil }, nil)
 		out, err := e.c.Run(context.Background(), runReq())
@@ -214,6 +226,28 @@ func TestRunRequestChecked(t *testing.T) {
 		"env value":     func(r *RunRequest) { r.Env = map[string]string{"V": long} },
 		"env NUL":       func(r *RunRequest) { r.Env = map[string]string{"V": "\x00"} },
 		"33 env":        func(r *RunRequest) { r.Env = tooManyEnv },
+		// Invalid UTF-8: encoding/json would send U+FFFD, a string other
+		// than the one run.
+		"UTF-8 program": func(r *RunRequest) { r.Program = "C:\\a\xff.exe" },
+		"UTF-8 arg":     func(r *RunRequest) { r.Argv = []string{"git", "\xc3"} },
+		"UTF-8 cwd":     func(r *RunRequest) { r.Cwd = "/w\x80" },
+		"UTF-8 env":     func(r *RunRequest) { r.Env = map[string]string{"V": "\xed\xa0\x80"} },
+		// Absolute paths only (§10.11).
+		"bare program":     func(r *RunRequest) { r.Program = "git.exe" },
+		"relative program": func(r *RunRequest) { r.Program = `bin\git.exe` },
+		"drive-relative":   func(r *RunRequest) { r.Program = `C:git.exe` },
+		"UNC program":      func(r *RunRequest) { r.Program = `\\srv\share\git.exe` },
+		"// program":       func(r *RunRequest) { r.Program = "//srv/git" },
+		"/\\ program":      func(r *RunRequest) { r.Program = `/\srv` },
+		"root program":     func(r *RunRequest) { r.Program = "/" },
+		"drive program":    func(r *RunRequest) { r.Program = `C:\` },
+		"relative cwd":     func(r *RunRequest) { r.Cwd = "work" },
+		"UNC cwd":          func(r *RunRequest) { r.Cwd = `\\srv\share` },
+		"C:\\\\ cwd":       func(r *RunRequest) { r.Cwd = `C:\\x` },
+		"long program":     func(r *RunRequest) { r.Program = "/" + strings.Repeat("a", MaxPath) },
+		"control program":  func(r *RunRequest) { r.Program = "/usr/bin/git\t" },
+		"format cwd":       func(r *RunRequest) { r.Cwd = "/w\u202e" },
+		"separator cwd":    func(r *RunRequest) { r.Cwd = "/w\u2028" },
 	} {
 		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(runBody(`"` + secret + `"`)), nil }, nil)
 		r := runReq()
@@ -229,15 +263,119 @@ func TestRunRequestChecked(t *testing.T) {
 	}
 }
 
-// TestJSONStringBytes: the value is decoded exactly as encoding/json
+// TestRunLimitsAccepted pins §10.11's limits and accepts each at its
+// bound: 64 arguments, an argument of 4,096 bytes, 32,768 in all, 32
+// variables, values of 4,096 bytes, paths of 4,096 bytes, and the roots
+// as a cwd.
+func TestRunLimitsAccepted(t *testing.T) {
+	if MaxArgv != 64 || MaxArg != 4096 || MaxArgvTotal != 32768 || MaxRunEnv != 32 || MaxEnvValue != 4096 ||
+		MaxPath != 4096 || MaxRunValue != 16384 {
+		t.Fatal("a limit is not the spec's")
+	}
+	full := make([]string, 8)
+	for i := range full {
+		full[i] = strings.Repeat("a", MaxArg)
+	}
+	env := map[string]string{}
+	for i := range MaxRunEnv {
+		env[fmt.Sprintf("V%d", i)] = strings.Repeat("v", MaxEnvValue)
+	}
+	for name, mod := range map[string]func(*RunRequest){
+		"64 args":      func(r *RunRequest) { r.Argv = make([]string, MaxArgv) },
+		"argv total":   func(r *RunRequest) { r.Argv = full },
+		"32 env":       func(r *RunRequest) { r.Env = env },
+		"long program": func(r *RunRequest) { r.Program = "/" + strings.Repeat("a", MaxPath-1) },
+		"long cwd":     func(r *RunRequest) { r.Cwd = `D:/` + strings.Repeat("a", MaxPath-3) },
+		"POSIX":        func(r *RunRequest) { r.Program, r.Cwd = "/usr/bin/git", "/home/m/w" },
+		"root cwd":     func(r *RunRequest) { r.Cwd = "/" },
+		"drive cwd":    func(r *RunRequest) { r.Cwd = `c:\` },
+		"UTF-8":        func(r *RunRequest) { r.Argv, r.Cwd = []string{"git", "é€😀"}, `C:\Users\é` },
+	} {
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(runBody(`"` + secret + `"`)), nil }, nil)
+		r := runReq()
+		mod(&r)
+		out, err := e.c.Run(context.Background(), r)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		out.Result.Wipe()
+	}
+}
+
+// TestRunValueBounds: a value of exactly 16,384 bytes is taken; the
+// buffer it is decoded into is never moved, and one refused is zeroed.
+func TestRunValueBounds(t *testing.T) {
+	var bufs [][]byte
+	valueBuf = func(n int) []byte {
+		b := make([]byte, 0, n)
+		bufs = append(bufs, b[:n])
+		return b
+	}
+	t.Cleanup(func() { valueBuf = func(n int) []byte { return make([]byte, 0, n) } })
+	at := strings.Repeat("€", MaxRunValue/3) + "a"
+	for _, c := range []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{`"` + at + `"`, at, true},
+		{`"` + strings.Repeat(`\u20ac`, MaxRunValue/3) + `a"`, at, true},
+		{"\"" + strings.Repeat("\xff", MaxRunValue/3) + "a\"", strings.Repeat("\uFFFD", MaxRunValue/3) + "a", true},
+		{`"` + at + `b"`, "", false},
+		{`"` + at + strings.Repeat("b", 100) + `"`, "", false},
+		{`"` + at + `\ud83d\ude00"`, "", false},
+		{"\"" + strings.Repeat("\xff", MaxRunValue/3) + "\xff\"", "", false},
+		{`"` + strings.Repeat("a", 100) + `\x"`, "", false},
+	} {
+		bufs = nil
+		got, ok := decodeValue([]byte(c.raw))
+		if ok != c.ok || ok && string(got) != c.want {
+			t.Errorf("%.20q…: %v, %d bytes", c.raw, ok, len(got))
+		}
+		if len(bufs) != 1 {
+			t.Fatalf("%d buffers", len(bufs))
+		}
+		if ok && &got[:1][0] != &bufs[0][0] {
+			t.Errorf("%.20q…: the value moved out of its buffer", c.raw)
+		}
+		if !ok && !bytes.Equal(bufs[0], make([]byte, len(bufs[0]))) {
+			t.Errorf("%.20q…: the refused value's buffer was not zeroed", c.raw)
+		}
+		clear(got)
+	}
+}
+
+// TestAnswerTypeChecked: a response of another type is not the answer,
+// whatever it holds: no value is handed on, and its body is zeroed, for
+// a value and for a refusal.
+func TestAnswerTypeChecked(t *testing.T) {
+	for _, resp := range []*vaultconn.Response{
+		{Type: "item.run", OK: true, Body: json.RawMessage(runBody(`"` + secret + `"`))},
+		{Type: "", OK: true, Body: json.RawMessage(runBody(`"` + secret + `"`))},
+		{Type: "agent.request.x", ErrorCode: "forbidden"},
+	} {
+		body := resp.Body
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return resp, nil }, nil)
+		out, err := e.c.Run(context.Background(), runReq())
+		if !errors.Is(err, ErrProtocol) {
+			t.Errorf("type %q: %+v, %v", resp.Type, out, err)
+		}
+		if !bytes.Equal(body, make([]byte, len(body))) {
+			t.Errorf("type %q: the body was not zeroed", resp.Type)
+		}
+	}
+}
+
+// TestDecodeValue: the value is decoded exactly as encoding/json
 // decodes a string (escapes, surrogate pairs, a lone surrogate and
 // invalid UTF-8 as U+FFFD), and anything but one string is refused.
-func TestJSONStringBytes(t *testing.T) {
+func TestDecodeValue(t *testing.T) {
 	check := func(raw string) {
 		t.Helper()
 		var s string
 		jerr := json.Unmarshal([]byte(raw), &s)
-		got, ok := jsonStringBytes([]byte(raw))
+		got, ok := decodeValue([]byte(raw))
 		if (jerr == nil) != ok || ok && string(got) != s {
 			t.Fatalf("%q: got %q %v, encoding/json %q %v", raw, got, ok, s, jerr)
 		}
@@ -252,7 +390,7 @@ func TestJSONStringBytes(t *testing.T) {
 	}
 	// encoding/json leaves a string unchanged for null; a value is never
 	// null.
-	if _, ok := jsonStringBytes([]byte(`null`)); ok {
+	if _, ok := decodeValue([]byte(`null`)); ok {
 		t.Error("null taken for a string")
 	}
 	alphabet := []string{`\`, `"`, `u`, `d8`, `dc`, `3d`, `00`, `e9`, `n`, `/`, "\x80", "\xff", "\xc3", "\xa9", "\xed", "\xa0",

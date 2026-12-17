@@ -1,11 +1,13 @@
 package request
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -31,6 +33,11 @@ const (
 	MaxArgvTotal = 32768
 	MaxRunEnv    = 32
 	MaxEnvValue  = 4096
+	// MaxPath bounds a run's program and cwd (§10.11 "Program strings").
+	MaxPath = 4096
+	// MaxRunValue bounds the value an answer may carry: a field's value is
+	// at most 16,384 bytes (§10.7).
+	MaxRunValue = 16384
 )
 
 // runNameRE is the name rule's pattern (VAULT-MESSAGING §10.11 item.run).
@@ -68,22 +75,31 @@ func (r *RunRequest) check() *Error {
 		return badInput("item_id is not an item id")
 	case !fieldIDRE.MatchString(r.FieldID):
 		return badInput("field_id is not a field id")
-	case r.Program == "" || strings.ContainsRune(r.Program, 0):
-		return badInput("the program has no path")
 	case !sha256RE.MatchString(r.SHA256):
 		return badInput("the program's hash is not 64 lower-case hex digits")
 	case len(r.Argv) == 0 || len(r.Argv) > MaxArgv:
 		return badInput(fmt.Sprintf("argv must hold 1 to %d strings", MaxArgv))
-	case strings.ContainsRune(r.Cwd, 0):
-		return badInput("cwd holds a NUL character")
+	}
+	if what := pathProblem(r.Program, false); what != "" {
+		return badInput("the program " + what)
+	}
+	if r.Cwd != "" {
+		if what := pathProblem(r.Cwd, true); what != "" {
+			return badInput("cwd " + what)
+		}
 	}
 	total := 0
 	for _, a := range r.Argv {
-		if len(a) > MaxArg {
+		// Valid UTF-8, so the bytes measured are the bytes sent: encoding/json
+		// would send each invalid byte as U+FFFD, and the vault would
+		// approve a string other than the one run.
+		switch {
+		case len(a) > MaxArg:
 			return badInput(fmt.Sprintf("each argument must be at most %d bytes", MaxArg))
-		}
-		if strings.ContainsRune(a, 0) {
+		case strings.ContainsRune(a, 0):
 			return badInput("an argument holds a NUL character")
+		case !utf8.ValidString(a):
+			return badInput("an argument is not valid UTF-8")
 		}
 		total += len(a)
 	}
@@ -115,9 +131,51 @@ func (r *RunRequest) check() *Error {
 			return badInput(fmt.Sprintf("each env value must be at most %d bytes", MaxEnvValue))
 		case strings.ContainsRune(v, 0):
 			return badInput("an env value holds a NUL character")
+		case !utf8.ValidString(v):
+			return badInput("an env value is not valid UTF-8")
 		}
 	}
 	return nil
+}
+
+// pathProblem checks a run's program (root false) or cwd (root true)
+// against §10.11's "Program strings": valid UTF-8 of at most MaxPath
+// bytes, with no control, format (Cf) or line or paragraph separator
+// character, and absolute: "/" followed by a name (never "//"), or a
+// drive path "X:\\" or "X:/". A cwd may be the root itself. It returns
+// what is wrong, or "". The rest (a clean path, the "~" rule) is the
+// vault's to check, and the connector's resolution's.
+func pathProblem(p string, root bool) string {
+	switch {
+	case p == "":
+		return "has no path"
+	case len(p) > MaxPath:
+		return fmt.Sprintf("must be at most %d bytes", MaxPath)
+	case !utf8.ValidString(p):
+		return "is not valid UTF-8"
+	}
+	for _, c := range p {
+		if unicode.IsControl(c) || unicode.In(c, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return "holds a control, format or line-separator character"
+		}
+	}
+	sep := func(c byte) bool { return c == '/' || c == '\\' }
+	n := 0 // the root's length
+	switch {
+	case p[0] == '/':
+		n = 1
+	case len(p) >= 3 && ('A' <= p[0] && p[0] <= 'Z' || 'a' <= p[0] && p[0] <= 'z') && p[1] == ':' && sep(p[2]):
+		n = 3
+	default:
+		return "is not an absolute path"
+	}
+	switch {
+	case len(p) == n && !root:
+		return "is not an absolute path"
+	case len(p) > n && sep(p[n]):
+		return "is not an absolute path"
+	}
+	return ""
 }
 
 // Run asks the vault for the value of one field, for the run r describes
@@ -158,43 +216,161 @@ type RunValue struct {
 
 // parseRun reads item.run's answer {item_id, field_id, value}. A missing
 // `value` is the vault's cached copy (§8.2's backstop: errWithheld); a
-// value that is not a string, or an answer about another item or field,
-// is not an answer.
+// value that is not a string, a value over MaxRunValue bytes, a second
+// `value` member (in any case, as encoding/json would match it), or an
+// answer about another item or field, is not an answer. The value is
+// decoded straight from the body into one buffer of its own: no other
+// copy of it is made.
 func parseRun(e *entry, body json.RawMessage) (*Result, error) {
-	var b struct {
-		ItemID  string          `json:"item_id"`
-		FieldID string          `json:"field_id"`
-		Value   json.RawMessage `json:"value"`
-	}
-	err := json.Unmarshal(body, &b)
-	defer clear(b.Value) // a copy of part of the body
-	switch {
-	case err != nil || b.ItemID != e.itemID || b.FieldID != e.fieldID:
+	raw, n, ok := valueMember(body)
+	if !ok || n > 1 {
 		return nil, errParse
-	case b.Value == nil:
+	}
+	// encoding/json skips the value member here: only the ids are read.
+	var b struct {
+		ItemID  string `json:"item_id"`
+		FieldID string `json:"field_id"`
+	}
+	switch {
+	case json.Unmarshal(body, &b) != nil || b.ItemID != e.itemID || b.FieldID != e.fieldID:
+		return nil, errParse
+	case n == 0:
 		return nil, errWithheld
 	}
-	v, ok := jsonStringBytes(b.Value)
+	v, ok := decodeValue(raw)
 	if !ok {
-		clear(v)
 		return nil, errParse
 	}
 	return &Result{Op: OpRun, Run: &RunValue{ItemID: b.ItemID, FieldID: b.FieldID, Value: v}}, nil
 }
 
-// jsonStringBytes decodes the JSON string raw into a new byte slice,
-// never a Go string (which could not be zeroed), as encoding/json decodes
-// a string: escapes resolved, a lone surrogate escape and invalid UTF-8
-// each become U+FFFD. It reports false for anything but one string
-// (surrounding white space allowed).
-func jsonStringBytes(raw []byte) ([]byte, bool) {
+// valueMember finds the members of the JSON object body named "value"
+// in any case (encoding/json's match), without copying them: it returns
+// the last one's raw text, a part of body, and how many there are. It
+// reports false if body is not a JSON object.
+func valueMember(body []byte) (raw []byte, n int, ok bool) {
+	if !json.Valid(body) {
+		return nil, 0, false
+	}
+	s := trimSpace(body)
+	if len(s) == 0 || s[0] != '{' {
+		return nil, 0, false
+	}
+	key := make([]byte, 0, 64)
+	i := skipSpace(s, 1)
+	for i < len(s) && s[i] == '"' {
+		end := stringEnd(s, i)
+		// A key is not secret; one too long to be "value" is not decoded.
+		var keyOK bool
+		key, keyOK = key[:0], false
+		if end-i <= 64 {
+			key, keyOK = appendJSONString(key, s[i:end])
+		}
+		i = skipSpace(s, end)
+		i = skipSpace(s, i+1) // the colon
+		vEnd := valueEnd(s, i)
+		if keyOK && bytes.EqualFold(key, []byte("value")) {
+			raw, n = s[i:vEnd], n+1
+		}
+		i = skipSpace(s, vEnd)
+		if i < len(s) && s[i] == ',' {
+			i = skipSpace(s, i+1)
+		}
+	}
+	return raw, n, true
+}
+
+// The scanners below run on text json.Valid accepted.
+
+func skipSpace(s []byte, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// stringEnd returns the index just past the string that starts at s[i].
+func stringEnd(s []byte, i int) int {
+	for i++; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1
+		}
+	}
+	return len(s)
+}
+
+// valueEnd returns the index just past the value that starts at s[i].
+func valueEnd(s []byte, i int) int {
+	depth := 0
+	for i < len(s) {
+		switch c := s[i]; {
+		case c == '"':
+			i = stringEnd(s, i)
+			if depth == 0 {
+				return i
+			}
+			continue
+		case c == '{' || c == '[':
+			depth++
+		case c == '}' || c == ']':
+			if depth == 0 {
+				return i
+			}
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		case depth == 0 && (c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r'):
+			return i
+		}
+		i++
+	}
+	return i
+}
+
+// decodeValue decodes the JSON string raw into a new byte slice, never a
+// Go string (which could not be zeroed). The slice is allocated once, for
+// the most the value can take (MaxRunValue, and a rune more), so it is
+// never moved, leaving a copy behind; on any failure it is zeroed. It
+// reports false for anything but one string, and for a value over
+// MaxRunValue bytes.
+func decodeValue(raw []byte) ([]byte, bool) {
 	s := trimSpace(raw)
 	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
 		return nil, false
 	}
+	// Each byte of text decodes to at most 3 bytes (an invalid byte becomes
+	// U+FFFD).
+	out := valueBuf(min(3*len(s), MaxRunValue+utf8.UTFMax))
+	out, ok := appendJSONString(out, s)
+	if !ok {
+		clear(out[:cap(out)])
+		return nil, false
+	}
+	return out, true
+}
+
+// valueBuf allocates decodeValue's buffer (a test sees it through this).
+var valueBuf = func(n int) []byte { return make([]byte, 0, n) }
+
+// appendJSONString decodes the JSON string s (quotes included) onto out,
+// as encoding/json decodes a string: escapes resolved, a lone surrogate
+// escape and invalid UTF-8 each become U+FFFD. It stops, reporting false,
+// before out would pass MaxRunValue bytes, so it never grows past
+// MaxRunValue+utf8.UTFMax: within that capacity, out is never moved. It
+// reports false for anything but one string.
+func appendJSONString(out, s []byte) ([]byte, bool) {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return out, false
+	}
 	s = s[1 : len(s)-1]
-	out := make([]byte, 0, len(s))
 	for i := 0; i < len(s); {
+		if len(out) > MaxRunValue {
+			return out, false
+		}
 		c := s[i]
 		switch {
 		case c == '"' || c < 0x20:
@@ -253,7 +429,7 @@ func jsonStringBytes(raw []byte) ([]byte, bool) {
 			i += n
 		}
 	}
-	return out, true
+	return out, len(out) <= MaxRunValue
 }
 
 // lowSurrogate reads a `\uXXXX` escape at the start of s, if it is one.
