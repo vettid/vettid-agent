@@ -93,6 +93,11 @@ func TestRunStartRefusalCodes(t *testing.T) {
 	} {
 		h := testHelper(t)
 		h.cfg.Admin = func(uint32) AdminResult { return c.res }
+		// The step after the check stands in for everything a run makes:
+		// a run let through reaches it, and it refuses, so the test fails on
+		// the code rather than on a part of the run this helper leaves out.
+		var passed atomic.Bool
+		h.cfg.CorePattern = func() (string, error) { passed.Store(true); return "", errors.New("past the check") }
 		conn := serve(t, h)
 		id, _ := NewRunID()
 		m := goodStart()
@@ -108,6 +113,9 @@ func TestRunStartRefusalCodes(t *testing.T) {
 		if len(seen) != 3 || seen[0].Type != TypeAdmin || seen[0].Result != c.res.Result ||
 			seen[1].Type != TypeError || seen[1].ErrorCode() != c.code {
 			t.Errorf("%s: %+v", name, seen)
+		}
+		if passed.Load() {
+			t.Errorf("%s: the run went past the check", name)
 		}
 	}
 }
