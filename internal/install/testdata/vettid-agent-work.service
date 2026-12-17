@@ -1,0 +1,42 @@
+[Unit]
+Description=VettID agent connector (work)
+Requires=vettid-agent-work.socket vettid-runhelper-work.socket
+After=vettid-agent-work.socket vettid-runhelper-work.socket
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=vettid-c-HASH
+Group=vettid-c-HASH
+ExecStart=/usr/local/libexec/vettid-agent/vettid-agent service --name work
+StateDirectory=vettid-agent/work
+StateDirectoryMode=0700
+LoadCredentialEncrypted=vettid-work-data-key:/etc/vettid-agent/work/data-key.cred
+Restart=on-failure
+RestartSec=5
+UMask=0077
+SyslogIdentifier=vettid-agent-work
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitCORE=1
+KeyringMode=private
