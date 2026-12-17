@@ -43,6 +43,8 @@ func TestClassifyHasTPM2(t *testing.T) {
 		{"measured: Ubuntu 24.04, systemd 255, the kernel's vtpm proxy with swtpm", "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1, TPMTrial},
 		{"partial, no firmware and no driver, cut short", "partial\n-firmware\n-driver\n", 3, TPMUnreadable},
 		{"measured: Ubuntu 24.04, systemd 255, a VM with no TPM", "partial\n-firmware\n-driver\n+system\n+subsystem\n-libraries\n", 19, TPMNone},
+		{"partial, complete, exit 0", "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n", 0, TPMUnreadable},
+		{"partial, complete, exit 0, trial shape", "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 0, TPMUnreadable},
 		{"partial, exit 0", "partial\n+firmware\n+driver\n-libraries\n+system\n", 0, TPMUnreadable},
 		{"partial, libraries line missing", "partial\n+firmware\n+driver\n+system\n", 1, TPMUnreadable},
 		{"partial, driver line missing", "partial\n+firmware\n+system\n+libraries\n", 1, TPMUnreadable},
