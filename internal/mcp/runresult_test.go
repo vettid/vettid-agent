@@ -14,7 +14,8 @@ import (
 func TestRunResultNotShown(t *testing.T) {
 	v := []byte("run-S3cret-value")
 	out := resultOut(&request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testItem, FieldID: "pw", Value: v}})
-	if !out.isError || bytes.Contains(out.body, []byte("S3cret")) || !bytes.Contains(out.body, []byte(`"code":"run_not_started"`)) {
+	if !out.isError || bytes.Contains(out.body, []byte("S3cret")) || !bytes.Contains(out.body, []byte(`"code":"run_not_started"`)) ||
+		!bytes.Contains(out.body, []byte(`"message":"Your vault's answer came after this call ended, so nothing was run. Try again."`)) {
 		t.Errorf("answer %s (error %v)", out.body, out.isError)
 	}
 	if !bytes.Equal(v, make([]byte, len(v))) {
