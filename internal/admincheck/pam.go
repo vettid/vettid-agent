@@ -180,8 +180,45 @@ func parseControl(c string) (succ action, fail []action, ign action, err error) 
 	return succ, fail, ign, nil
 }
 
+// simpleLines says whether a file's lines are put together the same way by
+// libpam and by this reading: a "#" only as the first character that is not
+// a blank of a line, a backslash only directly before a newline and on a
+// line that is not a comment, and no control character but tab and newline
+// (libpam strips a comment anywhere in a line before it looks for a
+// trailing backslash, takes a backslash and blanks as a continuation, and
+// counts \r and \f as text). Any other file is not judged (chosen; not in
+// the spec: the stock files of Debian, Ubuntu, Fedora and Arch use a "#" only
+// at the start of a line, and no backslash).
+func simpleLines(text string) bool {
+	lines := strings.Split(text, "\n")
+	for n, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		comment := strings.HasPrefix(trimmed, "#")
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			switch {
+			case c == '\\':
+				if comment || i != len(line)-1 || n == len(lines)-1 {
+					return false
+				}
+			case c == '#':
+				if !comment {
+					return false
+				}
+			case c == '\t':
+			case c < 0x20 || c == 0x7f:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ParsePam reads the `auth` lines of one file.
 func ParsePam(text string) ([]PamLine, error) {
+	if !simpleLines(text) {
+		return nil, errPam
+	}
 	text = strings.ReplaceAll(text, "\\\n", " ")
 	var out []PamLine
 	for _, raw := range strings.Split(text, "\n") {
@@ -189,15 +226,15 @@ func ParsePam(text string) ([]PamLine, error) {
 		if l == "" || strings.HasPrefix(l, "#") {
 			continue
 		}
-		if strings.IndexByte(l, 0) >= 0 {
-			return nil, errPam
-		}
-		if rest, ok := strings.CutPrefix(l, "@include"); ok {
-			f := strings.Fields(rest)
-			if len(f) != 1 {
+		if strings.HasPrefix(strings.ToLower(l), "@include") {
+			// Debian's patch takes a whole first word "@include" (any
+			// case) and one name; "@includefoo" and the like are not the
+			// directive, and libpam would read them as a module line.
+			f := strings.Fields(l)
+			if !strings.EqualFold(f[0], "@include") || len(f) != 2 {
 				return nil, errPam
 			}
-			out = append(out, PamLine{Include: f[0], AtInclude: true})
+			out = append(out, PamLine{Include: f[1], AtInclude: true})
 			continue
 		}
 		f, err := splitPam(l)
@@ -243,8 +280,9 @@ func ParsePam(text string) ([]PamLine, error) {
 }
 
 // PamFiles finds a PAM service's text: /etc/pam.d/<name>, else
-// /usr/lib/pam.d, else /usr/share/pam.d (§11.1).
-type PamFiles func(name string) (text string, found bool, err error)
+// /usr/lib/pam.d, else /usr/share/pam.d (§11.1). etcOnly looks in
+// /etc/pam.d alone (Debian's @include opens a relative name only there).
+type PamFiles func(name string, etcOnly bool) (text string, found bool, err error)
 
 const maxPamDepth = 8
 
@@ -267,7 +305,7 @@ type pamBudget struct {
 
 // expand reads a service's lines with each include inlined (a substack's
 // lines kept as a unit).
-func expand(files PamFiles, name string, depth int, b *pamBudget) ([]PamLine, error) {
+func expand(files PamFiles, name string, etcOnly bool, depth int, b *pamBudget) ([]PamLine, error) {
 	if depth > maxPamDepth {
 		return nil, fmt.Errorf("PAM includes nest too deep")
 	}
@@ -277,7 +315,7 @@ func expand(files PamFiles, name string, depth int, b *pamBudget) ([]PamLine, er
 	if b.reads++; b.reads > maxPamReads {
 		return nil, errPamWork
 	}
-	text, found, err := files(name)
+	text, found, err := files(name, etcOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +338,7 @@ func expand(files PamFiles, name string, depth int, b *pamBudget) ([]PamLine, er
 		if l.AtInclude && !b.atInclude {
 			return nil, errPamAtInclude
 		}
-		sub, err := expand(files, l.Include, depth+1, b)
+		sub, err := expand(files, l.Include, l.AtInclude, depth+1, b)
 		if err != nil {
 			return nil, err
 		}
@@ -399,12 +437,12 @@ type wstate struct {
 // the stack of `other`, as Linux-PAM does.
 func WalkStack(files PamFiles, service string, rootokSucceeds, atInclude bool) (StackResult, error) {
 	b := &pamBudget{atInclude: atInclude}
-	lines, err := expand(files, service, 0, b)
+	lines, err := expand(files, service, false, 0, b)
 	if err != nil {
 		return StackResult{}, err
 	}
 	if len(lines) == 0 && service != "other" {
-		lines, err = expand(files, "other", 0, b)
+		lines, err = expand(files, "other", false, 0, b)
 		if err != nil {
 			return StackResult{}, err
 		}
@@ -481,7 +519,7 @@ func scanModules(lines []PamLine, res *StackResult) {
 				res.Unknown = l.Module
 			}
 		}
-		if strings.Contains(l.rawModule, "/") && !systemModuleDir(path.Dir(l.rawModule)) {
+		if strings.Contains(l.rawModule, "/") && (path.Clean(l.rawModule) != l.rawModule || !systemModuleDir(path.Dir(l.rawModule))) {
 			// A module outside the system's module folders is not one the
 			// code knows, whatever its name (§11.1).
 			if res.Unknown == "" {
@@ -498,7 +536,10 @@ func scanModules(lines []PamLine, res *StackResult) {
 		}
 		if l.Module == "pam_unix" {
 			for _, a := range l.Args {
-				if a == "nullok" || a == "nullok_secure" {
+				// Any argument that starts with "null" (nullok, nullok_secure,
+				// nullresetok, "[nullok]"...) counts, and so does one that
+				// has it after a bracket: not judged by its exact form.
+				if strings.HasPrefix(strings.TrimLeft(a, "[("), "null") {
 					res.Nullok = true
 				}
 			}
@@ -690,21 +731,18 @@ func (w *walker) run(lines []flatLine, rootokSucceeds bool) (map[outcome]bool, e
 	return finals, nil
 }
 
-// DebianLibpam says whether an os-release text names Debian or a
-// distribution made from it (ID or ID_LIKE): the libpam of those carries
-// Debian's patch for `@include`, which no other libpam knows (there the line
-// is one module that always fails). An unreadable or empty text says no.
+// DebianLibpam says whether an os-release text names Debian or Ubuntu in
+// ID: the libpam of those carries Debian's patch for `@include`, which no
+// other libpam knows (there the line is one module that always fails). ID
+// alone is read (chosen; not in the spec): a distribution that only names
+// debian in ID_LIKE may build its own libpam, and is not judged. An
+// unreadable or empty text says no.
 func DebianLibpam(osRelease string) bool {
 	for _, l := range strings.Split(osRelease, "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(l), "=")
-		if !ok || (k != "ID" && k != "ID_LIKE") {
-			continue
-		}
-		v = strings.Trim(v, "\"'")
-		for _, w := range strings.Fields(v) {
-			if w == "debian" || w == "ubuntu" {
-				return true
-			}
+		if ok && k == "ID" {
+			v = strings.Trim(v, "\"'")
+			return v == "debian" || v == "ubuntu"
 		}
 	}
 	return false

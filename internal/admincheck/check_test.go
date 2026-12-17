@@ -1131,7 +1131,7 @@ func TestPamIncludeWalkHasATotalWorkLimit(t *testing.T) {
 	}
 	files["l8"] = "auth required pam_deny.so\n"
 	reads := 0
-	f := func(name string) (string, bool, error) {
+	f := func(name string, _ bool) (string, bool, error) {
 		reads++
 		t, ok := files[name]
 		return t, ok, nil
@@ -1284,6 +1284,7 @@ func TestSudoersIncludeWalkHasATotalLimit(t *testing.T) {
 func TestAtIncludeNeedsADebianLibpam(t *testing.T) {
 	for name, release := range map[string]*fakeFile{
 		"debian": {data: "ID=debian\n"}, "fedora": {data: "ID=fedora\n"}, "unreadable": nil,
+		"derived only by ID_LIKE": {data: "ID=mint\nID_LIKE=debian\n"}, "empty": {data: ""},
 	} {
 		s := baseSys(t)
 		delete(s.files, "/etc/os-release")

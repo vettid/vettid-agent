@@ -830,8 +830,12 @@ func (k *checkRun) doasRules() {
 }
 
 func (k *checkRun) pamFiles() PamFiles {
-	return func(name string) (string, bool, error) {
-		for _, dir := range []string{"/etc/pam.d", "/usr/lib/pam.d", "/usr/share/pam.d"} {
+	return func(name string, etcOnly bool) (string, bool, error) {
+		dirs := []string{"/etc/pam.d", "/usr/lib/pam.d", "/usr/share/pam.d"}
+		if etcOnly {
+			dirs = dirs[:1]
+		}
+		for _, dir := range dirs {
 			b, ch, err := k.cf.Sys.Input(dir+"/"+name, maxInput)
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
@@ -849,7 +853,7 @@ func (k *checkRun) pamFiles() PamFiles {
 
 // atIncludeSupported says whether the libpam of this system knows
 // `@include`: by /etc/os-release (or /usr/lib/os-release) naming Debian or
-// Ubuntu in ID or ID_LIKE. A file that can't be read says no, and a stack
+// Ubuntu in ID. A file that can't be read says no, and a stack
 // that uses @include is then not judged.
 func (k *checkRun) atIncludeSupported() bool {
 	if k.atIncludeKnown {
@@ -889,14 +893,14 @@ func (k *checkRun) pam() {
 	}
 	for _, svc := range services {
 		top := svc
-		if _, found, err := files(svc); err != nil {
+		if _, found, err := files(svc, false); err != nil {
 			k.c.NotChecked(NUnreadable, "pam")
 			continue
 		} else if !found {
 			// A service with no file is judged by `other`; with none of
 			// that either there is no stack to count (chosen).
 			top = "other"
-			if _, found, err := files("other"); err != nil {
+			if _, found, err := files("other", false); err != nil {
 				k.c.NotChecked(NUnreadable, "pam")
 				continue
 			} else if !found {

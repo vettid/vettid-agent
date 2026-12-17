@@ -8,7 +8,7 @@ import (
 )
 
 func pamFiles(m map[string]string) PamFiles {
-	return func(name string) (string, bool, error) {
+	return func(name string, etcOnly bool) (string, bool, error) {
 		t, ok := m[name]
 		return t, ok, nil
 	}
@@ -231,7 +231,7 @@ func TestPamModuleClasses(t *testing.T) {
 func TestParsePamDetails(t *testing.T) {
 	// A continuation line, a comment, a quoted bracket value and "account"
 	// lines (not read).
-	lines, err := ParsePam("# c\nauth  required \\\n   pam_unix.so  nullok  # trailing?\naccount required pam_unix.so\nauth [success=1 default=ignore] /lib/security/pam_succeed_if.so user = \"a b\"\n")
+	lines, err := ParsePam("# c\nauth  required \\\n   pam_unix.so  nullok\naccount required pam_unix.so\nauth [success=1 default=ignore] /lib/security/pam_succeed_if.so user = \"a b\"\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestAtIncludeOnlyWhereLibpamKnowsIt(t *testing.T) {
 		t.Errorf("Debian: %v", err)
 	}
 	for text, want := range map[string]bool{
-		"ID=debian\n": true, "ID=ubuntu\n": true, "ID=ubuntu\nID_LIKE=debian\n": true, "ID=\"linuxmint\"\nID_LIKE=\"ubuntu debian\"\n": true,
+		"ID=debian\n": true, "ID=ubuntu\n": true, "ID=ubuntu\nID_LIKE=debian\n": true, "ID=\"linuxmint\"\nID_LIKE=\"ubuntu debian\"\n": false, "ID=\"debian\"\n": true,
 		"ID=fedora\n": false, "ID=arch\n": false, "": false, "ID=debianish\n": false, "NAME=debian\n": false,
 	} {
 		if got := DebianLibpam(text); got != want {
@@ -378,5 +378,83 @@ func TestModuleNameNeedsSo(t *testing.T) {
 	r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required pam_unix\n"}), "sudo", false, true)
 	if err == nil || r.Unknown == "" {
 		t.Errorf("a name without .so was judged: %+v %v", r, err)
+	}
+}
+
+// Lines libpam puts together differently from a plain reading are not
+// judged: a comment that ends in a backslash, a "#" after the start of a
+// line, a backslash followed by blanks, and \r or \f (AGENT-LINUX-RUNTIME
+// §11.1).
+func TestLinesLibpamAssemblesDifferentlyAreNotJudged(t *testing.T) {
+	for name, text := range map[string]string{
+		"comment ending in a backslash": "#auth sufficient pam_succeed_if.so uid >= 0 \\\nauth sufficient pam_permit.so\nauth required pam_unix.so\n",
+		"trailing comment, continued":   "auth optional pam_env.so # x \\\nauth sufficient pam_permit.so\nauth required pam_deny.so\n",
+		"backslash and a blank":         "auth optional pam_env.so \\ \nauth requisite pam_deny.so\nauth sufficient pam_permit.so\n",
+		"carriage return":               "\rauth requisite pam_deny.so\nauth sufficient pam_permit.so\n",
+		"form feed":                     "\fauth requisite pam_deny.so\nauth sufficient pam_permit.so\n",
+		"trailing comment":              "auth required pam_unix.so # x\n",
+		"backslash at the very end":     "auth required pam_unix.so \\",
+		"vertical tab":                  "auth\vrequired pam_unix.so\n",
+	} {
+		if _, err := WalkStack(pamFiles(map[string]string{"sudo": text}), "sudo", false, true); err == nil {
+			t.Errorf("%s: judged", name)
+		}
+	}
+	// What the stock files use stays judged: leading comments, tabs, a
+	// continuation with nothing after the backslash.
+	ok := "# c\n  # indented\nauth\trequired\tpam_unix.so \\\n  nullok\n"
+	if _, err := WalkStack(pamFiles(map[string]string{"sudo": ok}), "sudo", false, true); err != nil {
+		t.Errorf("%v", err)
+	}
+}
+
+// Debian's patch takes a whole first word @include, and opens a relative
+// name only as /etc/pam.d/<name>.
+func TestAtIncludeForms(t *testing.T) {
+	for _, text := range []string{"@includefoo\n", "@include\n", "@include a b\n", "@includecommon-auth\nauth required pam_deny.so\n"} {
+		files := map[string]string{"sudo": text, "foo": "auth required pam_deny.so\n", "common-auth": debianCommonAuth}
+		if _, err := WalkStack(pamFiles(files), "sudo", false, true); err == nil {
+			t.Errorf("%q: judged", text)
+		}
+	}
+	if _, err := WalkStack(pamFiles(map[string]string{"sudo": "@INCLUDE common-auth\n", "common-auth": debianCommonAuth}), "sudo", false, true); err != nil {
+		t.Errorf("any case: %v", err)
+	}
+	// The name is looked up in /etc/pam.d only.
+	var etc []bool
+	f := func(name string, etcOnly bool) (string, bool, error) {
+		etc = append(etc, etcOnly)
+		if name == "sudo" {
+			return "@include common-auth\nauth include other-file\n", true, nil
+		}
+		return "auth required pam_deny.so\n", true, nil
+	}
+	if _, err := WalkStack(f, "sudo", false, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(etc) != 3 || etc[0] || !etc[1] || etc[2] {
+		t.Errorf("lookups etc-only: %v", etc)
+	}
+}
+
+func TestModulePathMustBeClean(t *testing.T) {
+	for _, p := range []string{"/usr/lib/security/../../../tmp/pam_x.so", "/lib/security//pam_unix.so", "/lib/security/./pam_unix.so"} {
+		r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required " + p + "\n"}), "sudo", false, true)
+		if err == nil || r.Unknown == "" {
+			t.Errorf("%s: %+v %v", p, r, err)
+		}
+	}
+}
+
+func TestNullokForms(t *testing.T) {
+	for _, a := range []string{"nullok", "nullok_secure", "nullresetok", "[nullok]", "nullok=1"} {
+		r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required pam_unix.so " + a + "\n"}), "sudo", false, true)
+		if err != nil || !r.Nullok {
+			t.Errorf("%s: %+v %v", a, r, err)
+		}
+	}
+	r, _ := WalkStack(pamFiles(map[string]string{"sudo": "auth required pam_unix.so try_first_pass\n"}), "sudo", false, true)
+	if r.Nullok {
+		t.Error("nullok without an argument")
 	}
 }
