@@ -183,9 +183,12 @@ func (k *keyOps) pairLocked(n string, cfg keyConfig, restart bool, out io.Writer
 	return 0
 }
 
-// textWipePartial begins what is said of an erase that may have changed
-// some of the state: it says what may have happened, since a refusal that
-// touched nothing says so differently.
+// textWipeNotDurable is said when the state's files are removed and only the
+// folder's sync failed.
+// textOldKeyCopy is added where forget stops early and the old sealed key's
+// bytes were not overwritten.
+const textOldKeyCopy = "The old sealed key could not be overwritten (%v), so a copy of it may remain: remove any other copy of the old %s (a second hard link to it, or a backup)."
+
 const textWipeNotDurable = "the old state's files are removed, but the folder could not be synced, so the removal may not be durable (%v)."
 
 // textOldKeyKept ends forget when the old sealed key's bytes were not
@@ -193,6 +196,9 @@ const textWipeNotDurable = "the old state's files are removed, but the folder co
 // of the old key may remain under another name.
 const textOldKeyKept = "the state is deleted and a new placeholder key is in place, but the old sealed key could not be overwritten (%v), so a copy of it may remain. Remove any other copy of the old %s (a second hard link to it, or a backup), and the old key is gone."
 
+// textWipePartial begins what is said of an erase that may have changed
+// some of the state: it says what may have happened, since a refusal that
+// touched nothing says so differently.
 const textWipePartial = "the old state may be partly erased: some of it may be gone and some may remain (%v)."
 
 func (k *keyOps) forget(n string, out, errOut io.Writer) int {
@@ -230,6 +236,12 @@ func (k *keyOps) forget(n string, out, errOut io.Writer) int {
 	}
 	// What is said of the key, in the three ways it can end.
 	keySaid := "The key is replaced, so what is left of the state can't be opened."
+	oldCopy := ""
+	if sr.warn != nil {
+		oldCopy = " " + fmt.Sprintf(textOldKeyCopy, sr.warn, filepath.Join(k.configDir(n), protect.SealedCredFile))
+		// A copy of the old key may remain, so that is not true.
+		keySaid = "The key is replaced."
+	}
 	switch {
 	case sr.notDurable:
 		keySaid = sr.stop
@@ -247,17 +259,17 @@ func (k *keyOps) forget(n string, out, errOut io.Writer) int {
 		default:
 			what = fmt.Sprintf("the state could not be erased, and nothing of it was changed (%v).", werr)
 		}
-		return fail(what + " " + keySaid + " The connector stays stopped. Remove what is named, and run forget again.")
+		return fail(what + " " + keySaid + oldCopy + " The connector stays stopped. Remove what is named, and run forget again.")
 	}
 	switch {
 	case sr.notDurable:
-		return fail("the state is deleted. " + sr.stop + " The connector stays stopped; run forget again.")
+		return fail("the state is deleted. " + sr.stop + oldCopy + " The connector stays stopped; run forget again.")
 	case sr.stop != "":
 		return fail("the state is deleted, but the key could not be replaced, and the connector stays stopped: " + sr.stop)
 	}
 	k.resetFailed(n, out)
 	if err := k.systemctl("start", "--", socket); err != nil {
-		return fail(fmt.Sprintf("the pairing is forgotten, but the connector's channel could not be started: %v", err))
+		return fail(fmt.Sprintf("the pairing is forgotten, but the connector's channel could not be started: %v.%s", err, oldCopy))
 	}
 	if sr.warn != nil {
 		// The state is gone and a new placeholder is in place, but a copy of
@@ -316,7 +328,7 @@ func (k *keyOps) sealNew(n string, mode syscred.Mode) sealResult {
 		var se *protect.CredSealError
 		switch {
 		case errors.As(err, &nd):
-			return sealResult{notDurable: true, stop: fmt.Sprintf("The new key is in place, but its folder could not be synced, so the write may not be durable (%v).", nd.Err)}
+			return sealResult{notDurable: true, warn: warn, stop: fmt.Sprintf("The new key is in place, but its folder could not be synced, so the write may not be durable (%v).", nd.Err)}
 		case errors.As(err, &se):
 			if mode == syscred.ModeTPM {
 				return sealResult{stop: syscred.TextSealFailed(se.Text)}

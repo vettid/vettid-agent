@@ -735,3 +735,54 @@ func TestPairRestartDeletedOnlyWhenSomethingWas(t *testing.T) {
 		}
 	}
 }
+
+// The old-copy warning is in every ending of forget that follows a seal that
+// could not overwrite the old key, and "can't be opened" is not said then.
+func TestForgetOldCopyWarningOnEveryEnding(t *testing.T) {
+	notDone := errors.New("the old file has more than one link")
+	for _, withOld := range []bool{true, false} {
+		for _, c := range []struct {
+			name  string
+			setup func(r *opsRig)
+			want  string // in the text, besides the warning
+		}{
+			{"wipe failure", func(r *opsRig) { r.wipeErr[false] = &wipePartialError{err: errors.New("EIO")} }, "The key is replaced"},
+			{"socket start failure", func(r *opsRig) { r.sysErr["start"] = errors.New("no") }, "channel could not be started"},
+			{"seal folder sync failure", func(r *opsRig) {
+				r.k.sealer.(*protect.CredSealer).FS = &rigFS{r: r, syncErr: errors.New("EIO"), oldErr: oldIf(withOld, notDone)}
+			}, "folder could not be synced"},
+		} {
+			r := newOpsRig("present")
+			r.k.sealer.(*protect.CredSealer).FS = &rigFS{r: r, oldErr: oldIf(withOld, notDone)}
+			c.setup(r)
+			var out, errOut bytes.Buffer
+			rc := r.k.forget("work", &out, &errOut)
+			text := errOut.String()
+			remains := strings.Contains(text, "a copy of it may remain") && strings.Contains(text, "/etc/vettid-agent/work/data-key.cred")
+			if rc != 1 || !strings.Contains(text, c.want) || remains != withOld {
+				t.Errorf("%s, old held %v: rc %d %q", c.name, withOld, rc, text)
+			}
+			if c.name == "wipe failure" && strings.Contains(text, "can't be opened") == withOld {
+				t.Errorf("%s, old held %v: the claim that it can't be opened: %q", c.name, withOld, text)
+			}
+		}
+	}
+}
+
+// oldIf is the overwrite error of a held old file, or none (no old file).
+func oldIf(held bool, err error) error {
+	if held {
+		return err
+	}
+	return nil
+}
+
+// pair, whose seal's sync failed, says to run the command again.
+func TestPairNotDurableSaysRunAgain(t *testing.T) {
+	r := newOpsRig("none")
+	r.k.sealer.(*protect.CredSealer).FS = &rigFS{r: r, syncErr: errors.New("EIO")}
+	var out bytes.Buffer
+	if rc := r.k.pairDone("work", false, &out); rc != 1 || !strings.HasSuffix(strings.TrimSpace(out.String()), "may not be durable (EIO). Run the command again.") || r.has("systemctl restart") {
+		t.Errorf("rc %d %q", rc, out.String())
+	}
+}

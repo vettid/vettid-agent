@@ -865,24 +865,26 @@ func TestRootKeyWipeOutcomes(t *testing.T) {
 		check   bool
 		partial bool
 		ok      bool
+		notDur  bool
 	}{
-		{"a refusal that touched nothing", "echo 'vettid-agent state-wipe: a link' >&2; exit 1", false, false, false},
-		{"a partial erase", "echo 'vettid-agent state-wipe: PARTIAL: x' >&2; exit 3", false, true, false},
-		{"killed", "kill -9 $$", false, true, false},
-		{"an exit code of nobody's", "exit 7", false, true, false},
-		{"no answer", "exit 0", false, true, false},
-		{"present answered to a wipe", "echo 'state-wipe: present'", false, true, false},
-		{"wiped", "echo 'state-wipe: wiped'", false, false, true},
-		{"a check that failed in any way", "exit 3", true, false, false},
-		{"a check killed", "kill -9 $$", true, false, false},
-		{"wiped answered to a check", "echo 'state-wipe: wiped'", true, false, false},
-		{"present", "echo 'state-wipe: present'", true, false, true},
+		{"a refusal that touched nothing", "echo 'vettid-agent state-wipe: a link' >&2; exit 1", false, false, false, false},
+		{"a partial erase", "echo 'vettid-agent state-wipe: PARTIAL: x' >&2; exit 3", false, true, false, false},
+		{"files removed, folder sync failed", "echo 'vettid-agent state-wipe: PARTIAL: x' >&2; exit 4", false, true, false, true},
+		{"killed", "kill -9 $$", false, true, false, false},
+		{"an exit code of nobody's", "exit 7", false, true, false, false},
+		{"no answer", "exit 0", false, true, false, false},
+		{"present answered to a wipe", "echo 'state-wipe: present'", false, true, false, false},
+		{"wiped", "echo 'state-wipe: wiped'", false, false, true, false},
+		{"a check that failed in any way", "exit 3", true, false, false, false},
+		{"a check killed", "kill -9 $$", true, false, false, false},
+		{"wiped answered to a check", "echo 'state-wipe: wiped'", true, false, false, false},
+		{"present", "echo 'state-wipe: present'", true, false, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			stateWipeCommand = run(c.script)
 			got, err := k.wipe(e.name, cfg, c.check)
 			var partial *wipePartialError
-			if (err == nil) != c.ok || errors.As(err, &partial) != c.partial {
+			if (err == nil) != c.ok || errors.As(err, &partial) != c.partial || (c.partial && partial.notDurable != c.notDur) {
 				t.Errorf("%q %v (partial=%v)", got, err, errors.As(err, &partial))
 			}
 		})

@@ -23,6 +23,8 @@ func TestClassifyHasTPM2(t *testing.T) {
 		{"yes but a minus line", "yes\n+firmware\n-driver\n", 0, TPMUnreadable},
 		{"no", "no\n-firmware\n-driver\n-system\n-subsystem\n+libraries\n", 15, TPMNone},
 		{"no, bare is cut short", "no\n-firmware\n-driver\n", 3, TPMUnreadable},
+		{"unknown first line, complete -firmware -driver", "maybe\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n", 3, TPMUnreadable},
+		{"no, complete, exit 0", "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n", 0, TPMUnreadable},
 		{"no, complete", "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n", 15, TPMNone},
 		{"no, with a device line after it", "no\n-firmware\n-driver\n-system\n-subsystem\n-libraries\n+device /dev/tpm0\n", 15, TPMUnreadable},
 		{"partial, no firmware and no driver, with a device", "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n+device /dev/tpm0\n", 3, TPMUnreadable},
