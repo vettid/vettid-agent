@@ -196,3 +196,18 @@ func TestCheckDescriptors(t *testing.T) {
 		t.Error("inputs accepted")
 	}
 }
+
+func TestKernelAtLeastStrict(t *testing.T) {
+	old := kernelRelease
+	t.Cleanup(func() { kernelRelease = old })
+	for rel, want := range map[string]bool{
+		"5.14.0": true, "6.8.0-100-generic": true, "5.15.0-1": true, "7.0": true, "10.1.2": true, "6.10-rc1": true,
+		"5.13.19": false, "5.4.0-100": false, "4.19": false,
+		"": false, "junk": false, "6": false, "6.": false, ".6": false, "x.14": false, "6.x": false, "1234567.1": false,
+	} {
+		kernelRelease = func() string { return rel }
+		if got := kernelAtLeastStrict(5, 14); got != want {
+			t.Errorf("%q: %v, want %v", rel, got, want)
+		}
+	}
+}

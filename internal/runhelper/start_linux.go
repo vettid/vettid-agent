@@ -29,7 +29,7 @@ const (
 	ExitProgram  = 125 // the helper's program is not in a root-owned place
 	ExitCore     = 126 // the core handler is one the helper refuses
 	ExitNotUnit  = 127 // not started by its socket
-	ExitKernel   = 128 // the kernel is older than 5.8
+	ExitKernel   = 128 // the kernel is older than 5.14
 )
 
 // Start is the helper's own start (AGENT-LINUX-RUNTIME §6): it checks its
@@ -63,13 +63,14 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 	if err := channel.CheckAccountsFor(name, cfg); err != nil {
 		return notReady(ExitAccounts, CodeHelperNotReady, err)
 	}
-	// The run path needs faccessat2 (Linux 5.8), and the key baseline of
-	// the sweeper's confirmation (two keys, @u and @us, in /proc/key-users)
-	// was measured on kernels that make the user keyrings the way 5.8 and
-	// later do; an older kernel is refused, not guessed at (chosen; not in
-	// the spec).
-	if !kernelAtLeast(5, 8) {
-		return notReady(ExitKernel, CodeHelperNotReady, errors.New("the kernel is older than 5.8"))
+	// The helper needs cgroup.kill (Linux 5.14): without it a run that
+	// ignores SIGTERM could not be ended as a whole, and the run path needs
+	// faccessat2 (5.8) too. An older or unreadable release is refused (the
+	// version is read strictly), and the key baseline of the sweeper's
+	// confirmation was measured on kernels of this age (chosen; not in the
+	// spec).
+	if !kernelAtLeastStrict(5, 14) {
+		return notReady(ExitKernel, CodeHelperNotReady, errors.New("the kernel is older than 5.14 or its release is not readable"))
 	}
 	var gids [2]uint32
 	for i := range gids {

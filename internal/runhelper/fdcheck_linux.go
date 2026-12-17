@@ -54,6 +54,36 @@ func kernelAtLeast(major, minor int) bool {
 	return a > major || (a == major && b >= minor)
 }
 
+// kernelAtLeastStrict is kernelAtLeast for a gate that must refuse when in
+// doubt: a release that does not begin with "<major>.<minor>" and then
+// end or continue with a non-digit is "no".
+func kernelAtLeastStrict(major, minor int) bool {
+	rel := kernelRelease()
+	i := 0
+	num := func() (int, bool) {
+		j := i
+		for j < len(rel) && rel[j] >= '0' && rel[j] <= '9' {
+			j++
+		}
+		if j == i || j-i > 6 {
+			return 0, false
+		}
+		v, err := strconv.Atoi(rel[i:j])
+		i = j
+		return v, err == nil
+	}
+	a, ok := num()
+	if !ok || i >= len(rel) || rel[i] != '.' {
+		return false
+	}
+	i++
+	b, ok := num()
+	if !ok {
+		return false
+	}
+	return a > major || (a == major && b >= minor)
+}
+
 func fstat(f *os.File) (unix.Stat_t, error) {
 	var st unix.Stat_t
 	err := unix.Fstat(int(f.Fd()), &st)

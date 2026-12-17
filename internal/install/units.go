@@ -238,6 +238,13 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 		// §6 says is read only to runs; this line makes it so (chosen;
 		// not in the spec).
 		"ReadOnlyPaths=-/run/lock",
+		// The system bus and systemd's private socket are out of reach of
+		// runs (and of the helper, which needs neither): systemd's polkit
+		// lets any account set linger for itself over the bus, and a
+		// lingering account gets a user manager outside the run's cgroup
+		// and sandbox that can keep the secret past the run (chosen; not in
+		// the spec).
+		"InaccessiblePaths=-/run/dbus -/run/systemd/private",
 	} {
 		w("%s", l)
 	}

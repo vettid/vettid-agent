@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -92,12 +93,8 @@ func folderEntries(dir string) error {
 			if st.Uid != 0 {
 				return fmt.Errorf("%s is a link not owned by root; it must be one only an administrator can change", p)
 			}
-			real, err := resolveLink(p)
-			if err != nil {
-				return fmt.Errorf("%s can't be checked: %w", p, err)
-			}
-			if err := adminOnlyAt1(real); err != nil {
-				return fmt.Errorf("%s leads to %s, which %w; it must be one only an administrator can change", p, real, err)
+			if err := chainAdminOnly(p); err != nil {
+				return fmt.Errorf("%s leads somewhere that %w; it must be one only an administrator can change", p, err)
 			}
 			continue
 		}
@@ -112,11 +109,62 @@ func folderEntries(dir string) error {
 // POSIX the same as folderEntries.
 func installEntries(dir string) error { return folderEntries(dir) }
 
-// resolveLink is the target of the link at p with every link followed.
-func resolveLink(p string) (string, error) {
-	real, err := filepath.EvalSymlinks(p)
-	if err != nil {
-		return "", err
+// maxLinkHops bounds the links followed by chainAdminOnly.
+const maxLinkHops = 40
+
+// chainAdminOnly follows the path p (absolute) from "/" one component at a
+// time and applies the admin-only rule to everything that decides where it
+// leads: every folder passed through, every link on the way (owned by
+// root, in a folder that passes) and the final file. A safe leaf reached
+// through a folder or a link others can change is refused.
+func chainAdminOnly(p string) error {
+	hops := 0
+	return chainFrom(p, &hops)
+}
+
+func chainFrom(p string, hops *int) error {
+	if !filepath.IsAbs(p) {
+		return errors.New("is not an absolute path")
 	}
-	return real, nil
+	parts := strings.Split(filepath.Clean(p), "/")
+	cur := "/"
+	if err := adminOnlyAt1(cur); err != nil {
+		return fmt.Errorf("has %s, which %w", cur, err)
+	}
+	for i, c := range parts {
+		if c == "" {
+			continue
+		}
+		next := filepath.Join(cur, c)
+		var st unix.Stat_t
+		if err := unix.Lstat(next, &st); err != nil {
+			return fmt.Errorf("can't be checked: %w", err)
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			*hops++
+			if *hops > maxLinkHops {
+				return errors.New("passes through too many links")
+			}
+			if st.Uid != 0 {
+				return fmt.Errorf("passes through the link %s, which is not owned by root", next)
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return fmt.Errorf("can't be checked: %w", err)
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(cur, target)
+			}
+			rest := strings.Join(parts[i+1:], "/")
+			if rest != "" {
+				target = target + "/" + rest
+			}
+			return chainFrom(target, hops)
+		}
+		if err := adminOnlyAt1(next); err != nil {
+			return fmt.Errorf("passes through %s, which %w", next, err)
+		}
+		cur = next
+	}
+	return nil
 }

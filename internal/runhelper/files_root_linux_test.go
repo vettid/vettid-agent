@@ -260,3 +260,54 @@ func TestSecretTooBigOrShort(t *testing.T) {
 		t.Error("a secret past the cap written")
 	}
 }
+
+// A failed overwrite of the secret keeps its handle: the run's folder and
+// the secret are not given up, and a retry overwrites it and then reports
+// nothing left.
+func TestRemoveRetriesAFailedOverwrite(t *testing.T) {
+	rootTest(t)
+	root := testRunRoot(t)
+	d, err := MakeRunDir(root, 1, goodRun, 23456, 23457)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := memfd(t, []byte("keep-until-wiped"), unix.F_SEAL_WRITE|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK)
+	if err := d.WriteSecret(sec); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(filepath.Dir(root.Path()), "kept-link2")
+	if err := os.Link(d.Path("secret", "value"), keep); err != nil {
+		t.Fatal(err)
+	}
+	old := overwriteSecret
+	t.Cleanup(func() { overwriteSecret = old })
+	calls := 0
+	overwriteSecret = func(f *os.File) error {
+		calls++
+		if calls == 1 {
+			return unix.EIO
+		}
+		return old(f)
+	}
+	if err := d.Remove(); err == nil {
+		t.Fatal("a failed overwrite reported nothing left")
+	}
+	if d.secret == nil {
+		t.Fatal("the secret's handle was given up")
+	}
+	if b, _ := os.ReadFile(keep); string(b) != "keep-until-wiped" {
+		t.Fatalf("the secret changed on a failed wipe: %q", b)
+	}
+	if err := d.Remove(); err != nil {
+		t.Fatalf("the retry: %v", err)
+	}
+	if b, _ := os.ReadFile(keep); strings.Trim(string(b), "\x00") != "" {
+		t.Errorf("the secret is still readable after the retry: %q", b)
+	}
+	if _, err := os.Lstat(d.Path()); !os.IsNotExist(err) {
+		t.Errorf("the run's folder is left: %v", err)
+	}
+	if err := d.Remove(); err != nil {
+		t.Errorf("a third remove: %v", err)
+	}
+}

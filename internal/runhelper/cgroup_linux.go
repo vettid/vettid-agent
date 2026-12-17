@@ -72,6 +72,11 @@ func OpenCgroups(cgroupRoot string) (*Cgroups, error) {
 	if err := os.WriteFile(filepath.Join(sup, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
 		return nil, fmt.Errorf("the helper can't move into its leaf cgroup: %w", err)
 	}
+	// cgroup.kill is how a run is ended as a whole (Linux 5.14): its
+	// absence is a refusal to start.
+	if _, err := os.Stat(filepath.Join(base, "cgroup.kill")); err != nil {
+		return nil, fmt.Errorf("the cgroups have no cgroup.kill: %w", err)
+	}
 	if err := os.WriteFile(filepath.Join(base, "cgroup.subtree_control"), []byte("+pids +memory"), 0o644); err != nil {
 		return nil, fmt.Errorf("the controllers can't be enabled for the runs: %w", err)
 	}
@@ -228,8 +233,12 @@ func (r *RunCgroup) Close() error {
 		return nil
 	}
 	var errs []error
-	if err := r.Kill(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, err)
+	if err := r.Kill(); err != nil {
+		// A cgroup that is gone altogether has nothing to kill; a missing
+		// cgroup.kill in a cgroup that is there is an error.
+		if _, serr := os.Lstat(r.path); !(errors.Is(err, os.ErrNotExist) && errors.Is(serr, os.ErrNotExist)) {
+			errs = append(errs, err)
+		}
 	}
 	if err := r.Empty(); err != nil {
 		errs = append(errs, err)

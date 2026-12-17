@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -522,6 +523,17 @@ func TestRootProgram(t *testing.T) {
 			_, err := unix.KeyctlSearch(pr, "user", "vt-pkey", 0)
 			pf("found_persistent", err == nil)
 		}
+	case "linger":
+		// A run asks login1 to keep its own account's manager (and so its
+		// processes) past the run: allowed to any account by systemd's
+		// polkit rules when the bus can be reached.
+		pf("uid", fmt.Sprint(os.Getuid()))
+		_, serr := os.Stat("/run/dbus/system_bus_socket")
+		pf("bus_stat", serr == nil)
+		out, err := exec.Command("/usr/bin/busctl", "--system", "--timeout=10", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
+			"org.freedesktop.login1.Manager", "SetUserLinger", "ubb", fmt.Sprint(os.Getuid()), "true", "false").CombinedOutput()
+		pf("busctl_ok", err == nil)
+		_ = out
 	case "sleep":
 		d, _ := strconv.Atoi(os.Getenv("VT_SECS"))
 		if p := os.Getenv("TOKEN_FILE"); p != "" {
@@ -1465,6 +1477,36 @@ func TestRootRunHelperMemberHomeMustBeClosed(t *testing.T) {
 // does not make the slot unclean or keep a key when it keeps the right to
 // set them back (setattr): the sweeper, as the owner, resets the rights
 // first and then clears.
+// A run can't reach the system bus, so it can't set linger for its own
+// account: a lingering account's user manager would hold the run's
+// processes and secrets outside the run's cgroup and sandbox.
+func TestRootRunHelperCannotSetLinger(t *testing.T) {
+	h := setupHelper(t)
+	res := h.connector("steps", "VT_STEPS=linger")
+	if len(res) != 1 || res[0].Err != "" {
+		t.Fatalf("%+v", res)
+	}
+	p := res[0].prog()
+	uid := int(h.runnerUID[res[0].Slot-1])
+	name := ""
+	if u, err := user.LookupId(strconv.Itoa(uid)); err == nil {
+		name = u.Username
+	}
+	lingerFile := "/var/lib/systemd/linger/" + name
+	_, lerr := os.Stat(lingerFile)
+	if name != "" && lerr == nil {
+		_ = exec.Command("loginctl", "disable-linger", name).Run()
+		t.Errorf("a run set linger for its own account")
+	}
+	if p["busctl_ok"] != "false" || p["bus_stat"] != "false" {
+		t.Errorf("the run reached the system bus: %v", p)
+	}
+	if out, _ := exec.Command("loginctl", "show-user", "--property=Linger", "--value", strconv.Itoa(uid)).Output(); strings.TrimSpace(string(out)) == "yes" {
+		_ = exec.Command("loginctl", "disable-linger", strconv.Itoa(uid)).Run()
+		t.Errorf("linger is set for the runner account")
+	}
+}
+
 func TestRootRunHelperKeyringRightsAreReset(t *testing.T) {
 	h := setupHelper(t)
 	// User rights without write (view, read, search, link, setattr).

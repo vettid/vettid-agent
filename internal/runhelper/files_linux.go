@@ -270,27 +270,36 @@ func (d *RunDir) WriteSecret(src *os.File) error {
 	return own(vfd, d.uid, d.gid, 0o600)
 }
 
+// overwriteSecret is overwrite; a variable for tests.
+var overwriteSecret = overwrite
+
 // Remove overwrites the secret's file through the descriptor held (wherever
 // a run moved or linked it), then removes the run's folder. An error means
-// something is left; it is not the errors of a file that was not there.
+// something is left; it is not the errors of a file that was not there. A
+// step that did not finish keeps its handle, so a retry does that step
+// again, and only a Remove that finished every step reports nothing left.
 func (d *RunDir) Remove() error {
 	var errs []error
 	if d.secret != nil {
-		if err := overwrite(d.secret); err != nil {
+		if err := overwriteSecret(d.secret); err != nil {
 			errs = append(errs, err)
+		} else {
+			d.secret.Close()
+			d.secret = nil
 		}
-		d.secret.Close()
-		d.secret = nil
 	}
 	if d.fd >= 0 {
 		if err := removeTree(d.fd, 0); err != nil {
 			errs = append(errs, err)
+		} else {
+			unix.Close(d.fd)
+			d.fd = -1
 		}
-		unix.Close(d.fd)
-		d.fd = -1
 	}
-	if err := unix.Unlinkat(d.root.fd, d.name, unix.AT_REMOVEDIR); err != nil && err != unix.ENOENT {
-		errs = append(errs, err)
+	if len(errs) == 0 {
+		if err := unix.Unlinkat(d.root.fd, d.name, unix.AT_REMOVEDIR); err != nil && err != unix.ENOENT {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }

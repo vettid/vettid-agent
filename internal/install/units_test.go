@@ -95,7 +95,7 @@ func TestRunHelperUnitOptions(t *testing.T) {
 			t.Errorf("the helper's unit has %s: runs inherit it", bad)
 		}
 	}
-	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=-/run/lock"} {
+	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=-/run/lock", "InaccessiblePaths=-/run/dbus -/run/systemd/private"} {
 		if !strings.Contains(s, "\n"+l+"\n") {
 			t.Errorf("the helper's unit has no %s", l)
 		}
@@ -105,7 +105,7 @@ func TestRunHelperUnitOptions(t *testing.T) {
 		t.Errorf("a home outside /home: %v\n%s", err, s)
 	}
 	for _, home := range []string{"/home/alice", "/root", "/run/user/1000", ""} {
-		if s, err := RunHelperServiceText("work", HelperOptions{MemberHome: home}); err != nil || strings.Contains(s, "InaccessiblePaths") {
+		if s, err := RunHelperServiceText("work", HelperOptions{MemberHome: home}); err != nil || strings.Contains(s, "InaccessiblePaths=-/home") || strings.Contains(s, "InaccessiblePaths=-/root") || strings.Count(s, "InaccessiblePaths") != 1 {
 			t.Errorf("home %q: %v", home, err)
 		}
 	}

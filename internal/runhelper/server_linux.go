@@ -300,6 +300,14 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 					code = se.Code
 				}
 				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(code)})
+				// A start refused before admission has no run to end, but
+				// the connector waits for `ended`: it gets one, clean (no
+				// slot was touched), unless the id belongs to a run of this
+				// connection that is going (chosen; not in the spec).
+				if rid := runIfValid(m.Run); rid != "" && !used[rid] {
+					clean := true
+					_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
+				}
 				continue
 			}
 			rmu.Lock()

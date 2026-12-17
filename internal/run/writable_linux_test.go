@@ -166,6 +166,32 @@ func TestFolderEntriesRoot(t *testing.T) {
 	if err := folderEntries(d); err == nil {
 		t.Error("a link of another owner accepted")
 	}
+	_ = os.Remove(filepath.Join(d, "l3"))
+	// A safe leaf (root's, 0755) reached through a folder others can change
+	// is refused: what decides the target is every folder and link on the
+	// way, not only the last file.
+	wf := adminFolder(t)
+	_ = os.Chmod(wf, 0o777)
+	leaf := filepath.Join(wf, "leaf")
+	_ = os.WriteFile(leaf, []byte("x"), 0o755)
+	_ = os.Chmod(leaf, 0o755)
+	_ = os.Symlink(leaf, filepath.Join(d, "l4"))
+	if err := folderEntries(d); err == nil {
+		t.Error("a safe leaf in a writable folder accepted")
+	}
+	_ = os.Remove(filepath.Join(d, "l4"))
+	// The same through a link kept in a writable folder to a safe leaf in a
+	// safe folder.
+	_ = os.Symlink(good, filepath.Join(wf, "hop"))
+	_ = os.Symlink(filepath.Join(wf, "hop"), filepath.Join(d, "l5"))
+	if err := folderEntries(d); err == nil {
+		t.Error("a link through a writable folder's link accepted")
+	}
+	_ = os.Remove(filepath.Join(d, "l5"))
+	_ = os.Chmod(wf, 0o755)
+	if err := folderEntries(d); err != nil {
+		t.Errorf("after the folder was made safe: %v", err)
+	}
 }
 
 // A pinned program is judged like any other under the service rules: in a
