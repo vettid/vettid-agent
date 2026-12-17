@@ -312,6 +312,47 @@ func TestServeLinuxStatusThroughTheKeySeam(t *testing.T) {
 	f.wait(done)
 }
 
+// A state file that can't be read does not hide the accounts refusal:
+// status says why runs and proxies are off after the state's own text.
+func TestServeLinuxStatusSaysRefusalWhenStateUnreadable(t *testing.T) {
+	f := newLinuxFixture(t)
+	store, err := state.Open(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := (&pairing.Record{Phase: pairing.PhasePaired, Device: []byte(`{"name":"agent","vault_id":"v1","device_id":"d1"}`)}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(cmdTestProtector{}, raw); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	// No protector can be found for the file: it can't be read.
+	f.parts.key = func(string, channel.ServiceConfig) keyProtection {
+		return keyProtection{
+			Resolve: func(string) state.Protector { return nil },
+			New:     func() (state.Protector, string, error) { return nil, "", errors.New("no key") },
+		}
+	}
+	f.parts.accounts = func(string, channel.ServiceConfig) error {
+		return &channel.AccountsError{Reason: channel.ReasonConnectorAdmin}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := f.run(ctx)
+	st := f.connect(channel.OpStatus)
+	if err := channel.SendRequest(st, channel.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	out, code := consoleOf(t, st)
+	i, j := strings.Index(out, "The state file cannot be read"), strings.Index(out, "Runs and proxies are off: the connector's account is in a group")
+	if code != 1 || i < 0 || j < i {
+		t.Fatalf("status %d %q", code, out)
+	}
+	cancel()
+	f.wait(done)
+}
 func TestCheckedStateDir(t *testing.T) {
 	uid := uint32(os.Getuid())
 	dir := filepath.Join(t.TempDir(), "s")
@@ -491,13 +532,53 @@ func TestServiceRefusalAsksSystemctl(t *testing.T) {
 	}
 }
 
+// systemctl's output is read up to a bound (past it, nothing is said),
+// and a program that holds the pipe after systemctl is killed does not
+// hold the stub.
+func TestServiceRefusalBoundsSystemctl(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	old, oldT, oldW := systemctlPaths, systemctlTimeout, systemctlWaitDelay
+	defer func() { systemctlPaths, systemctlTimeout, systemctlWaitDelay = old, oldT, oldW }()
+	const refused = "printf 'ActiveState=failed\\nResult=exit-code\\nExecMainStatus=112\\n'\n"
+
+	// Just under the bound (the answer, then padding): read.
+	pad := func(n int) string { return "head -c " + fmt.Sprint(n) + " /dev/zero | tr '\\0' 'x'; echo\n" }
+	systemctlPaths = []string{write("under", "#!/bin/sh\n"+refused+pad(maxSystemctlOutput-200))}
+	var re *serviceRefusedError
+	if err := serviceRefusal("work"); !errors.As(err, &re) || re.code != 112 {
+		t.Errorf("an answer under the bound: %v", err)
+	}
+	// Past it: nothing is said, whatever it starts with.
+	systemctlPaths = []string{write("over", "#!/bin/sh\n"+refused+pad(maxSystemctlOutput+10))}
+	if err := serviceRefusal("work"); err != nil {
+		t.Errorf("an answer past the bound: %v", err)
+	}
+	// A background program holding the pipe after systemctl is killed.
+	systemctlTimeout, systemctlWaitDelay = 200*time.Millisecond, 200*time.Millisecond
+	systemctlPaths = []string{write("hold", "#!/bin/sh\nsleep 30 &\nsleep 30\n")}
+	start := time.Now()
+	if err := serviceRefusal("work"); err != nil {
+		t.Errorf("a hung systemctl: %v", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("a hung systemctl held the stub for %v", d)
+	}
+}
+
 // Every reason the accounts check gives has its own text.
 func TestRunsRefusedTexts(t *testing.T) {
 	seen := map[string]channel.Reason{}
 	for _, r := range []channel.Reason{channel.ReasonAccountMissing, channel.ReasonMemberIsRoot, channel.ReasonConnectorIsMember,
 		channel.ReasonRunnerIsMember, channel.ReasonRunnersNotApart, channel.ReasonConnectorAdmin, channel.ReasonRunnerAdmin,
 		channel.ReasonRunnerGrouped, channel.ReasonConnectorInMember, channel.ReasonMemberInConnector, channel.ReasonRunnerGroupShared,
-		channel.ReasonAccountAliased, channel.ReasonServiceGroups} {
+		channel.ReasonAccountAliased, channel.ReasonServiceGroups, channel.ReasonConnectorGroup} {
 		text := textRunsRefused(&channel.AccountsError{Reason: r})
 		if !strings.HasPrefix(text, "Runs and proxies are off: ") || strings.Contains(text, string(r)) || strings.Contains(text, "its accounts are not kept apart") {
 			t.Errorf("%s: %q", r, text)

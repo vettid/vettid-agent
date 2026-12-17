@@ -593,6 +593,7 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 		if h.KeyLine != "" && (errors.Is(err, state.ErrUnknownProtector) || errors.Is(err, state.ErrUnwrap) || errors.Is(err, state.ErrDecrypt)) {
 			fmt.Fprintln(out, textStateKeyMismatch)
 		}
+		h.writeSlots(out)
 		out.exit(1)
 		return
 	}
@@ -600,6 +601,7 @@ func (h *serviceHost) status(rw io.ReadWriter) {
 	clear(v.State)
 	if err != nil {
 		fmt.Fprintln(out, err)
+		h.writeSlots(out)
 		out.exit(1)
 		return
 	}

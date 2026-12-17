@@ -32,12 +32,31 @@ import (
 // by root.
 const ConfigRoot = "/etc/vettid-agent"
 
-// maxConfig bounds the configuration file.
-const maxConfig = 64 << 10
+// What the configuration file can hold at most, as JSON text with every
+// byte of a value or a path escaped as \u00XX (six bytes for one), which
+// fixes maxConfig. Each name is at most 64 bytes (internal/run's rule).
+const (
+	maxConfigEscape  = 6    // bytes of JSON text for one byte at worst
+	maxConfigName    = 64   // a run_env name, internal/run's limit
+	maxConfigPathLen = 4096 // a run_path entry (PATH_MAX; chosen; not in the spec)
+	// One run_env member: "NAME":"VALUE", with its quotes, colon and comma.
+	maxConfigEnvMember = maxConfigName + run.MaxEnvValueLen*maxConfigEscape + 6
+	// One run_path entry: "PATH", with its quotes and comma.
+	maxConfigPathMember = maxConfigPathLen*maxConfigEscape + 3
+	// The other keys and the object's punctuation, and room for the white
+	// space of a file written by hand.
+	maxConfigRest = 16 << 10
+	// maxConfig bounds the configuration file: 32 run_env values of 4,096
+	// bytes and 16 run_path entries, each escaped at worst, and the rest.
+	maxConfig = run.MaxRunEnvNames*maxConfigEnvMember + run.MaxRunPathDirs*maxConfigPathMember + maxConfigRest
+)
 
 // maxConfigRunPaths bounds --run-path as internal/run's startup check
 // does (MaxRunPathDirs); the run's own checks judge each entry.
 const maxConfigRunPaths = run.MaxRunPathDirs
+
+// minIdleStopSeconds is the least idle_stop_seconds.
+const minIdleStopSeconds = 30
 
 // ConfigDir is pairing n's configuration folder.
 func ConfigDir(n string) string { return filepath.Join(ConfigRoot, n) }
@@ -74,8 +93,9 @@ type ServiceConfig struct {
 	// Windows configuration's).
 	AccessMinutes int `json:"access_minutes,omitempty"`
 	// IdleStopSeconds is how long the service runs once nothing holds it
-	// (10 to 86400; 0 means the service's default) (chosen; not in the
-	// spec: as the Windows configuration's).
+	// (30 to 86400; 0 means the service's default) (chosen; not in the
+	// spec). The floor keeps a stub's reconnects, each of which may start
+	// the service again, under systemd's limit of 3 starts in 60 seconds.
 	IdleStopSeconds int `json:"idle_stop_seconds,omitempty"`
 }
 
@@ -159,7 +179,8 @@ func readServiceConfigAt(path string, want configWant) (ServiceConfig, error) {
 	if err := dec.Decode(&c); err != nil {
 		return ServiceConfig{}, bad("is not valid configuration")
 	}
-	if dec.More() {
+	// Nothing but white space follows the object.
+	if _, err := dec.Token(); err != io.EOF {
 		return ServiceConfig{}, bad("is not valid configuration")
 	}
 	return checkServiceConfig(c, path)
@@ -271,8 +292,8 @@ func checkServiceConfig(c ServiceConfig, path string) (ServiceConfig, error) {
 		return bad(`"run_path" has too many folders`)
 	}
 	for _, p := range c.RunPath {
-		if !cleanAbs(p) {
-			return bad(`"run_path" holds a path that is not absolute and clean`)
+		if !cleanAbs(p) || len(p) > maxConfigPathLen {
+			return bad(`"run_path" holds a path that is not absolute and clean, or is too long`)
 		}
 	}
 	names := make([]string, 0, len(c.RunEnv))
@@ -291,8 +312,8 @@ func checkServiceConfig(c ServiceConfig, path string) (ServiceConfig, error) {
 	case c.AccessMinutes < 1 || c.AccessMinutes > 1440:
 		return bad(`"access_minutes" must be 1 to 1440`)
 	}
-	if c.IdleStopSeconds != 0 && (c.IdleStopSeconds < 10 || c.IdleStopSeconds > 86400) {
-		return bad(`"idle_stop_seconds" must be 10 to 86400`)
+	if c.IdleStopSeconds != 0 && (c.IdleStopSeconds < minIdleStopSeconds || c.IdleStopSeconds > 86400) {
+		return bad(`"idle_stop_seconds" must be 30 to 86400`)
 	}
 	return c, nil
 }

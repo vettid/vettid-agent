@@ -54,7 +54,7 @@ func textRunsRefused(err error) string {
 	var why string
 	switch ae.Reason {
 	case channel.ReasonAccountMissing:
-		why = "an account of this pairing is missing, or is not the one its configuration names"
+		why = "an account of this pairing is missing, is not the one its configuration names, or the connector's own group is not its primary group"
 	case channel.ReasonMemberIsRoot:
 		why = "the member is the root account"
 	case channel.ReasonConnectorIsMember:
@@ -76,9 +76,11 @@ func textRunsRefused(err error) string {
 	case channel.ReasonRunnerGroupShared:
 		why = "a run account's own group has members, or is another account's primary group"
 	case channel.ReasonAccountAliased:
-		why = "an account of this pairing, or the member's, has more than one name"
+		why = "an account of this pairing, or the member's, has more than one name or more than one entry"
 	case channel.ReasonServiceGroups:
-		why = "the connector holds a group that gives an administrator's rights, or the member's group"
+		why = "the connector holds a group other than its own"
+	case channel.ReasonConnectorGroup:
+		why = "the connector's own group has members, or is another account's primary group"
 	default:
 		why = "its accounts are not kept apart"
 	}

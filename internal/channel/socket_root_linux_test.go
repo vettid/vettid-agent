@@ -355,6 +355,13 @@ func TestRootChannel(t *testing.T) {
 	}
 	want["root mcp"] = "not_allowed"
 	got["root mcp"] = dialResult(e.sock, e.conn, OpMCP)
+	// The live query and the runners op are the Windows service's: root
+	// is refused them on Linux at admission, though Admit allows them to
+	// an elevated administrator.
+	for _, op := range []Op{OpLive, OpRunners} {
+		want["root "+string(op)] = "not_allowed"
+		got["root "+string(op)] = dialResult(e.sock, e.conn, op)
+	}
 	for k, w := range want {
 		if got[k] != w {
 			t.Errorf("%s: %q, want %q", k, got[k], w)
