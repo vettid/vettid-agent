@@ -132,10 +132,12 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	rd, err = MakeRunDir(h.cfg.Root, slot, rs.run, uid, gid)
 	if err != nil {
 		code := CodeRunFailed
-		if errors.Is(err, unix.EEXIST) {
+		if errors.Is(err, unix.EEXIST) && rd == nil {
 			code = CodeBadRun
 		}
-		rd = nil // a folder that was there is not this run's to remove
+		// A folder that was there is not this run's to remove (rd is nil);
+		// one this run made and could not remove is kept for the end,
+		// which tries again and keeps the slot out of use if it can't.
 		if code == CodeBadRun {
 			made = false
 		}
