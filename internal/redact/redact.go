@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Mark replaces each occurrence.
@@ -70,6 +71,15 @@ func formsOf(value []byte) []form {
 		}
 	}
 	plain(string(value))
+	// A value that is not UTF-8, with each invalid byte as U+FFFD (as
+	// utf8.DecodeRune reads it): what a program, or a reader of its
+	// output, often makes of it. Built here, not by a library, so it is
+	// the same whatever the Go version.
+	var valid []byte
+	if !utf8.Valid(value) {
+		valid = validRunes(value)
+		plain(string(valid))
+	}
 	plain(base64.StdEncoding.EncodeToString(value))
 	plain(base64.RawStdEncoding.EncodeToString(value))
 	plain(base64.URLEncoding.EncodeToString(value))
@@ -78,6 +88,9 @@ func formsOf(value []byte) []form {
 	plain(strings.ToUpper(hex.EncodeToString(value)))
 	all = append(all, percent(value, false), percent(value, true))
 	all = append(all, jsonForms(value)...)
+	if valid != nil {
+		all = append(all, jsonForms(valid)...)
+	}
 	seen := map[string]bool{}
 	var out []form
 	for _, f := range all {
@@ -121,8 +134,29 @@ func percent(value []byte, form_ bool) form {
 	return f
 }
 
+// validRunes is b with each byte utf8.DecodeRune reads as invalid
+// replaced with U+FFFD.
+func validRunes(b []byte) []byte {
+	var out []byte
+	for i := 0; i < len(b); {
+		c, w := utf8.DecodeRune(b[i:])
+		if c == utf8.RuneError && w == 1 {
+			out = utf8.AppendRune(out, utf8.RuneError)
+		} else {
+			out = append(out, b[i:i+w]...)
+		}
+		i += w
+	}
+	return out
+}
+
 // jsonForms is value as a JSON string's contents (without its quotes):
-// as Go's encoding/json writes it, with and without its HTML escaping;
+// as Go's encoding/json writes it, with and without its HTML escaping,
+// each with every U+FFFD written as the character and as the escape
+// `\uFFFD`. encoding/json writes an invalid byte one way or the other
+// depending on the Go version (1.26 the escape, 1.27 the character):
+// of all the forms, these alone come from a library that may change, and
+// both spellings are made so neither version misses one;
 // each also with every short escape (`\b`, `\f`, `\n`, `\r`, `\t`) written
 // `\u00XX`; and each of those with and without `/` written `\/`. The hex
 // digits of every `\uXXXX` match in either case.
@@ -135,11 +169,15 @@ func jsonForms(value []byte) []form {
 		if err := enc.Encode(string(value)); err != nil {
 			continue
 		}
-		s := strings.TrimSuffix(buf.String(), "\n")
-		s = strings.TrimSuffix(strings.TrimPrefix(s, `"`), `"`)
-		for _, long := range []bool{false, true} {
-			for _, slash := range []bool{false, true} {
-				out = append(out, jsonForm(s, long, slash))
+		enc0 := strings.TrimSuffix(buf.String(), "\n")
+		enc0 = strings.TrimSuffix(strings.TrimPrefix(enc0, `"`), `"`)
+		fffd := string(utf8.RuneError)
+		asChar := strings.ReplaceAll(strings.ReplaceAll(enc0, `\ufffd`, fffd), `\uFFFD`, fffd)
+		for _, s := range []string{enc0, asChar, strings.ReplaceAll(asChar, fffd, `\ufffd`)} {
+			for _, long := range []bool{false, true} {
+				for _, slash := range []bool{false, true} {
+					out = append(out, jsonForm(s, long, slash))
+				}
 			}
 		}
 	}

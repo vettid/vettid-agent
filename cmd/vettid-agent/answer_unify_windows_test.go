@@ -311,3 +311,39 @@ func TestAnswerOutputTransformedOverlaps(t *testing.T) {
 		}
 	}
 }
+
+// A value that is not UTF-8, written with other invalid bytes in place of
+// its own: found as UTF-8, where both are U+FFFD, whatever the Go version
+// (encoding/json writes an invalid byte differently in 1.26 and 1.27).
+func TestAnswerOutputInvalidValueWrittenDifferently(t *testing.T) {
+	value := []byte("\x80key-s3cret-\xffЀ")
+	set := redact.NewSet(value)
+	defer set.Clear()
+	capture := "log: \xfekey-s3cret-\xfeЀ"
+	got, n, _ := answerOutput(set, []byte(capture), true)
+	if string(got) != "log: "+redact.Mark || n != 1 {
+		t.Errorf("complete: %q, %d", got, n)
+	}
+	for cut := len("log: ") + 1; cut < len(capture); cut++ {
+		got, _, _ = answerOutput(set, []byte(capture[:cut]), false)
+		if string(got) != "log: " {
+			t.Errorf("cut at %d: %q", cut, got)
+		}
+	}
+}
+
+// A value holding both an invalid byte and U+FFFD, written with another
+// invalid byte for its U+FFFD.
+func TestAnswerOutputInvalidAndReplacementInTheValue(t *testing.T) {
+	value := []byte("\x80key" + string(utf8.RuneError) + "more")
+	set := redact.NewSet(value)
+	defer set.Clear()
+	got, n, _ := answerOutput(set, []byte("a \x80key\xfemore b"), true)
+	if string(got) != "a "+redact.Mark+" b" || n != 1 {
+		t.Errorf("complete: %q, %d", got, n)
+	}
+	got, _, _ = answerOutput(set, []byte("a \x80key\xfemo"), false)
+	if string(got) != "a " {
+		t.Errorf("cut: %q", got)
+	}
+}

@@ -146,3 +146,23 @@ func TestSpans(t *testing.T) {
 		t.Errorf("a zero Set: %v, %d", sp, n)
 	}
 }
+
+// A value that is not UTF-8 has, whatever the Go version, its form with
+// each invalid byte as U+FFFD, and its JSON forms with U+FFFD both as
+// the character and as the escape.
+func TestFormsOfAnInvalidValue(t *testing.T) {
+	value := []byte("\x80key-\xffЀ")
+	fffd := "\uFFFD"
+	have := map[string]bool{}
+	for _, f := range Forms(value) {
+		have[string(f)] = true
+	}
+	for _, want := range []string{
+		fffd + "key-" + fffd + "Ѐ",
+		"\\uFFFDkey-\\uFFFDЀ",
+	} {
+		if !have[want] {
+			t.Errorf("no form %q in %q", want, Forms(value))
+		}
+	}
+}

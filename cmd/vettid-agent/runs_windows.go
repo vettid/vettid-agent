@@ -374,8 +374,13 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 	// Not all the program wrote: said truncated, whatever is withheld.
 	cut := !complete
 	rm := newRuneMap(raw)
-	conv := rm.convert(raw)
-	defer clear(conv)
+	defer rm.clear()
+	// A capture that is UTF-8 already is its own conversion: one scan.
+	conv := raw
+	if len(rm.invalid) > 0 {
+		conv = rm.convert(raw)
+		defer clear(conv)
+	}
 
 	var marks []redact.Span
 	rawSpans, _ := set.Spans(raw, len(raw))
@@ -384,10 +389,12 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 			marks = append(marks, redact.Span{Start: rm.startAtOrBefore(sp.Start), End: rm.startAtOrAfter(sp.End), Mark: true})
 		}
 	}
-	convSpans, _ := set.Spans(conv, len(conv))
-	for _, sp := range convSpans {
-		if sp.Mark {
-			marks = append(marks, redact.Span{Start: rm.source(sp.Start), End: rm.sourceEnd(sp.End), Mark: true})
+	if len(rm.invalid) > 0 {
+		convSpans, _ := set.Spans(conv, len(conv))
+		for _, sp := range convSpans {
+			if sp.Mark {
+				marks = append(marks, redact.Span{Start: rm.source(sp.Start), End: rm.sourceEnd(sp.End), Mark: true})
+			}
 		}
 	}
 	marks = joinMarks(marks)
@@ -398,9 +405,11 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 		hold = min(len(raw)-set.PartialTail(raw), u)
 		// The converted text before an unfinished character, which would
 		// otherwise end in a U+FFFD no form starts with.
-		cu := u + 2*rm.invalidBefore(u)
-		if l := set.PartialTail(conv[:cu]); l > 0 {
-			hold = min(hold, rm.source(cu-l))
+		if len(rm.invalid) > 0 {
+			cu := u + 2*rm.invalidBefore(u)
+			if l := set.PartialTail(conv[:cu]); l > 0 {
+				hold = min(hold, rm.source(cu-l))
+			}
 		}
 		hold = rm.startAtOrBefore(hold)
 	}
@@ -481,6 +490,13 @@ func newRuneMap(b []byte) runeMap {
 	}
 	rm.starts[len(b)>>6] |= 1 << (len(b) & 63)
 	return rm
+}
+
+// clear clears what the map says of b: where its characters start and
+// which bytes are not UTF-8.
+func (rm runeMap) clear() {
+	clear(rm.starts)
+	clear(rm.invalid)
 }
 
 func (rm runeMap) isStart(i int) bool { return rm.starts[i>>6]>>(i&63)&1 == 1 }
