@@ -135,6 +135,7 @@ func baseSys(t *testing.T) *fakeSys {
 			"/etc/group":      {data: strings.Replace(fxGroup, "other:x:1002x:\n", "other:x:1003:\n", 1)},
 			"/etc/shadow":     {data: "root:!:1:::::\nfxuser:$6$x:1:::::\nconn:!:1\nrun1:!:1\nrun2:!:1\nother:!:1\n"},
 			"/etc/sudoers":    {data: "Defaults env_reset\n@includedir /etc/sudoers.d\n"},
+			"/etc/os-release": {data: "ID=ubuntu\nID_LIKE=debian\n"},
 			"/etc/pam.d/sudo": {data: debianSudo}, "/etc/pam.d/su": {data: ubuntuSu},
 			"/etc/pam.d/common-auth": {data: debianCommonAuth}, "/etc/pam.d/common-account": {data: "account required pam_permit.so\n"},
 			"/etc/pam.d/common-session-noninteractive": {data: "session required pam_permit.so\n"},
@@ -1135,7 +1136,7 @@ func TestPamIncludeWalkHasATotalWorkLimit(t *testing.T) {
 		t, ok := files[name]
 		return t, ok, nil
 	}
-	if _, err := WalkStack(f, "l0", false); err == nil || !errors.Is(err, errPamWork) {
+	if _, err := WalkStack(f, "l0", false, true); err == nil || !errors.Is(err, errPamWork) {
 		t.Errorf("a fan-out walked: %v", err)
 	}
 	if reads > maxPamReads+2 {
@@ -1201,7 +1202,7 @@ func TestEmptyPasswordWithAnUnjudgeableRuleIsNotChecked(t *testing.T) {
 // limit is refused, not walked.
 func TestPamIncludeWalkHasALineLimit(t *testing.T) {
 	text := strings.Repeat("auth required pam_permit.so\n", maxPamLines+1)
-	if _, err := WalkStack(pamFiles(map[string]string{"svc": text}), "svc", false); !errors.Is(err, errPamWork) {
+	if _, err := WalkStack(pamFiles(map[string]string{"svc": text}), "svc", false, true); !errors.Is(err, errPamWork) {
 		t.Errorf("%v", err)
 	}
 }
@@ -1275,5 +1276,27 @@ func TestSudoersIncludeWalkHasATotalLimit(t *testing.T) {
 	o := runCheck(t, s, nil)
 	if o.Result != OutNotChecked || !contains(o.Reasons, "unparsed:sudoers_include") {
 		t.Errorf("%+v", o)
+	}
+}
+
+// @include is Debian's patch of libpam: on another distribution, or when
+// os-release can't be read, a stack that uses it is not judged.
+func TestAtIncludeNeedsADebianLibpam(t *testing.T) {
+	for name, release := range map[string]*fakeFile{
+		"debian": {data: "ID=debian\n"}, "fedora": {data: "ID=fedora\n"}, "unreadable": nil,
+	} {
+		s := baseSys(t)
+		delete(s.files, "/etc/os-release")
+		if release != nil {
+			s.files["/etc/os-release"] = *release
+		}
+		o := runCheck(t, s, nil)
+		if name == "debian" {
+			if o.Result != OutClear {
+				t.Errorf("%s: %+v", name, o)
+			}
+		} else if o.Result != OutNotChecked || !reflect.DeepEqual(o.Reasons, []string{"unparsed:pam"}) {
+			t.Errorf("%s: %+v", name, o)
+		}
 	}
 }

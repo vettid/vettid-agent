@@ -36,6 +36,7 @@ type action struct {
 type PamLine struct {
 	Include   string // the file named by include, substack or @include
 	Substack  bool
+	AtInclude bool   // @include, which only Debian's libpam knows
 	Module    string // the module's base name, without ".so"
 	Args      []string
 	Optional  bool // the type had a leading "-": the module may not be installed
@@ -45,6 +46,8 @@ type PamLine struct {
 	sub       []PamLine // a substack's lines, after expansion
 	rawModule string
 }
+
+var jumpRE = regexp.MustCompile(`^[1-9][0-9]{0,2}$`)
 
 var errPam = errors.New("a line of a PAM file does not parse")
 
@@ -109,7 +112,10 @@ func parseAction(s string) (action, error) {
 	case "reset":
 		return action{kind: actReset}, nil
 	}
-	if n, err := strconv.Atoi(s); err == nil && n >= 0 && n < 1000 {
+	// A jump is 1 to 999 (libpam refuses 0, and makes every result bad);
+	// anything else is not judged.
+	if jumpRE.MatchString(s) {
+		n, _ := strconv.Atoi(s)
 		return action{kind: actJump, n: n}, nil
 	}
 	return action{}, errPam
@@ -191,7 +197,7 @@ func ParsePam(text string) ([]PamLine, error) {
 			if len(f) != 1 {
 				return nil, errPam
 			}
-			out = append(out, PamLine{Include: f[0]})
+			out = append(out, PamLine{Include: f[0], AtInclude: true})
 			continue
 		}
 		f, err := splitPam(l)
@@ -252,7 +258,12 @@ const (
 )
 
 // pamBudget is what is left of the include walk's work.
-type pamBudget struct{ reads, lines int }
+type pamBudget struct {
+	reads, lines int
+	// atInclude says the distribution's libpam knows @include (Debian's
+	// patch); elsewhere the line is one module that always fails.
+	atInclude bool
+}
 
 // expand reads a service's lines with each include inlined (a substack's
 // lines kept as a unit).
@@ -286,6 +297,9 @@ func expand(files PamFiles, name string, depth int, b *pamBudget) ([]PamLine, er
 			out = append(out, l)
 			continue
 		}
+		if l.AtInclude && !b.atInclude {
+			return nil, errPamAtInclude
+		}
 		sub, err := expand(files, l.Include, depth+1, b)
 		if err != nil {
 			return nil, err
@@ -300,10 +314,11 @@ func expand(files PamFiles, name string, depth int, b *pamBudget) ([]PamLine, er
 }
 
 var (
-	errNoPamFile = errors.New("a PAM file is missing")
-	errPamWork   = errors.New("the PAM includes are too many to walk")
-	errPamIgnore = errors.New("a PAM module's ignore result meets ok or done")
-	errPamJump   = errors.New("a PAM jump leaves its substack")
+	errNoPamFile    = errors.New("a PAM file is missing")
+	errPamWork      = errors.New("the PAM includes are too many to walk")
+	errPamAtInclude = errors.New("@include in a PAM file of a libpam that may not know it")
+	errPamIgnore    = errors.New("a PAM module's ignore result meets ok or done")
+	errPamJump      = errors.New("a PAM jump leaves its substack")
 )
 
 // moduleClass is how the walk treats a module.
@@ -379,10 +394,11 @@ type wstate struct {
 
 // WalkStack walks one service's stack. rootokSucceeds is true for
 // polkit-1 (pam_rootok counts as always succeeding there; elsewhere it
-// always fails for the member). A service with no `auth` line at all uses
+// always fails for the member). atInclude says the libpam knows @include.
+// A service with no `auth` line at all uses
 // the stack of `other`, as Linux-PAM does.
-func WalkStack(files PamFiles, service string, rootokSucceeds bool) (StackResult, error) {
-	b := &pamBudget{}
+func WalkStack(files PamFiles, service string, rootokSucceeds, atInclude bool) (StackResult, error) {
+	b := &pamBudget{atInclude: atInclude}
 	lines, err := expand(files, service, 0, b)
 	if err != nil {
 		return StackResult{}, err
@@ -458,6 +474,13 @@ func scanModules(lines []PamLine, res *StackResult) {
 			scanModules(l.sub, res)
 			continue
 		}
+		if !strings.HasSuffix(path.Base(l.rawModule), ".so") {
+			// A name without ".so" is not one libpam loads as the code
+			// reads it: not judged.
+			if res.Unknown == "" {
+				res.Unknown = l.Module
+			}
+		}
 		if strings.Contains(l.rawModule, "/") && !systemModuleDir(path.Dir(l.rawModule)) {
 			// A module outside the system's module folders is not one the
 			// code knows, whatever its name (§11.1).
@@ -525,11 +548,17 @@ func (w *walker) run(lines []flatLine, rootokSucceeds bool) (map[outcome]bool, e
 		var mods []modResult // what the line's module may return
 		switch classOf(l.PamLine) {
 		case classPermit:
-			mods = []modResult{{success: true}}
+			// Any module may fail to load (not installed: MODULE_UNKNOWN),
+			// and then the line's failure actions apply, whatever the
+			// type's leading "-" says (it only silences the log).
+			mods = []modResult{{success: true}, {success: false}}
 		case classDeny:
 			mods = []modResult{{success: false}}
 		case classRootok:
 			mods = []modResult{{success: rootokSucceeds}}
+			if rootokSucceeds {
+				mods = append(mods, modResult{success: false})
+			}
 		case classTimestamp:
 			mods = []modResult{{success: false}}
 		case classDecider:
@@ -566,10 +595,6 @@ func (w *walker) run(lines []flatLine, rootokSucceeds bool) (map[outcome]bool, e
 					nexts = append(nexts, next{a, false, false, m.tainted})
 				}
 			}
-		}
-		if l.Optional {
-			// The module may not be installed: the line is then skipped.
-			nexts = append(nexts, next{action{kind: actIgnore}, false, false, false})
 		}
 		for _, n := range nexts {
 			ns := s
@@ -663,4 +688,24 @@ func (w *walker) run(lines []flatLine, rootokSucceeds bool) (map[outcome]bool, e
 		return nil, err
 	}
 	return finals, nil
+}
+
+// DebianLibpam says whether an os-release text names Debian or a
+// distribution made from it (ID or ID_LIKE): the libpam of those carries
+// Debian's patch for `@include`, which no other libpam knows (there the line
+// is one module that always fails). An unreadable or empty text says no.
+func DebianLibpam(osRelease string) bool {
+	for _, l := range strings.Split(osRelease, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(l), "=")
+		if !ok || (k != "ID" && k != "ID_LIKE") {
+			continue
+		}
+		v = strings.Trim(v, "\"'")
+		for _, w := range strings.Fields(v) {
+			if w == "debian" || w == "ubuntu" {
+				return true
+			}
+		}
+	}
+	return false
 }

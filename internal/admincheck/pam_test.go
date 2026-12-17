@@ -73,7 +73,7 @@ func TestStockStacksDoNotCount(t *testing.T) {
 			if _, ok := files[svc]; !ok {
 				continue
 			}
-			r, err := WalkStack(pamFiles(files), svc, false)
+			r, err := WalkStack(pamFiles(files), svc, false, true)
 			if err != nil || r.NoPassword {
 				t.Errorf("%s %s: %+v %v", name, svc, r, err)
 			}
@@ -83,7 +83,7 @@ func TestStockStacksDoNotCount(t *testing.T) {
 		}
 	}
 	// The Debian stack, as polkit would run it, is no different.
-	r, err := WalkStack(pamFiles(map[string]string{"polkit-1": "@include common-auth\n", "common-auth": debianCommonAuth}), "polkit-1", true)
+	r, err := WalkStack(pamFiles(map[string]string{"polkit-1": "@include common-auth\n", "common-auth": debianCommonAuth}), "polkit-1", true, true)
 	if err != nil || r.NoPassword {
 		t.Errorf("%+v %v", r, err)
 	}
@@ -145,7 +145,7 @@ func TestStacksThatSkipThePassword(t *testing.T) {
 		{"optional pam_permit alone", "sudo", map[string]string{"sudo": "auth optional pam_permit.so\n"}, false, true},
 		{"a dash module may be missing", "sudo", map[string]string{"sudo": "-auth [success=1 default=ignore] pam_systemd_home.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n"}, false, false},
 	} {
-		r, err := WalkStack(pamFiles(c.files), c.svc, c.rootok)
+		r, err := WalkStack(pamFiles(c.files), c.svc, c.rootok, true)
 		if err != nil {
 			t.Errorf("%s: %v", c.name, err)
 			continue
@@ -157,12 +157,12 @@ func TestStacksThatSkipThePassword(t *testing.T) {
 }
 
 func TestPamUnknownAndBrokenFailClosed(t *testing.T) {
-	r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required pam_unix.so\nauth required pam_google_authenticator.so\n"}), "sudo", false)
+	r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required pam_unix.so\nauth required pam_google_authenticator.so\n"}), "sudo", false, true)
 	if err == nil || r.Unknown != "pam_google_authenticator" {
 		t.Errorf("%+v %v", r, err)
 	}
 	// An unknown module no path reaches is still told.
-	r, err = WalkStack(pamFiles(map[string]string{"sudo": "auth requisite pam_deny.so\nauth required pam_mystery.so\n"}), "sudo", false)
+	r, err = WalkStack(pamFiles(map[string]string{"sudo": "auth requisite pam_deny.so\nauth required pam_mystery.so\n"}), "sudo", false, true)
 	if err == nil || r.Unknown != "pam_mystery" {
 		t.Errorf("unreachable: %+v %v", r, err)
 	}
@@ -177,14 +177,14 @@ func TestPamUnknownAndBrokenFailClosed(t *testing.T) {
 		"a bad action":        {"sudo": "auth [success=jump default=ignore] pam_unix.so\n"},
 		"a bad value":         {"sudo": "auth [nonsense=ok] pam_unix.so\n"},
 	} {
-		if _, err := WalkStack(pamFiles(files), "sudo", false); err == nil {
+		if _, err := WalkStack(pamFiles(files), "sudo", false, true); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 }
 
 func TestPamTimestampIsWalkedAsFailingAndReported(t *testing.T) {
-	r, err := WalkStack(pamFiles(map[string]string{"x": "auth sufficient pam_timestamp.so timestamp_timeout=300\nauth include system-auth\n", "system-auth": fedoraSystemAuth}), "x", false)
+	r, err := WalkStack(pamFiles(map[string]string{"x": "auth sufficient pam_timestamp.so timestamp_timeout=300\nauth include system-auth\n", "system-auth": fedoraSystemAuth}), "x", false, true)
 	if err != nil || r.NoPassword || !r.Timestamp {
 		t.Errorf("%+v %v", r, err)
 	}
@@ -257,7 +257,7 @@ func TestPamModuleByPath(t *testing.T) {
 		"../security/pam_unix.so":                        true,
 		"/usr/lib/security/sub/pam_unix.so":              true,
 	} {
-		r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required " + path + "\n"}), "sudo", false)
+		r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required " + path + "\n"}), "sudo", false, true)
 		if (r.Unknown != "") != unknown || (err != nil) != unknown {
 			t.Errorf("%s: %+v %v", path, r, err)
 		}
@@ -280,7 +280,7 @@ func TestServiceWithNoAuthLinesUsesOther(t *testing.T) {
 		{"no other file", map[string]string{"svc": account}, false, true},
 		{"the service's own lines win", map[string]string{"svc": "auth required pam_deny.so\n", "other": "auth sufficient pam_permit.so\n"}, false, false},
 	} {
-		r, err := WalkStack(pamFiles(c.files), "svc", false)
+		r, err := WalkStack(pamFiles(c.files), "svc", false, true)
 		if (err != nil) != c.err || r.NoPassword != c.counted {
 			t.Errorf("%s: %+v %v", c.name, r, err)
 		}
@@ -312,7 +312,7 @@ func TestPamJumpCountsASubstackAsOneModule(t *testing.T) {
 		{"default=ok", map[string]string{"sudo": "auth [success=bad default=ok] pam_succeed_if.so user = x\nauth required pam_permit.so\n"}, false, errPamIgnore},
 		{"an unreached ignore=ok is not walked", map[string]string{"sudo": "auth requisite pam_deny.so\nauth [success=bad default=bad ignore=ok] pam_succeed_if.so user = x\n"}, false, nil},
 	} {
-		r, err := WalkStack(pamFiles(c.files), "sudo", false)
+		r, err := WalkStack(pamFiles(c.files), "sudo", false, true)
 		if !errors.Is(err, c.err) || (c.err == nil && r.NoPassword != c.counted) {
 			t.Errorf("%s: counted %v err %v, want %v / %v", c.name, r.NoPassword, err, c.counted, c.err)
 		}
@@ -324,5 +324,59 @@ func TestPamFirstDefaultWins(t *testing.T) {
 	s, f, ign, err := parseControl("[success=ok default=die default=ignore]")
 	if err != nil || s.kind != actOK || len(f) != 1 || f[0].kind != actDie || ign.kind != actDie {
 		t.Errorf("%+v %+v %+v %v", s, f, ign, err)
+	}
+}
+
+// A module that can't be loaded returns MODULE_UNKNOWN, so the line's
+// failure actions apply, and a leading "-" only silences the log
+// (AGENT-LINUX-RUNTIME §11.1).
+func TestMissingModuleTakesTheFailurePath(t *testing.T) {
+	files := map[string]string{"sudo": "-auth [success=ignore default=1] pam_permit.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n"}
+	r, err := WalkStack(pamFiles(files), "sudo", false, true)
+	if err != nil || !r.NoPassword {
+		t.Errorf("a missing -auth module skips the deny: %+v %v", r, err)
+	}
+	files = map[string]string{"sudo": "auth [success=ignore default=1] pam_rootok.so\nauth requisite pam_deny.so\nauth required pam_permit.so\n"}
+	r, err = WalkStack(pamFiles(files), "sudo", true, true)
+	if err != nil || !r.NoPassword {
+		t.Errorf("a missing pam_rootok too: %+v %v", r, err)
+	}
+}
+
+func TestJumpsAreOneTo999(t *testing.T) {
+	for _, j := range []string{"0", "1000", "-1", "01x", "", "2147483648"} {
+		files := map[string]string{"sudo": "auth [success=" + j + " default=ignore] pam_permit.so\nauth required pam_deny.so\n"}
+		if _, err := WalkStack(pamFiles(files), "sudo", false, true); err == nil {
+			t.Errorf("jump %q was accepted", j)
+		}
+	}
+	files := map[string]string{"sudo": "auth [success=999 default=ignore] pam_permit.so\nauth required pam_deny.so\n"}
+	if _, err := WalkStack(pamFiles(files), "sudo", false, true); errors.Is(err, errPam) {
+		t.Errorf("jump 999 refused: %v", err)
+	}
+}
+
+func TestAtIncludeOnlyWhereLibpamKnowsIt(t *testing.T) {
+	files := map[string]string{"sudo": "@include common-auth\n", "common-auth": debianCommonAuth}
+	if _, err := WalkStack(pamFiles(files), "sudo", false, false); !errors.Is(err, errPamAtInclude) {
+		t.Errorf("@include judged where libpam may not know it: %v", err)
+	}
+	if _, err := WalkStack(pamFiles(files), "sudo", false, true); err != nil {
+		t.Errorf("Debian: %v", err)
+	}
+	for text, want := range map[string]bool{
+		"ID=debian\n": true, "ID=ubuntu\nID_LIKE=debian\n": true, "ID=\"linuxmint\"\nID_LIKE=\"ubuntu debian\"\n": true,
+		"ID=fedora\n": false, "ID=arch\n": false, "": false, "ID=debianish\n": false, "NAME=debian\n": false,
+	} {
+		if got := DebianLibpam(text); got != want {
+			t.Errorf("%q: %v", text, got)
+		}
+	}
+}
+
+func TestModuleNameNeedsSo(t *testing.T) {
+	r, err := WalkStack(pamFiles(map[string]string{"sudo": "auth required pam_unix\n"}), "sudo", false, true)
+	if err == nil || r.Unknown == "" {
+		t.Errorf("a name without .so was judged: %+v %v", r, err)
 	}
 }

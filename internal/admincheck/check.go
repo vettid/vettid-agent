@@ -251,7 +251,9 @@ type checkRun struct {
 	// sudoersReads counts the files and folders the sudoers include walk has
 	// read; it is bounded in all (maxSudoersReads).
 	sudoersReads int
-	acc          *Accounts
+	// atInclude: the libpam knows @include (atIncludeSupported).
+	atInclude, atIncludeKnown bool
+	acc                       *Accounts
 	// facts gathered for the empty-password judgment
 	member     Subject
 	rules      []*Rules
@@ -819,6 +821,24 @@ func (k *checkRun) pamFiles() PamFiles {
 	}
 }
 
+// atIncludeSupported says whether the libpam of this system knows
+// `@include`: by /etc/os-release (or /usr/lib/os-release) naming Debian or
+// Ubuntu in ID or ID_LIKE. A file that can't be read says no, and a stack
+// that uses @include is then not judged.
+func (k *checkRun) atIncludeSupported() bool {
+	if k.atIncludeKnown {
+		return k.atInclude
+	}
+	k.atIncludeKnown = true
+	for _, p := range []string{"/etc/os-release", "/usr/lib/os-release"} {
+		if b, ok := k.input("os_release", p, 1<<16); ok {
+			k.atInclude = DebianLibpam(string(b))
+			return k.atInclude
+		}
+	}
+	return false
+}
+
 func (k *checkRun) pam() {
 	files := k.pamFiles()
 	services := slices.Clone(pamServices)
@@ -857,7 +877,7 @@ func (k *checkRun) pam() {
 				continue
 			}
 		}
-		res, err := WalkStack(files, top, svc == "polkit-1")
+		res, err := WalkStack(files, top, svc == "polkit-1", k.atIncludeSupported())
 		switch {
 		case res.Unknown != "":
 			k.c.NotChecked(NUnknownPam, res.Unknown)
