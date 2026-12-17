@@ -163,15 +163,21 @@ var (
 	ErrRefused     = &Error{Code: "refused", Text: vaultconn.TextRefused}
 	ErrSuperseded  = &Error{Code: "superseded", Text: TextSuperseded}
 	ErrWithheld    = &Error{Code: "withheld", Text: TextWithheld}
-	// ErrRunNotStarted is a run approved after its tool call returned
-	// pending: this build cannot start it then (A3.8b part 4 will), so
-	// its value is zeroed on arrival and nothing is run (chosen; not in
-	// the spec).
+	// ErrRunNotStarted is a run approved on the phone after its tool call
+	// returned: this build cannot start it then (A3.8b part 4 will), so
+	// its value is zeroed on arrival and nothing is run. ErrRunLate is the
+	// same for a run whose value came late without a referral (a slow
+	// vault). (chosen; not in the spec)
 	ErrRunNotStarted = &Error{Code: "run_not_started", Text: TextRunNotStarted}
+	ErrRunLate       = &Error{Code: "run_not_started", Text: TextRunLate}
 )
 
-// TextRunNotStarted answers ErrRunNotStarted (chosen; not in the spec).
-const TextRunNotStarted = "Your phone approved the run, but this version of the connector cannot start a run after an approval yet. Nothing was run."
+// TextRunNotStarted and TextRunLate answer ErrRunNotStarted and
+// ErrRunLate (chosen; not in the spec).
+const (
+	TextRunNotStarted = "Your phone approved the run, but this version of the connector cannot start a run after an approval yet. Nothing was run."
+	TextRunLate       = "Your vault's answer came after this call ended, so nothing was run. Try again."
+)
 
 // Conn is what this package uses of *vaultconn.Conn.
 type Conn interface {
@@ -1121,12 +1127,16 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 	defer c.mu.Unlock()
 	clear(e.body)
 	if e.handed && e.op == OpRun && res != nil {
-		// A run's value that arrives once its tool call returned pending
-		// has no run to go to: zeroed now, never kept for Status
-		// (ErrRunNotStarted).
+		// A run's value that arrives once its tool call returned (pending,
+		// or vault_unreachable with the id) has no run to go to: zeroed
+		// now, never kept for Status. The text says the phone approved it
+		// only when the vault referred it (approval.waiting).
 		res.Wipe()
-		res, err = nil, ErrRunNotStarted
-		c.log.Warn("agent.request: a run approved after its tool call ended was not started", "id", e.id)
+		res, err = nil, ErrRunLate
+		if e.waiting {
+			err = ErrRunNotStarted
+		}
+		c.log.Warn("agent.request: a run whose value came after its tool call ended was not started", "id", e.id, "referred", e.waiting)
 	}
 	e.done, e.res, e.err = true, res, err
 	if finishHook != nil {

@@ -453,7 +453,9 @@ func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 	close(approve)
 	eventually(t, "the value's arrival", func() bool { return len(got()) == 1 })
 	res, err := status(t, e, out.RequestID)
-	if !errors.Is(err, ErrRunNotStarted) || err.Error() != TextRunNotStarted || res != nil {
+	var re *Error
+	if !errors.As(err, &re) || re.Code != "run_not_started" || res != nil ||
+		re.Text != "Your phone approved the run, but this version of the connector cannot start a run after an approval yet. Nothing was run." {
 		t.Fatalf("Status: %+v, %v", res, err)
 	}
 	if b := got()[0]; !bytes.Equal(b, make([]byte, len(b))) {
@@ -502,5 +504,63 @@ func TestRunWipeClearsCapacity(t *testing.T) {
 	r.Wipe()
 	if !bytes.Equal(buf, make([]byte, len(buf))) {
 		t.Errorf("after Wipe: %q", buf)
+	}
+}
+
+// TestRunLateValueNotReferred: a run's value that comes after its tool
+// call returned, with no referral, is zeroed on arrival too, and Status
+// answers run_not_started without saying the phone approved it: after a
+// slow answer (pending), and after silence (vault_unreachable with the
+// request's id).
+func TestRunLateValueNotReferred(t *testing.T) {
+	t.Cleanup(func() { valueBuf = func(n int) []byte { return make([]byte, 0, n) } })
+	for _, silent := range []bool{false, true} {
+		var mu sync.Mutex
+		var bufs [][]byte
+		valueBuf = func(n int) []byte {
+			b := make([]byte, 0, n)
+			mu.Lock()
+			bufs = append(bufs, b[:n])
+			mu.Unlock()
+			return b
+		}
+		got := func() [][]byte {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(bufs)
+		}
+		release := make(chan struct{})
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+			<-release
+			return ok(runBody(`"` + secret + `"`)), nil
+		}, nil)
+		if silent {
+			// Nothing from the vault since the call began.
+			e.conn.mu.Lock()
+			e.conn.alive, e.conn.contact = false, time.Time{}
+			e.conn.mu.Unlock()
+		}
+		var id string
+		out, err := e.c.Run(context.Background(), runReq())
+		var ue *Error
+		switch {
+		case silent && errors.As(err, &ue) && ue.Code == "vault_unreachable" && ue.RequestID != "":
+			id = ue.RequestID
+		case !silent && err == nil && out.Pending && !out.Waiting:
+			id = out.RequestID
+		default:
+			t.Fatalf("Run (silent %v): %+v, %v", silent, out, err)
+		}
+		close(release)
+		eventually(t, "the value's arrival", func() bool { return len(got()) == 1 })
+		res, err := status(t, e, id)
+		var re *Error
+		if !errors.As(err, &re) || re.Code != "run_not_started" || res != nil ||
+			re.Text != "Your vault's answer came after this call ended, so nothing was run. Try again." {
+			t.Fatalf("Status (silent %v): %+v, %v", silent, res, err)
+		}
+		if b := got()[0]; !bytes.Equal(b, make([]byte, len(b))) {
+			t.Errorf("silent %v: the value was not zeroed on arrival", silent)
+		}
 	}
 }

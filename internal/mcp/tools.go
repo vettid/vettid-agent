@@ -139,11 +139,12 @@ func (s *Server) toolSet() []*tool {
 		{
 			def: runWithSecretDef,
 			run: s.runWithSecret,
-			// Without Runs it answers here and asks the vault nothing; with
-			// Runs it asks the vault, so BeforeCall runs for it as for any
-			// tool that does.
-			hide:  s.o.InService && s.o.Runs == nil,
-			local: s.o.Runs == nil,
+			// Run only in the service with Runs (runsHere). Otherwise it
+			// answers here and asks the vault nothing, listed outside the
+			// service and hidden in it; when it runs, it asks the vault, so
+			// BeforeCall runs for it as for any tool that does.
+			hide:  s.o.InService && !s.runsHere(),
+			local: !s.runsHere(),
 		},
 		{
 			def: toolDef{
@@ -229,7 +230,13 @@ func decodeArgs(args json.RawMessage, v any, allowed ...string) bool {
 // names are among allowed, exactly, each at most once, with no null
 // value.
 func checkMembers(args json.RawMessage, allowed []string) bool {
-	d := json.NewDecoder(bytes.NewReader(args))
+	return checkObject(args, func(name string) bool { return slices.Contains(allowed, name) })
+}
+
+// checkObject reports whether raw is one JSON object whose member names
+// each pass allowed and appear at most once, with no null value.
+func checkObject(raw json.RawMessage, allowed func(string) bool) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
 		return false
 	}
@@ -240,7 +247,7 @@ func checkMembers(args json.RawMessage, allowed []string) bool {
 			return false
 		}
 		name, ok := t.(string)
-		if !ok || seen[name] || !slices.Contains(allowed, name) {
+		if !ok || seen[name] || !allowed(name) {
 			return false
 		}
 		seen[name] = true

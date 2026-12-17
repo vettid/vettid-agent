@@ -3,7 +3,9 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/leash/request"
 )
@@ -74,11 +76,20 @@ type RunCall struct {
 	Timeout   time.Duration
 }
 
-// RunOutcome is a run's outcome: Pending (the vault referred it; the
-// request's id, as request.Outcome) or Answer.
+// RunOutcome is a run's outcome: Pending (the vault referred it) or
+// Answer.
 type RunOutcome struct {
-	Pending *request.Outcome
+	Pending *RunPending
 	Answer  *RunAnswer
+}
+
+// RunPending is a run that is not answered yet: its request's id, whether
+// the vault holds it for the member's approval, and the text to show (as
+// request.Outcome's, which may hold a Result: this holds none).
+type RunPending struct {
+	RequestID string
+	Waiting   bool
+	Text      string
 }
 
 // RunAnswer is a run's answer (AGENT-PLAN §4.9 "The output"): Stdout and
@@ -101,47 +112,26 @@ const (
 	DefaultRunTimeout = 60
 )
 
-// runWithSecret answers leash.run_with_secret. Without Runs (outside the
-// service: runs need the separate-account mode, AGENT-PLAN AG14, §4.9
-// "Only there") every call answers separate_account_required, and nothing
-// is sent to the vault: a connector never runs a program in its own
-// process. With Runs, the call is checked here for its types and the
-// schema's bounds, and run; its answer is collected here, in this call,
-// never through leash.check_status.
+// runsHere says whether this server runs programs: only in the service
+// (InService) and only with Runs. Anywhere else the tool is the
+// same-account refusal (AGENT-PLAN AG14, §4.9 "Only there"), so a
+// connector in the agent's own account never runs a program, whatever
+// it was given.
+func (s *Server) runsHere() bool { return s.o.InService && s.o.Runs != nil }
+
+// runWithSecret answers leash.run_with_secret. Where this server does not
+// run programs (runsHere) every call answers separate_account_required,
+// and nothing is sent to the vault: a connector never runs a program in
+// its own process. Otherwise the call is checked here against the input
+// schema, its members' contents included (parseRunArgs), and run; its answer
+// is collected here, in this call, never through leash.check_status.
 func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolOut {
-	if s.o.Runs == nil {
+	if !s.runsHere() {
 		return errorOut(SeparateAccountRequired(), time.Time{})
 	}
-	var a struct {
-		ItemID         *string            `json:"item_id"`
-		FieldID        *string            `json:"field_id"`
-		Argv           *[]string          `json:"argv"`
-		Cwd            *string            `json:"cwd"`
-		How            *string            `json:"how"`
-		Name           *string            `json:"name"`
-		Env            *map[string]string `json:"env"`
-		TimeoutSeconds *int               `json:"timeout_seconds"`
-	}
-	if !decodeArgs(args, &a, "item_id", "field_id", "argv", "cwd", "how", "name", "env", "timeout_seconds") ||
-		a.ItemID == nil || a.FieldID == nil || a.Argv == nil || a.How == nil {
+	c, ok := parseRunArgs(args)
+	if !ok {
 		return badArguments()
-	}
-	c := RunCall{ItemID: *a.ItemID, FieldID: *a.FieldID, Argv: *a.Argv, How: *a.How,
-		Timeout: DefaultRunTimeout * time.Second}
-	if a.Cwd != nil {
-		c.Cwd = *a.Cwd
-	}
-	if a.Name != nil {
-		c.Name = *a.Name
-	}
-	if a.Env != nil {
-		c.Env = *a.Env
-	}
-	if a.TimeoutSeconds != nil {
-		if *a.TimeoutSeconds < MinRunTimeout || *a.TimeoutSeconds > MaxRunTimeout {
-			return badArguments()
-		}
-		c.Timeout = time.Duration(*a.TimeoutSeconds) * time.Second
 	}
 	o, err := s.o.Runs.Run(ctx, c)
 	switch {
@@ -150,11 +140,149 @@ func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolO
 	case o == nil:
 		return errorOut(nil, s.o.Now())
 	case o.Pending != nil:
-		return pendingOut(o.Pending)
+		return pendingOut(&request.Outcome{Pending: true, RequestID: o.Pending.RequestID, Waiting: o.Pending.Waiting,
+			Text: o.Pending.Text})
 	case o.Answer == nil:
 		return errorOut(nil, s.o.Now())
 	}
 	return runAnswerOut(o.Answer)
+}
+
+var runNameRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
+
+// parseRunArgs reads a call's arguments as the input schema has them, before
+// anything is converted: one object of the schema's members, each once
+// and never null, item_id, field_id, argv and how present; valid UTF-8
+// with no lone surrogate escape (encoding/json would turn either into
+// U+FFFD, a string other than the one sent); argv 1 to 64 strings, none
+// null, each at most 4,096 bytes and 32,768 in all; how env, stdin or
+// file; name and each env name by the name rule; env an object of at
+// most 32 strings, each name once, none null, each at most 4,096 bytes;
+// timeout_seconds an integer from 1 to 600 (60 when absent). The rest
+// (the ids, the request's other rules, cwd, the program) is Runs' to
+// check.
+func parseRunArgs(args json.RawMessage) (RunCall, bool) {
+	if !utf8.Valid(args) || loneSurrogate(args) {
+		return RunCall{}, false
+	}
+	var a struct {
+		ItemID         *string          `json:"item_id"`
+		FieldID        *string          `json:"field_id"`
+		Argv           *[]*string       `json:"argv"`
+		Cwd            *string          `json:"cwd"`
+		How            *string          `json:"how"`
+		Name           *string          `json:"name"`
+		Env            *json.RawMessage `json:"env"`
+		TimeoutSeconds *int             `json:"timeout_seconds"`
+	}
+	if !decodeArgs(args, &a, "item_id", "field_id", "argv", "cwd", "how", "name", "env", "timeout_seconds") ||
+		a.ItemID == nil || a.FieldID == nil || a.Argv == nil || a.How == nil {
+		return RunCall{}, false
+	}
+	c := RunCall{ItemID: *a.ItemID, FieldID: *a.FieldID, How: *a.How, Timeout: DefaultRunTimeout * time.Second}
+	if n := len(*a.Argv); n < 1 || n > request.MaxArgv {
+		return RunCall{}, false
+	}
+	total := 0
+	for _, p := range *a.Argv {
+		if p == nil || len(*p) > request.MaxArg {
+			return RunCall{}, false
+		}
+		total += len(*p)
+		c.Argv = append(c.Argv, *p)
+	}
+	if total > request.MaxArgvTotal {
+		return RunCall{}, false
+	}
+	switch c.How {
+	case request.HowEnv, request.HowStdin, request.HowFile:
+	default:
+		return RunCall{}, false
+	}
+	if a.Cwd != nil {
+		c.Cwd = *a.Cwd
+	}
+	if a.Name != nil {
+		if !runNameRE.MatchString(*a.Name) {
+			return RunCall{}, false
+		}
+		c.Name = *a.Name
+	}
+	if a.Env != nil {
+		if !checkObject(*a.Env, runNameRE.MatchString) {
+			return RunCall{}, false
+		}
+		var env map[string]string
+		if json.Unmarshal(*a.Env, &env) != nil || len(env) > request.MaxRunEnv {
+			return RunCall{}, false
+		}
+		for _, v := range env {
+			if len(v) > request.MaxEnvValue {
+				return RunCall{}, false
+			}
+		}
+		c.Env = env
+	}
+	if a.TimeoutSeconds != nil {
+		if *a.TimeoutSeconds < MinRunTimeout || *a.TimeoutSeconds > MaxRunTimeout {
+			return RunCall{}, false
+		}
+		c.Timeout = time.Duration(*a.TimeoutSeconds) * time.Second
+	}
+	return c, true
+}
+
+// loneSurrogate reports whether the JSON text b holds a \u escape of a
+// surrogate that is not part of a pair (a high one followed by a low one).
+func loneSurrogate(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' || i+1 >= len(b) {
+			continue
+		}
+		if b[i+1] != 'u' {
+			i++ // the escaped character
+			continue
+		}
+		r, ok := hex4(b[i+2:])
+		if !ok {
+			return false // not valid JSON: decodeArgs refuses it
+		}
+		i += 5
+		switch {
+		case 0xDC00 <= r && r <= 0xDFFF:
+			return true
+		case 0xD800 <= r && r <= 0xDBFF:
+			if i+6 < len(b) && b[i+1] == '\\' && b[i+2] == 'u' {
+				if r2, ok := hex4(b[i+3:]); ok && 0xDC00 <= r2 && r2 <= 0xDFFF {
+					i += 6
+					continue
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func hex4(b []byte) (rune, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var r rune
+	for _, c := range b[:4] {
+		switch {
+		case '0' <= c && c <= '9':
+			c -= '0'
+		case 'a' <= c && c <= 'f':
+			c = c - 'a' + 10
+		case 'A' <= c && c <= 'F':
+			c = c - 'A' + 10
+		default:
+			return 0, false
+		}
+		r = r<<4 | rune(c)
+	}
+	return r, true
 }
 
 // runAnswerOut is a run's answer as the tool's result: {status: "ok",

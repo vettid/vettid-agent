@@ -218,7 +218,7 @@ func TestRunInTheService(t *testing.T) {
 		t.Error("exit_code left out; want null")
 	}
 	got := r.seen()[1]
-	if got.Timeout != DefaultRunTimeout*time.Second || got.Cwd != "/w" || got.Name != "" || got.Env != nil || got.How != "stdin" {
+	if got.Timeout != 60*time.Second || got.Cwd != "/w" || got.Name != "" || got.Env != nil || got.How != "stdin" {
 		t.Errorf("call %+v", got)
 	}
 }
@@ -231,7 +231,7 @@ func TestRunInTheServicePendingAndErrors(t *testing.T) {
 	s := newSession(t, &fakeRequests{}, func(o *Options) { o.InService, o.Runs = true, r })
 	s.init()
 	r.run = func(RunCall) (*RunOutcome, error) {
-		return &RunOutcome{Pending: &request.Outcome{Pending: true, RequestID: "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", Waiting: true, Text: request.TextWaiting}}, nil
+		return &RunOutcome{Pending: &RunPending{RequestID: "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", Waiting: true, Text: request.TextWaiting}}, nil
 	}
 	if sc, isErr := s.toolCall(1, ToolRunWithSecret, runArgs); isErr || sc["status"] != "pending" ||
 		sc["request_id"] != "01JB2Z6V9K3M4N5P6Q7R8S9XYZ" || sc["waiting_for_approval"] != true {
@@ -289,18 +289,124 @@ func TestRunInTheServiceBadArguments(t *testing.T) {
 		`{` + base + `,"cwd":null}`,
 		`{` + base + `,"env":{"A":1}}`,
 		`{"item_id":"` + testItem + `","field_id":"pw","argv":"git","how":"stdin"}`,
+		// Inside the members, before any conversion.
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":["git",null],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":[],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":[` + strings.Repeat(`"a",`, 64) + `"a"],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":["` + strings.Repeat("a", 4097) + `"],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":[` + strings.Repeat(`"`+strings.Repeat("a", 4096)+`",`, 8) + `"a"],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":["git"],"how":"pipe"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":["git"],"how":"env","name":"lower"}`,
+		`{` + base + `,"env":{"A":null}}`,
+		`{` + base + `,"env":{"A":"1","A":"2"}}`,
+		`{` + base + `,"env":{"a":"1"}}`,
+		`{` + base + `,"env":{"A":"` + strings.Repeat("v", 4097) + `"}}`,
+		`{` + base + `,"env":` + manyEnv(33) + `}`,
+		`{` + base + `,"env":[]}`,
+		`{` + base + `,"cwd":"/w\udc00"}`,
+		`{` + base + `,"cwd":"/w\ud800x"}`,
+		`{` + base + `,"cwd":"/w\ud800\u0041"}`,
 		`{"item_id":"` + testItem + `","field_id":"pw","argv":["git"],"how":"stdin","argv":["x"]}`,
 	} {
 		if sc, isErr := s.toolCall(i+1, ToolRunWithSecret, args); !isErr || sc["code"] != "bad_request" {
 			t.Errorf("%s: %v", args, sc)
 		}
 	}
+	// Malformed UTF-8 inside a string, as raw bytes: the server refuses
+	// the whole line before the tool (a parse error); the tool's own check
+	// is a backstop, tested here directly.
+	if _, ok := parseRunArgs([]byte(`{` + base + `,"cwd":"/w` + "\xff" + `"}`)); ok {
+		t.Error("invalid UTF-8 accepted")
+	}
+	if _, ok := parseRunArgs([]byte(`{` + base + `,"cwd":"/w"}`)); !ok {
+		t.Error("the same call with valid UTF-8 refused")
+	}
 	for _, sec := range []int{1, 600} {
 		if sc, isErr := s.toolCall(100+sec, ToolRunWithSecret, `{`+base+`,"timeout_seconds":`+itoa(sec)+`}`); isErr {
 			t.Errorf("timeout %d: %v", sec, sc)
 		}
 	}
-	if got := r.seen(); len(got) != 2 || got[0].Timeout != time.Second || got[1].Timeout != 600*time.Second {
-		t.Errorf("Runs asked %+v; want only the two in bounds", got)
+	// At the bounds, and a pair of surrogate escapes, are accepted.
+	for i, args := range []string{
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":[` + strings.Repeat(`"a",`, 63) + `"a"],"how":"stdin"}`,
+		`{"item_id":"` + testItem + `","field_id":"pw","argv":[` + strings.Repeat(`"`+strings.Repeat("a", 4096)+`",`, 7) + `"` + strings.Repeat("a", 4096) + `"],"how":"stdin"}`,
+		`{` + base + `,"env":` + manyEnv(32) + `}`,
+		`{` + base + `,"cwd":"/w\ud83d\ude00 é"}`,
+		// An escaped backslash, then text.
+		`{` + base + `,"cwd":"/w\\ud800"}`,
+	} {
+		if sc, isErr := s.toolCall(200+i, ToolRunWithSecret, args); isErr {
+			t.Errorf("%.80s: %v", args, sc)
+		}
+	}
+	got := r.seen()
+	if len(got) != 7 || got[0].Timeout != time.Second || got[1].Timeout != 600*time.Second || got[5].Cwd != "/w😀 é" ||
+		got[6].Cwd != `/w\ud800` {
+		t.Errorf("Runs asked %d times (%+v); want only the seven in bounds", len(got), got)
+	}
+}
+
+func manyEnv(n int) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"V%d":"x"`, i)
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// TestRunGate: the tool runs only in the service with Runs. In the four
+// combinations: outside the service, with or without Runs, it is listed
+// and answers separate_account_required, asking neither Runs nor the
+// vault, and with no BeforeCall; in the service without Runs it is not
+// listed; in the service with Runs it runs.
+func TestRunGate(t *testing.T) {
+	for _, c := range []struct {
+		inService, runs bool
+	}{{false, false}, {false, true}, {true, false}, {true, true}} {
+		r := &fakeRuns{run: answered(RunAnswer{Exited: true})}
+		f := &fakeRequests{}
+		var before atomic.Int32
+		s := newSession(t, f, func(o *Options) {
+			o.InService = c.inService
+			if c.runs {
+				o.Runs = r
+			}
+			o.BeforeCall = func() { before.Add(1) }
+		})
+		s.init()
+		names, _ := listTools(t, s)
+		listed := slices.Contains(names, ToolRunWithSecret)
+		var sc map[string]any
+		var isErr bool
+		if listed {
+			sc, isErr = s.toolCall(5, ToolRunWithSecret, runArgs)
+		} else {
+			// Not listed: a call to it is an unknown tool's.
+			s.send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"` + ToolRunWithSecret + `","arguments":` + runArgs + `}}`)
+			m := s.recv()
+			sc, isErr = map[string]any{"rpc_error": m["error"]}, true
+		}
+		switch {
+		case !c.inService:
+			if !listed || !isErr || sc["code"] != CodeSeparateAccountRequired || len(r.seen()) != 0 || before.Load() != 0 {
+				t.Errorf("%+v: listed %v, %v, Runs asked %d, BeforeCall %d", c, listed, sc, len(r.seen()), before.Load())
+			}
+		case !c.runs:
+			if listed || !isErr || sc["code"] == CodeSeparateAccountRequired || len(r.seen()) != 0 {
+				t.Errorf("%+v: listed %v, %v", c, listed, sc)
+			}
+		default:
+			if !listed || isErr || len(r.seen()) != 1 || before.Load() != 1 {
+				t.Errorf("%+v: listed %v, %v, Runs asked %d, BeforeCall %d", c, listed, sc, len(r.seen()), before.Load())
+			}
+		}
+		if seen := f.seen(); len(seen) != 0 {
+			t.Errorf("%+v: sent to the vault: %v", c, seen)
+		}
 	}
 }
