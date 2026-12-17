@@ -1,0 +1,122 @@
+//go:build linux
+
+package run
+
+// The separate-account rule on Linux (AGENT-PLAN §4.9, A5.6: "every
+// program, pinned or not, must sit in an administrator-only folder",
+// each folder up its path "owner root, no group or other write bit"). It
+// is judged on the file's own owner and mode, never on the connector's
+// account, which is not the member's: a folder the member can change
+// would pass a check made as the connector.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+)
+
+// maxFolderEntries bounds the entries folderEntries checks in a program's
+// folder (chosen; not in the spec, as on Windows): a folder with more is
+// refused rather than partly read.
+const maxFolderEntries = 4096
+
+// aclAttrs are the extended attributes that hold a POSIX access list. An
+// access list can give the member write access whatever the mode says
+// (the mode's group bits are then the list's mask), so a path that has
+// one is refused (chosen; not in the spec).
+var aclAttrs = []string{"system.posix_acl_access", "system.posix_acl_default"}
+
+// adminOnlyLevel judges one level of a resolved path: dir is not a link,
+// is owned by root, has no group or other write bit, and holds no access
+// list. parent is not used: on POSIX the same rule holds for the program,
+// its folder and every folder above it. A level that can't be read is
+// refused.
+func adminOnlyLevel(dir string, _ bool) error {
+	return adminOnlyAt1(dir)
+}
+
+func adminOnlyAt1(path string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return fmt.Errorf("can't be checked: %w", err)
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return errors.New("is a link")
+	}
+	if st.Uid != 0 {
+		return errors.New("is not owned by root")
+	}
+	if st.Mode&0o022 != 0 {
+		return errors.New("can be changed by a group or others")
+	}
+	for _, a := range aclAttrs {
+		if _, err := unix.Lgetxattr(path, a, nil); err == nil {
+			return errors.New("has an access list")
+		} else if !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP) {
+			return fmt.Errorf("can't be checked: %w", err)
+		}
+	}
+	return nil
+}
+
+// folderEntries checks every file and link directly in dir by the same
+// rule (a program loads what sits beside it): a link must be owned by
+// root and lead to a path that passes too. Plain subfolders are not
+// checked. A folder of more than maxFolderEntries entries is refused.
+func folderEntries(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("the program's folder %s can't be checked: %w", dir, err)
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(maxFolderEntries + 1)
+	if err != nil {
+		return fmt.Errorf("the program's folder %s can't be checked: %w", dir, err)
+	}
+	if len(names) > maxFolderEntries {
+		return fmt.Errorf("the program's folder %s holds more than %d entries and can't be checked", dir, maxFolderEntries)
+	}
+	for _, name := range names {
+		p := dir + "/" + name
+		var st unix.Stat_t
+		if err := unix.Lstat(p, &st); err != nil {
+			return fmt.Errorf("%s can't be checked: %w", p, err)
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFDIR:
+			continue
+		case unix.S_IFLNK:
+			if st.Uid != 0 {
+				return fmt.Errorf("%s is a link not owned by root; it must be one only an administrator can change", p)
+			}
+			real, err := resolveLink(p)
+			if err != nil {
+				return fmt.Errorf("%s can't be checked: %w", p, err)
+			}
+			if err := adminOnlyAt1(real); err != nil {
+				return fmt.Errorf("%s leads to %s, which %w; it must be one only an administrator can change", p, real, err)
+			}
+			continue
+		}
+		if err := adminOnlyAt1(p); err != nil {
+			return fmt.Errorf("%s %w; it must be one only an administrator can change", p, err)
+		}
+	}
+	return nil
+}
+
+// installEntries is the strict check of an install folder's files: on
+// POSIX the same as folderEntries.
+func installEntries(dir string) error { return folderEntries(dir) }
+
+// resolveLink is the target of the link at p with every link followed.
+func resolveLink(p string) (string, error) {
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", err
+	}
+	return real, nil
+}
