@@ -117,17 +117,23 @@ func TestRunHelperUnitOptions(t *testing.T) {
 	}
 }
 
-// What the helper's unit hides from it is what the administrator check
-// treats as unreadable (admincheck.UnitHidden): the list is derived here
-// from the unit's own options, so a new option that hides a path is a
-// failing test until the list has it. The helper's own run root is the
-// unit's, and no input lives there.
-func TestHelperUnitHiddenPathsAreTheChecksList(t *testing.T) {
-	text, err := RunHelperServiceText("work", HelperOptions{NoSwap: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]bool{}
+// unitOptionsThatHideNothing are the unit's options that change neither
+// what the helper can see nor where: any other option is a failing test
+// until the check's list has been looked at.
+var unitOptionsThatHideNothing = map[string]bool{
+	"After": true, "CapabilityBoundingSet": true, "Delegate": true, "Description": true, "ExecStart": true,
+	"KeyringMode": true, "KillMode": true, "LimitCORE": true, "LockPersonality": true, "NoNewPrivileges": true,
+	"PrivateIPC": true, "ProtectClock": true, "ProtectHostname": true, "ProtectKernelLogs": true,
+	"ProtectKernelModules": true, "ProtectKernelTunables": true, "Requires": true, "Restart": true,
+	"RestartSec": true, "RestrictRealtime": true, "RestrictSUIDSGID": true, "StartLimitBurst": true,
+	"StartLimitIntervalSec": true, "SyslogIdentifier": true, "SystemCallErrorNumber": true,
+	"SystemCallFilter": true, "Type": true, "UMask": true,
+}
+
+// hiddenByUnit derives the paths a unit text hides, and the problems it
+// finds: an option the derivation does not know is one.
+func hiddenByUnit(text string) (got map[string]bool, problems []string) {
+	got = map[string]bool{}
 	for _, l := range strings.Split(text, "\n") {
 		k, v, ok := strings.Cut(l, "=")
 		if !ok {
@@ -137,7 +143,7 @@ func TestHelperUnitHiddenPathsAreTheChecksList(t *testing.T) {
 		case "ProtectHome":
 			if v != "yes" {
 				// read-only and tmpfs hide differently: the list needs a look.
-				t.Errorf("ProtectHome=%s is not one the check's list accounts for", v)
+				problems = append(problems, "ProtectHome="+v+" is not one the check's list accounts for")
 			}
 			got["/home"], got["/root"], got["/run/user"] = true, true, true
 		case "PrivateDevices":
@@ -157,12 +163,43 @@ func TestHelperUnitHiddenPathsAreTheChecksList(t *testing.T) {
 			}
 		case "ProtectSystem", "ReadOnlyPaths":
 			// Read-only paths stay readable.
-		case "ProtectProc", "ProcSubset", "PrivateUsers", "PrivateMounts", "RootDirectory", "RootImage",
-			"BindPaths", "BindReadOnlyPaths", "ReadWritePaths", "MountImages", "ExtensionImages", "NoExecPaths", "ExecPaths":
-			// Options that change what the unit sees: the list must be
-			// looked at before one is added.
-			t.Errorf("the unit has %s, which the check's list does not account for", k)
+		default:
+			if !unitOptionsThatHideNothing[k] {
+				// Any other option may change what the unit sees: the
+				// list must be looked at before one is added.
+				problems = append(problems, "the unit has "+k+", which the check's list does not account for")
+			}
 		}
+	}
+	return got, problems
+}
+
+// An option the derivation does not know fails it, whether or not it is
+// one that hides a path.
+func TestHiddenByUnitFailsOnAnUnknownOption(t *testing.T) {
+	for _, opt := range []string{"PrivateNetwork=yes", "ProtectProc=invisible", "BindPaths=/x", "SomeNewOption=1"} {
+		if _, problems := hiddenByUnit("[Service]\nType=simple\n" + opt + "\n"); len(problems) != 1 {
+			t.Errorf("%s: %v", opt, problems)
+		}
+	}
+	if _, problems := hiddenByUnit("[Service]\nType=simple\nUMask=0077\n"); len(problems) != 0 {
+		t.Errorf("%v", problems)
+	}
+}
+
+// What the helper's unit hides from it is what the administrator check
+// treats as unreadable (admincheck.UnitHidden): the list is derived here
+// from the unit's own options, so a new option that hides a path is a
+// failing test until the list has it. The helper's own run root is the
+// unit's, and no input lives there.
+func TestHelperUnitHiddenPathsAreTheChecksList(t *testing.T) {
+	text, err := RunHelperServiceText("work", HelperOptions{NoSwap: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, problems := hiddenByUnit(text)
+	for _, p := range problems {
+		t.Error(p)
 	}
 	want := map[string]bool{}
 	for _, p := range admincheck.UnitHidden {

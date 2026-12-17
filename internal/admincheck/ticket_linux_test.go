@@ -32,21 +32,21 @@ func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
 
 func TestDropTicketRemovesTheInvokersFiles(t *testing.T) {
 	dir, lookup := ticketFixture(t)
-	if err := DropTicket("1001", 0, lookup, dir, uint32(os.Getuid())); err != nil {
+	if err := DropTicket("1001", 0, lookup, dir, uint32(os.Getuid()), false); err != nil {
 		t.Fatal(err)
 	}
-	for _, gone := range []string{"alice", "1001"} {
-		if exists(filepath.Join(dir, gone)) {
-			t.Errorf("%s is still there", gone)
-		}
+	if exists(filepath.Join(dir, "alice")) {
+		t.Error("the login name's file is still there")
 	}
-	for _, kept := range []string{"bob", "1002"} {
+	// The number is not touched in the original sudo's folder: it could be
+	// the login name of another account.
+	for _, kept := range []string{"1001", "bob", "1002"} {
 		if !exists(filepath.Join(dir, kept)) {
 			t.Errorf("%s was removed", kept)
 		}
 	}
 	// Again: nothing to remove is not an error.
-	if err := DropTicket("1001", 0, lookup, dir, uint32(os.Getuid())); err != nil {
+	if err := DropTicket("1001", 0, lookup, dir, uint32(os.Getuid()), false); err != nil {
 		t.Error(err)
 	}
 }
@@ -77,7 +77,7 @@ func TestDropTicketRefusals(t *testing.T) {
 		if c.owner != nil {
 			owner = c.owner()
 		}
-		err := DropTicket(c.uid, c.euid, lookup, dir, owner)
+		err := DropTicket(c.uid, c.euid, lookup, dir, owner, false)
 		if (err != nil) != c.err {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -103,7 +103,7 @@ func TestDropTicketFollowsNoLink(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(dir, "alice")); err != nil {
 		t.Fatal(err)
 	}
-	if err := DropTicket("1001", 0, lookup, dir, uint32(os.Getuid())); err != nil {
+	if err := DropTicket("1001", 0, lookup, dir, uint32(os.Getuid()), false); err != nil {
 		t.Fatal(err)
 	}
 	if exists(filepath.Join(dir, "alice")) || !exists(target) {
@@ -115,14 +115,35 @@ func TestDropTicketFollowsNoLink(t *testing.T) {
 	if err := os.Symlink(dir2, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := DropTicket("1001", 0, lookup2, link, uint32(os.Getuid())); err == nil {
+	if err := DropTicket("1001", 0, lookup2, link, uint32(os.Getuid()), false); err == nil {
 		t.Error("a link in place of the folder was followed")
 	}
 	if !exists(filepath.Join(dir2, "alice")) {
 		t.Error("removed through a link")
 	}
 	// An absent folder is no error.
-	if err := DropTicket("1001", 0, lookup, filepath.Join(t.TempDir(), "none"), uint32(os.Getuid())); err != nil {
+	if err := DropTicket("1001", 0, lookup, filepath.Join(t.TempDir(), "none"), uint32(os.Getuid()), false); err != nil {
+		t.Error(err)
+	}
+}
+
+// In sudo-rs's folder only the uid's file is removed, never the login name's.
+func TestDropTicketInSudoRsFolderRemovesOnlyTheUID(t *testing.T) {
+	dir, lookup := ticketFixture(t)
+	if err := DropTicket("1001", 0, lookup, dir, uint32(os.Getuid()), true); err != nil {
+		t.Fatal(err)
+	}
+	if exists(filepath.Join(dir, "1001")) {
+		t.Error("the uid's file is still there")
+	}
+	for _, kept := range []string{"alice", "bob", "1002"} {
+		if !exists(filepath.Join(dir, kept)) {
+			t.Errorf("%s was removed", kept)
+		}
+	}
+	// No account lookup is needed there.
+	dir2, _ := ticketFixture(t)
+	if err := DropTicket("1001", 0, func(string) (string, error) { return "", errors.New("no") }, dir2, uint32(os.Getuid()), true); err != nil {
 		t.Error(err)
 	}
 }

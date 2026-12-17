@@ -138,26 +138,34 @@ func (sy System) Probe(ctx context.Context, who Subject, targets []ProbeTarget) 
 		return out // every unanswered probe stays "could not"
 	}
 	for _, a := range ans {
-		j := jobs[a.i]
-		switch {
-		case a.bad:
-		case a.err == nil:
-			out[a.i].Status = ProbeReached
-		case errors.Is(a.err, unix.ECONNREFUSED), errors.Is(a.err, unix.ENOENT), errors.Is(a.err, unix.ENOTDIR):
-			out[a.i].Status = ProbeNo
-		case errors.Is(a.err, unix.EACCES), errors.Is(a.err, unix.EPERM):
-			// A denial the file's owner, mode and access list would not
-			// make is another layer's (SELinux, AppArmor): could not check.
-			want := uint32(4)
-			if j.t.Socket {
-				want = 2
-			}
-			if !j.acl && !modeAllows(who, j.chain, want) {
-				out[a.i].Status = ProbeNo
-			}
+		if a.bad {
+			continue
 		}
+		j := jobs[a.i]
+		out[a.i].Status = probeStatus(a.err, j.t.Socket, j.acl, who, j.chain)
 	}
 	return out
+}
+
+// probeStatus is what a probe's error says: reached, no (the member can't),
+// or could not check. A denial the file's owner, mode and access list would
+// not make is another layer's (SELinux, AppArmor): could not check.
+func probeStatus(err error, socket, acl bool, who Subject, chain []FileInfo) ProbeStatus {
+	switch {
+	case err == nil:
+		return ProbeReached
+	case errors.Is(err, unix.ECONNREFUSED), errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+		return ProbeNo
+	case errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM):
+		want := uint32(4)
+		if socket {
+			want = 2
+		}
+		if !acl && !modeAllows(who, chain, want) {
+			return ProbeNo
+		}
+	}
+	return ProbeCouldNot
 }
 
 // becomeMember sets this thread's groups, file-system gid and file-system

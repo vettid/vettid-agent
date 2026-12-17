@@ -276,10 +276,24 @@ func (k *checkRun) judge(class string, chain []FileInfo) {
 	}
 }
 
+// judgeMissing judges the folder a missing input would be made in.
+func (k *checkRun) judgeMissing(class, p string) {
+	ch, err := k.cf.Sys.Chain(p)
+	if err != nil {
+		k.c.NotChecked(NUnreadable, class)
+		return
+	}
+	k.judge(class, ch)
+}
+
 func (k *checkRun) input(class, p string, max int) ([]byte, bool) {
 	data, chain, err := k.cf.Sys.Input(p, max)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		// A file that is not there can be made by whoever can change its
+		// folder: the nearest folder that exists is judged like a file's
+		// chain (§11.1, an input the member can change).
+		k.judgeMissing(class, p)
 		return nil, false
 	case err != nil:
 		k.c.NotChecked(NUnreadable, class)
@@ -561,6 +575,11 @@ func (k *checkRun) listFor(ctx context.Context, b sudoBin, s Subject) (*LL, bool
 	}
 	ll, perr := ParseLL(er.Stdout)
 	switch {
+	case perr == nil && ll != nil && !ll.NotAllowed && len(ll.Rules) == 0 && er.Code == 0 && strings.TrimSpace(er.Stdout) == "":
+		// An answer with nothing in it says neither "not allowed" nor what
+		// is allowed: not judged (§11.1, fail closed).
+		k.c.NotChecked(NUnparsed, "sudo_ll")
+		return nil, false
 	case perr != nil:
 		k.c.NotChecked(NUnparsed, "sudo_ll")
 		return nil, false
@@ -745,6 +764,7 @@ func (k *checkRun) pamFiles() PamFiles {
 			b, ch, err := k.cf.Sys.Input(dir+"/"+name, maxInput)
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
+				k.judgeMissing("pam", dir+"/"+name)
 				continue
 			case err != nil:
 				return "", false, err
@@ -762,6 +782,7 @@ func (k *checkRun) pam() {
 	names, ch, err := k.cf.Sys.InputDir("/etc/security/console.apps")
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		k.judgeMissing("console_apps", "/etc/security/console.apps")
 	case err != nil:
 		k.c.NotChecked(NUnreadable, "console_apps")
 	default:
@@ -830,7 +851,13 @@ func (k *checkRun) emptyPasswords() {
 	}
 	holders := func(s Subject) bool {
 		for _, r := range k.rules {
-			if ok, err := r.Holds(s); err == nil && ok {
+			ok, err := r.Holds(s)
+			if err != nil {
+				// A rule that can't be read can't be judged: not checked.
+				k.c.NotChecked(NUnparsed, "sudoers_json")
+				continue
+			}
+			if ok {
 				return true
 			}
 		}

@@ -218,11 +218,19 @@ func TestFirstAnswerClosesTheSignal(t *testing.T) {
 		t.Fatal("closed before an answer")
 	default:
 	}
+	// A first answer that could not be completed leaves the member's
+	// connections held: the flag is not known.
 	lr.applyAdmin(adminMsg(runhelper.AdminNotChecked, "timeout"))
 	select {
 	case <-lr.checked:
+		t.Fatal("closed by an answer that could not be completed")
 	default:
-		t.Error("not closed by an answer")
+	}
+	lr.applyAdmin(adminMsg(runhelper.AdminClear))
+	select {
+	case <-lr.checked:
+	default:
+		t.Error("not closed by a complete answer")
 	}
 	lr2 := newLinuxRuns("work", channel.ServiceConfig{}, newAccountsState("work", errors.New("not apart")), nopLog{})
 	lr2.startupCheck(context.Background())
@@ -315,5 +323,40 @@ func TestNotCheckedTextWhenThereIsNoChecker(t *testing.T) {
 	lr.applyAdmin(adminMsg(runhelper.AdminClear))
 	if err := lr.gate(); err != nil {
 		t.Errorf("%v", err)
+	}
+}
+
+func adminMsgAt(at time.Time, result string, reasons ...string) runhelper.Message {
+	m := adminMsg(result, reasons...)
+	m.At = at.UTC().Format(time.RFC3339)
+	return m
+}
+
+// A result older than the newest one applied is dropped, so an older clear
+// can't undo a newer admin, and an older admin can't undo a newer clear.
+func TestOlderResultIsDropped(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgAt(t0.Add(10*time.Second), runhelper.AdminAdmin, "group:docker"))
+	lr.applyAdmin(adminMsgAt(t0, runhelper.AdminClear))
+	if !lr.memberAdmin.Load() {
+		t.Error("an older clear undid a newer admin")
+	}
+	lr.applyAdmin(adminMsgAt(t0.Add(20*time.Second), runhelper.AdminClear))
+	if lr.memberAdmin.Load() {
+		t.Error("a newer clear did not lift it")
+	}
+	lr.applyAdmin(adminMsgAt(t0.Add(5*time.Second), runhelper.AdminAdmin, "group:docker"))
+	if lr.memberAdmin.Load() {
+		t.Error("an older admin undid a newer clear")
+	}
+}
+
+// An admin result with no reason is the member's: the flag is set.
+func TestAdminWithNoReasonsSetsTheFlag(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsg(runhelper.AdminAdmin))
+	if !lr.memberAdmin.Load() {
+		t.Error("an admin result with no reason stored false")
 	}
 }

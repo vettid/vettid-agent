@@ -416,7 +416,9 @@ func TestRootDropTicketOnTheRealFolder(t *testing.T) {
 		}
 	}
 	mine := []string{filepath.Join(TicketDir, name), filepath.Join(SudoRsTickets, strconv.Itoa(int(uid)))}
-	other := []string{filepath.Join(TicketDir, "vt-other-keep"), filepath.Join(SudoRsTickets, "65001")}
+	// The uid in the original sudo's folder and the name in sudo-rs's are not
+	// the invoker's files there (a login name can be a number).
+	other := []string{filepath.Join(TicketDir, "vt-other-keep"), filepath.Join(SudoRsTickets, "65001"), filepath.Join(TicketDir, strconv.Itoa(int(uid))), filepath.Join(SudoRsTickets, name)}
 	files = append(mine, other...)
 	for _, p := range files {
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {

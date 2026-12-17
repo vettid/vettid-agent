@@ -72,3 +72,27 @@ func aclMayWrite(s Subject, owner, group uint32, raw string) (bool, error) {
 	}
 	return false, nil
 }
+
+// aclGivesOthersWrite says whether the access list in raw has an entry for
+// a named user or group, the owning group or others that grants write,
+// whatever the mask says (fail closed): for a program that only root may be
+// able to change. A list that does not parse is an error.
+func aclGivesOthersWrite(raw string) (bool, error) {
+	b := []byte(raw)
+	if len(b) < 4 || binary.LittleEndian.Uint32(b) != 2 || (len(b)-4)%8 != 0 {
+		return false, errUnclassified
+	}
+	for i := 4; i < len(b); i += 8 {
+		tag, perm := binary.LittleEndian.Uint16(b[i:]), binary.LittleEndian.Uint16(b[i+2:])
+		switch tag {
+		case aclUserObj, aclMask:
+		case aclUser, aclGroupObj, aclGroup, aclOther:
+			if perm&aclWrite != 0 {
+				return true, nil
+			}
+		default:
+			return false, errUnclassified
+		}
+	}
+	return false, nil
+}

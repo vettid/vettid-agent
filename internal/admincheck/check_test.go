@@ -378,6 +378,15 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 				return b(p, a)
 			}
 		}, []string{"unparsed:sudo_ll"}},
+		"empty output with exit 0": {func(s *fakeSys) {
+			b := s.exec
+			s.exec = func(p string, a []string) (ExecResult, error) {
+				if len(a) > 0 && a[0] == "-ll" {
+					return ExecResult{Code: 0, Stdout: "\n"}, nil
+				}
+				return b(p, a)
+			}
+		}, []string{"unparsed:sudo_ll"}},
 		"exit 1 with the allowed text": {func(s *fakeSys) {
 			b := s.exec
 			s.exec = func(p string, a []string) (ExecResult, error) {
@@ -1095,5 +1104,59 @@ func TestPamIncludeWalkHasATotalWorkLimit(t *testing.T) {
 	}
 	if reads > maxPamReads+2 {
 		t.Errorf("%d reads", reads)
+	}
+}
+
+// A file that is not there can be made by whoever can change its folder:
+// the folder's chain is judged for a missing input.
+func TestMissingInputsFolderIsJudged(t *testing.T) {
+	writable := []FileInfo{{UID: 0, Mode: 0o755}, {UID: 0, GID: 1002, Mode: 0o775}}
+	// A missing PAM file in /etc/pam.d (found in another folder) and a
+	// missing console.apps folder.
+	for name, p := range map[string]string{
+		"a missing console.apps folder": "/etc/security/console.apps",
+		"a missing pam file":            "/etc/pam.d/doas",
+		"a missing input file":          "/etc/doas.conf",
+	} {
+		s := baseSys(t)
+		s.chain = func(q string) ([]FileInfo, error) {
+			if q == p {
+				return writable, nil
+			}
+			return rootChain, nil
+		}
+		s.files["/usr/lib/pam.d/doas"] = fakeFile{data: "auth required pam_deny.so\n"}
+		s.setuid["doas"] = []string{"/usr/bin/doas"}
+		o := runCheck(t, s, nil)
+		if o.Result != OutAdmin {
+			t.Errorf("%s: %+v", name, o)
+		}
+	}
+	// A folder that can't be judged is not checked, not clear.
+	s := baseSys(t)
+	s.chain = func(q string) ([]FileInfo, error) {
+		if q == "/etc/security/console.apps" {
+			return nil, errors.New("boom")
+		}
+		return rootChain, nil
+	}
+	if o := runCheck(t, s, nil); o.Result != OutNotChecked {
+		t.Errorf("%+v", o)
+	}
+	// And with every folder root's, a missing input changes nothing.
+	if o := runCheck(t, baseSys(t), nil); o.Result != OutClear {
+		t.Errorf("%+v", o)
+	}
+}
+
+// A sudoers rule that can't be judged for an account with an empty
+// password is not checked, never read as "holds nothing".
+func TestEmptyPasswordWithAnUnjudgeableRuleIsNotChecked(t *testing.T) {
+	s := baseSys(t)
+	s.files["/etc/shadow"] = fakeFile{data: "root:!:1\nfxuser:$6$x:1\nconn:!:1\nrun1:!:1\nrun2:!:1\nother::1\n"}
+	execWith(t, s, "", `{"User_Specs":[{"User_List":[{"hostname":"x"}],"Cmnd_Specs":[{"Options":[]}]}]}`)
+	o := runCheck(t, s, nil)
+	if o.Result != OutNotChecked || !contains(o.Reasons, "unparsed:sudoers_json") {
+		t.Errorf("%+v", o)
 	}
 }

@@ -298,9 +298,25 @@ func (sy System) CheckRoot(p string) error {
 	if isDir {
 		return errors.New("a folder, not a program")
 	}
+	return checkRootChain(chain)
+}
+
+// checkRootChain is CheckRoot's judgment of a chain: every entry root's, no
+// group or other write bit, and no access list that gives another account
+// write access (a list that can't be read or parsed is a failure).
+func checkRootChain(chain []FileInfo) error {
 	for i, fi := range chain {
 		if fi.UID != 0 || fi.Mode&0o022 != 0 {
 			return fmt.Errorf("a file or folder on the path is not root's or can be changed (%d)", i)
+		}
+		if fi.ACLBad {
+			return fmt.Errorf("the access list of a file or folder on the path can't be read (%d)", i)
+		}
+		if fi.ACL != "" {
+			w, err := aclGivesOthersWrite(fi.ACL)
+			if err != nil || w {
+				return fmt.Errorf("the access list of a file or folder on the path may give write access (%d)", i)
+			}
 		}
 	}
 	return nil

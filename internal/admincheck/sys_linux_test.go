@@ -169,3 +169,32 @@ func TestWalkRefusesHiddenPaths(t *testing.T) {
 func nobody2() Subject {
 	return Subject{User: User{Name: "nobody", UID: 65534, GID: 65534}, GIDs: []uint32{65534}}
 }
+
+// CheckRoot counts access lists: a named user with write on the program or
+// a folder above it is refused, and so is a list that can't be read.
+func TestCheckRootChainCountsAccessLists(t *testing.T) {
+	const none = 0
+	plain := aclRaw([3]uint32{aclUserObj, 6, none}, [3]uint32{aclGroupObj, 4, none}, [3]uint32{aclOther, 4, none})
+	named := aclRaw([3]uint32{aclUserObj, 6, none}, [3]uint32{aclUser, 6, 1001}, [3]uint32{aclGroupObj, 4, none}, [3]uint32{aclMask, 6, none}, [3]uint32{aclOther, 4, none})
+	group := aclRaw([3]uint32{aclUserObj, 6, none}, [3]uint32{aclGroup, 2, 50}, [3]uint32{aclGroupObj, 4, none}, [3]uint32{aclMask, 2, none}, [3]uint32{aclOther, 4, none})
+	readOnly := aclRaw([3]uint32{aclUserObj, 6, none}, [3]uint32{aclUser, 4, 1001}, [3]uint32{aclGroupObj, 4, none}, [3]uint32{aclMask, 4, none}, [3]uint32{aclOther, 4, none})
+	for name, c := range map[string]struct {
+		fi   FileInfo
+		fail bool
+	}{
+		"no list":                 {FileInfo{UID: 0, Mode: 0o755}, false},
+		"a list with no extras":   {FileInfo{UID: 0, Mode: 0o755, ACL: plain}, false},
+		"a read-only named user":  {FileInfo{UID: 0, Mode: 0o755, ACL: readOnly}, false},
+		"a named user, write":     {FileInfo{UID: 0, Mode: 0o755, ACL: named}, true},
+		"a named group, write":    {FileInfo{UID: 0, Mode: 0o755, ACL: group}, true},
+		"a list that is bad":      {FileInfo{UID: 0, Mode: 0o755, ACLBad: true}, true},
+		"a list that won't parse": {FileInfo{UID: 0, Mode: 0o755, ACL: "xx"}, true},
+	} {
+		// On the program and on a folder above it.
+		for _, chain := range [][]FileInfo{{c.fi}, {c.fi, {UID: 0, Mode: 0o755}}, {{UID: 0, Mode: 0o755}, c.fi}} {
+			if err := checkRootChain(chain); (err != nil) != c.fail {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+	}
+}

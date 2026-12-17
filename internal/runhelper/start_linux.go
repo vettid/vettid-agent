@@ -208,8 +208,20 @@ func unitSystem(uid uint32) admincheck.System {
 		sy.AllHidden = true
 		return sy
 	}
-	if u.HomeDir != "" {
-		sy.ExtraHidden = append(sy.ExtraHidden, u.HomeDir)
-	}
+	sy.ExtraHidden = append(sy.ExtraHidden, homeHidden(u.HomeDir, filepath.EvalSymlinks)...)
 	return sy
+}
+
+// homeHidden is the member's home as the unit hides it: the home as the
+// account database names it and its link-resolved form (a home that is a
+// link, or under one, is read by either name).
+func homeHidden(home string, eval func(string) (string, error)) []string {
+	if home == "" {
+		return nil
+	}
+	out := []string{home}
+	if r, err := eval(home); err == nil && r != "" && r != home && r != "/" {
+		out = append(out, r)
+	}
+	return out
 }

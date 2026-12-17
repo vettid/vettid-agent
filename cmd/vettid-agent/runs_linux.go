@@ -126,6 +126,13 @@ type linuxRuns struct {
 	checkedOnce sync.Once
 	onAdmin     func()
 
+	// applyMu serializes the results applied; adminAt is the time of the
+	// newest applied (an older one is dropped); verdict says a result that
+	// was complete (admin or clear) has been applied since the start.
+	applyMu sync.Mutex
+	adminAt time.Time
+	verdict bool
+
 	mu       sync.Mutex
 	svcAdmin []string // the service's own accounts' reasons, from the newest result
 	// notCheckedAt is when the newest check could not be completed (zero:
@@ -210,7 +217,19 @@ const (
 // complete and clear) lifts the member's flag. The service's accounts'
 // reasons are kept from any result that carries them.
 func (lr *linuxRuns) applyAdmin(m runhelper.Message) {
-	defer lr.checkedOnce.Do(func() { close(lr.checked) })
+	lr.applyMu.Lock()
+	defer lr.applyMu.Unlock()
+	// A result older than the newest applied is dropped, so a clear that
+	// was answered earlier can't undo a later admin (the results of
+	// different requests can arrive in any order). A time that does not
+	// parse counts as the oldest.
+	at, _ := time.Parse(time.RFC3339, m.At)
+	if !lr.adminAt.IsZero() && at.Before(lr.adminAt) {
+		lr.signalChecked()
+		return
+	}
+	lr.adminAt = at
+	defer lr.signalChecked()
 	var svc []string
 	member := false
 	for _, r := range m.Reasons {
@@ -230,20 +249,34 @@ func (lr *linuxRuns) applyAdmin(m runhelper.Message) {
 		}
 		lr.mu.Unlock()
 	case runhelper.AdminClear:
+		lr.verdict = true
 		lr.memberAdmin.Store(false)
 		lr.mu.Lock()
 		lr.svcAdmin, lr.notCheckedAt, lr.noChecker = nil, time.Time{}, false
 		lr.mu.Unlock()
 	case runhelper.AdminAdmin:
-		lr.memberAdmin.Store(member)
+		lr.verdict = true
+		// An admin result with no reason is the member's (fail closed).
+		lr.memberAdmin.Store(member || len(m.Reasons) == 0)
 		lr.mu.Lock()
 		lr.svcAdmin, lr.notCheckedAt, lr.noChecker = svc, time.Time{}, false
 		lr.mu.Unlock()
-		if member && lr.onAdmin != nil {
+		if (member || len(m.Reasons) == 0) && lr.onAdmin != nil {
 			// An open session loses its tools at once, not at its next
 			// connection.
 			lr.onAdmin()
 		}
+	}
+}
+
+// signalChecked opens the member's connections: only once a result that
+// was complete has come (or the flag is otherwise known). A first answer
+// that could not be completed leaves them held, and then refused, as for no
+// answer (chosen; not in the spec: a flag that is false only for want of a
+// result must not read as clear, §11.3).
+func (lr *linuxRuns) signalChecked() {
+	if lr.verdict {
+		lr.checkedOnce.Do(func() { close(lr.checked) })
 	}
 }
 
@@ -291,7 +324,12 @@ func (lr *linuxRuns) startupCheck(ctx context.Context) {
 	}
 	for {
 		if _, err := lr.askHelper(ctx); err == nil {
-			return
+			// An answer that could not be completed is asked for again.
+			select {
+			case <-lr.checked:
+				return
+			default:
+			}
 		}
 		select {
 		case <-ctx.Done():

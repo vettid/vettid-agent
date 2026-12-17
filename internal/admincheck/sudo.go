@@ -614,7 +614,10 @@ func matches(list []json.RawMessage, s Subject) (bool, error) {
 		m := false
 		switch it.Kind {
 		case "username":
-			m = it.Value == "ALL" || it.Value == s.User.Name
+			// sudo compares user and group names without regard to case
+			// (case_insensitive_user and case_insensitive_group are on by
+			// default, sudoers(5)).
+			m = it.Value == "ALL" || strings.EqualFold(it.Value, s.User.Name)
 			if strings.HasPrefix(it.Value, "#") {
 				if id, ok := parseHashID(it.Value); ok {
 					m = id == s.User.UID
@@ -625,7 +628,7 @@ func matches(list []json.RawMessage, s Subject) (bool, error) {
 		case "usergroup":
 			m = it.Value == "ALL"
 			for _, g := range s.Groups {
-				if g == it.Value {
+				if strings.EqualFold(g, it.Value) {
 					m = true
 				}
 			}

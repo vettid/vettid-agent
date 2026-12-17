@@ -320,6 +320,8 @@ func TestRulesMatching(t *testing.T) {
 	}{
 		{"by name", `{"username":"fxuser"}`, true},
 		{"another name", `{"username":"bob"}`, false},
+		{"a name in other case", `{"username":"FXUSER"}`, true},
+		{"a group in other case", `{"usergroup":"USERS"}`, true},
 		{"ALL", `{"username":"ALL"}`, true},
 		{"ALL but the member", `{"username":"ALL"},{"username":"fxuser","negated":true}`, false},
 		{"the member after a negation", `{"username":"fxuser","negated":true},{"username":"fxuser"}`, true},
