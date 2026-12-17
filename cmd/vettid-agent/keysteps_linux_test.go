@@ -3,7 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"io"
+	"strings"
+
+	"github.com/vettid/vettid-agent/internal/channel"
 	"testing"
 )
 
@@ -43,13 +47,19 @@ func TestRunningAsRootIsStrict(t *testing.T) {
 		if got := runningAsRoot(); got != c.want {
 			t.Errorf("ruid %d euid %d: %v, want %v", c.ruid, c.euid, got, c.want)
 		}
-		// And the hooks follow it: not root, they do not run.
+		// And the hooks follow it. Not root, they do not run and the
+		// service refuses the request. Mixed uids, they refuse here, with
+		// their own exit code, before any channel is opened.
 		if !c.want {
-			if ran, _, rel := pairKeyStep("work", true, io.Discard); ran || rel != nil {
-				t.Errorf("ruid %d euid %d: pair's key step ran", c.ruid, c.euid)
-			}
-			if ran, _ := forgetKeyStep("work", io.Discard, io.Discard); ran {
-				t.Errorf("ruid %d euid %d: forget's key step ran", c.ruid, c.euid)
+			var o, e bytes.Buffer
+			ran, rc, rel := pairKeyStep("work", true, &o)
+			ran2, rc2 := forgetKeyStep("work", &o, &e)
+			if mixed := c.ruid != c.euid; mixed {
+				if !ran || rc != 1 || rel != nil || !strings.Contains(o.String(), textMixedUIDs) || !ran2 || rc2 != 1 || !strings.Contains(e.String(), textMixedUIDs) {
+					t.Errorf("ruid %d euid %d: ran %v/%v rc %d/%d %q %q", c.ruid, c.euid, ran, ran2, rc, rc2, o.String(), e.String())
+				}
+			} else if ran || rel != nil || ran2 {
+				t.Errorf("ruid %d euid %d: a key step ran", c.ruid, c.euid)
 			}
 		}
 	}
@@ -77,5 +87,25 @@ func TestParseWipeAnswer(t *testing.T) {
 		if (err == nil) != c.ok || got != c.want {
 			t.Errorf("%q check=%v: %q %v", c.out, c.check, got, err)
 		}
+	}
+}
+
+// A caller with mixed uids never reaches the channel: the exchange is not run.
+func TestMixedUIDsNeverReachTheChannel(t *testing.T) {
+	oldU, oldE := getuid, geteuid
+	oldX := pairExchange
+	defer func() { getuid, geteuid, pairExchange = oldU, oldE, oldX }()
+	getuid, geteuid = func() int { return 1000 }, func() int { return 0 }
+	reached := false
+	pairExchange = func(string, string, channel.Op, func() (channel.Request, error), io.Writer, io.Writer) int {
+		reached = true
+		return 0
+	}
+	var o, e bytes.Buffer
+	if rc := runPair([]string{"--name", "work", "ABCD-EFGH"}, &o, &e); rc != 1 || reached || !strings.Contains(e.String(), textMixedUIDs) {
+		t.Errorf("pair: rc %d reached %v %q", rc, reached, e.String())
+	}
+	if rc := runForget([]string{"--name", "work"}, &o, &e); rc != 1 {
+		t.Errorf("forget: rc %d", rc)
 	}
 }

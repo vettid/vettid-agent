@@ -21,9 +21,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -245,10 +247,13 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 		}
 	}
 	before := mustRead(t, e.credPath())
-	old := filepath.Join(e.cfgDir, "old-link") // the same file system
-	if err := os.Link(e.credPath(), old); err != nil {
+	// The old file held open from outside, to see its bytes after the
+	// rename (a second name for it would make the overwrite skip it).
+	old, err := os.Open(e.credPath())
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer old.Close()
 	oldKey := e.credKey()
 
 	// pair --restart: the state and the key are replaced; the sealed file is
@@ -269,7 +274,7 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 	if bytes.Equal(before, after) || bytes.Equal(oldKey, e.credKey()) {
 		t.Error("the key was not replaced")
 	}
-	if b := mustRead(t, old); !bytes.Equal(b, make([]byte, len(b))) {
+	if b, _ := io.ReadAll(old); len(b) == 0 || !bytes.Equal(b, make([]byte, len(b))) {
 		t.Error("the old sealed bytes were not overwritten")
 	}
 	if !e.active(e.service) || !e.active(e.socket) {
@@ -422,11 +427,20 @@ func TestRootKeyStateWipeRefusals(t *testing.T) {
 			if rc := k.pairDone(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), "refused") {
 				t.Errorf("pair --restart: %d %q", rc, out.String())
 			}
-			if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "refused") {
+			if !bytes.Equal(credBefore, mustRead(t, e.credPath())) {
+				t.Error("pair --restart replaced the key")
+			}
+			// forget cannot erase it, and still replaces the key (root owns
+			// its folder), so that what is left can't be opened; the
+			// connector stays stopped.
+			if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "refused") || !strings.Contains(errOut.String(), "key is replaced") {
 				t.Errorf("forget: %d %q", rc, errOut.String())
 			}
-			if !bytes.Equal(credBefore, mustRead(t, e.credPath())) {
-				t.Error("the key was replaced")
+			if bytes.Equal(credBefore, mustRead(t, e.credPath())) {
+				t.Error("forget did not replace the key")
+			}
+			if e.active(e.service) {
+				t.Error("the service runs after a forget that could not erase the state")
 			}
 		})
 	}
@@ -753,9 +767,15 @@ func TestRootKeyTPMCleared(t *testing.T) {
 	if !bytes.Equal(before, mustRead(t, e.credPath())) {
 		t.Error("the key changed")
 	}
+	// forget erases first, as AGENT-LINUX-RUNTIME §5 orders; with the TPM
+	// gone it can't replace the key, says so, and leaves the units stopped.
 	var errOut bytes.Buffer
-	if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), syscred.TextTPMGone) {
+	if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "this computer has none that works now") ||
+		!strings.Contains(errOut.String(), "key could not be replaced") {
 		t.Errorf("forget with the TPM gone: %d %q", rc, errOut.String())
+	}
+	if e.active(e.service) {
+		t.Error("the service runs after a forget that could not replace the key")
 	}
 }
 
@@ -822,5 +842,204 @@ func TestRootKeyLockExcludes(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(e.cfgDir, "lock")); err == nil {
 		t.Error("the lock file was made there")
+	}
+}
+
+// What a state-wipe run that fails means: a refusal that touched nothing is
+// told apart from a partial or unknown erase, by exit code and not by text,
+// and only for a wipe (a check changes nothing, whatever happened).
+func TestRootKeyWipeOutcomes(t *testing.T) {
+	e := setupSvc(t)
+	k := e.keys()
+	run := func(script string) func(string, bool) (string, []string, []string, error) {
+		return func(string, bool) (string, []string, []string, error) {
+			return "/bin/sh", []string{"-c", script}, []string{"PATH=/usr/bin:/bin"}, nil
+		}
+	}
+	cfg := keyConfig{ConnectorUID: e.connUID}
+	old := stateWipeCommand
+	defer func() { stateWipeCommand = old }()
+	for _, c := range []struct {
+		name    string
+		script  string
+		check   bool
+		partial bool
+		ok      bool
+	}{
+		{"a refusal that touched nothing", "echo 'vettid-agent state-wipe: a link' >&2; exit 1", false, false, false},
+		{"a partial erase", "echo 'vettid-agent state-wipe: PARTIAL: x' >&2; exit 3", false, true, false},
+		{"killed", "kill -9 $$", false, true, false},
+		{"an exit code of nobody's", "exit 7", false, true, false},
+		{"no answer", "exit 0", false, true, false},
+		{"present answered to a wipe", "echo 'state-wipe: present'", false, true, false},
+		{"wiped", "echo 'state-wipe: wiped'", false, false, true},
+		{"a check that failed in any way", "exit 3", true, false, false},
+		{"a check killed", "kill -9 $$", true, false, false},
+		{"wiped answered to a check", "echo 'state-wipe: wiped'", true, false, false},
+		{"present", "echo 'state-wipe: present'", true, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stateWipeCommand = run(c.script)
+			got, err := k.wipe(e.name, cfg, c.check)
+			var partial *wipePartialError
+			if (err == nil) != c.ok || errors.As(err, &partial) != c.partial {
+				t.Errorf("%q %v (partial=%v)", got, err, errors.As(err, &partial))
+			}
+		})
+	}
+}
+
+// TestRootHelperReadCred reads the data key through the protector, as the
+// account it was started as, from the folder in VETTID_TEST_CREDDIR.
+func TestRootHelperReadCred(t *testing.T) {
+	if os.Getenv(rootRoleVar) != "readcred" {
+		t.Skip("a helper process of the root tests")
+	}
+	os.Setenv("CREDENTIALS_DIRECTORY", os.Getenv("VETTID_TEST_CREDDIR"))
+	key, err := protect.NewSystemdCred(os.Getenv("VETTID_TEST_NAME")).ReadKey()
+	if err != nil {
+		fmt.Println("readcred:", err)
+		os.Exit(1)
+	}
+	clear(key)
+	fmt.Println("readcred: ok")
+}
+
+// The protector's owner and group checks, with real accounts: the service's
+// account reads the credential in the shapes systemd makes (a root-owned
+// folder and file, with the connector's group or an ACL for its uid), and
+// refuses another owner, a group it holds, and an ACL for another account.
+func TestRootKeyCredentialOwnerAndGroupChecks(t *testing.T) {
+	e := setupSvc(t)
+	connUID, connGID := idsOf(t, e.conn)
+	_, otherGID := idsOf(t, e.runners[0])
+	base, err := os.MkdirTemp("/run", "vettid-credtest-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(base)
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{9}, 32)
+	type shape struct {
+		name               string
+		dirOwner, dirGID   uint32
+		dirMode            os.FileMode
+		fileOwner, fileGID uint32
+		fileMode           os.FileMode
+		holdGroup          uint32     // a supplementary group the account holds
+		acls               [][]string // setfacl arguments for the folder, then the file
+		want               string     // "" is read; else a part of the refusal
+	}
+	rx := func(uid uint32) string { return "u:" + strconv.Itoa(int(uid)) + ":r-x" }
+	r := func(uid uint32) string { return "u:" + strconv.Itoa(int(uid)) + ":r--" }
+	shapes := []shape{
+		{name: "the connector's group", dirGID: connGID, dirMode: 0o550, fileGID: connGID, fileMode: 0o440},
+		{name: "systemd's ACL for the connector's uid", dirMode: 0o500, fileMode: 0o400,
+			acls: [][]string{{"-m", rx(connUID)}, {"-m", r(connUID)}}},
+		{name: "the file owned by another account", dirGID: connGID, dirMode: 0o550, fileOwner: e.runnerUID[0], fileGID: connGID, fileMode: 0o440,
+			want: "owned by another account"},
+		{name: "the folder owned by another account", dirOwner: e.runnerUID[0], dirGID: connGID, dirMode: 0o550, fileGID: connGID, fileMode: 0o440,
+			want: "owned by another account"},
+		{name: "a file group the account holds, not its own", dirGID: connGID, dirMode: 0o550, fileGID: otherGID, fileMode: 0o440, holdGroup: otherGID,
+			want: "read by other accounts"},
+		{name: "a folder group the account holds, not its own", dirGID: otherGID, dirMode: 0o550, fileGID: connGID, fileMode: 0o440, holdGroup: otherGID,
+			want: "changed by other accounts"},
+		{name: "an ACL naming another account on the file", dirMode: 0o500, fileMode: 0o400,
+			acls: [][]string{{"-m", rx(connUID)}, {"-m", r(connUID) + "," + r(e.runnerUID[0])}}, want: "gives another account access"},
+		{name: "an ACL naming another account on the folder", dirMode: 0o500, fileMode: 0o400,
+			acls: [][]string{{"-m", rx(connUID) + "," + rx(e.runnerUID[0])}, {"-m", r(connUID)}}, want: "gives another account access"},
+		{name: "an ACL for a group", dirMode: 0o500, fileMode: 0o400,
+			acls: [][]string{{"-m", rx(connUID)}, {"-m", r(connUID) + ",g:" + strconv.Itoa(int(otherGID)) + ":r--"}}, want: "named group"},
+	}
+	if _, err := exec.LookPath("setfacl"); err != nil {
+		t.Log("setfacl is not installed: the ACL shapes are not tried")
+	}
+	for i, s := range shapes {
+		t.Run(s.name, func(t *testing.T) {
+			if s.acls != nil {
+				if _, err := exec.LookPath("setfacl"); err != nil {
+					t.Skip("setfacl is not installed")
+				}
+			}
+			dir := filepath.Join(base, "d"+strconv.Itoa(i))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dir, protect.CredentialName(e.name))
+			if err := os.WriteFile(file, key, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range []struct {
+				p        string
+				uid, gid uint32
+				mode     os.FileMode
+			}{{file, s.fileOwner, s.fileGID, s.fileMode}, {dir, s.dirOwner, s.dirGID, s.dirMode}} {
+				if err := os.Chown(c.p, int(c.uid), int(c.gid)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(c.p, c.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if s.acls != nil {
+				for i, p := range []string{dir, file} {
+					args := append(append([]string{}, s.acls[i]...), p)
+					if out, err := exec.Command("setfacl", args...).CombinedOutput(); err != nil {
+						t.Fatalf("setfacl %v: %v %s", args, err, out)
+					}
+				}
+			}
+			c := exec.Command(e.bin, "-test.run=^TestRootHelperReadCred$", "-test.count=1")
+			c.Env = []string{"PATH=/usr/bin:/bin", rootRoleVar + "=readcred", "VETTID_TEST_NAME=" + e.name, "VETTID_TEST_CREDDIR=" + dir}
+			groups := []uint32{}
+			if s.holdGroup != 0 {
+				groups = []uint32{s.holdGroup}
+			}
+			c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: connUID, Gid: connGID, Groups: groups}}
+			out, err := c.CombinedOutput()
+			switch {
+			case s.want == "" && (err != nil || !strings.Contains(string(out), "readcred: ok")):
+				t.Errorf("refused: %v %s", err, out)
+			case s.want != "" && (err == nil || !strings.Contains(string(out), s.want)):
+				t.Errorf("read, or another refusal: %v %s (want %q)", err, out, s.want)
+			}
+		})
+	}
+}
+
+// An old sealed key that is not a root-owned regular file with one link is
+// not written to; the new key is put in place all the same, and the note
+// says the overwrite was not done.
+func TestRootKeyOldFileOfAnotherOwnerIsNotOverwritten(t *testing.T) {
+	e := setupSvc(t)
+	k := e.keys()
+	if err := os.Chown(e.credPath(), int(e.runnerUID[0]), 0); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Open(e.credPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	before, _ := io.ReadAll(old)
+	var out bytes.Buffer
+	if rc := k.pairDone(e.name, true, &out); rc != 0 {
+		t.Fatalf("pair --restart: %d %s", rc, out.String())
+	}
+	if !strings.Contains(out.String(), "not owned by root") {
+		t.Errorf("no note about the overwrite: %q", out.String())
+	}
+	if after, _ := old.ReadAt(make([]byte, 1), 0); after < 0 {
+		t.Fatal("unreadable")
+	}
+	b := make([]byte, len(before))
+	old.ReadAt(b, 0)
+	if !bytes.Equal(b, before) {
+		t.Error("a file of another owner was overwritten")
+	}
+	if st, err := os.Stat(e.credPath()); err != nil || st.Sys().(*syscall.Stat_t).Uid != 0 {
+		t.Errorf("the new file: %v %v", st, err)
 	}
 }

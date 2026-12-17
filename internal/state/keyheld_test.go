@@ -236,3 +236,42 @@ func TestKeyHeldStoreRoundTrip(t *testing.T) {
 		t.Error("a wrapping protector created a file named systemd-cred")
 	}
 }
+
+// A key holder that is named something else, or gives a key of the wrong
+// length, or can't give one, makes no file; nothing is left behind.
+func TestKeyHeldCreateRefusals(t *testing.T) {
+	cases := map[string]KeyHolder{
+		"another name":   &keyHeld{name: "keychain", key: vecDataKey},
+		"31 bytes":       &keyHeld{name: KeyHeldName, key: vecDataKey[:31]},
+		"33 bytes":       &keyHeld{name: KeyHeldName, key: append(append([]byte{}, vecDataKey...), 1)},
+		"no bytes":       &keyHeld{name: KeyHeldName, key: nil},
+		"cannot give it": &failingHolder{keyHeld: keyHeld{name: KeyHeldName, key: vecDataKey}},
+	}
+	for name, p := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := openTest(t)
+			if err := s.Create(p, vecState); err == nil {
+				t.Fatal("a file was made")
+			}
+			if _, err := os.Stat(s.Path()); err == nil {
+				t.Error("a state file was written")
+			}
+		})
+	}
+	// A holder whose Wrap refuses the key it gave makes no file either.
+	s := openTest(t)
+	if err := s.Create(&wrapRefuses{keyHeld: keyHeld{name: KeyHeldName, key: vecDataKey}}, vecState); err == nil {
+		t.Error("a file was made though Wrap refused")
+	}
+	if _, err := os.Stat(s.Path()); err == nil {
+		t.Error("a state file was written")
+	}
+}
+
+type failingHolder struct{ keyHeld }
+
+func (p *failingHolder) DataKey() ([]byte, error) { return nil, errors.New("no key") }
+
+type wrapRefuses struct{ keyHeld }
+
+func (p *wrapRefuses) Wrap([]byte) ([]byte, error) { return nil, errors.New("refused") }

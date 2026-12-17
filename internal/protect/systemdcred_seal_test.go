@@ -6,12 +6,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/vettid/vettid-agent/internal/syscred"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
 func sealTestKey() []byte { return bytes.Repeat([]byte{0xA5}, 32) }
@@ -259,14 +264,16 @@ func TestSealRealFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, SealedCredFile), []byte("OLD-SEALED-BYTES"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// A leftover, and a hard link to the old file, which a held descriptor overwrites.
+	// A leftover, and the old file held open from outside, to read what the
+	// overwrite leaves through it after the rename.
 	if err := os.WriteFile(filepath.Join(dir, SealedCredNew), []byte("leftover"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	keep := filepath.Join(t.TempDir(), "old-link")
-	if err := os.Link(filepath.Join(dir, SealedCredFile), keep); err != nil {
-		t.Skip("no hard links")
+	keep, err := os.Open(filepath.Join(dir, SealedCredFile))
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer keep.Close()
 	if warn, err := s.seal(dir, "work", syscred.ModeHost, sealTestKey()); err != nil || warn != nil {
 		t.Fatal(warn, err)
 	}
@@ -282,7 +289,7 @@ func TestSealRealFiles(t *testing.T) {
 		t.Errorf("mode %v", st.Mode())
 	}
 	// The old inode's bytes, through the link kept to it, are zeros.
-	old, _ := os.ReadFile(keep)
+	old, _ := io.ReadAll(keep)
 	if !bytes.Equal(old, make([]byte, len("OLD-SEALED-BYTES"))) {
 		t.Errorf("the old bytes: %q", old)
 	}
@@ -341,5 +348,95 @@ func TestSealNewMakesAndZeroesTheKey(t *testing.T) {
 	k := make([]byte, 32)
 	if err := (&CredSealer{}).fill(k); err != nil || bytes.Equal(k, make([]byte, 32)) {
 		t.Errorf("%v", err)
+	}
+}
+
+// An old file that is not what a sealed key is (two links, too big, not a
+// regular file) is not written to: the new key is put in place, and the
+// overwrite is reported as not done.
+func TestSealRealFilesLeavesAnOddOldFileAlone(t *testing.T) {
+	write := func(_ context.Context, _ string, args, _ []string, stdin []byte) ([]byte, []byte, int, error) {
+		return nil, nil, 0, os.WriteFile(args[len(args)-1], []byte("SEALED"), 0o644)
+	}
+	s := &CredSealer{Exec: write, Tool: func() (string, error) { return "/x", nil }}
+	for name, set := range map[string]func(t *testing.T, path string) (watch string){
+		"two links": func(t *testing.T, path string) string {
+			os.WriteFile(path, []byte("OLD-SEALED-BYTES"), 0o600)
+			other := filepath.Join(filepath.Dir(path), "other-name")
+			if err := os.Link(path, other); err != nil {
+				t.Skip("no hard links")
+			}
+			return other
+		},
+		"too big": func(t *testing.T, path string) string {
+			os.WriteFile(path, bytes.Repeat([]byte("x"), maxSealedCred+1), 0o600)
+			l := filepath.Join(filepath.Dir(path), "held")
+			os.Link(path, l)
+			os.Remove(l)
+			return ""
+		},
+		"a FIFO": func(t *testing.T, path string) string {
+			if err := syscall.Mkfifo(path, 0o600); err != nil {
+				t.Skip("no FIFO")
+			}
+			return ""
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, SealedCredFile)
+			watch := set(t, path)
+			warn, err := s.seal(dir, "work", syscred.ModeHost, sealTestKey())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if warn == nil {
+				t.Error("no report that the old bytes were not overwritten")
+			}
+			if got, _ := os.ReadFile(path); string(got) != "SEALED" {
+				t.Errorf("the new key is not in place: %q", got)
+			}
+			if watch != "" {
+				if b, _ := os.ReadFile(watch); string(b) != "OLD-SEALED-BYTES" {
+					t.Errorf("the odd old file was written to: %q", b)
+				}
+			}
+		})
+	}
+}
+
+// A folder that can't be synced after the rename is not "could not be
+// sealed": the new key is in place, and the error says so by its type.
+func TestSealSyncFailureIsNotASealFailure(t *testing.T) {
+	var log []string
+	s := newSealer(&log, fakeFS{failAt: "sync-dir"}, &execRec{})
+	_, err := s.seal("/d", "work", syscred.ModeTPM, sealTestKey())
+	var nd *CredNotDurableError
+	var se *CredSealError
+	if !errors.As(err, &nd) || errors.As(err, &se) {
+		t.Fatalf("%v", err)
+	}
+	if !strings.Contains(log[len(log)-2], "rename") {
+		t.Errorf("%q", log)
+	}
+}
+
+// The tool's runner does not wait for ever on a program that holds its
+// output open.
+func TestCredRealExecWaitDelay(t *testing.T) {
+	oldD := credWaitDelay
+	credWaitDelay = 200 * time.Millisecond
+	defer func() { credWaitDelay = oldD }()
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	// The shell starts a sleeper that keeps standard output open.
+	_, _, _, _ = credRealExec(ctx, sh, []string{"-c", "sleep 30 & sleep 30"}, []string{"PATH=/usr/bin:/bin"}, nil)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("it waited %v", d)
 	}
 }

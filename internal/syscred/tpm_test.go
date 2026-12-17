@@ -2,6 +2,7 @@ package syscred
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -17,7 +18,6 @@ func TestClassifyHasTPM2(t *testing.T) {
 		want Kind
 	}{
 		{"yes", yes, 0, TPMUsable},
-		{"yes without the detail lines", "yes\n", 0, TPMUsable},
 		{"yes with a crlf", strings.ReplaceAll(yes, "\n", "\r\n"), 0, TPMUsable},
 		{"yes, exit not 0", yes, 1, TPMUnreadable},
 		{"yes but a minus line", "yes\n+firmware\n-driver\n", 0, TPMUnreadable},
@@ -43,6 +43,15 @@ func TestClassifyHasTPM2(t *testing.T) {
 		{"partial, exit 0", "partial\n+firmware\n+driver\n-libraries\n+system\n", 0, TPMUnreadable},
 		{"partial, libraries line missing", "partial\n+firmware\n+driver\n+system\n", 1, TPMUnreadable},
 		{"partial, driver line missing", "partial\n+firmware\n+system\n+libraries\n", 1, TPMUnreadable},
+		{"yes with no lines (cut short)", "yes\n", 0, TPMUnreadable},
+		{"yes without the libraries line", "yes\n+firmware\n+driver\n+system\n+subsystem\n", 0, TPMUnreadable},
+		{"yes without the driver line", "yes\n+firmware\n+system\n+libraries\n", 0, TPMUnreadable},
+		{"yes, complete", "yes\n+firmware\n+driver\n+system\n+libraries\n", 0, TPMUsable},
+		{"both + and - for one name", "yes\n+firmware\n-firmware\n+driver\n+system\n+libraries\n", 0, TPMUnreadable},
+		{"the same line twice", "partial\n+firmware\n+firmware\n-driver\n+system\n+libraries\n", 2, TPMUnreadable},
+		{"no, but firmware found", "no\n+firmware\n-driver\n", 3, TPMUnreadable},
+		{"no, with no lines", "no\n", 3, TPMUnreadable},
+		{"no, driver line missing", "no\n-firmware\n", 3, TPMUnreadable},
 		{"empty", "", 1, TPMUnreadable},
 		{"only blank lines", "\n\n", 1, TPMUnreadable},
 		{"unknown first line", "maybe\n+firmware\n+driver\n", 1, TPMUnreadable},
@@ -63,8 +72,12 @@ func TestClassifyHasTPM2(t *testing.T) {
 	}
 }
 
-func fail() error { return errors.New("nope") }
-func ok() error   { return nil }
+func fail() error { return fmt.Errorf("%w: nope", ErrTrialSealFailed) }
+
+// cantTell is an error that says nothing about the TPM (a missing tool, a
+// timeout).
+func cantTell() error { return errors.New("systemd-creds could not be run") }
+func ok() error       { return nil }
 
 func TestDecideInstall(t *testing.T) {
 	tests := []struct {
@@ -83,6 +96,8 @@ func TestDecideInstall(t *testing.T) {
 		{"trial ok, --no-tpm refused", TPMTrial, true, ok, 0, TextNoTPMWithTPM},
 		{"trial fails stops", TPMTrial, false, fail, 0, TextNoTPM},
 		{"trial fails, --no-tpm", TPMTrial, true, fail, ModeHost, ""},
+		{"trial can't tell stops", TPMTrial, false, cantTell, 0, TextUnreadable},
+		{"trial can't tell, --no-tpm still stops", TPMTrial, true, cantTell, 0, TextUnreadable},
 		{"libraries", TPMNoLibraries, false, nil, 0, TextNoLibraries},
 		{"libraries, --no-tpm refused", TPMNoLibraries, true, nil, 0, TextNoLibraries},
 		{"system", TPMNoSystem, false, nil, 0, TextNoSystem},
@@ -121,6 +136,7 @@ func TestDecidePair(t *testing.T) {
 		{"installed with a TPM, gone", false, TPMNone, nil, 0, TextTPMGone, false},
 		{"installed with a TPM, trial ok", false, TPMTrial, ok, ModeTPM, "", false},
 		{"installed with a TPM, trial fails", false, TPMTrial, fail, 0, TextTPMGone, false},
+		{"installed with a TPM, trial can't tell", false, TPMTrial, cantTell, 0, TextUnreadable, false},
 		{"installed with a TPM, libraries gone", false, TPMNoLibraries, nil, 0, TextNoLibraries, false},
 		{"installed with a TPM, unreadable", false, TPMUnreadable, nil, 0, TextUnreadable, false},
 		{"installed with a TPM, incomplete", false, TPMIncomplete, nil, 0, TextIncomplete, false},
@@ -134,5 +150,16 @@ func TestDecidePair(t *testing.T) {
 				t.Errorf("%+v, want mode %v stop %q", v, c.mode, c.stop)
 			}
 		})
+	}
+}
+
+// Output over the cap is not read, however it begins.
+func TestClassifyHasTPM2Cap(t *testing.T) {
+	long := "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n" + strings.Repeat("  +x\n", 2000)
+	if got := ClassifyHasTPM2(long, 3); got != TPMUnreadable {
+		t.Errorf("%v", got)
+	}
+	if got := ClassifyHasTPM2(long[:200], 3); got == TPMUnreadable {
+		t.Log("a short one is read:", got)
 	}
 }

@@ -42,17 +42,38 @@ func (credRealFS) OpenOld(path string) (CredOld, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		f.Close()
-		return nil, errors.New("it is not a regular file")
+	// What is held is looked at before anything is written to it: only a
+	// regular file of root's, with one link, of a size a sealed key can
+	// have, is overwritten. Another kind is left alone and the overwrite
+	// reported as not done; the rename replaces it all the same (chosen;
+	// not in the spec).
+	o := &credOldFile{f: f}
+	var st syscall.Stat_t
+	switch err := syscall.Fstat(int(f.Fd()), &st); {
+	case err != nil:
+		o.skip = fmt.Errorf("the old file can't be read: %w", err)
+	case st.Mode&syscall.S_IFMT != syscall.S_IFREG:
+		o.skip = errors.New("the old file is not a regular file")
+	case st.Nlink != 1:
+		o.skip = errors.New("the old file has more than one link")
+	case st.Uid != 0 && int(st.Uid) != os.Geteuid():
+		o.skip = errors.New("the old file is not owned by root")
+	case st.Size < 0 || st.Size > maxSealedCred:
+		o.skip = fmt.Errorf("the old file's size is %d bytes", st.Size)
 	}
-	return &credOldFile{f: f}, nil
+	return o, nil
 }
 
-type credOldFile struct{ f *os.File }
+type credOldFile struct {
+	f    *os.File
+	skip error // why it is not overwritten, if it is not
+}
 
 func (o *credOldFile) Overwrite() error {
+	if o.skip != nil {
+		o.f.Close()
+		return o.skip
+	}
 	st, err := o.f.Stat()
 	if err != nil {
 		return err

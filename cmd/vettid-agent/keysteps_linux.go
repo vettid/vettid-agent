@@ -44,6 +44,10 @@ import (
 
 func init() {
 	pairKeyStep = func(n string, restart bool, out io.Writer) (bool, int, func()) {
+		if mixedUIDs() {
+			fmt.Fprintf(out, "vettid-agent pair: %s\n", textMixedUIDs)
+			return true, 1, nil
+		}
 		if !runningAsRoot() {
 			return false, 0, nil // the service refuses it, with the text for it
 		}
@@ -52,6 +56,10 @@ func init() {
 		return true, rc, release
 	}
 	forgetKeyStep = func(n string, out, errOut io.Writer) (bool, int) {
+		if mixedUIDs() {
+			fmt.Fprintf(errOut, "vettid-agent forget: %s\n", textMixedUIDs)
+			return true, 1
+		}
 		if !runningAsRoot() {
 			return false, 0
 		}
@@ -59,6 +67,15 @@ func init() {
 		return true, newKeyOps().forget(n, out, errOut)
 	}
 }
+
+// textMixedUIDs is said when the real and the effective uid differ (a
+// setuid program, or one that dropped part of its identity): such a caller
+// is refused here and never passed to the service, which would take it for
+// the account its effective uid names (chosen; not in the spec).
+const textMixedUIDs = "This command must run as root alone: its real and effective user ids differ, so it is refused. Run it with `sudo`."
+
+// mixedUIDs reports whether the real and effective uid differ.
+func mixedUIDs() bool { return getuid() != geteuid() }
 
 // runningAsRoot is strict: the real and the effective uid are both 0. (The
 // sudo wrapper and the administrator checks come with a later part of A5.6.)
@@ -92,6 +109,9 @@ func newKeyOps() *keyOps {
 // returned function runs, or the process ends.
 func (k *keyOps) takeLock(n string) (func(), error) {
 	dir := k.configDir(n)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New(textNotInstalled)
+	}
 	if err := channel.CheckRootFolders(dir); err != nil {
 		return nil, fmt.Errorf("the configuration folder is not safe to use: %v", err)
 	}
@@ -203,9 +223,29 @@ func wipeAsConnector(n string, cfg keyConfig, check bool) (string, error) {
 	c.Stdout, c.Stderr = &stdout, &stderr
 	if err := c.Run(); err != nil {
 		text := strings.TrimPrefix(boundedText(stderr.String()), "vettid-agent state-wipe: ")
-		return "", errors.New(text)
+		var ee *exec.ExitError
+		switch {
+		case check:
+			// A check changes nothing, whatever happened to it.
+			return "", errors.New(text)
+		case errors.As(err, &ee) && ee.ExitCode() == wipePartialExit:
+			return "", &wipePartialError{errors.New(strings.TrimPrefix(text, "PARTIAL: "))}
+		case errors.As(err, &ee) && ee.Exited() && ee.ExitCode() == 1:
+			// A refusal before anything was touched.
+			return "", errors.New(text)
+		case c.Process == nil:
+			// It never ran.
+			return "", err
+		}
+		// Killed, timed out, or an exit code that is not its own: what it
+		// did is not known.
+		return "", &wipePartialError{fmt.Errorf("state-wipe did not end as it should (%v), so what it did is not known", err)}
 	}
-	return parseWipeAnswer(stdout.String(), check)
+	res, err := parseWipeAnswer(stdout.String(), check)
+	if err != nil && !check {
+		return "", &wipePartialError{err}
+	}
+	return res, err
 }
 
 // parseWipeAnswer reads state-wipe's last line. "present" is the answer of

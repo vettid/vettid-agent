@@ -58,6 +58,11 @@ func runStateWipe(args []string, stdout, stderr io.Writer) int {
 	}
 	res, err := wipeStateFolder(filepath.Join(stateRoot, *name), uid, *check)
 	if err != nil {
+		var partial *wipePartialError
+		if errors.As(err, &partial) {
+			fmt.Fprintf(stderr, "vettid-agent state-wipe: PARTIAL: %v\n", err)
+			return wipePartialExit
+		}
 		fmt.Fprintf(stderr, "vettid-agent state-wipe: %v\n", err)
 		return 1
 	}
