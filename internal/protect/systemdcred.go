@@ -1,0 +1,180 @@
+//go:build !windows
+
+package protect
+
+// The systemd-cred protector (AGENT-LINUX-RUNTIME §5; AGENT-PLAN §4.2, "In
+// the separate-account mode", Linux): the state file's data key is a
+// systemd credential, sealed by root (internal/syscred) and loaded by the
+// connector's unit with LoadCredentialEncrypted=. systemd decrypts it at
+// each start into a folder only the service's account and root can read.
+// This protector reads the 32 bytes from there and from nowhere else:
+//
+//   - the folder is $CREDENTIALS_DIRECTORY, and the file in it is named
+//     vettid-<n>-data-key, <n> being the pairing's name;
+//   - it never reads the sealed .cred file, and takes no key, no path and
+//     no environment value other than that folder from anywhere;
+//   - the folder is opened without following a link, the file relative to
+//     it without following one either, and the file must be a regular
+//     file with one link, owned by this account or root, readable by no
+//     one else, and exactly 32 bytes.
+//
+// The key is not in the state file: its header has no wrapped_key member
+// (state.KeyHeldName, state.KeyHolder). Wrap only checks that the key it
+// is given is the credential's, so a store can not seal a state file under
+// a key that the next start would not load. Wipe deletes nothing: the
+// service can not remove the sealed file, which an elevated `forget`
+// replaces (AGENT-PLAN §4.2, "Wipe in the separate-account mode").
+
+import (
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/state"
+)
+
+// SystemdCredName is the protector's name in the state file's header.
+const SystemdCredName = state.KeyHeldName
+
+// credentialsEnv is the one environment variable the protector reads.
+const credentialsEnv = "CREDENTIALS_DIRECTORY"
+
+// ErrCredentialMissing: the credential is not there to read (no
+// credentials folder, or no file in it): the unit was started without it.
+var ErrCredentialMissing = errors.New("the data key credential is not there")
+
+// CredentialName is the credential's name for pairing n: systemd refuses
+// to load a credential under another name than it was sealed with, which
+// binds it to the pairing.
+func CredentialName(n string) string { return "vettid-" + n + "-data-key" }
+
+var pairingName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+// SystemdCred is the protector of pairing n's service.
+type SystemdCred struct {
+	name   string
+	getenv func(string) string
+}
+
+var _ state.KeyHolder = (*SystemdCred)(nil)
+
+// NewSystemdCred returns the protector of pairing n's service, which
+// reads $CREDENTIALS_DIRECTORY/vettid-<n>-data-key.
+func NewSystemdCred(n string) *SystemdCred {
+	return &SystemdCred{name: n, getenv: os.Getenv}
+}
+
+// Name returns "systemd-cred".
+func (*SystemdCred) Name() string { return SystemdCredName }
+
+// ReadKey reads the data key from the credential, a fresh copy each time
+// that the caller clears.
+func (p *SystemdCred) ReadKey() ([]byte, error) {
+	if !pairingName.MatchString(p.name) {
+		return nil, errors.New("the pairing's name is not valid")
+	}
+	dir := p.getenv(credentialsEnv)
+	if dir == "" {
+		return nil, fmt.Errorf("%w: the unit has no credentials folder", ErrCredentialMissing)
+	}
+	if !isCleanAbs(dir) {
+		return nil, errors.New("the credentials folder's path is not an absolute, clean path")
+	}
+	self := uint32(os.Getuid())
+	dfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return nil, fmt.Errorf("%w: the credentials folder is missing", ErrCredentialMissing)
+	case err != nil:
+		return nil, fmt.Errorf("the credentials folder can't be opened as a folder: %w", err)
+	}
+	defer unix.Close(dfd)
+	var dst unix.Stat_t
+	if err := unix.Fstat(dfd, &dst); err != nil {
+		return nil, fmt.Errorf("the credentials folder can't be read: %w", err)
+	}
+	if dst.Uid != 0 && dst.Uid != self {
+		return nil, errors.New("the credentials folder is owned by another account")
+	}
+	if dst.Mode&0o022 != 0 {
+		return nil, errors.New("the credentials folder can be changed by other accounts")
+	}
+	fd, err := unix.Openat(dfd, CredentialName(p.name), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return nil, fmt.Errorf("%w: no file in the credentials folder", ErrCredentialMissing)
+	case errors.Is(err, unix.ELOOP):
+		return nil, errors.New("the credential is a link, not a file")
+	case err != nil:
+		return nil, fmt.Errorf("the credential can't be opened: %w", err)
+	}
+	f := os.NewFile(uintptr(fd), "credential")
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, fmt.Errorf("the credential can't be read: %w", err)
+	}
+	switch {
+	case st.Mode&unix.S_IFMT != unix.S_IFREG:
+		return nil, errors.New("the credential is not a regular file")
+	case st.Nlink != 1:
+		return nil, errors.New("the credential has more than one link")
+	case st.Uid != 0 && st.Uid != self:
+		return nil, errors.New("the credential is owned by another account")
+	case st.Mode&0o077 != 0:
+		return nil, errors.New("the credential can be read by other accounts")
+	case st.Size != state.DataKeyLen:
+		return nil, fmt.Errorf("the credential is not %d bytes", state.DataKeyLen)
+	}
+	// One byte more than the key, so that a file that grew is seen.
+	buf := make([]byte, state.DataKeyLen+1)
+	n, err := io.ReadFull(f, buf)
+	if n != state.DataKeyLen || !errors.Is(err, io.ErrUnexpectedEOF) {
+		clear(buf)
+		return nil, fmt.Errorf("the credential is not %d bytes", state.DataKeyLen)
+	}
+	key := append([]byte(nil), buf[:state.DataKeyLen]...)
+	clear(buf)
+	return key, nil
+}
+
+func isCleanAbs(p string) bool {
+	return filepath.IsAbs(p) && filepath.Clean(p) == p && !strings.ContainsRune(p, 0)
+}
+
+// DataKey is the data key for a new state file (state.KeyHolder).
+func (p *SystemdCred) DataKey() ([]byte, error) { return p.ReadKey() }
+
+// Wrap checks that dataKey is the credential's and returns no bytes: the
+// state file has no wrapped key.
+func (p *SystemdCred) Wrap(dataKey []byte) ([]byte, error) {
+	key, err := p.ReadKey()
+	if err != nil {
+		return nil, err
+	}
+	defer clear(key)
+	if subtle.ConstantTimeCompare(key, dataKey) != 1 {
+		return nil, errors.New("the data key is not the credential's")
+	}
+	return nil, nil
+}
+
+// Unwrap returns the credential's key; the state file has no wrapped key,
+// so any given is refused.
+func (p *SystemdCred) Unwrap(wrapped []byte) ([]byte, error) {
+	if len(wrapped) != 0 {
+		return nil, errors.New("this protector keeps no wrapped key")
+	}
+	return p.ReadKey()
+}
+
+// Wipe deletes nothing: the service can not remove the sealed credential,
+// which an elevated `forget` replaces with a placeholder.
+func (*SystemdCred) Wipe() error { return nil }
