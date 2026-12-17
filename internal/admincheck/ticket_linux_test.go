@@ -102,10 +102,27 @@ func TestDropTicketRefusals(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		for _, n := range []string{"alice", "1001", "bob", "1002"} {
-			if !exists(filepath.Join(dir, n)) {
-				t.Errorf("%s: %s was removed", name, n)
+			// The uid's file goes whatever the lookup says; the others stay.
+			gone := n == "1001" && c.lookup != nil
+			if exists(filepath.Join(dir, n)) == gone {
+				t.Errorf("%s: %s exists %v", name, n, !gone)
 			}
 		}
+	}
+}
+
+// The uid's file is removed even when the account's name can't be found.
+func TestDropTicketRemovesTheUIDFileWhenTheLookupFails(t *testing.T) {
+	dir, _ := ticketFixture(t)
+	failing := func(string) (string, error) { return "", errors.New("no such user") }
+	if err := DropTicket("1001", 0, failing, dir, uint32(os.Getuid())); err == nil {
+		t.Error("the lookup failure was not reported")
+	}
+	if exists(filepath.Join(dir, "1001")) {
+		t.Error("the uid's file was left")
+	}
+	if !exists(filepath.Join(dir, "alice")) || !exists(filepath.Join(dir, "bob")) {
+		t.Error("another file was removed")
 	}
 }
 

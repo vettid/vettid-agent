@@ -114,10 +114,12 @@ type linuxRuns struct {
 
 	// Seams for tests.
 	connect func(ctx context.Context, n string) (*runhelper.Client, error)
-	resolve func(argv0, pinned string) (string, error)
-	prepare func(path string) (*runs.Program, error)
-	limit   func(n string) bool                                  // the helper's units hit systemd's start limit
-	ask     func(ctx context.Context) (runhelper.Message, error) // askHelper; the start check's seam
+	// startCheck sends `check` on a connection (tests replace it).
+	startCheck func(*runhelper.Client) (checkConv, error)
+	resolve    func(argv0, pinned string) (string, error)
+	prepare    func(path string) (*runs.Program, error)
+	limit      func(n string) bool                                  // the helper's units hit systemd's start limit
+	ask        func(ctx context.Context) (runhelper.Message, error) // askHelper; the start check's seam
 
 	// memberAdmin is the helper's newest administrator result for the
 	// member, read at each connection of the channel (§11.3): set by an
@@ -146,8 +148,8 @@ type linuxRuns struct {
 	// newest answer of any kind applied: an older answer never overwrites
 	// what a newer one set, a clear no more than a not-checked one.
 	softOrd, latestOrd adminOrder
-	epoch        uint64
-	clientEpoch  uint64 // the epoch of client
+	epoch              uint64
+	clientEpoch        uint64 // the epoch of client
 
 	mu       sync.Mutex
 	svcAdmin []string // the service's own accounts' reasons, from the newest result
@@ -358,6 +360,12 @@ func (lr *linuxRuns) signalChecked() {
 // checks' own bound and a margin (chosen; not in the spec).
 const adminWait = admincheck.Overall + 5*time.Second
 
+// checkConv is the conversation of one `check`.
+type checkConv interface {
+	Next(ctx context.Context) (runhelper.Message, error)
+	Done()
+}
+
 // askHelper sends `check` and applies the answer.
 func (lr *linuxRuns) askHelper(ctx context.Context) (runhelper.Message, error) {
 	m, _, err := lr.askHelperFrom(ctx)
@@ -371,7 +379,11 @@ func (lr *linuxRuns) askHelperFrom(ctx context.Context) (runhelper.Message, uint
 	if err != nil {
 		return runhelper.Message{}, 0, err
 	}
-	run, err := cl.Check()
+	start := lr.startCheck
+	if start == nil {
+		start = func(c *runhelper.Client) (checkConv, error) { return c.Check() }
+	}
+	run, err := start(cl)
 	if err != nil {
 		return runhelper.Message{}, 0, fmt.Errorf("the request could not be sent to the run helper: %w", err)
 	}

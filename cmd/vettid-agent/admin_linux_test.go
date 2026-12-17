@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -406,13 +407,13 @@ func TestCheckAdminRefusesWhenItsAnswerIsNotClear(t *testing.T) {
 		ans  runhelper.Message
 		want bool // refused
 	}{
-		"clear":                       {nil, adminMsgGen(1, runhelper.AdminClear), false},
-		"admin":                       {nil, adminMsgGen(1, runhelper.AdminAdmin, "group:docker"), true},
-		"admin, no reasons":           {nil, adminMsgGen(1, runhelper.AdminAdmin), true},
-		"service-only admin":          {nil, adminMsgGen(1, runhelper.AdminAdmin, "svc_group"), true},
-		"not checked":                 {nil, adminMsgGen(1, runhelper.AdminNotChecked, "timeout"), true},
+		"clear":                             {nil, adminMsgGen(1, runhelper.AdminClear), false},
+		"admin":                             {nil, adminMsgGen(1, runhelper.AdminAdmin, "group:docker"), true},
+		"admin, no reasons":                 {nil, adminMsgGen(1, runhelper.AdminAdmin), true},
+		"service-only admin":                {nil, adminMsgGen(1, runhelper.AdminAdmin, "svc_group"), true},
+		"not checked":                       {nil, adminMsgGen(1, runhelper.AdminNotChecked, "timeout"), true},
 		"a clear after a newer not-checked": {[]runhelper.Message{adminMsgGen(9, runhelper.AdminNotChecked, "timeout")}, adminMsgGen(3, runhelper.AdminClear), true},
-		"a clear after a newer admin": {[]runhelper.Message{adminMsgGen(9, runhelper.AdminAdmin, "group:docker")}, adminMsgGen(3, runhelper.AdminClear), true},
+		"a clear after a newer admin":       {[]runhelper.Message{adminMsgGen(9, runhelper.AdminAdmin, "group:docker")}, adminMsgGen(3, runhelper.AdminClear), true},
 	} {
 		lr := newAdminRuns()
 		for _, m := range c.pre {
@@ -577,5 +578,54 @@ func TestOlderAnswersDoNotOverwriteNewerNotChecked(t *testing.T) {
 	lr.mu.Unlock()
 	if !idle {
 		t.Error("an older not-checked answer started a wait after a newer clear")
+	}
+}
+
+type checkScript struct {
+	next func() runhelper.Message
+}
+
+func (c checkScript) Next(context.Context) (runhelper.Message, error) { return c.next(), nil }
+func (checkScript) Done()                                             {}
+
+// askHelper orders the answer by the connection its `check` was sent on,
+// not the one in use when the answer arrives.
+func TestAskHelperOrdersByItsOwnConnection(t *testing.T) {
+	lr := newAdminRuns()
+	lr.limit = func(string) bool { return false }
+	lr.connect = func(context.Context, string) (*runhelper.Client, error) { return &runhelper.Client{}, nil }
+	lr.startCheck = func(*runhelper.Client) (checkConv, error) {
+		return checkScript{next: func() runhelper.Message {
+			// While the answer is on its way the connection is replaced and
+			// the new one reports an admin.
+			lr.mu.Lock()
+			lr.clientEpoch = 2
+			lr.mu.Unlock()
+			lr.applyAdminFrom(adminMsgGen(1, runhelper.AdminAdmin, "group:docker"), 2)
+			return adminMsgGen(9, runhelper.AdminClear)
+		}}, nil
+	}
+	if _, err := lr.askHelper(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !lr.memberAdmin.Load() {
+		t.Error("a late clear of an earlier connection lifted a later admin")
+	}
+}
+
+// An older admin answer adds its service reasons to the newer one's.
+func TestAnOlderAdminsServiceReasonsAreMerged(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(9, runhelper.AdminAdmin, "svc_group"))
+	lr.applyAdmin(adminMsgGen(8, runhelper.AdminAdmin, "svc_sudo_rule", "svc_group"))
+	lr.mu.Lock()
+	got := slices.Clone(lr.svcAdmin)
+	lr.mu.Unlock()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"svc_group", "svc_sudo_rule"}) {
+		t.Errorf("%v", got)
+	}
+	if err := lr.gate(); err == nil {
+		t.Error("the gate opened")
 	}
 }

@@ -12,9 +12,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The time stamp folders (AGENT-LINUX-RUNTIME §11.5): the original sudo's,
-// whose files are named by the user's name, and sudo-rs's, whose files are
-// named by uid (its BASE_PATH is /var/run/sudo-rs/ts, which is this one).
+// The time stamp folders (AGENT-LINUX-RUNTIME §11.5): the original sudo's
+// and sudo-rs's (its BASE_PATH is /var/run/sudo-rs/ts, which is the second
+// one). Both name a member's file by the uid (sudo since 1.9.15, sudo-rs
+// always); an older sudo names it by the login name.
 const (
 	TicketDir     = "/run/sudo/ts"
 	SudoRsTickets = "/run/sudo-rs/ts"
@@ -26,15 +27,12 @@ const (
 // password, which opens sudo's caching window for that terminal. It is a
 // best effort (chosen in §11.5): the caller ignores the error.
 //
-// The uid is SUDO_UID's, and the name comes from the account database
-// (getpwuid), never from $SUDO_USER; a name holding a "/" is refused. The
-// original sudo names the file by the user name and sudo-rs by the uid, so
-// The uid's file is removed always (sudo since 1.9.15 names its time stamp
-// by uid, and sudo-rs does), and the login name's file only when the name
-// is not all digits (older sudo names the file by the name; a name that is a
-// number could be another account's uid). owner is the uid the folder must
-// have (0 for real). The files are removed with unlinkat in the opened
-// folder, never following a link.
+// The uid is SUDO_UID's. The uid's file is removed always, whatever the
+// name lookup says; the login name's file (older sudo) only when the name
+// comes from the account database (getpwuid, never $SUDO_USER), is not all
+// digits (a name that is a number could be another account's uid) and holds
+// no "/". owner is the uid the folder must have (0 for real). The files are
+// removed with unlinkat in the opened folder, never following a link.
 func DropTicket(sudoUID string, euid int, lookup func(uid string) (string, error), dir string, owner uint32) error {
 	if euid != 0 || sudoUID == "" {
 		return nil
@@ -44,13 +42,6 @@ func DropTicket(sudoUID string, euid int, lookup func(uid string) (string, error
 		return errors.New("SUDO_UID is not a user's")
 	}
 	id := strconv.FormatUint(uid, 10)
-	name, err := lookup(id)
-	if err != nil {
-		return err
-	}
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
-		return errors.New("the account's name is not one a file can have")
-	}
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -66,15 +57,25 @@ func DropTicket(sudoUID string, euid int, lookup func(uid string) (string, error
 	if st.Uid != owner {
 		return errors.New("the time stamp folder is not root's")
 	}
-	names := []string{id}
-	if !allDigits(name) {
-		names = append(names, name)
-	}
 	var first error
-	for _, n := range names {
+	remove := func(n string) {
 		if err := unix.Unlinkat(fd, n, 0); err != nil && !errors.Is(err, unix.ENOENT) && first == nil {
 			first = err
 		}
+	}
+	remove(id)
+	name, err := lookup(id)
+	switch {
+	case err != nil:
+		if first == nil {
+			first = err
+		}
+	case name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00"):
+		if first == nil {
+			first = errors.New("the account's name is not one a file can have")
+		}
+	case !allDigits(name):
+		remove(name)
 	}
 	return first
 }

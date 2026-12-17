@@ -1300,3 +1300,58 @@ func TestAtIncludeNeedsADebianLibpam(t *testing.T) {
 		}
 	}
 }
+
+// cancelSys cancels the check's bound when a given path is read, and keeps
+// the paths read.
+type cancelSys struct {
+	*fakeSys
+	at     string
+	cancel context.CancelFunc
+	read   []string
+}
+
+func (c *cancelSys) Input(p string, max int) ([]byte, []FileInfo, error) {
+	c.read = append(c.read, p)
+	if p == c.at {
+		c.cancel()
+	}
+	return c.fakeSys.Input(p, max)
+}
+
+func (c *cancelSys) InputDir(p string) ([]string, []FileInfo, error) {
+	c.read = append(c.read, p)
+	if p == c.at {
+		c.cancel()
+	}
+	return c.fakeSys.InputDir(p)
+}
+
+// The sudoers include walk stops when the check's bound has passed: what
+// is left unread is not judged (not checked), and nothing more is read.
+func TestSudoersWalkStopsAtTheBound(t *testing.T) {
+	for name, c := range map[string]struct {
+		at, sudoers string
+		wantNotRead string
+	}{
+		"an include after the bound":  {"/etc/sudoers", "@include /etc/sudoers.x\n", "/etc/sudoers.x"},
+		"an includedir after a bound": {"/etc/sudoers.d", "@includedir /etc/sudoers.d\n@includedir /etc/sudoers.e\n", "/etc/sudoers.e"},
+	} {
+		s := baseSys(t)
+		s.files["/etc/sudoers"] = fakeFile{data: c.sudoers}
+		s.files["/etc/sudoers.x"] = fakeFile{data: "# x\n"}
+		s.dirs["/etc/sudoers.e"] = nil
+		ctx, cancel := context.WithCancel(context.Background())
+		cs := &cancelSys{fakeSys: s, at: c.at, cancel: cancel}
+		k := &checkRun{cf: Config{Sys: cs}, c: &Collector{}, ctx: ctx}
+		k.sudoersInputs("/etc/sudoers", 0)
+		cancel()
+		for _, p := range cs.read {
+			if p == c.wantNotRead {
+				t.Errorf("%s: %s was read after the bound", name, p)
+			}
+		}
+		if o := k.c.Outcome(); o.Result != OutNotChecked || !contains(o.Reasons, "unparsed:sudoers_include") {
+			t.Errorf("%s: %+v", name, o)
+		}
+	}
+}
