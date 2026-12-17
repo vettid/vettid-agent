@@ -112,27 +112,34 @@ func installEntries(dir string) error { return folderEntries(dir) }
 // maxLinkHops bounds the links followed by chainAdminOnly.
 const maxLinkHops = 40
 
-// chainAdminOnly follows the path p (absolute) from "/" one component at a
-// time and applies the admin-only rule to everything that decides where it
-// leads: every folder passed through, every link on the way (owned by
-// root, in a folder that passes) and the final file. A safe leaf reached
-// through a folder or a link others can change is refused.
+// chainAdminOnly follows the path p (absolute) as the kernel does, one
+// element at a time from "/", and applies the admin-only rule to everything
+// that decides where it leads: every folder passed through, every link on
+// the way (owned by root, in a folder that passes) and the final file. A
+// link's target is walked as written: a ".." steps up from the folder the
+// walk has reached, not from where the text says (the walk through a link
+// to a folder elsewhere and then ".." comes out in that folder's parent).
+// A safe leaf reached through a folder or a link others can change is
+// refused.
 func chainAdminOnly(p string) error {
-	hops := 0
-	return chainFrom(p, &hops)
-}
-
-func chainFrom(p string, hops *int) error {
 	if !filepath.IsAbs(p) {
 		return errors.New("is not an absolute path")
 	}
-	parts := strings.Split(filepath.Clean(p), "/")
 	cur := "/"
 	if err := adminOnlyAt1(cur); err != nil {
 		return fmt.Errorf("has %s, which %w", cur, err)
 	}
-	for i, c := range parts {
-		if c == "" {
+	queue := strings.Split(p[1:], "/")
+	hops := 0
+	for len(queue) > 0 {
+		c := queue[0]
+		queue = queue[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			// cur is a folder with no link in it: its parent is the text's.
+			cur = filepath.Dir(cur)
 			continue
 		}
 		next := filepath.Join(cur, c)
@@ -141,8 +148,8 @@ func chainFrom(p string, hops *int) error {
 			return fmt.Errorf("can't be checked: %w", err)
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-			*hops++
-			if *hops > maxLinkHops {
+			hops++
+			if hops > maxLinkHops {
 				return errors.New("passes through too many links")
 			}
 			if st.Uid != 0 {
@@ -152,14 +159,11 @@ func chainFrom(p string, hops *int) error {
 			if err != nil {
 				return fmt.Errorf("can't be checked: %w", err)
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(cur, target)
+			if strings.HasPrefix(target, "/") {
+				cur = "/"
 			}
-			rest := strings.Join(parts[i+1:], "/")
-			if rest != "" {
-				target = target + "/" + rest
-			}
-			return chainFrom(target, hops)
+			queue = append(strings.Split(target, "/"), queue...)
+			continue
 		}
 		if err := adminOnlyAt1(next); err != nil {
 			return fmt.Errorf("passes through %s, which %w", next, err)

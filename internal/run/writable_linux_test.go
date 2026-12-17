@@ -198,6 +198,39 @@ func TestFolderEntriesRoot(t *testing.T) {
 	}
 	_ = os.Remove(filepath.Join(d, "l6"))
 	_ = os.Remove(filepath.Join(wf, "hop2"))
+	// A link through a symlinked folder, then "..": the kernel follows the
+	// folder first, so the ".." leaves the folder the link led to, not the
+	// one the text names. The text "<base>/sym/../target" is a safe file in
+	// a safe folder; the walk's is in evil, which others can write.
+	base := adminFolder(t)
+	evil := filepath.Join(base, "evil")
+	_ = os.MkdirAll(filepath.Join(evil, "deep"), 0o755)
+	_ = os.Chmod(evil, 0o777)
+	for _, f := range []string{filepath.Join(base, "target"), filepath.Join(evil, "target")} {
+		_ = os.WriteFile(f, []byte("x"), 0o755)
+		_ = os.Chmod(f, 0o755)
+	}
+	_ = os.Symlink(filepath.Join(evil, "deep"), filepath.Join(base, "sym"))
+	_ = os.Symlink(base+"/sym/../target", filepath.Join(d, "l7"))
+	if err := folderEntries(d); err == nil {
+		t.Error("a link through a symlinked folder and .. into a writable folder accepted")
+	}
+	// The same shape that does lead somewhere safe passes: ".." from a link
+	// to a safe folder.
+	_ = os.Remove(filepath.Join(base, "sym"))
+	_ = os.Mkdir(filepath.Join(base, "safe"), 0o755)
+	_ = os.Chmod(filepath.Join(base, "safe"), 0o755)
+	_ = os.Symlink(filepath.Join(base, "safe"), filepath.Join(base, "sym"))
+	if err := folderEntries(d); err != nil {
+		t.Errorf("a link through a safe symlinked folder and ..: %v", err)
+	}
+	_ = os.Remove(filepath.Join(d, "l7"))
+	// A relative target is walked from the link's own folder.
+	_ = os.Symlink("../"+filepath.Base(base)+"/target", filepath.Join(d, "l8"))
+	if err := folderEntries(d); err != nil {
+		t.Errorf("a relative link to a safe file: %v", err)
+	}
+	_ = os.Remove(filepath.Join(d, "l8"))
 	if err := folderEntries(d); err != nil {
 		t.Errorf("after the folder was made safe: %v", err)
 	}
