@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,11 +205,12 @@ func TestCheckRootChainCountsAccessLists(t *testing.T) {
 // checked), and one after it runs again.
 func TestProbeThreadKeepsTheSlotUntilItReturns(t *testing.T) {
 	waitWorkerIdle(t)
-	file := filepath.Join(t.TempDir(), "f")
-	if err := os.WriteFile(file, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// A root-owned file on a root-owned path, so the probe thread starts
+	// (a path under a folder open to every account is judged before it).
+	file := "/etc/passwd"
 	block, entered := make(chan struct{}), make(chan struct{}, 1)
+	var unblock sync.Once
+	defer unblock.Do(func() { close(block) })
 	probeHook = func() {
 		select {
 		case entered <- struct{}{}:
@@ -224,7 +226,11 @@ func TestProbeThreadKeepsTheSlotUntilItReturns(t *testing.T) {
 	if res[0].Status != ProbeCouldNot {
 		t.Errorf("at the deadline: %d", res[0].Status)
 	}
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the probe thread did not start")
+	}
 	if !slotBusy() {
 		t.Fatal("the slot was given back while the probe thread is still blocked")
 	}
@@ -232,7 +238,7 @@ func TestProbeThreadKeepsTheSlotUntilItReturns(t *testing.T) {
 	if o := cf.Run(context.Background()); o.Result != OutNotChecked {
 		t.Errorf("a check while the probe thread blocks: %+v", o)
 	}
-	close(block)
+	unblock.Do(func() { close(block) })
 	waitWorkerIdle(t)
 	if slotBusy() {
 		t.Error("the slot was not given back")

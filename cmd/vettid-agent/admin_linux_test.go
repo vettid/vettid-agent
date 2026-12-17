@@ -629,3 +629,23 @@ func TestAnOlderAdminsServiceReasonsAreMerged(t *testing.T) {
 		t.Error("the gate opened")
 	}
 }
+
+// checkAdmin's own clear opens nothing when a newer answer could not be
+// completed, also once that answer's wait has passed.
+func TestCheckAdminNeedsItsClearToBeTheNewest(t *testing.T) {
+	lr := newAdminRuns()
+	at := time.Now()
+	lr.now = func() time.Time { return at }
+	lr.applyAdminFrom(adminMsgGen(9, runhelper.AdminNotChecked, "timeout"), 1)
+	at = at.Add(2 * time.Minute) // past the not-checked wait
+	clear := adminMsgGen(3, runhelper.AdminClear)
+	lr.applyAdminFrom(clear, 1)
+	if err := lr.refuseAfter(clear, 1); err == nil {
+		t.Error("a clear older than a not-checked answer was taken")
+	}
+	newest := adminMsgGen(10, runhelper.AdminClear)
+	lr.applyAdminFrom(newest, 1)
+	if err := lr.refuseAfter(newest, 1); err != nil {
+		t.Errorf("the newest clear: %v", err)
+	}
+}
