@@ -490,6 +490,9 @@ func TestEndRunDirOrderAndKeepingTheSlotOut(t *testing.T) {
 // the helper's to close).
 func startFor(t *testing.T, c *Conn, id string) {
 	t.Helper()
+	old := kernelRelease
+	t.Cleanup(func() { kernelRelease = old })
+	kernelRelease = func() string { return "6.1.0" } // before F_SEAL_EXEC, as the descriptors are made
 	m := goodStart()
 	m.Run = id
 	cwd := "/var/lib/vettid-agent-run/work/1-" + id + "/work"
