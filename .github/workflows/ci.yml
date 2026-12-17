@@ -373,6 +373,8 @@ jobs:
                    TestAnswerOutput TestAnswerOutputPartialTail TestAnswerOutputValueAcrossTheReadBound TestAnswerOutputReplacementCompletesTheValue TestAnswerOutputCutInsideACharacter \
                    TestAnswerOutputNonASCIIAcrossTheReadBound TestAnswerOutputValueWithInvalidBytes TestAnswerOutputPartialOverlapsAMatch TestAnswerOutputMarksNotRescanned \
                    TestReadOutputOwnBuffer TestToValidUTF8Exact TestRunCompleteOnlyWithJobEmpty \
+                   TestAnswerOutputUnfinishedCharacter TestAnswerOutputConvertedPartialOverlapsAMatch TestAnswerOutputWholeMatchAtTheHoldBack \
+                   TestAnswerOutputRandomCaptures TestAnswerOutputMarkWidenedToACharacter \
                    TestHostRunnersRestored TestClearTaskHoldChecks TestUpgradeHold TestRunUpgrade TestRunRepair TestChannelCommands/wait-key TestOpenSlotsStopsAtRefusal \
                    TestStatusUpgradeHold TestOpenSlotsStopsAtLaterMark; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }
