@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -255,6 +256,16 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 		o.Stopped, o.Err = true, errors.Join(errors.New("the service is stopping"), derr)
 		return o
 	}
+	// Both outputs are read at once, from the program's first byte
+	// (Spec.Output, before any stdin write): a program that fills the
+	// pipe no one reads would block.
+	readOut, readErr := make(chan outputRead, 1), make(chan outputRead, 1)
+	var reading atomic.Bool
+	pr.spec.Output = func(stdout, stderr *os.File) {
+		reading.Store(true)
+		go func() { readOut <- readOutput(stdout) }()
+		go func() { readErr <- readOutput(stderr) }()
+	}
 	r, err := startProgram(pr.spec)
 	pr.prog.Close() // held until Start returned
 	clear(pr.spec.Password)
@@ -286,11 +297,10 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	if err := pr.lease.Started(r); err != nil {
 		ss.log.Warn("a run's start could not be marked", "slot", slot, "err", err)
 	}
-	// Both read at once, from the start: a program that fills the pipe
-	// no one reads would block.
-	readOut, readErr := make(chan outputRead, 1), make(chan outputRead, 1)
-	go func() { readOut <- readOutput(r.Stdout) }()
-	go func() { readErr <- readOutput(r.Stderr) }()
+	if !reading.Load() {
+		go func() { readOut <- readOutput(r.Stdout) }()
+		go func() { readErr <- readOutput(r.Stderr) }()
+	}
 	o.apply(waitRun(ctx, ss.runCtx, r.Wait, waitStep, timeout))
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	if !o.Exited && res.Exited {
