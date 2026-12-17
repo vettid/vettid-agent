@@ -3,15 +3,17 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 
@@ -57,6 +59,17 @@ var (
 	// ReadOutputs; variables so a test can refuse a write.
 	writeInputs = (*runfolders.Run).WriteInputs
 	readOutputs = (*runfolders.Run).ReadOutputs
+	// leaseDone ends a lease (runslots.Lease.Done, or DoneUnusable when
+	// why is not nil), and runWait is a started run's Wait; variables so a
+	// test can tell the end's result apart from a refusal's own fields,
+	// and run a stand-in program.
+	leaseDone = func(lease *runslots.Lease, r *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+		if why != nil {
+			return lease.DoneUnusable(r, startErr, why)
+		}
+		return lease.Done(r, startErr)
+	}
+	runWait = func(r *runstart.Run) func(time.Duration) (uint32, error) { return r.Wait }
 )
 
 // runFiles is what a run is handed and hands back (AGENT-PLAN A3.10d):
@@ -118,10 +131,16 @@ type runOutcome struct {
 	Tag        uint32
 	LinkErr    error
 	// Output is the program's standard output and ErrOutput its standard
-	// error, read apart, each at most maxRunOutput; Truncated says more of
-	// either was dropped, or a reader was cut off.
+	// error, read apart, each at most maxRunOutput, then redacted and cut
+	// to maxAnswerOutput as UTF-8 (answerOutput); Truncated says more of
+	// either was dropped, a reader was cut off, or the cut dropped bytes
+	// (what is returned is then shorter than what was written, less what
+	// redaction replaced).
 	Output, ErrOutput []byte
 	Truncated         bool
+	// Redacted counts the occurrences of the value's forms replaced in
+	// the two (the answer's `redacted`).
+	Redacted int
 	// Outputs is what the copy-back made of each named output (read,
 	// checked and redacted), in the order named; nil when none was read,
 	// and FilesErr then says why when outputs were named.
@@ -216,6 +235,11 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 		if err := files.CheckOutputNames(fl.Outputs); err != nil {
 			return runOutcome{Err: fmt.Errorf("the outputs: %w", err)}
 		}
+		// A Set that redacts nothing would hand the outputs back as they
+		// are: none is read without one (chosen; not in the spec).
+		if fl.Redact.Empty() {
+			return runOutcome{Err: errors.New("the outputs: there is no value to redact them for")}
+		}
 	}
 	pr, o, ok := ss.prepareRun(ctx, h, program, args)
 	if !ok {
@@ -291,7 +315,7 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	readOut, readErr := make(chan outputRead, 1), make(chan outputRead, 1)
 	go func() { readOut <- readOutput(r.Stdout) }()
 	go func() { readErr <- readOutput(r.Stderr) }()
-	o.apply(waitRun(ctx, ss.runCtx, r.Wait, waitStep, timeout))
+	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, timeout))
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	if !o.Exited && res.Exited {
 		o.Exited, o.Exit = true, res.ExitCode
@@ -302,17 +326,269 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	// first's time too: neither waits less than readerWait.
 	rd := awaitOutput(readOut, func() { r.Stdout.Close() }, readerWait)
 	re := awaitOutput(readErr, func() { r.Stderr.Close() }, readerWait)
-	o.Output, o.ErrOutput, o.Truncated = rd.b, re.b, rd.truncated || re.truncated
+	// Cleared whatever happens below (answerOutput clears them too).
+	defer clear(rd.b)
+	defer clear(re.b)
+	// A stream is all the program wrote only when it was read to its end
+	// and the program exited by itself: a killed program may have been
+	// mid-write.
+	// Nothing of the run was left for the end to kill: no child still
+	// writing got a clean end of file from it.
+	whole := o.Exited && !o.TimedOut && !o.Stopped && res.JobEmpty
+	var nOut, nErr int
+	var cutOut, cutErr bool
+	o.Output, nOut, cutOut = answerOutput(fl.Redact, rd.b, whole && !rd.truncated)
+	o.ErrOutput, nErr, cutErr = answerOutput(fl.Redact, re.b, whole && !re.truncated)
+	o.Redacted = nOut + nErr
+	o.Truncated = rd.truncated || re.truncated || cutOut || cutErr
 	return o
+}
+
+// maxAnswerOutput bounds each of standard output and standard error in a
+// run's answer, after redaction (AGENT-PLAN §4.9, "The output").
+const maxAnswerOutput = 64 << 10
+
+// answerOutput is what a run's answer holds of one stream read (raw, at
+// most maxRunOutput; complete says it is all the program wrote). Each
+// position is a position in raw:
+//  1. the whole occurrences of set's forms in raw as read, and in raw
+//     as UTF-8 (each invalid byte replaced with U+FFFD, which can
+//     complete a value that holds U+FFFD), each widened to whole
+//     characters of raw, and those that overlap joined: each is one
+//     mark, counted once;
+//  2. when not complete, the start of what is unresolved at the end:
+//     the earliest of a UTF-8 sequence raw ends before finishing, and the
+//     longest end that could begin an occurrence (redact.Set.PartialTail)
+//     of raw, or of the converted text before that sequence, moved back
+//     to a character's start. Plain bytes
+//     from it on are withheld; marks are kept wherever they are;
+//  3. the plain bytes between marks as UTF-8, the marks as redact.Mark,
+//     and the whole cut at a character's end to at most maxAnswerOutput
+//     bytes. Marks are not scanned again.
+//
+// It says how many marks it gave, and whether what it returns is short
+// of all the program wrote (not complete, or cut). raw, and every buffer
+// between, sized exactly, is cleared: they may hold the value.
+func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool) {
+	defer clear(raw)
+	// Not all the program wrote: said truncated, whatever is withheld.
+	cut := !complete
+	rm := newRuneMap(raw)
+	defer rm.clear()
+	// A capture that is UTF-8 already is its own conversion: one scan.
+	conv := raw
+	if len(rm.invalid) > 0 {
+		conv = rm.convert(raw)
+		defer clear(conv)
+	}
+
+	var marks []redact.Span
+	rawSpans, _ := set.Spans(raw, len(raw))
+	for _, sp := range rawSpans {
+		if sp.Mark {
+			marks = append(marks, redact.Span{Start: rm.startAtOrBefore(sp.Start), End: rm.startAtOrAfter(sp.End), Mark: true})
+		}
+	}
+	if len(rm.invalid) > 0 {
+		convSpans, _ := set.Spans(conv, len(conv))
+		for _, sp := range convSpans {
+			if sp.Mark {
+				marks = append(marks, redact.Span{Start: rm.source(sp.Start), End: rm.sourceEnd(sp.End), Mark: true})
+			}
+		}
+	}
+	marks = joinMarks(marks)
+
+	hold := len(raw)
+	if !complete {
+		u := unfinishedRune(raw)
+		hold = min(len(raw)-set.PartialTail(raw), u)
+		// The converted text up to an unfinished sequence: converted, its
+		// bytes would be U+FFFD, though the program was writing a character
+		// the capture ends inside, so a form's start is looked for before
+		// it.
+		if len(rm.invalid) > 0 {
+			cu := u + 2*rm.invalidBefore(u)
+			if l := set.PartialTail(conv[:cu]); l > 0 {
+				hold = min(hold, rm.source(cu-l))
+			}
+		}
+		hold = rm.startAtOrBefore(hold)
+	}
+
+	size, pos := 0, 0
+	plainLen := func(from, to int) int {
+		to = min(to, hold)
+		if from >= to {
+			return 0
+		}
+		return rm.convLen(from, to)
+	}
+	for _, m := range marks {
+		size += plainLen(pos, m.Start) + len(redact.Mark)
+		pos = m.End
+	}
+	size += plainLen(pos, len(raw))
+	text := make([]byte, 0, size)
+	defer clear(text[:cap(text)])
+	appendPlain := func(from, to int) {
+		to = min(to, hold)
+		if from < to {
+			text = rm.appendConv(text, raw, from, to)
+		}
+	}
+	pos = 0
+	for _, m := range marks {
+		appendPlain(pos, m.Start)
+		text = append(text, redact.Mark...)
+		pos = m.End
+	}
+	appendPlain(pos, len(raw))
+
+	end := len(text)
+	if end > maxAnswerOutput {
+		end = maxAnswerOutput
+		for end > 0 && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		cut = true
+	}
+	return append(make([]byte, 0, end), text[:end]...), len(marks), cut
+}
+
+// joinMarks sorts marks by start and joins those that overlap; adjacent
+// ones stay apart.
+func joinMarks(marks []redact.Span) []redact.Span {
+	slices.SortFunc(marks, func(a, b redact.Span) int { return a.Start - b.Start })
+	var out []redact.Span
+	for _, m := range marks {
+		if k := len(out); k > 0 && m.Start < out[k-1].End {
+			out[k-1].End = max(out[k-1].End, m.End)
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// runeMap relates positions in b to its characters as utf8.DecodeRune
+// reads them (an invalid byte is a character of one byte), and to b as
+// UTF-8, where each invalid byte is U+FFFD, two bytes longer.
+type runeMap struct {
+	n       int
+	starts  []uint64 // a bit per position in b, and len(b): a character starts there
+	invalid []int    // positions of invalid bytes, ascending
+}
+
+func newRuneMap(b []byte) runeMap {
+	rm := runeMap{n: len(b), starts: make([]uint64, len(b)/64+1)}
+	for i := 0; i < len(b); {
+		rm.starts[i>>6] |= 1 << (i & 63)
+		c, w := utf8.DecodeRune(b[i:])
+		if c == utf8.RuneError && w == 1 {
+			rm.invalid = append(rm.invalid, i)
+		}
+		i += w
+	}
+	rm.starts[len(b)>>6] |= 1 << (len(b) & 63)
+	return rm
+}
+
+// clear clears what the map says of b: where its characters start and
+// which bytes are not UTF-8.
+func (rm runeMap) clear() {
+	clear(rm.starts)
+	clear(rm.invalid)
+}
+
+func (rm runeMap) isStart(i int) bool { return rm.starts[i>>6]>>(i&63)&1 == 1 }
+
+// startAtOrBefore and startAtOrAfter move i to a character's start.
+func (rm runeMap) startAtOrBefore(i int) int {
+	i = min(max(i, 0), rm.n)
+	for !rm.isStart(i) {
+		i--
+	}
+	return i
+}
+
+func (rm runeMap) startAtOrAfter(i int) int {
+	i = min(max(i, 0), rm.n)
+	for !rm.isStart(i) {
+		i++
+	}
+	return i
+}
+
+// invalidBefore is how many invalid bytes are before position i of b.
+func (rm runeMap) invalidBefore(i int) int {
+	k, _ := slices.BinarySearch(rm.invalid, i)
+	return k
+}
+
+// convLen is the length of b[from:to] as UTF-8; from and to are
+// characters' starts.
+func (rm runeMap) convLen(from, to int) int {
+	return to - from + 2*(rm.invalidBefore(to)-rm.invalidBefore(from))
+}
+
+// source is the start of the character of b that the byte at position c
+// of b as UTF-8 comes from.
+func (rm runeMap) source(c int) int {
+	// The last invalid byte whose U+FFFD starts at or before c.
+	k := sort.Search(len(rm.invalid), func(k int) bool { return rm.invalid[k]+2*k > c }) - 1
+	if k < 0 {
+		return rm.startAtOrBefore(c)
+	}
+	if at := rm.invalid[k] + 2*k; c < at+utf8.RuneLen(utf8.RuneError) {
+		return rm.invalid[k]
+	}
+	return rm.startAtOrBefore(c - 2*(k+1))
+}
+
+// sourceEnd is the end of the character of b that the byte before
+// position e (> 0) of b as UTF-8 comes from.
+func (rm runeMap) sourceEnd(e int) int {
+	return rm.startAtOrAfter(rm.source(e-1) + 1)
+}
+
+// convert is b as UTF-8, in a buffer of exactly its size.
+func (rm runeMap) convert(b []byte) []byte {
+	return rm.appendConv(make([]byte, 0, rm.convLen(0, len(b))), b, 0, len(b))
+}
+
+// appendConv appends b[from:to] as UTF-8 to dst.
+func (rm runeMap) appendConv(dst, b []byte, from, to int) []byte {
+	for i := from; i < to; {
+		c, w := utf8.DecodeRune(b[i:to])
+		if c == utf8.RuneError && w == 1 {
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+		} else {
+			dst = append(dst, b[i:i+w]...)
+		}
+		i += w
+	}
+	return dst
+}
+
+// unfinishedRune is where a UTF-8 sequence that b ends before finishing
+// starts (its lead byte is in the last three), len(b) for none.
+func unfinishedRune(b []byte) int {
+	for i := len(b) - 1; i >= 0 && i > len(b)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return i
+			}
+			return len(b)
+		}
+	}
+	return len(b)
 }
 
 // done ends the lease, making the slot unusable for why in the same step
 // when why is not nil.
 func (ss *serviceSlots) done(lease *runslots.Lease, r *runstart.Run, startErr, why error) (runstart.EndResult, error) {
-	if why != nil {
-		return lease.DoneUnusable(r, startErr, why)
-	}
-	return lease.Done(r, startErr)
+	return leaseDone(lease, r, startErr, why)
 }
 
 // prepareRun is startRun's part under the read lock: the program held
@@ -506,14 +782,35 @@ type outputRead struct {
 // readOutput reads r to its end, keeping at most maxRunOutput: what comes
 // after it is read and dropped, and says truncated. A read that fails
 // before the end keeps what it read and says truncated too, so a cut
-// output is never taken for the whole of it.
+// output is never taken for the whole of it. What it reads may hold the
+// value, so it goes only into buffers of its own, never grown or pooled:
+// the one it returns (the caller clears it) and the drain's, cleared.
 func readOutput(r io.Reader) outputRead {
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, io.LimitReader(r, maxRunOutput)); err != nil {
-		return outputRead{buf.Bytes(), true}
+	buf := make([]byte, maxRunOutput)
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err == io.EOF {
+			return outputRead{buf[:n], false}
+		}
+		if err != nil {
+			return outputRead{buf[:n], true}
+		}
 	}
-	n, err := io.Copy(io.Discard, r)
-	return outputRead{buf.Bytes(), n > 0 || err != nil}
+	drain := make([]byte, 32<<10)
+	defer clear(drain)
+	more := false
+	for {
+		m, err := r.Read(drain)
+		more = more || m > 0
+		if err == io.EOF {
+			return outputRead{buf, more}
+		}
+		if err != nil {
+			return outputRead{buf, true}
+		}
+	}
 }
 
 // awaitOutput waits up to wait for the reader's result (done); past it,

@@ -372,7 +372,7 @@ jobs:
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password TestStartInService/held-launcher \
                    TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
-                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
+                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestStartInService/outlive TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
                    TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason TestPasswordClearedAtTheLogon; do
@@ -408,7 +408,7 @@ jobs:
           # the redaction, and the stub's writer over links.
           go test -count=1 -v ./internal/files ./internal/redact | tee "$RUNNER_TEMP/files.txt"
           for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction TestWriteNewRefusals TestWriteNewSwappedAfterOpen TestWriteNewParentSwappedBeforeOpen TestWriteNewNotCleanAbsolute TestWriteNewLastSuffix TestWriteNewNotFinalPath \
-                   TestKey TestRedactOutputsCaps TestRedactOutputsClears TestRedactOutputsTotal TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax TestRedactMaxFinalLimit TestRedactMaxLimitAtMark TestJSONFormEscapeDigitsFolded TestClear; do
+                   TestKey TestFormsOfAnInvalidValue TestPartialTail TestSpans TestRedactOutputsCaps TestRedactOutputsClears TestRedactOutputsTotal TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax TestRedactMaxFinalLimit TestRedactMaxLimitAtMark TestJSONFormEscapeDigitsFolded TestClear; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/files.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run slots (AGENT-PLAN A3.10c): the durable record, a recorded
@@ -434,8 +434,8 @@ jobs:
           done
           # The service's live query from its own run slots, with a run's
           # job read through the run slots' test seam.
-          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$|TestTestRunLines$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
-          for t in TestHostLiveJobFromSlots TestTestRunLines; do
+          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$|TestTestRunLines$|TestTestRunTimeoutOf$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
+          for t in TestHostLiveJobFromSlots TestTestRunLines TestTestRunTimeoutOf; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/hostlive.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The runtest build's test operation: an elevated administrator's only.
@@ -443,11 +443,19 @@ jobs:
           grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestAnswerOutput|TestReadOutputOwnBuffer$|TestToValidUTF8Exact$|TestRunCompleteOnlyWithJobEmpty$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
           for t in TestOpenSlots TestOpenSlotsRefusals TestOpenSlotsAttemptMark TestOpenSlotsEndFails TestOpenSlotsEndUnconfirmed \
                    TestOpenSlotsRefusedStateDir TestTick TestRecordsHeld TestHostRunners TestHostStatusSlots TestStartRunRefusals TestRunLogonOutcome \
                    TestRunHeldThroughStart TestRunSlotOwnRefusals TestRunOutput TestWaitRun TestRunStoppedBeforeLaunch TestRunOpenFails TestOutcomeApply \
                    TestRunFolderRead TestRunFolderRead/pending,_read TestRunAttemptLeft TestRunFilesHandedIn TestRunFilesRefusedBeforeStart TestCopyBackRedactsAfterTheRead \
+                   TestAnswerOutput TestAnswerOutputPartialTail TestAnswerOutputValueAcrossTheReadBound TestAnswerOutputReplacementCompletesTheValue TestAnswerOutputCutInsideACharacter \
+                   TestAnswerOutputNonASCIIAcrossTheReadBound TestAnswerOutputValueWithInvalidBytes TestAnswerOutputPartialOverlapsAMatch TestAnswerOutputMarksNotRescanned \
+                   TestReadOutputOwnBuffer TestToValidUTF8Exact TestRunCompleteOnlyWithJobEmpty \
+                   TestAnswerOutputUnfinishedCharacter TestAnswerOutputConvertedPartialOverlapsAMatch TestAnswerOutputWholeMatchAtTheHoldBack \
+                   TestAnswerOutputRandomCaptures TestAnswerOutputMarkWidenedToACharacter \
+                   TestAnswerOutputEveryFormWritten TestAnswerOutputStrayByteBeforeTheValue TestAnswerOutputNamedValue \
+                   TestAnswerOutputRawAndConvertedOverlap TestAnswerOutputMatchesAReference TestAnswerOutputTransformedOverlaps \
+                   TestAnswerOutputInvalidValueWrittenDifferently TestAnswerOutputInvalidAndReplacementInTheValue TestAnswerOutputTruncatedSequenceInTheValue \
                    TestHostRunnersRestored TestClearTaskHoldChecks TestUpgradeHold TestRunUpgrade TestRunRepair TestChannelCommands/wait-key TestOpenSlotsStopsAtRefusal \
                    TestStatusUpgradeHold TestOpenSlotsStopsAtLaterMark; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }
