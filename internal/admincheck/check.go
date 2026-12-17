@@ -197,12 +197,15 @@ func (cf Config) Run(ctx context.Context) Outcome {
 	// returns).
 	done := make(chan Outcome, 1)
 	go func() {
+		// The slot is given back exactly once, before the answer is sent: a
+		// second release after it could free the slot of a check that took
+		// it in between.
 		finished := false
 		defer func() {
-			workerBusy.Store(false)
 			if !finished {
 				// The work ended without an answer (a runtime exit of the
 				// goroutine): not checked, not a wait for the bound.
+				workerBusy.Store(false)
 				done <- late()
 			}
 		}()
