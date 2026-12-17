@@ -86,10 +86,10 @@ func TestRunStartRefusalCodes(t *testing.T) {
 		res  AdminResult
 		code string
 	}{
-		"admin":        {AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}}, CodeMemberIsAdmin},
-		"not checked":  {AdminResult{Result: AdminNotChecked, Reasons: []string{"timeout"}}, CodeMemberIsAdmin},
-		"service only": {AdminResult{Result: AdminAdmin, Reasons: []string{"svc_group"}}, CodeServiceAdmin},
-		"both":         {AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker", "svc_sudo_rule"}}, CodeMemberIsAdmin},
+		"admin":        {AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}, Gen: 1}, CodeMemberIsAdmin},
+		"not checked":  {AdminResult{Result: AdminNotChecked, Reasons: []string{"timeout"}, Gen: 1}, CodeMemberIsAdmin},
+		"service only": {AdminResult{Result: AdminAdmin, Reasons: []string{"svc_group"}, Gen: 1}, CodeServiceAdmin},
+		"both":         {AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker", "svc_sudo_rule"}, Gen: 1}, CodeMemberIsAdmin},
 	} {
 		h := testHelper(t)
 		h.cfg.Admin = func(uint32) AdminResult { return c.res }
@@ -124,7 +124,9 @@ func TestRunStartRefusalCodes(t *testing.T) {
 // gave it.
 func TestCheckIsAnsweredWithAdminOnly(t *testing.T) {
 	h := testHelper(t)
-	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}} }
+	h.cfg.Admin = func(uint32) AdminResult {
+		return AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}, Gen: 1}
+	}
 	c := serve(t, h)
 	id, _ := NewRunID()
 	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
