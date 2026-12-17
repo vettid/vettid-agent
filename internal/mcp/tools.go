@@ -21,6 +21,7 @@ const (
 	ToolListAvailable  = "leash.list_available"
 	ToolRequestSecret  = "leash.request_secret"
 	ToolExecuteAction  = "leash.execute_action"
+	ToolRunWithSecret  = "leash.run_with_secret"
 	ToolCheckStatus    = "leash.check_status"
 	ToolConnectionInfo = "leash.connection_info"
 )
@@ -52,6 +53,13 @@ type tool struct {
 	// tool has one form of answer (leash.request_secret; chosen, not in
 	// the spec).
 	textOnly bool
+	// hide: the tool is left out of this server's tools (as if it did
+	// not exist).
+	hide bool
+	// local: the tool answers here and asks the vault nothing, so
+	// Options.BeforeCall (which may ask the vault, such as the hold's
+	// recheck) is not run for it.
+	local bool
 }
 
 // toolOut is a tool's result: body is its structured content (a JSON
@@ -127,6 +135,12 @@ func (s *Server) toolSet() []*tool {
 				Annotations: annotations{Title: "Use a field without revealing it", ReadOnlyHint: true},
 			},
 			run: s.executeAction,
+		},
+		{
+			def:   runWithSecretDef,
+			run:   s.runWithSecret,
+			hide:  s.o.InService,
+			local: true,
 		},
 		{
 			def: toolDef{

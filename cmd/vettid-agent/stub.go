@@ -258,7 +258,7 @@ func runStub(name string, verbose bool, stdout, stderr io.Writer) int {
 // answered with e. The text goes to standard error once, with why.
 func serveUnavailable(ctx context.Context, e *request.Error, why error, logger *slog.Logger, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "vettid-agent mcp: %s (%v)\n", e.Text, why)
-	srv := mcp.New(mcp.Options{Unavailable: e, Version: readVersion().Version, Log: logger})
+	srv := mcp.New(mcp.Options{Unavailable: e, Version: readVersion().Version, Log: logger, InService: true})
 	if err := srv.Serve(ctx, mcpIn, stdout); err != nil && ctx.Err() == nil {
 		logger.Warn("MCP input failed", "err", "read error")
 	}
