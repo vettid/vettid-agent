@@ -281,6 +281,7 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 	// Without --restart and with a pairing: refused before anything changes.
 	e.makeState(e.credKey())
 	e.restartService()
+	_ = e.status() // starts the service
 	before = mustRead(t, e.credPath())
 	out.Reset()
 	if rc := k.pair(e.name, false, &out); rc != 1 || !strings.Contains(out.String(), "--restart") {
