@@ -33,7 +33,9 @@ func TestClassifyHasTPM2(t *testing.T) {
 		{"driver, no firmware, no libraries", "partial\n-firmware\n+driver\n+system\n+subsystem\n-libraries\n", 9, TPMNoLibraries},
 		{"driver, no firmware, no system", "partial\n-firmware\n+driver\n-system\n+subsystem\n+libraries\n", 5, TPMNoSystem},
 		{"firmware, no driver", "partial\n+firmware\n-driver\n+system\n+subsystem\n+libraries\n", 2, TPMUnusable},
-		{"all found but the device", "partial\n+firmware\n+driver\n+system\n-subsystem\n+libraries\n", 16, TPMUnusable},
+		{"all found but the device", "partial\n+firmware\n+driver\n+system\n-subsystem\n+libraries\n", 16, TPMIncomplete},
+		{"all found but the device", "partial\n+firmware\n+driver\n+system\n+subsystem\n+libraries\n-device\n", 32, TPMIncomplete},
+		{"all found, nothing missing, yet partial", "partial\n+firmware\n+driver\n+system\n+subsystem\n+libraries\n+device\n", 1, TPMUnreadable},
 		{"measured: Ubuntu 26.04, systemd 259, a VM with no TPM, with the libraries' names", "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n  +libtss2-esys.so.0\n  +libtss2-rc.so.0\n  +libtss2-mu.so.0\n", 3, TPMNone},
 		{"measured: Ubuntu 24.04, systemd 255, the kernel's vtpm proxy with swtpm", "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1, TPMTrial},
 		{"partial, no firmware and no driver", "partial\n-firmware\n-driver\n", 3, TPMNone},
@@ -86,6 +88,8 @@ func TestDecideInstall(t *testing.T) {
 		{"system", TPMNoSystem, false, nil, 0, TextNoSystem},
 		{"system, --no-tpm refused", TPMNoSystem, true, nil, 0, TextNoSystem},
 		{"unusable, --no-tpm refused", TPMUnusable, true, nil, 0, TextUnusable},
+		{"incomplete, --no-tpm refused", TPMIncomplete, true, nil, 0, TextIncomplete},
+		{"incomplete", TPMIncomplete, false, nil, 0, TextIncomplete},
 		{"unreadable stops", TPMUnreadable, false, nil, 0, TextUnreadable},
 		{"unreadable, --no-tpm still stops", TPMUnreadable, true, nil, 0, TextUnreadable},
 	}
@@ -98,7 +102,7 @@ func TestDecideInstall(t *testing.T) {
 		})
 	}
 	// The trial runs only for TPMTrial.
-	for _, k := range []Kind{TPMUsable, TPMNone, TPMNoLibraries, TPMNoSystem, TPMUnusable, TPMUnreadable} {
+	for _, k := range []Kind{TPMUsable, TPMNone, TPMNoLibraries, TPMNoSystem, TPMUnusable, TPMIncomplete, TPMUnreadable} {
 		DecideInstall(k, false, func() error { t.Errorf("trial for %v", k); return nil })
 	}
 }
@@ -119,6 +123,7 @@ func TestDecidePair(t *testing.T) {
 		{"installed with a TPM, trial fails", false, TPMTrial, fail, 0, TextTPMGone, false},
 		{"installed with a TPM, libraries gone", false, TPMNoLibraries, nil, 0, TextNoLibraries, false},
 		{"installed with a TPM, unreadable", false, TPMUnreadable, nil, 0, TextUnreadable, false},
+		{"installed with a TPM, incomplete", false, TPMIncomplete, nil, 0, TextIncomplete, false},
 		{"installed with --no-tpm, none", true, TPMNone, nil, ModeHost, "", true},
 		{"installed with --no-tpm, a TPM appeared", true, TPMUsable, nil, ModeHost, "", true},
 	}

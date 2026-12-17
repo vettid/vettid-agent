@@ -10,10 +10,13 @@ package main
 //	pair:   lock; is there a pairing? (state-wipe --check, as the connector's
 //	        account; none of it is seen by root); with one and no --restart,
 //	        refused before anything is touched; the TPM check; stop the
-//	        socket and the service together; with --restart, state-wipe;
-//	        a new key, sealed; reset-failed; restart the service. The
-//	        console exchange with it (A3.10a) follows, in pair.go.
-//	forget: lock; stop; state-wipe; the TPM check; a placeholder sealed in
+//	        socket and the service together; with --restart, state-wipe
+//	        (always, whatever the first look found), and without it, a
+//	        second look, refusing a pairing that appeared meanwhile; a new
+//	        key, sealed; reset-failed; restart the service. The lock is held
+//	        through the console exchange with the service (A3.10a, in
+//	        pair.go) and given up after it.
+//	forget: lock; the TPM check; stop; state-wipe; a placeholder sealed in
 //	        place of the key; reset-failed; start the socket only.
 //
 // Root never opens a path inside the state folder: state-wipe does, started
@@ -21,7 +24,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -37,16 +39,17 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
-	"github.com/vettid/vettid-agent/internal/syscred"
+	"github.com/vettid/vettid-agent/internal/protect"
 )
 
 func init() {
-	pairKeyStep = func(n string, restart bool, out io.Writer) (bool, int) {
+	pairKeyStep = func(n string, restart bool, out io.Writer) (bool, int, func()) {
 		if !runningAsRoot() {
-			return false, 0 // the service refuses it, with the text for it
+			return false, 0, nil // the service refuses it, with the text for it
 		}
 		syscall.Umask(0o077)
-		return true, newKeyOps().pair(n, restart, out)
+		rc, release := newKeyOps().pair(n, restart, out)
+		return true, rc, release
 	}
 	forgetKeyStep = func(n string, out, errOut io.Writer) (bool, int) {
 		if !runningAsRoot() {
@@ -59,7 +62,14 @@ func init() {
 
 // runningAsRoot is strict: the real and the effective uid are both 0. (The
 // sudo wrapper and the administrator checks come with a later part of A5.6.)
-func runningAsRoot() bool { return os.Getuid() == 0 && os.Geteuid() == 0 }
+func runningAsRoot() bool { return getuid() == 0 && geteuid() == 0 }
+
+// getuid and geteuid are the process's real and effective uid; tests
+// replace them.
+var (
+	getuid  = os.Getuid
+	geteuid = os.Geteuid
+)
 
 func newKeyOps() *keyOps {
 	k := &keyOps{
@@ -68,8 +78,7 @@ func newKeyOps() *keyOps {
 			return keyConfig{NoTPM: c.NoTPM, ConnectorUID: c.ConnectorUID}, err
 		},
 		configDir: channel.ConfigDir,
-		sealer:    &syscred.Sealer{},
-		random:    func(b []byte) error { _, err := io.ReadFull(rand.Reader, b); return err },
+		sealer:    &protect.CredSealer{},
 	}
 	k.lock = k.takeLock
 	k.systemctl = runSystemctl
@@ -185,6 +194,10 @@ func wipeAsConnector(n string, cfg keyConfig, check bool) (string, error) {
 	c.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}},
 		Setsid:     true,
+		// The child does not outlive this command: it is killed if root's
+		// command dies before it ends (a race with the thread that
+		// started it is the known limit of this setting).
+		Pdeathsig: syscall.SIGKILL,
 	}
 	var stdout, stderr limitedBuffer
 	c.Stdout, c.Stderr = &stdout, &stderr
@@ -192,9 +205,15 @@ func wipeAsConnector(n string, cfg keyConfig, check bool) (string, error) {
 		text := strings.TrimPrefix(boundedText(stderr.String()), "vettid-agent state-wipe: ")
 		return "", errors.New(text)
 	}
-	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	switch last := lines[len(lines)-1]; last {
-	case wipeNone, wipePresent, wipeWiped:
+	return parseWipeAnswer(stdout.String(), check)
+}
+
+// parseWipeAnswer reads state-wipe's last line. "present" is the answer of
+// a check and "wiped" of a wipe: the other way round is not an answer.
+func parseWipeAnswer(stdout string, check bool) (string, error) {
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	switch last := lines[len(lines)-1]; {
+	case last == wipeNone, check && last == wipePresent, !check && last == wipeWiped:
 		return last, nil
 	}
 	return "", errors.New("state-wipe gave no answer this program reads")

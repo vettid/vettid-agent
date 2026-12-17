@@ -171,6 +171,8 @@ func serviceRefusalText(code uint32) string {
 			return "its channel or its state folder failed"
 		case 113:
 			return "its data key can't be read from the credential systemd gave it; an administrator should run `vettid-agent pair --name <name> --restart`"
+		case 114:
+			return "the folder or file systemd gave it for its data key is not as expected (a link, another owner, or a mode others can use); an administrator should check the unit and run the installer again, and not `pair --restart`, which does not mend it"
 		case 243:
 			return "systemd could not unseal its data key on this computer (the TPM was cleared or replaced, or the host key was removed); an administrator should run `vettid-agent pair --name <name> --restart`, which makes a new key and a new pairing"
 		}

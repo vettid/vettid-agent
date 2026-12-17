@@ -1,6 +1,6 @@
 //go:build !windows
 
-package syscred
+package protect
 
 import (
 	"os"
@@ -11,7 +11,7 @@ import (
 
 func TestRealFSRefusals(t *testing.T) {
 	dir := t.TempDir()
-	fs := realFS{}
+	fs := credRealFS{}
 	// A link where the old file is: refused, not followed.
 	target := filepath.Join(dir, "target")
 	os.WriteFile(target, []byte("x"), 0o600)

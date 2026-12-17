@@ -1,6 +1,6 @@
 //go:build !windows
 
-package syscred
+package protect
 
 import (
 	"errors"
@@ -9,9 +9,9 @@ import (
 	"syscall"
 )
 
-// checkToolOwner: the tool is owned by root, not writable by group or
+// checkCredToolOwner: the tool is owned by root, not writable by group or
 // other, so a changed program is not what runs as root.
-func checkToolOwner(path string) error {
+func checkCredToolOwner(path string) error {
 	var st syscall.Stat_t
 	if err := syscall.Stat(path, &st); err != nil {
 		return err
@@ -22,11 +22,11 @@ func checkToolOwner(path string) error {
 	return nil
 }
 
-// realFS works on the files of the pairing's configuration folder, which
+// credRealFS works on the files of the pairing's configuration folder, which
 // root owns; every open refuses a link.
-type realFS struct{}
+type credRealFS struct{}
 
-func (realFS) Remove(path string) error {
+func (credRealFS) Remove(path string) error {
 	err := os.Remove(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -34,7 +34,7 @@ func (realFS) Remove(path string) error {
 	return err
 }
 
-func (realFS) OpenOld(path string) (Old, error) {
+func (credRealFS) OpenOld(path string) (CredOld, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -47,12 +47,12 @@ func (realFS) OpenOld(path string) (Old, error) {
 		f.Close()
 		return nil, errors.New("it is not a regular file")
 	}
-	return &oldFile{f: f}, nil
+	return &credOldFile{f: f}, nil
 }
 
-type oldFile struct{ f *os.File }
+type credOldFile struct{ f *os.File }
 
-func (o *oldFile) Overwrite() error {
+func (o *credOldFile) Overwrite() error {
 	st, err := o.f.Stat()
 	if err != nil {
 		return err
@@ -75,9 +75,9 @@ func (o *oldFile) Overwrite() error {
 	return o.f.Close()
 }
 
-func (o *oldFile) Close() error { return o.f.Close() }
+func (o *credOldFile) Close() error { return o.f.Close() }
 
-func (realFS) CheckNew(path string) error {
+func (credRealFS) CheckNew(path string) error {
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -94,7 +94,7 @@ func (realFS) CheckNew(path string) error {
 		return errors.New("it has more than one link")
 	case st.Uid != 0 && int(st.Uid) != os.Geteuid():
 		return errors.New("it is not owned by root")
-	case st.Size <= 0 || st.Size > maxCredFile:
+	case st.Size <= 0 || st.Size > maxSealedCred:
 		return fmt.Errorf("its size is %d bytes", st.Size)
 	}
 	if err := f.Chmod(0o600); err != nil {
@@ -103,9 +103,9 @@ func (realFS) CheckNew(path string) error {
 	return f.Sync()
 }
 
-func (realFS) Rename(from, to string) error { return os.Rename(from, to) }
+func (credRealFS) Rename(from, to string) error { return os.Rename(from, to) }
 
-func (realFS) SyncDir(dir string) error {
+func (credRealFS) SyncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

@@ -33,11 +33,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/state"
 )
 
@@ -51,12 +51,26 @@ const credentialsEnv = "CREDENTIALS_DIRECTORY"
 // credentials folder, or no file in it): the unit was started without it.
 var ErrCredentialMissing = errors.New("the data key credential is not there")
 
+// ErrCredentialSize: the credential is there but is not 32 bytes. Like a
+// missing credential, a new key (pair --restart) is what mends it.
+var ErrCredentialSize = errors.New("the data key credential is not the size of a key")
+
+// ErrCredentialUnsafe: the credential or its folder is not as systemd makes
+// them (a link, another owner, a mode others can use, another kind of
+// file, more than one link). That is not mended by a new key: the unit's
+// setup is not what the installer wrote, or something changed the files.
+var ErrCredentialUnsafe = errors.New("the data key credential's folder or file is not as expected")
+
+func credUnsafe(msg string) error { return fmt.Errorf("%w: %s", ErrCredentialUnsafe, msg) }
+
+func credUnsafeErr(msg string, err error) error {
+	return fmt.Errorf("%w: %s: %v", ErrCredentialUnsafe, msg, err)
+}
+
 // CredentialName is the credential's name for pairing n: systemd refuses
 // to load a credential under another name than it was sealed with, which
 // binds it to the pairing.
 func CredentialName(n string) string { return "vettid-" + n + "-data-key" }
-
-var pairingName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // SystemdCred is the protector of pairing n's service.
 type SystemdCred struct {
@@ -78,15 +92,15 @@ func (*SystemdCred) Name() string { return SystemdCredName }
 // ReadKey reads the data key from the credential, a fresh copy each time
 // that the caller clears.
 func (p *SystemdCred) ReadKey() ([]byte, error) {
-	if !pairingName.MatchString(p.name) {
-		return nil, errors.New("the pairing's name is not valid")
+	if !channel.ValidName(p.name) {
+		return nil, credUnsafe("the pairing's name is not valid")
 	}
 	dir := p.getenv(credentialsEnv)
 	if dir == "" {
 		return nil, fmt.Errorf("%w: the unit has no credentials folder", ErrCredentialMissing)
 	}
 	if !isCleanAbs(dir) {
-		return nil, errors.New("the credentials folder's path is not an absolute, clean path")
+		return nil, credUnsafe("the credentials folder's path is not an absolute, clean path")
 	}
 	self := uint32(os.Getuid())
 	dfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -94,58 +108,58 @@ func (p *SystemdCred) ReadKey() ([]byte, error) {
 	case errors.Is(err, unix.ENOENT):
 		return nil, fmt.Errorf("%w: the credentials folder is missing", ErrCredentialMissing)
 	case err != nil:
-		return nil, fmt.Errorf("the credentials folder can't be opened as a folder: %w", err)
+		return nil, credUnsafeErr("the credentials folder can't be opened as a folder", err)
 	}
 	defer unix.Close(dfd)
 	var dst unix.Stat_t
 	if err := unix.Fstat(dfd, &dst); err != nil {
-		return nil, fmt.Errorf("the credentials folder can't be read: %w", err)
+		return nil, credUnsafeErr("the credentials folder can't be read", err)
 	}
 	if dst.Uid != 0 && dst.Uid != self {
-		return nil, errors.New("the credentials folder is owned by another account")
+		return nil, credUnsafe("the credentials folder is owned by another account")
 	}
 	// systemd makes the folder root's, mode 0550, with an ACL for the
 	// service's account; a file mode shows that ACL's mask in its group
 	// bits, so the group bits are allowed when the group is root's or this
 	// account's, and nothing for others.
 	if dst.Mode&0o027 != 0 || (dst.Mode&0o050 != 0 && dst.Gid != 0 && dst.Gid != uint32(os.Getgid())) {
-		return nil, errors.New("the credentials folder can be changed by other accounts")
+		return nil, credUnsafe("the credentials folder can be changed by other accounts")
 	}
 	fd, err := unix.Openat(dfd, CredentialName(p.name), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	switch {
 	case errors.Is(err, unix.ENOENT):
 		return nil, fmt.Errorf("%w: no file in the credentials folder", ErrCredentialMissing)
 	case errors.Is(err, unix.ELOOP):
-		return nil, errors.New("the credential is a link, not a file")
+		return nil, credUnsafe("the credential is a link, not a file")
 	case err != nil:
-		return nil, fmt.Errorf("the credential can't be opened: %w", err)
+		return nil, credUnsafeErr("the credential can't be opened", err)
 	}
 	f := os.NewFile(uintptr(fd), "credential")
 	defer f.Close()
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, fmt.Errorf("the credential can't be read: %w", err)
+		return nil, credUnsafeErr("the credential can't be read", err)
 	}
 	switch {
 	case st.Mode&unix.S_IFMT != unix.S_IFREG:
-		return nil, errors.New("the credential is not a regular file")
+		return nil, credUnsafe("the credential is not a regular file")
 	case st.Nlink != 1:
-		return nil, errors.New("the credential has more than one link")
+		return nil, credUnsafe("the credential has more than one link")
 	case st.Uid != 0 && st.Uid != self:
-		return nil, errors.New("the credential is owned by another account")
+		return nil, credUnsafe("the credential is owned by another account")
 	case st.Mode&0o277 != 0 && !(st.Mode&0o277 == st.Mode&0o040 && (st.Gid == 0 || st.Gid == uint32(os.Getgid()))):
 		// systemd's file is 0400 or, with the ACL's mask, 0440 (read for
 		// the group, root's or this account's, none for others, no write).
-		return nil, errors.New("the credential can be read by other accounts")
+		return nil, credUnsafe("the credential can be read by other accounts")
 	case st.Size != state.DataKeyLen:
-		return nil, fmt.Errorf("the credential is not %d bytes", state.DataKeyLen)
+		return nil, fmt.Errorf("%w: the credential is not %d bytes", ErrCredentialSize, state.DataKeyLen)
 	}
 	// One byte more than the key, so that a file that grew is seen.
 	buf := make([]byte, state.DataKeyLen+1)
 	n, err := io.ReadFull(f, buf)
 	if n != state.DataKeyLen || !errors.Is(err, io.ErrUnexpectedEOF) {
 		clear(buf)
-		return nil, fmt.Errorf("the credential is not %d bytes", state.DataKeyLen)
+		return nil, fmt.Errorf("%w: the credential is not %d bytes", ErrCredentialSize, state.DataKeyLen)
 	}
 	key := append([]byte(nil), buf[:state.DataKeyLen]...)
 	clear(buf)

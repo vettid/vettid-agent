@@ -172,6 +172,15 @@ func TestSystemdCredRefusals(t *testing.T) {
 			if errors.Is(err, ErrCredentialMissing) != c.miss {
 				t.Errorf("missing=%v for %v", !c.miss, err)
 			}
+			// Exactly one class: not there, wrong size (a new key mends
+			// both), or not as systemd makes it (a new key does not).
+			size := strings.Contains(c.want, "not 32 bytes")
+			if errors.Is(err, ErrCredentialSize) != size {
+				t.Errorf("size class=%v for %v", !size, err)
+			}
+			if errors.Is(err, ErrCredentialUnsafe) != (!c.miss && !size) {
+				t.Errorf("unsafe class=%v for %v", c.miss || size, err)
+			}
 			if strings.Contains(err.Error(), string(good)) {
 				t.Error("the error carries the key")
 			}

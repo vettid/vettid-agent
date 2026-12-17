@@ -101,7 +101,7 @@ func (e *svcEnv) seal(mode syscred.Mode) []byte {
 
 func (e *svcEnv) sealKey(mode syscred.Mode, key []byte) {
 	e.t.Helper()
-	warn, err := (&syscred.Sealer{}).Seal(e.cfgDir, e.name, mode, key)
+	warn, err := (&protect.CredSealer{Rand: func(b []byte) error { copy(b, key); return nil }}).SealNew(e.cfgDir, e.name, mode)
 	if err != nil {
 		e.t.Fatalf("seal: %v", err)
 	}
@@ -110,12 +110,12 @@ func (e *svcEnv) sealKey(mode syscred.Mode, key []byte) {
 	}
 }
 
-func (e *svcEnv) credPath() string { return filepath.Join(e.cfgDir, syscred.CredFile) }
+func (e *svcEnv) credPath() string { return filepath.Join(e.cfgDir, protect.SealedCredFile) }
 
 // credKey is the key the sealed credential holds, as root unseals it.
 func (e *svcEnv) credKey() []byte {
 	e.t.Helper()
-	out, err := exec.Command("/usr/bin/systemd-creds", "decrypt", "--name="+syscred.CredentialName(e.name), e.credPath(), "-").Output()
+	out, err := exec.Command("/usr/bin/systemd-creds", "decrypt", "--name="+protect.CredentialName(e.name), e.credPath(), "-").Output()
 	if err != nil {
 		e.t.Fatalf("decrypt: %v", err)
 	}
@@ -230,14 +230,14 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 	if credDir == "" {
 		t.Fatal("the service has no CREDENTIALS_DIRECTORY")
 	}
-	if st, err := os.Stat(filepath.Join(credDir, syscred.CredentialName(e.name))); err != nil || st.Size() != 32 {
+	if st, err := os.Stat(filepath.Join(credDir, protect.CredentialName(e.name))); err != nil || st.Size() != 32 {
 		t.Errorf("the credential as the service sees it: %v %v", st, err)
 	}
-	if _, err := os.Stat(filepath.Join(credDir, syscred.CredFile)); err == nil {
+	if _, err := os.Stat(filepath.Join(credDir, protect.SealedCredFile)); err == nil {
 		t.Error("the sealed file is in the credentials folder")
 	}
 	// The member can read neither.
-	for _, p := range []string{e.credPath(), e.statePath(), filepath.Join(credDir, syscred.CredentialName(e.name))} {
+	for _, p := range []string{e.credPath(), e.statePath(), filepath.Join(credDir, protect.CredentialName(e.name))} {
 		c := exec.Command("/usr/bin/cat", p)
 		c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: e.memberUID, Gid: e.memberUID, Groups: []uint32{}}}
 		if out, err := c.CombinedOutput(); err == nil {
@@ -255,7 +255,7 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 	// never missing; the service runs, with the new key and no pairing.
 	stop := e.watchCred()
 	var out bytes.Buffer
-	if rc := k.pair(e.name, true, &out); rc != 0 {
+	if rc := k.pairDone(e.name, true, &out); rc != 0 {
 		stop()
 		t.Fatalf("pair --restart: %d %s", rc, out.String())
 	}
@@ -284,7 +284,7 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 	_ = e.status() // starts the service
 	before = mustRead(t, e.credPath())
 	out.Reset()
-	if rc := k.pair(e.name, false, &out); rc != 1 || !strings.Contains(out.String(), "--restart") {
+	if rc := k.pairDone(e.name, false, &out); rc != 1 || !strings.Contains(out.String(), "--restart") {
 		t.Fatalf("pair without --restart: %d %q", rc, out.String())
 	}
 	if !bytes.Equal(before, mustRead(t, e.credPath())) || !e.active(e.service) {
@@ -328,16 +328,14 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 func TestRootKeyStoppedSealKeepsTheOldKey(t *testing.T) {
 	e := setupSvc(t)
 	before := mustRead(t, e.credPath())
-	key := make([]byte, 32)
-	rand.Read(key)
-	s := &syscred.Sealer{FS: failRename{}}
-	if _, err := s.Seal(e.cfgDir, e.name, syscred.ModeHost, key); err == nil {
+	s := &protect.CredSealer{FS: failRename{}}
+	if _, err := s.SealNew(e.cfgDir, e.name, syscred.ModeHost); err == nil {
 		t.Fatal("the seal did not stop")
 	}
 	if !bytes.Equal(before, mustRead(t, e.credPath())) {
 		t.Error("the old sealed key changed")
 	}
-	if _, err := os.Lstat(filepath.Join(e.cfgDir, syscred.CredNew)); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(e.cfgDir, protect.SealedCredNew)); !os.IsNotExist(err) {
 		t.Error("data-key.cred.new is left")
 	}
 	e.restartService()
@@ -345,14 +343,14 @@ func TestRootKeyStoppedSealKeepsTheOldKey(t *testing.T) {
 		t.Errorf("the unit does not start on the old key: %q", got)
 	}
 	// A leftover data-key.cred.new, even a link, is replaced by the next seal.
-	if err := os.Symlink("/etc/passwd", filepath.Join(e.cfgDir, syscred.CredNew)); err != nil {
+	if err := os.Symlink("/etc/passwd", filepath.Join(e.cfgDir, protect.SealedCredNew)); err != nil {
 		t.Fatal(err)
 	}
 	e.seal(syscred.ModeHost)
 	if b, _ := os.ReadFile("/etc/passwd"); bytes.Contains(mustRead(t, e.credPath()), b[:8]) {
 		t.Error("the link was followed")
 	}
-	if _, err := os.Lstat(filepath.Join(e.cfgDir, syscred.CredNew)); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(e.cfgDir, protect.SealedCredNew)); !os.IsNotExist(err) {
 		t.Error("data-key.cred.new is left after the next seal")
 	}
 }
@@ -362,7 +360,7 @@ func TestRootKeyStoppedSealKeepsTheOldKey(t *testing.T) {
 type failRename struct{}
 
 func (failRename) Remove(p string) error { return os.Remove(p) }
-func (failRename) OpenOld(string) (syscred.Old, error) {
+func (failRename) OpenOld(string) (protect.CredOld, error) {
 	return nil, nil
 }
 func (failRename) CheckNew(string) error    { return nil }
@@ -421,7 +419,7 @@ func TestRootKeyStateWipeRefusals(t *testing.T) {
 			// pair --restart and forget stop at it, with nothing sealed.
 			credBefore := mustRead(t, e.credPath())
 			var out, errOut bytes.Buffer
-			if rc := k.pair(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), "refused") {
+			if rc := k.pairDone(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), "refused") {
 				t.Errorf("pair --restart: %d %q", rc, out.String())
 			}
 			if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "refused") {
@@ -498,7 +496,7 @@ func TestRootKeyNameBindsTheCredential(t *testing.T) {
 	// unit is failed and it is started again.
 	k := b.keys()
 	var out bytes.Buffer
-	if rc := k.pair(b.name, true, &out); rc != 0 {
+	if rc := k.pairDone(b.name, true, &out); rc != 0 {
 		t.Fatalf("pair --restart: %d %s", rc, out.String())
 	}
 	if got := b.status(); !strings.HasPrefix(got, "ok 0 Not paired.") {
@@ -628,12 +626,12 @@ func TestRootKeyTPMHasTPM2Output(t *testing.T) {
 	if kind != syscred.TPMUsable && kind != syscred.TPMTrial {
 		t.Fatalf("classified %v", kind)
 	}
-	k, err := (&syscred.Sealer{}).HasTPM2()
+	k, err := (&protect.CredSealer{}).HasTPM2()
 	if err != nil || k != kind {
 		t.Errorf("the sealer's check: %v %v", k, err)
 	}
 	// install's decision: a TPM is used, and --no-tpm is refused.
-	trial := func() error { return (&syscred.Sealer{}).Trial("work", bytes.Repeat([]byte{1}, 32)) }
+	trial := func() error { return (&protect.CredSealer{}).Trial("work") }
 	if v := syscred.DecideInstall(kind, false, trial); v.Stop != "" || v.Mode != syscred.ModeTPM {
 		t.Errorf("install: %+v", v)
 	}
@@ -666,7 +664,7 @@ func TestRootKeyTPMSealSurvivesPCR11(t *testing.T) {
 	e.writeConfig(0o640, func(c map[string]any) { c["no_tpm"] = false })
 	k := e.keys()
 	var out bytes.Buffer
-	if rc := k.pair(e.name, false, &out); rc != 0 {
+	if rc := k.pairDone(e.name, false, &out); rc != 0 {
 		t.Fatalf("pair with a TPM: %d %s", rc, out.String())
 	}
 	e.makeState(e.credKey())
@@ -707,7 +705,7 @@ func TestRootKeyTPMCleared(t *testing.T) {
 	e.writeConfig(0o640, func(c map[string]any) { c["no_tpm"] = false })
 	k := e.keys()
 	var out bytes.Buffer
-	if rc := k.pair(e.name, false, &out); rc != 0 {
+	if rc := k.pairDone(e.name, false, &out); rc != 0 {
 		t.Fatalf("pair: %d %s", rc, out.String())
 	}
 	e.makeState(e.credKey())
@@ -733,12 +731,12 @@ func TestRootKeyTPMCleared(t *testing.T) {
 	// no longer opens the state.
 	before := mustRead(t, e.credPath())
 	out.Reset()
-	if rc := k.pair(e.name, false, &out); rc != 1 || !strings.Contains(out.String(), "--restart") || !bytes.Equal(before, mustRead(t, e.credPath())) {
+	if rc := k.pairDone(e.name, false, &out); rc != 1 || !strings.Contains(out.String(), "--restart") || !bytes.Equal(before, mustRead(t, e.credPath())) {
 		t.Fatalf("pair: %d %q", rc, out.String())
 	}
 	// pair --restart: a new key under the new TPM, the unit started.
 	out.Reset()
-	if rc := k.pair(e.name, true, &out); rc != 0 {
+	if rc := k.pairDone(e.name, true, &out); rc != 0 {
 		t.Fatalf("pair --restart: %d %s", rc, out.String())
 	}
 	if got := e.status(); !strings.HasPrefix(got, "ok 0 Not paired.") || !strings.Contains(got, textKeysTPM) {
@@ -749,7 +747,7 @@ func TestRootKeyTPMCleared(t *testing.T) {
 	tpm.stop()
 	before = mustRead(t, e.credPath())
 	out.Reset()
-	if rc := k.pair(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), syscred.TextTPMGone) {
+	if rc := k.pairDone(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), syscred.TextTPMGone) {
 		t.Errorf("pair with the TPM gone: %d %q", rc, out.String())
 	}
 	if !bytes.Equal(before, mustRead(t, e.credPath())) {
@@ -780,7 +778,7 @@ func TestRootKeyLockExcludes(t *testing.T) {
 	// pair and forget meet it too, and change nothing.
 	before := mustRead(t, e.credPath())
 	var out, errOut bytes.Buffer
-	if rc := k.pair(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), textKeyBusy) {
+	if rc := k.pairDone(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), textKeyBusy) {
 		t.Errorf("pair: %d %q", rc, out.String())
 	}
 	if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), textKeyBusy) {

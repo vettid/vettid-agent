@@ -107,6 +107,39 @@ func TestServeLinuxRefusesWithoutTheKey(t *testing.T) {
 	}
 }
 
+// A credential or folder that is not as systemd makes it has its own exit
+// code, apart from a missing or short one (a new key mends only that).
+func TestServeLinuxExitCodeSaysWhichKeyProblem(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set  func(t *testing.T)
+		want uint32
+	}{
+		"missing":   {func(t *testing.T) { t.Setenv("CREDENTIALS_DIRECTORY", tmp700(t)) }, codeKey},
+		"short":     {func(t *testing.T) { credentialsFolder(t, key32(1)[:31]) }, codeKey},
+		"no folder": {func(t *testing.T) { t.Setenv("CREDENTIALS_DIRECTORY", "") }, codeKey},
+		"a link": {func(t *testing.T) {
+			d := tmp700(t)
+			real := filepath.Join(tmp700(t), "k")
+			os.WriteFile(real, key32(1), 0o400)
+			os.Symlink(real, filepath.Join(d, protect.CredentialName("work")))
+			t.Setenv("CREDENTIALS_DIRECTORY", d)
+		}, codeKeyUnsafe},
+		"readable by others": {func(t *testing.T) {
+			d := credentialsFolder(t, key32(1))
+			os.Chmod(filepath.Join(d, protect.CredentialName("work")), 0o644)
+		}, codeKeyUnsafe},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.set(t)
+			f := newLinuxFixture(t)
+			f.parts.key = serviceKey
+			if code := f.wait(f.run(context.Background())); code != int(tc.want) {
+				t.Errorf("exit %d, want %d", code, tc.want)
+			}
+		})
+	}
+}
+
 // The service opens a state file made under the credential's key, says
 // where its key lives, and refuses one of another protector or another key.
 func TestServeLinuxStatusWithTheCredential(t *testing.T) {
@@ -200,12 +233,19 @@ func TestServeLinuxStatusRefusesAnotherKeyAndAnotherProtector(t *testing.T) {
 
 // The stub says why systemd refused the unit's credentials.
 func TestParseRefusalCredentials(t *testing.T) {
-	for code, want := range map[string]string{"243": "could not unseal", "113": "can't be read from the credential"} {
+	for code, want := range map[string]string{"243": "could not unseal", "113": "can't be read from the credential", "114": "not as expected"} {
 		err := parseRefusal("ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=" + code + "\n")
 		var re *serviceRefusedError
 		if !errors.As(err, &re) || !strings.Contains(re.Error(), want) {
 			t.Errorf("%s: %v", code, err)
 		}
+	}
+	// Each says what to do, and the unsafe one never advises a new key.
+	if t114 := serviceRefusalText(114); strings.Contains(strings.Replace(t114, "and not `pair --restart`", "", 1), "pair --restart") || !strings.Contains(t114, "not `pair --restart`") {
+		t.Errorf("114: %q", t114)
+	}
+	if !strings.Contains(serviceRefusalText(113), "pair --name <name> --restart") {
+		t.Error("113 does not advise a new key")
 	}
 	if parseRefusal("ActiveState=failed\nResult=exit-code\nExecMainStatus=1\n") != nil {
 		t.Error("an exit code of no meaning")

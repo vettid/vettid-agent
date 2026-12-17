@@ -185,3 +185,25 @@ func listing(t *testing.T, d string) string {
 	}
 	return strings.Join(out, ",")
 }
+
+// A check opens read-only: a state file the account may read but not write
+// is seen as present, and a wipe, which needs to write it, is refused.
+func TestStateWipeCheckOpensReadOnly(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root writes any file")
+	}
+	d := wipeDir(t)
+	sf := filepath.Join(d, state.StateFileName)
+	if err := os.WriteFile(sf, []byte("STATE"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := wipeStateFolder(d, me(), true); err != nil || got != wipePresent {
+		t.Errorf("check: %q %v", got, err)
+	}
+	if got, err := wipeStateFolder(d, me(), false); err == nil {
+		t.Errorf("a wipe of a read-only file: %q", got)
+	}
+	if b, _ := os.ReadFile(sf); string(b) != "STATE" {
+		t.Error("the file changed")
+	}
+}

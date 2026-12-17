@@ -1,9 +1,12 @@
-package syscred
+//go:build !windows
+
+package protect
 
 import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/vettid/vettid-agent/internal/syscred"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,18 +14,18 @@ import (
 	"testing"
 )
 
-func testKey() []byte { return bytes.Repeat([]byte{0xA5}, 32) }
+func sealTestKey() []byte { return bytes.Repeat([]byte{0xA5}, 32) }
 
 func TestSealArgs(t *testing.T) {
 	want := []string{"encrypt", "--name=vettid-work-data-key", "--with-key=host+tpm2", "--tpm2-pcrs=", "--tpm2-public-key=", "-", "/etc/vettid-agent/work/data-key.cred.new"}
-	if got := SealArgs("work", ModeTPM, "/etc/vettid-agent/work/data-key.cred.new"); !reflect.DeepEqual(got, want) {
+	if got := CredSealArgs("work", syscred.ModeTPM, "/etc/vettid-agent/work/data-key.cred.new"); !reflect.DeepEqual(got, want) {
 		t.Errorf("TPM: %q", got)
 	}
 	want[2] = "--with-key=host"
-	if got := SealArgs("work", ModeHost, "/etc/vettid-agent/work/data-key.cred.new"); !reflect.DeepEqual(got, want) {
+	if got := CredSealArgs("work", syscred.ModeHost, "/etc/vettid-agent/work/data-key.cred.new"); !reflect.DeepEqual(got, want) {
 		t.Errorf("host: %q", got)
 	}
-	if got := SealArgs("a-b", ModeTPM, "-"); got[1] != "--name=vettid-a-b-data-key" || got[len(got)-1] != "-" || got[len(got)-2] != "-" {
+	if got := CredSealArgs("a-b", syscred.ModeTPM, "-"); got[1] != "--name=vettid-a-b-data-key" || got[len(got)-1] != "-" || got[len(got)-2] != "-" {
 		t.Errorf("trial: %q", got)
 	}
 }
@@ -43,7 +46,7 @@ func (f fakeFS) step(s string) error {
 	return nil
 }
 func (f fakeFS) Remove(p string) error { return f.step("remove " + filepath.Base(p)) }
-func (f fakeFS) OpenOld(p string) (Old, error) {
+func (f fakeFS) OpenOld(p string) (CredOld, error) {
 	if err := f.step("open-old " + filepath.Base(p)); err != nil {
 		return nil, err
 	}
@@ -79,17 +82,17 @@ func (e *execRec) run(_ context.Context, tool string, args, env []string, stdin 
 	return nil, []byte(e.stderr), e.exit, e.err
 }
 
-func newSealer(log *[]string, f fakeFS, e *execRec) *Sealer {
+func newSealer(log *[]string, f fakeFS, e *execRec) *CredSealer {
 	f.log, e.log = log, log
-	return &Sealer{Exec: e.run, FS: f, Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil }}
+	return &CredSealer{Exec: e.run, FS: f, Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil }}
 }
 
 func TestSealSequence(t *testing.T) {
 	var log []string
 	e := &execRec{}
 	s := newSealer(&log, fakeFS{hasOld: true}, e)
-	key := testKey()
-	warn, err := s.Seal("/etc/vettid-agent/work", "work", ModeTPM, key)
+	key := sealTestKey()
+	warn, err := s.seal("/etc/vettid-agent/work", "work", syscred.ModeTPM, key)
 	if err != nil || warn != nil {
 		t.Fatal(warn, err)
 	}
@@ -101,7 +104,7 @@ func TestSealSequence(t *testing.T) {
 	if e.tool != "/usr/bin/systemd-creds" {
 		t.Errorf("tool %q", e.tool)
 	}
-	if !reflect.DeepEqual(e.args, SealArgs("work", ModeTPM, "/etc/vettid-agent/work/data-key.cred.new")) {
+	if !reflect.DeepEqual(e.args, CredSealArgs("work", syscred.ModeTPM, "/etc/vettid-agent/work/data-key.cred.new")) {
 		t.Errorf("args %q", e.args)
 	}
 	// The key is on standard input and nowhere else.
@@ -121,7 +124,7 @@ func TestSealSequence(t *testing.T) {
 func TestSealFirstTime(t *testing.T) {
 	var log []string
 	s := newSealer(&log, fakeFS{}, &execRec{})
-	if warn, err := s.Seal("/d", "work", ModeHost, testKey()); err != nil || warn != nil {
+	if warn, err := s.seal("/d", "work", syscred.ModeHost, sealTestKey()); err != nil || warn != nil {
 		t.Fatal(warn, err)
 	}
 	for _, l := range log {
@@ -142,7 +145,7 @@ func TestSealFailuresBeforeTheRename(t *testing.T) {
 				e.exit, e.stderr = 1, "Failed to seal\x1b[0m: the TPM said no\n"
 			}
 			s := newSealer(&log, f, e)
-			warn, err := s.Seal("/d", "work", ModeTPM, testKey())
+			warn, err := s.seal("/d", "work", syscred.ModeTPM, sealTestKey())
 			if err == nil || warn != nil {
 				t.Fatalf("%v %v", warn, err)
 			}
@@ -155,7 +158,7 @@ func TestSealFailuresBeforeTheRename(t *testing.T) {
 					t.Errorf("%q ran", l)
 				}
 			}
-			var se *SealError
+			var se *CredSealError
 			if at == "systemd-creds" && (!errors.As(err, &se) || se.Text != "Failed to seal[0m: the TPM said no") {
 				t.Errorf("error %#v", err)
 			}
@@ -166,7 +169,7 @@ func TestSealFailuresBeforeTheRename(t *testing.T) {
 func TestSealRenameFailureKeepsOld(t *testing.T) {
 	var log []string
 	s := newSealer(&log, fakeFS{hasOld: true, failAt: "rename data-key.cred.new data-key.cred"}, &execRec{})
-	if _, err := s.Seal("/d", "work", ModeTPM, testKey()); err == nil {
+	if _, err := s.seal("/d", "work", syscred.ModeTPM, sealTestKey()); err == nil {
 		t.Fatal("no error")
 	}
 	for _, l := range log {
@@ -180,7 +183,7 @@ func TestSealStopsBeforeTheToolWhenTheOldCannotBeHeld(t *testing.T) {
 	for _, at := range []string{"remove data-key.cred.new", "open-old data-key.cred"} {
 		var log []string
 		s := newSealer(&log, fakeFS{failAt: at}, &execRec{})
-		if _, err := s.Seal("/d", "work", ModeTPM, testKey()); err == nil {
+		if _, err := s.seal("/d", "work", syscred.ModeTPM, sealTestKey()); err == nil {
 			t.Fatalf("%s: no error", at)
 		}
 		for _, l := range log {
@@ -195,7 +198,7 @@ func TestSealStopsBeforeTheToolWhenTheOldCannotBeHeld(t *testing.T) {
 func TestSealOverwriteFailureIsAWarning(t *testing.T) {
 	var log []string
 	s := newSealer(&log, fakeFS{hasOld: true, failAt: "overwrite-old"}, &execRec{})
-	warn, err := s.Seal("/d", "work", ModeTPM, testKey())
+	warn, err := s.seal("/d", "work", syscred.ModeTPM, sealTestKey())
 	if err != nil || warn == nil {
 		t.Fatalf("warn %v err %v", warn, err)
 	}
@@ -204,7 +207,7 @@ func TestSealOverwriteFailureIsAWarning(t *testing.T) {
 func TestSealRefusesAShortKey(t *testing.T) {
 	var log []string
 	s := newSealer(&log, fakeFS{}, &execRec{})
-	if _, err := s.Seal("/d", "work", ModeTPM, make([]byte, 31)); err == nil || len(log) != 0 {
+	if _, err := s.seal("/d", "work", syscred.ModeTPM, make([]byte, 31)); err == nil || len(log) != 0 {
 		t.Errorf("%v %q", err, log)
 	}
 }
@@ -213,23 +216,23 @@ func TestSealToolCouldNotRun(t *testing.T) {
 	var log []string
 	e := &execRec{err: errors.New("exec format error")}
 	s := newSealer(&log, fakeFS{}, e)
-	if _, err := s.Seal("/d", "work", ModeTPM, testKey()); err == nil || !strings.Contains(err.Error(), "could not be run") {
+	if _, err := s.seal("/d", "work", syscred.ModeTPM, sealTestKey()); err == nil || !strings.Contains(err.Error(), "could not be run") {
 		t.Errorf("%v", err)
 	}
 	s.Tool = func() (string, error) { return "", errors.New("not found") }
-	if _, err := s.Seal("/d", "work", ModeTPM, testKey()); err == nil {
+	if _, err := s.seal("/d", "work", syscred.ModeTPM, sealTestKey()); err == nil {
 		t.Error("no error without the tool")
 	}
 }
 
 func TestCleanText(t *testing.T) {
-	if got := cleanText("a\x00b\x1bc\nd\te"); got != "abc d e" {
+	if got := credCleanText("a\x00b\x1bc\nd\te"); got != "abc d e" {
 		t.Errorf("%q", got)
 	}
-	if got := cleanText(strings.Repeat("x", 5000)); len(got) > maxErrText+3 {
+	if got := credCleanText(strings.Repeat("x", 5000)); len(got) > maxCredErrText+3 {
 		t.Errorf("%d", len(got))
 	}
-	if cleanText("  \n") == "" {
+	if credCleanText("  \n") == "" {
 		t.Error("empty text")
 	}
 }
@@ -239,7 +242,7 @@ func TestHasTPM2RunsTheVerb(t *testing.T) {
 	e := &execRec{}
 	s := newSealer(&log, fakeFS{}, e)
 	k, err := s.HasTPM2()
-	if err != nil || k != TPMUnreadable || !reflect.DeepEqual(e.args, []string{"has-tpm2"}) || e.stdin != nil && len(e.stdin) != 0 {
+	if err != nil || k != syscred.TPMUnreadable || !reflect.DeepEqual(e.args, []string{"has-tpm2"}) || e.stdin != nil && len(e.stdin) != 0 {
 		t.Errorf("%v %v %q", k, err, e.args)
 	}
 }
@@ -252,29 +255,29 @@ func TestSealRealFiles(t *testing.T) {
 		out := args[len(args)-1]
 		return nil, nil, 0, os.WriteFile(out, []byte("SEALED:"+string(stdin[:4])), 0o644)
 	}
-	s := &Sealer{Exec: write, Tool: func() (string, error) { return "/x", nil }}
-	if err := os.WriteFile(filepath.Join(dir, CredFile), []byte("OLD-SEALED-BYTES"), 0o600); err != nil {
+	s := &CredSealer{Exec: write, Tool: func() (string, error) { return "/x", nil }}
+	if err := os.WriteFile(filepath.Join(dir, SealedCredFile), []byte("OLD-SEALED-BYTES"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// A leftover, and a hard link to the old file, which a held descriptor overwrites.
-	if err := os.WriteFile(filepath.Join(dir, CredNew), []byte("leftover"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, SealedCredNew), []byte("leftover"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	keep := filepath.Join(t.TempDir(), "old-link")
-	if err := os.Link(filepath.Join(dir, CredFile), keep); err != nil {
+	if err := os.Link(filepath.Join(dir, SealedCredFile), keep); err != nil {
 		t.Skip("no hard links")
 	}
-	if warn, err := s.Seal(dir, "work", ModeHost, testKey()); err != nil || warn != nil {
+	if warn, err := s.seal(dir, "work", syscred.ModeHost, sealTestKey()); err != nil || warn != nil {
 		t.Fatal(warn, err)
 	}
-	got, _ := os.ReadFile(filepath.Join(dir, CredFile))
+	got, _ := os.ReadFile(filepath.Join(dir, SealedCredFile))
 	if string(got) != "SEALED:\xa5\xa5\xa5\xa5" {
 		t.Errorf("data-key.cred is %q", got)
 	}
-	if _, err := os.Stat(filepath.Join(dir, CredNew)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, SealedCredNew)); !os.IsNotExist(err) {
 		t.Error("data-key.cred.new is left")
 	}
-	st, _ := os.Stat(filepath.Join(dir, CredFile))
+	st, _ := os.Stat(filepath.Join(dir, SealedCredFile))
 	if st.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v", st.Mode())
 	}
@@ -282,5 +285,61 @@ func TestSealRealFiles(t *testing.T) {
 	old, _ := os.ReadFile(keep)
 	if !bytes.Equal(old, make([]byte, len("OLD-SEALED-BYTES"))) {
 		t.Errorf("the old bytes: %q", old)
+	}
+}
+
+// SealNew makes the key itself, seals it through standard input, and zeroes
+// it; Trial does the same for the throwaway key.
+func TestSealNewMakesAndZeroesTheKey(t *testing.T) {
+	for _, name := range []string{"seal", "trial", "seal, tool fails", "trial, tool fails"} {
+		t.Run(name, func(t *testing.T) {
+			var log []string
+			e := &execRec{}
+			if strings.Contains(name, "fails") {
+				e.exit, e.stderr = 1, "no"
+			}
+			s := newSealer(&log, fakeFS{}, e)
+			var made []byte
+			s.Rand = func(b []byte) error {
+				made = b
+				for i := range b {
+					b[i] = byte(i + 1)
+				}
+				return nil
+			}
+			var err error
+			if strings.HasPrefix(name, "trial") {
+				err = s.Trial("work")
+				if !reflect.DeepEqual(e.args, CredSealArgs("work", syscred.ModeTPM, "-")) {
+					t.Errorf("args %q", e.args)
+				}
+			} else {
+				_, err = s.SealNew("/d", "work", syscred.ModeHost)
+			}
+			if strings.Contains(name, "fails") == (err == nil) {
+				t.Errorf("err %v", err)
+			}
+			if len(e.stdin) != 32 || e.stdin[0] != 1 || e.stdin[31] != 32 {
+				t.Errorf("the tool was given %d bytes", len(e.stdin))
+			}
+			if len(made) != 32 || !bytes.Equal(made, make([]byte, 32)) {
+				t.Errorf("the key is not zeroed: %x", made)
+			}
+		})
+	}
+	// No random bytes: nothing is run.
+	var log []string
+	s := newSealer(&log, fakeFS{}, &execRec{})
+	s.Rand = func([]byte) error { return errors.New("no") }
+	if _, err := s.SealNew("/d", "work", syscred.ModeHost); err == nil || len(log) != 0 {
+		t.Errorf("%v %q", err, log)
+	}
+	if err := s.Trial("work"); err == nil || len(log) != 0 {
+		t.Errorf("%v %q", err, log)
+	}
+	// The system's source gives 32 bytes that are not all zero.
+	k := make([]byte, 32)
+	if err := (&CredSealer{}).fill(k); err != nil || bytes.Equal(k, make([]byte, 32)) {
+		t.Errorf("%v", err)
 	}
 }

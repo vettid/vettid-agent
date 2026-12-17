@@ -28,17 +28,20 @@ const (
 	TPMNoLibraries
 	// TPMNoSystem: a TPM that this systemd was built without support for.
 	TPMNoSystem
-	// TPMUnusable: a TPM is reported, and something else is missing (the
-	// firmware reports one and the kernel has no driver, or the device
-	// is not there) (chosen; not in the spec: the note names no case).
+	// TPMUnusable: the firmware reports a TPM and the kernel has no driver
+	// for it (chosen; not in the spec: the note names no case).
 	TPMUnusable
+	// TPMIncomplete: the firmware, driver, system and libraries are all
+	// found, and the subsystem or the device is not: systemd reports the
+	// TPM incomplete (chosen; not in the spec).
+	TPMIncomplete
 	// TPMUnreadable: the output is not one this reads, or its first line
 	// and its other lines disagree.
 	TPMUnreadable
 )
 
 func (k Kind) String() string {
-	return [...]string{"usable", "none", "trial", "no-libraries", "no-system", "unusable", "unreadable"}[k]
+	return [...]string{"usable", "none", "trial", "no-libraries", "no-system", "unusable", "incomplete", "unreadable"}[k]
 }
 
 // ClassifyHasTPM2 reads `systemd-creds has-tpm2`'s standard output and
@@ -124,8 +127,10 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 		return TPMNoSystem
 	case fw == '-':
 		return TPMTrial
+	case fw == '+' && (found["subsystem"] == '-' || found["device"] == '-'):
+		return TPMIncomplete
 	}
-	return TPMUnusable
+	return TPMUnreadable
 }
 
 // Texts of the TPM check. Those from AGENT-PLAN §11 are verbatim; the
@@ -145,6 +150,7 @@ const (
 	TextNoLibraries = "This computer has a TPM 2.0 that systemd can't use yet, because the TPM 2.0 libraries are not installed. Install them (the tpm2-tss libraries, in packages named like libtss2) and run this again. --no-tpm is not allowed while this computer has a TPM 2.0."
 	TextNoSystem    = "This computer has a TPM 2.0, but this systemd was built without support for it, so it can't use it. Use a systemd with TPM 2.0 support, and run this again. --no-tpm is not allowed while this computer has a TPM 2.0."
 	TextUnusable    = "This computer has a TPM 2.0 that systemd can't use (it is reported by the firmware or the driver, but not both). Check the TPM in the firmware settings and that the kernel has its driver, and run this again. --no-tpm is not allowed while this computer has a TPM 2.0."
+	TextIncomplete  = "This computer has a TPM 2.0, but systemd reports it as incomplete (its firmware, driver, system and libraries are found, and its subsystem or its device is not), so it can't use it. Check the TPM device and the kernel's TPM support, and run this again. --no-tpm is not allowed while this computer has a TPM 2.0."
 	TextUnreadable  = "Could not tell whether this computer has a TPM 2.0: `systemd-creds has-tpm2` did not give an answer this program can read (an older systemd, or none). Nothing was changed."
 	// TextTPMGone stops pair and forget when the pairing was installed with
 	// a TPM 2.0 and there is none that works now; the key is not sealed
@@ -210,6 +216,8 @@ func DecideInstall(k Kind, noTPM bool, trial func() error) Verdict {
 		return stop(TextNoSystem)
 	case TPMUnusable:
 		return stop(TextUnusable)
+	case TPMIncomplete:
+		return stop(TextIncomplete)
 	}
 	return stop(TextUnreadable)
 }
@@ -240,6 +248,8 @@ func DecidePair(installedNoTPM bool, k Kind, trial func() error) Verdict {
 		return Verdict{Stop: TextNoSystem}
 	case TPMUnusable:
 		return Verdict{Stop: TextUnusable}
+	case TPMIncomplete:
+		return Verdict{Stop: TextIncomplete}
 	}
 	return Verdict{Stop: TextUnreadable}
 }

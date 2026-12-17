@@ -1,12 +1,9 @@
-// Package syscred seals the connector's data key as a systemd credential
-// and checks for a TPM 2.0 (AGENT-LINUX-RUNTIME §5; AGENT-PLAN §4.2, "In
-// the separate-account mode"). It is root's side: the service only reads
-// the unsealed key (internal/protect, the systemd-cred protector).
+// Package syscred holds what is decided about the connector's data key
+// sealed as a systemd credential, without touching a key (AGENT-LINUX-RUNTIME
+// §5; AGENT-PLAN §4.2, "In the separate-account mode"): what
+// `systemd-creds has-tpm2` says, and what install and pair do with it.
 //
-// The key goes to `systemd-creds encrypt` on standard input, never in an
-// argument or the environment; the tool is run by absolute path with a
-// fixed environment; the sealed file is written as data-key.cred.new,
-// synced, and renamed over data-key.cred, so the credential is never
-// missing; the old sealed bytes are overwritten after the rename, as a
-// best effort.
+// Sealing itself, which handles the key, is in internal/protect
+// (CredSealer), the one package besides internal/state that holds key
+// bytes. Nothing here reads, makes or writes a key or a file.
 package syscred

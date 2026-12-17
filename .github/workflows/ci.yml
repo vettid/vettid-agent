@@ -291,9 +291,9 @@ jobs:
       # state-wipe, and the planted link, FIFO and file of another owner it
       # refuses. The step fails unless each of these passed (not skipped).
       # The TPM tests need a TPM 2.0 and make a software one with swtpm and
-      # the kernel's vtpm proxy; this runner has neither, so they must SKIP
-      # (and say why), which the step checks, so that a skip is never taken
-      # for a pass.
+      # the kernel's vtpm proxy; this runner has neither, so each must PASS or
+      # SKIP with the reason "swtpm is not installed", which the step checks
+      # per test, so that a skip is never taken for a pass.
       - name: data key tests as root, with systemd credentials
         if: runner.os == 'Linux'
         run: |
@@ -302,10 +302,26 @@ jobs:
           for t in TestRootKeyHostKeyPath TestRootKeyLockExcludes TestRootKeyStoppedSealKeepsTheOldKey TestRootKeyStateWipeRefusals TestRootKeyStateWipeNeedsTheConnectorAccount TestRootKeyNameBindsTheCredential; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/key-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+          # Each TPM test must PASS, or SKIP with the reason "swtpm is not
+          # installed" printed under its own name: any other skip, or none of
+          # the two, fails the step.
           for t in TestRootKeyTPMHasTPM2Output TestRootKeyTPMSealSurvivesPCR11 TestRootKeyTPMCleared; do
-            grep -Eq -- "--- (SKIP|PASS): $t " "$RUNNER_TEMP/key-root.txt" || { echo "::error::$t neither passed nor skipped"; exit 1; }
+            res=$(awk -v t="$t" '
+              $0 == "=== RUN   " t { on = 1; reason = ""; next }
+              on && /^--- / {
+                if ($2 == "PASS:" && $3 == t) print "pass"
+                else if ($2 == "SKIP:" && $3 == t && index(reason, "swtpm is not installed")) print "skip-ok"
+                else print "bad"
+                on = 0; next
+              }
+              on && /^=== / { on = 0 }
+              on { reason = reason $0 "\n" }
+            ' "$RUNNER_TEMP/key-root.txt" | head -n 1)
+            case "$res" in
+              pass|skip-ok) echo "$t: $res" ;;
+              *) echo "::error::$t neither passed nor skipped because swtpm is not installed"; exit 1 ;;
+            esac
           done
-          grep -q -- "swtpm is not installed" "$RUNNER_TEMP/key-root.txt" || grep -q -- "--- PASS: TestRootKeyTPMCleared " "$RUNNER_TEMP/key-root.txt" || { echo "::error::the TPM tests skipped for an unexpected reason"; exit 1; }
       # AGENT-PLAN A3.10b's first check, measured: what a virtual service
       # account (NT SERVICE\<name>) holds, and how it can start a program
       # as a runner, in five variants. It registers a throwaway service and two

@@ -71,10 +71,20 @@ func wipeStateFolder(dir string, uid uint32, check bool) (string, error) {
 	}()
 	for _, e := range entries {
 		n := e.Name()
+		// A leftover temporary file of an interrupted write counts as a
+		// pairing's state: it holds state under the pairing's key, and is
+		// wiped with it (chosen; not in the spec: the note names the state
+		// file).
 		if n != state.StateFileName && !state.IsTempName(n) {
 			continue
 		}
-		fd, err := unix.Openat(dfd, n, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		// A check only looks: it opens the file read-only, so that it can
+		// not change it, and a file it may not write is still seen.
+		flags := unix.O_RDWR
+		if check {
+			flags = unix.O_RDONLY
+		}
+		fd, err := unix.Openat(dfd, n, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
 			if errors.Is(err, unix.ELOOP) {
 				return "", fmt.Errorf("%s is a link: refused, and nothing was changed", shown(n))

@@ -6,10 +6,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/protect"
 	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
@@ -27,6 +30,12 @@ type opsRig struct {
 	key     []byte // the key the tool was given
 	tool    []string
 	made    [][]byte // every key the random source filled, to see it zeroed
+	// appearOnStop: a pairing shows up in the state folder when the
+	// connector is stopped (one that finished between the first look and
+	// the stop).
+	appearOnStop bool
+	// wipeAnswer replaces state-wipe's answer to a wipe (not a check).
+	wipeAnswer string
 }
 
 func newOpsRig(state string) *opsRig {
@@ -41,6 +50,9 @@ func newOpsRig(state string) *opsRig {
 		},
 		systemctl: func(args ...string) error {
 			r.log = append(r.log, "systemctl "+strings.Join(args, " "))
+			if args[0] == "stop" && r.appearOnStop {
+				r.state = "present"
+			}
 			return r.sysErr[args[0]]
 		},
 		wipe: func(_ string, _ keyConfig, check bool) (string, error) {
@@ -52,19 +64,22 @@ func newOpsRig(state string) *opsRig {
 			if r.wipeErr[false] != nil {
 				return "", r.wipeErr[false]
 			}
+			if r.wipeAnswer != "" {
+				return r.wipeAnswer, nil
+			}
 			if r.state == "present" {
 				return wipeWiped, nil
 			}
 			return wipeNone, nil
 		},
-		random: func(b []byte) error {
-			r.made = append(r.made, b)
-			for i := range b {
-				b[i] = 0x5A
-			}
-			return nil
-		},
-		sealer: &syscred.Sealer{
+		sealer: &protect.CredSealer{
+			Rand: func(b []byte) error {
+				r.made = append(r.made, b)
+				for i := range b {
+					b[i] = 0x5A
+				}
+				return nil
+			},
 			Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil },
 			Exec: func(_ context.Context, _ string, args, _ []string, stdin []byte) ([]byte, []byte, int, error) {
 				if args[0] == "has-tpm2" {
@@ -88,7 +103,7 @@ func newOpsRig(state string) *opsRig {
 type rigFS struct{ r *opsRig }
 
 func (f *rigFS) Remove(string) error { return nil }
-func (f *rigFS) OpenOld(string) (syscred.Old, error) {
+func (f *rigFS) OpenOld(string) (protect.CredOld, error) {
 	f.r.log = append(f.r.log, "open-old")
 	return nil, nil
 }
@@ -111,7 +126,7 @@ func (r *opsRig) has(prefix string) bool {
 func TestPairKeyStepsOrder(t *testing.T) {
 	r := newOpsRig("present")
 	var out bytes.Buffer
-	if rc := r.k.pair("work", true, &out); rc != 0 {
+	if rc := r.k.pairDone("work", true, &out); rc != 0 {
 		t.Fatalf("rc %d: %s", rc, out.String())
 	}
 	want := []string{"lock", "state-wipe --check", "has-tpm2",
@@ -134,7 +149,7 @@ func TestPairWithoutAPairingOrWithHostKey(t *testing.T) {
 	r := newOpsRig("none")
 	r.cfg.NoTPM = true
 	var out bytes.Buffer
-	if rc := r.k.pair("work", false, &out); rc != 0 {
+	if rc := r.k.pairDone("work", false, &out); rc != 0 {
 		t.Fatalf("rc %d: %s", rc, out.String())
 	}
 	if r.has("state-wipe") && !r.has("state-wipe --check") {
@@ -155,7 +170,7 @@ func TestPairWithoutAPairingOrWithHostKey(t *testing.T) {
 func TestPairRefusesAnExistingPairingFirst(t *testing.T) {
 	r := newOpsRig("present")
 	var out bytes.Buffer
-	if rc := r.k.pair("work", false, &out); rc != 1 {
+	if rc := r.k.pairDone("work", false, &out); rc != 1 {
 		t.Fatalf("rc %d", rc)
 	}
 	if !strings.Contains(out.String(), "pair --name work --restart") {
@@ -174,7 +189,7 @@ func TestPairRefusesWhenTheTPMIsGone(t *testing.T) {
 	r := newOpsRig("present")
 	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n", 3
 	var out bytes.Buffer
-	if rc := r.k.pair("work", true, &out); rc != 1 || !strings.Contains(out.String(), syscred.TextTPMGone) {
+	if rc := r.k.pairDone("work", true, &out); rc != 1 || !strings.Contains(out.String(), syscred.TextTPMGone) {
 		t.Fatalf("rc %d: %q", rc, out.String())
 	}
 	for _, l := range r.log {
@@ -188,7 +203,7 @@ func TestPairTPMTrialSeal(t *testing.T) {
 	r := newOpsRig("none")
 	r.tpm, r.tpmExit = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1
 	var out bytes.Buffer
-	if rc := r.k.pair("work", false, &out); rc != 0 {
+	if rc := r.k.pairDone("work", false, &out); rc != 0 {
 		t.Fatalf("rc %d: %s", rc, out.String())
 	}
 	// A trial seal to standard output ("-"), then the real one.
@@ -199,7 +214,7 @@ func TestPairTPMTrialSeal(t *testing.T) {
 	r.tpm, r.tpmExit = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1
 	r.sealErr = errors.New("TPM said no")
 	out.Reset()
-	if rc := r.k.pair("work", false, &out); rc != 1 || !strings.Contains(out.String(), syscred.TextTPMGone) {
+	if rc := r.k.pairDone("work", false, &out); rc != 1 || !strings.Contains(out.String(), syscred.TextTPMGone) {
 		t.Errorf("rc %d %q", rc, out.String())
 	}
 }
@@ -208,7 +223,7 @@ func TestPairSealFailureSaysSystemdsError(t *testing.T) {
 	r := newOpsRig("none")
 	r.sealErr = errors.New("TPM refused the key")
 	var out bytes.Buffer
-	if rc := r.k.pair("work", false, &out); rc != 1 || !strings.Contains(out.String(), "TPM refused the key") ||
+	if rc := r.k.pairDone("work", false, &out); rc != 1 || !strings.Contains(out.String(), "TPM refused the key") ||
 		!strings.Contains(out.String(), "--no-tpm is not allowed") {
 		t.Fatalf("rc %d %q", rc, out.String())
 	}
@@ -221,7 +236,7 @@ func TestPairStopsWhenTheOldStateCannotBeRemoved(t *testing.T) {
 	r := newOpsRig("present")
 	r.wipeErr[false] = errors.New("the state file is a link: refused")
 	var out bytes.Buffer
-	if rc := r.k.pair("work", true, &out); rc != 1 || !strings.Contains(out.String(), "is a link") {
+	if rc := r.k.pairDone("work", true, &out); rc != 1 || !strings.Contains(out.String(), "is a link") {
 		t.Fatalf("rc %d %q", rc, out.String())
 	}
 	if r.has("seal") || r.has("systemctl restart") {
@@ -231,7 +246,7 @@ func TestPairStopsWhenTheOldStateCannotBeRemoved(t *testing.T) {
 	r = newOpsRig("present")
 	r.wipeErr[true] = errors.New("a FIFO")
 	out.Reset()
-	if rc := r.k.pair("work", true, &out); rc != 1 || r.has("systemctl") {
+	if rc := r.k.pairDone("work", true, &out); rc != 1 || r.has("systemctl") {
 		t.Errorf("rc %d %q", rc, r.log)
 	}
 }
@@ -240,13 +255,13 @@ func TestPairNeedsItsConfigurationAndTheLock(t *testing.T) {
 	r := newOpsRig("none")
 	r.k.readConfig = func(string) (keyConfig, error) { return keyConfig{}, errors.New("no") }
 	var out bytes.Buffer
-	if rc := r.k.pair("work", false, &out); rc != 1 || !strings.Contains(out.String(), textNotInstalled) || len(r.log) != 0 {
+	if rc := r.k.pairDone("work", false, &out); rc != 1 || !strings.Contains(out.String(), textNotInstalled) || len(r.log) != 0 {
 		t.Errorf("rc %d %q %q", rc, out.String(), r.log)
 	}
 	r = newOpsRig("none")
 	r.k.lock = func(string) (func(), error) { return nil, errors.New(textKeyBusy) }
 	out.Reset()
-	if rc := r.k.pair("work", false, &out); rc != 1 || !strings.Contains(out.String(), textKeyBusy) || len(r.log) != 0 {
+	if rc := r.k.pairDone("work", false, &out); rc != 1 || !strings.Contains(out.String(), textKeyBusy) || len(r.log) != 0 {
 		t.Errorf("rc %d %q %q", rc, out.String(), r.log)
 	}
 }
@@ -257,8 +272,8 @@ func TestForgetSteps(t *testing.T) {
 	if rc := r.k.forget("work", &out, &errOut); rc != 0 {
 		t.Fatalf("rc %d: %s", rc, errOut.String())
 	}
-	want := []string{"lock", "systemctl stop -- vettid-agent-work.socket vettid-agent-work.service",
-		"state-wipe", "has-tpm2", "open-old", "seal host+tpm2", "rename",
+	want := []string{"lock", "has-tpm2", "systemctl stop -- vettid-agent-work.socket vettid-agent-work.service",
+		"state-wipe", "open-old", "seal host+tpm2", "rename",
 		"systemctl reset-failed -- vettid-agent-work.socket vettid-agent-work.service",
 		"systemctl start -- vettid-agent-work.socket", "unlock"}
 	if !reflect.DeepEqual(r.log, want) {
@@ -284,13 +299,22 @@ func TestForgetFailures(t *testing.T) {
 		!strings.Contains(errOut.String(), "is kept so that forget can be tried again") {
 		t.Errorf("rc %d %q %q", rc, r.log, errOut.String())
 	}
-	// The TPM is gone: the state is deleted, no placeholder, and it says so.
+	// The TPM is gone: nothing is stopped or deleted, and it says so.
 	r = newOpsRig("present")
 	r.tpm, r.tpmExit = "no\n-firmware\n-driver\n", 3
 	errOut.Reset()
-	if rc := r.k.forget("work", &out, &errOut); rc != 1 || r.has("seal") || r.has("systemctl start") ||
-		!strings.Contains(errOut.String(), "the state is deleted") || !strings.Contains(errOut.String(), syscred.TextTPMGone) {
+	if rc := r.k.forget("work", &out, &errOut); rc != 1 || r.has("seal") || r.has("systemctl") || r.has("state-wipe") ||
+		!strings.Contains(errOut.String(), syscred.TextTPMGone) || !strings.Contains(errOut.String(), "Nothing was changed") {
 		t.Errorf("rc %d %q %q", rc, r.log, errOut.String())
+	}
+	// A wipe that answers "present" (a check's answer) is no wipe: the
+	// pairing is kept, the channel given back, nothing sealed.
+	r = newOpsRig("present")
+	r.wipeAnswer = wipePresent
+	errOut.Reset()
+	if rc := r.k.forget("work", &out, &errOut); rc != 1 || r.has("seal") || !r.has("systemctl start -- vettid-agent-work.socket") ||
+		!strings.Contains(errOut.String(), "is kept") {
+		t.Errorf("present answer: rc %d %q %q", rc, r.log, errOut.String())
 	}
 	// Installed with --no-tpm the host key placeholder is sealed whatever the TPM says.
 	r = newOpsRig("present")
@@ -317,13 +341,13 @@ func TestBoundedText(t *testing.T) {
 // once the command is done with them.
 func TestKeysAreZeroedAfterUse(t *testing.T) {
 	for name, run := range map[string]func(r *opsRig){
-		"pair":   func(r *opsRig) { r.k.pair("work", true, &bytes.Buffer{}) },
+		"pair":   func(r *opsRig) { r.k.pairDone("work", true, &bytes.Buffer{}) },
 		"forget": func(r *opsRig) { r.k.forget("work", &bytes.Buffer{}, &bytes.Buffer{}) },
 		"pair, trial seal": func(r *opsRig) {
 			r.tpm, r.tpmExit = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1
-			r.k.pair("work", true, &bytes.Buffer{})
+			r.k.pairDone("work", true, &bytes.Buffer{})
 		},
-		"pair, failed seal": func(r *opsRig) { r.sealErr = errors.New("no"); r.k.pair("work", true, &bytes.Buffer{}) },
+		"pair, failed seal": func(r *opsRig) { r.sealErr = errors.New("no"); r.k.pairDone("work", true, &bytes.Buffer{}) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newOpsRig("present")
@@ -337,5 +361,128 @@ func TestKeysAreZeroedAfterUse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// pairDone runs pair and gives its lock up at once, as a test with no
+// console exchange does.
+func (k *keyOps) pairDone(n string, restart bool, out io.Writer) int {
+	rc, release := k.pair(n, restart, out)
+	release()
+	return rc
+}
+
+// Without --restart the state is looked at again once the connector is
+// stopped: a pairing that finished between the first look and the stop is
+// not replaced. The connector's channel is given back and no key sealed.
+func TestPairRefusesAPairingThatAppearedBeforeTheStop(t *testing.T) {
+	r := newOpsRig("none")
+	r.appearOnStop = true
+	var out bytes.Buffer
+	if rc := r.k.pairDone("work", false, &out); rc != 1 || !strings.Contains(out.String(), "pair --name work --restart") {
+		t.Fatalf("rc %d %q", rc, out.String())
+	}
+	want := []string{"lock", "state-wipe --check", "has-tpm2",
+		"systemctl stop -- vettid-agent-work.socket vettid-agent-work.service",
+		"state-wipe --check", "systemctl start -- vettid-agent-work.socket", "unlock"}
+	if !reflect.DeepEqual(r.log, want) {
+		t.Errorf("steps:\n%q\nwant\n%q", r.log, want)
+	}
+	// With --restart the same pairing is wiped (the wipe always runs after
+	// the stop) and the new key sealed.
+	r = newOpsRig("none")
+	r.appearOnStop = true
+	out.Reset()
+	if rc := r.k.pairDone("work", true, &out); rc != 0 {
+		t.Fatalf("restart: rc %d %q", rc, out.String())
+	}
+	if !r.has("state-wipe") || r.has("systemctl start --") || !r.has("seal") {
+		t.Errorf("restart: %q", r.log)
+	}
+	// And an unreadable second look stops it too, with the channel given back.
+	r = newOpsRig("none")
+	looks := 0
+	r.k.wipe = func(_ string, _ keyConfig, check bool) (string, error) {
+		r.log = append(r.log, "state-wipe")
+		if looks++; looks > 1 {
+			return "", errors.New("a FIFO")
+		}
+		return wipeNone, nil
+	}
+	out.Reset()
+	if rc := r.k.pairDone("work", false, &out); rc != 1 || r.has("seal") || !r.has("systemctl start -- vettid-agent-work.socket") {
+		t.Errorf("unreadable second look: rc %d %q", rc, r.log)
+	}
+}
+
+// With --restart a wipe that answers "present" (a check's answer) is no
+// wipe: the new key is not sealed.
+func TestPairRestartNeedsAWipeAnswer(t *testing.T) {
+	r := newOpsRig("present")
+	r.wipeAnswer = wipePresent
+	var out bytes.Buffer
+	if rc := r.k.pairDone("work", true, &out); rc != 1 || r.has("seal") || r.has("systemctl restart") {
+		t.Errorf("rc %d %q", rc, r.log)
+	}
+}
+
+// The lock is held until the console exchange ends, on every path.
+func TestPairKeepsTheLockThroughTheExchange(t *testing.T) {
+	r := newOpsRig("none")
+	oldStep, oldEx := pairKeyStep, pairExchange
+	defer func() { pairKeyStep, pairExchange = oldStep, oldEx }()
+	held := false
+	r.k.lock = func(string) (func(), error) {
+		if held {
+			return nil, errors.New(textKeyBusy)
+		}
+		held = true
+		r.log = append(r.log, "lock")
+		return func() { held = false; r.log = append(r.log, "unlock") }, nil
+	}
+	pairKeyStep = func(n string, restart bool, out io.Writer) (bool, int, func()) {
+		rc, release := r.k.pair(n, restart, out)
+		return true, rc, release
+	}
+	var inner string
+	pairExchange = func(cmd, name string, op channel.Op, req func() (channel.Request, error), out, stderr io.Writer) int {
+		r.log = append(r.log, "exchange")
+		// A second pair while the first is in its exchange.
+		var o, e bytes.Buffer
+		if rc := runPair([]string{"--name", "work", "ABCD-EFGH"}, &o, &e); rc != 1 {
+			t.Errorf("the second pair: rc %d", rc)
+		}
+		inner = e.String()
+		return 0
+	}
+	var o, e bytes.Buffer
+	if rc := runPair([]string{"--name", "work", "ABCD-EFGH"}, &o, &e); rc != 0 {
+		t.Fatalf("rc %d: %s", rc, e.String())
+	}
+	if !strings.Contains(inner, textKeyBusy) {
+		t.Errorf("the second pair said %q", inner)
+	}
+	if held || r.log[len(r.log)-1] != "unlock" || r.log[len(r.log)-2] != "exchange" {
+		t.Errorf("the lock was not held through the exchange: %q", r.log)
+	}
+	// The second pair touched nothing: its only steps are the failed lock.
+	if n := strings.Count(strings.Join(r.log, ","), "systemctl stop"); n != 1 {
+		t.Errorf("the second pair stopped the connector: %q", r.log)
+	}
+	// A failed exchange releases it too.
+	r.log = nil
+	pairExchange = func(string, string, channel.Op, func() (channel.Request, error), io.Writer, io.Writer) int { return 1 }
+	if rc := runPair([]string{"--name", "work", "ABCD-EFGH"}, &o, &e); rc != 1 || held {
+		t.Errorf("rc %d held %v", rc, held)
+	}
+	// A failed key step releases it (it never held it), and no exchange runs.
+	exchanged := false
+	pairExchange = func(string, string, channel.Op, func() (channel.Request, error), io.Writer, io.Writer) int {
+		exchanged = true
+		return 0
+	}
+	r.state = "present"
+	if rc := runPair([]string{"--name", "work", "ABCD-EFGH"}, &o, &e); rc != 1 || held || exchanged {
+		t.Errorf("rc %d held %v exchanged %v", rc, held, exchanged)
 	}
 }

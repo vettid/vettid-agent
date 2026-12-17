@@ -42,6 +42,10 @@ const (
 	codeSocket  uint32 = 111 // the socket systemd passed is not the pairing's channel
 	codeChannel uint32 = 112 // the channel or the state folder failed
 	codeKey     uint32 = 113 // the data key credential is missing or not 32 bytes
+	// codeKeyUnsafe: the credential's folder or file is not as systemd makes
+	// it (a link, another owner, a mode others can use, another kind of
+	// file). A new key does not mend that (chosen; not in the spec).
+	codeKeyUnsafe uint32 = 114
 	// codeCredentials is systemd's own exit status for a unit whose
 	// credentials could not be set up (EXIT_CREDENTIALS): the sealed key
 	// can't be unsealed on this computer. The service never runs then; the
@@ -156,8 +160,13 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 	// The data key must be there, whole, before anything else runs: no
 	// state is opened and no pairing made without it, and a service whose
 	// key is unreadable says so by its exit code.
-	if key.Check != nil && key.Check() != nil {
-		return fail(codeKey)
+	if key.Check != nil {
+		if err := key.Check(); err != nil {
+			if errors.Is(err, protect.ErrCredentialUnsafe) {
+				return fail(codeKeyUnsafe)
+			}
+			return fail(codeKey)
+		}
 	}
 	dir, err := p.stateDir(n)
 	if err != nil {
