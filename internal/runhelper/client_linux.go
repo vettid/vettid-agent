@@ -164,6 +164,14 @@ func (c *Client) reader() {
 		default: // a run's reader that does not keep up loses the connection
 			return
 		}
+		if m.Type == TypeEnded {
+			// The run's last message: its entry is let go (what was sent
+			// stays readable) and a later message for it is dropped.
+			c.mu.Lock()
+			delete(c.runs, m.Run)
+			close(ch)
+			c.mu.Unlock()
+		}
 	}
 }
 

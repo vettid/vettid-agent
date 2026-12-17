@@ -93,6 +93,9 @@ func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, erro
 		}
 		gids[i] = uint32(g)
 	}
+	// An empty home in the account database means the member has no home
+	// folder: there is nothing to protect, and the launcher's check of it
+	// is not made (a home that is named is always checked).
 	memberHome, err := channel.HomeOf(cfg.MemberUID)
 	if err != nil {
 		return notReady(ExitAccounts, CodeHelperNotReady, err)
