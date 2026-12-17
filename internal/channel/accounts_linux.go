@@ -36,6 +36,8 @@ const (
 	ReasonConnectorInMember Reason = "connector_in_member" // the connector's account is in the member's group
 	ReasonMemberInConnector Reason = "member_in_connector" // the member is in the connector's group
 	ReasonRunnerGroupShared Reason = "runner_group_shared" // a runner's own group has a member, or is another user's primary group
+	ReasonAccountAliased    Reason = "account_aliased"     // the member's, the connector's or a runner's uid has more than one entry in the user database
+	ReasonServiceGroups     Reason = "service_groups"      // the service itself holds gid 0, an administrator's group or the member's group
 )
 
 // AccountsError is a failed accounts check.
@@ -48,6 +50,11 @@ var (
 	passwdPath = "/etc/passwd"
 	groupPath  = "/etc/group"
 )
+
+// maxDBLine bounds a line of the user or group database: a group of many
+// members has a long line, and a line past the bound fails the check
+// closed rather than being cut.
+const maxDBLine = 1 << 20
 
 type pwEntry struct {
 	name     string
@@ -77,6 +84,7 @@ func parseUint32(s string) (uint32, bool) {
 func parseAccountDB(passwd, group io.Reader) (*accountDB, error) {
 	db := &accountDB{}
 	sc := bufio.NewScanner(passwd)
+	sc.Buffer(nil, maxDBLine)
 	for sc.Scan() {
 		l := sc.Text()
 		if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-") {
@@ -97,6 +105,7 @@ func parseAccountDB(passwd, group io.Reader) (*accountDB, error) {
 		return nil, err
 	}
 	sc = bufio.NewScanner(group)
+	sc.Buffer(nil, maxDBLine)
 	for sc.Scan() {
 		l := sc.Text()
 		if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-") {
@@ -191,14 +200,63 @@ func (db *accountDB) inAdminGroup(u pwEntry) bool {
 	return false
 }
 
+// heldGroups are the groups this process holds: its gids and its
+// supplementary groups. Tests replace it.
+var heldGroups = func() ([]uint32, error) {
+	sup, err := os.Getgroups()
+	if err != nil {
+		return nil, err
+	}
+	held := []uint32{uint32(os.Getgid()), uint32(os.Getegid())}
+	for _, g := range sup {
+		held = append(held, uint32(g))
+	}
+	return held, nil
+}
+
 // CheckAccounts runs the accounts check for pairing n, whose service
-// runs as uid own, against the local databases.
+// runs as uid own, against the local databases, and checks the groups
+// the service process itself holds.
 func CheckAccounts(n string, cfg ServiceConfig, own uint32) error {
 	db, err := readAccountDB()
 	if err != nil {
 		return fmt.Errorf("the local account databases can't be read: %w", err)
 	}
-	return checkAccounts(db, n, cfg, own)
+	if err := checkAccounts(db, n, cfg, own); err != nil {
+		return err
+	}
+	held, err := heldGroups()
+	if err != nil {
+		return fmt.Errorf("the service's groups can't be read: %w", err)
+	}
+	return checkHeldGroups(db, n, held)
+}
+
+// checkHeldGroups refuses a service process that holds gid 0, the gid of
+// a refusing group (adminGroups) or the member group's gid, whatever the
+// group database says of the connector's account: the groups it holds
+// are what systemd gave it, and may differ from the database's.
+func checkHeldGroups(db *accountDB, n string, held []uint32) error {
+	if slices.Contains(held, 0) {
+		return &AccountsError{Reason: ReasonServiceGroups}
+	}
+	for _, g := range db.groups {
+		if (slices.Contains(adminGroups, g.name) || g.name == MemberGroup(n)) && slices.Contains(held, g.gid) {
+			return &AccountsError{Reason: ReasonServiceGroups}
+		}
+	}
+	return nil
+}
+
+// countUID is how many entries of the user database have uid.
+func (db *accountDB) countUID(uid uint32) int {
+	c := 0
+	for _, u := range db.users {
+		if u.uid == uid {
+			c++
+		}
+	}
+	return c
 }
 
 // checkAccounts is CheckAccounts on db. It returns an *AccountsError, or
@@ -248,6 +306,14 @@ func checkAccounts(db *accountDB, n string, cfg ServiceConfig, own uint32) error
 	}
 	if runners[0].uid == runners[1].uid || runners[0].uid == conn.uid || runners[1].uid == conn.uid {
 		return fail(ReasonRunnersNotApart)
+	}
+	// A uid with a second name: group lists name accounts, not uids, so a
+	// second name of the member's uid could sit in the connector's group
+	// and go unseen. Refused for each uid the check judges.
+	for _, uid := range []uint32{member.uid, conn.uid, runners[0].uid, runners[1].uid} {
+		if db.countUID(uid) != 1 {
+			return fail(ReasonAccountAliased)
+		}
 	}
 	// An administrator's group.
 	if db.inAdminGroup(conn) {

@@ -59,6 +59,17 @@ func TestRootHelperClient(t *testing.T) {
 	fmt.Println("result", dialOutcome(n, channel.Op(os.Getenv("VETTID_TEST_OP"))))
 }
 
+// TestRootHelperStub is the member's `status --name`, through the real stub
+// dial path: it prints what the stub tells on standard error.
+func TestRootHelperStub(t *testing.T) {
+	if os.Getenv(rootRoleVar) != "stub" {
+		t.Skip("a helper process of the root tests")
+	}
+	var out, errb bytes.Buffer
+	code := runChannelCommand("status", os.Getenv("VETTID_TEST_NAME"), channel.OpStatus, noRequest, &out, &errb)
+	fmt.Printf("stub exit %d\nstub says %s\n", code, strings.ReplaceAll(strings.TrimSpace(errb.String()+out.String()), "\n", " | "))
+}
+
 // dialOutcome dials pairing n's channel for op and names the outcome.
 // For status it also sends the request and returns the text.
 func dialOutcome(n string, op channel.Op) string {
@@ -194,7 +205,10 @@ func (e *svcEnv) restartService() {
 
 // setupSvc makes the pairing's accounts and units, and starts the
 // socket.
-func setupSvc(t *testing.T) *svcEnv {
+func setupSvc(t *testing.T) *svcEnv { return setupSvcWith(t, "") }
+
+// setupSvcWith is setupSvc with RestartSec= set to restartSec if given.
+func setupSvcWith(t *testing.T, restartSec string) *svcEnv {
 	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
 		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
 	}
@@ -270,6 +284,8 @@ func setupSvc(t *testing.T) *svcEnv {
 		case strings.HasPrefix(l, "ExecStart="):
 			l = "ExecStart=" + e.bin + " -test.run=^TestRootHelperService$ -test.count=1\n" +
 				"Environment=" + rootRoleVar + "=service VETTID_TEST_NAME=" + e.name
+		case restartSec != "" && strings.HasPrefix(l, "RestartSec="):
+			l = "RestartSec=" + restartSec
 		case strings.HasPrefix(l, "Requires=") || strings.HasPrefix(l, "After="):
 			l = strings.Split(l, " ")[0]
 		}
@@ -302,8 +318,16 @@ func setupSvc(t *testing.T) *svcEnv {
 // as runs the test binary as user, in role.
 func (e *svcEnv) as(name, role string, op channel.Op) string {
 	e.t.Helper()
+	if role == "stub" {
+		return e.runAs(name, "TestRootHelperStub", role, op, "stub says ")
+	}
+	return e.runAs(name, "TestRootHelperClient", role, op, "result ")
+}
+
+func (e *svcEnv) runAs(name, test, role string, op channel.Op, prefix string) string {
+	e.t.Helper()
 	uid, gid := idsOf(e.t, name)
-	c := exec.Command(e.bin, "-test.run=^TestRootHelperClient$", "-test.count=1", "-test.v")
+	c := exec.Command(e.bin, "-test.run=^"+test+"$", "-test.count=1", "-test.v")
 	c.Env = []string{"PATH=/usr/bin:/bin", rootRoleVar + "=" + role, "VETTID_TEST_NAME=" + e.name, "VETTID_TEST_OP=" + string(op)}
 	c.Dir = "/"
 	// The member's groups as its login holds them: its primary group and
@@ -316,7 +340,7 @@ func (e *svcEnv) as(name, role string, op channel.Op) string {
 	c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: gid, Groups: groups}}
 	out, err := c.CombinedOutput()
 	for _, l := range strings.Split(string(out), "\n") {
-		if r, ok := strings.CutPrefix(l, "result "); ok {
+		if r, ok := strings.CutPrefix(l, prefix); ok {
 			return r
 		}
 	}
@@ -481,7 +505,7 @@ func TestRootServiceConfigRefused(t *testing.T) {
 				err := serviceRefusal(e.name)
 				return errors.As(err, &re) && re.code == 110
 			})
-			if !strings.Contains(re.Error(), "its configuration file is missing, or can be changed by someone other than root") {
+			if !strings.Contains(re.Error(), "its configuration file is missing, is not valid, or can be changed by someone other than root") {
 				t.Errorf("text %q", re)
 			}
 		})
@@ -543,5 +567,71 @@ func TestRootServiceJournalHoldsNoValues(t *testing.T) {
 		if strings.Contains(out, bad) {
 			t.Errorf("the journal holds %q: %q", bad, out)
 		}
+	}
+}
+
+// The member's stub shows the service's own reason for a refusal to start,
+// inside the first restart window (the dial ends at the hello) and after
+// the start limit is hit (the socket is gone): the real stub dial path
+// against the real units, with a configuration that fails its check.
+func TestRootServiceStubShowsRefusal(t *testing.T) {
+	const reason = "the connector service refused to start: its configuration file is missing, is not valid, or can be changed by someone other than root. The system journal has an entry from it."
+	t.Run("in the restart window", func(t *testing.T) {
+		e := setupSvcWith(t, "60")
+		e.writeConfig(0o644, nil)
+		e.poke()
+		waitFor(t, "the unit waiting to restart", 15*time.Second, func() bool {
+			return e.show("ActiveState") == "activating" && e.show("SubState") == "auto-restart"
+		})
+		got := e.as(e.member, "stub", channel.OpStatus)
+		if !strings.Contains(got, reason) {
+			t.Errorf("the stub says %q, want it to hold %q", got, reason)
+		}
+	})
+	t.Run("after the start limit", func(t *testing.T) {
+		e := setupSvcWith(t, "1")
+		e.writeConfig(0o644, nil)
+		e.poke()
+		// systemd marks the socket failed (service-start-limit-hit) and
+		// removes its file; the service unit itself stays failed with its
+		// last exit's result and status.
+		waitFor(t, "the start limit", 30*time.Second, func() bool {
+			return strings.TrimSpace(e.cmdOut("systemctl", "show", "--value", "--property=Result", e.socket)) == "service-start-limit-hit"
+		})
+		if _, err := os.Lstat(channel.SocketPath(e.name)); err == nil {
+			t.Error("the socket's file is still there after the start limit")
+		}
+		got := e.as(e.member, "stub", channel.OpStatus)
+		if !strings.Contains(got, reason) {
+			t.Errorf("the stub says %q, want it to hold %q", got, reason)
+		}
+		// With the configuration put right and the failure cleared, the
+		// stub gets the service again.
+		e.writeConfig(0o640, nil)
+		e.restartService()
+		if got := e.as(e.member, "stub", channel.OpStatus); strings.Contains(got, "refused to start") || !strings.Contains(got, "Not paired") {
+			t.Errorf("the stub after the fix says %q", got)
+		}
+	})
+}
+
+// A service whose own groups include the member group refuses runs.
+func TestRootServiceHeldGroupRefusal(t *testing.T) {
+	e := setupSvc(t)
+	// The unit gives the connector the member group as a supplementary
+	// group, as a mistaken edit could.
+	if err := os.MkdirAll("/etc/systemd/system/"+e.service+".d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll("/etc/systemd/system/" + e.service + ".d") })
+	drop := "[Service]\nSupplementaryGroups=" + e.group + "\n"
+	if err := os.WriteFile("/etc/systemd/system/"+e.service+".d/groups.conf", []byte(drop), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.cmd("systemctl", "daemon-reload")
+	e.restartService()
+	got := dialOutcome(e.name, channel.OpStatus)
+	if !strings.Contains(got, "Runs and proxies are off: the connector holds a group that gives an administrator's rights, or the member's group.") {
+		t.Errorf("status: %q", got)
 	}
 }

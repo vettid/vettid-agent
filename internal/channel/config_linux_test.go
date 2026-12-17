@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-const goodConfig = `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_path":["/opt/tools/bin"],"run_env":["LANG"],"no_tpm":true}`
+const goodConfig = `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_path":["/opt/tools/bin"],"run_env":{"MY_TOKEN":"v1"},"no_tpm":true}`
 
 // A folder of the test's own, owned by this user: the file's and folder's
 // owner checks are made against this user's uid and gid, as a real start
@@ -40,7 +40,7 @@ func TestConfigRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.MemberUID != 1001 || c.ConnectorUID != 990 || c.RunnerUIDs[0] != 991 || c.RunnerUIDs[1] != 992 ||
-		c.RunPath[0] != "/opt/tools/bin" || c.RunEnv[0] != "LANG" || !c.NoTPM || c.AccessMinutes != 60 {
+		c.RunPath[0] != "/opt/tools/bin" || c.RunEnv["MY_TOKEN"] != "v1" || !c.NoTPM || c.AccessMinutes != 60 {
 		t.Errorf("read %+v", c)
 	}
 	// A stricter mode is fine: the service reads through its group only
@@ -73,6 +73,15 @@ func TestConfigRefusals(t *testing.T) {
 		{name: "connector root", mode: 0o640, body: `{"member_uid":1001,"connector_uid":0,"runner_uids":[991,992]}`, text: "connector_uid"},
 		{name: "one runner", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991]}`, text: "runner_uids"},
 		{name: "runner root", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,0]}`, text: "runner_uids"},
+		{name: "key in another case", mode: 0o640, body: `{"Member_UID":1001,"connector_uid":990,"runner_uids":[991,992]}`, text: "not valid configuration"},
+		{name: "repeated key", mode: 0o640, body: `{"member_uid":1001,"member_uid":1002,"connector_uid":990,"runner_uids":[991,992]}`, text: "not valid configuration"},
+		{name: "repeated key, first root's", mode: 0o640, body: `{"member_uid":0,"member_uid":1001,"connector_uid":990,"runner_uids":[991,992]}`, text: "not valid configuration"},
+		{name: "repeated run_env name", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_env":{"A":"1","A":"2"}}`, text: "not valid configuration"},
+		{name: "run_env name not allowed", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_env":{"bad name":"1"}}`, text: "run_env"},
+		{name: "run_env as a list", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_env":["LANG"]}`, text: "not valid configuration"},
+		{name: "run_env value with NUL", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_env":{"A":"x\u0000y"}}`, text: "run_env"},
+		{name: "run_env value too long", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_env":{"A":"` + strings.Repeat("x", 5000) + `"}}`, text: "run_env"},
+		{name: "not an object", mode: 0o640, body: `[1]`, text: "not valid configuration"},
 		{name: "relative run path", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_path":["bin"]}`, text: "run_path"},
 		{name: "access minutes", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"access_minutes":2000}`, text: "access_minutes"},
 		{name: "idle stop", mode: 0o640, body: `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"idle_stop_seconds":3}`, text: "idle_stop_seconds"},
@@ -147,5 +156,17 @@ func TestConfigPath(t *testing.T) {
 		if _, err := ConfigPath(n); err == nil {
 			t.Errorf("%q accepted", n)
 		}
+	}
+}
+
+func TestCheckRootFolders(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("as root the folders above are root's")
+	}
+	if err := CheckRootFolders(t.TempDir()); err == nil {
+		t.Error("a temporary folder of this user's passed")
+	}
+	if err := CheckRootFolders("/usr"); err != nil {
+		t.Errorf("/usr: %v", err)
 	}
 }

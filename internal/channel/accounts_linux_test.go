@@ -5,6 +5,7 @@ package channel
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -137,6 +138,18 @@ func TestAccountsRefusals(t *testing.T) {
 		{"the member's primary group is the connector's", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
 			b.replace(&b.passwd, "alice:", "alice:x:1001:990::/home/alice:/bin/bash")
 		}, ReasonMemberInConnector},
+		{"a second name with the member's uid is in the connector's group", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, "alice2:x:1001:1001::/home/alice:/bin/bash")
+			b.replace(&b.group, cu+":", cu+":x:990:alice2")
+		}, ReasonAccountAliased},
+		{"a second name with the connector's uid is in the member's group", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, "svc2:x:990:990::/:/usr/sbin/nologin")
+			b.replace(&b.group, mg+":", mg+":x:1500:alice,svc2")
+		}, ReasonAccountAliased},
+		{"a second name with a runner's uid is in the connector's group", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, "run2:x:992:992::/:/usr/sbin/nologin")
+			b.replace(&b.group, cu+":", cu+":x:990:run2")
+		}, ReasonAccountAliased},
 		{"a runner's group has a member", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
 			b.replace(&b.group, r1+":", r1+":x:991:alice")
 		}, ReasonRunnerGroupShared},
@@ -170,5 +183,73 @@ func TestParseAccountDB(t *testing.T) {
 		if _, err := parseAccountDB(strings.NewReader(bad[0]), strings.NewReader(bad[1])); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestHeldGroups(t *testing.T) {
+	const n = "work"
+	b := newDB(n)
+	b.group = append(b.group, "docker:x:998:", "storage:x:6:")
+	db := b.db(t)
+	for _, tc := range []struct {
+		name string
+		held []uint32
+		want bool
+	}{
+		{"its own group only", []uint32{990, 990}, false},
+		{"an unrelated group", []uint32{990, 4242}, false},
+		{"gid 0 as the effective gid", []uint32{990, 0}, true},
+		{"gid 0 supplementary", []uint32{990, 990, 0}, true},
+		{"docker", []uint32{990, 998}, true},
+		{"disk, by gid", []uint32{990, 6}, true},
+		{"the member group", []uint32{990, 1500}, true},
+	} {
+		err := checkHeldGroups(db, n, tc.held)
+		if (err != nil) != tc.want || (err != nil && reasonOf(err) != ReasonServiceGroups) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	// Through CheckAccounts, with the databases of the test's own.
+	dir := t.TempDir()
+	pw, gr := dir+"/passwd", dir+"/group"
+	if err := os.WriteFile(pw, []byte(strings.Join(b.passwd, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gr, []byte(strings.Join(b.group, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldP, oldG, oldH := passwdPath, groupPath, heldGroups
+	defer func() { passwdPath, groupPath, heldGroups = oldP, oldG, oldH }()
+	passwdPath, groupPath = pw, gr
+	heldGroups = func() ([]uint32, error) { return []uint32{990, 1500}, nil }
+	if got := reasonOf(CheckAccounts(n, goodCfg(), 990)); got != ReasonServiceGroups {
+		t.Errorf("the member group held: %q", got)
+	}
+	heldGroups = func() ([]uint32, error) { return []uint32{990}, nil }
+	if err := CheckAccounts(n, goodCfg(), 990); err != nil {
+		t.Errorf("a clean service: %v", err)
+	}
+	heldGroups = func() ([]uint32, error) { return nil, errors.New("no groups") }
+	if err := CheckAccounts(n, goodCfg(), 990); err == nil {
+		t.Error("unreadable groups passed")
+	}
+}
+
+func TestParseAccountDBLongGroupLine(t *testing.T) {
+	var members []string
+	for i := 0; i < 20000; i++ {
+		members = append(members, fmt.Sprintf("user%05d", i))
+	}
+	line := "big:x:5000:" + strings.Join(members, ",") + "\n"
+	if len(line) < 100000 {
+		t.Fatal("the line is not long")
+	}
+	db, err := parseAccountDB(strings.NewReader(""), strings.NewReader(line))
+	if err != nil || len(db.groups) != 1 || len(db.groups[0].members) != 20000 {
+		t.Fatalf("a long group line: %v", err)
+	}
+	// Past the bound the check fails, not cut.
+	if _, err := parseAccountDB(strings.NewReader(""), strings.NewReader("big:x:1:"+strings.Repeat("a", maxDBLine)+"\n")); err == nil {
+		t.Error("a line past the bound was read")
 	}
 }

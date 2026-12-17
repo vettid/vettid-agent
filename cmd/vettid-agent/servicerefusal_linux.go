@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -18,8 +19,18 @@ import (
 // reason, when it stopped with a code of its own.
 func init() { stubServiceRefusal = serviceRefusal }
 
-// systemctlPath is systemctl's absolute path; tests replace it.
-var systemctlPath = "/usr/bin/systemctl"
+// systemctlPaths are where systemctl is, tried in order; no PATH search.
+// Tests replace it.
+var systemctlPaths = []string{"/usr/bin/systemctl", "/bin/systemctl"}
+
+func systemctlPath() (string, bool) {
+	for _, p := range systemctlPaths {
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			return p, true
+		}
+	}
+	return "", false
+}
 
 // serviceRefusal: a *serviceRefusedError if pairing n's service is failed
 // with one of its own exit codes (as systemd's properties say), else nil,
@@ -27,7 +38,11 @@ var systemctlPath = "/usr/bin/systemctl"
 func serviceRefusal(n string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c := exec.CommandContext(ctx, systemctlPath, "show", "--property=ActiveState,SubState,Result,ExecMainStatus", "--", install.ConnectorServiceUnit(n))
+	path, ok := systemctlPath()
+	if !ok {
+		return nil
+	}
+	c := exec.CommandContext(ctx, path, "show", "--property=ActiveState,SubState,Result,ExecMainStatus", "--", install.ConnectorServiceUnit(n))
 	c.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	out, err := c.Output()
 	if err != nil {
@@ -48,7 +63,9 @@ func parseRefusal(out string) error {
 	// failed, or waiting to start again (Restart=on-failure holds the
 	// unit in auto-restart for RestartSec after each failed start).
 	stopped := props["ActiveState"] == "failed" || (props["ActiveState"] == "activating" && props["SubState"] == "auto-restart")
-	if !stopped || props["Result"] != "exit-code" {
+	// start-limit-hit: the last exit's status is kept, and the stub finds
+	// the socket gone.
+	if !stopped || (props["Result"] != "exit-code" && props["Result"] != "start-limit-hit") {
 		return nil
 	}
 	code, err := strconv.ParseUint(props["ExecMainStatus"], 10, 32)

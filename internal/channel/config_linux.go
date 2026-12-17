@@ -6,20 +6,26 @@ package channel
 // "Configuration"): /etc/vettid-agent/<n>/service.json, owned by root and
 // the connector's group, mode 0640, in a folder owned by root. It holds
 // the member's uid, the uids of the three accounts, the --run-path
-// folders, the --run-env names and whether --no-tpm was given. The stub
+// folders, the --run-env values and whether --no-tpm was given; a value
+// may be private, which is why the member can't read the file. The stub
 // reads none of it (§10); the service reads it at each start.
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/run"
 )
 
 // ConfigRoot is the folder of the pairings' configuration folders, owned
@@ -29,12 +35,9 @@ const ConfigRoot = "/etc/vettid-agent"
 // maxConfig bounds the configuration file.
 const maxConfig = 64 << 10
 
-// Bounds of the operator's lists, as internal/run's startup checks
-// (MaxRunPathDirs, MaxRunEnvNames); the run's own checks judge each entry.
-const (
-	maxConfigRunPaths = 16
-	maxConfigRunEnv   = 32
-)
+// maxConfigRunPaths bounds --run-path as internal/run's startup check
+// does (MaxRunPathDirs); the run's own checks judge each entry.
+const maxConfigRunPaths = run.MaxRunPathDirs
 
 // ConfigDir is pairing n's configuration folder.
 func ConfigDir(n string) string { return filepath.Join(ConfigRoot, n) }
@@ -57,10 +60,13 @@ type ServiceConfig struct {
 	ConnectorUID uint32 `json:"connector_uid"`
 	// RunnerUIDs are the two runner accounts' uids, slot 1 then slot 2.
 	RunnerUIDs []uint32 `json:"runner_uids"`
-	// RunPath and RunEnv are the operator's --run-path folders and
-	// --run-env names.
+	// RunPath is the operator's --run-path folders.
 	RunPath []string `json:"run_path,omitempty"`
-	RunEnv  []string `json:"run_env,omitempty"`
+	// RunEnv is the operator's --run-env variables, name to value
+	// (AGENT-LINUX-RUNTIME §2: the configuration holds the values). The
+	// names are checked as internal/run checks --run-env names. Values
+	// are never logged.
+	RunEnv map[string]string `json:"run_env,omitempty"`
 	// NoTPM: install was given --no-tpm (AGENT-LINUX-RUNTIME §5).
 	NoTPM bool `json:"no_tpm,omitempty"`
 	// AccessMinutes is the access session asked for (1 to 1440; 0 means
@@ -145,6 +151,9 @@ func readServiceConfigAt(path string, want configWant) (ServiceConfig, error) {
 	if len(b) > maxConfig {
 		return c, bad("is too large")
 	}
+	if err := strictKeys(b); err != nil {
+		return ServiceConfig{}, bad("is not valid configuration")
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
@@ -154,6 +163,66 @@ func readServiceConfigAt(path string, want configWant) (ServiceConfig, error) {
 		return ServiceConfig{}, bad("is not valid configuration")
 	}
 	return checkServiceConfig(c, path)
+}
+
+// configKeys are the names the file may hold, exactly (Go's decoder
+// would match "Member_UID" to "member_uid" and keep the last of two
+// equal keys).
+var configKeys = []string{"member_uid", "connector_uid", "runner_uids", "run_path", "run_env", "no_tpm", "access_minutes", "idle_stop_seconds"}
+
+// strictKeys refuses a configuration whose top-level object has a key
+// that is not one of configKeys exactly, or one twice, and a run_env
+// with a name twice.
+func strictKeys(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	keys, raws, err := objectKeys(dec)
+	if err != nil {
+		return err
+	}
+	for i, k := range keys {
+		if !slices.Contains(configKeys, k) {
+			return fmt.Errorf("key %q", k)
+		}
+		if k == "run_env" {
+			if _, _, err := objectKeys(json.NewDecoder(bytes.NewReader(raws[i]))); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// objectKeys reads one JSON object from dec, returning its keys in order
+// and each value's raw text, and refuses a repeated key (exactly equal).
+func objectKeys(dec *json.Decoder) (keys []string, raws []json.RawMessage, err error) {
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, nil, errors.New("not an object")
+	}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, nil, err
+		}
+		k, ok := t.(string)
+		if !ok || slices.Contains(keys, k) {
+			return nil, nil, errors.New("a repeated or bad key")
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, nil, err
+		}
+		keys, raws = append(keys, k), append(raws, raw)
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, nil, err
+	}
+	return keys, raws, nil
+}
+
+// CheckRootFolders checks that dir and every folder above it up to / is a
+// folder, not a link, owned by root with no group or other write.
+func CheckRootFolders(dir string) error {
+	return checkConfigFolders(dir, configWant{walk: true})
 }
 
 // checkConfigFolders checks dir (owner want.dirUID) and, with want.walk,
@@ -206,8 +275,15 @@ func checkServiceConfig(c ServiceConfig, path string) (ServiceConfig, error) {
 			return bad(`"run_path" holds a path that is not absolute and clean`)
 		}
 	}
-	if len(c.RunEnv) > maxConfigRunEnv {
-		return bad(`"run_env" has too many names`)
+	names := make([]string, 0, len(c.RunEnv))
+	for k, v := range c.RunEnv {
+		names = append(names, k)
+		if len(v) > run.MaxEnvValueLen || strings.IndexByte(v, 0) >= 0 {
+			return bad(`"run_env" holds a value that is too long or holds a NUL`)
+		}
+	}
+	if run.CheckRunEnv(names) != nil {
+		return bad(`"run_env" has too many names, or a name that is not allowed`)
 	}
 	switch {
 	case c.AccessMinutes == 0:

@@ -190,7 +190,7 @@ func TestServeLinuxRefusals(t *testing.T) {
 	}{
 		{"configuration", func(f *linuxFixture) {
 			f.parts.readConfig = func(string) (channel.ServiceConfig, error) { return channel.ServiceConfig{}, errors.New(secret) }
-		}, 110, "its configuration file is missing"},
+		}, 110, "its configuration file is missing, is not valid, or can be changed by someone other than root"},
 		{"state folder", func(f *linuxFixture) {
 			f.parts.stateDir = func(string) (string, error) { return "", errors.New(secret) }
 		}, 112, "its channel or its state folder failed"},
@@ -353,17 +353,17 @@ func TestCheckedStateDir(t *testing.T) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := checkStateDirAt(dir, uid); err != nil || got != dir {
+	if got, err := checkStateDirAt(dir, uid, false); err != nil || got != dir {
 		t.Fatalf("a good folder: %q %v", got, err)
 	}
-	if _, err := checkStateDirAt(dir, uid+1); err == nil {
+	if _, err := checkStateDirAt(dir, uid+1, false); err == nil {
 		t.Error("another owner accepted")
 	}
 	for _, mode := range []os.FileMode{0o750, 0o755, 0o710, 0o701, 0o770, 0o600} {
 		if err := os.Chmod(dir, mode); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := checkStateDirAt(dir, uid); err == nil {
+		if _, err := checkStateDirAt(dir, uid, false); err == nil {
 			t.Errorf("mode %o accepted", mode)
 		}
 	}
@@ -374,18 +374,25 @@ func TestCheckedStateDir(t *testing.T) {
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := checkStateDirAt(link, uid); err == nil {
+	if _, err := checkStateDirAt(link, uid, false); err == nil {
 		t.Error("a link accepted")
 	}
 	file := filepath.Join(filepath.Dir(dir), "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := checkStateDirAt(file, uid); err == nil {
+	if _, err := checkStateDirAt(file, uid, false); err == nil {
 		t.Error("a file accepted")
 	}
-	if _, err := checkStateDirAt(filepath.Join(dir, "missing"), uid); err == nil {
+	if _, err := checkStateDirAt(filepath.Join(dir, "missing"), uid, false); err == nil {
 		t.Error("a missing folder accepted")
+	}
+	// With the walk, the folders above must be root's: the test's own are
+	// not (unless the test runs as root).
+	if os.Getuid() != 0 {
+		if _, err := checkStateDirAt(dir, uid, true); err == nil {
+			t.Error("a state folder under this user's folders passed the walk")
+		}
 	}
 }
 
@@ -454,6 +461,18 @@ func TestParseRefusal(t *testing.T) {
 		if err := parseRefusal(failed(fmt.Sprint(c))); !errors.As(err, &re) || re.code != c {
 			t.Errorf("code %d: %v", c, err)
 		}
+		hit := fmt.Sprintf("ActiveState=failed\nSubState=failed\nResult=start-limit-hit\nExecMainStatus=%d\n", c)
+		if err := parseRefusal(hit); !errors.As(err, &re) || re.code != c {
+			t.Errorf("start limit hit, code %d: %v", c, err)
+		}
+	}
+	for _, out := range []string{
+		"ActiveState=failed\nResult=start-limit-hit\nExecMainStatus=1\n",
+		"ActiveState=failed\nResult=start-limit-hit\nExecMainStatus=0\n",
+	} {
+		if err := parseRefusal(out); err != nil {
+			t.Errorf("%q: %v", out, err)
+		}
 	}
 	for _, out := range []string{
 		"ActiveState=activating\nSubState=start\nResult=exit-code\nExecMainStatus=110\n",
@@ -472,7 +491,7 @@ func TestParseRefusal(t *testing.T) {
 		t.Errorf("a unit waiting to restart: %v", err)
 	}
 	err := parseRefusal(failed("110"))
-	if !strings.Contains(err.Error(), "configuration file is missing") || !strings.Contains(err.Error(), "journal") {
+	if !strings.Contains(err.Error(), "configuration file is missing, is not valid, or can be changed by someone other than root") || !strings.Contains(err.Error(), "journal") {
 		t.Errorf("text %q", err)
 	}
 }
@@ -487,9 +506,9 @@ func TestServiceRefusalAsksSystemctl(t *testing.T) {
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	old := systemctlPath
-	systemctlPath = script
-	defer func() { systemctlPath = old }()
+	old := systemctlPaths
+	systemctlPaths = []string{filepath.Join(dir, "none"), script}
+	defer func() { systemctlPaths = old }()
 	var re *serviceRefusedError
 	if err := serviceRefusal("work"); !errors.As(err, &re) || re.code != 112 {
 		t.Fatalf("%v", err)
@@ -498,7 +517,7 @@ func TestServiceRefusalAsksSystemctl(t *testing.T) {
 	if strings.TrimSpace(string(got)) != "show --property=ActiveState,SubState,Result,ExecMainStatus -- vettid-agent-work.service" {
 		t.Errorf("systemctl got %q", got)
 	}
-	systemctlPath = filepath.Join(dir, "missing")
+	systemctlPaths = []string{filepath.Join(dir, "missing")}
 	if err := serviceRefusal("work"); err != nil {
 		t.Errorf("a missing systemctl: %v", err)
 	}
@@ -509,7 +528,8 @@ func TestRunsRefusedTexts(t *testing.T) {
 	seen := map[string]channel.Reason{}
 	for _, r := range []channel.Reason{channel.ReasonAccountMissing, channel.ReasonMemberIsRoot, channel.ReasonConnectorIsMember,
 		channel.ReasonRunnerIsMember, channel.ReasonRunnersNotApart, channel.ReasonConnectorAdmin, channel.ReasonRunnerAdmin,
-		channel.ReasonRunnerGrouped, channel.ReasonConnectorInMember, channel.ReasonMemberInConnector, channel.ReasonRunnerGroupShared} {
+		channel.ReasonRunnerGrouped, channel.ReasonConnectorInMember, channel.ReasonMemberInConnector, channel.ReasonRunnerGroupShared,
+		channel.ReasonAccountAliased, channel.ReasonServiceGroups} {
 		text := textRunsRefused(&channel.AccountsError{Reason: r})
 		if !strings.HasPrefix(text, "Runs and proxies are off: ") || strings.Contains(text, string(r)) || strings.Contains(text, "its accounts are not kept apart") {
 			t.Errorf("%s: %q", r, text)

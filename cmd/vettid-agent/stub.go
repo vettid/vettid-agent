@@ -75,7 +75,11 @@ func dialService(ctx context.Context, name string, op channel.Op) (io.ReadWriteC
 	}
 	cfg := channel.DialConfig{Pipe: pipe, Service: stubService(name), Op: op, Version: readVersion().Version}
 	conn, err := stubDial(ctx, cfg)
-	if errors.Is(err, channel.ErrNotService) && stubServiceRefusal != nil {
+	// A channel that isn't the service's (Windows), and on Linux also a
+	// socket that is gone or one whose service hung up at the hello: a
+	// service that refused to start has its reason in systemd's state.
+	if stubServiceRefusal != nil && (errors.Is(err, channel.ErrNotService) ||
+		(runtime.GOOS == "linux" && (errors.Is(err, channel.ErrNoService) || errors.Is(err, channel.ErrBadHello)))) {
 		if r := stubServiceRefusal(name); r != nil {
 			return nil, fmt.Errorf("%w: %w", err, r)
 		}
@@ -160,7 +164,7 @@ func serviceRefusalText(code uint32) string {
 		// are the Windows service's.
 		switch code {
 		case 110:
-			return "its configuration file is missing, or can be changed by someone other than root"
+			return "its configuration file is missing, is not valid, or can be changed by someone other than root"
 		case 111:
 			return "the socket systemd gave it is not its channel's; an administrator should run the installer again"
 		case 112:

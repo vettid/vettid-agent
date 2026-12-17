@@ -75,6 +75,10 @@ func textRunsRefused(err error) string {
 		why = "the member is in the connector's group"
 	case channel.ReasonRunnerGroupShared:
 		why = "a run account's own group has members, or is another account's primary group"
+	case channel.ReasonAccountAliased:
+		why = "an account of this pairing, or the member's, has more than one name"
+	case channel.ReasonServiceGroups:
+		why = "the connector holds a group that gives an administrator's rights, or the member's group"
 	default:
 		why = "its accounts are not kept apart"
 	}

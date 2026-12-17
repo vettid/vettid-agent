@@ -197,10 +197,12 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 // StateDirectory= (AGENT-LINUX-RUNTIME §4): a folder, not a link, owned
 // by this account with mode 0700, or the service refuses to run.
 func checkedStateDir(n string) (string, error) {
-	return checkStateDirAt(filepath.Join(stateRoot, n), uint32(os.Getuid()))
+	return checkStateDirAt(filepath.Join(stateRoot, n), uint32(os.Getuid()), true)
 }
 
-func checkStateDirAt(dir string, uid uint32) (string, error) {
+// checkStateDirAt checks dir; with walk, every folder above it too, as
+// the configuration's folders are: root's, with no group or other write.
+func checkStateDirAt(dir string, uid uint32, walk bool) (string, error) {
 	var st unix.Stat_t
 	if err := unix.Lstat(dir, &st); err != nil {
 		return "", fmt.Errorf("the state folder can't be read: %w", err)
@@ -212,6 +214,11 @@ func checkStateDirAt(dir string, uid uint32) (string, error) {
 		return "", errors.New("the state folder is not this account's")
 	case st.Mode&0o7777 != 0o700:
 		return "", errors.New("the state folder's mode is not 0700")
+	}
+	if walk {
+		if err := channel.CheckRootFolders(filepath.Dir(dir)); err != nil {
+			return "", err
+		}
 	}
 	return dir, nil
 }
