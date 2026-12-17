@@ -38,7 +38,7 @@ func TestRunFilesHandedIn(t *testing.T) {
 		}
 		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a test refusal")}
 	}
-	fl := runFiles{Inputs: []files.Input{{Name: "in.txt", Approved: 5, Data: []byte("hello")}}, Outputs: []string{"out.txt"}}
+	fl := runFiles{Inputs: []files.Input{{Name: "in.txt", Approved: 5, Data: []byte("hello")}}, Outputs: []string{"out.txt"}, Redact: redact.NewSet([]byte("a-test-value"))}
 	o := f.ss.startRunFiles(context.Background(), f.h, f.prog, nil, time.Second, fl)
 	if seen != "hello" {
 		t.Errorf("work\\in\\in.txt at the start: %q", seen)
@@ -72,6 +72,12 @@ func TestRunFilesRefusedBeforeStart(t *testing.T) {
 		"a reserved name":     {Inputs: []files.Input{{Name: "LPT³.txt"}}},
 		"a 17th output":       {Outputs: many},
 		"a bad output name":   {Outputs: []string{`a\b`}},
+		"outputs, no value":   {Outputs: []string{"out.txt"}},
+		"outputs, a cleared value": {Outputs: []string{"out.txt"}, Redact: func() redact.Set {
+			s := redact.NewSet([]byte("a-test-value"))
+			s.Clear()
+			return s
+		}()},
 	} {
 		o := f.ss.startRunFiles(context.Background(), f.h, f.prog, nil, time.Second, fl)
 		if o.Err == nil || o.Slot != 0 || started != 0 {

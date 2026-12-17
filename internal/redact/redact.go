@@ -185,12 +185,12 @@ func jsonForm(s string, long, slash bool) form {
 var ErrTooLong = errors.New("the redacted bytes pass the limit")
 
 // redactMax replaces every occurrence of any of forms with Mark, and says
-// whether any was found, stopping with ErrTooLong as soon as the result
+// how many it replaced, stopping with ErrTooLong as soon as the result
 // would pass limit (a negative limit: none), whether or not anything was
 // found, so a short value repeated cannot grow the output past it.
 // Overlapping occurrences are replaced together, adjacent ones each. One
 // pass, keeping no list of matches: its memory is the output's.
-func redactMax(data []byte, forms []form, limit int) ([]byte, bool, error) {
+func redactMax(data []byte, forms []form, limit int) ([]byte, int, error) {
 	var first [256]bool
 	for _, f := range forms {
 		first[f.b[0]] = true // a form never starts with an escape's digit
@@ -208,7 +208,7 @@ func redactMax(data []byte, forms []form, limit int) ([]byte, bool, error) {
 		return 0
 	}
 	var out bytes.Buffer
-	found := false
+	count := 0
 	pos := 0
 	for i := 0; i < len(data); {
 		n := longest(i)
@@ -220,30 +220,30 @@ func redactMax(data []byte, forms []form, limit int) ([]byte, bool, error) {
 		for j := i + 1; j < end; j++ {
 			end = max(end, j+longest(j))
 		}
-		if !found {
+		if count == 0 {
 			out.Grow(len(data))
-			found = true
 		}
+		count++
 		out.Write(data[pos:i])
 		out.WriteString(Mark)
 		pos, i = end, end
 		if limit >= 0 && out.Len() > limit {
 			clear(out.Bytes())
-			return nil, true, ErrTooLong
+			return nil, count, ErrTooLong
 		}
 	}
-	if !found {
+	if count == 0 {
 		if limit >= 0 && len(data) > limit {
-			return nil, false, ErrTooLong
+			return nil, 0, ErrTooLong
 		}
-		return data, false, nil
+		return data, 0, nil
 	}
 	out.Write(data[pos:])
 	if limit >= 0 && out.Len() > limit {
 		clear(out.Bytes())
-		return nil, true, ErrTooLong
+		return nil, count, ErrTooLong
 	}
-	return out.Bytes(), true, nil
+	return out.Bytes(), count, nil
 }
 
 // Set is a value's forms, for redacting many outputs with one value. Its
@@ -258,6 +258,32 @@ type forms struct{ list []form }
 // set's copies.
 func NewSet(value []byte) Set { return Set{f: &forms{list: formsOf(value)}} }
 
+// MaxValue bounds the value a run's Set is made for: the vault's own
+// limit on an item's value (VAULT-MESSAGING §10, 16 KiB per value). The
+// cost of redacting grows with the value's length, so a longer value is
+// refused rather than redacted slowly.
+const MaxValue = 16 << 10
+
+// ErrValue: a run's value is empty, so nothing could be redacted, or
+// longer than MaxValue.
+var ErrValue = errors.New("the value can't be redacted")
+
+// NewRunSet is NewSet for a run's value: refused (ErrValue) when empty
+// or longer than MaxValue. Its error never holds the value.
+func NewRunSet(value []byte) (Set, error) {
+	if len(value) == 0 {
+		return Set{}, fmt.Errorf("%w: it is empty", ErrValue)
+	}
+	if len(value) > MaxValue {
+		return Set{}, fmt.Errorf("%w: it is %d bytes, more than %d", ErrValue, len(value), MaxValue)
+	}
+	return NewSet(value), nil
+}
+
+// Empty says the set redacts nothing: zero, cleared, or made for an empty
+// value.
+func (s Set) Empty() bool { return len(s.list()) == 0 }
+
 func (s Set) list() []form {
 	if s.f == nil {
 		return nil
@@ -268,15 +294,24 @@ func (s Set) list() []form {
 // Redact returns data with every occurrence of the value's forms
 // replaced with Mark, and whether any was found.
 func (s Set) Redact(data []byte) ([]byte, bool) {
-	out, found, _ := redactMax(data, s.list(), -1)
-	return out, found
+	out, n, _ := redactMax(data, s.list(), -1)
+	return out, n > 0
+}
+
+// RedactCount is Redact, saying how many occurrences it replaced (the
+// answer's `redacted`, AGENT-PLAN §4.9 "The output"). Occurrences that
+// overlap are one replacement.
+func (s Set) RedactCount(data []byte) ([]byte, int) {
+	out, n, _ := redactMax(data, s.list(), -1)
+	return out, n
 }
 
 // RedactMax is Redact, stopping with ErrTooLong as soon as the result
 // would pass limit (a negative limit: none); the limit applies whether or
 // not anything is found, and to a zero or cleared Set too.
 func (s Set) RedactMax(data []byte, limit int) ([]byte, bool, error) {
-	return redactMax(data, s.list(), limit)
+	out, n, err := redactMax(data, s.list(), limit)
+	return out, n > 0, err
 }
 
 // Clear overwrites the set's forms and empties it.

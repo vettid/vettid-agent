@@ -152,28 +152,28 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	if a := runAnswer(t, "a run past its time limit", text, code); !a.Started || !a.TimedOut || a.Exited || a.Stopped || a.WaitErr != "" || !a.LinkRead {
 		t.Errorf("a run past its time limit: %+v", a)
 	}
-	// Outputs past the console exchange's line bound come back whole (80
-	// KiB), or kept to 1 MiB and said truncated (past it).
+	// An output under 64 KiB comes back whole; one past it (80 KiB, or
+	// past the 1 MiB read) is cut to 64 KiB and said truncated.
 	line := "0123456789012345678901234567890123456789012345678901234567890"
 	for _, c := range []struct {
 		lines     int
 		truncated bool
-	}{{1300, false}, {17500, true}} {
+	}{{1000, false}, {1300, true}, {17500, true}} {
 		text, code := sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", fmt.Sprintf("for /l %%i in (1,1,%d) do @echo %s", c.lines, line)}})
 		a := runAnswer(t, "a long output", text, code)
 		want := c.lines * (len(line) + 2)
 		if c.truncated {
-			want = 1 << 20
+			want = 64 << 10
 		}
 		if !a.Exited || a.Exit != 0 || len(a.Output) != want || a.Truncated != c.truncated || !strings.HasPrefix(a.Output, line) {
 			t.Errorf("%d lines of output: exited %v (%d), %d bytes (want %d), truncated %v", c.lines, a.Exited, a.Exit, len(a.Output), want, a.Truncated)
 		}
 	}
 	// About 1.1 MiB on standard error alone, while standard output stays
-	// open and idle: standard error is kept to 1 MiB and said truncated,
-	// and the run still exits.
+	// open and idle: standard error is read to 1 MiB, cut to 64 KiB and
+	// said truncated, and the run still exits.
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: cmd, Args: []string{"/d", "/c", fmt.Sprintf("for /l %%i in (1,1,17500) do @echo %s 1>&2", line)}})
-	if a := runAnswer(t, "a long standard error", text, code); !a.Exited || a.Exit != 0 || a.Output != "" || len(a.ErrOutput) != 1<<20 || !a.Truncated || !strings.HasPrefix(a.ErrOutput, line) {
+	if a := runAnswer(t, "a long standard error", text, code); !a.Exited || a.Exit != 0 || a.Output != "" || len(a.ErrOutput) != 64<<10 || !a.Truncated || !strings.HasPrefix(a.ErrOutput, line) {
 		t.Errorf("a long standard error: exited %v (%d), %d bytes of output, %d of standard error, truncated %v", a.Exited, a.Exit, len(a.Output), len(a.ErrOutput), a.Truncated)
 	}
 	// Its slot is free again: Done ended the job and removed its folders.
