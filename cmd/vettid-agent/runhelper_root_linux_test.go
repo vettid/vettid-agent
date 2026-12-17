@@ -584,6 +584,33 @@ func TestRootProgram(t *testing.T) {
 		pf("crontab_exit", sh(`echo '* * * * * /bin/true' | /usr/bin/crontab - 2>/dev/null`))
 		pf("at_exit", sh(`echo /bin/true | /usr/bin/at now 2>/dev/null`))
 		pf("timer_exit", sh(`/usr/bin/systemd-run --user --on-active=1h /bin/true 2>/dev/null`))
+	case "sysv":
+		// A shared memory segment and a message queue of the runner.
+		shm, _, e1 := syscall.Syscall(unix.SYS_SHMGET, 0, 4096, 01000|0o600)
+		msq, _, e2 := syscall.Syscall(unix.SYS_MSGGET, 0, 01000|0o600, 0)
+		pf("shmget", e1 == 0 && int(shm) >= 0)
+		pf("msgget", e2 == 0 && int(msq) >= 0)
+	case "sysvcount":
+		n := 0
+		for _, tbl := range []string{"/proc/sysvipc/shm", "/proc/sysvipc/msg", "/proc/sysvipc/sem"} {
+			b, _ := os.ReadFile(tbl)
+			lines := strings.Split(string(b), "\n")
+			if len(lines) == 0 {
+				continue
+			}
+			uidc := -1
+			for i, f := range strings.Fields(lines[0]) {
+				if f == "uid" {
+					uidc = i
+				}
+			}
+			for _, l := range lines[1:] {
+				if f := strings.Fields(l); uidc >= 0 && len(f) > uidc && f[uidc] == strconv.Itoa(os.Getuid()) {
+					n++
+				}
+			}
+		}
+		pf("sysv_left", n)
 	case "list":
 		for _, d := range []string{"/tmp", "/var/tmp", "/dev/shm"} {
 			ents, _ := os.ReadDir(d)
@@ -858,6 +885,27 @@ func TestRootRunHelperEndsDaemonsAndRemovesFiles(t *testing.T) {
 		if _, err := os.Stat(p); err == nil {
 			t.Errorf("a crontab of the runner exists: %s", p)
 		}
+	}
+}
+
+// SysV objects (shared memory, message queues) a run leaves are removed by
+// the key sweeper and do not keep the slot out of use.
+func TestRootRunHelperRemovesSysVObjects(t *testing.T) {
+	h := setupHelper(t)
+	res := h.connector("steps", "VT_STEPS=sysvcount,sysv,sysvcount")
+	if len(res) != 3 {
+		t.Fatalf("%+v", res)
+	}
+	for i, o := range res {
+		if o.Err != "" || !o.Exited || o.Exit != 0 || o.Unclean != "" {
+			t.Fatalf("step %d: %+v", i, o)
+		}
+	}
+	if res[1].prog()["shmget"] != "true" || res[1].prog()["msgget"] != "true" {
+		t.Fatalf("the run could not make its objects: %v", res[1].prog())
+	}
+	if res[0].prog()["sysv_left"] != "0" || res[2].prog()["sysv_left"] != "0" || res[2].Slot != res[1].Slot {
+		t.Errorf("before %v, after %v (slots %d, %d)", res[0].prog(), res[2].prog(), res[1].Slot, res[2].Slot)
 	}
 }
 
@@ -1147,6 +1195,55 @@ func rawScenarios(t *testing.T, n string, cfg channel.ServiceConfig) {
 		}
 	}
 	c.Close()
+	// A program the launcher can't exec (one argument of exactly the
+	// kernel's longest, which the protocol allows): after the go the
+	// launcher says so, and the run ends with run_failed, never with an
+	// `exited` that looks like the program's own status.
+	time.Sleep(2500 * time.Millisecond)
+	for try := 0; try < 50; try++ {
+		c = dial()
+		ok := true
+		for i := 0; i < 2; i++ {
+			if _, _, err := c.Read(); err != nil {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			break
+		}
+		c.Close()
+		time.Sleep(200 * time.Millisecond)
+	}
+	m = start()
+	m.Argv = []string{self, strings.Repeat("a", 128<<10)}
+	_ = c.Send(m, with(good(), streams()...)...)
+	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+	var seen []string
+	for {
+		got, fs, err := c.Read()
+		for _, f := range fs {
+			f.Close()
+		}
+		if err != nil {
+			seen = append(seen, "read: "+err.Error())
+			break
+		}
+		switch got.Type {
+		case runhelper.TypeCwd:
+			_ = c.Send(runhelper.Message{Type: runhelper.TypeGo, Run: m.Run, Final: got.Final})
+			seen = append(seen, "cwd")
+		case runhelper.TypeError:
+			seen = append(seen, "error "+got.ErrorCode())
+		default:
+			seen = append(seen, got.Type)
+		}
+		if got.Type == runhelper.TypeEnded {
+			break
+		}
+	}
+	out("exec_fails", strings.Join(seen, ","))
+	c.Close()
 	_ = cfg
 }
 
@@ -1250,7 +1347,7 @@ func TestRootRunHelperRefusesBadStarts(t *testing.T) {
 		"unsealed": "error bad_descriptors", "not_elf": "error bad_descriptors", "fewer": "error bad_descriptors", "more": "error bad_descriptors",
 		"stream_not_pipe": "error bad_descriptors", "bad_run": "error bad_run", "slot3": "error bad_slot", "cwd_tmp": "error cwd_not_allowed",
 		"input_slash": "error bad_request", "env": "error bad_request", "secret_missing": "error bad_descriptors",
-		"go_unknown_run": "error bad_run", "late_go": "error bad_run", "refuse_with_fds": "error bad_descriptors", "helper_type": "error bad_request", "reuse": "error bad_run",
+		"exec_fails": "admin,cwd,started,error run_failed,ended", "go_unknown_run": "error bad_run", "late_go": "error bad_run", "refuse_with_fds": "error bad_descriptors", "helper_type": "error bad_request", "reuse": "error bad_run",
 	} {
 		if got[name] != want {
 			t.Errorf("%s: %q, want %q", name, got[name], want)

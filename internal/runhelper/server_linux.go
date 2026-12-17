@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -179,7 +180,12 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 		case c := <-accepted:
 			handle(c)
 		case <-ended:
-			if !h.Clean() {
+			h.mu.Lock()
+			busy := h.active
+			h.mu.Unlock()
+			if busy || !h.Clean() {
+				// A connection was accepted in the meantime: the helper
+				// stays for it, and exits at its end.
 				continue
 			}
 			// Done, unless a caller came in at this moment: a connection
@@ -226,6 +232,14 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 	}
 }
 
+// The bounds of one connection's bookkeeping (chosen; not in the spec): the
+// administrator checks asked for and not yet answered, and the run ids it
+// has used (kept so that an id is never used twice).
+const (
+	maxOutstandingChecks = 8
+	maxUsedRunIDs        = 4096
+)
+
 // runState is a run the connection holds.
 type runState struct {
 	slot  int
@@ -268,6 +282,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 	runs := map[string]*runState{}
 	var rmu sync.Mutex // guards runs, which a run's end prunes
 	used := map[string]bool{}
+	var outstanding atomic.Int32 // administrator checks not yet answered
 	// Idle points: a slot that is out of use is tried again every so often
 	// while the connection is open, not only at its start and when the
 	// other slot's run ends (chosen; not in the spec).
@@ -329,6 +344,11 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			}()
 		case TypeCheck:
 			closeAll(files)
+			if len(files) == 0 && ValidRun(m.Run) && !used[m.Run] &&
+				(outstanding.Load() >= maxOutstandingChecks || len(used) >= maxUsedRunIDs) {
+				_ = conn.Send(Message{Type: TypeError, Run: m.Run, Code: CodeWord(CodeBadRequest)})
+				continue
+			}
 			if len(files) > 0 || !ValidRun(m.Run) || used[m.Run] {
 				_ = conn.Send(Message{Type: TypeError, Run: runIfValid(m.Run), Code: CodeWord(CodeBadRun)})
 				if len(files) > 0 {
@@ -337,9 +357,11 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				continue
 			}
 			used[m.Run] = true
+			outstanding.Add(1)
 			wg.Add(1)
 			go func(run string) {
 				defer wg.Done()
+				defer outstanding.Add(-1)
 				res := h.cfg.Admin(h.cfg.Svc.MemberUID)
 				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
 			}(m.Run)
@@ -399,6 +421,9 @@ func (h *Helper) admit(m Message, files []*os.File, used map[string]bool) (*runS
 	}
 	if used[m.Run] {
 		return nil, bad(CodeBadRun, "the run id was used")
+	}
+	if len(used) >= maxUsedRunIDs {
+		return nil, bad(CodeBadRequest, "too many run ids were used on this connection")
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()

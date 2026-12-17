@@ -55,6 +55,16 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 				reasons = append(reasons, ReasonCgroup)
 			}
 		}
+		// Every process of the runner is ended before the run's folder is
+		// removed (and before its outputs are read): one that is still
+		// there could write behind the removal.
+		if made {
+			for _, r := range h.cfg.Cleaners[idx].endProcesses() {
+				if !contains(reasons, r) {
+					reasons = append(reasons, r)
+				}
+			}
+		}
 		if collect && ctx.Err() == nil {
 			// No outputs in this part (inputs and outputs come later): an
 			// empty list, and the connector's `collected`.
@@ -81,15 +91,6 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			}
 		}
 		if made {
-			if leftCg != nil {
-				// A process may still be there: end the runner's processes
-				// first, as the retry does, then the rest.
-				for _, r := range h.cfg.Cleaners[idx].endProcesses() {
-					if !contains(reasons, r) {
-						reasons = append(reasons, r)
-					}
-				}
-			}
 			for _, r := range h.cfg.Cleaners[idx].Run() {
 				if !contains(reasons, r) {
 					reasons = append(reasons, r)
@@ -202,6 +203,10 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 
 	// The connector's decision.
 	approved := false
+	// One timer for the whole wait: a message that is not the decision
+	// does not start it again.
+	goTimer := time.NewTimer(h.cfg.GoWait)
+	defer goTimer.Stop()
 wait:
 	for {
 		select {
@@ -215,7 +220,7 @@ wait:
 			}
 		case <-ctx.Done():
 			break wait
-		case <-time.After(h.cfg.GoWait):
+		case <-goTimer.C:
 			break wait
 		case <-l.Done:
 			failWith(CodeRunFailed)
@@ -262,6 +267,14 @@ running:
 			}
 			break running
 		}
+	}
+	if waited && l.LaunchFailed() {
+		// The launcher failed after the go: no program ran, so there is no
+		// exit to report (its status is the launcher's own).
+		stage = "exec"
+		failWith(CodeRunFailed)
+		end(false)
+		return
 	}
 	x := Message{Type: TypeExited}
 	switch {

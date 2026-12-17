@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -107,6 +108,7 @@ const (
 	lErrRequest  = "request"
 	lErrHome     = "member_home_open"
 	lErrReadlink = "readlink"
+	lErrLaunch   = "launch" // after the go: the program was not started
 )
 
 // RunLauncher is the launcher's whole life. It returns only on failure
@@ -155,21 +157,28 @@ func RunLauncher() int {
 	if err := readJSON(ctl, &g); err != nil || !g.Go {
 		return 1
 	}
-	if err := unix.Fchdir(dirfd); err != nil {
+	// From here a failure is told to the helper (lErrLaunch) over the
+	// socket, which stays open until the exec closes it: the helper then
+	// knows the program never ran, whatever status the launcher exits with
+	// (the program can exit with any).
+	fail := func() int {
+		_ = writeJSON(ctl, launchAns{Err: lErrLaunch})
 		return 1
+	}
+	if err := unix.Fchdir(dirfd); err != nil {
+		return fail()
 	}
 	unix.Close(dirfd)
-	ctl.Close()
-	// Every descriptor above 2 close-on-exec, the program's included: the
-	// kernel opens the image before it closes them.
+	// Every descriptor above 2 close-on-exec, the program's and the
+	// socket included: the kernel opens the image before it closes them.
 	if _, _, e := syscall.Syscall(unix.SYS_CLOSE_RANGE, 3, ^uintptr(0)&0xffffffff, unix.CLOSE_RANGE_CLOEXEC); e != 0 {
-		return 1
+		return fail()
 	}
 	if n, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0); err != nil || n != 1 {
-		return 1
+		return fail()
 	}
 	_ = syscall.Exec("/proc/self/fd/"+strconv.Itoa(launcherProgramFD), req.Argv, req.Env)
-	return 1
+	return fail()
 }
 
 // openFolder opens path (absolute, clean) as the current user, one
@@ -284,6 +293,12 @@ type Launched struct {
 	Done     chan struct{}
 	ExitCode int
 	Signal   string
+
+	// After the go the socket stays open until the exec closes it; a word
+	// on it means the launcher failed (ctlEnd closes when it is read to
+	// its end).
+	failed atomic.Bool
+	ctlEnd chan struct{}
 }
 
 // LaunchSpec is what the helper starts the launcher with.
@@ -334,7 +349,7 @@ func StartLauncher(s LaunchSpec) (*Launched, error) {
 		_ = cmd.Wait()
 		return nil, err
 	}
-	l := &Launched{Cmd: cmd, ctl: c.(*net.UnixConn), Done: make(chan struct{})}
+	l := &Launched{Cmd: cmd, ctl: c.(*net.UnixConn), Done: make(chan struct{}), ctlEnd: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
 		var ee *exec.ExitError
@@ -367,12 +382,34 @@ func (l *Launched) Open(ctx context.Context, cwd string, argv, env []string, hom
 	return a.Final, a.Writable, "", nil
 }
 
-// Decide sends the go (true) or the refusal to the launcher and closes the
-// helper's end of the socket.
+// Decide sends the go (true) or the refusal to the launcher. A refusal
+// closes the helper's end of the socket; a go keeps it, to learn whether
+// the launcher failed before it started the program (LaunchFailed).
 func (l *Launched) Decide(ok bool) error {
 	err := writeJSON(l.ctl, launchGo{Go: ok})
-	l.ctl.Close()
-	return err
+	if !ok || err != nil {
+		l.ctl.Close()
+		close(l.ctlEnd)
+		return err
+	}
+	go func() {
+		defer close(l.ctlEnd)
+		var a launchAns
+		if readJSON(l.ctl, &a) == nil && a.Err == lErrLaunch {
+			l.failed.Store(true)
+		}
+	}()
+	return nil
+}
+
+// LaunchFailed says whether the launcher failed after the go, before the
+// program ran. Call it after Done has closed.
+func (l *Launched) LaunchFailed() bool {
+	select {
+	case <-l.ctlEnd:
+	case <-time.After(5 * time.Second):
+	}
+	return l.failed.Load()
 }
 
 // Close closes the helper's end of the socket (the process is ended by

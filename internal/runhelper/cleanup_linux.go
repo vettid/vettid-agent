@@ -107,13 +107,18 @@ func (c *Cleaner) Run() []string {
 	for _, r := range c.endProcesses() {
 		add(r)
 	}
-	if c.Keys == nil || !c.Keys() {
-		add(ReasonKeys)
-	}
-	// The scan again after the sweeper has exited: nothing of the runner
-	// may be there but what the sweeper's own end left.
-	for _, r := range c.endProcesses() {
-		add(r)
+	// The sweeper runs only when no process of the runner is left: one
+	// still there could add keys behind it (and the slot is out of use for
+	// that already). Keys are then not looked at; the next try does.
+	if len(out) == 0 {
+		if c.Keys == nil || !c.Keys() {
+			add(ReasonKeys)
+		}
+		// The scan again after the sweeper has exited: nothing of the
+		// runner may be there but what the sweeper's own end left.
+		for _, r := range c.endProcesses() {
+			add(r)
+		}
 	}
 	if !c.ipcAndQueues() {
 		add(ReasonIPC)
@@ -258,11 +263,21 @@ func (c *Cleaner) ipcAndQueues() bool {
 		for _, e := range ents {
 			p := filepath.Join(c.Mqueue, e.Name())
 			var st unix.Stat_t
-			if unix.Lstat(p, &st) == nil && st.Uid == c.UID {
-				_ = unix.Unlink(p)
-				if unix.Lstat(p, &st) == nil {
-					ok = false
-				}
+			switch err := unix.Lstat(p, &st); {
+			case errors.Is(err, unix.ENOENT):
+				continue // gone
+			case err != nil:
+				ok = false // can't be looked at: not confirmed
+				continue
+			}
+			if st.Uid != c.UID {
+				continue
+			}
+			if err := unix.Unlink(p); err != nil && !errors.Is(err, unix.ENOENT) {
+				ok = false
+			}
+			if err := unix.Lstat(p, &st); !errors.Is(err, unix.ENOENT) {
+				ok = false // still there, or not confirmed gone
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {

@@ -64,7 +64,9 @@ func RunKeySweep() int {
 		return 10
 	}
 	// Nothing of this process can be read through ptrace or a core file.
-	_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		return 15
+	}
 	// A session keyring of its own, so nothing it does touches another's.
 	// (KEYCTL_JOIN_SESSION_KEYRING with a NULL name, on one thread: the
 	// session keyring is the calling thread's.)
@@ -91,9 +93,12 @@ func RunKeySweep() int {
 	id, err := unix.KeyctlInt(unix.KEYCTL_GET_PERSISTENT, -1, keyringSession, 0, 0)
 	switch {
 	case err == nil:
-		// (No setperm here: the kernel makes the persistent keyring with
-		// no setattr right for anyone, so a run can't change its rights,
-		// and nobody can set them; invalidating needs only search.)
+		// The rights are set back as for the others, as far as the kernel
+		// lets: it makes the persistent keyring with no setattr right
+		// (measured: 1f030000 on Linux 6.8), so this fails and a run could
+		// not have changed them either; invalidating needs only search,
+		// which they hold. A failure here is therefore not an error.
+		_ = unix.KeyctlSetperm(id, keyOwnerAll)
 		if _, err := unix.KeyctlInt(unix.KEYCTL_INVALIDATE, id, 0, 0, 0); err != nil {
 			return 16
 		}
@@ -101,7 +106,77 @@ func RunKeySweep() int {
 	default:
 		return 17
 	}
+	// SysV objects the runner left (a run can create them, and the kernel
+	// keeps them past its processes): removed here, as the runner, which
+	// may remove what it owns or created. What can't be removed is found
+	// again by the helper's own look, which keeps the slot out of use; so
+	// a failure here is not an error of the sweep.
+	removeSysVIPC(uint32(unix.Getuid()))
 	return 0
+}
+
+// sysvTables are /proc/sysvipc's tables and the column that has the
+// object's id, and the system call that removes one (IPC_RMID is 0).
+var sysvTables = []struct {
+	path, idCol string
+	rm          func(id int)
+}{
+	{"/proc/sysvipc/msg", "msqid", func(id int) { _, _, _ = syscall.Syscall(unix.SYS_MSGCTL, uintptr(id), 0, 0) }},
+	{"/proc/sysvipc/sem", "semid", func(id int) { _, _, _ = syscall.Syscall(unix.SYS_SEMCTL, uintptr(id), 0, 0) }},
+	{"/proc/sysvipc/shm", "shmid", func(id int) { _, _, _ = syscall.Syscall(unix.SYS_SHMCTL, uintptr(id), 0, 0) }},
+}
+
+// removeSysVIPC removes every SysV message queue, semaphore set and shared
+// memory segment whose owner or creator is uid.
+func removeSysVIPC(uid uint32) {
+	for _, t := range sysvTables {
+		for _, id := range ipcIDs(t.path, t.idCol, uid) {
+			t.rm(id)
+		}
+	}
+}
+
+// ipcIDs is the ids of the rows of a /proc/sysvipc table whose uid or
+// cuid is uid; an unreadable table has none.
+func ipcIDs(path, idCol string, uid uint32) []int {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() {
+		return nil
+	}
+	idc, uidc, cuidc := -1, -1, -1
+	for i, h := range strings.Fields(sc.Text()) {
+		switch h {
+		case idCol:
+			idc = i
+		case "uid":
+			uidc = i
+		case "cuid":
+			cuidc = i
+		}
+	}
+	if idc < 0 || uidc < 0 || cuidc < 0 {
+		return nil
+	}
+	want := strconv.FormatUint(uint64(uid), 10)
+	var ids []int
+	for sc.Scan() {
+		fs := strings.Fields(sc.Text())
+		if len(fs) <= idc || len(fs) <= uidc || len(fs) <= cuidc {
+			continue
+		}
+		if fs[uidc] != want && fs[cuidc] != want {
+			continue
+		}
+		if id, err := strconv.Atoi(fs[idc]); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // ClearKeys runs the sweeper as the runner and confirms the result from

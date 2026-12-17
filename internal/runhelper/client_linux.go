@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"sync"
 	"time"
@@ -22,6 +23,9 @@ import (
 
 // ErrClosed is a connection to the helper that has ended.
 var ErrClosed = errors.New("the run helper's connection has ended")
+
+// connectWait bounds a whole connect (chosen; not in the spec).
+const connectWait = 10 * time.Second
 
 // Client is the connector's connection to its helper.
 type Client struct {
@@ -49,15 +53,26 @@ func Connect(ctx context.Context, n string) (*Client, error) {
 
 // ConnectTo is Connect for a given socket path and group.
 func ConnectTo(ctx context.Context, path string, gid uint32) (*Client, error) {
+	// The whole connect (the retries of a full queue included) takes at
+	// most connectWait, not that for the dial and again for the answer.
+	ctx, cancel := context.WithTimeout(ctx, connectWait)
+	defer cancel()
 	uc, err := channel.DialRootSocket(ctx, path, gid)
 	if err != nil {
 		return nil, err
 	}
+	return newClient(ctx, uc)
+}
+
+// newClient starts the reader on a connection and waits for the helper's
+// word on both slots; it lets the connection go when it gives up.
+func newClient(ctx context.Context, uc *net.UnixConn) (*Client, error) {
 	c := &Client{conn: NewConn(uc), runs: map[string]chan Message{}, slots: map[int]string{}, nslots: make(chan struct{}), done: make(chan struct{})}
 	go c.reader()
 	select {
 	case <-c.nslots:
 	case <-c.done:
+		c.Close() // the reader has ended; the socket is let go
 		c.mu.Lock()
 		w := c.refuse
 		c.mu.Unlock()
@@ -67,10 +82,10 @@ func ConnectTo(ctx context.Context, path string, gid uint32) (*Client, error) {
 		return nil, ErrClosed
 	case <-ctx.Done():
 		c.Close()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, errors.New("the run helper did not answer")
+		}
 		return nil, ctx.Err()
-	case <-time.After(10 * time.Second):
-		c.Close()
-		return nil, errors.New("the run helper did not answer")
 	}
 	return c, nil
 }

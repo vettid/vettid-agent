@@ -86,7 +86,7 @@ func TestCleanerKeepsTheSlotOutWhenAProcessSurvives(t *testing.T) {
 	rounds := 0
 	c.Kill = func(int, uint32) error { rounds++; return nil } // never dies
 	r := c.Run()
-	if len(r) != 1 || r[0] != ReasonProcess || rounds != 2*killRounds { // the scan runs again after the sweeper
+	if len(r) != 1 || r[0] != ReasonProcess || rounds != killRounds { // the sweeper and the second scan are skipped
 		t.Errorf("%v after %d rounds", r, rounds)
 	}
 }
@@ -381,5 +381,60 @@ func TestRetrySlotDoesNotHoldTheLock(t *testing.T) {
 	<-done
 	if h.slots[0].busy || len(h.slots[0].reasons) != 0 {
 		t.Errorf("after: busy %v reasons %v", h.slots[0].busy, h.slots[0].reasons)
+	}
+}
+
+// The key sweeper runs only when no process of the runner is left: one
+// still there could add keys behind it.
+func TestCleanerSweeperWaitsForTheProcessesToEnd(t *testing.T) {
+	c := testCleaner(t, uint32(os.Getuid()))
+	c.Proc = fakeProc(t, map[int]string{4242: fmt.Sprintf("%d\t%d\t%d\t%d", c.UID, c.UID, c.UID, c.UID)})
+	swept := 0
+	c.Keys = func() bool { swept++; return true }
+	r := c.Run()
+	if len(r) != 1 || r[0] != ReasonProcess || swept != 0 {
+		t.Errorf("reasons %v, sweeper runs %d", r, swept)
+	}
+}
+
+// An unexpected error with the message queues is "not confirmed".
+func TestCleanerMqueueErrorsAreNotConfirmed(t *testing.T) {
+	c := testCleaner(t, uint32(os.Getuid()))
+	f := filepath.Join(t.TempDir(), "notadir")
+	_ = os.WriteFile(f, nil, 0o600)
+	c.Mqueue = f // reading it as a folder fails with ENOTDIR
+	if c.ipcAndQueues() {
+		t.Error("an unreadable queue folder was taken as clean")
+	}
+	if os.Getuid() == 0 {
+		return
+	}
+	c = testCleaner(t, uint32(os.Getuid()))
+	_ = os.WriteFile(filepath.Join(c.Mqueue, "q"), nil, 0o600)
+	_ = os.Chmod(c.Mqueue, 0o500) // the unlink fails
+	t.Cleanup(func() { _ = os.Chmod(c.Mqueue, 0o700) })
+	if c.ipcAndQueues() {
+		t.Error("a queue that could not be removed was taken as clean")
+	}
+}
+
+func TestIPCIDs(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "shm")
+	body := "       key      shmid perms size cpid lpid nattch uid gid cuid cgid\n" +
+		"         0          5   600 4096 1 1 0 1000 1000 1000 1000\n" +
+		"         0          6   600 4096 1 1 0 0 0 1000 1000\n" +
+		"         0          7   600 4096 1 1 0 0 0 0 0\n" +
+		"         0          8   600 4096 1 1 0 1000 1000 0 0\n" +
+		"         0          x   600 4096 1 1 0 1000 1000 0 0\n" +
+		"         0\n"
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := ipcIDs(p, "shmid", 1000)
+	if len(got) != 3 || got[0] != 5 || got[1] != 6 || got[2] != 8 {
+		t.Errorf("ids %v", got)
+	}
+	if ipcIDs(p, "msqid", 1000) != nil || ipcIDs(p+"x", "shmid", 1000) != nil {
+		t.Error("a wrong column or a missing table gave ids")
 	}
 }

@@ -130,8 +130,14 @@ func parseRights(oob []byte) ([]*os.File, error) {
 // Read itself returns them for any type, and ReadChecked refuses them.
 func (c *Conn) Read() (Message, []*os.File, error) {
 	var h [4]byte
-	files, err := c.readPart(h[:], true)
+	// Byte zero alone (AGENT-LINUX-RUNTIME §7): the descriptors that come
+	// with a frame are taken with its first byte and no other.
+	files, err := c.readPart(h[:1], true)
 	if err != nil {
+		return Message{}, nil, err
+	}
+	if _, err := c.readPart(h[1:], false); err != nil {
+		closeAll(files)
 		return Message{}, nil, err
 	}
 	n := uint32(h[0])<<24 | uint32(h[1])<<16 | uint32(h[2])<<8 | uint32(h[3])

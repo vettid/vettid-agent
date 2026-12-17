@@ -198,7 +198,7 @@ func textSlotReason(reason string) string {
 		case runhelper.ReasonJobs:
 			parts = append(parts, "a scheduled job of its run account (cron, at or a user timer) is left")
 		case runhelper.ReasonKeys:
-			parts = append(parts, "a key in the kernel's keyrings of its run account could not be cleared")
+			parts = append(parts, "a key in the kernel's keyrings of its run account could not be cleared (a keyring a run has locked is cleared only by restarting this computer)")
 		case runhelper.ReasonRunDir:
 			parts = append(parts, "the run's folder could not be removed")
 		case runhelper.ReasonCgroup:
