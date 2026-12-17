@@ -9,6 +9,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/leash/request"
+
+	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
 // runNameSchema is the rule for a variable's name (AGENT-PLAN §4.9
@@ -43,7 +45,7 @@ var runWithSecretDef = toolDef{
 		`"field_id":` + fieldIDSchema + `,` +
 		`"argv":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":1,"maxItems":64,` +
 		`"description":"The program and its arguments: argv[0] an absolute path or a bare name; at most 4096 bytes each and 32768 in all."},` +
-		`"cwd":{"type":"string","description":"The working folder, an absolute path the item's folders allow; the run's own folder if absent."},` +
+		`"cwd":{"type":"string","description":"The working folder, an absolute path the item's folders allow, at most 4096 bytes; the run's own folder if absent."},` +
 		`"how":{"type":"string","enum":["env","stdin","file"],"description":"How the value is given to the program."},` +
 		`"name":` + runNameSchema[:len(runNameSchema)-1] + `,"description":"The variable for how env or file; not with stdin."},` +
 		`"env":{"type":"object","maxProperties":32,"propertyNames":` + runNameSchema + `,` +
@@ -167,7 +169,6 @@ func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolO
 
 var (
 	runNameRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,63}$`)
-	itemIDRE  = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 	fieldIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 )
 
@@ -203,7 +204,7 @@ func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 		return RunCall{}, false
 	}
 	c := RunCall{ItemID: *a.ItemID, FieldID: *a.FieldID, How: *a.How, Timeout: DefaultRunTimeout * time.Second}
-	if !itemIDRE.MatchString(c.ItemID) || !fieldIDRE.MatchString(c.FieldID) {
+	if !envelope.ValidULID(c.ItemID) || !fieldIDRE.MatchString(c.FieldID) {
 		return RunCall{}, false
 	}
 	if n := len(*a.Argv); n < 1 || n > request.MaxArgv {

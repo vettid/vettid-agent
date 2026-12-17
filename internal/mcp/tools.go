@@ -92,7 +92,7 @@ func (o *toolOut) wipe() {
 // base32, VAULT-MESSAGING §3); a field id is 1 to 32 letters, digits,
 // `_` or `-` (VAULT-ITEMS).
 const (
-	ulidSchema    = `{"type":"string","pattern":"^[0-9A-HJKMNP-TV-Z]{26}$"}`
+	ulidSchema    = `{"type":"string","pattern":"^[0-7][0-9A-HJKMNP-TV-Z]{25}$"}`
 	fieldIDSchema = `{"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"}`
 	emptySchema   = `{"type":"object","properties":{},"additionalProperties":false}`
 )

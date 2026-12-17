@@ -28,7 +28,7 @@
           "properties": {
             "item_id": {
               "type": "string",
-              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
             },
             "field_id": {
               "type": "string",
@@ -71,7 +71,7 @@
           "properties": {
             "item_id": {
               "type": "string",
-              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
             },
             "field_id": {
               "type": "string",
@@ -89,7 +89,7 @@
             },
             "cwd": {
               "type": "string",
-              "description": "The working folder, an absolute path the item's folders allow; the run's own folder if absent."
+              "description": "The working folder, an absolute path the item's folders allow, at most 4096 bytes; the run's own folder if absent."
             },
             "how": {
               "type": "string",
@@ -148,7 +148,7 @@
           "properties": {
             "item_id": {
               "type": "string",
-              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
             },
             "fields": {
               "type": "array",
@@ -182,7 +182,7 @@
           "properties": {
             "request_id": {
               "type": "string",
-              "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
             }
           },
           "required": [

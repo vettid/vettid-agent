@@ -440,6 +440,8 @@ func TestRunChecksBeforeHook(t *testing.T) {
 	ids := `"item_id":"` + testItem + `","field_id":"pw"`
 	for i, args := range []string{
 		`{"item_id":"not-a-ulid","field_id":"pw","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"8` + testItem[1:] + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
+		`{"item_id":"Z` + testItem[1:] + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
 		`{"item_id":"` + strings.ToLower(testItem) + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
 		`{"item_id":"` + testItem + `","field_id":"a b","argv":["git"],"how":"stdin"}`,
 		`{"item_id":"` + testItem + `","field_id":"` + strings.Repeat("f", 33) + `","argv":["git"],"how":"stdin"}`,
@@ -465,12 +467,13 @@ func TestRunChecksBeforeHook(t *testing.T) {
 	for i, args := range []string{
 		`{` + ids + `,"argv":["git"],"how":"env","name":"` + strings.Repeat("N", 64) + `"}`,
 		`{` + ids + `,"argv":["git"],"how":"file","name":"_","cwd":"/` + strings.Repeat("c", 4095) + `"}`,
+		`{"item_id":"7` + testItem[1:] + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
 	} {
 		if sc, isErr := s.toolCall(100+i, ToolRunWithSecret, args); isErr {
 			t.Errorf("%.100s: %v", args, sc)
 		}
 	}
-	if got := seen(); !slices.Equal(got, []string{"hook", "run", "hook", "run"}) {
+	if got := seen(); !slices.Equal(got, []string{"hook", "run", "hook", "run", "hook", "run"}) {
 		t.Errorf("order %v, want the hook before Runs, each call", got)
 	}
 }
