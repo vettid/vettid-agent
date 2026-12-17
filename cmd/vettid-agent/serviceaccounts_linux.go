@@ -79,6 +79,8 @@ func textRunsRefused(err error) string {
 		why = "an account of this pairing, or the member's, has more than one name or more than one entry"
 	case channel.ReasonServiceGroups:
 		why = "the connector holds a group other than its own"
+	case channel.ReasonMemberGroup:
+		why = "the member's group for this pairing lists another account, or is another account's primary group"
 	case channel.ReasonConnectorGroup:
 		why = "the connector's own group has members, or is another account's primary group"
 	default:

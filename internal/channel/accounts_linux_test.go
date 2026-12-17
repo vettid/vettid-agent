@@ -208,6 +208,26 @@ func TestAccountsRefusals(t *testing.T) {
 		{"a runner's group is gone", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
 			b.replace(&b.passwd, r2, r2+":x:992:993::/:/usr/sbin/nologin")
 		}, ReasonRunnerGroupShared},
+		{"a runner's primary group is not the group of its own name", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.replace(&b.group, r1+":", r1+":x:5001:")
+			b.group = append(b.group, "spare:x:991:")
+		}, ReasonAccountMissing},
+		{"a runner has no group of its own name", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.replace(&b.group, r2+":", "other2:x:992:")
+		}, ReasonAccountMissing},
+		{"the member group lists another account", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, "bob:x:1002:1002::/home/bob:/bin/bash")
+			b.replace(&b.group, mg+":", mg+":x:1500:alice,bob")
+		}, ReasonMemberGroup},
+		{"the member group lists only another account", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.replace(&b.group, mg+":", mg+":x:1500:bob")
+		}, ReasonMemberGroup},
+		{"the member group is another user's primary group", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.passwd = append(b.passwd, "bob:x:1002:1500::/home/bob:/bin/bash")
+		}, ReasonMemberGroup},
+		{"a second name for the member group's gid lists another account", func(b *dbBuilder, _ *ServiceConfig, _ *uint32) {
+			b.group = append(b.group, "again:x:1500:bob")
+		}, ReasonMemberGroup},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, cfg, own := newDB(n), goodCfg(), uint32(990)
@@ -237,6 +257,9 @@ func TestParseAccountDB(t *testing.T) {
 		{" root:x:0:0::/root:/bin/sh\n", ""}, {"root :x:0:0::/root:/bin/sh\n", ""},
 		{"", " adm:x:4:\n"}, {"", "adm :x:4:\n"}, {"", "adm:x:4:a, b\n"}, {"", "adm:x:4:a ,b\n"}, {"", "adm:x:4: a\n"},
 		{":x:0:0::/:/bin/sh\n", ""}, {"", ":x:4:\n"},
+		// A NUL byte anywhere in a line: C readers stop there.
+		{"root:x:0:0::/root:/bin/sh\x00:evil\n", ""}, {"ro\x00ot:x:0:0::/root:/bin/sh\n", ""},
+		{"", "adm:x:4:a\x00,b\n"}, {"", "adm:x:4:a\n\x00\n"},
 	} {
 		if _, err := parseAccountDB(strings.NewReader(bad[0]), strings.NewReader(bad[1])); err == nil {
 			t.Errorf("%q accepted", bad)

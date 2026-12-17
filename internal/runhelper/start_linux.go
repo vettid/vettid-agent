@@ -1,0 +1,194 @@
+//go:build linux
+
+package runhelper
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// The helper's exit codes at its start, read from systemd by the elevated
+// status (chosen; not in the spec).
+const (
+	ExitConfig   = 120 // the configuration file is missing or fails its check
+	ExitAccounts = 121 // the accounts are not kept apart
+	ExitSocket   = 122 // the socket systemd passed is not the helper's
+	ExitRunRoot  = 123 // the run root is not as install makes it, or its tmpfs is not there
+	ExitCgroup   = 124 // the helper's cgroup can't be set up
+	ExitProgram  = 125 // the helper's program is not in a root-owned place
+	ExitCore     = 126 // the core handler is one the helper refuses
+	ExitNotUnit  = 127 // not started by its socket
+	ExitKernel   = 128 // the kernel is older than 5.14
+)
+
+// kernelGate refuses a kernel older than 5.14 or one whose release can't
+// be read.
+func kernelGate() error {
+	if !kernelAtLeastStrict(5, 14) {
+		return errors.New("the kernel is older than 5.14 or its release is not readable")
+	}
+	return nil
+}
+
+// Start is the helper's own start (AGENT-LINUX-RUNTIME §6): it checks its
+// socket, reads its root-owned configuration, checks the accounts as the
+// service does, the program it will start the launcher from, the core
+// handler, the run root and its cgroup, and returns the helper and the
+// listener. The int is the exit code when the error is not nil.
+func Start(name string, log *slog.Logger) (*Helper, *net.UnixListener, int, error) {
+	l, err := channel.ActivatedUnixListener(SocketPath(name))
+	if err != nil {
+		if errors.Is(err, channel.ErrNotActivated) {
+			return nil, nil, ExitNotUnit, err
+		}
+		return nil, nil, ExitSocket, err
+	}
+	fail := func(code int, err error) (*Helper, *net.UnixListener, int, error) {
+		l.Close()
+		return nil, nil, code, err
+	}
+	cfg, err := channel.ReadServiceConfig(name)
+	if err != nil {
+		return fail(ExitConfig, err)
+	}
+	return startWith(name, l, cfg, log)
+}
+
+// startWith is Start from the point the configuration is read.
+func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log *slog.Logger) (*Helper, *net.UnixListener, int, error) {
+	// From here the connector's uid is known: a start that fails is
+	// answered to the connection that started it (NotReady) before the
+	// helper exits with the code, so the connector refuses at once and
+	// does not wait for a helper that is not coming.
+	notReady := func(code int, word string, err error) (*Helper, *net.UnixListener, int, error) {
+		return nil, nil, code, &NotReady{L: l, UID: cfg.ConnectorUID, Code: word, Err: err}
+	}
+	// The helper needs cgroup.kill (Linux 5.14): without it a run that
+	// ignores SIGTERM could not be ended as a whole, and the run path needs
+	// faccessat2 (5.8) too. An older or unreadable release is refused (the
+	// version is read strictly), and the key baseline of the sweeper's
+	// confirmation was measured on kernels of this age (chosen; not in the
+	// spec).
+	if err := kernelGate(); err != nil {
+		return notReady(ExitKernel, CodeHelperNotReady, err)
+	}
+	if err := channel.CheckAccountsFor(name, cfg); err != nil {
+		return notReady(ExitAccounts, CodeHelperNotReady, err)
+	}
+	var gids [2]uint32
+	for i := range gids {
+		u, err := user.LookupId(strconv.FormatUint(uint64(cfg.RunnerUIDs[i]), 10))
+		if err != nil {
+			return notReady(ExitAccounts, CodeHelperNotReady, err)
+		}
+		g, err := strconv.ParseUint(u.Gid, 10, 32)
+		if err != nil || g == 0 {
+			return notReady(ExitAccounts, CodeHelperNotReady, errors.New("a runner's group is not usable"))
+		}
+		gids[i] = uint32(g)
+	}
+	// An empty home in the account database means the member has no home
+	// folder: there is nothing to protect, and the launcher's check of it
+	// is not made (a home that is named is always checked).
+	memberHome, err := channel.HomeOf(cfg.MemberUID)
+	if err != nil {
+		return notReady(ExitAccounts, CodeHelperNotReady, err)
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		err = checkProgram(exe)
+	}
+	if err != nil {
+		return notReady(ExitProgram, CodeHelperNotReady, err)
+	}
+	read := func() (string, error) {
+		b, err := os.ReadFile("/proc/sys/kernel/core_pattern")
+		return string(b), err
+	}
+	if p, err := read(); err != nil || CheckCorePattern(p) != nil {
+		return notReady(ExitCore, CodeCoreHandler, errors.New("the core handler is one the helper refuses"))
+	}
+	root, err := OpenRunRoot(RunRootPath(name))
+	if err != nil {
+		return notReady(ExitRunRoot, CodeHelperNotReady, err)
+	}
+	cg, err := OpenCgroups("/sys/fs/cgroup")
+	if err != nil {
+		root.Close()
+		return notReady(ExitCgroup, CodeHelperNotReady, err)
+	}
+	h := New(Config{
+		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
+		LauncherPath: exe, Admin: GroupCheck, CorePattern: read, Log: log,
+		Cleaners: [2]*Cleaner{
+			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),
+			NewCleaner(cfg.RunnerUIDs[1], gids[1], channel.RunnerUser(name, 2), exe),
+		},
+	})
+	return h, l, 0, nil
+}
+
+// checkProgram checks the program the launcher is started from: a regular
+// file owned by root with no group or other write, in folders only root
+// can change (§6, "Its own start").
+func checkProgram(exe string) error {
+	if err := channel.CheckRootFolders(filepath.Dir(exe)); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(exe, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != 0 || st.Mode&0o022 != 0 {
+		return fmt.Errorf("the helper's program is not a root-owned file others can't change")
+	}
+	return nil
+}
+
+// NotReady is the error of a start that failed after the configuration was
+// read. The listener is still open: Answer serves the one connection that
+// started the helper with the refusal, so the connector does not wait
+// (chosen; not in the spec: §6 has the helper exit; the exit code is the
+// same).
+type NotReady struct {
+	L    *net.UnixListener
+	UID  uint32 // the connector's uid
+	Code string // the refusal's word, for the connector
+	Err  error
+}
+
+func (e *NotReady) Error() string { return e.Err.Error() }
+func (e *NotReady) Unwrap() error { return e.Err }
+
+// Answer waits a few seconds for the connection that started the helper,
+// sends an `error` message with the word if the peer is the connector, and
+// closes the listener. Anyone else is closed on, unanswered.
+func (e *NotReady) Answer() {
+	defer e.L.Close()
+	for i := 0; i < 3; i++ {
+		_ = e.L.SetDeadline(time.Now().Add(2 * time.Second))
+		c, err := e.L.AcceptUnix()
+		if err != nil {
+			return
+		}
+		conn := NewConn(c)
+		if cred, err := conn.PeerCred(); err == nil && cred.Uid == e.UID {
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			_ = conn.Send(Message{Type: TypeError, Code: CodeWord(e.Code)})
+			conn.Close()
+			return
+		}
+		conn.Close()
+	}
+}
