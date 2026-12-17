@@ -56,6 +56,11 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 	first := lines[0]
 	found := map[string]byte{}
 	for _, l := range lines[1:] {
+		// An indented line is a detail of the line before it (systemd 259
+		// lists the libraries it found under "libraries").
+		if len(l) > 0 && (l[0] == ' ' || l[0] == '\t') && strings.TrimSpace(l) != "" {
+			continue
+		}
 		if len(l) < 2 || (l[0] != '+' && l[0] != '-') {
 			return TPMUnreadable
 		}

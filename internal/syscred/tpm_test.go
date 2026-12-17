@@ -34,6 +34,8 @@ func TestClassifyHasTPM2(t *testing.T) {
 		{"driver, no firmware, no system", "partial\n-firmware\n+driver\n-system\n+subsystem\n+libraries\n", 5, TPMNoSystem},
 		{"firmware, no driver", "partial\n+firmware\n-driver\n+system\n+subsystem\n+libraries\n", 2, TPMUnusable},
 		{"all found but the device", "partial\n+firmware\n+driver\n+system\n-subsystem\n+libraries\n", 16, TPMUnusable},
+		{"measured: Ubuntu 26.04, systemd 259, a VM with no TPM, with the libraries' names", "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n  +libtss2-esys.so.0\n  +libtss2-rc.so.0\n  +libtss2-mu.so.0\n", 3, TPMNone},
+		{"measured: Ubuntu 24.04, systemd 255, the kernel's vtpm proxy with swtpm", "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n", 1, TPMTrial},
 		{"partial, no firmware and no driver", "partial\n-firmware\n-driver\n", 3, TPMNone},
 		{"measured: Ubuntu 24.04, systemd 255, a VM with no TPM", "partial\n-firmware\n-driver\n+system\n+subsystem\n-libraries\n", 19, TPMNone},
 		{"partial, exit 0", "partial\n+firmware\n+driver\n-libraries\n+system\n", 0, TPMUnreadable},

@@ -245,7 +245,7 @@ func TestRootKeyHostKeyPath(t *testing.T) {
 		}
 	}
 	before := mustRead(t, e.credPath())
-	old := filepath.Join(t.TempDir(), "old-link")
+	old := filepath.Join(e.cfgDir, "old-link") // the same file system
 	if err := os.Link(e.credPath(), old); err != nil {
 		t.Fatal(err)
 	}
