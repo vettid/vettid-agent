@@ -515,6 +515,10 @@ func (st *starter) refused(e *Error) {
 	if cerr != nil {
 		e.Pending = true
 		e.Err = errors.Join(e.Err, cerr)
+		// The retry keeps only what the cleanup reads: not the start's
+		// own fields (Output, AfterLogon, the value, the password), which
+		// would otherwise live on as long as the Error.
+		st.s = Spec{Slot: st.s.Slot, Folders: st.s.Folders, Record: st.s.Record, Log: st.s.Log}
 		e.retry = func() error {
 			err := st.cleanup()
 			carry()
@@ -1056,10 +1060,10 @@ func (st *starter) cleanup() error {
 		st.pipes.close()
 	}
 	// Outputs given to Spec.Output: closed so the caller's reads end.
-	// os.File.Close waits for a read in progress, which ends only when
-	// the program's side of the pipe is gone: with the job's end
-	// confirmed it is, and the close is done here; otherwise it is done
-	// in a goroutine, so the cleanup never waits on it.
+	// On Windows, os.File.Close on a pipe cancels a read in progress
+	// (CancelIoEx) and then waits for that read to return. With the
+	// job's end confirmed the close is done here; otherwise it is done
+	// in a goroutine, so the cleanup never waits on a reader.
 	for _, f := range []**os.File{&st.outF, &st.errF} {
 		if *f == nil {
 			continue

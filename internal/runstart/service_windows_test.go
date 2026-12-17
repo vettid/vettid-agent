@@ -328,6 +328,9 @@ type scenario struct {
 	// pipe holds, before it reads its standard input; the outputs are
 	// then read from Spec.Output.
 	WriteFirst bool `json:"write_first,omitempty"`
+	// GiveOutput sets Spec.Output, whose readers must end once a refused
+	// start's cleanup closes the outputs it gave.
+	GiveOutput bool `json:"give_output,omitempty"`
 }
 
 // outcome is what Start (and the run's end) gave for a scenario.
@@ -367,6 +370,10 @@ type outcome struct {
 	// SentinelInheritable says the sentinel's handle was inheritable in
 	// the service through the start.
 	SentinelInheritable bool `json:"sentinel_inheritable,omitempty"`
+	// OutputGiven says Spec.Output was called; OutputsEnded that both of
+	// its readers ended after a refused start.
+	OutputGiven  bool `json:"output_given,omitempty"`
+	OutputsEnded bool `json:"outputs_ended,omitempty"`
 }
 
 // recHeld wraps the held folder: it counts the closes, and its link read
@@ -411,7 +418,7 @@ var scenarios = []scenario{
 	{Name: "held-launcher", HoldLauncher: true},
 	{Name: "resume-0", Resume: "0"},
 	{Name: "resume-2", Resume: "2"},
-	{Name: "resume-err", Resume: "err"},
+	{Name: "resume-err", Resume: "err", GiveOutput: true},
 	{Name: "ctime-fail", CtimeFail: true},
 	{Name: "disable-fail", DisableFail: true},
 	{Name: "sentinel", Hooks: "sentinel", Sentinel: true},
@@ -618,11 +625,19 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	}
 	readOut, readErr := make(chan []byte, 1), make(chan []byte, 1)
 	if sc.WriteFirst {
-		env = append(env, writeFirstEnv+"=1")
-		spec.Env = env
+		spec.Env = append(spec.Env, writeFirstEnv+"=1")
 		spec.Output = func(stdout, stderr *os.File) {
 			go func() { b, _ := io.ReadAll(io.LimitReader(stdout, 1<<20)); readOut <- b }()
 			go func() { b, _ := io.ReadAll(io.LimitReader(stderr, 1<<16)); readErr <- b }()
+		}
+	}
+	given := make(chan struct{}, 2)
+	if sc.GiveOutput {
+		spec.Output = func(stdout, stderr *os.File) {
+			o.OutputGiven = true
+			for _, f := range []*os.File{stdout, stderr} {
+				go func() { _, _ = io.Copy(io.Discard, f); given <- struct{}{} }()
+			}
 		}
 	}
 	r, err := Start(spec)
@@ -649,6 +664,17 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		}
 		o.Err = err.Error()
 		o.StationClean = stationClean("")
+		if o.OutputGiven {
+			// The starter closed the outputs it gave: both readers end.
+			o.OutputsEnded = true
+			for range 2 {
+				select {
+				case <-given:
+				case <-time.After(10 * time.Second):
+					o.OutputsEnded = false
+				}
+			}
+		}
 		return o
 	}
 	o.EntryName, o.GoneAfter = r.EntryName, r.GoneAfter.String()
@@ -1037,6 +1063,10 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		if sc.Name == "resume-err" && (!o.HeldAtResume || o.Closes != 1 || !o.Link || o.Tag != 0x1234) {
 			t.Errorf("held at the resume %v, closes %d, link %v %#x; want held, closed once, the link read carried",
 				o.HeldAtResume, o.Closes, o.Link, o.Tag)
+		}
+		if sc.GiveOutput && (!o.OutputGiven || !o.OutputsEnded) {
+			t.Errorf("outputs given %v, readers ended %v; want both: the refused start closes what it gave",
+				o.OutputGiven, o.OutputsEnded)
 		}
 		return
 	case "resume-2":

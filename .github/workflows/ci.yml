@@ -344,7 +344,7 @@ jobs:
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password TestStartInService/held-launcher \
                    TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
-                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestStartInService/outlive TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
+                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestStartInService/outlive TestStartInService/stdin-after-output TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
                    TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason TestPasswordClearedAtTheLogon; do

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -321,8 +322,12 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 		}
 		return o
 	}
-	defer r.Stdout.Close()
-	defer r.Stderr.Close()
+	// Each output has one close, shared by the end of this function and
+	// a reader cut off below.
+	closeOut := sync.OnceFunc(func() { r.Stdout.Close() })
+	closeErr := sync.OnceFunc(func() { r.Stderr.Close() })
+	defer closeOut()
+	defer closeErr()
 	o.Started = true
 	if err := pr.lease.Started(r); err != nil {
 		ss.log.Warn("a run's start could not be marked", "slot", slot, "err", err)
@@ -340,8 +345,8 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	o.Err = derr
 	// The two waits run one after the other, so the second has had the
 	// first's time too: neither waits less than readerWait.
-	rd := awaitOutput(readOut, func() { r.Stdout.Close() }, readerWait)
-	re := awaitOutput(readErr, func() { r.Stderr.Close() }, readerWait)
+	rd := awaitOutput(readOut, closeOut, readerWait)
+	re := awaitOutput(readErr, closeErr, readerWait)
 	// Cleared whatever happens below (answerOutput clears them too).
 	defer clear(rd.b)
 	defer clear(re.b)
