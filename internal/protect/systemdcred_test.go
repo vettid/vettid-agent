@@ -19,7 +19,7 @@ func credKey(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
 // credDir is a credentials folder with pairing n's credential in it.
 func credDir(t *testing.T, n string, key []byte) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := tmp700(t)
 	if err := os.WriteFile(filepath.Join(dir, CredentialName(n)), key, 0o400); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestSystemdCredRefusals(t *testing.T) {
 	}
 	in := func(content []byte, mode os.FileMode) func(*testing.T) (string, string) {
 		return func(t *testing.T) (string, string) {
-			dir := t.TempDir()
+			dir := tmp700(t)
 			f := filepath.Join(dir, CredentialName("work"))
 			if err := os.WriteFile(f, content, mode); err != nil {
 				t.Fatal(err)
@@ -86,15 +86,15 @@ func TestSystemdCredRefusals(t *testing.T) {
 		{"empty", in(nil, 0o400), "not 32 bytes", false},
 		{"readable by others", in(good, 0o644), "read by other accounts", false},
 		{"group readable", in(good, 0o440), "read by other accounts", false},
-		{"no file", func(t *testing.T) (string, string) { return "work", t.TempDir() }, "no file", true},
-		{"no folder", func(t *testing.T) (string, string) { return "work", filepath.Join(t.TempDir(), "gone") }, "folder is missing", true},
+		{"no file", func(t *testing.T) (string, string) { return "work", tmp700(t) }, "no file", true},
+		{"no folder", func(t *testing.T) (string, string) { return "work", filepath.Join(tmp700(t), "gone") }, "folder is missing", true},
 		{"no variable", func(t *testing.T) (string, string) { return "work", "" }, "no credentials folder", true},
 		{"relative folder", func(t *testing.T) (string, string) { return "work", "creds" }, "absolute, clean", false},
-		{"unclean folder", func(t *testing.T) (string, string) { return "work", t.TempDir() + "/../x" }, "absolute, clean", false},
+		{"unclean folder", func(t *testing.T) (string, string) { return "work", tmp700(t) + "/../x" }, "absolute, clean", false},
 		{"another pairing's name", func(t *testing.T) (string, string) { return "other", credDir(t, "work", good) }, "no file", true},
-		{"a bad pairing name", func(t *testing.T) (string, string) { return "../x", t.TempDir() }, "not valid", false},
+		{"a bad pairing name", func(t *testing.T) (string, string) { return "../x", tmp700(t) }, "not valid", false},
 		{"only the sealed file", func(t *testing.T) (string, string) {
-			d := t.TempDir()
+			d := tmp700(t)
 			if err := os.WriteFile(filepath.Join(d, "data-key.cred"), good, 0o400); err != nil {
 				t.Fatal(err)
 			}
@@ -104,8 +104,8 @@ func TestSystemdCredRefusals(t *testing.T) {
 			return "work", d
 		}, "no file", true},
 		{"a link to a good file", func(t *testing.T) (string, string) {
-			d := t.TempDir()
-			real := filepath.Join(t.TempDir(), "real")
+			d := tmp700(t)
+			real := filepath.Join(tmp700(t), "real")
 			if err := os.WriteFile(real, good, 0o400); err != nil {
 				t.Fatal(err)
 			}
@@ -116,14 +116,14 @@ func TestSystemdCredRefusals(t *testing.T) {
 		}, "is a link", false},
 		{"a link to the folder", func(t *testing.T) (string, string) {
 			d := credDir(t, "work", good)
-			l := filepath.Join(t.TempDir(), "l")
+			l := filepath.Join(tmp700(t), "l")
 			if err := os.Symlink(d, l); err != nil {
 				t.Fatal(err)
 			}
 			return "work", l
 		}, "can't be opened as a folder", false},
 		{"a folder instead of a file", func(t *testing.T) (string, string) {
-			d := t.TempDir()
+			d := tmp700(t)
 			if err := os.Mkdir(filepath.Join(d, CredentialName("work")), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -131,13 +131,13 @@ func TestSystemdCredRefusals(t *testing.T) {
 		}, "", false},
 		{"two links", func(t *testing.T) (string, string) {
 			d := credDir(t, "work", good)
-			if err := os.Link(filepath.Join(d, CredentialName("work")), filepath.Join(t.TempDir(), "x")); err != nil {
+			if err := os.Link(filepath.Join(d, CredentialName("work")), filepath.Join(tmp700(t), "x")); err != nil {
 				t.Skip("no hard links here")
 			}
 			return "work", d
 		}, "more than one link", false},
 		{"a FIFO", func(t *testing.T) (string, string) {
-			d := t.TempDir()
+			d := tmp700(t)
 			if err := syscall.Mkfifo(filepath.Join(d, CredentialName("work")), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -190,7 +190,7 @@ func TestSystemdCredTakesNothingElse(t *testing.T) {
 func TestSystemdCredWithTheStore(t *testing.T) {
 	dir := credDir(t, "work", credKey(9))
 	p := credProtector("work", dir)
-	s, err := state.Open(filepath.Join(t.TempDir(), "s"))
+	s, err := state.Open(filepath.Join(tmp700(t), "s"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestSystemdCredWithTheStore(t *testing.T) {
 	}
 	// Another protector's file under this resolver.
 	other := state.Protector(NewPassphraseForTest(t))
-	s2, err := state.Open(filepath.Join(t.TempDir(), "s2"))
+	s2, err := state.Open(filepath.Join(tmp700(t), "s2"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,4 +238,16 @@ func NewPassphraseForTest(t *testing.T) *Passphrase {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// tmp700 is a new folder only its owner can use, as systemd makes the
+// credentials folder (a test's own folder may be group-writable under a
+// umask of 002).
+func tmp700(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

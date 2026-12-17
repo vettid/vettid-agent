@@ -22,7 +22,7 @@ import (
 // pairing "work"'s key, and the environment that names it.
 func credentialsFolder(t *testing.T, key []byte) string {
 	t.Helper()
-	d := t.TempDir()
+	d := tmp700(t)
 	if err := os.WriteFile(filepath.Join(d, protect.CredentialName("work")), key, 0o400); err != nil {
 		t.Fatal(err)
 	}
@@ -68,10 +68,10 @@ func TestProductionKeySeamWithoutAGoodKey(t *testing.T) {
 		"no folder": func(t *testing.T) { t.Setenv("CREDENTIALS_DIRECTORY", "") },
 		"31 bytes":  func(t *testing.T) { credentialsFolder(t, key32(1)[:31]) },
 		"33 bytes":  func(t *testing.T) { credentialsFolder(t, append(key32(1), 1)) },
-		"no file":   func(t *testing.T) { t.Setenv("CREDENTIALS_DIRECTORY", t.TempDir()) },
+		"no file":   func(t *testing.T) { t.Setenv("CREDENTIALS_DIRECTORY", tmp700(t)) },
 		"a link": func(t *testing.T) {
-			d := t.TempDir()
-			real := filepath.Join(t.TempDir(), "k")
+			d := tmp700(t)
+			real := filepath.Join(tmp700(t), "k")
 			os.WriteFile(real, key32(1), 0o400)
 			os.Symlink(real, filepath.Join(d, protect.CredentialName("work")))
 			t.Setenv("CREDENTIALS_DIRECTORY", d)
@@ -93,7 +93,7 @@ func TestProductionKeySeamWithoutAGoodKey(t *testing.T) {
 // A service whose key can't be read refuses to run, before it takes the
 // channel or opens the state, with its own exit code.
 func TestServeLinuxRefusesWithoutTheKey(t *testing.T) {
-	t.Setenv("CREDENTIALS_DIRECTORY", t.TempDir())
+	t.Setenv("CREDENTIALS_DIRECTORY", tmp700(t))
 	f := newLinuxFixture(t)
 	f.parts.key = serviceKey
 	if code := f.wait(f.run(context.Background())); code != int(codeKey) {
@@ -102,7 +102,7 @@ func TestServeLinuxRefusesWithoutTheKey(t *testing.T) {
 	if f.listened != 0 {
 		t.Error("the channel was taken")
 	}
-	if !strings.Contains(f.log.String(), "code=113") || strings.Contains(f.log.String(), t.TempDir()) {
+	if !strings.Contains(f.log.String(), "code=113") || strings.Contains(f.log.String(), tmp700(t)) {
 		t.Errorf("log %q", f.log.String())
 	}
 }
@@ -210,4 +210,16 @@ func TestParseRefusalCredentials(t *testing.T) {
 	if parseRefusal("ActiveState=failed\nResult=exit-code\nExecMainStatus=1\n") != nil {
 		t.Error("an exit code of no meaning")
 	}
+}
+
+// tmp700 is a new folder only its owner can use, as systemd makes the
+// credentials folder (a test's own folder may be group-writable under a
+// umask of 002).
+func tmp700(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

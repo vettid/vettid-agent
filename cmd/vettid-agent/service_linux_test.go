@@ -444,7 +444,7 @@ func TestParseRefusal(t *testing.T) {
 	}
 	for _, out := range []string{
 		"ActiveState=activating\nSubState=start\nResult=exit-code\nExecMainStatus=110\n",
-		failed("1"), failed("109"), failed("113"), failed("x"),
+		failed("1"), failed("109"), failed("114"), failed("242"), failed("x"),
 		"ActiveState=active\nResult=success\nExecMainStatus=110\n",
 		"ActiveState=failed\nResult=signal\nExecMainStatus=110\n",
 		"ActiveState=inactive\nResult=exit-code\nExecMainStatus=110\n",
