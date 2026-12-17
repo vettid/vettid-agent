@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -340,10 +342,15 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	// first's time too: neither waits less than readerWait.
 	rd := awaitOutput(readOut, func() { r.Stdout.Close() }, readerWait)
 	re := awaitOutput(readErr, func() { r.Stderr.Close() }, readerWait)
+	// Cleared whatever happens below (answerOutput clears them too).
+	defer clear(rd.b)
+	defer clear(re.b)
 	// A stream is all the program wrote only when it was read to its end
 	// and the program exited by itself: a killed program may have been
 	// mid-write.
-	whole := o.Exited && !o.TimedOut && !o.Stopped
+	// Nothing of the run was left for the end to kill: no child still
+	// writing got a clean end of file from it.
+	whole := o.Exited && !o.TimedOut && !o.Stopped && res.JobEmpty
 	var nOut, nErr int
 	var cutOut, cutErr bool
 	o.Output, nOut, cutOut = answerOutput(fl.Redact, rd.b, whole && !rd.truncated)
@@ -358,43 +365,103 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 const maxAnswerOutput = 64 << 10
 
 // answerOutput is what a run's answer holds of one stream read (raw, at
-// most maxRunOutput; complete says it is all the program wrote):
-//  1. redacted with set over all of it;
-//  2. as UTF-8, each invalid byte replaced with U+FFFD, and redacted
-//     again (a replacement can complete a value that holds U+FFFD);
-//  3. when not complete, the longest end that could be the start of an
-//     occurrence (redact.Set.PartialTail) withheld;
-//  4. cut at a character's end to at most maxAnswerOutput bytes.
+// most maxRunOutput; complete says it is all the program wrote). Each
+// position is a position in raw:
+//  1. the whole occurrences of set's forms in raw as read, and in raw
+//     as UTF-8 (each invalid byte replaced with U+FFFD, which can
+//     complete a value that holds U+FFFD), each widened to whole
+//     characters of raw, and those that overlap joined: each is one
+//     mark, counted once;
+//  2. when not complete, the start of what is unresolved at the end:
+//     the earliest of a UTF-8 sequence raw ends before finishing, and the
+//     longest end that could begin an occurrence (redact.Set.PartialTail)
+//     of raw, or of the converted text before that sequence, moved back
+//     to a character's start. Plain bytes
+//     from it on are withheld; marks are kept wherever they are;
+//  3. the plain bytes between marks as UTF-8, the marks as redact.Mark,
+//     and the whole cut at a character's end to at most maxAnswerOutput
+//     bytes. Marks are not scanned again.
 //
-// It says how many occurrences were replaced, and whether what it returns
-// is short of all the program wrote (not complete, or cut). raw, and every buffer between, is cleared: they may
-// hold the value.
+// It says how many marks it gave, and whether what it returns is short
+// of all the program wrote (not complete, or cut). raw, and every buffer
+// between, sized exactly, is cleared: they may hold the value.
 func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool) {
-	red, n := set.RedactCount(raw)
-	valid := make([]byte, 0, len(red))
-	for i := 0; i < len(red); {
-		c, size := utf8.DecodeRune(red[i:])
-		if c == utf8.RuneError && size == 1 {
-			valid = utf8.AppendRune(valid, utf8.RuneError)
-		} else {
-			valid = append(valid, red[i:i+size]...)
-		}
-		i += size
-	}
-	if n > 0 {
-		clear(red)
-	}
-	clear(raw)
-	text, n2 := set.RedactCount(valid)
-	if n2 > 0 {
-		clear(valid)
-	}
+	defer clear(raw)
 	// Not all the program wrote: said truncated, whatever is withheld.
 	cut := !complete
-	end := len(text)
-	if !complete {
-		end -= set.PartialTail(text)
+	rm := newRuneMap(raw)
+	defer rm.clear()
+	// A capture that is UTF-8 already is its own conversion: one scan.
+	conv := raw
+	if len(rm.invalid) > 0 {
+		conv = rm.convert(raw)
+		defer clear(conv)
 	}
+
+	var marks []redact.Span
+	rawSpans, _ := set.Spans(raw, len(raw))
+	for _, sp := range rawSpans {
+		if sp.Mark {
+			marks = append(marks, redact.Span{Start: rm.startAtOrBefore(sp.Start), End: rm.startAtOrAfter(sp.End), Mark: true})
+		}
+	}
+	if len(rm.invalid) > 0 {
+		convSpans, _ := set.Spans(conv, len(conv))
+		for _, sp := range convSpans {
+			if sp.Mark {
+				marks = append(marks, redact.Span{Start: rm.source(sp.Start), End: rm.sourceEnd(sp.End), Mark: true})
+			}
+		}
+	}
+	marks = joinMarks(marks)
+
+	hold := len(raw)
+	if !complete {
+		u := unfinishedRune(raw)
+		hold = min(len(raw)-set.PartialTail(raw), u)
+		// The converted text up to an unfinished sequence: converted, its
+		// bytes would be U+FFFD, though the program was writing a character
+		// the capture ends inside, so a form's start is looked for before
+		// it.
+		if len(rm.invalid) > 0 {
+			cu := u + 2*rm.invalidBefore(u)
+			if l := set.PartialTail(conv[:cu]); l > 0 {
+				hold = min(hold, rm.source(cu-l))
+			}
+		}
+		hold = rm.startAtOrBefore(hold)
+	}
+
+	size, pos := 0, 0
+	plainLen := func(from, to int) int {
+		to = min(to, hold)
+		if from >= to {
+			return 0
+		}
+		return rm.convLen(from, to)
+	}
+	for _, m := range marks {
+		size += plainLen(pos, m.Start) + len(redact.Mark)
+		pos = m.End
+	}
+	size += plainLen(pos, len(raw))
+	text := make([]byte, 0, size)
+	defer clear(text[:cap(text)])
+	appendPlain := func(from, to int) {
+		to = min(to, hold)
+		if from < to {
+			text = rm.appendConv(text, raw, from, to)
+		}
+	}
+	pos = 0
+	for _, m := range marks {
+		appendPlain(pos, m.Start)
+		text = append(text, redact.Mark...)
+		pos = m.End
+	}
+	appendPlain(pos, len(raw))
+
+	end := len(text)
 	if end > maxAnswerOutput {
 		end = maxAnswerOutput
 		for end > 0 && !utf8.RuneStart(text[end]) {
@@ -402,9 +469,136 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 		}
 		cut = true
 	}
-	out := append(make([]byte, 0, end), text[:end]...)
-	clear(text)
-	return out, n + n2, cut
+	return append(make([]byte, 0, end), text[:end]...), len(marks), cut
+}
+
+// joinMarks sorts marks by start and joins those that overlap; adjacent
+// ones stay apart.
+func joinMarks(marks []redact.Span) []redact.Span {
+	slices.SortFunc(marks, func(a, b redact.Span) int { return a.Start - b.Start })
+	var out []redact.Span
+	for _, m := range marks {
+		if k := len(out); k > 0 && m.Start < out[k-1].End {
+			out[k-1].End = max(out[k-1].End, m.End)
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// runeMap relates positions in b to its characters as utf8.DecodeRune
+// reads them (an invalid byte is a character of one byte), and to b as
+// UTF-8, where each invalid byte is U+FFFD, two bytes longer.
+type runeMap struct {
+	n       int
+	starts  []uint64 // a bit per position in b, and len(b): a character starts there
+	invalid []int    // positions of invalid bytes, ascending
+}
+
+func newRuneMap(b []byte) runeMap {
+	rm := runeMap{n: len(b), starts: make([]uint64, len(b)/64+1)}
+	for i := 0; i < len(b); {
+		rm.starts[i>>6] |= 1 << (i & 63)
+		c, w := utf8.DecodeRune(b[i:])
+		if c == utf8.RuneError && w == 1 {
+			rm.invalid = append(rm.invalid, i)
+		}
+		i += w
+	}
+	rm.starts[len(b)>>6] |= 1 << (len(b) & 63)
+	return rm
+}
+
+// clear clears what the map says of b: where its characters start and
+// which bytes are not UTF-8.
+func (rm runeMap) clear() {
+	clear(rm.starts)
+	clear(rm.invalid)
+}
+
+func (rm runeMap) isStart(i int) bool { return rm.starts[i>>6]>>(i&63)&1 == 1 }
+
+// startAtOrBefore and startAtOrAfter move i to a character's start.
+func (rm runeMap) startAtOrBefore(i int) int {
+	i = min(max(i, 0), rm.n)
+	for !rm.isStart(i) {
+		i--
+	}
+	return i
+}
+
+func (rm runeMap) startAtOrAfter(i int) int {
+	i = min(max(i, 0), rm.n)
+	for !rm.isStart(i) {
+		i++
+	}
+	return i
+}
+
+// invalidBefore is how many invalid bytes are before position i of b.
+func (rm runeMap) invalidBefore(i int) int {
+	k, _ := slices.BinarySearch(rm.invalid, i)
+	return k
+}
+
+// convLen is the length of b[from:to] as UTF-8; from and to are
+// characters' starts.
+func (rm runeMap) convLen(from, to int) int {
+	return to - from + 2*(rm.invalidBefore(to)-rm.invalidBefore(from))
+}
+
+// source is the start of the character of b that the byte at position c
+// of b as UTF-8 comes from.
+func (rm runeMap) source(c int) int {
+	// The last invalid byte whose U+FFFD starts at or before c.
+	k := sort.Search(len(rm.invalid), func(k int) bool { return rm.invalid[k]+2*k > c }) - 1
+	if k < 0 {
+		return rm.startAtOrBefore(c)
+	}
+	if at := rm.invalid[k] + 2*k; c < at+utf8.RuneLen(utf8.RuneError) {
+		return rm.invalid[k]
+	}
+	return rm.startAtOrBefore(c - 2*(k+1))
+}
+
+// sourceEnd is the end of the character of b that the byte before
+// position e (> 0) of b as UTF-8 comes from.
+func (rm runeMap) sourceEnd(e int) int {
+	return rm.startAtOrAfter(rm.source(e-1) + 1)
+}
+
+// convert is b as UTF-8, in a buffer of exactly its size.
+func (rm runeMap) convert(b []byte) []byte {
+	return rm.appendConv(make([]byte, 0, rm.convLen(0, len(b))), b, 0, len(b))
+}
+
+// appendConv appends b[from:to] as UTF-8 to dst.
+func (rm runeMap) appendConv(dst, b []byte, from, to int) []byte {
+	for i := from; i < to; {
+		c, w := utf8.DecodeRune(b[i:to])
+		if c == utf8.RuneError && w == 1 {
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+		} else {
+			dst = append(dst, b[i:i+w]...)
+		}
+		i += w
+	}
+	return dst
+}
+
+// unfinishedRune is where a UTF-8 sequence that b ends before finishing
+// starts (its lead byte is in the last three), len(b) for none.
+func unfinishedRune(b []byte) int {
+	for i := len(b) - 1; i >= 0 && i > len(b)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return i
+			}
+			return len(b)
+		}
+	}
+	return len(b)
 }
 
 // done ends the lease, making the slot unusable for why in the same step
@@ -581,14 +775,7 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 		return runstart.Spec{}, true, err
 	}
 	f := lease.Folders
-	sysRoot := os.Getenv("SystemRoot")
-	env := []string{
-		"SystemRoot=" + sysRoot, "windir=" + sysRoot, "SystemDrive=" + os.Getenv("SystemDrive"),
-		"PATH=" + filepath.Join(sysRoot, "System32"),
-		"USERPROFILE=" + f.Path(runfolders.Home), "HOME=" + f.Path(runfolders.Home),
-		"TEMP=" + f.Path(runfolders.Tmp), "TMP=" + f.Path(runfolders.Tmp),
-		"APPDATA=" + f.Path(runfolders.AppData), "LOCALAPPDATA=" + f.Path(runfolders.LocalAppData),
-	}
+	env := serviceRunEnv(f.Path, os.Getenv("SystemRoot"), os.Getenv("SystemDrive"), ss.run)
 	cmd := []string{windows.EscapeArg(program)}
 	for _, a := range args {
 		cmd = append(cmd, windows.EscapeArg(a))

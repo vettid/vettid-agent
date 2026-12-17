@@ -38,7 +38,7 @@ func withFakeInstall(t *testing.T, answer string) *fakeInstall {
 	installRun = func(o installer.Options) (installer.Installed, error) {
 		f.ran = append(f.ran, o)
 		in := installer.Installed{Service: "vettid-agent-" + o.Name, ProgramDir: `C:\Program Files\VettID\` + o.Name,
-			Program: `C:\Program Files\VettID\` + o.Name + `\vettid-agent.exe`, Config: `C:\ProgramData\VettID\agent\` + o.Name + ".json", Launcher: true,
+			Program: `C:\Program Files\VettID\` + o.Name + `\vettid-agent.exe`, Config: `C:\ProgramData\VettID\agent\` + o.Name + ".json", RunConfig: `C:\ProgramData\VettID\agent\` + o.Name + ".run.json", Launcher: true,
 			Runners: []string{"vtdr-0000aaaa-1", "vtdr-0000aaaa-2"}, Note: f.note,
 			Shortcuts: []string{`C:\ProgramData\Microsoft\Windows\Start Menu\Programs\VettID\Pair ` + o.Name + `.lnk`,
 				`C:\ProgramData\Microsoft\Windows\Start Menu\Programs\VettID\Forget ` + o.Name + `.lnk`}}

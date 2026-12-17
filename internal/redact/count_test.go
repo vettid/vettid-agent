@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -105,5 +107,99 @@ func TestPartialTail(t *testing.T) {
 	}
 	if (Set{}).PartialTail([]byte(v[:5])) != 0 {
 		t.Error("a zero Set finds a tail")
+	}
+}
+
+// Spans: plain parts and occurrences up to end; an occurrence that starts
+// before end is kept whole, nothing else at or past end.
+func TestSpans(t *testing.T) {
+	s := NewSet([]byte("ab-XY-ab"))
+	defer s.Clear()
+	data := []byte("x ab-XY-ab-XY-ab y ab-XY-ab")
+	show := func(sp []Span) string {
+		var b strings.Builder
+		for _, p := range sp {
+			if p.Mark {
+				b.WriteString("<" + string(data[p.Start:p.End]) + ">")
+			} else {
+				b.WriteString(string(data[p.Start:p.End]))
+			}
+		}
+		return b.String()
+	}
+	for _, c := range []struct {
+		end   int
+		want  string
+		count int
+	}{
+		{len(data), "x <ab-XY-ab-XY-ab> y <ab-XY-ab>", 2},
+		{4, "x <ab-XY-ab-XY-ab>", 1},
+		{2, "x ", 0},
+		{0, "", 0},
+		{-1, "", 0},
+		{len(data) + 5, "x <ab-XY-ab-XY-ab> y <ab-XY-ab>", 2},
+	} {
+		sp, n := s.Spans(data, c.end)
+		if got := show(sp); got != c.want || n != c.count {
+			t.Errorf("end %d: %q (%d), want %q (%d)", c.end, got, n, c.want, c.count)
+		}
+	}
+	if sp, n := (Set{}).Spans(data, len(data)); n != 0 || len(sp) != 1 || sp[0].Mark {
+		t.Errorf("a zero Set: %v, %d", sp, n)
+	}
+}
+
+// A value that is not UTF-8 has, on every Go version, its bytes with the
+// invalid ones as U+FFFD, one per byte and one per maximal ill-formed
+// subpart, and JSON forms with U+FFFD and invalid parts each as the
+// character or the escape.
+func TestFormsOfAnInvalidValue(t *testing.T) {
+	fffd := "\uFFFD"
+	for _, c := range []struct {
+		value string
+		want  []string
+	}{
+		{"\x80key-\xffЀ", []string{fffd + "key-" + fffd + "Ѐ", "\\uFFFDkey-\\uFFFDЀ"}},
+		{"\x80key" + fffd + "more", []string{"\\uFFFDkey" + fffd + "more", fffd + "key" + fffd + "more"}},
+		// Maximal subparts: a truncated sequence is one U+FFFD.
+		{"key-\xe2\x82-s3cret", []string{"key-" + fffd + "-s3cret", "key-" + fffd + fffd + "-s3cret"}},
+		{"\xf0\x90\x80key-s3cret", []string{fffd + "key-s3cret", fffd + fffd + fffd + "key-s3cret"}},
+		{"\xe0\x80x", []string{fffd + fffd + "x"}}, // E0 80: two subparts (Table 3-7)
+		{"\xed\xa0\x80x", []string{fffd + fffd + fffd + "x"}},
+	} {
+		have := map[string]bool{}
+		for _, f := range Forms([]byte(c.value)) {
+			have[string(f)] = true
+		}
+		for _, w := range c.want {
+			if !have[w] {
+				t.Errorf("%q: no form %q in %q", c.value, w, Forms([]byte(c.value)))
+			}
+		}
+	}
+	// The whole set for a value holding an invalid byte and a U+FFFD, the
+	// same on Go 1.26 and 1.27.
+	var got []string
+	for _, f := range Forms([]byte("\x80key" + fffd + "more")) {
+		got = append(got, string(f))
+	}
+	sort.Strings(got)
+	want := []string{
+		"%80key%EF%BF%BDmore",
+		"806B6579EFBFBD6D6F7265",
+		"806b6579efbfbd6d6f7265",
+		"\\uFFFDkey\\uFFFDmore",
+		"\\uFFFDkey�more",
+		"\x80key�more",
+		"gGtlee+/vW1vcmU",
+		"gGtlee+/vW1vcmU=",
+		"gGtlee-_vW1vcmU",
+		"gGtlee-_vW1vcmU=",
+		"�key\\uFFFDmore",
+		"�key�more",
+	}
+	sort.Strings(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("the forms:\n%q\nwant\n%q", got, want)
 	}
 }

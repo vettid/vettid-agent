@@ -170,7 +170,7 @@ jobs:
           set -o pipefail
           go test -count=1 -v ./internal/channel | tee "$RUNNER_TEMP/channel.txt"
           go test -count=1 -v -run "TestElevated|TestStubOverPipe" ./cmd/vettid-agent | tee -a "$RUNNER_TEMP/channel.txt"
-          for t in TestOtherUserRefused TestAdminWhoIsNotTheMember TestSquatterRefused TestReadPipeAdminOnly \
+          for t in TestOtherUserRefused TestAdminWhoIsNotTheMember TestSquatterRefused TestReadPipeAdminOnly TestReadRunConfigAdminOnly \
                    TestAppContainerRefused TestPipeRemoteRefused TestPipeRejectRemoteFlag TestPipeAnonymousRefused \
                    TestTokenIdentityElevation TestPipeFailedInstanceKeepsName TestPipeBusy \
                    TestNeitherMemberNorAdminRefusedBeforeHello TestSilentClientDoesNotBlock TestAdminReserveBeyondMaxConns TestAdmittedQueueHoldsTheReserve \
@@ -272,6 +272,56 @@ jobs:
           for t in TestRootChannel TestRootMemberIsAdmin TestRootHeldAdminGroup TestRootClientRefusesImpostors TestRootNotStarved; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The connector service on Linux as root (AGENT-PLAN A5.6): the real
+      # units of install.ConnectorServiceText on a throwaway pairing, its
+      # accounts and its configuration, removed in cleanup. The step fails
+      # unless each root test passed (not skipped).
+      - name: connector service tests as root, with test users and systemd units
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootService' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/service-root.txt"
+          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+      # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real
+      # units loading a key sealed by systemd-creds to the host key, the
+      # elevated pair's and forget's key steps with the real uid drop of
+      # state-wipe, and the planted link, FIFO and file of another owner it
+      # refuses. The step fails unless each of these passed (not skipped).
+      # The TPM tests need a TPM 2.0 and make a software one with swtpm and
+      # the kernel's vtpm proxy; this runner has neither, so each must PASS or
+      # SKIP with the reason "swtpm is not installed", which the step checks
+      # per test, so that a skip is never taken for a pass.
+      - name: data key tests as root, with systemd credentials
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootKey' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/key-root.txt"
+          for t in TestRootKeyHostKeyPath TestRootKeyLockExcludes TestRootKeyWipeOutcomes TestRootKeyCredentialOwnerAndGroupChecks TestRootKeyOldFileOfAnotherOwnerIsNotOverwritten TestRootKeyStoppedSealKeepsTheOldKey TestRootKeyStateWipeRefusals TestRootKeyStateWipeNeedsTheConnectorAccount TestRootKeyNameBindsTheCredential; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/key-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          # Each TPM test must PASS, or SKIP with the reason "swtpm is not
+          # installed" printed under its own name: any other skip, or none of
+          # the two, fails the step.
+          for t in TestRootKeyTPMHasTPM2Output TestRootKeyTPMSealSurvivesPCR11 TestRootKeyTPMCleared; do
+            res=$(awk -v t="$t" '
+              $0 == "=== RUN   " t { on = 1; reason = ""; next }
+              on && /^--- / {
+                if ($2 == "PASS:" && $3 == t) print "pass"
+                else if ($2 == "SKIP:" && $3 == t && index(reason, "swtpm is not installed")) print "skip-ok"
+                else print "bad"
+                on = 0; next
+              }
+              on && /^=== / { on = 0 }
+              on { reason = reason $0 "\n" }
+            ' "$RUNNER_TEMP/key-root.txt" | head -n 1)
+            case "$res" in
+              pass|skip-ok) echo "$t: $res" ;;
+              *) echo "::error::$t neither passed nor skipped because swtpm is not installed"; exit 1 ;;
+            esac
+          done
       # AGENT-PLAN A3.10b's first check, measured: what a virtual service
       # account (NT SERVICE\<name>) holds, and how it can start a program
       # as a runner, in five variants. It registers a throwaway service and two
@@ -294,7 +344,7 @@ jobs:
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password TestStartInService/held-launcher \
                    TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
-                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
+                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestStartInService/outlive TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
                    TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason TestPasswordClearedAtTheLogon; do
@@ -330,7 +380,7 @@ jobs:
           # the redaction, and the stub's writer over links.
           go test -count=1 -v ./internal/files ./internal/redact | tee "$RUNNER_TEMP/files.txt"
           for t in TestValidName TestCheckInputs TestCheckOutputNames TestRedactOutputs TestWriteNew TestWriteNewLinks TestWriteNewJunction TestWriteNewRefusals TestWriteNewSwappedAfterOpen TestWriteNewParentSwappedBeforeOpen TestWriteNewNotCleanAbsolute TestWriteNewLastSuffix TestWriteNewNotFinalPath \
-                   TestKey TestRedactOutputsCaps TestRedactOutputsClears TestRedactOutputsTotal TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax TestRedactMaxFinalLimit TestRedactMaxLimitAtMark TestJSONFormEscapeDigitsFolded TestClear; do
+                   TestKey TestFormsOfAnInvalidValue TestPartialTail TestSpans TestRedactOutputsCaps TestRedactOutputsClears TestRedactOutputsTotal TestBase64AndHexForms TestPercentForms TestJSONForms TestRedact TestRedactMax TestRedactMaxFinalLimit TestRedactMaxLimitAtMark TestJSONFormEscapeDigitsFolded TestClear; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/files.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run slots (AGENT-PLAN A3.10c): the durable record, a recorded
@@ -365,11 +415,19 @@ jobs:
           grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestRunReadsOutputsBeforeStartReturns$|TestRunRefusedAfterOutput$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestRunReadsOutputsBeforeStartReturns$|TestRunRefusedAfterOutput$|TestAnswerOutput|TestReadOutputOwnBuffer$|TestToValidUTF8Exact$|TestRunCompleteOnlyWithJobEmpty$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
           for t in TestOpenSlots TestOpenSlotsRefusals TestOpenSlotsAttemptMark TestOpenSlotsEndFails TestOpenSlotsEndUnconfirmed \
                    TestOpenSlotsRefusedStateDir TestTick TestRecordsHeld TestHostRunners TestHostStatusSlots TestStartRunRefusals TestRunLogonOutcome \
                    TestRunHeldThroughStart TestRunSlotOwnRefusals TestRunOutput TestWaitRun TestRunStoppedBeforeLaunch TestRunOpenFails TestOutcomeApply \
                    TestRunFolderRead TestRunFolderRead/pending,_read TestRunAttemptLeft TestRunFilesHandedIn TestRunFilesRefusedBeforeStart TestCopyBackRedactsAfterTheRead \
+                   TestAnswerOutput TestAnswerOutputPartialTail TestAnswerOutputValueAcrossTheReadBound TestAnswerOutputReplacementCompletesTheValue TestAnswerOutputCutInsideACharacter \
+                   TestAnswerOutputNonASCIIAcrossTheReadBound TestAnswerOutputValueWithInvalidBytes TestAnswerOutputPartialOverlapsAMatch TestAnswerOutputMarksNotRescanned \
+                   TestReadOutputOwnBuffer TestToValidUTF8Exact TestRunCompleteOnlyWithJobEmpty \
+                   TestAnswerOutputUnfinishedCharacter TestAnswerOutputConvertedPartialOverlapsAMatch TestAnswerOutputWholeMatchAtTheHoldBack \
+                   TestAnswerOutputRandomCaptures TestAnswerOutputMarkWidenedToACharacter \
+                   TestAnswerOutputEveryFormWritten TestAnswerOutputStrayByteBeforeTheValue TestAnswerOutputNamedValue \
+                   TestAnswerOutputRawAndConvertedOverlap TestAnswerOutputMatchesAReference TestAnswerOutputTransformedOverlaps \
+                   TestAnswerOutputInvalidValueWrittenDifferently TestAnswerOutputInvalidAndReplacementInTheValue TestAnswerOutputTruncatedSequenceInTheValue \
                    TestRunReadsOutputsBeforeStartReturns TestRunRefusedAfterOutput \
                    TestHostRunnersRestored TestClearTaskHoldChecks TestUpgradeHold TestRunUpgrade TestRunRepair TestChannelCommands/wait-key TestOpenSlotsStopsAtRefusal \
                    TestStatusUpgradeHold TestOpenSlotsStopsAtLaterMark; do

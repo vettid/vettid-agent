@@ -48,6 +48,10 @@ const (
 	otherUserEnv = "VETTID_AGENT_TEST_OTHER_USER"
 	// programEnv makes this test binary the run's program.
 	programEnv = "VETTID_RUNSTART_PROGRAM"
+	// outliveEnv makes the program start a child that outlives it, in
+	// its job; outliveChildEnv makes this test binary that child.
+	outliveEnv      = "VETTID_RUNSTART_OUTLIVE"
+	outliveChildEnv = "VETTID_RUNSTART_OUTLIVE_CHILD"
 	// writeFirstEnv makes the program write writeFirst bytes to its
 	// standard output before it reads its standard input.
 	writeFirstEnv = "VETTID_RUNSTART_WRITE_FIRST"
@@ -80,6 +84,10 @@ func scenarioValue(sc scenario) []byte {
 }
 
 func TestMain(m *testing.M) {
+	if os.Getenv(outliveChildEnv) == "1" {
+		time.Sleep(2 * time.Minute) // until the job's end kills it
+		os.Exit(0)
+	}
 	if os.Getenv(programEnv) == "1" {
 		os.Exit(programMain())
 	}
@@ -248,6 +256,14 @@ func programMain() int {
 	// Standard error is a pipe of its own: the marker must arrive there,
 	// and only there.
 	_, _ = os.Stderr.WriteString(stderrMarker)
+	if os.Getenv(outliveEnv) == "1" {
+		// A child that holds neither output, so they end with the
+		// program, and is still running at the run's end.
+		exe, _ := os.Executable()
+		cmd := exec.Command(exe)
+		cmd.Env = []string{outliveChildEnv + "=1", "SystemRoot=" + os.Getenv("SystemRoot")}
+		_ = cmd.Start()
+	}
 	return 0
 }
 
@@ -306,6 +322,8 @@ type scenario struct {
 	// DisableFail makes the disable after the create fail once.
 	CtimeFail   bool `json:"ctime_fail,omitempty"`
 	DisableFail bool `json:"disable_fail,omitempty"`
+	// Outlive: the program leaves a child running when it exits.
+	Outlive bool `json:"outlive,omitempty"`
 	// WriteFirst makes the program write writeFirst bytes, more than a
 	// pipe holds, before it reads its standard input; the outputs are
 	// then read from Spec.Output.
@@ -331,6 +349,7 @@ type outcome struct {
 	EntryName    string   `json:"entry_name,omitempty"`
 	GoneAfter    string   `json:"gone_after,omitempty"`
 	Link         bool     `json:"link,omitempty"`
+	JobEmpty     bool     `json:"job_empty,omitempty"`
 	EndErr       string   `json:"end_err,omitempty"`
 	Calls        []string `json:"calls"`
 	// StationClean says the station's list holds no entry for the run's
@@ -396,6 +415,7 @@ var scenarios = []scenario{
 	{Name: "ctime-fail", CtimeFail: true},
 	{Name: "disable-fail", DisableFail: true},
 	{Name: "sentinel", Hooks: "sentinel", Sentinel: true},
+	{Name: "outlive", Outlive: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -519,6 +539,9 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		"PATH=" + filepath.Join(os.Getenv("SystemRoot"), "System32"),
 		"USERPROFILE=" + tmp, "HOME=" + tmp, "TEMP=" + tmp, "TMP=" + tmp, "APPDATA=" + tmp, "LOCALAPPDATA=" + tmp,
 		programEnv + "=1",
+	}
+	if sc.Outlive {
+		env = append(env, outliveEnv+"=1")
 	}
 	exe := c.Launcher
 	if sc.Hooks != "" {
@@ -655,6 +678,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		o.EndErr = err.Error()
 	}
 	o.Link = res.BecameLink
+	o.JobEmpty = res.JobEmpty
 	_ = r.Stdout.Close()
 	_ = r.Stderr.Close()
 	o.StationClean = stationClean(o.Logon)
@@ -971,6 +995,17 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	}
 	switch sc.Name {
+	case "plain":
+		// Nothing of the run is left at its end.
+		if !o.JobEmpty {
+			t.Error("the job held a process at the end of a run whose program exited alone")
+		}
+	case "outlive":
+		// A child still running at the end: the job is not empty, so the
+		// outputs are not known to be all the run wrote.
+		if o.JobEmpty || !o.Ran {
+			t.Errorf("a child that outlives the program: job empty %v, ran %v", o.JobEmpty, o.Ran)
+		}
 	case "readback-fail":
 		refused(launcher.StepTokenReadBack)
 		return

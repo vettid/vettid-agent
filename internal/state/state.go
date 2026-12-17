@@ -67,6 +67,19 @@ type Protector interface {
 	Wipe() error
 }
 
+// KeyHolder is a protector that holds the data key itself instead of
+// wrapping one the store makes: the systemd credential of the Linux
+// separate-account mode, whose key was sealed by root before the service
+// started (AGENT-LINUX-RUNTIME §5). The store takes the data key of a
+// new file from DataKey, and Wrap then only checks it and returns no
+// bytes: the header of such a protector has no wrapped_key member, and
+// its name is KeyHeldName. Unwrap is called with no bytes.
+type KeyHolder interface {
+	Protector
+	// DataKey returns a copy of the data key, which the caller clears.
+	DataKey() ([]byte, error)
+}
+
 // Resolver returns the protector for a header's protector name, or nil
 // if the name is unknown.
 type Resolver func(name string) Protector
@@ -435,8 +448,27 @@ func checkProtector(p Protector) error {
 
 func (s *Store) create(p Protector, state []byte) error {
 	key := make([]byte, DataKeyLen)
-	if _, err := rand.Read(key); err != nil {
-		return err
+	if kh, ok := p.(KeyHolder); ok {
+		if p.Name() != KeyHeldName {
+			return errors.New("state: a protector that holds the key must be named " + KeyHeldName)
+		}
+		held, err := kh.DataKey()
+		if err != nil {
+			return fmt.Errorf("state: protector %s could not give the key: %w", p.Name(), err)
+		}
+		n := copy(key, held)
+		clear(held)
+		if n != DataKeyLen || len(held) != DataKeyLen {
+			clear(key)
+			return fmt.Errorf("state: protector %s gave a key of the wrong length", p.Name())
+		}
+	} else {
+		if p.Name() == KeyHeldName {
+			return errors.New("state: the protector named " + KeyHeldName + " must hold the key")
+		}
+		if _, err := rand.Read(key); err != nil {
+			return err
+		}
 	}
 	wrapped, err := p.Wrap(key)
 	if err != nil {
@@ -678,6 +710,12 @@ func (s *Store) removeFiles() []error {
 		errs = append(errs, fmt.Errorf("state: sync state directory: %w", err))
 	}
 	return errs
+}
+
+// IsTempName reports whether name is the name of a temporary state file
+// (a write in progress, or one a crash left).
+func IsTempName(name string) bool {
+	return strings.HasPrefix(name, tempPrefix) && strings.HasSuffix(name, tempSuffix)
 }
 
 // hasTemps reports whether temporary state files are present.

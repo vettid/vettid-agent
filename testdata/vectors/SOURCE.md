@@ -85,7 +85,16 @@ edit of these.
 | File | Source path | sha256sum | Checked by |
 |---|---|---|---|
 | `statefile.json` | (generated here) | `36fd3d093bc43e41e6dae56833cb42f5fe05a41969467582f1f5359ba640ef6f` | `internal/state` `TestStateFileVectors` |
+| `statefile-systemd-cred.json` | (generated here) | `924270d2560f1787f3823b2a94b0ef1c744eedea016f33692d099865944141f2` | `internal/state` `TestKeyHeldVectors` |
 | `passphrase.json` | (generated here) | `4e2d87c90e35bebd7f6f22ddc7a8c51acbca35d1fa1a69a225744bda355e5984` | `internal/protect` `TestPassphraseVectors` |
+
+`statefile-systemd-cred.json` (A5.6 part 2, new beside `statefile.json`,
+which is unchanged) holds the state file of the protector `systemd-cred`
+of the Linux separate-account mode (AGENT-LINUX-RUNTIME §5): the header
+has no `wrapped_key` member, absent and not empty, and the data key is
+the systemd credential. One valid file, and files refused for a
+`wrapped_key` member that is present or empty, another protector's name
+without one, a tampered header or tag, a truncation, and the wrong key.
 
 `statefile.json` holds the state file format of `docs/STATE-FILE.md`
 under a test-only protector with a fixed key (`test-fixed`), a fixed data

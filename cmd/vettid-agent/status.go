@@ -108,6 +108,13 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 // writeStatus prints the view: identifiers and times only, never keys,
 // tokens or the state itself.
 func writeStatus(w io.Writer, dir string, v *state.View, rec *pairing.Record, now time.Time) {
+	writeStatusKeys(w, dir, v, rec, now, "")
+}
+
+// writeStatusKeys is writeStatus with the line the service gives for keys
+// of a protector that has no place on the same computer's list: the
+// systemd credential's, which is sealed by the service's installer.
+func writeStatusKeys(w io.Writer, dir string, v *state.View, rec *pairing.Record, now time.Time, keyLine string) {
 	var dev struct {
 		Name     string `json:"name"`
 		VaultID  string `json:"vault_id"`
@@ -133,6 +140,12 @@ func writeStatus(w io.Writer, dir string, v *state.View, rec *pairing.Record, no
 		fmt.Fprintln(w, "Paired: no; an unfinished pairing (the next `vettid-agent pair` discards it)")
 	}
 	switch v.Protector {
+	case state.KeyHeldName:
+		if keyLine != "" {
+			fmt.Fprintln(w, keyLine)
+		} else {
+			fmt.Fprintln(w, "Keys: protected by a systemd credential")
+		}
 	case protect.PassphraseName:
 		fmt.Fprintf(w, "Keys: %s\n", protect.NotMachineBound)
 	default:

@@ -2,3 +2,6 @@
 testdata/** -text
 # The polkit rules file is embedded and parsed byte for byte: always LF.
 *.rules text eol=lf
+# systemd unit goldens are compared byte for byte: always LF.
+*.service text eol=lf
+*.socket text eol=lf
