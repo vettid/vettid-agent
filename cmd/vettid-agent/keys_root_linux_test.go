@@ -482,6 +482,7 @@ func TestRootKeyNameBindsTheCredential(t *testing.T) {
 		t.Errorf("the stub says %q", got)
 	}
 	// A's state under another key of A's: it does not open.
+	_ = a.status() // the service makes the state folder
 	a.makeState(a.credKey())
 	a.sealKey(syscred.ModeHost, bytes.Repeat([]byte{7}, 32))
 	a.restartService()

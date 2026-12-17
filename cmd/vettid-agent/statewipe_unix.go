@@ -31,6 +31,11 @@ const (
 func wipeStateFolder(dir string, uid uint32, check bool) (string, error) {
 	dfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			// systemd makes the folder when the service first starts: with
+			// none, there is no pairing.
+			return wipeNone, nil
+		}
 		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
 			return "", errors.New("the state folder is not a folder")
 		}

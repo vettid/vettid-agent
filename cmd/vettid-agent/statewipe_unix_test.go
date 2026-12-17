@@ -162,8 +162,13 @@ func TestStateWipeFolderChecks(t *testing.T) {
 	if _, err := wipeStateFolder(l, me(), false); err == nil || !strings.Contains(err.Error(), "not a folder") {
 		t.Errorf("a linked folder: %v", err)
 	}
-	if _, err := wipeStateFolder(filepath.Join(t.TempDir(), "none"), me(), false); err == nil {
-		t.Error("a missing folder")
+	// No folder yet (the service never started): no pairing, and nothing made.
+	none := filepath.Join(t.TempDir(), "none")
+	if got, err := wipeStateFolder(none, me(), false); err != nil || got != wipeNone {
+		t.Errorf("a missing folder: %q %v", got, err)
+	}
+	if _, err := os.Lstat(none); err == nil {
+		t.Error("the folder was made")
 	}
 }
 
