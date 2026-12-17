@@ -294,7 +294,7 @@ jobs:
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password TestStartInService/held-launcher \
                    TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
-                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
+                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestStartInService/outlive TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
                    TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason TestPasswordClearedAtTheLogon; do
@@ -365,11 +365,14 @@ jobs:
           grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          go test -count=1 -v -run 'TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestAnswerOutput|TestReadOutputOwnBuffer$|TestToValidUTF8Exact$|TestRunCompleteOnlyWithJobEmpty$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
           for t in TestOpenSlots TestOpenSlotsRefusals TestOpenSlotsAttemptMark TestOpenSlotsEndFails TestOpenSlotsEndUnconfirmed \
                    TestOpenSlotsRefusedStateDir TestTick TestRecordsHeld TestHostRunners TestHostStatusSlots TestStartRunRefusals TestRunLogonOutcome \
                    TestRunHeldThroughStart TestRunSlotOwnRefusals TestRunOutput TestWaitRun TestRunStoppedBeforeLaunch TestRunOpenFails TestOutcomeApply \
                    TestRunFolderRead TestRunFolderRead/pending,_read TestRunAttemptLeft TestRunFilesHandedIn TestRunFilesRefusedBeforeStart TestCopyBackRedactsAfterTheRead \
+                   TestAnswerOutput TestAnswerOutputPartialTail TestAnswerOutputValueAcrossTheReadBound TestAnswerOutputReplacementCompletesTheValue TestAnswerOutputCutInsideACharacter \
+                   TestAnswerOutputNonASCIIAcrossTheReadBound TestAnswerOutputValueWithInvalidBytes TestAnswerOutputPartialOverlapsAMatch TestAnswerOutputMarksNotRescanned \
+                   TestReadOutputOwnBuffer TestToValidUTF8Exact TestRunCompleteOnlyWithJobEmpty \
                    TestHostRunnersRestored TestClearTaskHoldChecks TestUpgradeHold TestRunUpgrade TestRunRepair TestChannelCommands/wait-key TestOpenSlotsStopsAtRefusal \
                    TestStatusUpgradeHold TestOpenSlotsStopsAtLaterMark; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/cmdslots.txt" || { echo "::error::$t did not pass"; exit 1; }

@@ -239,6 +239,8 @@ type Run struct {
 	ended    bool
 	result   EndResult
 	exitRead bool
+	// emptyRead: JobEmpty has been read (at the first End).
+	emptyRead bool
 }
 
 // EndResult is what the run's end found.
@@ -256,6 +258,11 @@ type EndResult struct {
 	// LinkRead says the held folder's read has been made: until then
 	// BecameLink, Tag and LinkErr say nothing.
 	LinkRead bool
+	// JobEmpty says the job held no process when the first End began,
+	// read before the job was ended: nothing of the run was still
+	// running, so its outputs were closed by the processes themselves.
+	// False when it held one, or could not be read.
+	JobEmpty bool
 }
 
 // ErrNotExited: Wait's time passed with the program still running.
@@ -310,6 +317,11 @@ func (r *Run) End() (EndResult, error) {
 		r.exitRead = true
 	}
 	var errs []error
+	if !r.jobEnded && !r.emptyRead {
+		ids, err := jobProcesses(r.job)
+		r.result.JobEmpty = err == nil && len(ids) == 0
+		r.emptyRead = true
+	}
 	if !r.jobEnded {
 		if err := endJob(r.job, 5*time.Second); err != nil {
 			errs = append(errs, err)

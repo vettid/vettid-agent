@@ -380,3 +380,60 @@ func prefixTail(data, p []byte) int {
 	}
 	return k
 }
+
+// Span is a part of data: plain bytes, or an occurrence (Mark) to be
+// replaced with Mark.
+type Span struct {
+	Start, End int
+	Mark       bool
+}
+
+// Spans splits data[:end] into plain spans and occurrences, as Redact
+// finds them (overlapping occurrences together), and counts the
+// occurrences. An occurrence that starts before end is kept whole, even
+// where it runs past end; nothing else at or past end is in a span. The
+// caller turns each plain span into text on its own, so occurrences are
+// never scanned again and a cut inside a character in one span cannot
+// hide a match.
+func (s Set) Spans(data []byte, end int) ([]Span, int) {
+	end = min(max(end, 0), len(data))
+	forms := s.list()
+	var first [256]bool
+	for _, f := range forms {
+		first[f.b[0]] = true
+	}
+	longest := func(i int) int {
+		if !first[data[i]] {
+			return 0
+		}
+		for _, f := range forms { // longest first
+			if f.match(data[i:]) {
+				return len(f.b)
+			}
+		}
+		return 0
+	}
+	var spans []Span
+	count, pos := 0, 0
+	for i := 0; i < end; {
+		n := longest(i)
+		if n == 0 {
+			i++
+			continue
+		}
+		e := i + n
+		for j := i + 1; j < e; j++ {
+			e = max(e, j+longest(j))
+		}
+		if pos < i {
+			spans = append(spans, Span{Start: pos, End: i})
+		}
+		spans = append(spans, Span{Start: i, End: e, Mark: true})
+		count++
+		pos, i = e, e
+	}
+	if pos < end {
+		spans = append(spans, Span{Start: pos, End: end})
+	}
+	return spans, count
+}

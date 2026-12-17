@@ -327,7 +327,9 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	// A stream is all the program wrote only when it was read to its end
 	// and the program exited by itself: a killed program may have been
 	// mid-write.
-	whole := o.Exited && !o.TimedOut && !o.Stopped
+	// Nothing of the run was left for the end to kill: no child still
+	// writing got a clean end of file from it.
+	whole := o.Exited && !o.TimedOut && !o.Stopped && res.JobEmpty
 	var nOut, nErr int
 	var cutOut, cutErr bool
 	o.Output, nOut, cutOut = answerOutput(fl.Redact, rd.b, whole && !rd.truncated)
@@ -343,42 +345,85 @@ const maxAnswerOutput = 64 << 10
 
 // answerOutput is what a run's answer holds of one stream read (raw, at
 // most maxRunOutput; complete says it is all the program wrote):
-//  1. redacted with set over all of it;
-//  2. as UTF-8, each invalid byte replaced with U+FFFD, and redacted
-//     again (a replacement can complete a value that holds U+FFFD);
-//  3. when not complete, the longest end that could be the start of an
-//     occurrence (redact.Set.PartialTail) withheld;
-//  4. cut at a character's end to at most maxAnswerOutput bytes.
+//  1. on the bytes as read, the whole occurrences of set's forms, and,
+//     when not complete, the start of the longest end that could begin
+//     one (redact.Set.PartialTail); nothing from that start on is kept,
+//     except the mark of an occurrence that began before it;
+//  2. each part between occurrences as UTF-8, each invalid byte replaced
+//     with U+FFFD, and redacted again on its own (a replacement can
+//     complete a value that holds U+FFFD); marks are not scanned again;
+//  3. when not complete, the converted end's partial start withheld too;
+//  4. the occurrences replaced with redact.Mark, and the whole cut at a
+//     character's end to at most maxAnswerOutput bytes.
 //
-// It says how many occurrences were replaced, and whether what it returns
-// is short of all the program wrote (not complete, or cut). raw, and every buffer between, is cleared: they may
-// hold the value.
+// It says how many occurrences were replaced, and whether what it
+// returns is short of all the program wrote (not complete, or cut). raw,
+// and every buffer between, sized exactly, is cleared: they may hold the
+// value.
 func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool) {
-	red, n := set.RedactCount(raw)
-	valid := make([]byte, 0, len(red))
-	for i := 0; i < len(red); {
-		c, size := utf8.DecodeRune(red[i:])
-		if c == utf8.RuneError && size == 1 {
-			valid = utf8.AppendRune(valid, utf8.RuneError)
-		} else {
-			valid = append(valid, red[i:i+size]...)
-		}
-		i += size
-	}
-	if n > 0 {
-		clear(red)
-	}
-	clear(raw)
-	text, n2 := set.RedactCount(valid)
-	if n2 > 0 {
-		clear(valid)
-	}
+	defer clear(raw)
 	// Not all the program wrote: said truncated, whatever is withheld.
 	cut := !complete
-	end := len(text)
+	// On the bytes as read, before any change: the whole occurrences, and
+	// for an incomplete capture the start of a trailing start of one.
+	// Nothing from that start on comes back, except an occurrence's mark
+	// that began before it.
+	end := len(raw)
 	if !complete {
-		end -= set.PartialTail(text)
+		end -= set.PartialTail(raw)
 	}
+	spans, n := set.Spans(raw, end)
+	// Each plain part becomes UTF-8 on its own, and is redacted once more
+	// (a replacement can complete a value holding U+FFFD); the marks are
+	// never scanned again.
+	type seg struct {
+		b    []byte
+		mark bool
+	}
+	var segs []seg
+	var bufs [][]byte
+	defer func() {
+		for _, b := range bufs {
+			clear(b)
+		}
+	}()
+	for _, sp := range spans {
+		if sp.Mark {
+			segs = append(segs, seg{mark: true})
+			continue
+		}
+		piece := toValidUTF8(raw[sp.Start:sp.End])
+		bufs = append(bufs, piece)
+		sub, m := set.Spans(piece, len(piece))
+		n += m
+		for _, q := range sub {
+			segs = append(segs, seg{b: piece[q.Start:q.End], mark: q.Mark})
+		}
+	}
+	// The converted end of an incomplete capture: a trailing start of a
+	// value holding U+FFFD shows only now.
+	if !complete && len(segs) > 0 && !segs[len(segs)-1].mark {
+		last := &segs[len(segs)-1]
+		last.b = last.b[:len(last.b)-set.PartialTail(last.b)]
+	}
+	size := 0
+	for _, g := range segs {
+		if g.mark {
+			size += len(redact.Mark)
+		} else {
+			size += len(g.b)
+		}
+	}
+	text := make([]byte, 0, size)
+	defer clear(text[:cap(text)])
+	for _, g := range segs {
+		if g.mark {
+			text = append(text, redact.Mark...)
+		} else {
+			text = append(text, g.b...)
+		}
+	}
+	end = len(text)
 	if end > maxAnswerOutput {
 		end = maxAnswerOutput
 		for end > 0 && !utf8.RuneStart(text[end]) {
@@ -386,9 +431,33 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 		}
 		cut = true
 	}
-	out := append(make([]byte, 0, end), text[:end]...)
-	clear(text)
-	return out, n + n2, cut
+	return append(make([]byte, 0, end), text[:end]...), n, cut
+}
+
+// toValidUTF8 is b with each invalid byte replaced by U+FFFD, in a
+// buffer of exactly its size.
+func toValidUTF8(b []byte) []byte {
+	size := 0
+	for i := 0; i < len(b); {
+		c, w := utf8.DecodeRune(b[i:])
+		if c == utf8.RuneError && w == 1 {
+			size += utf8.RuneLen(utf8.RuneError)
+		} else {
+			size += w
+		}
+		i += w
+	}
+	out := make([]byte, 0, size)
+	for i := 0; i < len(b); {
+		c, w := utf8.DecodeRune(b[i:])
+		if c == utf8.RuneError && w == 1 {
+			out = utf8.AppendRune(out, utf8.RuneError)
+		} else {
+			out = append(out, b[i:i+w]...)
+		}
+		i += w
+	}
+	return out
 }
 
 // done ends the lease, making the slot unusable for why in the same step

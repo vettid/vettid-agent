@@ -107,3 +107,42 @@ func TestPartialTail(t *testing.T) {
 		t.Error("a zero Set finds a tail")
 	}
 }
+
+// Spans: plain parts and occurrences up to end; an occurrence that starts
+// before end is kept whole, nothing else at or past end.
+func TestSpans(t *testing.T) {
+	s := NewSet([]byte("ab-XY-ab"))
+	defer s.Clear()
+	data := []byte("x ab-XY-ab-XY-ab y ab-XY-ab")
+	show := func(sp []Span) string {
+		var b strings.Builder
+		for _, p := range sp {
+			if p.Mark {
+				b.WriteString("<" + string(data[p.Start:p.End]) + ">")
+			} else {
+				b.WriteString(string(data[p.Start:p.End]))
+			}
+		}
+		return b.String()
+	}
+	for _, c := range []struct {
+		end   int
+		want  string
+		count int
+	}{
+		{len(data), "x <ab-XY-ab-XY-ab> y <ab-XY-ab>", 2},
+		{4, "x <ab-XY-ab-XY-ab>", 1},
+		{2, "x ", 0},
+		{0, "", 0},
+		{-1, "", 0},
+		{len(data) + 5, "x <ab-XY-ab-XY-ab> y <ab-XY-ab>", 2},
+	} {
+		sp, n := s.Spans(data, c.end)
+		if got := show(sp); got != c.want || n != c.count {
+			t.Errorf("end %d: %q (%d), want %q (%d)", c.end, got, n, c.want, c.count)
+		}
+	}
+	if sp, n := (Set{}).Spans(data, len(data)); n != 0 || len(sp) != 1 || sp[0].Mark {
+		t.Errorf("a zero Set: %v, %d", sp, n)
+	}
+}
