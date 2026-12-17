@@ -201,8 +201,8 @@ func TestChecksAndUsedIDsAreBounded(t *testing.T) {
 			t.Fatalf("answer %d: %+v %v", i, m, err)
 		}
 	}
-	// With the answers in, the used ids fill up to their bound.
-	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminClear} }
+	// With the answers in (the released check answers at once), the used
+	// ids fill up to their bound.
 	for used := maxOutstandingChecks; used < maxUsedRunIDs; used++ {
 		send()
 		if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
