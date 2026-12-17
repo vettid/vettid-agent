@@ -258,6 +258,13 @@ func CheckEnvAllowed(listed []string, request []Var) error {
 	return nil
 }
 
+// CheckRequestEnv is the request's env as Env checks it, without an
+// allowlist (the service's tool, where the vault checks the allowlist:
+// env_not_allowed): the count, each name by the rule, each value's
+// length and NUL bytes (bad_request). Names are not values: its errors
+// may be shown and logged.
+func CheckRequestEnv(request []Var) error { return checkRequestEnv(request) }
+
 // checkRequestEnv checks the request's env: at most MaxRequestEnv
 // variables, each name by the rule, each value at most MaxEnvValueLen
 // bytes with no NUL byte (bad_request).

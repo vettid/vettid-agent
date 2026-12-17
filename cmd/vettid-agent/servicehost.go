@@ -129,6 +129,9 @@ type serviceHost struct {
 	// runs is the platform's run starter (Windows: *serviceSlots), for
 	// the runtest build's test operation; nil where runs are not built.
 	runs any
+	// ToolRuns gives an MCP session's runs (session.Runs); nil where
+	// runs are not built.
+	ToolRuns func(*request.Client) mcp.Runs
 	// pairOptions adjusts a pairing's options (tests).
 	pairOptions func(*pairing.Options)
 	// resolve replaces Protectors.Resolve, and runSessionFn session.run
@@ -537,6 +540,7 @@ func (h *serviceHost) runSession(ctx context.Context, rw io.ReadWriter) {
 			h.mu.Unlock()
 		},
 		InService: true,
+		Runs:      h.ToolRuns,
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		logger.Warn("the MCP session ended", "err", err)

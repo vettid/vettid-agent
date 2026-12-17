@@ -26,6 +26,8 @@ import (
 	"golang.org/x/sys/windows/svc/eventlog"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/leash/request"
+	"github.com/vettid/vettid-agent/internal/mcp"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
@@ -386,6 +388,7 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h.SlotLines = ss.lines
 	h.RunLine = ss.run.statusLine
 	h.runs = ss
+	h.ToolRuns = func(reqs *request.Client) mcp.Runs { return newToolRuns(ss, h, reqs, logger) }
 	return h
 }
 

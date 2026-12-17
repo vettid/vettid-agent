@@ -422,6 +422,9 @@ func TestDecodeValue(t *testing.T) {
 // it was decoded into), and Status answers run_not_started, with nothing
 // handed on. One never approved stays pending, then lapses as any
 // request does.
+// runPendingText is TextRunPending, word for word.
+const runPendingText = "Your vault has not answered this run yet; it may be asking your phone. This version of the connector cannot start a run once this call has ended, so this run will not happen, even if you approve it. Try again later."
+
 func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 	// valueBuf runs on the request's goroutine.
 	var mu sync.Mutex
@@ -447,8 +450,11 @@ func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 		return ok(runBody(`"` + secret + `"`)), nil
 	}, nil)
 	out, err := e.c.Run(context.Background(), runReq())
-	if err != nil || !out.Pending || out.RequestID == "" {
+	if err != nil || !out.Pending || out.RequestID == "" || out.Text != runPendingText {
 		t.Fatalf("Run: %+v, %v", out, err)
+	}
+	if o, err := e.c.Status(context.Background(), out.RequestID); err != nil || !o.Pending || !o.Waiting || o.Text != runPendingText {
+		t.Fatalf("Status while waiting: %+v, %v", o, err)
 	}
 	close(approve)
 	eventually(t, "the value's arrival", func() bool { return len(got()) == 1 })
@@ -473,7 +479,7 @@ func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 	if err != nil || !out.Pending {
 		t.Fatalf("Run, never approved: %+v, %v", out, err)
 	}
-	if o, err := e.c.Status(context.Background(), out.RequestID); err != nil || !o.Pending {
+	if o, err := e.c.Status(context.Background(), out.RequestID); err != nil || !o.Pending || o.Text != runPendingText {
 		t.Fatalf("Status while held: %+v, %v", o, err)
 	}
 	if res, err := status(t, e, out.RequestID); err == nil || errors.Is(err, ErrRunNotStarted) {

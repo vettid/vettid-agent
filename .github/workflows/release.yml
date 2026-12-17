@@ -218,6 +218,17 @@ jobs:
         with:
           path: src
           persist-credentials: false
+      # The service's runs (A3.8b part 3b-2b) drop a run the vault answers
+      # after its tool call ended; part 4 starts it. No release carries
+      # the one without the other: part 4 sets this line to true. A
+      # missing or changed line fails too.
+      - name: no release carries runs before a run approved later is started
+        working-directory: src
+        run: |
+          if ! grep -qx 'const runsStartAfterApproval = true' cmd/vettid-agent/runtool_windows.go; then
+            echo "::error::cmd/vettid-agent/runtool_windows.go does not say runsStartAfterApproval = true: A3.8b part 4 is not in this release"
+            exit 1
+          fi
       - name: the release tag is signed with a key in main's release/allowed_signers
         working-directory: src
         env:
