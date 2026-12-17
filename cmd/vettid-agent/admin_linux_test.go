@@ -671,3 +671,19 @@ func TestAStaleClearDoesNotOpenTheLatch(t *testing.T) {
 		t.Fatal("a newer clear did not open the latch")
 	}
 }
+
+// A clear older than a not-checked answer lifts no admin, though it is newer
+// than the admin.
+func TestAStaleClearLiftsNoAdmin(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdminFrom(adminMsgGen(1, runhelper.AdminAdmin, "group:docker"), 1)
+	lr.applyAdminFrom(adminMsgGen(5, runhelper.AdminNotChecked, "timeout"), 1)
+	lr.applyAdminFrom(adminMsgGen(3, runhelper.AdminClear), 1)
+	if !lr.memberAdmin.Load() {
+		t.Error("a clear older than a not-checked answer lifted the admin")
+	}
+	lr.applyAdminFrom(adminMsgGen(6, runhelper.AdminClear), 1)
+	if lr.memberAdmin.Load() {
+		t.Error("the newest clear did not lift it")
+	}
+}
