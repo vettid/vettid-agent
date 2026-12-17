@@ -29,6 +29,12 @@ var (
 	// pairOptions lets tests adjust the pairing options (the HTTP client
 	// and clock); nil in the binary.
 	pairOptions func(*pairing.Options)
+	// pairKeyStep, set on Linux, is the elevated pair's key steps
+	// (keysteps_linux.go), run once the code is checked and before the
+	// service is asked to pair. It reports whether it ran (it does not for
+	// a caller that is not root, whom the service refuses) and its exit
+	// code, which is not 0 when pair must stop.
+	pairKeyStep func(name string, restart bool, out io.Writer) (ran bool, rc int)
 )
 
 const pairUsage = `Usage: vettid-agent pair --state-dir DIR [flags] [CODE]
@@ -135,6 +141,11 @@ func runPair(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintf(stderr, "vettid-agent pair: %v\n", err)
 			return 1
+		}
+		if pairKeyStep != nil {
+			if ran, rc := pairKeyStep(*name, *restart, stderr); ran && rc != 0 {
+				return rc
+			}
 		}
 		return runChannelCommand("pair", *name, channel.OpPair, func() (channel.Request, error) {
 			return channel.Request{Code: c, Label: *label, Restart: *restart, Relay: relay}, nil

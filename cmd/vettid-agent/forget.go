@@ -18,6 +18,12 @@ that runs in your own account, forget is not yet available.
 Flags:
 `
 
+// forgetKeyStep, set on Linux, is the elevated forget (keysteps_linux.go):
+// it replaces the service's own forget, which can not replace the sealed
+// key. It reports whether it ran (it does not for a caller that is not
+// root, whom the service refuses) and its exit code.
+var forgetKeyStep func(name string, out, errOut io.Writer) (ran bool, rc int)
+
 func runForget(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("forget", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -43,6 +49,11 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 	}
 	if rc := onlyName(fs, "forget", *name, stderr, 0, "wait-key"); rc != 0 {
 		return rc
+	}
+	if forgetKeyStep != nil {
+		if ran, rc := forgetKeyStep(*name, stdout, stderr); ran {
+			return rc
+		}
 	}
 	return runChannelCommand("forget", *name, channel.OpForget, noRequest, stdout, stderr)
 }
