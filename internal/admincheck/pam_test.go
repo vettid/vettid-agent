@@ -133,7 +133,7 @@ func TestStacksThatSkipThePassword(t *testing.T) {
 		{"die in a substack still fails what follows", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_permit.so\n", "inner": "auth [default=die] pam_deny.so\n"}, false, false},
 		{"reset in a substack returns to its start", "sudo", map[string]string{"sudo": "auth required pam_wheel.so\nauth substack inner\n", "inner": "auth required pam_deny.so\nauth [success=reset] pam_permit.so\n"}, false, true},
 		{"reset at the top clears", "sudo", map[string]string{"sudo": "auth required pam_wheel.so\nauth required pam_deny.so\nauth [success=reset] pam_permit.so\n"}, false, false},
-		{"a jump does not leave the substack", "sudo", map[string]string{"sudo": "auth substack inner\nauth required pam_unix.so\n", "inner": "auth [success=2 default=ignore] pam_permit.so\nauth required pam_permit.so\n"}, false, false},
+		{"a jump does not leave the substack", "sudo", map[string]string{"sudo": "auth required pam_permit.so\nauth substack inner\nauth required pam_unix.so\n", "inner": "auth [success=2 default=ignore] pam_permit.so\nauth required pam_permit.so\n"}, false, false},
 		// PAM_IGNORE stays neutral for required and requisite (pam.conf(5)'s
 		// ignore=ignore), and an ok or done on it sets no status.
 		{"required ignore_unknown_user then permit", "sudo", map[string]string{"sudo": "auth required pam_sss.so ignore_unknown_user\nauth required pam_permit.so\n"}, false, true},

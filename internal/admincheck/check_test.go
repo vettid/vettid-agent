@@ -1160,3 +1160,12 @@ func TestEmptyPasswordWithAnUnjudgeableRuleIsNotChecked(t *testing.T) {
 		t.Errorf("%+v", o)
 	}
 }
+
+// The lines read in all are bounded too: a stack of more lines than the
+// limit is refused, not walked.
+func TestPamIncludeWalkHasALineLimit(t *testing.T) {
+	text := strings.Repeat("auth required pam_permit.so\n", maxPamLines+1)
+	if _, err := WalkStack(pamFiles(map[string]string{"svc": text}), "svc", false); !errors.Is(err, errPamWork) {
+		t.Errorf("%v", err)
+	}
+}
