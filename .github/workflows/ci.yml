@@ -323,12 +323,12 @@ jobs:
           done
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/runhelper.test" ./internal/runhelper
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/run.test" ./internal/run
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
-          for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove; do
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
+          for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove TestRunDirEndKeepsTheFolderAndTheReasons; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/run.test" -test.run 'TestAdminOnlyLevelRoot|TestFolderEntriesRoot|TestPinnedProgramNeedsAnAdminFolder' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/run-root.txt"
-          for t in TestAdminOnlyLevelRoot TestFolderEntriesRoot TestPinnedProgramNeedsAnAdminFolder; do
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/run.test" -test.run 'TestAdminOnlyLevelRoot|TestFolderEntriesRoot|TestPinnedProgramNeedsAnAdminFolder|TestChainRequiresAFolder' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/run-root.txt"
+          for t in TestAdminOnlyLevelRoot TestFolderEntriesRoot TestPinnedProgramNeedsAnAdminFolder TestChainRequiresAFolderWhereComponentsRemain; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/run-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real

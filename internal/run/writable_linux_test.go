@@ -296,3 +296,30 @@ func TestPinnedProgramNeedsAnAdminFolder(t *testing.T) {
 		t.Error("a program beside a writable file")
 	}
 }
+
+// Components that remain after a file ("file/.", "file/..", a trailing
+// slash) are ENOTDIR for the kernel, so the walk refuses them, as it
+// accepts the same forms after a folder.
+func TestChainRequiresAFolderWhereComponentsRemain(t *testing.T) {
+	rootTest(t)
+	d := adminFolder(t)
+	file := filepath.Join(d, "tool")
+	if err := os.WriteFile(file, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(file, 0o755)
+	link := filepath.Join(d, "lnk")
+	if err := os.Symlink("tool", link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{file, d, d + "/", d + "/.", d + "/./tool", d + "/../" + filepath.Base(d) + "/tool", link} {
+		if err := chainAdminOnly(p); err != nil {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+	for _, p := range []string{file + "/", file + "/.", file + "/..", file + "/../tool", file + "//", link + "/", link + "/.", link + "/.."} {
+		if err := chainAdminOnly(p); err == nil {
+			t.Errorf("%s accepted", p)
+		}
+	}
+}

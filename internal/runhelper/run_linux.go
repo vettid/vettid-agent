@@ -98,6 +98,9 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		s.reasons, s.cg, s.dir = reasons, leftCg, leftDir
 		s.busy = false
 		h.mu.Unlock()
+		if rs.retire != nil {
+			rs.retire()
+		}
 		clean := len(reasons) == 0
 		m := Message{Type: TypeEnded, Clean: &clean}
 		if !clean {

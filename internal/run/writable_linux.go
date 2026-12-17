@@ -131,9 +131,19 @@ func chainAdminOnly(p string) error {
 	}
 	queue := strings.Split(p[1:], "/")
 	hops := 0
+	// cur is a folder unless the walk has just reached a file: components
+	// that remain after one ("file/.", "file/..", a trailing slash) are
+	// ENOTDIR for the kernel, so the path is refused, not walked on.
+	curDir := true
 	for len(queue) > 0 {
 		c := queue[0]
 		queue = queue[1:]
+		switch c {
+		case "", ".", "..":
+			if !curDir {
+				return fmt.Errorf("can't be checked: %s is not a folder", cur)
+			}
+		}
 		switch c {
 		case "", ".":
 			continue
@@ -169,6 +179,7 @@ func chainAdminOnly(p string) error {
 			return fmt.Errorf("passes through %s, which %w", next, err)
 		}
 		cur = next
+		curDir = st.Mode&unix.S_IFMT == unix.S_IFDIR
 	}
 	return nil
 }

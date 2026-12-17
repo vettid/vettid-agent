@@ -170,3 +170,54 @@ func TestRemoveTreeRetryReadsTheListAgain(t *testing.T) {
 		t.Errorf("an empty folder: %v", err)
 	}
 }
+
+// A Remove whose emptying failed keeps the folder's descriptor, so the
+// retry empties the same folder, and one whose final removal failed keeps
+// it too, so the retry does not go by the name again.
+func TestRemoveRetryKeepsTheFolderThroughTheFinalUnlink(t *testing.T) {
+	parent, pfd := walkTree(t)
+	name := "run-x"
+	if err := os.MkdirAll(filepath.Join(parent, name, "work"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, name, "work", "f"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(filepath.Join(parent, name), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &RunDir{root: &RunRoot{fd: pfd, path: parent}, name: name, fd: fd}
+	old := unlinkat
+	t.Cleanup(func() { unlinkat = old })
+	step := 0
+	unlinkat = func(dir int, n string, flags int) error {
+		if n == "f" && step == 0 {
+			step++
+			return unix.EIO
+		}
+		if n == name && step == 1 {
+			step++
+			return unix.EIO
+		}
+		return old(dir, n, flags)
+	}
+	if err := d.Remove(); err == nil || d.fd < 0 {
+		t.Fatalf("a failed emptying: err %v fd %d", err, d.fd)
+	}
+	if err := d.Remove(); err == nil || d.fd < 0 {
+		t.Fatalf("a failed final removal: err %v fd %d", err, d.fd)
+	}
+	if _, err := os.Lstat(filepath.Join(parent, name)); err != nil {
+		t.Fatalf("the folder is gone before the last retry: %v", err)
+	}
+	if err := d.Remove(); err != nil {
+		t.Fatalf("the last retry: %v", err)
+	}
+	if d.fd != -1 {
+		t.Errorf("the descriptor is still held: %d", d.fd)
+	}
+	if _, err := os.Lstat(filepath.Join(parent, name)); !os.IsNotExist(err) {
+		t.Errorf("the folder is left: %v", err)
+	}
+}

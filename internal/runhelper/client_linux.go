@@ -27,6 +27,9 @@ var ErrClosed = errors.New("the run helper's connection has ended")
 // connectWait bounds a whole connect (chosen; not in the spec).
 const connectWait = 10 * time.Second
 
+// dialRootSocket is the checked dial; a variable for tests.
+var dialRootSocket = channel.DialRootSocket
+
 // connectContext is ctx with the bound of a whole connect.
 func connectContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, connectWait)
@@ -62,7 +65,7 @@ func ConnectTo(ctx context.Context, path string, gid uint32) (*Client, error) {
 	// most connectWait, not that for the dial and again for the answer.
 	ctx, cancel := connectContext(ctx)
 	defer cancel()
-	uc, err := channel.DialRootSocket(ctx, path, gid)
+	uc, err := dialRootSocket(ctx, path, gid)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +178,9 @@ func (c *Client) reader() {
 			// The run's last message: its entry is let go (what was sent
 			// stays readable) and a later message for it is dropped.
 			c.mu.Lock()
-			delete(c.runs, m.Run)
+			if c.runs[m.Run] == ch {
+				delete(c.runs, m.Run)
+			}
 			close(ch)
 			c.mu.Unlock()
 		}
@@ -251,7 +256,7 @@ func (c *Client) Start(r Request) (*Run, error) {
 	}
 	m := Message{Type: TypeStart, V: ProtocolVersion, Slot: r.Slot, Run: id, Argv: r.Argv, Env: r.Env, Cwd: r.Cwd, SecretFile: r.SecretFile}
 	if err := c.conn.Send(m, files...); err != nil {
-		c.forget(id)
+		c.forget(run)
 		return nil, err
 	}
 	return run, nil
@@ -268,15 +273,19 @@ func (c *Client) Check() (*Run, error) {
 		return nil, err
 	}
 	if err := c.conn.Send(Message{Type: TypeCheck, Run: id}); err != nil {
-		c.forget(id)
+		c.forget(run)
 		return nil, err
 	}
 	return run, nil
 }
 
-func (c *Client) forget(id string) {
+// forget lets go of this run's own registration: a later registration of
+// the same id is not touched.
+func (c *Client) forget(r *Run) {
 	c.mu.Lock()
-	delete(c.runs, id)
+	if c.runs[r.ID] == r.ch {
+		delete(c.runs, r.ID)
+	}
 	c.mu.Unlock()
 }
 
@@ -308,7 +317,7 @@ func (r *Run) Terminate() error { return r.c.conn.Send(Message{Type: TypeTermina
 func (r *Run) Collected() error { return r.c.conn.Send(Message{Type: TypeCollected, Run: r.ID}) }
 
 // Done forgets the run (after its `ended`).
-func (r *Run) Done() { r.c.forget(r.ID) }
+func (r *Run) Done() { r.c.forget(r) }
 
 // String names the run for a log: never anything of its request.
 func (r *Run) String() string { return fmt.Sprintf("run %s", r.ID[:8]) }

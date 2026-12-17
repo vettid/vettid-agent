@@ -313,6 +313,9 @@ type runState struct {
 	cwd   *string
 	files []*os.File
 	in    chan Message
+	// retire forgets the run: it is called by the run's end before `ended`
+	// is sent, so a client that has seen `ended` finds the id spent.
+	retire func()
 }
 
 // serveConn is one connection's life.
@@ -332,12 +335,13 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 	// A new connection finds out about both slots, and the helper tries
 	// the cleanup of one that is out of use again first.
 	for i := 1; i <= 2; i++ {
-		// A slot whose cgroup could not be emptied is not tried again
-		// here: the try waits for the cgroup for up to emptyWait, and the
-		// connector waits only so long for these messages. The idle tries
-		// below do it.
+		// A slot whose cgroup could not be emptied, or whose keyrings
+		// could not be cleared, is not tried again here: the try waits for
+		// the cgroup for up to emptyWait or for the kernel's key cleanup,
+		// and the connector waits only so long for these messages. The
+		// idle tries below do it.
 		h.mu.Lock()
-		stuck := contains(h.slots[i-1].reasons, ReasonCgroup)
+		stuck := contains(h.slots[i-1].reasons, ReasonCgroup) || contains(h.slots[i-1].reasons, ReasonKeys)
 		h.mu.Unlock()
 		if !stuck {
 			h.retrySlot(i)
@@ -401,18 +405,29 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			rmu.Lock()
 			runs[rs.run] = rs
 			rmu.Unlock()
+			var once sync.Once
+			rs.retire = func() {
+				once.Do(func() {
+					// The run is over: forget it (only this run's own entry),
+					// so a late message for it is answered bad_run and does
+					// not pile up behind a reader that is gone; its argv and
+					// environment are let go. Then the id is spent, before
+					// `ended` is sent.
+					rmu.Lock()
+					if runs[rs.run] == rs {
+						delete(runs, rs.run)
+					}
+					rs.argv, rs.env, rs.cwd = nil, nil, nil
+					rmu.Unlock()
+					used.finish(rs.run)
+				})
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				h.runOne(ctx, conn, rs)
-				used.finish(rs.run)
-				// The run is over: forget it, so a late message for it is
-				// answered bad_run and does not pile up behind a reader
-				// that is gone; its argv and environment are let go.
-				rmu.Lock()
-				delete(runs, rs.run)
-				rs.argv, rs.env, rs.cwd, rs.files = nil, nil, nil, nil
-				rmu.Unlock()
+				rs.retire()
+				rs.files = nil
 				// The other slot, if it is out of use, is tried again now.
 				h.retrySlot(3 - rs.slot)
 			}()
@@ -449,7 +464,10 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				// for on the answer finds the count and the window as
 				// they are.
 				used.finish(run)
-				outstanding.Add(-1)
+				// The permit is held until the answer is sent: a client
+				// that does not read its answers cannot pile up checks
+				// blocked in the send.
+				defer outstanding.Add(-1)
 				_ = conn.Send(Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Result: res.Result, Reasons: res.Reasons, Reported: res.Reported})
 			}(m.Run)
 		case TypeGo, TypeRefuse, TypeTerminate, TypeCollected:

@@ -672,8 +672,17 @@ func approveCwd(run decider, final, expected string, o *runOutcome) {
 	o.Err = errors.New(textHelperCodes[runhelper.CodeCwdNotAllowed])
 }
 
+// helperRun is a run's end of the conversation with the helper
+// (*runhelper.Run); a seam for tests.
+type helperRun interface {
+	decider
+	Next(ctx context.Context) (runhelper.Message, error)
+	Terminate() error
+	Collected() error
+}
+
 // converse reads the helper's messages for the run until `ended`.
-func (lr *linuxRuns) converse(ctx context.Context, run *runhelper.Run, dir string, timeout time.Duration, o *runOutcome) {
+func (lr *linuxRuns) converse(ctx context.Context, run helperRun, dir string, timeout time.Duration, o *runOutcome) {
 	var limit <-chan time.Time
 	if timeout > 0 {
 		t := time.NewTimer(timeout)
