@@ -180,46 +180,40 @@ func parseControl(c string) (succ action, fail []action, ign action, err error) 
 	return succ, fail, ign, nil
 }
 
-// simpleLines says whether a file's lines are put together the same way by
-// libpam and by this reading: a "#" only as the first character that is not
-// a blank of a line, a backslash only directly before a newline and on a
-// line that is not a comment, and no control character but tab and newline
-// (libpam strips a comment anywhere in a line before it looks for a
-// trailing backslash, takes a backslash and blanks as a continuation, and
-// counts \r and \f as text). Any other file is not judged (chosen; not in
-// the spec: the stock files of Debian, Ubuntu, Fedora and Arch use a "#" only
-// at the start of a line, and no backslash).
-func simpleLines(text string) bool {
-	lines := strings.Split(text, "\n")
-	for n, line := range lines {
-		trimmed := strings.TrimLeft(line, " \t")
-		comment := strings.HasPrefix(trimmed, "#")
-		for i := 0; i < len(line); i++ {
-			c := line[i]
-			switch {
-			case c == '\\':
-				if comment || i != len(line)-1 || n == len(lines)-1 {
-					return false
-				}
-			case c == '#':
-				if !comment {
-					return false
-				}
-			case c == '\t':
-			case c < 0x20 || c == 0x7f:
-				return false
-			}
+// plainText says whether a file is text this reading and libpam can't take
+// apart differently: only tab, newline and the printable ASCII bytes, no
+// backslash at all, and no line of 1,000 bytes or more. libpam's own
+// line assembly (continuations, comments, the limit of its buffer, what
+// counts as a blank) differs between its versions, so any file that could
+// depend on it is not judged (chosen; not in the spec). The check covers
+// every byte of every file read, comments included.
+func plainText(text string) bool {
+	run := 0
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case c == '\n':
+			run = 0
+			continue
+		case c == '\t', c >= 0x20 && c <= 0x7e && c != '\\':
+		default:
+			return false
+		}
+		if run++; run >= maxPamLineBytes {
+			return false
 		}
 	}
 	return true
 }
 
+// maxPamLineBytes is the length from which a line is not judged.
+const maxPamLineBytes = 1000
+
 // ParsePam reads the `auth` lines of one file.
 func ParsePam(text string) ([]PamLine, error) {
-	if !simpleLines(text) {
+	if !plainText(text) {
 		return nil, errPam
 	}
-	text = strings.ReplaceAll(text, "\\\n", " ")
 	var out []PamLine
 	for _, raw := range strings.Split(text, "\n") {
 		l := strings.TrimSpace(raw)
@@ -253,6 +247,14 @@ func ParsePam(text string) ([]PamLine, error) {
 		case "auth":
 		default:
 			return nil, errPam
+		}
+		// libpam strips brackets at a word's start and splits inside a
+		// bracketed word: any bracket after the control field (a module's
+		// name or arguments, an include's name) is not judged.
+		for _, w := range f[2:] {
+			if strings.ContainsAny(w, "[]") {
+				return nil, errPam
+			}
 		}
 		line := PamLine{Optional: opt}
 		switch f[1] {
@@ -338,7 +340,9 @@ func expand(files PamFiles, name string, etcOnly bool, depth int, b *pamBudget) 
 		if l.AtInclude && !b.atInclude {
 			return nil, errPamAtInclude
 		}
-		sub, err := expand(files, l.Include, l.AtInclude, depth+1, b)
+		// On Debian's libpam every kind of include opens a relative name in
+		// /etc/pam.d only; elsewhere the three folders are searched.
+		sub, err := expand(files, l.Include, b.atInclude, depth+1, b)
 		if err != nil {
 			return nil, err
 		}
@@ -409,6 +413,9 @@ type StackResult struct {
 	Timestamp bool
 	// Nullok: a pam_unix module takes an empty password.
 	Nullok bool
+	// U2f: a pam_u2f module is in the stack (its configuration file may
+	// change what it asks for).
+	U2f bool
 	// Unknown is the first module the code does not know, if any.
 	Unknown string
 }
@@ -533,6 +540,15 @@ func scanModules(lines []PamLine, res *StackResult) {
 			}
 		case classTimestamp:
 			res.Timestamp = true
+		}
+		if l.Module == "pam_u2f" {
+			res.U2f = true
+			for _, a := range l.Args {
+				if strings.HasPrefix(a, "conf=") && res.Unknown == "" {
+					// A configuration file of its own is not read here.
+					res.Unknown = l.Module
+				}
+			}
 		}
 		if l.Module == "pam_unix" {
 			for _, a := range l.Args {
@@ -738,12 +754,14 @@ func (w *walker) run(lines []flatLine, rootokSucceeds bool) (map[outcome]bool, e
 // debian in ID_LIKE may build its own libpam, and is not judged. An
 // unreadable or empty text says no.
 func DebianLibpam(osRelease string) bool {
+	debian := false
 	for _, l := range strings.Split(osRelease, "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(l), "=")
 		if ok && k == "ID" {
+			// The last assignment wins, as when the file is sourced.
 			v = strings.Trim(v, "\"'")
-			return v == "debian" || v == "ubuntu"
+			debian = v == "debian" || v == "ubuntu"
 		}
 	}
-	return false
+	return debian
 }

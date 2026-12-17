@@ -1357,16 +1357,44 @@ func TestSudoersWalkStopsAtTheBound(t *testing.T) {
 	}
 }
 
-// @include opens a relative name only in /etc/pam.d: a file that is only in
-// /usr/lib/pam.d is not found, while an `include` line finds it.
-func TestAtIncludeLooksOnlyInEtcPamD(t *testing.T) {
+// On Debian's libpam every include (@include, include, substack) opens a
+// relative name in /etc/pam.d only: a file that is only in /usr/lib/pam.d is
+// not found. Elsewhere `include` and `substack` search the three folders.
+func TestIncludesLookOnlyInEtcPamDOnDebian(t *testing.T) {
 	for name, c := range map[string]struct {
-		line string
-		want string
-	}{"@include": {"@include vt-extra", OutNotChecked}, "include": {"auth include vt-extra", OutClear}} {
+		line, release, want string
+	}{
+		"@include":             {"@include vt-extra", "ID=debian\n", OutNotChecked},
+		"include":              {"auth include vt-extra", "ID=debian\n", OutNotChecked},
+		"substack":             {"auth substack vt-extra", "ID=ubuntu\n", OutNotChecked},
+		"include, not Debian":  {"auth include vt-extra", "ID=fedora\n", OutClear},
+		"substack, not Debian": {"auth substack vt-extra", "ID=fedora\n", OutClear},
+		"@include, not Debian": {"@include vt-extra", "ID=fedora\n", OutNotChecked},
+	} {
 		s := baseSys(t)
+		s.files["/etc/os-release"] = fakeFile{data: c.release}
 		s.files["/etc/pam.d/sudo"] = fakeFile{data: c.line + "\nauth required pam_unix.so\n"}
+		s.files["/etc/pam.d/su"] = fakeFile{data: "auth required pam_unix.so\n"}
+		s.files["/etc/pam.d/other"] = fakeFile{data: "auth required pam_unix.so\n"}
 		s.files["/usr/lib/pam.d/vt-extra"] = fakeFile{data: "auth required pam_env.so\n"}
+		if o := runCheck(t, s, nil); o.Result != c.want {
+			t.Errorf("%s: %+v", name, o)
+		}
+	}
+}
+
+// pam_u2f's own configuration file, or a conf= argument, is not judged.
+func TestPamU2fConfigIsNotJudged(t *testing.T) {
+	for name, c := range map[string]struct {
+		args string
+		file bool
+		want string
+	}{"plain": {"", false, OutClear}, "conf file": {"", true, OutNotChecked}, "conf argument": {" conf=/x", false, OutNotChecked}} {
+		s := baseSys(t)
+		s.files["/etc/pam.d/sudo"] = fakeFile{data: "auth sufficient pam_u2f.so" + c.args + "\nauth required pam_unix.so\n"}
+		if c.file {
+			s.files["/etc/security/pam_u2f.conf"] = fakeFile{data: "x\n"}
+		}
 		if o := runCheck(t, s, nil); o.Result != c.want {
 			t.Errorf("%s: %+v", name, o)
 		}

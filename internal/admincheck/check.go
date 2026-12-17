@@ -916,6 +916,14 @@ func (k *checkRun) pam() {
 		case res.NoPassword:
 			k.c.Admin(RPamNoPassword, svc)
 		}
+		if res.U2f && err == nil {
+			// pam_u2f reads /etc/security/pam_u2f.conf for what the
+			// arguments leave out: if the file is there, or can't be told,
+			// the stack is not judged (chosen; not in the spec).
+			if _, ok := k.input("pam", "/etc/security/pam_u2f.conf", maxInput); ok {
+				k.c.NotChecked(NUnparsed, "pam")
+			}
+		}
 		if res.Timestamp {
 			k.c.Report("pam_timestamp", svc)
 		}
