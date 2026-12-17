@@ -176,7 +176,7 @@ func (e *svcEnv) show(prop string) string {
 func (e *svcEnv) writeConfig(mode os.FileMode, mutate func(map[string]any)) {
 	e.t.Helper()
 	cfg := map[string]any{"member_uid": e.memberUID, "connector_uid": e.connUID, "runner_uids": []uint32{e.runnerUID[0], e.runnerUID[1]},
-		"idle_stop_seconds": 10}
+		"idle_stop_seconds": 30}
 	if mutate != nil {
 		mutate(cfg)
 	}
@@ -531,7 +531,7 @@ func TestRootServiceConfigUIDsDiffer(t *testing.T) {
 	e.writeConfig(0o640, func(c map[string]any) { c["runner_uids"] = []uint32{e.runnerUID[0], e.runnerUID[0]} })
 	e.restartService()
 	got := dialOutcome(e.name, channel.OpStatus)
-	if !strings.Contains(got, "Runs and proxies are off: an account of this pairing is missing, or is not the one its configuration names.") {
+	if !strings.Contains(got, "Runs and proxies are off: an account of this pairing is missing, is not the one its configuration names, or the connector's own group is not its primary group.") {
 		t.Errorf("status: %q", got)
 	}
 }
@@ -615,7 +615,8 @@ func TestRootServiceStubShowsRefusal(t *testing.T) {
 	})
 }
 
-// A service whose own groups include the member group refuses runs.
+// A service whose own groups include the member group refuses runs (a gid
+// no group names is the unit test's: systemd won't start a unit holding one).
 func TestRootServiceHeldGroupRefusal(t *testing.T) {
 	e := setupSvc(t)
 	// The unit gives the connector the member group as a supplementary
@@ -631,7 +632,8 @@ func TestRootServiceHeldGroupRefusal(t *testing.T) {
 	e.cmd("systemctl", "daemon-reload")
 	e.restartService()
 	got := dialOutcome(e.name, channel.OpStatus)
-	if !strings.Contains(got, "Runs and proxies are off: the connector holds a group that gives an administrator's rights, or the member's group.") {
+	const want = "Runs and proxies are off: the connector holds a group other than its own."
+	if !strings.Contains(got, want) {
 		t.Errorf("status: %q", got)
 	}
 }

@@ -1044,7 +1044,7 @@ func TestAdminGroupsCountByGid(t *testing.T) {
 // Root's operations on Linux are pair, forget and status exactly; Admit
 // would allow root the live query and the runners op, so the listener
 // narrows it (TestRootChannel dials them as root).
-func TestRootOpsAreExactlyThree(t *testing.T) {
+func TestChannelRootOpsAreExactlyThree(t *testing.T) {
 	want := map[Op]bool{OpPair: true, OpForget: true, OpStatus: true}
 	if len(rootOps) != len(want) {
 		t.Errorf("rootOps %v", rootOps)
