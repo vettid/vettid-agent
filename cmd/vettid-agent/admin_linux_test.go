@@ -498,3 +498,47 @@ func TestEachConnectionIsANewEpoch(t *testing.T) {
 		t.Errorf("a failed connection counted: %d -> %d", before, after)
 	}
 }
+
+// An older admin answer is never dropped: one that is the member's sets the
+// flag though a newer one was only the service's.
+func TestAnOlderMemberAdminIsNotDropped(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdminFrom(adminMsgGen(9, runhelper.AdminAdmin, "svc_group"), 1)
+	if lr.memberAdmin.Load() {
+		t.Fatal("a service-only admin set the member's flag")
+	}
+	lr.applyAdminFrom(adminMsgGen(8, runhelper.AdminAdmin, "group:docker"), 1)
+	if !lr.memberAdmin.Load() {
+		t.Error("an older member admin was dropped")
+	}
+}
+
+// A clear with no number is never later, even on a later connection.
+func TestAnUnnumberedClearIsNeverLater(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdminFrom(adminMsgGen(5, runhelper.AdminAdmin, "group:docker"), 1)
+	lr.applyAdminFrom(adminMsgGen(0, runhelper.AdminClear), 2)
+	if !lr.memberAdmin.Load() {
+		t.Error("an unnumbered clear lifted an admin")
+	}
+}
+
+// A run's `admin` is ordered by the connection the run came on: a late
+// clear from an earlier connection does not lift an admin of a later one.
+func TestARunsAdminIsOrderedByItsConnection(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdminFrom(adminMsgGen(1, runhelper.AdminAdmin, "group:docker"), 3)
+	lr.mu.Lock()
+	lr.clientEpoch = 3
+	lr.mu.Unlock()
+	clean := true
+	s := &scriptedRun{msgs: []runhelper.Message{
+		adminMsgGen(57, runhelper.AdminClear),
+		{Type: runhelper.TypeEnded, Clean: &clean},
+	}}
+	o := runOutcome{epoch: 2}
+	lr.converse(context.Background(), s, "/var/lib/vettid-agent-run/work/1-abc", time.Second, &o)
+	if !lr.memberAdmin.Load() {
+		t.Error("a run's late clear from an earlier connection lifted a later admin")
+	}
+}
