@@ -1052,9 +1052,23 @@ func rawScenarios(t *testing.T, n string, cfg channel.ServiceConfig) {
 	out("refuse_with_fds", ask(runhelper.Message{Type: runhelper.TypeRefuse, Run: "0123456789abcdef0123456789abcdef"}, nul))
 	out("helper_type", ask(runhelper.Message{Type: runhelper.TypeStarted, Run: "0123456789abcdef0123456789abcdef"}))
 	// A run id used twice on a connection.
-	c := dial()
-	for i := 0; i < 2; i++ {
-		_, _, _ = c.Read()
+	// (The last connection may still be ending: a connection closed
+	// unanswered is tried again.)
+	var c *runhelper.Conn
+	for try := 0; try < 50; try++ {
+		c = dial()
+		ok := true
+		for i := 0; i < 2; i++ {
+			if _, _, err := c.Read(); err != nil {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			break
+		}
+		c.Close()
+		time.Sleep(200 * time.Millisecond)
 	}
 	m = start()
 	_ = c.Send(m, with(g, streams()...)...)
