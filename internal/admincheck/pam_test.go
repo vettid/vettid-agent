@@ -365,7 +365,7 @@ func TestAtIncludeOnlyWhereLibpamKnowsIt(t *testing.T) {
 		t.Errorf("Debian: %v", err)
 	}
 	for text, want := range map[string]bool{
-		"ID=debian\n": true, "ID=ubuntu\nID_LIKE=debian\n": true, "ID=\"linuxmint\"\nID_LIKE=\"ubuntu debian\"\n": true,
+		"ID=debian\n": true, "ID=ubuntu\n": true, "ID=ubuntu\nID_LIKE=debian\n": true, "ID=\"linuxmint\"\nID_LIKE=\"ubuntu debian\"\n": true,
 		"ID=fedora\n": false, "ID=arch\n": false, "": false, "ID=debianish\n": false, "NAME=debian\n": false,
 	} {
 		if got := DebianLibpam(text); got != want {
