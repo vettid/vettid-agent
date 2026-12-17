@@ -456,6 +456,7 @@ func TestParseRefusal(t *testing.T) {
 		}
 	}
 	for _, out := range []string{
+		"ActiveState=activating\nSubState=start\nResult=exit-code\nExecMainStatus=110\n",
 		failed("1"), failed("109"), failed("113"), failed("x"),
 		"ActiveState=active\nResult=success\nExecMainStatus=110\n",
 		"ActiveState=failed\nResult=signal\nExecMainStatus=110\n",
@@ -465,6 +466,10 @@ func TestParseRefusal(t *testing.T) {
 		if err := parseRefusal(out); err != nil {
 			t.Errorf("%q: %v", out, err)
 		}
+	}
+	var re *serviceRefusedError
+	if err := parseRefusal("ActiveState=activating\nSubState=auto-restart\nResult=exit-code\nExecMainStatus=110\n"); !errors.As(err, &re) || re.code != 110 {
+		t.Errorf("a unit waiting to restart: %v", err)
 	}
 	err := parseRefusal(failed("110"))
 	if !strings.Contains(err.Error(), "configuration file is missing") || !strings.Contains(err.Error(), "journal") {
@@ -490,7 +495,7 @@ func TestServiceRefusalAsksSystemctl(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	got, _ := os.ReadFile(args)
-	if strings.TrimSpace(string(got)) != "show --property=ActiveState,Result,ExecMainStatus -- vettid-agent-work.service" {
+	if strings.TrimSpace(string(got)) != "show --property=ActiveState,SubState,Result,ExecMainStatus -- vettid-agent-work.service" {
 		t.Errorf("systemctl got %q", got)
 	}
 	systemctlPath = filepath.Join(dir, "missing")

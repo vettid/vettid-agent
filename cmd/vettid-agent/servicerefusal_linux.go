@@ -27,7 +27,7 @@ var systemctlPath = "/usr/bin/systemctl"
 func serviceRefusal(n string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c := exec.CommandContext(ctx, systemctlPath, "show", "--property=ActiveState,Result,ExecMainStatus", "--", install.ConnectorServiceUnit(n))
+	c := exec.CommandContext(ctx, systemctlPath, "show", "--property=ActiveState,SubState,Result,ExecMainStatus", "--", install.ConnectorServiceUnit(n))
 	c.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	out, err := c.Output()
 	if err != nil {
@@ -36,7 +36,8 @@ func serviceRefusal(n string) error {
 	return parseRefusal(string(out))
 }
 
-// parseRefusal reads `systemctl show`'s properties.
+// parseRefusal reads `systemctl show`'s properties: the unit failed, or
+// waits to restart, after exiting with one of the service's own codes.
 func parseRefusal(out string) error {
 	props := map[string]string{}
 	for _, l := range strings.Split(out, "\n") {
@@ -44,7 +45,10 @@ func parseRefusal(out string) error {
 			props[k] = v
 		}
 	}
-	if props["ActiveState"] != "failed" || props["Result"] != "exit-code" {
+	// failed, or waiting to start again (Restart=on-failure holds the
+	// unit in auto-restart for RestartSec after each failed start).
+	stopped := props["ActiveState"] == "failed" || (props["ActiveState"] == "activating" && props["SubState"] == "auto-restart")
+	if !stopped || props["Result"] != "exit-code" {
 		return nil
 	}
 	code, err := strconv.ParseUint(props["ExecMainStatus"], 10, 32)
