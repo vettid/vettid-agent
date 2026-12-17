@@ -64,11 +64,13 @@ func TestExecEndsTheGroup(t *testing.T) {
 		}
 		return strings.Contains(string(st), ") Z ")
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for !gone() && time.Now().Before(deadline) {
+	// Decided once: a pid that is gone can be given to a new process at
+	// once, so it is not looked at again after it was seen gone.
+	ended := gone()
+	for deadline := time.Now().Add(10 * time.Second); !ended && time.Now().Before(deadline); ended = gone() {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !gone() {
+	if !ended {
 		t.Errorf("the child %d of the program is still running (SIGKILL pending: %v)", pid, sigkillPending(pid))
 		_ = unix.Kill(pid, unix.SIGKILL)
 	}
