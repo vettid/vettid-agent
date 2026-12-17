@@ -35,7 +35,8 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 			` & ((echo x>>in\in.txt) 2>nul && echo IN-CHANGED || echo IN-UNCHANGED)` +
 			` & ((echo y>in\new.txt) 2>nul && echo IN-ADDED || echo IN-NOT-ADDED)` +
 			` & copy /y in\in.txt out\copy.txt >nul` +
-			` & echo token=` + stand + `>out\secret.txt`},
+			` & echo token=` + stand + `>out\secret.txt` +
+			` & echo out=` + stand + ` & echo err=` + stand + ` 1>&2`},
 		Inputs:  []channel.TestRunInput{{Name: "in.txt", Approved: int64(len(input)), Data: input}},
 		Outputs: []string{"copy.txt", "secret.txt", "never.txt"},
 		Redact:  stand,
@@ -71,6 +72,11 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 	if s := string(a.Outputs[1].Data); strings.Contains(s, stand) || !strings.Contains(s, "token=[REDACTED]") {
 		t.Errorf("secret.txt: %q", s)
 	}
+	// Standard output and standard error are redacted too, and the answer
+	// counts the two replacements.
+	if !strings.Contains(a.Output, "out=[REDACTED]") || !strings.Contains(a.ErrOutput, "err=[REDACTED]") || a.Redacted != 2 {
+		t.Errorf("the streams: redacted %d, output %q, standard error %q", a.Redacted, a.Output, a.ErrOutput)
+	}
 
 	// Links among the outputs: a pair of hard links to one file (count
 	// 2), a junction to the service's state folder, and a hard link to a
@@ -91,6 +97,7 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 			` & mklink /J out\j ` + in.stateDir +
 			` & mklink /H out\h.txt ` + runnersDir + `\passwords`},
 		Outputs: []string{"a.txt", "b.txt", "j", "h.txt"},
+		Redact:  stand,
 	})
 	a = runAnswer(t, "a run leaving links", text, code)
 	t.Logf("a run leaving links: output %q", a.text())
@@ -136,6 +143,7 @@ func realRunFiles(t *testing.T, in *installed, cmd string) {
 	text, code = sendTestRun(t, in.n, channel.TestRunRequest{Program: helper,
 		Args:    []string{"out", runnersDir},
 		Outputs: []string{"passwords", "other"},
+		Redact:  stand,
 	})
 	a = runAnswer(t, "a run turning work\\out into a mount point", text, code)
 	t.Logf("work\\out turned into a mount point by the runner: output %q", a.text())
