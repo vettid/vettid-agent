@@ -190,7 +190,7 @@ const textOldKeyCopy = "The old sealed key could not be overwritten (%v), so a c
 // textOldKeyUnsynced is added instead when the seal's folder could not be
 // synced: the old file is then usually unlinked, with its bytes in freed
 // blocks rather than under a second link.
-const textOldKeyUnsynced = "The old sealed key's bytes were not overwritten, because the folder could not be synced: after a crash the old %s may come back, and its bytes may stay in the disk's free space until it is reused."
+const textOldKeyUnsynced = "The old sealed key's bytes were not overwritten, because the folder could not be synced: after a crash the old %s may come back, and its bytes may stay in the disk's free space until it is reused. If another link or backup of the old credential exists, remove that copy too."
 
 // textWipeNotDurable is said when the state's files are removed and only the
 // folder's sync failed.
