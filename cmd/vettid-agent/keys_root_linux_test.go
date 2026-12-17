@@ -1,0 +1,755 @@
+//go:build linux
+
+package main
+
+// Root tests of the connector's data key (AGENT-PLAN A5.6, part 2;
+// AGENT-LINUX-RUNTIME §5, §13), on the throwaway pairings of
+// service_root_linux_test.go: the real units, with LoadCredentialEncrypted=
+// loading a key sealed by systemd-creds; the elevated pair's and forget's
+// key steps, with the real systemctl, the real lock and the real uid drop of
+// state-wipe. The host-key tests run anywhere root tests run, CI included.
+// The TPM tests need a TPM 2.0 and make their own with swtpm and the kernel's
+// vtpm proxy (the Lima VM has both); they skip, saying why, where there is
+// none, and never where a real TPM is there (they would clear it).
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/pairing"
+	"github.com/vettid/vettid-agent/internal/protect"
+	"github.com/vettid/vettid-agent/internal/state"
+	"github.com/vettid/vettid-agent/internal/syscred"
+)
+
+// TestRootHelperStateWipe is `state-wipe` as the elevated command starts
+// it: as the connector's account, by the real uid drop.
+func TestRootHelperStateWipe(t *testing.T) {
+	if os.Getenv(rootRoleVar) != "statewipe" {
+		t.Skip("a helper process of the root tests")
+	}
+	args := []string{"--name", os.Getenv("VETTID_TEST_NAME")}
+	if os.Getenv("VETTID_TEST_CHECK") == "1" {
+		args = append(args, "--check")
+	}
+	os.Exit(runStateWipe(args, os.Stdout, os.Stderr))
+}
+
+// TestRootHelperMakeState makes the pairing's state file as the connector's
+// account, under the key in VETTID_TEST_KEYHEX (which it puts in a
+// credentials folder of its own, as systemd would).
+func TestRootHelperMakeState(t *testing.T) {
+	if os.Getenv(rootRoleVar) != "makestate" {
+		t.Skip("a helper process of the root tests")
+	}
+	n := os.Getenv("VETTID_TEST_NAME")
+	key, err := hex.DecodeString(os.Getenv("VETTID_TEST_KEYHEX"))
+	if err != nil || len(key) != 32 {
+		fmt.Println("makestate: bad key")
+		os.Exit(1)
+	}
+	cd, err := os.MkdirTemp("", "cred")
+	if err != nil {
+		fmt.Println("makestate:", err)
+		os.Exit(1)
+	}
+	defer os.RemoveAll(cd)
+	if err := os.WriteFile(filepath.Join(cd, protect.CredentialName(n)), key, 0o400); err != nil {
+		fmt.Println("makestate:", err)
+		os.Exit(1)
+	}
+	os.Setenv("CREDENTIALS_DIRECTORY", cd)
+	st, err := state.Open(filepath.Join(stateRoot, n))
+	if err != nil {
+		fmt.Println("makestate:", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+	raw, _ := (&pairing.Record{Phase: pairing.PhasePaired, Device: []byte(`{"name":"agent","vault_id":"v1","device_id":"d1"}`)}).Encode()
+	if err := st.Create(protect.NewSystemdCred(n), raw); err != nil {
+		fmt.Println("makestate:", err)
+		os.Exit(1)
+	}
+	fmt.Println("makestate: ok")
+}
+
+// seal seals key (a fresh one if nil) as the pairing's credential.
+func (e *svcEnv) seal(mode syscred.Mode) []byte {
+	e.t.Helper()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		e.t.Fatal(err)
+	}
+	e.sealKey(mode, key)
+	return key
+}
+
+func (e *svcEnv) sealKey(mode syscred.Mode, key []byte) {
+	e.t.Helper()
+	warn, err := (&syscred.Sealer{}).Seal(e.cfgDir, e.name, mode, key)
+	if err != nil {
+		e.t.Fatalf("seal: %v", err)
+	}
+	if warn != nil {
+		e.t.Logf("seal: %v", warn)
+	}
+}
+
+func (e *svcEnv) credPath() string { return filepath.Join(e.cfgDir, syscred.CredFile) }
+
+// credKey is the key the sealed credential holds, as root unseals it.
+func (e *svcEnv) credKey() []byte {
+	e.t.Helper()
+	out, err := exec.Command("/usr/bin/systemd-creds", "decrypt", "--name="+syscred.CredentialName(e.name), e.credPath(), "-").Output()
+	if err != nil {
+		e.t.Fatalf("decrypt: %v", err)
+	}
+	return out
+}
+
+// makeState makes the pairing's state file under key, as the connector.
+func (e *svcEnv) makeState(key []byte) {
+	e.t.Helper()
+	c := exec.Command(e.bin, "-test.run=^TestRootHelperMakeState$", "-test.count=1")
+	c.Env = []string{"PATH=/usr/bin:/bin", rootRoleVar + "=makestate", "VETTID_TEST_NAME=" + e.name, "VETTID_TEST_KEYHEX=" + hex.EncodeToString(key)}
+	c.Dir = "/"
+	_, gid := idsOf(e.t, e.conn)
+	c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: e.connUID, Gid: gid, Groups: []uint32{}}}
+	out, err := c.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "makestate: ok") {
+		e.t.Fatalf("make state: %v %s", err, out)
+	}
+}
+
+func (e *svcEnv) statePath() string { return filepath.Join(e.stateDir, state.StateFileName) }
+
+// keys is the elevated commands' steps as the binary runs them, with
+// state-wipe started as the test binary.
+func (e *svcEnv) keys() *keyOps {
+	old := stateWipeCommand
+	e.t.Cleanup(func() { stateWipeCommand = old })
+	stateWipeCommand = func(n string, check bool) (string, []string, []string, error) {
+		env := []string{"PATH=/usr/bin:/bin", rootRoleVar + "=statewipe", "VETTID_TEST_NAME=" + n}
+		if check {
+			env = append(env, "VETTID_TEST_CHECK=1")
+		}
+		return e.bin, []string{"-test.run=^TestRootHelperStateWipe$", "-test.count=1"}, env, nil
+	}
+	return newKeyOps()
+}
+
+// status is the service's status text as root gets it.
+func (e *svcEnv) status() string { return dialOutcome(e.name, channel.OpStatus) }
+
+// watchCred polls the sealed key's file and counts the times it was not
+// there; stop returns the count.
+func (e *svcEnv) watchCred() (stop func() int64) {
+	var missing atomic.Int64
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if _, err := os.Lstat(e.credPath()); err != nil {
+				missing.Add(1)
+			}
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	return func() int64 { close(done); <-finished; return missing.Load() }
+}
+
+func (e *svcEnv) active(unit string) bool {
+	return strings.TrimSpace(e.cmdOut("systemctl", "is-active", unit)) == "active"
+}
+
+// mustRead returns the file's bytes.
+func mustRead(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// With the host key (--no-tpm): the unit loads the sealed key, the service
+// reads its 32 bytes and opens the state; pair --restart replaces the key and
+// the state; forget leaves a placeholder; the sealed file is never missing;
+// the member can read neither the sealed key nor the state.
+func TestRootKeyHostKeyPath(t *testing.T) {
+	e := setupSvc(t)
+	k := e.keys()
+	// The service started with the credential (it refuses to run without
+	// a 32-byte key) and says the keys are the host key's.
+	got := e.status()
+	if !strings.HasPrefix(got, "ok 0 Not paired.") || !strings.Contains(got, syscred.TextHostKeyStatus) || !strings.Contains(got, "stays on this computer until an administrator runs `vettid-agent forget") {
+		t.Fatalf("status: %q", got)
+	}
+	// The key it was given is the one sealed: a state file made under that
+	// key opens.
+	e.makeState(e.credKey())
+	e.restartService()
+	got = e.status()
+	if !strings.Contains(got, `Paired: yes, as "agent"`) || !strings.Contains(got, syscred.TextHostKeyStatus) {
+		t.Fatalf("status with a state: %q", got)
+	}
+	// The unit's credentials folder, as the running service sees it: one
+	// file, 32 bytes, in a folder only root and the service's account can
+	// reach.
+	pid := e.show("MainPID")
+	env := mustRead(t, "/proc/"+pid+"/environ")
+	var credDir string
+	for _, kv := range bytes.Split(env, []byte{0}) {
+		if v, ok := bytes.CutPrefix(kv, []byte("CREDENTIALS_DIRECTORY=")); ok {
+			credDir = string(v)
+		}
+	}
+	if credDir == "" {
+		t.Fatal("the service has no CREDENTIALS_DIRECTORY")
+	}
+	if st, err := os.Stat(filepath.Join(credDir, syscred.CredentialName(e.name))); err != nil || st.Size() != 32 {
+		t.Errorf("the credential as the service sees it: %v %v", st, err)
+	}
+	if _, err := os.Stat(filepath.Join(credDir, syscred.CredFile)); err == nil {
+		t.Error("the sealed file is in the credentials folder")
+	}
+	// The member can read neither.
+	for _, p := range []string{e.credPath(), e.statePath(), filepath.Join(credDir, syscred.CredentialName(e.name))} {
+		c := exec.Command("/usr/bin/cat", p)
+		c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: e.memberUID, Gid: e.memberUID, Groups: []uint32{}}}
+		if out, err := c.CombinedOutput(); err == nil {
+			t.Errorf("the member read %s: %q", filepath.Base(p), out)
+		}
+	}
+	before := mustRead(t, e.credPath())
+	old := filepath.Join(t.TempDir(), "old-link")
+	if err := os.Link(e.credPath(), old); err != nil {
+		t.Fatal(err)
+	}
+	oldKey := e.credKey()
+
+	// pair --restart: the state and the key are replaced; the sealed file is
+	// never missing; the service runs, with the new key and no pairing.
+	stop := e.watchCred()
+	var out bytes.Buffer
+	if rc := k.pair(e.name, true, &out); rc != 0 {
+		stop()
+		t.Fatalf("pair --restart: %d %s", rc, out.String())
+	}
+	if n := stop(); n != 0 {
+		t.Errorf("the sealed key was missing %d times during pair", n)
+	}
+	if _, err := os.Lstat(e.statePath()); !os.IsNotExist(err) {
+		t.Error("the old state file is left")
+	}
+	after := mustRead(t, e.credPath())
+	if bytes.Equal(before, after) || bytes.Equal(oldKey, e.credKey()) {
+		t.Error("the key was not replaced")
+	}
+	if b := mustRead(t, old); !bytes.Equal(b, make([]byte, len(b))) {
+		t.Error("the old sealed bytes were not overwritten")
+	}
+	if !e.active(e.service) || !e.active(e.socket) {
+		t.Errorf("after pair: service %q socket %q", e.show("ActiveState"), e.cmdOut("systemctl", "is-active", e.socket))
+	}
+	if got := e.status(); !strings.HasPrefix(got, "ok 0 Not paired.") {
+		t.Errorf("status after pair: %q", got)
+	}
+	// Without --restart and with a pairing: refused before anything changes.
+	e.makeState(e.credKey())
+	e.restartService()
+	before = mustRead(t, e.credPath())
+	out.Reset()
+	if rc := k.pair(e.name, false, &out); rc != 1 || !strings.Contains(out.String(), "--restart") {
+		t.Fatalf("pair without --restart: %d %q", rc, out.String())
+	}
+	if !bytes.Equal(before, mustRead(t, e.credPath())) || !e.active(e.service) {
+		t.Error("a refused pair changed the key or stopped the service")
+	}
+	if _, err := os.Lstat(e.statePath()); err != nil {
+		t.Error("a refused pair removed the state")
+	}
+
+	// forget: the state is gone, a placeholder replaces the key, the socket
+	// is up, the service is not started by it.
+	stop = e.watchCred()
+	out.Reset()
+	var errOut bytes.Buffer
+	if rc := k.forget(e.name, &out, &errOut); rc != 0 {
+		stop()
+		t.Fatalf("forget: %d %s %s", rc, out.String(), errOut.String())
+	}
+	if n := stop(); n != 0 {
+		t.Errorf("the sealed key was missing %d times during forget", n)
+	}
+	if !strings.Contains(out.String(), "Forgotten") {
+		t.Errorf("forget said %q", out.String())
+	}
+	if _, err := os.Lstat(e.statePath()); !os.IsNotExist(err) {
+		t.Error("forget left the state file")
+	}
+	if bytes.Equal(before, mustRead(t, e.credPath())) {
+		t.Error("forget kept the old sealed key")
+	}
+	if !e.active(e.socket) || e.active(e.service) {
+		t.Errorf("after forget: socket %v service %q", e.active(e.socket), e.show("ActiveState"))
+	}
+	if got := e.status(); !strings.HasPrefix(got, "ok 0 Not paired.") {
+		t.Errorf("status after forget: %q", got)
+	}
+}
+
+// A seal that stops between its steps leaves the old sealed key in place and
+// loadable, and no new file.
+func TestRootKeyStoppedSealKeepsTheOldKey(t *testing.T) {
+	e := setupSvc(t)
+	before := mustRead(t, e.credPath())
+	key := make([]byte, 32)
+	rand.Read(key)
+	s := &syscred.Sealer{FS: failRename{}}
+	if _, err := s.Seal(e.cfgDir, e.name, syscred.ModeHost, key); err == nil {
+		t.Fatal("the seal did not stop")
+	}
+	if !bytes.Equal(before, mustRead(t, e.credPath())) {
+		t.Error("the old sealed key changed")
+	}
+	if _, err := os.Lstat(filepath.Join(e.cfgDir, syscred.CredNew)); !os.IsNotExist(err) {
+		t.Error("data-key.cred.new is left")
+	}
+	e.restartService()
+	if got := e.status(); !strings.HasPrefix(got, "ok 0 Not paired.") {
+		t.Errorf("the unit does not start on the old key: %q", got)
+	}
+	// A leftover data-key.cred.new, even a link, is replaced by the next seal.
+	if err := os.Symlink("/etc/passwd", filepath.Join(e.cfgDir, syscred.CredNew)); err != nil {
+		t.Fatal(err)
+	}
+	e.seal(syscred.ModeHost)
+	if b, _ := os.ReadFile("/etc/passwd"); bytes.Contains(mustRead(t, e.credPath()), b[:8]) {
+		t.Error("the link was followed")
+	}
+	if _, err := os.Lstat(filepath.Join(e.cfgDir, syscred.CredNew)); !os.IsNotExist(err) {
+		t.Error("data-key.cred.new is left after the next seal")
+	}
+}
+
+// failRename is the real file steps with the rename failing: a stop between
+// the tool and the rename.
+type failRename struct{}
+
+func (failRename) Remove(p string) error { return os.Remove(p) }
+func (failRename) OpenOld(string) (syscred.Old, error) {
+	return nil, nil
+}
+func (failRename) CheckNew(string) error    { return nil }
+func (failRename) Rename(_, _ string) error { return errors.New("stopped") }
+func (failRename) SyncDir(string) error     { return nil }
+
+// state-wipe, started by the elevated command as the connector's account,
+// refuses a link, a FIFO, a file with two links and a file of another owner
+// in the state folder; root follows none of them, and the elevated pair
+// --restart stops with the service stopped and nothing sealed.
+func TestRootKeyStateWipeRefusals(t *testing.T) {
+	e := setupSvc(t)
+	k := e.keys()
+	_ = e.status() // the service makes the state folder
+	canary := filepath.Join(t.TempDir(), "canary")
+	if err := os.WriteFile(canary, []byte("outside the folder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plant := map[string]func(p string) error{
+		"a link":           func(p string) error { return os.Symlink(canary, p) },
+		"a FIFO":           func(p string) error { return syscall.Mkfifo(p, 0o600) },
+		"a file of root's": func(p string) error { return os.WriteFile(p, []byte("x"), 0o666) },
+		"two links": func(p string) error {
+			if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+				return err
+			}
+			if err := os.Chown(p, int(e.connUID), -1); err != nil {
+				return err
+			}
+			return os.Link(p, filepath.Join(e.stateDir, "other"))
+		},
+	}
+	for name, f := range plant {
+		t.Run(name, func(t *testing.T) {
+			p := e.statePath()
+			os.Remove(p)
+			os.Remove(filepath.Join(e.stateDir, "other"))
+			if err := f(p); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(filepath.Join(e.stateDir, "other"))
+			defer os.Remove(p)
+			before := mustRead(t, canary)
+			for _, check := range []bool{true, false} {
+				got, err := k.wipe(e.name, keyConfig{ConnectorUID: e.connUID}, check)
+				if err == nil || !strings.Contains(err.Error(), "refused") {
+					t.Fatalf("check=%v: %q %v", check, got, err)
+				}
+			}
+			if !bytes.Equal(before, mustRead(t, canary)) {
+				t.Error("the file the link names changed")
+			}
+			if _, err := os.Lstat(p); err != nil {
+				t.Errorf("the planted file was removed: %v", err)
+			}
+			// pair --restart and forget stop at it, with nothing sealed.
+			credBefore := mustRead(t, e.credPath())
+			var out, errOut bytes.Buffer
+			if rc := k.pair(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), "refused") {
+				t.Errorf("pair --restart: %d %q", rc, out.String())
+			}
+			if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "refused") {
+				t.Errorf("forget: %d %q", rc, errOut.String())
+			}
+			if !bytes.Equal(credBefore, mustRead(t, e.credPath())) {
+				t.Error("the key was replaced")
+			}
+		})
+	}
+}
+
+// The state-wipe the elevated command starts really is the connector's
+// account: a member who runs it is refused, and so is root.
+func TestRootKeyStateWipeNeedsTheConnectorAccount(t *testing.T) {
+	e := setupSvc(t)
+	for _, who := range []string{e.member, "root"} {
+		c := exec.Command(e.bin, "-test.run=^TestRootHelperStateWipe$", "-test.count=1")
+		c.Env = []string{"PATH=/usr/bin:/bin", rootRoleVar + "=statewipe", "VETTID_TEST_NAME=" + e.name}
+		if who != "root" {
+			c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: e.memberUID, Gid: e.memberUID, Groups: []uint32{}}}
+		}
+		out, err := c.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "not run as the pairing's connector account") {
+			t.Errorf("%s: %v %q", who, err, out)
+		}
+	}
+	// With the connector's uid but a supplementary group held, refused.
+	c := exec.Command(e.bin, "-test.run=^TestRootHelperStateWipe$", "-test.count=1")
+	c.Env = []string{"PATH=/usr/bin:/bin", rootRoleVar + "=statewipe", "VETTID_TEST_NAME=" + e.name}
+	_, gid := idsOf(t, e.conn)
+	c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: e.connUID, Gid: gid, Groups: []uint32{gid}}}
+	if out, err := c.CombinedOutput(); err == nil || !strings.Contains(string(out), "supplementary group") {
+		t.Errorf("held group: %v %q", err, out)
+	}
+}
+
+// A state file sealed under another key does not open; the credential's
+// name binds it to the pairing (systemd refuses it under another name).
+func TestRootKeyNameBindsTheCredential(t *testing.T) {
+	a := setupSvc(t)
+	b := setupSvc(t)
+	// A's sealed key under B's path: B's unit fails to load it.
+	if err := os.WriteFile(b.credPath(), mustRead(t, a.credPath()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.restartService()
+	b.poke()
+	var re *serviceRefusedError
+	waitFor(t, "systemd's record of the refusal", 20*time.Second, func() bool {
+		return errors.As(serviceRefusal(b.name), &re) && re.code == codeCredentials
+	})
+	if !strings.Contains(re.Error(), "could not unseal its data key") {
+		t.Errorf("text %q", re)
+	}
+	// And the stub shows it.
+	if got := b.as(b.member, "stub", channel.OpStatus); !strings.Contains(got, "could not unseal its data key") {
+		t.Errorf("the stub says %q", got)
+	}
+	// A's state under another key of A's: it does not open.
+	a.makeState(a.credKey())
+	a.sealKey(syscred.ModeHost, bytes.Repeat([]byte{7}, 32))
+	a.restartService()
+	got := a.status()
+	if !strings.Contains(got, "cannot be read") || !strings.Contains(got, "pair --name <name> --restart") {
+		t.Errorf("A's status under another key: %q", got)
+	}
+	// pair --restart works then, without a systemctl command by hand: b's
+	// unit is failed and it is started again.
+	k := b.keys()
+	var out bytes.Buffer
+	if rc := k.pair(b.name, true, &out); rc != 0 {
+		t.Fatalf("pair --restart: %d %s", rc, out.String())
+	}
+	if got := b.status(); !strings.HasPrefix(got, "ok 0 Not paired.") {
+		t.Errorf("B's status after pair --restart: %q", got)
+	}
+}
+
+// ---- the TPM tests ----
+
+// tpmEnv is a software TPM for the test, made with swtpm and the kernel's
+// vtpm proxy; none of the tests that use it runs where it can't be made.
+type tpmEnv struct {
+	t     *testing.T
+	state string
+	cmd   *exec.Cmd
+}
+
+func realTPMPresent() bool {
+	for _, p := range []string{"/dev/tpm0", "/dev/tpmrm0"} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// newTPM starts a software TPM, or skips the test saying what is missing.
+func newTPM(t *testing.T) *tpmEnv {
+	t.Helper()
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	if realTPMPresent() {
+		t.Skip("a TPM device is already here: this test makes its own software TPM and would clear a real one, so it does not run on this computer")
+	}
+	if _, err := os.Stat("/usr/bin/swtpm"); err != nil {
+		t.Skip("no TPM 2.0 test: swtpm is not installed (the Lima VM has it; CI has no TPM)")
+	}
+	if _, err := os.Stat("/dev/vtpmx"); err != nil {
+		_ = exec.Command("modprobe", "tpm_vtpm_proxy").Run()
+		if _, err := os.Stat("/dev/vtpmx"); err != nil {
+			t.Skip("no TPM 2.0 test: the kernel has no vtpm proxy (tpm_vtpm_proxy), so a software TPM can't be made here (CI has no TPM)")
+		}
+	}
+	if _, err := os.Stat("/usr/bin/tpm2_pcrextend"); err != nil {
+		t.Skip("no TPM 2.0 test: tpm2-tools is not installed")
+	}
+	k := &tpmEnv{t: t}
+	k.start(true)
+	t.Cleanup(k.stop)
+	return k
+}
+
+// start starts swtpm; fresh makes new TPM state (a cleared TPM, with new
+// seeds).
+func (k *tpmEnv) start(fresh bool) {
+	k.t.Helper()
+	if fresh {
+		if k.state != "" {
+			os.RemoveAll(k.state)
+		}
+		d, err := os.MkdirTemp("/tmp", "swtpm-state")
+		if err != nil {
+			k.t.Fatal(err)
+		}
+		k.state = d
+	}
+	// The state is under /tmp, where Ubuntu's AppArmor profile of swtpm
+	// lets it write.
+	c := exec.Command("/usr/bin/swtpm", "chardev", "--vtpm-proxy", "--tpm2", "--tpmstate", "dir="+k.state,
+		"--flags", "not-need-init,startup-clear", "--runas", "0")
+	var out bytes.Buffer
+	c.Stdout, c.Stderr = &out, &out
+	if err := c.Start(); err != nil {
+		k.t.Fatal(err)
+	}
+	k.cmd = c
+	waitFor(k.t, "the software TPM's device ("+out.String()+")", 20*time.Second, func() bool {
+		_, err := os.Stat("/dev/tpmrm0")
+		return err == nil
+	})
+	// systemd opens the device through its own udev rules and the tss group.
+	time.Sleep(500 * time.Millisecond)
+}
+
+func (k *tpmEnv) stop() {
+	if k.cmd != nil && k.cmd.Process != nil {
+		_ = k.cmd.Process.Kill()
+		_ = k.cmd.Wait()
+		k.cmd = nil
+		waitFor(k.t, "the device to go", 20*time.Second, func() bool {
+			_, err := os.Stat("/dev/tpmrm0")
+			return err != nil
+		})
+	}
+}
+
+// clear gives the TPM new state, as clearing or replacing it does.
+func (k *tpmEnv) clear() {
+	k.stop()
+	k.start(true)
+}
+
+func (k *tpmEnv) extendPCR11() {
+	k.t.Helper()
+	out, err := exec.Command("/usr/bin/tpm2_pcrextend", "11:sha256="+strings.Repeat("ab", 32)).CombinedOutput()
+	if err != nil {
+		k.t.Fatalf("tpm2_pcrextend: %v %s", err, out)
+	}
+}
+
+// Against the software TPM's real answers: has-tpm2 parses to what the
+// decision needs, and the check says a TPM is there.
+func TestRootKeyTPMHasTPM2Output(t *testing.T) {
+	newTPM(t)
+	var out []byte
+	var exit int
+	c := exec.Command("/usr/bin/systemd-creds", "has-tpm2")
+	out, err := c.Output()
+	if ee := (&exec.ExitError{}); errors.As(err, &ee) {
+		exit = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("systemd-creds has-tpm2 (exit %d):\n%s", exit, out)
+	kind := syscred.ClassifyHasTPM2(string(out), exit)
+	if kind != syscred.TPMUsable && kind != syscred.TPMTrial {
+		t.Fatalf("classified %v", kind)
+	}
+	k, err := (&syscred.Sealer{}).HasTPM2()
+	if err != nil || k != kind {
+		t.Errorf("the sealer's check: %v %v", k, err)
+	}
+	// install's decision: a TPM is used, and --no-tpm is refused.
+	trial := func() error { return (&syscred.Sealer{}).Trial("work", bytes.Repeat([]byte{1}, 32)) }
+	if v := syscred.DecideInstall(kind, false, trial); v.Stop != "" || v.Mode != syscred.ModeTPM {
+		t.Errorf("install: %+v", v)
+	}
+	if v := syscred.DecideInstall(kind, true, trial); v.Stop != syscred.TextNoTPMWithTPM {
+		t.Errorf("install --no-tpm: %+v", v)
+	}
+}
+
+// The key is sealed to the host key and the TPM, the unit loads it, and it
+// still opens after PCR 11 changes, with a signed-PCR public key on the
+// system (which systemd would otherwise bind the key to PCR 11 with).
+func TestRootKeyTPMSealSurvivesPCR11(t *testing.T) {
+	tpm := newTPM(t)
+	// A signed-PCR public key where systemd looks for one.
+	rk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKIXPublicKey(&rk.PublicKey)
+	const pemPath = "/run/systemd/tpm2-pcr-public-key.pem"
+	if _, err := os.Stat(pemPath); err == nil {
+		t.Skip("a signed-PCR public key is already on this computer")
+	}
+	if err := os.WriteFile(pemPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(pemPath) })
+
+	e := setupSvc(t)
+	e.writeConfig(0o640, func(c map[string]any) { c["no_tpm"] = false })
+	k := e.keys()
+	var out bytes.Buffer
+	if rc := k.pair(e.name, false, &out); rc != 0 {
+		t.Fatalf("pair with a TPM: %d %s", rc, out.String())
+	}
+	e.makeState(e.credKey())
+	e.restartService()
+	got := e.status()
+	if !strings.Contains(got, `Paired: yes, as "agent"`) || !strings.Contains(got, textKeysTPM) {
+		t.Fatalf("status: %q", got)
+	}
+	// The credential is sealed to the TPM: it says so in its header.
+	if b := mustRead(t, e.credPath()); len(b) < 200 {
+		t.Errorf("a sealed key of %d bytes is not a TPM-sealed one", len(b))
+	}
+	tpm.extendPCR11()
+	e.restartService()
+	if got := e.status(); !strings.Contains(got, `Paired: yes, as "agent"`) {
+		t.Errorf("after PCR 11 changed, status: %q", got)
+	}
+	// The control: a key sealed to PCR 11 does not open after it changes,
+	// so the test could have failed.
+	ctrl := filepath.Join(t.TempDir(), "ctrl.cred")
+	c := exec.Command("/usr/bin/systemd-creds", "encrypt", "--name=ctrl", "--with-key=tpm2", "--tpm2-pcrs=11", "-", ctrl)
+	c.Stdin = bytes.NewReader(bytes.Repeat([]byte{9}, 32))
+	if o, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("control seal: %v %s", err, o)
+	}
+	tpm.extendPCR11()
+	if o, err := exec.Command("/usr/bin/systemd-creds", "decrypt", "--name=ctrl", ctrl, "-").CombinedOutput(); err == nil {
+		t.Errorf("the control still opens after PCR 11 changed: %q", o)
+	}
+}
+
+// After the TPM is cleared the unit fails, the stub says the key can't be
+// unsealed, and pair --restart pairs again with no systemctl command by hand;
+// a pair that finds the TPM gone refuses and changes nothing.
+func TestRootKeyTPMCleared(t *testing.T) {
+	tpm := newTPM(t)
+	e := setupSvc(t)
+	e.writeConfig(0o640, func(c map[string]any) { c["no_tpm"] = false })
+	k := e.keys()
+	var out bytes.Buffer
+	if rc := k.pair(e.name, false, &out); rc != 0 {
+		t.Fatalf("pair: %d %s", rc, out.String())
+	}
+	e.makeState(e.credKey())
+	e.restartService()
+	if got := e.status(); !strings.Contains(got, `Paired: yes`) {
+		t.Fatalf("status: %q", got)
+	}
+	tpm.clear()
+	// Cleared: the unit can't load its key.
+	e.restartService()
+	e.poke()
+	var re *serviceRefusedError
+	waitFor(t, "systemd's record of the failed credential", 30*time.Second, func() bool {
+		return errors.As(serviceRefusal(e.name), &re) && re.code == codeCredentials
+	})
+	if !strings.Contains(re.Error(), "could not unseal its data key") || !strings.Contains(re.Error(), "pair --name <name> --restart") {
+		t.Errorf("text %q", re)
+	}
+	if got := e.as(e.member, "stub", channel.OpStatus); !strings.Contains(got, "could not unseal its data key") {
+		t.Errorf("the stub says %q", got)
+	}
+	// pair without --restart: refused before a key is touched, though the key
+	// no longer opens the state.
+	before := mustRead(t, e.credPath())
+	out.Reset()
+	if rc := k.pair(e.name, false, &out); rc != 1 || !strings.Contains(out.String(), "--restart") || !bytes.Equal(before, mustRead(t, e.credPath())) {
+		t.Fatalf("pair: %d %q", rc, out.String())
+	}
+	// pair --restart: a new key under the new TPM, the unit started.
+	out.Reset()
+	if rc := k.pair(e.name, true, &out); rc != 0 {
+		t.Fatalf("pair --restart: %d %s", rc, out.String())
+	}
+	if got := e.status(); !strings.HasPrefix(got, "ok 0 Not paired.") || !strings.Contains(got, textKeysTPM) {
+		t.Errorf("status after pair --restart: %q", got)
+	}
+	// With the TPM gone for good (the device removed) a pairing installed
+	// with a TPM is not sealed to the host key.
+	tpm.stop()
+	before = mustRead(t, e.credPath())
+	out.Reset()
+	if rc := k.pair(e.name, true, &out); rc != 1 || !strings.Contains(out.String(), syscred.TextTPMGone) {
+		t.Errorf("pair with the TPM gone: %d %q", rc, out.String())
+	}
+	if !bytes.Equal(before, mustRead(t, e.credPath())) {
+		t.Error("the key changed")
+	}
+	var errOut bytes.Buffer
+	if rc := k.forget(e.name, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), syscred.TextTPMGone) {
+		t.Errorf("forget with the TPM gone: %d %q", rc, errOut.String())
+	}
+}
+

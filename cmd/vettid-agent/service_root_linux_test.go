@@ -7,8 +7,8 @@ package main
 // VETTID_TEST_LINUX_ROOT=1, on a Linux VM or the ubuntu CI runner: a
 // throwaway pairing with its accounts and groups, the test binary copied
 // to a root-owned folder, and the real units of install.ConnectorServiceText
-// and ConnectorSocketText (without the credential, which comes with a later
-// part, and the run helper's socket) written to /etc/systemd/system. Each
+// and ConnectorSocketText (without the run helper's socket) written to
+// /etc/systemd/system, with the sealed key as LoadCredentialEncrypted= loads it. Each
 // test removes everything it made in cleanup when it fails, though not
 // when the test binary is killed or times out (Go runs no cleanup then):
 // on a reused machine remove any vettid-c-*, vettid-r-* and vettid-m-*
@@ -37,6 +37,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/install"
+	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
 const rootRoleVar = "VETTID_TEST_SERVICE_ROLE"
@@ -176,7 +177,7 @@ func (e *svcEnv) show(prop string) string {
 func (e *svcEnv) writeConfig(mode os.FileMode, mutate func(map[string]any)) {
 	e.t.Helper()
 	cfg := map[string]any{"member_uid": e.memberUID, "connector_uid": e.connUID, "runner_uids": []uint32{e.runnerUID[0], e.runnerUID[1]},
-		"idle_stop_seconds": 10}
+		"idle_stop_seconds": 10, "no_tpm": true}
 	if mutate != nil {
 		mutate(cfg)
 	}
@@ -272,15 +273,16 @@ func setupSvcWith(t *testing.T, restartSec string) *svcEnv {
 	}
 	t.Cleanup(func() { os.RemoveAll(e.cfgDir); _ = os.Remove(channel.ConfigRoot) })
 	e.writeConfig(0o640, nil)
+	// The sealed key, as install seals its placeholder: to the host key
+	// (the TPM tests of keys_root_linux_test.go seal to a TPM).
+	e.seal(syscred.ModeHost)
 
-	// The real units, with the credential and the helper's socket (later
-	// parts) left out and the test binary as the program.
+	// The real units, with the helper's socket (a later part) left out and
+	// the test binary as the program.
 	svc := install.ConnectorServiceText(e.name)
 	var lines []string
 	for _, l := range strings.Split(svc, "\n") {
 		switch {
-		case strings.HasPrefix(l, "LoadCredentialEncrypted="):
-			continue
 		case strings.HasPrefix(l, "ExecStart="):
 			l = "ExecStart=" + e.bin + " -test.run=^TestRootHelperService$ -test.count=1\n" +
 				"Environment=" + rootRoleVar + "=service VETTID_TEST_NAME=" + e.name
