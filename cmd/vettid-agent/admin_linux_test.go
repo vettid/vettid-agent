@@ -450,3 +450,37 @@ func TestStartupCheckAsksAgainOnNotChecked(t *testing.T) {
 		t.Error("the signal is still open")
 	}
 }
+
+// Each connection made to the helper is a new epoch for its numbers.
+func TestEachConnectionIsANewEpoch(t *testing.T) {
+	lr := newAdminRuns()
+	lr.limit = func(string) bool { return false }
+	lr.connect = func(context.Context, string) (*runhelper.Client, error) { return &runhelper.Client{}, nil }
+	if _, err := lr.helper(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	lr.applyAdmin(adminMsgGen(50, runhelper.AdminAdmin, "group:docker"))
+	lr.mu.Lock()
+	lr.client = nil // the connection ended
+	lr.mu.Unlock()
+	if _, err := lr.helper(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminClear))
+	if lr.memberAdmin.Load() {
+		t.Error("a clear on the next connection did not lift an admin of the one before")
+	}
+	// A connection that fails is not an epoch.
+	lr.connect = func(context.Context, string) (*runhelper.Client, error) { return nil, errors.New("no") }
+	lr.mu.Lock()
+	lr.client = nil
+	before := lr.epoch
+	lr.mu.Unlock()
+	_, _ = lr.helper(context.Background())
+	lr.mu.Lock()
+	after := lr.epoch
+	lr.mu.Unlock()
+	if after != before {
+		t.Errorf("a failed connection counted: %d -> %d", before, after)
+	}
+}
