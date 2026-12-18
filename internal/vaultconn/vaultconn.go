@@ -61,6 +61,24 @@ var (
 	ErrSuperseded = errors.New("a retransmission of this request replaced it")
 )
 
+// RelayWait: a request was not sent because the relay asked this
+// computer to wait: a collect refused with a retry_after, while Run
+// waits it out, or a deposit of this request refused with one. Wait is
+// how long from when the error was made (at most an hour), Until when
+// that is by the connector's clock. Nothing was deposited: sending the
+// same request again after the wait is safe.
+type RelayWait struct {
+	Type  string
+	Until time.Time
+	Wait  time.Duration
+	Code  string // the relay's status and code (errCode)
+}
+
+func (e *RelayWait) Error() string {
+	return fmt.Sprintf("could not send %s to the vault: the relay asked this computer to wait until %s (%s)",
+		e.Type, e.Until.UTC().Format(time.RFC3339), e.Code)
+}
+
 // Store is what vaultconn uses of *state.Store (opened, locked and
 // loaded by the caller, so that Save writes under the loaded data key).
 type Store interface {
@@ -230,8 +248,14 @@ type Conn struct {
 	collectCodes   map[string]bool
 	longWaitLogged bool
 	refreshAt      time.Time
-	statusID       string
-	ownerCheck     string
+	// relayWait: the relay's refusal of the last collect while Run waits
+	// it out (waitCollect); nil otherwise.
+	relayWait *RelayWait
+	// held: calls waitCollect took within the wait's last callHold, sent
+	// first by the next takeCalls.
+	held       []*call
+	statusID   string
+	ownerCheck string
 
 	// The access session (VAULT-MESSAGING §6.8) as saved with each
 	// batch. accMu guards it: Access and CompareAndSetAccess are called from other
@@ -500,6 +524,10 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			cl.done <- result{err: ErrStopped}
 			delete(c.pending, id)
 		}
+		for _, cl := range c.held {
+			cl.done <- result{err: ErrStopped}
+		}
+		c.held = nil
 		close(c.stopped)
 	}()
 	c.refreshAt = c.o.Now()
@@ -565,7 +593,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 					break
 				}
 			}
-			pause(ctx, d)
+			c.waitCollect(ctx, d, perr)
 		}
 		if perr == nil {
 			c.collectOK()
@@ -620,6 +648,11 @@ func (c *Conn) collectOK() {
 	c.collectFails, c.collectCodes, c.longWaitLogged = 0, nil, false
 }
 
+// callHold: within this much of the end of a relay's wait, a request is
+// held and sent after it rather than refused (waitCollect); tests
+// shorten it.
+var callHold = longWait
+
 // longWait is the wait after a failed collect from which it is logged
 // (once an episode): longer than the vault client's own backoff ever is,
 // so only a relay's retry_after.
@@ -646,15 +679,41 @@ const maxRelayWait = time.Hour
 
 // relayRetryAfter is the retry_after of a relay's 429 or 5xx in err, at
 // most maxRelayWait; 0 without one.
+//
+// A joined error (a poll's collect and a failed save, or several
+// mailboxes') is looked through whole: the longest wait any relay error
+// in it asks for, not only the first one errors.As would find.
 func relayRetryAfter(err error) time.Duration {
-	var re *relayclient.Error
-	if !errors.As(err, &re) || re.RetryAfter <= 0 || re.Status != http.StatusTooManyRequests && re.Status < 500 {
-		return 0
+	var longest time.Duration
+	walkErrors(err, func(e error) {
+		re, ok := e.(*relayclient.Error)
+		if !ok || re.RetryAfter <= 0 || re.Status != http.StatusTooManyRequests && re.Status < 500 {
+			return
+		}
+		d := maxRelayWait
+		if re.RetryAfter < int(maxRelayWait/time.Second) { // before multiplying: no overflow
+			d = time.Duration(re.RetryAfter) * time.Second
+		}
+		longest = max(longest, d)
+	})
+	return longest
+}
+
+// walkErrors calls f on err and on every error it wraps, through
+// Unwrap() error and Unwrap() []error alike.
+func walkErrors(err error, f func(error)) {
+	if err == nil {
+		return
 	}
-	if re.RetryAfter >= int(maxRelayWait/time.Second) { // before multiplying: no overflow
-		return maxRelayWait
+	f(err)
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			walkErrors(e, f)
+		}
+	case interface{ Unwrap() error }:
+		walkErrors(u.Unwrap(), f)
 	}
-	return time.Duration(re.RetryAfter) * time.Second
 }
 
 // logReason adds the reason clock_wrong to a log line's attributes when
@@ -690,6 +749,64 @@ func pause(ctx context.Context, d time.Duration) {
 	select {
 	case <-ctx.Done():
 	case <-t.C:
+	}
+}
+
+// waitCollect waits d after a failed collect, or until ctx ends. While
+// more than callHold of a wait the relay asked for (a retry_after) is
+// left, a request that arrives is answered at once with a *RelayWait
+// instead of waiting for the pause to end: the relay counts this
+// computer's deposits under the same address and key as its collects,
+// and the answer could not be collected before the wait ends anyway, so
+// a request sent now would only have the vault run it (and perhaps ask
+// the phone) for a caller that may have given up by then. Within the
+// last callHold, and during a wait of the vault client's own backoff (no
+// retry_after), calls are held and sent after the wait, as before: a
+// caller can sit through that much.
+func (c *Conn) waitCollect(ctx context.Context, d time.Duration, perr error) {
+	if relayRetryAfter(perr) <= 0 || d <= callHold {
+		pause(ctx, d)
+		return
+	}
+	c.relayWait = &RelayWait{Until: c.o.Now().Add(d), Code: errCode(perr)}
+	defer func() { c.relayWait = nil }()
+	end := time.Now().Add(d)
+	t := time.NewTimer(d - callHold)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			// The rest of the wait, to its own end; calls wait in the
+			// queue meanwhile.
+			pause(ctx, time.Until(end))
+			return
+		case cl := <-c.calls:
+			if time.Until(end) <= callHold {
+				// Taken as the refusing part ended: held, and sent
+				// after the wait (takeCalls) like the ones still queued.
+				c.held = append(c.held, cl)
+				continue
+			}
+			c.refuseCall(cl)
+		}
+	}
+}
+
+// refuseCall answers a call taken during waitCollect without sending
+// it.
+func (c *Conn) refuseCall(cl *call) {
+	switch {
+	case cl.ctx.Err() != nil:
+		cl.done <- result{err: cl.ctx.Err()}
+	case c.refused:
+		cl.done <- result{err: ErrRefused}
+	default:
+		w := *c.relayWait
+		w.Type, w.Wait = cl.typ, max(0, w.Until.Sub(c.o.Now()))
+		c.log.Info("not sent: the relay asked to wait", "type", cl.typ, "wait", w.Wait.Round(time.Second).String())
+		cl.done <- result{err: &w}
 	}
 }
 
@@ -746,39 +863,53 @@ func (c *Conn) failPending(err error) {
 	}
 }
 
-// takeCalls sends the requests waiting for Run's goroutine.
+// takeCalls sends the requests waiting for Run's goroutine: the ones
+// waitCollect held first, then the queue.
 func (c *Conn) takeCalls(ctx context.Context) {
+	for len(c.held) > 0 {
+		cl := c.held[0]
+		c.held = c.held[1:]
+		c.sendCall(ctx, cl)
+	}
 	for {
 		select {
 		case cl := <-c.calls:
-			if cl.ctx.Err() != nil {
-				cl.done <- result{err: cl.ctx.Err()}
-				continue
-			}
-			if c.refused {
-				cl.done <- result{err: ErrRefused}
-				continue
-			}
-			id, err := c.dev.SendWithID(ctx, cl.id, cl.typ, cl.body)
-			if err != nil {
-				c.sendFailed(ctx, err)
-				if c.refused {
-					cl.done <- result{err: ErrRefused}
-				} else {
-					cl.done <- result{err: fmt.Errorf("could not send %s to the vault: %s", cl.typ, errCode(err))}
-				}
-				continue
-			}
-			c.noteRelay(nil)
-			c.log.Info("sent", "type", cl.typ, "id", id)
-			if old, ok := c.pending[id]; ok {
-				old.done <- result{err: ErrSuperseded}
-			}
-			c.pending[id] = cl
+			c.sendCall(ctx, cl)
 		default:
 			return
 		}
 	}
+}
+
+// sendCall sends one call's request, or answers why not.
+func (c *Conn) sendCall(ctx context.Context, cl *call) {
+	if cl.ctx.Err() != nil {
+		cl.done <- result{err: cl.ctx.Err()}
+		return
+	}
+	if c.refused {
+		cl.done <- result{err: ErrRefused}
+		return
+	}
+	id, err := c.dev.SendWithID(ctx, cl.id, cl.typ, cl.body)
+	if err != nil {
+		c.sendFailed(ctx, err)
+		switch w := relayRetryAfter(err); {
+		case c.refused:
+			cl.done <- result{err: ErrRefused}
+		case w > 0:
+			cl.done <- result{err: &RelayWait{Type: cl.typ, Until: c.o.Now().Add(w), Wait: w, Code: errCode(err)}}
+		default:
+			cl.done <- result{err: fmt.Errorf("could not send %s to the vault: %s", cl.typ, errCode(err))}
+		}
+		return
+	}
+	c.noteRelay(nil)
+	c.log.Info("sent", "type", cl.typ, "id", id)
+	if old, ok := c.pending[id]; ok {
+		old.done <- result{err: ErrSuperseded}
+	}
+	c.pending[id] = cl
 }
 
 // dispatch hands the batch's responses to their requests by `re` and
