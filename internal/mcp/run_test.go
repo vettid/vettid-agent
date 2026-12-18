@@ -156,6 +156,15 @@ type fakeRuns struct {
 	mu    sync.Mutex
 	calls []RunCall
 	run   func(RunCall) (*RunOutcome, error)
+	// status answers Status; nil knows no id.
+	status func(id string) (*RunOutcome, bool, error)
+}
+
+func (f *fakeRuns) Status(_ context.Context, id string) (*RunOutcome, bool, error) {
+	if f.status == nil {
+		return nil, false, nil
+	}
+	return f.status(id)
 }
 
 func (f *fakeRuns) Run(_ context.Context, c RunCall) (*RunOutcome, error) {
@@ -497,7 +506,7 @@ func TestRunPendingEncoding(t *testing.T) {
 		}
 		sc, isErr := s.toolCall(i+1, ToolRunWithSecret, runArgs)
 		want := map[string]any{"status": "pending", "request_id": "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", "waiting_for_approval": waiting,
-			"message": "Your vault has not answered this run yet; it may be asking your phone. This version of the connector cannot start a run once this call has ended, so this run will not happen, even if you approve it. Try again later."}
+			"message": "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own: check its result with leash.check_status in this session. If this session ends first, the run does not start."}
 		if isErr || fmt.Sprint(sc) != fmt.Sprint(want) {
 			t.Errorf("waiting %v: %v"+"; want %v", waiting, sc, want)
 		}
@@ -507,5 +516,59 @@ func TestRunPendingEncoding(t *testing.T) {
 	}
 	if sc, isErr := s.toolCall(9, ToolRunWithSecret, runArgs); !isErr || sc["code"] != "internal_error" {
 		t.Errorf("both: %v", sc)
+	}
+}
+
+// TestRunCheckStatus: leash.check_status asks Runs first; a run it keeps
+// is answered by it (pending, with the run's own text; its answer; its
+// error), and only an id it does not know goes to the request client.
+func TestRunCheckStatus(t *testing.T) {
+	const kept, other = "01JB2Z6V9K3M4N5P6Q7R8S9XY0", "01JB2Z6V9K3M4N5P6Q7R8S9XY1"
+	var answer func() (*RunOutcome, error)
+	r := &fakeRuns{status: func(id string) (*RunOutcome, bool, error) {
+		if id != kept {
+			return nil, false, nil
+		}
+		o, err := answer()
+		return o, true, err
+	}}
+	reqs := &fakeRequests{status: func(string) (*request.Outcome, error) {
+		return &request.Outcome{Pending: true, RequestID: other, Text: request.TextInFlight}, nil
+	}}
+	s := newSession(t, reqs, func(o *Options) { o.InService, o.Runs = true, r })
+	s.init()
+	args := func(id string) string { return `{"request_id":"` + id + `"}` }
+
+	answer = func() (*RunOutcome, error) {
+		return &RunOutcome{Pending: &RunPending{RequestID: kept, Waiting: true, Text: "anything"}}, nil
+	}
+	if sc, isErr := s.toolCall(20, ToolCheckStatus, args(kept)); isErr || sc["status"] != "pending" || sc["message"] != TextRunPending ||
+		sc["waiting_for_approval"] != true {
+		t.Errorf("waiting: %v %v", sc, isErr)
+	}
+	answer = func() (*RunOutcome, error) {
+		return &RunOutcome{Pending: &RunPending{RequestID: kept, Text: request.TextRunRunning}}, nil
+	}
+	if sc, isErr := s.toolCall(21, ToolCheckStatus, args(kept)); isErr || sc["status"] != "pending" || sc["message"] != request.TextRunRunning {
+		t.Errorf("running: %v %v", sc, isErr)
+	}
+	answer = func() (*RunOutcome, error) {
+		return &RunOutcome{Answer: &RunAnswer{Exited: true, Stdout: []byte("ok")}}, nil
+	}
+	if sc, isErr := s.toolCall(22, ToolCheckStatus, args(kept)); isErr || sc["status"] != "ok" || sc["stdout"] != "ok" {
+		t.Errorf("answer: %v %v", sc, isErr)
+	}
+	answer = func() (*RunOutcome, error) { return nil, &request.Error{Code: "denied", Text: "Declined."} }
+	if sc, isErr := s.toolCall(23, ToolCheckStatus, args(kept)); !isErr || sc["code"] != "denied" {
+		t.Errorf("denied: %v %v", sc, isErr)
+	}
+	if got := reqs.calls; len(got) != 0 {
+		t.Errorf("the request client was asked for a kept run: %+v", got)
+	}
+	if sc, isErr := s.toolCall(24, ToolCheckStatus, args(other)); isErr || sc["status"] != "pending" || sc["message"] != request.TextInFlight {
+		t.Errorf("other: %v %v", sc, isErr)
+	}
+	if got := reqs.calls; len(got) != 1 || got[0].reqID != other {
+		t.Errorf("calls %+v", got)
 	}
 }

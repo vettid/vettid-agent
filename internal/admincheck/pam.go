@@ -238,9 +238,17 @@ func ParsePam(text string) ([]PamLine, error) {
 			continue
 		}
 		// A `#` after a line's start: libpam ends the line there (an
-		// include's name included), the plain split does not; not judged.
+		// include's name included), the plain split does not. That
+		// matters only for the lines the walk reads, `auth`, `-auth` and
+		// @include lines, so only there is it not judged; the type field
+		// decides. A type field that itself holds a `#` is no known type,
+		// and is refused below. The lines of the other types are skipped
+		// below, whatever follows their type field.
 		if strings.Contains(l, "#") {
-			return nil, errPam
+			first := strings.ToLower(strings.FieldsFunc(l, func(r rune) bool { return r == ' ' || r == '\t' })[0])
+			if strings.HasPrefix(first, "@include") || strings.TrimPrefix(first, "-") == "auth" {
+				return nil, errPam
+			}
 		}
 		if strings.HasPrefix(strings.ToLower(l), "@include") {
 			// Debian's patch takes a whole first word "@include" (any

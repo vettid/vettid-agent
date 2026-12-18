@@ -100,11 +100,14 @@ const (
 const (
 	TextWaiting = "Waiting for your approval on your phone. Check again with leash.check_status."
 	// TextRunPending is a pending run's text, in its tool's answer and
-	// in leash.check_status: until A3.8b part 4, a run answered after
-	// its tool call has ended is never started (ErrRunNotStarted), so
-	// approving it on the phone must not seem to start it (chosen; not
-	// in the spec).
-	TextRunPending     = "Your vault has not answered this run yet; it may be asking your phone. This version of the connector cannot start a run once this call has ended, so this run will not happen, even if you approve it. Try again later."
+	// in leash.check_status: a run approved after its tool call ended
+	// starts on its own, within the session that asked (A3.8b part 4a);
+	// TextRunStarting is such a run's while its start is not confirmed,
+	// TextRunRunning a started run's that has not ended (chosen; not in
+	// the spec).
+	TextRunPending     = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own: check its result with leash.check_status in this session. If this session ends first, the run does not start."
+	TextRunRunning     = "The run has started and has not finished yet. Check again with leash.check_status."
+	TextRunStarting    = "Your vault answered, and the run is being started. Check again with leash.check_status."
 	TextInFlight       = "Your vault has not answered yet. Check again with leash.check_status."
 	TextDenied         = "Declined on your phone."
 	TextForbidden      = "Your vault does not allow this agent to do that. You can change its permissions on your phone."
@@ -176,6 +179,10 @@ var (
 	// vault). (chosen; not in the spec)
 	ErrRunNotStarted = &Error{Code: "run_not_started", Text: TextRunNotStarted}
 	ErrRunLate       = &Error{Code: "run_not_started", Text: TextRunLate}
+	// ErrRunHandedOn is what Status keeps for a run whose late outcome
+	// went to its run (RunRequest.Late), whose own answers are given
+	// apart (chosen; not in the spec): a backstop, never its answer.
+	ErrRunHandedOn = &Error{Code: "internal_error", Text: "This run's result is kept by the run itself. Check again with leash.check_status."}
 )
 
 // TextRunNotStarted and TextRunLate answer ErrRunNotStarted and
@@ -388,8 +395,10 @@ type entry struct {
 	res        *Result
 	err        *Error
 	handed     bool // the tool call returned pending: kept for Status
-	abandoned  bool // the tool call ended without the id: dropped when done
-	evict      *time.Timer
+	// late takes a run's outcome that comes once handed (RunRequest.Late).
+	late      func(*Result, *Error)
+	abandoned bool // the tool call ended without the id: dropped when done
+	evict     *time.Timer
 }
 
 // New returns a Client over the vault connection and the access
@@ -1174,9 +1183,31 @@ func wayNotAllowed(body json.RawMessage) *Error {
 
 // finish records e's final outcome.
 func (c *Client) finish(e *entry, res *Result, err *Error) {
+	var hand func()
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer func() {
+		c.mu.Unlock()
+		if hand != nil {
+			hand()
+		}
+	}()
 	clear(e.body)
+	if e.handed && e.op == OpRun && e.late != nil && res != nil && (c.closed || c.life.Err() != nil) {
+		// The client is closing: its session has ended, so the run never
+		// starts. The value is zeroed now, and the run told ErrStopped.
+		res.Wipe()
+		res, err = nil, ErrStopped
+		c.log.Warn("agent.request: a run's value came as its session ended and was not used", "id", e.id)
+	}
+	if e.handed && e.op == OpRun && e.late != nil {
+		// The run that asked takes its outcome, value and all, after the
+		// lock; Status keeps only ErrRunHandedOn (the run's own answers
+		// are its to give).
+		late, r, er := e.late, res, err
+		hand = func() { late(r, er) }
+		res, err = nil, ErrRunHandedOn
+		c.log.Info("agent.request: a run's late outcome was handed to its run", "id", e.id, "value", r != nil)
+	}
 	if e.handed && e.op == OpRun && res != nil {
 		// A run's value that arrives once its tool call returned (pending,
 		// or vault_unreachable with the id) has no run to go to: zeroed

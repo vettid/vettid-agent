@@ -1098,3 +1098,46 @@ func TestStoreFlush(t *testing.T) {
 		t.Errorf("after the flushes: %q, %v", b, err)
 	}
 }
+
+// TestRemoveSecret: RemoveSecret deletes the secret's file WriteSecret
+// made, and a second call, or one with no file written, does nothing; a
+// file put in its place (another identity) is refused and left.
+func TestRemoveSecret(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	if err := r.RemoveSecret(); err != nil {
+		t.Errorf("with no file written: %v", err)
+	}
+	path, err := r.WriteSecret("token.txt", []byte("not a real secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveSecret(); err != nil {
+		t.Fatalf("RemoveSecret: %v", err)
+	}
+	wantGone(t, path)
+	if err := r.RemoveSecret(); err != nil {
+		t.Errorf("a second RemoveSecret: %v", err)
+	}
+	// Another file in its place is not the one written.
+	path, err = r.WriteSecret("token.txt", []byte("not a real secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveSecret(); err == nil {
+		t.Error("a file put in the secret's place was removed")
+	}
+	if _, err := os.Lstat(path); err != nil {
+		t.Errorf("the other file: %v", err)
+	}
+}
