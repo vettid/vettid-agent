@@ -1,0 +1,200 @@
+//go:build linux
+
+package checker
+
+// The files of the checker and of the helper's side of them: the folder
+// chain is walked one element at a time from the start, each level opened
+// with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC and judged by fstat on the
+// descriptor (AGENT-LINUX-CHECKER §3.3), and every file is reached relative
+// to a verified descriptor, so nothing can be swapped between the check and
+// the open.
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+// Chain names a folder to walk to: Start is opened as given ("/" in
+// production), then each element of Rel, then the elements the caller adds.
+// Every level, Start included, must be a folder owned by Owner (root in
+// production; a test's own uid) with no group or other write.
+type Chain struct {
+	Start string
+	Rel   []string
+	Owner uint32
+}
+
+// ProdChain is pairing n's folder as production walks it: from "/".
+func ProdChain(n string) Chain { return Chain{Start: "/", Rel: []string{"run", "vettid-checker", n}} }
+
+// ErrChain is a folder of the chain that is wrong (a link, another owner,
+// or open to others), or missing.
+var ErrChain = errors.New("a folder of the checker's chain is wrong")
+
+func checkLevel(fd int, owner uint32) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != owner || st.Mode&0o022 != 0 {
+		return ErrChain
+	}
+	return nil
+}
+
+// Open walks the chain and then elems below it, and returns the descriptor
+// of the last folder, close-on-exec.
+func (c Chain) Open(elems ...string) (int, error) {
+	cur, err := unix.Open(c.Start, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("%w: %v", ErrChain, err)
+	}
+	if err := checkLevel(cur, c.Owner); err != nil {
+		unix.Close(cur)
+		return -1, err
+	}
+	all := append(append([]string(nil), c.Rel...), elems...)
+	for _, el := range all {
+		if el == "" || el == "." || el == ".." {
+			unix.Close(cur)
+			return -1, ErrChain
+		}
+		next, err := unix.Openat(cur, el, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		unix.Close(cur)
+		if err != nil {
+			return -1, fmt.Errorf("%w: %v", ErrChain, err)
+		}
+		cur = next
+		if err := checkLevel(cur, c.Owner); err != nil {
+			unix.Close(cur)
+			return -1, err
+		}
+	}
+	return cur, nil
+}
+
+// ErrFile is a file that is not what §3.1 or §3.3 asks of it.
+var ErrFile = errors.New("the file is not a regular file of the right owner, mode and size")
+
+// ReadFileAt reads name beneath dirfd: opened with O_NOFOLLOW|O_NONBLOCK
+// (a FIFO or a device can't hold the open), then fstat shows a regular
+// file owned by owner with one link, mode 0600 and at most max bytes. A
+// file that is not there is returned as unix.ENOENT.
+func ReadFileAt(dirfd int, name string, max int64, owner uint32) ([]byte, error) {
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), "")
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != owner || st.Nlink != 1 || st.Mode&0o7777 != 0o600 || st.Size > max {
+		return nil, ErrFile
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, ErrFile
+	}
+	return b, nil
+}
+
+// WriteFileAt writes data as tmpName in tmpfd (created with
+// O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600) and renames it to dstName in
+// dstfd, so a reader never sees it half written. A leftover of the same
+// name is removed once and the write tried again.
+func WriteFileAt(tmpfd int, tmpName string, dstfd int, dstName string, data []byte) error {
+	fd, err := unix.Openat(tmpfd, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if errors.Is(err, unix.EEXIST) {
+		_ = unix.Unlinkat(tmpfd, tmpName, 0)
+		fd, err = unix.Openat(tmpfd, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	}
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		unix.Close(fd)
+		_ = unix.Unlinkat(tmpfd, tmpName, 0)
+		return err
+	}
+	if err := unix.Fchmod(fd, 0o600); err != nil {
+		return fail(err)
+	}
+	for b := data; len(b) > 0; {
+		n, err := unix.Write(fd, b)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return fail(err)
+		}
+		b = b[n:]
+	}
+	if err := unix.Close(fd); err != nil {
+		_ = unix.Unlinkat(tmpfd, tmpName, 0)
+		return err
+	}
+	if err := unix.Renameat(tmpfd, tmpName, dstfd, dstName); err != nil {
+		_ = unix.Unlinkat(tmpfd, tmpName, 0)
+		return err
+	}
+	return nil
+}
+
+// NewID makes a request id: 16 bytes from getrandom, as 32 lowercase
+// hexadecimal digits (§3.1).
+func NewID() (string, error) {
+	var b [16]byte
+	for got := 0; got < len(b); {
+		n, err := unix.Getrandom(b[got:], 0)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return "", err
+		}
+		got += n
+	}
+	const hex = "0123456789abcdef"
+	out := make([]byte, 32)
+	for i, c := range b {
+		out[2*i], out[2*i+1] = hex[c>>4], hex[c&15]
+	}
+	return string(out), nil
+}
+
+// Boottime is CLOCK_BOOTTIME in nanoseconds: every duration of the checker
+// and of the helper's wait is measured on it, never on the wall clock
+// (§1, "Clocks").
+func Boottime() int64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
+		return 0
+	}
+	return ts.Nano()
+}
+
+// BootID is this boot's id, from /proc/sys/kernel/random/boot_id.
+func BootID() (string, error) {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", err
+	}
+	s := string(b)
+	for len(s) > 0 && (s[len(s)-1] == '\n') {
+		s = s[:len(s)-1]
+	}
+	if s == "" || len(s) > 64 {
+		return "", errors.New("the boot id is not readable")
+	}
+	return s, nil
+}

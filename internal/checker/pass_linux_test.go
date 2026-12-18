@@ -1,0 +1,788 @@
+//go:build linux
+
+package checker
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// fakeClock is CLOCK_BOOTTIME that moves only when a pass waits.
+type fakeClock struct {
+	ns     int64
+	sleeps []int64
+}
+
+func (c *fakeClock) Now() int64    { return c.ns }
+func (c *fakeClock) Sleep(n int64) { c.sleeps = append(c.sleeps, n); c.ns += n }
+func (c *fakeClock) slept() (t int64) {
+	for _, s := range c.sleeps {
+		t += s
+	}
+	return
+}
+
+type env struct {
+	t     *testing.T
+	root  string
+	chain Chain
+	polk  string
+	clock *fakeClock
+	cfg   Config
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	root := t.TempDir()
+	// Explicit modes: the account's umask may leave group write on them.
+	for _, d := range []string{"", "x", "x/tmp", "x/req", "x/res", "x/state", "x/state/quarantine", "polk"} {
+		p := filepath.Join(root, d)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ch := Chain{Start: root, Rel: []string{"x"}, Owner: uint32(os.Geteuid())}
+	e := &env{t: t, root: root, chain: ch, polk: filepath.Join(root, "polk"), clock: &fakeClock{ns: 1e12}}
+	e.cfg = Config{
+		Chain:  ch,
+		Member: func() (uint32, error) { return 1001, nil },
+		Boot:   func() (string, error) { return "boot-1", nil },
+		Clock:  e.clock,
+		Wall:   time.Now,
+		Inputs: InputsUnder(e.polk),
+	}
+	return e
+}
+
+func (e *env) dir(name string) string { return filepath.Join(e.root, "x", name) }
+
+func (e *env) fd(name string) int {
+	e.t.Helper()
+	fd, err := e.chain.Open(name)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { unix.Close(fd) })
+	return fd
+}
+
+// request writes a request as the helper does: tmp, then rename.
+func (e *env) request() string {
+	e.t.Helper()
+	id, _ := NewID()
+	if err := WriteFileAt(e.fd("tmp"), "req-"+id, e.fd("req"), id, RequestBody(id)); err != nil {
+		e.t.Fatal(err)
+	}
+	return id
+}
+
+func (e *env) result(id string) (Result, bool) {
+	e.t.Helper()
+	b, err := os.ReadFile(filepath.Join(e.dir("res"), id))
+	if err != nil {
+		return Result{}, false
+	}
+	r, err := ParseResult(b)
+	if err != nil {
+		e.t.Fatalf("%s: %v", b, err)
+	}
+	return r, true
+}
+
+func (e *env) names(dir string) []string {
+	ents, _ := os.ReadDir(e.dir(dir))
+	var out []string
+	for _, x := range ents {
+		out = append(out, x.Name())
+	}
+	return out
+}
+
+func (e *env) rule(name, content string) string {
+	e.t.Helper()
+	p := filepath.Join(e.polk, "etc", "polkit-1", "rules.d", name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		e.t.Fatal(err)
+	}
+	return p
+}
+
+// within fails the test if f does not return soon: a FIFO or a device in a
+// folder must not block a pass.
+func within(t *testing.T, d time.Duration, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); f() }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatal("did not return: it blocked")
+	}
+}
+
+// settled keeps the record of a pass that long ago saw polkit's inputs as
+// they are now, so the next pass need not wait.
+func (e *env) settle() {
+	e.t.Helper()
+	e.cfg.Asker = NoBusAsker{}
+	Run(e.cfg)
+	e.clock.ns += 10e9
+}
+
+func TestPassAnswersEachRequestNotCheckedWithTheNoBusCode(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	ids := []string{e.request(), e.request()}
+	Run(e.cfg)
+	for _, id := range ids {
+		r, ok := e.result(id)
+		if !ok || r.ID != id || r.UID != 1001 || r.Boot != "boot-1" || r.Result != ResultNotChecked ||
+			!slices.Equal(r.NotChecked, []string{CodeNoBus}) || len(r.Reasons) != 0 || r.Polkit != "" || r.Made != e.clock.ns {
+			t.Errorf("%s: %+v", id, r)
+		}
+	}
+	if n := e.names("req"); len(n) != 0 {
+		t.Errorf("req/ not empty: %v", n)
+	}
+	if n := e.names("tmp"); len(n) != 0 {
+		t.Errorf("tmp/ not empty: %v", n)
+	}
+	// The first pass waited the 2 seconds of §5.2, within the budget.
+	if e.clock.slept() != Settle {
+		t.Errorf("slept %d", e.clock.slept())
+	}
+	// The files are the helper's to read: 0600.
+	st, _ := os.Stat(filepath.Join(e.dir("state"), LoadFile))
+	if st == nil || st.Mode().Perm() != 0o600 {
+		t.Errorf("the record: %v", st)
+	}
+}
+
+func TestPassWithNoRequestAnswersNothingAndStillWaits(t *testing.T) {
+	e := newEnv(t)
+	Run(e.cfg)
+	if n := e.names("res"); len(n) != 0 {
+		t.Errorf("%v", n)
+	}
+}
+
+// A request that is not exactly §3.1's is removed unanswered, and nothing
+// in req/ blocks the pass.
+func TestBadEntriesInReqAreRemovedWithoutBlocking(t *testing.T) {
+	e := newEnv(t)
+	req := e.dir("req")
+	good := e.request()
+	hex := func(c string) string { return strings.Repeat(c, 32) }
+	write := func(name, content string, mode os.FileMode) {
+		if err := os.WriteFile(filepath.Join(req, name), []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(filepath.Join(req, name), mode)
+	}
+	write(hex("1"), "not json", 0o600)
+	write(hex("2"), `{"v":1,"id":"`+hex("9")+`"}`, 0o600) // another id
+	write(hex("3"), string(RequestBody(hex("3"))), 0o644)  // mode
+	write("short", string(RequestBody("short")), 0o600)    // not an id
+	write(hex("A"), string(RequestBody(hex("A"))), 0o600)  // upper case
+	write(hex("4"), strings.Repeat("x", MaxRequest+1), 0o600)
+	if err := os.Link(filepath.Join(req, hex("4")), filepath.Join(e.dir("tmp"), "second-link")); err != nil {
+		t.Fatal(err) // hex("4") now has two links
+	}
+	if err := os.Symlink(good, filepath.Join(req, hex("5"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(req, hex("6")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(req, hex("7"), "sub", "deeper"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(hex("7")+"/sub/f", "x", 0o600)
+	// A link out of a folder is removed as a link, not followed.
+	outside := t.TempDir()
+	write2 := filepath.Join(outside, "keep")
+	_ = os.WriteFile(write2, []byte("keep"), 0o600)
+	if err := os.Symlink(outside, filepath.Join(req, hex("7"), "out")); err != nil {
+		t.Fatal(err)
+	}
+	within(t, 3*time.Second, func() { Run(e.cfg) })
+	if n := e.names("req"); len(n) != 0 {
+		t.Errorf("req/ not empty: %v", n)
+	}
+	if _, ok := e.result(good); !ok {
+		t.Error("the good request was not answered")
+	}
+	if n := e.names("res"); len(n) != 1 {
+		t.Errorf("answers: %v", n)
+	}
+	if b, err := os.ReadFile(write2); err != nil || string(b) != "keep" {
+		t.Error("a link was followed")
+	}
+}
+
+// An entry that can't be removed is renamed into state/quarantine/, and
+// req/ is left empty of it (§3.1).
+func TestEntryThatCannotBeRemovedIsQuarantined(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove it; the root test covers the unremovable entry")
+	}
+	e := newEnv(t)
+	bad := filepath.Join(e.dir("req"), strings.Repeat("7", 32))
+	if err := os.MkdirAll(filepath.Join(bad, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bad, "sub", "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(bad, "sub"), 0o500); err != nil { // f can't be unlinked
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(e.dir("state"), "quarantine"), 0o700); filepath.Walk(e.root, func(p string, i os.FileInfo, err error) error { _ = os.Chmod(p, 0o700); return nil }) })
+	Run(e.cfg)
+	if n := e.names("req"); len(n) != 0 {
+		t.Errorf("req/ not empty: %v", n)
+	}
+	if q, _ := os.ReadDir(filepath.Join(e.dir("state"), "quarantine")); len(q) != 1 {
+		t.Errorf("quarantine: %v", q)
+	}
+}
+
+// A request is written to tmp/ and renamed, so a half-written one is never
+// listed; one written during a pass is left for the next pass.
+func TestRequestWrittenDuringAPassIsAnsweredByTheNext(t *testing.T) {
+	e := newEnv(t)
+	first := e.request()
+	half := filepath.Join(e.dir("tmp"), "req-"+strings.Repeat("e", 32))
+	if err := os.WriteFile(half, []byte(`{"v":1,`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var later string
+	e.cfg.Asker = askerFunc(func() Answer {
+		if later == "" {
+			later = e.request()
+		}
+		return NoBusAsker{}.Ask()
+	})
+	Run(e.cfg)
+	if _, ok := e.result(first); !ok {
+		t.Error("the first request was not answered")
+	}
+	if _, ok := e.result(later); ok {
+		t.Error("a request written during the pass was answered by it")
+	}
+	if n := e.names("req"); !slices.Equal(n, []string{later}) {
+		t.Errorf("req/: %v", n)
+	}
+	Run(e.cfg)
+	if _, ok := e.result(later); !ok {
+		t.Error("the next pass did not answer it")
+	}
+	if _, err := os.Stat(half); err != nil {
+		t.Error("a half-written request in tmp/ was touched before it was old")
+	}
+}
+
+type askerFunc func() Answer
+
+func (f askerFunc) Ask() Answer { return f() }
+
+func TestMemberOrBootUnreadableAnswersAndEmptiesReq(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		mod  func(*Config)
+		code string
+	}{
+		{"member", func(c *Config) { c.Member = func() (uint32, error) { return 0, os.ErrPermission } }, CodeNoMember},
+		{"boot", func(c *Config) { c.Boot = func() (string, error) { return "", os.ErrNotExist } }, CodeNoBoot},
+	} {
+		e := newEnv(t)
+		c.mod(&e.cfg)
+		id := e.request()
+		bad := strings.Repeat("0", 32)
+		_ = os.WriteFile(filepath.Join(e.dir("req"), bad), []byte("junk"), 0o600)
+		Run(e.cfg)
+		r, ok := e.result(id)
+		if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{c.code}) {
+			t.Errorf("%s: %+v %v", c.name, r, ok)
+		}
+		if n := e.names("req"); len(n) != 0 {
+			t.Errorf("%s: req/ %v", c.name, n)
+		}
+		if e.clock.slept() != 0 {
+			t.Errorf("%s: waited for polkit with no one to ask for", c.name)
+		}
+	}
+}
+
+func TestFoldersWrongStillEmptiesReq(t *testing.T) {
+	e := newEnv(t)
+	id := e.request()
+	if err := os.Chmod(e.dir("res"), 0o770); err != nil { // open to the group
+		t.Fatal(err)
+	}
+	Run(e.cfg)
+	if _, ok := e.result(id); ok {
+		t.Error("answered into a folder that is wrong")
+	}
+	if n := e.names("req"); len(n) != 0 {
+		t.Errorf("req/ %v", n)
+	}
+}
+
+// Step 6: old results and old tmp/ entries are removed.
+func TestCleanup(t *testing.T) {
+	e := newEnv(t)
+	now := e.clock.ns
+	mk := func(name string, made int64) {
+		r := Result{ID: name, Made: made, Result: ResultClear}
+		b, _ := r.Marshal()
+		if err := WriteFileAt(e.fd("tmp"), "t-"+name, e.fd("res"), name, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, fresh, edge := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)
+	mk(old, now-StaleAfter-1)
+	mk(fresh, now-StaleAfter/2)
+	mk(edge, now+Settle-StaleAfter) // exactly 60 s old when the pass cleans up
+	junk := strings.Repeat("d", 32)
+	_ = os.WriteFile(filepath.Join(e.dir("res"), junk), []byte("{"), 0o600)
+	_ = os.WriteFile(filepath.Join(e.dir("res"), "notanid"), []byte("x"), 0o600)
+	future := strings.Repeat("e", 32)
+	mk(future, now+5e9)
+	_ = os.WriteFile(filepath.Join(e.dir("tmp"), "req-stale"), []byte("{"), 0o600)
+	// tmp/ goes by ctime, on the wall clock: the file is young now ...
+	Run(e.cfg)
+	if _, err := os.Stat(filepath.Join(e.dir("tmp"), "req-stale")); err != nil {
+		t.Error("a young tmp/ entry was removed")
+	}
+	// ... and old a minute later.
+	e.cfg.Wall = func() time.Time { return time.Now().Add(61 * time.Second) }
+	Run(e.cfg)
+	if _, err := os.Stat(filepath.Join(e.dir("tmp"), "req-stale")); err == nil {
+		t.Error("an old tmp/ entry was kept")
+	}
+	got := e.names("res")
+	slices.Sort(got)
+	if want := []string{fresh, edge}; !slices.Equal(got, want) {
+		t.Errorf("res/: %v, want %v", got, want)
+	}
+}
+
+// ---- the load record (§5.2) ----
+
+func (e *env) record() Record {
+	e.t.Helper()
+	b, err := os.ReadFile(filepath.Join(e.dir("state"), LoadFile))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var r Record
+	if err := json.Unmarshal(b, &r); err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+func TestAPassAfterTheTwoSecondsAnswersAtOnce(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	first := e.record().FirstSeen
+	id := e.request()
+	before := len(e.clock.sleeps)
+	Run(e.cfg)
+	if _, ok := e.result(id); !ok || len(e.clock.sleeps) != before {
+		t.Errorf("answered %v, waited %v", ok, e.clock.sleeps[before:])
+	}
+	if e.record().FirstSeen != first {
+		t.Error("first_seen moved though nothing changed")
+	}
+}
+
+// A check begun inside the 2 seconds waits for them and is answered inside
+// its budget; one whose budget ends first is refused.
+func TestACheckInsideTheTwoSecondsWaitsOrIsRefused(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle() // first_seen is 10 s ago
+	e.rule("50-a.rules", "B")
+	id := e.request()
+	start := e.clock.ns
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || r.Made != e.clock.ns || e.clock.ns != start+Settle {
+		t.Errorf("answered %v at +%d", ok, e.clock.ns-start)
+	}
+	if got := e.record().FirstSeen; got != start {
+		t.Errorf("first_seen %d, want %d", got, start)
+	}
+	// Past the budget: refused as settling, and the request is gone.
+	e.rule("50-a.rules", "C")
+	e.cfg.Budget = Settle - 1
+	id = e.request()
+	Run(e.cfg)
+	r, ok = e.result(id)
+	if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeSettling}) {
+		t.Errorf("%+v %v", r, ok)
+	}
+}
+
+// A to B to A between two passes leaves D as it was, but the times show it.
+func TestAToBToAResetsFirstSeen(t *testing.T) {
+	e := newEnv(t)
+	p := e.rule("50-a.rules", "A")
+	e.settle()
+	d1, m1, err := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replace := func(content string) { // a new file each time: a new inode
+		time.Sleep(15 * time.Millisecond) // a ctime tick apart
+		tmp := p + ".new"
+		if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace("B")
+	replace("A")
+	d2, m2, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	if d1 != d2 || m1 == m2 {
+		t.Fatalf("D equal %v, M equal %v", d1 == d2, m1 == m2)
+	}
+	id := e.request()
+	start := e.clock.ns
+	Run(e.cfg)
+	if _, ok := e.result(id); !ok || e.record().FirstSeen != start || e.clock.slept() < 2*Settle {
+		t.Errorf("first_seen %d want %d, waited %d", e.record().FirstSeen, start, e.clock.slept())
+	}
+}
+
+func TestATouchResetsFirstSeen(t *testing.T) {
+	e := newEnv(t)
+	p := e.rule("50-a.rules", "A")
+	e.settle()
+	time.Sleep(30 * time.Millisecond) // past the file system's ctime tick
+	now := time.Now()
+	if err := os.Chtimes(p, now, now); err != nil {
+		t.Fatal(err)
+	}
+	start := e.clock.ns
+	e.request()
+	Run(e.cfg)
+	if e.record().FirstSeen != start {
+		t.Error("a touch did not reset first_seen")
+	}
+}
+
+// The base folders' own times are in M (the addition to the note).
+func TestABaseFolderTouchChangesM(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	_, m1, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	time.Sleep(30 * time.Millisecond)
+	now := time.Now()
+	if err := os.Chtimes(filepath.Join(e.polk, "etc", "polkit-1"), now, now); err != nil {
+		t.Fatal(err)
+	}
+	d2, m2, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	d1, _, _ := Digest(InputsUnder(e.polk), e.clock.Now, DefaultDigestBound)
+	if m1 == m2 || d1 != d2 {
+		t.Errorf("M equal %v, D equal %v", m1 == m2, d1 == d2)
+	}
+}
+
+func TestALargeFileChangedWithoutChangingItsSizeChangesD(t *testing.T) {
+	e := newEnv(t)
+	p := e.rule("50-big.rules", strings.Repeat("x", 3<<20))
+	d1, _, err := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.OpenFile(p, os.O_WRONLY, 0)
+	if _, err := f.WriteAt([]byte("y"), 3<<19); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if st, _ := os.Stat(p); st.Size() != 3<<20 {
+		t.Fatal("the size changed")
+	}
+	d2, _, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	if d1 == d2 {
+		t.Error("D did not change")
+	}
+}
+
+// Links, a FIFO, a device and a loop are recorded, and none blocks.
+func TestDigestRecordsOddEntriesWithoutBlocking(t *testing.T) {
+	e := newEnv(t)
+	rules := filepath.Join(e.polk, "etc", "polkit-1", "rules.d")
+	e.rule("50-a.rules", "A")
+	if err := syscall.Mkfifo(filepath.Join(rules, "60-fifo.rules"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink("/dev/zero", filepath.Join(rules, "61-zero.rules"))
+	_ = os.Symlink("/dev/null", filepath.Join(rules, "62-null.rules"))
+	_ = os.Symlink("63-b.rules", filepath.Join(rules, "63-a.rules"))
+	_ = os.Symlink("63-a.rules", filepath.Join(rules, "63-b.rules"))
+	_ = os.Symlink("64-self.rules", filepath.Join(rules, "64-self.rules"))
+	// A chain longer than 40 hops.
+	for i := 0; i < 45; i++ {
+		_ = os.Symlink("70-hop"+itoa(i+1), filepath.Join(rules, "70-hop"+itoa(i)))
+	}
+	_ = os.WriteFile(filepath.Join(rules, "70-hop45"), []byte("end"), 0o644)
+	_ = os.Symlink("50-a.rules", filepath.Join(rules, "65-ok.rules"))
+	_ = os.Symlink("/nonexistent/x", filepath.Join(rules, "66-dangling.rules"))
+	var d1, m1, d2 string
+	within(t, 5*time.Second, func() {
+		var err error
+		d1, m1, err = Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+		if err != nil {
+			t.Error(err)
+		}
+		d2, _, _ = Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	})
+	if d1 == "" || d1 != d2 || m1 == "" {
+		t.Error("the digest is not stable over odd entries")
+	}
+	// A whole pass over them answers.
+	id := e.request()
+	within(t, 5*time.Second, func() { Run(e.cfg) })
+	if _, ok := e.result(id); !ok {
+		t.Error("not answered")
+	}
+}
+
+func itoa(i int) string { b, _ := json.Marshal(i); return string(b) }
+
+// A link retargeted changes D; so does a link's target edited.
+func TestDigestFollowsLinks(t *testing.T) {
+	e := newEnv(t)
+	rules := filepath.Join(e.polk, "etc", "polkit-1", "rules.d")
+	target := filepath.Join(e.polk, "elsewhere.rules")
+	_ = os.WriteFile(target, []byte("one"), 0o644)
+	e.rule("50-a.rules", "A")
+	if err := os.Symlink(target, filepath.Join(rules, "51-link.rules")); err != nil {
+		t.Fatal(err)
+	}
+	d1, _, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	_ = os.WriteFile(target, []byte("two"), 0o644)
+	d2, _, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	_ = os.Remove(filepath.Join(rules, "51-link.rules"))
+	_ = os.Symlink(filepath.Join(e.polk, "none"), filepath.Join(rules, "51-link.rules"))
+	d3, _, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	if d1 == d2 || d2 == d3 || d1 == d3 {
+		t.Error("a link's target or retarget did not change D")
+	}
+}
+
+// The whole digest is bounded; a digest over it is not checked and names an
+// input.
+func TestDigestBound(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	var n int64
+	slow := func() int64 { n += 400e6; return n }
+	_, _, err := Digest(e.cfg.Inputs, slow, DefaultDigestBound)
+	se, ok := err.(*SlowError)
+	if !ok || se.Input == "" {
+		t.Fatalf("%v", err)
+	}
+	e.cfg.DigestBound = 1
+	e.clock.ns = 0
+	e.cfg.Clock = &steppingClock{fakeClock: e.clock}
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || r.Result != ResultNotChecked || len(r.NotChecked) != 1 || !strings.HasPrefix(r.NotChecked[0], CodeSlow) {
+		t.Errorf("%+v", r)
+	}
+}
+
+// steppingClock moves by a second at every reading.
+type steppingClock struct{ *fakeClock }
+
+func (c *steppingClock) Now() int64 { c.ns += 1e9; return c.ns }
+
+// What the questions found changing makes the pass go round again, within
+// its budget (§3.2 step 4).
+func TestAChangeDuringTheQuestionsDiscardsTheAnswers(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	calls := 0
+	e.cfg.Asker = askerFunc(func() Answer {
+		calls++
+		if calls == 1 {
+			e.rule("50-a.rules", "changed during the questions")
+		}
+		return NoBusAsker{}.Ask()
+	})
+	id := e.request()
+	start := e.clock.ns
+	Run(e.cfg)
+	if _, ok := e.result(id); !ok || calls != 2 || e.clock.ns != start+Settle {
+		t.Errorf("answered %v after %d asks at +%d", ok, calls, e.clock.ns-start)
+	}
+}
+
+func TestAChangeDuringTheQuestionsPastTheBudgetIsNotChecked(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Budget = DefaultBudget
+	e.cfg.Asker = askerFunc(func() Answer {
+		e.rule("50-a.rules", "changed")
+		e.clock.ns += e.cfg.Budget // the questions took the whole budget
+		return NoBusAsker{}.Ask()
+	})
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || !slices.Equal(r.NotChecked, []string{CodeChanged}) {
+		t.Errorf("%+v", r)
+	}
+}
+
+type fakePolkit struct {
+	pid   int
+	start int64
+	known bool
+}
+
+func (f *fakePolkit) Identity() (int, int64, bool) { return f.pid, f.start, f.known }
+
+// (a): polkitd started after first_seen loads at once; unknown never does;
+// a restart during the questions discards them.
+func TestPolkitStartRule(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	pk := &fakePolkit{pid: 7, start: e.clock.ns + 1, known: true}
+	e.cfg.Polkit = pk
+	id := e.request()
+	Run(e.cfg)
+	if _, ok := e.result(id); !ok || e.clock.slept() != 0 {
+		t.Errorf("(a) waited %v", e.clock.sleeps)
+	}
+	// Started before first_seen, or unknown: (b) waits.
+	e2 := newEnv(t)
+	e2.rule("50-a.rules", "A")
+	e2.cfg.Polkit = &fakePolkit{pid: 7, start: 5, known: true}
+	e2.request()
+	Run(e2.cfg)
+	if e2.clock.slept() != Settle {
+		t.Errorf("an old polkitd: waited %d", e2.clock.slept())
+	}
+	e3 := newEnv(t)
+	e3.rule("50-a.rules", "A")
+	e3.request()
+	Run(e3.cfg) // UnknownPolkit by default
+	if e3.clock.slept() != Settle {
+		t.Errorf("unknown: waited %d", e3.clock.slept())
+	}
+	// A restart during the questions.
+	e4 := newEnv(t)
+	e4.rule("50-a.rules", "A")
+	pk4 := &fakePolkit{pid: 7, start: 5, known: true}
+	e4.cfg.Polkit = pk4
+	e4.settle()
+	asks := 0
+	e4.cfg.Asker = askerFunc(func() Answer {
+		asks++
+		if asks == 1 {
+			pk4.pid, pk4.start = 8, e4.clock.ns
+		}
+		return NoBusAsker{}.Ask()
+	})
+	e4.request()
+	Run(e4.cfg)
+	if asks != 2 {
+		t.Errorf("asks %d", asks)
+	}
+}
+
+// The wall clock decides nothing but tmp/'s cleanup.
+func TestWallClockIsNotUsedForDecisions(t *testing.T) {
+	for _, wall := range []time.Time{time.Unix(0, 0), time.Unix(1<<33, 0)} {
+		e := newEnv(t)
+		e.rule("50-a.rules", "A")
+		e.cfg.Wall = func() time.Time { return wall }
+		id := e.request()
+		Run(e.cfg)
+		r, ok := e.result(id)
+		if !ok || r.Made != e.clock.ns || e.clock.slept() != Settle {
+			t.Errorf("wall %v: %+v slept %d", wall, r, e.clock.slept())
+		}
+	}
+}
+
+func TestRecordUnreadableIsNoRecord(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	if err := os.WriteFile(filepath.Join(e.dir("state"), LoadFile), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.request()
+	Run(e.cfg)
+	if e.record().FirstSeen != e.clock.ns-Settle {
+		t.Errorf("a broken record was trusted: %+v", e.record())
+	}
+	// Another boot's record is none either.
+	e.cfg.Boot = func() (string, error) { return "boot-2", nil }
+	e.clock.ns += 10e9
+	e.request()
+	before := e.clock.slept()
+	Run(e.cfg)
+	if e.record().Boot != "boot-2" || e.clock.slept() != before+Settle {
+		t.Errorf("%+v", e.record())
+	}
+}
+
+func TestChainRefusesWhatIsWrong(t *testing.T) {
+	e := newEnv(t)
+	if err := os.Symlink(e.dir("req"), e.dir("lnk")); err != nil {
+		t.Fatal(err)
+	}
+	ch := e.chain
+	if fd, err := ch.Open("req"); err != nil {
+		t.Fatal(err)
+	} else {
+		unix.Close(fd)
+	}
+	if _, err := (Chain{Start: e.root, Rel: []string{"x", "lnk"}, Owner: ch.Owner}).Open(); err == nil {
+		t.Error("a link in the chain was followed")
+	}
+	if _, err := (Chain{Start: e.root, Rel: []string{"x"}, Owner: ch.Owner + 1}).Open("req"); err == nil {
+		t.Error("a folder of another owner was accepted")
+	}
+	if err := os.Chmod(e.dir("req"), 0o702); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ch.Open("req"); err == nil {
+		t.Error("a folder open to others was accepted")
+	}
+	if _, err := ch.Open(".."); err == nil {
+		t.Error("..")
+	}
+	_ = os.Chmod(e.dir("req"), 0o700)
+	if _, err := ch.Open("missing"); err == nil {
+		t.Error("a missing folder")
+	}
+}

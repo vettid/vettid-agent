@@ -21,3 +21,8 @@ func runRunKeySweep(_ []string, _, stderr io.Writer) int {
 	fmt.Fprintln(stderr, "vettid-agent run-keysweep: built for Linux only")
 	return 2
 }
+
+func runChecker(_ []string, _, stderr io.Writer) int {
+	fmt.Fprintln(stderr, "vettid-agent checker: the checker is built for Linux only")
+	return 2
+}

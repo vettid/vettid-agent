@@ -1,0 +1,185 @@
+// Package checker is the checker oneshot of AGENT-LINUX-CHECKER: the root
+// program that answers the run helper's requests for the polkit and logind
+// half of the administrator check, through files (§3), and the shared
+// names, codes and files of the request and its result. This part has no
+// bus: its asker answers "not checked" (part C2 adds the bus questions).
+package checker
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"path"
+	"regexp"
+)
+
+// BaseDir is the folder of the pairings' checker folders (§2).
+const BaseDir = "/run/vettid-checker"
+
+// Dir is pairing n's folder, root's and 0700 (§2).
+func Dir(n string) string { return path.Join(BaseDir, n) }
+
+// The folders below a pairing's folder (§2).
+const (
+	TmpName        = "tmp"
+	ReqName        = "req"
+	ResName        = "res"
+	StateName      = "state"
+	QuarantineName = "quarantine" // under state
+	TimeoutsFile   = "timeouts.json"
+	LoadFile       = "load.json"
+)
+
+// The sizes of §3.1 and §3.3.
+const (
+	MaxRequest = 4 << 10
+	MaxResult  = 64 << 10
+	MaxRecord  = 4 << 10
+)
+
+// The results (§3.2).
+const (
+	ResultClear      = "clear"
+	ResultAdmin      = "admin"
+	ResultNotChecked = "not_checked"
+)
+
+// The reason codes the checker side gives (the checker's own words; the
+// helper's own are in the runhelper package). Each is "checker:<name>", a
+// code the administrator check carries through admincheck.Name
+// (chosen; not in the spec: the note leaves the codes to the code PR, §7).
+const (
+	CodeNoBus     = "checker:no_bus"    // C1's asker: no bus question is made yet
+	CodeNoMember  = "checker:no_member" // the member's uid could not be read
+	CodeNoBoot    = "checker:no_boot"   // the boot id could not be read
+	CodeSettling  = "checker:settling"  // polkit's inputs changed and did not stand still in time
+	CodeChanged   = "checker:changed"   // they changed during the questions, and the budget ended
+	CodeSlow      = "checker:slow_"     // and the slowest input's label
+	CodeNoRecord  = "checker:no_digest" // polkit's inputs could not be digested
+	CodeNoFolders = "checker:folders"   // the checker's own folders are wrong
+)
+
+// The reason codes the helper's side gives for what it saw itself (§3.3,
+// §3.5); the same words, "checker:<name>". No name carries a path, a file's
+// text or an id.
+const (
+	CodeBusy      = "checker:busy"       // six requests are outstanding: try again
+	CodeTimeout   = "checker:timeout"    // no result in 5 seconds
+	CodeTimeouts  = "checker:timeouts"   // three or more in a row: run the elevated status
+	CodeBadResult = "checker:bad_result" // a result the helper does not accept
+	CodeNoRequest = "checker:no_request" // the request could not be written
+	CodeNoReason  = "checker:no_reason"  // a result that says not checked or admin with no code
+)
+
+// idRE is a request's name: 32 lowercase hexadecimal digits (§3.1).
+var idRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// ValidID says whether s is a request id.
+func ValidID(s string) bool { return idRE.MatchString(s) }
+
+// RequestBody is the content of a request, exactly (§3.1).
+func RequestBody(id string) []byte { return []byte(`{"v":1,"id":"` + id + `"}`) }
+
+// RequestOK says whether b is exactly the request of id.
+func RequestOK(id string, b []byte) bool { return ValidID(id) && bytes.Equal(b, RequestBody(id)) }
+
+// Result is the checker's answer to one request (§3.2).
+type Result struct {
+	V          int      `json:"v"`
+	ID         string   `json:"id"`
+	UID        uint32   `json:"uid"`
+	Boot       string   `json:"boot"`
+	Made       int64    `json:"made"` // CLOCK_BOOTTIME, nanoseconds
+	Result     string   `json:"result"`
+	Reasons    []string `json:"reasons"`
+	NotChecked []string `json:"not_checked"`
+	Polkit     string   `json:"polkit"`
+}
+
+// Marshal is the result's file content: empty lists are lists, never null.
+func (r Result) Marshal() ([]byte, error) {
+	if r.Reasons == nil {
+		r.Reasons = []string{}
+	}
+	if r.NotChecked == nil {
+		r.NotChecked = []string{}
+	}
+	r.V = 1
+	return json.Marshal(r)
+}
+
+// ErrBadResult is any result the helper does not accept.
+var ErrBadResult = errors.New("the result is not one the helper accepts")
+
+// ParseResult reads a result strictly: one JSON object with exactly the
+// fields of §3.2 and nothing after it, "v" 1, a known "result" word.
+// The id, uid and boot are the caller's to compare.
+func ParseResult(b []byte) (Result, error) {
+	var raw struct {
+		V          *int      `json:"v"`
+		ID         *string   `json:"id"`
+		UID        *uint32   `json:"uid"`
+		Boot       *string   `json:"boot"`
+		Made       *int64    `json:"made"`
+		Result     *string   `json:"result"`
+		Reasons    *[]string `json:"reasons"`
+		NotChecked *[]string `json:"not_checked"`
+		Polkit     *string   `json:"polkit"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil || dec.More() {
+		return Result{}, ErrBadResult
+	}
+	var junk json.RawMessage
+	if err := dec.Decode(&junk); err == nil {
+		return Result{}, ErrBadResult
+	}
+	if raw.V == nil || *raw.V != 1 || raw.ID == nil || raw.UID == nil || raw.Boot == nil ||
+		raw.Made == nil || raw.Result == nil || raw.Reasons == nil || raw.NotChecked == nil || raw.Polkit == nil {
+		return Result{}, ErrBadResult
+	}
+	switch *raw.Result {
+	case ResultClear, ResultAdmin, ResultNotChecked:
+	default:
+		return Result{}, ErrBadResult
+	}
+	return Result{V: 1, ID: *raw.ID, UID: *raw.UID, Boot: *raw.Boot, Made: *raw.Made, Result: *raw.Result,
+		Reasons: *raw.Reasons, NotChecked: *raw.NotChecked, Polkit: *raw.Polkit}, nil
+}
+
+// Record is the checker's load record (§5.2).
+type Record struct {
+	Boot      string `json:"boot"`
+	Digest    string `json:"digest"`
+	Meta      string `json:"meta"`
+	FirstSeen int64  `json:"first_seen"` // CLOCK_BOOTTIME, nanoseconds
+}
+
+// Next is the record after a pass has read the digest D and the meta M at
+// now (§5.2 step 3): the old one if boot, D and M all equal it, else a new
+// one, so first_seen is the time of the last change of any kind.
+func (r Record) Next(boot, d, m string, now int64) Record {
+	// A first_seen in the future can't be this boot's: it is not trusted.
+	if r.Boot == boot && r.Digest == d && r.Meta == m && r.FirstSeen <= now {
+		return r
+	}
+	return Record{Boot: boot, Digest: d, Meta: m, FirstSeen: now}
+}
+
+// Settle is how long D and M must stand unchanged (§5.2 step 4 (b)).
+const Settle int64 = 2e9
+
+// Loaded says whether the record shows polkit's inputs loaded (§5.2 step
+// 4): (a) polkitd started after first_seen (startedAfter is true only when
+// that is known; "unknown" never satisfies it), or (b) D and M have stood
+// for Settle. wait is the time left to (b) otherwise.
+func (r Record) Loaded(now int64, startedAfter bool) (loaded bool, wait int64) {
+	if startedAfter {
+		return true, 0
+	}
+	if left := r.FirstSeen + Settle - now; left > 0 {
+		return false, left
+	}
+	return true, 0
+}
