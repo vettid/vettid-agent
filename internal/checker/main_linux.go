@@ -3,9 +3,11 @@
 package checker
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 )
@@ -19,15 +21,20 @@ func Main(name string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vettid-agent checker runs as root only.")
 		return 2
 	}
+	// The questions to the bus are made under the pass's own 4 seconds.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(DefaultBudget))
+	defer cancel()
+	member := func() (uint32, error) {
+		c, err := channel.ReadServiceConfig(name)
+		return c.MemberUID, err
+	}
+	asker := &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost(), Member: member}
 	Run(Config{
-		Chain: ProdChain(name),
-		Member: func() (uint32, error) {
-			c, err := channel.ReadServiceConfig(name)
-			return c.MemberUID, err
-		},
+		Chain:  ProdChain(name),
+		Member: member,
 		Inputs: DefaultInputs(),
-		Asker:  NoBusAsker{},
-		Polkit: UnknownPolkit{},
+		Asker:  asker,
+		Polkit: asker,
 	})
 	return 0
 }

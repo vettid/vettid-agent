@@ -1,8 +1,8 @@
 // Package checker is the checker oneshot of AGENT-LINUX-CHECKER: the root
 // program that answers the run helper's requests for the polkit and logind
 // half of the administrator check, through files (§3), and the shared
-// names, codes and files of the request and its result. This part has no
-// bus: its asker answers "not checked" (part C2 adds the bus questions).
+// names, codes and files of the request and its result. Its bus questions
+// to polkitd and logind are in ask.go and bus_linux.go.
 package checker
 
 import (
@@ -60,6 +60,33 @@ const (
 	CodeNoClock   = "checker:no_clock"   // CLOCK_BOOTTIME could not be read
 	CodeNoFolders = "checker:folders"    // the checker's own folders are wrong
 )
+
+// The reason codes of the bus questions (part C2; "checker:<name>", chosen;
+// not in the spec, which leaves the codes to the code PR, §7). A code says
+// what could not be checked and never carries a name, a path or a text from
+// the bus.
+const (
+	CodeBus            = "checker:bus"             // the system bus could not be reached
+	CodePolkitDown     = "checker:polkit_down"     // polkitd could not be reached, though it has a route
+	CodePolkitVersion  = "checker:polkit_version"  // polkit older than 122, or its version unreadable
+	CodePolkitReply    = "checker:polkit_reply"    // a reply of polkitd or the bus that is not what the interface says
+	CodePolkitActions  = "checker:polkit_actions"  // the actions could not be listed, or the list is empty
+	CodePolkitCheck    = "checker:polkit_check"    // an action polkit lists was not answered
+	CodePolkitPidfd    = "checker:polkit_pidfd"    // a pidfd could not be made or sent (polkit 124 and later)
+	CodePolkitKind     = "checker:polkit_kind"     // the kind of a subject could not be confirmed
+	CodeLogind         = "checker:logind"          // logind could not answer
+	CodeLogindChanged  = "checker:logind_changed"  // the sessions changed during the questions
+	CodeSessionProcess = "checker:session_process" // a session with no process of the member's to ask through
+	CodeNoSessionSubj  = "checker:nosession"       // the no-session subject could not be made or confirmed
+	CodeConditions     = "checker:conditions"      // the allowlist's conditions could not be read
+	CodeBudget         = "checker:budget"          // the pass's time ended during the questions
+	CodePolkitRoute    = "checker:polkit_route"    // whether a polkit route exists could not be told
+)
+
+// ReasonGrant is the administrator reason of a polkit grant (§11.4): its
+// name is the action's id, its last 40 bytes when longer (chosen; not in the
+// spec).
+const ReasonGrant = "polkit_grant"
 
 // The reason codes the helper's side gives for what it saw itself (§3.3,
 // §3.5); the same words, "checker:<name>". No name carries a path, a file's

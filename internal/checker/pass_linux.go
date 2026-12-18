@@ -9,6 +9,7 @@ package checker
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"sort"
 	"time"
@@ -51,7 +52,7 @@ func (bootClock) Sleep(ns int64) {
 func BootClock() Clock { return bootClock{} }
 
 // PolkitStart is polkitd's identity for the load rule (§5.2 steps 1, 4a and
-// 5): its pid and the time it started on CLOCK_BOOTTIME. Part C2 reads it
+// 5): its pid and the time it started on CLOCK_BOOTTIME. BusAsker reads it
 // from the bus and /proc.
 type PolkitStart interface {
 	// Identity gives polkitd's pid and start time; known false says it
@@ -65,27 +66,6 @@ type UnknownPolkit struct{}
 
 // Identity is unknown.
 func (UnknownPolkit) Identity() (int, int64, bool) { return 0, 0, false }
-
-// Answer is what the asker says for the whole pass (§3.2 step 3): the same
-// for every request, since all are for the same member.
-type Answer struct {
-	Result     string
-	Reasons    []string
-	NotChecked []string
-	Polkit     string
-}
-
-// Asker asks logind and polkitd (§6). Part C2 implements it with the bus.
-type Asker interface{ Ask() Answer }
-
-// NoBusAsker is C1's only asker: no bus question is made, so every pass
-// answers "not checked" with one fixed code.
-type NoBusAsker struct{}
-
-// Ask answers not checked.
-func (NoBusAsker) Ask() Answer {
-	return Answer{Result: ResultNotChecked, NotChecked: []string{CodeNoBus}}
-}
 
 // Config is a pass's inputs; every path and clock is injectable.
 type Config struct {
@@ -165,6 +145,9 @@ type snapshot struct {
 // Run is one pass.
 func Run(c Config) {
 	c.defaults()
+	if cl, ok := c.Asker.(io.Closer); ok {
+		defer cl.Close() // the bus connection ends with the pass
+	}
 	p := &pass{c: c, owner: c.Chain.Owner, req: -1, tmp: -1, res: -1, st: -1}
 	deadline := p.now() + c.Budget
 	var err error
