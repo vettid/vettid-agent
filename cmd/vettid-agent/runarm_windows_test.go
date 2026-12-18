@@ -14,6 +14,7 @@ import (
 
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runfolders"
+	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
 )
 
@@ -137,8 +138,9 @@ func TestRunNoFreeSlot(t *testing.T) {
 
 // TestArmRunPanicGivesBack: a panic inside armRun, once the secret's file
 // is written and the runner's password read, gives back the count of
-// runs and the hold, clears the password and removes the file, and goes
-// on to the caller; the slot stays taken.
+// runs and the hold, clears the password, removes the file and the
+// logon attempt mark it began, and goes on to the caller; the slot stays
+// taken.
 func TestArmRunPanicGivesBack(t *testing.T) {
 	f := newRunFixture(t)
 	t.Cleanup(func() { armHook = nil })
@@ -165,6 +167,11 @@ func TestArmRunPanicGivesBack(t *testing.T) {
 	}
 	if _, err := os.Lstat(secretPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the secret's file: %v, want it gone", err)
+	}
+	// No logon is made while arming: the attempt mark this arming began
+	// goes again.
+	if m, why, err := f.ss.pws.MarkOf(rr.gen, rr.lease.Slot()); err != nil || m != runslots.NotTried {
+		t.Errorf("the slot's attempt mark after the panic: %v %q %v; want none", m, why, err)
 	}
 	done := make(chan struct{})
 	go func() { f.ss.runs.Wait(); close(done) }()
@@ -236,11 +243,60 @@ func TestRunWaitsUntilTheDeadline(t *testing.T) {
 		began := time.Now()
 		o = f.ss.launch(context.Background(), f.h, pr, limit, runFiles{}, o)
 		took := time.Since(began)
-		if got.Limit != limit || got.Stop == nil || got.Stop != f.ss.runCtx.Done() {
+		if got.Limit != limit || got.Stop == nil {
 			t.Errorf("way %v: Limit %v, Stop %v", sec.way, got.Limit, got.Stop != nil)
 		}
 		if !o.TimedOut || took >= limit/2 {
 			t.Errorf("way %v: timed out %v after %v; want timed out at the Run's deadline", sec.way, o.TimedOut, took)
 		}
+	}
+}
+
+// TestRunStdinStopAtTheCallsEnd: the Stop that cuts a blocked stdin
+// write short is closed when the run's call ends, and when the service
+// stops, and not before either.
+func TestRunStdinStopAtTheCallsEnd(t *testing.T) {
+	for _, by := range []string{"the call's end", "the service's stop"} {
+		t.Run(by, func(t *testing.T) {
+			f := newRunFixture(t)
+			sec := runSecret{way: runstart.WayStdin, value: []byte("S3cret-stdin")}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var openBefore, closedAfter bool
+			startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+				clear(s.Password)
+				select {
+				case <-s.Stop:
+				default:
+					openBefore = true
+				}
+				if by == "the call's end" {
+					cancel()
+				} else {
+					f.ss.runCancel()
+				}
+				select {
+				case <-s.Stop:
+					closedAfter = true
+				case <-time.After(5 * time.Second):
+				}
+				return nil, &runstart.Error{Step: runstart.StepSecretWrite, Err: errors.New("a test write cut short")}
+			}
+			rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+			if !ok {
+				t.Fatalf("reserve: %+v", o)
+			}
+			pr, o, ok := f.ss.armRun(f.h, rr, nil, nil, sec, o)
+			if !ok {
+				t.Fatalf("arm: %+v", o)
+			}
+			o = f.ss.launch(ctx, f.h, pr, 3*time.Second, runFiles{}, o)
+			if !openBefore || !closedAfter {
+				t.Errorf("Stop open before %v, closed after %s %v", openBefore, by, closedAfter)
+			}
+			if o.Err == nil {
+				t.Errorf("launch: %+v, want the refused write", o)
+			}
+		})
 	}
 }

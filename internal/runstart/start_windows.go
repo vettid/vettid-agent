@@ -111,8 +111,9 @@ type Spec struct {
 	// and its end is returned as Run.Deadline, for the caller's wait. 0 is
 	// Timeout.
 	Limit time.Duration
-	// Stop, when closed, cuts a stdin write short (the service's stop):
-	// the job is ended, and the run refused at StepSecretWrite.
+	// Stop, when closed, cuts a stdin write short (the service's stop, or
+	// the end of the run's call): the job is ended, and the run refused at
+	// StepSecretWrite.
 	Stop <-chan struct{}
 	// Output, when set, is called once, just before the program is
 	// resumed, with its standard output and standard error: the Run's
@@ -869,7 +870,7 @@ func (st *starter) writeStdin() error {
 	case <-timer.C:
 		late = errors.New("the program did not read its standard input within the run's time limit")
 	case <-st.s.Stop:
-		late = errors.New("the service is stopping")
+		late = errors.New("the service is stopping, or the run's call ended")
 	}
 	if err := windows.TerminateJobObject(st.job, 1); err != nil {
 		late = errors.Join(late, fmt.Errorf("ending the job: %w", err))
