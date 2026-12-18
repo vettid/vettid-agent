@@ -252,7 +252,17 @@ func TestAJoinersClearDoesNotOutrankAnAdminFoundAfterTheFlightBegan(t *testing.T
 		t.Fatalf("%+v", x)
 	}
 	go func() { jDone <- a.Check(1001) }() // joins the flight, later than X's admin
-	time.Sleep(50 * time.Millisecond)
+	for stop := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+		a.mu.Lock()
+		joined := a.running != nil && a.running.joined > 0
+		a.mu.Unlock()
+		if joined {
+			break
+		}
+		if time.Now().After(stop) {
+			t.Fatal("the second caller did not join the flight")
+		}
+	}
 	close(gate)
 	l, j := <-lDone, <-jDone
 	if l.Result != AdminClear || j.Result != AdminClear {

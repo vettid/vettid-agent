@@ -330,7 +330,12 @@ func TestStoppedCheckerTimesOutAndALateResultIsCleanedUp(t *testing.T) {
 	go func() {
 		for stop := time.Now().Add(3 * time.Second); len(e.names("req")) == 0 && time.Now().Before(stop); time.Sleep(time.Millisecond) {
 		}
-		seen <- e.names("req")[0]
+		n := e.names("req")
+		if len(n) == 0 {
+			seen <- ""
+			return
+		}
+		seen <- n[0]
 	}()
 	start := time.Now()
 	r := e.client.External(nil)
@@ -344,6 +349,8 @@ func TestStoppedCheckerTimesOutAndALateResultIsCleanedUp(t *testing.T) {
 	select {
 	case id = <-seen:
 	default:
+	}
+	if id == "" {
 		t.Fatal("no request was seen")
 	}
 	// The result arrives late, made long ago by the pass's clock.
