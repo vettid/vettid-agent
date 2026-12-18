@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -255,5 +256,64 @@ func TestConverseApprovesOnlyTheRunsOwnFolder(t *testing.T) {
 		if tc.goes == 1 && s.final != tc.final {
 			t.Errorf("approved %q", s.final)
 		}
+	}
+}
+
+// timedRun is a helper that sends its messages when the test says; Terminate
+// ends it.
+type timedRun struct {
+	fakeDecider
+	in         chan runhelper.Message
+	terminates int
+}
+
+func (s *timedRun) Next(ctx context.Context) (runhelper.Message, error) {
+	select {
+	case m := <-s.in:
+		return m, nil
+	case <-ctx.Done():
+		return runhelper.Message{}, ctx.Err()
+	}
+}
+func (s *timedRun) Terminate() error {
+	s.terminates++
+	clean := true
+	go func() { s.in <- runhelper.Message{Type: runhelper.TypeEnded, Clean: &clean} }()
+	return nil
+}
+func (s *timedRun) Collected() error { return nil }
+
+// The run's time limit begins at `started`: a helper that takes longer than
+// the limit to answer its administrator check does not make a cleared run
+// time out, and the run then gets its full time; a run that outlasts its
+// limit after starting still does.
+func TestRunLimitBeginsAtStarted(t *testing.T) {
+	const dir = "/var/lib/vettid-agent-run/work/1-abc"
+	lr := newLinuxRuns("work", channel.ServiceConfig{}, newAccountsState("work", nil), nopLog{})
+	s := &timedRun{in: make(chan runhelper.Message, 8)}
+	clean := true
+	go func() {
+		time.Sleep(400 * time.Millisecond) // the check takes longer than the limit
+		s.in <- adminMsgGen(1, runhelper.AdminClear)
+		s.in <- runhelper.Message{Type: runhelper.TypeCwd, Final: dir + "/work"}
+		s.in <- runhelper.Message{Type: runhelper.TypeStarted}
+		time.Sleep(150 * time.Millisecond) // within the run's own 300 ms
+		s.in <- runhelper.Message{Type: runhelper.TypeExited, Code: json.RawMessage("0")}
+		s.in <- runhelper.Message{Type: runhelper.TypeEnded, Clean: &clean}
+	}()
+	var o runOutcome
+	lr.converse(context.Background(), s, dir, 300*time.Millisecond, &o)
+	if o.TimedOut || !o.Started || !o.Exited || s.terminates != 0 {
+		t.Errorf("%+v, %d terminates", o, s.terminates)
+	}
+
+	// Once started, the limit still ends the run.
+	s = &timedRun{in: make(chan runhelper.Message, 8)}
+	s.in <- adminMsgGen(2, runhelper.AdminClear)
+	s.in <- runhelper.Message{Type: runhelper.TypeStarted}
+	o = runOutcome{}
+	lr.converse(context.Background(), s, dir, 100*time.Millisecond, &o)
+	if !o.TimedOut || s.terminates != 1 {
+		t.Errorf("%+v, %d terminates", o, s.terminates)
 	}
 }

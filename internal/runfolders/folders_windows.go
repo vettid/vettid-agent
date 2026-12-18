@@ -290,11 +290,15 @@ func (r *Run) WriteSecret(name string, value []byte) (string, error) {
 	return filepath.Join(r.slot.path, Secret, name), nil
 }
 
-// RemoveSecret deletes the file secret's file WriteSecret made, for a run
-// that will not start: opened through secret/'s no-follow handle, checked
-// to be the file written (its identity), deleted, and its absence read
-// back. With no file written it does nothing. A file left (an error) is
-// removed by Clear at the slot's tidy.
+// RemoveSecret overwrites and deletes the secret's file WriteSecret
+// made, for a run that will not start: opened through secret/'s
+// no-follow handle, checked to be the file written (its identity),
+// overwritten (overwriteOpen), deleted, and its absence read back. When
+// it cannot be opened for writing (a reader that does not share write,
+// say), it is opened to delete only, checked again, and deleted unwiped.
+// A failed overwrite still deletes it, and is returned. With no file
+// written it does nothing. A file left (an error) is removed by Clear at
+// the slot's tidy.
 func (r *Run) RemoveSecret() error {
 	if r.secret == "" {
 		return nil
@@ -304,26 +308,37 @@ func (r *Run) RemoveSecret() error {
 		return err
 	}
 	defer windows.CloseHandle(h)
-	f, err := ntCreate(h, r.secret, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_DELETE
+	var werr error
+	f, err := ntCreate(h, r.secret, windows.DELETE|windows.FILE_WRITE_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		share, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+	wipe := err == nil
 	if err != nil {
-		return fmt.Errorf("opening the secret's file: %w", err)
+		werr = fmt.Errorf("opening the secret's file to overwrite it: %w", err)
+		f, err = ntCreate(h, r.secret, windows.DELETE|windows.FILE_READ_ATTRIBUTES,
+			share, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+	}
+	if err != nil {
+		return errors.Join(werr, fmt.Errorf("opening the secret's file: %w", err))
 	}
 	id, err := identityOf(f)
 	if err != nil || id != r.secretID {
 		windows.CloseHandle(f)
-		return errors.Join(errors.New("the secret's file is not the one written"), err)
+		return errors.Join(werr, errors.New("the secret's file is not the one written"), err)
+	}
+	if wipe {
+		werr = overwriteOpen(f)
 	}
 	err = deleteHandle(f)
 	windows.CloseHandle(f)
 	if err != nil {
-		return fmt.Errorf("the secret's file: %w", err)
+		return errors.Join(werr, fmt.Errorf("the secret's file: %w", err))
 	}
 	if err := confirmGone(h, r.secret); err != nil {
-		return fmt.Errorf("the secret's file: %w", err)
+		return errors.Join(werr, fmt.Errorf("the secret's file: %w", err))
 	}
 	r.secret, r.secretID = "", fileIdentity{}
-	return nil
+	return werr
 }
 
 // open opens one of the run's folders under the slot's folder, never
@@ -684,10 +699,10 @@ func plainEntry(h windows.Handle) (dir bool, err error) {
 		return false, err
 	}
 	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return false, errors.New("an entry is a link")
+		return false, notPlainError("an entry is a link")
 	}
 	if attrs&windows.FILE_ATTRIBUTE_DEVICE != 0 {
-		return false, errors.New("an entry is a device")
+		return false, notPlainError("an entry is a device")
 	}
 	var si fileStandardInfo
 	if err := windows.GetFileInformationByHandleEx(h, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&si)), uint32(unsafe.Sizeof(si))); err != nil {
@@ -698,9 +713,23 @@ func plainEntry(h windows.Handle) (dir bool, err error) {
 		return false, errors.New("an entry's kind reads two ways")
 	}
 	if !dir && si.NumberOfLinks != 1 {
-		return false, fmt.Errorf("a file has %d names (a hard link)", si.NumberOfLinks)
+		return false, notPlainError(fmt.Sprintf("a file has %d names (a hard link)", si.NumberOfLinks))
 	}
 	return dir, nil
+}
+
+// notPlainError is plainEntry's answer for an entry it read and found
+// not plain (a link, a device, a file with more than one name), as
+// against a read that failed.
+type notPlainError string
+
+func (e notPlainError) Error() string { return string(e) }
+
+// isNotPlain says err is plainEntry's finding that the entry is not
+// plain, not a failed read.
+func isNotPlain(err error) bool {
+	var e notPlainError
+	return errors.As(err, &e)
 }
 
 // ntCreate opens or makes name relative to the folder handle root (the

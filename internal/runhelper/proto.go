@@ -106,9 +106,12 @@ type Message struct {
 	Writable bool   `json:"writable,omitempty"`
 
 	At string `json:"at,omitempty"`
-	// Gen numbers an `admin` result by the order the helper completed its
-	// checks in, from 1 (chosen; not in the spec): the connector orders
-	// clears by it, not by the time stamp.
+	// Gen numbers an `admin` result from the helper's one count, from 1
+	// (chosen; not in the spec): a clear or not-checked result takes its
+	// number when its check begins, an admin result when it completes, so
+	// a clear outranks an admin only if its whole check began after that
+	// admin was found. The connector orders results by it, not by the time
+	// stamp.
 	Gen      uint64   `json:"gen,omitempty"`
 	Result   string   `json:"result,omitempty"`
 	Reasons  []string `json:"reasons,omitempty"`

@@ -184,3 +184,63 @@ func TestArmRunPanicGivesBack(t *testing.T) {
 		t.Errorf("the slots: %q", got)
 	}
 }
+
+// TestRunWaitsUntilTheDeadline: Start gets the run's time limit
+// (Limit) and the service's stop (Stop), for every way, and the wait
+// after it ends at the Run's Deadline, not a full limit after Start
+// returned.
+func TestRunWaitsUntilTheDeadline(t *testing.T) {
+	const limit = 3 * time.Second
+	for _, sec := range []runSecret{
+		{way: runstart.WayStdin, value: []byte("S3cret-stdin")},
+		{way: runstart.WayEnv, name: "TOKEN", value: []byte("S3cret-env")},
+	} {
+		f := newRunFixture(t)
+		origWait := runWait
+		t.Cleanup(func() { runWait = origWait })
+		runWait = func(*runstart.Run) func(time.Duration) (uint32, error) {
+			return func(d time.Duration) (uint32, error) {
+				time.Sleep(d)
+				return 0, runstart.ErrNotExited
+			}
+		}
+		var got runstart.Spec
+		startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+			got = s
+			clear(s.Password)
+			s.AfterLogon(0, nil)
+			outR, outW, err := os.Pipe()
+			if err != nil {
+				return nil, err
+			}
+			errR, errW, err := os.Pipe()
+			if err != nil {
+				outR.Close()
+				outW.Close()
+				return nil, err
+			}
+			outW.Close()
+			errW.Close()
+			// Most of the limit went to the start (the stdin write, say).
+			return &runstart.Run{Stdout: outR, Stderr: errR, Deadline: time.Now().Add(300 * time.Millisecond)}, nil
+		}
+		endWith(t, runstart.EndResult{JobEmpty: true})
+		rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+		if !ok {
+			t.Fatalf("reserve: %+v", o)
+		}
+		pr, o, ok := f.ss.armRun(f.h, rr, nil, nil, sec, o)
+		if !ok {
+			t.Fatalf("arm: %+v", o)
+		}
+		began := time.Now()
+		o = f.ss.launch(context.Background(), f.h, pr, limit, runFiles{}, o)
+		took := time.Since(began)
+		if got.Limit != limit || got.Stop == nil || got.Stop != f.ss.runCtx.Done() {
+			t.Errorf("way %v: Limit %v, Stop %v", sec.way, got.Limit, got.Stop != nil)
+		}
+		if !o.TimedOut || took >= limit/2 {
+			t.Errorf("way %v: timed out %v after %v; want timed out at the Run's deadline", sec.way, o.TimedOut, took)
+		}
+	}
+}
