@@ -97,7 +97,7 @@ const ReasonGrant = "polkit_grant"
 // text or an id.
 const (
 	CodeBusy      = "checker:busy"       // six requests are outstanding: try again
-	CodeTimeout   = "checker:timeout"    // no result in 14 seconds
+	CodeTimeout   = "checker:timeout"    // no result in 22 seconds
 	CodeTimeouts  = "checker:timeouts"   // three or more in a row: run the elevated status
 	CodeBadResult = "checker:bad_result" // a result the helper does not accept
 	CodeNoRequest = "checker:no_request" // the request could not be written

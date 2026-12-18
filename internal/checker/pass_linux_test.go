@@ -648,11 +648,11 @@ func TestAChangeDuringTheQuestionsDiscardsTheAnswers(t *testing.T) {
 	}
 }
 
-// The budget is 12 s (the owner's choice) and holds rule (b)'s settle wait
+// The budget is 20 s (the owner's choice) and holds rule (b)'s settle wait
 // and several rounds of questions asked again after a change: each round
 // after a change costs one wait of Settle.
 func TestTheBudgetHoldsSeveralRoundsOfSettling(t *testing.T) {
-	if DefaultBudget != 12e9 || DefaultBudget < 4*Settle {
+	if DefaultBudget != 20e9 || DefaultBudget < 4*Settle {
 		t.Errorf("budget %d, settle %d", DefaultBudget, Settle)
 	}
 	e := newEnv(t)

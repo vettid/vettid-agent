@@ -336,7 +336,7 @@ const DefaultBudgetDuration = time.Duration(checker.DefaultBudget)
 
 // The whole pass, many times, with the member in a session: the time of
 // each (the bus connection, the digest, both session reads, the subjects,
-// the fork and every CheckAuthorization) against the 12 seconds of §4 (budget raised to 12 s).
+// the fork and every CheckAuthorization) against the 20 seconds of §4 (budget raised to 20 s).
 func TestRootPassTiming(t *testing.T) {
 	u := testMember(t)
 	if os.Getenv("VETTID_TEST_CHECKER_TIMING") != "1" {

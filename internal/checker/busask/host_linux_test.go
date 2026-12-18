@@ -10,7 +10,17 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/checker"
 )
+
+// The waiting program outlives the whole pass, so it can't end on its own
+// while it is asked about.
+func TestWaitBoundOutlivesThePass(t *testing.T) {
+	if WaitBound <= time.Duration(checker.DefaultBudget) {
+		t.Errorf("WaitBound %v, budget %v", WaitBound, time.Duration(checker.DefaultBudget))
+	}
+}
 
 func TestCgroupSession(t *testing.T) {
 	for cg, want := range map[string]string{

@@ -20,14 +20,16 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // WaitArgs is the checker's own program's arguments in the mode that only
 // waits (the no-session subject, §11.5); the flag is not documented.
 var WaitArgs = []string{"checker", "--wait"}
 
-// WaitBound is how long the waiting program lives if nobody kills it.
-const WaitBound = 10 * time.Second
+// WaitBound is how long the waiting program lives if nobody kills it: past
+// the whole pass, so it can't end on its own while it is asked about.
+const WaitBound = time.Duration(checker.DefaultBudget) + 5*time.Second
 
 // SysHost is the production Host.
 type SysHost struct {
