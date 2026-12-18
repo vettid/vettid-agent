@@ -685,3 +685,32 @@ func TestNonCanonicalTimeoutsFileCountsAsNone(t *testing.T) {
 		}
 	}
 }
+
+// Until the policy-check oneshot lands (AGENT-LINUX-CHECKER §3.6), a result
+// of the checker that is clear is not checked, external:policycheck; admin
+// stays admin and another not-checked result keeps its codes; what is
+// reported is kept.
+func TestClearIsHeldForThePolicyCheck(t *testing.T) {
+	for name, c := range map[string]struct {
+		in   admincheck.ExternalResult
+		want admincheck.ExternalResult
+	}{
+		"clear":       {admincheck.ExternalResult{}, admincheck.ExternalResult{NotChecked: []string{"external:policycheck"}}},
+		"reported":    {admincheck.ExternalResult{Reported: []string{"r"}}, admincheck.ExternalResult{NotChecked: []string{"external:policycheck"}, Reported: []string{"r"}}},
+		"admin":       {admincheck.ExternalResult{Admin: []string{"polkit_grant:x"}}, admincheck.ExternalResult{Admin: []string{"polkit_grant:x"}}},
+		"not checked": {admincheck.ExternalResult{NotChecked: []string{"checker:busy"}}, admincheck.ExternalResult{NotChecked: []string{"checker:busy"}}},
+	} {
+		got := holdPolicyCheck(func(context.Context) admincheck.ExternalResult { return c.in })(context.Background())
+		if !slices.Equal(got.Admin, c.want.Admin) || !slices.Equal(got.NotChecked, c.want.NotChecked) || !slices.Equal(got.Reported, c.want.Reported) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	// merged with a clear no-bus part, the check is not checked, and an
+	// admin of the no-bus part is not touched
+	out := admincheck.Merge(AdminResult{Result: AdminClear}, holdPolicyCheck(func(context.Context) admincheck.ExternalResult {
+		return admincheck.ExternalResult{}
+	})(context.Background()))
+	if out.Result != AdminNotChecked || !slices.Equal(out.Reasons, []string{"external:policycheck"}) {
+		t.Errorf("%+v", out)
+	}
+}

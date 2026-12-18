@@ -151,16 +151,6 @@ func (a *AdminChecker) check(memberUID uint32, kind askKind) AdminResult {
 		// This caller's own request, after the no-bus part and outside
 		// its bound.
 		out = admincheck.Merge(noBus, a.external(withKind(context.Background(), kind)))
-		// Held until the policy-check oneshot lands (AGENT-LINUX-CHECKER
-		// §3.6): the admin.json half of the check (package-owned .policy
-		// files, helper digests, subgids, the member's service-manager
-		// subject) is not made yet, so no result is clear (chosen; not in
-		// the spec). An admin result stays admin and another not-checked
-		// result keeps its own codes.
-		if out.Result == AdminClear {
-			out.Result = AdminNotChecked
-			out.Reasons = []string{admincheck.NExternal + ":" + admincheck.NPolicyCheck}
-		}
 		if !a.base.Report {
 			out.Reported = nil
 		}
