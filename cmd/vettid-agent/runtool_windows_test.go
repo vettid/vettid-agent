@@ -87,7 +87,7 @@ const testRunItem = "01JB2Z6V9K3M4N5P6Q7R8S9XYZ"
 
 func newTestToolRuns(f *fakeSlotOps, a *fakeAsker) *toolRuns {
 	return &toolRuns{slots: f, h: toolHolder{}, reqs: a, runPath: []string{`C:\tools`}, runVars: []string{"OPVAR"},
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)), bg: context.Background(), keepFor: time.Minute,
 		resolve: func(argv0 string, runPath []string, pinned string) (string, error) {
 			if argv0 == "missing" {
 				return "", runs.ErrProgramNotFound
@@ -220,18 +220,12 @@ func TestToolRunNoValue(t *testing.T) {
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, tc := range []struct {
-		desc    string
-		how     string
-		ctx     context.Context
-		answer  func(a *fakeAsker) func(context.Context) (*request.Outcome, error)
-		code    string
-		pending bool
+		desc   string
+		how    string
+		ctx    context.Context
+		answer func(a *fakeAsker) func(context.Context) (*request.Outcome, error)
+		code   string
 	}{
-		{desc: "pending", answer: func(*fakeAsker) func(context.Context) (*request.Outcome, error) {
-			return func(context.Context) (*request.Outcome, error) {
-				return &request.Outcome{Pending: true, RequestID: "01JB2Z6V9K3M4N5P6Q7R8S9XY0", Waiting: true, Text: "t"}, nil
-			}
-		}, pending: true},
 		{desc: "an error", answer: func(*fakeAsker) func(context.Context) (*request.Outcome, error) {
 			return func(context.Context) (*request.Outcome, error) { return nil, request.ErrTooMany }
 		}, code: "rate_limited_local"},
@@ -269,11 +263,7 @@ func TestToolRunNoValue(t *testing.T) {
 			name = ""
 		}
 		o, err := newTestToolRuns(f, a).Run(ctx, call(how, name))
-		if tc.pending {
-			if err != nil || o == nil || o.Pending == nil || o.Answer != nil || o.Pending.RequestID != "01JB2Z6V9K3M4N5P6Q7R8S9XY0" || !o.Pending.Waiting {
-				t.Errorf("%s: %+v %v", tc.desc, o, err)
-			}
-		} else if code, _ := codeOf(err); o != nil || err == nil || code != tc.code {
+		if code, _ := codeOf(err); o != nil || err == nil || code != tc.code {
 			t.Errorf("%s: %v %v", tc.desc, o, err)
 		}
 		if !slices.Equal(f.calls, []string{`reserve C:\tools\git.exe`, "release"}) {
@@ -327,5 +317,164 @@ func TestToolRunAnswers(t *testing.T) {
 		if strings.Trim(string(a.value), "\x00") != "" {
 			t.Errorf("%s: the value was not zeroed", tc.desc)
 		}
+	}
+}
+
+const testRunID = "01JB2Z6V9K3M4N5P6Q7R8S9XY0"
+
+// pendingAnswer answers item.run pending (or, silent, vault_unreachable
+// with the request's id), keeping the run's Late.
+func pendingAnswer(a *fakeAsker, silent bool) func(context.Context) (*request.Outcome, error) {
+	return func(context.Context) (*request.Outcome, error) {
+		if silent {
+			return nil, &request.Error{Code: "vault_unreachable", Text: "t", RequestID: testRunID}
+		}
+		return &request.Outcome{Pending: true, RequestID: testRunID, Waiting: true, Text: "t"}, nil
+	}
+}
+
+// statusWhen polls t.Status for id until ready says its outcome is final.
+func statusWhen(t *testing.T, tr *toolRuns, ready func(*mcp.RunOutcome, error) bool) (*mcp.RunOutcome, bool, error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		o, known, err := tr.Status(context.Background(), testRunID)
+		if !known || ready(o, err) || time.Now().After(deadline) {
+			return o, known, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestToolRunReferred: a run answered pending keeps its slot reserved;
+// check_status (Status) answers pending, in this session only. The
+// vault's late value starts it (armed, launched) and Status gives its
+// answer; a late refusal, or the session's request client closing,
+// gives the slot back with nothing armed (no logon). A value that comes
+// once the slot is given back is zeroed and starts nothing.
+func TestToolRunReferred(t *testing.T) {
+	for _, tc := range []struct {
+		desc   string
+		silent bool
+		late   string // value, denied, lapsed, stopped, closed-then-value
+	}{
+		{"approved", false, "value"},
+		{"approved after silence", true, "value"},
+		{"denied", false, "denied"},
+		{"lapsed", false, "lapsed"},
+		{"session ended while waiting", false, "stopped"},
+		{"value after the slot was given back", false, "closed-then-value"},
+	} {
+		f := &fakeSlotOps{reserveOK: true, armOK: true,
+			launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+		a := &fakeAsker{}
+		a.answer = pendingAnswer(a, tc.silent)
+		tr := newTestToolRuns(f, a)
+		o, err := tr.Run(context.Background(), call("env", "TOKEN"))
+		if tc.silent {
+			if code, _ := codeOf(err); o != nil || code != "vault_unreachable" {
+				t.Fatalf("%s: Run: %+v %v", tc.desc, o, err)
+			}
+		} else if err != nil || o == nil || o.Pending == nil || o.Pending.RequestID != testRunID || !o.Pending.Waiting ||
+			o.Pending.Text != request.TextRunPending {
+			t.Fatalf("%s: Run: %+v %v", tc.desc, o, err)
+		}
+		if !slices.Equal(f.calls, []string{`reserve C:\tools\git.exe`}) {
+			t.Errorf("%s: calls before the answer %q", tc.desc, f.calls)
+		}
+		if p, known, err := tr.Status(context.Background(), testRunID); !known || err != nil || p.Pending == nil {
+			t.Errorf("%s: Status while waiting: %+v %v %v", tc.desc, p, known, err)
+		}
+		// Another session (another toolRuns) knows nothing of it.
+		if _, known, _ := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{}).Status(context.Background(), testRunID); known {
+			t.Errorf("%s: another session read the run", tc.desc)
+		}
+		late := a.got[0].Late
+		if late == nil {
+			t.Fatalf("%s: no Late", tc.desc)
+		}
+		value := []byte("S3cret")
+		res := &request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: value}}
+		switch tc.late {
+		case "value":
+			late(res, nil)
+		case "denied":
+			late(nil, &request.Error{Code: "denied", Text: "Declined."})
+		case "lapsed":
+			late(nil, &request.Error{Code: "approval_timeout", Text: "Too late."})
+		case "stopped":
+			late(nil, request.ErrStopped)
+			tr.Close()
+		case "closed-then-value":
+			late(nil, request.ErrStopped)
+			late(res, nil)
+		}
+		got, known, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
+		code, _ := codeOf(err)
+		switch tc.late {
+		case "value":
+			if !known || err != nil || got.Answer == nil || string(got.Answer.Stdout) != "ok" {
+				t.Errorf("%s: Status: %+v %v %v", tc.desc, got, known, err)
+			}
+			if !slices.Equal(f.calls, []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"}) || string(f.secSeen) != "S3cret" {
+				t.Errorf("%s: calls %q", tc.desc, f.calls)
+			}
+		case "denied", "lapsed", "closed-then-value":
+			want := map[string]string{"denied": "denied", "lapsed": "approval_timeout", "closed-then-value": "vault_unreachable"}[tc.late]
+			if !known || code != want {
+				t.Errorf("%s: Status: %+v %v %v", tc.desc, got, known, err)
+			}
+		case "stopped":
+			if known {
+				t.Errorf("%s: kept after the session ended: %+v %v", tc.desc, got, err)
+			}
+		}
+		if tc.late != "value" && !slices.Equal(f.calls, []string{`reserve C:\tools\git.exe`, "release"}) {
+			t.Errorf("%s: calls %q", tc.desc, f.calls)
+		}
+		if tc.late == "value" || tc.late == "closed-then-value" {
+			if strings.Trim(string(value), "\x00") != "" {
+				t.Errorf("%s: the value was not zeroed", tc.desc)
+			}
+		}
+		tr.Close()
+		if _, known, _ := tr.Status(context.Background(), testRunID); known {
+			t.Errorf("%s: kept after Close", tc.desc)
+		}
+		if tc.late == "value" && got != nil && got.Answer != nil && strings.Trim(string(got.Answer.Stdout), "\x00") != "" {
+			t.Errorf("%s: the kept output was not zeroed at Close", tc.desc)
+		}
+	}
+}
+
+// TestToolRunKeptExpires: a kept answer is dropped, its output zeroed,
+// keepFor after the run's end.
+func TestToolRunKeptExpires(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true, launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+	a := &fakeAsker{}
+	a.answer = pendingAnswer(a, false)
+	tr := newTestToolRuns(f, a)
+	tr.keepFor = 50 * time.Millisecond
+	if _, err := tr.Run(context.Background(), call("env", "TOKEN")); err != nil {
+		t.Fatal(err)
+	}
+	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+	got, _, _ := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
+	if got == nil || got.Answer == nil {
+		t.Fatalf("Status: %+v", got)
+	}
+	out := got.Answer.Stdout
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, known, _ := tr.Status(context.Background(), testRunID); !known {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("not dropped")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if strings.Trim(string(out), "\x00") != "" {
+		t.Errorf("the output was not zeroed: %q", out)
 	}
 }

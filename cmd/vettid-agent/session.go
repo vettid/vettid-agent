@@ -106,11 +106,19 @@ func (s session) run(ctx context.Context) error {
 	if mcpRequestOptions != nil {
 		mcpRequestOptions(&ro)
 	}
+	var runs mcp.Runs
+	// The session's runs are closed after the request client (deferred
+	// before it): runs still waiting for the vault are given back by its
+	// close, and then the kept answers are zeroed.
+	defer func() {
+		if c, ok := runs.(interface{ Close() }); ok {
+			c.Close()
+		}
+	}()
 	reqs = request.New(conn, mgr, ro)
 	// Closed last: it zeroes every result still kept.
 	defer reqs.Close()
 	held := func() bool { return mgr.Held() || grants.Held() }
-	var runs mcp.Runs
 	if s.Runs != nil {
 		runs = s.Runs(reqs)
 	}

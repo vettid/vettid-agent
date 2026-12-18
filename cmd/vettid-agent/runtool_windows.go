@@ -24,6 +24,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -65,11 +66,21 @@ type toolRuns struct {
 	log     *slog.Logger
 	// resolve is run.ResolvePinned; a seam for tests.
 	resolve func(argv0 string, runPath []string, pinned string) (string, error)
+	// bg is the service's run context (serviceSlots.runCtx): a referred
+	// run started after its call has ended runs under it.
+	bg context.Context
+	// keepFor is how long a kept run's answer stays after its end:
+	// answerKept (AG9's 10 minutes); a seam for tests.
+	keepFor time.Duration
+
+	mu     sync.Mutex
+	kept   map[string]*referred // by request id
+	closed bool
 }
 
 func newToolRuns(ss *serviceSlots, h holder, reqs runAsker, log *slog.Logger) *toolRuns {
 	return &toolRuns{slots: ss, h: h, reqs: reqs, runPath: ss.run.path, runVars: runVarNames(ss.run.vars), log: log,
-		resolve: runs.ResolvePinned}
+		resolve: runs.ResolvePinned, bg: ss.runCtx, keepFor: answerKept}
 }
 
 // The texts of a tool's run. TextRunFailed and TextProgramNotFound are
@@ -126,53 +137,257 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 	if !ok {
 		return nil, t.refusal(o.Err)
 	}
-	armed := false
-	defer func() {
-		if !armed {
-			if err := t.slots.releaseRun(t.h, rr); err != nil {
-				t.log.Warn("a reserved run slot was given back with an error", "slot", o.Slot, "err", err)
-			}
-		}
-	}()
+	ref := &referred{t: t, rr: rr, o: o, way: way, name: c.Name, args: c.Argv[1:], vars: vars, timeout: c.Timeout}
 	out, err := t.reqs.Run(ctx, request.RunRequest{ItemID: c.ItemID, FieldID: c.FieldID, Program: rr.path, SHA256: rr.sha,
-		Argv: c.Argv, How: c.How, Name: c.Name, Env: c.Env})
-	if out != nil && out.Result != nil {
-		// Zeroed on every path, once the run (if any) has ended.
-		defer out.Result.Wipe()
-	}
+		Argv: c.Argv, How: c.How, Name: c.Name, Env: c.Env, Late: ref.late})
+	var ue *request.Error
 	switch {
-	case err != nil:
+	case err == nil && out != nil && out.Pending:
+		// Referred, or slow: the slot stays reserved until the vault's
+		// answer comes (ref.late) or the session ends.
+		t.keep(out.RequestID, ref, out.Waiting)
+		return &mcp.RunOutcome{Pending: &mcp.RunPending{RequestID: out.RequestID, Waiting: out.Waiting, Text: request.TextRunPending}}, nil
+	case errors.As(err, &ue) && ue.RequestID != "":
+		// The vault was silent: its answer may still come, under this id.
+		t.keep(ue.RequestID, ref, false)
 		return nil, err
-	case out == nil:
-		return nil, errors.New("no outcome")
-	case out.Pending:
-		// The run's own pending text (mcp.TextRunPending) replaces this.
-		return &mcp.RunOutcome{Pending: &mcp.RunPending{RequestID: out.RequestID, Waiting: out.Waiting, Text: out.Text}}, nil
-	case out.Result == nil:
-		// The request client closed with the session: nothing to run.
+	case err != nil:
+		ref.release()
+		return nil, err
+	case out == nil || out.Result == nil:
+		// No outcome, or the request client closed with the session:
+		// nothing to run.
+		ref.release()
+		if out == nil {
+			return nil, errors.New("no outcome")
+		}
 		return nil, request.ErrStopped
 	case ctx.Err() != nil:
 		// The value came after the call ended: never used.
+		out.Result.Wipe()
+		ref.release()
 		return nil, request.ErrRunLate
-	case out.Result.Run == nil:
+	}
+	return ref.start(ctx, out.Result)
+}
+
+// referred is one run from its reservation on: in the call, or, once
+// the call has returned pending, kept for the vault's late answer
+// (late) and leash.check_status (Status). Its fields after mu are
+// guarded by it.
+type referred struct {
+	t       *toolRuns
+	rr      reservedRun
+	o       runOutcome
+	way     runstart.Way
+	name    string
+	args    []string
+	vars    []runs.Var
+	timeout time.Duration
+
+	mu sync.Mutex
+	// ended: the reservation is given back, or the run armed: a value
+	// that comes after is wiped at once, and nothing launches.
+	ended   bool
+	waiting bool // the vault holds it for the member's approval
+	running bool
+	done    bool
+	answer  *mcp.RunOutcome
+	err     error
+}
+
+// end marks the reservation spent; false if it was already.
+func (r *referred) end() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ended {
+		return false
+	}
+	r.ended = true
+	return true
+}
+
+// release gives the reserved slot back, once.
+func (r *referred) release() {
+	if !r.end() {
+		return
+	}
+	if err := r.t.slots.releaseRun(r.t.h, r.rr); err != nil {
+		r.t.log.Warn("a reserved run slot was given back with an error", "slot", r.o.Slot, "err", err)
+	}
+}
+
+// start runs with res's value: checked, a redaction set made, armed,
+// launched under ctx, and answered. res is wiped on every path, after
+// the run has ended. A reservation already given back runs nothing.
+func (r *referred) start(ctx context.Context, res *request.Result) (*mcp.RunOutcome, error) {
+	defer res.Wipe()
+	if res.Run == nil {
+		r.release()
 		return nil, errors.New("an answer with no run value")
 	}
-	v := out.Result.Run.Value
-	if way == runstart.WayEnv && (bytes.IndexByte(v, 0) >= 0 || !utf8.Valid(v)) {
+	v := res.Run.Value
+	if r.way == runstart.WayEnv && (bytes.IndexByte(v, 0) >= 0 || !utf8.Valid(v)) {
+		r.release()
 		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunValue}
 	}
 	set, err := redact.NewRunSet(v)
 	if err != nil {
+		r.release()
 		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunValue}
 	}
 	defer set.Clear()
-	armed = true
-	pr, o, ok := t.slots.armRun(t.h, rr, c.Argv[1:], vars, runSecret{way: way, name: c.Name, value: v}, o)
-	if !ok {
-		return nil, t.refusal(o.Err)
+	if !r.end() {
+		// Given back already (the session ended): nothing launches.
+		return nil, request.ErrStopped
 	}
-	o = t.slots.launch(ctx, t.h, pr, c.Timeout, runFiles{Redact: set}, o)
-	return t.answer(o)
+	pr, o, ok := r.t.slots.armRun(r.t.h, r.rr, r.args, r.vars, runSecret{way: r.way, name: r.name, value: v}, r.o)
+	if !ok {
+		return nil, r.t.refusal(o.Err)
+	}
+	o = r.t.slots.launch(ctx, r.t.h, pr, r.timeout, runFiles{Redact: set}, o)
+	return r.t.answer(o)
+}
+
+// late takes the vault's answer that came after the call returned
+// (request.RunRequest.Late): a value starts the run in the background,
+// under the service's context; no value gives the slot back. Either way
+// the outcome is kept for Status.
+func (r *referred) late(res *request.Result, rerr *request.Error) {
+	if res == nil {
+		r.release()
+		var err error = rerr
+		if rerr == nil {
+			err = errors.New("no outcome")
+		}
+		r.finish(nil, err)
+		return
+	}
+	r.mu.Lock()
+	if r.ended || r.done {
+		// The slot is given back already: nothing launches, and the
+		// outcome kept stays as it is.
+		r.mu.Unlock()
+		res.Wipe()
+		return
+	}
+	r.running, r.waiting = true, false
+	r.mu.Unlock()
+	go func() {
+		a, err := r.start(r.t.bg, res)
+		r.finish(a, err)
+	}()
+}
+
+// finish records a kept run's outcome, kept for answerKept and then
+// zeroed; a session that has ended keeps nothing.
+func (r *referred) finish(a *mcp.RunOutcome, err error) {
+	r.mu.Lock()
+	r.running, r.done, r.answer, r.err = false, true, a, err
+	r.mu.Unlock()
+	if !r.t.expireLater(r) {
+		r.wipe()
+	}
+}
+
+// wipe zeroes a kept answer's output.
+func (r *referred) wipe() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.answer != nil && r.answer.Answer != nil {
+		clear(r.answer.Answer.Stdout)
+		clear(r.answer.Answer.Stderr)
+	}
+	r.answer = nil
+}
+
+// outcome is a kept run's answer for leash.check_status.
+func (r *referred) outcome(id string) (*mcp.RunOutcome, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.done:
+		if r.err != nil {
+			return nil, r.err
+		}
+		if r.answer == nil {
+			return nil, request.ErrStopped
+		}
+		return r.answer, nil
+	case r.running:
+		return &mcp.RunOutcome{Pending: &mcp.RunPending{RequestID: id, Text: request.TextRunRunning}}, nil
+	}
+	return &mcp.RunOutcome{Pending: &mcp.RunPending{RequestID: id, Waiting: r.waiting, Text: request.TextRunPending}}, nil
+}
+
+// keep records a run whose call returned before the vault's answer, for
+// Status, in this session only.
+func (t *toolRuns) keep(id string, r *referred, waiting bool) {
+	r.mu.Lock()
+	if !r.running && !r.done {
+		r.waiting = waiting
+	}
+	r.mu.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		// The session is ending: its request client gives the slot back.
+		return
+	}
+	if t.kept == nil {
+		t.kept = make(map[string]*referred)
+	}
+	t.kept[id] = r
+}
+
+// expireLater drops r's entry answerKept from now, zeroing its answer;
+// false once the session has ended (nothing is kept then).
+func (t *toolRuns) expireLater(r *referred) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	time.AfterFunc(t.keepFor, func() {
+		t.mu.Lock()
+		for id, k := range t.kept {
+			if k == r {
+				delete(t.kept, id)
+			}
+		}
+		t.mu.Unlock()
+		r.wipe()
+	})
+	return true
+}
+
+// Status is mcp.Runs' Status: a run of this session kept for
+// leash.check_status. Only the session that asked reads its runs (a
+// request id is not a capability; chosen; not in the spec).
+func (t *toolRuns) Status(_ context.Context, id string) (*mcp.RunOutcome, bool, error) {
+	t.mu.Lock()
+	r, ok := t.kept[id]
+	t.mu.Unlock()
+	if !ok {
+		return nil, false, nil
+	}
+	o, err := r.outcome(id)
+	return o, true, err
+}
+
+// Close ends the session's runs: the kept answers are zeroed and
+// dropped, and a run still running is answered to no one (its output is
+// zeroed when it ends). Runs still waiting are given back by the
+// session's request client, which closes before this.
+func (t *toolRuns) Close() {
+	t.mu.Lock()
+	t.closed = true
+	kept := t.kept
+	t.kept = nil
+	t.mu.Unlock()
+	for _, r := range kept {
+		r.wipe()
+	}
 }
 
 // answer is a launched run's answer, or why it has none: a run that did

@@ -423,7 +423,7 @@ func TestDecodeValue(t *testing.T) {
 // handed on. One never approved stays pending, then lapses as any
 // request does.
 // runPendingText is TextRunPending, word for word.
-const runPendingText = "Your vault has not answered this run yet; it may be asking your phone. This version of the connector cannot start a run once this call has ended, so this run will not happen, even if you approve it. Try again later."
+const runPendingText = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own: check its result with leash.check_status in this session. If this session ends first, the run does not start."
 
 func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 	// valueBuf runs on the request's goroutine.
@@ -571,6 +571,82 @@ func TestRunLateValueNotReferred(t *testing.T) {
 		}
 		if b := got()[0]; !bytes.Equal(b, make([]byte, len(b))) {
 			t.Errorf("silent %v: the value was not zeroed on arrival", silent)
+		}
+	}
+}
+
+// TestRunLateHandedToRun: with RunRequest.Late, a referred run's late
+// outcome goes to Late, once, after the client's lock: the value (not
+// zeroed), the vault's refusal, or ErrStopped when the client closes
+// while the run waits. Status keeps only ErrRunHandedOn.
+func TestRunLateHandedToRun(t *testing.T) {
+	type got struct {
+		res *Result
+		err *Error
+	}
+	for _, how := range []string{"approved", "denied", "closed"} {
+		approve := make(chan struct{})
+		answerNow := sync.OnceFunc(func() { close(approve) })
+		t.Cleanup(answerNow)
+		var e *env
+		e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+			waiting(e, id, time.Now().Add(5*time.Second))
+			if how == "closed" {
+				<-e.c.life.Done()
+				return nil, context.Canceled
+			}
+			<-approve
+			if how == "denied" {
+				return refused("denied"), nil
+			}
+			return ok(runBody(`"` + secret + `"`)), nil
+		}, nil)
+		lates := make(chan got, 2)
+		r := runReq()
+		r.Late = func(res *Result, err *Error) {
+			// Called after the lock: the client answers here.
+			_, _ = e.c.Status(context.Background(), "01JB2Z6V9K3M4N5P6Q7R8S9XY0")
+			lates <- got{res, err}
+		}
+		out, err := e.c.Run(context.Background(), r)
+		if err != nil || !out.Pending || out.Text != runPendingText {
+			t.Fatalf("%s: Run: %+v, %v", how, out, err)
+		}
+		if how == "closed" {
+			e.c.Close()
+		} else {
+			answerNow()
+		}
+		var g got
+		select {
+		case g = <-lates:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: Late was not called", how)
+		}
+		switch how {
+		case "approved":
+			if g.err != nil || g.res == nil || g.res.Run == nil || string(g.res.Run.Value) != secret {
+				t.Errorf("approved: %+v %v", g.res, g.err)
+			}
+			g.res.Wipe()
+		case "denied":
+			if g.res != nil || g.err == nil || g.err.Code != "denied" {
+				t.Errorf("denied: %+v %v", g.res, g.err)
+			}
+		case "closed":
+			if g.res != nil || g.err != ErrStopped {
+				t.Errorf("closed: %+v %v", g.res, g.err)
+			}
+		}
+		if how != "closed" {
+			if res, err := status(t, e, out.RequestID); res != nil || !errors.Is(err, ErrRunHandedOn) {
+				t.Errorf("%s: Status: %+v, %v", how, res, err)
+			}
+		}
+		select {
+		case g := <-lates:
+			t.Errorf("%s: Late called twice: %+v", how, g)
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }
