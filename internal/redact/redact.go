@@ -122,7 +122,14 @@ func formsOf(value []byte) []form {
 	for _, d := range decodings {
 		all = append(all, jsonForms(d)...)
 	}
-	// Each form once: a later copy of an earlier one is cleared.
+	out := uniqueForms(all)
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].b) > len(out[j].b) })
+	return out
+}
+
+// uniqueForms keeps each form once, in order: a later copy of an earlier
+// one (the same bytes and fold flags) is dropped, and its bytes cleared.
+func uniqueForms(all []form) []form {
 	var out []form
 	for _, f := range all {
 		dup := slices.ContainsFunc(out, func(g form) bool { return bytes.Equal(f.b, g.b) && slices.Equal(f.fold, g.fold) })
@@ -132,7 +139,6 @@ func formsOf(value []byte) []form {
 		}
 		out = append(out, f)
 	}
-	sort.SliceStable(out, func(i, j int) bool { return len(out[i].b) > len(out[j].b) })
 	return out
 }
 
@@ -186,21 +192,23 @@ const (
 // Subparts"): the longest start of a well-formed sequence (Table 3-7)
 // that does not finish, or a single byte that starts none.
 func tokens(value []byte, maximal bool) []token {
+	// Every byte of value goes into exactly one token, in order: one
+	// buffer of len(value) holds them all, each token a part of it, so it
+	// never grows (no copy left behind) and clearing the tokens clears it.
+	buf := make([]byte, 0, len(value))
 	var out []token
-	var i int // where the next token starts
 	add := func(kind int, b []byte) {
+		start := len(buf)
+		buf = append(buf, b...)
 		if k := len(out); kind == tokText && k > 0 && out[k-1].kind == tokText {
-			// Sized for the rest of the value when made: never moved.
-			out[k-1].b = append(out[k-1].b, b...)
+			// The last token ends where this one starts: extend it.
+			from := start - len(out[k-1].b)
+			out[k-1].b = buf[from:len(buf):len(buf)]
 			return
 		}
-		n := len(b)
-		if kind == tokText {
-			n = len(value) - i
-		}
-		out = append(out, token{kind, append(make([]byte, 0, n), b...)})
+		out = append(out, token{kind, buf[start:len(buf):len(buf)]})
 	}
-	for i < len(value) {
+	for i := 0; i < len(value); {
 		c, w := utf8.DecodeRune(value[i:])
 		switch {
 		case c == utf8.RuneError && w == 1:
@@ -283,11 +291,23 @@ func joinTokens(ts []token) []byte {
 func jsonForms(ts []token) []form {
 	var out []form
 	for _, html := range []bool{true, false} {
+		// One buffer for every text token's escaped form (at most 6 bytes
+		// per byte), each token a part of it: it never grows, and clearing
+		// it clears them all.
+		size := 0
+		for _, t := range ts {
+			if t.kind == tokText {
+				size += 6 * len(t.b)
+			}
+		}
+		all := make([]byte, 0, size)
 		text := make([][]byte, len(ts))
 		n := 0
 		for k, t := range ts {
 			if t.kind == tokText {
-				text[k] = appendJSONText(make([]byte, 0, 6*len(t.b)), t.b, html)
+				start := len(all)
+				all = appendJSONText(all, t.b, html)
+				text[k] = all[start:len(all):len(all)]
 				n += len(text[k])
 			} else {
 				n += len(`\ufffd`)
@@ -314,9 +334,7 @@ func jsonForms(ts []token) []form {
 				clear(joined)
 			}
 		}
-		for _, t := range text {
-			clear(t)
-		}
+		clear(all[:cap(all)])
 	}
 	return out
 }
@@ -562,13 +580,16 @@ func (s Set) RedactMax(data []byte, limit int) ([]byte, bool, error) {
 	return out, n > 0, err
 }
 
-// Clear overwrites the set's forms and empties it.
+// Clear overwrites the set's forms (their bytes and fold flags) and
+// empties it. It reaches the heap buffers the forms were built in; a
+// copy the compiler kept on a stack while building them is not reached.
 func (s Set) Clear() {
 	if s.f == nil {
 		return
 	}
 	for _, f := range s.f.list {
 		clear(f.b)
+		clear(f.fold)
 	}
 	s.f.list = nil
 }

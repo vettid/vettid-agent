@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -280,13 +281,20 @@ func TestClearZeroesEveryForm(t *testing.T) {
 		t.Fatal(err)
 	}
 	var bufs [][]byte
+	var folds [][]bool
 	for _, f := range set.f.list {
 		bufs = append(bufs, f.b[:cap(f.b)])
+		folds = append(folds, f.fold[:cap(f.fold)])
 	}
 	set.Clear()
 	for _, b := range bufs {
 		if !bytes.Equal(b, make([]byte, len(b))) {
 			t.Fatalf("a form not zeroed: %q", b)
+		}
+	}
+	for _, fl := range folds {
+		if slices.Contains(fl, true) {
+			t.Fatalf("a form's fold flags not zeroed: %v", fl)
 		}
 	}
 }
