@@ -185,11 +185,12 @@ func TestArmRunPanicGivesBack(t *testing.T) {
 	}
 }
 
-// TestRunStdinWithinTimeLimit: the run's time limit covers its start, the
-// stdin write included: Start gets the limit as StdinTimeout for a stdin
-// run, and the wait after it gets only what is left.
-func TestRunStdinWithinTimeLimit(t *testing.T) {
-	const limit, startTakes = 1500 * time.Millisecond, 900 * time.Millisecond
+// TestRunWaitsUntilTheDeadline: Start gets the run's time limit
+// (Limit) and the service's stop (Stop), for every way, and the wait
+// after it ends at the Run's Deadline, not a full limit after Start
+// returned.
+func TestRunWaitsUntilTheDeadline(t *testing.T) {
+	const limit = 3 * time.Second
 	for _, sec := range []runSecret{
 		{way: runstart.WayStdin, value: []byte("S3cret-stdin")},
 		{way: runstart.WayEnv, name: "TOKEN", value: []byte("S3cret-env")},
@@ -203,12 +204,11 @@ func TestRunStdinWithinTimeLimit(t *testing.T) {
 				return 0, runstart.ErrNotExited
 			}
 		}
-		var stdinTimeout time.Duration
+		var got runstart.Spec
 		startProgram = func(s runstart.Spec) (*runstart.Run, error) {
-			stdinTimeout = s.StdinTimeout
+			got = s
 			clear(s.Password)
 			s.AfterLogon(0, nil)
-			time.Sleep(startTakes) // the stdin write, say
 			outR, outW, err := os.Pipe()
 			if err != nil {
 				return nil, err
@@ -221,7 +221,8 @@ func TestRunStdinWithinTimeLimit(t *testing.T) {
 			}
 			outW.Close()
 			errW.Close()
-			return &runstart.Run{Stdout: outR, Stderr: errR}, nil
+			// Most of the limit went to the start (the stdin write, say).
+			return &runstart.Run{Stdout: outR, Stderr: errR, Deadline: time.Now().Add(300 * time.Millisecond)}, nil
 		}
 		endWith(t, runstart.EndResult{JobEmpty: true})
 		rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
@@ -235,17 +236,11 @@ func TestRunStdinWithinTimeLimit(t *testing.T) {
 		began := time.Now()
 		o = f.ss.launch(context.Background(), f.h, pr, limit, runFiles{}, o)
 		took := time.Since(began)
-		want := time.Duration(0)
-		if sec.way == runstart.WayStdin {
-			want = limit
+		if got.Limit != limit || got.Stop == nil || got.Stop != f.ss.runCtx.Done() {
+			t.Errorf("way %v: Limit %v, Stop %v", sec.way, got.Limit, got.Stop != nil)
 		}
-		if stdinTimeout != want {
-			t.Errorf("way %v: StdinTimeout %v, want %v", sec.way, stdinTimeout, want)
-		}
-		// The wait had limit-startTakes left, not limit: the whole run
-		// ends near limit, well before limit+startTakes.
-		if !o.TimedOut || took >= limit+startTakes/2 {
-			t.Errorf("way %v: timed out %v after %v; want timed out within %v", sec.way, o.TimedOut, took, limit+startTakes/2)
+		if !o.TimedOut || took >= limit/2 {
+			t.Errorf("way %v: timed out %v after %v; want timed out at the Run's deadline", sec.way, o.TimedOut, took)
 		}
 	}
 }

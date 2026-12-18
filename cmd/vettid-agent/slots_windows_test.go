@@ -998,22 +998,39 @@ func TestRunOutput(t *testing.T) {
 func TestWaitRun(t *testing.T) {
 	bg := context.Background()
 	running := func(time.Duration) (uint32, error) { time.Sleep(time.Millisecond); return 0, runstart.ErrNotExited }
-	if w := waitRun(bg, bg, func(time.Duration) (uint32, error) { return 7, nil }, time.Millisecond, time.Second); !w.exited || w.exit != 7 {
+	if w := waitRun(bg, bg, func(time.Duration) (uint32, error) { return 7, nil }, time.Millisecond, time.Now().Add(time.Second)); !w.exited || w.exit != 7 {
 		t.Errorf("an exit: %+v", w)
 	}
-	if w := waitRun(bg, bg, func(time.Duration) (uint32, error) { return 0, os.ErrInvalid }, time.Millisecond, time.Second); w.err == nil || w.exited {
+	if w := waitRun(bg, bg, func(time.Duration) (uint32, error) { return 0, os.ErrInvalid }, time.Millisecond, time.Now().Add(time.Second)); w.err == nil || w.exited {
 		t.Errorf("a failed wait: %+v", w)
 	}
 	ctx, cancel := context.WithCancel(bg)
 	cancel()
-	if w := waitRun(ctx, bg, running, time.Millisecond, time.Minute); !w.stopped {
+	if w := waitRun(ctx, bg, running, time.Millisecond, time.Now().Add(time.Minute)); !w.stopped {
 		t.Errorf("the caller's stop: %+v", w)
 	}
-	if w := waitRun(bg, ctx, running, time.Millisecond, time.Minute); !w.stopped {
+	if w := waitRun(bg, ctx, running, time.Millisecond, time.Now().Add(time.Minute)); !w.stopped {
 		t.Errorf("the service's stop: %+v", w)
 	}
-	if w := waitRun(bg, bg, running, time.Millisecond, 20*time.Millisecond); !w.timedOut || w.stopped {
+	if w := waitRun(bg, bg, running, time.Millisecond, time.Now().Add(20*time.Millisecond)); !w.timedOut || w.stopped {
 		t.Errorf("the time limit: %+v", w)
+	}
+	// No time left: one look, a wait of 0, then timed out.
+	var waits []time.Duration
+	record := func(d time.Duration) (uint32, error) { waits = append(waits, d); return 0, runstart.ErrNotExited }
+	if w := waitRun(bg, bg, record, time.Second, time.Now().Add(-time.Second)); !w.timedOut || len(waits) != 1 || waits[0] != 0 {
+		t.Errorf("no time left: %+v, waits %v", w, waits)
+	}
+	// A step longer than the time left is cut to it.
+	waits = nil
+	sleepy := func(d time.Duration) (uint32, error) {
+		waits = append(waits, d)
+		time.Sleep(d)
+		return 0, runstart.ErrNotExited
+	}
+	began := time.Now()
+	if w := waitRun(bg, bg, sleepy, time.Hour, time.Now().Add(50*time.Millisecond)); !w.timedOut || len(waits) == 0 || waits[0] > 50*time.Millisecond || time.Since(began) > 5*time.Second {
+		t.Errorf("a step past the deadline: %+v, waits %v", w, waits)
 	}
 }
 
