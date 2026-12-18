@@ -727,41 +727,64 @@ func refusedWhileItEnds(t *testing.T, second string, hook *atomic.Pointer[func()
 	}
 }
 
-// A start that reuses a going id and is refused for another reason first
-// (here a slot that does not exist) gets its error and no `ended`.
+// A start that reuses the id of a going check (one whose answer is still
+// unanswered) is refused with `error` and never given an `ended`, whatever
+// check refuses it first. A busy slot or one out of use is not among them:
+// a going id is a known one, and `admit` refuses a known id before it looks
+// at the slot.
 func TestAStartRefusedForItsSlotDoesNotEndAGoingID(t *testing.T) {
-	beforeSealExec(t)
-	h := testHelper(t)
-	release := make(chan struct{})
-	var once sync.Once
-	free := func() { once.Do(func() { close(release) }) }
-	defer free()
-	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
-	c := serve(t, h)
-	id, _ := NewRunID()
-	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name  string
+		slot  int
+		setup func(m *Message, h *Helper)
+		files func(t *testing.T) []*os.File
+	}{
+		{"slot out of range", 3, func(*Message, *Helper) {}, nil},
+		{"not supported: inputs", 1, func(m *Message, _ *Helper) { m.Inputs = []string{"a"} }, nil},
+		{"descriptors: too few", 1, func(*Message, *Helper) {}, func(t *testing.T) []*os.File {
+			return append([]*os.File{memfd(t, elf, fourSeals)}, pipeFiles(t, 2)...)
+		}},
 	}
-	m := goodStart()
-	m.Run, m.Slot = id, 3
-	cwd := "/var/lib/vettid-agent-run/work/3-" + id + "/work"
-	m.Cwd = &cwd
-	m.SecretFile = false
-	files := append([]*os.File{memfd(t, elf, fourSeals)}, pipeFiles(t, 3)...)
-	if err := c.Send(m, files...); err != nil {
-		t.Fatal(err)
-	}
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if e, _, err := c.Read(); err != nil || e.Type != TypeError || e.Run != id {
-		t.Fatalf("the refusal: %+v %v", e, err)
-	}
-	free()
-	// Next is the going check's own answer, and nothing more.
-	if a, _, err := c.Read(); err != nil || a.Type != TypeAdmin || a.Run != id {
-		t.Fatalf("after the refusal: %+v %v", a, err)
-	}
-	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
-	if x, _, err := c.Read(); err == nil {
-		t.Errorf("an ended for the going id: %+v", x)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeSealExec(t)
+			h := testHelper(t)
+			release := make(chan struct{})
+			var once sync.Once
+			free := func() { once.Do(func() { close(release) }) }
+			defer free()
+			h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
+			c := serve(t, h)
+			id, _ := NewRunID()
+			if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+				t.Fatal(err)
+			}
+			m := goodStart()
+			m.Run, m.Slot = id, tc.slot
+			cwd := fmt.Sprintf("/var/lib/vettid-agent-run/work/%d-%s/work", tc.slot, id)
+			m.Cwd = &cwd
+			m.SecretFile = false
+			tc.setup(&m, h)
+			files := append([]*os.File{memfd(t, elf, fourSeals)}, pipeFiles(t, 3)...)
+			if tc.files != nil {
+				files = tc.files(t)
+			}
+			if err := c.Send(m, files...); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			if e, _, err := c.Read(); err != nil || e.Type != TypeError || e.Run != id {
+				t.Fatalf("the refusal: %+v %v", e, err)
+			}
+			free()
+			// Next is the going check's own answer, and nothing more.
+			if a, _, err := c.Read(); err != nil || a.Type != TypeAdmin || a.Run != id {
+				t.Fatalf("after the refusal: %+v %v", a, err)
+			}
+			_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
+			if x, _, err := c.Read(); err == nil {
+				t.Errorf("an ended for the going id: %+v", x)
+			}
+		})
 	}
 }
