@@ -61,6 +61,7 @@ func runRunHelper(args []string, _, stderr io.Writer) int {
 		return code
 	}
 	defer l.Close()
+	defer h.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	h.StartCleanup()

@@ -129,10 +129,20 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 		root.Close()
 		return notReady(ExitCgroup, CodeHelperNotReady, err)
 	}
+	// What the unit hides is checked from here on (AGENT-LINUX-CHECKER §8).
+	// varlink.json is read once: the unit's list was made from it. With no
+	// file the judging of sockets on neither list is off, to be made "not
+	// checked" in the install part (install does not write the file yet); a
+	// file that is there and not usable refuses every run and proxy.
+	vf, vstate := ReadVarlinkFile(name)
+	if vstate == VarlinkBad {
+		log.Warn("varlink.json is not usable", "code", HiddenFile)
+	}
+	guard := NewHiddenGuard(HiddenConfig{File: vf, State: vstate, Log: log})
 	ac := NewAdminChecker(cfg, unitSystem(cfg.MemberUID), startExternal(name, cfg.MemberUID, log))
 	h := New(Config{
 		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
-		LauncherPath: exe, Admin: ac.Check, AdminProxy: ac.CheckProxy, CorePattern: read, Log: log,
+		LauncherPath: exe, Hidden: guard, Admin: ac.Check, AdminProxy: ac.CheckProxy, CorePattern: read, Log: log,
 		Cleaners: [2]*Cleaner{
 			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),
 			NewCleaner(cfg.RunnerUIDs[1], gids[1], channel.RunnerUser(name, 2), exe),

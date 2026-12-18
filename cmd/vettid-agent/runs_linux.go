@@ -234,8 +234,10 @@ func (lr *linuxRuns) notCheckedText() string {
 }
 
 // checkerFailure says whether the reasons of a not-checked result are only
-// the checker's own failures (a busy, slow or unusable checker), and which
-// one counts for the text. "checker:no_bus" is not one: it is the build's
+// the checker's own failures (a busy, slow or unusable checker) or the
+// hidden-path check's ("hidden:...", AGENT-LINUX-CHECKER §8: a retry in a
+// minute would change nothing, the next helper is fresh), and which one
+// counts for the text. "checker:no_bus" is not one: it is the build's
 // answer, and it waits like any other check that could not be completed.
 func checkerFailure(reasons []string) (string, bool) {
 	if len(reasons) == 0 {
@@ -243,7 +245,7 @@ func checkerFailure(reasons []string) (string, bool) {
 	}
 	first := ""
 	for _, r := range reasons {
-		if !strings.HasPrefix(r, "checker:") || r == checker.CodeNoBus {
+		if !(strings.HasPrefix(r, "checker:") || strings.HasPrefix(r, "hidden:")) || r == checker.CodeNoBus {
 			return "", false
 		}
 		if first == "" || r == checker.CodeTimeouts {
@@ -271,6 +273,18 @@ var checkerTexts = map[string]string{
 	checker.CodeNoRequest: "The administrator check could not be asked, so this run or proxy is refused. Tell your administrator.",
 	checker.CodeNoMember:  textCheckerNoMember,
 	checker.CodeNoBoot:    "The administrator check could not be asked, so this run or proxy is refused. Tell your administrator.",
+
+	// The hidden-path check's refusals (NEW; chosen; not in the spec,
+	// AGENT-LINUX-CHECKER §8). A path that showed through says to try again:
+	// the helper has ended its runs and exits, and the next one hides it
+	// afresh. A new socket that would be hidden names the elevated upgrade,
+	// which rewrites the list.
+	runhelper.HiddenShown:   "A path this computer hides from runs showed through, so this run or proxy is refused. Try again.",
+	runhelper.HiddenNewSock: "A new socket under /run/systemd would be hidden from runs, but the list of hidden paths was made before it existed, so this run or proxy is refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
+	runhelper.HiddenWatch:   "The run helper could not watch the paths it hides, so this run or proxy is refused for now. Try again.",
+	runhelper.HiddenNodes:   "The run helper could not check the paths it hides, so this run or proxy is refused. Tell your administrator.",
+	runhelper.HiddenFile:    "The list of sockets the run helper hides (varlink.json) can't be used, so runs and proxies are refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
+	runhelper.HiddenBudget:  "The run helper could not finish checking the sockets under /run/systemd in time, so this run or proxy is refused. Try again.",
 }
 
 // Texts of the administrator check (NEW; chosen; not in the spec).
@@ -584,6 +598,7 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
 	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
+	runhelper.CodeHiddenPath:     "a path this computer hides from runs showed through, so the run was ended; try again",
 	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
 }
 

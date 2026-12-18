@@ -132,58 +132,89 @@ func ReadServiceConfig(n string) (ServiceConfig, error) {
 
 func readServiceConfigAt(path string, want configWant) (ServiceConfig, error) {
 	var c ServiceConfig
+	b, err := readRootFileAt(path, want, true, 0o640, maxConfig)
+	if err != nil {
+		return c, err
+	}
+	if err := strictKeys(b); err != nil {
+		return ServiceConfig{}, fmt.Errorf("%s is not valid configuration", path)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return ServiceConfig{}, fmt.Errorf("%s is not valid configuration", path)
+	}
+	// Nothing but white space follows the object.
+	if _, err := dec.Token(); err != io.EOF {
+		return ServiceConfig{}, fmt.Errorf("%s is not valid configuration", path)
+	}
+	return checkServiceConfig(c, path)
+}
+
+// ReadRootFile reads a file of root's in a pairing's configuration folder
+// as service.json is read, except that it is not tied to the connector's
+// group: a regular file, not a link, owned by root with no mode bit
+// outside maxMode, in a folder owned by root with no group or other write,
+// and every folder above it too; at most max bytes. A file that is not
+// there is an error for which errors.Is(err, os.ErrNotExist) holds, and no
+// other error does (AGENT-LINUX-CHECKER §8 for varlink.json).
+func ReadRootFile(path string, maxMode uint32, max int) ([]byte, error) {
+	return readRootFileAt(path, configWant{walk: true}, false, maxMode, max)
+}
+
+// ReadRootFileAs is ReadRootFile for tests: the file's and its folder's
+// owner is uid, and with walk false only its own folder is looked at.
+func ReadRootFileAs(path string, uid uint32, walk bool, maxMode uint32, max int) ([]byte, error) {
+	return readRootFileAt(path, configWant{fileUID: uid, dirUID: uid, walk: walk}, false, maxMode, max)
+}
+
+// readRootFileAt is the reading of a configuration file: the file and its
+// folders judged as want says (with the group too when checkGID), the
+// mode within maxMode, at most max bytes.
+func readRootFileAt(path string, want configWant, checkGID bool, maxMode uint32, max int) ([]byte, error) {
 	bad := func(why string, a ...any) error {
 		return fmt.Errorf("%s %s", path, fmt.Sprintf(why, a...))
 	}
 	if !cleanAbs(path) {
-		return c, bad("is not an absolute, clean path")
+		return nil, bad("is not an absolute, clean path")
 	}
 	// O_NOFOLLOW: a link is refused; O_NONBLOCK: a FIFO does not hold
 	// the open (it is then refused as not a regular file).
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return c, bad("can't be opened: %v", err)
+		if errors.Is(err, unix.ENOENT) {
+			return nil, fmt.Errorf("%s can't be opened: %w", path, os.ErrNotExist)
+		}
+		return nil, bad("can't be opened: %v", err)
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	// Everything is judged on the opened file, not on its name.
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return c, bad("can't be read: %v", err)
+		return nil, bad("can't be read: %v", err)
 	}
 	switch {
 	case st.Mode&unix.S_IFMT != unix.S_IFREG:
-		return c, bad("is not a regular file")
+		return nil, bad("is not a regular file")
 	case st.Uid != want.fileUID:
-		return c, bad("is not owned by root")
-	case st.Gid != want.fileGID:
-		return c, bad("is not in the connector's group")
-	case st.Mode&0o7777&^0o640 != 0:
-		return c, bad("has a mode beyond 0640")
+		return nil, bad("is not owned by root")
+	case checkGID && st.Gid != want.fileGID:
+		return nil, bad("is not in the connector's group")
+	case st.Mode&0o7777&^maxMode != 0:
+		return nil, bad("has a mode beyond %04o", maxMode)
 	}
 	if err := checkConfigFolders(filepath.Dir(path), want); err != nil {
-		return c, err
+		return nil, err
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
+	b, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
 	if err != nil {
-		return c, bad("can't be read: %v", err)
+		return nil, bad("can't be read: %v", err)
 	}
-	if len(b) > maxConfig {
-		return c, bad("is too large")
+	if len(b) > max {
+		return nil, bad("is too large")
 	}
-	if err := strictKeys(b); err != nil {
-		return ServiceConfig{}, bad("is not valid configuration")
-	}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&c); err != nil {
-		return ServiceConfig{}, bad("is not valid configuration")
-	}
-	// Nothing but white space follows the object.
-	if _, err := dec.Token(); err != io.EOF {
-		return ServiceConfig{}, bad("is not valid configuration")
-	}
-	return checkServiceConfig(c, path)
+	return b, nil
 }
 
 // configKeys are the names the file may hold, exactly (Go's decoder

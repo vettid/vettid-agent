@@ -79,6 +79,10 @@ const (
 	CodeSlotOutOfUse   = "slot_out_of_use"  // the slot's cleanup was not confirmed
 	CodeCoreHandler    = "core_handler"     // /proc/sys/kernel/core_pattern is a handler §6 refuses
 	CodeHelperNotReady = "helper_not_ready" // the helper's own start checks failed
+	// CodeHiddenPath: a path the unit hides showed through, and the run was
+	// ended at once (AGENT-LINUX-CHECKER §8; the code is chosen there, not in
+	// the spec).
+	CodeHiddenPath = "hidden_path"
 )
 
 // Admin results (§11.3).

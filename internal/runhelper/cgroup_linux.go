@@ -197,6 +197,15 @@ func (r *RunCgroup) Kill() error {
 	return r.write("cgroup.kill", "1")
 }
 
+// FreezeKill ends the run at once, with no grace period (AGENT-LINUX-CHECKER
+// §8, unlike `terminate`'s 5 seconds): the cgroup is frozen, so nothing in it
+// forks on, and cgroup.kill is written. A freeze that fails does not stop the
+// kill.
+func (r *RunCgroup) FreezeKill() error {
+	_ = r.write("cgroup.freeze", "1")
+	return r.Kill()
+}
+
 // populated reads cgroup.events.
 func (r *RunCgroup) populated() (bool, error) {
 	f, err := r.file("cgroup.events", os.O_RDONLY)
