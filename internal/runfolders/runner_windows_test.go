@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -381,21 +382,10 @@ func TestRunnerReach(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("making a private folder: %v", err)
 	}
-	err = s.Clear()
-	var left Left
-	if !errors.As(err, &left) || left.Folder != Tmp {
-		t.Fatalf("Clear: %v, want Left{tmp}", err)
-	}
-	// A second name the runner made for the secret's file: the file in
-	// secret/ is reported as not overwritten.
-	if nativeLinkMade && !strings.Contains(err.Error(), "(a hard link)") {
-		t.Errorf("Clear after the runner linked the secret's file: %v, want the hard link said", err)
-	}
 	// Everything else is gone: the key file, the secret's file and what
-	// the runner made.
-	if n := entries(t, s.Path()); len(n) != 1 || n[0] != Tmp {
-		t.Errorf("left after Clear: %v, want only tmp", n)
-	}
+	// the runner made; with a second name the runner made for the
+	// secret's file, secret/ is left too, and said.
+	checkFirstClear(t, s, s.Clear(), nativeLinkMade)
 	// The runner removes its folder; then Clear empties the slot.
 	if err := as(t, tok, func() error { return os.RemoveAll(private) }); err != nil {
 		t.Fatalf("the runner removing its folder: %v", err)
@@ -407,4 +397,56 @@ func TestRunnerReach(t *testing.T) {
 		t.Errorf("left after Clear: %v", n)
 	}
 	_ = svc
+}
+
+// leftFolders maps the folder of every Left in err's tree (not only the
+// first) to its error's text.
+func leftFolders(err error) map[string]string {
+	m := map[string]string{}
+	var walk func(error)
+	walk = func(e error) {
+		if l, ok := e.(Left); ok {
+			m[l.Folder] += l.Err.Error()
+		}
+		switch u := e.(type) {
+		case interface{ Unwrap() []error }:
+			for _, x := range u.Unwrap() {
+				walk(x)
+			}
+		case interface{ Unwrap() error }:
+			if x := u.Unwrap(); x != nil {
+				walk(x)
+			}
+		}
+	}
+	if err != nil {
+		walk(err)
+	}
+	return m
+}
+
+// checkFirstClear checks err, a Clear of s after a run left something in
+// tmp/ that Clear cannot remove: tmp/ is left and said. With linked (a
+// second name made for the secret's file), secret/ is left too and the
+// hard link said, as Clear keeps a folder whose entry was not wiped.
+// Nothing else is left in the slot.
+func checkFirstClear(t *testing.T, s *Slot, err error, linked bool) {
+	t.Helper()
+	got := leftFolders(err)
+	if _, ok := got[Tmp]; !ok {
+		t.Fatalf("Clear: %v, want Left{tmp}", err)
+	}
+	want := []string{Tmp}
+	if linked {
+		if !strings.Contains(got[Secret], "(a hard link)") {
+			t.Errorf("Clear: %v, want Left{secret} saying the hard link", err)
+		}
+		want = []string{Secret, Tmp}
+	}
+	if len(got) != len(want) {
+		t.Errorf("Clear left %v, want %v", got, want)
+	}
+	if n := entries(t, s.Path()); !slices.Equal(n, want) {
+		t.Errorf("left after Clear: %v, want %v", n, want)
+	}
 }

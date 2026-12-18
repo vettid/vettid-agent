@@ -5,6 +5,7 @@ package runfolders
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -488,4 +489,48 @@ func TestRemoveSecretHardLinkedDeleteOnly(t *testing.T) {
 		t.Errorf("RemoveSecret: %v; want the failed open and the hard link said", err)
 	}
 	wantGone(t, path)
+}
+
+// TestFirstClearAfterALink: TestRunnerReach's check of the first Clear,
+// for both of its branches, with this test's own fixtures in place of
+// the runner: a file in tmp/ held so that Clear cannot remove it, and,
+// for the linked branch, a second name for the secret's file in work/
+// (as if the runner had made it). Then the hold ends and a second Clear
+// is clean.
+func TestFirstClearAfterALink(t *testing.T) {
+	for _, linked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("linked %v", linked), func(t *testing.T) {
+			s, _ := openSlot(t)
+			r, err := s.Prepare(false)
+			if err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+			path, err := r.WriteSecret("token.txt", []byte("not a real secret"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if linked {
+				if err := os.Link(path, filepath.Join(r.Path(Work), "secret-native-link.txt")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			held := filepath.Join(r.Path(Tmp), "held.txt")
+			if err := os.WriteFile(held, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p, _ := windows.UTF16PtrFromString(held)
+			h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFirstClear(t, s, s.Clear(), linked)
+			windows.CloseHandle(h)
+			if err := s.Clear(); err != nil {
+				t.Errorf("a second Clear: %v", err)
+			}
+			if n := entries(t, s.Path()); len(n) != 0 {
+				t.Errorf("left after the second Clear: %v", n)
+			}
+		})
+	}
 }
