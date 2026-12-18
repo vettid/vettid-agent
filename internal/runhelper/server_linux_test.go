@@ -727,11 +727,11 @@ func refusedWhileItEnds(t *testing.T, second string, hook *atomic.Pointer[func()
 	}
 }
 
-// A start that reuses a going id and is refused for another reason first
-// (here a slot that does not exist) gets its error and no `ended`.
 // A start that reuses the id of a going check (one whose answer is still
 // unanswered) is refused with `error` and never given an `ended`, whatever
-// the reason for the refusal.
+// check refuses it first. A busy slot or one out of use is not among them:
+// a going id is a known one, and `admit` refuses a known id before it looks
+// at the slot.
 func TestAStartRefusedForItsSlotDoesNotEndAGoingID(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -744,16 +744,6 @@ func TestAStartRefusedForItsSlotDoesNotEndAGoingID(t *testing.T) {
 		{"descriptors: too few", 1, func(*Message, *Helper) {}, func(t *testing.T) []*os.File {
 			return append([]*os.File{memfd(t, elf, fourSeals)}, pipeFiles(t, 2)...)
 		}},
-		{"slot busy", 1, func(_ *Message, h *Helper) {
-			h.mu.Lock()
-			h.slots[0].busy = true
-			h.mu.Unlock()
-		}, nil},
-		{"slot out of use", 1, func(_ *Message, h *Helper) {
-			h.mu.Lock()
-			h.slots[0].reasons = []string{ReasonRunDir}
-			h.mu.Unlock()
-		}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
