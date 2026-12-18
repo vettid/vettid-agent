@@ -25,29 +25,16 @@ func parentOf(stat []byte) int {
 	return v
 }
 
-func startTimeOf(stat []byte) uint64 {
-	i := strings.LastIndexByte(string(stat), ')')
-	if i < 0 {
-		return 0
-	}
-	f := strings.Fields(string(stat[i+2:]))
-	if len(f) < 20 {
-		return 0
-	}
-	v, _ := strconv.ParseUint(f[19], 10, 64)
-	return v
-}
-
 func TestProcStat(t *testing.T) {
 	// a comm holding ") " must not shift the fields
 	stat := []byte("4242 (a) b (c) S 17 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10 0")
 	if got := parentOf(stat); got != 17 {
 		t.Errorf("ppid %d", got)
 	}
-	if got := startTimeOf(stat); got != 987654 {
+	if got := StatStartTime(stat); got != 987654 {
 		t.Errorf("start time %d", got)
 	}
-	if parentOf([]byte("junk")) != 0 || startTimeOf([]byte("1 (x) S")) != 0 {
+	if parentOf([]byte("junk")) != 0 || StatStartTime([]byte("1 (x) S")) != 0 {
 		t.Error("short or broken stat lines should read as 0")
 	}
 }
@@ -236,17 +223,6 @@ func TestIdentityMap(t *testing.T) {
 	}
 }
 
-// statusUids: all four uids of a /proc/<pid>/status are uid.
-func statusUids(st, uid string) bool {
-	for _, line := range strings.Split(st, "\n") {
-		if rest, ok := strings.CutPrefix(line, "Uid:"); ok {
-			ids := strings.Fields(rest)
-			return len(ids) == 4 && ids[0] == uid && ids[1] == uid && ids[2] == uid && ids[3] == uid
-		}
-	}
-	return false
-}
-
 // statusGroups: a /proc/<pid>/status's supplementary groups, sorted, as
 // one string.
 func statusGroups(st string) string {
@@ -336,7 +312,7 @@ func TestHidepid(t *testing.T) {
 
 func TestStatusFields(t *testing.T) {
 	st := "Name:\tsleep\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t10 1000 \n"
-	if !statusUids(st, "1000") || statusUids(st, "100") || statusUids(strings.Replace(st, "1000\t1000\t1000\t1000\nGid", "1000\t0\t1000\t1000\nGid", 1), "1000") {
+	if !StatusUids(st, "1000") || StatusUids(st, "100") || StatusUids(strings.Replace(st, "1000\t1000\t1000\t1000\nGid", "1000\t0\t1000\t1000\nGid", 1), "1000") {
 		t.Error("statusUids")
 	}
 	if g := statusGroups(st); g != set([]string{"10", "1000"}) {

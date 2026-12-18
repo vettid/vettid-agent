@@ -124,7 +124,7 @@ func sessionProcess(t *testing.T, u *user.User, id string) int {
 
 func ownedBy(pid int, uid string) bool {
 	st, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
-	return err == nil && statusUids(string(st), uid)
+	return err == nil && StatusUids(string(st), uid)
 }
 
 // inSession: logind's own answer (sd_pid_get_session, through ps).
@@ -402,7 +402,7 @@ func ask(t *testing.T, version int, s *subject, id string) Answer {
 		f := os.NewFile(uintptr(fd), "pidfd")
 		defer f.Close()
 		// the pidfd is for the process the subject was recorded as
-		if st, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", s.pid)); err != nil || startTimeOf(st) != s.start {
+		if st, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", s.pid)); err != nil || StatStartTime(st) != s.start {
 			ans.Err = "the subject's process has gone"
 			return ans
 		}
@@ -473,7 +473,7 @@ func groupsDiffer(t *testing.T, u *user.User, ranges [][2]uint64) string {
 		if err != nil {
 			return fmt.Sprintf("/proc/%d/status can't be read (%v)", pid, err)
 		}
-		if !statusUids(string(st), u.Uid) {
+		if !StatusUids(string(st), u.Uid) {
 			continue
 		}
 		held := statusGroups(string(st))
@@ -606,35 +606,9 @@ func sdPam(pid int, u *user.User) bool {
 
 // conditions reads the facts the allowlist's conditional entries need.
 func conditions(t *testing.T) Conditions {
-	c := Conditions{FwupdOnlyTrusted: true, LocalSudoRules: true}
-	// fwupd 2 reads fwupd.conf, then its mutable copy under /var/etc
-	// (where fwupdmgr modify-config writes when /etc is read-only), earlier
-	// ones daemon.conf; OnlyTrusted is on unless set off (any value but a
-	// case-insensitive "true" is off here).
-	for _, f := range []string{"/etc/fwupd/fwupd.conf", "/var/etc/fwupd/fwupd.conf", "/etc/fwupd/daemon.conf"} {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(b), "\n") {
-			if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "OnlyTrusted" && !strings.EqualFold(strings.TrimSpace(v), "true") {
-				c.FwupdOnlyTrusted = false
-			}
-		}
-	}
-	b, err := os.ReadFile("/etc/nsswitch.conf")
+	c, err := ReadConditions(os.ReadFile)
 	if err != nil {
 		t.Fatal(err)
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		// sudo matches the database and its sources case-insensitively.
-		if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "sudoers") {
-			for _, src := range strings.Fields(strings.SplitN(v, "#", 2)[0]) {
-				if !strings.EqualFold(src, "files") && !strings.HasPrefix(src, "[") {
-					c.LocalSudoRules = false
-				}
-			}
-		}
 	}
 	return c
 }
