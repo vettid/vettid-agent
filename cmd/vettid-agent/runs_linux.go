@@ -247,18 +247,17 @@ func checkerFailure(reasons []string) (string, bool) {
 	first, hidden := "", ""
 	build := false
 	for _, r := range reasons {
-		if !(strings.HasPrefix(r, "checker:") || strings.HasPrefix(r, "hidden:")) {
-			return "", false
-		}
-		if strings.HasPrefix(r, "hidden:") {
+		switch {
+		case strings.HasPrefix(r, "hidden:"):
 			if hidden == "" {
 				hidden = r
 			}
 			continue
-		}
-		if buildHold(r) {
+		case buildHold(r):
 			build = true
 			continue
+		case !strings.HasPrefix(r, "checker:"):
+			return "", false
 		}
 		if first == "" || r == checker.CodeTimeouts {
 			first = r
