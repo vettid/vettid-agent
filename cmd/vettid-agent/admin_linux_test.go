@@ -353,6 +353,25 @@ func TestCheckerFailuresTextAndNoWait(t *testing.T) {
 			t.Errorf("%s: %q", code, got)
 		}
 	}
+	// Every other checker code says "try again" with no minute, or the
+	// administrator for what only one can fix.
+	for code, want := range map[string]string{
+		checker.CodeNoClock: textCheckerTryAgain, checker.CodeSettling: textCheckerTryAgain, checker.CodeChanged: textCheckerTryAgain,
+		checker.CodeSlow + "etc.rules.d": textCheckerTryAgain, checker.CodeNoDigest + "etc.rules.d": textCheckerNoDigest,
+		checker.CodeNoRecord: textCheckerNoDigest, checker.CodeNoMember: textCheckerNoMember,
+	} {
+		lr := newAdminRuns()
+		lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, code))
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if got != want || strings.Contains(got, "in a minute") {
+			t.Errorf("%s: %q", code, got)
+		}
+		if err := lr.gate(); err != nil {
+			t.Errorf("%s: the gate waited: %v", code, err)
+		}
+	}
 	lr := newAdminRuns()
 	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeNoBus))
 	if err := lr.gate(); err == nil || err.Error() != textAdminNotAvailable {

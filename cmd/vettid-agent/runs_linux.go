@@ -219,8 +219,16 @@ func (lr *linuxRuns) notCheckedText() string {
 	if lr.noChecker {
 		return textAdminNotAvailable
 	}
-	if t, ok := checkerTexts[lr.checkerCode]; ok {
-		return t
+	if lr.checkerCode != "" {
+		if t, ok := checkerTexts[lr.checkerCode]; ok {
+			return t
+		}
+		if strings.HasPrefix(lr.checkerCode, checker.CodeNoDigest) || lr.checkerCode == checker.CodeNoRecord {
+			return textCheckerNoDigest
+		}
+		// Any other checker code (settling, changed, slow_*, no_clock...):
+		// the checker is asked again at the next run, so there is no minute.
+		return textCheckerTryAgain
 	}
 	return textAdminNotChecked
 }
@@ -245,6 +253,13 @@ func checkerFailure(reasons []string) (string, bool) {
 	return first, true
 }
 
+// Texts for the checker's other codes (NEW; chosen; not in the spec).
+const (
+	textCheckerTryAgain = "The administrator check could not be completed, so this run or proxy is refused. Try again."
+	textCheckerNoDigest = "The administrator check could not read polkit's files, so this run or proxy is refused. Tell your administrator."
+	textCheckerNoMember = "The administrator check could not find out which account this pairing is for, so this run or proxy is refused. Tell your administrator."
+)
+
 // checkerTexts are the refusals for what the helper saw of the checker
 // (NEW; chosen; not in the spec, AGENT-LINUX-CHECKER §3.3, §3.5).
 var checkerTexts = map[string]string{
@@ -254,6 +269,7 @@ var checkerTexts = map[string]string{
 	checker.CodeTimeouts:  "The administrator check has not answered several times in a row, so runs and proxies are refused. Have an administrator run `vettid-agent status` with elevated rights: it names the unit to recover.",
 	checker.CodeBadResult: "The administrator check gave an answer this computer does not accept, so this run or proxy is refused. Try again.",
 	checker.CodeNoRequest: "The administrator check could not be asked, so this run or proxy is refused. Tell your administrator.",
+	checker.CodeNoMember:  textCheckerNoMember,
 	checker.CodeNoBoot:    "The administrator check could not be asked, so this run or proxy is refused. Tell your administrator.",
 }
 
@@ -915,13 +931,24 @@ type helperRun interface {
 	Collected() error
 }
 
-// converse reads the helper's messages for the run until `ended`.
+// startGuard bounds the time before the run starts: the helper's
+// administrator check (adminWait) and its waits for the launcher and for the
+// connector's go (30 s and 60 s, the helper's defaults), so a helper that
+// never answers still ends the conversation (chosen; not in the spec).
+const startGuard = adminWait + 30*time.Second + 60*time.Second
+
+// converse reads the helper's messages for the run until `ended`. The run's
+// own time limit is armed when the helper says `started`: neither the
+// administrator check nor the checker's wait counts against it
+// (AGENT-LINUX-CHECKER §4, AGENT-LINUX-RUNTIME §11.3). Until then a guard
+// timer of startGuard runs.
 func (lr *linuxRuns) converse(ctx context.Context, run helperRun, dir string, timeout time.Duration, o *runOutcome) {
 	var limit <-chan time.Time
+	var timer *time.Timer
 	if timeout > 0 {
-		t := time.NewTimer(timeout)
-		defer t.Stop()
-		limit = t.C
+		timer = time.NewTimer(startGuard)
+		defer func() { timer.Stop() }()
+		limit = timer.C
 	}
 	type next struct {
 		m   runhelper.Message
@@ -979,6 +1006,12 @@ func (lr *linuxRuns) converse(ctx context.Context, run helperRun, dir string, ti
 				// work/ is, as the descriptor says (§8).
 				approveCwd(run, m.Final, expected, o)
 			case runhelper.TypeStarted:
+				if !o.Started && timer != nil && limit != nil {
+					// The run's own time begins here.
+					timer.Stop()
+					timer = time.NewTimer(timeout)
+					limit = timer.C
+				}
 				o.Started = true
 			case runhelper.TypeExited:
 				if c, ok := m.ExitCode(); ok {
