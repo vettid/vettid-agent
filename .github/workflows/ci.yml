@@ -383,6 +383,29 @@ jobs:
           for t in TestAdminOnlyLevelRoot TestFolderEntriesRoot TestPinnedProgramNeedsAnAdminFolder TestChainRequiresAFolderWhereComponentsRemain; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/run-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The checker's questions to the real logind and polkitd (AGENT-LINUX-
+      # CHECKER §6): sessions opened for a throwaway account with
+      # systemd-run, the real EnumerateActions and CheckAuthorization, polkitd
+      # and logind each stopped and started again, the session that ends
+      # between the list and its read, the waiting child's /proc. The seat
+      # session test is left out (a runner has no seat); every other root
+      # test must PASS, and a skip of any fails the step.
+      - name: checker bus tests as root, with the real logind and polkitd
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          sudo apt-get install -y --no-install-recommends polkitd
+          sudo systemctl start polkit.service
+          sudo useradd --create-home --shell /bin/bash vtchk
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/busask.test" ./internal/checker/busask
+          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_CHECKER_MEMBER=vtchk VETTID_TEST_CHECKER_TIMING=1 "$RUNNER_TEMP/busask.test" -test.run '^TestRoot' -test.skip '^TestRootAskSeatSession$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/busask-root.txt"
+          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/busask-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -- '--- SKIP' "$RUNNER_TEMP/busask-root.txt"; then echo "::error::a checker bus root test skipped"; exit 1; fi
+          sudo loginctl terminate-user vtchk || true
+          sudo loginctl disable-linger vtchk || true
+          sudo userdel -r vtchk || true
       # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real
       # units loading a key sealed by systemd-creds to the host key, the
       # elevated pair's and forget's key steps with the real uid drop of

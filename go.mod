@@ -5,6 +5,7 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
+	github.com/godbus/dbus/v5 v5.2.4
 	github.com/google/go-tpm v0.9.8
 	github.com/google/go-tpm-tools v0.4.11
 	github.com/modelcontextprotocol/go-sdk v1.8.0

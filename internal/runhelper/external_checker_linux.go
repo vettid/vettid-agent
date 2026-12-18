@@ -28,10 +28,11 @@ const (
 	// proxy checks can't starve a run start (§3.5, chosen there).
 	maxStartRequests = 2
 	maxCheckRequests = 4
-	// ResultWait is the helper's wait, on CLOCK_BOOTTIME (§4, chosen
-	// there); recheck is the interval it looks again in case an event is
-	// lost (§3.3).
-	ResultWait = 5 * time.Second
+	// ResultWait is the helper's wait, on CLOCK_BOOTTIME (§4; 22 s, the
+	// owner's choice: the checker's budget of 20 s and two seconds more;
+	// raised from 5 s); recheck is the interval it looks again in case an
+	// event is lost (§3.3).
+	ResultWait = 22 * time.Second
 	recheck    = 100 * time.Millisecond
 	// timeoutsToHint is the number of timeouts in a row after which the
 	// refusal says to run the elevated status (§3.3).
@@ -90,6 +91,27 @@ func (c *checkerClient) External(ctx context.Context) admincheck.ExternalResult 
 		r.Reported = append(r.Reported, checker.CodeNoFolders)
 	}
 	return r
+}
+
+// CodePolicyCheck is the code of the hold of holdPolicyCheck.
+const CodePolicyCheck = admincheck.NExternal + ":" + admincheck.NPolicyCheck
+
+// holdPolicyCheck holds the checker's answer until the policy-check oneshot
+// lands (AGENT-LINUX-CHECKER §3.6): the admin.json half of the check
+// (package-owned .policy files, helper digests, subgids, the member's
+// service-manager subject) is not made yet, so no result of the checker is
+// clear: one that is becomes not checked with external:policycheck (chosen;
+// not in the spec). An admin result stays admin, and another not-checked
+// result keeps its own codes. The test stand-in (external_runtest_linux.go)
+// has no hold.
+func holdPolicyCheck(ext admincheck.External) admincheck.External {
+	return func(ctx context.Context) admincheck.ExternalResult {
+		r := ext(ctx)
+		if len(r.Admin) == 0 && len(r.NotChecked) == 0 {
+			r.NotChecked = []string{CodePolicyCheck}
+		}
+		return r
+	}
 }
 
 func notChecked(code string) admincheck.ExternalResult {
