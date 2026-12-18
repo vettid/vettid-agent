@@ -55,7 +55,7 @@ func InputsUnder(root string) Inputs {
 }
 
 // maxHops is the longest chain of links the digest follows (§5.2).
-const maxHops = 40
+const maxHops = 40 // links followed; the 41st is a marker
 
 // SlowError says the digest took longer than its bound; Input names the
 // slowest input.
@@ -138,7 +138,7 @@ func (d *digester) add(p string, hops int, seen map[string]bool, list bool) erro
 		}
 		r.detail = target
 		d.recs = append(d.recs, r)
-		if hops+1 >= maxHops || seen[p] {
+		if hops >= maxHops || seen[p] {
 			d.recs = append(d.recs, rec{path: p, kind: "link_loop"})
 			return nil
 		}
@@ -300,6 +300,9 @@ func Digest(in Inputs, now func() int64, bound int64) (dsum, msum string, err er
 			continue
 		}
 		d.recs = append(d.recs, rec{path: f, kind: "base", ino: st.Ino, ctime: ctimeNs(&st)})
+	}
+	if d.expired() { // the bound holds through the end
+		return "", "", &SlowError{Input: slowestFor}
 	}
 	return sumOf(d.recs, false), sumOf(d.recs, true), nil
 }

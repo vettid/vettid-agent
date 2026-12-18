@@ -9,7 +9,6 @@ package runhelper
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"strconv"
@@ -290,10 +289,7 @@ func pause(ifd int, d time.Duration) {
 	}
 }
 
-type timeoutsRecord struct {
-	Boot  string `json:"boot"`
-	Count int    `json:"count"`
-}
+type timeoutsRecord = checker.Timeouts
 
 // timeouts counts the timeouts in a row in state/timeouts.json with the
 // boot id, so the count holds across connections (§3.3): add true adds one,
@@ -313,8 +309,7 @@ func (c *checkerClient) timeouts(add bool) int {
 	defer unix.Close(st)
 	count := 0
 	if b, err := checker.ReadFileAt(st, checker.TimeoutsFile, checker.MaxRecord, c.chain.Owner); err == nil {
-		var r timeoutsRecord
-		if json.Unmarshal(b, &r) == nil && r.Boot == boot && r.Count > 0 {
+		if r, err := checker.ParseTimeouts(b); err == nil && r.Boot == boot && r.Count > 0 {
 			count = r.Count
 		}
 	}
@@ -334,7 +329,7 @@ func (c *checkerClient) timeouts(add bool) int {
 	if err != nil {
 		return next
 	}
-	data, _ := json.Marshal(timeoutsRecord{Boot: boot, Count: next})
+	data, _ := timeoutsRecord{Boot: boot, Count: next}.Marshal()
 	_ = checker.WriteFileAt(tmp, "timeouts-"+id, st, checker.TimeoutsFile, data)
 	return next
 }

@@ -357,10 +357,28 @@ jobs:
           done
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/runhelper.test" ./internal/runhelper
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/run.test" ./internal/run
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
-          for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove TestRunDirEndKeepsTheFolderAndTheReasons; do
+          # The checker's result reading as root (AGENT-LINUX-CHECKER §3.3): the
+          # tests need /usr/local/libexec and every folder above it to be
+          # root's with no group or other write, and skip otherwise; the
+          # runner's folders are made so here (on this runner only), and the
+          # step fails on a skip.
+          for d in / /usr /usr/local; do sudo chown root "$d"; sudo chmod go-w "$d"; done
+          sudo mkdir -p /usr/local/libexec
+          sudo chown root /usr/local/libexec
+          sudo chmod 0755 /usr/local/libexec
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps|^TestRootResultMustBeRoots$|^TestRootDeviceInPlaceOfTheResult$|^TestRootStartCheck$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
+          for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove TestRunDirEndKeepsTheFolderAndTheReasons \
+                   TestRootResultMustBeRoots TestRootDeviceInPlaceOfTheResult TestRootStartCheck; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+          if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi
+          # The checker's own root tests (AGENT-LINUX-CHECKER §3.1, §3.2).
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/checker.test" ./internal/checker
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/checker.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/checker-root.txt"
+          for t in TestRootPassWithDevicesAndAForeignRequest TestRootRequestWithTwoLinksIsRemoved TestRootFolderOfAnotherOwnerIsRefused; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/checker-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -- '--- SKIP' "$RUNNER_TEMP/checker-root.txt"; then echo "::error::a checker root test skipped"; exit 1; fi
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/run.test" -test.run 'TestAdminOnlyLevelRoot|TestFolderEntriesRoot|TestPinnedProgramNeedsAnAdminFolder|TestChainRequiresAFolder' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/run-root.txt"
           for t in TestAdminOnlyLevelRoot TestFolderEntriesRoot TestPinnedProgramNeedsAnAdminFolder TestChainRequiresAFolderWhereComponentsRemain; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/run-root.txt" || { echo "::error::$t did not pass"; exit 1; }

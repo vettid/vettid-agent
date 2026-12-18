@@ -3,6 +3,7 @@
 package checker
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -279,7 +280,7 @@ func TestRequestWrittenDuringAPassIsAnsweredByTheNext(t *testing.T) {
 		if later == "" {
 			later = e.request()
 		}
-		return NoBusAsker{}.Ask()
+		return NoBusAsker{}.Ask(context.Background())
 	})
 	Run(e.cfg)
 	if _, ok := e.result(first); !ok {
@@ -302,7 +303,7 @@ func TestRequestWrittenDuringAPassIsAnsweredByTheNext(t *testing.T) {
 
 type askerFunc func() Answer
 
-func (f askerFunc) Ask() Answer { return f() }
+func (f askerFunc) Ask(context.Context) Answer { return f() }
 
 func TestMemberOrBootUnreadableAnswersAndEmptiesReq(t *testing.T) {
 	for _, c := range []struct {
@@ -636,7 +637,7 @@ func TestAChangeDuringTheQuestionsDiscardsTheAnswers(t *testing.T) {
 		if calls == 1 {
 			e.rule("50-a.rules", "changed during the questions")
 		}
-		return NoBusAsker{}.Ask()
+		return NoBusAsker{}.Ask(context.Background())
 	})
 	id := e.request()
 	start := e.clock.ns
@@ -654,7 +655,7 @@ func TestAChangeDuringTheQuestionsPastTheBudgetIsNotChecked(t *testing.T) {
 	e.cfg.Asker = askerFunc(func() Answer {
 		e.rule("50-a.rules", "changed")
 		e.clock.ns += e.cfg.Budget // the questions took the whole budget
-		return NoBusAsker{}.Ask()
+		return NoBusAsker{}.Ask(context.Background())
 	})
 	id := e.request()
 	Run(e.cfg)
@@ -712,7 +713,7 @@ func TestPolkitStartRule(t *testing.T) {
 		if asks == 1 {
 			pk4.pid, pk4.start = 8, e4.clock.ns
 		}
-		return NoBusAsker{}.Ask()
+		return NoBusAsker{}.Ask(context.Background())
 	})
 	e4.request()
 	Run(e4.cfg)
@@ -1006,6 +1007,122 @@ func TestClockFailingLateIsNotChecked(t *testing.T) {
 		}
 		if r.Made > 1e12+20e9 || r.Made < 0 {
 			t.Errorf("offset %d: made %d is not a reading", offset, r.Made)
+		}
+	}
+}
+
+// An asker is given the rest of the budget, and a pass past its deadline
+// answers not checked whatever the asker said, the digests matching or not.
+func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Budget = DefaultBudget
+	var left time.Duration
+	e.cfg.Asker = askerFunc2(func(ctx context.Context) Answer {
+		d, ok := ctx.Deadline()
+		if !ok {
+			t.Error("no deadline")
+		}
+		left = time.Until(d)
+		e.clock.ns += DefaultBudget + 1e8 // a stable answer at 4.1 s
+		return Answer{Result: ResultClear}
+	})
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || r.Result != ResultNotChecked || len(r.NotChecked) != 1 || r.NotChecked[0] != CodeLate {
+		t.Errorf("%+v", r)
+	}
+	if left <= 0 || left > time.Duration(DefaultBudget) {
+		t.Errorf("the asker was given %v", left)
+	}
+	// An answer at the deadline itself is still in time.
+	e.cfg.Asker = askerFunc2(func(ctx context.Context) Answer { e.clock.ns += DefaultBudget; return Answer{Result: ResultClear} })
+	id = e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultClear {
+		t.Errorf("at the deadline: %+v", r)
+	}
+	// No budget left to ask in: the asker is not called.
+	e.cfg.Budget = 1
+	called := false
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { called = true; return Answer{Result: ResultClear} })
+	e.settle()
+	e.cfg.Clock = &steppingClock{fakeClock: e.clock}
+	id = e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); called || r.Result != ResultNotChecked {
+		t.Errorf("called %v: %+v", called, r)
+	}
+}
+
+type askerFunc2 func(context.Context) Answer
+
+func (f askerFunc2) Ask(ctx context.Context) Answer { return f(ctx) }
+
+// The digest's bound holds to the end: a clock that expires only at the last
+// check makes it a SlowError.
+func TestDigestBoundHoldsThroughTheEnd(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	calls := 0
+	if _, _, err := Digest(e.cfg.Inputs, func() int64 { calls++; return 0 }, DefaultDigestBound); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	now := func() int64 {
+		n++
+		if n >= calls {
+			return 2e9 // only the last check sees it
+		}
+		return 0
+	}
+	if _, _, err := Digest(e.cfg.Inputs, now, DefaultDigestBound); err == nil {
+		t.Error("a digest over its bound at the end was accepted")
+	} else if _, ok := err.(*SlowError); !ok {
+		t.Errorf("%v", err)
+	}
+}
+
+// Forty links are followed; the forty-first is a marker.
+func TestLinkHopLimitIsForty(t *testing.T) {
+	for _, tc := range []struct {
+		links    int
+		followed bool
+	}{{40, true}, {41, false}} {
+		e := newEnv(t)
+		rules := filepath.Join(e.polk, "etc", "polkit-1", "rules.d")
+		_ = os.MkdirAll(rules, 0o755)
+		end := filepath.Join(e.polk, "end.rules")
+		_ = os.WriteFile(end, []byte("one"), 0o644)
+		// Only the first link is in the listed folder; the rest are in
+		// a folder that is not listed. tc.links links in all.
+		chain := filepath.Join(e.polk, "chain")
+		_ = os.MkdirAll(chain, 0o755)
+		name := func(i int) string {
+			if i == 0 {
+				return filepath.Join(rules, "start.rules")
+			}
+			return filepath.Join(chain, "hop"+itoa(i))
+		}
+		for i := 0; i < tc.links; i++ {
+			target := name(i + 1)
+			if i == tc.links-1 {
+				target = end
+			}
+			if err := os.Symlink(target, name(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d1, _, err := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(end, []byte("two"), 0o644)
+		d2, _, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+		if (d1 != d2) != tc.followed {
+			t.Errorf("%d links: the end in D = %v, want %v", tc.links, d1 != d2, tc.followed)
 		}
 	}
 }

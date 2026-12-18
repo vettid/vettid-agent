@@ -7,7 +7,7 @@ package checker
 // cleanup. It always ends; the service always exits 0.
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"os"
 	"sort"
@@ -76,14 +76,20 @@ type Answer struct {
 }
 
 // Asker asks logind and polkitd (§6). Part C2 implements it with the bus.
-type Asker interface{ Ask() Answer }
+//
+// Ask is given a context whose deadline is the rest of the pass's budget on
+// CLOCK_BOOTTIME (as a duration from the call); an asker that takes longer
+// is answered not checked by the pass whatever it says.
+type Asker interface {
+	Ask(ctx context.Context) Answer
+}
 
 // NoBusAsker is C1's only asker: no bus question is made, so every pass
 // answers "not checked" with one fixed code.
 type NoBusAsker struct{}
 
 // Ask answers not checked.
-func (NoBusAsker) Ask() Answer {
+func (NoBusAsker) Ask(context.Context) Answer {
 	return Answer{Result: ResultNotChecked, NotChecked: []string{CodeNoBus}}
 }
 
@@ -212,7 +218,18 @@ func Run(c Config) {
 			ans = notChecked(code)
 			break
 		}
-		ans = c.Asker.Ask()
+		left := deadline - p.now()
+		if p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+			break
+		}
+		if left <= 0 {
+			ans = notChecked(CodeLate) // no budget left to ask in
+			break
+		}
+		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
+		ans = c.Asker.Ask(actx)
+		cancel()
 		again, serr := p.snapshot()
 		if p.clockErr != nil {
 			// A reading that failed in the second snapshot decides nothing,
@@ -229,6 +246,15 @@ func Run(c Config) {
 		} else if now >= deadline {
 			ans = notChecked(CodeChanged)
 			break
+		}
+	}
+	// The last check before answering: a pass past its deadline publishes
+	// nothing but not checked, whatever the answers were.
+	if ans.Result != ResultNotChecked {
+		if now := p.now(); p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+		} else if now > deadline {
+			ans = notChecked(CodeLate)
 		}
 	}
 	p.answer(ids, ans, uid, boot, canAnswer)
@@ -305,8 +331,8 @@ func (p *pass) readRecord() Record {
 	if err != nil {
 		return Record{}
 	}
-	var r Record
-	if err := json.Unmarshal(b, &r); err != nil {
+	r, err := ParseRecord(b)
+	if err != nil {
 		return Record{}
 	}
 	return r
@@ -318,7 +344,7 @@ func (p *pass) writeRecord(r Record) {
 	if !p.haveSt || !p.haveTmp {
 		return
 	}
-	b, _ := json.Marshal(r)
+	b, _ := r.Marshal()
 	id, err := NewID()
 	if err != nil {
 		return

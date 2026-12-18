@@ -634,3 +634,22 @@ func TestTheWaitIsFiveSecondsOnTheBootClock(t *testing.T) {
 
 // bt is the boot clock for a test that can't do without it.
 func bt() int64 { v, _ := checker.Boottime(); return v }
+
+// The helper's clock is CLOCK_BOOTTIME, not the wall clock.
+func TestHelperClockIsBoottime(t *testing.T) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
+		t.Fatal(err)
+	}
+	c := newCheckerClient("x", 1001, nil)
+	v, err := c.now()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := v - ts.Nano(); d < 0 || d > int64(2*time.Second) {
+		t.Errorf("the helper's clock %d is not CLOCK_BOOTTIME %d", v, ts.Nano())
+	}
+	if v > time.Now().UnixNano()-int64(24*time.Hour) {
+		t.Errorf("the helper's clock %d is as large as the wall clock", v)
+	}
+}
