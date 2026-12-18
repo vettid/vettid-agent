@@ -102,9 +102,18 @@ type Spec struct {
 	// both are required.
 	Folders Folders
 	Record  Recorder
-	// Timeout bounds the launcher's part (its reports and exit), and the
-	// write of a stdin value; 0 is 30 s.
+	// Timeout bounds the launcher's part (its reports and exit); 0 is
+	// 30 s.
 	Timeout time.Duration
+	// Limit is the run's time limit (AGENT-PLAN §4.9's timeout_seconds),
+	// counted from just before the program's resume, so the set-up before
+	// it is not charged to the run: it bounds the write of a stdin value,
+	// and its end is returned as Run.Deadline, for the caller's wait. 0 is
+	// Timeout.
+	Limit time.Duration
+	// Stop, when closed, cuts a stdin write short (the service's stop):
+	// the job is ended, and the run refused at StepSecretWrite.
+	Stop <-chan struct{}
 	// Output, when set, is called once, just before the program is
 	// resumed, with its standard output and standard error: the Run's
 	// Stdout and Stderr, given early so the caller reads them from the
@@ -235,6 +244,10 @@ type Run struct {
 	Logon string
 	// GoneAfter is how long the launcher-gone check took, for logs.
 	GoneAfter time.Duration
+	// Deadline is the end of the run's time limit (Spec.Limit), set just
+	// before the program's resume: the stdin write had until then, and
+	// the caller's wait has what is left.
+	Deadline time.Time
 
 	mu       sync.Mutex
 	job      windows.Handle
@@ -419,6 +432,8 @@ type starter struct {
 	proc      windows.Handle
 	held      heldFolder
 	stdinDone <-chan struct{}
+	// deadline is the run's (Run.Deadline), set just before the resume.
+	deadline time.Time
 	// outF and errF are the outputs once given to Spec.Output: the
 	// starter's to close on a refusal, the Run's once it is returned.
 	outF, errF *os.File
@@ -822,8 +837,13 @@ func (st *starter) sendSecret(deadline time.Time) error {
 // at the timeout; a var so a test can shorten it.
 var stdinWait = 5 * time.Second
 
-// writeStdin writes the stdin value, within the spec's timeout: past it
-// the job is ended, which breaks the pipe, and the write is refused. The
+// writeStdin writes the stdin value before the run's deadline: past it,
+// or once Spec.Stop is closed, the job is ended, which breaks the pipe,
+// and the write is refused. A write cut at the deadline is refused at
+// StepSecretWrite like any other failed write, answered run_failed with
+// its text, not timed_out (chosen; not in the spec: the program is not
+// known to have read its secret, so it is no run that went over its
+// time). The
 // writer writes its own copy of the value, wiped when it returns; one
 // that has not returned within stdinWait is left to the cleanup
 // (st.stdinDone), which keeps the pipe open until it has.
@@ -839,13 +859,18 @@ func (st *starter) writeStdin() error {
 		done <- err
 		close(finished)
 	}()
+	timer := time.NewTimer(time.Until(st.deadline))
+	defer timer.Stop()
+	var late error
 	select {
 	case err := <-done:
 		st.stdinDone = nil
 		return err
-	case <-time.After(st.s.Timeout):
+	case <-timer.C:
+		late = errors.New("the program did not read its standard input within the run's time limit")
+	case <-st.s.Stop:
+		late = errors.New("the service is stopping")
 	}
-	late := errors.New("the program did not read its standard input in time")
 	if err := windows.TerminateJobObject(st.job, 1); err != nil {
 		late = errors.Join(late, fmt.Errorf("ending the job: %w", err))
 	}
@@ -930,6 +955,11 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 		st.pipes.outR, st.pipes.errR = 0, 0
 		s.Output(st.outF, st.errF)
 	}
+	limit := s.Limit
+	if limit == 0 {
+		limit = s.Timeout
+	}
+	st.deadline = time.Now().Add(limit)
 	if n, err := programResume(th); err != nil || n != 1 {
 		// A count of 0 says the thread was already running; with an error
 		// the count is unknown: either way the program may have run.
@@ -959,7 +989,7 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 		PID:       rep.PID,
 		Stdout:    st.outF,
 		Stderr:    st.errF,
-		EntryName: hf.EntryName(), Logon: st.logon, GoneAfter: st.goneAfter,
+		EntryName: hf.EntryName(), Logon: st.logon, GoneAfter: st.goneAfter, Deadline: st.deadline,
 		job: st.job, proc: proc, held: hf, checked: checked,
 		ws: st.ws, desk: st.desk,
 	}
