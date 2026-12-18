@@ -84,6 +84,9 @@ func (s *hiddenSock) remake(interfaces ...string) {
 // machineFile is the file install would write for this machine now: every
 // socket under /run/systemd judged, with the extra hidden ones of the test.
 func machineFile(t *testing.T, extra ...string) runhelper.VarlinkFile {
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
 	f, err := runhelper.JudgeVarlink(runhelper.VarlinkSystemd, nil, time.Second)
 	if err != nil {
 		t.Fatal(err)
