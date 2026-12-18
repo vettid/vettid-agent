@@ -308,10 +308,13 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 	}
 	// The run's time limit is counted from just before the program's
 	// resume (Start): the stdin write has until its end, and the wait
-	// below what is left of it (Run.Deadline). The service's stop cuts the
-	// write short.
+	// below what is left of it (Run.Deadline). The service's stop and the
+	// call's end both cut the write short.
 	pr.spec.Limit = timeout
-	pr.spec.Stop = ss.runCtx.Done()
+	stopCtx, stopWrite := context.WithCancel(ctx)
+	defer stopWrite()
+	defer context.AfterFunc(ss.runCtx, stopWrite)()
+	pr.spec.Stop = stopCtx.Done()
 	r, err := startProgram(pr.spec)
 	pr.prog.Close() // held until Start returned
 	clear(pr.spec.Password)
@@ -799,6 +802,9 @@ type armGuard struct {
 	gaveBack bool   // arm's refusal gave back the count and the hold
 	secret   bool   // the secret's file was written
 	password []byte // the runner's password, as runSpec read it
+	// marked: runSpec began this run's logon attempt mark and has not
+	// ended it. No logon is made while arming, so it goes again.
+	marked bool
 }
 
 // abandonArming is armRun's cleanup when arm did not return (a panic):
@@ -811,6 +817,13 @@ func (ss *serviceSlots) abandonArming(h holder, rr reservedRun, g *armGuard) {
 		}
 	}
 	rr.prog.Close()
+	if g.marked {
+		// Only the mark this arming began: an older one may be a logon's.
+		g.marked = false
+		if err := ss.endChecked(rr.gen, rr.lease.Slot(), ""); err != nil {
+			ss.log.Warn("an interrupted run's logon attempt mark could not be cleared", "slot", rr.lease.Slot(), "err", err)
+		}
+	}
 	if !g.gaveBack {
 		g.gaveBack = true
 		ss.runs.Done()
@@ -830,9 +843,11 @@ func (ss *serviceSlots) arm(h holder, rr reservedRun, args []string, env []runs.
 	fail := func(err error) (preparedRun, runOutcome, bool) {
 		rr.prog.Close()
 		o.Err = err
+		// Marked before it is done, so a panic between the two cannot
+		// have abandonArming give them back again.
+		g.gaveBack = true
 		ss.runs.Done()
 		time.AfterFunc(answerKept, h.Release)
-		g.gaveBack = true
 		return preparedRun{}, o, false
 	}
 	var secretPath string
@@ -845,7 +860,7 @@ func (ss *serviceSlots) arm(h holder, rr reservedRun, args []string, env []runs.
 		secretPath, g.secret = path, true
 		args = runs.SubstituteSecretFile(args, path)
 	}
-	spec, slotBad, err := ss.runSpec(rr.lease, rr.launcher, rr.prog.Path, args, rr.vol, rr.idx, rr.gen)
+	spec, slotBad, err := ss.runSpec(rr.lease, rr.launcher, rr.prog.Path, args, rr.vol, rr.idx, rr.gen, &g.marked)
 	g.password = spec.Password
 	if err != nil {
 		if slotBad {
@@ -936,7 +951,7 @@ func (ss *serviceSlots) logonOutcome(gen string, slot int, name string, code uin
 // builds with the run's own profile folders (§3 (a)); and the run's work
 // folder as its current directory. slotBad says a refusal is the slot's
 // own (its runner, its mark, its password), so the slot goes unusable.
-func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string, args []string, vol uint32, idx uint64, gen string) (spec runstart.Spec, slotBad bool, err error) {
+func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string, args []string, vol uint32, idx uint64, gen string, marked *bool) (spec runstart.Spec, slotBad bool, err error) {
 	slot := lease.Slot()
 	sealed, ok, err := ss.pws.Load()
 	switch {
@@ -964,9 +979,11 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 	if err := ss.pws.Begin(gen, slot); err != nil {
 		return runstart.Spec{}, true, fmt.Errorf("its logon attempt cannot be recorded, so it is not tried: %w", err)
 	}
+	*marked = true
 	pw, err := sealed.Open(slot)
 	if err != nil {
 		// No logon was made: the mark goes (or says why it stays).
+		*marked = false
 		if why := ss.endChecked(gen, slot, err.Error()); why != nil {
 			return runstart.Spec{}, true, why
 		}
