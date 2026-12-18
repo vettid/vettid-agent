@@ -478,7 +478,10 @@ func sessionEnded(t *testing.T, uid string) {
 		gone := true
 		for _, r := range strings.Split(sh(t, "loginctl", "list-sessions", "--no-legend"), "\n") {
 			if f := strings.Fields(r); len(f) > 1 && f[1] == uid {
-				if class := sh(t, "loginctl", "show-session", f[0], "-p", "Class", "--value"); !strings.HasPrefix(class, "manager") {
+				// The session can end between the list and this read; a
+				// read that fails is taken up by the next round's list.
+				out, err := exec.Command("loginctl", "show-session", f[0], "-p", "Class", "--value").Output()
+				if err != nil || !strings.HasPrefix(strings.TrimSpace(string(out)), "manager") {
 					gone = false
 				}
 			}
