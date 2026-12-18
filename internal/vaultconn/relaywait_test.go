@@ -247,16 +247,19 @@ func TestCallsHeldInTheWaitsLastCallHold(t *testing.T) {
 }
 
 // TestAShortRelayWaitRefusesNone: a relay wait no longer than callHold
-// (here 4 s, the wait 3.6 s) refuses no request: one made during it is
-// held, so it ends only with its own context.
+// (here 20 s, the wait 3.6 s) refuses no request: one made during it is
+// held, so it ends only with its own context; and the wait stays the
+// relay's, not callHold: the collect is asked again after it.
 func TestAShortRelayWaitRefusesNone(t *testing.T) {
 	old := callHold
-	callHold = 4 * time.Second
+	callHold = 20 * time.Second
 	t.Cleanup(func() { callHold = old })
-	_, o := refusedForAnHour(t)
+	e, o := refusedForAnHour(t)
+	n := collects(e.v)
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	if _, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`)); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("during a wait within callHold: %v, want it held until its deadline", err)
 	}
+	eventually(t, "the collect asked again after the 3.6 s wait, not callHold's 20 s", func() bool { return collects(e.v) > n })
 }
