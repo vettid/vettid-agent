@@ -233,13 +233,20 @@ jobs:
           persist-credentials: false
       # The service's runs (A3.8b part 3b-2b) drop a run the vault answers
       # after its tool call ended; part 4 starts it. No release carries
-      # the one without the other: part 4 sets this line to true. A
-      # missing or changed line fails too.
+      # the one without the other: scripts/check-release-guard builds the
+      # Windows package and passes only while the compiler reads
+      # runsStartAfterApproval as true. Here it is the tag's own copy of
+      # the check (a consistency check, as for the tag's signature above);
+      # scripts/sign-release runs main's on the tag's source.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: src/go.mod
+          cache: false
       - name: no release carries runs before a run approved later is started
         working-directory: src
         run: |
-          if ! grep -qx 'const runsStartAfterApproval = true' cmd/vettid-agent/runtool_windows.go; then
-            echo "::error::cmd/vettid-agent/runtool_windows.go does not say runsStartAfterApproval = true: A3.8b part 4 is not in this release"
+          if ! scripts/check-release-guard .; then
+            echo "::error::runsStartAfterApproval is not true in this tag's Windows build: A3.8b part 4 is not in this release"
             exit 1
           fi
       - name: the release tag is signed with a key in main's release/allowed_signers

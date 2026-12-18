@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Tests of scripts/check-release-guard on small made-up source trees (a
+# go.mod and cmd/vettid-agent only): it passes only when the Windows
+# build compiles runsStartAfterApproval as true, whatever the tree's own
+# copy of the guard file says. Needs Go; no network. CI runs it on Linux
+# and macOS.
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+t="$(mktemp -d "${TMPDIR:-/tmp}/vettid-agent-guardtest.XXXXXXXX")"
+trap 'rm -rf "$t"' EXIT
+pass=0
+failed=0
+ok() { echo "ok   $*"; pass=$((pass + 1)); }
+bad() { echo "FAIL $*"; failed=$((failed + 1)); }
+
+# tree NAME: a made-up source tree; the caller adds its Go files.
+tree() {
+  mkdir -p "$t/$1/cmd/vettid-agent"
+  printf 'module example.invalid/guardtest\n\ngo 1.24\n' >"$t/$1/go.mod"
+  printf 'package main\n\nfunc main() {}\n' >"$t/$1/cmd/vettid-agent/main.go"
+}
+# runtool NAME VALUE: the constant's file.
+runtool() {
+  printf 'package main\n\nconst runsStartAfterApproval = %s\n' "$2" >"$t/$1/cmd/vettid-agent/runtool_windows.go"
+}
+expect() {
+  local want="$1" desc="$2" dir="$3" pat="${4:-}"
+  if out="$("$repo/scripts/check-release-guard" "$t/$dir" 2>&1)"; then got=pass; else got=fail; fi
+  if [ "$got" != "$want" ]; then
+    bad "$desc (want $want, got $got)"; printf '%s\n' "$out" | sed 's/^/     /'
+  elif [ -n "$pat" ] && ! printf '%s\n' "$out" | grep -q -- "$pat"; then
+    bad "$desc (no \"$pat\")"; printf '%s\n' "$out" | sed 's/^/     /'
+  else
+    ok "$desc"
+  fi
+}
+
+tree on; runtool on true
+expect pass "the constant true" on "PASS"
+
+tree off; runtool off false
+expect fail "the constant false" off "does not have runsStartAfterApproval = true"
+
+tree own; runtool own false
+printf '//go:build windows && releaseguard\n\npackage main\n' >"$t/own/cmd/vettid-agent/releaseguard_windows.go"
+expect fail "false, with the tree's own guard file emptied" own "does not have runsStartAfterApproval = true"
+[ "$(wc -l <"$t/own/cmd/vettid-agent/releaseguard_windows.go")" -eq 3 ] && ok "the tree itself is left as it was" || bad "the tree itself was changed"
+
+tree renamed
+printf 'package main\n\nconst runsStartAfterApprovalNow = true\n' >"$t/renamed/cmd/vettid-agent/runtool_windows.go"
+expect fail "the constant renamed" renamed "does not have runsStartAfterApproval = true"
+
+tree split
+printf '//go:build windows\n\npackage main\n\nconst runsStartAfterApproval = false\n' >"$t/split/cmd/vettid-agent/runtool_windows.go"
+printf '//go:build !windows\n\npackage main\n\nconst runsStartAfterApproval = true\n' >"$t/split/cmd/vettid-agent/runtool_other.go"
+expect fail "true elsewhere, false in the Windows build" split "does not have runsStartAfterApproval = true"
+
+tree broken; runtool broken true
+printf 'package main\n\nfunc broken( {}\n' >"$t/broken/cmd/vettid-agent/broken.go"
+expect fail "a tree that does not build for Windows" broken "does not build for Windows"
+
+mkdir -p "$t/empty"
+expect fail "not a source tree" empty "is not a vettid-agent source tree"
+
+echo "$pass passed, $failed failed"
+[ "$failed" -eq 0 ]

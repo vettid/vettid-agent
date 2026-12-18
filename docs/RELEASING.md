@@ -231,6 +231,11 @@ new version.
   according to the runs API, a run of `.github/workflows/release.yml`
   (by path, not by name) for the push of the tag's commit in this
   repository, finished successfully; only the expected assets;
+- the tag's source (`scripts/check-release-guard`, this checkout's copy
+  and guard file, not the tag's): its Windows build compiles
+  `runsStartAfterApproval` as true, so a run approved after its tool
+  call ended is started (A3.8b part 4). It builds the tag's
+  `cmd/vettid-agent` for Windows, so it needs Go on the PATH;
 - the draft's binaries match its `SHA256SUMS` and a fresh rebuild
   (`scripts/verify-reproducible -m`, or `--rebuilt`, below);
 - the macOS app is built (`scripts/build-macos-app`: the profile must

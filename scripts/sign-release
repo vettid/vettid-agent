@@ -57,6 +57,9 @@
 #      the runs API) for the push of the tag's commit, with no assets but
 #      the expected ones. A release already published is checked instead,
 #      with the asset list of the workflow's signature job, and left alone.
+#   3a. Checks the tag's source with this checkout's
+#      scripts/check-release-guard: its Windows build must compile
+#      runsStartAfterApproval as true (A3.8b part 4), or nothing is signed.
 #   4. Downloads the draft's binaries and SHA256SUMS, checks their hashes,
 #      and rebuilds the tag on this machine with scripts/verify-reproducible
 #      -m (or takes --rebuilt): the rebuild must be byte-identical to the
@@ -206,7 +209,7 @@ on_mac=0
 if [ "$no_macos" = 0 ] && [ "$on_mac" = 0 ]; then
   fail "the macOS app is built, signed and notarized on a Mac; on $(uname -s), pass --no-macos to publish this release without it"
 fi
-for t in git gh ssh-keygen; do
+for t in git gh ssh-keygen go tar; do
   command -v "$t" >/dev/null || fail "$t not found"
 done
 if [ "$no_macos" = 0 ]; then
@@ -329,6 +332,14 @@ read -r r_path r_event r_sha r_branch r_repo r_head_repo r_status r_concl run_ur
 [ "$r_status" = completed ] || fail "run $run_id has not finished ($r_status); run this again when it has"
 [ "$r_concl" = success ] || fail "run $run_id did not succeed ($r_concl)"
 log "draft made by run $run_id of .github/workflows/release.yml for the push of $tag at $commit"
+
+# The tag's source, checked with this checkout's scripts/check-release-guard
+# and guard file (main's), not the tag's: its Windows build must compile
+# runsStartAfterApproval as true (A3.8b part 4).
+step "3a. the tag's runs start after an approval"
+mkdir "$work/src"
+git archive "$commit" | tar -x -C "$work/src" || fail "could not read $tag's source ($commit)"
+"$repo/scripts/check-release-guard" "$work/src" || fail "$tag's Windows build does not start a run approved after its call ended (runsStartAfterApproval is not true): it is not released"
 
 repro=()
 while IFS= read -r a; do

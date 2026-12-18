@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Checks that a vettid-agent source tree may be released: its Windows
+# build compiles runsStartAfterApproval (cmd/vettid-agent) as true, so a
+# run the vault answers after its tool call ended is started (A3.8b
+# part 4). The service's runs are not released without it.
+#
+#   scripts/check-release-guard DIR
+#
+# It copies DIR to a new temporary directory, puts this checkout's
+# cmd/vettid-agent/releaseguard_windows.go in the copy (replacing DIR's,
+# so a tree that changed or dropped that file is checked by this
+# checkout's), and builds ./cmd/vettid-agent for windows/amd64 twice:
+# as it is, which must build, and with -tags releaseguard, which builds
+# only while the constant is true (the file holds a map literal whose two
+# keys are equal otherwise). The compiler reads the constant, not a line
+# of text: a changed spelling, a second file or a build constraint cannot
+# get past it. It exits 0 only if both builds succeed. It needs Go; the
+# toolchain is DIR's go.mod's (GOTOOLCHAIN as set, or auto).
+set -euo pipefail
+log() { echo "check-release-guard: $*" >&2; }
+fail() { log "FAIL $*"; exit 1; }
+[ "$#" -eq 1 ] || { echo "usage: scripts/check-release-guard DIR" >&2; exit 2; }
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+guard=cmd/vettid-agent/releaseguard_windows.go
+src="$1"
+[ -f "$repo/$guard" ] || fail "this checkout has no $guard"
+[ -f "$src/go.mod" ] && [ -d "$src/cmd/vettid-agent" ] || fail "$src is not a vettid-agent source tree"
+command -v go >/dev/null || fail "go not found: the check builds the Windows binary's package"
+work="$(mktemp -d "${TMPDIR:-/tmp}/vettid-agent-guard.XXXXXXXX")"
+trap 'rm -rf "$work"' EXIT
+cp -R "$src/." "$work/src"
+cp "$repo/$guard" "$work/src/$guard"
+cd "$work/src"
+export GOOS=windows GOARCH=amd64 CGO_ENABLED=0
+go build -o "$work/plain.exe" ./cmd/vettid-agent || fail "$src does not build for Windows"
+if ! go build -tags releaseguard -o "$work/guard.exe" ./cmd/vettid-agent 2>"$work/err"; then
+  sed 's/^/  /' "$work/err" >&2
+  fail "$src's Windows build does not have runsStartAfterApproval = true: a run approved after its call ended is not started (A3.8b part 4), so it is not released"
+fi
+log "PASS runsStartAfterApproval is true in $src's Windows build"
