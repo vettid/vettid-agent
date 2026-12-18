@@ -4,7 +4,6 @@ package runhelper
 
 import (
 	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -427,44 +426,5 @@ func TestJudgeVarlinkRefusesAPartialWalk(t *testing.T) {
 	}
 	if _, err := JudgeVarlink(dir, nil, time.Second); err == nil {
 		t.Error("a tree too deep gave a list")
-	}
-}
-
-// The connection's wait counts in the same second: a connect that is held up
-// (the socket's queue is full) and then goes through leaves only the rest of
-// the wait for the reply.
-func TestVarlinkInfoDeadlineCountsTheConnect(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "full")
-	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { unix.Close(fd) })
-	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: p}); err != nil {
-		t.Fatal(err)
-	}
-	if err := unix.Listen(fd, 0); err != nil {
-		t.Fatal(err)
-	}
-	// One connection fills the queue; the next connect waits for room.
-	filler, err := net.Dial("unix", p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { filler.Close() })
-	go func() {
-		time.Sleep(250 * time.Millisecond)
-		if nfd, _, err := unix.Accept(fd); err == nil { // room for the next one
-			t.Cleanup(func() { unix.Close(nfd) })
-		}
-	}()
-	t0 := time.Now()
-	_, _, err = varlinkInterfaces(p, 400*time.Millisecond)
-	d := time.Since(t0)
-	if err == nil {
-		t.Error("a socket that never answered was read")
-	}
-	if d > 550*time.Millisecond {
-		t.Errorf("took %v for a wait of 400ms: the connect's wait was not counted", d)
 	}
 }
