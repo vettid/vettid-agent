@@ -17,20 +17,28 @@ import (
 type AdminResult = admincheck.Outcome
 
 // AdminChecker is the helper's administrator check (§11.5): the checks of
-// §11.1 that need no bus, one at a time, and after one that could not be
-// completed, none for a minute (§11.3, chosen there): until then a run or a
-// proxy is refused without a check, as "not checked".
+// §11.1 that need no bus, one at a time (a second caller shares the one in
+// flight), and after one that could not be completed, none for a minute
+// (§11.3, chosen there): until then a run or a proxy is refused without a
+// check, as "not checked".
 //
-// The polkit and logind half of §11.1 is not here: it will come from the
-// policy checker's result file through External (a missing, stale or
-// unreadable result refuses runs there), and the helper never touches the
-// system bus. Until it is built, "clear" from this check does not cover
-// polkit.
+// The polkit and logind half of §11.1 comes from the checker oneshot
+// through External (AGENT-LINUX-CHECKER), and the helper never touches the
+// system bus. It is asked for every Check call of its own, never shared
+// between callers (§11.4: no cached result), after the no-bus part and
+// apart from its bound; the answer is merged with the no-bus part's, and
+// each caller gets its own Gen. A no-bus part that already refuses (admin,
+// not checked, or the minute's wait) asks nothing of it (chosen; not in the
+// spec). The minute's wait is started by the no-bus part's own failure only:
+// a checker that did not answer must not refuse every run for a minute.
 type AdminChecker struct {
 	mu   sync.Mutex
 	base admincheck.Config
-	// now is the clock, replaced by tests.
-	now func() time.Time
+	// external is the checker's half, nil for a helper that has none.
+	external admincheck.External
+	// now is the clock, and noBus the no-bus part: replaced by tests.
+	now   func() time.Time
+	noBus func(admincheck.Config) AdminResult
 
 	failed  bool
 	gen     uint64 // checks completed
@@ -40,8 +48,8 @@ type AdminChecker struct {
 
 // NewAdminChecker makes the checker for a pairing: the member's account,
 // the connector's and the runners' (§11.3, "held to more"). external is
-// the seam for the part that comes from the policy checker's result; nil
-// for none.
+// the seam for the checker oneshot's result; nil for none, when every check
+// ends "not checked: external:polkit".
 func NewAdminChecker(svc channel.ServiceConfig, sys admincheck.Sys, external admincheck.External) *AdminChecker {
 	var service []uint32
 	service = append(service, svc.ConnectorUID)
@@ -49,16 +57,18 @@ func NewAdminChecker(svc channel.ServiceConfig, sys admincheck.Sys, external adm
 	return &AdminChecker{
 		base: admincheck.Config{
 			Sys: sys, MemberUID: svc.MemberUID, Service: service,
-			Refusing: channel.AdminGroups(), External: external,
+			Refusing: channel.AdminGroups(), ExternalByCaller: external != nil,
 		},
-		now: time.Now,
+		external: external,
+		now:      time.Now,
+		noBus:    func(cf admincheck.Config) AdminResult { return cf.Run(context.Background()) },
 	}
 }
 
 // flight is a check that is running; a second request for one shares its
-// result instead of queueing a second run, so the time a request waits
-// stays inside the checks' own bound (Overall), which the connector's wait
-// is longer than.
+// no-bus result instead of queueing a second run, so the time a request
+// waits stays inside the checks' own bound (Overall), which the connector's
+// wait is longer than.
 type flight struct {
 	done chan struct{}
 	res  AdminResult
@@ -75,27 +85,42 @@ func (a *AdminChecker) Check(memberUID uint32) AdminResult {
 		a.mu.Unlock()
 		return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NRetryLater}, Gen: gen}
 	}
+	var noBus AdminResult
 	if f := a.running; f != nil {
 		a.mu.Unlock()
 		<-f.done
-		return f.res
+		noBus = f.res
+	} else {
+		f := &flight{done: make(chan struct{})}
+		a.running = f
+		a.mu.Unlock()
+
+		cf := a.base
+		cf.MemberUID = memberUID
+		noBus = a.noBus(cf)
+
+		a.mu.Lock()
+		// Only the no-bus part's own failure starts the minute's wait.
+		a.failed = noBus.Result == AdminNotChecked
+		a.at = a.now()
+		a.running = nil
+		f.res = noBus
+		close(f.done)
+		a.mu.Unlock()
 	}
-	f := &flight{done: make(chan struct{})}
-	a.running = f
-	a.mu.Unlock()
-
-	cf := a.base
-	cf.MemberUID = memberUID
-	out := cf.Run(context.Background())
-
+	out := noBus
+	if a.external != nil && noBus.Result == AdminClear {
+		// This caller's own request, after the no-bus part and outside
+		// its bound.
+		out = admincheck.Merge(noBus, a.external(context.Background()))
+		if !a.base.Report {
+			out.Reported = nil
+		}
+	}
+	// Each caller's own count, in the order the checks completed.
 	a.mu.Lock()
 	a.gen++
 	out.Gen = a.gen
-	a.failed = out.Result == AdminNotChecked
-	a.at = a.now()
-	a.running = nil
-	f.res = out
-	close(f.done)
 	a.mu.Unlock()
 	return out
 }

@@ -2,11 +2,14 @@
 
 package runhelper
 
-import "github.com/vettid/vettid-agent/internal/admincheck"
+import (
+	"log/slog"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+)
 
 // startExternal is the polkit and logind half of the administrator check:
-// the policy checker's result, which a later part reads from its root-only
-// file (AGENT-LINUX-RUNTIME §11.4). None yet: every check then ends "not
-// checked: external:polkit", so no run is made until that part lands
-// (fail closed).
-func startExternal() admincheck.External { return nil }
+// a request to the checker oneshot, per call (AGENT-LINUX-CHECKER §3).
+func startExternal(name string, memberUID uint32, log *slog.Logger) admincheck.External {
+	return newCheckerClient(name, memberUID, log).External
+}

@@ -166,6 +166,11 @@ func TestAdminCheckerSharesARunningCheck(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	close(sys.release)
 	r1, r2 := <-res, <-res
+	// The same no-bus result, each answer with its own count.
+	if r1.Gen == 0 || r2.Gen == 0 || r1.Gen == r2.Gen {
+		t.Errorf("counts %d %d", r1.Gen, r2.Gen)
+	}
+	r1.Gen, r2.Gen = 0, 0
 	if !reflect.DeepEqual(r1, r2) || r1.Result != AdminNotChecked {
 		t.Errorf("%+v %+v", r1, r2)
 	}

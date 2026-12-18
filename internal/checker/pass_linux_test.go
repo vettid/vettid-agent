@@ -195,9 +195,9 @@ func TestBadEntriesInReqAreRemovedWithoutBlocking(t *testing.T) {
 	}
 	write(hex("1"), "not json", 0o600)
 	write(hex("2"), `{"v":1,"id":"`+hex("9")+`"}`, 0o600) // another id
-	write(hex("3"), string(RequestBody(hex("3"))), 0o644)  // mode
-	write("short", string(RequestBody("short")), 0o600)    // not an id
-	write(hex("A"), string(RequestBody(hex("A"))), 0o600)  // upper case
+	write(hex("3"), string(RequestBody(hex("3"))), 0o644) // mode
+	write("short", string(RequestBody("short")), 0o600)   // not an id
+	write(hex("A"), string(RequestBody(hex("A"))), 0o600) // upper case
 	write(hex("4"), strings.Repeat("x", MaxRequest+1), 0o600)
 	if err := os.Link(filepath.Join(req, hex("4")), filepath.Join(e.dir("tmp"), "second-link")); err != nil {
 		t.Fatal(err) // hex("4") now has two links
@@ -251,7 +251,10 @@ func TestEntryThatCannotBeRemovedIsQuarantined(t *testing.T) {
 	if err := os.Chmod(filepath.Join(bad, "sub"), 0o500); err != nil { // f can't be unlinked
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(filepath.Join(e.dir("state"), "quarantine"), 0o700); filepath.Walk(e.root, func(p string, i os.FileInfo, err error) error { _ = os.Chmod(p, 0o700); return nil }) })
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(e.dir("state"), "quarantine"), 0o700)
+		filepath.Walk(e.root, func(p string, i os.FileInfo, err error) error { _ = os.Chmod(p, 0o700); return nil })
+	})
 	Run(e.cfg)
 	if n := e.names("req"); len(n) != 0 {
 		t.Errorf("req/ not empty: %v", n)
