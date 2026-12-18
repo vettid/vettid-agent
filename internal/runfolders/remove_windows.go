@@ -85,7 +85,13 @@ func (l *errList) err() error {
 }
 
 // Clear removes everything in the slot's folder: key/ first, then the
-// other run folders and anything else there. It is the removal at every
+// other run folders and anything else there. A plain file in secret/
+// (the secret's file) is overwritten before it is deleted (AGENT-PLAN
+// §4.9, "overwritten and deleted"; overwriteOpen). key/'s key file is
+// only deleted: the launcher writes it as the runner with a list that
+// gives the service no write (KeyFileList, AGENT-SEPARATE-ACCOUNT §2),
+// and the service deletes it through key/'s delete-child right. It is
+// the removal at every
 // end of a run, after the run's job has ended, and the start pass at the
 // service's start, before the slot is used. It never follows a link: it
 // opens every entry with FILE_OPEN_REPARSE_POINT, removes a reparse
@@ -117,7 +123,7 @@ func (s *Slot) clear(budget int) error {
 		if strings.EqualFold(name, Key) {
 			continue // tried above; what is left is named there
 		}
-		if err := removeEntry(s.root, name, 1, &budget); err != nil {
+		if err := removeEntry(s.root, name, 1, &budget, strings.EqualFold(name, Secret)); err != nil {
 			errs.add(Left{Folder: name, Err: err})
 		}
 	}
@@ -226,7 +232,7 @@ func (s *Slot) clearKey(budget *int) error {
 			// A replacement is removed with what it holds, never
 			// following a link: it is in the slot's folder, which is the
 			// service's, and the slot stays out of use (ErrKeyChanged).
-			err = deleteOpen(h, 1, budget)
+			err = deleteOpen(h, 1, budget, false)
 		}
 		// With POSIX semantics the name goes when this handle closes.
 		windows.CloseHandle(h)
@@ -274,7 +280,9 @@ func (s *Slot) emptyKey(budget *int, first fileIdentity) (same bool, err error) 
 	} else if id != first {
 		return false, nil
 	}
-	return true, emptyListed(l, 1, budget)
+	// Delete only: the service cannot write the runner's key file (see
+	// Clear).
+	return true, emptyListed(l, 1, budget, false)
 }
 
 // fileIdentity is FILE_ID_INFO: the volume serial number and the 128-bit
@@ -313,26 +321,114 @@ func (s *Slot) keyBase() error {
 
 // removeEntry removes name in the folder parent, never following a
 // link: a reparse point is deleted as itself; a folder is emptied first,
-// to maxDepth. The removal is confirmed by a no-follow open.
-func removeEntry(parent windows.Handle, name string, depth int, budget *int) error {
-	h, err := ntCreate(parent, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, 0, nil)
-	if err != nil {
-		return fmt.Errorf("opening an entry to delete it: %w", err)
+// to maxDepth. With wipe, a plain file (at any depth) is overwritten
+// first (overwriteOpen); one that could not be is still deleted, and the
+// error kept. The removal is confirmed by a no-follow open.
+func removeEntry(parent windows.Handle, name string, depth int, budget *int, wipe bool) error {
+	rights := uint32(windows.DELETE | windows.FILE_READ_ATTRIBUTES)
+	if wipe {
+		rights |= windows.FILE_WRITE_DATA | windows.SYNCHRONIZE
 	}
-	err = deleteOpen(h, depth, budget)
+	h, err := ntCreate(parent, name, rights,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, 0, nil)
+	var werr error
+	wipeThis := wipe
+	if err != nil && wipe {
+		// Not open for writing (a read-only file, or a folder the service
+		// may not add to): opened to delete only. A plain file is then
+		// deleted unwiped, and why kept; a folder's files are still
+		// overwritten, each through its own open.
+		werr = fmt.Errorf("opening an entry to overwrite it: %w", err)
+		wipeThis = false
+		h, err = ntCreate(parent, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, 0, nil)
+		if err == nil {
+			// Not a file overwriteOpen would write: no overwrite failed.
+			// A failed read keeps the error: the entry may be a plain
+			// file deleted unwiped.
+			switch dir, perr := entryCheck(h); {
+			case perr == nil && dir, isNotPlain(perr):
+				werr = nil
+			case perr != nil:
+				werr = errors.Join(werr, fmt.Errorf("reading an entry to overwrite it: %w", perr))
+			}
+		}
+	}
+	if err != nil {
+		return errors.Join(werr, fmt.Errorf("opening an entry to delete it: %w", err))
+	}
+	if wipeThis {
+		werr = overwriteOpen(h)
+	}
+	err = deleteOpen(h, depth, budget, wipe)
 	// With POSIX semantics the name goes when this handle closes, so the
 	// check comes after the close.
 	windows.CloseHandle(h)
 	if err != nil {
-		return err
+		return errors.Join(werr, err)
 	}
-	return confirmGone(parent, name)
+	return errors.Join(werr, confirmGone(parent, name))
+}
+
+// maxOverwrite bounds the file overwriteOpen overwrites: a secret's value
+// is at most 16 KiB, so a larger file was not written by the service as
+// a secret, and is only deleted (chosen; not in the spec).
+const maxOverwrite = 1 << 20
+
+// entryCheck is plainEntry; a test may make it fail.
+var entryCheck = plainEntry
+
+// overwriteOpen writes zeros over the plain file open as h (with
+// FILE_WRITE_DATA and SYNCHRONIZE), to its length, and flushes it. A
+// folder, a link, a device, a file with more than one name (a hard link:
+// its other name may be a file that is not the run's) or one larger than
+// maxOverwrite is left as it is: nil, nothing written. A failed read of
+// what the entry is is an error: it may be a plain file.
+//
+// The overwrite is best effort, not an erasure: it replaces what the
+// file holds, but the disk may keep the old bytes elsewhere. An SSD
+// usually writes the zeros to new blocks and frees the old ones only
+// later. NTFS compression, Volume Shadow Copies, File History and
+// backups can keep earlier copies, and the file system's log or the
+// page file may hold parts of it. Only the file's own content is
+// overwritten.
+func overwriteOpen(h windows.Handle) error {
+	dir, err := entryCheck(h)
+	switch {
+	case isNotPlain(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("reading an entry to overwrite it: %w", err)
+	case dir:
+		return nil
+	}
+	var si fileStandardInfo
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&si)), uint32(unsafe.Sizeof(si))); err != nil {
+		return fmt.Errorf("reading a file's length to overwrite it: %w", err)
+	}
+	if si.EndOfFile <= 0 || si.EndOfFile > maxOverwrite {
+		return nil
+	}
+	zeros := make([]byte, min(si.EndOfFile, 64<<10))
+	for off := int64(0); off < si.EndOfFile; {
+		chunk := zeros[:min(int64(len(zeros)), si.EndOfFile-off)]
+		ov := windows.Overlapped{Offset: uint32(off), OffsetHigh: uint32(off >> 32)}
+		var n uint32
+		if err := windows.WriteFile(h, chunk, &n, &ov); err != nil || n == 0 {
+			return fmt.Errorf("overwriting a file: %v (%d of %d written)", err, off, si.EndOfFile)
+		}
+		off += int64(n)
+	}
+	if err := windows.FlushFileBuffers(h); err != nil {
+		return fmt.Errorf("flushing an overwritten file: %w", err)
+	}
+	return nil
 }
 
 // deleteOpen empties the entry open as h if it is a folder (not a
-// reparse point) and marks it deleted.
-func deleteOpen(h windows.Handle, depth int, budget *int) error {
+// reparse point), with wipe overwriting its plain files, and marks it
+// deleted.
+func deleteOpen(h windows.Handle, depth int, budget *int, wipe bool) error {
 	attrs, err := attributes(h)
 	if err != nil {
 		return err
@@ -341,7 +437,7 @@ func deleteOpen(h windows.Handle, depth int, budget *int) error {
 		if depth > maxDepth {
 			return errors.New("a folder is nested too deep to remove")
 		}
-		if err := emptyFolder(h, depth, budget); err != nil {
+		if err := emptyFolder(h, depth, budget, wipe); err != nil {
 			// A folder whose own list does not let the service list it
 			// can still be deleted through its parent's delete right if
 			// it is empty; if it is not, the delete fails and the
@@ -360,14 +456,14 @@ var errCannotList = errors.New("a folder could not be opened to list it")
 
 // emptyFolder removes everything in the folder h, listing it through a
 // second no-follow handle (emptyListed).
-func emptyFolder(h windows.Handle, depth int, budget *int) error {
+func emptyFolder(h windows.Handle, depth int, budget *int, wipe bool) error {
 	l, err := ntCreate(h, "", windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errCannotList, err)
 	}
 	defer windows.CloseHandle(l)
-	return emptyListed(l, depth, budget)
+	return emptyListed(l, depth, budget, wipe)
 }
 
 // emptyListed deletes what is in the folder l, a chunk at a time: it
@@ -383,7 +479,7 @@ func emptyFolder(h windows.Handle, depth int, budget *int) error {
 // removed and list first can take a pass's whole budget, so a slot
 // holding many of them stays out of use until the elevated repair (it
 // fails closed). At the end the folder must list empty.
-func emptyListed(l windows.Handle, depth int, budget *int) error {
+func emptyListed(l windows.Handle, depth int, budget *int, wipe bool) error {
 	var errs errList
 	failed := map[string]bool{}
 	for {
@@ -409,7 +505,7 @@ func emptyListed(l windows.Handle, depth int, budget *int) error {
 				return errs.err()
 			}
 			*budget--
-			if err := removeEntry(l, name, depth+1, budget); err != nil {
+			if err := removeEntry(l, name, depth+1, budget, wipe); err != nil {
 				failed[name] = true
 				errs.add(err)
 				if errors.Is(err, errTooMany) {

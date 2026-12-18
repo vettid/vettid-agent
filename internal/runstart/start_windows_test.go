@@ -247,7 +247,7 @@ func TestWriteStdinCarriesTheJobsEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No job: ending it fails.
-	st := &starter{pipes: pipes, s: Spec{Value: make([]byte, 4<<20), Timeout: 50 * time.Millisecond}}
+	st := &starter{pipes: pipes, s: Spec{Value: make([]byte, 4<<20)}, deadline: time.Now().Add(50 * time.Millisecond)}
 	err = st.writeStdin()
 	if err == nil || !strings.Contains(err.Error(), "ending the job") {
 		t.Errorf("the refusal: %v; want the job's failed end said", err)
@@ -322,7 +322,7 @@ func TestWriteStdinBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	value := make([]byte, 4<<20) // larger than any pipe buffer
-	st := &starter{job: job, pipes: pipes, s: Spec{Value: value, Timeout: 50 * time.Millisecond}}
+	st := &starter{job: job, pipes: pipes, s: Spec{Value: value}, deadline: time.Now().Add(50 * time.Millisecond)}
 	if err := st.writeStdin(); err == nil || st.stdinDone == nil {
 		t.Fatalf("an unread value: %v, writer pending %v; want refused, the writer pending", err, st.stdinDone != nil)
 	}
@@ -480,5 +480,63 @@ func TestTaskDenyRefused(t *testing.T) {
 	}
 	if err := checkTaskDeny("not a SID"); err == nil || errors.Is(err, taskdeny.ErrMissing) {
 		t.Errorf("checkTaskDeny, malformed: %v", err)
+	}
+}
+
+// TestWriteStdinStopped: a closed Spec.Stop cuts the write short, long
+// before the run's deadline: the job is ended and the write refused.
+func TestWriteStdinStopped(t *testing.T) {
+	savedWorker, savedStdin := workerWait, stdinWait
+	workerWait, stdinWait = 50*time.Millisecond, 50*time.Millisecond
+	defer func() { workerWait, stdinWait = savedWorker, savedStdin }()
+	job, err := newJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipes, err := newStdPipes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	st := &starter{job: job, pipes: pipes, s: Spec{Value: make([]byte, 4<<20), Stop: stop}, deadline: time.Now().Add(time.Hour)}
+	time.AfterFunc(100*time.Millisecond, func() { close(stop) })
+	began := time.Now()
+	err = st.writeStdin()
+	if err == nil || !strings.Contains(err.Error(), "the service is stopping") {
+		t.Errorf("a stopped write: %v", err)
+	}
+	if took := time.Since(began); took > 10*time.Second {
+		t.Errorf("refused after %v; want soon after the stop", took)
+	}
+	windows.CloseHandle(st.pipes.inR)
+	st.pipes.inR = 0
+	if err := st.cleanup(); err != nil {
+		t.Errorf("cleanup: %v", err)
+	}
+}
+
+// TestWriteStdinPastDeadline: a deadline already past refuses the write
+// at once (a value the program does not read), saying so.
+func TestWriteStdinPastDeadline(t *testing.T) {
+	savedWorker, savedStdin := workerWait, stdinWait
+	workerWait, stdinWait = 50*time.Millisecond, 50*time.Millisecond
+	defer func() { workerWait, stdinWait = savedWorker, savedStdin }()
+	job, err := newJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipes, err := newStdPipes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &starter{job: job, pipes: pipes, s: Spec{Value: make([]byte, 4<<20), Timeout: time.Hour}, deadline: time.Now().Add(-time.Second)}
+	err = st.writeStdin()
+	if err == nil || !strings.Contains(err.Error(), "within the run's time limit") {
+		t.Errorf("a write past the deadline: %v", err)
+	}
+	windows.CloseHandle(st.pipes.inR)
+	st.pipes.inR = 0
+	if err := st.cleanup(); err != nil {
+		t.Errorf("cleanup: %v", err)
 	}
 }

@@ -1,0 +1,58 @@
+package access
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/vaultconn"
+)
+
+// relayWaits makes device.session.request end with a vaultconn.RelayWait
+// of d.
+func relayWaits(f *fakeConn, c *clock, d time.Duration) {
+	f.answer("device.session.request", func() (*vaultconn.Response, error) {
+		return nil, &vaultconn.RelayWait{Type: "device.session.request", Until: c.now().Add(d), Wait: d, Code: "relay HTTP 429 rate_limited"}
+	})
+}
+
+// TestARelayWaitSpendsNoRequestSlot: a device.session.request the relay
+// asked to wait for (a RelayWait: not sent) is not counted against the
+// six an hour, and none is sent before the relay's wait ends; the
+// answers meanwhile are vault_unreachable with that time.
+func TestARelayWaitSpendsNoRequestSlot(t *testing.T) {
+	f, c, m := setup(none)
+	relayWaits(f, c, 5*time.Minute)
+	err := ensure(t, m)
+	var e *Error
+	if !errors.As(err, &e) || e.Code != ErrUnreachable.Code || !e.Until.Equal(t0.Add(5*time.Minute)) {
+		t.Fatalf("Ensure during a relay wait: %#v", err)
+	}
+	for range 5 {
+		c.add(30 * time.Second)
+		if err := ensure(t, m); !errors.As(err, &e) || e.Code != ErrUnreachable.Code || !e.Until.Equal(t0.Add(5*time.Minute)) {
+			t.Fatalf("Ensure before the wait's end: %#v", err)
+		}
+	}
+	if n := f.count("device.session.request"); n != 1 {
+		t.Fatalf("%d requests during the relay's wait, want 1", n)
+	}
+	if len(m.sent) != 0 {
+		t.Fatalf("the request the relay refused still counts: %v", m.sent)
+	}
+	// Seven such refusals in the hour, each after the last wait: then a
+	// real request still goes.
+	for range 6 {
+		c.add(5 * time.Minute)
+		relayWaits(f, c, time.Minute)
+		_ = ensure(t, m)
+	}
+	c.add(time.Minute)
+	f.answer("device.session.request", ok(`{"request_id":"r1","exp":"`+c.now().Add(10*time.Minute).Format(time.RFC3339)+`"}`))
+	if err := ensure(t, m); !errors.Is(err, ErrAccessRequested) {
+		t.Fatalf("after the relay's waits: %v, want the request sent", err)
+	}
+	if n := f.count("device.session.request"); n != 8 {
+		t.Fatalf("%d requests, want 8", n)
+	}
+}

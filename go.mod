@@ -9,7 +9,7 @@ require (
 	github.com/google/go-tpm v0.9.8
 	github.com/google/go-tpm-tools v0.4.11
 	github.com/modelcontextprotocol/go-sdk v1.8.0
-	github.com/vettid/vettid-relay v0.0.0-20261211152952-36c2b410bee9
+	github.com/vettid/vettid-relay v0.0.0-20261216153355-70b7b8697cdb
 	github.com/vettid/vettid-vault v0.0.0-20261213235001-f26927b0752c
 	golang.org/x/crypto v0.57.0
 	golang.org/x/sys v0.48.0

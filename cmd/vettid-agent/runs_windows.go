@@ -306,6 +306,12 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		go func() { readOut <- readOutput(stdout) }()
 		go func() { readErr <- readOutput(stderr) }()
 	}
+	// The run's time limit is counted from just before the program's
+	// resume (Start): the stdin write has until its end, and the wait
+	// below what is left of it (Run.Deadline). The service's stop cuts the
+	// write short.
+	pr.spec.Limit = timeout
+	pr.spec.Stop = ss.runCtx.Done()
 	r, err := startProgram(pr.spec)
 	pr.prog.Close() // held until Start returned
 	clear(pr.spec.Password)
@@ -354,7 +360,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		go func() { readOut <- readOutput(r.Stdout) }()
 		go func() { readErr <- readOutput(r.Stderr) }()
 	}
-	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, timeout))
+	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, r.Deadline))
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	if !o.Exited && res.Exited {
 		o.Exited, o.Exit = true, res.ExitCode
@@ -1066,11 +1072,13 @@ type waitResult struct {
 }
 
 // waitRun waits on a run (wait, its Run.Wait) a step at a time, until the
-// program exits, the wait fails, ctx or stop ends, or timeout passes.
-func waitRun(ctx, stop context.Context, wait func(time.Duration) (uint32, error), step, timeout time.Duration) waitResult {
-	deadline := time.Now().Add(timeout)
+// program exits, the wait fails, ctx or stop ends, or deadline (the run's
+// Run.Deadline) passes. Each wait is at most what is left until the
+// deadline: with none left, it looks once (a wait of 0) and times out.
+func waitRun(ctx, stop context.Context, wait func(time.Duration) (uint32, error), step time.Duration, deadline time.Time) waitResult {
 	for {
-		exit, err := wait(step)
+		left := max(time.Until(deadline), 0)
+		exit, err := wait(min(step, left))
 		switch {
 		case err == nil:
 			return waitResult{exited: true, exit: exit}
@@ -1078,7 +1086,7 @@ func waitRun(ctx, stop context.Context, wait func(time.Duration) (uint32, error)
 			return waitResult{err: err}
 		case ctx.Err() != nil || stop.Err() != nil:
 			return waitResult{stopped: true}
-		case time.Now().After(deadline):
+		case !time.Now().Before(deadline):
 			return waitResult{timedOut: true}
 		}
 	}

@@ -25,11 +25,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
-	"strings"
 	"unicode/utf8"
 )
 
@@ -65,18 +64,24 @@ func lower(c byte) byte {
 }
 
 // formsOf is every form of value, longest first, each once; none for an
-// empty value.
+// empty value. Every form is built in bytes, in a buffer sized before it
+// is filled (so no copy is left behind by a buffer that grew), and every
+// buffer that does not become a form is cleared: no copy of the value or
+// of a form is kept anywhere a later Clear does not reach (no string, no
+// map key).
 func formsOf(value []byte) []form {
 	if len(value) == 0 {
 		return nil
 	}
 	var all []form
-	plain := func(s string) {
-		if s != "" {
-			all = append(all, form{b: []byte(s), fold: make([]bool, len(s))})
+	// own adds b, which the form then owns.
+	own := func(b []byte) {
+		if len(b) > 0 {
+			all = append(all, form{b: b, fold: make([]bool, len(b))})
 		}
 	}
-	plain(string(value))
+	plain := func(b []byte) { own(append(make([]byte, 0, len(b)), b...)) }
+	plain(value)
 	// A value that is not UTF-8, with its invalid bytes as U+FFFD, as a
 	// program, or a reader of its output, often makes of it: one per
 	// invalid byte (Go's rule), and one per maximal ill-formed subpart
@@ -93,31 +98,47 @@ func formsOf(value []byte) []form {
 	if !utf8.Valid(value) {
 		decodings = append(decodings, tokens(value, true))
 		for _, d := range decodings {
-			v := joinTokens(d)
-			plain(string(v))
-			clear(v)
+			own(joinTokens(d))
 		}
 	}
-	plain(base64.StdEncoding.EncodeToString(value))
-	plain(base64.RawStdEncoding.EncodeToString(value))
-	plain(base64.URLEncoding.EncodeToString(value))
-	plain(base64.RawURLEncoding.EncodeToString(value))
-	plain(hex.EncodeToString(value))
-	plain(strings.ToUpper(hex.EncodeToString(value)))
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		b := make([]byte, enc.EncodedLen(len(value)))
+		enc.Encode(b, value)
+		own(b)
+	}
+	for _, upper := range []bool{false, true} {
+		b := make([]byte, hex.EncodedLen(len(value)))
+		hex.Encode(b, value)
+		if upper {
+			for k, c := range b {
+				if c >= 'a' && c <= 'f' {
+					b[k] = c - 'a' + 'A'
+				}
+			}
+		}
+		own(b)
+	}
 	all = append(all, percent(value, false), percent(value, true))
 	for _, d := range decodings {
 		all = append(all, jsonForms(d)...)
 	}
-	seen := map[string]bool{}
+	out := uniqueForms(all)
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].b) > len(out[j].b) })
+	return out
+}
+
+// uniqueForms keeps each form once, in order: a later copy of an earlier
+// one (the same bytes and fold flags) is dropped, and its bytes cleared.
+func uniqueForms(all []form) []form {
 	var out []form
 	for _, f := range all {
-		key := string(f.b) + "\x00" + fmt.Sprint(f.fold)
-		if !seen[key] {
-			seen[key] = true
-			out = append(out, f)
+		dup := slices.ContainsFunc(out, func(g form) bool { return bytes.Equal(f.b, g.b) && slices.Equal(f.fold, g.fold) })
+		if dup {
+			clear(f.b)
+			continue
 		}
+		out = append(out, f)
 	}
-	sort.SliceStable(out, func(i, j int) bool { return len(out[i].b) > len(out[j].b) })
 	return out
 }
 
@@ -136,7 +157,7 @@ func Forms(value []byte) [][]byte {
 // `+` (application/x-www-form-urlencoded).
 func percent(value []byte, form_ bool) form {
 	const digits = "0123456789ABCDEF"
-	var f form
+	f := form{b: make([]byte, 0, 3*len(value)), fold: make([]bool, 0, 3*len(value))}
 	for _, c := range value {
 		switch {
 		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '.', c == '_', c == '~':
@@ -171,13 +192,21 @@ const (
 // Subparts"): the longest start of a well-formed sequence (Table 3-7)
 // that does not finish, or a single byte that starts none.
 func tokens(value []byte, maximal bool) []token {
+	// Every byte of value goes into exactly one token, in order: one
+	// buffer of len(value) holds them all, each token a part of it, so it
+	// never grows (no copy left behind) and clearing the tokens clears it.
+	buf := make([]byte, 0, len(value))
 	var out []token
 	add := func(kind int, b []byte) {
+		start := len(buf)
+		buf = append(buf, b...)
 		if k := len(out); kind == tokText && k > 0 && out[k-1].kind == tokText {
-			out[k-1].b = append(out[k-1].b, b...)
+			// The last token ends where this one starts: extend it.
+			from := start - len(out[k-1].b)
+			out[k-1].b = buf[from:len(buf):len(buf)]
 			return
 		}
-		out = append(out, token{kind, append([]byte(nil), b...)})
+		out = append(out, token{kind, buf[start:len(buf):len(buf)]})
 	}
 	for i := 0; i < len(value); {
 		c, w := utf8.DecodeRune(value[i:])
@@ -236,7 +265,11 @@ func illFormedSubpart(b []byte) int {
 
 // joinTokens is the tokens with each invalid token as U+FFFD.
 func joinTokens(ts []token) []byte {
-	var out []byte
+	n := 0
+	for _, t := range ts {
+		n += max(len(t.b), utf8.RuneLen(utf8.RuneError))
+	}
+	out := make([]byte, 0, n)
 	for _, t := range ts {
 		if t.kind == tokInvalid {
 			out = utf8.AppendRune(out, utf8.RuneError)
@@ -249,91 +282,169 @@ func joinTokens(ts []token) []byte {
 
 // jsonForms is the value split into tokens as a JSON string's contents
 // (without its quotes), joined here: its text as encoding/json writes it
-// (valid UTF-8, the same on every Go version), with and without HTML
-// escaping; each U+FFFD it holds, and each invalid token, written as the
-// character or as the escape `\uFFFD`, each kind either way (encoding/json
-// writes an invalid byte as the escape in Go 1.26 and as the character in
-// 1.27, and a U+FFFD as the character); and each of those through
-// jsonForm.
+// (valid UTF-8, the same on every Go version; appendJSONText), with and
+// without HTML escaping; each U+FFFD it holds, and each invalid token,
+// written as the character or as the escape `\uFFFD`, each kind either
+// way (encoding/json writes an invalid byte as the escape in Go 1.26 and
+// as the character in 1.27, and a U+FFFD as the character); and each of
+// those through jsonForm. Its own buffers are cleared before it returns.
 func jsonForms(ts []token) []form {
 	var out []form
 	for _, html := range []bool{true, false} {
-		text := make([]string, len(ts))
-		ok := true
-		for k, t := range ts {
-			if t.kind != tokText {
-				continue
+		// One buffer for every text token's escaped form (at most 6 bytes
+		// per byte), each token a part of it: it never grows, and clearing
+		// it clears them all.
+		size := 0
+		for _, t := range ts {
+			if t.kind == tokText {
+				size += 6 * len(t.b)
 			}
-			var buf bytes.Buffer
-			enc := json.NewEncoder(&buf)
-			enc.SetEscapeHTML(html)
-			if err := enc.Encode(string(t.b)); err != nil {
-				ok = false
-				break
-			}
-			e := strings.TrimSuffix(buf.String(), "\n")
-			text[k] = strings.TrimSuffix(strings.TrimPrefix(e, `"`), `"`)
 		}
-		if !ok {
-			continue
+		all := make([]byte, 0, size)
+		text := make([][]byte, len(ts))
+		n := 0
+		for k, t := range ts {
+			if t.kind == tokText {
+				start := len(all)
+				all = appendJSONText(all, t.b, html)
+				text[k] = all[start:len(all):len(all)]
+				n += len(text[k])
+			} else {
+				n += len(`\ufffd`)
+			}
 		}
 		for _, escFFFD := range []bool{false, true} {
 			for _, escInvalid := range []bool{false, true} {
-				var sb strings.Builder
+				joined := make([]byte, 0, n)
 				for k, t := range ts {
 					switch esc := (t.kind == tokFFFD && escFFFD) || (t.kind == tokInvalid && escInvalid); {
 					case t.kind == tokText:
-						sb.WriteString(text[k])
+						joined = append(joined, text[k]...)
 					case esc:
-						sb.WriteString(`\ufffd`)
+						joined = append(joined, `\ufffd`...)
 					default:
-						sb.WriteRune(utf8.RuneError)
+						joined = utf8.AppendRune(joined, utf8.RuneError)
 					}
 				}
 				for _, long := range []bool{false, true} {
 					for _, slash := range []bool{false, true} {
-						out = append(out, jsonForm(sb.String(), long, slash))
+						out = append(out, jsonForm(joined, long, slash))
 					}
 				}
+				clear(joined)
 			}
 		}
+		clear(all[:cap(all)])
 	}
 	return out
+}
+
+// appendJSONText appends s, valid UTF-8, as encoding/json writes a
+// string's contents (without its quotes): `"` and `\` escaped, `\b`,
+// `\f`, `\n`, `\r` and `\t` short, every other control character as
+// `\u00xx` (lower-case hex), U+2028 and U+2029 as `\u2028` and `\u2029`,
+// and, when html, `<`, `>` and `&` as `\u003c`, `\u003e` and `\u0026`.
+// It writes at most 6 bytes per byte of s.
+func appendJSONText(dst, s []byte, html bool) []byte {
+	const hexDigits = "0123456789abcdef"
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c == '"' || c == '\\':
+				dst = append(dst, '\\', c)
+			case c == '\b':
+				dst = append(dst, '\\', 'b')
+			case c == '\f':
+				dst = append(dst, '\\', 'f')
+			case c == '\n':
+				dst = append(dst, '\\', 'n')
+			case c == '\r':
+				dst = append(dst, '\\', 'r')
+			case c == '\t':
+				dst = append(dst, '\\', 't')
+			case c < 0x20 || (html && (c == '<' || c == '>' || c == '&')):
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+			default:
+				dst = append(dst, c)
+			}
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRune(s[i:])
+		if r == '\u2028' || r == '\u2029' {
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[r&0xF])
+		} else {
+			dst = append(dst, s[i:i+w]...)
+		}
+		i += w
+	}
+	return dst
 }
 
 // jsonForm rewrites a JSON string's contents escape by escape (so an
 // escaped backslash followed by a letter is left alone): long writes each
 // short escape as `\u00XX`, slash writes `/` as `\/`; the four hex digits
-// of each `\uXXXX` are marked to match in either case.
-func jsonForm(s string, long, slash bool) form {
-	short := map[byte]byte{'b': 8, 'f': 12, 'n': 10, 'r': 13, 't': 9}
-	var f form
-	add := func(b string, fold ...bool) {
+// of each `\uXXXX` are marked to match in either case. Its buffer is sized
+// before it is filled (at most 3 bytes per byte of s).
+func jsonForm(s []byte, long, slash bool) form {
+	const hexDigits = "0123456789ABCDEF"
+	f := form{b: make([]byte, 0, 3*len(s)), fold: make([]bool, 0, 3*len(s))}
+	add := func(fold bool, b ...byte) {
 		f.b = append(f.b, b...)
-		for k := range len(b) {
-			f.fold = append(f.fold, k < len(fold) && fold[k])
+		for range b {
+			f.fold = append(f.fold, fold)
 		}
+	}
+	// uXXXX adds `\u` and four hex digits, the digits folded.
+	uXXXX := func(d0, d1, d2, d3 byte) {
+		add(false, '\\', 'u')
+		add(true, d0, d1, d2, d3)
+	}
+	upper := func(c byte) byte {
+		if c >= 'a' && c <= 'f' {
+			return c - 'a' + 'A'
+		}
+		return c
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c == '/' && slash:
-			add(`\/`)
+			add(false, '\\', '/')
 		case c != '\\' || i+1 == len(s):
-			add(s[i : i+1])
+			add(false, c)
 		case s[i+1] == 'u' && i+6 <= len(s):
-			add(s[i:i+2]+strings.ToUpper(s[i+2:i+6]), false, false, true, true, true, true)
+			uXXXX(upper(s[i+2]), upper(s[i+3]), upper(s[i+4]), upper(s[i+5]))
 			i += 5
 		default:
-			if v, ok := short[s[i+1]]; ok && long {
-				add(fmt.Sprintf(`\u%04X`, v), false, false, true, true, true, true)
+			if v, ok := shortEscape(s[i+1]); ok && long {
+				uXXXX('0', '0', hexDigits[v>>4], hexDigits[v&0xF])
 			} else {
-				add(s[i : i+2])
+				add(false, s[i], s[i+1])
 			}
 			i++
 		}
 	}
 	return f
+}
+
+// shortEscape is the byte a JSON short escape `\x` (b, f, n, r or t)
+// stands for.
+func shortEscape(x byte) (byte, bool) {
+	switch x {
+	case 'b':
+		return 8, true
+	case 'f':
+		return 12, true
+	case 'n':
+		return 10, true
+	case 'r':
+		return 13, true
+	case 't':
+		return 9, true
+	}
+	return 0, false
 }
 
 // ErrTooLong: the redacted bytes would pass the limit.
@@ -469,13 +580,16 @@ func (s Set) RedactMax(data []byte, limit int) ([]byte, bool, error) {
 	return out, n > 0, err
 }
 
-// Clear overwrites the set's forms and empties it.
+// Clear overwrites the set's forms (their bytes and fold flags) and
+// empties it. It reaches the heap buffers the forms were built in; a
+// copy the compiler kept on a stack while building them is not reached.
 func (s Set) Clear() {
 	if s.f == nil {
 		return
 	}
 	for _, f := range s.f.list {
 		clear(f.b)
+		clear(f.fold)
 	}
 	s.f.list = nil
 }
