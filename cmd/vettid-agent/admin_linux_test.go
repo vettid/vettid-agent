@@ -377,6 +377,24 @@ func TestCheckerFailuresTextAndNoWait(t *testing.T) {
 	if err := lr.gate(); err == nil || err.Error() != textAdminNotAvailable {
 		t.Errorf("%v", err)
 	}
+	// polkit_identity is a checker failure like the others: try again
+	lr = newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, checker.CodePolkitIdentity))
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if got != textCheckerTryAgain {
+		t.Errorf("%q", got)
+	}
+	// The holds of this build, until the groups scan and the policy-check
+	// oneshot land, say the check is not available.
+	for _, code := range []string{checker.CodeGroupsUnchecked, "external:policycheck", "external:polkit"} {
+		lr = newAdminRuns()
+		lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, code))
+		if err := lr.gate(); err == nil || err.Error() != textAdminNotAvailable {
+			t.Errorf("%s: %v", code, err)
+		}
+	}
 	// A checker failure mixed with another reason waits like any other.
 	lr = newAdminRuns()
 	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, "checker:timeout", "timeout"))

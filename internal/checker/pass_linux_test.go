@@ -5,6 +5,7 @@ package checker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -280,7 +281,7 @@ func TestRequestWrittenDuringAPassIsAnsweredByTheNext(t *testing.T) {
 		if later == "" {
 			later = e.request()
 		}
-		return NoBusAsker{}.Ask(context.Background())
+		return NoBusAsker{}.Ask(context.Background(), 0)
 	})
 	Run(e.cfg)
 	if _, ok := e.result(first); !ok {
@@ -303,7 +304,7 @@ func TestRequestWrittenDuringAPassIsAnsweredByTheNext(t *testing.T) {
 
 type askerFunc func() Answer
 
-func (f askerFunc) Ask(context.Context) Answer { return f() }
+func (f askerFunc) Ask(context.Context, uint32) Answer { return f() }
 
 func TestMemberOrBootUnreadableAnswersAndEmptiesReq(t *testing.T) {
 	for _, c := range []struct {
@@ -637,13 +638,39 @@ func TestAChangeDuringTheQuestionsDiscardsTheAnswers(t *testing.T) {
 		if calls == 1 {
 			e.rule("50-a.rules", "changed during the questions")
 		}
-		return NoBusAsker{}.Ask(context.Background())
+		return NoBusAsker{}.Ask(context.Background(), 0)
 	})
 	id := e.request()
 	start := e.clock.ns
 	Run(e.cfg)
 	if _, ok := e.result(id); !ok || calls != 2 || e.clock.ns != start+Settle {
 		t.Errorf("answered %v after %d asks at +%d", ok, calls, e.clock.ns-start)
+	}
+}
+
+// The budget is 20 s (the owner's choice) and holds rule (b)'s settle wait
+// and several rounds of questions asked again after a change: each round
+// after a change costs one wait of Settle.
+func TestTheBudgetHoldsSeveralRoundsOfSettling(t *testing.T) {
+	if DefaultBudget != 20e9 || DefaultBudget < 4*Settle {
+		t.Errorf("budget %d, settle %d", DefaultBudget, Settle)
+	}
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	calls := 0
+	e.cfg.Asker = askerFunc(func() Answer {
+		calls++
+		if calls <= 3 {
+			e.rule("50-a.rules", fmt.Sprint("changed ", calls))
+		}
+		return NoBusAsker{}.Ask(context.Background(), 0)
+	})
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || calls != 4 || !slices.Equal(r.NotChecked, []string{CodeNoBus}) {
+		t.Errorf("%d asks: %+v", calls, r)
 	}
 }
 
@@ -655,12 +682,60 @@ func TestAChangeDuringTheQuestionsPastTheBudgetIsNotChecked(t *testing.T) {
 	e.cfg.Asker = askerFunc(func() Answer {
 		e.rule("50-a.rules", "changed")
 		e.clock.ns += e.cfg.Budget // the questions took the whole budget
-		return NoBusAsker{}.Ask(context.Background())
+		return NoBusAsker{}.Ask(context.Background(), 0)
 	})
 	id := e.request()
 	Run(e.cfg)
 	r, ok := e.result(id)
 	if !ok || !slices.Equal(r.NotChecked, []string{CodeChanged}) {
+		t.Errorf("%+v", r)
+	}
+}
+
+// A pass whose questions ran out of the budget says so (checker:budget), even
+// when the inputs were read again afterward and differ, or could not be read
+// in the time left: "changed" is for inputs that changed while the budget
+// ended, not for a budget that ended.
+func TestBudgetEndedDuringTheQuestionsIsBudgetNotChanged(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Budget = DefaultBudget
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer {
+		e.rule("50-a.rules", "changed")
+		e.clock.ns += e.cfg.Budget
+		return Answer{Result: ResultNotChecked, NotChecked: []string{CodeBudget}}
+	})
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || !slices.Equal(r.NotChecked, []string{CodeBudget}) {
+		t.Errorf("%+v", r)
+	}
+}
+
+// polkitd that stops answering during the questions (its identity unreadable
+// after them) and a budget that ends: the code is the identity's, not
+// "changed", which is for inputs that changed.
+func TestUnreadableIdentityPastTheBudgetIsNotChanged(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Budget = DefaultBudget
+	e.cfg.Polkit = &statePolkit{reads: func(n int) (int, int64, IdentityState) {
+		if n == 0 {
+			return 7, 5, IdentityKnown
+		}
+		return 0, 0, IdentityUnreadable
+	}}
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer {
+		e.clock.ns += e.cfg.Budget
+		return Answer{Result: ResultClear}
+	})
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || !slices.Equal(r.NotChecked, []string{CodePolkitIdentity}) {
 		t.Errorf("%+v", r)
 	}
 }
@@ -713,7 +788,7 @@ func TestPolkitStartRule(t *testing.T) {
 		if asks == 1 {
 			pk4.pid, pk4.start = 8, e4.clock.ns
 		}
-		return NoBusAsker{}.Ask(context.Background())
+		return NoBusAsker{}.Ask(context.Background(), 0)
 	})
 	e4.request()
 	Run(e4.cfg)
@@ -1025,7 +1100,7 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 			t.Error("no deadline")
 		}
 		left = time.Until(d)
-		e.clock.ns += DefaultBudget + 1e8 // a stable answer at 4.1 s
+		e.clock.ns += DefaultBudget + 1e8 // a stable answer just past the budget
 		return Answer{Result: ResultClear}
 	})
 	id := e.request()
@@ -1041,8 +1116,8 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 	e.cfg.Asker = askerFunc2(func(ctx context.Context) Answer { e.clock.ns += DefaultBudget; return Answer{Result: ResultClear} })
 	id = e.request()
 	Run(e.cfg)
-	if r, _ := e.result(id); r.Result != ResultClear {
-		t.Errorf("at the deadline: %+v", r)
+	if r, _ := e.result(id); r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsUnchecked}) {
+		t.Errorf("at the deadline (in time; held for the groups scan): %+v", r)
 	}
 	// No budget left to ask in: the asker is not called.
 	e.cfg.Budget = 1
@@ -1057,9 +1132,117 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 	}
 }
 
+// Until the groups scan lands, a clear answer of the asker is not clear: it is
+// not checked, with its own code; an admin answer stays admin, and another
+// not-checked answer keeps its own codes.
+func TestClearIsHeldForTheGroupsScan(t *testing.T) {
+	for name, c := range map[string]struct {
+		in   Answer
+		want Result
+	}{
+		"clear":       {Answer{Result: ResultClear, Polkit: "124"}, Result{Result: ResultNotChecked, NotChecked: []string{CodeGroupsUnchecked}, Polkit: "124"}},
+		"admin":       {Answer{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}, Polkit: "124"}, Result{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}, Polkit: "124"}},
+		"not checked": {Answer{Result: ResultNotChecked, NotChecked: []string{CodeBus}}, Result{Result: ResultNotChecked, NotChecked: []string{CodeBus}}},
+	} {
+		e := newEnv(t)
+		e.rule("50-a.rules", "A")
+		e.settle()
+		e.cfg.Asker = askerFunc2(func(context.Context) Answer { return c.in })
+		id := e.request()
+		Run(e.cfg)
+		r, ok := e.result(id)
+		if !ok || r.Result != c.want.Result || !slices.Equal(r.Reasons, c.want.Reasons) ||
+			!slices.Equal(r.NotChecked, c.want.NotChecked) || r.Polkit != c.want.Polkit {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
+// statePolkit is a PolkitStart that tells the states of an identity read.
+type statePolkit struct {
+	reads func(n int) (int, int64, IdentityState)
+	n     int
+}
+
+func (f *statePolkit) Identity() (int, int64, bool) {
+	pid, start, st := f.IdentityState()
+	return pid, start, st == IdentityKnown
+}
+
+func (f *statePolkit) IdentityState() (int, int64, IdentityState) {
+	n := f.n
+	f.n++
+	return f.reads(n)
+}
+
+// A polkitd identity that can't be read is not the same polkitd twice: a
+// clear answer is not given. A proven "no polkit route" is no identity by
+// design, and says nothing against a clear answer. (The groups hold is
+// lifted in these tests by an asker that answers admin or by looking at the
+// code that holds.)
+func TestUnreadableIdentityIsNotChecked(t *testing.T) {
+	known := func(int) (int, int64, IdentityState) { return 7, 5, IdentityKnown }
+	for name, c := range map[string]struct {
+		reads func(int) (int, int64, IdentityState)
+		want  string // the code of a clear answer
+	}{
+		"known twice": {known, CodeGroupsUnchecked},
+		"unreadable twice": {func(int) (int, int64, IdentityState) { return 0, 0, IdentityUnreadable },
+			CodePolkitIdentity},
+		"no route twice": {func(int) (int, int64, IdentityState) { return 0, 0, IdentityNoRoute },
+			CodeGroupsUnchecked},
+	} {
+		e := newEnv(t)
+		e.rule("50-a.rules", "A")
+		e.settle()
+		e.cfg.Polkit = &statePolkit{reads: c.reads}
+		e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear, Polkit: "124"} })
+		id := e.request()
+		Run(e.cfg)
+		r, ok := e.result(id)
+		if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{c.want}) || r.Polkit != "124" {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+	// Unreadable only after the questions: the two reads differ, the pass
+	// asks again within its budget, and the second round's reads (unreadable
+	// twice) are not checked, never clear.
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Polkit = &statePolkit{reads: func(n int) (int, int64, IdentityState) {
+		if n == 1 {
+			return 0, 0, IdentityUnreadable
+		}
+		if n >= 2 {
+			return 0, 0, IdentityUnreadable
+		}
+		return 7, 5, IdentityKnown
+	}}
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear} })
+	id := e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodePolkitIdentity}) {
+		t.Errorf("unreadable after the questions: %+v", r)
+	}
+	// An admin answer stands with an unreadable identity.
+	e = newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Polkit = &statePolkit{reads: func(int) (int, int64, IdentityState) { return 0, 0, IdentityUnreadable }}
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer {
+		return Answer{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}}
+	})
+	id = e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultAdmin {
+		t.Errorf("admin: %+v", r)
+	}
+}
+
 type askerFunc2 func(context.Context) Answer
 
-func (f askerFunc2) Ask(ctx context.Context) Answer { return f(ctx) }
+func (f askerFunc2) Ask(ctx context.Context, _ uint32) Answer { return f(ctx) }
 
 // The digest's bound holds to the end: a clock that expires only at the last
 // check makes it a SlowError.

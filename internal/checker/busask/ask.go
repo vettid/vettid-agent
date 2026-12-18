@@ -1,0 +1,768 @@
+package busask
+
+// The checker's questions to logind and polkitd (AGENT-LINUX-CHECKER §3.2
+// step 3, §5.2 steps 1 and 5, §6; AGENT-LINUX-RUNTIME §11.4). The logic is
+// here and uses only two small seams, Bus and Host, so that it is tested
+// with no bus and no /proc; bus_linux.go and host_linux.go are the real
+// ones. Everything the bus returns is untrusted input to a root process: the
+// real Bus checks each reply's signature and types exactly and bounds its
+// sizes before giving anything to this file, and anything unexpected is
+// "not checked", never a pass.
+//
+// The member's service-manager subject (a transient unit of its
+// user@<uid>.service, §11.4) is NOT asked here: it belongs to the
+// policy-check oneshot, which is not built yet.
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/checker"
+)
+
+// Errors the seams give. Anything else is an error of the call itself.
+var (
+	ErrNoSuchSession = errors.New("no such session")
+	ErrNoSuchUser    = errors.New("no such user")
+	ErrNoLogind      = errors.New("no logind on the bus")
+	ErrNoOwner       = errors.New("the name has no owner")
+	ErrNoProcess     = errors.New("no process of the member's in the session")
+	ErrBadReply      = errors.New("a reply the interface does not allow")
+)
+
+// Limits on what the bus may return (chosen; not in the spec): a stock
+// desktop lists about 400 actions, a few sessions.
+const (
+	MaxActions        = 4096
+	MaxSessions       = 1024
+	MaxMemberSessions = 32
+	MaxAnnotations    = 64
+	MaxString         = 1024
+	// MaxText bounds the free-text fields of an action (description,
+	// message, vendor, URL, icon), which a long translation can lengthen;
+	// ids, annotations and session fields keep MaxString.
+	MaxText  = 16 << 10
+	MaxNames = 65536
+)
+
+// TickNS is the length of a clock tick of /proc/<pid>/stat's start time
+// (field 22), in nanoseconds. That field is in USER_HZ, which is 100 on
+// every Linux the kernel floor (§1) covers: sysconf(_SC_CLK_TCK) returns
+// 100 there too, and the static build can't call it (chosen; not in the
+// spec). A tick of 10 ms rounded down only makes "started after" stricter.
+const TickNS int64 = 1e9 / 100
+
+// Session is one entry of logind's ListSessions.
+type Session struct {
+	ID   string
+	UID  uint32
+	Seat string
+	Path string // the session's object path, as logind gave it
+}
+
+// Subject is a process polkit is asked about: by a pidfd when Pidfd is
+// set, else by pid, start time and uid.
+type Subject struct {
+	PID   int
+	Start uint64
+	UID   uint32
+	Pidfd *os.File
+}
+
+// CheckReply is polkitd's answer to one CheckAuthorization.
+type CheckReply struct {
+	Authorized, Challenge, Temporary bool
+}
+
+// Bus is the few bus calls the checker makes, on a private connection to
+// the system bus. Every call is bounded by ctx.
+type Bus interface {
+	// BackendVersion is the Authority's property; it may activate polkitd.
+	BackendVersion(ctx context.Context) (string, error)
+	// PolkitPID is the pid of the owner of org.freedesktop.PolicyKit1.
+	PolkitPID(ctx context.Context) (uint32, error)
+	// PolkitNames says whether the name has an owner and whether it is
+	// activatable.
+	PolkitNames(ctx context.Context) (hasOwner, activatable bool, err error)
+	ListSessions(ctx context.Context) ([]Session, error)
+	SessionClass(ctx context.Context, s Session) (string, error)
+	// SessionLeader is the session's Leader property: its pid.
+	SessionLeader(ctx context.Context, s Session) (uint32, error)
+	// UserActive is whether logind's State for the uid is "active".
+	UserActive(ctx context.Context, uid uint32) (bool, error)
+	EnumerateActions(ctx context.Context) (map[string]admincheck.Action, error)
+	CheckAuthorization(ctx context.Context, s Subject, action string) (CheckReply, error)
+	Close()
+}
+
+// Proc is a process as it was found: its pid and start time.
+type Proc struct {
+	PID   int
+	Start uint64
+}
+
+// Waiter is the checker's own program running as the member in no session.
+type Waiter interface {
+	Proc() Proc
+	// Alive says whether it is still the process it was: the same start
+	// time, and not a zombie.
+	Alive() bool
+	// Placed says whether it is still in the checker's own cgroup: the
+	// member can have systemd move it into its user manager or a session
+	// scope, where polkit would judge it differently.
+	Placed() bool
+	// Close kills it and reaps it.
+	Close()
+}
+
+// Host is what the checker reads or does on the computer itself.
+type Host interface {
+	// ProcStartTicks is polkitd's start time, field 22 of its stat.
+	ProcStartTicks(pid int) (uint64, error)
+	// PolkitInstalled says whether a polkit service unit or a polkitd
+	// program exists (§11.4, "no polkit route").
+	PolkitInstalled() (bool, error)
+	// SessionProcess finds a process of the member's, all four uids the
+	// member's, that logind places in the session, other than the session's
+	// leader; ErrNoProcess if none. It stops when ctx ends.
+	SessionProcess(ctx context.Context, uid uint32, session string, leader int) (Proc, error)
+	// InSession says whether the process is still that process, still the
+	// member's, and still in the session.
+	InSession(p Proc, uid uint32, session string) bool
+	// OpenPidfd opens a pidfd for the process and confirms it is still the
+	// process meant.
+	OpenPidfd(p Proc) (*os.File, error)
+	// StartWaiter forks the checker's program as the member, in no session,
+	// and waits at most ready for it to say it is ready.
+	StartWaiter(uid uint32, ready time.Duration) (Waiter, error)
+	// Conditions reads the allowlist's conditions, fresh.
+	Conditions() (admincheck.Conditions, error)
+}
+
+// BusAsker is the production Asker and PolkitStart: it asks logind and
+// polkitd over the system bus. One is made for one pass.
+type BusAsker struct {
+	// Ctx bounds the bus's connection and polkitd's identity reads; Ask
+	// makes its calls under the pass's own context instead, whose
+	// deadline is the rest of the pass's budget (§3.2). The connection
+	// is always opened under Ctx, so it outlives one Ask.
+	Ctx  context.Context
+	Open func(ctx context.Context) (Bus, error)
+	Host Host
+	// Parallel is how many CheckAuthorization calls are in flight (8).
+	Parallel int
+	// Attempts is how often the questions are asked again after the
+	// sessions changed during them (3).
+	Attempts int
+	// Between is called after the questions and before the second read of
+	// the sessions (tests open a session here).
+	Between func()
+
+	call   context.Context // Ask's own, while it runs
+	mu     sync.Mutex
+	bus    Bus
+	busErr error
+	opened bool
+	closed bool
+}
+
+// ctx is the context of the calls in hand: Ask's while it runs.
+func (a *BusAsker) ctx() context.Context {
+	if a.call != nil {
+		return a.call
+	}
+	return a.baseCtx()
+}
+
+func (a *BusAsker) baseCtx() context.Context {
+	if a.Ctx == nil {
+		return context.Background()
+	}
+	return a.Ctx
+}
+
+// left is the time left in the pass's budget.
+func (a *BusAsker) left() time.Duration {
+	if d, ok := a.ctx().Deadline(); ok {
+		return time.Until(d)
+	}
+	return 4 * time.Second // the pass's budget (§3.2)
+}
+
+var errClosed = errors.New("the connection is closed")
+
+func (a *BusAsker) getBus() (Bus, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil, errClosed
+	}
+	if !a.opened {
+		a.opened = true
+		a.bus, a.busErr = a.Open(a.baseCtx())
+	}
+	return a.bus, a.busErr
+}
+
+// Close ends the connection; the pass calls it at its end.
+func (a *BusAsker) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.closed = true
+	if a.bus != nil {
+		a.bus.Close()
+		a.bus = nil
+	}
+	return nil
+}
+
+var _ io.Closer = (*BusAsker)(nil)
+
+// IdentityBound is the longest one read of polkitd's version takes in the
+// identity read.
+const IdentityBound = time.Second
+
+// Identity is polkitd's pid and start time (§5.2 step 1); known is false
+// when it could not be found, whatever the reason (IdentityState says why).
+func (a *BusAsker) Identity() (int, int64, bool) {
+	pid, start, st := a.IdentityState()
+	return pid, start, st == checker.IdentityKnown
+}
+
+var _ checker.StatePolkit = (*BusAsker)(nil)
+
+// IdentityState reads polkitd's identity (§5.2 step 1): it reads the
+// Authority's BackendVersion first, which wakes a bus-activated polkitd,
+// then the pid of the name's owner, then that process's start time, then the
+// owner again, so a restart between the two reads is not taken for one
+// process. Unknown never satisfies rule (a). When BackendVersion can't be
+// read, a proven "no polkit route" (as noVersion defines it) is
+// IdentityNoRoute: there is no polkitd, so no identity, by design. Every
+// other failure, a doubt about the route included, is IdentityUnreadable.
+func (a *BusAsker) IdentityState() (int, int64, checker.IdentityState) {
+	b, err := a.getBus()
+	if err != nil {
+		return 0, 0, checker.IdentityUnreadable
+	}
+	// A polkitd that does not answer must not use the whole budget in the
+	// identity reads before the questions are even asked (polkit 122 has
+	// been measured to stop answering for seconds under load): each read of
+	// the version is bounded (chosen; not in the spec), and the questions
+	// then meet the same silence under their own code.
+	vctx, cancel := context.WithTimeout(a.ctx(), IdentityBound)
+	defer cancel()
+	if _, err := b.BackendVersion(vctx); err != nil {
+		if a.noRoute(b) {
+			return 0, 0, checker.IdentityNoRoute
+		}
+		return 0, 0, checker.IdentityUnreadable
+	}
+	pid, err := b.PolkitPID(a.ctx())
+	if err != nil || pid == 0 || pid > 1<<30 {
+		return 0, 0, checker.IdentityUnreadable
+	}
+	ticks, err := a.Host.ProcStartTicks(int(pid))
+	if err != nil || ticks == 0 || ticks > 1<<40 {
+		return 0, 0, checker.IdentityUnreadable
+	}
+	if again, err := b.PolkitPID(a.ctx()); err != nil || again != pid {
+		return 0, 0, checker.IdentityUnreadable
+	}
+	return int(pid), int64(ticks) * TickNS, checker.IdentityKnown
+}
+
+// noRoute says polkit has no route (§11.4): no polkit service unit, no
+// polkitd program, and org.freedesktop.PolicyKit1 neither on the bus nor
+// activatable. Any doubt is false.
+func (a *BusAsker) noRoute(b Bus) bool {
+	if a.ctx().Err() != nil {
+		return false
+	}
+	installed, err1 := a.Host.PolkitInstalled()
+	has, act, err2 := b.PolkitNames(a.ctx())
+	return err1 == nil && err2 == nil && !installed && !has && !act
+}
+
+func notCheckedAnswer(polkit string, codes ...string) checker.Answer {
+	return checker.Answer{Result: checker.ResultNotChecked, NotChecked: codes, Polkit: polkit}
+}
+
+// ParseVersion reads BackendVersion: plain digits only. Anything else (the
+// old authority's "0.105", an empty string) is unreadable.
+func ParseVersion(s string) (int, bool) {
+	if s == "" || len(s) > 4 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range []byte(s) {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+// The versions the checker's behavior turns on (§11.4).
+const (
+	// MinPolkit is the oldest measured polkit; older is "could not check".
+	MinPolkit = 122
+	// PidfdPolkit is the first polkit that takes a pidfd as the subject.
+	PidfdPolkit = 124
+)
+
+// okString: valid UTF-8, no NUL, at most MaxString bytes.
+func okString(s string) bool {
+	return len(s) <= MaxString && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+
+// Ask is §3.2 step 3: the logind sessions, the questions to polkitd, the
+// sessions again. A change of the sessions during the questions discards
+// them, and they are asked again within the budget.
+func (a *BusAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
+	if ctx != nil {
+		a.call = ctx
+		defer func() { a.call = nil }()
+	}
+	b, err := a.getBus()
+	if err != nil {
+		return notCheckedAnswer("", a.busCode())
+	}
+	verStr, err := b.BackendVersion(a.ctx())
+	if err != nil {
+		return a.noVersion(b)
+	}
+	// The version is carried in polkit: ParseVersion takes ASCII digits
+	// only, so nothing else from Bus reaches the result there.
+	ver, ok := ParseVersion(verStr)
+	if !ok || ver < MinPolkit {
+		return notCheckedAnswer("", checker.CodePolkitVersion)
+	}
+	conds, err := a.Host.Conditions()
+	if err != nil {
+		return notCheckedAnswer(verStr, checker.CodeConditions)
+	}
+	attempts := a.Attempts
+	if attempts <= 0 {
+		attempts = 3
+	}
+	for i := 0; i < attempts; i++ {
+		if a.ctx().Err() != nil {
+			return notCheckedAnswer(verStr, checker.CodeBudget)
+		}
+		if ans, again := a.attempt(b, uid, ver, conds); !again {
+			ans.Polkit = verStr
+			return ans
+		}
+	}
+	return notCheckedAnswer(verStr, checker.CodeLogindChanged)
+}
+
+func (a *BusAsker) busCode() string {
+	if a.ctx().Err() != nil {
+		return checker.CodeBudget
+	}
+	return checker.CodeBus
+}
+
+// noVersion is the case where polkitd's BackendVersion can't be read. With
+// no polkit route (§11.4: no polkit service unit, no polkitd program, and
+// org.freedesktop.PolicyKit1 neither on the bus nor activatable) nothing is
+// asked and polkit grants the member nothing: the answer is clear. Any
+// doubt about that (an unreadable folder, a failed bus call) is not
+// checked, and so is a polkit that has a route but didn't answer.
+// (Chosen; not in the spec, which says only that nothing is asked.) If a
+// route appears during the pass, polkitd's identity read at the pass's end
+// differs from the one before and the pass asks again.
+func (a *BusAsker) noVersion(b Bus) checker.Answer {
+	if a.ctx().Err() != nil {
+		return notCheckedAnswer("", checker.CodeBudget)
+	}
+	installed, err1 := a.Host.PolkitInstalled()
+	has, act, err2 := b.PolkitNames(a.ctx())
+	if err1 != nil || err2 != nil {
+		return notCheckedAnswer("", checker.CodePolkitRoute)
+	}
+	if !installed && !has && !act {
+		return checker.Answer{Result: checker.ResultClear}
+	}
+	return notCheckedAnswer("", checker.CodePolkitDown)
+}
+
+// session is a session of the member's, as one read of logind gave it.
+type session struct {
+	ID   string
+	Kind admincheck.Kind
+	Path string // logind's object path, to read its Leader; not compared
+}
+
+// isManager is the class of the member's service manager (systemd 258 and
+// later: manager, manager-early). Its processes aren't placed in it, so it
+// is not asked as a session (§11.4).
+func isManager(class string) bool { return strings.HasPrefix(class, "manager") }
+
+// readSessions is §6: ListSessions, then each entry of the member's uid has
+// its Class read. The member's sessions are those whose class isn't a
+// manager's. "None" is no such session: a lingering member's user manager
+// is listed as a manager-class session. That was measured: systemd 262 lists
+// one for it, and so does 259 (class "manager", and "manager-early" for the
+// early user manager of a login); 255 lists no entry at all for a lingering
+// member with no session. A session that ends between the list and its
+// Class read makes the read start over; any
+// other error, or no logind, is not checked, never "none".
+func (a *BusAsker) readSessions(b Bus, uid uint32) ([]session, string) {
+	for try := 0; try < 3; try++ {
+		list, err := b.ListSessions(a.ctx())
+		if err != nil {
+			return nil, a.logindCode(err)
+		}
+		if len(list) > MaxSessions {
+			return nil, checker.CodeLogind
+		}
+		type found struct {
+			id    string
+			path  string
+			local bool
+		}
+		var mine []found
+		seen := map[string]bool{}
+		restart := false
+		for _, s := range list {
+			if s.UID != uid {
+				continue
+			}
+			if !okString(s.ID) || s.ID == "" || seen[s.ID] || len(seen) >= MaxMemberSessions {
+				return nil, checker.CodeLogind
+			}
+			seen[s.ID] = true
+			class, err := b.SessionClass(a.ctx(), s)
+			if errors.Is(err, ErrNoSuchSession) {
+				restart = true
+				break
+			}
+			if err != nil {
+				return nil, a.logindCode(err)
+			}
+			if !isManager(class) {
+				mine = append(mine, found{s.ID, s.Path, s.Seat != ""})
+			}
+		}
+		if restart {
+			continue
+		}
+		active := false
+		for _, m := range mine {
+			if m.local {
+				active, err = b.UserActive(a.ctx(), uid)
+				break
+			}
+		}
+		if errors.Is(err, ErrNoSuchUser) {
+			continue
+		}
+		if err != nil {
+			return nil, a.logindCode(err)
+		}
+		out := make([]session, 0, len(mine))
+		for _, m := range mine {
+			out = append(out, session{ID: m.id, Kind: admincheck.SessionKind(m.local, active), Path: m.path})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		return out, ""
+	}
+	return nil, checker.CodeLogind
+}
+
+func (a *BusAsker) logindCode(err error) string {
+	if a.ctx().Err() != nil {
+		return checker.CodeBudget
+	}
+	_ = err // never names the error: a code only
+	return checker.CodeLogind
+}
+
+func sameSessions(x, y []session) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		if x[i].ID != y[i].ID || x[i].Kind != y[i].Kind {
+			return false
+		}
+	}
+	return true
+}
+
+// subj is one subject asked about.
+type subj struct {
+	name   string
+	kind   admincheck.Kind
+	sub    Subject
+	proc   Proc
+	sessID string // "" for the no-session subject
+}
+
+// attempt is one round of §3.2 step 3 and §6's before and after. again
+// says the sessions changed during it.
+func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditions) (ans checker.Answer, again bool) {
+	before, code := a.readSessions(b, uid)
+	if code != "" {
+		return notCheckedAnswer("", code), false
+	}
+	actions, err := b.EnumerateActions(a.ctx())
+	if err != nil || len(actions) == 0 {
+		code := checker.CodePolkitActions
+		switch {
+		case a.ctx().Err() != nil:
+			code = checker.CodeBudget
+		case errors.Is(err, ErrBadReply):
+			code = checker.CodePolkitReply
+		}
+		return notCheckedAnswer("", code), false
+	}
+	// An action id is carried in a polkit_grant code: one that is not valid
+	// text (UTF-8, no NUL, bounded) makes the whole pass not checked, never
+	// clear, whatever the bus layer let through.
+	for id := range actions {
+		if !okString(id) {
+			return notCheckedAnswer("", checker.CodePolkitReply), false
+		}
+	}
+
+	var codes codeSet
+	var subs []*subj
+	defer func() {
+		for _, s := range subs {
+			if s.sub.Pidfd != nil {
+				s.sub.Pidfd.Close()
+			}
+		}
+	}()
+	for _, s := range before {
+		// Never the session's leader (§11.4): a tty session's is login,
+		// running as root.
+		leader, err := b.SessionLeader(a.ctx(), Session{ID: s.ID, Path: s.Path})
+		if errors.Is(err, ErrNoSuchSession) {
+			return checker.Answer{}, true // it ended since the list
+		}
+		if err != nil {
+			return notCheckedAnswer("", a.logindCode(err)), false
+		}
+		p, err := a.Host.SessionProcess(a.ctx(), uid, s.ID, int(leader))
+		if err != nil {
+			code := checker.CodeSessionProcess
+			if a.ctx().Err() != nil {
+				code = checker.CodeBudget
+			}
+			codes.add(code)
+			continue
+		}
+		sb := &subj{name: "session " + s.ID, kind: s.Kind, proc: p, sessID: s.ID,
+			sub: Subject{PID: p.PID, Start: p.Start, UID: uid}}
+		if !a.pidfd(sb, ver, &codes) {
+			continue
+		}
+		subs = append(subs, sb)
+	}
+	// The no-session subject (§11.5): always asked, and with no session of
+	// the member's the only one.
+	ready := min(readyBound, a.left())
+	var w Waiter
+	if ready > 0 {
+		w, err = a.Host.StartWaiter(uid, ready)
+	} else {
+		err = context.DeadlineExceeded
+	}
+	waiterAt := -1
+	if err != nil {
+		codes.add(checker.CodeNoSessionSubj)
+	} else {
+		defer w.Close()
+		p := w.Proc()
+		sb := &subj{name: "no session", kind: admincheck.NoSession, proc: p,
+			sub: Subject{PID: p.PID, Start: p.Start, UID: uid}}
+		if a.pidfd(sb, ver, &codes) {
+			subs = append(subs, sb)
+			waiterAt = len(subs) - 1
+		}
+	}
+
+	answers, qcodes := a.question(b, actions, subs)
+	for _, c := range qcodes {
+		codes.add(c)
+	}
+	if a.Between != nil {
+		a.Between()
+	}
+	// The waiting child must still be the process asked about, in the
+	// checker's own cgroup; if it died, was killed or was moved, its answers are discarded (the others stand).
+	if w != nil && waiterAt >= 0 && (!w.Alive() || !w.Placed()) {
+		codes.add(checker.CodeNoSessionSubj)
+		if subs[waiterAt].sub.Pidfd != nil {
+			subs[waiterAt].sub.Pidfd.Close()
+		}
+		subs = append(subs[:waiterAt:waiterAt], subs[waiterAt+1:]...)
+		answers = append(answers[:waiterAt:waiterAt], answers[waiterAt+1:]...)
+	}
+	after, code := a.readSessions(b, uid)
+	if code != "" {
+		return notCheckedAnswer("", code), false
+	}
+	if !sameSessions(before, after) {
+		return checker.Answer{}, true
+	}
+	for _, s := range subs {
+		if s.sessID != "" && !a.Host.InSession(s.proc, uid, s.sessID) {
+			return checker.Answer{}, true // another process, or none, for that session now
+		}
+	}
+	return a.judge(actions, subs, answers, conds, &codes), false
+}
+
+// readyBound is the longest the checker waits for its child to say it is
+// ready, within what is left of the budget.
+const readyBound = 2 * time.Second
+
+// pidfd gives the subject its pidfd from polkit 124 on: a pidfd that can't
+// be made or sent is "could not check polkit", with no fallback. On 122 and
+// 123 the subject is sent by pid, start time and uid.
+func (a *BusAsker) pidfd(s *subj, ver int, codes *codeSet) bool {
+	if ver < PidfdPolkit {
+		return true
+	}
+	f, err := a.Host.OpenPidfd(s.proc)
+	if err != nil {
+		codes.add(checker.CodePolkitPidfd)
+		return false
+	}
+	s.sub.Pidfd = f
+	return true
+}
+
+// codeSet is the not-checked codes, without repeats, in the order added.
+type codeSet struct{ l []string }
+
+func (c *codeSet) add(s string) {
+	for _, x := range c.l {
+		if x == s {
+			return
+		}
+	}
+	c.l = append(c.l, s)
+}
+
+// question asks CheckAuthorization, flags 0 (no user interaction) and no
+// cancellation id, for each subject and each action, a few at once. An
+// error for an action polkit lists is "could not check polkit".
+func (a *BusAsker) question(b Bus, actions map[string]admincheck.Action, subs []*subj) ([][]admincheck.Answer, []string) {
+	ids := make([]string, 0, len(actions))
+	for id := range actions {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([][]admincheck.Answer, len(subs))
+	for i := range out {
+		out[i] = make([]admincheck.Answer, len(ids))
+	}
+	par := a.Parallel
+	if par <= 0 {
+		par = 8
+	}
+	type job struct{ si, ai int }
+	jobs := make(chan job)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var codes codeSet
+	for w := 0; w < par; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				s, id := subs[j.si], ids[j.ai]
+				ans := admincheck.Answer{Action: id, Kind: s.kind, Subject: s.name}
+				r, err := b.CheckAuthorization(a.ctx(), s.sub, id)
+				if err != nil {
+					ans.Err = "no answer"
+					mu.Lock()
+					switch {
+					case a.ctx().Err() != nil:
+						codes.add(checker.CodeBudget)
+					case errors.Is(err, ErrBadReply):
+						codes.add(checker.CodePolkitReply)
+					default:
+						codes.add(checker.CodePolkitCheck)
+					}
+					mu.Unlock()
+				} else {
+					ans.Authorized, ans.Challenge, ans.Temporary = r.Authorized, r.Challenge, r.Temporary
+				}
+				out[j.si][j.ai] = ans
+			}
+		}()
+	}
+	for si := range subs {
+		for ai := range ids {
+			jobs <- job{si, ai}
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return out, codes.l
+}
+
+// judge applies §11.4 to the answers and maps the verdicts to the result:
+// a refusal makes the member an administrator (as the member's own part
+// decides first, §11.1), else anything not checked makes it not checked,
+// else it is clear.
+func (a *BusAsker) judge(actions map[string]admincheck.Action, subs []*subj, answers [][]admincheck.Answer, conds admincheck.Conditions, codes *codeSet) checker.Answer {
+	// The kind of each subject is the one logind gave; the answers never
+	// say it (§11.4: "the checker works the kind out from logind only").
+	var all []admincheck.Answer
+	for i := range subs {
+		all = append(all, answers[i]...)
+	}
+	reasons := map[string]bool{}
+	unchecked := false
+	for _, v := range admincheck.Judge(actions, all, conds) {
+		switch v.Result {
+		case admincheck.Refuse:
+			reasons[checker.ReasonGrant+":"+admincheck.Name(tail(v.Action, 40))] = true
+		case admincheck.NotChecked:
+			unchecked = true
+		}
+	}
+	if len(reasons) > 0 {
+		l := make([]string, 0, len(reasons))
+		for r := range reasons {
+			l = append(l, r)
+		}
+		sort.Strings(l)
+		if len(l) > 32 {
+			l = l[:32]
+		}
+		return checker.Answer{Result: checker.ResultAdmin, Reasons: l}
+	}
+	if unchecked && len(codes.l) == 0 {
+		codes.add(checker.CodePolkitCheck)
+	}
+	if len(codes.l) > 0 {
+		return checker.Answer{Result: checker.ResultNotChecked, NotChecked: codes.l}
+	}
+	return checker.Answer{Result: checker.ResultClear}
+}
+
+// tail is the last n bytes of s.
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}

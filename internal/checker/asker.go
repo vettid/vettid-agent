@@ -1,0 +1,57 @@
+package checker
+
+import "context"
+
+// What the pass asks of its asker (AGENT-LINUX-CHECKER §3.2 step 3).
+
+// Answer is what the asker says for the whole pass (§3.2 step 3): the same
+// for every request, since all are for the same member.
+type Answer struct {
+	Result     string
+	Reasons    []string
+	NotChecked []string
+	Polkit     string
+}
+
+// Asker asks logind and polkitd about the member of the uid (§6); the
+// pass reads the uid once. The package busask has the production one.
+//
+// Ask is given a context whose deadline is the rest of the pass's budget on
+// CLOCK_BOOTTIME (as a duration from the call); an asker that takes longer
+// is answered not checked by the pass whatever it says.
+type Asker interface {
+	Ask(ctx context.Context, uid uint32) Answer
+}
+
+// NoBusAsker answers "not checked" with one fixed code, as part C1 did: no
+// bus question is made. It stays for builds and tests with no bus.
+type NoBusAsker struct{}
+
+// Ask answers not checked.
+func (NoBusAsker) Ask(context.Context, uint32) Answer {
+	return Answer{Result: ResultNotChecked, NotChecked: []string{CodeNoBus}}
+}
+
+// IdentityState says what a read of polkitd's identity found.
+type IdentityState int
+
+const (
+	// IdentityNoRoute: there is no polkit route (no service unit, no
+	// polkitd program, the name neither on the bus nor activatable): there
+	// is no polkitd and so no identity, and it is as good as known (§11.4).
+	// It is the zero value, what a PolkitStart with no state gives for
+	// "unknown".
+	IdentityNoRoute IdentityState = iota
+	// IdentityKnown: the pid and start time were read.
+	IdentityKnown
+	// IdentityUnreadable: polkit has a route, or that can't be told, and
+	// the identity could not be read. Two such reads are not "the same
+	// polkitd": the pass is not checked (chosen; not in the spec).
+	IdentityUnreadable
+)
+
+// StatePolkit is what a PolkitStart can also be: one that tells a proven "no polkit route"
+// from an identity that could not be read.
+type StatePolkit interface {
+	IdentityState() (pid int, start int64, st IdentityState)
+}
