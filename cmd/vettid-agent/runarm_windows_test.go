@@ -300,3 +300,43 @@ func TestRunStdinStopAtTheCallsEnd(t *testing.T) {
 		})
 	}
 }
+
+// TestArmRunSecondPanicGivesBack: a panic in arming whose cleanup panics
+// again (here, clearing the attempt mark) still gives back the count of
+// runs and the hold, so the service's stop does not hang on them.
+func TestArmRunSecondPanicGivesBack(t *testing.T) {
+	f := newRunFixture(t)
+	origEnd := endAttempt
+	t.Cleanup(func() { armHook, endAttempt = nil, origEnd })
+	armHook = func(*runstart.Spec) {
+		endAttempt = func(*runslots.Passwords, string, int) error { panic("a test panic in the cleanup") }
+		panic("a test panic")
+	}
+	rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserve: %+v", o)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("no panic went on to the caller")
+			}
+		}()
+		f.ss.armRun(f.h, rr, nil, nil, runSecret{way: runstart.WayEnv, name: "TOKEN", value: []byte("S3cret-env")}, o)
+	}()
+	endAttempt = origEnd
+	done := make(chan struct{})
+	go func() { f.ss.runs.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the count of runs was not given back")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for holds, _ := f.h.now(); holds != 0; holds, _ = f.h.now() {
+		if time.Now().After(deadline) {
+			t.Fatalf("holds %d, want 0", holds)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

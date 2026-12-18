@@ -780,8 +780,9 @@ func (ss *serviceSlots) releaseRun(h holder, rr reservedRun) error {
 //
 // A panic inside it (armGuard) gives back what reserveRun took for the
 // run, the count of ss.runs and the hold, unless its refusal already
-// had, closes the program, clears the runner's password and removes a
-// secret file written; the lease is left taken (what the run left is
+// had, closes the program, clears the runner's password (runSpec opens
+// it last, so a panic before arm has it leaves none open), removes a
+// secret file written and the logon attempt mark it began; the lease is left taken (what the run left is
 // not known: the service's next start tidies the slot). The panic then
 // goes on to the caller.
 func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (pr preparedRun, _ runOutcome, ok bool) {
@@ -810,6 +811,15 @@ type armGuard struct {
 // abandonArming is armRun's cleanup when arm did not return (a panic):
 // see armRun.
 func (ss *serviceSlots) abandonArming(h holder, rr reservedRun, g *armGuard) {
+	// Given back however the rest goes: a second panic in the file work
+	// below must not keep the count (ss.runs.Wait would hang) or the hold.
+	defer func() {
+		if !g.gaveBack {
+			g.gaveBack = true
+			ss.runs.Done()
+			time.AfterFunc(answerKept, h.Release)
+		}
+	}()
 	clear(g.password)
 	if g.secret {
 		if err := rr.lease.Folders.RemoveSecret(); err != nil {
@@ -823,11 +833,6 @@ func (ss *serviceSlots) abandonArming(h holder, rr reservedRun, g *armGuard) {
 		if err := ss.endChecked(rr.gen, rr.lease.Slot(), ""); err != nil {
 			ss.log.Warn("an interrupted run's logon attempt mark could not be cleared", "slot", rr.lease.Slot(), "err", err)
 		}
-	}
-	if !g.gaveBack {
-		g.gaveBack = true
-		ss.runs.Done()
-		time.AfterFunc(answerKept, h.Release)
 	}
 	ss.log.Error("a run was interrupted while it was armed; its slot stays taken until the service's next start", "slot", rr.lease.Slot())
 }
@@ -980,6 +985,14 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 		return runstart.Spec{}, true, fmt.Errorf("its logon attempt cannot be recorded, so it is not tried: %w", err)
 	}
 	*marked = true
+	f := lease.Folders
+	env := serviceRunEnv(f.Path, os.Getenv("SystemRoot"), os.Getenv("SystemDrive"), ss.run)
+	cmd := []string{windows.EscapeArg(program)}
+	for _, a := range args {
+		cmd = append(cmd, windows.EscapeArg(a))
+	}
+	// The password is opened last, and returned at once: nothing between
+	// can panic with it open and out of the caller's reach.
 	pw, err := sealed.Open(slot)
 	if err != nil {
 		// No logon was made: the mark goes (or says why it stays).
@@ -988,12 +1001,6 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 			return runstart.Spec{}, true, why
 		}
 		return runstart.Spec{}, true, err
-	}
-	f := lease.Folders
-	env := serviceRunEnv(f.Path, os.Getenv("SystemRoot"), os.Getenv("SystemDrive"), ss.run)
-	cmd := []string{windows.EscapeArg(program)}
-	for _, a := range args {
-		cmd = append(cmd, windows.EscapeArg(a))
 	}
 	return runstart.Spec{
 		Slot: slot, RunnerName: name, RunnerSID: sid.String(), Password: pw, ServiceSID: ss.service,
