@@ -328,6 +328,8 @@ func (r *Run) RemoveSecret() error {
 	}
 	if wipe {
 		werr = overwriteOpen(f)
+	} else if _, perr := entryCheck(f); isHardLink(perr) {
+		werr = errors.Join(werr, errHardLinked(perr))
 	}
 	err = deleteHandle(f)
 	windows.CloseHandle(f)
@@ -713,7 +715,7 @@ func plainEntry(h windows.Handle) (dir bool, err error) {
 		return false, errors.New("an entry's kind reads two ways")
 	}
 	if !dir && si.NumberOfLinks != 1 {
-		return false, notPlainError(fmt.Sprintf("a file has %d names (a hard link)", si.NumberOfLinks))
+		return false, hardLinkError(si.NumberOfLinks)
 	}
 	return dir, nil
 }
@@ -725,11 +727,27 @@ type notPlainError string
 
 func (e notPlainError) Error() string { return string(e) }
 
+// hardLinkError is plainEntry's answer for a file with more than one
+// name (a hard link): the number of names.
+type hardLinkError uint32
+
+func (e hardLinkError) Error() string {
+	return fmt.Sprintf("a file has %d names (a hard link)", uint32(e))
+}
+
 // isNotPlain says err is plainEntry's finding that the entry is not
 // plain, not a failed read.
 func isNotPlain(err error) bool {
 	var e notPlainError
-	return errors.As(err, &e)
+	var l hardLinkError
+	return errors.As(err, &e) || errors.As(err, &l)
+}
+
+// isHardLink says err is plainEntry's finding that the entry is a file
+// with more than one name.
+func isHardLink(err error) bool {
+	var l hardLinkError
+	return errors.As(err, &l)
 }
 
 // ntCreate opens or makes name relative to the folder handle root (the
