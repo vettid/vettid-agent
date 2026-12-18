@@ -303,7 +303,7 @@ func TestRunnerReach(t *testing.T) {
 		}
 		// A second name for the secret's file, in a folder the run may
 		// write. CreateHardLink opens the file with FILE_WRITE_ATTRIBUTES,
-		// which the runner does not hold, so it is refused.
+		// which the runner does not hold; measured refused.
 		link := filepath.Join(r.Path(Work), "secret-link.txt")
 		if err := as(t, tok, func() error { return os.Link(secretPath, link) }); !denied(err) {
 			t.Errorf("CreateHardLink to the secret's file, made in work: %v", err)
