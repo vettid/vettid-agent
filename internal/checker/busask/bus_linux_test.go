@@ -395,3 +395,44 @@ func TestVanishedObjects(t *testing.T) {
 		t.Error("nil")
 	}
 }
+
+// Every malformed row or body is refused, each in its own way: the number of
+// fields, the type of each field, the body's shape.
+func TestDecodeActionsMalformedRows(t *testing.T) {
+	u := uint32(1)
+	row := func() []any {
+		return []any{"org.x", "d", "m", "v", "u", "i", u, u, u, map[string]string{}}
+	}
+	rows := func(r ...[]any) []any { return []any{r} }
+	if _, err := decodeActions(rows(row())); err != nil {
+		t.Fatalf("the control: %v", err)
+	}
+	with := func(i int, v any) []any { r := row(); r[i] = v; return r }
+	bad := map[string][]any{
+		"no body":          nil,
+		"two bodies":       {[][]any{row()}, [][]any{row()}},
+		"not rows":         {"x"},
+		"nine fields":      rows(row()[:9]),
+		"eleven fields":    rows(append(row(), "extra")),
+		"an empty row":     rows([]any{}),
+		"a nil row":        rows(nil),
+		"good then short":  rows(row(), row()[:9]),
+		"good then 11":     rows(row(), append(row(), u)),
+		"good then a type": rows(row(), with(6, "1")),
+	}
+	for i := 0; i < 6; i++ {
+		bad[fmt.Sprint("string field ", i, " is a number")] = rows(with(i, u))
+	}
+	for i := 6; i < 9; i++ {
+		bad[fmt.Sprint("default ", i, " is a string")] = rows(with(i, "2"))
+		bad[fmt.Sprint("default ", i, " is an int32")] = rows(with(i, int32(2)))
+		bad[fmt.Sprint("default ", i, " is unknown")] = rows(with(i, uint32(6)))
+	}
+	bad["annotations are a{sv}"] = rows(with(9, map[string]dbus.Variant{}))
+	bad["annotations are nil"] = rows(with(9, nil))
+	for name, body := range bad {
+		if got, err := decodeActions(body); !errors.Is(err, ErrBadReply) {
+			t.Errorf("%s: %v %v", name, got, err)
+		}
+	}
+}

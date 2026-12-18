@@ -10,7 +10,17 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/checker"
 )
+
+// The waiting program outlives the whole pass, so it can't end on its own
+// while it is asked about.
+func TestWaitBoundOutlivesThePass(t *testing.T) {
+	if WaitBound <= time.Duration(checker.DefaultBudget) {
+		t.Errorf("WaitBound %v, budget %v", WaitBound, time.Duration(checker.DefaultBudget))
+	}
+}
 
 func TestCgroupSession(t *testing.T) {
 	for cg, want := range map[string]string{
@@ -133,5 +143,94 @@ func TestOpenPidfdConfirmsTheProcess(t *testing.T) {
 func TestStartWaiterRefusesRoot(t *testing.T) {
 	if _, err := NewHost().StartWaiter(0, time.Second); err == nil {
 		t.Error("the waiting program as root")
+	}
+}
+
+// waiterFS is a /proc with the waiting child as pid 40 and the checker as
+// "self"; each part is replaced to make one thing wrong.
+type waiterFS struct {
+	uids, nnp, capEff, capBnd string
+	childCgroup, selfCgroup   string
+	exeIsOther                bool
+}
+
+func goodWaiterFS() waiterFS {
+	return waiterFS{uids: "1000\t1000\t1000\t1000", nnp: "1", capEff: "0000000000000000", capBnd: "000001ffffffffff",
+		childCgroup: "0::/system.slice/vettid-checker.service\n", selfCgroup: "0::/system.slice/vettid-checker.service\n"}
+}
+
+func (w waiterFS) host(t *testing.T) *SysHost {
+	t.Helper()
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	other := filepath.Join(root, "other")
+	for _, f := range []string{bin, other} {
+		if err := os.WriteFile(f, []byte(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status := "Name:\tx\nUid:\t" + w.uids + "\nGid:\t1\t1\t1\t1\n"
+	if w.nnp != "" {
+		status += "NoNewPrivs:\t" + w.nnp + "\n"
+	}
+	status += "CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t" + w.capEff +
+		"\nCapBnd:\t" + w.capBnd + "\nCapAmb:\t0000000000000000\n"
+	for dir, files := range map[string]map[string]string{"40": {"status": status, "cgroup": w.childCgroup}, "self": {"cgroup": w.selfCgroup}} {
+		d := filepath.Join(root, dir)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for n, c := range files {
+			if err := os.WriteFile(filepath.Join(d, n), []byte(c), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		target := bin
+		if dir == "40" && w.exeIsOther {
+			target = other
+		}
+		if err := os.Symlink(target, filepath.Join(d, "exe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &SysHost{Proc: root}
+}
+
+func TestWaiterOK(t *testing.T) {
+	if !goodWaiterFS().host(t).waiterOK(40, 1000) {
+		t.Fatal("the control child is refused")
+	}
+	for name, f := range map[string]func(*waiterFS){
+		"NoNewPrivs 0":       func(w *waiterFS) { w.nnp = "0" },
+		"NoNewPrivs missing": func(w *waiterFS) { w.nnp = "" },
+		"a capability":       func(w *waiterFS) { w.capEff = "0000000000000001" },
+		"another uid":        func(w *waiterFS) { w.uids = "1000\t1000\t0\t1000" },
+		"another program":    func(w *waiterFS) { w.exeIsOther = true },
+		"in a session":       func(w *waiterFS) { w.childCgroup = "0::/user.slice/user-1000.slice/session-3.scope\n" },
+		"in the user manager": func(w *waiterFS) {
+			w.childCgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n"
+		},
+		"in another cgroup":      func(w *waiterFS) { w.childCgroup = "0::/system.slice/other.service\n" },
+		"in a deeper cgroup":     func(w *waiterFS) { w.childCgroup = "0::/system.slice/vettid-checker.service/sub\n" },
+		"the child has no 0:: ":  func(w *waiterFS) { w.childCgroup = "1:name=systemd:/x\n" },
+		"neither has a 0:: line": func(w *waiterFS) { w.childCgroup, w.selfCgroup = "1:name=systemd:/x\n", "1:name=systemd:/x\n" },
+	} {
+		w := goodWaiterFS()
+		f(&w)
+		if w.host(t).waiterOK(40, 1000) {
+			t.Errorf("%s: the child is accepted", name)
+		}
+	}
+	// the child's cgroup read later, as Placed does it
+	h := goodWaiterFS().host(t)
+	cw := &childWaiter{h: h, proc: Proc{PID: 40}}
+	if !cw.Placed() {
+		t.Error("Placed: the control")
+	}
+	if err := os.WriteFile(filepath.Join(h.Proc, "40", "cgroup"), []byte("0::/user.slice/user-1000.slice/user@1000.service/x.scope\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cw.Placed() {
+		t.Error("Placed: the child was moved")
 	}
 }

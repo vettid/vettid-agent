@@ -20,14 +20,16 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // WaitArgs is the checker's own program's arguments in the mode that only
 // waits (the no-session subject, §11.5); the flag is not documented.
 var WaitArgs = []string{"checker", "--wait"}
 
-// WaitBound is how long the waiting program lives if nobody kills it.
-const WaitBound = 10 * time.Second
+// WaitBound is how long the waiting program lives if nobody kills it: past
+// the whole pass, so it can't end on its own while it is asked about.
+const WaitBound = time.Duration(checker.DefaultBudget) + 5*time.Second
 
 // SysHost is the production Host.
 type SysHost struct {
@@ -263,6 +265,12 @@ func (w *childWaiter) Alive() bool {
 	return s != 0 && s != 'Z' && s != 'X' && admincheck.StatStartTime(b) == w.proc.Start
 }
 
+// Placed: the child is still in the checker's own cgroup. A member can ask
+// systemd, with the child's pid, to move it into its user manager or a
+// session scope, which polkit would then judge as a session's (chosen; not
+// in the spec).
+func (w *childWaiter) Placed() bool { return w.h.inOwnCgroup(w.proc.PID) }
+
 func (w *childWaiter) Proc() Proc { return w.proc }
 func (w *childWaiter) Close() {
 	_ = w.p.Kill()
@@ -271,10 +279,11 @@ func (w *childWaiter) Close() {
 
 // StartWaiter forks the checker's own program as the member (§11.5): the
 // member's database groups (getgrouplist), its gid and uid, no capabilities,
-// in no session (the checker's own service is in none), in a mode that only
+// in no session (the checker's own service is in none), in the checker's own cgroup, in a mode that only
 // waits; it sets NoNewPrivs itself and says when it has. The pid is then
 // confirmed here: the member's four uids, NoNewPrivs 1, no capabilities, the
-// very file of the checker's program, and in no session. Close kills it and
+// very file of the checker's program, in no session and in the checker's own
+// cgroup. Close kills it and
 // reaps it, and the child also ends after WaitBound and when the checker
 // dies.
 func (h *SysHost) StartWaiter(uid uint32, ready time.Duration) (Waiter, error) {
@@ -319,6 +328,32 @@ func (h *SysHost) StartWaiter(uid uint32, ready time.Duration) (Waiter, error) {
 	return &childWaiter{h: h, p: cmd.Process, proc: Proc{PID: pid, Start: start}}, nil
 }
 
+// cgroupPath is the unified hierarchy's line of a /proc/<pid>/cgroup, the
+// "0::" one; "" if there is none.
+func cgroupPath(cg string) string {
+	for _, line := range strings.Split(cg, "\n") {
+		if p, ok := strings.CutPrefix(line, "0::"); ok {
+			return p
+		}
+	}
+	return ""
+}
+
+// inOwnCgroup says the process is in the very cgroup the checker is in. Not
+// knowing either is "no".
+func (h *SysHost) inOwnCgroup(pid int) bool {
+	mine, err := os.ReadFile(h.proc() + "/self/cgroup")
+	if err != nil {
+		return false
+	}
+	theirs, err := h.readProc(pid, "cgroup")
+	if err != nil {
+		return false
+	}
+	a, b := cgroupPath(string(mine)), cgroupPath(string(theirs))
+	return a != "" && a == b
+}
+
 // waiterOK confirms the child itself (§11.5).
 func (h *SysHost) waiterOK(pid int, uid uint32) bool {
 	stb, err := h.readProc(pid, "status")
@@ -342,6 +377,9 @@ func (h *SysHost) waiterOK(pid int, uid uint32) bool {
 	cg, err := h.readProc(pid, "cgroup")
 	if err != nil || cgroupSession(string(cg)) != "" {
 		return false // in a session: polkit would judge it by that one
+	}
+	if !h.inOwnCgroup(pid) {
+		return false // moved into a unit or scope of the member's
 	}
 	exe, err1 := os.Stat(fmt.Sprintf("%s/%d/exe", h.proc(), pid))
 	self, err2 := os.Stat(h.proc() + "/self/exe")

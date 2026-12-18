@@ -16,11 +16,13 @@ test:
 	$(GO) test -p 1 ./...
 
 # The release signature scripts (sign-release, verify-release,
-# verify-tag, verify-reproducible's reading of a signed SHA256SUMS), with
-# throwaway keys made for the run and a stub gh; no Go build, no network.
+# verify-tag, verify-reproducible's reading of a signed SHA256SUMS) and
+# check-release-guard, with throwaway keys made for the run and a stub gh;
+# no network (the guard builds small made-up trees with Go).
 release-sign-test:
 	scripts/test-release-signing
 	scripts/test-sign-release
+	scripts/test-release-guard
 
 # The exit tests of A2 and A3 (about 5 minutes on a running stack),
 # without the hold step.

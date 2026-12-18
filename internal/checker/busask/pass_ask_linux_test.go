@@ -29,7 +29,7 @@ func TestPassWithTheBusAskerAnswersClear(t *testing.T) {
 	id := e.request()
 	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || r.Result != checker.ResultClear || r.Polkit != "124" || len(r.Reasons) != 0 || len(r.NotChecked) != 0 {
+	if !ok || !clearHeld(r) || r.Polkit != "124" {
 		t.Errorf("%+v", r)
 	}
 	if e.clock.slept() != checker.Settle {
@@ -47,7 +47,7 @@ func TestPolkitStartFromTheBus(t *testing.T) {
 	h.ticks = uint64(e.clock.ns/TickNS) + 1
 	id := e.request()
 	checker.Run(e.cfg)
-	if r, ok := e.result(id); !ok || r.Result != checker.ResultClear || e.clock.slept() != 0 {
+	if r, ok := e.result(id); !ok || !clearHeld(r) || e.clock.slept() != 0 {
 		t.Errorf("(a): %+v slept %v", r, e.clock.sleeps)
 	}
 	// started in the same tick as first_seen, or before: not strictly after
@@ -74,7 +74,7 @@ func TestPolkitRestartedDuringThePass(t *testing.T) {
 	b.pids, b.pidCalls = []uint32{500, 500, 501}, 0
 	id := e.request()
 	checker.Run(e.cfg)
-	if r, ok := e.result(id); !ok || r.Result != checker.ResultClear {
+	if r, ok := e.result(id); !ok || !clearHeld(r) {
 		t.Errorf("%+v", r)
 	}
 	if b.listCalls < 4 {
@@ -122,7 +122,7 @@ func TestNoPolkitRouteIsClear(t *testing.T) {
 	id := e.request()
 	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || r.Result != checker.ResultClear || r.Polkit != "" {
+	if !ok || !clearHeld(r) || r.Polkit != "" {
 		t.Errorf("%+v", r)
 	}
 	if len(b.checkSeen) != 0 {
@@ -147,7 +147,7 @@ func TestPolkitAppearingDuringThePassIsAsked(t *testing.T) {
 	id := e.request()
 	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || n != 1 || r.Result != checker.ResultClear || r.Polkit != "124" {
+	if !ok || n != 1 || !clearHeld(r) || r.Polkit != "124" {
 		t.Errorf("flipped %d: %+v", n, r)
 	}
 }
@@ -166,4 +166,29 @@ func (f *flipBus) PolkitNames(c context.Context) (bool, bool, error) {
 		f.flip()
 	}
 	return f.fakeBus.PolkitNames(c)
+}
+
+// With polkit's route there and its identity unreadable (the owner's pid
+// can't be read, though the questions themselves are answered), the pass is
+// not checked, never clear; with no route at all, no identity is by design.
+func TestUnreadableIdentityIsNotCheckedWithTheBusAsker(t *testing.T) {
+	e, b, h, _ := askEnv(t)
+	h.ticks = 5000
+	b.pidErr = ErrNoOwner // BackendVersion is answered; the owner's pid is not
+	id := e.request()
+	checker.Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || r.Result != checker.ResultNotChecked || !slices.Equal(r.NotChecked, []string{checker.CodePolkitIdentity}) || r.Polkit != "124" {
+		t.Errorf("%+v", r)
+	}
+	// a grant is still admin
+	e, b, h, _ = askEnv(t)
+	h.ticks = 5000
+	b.pidErr = ErrNoOwner
+	b.check = func(Subject, string) (CheckReply, error) { return CheckReply{Authorized: true}, nil }
+	id = e.request()
+	checker.Run(e.cfg)
+	if r, ok := e.result(id); !ok || r.Result != checker.ResultAdmin {
+		t.Errorf("%+v", r)
+	}
 }

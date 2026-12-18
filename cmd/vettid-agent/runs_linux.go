@@ -237,15 +237,16 @@ func (lr *linuxRuns) notCheckedText() string {
 // the checker's own failures (a busy, slow or unusable checker) or the
 // hidden-path check's ("hidden:...", AGENT-LINUX-CHECKER §8: a retry in a
 // minute would change nothing, the next helper is fresh), and which one
-// counts for the text. "checker:no_bus" is not one: it is the build's
-// answer, and it waits like any other check that could not be completed.
+// counts for the text. The build's own holds are not (no_bus, and
+// groups_unchecked until the checker scans the groups): they wait like any
+// other check that could not be completed, and say it is not available.
 func checkerFailure(reasons []string) (string, bool) {
 	if len(reasons) == 0 {
 		return "", false
 	}
 	first := ""
 	for _, r := range reasons {
-		if !(strings.HasPrefix(r, "checker:") || strings.HasPrefix(r, "hidden:")) || r == checker.CodeNoBus {
+		if !(strings.HasPrefix(r, "checker:") || strings.HasPrefix(r, "hidden:")) || buildHold(r) {
 			return "", false
 		}
 		if first == "" || r == checker.CodeTimeouts {
@@ -253,6 +254,19 @@ func checkerFailure(reasons []string) (string, bool) {
 		}
 	}
 	return first, true
+}
+
+// buildHold says the reason is one this build holds a check for until a part
+// of it lands: the policy checker's (external:polkit, external:policycheck)
+// and the checker's own (no_bus, groups_unchecked). Waiting a minute changes
+// nothing about those, so the text says the check is not available.
+func buildHold(r string) bool {
+	switch r {
+	case admincheck.NExternal + ":polkit", admincheck.NExternal + ":" + admincheck.NPolicyCheck,
+		checker.CodeNoBus, checker.CodeGroupsUnchecked:
+		return true
+	}
+	return false
 }
 
 // Texts for the checker's other codes (NEW; chosen; not in the spec).
@@ -352,7 +366,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 			lr.notCheckedAt, lr.noChecker, lr.checkerCode = time.Time{}, false, code
 		} else {
 			lr.notCheckedAt = lr.now()
-			lr.noChecker = slices.Contains(m.Reasons, admincheck.NExternal+":polkit") || slices.Contains(m.Reasons, checker.CodeNoBus)
+			lr.noChecker = slices.ContainsFunc(m.Reasons, buildHold)
 			lr.checkerCode = ""
 		}
 		if len(svc) > 0 {
@@ -454,8 +468,9 @@ func (lr *linuxRuns) signalChecked() {
 
 // adminWait bounds the wait for the helper's answer to a `check`: the
 // no-bus checks' own bound, the helper's wait for the checker's result
-// (AGENT-LINUX-CHECKER §4), and a margin of 5 s for the folder walks, the
-// polling and the connection (chosen; not in the spec). It is the only
+// (AGENT-LINUX-CHECKER §4; 22 s, raised from 5 s with the checker's budget
+// of 20 s), and a margin of 5 s for the folder walks, the polling and the
+// connection (chosen; not in the spec). It is 10 + 22 + 5 = 37 s, the only
 // connector wait on an admin answer. The helper's hidden-path check runs
 // beside the no-bus checks, in the same bound.
 const adminWait = admincheck.Overall + runhelper.ResultWait + 5*time.Second

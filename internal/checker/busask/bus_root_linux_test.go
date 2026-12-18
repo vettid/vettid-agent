@@ -65,10 +65,17 @@ func testMember(t *testing.T) *user.User {
 // (the caller then returns). Already in no session, it runs in place.
 func inUnit(t *testing.T) bool {
 	t.Helper()
+	return inUnitWith(t, "NoNewPrivileges=yes")
+}
+
+// inUnitWith is inUnit with the unit's one property given: a test of what
+// the waiting child sets for itself runs where the checker has not set it.
+func inUnitWith(t *testing.T, prop string) bool {
+	t.Helper()
 	if os.Getenv("VETTID_TEST_CHECKER_IN_UNIT") == "1" {
 		return false
 	}
-	args := []string{"--pipe", "--wait", "--collect", "--quiet", "-p", "NoNewPrivileges=yes",
+	args := []string{"--pipe", "--wait", "--collect", "--quiet", "-p", prop,
 		"-E", "VETTID_TEST_CHECKER_IN_UNIT=1", "-E", "VETTID_TEST_LINUX_ROOT=1",
 		"-E", "VETTID_TEST_CHECKER_MEMBER=" + os.Getenv("VETTID_TEST_CHECKER_MEMBER"),
 		"-E", "VETTID_TEST_CHECKER_TIMING=" + os.Getenv("VETTID_TEST_CHECKER_TIMING"),
@@ -329,7 +336,7 @@ const DefaultBudgetDuration = time.Duration(checker.DefaultBudget)
 
 // The whole pass, many times, with the member in a session: the time of
 // each (the bus connection, the digest, both session reads, the subjects,
-// the fork and every CheckAuthorization) against the 4 seconds of §4.
+// the fork and every CheckAuthorization) against the 20 seconds of §4 (budget raised to 20 s).
 func TestRootPassTiming(t *testing.T) {
 	u := testMember(t)
 	if os.Getenv("VETTID_TEST_CHECKER_TIMING") != "1" {
@@ -364,7 +371,7 @@ func TestRootPassTiming(t *testing.T) {
 	var ds []time.Duration
 	for i := 0; i < 20; i++ {
 		d, r := run()
-		if r.Result != checker.ResultClear {
+		if !clearHeld(r) {
 			t.Fatalf("pass %d: %+v", i, r)
 		}
 		ds = append(ds, d)
@@ -616,6 +623,29 @@ func TestRootWaiterProcess(t *testing.T) {
 	}
 }
 
+// The waiting child sets NoNewPrivs itself: started by a checker that has
+// not (a unit without NoNewPrivileges), it still has it, and the checker
+// confirms it. (Under the checker's own unit it would be inherited.)
+func TestRootWaiterSetsNoNewPrivsItself(t *testing.T) {
+	u := testMember(t)
+	if inUnitWith(t, "NoNewPrivileges=no") {
+		return
+	}
+	st, _ := os.ReadFile("/proc/self/status")
+	if nnp, _ := admincheck.StatusNoNewPrivs(string(st)); nnp {
+		t.Fatal("the test's own process has NoNewPrivs: the child would only inherit it")
+	}
+	w, err := NewHost().StartWaiter(uidOf(t, u), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	cst, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", w.Proc().PID))
+	if nnp, found := admincheck.StatusNoNewPrivs(string(cst)); !nnp || !found {
+		t.Error("NoNewPrivs is not set in the child")
+	}
+}
+
 // A session on a seat, where one can be made: UserActive and the active and
 // inactive kinds meet the real logind. A headless VM may give none.
 func TestRootAskSeatSession(t *testing.T) {
@@ -672,6 +702,12 @@ func TestRootAskSeatSession(t *testing.T) {
 	}
 }
 
+// clearHeld says the pass's result is what a clear answer is until the groups
+// scan lands: not checked, with that one code.
+func clearHeld(r checker.Result) bool {
+	return r.Result == checker.ResultNotChecked && slices.Equal(r.NotChecked, []string{checker.CodeGroupsUnchecked}) && len(r.Reasons) == 0
+}
+
 type countAsker struct {
 	*BusAsker
 	n int
@@ -709,7 +745,7 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 	n, r := run(nil)
 	t.Logf("warm-up: %d asks %+v", n, r)
 	time.Sleep(2100 * time.Millisecond)
-	if n, r := run(nil); n != 1 || r.Result != checker.ResultClear {
+	if n, r := run(nil); n != 1 || !clearHeld(r) {
 		t.Fatalf("without a restart: %d asks, %+v", n, r)
 	}
 	restarted := false
@@ -723,7 +759,135 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 	if n < 2 {
 		t.Errorf("the pass was asked %d time: the restart did not discard the answers", n)
 	}
-	if r.Result != checker.ResultClear {
+	if !clearHeld(r) {
 		t.Errorf("%+v", r)
+	}
+}
+
+// The waiting child moved into another cgroup during the questions (what the
+// member can have systemd do to a process of its own, by pid): polkit would
+// judge it by that cgroup, so its answers are discarded and the pass is not
+// checked, never clear. Here root moves it, which the kernel allows for any
+// process; the member's own way through its service manager is not tried.
+func TestRootAskWaiterMovedDuringThePass(t *testing.T) {
+	u := testMember(t)
+	if inUnit(t) {
+		return
+	}
+	dir := fmt.Sprintf("/sys/fs/cgroup/vtfix-moved-%d", time.Now().UnixNano())
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Skipf("no cgroup to move the child to: %v", err)
+	}
+	var moved []int
+	t.Cleanup(func() {
+		for _, pid := range moved {
+			_ = unix.Kill(pid, unix.SIGKILL)
+		}
+		for i := 0; i < 50; i++ {
+			if os.Remove(dir) == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Errorf("the test's cgroup %s was not removed", dir)
+	})
+	a := realAsker(context.Background())
+	rb := recorded(a)
+	a.Between = func() {
+		for _, pid := range rb.asked() {
+			if cg, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid)); cgroupSession(string(cg)) != "" {
+				continue
+			}
+			if err := os.WriteFile(dir+"/cgroup.procs", []byte(strconv.Itoa(pid)), 0o644); err != nil {
+				t.Errorf("moving %d: %v", pid, err)
+				continue
+			}
+			moved = append(moved, pid)
+		}
+	}
+	defer a.Close()
+	got := a.Ask(a.Ctx, uidOf(t, u))
+	t.Logf("%+v moved %v", got, moved)
+	if len(moved) != 1 {
+		t.Fatalf("moved %v", moved)
+	}
+	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeNoSessionSubj}) {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A polkit rules file that grants the member something the stock defaults
+// don't (here a reboot, which the allowlist doesn't hold) makes the real
+// pass say admin, with that grant as the reason. The file is removed after,
+// and polkitd's reload is waited for both ways.
+func TestRootPassRuleGrantIsAdmin(t *testing.T) {
+	u := testMember(t)
+	if inUnit(t) {
+		return
+	}
+	if _, err := os.Stat("/etc/polkit-1"); err != nil {
+		t.Skip("no /etc/polkit-1 here")
+	}
+	if err := os.MkdirAll("/etc/polkit-1/rules.d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const rule = "/etc/polkit-1/rules.d/00-vettid-test.rules"
+	e := rootEnv(t)
+	e.cfg.Clock = nil
+	e.cfg.Inputs = checker.DefaultInputs()
+	uid := uidOf(t, u)
+	e.cfg.Member = func() (uint32, error) { return uid, nil }
+	e.cfg.Boot = checker.BootID
+	pass := func() checker.Result {
+		a := realAsker(context.Background())
+		e.cfg.Asker, e.cfg.Polkit = a, a
+		id := e.request()
+		checker.Run(e.cfg)
+		r, _ := e.result(id)
+		return r
+	}
+	// a warm-up, so the record of polkit's inputs exists
+	t.Logf("before: %+v", pass())
+	t.Cleanup(func() { _ = os.Remove(rule) })
+	body := `polkit.addRule(function(action, subject) {
+  if (subject.user == "` + u.Username + `" && action.id == "org.freedesktop.login1.reboot") {
+    return polkit.Result.YES;
+  }
+});
+`
+	if err := os.WriteFile(rule, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// polkitd reloads its rules on the change; the pass itself waits for
+	// the inputs to settle, and is tried again while polkitd is slower.
+	var r checker.Result
+	for try := 0; try < 6; try++ {
+		if r = pass(); r.Result == checker.ResultAdmin {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	t.Logf("with the rule: %+v", r)
+	found := false
+	for _, reason := range r.Reasons {
+		if strings.HasPrefix(reason, checker.ReasonGrant+":") && strings.Contains(reason, "reboot") {
+			found = true
+		}
+	}
+	if r.Result != checker.ResultAdmin || !found {
+		t.Errorf("a rule that grants the member a reboot: %+v", r)
+	}
+	// without the rule, it is no longer an admin once polkitd has reloaded
+	if err := os.Remove(rule); err != nil {
+		t.Fatal(err)
+	}
+	for try := 0; try < 8; try++ {
+		if r = pass(); r.Result != checker.ResultAdmin {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if r.Result == checker.ResultAdmin {
+		t.Errorf("still admin after the rule was removed: %+v", r)
 	}
 }

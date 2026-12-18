@@ -98,11 +98,13 @@ func (b *fakeBus) Close() { b.closed = true }
 type fakeWaiter struct {
 	p     Proc
 	alive *bool
+	moved *bool
 }
 
-func (w fakeWaiter) Proc() Proc  { return w.p }
-func (w fakeWaiter) Alive() bool { return w.alive == nil || *w.alive }
-func (w fakeWaiter) Close()      {}
+func (w fakeWaiter) Proc() Proc   { return w.p }
+func (w fakeWaiter) Alive() bool  { return w.alive == nil || *w.alive }
+func (w fakeWaiter) Placed() bool { return w.moved == nil || !*w.moved }
+func (w fakeWaiter) Close()       {}
 
 type fakeHost struct {
 	mu         sync.Mutex
@@ -121,6 +123,7 @@ type fakeHost struct {
 	started    int
 	leaders    []int
 	waiterUp   *bool // nil: alive; else the waiter's answer to Alive
+	waiterMove *bool // nil: in the checker's cgroup; else true: moved out of it
 	readyAsked time.Duration
 }
 
@@ -157,7 +160,7 @@ func (h *fakeHost) StartWaiter(_ uint32, ready time.Duration) (Waiter, error) {
 	if h.waiterErr != nil {
 		return nil, h.waiterErr
 	}
-	return fakeWaiter{h.waiterProc, h.waiterUp}, nil
+	return fakeWaiter{h.waiterProc, h.waiterUp, h.waiterMove}, nil
 }
 func (h *fakeHost) Conditions() (admincheck.Conditions, error) {
 	return h.conds, h.condsErr
@@ -522,6 +525,88 @@ func TestIdentity(t *testing.T) {
 	}
 }
 
+// A proven "no polkit route" is no identity by design (IdentityNoRoute); a
+// read that fails with a route, or with a doubt about the route, is
+// unreadable, and never the same as none.
+func TestIdentityStates(t *testing.T) {
+	state := func(b *fakeBus, h *fakeHost) checker.IdentityState {
+		_, _, st := asker(b, h).IdentityState()
+		return st
+	}
+	b, h := newBus(), newHost()
+	if st := state(b, h); st != checker.IdentityKnown {
+		t.Errorf("known: %v", st)
+	}
+	noRoute := func() (*fakeBus, *fakeHost) {
+		b, h := newBus(), newHost()
+		b.versionErr = errors.New("no such name")
+		return b, h
+	}
+	b, h = noRoute()
+	if st := state(b, h); st != checker.IdentityNoRoute {
+		t.Errorf("no route: %v", st)
+	}
+	for name, mod := range map[string]func(*fakeBus, *fakeHost){
+		"installed":            func(_ *fakeBus, h *fakeHost) { h.installed = true },
+		"owned on the bus":     func(b *fakeBus, _ *fakeHost) { b.has = true },
+		"activatable":          func(b *fakeBus, _ *fakeHost) { b.act = true },
+		"folders unreadable":   func(_ *fakeBus, h *fakeHost) { h.instErr = errors.New("x") },
+		"names unreadable":     func(b *fakeBus, _ *fakeHost) { b.namesErr = errors.New("x") },
+		"pid unreadable":       func(b *fakeBus, _ *fakeHost) { b.versionErr = nil; b.pidErr = ErrNoOwner },
+		"ticks unreadable":     func(b *fakeBus, h *fakeHost) { b.versionErr = nil; h.ticksErr = errors.New("x") },
+		"owner changed":        func(b *fakeBus, _ *fakeHost) { b.versionErr = nil; b.pids = []uint32{500, 501} },
+		"pid 0":                func(b *fakeBus, _ *fakeHost) { b.versionErr = nil; b.pids = []uint32{0} },
+		"installed, no answer": func(b *fakeBus, h *fakeHost) { h.installed = true; b.has = true },
+	} {
+		b, h := noRoute()
+		mod(b, h)
+		if st := state(b, h); st != checker.IdentityUnreadable {
+			t.Errorf("%s: %v", name, st)
+		}
+	}
+	// a bus that can't be opened
+	a := asker(newBus(), newHost())
+	a.Open = func(context.Context) (Bus, error) { return nil, errors.New("x") }
+	if _, _, st := a.IdentityState(); st != checker.IdentityUnreadable {
+		t.Errorf("no bus: %v", st)
+	}
+	// a pass's budget that ended is no proof of a missing route
+	b, h = noRoute()
+	a = asker(b, h)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a.Ctx = ctx
+	if _, _, st := a.IdentityState(); st == checker.IdentityNoRoute {
+		t.Errorf("an ended context: %v", st)
+	}
+}
+
+// stuckBus is a bus whose polkitd does not answer the version: the call waits
+// for its context.
+type stuckBus struct{ *fakeBus }
+
+func (stuckBus) BackendVersion(ctx context.Context) (string, error) {
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// A polkitd that does not answer must not hold the identity read for the
+// whole budget: it is unreadable after IdentityBound.
+func TestIdentityReadIsBounded(t *testing.T) {
+	b, h := newBus(), newHost()
+	h.installed = true
+	a := asker(b, h)
+	a.Open = func(context.Context) (Bus, error) { return stuckBus{b}, nil }
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a.Ctx = ctx
+	start := time.Now()
+	_, _, st := a.IdentityState()
+	if d := time.Since(start); st != checker.IdentityUnreadable || d < IdentityBound || d > IdentityBound+time.Second {
+		t.Errorf("%v after %v", st, d)
+	}
+}
+
 func TestPolkitAbsent(t *testing.T) {
 	noName := errors.New("ServiceUnknown")
 	for _, c := range []struct {
@@ -750,6 +835,72 @@ func TestWaiterThatDiesIsDiscarded(t *testing.T) {
 	a.Between = func() { up = false }
 	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
 		t.Errorf("%+v", got)
+	}
+}
+
+// The waiting child moved out of the checker's cgroup during the questions
+// (the member can ask systemd to put it into its user manager or a session
+// scope): its answers are discarded, whatever they said, and the result is
+// never clear.
+func TestWaiterThatIsMovedIsDiscarded(t *testing.T) {
+	b, h := newBus(), newHost()
+	moved := false
+	h.waiterMove = &moved
+	a := asker(b, h)
+	a.Between = func() { moved = true }
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeNoSessionSubj}) {
+		t.Errorf("a clear while the child was moved: %+v", got)
+	}
+	// the control: not moved, clear
+	b, h = newBus(), newHost()
+	moved = false
+	h.waiterMove = &moved
+	if got := asker(b, h).Ask(context.Background(), member); got.Result != checker.ResultClear {
+		t.Errorf("the control: %+v", got)
+	}
+	// a grant to a session subject is still an admin
+	b, h = newBus(), newHost()
+	moved = false
+	h.waiterMove = &moved
+	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "")}, nil }
+	h.procs = map[string]Proc{"2": {PID: 611, Start: 1}}
+	b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 611}, nil }
+	a = asker(b, h)
+	a.Between = func() { moved = true }
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A session whose kind changes during the questions (the user's state goes
+// from active to not) is a change of the sessions: the questions are asked
+// again, and not answered when it keeps changing.
+func TestSessionKindChangeIsAChange(t *testing.T) {
+	b, h := newBus(), newHost()
+	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "seat0")}, nil }
+	h.procs = map[string]Proc{"2": {PID: 611, Start: 1}}
+	b.userActive = true
+	a := asker(b, h)
+	a.Between = func() { b.userActive = !b.userActive }
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogindChanged}) {
+		t.Errorf("%+v", got)
+	}
+	// it settles after one change: asked again, then clear
+	b, h = newBus(), newHost()
+	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "seat0")}, nil }
+	h.procs = map[string]Proc{"2": {PID: 611, Start: 1}}
+	b.userActive = true
+	a = asker(b, h)
+	n := 0
+	a.Between = func() {
+		if n++; n == 1 {
+			b.userActive = false
+		}
+	}
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultClear || n != 2 {
+		t.Errorf("%d: %+v", n, got)
 	}
 }
 
