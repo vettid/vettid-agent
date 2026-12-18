@@ -687,3 +687,23 @@ func TestToolRunStartingThenRunning(t *testing.T) {
 		t.Errorf("at its end: %+v %v", o, err)
 	}
 }
+
+// TestToolRunKeepAfterClose: a run whose answer came before keep, kept
+// once the session has ended, is not kept: its answer is zeroed.
+func TestToolRunKeepAfterClose(t *testing.T) {
+	f := &fakeSlotOps{}
+	tr := newTestToolRuns(f, &fakeAsker{})
+	out := []byte("ok")
+	ref := &referred{t: tr, ended: true, done: true, answer: &mcp.RunOutcome{Answer: &mcp.RunAnswer{Stdout: out}}}
+	tr.Close()
+	tr.keep(testRunID, ref, false)
+	if _, known, _ := tr.Status(context.Background(), testRunID); known {
+		t.Error("kept after Close")
+	}
+	if strings.Trim(string(out), "\x00") != "" || ref.answer != nil {
+		t.Errorf("the answer was not zeroed: %q", out)
+	}
+	if got := f.seen(); len(got) != 0 {
+		t.Errorf("calls %q (it was given back already)", got)
+	}
+}

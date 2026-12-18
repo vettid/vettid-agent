@@ -768,7 +768,57 @@ func (ss *serviceSlots) releaseRun(h holder, rr reservedRun) error {
 // after its logon attempt is marked) with sec, its argv's {secret_file}
 // arguments replaced for WayFile. o is reserveRun's outcome. It owns rr:
 // ok false ends it (o says why); ok true hands it on in pr, for launch.
+//
+// A panic inside it (armGuard) gives back what reserveRun took for the
+// run, the count of ss.runs and the hold, unless its refusal already
+// had, closes the program, clears the runner's password and removes a
+// secret file written; the lease is left taken (what the run left is
+// not known: the service's next start tidies the slot). The panic then
+// goes on to the caller.
 func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (pr preparedRun, _ runOutcome, ok bool) {
+	g := &armGuard{}
+	returned := false
+	defer func() {
+		if !returned {
+			ss.abandonArming(h, rr, g)
+		}
+	}()
+	pr, o, ok = ss.arm(h, rr, args, env, sec, o, g)
+	returned = true
+	return pr, o, ok
+}
+
+// armGuard is what arm has taken or made so far, for abandonArming.
+type armGuard struct {
+	gaveBack bool   // arm's refusal gave back the count and the hold
+	secret   bool   // the secret's file was written
+	password []byte // the runner's password, as runSpec read it
+}
+
+// abandonArming is armRun's cleanup when arm did not return (a panic):
+// see armRun.
+func (ss *serviceSlots) abandonArming(h holder, rr reservedRun, g *armGuard) {
+	clear(g.password)
+	if g.secret {
+		if err := rr.lease.Folders.RemoveSecret(); err != nil {
+			ss.log.Warn("an interrupted run's secret file could not be removed; the slot's tidy removes it", "slot", rr.lease.Slot(), "err", err)
+		}
+	}
+	rr.prog.Close()
+	if !g.gaveBack {
+		g.gaveBack = true
+		ss.runs.Done()
+		time.AfterFunc(answerKept, h.Release)
+	}
+	ss.log.Error("a run was interrupted while it was armed; its slot stays taken until the service's next start", "slot", rr.lease.Slot())
+}
+
+// armHook, when set, is called by arm just before it hands the armed run
+// on; a test panics there.
+var armHook func(*runstart.Spec)
+
+// arm is armRun's body; g records what it took and made.
+func (ss *serviceSlots) arm(h holder, rr reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome, g *armGuard) (pr preparedRun, _ runOutcome, ok bool) {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
 	fail := func(err error) (preparedRun, runOutcome, bool) {
@@ -776,6 +826,7 @@ func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, env []ru
 		o.Err = err
 		ss.runs.Done()
 		time.AfterFunc(answerKept, h.Release)
+		g.gaveBack = true
 		return preparedRun{}, o, false
 	}
 	var secretPath string
@@ -785,10 +836,11 @@ func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, env []ru
 			_, derr := ss.done(rr.lease, nil, nil, nil)
 			return fail(errors.Join(fmt.Errorf("the secret's file: %w", err), derr))
 		}
-		secretPath = path
+		secretPath, g.secret = path, true
 		args = runs.SubstituteSecretFile(args, path)
 	}
 	spec, slotBad, err := ss.runSpec(rr.lease, rr.launcher, rr.prog.Path, args, rr.vol, rr.idx, rr.gen)
+	g.password = spec.Password
 	if err != nil {
 		if slotBad {
 			// Done's error is the slot's out-of-use reason, err: once.
@@ -816,6 +868,9 @@ func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, env []ru
 	case runstart.WayFile:
 		spec.Way = runstart.WayFile
 		spec.Env = append(spec.Env, sec.name+"="+secretPath)
+	}
+	if armHook != nil {
+		armHook(&spec)
 	}
 	return preparedRun{lease: rr.lease, spec: spec, gen: rr.gen, prog: rr.prog}, o, true
 }

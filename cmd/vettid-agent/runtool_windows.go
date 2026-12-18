@@ -253,10 +253,11 @@ const TextRunInterrupted = "The run was stopped by an internal error in the conn
 // before arming, the slot is given back. Once armRun or launch had the
 // run, whether a logon was made or a program started is not known, so
 // its lease is left as it is: the slot stays taken, and no run is given
-// it until the service's next start tidies it (chosen; not in the spec);
-// the held program is closed and the armed password cleared. launch's
-// own deferred steps (the count of runs, the hold) run as the panic
-// passes.
+// it until the service's next start tidies it (chosen; not in the spec).
+// The count of runs and the hold are given back as the panic passes (by
+// armRun's guard, or launch's deferred steps); armRun's guard also
+// clears the password and removes a secret file written, and in launch
+// the held program is closed and the armed password cleared here.
 func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOutcome, err error) {
 	defer res.Wipe()
 	stage := stageReserved
@@ -271,7 +272,7 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 		switch stage {
 		case stageReserved:
 			r.release()
-		case stageArming, stageLaunching:
+		case stageLaunching:
 			clear(pr.spec.Password)
 			if r.rr.prog != nil {
 				r.rr.prog.Close()
@@ -435,6 +436,7 @@ func (t *toolRuns) keep(id string, r *referred, waiting bool) {
 	if t.closed {
 		t.mu.Unlock()
 		r.release()
+		r.wipe() // an answer that already came is not kept either
 		return
 	}
 	if t.kept == nil {
