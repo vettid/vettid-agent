@@ -917,10 +917,23 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			return nil
 		case errors.Is(err, errAttemptTimeout):
 		default:
-			// The deposit failed (the relay was unreachable): the vault
-			// has not seen this copy. Pause, then send it again.
-			c.log.Warn("agent.request not sent", "op", e.op, "id", e.id)
-			t := time.NewTimer(c.o.RetryPause)
+			// The deposit failed (the relay was unreachable, or asked
+			// this computer to wait): the vault has not seen this copy.
+			// Pause, then send it again: the later of RetryPause and the
+			// relay's wait, if that ends within this attempt's deadline;
+			// otherwise the request ends now, unreachable.
+			d := c.o.RetryPause
+			var rw *vaultconn.RelayWait
+			if errors.As(err, &rw) {
+				d = max(d, rw.Wait)
+			}
+			if time.Now().Add(d).After(c.deadline(e, last)) {
+				c.log.Warn("agent.request not sent: the relay's wait passes its deadline", "op", e.op, "id", e.id, "wait", d.Round(time.Second).String())
+				c.finish(e, nil, c.unreachableEnd())
+				return nil
+			}
+			c.log.Warn("agent.request not sent", "op", e.op, "id", e.id, "wait", d.Round(time.Second).String())
+			t := time.NewTimer(d)
 			select {
 			case <-t.C:
 			case <-c.life.Done():
@@ -937,14 +950,18 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 	if c.o.OnUnanswered != nil && c.silentSince(last) {
 		c.o.OnUnanswered(last)
 	}
-	// The final answer: clock_wrong while the relay refuses this
-	// computer's timestamps.
-	final := ErrUnreachable
-	if c.conn.ClockSuspect() {
-		final = ErrClockWrong
-	}
-	c.finish(e, nil, final)
+	c.finish(e, nil, c.unreachableEnd())
 	return nil
+}
+
+// unreachableEnd is the final answer of a request the vault could not
+// be reached for: clock_wrong while the relay refuses this computer's
+// timestamps.
+func (c *Client) unreachableEnd() *Error {
+	if c.conn.ClockSuspect() {
+		return ErrClockWrong
+	}
+	return ErrUnreachable
 }
 
 // deadline is when the current attempt, started at start, stops

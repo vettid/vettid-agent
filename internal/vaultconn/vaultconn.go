@@ -61,6 +61,24 @@ var (
 	ErrSuperseded = errors.New("a retransmission of this request replaced it")
 )
 
+// RelayWait: a request was not sent because the relay asked this
+// computer to wait: a collect refused with a retry_after, while Run
+// waits it out, or a deposit of this request refused with one. Wait is
+// how long from when the error was made (at most an hour), Until when
+// that is by the connector's clock. Nothing was deposited: sending the
+// same request again after the wait is safe.
+type RelayWait struct {
+	Type  string
+	Until time.Time
+	Wait  time.Duration
+	Code  string // the relay's status and code (errCode)
+}
+
+func (e *RelayWait) Error() string {
+	return fmt.Sprintf("could not send %s to the vault: the relay asked this computer to wait until %s (%s)",
+		e.Type, e.Until.UTC().Format(time.RFC3339), e.Code)
+}
+
 // Store is what vaultconn uses of *state.Store (opened, locked and
 // loaded by the caller, so that Save writes under the loaded data key).
 type Store interface {
@@ -230,8 +248,11 @@ type Conn struct {
 	collectCodes   map[string]bool
 	longWaitLogged bool
 	refreshAt      time.Time
-	statusID       string
-	ownerCheck     string
+	// relayWait: the relay's refusal of the last collect while Run waits
+	// it out (waitCollect); nil otherwise.
+	relayWait  *RelayWait
+	statusID   string
+	ownerCheck string
 
 	// The access session (VAULT-MESSAGING §6.8) as saved with each
 	// batch. accMu guards it: Access and CompareAndSetAccess are called from other
@@ -565,7 +586,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 					break
 				}
 			}
-			pause(ctx, d)
+			c.waitCollect(ctx, d, perr)
 		}
 		if perr == nil {
 			c.collectOK()
@@ -693,6 +714,54 @@ func pause(ctx context.Context, d time.Duration) {
 	}
 }
 
+// waitCollect waits d after a failed collect, or until ctx ends. When
+// the relay asked for the wait (a retry_after), a request that arrives
+// meanwhile is answered at once with a *RelayWait instead of waiting
+// for the pause to end: the relay counts this computer's deposits
+// under the same address and key as its collects, and the answer could
+// not be collected before the wait ends anyway, so a request sent now
+// would only have the vault run it (and perhaps ask the phone) for a
+// caller that may have given up by then. A wait of the vault client's
+// own backoff (no retry_after) takes no calls; they are sent after it,
+// as before.
+func (c *Conn) waitCollect(ctx context.Context, d time.Duration, perr error) {
+	if relayRetryAfter(perr) <= 0 {
+		pause(ctx, d)
+		return
+	}
+	start := c.o.Now()
+	c.relayWait = &RelayWait{Until: start.Add(d), Code: errCode(perr)}
+	defer func() { c.relayWait = nil }()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			return
+		case cl := <-c.calls:
+			c.refuseCall(cl)
+		}
+	}
+}
+
+// refuseCall answers a call taken during waitCollect without sending
+// it.
+func (c *Conn) refuseCall(cl *call) {
+	switch {
+	case cl.ctx.Err() != nil:
+		cl.done <- result{err: cl.ctx.Err()}
+	case c.refused:
+		cl.done <- result{err: ErrRefused}
+	default:
+		w := *c.relayWait
+		w.Type, w.Wait = cl.typ, max(0, w.Until.Sub(c.o.Now()))
+		c.log.Info("not sent: the relay asked to wait", "type", cl.typ, "wait", w.Wait.Round(time.Second).String())
+		cl.done <- result{err: &w}
+	}
+}
+
 // sendStatus sends vault.status; its response is read in dispatch.
 // A failed send is retried after a pause growing from retryBase to
 // statusRetryMax; only a sent request schedules the next one at
@@ -762,9 +831,12 @@ func (c *Conn) takeCalls(ctx context.Context) {
 			id, err := c.dev.SendWithID(ctx, cl.id, cl.typ, cl.body)
 			if err != nil {
 				c.sendFailed(ctx, err)
-				if c.refused {
+				switch w := relayRetryAfter(err); {
+				case c.refused:
 					cl.done <- result{err: ErrRefused}
-				} else {
+				case w > 0:
+					cl.done <- result{err: &RelayWait{Type: cl.typ, Until: c.o.Now().Add(w), Wait: w, Code: errCode(err)}}
+				default:
 					cl.done <- result{err: fmt.Errorf("could not send %s to the vault: %s", cl.typ, errCode(err))}
 				}
 				continue

@@ -1,0 +1,209 @@
+package vaultconn
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/pairing/pairtest"
+)
+
+// deposits counts the deposits to the vault's mailbox the fake relay has
+// served or refused.
+func deposits(v *pairtest.Vault) int {
+	n := 0
+	for _, r := range v.Requests() {
+		if strings.HasPrefix(r, "POST /v1/mailbox/") {
+			n++
+		}
+	}
+	return n
+}
+
+// refusedForAnHour starts Run, waits for a first contact, then has the
+// relay refuse collects 429 with retry_after 3600 (3.6 s scaled) and
+// waits until Run is in that wait.
+func refusedForAnHour(t *testing.T) (*env, *opened) {
+	t.Helper()
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	t.Cleanup(func() { _ = stop() })
+	eventually(t, "a first contact", func() bool { return !o.conn.LastContact().IsZero() })
+	e.v.SetCollectError(&pairtest.RelayError{Status: 429, Code: "rate_limited", RetryAfter: 3600})
+	n := collects(e.v)
+	eventually(t, "a collect refused 429", func() bool { return collects(e.v) > n })
+	time.Sleep(100 * time.Millisecond) // into the wait
+	return e, o
+}
+
+// TestACallDuringTheRelaysWaitIsAnsweredAtOnce: while Run waits out a
+// collect the relay refused with a long retry_after, a request is
+// answered at once with a *RelayWait naming the wait left, not held to
+// the wait's end (nor to its own deadline), and nothing is deposited.
+func TestACallDuringTheRelaysWaitIsAnsweredAtOnce(t *testing.T) {
+	e, o := refusedForAnHour(t)
+	before := deposits(e.v)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`))
+	took := time.Since(start)
+	var w *RelayWait
+	if !errors.As(err, &w) {
+		t.Fatalf("Request during the wait: %v (after %v), want a *RelayWait", err, took)
+	}
+	if took > 500*time.Millisecond {
+		t.Fatalf("answered after %v, not at once", took)
+	}
+	if w.Type != "vault.status" || w.Wait <= 0 || w.Wait > 3600*time.Second/pollScale {
+		t.Fatalf("RelayWait %+v: want type vault.status and a wait within the scaled 3.6 s", w)
+	}
+	if d := w.Until.Sub(start); d < w.Wait-time.Second || d > w.Wait+time.Second {
+		t.Fatalf("Until %v is not about Wait (%v) from now", w.Until, w.Wait)
+	}
+	if !strings.Contains(err.Error(), "wait until") || !strings.Contains(err.Error(), "rate_limited") {
+		t.Fatalf("text %q names neither the wait nor the relay's code", err)
+	}
+	if got := deposits(e.v); got != before {
+		t.Fatalf("%d deposits for a request refused during the wait", got-before)
+	}
+}
+
+// TestTheRelaysWaitTakesCallsUntilItEnds: each request during the wait
+// is answered, and once the wait is over (the relay collects again) a
+// request is sent as usual.
+func TestTheRelaysWaitTakesCallsUntilItEnds(t *testing.T) {
+	e, o := refusedForAnHour(t)
+	for i := range 3 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`))
+		cancel()
+		var w *RelayWait
+		if !errors.As(err, &w) {
+			t.Fatalf("request %d: %v", i+1, err)
+		}
+	}
+	e.v.SetCollectError(nil)
+	n := collects(e.v)
+	eventually(t, "a collect after the wait", func() bool { return collects(e.v) > n })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if r, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`)); err != nil || !r.OK {
+		t.Fatalf("after the wait: %v %+v", err, r)
+	}
+}
+
+// TestTheClientsOwnBackoffTakesNoCalls: a wait after a failed collect
+// with no retry_after (the vault client's backoff) answers no call: a
+// request made during it is deposited after it, as before.
+func TestTheClientsOwnBackoffTakesNoCalls(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "a first contact", func() bool { return !o.conn.LastContact().IsZero() })
+	e.v.SetCollectError(&pairtest.RelayError{Status: 503, Code: "unavailable"})
+	n := collects(e.v)
+	eventually(t, "a collect refused 503", func() bool { return collects(e.v) > n })
+	before := deposits(e.v)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`))
+		done <- err
+	}()
+	// The relay client's own retries of the 503 inside the collect take
+	// a few seconds; the request waits for them, then is deposited.
+	eventually(t, "the request deposited", func() bool { return deposits(e.v) > before })
+	select {
+	case err := <-done:
+		t.Fatalf("a request during the client's own backoff ended before its answer: %v", err)
+	default:
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("after cancel: %v", err)
+	}
+}
+
+// TestADepositRefusedWithRetryAfterIsARelayWait: a request whose deposit
+// the relay refuses 429 with a retry_after ends with a *RelayWait of that
+// wait (at most an hour); one refused without a retry_after ends with the
+// plain send error.
+func TestADepositRefusedWithRetryAfterIsARelayWait(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "a first contact", func() bool { return !o.conn.LastContact().IsZero() })
+	for _, c := range []struct {
+		re   *pairtest.RelayError
+		want time.Duration
+	}{
+		{&pairtest.RelayError{Status: 429, Code: "rate_limited", RetryAfter: 120}, 2 * time.Minute},
+		{&pairtest.RelayError{Status: 503, Code: "unavailable", RetryAfter: 1_000_000}, time.Hour},
+		{&pairtest.RelayError{Status: 503, Code: "unavailable"}, 0},
+	} {
+		e.v.SetDepositError(c.re)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		start := time.Now()
+		_, err := o.conn.Request(ctx, "leash.grant.list", json.RawMessage(`{}`))
+		cancel()
+		var w *RelayWait
+		switch {
+		case c.want == 0 && errors.As(err, &w):
+			t.Errorf("%+v: a RelayWait %v without a retry_after", c.re, err)
+		case c.want == 0 && (err == nil || !strings.Contains(err.Error(), "could not send leash.grant.list")):
+			t.Errorf("%+v: %v", c.re, err)
+		case c.want > 0 && !errors.As(err, &w):
+			t.Errorf("%+v: %v, want a *RelayWait", c.re, err)
+		case c.want > 0 && (w.Wait != c.want || w.Type != "leash.grant.list" || w.Until.Sub(start) < c.want-time.Second || w.Until.Sub(start) > c.want+time.Second):
+			t.Errorf("%+v: %+v, want a wait of %v", c.re, w, c.want)
+		}
+	}
+}
+
+// TestRefuseCall: a call taken during the relay's wait whose caller gave
+// up gets its context's error, one after this agent was refused gets
+// ErrRefused, and any other a *RelayWait of its type with the wait left
+// by the connector's clock.
+func TestRefuseCall(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	c := &Conn{o: Options{Now: func() time.Time { return now }}, log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
+	c.relayWait = &RelayWait{Until: now.Add(40 * time.Second), Code: "relay HTTP 429 rate_limited"}
+	call := func(ctx context.Context) error {
+		cl := &call{typ: "agent.request", ctx: ctx, done: make(chan result, 1)}
+		c.refuseCall(cl)
+		return (<-cl.done).err
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := call(gone); !errors.Is(err, context.Canceled) {
+		t.Errorf("a caller gone: %v", err)
+	}
+	err := call(context.Background())
+	var w *RelayWait
+	if !errors.As(err, &w) || w.Type != "agent.request" || w.Wait != 40*time.Second || !w.Until.Equal(now.Add(40*time.Second)) {
+		t.Errorf("waiting: %v", err)
+	}
+	if c.relayWait.Type != "" {
+		t.Error("the call's type was written into the shared wait")
+	}
+	now = now.Add(time.Minute)
+	if err := call(context.Background()); !errors.As(err, &w) || w.Wait != 0 {
+		t.Errorf("past Until: %v, want a wait of 0", err)
+	}
+	c.refused = true
+	if err := call(context.Background()); !errors.Is(err, ErrRefused) {
+		t.Errorf("refused: %v", err)
+	}
+	if want := "could not send agent.request to the vault: the relay asked this computer to wait until 2026-12-18T12:00:40Z (relay HTTP 429 rate_limited)"; (&RelayWait{Type: "agent.request", Until: time.Date(2026, 12, 18, 12, 0, 40, 0, time.UTC), Code: "relay HTTP 429 rate_limited"}).Error() != want {
+		t.Errorf("text: want %q", want)
+	}
+}
