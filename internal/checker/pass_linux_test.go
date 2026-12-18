@@ -1041,8 +1041,8 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 	e.cfg.Asker = askerFunc2(func(ctx context.Context) Answer { e.clock.ns += DefaultBudget; return Answer{Result: ResultClear} })
 	id = e.request()
 	Run(e.cfg)
-	if r, _ := e.result(id); r.Result != ResultClear {
-		t.Errorf("at the deadline: %+v", r)
+	if r, _ := e.result(id); r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsUnchecked}) {
+		t.Errorf("at the deadline (in time; held for the groups scan): %+v", r)
 	}
 	// No budget left to ask in: the asker is not called.
 	e.cfg.Budget = 1
@@ -1054,6 +1054,114 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 	Run(e.cfg)
 	if r, _ := e.result(id); called || r.Result != ResultNotChecked {
 		t.Errorf("called %v: %+v", called, r)
+	}
+}
+
+// Until the groups scan lands, a clear answer of the asker is not clear: it is
+// not checked, with its own code; an admin answer stays admin, and another
+// not-checked answer keeps its own codes.
+func TestClearIsHeldForTheGroupsScan(t *testing.T) {
+	for name, c := range map[string]struct {
+		in   Answer
+		want Result
+	}{
+		"clear":       {Answer{Result: ResultClear, Polkit: "124"}, Result{Result: ResultNotChecked, NotChecked: []string{CodeGroupsUnchecked}, Polkit: "124"}},
+		"admin":       {Answer{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}, Polkit: "124"}, Result{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}, Polkit: "124"}},
+		"not checked": {Answer{Result: ResultNotChecked, NotChecked: []string{CodeBus}}, Result{Result: ResultNotChecked, NotChecked: []string{CodeBus}}},
+	} {
+		e := newEnv(t)
+		e.rule("50-a.rules", "A")
+		e.settle()
+		e.cfg.Asker = askerFunc2(func(context.Context) Answer { return c.in })
+		id := e.request()
+		Run(e.cfg)
+		r, ok := e.result(id)
+		if !ok || r.Result != c.want.Result || !slices.Equal(r.Reasons, c.want.Reasons) ||
+			!slices.Equal(r.NotChecked, c.want.NotChecked) || r.Polkit != c.want.Polkit {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
+// statePolkit is a PolkitStart that tells the states of an identity read.
+type statePolkit struct {
+	reads func(n int) (int, int64, IdentityState)
+	n     int
+}
+
+func (f *statePolkit) Identity() (int, int64, bool) {
+	pid, start, st := f.IdentityState()
+	return pid, start, st == IdentityKnown
+}
+
+func (f *statePolkit) IdentityState() (int, int64, IdentityState) {
+	n := f.n
+	f.n++
+	return f.reads(n)
+}
+
+// A polkitd identity that can't be read is not the same polkitd twice: a
+// clear answer is not given. A proven "no polkit route" is no identity by
+// design, and says nothing against a clear answer. (The groups hold is
+// lifted in these tests by an asker that answers admin or by looking at the
+// code that holds.)
+func TestUnreadableIdentityIsNotChecked(t *testing.T) {
+	known := func(int) (int, int64, IdentityState) { return 7, 5, IdentityKnown }
+	for name, c := range map[string]struct {
+		reads func(int) (int, int64, IdentityState)
+		want  string // the code of a clear answer
+	}{
+		"known twice": {known, CodeGroupsUnchecked},
+		"unreadable twice": {func(int) (int, int64, IdentityState) { return 0, 0, IdentityUnreadable },
+			CodePolkitIdentity},
+		"no route twice": {func(int) (int, int64, IdentityState) { return 0, 0, IdentityNoRoute },
+			CodeGroupsUnchecked},
+	} {
+		e := newEnv(t)
+		e.rule("50-a.rules", "A")
+		e.settle()
+		e.cfg.Polkit = &statePolkit{reads: c.reads}
+		e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear, Polkit: "124"} })
+		id := e.request()
+		Run(e.cfg)
+		r, ok := e.result(id)
+		if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{c.want}) || r.Polkit != "124" {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+	// Unreadable only after the questions: the two reads differ, the pass
+	// asks again within its budget, and the second round's reads (unreadable
+	// twice) are not checked, never clear.
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Polkit = &statePolkit{reads: func(n int) (int, int64, IdentityState) {
+		if n == 1 {
+			return 0, 0, IdentityUnreadable
+		}
+		if n >= 2 {
+			return 0, 0, IdentityUnreadable
+		}
+		return 7, 5, IdentityKnown
+	}}
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear} })
+	id := e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodePolkitIdentity}) {
+		t.Errorf("unreadable after the questions: %+v", r)
+	}
+	// An admin answer stands with an unreadable identity.
+	e = newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Polkit = &statePolkit{reads: func(int) (int, int64, IdentityState) { return 0, 0, IdentityUnreadable }}
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer {
+		return Answer{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}}
+	})
+	id = e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultAdmin {
+		t.Errorf("admin: %+v", r)
 	}
 }
 

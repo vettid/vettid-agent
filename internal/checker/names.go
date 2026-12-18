@@ -81,6 +81,10 @@ const (
 	CodeConditions     = "checker:conditions"      // the allowlist's conditions could not be read
 	CodeBudget         = "checker:budget"          // the pass's time ended during the questions
 	CodePolkitRoute    = "checker:polkit_route"    // whether a polkit route exists could not be told
+	CodePolkitIdentity = "checker:polkit_identity" // polkitd's identity could not be read, before or after the questions
+	// CodeGroupsUnchecked holds every answer that would be clear until the
+	// held-groups scan of AGENT-LINUX-RUNTIME §11.5 lands in the checker.
+	CodeGroupsUnchecked = "checker:groups_unchecked"
 )
 
 // ReasonGrant is the administrator reason of a polkit grant (§11.4): its

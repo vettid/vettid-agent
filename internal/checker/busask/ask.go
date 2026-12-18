@@ -115,6 +115,10 @@ type Waiter interface {
 	// Alive says whether it is still the process it was: the same start
 	// time, and not a zombie.
 	Alive() bool
+	// Placed says whether it is still in the checker's own cgroup: the
+	// member can have systemd move it into its user manager or a session
+	// scope, where polkit would judge it differently.
+	Placed() bool
 	// Close kills it and reaps it.
 	Close()
 }
@@ -222,31 +226,58 @@ func (a *BusAsker) Close() error {
 
 var _ io.Closer = (*BusAsker)(nil)
 
-// Identity is polkitd's pid and start time (§5.2 step 1): it reads the
+// Identity is polkitd's pid and start time (§5.2 step 1); known is false
+// when it could not be found, whatever the reason (IdentityState says why).
+func (a *BusAsker) Identity() (int, int64, bool) {
+	pid, start, st := a.IdentityState()
+	return pid, start, st == checker.IdentityKnown
+}
+
+var _ checker.StatePolkit = (*BusAsker)(nil)
+
+// IdentityState reads polkitd's identity (§5.2 step 1): it reads the
 // Authority's BackendVersion first, which wakes a bus-activated polkitd,
 // then the pid of the name's owner, then that process's start time, then the
 // owner again, so a restart between the two reads is not taken for one
-// process. Unknown never satisfies rule (a).
-func (a *BusAsker) Identity() (int, int64, bool) {
+// process. Unknown never satisfies rule (a). When BackendVersion can't be
+// read, a proven "no polkit route" (as noVersion defines it) is
+// IdentityNoRoute: there is no polkitd, so no identity, by design. Every
+// other failure, a doubt about the route included, is IdentityUnreadable.
+func (a *BusAsker) IdentityState() (int, int64, checker.IdentityState) {
 	b, err := a.getBus()
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, checker.IdentityUnreadable
 	}
 	if _, err := b.BackendVersion(a.ctx()); err != nil {
-		return 0, 0, false
+		if a.noRoute(b) {
+			return 0, 0, checker.IdentityNoRoute
+		}
+		return 0, 0, checker.IdentityUnreadable
 	}
 	pid, err := b.PolkitPID(a.ctx())
 	if err != nil || pid == 0 || pid > 1<<30 {
-		return 0, 0, false
+		return 0, 0, checker.IdentityUnreadable
 	}
 	ticks, err := a.Host.ProcStartTicks(int(pid))
 	if err != nil || ticks == 0 || ticks > 1<<40 {
-		return 0, 0, false
+		return 0, 0, checker.IdentityUnreadable
 	}
 	if again, err := b.PolkitPID(a.ctx()); err != nil || again != pid {
-		return 0, 0, false
+		return 0, 0, checker.IdentityUnreadable
 	}
-	return int(pid), int64(ticks) * TickNS, true
+	return int(pid), int64(ticks) * TickNS, checker.IdentityKnown
+}
+
+// noRoute says polkit has no route (§11.4): no polkit service unit, no
+// polkitd program, and org.freedesktop.PolicyKit1 neither on the bus nor
+// activatable. Any doubt is false.
+func (a *BusAsker) noRoute(b Bus) bool {
+	if a.ctx().Err() != nil {
+		return false
+	}
+	installed, err1 := a.Host.PolkitInstalled()
+	has, act, err2 := b.PolkitNames(a.ctx())
+	return err1 == nil && err2 == nil && !installed && !has && !act
 }
 
 func notCheckedAnswer(polkit string, codes ...string) checker.Answer {
@@ -560,9 +591,9 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 	if a.Between != nil {
 		a.Between()
 	}
-	// The waiting child must still be the process asked about; if it died
-	// or was killed, its answers are discarded (the others stand).
-	if w != nil && waiterAt >= 0 && !w.Alive() {
+	// The waiting child must still be the process asked about, in the
+	// checker's own cgroup; if it died, was killed or was moved, its answers are discarded (the others stand).
+	if w != nil && waiterAt >= 0 && (!w.Alive() || !w.Placed()) {
 		codes.add(checker.CodeNoSessionSubj)
 		if subs[waiterAt].sub.Pidfd != nil {
 			subs[waiterAt].sub.Pidfd.Close()

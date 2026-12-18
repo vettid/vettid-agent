@@ -100,11 +100,12 @@ const (
 	NSudoersHosts = "sudoers_other_hosts"
 	NTimeout      = "timeout"
 	NRetryLater   = "retry_later"
-	NNoChecker    = "no_checker" // a helper started with no checker
-	NProbe        = "probe"      // :service a root service's probe could not be judged
-	NInput        = "input"      // :class an input's owner or mode could not be read
-	NExternal     = "external"   // :what a part of the check that is not built here
-	NGroups       = "groups"     // the group database can't name the member's groups
+	NNoChecker    = "no_checker"  // a helper started with no checker
+	NProbe        = "probe"       // :service a root service's probe could not be judged
+	NInput        = "input"       // :class an input's owner or mode could not be read
+	NExternal     = "external"    // :what a part of the check that is not built here
+	NPolicyCheck  = "policycheck" // external:policycheck, held until the policy-check oneshot lands
+	NGroups       = "groups"      // the group database can't name the member's groups
 )
 
 // Collector gathers findings.

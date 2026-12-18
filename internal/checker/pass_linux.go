@@ -136,10 +136,11 @@ func (p *pass) now() int64 {
 
 // snapshot is what the load check saw: the digests and polkitd's identity.
 type snapshot struct {
-	d, m  string
-	pid   int
-	start int64
-	known bool
+	d, m       string
+	pid        int
+	start      int64
+	known      bool
+	unreadable bool // polkitd's identity could not be read, with a route or in doubt
 }
 
 // Run is one pass.
@@ -208,6 +209,7 @@ func Run(c Config) {
 		ans = c.Asker.Ask(actx, uid)
 		cancel()
 		again, serr := p.snapshot()
+		unreadable := snap.unreadable || again.unreadable
 		if p.clockErr != nil {
 			// A reading that failed in the second snapshot decides nothing,
 			// a match included.
@@ -215,6 +217,12 @@ func Run(c Config) {
 			break
 		}
 		if serr == nil && again == snap {
+			// An identity that could not be read, before and after, is not
+			// the same polkitd twice: a clear answer is not given (an admin
+			// answer stands, as it says more than it was asked).
+			if unreadable && ans.Result == ResultClear {
+				ans = Answer{Result: ResultNotChecked, NotChecked: []string{CodePolkitIdentity}, Polkit: ans.Polkit}
+			}
 			break
 		}
 		if now := p.now(); p.clockErr != nil {
@@ -234,6 +242,13 @@ func Run(c Config) {
 			ans = notChecked(CodeLate)
 		}
 	}
+	// Held until the groups scan lands (AGENT-LINUX-RUNTIME §11.5 gives the
+	// checker a scan of the groups the member holds; none is made yet), no
+	// answer is clear: it would say more than was checked (chosen; not in
+	// the spec).
+	if ans.Result == ResultClear {
+		ans = Answer{Result: ResultNotChecked, NotChecked: []string{CodeGroupsUnchecked}, Polkit: ans.Polkit}
+	}
 	p.answer(ids, ans, uid, boot, canAnswer)
 	if p.haveRes {
 		p.cleanRes()
@@ -252,6 +267,10 @@ func (p *pass) snapshot() (snapshot, error) {
 	d, m, err := Digest(p.c.Inputs, p.now, p.c.DigestBound)
 	if err != nil {
 		return snapshot{}, err
+	}
+	if sp, ok := p.c.Polkit.(StatePolkit); ok {
+		pid, start, st := sp.IdentityState()
+		return snapshot{d: d, m: m, pid: pid, start: start, known: st == IdentityKnown, unreadable: st == IdentityUnreadable}, nil
 	}
 	pid, start, known := p.c.Polkit.Identity()
 	return snapshot{d: d, m: m, pid: pid, start: start, known: known}, nil

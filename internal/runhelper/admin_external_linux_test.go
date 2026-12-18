@@ -4,6 +4,7 @@ package runhelper
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,13 @@ func externalChecker(noBus func(admincheck.Config) AdminResult, ext admincheck.E
 
 func clearNoBus(admincheck.Config) AdminResult { return AdminResult{Result: AdminClear} }
 
+// held is the result of a check that is clear in everything that is made:
+// until the policy-check oneshot lands it is not checked, with the one code
+// external:policycheck.
+func held(r AdminResult) bool {
+	return r.Result == AdminNotChecked && slices.Equal(r.Reasons, []string{"external:policycheck"})
+}
+
 // Every Check asks the checker for itself; the answers are merged with the
 // no-bus part's, and each gets its own count.
 func TestEachCheckMakesItsOwnExternalRequest(t *testing.T) {
@@ -30,7 +38,7 @@ func TestEachCheckMakesItsOwnExternalRequest(t *testing.T) {
 		return admincheck.ExternalResult{}
 	})
 	r1, r2 := a.Check(1001), a.Check(1001)
-	if r1.Result != AdminClear || r2.Result != AdminClear || calls.Load() != 2 || r2.Gen <= r1.Gen {
+	if !held(r1) || !held(r2) || calls.Load() != 2 || r2.Gen <= r1.Gen {
 		t.Errorf("%+v %+v, %d calls", r1, r2, calls.Load())
 	}
 }
@@ -86,7 +94,7 @@ func TestConcurrentCallersShareTheNoBusPartButNotTheRequest(t *testing.T) {
 			clear = r
 		}
 	}
-	if clear.Result != AdminClear || admin.Result != AdminAdmin || admin.Reasons[0] != "polkit:x" || clear.Gen == 0 || clear.Gen >= admin.Gen {
+	if !held(clear) || admin.Result != AdminAdmin || admin.Reasons[0] != "polkit:x" || clear.Gen == 0 || clear.Gen >= admin.Gen {
 		t.Errorf("%+v %+v", clear, admin)
 	}
 }
@@ -118,7 +126,7 @@ func TestAClearThatBeganBeforeAnAdminDoesNotOutrankIt(t *testing.T) {
 	b := a.Check(1001) // finds the admin, completes while A waits
 	close(release)
 	aRes := <-aDone
-	if b.Result != AdminAdmin || aRes.Result != AdminClear || aRes.Gen >= b.Gen || aRes.Gen == 0 {
+	if b.Result != AdminAdmin || !held(aRes) || aRes.Gen >= b.Gen || aRes.Gen == 0 {
 		t.Fatalf("A %+v, B %+v", aRes, b)
 	}
 }
@@ -204,13 +212,41 @@ func TestExternalAdminAndNotCheckedAreMerged(t *testing.T) {
 	}{
 		{admincheck.ExternalResult{Admin: []string{"polkit:rule"}}, AdminAdmin},
 		{admincheck.ExternalResult{NotChecked: []string{"checker:busy"}}, AdminNotChecked},
-		{admincheck.ExternalResult{}, AdminClear},
+		{admincheck.ExternalResult{}, AdminNotChecked}, // held, below
 	}
 	for _, c := range cases {
 		a := externalChecker(clearNoBus, func(context.Context) admincheck.ExternalResult { return c.ex })
 		if r := a.Check(1001); r.Result != c.want {
 			t.Errorf("%+v: %+v", c.ex, r)
 		}
+	}
+}
+
+// Until the policy-check oneshot lands (AGENT-LINUX-CHECKER §3.6), a check
+// that would be clear is not checked, external:policycheck: whatever the
+// checker's part said, a clear one included. An admin stays admin, and
+// another not-checked result keeps its own codes.
+func TestClearIsHeldForThePolicyCheck(t *testing.T) {
+	for name, c := range map[string]struct {
+		ex      admincheck.ExternalResult
+		want    string
+		reasons []string
+	}{
+		"clear":       {admincheck.ExternalResult{}, AdminNotChecked, []string{"external:policycheck"}},
+		"admin":       {admincheck.ExternalResult{Admin: []string{"polkit_grant:x"}}, AdminAdmin, []string{"polkit_grant:x"}},
+		"not checked": {admincheck.ExternalResult{NotChecked: []string{"checker:busy"}}, AdminNotChecked, []string{"checker:busy"}},
+	} {
+		a := externalChecker(clearNoBus, func(context.Context) admincheck.ExternalResult { return c.ex })
+		if r := a.Check(1001); r.Result != c.want || !slices.Equal(r.Reasons, c.reasons) || r.Gen == 0 {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+	// the no-bus part's own admin or not-checked result is not touched
+	a := externalChecker(func(admincheck.Config) AdminResult {
+		return AdminResult{Result: AdminAdmin, Reasons: []string{"group:sudo"}}
+	}, func(context.Context) admincheck.ExternalResult { return admincheck.ExternalResult{} })
+	if r := a.Check(1001); r.Result != AdminAdmin || !slices.Equal(r.Reasons, []string{"group:sudo"}) {
+		t.Errorf("%+v", r)
 	}
 }
 
@@ -265,7 +301,7 @@ func TestAJoinersClearDoesNotOutrankAnAdminFoundAfterTheFlightBegan(t *testing.T
 	}
 	close(gate)
 	l, j := <-lDone, <-jDone
-	if l.Result != AdminClear || j.Result != AdminClear {
+	if !held(l) || !held(j) {
 		t.Fatalf("%+v %+v", l, j)
 	}
 	gens := map[uint64]bool{x.Gen: true}
