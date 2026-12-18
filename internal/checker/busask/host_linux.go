@@ -1,12 +1,13 @@
 //go:build linux
 
-package checker
+package busask
 
 // The real Host (ask.go): /proc, the cgroup files, pidfds and the checker's
 // own waiting child.
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -27,10 +28,6 @@ var WaitArgs = []string{"checker", "--wait"}
 
 // WaitBound is how long the waiting program lives if nobody kills it.
 const WaitBound = 10 * time.Second
-
-// readyBound is how long the checker waits for the child to say it is
-// ready.
-const readyBound = 2 * time.Second
 
 // SysHost is the production Host.
 type SysHost struct {
@@ -166,10 +163,9 @@ func (h *SysHost) eligible(pid int, uid uint32, session string) (start uint64, o
 }
 
 // SessionProcess finds the lowest pid that is the member's and that logind
-// places in the session (its cgroup is the session's scope), never looking
-// at the session's leader in particular (a tty session's is login, running
-// as root).
-func (h *SysHost) SessionProcess(uid uint32, session string) (Proc, error) {
+// places in the session (its cgroup is the session's scope), other than the
+// session's leader (a tty session's is login, running as root).
+func (h *SysHost) SessionProcess(ctx context.Context, uid uint32, session string, leader int) (Proc, error) {
 	ents, err := os.ReadDir(h.proc())
 	if err != nil {
 		return Proc{}, err
@@ -182,6 +178,12 @@ func (h *SysHost) SessionProcess(uid uint32, session string) (Proc, error) {
 	}
 	sort.Ints(pids)
 	for _, pid := range pids {
+		if err := ctx.Err(); err != nil {
+			return Proc{}, err
+		}
+		if pid == leader {
+			continue // never the session's leader (§11.4)
+		}
 		if start, ok := h.eligible(pid, uid, session); ok {
 			return Proc{PID: pid, Start: start}, nil
 		}
@@ -245,8 +247,20 @@ func (h *SysHost) groups(uid uint32) (uint32, []uint32, error) {
 }
 
 type childWaiter struct {
+	h    *SysHost
 	p    *os.Process
 	proc Proc
+}
+
+// Alive: the child is not reaped here until Close, so a killed child is a
+// zombie; that, a missing process or another start time is "not alive".
+func (w *childWaiter) Alive() bool {
+	b, err := w.h.readProc(w.proc.PID, "stat")
+	if err != nil {
+		return false
+	}
+	s := admincheck.StatState(b)
+	return s != 0 && s != 'Z' && s != 'X' && admincheck.StatStartTime(b) == w.proc.Start
 }
 
 func (w *childWaiter) Proc() Proc { return w.proc }
@@ -263,7 +277,7 @@ func (w *childWaiter) Close() {
 // very file of the checker's program, and in no session. Close kills it and
 // reaps it, and the child also ends after WaitBound and when the checker
 // dies.
-func (h *SysHost) StartWaiter(uid uint32) (Waiter, error) {
+func (h *SysHost) StartWaiter(uid uint32, ready time.Duration) (Waiter, error) {
 	if uid == 0 {
 		return nil, errors.New("the member is root")
 	}
@@ -290,7 +304,7 @@ func (h *SysHost) StartWaiter(uid uint32) (Waiter, error) {
 		return nil, err
 	}
 	kill := func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }
-	_ = r.SetReadDeadline(time.Now().Add(readyBound))
+	_ = r.SetReadDeadline(time.Now().Add(ready))
 	var one [1]byte
 	if n, err := bufio.NewReader(r).Read(one[:]); err != nil || n != 1 || one[0] != 'r' {
 		kill()
@@ -302,7 +316,7 @@ func (h *SysHost) StartWaiter(uid uint32) (Waiter, error) {
 		kill()
 		return nil, errors.New("the waiting program is not as meant")
 	}
-	return &childWaiter{p: cmd.Process, proc: Proc{PID: pid, Start: start}}, nil
+	return &childWaiter{h: h, p: cmd.Process, proc: Proc{PID: pid, Start: start}}, nil
 }
 
 // waiterOK confirms the child itself (§11.5).

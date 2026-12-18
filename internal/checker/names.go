@@ -73,7 +73,6 @@ const (
 	CodePolkitActions  = "checker:polkit_actions"  // the actions could not be listed, or the list is empty
 	CodePolkitCheck    = "checker:polkit_check"    // an action polkit lists was not answered
 	CodePolkitPidfd    = "checker:polkit_pidfd"    // a pidfd could not be made or sent (polkit 124 and later)
-	CodePolkitKind     = "checker:polkit_kind"     // the kind of a subject could not be confirmed
 	CodeLogind         = "checker:logind"          // logind could not answer
 	CodeLogindChanged  = "checker:logind_changed"  // the sessions changed during the questions
 	CodeSessionProcess = "checker:session_process" // a session with no process of the member's to ask through

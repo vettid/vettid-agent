@@ -10,7 +10,7 @@ import (
 	"os"
 
 	"github.com/vettid/vettid-agent/internal/channel"
-	"github.com/vettid/vettid-agent/internal/checker"
+	"github.com/vettid/vettid-agent/internal/checker/busask"
 )
 
 // runChecker is `vettid-agent checker --name <n>` (the checker oneshot,
@@ -31,11 +31,11 @@ func runChecker(args []string, _, stderr io.Writer) int {
 		return 2
 	}
 	if *wait && fs.NArg() == 0 && *name == "" {
-		return checker.Wait(os.Stdout)
+		return busask.Wait(os.Stdout)
 	}
 	if fs.NArg() != 0 || !channel.ValidName(*name) {
 		fs.Usage()
 		return 2
 	}
-	return checker.Main(*name, stderr)
+	return busask.Main(*name, stderr)
 }

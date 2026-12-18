@@ -1,10 +1,11 @@
 //go:build linux
 
-package checker
+package busask
 
 import (
 	"context"
 	"errors"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"slices"
 	"testing"
 )
@@ -26,12 +27,12 @@ func TestPassWithTheBusAskerAnswersClear(t *testing.T) {
 	e, b, h, _ := askEnv(t)
 	h.ticks = 5000 // started long before first_seen: rule (b) waits 2 s
 	id := e.request()
-	Run(e.cfg)
+	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || r.Result != ResultClear || r.Polkit != "124" || len(r.Reasons) != 0 || len(r.NotChecked) != 0 {
+	if !ok || r.Result != checker.ResultClear || r.Polkit != "124" || len(r.Reasons) != 0 || len(r.NotChecked) != 0 {
 		t.Errorf("%+v", r)
 	}
-	if e.clock.slept() != Settle {
+	if e.clock.slept() != checker.Settle {
 		t.Errorf("an old polkitd: waited %d", e.clock.slept())
 	}
 	if !b.closed {
@@ -45,16 +46,16 @@ func TestPolkitStartFromTheBus(t *testing.T) {
 	e, _, h, _ := askEnv(t)
 	h.ticks = uint64(e.clock.ns/TickNS) + 1
 	id := e.request()
-	Run(e.cfg)
-	if r, ok := e.result(id); !ok || r.Result != ResultClear || e.clock.slept() != 0 {
+	checker.Run(e.cfg)
+	if r, ok := e.result(id); !ok || r.Result != checker.ResultClear || e.clock.slept() != 0 {
 		t.Errorf("(a): %+v slept %v", r, e.clock.sleeps)
 	}
 	// started in the same tick as first_seen, or before: not strictly after
 	e2, _, h2, _ := askEnv(t)
 	h2.ticks = uint64(e2.clock.ns / TickNS)
 	e2.request()
-	Run(e2.cfg)
-	if e2.clock.slept() != Settle {
+	checker.Run(e2.cfg)
+	if e2.clock.slept() != checker.Settle {
 		t.Errorf("a start at first_seen: waited %d", e2.clock.slept())
 	}
 }
@@ -72,8 +73,8 @@ func TestPolkitRestartedDuringThePass(t *testing.T) {
 	// after, and 501 from then on
 	b.pids, b.pidCalls = []uint32{500, 500, 501}, 0
 	id := e.request()
-	Run(e.cfg)
-	if r, ok := e.result(id); !ok || r.Result != ResultClear {
+	checker.Run(e.cfg)
+	if r, ok := e.result(id); !ok || r.Result != checker.ResultClear {
 		t.Errorf("%+v", r)
 	}
 	if b.listCalls < 4 {
@@ -91,12 +92,12 @@ func TestPolkitRestartedPastTheBudget(t *testing.T) {
 	b.pids, b.pidCalls = []uint32{500, 500, 501}, 0
 	a.Between = func() { e.clock.ns += e.cfg.Budget } // the questions took it all
 	if e.cfg.Budget == 0 {
-		e.cfg.Budget = DefaultBudget
+		e.cfg.Budget = checker.DefaultBudget
 	}
 	id := e.request()
-	Run(e.cfg)
+	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || !slices.Equal(r.NotChecked, []string{CodeChanged}) {
+	if !ok || !slices.Equal(r.NotChecked, []string{checker.CodeChanged}) {
 		t.Errorf("%+v", r)
 	}
 }
@@ -107,9 +108,9 @@ func TestPolkitdStoppedIsNotChecked(t *testing.T) {
 	b.pidErr = ErrNoOwner
 	h.installed = true // its unit is there, it is just not running
 	id := e.request()
-	Run(e.cfg)
+	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodePolkitDown}) {
+	if !ok || r.Result != checker.ResultNotChecked || !slices.Equal(r.NotChecked, []string{checker.CodePolkitDown}) {
 		t.Errorf("%+v", r)
 	}
 }
@@ -119,9 +120,9 @@ func TestNoPolkitRouteIsClear(t *testing.T) {
 	b.versionErr = errors.New("ServiceUnknown")
 	b.pidErr = ErrNoOwner
 	id := e.request()
-	Run(e.cfg)
+	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || r.Result != ResultClear || r.Polkit != "" {
+	if !ok || r.Result != checker.ResultClear || r.Polkit != "" {
 		t.Errorf("%+v", r)
 	}
 	if len(b.checkSeen) != 0 {
@@ -144,9 +145,9 @@ func TestPolkitAppearingDuringThePassIsAsked(t *testing.T) {
 	wrap := &flipBus{fakeBus: b, flip: func() { b.versionErr, b.pidErr = nil, nil; n++ }}
 	a.Open = func(context_ context.Context) (Bus, error) { return wrap, nil }
 	id := e.request()
-	Run(e.cfg)
+	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || n != 1 || r.Result != ResultClear || r.Polkit != "124" {
+	if !ok || n != 1 || r.Result != checker.ResultClear || r.Polkit != "124" {
 		t.Errorf("flipped %d: %+v", n, r)
 	}
 }

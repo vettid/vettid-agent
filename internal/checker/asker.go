@@ -11,14 +11,15 @@ type Answer struct {
 	Polkit     string
 }
 
-// Asker asks logind and polkitd (§6); BusAsker is the production one.
-type Asker interface{ Ask() Answer }
+// Asker asks logind and polkitd about the member of the uid (§6); the
+// pass reads the uid once. The package busask has the production one.
+type Asker interface{ Ask(uid uint32) Answer }
 
 // NoBusAsker answers "not checked" with one fixed code, as part C1 did: no
 // bus question is made. It stays for builds and tests with no bus.
 type NoBusAsker struct{}
 
 // Ask answers not checked.
-func (NoBusAsker) Ask() Answer {
+func (NoBusAsker) Ask(uint32) Answer {
 	return Answer{Result: ResultNotChecked, NotChecked: []string{CodeNoBus}}
 }

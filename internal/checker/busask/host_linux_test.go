@@ -1,13 +1,15 @@
 //go:build linux
 
-package checker
+package busask
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCgroupSession(t *testing.T) {
@@ -78,15 +80,25 @@ func TestSessionProcess(t *testing.T) {
 		11: {"1000\t1000\t1000\t1000", "", sc("3"), 106},  // later: the lowest pid is taken
 		12: {"1000\t1000\t1000\t1000", "", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n", 107},
 	})
-	p, err := h.SessionProcess(1000, "3")
+	p, err := h.SessionProcess(context.Background(), 1000, "3", 0)
 	if err != nil || p != (Proc{PID: 10, Start: 105}) {
 		t.Fatalf("%+v %v", p, err)
 	}
-	if _, err := h.SessionProcess(1000, "9"); !errors.Is(err, ErrNoProcess) {
+	if _, err := h.SessionProcess(context.Background(), 1000, "9", 0); !errors.Is(err, ErrNoProcess) {
 		t.Errorf("a session with no process: %v", err)
 	}
-	if _, err := h.SessionProcess(1002, "3"); !errors.Is(err, ErrNoProcess) {
+	if _, err := h.SessionProcess(context.Background(), 1002, "3", 0); !errors.Is(err, ErrNoProcess) {
 		t.Errorf("another uid: %v", err)
+	}
+	// the leader is skipped: the next one is taken, and with it the only
+	// one left, none
+	if q, err := h.SessionProcess(context.Background(), 1000, "3", 10); err != nil || q.PID != 11 {
+		t.Errorf("leader 10: %+v %v", q, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := h.SessionProcess(ctx, 1000, "3", 0); err == nil || errors.Is(err, ErrNoProcess) {
+		t.Errorf("a search past the budget: %v", err)
 	}
 	if !h.InSession(p, 1000, "3") || h.InSession(p, 1000, "4") || h.InSession(Proc{PID: 10, Start: 999}, 1000, "3") || h.InSession(Proc{PID: 99, Start: 1}, 1000, "3") {
 		t.Error("InSession")
@@ -119,7 +131,7 @@ func TestOpenPidfdConfirmsTheProcess(t *testing.T) {
 }
 
 func TestStartWaiterRefusesRoot(t *testing.T) {
-	if _, err := NewHost().StartWaiter(0); err == nil {
+	if _, err := NewHost().StartWaiter(0, time.Second); err == nil {
 		t.Error("the waiting program as root")
 	}
 }

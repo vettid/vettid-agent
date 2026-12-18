@@ -195,7 +195,7 @@ func Run(c Config) {
 			ans = notChecked(code)
 			break
 		}
-		ans = c.Asker.Ask()
+		ans = c.Asker.Ask(uid)
 		again, serr := p.snapshot()
 		if p.clockErr != nil {
 			// A reading that failed in the second snapshot decides nothing,

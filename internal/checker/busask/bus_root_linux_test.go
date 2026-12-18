@@ -1,6 +1,6 @@
 //go:build linux
 
-package checker
+package busask
 
 // Root tests of the bus questions against the real system, run in a VM:
 //
@@ -18,6 +18,7 @@ package checker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -33,6 +34,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // TestMain makes this test binary the checker's waiting program when the
@@ -82,8 +84,8 @@ func inUnit(t *testing.T) bool {
 	return true
 }
 
-func realAsker(ctx context.Context, uid uint32) *BusAsker {
-	return &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost(), Member: func() (uint32, error) { return uid, nil }}
+func realAsker(ctx context.Context) *BusAsker {
+	return &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost()}
 }
 
 func uidOf(t *testing.T, u *user.User) uint32 {
@@ -129,12 +131,15 @@ func openSession(t *testing.T, u *user.User) (pid int, stop func()) {
 // recordBus notes whom polkit was asked about, and can hook the sessions.
 type recordBus struct {
 	Bus
-	mu      sync.Mutex
-	pids    map[int]bool
-	pidfds  int
-	listed  int
-	onList  func(n int)
-	lastErr error
+	mu     sync.Mutex
+	pids   map[int]bool
+	pidfds int
+	listed int
+	onList func(n int)
+	// afterList runs after the real list was read, with it: a session may
+	// end here, between the list and the Class read.
+	afterList func(n int, list []Session)
+	lastErr   error
 }
 
 func (r *recordBus) CheckAuthorization(ctx context.Context, s Subject, a string) (CheckReply, error) {
@@ -158,7 +163,11 @@ func (r *recordBus) ListSessions(ctx context.Context) ([]Session, error) {
 	if r.onList != nil {
 		r.onList(n)
 	}
-	return r.Bus.ListSessions(ctx)
+	list, err := r.Bus.ListSessions(ctx)
+	if r.afterList != nil && err == nil {
+		r.afterList(n, list)
+	}
+	return list, err
 }
 
 func recorded(a *BusAsker) *recordBus {
@@ -190,13 +199,13 @@ func TestRootAskNoSession(t *testing.T) {
 	if inUnit(t) {
 		return
 	}
-	a := realAsker(context.Background(), uidOf(t, u))
+	a := realAsker(context.Background())
 	rb := recorded(a)
 	defer a.Close()
 	start := time.Now()
-	got := a.Ask()
+	got := a.Ask(uidOf(t, u))
 	t.Logf("%v: %+v", time.Since(start), got)
-	if got.Result != ResultClear || got.Polkit == "" || len(got.NotChecked) != 0 || len(got.Reasons) != 0 {
+	if got.Result != checker.ResultClear || got.Polkit == "" || len(got.NotChecked) != 0 || len(got.Reasons) != 0 {
 		t.Fatalf("%+v", got)
 	}
 	l := rb.asked()
@@ -222,13 +231,13 @@ func TestRootAskInSession(t *testing.T) {
 		return
 	}
 	pid, _ := openSession(t, u)
-	a := realAsker(context.Background(), uidOf(t, u))
+	a := realAsker(context.Background())
 	rb := recorded(a)
 	defer a.Close()
-	got := a.Ask()
+	got := a.Ask(uidOf(t, u))
 	t.Logf("%+v asked %v", got, rb.asked())
-	if got.Result != ResultClear && got.Result != ResultAdmin {
-		t.Fatalf("%+v", got)
+	if got.Result != checker.ResultClear {
+		t.Fatalf("a fresh member must be clear: %+v", got)
 	}
 	if l := rb.asked(); len(l) != 2 {
 		t.Fatalf("asked about %v: the session's process and the no-session subject", l)
@@ -251,14 +260,14 @@ func TestRootAskPolkitStopped(t *testing.T) {
 	sh(t, "systemctl", "stop", "polkit.service")
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultBudgetDuration)
 	defer cancel()
-	a := realAsker(ctx, uidOf(t, u))
+	a := realAsker(ctx)
 	defer a.Close()
 	if _, _, known := a.Identity(); known {
 		t.Error("polkitd's identity is known while it is stopped")
 	}
-	got := a.Ask()
+	got := a.Ask(uidOf(t, u))
 	t.Logf("%+v", got)
-	if got.Result != ResultNotChecked || len(got.NotChecked) != 1 || got.NotChecked[0] != CodePolkitDown {
+	if got.Result != checker.ResultNotChecked || len(got.NotChecked) != 1 || got.NotChecked[0] != checker.CodePolkitDown {
 		t.Errorf("%+v", got)
 	}
 }
@@ -273,11 +282,11 @@ func TestRootAskLogindStopped(t *testing.T) {
 	t.Cleanup(func() { _ = exec.Command("systemctl", "start", "systemd-logind.service").Run() })
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultBudgetDuration)
 	defer cancel()
-	a := realAsker(ctx, uidOf(t, u))
+	a := realAsker(ctx)
 	defer a.Close()
-	got := a.Ask()
+	got := a.Ask(uidOf(t, u))
 	t.Logf("%+v", got)
-	if got.Result != ResultNotChecked || len(got.NotChecked) != 1 || got.NotChecked[0] != CodeLogind {
+	if got.Result != checker.ResultNotChecked || len(got.NotChecked) != 1 || got.NotChecked[0] != checker.CodeLogind {
 		t.Errorf("%+v", got)
 	}
 }
@@ -291,7 +300,7 @@ func TestRootAskSessionOpenedDuringThePass(t *testing.T) {
 	}
 	var pid int
 	rounds := 0
-	a := realAsker(context.Background(), uidOf(t, u))
+	a := realAsker(context.Background())
 	a.Between = func() {
 		rounds++
 		if rounds == 1 {
@@ -300,13 +309,13 @@ func TestRootAskSessionOpenedDuringThePass(t *testing.T) {
 	}
 	rb := recorded(a)
 	defer a.Close()
-	got := a.Ask()
+	got := a.Ask(uidOf(t, u))
 	t.Logf("%+v rounds %d asked %v", got, rounds, rb.asked())
 	if rounds != 2 {
 		t.Errorf("the pass was asked %d times, want 2: the first answers are discarded", rounds)
 	}
-	if got.Result != ResultClear && got.Result != ResultAdmin {
-		t.Fatalf("%+v", got)
+	if got.Result != checker.ResultClear {
+		t.Fatalf("a fresh member must be clear: %+v", got)
 	}
 	found := false
 	for _, p := range rb.asked() {
@@ -318,7 +327,7 @@ func TestRootAskSessionOpenedDuringThePass(t *testing.T) {
 }
 
 // DefaultBudgetDuration is the pass's budget as a duration.
-const DefaultBudgetDuration = time.Duration(DefaultBudget)
+const DefaultBudgetDuration = time.Duration(checker.DefaultBudget)
 
 // The whole pass, many times, with the member in a session: the time of
 // each (the bus connection, the digest, both session reads, the subjects,
@@ -334,18 +343,18 @@ func TestRootPassTiming(t *testing.T) {
 	openSession(t, u)
 	e := rootEnv(t)
 	e.cfg.Clock = nil // the real CLOCK_BOOTTIME
-	e.cfg.Inputs = DefaultInputs()
+	e.cfg.Inputs = checker.DefaultInputs()
 	uid := uidOf(t, u)
 	e.cfg.Member = func() (uint32, error) { return uid, nil }
-	e.cfg.Boot = BootID
-	run := func() (time.Duration, Result) {
+	e.cfg.Boot = checker.BootID
+	run := func() (time.Duration, checker.Result) {
 		ctx, cancel := context.WithTimeout(context.Background(), DefaultBudgetDuration)
 		defer cancel()
-		a := realAsker(ctx, uid)
+		a := realAsker(ctx)
 		e.cfg.Asker, e.cfg.Polkit = a, a
 		id := e.request()
 		start := time.Now()
-		Run(e.cfg)
+		checker.Run(e.cfg)
 		d := time.Since(start)
 		r, _ := e.result(id)
 		return d, r
@@ -357,7 +366,7 @@ func TestRootPassTiming(t *testing.T) {
 	var ds []time.Duration
 	for i := 0; i < 20; i++ {
 		d, r := run()
-		if r.Result != ResultClear && r.Result != ResultAdmin {
+		if r.Result != checker.ResultClear {
 			t.Fatalf("pass %d: %+v", i, r)
 		}
 		ds = append(ds, d)
@@ -434,15 +443,263 @@ func TestRootAskLingeringMember(t *testing.T) {
 			t.Logf("logind lists for the member: %s, class %s", f[0], sh(t, "loginctl", "show-session", f[0], "-p", "Class", "--value"))
 		}
 	}
-	a := realAsker(context.Background(), uidOf(t, u))
+	a := realAsker(context.Background())
 	rb := recorded(a)
 	defer a.Close()
-	got := a.Ask()
+	got := a.Ask(uidOf(t, u))
 	t.Logf("%+v asked %v", got, rb.asked())
-	if got.Result != ResultClear && got.Result != ResultAdmin {
-		t.Fatalf("%+v", got)
+	if got.Result != checker.ResultClear {
+		t.Fatalf("a fresh member must be clear: %+v", got)
 	}
 	if l := rb.asked(); len(l) != 1 {
 		t.Errorf("asked about %v: only the no-session subject", l)
+	}
+}
+
+// sessionEnded waits until logind lists no session for the uid.
+func sessionEnded(t *testing.T, uid string) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		gone := true
+		for _, r := range strings.Split(sh(t, "loginctl", "list-sessions", "--no-legend"), "\n") {
+			if f := strings.Fields(r); len(f) > 1 && f[1] == uid {
+				if class := sh(t, "loginctl", "show-session", f[0], "-p", "Class", "--value"); !strings.HasPrefix(class, "manager") {
+					gone = false
+				}
+			}
+		}
+		if gone {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("the session did not end")
+}
+
+// A session that ends between the list and its Class read: logind answers
+// the property read of the vanished object with UnknownObject (read here as
+// NoSuchSession), so the sessions are read again, and the pass is clear.
+func TestRootAskSessionEndsBetweenListAndClass(t *testing.T) {
+	u := testMember(t)
+	if inUnit(t) {
+		return
+	}
+	_, stop := openSession(t, u)
+	a := realAsker(context.Background())
+	rb := recorded(a)
+	var stale Session
+	var staleErr error
+	rb.afterList = func(n int, list []Session) {
+		if n != 0 {
+			return
+		}
+		for _, s := range list {
+			if s.UID == uidOf(t, u) && !strings.HasPrefix(s.Seat, "x") {
+				stale = s
+			}
+		}
+		stop()
+		sessionEnded(t, u.Uid)
+		_, staleErr = rb.Bus.SessionClass(context.Background(), stale)
+		var raw error
+		_, raw = rb.Bus.(*dbusBus).getString(context.Background(), loginName, stale.Path, "org.freedesktop.login1.Session", "Class", 0)
+		t.Logf("the vanished session's Class read: %v (as the seam gives it: %v)", raw, staleErr)
+	}
+	defer a.Close()
+	got := a.Ask(uidOf(t, u))
+	t.Logf("%+v lists %d", got, rb.listed)
+	if !errors.Is(staleErr, ErrNoSuchSession) {
+		t.Errorf("a read of the vanished session gave %v, not ErrNoSuchSession", staleErr)
+	}
+	if got.Result != checker.ResultClear || rb.listed < 3 {
+		t.Errorf("%+v after %d lists", got, rb.listed)
+	}
+}
+
+// The waiting child killed while the questions run: its answers are
+// discarded and the pass is not checked.
+func TestRootAskWaiterKilledDuringThePass(t *testing.T) {
+	u := testMember(t)
+	if inUnit(t) {
+		return
+	}
+	a := realAsker(context.Background())
+	rb := recorded(a)
+	a.Between = func() {
+		for _, pid := range rb.asked() {
+			if cg, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid)); cgroupSession(string(cg)) == "" {
+				_ = unix.Kill(pid, unix.SIGKILL)
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	defer a.Close()
+	got := a.Ask(uidOf(t, u))
+	t.Logf("%+v", got)
+	if got.Result != checker.ResultNotChecked || len(got.NotChecked) != 1 || got.NotChecked[0] != checker.CodeNoSessionSubj {
+		t.Errorf("%+v", got)
+	}
+}
+
+// The waiting child as /proc shows it: only the standard descriptors, the
+// member's groups, NoNewPrivs, no capabilities, not in a session.
+func TestRootWaiterProcess(t *testing.T) {
+	u := testMember(t)
+	if inUnit(t) {
+		return
+	}
+	w, err := NewHost().StartWaiter(uidOf(t, u), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	pid := w.Proc().PID
+	ents, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if n, _ := strconv.Atoi(e.Name()); n > 2 {
+			link, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, e.Name()))
+			t.Errorf("the child holds descriptor %d (%s)", n, link)
+		}
+	}
+	st, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	var groups, caps []string
+	for _, l := range strings.Split(string(st), "\n") {
+		if g, ok := strings.CutPrefix(l, "Groups:"); ok {
+			groups = strings.Fields(g)
+		}
+		if c, ok := strings.CutPrefix(l, "CapEff:"); ok {
+			caps = append(caps, strings.TrimSpace(c))
+		}
+	}
+	want := strings.Fields(sh(t, "id", "-G", u.Username))
+	sort.Strings(groups)
+	sort.Strings(want)
+	if !slices.Equal(groups, want) {
+		t.Errorf("the child holds groups %v, the database gives %v", groups, want)
+	}
+	if nnp, found := admincheck.StatusNoNewPrivs(string(st)); !nnp || !found {
+		t.Error("NoNewPrivs is not set")
+	}
+	if !admincheck.StatusUids(string(st), u.Uid) {
+		t.Error("the child's uids are not all the member's")
+	}
+	if len(caps) != 1 || strings.Trim(caps[0], "0") != "" {
+		t.Errorf("capabilities %v", caps)
+	}
+	cg, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if cgroupSession(string(cg)) != "" {
+		t.Errorf("the child is in a session: %s", cg)
+	}
+	if !w.Alive() {
+		t.Error("not alive")
+	}
+	w.Close()
+	if w.Alive() {
+		t.Error("alive after Close")
+	}
+}
+
+// A session on a seat, where one can be made: UserActive and the active and
+// inactive kinds meet the real logind. A headless VM may give none.
+func TestRootAskSeatSession(t *testing.T) {
+	u := testMember(t)
+	if inUnit(t) {
+		return
+	}
+	unit := fmt.Sprintf("vettid-c2-seat-%d", time.Now().UnixNano())
+	out, err := exec.Command("systemd-run", "--collect", "--quiet", "--unit", unit, "-p", "User="+u.Username, "-p", "PAMName=login",
+		"-p", "TTYPath=/dev/tty9", "-p", "StandardInput=tty", "-p", "TTYReset=yes", "-p", "TTYVHangup=yes", "/bin/sleep", "600").CombinedOutput()
+	if err != nil {
+		t.Skipf("no seat session could be started here: %v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("systemctl", "stop", unit+".service").Run() })
+	time.Sleep(time.Second)
+	seat := ""
+	for _, r := range strings.Split(sh(t, "loginctl", "list-sessions", "--no-legend"), "\n") {
+		if f := strings.Fields(r); len(f) > 1 && f[1] == u.Uid {
+			if sv := sh(t, "loginctl", "show-session", f[0], "-p", "Seat", "--value"); sv != "" {
+				seat = sv
+				t.Logf("session %s on %s, user state %s", f[0], sv, sh(t, "loginctl", "show-user", u.Uid, "-p", "State", "--value"))
+			}
+		}
+	}
+	if seat == "" {
+		t.Skip("logind gave the session no seat (a headless machine): the active and inactive kinds are not exercised for real")
+	}
+	a := realAsker(context.Background())
+	rb := recorded(a)
+	defer a.Close()
+	b, err := a.getBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.UserActive(context.Background(), uidOf(t, u)); err != nil {
+		t.Fatalf("UserActive: %v", err)
+	}
+	got := a.Ask(uidOf(t, u))
+	t.Logf("%+v asked %v", got, rb.asked())
+	if got.Result != checker.ResultClear {
+		t.Errorf("%+v", got)
+	}
+}
+
+type countAsker struct {
+	*BusAsker
+	n int
+}
+
+func (c *countAsker) Ask(uid uint32) checker.Answer { c.n++; return c.BusAsker.Ask(uid) }
+
+// polkitd restarted during a pass (from the hook between the questions and
+// the second read): the pass's identity read at its end differs, the answers
+// are discarded and asked again.
+func TestRootPolkitRestartedDuringThePass(t *testing.T) {
+	u := testMember(t)
+	if inUnit(t) {
+		return
+	}
+	e := rootEnv(t)
+	e.cfg.Clock = nil
+	e.cfg.Inputs = checker.DefaultInputs()
+	uid := uidOf(t, u)
+	e.cfg.Member = func() (uint32, error) { return uid, nil }
+	e.cfg.Boot = checker.BootID
+	run := func(between func()) (int, checker.Result) {
+		clock := checker.BootClock()
+		now, _ := clock.Now()
+		ctx, cancel, left := BootContext(clock.Now, now+checker.DefaultBudget)
+		defer cancel()
+		a := realAsker(ctx)
+		a.Left = left
+		a.Between = between
+		ca := &countAsker{BusAsker: a}
+		e.cfg.Asker, e.cfg.Polkit = ca, a
+		id := e.request()
+		checker.Run(e.cfg)
+		r, _ := e.result(id)
+		return ca.n, r
+	}
+	n, r := run(nil)
+	t.Logf("warm-up: %d asks %+v", n, r)
+	time.Sleep(2100 * time.Millisecond)
+	if n, r := run(nil); n != 1 || r.Result != checker.ResultClear {
+		t.Fatalf("without a restart: %d asks, %+v", n, r)
+	}
+	restarted := false
+	n, r = run(func() {
+		if !restarted {
+			restarted = true
+			sh(t, "systemctl", "restart", "polkit.service")
+		}
+	})
+	t.Logf("with a restart: %d asks %+v", n, r)
+	if n < 2 {
+		t.Errorf("the pass was asked %d time: the restart did not discard the answers", n)
+	}
+	if r.Result != checker.ResultClear {
+		t.Errorf("%+v", r)
 	}
 }

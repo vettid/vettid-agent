@@ -279,7 +279,7 @@ func TestRequestWrittenDuringAPassIsAnsweredByTheNext(t *testing.T) {
 		if later == "" {
 			later = e.request()
 		}
-		return NoBusAsker{}.Ask()
+		return NoBusAsker{}.Ask(0)
 	})
 	Run(e.cfg)
 	if _, ok := e.result(first); !ok {
@@ -302,7 +302,7 @@ func TestRequestWrittenDuringAPassIsAnsweredByTheNext(t *testing.T) {
 
 type askerFunc func() Answer
 
-func (f askerFunc) Ask() Answer { return f() }
+func (f askerFunc) Ask(uint32) Answer { return f() }
 
 func TestMemberOrBootUnreadableAnswersAndEmptiesReq(t *testing.T) {
 	for _, c := range []struct {
@@ -636,7 +636,7 @@ func TestAChangeDuringTheQuestionsDiscardsTheAnswers(t *testing.T) {
 		if calls == 1 {
 			e.rule("50-a.rules", "changed during the questions")
 		}
-		return NoBusAsker{}.Ask()
+		return NoBusAsker{}.Ask(0)
 	})
 	id := e.request()
 	start := e.clock.ns
@@ -654,7 +654,7 @@ func TestAChangeDuringTheQuestionsPastTheBudgetIsNotChecked(t *testing.T) {
 	e.cfg.Asker = askerFunc(func() Answer {
 		e.rule("50-a.rules", "changed")
 		e.clock.ns += e.cfg.Budget // the questions took the whole budget
-		return NoBusAsker{}.Ask()
+		return NoBusAsker{}.Ask(0)
 	})
 	id := e.request()
 	Run(e.cfg)
@@ -712,7 +712,7 @@ func TestPolkitStartRule(t *testing.T) {
 		if asks == 1 {
 			pk4.pid, pk4.start = 8, e4.clock.ns
 		}
-		return NoBusAsker{}.Ask()
+		return NoBusAsker{}.Ask(0)
 	})
 	e4.request()
 	Run(e4.cfg)

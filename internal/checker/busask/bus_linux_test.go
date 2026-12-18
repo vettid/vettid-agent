@@ -1,6 +1,6 @@
 //go:build linux
 
-package checker
+package busask
 
 import (
 	"bytes"
@@ -340,5 +340,58 @@ func TestNonUTF8IsRefusedTwice(t *testing.T) {
 	}
 	if _, err := decodeNames([]any{[]string{bad}}); !errors.Is(err, ErrBadReply) {
 		t.Errorf("names: %v", err)
+	}
+}
+
+func TestDecodeUint32Prop(t *testing.T) {
+	if n, err := decodeUint32Prop(roundTrip(t, dbus.MakeVariant(uint32(1825)))); err != nil || n != 1825 {
+		t.Errorf("%d %v", n, err)
+	}
+	for name, body := range map[string][]any{
+		"a string": {dbus.MakeVariant("1")}, "an int32": {dbus.MakeVariant(int32(1))}, "not a variant": {uint32(1)}, "none": nil,
+	} {
+		if _, err := decodeUint32Prop(roundTrip(t, body...)); !errors.Is(err, ErrBadReply) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// A long description (a translation) is allowed; a long id or annotation is
+// not.
+func TestActionTextLimits(t *testing.T) {
+	long := strings.Repeat("d", MaxString*4)
+	rows := goodActions()
+	rows[0].Desc, rows[0].Msg, rows[0].Vendor, rows[0].URL, rows[0].Icon = long, long, long, long, long
+	if _, err := decodeActions(roundTrip(t, rows)); err != nil {
+		t.Errorf("long free text: %v", err)
+	}
+	rows = goodActions()
+	rows[0].Desc = strings.Repeat("d", MaxText+1)
+	if _, err := decodeActions(roundTrip(t, rows)); !errors.Is(err, ErrBadReply) {
+		t.Errorf("text past MaxText: %v", err)
+	}
+	rows = goodActions()
+	rows[0].ID = strings.Repeat("i", MaxString+1)
+	if _, err := decodeActions(roundTrip(t, rows)); !errors.Is(err, ErrBadReply) {
+		t.Errorf("a long id: %v", err)
+	}
+}
+
+func TestVanishedObjects(t *testing.T) {
+	for name, want := range map[string]error{
+		"org.freedesktop.DBus.Error.UnknownObject":    ErrNoSuchSession,
+		"org.freedesktop.DBus.Error.UnknownInterface": ErrNoSuchSession,
+		"org.freedesktop.DBus.Error.UnknownMethod":    ErrNoSuchSession,
+	} {
+		if got := vanished(dbus.Error{Name: name}, ErrNoSuchSession); got != want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	other := dbus.Error{Name: "org.freedesktop.DBus.Error.AccessDenied"}
+	if got := vanished(other, ErrNoSuchSession); errors.Is(got, ErrNoSuchSession) {
+		t.Error("AccessDenied read as a vanished session")
+	}
+	if vanished(nil, ErrNoSuchSession) != nil {
+		t.Error("nil")
 	}
 }

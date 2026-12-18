@@ -1,15 +1,14 @@
 //go:build linux
 
-package checker
+package busask
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
-	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // Main is `vettid-agent checker --name <n>`, run by
@@ -21,18 +20,24 @@ func Main(name string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vettid-agent checker runs as root only.")
 		return 2
 	}
-	// The questions to the bus are made under the pass's own 4 seconds.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(DefaultBudget))
+	// The questions to the bus are made under the pass's own 4 seconds on
+	// CLOCK_BOOTTIME.
+	clock := checker.BootClock()
+	now, err := clock.Now()
+	if err != nil {
+		now = 0 // the pass itself answers not checked for an unreadable clock
+	}
+	ctx, cancel, left := BootContext(clock.Now, now+checker.DefaultBudget)
 	defer cancel()
 	member := func() (uint32, error) {
 		c, err := channel.ReadServiceConfig(name)
 		return c.MemberUID, err
 	}
-	asker := &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost(), Member: member}
-	Run(Config{
-		Chain:  ProdChain(name),
+	asker := &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost(), Left: left}
+	checker.Run(checker.Config{
+		Chain:  checker.ProdChain(name),
 		Member: member,
-		Inputs: DefaultInputs(),
+		Inputs: checker.DefaultInputs(),
 		Asker:  asker,
 		Polkit: asker,
 	})

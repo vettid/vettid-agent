@@ -1,6 +1,6 @@
 //go:build linux
 
-package checker
+package busask
 
 // The real Bus (ask.go): a private connection to the system bus with
 // EXTERNAL authentication, github.com/godbus/dbus/v5. This is the only file
@@ -174,7 +174,35 @@ func (b *dbusBus) SessionClass(ctx context.Context, s Session) (string, error) {
 	if !strings.HasPrefix(s.Path, sessionPfx) {
 		return "", ErrBadReply
 	}
-	return b.getString(ctx, loginName, s.Path, "org.freedesktop.login1.Session", "Class", dbus.FlagNoAutoStart)
+	v, err := b.getString(ctx, loginName, s.Path, "org.freedesktop.login1.Session", "Class", dbus.FlagNoAutoStart)
+	return v, vanished(err, ErrNoSuchSession)
+}
+
+// vanished: a property read on an object that has just gone is answered
+// with UnknownObject (sd-bus, measured), not logind's NoSuchSession; it
+// means the same here. UnknownInterface and UnknownMethod are read the
+// same, since a vanished object may be answered either way.
+func vanished(err, as error) error {
+	var de dbus.Error
+	if errors.As(err, &de) {
+		switch de.Name {
+		case "org.freedesktop.DBus.Error.UnknownObject", "org.freedesktop.DBus.Error.UnknownInterface",
+			"org.freedesktop.DBus.Error.UnknownMethod":
+			return as
+		}
+	}
+	return err
+}
+
+func (b *dbusBus) SessionLeader(ctx context.Context, s Session) (uint32, error) {
+	if !strings.HasPrefix(s.Path, sessionPfx) {
+		return 0, ErrBadReply
+	}
+	body, err := b.call(ctx, loginName, s.Path, propsGet, dbus.FlagNoAutoStart, "org.freedesktop.login1.Session", "Leader")
+	if err != nil {
+		return 0, vanished(err, ErrNoSuchSession)
+	}
+	return decodeUint32Prop(body)
 }
 
 func (b *dbusBus) UserActive(ctx context.Context, uid uint32) (bool, error) {
@@ -191,7 +219,7 @@ func (b *dbusBus) UserActive(ctx context.Context, uid uint32) (bool, error) {
 	}
 	state, err := b.getString(ctx, loginName, string(p), "org.freedesktop.login1.User", "State", dbus.FlagNoAutoStart)
 	if err != nil {
-		return false, err
+		return false, vanished(err, ErrNoSuchUser)
 	}
 	return state == "active", nil
 }
@@ -244,6 +272,12 @@ func okString(s string) bool {
 	return len(s) <= MaxString && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
+// okText is the same for an action's free text (description, message,
+// vendor, URL, icon), where a long translation is allowed: MaxText bytes.
+func okText(s string) bool {
+	return len(s) <= MaxText && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+
 // decodeStringProp is Properties.Get's reply for a string property.
 func decodeStringProp(body []any) (string, error) {
 	if len(body) != 1 {
@@ -258,6 +292,22 @@ func decodeStringProp(body []any) (string, error) {
 		return "", ErrBadReply
 	}
 	return s, nil
+}
+
+// decodeUint32Prop is Properties.Get's reply for a uint32 property.
+func decodeUint32Prop(body []any) (uint32, error) {
+	if len(body) != 1 {
+		return 0, ErrBadReply
+	}
+	v, ok := body[0].(dbus.Variant)
+	if !ok {
+		return 0, ErrBadReply
+	}
+	n, ok := v.Value().(uint32)
+	if !ok {
+		return 0, ErrBadReply
+	}
+	return n, nil
 }
 
 // decodeNames is ListActivatableNames's `as`.
@@ -384,7 +434,8 @@ func decodeActions(body []any) (map[string]admincheck.Action, error) {
 		var str [6]string
 		for i := range str {
 			s, ok := r[i].(string)
-			if !ok || !okString(s) {
+			// the id (field 0) is tight; the free text is looser
+			if !ok || (i == 0 && !okString(s)) || (i > 0 && !okText(s)) {
 				return nil, ErrBadReply
 			}
 			str[i] = s
