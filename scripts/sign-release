@@ -379,7 +379,7 @@ git ls-tree -r -t -z --name-only "$commit" >"$work/paths" || fail "could not lis
 if [ -n "$(LC_ALL=C tr -d '\040-\176\000' <"$work/paths" | head -c 1)" ]; then
   fail "$tag has a path that is not printable ASCII: it is not released"
 fi
-same="$(tr '\000' '\n' <"$work/paths" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sort | uniq -d | head -n 3)"
+same="$(tr '\000' '\n' <"$work/paths" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sort | uniq -d | head -n 3)"
 [ -z "$same" ] || fail "$tag has paths that differ only in case ($same): it is not released"
 mkdir "$work/src" "$work/checkout"
 cleangit=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
