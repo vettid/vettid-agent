@@ -134,3 +134,53 @@ func TestRunNoFreeSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestArmRunPanicGivesBack: a panic inside armRun, once the secret's file
+// is written and the runner's password read, gives back the count of
+// runs and the hold, clears the password and removes the file, and goes
+// on to the caller; the slot stays taken.
+func TestArmRunPanicGivesBack(t *testing.T) {
+	f := newRunFixture(t)
+	t.Cleanup(func() { armHook = nil })
+	var password []byte
+	armHook = func(s *runstart.Spec) {
+		password = s.Password
+		panic("a test panic")
+	}
+	rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserve: %+v", o)
+	}
+	secretPath := filepath.Join(rr.lease.Folders.Path(runfolders.Secret), secretFileName)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic did not go on to the caller")
+			}
+		}()
+		f.ss.armRun(f.h, rr, []string{"a"}, nil, runSecret{way: runstart.WayFile, name: "TOKEN_FILE", value: []byte("S3cret-file")}, o)
+	}()
+	if len(password) == 0 || strings.Trim(string(password), "\x00") != "" {
+		t.Errorf("the runner's password was not cleared (%d bytes)", len(password))
+	}
+	if _, err := os.Lstat(secretPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the secret's file: %v, want it gone", err)
+	}
+	done := make(chan struct{})
+	go func() { f.ss.runs.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the count of runs was not given back")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for holds, _ := f.h.now(); holds != 0; holds, _ = f.h.now() {
+		if time.Now().After(deadline) {
+			t.Fatalf("holds %d, want 0", holds)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := joined(f.ss); got != "Run slot 1: in use.\nRun slot 2: free." {
+		t.Errorf("the slots: %q", got)
+	}
+}

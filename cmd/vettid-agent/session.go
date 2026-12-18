@@ -106,11 +106,22 @@ func (s session) run(ctx context.Context) error {
 	if mcpRequestOptions != nil {
 		mcpRequestOptions(&ro)
 	}
+	var runs mcp.Runs
+	// The session's runs end as soon as it stops serving (closeRuns, in
+	// the serving goroutine), and again, doing nothing, after the request
+	// client has closed (deferred before it): no run starts after the
+	// first, every run still waiting is given back, the kept answers are
+	// zeroed.
+	closeRuns := func() {
+		if c, ok := runs.(interface{ Close() }); ok {
+			c.Close()
+		}
+	}
+	defer closeRuns()
 	reqs = request.New(conn, mgr, ro)
 	// Closed last: it zeroes every result still kept.
 	defer reqs.Close()
 	held := func() bool { return mgr.Held() || grants.Held() }
-	var runs mcp.Runs
 	if s.Runs != nil {
 		runs = s.Runs(reqs)
 	}
@@ -141,6 +152,9 @@ func (s session) run(ctx context.Context) error {
 		if err := srv.Serve(ctx, s.In, s.Out); err != nil && ctx.Err() == nil {
 			logger.Warn("MCP input failed", "err", "read error")
 		}
+		// No run starts once the session stops serving: its runs end now
+		// (and again, doing nothing, as the session returns).
+		closeRuns()
 		cancel()
 	}()
 	// A saved session that has not expired is checked once at start

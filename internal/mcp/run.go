@@ -39,9 +39,9 @@ var runWithSecretDef = toolDef{
 		"standard error are each read up to 1 MiB, every occurrence of the value and of its common encodings is replaced " +
 		"with [REDACTED] (redacted counts them), and each is cut to 64 KiB (truncated says something was left out). Or " +
 		"{\"status\":\"pending\",\"request_id\",\"waiting_for_approval\",\"message\"} when the vault has not answered " +
-		"within this call: this version of the connector never starts that run later, even if the member approves it, " +
-		"and leash.check_status on its request_id never returns its output; call this tool again instead. Or an error, " +
-		"such as vault_unreachable with a request_id. Runs need the connector installed in its own account; otherwise the error is " +
+		"within this call: once approved, the run starts on its own, and leash.check_status on its request_id, in this " +
+		"same session, gives its answer (pending while it runs) for 10 minutes after it ends; if the session ends first, " +
+		"a run still waiting does not start. Or an error, such as vault_unreachable with a request_id. Runs need the connector installed in its own account; otherwise the error is " +
 		"separate_account_required.",
 	InputSchema: json.RawMessage(`{"type":"object","properties":{` +
 		`"item_id":` + ulidSchema + `,` +
@@ -67,6 +67,10 @@ var runWithSecretDef = toolDef{
 // text). Run owns the value: it never reaches this package.
 type Runs interface {
 	Run(ctx context.Context, c RunCall) (*RunOutcome, error)
+	// Status answers leash.check_status for a run Run returned pending
+	// for, when Runs keeps it (known): its pending state, its answer, or
+	// its error. Unknown ids go to the request client.
+	Status(ctx context.Context, requestID string) (o *RunOutcome, known bool, err error)
 }
 
 // RunCall is a leash.run_with_secret call, its arguments as the agent
@@ -154,7 +158,14 @@ func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolO
 	if !ok {
 		return badArguments()
 	}
-	o, err := s.o.Runs.Run(ctx, c)
+	return s.runOutcomeOut(s.o.Runs.Run(ctx, c))
+}
+
+// runOutcomeOut is a run's outcome as the tool's (or check_status's)
+// result. A pending run's text is the run's own: TextRunRunning for a
+// started run, TextRunStarting for one being started, TextRunPending
+// otherwise, whatever text came with it.
+func (s *Server) runOutcomeOut(o *RunOutcome, err error) *toolOut {
 	switch {
 	case err != nil:
 		return errorOut(err, s.o.Now())
@@ -162,8 +173,11 @@ func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolO
 		// Neither, or both: not an outcome.
 		return errorOut(nil, s.o.Now())
 	case o.Pending != nil:
-		return pendingOut(&request.Outcome{Pending: true, RequestID: o.Pending.RequestID, Waiting: o.Pending.Waiting,
-			Text: TextRunPending})
+		text := TextRunPending
+		if o.Pending.Text == request.TextRunRunning || o.Pending.Text == request.TextRunStarting {
+			text = o.Pending.Text
+		}
+		return pendingOut(&request.Outcome{Pending: true, RequestID: o.Pending.RequestID, Waiting: o.Pending.Waiting, Text: text})
 	}
 	return runAnswerOut(o.Answer)
 }

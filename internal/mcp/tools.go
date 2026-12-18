@@ -566,6 +566,13 @@ func (s *Server) checkStatus(ctx context.Context, args json.RawMessage) *toolOut
 	if !decodeArgs(args, &a, "request_id") || a.RequestID == nil {
 		return badArguments()
 	}
+	if s.runsHere() {
+		// A run Runs kept is answered by it: its value never reaches the
+		// request client's results.
+		if o, known, err := s.o.Runs.Status(ctx, *a.RequestID); known {
+			return s.runOutcomeOut(o, err)
+		}
+	}
 	return s.outcomeOut(s.o.Requests.Status(ctx, *a.RequestID))
 }
 

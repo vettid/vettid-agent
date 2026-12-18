@@ -290,6 +290,42 @@ func (r *Run) WriteSecret(name string, value []byte) (string, error) {
 	return filepath.Join(r.slot.path, Secret, name), nil
 }
 
+// RemoveSecret deletes the file secret's file WriteSecret made, for a run
+// that will not start: opened through secret/'s no-follow handle, checked
+// to be the file written (its identity), deleted, and its absence read
+// back. With no file written it does nothing. A file left (an error) is
+// removed by Clear at the slot's tidy.
+func (r *Run) RemoveSecret() error {
+	if r.secret == "" {
+		return nil
+	}
+	h, err := r.open(Secret, windows.FILE_LIST_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	f, err := ntCreate(h, r.secret, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+	if err != nil {
+		return fmt.Errorf("opening the secret's file: %w", err)
+	}
+	id, err := identityOf(f)
+	if err != nil || id != r.secretID {
+		windows.CloseHandle(f)
+		return errors.Join(errors.New("the secret's file is not the one written"), err)
+	}
+	err = deleteHandle(f)
+	windows.CloseHandle(f)
+	if err != nil {
+		return fmt.Errorf("the secret's file: %w", err)
+	}
+	if err := confirmGone(h, r.secret); err != nil {
+		return fmt.Errorf("the secret's file: %w", err)
+	}
+	r.secret, r.secretID = "", fileIdentity{}
+	return nil
+}
+
 // open opens one of the run's folders under the slot's folder, never
 // following a link, and checks it is a folder and not a link.
 func (r *Run) open(name string, rights uint32) (windows.Handle, error) {

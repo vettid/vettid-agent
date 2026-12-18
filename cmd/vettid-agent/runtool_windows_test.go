@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,7 +27,11 @@ func (toolHolder) Release() {}
 
 // fakeSlotOps records the tool's calls on the slots.
 type fakeSlotOps struct {
-	calls     []string
+	mu    sync.Mutex
+	calls []string
+	// panicIn names a step (arm, launch, launched) that panics: launched
+	// panics in launch after OnStart.
+	panicIn   string
 	reserveOK bool
 	reserveO  runOutcome
 	armOK     bool
@@ -36,29 +41,64 @@ type fakeSlotOps struct {
 	args      []string
 	env       []runs.Var
 	launched  runOutcome
+	// gate, if set, holds launch twice: before the start is confirmed
+	// (OnStart), and after it.
+	gate chan struct{}
+}
+
+// add records a call.
+func (f *fakeSlotOps) add(call string) {
+	f.mu.Lock()
+	f.calls = append(f.calls, call)
+	f.mu.Unlock()
+}
+
+// seen is the calls so far.
+func (f *fakeSlotOps) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
 }
 
 func (f *fakeSlotOps) reserveRun(_ context.Context, _ holder, program string) (reservedRun, runOutcome, bool) {
-	f.calls = append(f.calls, "reserve "+program)
+	f.add("reserve " + program)
 	return reservedRun{path: program, sha: strings.Repeat("ab", 32)}, f.reserveO, f.reserveOK
 }
 
 func (f *fakeSlotOps) releaseRun(holder, reservedRun) error {
-	f.calls = append(f.calls, "release")
+	f.add("release")
 	return nil
 }
 
 func (f *fakeSlotOps) armRun(_ holder, _ reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (preparedRun, runOutcome, bool) {
-	f.calls = append(f.calls, "arm")
+	f.add("arm")
+	if f.panicIn == "arm" {
+		panic("arm")
+	}
 	f.sec, f.secSeen, f.args, f.env = sec, slices.Clone(sec.value), args, env
 	o.Err = f.armErr
 	return preparedRun{}, o, f.armOK
 }
 
 func (f *fakeSlotOps) launch(_ context.Context, _ holder, _ preparedRun, timeout time.Duration, fl runFiles, o runOutcome) runOutcome {
-	f.calls = append(f.calls, "launch "+timeout.String())
+	f.add("launch " + timeout.String())
 	if fl.Redact.Empty() {
-		f.calls = append(f.calls, "no redaction")
+		f.add("no redaction")
+	}
+	if f.panicIn == "launch" {
+		panic("launch")
+	}
+	if f.gate != nil {
+		<-f.gate // the start, not yet confirmed
+	}
+	if f.launched.Started && fl.OnStart != nil {
+		fl.OnStart()
+	}
+	if f.panicIn == "launched" {
+		panic("launched")
+	}
+	if f.gate != nil {
+		<-f.gate // the run, started
 	}
 	return f.launched
 }
@@ -87,7 +127,7 @@ const testRunItem = "01JB2Z6V9K3M4N5P6Q7R8S9XYZ"
 
 func newTestToolRuns(f *fakeSlotOps, a *fakeAsker) *toolRuns {
 	return &toolRuns{slots: f, h: toolHolder{}, reqs: a, runPath: []string{`C:\tools`}, runVars: []string{"OPVAR"},
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)), bg: context.Background(), keepFor: time.Minute,
 		resolve: func(argv0 string, runPath []string, pinned string) (string, error) {
 			if argv0 == "missing" {
 				return "", runs.ErrProgramNotFound
@@ -133,8 +173,8 @@ func TestToolRunOrder(t *testing.T) {
 			string(got.Stderr) != "err" || !got.Truncated || got.Redacted != 2 || got.TimedOut {
 			t.Errorf("%s: answer %+v", tc.how, got)
 		}
-		if !slices.Equal(f.calls, []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"}) {
-			t.Errorf("%s: calls %q", tc.how, f.calls)
+		if !slices.Equal(f.seen(), []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"}) {
+			t.Errorf("%s: calls %q", tc.how, f.seen())
 		}
 		if len(a.got) != 1 {
 			t.Fatalf("%s: %d sends", tc.how, len(a.got))
@@ -205,11 +245,11 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 		}
 		if want := 0; tc.reserved {
 			want = 1
-			if len(f.calls) != want || !strings.HasPrefix(f.calls[0], "reserve") {
-				t.Errorf("%s: calls %q", tc.desc, f.calls)
+			if len(f.seen()) != want || !strings.HasPrefix(f.seen()[0], "reserve") {
+				t.Errorf("%s: calls %q", tc.desc, f.seen())
 			}
-		} else if len(f.calls) != 0 {
-			t.Errorf("%s: calls %q", tc.desc, f.calls)
+		} else if len(f.seen()) != 0 {
+			t.Errorf("%s: calls %q", tc.desc, f.seen())
 		}
 	}
 }
@@ -220,18 +260,12 @@ func TestToolRunNoValue(t *testing.T) {
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, tc := range []struct {
-		desc    string
-		how     string
-		ctx     context.Context
-		answer  func(a *fakeAsker) func(context.Context) (*request.Outcome, error)
-		code    string
-		pending bool
+		desc   string
+		how    string
+		ctx    context.Context
+		answer func(a *fakeAsker) func(context.Context) (*request.Outcome, error)
+		code   string
 	}{
-		{desc: "pending", answer: func(*fakeAsker) func(context.Context) (*request.Outcome, error) {
-			return func(context.Context) (*request.Outcome, error) {
-				return &request.Outcome{Pending: true, RequestID: "01JB2Z6V9K3M4N5P6Q7R8S9XY0", Waiting: true, Text: "t"}, nil
-			}
-		}, pending: true},
 		{desc: "an error", answer: func(*fakeAsker) func(context.Context) (*request.Outcome, error) {
 			return func(context.Context) (*request.Outcome, error) { return nil, request.ErrTooMany }
 		}, code: "rate_limited_local"},
@@ -269,15 +303,11 @@ func TestToolRunNoValue(t *testing.T) {
 			name = ""
 		}
 		o, err := newTestToolRuns(f, a).Run(ctx, call(how, name))
-		if tc.pending {
-			if err != nil || o == nil || o.Pending == nil || o.Answer != nil || o.Pending.RequestID != "01JB2Z6V9K3M4N5P6Q7R8S9XY0" || !o.Pending.Waiting {
-				t.Errorf("%s: %+v %v", tc.desc, o, err)
-			}
-		} else if code, _ := codeOf(err); o != nil || err == nil || code != tc.code {
+		if code, _ := codeOf(err); o != nil || err == nil || code != tc.code {
 			t.Errorf("%s: %v %v", tc.desc, o, err)
 		}
-		if !slices.Equal(f.calls, []string{`reserve C:\tools\git.exe`, "release"}) {
-			t.Errorf("%s: calls %q", tc.desc, f.calls)
+		if !slices.Equal(f.seen(), []string{`reserve C:\tools\git.exe`, "release"}) {
+			t.Errorf("%s: calls %q", tc.desc, f.seen())
 		}
 		if strings.Trim(string(a.value), "\x00") != "" {
 			t.Errorf("%s: the value was not zeroed", tc.desc)
@@ -321,11 +351,359 @@ func TestToolRunAnswers(t *testing.T) {
 		} else if code, text := codeOf(err); o != nil || code != tc.code || text != tc.text {
 			t.Errorf("%s: %v %q %q", tc.desc, o, code, text)
 		}
-		if slices.Contains(f.calls, "release") {
-			t.Errorf("%s: an armed run was given back as reserved: %q", tc.desc, f.calls)
+		if slices.Contains(f.seen(), "release") {
+			t.Errorf("%s: an armed run was given back as reserved: %q", tc.desc, f.seen())
 		}
 		if strings.Trim(string(a.value), "\x00") != "" {
 			t.Errorf("%s: the value was not zeroed", tc.desc)
 		}
+	}
+}
+
+const testRunID = "01JB2Z6V9K3M4N5P6Q7R8S9XY0"
+
+// pendingAnswer answers item.run pending (or, silent, vault_unreachable
+// with the request's id), keeping the run's Late.
+func pendingAnswer(a *fakeAsker, silent bool) func(context.Context) (*request.Outcome, error) {
+	return func(context.Context) (*request.Outcome, error) {
+		if silent {
+			return nil, &request.Error{Code: "vault_unreachable", Text: "t", RequestID: testRunID}
+		}
+		return &request.Outcome{Pending: true, RequestID: testRunID, Waiting: true, Text: "t"}, nil
+	}
+}
+
+// statusWhen polls t.Status for id until ready says its outcome is final.
+func statusWhen(t *testing.T, tr *toolRuns, ready func(*mcp.RunOutcome, error) bool) (*mcp.RunOutcome, bool, error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		o, known, err := tr.Status(context.Background(), testRunID)
+		if !known || ready(o, err) || time.Now().After(deadline) {
+			return o, known, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// keptOut is the kept answer's own standard output for id (nil if none).
+func keptOut(tr *toolRuns, id string) []byte {
+	tr.mu.Lock()
+	r := tr.kept[id]
+	tr.mu.Unlock()
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.answer == nil || r.answer.Answer == nil {
+		return nil
+	}
+	return r.answer.Answer.Stdout
+}
+
+// TestToolRunReferred: a run answered pending keeps its slot reserved;
+// check_status (Status) answers pending, in this session only. The
+// vault's late value starts it (armed, launched) and Status gives its
+// answer; a late refusal, or the session's request client closing,
+// gives the slot back with nothing armed (no logon). A value that comes
+// once the slot is given back is zeroed and starts nothing.
+func TestToolRunReferred(t *testing.T) {
+	for _, tc := range []struct {
+		desc   string
+		silent bool
+		late   string // value, denied, lapsed, stopped, closed-then-value
+	}{
+		{"approved", false, "value"},
+		{"approved after silence", true, "value"},
+		{"denied", false, "denied"},
+		{"lapsed", false, "lapsed"},
+		{"session ended while waiting", false, "stopped"},
+		{"value after the slot was given back", false, "closed-then-value"},
+	} {
+		f := &fakeSlotOps{reserveOK: true, armOK: true,
+			launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+		a := &fakeAsker{}
+		a.answer = pendingAnswer(a, tc.silent)
+		tr := newTestToolRuns(f, a)
+		o, err := tr.Run(context.Background(), call("env", "TOKEN"))
+		if tc.silent {
+			if code, _ := codeOf(err); o != nil || code != "vault_unreachable" {
+				t.Fatalf("%s: Run: %+v %v", tc.desc, o, err)
+			}
+		} else if err != nil || o == nil || o.Pending == nil || o.Pending.RequestID != testRunID || !o.Pending.Waiting ||
+			o.Pending.Text != request.TextRunPending {
+			t.Fatalf("%s: Run: %+v %v", tc.desc, o, err)
+		}
+		if !slices.Equal(f.seen(), []string{`reserve C:\tools\git.exe`}) {
+			t.Errorf("%s: calls before the answer %q", tc.desc, f.seen())
+		}
+		if p, known, err := tr.Status(context.Background(), testRunID); !known || err != nil || p.Pending == nil {
+			t.Errorf("%s: Status while waiting: %+v %v %v", tc.desc, p, known, err)
+		}
+		if _, known, _ := tr.Status(context.Background(), "01JB2Z6V9K3M4N5P6Q7R8S9XZZ"); known {
+			t.Errorf("%s: Status knew another id", tc.desc)
+		}
+		// Another session (another toolRuns) knows nothing of it.
+		if _, known, _ := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{}).Status(context.Background(), testRunID); known {
+			t.Errorf("%s: another session read the run", tc.desc)
+		}
+		late := a.got[0].Late
+		if late == nil {
+			t.Fatalf("%s: no Late", tc.desc)
+		}
+		value := []byte("S3cret")
+		res := &request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: value}}
+		switch tc.late {
+		case "value":
+			late(res, nil)
+		case "denied":
+			late(nil, &request.Error{Code: "denied", Text: "Declined."})
+		case "lapsed":
+			late(nil, &request.Error{Code: "approval_timeout", Text: "Too late."})
+		case "stopped":
+			late(nil, request.ErrStopped)
+			tr.Close()
+		case "closed-then-value":
+			late(nil, request.ErrStopped)
+			late(res, nil)
+		}
+		got, known, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
+		code, _ := codeOf(err)
+		var kept []byte
+		switch tc.late {
+		case "value":
+			if !known || err != nil || got.Answer == nil || string(got.Answer.Stdout) != "ok" {
+				t.Fatalf("%s: Status: %+v %v %v", tc.desc, got, known, err)
+			}
+			// Status gives a copy: writing to it leaves the kept answer.
+			clear(got.Answer.Stdout)
+			if again, _, _ := tr.Status(context.Background(), testRunID); again == nil || again.Answer == nil || string(again.Answer.Stdout) != "ok" {
+				t.Errorf("%s: Status after its answer was written to: %+v", tc.desc, again)
+			}
+			kept = keptOut(tr, testRunID)
+			if !slices.Equal(f.seen(), []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"}) || string(f.secSeen) != "S3cret" {
+				t.Errorf("%s: calls %q", tc.desc, f.seen())
+			}
+		case "denied", "lapsed", "closed-then-value":
+			want := map[string]string{"denied": "denied", "lapsed": "approval_timeout", "closed-then-value": "vault_unreachable"}[tc.late]
+			if !known || code != want {
+				t.Errorf("%s: Status: %+v %v %v", tc.desc, got, known, err)
+			}
+		case "stopped":
+			if known {
+				t.Errorf("%s: kept after the session ended: %+v %v", tc.desc, got, err)
+			}
+		}
+		if tc.late != "value" && !slices.Equal(f.seen(), []string{`reserve C:\tools\git.exe`, "release"}) {
+			t.Errorf("%s: calls %q", tc.desc, f.seen())
+		}
+		if tc.late == "value" || tc.late == "closed-then-value" {
+			if strings.Trim(string(value), "\x00") != "" {
+				t.Errorf("%s: the value was not zeroed", tc.desc)
+			}
+		}
+		tr.Close()
+		if _, known, _ := tr.Status(context.Background(), testRunID); known {
+			t.Errorf("%s: kept after Close", tc.desc)
+		}
+		if tc.late == "value" && (len(kept) == 0 || strings.Trim(string(kept), "\x00") != "") {
+			t.Errorf("%s: the kept output was not zeroed at Close", tc.desc)
+		}
+	}
+}
+
+// TestToolRunKeptExpires: a kept answer is dropped, its output zeroed,
+// keepFor after the run's end.
+func TestToolRunKeptExpires(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true, launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+	a := &fakeAsker{}
+	a.answer = pendingAnswer(a, false)
+	tr := newTestToolRuns(f, a)
+	tr.keepFor = 50 * time.Millisecond
+	if _, err := tr.Run(context.Background(), call("env", "TOKEN")); err != nil {
+		t.Fatal(err)
+	}
+	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+	got, _, _ := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
+	if got == nil || got.Answer == nil {
+		t.Fatalf("Status: %+v", got)
+	}
+	out := keptOut(tr, testRunID)
+	if string(out) != "ok" {
+		t.Fatalf("kept: %q", out)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, known, _ := tr.Status(context.Background(), testRunID); !known {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("not dropped")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if strings.Trim(string(out), "\x00") != "" {
+		t.Errorf("the output was not zeroed: %q", out)
+	}
+}
+
+// waitCalls waits until f's calls are want.
+func waitCalls(t *testing.T, f *fakeSlotOps, want []string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !slices.Equal(f.seen(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("calls %q, want %q", f.seen(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestToolRunSessionEnds: once the session has ended (Close), a run
+// still waiting is given back and never armed: a value that comes after
+// Close, or as Close runs (between the late answer and its claim), is
+// zeroed and starts nothing; a run whose call is answered pending after
+// Close is given back at once.
+func TestToolRunSessionEnds(t *testing.T) {
+	for _, how := range []string{"value after Close", "value at Close", "pending after Close"} {
+		f := &fakeSlotOps{reserveOK: true, armOK: true, launched: runOutcome{Started: true, Exited: true}}
+		a := &fakeAsker{}
+		a.answer = pendingAnswer(a, false)
+		tr := newTestToolRuns(f, a)
+		if how == "pending after Close" {
+			tr.Close()
+		}
+		if _, err := tr.Run(context.Background(), call("env", "TOKEN")); err != nil {
+			t.Fatalf("%s: Run: %v", how, err)
+		}
+		value := []byte("S3cret")
+		res := &request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: value}}
+		switch how {
+		case "value after Close":
+			tr.Close()
+			a.got[0].Late(res, nil)
+		case "value at Close":
+			tr.beforeClaim = tr.Close
+			a.got[0].Late(res, nil)
+		}
+		waitCalls(t, f, []string{`reserve C:\tools\git.exe`, "release"})
+		if how != "pending after Close" && strings.Trim(string(value), "\x00") != "" {
+			t.Errorf("%s: the value was not zeroed", how)
+		}
+		if _, known, _ := tr.Status(context.Background(), testRunID); known {
+			t.Errorf("%s: kept after Close", how)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := f.seen(); len(got) != 2 {
+			t.Errorf("%s: calls after the release %q", how, got)
+		}
+	}
+	// A run not kept yet (its late answer came before keep) is not
+	// given back by Close: it is given back, and starts nothing, when
+	// its value comes after Close, or as Close runs.
+	for _, how := range []string{"after Close", "at Close"} {
+		f := &fakeSlotOps{reserveOK: true, armOK: true}
+		tr := newTestToolRuns(f, &fakeAsker{})
+		ref := &referred{t: tr, way: runstart.WayEnv, name: "TOKEN", timeout: time.Second}
+		value := []byte("S3cret")
+		res := &request.Result{Op: request.OpRun, Run: &request.RunValue{Value: value}}
+		if how == "after Close" {
+			tr.Close()
+			ref.late(res, nil)
+		} else {
+			tr.beforeClaim = tr.Close
+			if a, err := ref.start(context.Background(), res); a != nil || err != request.ErrStopped {
+				t.Errorf("not kept, %s: %+v %v", how, a, err)
+			}
+		}
+		waitCalls(t, f, []string{"release"})
+		if strings.Trim(string(value), "\x00") != "" {
+			t.Errorf("not kept, %s: the value was not zeroed", how)
+		}
+	}
+}
+
+// TestToolRunPanicContained: a panic in armRun or launch, in the call or
+// in a late run's background start, is answered TextRunInterrupted and
+// the service goes on; the slot is left taken (not given back), since
+// what the run left is not known.
+func TestToolRunPanicContained(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		for _, at := range []string{"arm", "launch", "launched"} {
+			desc := at + map[bool]string{false: " in the call", true: " in a late run"}[late]
+			f := &fakeSlotOps{reserveOK: true, armOK: true, panicIn: at, launched: runOutcome{Started: true}}
+			a := &fakeAsker{}
+			a.answer = valueAnswer(a, "S3cret")
+			if late {
+				a.answer = pendingAnswer(a, false)
+			}
+			tr := newTestToolRuns(f, a)
+			o, err := tr.Run(context.Background(), call("env", "TOKEN"))
+			if late {
+				if err != nil || o == nil || o.Pending == nil {
+					t.Fatalf("%s: Run: %+v %v", desc, o, err)
+				}
+				a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+				o, _, err = statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
+			}
+			if code, text := codeOf(err); o != nil || code != "run_failed" || text != TextRunInterrupted {
+				t.Errorf("%s: %+v %v", desc, o, err)
+			}
+			if slices.Contains(f.seen(), "release") {
+				t.Errorf("%s: the slot was given back: %q", desc, f.seen())
+			}
+			tr.Close()
+		}
+	}
+}
+
+// TestToolRunStartingThenRunning: a late run is reported as being
+// started until launch confirms its start, and as running only then.
+func TestToolRunStartingThenRunning(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true, gate: make(chan struct{}),
+		launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+	a := &fakeAsker{}
+	a.answer = pendingAnswer(a, false)
+	tr := newTestToolRuns(f, a)
+	defer tr.Close()
+	if _, err := tr.Run(context.Background(), call("env", "TOKEN")); err != nil {
+		t.Fatal(err)
+	}
+	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+	waitCalls(t, f, []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"})
+	if o, _, err := tr.Status(context.Background(), testRunID); err != nil || o.Pending == nil || o.Pending.Text != request.TextRunStarting {
+		t.Errorf("before the start is confirmed: %+v %v", o, err)
+	}
+	f.gate <- struct{}{}
+	o, _, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool {
+		return err != nil || o.Answer != nil || o.Pending.Text != request.TextRunStarting
+	})
+	if err != nil || o.Pending == nil || o.Pending.Text != request.TextRunRunning {
+		t.Errorf("once started: %+v %v", o, err)
+	}
+	f.gate <- struct{}{}
+	if o, _, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil }); err != nil || o.Answer == nil {
+		t.Errorf("at its end: %+v %v", o, err)
+	}
+}
+
+// TestToolRunKeepAfterClose: a run whose answer came before keep, kept
+// once the session has ended, is not kept: its answer is zeroed.
+func TestToolRunKeepAfterClose(t *testing.T) {
+	f := &fakeSlotOps{}
+	tr := newTestToolRuns(f, &fakeAsker{})
+	out := []byte("ok")
+	ref := &referred{t: tr, ended: true, done: true, answer: &mcp.RunOutcome{Answer: &mcp.RunAnswer{Stdout: out}}}
+	tr.Close()
+	tr.keep(testRunID, ref, false)
+	if _, known, _ := tr.Status(context.Background(), testRunID); known {
+		t.Error("kept after Close")
+	}
+	if strings.Trim(string(out), "\x00") != "" || ref.answer != nil {
+		t.Errorf("the answer was not zeroed: %q", out)
+	}
+	if got := f.seen(); len(got) != 0 {
+		t.Errorf("calls %q (it was given back already)", got)
 	}
 }

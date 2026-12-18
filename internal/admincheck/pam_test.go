@@ -537,6 +537,10 @@ func TestIncludeNamesLibpamReadsOtherwise(t *testing.T) {
 	}
 	for _, text := range []string{
 		"auth required pam_deny.so # x\n",
+		"-auth optional pam_deny.so # x\n",
+		"@include common-auth # x\n",
+		"auth#x required pam_permit.so\n",
+		"session#x optional pam_mail.so\n",
 		"auth required pam_unix.so try_first_pass#nullok\n",
 		"auth include common-auth#\n",
 		"@include ..\n",
@@ -555,6 +559,27 @@ func TestIncludeNamesLibpamReadsOtherwise(t *testing.T) {
 	} {
 		if _, err := ParsePam(text); err != nil {
 			t.Errorf("%q: %v", text, err)
+		}
+	}
+}
+
+// A `#` after the type field of an account, session or password line does
+// not matter: the walk skips the line.
+func TestInlineHashOnLinesTheWalkSkips(t *testing.T) {
+	for _, text := range []string{
+		"session optional pam_mail.so # [1]\n",
+		"account required pam_unix.so # x\n",
+		"password required pam_unix.so obscure # x\n",
+		"session optional pam_mail.so # [1]\nauth required pam_deny.so\n",
+	} {
+		lines, err := ParsePam(text)
+		if err != nil {
+			t.Errorf("%q: %v", text, err)
+		}
+		for _, l := range lines {
+			if l.Module != "" && l.Module != "pam_deny" {
+				t.Errorf("%q: a skipped line was read: %+v", text, l)
+			}
 		}
 	}
 }

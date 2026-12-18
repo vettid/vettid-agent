@@ -106,6 +106,8 @@ func (noRuns) Run(context.Context, mcp.RunCall) (*mcp.RunOutcome, error) {
 	return nil, errors.New("not here")
 }
 
+func (noRuns) Status(context.Context, string) (*mcp.RunOutcome, bool, error) { return nil, false, nil }
+
 // A host with ToolRuns gives each session its runs, made with the
 // session's request client: the tool is listed.
 func TestHostSessionListsRun(t *testing.T) {

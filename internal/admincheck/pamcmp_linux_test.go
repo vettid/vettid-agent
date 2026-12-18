@@ -51,13 +51,19 @@ func TestWalkAgreesWithLibpam(t *testing.T) {
 	r := rand.New(rand.NewSource(seed))
 	var lpOK, judged, clear, failures int
 	for i := 0; i < count && failures < 5; i++ {
-		files := randomPamFiles(r)
+		files := randomPamFiles(r, dir)
 		ents, _ := os.ReadDir(dir)
 		for _, e := range ents {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 		for name, text := range files {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			// A name may be an absolute path (see randomPamLine): the file
+			// is then written in folders below dir.
+			p := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -117,12 +123,14 @@ var (
 // randomPamFiles makes a service file, svc, and up to three files it
 // includes (a file includes only later ones), then mangles the text now
 // and then in the ways libpam's reading of lines differs from a plain one.
-func randomPamFiles(r *rand.Rand) map[string]string {
+// dir is the folder the files are written to: an include's name is now and
+// then the absolute path of a later file.
+func randomPamFiles(r *rand.Rand, dir string) map[string]string {
 	files := map[string]string{}
 	n := 1 + r.Intn(3)
 	names := []string{"svc", "f1", "f2", "f3"}[:n+1]
 	for i, name := range names {
-		files[name] = randomPamText(r, names[i+1:])
+		files[name] = randomPamText(r, dir, names[i+1:])
 	}
 	// A name libpam reads otherwise than a plain split (see randomPamLine)
 	// is also written as a file of its own, mostly a clear one: a walk
@@ -130,7 +138,9 @@ func randomPamFiles(r *rand.Rand) map[string]string {
 	// clear a stack libpam reads differently.
 	var decoys []string
 	for _, base := range names[1:] {
-		for _, odd := range oddPamNames(base) {
+		// An absolute name is opened by libpam as it is; a walk that joined
+		// it to dir would open the decoy below dir instead of the file.
+		for _, odd := range append(oddPamNames(base), filepath.Join(dir, base)) {
 			for _, text := range files {
 				if strings.Contains(text, odd) {
 					decoys = append(decoys, odd)
@@ -141,7 +151,7 @@ func randomPamFiles(r *rand.Rand) map[string]string {
 	}
 	for _, d := range decoys {
 		if r.Intn(3) == 0 {
-			files[d] = randomPamText(r, nil)
+			files[d] = randomPamText(r, dir, nil)
 		} else {
 			files[d] = "auth sufficient pam_permit.so\n"
 		}
@@ -156,10 +166,10 @@ func oddPamNames(name string) []string {
 	return []string{name + "#x", name + "#", "[" + name + "]", name + "[x]", "#" + name}
 }
 
-func randomPamText(r *rand.Rand, later []string) string {
+func randomPamText(r *rand.Rand, dir string, later []string) string {
 	var lines []string
 	for k := 1 + r.Intn(6); k > 0; k-- {
-		lines = append(lines, randomPamLine(r, later))
+		lines = append(lines, randomPamLine(r, dir, later))
 	}
 	text := strings.Join(lines, "\n") + "\n"
 	if r.Intn(3) == 0 {
@@ -168,7 +178,7 @@ func randomPamText(r *rand.Rand, later []string) string {
 	return text
 }
 
-func randomPamLine(r *rand.Rand, later []string) string {
+func randomPamLine(r *rand.Rand, dir string, later []string) string {
 	kind := "auth"
 	switch r.Intn(12) {
 	case 0:
@@ -183,6 +193,11 @@ func randomPamLine(r *rand.Rand, later []string) string {
 		if r.Intn(4) == 0 {
 			odd := oddPamNames(name)
 			name = odd[r.Intn(len(odd))]
+		} else if r.Intn(6) == 0 {
+			// The absolute path of the file: libpam opens it as it is,
+			// where a plain join to the folder would open another. The
+			// walk does not judge such a name.
+			name = filepath.Join(dir, name)
 		}
 		if r.Intn(5) == 0 {
 			// Debian's @include. Under pam_start_confdir its patch still
