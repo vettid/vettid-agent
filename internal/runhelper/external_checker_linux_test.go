@@ -3,10 +3,12 @@
 package runhelper
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,7 +51,7 @@ func newCenv(t *testing.T) *cenv {
 func (e *cenv) newClient() *checkerClient {
 	return &checkerClient{
 		chain:  checker.Chain{Start: e.root, Rel: []string{"x"}, Owner: uint32(os.Geteuid())},
-		member: 1001, boot: func() (string, error) { return testBoot, nil }, now: checker.Boottime, wait: resultWait,
+		member: 1001, boot: func() (string, error) { return testBoot, nil }, now: checker.Boottime, wait: ResultWait,
 	}
 }
 
@@ -65,7 +67,7 @@ func (e *cenv) names(n string) []string {
 }
 
 func (e *cenv) result(id string, mod func(*checker.Result)) []byte {
-	r := checker.Result{ID: id, UID: 1001, Boot: testBoot, Made: checker.Boottime(), Result: checker.ResultClear}
+	r := checker.Result{ID: id, UID: 1001, Boot: testBoot, Made: bt(), Result: checker.ResultClear}
 	if mod != nil {
 		mod(&r)
 	}
@@ -270,27 +272,40 @@ func TestRequestIsRenamedIntoPlaceNotWrittenThere(t *testing.T) {
 	}
 }
 
-// A seventh outstanding request is refused without being written.
+// Two run starts and four checks may be outstanding, counted apart: a
+// seventh request, and a third start or a fifth check, is refused without
+// being written; four checks never keep a run start out.
 func TestSeventhOutstandingRequestIsRefusedUnwritten(t *testing.T) {
 	e := newCenv(t)
 	e.client.wait = 5 * time.Second
+	const total = maxStartRequests + maxCheckRequests
+	ctxCheck := withKind(context.Background(), askCheck)
 	var wg sync.WaitGroup
-	out := make([]admincheck.ExternalResult, maxOutstanding)
+	out := make([]admincheck.ExternalResult, total)
 	for i := range out {
 		wg.Add(1)
-		go func() { defer wg.Done(); out[i] = e.client.External(nil) }()
+		go func() {
+			defer wg.Done()
+			if i < maxCheckRequests {
+				out[i] = e.client.External(ctxCheck)
+			} else {
+				out[i] = e.client.External(nil)
+			}
+		}()
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for len(e.names("req")) < maxOutstanding && time.Now().Before(deadline) {
+	for len(e.names("req")) < total && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
 	}
-	if n := len(e.names("req")); n != maxOutstanding {
-		t.Fatalf("%d requests written", n)
+	if n := len(e.names("req")); n != total {
+		t.Fatalf("%d requests written: the checks kept a start out", n)
 	}
-	start := time.Now()
-	r := e.client.External(nil)
-	if codes(r) != checker.CodeBusy || time.Since(start) > time.Second || len(e.names("req")) != maxOutstanding {
-		t.Errorf("%+v after %v, %d requests", r, time.Since(start), len(e.names("req")))
+	for name, ctx := range map[string]context.Context{"a third start": nil, "a fifth check": ctxCheck} {
+		start := time.Now()
+		r := e.client.External(ctx)
+		if codes(r) != checker.CodeBusy || time.Since(start) > time.Second || len(e.names("req")) != total {
+			t.Errorf("%s: %+v after %v, %d requests", name, r, time.Since(start), len(e.names("req")))
+		}
 	}
 	// Answer the six, so they end.
 	for _, id := range e.names("req") {
@@ -302,7 +317,7 @@ func TestSeventhOutstandingRequestIsRefusedUnwritten(t *testing.T) {
 			t.Errorf("%d: %+v", i, r)
 		}
 	}
-	if e.client.outstanding.Load() != 0 {
+	if e.client.starts.Load() != 0 || e.client.checks.Load() != 0 {
 		t.Error("the count was not given back")
 	}
 }
@@ -333,7 +348,7 @@ func TestStoppedCheckerTimesOutAndALateResultIsCleanedUp(t *testing.T) {
 		t.Fatal("no request was seen")
 	}
 	// The result arrives late, made long ago by the pass's clock.
-	old := e.result(id, func(r *checker.Result) { r.Made = checker.Boottime() - checker.StaleAfter - 1 })
+	old := e.result(id, func(r *checker.Result) { r.Made = bt() - checker.StaleAfter - 1 })
 	if err := checker.WriteFileAt(e.fd("tmp"), "res-"+id, e.fd("res"), id, old); err != nil {
 		t.Fatal(err)
 	}
@@ -350,8 +365,8 @@ func TestStoppedCheckerTimesOutAndALateResultIsCleanedUp(t *testing.T) {
 // instantClock is the boot clock that does not wait.
 type instantClock struct{}
 
-func (instantClock) Now() int64  { return checker.Boottime() }
-func (instantClock) Sleep(int64) {}
+func (instantClock) Now() (int64, error) { return checker.Boottime() }
+func (instantClock) Sleep(int64)         {}
 
 // A result that arrives after the wait but before it is read is not
 // accepted (§4: checked again when a result is accepted).
@@ -359,7 +374,7 @@ func TestAResultAfterTheDeadlineIsNotAccepted(t *testing.T) {
 	e := newCenv(t)
 	var clock atomic.Int64
 	clock.Store(1000)
-	e.client.now = func() int64 { return clock.Add(int64(300 * time.Millisecond)) }
+	e.client.now = func() (int64, error) { return clock.Add(int64(300 * time.Millisecond)), nil }
 	e.client.wait = time.Second
 	var seen atomic.Bool
 	wg := e.answer(func(i string) []byte { seen.Store(true); clock.Add(int64(5 * time.Second)); return e.result(i, nil) })
@@ -378,27 +393,31 @@ func TestAResultAfterTheDeadlineIsNotAccepted(t *testing.T) {
 func TestThreeTimeoutsInARowChangeTheCodeAndPersist(t *testing.T) {
 	e := newCenv(t)
 	e.client.wait = 50 * time.Millisecond
-	for i, want := range []string{checker.CodeTimeout, checker.CodeTimeout, checker.CodeTimeouts} {
-		c := e.client
-		if i == 2 {
-			c = e.newClient() // a new helper reads the file
-			c.wait = 50 * time.Millisecond
+	count := func() int {
+		b, err := os.ReadFile(filepath.Join(e.dir("state"), checker.TimeoutsFile))
+		var rec timeoutsRecord
+		if err != nil || json.Unmarshal(b, &rec) != nil || rec.Boot != testBoot {
+			return 0
 		}
-		if r := c.External(nil); codes(r) != want {
-			t.Fatalf("timeout %d: %+v", i+1, r)
-		}
+		return rec.Count
 	}
-	b, err := os.ReadFile(filepath.Join(e.dir("state"), checker.TimeoutsFile))
-	var rec timeoutsRecord
-	if err != nil || json.Unmarshal(b, &rec) != nil || rec.Boot != testBoot || rec.Count != 3 {
-		t.Errorf("%s %v", b, err)
+	// The first two timeouts keep the plain code and the count; the second
+	// is by a new helper, which reads the file the first wrote.
+	if r := e.client.External(nil); codes(r) != checker.CodeTimeout || count() != 1 {
+		t.Fatalf("first: %+v, count %d", r, count())
+	}
+	second := e.newClient()
+	second.wait = 50 * time.Millisecond
+	if r := second.External(nil); codes(r) != checker.CodeTimeout || count() != 2 {
+		t.Fatalf("second: %+v, count %d", r, count())
+	}
+	third := e.newClient()
+	third.wait = 50 * time.Millisecond
+	if r := third.External(nil); codes(r) != checker.CodeTimeouts || count() != 3 {
+		t.Fatalf("third: %+v, count %d", r, count())
 	}
 	if st, _ := os.Stat(filepath.Join(e.dir("state"), checker.TimeoutsFile)); st.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v", st.Mode())
-	}
-	if r := e.newClient().External(nil); codes(r) != checker.CodeTimeouts && r.NotChecked != nil {
-		// it waits the full 5 s by default: not reached here
-		t.Logf("%+v", r)
 	}
 	// Another boot counts none.
 	c := e.newClient()
@@ -408,13 +427,15 @@ func TestThreeTimeoutsInARowChangeTheCodeAndPersist(t *testing.T) {
 		t.Errorf("another boot: %+v", r)
 	}
 	// An accepted result resets the count.
-	e.client.boot = func() (string, error) { return testBoot, nil }
 	e.client.wait = 2 * time.Second
 	wg := e.answer(func(id string) []byte { return e.result(id, nil) })
 	e.client.External(nil)
 	wg.Wait()
+	if count() != 0 {
+		t.Errorf("count after an accepted result: %d", count())
+	}
 	e.client.wait = 50 * time.Millisecond
-	if r := e.client.External(nil); codes(r) != checker.CodeTimeout {
+	if r := e.client.External(nil); codes(r) != checker.CodeTimeout || count() != 1 {
 		t.Errorf("after an accepted result: %+v", r)
 	}
 	// An unreadable file counts as none.
@@ -422,6 +443,135 @@ func TestThreeTimeoutsInARowChangeTheCodeAndPersist(t *testing.T) {
 	if r := e.client.External(nil); codes(r) != checker.CodeTimeout {
 		t.Errorf("an unreadable count: %+v", r)
 	}
+}
+
+// A clear says nothing else; a checker that could not read the member or
+// the boot is heard, but only as a not-checked answer; nothing that does not
+// match is ever accepted.
+func TestClearWithReasonsAndMismatchedDiagnoses(t *testing.T) {
+	try := func(mod func(*checker.Result)) admincheck.ExternalResult {
+		e := newCenv(t)
+		wg := e.answer(func(id string) []byte { return e.result(id, mod) })
+		r := e.client.External(nil)
+		wg.Wait()
+		return r
+	}
+	if r := try(func(r *checker.Result) { r.Reasons = []string{"x"} }); codes(r) != checker.CodeBadResult {
+		t.Errorf("clear with reasons: %+v", r)
+	}
+	if r := try(func(r *checker.Result) { r.NotChecked = []string{"x"} }); codes(r) != checker.CodeBadResult {
+		t.Errorf("clear with not_checked: %+v", r)
+	}
+	diag := func(code string, uid uint32, boot string) func(*checker.Result) {
+		return func(r *checker.Result) {
+			r.Result, r.NotChecked, r.UID, r.Boot = checker.ResultNotChecked, []string{code}, uid, boot
+		}
+	}
+	if r := try(diag(checker.CodeNoMember, 0, testBoot)); codes(r) != checker.CodeNoMember {
+		t.Errorf("no_member: %+v", r)
+	}
+	if r := try(diag(checker.CodeNoBoot, 1001, "")); codes(r) != checker.CodeNoBoot {
+		t.Errorf("no_boot: %+v", r)
+	}
+	// Any other mismatch, or more than that one code, is a bad result.
+	if r := try(diag("checker:no_bus", 0, "")); codes(r) != checker.CodeBadResult {
+		t.Errorf("another code: %+v", r)
+	}
+	if r := try(func(r *checker.Result) {
+		diag(checker.CodeNoMember, 0, "")(r)
+		r.NotChecked = append(r.NotChecked, "x")
+	}); codes(r) != checker.CodeBadResult {
+		t.Errorf("two codes: %+v", r)
+	}
+	for _, res := range []string{checker.ResultClear, checker.ResultAdmin} {
+		if r := try(func(r *checker.Result) { r.Result, r.UID = res, 0; r.Reasons = []string{"polkit:x"} }); codes(r) != checker.CodeBadResult {
+			t.Errorf("%s with another uid: %+v", res, r)
+		}
+		if r := try(func(r *checker.Result) { r.Result, r.Boot = res, ""; r.NotChecked = []string{checker.CodeNoBoot} }); codes(r) != checker.CodeBadResult {
+			t.Errorf("%s with no boot: %+v", res, r)
+		}
+	}
+}
+
+// A clock that can't be read refuses; it is never a time of 0.
+func TestClockErrorIsNotChecked(t *testing.T) {
+	e := newCenv(t)
+	e.client.now = func() (int64, error) { return 0, os.ErrInvalid }
+	done := make(chan admincheck.ExternalResult, 1)
+	go func() { done <- e.client.External(nil) }()
+	select {
+	case r := <-done:
+		if codes(r) != checker.CodeNoClock || len(e.names("req")) != 0 {
+			t.Errorf("%+v, req %v", r, e.names("req"))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("looped")
+	}
+	// The clock fails after the request was written: the request goes.
+	var calls atomic.Int32
+	e.client.now = func() (int64, error) {
+		if calls.Add(1) > 1 {
+			return 0, os.ErrInvalid
+		}
+		return bt(), nil
+	}
+	if r := e.client.External(nil); codes(r) != checker.CodeNoClock || len(e.names("req")) != 0 {
+		t.Errorf("%+v, req %v", r, e.names("req"))
+	}
+}
+
+// The folder descriptors and the inotify descriptor are close-on-exec, so
+// none reaches a run.
+func TestDescriptorsAreCloexecDuringTheWait(t *testing.T) {
+	e := newCenv(t)
+	e.client.wait = 600 * time.Millisecond
+	done := make(chan struct{})
+	go func() { e.client.External(nil); close(done) }()
+	for len(e.names("req")) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folders, inotify := 0, 0
+	for _, de := range ents {
+		target, err := os.Readlink("/proc/self/fd/" + de.Name())
+		if err != nil {
+			continue
+		}
+		kind := ""
+		switch {
+		case strings.HasPrefix(target, e.root):
+			kind = "folder"
+		case target == "anon_inode:inotify":
+			kind = "inotify"
+		default:
+			continue
+		}
+		info, err := os.ReadFile("/proc/self/fdinfo/" + de.Name())
+		if err != nil {
+			continue
+		}
+		var flags uint64
+		for _, l := range strings.Split(string(info), "\n") {
+			if v, ok := strings.CutPrefix(l, "flags:"); ok {
+				flags, _ = strconv.ParseUint(strings.TrimSpace(v), 8, 64)
+			}
+		}
+		if flags&unix.O_CLOEXEC == 0 {
+			t.Errorf("a %s descriptor (%s) is not close-on-exec: %o", kind, target, flags)
+		}
+		if kind == "folder" {
+			folders++
+		} else {
+			inotify++
+		}
+	}
+	if folders < 3 || inotify != 1 {
+		t.Errorf("saw %d folder descriptors and %d inotify descriptors", folders, inotify)
+	}
+	<-done
 }
 
 func TestWrongFoldersRefuseAtOnceWithoutWriting(t *testing.T) {
@@ -465,7 +615,7 @@ func TestStartCheckReportsWrongFoldersButStarts(t *testing.T) {
 }
 
 func TestTheWaitIsFiveSecondsOnTheBootClock(t *testing.T) {
-	if resultWait != 5*time.Second || maxOutstanding != 6 || timeoutsToHint != 3 {
+	if ResultWait != 5*time.Second || maxStartRequests != 2 || maxCheckRequests != 4 || timeoutsToHint != 3 {
 		t.Error("the figures of §3.3, §3.5 and §4")
 	}
 	c := newCenv(t).newClient()
@@ -473,3 +623,6 @@ func TestTheWaitIsFiveSecondsOnTheBootClock(t *testing.T) {
 		t.Error(c.wait)
 	}
 }
+
+// bt is the boot clock for a test that can't do without it.
+func bt() int64 { v, _ := checker.Boottime(); return v }

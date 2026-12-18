@@ -24,13 +24,15 @@ import (
 )
 
 const (
-	// maxOutstanding is the requests a pairing may have at once: one per
-	// run slot and four checks (§3.5, chosen there).
-	maxOutstanding = 2 + 4
-	// resultWait is the helper's wait, on CLOCK_BOOTTIME (§4, chosen
+	// maxStartRequests and maxCheckRequests are the requests a pairing may
+	// have at once: one per run slot and four checks, counted apart so that
+	// proxy checks can't starve a run start (§3.5, chosen there).
+	maxStartRequests = 2
+	maxCheckRequests = 4
+	// ResultWait is the helper's wait, on CLOCK_BOOTTIME (§4, chosen
 	// there); recheck is the interval it looks again in case an event is
 	// lost (§3.3).
-	resultWait = 5 * time.Second
+	ResultWait = 5 * time.Second
 	recheck    = 100 * time.Millisecond
 	// timeoutsToHint is the number of timeouts in a row after which the
 	// refusal says to run the elevated status (§3.3).
@@ -45,19 +47,21 @@ type checkerClient struct {
 	chain  checker.Chain
 	member uint32
 	boot   func() (string, error)
-	now    func() int64
+	now    func() (int64, error)
 	wait   time.Duration
 
-	outstanding atomic.Int32
-	mu          sync.Mutex // the timeouts file
+	starts, checks atomic.Int32 // outstanding requests of each kind
+	mu             sync.Mutex   // the timeouts file
 	// startFault is set when the folders were wrong at the helper's start
-	// (§3.3): the helper starts all the same, and every result carries the
-	// reported code.
+	// (§3.3): the helper starts all the same, the log says so, and every
+	// result carries the reported code. The helper's checks never set
+	// admincheck's Report, so that code is dropped before the connector;
+	// showing it in `status` is for the install part's wiring.
 	startFault bool
 }
 
 func newCheckerClient(name string, member uint32, log *slog.Logger) *checkerClient {
-	c := &checkerClient{chain: checker.ProdChain(name), member: member, boot: checker.BootID, now: checker.Boottime, wait: resultWait}
+	c := &checkerClient{chain: checker.ProdChain(name), member: member, boot: checker.BootID, now: checker.Boottime, wait: ResultWait}
 	if err := c.checkFolders(); err != nil {
 		c.startFault = true
 		if log != nil {
@@ -81,8 +85,8 @@ func (c *checkerClient) checkFolders() error {
 
 // External is admincheck.External for the pairing: one request, its own,
 // per call.
-func (c *checkerClient) External(context.Context) admincheck.ExternalResult {
-	r := c.ask()
+func (c *checkerClient) External(ctx context.Context) admincheck.ExternalResult {
+	r := c.ask(kindOf(ctx))
 	if c.startFault {
 		r.Reported = append(r.Reported, checker.CodeNoFolders)
 	}
@@ -93,12 +97,16 @@ func notChecked(code string) admincheck.ExternalResult {
 	return admincheck.ExternalResult{NotChecked: []string{code}}
 }
 
-func (c *checkerClient) ask() admincheck.ExternalResult {
-	if c.outstanding.Add(1) > maxOutstanding {
-		c.outstanding.Add(-1)
+func (c *checkerClient) ask(k askKind) admincheck.ExternalResult {
+	n, limit := &c.starts, int32(maxStartRequests)
+	if k == askCheck {
+		n, limit = &c.checks, maxCheckRequests
+	}
+	if n.Add(1) > limit {
+		n.Add(-1)
 		return notChecked(checker.CodeBusy) // refused at once, nothing written
 	}
-	defer c.outstanding.Add(-1)
+	defer n.Add(-1)
 
 	id, err := checker.NewID()
 	if err != nil {
@@ -129,7 +137,10 @@ func (c *checkerClient) ask() admincheck.ExternalResult {
 	if ino >= 0 {
 		defer unix.Close(ino)
 	}
-	start := c.now()
+	start, err := c.now()
+	if err != nil {
+		return notChecked(checker.CodeNoClock)
+	}
 	deadline := start + int64(c.wait)
 	if err := checker.WriteFileAt(tmp, "req-"+id, req, id, checker.RequestBody(id)); err != nil {
 		return notChecked(checker.CodeNoRequest)
@@ -140,7 +151,9 @@ func (c *checkerClient) ask() admincheck.ExternalResult {
 		case err == nil:
 			// The result is removed whatever it holds.
 			_ = unix.Unlinkat(res, id, 0)
-			if c.now() > deadline {
+			if t, err := c.now(); err != nil {
+				return notChecked(checker.CodeNoClock)
+			} else if t > deadline {
 				break // too late: accepted by nothing (§4)
 			}
 			out, ok := c.accept(id, boot, b)
@@ -154,7 +167,12 @@ func (c *checkerClient) ask() admincheck.ExternalResult {
 			_ = unix.Unlinkat(res, id, 0)
 			return notChecked(checker.CodeBadResult)
 		}
-		left := deadline - c.now()
+		t, err := c.now()
+		if err != nil {
+			_ = unix.Unlinkat(req, id, 0)
+			return notChecked(checker.CodeNoClock)
+		}
+		left := deadline - t
 		if left <= 0 {
 			break
 		}
@@ -173,7 +191,20 @@ func (c *checkerClient) ask() admincheck.ExternalResult {
 // this pairing's member, the boot this boot's.
 func (c *checkerClient) accept(id, boot string, b []byte) (admincheck.ExternalResult, bool) {
 	r, err := checker.ParseResult(b)
-	if err != nil || r.ID != id || r.UID != c.member || r.Boot != boot {
+	if err != nil || r.ID != id {
+		return admincheck.ExternalResult{}, false
+	}
+	if r.UID != c.member || r.Boot != boot {
+		// A checker that could not read the member or the boot writes uid 0
+		// or an empty boot; its not-checked answer, with exactly that one
+		// code and nothing else, is passed on as that code. A not-checked
+		// answer refuses, so it can't lift anything; a clear or admin that
+		// does not match is refused as a bad result (chosen; not in the
+		// spec).
+		if r.Result == checker.ResultNotChecked && len(r.Reasons) == 0 && len(r.NotChecked) == 1 &&
+			(r.NotChecked[0] == checker.CodeNoMember || r.NotChecked[0] == checker.CodeNoBoot) {
+			return notChecked(r.NotChecked[0]), true
+		}
 		return admincheck.ExternalResult{}, false
 	}
 	switch r.Result {
@@ -190,7 +221,36 @@ func (c *checkerClient) accept(id, boot string, b []byte) (admincheck.ExternalRe
 		}
 		return out, true
 	}
-	return admincheck.ExternalResult{}, true // clear
+	// Clear says nothing else: a clear with reasons is not one the checker
+	// writes.
+	if len(r.Reasons) != 0 || len(r.NotChecked) != 0 {
+		return admincheck.ExternalResult{}, false
+	}
+	return admincheck.ExternalResult{}, true
+}
+
+// askKind is what a request is for: a run start (one per slot) or a proxy
+// check (§3.5).
+type askKind int
+
+const (
+	askStart askKind = iota
+	askCheck
+)
+
+type kindKey struct{}
+
+// withKind marks the context of an External call.
+func withKind(ctx context.Context, k askKind) context.Context {
+	return context.WithValue(ctx, kindKey{}, k)
+}
+
+func kindOf(ctx context.Context) askKind {
+	if ctx == nil {
+		return askStart
+	}
+	k, _ := ctx.Value(kindKey{}).(askKind)
+	return k
 }
 
 func capCodes(l []string) []string {

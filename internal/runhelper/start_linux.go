@@ -129,9 +129,10 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 		root.Close()
 		return notReady(ExitCgroup, CodeHelperNotReady, err)
 	}
+	ac := NewAdminChecker(cfg, unitSystem(cfg.MemberUID), startExternal(name, cfg.MemberUID, log))
 	h := New(Config{
 		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
-		LauncherPath: exe, Admin: NewAdminChecker(cfg, unitSystem(cfg.MemberUID), startExternal(name, cfg.MemberUID, log)).Check, CorePattern: read, Log: log,
+		LauncherPath: exe, Admin: ac.Check, AdminProxy: ac.CheckProxy, CorePattern: read, Log: log,
 		Cleaners: [2]*Cleaner{
 			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),
 			NewCleaner(cfg.RunnerUIDs[1], gids[1], channel.RunnerUser(name, 2), exe),

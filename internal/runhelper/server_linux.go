@@ -57,6 +57,10 @@ type Config struct {
 	// Admin is the member's administrator check (§11.5); AdminChecker.Check is the
 	// real one; nil refuses every run (not checked).
 	Admin func(memberUID uint32) AdminResult
+	// AdminProxy is Admin for a proxy opening (a `check`); nil: Admin.
+	// AdminChecker.CheckProxy is the real one (its request counts among the
+	// four checks of AGENT-LINUX-CHECKER §3.5, not the two run starts).
+	AdminProxy func(memberUID uint32) AdminResult
 	// CorePattern reads /proc/sys/kernel/core_pattern.
 	CorePattern func() (string, error)
 	Cleaners    [2]*Cleaner
@@ -265,7 +269,9 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 // the ids are 128 bits of randomness, so one that has left the window
 // can't come again but by a connector that repeats itself).
 const (
-	maxOutstandingChecks = 8
+	// maxOutstandingChecks is AGENT-LINUX-CHECKER §3.5's four checks at
+	// once; the checker's own cap (maxCheckRequests) is the same figure.
+	maxOutstandingChecks = 4
 	maxRecentRunIDs      = 1024
 )
 
@@ -499,7 +505,11 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			wg.Add(1)
 			go func(run string) {
 				defer wg.Done()
-				res := h.cfg.Admin(h.cfg.Svc.MemberUID)
+				ask := h.cfg.Admin
+				if h.cfg.AdminProxy != nil {
+					ask = h.cfg.AdminProxy
+				}
+				res := ask(h.cfg.Svc.MemberUID)
 				// Finished before the answer is sent, so a check asked
 				// for on the answer finds the count and the window as
 				// they are.

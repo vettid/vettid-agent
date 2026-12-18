@@ -74,16 +74,30 @@ type flight struct {
 	res  AdminResult
 }
 
-// Check makes the checks for the member (the helper's Config.Admin).
+// Check makes the checks for a run start (the helper's Config.Admin).
 func (a *AdminChecker) Check(memberUID uint32) AdminResult {
+	return a.check(memberUID, askStart)
+}
+
+// CheckProxy is Check for a proxy opening (a `check`): its request counts
+// among the four checks, not the two run starts (§3.5).
+func (a *AdminChecker) CheckProxy(memberUID uint32) AdminResult {
+	return a.check(memberUID, askCheck)
+}
+
+// check numbers each call when it begins, from one count (unique, never 0),
+// and gives a clear or a not-checked result that number: a clear built from
+// account data read at the start of a check then ranks below any admin found
+// by a check that completed after that start, however long this call waited
+// for the checker. An admin result takes a fresh number when it completes
+// (chosen; not in the spec).
+func (a *AdminChecker) check(memberUID uint32, kind askKind) AdminResult {
 	a.mu.Lock()
+	a.gen++
+	start := a.gen
 	if a.failed && a.now().Sub(a.at) < admincheck.RetryAfter {
-		// A reply from the same count as the answers: the connector orders
-		// them all by it.
-		a.gen++
-		gen := a.gen
 		a.mu.Unlock()
-		return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NRetryLater}, Gen: gen}
+		return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NRetryLater}, Gen: start}
 	}
 	var noBus AdminResult
 	if f := a.running; f != nil {
@@ -112,16 +126,18 @@ func (a *AdminChecker) Check(memberUID uint32) AdminResult {
 	if a.external != nil && noBus.Result == AdminClear {
 		// This caller's own request, after the no-bus part and outside
 		// its bound.
-		out = admincheck.Merge(noBus, a.external(context.Background()))
+		out = admincheck.Merge(noBus, a.external(withKind(context.Background(), kind)))
 		if !a.base.Report {
 			out.Reported = nil
 		}
 	}
-	// Each caller's own count, in the order the checks completed.
-	a.mu.Lock()
-	a.gen++
-	out.Gen = a.gen
-	a.mu.Unlock()
+	out.Gen = start
+	if out.Result == AdminAdmin {
+		a.mu.Lock()
+		a.gen++
+		out.Gen = a.gen
+		a.mu.Unlock()
+	}
 	return out
 }
 

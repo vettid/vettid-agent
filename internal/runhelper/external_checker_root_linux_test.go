@@ -14,14 +14,27 @@ import (
 	"github.com/vettid/vettid-agent/internal/checker"
 )
 
-// rootCenv is a client whose folders are root's, walked from "/" as the
-// helper walks them.
-func rootCenv(t *testing.T) *cenv {
+// rootTempBase makes a temporary folder under /usr/local/libexec when that
+// folder is already root's and closed to group and others; otherwise the
+// test is skipped. No system folder is changed.
+func rootTempBase(t *testing.T) string {
 	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat("/usr/local/libexec", &st); err != nil || st.Uid != 0 || st.Mode&0o022 != 0 {
+		t.Skip("/usr/local/libexec is not a root-only folder here")
+	}
 	base, err := os.MkdirTemp("/usr/local/libexec", "vettid-test-")
 	if err != nil {
 		t.Fatal(err)
 	}
+	return base
+}
+
+// rootCenv is a client whose folders are root's, walked from "/" as the
+// helper walks them.
+func rootCenv(t *testing.T) *cenv {
+	t.Helper()
+	base := rootTempBase(t)
 	t.Cleanup(func() { os.RemoveAll(base) })
 	for _, d := range []string{"", "x", "x/tmp", "x/req", "x/res", "x/state", "x/state/quarantine"} {
 		p := filepath.Join(base, d)
@@ -30,7 +43,6 @@ func rootCenv(t *testing.T) *cenv {
 		}
 		_ = os.Chmod(p, 0o700)
 	}
-	_ = os.Chmod("/usr/local/libexec", 0o755)
 	e := &cenv{t: t, root: base}
 	e.client = &checkerClient{
 		chain:  checker.Chain{Start: "/", Rel: append(strings.Split(strings.TrimPrefix(base, "/"), "/"), "x"), Owner: 0},
