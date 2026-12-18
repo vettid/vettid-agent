@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/leash/request"
+	runs "github.com/vettid/vettid-agent/internal/run"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
@@ -37,8 +38,10 @@ var runWithSecretDef = toolDef{
 		"{\"status\":\"ok\",\"exit_code\",\"timed_out\",\"stdout\",\"stderr\",\"truncated\",\"redacted\"}: standard output and " +
 		"standard error are each read up to 1 MiB, every occurrence of the value and of its common encodings is replaced " +
 		"with [REDACTED] (redacted counts them), and each is cut to 64 KiB (truncated says something was left out). Or " +
-		"{\"status\":\"pending\",\"request_id\"} or the error vault_unreachable with a request_id, as for " +
-		"leash.request_secret. Runs need the connector installed in its own account; otherwise the error is " +
+		"{\"status\":\"pending\",\"request_id\",\"waiting_for_approval\",\"message\"} when the vault has not answered " +
+		"within this call: this version of the connector never starts that run later, even if the member approves it, " +
+		"and leash.check_status on its request_id never returns its output; call this tool again instead. Or an error, " +
+		"such as vault_unreachable with a request_id. Runs need the connector installed in its own account; otherwise the error is " +
 		"separate_account_required.",
 	InputSchema: json.RawMessage(`{"type":"object","properties":{` +
 		`"item_id":` + ulidSchema + `,` +
@@ -133,11 +136,9 @@ func checkRun(args json.RawMessage) *toolOut {
 	return nil
 }
 
-// TextRunPending is a run's pending text, whatever the vault said: until
-// A3.8b part 4, a run answered after its tool call has ended is never
-// started (request.ErrRunNotStarted), so approving it on the phone must
-// not seem to start it (chosen; not in the spec).
-const TextRunPending = "Your vault has not answered this run yet; it may be asking your phone. This version of the connector cannot start a run once this call has ended, so this run will not happen, even if you approve it. Try again later."
+// TextRunPending is a run's pending text, whatever the vault said
+// (request.TextRunPending).
+const TextRunPending = request.TextRunPending
 
 // runWithSecret answers leash.run_with_secret. Where this server does not
 // run programs (runsHere) every call answers separate_account_required,
@@ -179,12 +180,13 @@ var (
 // surrogate escape (encoding/json would turn either into U+FFFD, a string
 // other than the one sent), and no NUL in any string; item_id a ULID and
 // field_id a field id; argv 1 to 64 strings, none null, each at most
-// 4,096 bytes and 32,768 in all; how env, stdin or file, with name by the
-// name rule for env and file and absent for stdin; cwd, when present, 1
-// to 4,096 bytes; env an object of at most 32 strings, each name by the
-// name rule, once, and not name, none null, each at most 4,096 bytes;
-// timeout_seconds an integer from 1 to 600 (60 when absent). The rest
-// (cwd's form, the refused names, the program) is Runs' to check.
+// 4,096 bytes and 32,768 in all; how env, stdin or file, with name for
+// env and file and none for stdin; cwd, when present, 1 to 4,096 bytes;
+// env an object of at most 32 strings, each name once, not name, none
+// null, each at most 4,096 bytes; each variable name (name and env's) by
+// the name rule and none a run may not set (run.ValidName: the minimal
+// and the code-loading names); timeout_seconds an integer from 1 to 600
+// (60 when absent). The rest (cwd's form, the program) is Runs' to check.
 func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 	if !utf8.Valid(args) || loneSurrogate(args) {
 		return RunCall{}, false
@@ -234,7 +236,7 @@ func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 		c.Cwd = *a.Cwd
 	}
 	if a.Name != nil {
-		if !runNameRE.MatchString(*a.Name) {
+		if !runNameRE.MatchString(*a.Name) || !runs.ValidName(*a.Name) {
 			return RunCall{}, false
 		}
 		c.Name = *a.Name
@@ -252,7 +254,7 @@ func parseRunArgs(args json.RawMessage) (RunCall, bool) {
 			return RunCall{}, false
 		}
 		for k, v := range env {
-			if len(v) > request.MaxEnvValue || strings.ContainsRune(v, 0) || k == c.Name {
+			if len(v) > request.MaxEnvValue || strings.ContainsRune(v, 0) || k == c.Name || !runs.ValidName(k) {
 				return RunCall{}, false
 			}
 		}

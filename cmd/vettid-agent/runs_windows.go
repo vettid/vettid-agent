@@ -247,6 +247,18 @@ func (ss *serviceSlots) startRunFiles(ctx context.Context, h holder, program str
 	if !ok {
 		return o
 	}
+	return ss.launch(ctx, h, pr, timeout, fl, o)
+}
+
+// launch is startRunFiles' part after prepareRun (apart, so a caller can
+// do more between the two): the inputs handed in,
+// the start (pr.spec, its secret included), the wait, Done, and the
+// outputs read. o is prepareRun's outcome. It owns pr: every path ends
+// it.
+func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, timeout time.Duration, fl runFiles, prep runOutcome) (o runOutcome) {
+	// Named: the copy-back's finish (deferred below) writes the outcome
+	// returned.
+	o = prep
 	defer ss.runs.Done()
 	defer time.AfterFunc(answerKept, h.Release)
 	slot := pr.lease.Slot()
@@ -612,15 +624,57 @@ func (ss *serviceSlots) done(lease *runslots.Lease, r *runstart.Run, startErr, w
 	return leaseDone(lease, r, startErr, why)
 }
 
-// prepareRun is startRun's part under the read lock: the program held
-// (and left held), the launcher there, a free slot taken, the service
-// held, the stored password of the checked generation opened after its
-// attempt mark is written, and the run's spec. ok false: o says why, and
-// nothing is left taken, held or open (a slot taken is given back by
-// Done, unusable when the refusal is the slot's own). ok true: the caller
-// owns the lease, the hold, the program, the spec's password and one
-// count of ss.runs. The read lock is not held after it.
+// prepareRun is startRun's part before the launch: reserveRun, then
+// armRun with no secret. ok false: o says why, and nothing is left
+// taken, held or open. ok true: the caller owns the lease, the hold, the
+// program, the spec's password and one count of ss.runs (launch ends
+// them all).
 func (ss *serviceSlots) prepareRun(ctx context.Context, h holder, program string, args []string) (pr preparedRun, o runOutcome, ok bool) {
+	rr, o, ok := ss.reserveRun(ctx, h, program)
+	if !ok {
+		return preparedRun{}, o, false
+	}
+	return ss.armRun(h, rr, args, nil, runSecret{}, o)
+}
+
+// reservedRun is a run reserveRun made: its slot taken, its program held
+// and hashed, the service held. Nothing of the runner's password has
+// been read and no logon attempt is marked yet (armRun does both).
+type reservedRun struct {
+	lease *runslots.Lease
+	// path and sha are the program's resolved path and SHA-256, as held
+	// (prog.Path, prog.SHA256): item.run's program and sha256.
+	path, sha string
+	prog      *runs.Program
+	launcher  string
+	vol       uint32
+	idx       uint64
+	gen       string
+}
+
+// runSecret is the secret a run is armed with (AGENT-PLAN §4.9 "The
+// secret"): its way (runstart.WayNone for none), its variable (WayEnv,
+// WayFile) and its value, which the caller owns and clears after launch.
+// For WayFile the value is written to the run's secret/ folder as
+// secretFileName, and its path is put in the variable.
+type runSecret struct {
+	way   runstart.Way
+	name  string
+	value []byte
+}
+
+// secretFileName is the file a WayFile secret is written to, in the
+// run's secret/ folder (chosen; not in the spec).
+const secretFileName = "secret"
+
+// reserveRun is the part of a run made before the vault is asked for
+// its value (AGENT-PLAN §4.9: the slot is reserved before item.run is
+// sent): under the read lock, the program held and hashed (refused for a
+// batch file), the launcher there, a free slot taken (runslots.ErrNoFreeSlot
+// when none is), the service held, and one count of ss.runs. ok false: o
+// says why, and nothing is left taken, held or open. ok true: the caller
+// ends it with armRun or releaseRun.
+func (ss *serviceSlots) reserveRun(ctx context.Context, h holder, program string) (rr reservedRun, o runOutcome, ok bool) {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
 	if ss.slots == nil || ss.pws == nil {
@@ -661,31 +715,103 @@ func (ss *serviceSlots) prepareRun(ctx context.Context, h holder, program string
 	lease, err := ss.slots.Take(false)
 	if err != nil {
 		p.Close()
-		o.Err = err
+		o.Err = noSlot(ss.slots, err)
 		return
 	}
 	h.Hold()
 	o.Slot = lease.Slot()
-	gen := ss.gen
-	spec, slotBad, err := ss.runSpec(lease, launcher, p.Path, args, vol, idx, gen)
+	ss.runs.Add(1)
+	return reservedRun{lease: lease, path: p.Path, sha: p.SHA256, prog: p, launcher: launcher, vol: vol, idx: idx, gen: ss.gen}, o, true
+}
+
+// errTwoRunning and errSlotOutOfUse say why no slot was free
+// (AGENT-PLAN §11 "Two programs running" and "A run slot out of use"):
+// both slots in use, or one or both out of use.
+var (
+	errTwoRunning   = errors.New("both run slots are in use")
+	errSlotOutOfUse = errors.New("no run slot can be used: a slot is out of use")
+)
+
+// noSlot adds to Take's error why no slot was free, when none was.
+func noSlot(sl *runslots.Slots, err error) error {
+	if !errors.Is(err, runslots.ErrNoFreeSlot) {
+		return err
+	}
+	for _, st := range sl.Status() {
+		if st.State == runslots.OutOfUse {
+			return errors.Join(errSlotOutOfUse, err)
+		}
+	}
+	return errors.Join(errTwoRunning, err)
+}
+
+// releaseRun gives back a run reserveRun made that is not armed (the
+// vault did not answer with a value): the program, the slot (Done, with
+// no logon made), the count of ss.runs and, after answerKept, the hold.
+// It returns Done's error.
+func (ss *serviceSlots) releaseRun(h holder, rr reservedRun) error {
+	defer ss.runs.Done()
+	defer time.AfterFunc(answerKept, h.Release)
+	rr.prog.Close()
+	_, err := ss.done(rr.lease, nil, nil, nil)
+	return err
+}
+
+// armRun is the part of a run made once its value is there: under the
+// read lock, the run's spec (runSpec: the runner's stored password,
+// after its logon attempt is marked) with sec, its argv's {secret_file}
+// arguments replaced for WayFile. o is reserveRun's outcome. It owns rr:
+// ok false ends it (o says why); ok true hands it on in pr, for launch.
+func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (pr preparedRun, _ runOutcome, ok bool) {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
+	fail := func(err error) (preparedRun, runOutcome, bool) {
+		rr.prog.Close()
+		o.Err = err
+		ss.runs.Done()
+		time.AfterFunc(answerKept, h.Release)
+		return preparedRun{}, o, false
+	}
+	var secretPath string
+	if sec.way == runstart.WayFile {
+		path, err := rr.lease.Folders.WriteSecret(secretFileName, sec.value)
+		if err != nil {
+			_, derr := ss.done(rr.lease, nil, nil, nil)
+			return fail(errors.Join(fmt.Errorf("the secret's file: %w", err), derr))
+		}
+		secretPath = path
+		args = runs.SubstituteSecretFile(args, path)
+	}
+	spec, slotBad, err := ss.runSpec(rr.lease, rr.launcher, rr.prog.Path, args, rr.vol, rr.idx, rr.gen)
 	if err != nil {
-		p.Close()
 		if slotBad {
 			// Done's error is the slot's out-of-use reason, err: once.
-			_, derr := ss.done(lease, nil, nil, err)
-			o.Err = derr
-			if o.Err == nil {
-				o.Err = err
+			_, derr := ss.done(rr.lease, nil, nil, err)
+			if derr == nil {
+				derr = err
 			}
-		} else {
-			_, derr := ss.done(lease, nil, nil, nil)
-			o.Err = errors.Join(err, derr)
+			return fail(derr)
 		}
-		time.AfterFunc(answerKept, h.Release)
-		return
+		_, derr := ss.done(rr.lease, nil, nil, nil)
+		return fail(errors.Join(err, derr))
 	}
-	ss.runs.Add(1)
-	return preparedRun{lease: lease, spec: spec, gen: gen, prog: p}, o, true
+	// AGENT-PLAN §4.9's order: the service's own variables and the
+	// operator's --run-env (runSpec), then the request's env, then the
+	// secret's variable. A request name equal to an operator's is
+	// refused before the send (toolRuns.Run).
+	for _, v := range env {
+		spec.Env = append(spec.Env, v.Name+"="+v.Value)
+	}
+	switch sec.way {
+	case runstart.WayEnv:
+		spec.Way, spec.SecretName, spec.Value = runstart.WayEnv, sec.name, sec.value
+	case runstart.WayStdin:
+		spec.Way, spec.Value = runstart.WayStdin, sec.value
+	case runstart.WayFile:
+		spec.Way = runstart.WayFile
+		spec.Env = append(spec.Env, sec.name+"="+secretPath)
+	}
+	return preparedRun{lease: rr.lease, spec: spec, gen: rr.gen, prog: rr.prog}, o, true
 }
 
 // endChecked removes slot's attempt mark of generation gen. If that fails

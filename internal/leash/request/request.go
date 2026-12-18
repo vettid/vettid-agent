@@ -98,7 +98,13 @@ const (
 
 // Texts (AGENT-PLAN §11 where it drafts one; the others are chosen).
 const (
-	TextWaiting        = "Waiting for your approval on your phone. Check again with leash.check_status."
+	TextWaiting = "Waiting for your approval on your phone. Check again with leash.check_status."
+	// TextRunPending is a pending run's text, in its tool's answer and
+	// in leash.check_status: until A3.8b part 4, a run answered after
+	// its tool call has ended is never started (ErrRunNotStarted), so
+	// approving it on the phone must not seem to start it (chosen; not
+	// in the spec).
+	TextRunPending     = "Your vault has not answered this run yet; it may be asking your phone. This version of the connector cannot start a run once this call has ended, so this run will not happen, even if you approve it. Try again later."
 	TextInFlight       = "Your vault has not answered yet. Check again with leash.check_status."
 	TextDenied         = "Declined on your phone."
 	TextForbidden      = "Your vault does not allow this agent to do that. You can change its permissions on your phone."
@@ -689,6 +695,9 @@ func pendingLocked(e *entry) *Outcome {
 		o.Waiting, o.Text = false, TextApprovalPassed
 	case e.waiting:
 		o.Text = TextWaiting
+	}
+	if e.op == OpRun {
+		o.Text = TextRunPending
 	}
 	return o
 }
