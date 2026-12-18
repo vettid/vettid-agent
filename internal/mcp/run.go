@@ -163,7 +163,8 @@ func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolO
 
 // runOutcomeOut is a run's outcome as the tool's (or check_status's)
 // result. A pending run's text is the run's own: TextRunRunning for a
-// started run, TextRunPending otherwise, whatever text came with it.
+// started run, TextRunStarting for one being started, TextRunPending
+// otherwise, whatever text came with it.
 func (s *Server) runOutcomeOut(o *RunOutcome, err error) *toolOut {
 	switch {
 	case err != nil:
@@ -173,8 +174,8 @@ func (s *Server) runOutcomeOut(o *RunOutcome, err error) *toolOut {
 		return errorOut(nil, s.o.Now())
 	case o.Pending != nil:
 		text := TextRunPending
-		if o.Pending.Text == request.TextRunRunning {
-			text = request.TextRunRunning
+		if o.Pending.Text == request.TextRunRunning || o.Pending.Text == request.TextRunStarting {
+			text = o.Pending.Text
 		}
 		return pendingOut(&request.Outcome{Pending: true, RequestID: o.Pending.RequestID, Waiting: o.Pending.Waiting, Text: text})
 	}

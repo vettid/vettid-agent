@@ -492,18 +492,27 @@ func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 }
 
 // TestRunAnsweredInTimeHandedOn: a run whose value comes within the tool
-// call's wait is handed to the caller, not zeroed.
+// call's wait is handed to the caller, not zeroed, and never to Late.
 func TestRunAnsweredInTimeHandedOn(t *testing.T) {
 	var e *env
 	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
 		waiting(e, id, time.Now().Add(2*time.Second))
 		return ok(runBody(`"` + secret + `"`)), nil
 	}, nil)
-	out, err := e.c.Run(context.Background(), runReq())
+	r := runReq()
+	lates := make(chan struct{}, 1)
+	r.Late = func(*Result, *Error) { lates <- struct{}{} }
+	out, err := e.c.Run(context.Background(), r)
 	if err != nil || out.Pending || out.Result == nil || string(out.Result.Run.Value) != secret {
 		t.Fatalf("Run: %+v, %v", out, err)
 	}
 	out.Result.Wipe()
+	e.c.Close()
+	select {
+	case <-lates:
+		t.Error("Late was called for an answer within the call")
+	case <-time.After(100 * time.Millisecond):
+	}
 }
 
 // TestRunWipeClearsCapacity: Wipe clears the value's whole buffer, past
@@ -584,7 +593,7 @@ func TestRunLateHandedToRun(t *testing.T) {
 		res *Result
 		err *Error
 	}
-	for _, how := range []string{"approved", "denied", "closed"} {
+	for _, how := range []string{"approved", "denied", "closed", "value at close"} {
 		approve := make(chan struct{})
 		answerNow := sync.OnceFunc(func() { close(approve) })
 		t.Cleanup(answerNow)
@@ -594,6 +603,11 @@ func TestRunLateHandedToRun(t *testing.T) {
 			if how == "closed" {
 				<-e.c.life.Done()
 				return nil, context.Canceled
+			}
+			if how == "value at close" {
+				// The vault's value comes as the client closes.
+				<-e.c.life.Done()
+				return ok(runBody(`"` + secret + `"`)), nil
 			}
 			<-approve
 			if how == "denied" {
@@ -612,7 +626,7 @@ func TestRunLateHandedToRun(t *testing.T) {
 		if err != nil || !out.Pending || out.Text != runPendingText {
 			t.Fatalf("%s: Run: %+v, %v", how, out, err)
 		}
-		if how == "closed" {
+		if how == "closed" || how == "value at close" {
 			e.c.Close()
 		} else {
 			answerNow()
@@ -633,12 +647,12 @@ func TestRunLateHandedToRun(t *testing.T) {
 			if g.res != nil || g.err == nil || g.err.Code != "denied" {
 				t.Errorf("denied: %+v %v", g.res, g.err)
 			}
-		case "closed":
+		case "closed", "value at close":
 			if g.res != nil || g.err != ErrStopped {
-				t.Errorf("closed: %+v %v", g.res, g.err)
+				t.Errorf("%s: %+v %v", how, g.res, g.err)
 			}
 		}
-		if how != "closed" {
+		if how == "approved" || how == "denied" {
 			if res, err := status(t, e, out.RequestID); res != nil || !errors.Is(err, ErrRunHandedOn) {
 				t.Errorf("%s: Status: %+v, %v", how, res, err)
 			}

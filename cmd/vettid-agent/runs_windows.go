@@ -85,6 +85,9 @@ type runFiles struct {
 	Inputs  []files.Input
 	Outputs []string
 	Redact  redact.Set
+	// OnStart, if set, is called once the program's start is confirmed
+	// (Start returned a run), before the wait.
+	OnStart func()
 }
 
 // maxRunOutput bounds what a run's outcome keeps of each of standard
@@ -341,6 +344,9 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 	defer closeOut()
 	defer closeErr()
 	o.Started = true
+	if fl.OnStart != nil {
+		fl.OnStart()
+	}
 	if err := pr.lease.Started(r); err != nil {
 		ss.log.Warn("a run's start could not be marked", "slot", slot, "err", err)
 	}

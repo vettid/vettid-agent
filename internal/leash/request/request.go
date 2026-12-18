@@ -102,10 +102,12 @@ const (
 	// TextRunPending is a pending run's text, in its tool's answer and
 	// in leash.check_status: a run approved after its tool call ended
 	// starts on its own, within the session that asked (A3.8b part 4a);
-	// TextRunRunning is a started run's that has not ended (chosen; not
-	// in the spec).
+	// TextRunStarting is such a run's while its start is not confirmed,
+	// TextRunRunning a started run's that has not ended (chosen; not in
+	// the spec).
 	TextRunPending     = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own: check its result with leash.check_status in this session. If this session ends first, the run does not start."
 	TextRunRunning     = "The run has started and has not finished yet. Check again with leash.check_status."
+	TextRunStarting    = "Your vault answered, and the run is being started. Check again with leash.check_status."
 	TextInFlight       = "Your vault has not answered yet. Check again with leash.check_status."
 	TextDenied         = "Declined on your phone."
 	TextForbidden      = "Your vault does not allow this agent to do that. You can change its permissions on your phone."
@@ -1148,6 +1150,13 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		}
 	}()
 	clear(e.body)
+	if e.handed && e.op == OpRun && e.late != nil && res != nil && (c.closed || c.life.Err() != nil) {
+		// The client is closing: its session has ended, so the run never
+		// starts. The value is zeroed now, and the run told ErrStopped.
+		res.Wipe()
+		res, err = nil, ErrStopped
+		c.log.Warn("agent.request: a run's value came as its session ended and was not used", "id", e.id)
+	}
 	if e.handed && e.op == OpRun && e.late != nil {
 		// The run that asked takes its outcome, value and all, after the
 		// lock; Status keeps only ErrRunHandedOn (the run's own answers
