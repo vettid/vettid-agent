@@ -347,6 +347,8 @@ func removeEntry(parent windows.Handle, name string, depth int, budget *int, wip
 			// A failed read keeps the error: the entry may be a plain
 			// file deleted unwiped.
 			switch dir, perr := entryCheck(h); {
+			case isHardLink(perr):
+				werr = errors.Join(werr, errHardLinked(perr))
 			case perr == nil && dir, isNotPlain(perr):
 				werr = nil
 			case perr != nil:
@@ -378,12 +380,24 @@ const maxOverwrite = 1 << 20
 // entryCheck is plainEntry; a test may make it fail.
 var entryCheck = plainEntry
 
+// overwriteFlush is windows.FlushFileBuffers for overwriteOpen; a test
+// may make it fail.
+var overwriteFlush = windows.FlushFileBuffers
+
+// errHardLinked says a file with more than one name was deleted here but
+// not overwritten: its other name, which may not be the run's, keeps what
+// it holds. It is reported, so the slot is not taken as wiped.
+func errHardLinked(err error) error {
+	return fmt.Errorf("not overwritten, only this name deleted (its other name keeps what it holds): %w", err)
+}
+
 // overwriteOpen writes zeros over the plain file open as h (with
 // FILE_WRITE_DATA and SYNCHRONIZE), to its length, and flushes it. A
-// folder, a link, a device, a file with more than one name (a hard link:
-// its other name may be a file that is not the run's) or one larger than
-// maxOverwrite is left as it is: nil, nothing written. A failed read of
-// what the entry is is an error: it may be a plain file.
+// folder, a link, a device or a file larger than maxOverwrite is left as
+// it is: nil, nothing written. A file with more than one name (a hard
+// link: its other name may be a file that is not the run's) is left as
+// it is too, and reported (errHardLinked). A failed read of what the
+// entry is is an error: it may be a plain file.
 //
 // The overwrite is best effort, not an erasure: it replaces what the
 // file holds, but the disk may keep the old bytes elsewhere. An SSD
@@ -395,6 +409,8 @@ var entryCheck = plainEntry
 func overwriteOpen(h windows.Handle) error {
 	dir, err := entryCheck(h)
 	switch {
+	case isHardLink(err):
+		return errHardLinked(err)
 	case isNotPlain(err):
 		return nil
 	case err != nil:
@@ -419,7 +435,7 @@ func overwriteOpen(h windows.Handle) error {
 		}
 		off += int64(n)
 	}
-	if err := windows.FlushFileBuffers(h); err != nil {
+	if err := overwriteFlush(h); err != nil {
 		return fmt.Errorf("flushing an overwritten file: %w", err)
 	}
 	return nil

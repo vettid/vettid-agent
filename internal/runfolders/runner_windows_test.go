@@ -265,6 +265,14 @@ func TestRunnerReach(t *testing.T) {
 		if err := as(t, tok, func() error { return createAs(filepath.Join(r.Path(Secret), "x"), nil) }); !denied(err) {
 			t.Errorf("a file made in secret: %v", err)
 		}
+		// A second name for the secret's file, in a folder the run may
+		// write: NTFS asks for FILE_WRITE_ATTRIBUTES on the file, which
+		// the runner does not hold.
+		link := filepath.Join(r.Path(Work), "secret-link.txt")
+		if err := as(t, tok, func() error { return os.Link(secretPath, link) }); !denied(err) {
+			t.Errorf("a hard link to the secret's file, made in work: %v", err)
+		}
+		wantGone(t, link)
 	})
 	t.Run("another logon of the runner", func(t *testing.T) {
 		// What this run makes with inherited lists, and the secret, are
