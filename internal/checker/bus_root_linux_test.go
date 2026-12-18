@@ -410,3 +410,39 @@ func TestRootActionsMatchPkaction(t *testing.T) {
 	}
 	t.Logf("%d actions, %d differ", len(want), bad)
 }
+
+// A lingering member with no session has only its user manager, which
+// systemd 258 and later list as a manager-class session (measured: systemd
+// 259 lists one for the member, systemd 255 lists nothing; 262 lists one).
+// That is "none": only the no-session subject is asked.
+func TestRootAskLingeringMember(t *testing.T) {
+	u := testMember(t)
+	if inUnit(t) {
+		return
+	}
+	sh(t, "loginctl", "enable-linger", u.Username)
+	t.Cleanup(func() { _ = exec.Command("loginctl", "disable-linger", u.Username).Run() })
+	for i := 0; i < 50; i++ {
+		if exec.Command("systemctl", "is-active", "--quiet", "user@"+u.Uid+".service").Run() == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	rows := strings.Split(sh(t, "loginctl", "list-sessions", "--no-legend"), "\n")
+	for _, r := range rows {
+		if f := strings.Fields(r); len(f) > 1 && f[1] == u.Uid {
+			t.Logf("logind lists for the member: %s, class %s", f[0], sh(t, "loginctl", "show-session", f[0], "-p", "Class", "--value"))
+		}
+	}
+	a := realAsker(context.Background(), uidOf(t, u))
+	rb := recorded(a)
+	defer a.Close()
+	got := a.Ask()
+	t.Logf("%+v asked %v", got, rb.asked())
+	if got.Result != ResultClear && got.Result != ResultAdmin {
+		t.Fatalf("%+v", got)
+	}
+	if l := rb.asked(); len(l) != 1 {
+		t.Errorf("asked about %v: only the no-session subject", l)
+	}
+}

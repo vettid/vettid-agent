@@ -323,10 +323,11 @@ func isManager(class string) bool { return strings.HasPrefix(class, "manager") }
 // readSessions is §6: ListSessions, then each entry of the member's uid has
 // its Class read. The member's sessions are those whose class isn't a
 // manager's. "None" is no such session: a lingering member's user manager
-// is listed as a manager-class session (measured: systemd 262 lists one;
-// 255 and 259 list none for a member with no session and no linger, and 259
-// lists a manager-class session once the user manager runs). A session that
-// ends between the list and its Class read makes the read start over; any
+// is listed as a manager-class session. That was measured: systemd 262 lists
+// one for it, and so does 259 (class "manager", and "manager-early" for the
+// early user manager of a login); 255 lists no entry at all for a lingering
+// member with no session. A session that ends between the list and its
+// Class read makes the read start over; any
 // other error, or no logind, is not checked, never "none".
 func (a *BusAsker) readSessions(b Bus, uid uint32) ([]session, string) {
 	for try := 0; try < 3; try++ {
