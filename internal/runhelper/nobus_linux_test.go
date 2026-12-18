@@ -3,28 +3,27 @@
 package runhelper
 
 import (
-	"runtime/debug"
+	"os/exec"
+	"strings"
 	"testing"
 )
 
 // The run helper never uses the bus (AGENT-LINUX-RUNTIME §11.4): the bus
-// library must not be linked into it. A test binary lists the modules its
-// package and its tests link, so a godbus import anywhere under the helper
-// shows here. (internal/checker's own test has the same check, since the
-// helper imports that package.)
+// library must not be among the packages it links. Skipped where the go
+// tool is not at hand (a cross-built test binary run on a machine without
+// it); the package list is the same on every machine.
 func TestHelperDoesNotLinkTheBusLibrary(t *testing.T) {
-	info, ok := debug.ReadBuildInfo()
-	if !ok || len(info.Deps) == 0 {
-		t.Skip("no build information in this binary")
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go tool here")
 	}
-	sys := false
-	for _, d := range info.Deps {
-		if d.Path == "github.com/godbus/dbus/v5" {
-			t.Errorf("the helper's dependencies include %s", d.Path)
+	out, err := exec.Command(goTool, "list", "-deps", ".").CombinedOutput()
+	if err != nil {
+		t.Skipf("go list: %v", err)
+	}
+	for _, p := range strings.Fields(string(out)) {
+		if strings.HasPrefix(p, "github.com/godbus/") {
+			t.Errorf("the helper links %s", p)
 		}
-		sys = sys || d.Path == "golang.org/x/sys"
-	}
-	if !sys {
-		t.Skip("the build information does not list the helper's modules")
 	}
 }
