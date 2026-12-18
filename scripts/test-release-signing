@@ -241,7 +241,7 @@ if [ -n "${VETTID_TEST_MACOS_APP:-}" ]; then
   rm -rf "$t/m"; mkdir -p "$t/m"
   printf 'linux binary\n' >"$t/m/vettid-agent-$tag-linux-amd64"
   ditto -c -k --keepParent "$VETTID_TEST_MACOS_APP" "$t/m/vettid-agent-$tag-darwin-arm64.zip"
-  "$repo/scripts/sign-release" --local "$t/m" -c "$commit" -k "$t/key" -a "$t/allowed" "$tag" >/dev/null 2>&1 || true
+  sign --local "$t/m" -c "$commit" -k "$t/key" -a "$t/allowed" "$tag" >/dev/null 2>&1 || true
   check "  the list is signed" test -f "$t/m/SHA256SUMS.sig"
   expect_fail "an ad-hoc app is refused (Gatekeeper not applicable)" "signed ad hoc, not with a Developer ID" \
     verify -a "$t/allowed" -l "$t/m" "$tag"
