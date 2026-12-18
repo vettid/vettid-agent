@@ -895,7 +895,8 @@ func (c *Client) askAgain(e *entry) bool {
 // inner id while no answer comes (at most Retransmissions times). It
 // returns the answer, or nil once it has ended e without one.
 func (c *Client) send(e *entry) *vaultconn.Response {
-	var last time.Time // when the last copy was sent
+	var last time.Time      // when the last copy was sent
+	var deposited time.Time // when the last copy the vault was given was sent (zero: none)
 	for n := 0; n <= Retransmissions; n++ {
 		if n > 0 {
 			c.log.Info("agent.request sent again", "op", e.op, "id", e.id, "inner_id", e.wire, "attempt", n+1)
@@ -925,16 +926,46 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			c.finish(e, nil, ErrSuperseded)
 			return nil
 		case errors.Is(err, errAttemptTimeout):
+			deposited = last
 		default:
-			// The deposit failed (the relay was unreachable): the vault
-			// has not seen this copy. Pause, then send it again.
-			c.log.Warn("agent.request not sent", "op", e.op, "id", e.id)
-			t := time.NewTimer(c.o.RetryPause)
+			// The deposit failed (the relay was unreachable, or asked
+			// this computer to wait): the vault has not seen this copy.
+			// Pause, then send it again: the later of RetryPause and the
+			// relay's wait, if that ends within this attempt's deadline;
+			// otherwise the request ends now, unreachable.
+			// The last copy not sent ends the request now: nothing would
+			// follow the pause. The vault's silence since a copy it never
+			// got says nothing about it; since the last copy it was given,
+			// it does (OnUnanswered).
+			d := c.o.RetryPause
+			var rw *vaultconn.RelayWait
+			if errors.As(err, &rw) {
+				d = max(d, rw.Wait)
+			}
+			if n == Retransmissions || time.Now().Add(d).After(c.deadline(e, last)) {
+				c.log.Warn("agent.request not sent; no copy left within its deadline", "op", e.op, "id", e.id, "wait", d.Round(time.Second).String())
+				c.unanswered(deposited)
+				c.finish(e, nil, c.unreachableEnd())
+				return nil
+			}
+			c.log.Warn("agent.request not sent", "op", e.op, "id", e.id, "wait", d.Round(time.Second).String())
+			t := time.NewTimer(d)
 			select {
 			case <-t.C:
 			case <-c.life.Done():
 				t.Stop()
 				c.finish(e, nil, ErrStopped)
+				return nil
+			}
+			// A tool call that ended without the id during the pause:
+			// nobody can collect the answer, so nothing more is sent
+			// (the vault would run it, and may ask the member).
+			c.mu.Lock()
+			abandoned := e.abandoned
+			c.mu.Unlock()
+			if abandoned {
+				c.log.Info("agent.request not sent again: nobody waits for it", "op", e.op, "id", e.id)
+				c.finish(e, nil, c.unreachableEnd())
 				return nil
 			}
 		}
@@ -943,17 +974,28 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 	// Nothing at all from the vault since the last copy, over its whole
 	// wait: the session is suspect, even if the vault was heard from
 	// earlier in the request.
-	if c.o.OnUnanswered != nil && c.silentSince(last) {
-		c.o.OnUnanswered(last)
-	}
-	// The final answer: clock_wrong while the relay refuses this
-	// computer's timestamps.
-	final := ErrUnreachable
-	if c.conn.ClockSuspect() {
-		final = ErrClockWrong
-	}
-	c.finish(e, nil, final)
+	c.unanswered(deposited)
+	c.finish(e, nil, c.unreachableEnd())
 	return nil
+}
+
+// unanswered calls OnUnanswered when the vault has sent nothing at all
+// since sent, the time the last copy it was given went (zero: none was
+// given, and its silence says nothing).
+func (c *Client) unanswered(sent time.Time) {
+	if !sent.IsZero() && c.o.OnUnanswered != nil && c.silentSince(sent) {
+		c.o.OnUnanswered(sent)
+	}
+}
+
+// unreachableEnd is the final answer of a request the vault could not
+// be reached for: clock_wrong while the relay refuses this computer's
+// timestamps.
+func (c *Client) unreachableEnd() *Error {
+	if c.conn.ClockSuspect() {
+		return ErrClockWrong
+	}
+	return ErrUnreachable
 }
 
 // deadline is when the current attempt, started at start, stops
