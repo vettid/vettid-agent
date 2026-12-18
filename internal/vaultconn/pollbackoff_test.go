@@ -230,6 +230,11 @@ func TestRelayRetryAfter(t *testing.T) {
 		{&relayclient.Error{Status: 429}, 0},
 		{fmt.Errorf("wrapped: %w", &relayclient.Error{Status: 429, RetryAfter: 5}), 5 * time.Second},
 		{errors.New("other"), 0},
+		// Joined: the longest wait anywhere in it, not only the first
+		// relay error.
+		{errors.Join(&relayclient.Error{Status: 400}, &relayclient.Error{Status: 429, RetryAfter: 3600}), time.Hour},
+		{errors.Join(errors.New("save failed"), fmt.Errorf("collect: %w", &relayclient.Error{Status: 503, RetryAfter: 60}), &relayclient.Error{Status: 429, RetryAfter: 120}), 2 * time.Minute},
+		{errors.Join(&relayclient.Error{Status: 429, RetryAfter: 30}, &relayclient.Error{Status: 400, RetryAfter: 600}), 30 * time.Second},
 	} {
 		if got := relayRetryAfter(c.err); got != c.want {
 			t.Errorf("relayRetryAfter(%v) = %v, want %v", c.err, got, c.want)

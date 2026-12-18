@@ -231,3 +231,50 @@ func TestNotSentAgainOnceAbandoned(t *testing.T) {
 		t.Fatalf("%d copies after the tool call was abandoned during the pause", n)
 	}
 }
+
+// TestUnansweredFromTheLastCopyGiven: a copy the vault was given and did
+// not answer, then copies the relay kept back: the request ends at the
+// last one, and the vault's silence since the copy it was given makes the
+// session suspect (OnUnanswered with that copy's time).
+func TestUnansweredFromTheLastCopyGiven(t *testing.T) {
+	var mu sync.Mutex
+	var at []time.Time
+	unanswered := make(chan time.Time, 4)
+	e := newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		mu.Lock()
+		at = append(at, time.Now())
+		mu.Unlock()
+		if n == 1 {
+			return nil, nil // given to the vault; no answer
+		}
+		return nil, relayWait(20 * time.Millisecond)
+	}, func(o *Options) {
+		o.Attempt, o.Wait = 300*time.Millisecond, 3*time.Second
+		o.OnUnanswered = func(t time.Time) { unanswered <- t }
+	})
+	e.conn.mu.Lock()
+	e.conn.alive = false
+	e.conn.mu.Unlock()
+	if _, err := e.c.Get(context.Background(), itemID, nil); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("Get: %#v", err)
+	}
+	mu.Lock()
+	first, n := at[0], len(at)
+	mu.Unlock()
+	if n != Retransmissions+1 {
+		t.Fatalf("%d copies", n)
+	}
+	select {
+	case got := <-unanswered:
+		if d := got.Sub(first); d < -50*time.Millisecond || d > 50*time.Millisecond {
+			t.Fatalf("OnUnanswered(%v), want the first copy's time %v", got, first)
+		}
+	default:
+		t.Fatal("no OnUnanswered: the vault was given a copy and stayed silent")
+	}
+	select {
+	case <-unanswered:
+		t.Fatal("OnUnanswered twice")
+	default:
+	}
+}

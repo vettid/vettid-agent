@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-relay/relayclient"
+
 	"github.com/vettid/vettid-agent/internal/pairing/pairtest"
 )
 
@@ -262,4 +264,54 @@ func TestAShortRelayWaitRefusesNone(t *testing.T) {
 		t.Fatalf("during a wait within callHold: %v, want it held until its deadline", err)
 	}
 	eventually(t, "the collect asked again after the 3.6 s wait, not callHold's 20 s", func() bool { return collects(e.v) > n })
+}
+
+// TestAJoinedPollErrorStillRefuses: a poll error that joins an error
+// without a retry_after before the relay's long one (a failed save and a
+// refused collect) still makes the wait refuse calls.
+func TestAJoinedPollErrorStillRefuses(t *testing.T) {
+	now := time.Now()
+	c := &Conn{o: Options{Now: func() time.Time { return now }}, log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), calls: make(chan *call)}
+	perr := errors.Join(errors.New("state not saved"), &relayclient.Error{Status: 400, Code: "bad_request"},
+		&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.waitCollect(ctx, time.Hour, perr)
+	}()
+	cl := &call{typ: "vault.status", ctx: context.Background(), done: make(chan result, 1)}
+	c.calls <- cl
+	r := <-cl.done
+	cancel()
+	<-done
+	var w *RelayWait
+	if !errors.As(r.err, &w) || w.Wait != time.Hour {
+		t.Fatalf("a call during the wait of a joined error: %v", r.err)
+	}
+}
+
+// TestHeldCallsGoFirst: calls the wait held are taken by the next
+// takeCalls with the queue, and each is answered (here the agent is
+// refused, so nothing is sent), none left held.
+func TestHeldCallsGoFirst(t *testing.T) {
+	c := &Conn{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), calls: make(chan *call, 1), refused: true}
+	mk := func(typ string) *call { return &call{typ: typ, ctx: context.Background(), done: make(chan result, 1)} }
+	a, b, q := mk("a"), mk("b"), mk("q")
+	c.held = []*call{a, b}
+	c.calls <- q
+	c.takeCalls(context.Background())
+	for _, cl := range []*call{a, b, q} {
+		select {
+		case r := <-cl.done:
+			if !errors.Is(r.err, ErrRefused) {
+				t.Fatalf("%s: %v", cl.typ, r.err)
+			}
+		default:
+			t.Fatalf("%s not answered", cl.typ)
+		}
+	}
+	if len(c.held) != 0 {
+		t.Fatalf("held left: %d", len(c.held))
+	}
 }
