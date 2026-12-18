@@ -43,11 +43,12 @@ func heldBytes(t *testing.T, h windows.Handle, n int) []byte {
 
 func zeros(b []byte) bool { return len(b) > 0 && bytes.Count(b, []byte{0}) == len(b) }
 
-// TestClearOverwrites: Clear overwrites the secret's file and the key
-// file before it deletes them, and leaves the other run folders' files
-// as they are (deleted, not overwritten); a file with a second name (a
-// hard link) in key/ is deleted there and not overwritten, so its other
-// name keeps what it holds.
+// TestClearOverwrites: Clear overwrites the secret's file before it
+// deletes it, and leaves the key file and the other run folders' files
+// as they are (deleted, not overwritten: the service cannot write the
+// runner's key file); a file with a second name (a hard link) in
+// secret/ is deleted there and not overwritten, so its other name keeps
+// what it holds.
 func TestClearOverwrites(t *testing.T) {
 	s, _ := openSlot(t)
 	r, err := s.Prepare(true)
@@ -76,7 +77,7 @@ func TestClearOverwrites(t *testing.T) {
 	if err := os.WriteFile(other, otherBody, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(other, filepath.Join(r.Path(Key), "linked")); err != nil {
+	if err := os.Link(other, filepath.Join(r.Path(Secret), "linked")); err != nil {
 		t.Fatal(err)
 	}
 	hs, hk, hw := holdOpen(t, secretPath), holdOpen(t, r.KeyPath()), holdOpen(t, workPath)
@@ -89,8 +90,8 @@ func TestClearOverwrites(t *testing.T) {
 	if got := heldBytes(t, hs, len(secret)); !zeros(got) || len(got) != len(secret) {
 		t.Errorf("the secret's file after Clear: %q", got)
 	}
-	if got := heldBytes(t, hk, len(keyBody)); !zeros(got) || len(got) != len(keyBody) {
-		t.Errorf("the key file after Clear: %q", got)
+	if got := heldBytes(t, hk, len(keyBody)); !bytes.Equal(got, keyBody) {
+		t.Errorf("the key file after Clear: %q, want it as it was (deleted, not overwritten)", got)
 	}
 	if got := heldBytes(t, hw, len(workBody)); !bytes.Equal(got, workBody) {
 		t.Errorf("a work file after Clear: %q, want it as it was (deleted, not overwritten)", got)
@@ -124,32 +125,30 @@ func TestRemoveSecretOverwrites(t *testing.T) {
 	}
 }
 
-// TestClearReadOnlyKeyFile: a read-only file in key/ cannot be opened to
-// be overwritten: Clear still deletes it, and says so (the slot stays
-// out of use until a later Clear finds key/ gone).
-func TestClearReadOnlyKeyFile(t *testing.T) {
+// TestClearReadOnlySecretFile: a read-only file in secret/ cannot be
+// opened to be overwritten: Clear still deletes it, and says so (the
+// slot stays out of use until a later Clear finds secret/ gone).
+func TestClearReadOnlySecretFile(t *testing.T) {
 	s, _ := openSlot(t)
 	r, err := s.Prepare(true)
 	if err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
-	if err := r.GrantRun(testLogon); err != nil { // makes key/
-		t.Fatalf("GrantRun: %v", err)
-	}
-	if err := os.WriteFile(r.KeyPath(), []byte("not a real key"), 0o400); err != nil {
+	ro := filepath.Join(r.Path(Secret), "token.txt")
+	if err := os.WriteFile(ro, []byte("not a real secret"), 0o400); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Clear(); err == nil {
-		t.Error("Clear did not say the key file was not overwritten")
+		t.Error("Clear did not say the secret's file was not overwritten")
 	}
-	wantGone(t, r.KeyPath())
+	wantGone(t, ro)
 	if err := s.Clear(); err != nil {
 		t.Errorf("a second Clear: %v", err)
 	}
 }
 
-// TestClearFolderNotWritable: a folder in key/ the service may delete
-// but not add to (a runner can make one) is no overwrite failure: Clear
+// TestClearFolderNotWritable: a folder in secret/ the service may delete
+// but not add to is no overwrite failure: Clear
 // opens it to delete only, still overwrites the files in it, each
 // through its own open, and removes it all with no error.
 func TestClearFolderNotWritable(t *testing.T) {
@@ -161,11 +160,11 @@ func TestClearFolderNotWritable(t *testing.T) {
 	if err := r.GrantRun(testLogon); err != nil {
 		t.Fatalf("GrantRun: %v", err)
 	}
-	sub := filepath.Join(r.Path(Key), "sub")
+	sub := filepath.Join(r.Path(Secret), "sub")
 	if err := os.Mkdir(sub, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	body := []byte("not a real key")
+	body := []byte("not a real secret")
 	inner := filepath.Join(sub, "f")
 	if err := os.WriteFile(inner, body, 0o600); err != nil {
 		t.Fatal(err)
@@ -173,7 +172,7 @@ func TestClearFolderNotWritable(t *testing.T) {
 	held := holdOpen(t, inner)
 	// The folder's own entries: adding a file denied, the rest allowed;
 	// the file keeps the entries it had.
-	h, err := ntCreate(s.root, filepath.Join(Key, "sub"), windows.READ_CONTROL|windows.WRITE_DAC,
+	h, err := ntCreate(s.root, filepath.Join(Secret, "sub"), windows.READ_CONTROL|windows.WRITE_DAC,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
 	if err != nil {
 		t.Fatal(err)

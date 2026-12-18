@@ -85,9 +85,13 @@ func (l *errList) err() error {
 }
 
 // Clear removes everything in the slot's folder: key/ first, then the
-// other run folders and anything else there. A plain file in key/ or
-// secret/ (the key file, the secret's file) is overwritten before it is
-// deleted (AGENT-PLAN §4.9, "overwritten and deleted"; overwriteOpen). It is the removal at every
+// other run folders and anything else there. A plain file in secret/
+// (the secret's file) is overwritten before it is deleted (AGENT-PLAN
+// §4.9, "overwritten and deleted"; overwriteOpen). key/'s key file is
+// only deleted: the launcher writes it as the runner with a list that
+// gives the service no write (KeyFileList, AGENT-SEPARATE-ACCOUNT §2),
+// and the service deletes it through key/'s delete-child right. It is
+// the removal at every
 // end of a run, after the run's job has ended, and the start pass at the
 // service's start, before the slot is used. It never follows a link: it
 // opens every entry with FILE_OPEN_REPARSE_POINT, removes a reparse
@@ -276,7 +280,9 @@ func (s *Slot) emptyKey(budget *int, first fileIdentity) (same bool, err error) 
 	} else if id != first {
 		return false, nil
 	}
-	return true, emptyListed(l, 1, budget, true)
+	// Delete only: the service cannot write the runner's key file (see
+	// Clear).
+	return true, emptyListed(l, 1, budget, false)
 }
 
 // fileIdentity is FILE_ID_INFO: the volume serial number and the 128-bit
@@ -359,9 +365,8 @@ func removeEntry(parent windows.Handle, name string, depth int, budget *int, wip
 }
 
 // maxOverwrite bounds the file overwriteOpen overwrites: a secret's value
-// is at most 16 KiB, and a key file a few; a larger file was not written
-// by the service as a secret, and is only deleted (chosen; not in the
-// spec).
+// is at most 16 KiB, so a larger file was not written by the service as
+// a secret, and is only deleted (chosen; not in the spec).
 const maxOverwrite = 1 << 20
 
 // overwriteOpen writes zeros over the plain file open as h (with
