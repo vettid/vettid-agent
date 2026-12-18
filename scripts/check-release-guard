@@ -1,40 +1,105 @@
 #!/usr/bin/env bash
 # Checks that a vettid-agent source tree may be released: its Windows
-# build compiles runsStartAfterApproval (cmd/vettid-agent) as true, so a
-# run the vault answers after its tool call ended is started (A3.8b
-# part 4). The service's runs are not released without it.
+# build, made as scripts/build-release makes it, compiles
+# runsStartAfterApproval (cmd/vettid-agent) as true, so a run the vault
+# answers after its tool call ended is started (A3.8b part 4). The
+# service's runs are not released without it.
 #
 #   scripts/check-release-guard DIR
 #
-# It copies DIR to a new temporary directory, puts this checkout's
-# cmd/vettid-agent/releaseguard_windows.go in the copy (replacing DIR's,
-# so a tree that changed or dropped that file is checked by this
-# checkout's), and builds ./cmd/vettid-agent for windows/amd64 twice:
-# as it is, which must build, and with -tags releaseguard, which builds
-# only while the constant is true (the file holds a map literal whose two
-# keys are equal otherwise). The compiler reads the constant, not a line
-# of text: a changed spelling, a second file or a build constraint cannot
-# get past it. It exits 0 only if both builds succeed. It needs Go; the
-# toolchain is DIR's go.mod's (GOTOOLCHAIN as set, or auto).
+# How:
+#   - The guard is a Go file written here, outside DIR, and added to
+#     DIR's cmd/vettid-agent only for the build, with `go build -overlay`
+#     (DIR is not written to). It holds
+#       const vettidReleaseGuard = runsStartAfterApproval == (0 == 0)
+#       var _ = map[bool]int{0 == 1: 0, vettidReleaseGuard: 1}
+#     which compiles only while runsStartAfterApproval is a constant
+#     that is true: a variable is not a constant, and two equal constant
+#     keys do not compile. It names no `true` or `false` of its own, so a
+#     package that redeclares them cannot change it.
+#   - The build is build-release's for windows/amd64: GOENV=off,
+#     CGO_ENABLED=0, GOFLAGS=-mod=readonly, GOWORK=off, GOAMD64=v1, no
+#     GOEXPERIMENT, GOFIPS140 or GODEBUG, -trimpath -buildvcs=false and no
+#     build tags. The toolchain is pinned (GOTOOLCHAIN) to the toolchain
+#     line of this checkout's go.mod, and DIR's go.mod must name the
+#     same one: the release is built with DIR's.
+#   - DIR is built twice: as it is, which must build, and with the guard.
+#
+# What it does not cover: DIR must be the tree the release is built from.
+# The release is built from `git archive` of the tag; DIR may be a
+# checkout of it. So DIR is refused when it holds a symbolic link, or a
+# .gitattributes that sets export-subst, export-ignore, filter or
+# working-tree-encoding (a macro too): with those an archive is not the
+# same Go source as a checkout. It also trusts the release build's own
+# scripts (the tag's scripts/build-release) to build as described above.
+#
+# It exits 0 only if both builds succeed. It needs Go and a network or a
+# module cache holding the pinned toolchain.
 set -euo pipefail
 log() { echo "check-release-guard: $*" >&2; }
 fail() { log "FAIL $*"; exit 1; }
 [ "$#" -eq 1 ] || { echo "usage: scripts/check-release-guard DIR" >&2; exit 2; }
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-guard=cmd/vettid-agent/releaseguard_windows.go
-src="$1"
-[ -f "$repo/$guard" ] || fail "this checkout has no $guard"
+[ -d "$1" ] || fail "$1 is not a directory"
+src="$(cd "$1" && pwd -P)"
 [ -f "$src/go.mod" ] && [ -d "$src/cmd/vettid-agent" ] || fail "$src is not a vettid-agent source tree"
 command -v go >/dev/null || fail "go not found: the check builds the Windows binary's package"
+case "$src" in
+  *'"'* | *\\*) fail "$src: a path with a quote or a backslash is not supported" ;;
+esac
+
+# The tree is the one the release builds.
+if link="$(find "$src" -path "$src/.git" -prune -o -type l -print -quit)" && [ -n "$link" ]; then
+  fail "$src holds a symbolic link ($link): not released"
+fi
+attrs="$(find "$src" -path "$src/.git" -prune -o -type f -name .gitattributes -print)"
+if [ -n "$attrs" ]; then
+  while IFS= read -r f; do
+    # Fields after the pattern (or after a macro's name): an attribute,
+    # set, unset (-), unspecified (!) or with a value (=).
+    if hit="$(awk '
+      /^[[:space:]]*(#|$)/ { next }
+      {
+        for (i = 2; i <= NF; i++) {
+          a = $i; sub(/^[-!]/, "", a); sub(/=.*/, "", a)
+          if (a == "export-subst" || a == "export-ignore" || a == "filter" || a == "working-tree-encoding") { print FILENAME ":" NR ": " $0; exit }
+        }
+      }' "$f")" && [ -n "$hit" ]; then
+      fail "$hit: an attribute that makes the release's archive differ from this tree: not released"
+    fi
+  done <<<"$attrs"
+fi
+
+# The toolchain: this checkout's, and the tree's must be the same.
+want="$(awk '$1 == "toolchain" { print $2 }' "$repo/go.mod")"
+[[ "$want" =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "this checkout's go.mod has no toolchain line naming a release (got \"$want\")"
+got="$(awk '$1 == "toolchain" { print $2 }' "$src/go.mod")"
+[ "$got" = "$want" ] || fail "$src's go.mod names the toolchain \"$got\", this checkout's $want: the release would be built with another toolchain than the one checked"
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/vettid-agent-guard.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
-cp -R "$src/." "$work/src"
-cp "$repo/$guard" "$work/src/$guard"
-cd "$work/src"
-export GOOS=windows GOARCH=amd64 CGO_ENABLED=0
-go build -o "$work/plain.exe" ./cmd/vettid-agent || fail "$src does not build for Windows"
-if ! go build -tags releaseguard -o "$work/guard.exe" ./cmd/vettid-agent 2>"$work/err"; then
+cat >"$work/guard.go" <<'EOF'
+package main
+
+// Added by scripts/check-release-guard for its build only.
+const vettidReleaseGuard = runsStartAfterApproval == (0 == 0)
+
+var _ = map[bool]int{0 == 1: 0, vettidReleaseGuard: 1}
+EOF
+printf '{"Replace":{"%s":"%s"}}\n' "$src/cmd/vettid-agent/zz_vettid_release_guard_windows.go" "$work/guard.go" >"$work/overlay.json"
+
+# build-release's environment (see there), for windows/amd64.
+export GOENV=off GOTOOLCHAIN="$want" CGO_ENABLED=0 GOFLAGS=-mod=readonly GOWORK=off
+export GOOS=windows GOARCH=amd64 GOAMD64=v1
+unset GOEXPERIMENT GOFIPS140 GOARM GO386 GOPPC64 GOMIPS GOMIPS64 GORISCV64 GOWASM GODEBUG CC CXX CGO_CFLAGS CGO_LDFLAGS
+cd "$src"
+v="$(go env GOVERSION)" || fail "the toolchain $want could not be run"
+[ "$v" = "$want" ] || fail "the go command reports $v, not $want"
+[ -z "$(go env GOEXPERIMENT)" ] || fail "GOEXPERIMENT is set by the go environment; unset it"
+flags=(-trimpath -buildvcs=false -tags= -ldflags="-s -w -buildid=")
+go build "${flags[@]}" -o "$work/plain.exe" ./cmd/vettid-agent || fail "$src does not build for Windows"
+if ! go build "${flags[@]}" -overlay "$work/overlay.json" -o "$work/guard.exe" ./cmd/vettid-agent 2>"$work/err"; then
   sed 's/^/  /' "$work/err" >&2
-  fail "$src's Windows build does not have runsStartAfterApproval = true: a run approved after its call ended is not started (A3.8b part 4), so it is not released"
+  fail "$src's Windows build does not have runsStartAfterApproval as a constant that is true: a run approved after its call ended is not started (A3.8b part 4), so it is not released"
 fi
-log "PASS runsStartAfterApproval is true in $src's Windows build"
+log "PASS runsStartAfterApproval is true in $src's Windows build ($want)"

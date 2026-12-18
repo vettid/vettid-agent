@@ -60,7 +60,7 @@ files() {
 nfiles=4
 [ "$(uname -s)" != Darwin ] || nfiles=3
 
-sign() { "$repo/scripts/sign-release" "$@"; }
+sign() { VETTID_SIGN_RELEASE_TEST=1 "$repo/scripts/sign-release" "$@"; }
 verify() { "$repo/scripts/verify-release" "$@"; }
 
 ssh-keygen -q -t ed25519 -N '' -C sigtest -f "$t/key"
@@ -168,7 +168,13 @@ cp "$t/key" "$t/nopub"
 expect_fail "a key without its .pub" "no $t/nopub.pub" \
   sign --local "$t/c" -c "$commit" -k "$t/nopub" -a "$t/allowed" "$tag"
 expect_fail "no key" "no release key" \
-  env -u VETTID_RELEASE_KEY "$repo/scripts/sign-release" --local "$t/c" -c "$commit" -a "$t/allowed" "$tag"
+  env -u VETTID_RELEASE_KEY VETTID_SIGN_RELEASE_TEST=1 "$repo/scripts/sign-release" --local "$t/c" -c "$commit" -a "$t/allowed" "$tag"
+expect_fail "--local outside the tests" "is for the tests only" \
+  env -u VETTID_SIGN_RELEASE_TEST "$repo/scripts/sign-release" --local "$t/c" -c "$commit" -k "$t/key" -a "$t/allowed" "$tag"
+expect_fail "--local with this checkout's allowed signers (the default)" "give a test allowed signers file" \
+  sign --local "$t/c" -c "$commit" -k "$t/key" "$tag"
+expect_fail "--local with this checkout's allowed signers, named" "give a test allowed signers file" \
+  sign --local "$t/c" -c "$commit" -k "$t/key" -a "$repo/release/../release/allowed_signers" "$tag"
 expect_fail "not a release tag" "not a release tag" \
   sign --local "$t/c" -c "$commit" -k "$t/key" -a "$t/allowed" 0.1.0
 expect_fail "a short commit" "full commit hash" \

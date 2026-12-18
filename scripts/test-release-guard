@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Tests of scripts/check-release-guard on small made-up source trees (a
-# go.mod and cmd/vettid-agent only): it passes only when the Windows
-# build compiles runsStartAfterApproval as true, whatever the tree's own
-# copy of the guard file says. Needs Go; no network. CI runs it on Linux
-# and macOS.
+# go.mod naming this checkout's toolchain, and cmd/vettid-agent): it
+# passes only when the Windows build, made as build-release makes it,
+# compiles runsStartAfterApproval as a constant that is true, and each
+# way around that it knows of is refused. Needs Go and this checkout's
+# toolchain (no network when the go command is that toolchain). CI runs
+# it on Linux and macOS.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 t="$(mktemp -d "${TMPDIR:-/tmp}/vettid-agent-guardtest.XXXXXXXX")"
@@ -13,16 +15,22 @@ failed=0
 ok() { echo "ok   $*"; pass=$((pass + 1)); }
 bad() { echo "FAIL $*"; failed=$((failed + 1)); }
 
+toolchain="$(awk '$1 == "toolchain" { print $2 }' "$repo/go.mod")"
+# A Go version after the pinned one, for a build constraint the release
+# toolchain does not meet.
+minor="${toolchain#go1.}"; minor="${minor%%.*}"
+later="go1.$((minor + 1))"
+
 # tree NAME: a made-up source tree; the caller adds its Go files.
 tree() {
   mkdir -p "$t/$1/cmd/vettid-agent"
-  printf 'module example.invalid/guardtest\n\ngo 1.24\n' >"$t/$1/go.mod"
+  printf 'module example.invalid/guardtest\n\ngo 1.24\n\ntoolchain %s\n' "$toolchain" >"$t/$1/go.mod"
   printf 'package main\n\nfunc main() {}\n' >"$t/$1/cmd/vettid-agent/main.go"
 }
-# runtool NAME VALUE: the constant's file.
-runtool() {
-  printf 'package main\n\nconst runsStartAfterApproval = %s\n' "$2" >"$t/$1/cmd/vettid-agent/runtool_windows.go"
-}
+# file NAME PATH CONTENT: a file in the tree NAME.
+file() { mkdir -p "$(dirname "$t/$1/$2")"; printf '%s\n' "$3" >"$t/$1/$2"; }
+# runtool NAME DECL: the constant's file, with DECL after the package line.
+runtool() { file "$1" cmd/vettid-agent/runtool_windows.go "$(printf 'package main\n\n%s' "$2")"; }
 expect() {
   local want="$1" desc="$2" dir="$3" pat="${4:-}"
   if out="$("$repo/scripts/check-release-guard" "$t/$dir" 2>&1)"; then got=pass; else got=fail; fi
@@ -34,33 +42,82 @@ expect() {
     ok "$desc"
   fi
 }
+notrue="does not have runsStartAfterApproval as a constant that is true"
 
-tree on; runtool on true
+tree on; runtool on 'const runsStartAfterApproval = true'
+before="$(cd "$t/on" && find . -type f -exec cksum {} + | sort)"
 expect pass "the constant true" on "PASS"
-
-tree off; runtool off false
-expect fail "the constant false" off "does not have runsStartAfterApproval = true"
-
-tree own; runtool own false
-printf '//go:build windows && releaseguard\n\npackage main\n' >"$t/own/cmd/vettid-agent/releaseguard_windows.go"
-expect fail "false, with the tree's own guard file emptied" own "does not have runsStartAfterApproval = true"
-if [ "$(wc -l <"$t/own/cmd/vettid-agent/releaseguard_windows.go")" -eq 3 ]; then
-  ok "the tree itself is left as it was"
+if [ "$(cd "$t/on" && find . -type f -exec cksum {} + | sort)" = "$before" ]; then
+  ok "the tree is left as it was"
 else
-  bad "the tree itself was changed"
+  bad "the tree was changed"
 fi
 
-tree renamed
-printf 'package main\n\nconst runsStartAfterApprovalNow = true\n' >"$t/renamed/cmd/vettid-agent/runtool_windows.go"
-expect fail "the constant renamed" renamed "does not have runsStartAfterApproval = true"
+tree off; runtool off 'const runsStartAfterApproval = false'
+expect fail "the constant false" off "$notrue"
 
-tree split
-printf '//go:build windows\n\npackage main\n\nconst runsStartAfterApproval = false\n' >"$t/split/cmd/vettid-agent/runtool_windows.go"
-printf '//go:build !windows\n\npackage main\n\nconst runsStartAfterApproval = true\n' >"$t/split/cmd/vettid-agent/runtool_other.go"
-expect fail "true elsewhere, false in the Windows build" split "does not have runsStartAfterApproval = true"
+tree var; runtool var 'var runsStartAfterApproval = true'
+expect fail "a variable, not a constant" var "$notrue"
 
-tree broken; runtool broken true
-printf 'package main\n\nfunc broken( {}\n' >"$t/broken/cmd/vettid-agent/broken.go"
+tree typed; runtool typed "$(printf 'type flag bool\n\nconst runsStartAfterApproval flag = false')"
+expect fail "a constant of its own bool type, false" typed "$notrue"
+
+tree shadow; runtool shadow 'const runsStartAfterApproval = 0 == 1'
+file shadow cmd/vettid-agent/false.go "$(printf 'package main\n\nconst false = 0 == 0')"
+expect fail "false itself redeclared as true" shadow "$notrue"
+
+tree alias; runtool alias 'const runsStartAfterApproval = false'
+file alias cmd/vettid-agent/bool.go "$(printf 'package main\n\ntype bool = uint8')"
+expect fail "bool redeclared" alias "$notrue"
+
+tree renamed; runtool renamed 'const runsStartAfterApprovalNow = true'
+expect fail "the constant renamed" renamed "$notrue"
+
+tree split; runtool split 'const runsStartAfterApproval = false'
+file split cmd/vettid-agent/runtool_other.go "$(printf '//go:build !windows\n\npackage main\n\nconst runsStartAfterApproval = true')"
+expect fail "true elsewhere, false in the Windows build" split "$notrue"
+
+tree tagged
+file tagged cmd/vettid-agent/runtool_windows.go "$(printf '//go:build !releaseguard\n\npackage main\n\nconst runsStartAfterApproval = false')"
+file tagged cmd/vettid-agent/runtool_guard_windows.go "$(printf '//go:build releaseguard\n\npackage main\n\nconst runsStartAfterApproval = true')"
+expect fail "true only with a build tag the release does not set" tagged "$notrue"
+if out="$(GOFLAGS=-tags=releaseguard "$repo/scripts/check-release-guard" "$t/tagged" 2>&1)"; then
+  bad "GOFLAGS=-tags=releaseguard from the caller let it pass"; printf '%s\n' "$out" | sed 's/^/     /'
+else
+  ok "  (GOFLAGS=-tags=releaseguard set by the caller: refused)"
+fi
+
+tree newer
+file newer cmd/vettid-agent/runtool_windows.go "$(printf '//go:build !%s\n\npackage main\n\nconst runsStartAfterApproval = false' "$later")"
+file newer cmd/vettid-agent/runtool_new_windows.go "$(printf '//go:build %s\n\npackage main\n\nconst runsStartAfterApproval = true' "$later")"
+expect fail "true only for a Go version after the release's ($later)" newer "$notrue"
+
+tree tc; runtool tc 'const runsStartAfterApproval = true'
+sed -i.bak "s/^toolchain .*/toolchain go1.99.0/" "$t/tc/go.mod" && rm -f "$t/tc/go.mod.bak"
+expect fail "a go.mod naming another toolchain" tc "names the toolchain \"go1.99.0\""
+
+tree link; runtool link 'const runsStartAfterApproval = true'
+ln -s ../go.mod "$t/link/cmd/link"
+expect fail "a symbolic link in the tree" link "holds a symbolic link"
+
+tree subst; runtool subst 'const runsStartAfterApproval = true'
+file subst .gitattributes '*.go export-subst'
+expect fail "a .gitattributes with export-subst" subst "an attribute that makes the release's archive differ"
+
+tree ignore; runtool ignore 'const runsStartAfterApproval = true'
+file ignore cmd/.gitattributes "$(printf '# a comment\nvettid-agent/x.go -text export-ignore')"
+expect fail "a nested .gitattributes with export-ignore" ignore "an attribute that makes the release's archive differ"
+
+tree macro; runtool macro 'const runsStartAfterApproval = true'
+file macro .gitattributes "$(printf '[attr]plain filter=clean\n*.go plain')"
+expect fail "a macro with a filter" macro "an attribute that makes the release's archive differ"
+
+tree fine; runtool fine 'const runsStartAfterApproval = true'
+file fine .gitattributes "$(printf '# vectors\ntestdata/** -text\n*.rules text eol=lf\nfilters.go -text')"
+expect pass "a .gitattributes with only line-ending settings" fine "PASS"
+
+tree broken; runtool broken 'const runsStartAfterApproval = true'
+file broken cmd/vettid-agent/broken.go "$(printf 'package main\n\nfunc broken( {}')"
 expect fail "a tree that does not build for Windows" broken "does not build for Windows"
 
 mkdir -p "$t/empty"
