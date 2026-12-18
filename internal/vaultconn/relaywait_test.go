@@ -281,37 +281,130 @@ func TestAJoinedPollErrorStillRefuses(t *testing.T) {
 		c.waitCollect(ctx, time.Hour, perr)
 	}()
 	cl := &call{typ: "vault.status", ctx: context.Background(), done: make(chan result, 1)}
-	c.calls <- cl
-	r := <-cl.done
-	cancel()
-	<-done
+	defer func() { cancel(); <-done }()
+	select {
+	case c.calls <- cl:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait took no call")
+	}
+	var r result
+	select {
+	case r = <-cl.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call taken during the wait was not answered")
+	}
 	var w *RelayWait
 	if !errors.As(r.err, &w) || w.Wait != time.Hour {
 		t.Fatalf("a call during the wait of a joined error: %v", r.err)
 	}
 }
 
-// TestHeldCallsGoFirst: calls the wait held are taken by the next
-// takeCalls with the queue, and each is answered (here the agent is
-// refused, so nothing is sent), none left held.
+// TestHeldCallsGoFirst: calls the wait held go out before the queue, in
+// their order, each answered (one whose caller left, one past its
+// deadline, then the queued one, to a refused agent), none left held.
 func TestHeldCallsGoFirst(t *testing.T) {
 	c := &Conn{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), calls: make(chan *call, 1), refused: true}
-	mk := func(typ string) *call { return &call{typ: typ, ctx: context.Background(), done: make(chan result, 1)} }
-	a, b, q := mk("a"), mk("b"), mk("q")
-	c.held = []*call{a, b}
-	c.calls <- q
+	answers := make(chan result, 3)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	late, cancelLate := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelLate()
+	c.held = []*call{{typ: "a", ctx: gone, done: answers}, {typ: "b", ctx: late, done: answers}}
+	c.calls <- &call{typ: "q", ctx: context.Background(), done: answers}
 	c.takeCalls(context.Background())
-	for _, cl := range []*call{a, b, q} {
+	for i, want := range []error{context.Canceled, context.DeadlineExceeded, ErrRefused} {
 		select {
-		case r := <-cl.done:
-			if !errors.Is(r.err, ErrRefused) {
-				t.Fatalf("%s: %v", cl.typ, r.err)
+		case r := <-answers:
+			if !errors.Is(r.err, want) {
+				t.Fatalf("answer %d: %v, want %v (held first, in order, then the queue)", i+1, r.err, want)
 			}
 		default:
-			t.Fatalf("%s not answered", cl.typ)
+			t.Fatalf("answer %d missing", i+1)
 		}
 	}
 	if len(c.held) != 0 {
 		t.Fatalf("held left: %d", len(c.held))
+	}
+}
+
+// slowRefusal is a log handler that blocks for its delay on each refusal
+// line, so the wait's loop is still busy refusing a call when its timer
+// fires: what comes next is decided at the boundary.
+type slowRefusal struct {
+	slog.Handler
+	delay time.Duration
+}
+
+func (h slowRefusal) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == "not sent: the relay asked to wait" {
+		time.Sleep(h.delay)
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+// boundaryRun runs one relay wait of d (callHold 200 ms of it) through
+// waitCollect: a first call refused (its line held 160 ms, past the
+// timer at 100 ms) and a second one queued behind it. It returns how long
+// the wait took and whether the second call was answered during it.
+func boundaryRun(t *testing.T, d time.Duration) (took time.Duration, secondAnswered bool) {
+	t.Helper()
+	c := &Conn{o: Options{Now: time.Now}, calls: make(chan *call),
+		log: slog.New(slowRefusal{slog.NewTextHandler(&bytes.Buffer{}, nil), 160 * time.Millisecond})}
+	perr := &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600}
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		c.waitCollect(context.Background(), d, perr)
+	}()
+	first := &call{typ: "a", ctx: context.Background(), done: make(chan result, 1)}
+	second := &call{typ: "b", ctx: context.Background(), done: make(chan result, 1)}
+	c.calls <- first
+	go func() {
+		select {
+		case c.calls <- second:
+		case <-done:
+		}
+	}()
+	<-done
+	took = time.Since(start)
+	if r := <-first.done; r.err == nil {
+		t.Fatal("the first call was not refused")
+	}
+	select {
+	case <-second.done:
+		secondAnswered = true
+	default:
+	}
+	return took, secondAnswered
+}
+
+// TestACallAtTheWaitsBoundaryIsHeld: a call taken once the refusing
+// part of the wait is over (callHold or less left: here the loop takes it
+// when its timer has fired too) is held for after the wait, never
+// refused. The loop picks between the timer and the call at random, so
+// it is run 20 times: a refusal at the boundary shows in about half.
+func TestACallAtTheWaitsBoundaryIsHeld(t *testing.T) {
+	old := callHold
+	callHold = 200 * time.Millisecond
+	t.Cleanup(func() { callHold = old })
+	for i := range 20 {
+		if _, answered := boundaryRun(t, 300*time.Millisecond); answered {
+			t.Fatalf("run %d: a call taken with callHold or less left was refused", i+1)
+		}
+	}
+}
+
+// TestTheWaitEndsOnTime: once the refusing part is over (here late, the
+// loop busy refusing past its timer), the wait pauses to its own end,
+// not for a fresh callHold: 300 ms, not 160 + 200.
+func TestTheWaitEndsOnTime(t *testing.T) {
+	old := callHold
+	callHold = 200 * time.Millisecond
+	t.Cleanup(func() { callHold = old })
+	for i := range 3 {
+		if took, _ := boundaryRun(t, 300*time.Millisecond); took > 345*time.Millisecond {
+			t.Fatalf("run %d: the 300 ms wait took %v", i+1, took)
+		}
 	}
 }
