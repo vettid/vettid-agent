@@ -77,3 +77,36 @@ func TestFormsMemoryLinear(t *testing.T) {
 		t.Errorf("%d bytes allocated per value byte; want at most 4096", per)
 	}
 }
+
+// TestFormsClearScratch: every scratch buffer formsOf makes is all zeros
+// where it is done with it: each decoding's tokens (the deferred clear),
+// and jsonForms' all and joined (for each decoding, with and without
+// HTML escaping, each joined variant).
+func TestFormsClearScratch(t *testing.T) {
+	count, dirty := map[string]int{}, map[string]int{}
+	scratchCleared = func(what string, zero bool) {
+		count[what]++
+		if !zero {
+			dirty[what]++
+		}
+	}
+	defer func() { scratchCleared = nil }()
+	// Text, an HTML character, a quote, a U+FFFD, invalid bytes and a
+	// truncated sequence: two decodings (not UTF-8), every token kind.
+	value := []byte("a<\"\xef\xbf\xbd\xff b\xe2\x82")
+	forms := formsOf(value)
+	if len(forms) == 0 {
+		t.Fatal("no forms")
+	}
+	if len(dirty) > 0 {
+		t.Errorf("scratch not cleared: %v", dirty)
+	}
+	// Two decodings; jsonForms per decoding: two all (HTML or not), each
+	// with four joined.
+	if count["tokens"] != 2 || count["all"] != 4 || count["joined"] != 16 || count["tokens part"] == 0 {
+		t.Errorf("scratch buffers seen %v; want tokens 2, all 4, joined 16, and the tokens' parts", count)
+	}
+	for _, f := range forms {
+		clear(f.b)
+	}
+}

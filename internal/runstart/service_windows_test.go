@@ -331,7 +331,18 @@ type scenario struct {
 	// GiveOutput sets Spec.Output, whose readers must end once a refused
 	// start's cleanup closes the outputs it gave.
 	GiveOutput bool `json:"give_output,omitempty"`
+	// SlowSetUp sets Limit to slowLimit and makes Spec.Output, called
+	// before the program's resume, take slowSetUp; the resume's time is
+	// recorded, to see where Start takes the run's deadline from.
+	SlowSetUp bool `json:"slow_set_up,omitempty"`
 }
+
+// slowLimit and slowSetUp: the SlowSetUp scenario's run time limit and
+// the time its set-up takes before the resume.
+const (
+	slowLimit = 60 * time.Second
+	slowSetUp = 500 * time.Millisecond
+)
 
 // outcome is what Start (and the run's end) gave for a scenario.
 type outcome struct {
@@ -378,6 +389,9 @@ type outcome struct {
 	OutputGiven   bool `json:"output_given,omitempty"`
 	OutputsEnded  bool `json:"outputs_ended,omitempty"`
 	OutputsClosed bool `json:"outputs_closed,omitempty"`
+	// ResumeToDeadline is the Run's Deadline less the time of the
+	// program's resume, in milliseconds (SlowSetUp).
+	ResumeToDeadline int64 `json:"resume_to_deadline,omitempty"`
 }
 
 // recHeld wraps the held folder: it counts the closes, and its link read
@@ -427,6 +441,7 @@ var scenarios = []scenario{
 	{Name: "disable-fail", DisableFail: true},
 	{Name: "sentinel", Hooks: "sentinel", Sentinel: true},
 	{Name: "outlive", Outlive: true},
+	{Name: "deadline-at-resume", SlowSetUp: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -585,6 +600,14 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		}
 	}
 	var rec *recHeld
+	var resumedAt time.Time
+	if sc.SlowSetUp {
+		spec.Limit = slowLimit
+		programResume = func(th windows.Handle) (uint32, error) {
+			resumedAt = time.Now()
+			return windows.ResumeThread(th)
+		}
+	}
 	switch sc.Resume {
 	case "0":
 		programResume = func(th windows.Handle) (uint32, error) {
@@ -633,6 +656,13 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		spec.Output = func(stdout, stderr *os.File) {
 			go func() { b, _ := io.ReadAll(io.LimitReader(stdout, 1<<20)); readOut <- b }()
 			go func() { b, _ := io.ReadAll(io.LimitReader(stderr, 1<<16)); readErr <- b }()
+		}
+	}
+	if sc.SlowSetUp {
+		spec.Output = func(stdout, stderr *os.File) {
+			go func() { b, _ := io.ReadAll(io.LimitReader(stdout, 1<<16)); readOut <- b }()
+			go func() { b, _ := io.ReadAll(io.LimitReader(stderr, 1<<16)); readErr <- b }()
+			time.Sleep(slowSetUp)
 		}
 	}
 	given := make(chan struct{}, 2)
@@ -699,7 +729,10 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	o.EntryName, o.GoneAfter = r.EntryName, r.GoneAfter.String()
 	// Both read at once, as the service does: from Spec.Output when it
 	// was given.
-	if !sc.WriteFirst {
+	if !resumedAt.IsZero() {
+		o.ResumeToDeadline = r.Deadline.Sub(resumedAt).Milliseconds()
+	}
+	if !sc.WriteFirst && !sc.SlowSetUp {
 		go func() { b, _ := io.ReadAll(io.LimitReader(r.Stderr, 1<<16)); readErr <- b }()
 		go func() { b, _ := io.ReadAll(io.LimitReader(r.Stdout, 1<<16)); readOut <- b }()
 	}
@@ -1042,6 +1075,16 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 	switch sc.Name {
 	case "plain":
 		// Nothing of the run is left at its end.
+		if !o.JobEmpty {
+			t.Error("the job held a process at the end of a run whose program exited alone")
+		}
+	case "deadline-at-resume":
+		// The run's deadline is taken just before the program's resume,
+		// after the set-up (here slowSetUp long): Limit from the resume,
+		// less at most a few milliseconds, not from Start's entry.
+		if d := time.Duration(o.ResumeToDeadline) * time.Millisecond; d > slowLimit || d < slowLimit-slowSetUp/5 {
+			t.Errorf("the deadline is %v after the resume, want %v less at most %v", d, slowLimit, slowSetUp/5)
+		}
 		if !o.JobEmpty {
 			t.Error("the job held a process at the end of a run whose program exited alone")
 		}

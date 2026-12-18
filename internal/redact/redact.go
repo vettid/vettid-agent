@@ -63,6 +63,25 @@ func lower(c byte) byte {
 	return c
 }
 
+// scratchCleared, if set, is told for each scratch buffer formsOf makes
+// (each decoding's tokens, jsonForms' all and joined) whether it is all
+// zeros where formsOf is done with it; tests only. Only a bool leaves, so
+// the buffers do not escape for it.
+var scratchCleared func(what string, zero bool)
+
+func noteCleared(what string, bs ...[]byte) {
+	if scratchCleared == nil {
+		return
+	}
+	zero := true
+	for _, b := range bs {
+		for _, c := range b {
+			zero = zero && c == 0
+		}
+	}
+	scratchCleared(what, zero)
+}
+
 // formsOf is every form of value, longest first, each once; none for an
 // empty value. Every form is built in bytes, in a buffer sized before it
 // is filled (so no copy is left behind by a buffer that grew), and every
@@ -92,6 +111,13 @@ func formsOf(value []byte) []form {
 		for _, d := range decodings {
 			for _, t := range d {
 				clear(t.b)
+			}
+			if scratchCleared != nil {
+				// Every byte of the decoding's buffer is in one token.
+				for _, t := range d {
+					noteCleared("tokens part", t.b)
+				}
+				noteCleared("tokens")
 			}
 		}
 	}()
@@ -332,9 +358,11 @@ func jsonForms(ts []token) []form {
 					}
 				}
 				clear(joined)
+				noteCleared("joined", joined[:cap(joined)])
 			}
 		}
 		clear(all[:cap(all)])
+		noteCleared("all", all[:cap(all)])
 	}
 	return out
 }
