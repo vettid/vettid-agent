@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -69,4 +70,39 @@ func splitLines(s string) []string {
 		cur += string(r)
 	}
 	return append(out, cur)
+}
+
+// The helper's view of its unit: the link-resolved forms of what it hides,
+// and the member's home; a member that can't be looked up hides everything.
+func TestUnitSystem(t *testing.T) {
+	sy := unitSystem(uint32(os.Getuid()))
+	if sy.AllHidden {
+		t.Error("the current user is not in the user database")
+	}
+	if sy := unitSystem(4000000123); !sy.AllHidden {
+		t.Error("an unknown member's home left readable on a guess")
+	}
+}
+
+// The member's home is hidden by its name and by its link-resolved form.
+func TestHomeHiddenIncludesTheResolvedForm(t *testing.T) {
+	eval := func(p string) (string, error) {
+		switch p {
+		case "/home/m":
+			return "/var/home/m", nil
+		case "/home/plain":
+			return "/home/plain", nil
+		}
+		return "", os.ErrNotExist
+	}
+	for in, want := range map[string][]string{
+		"/home/m":     {"/home/m", "/var/home/m"},
+		"/home/plain": {"/home/plain"},
+		"/home/gone":  {"/home/gone"},
+		"":            nil,
+	} {
+		if got := homeHidden(in, eval); !slices.Equal(got, want) {
+			t.Errorf("%q: %v, want %v", in, got, want)
+		}
+	}
 }

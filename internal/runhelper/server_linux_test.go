@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,9 +185,12 @@ func TestChecksAndUsedIDsAreBounded(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	releaseAll := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(releaseAll) // a failed test must not leave the checks blocked
-	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear} }
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
 	c := serve(t, h)
+	// After serve, so it runs before serve's cleanup, which waits for the
+	// connection's checks: a failed test must not leave them blocked and
+	// hang.
+	t.Cleanup(releaseAll)
 	send := func() string {
 		id, _ := NewRunID()
 		if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
@@ -211,22 +215,40 @@ func TestChecksAndUsedIDsAreBounded(t *testing.T) {
 	}
 	// Far past the window of remembered ids, checks and starts are still
 	// taken: the ids of finished runs do not run out.
+	// The permit of a check is let go after its answer is sent, so right
+	// after the answers a check may meet the bound for a moment: it is
+	// refused with `ended`, and asked again.
+	asked := func() string {
+		for try := 0; try < 200; try++ {
+			id := send()
+			m, _, err := c.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.Type == TypeAdmin {
+				return id
+			}
+			if m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
+				t.Fatalf("a check: %+v", m)
+			}
+			if e, _, err := c.Read(); err != nil || e.Type != TypeEnded {
+				t.Fatalf("the refusal's end: %+v %v", e, err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("a check was refused again and again")
+		return ""
+	}
 	var first string
 	for i := 0; i < 3*maxRecentRunIDs; i++ {
-		id := send()
+		id := asked()
 		if i == 0 {
 			first = id
-		}
-		if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
-			t.Fatalf("check %d: %+v %v", i, m, err)
 		}
 	}
 	// A finished id still in the window is refused with the error and then
 	// `ended`.
-	last := send()
-	if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin {
-		t.Fatal(m, err)
-	}
+	last := asked()
 	if err := c.Send(Message{Type: TypeCheck, Run: last}); err != nil {
 		t.Fatal(err)
 	}
@@ -277,11 +299,11 @@ func TestIDSetIsBounded(t *testing.T) {
 		s.begin(id)
 		s.finish(id)
 	}
-	if !s.going("going") || s.begin("going") {
+	if _, g := s.state("going"); !g || s.begin("going") {
 		t.Error("a going id was dropped")
 	}
 	s.finish("going")
-	if s.going("going") || !s.known("going") {
+	if k, g := s.state("going"); g || !k {
 		t.Error("a finished id is not in the window")
 	}
 }
@@ -462,5 +484,284 @@ func TestEndRunDirOrderAndKeepingTheSlotOut(t *testing.T) {
 	_, _ = endRunDir(c, nil, false, func() {})
 	if len(events) != 0 {
 		t.Errorf("%v", events)
+	}
+}
+
+// beforeSealExec sets the kernel release to one before F_SEAL_EXEC, so the
+// descriptors startFor sends need no exec seal. Call it before serve.
+func beforeSealExec(t *testing.T) {
+	t.Helper()
+	old := kernelRelease
+	t.Cleanup(func() { kernelRelease = old })
+	kernelRelease = func() string { return "6.1.0" }
+}
+
+// startFor sends a good start for a run id on slot 1 (its descriptors are
+// the helper's to close).
+func startFor(t *testing.T, c *Conn, id string) {
+	t.Helper()
+	m := goodStart()
+	m.Run = id
+	cwd := "/var/lib/vettid-agent-run/work/1-" + id + "/work"
+	m.Cwd = &cwd
+	m.SecretFile = false
+	files := append([]*os.File{memfd(t, elf, fourSeals)}, pipeFiles(t, 3)...)
+	if err := c.Send(m, files...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An id that is going (a check not yet answered) is refused with the
+// error and no `ended`, which would be taken for the going one's end; once
+// it has finished, a check or a start with it is refused with the error and
+// `ended`.
+func TestRefusedIDsEndOnlyWhenNotGoing(t *testing.T) {
+	beforeSealExec(t)
+	h := testHelper(t)
+	release := make(chan struct{})
+	var once sync.Once
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
+	c := serve(t, h)
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	id, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	// The same id again, as a check and as a start, while it is going.
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	startFor(t, c, id)
+	for i := 0; i < 2; i++ {
+		if m, _, err := c.Read(); err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRun || m.Run != id {
+			t.Fatalf("a going id %d: %+v %v", i, m, err)
+		}
+	}
+	once.Do(func() { close(release) })
+	// The next message is the going check's own answer: nothing like an
+	// `ended` came before it.
+	if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin || m.Run != id {
+		t.Fatalf("the going check's answer: %+v %v", m, err)
+	}
+	// Finished: a check, then a start, with its id.
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	startFor(t, c, id)
+	for _, what := range []string{"check", "start"} {
+		m1, _, e1 := c.Read()
+		m2, _, e2 := c.Read()
+		if e1 != nil || e2 != nil || m1.Type != TypeError || m1.ErrorCode() != CodeBadRun ||
+			m2.Type != TypeEnded || m2.Run != id || m2.Clean == nil || !*m2.Clean {
+			t.Fatalf("a finished id used by a %s: %+v %v / %+v %v", what, m1, e1, m2, e2)
+		}
+	}
+}
+
+// A run that has ended has its id spent and its entry gone before `ended`
+// is sent: what the client sends next for it is refused at once.
+func TestEndedRunIDIsSpentBeforeEnded(t *testing.T) {
+	beforeSealExec(t)
+	// The run's goroutine is held after `ended`, so what the client finds
+	// is what the end itself did, not what the goroutine does afterwards.
+	oldAfter := afterEndedSent
+	t.Cleanup(func() { afterEndedSent = oldAfter })
+	afterEndedSent = func() { time.Sleep(100 * time.Millisecond) }
+	h := testHelper(t)
+	h.cfg.Admin = func(uint32) AdminResult {
+		return AdminResult{Result: AdminAdmin, Reasons: []string{"group:docker"}, Gen: 1}
+	}
+	c := serve(t, h)
+	for i := 0; i < 5; i++ {
+		id, _ := NewRunID()
+		startFor(t, c, id)
+		seen := readUntil(t, c, TypeEnded)
+		if len(seen) != 3 || seen[2].Run != id {
+			t.Fatalf("the run: %+v", seen)
+		}
+		// Straight after `ended`: a late message and the same id again.
+		if err := c.Send(Message{Type: TypeTerminate, Run: id}); err != nil {
+			t.Fatal(err)
+		}
+		if m, _, err := c.Read(); err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRun {
+			t.Fatalf("a late message for the ended run: %+v %v", m, err)
+		}
+		startFor(t, c, id)
+		m1, _, e1 := c.Read()
+		m2, _, e2 := c.Read()
+		if e1 != nil || e2 != nil || m1.Type != TypeError || m1.ErrorCode() != CodeBadRun || m2.Type != TypeEnded {
+			t.Fatalf("the id used again: %+v %v / %+v %v", m1, e1, m2, e2)
+		}
+	}
+}
+
+// A slot out of use for its keyrings is not tried again at connect either:
+// the try waits for the kernel's key cleanup.
+func TestConnectSkipsTheRetryOfStuckKeys(t *testing.T) {
+	h := testHelper(t)
+	h.slots[0].reasons = []string{ReasonKeys}
+	tries := 0
+	h.cfg.Cleaners[0].Keys = func() bool { tries++; return true }
+	c := serve(t, h)
+	_ = c
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if tries != 0 || len(h.slots[0].reasons) != 1 {
+		t.Errorf("the keys were tried again at connect: %d tries, %v", tries, h.slots[0].reasons)
+	}
+}
+
+// A check's permit is held until its answer is sent: with every answer
+// waiting to be sent, one more check is refused, and is taken once they
+// are sent.
+func TestCheckPermitIsHeldUntilTheAnswerIsSent(t *testing.T) {
+	old := beforeCheckAnswer
+	t.Cleanup(func() { beforeCheckAnswer = old })
+	hold := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hold) }) }
+	reached := make(chan struct{}, maxOutstandingChecks+1)
+	beforeCheckAnswer = func() { reached <- struct{}{}; <-hold }
+	h := testHelper(t)
+	h.cfg.Admin = func(uint32) AdminResult { return AdminResult{Result: AdminClear, Gen: 1} }
+	c := serve(t, h)
+	t.Cleanup(release)
+	for i := 0; i < maxOutstandingChecks; i++ {
+		id, _ := NewRunID()
+		if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < maxOutstandingChecks; i++ {
+		select {
+		case <-reached:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the checks did not finish")
+		}
+	}
+	over, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: over}); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := c.Read()
+	if err != nil || m.Type != TypeError || m.ErrorCode() != CodeBadRequest {
+		t.Fatalf("a check while every answer waits to be sent: %+v %v", m, err)
+	}
+	release()
+}
+
+// Whether a refused id is going is read once, with whether it is known: a
+// run that finishes just after that read (before a second read, or before
+// the error is sent) gets no second `ended`.
+func TestRefusedIDDecidedBeforeTheErrorIsSent(t *testing.T) {
+	beforeSealExec(t)
+	// The hook is set once, for both runs: the first run's server is still
+	// serving while the second runs, and reads it. It is put back after
+	// every server has stopped (cleanups run last first). Just after the
+	// lookup of an id that is going, it lets that id finish and waits until
+	// it has.
+	var release atomic.Pointer[func()]
+	old := afterIDState
+	t.Cleanup(func() { afterIDState = old })
+	afterIDState = func(used *idSet, id string) {
+		if _, going := used.state(id); !going {
+			return
+		}
+		if f := release.Load(); f != nil {
+			(*f)()
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, going := used.state(id); !going {
+				return
+			}
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	for _, second := range []string{TypeCheck, TypeStart} {
+		refusedWhileItEnds(t, second, &release)
+	}
+}
+
+// refusedWhileItEnds sends a check, then a second message of the given
+// type with the same id, which is refused while the check is going; the
+// check ends between the refusal's decision and its error.
+func refusedWhileItEnds(t *testing.T, second string, hook *atomic.Pointer[func()]) {
+	h := testHelper(t)
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	defer free()
+	hook.Store(&free)
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
+	c := serve(t, h)
+	id, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	if second == TypeCheck {
+		if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		startFor(t, c, id)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	var types []string
+	for i := 0; i < 2; i++ {
+		m, _, err := c.Read()
+		if err != nil {
+			t.Fatalf("%s: %v", second, err)
+		}
+		types = append(types, m.Type)
+	}
+	if !(types[0] == TypeAdmin && types[1] == TypeError) && !(types[0] == TypeError && types[1] == TypeAdmin) {
+		t.Fatalf("%s: messages %v", second, types)
+	}
+	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if m, _, err := c.Read(); err == nil {
+		t.Errorf("%s: a second ended for the going one: %+v", second, m)
+	}
+}
+
+// A start that reuses a going id and is refused for another reason first
+// (here a slot that does not exist) gets its error and no `ended`.
+func TestAStartRefusedForItsSlotDoesNotEndAGoingID(t *testing.T) {
+	beforeSealExec(t)
+	h := testHelper(t)
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	defer free()
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
+	c := serve(t, h)
+	id, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	m := goodStart()
+	m.Run, m.Slot = id, 3
+	cwd := "/var/lib/vettid-agent-run/work/3-" + id + "/work"
+	m.Cwd = &cwd
+	m.SecretFile = false
+	files := append([]*os.File{memfd(t, elf, fourSeals)}, pipeFiles(t, 3)...)
+	if err := c.Send(m, files...); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if e, _, err := c.Read(); err != nil || e.Type != TypeError || e.Run != id {
+		t.Fatalf("the refusal: %+v %v", e, err)
+	}
+	free()
+	// Next is the going check's own answer, and nothing more.
+	if a, _, err := c.Read(); err != nil || a.Type != TypeAdmin || a.Run != id {
+		t.Fatalf("after the refusal: %+v %v", a, err)
+	}
+	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if x, _, err := c.Read(); err == nil {
+		t.Errorf("an ended for the going id: %+v", x)
 	}
 }

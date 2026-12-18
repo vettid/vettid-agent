@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 )
 
@@ -112,6 +113,106 @@ func TestRunHelperUnitOptions(t *testing.T) {
 	for _, home := range []string{"relative", "/a b", "/a\nExecStart=/bin/sh", "/a/../b", "/home/../etc", "/", "/srv/%h", "/srv/$x"} {
 		if _, err := RunHelperServiceText("work", HelperOptions{MemberHome: home}); err == nil {
 			t.Errorf("home %q accepted", home)
+		}
+	}
+}
+
+// unitOptionsThatHideNothing are the unit's options that change neither
+// what the helper can see nor where: any other option is a failing test
+// until the check's list has been looked at.
+var unitOptionsThatHideNothing = map[string]bool{
+	"After": true, "CapabilityBoundingSet": true, "Delegate": true, "Description": true, "ExecStart": true,
+	"KeyringMode": true, "KillMode": true, "LimitCORE": true, "LockPersonality": true, "NoNewPrivileges": true,
+	"PrivateIPC": true, "ProtectClock": true, "ProtectHostname": true, "ProtectKernelLogs": true,
+	"ProtectKernelModules": true, "ProtectKernelTunables": true, "Requires": true, "Restart": true,
+	"RestartSec": true, "RestrictRealtime": true, "RestrictSUIDSGID": true, "StartLimitBurst": true,
+	"StartLimitIntervalSec": true, "SyslogIdentifier": true, "SystemCallErrorNumber": true,
+	"SystemCallFilter": true, "Type": true, "UMask": true,
+}
+
+// hiddenByUnit derives the paths a unit text hides, and the problems it
+// finds: an option the derivation does not know is one.
+func hiddenByUnit(text string) (got map[string]bool, problems []string) {
+	got = map[string]bool{}
+	for _, l := range strings.Split(text, "\n") {
+		k, v, ok := strings.Cut(l, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "ProtectHome":
+			if v != "yes" {
+				// read-only and tmpfs hide differently: the list needs a look.
+				problems = append(problems, "ProtectHome="+v+" is not one the check's list accounts for")
+			}
+			got["/home"], got["/root"], got["/run/user"] = true, true, true
+		case "PrivateDevices":
+			if v == "yes" {
+				got["/dev"] = true
+			}
+		case "PrivateTmp":
+			if v == "yes" || v == "true" {
+				got["/tmp"], got["/var/tmp"] = true, true
+			}
+		case "InaccessiblePaths", "TemporaryFileSystem":
+			for _, f := range strings.Fields(v) {
+				p, _, _ := strings.Cut(strings.TrimPrefix(f, "-"), ":")
+				if p != RunRootPath("work") {
+					got[p] = true
+				}
+			}
+		case "ProtectSystem", "ReadOnlyPaths":
+			// Read-only paths stay readable.
+		default:
+			if !unitOptionsThatHideNothing[k] {
+				// Any other option may change what the unit sees: the
+				// list must be looked at before one is added.
+				problems = append(problems, "the unit has "+k+", which the check's list does not account for")
+			}
+		}
+	}
+	return got, problems
+}
+
+// An option the derivation does not know fails it, whether or not it is
+// one that hides a path.
+func TestHiddenByUnitFailsOnAnUnknownOption(t *testing.T) {
+	for _, opt := range []string{"PrivateNetwork=yes", "ProtectProc=invisible", "BindPaths=/x", "SomeNewOption=1"} {
+		if _, problems := hiddenByUnit("[Service]\nType=simple\n" + opt + "\n"); len(problems) != 1 {
+			t.Errorf("%s: %v", opt, problems)
+		}
+	}
+	if _, problems := hiddenByUnit("[Service]\nType=simple\nUMask=0077\n"); len(problems) != 0 {
+		t.Errorf("%v", problems)
+	}
+}
+
+// What the helper's unit hides from it is what the administrator check
+// treats as unreadable (admincheck.UnitHidden): the list is derived here
+// from the unit's own options, so a new option that hides a path is a
+// failing test until the list has it. The helper's own run root is the
+// unit's, and no input lives there.
+func TestHelperUnitHiddenPathsAreTheChecksList(t *testing.T) {
+	text, err := RunHelperServiceText("work", HelperOptions{NoSwap: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, problems := hiddenByUnit(text)
+	for _, p := range problems {
+		t.Error(p)
+	}
+	want := map[string]bool{}
+	for _, p := range admincheck.UnitHidden {
+		want[p] = true
+	}
+	for p := range got {
+		if !want[p] {
+			t.Errorf("the unit hides %s and the check's list does not have it", p)
+		}
+	}
+	for p := range want {
+		if !got[p] {
+			t.Errorf("the check's list has %s and the unit does not hide it", p)
 		}
 	}
 }

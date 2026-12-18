@@ -151,6 +151,19 @@ jobs:
           fi
           echo "$out"
           echo "$out" | grep -q 'built with the devstack tag'
+      - name: the guard refuses a runtest build
+        working-directory: ${{ matrix.path }}
+        run: |
+          export GOTOOLCHAIN="$(awk '$1 == "toolchain" { print $2 }' go.mod)"
+          # The runtest tag gives the run helper a clear stand-in for the
+          # policy checker's result (internal/runhelper/external_runtest_linux.go).
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -tags runtest -o "$RUNNER_TEMP/runtest-build" ./cmd/vettid-agent
+          "$RUNNER_TEMP/runtest-build" version
+          if out="$(scripts/check-release-binaries "$RUNNER_TEMP/runtest-build" 2>&1)"; then
+            echo "::error::check-release-binaries accepted a runtest build"; exit 1
+          fi
+          echo "$out"
+          echo "$out" | grep -q 'built with build tags (-tags=runtest)'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: build-${{ matrix.builder }}

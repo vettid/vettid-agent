@@ -209,3 +209,51 @@ func TestApproveCwdOnlyTheRunsOwnFolder(t *testing.T) {
 		}
 	}
 }
+
+// scriptedRun feeds converse the helper's messages in order and records
+// what the connector answers.
+type scriptedRun struct {
+	fakeDecider
+	msgs       []runhelper.Message
+	terminates int
+	collected  int
+}
+
+func (s *scriptedRun) Next(ctx context.Context) (runhelper.Message, error) {
+	if len(s.msgs) == 0 {
+		<-ctx.Done()
+		return runhelper.Message{}, ctx.Err()
+	}
+	m := s.msgs[0]
+	s.msgs = s.msgs[1:]
+	return m, nil
+}
+func (s *scriptedRun) Terminate() error { s.terminates++; return nil }
+func (s *scriptedRun) Collected() error { s.collected++; return nil }
+
+// converse approves the helper's folder only when it is the run's own
+// work/, refuses any other with the run's error, and goes on to the end.
+func TestConverseApprovesOnlyTheRunsOwnFolder(t *testing.T) {
+	const dir = "/var/lib/vettid-agent-run/work/1-abc"
+	clean := true
+	for _, tc := range []struct {
+		final string
+		goes  int
+		err   bool
+	}{{dir + "/work", 1, false}, {dir + "/work/", 0, true}, {"/etc", 0, true}} {
+		lr := newLinuxRuns("work", channel.ServiceConfig{}, newAccountsState("work", nil), nopLog{})
+		s := &scriptedRun{msgs: []runhelper.Message{
+			{Type: runhelper.TypeCwd, Final: tc.final},
+			{Type: runhelper.TypeOutputs},
+			{Type: runhelper.TypeEnded, Clean: &clean},
+		}}
+		var o runOutcome
+		lr.converse(context.Background(), s, dir, time.Second, &o)
+		if s.goes != tc.goes || s.refuses != 1-tc.goes || (o.Err != nil) != tc.err || s.collected != 1 {
+			t.Errorf("%q: goes %d refuses %d collected %d err %v", tc.final, s.goes, s.refuses, s.collected, o.Err)
+		}
+		if tc.goes == 1 && s.final != tc.final {
+			t.Errorf("approved %q", s.final)
+		}
+	}
+}

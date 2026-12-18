@@ -110,6 +110,11 @@ type serviceHost struct {
 	// entries passes; it says whether there was one. Nil where runs in
 	// separate accounts are not built.
 	ClearTaskHold func() (bool, error)
+	// MemberAdmin, if set, says whether the run helper's newest result
+	// makes the member an administrator (Linux): read again when a session
+	// is claimed, so a result that came between the channel's admission
+	// and the session is not missed (§11.3).
+	MemberAdmin func() bool
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
 	// KeyLine is what status says of the keys where the protector's name
@@ -363,8 +368,20 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		sessCtx, end := context.WithCancel(ctx)
 		defer end()
 		done := make(chan struct{})
+		if h.MemberAdmin != nil && h.MemberAdmin() {
+			_ = c.refuse(channel.ErrMemberIsAdmin)
+			return
+		}
 		if !h.claimSession(end, done) {
 			_ = c.refuse(channel.ErrInUse)
+			return
+		}
+		// Read again once the place is held: the flag is set before the
+		// open session is ended, so a result that came between the first
+		// read and the claim is seen here, or its end reaches this session.
+		if h.MemberAdmin != nil && h.MemberAdmin() {
+			h.releaseSession(done)
+			_ = c.refuse(channel.ErrMemberIsAdmin)
 			return
 		}
 		// The stub's connection is closed before its place is given back:
@@ -946,5 +963,18 @@ func (c *consoleWriter) exit(code int) {
 	}
 	if c.err == nil {
 		_ = channel.WriteExit(c.w, code)
+	}
+}
+
+// endMCP ends the stub's session, if one runs: its client loses its tools
+// at once, as a check that found the member an administrator says
+// (AGENT-LINUX-RUNTIME §11.3).
+func (h *serviceHost) endMCP() {
+	h.mu.Lock()
+	end := h.mcpEnd
+	active := h.mcpActive
+	h.mu.Unlock()
+	if active && end != nil {
+		end()
 	}
 }

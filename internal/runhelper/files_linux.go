@@ -299,17 +299,20 @@ func (d *RunDir) Remove() error {
 			d.secret = nil
 		}
 	}
+	// The folder's descriptor is kept through the final unlinkat, so a
+	// retry after a failure there empties the same folder again, not
+	// whatever the name has come to mean.
 	if d.fd >= 0 {
 		if err := removeTree(d.fd, 0); err != nil {
 			errs = append(errs, err)
-		} else {
-			unix.Close(d.fd)
-			d.fd = -1
 		}
 	}
 	if len(errs) == 0 {
 		if err := unlinkat(d.root.fd, d.name, unix.AT_REMOVEDIR); err != nil && err != unix.ENOENT {
 			errs = append(errs, err)
+		} else if d.fd >= 0 {
+			unix.Close(d.fd)
+			d.fd = -1
 		}
 	}
 	return errors.Join(errs...)

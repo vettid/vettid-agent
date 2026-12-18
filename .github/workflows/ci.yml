@@ -258,6 +258,28 @@ jobs:
                    TestLauncherIsGUI TestNoArgsExits2 TestPipeOpenExact TestListsPinned TestParseArgs TestReportRoundTrip TestReportRefused TestStepClass; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/launcher.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The member's administrator check (AGENT-LINUX-RUNTIME §11) judges
+      # this machine as it is. This image makes every account an
+      # administrator, so every run of the root tests below would be
+      # refused:
+      # - its sudo is sudo-rs, whose rules the check can't read;
+      # - it leaves /usr/local open to every account.
+      # So, on this throwaway runner only, the original sudo is chosen,
+      # sudo-rs is removed, and the three /usr/local folders the check reads
+      # are made root's alone. The admincheck root tests cover sudo-rs and an
+      # open /usr/local on their own.
+      - name: a runner shaped like a standard computer (the original sudo, /usr/local closed)
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          sudo apt-get install -y --no-install-recommends acl
+          if [ -x /usr/bin/sudo.ws ]; then sudo update-alternatives --set sudo /usr/bin/sudo.ws; fi
+          if dpkg -s sudo-rs >/dev/null 2>&1; then sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y sudo-rs; fi
+          for d in /usr/local /usr/local/bin /usr/local/sbin; do
+            if [ -d "$d" ]; then sudo chown root:root "$d"; sudo chmod go-w "$d"; sudo setfacl -b "$d"; fi
+          done
+          sudo -V | head -1
+          ls -ld /usr/local /usr/local/bin /usr/local/sbin
       # The channel's Unix-socket end as root (AGENT-PLAN A5.6): throwaway
       # users and groups and a transient systemd socket unit, removed in
       # cleanup. The step fails unless each root test passed (not skipped).
@@ -272,6 +294,33 @@ jobs:
           for t in TestRootChannel TestRootMemberIsAdmin TestRootHeldAdminGroup TestRootClientRefusesImpostors TestRootNotStarved TestRootDialRootSocketRefusals; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # The member's administrator check on Linux (AGENT-PLAN A5.6, part
+      # 3b), against the real sudo, doas, PAM files and accounts, with the
+      # access probes made on a thread of another account and test accounts
+      # removed in cleanup. The step fails unless each root test passed
+      # (not skipped).
+      - name: administrator check tests as root, with the real sudo and doas
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          sudo apt-get install -y --no-install-recommends opendoas
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/admincheck.test" ./internal/admincheck
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/admincheck.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/admincheck-root.txt"
+          for t in TestRootRealSystemDecisions TestRootRealDoas TestRootProbeActsAsTheMember TestRootProbeThreadIsDiscarded TestRootDropTicketOnTheRealFolder TestRootDropTicketRemovesARealSudoTicket; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/admincheck-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+      # The PAM walk of the administrator check compared with the system's
+      # own libpam (AGENT-LINUX-RUNTIME §11.1): random stacks and line forms,
+      # read by libpam through pam_start_confdir and by the walk; any stack
+      # libpam lets through that the walk calls clear fails the step. A
+      # fixed seed and count here; larger runs are made before a push.
+      - name: PAM walk against libpam
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          sudo apt-get install -y --no-install-recommends libpam0g-dev
+          CGO_ENABLED=1 go test -tags pamlib -run '^TestWalkAgreesWithLibpam$' -count=1 -v ./internal/admincheck | tee "$RUNNER_TEMP/pamcmp.txt"
+          grep -q -- "--- PASS: TestWalkAgreesWithLibpam " "$RUNNER_TEMP/pamcmp.txt" || { echo "::error::TestWalkAgreesWithLibpam did not pass"; exit 1; }
       # The connector service on Linux as root (AGENT-PLAN A5.6): the real
       # units of install.ConnectorServiceText on a throwaway pairing, its
       # accounts and its configuration, removed in cleanup. The step fails
@@ -280,7 +329,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -o pipefail
-          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
+          # -tags runtest: the run helper's polkit half is a clear fake (the real one
+          # reads the policy checker's result file, a later part); without it the
+          # helper refuses every run as "not checked: external:polkit".
+          CGO_ENABLED=0 go test -tags runtest -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootService' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/service-root.txt"
           for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
@@ -296,21 +348,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -o pipefail
-          sudo apt-get install -y --no-install-recommends acl at cron
+          sudo apt-get install -y --no-install-recommends acl at cron opendoas
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootRunHelper' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/runhelper-root.txt"
-          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
+          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperCannotReachTheBus TestRootRunHelperChecksSudoRules TestRootRunHelperFirstCheckAdmitsTools TestRootRunHelperHiddenInputsAreNotChecked TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
                    "TestRootRunHelperRefusals/a_member_in_a_refusing_group" "TestRootRunHelperRefusals/core_handler:_apport" "TestRootRunHelperRefusals/core_handler:_an_unknown_handler" "TestRootRunHelperRefusals/core_handler:_a_socket" \
                    "TestRootRunHelperRefusals/core_handler:_systemd-coredump" "TestRootRunHelperRefusals/core_handler:_a_file_pattern" "TestRootRunHelperRefusals/a_pinned_program_in_a_folder_the_member_can_change"; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/runhelper.test" ./internal/runhelper
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/run.test" ./internal/run
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
-          for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove; do
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
+          for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove TestRunDirEndKeepsTheFolderAndTheReasons; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/run.test" -test.run 'TestAdminOnlyLevelRoot|TestFolderEntriesRoot|TestPinnedProgramNeedsAnAdminFolder' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/run-root.txt"
-          for t in TestAdminOnlyLevelRoot TestFolderEntriesRoot TestPinnedProgramNeedsAnAdminFolder; do
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/run.test" -test.run 'TestAdminOnlyLevelRoot|TestFolderEntriesRoot|TestPinnedProgramNeedsAnAdminFolder|TestChainRequiresAFolder' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/run-root.txt"
+          for t in TestAdminOnlyLevelRoot TestFolderEntriesRoot TestPinnedProgramNeedsAnAdminFolder TestChainRequiresAFolderWhereComponentsRemain; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/run-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real

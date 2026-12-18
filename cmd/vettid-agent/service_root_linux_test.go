@@ -405,7 +405,11 @@ func TestRootServiceStartsAndServes(t *testing.T) {
 			t.Errorf("root %s: %q, want %q", op, got, want)
 		}
 	}
-	for op, want := range map[channel.Op]string{channel.OpMCP: "ok", channel.OpPair: "not_allowed", channel.OpForget: "not_allowed"} {
+	// This service has no run helper to ask, so the member's tools wait
+	// for a first administrator check that never comes and are refused
+	// (AGENT-LINUX-RUNTIME §11.3, fail closed); with a helper they are
+	// admitted (TestRootRunHelperFirstCheckAdmitsTools).
+	for op, want := range map[channel.Op]string{channel.OpMCP: "not_allowed", channel.OpPair: "not_allowed", channel.OpForget: "not_allowed"} {
 		if got := e.as(e.member, "client", op); got != want {
 			t.Errorf("member %s: %q, want %q", op, got, want)
 		}

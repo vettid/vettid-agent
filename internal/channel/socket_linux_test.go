@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -323,6 +324,24 @@ func TestAcceptMemberIsAdmin(t *testing.T) {
 		t.Errorf("MemberAdmin: %v, want ErrMemberIsAdmin", err)
 	}
 	recv(t, s.refused)
+	// The same fact kept up to date while the service runs (the run
+	// helper's newest result): read at each connection.
+	var live atomic.Bool
+	path, s = serve(t, ListenConfig{MemberUID: uid, MemberAdminNow: &live, groupsOf: none})
+	if err := dialAs(t, path, OpMCP); err != nil {
+		t.Errorf("the flag clear: %v", err)
+	}
+	recv(t, s.ids)
+	live.Store(true)
+	if err := dialAs(t, path, OpMCP); !errors.Is(err, ErrMemberIsAdmin) {
+		t.Errorf("the flag set: %v, want ErrMemberIsAdmin", err)
+	}
+	recv(t, s.refused)
+	live.Store(false)
+	if err := dialAs(t, path, OpMCP); err != nil {
+		t.Errorf("the flag cleared again: %v", err)
+	}
+	recv(t, s.ids)
 	// A group the client holds, though the group database doesn't list it.
 	held := func([]uint32) ([]string, error) { return []string{"docker"}, nil }
 	path, s = serve(t, ListenConfig{MemberUID: uid, groupsOf: none, peerNames: held})
@@ -1063,4 +1082,32 @@ func TestChannelRootOpsAreExactlyThree(t *testing.T) {
 	if Admit(OpLive, root) != nil || Admit(OpRunners, root) != nil {
 		t.Error("Admit no longer allows root's live and runners ops: the narrowing is stale")
 	}
+}
+
+// Until the run helper's first check has answered, the member's connection
+// waits for it; a connection still unanswered after the wait is refused,
+// and one that comes after the answer is judged by the flag.
+func TestMemberWaitsForTheFirstCheck(t *testing.T) {
+	uid := uint32(os.Getuid())
+	checked := make(chan struct{})
+	var live atomic.Bool
+	none := func(uint32, uint32) ([]string, error) { return nil, nil }
+	path, s := serve(t, ListenConfig{MemberUID: uid, MemberAdminNow: &live, Checked: checked, CheckedWait: 300 * time.Millisecond, groupsOf: none})
+	// Not answered in time: refused.
+	if err := dialAs(t, path, OpMCP); !errors.Is(err, ErrNotAllowed) {
+		t.Errorf("before an answer: %v, want ErrNotAllowed", err)
+	}
+	recv(t, s.refused)
+	// Answered while the connection waits: admitted.
+	go func() { time.Sleep(100 * time.Millisecond); close(checked) }()
+	if err := dialAs(t, path, OpMCP); err != nil {
+		t.Errorf("answered while waiting: %v", err)
+	}
+	recv(t, s.ids)
+	// After the answer, the flag decides.
+	live.Store(true)
+	if err := dialAs(t, path, OpMCP); !errors.Is(err, ErrMemberIsAdmin) {
+		t.Errorf("flag set after the answer: %v", err)
+	}
+	recv(t, s.refused)
 }

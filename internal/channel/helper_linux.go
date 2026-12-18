@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 
 	"golang.org/x/sys/unix"
@@ -173,3 +174,7 @@ func HomeOf(uid uint32) (string, error) {
 	}
 	return home, nil
 }
+
+// AdminGroups is the list of refusing groups of AGENT-LINUX-RUNTIME §11.1
+// (a copy: the run helper's checker judges the member by it).
+func AdminGroups() []string { return slices.Clone(adminGroups) }

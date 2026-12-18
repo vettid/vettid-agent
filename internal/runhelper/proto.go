@@ -64,12 +64,16 @@ const (
 // The helper's error codes (short and fixed; the connector maps them to
 // its own texts).
 const (
-	CodeBadRequest     = "bad_request"      // a frame or a field the helper does not accept
-	CodeBadDescriptors = "bad_descriptors"  // the wrong descriptors, or of the wrong kind
-	CodeBadSlot        = "bad_slot"         // slot not 1 or 2, or busy, or out of use
-	CodeBadRun         = "bad_run"          // a run id that is malformed, used, or not this connection's
-	CodeCwdNotAllowed  = "cwd_not_allowed"  // §7: cwd not acceptable
-	CodeMemberIsAdmin  = "member_is_admin"  // the administrator check (§11.5)
+	CodeBadRequest     = "bad_request"     // a frame or a field the helper does not accept
+	CodeBadDescriptors = "bad_descriptors" // the wrong descriptors, or of the wrong kind
+	CodeBadSlot        = "bad_slot"        // slot not 1 or 2, or busy, or out of use
+	CodeBadRun         = "bad_run"         // a run id that is malformed, used, or not this connection's
+	CodeCwdNotAllowed  = "cwd_not_allowed" // §7: cwd not acceptable
+	CodeMemberIsAdmin  = "member_is_admin" // the administrator check (§11.5)
+	// CodeServiceAdmin: the connector's or a runner's account holds a sudo
+	// or doas rule, or an administrator's group (§11.3, "held to more")
+	// (chosen; not in the spec: §11.3 says only that runs are refused).
+	CodeServiceAdmin   = "service_account_admin"
 	CodeRunFailed      = "run_failed"       // the run could not be made or started
 	CodeNotSupported   = "not_supported"    // a field this part of the helper does not take
 	CodeSlotOutOfUse   = "slot_out_of_use"  // the slot's cleanup was not confirmed
@@ -101,7 +105,11 @@ type Message struct {
 	Final    string `json:"final,omitempty"`
 	Writable bool   `json:"writable,omitempty"`
 
-	At       string   `json:"at,omitempty"`
+	At string `json:"at,omitempty"`
+	// Gen numbers an `admin` result by the order the helper completed its
+	// checks in, from 1 (chosen; not in the spec): the connector orders
+	// clears by it, not by the time stamp.
+	Gen      uint64   `json:"gen,omitempty"`
 	Result   string   `json:"result,omitempty"`
 	Reasons  []string `json:"reasons,omitempty"`
 	Reported []string `json:"reported,omitempty"`
@@ -131,7 +139,7 @@ var fields = map[string][]string{
 	TypeRefuse:    {"run"},
 	TypeTerminate: {"run"},
 	TypeCollected: {"run"},
-	TypeAdmin:     {"run", "at", "result", "reasons", "reported"},
+	TypeAdmin:     {"run", "at", "gen", "result", "reasons", "reported"},
 	TypeCwd:       {"run", "final", "writable"},
 	TypeStarted:   {"run"},
 	TypeExited:    {"run", "code", "signal"},
@@ -194,6 +202,10 @@ func Unmarshal(body []byte) (Message, error) {
 		return Message{}, ErrFrame
 	}
 	if dec.More() {
+		return Message{}, ErrFrame
+	}
+	// An `admin` result carries its generation, from 1.
+	if m.Type == TypeAdmin && m.Gen == 0 {
 		return Message{}, ErrFrame
 	}
 	return m, nil
