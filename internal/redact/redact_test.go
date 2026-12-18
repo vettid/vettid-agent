@@ -2,10 +2,13 @@ package redact
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // redacts checks that set replaces each of forms, written out by hand,
@@ -185,7 +188,7 @@ func TestRedactMaxLimitAtMark(t *testing.T) {
 // two included. Go writes no escape with a letter there, so the form is
 // built directly.
 func TestJSONFormEscapeDigitsFolded(t *testing.T) {
-	f := jsonForm(`a\uabcd`, false, false)
+	f := jsonForm([]byte(`a\uabcd`), false, false)
 	if string(f.b) != `a\uABCD` {
 		t.Fatalf("the form: %q", f.b)
 	}
@@ -204,7 +207,7 @@ func TestJSONFormEscapeDigitsFolded(t *testing.T) {
 		}
 	}
 	// A short escape written long folds its four digits the same way.
-	if l := jsonForm(`\n`, true, false); string(l.b) != `\u000A` || fmt.Sprint(l.fold) != fmt.Sprint(wantFold[1:]) {
+	if l := jsonForm([]byte(`\n`), true, false); string(l.b) != `\u000A` || fmt.Sprint(l.fold) != fmt.Sprint(wantFold[1:]) {
 		t.Errorf("a short escape written long: %q, %v", l.b, l.fold)
 	}
 }
@@ -221,5 +224,69 @@ func TestClear(t *testing.T) {
 	}
 	if _, found := set.Redact(make([]byte, 64)); found {
 		t.Error("a cleared set still finds forms")
+	}
+}
+
+// appendJSONText writes a string's contents exactly as encoding/json
+// does, with and without HTML escaping: every ASCII byte, U+2028 and
+// U+2029, and random valid text.
+func TestAppendJSONTextMatchesEncodingJSON(t *testing.T) {
+	var cases []string
+	for c := range 0x80 {
+		cases = append(cases, "a"+string(rune(c))+"b")
+	}
+	cases = append(cases, " ", "x y", "é€𝄞", "<a href=\"x\">&amp;</a>", "")
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 2000 {
+		var sb strings.Builder
+		for range rng.IntN(12) {
+			switch rng.IntN(4) {
+			case 0:
+				sb.WriteByte(byte(rng.IntN(0x80)))
+			case 1:
+				sb.WriteRune(rune(0x2020 + rng.IntN(16)))
+			default:
+				r := rune(rng.IntN(0x10FFFF))
+				if utf8.ValidRune(r) && r != utf8.RuneError {
+					sb.WriteRune(r)
+				}
+			}
+		}
+		cases = append(cases, sb.String())
+	}
+	for _, s := range cases {
+		for _, html := range []bool{true, false} {
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(html)
+			if err := enc.Encode(s); err != nil {
+				t.Fatal(err)
+			}
+			want := strings.TrimSuffix(strings.TrimSuffix(buf.String(), "\n"), `"`)[1:]
+			if got := appendJSONText(nil, []byte(s), html); string(got) != want {
+				t.Fatalf("%q (html %v): %q, want %q", s, html, got, want)
+			}
+			if got := appendJSONText(nil, []byte(s), html); len(got) > 6*len(s) {
+				t.Fatalf("%q: %d bytes, more than 6 per byte", s, len(got))
+			}
+		}
+	}
+}
+
+// Clear zeroes every form's bytes: no form is kept outside the list.
+func TestClearZeroesEveryForm(t *testing.T) {
+	set, err := NewRunSet([]byte("p\xffa<ss/\"w d\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bufs [][]byte
+	for _, f := range set.f.list {
+		bufs = append(bufs, f.b[:cap(f.b)])
+	}
+	set.Clear()
+	for _, b := range bufs {
+		if !bytes.Equal(b, make([]byte, len(b))) {
+			t.Fatalf("a form not zeroed: %q", b)
+		}
 	}
 }
