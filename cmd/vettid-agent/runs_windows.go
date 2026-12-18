@@ -306,6 +306,12 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		go func() { readOut <- readOutput(stdout) }()
 		go func() { readErr <- readOutput(stderr) }()
 	}
+	// The run's time limit covers the stdin write (made in Start): the
+	// wait below gets what is left of it.
+	begin := time.Now()
+	if pr.spec.Way == runstart.WayStdin {
+		pr.spec.StdinTimeout = timeout
+	}
 	r, err := startProgram(pr.spec)
 	pr.prog.Close() // held until Start returned
 	clear(pr.spec.Password)
@@ -354,7 +360,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		go func() { readOut <- readOutput(r.Stdout) }()
 		go func() { readErr <- readOutput(r.Stderr) }()
 	}
-	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, timeout))
+	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, max(timeout-time.Since(begin), 0)))
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	if !o.Exited && res.Exited {
 		o.Exited, o.Exit = true, res.ExitCode

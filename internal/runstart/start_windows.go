@@ -103,8 +103,12 @@ type Spec struct {
 	Folders Folders
 	Record  Recorder
 	// Timeout bounds the launcher's part (its reports and exit), and the
-	// write of a stdin value; 0 is 30 s.
+	// write of a stdin value unless StdinTimeout is set; 0 is 30 s.
 	Timeout time.Duration
+	// StdinTimeout, when not 0, bounds the write of a stdin value instead
+	// of Timeout: the service gives the run's own time limit, so the
+	// write is part of the run's time (AGENT-PLAN §4.9).
+	StdinTimeout time.Duration
 	// Output, when set, is called once, just before the program is
 	// resumed, with its standard output and standard error: the Run's
 	// Stdout and Stderr, given early so the caller reads them from the
@@ -822,8 +826,9 @@ func (st *starter) sendSecret(deadline time.Time) error {
 // at the timeout; a var so a test can shorten it.
 var stdinWait = 5 * time.Second
 
-// writeStdin writes the stdin value, within the spec's timeout: past it
-// the job is ended, which breaks the pipe, and the write is refused. The
+// writeStdin writes the stdin value, within the spec's StdinTimeout (or
+// Timeout): past it the job is ended, which breaks the pipe, and the
+// write is refused. The
 // writer writes its own copy of the value, wiped when it returns; one
 // that has not returned within stdinWait is left to the cleanup
 // (st.stdinDone), which keeps the pipe open until it has.
@@ -839,11 +844,15 @@ func (st *starter) writeStdin() error {
 		done <- err
 		close(finished)
 	}()
+	limit := st.s.StdinTimeout
+	if limit == 0 {
+		limit = st.s.Timeout
+	}
 	select {
 	case err := <-done:
 		st.stdinDone = nil
 		return err
-	case <-time.After(st.s.Timeout):
+	case <-time.After(limit):
 	}
 	late := errors.New("the program did not read its standard input in time")
 	if err := windows.TerminateJobObject(st.job, 1); err != nil {

@@ -482,3 +482,32 @@ func TestTaskDenyRefused(t *testing.T) {
 		t.Errorf("checkTaskDeny, malformed: %v", err)
 	}
 }
+
+// TestWriteStdinOwnLimit: StdinTimeout, when set, bounds the write in
+// place of Timeout.
+func TestWriteStdinOwnLimit(t *testing.T) {
+	savedWorker, savedStdin := workerWait, stdinWait
+	workerWait, stdinWait = 50*time.Millisecond, 50*time.Millisecond
+	defer func() { workerWait, stdinWait = savedWorker, savedStdin }()
+	job, err := newJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipes, err := newStdPipes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &starter{job: job, pipes: pipes, s: Spec{Value: make([]byte, 4<<20), Timeout: time.Minute, StdinTimeout: 100 * time.Millisecond}}
+	began := time.Now()
+	if err := st.writeStdin(); err == nil {
+		t.Fatal("an unread value was not refused")
+	}
+	if took := time.Since(began); took > 10*time.Second {
+		t.Errorf("refused after %v; want near StdinTimeout", took)
+	}
+	windows.CloseHandle(st.pipes.inR)
+	st.pipes.inR = 0
+	if err := st.cleanup(); err != nil {
+		t.Errorf("cleanup: %v", err)
+	}
+}

@@ -184,3 +184,68 @@ func TestArmRunPanicGivesBack(t *testing.T) {
 		t.Errorf("the slots: %q", got)
 	}
 }
+
+// TestRunStdinWithinTimeLimit: the run's time limit covers its start, the
+// stdin write included: Start gets the limit as StdinTimeout for a stdin
+// run, and the wait after it gets only what is left.
+func TestRunStdinWithinTimeLimit(t *testing.T) {
+	const limit, startTakes = 1500 * time.Millisecond, 900 * time.Millisecond
+	for _, sec := range []runSecret{
+		{way: runstart.WayStdin, value: []byte("S3cret-stdin")},
+		{way: runstart.WayEnv, name: "TOKEN", value: []byte("S3cret-env")},
+	} {
+		f := newRunFixture(t)
+		origWait := runWait
+		t.Cleanup(func() { runWait = origWait })
+		runWait = func(*runstart.Run) func(time.Duration) (uint32, error) {
+			return func(d time.Duration) (uint32, error) {
+				time.Sleep(d)
+				return 0, runstart.ErrNotExited
+			}
+		}
+		var stdinTimeout time.Duration
+		startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+			stdinTimeout = s.StdinTimeout
+			clear(s.Password)
+			s.AfterLogon(0, nil)
+			time.Sleep(startTakes) // the stdin write, say
+			outR, outW, err := os.Pipe()
+			if err != nil {
+				return nil, err
+			}
+			errR, errW, err := os.Pipe()
+			if err != nil {
+				outR.Close()
+				outW.Close()
+				return nil, err
+			}
+			outW.Close()
+			errW.Close()
+			return &runstart.Run{Stdout: outR, Stderr: errR}, nil
+		}
+		endWith(t, runstart.EndResult{JobEmpty: true})
+		rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+		if !ok {
+			t.Fatalf("reserve: %+v", o)
+		}
+		pr, o, ok := f.ss.armRun(f.h, rr, nil, nil, sec, o)
+		if !ok {
+			t.Fatalf("arm: %+v", o)
+		}
+		began := time.Now()
+		o = f.ss.launch(context.Background(), f.h, pr, limit, runFiles{}, o)
+		took := time.Since(began)
+		want := time.Duration(0)
+		if sec.way == runstart.WayStdin {
+			want = limit
+		}
+		if stdinTimeout != want {
+			t.Errorf("way %v: StdinTimeout %v, want %v", sec.way, stdinTimeout, want)
+		}
+		// The wait had limit-startTakes left, not limit: the whole run
+		// ends near limit, well before limit+startTakes.
+		if !o.TimedOut || took >= limit+startTakes/2 {
+			t.Errorf("way %v: timed out %v after %v; want timed out within %v", sec.way, o.TimedOut, took, limit+startTakes/2)
+		}
+	}
+}
