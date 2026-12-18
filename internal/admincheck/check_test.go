@@ -833,6 +833,49 @@ func TestNoExternalResultIsNotChecked(t *testing.T) {
 	}
 }
 
+// ExternalByCaller leaves the External part to the caller: Run neither calls
+// it nor says "external:polkit" for its absence, and Merge gives what one
+// run with the part in it would have.
+func TestExternalByCallerAndMerge(t *testing.T) {
+	called := false
+	o := runCheck(t, baseSys(t), func(c *Config) {
+		c.ExternalByCaller = true
+		c.External = func(context.Context) ExternalResult { called = true; return ExternalResult{} }
+	})
+	if called || o.Result != OutClear {
+		t.Errorf("called %v: %+v", called, o)
+	}
+	o = runCheck(t, baseSys(t), func(c *Config) { c.ExternalByCaller, c.External = true, nil })
+	if o.Result != OutClear {
+		t.Errorf("%+v", o)
+	}
+	// Merge equals a run with the part in it.
+	for _, ex := range []ExternalResult{
+		{},
+		{Admin: []string{"polkit:x"}, Reported: []string{"polkit_keep"}},
+		{NotChecked: []string{"checker:timeout"}},
+		{Admin: []string{"Polkit:Some Rule/x"}, NotChecked: []string{"external:" + strings.Repeat("a", 60)}},
+	} {
+		for _, mod := range []func(*fakeSys){
+			func(*fakeSys) {},
+			func(s *fakeSys) {
+				s.files["/etc/group"] = fakeFile{data: strings.Replace(fxGroup, "docker:x:998:", "docker:x:998:fxuser", 1)}
+			},
+			func(s *fakeSys) {
+				s.files["/etc/group"] = fakeFile{data: strings.Replace(fxGroup, "docker:x:998:", "docker:x:998:run1", 1)}
+			},
+		} {
+			mk := func() *fakeSys { s := baseSys(t); mod(s); return s }
+			want := runCheck(t, mk(), func(c *Config) { c.External = func(context.Context) ExternalResult { return ex } })
+			base := runCheck(t, mk(), func(c *Config) { c.ExternalByCaller = true })
+			got := Merge(base, ex)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%+v: merged %+v, whole %+v", ex, got, want)
+			}
+		}
+	}
+}
+
 func TestOverallBound(t *testing.T) {
 	s := baseSys(t)
 	s.exec = func(p string, a []string) (ExecResult, error) {

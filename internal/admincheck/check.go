@@ -119,6 +119,12 @@ type Config struct {
 	// status); a run start asks only what refuses.
 	Report   bool
 	External External
+	// ExternalByCaller says the caller makes the External part itself,
+	// after Run, and merges it with Merge: Run then neither calls External
+	// nor adds "external:polkit" for its absence. The wait for that part
+	// is then the caller's own, apart from Overall (AGENT-LINUX-CHECKER
+	// §4: the checker's wait is separate from the sudo bound).
+	ExternalByCaller bool
 }
 
 // UnitHidden are the paths the helper's unit hides from it (its own
@@ -414,6 +420,9 @@ func (k *checkRun) all(ctx context.Context) {
 	k.emptyPasswords()
 	k.serviceAccounts(ctx)
 	k.probes(ctx)
+	if cf.ExternalByCaller {
+		return
+	}
 	if cf.External == nil {
 		// Polkit and logind are asked by the policy checker, whose result
 		// a later part reads; until a helper has one, that half of the
@@ -434,6 +443,42 @@ func (k *checkRun) all(ctx context.Context) {
 	for _, r := range ex.Reported {
 		k.c.addTo(&k.c.reported, normalCode(r))
 	}
+}
+
+// Merge adds an External part's result to the outcome of a check made with
+// ExternalByCaller, exactly as one Run with that part in it would have
+// collected them: the member's admin reasons decide first, then not
+// checked, and what the part reports goes through Name. It is for a check
+// that came out clear without it: a check that stopped early (accounts it
+// could not read) never reaches the part in a whole run, and its caller
+// asks nothing of it.
+func Merge(o Outcome, ex ExternalResult) Outcome {
+	c := &Collector{}
+	switch o.Result {
+	case OutAdmin:
+		c.admin = append(c.admin, o.Reasons...)
+	case OutNotChecked:
+		for _, r := range o.Reasons {
+			if ServiceReason(r) {
+				c.admin = append(c.admin, r)
+			} else {
+				c.notChecked = append(c.notChecked, r)
+			}
+		}
+	}
+	c.reported = append(c.reported, o.Reported...)
+	for _, r := range ex.Admin {
+		c.addTo(&c.admin, normalCode(r))
+	}
+	for _, r := range ex.NotChecked {
+		c.addTo(&c.notChecked, normalCode(r))
+	}
+	for _, r := range ex.Reported {
+		c.addTo(&c.reported, normalCode(r))
+	}
+	m := c.Outcome()
+	m.Gen = o.Gen
+	return m
 }
 
 // normalCode makes a code of an outside source safe: word and name each

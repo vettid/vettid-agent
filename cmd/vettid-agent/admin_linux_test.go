@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runhelper"
@@ -332,6 +333,71 @@ func TestNotCheckedTextWhenThereIsNoChecker(t *testing.T) {
 	lr.applyAdmin(adminMsg(runhelper.AdminClear))
 	if err := lr.gate(); err != nil {
 		t.Errorf("%v", err)
+	}
+}
+
+// The checker's own failures say what happened and start no minute's wait,
+// so one timeout does not refuse every run for a minute; "checker:no_bus"
+// (the build has no bus question yet) says the check is not available.
+func TestCheckerFailuresTextAndNoWait(t *testing.T) {
+	for code, want := range checkerTexts {
+		lr := newAdminRuns()
+		lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, code))
+		if err := lr.gate(); err != nil {
+			t.Errorf("%s: the gate refused without a check: %v", code, err)
+		}
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if got != want {
+			t.Errorf("%s: %q", code, got)
+		}
+	}
+	// Every other checker code says "try again" with no minute, or the
+	// administrator for what only one can fix.
+	for code, want := range map[string]string{
+		checker.CodeNoClock: textCheckerTryAgain, checker.CodeSettling: textCheckerTryAgain, checker.CodeChanged: textCheckerTryAgain,
+		checker.CodeSlow + "etc.rules.d": textCheckerTryAgain, checker.CodeNoDigest + "etc.rules.d": textCheckerNoDigest,
+		checker.CodeNoRecord: textCheckerNoDigest, checker.CodeNoMember: textCheckerNoMember,
+	} {
+		lr := newAdminRuns()
+		lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, code))
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if got != want || strings.Contains(got, "in a minute") {
+			t.Errorf("%s: %q", code, got)
+		}
+		if err := lr.gate(); err != nil {
+			t.Errorf("%s: the gate waited: %v", code, err)
+		}
+	}
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeNoBus))
+	if err := lr.gate(); err == nil || err.Error() != textAdminNotAvailable {
+		t.Errorf("%v", err)
+	}
+	// A checker failure mixed with another reason waits like any other.
+	lr = newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, "checker:timeout", "timeout"))
+	if err := lr.gate(); err == nil || err.Error() != textAdminNotChecked {
+		t.Errorf("%v", err)
+	}
+	// Three timeouts name the elevated status; a later result clears it.
+	lr = newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeTimeouts))
+	lr.mu.Lock()
+	text := lr.notCheckedText()
+	lr.mu.Unlock()
+	if !strings.Contains(text, "status") {
+		t.Errorf("%q", text)
+	}
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminClear))
+	lr.mu.Lock()
+	text = lr.notCheckedText()
+	lr.mu.Unlock()
+	if text != textAdminNotChecked {
+		t.Errorf("%q", text)
 	}
 }
 

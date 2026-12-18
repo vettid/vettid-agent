@@ -1,0 +1,497 @@
+//go:build linux
+
+package checker
+
+// One pass of the checker (AGENT-LINUX-CHECKER §3.2): the load check, the
+// requests listed, the questions, the load check again, the answers, the
+// cleanup. It always ends; the service always exits 0.
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sort"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Budgets (§3.2, §5.2). The pass's is 4 seconds from its start; the
+// digest's 1 second.
+const (
+	DefaultBudget      int64 = 4e9
+	DefaultDigestBound int64 = 1e9
+	// StaleAfter is the age of a result or a tmp/ entry that is cleaned up.
+	StaleAfter int64 = 60e9
+	// maxListed bounds the entries one pass handles in req/; the rest wait
+	// for the next pass, which the path unit starts (chosen; not in the
+	// spec: the helper has at most six outstanding).
+	maxListed = 512
+	maxDepth  = 64
+)
+
+// Clock is CLOCK_BOOTTIME and a wait on it.
+type Clock interface {
+	// Now fails if the clock can't be read: the pass then answers not
+	// checked, never guesses a time.
+	Now() (int64, error)
+	Sleep(ns int64)
+}
+
+type bootClock struct{}
+
+func (bootClock) Now() (int64, error) { return Boottime() }
+func (bootClock) Sleep(ns int64) {
+	if ns > 0 {
+		time.Sleep(time.Duration(ns))
+	}
+}
+
+// BootClock is the production clock.
+func BootClock() Clock { return bootClock{} }
+
+// PolkitStart is polkitd's identity for the load rule (§5.2 steps 1, 4a and
+// 5): its pid and the time it started on CLOCK_BOOTTIME. Part C2 reads it
+// from the bus and /proc.
+type PolkitStart interface {
+	// Identity gives polkitd's pid and start time; known false says it
+	// could not be found out, which never satisfies rule (a).
+	Identity() (pid int, start int64, known bool)
+}
+
+// UnknownPolkit is C1's PolkitStart: unknown, so only (b), the 2 seconds,
+// can show polkit's inputs loaded.
+type UnknownPolkit struct{}
+
+// Identity is unknown.
+func (UnknownPolkit) Identity() (int, int64, bool) { return 0, 0, false }
+
+// Answer is what the asker says for the whole pass (§3.2 step 3): the same
+// for every request, since all are for the same member.
+type Answer struct {
+	Result     string
+	Reasons    []string
+	NotChecked []string
+	Polkit     string
+}
+
+// Asker asks logind and polkitd (§6). Part C2 implements it with the bus.
+//
+// Ask is given a context whose deadline is the rest of the pass's budget on
+// CLOCK_BOOTTIME (as a duration from the call); an asker that takes longer
+// is answered not checked by the pass whatever it says.
+type Asker interface {
+	Ask(ctx context.Context) Answer
+}
+
+// NoBusAsker is C1's only asker: no bus question is made, so every pass
+// answers "not checked" with one fixed code.
+type NoBusAsker struct{}
+
+// Ask answers not checked.
+func (NoBusAsker) Ask(context.Context) Answer {
+	return Answer{Result: ResultNotChecked, NotChecked: []string{CodeNoBus}}
+}
+
+// Config is a pass's inputs; every path and clock is injectable.
+type Config struct {
+	Chain  Chain
+	Member func() (uint32, error)
+	Boot   func() (string, error)
+	Clock  Clock
+	Wall   func() time.Time // only for tmp/'s cleanup by ctime (§1, "Clocks")
+	Inputs Inputs
+	Asker  Asker
+	Polkit PolkitStart
+	Budget int64
+	// DigestBound is the whole digest's time (1 second by default).
+	DigestBound int64
+}
+
+func (c *Config) defaults() {
+	if c.Clock == nil {
+		c.Clock = BootClock()
+	}
+	if c.Wall == nil {
+		c.Wall = time.Now
+	}
+	if c.Budget == 0 {
+		c.Budget = DefaultBudget
+	}
+	if c.DigestBound == 0 {
+		c.DigestBound = DefaultDigestBound
+	}
+	if c.Asker == nil {
+		c.Asker = NoBusAsker{}
+	}
+	if c.Polkit == nil {
+		c.Polkit = UnknownPolkit{}
+	}
+	if c.Member == nil {
+		c.Member = func() (uint32, error) { return 0, errors.New("no member") }
+	}
+	if c.Boot == nil {
+		c.Boot = BootID
+	}
+}
+
+type pass struct {
+	c        Config
+	owner    uint32
+	tmp, req int
+	res, st  int
+	haveTmp  bool
+	haveRes  bool
+	haveSt   bool
+	lastNow  int64
+	clockErr error  // the clock could not be read: nothing is guessed
+	mem      Record // the record this pass last made, for a file that can't be kept
+}
+
+// now reads the clock; a failure is remembered (the pass answers not
+// checked) and the last good reading is returned.
+func (p *pass) now() int64 {
+	v, err := p.c.Clock.Now()
+	if err != nil {
+		p.clockErr = err
+		return p.lastNow
+	}
+	p.lastNow = v
+	return v
+}
+
+// snapshot is what the load check saw: the digests and polkitd's identity.
+type snapshot struct {
+	d, m  string
+	pid   int
+	start int64
+	known bool
+}
+
+// Run is one pass.
+func Run(c Config) {
+	c.defaults()
+	p := &pass{c: c, owner: c.Chain.Owner, req: -1, tmp: -1, res: -1, st: -1}
+	deadline := p.now() + c.Budget
+	var err error
+	if p.req, err = c.Chain.Open(ReqName); err != nil {
+		return // nothing can be emptied or answered
+	}
+	defer unix.Close(p.req)
+	for _, f := range []struct {
+		fd   *int
+		have *bool
+		path []string
+	}{{&p.tmp, &p.haveTmp, []string{TmpName}}, {&p.res, &p.haveRes, []string{ResName}}, {&p.st, &p.haveSt, []string{StateName}}} {
+		if fd, err := c.Chain.Open(f.path...); err == nil {
+			*f.fd, *f.have = fd, true
+			defer unix.Close(fd)
+		}
+	}
+	uid, uerr := c.Member()
+	boot, berr := c.Boot()
+	canAnswer := p.haveTmp && p.haveRes
+	var ids []string
+	var ans Answer
+	for {
+		if p.clockErr != nil || uerr != nil || berr != nil || !canAnswer {
+			ids = p.listReq()
+			code := CodeNoFolders
+			switch {
+			case p.clockErr != nil:
+				code = CodeNoClock
+			case uerr != nil:
+				code = CodeNoMember
+			case berr != nil:
+				code = CodeNoBoot
+			}
+			ans = notChecked(code)
+			break
+		}
+		snap, code := p.loadCheck(boot, deadline)
+		ids = p.listReq()
+		if p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+			break
+		}
+		if code != "" {
+			ans = notChecked(code)
+			break
+		}
+		left := deadline - p.now()
+		if p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+			break
+		}
+		if left <= 0 {
+			ans = notChecked(CodeLate) // no budget left to ask in
+			break
+		}
+		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
+		ans = c.Asker.Ask(actx)
+		cancel()
+		again, serr := p.snapshot()
+		if p.clockErr != nil {
+			// A reading that failed in the second snapshot decides nothing,
+			// a match included.
+			ans = notChecked(CodeNoClock)
+			break
+		}
+		if serr == nil && again == snap {
+			break
+		}
+		if now := p.now(); p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+			break
+		} else if now >= deadline {
+			ans = notChecked(CodeChanged)
+			break
+		}
+	}
+	// The last check before answering: a pass past its deadline publishes
+	// nothing but not checked, whatever the answers were.
+	if ans.Result != ResultNotChecked {
+		if now := p.now(); p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+		} else if now > deadline {
+			ans = notChecked(CodeLate)
+		}
+	}
+	p.answer(ids, ans, uid, boot, canAnswer)
+	if p.haveRes {
+		p.cleanRes()
+	}
+	if p.haveTmp {
+		p.cleanTmp()
+	}
+}
+
+func notChecked(code string) Answer {
+	return Answer{Result: ResultNotChecked, NotChecked: []string{code}}
+}
+
+// snapshot reads D, M and polkitd's identity now.
+func (p *pass) snapshot() (snapshot, error) {
+	d, m, err := Digest(p.c.Inputs, p.now, p.c.DigestBound)
+	if err != nil {
+		return snapshot{}, err
+	}
+	pid, start, known := p.c.Polkit.Identity()
+	return snapshot{d: d, m: m, pid: pid, start: start, known: known}, nil
+}
+
+// loadCheck is §5.2 steps 2 to 4: the record is brought up to date, and the
+// pass waits, within its budget, until polkit's inputs are loaded.
+func (p *pass) loadCheck(boot string, deadline int64) (snapshot, string) {
+	for {
+		snap, err := p.snapshot()
+		if p.clockErr != nil {
+			return snapshot{}, CodeNoClock
+		}
+		if err != nil {
+			var slow *SlowError
+			var un *UnreadableError
+			switch {
+			case errors.As(err, &slow):
+				return snapshot{}, CodeSlow + slow.Input
+			case errors.As(err, &un):
+				return snapshot{}, CodeNoDigest + un.Input
+			}
+			return snapshot{}, CodeNoRecord
+		}
+		now := p.now()
+		if p.clockErr != nil {
+			return snapshot{}, CodeNoClock
+		}
+		old := p.readRecord()
+		if old == (Record{}) {
+			old = p.mem // the file is gone or can't be read: this pass's own
+		}
+		rec := old.Next(boot, snap.d, snap.m, now)
+		p.mem = rec
+		if rec != old {
+			p.writeRecord(rec)
+		}
+		loaded, wait := rec.Loaded(now, snap.known && snap.start > rec.FirstSeen)
+		if loaded {
+			return snap, ""
+		}
+		if now+wait > deadline {
+			return snapshot{}, CodeSettling
+		}
+		p.c.Clock.Sleep(wait)
+	}
+}
+
+func (p *pass) readRecord() Record {
+	if !p.haveSt {
+		return Record{}
+	}
+	b, err := ReadFileAt(p.st, LoadFile, MaxRecord, p.owner)
+	if err != nil {
+		return Record{}
+	}
+	r, err := ParseRecord(b)
+	if err != nil {
+		return Record{}
+	}
+	return r
+}
+
+// writeRecord keeps the record. A record that can't be kept costs the next
+// pass its own wait of 2 seconds: safe (chosen; not in the spec).
+func (p *pass) writeRecord(r Record) {
+	if !p.haveSt || !p.haveTmp {
+		return
+	}
+	b, _ := r.Marshal()
+	id, err := NewID()
+	if err != nil {
+		return
+	}
+	_ = WriteFileAt(p.tmp, "load-"+id, p.st, LoadFile, b)
+}
+
+// listReq lists req/ (§3.1, §3.2 step 2): the valid requests, in name
+// order; everything else is removed unanswered, or quarantined.
+func (p *pass) listReq() []string {
+	names := listNames(p.req)
+	var ids []string
+	for i, name := range names {
+		if i >= maxListed {
+			break
+		}
+		if !ValidID(name) {
+			p.discard(name)
+			continue
+		}
+		b, err := ReadFileAt(p.req, name, MaxRequest, p.owner)
+		switch {
+		case errors.Is(err, unix.ENOENT):
+		case err != nil || !RequestOK(name, b):
+			p.discard(name)
+		default:
+			ids = append(ids, name)
+		}
+	}
+	return ids
+}
+
+// listNames lists a folder by its descriptor, sorted.
+func listNames(dirfd int) []string {
+	fd, err := unix.Openat(dirfd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil
+	}
+	f := os.NewFile(uintptr(fd), "")
+	defer f.Close()
+	names, _ := f.Readdirnames(-1)
+	sort.Strings(names)
+	return names
+}
+
+// discard removes an entry of req/ (a folder recursively, never following a
+// link); one that can't be removed is renamed into state/quarantine/.
+func (p *pass) discard(name string) { discardIn(p.c.Chain, p.req, name) }
+
+func discardIn(ch Chain, dirfd int, name string) {
+	if removeEntry(dirfd, name, 0) {
+		return
+	}
+	q, err := ch.Open(StateName, QuarantineName)
+	if err != nil {
+		return
+	}
+	defer unix.Close(q)
+	id, err := NewID()
+	if err != nil {
+		return
+	}
+	_ = unix.Renameat(dirfd, name, q, id)
+}
+
+func removeEntry(dirfd int, name string, depth int) bool {
+	err := unix.Unlinkat(dirfd, name, 0)
+	switch {
+	case err == nil || errors.Is(err, unix.ENOENT):
+		return true
+	case errors.Is(err, unix.EISDIR) || errors.Is(err, unix.EPERM):
+		return removeTree(dirfd, name, depth)
+	}
+	return false
+}
+
+func removeTree(dirfd int, name string, depth int) bool {
+	if depth >= maxDepth {
+		return false
+	}
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	ok := true
+	for _, n := range listNames(fd) {
+		if !removeEntry(fd, n, depth+1) {
+			ok = false
+		}
+	}
+	unix.Close(fd)
+	return ok && unix.Unlinkat(dirfd, name, unix.AT_REMOVEDIR) == nil
+}
+
+// answer is §3.2 step 5: each listed request gets tmp/res-<id>, renamed to
+// res/<id>, and its request removed. A request that can't be answered is
+// removed too, so req/ is emptied of it.
+func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer bool) {
+	for _, id := range ids {
+		if canAnswer {
+			made := p.now()
+			if p.clockErr != nil {
+				// No reading of its own: the answer is not checked, and made
+				// is the last good reading.
+				a = notChecked(CodeNoClock)
+			}
+			r := Result{ID: id, UID: uid, Boot: boot, Made: made, Result: a.Result,
+				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit}
+			if b, err := r.Marshal(); err == nil {
+				_ = WriteFileAt(p.tmp, "res-"+id, p.res, id, b)
+			}
+		}
+		_ = unix.Unlinkat(p.req, id, 0)
+	}
+}
+
+// cleanRes removes the results made more than 60 seconds ago (a helper that
+// gave up or died), and any entry that isn't a readable result (§3.2 step
+// 6).
+func (p *pass) cleanRes() {
+	now := p.now()
+	for _, name := range listNames(p.res) {
+		b, err := ReadFileAt(p.res, name, MaxResult, p.owner)
+		if errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err == nil && ValidID(name) {
+			if r, perr := ParseResult(b); perr == nil && r.Made <= now && now-r.Made <= StaleAfter {
+				continue
+			}
+		}
+		discardIn(p.c.Chain, p.res, name)
+	}
+}
+
+// cleanTmp removes the tmp/ entries whose ctime is more than 60 seconds
+// old (left by a helper that died while writing). It reads the wall clock,
+// the one place the note does (§1, "Clocks").
+func (p *pass) cleanTmp() {
+	wall := p.c.Wall()
+	for _, name := range listNames(p.tmp) {
+		var st unix.Stat_t
+		if err := unix.Fstatat(p.tmp, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			continue
+		}
+		if wall.Sub(time.Unix(st.Ctim.Unix())) > time.Duration(StaleAfter) {
+			discardIn(p.c.Chain, p.tmp, name)
+		}
+	}
+}
