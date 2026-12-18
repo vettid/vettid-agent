@@ -552,7 +552,9 @@ func TestRunCheckStatus(t *testing.T) {
 	if sc, isErr := s.toolCall(21, ToolCheckStatus, args(kept)); isErr || sc["status"] != "pending" || sc["message"] != request.TextRunRunning {
 		t.Errorf("running: %v %v", sc, isErr)
 	}
-	answer = func() (*RunOutcome, error) { return &RunOutcome{Answer: &RunAnswer{Exited: true, Stdout: []byte("ok")}}, nil }
+	answer = func() (*RunOutcome, error) {
+		return &RunOutcome{Answer: &RunAnswer{Exited: true, Stdout: []byte("ok")}}, nil
+	}
 	if sc, isErr := s.toolCall(22, ToolCheckStatus, args(kept)); isErr || sc["status"] != "ok" || sc["stdout"] != "ok" {
 		t.Errorf("answer: %v %v", sc, isErr)
 	}
