@@ -343,8 +343,14 @@ func removeEntry(parent windows.Handle, name string, depth int, budget *int, wip
 		h, err = ntCreate(parent, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, 0, nil)
 		if err == nil {
-			if dir, perr := plainEntry(h); perr != nil || dir {
-				werr = nil // not a file overwriteOpen would write
+			// Not a file overwriteOpen would write: no overwrite failed.
+			// A failed read keeps the error: the entry may be a plain
+			// file deleted unwiped.
+			switch dir, perr := entryCheck(h); {
+			case perr == nil && dir, isNotPlain(perr):
+				werr = nil
+			case perr != nil:
+				werr = errors.Join(werr, fmt.Errorf("reading an entry to overwrite it: %w", perr))
 			}
 		}
 	}
@@ -369,14 +375,23 @@ func removeEntry(parent windows.Handle, name string, depth int, budget *int, wip
 // a secret, and is only deleted (chosen; not in the spec).
 const maxOverwrite = 1 << 20
 
+// entryCheck is plainEntry; a test may make it fail.
+var entryCheck = plainEntry
+
 // overwriteOpen writes zeros over the plain file open as h (with
 // FILE_WRITE_DATA and SYNCHRONIZE), to its length, and flushes it. A
 // folder, a link, a device, a file with more than one name (a hard link:
 // its other name may be a file that is not the run's) or one larger than
-// maxOverwrite is left as it is: nil, nothing written.
+// maxOverwrite is left as it is: nil, nothing written. A failed read of
+// what the entry is is an error: it may be a plain file.
 func overwriteOpen(h windows.Handle) error {
-	dir, err := plainEntry(h)
-	if err != nil || dir {
+	dir, err := entryCheck(h)
+	switch {
+	case isNotPlain(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("reading an entry to overwrite it: %w", err)
+	case dir:
 		return nil
 	}
 	var si fileStandardInfo

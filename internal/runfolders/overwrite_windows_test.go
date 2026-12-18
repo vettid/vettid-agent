@@ -4,8 +4,10 @@ package runfolders
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -188,5 +190,126 @@ func TestClearFolderNotWritable(t *testing.T) {
 	wantGone(t, sub)
 	if got := heldBytes(t, held, len(body)); !zeros(got) || len(got) != len(body) {
 		t.Errorf("the file in the folder after Clear: %q", got)
+	}
+}
+
+// failReadOnce makes entryCheck fail once, for the first plain file it
+// reads, as a failed read of the file's attributes or names would.
+func failReadOnce(t *testing.T) {
+	t.Helper()
+	orig := entryCheck
+	t.Cleanup(func() { entryCheck = orig })
+	done := false
+	entryCheck = func(h windows.Handle) (bool, error) {
+		dir, err := orig(h)
+		if err == nil && !dir && !done {
+			done = true
+			return false, errors.New("a test read failure")
+		}
+		return dir, err
+	}
+}
+
+// TestClearOverwriteReadFails: a secret's file whose kind cannot be read
+// is deleted, not overwritten, and Clear says so: the slot stays out of
+// use until a later Clear finds secret/ gone.
+func TestClearOverwriteReadFails(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	secret := []byte("not a real secret")
+	path, err := r.WriteSecret("token.txt", secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failReadOnce(t)
+	err = s.Clear()
+	var left Left
+	if !errors.As(err, &left) || left.Folder != Secret || !strings.Contains(err.Error(), "a test read failure") {
+		t.Fatalf("Clear: %v; want the failed overwrite said, for secret/", err)
+	}
+	wantGone(t, path)
+	if err := s.Clear(); err != nil {
+		t.Errorf("a second Clear: %v", err)
+	}
+}
+
+// TestRemoveSecretOverwriteReadFails: the same for RemoveSecret: the
+// file is deleted, and the failed overwrite returned.
+func TestRemoveSecretOverwriteReadFails(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	path, err := r.WriteSecret("token.txt", []byte("not a real secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	failReadOnce(t)
+	if err := r.RemoveSecret(); err == nil || !strings.Contains(err.Error(), "a test read failure") {
+		t.Errorf("RemoveSecret: %v; want the failed overwrite said", err)
+	}
+	wantGone(t, path)
+}
+
+// TestRemoveSecretReaderDeniesWrite: a reader that shares read and
+// delete but not write keeps the file from being opened to overwrite
+// it: RemoveSecret still deletes it, checked, and says it was not
+// overwritten.
+func TestRemoveSecretReaderDeniesWrite(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	secret := []byte("not a real secret")
+	path, err := r.WriteSecret("token.txt", secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(h) })
+	if err := r.RemoveSecret(); err == nil || !strings.Contains(err.Error(), "to overwrite it") {
+		t.Errorf("RemoveSecret: %v; want the failed overwrite said", err)
+	}
+	wantGone(t, path)
+	if got := heldBytes(t, h, len(secret)); !bytes.Equal(got, secret) {
+		t.Errorf("the held file: %q; want it as it was (deleted, not overwritten)", got)
+	}
+}
+
+// TestClearReadOnlyReadFails: a read-only secret's file (not opened to
+// be overwritten) whose kind then cannot be read is still said not
+// overwritten: a failed read is no finding that it is not a plain file.
+func TestClearReadOnlyReadFails(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	ro := filepath.Join(r.Path(Secret), "token.txt")
+	if err := os.WriteFile(ro, []byte("not a real secret"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	failReadOnce(t)
+	if err := s.Clear(); err == nil || !strings.Contains(err.Error(), "a test read failure") {
+		t.Errorf("Clear: %v; want the failed overwrite and the failed read said", err)
+	}
+	wantGone(t, ro)
+	if err := s.Clear(); err != nil {
+		t.Errorf("a second Clear: %v", err)
 	}
 }
