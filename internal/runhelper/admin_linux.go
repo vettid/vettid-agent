@@ -9,6 +9,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // AdminResult is what the administrator check of the member says
@@ -41,7 +42,7 @@ type AdminChecker struct {
 	noBus func(admincheck.Config) AdminResult
 
 	failed  bool
-	gen     uint64 // checks completed
+	gen     uint64 // the last count taken: a multiple of genStride
 	at      time.Time
 	running *flight
 }
@@ -70,8 +71,22 @@ func NewAdminChecker(svc channel.ServiceConfig, sys admincheck.Sys, external adm
 // waits stays inside the checks' own bound (Overall), which the connector's
 // wait is longer than.
 type flight struct {
-	done chan struct{}
-	res  AdminResult
+	done   chan struct{}
+	res    AdminResult
+	start  uint64 // the count taken when the check began
+	joined uint64 // callers that have joined it
+}
+
+// genStride is the room between two counts taken (chosen; not in the spec):
+// the callers that join a check in flight take the counts just above the
+// flight's own, below every count taken after it began, so each is unique
+// and none outranks what was found after the check began read its data.
+const genStride = 1 << 16
+
+// next takes the next count. a.mu is held.
+func (a *AdminChecker) next() uint64 {
+	a.gen += genStride
+	return a.gen
 }
 
 // Check makes the checks for a run start (the helper's Config.Admin).
@@ -93,19 +108,28 @@ func (a *AdminChecker) CheckProxy(memberUID uint32) AdminResult {
 // (chosen; not in the spec).
 func (a *AdminChecker) check(memberUID uint32, kind askKind) AdminResult {
 	a.mu.Lock()
-	a.gen++
-	start := a.gen
+	start := a.next()
 	if a.failed && a.now().Sub(a.at) < admincheck.RetryAfter {
 		a.mu.Unlock()
 		return AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NRetryLater}, Gen: start}
 	}
 	var noBus AdminResult
 	if f := a.running; f != nil {
+		// The no-bus part this caller shares read its data when f began: a
+		// clear from it can't rank above anything found after that. The
+		// joiner takes the count just above f.start, below every count
+		// taken after f began.
+		f.joined++
+		if f.joined >= genStride {
+			a.mu.Unlock() // not reachable: the checks are bounded
+			return AdminResult{Result: AdminNotChecked, Reasons: []string{checker.CodeBusy}, Gen: start}
+		}
+		start = f.start + f.joined
 		a.mu.Unlock()
 		<-f.done
 		noBus = f.res
 	} else {
-		f := &flight{done: make(chan struct{})}
+		f := &flight{done: make(chan struct{}), start: start}
 		a.running = f
 		a.mu.Unlock()
 
@@ -134,8 +158,7 @@ func (a *AdminChecker) check(memberUID uint32, kind askKind) AdminResult {
 	out.Gen = start
 	if out.Result == AdminAdmin {
 		a.mu.Lock()
-		a.gen++
-		out.Gen = a.gen
+		out.Gen = a.next()
 		a.mu.Unlock()
 	}
 	return out

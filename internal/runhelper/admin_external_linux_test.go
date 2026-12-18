@@ -213,3 +213,59 @@ func TestExternalAdminAndNotCheckedAreMerged(t *testing.T) {
 		}
 	}
 }
+
+// A caller that joins a no-bus check already in flight takes its count from
+// the flight's start: its clear can't rank above an admin that was found
+// after that check began, though the caller itself came later. Every count
+// stays unique and nonzero.
+func TestAJoinersClearDoesNotOutrankAnAdminFoundAfterTheFlightBegan(t *testing.T) {
+	var n atomic.Int32
+	gate := make(chan struct{}) // holds the second no-bus check (the flight)
+	noBus := func(admincheck.Config) AdminResult {
+		if n.Add(1) > 1 {
+			<-gate
+		}
+		return AdminResult{Result: AdminClear}
+	}
+	var ext atomic.Int32
+	xRelease := make(chan struct{})
+	a := externalChecker(noBus, func(context.Context) admincheck.ExternalResult {
+		if ext.Add(1) == 1 {
+			<-xRelease // X's checker is slow, and then finds an admin
+			return admincheck.ExternalResult{Admin: []string{"polkit:x"}}
+		}
+		return admincheck.ExternalResult{}
+	})
+	xDone := make(chan AdminResult, 1)
+	go func() { xDone <- a.Check(1001) }() // its no-bus part is done at once
+	for ext.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	lDone, jDone := make(chan AdminResult, 1), make(chan AdminResult, 1)
+	go func() { lDone <- a.Check(1001) }() // the flight begins, and waits
+	for n.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	close(xRelease)
+	x := <-xDone // an admin found after the flight began
+	if x.Result != AdminAdmin {
+		t.Fatalf("%+v", x)
+	}
+	go func() { jDone <- a.Check(1001) }() // joins the flight, later than X's admin
+	time.Sleep(50 * time.Millisecond)
+	close(gate)
+	l, j := <-lDone, <-jDone
+	if l.Result != AdminClear || j.Result != AdminClear {
+		t.Fatalf("%+v %+v", l, j)
+	}
+	gens := map[uint64]bool{x.Gen: true}
+	for _, g := range []uint64{l.Gen, j.Gen} {
+		if g == 0 || gens[g] {
+			t.Errorf("gen %d is not unique and nonzero", g)
+		}
+		gens[g] = true
+	}
+	if l.Gen >= x.Gen || j.Gen >= x.Gen {
+		t.Errorf("a clear of the flight began before the admin was found: leader %d, joiner %d, admin %d", l.Gen, j.Gen, x.Gen)
+	}
+}

@@ -328,8 +328,7 @@ func TestStoppedCheckerTimesOutAndALateResultIsCleanedUp(t *testing.T) {
 	e := newCenv(t)
 	seen := make(chan string, 1)
 	go func() {
-		for len(e.names("req")) == 0 {
-			time.Sleep(time.Millisecond)
+		for stop := time.Now().Add(3 * time.Second); len(e.names("req")) == 0 && time.Now().Before(stop); time.Sleep(time.Millisecond) {
 		}
 		seen <- e.names("req")[0]
 	}()
@@ -527,8 +526,10 @@ func TestDescriptorsAreCloexecDuringTheWait(t *testing.T) {
 	e.client.wait = 600 * time.Millisecond
 	done := make(chan struct{})
 	go func() { e.client.External(nil); close(done) }()
-	for len(e.names("req")) == 0 {
-		time.Sleep(time.Millisecond)
+	for stop := time.Now().Add(3 * time.Second); len(e.names("req")) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(stop) {
+			t.Fatal("no request was written")
+		}
 	}
 	ents, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
