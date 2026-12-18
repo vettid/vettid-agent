@@ -296,6 +296,11 @@ func (g *HiddenGuard) warn(msg string, args ...any) {
 // walkSystemd lists the folders and the sockets under /run/systemd, never
 // following a link. ok is false when a bound was passed.
 func (g *HiddenGuard) walkSystemd() (dirs, socks []string, ok bool) {
+	return walkSocketTree(g.cfg.Systemd)
+}
+
+// walkSocketTree is walkSystemd for the folder root.
+func walkSocketTree(root string) (dirs, socks []string, ok bool) {
 	ok = true
 	entries := 0
 	var walk func(dir string, depth int)
@@ -325,9 +330,9 @@ func (g *HiddenGuard) walkSystemd() (dirs, socks []string, ok bool) {
 		}
 	}
 	var st unix.Stat_t
-	if unix.Lstat(g.cfg.Systemd, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
-		dirs = append(dirs, g.cfg.Systemd)
-		walk(g.cfg.Systemd, 1)
+	if unix.Lstat(root, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		dirs = append(dirs, root)
+		walk(root, 1)
 	}
 	return dirs, socks, ok
 }

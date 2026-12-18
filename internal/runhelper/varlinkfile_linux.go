@@ -26,6 +26,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 )
@@ -190,4 +191,38 @@ func readVarlinkFileAt(p string, uid uint32, walk bool) (VarlinkFile, VarlinkSta
 		return VarlinkFile{}, VarlinkBad
 	}
 	return f, VarlinkValid
+}
+
+// JudgeVarlink judges every socket under dir as the helper does (§8: every
+// socket except the four exempt ones, by what it serves, with GetInfo in at
+// most wait) and returns the file install writes from the answers: the
+// socket that serves only allowed interfaces is kept with them, any other,
+// and one that can't answer, is hidden. systemd's own private socket and
+// the empty nodes under inaccessible/ are not Varlink and are left out
+// (chosen; not in the spec: the helper hides the first by its own rule, and
+// the second are what the hidden paths are replaced with). The install part
+// calls it with VarlinkSystemd; the root tests build their files with it.
+func JudgeVarlink(dir string, exempt []string, wait time.Duration) VarlinkFile {
+	if exempt == nil {
+		exempt = exemptSockets
+	}
+	f := VarlinkFile{V: 1, Kept: []VarlinkKept{}, Hidden: []VarlinkHidden{}}
+	_, socks, _ := walkSocketTree(dir)
+	slices.Sort(socks)
+	for _, p := range socks {
+		if slices.Contains(exempt, p) || p == path.Join(dir, "private") || strings.HasPrefix(p, path.Join(dir, "inaccessible")+"/") || !listedPathOK(p) {
+			continue
+		}
+		ifs, err := varlinkInterfaces(p, wait)
+		switch {
+		case err != nil:
+			f.Hidden = append(f.Hidden, VarlinkHidden{Path: p, Reason: VarlinkReasonNoAnswer})
+		case !allAllowed(ifs):
+			f.Hidden = append(f.Hidden, VarlinkHidden{Path: p, Reason: VarlinkReasonInterface})
+		default:
+			ifs = slices.Compact(slices.Sorted(slices.Values(ifs)))
+			f.Kept = append(f.Kept, VarlinkKept{Path: p, Interfaces: ifs})
+		}
+	}
+	return f
 }

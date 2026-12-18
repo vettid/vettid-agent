@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func goodVarlinkFile() VarlinkFile {
@@ -163,7 +165,7 @@ func TestVarlinkFileStates(t *testing.T) {
 	})
 	t.Run("unreadable", func(t *testing.T) {
 		if os.Getuid() == 0 {
-			t.Skip("root reads a file of any mode; TestRootVarlinkFileUnreadable covers it")
+			t.Skip("root reads a file of any mode; the FIFO and folder cases below are unreadable to root too")
 		}
 		c := newVarlinkFileCase(t)
 		c.write(good, 0o644)
@@ -211,6 +213,15 @@ func TestVarlinkFileStates(t *testing.T) {
 		}
 		if st := c.read(); st != VarlinkBad {
 			t.Errorf("a dangling link is not an absent file: %v", st)
+		}
+	})
+	t.Run("a FIFO in its place", func(t *testing.T) {
+		c := newVarlinkFileCase(t)
+		if err := unix.Mkfifo(c.path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if st := c.read(); st != VarlinkBad {
+			t.Errorf("%v", st)
 		}
 	})
 	t.Run("a folder in its place", func(t *testing.T) {
