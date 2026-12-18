@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runstart"
 )
@@ -23,6 +24,7 @@ import (
 // variable and in place of each {secret_file} argument).
 func TestRunReservedThenArmed(t *testing.T) {
 	f := newRunFixture(t)
+	f.ss.run.vars = []runs.Var{{Name: "OPVAR", Value: "op"}}
 	started := 0
 	var got runstart.Spec
 	var fileValue []byte
@@ -63,13 +65,22 @@ func TestRunReservedThenArmed(t *testing.T) {
 		if !ok {
 			t.Fatalf("reserve: %+v", o)
 		}
-		pr, o, ok := f.ss.armRun(f.h, rr, []string{"a", "{secret_file}"}, sec, o)
+		pr, o, ok := f.ss.armRun(f.h, rr, []string{"a", "{secret_file}"}, []runs.Var{{Name: "REQ", Value: "r"}}, sec, o)
 		if !ok {
 			t.Fatalf("arm %v: %+v", sec.way, o)
 		}
 		f.ss.launch(context.Background(), f.h, pr, time.Second, runFiles{}, o)
 		if got.Way != sec.way {
 			t.Errorf("way %v: the spec's %v", sec.way, got.Way)
+		}
+		// §4.9's order: the service's and the operator's variables, then
+		// the request's, then (file) the secret's.
+		op, req := slices.Index(got.Env, "OPVAR=op"), slices.Index(got.Env, "REQ=r")
+		if op < 0 || req != op+1 {
+			t.Errorf("way %v: the environment %q", sec.way, got.Env)
+		}
+		if sec.way == runstart.WayFile && !strings.HasPrefix(got.Env[len(got.Env)-1], "TOKEN_FILE=") || sec.way != runstart.WayFile && req != len(got.Env)-1 {
+			t.Errorf("way %v: the environment's end %q", sec.way, got.Env)
 		}
 		switch sec.way {
 		case runstart.WayEnv:

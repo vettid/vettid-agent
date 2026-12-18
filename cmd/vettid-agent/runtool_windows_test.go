@@ -34,6 +34,7 @@ type fakeSlotOps struct {
 	sec       runSecret
 	secSeen   []byte // a copy of the value, as armRun got it
 	args      []string
+	env       []runs.Var
 	launched  runOutcome
 }
 
@@ -47,9 +48,9 @@ func (f *fakeSlotOps) releaseRun(holder, reservedRun) error {
 	return nil
 }
 
-func (f *fakeSlotOps) armRun(_ holder, _ reservedRun, args []string, sec runSecret, o runOutcome) (preparedRun, runOutcome, bool) {
+func (f *fakeSlotOps) armRun(_ holder, _ reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (preparedRun, runOutcome, bool) {
 	f.calls = append(f.calls, "arm")
-	f.sec, f.secSeen, f.args = sec, slices.Clone(sec.value), args
+	f.sec, f.secSeen, f.args, f.env = sec, slices.Clone(sec.value), args, env
 	o.Err = f.armErr
 	return preparedRun{}, o, f.armOK
 }
@@ -85,7 +86,7 @@ func valueAnswer(a *fakeAsker, v string) func(context.Context) (*request.Outcome
 const testRunItem = "01JB2Z6V9K3M4N5P6Q7R8S9XYZ"
 
 func newTestToolRuns(f *fakeSlotOps, a *fakeAsker) *toolRuns {
-	return &toolRuns{slots: f, h: toolHolder{}, reqs: a, runPath: []string{`C:\tools`},
+	return &toolRuns{slots: f, h: toolHolder{}, reqs: a, runPath: []string{`C:\tools`}, runVars: []string{"OPVAR"},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		resolve: func(argv0 string, runPath []string, pinned string) (string, error) {
 			if argv0 == "missing" {
@@ -143,6 +144,9 @@ func TestToolRunOrder(t *testing.T) {
 			!slices.Equal(r.Argv, argv) || r.ItemID != testRunItem || r.FieldID != "pw" || len(r.Env) != 2 {
 			t.Errorf("%s: sent %+v", tc.how, r)
 		}
+		if !slices.Equal(f.env, []runs.Var{{Name: "A", Value: "1"}, {Name: "B", Value: "2"}}) {
+			t.Errorf("%s: armed with env %v", tc.how, f.env)
+		}
 		if f.sec.way != tc.way || f.sec.name != tc.name || string(f.secSeen) != "S3cret-value" || !slices.Equal(f.args, argv[1:]) {
 			t.Errorf("%s: armed with %v %q %q %q", tc.how, f.sec.way, f.sec.name, f.secSeen, f.args)
 		}
@@ -173,6 +177,8 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 		{desc: "a minimal name", edit: func(c *mcp.RunCall) { c.Name = "APPDATA" }, code: "bad_request"},
 		{desc: "a refused env name", edit: func(c *mcp.RunCall) { c.Env = map[string]string{"GIT_SSH_COMMAND": "x"} }, code: "bad_request"},
 		{desc: "PATH in env", edit: func(c *mcp.RunCall) { c.Env = map[string]string{"PATH": "x"} }, code: "bad_request"},
+		{desc: "an operator's name in env", edit: func(c *mcp.RunCall) { c.Env = map[string]string{"A": "1", "OPVAR": "x"} }, code: "bad_request"},
+		{desc: "the secret named as an operator's", edit: func(c *mcp.RunCall) { c.Name = "OPVAR" }, code: "bad_request"},
 		{desc: "not found", edit: func(c *mcp.RunCall) { c.Argv[0] = "missing" }, code: "program_not_found", text: TextProgramNotFound},
 		{desc: "two running", reserveO: runOutcome{Err: errors.Join(errTwoRunning, runslots.ErrNoFreeSlot)}, reserved: true,
 			code: "rate_limited_local", text: TextTwoRunning},
@@ -296,6 +302,11 @@ func TestToolRunAnswers(t *testing.T) {
 		{desc: "unconfirmed", o: runOutcome{Started: true, LinkRead: true, Err: errors.New("job"), Output: []byte("o")}, code: "run_failed", text: TextRunUnconfirmed},
 		{desc: "refused after the resume", o: runOutcome{Started: true, Err: refusedAfter, Output: []byte("o")}, code: "run_failed", text: runstart.TextStopped},
 		{desc: "folder not read", o: runOutcome{Started: true, Exited: true, Output: []byte("o")}, code: "run_failed", text: TextRunUnconfirmed},
+		{desc: "folder read failed", o: runOutcome{Started: true, Exited: true, LinkRead: true, LinkErr: errors.New("read"), Output: []byte("o")},
+			code: "run_failed", text: TextRunUnconfirmed},
+		{desc: "wait failed", o: runOutcome{Started: true, LinkRead: true, WaitErr: errors.New("wait"), Output: []byte("o")},
+			code: "run_failed", text: TextRunUnconfirmed},
+		{desc: "stopped", o: runOutcome{Started: true, LinkRead: true, Stopped: true, Output: []byte("o")}, code: "run_failed", text: TextRunStopped},
 		{desc: "became a link", o: runOutcome{Started: true, Exited: true, LinkRead: true, BecameLink: true, Output: []byte("o")}, code: "run_failed", text: runstart.TextBecameLink},
 		{desc: "timed out", o: runOutcome{Started: true, LinkRead: true, TimedOut: true, Output: []byte("o")}},
 	} {

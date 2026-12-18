@@ -443,6 +443,10 @@ func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 	}
 	t.Cleanup(func() { valueBuf = func(n int) []byte { return make([]byte, 0, n) } })
 	approve := make(chan struct{})
+	// Closed on every way out, so a failure does not leave the request
+	// waiting for its approval.
+	approveNow := sync.OnceFunc(func() { close(approve) })
+	t.Cleanup(approveNow)
 	var e *env
 	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
 		waiting(e, id, time.Now().Add(2*time.Second))
@@ -456,7 +460,7 @@ func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 	if o, err := e.c.Status(context.Background(), out.RequestID); err != nil || !o.Pending || !o.Waiting || o.Text != runPendingText {
 		t.Fatalf("Status while waiting: %+v, %v", o, err)
 	}
-	close(approve)
+	approveNow()
 	eventually(t, "the value's arrival", func() bool { return len(got()) == 1 })
 	res, err := status(t, e, out.RequestID)
 	var re *Error

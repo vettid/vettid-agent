@@ -634,7 +634,7 @@ func (ss *serviceSlots) prepareRun(ctx context.Context, h holder, program string
 	if !ok {
 		return preparedRun{}, o, false
 	}
-	return ss.armRun(h, rr, args, runSecret{}, o)
+	return ss.armRun(h, rr, args, nil, runSecret{}, o)
 }
 
 // reservedRun is a run reserveRun made: its slot taken, its program held
@@ -762,7 +762,7 @@ func (ss *serviceSlots) releaseRun(h holder, rr reservedRun) error {
 // after its logon attempt is marked) with sec, its argv's {secret_file}
 // arguments replaced for WayFile. o is reserveRun's outcome. It owns rr:
 // ok false ends it (o says why); ok true hands it on in pr, for launch.
-func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, sec runSecret, o runOutcome) (pr preparedRun, _ runOutcome, ok bool) {
+func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (pr preparedRun, _ runOutcome, ok bool) {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
 	fail := func(err error) (preparedRun, runOutcome, bool) {
@@ -794,6 +794,13 @@ func (ss *serviceSlots) armRun(h holder, rr reservedRun, args []string, sec runS
 		}
 		_, derr := ss.done(rr.lease, nil, nil, nil)
 		return fail(errors.Join(err, derr))
+	}
+	// AGENT-PLAN §4.9's order: the service's own variables and the
+	// operator's --run-env (runSpec), then the request's env, then the
+	// secret's variable. A request name equal to an operator's is
+	// refused before the send (toolRuns.Run).
+	for _, v := range env {
+		spec.Env = append(spec.Env, v.Name+"="+v.Value)
 	}
 	switch sec.way {
 	case runstart.WayEnv:

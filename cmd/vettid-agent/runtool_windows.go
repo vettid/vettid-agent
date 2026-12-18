@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -48,7 +49,7 @@ type runAsker interface {
 type runSlotOps interface {
 	reserveRun(ctx context.Context, h holder, program string) (reservedRun, runOutcome, bool)
 	releaseRun(h holder, rr reservedRun) error
-	armRun(h holder, rr reservedRun, args []string, sec runSecret, o runOutcome) (preparedRun, runOutcome, bool)
+	armRun(h holder, rr reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (preparedRun, runOutcome, bool)
 	launch(ctx context.Context, h holder, pr preparedRun, timeout time.Duration, fl runFiles, o runOutcome) runOutcome
 }
 
@@ -59,13 +60,16 @@ type toolRuns struct {
 	h       holder
 	reqs    runAsker
 	runPath []string
+	// runVars are the operator's --run-env names.
+	runVars []string
 	log     *slog.Logger
 	// resolve is run.ResolvePinned; a seam for tests.
 	resolve func(argv0 string, runPath []string, pinned string) (string, error)
 }
 
 func newToolRuns(ss *serviceSlots, h holder, reqs runAsker, log *slog.Logger) *toolRuns {
-	return &toolRuns{slots: ss, h: h, reqs: reqs, runPath: ss.run.path, log: log, resolve: runs.ResolvePinned}
+	return &toolRuns{slots: ss, h: h, reqs: reqs, runPath: ss.run.path, runVars: runVarNames(ss.run.vars), log: log,
+		resolve: runs.ResolvePinned}
 }
 
 // The texts of a tool's run. TextRunFailed and TextProgramNotFound are
@@ -78,6 +82,7 @@ const (
 	TextSlotOutOfUse    = "No program can run now: the connector's run slots were not cleaned up after their last runs and stay out of use. Tell your administrator; `vettid-agent status` says which."
 	TextRunCwdLater     = "This version of the connector cannot run a program in a folder you choose yet. Leave out cwd: the program then runs in a folder of its own."
 	TextRunValue        = "The secret's value is empty, or holds characters that can't be passed this way, so nothing was run."
+	TextRunStopped      = "The program was stopped before it finished: the connector's service stopped, or this call ended. Its output is not shown."
 	TextRunUnconfirmed  = "The program started, but VettID could not confirm how its run ended, so its output is not shown. Tell your administrator; `vettid-agent status` says more."
 )
 
@@ -98,8 +103,18 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 	if c.Name != "" && !runs.ValidName(c.Name) {
 		return nil, &request.Error{Code: runs.CodeBadRequest, Text: "The variable name " + c.Name + " is not allowed."}
 	}
-	if err := runs.CheckRequestEnv(envVars(c.Env)); err != nil {
+	vars := envVars(c.Env)
+	if err := runs.CheckRequestEnv(vars); err != nil {
 		return nil, t.refusal(err)
+	}
+	// The operator's --run-env names are the operator's: a request may
+	// not set one, nor name the secret's variable after one (any case).
+	for _, n := range append(slices.Collect(maps.Keys(c.Env)), c.Name) {
+		for _, op := range t.runVars {
+			if n != "" && strings.EqualFold(n, op) {
+				return nil, &request.Error{Code: runs.CodeBadRequest, Text: "The variable " + n + " is set by this computer's administrator for every run, so a request can't set it."}
+			}
+		}
 	}
 	program, err := t.resolve(c.Argv[0], t.runPath, "")
 	if err != nil {
@@ -152,7 +167,7 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 	}
 	defer set.Clear()
 	armed = true
-	pr, o, ok := t.slots.armRun(t.h, rr, c.Argv[1:], runSecret{way: way, name: c.Name, value: v}, o)
+	pr, o, ok := t.slots.armRun(t.h, rr, c.Argv[1:], vars, runSecret{way: way, name: c.Name, value: v}, o)
 	if !ok {
 		return nil, t.refusal(o.Err)
 	}
@@ -161,9 +176,9 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 }
 
 // answer is a launched run's answer, or why it has none: a run that did
-// not start is refused; one whose end, or its folder's read, is not
-// confirmed, or whose folder became a link, is shown no output (fail
-// secure).
+// not start is refused; one whose end, its wait or its folder's read is
+// not confirmed, one stopped by the service's stop or the call's end, or
+// one whose folder became a link, is shown no output (fail secure).
 func (t *toolRuns) answer(o runOutcome) (*mcp.RunOutcome, error) {
 	switch {
 	case !o.Started:
@@ -178,9 +193,14 @@ func (t *toolRuns) answer(o runOutcome) (*mcp.RunOutcome, error) {
 		}
 		t.log.Warn("a run's end is not confirmed", "slot", o.Slot, "err", o.Err)
 		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunUnconfirmed}
-	case !o.LinkRead:
-		t.log.Warn("a run's working folder was not read after its end", "slot", o.Slot)
+	case !o.LinkRead || o.LinkErr != nil:
+		t.log.Warn("a run's working folder was not read after its end", "slot", o.Slot, "err", o.LinkErr)
 		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunUnconfirmed}
+	case o.WaitErr != nil:
+		t.log.Warn("a run's wait failed", "slot", o.Slot, "err", o.WaitErr)
+		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunUnconfirmed}
+	case o.Stopped:
+		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunStopped}
 	case o.BecameLink:
 		t.log.Warn("a run's working folder became a link", "slot", o.Slot)
 		return nil, &request.Error{Code: runs.CodeRunFailed, Text: runstart.TextBecameLink}
