@@ -384,6 +384,14 @@ var entryCheck = plainEntry
 // its other name may be a file that is not the run's) or one larger than
 // maxOverwrite is left as it is: nil, nothing written. A failed read of
 // what the entry is is an error: it may be a plain file.
+//
+// The overwrite is best effort, not an erasure: it replaces what the
+// file holds, but the disk may keep the old bytes elsewhere. An SSD
+// usually writes the zeros to new blocks and frees the old ones only
+// later. NTFS compression, Volume Shadow Copies, File History and
+// backups can keep earlier copies, and the file system's log or the
+// page file may hold parts of it. Only the file's own content is
+// overwritten.
 func overwriteOpen(h windows.Handle) error {
 	dir, err := entryCheck(h)
 	switch {
