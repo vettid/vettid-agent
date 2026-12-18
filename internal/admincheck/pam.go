@@ -241,13 +241,12 @@ func ParsePam(text string) ([]PamLine, error) {
 		// include's name included), the plain split does not. That
 		// matters only for the lines the walk reads, `auth`, `-auth` and
 		// @include lines, so only there is it not judged; the type field
-		// decides, and one that itself holds a `#` is not a known type.
-		// The lines of the other types are skipped below, whatever
-		// follows their type field.
+		// decides. A type field that itself holds a `#` is no known type,
+		// and is refused below. The lines of the other types are skipped
+		// below, whatever follows their type field.
 		if strings.Contains(l, "#") {
 			first := strings.ToLower(strings.FieldsFunc(l, func(r rune) bool { return r == ' ' || r == '\t' })[0])
-			if strings.Contains(first, "#") || strings.HasPrefix(first, "@include") ||
-				strings.TrimPrefix(first, "-") == "auth" {
+			if strings.HasPrefix(first, "@include") || strings.TrimPrefix(first, "-") == "auth" {
 				return nil, errPam
 			}
 		}
