@@ -13,7 +13,8 @@ package runhelper
 //	gate=<path>   a run waits, after the connector's go and before its last
 //	              check, by making <path>.at and waiting for <path>.go
 //	failkill      writes to cgroup.freeze and cgroup.kill fail
-//	failpids      and so does the kill of each process by pid
+//	failpids      and so do the kill of each process through its pidfd and the
+//	              cleaner's kill of the runner's processes
 //	gate2=<path>  a run waits, just before the loop that waits for its end,
 //	              by making <path>.at and waiting for <path>.go
 //	holdlast=<ms> the guard's lock is held for that long just before the last
@@ -68,7 +69,8 @@ func init() {
 				return nil
 			}
 		case "failpids":
-			cgSigkill = func(int) error { return unix.EPERM }
+			cgPidfdSend = func(int, unix.Signal) error { return unix.EPERM }
+			killPIDHook = func() error { return unix.EPERM }
 		case "gate2":
 			beforeRunning = func() {
 				_ = os.WriteFile(val+".at", nil, 0o600)

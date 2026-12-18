@@ -229,10 +229,18 @@ func (c *Cleaner) endProcesses() []string {
 	return nil
 }
 
+// killPIDHook is a test seam: a kill by the cleaner that fails (-tags runtest).
+var killPIDHook func() error
+
 // killPID sends SIGKILL to pid through a pidfd, after the pidfd is open
 // and the process behind it is confirmed to have the runner's uid: the
 // descriptor pins the process, so a recycled pid can't be hit.
 func killPID(pid int, uid uint32) error {
+	if killPIDHook != nil {
+		if err := killPIDHook(); err != nil {
+			return err
+		}
+	}
 	fd, err := unix.PidfdOpen(pid, 0)
 	if err != nil {
 		return err

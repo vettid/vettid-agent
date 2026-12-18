@@ -4,6 +4,7 @@ package runhelper
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -325,8 +326,13 @@ func TestVarlinkInfoReplyBound(t *testing.T) {
 		pad := n - len(head) - len(tail)
 		return []byte(head + strings.Repeat("a", pad) + tail + "\x00")
 	}
-	if ifs, _, err := varlinkInterfaces(serve("atbound", reply(maxInfoReply-1)), time.Second); err != nil || len(ifs) != 1 {
-		t.Errorf("a reply within the bound: %v %v", ifs, err)
+	// reply(n) is a frame of n bytes and its terminator. At the bound it is
+	// read; one byte over is no answer, though it ends and arrives whole.
+	if ifs, _, err := varlinkInterfaces(serve("atbound", reply(maxInfoReply)), time.Second); err != nil || len(ifs) != 1 {
+		t.Errorf("a frame at the bound: %v %v", ifs, err)
+	}
+	if _, _, err := varlinkInterfaces(serve("onebyteover", reply(maxInfoReply+1)), time.Second); err == nil {
+		t.Error("a frame one byte over the bound was read")
 	}
 	if _, _, err := varlinkInterfaces(serve("over", reply(maxInfoReply+8192)), time.Second); err == nil {
 		t.Error("a reply far over the bound was read")
@@ -361,5 +367,104 @@ func TestVarlinkInterfacesAsksTheSocketItOpened(t *testing.T) {
 	var st unix.Stat_t
 	if unix.Lstat(p, &st) != nil || id == identOf(&st) {
 		t.Errorf("the identity is the new file's")
+	}
+}
+
+// The second a socket has is for the connection and the reply together: a
+// reply that comes a byte at a time is cut at the one deadline.
+func TestVarlinkInfoHasOneDeadline(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "slow")
+	l := sockAt(t, p)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 256)
+				_, _ = c.Read(buf)
+				for i := 0; i < 30; i++ {
+					if _, err := c.Write([]byte(" ")); err != nil {
+						return
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}()
+		}
+	}()
+	t0 := time.Now()
+	if _, _, err := varlinkInterfaces(p, 300*time.Millisecond); err == nil {
+		t.Error("a reply that never ends was read")
+	}
+	if d := time.Since(t0); d > 700*time.Millisecond {
+		t.Errorf("took %v for a wait of 300ms", d)
+	}
+}
+
+// A folder that could not be listed whole gives no list: one made from part of
+// it would be taken for complete.
+func TestJudgeVarlinkRefusesAPartialWalk(t *testing.T) {
+	dir := t.TempDir()
+	fakeVarlink(t, filepath.Join(dir, "good"), infoGood)
+	if f, err := JudgeVarlink(dir, nil, time.Second); err != nil {
+		t.Fatalf("a whole folder: %+v %v", f, err)
+	}
+	old := maxWalkEntries
+	t.Cleanup(func() { maxWalkEntries = old })
+	maxWalkEntries = 0
+	if f, err := JudgeVarlink(dir, nil, time.Second); err == nil {
+		t.Errorf("a partial walk gave a list: %+v", f)
+	}
+	maxWalkEntries = old
+	deep := dir
+	for i := 0; i < maxWalkDepth+1; i++ {
+		deep = filepath.Join(deep, "d")
+	}
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := JudgeVarlink(dir, nil, time.Second); err == nil {
+		t.Error("a tree too deep gave a list")
+	}
+}
+
+// The connection's wait counts in the same second: a connect that is held up
+// (the socket's queue is full) and then goes through leaves only the rest of
+// the wait for the reply.
+func TestVarlinkInfoDeadlineCountsTheConnect(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "full")
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Close(fd) })
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: p}); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Listen(fd, 0); err != nil {
+		t.Fatal(err)
+	}
+	// One connection fills the queue; the next connect waits for room.
+	filler, err := net.Dial("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { filler.Close() })
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		if nfd, _, err := unix.Accept(fd); err == nil { // room for the next one
+			t.Cleanup(func() { unix.Close(nfd) })
+		}
+	}()
+	t0 := time.Now()
+	_, _, err = varlinkInterfaces(p, 400*time.Millisecond)
+	d := time.Since(t0)
+	if err == nil {
+		t.Error("a socket that never answered was read")
+	}
+	if d > 550*time.Millisecond {
+		t.Errorf("took %v for a wait of 400ms: the connect's wait was not counted", d)
 	}
 }

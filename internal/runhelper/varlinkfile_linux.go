@@ -203,12 +203,19 @@ func readVarlinkFileAt(p string, uid uint32, walk bool) (VarlinkFile, VarlinkSta
 // (chosen; not in the spec: the helper hides the first by its own rule, and
 // the second are what the hidden paths are replaced with). The install part
 // calls it with VarlinkSystemd; the root tests build their files with it.
-func JudgeVarlink(dir string, exempt []string, wait time.Duration) VarlinkFile {
+//
+// A folder that was not seen whole (a bound passed, a folder that can't be
+// read) is an error: a list made from part of it would be published as
+// complete.
+func JudgeVarlink(dir string, exempt []string, wait time.Duration) (VarlinkFile, error) {
 	if exempt == nil {
 		exempt = exemptSockets
 	}
 	f := VarlinkFile{V: 1, Kept: []VarlinkKept{}, Hidden: []VarlinkHidden{}}
-	_, socks, _ := walkSocketTree(dir)
+	_, socks, ok := walkSocketTree(dir)
+	if !ok {
+		return VarlinkFile{}, errIncompleteWalk
+	}
 	slices.Sort(socks)
 	for _, p := range socks {
 		if slices.Contains(exempt, p) || p == path.Join(dir, "private") || strings.HasPrefix(p, path.Join(dir, "inaccessible")+"/") || !listedPathOK(p) {
@@ -225,5 +232,7 @@ func JudgeVarlink(dir string, exempt []string, wait time.Duration) VarlinkFile {
 			f.Kept = append(f.Kept, VarlinkKept{Path: p, Interfaces: ifs})
 		}
 	}
-	return f
+	return f, nil
 }
+
+var errIncompleteWalk = errors.New("the sockets could not all be listed")

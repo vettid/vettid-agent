@@ -66,7 +66,11 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			l.Close()
 		}
 		if cg != nil {
-			if err := cg.Close(); err != nil {
+			if h.unkillable.Load() && h.hiddenCode() != "" {
+				// Not closed: its kill failed, and closing waits for it.
+				leftCg = cg
+				reasons = append(reasons, ReasonCgroup)
+			} else if err := cg.Close(); err != nil {
 				leftCg = cg
 				reasons = append(reasons, ReasonCgroup)
 			}
@@ -166,11 +170,10 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	go func() {
 		select {
 		case <-h.hidCh:
-			if c := hcg.Load(); c != nil {
-				_ = c.FreezeKill()
-			}
+			c := hcg.Load()
+			failed := c != nil && h.killFailed(c)
 			cancelRun()
-			if c := hcg.Load(); c != nil {
+			if c != nil && !failed {
 				h.verifyEnded(c)
 			}
 		case <-runDone:
@@ -184,8 +187,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			return false
 		}
 		if cg != nil {
-			_ = cg.FreezeKill()
-			h.verifyEnded(cg)
+			h.endAtOnce(cg)
 		}
 		return true
 	}
@@ -305,8 +307,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		if latched {
 			// Frozen and killed as any run is when something shows through,
 			// whether or not the helper's own flag is set yet.
-			_ = cg.FreezeKill()
-			h.verifyEnded(cg)
+			h.endAtOnce(cg)
 			failWith(CodeHiddenPath)
 		} else {
 			send(adminMessage("", res))
@@ -347,7 +348,7 @@ running:
 			// goes to the run before it is cleaned and `ended`.
 			hidCh = nil
 			ended = true
-			_ = cg.FreezeKill()
+			_ = h.killFailed(cg)
 			failWith(CodeHiddenPath)
 			// Not waited for the program's own end, which a kill that failed
 			// would never bring: the end below checks the cgroup.
@@ -380,14 +381,19 @@ running:
 	}
 	if ended {
 		// The run was ended at once: no outputs are collected.
-		if !waited {
+		// A run that could not be killed is not waited for, nor is its cgroup:
+		// the cleanup below ends what it can, and the helper exits with an
+		// error for the unit's stop to end the rest.
+		if !waited && !h.unkillable.Load() {
 			select {
 			case <-l.Done:
 				waited = true
 			case <-time.After(emptyWait):
 			}
 		}
-		h.verifyEnded(cg)
+		if !h.unkillable.Load() {
+			h.verifyEnded(cg)
+		}
 		send(Message{Type: TypeExited, Signal: "KILL"})
 		if kill != nil {
 			kill.Stop()
@@ -464,6 +470,26 @@ func endRunDir(c *Cleaner, rd *RunDir, made bool, between func()) (reasons []str
 		}
 	}
 	return reasons, left
+}
+
+// killFailed ends a run's cgroup at once and says whether even that failed
+// (cgroup.kill and the kill by pidfd both): the helper is then to exit with an
+// error, and the run's end skips every wait for what can't come.
+func (h *Helper) killFailed(cg *RunCgroup) bool {
+	if err := cg.FreezeKill(); err != nil {
+		h.cfg.Log.Warn("a run that was to end at once could not be killed", "code", CodeHiddenPath)
+		h.unkillable.Store(true)
+		return true
+	}
+	return false
+}
+
+// endAtOnce is killFailed and, when the kill worked, the check that the
+// cgroup is empty.
+func (h *Helper) endAtOnce(cg *RunCgroup) {
+	if !h.killFailed(cg) {
+		h.verifyEnded(cg)
+	}
 }
 
 // verifyEnded checks that a run that something showing through ended has no

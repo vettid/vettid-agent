@@ -19,7 +19,7 @@ import (
 // setupSeamed is setupHiddenHelper with seams in the unit's environment.
 func setupSeamed(t *testing.T, seams ...string) *hEnv {
 	t.Helper()
-	vf := machineFile()
+	vf := machineFile(t)
 	var hide []string
 	for _, h := range vf.Hidden {
 		hide = append(hide, h.Path)
@@ -59,16 +59,28 @@ func TestRootRunHelperHiddenKillFailsAndPidsEndTheRun(t *testing.T) {
 	})
 }
 
-// A run that can't be killed in either way is never shown to have ended: the
-// helper exits with an error, and the unit's stop ends what it could not.
+// A run that can't be killed (cgroup.kill, the kill through the pidfds, and
+// the cleaner's own kill all fail) is never shown to have ended: the run's
+// end does not wait for what can't come, the slot is told out of use, and the
+// helper exits with an error, so that the unit's stop ends what is left.
 func TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail(t *testing.T) {
 	h := setupSeamed(t, "failkill", "failpids")
 	done := holdRun(t, h, "VT_HOLD_SECS=50")
+	t0 := time.Now()
 	bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
+	var res []outcome
 	select {
-	case <-done:
+	case res = <-done:
 	case <-time.After(90 * time.Second):
 		t.Fatal("the run did not end")
+	}
+	// No ten-second wait for the program or the cgroup (the cleaner's own
+	// rounds are a few seconds).
+	if d := time.Since(t0); d > 9*time.Second {
+		t.Errorf("the run's end took %v", d)
+	}
+	if len(res) != 1 || !strings.Contains(res[0].Err, textShown) || res[0].Unclean == "" {
+		t.Errorf("the run: %+v", res)
 	}
 	waitFor(t, "the helper to say it stopped with an error", 30*time.Second, func() bool {
 		return strings.Contains(h.journal(), "the run helper stopped")

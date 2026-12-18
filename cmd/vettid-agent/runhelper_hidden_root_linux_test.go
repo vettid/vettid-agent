@@ -83,8 +83,11 @@ func (s *hiddenSock) remake(interfaces ...string) {
 
 // machineFile is the file install would write for this machine now: every
 // socket under /run/systemd judged, with the extra hidden ones of the test.
-func machineFile(extra ...string) runhelper.VarlinkFile {
-	f := runhelper.JudgeVarlink(runhelper.VarlinkSystemd, nil, time.Second)
+func machineFile(t *testing.T, extra ...string) runhelper.VarlinkFile {
+	f, err := runhelper.JudgeVarlink(runhelper.VarlinkSystemd, nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, p := range extra {
 		// On the hidden list, and no longer on the kept one.
 		f.Kept = slices.DeleteFunc(f.Kept, func(k runhelper.VarlinkKept) bool { return k.Path == p })
@@ -102,7 +105,7 @@ func machineFile(extra ...string) runhelper.VarlinkFile {
 // is then the file's.
 func setupHiddenHelper(t *testing.T, write bool, extra ...string) *hEnv {
 	t.Helper()
-	vf := machineFile(extra...)
+	vf := machineFile(t, extra...)
 	var hide []string
 	for _, h := range vf.Hidden {
 		hide = append(hide, h.Path)

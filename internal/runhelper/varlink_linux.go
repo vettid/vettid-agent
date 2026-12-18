@@ -58,12 +58,15 @@ func varlinkInterfaces(p string, wait time.Duration) ([]string, ident, error) {
 }
 
 func askInfo(path string, wait time.Duration) ([]string, error) {
-	c, err := net.DialTimeout("unix", path, wait)
+	// One deadline for the connection and the reply: the second a socket has
+	// (§8) is not given twice.
+	end := time.Now().Add(wait)
+	c, err := (&net.Dialer{Deadline: end}).Dial("unix", path)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(wait))
+	_ = c.SetDeadline(end)
 	if _, err := c.Write([]byte(`{"method":"org.varlink.service.GetInfo"}` + "\x00")); err != nil {
 		return nil, err
 	}
@@ -73,6 +76,11 @@ func askInfo(path string, wait time.Duration) ([]string, error) {
 		n, err := c.Read(tmp)
 		buf = append(buf, tmp[:n]...)
 		if i := bytes.IndexByte(buf, 0); i >= 0 {
+			// The frame is what comes before the terminator, whole or not in
+			// the one read: a reply over the bound is none, though it ends.
+			if i > maxInfoReply {
+				return nil, errNoAnswer
+			}
 			buf = buf[:i]
 			break
 		}

@@ -96,7 +96,6 @@ type RunCgroup struct {
 	procRoot string
 	pidfd    func(pid int) (int, error)
 	signal   func(pidfd int, sig unix.Signal) error
-	sigkill  func(pid int) error // SIGKILL by pid, the fallback when cgroup.kill fails
 }
 
 // NewRun makes <unit>/run-<slot> fresh, with the run's limits, and opens
@@ -147,8 +146,8 @@ func (r *RunCgroup) file(name string, flags int) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-// cgSigkill is SIGKILL to a process; a test build replaces it.
-var cgSigkill = func(pid int) error { return unix.Kill(pid, unix.SIGKILL) }
+// cgPidfdSend is pidfd_send_signal; a test build replaces it.
+var cgPidfdSend = func(fd int, sig unix.Signal) error { return unix.PidfdSendSignal(fd, sig, nil, 0) }
 
 // cgWriteHook is a test seam: a file write that fails (-tags runtest).
 var cgWriteHook func(name string) error
@@ -226,13 +225,23 @@ func (r *RunCgroup) FreezeKill() error {
 	return nil
 }
 
-// killProcs sends SIGKILL to every process in cgroup.procs, again until it
-// lists none (a process that forked meanwhile is found by the next round), for
-// a bounded time. It is an error when processes are left.
+// killProcs sends SIGKILL to every process in cgroup.procs, as Terminate
+// signals: through a pidfd opened for the pid and only after /proc shows the
+// process in this run's cgroup, never by a bare pid (AGENT-LINUX-RUNTIME
+// §9). It reads the list again until it is empty (a process that forked
+// meanwhile is found by the next round), for a bounded time. A pid that has
+// gone or is not in the run's cgroup is not signaled. It is an error when
+// processes are left.
 func (r *RunCgroup) killProcs() error {
-	sig := r.sigkill
-	if sig == nil {
-		sig = cgSigkill
+	open, send, proc := r.pidfd, r.signal, r.procRoot
+	if open == nil {
+		open = func(pid int) (int, error) { return unix.PidfdOpen(pid, 0) }
+	}
+	if send == nil {
+		send = cgPidfdSend
+	}
+	if proc == "" {
+		proc = "/proc"
 	}
 	var left int
 	for i := 0; i < 50; i++ {
@@ -250,9 +259,18 @@ func (r *RunCgroup) killProcs() error {
 			return nil
 		}
 		for _, s := range pids {
-			if pid, err := strconv.Atoi(s); err == nil && pid > 0 {
-				_ = sig(pid)
+			pid, err := strconv.Atoi(s)
+			if err != nil || pid <= 1 {
+				continue
 			}
+			fd, err := open(pid)
+			if err != nil {
+				continue
+			}
+			if cg, err := os.ReadFile(filepath.Join(proc, s, "cgroup")); err == nil && strings.Contains("\n"+string(cg), "\n0::"+r.rel+"\n") {
+				_ = send(fd, unix.SIGKILL)
+			}
+			unix.Close(fd)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -361,7 +379,7 @@ func (r *RunCgroup) Terminate() error {
 		open = func(pid int) (int, error) { return unix.PidfdOpen(pid, 0) }
 	}
 	if send == nil {
-		send = func(fd int, sig unix.Signal) error { return unix.PidfdSendSignal(fd, sig, nil, 0) }
+		send = cgPidfdSend
 	}
 	if proc == "" {
 		proc = "/proc"
