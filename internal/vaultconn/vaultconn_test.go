@@ -79,6 +79,7 @@ func (s *syncBuf) String() string {
 func TestMain(m *testing.M) {
 	retryBase, retryMax, statusRetryMax = 20*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond
 	pollBackoff = scaledPollBackoff
+	callHold = longWait / pollScale
 	os.Exit(m.Run())
 }
 

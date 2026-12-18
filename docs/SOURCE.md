@@ -8,8 +8,8 @@ tests passing (AGENT-PLAN §5, §10 risk 2).
 
 | Module | Version in `go.mod` | Commit | Date (UTC) |
 |---|---|---|---|
-| `github.com/vettid/vettid-vault` | `v0.0.0-20261202112952-361fd624b5d5` | `361fd624b5d5317a0758e9b479de60fc7739f7f7` (`main`, "AV13: client PairBundle starts a code pairing from the opened bundle", #348) | 2026-12-02 11:29:52 |
-| `github.com/vettid/vettid-relay` (the version vettid-vault requires; imported directly since A2.1) | `v0.0.0-20261125133615-bb59503ad73f` | `bb59503ad73f845e5f67b6ce6f2e3a8ef637ad68` (`main`, "Code claims (RELAY-PROTOCOL 0.14.1 §6.9.1)", #39) | 2026-11-25 13:36:15 |
+| `github.com/vettid/vettid-vault` | `v0.0.0-20261213235001-f26927b0752c` | `f26927b0752c4872571db071893f5aba46779af9` (`main`, "Vault: held answers: the bound judged when a wait wakes; a lock ends an idle wait (§10.4.1)", #379; since #109, for `client.PollBackoff`) | 2026-12-13 23:50:01 |
+| `github.com/vettid/vettid-relay` (imported directly since A2.1) | `v0.0.0-20261216153355-70b7b8697cdb` | `70b7b8697cdb2cc8465ec3116f17b45d3cf9f31e` (`main`, "relayclient: an error's Status is the HTTP response's, never the error body's", #43) | 2026-12-16 15:33:55 |
 
 Other direct dependencies are ordinary tagged releases chosen in the PR
 that adds them: `golang.org/x/crypto`, `x/sys`, `x/term`, `x/text`, and
@@ -76,11 +76,14 @@ and 2024-11-05.
   `main`; `client/`, `vms/paircode` and `vms/invite` are the same as at the
   head that was reviewed, `7df64e2`. The vectors used here, `pair-code.json`
   among them (used since A2.5 part 1), are unchanged (same sha256).
-- **vettid-relay `bb59503`** is not chosen here: it is the version
-  vettid-vault `a533ed5` and `361fd62` require in their own `go.mod` (the relay client
-  and token packages its `client` imports), and Go's minimal version
-  selection keeps it (`cc3ce89` before). It is recorded so that a relay
-  change reaching the connector is visible in review.
+- **vettid-relay `70b7b86`** is chosen here, ahead of the version
+  vettid-vault `f26927b` requires (`36c2b41`, which Go's minimal version
+  selection kept until then): with it a relay error's `Status` is the
+  HTTP response's, never one an error body claims, so the connector's
+  reading of a refusal (a `retry_after` on a 429 or 5xx) cannot be
+  turned by the body. Before, `bb59503` and `cc3ce89` were the versions
+  vettid-vault required. It is recorded so that a relay change reaching
+  the connector is visible in review.
 
 ## What is used
 

@@ -121,6 +121,10 @@ type Manager struct {
 	ended      bool
 	// allowedAfter: the vault's too_soon.
 	allowedAfter time.Time
+	// relayUntil: the relay asked this computer to wait before sending
+	// (a device.session.request answered with a vaultconn.RelayWait);
+	// none is sent before.
+	relayUntil time.Time
 	// sent: times of automatic requests in the last hour.
 	sent []time.Time
 	// held: the vault answered owner_check_required, or vault.status
@@ -655,6 +659,10 @@ func (m *Manager) Ensure(ctx context.Context) error {
 		e := quiet(ErrAccessRequested, m.allowedAfter, "your vault allows one request every 10 minutes")
 		m.mu.Unlock()
 		return e
+	case now.Before(m.relayUntil):
+		e := quiet(m.unreachable(), m.relayUntil, "the relay asked this computer to wait")
+		m.mu.Unlock()
+		return e
 	}
 	m.pruneSent(now)
 	if len(m.sent) >= MaxPerHour {
@@ -669,10 +677,20 @@ func (m *Manager) Ensure(ctx context.Context) error {
 	m.bg.Add(1)
 	go func() {
 		defer m.bg.Done()
-		f.err = m.request(context.WithoutCancel(ctx))
+		f.err = m.request(context.WithoutCancel(ctx), now)
 		close(f.done)
 	}()
 	return f.wait(ctx, m.unreachable)
+}
+
+// unsend takes back the request counted at sentAt (m.mu held).
+func (m *Manager) unsend(sentAt time.Time) {
+	for i, t := range m.sent {
+		if t.Equal(sentAt) {
+			m.sent = append(m.sent[:i], m.sent[i+1:]...)
+			return
+		}
+	}
 }
 
 func (m *Manager) pruneSent(now time.Time) {
@@ -683,8 +701,9 @@ func (m *Manager) pruneSent(now time.Time) {
 	m.sent = m.sent[i:]
 }
 
-// request sends device.session.request (Ensure set m.sending).
-func (m *Manager) request(ctx context.Context) error {
+// request sends device.session.request (Ensure set m.sending and
+// counted it in m.sent at sentAt).
+func (m *Manager) request(ctx context.Context, sentAt time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
 	body, _ := json.Marshal(map[string]int{"seconds": m.seconds})
@@ -695,6 +714,17 @@ func (m *Manager) request(ctx context.Context) error {
 	if err != nil {
 		if errors.Is(err, vaultconn.ErrRefused) {
 			return err
+		}
+		var rw *vaultconn.RelayWait
+		if errors.As(err, &rw) {
+			// Not sent: it reached neither the vault nor the phone, so
+			// it does not count against the six an hour, and none is
+			// sent before the relay's wait ends.
+			m.unsend(sentAt)
+			if until := m.now().Add(rw.Wait); until.After(m.relayUntil) {
+				m.relayUntil = until
+			}
+			return quiet(m.unreachable(), m.relayUntil, "the relay asked this computer to wait")
 		}
 		return m.unreachable()
 	}
