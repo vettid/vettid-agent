@@ -341,21 +341,23 @@ func decodeCheck(body []any) (CheckReply, error) {
 	return CheckReply{Authorized: auth, Challenge: chal, Temporary: det[tmpAuthKey] != ""}, nil
 }
 
-// implicit maps polkit's ImplicitAuthorization enum to its word; 0
-// (unknown) and anything past 6 are not allowed.
+// implicit maps polkit's ImplicitAuthorization enum (polkitimplicitauthorization.h:
+// NOT_AUTHORIZED 0, AUTHENTICATION_REQUIRED 1, ADMINISTRATOR_AUTHENTICATION_REQUIRED 2,
+// the two retained forms 3 and 4, AUTHORIZED 5) to its word; anything past
+// 5 is not allowed. (UNKNOWN, -1, can't come as a uint32.)
 func implicit(v uint32) (admincheck.Default, bool) {
 	switch v {
-	case 1:
+	case 0:
 		return admincheck.No, true
-	case 2:
+	case 1:
 		return admincheck.AuthSelf, true
-	case 3:
+	case 2:
 		return admincheck.AuthAdmin, true
-	case 4:
+	case 3:
 		return admincheck.AuthSelfKeep, true
-	case 5:
+	case 4:
 		return admincheck.AuthAdminKeep, true
-	case 6:
+	case 5:
 		return admincheck.Yes, true
 	}
 	return "", false

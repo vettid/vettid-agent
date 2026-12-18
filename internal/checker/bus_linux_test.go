@@ -108,13 +108,13 @@ type actRow struct {
 
 func goodActions() []actRow {
 	return []actRow{
-		{"org.example.a", "d", "m", "v", "u", "i", 3, 3, 3, map[string]string{
+		{"org.example.a", "d", "m", "v", "u", "i", 2, 2, 2, map[string]string{
 			"org.freedesktop.policykit.exec.path":  "/usr/bin/x",
 			"org.freedesktop.policykit.exec.argv1": "--y",
 			"org.freedesktop.policykit.imply":      "org.example.b  org.example.c",
 			"other":                                "z",
 		}},
-		{"org.example.b", "", "", "", "", "", 6, 6, 1, map[string]string{}},
+		{"org.example.b", "", "", "", "", "", 5, 5, 0, map[string]string{}},
 	}
 }
 
@@ -134,14 +134,14 @@ func TestDecodeActions(t *testing.T) {
 	for _, c := range []struct {
 		n    uint32
 		want admincheck.Default
-	}{{1, admincheck.No}, {2, admincheck.AuthSelf}, {3, admincheck.AuthAdmin}, {4, admincheck.AuthSelfKeep}, {5, admincheck.AuthAdminKeep}, {6, admincheck.Yes}} {
+	}{{0, admincheck.No}, {1, admincheck.AuthSelf}, {2, admincheck.AuthAdmin}, {3, admincheck.AuthSelfKeep}, {4, admincheck.AuthAdminKeep}, {5, admincheck.Yes}} {
 		if d, ok := implicit(c.n); !ok || d != c.want {
 			t.Errorf("%d: %v", c.n, d)
 		}
 	}
 	bad := map[string]func([]actRow) []any{
-		"unknown default 0":  func(r []actRow) []any { r[0].Any = 0; return []any{r} },
-		"unknown default 7":  func(r []actRow) []any { r[0].Active = 7; return []any{r} },
+		"unknown default 6":  func(r []actRow) []any { r[0].Any = 6; return []any{r} },
+		"unknown default 99": func(r []actRow) []any { r[0].Active = 99; return []any{r} },
 		"empty id":           func(r []actRow) []any { r[0].ID = ""; return []any{r} },
 		"duplicate id":       func(r []actRow) []any { r[1].ID = r[0].ID; return []any{r} },
 		"a long description": func(r []actRow) []any { r[0].Desc = strings.Repeat("d", MaxString+1); return []any{r} },
