@@ -665,6 +665,28 @@ func TestAChangeDuringTheQuestionsPastTheBudgetIsNotChecked(t *testing.T) {
 	}
 }
 
+// A pass whose questions ran out of the budget says so (checker:budget), even
+// when the inputs were read again afterward and differ, or could not be read
+// in the time left: "changed" is for inputs that changed while the budget
+// ended, not for a budget that ended.
+func TestBudgetEndedDuringTheQuestionsIsBudgetNotChanged(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Budget = DefaultBudget
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer {
+		e.rule("50-a.rules", "changed")
+		e.clock.ns += e.cfg.Budget
+		return Answer{Result: ResultNotChecked, NotChecked: []string{CodeBudget}}
+	})
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || !slices.Equal(r.NotChecked, []string{CodeBudget}) {
+		t.Errorf("%+v", r)
+	}
+}
+
 type fakePolkit struct {
 	pid   int
 	start int64

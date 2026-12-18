@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -229,7 +230,12 @@ func Run(c Config) {
 			ans = notChecked(CodeNoClock)
 			break
 		} else if now >= deadline {
-			ans = notChecked(CodeChanged)
+			// The budget ended during the questions: that is what the
+			// asker said, and what changed after it (or a digest that
+			// could not be read in the time left) does not replace it.
+			if !slices.Contains(ans.NotChecked, CodeBudget) {
+				ans = notChecked(CodeChanged)
+			}
 			break
 		}
 	}
