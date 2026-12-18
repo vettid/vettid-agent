@@ -42,8 +42,10 @@ import (
 
 // runsStartAfterApproval says a run the vault answers after its tool
 // call has ended is started (A3.8b part 4). Until it is true, no release
-// may carry the service's runs: the release workflow's draft job refuses
-// a version tag while this line reads false.
+// may carry the service's runs: scripts/check-release-guard (run by the
+// release workflow's draft job and by scripts/sign-release) refuses a
+// tag whose Windows build does not compile it as a constant that is
+// true.
 const runsStartAfterApproval = false
 
 // runAsker is the request client's run (request.Client.Run).

@@ -42,7 +42,10 @@
 #   --local DIR            only write, sign and check SHA256SUMS for the
 #                          vettid-agent-TAG-* files in DIR as TAG at
 #                          COMMIT (-c): no GitHub, no rebuild, no Apple
-#                          steps (the tests use it)
+#                          steps and none of the checks below. For the
+#                          tests only: it needs VETTID_SIGN_RELEASE_TEST=1
+#                          and an allowed signers file (-a) other than
+#                          this checkout's release/allowed_signers
 #
 # What a run does, stopping at the first failure:
 #   1. Checks the release key's public key is in the allowed signers file
@@ -57,6 +60,21 @@
 #      the runs API) for the push of the tag's commit, with no assets but
 #      the expected ones. A release already published is checked instead,
 #      with the asset list of the workflow's signature job, and left alone.
+#   3a. Checks the tag's source with this checkout's
+#      scripts/check-release-guard (not the tag's): its Windows build,
+#      made as build-release makes it with this checkout's toolchain,
+#      must compile runsStartAfterApproval as a constant that is true
+#      (A3.8b part 4), or nothing is signed. The source is the tree the
+#      release is built from, build-release's `git archive` of the tag,
+#      which must be the same as a checkout of it (no export-subst or
+#      export-ignore at work); both are written with this machine's git
+#      configuration off (no filter of its own runs on the tag), and only
+#      after every path is found printable ASCII and unique with case
+#      folded (a case-insensitive disk would merge two). And the
+#      files the release build reads from the tag (release_build_files:
+#      scripts/build-release, scripts/check-release-binaries and
+#      .github/workflows/release.yml) must be byte for byte this
+#      checkout's, so the release is built as the check builds.
 #   4. Downloads the draft's binaries and SHA256SUMS, checks their hashes,
 #      and rebuilds the tag on this machine with scripts/verify-reproducible
 #      -m (or takes --rebuilt): the rebuild must be byte-identical to the
@@ -190,6 +208,11 @@ sign_dir() {
 }
 
 if [ -n "$local_dir" ]; then
+  [ "${VETTID_SIGN_RELEASE_TEST:-}" = 1 ] || fail "--local is for the tests only (it skips every check): set VETTID_SIGN_RELEASE_TEST=1 there"
+  if [ -f "$allowed" ] && [ -f "$repo/release/allowed_signers" ] &&
+    [ "$(cd "$(dirname "$allowed")" && pwd -P)/$(basename "$allowed")" = "$(cd "$repo/release" && pwd -P)/allowed_signers" ]; then
+    fail "--local signs for the tests only: give a test allowed signers file (-a), not $allowed"
+  fi
   [[ "$commit_arg" =~ ^[0-9a-f]{40}$ ]] || fail "--local needs -c COMMIT (the full commit hash)"
   [ -d "$local_dir" ] || fail "$local_dir is not a directory"
   command -v ssh-keygen >/dev/null || fail "ssh-keygen not found (OpenSSH 8.2 or later)"
@@ -206,7 +229,7 @@ on_mac=0
 if [ "$no_macos" = 0 ] && [ "$on_mac" = 0 ]; then
   fail "the macOS app is built, signed and notarized on a Mac; on $(uname -s), pass --no-macos to publish this release without it"
 fi
-for t in git gh ssh-keygen; do
+for t in git gh ssh-keygen go tar diff; do
   command -v "$t" >/dev/null || fail "$t not found"
 done
 if [ "$no_macos" = 0 ]; then
@@ -329,6 +352,59 @@ read -r r_path r_event r_sha r_branch r_repo r_head_repo r_status r_concl run_ur
 [ "$r_status" = completed ] || fail "run $run_id has not finished ($r_status); run this again when it has"
 [ "$r_concl" = success ] || fail "run $run_id did not succeed ($r_concl)"
 log "draft made by run $run_id of .github/workflows/release.yml for the push of $tag at $commit"
+
+# The tag's source, checked with this checkout's scripts/check-release-guard
+# (main's), not the tag's: its Windows build must compile
+# runsStartAfterApproval as a constant that is true (A3.8b part 4). The
+# tree checked is the one build-release builds, its `git archive` of the
+# tag; it must also be the same as a checkout of the tag, so that no
+# export-subst or export-ignore changes it. Git runs here in a new
+# repository, with this machine's own configuration and attributes and
+# this checkout's off, so no filter of theirs (git-lfs, say) runs on the
+# tag's files.
+step "3a. the tag's runs start after an approval"
+# The files the release build reads from the tag: the workflow that runs
+# it, build-release and the binary check build-release calls. Tags are
+# cut from main, so each is byte for byte this checkout's; one that
+# differs could build with other flags or tags than the check below.
+release_build_files=(scripts/build-release scripts/check-release-binaries .github/workflows/release.yml)
+for f in "${release_build_files[@]}"; do
+  want_blob="$(git hash-object --no-filters -- "$repo/$f")" || fail "could not read this checkout's $f"
+  got_blob="$(git rev-parse --verify --quiet "$commit:$f")" || fail "$tag has no $f: it is not released"
+  [ "$got_blob" = "$want_blob" ] || fail "$tag's $f differs from this checkout's: the release would be built by other scripts than the ones the check builds as; tags are cut from main, so it is not released"
+done
+# Before anything is written: every path in the tag is printable ASCII
+# and no two are the same once case is folded, so a case-insensitive disk
+# (a Mac's, say) writes the same tree the release is built from on Linux.
+git ls-tree -r -t -z --name-only "$commit" >"$work/paths" || fail "could not list $tag's files ($commit)"
+# Counted, not sampled: a sample of the first byte that is not
+# printable reads as empty when that byte is a newline.
+bad_bytes="$(LC_ALL=C tr -d '\040-\176\000' <"$work/paths" | wc -c)" || fail "could not read $tag's file list"
+[ "$((bad_bytes))" -eq 0 ] || fail "$tag has a path that is not printable ASCII: it is not released"
+same="$(tr '\000' '\n' <"$work/paths" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sort | uniq -d | head -n 3)"
+[ -z "$same" ] || fail "$tag has paths that differ only in case ($same): it is not released"
+mkdir "$work/src" "$work/checkout"
+# Written from a new, empty repository that only borrows this one's
+# objects, so this checkout's .git/config and .git/info/attributes do
+# not apply either.
+objects="$(cd "$(git rev-parse --git-common-dir)/objects" && pwd -P)" || fail "could not find this checkout's objects"
+cleangit=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+  git -c core.autocrlf=false -c core.eol=lf -c core.attributesFile=/dev/null)
+"${cleangit[@]}" init -q --template= "$work/guard-repo" || fail "could not make a repository to read $tag's source in"
+mkdir -p "$work/guard-repo/.git/objects/info"
+printf '%s\n' "$objects" >"$work/guard-repo/.git/objects/info/alternates"
+cleangit+=(-C "$work/guard-repo")
+"${cleangit[@]}" archive --format=tar "$commit" | tar -x -C "$work/src" || fail "could not read $tag's source ($commit)"
+if ! GIT_INDEX_FILE="$work/guard-index" "${cleangit[@]}" read-tree "$commit" ||
+  ! GIT_INDEX_FILE="$work/guard-index" "${cleangit[@]}" checkout-index -a -f --prefix="$work/checkout/"; then
+  fail "could not check out $tag's source ($commit)"
+fi
+if ! diff -r "$work/src" "$work/checkout" >"$work/archive-diff" 2>&1; then
+  sed 's/^/  /' "$work/archive-diff" | head -n 20 >&2
+  fail "$tag's archive (what the release is built from) differs from a checkout of it: it is not released"
+fi
+"$repo/scripts/check-release-guard" "$work/src" || fail "$tag's Windows build does not start a run approved after its call ended (runsStartAfterApproval is not true): it is not released"
 
 repro=()
 while IFS= read -r a; do
