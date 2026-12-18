@@ -288,6 +288,22 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		end(false)
 		return
 	}
+	// One more check right before the program starts: between the first and
+	// this one come the launcher's start, its opening of the folder and the
+	// wait for the connector's go, up to a minute and a half, which only the
+	// watches would cover (AGENT-LINUX-CHECKER §8; chosen; not in the spec).
+	if res, refuse := h.lastCheck(); refuse {
+		if h.hiddenCode() == "" {
+			send(adminMessage("", res))
+			failWith(CodeMemberIsAdmin)
+		} else {
+			stopped()
+			failWith(CodeHiddenPath)
+		}
+		_ = l.Decide(false)
+		end(false)
+		return
+	}
 	if err := l.Decide(true); err != nil {
 		failWith(CodeRunFailed)
 		end(false)

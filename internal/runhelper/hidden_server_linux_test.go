@@ -238,3 +238,64 @@ func isTimeout(err error) bool {
 	ne, ok := err.(net.Error)
 	return ok && ne.Timeout()
 }
+
+// A check still in its administrator check when something shows through is
+// answered before the connection is closed.
+func TestHiddenConnectionWaitsForACheckInProgress(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	h, tr := hiddenHelper(t, false, func(uint32) AdminResult {
+		entered <- struct{}{}
+		<-release
+		return AdminResult{Result: AdminClear, Gen: 5}
+	})
+	c := serve(t, h)
+	id, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	sockAt(t, tr.cfg.Private).Close()
+	waitCode(t, h, HiddenShown)
+	_ = c.SetDeadline(time.Now().Add(400 * time.Millisecond))
+	if _, _, err := c.Read(); err == nil || !isTimeout(err) {
+		t.Fatalf("the connection was closed with a check in progress: %v", err)
+	}
+	close(release)
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	m, _, err := c.Read()
+	if err != nil || m.Type != TypeAdmin || m.Result != AdminNotChecked {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if _, _, err := c.Read(); err == nil {
+		t.Error("not closed after the answer")
+	}
+}
+
+// The answer a connection waits for is its own: another's, or a stray one,
+// does not close it before its first.
+func TestHiddenSettleIsPerConnection(t *testing.T) {
+	h, _ := hiddenHelper(t, true, nil)
+	c1 := serve(t, h)
+	id, _ := NewRunID()
+	_ = c1.Send(Message{Type: TypeCheck, Run: id})
+	if m, _, err := c1.Read(); err != nil || m.Type != TypeAdmin {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if _, _, err := c1.Read(); err == nil {
+		t.Fatal("the first was not closed")
+	}
+	h.answered() // a late answer of the first, after it
+	h.answered()
+	c2 := serve(t, h)
+	_ = c2.SetDeadline(time.Now().Add(400 * time.Millisecond))
+	if _, _, err := c2.Read(); err == nil || !isTimeout(err) {
+		t.Fatalf("the second was closed before its first answer: %v", err)
+	}
+	_ = c2.SetDeadline(time.Now().Add(10 * time.Second))
+	id2, _ := NewRunID()
+	_ = c2.Send(Message{Type: TypeCheck, Run: id2})
+	if m, _, err := c2.Read(); err != nil || m.Type != TypeAdmin {
+		t.Fatalf("%+v %v", m, err)
+	}
+}

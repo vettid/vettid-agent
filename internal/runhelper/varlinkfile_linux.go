@@ -13,7 +13,8 @@ package runhelper
 // Only these bytes are accepted: the keys in this order, no white space,
 // the paths clean, absolute and under /run/systemd, each list sorted by
 // path, no path twice and none of the four exempt ones, each kept socket's
-// interfaces sorted and all within the allowed five, each hidden socket's
+// interfaces sorted, all within the allowed five and including
+// org.varlink.service, each hidden socket's
 // reason one of the two words below. The helper reads the file once, at its
 // start: the unit's list was made from it, and a file written later (by
 // `install --upgrade`) is for the helper that the unit's next start gives.
@@ -124,7 +125,7 @@ func ParseVarlinkFile(b []byte) (VarlinkFile, error) {
 	}
 	var paths []string
 	for _, k := range f.Kept {
-		if !listedPathOK(k.Path) || len(k.Interfaces) > maxVarlinkInterfaces || !slices.IsSorted(k.Interfaces) {
+		if !listedPathOK(k.Path) || len(k.Interfaces) > maxVarlinkInterfaces || !slices.IsSorted(k.Interfaces) || !slices.Contains(k.Interfaces, "org.varlink.service") {
 			return VarlinkFile{}, errBadVarlinkFile
 		}
 		for i, in := range k.Interfaces {
@@ -213,7 +214,7 @@ func JudgeVarlink(dir string, exempt []string, wait time.Duration) VarlinkFile {
 		if slices.Contains(exempt, p) || p == path.Join(dir, "private") || strings.HasPrefix(p, path.Join(dir, "inaccessible")+"/") || !listedPathOK(p) {
 			continue
 		}
-		ifs, err := varlinkInterfaces(p, wait)
+		ifs, _, err := varlinkInterfaces(p, wait)
 		switch {
 		case err != nil:
 			f.Hidden = append(f.Hidden, VarlinkHidden{Path: p, Reason: VarlinkReasonNoAnswer})

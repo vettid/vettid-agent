@@ -4,6 +4,7 @@ package runhelper
 
 import (
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -129,7 +130,7 @@ const (
 func TestHiddenPathsAbsentOrEmptyNodesAreFine(t *testing.T) {
 	h := newHiddenTree(t)
 	g, fired := h.start()
-	if c := g.Check(); c != "" {
+	if c := g.Check(time.Time{}); c != "" {
 		t.Fatalf("absent paths: %q", c)
 	}
 	// A hidden path that is an empty node (the same device and inode: here
@@ -141,7 +142,7 @@ func TestHiddenPathsAbsentOrEmptyNodesAreFine(t *testing.T) {
 	g2 := NewHiddenGuard(h.cfg)
 	g2.Start(func(c string) { t.Errorf("fired %q", c) })
 	defer g2.Close()
-	if c := g2.Check(); c != "" {
+	if c := g2.Check(time.Time{}); c != "" {
 		t.Fatalf("empty nodes: %q", c)
 	}
 	expectQuiet(t, fired)
@@ -152,7 +153,7 @@ func TestHiddenPathWrongAtStartCountsAsChanged(t *testing.T) {
 	sockAt(t, h.cfg.Private).Close()
 	g, fired := h.start()
 	expectFired(t, fired, HiddenShown)
-	if c := g.Check(); c != HiddenShown {
+	if c := g.Check(time.Time{}); c != HiddenShown {
 		t.Errorf("a later check: %q", c)
 	}
 	expectQuiet(t, fired) // once
@@ -173,7 +174,7 @@ func TestHiddenPathMadeAgainIsSeenByTheWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	g, fired := h.start()
-	if c := g.Check(); c != "" {
+	if c := g.Check(time.Time{}); c != "" {
 		t.Fatal(c)
 	}
 	// The daemon unlinks its socket and binds a new one: what the node hid
@@ -184,7 +185,7 @@ func TestHiddenPathMadeAgainIsSeenByTheWatch(t *testing.T) {
 	expectQuiet(t, fired) // absent is no refusal
 	sockAt(t, h.cfg.Private).Close()
 	expectFired(t, fired, HiddenShown)
-	if c := g.Check(); c != HiddenShown {
+	if c := g.Check(time.Time{}); c != HiddenShown {
 		t.Errorf("after: %q", c)
 	}
 }
@@ -196,7 +197,7 @@ func TestHiddenTransientPathOnTheList(t *testing.T) {
 	h.cfg.State = VarlinkValid
 	g, fired := h.start()
 	for i := 0; i < 3; i++ {
-		if c := g.Check(); c != "" {
+		if c := g.Check(time.Time{}); c != "" {
 			t.Fatalf("absent: %q", c)
 		}
 	}
@@ -212,7 +213,7 @@ func TestHiddenMissingHoldingFolderIsWatchedThroughItsAncestor(t *testing.T) {
 	holder := filepath.Join(h.root, "run/gone/deeper")
 	h.cfg.Dbus = filepath.Join(holder, "dbus")
 	g, fired := h.start()
-	if c := g.Check(); c != "" {
+	if c := g.Check(time.Time{}); c != "" {
 		t.Fatal(c)
 	}
 	if err := os.MkdirAll(holder, 0o755); err != nil {
@@ -238,7 +239,7 @@ func TestHiddenHoldingFolderRemovedAndMadeAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	g, fired := h.start()
-	if c := g.Check(); c != "" {
+	if c := g.Check(time.Time{}); c != "" {
 		t.Fatal(c)
 	}
 	if err := os.RemoveAll(holder); err != nil {
@@ -261,36 +262,40 @@ func TestHiddenWatchThatCantBeAddedRefusesUntilWhole(t *testing.T) {
 	g.addWatch = func(int, string, uint32) (int, error) { return -1, unix.ENOSPC }
 	g.Start(func(c string) { t.Errorf("fired %q", c) })
 	defer g.Close()
-	if c := g.Check(); c != HiddenWatch {
+	if c := g.Check(time.Time{}); c != HiddenWatch {
 		t.Fatalf("no watch: %q", c)
 	}
-	if c := g.Check(); c != HiddenWatch {
+	if c := g.Check(time.Time{}); c != HiddenWatch {
 		t.Fatalf("still: %q", c)
 	}
 	g.mu.Lock()
 	g.addWatch = unix.InotifyAddWatch
 	g.mu.Unlock()
-	if c := g.Check(); c != "" {
+	if c := g.Check(time.Time{}); c != "" {
 		t.Fatalf("whole again: %q", c)
 	}
 }
 
-// A lost queue is recovered by checking everything: a socket made after
-// the queue was full is found all the same.
+// A lost queue is recovered by checking everything: with every other event
+// ignored, the queue's overflow alone brings the check, which finds a socket
+// made after the queue was full (its own event lost).
 func TestHiddenQueueOverflowIsRecoveredByAFullCheck(t *testing.T) {
 	if testing.Short() {
 		t.Skip("makes the kernel's queue overflow")
 	}
+	old := eventRelevant
+	eventRelevant = func(m uint32) bool { return m&unix.IN_Q_OVERFLOW != 0 }
+	t.Cleanup(func() { eventRelevant = old })
 	h := newHiddenTree(t)
 	g, fired := h.start()
-	if c := g.Check(); c != "" {
+	if c := g.Check(time.Time{}); c != "" {
 		t.Fatal(c)
 	}
 	// The loop is held where it would read the events.
 	g.mu.Lock()
 	dir := h.sys("resolve")
 	for i := 0; i < 17000; i++ {
-		f, err := os.Create(filepath.Join(dir, "f"+strings.Repeat("x", 3)+string(rune('a'+i%26))+itoa(i)))
+		f, err := os.Create(filepath.Join(dir, "f"+itoa(i)))
 		if err != nil {
 			g.mu.Unlock()
 			t.Fatal(err)
@@ -322,7 +327,7 @@ func TestHiddenSocketsOnNeitherListAreJudged(t *testing.T) {
 	h := newHiddenTree(t)
 	listed := h.sys("resolve/io.systemd.Resolve")
 	exempt := h.sys("notify")
-	h.cfg.File = VarlinkFile{V: 1, Kept: []VarlinkKept{{Path: listed, Interfaces: []string{"io.systemd"}}}}
+	h.cfg.File = VarlinkFile{V: 1, Kept: []VarlinkKept{{Path: listed, Interfaces: []string{"io.systemd", "org.varlink.service"}}}}
 	h.cfg.State = VarlinkValid
 	listedAsked := fakeVarlink(t, listed, infoBad) // listed: never asked
 	exemptAsked := fakeVarlink(t, exempt, infoBad) // exempt: never asked
@@ -330,7 +335,7 @@ func TestHiddenSocketsOnNeitherListAreJudged(t *testing.T) {
 	goodAsked := fakeVarlink(t, good, infoGood)
 	g, fired := h.start()
 	for i := 0; i < 3; i++ {
-		if c := g.Check(); c != "" {
+		if c := g.Check(time.Time{}); c != "" {
 			t.Fatalf("check %d: %q", i, c)
 		}
 	}
@@ -345,7 +350,7 @@ func TestHiddenSocketsOnNeitherListAreJudged(t *testing.T) {
 	// judged on the event.
 	fakeVarlink(t, h.sys("resolve/new-bad"), infoBad)
 	expectFired(t, fired, HiddenNewSock)
-	if c := g.Check(); c != HiddenNewSock {
+	if c := g.Check(time.Time{}); c != HiddenNewSock {
 		t.Errorf("after: %q", c)
 	}
 }
@@ -367,7 +372,7 @@ func TestHiddenSocketAtARunStartIsJudgedAndRefused(t *testing.T) {
 	h.cfg.State = VarlinkValid
 	h.cfg.File = VarlinkFile{V: 1}
 	g, fired := h.start()
-	if c := g.Check(); c != "" {
+	if c := g.Check(time.Time{}); c != "" {
 		t.Fatal(c)
 	}
 	// Made after the check and before the event is read (the watch is held
@@ -375,7 +380,7 @@ func TestHiddenSocketAtARunStartIsJudgedAndRefused(t *testing.T) {
 	g.mu.Lock()
 	fakeVarlink(t, h.sys("later"), infoBad)
 	g.mu.Unlock()
-	if c := g.Check(); c != HiddenNewSock {
+	if c := g.Check(time.Time{}); c != HiddenNewSock {
 		t.Errorf("the run start's check: %q", c)
 	}
 	expectFired(t, fired, HiddenNewSock)
@@ -387,7 +392,7 @@ func TestHiddenNoFileMeansNoJudging(t *testing.T) {
 	h := newHiddenTree(t)
 	asked := fakeVarlink(t, h.sys("resolve/whatever"), infoBad)
 	g, fired := h.start()
-	if c := g.Check(); c != "" {
+	if c := g.Check(time.Time{}); c != "" {
 		t.Fatalf("no file: %q", c)
 	}
 	if asked.Load() != 0 {
@@ -404,7 +409,7 @@ func TestHiddenBadFileRefuses(t *testing.T) {
 	h := newHiddenTree(t)
 	h.cfg.State = VarlinkBad
 	g, fired := h.start()
-	if c := g.Check(); c != HiddenFile {
+	if c := g.Check(time.Time{}); c != HiddenFile {
 		t.Fatalf("%q", c)
 	}
 	expectQuiet(t, fired)
@@ -418,7 +423,7 @@ func TestHiddenJudgingBudgetEndsAsNotChecked(t *testing.T) {
 	h.cfg.Budget = 100 * time.Millisecond
 	fakeVarlink(t, h.sys("quiet"), "")
 	g, fired := h.start()
-	if c := g.Check(); c != HiddenBudget {
+	if c := g.Check(time.Time{}); c != HiddenBudget {
 		t.Fatalf("%q", c)
 	}
 	expectQuiet(t, fired) // not hidden: it was not judged
@@ -435,3 +440,228 @@ func TestHiddenLinkAtAHiddenPathIsChanged(t *testing.T) {
 }
 
 var _ = io.Discard
+
+// The watches are limited: more folders than maxWatchDirs, or deeper than
+// maxWalkDepth, are not watched whole, so runs are refused as not checked
+// (without anything having shown through).
+func TestHiddenTooManyFoldersOrTooDeepRefuse(t *testing.T) {
+	t.Run("too many folders", func(t *testing.T) {
+		h := newHiddenTree(t)
+		for i := 0; i <= maxWatchDirs; i++ {
+			if err := os.MkdirAll(h.sys("many/d"+itoa(i)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		g, fired := h.start()
+		if c := g.Check(time.Time{}); c != HiddenWatch {
+			t.Fatalf("%q", c)
+		}
+		expectQuiet(t, fired)
+	})
+	t.Run("one folder fewer is whole", func(t *testing.T) {
+		h := newHiddenTree(t)
+		// The tree has the folder itself, inaccessible and its dir, journal
+		// and resolve: 5, and many/ makes 6.
+		n := maxWatchDirs - 6
+		for i := 0; i < n; i++ {
+			if err := os.MkdirAll(h.sys("many/d"+itoa(i)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		g, _ := h.start()
+		if c := g.Check(time.Time{}); c != "" {
+			t.Fatalf("%q", c)
+		}
+	})
+	t.Run("too deep", func(t *testing.T) {
+		h := newHiddenTree(t)
+		deep := h.sys("")
+		for i := 0; i < maxWalkDepth+2; i++ {
+			deep = filepath.Join(deep, "x")
+		}
+		if err := os.MkdirAll(deep, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		g, fired := h.start()
+		if c := g.Check(time.Time{}); c != HiddenWatch {
+			t.Fatalf("%q", c)
+		}
+		expectQuiet(t, fired)
+	})
+}
+
+// A folder that can't be read (other than one that is gone) is not seen, so
+// not checked.
+func TestHiddenUnreadableFolderIsNotChecked(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads any folder")
+	}
+	h := newHiddenTree(t)
+	locked := h.sys("locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	g, _ := h.start()
+	if c := g.Check(time.Time{}); c != HiddenWatch {
+		t.Fatalf("%q", c)
+	}
+}
+
+// A folder made inside a new one between the walk and the watch is found by
+// walking again.
+func TestHiddenFolderMadeWhileTheWatchesAreAddedIsWatched(t *testing.T) {
+	h := newHiddenTree(t)
+	newdir := h.sys("newdir")
+	if err := os.Mkdir(newdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g := NewHiddenGuard(h.cfg)
+	made := false
+	g.addWatch = func(fd int, p string, mask uint32) (int, error) {
+		if p == newdir && !made {
+			made = true
+			if err := os.Mkdir(filepath.Join(newdir, "sub"), 0o755); err != nil {
+				t.Error(err)
+			}
+		}
+		return unix.InotifyAddWatch(fd, p, mask)
+	}
+	g.Start(func(string) {})
+	defer g.Close()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	found := false
+	for _, p := range g.wds {
+		if p == filepath.Join(newdir, "sub") {
+			found = true
+		}
+	}
+	if !found || !g.whole {
+		t.Errorf("sub is not watched (whole=%v): %v", g.whole, g.wds)
+	}
+}
+
+// The wait for the guard's lock and the judging are counted in the
+// deadline Check is given.
+func TestHiddenCheckKeepsToItsDeadline(t *testing.T) {
+	t.Run("the lock", func(t *testing.T) {
+		h := newHiddenTree(t)
+		g, _ := h.start()
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		t0 := time.Now()
+		if c := g.Check(time.Now().Add(200 * time.Millisecond)); c != HiddenBudget {
+			t.Errorf("%q", c)
+		}
+		if d := time.Since(t0); d > time.Second {
+			t.Errorf("took %v", d)
+		}
+	})
+	t.Run("the judging", func(t *testing.T) {
+		h := newHiddenTree(t)
+		h.cfg.State, h.cfg.File = VarlinkValid, VarlinkFile{V: 1}
+		h.cfg.InfoWait = 5 * time.Second
+		g, fired := h.start()
+		fakeVarlink(t, h.sys("quiet"), "")
+		t0 := time.Now()
+		c := g.Check(time.Now().Add(300 * time.Millisecond))
+		if d := time.Since(t0); d > 2*time.Second {
+			t.Errorf("took %v", d)
+		}
+		if c != HiddenBudget {
+			t.Errorf("%q", c)
+		}
+		select {
+		case c := <-fired:
+			// The event may have started its own judging, which has the
+			// whole budget; only the check's bound is tested here.
+			_ = c
+		default:
+		}
+	})
+}
+
+// The helper asks the guard and the administrator check at once.
+func TestHiddenGuardAndAdminCheckAreAskedTogether(t *testing.T) {
+	tr := newHiddenTree(t)
+	tr.cfg.State, tr.cfg.File, tr.cfg.InfoWait = VarlinkValid, VarlinkFile{V: 1}, 400*time.Millisecond
+	ask := func(uint32) AdminResult {
+		time.Sleep(400 * time.Millisecond)
+		return AdminResult{Result: AdminClear, Gen: 1}
+	}
+	g := NewHiddenGuard(tr.cfg)
+	h := New(Config{Cleaners: [2]*Cleaner{testCleaner(t, uint32(os.Getuid())), testCleaner(t, uint32(os.Getuid()))},
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Admin: ask, Hidden: g})
+	defer h.Close()
+	fakeVarlink(t, tr.sys("quiet"), "")
+	g.mu.Lock()
+	delete(g.judged, tr.sys("quiet"))
+	g.mu.Unlock()
+	t0 := time.Now()
+	h.admin(false)
+	if d := time.Since(t0); d > 750*time.Millisecond {
+		t.Errorf("one after the other: %v", d)
+	}
+}
+
+// Just before a program starts the check is made again, whatever the
+// watches say: here the loop is stopped, so only the check finds it.
+func TestHiddenLastCheckFindsWhatNoEventDid(t *testing.T) {
+	tr := newHiddenTree(t)
+	tr.cfg.State, tr.cfg.File = VarlinkValid, VarlinkFile{V: 1}
+	g := NewHiddenGuard(tr.cfg)
+	h := New(Config{Cleaners: [2]*Cleaner{testCleaner(t, uint32(os.Getuid())), testCleaner(t, uint32(os.Getuid()))},
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Admin: func(uint32) AdminResult { return AdminResult{Result: AdminClear, Gen: 1} }, Hidden: g})
+	defer h.Close()
+	if _, refuse := h.lastCheck(); refuse {
+		t.Fatal("refused with nothing wrong")
+	}
+	g.Close() // no events from here
+	fakeVarlink(t, tr.sys("new"), infoBad)
+	res, refuse := h.lastCheck()
+	if !refuse || res.Result != AdminNotChecked || h.hiddenCode() != HiddenNewSock {
+		t.Errorf("%+v %v %q", res, refuse, h.hiddenCode())
+	}
+}
+
+// What a socket serves: nothing, or no org.varlink.service, is no answer; a
+// link is not followed.
+func TestVarlinkInterfacesRefusesWhatIsNotASocketOrAnswers(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good")
+	fakeVarlink(t, good, infoGood)
+	ifs, id, err := varlinkInterfaces(good, time.Second)
+	var st unix.Stat_t
+	if err != nil || len(ifs) != 4 || unix.Lstat(good, &st) != nil || id != identOf(&st) {
+		t.Fatalf("%v %v %v", ifs, id, err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := varlinkInterfaces(link, time.Second); err == nil {
+		t.Error("a link was followed")
+	}
+	plain := filepath.Join(dir, "plain")
+	if err := os.WriteFile(plain, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := varlinkInterfaces(plain, time.Second); err == nil {
+		t.Error("a file was asked")
+	}
+	for name, reply := range map[string]string{
+		"empty": `{"parameters":{"interfaces":[]}}`, "no org.varlink.service": `{"parameters":{"interfaces":["io.systemd"]}}`,
+		"an error": `{"error":"org.varlink.service.Nope"}`, "no parameters": `{}`,
+	} {
+		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "_"))
+		fakeVarlink(t, p, reply)
+		if _, _, err := varlinkInterfaces(p, time.Second); err == nil {
+			t.Errorf("%s was an answer", name)
+		}
+	}
+}

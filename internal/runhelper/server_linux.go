@@ -115,12 +115,15 @@ type Helper struct {
 	// What showed through (AGENT-LINUX-CHECKER §8): hid is its code, set
 	// once, with hidCh closed at the same time; the runs that were going
 	// when it was set are counted in live, which the connection waits for
-	// before it closes. settle is told when a request has been answered
-	// since (see serveConn).
-	hid    string
-	hidCh  chan struct{}
-	live   sync.WaitGroup
-	settle chan struct{}
+	// before it closes. settle is the open connection's: told when a request
+	// has been answered since (see serveConn). pending counts the requests
+	// accepted and not yet answered to the end (a run's `ended`, a check's
+	// answer), which the connection waits for as well.
+	hid     string
+	hidCh   chan struct{}
+	live    sync.WaitGroup
+	settle  chan struct{}
+	pending atomic.Int32
 }
 
 // adminMessage is the `admin` message for a result: every result carries
@@ -136,7 +139,7 @@ func adminMessage(run string, res AdminResult) Message {
 // New makes a helper. Call StartCleanup before Serve.
 func New(cfg Config) *Helper {
 	cfg.defaults()
-	h := &Helper{cfg: cfg, hidCh: make(chan struct{}), settle: make(chan struct{}, 1)}
+	h := &Helper{cfg: cfg, hidCh: make(chan struct{})}
 	if cfg.Hidden != nil {
 		cfg.Hidden.Start(h.onHidden)
 	}
@@ -189,7 +192,9 @@ func (h *Helper) enter() bool {
 // answered tells the connection that a request has been answered, once
 // something showed through.
 func (h *Helper) answered() {
-	if h.hiddenCode() == "" {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hid == "" || h.settle == nil {
 		return
 	}
 	select {
@@ -198,20 +203,45 @@ func (h *Helper) answered() {
 	}
 }
 
+// lastCheck is the hidden-path check once more, just before a run's program
+// starts: when it finds something, or the helper has latched, the run's
+// answer is the administrator check's with the code merged. refuse is false
+// when the check is whole and nothing shows through.
+func (h *Helper) lastCheck() (res AdminResult, refuse bool) {
+	g := h.cfg.Hidden
+	if g == nil {
+		return res, false
+	}
+	if g.Check(time.Now().Add(admincheck.Overall)) == "" && h.hiddenCode() == "" {
+		return res, false
+	}
+	res = h.admin(false)
+	return res, res.Result != AdminClear
+}
+
 // admin is the administrator check of a run start or a proxy opening with
 // the hidden-path check before it (§8): a path that shows through, or a
 // check that could not be made, refuses as "not checked" with its own
 // reason, unless the check itself found the member an administrator.
 func (h *Helper) admin(proxy bool) AdminResult {
-	code := ""
-	if h.cfg.Hidden != nil {
-		code = h.cfg.Hidden.Check()
+	// The two are asked at once, so the hidden-path check's wait and
+	// judging are counted in the helper's 10 s bound (§8) with the check's
+	// own (admincheck.Overall), not after it: with the checker's wait the
+	// whole stays within the connector's.
+	var found chan string
+	if g := h.cfg.Hidden; g != nil {
+		found = make(chan string, 1)
+		go func() { found <- g.Check(time.Now().Add(admincheck.Overall)) }()
 	}
 	ask := h.cfg.Admin
 	if proxy && h.cfg.AdminProxy != nil {
 		ask = h.cfg.AdminProxy
 	}
 	res := ask(h.cfg.Svc.MemberUID)
+	code := ""
+	if found != nil {
+		code = <-found
+	}
 	if code == "" {
 		code = h.hiddenCode()
 	}
@@ -501,7 +531,11 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 	// connection that was opened after it showed through is closed only
 	// after one request has been answered, as "not checked", since its
 	// caller is on its way with one (chosen; not in the spec).
-	late := h.hiddenCode() != ""
+	h.mu.Lock()
+	late := h.hid != ""
+	settle := make(chan struct{}, 1) // this connection's own: an answer of another one's is not its
+	h.settle = settle
+	h.mu.Unlock()
 	go func() {
 		select {
 		case <-h.hidCh:
@@ -510,10 +544,15 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 		}
 		if late {
 			select {
-			case <-h.settle:
+			case <-settle:
 			case <-ctx.Done():
 				return
 			}
+		}
+		// What is still being answered is answered first: a check or a start
+		// in its administrator check, as well as the runs going.
+		for h.pending.Load() > 0 && ctx.Err() == nil {
+			time.Sleep(5 * time.Millisecond)
 		}
 		h.live.Wait()
 		cancel()
@@ -614,9 +653,11 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 					used.finish(rs.run)
 				})
 			}
+			h.pending.Add(1)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer h.pending.Add(-1)
 				h.runOne(ctx, conn, rs)
 				rs.retire()
 				rs.files = nil
@@ -654,9 +695,11 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			}
 			used.begin(m.Run)
 			outstanding.Add(1)
+			h.pending.Add(1)
 			wg.Add(1)
 			go func(run string) {
 				defer wg.Done()
+				defer h.pending.Add(-1)
 				res := h.admin(true)
 				// Finished before the answer is sent, so a check asked
 				// for on the answer finds the count and the window as

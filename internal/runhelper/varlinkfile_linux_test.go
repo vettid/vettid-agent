@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -281,7 +282,7 @@ func TestVarlinkFileStateDecidesTheJudging(t *testing.T) {
 			g := NewHiddenGuard(h.cfg)
 			g.Start(func(string) {})
 			defer g.Close()
-			if got := g.Check(); got != tc.want {
+			if got := g.Check(time.Time{}); got != tc.want {
 				t.Errorf("%q, want %q", got, tc.want)
 			}
 		})

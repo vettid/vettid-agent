@@ -169,6 +169,19 @@ func (h *hEnv) runProcs() int {
 	return n
 }
 
+// hiddenAgain holds a run so the helper is up, and checks that the path
+// is the empty node in its view: the fresh helper hides it again.
+func (h *hEnv) hiddenAgain(t *testing.T, p string) {
+	t.Helper()
+	done := holdRun(t, h)
+	defer func() { <-done }()
+	pid := strconv.Itoa(h.mainPID())
+	var st, node syscallStat
+	if !st.read("/proc/"+pid+"/root"+p) || !node.read("/proc/"+pid+"/root/run/systemd/inaccessible/sock") || st != node {
+		t.Errorf("%s is not hidden again in the fresh helper", p)
+	}
+}
+
 // helperExitedClean waits for the helper's service to be inactive and says
 // that it ended with status 0 and Result=success.
 func (h *hEnv) helperExitedClean(t *testing.T) {
@@ -320,6 +333,7 @@ func TestRootRunHelperHiddenDaemonReexec(t *testing.T) {
 		if r := h.connector("steps", "VT_STEPS=whoami"); len(r) != 1 || r[0].Err != "" {
 			t.Errorf("the next start: %+v", r)
 		}
+		h.hiddenAgain(t, "/run/systemd/private")
 	case <-time.After(20 * time.Second):
 		t.Fatal("no end")
 	}
@@ -353,6 +367,7 @@ func TestRootRunHelperHiddenResolvedRestart(t *testing.T) {
 		if r := h.connector("steps", "VT_STEPS=whoami"); len(r) != 1 || r[0].Err != "" {
 			t.Errorf("the next start: %+v", r)
 		}
+		h.hiddenAgain(t, sock)
 	case <-time.After(3 * time.Second):
 		var st, node syscallStat
 		if !st.read("/proc/"+strconv.Itoa(pid)+"/root"+sock) || !node.read("/proc/"+strconv.Itoa(pid)+"/root/run/systemd/inaccessible/sock") || st != node {
@@ -382,7 +397,7 @@ func TestRootRunHelperHiddenNewSocketJudgedOnTheEvent(t *testing.T) {
 // and the helper exits each time without failing (§9).
 func TestRootRunHelperHiddenNewSocketAtTheRunStart(t *testing.T) {
 	h := setupHiddenHelper(t, true)
-	bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
+	bad := bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
 	for i := 0; i < 3; i++ {
 		res := h.connector("steps", "VT_STEPS=whoami")
 		if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, textUpgrade) {
@@ -390,11 +405,15 @@ func TestRootRunHelperHiddenNewSocketAtTheRunStart(t *testing.T) {
 		}
 		h.helperExitedClean(t)
 	}
-	// A socket that answers with the allowed interfaces is kept, and one
-	// that is not asked again: with the bad one gone, the run is served.
 	out, _ := exec.Command("systemctl", "show", "--property=Result", h.hService, h.hSocket).Output()
 	if strings.Contains(string(out), "limit") {
 		t.Errorf("the helper's units hit their start limit: %s", out)
+	}
+	// With the bad one gone, the run is served by the next helper.
+	bad.l.Close()
+	_ = os.Remove(bad.path)
+	if res := h.connector("steps", "VT_STEPS=whoami"); len(res) != 1 || res[0].Err != "" || !res[0].Started {
+		t.Errorf("after the socket is gone: %+v", res)
 	}
 }
 

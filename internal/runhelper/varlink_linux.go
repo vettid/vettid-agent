@@ -12,7 +12,10 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strconv"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // infoWait is the time a socket has to answer GetInfo (§8: 1 second).
@@ -23,10 +26,33 @@ const maxInfoReply = 64 << 10
 
 var errNoAnswer = errors.New("the socket did not answer GetInfo")
 
-// varlinkInterfaces asks the socket at path what it serves. An error is a
-// socket that can't answer: a connection that fails, a reply that is late,
-// too long, an error, or not what GetInfo says.
-func varlinkInterfaces(path string, wait time.Duration) ([]string, error) {
+// varlinkInterfaces asks the socket at path what it serves. The socket is
+// opened once, by its name without following a link (O_PATH), and judged
+// and connected to through that descriptor, so a link or a rename put in
+// its place meanwhile can't redirect the connection; the identity returned
+// is that of the file asked. An error is a socket that can't answer: not
+// a socket, a connection that fails, a reply that is late, too long, an
+// error, not what GetInfo says, or one that does not serve
+// org.varlink.service.
+func varlinkInterfaces(p string, wait time.Duration) ([]string, ident, error) {
+	fd, err := unix.Open(p, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, ident{}, err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, ident{}, err
+	}
+	id := identOf(&st)
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return nil, id, errNoAnswer
+	}
+	ifs, err := askInfo("/proc/self/fd/"+strconv.Itoa(fd), wait)
+	return ifs, id, err
+}
+
+func askInfo(path string, wait time.Duration) ([]string, error) {
 	c, err := net.DialTimeout("unix", path, wait)
 	if err != nil {
 		return nil, err
@@ -57,6 +83,9 @@ func varlinkInterfaces(path string, wait time.Duration) ([]string, error) {
 	}
 	if err := json.Unmarshal(buf, &r); err != nil || r.Error != "" || r.Parameters == nil {
 		return nil, errNoAnswer
+	}
+	if !slices.Contains(r.Parameters.Interfaces, "org.varlink.service") {
+		return nil, errNoAnswer // every Varlink service serves it; an empty list is no answer
 	}
 	return r.Parameters.Interfaces, nil
 }

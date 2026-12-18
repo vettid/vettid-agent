@@ -456,7 +456,8 @@ func (lr *linuxRuns) signalChecked() {
 // no-bus checks' own bound, the helper's wait for the checker's result
 // (AGENT-LINUX-CHECKER §4), and a margin of 5 s for the folder walks, the
 // polling and the connection (chosen; not in the spec). It is the only
-// connector wait on an admin answer.
+// connector wait on an admin answer. The helper's hidden-path check runs
+// beside the no-bus checks, in the same bound.
 const adminWait = admincheck.Overall + runhelper.ResultWait + 5*time.Second
 
 // checkConv is the conversation of one `check`.
@@ -812,6 +813,22 @@ func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) (o r
 		req.SecretFile, req.Secret = true, sec
 	}
 	run, err := cl.Start(req)
+	if err != nil {
+		// A helper that has ended its runs for a hidden path closes its
+		// connection a moment after `ended`, while the connection still reads
+		// as open here: once it is known to be closed, the request goes to a
+		// fresh helper, once (AGENT-LINUX-CHECKER §8; chosen; not in the
+		// spec).
+		for i := 0; i < 100 && cl.Alive(); i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !cl.Alive() {
+			if cl2, epoch2, err2 := lr.helperEpoch(ctx); err2 == nil {
+				cl, o.epoch = cl2, epoch2
+				run, err = cl.Start(req)
+			}
+		}
+	}
 	if err != nil {
 		o.Err = fmt.Errorf("the request could not be sent to the run helper: %w", err)
 		return o

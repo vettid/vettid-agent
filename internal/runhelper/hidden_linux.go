@@ -44,6 +44,7 @@ const (
 // The limits of the walk and of the judging (chosen; not in the spec).
 const (
 	maxWatchDirs   = 512    // folders under /run/systemd that are watched
+	maxRearmRounds = 5      // walks after the first, to find folders made meanwhile
 	maxWalkDepth   = 6      // how deep under /run/systemd the walk goes
 	maxWalkEntries = 200000 // entries looked at in one walk
 	judgeParallel  = 8      // GetInfo questions at once
@@ -183,7 +184,7 @@ func (g *HiddenGuard) Start(onHidden func(code string)) {
 		g.wake = [2]int{-1, -1}
 	}
 	g.done = make(chan struct{})
-	_, fire := g.recheckLocked(true)
+	_, fire := g.recheckLocked(true, time.Time{})
 	g.mu.Unlock()
 	g.fire(fire)
 	go g.loop()
@@ -221,20 +222,36 @@ func (g *HiddenGuard) Close() {
 // Check is the check before a run start or a proxy opening: everything is
 // read again. It returns "" if all is well, otherwise the code of why the
 // run or proxy is refused as "not checked". What shows through is latched,
-// and onHidden is called for it.
-func (g *HiddenGuard) Check() string {
-	g.mu.Lock()
-	code, fire := g.recheckLocked(!g.whole)
+// and onHidden is called for it. The wait for a check the watch is making
+// and the judging of sockets are both counted in deadline (the helper's
+// bound, AGENT-LINUX-CHECKER §8; the zero time: none beyond the judging's
+// own budget): when it ends first, the answer is HiddenBudget.
+func (g *HiddenGuard) Check(deadline time.Time) string {
+	if !g.lockUntil(deadline) {
+		return HiddenBudget
+	}
+	code, fire := g.recheckLocked(!g.whole, deadline)
 	g.mu.Unlock()
 	g.fire(fire)
 	return code
+}
+
+// lockUntil takes g.mu, or gives up at deadline.
+func (g *HiddenGuard) lockUntil(deadline time.Time) bool {
+	for !g.mu.TryLock() {
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return true
 }
 
 // recheckLocked reads everything again: the watches re-armed when asked
 // (or when they are not whole), the hidden paths' identity, and the folder
 // for sockets on neither list. It returns the refusal's code and, when this
 // check is the one that latched, that code again for onHidden.
-func (g *HiddenGuard) recheckLocked(rearm bool) (code, fire string) {
+func (g *HiddenGuard) recheckLocked(rearm bool, deadline time.Time) (code, fire string) {
 	if g.latched != "" {
 		return g.latched, ""
 	}
@@ -275,7 +292,7 @@ func (g *HiddenGuard) recheckLocked(rearm bool) (code, fire string) {
 	case VarlinkBad:
 		soft = firstNonEmpty(soft, HiddenFile)
 	case VarlinkValid:
-		c, hid := g.judgeLocked()
+		c, hid := g.judgeLocked(deadline)
 		if hid {
 			return latch(HiddenNewSock)
 		}
@@ -311,7 +328,13 @@ func walkSocketTree(root string) (dirs, socks []string, ok bool) {
 	walk = func(dir string, depth int) {
 		des, err := os.ReadDir(dir)
 		if err != nil {
-			return // gone, or not readable: nothing to reach through it
+			// Gone: nothing to reach through it. Anything else (a folder
+			// that can't be read, too many open files) leaves it unseen:
+			// not checked.
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, unix.ENOTDIR) {
+				ok = false
+			}
+			return
 		}
 		for _, de := range des {
 			entries++
@@ -369,31 +392,53 @@ func (g *HiddenGuard) rearmLocked() bool {
 		}
 		g.ifd = fd
 	}
-	dirs, _, whole := g.walkSystemd()
-	if len(dirs) > maxWatchDirs {
-		dirs, whole = dirs[:maxWatchDirs], false
-	}
-	want := map[string]bool{}
-	for _, d := range dirs {
-		want[d] = true
-	}
-	for _, h := range g.hidden {
-		want[nearestDir(path.Dir(h))] = true
-	}
-	if _, ok := want[nearestDir(g.cfg.Systemd)]; !ok {
-		want[nearestDir(g.cfg.Systemd)] = true
-	}
+	whole := true
 	next := map[int]string{}
-	for d := range want {
-		wd, err := g.addWatch(g.ifd, d, watchMask)
-		switch {
-		case err == nil:
-			next[wd] = d
-		case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR):
-			// Gone since it was listed: its parent's watch tells if it
-			// comes back.
-		default:
+	added := map[string]bool{}
+	// Folders made while the watches are being added are found by walking
+	// again, until a walk finds nothing new (a folder made inside a new one
+	// between the walk and its watch would be missed otherwise); a walk
+	// that keeps finding more past the bound is not whole.
+	for round := 0; ; round++ {
+		dirs, _, ok := g.walkSystemd()
+		if !ok {
 			whole = false
+		}
+		if len(dirs) > maxWatchDirs {
+			dirs, whole = dirs[:maxWatchDirs], false
+		}
+		want := map[string]bool{}
+		for _, d := range dirs {
+			want[d] = true
+		}
+		for _, h := range g.hidden {
+			want[nearestDir(path.Dir(h))] = true
+		}
+		want[nearestDir(g.cfg.Systemd)] = true
+		fresh := false
+		for d := range want {
+			if added[d] {
+				continue
+			}
+			added[d] = true
+			fresh = true
+			wd, err := g.addWatch(g.ifd, d, watchMask)
+			switch {
+			case err == nil:
+				next[wd] = d
+			case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR):
+				// Gone since it was listed: its parent's watch tells if it
+				// comes back.
+			default:
+				whole = false
+			}
+		}
+		if !fresh {
+			break
+		}
+		if round >= maxRearmRounds {
+			whole = false
+			break
 		}
 	}
 	for wd := range g.wds {
@@ -420,7 +465,7 @@ func (g *HiddenGuard) rearmLocked() bool {
 // never asked; nor is a node that already hides something. code is
 // HiddenBudget when the time for all of it ended before every socket was
 // judged.
-func (g *HiddenGuard) judgeLocked() (code string, hid bool) {
+func (g *HiddenGuard) judgeLocked(deadline time.Time) (code string, hid bool) {
 	_, socks, ok := g.walkSystemd()
 	type cand struct {
 		path string
@@ -441,17 +486,30 @@ func (g *HiddenGuard) judgeLocked() (code string, hid bool) {
 		}
 		cands = append(cands, cand{p, id})
 	}
+	for p := range g.judged {
+		if !slices.Contains(socks, p) {
+			delete(g.judged, p) // a socket that is gone is forgotten
+		}
+	}
 	if !ok {
 		code = HiddenBudget
 	}
 	if len(cands) == 0 {
 		return code, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.Budget)
+	budget := g.cfg.Budget
+	if !deadline.IsZero() {
+		budget = min(budget, time.Until(deadline))
+	}
+	if budget <= 0 {
+		return HiddenBudget, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	type res struct {
 		i   int
 		ifs []string
+		id  ident
 		err error
 	}
 	out := make(chan res, len(cands))
@@ -464,8 +522,8 @@ func (g *HiddenGuard) judgeLocked() (code string, hid bool) {
 			case <-ctx.Done():
 				return
 			}
-			ifs, err := varlinkInterfaces(c.path, g.cfg.InfoWait)
-			out <- res{i, ifs, err}
+			ifs, id, err := varlinkInterfaces(c.path, g.cfg.InfoWait)
+			out <- res{i, ifs, id, err}
 		}()
 	}
 	got := 0
@@ -483,7 +541,7 @@ func (g *HiddenGuard) judgeLocked() (code string, hid bool) {
 				g.warn("a socket that is on neither list would be hidden", "code", HiddenNewSock, "path", cands[r.i].path)
 				return code, true
 			}
-			g.judged[cands[r.i].path] = cands[r.i].id
+			g.judged[cands[r.i].path] = r.id
 		case <-ctx.Done():
 			return HiddenBudget, false
 		}
@@ -525,11 +583,15 @@ func (g *HiddenGuard) loop() {
 			}
 		}
 		g.mu.Lock()
-		_, fire := g.recheckLocked(true)
+		_, fire := g.recheckLocked(true, time.Time{})
 		g.mu.Unlock()
 		g.fire(fire)
 	}
 }
+
+// eventRelevant says whether an event is a reason to check: every one is; a
+// test narrows it to prove that the lost queue alone is enough.
+var eventRelevant = func(uint32) bool { return true }
 
 // drain reads the queued events and says whether any is a reason to check
 // (all are, but the end of a watch this guard removed itself).
@@ -563,7 +625,7 @@ func (g *HiddenGuard) drain() bool {
 				}
 				delete(g.wds, wd)
 			}
-			relevant = true
+			relevant = relevant || eventRelevant(mask)
 		}
 	}
 	return relevant

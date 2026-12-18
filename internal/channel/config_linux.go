@@ -162,8 +162,10 @@ func ReadRootFile(path string, maxMode uint32, max int) ([]byte, error) {
 	return readRootFileAt(path, configWant{walk: true}, false, maxMode, max)
 }
 
-// ReadRootFileAs is ReadRootFile for tests: the file's and its folder's
-// owner is uid, and with walk false only its own folder is looked at.
+// ReadRootFileAs is ReadRootFile with the owner of the file and of its
+// folder given (ReadRootFile's is root), and with walk false only the
+// file's own folder looked at: the readers of root's files call it with
+// root and walk true, and tests with their own account and walk false.
 func ReadRootFileAs(path string, uid uint32, walk bool, maxMode uint32, max int) ([]byte, error) {
 	return readRootFileAt(path, configWant{fileUID: uid, dirUID: uid, walk: walk}, false, maxMode, max)
 }
