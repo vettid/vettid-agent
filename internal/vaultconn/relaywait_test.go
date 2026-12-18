@@ -207,3 +207,56 @@ func TestRefuseCall(t *testing.T) {
 		t.Errorf("text: want %q", want)
 	}
 }
+
+// TestCallsHeldInTheWaitsLastCallHold: within the last callHold of the
+// relay's wait a request is not refused but held, and deposited once the
+// wait ends. Here callHold is 3 s of the scaled 3.6 s.
+func TestCallsHeldInTheWaitsLastCallHold(t *testing.T) {
+	old := callHold
+	callHold = 3 * time.Second
+	t.Cleanup(func() { callHold = old })
+	e, o := refusedForAnHour(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`))
+	cancel()
+	var w *RelayWait
+	if !errors.As(err, &w) {
+		t.Fatalf("in the wait's first 0.6 s: %v, want a *RelayWait", err)
+	}
+	time.Sleep(time.Second) // into the last callHold
+	before := deposits(e.v)
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`))
+		done <- err
+	}()
+	eventually(t, "the held request deposited", func() bool { return deposits(e.v) > before })
+	if took := time.Since(start); took < time.Second {
+		t.Errorf("deposited %v after it was made, before the wait's end (about 2.5 s left)", took)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the held request ended: %v", err)
+	default:
+	}
+	cancel()
+	<-done
+}
+
+// TestAShortRelayWaitRefusesNone: a relay wait no longer than callHold
+// (here 4 s, the wait 3.6 s) refuses no request: one made during it is
+// held, so it ends only with its own context.
+func TestAShortRelayWaitRefusesNone(t *testing.T) {
+	old := callHold
+	callHold = 4 * time.Second
+	t.Cleanup(func() { callHold = old })
+	_, o := refusedForAnHour(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("during a wait within callHold: %v, want it held until its deadline", err)
+	}
+}

@@ -922,13 +922,16 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			// Pause, then send it again: the later of RetryPause and the
 			// relay's wait, if that ends within this attempt's deadline;
 			// otherwise the request ends now, unreachable.
+			// The last copy not sent ends the request now: nothing would
+			// follow the pause, and the vault's silence since a copy it
+			// never got says nothing about it (no OnUnanswered).
 			d := c.o.RetryPause
 			var rw *vaultconn.RelayWait
 			if errors.As(err, &rw) {
 				d = max(d, rw.Wait)
 			}
-			if time.Now().Add(d).After(c.deadline(e, last)) {
-				c.log.Warn("agent.request not sent: the relay's wait passes its deadline", "op", e.op, "id", e.id, "wait", d.Round(time.Second).String())
+			if n == Retransmissions || time.Now().Add(d).After(c.deadline(e, last)) {
+				c.log.Warn("agent.request not sent; no copy left within its deadline", "op", e.op, "id", e.id, "wait", d.Round(time.Second).String())
 				c.finish(e, nil, c.unreachableEnd())
 				return nil
 			}
@@ -939,6 +942,17 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			case <-c.life.Done():
 				t.Stop()
 				c.finish(e, nil, ErrStopped)
+				return nil
+			}
+			// A tool call that ended without the id during the pause:
+			// nobody can collect the answer, so nothing more is sent
+			// (the vault would run it, and may ask the member).
+			c.mu.Lock()
+			abandoned := e.abandoned
+			c.mu.Unlock()
+			if abandoned {
+				c.log.Info("agent.request not sent again: nobody waits for it", "op", e.op, "id", e.id)
+				c.finish(e, nil, c.unreachableEnd())
 				return nil
 			}
 		}

@@ -19,7 +19,7 @@ func relayWait(d time.Duration) error {
 // TestARelayWaitWithinTheDeadlineIsWaited: a copy not sent because the
 // relay asked to wait (150 ms here, longer than RetryPause's 10 ms) is
 // sent again after that wait, not after RetryPause, when the wait ends
-// within the attempt's deadline (300 ms); the request then gets its
+// within the attempt's deadline (1 s here); the request then gets its
 // answer.
 func TestARelayWaitWithinTheDeadlineIsWaited(t *testing.T) {
 	const wait = 150 * time.Millisecond
@@ -33,7 +33,7 @@ func TestARelayWaitWithinTheDeadlineIsWaited(t *testing.T) {
 			return nil, relayWait(wait)
 		}
 		return ok(itemBody), nil
-	}, nil)
+	}, func(o *Options) { o.Attempt = time.Second })
 	out, err := e.c.Get(context.Background(), itemID, nil)
 	var re *Error
 	switch {
@@ -71,7 +71,8 @@ func TestARelayWaitWithinTheDeadlineIsWaited(t *testing.T) {
 // the wait, nor after resending it every RetryPause; one copy only.
 func TestARelayWaitPastTheDeadlineEndsTheRequest(t *testing.T) {
 	for _, clock := range []bool{false, true} {
-		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, relayWait(10 * time.Minute) }, nil)
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, relayWait(10 * time.Minute) },
+			func(o *Options) { o.Attempt = time.Second })
 		e.conn.mu.Lock()
 		e.conn.clockStale = clock
 		e.conn.mu.Unlock()
@@ -88,8 +89,8 @@ func TestARelayWaitPastTheDeadlineEndsTheRequest(t *testing.T) {
 		if !errors.Is(err, want) || !errors.As(err, &re) || re.RequestID != "" {
 			t.Fatalf("clock suspect %v: %#v, want the final %v", clock, err, want.Code)
 		}
-		if took := time.Since(start); took > 250*time.Millisecond {
-			t.Errorf("clock suspect %v: ended after %v, not at once (the attempt is 300 ms)", clock, took)
+		if took := time.Since(start); took > 700*time.Millisecond {
+			t.Errorf("clock suspect %v: ended after %v, not at once (the attempt is 1 s)", clock, took)
 		}
 		if n := len(e.conn.copies()); n != 1 {
 			t.Errorf("clock suspect %v: %d copies", clock, n)
@@ -158,4 +159,75 @@ func pendingID(out *Outcome) string {
 		return ""
 	}
 	return out.RequestID
+}
+
+// TestTheLastCopyNotSentEndsAtOnce: when every copy is refused with a
+// relay wait that fits its deadline, the request ends right after the
+// last one, without a pause that nothing follows, and the vault's
+// silence since a copy it never got does not make the session suspect
+// (no OnUnanswered).
+func TestTheLastCopyNotSentEndsAtOnce(t *testing.T) {
+	const wait = 100 * time.Millisecond
+	var mu sync.Mutex
+	var at []time.Time
+	unanswered := make(chan time.Time, 4)
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+		mu.Lock()
+		at = append(at, time.Now())
+		mu.Unlock()
+		return nil, relayWait(wait)
+	}, func(o *Options) {
+		// The tool call outlasts the request, so only the request's end
+		// could call OnUnanswered (a tool call ending on a silent vault
+		// does, on its own).
+		o.Attempt, o.Wait = time.Second, 3*time.Second
+		o.OnUnanswered = func(t time.Time) { unanswered <- t }
+	})
+	e.conn.mu.Lock()
+	e.conn.alive = false // silent: OnUnanswered would fire for a copy sent
+	e.conn.mu.Unlock()
+	_, err := e.c.Get(context.Background(), itemID, nil)
+	var re *Error
+	if errors.As(err, &re) && re.RequestID != "" {
+		_, err = status(t, e, re.RequestID)
+	}
+	end := time.Now()
+	if !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("final: %#v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(at) != Retransmissions+1 {
+		t.Fatalf("%d copies, want %d", len(at), Retransmissions+1)
+	}
+	if after := end.Sub(at[len(at)-1]); after >= wait {
+		t.Errorf("ended %v after the last copy: it paused the relay's wait (%v) for nothing", after, wait)
+	}
+	select {
+	case <-unanswered:
+		t.Error("OnUnanswered for copies the vault never got")
+	default:
+	}
+}
+
+// TestNotSentAgainOnceAbandoned: a tool call that ends without the
+// request's id while the request pauses for the relay's wait ends it:
+// no copy is sent after the pause.
+func TestNotSentAgainOnceAbandoned(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	e := newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		if n == 1 {
+			return nil, relayWait(wait)
+		}
+		return ok(itemBody), nil
+	}, func(o *Options) { o.Attempt = time.Second; o.Wait = time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := e.c.Get(ctx, itemID, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Get: %v", err)
+	}
+	time.Sleep(wait + 300*time.Millisecond)
+	if n := len(e.conn.copies()); n != 1 {
+		t.Fatalf("%d copies after the tool call was abandoned during the pause", n)
+	}
 }

@@ -641,6 +641,11 @@ func (c *Conn) collectOK() {
 	c.collectFails, c.collectCodes, c.longWaitLogged = 0, nil, false
 }
 
+// callHold: within this much of the end of a relay's wait, a request is
+// held and sent after it rather than refused (waitCollect); tests
+// shorten it.
+var callHold = longWait
+
 // longWait is the wait after a failed collect from which it is logged
 // (once an episode): longer than the vault client's own backoff ever is,
 // so only a relay's retry_after.
@@ -714,31 +719,32 @@ func pause(ctx context.Context, d time.Duration) {
 	}
 }
 
-// waitCollect waits d after a failed collect, or until ctx ends. When
-// the relay asked for the wait (a retry_after), a request that arrives
-// meanwhile is answered at once with a *RelayWait instead of waiting
-// for the pause to end: the relay counts this computer's deposits
-// under the same address and key as its collects, and the answer could
-// not be collected before the wait ends anyway, so a request sent now
-// would only have the vault run it (and perhaps ask the phone) for a
-// caller that may have given up by then. A wait of the vault client's
-// own backoff (no retry_after) takes no calls; they are sent after it,
-// as before.
+// waitCollect waits d after a failed collect, or until ctx ends. While
+// more than callHold of a wait the relay asked for (a retry_after) is
+// left, a request that arrives is answered at once with a *RelayWait
+// instead of waiting for the pause to end: the relay counts this
+// computer's deposits under the same address and key as its collects,
+// and the answer could not be collected before the wait ends anyway, so
+// a request sent now would only have the vault run it (and perhaps ask
+// the phone) for a caller that may have given up by then. Within the
+// last callHold, and during a wait of the vault client's own backoff (no
+// retry_after), calls are held and sent after the wait, as before: a
+// caller can sit through that much.
 func (c *Conn) waitCollect(ctx context.Context, d time.Duration, perr error) {
-	if relayRetryAfter(perr) <= 0 {
+	if relayRetryAfter(perr) <= 0 || d <= callHold {
 		pause(ctx, d)
 		return
 	}
-	start := c.o.Now()
-	c.relayWait = &RelayWait{Until: start.Add(d), Code: errCode(perr)}
+	c.relayWait = &RelayWait{Until: c.o.Now().Add(d), Code: errCode(perr)}
 	defer func() { c.relayWait = nil }()
-	t := time.NewTimer(d)
+	t := time.NewTimer(d - callHold)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			pause(ctx, callHold)
 			return
 		case cl := <-c.calls:
 			c.refuseCall(cl)
