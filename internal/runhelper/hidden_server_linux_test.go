@@ -299,3 +299,38 @@ func TestHiddenSettleIsPerConnection(t *testing.T) {
 		t.Fatalf("%+v %v", m, err)
 	}
 }
+
+// The refusal of a run for its administrator check's answer, at the first
+// check and at the last: the service accounts' own admin is told apart from
+// the member's, and a check that could not be completed is the member's.
+func TestRefusalCodeTellsServiceAdminApart(t *testing.T) {
+	svc := AdminResult{Result: AdminAdmin, Reasons: []string{admincheck.RSvcGroup}}
+	if svc.MemberAdmin() {
+		t.Fatal("the fixture is the member's")
+	}
+	if got := refusalCode(svc); got != CodeServiceAdmin {
+		t.Errorf("service admin: %q", got)
+	}
+	for name, r := range map[string]AdminResult{
+		"not checked": {Result: AdminNotChecked, Reasons: []string{HiddenBudget}},
+		"member":      {Result: AdminAdmin, Reasons: []string{admincheck.RGroup + ":sudo"}},
+	} {
+		if got := refusalCode(r); got != CodeMemberIsAdmin {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+// The guard says it has latched as soon as it has, before onHidden is
+// called, and lastCheck carries that, not the helper's own flag.
+func TestLastCheckTellsTheLatchFromTheGuard(t *testing.T) {
+	h, tr := hiddenHelper(t, false, nil)
+	if _, refuse, latched := h.lastCheck(); refuse || latched {
+		t.Fatalf("nothing showing: %v %v", refuse, latched)
+	}
+	sockAt(t, tr.cfg.Dbus).Close()
+	res, refuse, latched := h.lastCheck()
+	if !refuse || !latched || res.Result != AdminNotChecked || h.cfg.Hidden.Latched() != HiddenShown {
+		t.Errorf("%+v %v %v %q", res, refuse, latched, h.cfg.Hidden.Latched())
+	}
+}

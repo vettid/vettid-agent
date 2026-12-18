@@ -112,9 +112,10 @@ type HiddenGuard struct {
 	nodesBad bool       // they could not be read
 	hidden   []string   // the paths whose identity is checked
 	listed   map[string]bool
-	judged   map[string]ident // sockets on neither list judged and kept
-	latched  string           // the code of what showed through: for good
-	whole    bool             // the watches are whole
+	judged   map[string]ident       // sockets on neither list judged and kept
+	latched  string                 // the code of what showed through: for good
+	latchedA atomic.Pointer[string] // the same, readable without the lock
+	whole    bool                   // the watches are whole
 	ifd      int
 	wds      map[int]string
 	ignoring map[int]bool // watches this guard removed itself
@@ -196,6 +197,15 @@ func (g *HiddenGuard) fire(code string) {
 	}
 }
 
+// Latched is the code of what showed through, "" if nothing did: set before
+// the check that found it returns, and before onHidden is called.
+func (g *HiddenGuard) Latched() string {
+	if p := g.latchedA.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
 // Close stops the watching and lets go of the descriptors.
 func (g *HiddenGuard) Close() {
 	g.mu.Lock()
@@ -266,6 +276,7 @@ func (g *HiddenGuard) recheckLocked(rearm bool, deadline time.Time) (code, fire 
 	}
 	latch := func(c string) (string, string) {
 		g.latched = c
+		g.latchedA.Store(&c)
 		return c, c
 	}
 	// The hidden paths' identity (§8). Absent is fine; present and not an

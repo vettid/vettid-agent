@@ -618,14 +618,14 @@ func TestHiddenLastCheckFindsWhatNoEventDid(t *testing.T) {
 		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Admin: func(uint32) AdminResult { return AdminResult{Result: AdminClear, Gen: 1} }, Hidden: g})
 	defer h.Close()
-	if _, refuse := h.lastCheck(); refuse {
+	if _, refuse, _ := h.lastCheck(); refuse {
 		t.Fatal("refused with nothing wrong")
 	}
 	g.Close() // no events from here
 	fakeVarlink(t, tr.sys("new"), infoBad)
-	res, refuse := h.lastCheck()
-	if !refuse || res.Result != AdminNotChecked || h.hiddenCode() != HiddenNewSock {
-		t.Errorf("%+v %v %q", res, refuse, h.hiddenCode())
+	res, refuse, latched := h.lastCheck()
+	if !refuse || !latched || res.Result != AdminNotChecked || h.hiddenCode() != HiddenNewSock {
+		t.Errorf("%+v %v %v %q", res, refuse, latched, h.hiddenCode())
 	}
 }
 

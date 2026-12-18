@@ -14,6 +14,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// testGate is a test seam: just before the last check, after the connector's
+// go.
+var testGate = func() {}
+
 // runOne is one run, from its `start` to its `ended`.
 func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	slot := rs.slot
@@ -128,11 +132,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		// A result that is only about the service's own accounts is not the
 		// member's (the connector tells them apart); anything else, a result
 		// that could not be completed included, is member_is_admin (§7).
-		if res.Result == AdminAdmin && !res.MemberAdmin() {
-			failWith(CodeServiceAdmin)
-		} else {
-			failWith(CodeMemberIsAdmin)
-		}
+		failWith(refusalCode(res))
 		end(false)
 		return
 	}
@@ -292,13 +292,16 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	// this one come the launcher's start, its opening of the folder and the
 	// wait for the connector's go, up to a minute and a half, which only the
 	// watches would cover (AGENT-LINUX-CHECKER §8; chosen; not in the spec).
-	if res, refuse := h.lastCheck(); refuse {
-		if h.hiddenCode() == "" {
-			send(adminMessage("", res))
-			failWith(CodeMemberIsAdmin)
-		} else {
-			stopped()
+	testGate()
+	if res, refuse, latched := h.lastCheck(); refuse {
+		if latched {
+			// Frozen and killed as any run is when something shows through,
+			// whether or not the helper's own flag is set yet.
+			_ = cg.FreezeKill()
 			failWith(CodeHiddenPath)
+		} else {
+			send(adminMessage("", res))
+			failWith(refusalCode(res))
 		}
 		_ = l.Decide(false)
 		end(false)

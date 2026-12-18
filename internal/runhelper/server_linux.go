@@ -203,20 +203,74 @@ func (h *Helper) answered() {
 	}
 }
 
+// lastCheckWait is the bound of lastCheck's hidden-path check (the helper's
+// 10 s bound, §8); a test build narrows it.
+var lastCheckWait = admincheck.Overall
+
+// beforeLastCheck is a test seam, called with the guard just before
+// lastCheck's check.
+var beforeLastCheck = func(*HiddenGuard) {}
+
 // lastCheck is the hidden-path check once more, just before a run's program
-// starts: when it finds something, or the helper has latched, the run's
-// answer is the administrator check's with the code merged. refuse is false
-// when the check is whole and nothing shows through.
-func (h *Helper) lastCheck() (res AdminResult, refuse bool) {
+// starts. refuse is false when the check is whole and nothing shows through.
+// Otherwise res is the administrator check's answer with the code merged (its
+// own number kept), and latched says that something showed through, which is
+// told by the guard itself, not by the helper's own flag, set a moment later
+// by the guard's callback. The hidden-path check has the one bound
+// (lastCheckWait); the administrator check that follows a refusal is asked
+// without a second hidden-path check, and both are counted in the
+// connector's start guard.
+func (h *Helper) lastCheck() (res AdminResult, refuse, latched bool) {
 	g := h.cfg.Hidden
 	if g == nil {
-		return res, false
+		return res, false, false
 	}
-	if g.Check(time.Now().Add(admincheck.Overall)) == "" && h.hiddenCode() == "" {
-		return res, false
+	beforeLastCheck(g)
+	code := g.Check(time.Now().Add(lastCheckWait))
+	latched = g.Latched() != "" || h.hiddenCode() != ""
+	if code == "" && !latched {
+		return res, false, false
 	}
-	res = h.admin(false)
-	return res, res.Result != AdminClear
+	res = h.askMerged(false, code)
+	return res, true, latched
+}
+
+// refusalCode is the `error` code of a run refused for its administrator
+// check's answer: the service accounts' own admin, or the member's, or a check
+// that could not be completed (§11.3, §7).
+func refusalCode(res AdminResult) string {
+	if res.Result == AdminAdmin && !res.MemberAdmin() {
+		return CodeServiceAdmin
+	}
+	return CodeMemberIsAdmin
+}
+
+// askMerged asks the administrator check and merges code, if any, into its
+// answer.
+func (h *Helper) askMerged(proxy bool, code string) AdminResult {
+	ask := h.cfg.Admin
+	if proxy && h.cfg.AdminProxy != nil {
+		ask = h.cfg.AdminProxy
+	}
+	return h.mergeCode(ask(h.cfg.Svc.MemberUID), code)
+}
+
+// mergeCode puts the hidden-path check's refusal into an administrator
+// check's answer: a clear becomes "not checked" with the code, the check's
+// own number kept, a "not checked" gets the code too, an admin stays one. A
+// helper that has latched refuses with its own code whatever code is given.
+func (h *Helper) mergeCode(res AdminResult, code string) AdminResult {
+	if code == "" {
+		code = h.hiddenCode()
+	}
+	switch {
+	case code == "":
+	case res.Result == AdminClear:
+		res = AdminResult{Result: AdminNotChecked, Reasons: []string{code}, Gen: res.Gen, Reported: res.Reported}
+	case res.Result == AdminNotChecked && !contains(res.Reasons, code):
+		res.Reasons = append(append([]string(nil), res.Reasons...), code)
+	}
+	return res
 }
 
 // admin is the administrator check of a run start or a proxy opening with
@@ -242,17 +296,7 @@ func (h *Helper) admin(proxy bool) AdminResult {
 	if found != nil {
 		code = <-found
 	}
-	if code == "" {
-		code = h.hiddenCode()
-	}
-	switch {
-	case code == "":
-	case res.Result == AdminClear:
-		res = AdminResult{Result: AdminNotChecked, Reasons: []string{code}, Gen: res.Gen, Reported: res.Reported}
-	case res.Result == AdminNotChecked && !contains(res.Reasons, code):
-		res.Reasons = append(append([]string(nil), res.Reasons...), code)
-	}
-	return res
+	return h.mergeCode(res, code)
 }
 
 // StartCleanup is the helper's start (§6): it ends every process of both

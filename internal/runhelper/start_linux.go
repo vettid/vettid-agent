@@ -138,7 +138,11 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	if vstate == VarlinkBad {
 		log.Warn("varlink.json is not usable", "code", HiddenFile)
 	}
-	guard := NewHiddenGuard(HiddenConfig{File: vf, State: vstate, Log: log})
+	hc := HiddenConfig{File: vf, State: vstate, Log: log}
+	if hiddenTestConfig != nil {
+		hiddenTestConfig(&hc)
+	}
+	guard := NewHiddenGuard(hc)
 	ac := NewAdminChecker(cfg, unitSystem(cfg.MemberUID), startExternal(name, cfg.MemberUID, log))
 	h := New(Config{
 		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
@@ -236,3 +240,7 @@ func homeHidden(home string, eval func(string) (string, error)) []string {
 	}
 	return out
 }
+
+// hiddenTestConfig is a seam of the runtest build: it changes the guard's
+// configuration (the root tests point it at a tree of their own).
+var hiddenTestConfig func(*HiddenConfig)

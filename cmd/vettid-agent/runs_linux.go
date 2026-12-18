@@ -967,7 +967,10 @@ type helperRun interface {
 // administrator check (adminWait) and its waits for the launcher and for the
 // connector's go (30 s and 60 s, the helper's defaults), so a helper that
 // never answers still ends the conversation (chosen; not in the spec).
-const startGuard = adminWait + 30*time.Second + 60*time.Second
+//
+// It includes the helper's last check, just before the program starts: the
+// hidden-path check's bound and then, on a refusal, the administrator check.
+const startGuard = adminWait + (admincheck.Overall + adminWait) + 30*time.Second + 60*time.Second
 
 // converse reads the helper's messages for the run until `ended`. The run's
 // own time limit is armed when the helper says `started`: neither the
