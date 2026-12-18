@@ -819,17 +819,20 @@ func TestParallelQuestionsAreBounded(t *testing.T) {
 	b.actions = acts
 	var mu sync.Mutex
 	cur, peak := 0, 0
-	// The gate opens once 8 questions are in flight together (or after a
-	// second), so the bound, not the timing, is what keeps the peak at 8.
+	// Once 8 questions are in flight together the gate stays shut a little
+	// longer, so a ninth would be seen; it opens after a second regardless,
+	// so a lower bound fails on a peak under 8.
 	gate := make(chan struct{})
 	var once sync.Once
-	go func() { time.Sleep(time.Second); once.Do(func() { close(gate) }) }()
+	open := func() { once.Do(func() { close(gate) }) }
+	fallback := time.AfterFunc(time.Second, open)
+	t.Cleanup(func() { fallback.Stop() })
 	b.check = func(Subject, string) (CheckReply, error) {
 		mu.Lock()
 		cur++
 		peak = max(peak, cur)
 		if cur == 8 {
-			once.Do(func() { close(gate) })
+			time.AfterFunc(50*time.Millisecond, open)
 		}
 		mu.Unlock()
 		<-gate
