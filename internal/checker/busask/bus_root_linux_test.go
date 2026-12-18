@@ -65,10 +65,17 @@ func testMember(t *testing.T) *user.User {
 // (the caller then returns). Already in no session, it runs in place.
 func inUnit(t *testing.T) bool {
 	t.Helper()
+	return inUnitWith(t, "NoNewPrivileges=yes")
+}
+
+// inUnitWith is inUnit with the unit's one property given: a test of what
+// the waiting child sets for itself runs where the checker has not set it.
+func inUnitWith(t *testing.T, prop string) bool {
+	t.Helper()
 	if os.Getenv("VETTID_TEST_CHECKER_IN_UNIT") == "1" {
 		return false
 	}
-	args := []string{"--pipe", "--wait", "--collect", "--quiet", "-p", "NoNewPrivileges=yes",
+	args := []string{"--pipe", "--wait", "--collect", "--quiet", "-p", prop,
 		"-E", "VETTID_TEST_CHECKER_IN_UNIT=1", "-E", "VETTID_TEST_LINUX_ROOT=1",
 		"-E", "VETTID_TEST_CHECKER_MEMBER=" + os.Getenv("VETTID_TEST_CHECKER_MEMBER"),
 		"-E", "VETTID_TEST_CHECKER_TIMING=" + os.Getenv("VETTID_TEST_CHECKER_TIMING"),
@@ -613,6 +620,29 @@ func TestRootWaiterProcess(t *testing.T) {
 	w.Close()
 	if w.Alive() {
 		t.Error("alive after Close")
+	}
+}
+
+// The waiting child sets NoNewPrivs itself: started by a checker that has
+// not (a unit without NoNewPrivileges), it still has it, and the checker
+// confirms it. (Under the checker's own unit it would be inherited.)
+func TestRootWaiterSetsNoNewPrivsItself(t *testing.T) {
+	u := testMember(t)
+	if inUnitWith(t, "NoNewPrivileges=no") {
+		return
+	}
+	st, _ := os.ReadFile("/proc/self/status")
+	if nnp, _ := admincheck.StatusNoNewPrivs(string(st)); nnp {
+		t.Fatal("the test's own process has NoNewPrivs: the child would only inherit it")
+	}
+	w, err := NewHost().StartWaiter(uidOf(t, u), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	cst, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", w.Proc().PID))
+	if nnp, found := admincheck.StatusNoNewPrivs(string(cst)); !nnp || !found {
+		t.Error("NoNewPrivs is not set in the child")
 	}
 }
 
