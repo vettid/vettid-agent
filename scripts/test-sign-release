@@ -132,6 +132,30 @@ git -C "$t/work" "${gitc[@]}" commit -q -m "flow test: paths that differ in case
 commit_case="$(git -C "$t/work" rev-parse HEAD)"
 git -C "$t/work" branch -q case
 git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+# v0.0.18: a root file named by a newline, then a name in two Unicode
+# forms (NFC and NFD), which a Mac's disk takes for one; made without
+# writing them.
+printf '100644 %s\t\n\000100644 %s\tcaf\303\251.txt\000100644 %s\tcafe\314\201.txt\000' "$blob" "$blob" "$blob" |
+  git -C "$t/work" update-index -z --add --index-info
+git -C "$t/work" "${gitc[@]}" commit -q -m "flow test: a newline and a name in two forms"
+commit_nl="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" branch -q newline
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+# v0.0.19: one path that is not ASCII.
+printf '100644 %s\tcaf\303\251.txt\000' "$blob" | git -C "$t/work" update-index -z --add --index-info
+git -C "$t/work" "${gitc[@]}" commit -q -m "flow test: a path that is not ASCII"
+commit_utf="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" branch -q utf
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+# v0.0.20: the constant false, and a .gitattributes naming a filter that
+# only the signing machine's Git configuration defines.
+printf 'cmd/vettid-agent/runtool_windows.go filter=flip\n' >"$t/work/.gitattributes"
+printf 'package main\n\nconst runsStartAfterApproval = false\n' >"$t/work/cmd/vettid-agent/runtool_windows.go"
+git -C "$t/work" add .gitattributes cmd/vettid-agent/runtool_windows.go
+git -C "$t/work" "${gitc[@]}" commit -q -m "flow test: a filter of the machine's"
+commit_flt="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" branch -q filter
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
 git clone -q --bare "$t/work" "$t/bare.git"
 git clone -q "$t/bare.git" "$t/owner"
 
@@ -152,6 +176,9 @@ git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag
 git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.15" v0.0.15 "$commit_ignore"
 git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.16" v0.0.16 "$commit_cr"
 git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.17" v0.0.17 "$commit_case"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.18" v0.0.18 "$commit_nl"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.19" v0.0.19 "$commit_utf"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.20" v0.0.20 "$commit_flt"
 pgp=0
 if command -v gpg >/dev/null; then
   export GNUPGHOME="$gh_home"
@@ -320,6 +347,40 @@ expect_fail "a tag true in a checkout, false in the archive (a CR-ended attribut
 commit="$commit_case"
 reset v0.0.17
 expect_fail "a tag with paths that differ only in case" "paths that differ only in case" sign v0.0.17
+commit="$commit_nl"
+reset v0.0.18
+expect_fail "a tag with a path named by a newline, then a name in two Unicode forms" "not printable ASCII" sign v0.0.18
+commit="$commit_utf"
+reset v0.0.19
+expect_fail "a tag with a path that is not ASCII" "not printable ASCII" sign v0.0.19
+
+# A filter that makes the constant true, from the signing checkout's own
+# .git/config and .git/info/attributes: it must not run.
+commit="$commit_off"
+mkdir -p "$t/work/.git/info"
+git -C "$t/work" config filter.flip.smudge "touch '$t/ran-local'; sed s/false/true/"
+printf 'cmd/vettid-agent/runtool_windows.go filter=flip\n' >"$t/work/.git/info/attributes"
+reset v0.0.10
+expect_fail "a false tag, with a filter making it true in the signing checkout's own Git settings" "does not start a run approved after its call ended" sign v0.0.10
+check "  ... and that filter did not run" test ! -e "$t/ran-local"
+git -C "$t/work" config --unset filter.flip.smudge
+rm -f "$t/work/.git/info/attributes"
+
+# The same filter, named by the tag's .gitattributes and defined in the
+# user's or the system's Git configuration: it must not run either.
+commit="$commit_flt"
+printf '[filter "flip"]\n\tsmudge = touch %s; sed s/false/true/\n' "'$t/ran-user'" >"$t/user.gitconfig"
+reset v0.0.20
+export GIT_CONFIG_GLOBAL="$t/user.gitconfig"
+expect_fail "a tag naming a filter the user's Git configuration defines" "not released" sign v0.0.20
+unset GIT_CONFIG_GLOBAL
+check "  ... and that filter did not run" test ! -e "$t/ran-user"
+printf '[filter "flip"]\n\tsmudge = touch %s; sed s/false/true/\n' "'$t/ran-system'" >"$t/system.gitconfig"
+reset v0.0.20
+export GIT_CONFIG_SYSTEM="$t/system.gitconfig"
+expect_fail "a tag naming a filter the system's Git configuration defines" "not released" sign v0.0.20
+unset GIT_CONFIG_SYSTEM
+check "  ... and that filter did not run" test ! -e "$t/ran-system"
 commit="$commit_on"
 # Without go on the PATH: refused before anything is read. Only where go
 # has a folder of its own on the PATH (it usually has).

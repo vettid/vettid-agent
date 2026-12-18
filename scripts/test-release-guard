@@ -142,6 +142,20 @@ else
   echo "note running as root: the unreadable .gitattributes case is not tested"
 fi
 
+# awk failing on a .gitattributes it can read: a refusal, not "no match".
+mkdir -p "$t/fakeawk"
+printf '#!/bin/sh\ncase "$*" in *working-tree-encoding*) exit 2 ;; esac\nexec %s "$@"\n' "$(command -v awk)" >"$t/fakeawk/awk"
+chmod +x "$t/fakeawk/awk"
+tree awkfail; runtool awkfail 'const runsStartAfterApproval = true'
+file awkfail .gitattributes '*.go -text'
+if out="$(PATH="$t/fakeawk:$PATH" "$repo/scripts/check-release-guard" "$t/awkfail" 2>&1)"; then
+  bad "awk failing on a .gitattributes: passed"; printf '%s\n' "$out" | sed 's/^/     /'
+elif ! printf '%s\n' "$out" | grep -q "could not read"; then
+  bad "awk failing on a .gitattributes (no \"could not read\")"; printf '%s\n' "$out" | sed 's/^/     /'
+else
+  ok "awk failing on a .gitattributes: refused"
+fi
+
 # The value from another module: false as go.mod's replace gives it, true
 # as a go.work or a vendor/ folder would give it.
 flags() {

@@ -240,8 +240,9 @@ new version.
   the same as a checkout of the tag. The tag's `go.mod` must name the
   same toolchain. Its tree may hold no symbolic link, no `.gitattributes`
   that changes what `git archive` writes, no path that is not printable
-  ASCII, and no two paths that differ only in case. Git runs with this
-  machine's own configuration off. It builds the tag's `cmd/vettid-agent` for Windows, so it
+  ASCII, and no two paths that differ only in case. Git runs in a new
+  repository, with this machine's and this checkout's own configuration
+  and attributes off. It builds the tag's `cmd/vettid-agent` for Windows, so it
   needs Go on the PATH (and the toolchain, or the network to fetch it).
   The files the release build reads from the tag (`scripts/build-release`,
   `scripts/check-release-binaries`, `.github/workflows/release.yml`)
