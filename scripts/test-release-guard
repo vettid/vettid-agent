@@ -44,7 +44,11 @@ expect fail "the constant false" off "does not have runsStartAfterApproval = tru
 tree own; runtool own false
 printf '//go:build windows && releaseguard\n\npackage main\n' >"$t/own/cmd/vettid-agent/releaseguard_windows.go"
 expect fail "false, with the tree's own guard file emptied" own "does not have runsStartAfterApproval = true"
-[ "$(wc -l <"$t/own/cmd/vettid-agent/releaseguard_windows.go")" -eq 3 ] && ok "the tree itself is left as it was" || bad "the tree itself was changed"
+if [ "$(wc -l <"$t/own/cmd/vettid-agent/releaseguard_windows.go")" -eq 3 ]; then
+  ok "the tree itself is left as it was"
+else
+  bad "the tree itself was changed"
+fi
 
 tree renamed
 printf 'package main\n\nconst runsStartAfterApprovalNow = true\n' >"$t/renamed/cmd/vettid-agent/runtool_windows.go"
