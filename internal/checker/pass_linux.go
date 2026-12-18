@@ -213,7 +213,14 @@ func Run(c Config) {
 			break
 		}
 		ans = c.Asker.Ask()
-		if again, err := p.snapshot(); err == nil && again == snap {
+		again, serr := p.snapshot()
+		if p.clockErr != nil {
+			// A reading that failed in the second snapshot decides nothing,
+			// a match included.
+			ans = notChecked(CodeNoClock)
+			break
+		}
+		if serr == nil && again == snap {
 			break
 		}
 		if now := p.now(); p.clockErr != nil {
@@ -412,7 +419,13 @@ func removeTree(dirfd int, name string, depth int) bool {
 func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer bool) {
 	for _, id := range ids {
 		if canAnswer {
-			r := Result{ID: id, UID: uid, Boot: boot, Made: p.now(), Result: a.Result,
+			made := p.now()
+			if p.clockErr != nil {
+				// No reading of its own: the answer is not checked, and made
+				// is the last good reading.
+				a = notChecked(CodeNoClock)
+			}
+			r := Result{ID: id, UID: uid, Boot: boot, Made: made, Result: a.Result,
 				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit}
 			if b, err := r.Marshal(); err == nil {
 				_ = WriteFileAt(p.tmp, "res-"+id, p.res, id, b)

@@ -953,3 +953,59 @@ func TestClockErrorAnswersNotChecked(t *testing.T) {
 		t.Errorf("req/ %v", n)
 	}
 }
+
+// flakyClock fails from its failFrom-th reading on (0: never).
+type flakyClock struct {
+	fakeClock
+	calls, failFrom int
+}
+
+func (c *flakyClock) Now() (int64, error) {
+	c.calls++
+	if c.failFrom > 0 && c.calls >= c.failFrom {
+		return 0, os.ErrInvalid
+	}
+	return c.ns, nil
+}
+
+// A clock that fails after the questions (in the second snapshot, or when
+// the answer is made) never lets the asker's answer through, even when the
+// digests still match.
+func TestClockFailingLateIsNotChecked(t *testing.T) {
+	setup := func(c *flakyClock) *env {
+		e := newEnv(t)
+		e.rule("50-a.rules", "A")
+		e.cfg.Clock = c
+		e.settle()
+		return e
+	}
+	// Count the readings of a settled pass.
+	c := &flakyClock{fakeClock: fakeClock{ns: 1e12}}
+	e := setup(c)
+	e.request()
+	before := c.calls
+	Run(e.cfg)
+	total := c.calls - before
+	if total < 4 {
+		t.Fatalf("%d readings", total)
+	}
+	for _, offset := range []int{1, 2, 3, 4} { // the last readings, down from the cleanup's
+		c := &flakyClock{fakeClock: fakeClock{ns: 1e12}}
+		e := setup(c)
+		id := e.request()
+		c.failFrom = c.calls + total - offset + 1
+		Run(e.cfg)
+		r, ok := e.result(id)
+		if !ok {
+			t.Fatalf("offset %d: no result", offset)
+		}
+		// Only a reading that failed before the answer changes it; the
+		// cleanup's reading comes after.
+		if offset > 1 && (r.Result != ResultNotChecked || len(r.NotChecked) != 1 || r.NotChecked[0] != CodeNoClock) {
+			t.Errorf("offset %d: %+v", offset, r)
+		}
+		if r.Made > 1e12+20e9 || r.Made < 0 {
+			t.Errorf("offset %d: made %d is not a reading", offset, r.Made)
+		}
+	}
+}
