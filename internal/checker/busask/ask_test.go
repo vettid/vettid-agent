@@ -912,3 +912,27 @@ func TestInvalidTextFromTheBusIsNotChecked(t *testing.T) {
 		}
 	}
 }
+
+// The connection is opened under the asker's own context, not the one an Ask
+// is given (which ends with that Ask), and the identity read after an Ask
+// goes on working: the pass reads it again once the questions are done.
+func TestConnectionOutlivesOneAsk(t *testing.T) {
+	b, h := newBus(), newHost()
+	var openCtx context.Context
+	a := asker(b, h)
+	a.Open = func(ctx context.Context) (Bus, error) { openCtx = ctx; return b, nil }
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	if got := a.Ask(ctx, member); got.Result != checker.ResultClear {
+		t.Fatalf("%+v", got)
+	}
+	cancel()
+	if openCtx == nil || openCtx.Err() != nil {
+		t.Errorf("the connection was opened under the Ask's context: %v", openCtx)
+	}
+	if a.call != nil {
+		t.Error("the Ask's context was kept")
+	}
+	if _, _, known := a.Identity(); !known {
+		t.Error("polkitd's identity unknown after an Ask")
+	}
+}

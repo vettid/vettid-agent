@@ -146,10 +146,10 @@ type Host interface {
 // BusAsker is the production Asker and PolkitStart: it asks logind and
 // polkitd over the system bus. One is made for one pass.
 type BusAsker struct {
-	// Ctx bounds the bus opened before the questions (polkitd's
-	// identity); Ask replaces it with the pass's own context, whose
-	// deadline is the rest of the pass's budget (§3.2), for every call
-	// it makes.
+	// Ctx bounds the bus's connection and polkitd's identity reads; Ask
+	// makes its calls under the pass's own context instead, whose
+	// deadline is the rest of the pass's budget (§3.2). The connection
+	// is always opened under Ctx, so it outlives one Ask.
 	Ctx  context.Context
 	Open func(ctx context.Context) (Bus, error)
 	Host Host
@@ -162,6 +162,7 @@ type BusAsker struct {
 	// the sessions (tests open a session here).
 	Between func()
 
+	call   context.Context // Ask's own, while it runs
 	mu     sync.Mutex
 	bus    Bus
 	busErr error
@@ -169,7 +170,15 @@ type BusAsker struct {
 	closed bool
 }
 
+// ctx is the context of the calls in hand: Ask's while it runs.
 func (a *BusAsker) ctx() context.Context {
+	if a.call != nil {
+		return a.call
+	}
+	return a.baseCtx()
+}
+
+func (a *BusAsker) baseCtx() context.Context {
 	if a.Ctx == nil {
 		return context.Background()
 	}
@@ -194,7 +203,7 @@ func (a *BusAsker) getBus() (Bus, error) {
 	}
 	if !a.opened {
 		a.opened = true
-		a.bus, a.busErr = a.Open(a.ctx())
+		a.bus, a.busErr = a.Open(a.baseCtx())
 	}
 	return a.bus, a.busErr
 }
@@ -278,7 +287,8 @@ func okString(s string) bool {
 // them, and they are asked again within the budget.
 func (a *BusAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
 	if ctx != nil {
-		a.Ctx = ctx
+		a.call = ctx
+		defer func() { a.call = nil }()
 	}
 	b, err := a.getBus()
 	if err != nil {
