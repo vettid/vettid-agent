@@ -131,8 +131,8 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	}
 	// What the unit hides is checked from here on (AGENT-LINUX-CHECKER §8).
 	// varlink.json is read once: the unit's list was made from it. With no
-	// file the judging of sockets on neither list is off, to be made "not
-	// checked" in the install part (install does not write the file yet); a
+	// file the judging of sockets on neither list is off, to be made
+	// not_checked in the install part (install does not write the file yet); a
 	// file that is there and not usable refuses every run and proxy.
 	vf, vstate := ReadVarlinkFile(name)
 	if vstate == VarlinkBad {

@@ -308,7 +308,15 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 	// tryExit is the end of a connection, or of an idle helper that has
 	// something to say for it: the helper exits when no connection is open
 	// and both slots are clean, or once something has shown through (§8),
-	// whether the slots are clean or not.
+	// whether the slots are clean or not (chosen; not in the spec, which says
+	// "once both slots are clean"). A helper that stayed would keep the mounts
+	// that no longer hide the new file, and every run would end at once. What
+	// a failed cleanup leaves is not lost with the helper: a process, a file
+	// in a shared folder, a job, a key or a crash report of a runner is found
+	// by the next helper's own start (StartCleanup), which marks the slot out
+	// of use again; a run's cgroup and its folder in the run root live in the
+	// unit and go with it (the unit's cgroup, and the tmpfs of
+	// TemporaryFileSystem=), so the next helper starts without them.
 	tryExit := func() (done bool, err error) {
 		h.mu.Lock()
 		busy := h.active

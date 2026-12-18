@@ -133,6 +133,12 @@ type HiddenGuard struct {
 func NewHiddenGuard(cfg HiddenConfig) *HiddenGuard {
 	cfg.defaults()
 	g := &HiddenGuard{cfg: cfg, ifd: -1, wds: map[int]string{}, ignoring: map[int]bool{}, judged: map[string]ident{}, listed: map[string]bool{}, addWatch: unix.InotifyAddWatch}
+	// A node that can't be read is no refusal until a hidden path exists to
+	// compare with it, then "not checked" (chosen; not in the spec). A hidden
+	// path that is a link is not an empty node, so it counts as showing
+	// through, though a mount made over a link's target would hide the
+	// target and leave the link looking like one (chosen; not in the spec:
+	// fail closed; install's own lists name no link).
 	for _, n := range []string{cfg.SockNode, cfg.DirNode} {
 		var st unix.Stat_t
 		if err := unix.Lstat(n, &st); err != nil {
@@ -157,13 +163,6 @@ func NewHiddenGuard(cfg HiddenConfig) *HiddenGuard {
 	}
 	return g
 }
-
-// judging says whether sockets on neither list are judged: only when
-// varlink.json was read and is valid. With no file it is off, to be made
-// "not checked" in the install part, which writes the file (until then an
-// install has none, and every run would be refused); with a file that is
-// there and not usable the check refuses, in refusal below.
-func (g *HiddenGuard) judging() bool { return g.cfg.State == VarlinkValid }
 
 // Start does the first check (a path wrong at the start counts as changed,
 // §8), arms the watches and begins to watch. onHidden is called, once and
@@ -267,6 +266,11 @@ func (g *HiddenGuard) recheckLocked(rearm bool) (code, fire string) {
 			return latch(HiddenShown)
 		}
 	}
+	// The judging of sockets on neither list is on only when varlink.json
+	// was read and is valid. With no file it is off, to be made not_checked
+	// in the install part (install does not write the file yet; until it
+	// does, every run would be refused); a file that is there and not usable
+	// refuses.
 	switch g.cfg.State {
 	case VarlinkBad:
 		soft = firstNonEmpty(soft, HiddenFile)
@@ -409,7 +413,10 @@ func (g *HiddenGuard) rearmLocked() bool {
 // what it serves (§8): GetInfo in at most infoWait, on a socket this
 // process opens itself. A socket that serves an interface outside the
 // allowed five, or can't answer, would be hidden (hid). A socket kept is
-// remembered by its identity and not asked again. Paths on the lists are
+// remembered by its identity and not asked again (chosen; not in the spec,
+// which says only that the listed paths are not: without it a socket made
+// after install and kept would be asked at every run start and event). One
+// that is made again has another identity and is asked again. Paths on the lists are
 // never asked; nor is a node that already hides something. code is
 // HiddenBudget when the time for all of it ended before every socket was
 // judged.
