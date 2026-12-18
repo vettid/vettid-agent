@@ -18,10 +18,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Budgets (§3.2, §5.2). The pass's is 4 seconds from its start; the
-// digest's 1 second.
+// Budgets (§3.2, §5.2). The pass's is 12 seconds from its start (the
+// owner's choice, AGENT-LINUX-CHECKER §3.2, §4; budget raised to 12 s from
+// 4 s: room for rule (b)'s 2 seconds of settling and for the questions
+// asked again after a change, a few rounds of it); the digest's 1 second.
 const (
-	DefaultBudget      int64 = 4e9
+	DefaultBudget      int64 = 12e9
 	DefaultDigestBound int64 = 1e9
 	// StaleAfter is the age of a result or a tmp/ entry that is cleaned up.
 	StaleAfter int64 = 60e9

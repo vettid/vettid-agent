@@ -622,12 +622,12 @@ func TestStartCheckReportsWrongFoldersButStarts(t *testing.T) {
 	}
 }
 
-func TestTheWaitIsFiveSecondsOnTheBootClock(t *testing.T) {
-	if ResultWait != 5*time.Second || maxStartRequests != 2 || maxCheckRequests != 4 || timeoutsToHint != 3 {
+func TestTheWaitIsFourteenSecondsOnTheBootClock(t *testing.T) {
+	if ResultWait != 14*time.Second || maxStartRequests != 2 || maxCheckRequests != 4 || timeoutsToHint != 3 {
 		t.Error("the figures of §3.3, §3.5 and §4")
 	}
 	c := newCenv(t).newClient()
-	if c.wait != 5*time.Second {
+	if c.wait != 14*time.Second {
 		t.Error(c.wait)
 	}
 }

@@ -28,10 +28,11 @@ const (
 	// proxy checks can't starve a run start (§3.5, chosen there).
 	maxStartRequests = 2
 	maxCheckRequests = 4
-	// ResultWait is the helper's wait, on CLOCK_BOOTTIME (§4, chosen
-	// there); recheck is the interval it looks again in case an event is
-	// lost (§3.3).
-	ResultWait = 5 * time.Second
+	// ResultWait is the helper's wait, on CLOCK_BOOTTIME (§4; 14 s, the
+	// owner's choice: the checker's budget of 12 s and two seconds more;
+	// raised from 5 s); recheck is the interval it looks again in case an
+	// event is lost (§3.3).
+	ResultWait = 14 * time.Second
 	recheck    = 100 * time.Millisecond
 	// timeoutsToHint is the number of timeouts in a row after which the
 	// refusal says to run the elevated status (§3.3).

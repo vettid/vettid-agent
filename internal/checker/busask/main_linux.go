@@ -24,7 +24,8 @@ func Main(name string, stderr io.Writer) int {
 	}
 	// The pass gives Ask its own context, bounded by the rest of the
 	// budget on CLOCK_BOOTTIME; this one only bounds the bus's opening and
-	// polkitd's identity read before that, to the whole budget.
+	// polkitd's identity read before that, to the whole budget (12 s: the
+	// owner's choice, AGENT-LINUX-CHECKER §3.2, §4; budget raised to 12 s).
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(checker.DefaultBudget))
 	defer cancel()
 	member := func() (uint32, error) {

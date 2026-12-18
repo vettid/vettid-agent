@@ -5,6 +5,7 @@ package checker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -647,6 +648,32 @@ func TestAChangeDuringTheQuestionsDiscardsTheAnswers(t *testing.T) {
 	}
 }
 
+// The budget is 12 s (the owner's choice) and holds rule (b)'s settle wait
+// and several rounds of questions asked again after a change: each round
+// after a change costs one wait of Settle.
+func TestTheBudgetHoldsSeveralRoundsOfSettling(t *testing.T) {
+	if DefaultBudget != 12e9 || DefaultBudget < 4*Settle {
+		t.Errorf("budget %d, settle %d", DefaultBudget, Settle)
+	}
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	calls := 0
+	e.cfg.Asker = askerFunc(func() Answer {
+		calls++
+		if calls <= 3 {
+			e.rule("50-a.rules", fmt.Sprint("changed ", calls))
+		}
+		return NoBusAsker{}.Ask(context.Background(), 0)
+	})
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || calls != 4 || !slices.Equal(r.NotChecked, []string{CodeNoBus}) {
+		t.Errorf("%d asks: %+v", calls, r)
+	}
+}
+
 func TestAChangeDuringTheQuestionsPastTheBudgetIsNotChecked(t *testing.T) {
 	e := newEnv(t)
 	e.rule("50-a.rules", "A")
@@ -1073,7 +1100,7 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 			t.Error("no deadline")
 		}
 		left = time.Until(d)
-		e.clock.ns += DefaultBudget + 1e8 // a stable answer at 4.1 s
+		e.clock.ns += DefaultBudget + 1e8 // a stable answer just past the budget
 		return Answer{Result: ResultClear}
 	})
 	id := e.request()

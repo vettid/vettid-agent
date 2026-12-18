@@ -454,8 +454,9 @@ func (lr *linuxRuns) signalChecked() {
 
 // adminWait bounds the wait for the helper's answer to a `check`: the
 // no-bus checks' own bound, the helper's wait for the checker's result
-// (AGENT-LINUX-CHECKER §4), and a margin of 5 s for the folder walks, the
-// polling and the connection (chosen; not in the spec). It is the only
+// (AGENT-LINUX-CHECKER §4; 14 s, raised from 5 s with the checker's budget
+// of 12 s), and a margin of 5 s for the folder walks, the polling and the
+// connection (chosen; not in the spec). It is 10 + 14 + 5 = 29 s, the only
 // connector wait on an admin answer.
 const adminWait = admincheck.Overall + runhelper.ResultWait + 5*time.Second
 
