@@ -23,6 +23,7 @@ func TestNoBudgetLeftAsksNothing(t *testing.T) {
 	e := newEnv(t)
 	e.rule("50-a.rules", "A")
 	e.settle() // a record that long ago saw the inputs: no wait for them
+	slept := e.clock.slept()
 	calls := 0
 	e.cfg.Asker = askerFunc2(func(context.Context) Answer { calls++; return Answer{Result: ResultClear} })
 	e.cfg.Clock = &tickClock{e.clock}
@@ -36,7 +37,7 @@ func TestNoBudgetLeftAsksNothing(t *testing.T) {
 	if calls != 0 {
 		t.Errorf("the asker was called %d times", calls)
 	}
-	if len(e.clock.sleeps) != 0 {
+	if e.clock.slept() != slept {
 		t.Errorf("the pass waited: %v", e.clock.sleeps)
 	}
 }
