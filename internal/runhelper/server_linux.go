@@ -216,10 +216,11 @@ var beforeLastCheck = func(*HiddenGuard) {}
 // Otherwise res is the administrator check's answer with the code merged (its
 // own number kept), and latched says that something showed through, which is
 // told by the guard itself, not by the helper's own flag, set a moment later
-// by the guard's callback. The hidden-path check has the one bound
-// (lastCheckWait); the administrator check that follows a refusal is asked
-// without a second hidden-path check, and both are counted in the
-// connector's start guard.
+// by the guard's callback; the answer is then only "not checked" with the
+// code, the administrator check not asked. The hidden-path check has the one
+// bound (lastCheckWait); the administrator check that follows a refusal
+// that is not a latch is asked without a second hidden-path check, and both
+// are counted in the connector's start guard.
 func (h *Helper) lastCheck() (res AdminResult, refuse, latched bool) {
 	g := h.cfg.Hidden
 	if g == nil {
@@ -231,8 +232,19 @@ func (h *Helper) lastCheck() (res AdminResult, refuse, latched bool) {
 	if code == "" && !latched {
 		return res, false, false
 	}
+	if latched {
+		// The run is ended and its answer is not wanted: the administrator
+		// check is not asked, which could take its whole bound.
+		if code == "" {
+			code = g.Latched()
+		}
+		if code == "" {
+			code = h.hiddenCode()
+		}
+		return AdminResult{Result: AdminNotChecked, Reasons: []string{code}}, true, true
+	}
 	res = h.askMerged(false, code)
-	return res, true, latched
+	return res, true, false
 }
 
 // refusalCode is the `error` code of a run refused for its administrator

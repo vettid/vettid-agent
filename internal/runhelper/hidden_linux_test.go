@@ -614,9 +614,10 @@ func TestHiddenLastCheckFindsWhatNoEventDid(t *testing.T) {
 	tr := newHiddenTree(t)
 	tr.cfg.State, tr.cfg.File = VarlinkValid, VarlinkFile{V: 1}
 	g := NewHiddenGuard(tr.cfg)
+	asked := 0
 	h := New(Config{Cleaners: [2]*Cleaner{testCleaner(t, uint32(os.Getuid())), testCleaner(t, uint32(os.Getuid()))},
 		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Admin: func(uint32) AdminResult { return AdminResult{Result: AdminClear, Gen: 1} }, Hidden: g})
+		Admin: func(uint32) AdminResult { asked++; return AdminResult{Result: AdminClear, Gen: 1} }, Hidden: g})
 	defer h.Close()
 	if _, refuse, _ := h.lastCheck(); refuse {
 		t.Fatal("refused with nothing wrong")
@@ -626,6 +627,9 @@ func TestHiddenLastCheckFindsWhatNoEventDid(t *testing.T) {
 	res, refuse, latched := h.lastCheck()
 	if !refuse || !latched || res.Result != AdminNotChecked || h.hiddenCode() != HiddenNewSock {
 		t.Errorf("%+v %v %v %q", res, refuse, latched, h.hiddenCode())
+	}
+	if asked != 0 {
+		t.Errorf("the administrator check was asked for a latch")
 	}
 }
 

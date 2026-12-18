@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/mcp"
@@ -827,6 +828,33 @@ func TestHiddenPathRefusalsTextAndNoWait(t *testing.T) {
 		if !strings.Contains(got, want) || strings.Contains(got, "in a minute") {
 			t.Errorf("%s: %q", code, got)
 		}
+	}
+	// A hidden path's reason among the checker's, a build's hold included,
+	// gives its text, with no wait.
+	for _, reasons := range [][]string{
+		{checker.CodeGroupsUnchecked, runhelper.HiddenNewSock},
+		{runhelper.HiddenNewSock, checker.CodeGroupsUnchecked},
+		{checker.CodePolkitIdentity, runhelper.HiddenNewSock},
+		{checker.CodeTimeouts, runhelper.HiddenNewSock},
+		{admincheck.NExternal + ":polkit", runhelper.HiddenNewSock},
+	} {
+		lr := newAdminRuns()
+		lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, reasons...))
+		if err := lr.gate(); err != nil {
+			t.Errorf("%v: the gate waited: %v", reasons, err)
+		}
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if !strings.Contains(got, "vettid-agent install --upgrade") {
+			t.Errorf("%v: %q", reasons, got)
+		}
+	}
+	// Without a hidden reason a build's hold still waits and says so.
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, checker.CodePolkitIdentity, checker.CodeGroupsUnchecked))
+	if lr.gate() == nil {
+		t.Error("a build hold did not wait")
 	}
 	if got := textHelperCodes[runhelper.CodeHiddenPath]; !strings.Contains(got, "showed through") || !strings.Contains(got, "try again") {
 		t.Errorf("%q", got)

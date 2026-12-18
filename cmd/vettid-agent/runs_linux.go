@@ -244,14 +244,34 @@ func checkerFailure(reasons []string) (string, bool) {
 	if len(reasons) == 0 {
 		return "", false
 	}
-	first := ""
+	first, hidden := "", ""
+	build := false
 	for _, r := range reasons {
-		if !(strings.HasPrefix(r, "checker:") || strings.HasPrefix(r, "hidden:")) || buildHold(r) {
+		if !(strings.HasPrefix(r, "checker:") || strings.HasPrefix(r, "hidden:")) {
 			return "", false
+		}
+		if strings.HasPrefix(r, "hidden:") {
+			if hidden == "" {
+				hidden = r
+			}
+			continue
+		}
+		if buildHold(r) {
+			build = true
+			continue
 		}
 		if first == "" || r == checker.CodeTimeouts {
 			first = r
 		}
+	}
+	// A hidden path's reason takes the text over the checker's: it is the
+	// one the member can act on (the elevated upgrade, say), where the
+	// checker's say "not available" or "try again" (chosen; not in the spec).
+	if hidden != "" {
+		return hidden, true
+	}
+	if build {
+		return "", false
 	}
 	return first, true
 }

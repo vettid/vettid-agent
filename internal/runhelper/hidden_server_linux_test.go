@@ -322,15 +322,37 @@ func TestRefusalCodeTellsServiceAdminApart(t *testing.T) {
 }
 
 // The guard says it has latched as soon as it has, before onHidden is
-// called, and lastCheck carries that, not the helper's own flag.
+// called, and lastCheck carries that, not the helper's own flag; a latch is
+// refused at once, the administrator check not asked.
 func TestLastCheckTellsTheLatchFromTheGuard(t *testing.T) {
-	h, tr := hiddenHelper(t, false, nil)
+	tr := newHiddenTree(t)
+	g := NewHiddenGuard(tr.cfg)
+	// Started before the helper is made, so that the helper's own callback is
+	// never installed: only the guard knows.
+	g.Start(func(string) {})
+	asked := 0
+	h := New(Config{
+		Cleaners: [2]*Cleaner{testCleaner(t, uint32(os.Getuid())), testCleaner(t, uint32(os.Getuid()))},
+		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Admin:    func(uint32) AdminResult { asked++; return AdminResult{Result: AdminClear, Gen: 7} },
+		Hidden:   g,
+	})
+	t.Cleanup(h.Close)
 	if _, refuse, latched := h.lastCheck(); refuse || latched {
 		t.Fatalf("nothing showing: %v %v", refuse, latched)
 	}
+	if asked != 0 {
+		t.Fatalf("the administrator check was asked %d times with nothing wrong", asked)
+	}
 	sockAt(t, tr.cfg.Dbus).Close()
 	res, refuse, latched := h.lastCheck()
-	if !refuse || !latched || res.Result != AdminNotChecked || h.cfg.Hidden.Latched() != HiddenShown {
-		t.Errorf("%+v %v %v %q", res, refuse, latched, h.cfg.Hidden.Latched())
+	if !refuse || !latched || h.hiddenCode() != "" || g.Latched() != HiddenShown {
+		t.Errorf("%+v %v %v %q %q", res, refuse, latched, h.hiddenCode(), g.Latched())
+	}
+	if res.Result != AdminNotChecked || len(res.Reasons) != 1 || res.Reasons[0] != HiddenShown {
+		t.Errorf("the answer: %+v", res)
+	}
+	if asked != 0 {
+		t.Errorf("the administrator check was asked %d times for a latch", asked)
 	}
 }
