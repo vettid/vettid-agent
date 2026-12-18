@@ -328,6 +328,8 @@ func (r *Run) RemoveSecret() error {
 	}
 	if wipe {
 		werr = overwriteOpen(f)
+	} else if _, perr := entryCheck(f); isHardLink(perr) {
+		werr = errors.Join(werr, errHardLinked(perr))
 	}
 	err = deleteHandle(f)
 	windows.CloseHandle(f)

@@ -474,7 +474,7 @@ jobs:
                    TestReadOutputsRedactAcrossReads TestReadOutputsHeld TestReadOutputsAtTheTotalCap TestReadOutputsNameNTFSRefuses TestReadOutputsHeldForWriting TestReadOutputsAnotherOwner TestReadExactly \
                    TestClearOverwrites TestRemoveSecretOverwrites TestClearReadOnlySecretFile TestClearFolderNotWritable \
                    TestClearOverwriteReadFails TestRemoveSecretOverwriteReadFails TestRemoveSecretReaderDeniesWrite TestClearReadOnlyReadFails \
-                   TestRemoveSecretHardLinked TestClearReadOnlyHardLinked TestClearOverwritesPastOneChunk TestClearOverwriteCap TestClearFlushFails; do
+                   TestRemoveSecretHardLinked TestRemoveSecretHardLinkedDeleteOnly TestClearReadOnlyHardLinked TestClearOverwritesPastOneChunk TestClearOverwriteCap TestClearFlushFails; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # Files handed in and out (A3.10d): the names, caps and sizes,

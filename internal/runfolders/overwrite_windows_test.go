@@ -455,3 +455,37 @@ func TestClearReadOnlyHardLinked(t *testing.T) {
 		t.Errorf("a second Clear: %v", err)
 	}
 }
+
+// TestRemoveSecretHardLinkedDeleteOnly: a secret's file with a second
+// name, held by a reader that denies writing, is opened to delete only:
+// RemoveSecret still says it has another name.
+func TestRemoveSecretHardLinkedDeleteOnly(t *testing.T) {
+	s, _ := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	path, err := r.WriteSecret("token.txt", []byte("not a real secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, filepath.Join(r.Path(Work), "other-name.txt")); err != nil {
+		t.Fatal(err)
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(h) })
+	err = r.RemoveSecret()
+	if err == nil || !strings.Contains(err.Error(), "to overwrite it") || !strings.Contains(err.Error(), "(a hard link)") {
+		t.Errorf("RemoveSecret: %v; want the failed open and the hard link said", err)
+	}
+	wantGone(t, path)
+}

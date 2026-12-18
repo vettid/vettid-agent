@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -48,7 +49,9 @@ func logonBatch(t *testing.T, name string, password []byte) windows.Token {
 	return tok
 }
 
-// as runs f on a thread impersonating tok.
+// as runs f on a thread impersonating tok and returns f's error. A
+// failure to impersonate fails the test, so it is never taken for a
+// refusal of what f does.
 func as(t *testing.T, tok windows.Token, f func() error) error {
 	t.Helper()
 	var imp windows.Token
@@ -56,16 +59,48 @@ func as(t *testing.T, tok windows.Token, f func() error) error {
 		t.Fatal(err)
 	}
 	defer imp.Close()
-	done := make(chan error, 1)
+	type result struct{ setup, err error }
+	done := make(chan result, 1)
 	go func() {
 		runtime.LockOSThread() // never unlocked: the thread ends with the goroutine
 		if err := windows.SetThreadToken(nil, imp); err != nil {
-			done <- fmt.Errorf("SetThreadToken: %w", err)
+			done <- result{setup: fmt.Errorf("SetThreadToken: %w", err)}
 			return
 		}
-		done <- f()
+		done <- result{err: f()}
 	}()
-	return <-done
+	r := <-done
+	if r.setup != nil {
+		t.Fatalf("impersonating the runner: %v", r.setup)
+	}
+	return r.err
+}
+
+// nativeLink gives the file at from a second name to (a full path)
+// through NtSetInformationFile(FileLinkInformation) on a handle opened
+// with FILE_READ_ATTRIBUTES and SYNCHRONIZE only, as against
+// CreateHardLink, which opens the file with FILE_WRITE_ATTRIBUTES. The
+// open's error and the link's are told apart.
+func nativeLink(from, to string) (openErr, linkErr error) {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(from), windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err, nil
+	}
+	defer windows.CloseHandle(h)
+	name := windows.StringToUTF16(`\??\` + to)
+	// FILE_LINK_INFORMATION on 64-bit: ReplaceIfExists (1), pad (7),
+	// RootDirectory (8), FileNameLength (4), FileName.
+	buf := make([]uint64, (20+2*len(name)+7)/8)
+	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
+	*(*uint32)(unsafe.Pointer(&b[16])) = uint32(2 * (len(name) - 1))
+	copy(b[20:], unsafe.Slice((*byte)(unsafe.Pointer(&name[0])), 2*len(name)))
+	var iosb windows.IO_STATUS_BLOCK
+	if err := windows.NtSetInformationFile(h, &iosb, &b[0], uint32(len(b)), windows.FileLinkInformation); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 // createAs makes a file at path, failing if one is there.
@@ -246,6 +281,7 @@ func TestRunnerReach(t *testing.T) {
 			t.Errorf("a file made in key after the entry removal: %v", err)
 		}
 	})
+	nativeLinkMade := false
 	t.Run("secret after its grant", func(t *testing.T) {
 		if err := r.GrantSecret(logon); err != nil {
 			t.Fatalf("GrantSecret: %v", err)
@@ -266,13 +302,36 @@ func TestRunnerReach(t *testing.T) {
 			t.Errorf("a file made in secret: %v", err)
 		}
 		// A second name for the secret's file, in a folder the run may
-		// write: NTFS asks for FILE_WRITE_ATTRIBUTES on the file, which
-		// the runner does not hold.
+		// write. CreateHardLink opens the file with FILE_WRITE_ATTRIBUTES,
+		// which the runner does not hold, so it is refused.
 		link := filepath.Join(r.Path(Work), "secret-link.txt")
 		if err := as(t, tok, func() error { return os.Link(secretPath, link) }); !denied(err) {
-			t.Errorf("a hard link to the secret's file, made in work: %v", err)
+			t.Errorf("CreateHardLink to the secret's file, made in work: %v", err)
 		}
 		wantGone(t, link)
+		// The native call on a handle with FILE_READ_ATTRIBUTES only.
+		// Whatever NTFS answers, the outcome is checked: refused, and no
+		// name made; or made, and then Clear must report the file in
+		// secret/ as not overwritten.
+		native := filepath.Join(r.Path(Work), "secret-native-link.txt")
+		var openErr, linkErr error
+		as(t, tok, func() error { openErr, linkErr = nativeLink(secretPath, native); return nil })
+		if openErr != nil {
+			t.Fatalf("opening the secret's file with FILE_READ_ATTRIBUTES as the runner: %v", openErr)
+		}
+		if linkErr != nil {
+			t.Logf("the native link as the runner: refused (%v)", linkErr)
+			if !errors.Is(linkErr, windows.STATUS_ACCESS_DENIED) {
+				t.Errorf("the native link as the runner: %v, want access denied", linkErr)
+			}
+			wantGone(t, native)
+			return
+		}
+		t.Logf("the native link as the runner: made")
+		if _, err := os.Lstat(native); err != nil {
+			t.Fatalf("the native link succeeded but its name is not there: %v", err)
+		}
+		nativeLinkMade = true
 	})
 	t.Run("another logon of the runner", func(t *testing.T) {
 		// What this run makes with inherited lists, and the secret, are
@@ -326,6 +385,11 @@ func TestRunnerReach(t *testing.T) {
 	var left Left
 	if !errors.As(err, &left) || left.Folder != Tmp {
 		t.Fatalf("Clear: %v, want Left{tmp}", err)
+	}
+	// A second name the runner made for the secret's file: the file in
+	// secret/ is reported as not overwritten.
+	if nativeLinkMade && !strings.Contains(err.Error(), "(a hard link)") {
+		t.Errorf("Clear after the runner linked the secret's file: %v, want the hard link said", err)
 	}
 	// Everything else is gone: the key file, the secret's file and what
 	// the runner made.
