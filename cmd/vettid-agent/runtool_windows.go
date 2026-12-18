@@ -10,10 +10,12 @@ package main
 // (the runner's password read only then), started, waited for, and its
 // redacted answer returned. A call answered pending (or vault_unreachable
 // with the request's id) keeps its slot: when the vault's answer comes
-// after the call has ended, within the session that asked, the run starts
-// in the background and its redacted answer is kept for
-// leash.check_status, in that session only (A3.8b part 4a). A run still
-// waiting when the session ends is given back and never started.
+// after the call has ended, the run starts in the background and its
+// redacted answer is kept for leash.check_status (A3.8b part 4a). The
+// runs are the service's vault link's (sessionLink), which outlives the
+// stub while something is kept (part 4b): a kept run is read only by a
+// caller whose token user is the one that asked, compared exactly. A run
+// still waiting when the link closes is given back and never started.
 //
 // cwd, inputs and output come with a later part (the catalog's
 // `folders`, VAULT-MESSAGING 0.93.0): until then a call with cwd is
@@ -61,8 +63,8 @@ type runSlotOps interface {
 	launch(ctx context.Context, h holder, pr preparedRun, timeout time.Duration, fl runFiles, o runOutcome) runOutcome
 }
 
-// toolRuns is the service's mcp.Runs: one per MCP session, with that
-// session's request client.
+// toolRuns is the service's mcp.Runs: one per vault link, with that
+// link's request client.
 type toolRuns struct {
 	slots   runSlotOps
 	h       holder
@@ -86,6 +88,9 @@ type toolRuns struct {
 	mu     sync.Mutex
 	kept   map[string]*referred // by request id
 	closed bool
+	// onEmpty, if set, is called (without mu) each time the last kept run
+	// is dropped: the host may then close the link.
+	onEmpty func()
 }
 
 func newToolRuns(ss *serviceSlots, h holder, reqs runAsker, log *slog.Logger) *toolRuns {
@@ -147,7 +152,7 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 	if !ok {
 		return nil, t.refusal(o.Err)
 	}
-	ref := &referred{t: t, rr: rr, o: o, way: way, name: c.Name, args: c.Argv[1:], vars: vars, timeout: c.Timeout}
+	ref := &referred{t: t, rr: rr, caller: callerOf(ctx), o: o, way: way, name: c.Name, args: c.Argv[1:], vars: vars, timeout: c.Timeout}
 	out, err := t.reqs.Run(ctx, request.RunRequest{ItemID: c.ItemID, FieldID: c.FieldID, Program: rr.path, SHA256: rr.sha,
 		Argv: c.Argv, How: c.How, Name: c.Name, Env: c.Env, Late: ref.late})
 	var ue *request.Error
@@ -194,6 +199,10 @@ type referred struct {
 	args    []string
 	vars    []runs.Var
 	timeout time.Duration
+
+	// caller is the token user of the stub whose call asked (callerOf):
+	// only that user reads the kept run.
+	caller string
 
 	mu sync.Mutex
 	// ended: the reservation is given back, or claimed for the start: a
@@ -458,13 +467,19 @@ func (t *toolRuns) expireLater(r *referred) bool {
 	}
 	timer := time.AfterFunc(t.keepFor, func() {
 		t.mu.Lock()
+		was := len(t.kept)
 		for id, k := range t.kept {
 			if k == r {
 				delete(t.kept, id)
 			}
 		}
+		emptied := was > 0 && len(t.kept) == 0
+		onEmpty := t.onEmpty
 		t.mu.Unlock()
 		r.wipe()
+		if emptied && onEmpty != nil {
+			onEmpty()
+		}
 	})
 	r.mu.Lock()
 	r.expiry = timer
@@ -472,25 +487,42 @@ func (t *toolRuns) expireLater(r *referred) bool {
 	return true
 }
 
-// Status is mcp.Runs' Status: a run of this session kept for
-// leash.check_status. Only the session that asked reads its runs: a
-// request id is not a capability (chosen; not in the spec; a store bound
-// to the caller and the pairing comes with part 4b).
-func (t *toolRuns) Status(_ context.Context, id string) (*mcp.RunOutcome, bool, error) {
+// Status is mcp.Runs' Status: a run kept for leash.check_status. Only
+// the caller whose call asked reads it, by its token user compared
+// exactly (callerOf; a caller with none reads nothing): a request id is
+// not a capability. To any other caller the run is not known. The runs
+// are the pairing's: a forget or a new pairing closes them.
+func (t *toolRuns) Status(ctx context.Context, id string) (*mcp.RunOutcome, bool, error) {
+	caller := callerOf(ctx)
 	t.mu.Lock()
 	r, ok := t.kept[id]
 	t.mu.Unlock()
-	if !ok {
+	if !ok || caller == "" || r.caller != caller {
 		return nil, false, nil
 	}
 	o, err := r.outcome(id)
 	return o, true, err
 }
 
-// Close ends the session's runs, at once when its MCP session stops
-// serving, and again (doing nothing) when it ends: no run starts after
-// it; every run still waiting for the vault is given back; the kept
-// answers are zeroed and dropped, their expiry stopped. A run already
+// Kept is how many runs are kept (waiting, starting, running, or
+// answered and not yet expired): while any is, the link stays.
+func (t *toolRuns) Kept() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.kept)
+}
+
+// SetOnEmpty sets the call made each time the last kept run is dropped.
+func (t *toolRuns) SetOnEmpty(f func()) {
+	t.mu.Lock()
+	t.onEmpty = f
+	t.mu.Unlock()
+}
+
+// Close ends the link's runs when it closes (and again, doing nothing):
+// no run starts after it; every run still waiting for the vault is
+// given back; the kept answers are zeroed and dropped, their expiry
+// stopped. A run already
 // started goes on to its end, answered to no one (its output is zeroed
 // then).
 func (t *toolRuns) Close() {

@@ -4,8 +4,10 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"sync"
 
 	"github.com/vettid/vettid-agent/internal/access"
+	"github.com/vettid/vettid-agent/internal/leash"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
@@ -49,6 +51,43 @@ type session struct {
 // except that a write to Out that its reader does not take is abandoned
 // after a bounded wait (stopSession). The results it kept are zeroed.
 func (s session) run(ctx context.Context) error {
+	l, err := s.open(ctx)
+	if err != nil {
+		return err
+	}
+	// No run starts once the session stops serving: its runs end as soon
+	// as the MCP session does (and again, doing nothing, at close).
+	l.serve(ctx, s.In, s.Out, true)
+	return l.close()
+}
+
+// sessionLink is a session's vault link: its vault connection, access
+// policy, grants, requests and runs, without the MCP session that uses
+// them (serve). `vettid-agent mcp` serves one MCP session on it and
+// closes it; the service keeps it while a stub is attached or its runs
+// keep something, and the next stub is served on it (AGENT-SEPARATE-
+// ACCOUNT §5, "When the stub leaves").
+type sessionLink struct {
+	s      session
+	logger *slog.Logger
+	mgr    *access.Manager
+	grants *leash.Manager
+	reqs   *request.Client
+	runs   mcp.Runs
+	held   func() bool
+	cancel context.CancelFunc
+	// down is closed once the vault connection has stopped (its Run
+	// returned), with its error in err.
+	down chan struct{}
+	err  error
+	// The link's own goroutines, waited for by close.
+	startDone, clockDone, grantsDone chan struct{}
+	closeOnce                        sync.Once
+	closeErr                         error
+}
+
+// open starts the session's vault link under ctx.
+func (s session) open(ctx context.Context) (*sessionLink, error) {
 	logger := s.Log
 	// The access policy (AG8) and the agent's requests see each event,
 	// and the access policy each vault.status; they are created once the
@@ -77,7 +116,7 @@ func (s session) run(ctx context.Context) error {
 	}
 	conn, err := vaultconn.New(o)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mgr = access.New(conn, s.AccessMinutes*60, nil)
 	// A session starts as after a resume: the saved session is not used on
@@ -89,7 +128,6 @@ func (s session) run(ctx context.Context) error {
 	grants.SetVaultNamed(mgr.VaultNamed)
 	if s.OnManager != nil {
 		s.OnManager(mgr)
-		defer s.OnManager(nil)
 	}
 	// A vault.status sent while the vault is held (CheckHold) also ends
 	// the grants' hold.
@@ -97,7 +135,10 @@ func (s session) run(ctx context.Context) error {
 	// Every grant must name this device (the client's device id); without
 	// one nothing could be checked, so the connector does not run.
 	if err := grants.Bind(conn); err != nil {
-		return err
+		if s.OnManager != nil {
+			s.OnManager(nil)
+		}
+		return nil, err
 	}
 	// A request the vault leaves unanswered, with nothing else from it
 	// since, makes the session unknown until a vault.status answers.
@@ -106,92 +147,123 @@ func (s session) run(ctx context.Context) error {
 	if mcpRequestOptions != nil {
 		mcpRequestOptions(&ro)
 	}
-	var runs mcp.Runs
-	// The session's runs end as soon as it stops serving (closeRuns, in
-	// the serving goroutine), and again, doing nothing, after the request
-	// client has closed (deferred before it): no run starts after the
-	// first, every run still waiting is given back, the kept answers are
-	// zeroed.
-	closeRuns := func() {
-		if c, ok := runs.(interface{ Close() }); ok {
-			c.Close()
-		}
-	}
-	defer closeRuns()
 	reqs = request.New(conn, mgr, ro)
-	// Closed last: it zeroes every result still kept.
-	defer reqs.Close()
-	held := func() bool { return mgr.Held() || grants.Held() }
+	l := &sessionLink{s: s, logger: logger, mgr: mgr, grants: grants, reqs: reqs,
+		held: func() bool { return mgr.Held() || grants.Held() },
+		down: make(chan struct{}), startDone: make(chan struct{}), clockDone: make(chan struct{}), grantsDone: make(chan struct{})}
 	if s.Runs != nil {
-		runs = s.Runs(reqs)
+		l.runs = s.Runs(reqs)
 	}
-	srv := mcp.New(mcp.Options{
-		Requests: reqs,
-		Info:     grants.ConnectionInfo,
-		Held:     held,
-		// While the vault is held, a tool call asks it again whether it
-		// still is, at most once a minute (AGENT-PLAN §4.4).
-		BeforeCall: func() {
-			if held() {
-				mgr.CheckHold()
-			}
-		},
-		Version:   readVersion().Version,
-		Log:       logger,
-		InService: s.InService,
-		Runs:      runs,
-	})
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// The MCP session: In and Out carry its messages and nothing else.
-	// The MCP client ends it by closing In.
-	serveDone := make(chan struct{})
-	go func() {
-		defer close(serveDone)
-		if err := srv.Serve(ctx, s.In, s.Out); err != nil && ctx.Err() == nil {
-			logger.Warn("MCP input failed", "err", "read error")
-		}
-		// No run starts once the session stops serving: its runs end now
-		// (and again, doing nothing, as the session returns).
-		closeRuns()
-		cancel()
-	}()
+	ctx, l.cancel = context.WithCancel(ctx)
 	// A saved session that has not expired is checked once at start
 	// (internal/access Start), through Run's goroutine.
-	startDone := make(chan struct{})
 	go func() {
-		defer close(startDone)
+		defer close(l.startDone)
 		if err := mgr.Start(ctx); err != nil && ctx.Err() == nil {
 			logger.Warn("access session check at start failed", "err", err)
 		}
 	}()
 	// A resume from sleep or a jump of the clock makes the access session
 	// unknown until a vault.status answers (internal/access WatchClock).
-	clockDone := make(chan struct{})
 	go func() {
-		defer close(clockDone)
+		defer close(l.clockDone)
 		mgr.WatchClock(ctx)
 	}()
 	// The grants' status statements are kept fresh (internal/leash Run).
-	grantsDone := make(chan struct{})
 	go func() {
-		defer close(grantsDone)
+		defer close(l.grantsDone)
 		grants.Run(ctx)
 	}()
-	err = conn.Run(ctx)
-	// The check ends with Run (its request fails once Run stops); wait
-	// for it, and for the MCP session (whose tool calls end with ctx),
-	// so that nothing writes to Out or Notices after return; except that
-	// a write to Out that the MCP client does not read is abandoned after
-	// a bounded wait (stopSession).
+	go func() {
+		l.err = conn.Run(ctx)
+		close(l.down)
+	}()
+	return l, nil
+}
+
+// closeRuns ends the link's runs: no run starts after it, every run
+// still waiting is given back, the kept answers are zeroed. It may be
+// called more than once.
+func (l *sessionLink) closeRuns() {
+	if c, ok := l.runs.(interface{ Close() }); ok {
+		c.Close()
+	}
+}
+
+// serve serves one MCP session over in and out on the link, until in
+// ends, ctx ends or the link's vault connection stops. With endRuns, the
+// link's runs end as soon as the MCP session stops serving. When it
+// returns, nothing of this MCP session writes to out any more, except
+// that a write its reader does not take is abandoned after a bounded
+// wait (stopSession).
+func (l *sessionLink) serve(ctx context.Context, in io.Reader, out io.Writer, endRuns bool) {
+	logger := l.logger
+	held := l.held
+	srv := mcp.New(mcp.Options{
+		Requests: l.reqs,
+		Info:     l.grants.ConnectionInfo,
+		Held:     held,
+		// While the vault is held, a tool call asks it again whether it
+		// still is, at most once a minute (AGENT-PLAN §4.4).
+		BeforeCall: func() {
+			if held() {
+				l.mgr.CheckHold()
+			}
+		},
+		Version:   readVersion().Version,
+		Log:       logger,
+		InService: l.s.InService,
+		Runs:      l.runs,
+	})
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// The MCP session: in and out carry its messages and nothing else.
+	// The MCP client ends it by closing in.
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		if err := srv.Serve(ctx, in, out); err != nil && ctx.Err() == nil {
+			logger.Warn("MCP input failed", "err", "read error")
+		}
+		if endRuns {
+			l.closeRuns()
+		}
+		cancel()
+	}()
+	select {
+	case <-ctx.Done():
+	case <-l.down:
+	}
+	// Its tool calls end with ctx; a write to out that the MCP client
+	// does not read is abandoned after a bounded wait.
 	cancel()
-	<-startDone
-	stopSession(serveDone, s.Out, logger)
-	<-grantsDone
-	<-clockDone
-	// Requests the access manager still runs in the background end at
-	// once now that Run has (vaultconn answers ErrStopped).
-	mgr.Wait()
-	return err
+	stopSession(serveDone, out, logger)
+}
+
+// close stops the link and returns its vault connection's error
+// (context.Canceled once close stopped it). The runs end, every result
+// still kept is zeroed, and nothing of the link writes to Notices once
+// it returns. It may be called more than once; each call returns the
+// same error.
+func (l *sessionLink) close() error {
+	l.closeOnce.Do(func() {
+		l.cancel()
+		<-l.down
+		// The check ends with Run (its request fails once Run stops).
+		<-l.startDone
+		<-l.grantsDone
+		<-l.clockDone
+		// Requests the access manager still runs in the background end at
+		// once now that Run has (vaultconn answers ErrStopped).
+		l.mgr.Wait()
+		// Closed after the connection: the request client zeroes every
+		// result still kept, then the runs end.
+		l.reqs.Close()
+		l.closeRuns()
+		if l.s.OnManager != nil {
+			l.s.OnManager(nil)
+		}
+		l.closeErr = l.err
+	})
+	return l.closeErr
 }

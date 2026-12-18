@@ -1,0 +1,342 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/leash/request"
+	"github.com/vettid/vettid-agent/internal/mcp"
+	"github.com/vettid/vettid-agent/internal/state"
+)
+
+// keptRuns is an mcp.Runs that keeps what the test says, as toolRuns
+// does, and records who asked it.
+type keptRuns struct {
+	mu      sync.Mutex
+	kept    int
+	onEmpty func()
+	closed  int
+	callers []string // callerOf of each Status
+}
+
+func (k *keptRuns) Run(context.Context, mcp.RunCall) (*mcp.RunOutcome, error) {
+	return nil, errors.New("not here")
+}
+
+func (k *keptRuns) Status(ctx context.Context, _ string) (*mcp.RunOutcome, bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.callers = append(k.callers, callerOf(ctx))
+	return nil, false, nil
+}
+
+func (k *keptRuns) Kept() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.kept
+}
+
+func (k *keptRuns) SetOnEmpty(f func()) {
+	k.mu.Lock()
+	k.onEmpty = f
+	k.mu.Unlock()
+}
+
+func (k *keptRuns) Close() {
+	k.mu.Lock()
+	k.closed++
+	k.kept = 0
+	k.mu.Unlock()
+}
+
+// empty drops what is kept, as an expiry does.
+func (k *keptRuns) empty() {
+	k.mu.Lock()
+	k.kept = 0
+	f := k.onEmpty
+	k.mu.Unlock()
+	if f != nil {
+		f()
+	}
+}
+
+func (k *keptRuns) state() (closed int, callers []string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.closed, slices.Clone(k.callers)
+}
+
+// linkHost is a paired service host whose links get runs from newRuns;
+// made counts the links opened.
+type linkHost struct {
+	*testHost
+	made int
+	runs []*keptRuns
+	mu   sync.Mutex
+	kept int // what each new link's runs keep
+}
+
+func startLinkHost(t *testing.T, kept int) *linkHost {
+	t.Helper()
+	v := newVault(t)
+	dir := pairedDir(t, v)
+	withTestMCP(t, v, nil)
+	pairOptions = nil
+	lh := &linkHost{kept: kept}
+	h := &serviceHost{Dir: dir, IdleStop: time.Minute, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Protectors: serviceProtectors(dir),
+		resolve:    func(string) state.Protector { return cmdTestProtector{} },
+		ToolRuns: func(*request.Client) mcp.Runs {
+			lh.mu.Lock()
+			defer lh.mu.Unlock()
+			lh.made++
+			k := &keptRuns{kept: lh.kept}
+			lh.runs = append(lh.runs, k)
+			return k
+		}}
+	th := &testHost{h: h, clients: make(chan *hostConn), done: make(chan error, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	th.cancel = cancel
+	go func() {
+		th.done <- h.Serve(ctx, func(ctx context.Context) (*hostConn, error) {
+			select {
+			case c := <-th.clients:
+				return c, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-th.done:
+		case <-time.After(10 * time.Second):
+			t.Error("the host did not stop")
+		}
+	})
+	lh.testHost = th
+	return lh
+}
+
+func (lh *linkHost) links() (int, []*keptRuns) {
+	lh.mu.Lock()
+	defer lh.mu.Unlock()
+	return lh.made, slices.Clone(lh.runs)
+}
+
+// msgStatus asks leash.check_status for a run's id.
+const msgStatus = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"leash.check_status","arguments":{"request_id":"01JB2Z6V9K3M4N5P6Q7R8S9REQ"}}}`
+
+// stubAs serves one stub of user: it lists the tools, asks
+// leash.check_status once, waits until the runs have been asked, and
+// leaves. It returns once the host has closed the stub's connection.
+func (lh *linkHost) stubAs(t *testing.T, user string) {
+	t.Helper()
+	server, client := net.Pipe()
+	closed := make(chan struct{})
+	var once sync.Once
+	c := &hostConn{rw: server, op: channel.OpMCP, user: user,
+		accept: func() error { return nil },
+		refuse: func(error) error { once.Do(func() { close(closed) }); return server.Close() },
+		close: func() error {
+			once.Do(func() { close(closed) })
+			return server.Close()
+		},
+		setDeadline: server.SetDeadline,
+	}
+	select {
+	case lh.clients <- c:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the host took no client")
+	}
+	_, before := lh.asked()
+	_ = client.SetDeadline(time.Now().Add(20 * time.Second))
+	go func() { _, _ = io.WriteString(client, msgInit+"\n"+msgList+"\n"+msgStatus+"\n") }()
+	if names := toolNames(t, client); !slices.Contains(names, "leash.run_with_secret") {
+		t.Fatalf("not the paired session: tools %v", names)
+	}
+	go func() { _, _ = io.Copy(io.Discard, client) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for _, n := lh.asked(); n == before; _, n = lh.asked() {
+		if time.Now().After(deadline) {
+			t.Fatal("leash.check_status did not reach the runs")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	client.Close()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stub's session did not end")
+	}
+}
+
+// asked is the callers of every link's runs' Status, and how many.
+func (lh *linkHost) asked() ([]string, int) {
+	_, runs := lh.links()
+	var all []string
+	for _, k := range runs {
+		_, c := k.state()
+		all = append(all, c...)
+	}
+	return all, len(all)
+}
+
+// linkState is whether the host keeps a link, and whether one is attached.
+func (lh *linkHost) linkState() (kept, attached bool) {
+	lh.h.mu.Lock()
+	defer lh.h.mu.Unlock()
+	if lh.h.link == nil {
+		return false, false
+	}
+	return true, lh.h.link.attached
+}
+
+func waitLink(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+const (
+	memberA = "S-1-5-21-1000000001-1000000002-1000000003-1001"
+	memberB = "S-1-5-21-1000000001-1000000002-1000000003-1002"
+)
+
+// TestHostLinkOutlivesStub: while the runs keep something, the vault link
+// outlives the stub that opened it; the next stub is served on the same
+// link (its runs are asked with that stub's own token user); once nothing
+// is kept and no stub is attached, the link closes and its runs end.
+func TestHostLinkOutlivesStub(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	if kept, attached := lh.linkState(); !kept || attached {
+		t.Fatalf("after the stub left: link kept %v, attached %v", kept, attached)
+	}
+	made, runs := lh.links()
+	if closed, _ := runs[0].state(); made != 1 || closed != 0 {
+		t.Fatalf("after the stub left: %d links, runs closed %d times", made, closed)
+	}
+	if lh.h.Held() == 0 {
+		t.Error("the kept link does not hold the host")
+	}
+	lh.stubAs(t, memberB)
+	made, _ = lh.links()
+	if callers, _ := lh.asked(); made != 1 || !slices.Equal(callers, []string{memberA, memberB}) {
+		t.Fatalf("links %d, callers %v", made, callers)
+	}
+	lh.h.mu.Lock()
+	rec := lh.h.link.rec
+	lh.h.mu.Unlock()
+	runs[0].empty()
+	waitLink(t, "the link was not closed once nothing was kept", func() bool { kept, _ := lh.linkState(); return !kept })
+	if closed, _ := runs[0].state(); closed != 1 {
+		t.Fatalf("runs closed %d times", closed)
+	}
+	if !allZero(rec.Device) || !allZero(rec.Leash) {
+		t.Fatal("the link's record was not cleared when it closed")
+	}
+	// The next stub opens a new link.
+	lh.stubAs(t, memberA)
+	if made, _ = lh.links(); made != 2 {
+		t.Fatalf("links %d, want 2", made)
+	}
+}
+
+// TestHostLinkClosesWithStub: with nothing kept, the link closes as the
+// stub leaves, its runs ended and its record cleared.
+func TestHostLinkClosesWithStub(t *testing.T) {
+	lh := startLinkHost(t, 0)
+	lh.stubAs(t, memberA)
+	if kept, _ := lh.linkState(); kept {
+		t.Fatal("the link outlived the stub with nothing kept")
+	}
+	_, runs := lh.links()
+	if closed, _ := runs[0].state(); closed != 1 {
+		t.Fatalf("runs closed %d times", closed)
+	}
+}
+
+// TestHostLinkEndsAtForget: an administrator's pair or forget closes the
+// kept link first: its runs end (the kept answers are zeroed) before the
+// command runs.
+func TestHostLinkEndsAtForget(t *testing.T) {
+	for _, op := range []channel.Op{channel.OpForget, channel.OpPair} {
+		lh := startLinkHost(t, 1)
+		lh.stubAs(t, memberA)
+		if !lh.h.claimExclusive(context.Background(), op) {
+			t.Fatalf("%s: not claimed", op)
+		}
+		kept, _ := lh.linkState()
+		_, runs := lh.links()
+		closed, _ := runs[0].state()
+		lh.h.releaseExclusive()
+		if kept || closed != 1 {
+			t.Fatalf("%s: link kept %v, runs closed %d times", op, kept, closed)
+		}
+	}
+}
+
+// TestHostLinkEndsAtStop: the host's stop closes the kept link, its runs
+// ended, before Serve returns.
+func TestHostLinkEndsAtStop(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	lh.cancel()
+	if err := lh.waitStopped(t, 10*time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stopped: %v", err)
+	}
+	_, runs := lh.links()
+	if closed, _ := runs[0].state(); closed != 1 {
+		t.Fatalf("runs closed %d times", closed)
+	}
+	if kept, _ := lh.linkState(); kept {
+		t.Fatal("the link is still kept")
+	}
+}
+
+// TestHostAdminOpsReadNoRun: the administrator's commands (status, live)
+// never ask the link's runs: a kept run is read only through a stub's
+// leash.check_status.
+func TestHostAdminOpsReadNoRun(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	_, before := lh.asked()
+	for _, op := range []channel.Op{channel.OpStatus, channel.OpLive} {
+		fc := lh.connect(t, op)
+		if a := fc.waitAnswer(t); a != "accept" {
+			t.Fatalf("%s: %s", op, a)
+		}
+		if err := channel.SendRequest(fc, channel.Request{}); err != nil {
+			t.Fatal(err)
+		}
+		out, code := fc.console(t)
+		t.Logf("%s: exit %d, %d bytes", op, code, len(out))
+	}
+	if callers, n := lh.asked(); n != before {
+		t.Fatalf("the runs were asked by an administrator's command: %v", callers)
+	}
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
