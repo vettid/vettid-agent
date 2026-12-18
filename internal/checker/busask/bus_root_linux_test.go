@@ -203,7 +203,7 @@ func TestRootAskNoSession(t *testing.T) {
 	rb := recorded(a)
 	defer a.Close()
 	start := time.Now()
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%v: %+v", time.Since(start), got)
 	if got.Result != checker.ResultClear || got.Polkit == "" || len(got.NotChecked) != 0 || len(got.Reasons) != 0 {
 		t.Fatalf("%+v", got)
@@ -234,7 +234,7 @@ func TestRootAskInSession(t *testing.T) {
 	a := realAsker(context.Background())
 	rb := recorded(a)
 	defer a.Close()
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%+v asked %v", got, rb.asked())
 	if got.Result != checker.ResultClear {
 		t.Fatalf("a fresh member must be clear: %+v", got)
@@ -267,7 +267,7 @@ func TestRootAskPolkitStopped(t *testing.T) {
 	if _, _, known := a.Identity(); known {
 		t.Error("polkitd's identity is known while it is stopped")
 	}
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%+v", got)
 	if got.Result != checker.ResultNotChecked || len(got.NotChecked) != 1 || got.NotChecked[0] != checker.CodePolkitDown {
 		t.Errorf("%+v", got)
@@ -286,7 +286,7 @@ func TestRootAskLogindStopped(t *testing.T) {
 	defer cancel()
 	a := realAsker(ctx)
 	defer a.Close()
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%+v", got)
 	if got.Result != checker.ResultNotChecked || len(got.NotChecked) != 1 || got.NotChecked[0] != checker.CodeLogind {
 		t.Errorf("%+v", got)
@@ -311,7 +311,7 @@ func TestRootAskSessionOpenedDuringThePass(t *testing.T) {
 	}
 	rb := recorded(a)
 	defer a.Close()
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%+v rounds %d asked %v", got, rounds, rb.asked())
 	if rounds != 2 {
 		t.Errorf("the pass was asked %d times, want 2: the first answers are discarded", rounds)
@@ -454,7 +454,7 @@ func TestRootAskLingeringMember(t *testing.T) {
 	a := realAsker(context.Background())
 	rb := recorded(a)
 	defer a.Close()
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%+v asked %v", got, rb.asked())
 	if got.Result != checker.ResultClear {
 		t.Fatalf("a fresh member must be clear: %+v", got)
@@ -514,7 +514,7 @@ func TestRootAskSessionEndsBetweenListAndClass(t *testing.T) {
 		t.Logf("the vanished session's Class read: %v (as the seam gives it: %v)", raw, staleErr)
 	}
 	defer a.Close()
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%+v lists %d", got, rb.listed)
 	if !errors.Is(staleErr, ErrNoSuchSession) {
 		t.Errorf("a read of the vanished session gave %v, not ErrNoSuchSession", staleErr)
@@ -542,7 +542,7 @@ func TestRootAskWaiterKilledDuringThePass(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	defer a.Close()
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%+v", got)
 	if got.Result != checker.ResultNotChecked || len(got.NotChecked) != 1 || got.NotChecked[0] != checker.CodeNoSessionSubj {
 		t.Errorf("%+v", got)
@@ -653,7 +653,7 @@ func TestRootAskSeatSession(t *testing.T) {
 	if _, err := b.UserActive(context.Background(), uidOf(t, u)); err != nil {
 		t.Fatalf("UserActive: %v", err)
 	}
-	got := a.Ask(uidOf(t, u))
+	got := a.Ask(a.Ctx, uidOf(t, u))
 	t.Logf("%+v asked %v", got, rb.asked())
 	// A local session on a stock desktop with PackageKit (Ubuntu 26.04) is
 	// granted PackageKit's offline-update triggers (yes for an inactive
@@ -677,7 +677,10 @@ type countAsker struct {
 	n int
 }
 
-func (c *countAsker) Ask(uid uint32) checker.Answer { c.n++; return c.BusAsker.Ask(uid) }
+func (c *countAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
+	c.n++
+	return c.BusAsker.Ask(ctx, uid)
+}
 
 // polkitd restarted during a pass (from the hook between the questions and
 // the second read): the pass's identity read at its end differs, the answers
@@ -694,12 +697,7 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 	e.cfg.Member = func() (uint32, error) { return uid, nil }
 	e.cfg.Boot = checker.BootID
 	run := func(between func()) (int, checker.Result) {
-		clock := checker.BootClock()
-		now, _ := clock.Now()
-		ctx, cancel, left := BootContext(clock.Now, now+checker.DefaultBudget)
-		defer cancel()
-		a := realAsker(ctx)
-		a.Left = left
+		a := realAsker(context.Background())
 		a.Between = between
 		ca := &countAsker{BusAsker: a}
 		e.cfg.Asker, e.cfg.Polkit = ca, a

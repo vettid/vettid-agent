@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/checker"
@@ -216,7 +218,7 @@ func names(b *fakeBus) []string {
 
 func TestNoSessionAsksOnlyTheWaiter(t *testing.T) {
 	b, h := newBus(), newHost()
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultClear || got.Polkit != "124" || len(got.Reasons) != 0 || len(got.NotChecked) != 0 {
 		t.Fatalf("%+v", got)
 	}
@@ -235,7 +237,7 @@ func TestManagerClassOnlyIsNone(t *testing.T) {
 		b.class = func(Session, int) (string, error) { return class, nil }
 		// a manager-class session has no process of the member's in it:
 		// were it asked, it would be "could not check".
-		got := asker(b, h).Ask(member)
+		got := asker(b, h).Ask(context.Background(), member)
 		if got.Result != checker.ResultClear {
 			t.Errorf("%s: %+v", class, got)
 		}
@@ -252,7 +254,7 @@ func TestOtherUsersSessionsAreNotTheMembers(t *testing.T) {
 		s.UID = member + 1
 		return []Session{s}, nil
 	}
-	if got := asker(b, h).Ask(member); got.Result != checker.ResultClear {
+	if got := asker(b, h).Ask(context.Background(), member); got.Result != checker.ResultClear {
 		t.Errorf("%+v", got)
 	}
 }
@@ -264,7 +266,7 @@ func TestSessionsAreAskedThroughTheirProcesses(t *testing.T) {
 	}
 	b.userActive = true
 	h.procs = map[string]Proc{"2": {PID: 611, Start: 1}, "c1": {PID: 622, Start: 2}}
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultClear {
 		t.Fatalf("%+v", got)
 	}
@@ -281,7 +283,7 @@ func TestSessionsAreAskedThroughTheirProcesses(t *testing.T) {
 func TestSessionWithNoProcessIsNotChecked(t *testing.T) {
 	b, h := newBus(), newHost()
 	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "seat0")}, nil }
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeSessionProcess}) {
 		t.Errorf("%+v", got)
 	}
@@ -298,7 +300,7 @@ func TestNoSuchSessionReadsAgain(t *testing.T) {
 		}
 		return "manager", nil // and the list now reads as none
 	}
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultClear {
 		t.Errorf("%+v", got)
 	}
@@ -312,7 +314,7 @@ func TestNoSuchSessionForeverIsNotChecked(t *testing.T) {
 	b, h := newBus(), newHost()
 	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "")}, nil }
 	b.class = func(Session, int) (string, error) { return "", ErrNoSuchSession }
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogind}) {
 		t.Errorf("%+v", got)
 	}
@@ -347,7 +349,7 @@ func TestLogindErrorsAreNeverNone(t *testing.T) {
 	} {
 		b, h := newBus(), newHost()
 		mod(b)
-		got := asker(b, h).Ask(member)
+		got := asker(b, h).Ask(context.Background(), member)
 		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogind}) {
 			t.Errorf("%s: %+v", name, got)
 		}
@@ -381,7 +383,7 @@ func TestSessionsChangedDuringTheQuestionsDiscardThem(t *testing.T) {
 		}
 		a := asker(b, h)
 		a.Between = func() { calls++ }
-		got := a.Ask(member)
+		got := a.Ask(context.Background(), member)
 		switch {
 		case c.wantAgain && calls < 2:
 			t.Errorf("%s: asked once (%d rounds): %+v", name, calls, got)
@@ -406,7 +408,7 @@ func TestSessionsKeepChangingIsNotChecked(t *testing.T) {
 	for i := 1; i < 100; i++ {
 		h.procs[fmt.Sprint("s", i)] = Proc{PID: 700 + i, Start: 1}
 	}
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogindChanged}) {
 		t.Errorf("%+v", got)
 	}
@@ -417,7 +419,7 @@ func TestADifferentProcessForASessionDiscards(t *testing.T) {
 	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "")}, nil }
 	h.procs = map[string]Proc{"2": {PID: 611, Start: 1}}
 	h.inSession = func(Proc, string) bool { return false } // gone, or another
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogindChanged}) {
 		t.Errorf("%+v", got)
 	}
@@ -434,7 +436,7 @@ func TestVersionGate(t *testing.T) {
 		{"0.105", false, false}, {"", false, false}, {"12x", false, false}, {"99999", false, false}, {"-124", false, false}} {
 		b, h := newBus(), newHost()
 		b.version = c.version
-		got := asker(b, h).Ask(member)
+		got := asker(b, h).Ask(context.Background(), member)
 		if !c.ok {
 			if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodePolkitVersion}) || len(b.checkSeen) != 0 {
 				t.Errorf("%q: %+v", c.version, got)
@@ -462,7 +464,7 @@ func TestVersionGate(t *testing.T) {
 func TestPidfdThatCannotBeMadeHasNoFallback(t *testing.T) {
 	b, h := newBus(), newHost()
 	h.pidfdErr = errors.New("ENOSYS")
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodePolkitPidfd}) {
 		t.Errorf("%+v", got)
 	}
@@ -471,7 +473,7 @@ func TestPidfdThatCannotBeMadeHasNoFallback(t *testing.T) {
 	}
 	// on 123 no pidfd is made, so the same host is fine
 	b.version = "123"
-	if got := asker(b, h).Ask(member); got.Result != checker.ResultClear {
+	if got := asker(b, h).Ask(context.Background(), member); got.Result != checker.ResultClear {
 		t.Errorf("123: %+v", got)
 	}
 }
@@ -515,7 +517,7 @@ func TestIdentity(t *testing.T) {
 	if _, _, known := a.Identity(); known {
 		t.Error("no bus: known")
 	}
-	if got := a.Ask(member); got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeBus}) {
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeBus}) {
 		t.Errorf("%+v", got)
 	}
 }
@@ -541,7 +543,7 @@ func TestPolkitAbsent(t *testing.T) {
 		b, h := newBus(), newHost()
 		b.versionErr = noName
 		h.installed, h.instErr, b.has, b.act, b.namesErr = c.installed, c.instErr, c.has, c.act, c.namesErr
-		got := asker(b, h).Ask(member)
+		got := asker(b, h).Ask(context.Background(), member)
 		if got.Result != c.want || (c.code != "" && !slices.Equal(got.NotChecked, []string{c.code})) || len(b.checkSeen) != 0 {
 			t.Errorf("%s: %+v", c.name, got)
 		}
@@ -557,7 +559,7 @@ func TestMapping(t *testing.T) {
 	// a grant without a password of an administrator's action is admin
 	b, h := newBus(), newHost()
 	b.check = func(Subject, string) (CheckReply, error) { return CheckReply{Authorized: true}, nil }
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultAdmin || !slices.Equal(got.Reasons, []string{"polkit_grant:org.example.admin"}) {
 		t.Errorf("%+v", got)
 	}
@@ -565,7 +567,7 @@ func TestMapping(t *testing.T) {
 	b.check = func(_ Subject, a string) (CheckReply, error) {
 		return CheckReply{Authorized: a == "org.example.admin", Temporary: true, Challenge: a != "org.example.admin"}, nil
 	}
-	if got := asker(b, h).Ask(member); got.Result != checker.ResultClear {
+	if got := asker(b, h).Ask(context.Background(), member); got.Result != checker.ResultClear {
 		t.Errorf("temporary: %+v", got)
 	}
 	// an error for an action polkit lists is not checked
@@ -575,13 +577,13 @@ func TestMapping(t *testing.T) {
 		}
 		return CheckReply{Authorized: true}, nil
 	}
-	got = asker(b, h).Ask(member)
+	got = asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodePolkitCheck}) {
 		t.Errorf("error: %+v", got)
 	}
 	// a bad reply is its own code
 	b.check = func(Subject, string) (CheckReply, error) { return CheckReply{}, ErrBadReply }
-	if got := asker(b, h).Ask(member); !slices.Equal(got.NotChecked, []string{checker.CodePolkitReply}) {
+	if got := asker(b, h).Ask(context.Background(), member); !slices.Equal(got.NotChecked, []string{checker.CodePolkitReply}) {
 		t.Errorf("bad reply: %+v", got)
 	}
 	// admin wins over a part that could not be checked (§11.1: the
@@ -592,7 +594,7 @@ func TestMapping(t *testing.T) {
 		}
 		return CheckReply{}, errors.New("x")
 	}
-	if got := asker(b, h).Ask(member); got.Result != checker.ResultAdmin {
+	if got := asker(b, h).Ask(context.Background(), member); got.Result != checker.ResultAdmin {
 		t.Errorf("admin and not checked: %+v", got)
 	}
 }
@@ -602,7 +604,7 @@ func TestLongActionIdsKeepTheirEnd(t *testing.T) {
 	b, h := newBus(), newHost()
 	b.actions = map[string]admincheck.Action{id: {ID: id, Any: admincheck.AuthAdmin, Inactive: admincheck.AuthAdmin, Active: admincheck.AuthAdmin}}
 	b.check = func(Subject, string) (CheckReply, error) { return CheckReply{Authorized: true}, nil }
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultAdmin || len(got.Reasons) != 1 || got.Reasons[0] != "polkit_grant:"+admincheck.Name(id[len(id)-40:]) {
 		t.Errorf("%+v", got)
 	}
@@ -616,7 +618,7 @@ func TestActionsMissingOrFailing(t *testing.T) {
 	} {
 		b, h := newBus(), newHost()
 		mod(b)
-		got := asker(b, h).Ask(member)
+		got := asker(b, h).Ask(context.Background(), member)
 		want := checker.CodePolkitActions
 		if name == "badreply" {
 			want = checker.CodePolkitReply
@@ -630,7 +632,7 @@ func TestActionsMissingOrFailing(t *testing.T) {
 func TestConditionsUnreadable(t *testing.T) {
 	b, h := newBus(), newHost()
 	h.condsErr = errors.New("x")
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeConditions}) {
 		t.Errorf("%+v", got)
 	}
@@ -639,7 +641,7 @@ func TestConditionsUnreadable(t *testing.T) {
 func TestWaiterThatCannotBeMade(t *testing.T) {
 	b, h := newBus(), newHost()
 	h.waiterErr = errors.New("x")
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeNoSessionSubj}) {
 		t.Errorf("%+v", got)
 	}
@@ -667,7 +669,7 @@ func TestKindIsLogindsNotTheAnswers(t *testing.T) {
 	// The rule makes every action ask, whatever the stock defaults said:
 	// not granted without a password, so clear.
 	b, h := setup(func(Subject, string) (CheckReply, error) { return CheckReply{Challenge: true}, nil })
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultClear || len(got.NotChecked) != 0 {
 		t.Errorf("a rule that asks: %+v", got)
 	}
@@ -684,7 +686,7 @@ func TestKindIsLogindsNotTheAnswers(t *testing.T) {
 		}
 		return CheckReply{Authorized: true}, nil
 	})
-	got = asker(b, h).Ask(member)
+	got = asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultAdmin || !slices.Equal(got.Reasons, []string{"polkit_grant:org.example.a3"}) {
 		t.Errorf("a real grant among the rule's answers: %+v", got)
 	}
@@ -696,7 +698,7 @@ func TestTheSessionLeaderIsSkipped(t *testing.T) {
 	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "")}, nil }
 	b.leader = 611
 	h.procs = map[string]Proc{"2": {PID: 611, Start: 1}}
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeSessionProcess}) {
 		t.Errorf("only the leader: %+v", got)
 	}
@@ -710,14 +712,14 @@ func TestLeaderErrors(t *testing.T) {
 	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "")}, nil }
 	h.procs = map[string]Proc{"2": {PID: 611, Start: 1}}
 	b.leaderErr = ErrNoSuchSession // the session ended since the list
-	got := asker(b, h).Ask(member)
+	got := asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogindChanged}) {
 		t.Errorf("%+v", got)
 	}
 	b, h = newBus(), newHost()
 	b.sessions = func(int) ([]Session, error) { return []Session{sess("2", "")}, nil }
 	b.leaderErr = errors.New("x")
-	got = asker(b, h).Ask(member)
+	got = asker(b, h).Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogind}) {
 		t.Errorf("%+v", got)
 	}
@@ -732,7 +734,7 @@ func TestWaiterThatDiesIsDiscarded(t *testing.T) {
 	b.check = func(Subject, string) (CheckReply, error) { return CheckReply{Authorized: true}, nil } // a grant
 	a := asker(b, h)
 	a.Between = func() { up = false }
-	got := a.Ask(member)
+	got := a.Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeNoSessionSubj}) {
 		t.Errorf("%+v", got)
 	}
@@ -746,7 +748,7 @@ func TestWaiterThatDiesIsDiscarded(t *testing.T) {
 	b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 611}, nil }
 	a = asker(b, h)
 	a.Between = func() { up = false }
-	if got := a.Ask(member); got.Result != checker.ResultAdmin {
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
 		t.Errorf("%+v", got)
 	}
 }
@@ -755,23 +757,26 @@ func TestWaiterThatDiesIsDiscarded(t *testing.T) {
 func TestReadyBoundFollowsTheBudget(t *testing.T) {
 	b, h := newBus(), newHost()
 	a := asker(b, h)
-	a.Left = func() time.Duration { return 300 * time.Millisecond }
-	a.Ask(member)
-	if h.readyAsked != 300*time.Millisecond {
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	a.Ask(ctx, member)
+	cancel()
+	if h.readyAsked > 300*time.Millisecond || h.readyAsked < 200*time.Millisecond {
 		t.Errorf("ready bound %v", h.readyAsked)
 	}
 	b, h = newBus(), newHost()
 	a = asker(b, h)
-	a.Left = func() time.Duration { return 10 * time.Second }
-	a.Ask(member)
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	a.Ask(ctx, member)
+	cancel()
 	if h.readyAsked != 2*time.Second {
 		t.Errorf("ready bound %v", h.readyAsked)
 	}
 	// no time left: the child is not started
 	b, h = newBus(), newHost()
 	a = asker(b, h)
-	a.Left = func() time.Duration { return 0 }
-	got := a.Ask(member)
+	ctx, cancel = context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	got := a.Ask(ctx, member)
 	if h.started != 0 || got.Result != checker.ResultNotChecked {
 		t.Errorf("started %d: %+v", h.started, got)
 	}
@@ -784,7 +789,7 @@ func TestUseAfterClose(t *testing.T) {
 	if _, _, known := a.Identity(); known {
 		t.Error("identity after close")
 	}
-	got := a.Ask(member)
+	got := a.Ask(context.Background(), member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeBus}) {
 		t.Errorf("%+v", got)
 	}
@@ -798,40 +803,9 @@ func TestBudgetStopsTheProcessSearch(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	a := asker(b, h)
-	a.Ctx = ctx
-	got := a.Ask(member)
+	got := a.Ask(ctx, member)
 	if got.Result != checker.ResultNotChecked {
 		t.Errorf("%+v", got)
-	}
-}
-
-func TestBootContext(t *testing.T) {
-	now := int64(1000)
-	var mu sync.Mutex
-	clock := func() (int64, error) { mu.Lock(); defer mu.Unlock(); return now, nil }
-	ctx, cancel, left := BootContext(clock, now+int64(150*time.Millisecond))
-	defer cancel()
-	if left() <= 0 || left() > 150*time.Millisecond {
-		t.Errorf("left %v", left())
-	}
-	// the boot clock jumps (a suspend) past the deadline while the process's
-	// own timer has far to go: the context ends when the timer next looks
-	mu.Lock()
-	now += int64(10 * time.Second)
-	mu.Unlock()
-	select {
-	case <-ctx.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("the context did not end on the boot clock")
-	}
-	if left() != 0 {
-		t.Errorf("left %v", left())
-	}
-	// an unreadable clock ends it at once
-	ctx2, cancel2, _ := BootContext(func() (int64, error) { return 0, errors.New("x") }, 1e18)
-	defer cancel2()
-	if ctx2.Err() == nil {
-		t.Error("an unreadable clock did not end the context")
 	}
 }
 
@@ -858,7 +832,7 @@ func TestParallelQuestionsAreBounded(t *testing.T) {
 		mu.Unlock()
 		return CheckReply{Authorized: true}, nil
 	}
-	if got := asker(b, h).Ask(member); got.Result != checker.ResultClear {
+	if got := asker(b, h).Ask(context.Background(), member); got.Result != checker.ResultClear {
 		t.Fatalf("%+v", got)
 	}
 	if peak > 8 || len(b.checkSeen) != 200 {
@@ -871,8 +845,7 @@ func TestBudgetEndsTheQuestions(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	b.check = func(Subject, string) (CheckReply, error) { cancel(); return CheckReply{}, ctx.Err() }
 	a := asker(b, h)
-	a.Ctx = ctx
-	got := a.Ask(member)
+	got := a.Ask(ctx, member)
 	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeBudget}) {
 		t.Errorf("%+v", got)
 	}
@@ -881,7 +854,7 @@ func TestBudgetEndsTheQuestions(t *testing.T) {
 func TestCloseClosesTheBus(t *testing.T) {
 	b := newBus()
 	a := asker(b, newHost())
-	a.Ask(member)
+	a.Ask(context.Background(), member)
 	a.Close()
 	if !b.closed {
 		t.Error("the connection stayed open")
@@ -897,6 +870,45 @@ func TestParseVersion(t *testing.T) {
 	for _, s := range []string{"", "0.105", "1e3", " 124", "12345", "+12"} {
 		if _, ok := ParseVersion(s); ok {
 			t.Errorf("%q read", s)
+		}
+	}
+}
+
+// Whatever reaches the result from the bus is valid text, or the pass is
+// not checked, never clear (the seam is checked, not only the decoders).
+func TestInvalidTextFromTheBusIsNotChecked(t *testing.T) {
+	bad := []string{"a\xffb", "a\x00b", strings.Repeat("a", MaxString+1)}
+	for _, s := range bad {
+		// the version
+		b, h := newBus(), newHost()
+		b.version = s
+		if got := asker(b, h).Ask(context.Background(), member); got.Result != checker.ResultNotChecked || got.Polkit != "" {
+			t.Errorf("version %q: %+v", s, got)
+		}
+		// an action id, with every answer a grant
+		b, h = newBus(), newHost()
+		b.actions = map[string]admincheck.Action{s: {ID: s, Any: admincheck.AuthAdmin, Inactive: admincheck.AuthAdmin, Active: admincheck.AuthAdmin}}
+		b.check = func(Subject, string) (CheckReply, error) { return CheckReply{Authorized: true}, nil }
+		got := asker(b, h).Ask(context.Background(), member)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodePolkitReply}) || len(got.Reasons) != 0 {
+			t.Errorf("action %q: %+v", s, got)
+		}
+		// a session's id
+		b, h = newBus(), newHost()
+		b.sessions = func(int) ([]Session, error) { return []Session{sess(s, "")}, nil }
+		got = asker(b, h).Ask(context.Background(), member)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogind}) {
+			t.Errorf("session %q: %+v", s, got)
+		}
+	}
+	// the text of what is carried is only ever from a bounded alphabet
+	b, h := newBus(), newHost()
+	b.actions = map[string]admincheck.Action{"org.example.é": {ID: "org.example.é", Any: admincheck.AuthAdmin, Inactive: admincheck.AuthAdmin, Active: admincheck.AuthAdmin}}
+	b.check = func(Subject, string) (CheckReply, error) { return CheckReply{Authorized: true}, nil }
+	got := asker(b, h).Ask(context.Background(), member)
+	for _, r := range got.Reasons {
+		if !utf8.ValidString(r) || strings.ContainsRune(r, 0) {
+			t.Errorf("reason %q", r)
 		}
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/checker"
@@ -145,14 +146,13 @@ type Host interface {
 // BusAsker is the production Asker and PolkitStart: it asks logind and
 // polkitd over the system bus. One is made for one pass.
 type BusAsker struct {
-	// Ctx ends with the pass's budget (its 4 seconds, §3.2, on
-	// CLOCK_BOOTTIME: BootContext); every call is made under it.
+	// Ctx bounds the bus opened before the questions (polkitd's
+	// identity); Ask replaces it with the pass's own context, whose
+	// deadline is the rest of the pass's budget (§3.2), for every call
+	// it makes.
 	Ctx  context.Context
 	Open func(ctx context.Context) (Bus, error)
 	Host Host
-	// Left is the time left in the pass's budget; nil takes it from Ctx's
-	// deadline.
-	Left func() time.Duration
 	// Parallel is how many CheckAuthorization calls are in flight (8).
 	Parallel int
 	// Attempts is how often the questions are asked again after the
@@ -178,9 +178,6 @@ func (a *BusAsker) ctx() context.Context {
 
 // left is the time left in the pass's budget.
 func (a *BusAsker) left() time.Duration {
-	if a.Left != nil {
-		return a.Left()
-	}
 	if d, ok := a.ctx().Deadline(); ok {
 		return time.Until(d)
 	}
@@ -271,10 +268,18 @@ const (
 	PidfdPolkit = 124
 )
 
+// okString: valid UTF-8, no NUL, at most MaxString bytes.
+func okString(s string) bool {
+	return len(s) <= MaxString && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+
 // Ask is §3.2 step 3: the logind sessions, the questions to polkitd, the
 // sessions again. A change of the sessions during the questions discards
 // them, and they are asked again within the budget.
-func (a *BusAsker) Ask(uid uint32) checker.Answer {
+func (a *BusAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
+	if ctx != nil {
+		a.Ctx = ctx
+	}
 	b, err := a.getBus()
 	if err != nil {
 		return notCheckedAnswer("", a.busCode())
@@ -283,8 +288,10 @@ func (a *BusAsker) Ask(uid uint32) checker.Answer {
 	if err != nil {
 		return a.noVersion(b)
 	}
+	// What reaches the result is checked here whatever Bus gave: the
+	// version is carried in polkit, so it is valid text first.
 	ver, ok := ParseVersion(verStr)
-	if !ok || ver < MinPolkit {
+	if !ok || !okString(verStr) || ver < MinPolkit {
 		return notCheckedAnswer("", checker.CodePolkitVersion)
 	}
 	conds, err := a.Host.Conditions()
@@ -380,7 +387,7 @@ func (a *BusAsker) readSessions(b Bus, uid uint32) ([]session, string) {
 			if s.UID != uid {
 				continue
 			}
-			if seen[s.ID] || len(seen) >= MaxMemberSessions {
+			if !okString(s.ID) || s.ID == "" || seen[s.ID] || len(seen) >= MaxMemberSessions {
 				return nil, checker.CodeLogind
 			}
 			seen[s.ID] = true
@@ -468,6 +475,14 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 			code = checker.CodePolkitReply
 		}
 		return notCheckedAnswer("", code), false
+	}
+	// An action id is carried in a polkit_grant code: one that is not valid
+	// text (UTF-8, no NUL, bounded) makes the whole pass not checked, never
+	// clear, whatever the bus layer let through.
+	for id := range actions {
+		if !okString(id) {
+			return notCheckedAnswer("", checker.CodePolkitReply), false
+		}
 	}
 
 	var codes codeSet

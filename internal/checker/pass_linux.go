@@ -7,7 +7,7 @@ package checker
 // cleanup. It always ends; the service always exits 0.
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -195,7 +195,18 @@ func Run(c Config) {
 			ans = notChecked(code)
 			break
 		}
-		ans = c.Asker.Ask(uid)
+		left := deadline - p.now()
+		if p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+			break
+		}
+		if left <= 0 {
+			ans = notChecked(CodeLate) // no budget left to ask in
+			break
+		}
+		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
+		ans = c.Asker.Ask(actx, uid)
+		cancel()
 		again, serr := p.snapshot()
 		if p.clockErr != nil {
 			// A reading that failed in the second snapshot decides nothing,
@@ -212,6 +223,15 @@ func Run(c Config) {
 		} else if now >= deadline {
 			ans = notChecked(CodeChanged)
 			break
+		}
+	}
+	// The last check before answering: a pass past its deadline publishes
+	// nothing but not checked, whatever the answers were.
+	if ans.Result != ResultNotChecked {
+		if now := p.now(); p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+		} else if now > deadline {
+			ans = notChecked(CodeLate)
 		}
 	}
 	p.answer(ids, ans, uid, boot, canAnswer)
@@ -288,8 +308,8 @@ func (p *pass) readRecord() Record {
 	if err != nil {
 		return Record{}
 	}
-	var r Record
-	if err := json.Unmarshal(b, &r); err != nil {
+	r, err := ParseRecord(b)
+	if err != nil {
 		return Record{}
 	}
 	return r
@@ -301,7 +321,7 @@ func (p *pass) writeRecord(r Record) {
 	if !p.haveSt || !p.haveTmp {
 		return
 	}
-	b, _ := json.Marshal(r)
+	b, _ := r.Marshal()
 	id, err := NewID()
 	if err != nil {
 		return

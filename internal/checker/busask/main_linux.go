@@ -3,9 +3,11 @@
 package busask
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
@@ -20,20 +22,16 @@ func Main(name string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vettid-agent checker runs as root only.")
 		return 2
 	}
-	// The questions to the bus are made under the pass's own 4 seconds on
-	// CLOCK_BOOTTIME.
-	clock := checker.BootClock()
-	now, err := clock.Now()
-	if err != nil {
-		now = 0 // the pass itself answers not checked for an unreadable clock
-	}
-	ctx, cancel, left := BootContext(clock.Now, now+checker.DefaultBudget)
+	// The pass gives Ask its own context, bounded by the rest of the
+	// budget on CLOCK_BOOTTIME; this one only bounds the bus's opening and
+	// polkitd's identity read before that, to the whole budget.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(checker.DefaultBudget))
 	defer cancel()
 	member := func() (uint32, error) {
 		c, err := channel.ReadServiceConfig(name)
 		return c.MemberUID, err
 	}
-	asker := &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost(), Left: left}
+	asker := &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost()}
 	checker.Run(checker.Config{
 		Chain:  checker.ProdChain(name),
 		Member: member,

@@ -57,6 +57,7 @@ const (
 	CodeSlow      = "checker:slow_"      // and the slowest input's label
 	CodeNoRecord  = "checker:no_digest"  // polkit's inputs could not be digested
 	CodeNoDigest  = "checker:no_digest_" // and the input that could not be read
+	CodeLate      = "checker:late"       // the pass ran past its budget
 	CodeNoClock   = "checker:no_clock"   // CLOCK_BOOTTIME could not be read
 	CodeNoFolders = "checker:folders"    // the checker's own folders are wrong
 )
@@ -172,8 +173,16 @@ func ParseResult(b []byte) (Result, error) {
 	default:
 		return Result{}, ErrBadResult
 	}
-	return Result{V: 1, ID: *raw.ID, UID: *raw.UID, Boot: *raw.Boot, Made: *raw.Made, Result: *raw.Result,
-		Reasons: *raw.Reasons, NotChecked: *raw.NotChecked, Polkit: *raw.Polkit}, nil
+	r := Result{V: 1, ID: *raw.ID, UID: *raw.UID, Boot: *raw.Boot, Made: *raw.Made, Result: *raw.Result,
+		Reasons: *raw.Reasons, NotChecked: *raw.NotChecked, Polkit: *raw.Polkit}
+	// The checker's output is canonical, and Go's decoder is lenient (a
+	// duplicate key, a key in another case, a number in another form): so
+	// what is read must encode to exactly the bytes read, or it is refused,
+	// not emulated.
+	if canon, err := r.Marshal(); err != nil || !bytes.Equal(canon, b) {
+		return Result{}, ErrBadResult
+	}
+	return r, nil
 }
 
 // Record is the checker's load record (§5.2).
@@ -182,6 +191,48 @@ type Record struct {
 	Digest    string `json:"digest"`
 	Meta      string `json:"meta"`
 	FirstSeen int64  `json:"first_seen"` // CLOCK_BOOTTIME, nanoseconds
+}
+
+// Marshal is the record's file content.
+func (r Record) Marshal() ([]byte, error) { return json.Marshal(r) }
+
+// ParseRecord reads a load record: the fields of §5.2 and nothing else,
+// byte-identical to the canonical encoding, or it is refused.
+func ParseRecord(b []byte) (Record, error) {
+	var r Record
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return Record{}, ErrBadResult
+	}
+	if canon, err := r.Marshal(); err != nil || !bytes.Equal(canon, b) {
+		return Record{}, ErrBadResult
+	}
+	return r, nil
+}
+
+// Timeouts is state/timeouts.json (§3.3): the timeouts in a row, with the
+// boot they were counted in.
+type Timeouts struct {
+	Boot  string `json:"boot"`
+	Count int    `json:"count"`
+}
+
+// Marshal is the file's content.
+func (t Timeouts) Marshal() ([]byte, error) { return json.Marshal(t) }
+
+// ParseTimeouts reads timeouts.json, canonical bytes only.
+func ParseTimeouts(b []byte) (Timeouts, error) {
+	var t Timeouts
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&t); err != nil {
+		return Timeouts{}, ErrBadResult
+	}
+	if canon, err := t.Marshal(); err != nil || !bytes.Equal(canon, b) {
+		return Timeouts{}, ErrBadResult
+	}
+	return t, nil
 }
 
 // Next is the record after a pass has read the digest D and the meta M at

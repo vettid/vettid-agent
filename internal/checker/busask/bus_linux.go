@@ -267,11 +267,6 @@ func (b *dbusBus) CheckAuthorization(ctx context.Context, s Subject, action stri
 
 // ---- reply validation ----
 
-// okString: valid UTF-8, no NUL, at most MaxString bytes.
-func okString(s string) bool {
-	return len(s) <= MaxString && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
-}
-
 // okText is the same for an action's free text (description, message,
 // vendor, URL, icon), where a long translation is allowed: MaxText bytes.
 func okText(s string) bool {
