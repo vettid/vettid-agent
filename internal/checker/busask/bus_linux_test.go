@@ -144,7 +144,7 @@ func TestDecodeActions(t *testing.T) {
 		"unknown default 99": func(r []actRow) []any { r[0].Active = 99; return []any{r} },
 		"empty id":           func(r []actRow) []any { r[0].ID = ""; return []any{r} },
 		"duplicate id":       func(r []actRow) []any { r[1].ID = r[0].ID; return []any{r} },
-		"a long description": func(r []actRow) []any { r[0].Desc = strings.Repeat("d", MaxString+1); return []any{r} },
+		"a huge description": func(r []actRow) []any { r[0].Desc = strings.Repeat("d", MaxText+1); return []any{r} },
 		"too many annotations": func(r []actRow) []any {
 			for i := 0; i <= MaxAnnotations; i++ {
 				r[0].Ann[fmt.Sprint("k", i)] = "v"

@@ -230,7 +230,7 @@ func TestRootAskInSession(t *testing.T) {
 	if inUnit(t) {
 		return
 	}
-	pid, _ := openSession(t, u)
+	leader, _ := openSession(t, u)
 	a := realAsker(context.Background())
 	rb := recorded(a)
 	defer a.Close()
@@ -239,10 +239,12 @@ func TestRootAskInSession(t *testing.T) {
 	if got.Result != checker.ResultClear {
 		t.Fatalf("a fresh member must be clear: %+v", got)
 	}
+	// the unit's main process is the session's leader (never asked); the
+	// session's other process (the PAM session's) and the waiting child are
 	if l := rb.asked(); len(l) != 2 {
-		t.Fatalf("asked about %v: the session's process and the no-session subject", l)
-	} else if l[0] != pid && l[1] != pid {
-		t.Errorf("the session's process %d was not asked: %v", pid, l)
+		t.Fatalf("asked about %v: a process of the session and the no-session subject", l)
+	} else if l[0] == leader || l[1] == leader {
+		t.Errorf("the session's leader %d was asked: %v", leader, l)
 	}
 }
 
@@ -317,12 +319,8 @@ func TestRootAskSessionOpenedDuringThePass(t *testing.T) {
 	if got.Result != checker.ResultClear {
 		t.Fatalf("a fresh member must be clear: %+v", got)
 	}
-	found := false
-	for _, p := range rb.asked() {
-		found = found || p == pid
-	}
-	if pid == 0 || !found {
-		t.Errorf("the session's process %d was not asked in the end: %v", pid, rb.asked())
+	if l := rb.asked(); pid == 0 || len(l) != 3 || slices.Contains(l, pid) {
+		t.Errorf("in the end the session's process (not its leader %d) and the waiter were asked: %v", pid, l)
 	}
 }
 
@@ -409,6 +407,16 @@ func TestRootActionsMatchPkaction(t *testing.T) {
 	bad := 0
 	for id, w := range want {
 		g, ok := got[id]
+		// pkaction trims the annotation's blanks (realmd's imply is two
+		// tabs); polkitd splits on single spaces and keeps such a token,
+		// which names no action: the same here.
+		var imp []string
+		for _, x := range g.Implies {
+			if strings.TrimSpace(x) != "" {
+				imp = append(imp, x)
+			}
+		}
+		g.Implies = imp
 		if !ok || g.Any != w.Any || g.Inactive != w.Inactive || g.Active != w.Active || g.ExecPath != w.ExecPath ||
 			g.ExecArgv1 != w.ExecArgv1 || !slices.Equal(g.Implies, w.Implies) {
 			bad++
@@ -560,8 +568,14 @@ func TestRootWaiterProcess(t *testing.T) {
 	}
 	for _, e := range ents {
 		if n, _ := strconv.Atoi(e.Name()); n > 2 {
+			// the Go runtime's own epoll, eventfd and (Go 1.25 and later) its
+			// read of the cgroup's cpu.max are not inherited ones
 			link, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, e.Name()))
-			t.Errorf("the child holds descriptor %d (%s)", n, link)
+			own := link == "anon_inode:[eventpoll]" || link == "anon_inode:[eventfd]" ||
+				(strings.HasPrefix(link, "/sys/fs/cgroup/") && strings.HasSuffix(link, "/cpu.max"))
+			if !own {
+				t.Errorf("the child holds descriptor %d (%s)", n, link)
+			}
 		}
 	}
 	st, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
@@ -641,7 +655,19 @@ func TestRootAskSeatSession(t *testing.T) {
 	}
 	got := a.Ask(uidOf(t, u))
 	t.Logf("%+v asked %v", got, rb.asked())
-	if got.Result != checker.ResultClear {
+	// A local session on a stock desktop with PackageKit (Ubuntu 26.04) is
+	// granted PackageKit's offline-update triggers (yes for an inactive
+	// session too), which §11.4 always refuses: that is admin, with those
+	// reasons only. Anything else must be clear.
+	switch got.Result {
+	case checker.ResultClear:
+	case checker.ResultAdmin:
+		for _, r := range got.Reasons {
+			if !strings.Contains(r, "trigger-offline-up") {
+				t.Errorf("an unexpected refusal %s: %+v", r, got)
+			}
+		}
+	default:
 		t.Errorf("%+v", got)
 	}
 }
