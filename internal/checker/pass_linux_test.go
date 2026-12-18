@@ -21,8 +21,9 @@ type fakeClock struct {
 	sleeps []int64
 }
 
-func (c *fakeClock) Now() int64    { return c.ns }
-func (c *fakeClock) Sleep(n int64) { c.sleeps = append(c.sleeps, n); c.ns += n }
+func (c *fakeClock) Now() (int64, error) { return c.ns, nil }
+func (c *fakeClock) n() int64            { return c.ns }
+func (c *fakeClock) Sleep(n int64)       { c.sleeps = append(c.sleeps, n); c.ns += n }
 func (c *fakeClock) slept() (t int64) {
 	for _, s := range c.sleeps {
 		t += s
@@ -449,7 +450,7 @@ func TestAToBToAResetsFirstSeen(t *testing.T) {
 	e := newEnv(t)
 	p := e.rule("50-a.rules", "A")
 	e.settle()
-	d1, m1, err := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	d1, m1, err := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +466,7 @@ func TestAToBToAResetsFirstSeen(t *testing.T) {
 	}
 	replace("B")
 	replace("A")
-	d2, m2, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	d2, m2, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	if d1 != d2 || m1 == m2 {
 		t.Fatalf("D equal %v, M equal %v", d1 == d2, m1 == m2)
 	}
@@ -498,14 +499,14 @@ func TestATouchResetsFirstSeen(t *testing.T) {
 func TestABaseFolderTouchChangesM(t *testing.T) {
 	e := newEnv(t)
 	e.rule("50-a.rules", "A")
-	_, m1, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	_, m1, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	time.Sleep(30 * time.Millisecond)
 	now := time.Now()
 	if err := os.Chtimes(filepath.Join(e.polk, "etc", "polkit-1"), now, now); err != nil {
 		t.Fatal(err)
 	}
-	d2, m2, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
-	d1, _, _ := Digest(InputsUnder(e.polk), e.clock.Now, DefaultDigestBound)
+	d2, m2, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+	d1, _, _ := Digest(InputsUnder(e.polk), e.clock.n, DefaultDigestBound)
 	if m1 == m2 || d1 != d2 {
 		t.Errorf("M equal %v, D equal %v", m1 == m2, d1 == d2)
 	}
@@ -514,7 +515,7 @@ func TestABaseFolderTouchChangesM(t *testing.T) {
 func TestALargeFileChangedWithoutChangingItsSizeChangesD(t *testing.T) {
 	e := newEnv(t)
 	p := e.rule("50-big.rules", strings.Repeat("x", 3<<20))
-	d1, _, err := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	d1, _, err := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +527,7 @@ func TestALargeFileChangedWithoutChangingItsSizeChangesD(t *testing.T) {
 	if st, _ := os.Stat(p); st.Size() != 3<<20 {
 		t.Fatal("the size changed")
 	}
-	d2, _, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	d2, _, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	if d1 == d2 {
 		t.Error("D did not change")
 	}
@@ -555,11 +556,11 @@ func TestDigestRecordsOddEntriesWithoutBlocking(t *testing.T) {
 	var d1, m1, d2 string
 	within(t, 5*time.Second, func() {
 		var err error
-		d1, m1, err = Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+		d1, m1, err = Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 		if err != nil {
 			t.Error(err)
 		}
-		d2, _, _ = Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+		d2, _, _ = Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	})
 	if d1 == "" || d1 != d2 || m1 == "" {
 		t.Error("the digest is not stable over odd entries")
@@ -584,12 +585,12 @@ func TestDigestFollowsLinks(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(rules, "51-link.rules")); err != nil {
 		t.Fatal(err)
 	}
-	d1, _, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	d1, _, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	_ = os.WriteFile(target, []byte("two"), 0o644)
-	d2, _, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	d2, _, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	_ = os.Remove(filepath.Join(rules, "51-link.rules"))
 	_ = os.Symlink(filepath.Join(e.polk, "none"), filepath.Join(rules, "51-link.rules"))
-	d3, _, _ := Digest(e.cfg.Inputs, e.clock.Now, DefaultDigestBound)
+	d3, _, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
 	if d1 == d2 || d2 == d3 || d1 == d3 {
 		t.Error("a link's target or retarget did not change D")
 	}
@@ -621,7 +622,7 @@ func TestDigestBound(t *testing.T) {
 // steppingClock moves by a second at every reading.
 type steppingClock struct{ *fakeClock }
 
-func (c *steppingClock) Now() int64 { c.ns += 1e9; return c.ns }
+func (c *steppingClock) Now() (int64, error) { c.ns += 1e9; return c.ns, nil }
 
 // What the questions found changing makes the pass go round again, within
 // its budget (§3.2 step 4).
@@ -787,5 +788,168 @@ func TestChainRefusesWhatIsWrong(t *testing.T) {
 	_ = os.Chmod(e.dir("req"), 0o700)
 	if _, err := ch.Open("missing"); err == nil {
 		t.Error("a missing folder")
+	}
+}
+
+// An edit in place (the same inode) that is undone leaves D as it was; only
+// the ctime shows it, and first_seen is reset.
+func TestInPlaceAToBToAResetsFirstSeen(t *testing.T) {
+	e := newEnv(t)
+	p := e.rule("50-a.rules", "A")
+	e.settle()
+	var before unix.Stat_t
+	_ = unix.Stat(p, &before)
+	d1, m1, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+	for _, c := range []string{"B", "A"} {
+		time.Sleep(15 * time.Millisecond) // a ctime tick apart
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var after unix.Stat_t
+	_ = unix.Stat(p, &after)
+	d2, m2, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+	if before.Ino != after.Ino || d1 != d2 || m1 == m2 {
+		t.Fatalf("same inode %v, D equal %v, M equal %v", before.Ino == after.Ino, d1 == d2, m1 == m2)
+	}
+	start := e.clock.ns
+	e.request()
+	Run(e.cfg)
+	if e.record().FirstSeen != start {
+		t.Errorf("first_seen %d, want %d", e.record().FirstSeen, start)
+	}
+}
+
+// A request that is only in tmp/ is not a request: no pass answers it, and
+// a young one is not touched.
+func TestAHalfWrittenRequestIsNeverSeen(t *testing.T) {
+	e := newEnv(t)
+	id := strings.Repeat("c", 32)
+	half := filepath.Join(e.dir("tmp"), "req-"+id)
+	if err := os.WriteFile(half, RequestBody(id), 0o600); err != nil { // even a whole one
+		t.Fatal(err)
+	}
+	Run(e.cfg)
+	if _, ok := e.result(id); ok {
+		t.Error("answered a request that was never renamed into req/")
+	}
+	if _, err := os.Stat(half); err != nil {
+		t.Error("a young tmp/ entry was touched")
+	}
+	if n := e.names("req"); len(n) != 0 {
+		t.Errorf("req/ %v", n)
+	}
+}
+
+// An input that can't be read fails the digest, so an edit in it can't hide
+// behind a constant; the pass names the input.
+func TestUnreadableInputFailsTheDigest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads it")
+	}
+	e := newEnv(t)
+	p := e.rule("50-a.rules", "A")
+	rules := filepath.Dir(p)
+	t.Cleanup(func() { _ = os.Chmod(rules, 0o755); _ = os.Chmod(p, 0o644) })
+	if err := os.Chmod(p, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+	if _, ok := err.(*UnreadableError); !ok {
+		t.Fatalf("a file that can't be opened: %v", err)
+	}
+	_ = os.Chmod(p, 0o644)
+	if err := os.Chmod(rules, 0o000); err != nil { // can't be listed
+		t.Fatal(err)
+	}
+	_, _, err = Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+	if _, ok := err.(*UnreadableError); !ok {
+		t.Fatalf("a folder that can't be listed: %v", err)
+	}
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || len(r.NotChecked) != 1 || r.NotChecked[0] != CodeNoDigest+"etc.rules.d" {
+		t.Errorf("%+v", r)
+	}
+	// Absent is not unreadable: a missing folder and a path under a file.
+	_ = os.Chmod(rules, 0o755)
+	_ = os.RemoveAll(rules)
+	if _, _, err := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound); err != nil {
+		t.Errorf("absent: %v", err)
+	}
+	_ = os.WriteFile(rules, []byte("a file"), 0o644)
+	if _, _, err := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound); err != nil {
+		t.Errorf("a file where the folder is: %v", err)
+	}
+}
+
+// Links are resolved as the kernel does: from the link's real folder, and a
+// ".." after a component that is a link is refused rather than cleaned.
+func TestLinkTargetsAreResolvedFromTheRealFolder(t *testing.T) {
+	e := newEnv(t)
+	etc := filepath.Join(e.polk, "etc", "polkit-1")
+	real := filepath.Join(e.polk, "etc", "real", "deep")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(etc, 0o755)
+	// rules.d is a link to a folder elsewhere; its child links to "../shared.rules".
+	if err := os.Symlink("../real/deep", filepath.Join(etc, "rules.d")); err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(e.polk, "etc", "real", "shared.rules")
+	_ = os.WriteFile(shared, []byte("one"), 0o644)
+	if err := os.Symlink("../shared.rules", filepath.Join(real, "10-child.rules")); err != nil {
+		t.Fatal(err)
+	}
+	d1, _, err := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(shared, []byte("two"), 0o644)
+	d2, _, _ := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+	if d1 == d2 {
+		t.Error("the child link's real target is not in D")
+	}
+	// "link/../x": the kernel goes to the link's target's parent, not ours.
+	if err := os.Symlink("sub/../x.rules", filepath.Join(real, "20-bad.rules")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".", filepath.Join(real, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound)
+	if _, ok := err.(*UnreadableError); !ok {
+		t.Errorf("a .. after a link: %v", err)
+	}
+	// ".." after a real folder is fine.
+	_ = os.Remove(filepath.Join(real, "20-bad.rules"))
+	_ = os.Remove(filepath.Join(real, "sub"))
+	_ = os.Mkdir(filepath.Join(real, "sub"), 0o755)
+	_ = os.Symlink("sub/../x.rules", filepath.Join(real, "20-ok.rules"))
+	if _, _, err := Digest(e.cfg.Inputs, e.clock.n, DefaultDigestBound); err != nil {
+		t.Error(err)
+	}
+}
+
+// failClock cannot be read.
+type failClock struct{ fakeClock }
+
+func (c *failClock) Now() (int64, error) { return 0, os.ErrInvalid }
+
+// A clock that can't be read answers not checked and does not loop.
+func TestClockErrorAnswersNotChecked(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.cfg.Clock = &failClock{}
+	id := e.request()
+	within(t, 3*time.Second, func() { Run(e.cfg) })
+	r, ok := e.result(id)
+	if !ok || r.Result != ResultNotChecked || len(r.NotChecked) != 1 || r.NotChecked[0] != CodeNoClock {
+		t.Errorf("%+v", r)
+	}
+	if n := e.names("req"); len(n) != 0 {
+		t.Errorf("req/ %v", n)
 	}
 }

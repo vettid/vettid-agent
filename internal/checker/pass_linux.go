@@ -32,13 +32,15 @@ const (
 
 // Clock is CLOCK_BOOTTIME and a wait on it.
 type Clock interface {
-	Now() int64
+	// Now fails if the clock can't be read: the pass then answers not
+	// checked, never guesses a time.
+	Now() (int64, error)
 	Sleep(ns int64)
 }
 
 type bootClock struct{}
 
-func (bootClock) Now() int64 { return Boottime() }
+func (bootClock) Now() (int64, error) { return Boottime() }
 func (bootClock) Sleep(ns int64) {
 	if ns > 0 {
 		time.Sleep(time.Duration(ns))
@@ -96,8 +98,7 @@ type Config struct {
 	Asker  Asker
 	Polkit PolkitStart
 	Budget int64
-	// DigestNow is the clock of the digest's bound (the Clock's by
-	// default).
+	// DigestBound is the whole digest's time (1 second by default).
 	DigestBound int64
 }
 
@@ -136,7 +137,21 @@ type pass struct {
 	haveTmp  bool
 	haveRes  bool
 	haveSt   bool
+	lastNow  int64
+	clockErr error  // the clock could not be read: nothing is guessed
 	mem      Record // the record this pass last made, for a file that can't be kept
+}
+
+// now reads the clock; a failure is remembered (the pass answers not
+// checked) and the last good reading is returned.
+func (p *pass) now() int64 {
+	v, err := p.c.Clock.Now()
+	if err != nil {
+		p.clockErr = err
+		return p.lastNow
+	}
+	p.lastNow = v
+	return v
 }
 
 // snapshot is what the load check saw: the digests and polkitd's identity.
@@ -151,7 +166,7 @@ type snapshot struct {
 func Run(c Config) {
 	c.defaults()
 	p := &pass{c: c, owner: c.Chain.Owner, req: -1, tmp: -1, res: -1, st: -1}
-	deadline := c.Clock.Now() + c.Budget
+	deadline := p.now() + c.Budget
 	var err error
 	if p.req, err = c.Chain.Open(ReqName); err != nil {
 		return // nothing can be emptied or answered
@@ -173,10 +188,12 @@ func Run(c Config) {
 	var ids []string
 	var ans Answer
 	for {
-		if uerr != nil || berr != nil || !canAnswer {
+		if p.clockErr != nil || uerr != nil || berr != nil || !canAnswer {
 			ids = p.listReq()
 			code := CodeNoFolders
 			switch {
+			case p.clockErr != nil:
+				code = CodeNoClock
 			case uerr != nil:
 				code = CodeNoMember
 			case berr != nil:
@@ -187,6 +204,10 @@ func Run(c Config) {
 		}
 		snap, code := p.loadCheck(boot, deadline)
 		ids = p.listReq()
+		if p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+			break
+		}
 		if code != "" {
 			ans = notChecked(code)
 			break
@@ -195,7 +216,10 @@ func Run(c Config) {
 		if again, err := p.snapshot(); err == nil && again == snap {
 			break
 		}
-		if c.Clock.Now() >= deadline {
+		if now := p.now(); p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+			break
+		} else if now >= deadline {
 			ans = notChecked(CodeChanged)
 			break
 		}
@@ -215,7 +239,7 @@ func notChecked(code string) Answer {
 
 // snapshot reads D, M and polkitd's identity now.
 func (p *pass) snapshot() (snapshot, error) {
-	d, m, err := Digest(p.c.Inputs, p.c.Clock.Now, p.c.DigestBound)
+	d, m, err := Digest(p.c.Inputs, p.now, p.c.DigestBound)
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -228,14 +252,24 @@ func (p *pass) snapshot() (snapshot, error) {
 func (p *pass) loadCheck(boot string, deadline int64) (snapshot, string) {
 	for {
 		snap, err := p.snapshot()
+		if p.clockErr != nil {
+			return snapshot{}, CodeNoClock
+		}
 		if err != nil {
 			var slow *SlowError
-			if errors.As(err, &slow) {
+			var un *UnreadableError
+			switch {
+			case errors.As(err, &slow):
 				return snapshot{}, CodeSlow + slow.Input
+			case errors.As(err, &un):
+				return snapshot{}, CodeNoDigest + un.Input
 			}
 			return snapshot{}, CodeNoRecord
 		}
-		now := p.c.Clock.Now()
+		now := p.now()
+		if p.clockErr != nil {
+			return snapshot{}, CodeNoClock
+		}
 		old := p.readRecord()
 		if old == (Record{}) {
 			old = p.mem // the file is gone or can't be read: this pass's own
@@ -378,7 +412,7 @@ func removeTree(dirfd int, name string, depth int) bool {
 func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer bool) {
 	for _, id := range ids {
 		if canAnswer {
-			r := Result{ID: id, UID: uid, Boot: boot, Made: p.c.Clock.Now(), Result: a.Result,
+			r := Result{ID: id, UID: uid, Boot: boot, Made: p.now(), Result: a.Result,
 				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit}
 			if b, err := r.Marshal(); err == nil {
 				_ = WriteFileAt(p.tmp, "res-"+id, p.res, id, b)
@@ -392,7 +426,7 @@ func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer
 // gave up or died), and any entry that isn't a readable result (§3.2 step
 // 6).
 func (p *pass) cleanRes() {
-	now := p.c.Clock.Now()
+	now := p.now()
 	for _, name := range listNames(p.res) {
 		b, err := ReadFileAt(p.res, name, MaxResult, p.owner)
 		if errors.Is(err, unix.ENOENT) {

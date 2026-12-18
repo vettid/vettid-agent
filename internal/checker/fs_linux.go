@@ -49,7 +49,7 @@ func checkLevel(fd int, owner uint32) error {
 // Open walks the chain and then elems below it, and returns the descriptor
 // of the last folder, close-on-exec.
 func (c Chain) Open(elems ...string) (int, error) {
-	cur, err := unix.Open(c.Start, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	cur, err := unix.Open(c.Start, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, fmt.Errorf("%w: %v", ErrChain, err)
 	}
@@ -63,7 +63,7 @@ func (c Chain) Open(elems ...string) (int, error) {
 			unix.Close(cur)
 			return -1, ErrChain
 		}
-		next, err := unix.Openat(cur, el, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		next, err := unix.Openat(cur, el, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 		unix.Close(cur)
 		if err != nil {
 			return -1, fmt.Errorf("%w: %v", ErrChain, err)
@@ -85,7 +85,7 @@ var ErrFile = errors.New("the file is not a regular file of the right owner, mod
 // file owned by owner with one link, mode 0600 and at most max bytes. A
 // file that is not there is returned as unix.ENOENT.
 func ReadFileAt(dirfd int, name string, max int64, owner uint32) ([]byte, error) {
-	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -175,12 +175,14 @@ func NewID() (string, error) {
 // Boottime is CLOCK_BOOTTIME in nanoseconds: every duration of the checker
 // and of the helper's wait is measured on it, never on the wall clock
 // (§1, "Clocks").
-func Boottime() int64 {
+// A clock that can't be read is an error, never a time: callers fail
+// closed.
+func Boottime() (int64, error) {
 	var ts unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
-		return 0
+		return 0, err
 	}
-	return ts.Nano()
+	return ts.Nano(), nil
 }
 
 // BootID is this boot's id, from /proc/sys/kernel/random/boot_id.

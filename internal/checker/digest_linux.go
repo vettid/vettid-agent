@@ -14,6 +14,8 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -25,8 +27,7 @@ type Input struct {
 }
 
 // Inputs are what the digest covers. Folders are the base folders, whose
-// own ctimes M records (chosen; this is an addition to the note's list,
-// agreed after its review).
+// own ctimes M records (chosen; an addition to the note's list).
 type Inputs struct {
 	Inputs  []Input
 	Folders []string
@@ -61,6 +62,18 @@ const maxHops = 40
 type SlowError struct{ Input string }
 
 func (e *SlowError) Error() string { return "the digest of polkit's inputs took too long" }
+
+// UnreadableError says an input could not be read, listed or resolved for a
+// reason other than being absent: an edit in it would change neither D nor
+// M, so the digest fails rather than record a constant (chosen; not in the
+// spec). Input names the input.
+type UnreadableError struct{ Input string }
+
+func (e *UnreadableError) Error() string { return "an input of polkit's could not be read" }
+
+var errUnread = errors.New("unreadable")
+
+func absent(err error) bool { return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) }
 
 type rec struct {
 	path, kind, detail string
@@ -110,21 +123,18 @@ func (d *digester) add(p string, hops int, seen map[string]bool, list bool) erro
 	}
 	var st unix.Stat_t
 	if err := unix.Lstat(p, &st); err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+		if absent(err) {
 			d.recs = append(d.recs, rec{path: p, kind: "absent"})
-		} else {
-			d.recs = append(d.recs, rec{path: p, kind: "unreadable", detail: unix.ErrnoName(err.(unix.Errno))})
+			return nil
 		}
-		return nil
+		return errUnread
 	}
 	r := rec{path: p, kind: kindOf(st.Mode), ino: st.Ino, ctime: ctimeNs(&st)}
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFLNK:
 		target, err := os.Readlink(p)
 		if err != nil {
-			r.kind, r.detail = "unreadable", "readlink"
-			d.recs = append(d.recs, r)
-			return nil
+			return errUnread
 		}
 		r.detail = target
 		d.recs = append(d.recs, r)
@@ -133,18 +143,18 @@ func (d *digester) add(p string, hops int, seen map[string]bool, list bool) erro
 			return nil
 		}
 		seen[p] = true
-		next := target
-		if !path.IsAbs(next) {
-			next = path.Join(path.Dir(p), next)
+		next, err := resolveTarget(p, target)
+		if err != nil {
+			return errUnread
 		}
-		return d.add(path.Clean(next), hops+1, seen, list)
+		return d.add(next, hops+1, seen, list)
 	case unix.S_IFREG:
-		sum, ino, ct, ok, err := d.hashFile(p)
+		sum, ok, err := d.hashFile(p)
 		if err != nil {
 			return err
 		}
 		if ok {
-			r.detail, r.ino, r.ctime = sum, ino, ct
+			r.detail = sum // the inode and ctime stay lstat's, in M
 		} else {
 			r.kind = "other" // swapped for another type between the two calls
 		}
@@ -153,9 +163,12 @@ func (d *digester) add(p string, hops int, seen map[string]bool, list bool) erro
 		d.recs = append(d.recs, r)
 		if list {
 			names, err := readNames(p)
-			if err != nil {
-				d.recs = append(d.recs, rec{path: p, kind: "unreadable", detail: "list"})
+			if absent(err) {
+				d.recs = append(d.recs, rec{path: p, kind: "absent"}) // gone since the lstat
 				return nil
+			}
+			if err != nil {
+				return errUnread
 			}
 			for _, n := range names {
 				if err := d.add(path.Join(p, n), 0, map[string]bool{}, false); err != nil {
@@ -170,7 +183,7 @@ func (d *digester) add(p string, hops int, seen map[string]bool, list bool) erro
 }
 
 func readNames(p string) ([]string, error) {
-	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -182,17 +195,24 @@ func readNames(p string) ([]string, error) {
 }
 
 // hashFile hashes a regular file in full, opened O_NOFOLLOW|O_NONBLOCK; ok
-// is false if what opened is not a regular file after all.
-func (d *digester) hashFile(p string) (sum string, ino uint64, ctime int64, ok bool, err error) {
-	fd, oerr := unix.Open(p, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+// is false if what opened is not a regular file after all, or is gone. Any
+// other error to open or read it is errUnread.
+func (d *digester) hashFile(p string) (sum string, ok bool, err error) {
+	fd, oerr := unix.Open(p, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if oerr != nil {
-		return "unreadable", 0, 0, true, nil
+		if absent(oerr) {
+			return "", false, nil
+		}
+		return "", false, errUnread
 	}
 	f := os.NewFile(uintptr(fd), p)
 	defer f.Close()
 	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return "", 0, 0, false, nil
+	if unix.Fstat(fd, &st) != nil {
+		return "", false, errUnread
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return "", false, nil
 	}
 	h := sha256.New()
 	if d.buf == nil {
@@ -200,7 +220,7 @@ func (d *digester) hashFile(p string) (sum string, ino uint64, ctime int64, ok b
 	}
 	for {
 		if d.expired() {
-			return "", 0, 0, false, errExpired
+			return "", false, errExpired
 		}
 		n, rerr := f.Read(d.buf)
 		h.Write(d.buf[:n])
@@ -208,10 +228,50 @@ func (d *digester) hashFile(p string) (sum string, ino uint64, ctime int64, ok b
 			break
 		}
 		if rerr != nil {
-			return "unreadable", st.Ino, ctimeNs(&st), true, nil
+			return "", false, errUnread
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil)), st.Ino, ctimeNs(&st), true, nil
+	return hex.EncodeToString(h.Sum(nil)), true, nil
+}
+
+// resolveTarget is where a link at p leads, as the kernel resolves it: a
+// relative target is taken from the link's real parent folder (read from
+// /proc/self/fd of an O_PATH descriptor), not from p's own spelling. A
+// ".." that follows a component that is itself a link would be resolved
+// differently by the kernel than by a clean of the text, so it is an error
+// (chosen; not in the spec).
+func resolveTarget(p, target string) (string, error) {
+	cur := "/"
+	if !path.IsAbs(target) {
+		fd, err := unix.Open(path.Dir(p), unix.O_PATH|unix.O_DIRECTORY|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return "", err
+		}
+		real, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+		unix.Close(fd)
+		if err != nil {
+			return "", err
+		}
+		cur = real
+	}
+	sawLink := false
+	for _, e := range strings.Split(target, "/") {
+		switch e {
+		case "", ".":
+		case "..":
+			if sawLink {
+				return "", errUnread
+			}
+			cur = path.Dir(cur)
+		default:
+			cur = path.Join(cur, e)
+			var st unix.Stat_t
+			if unix.Lstat(cur, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				sawLink = true
+			}
+		}
+	}
+	return cur, nil
 }
 
 // Digest computes D and M of the inputs. now is CLOCK_BOOTTIME in
@@ -226,7 +286,10 @@ func Digest(in Inputs, now func() int64, bound int64) (dsum, msum string, err er
 		if el := now() - t0; el > slowest {
 			slowest, slowestFor = el, i.Label
 		}
-		if err != nil {
+		switch {
+		case errors.Is(err, errUnread):
+			return "", "", &UnreadableError{Input: i.Label}
+		case err != nil:
 			return "", "", &SlowError{Input: slowestFor}
 		}
 	}

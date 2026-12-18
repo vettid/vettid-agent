@@ -20,14 +20,28 @@ func rootTest(t *testing.T) {
 	}
 }
 
-// rootEnv is an env whose folders are root's, walked from "/" as in
-// production (every level above them is root's too).
-func rootEnv(t *testing.T) *env {
+// rootTempBase makes a temporary folder under /usr/local/libexec, when that
+// folder is already root's and closed to group and others (the chain walk
+// needs every level so); otherwise the test is skipped. No system folder is
+// changed.
+func rootTempBase(t *testing.T) string {
 	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat("/usr/local/libexec", &st); err != nil || st.Uid != 0 || st.Mode&0o022 != 0 {
+		t.Skip("/usr/local/libexec is not a root-only folder here")
+	}
 	base, err := os.MkdirTemp("/usr/local/libexec", "vettid-test-")
 	if err != nil {
 		t.Fatal(err)
 	}
+	return base
+}
+
+// rootEnv is an env whose folders are root's, walked from "/" as in
+// production (every level above them is root's too).
+func rootEnv(t *testing.T) *env {
+	t.Helper()
+	base := rootTempBase(t)
 	t.Cleanup(func() { os.RemoveAll(base) })
 	for _, d := range []string{"", "x", "x/tmp", "x/req", "x/res", "x/state", "x/state/quarantine", "polk"} {
 		p := filepath.Join(base, d)
@@ -36,7 +50,6 @@ func rootEnv(t *testing.T) *env {
 		}
 		_ = os.Chmod(p, 0o700)
 	}
-	_ = os.Chmod("/usr/local/libexec", 0o755)
 	e := &env{t: t, root: base, polk: filepath.Join(base, "polk"), clock: &fakeClock{ns: 1e12}}
 	rel := strings.Split(strings.TrimPrefix(base, "/"), "/")
 	e.chain = Chain{Start: "/", Rel: append(rel, "x"), Owner: 0}

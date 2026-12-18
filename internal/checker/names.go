@@ -49,14 +49,16 @@ const (
 // code the administrator check carries through admincheck.Name
 // (chosen; not in the spec: the note leaves the codes to the code PR, §7).
 const (
-	CodeNoBus     = "checker:no_bus"    // C1's asker: no bus question is made yet
-	CodeNoMember  = "checker:no_member" // the member's uid could not be read
-	CodeNoBoot    = "checker:no_boot"   // the boot id could not be read
-	CodeSettling  = "checker:settling"  // polkit's inputs changed and did not stand still in time
-	CodeChanged   = "checker:changed"   // they changed during the questions, and the budget ended
-	CodeSlow      = "checker:slow_"     // and the slowest input's label
-	CodeNoRecord  = "checker:no_digest" // polkit's inputs could not be digested
-	CodeNoFolders = "checker:folders"   // the checker's own folders are wrong
+	CodeNoBus     = "checker:no_bus"     // C1's asker: no bus question is made yet
+	CodeNoMember  = "checker:no_member"  // the member's uid could not be read
+	CodeNoBoot    = "checker:no_boot"    // the boot id could not be read
+	CodeSettling  = "checker:settling"   // polkit's inputs changed and did not stand still in time
+	CodeChanged   = "checker:changed"    // they changed during the questions, and the budget ended
+	CodeSlow      = "checker:slow_"      // and the slowest input's label
+	CodeNoRecord  = "checker:no_digest"  // polkit's inputs could not be digested
+	CodeNoDigest  = "checker:no_digest_" // and the input that could not be read
+	CodeNoClock   = "checker:no_clock"   // CLOCK_BOOTTIME could not be read
+	CodeNoFolders = "checker:folders"    // the checker's own folders are wrong
 )
 
 // The reason codes the helper's side gives for what it saw itself (§3.3,
