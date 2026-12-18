@@ -290,10 +290,11 @@ func (r *Run) WriteSecret(name string, value []byte) (string, error) {
 	return filepath.Join(r.slot.path, Secret, name), nil
 }
 
-// RemoveSecret deletes the file secret's file WriteSecret made, for a run
-// that will not start: opened through secret/'s no-follow handle, checked
-// to be the file written (its identity), deleted, and its absence read
-// back. With no file written it does nothing. A file left (an error) is
+// RemoveSecret overwrites and deletes the secret's file WriteSecret
+// made, for a run that will not start: opened through secret/'s
+// no-follow handle, checked to be the file written (its identity),
+// overwritten (overwriteOpen), deleted, and its absence read back. A
+// failed overwrite still deletes it, and is returned. With no file written it does nothing. A file left (an error) is
 // removed by Clear at the slot's tidy.
 func (r *Run) RemoveSecret() error {
 	if r.secret == "" {
@@ -304,7 +305,7 @@ func (r *Run) RemoveSecret() error {
 		return err
 	}
 	defer windows.CloseHandle(h)
-	f, err := ntCreate(h, r.secret, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+	f, err := ntCreate(h, r.secret, windows.DELETE|windows.FILE_WRITE_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
 	if err != nil {
 		return fmt.Errorf("opening the secret's file: %w", err)
@@ -314,16 +315,17 @@ func (r *Run) RemoveSecret() error {
 		windows.CloseHandle(f)
 		return errors.Join(errors.New("the secret's file is not the one written"), err)
 	}
+	werr := overwriteOpen(f)
 	err = deleteHandle(f)
 	windows.CloseHandle(f)
 	if err != nil {
-		return fmt.Errorf("the secret's file: %w", err)
+		return errors.Join(werr, fmt.Errorf("the secret's file: %w", err))
 	}
 	if err := confirmGone(h, r.secret); err != nil {
 		return fmt.Errorf("the secret's file: %w", err)
 	}
 	r.secret, r.secretID = "", fileIdentity{}
-	return nil
+	return werr
 }
 
 // open opens one of the run's folders under the slot's folder, never
