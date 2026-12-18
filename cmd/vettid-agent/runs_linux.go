@@ -397,7 +397,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 }
 
 // adminOrder is the order of an `admin` answer: the connection it came on
-// and the helper's count of completed checks (0: not known).
+// and the helper's count (a clear's or not-checked's number is taken when its check begins, an admin's when it completes; 0: not known).
 type adminOrder struct{ epoch, gen uint64 }
 
 // after says whether o is known to be later than p.
@@ -423,8 +423,11 @@ func (lr *linuxRuns) signalChecked() {
 }
 
 // adminWait bounds the wait for the helper's answer to a `check`: the
-// checks' own bound and a margin (chosen; not in the spec).
-const adminWait = admincheck.Overall + 5*time.Second
+// no-bus checks' own bound, the helper's wait for the checker's result
+// (AGENT-LINUX-CHECKER §4), and a margin of 5 s for the folder walks, the
+// polling and the connection (chosen; not in the spec). It is the only
+// connector wait on an admin answer.
+const adminWait = admincheck.Overall + runhelper.ResultWait + 5*time.Second
 
 // checkConv is the conversation of one `check`.
 type checkConv interface {
