@@ -245,7 +245,15 @@ jobs:
       - name: no release carries runs before a run approved later is started
         working-directory: src
         run: |
-          if ! scripts/check-release-guard .; then
+          # The tree build-release builds (its git archive), the same as
+          # this checkout of it.
+          mkdir "$RUNNER_TEMP/guard-src"
+          git -c core.autocrlf=false archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/guard-src"
+          if ! diff -r --exclude=.git . "$RUNNER_TEMP/guard-src"; then
+            echo "::error::this tag's archive, which the release is built from, differs from its checkout"
+            exit 1
+          fi
+          if ! scripts/check-release-guard "$RUNNER_TEMP/guard-src"; then
             echo "::error::runsStartAfterApproval is not true in this tag's Windows build: A3.8b part 4 is not in this release"
             exit 1
           fi

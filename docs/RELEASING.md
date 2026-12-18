@@ -235,10 +235,13 @@ new version.
   not the tag's): its Windows build, made as `scripts/build-release`
   makes it with this checkout's toolchain, compiles
   `runsStartAfterApproval` as a constant that is true, so a run approved
-  after its tool call ended is started (A3.8b part 4). The tag's
-  `go.mod` must name the same toolchain, and its tree may hold no
-  symbolic link and no `.gitattributes` that changes what `git archive`
-  writes. It builds the tag's `cmd/vettid-agent` for Windows, so it
+  after its tool call ended is started (A3.8b part 4). It checks the
+  tree the release is built from, the tag's `git archive`, which must be
+  the same as a checkout of the tag. The tag's `go.mod` must name the
+  same toolchain. Its tree may hold no symbolic link, no `.gitattributes`
+  that changes what `git archive` writes, no path that is not printable
+  ASCII, and no two paths that differ only in case. Git runs with this
+  machine's own configuration off. It builds the tag's `cmd/vettid-agent` for Windows, so it
   needs Go on the PATH (and the toolchain, or the network to fetch it).
   The files the release build reads from the tag (`scripts/build-release`,
   `scripts/check-release-binaries`, `.github/workflows/release.yml`)

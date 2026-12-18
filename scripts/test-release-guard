@@ -116,6 +116,61 @@ tree fine; runtool fine 'const runsStartAfterApproval = true'
 file fine .gitattributes "$(printf '# vectors\ntestdata/** -text\n*.rules text eol=lf\nfilters.go -text')"
 expect pass "a .gitattributes with only line-ending settings" fine "PASS"
 
+tree crlf1; runtool crlf1 'const runsStartAfterApproval = true'
+file crlf1 .gitattributes $'*.go export-subst\r'
+expect fail "an attribute line ending in a carriage return" crlf1 "an attribute that makes the release's archive differ"
+
+tree crlf2; runtool crlf2 'const runsStartAfterApproval = true'
+file crlf2 .gitattributes $'*.go\rexport-subst'
+expect fail "a carriage return between pattern and attribute" crlf2 "an attribute that makes the release's archive differ"
+
+tree crlf3; runtool crlf3 'const runsStartAfterApproval = true'
+file crlf3 .gitattributes $'[attr]m\rexport-subst\n*.go m'
+expect fail "a macro split by a carriage return" crlf3 "an attribute that makes the release's archive differ"
+
+tree enc; runtool enc 'const runsStartAfterApproval = true'
+file enc .gitattributes '*.go working-tree-encoding=UTF-16'
+expect fail "a .gitattributes with working-tree-encoding" enc "an attribute that makes the release's archive differ"
+
+if [ "$(id -u)" != 0 ]; then
+  tree unread; runtool unread 'const runsStartAfterApproval = true'
+  file unread .gitattributes '*.go -text'
+  chmod 000 "$t/unread/.gitattributes"
+  expect fail "a .gitattributes that cannot be read" unread "is not a readable file"
+  chmod 644 "$t/unread/.gitattributes"
+else
+  echo "note running as root: the unreadable .gitattributes case is not tested"
+fi
+
+# The value from another module: false as go.mod's replace gives it, true
+# as a go.work or a vendor/ folder would give it.
+flags() {
+  tree "$1"
+  printf 'module example.invalid/guardtest\n\ngo 1.24\n\ntoolchain %s\n\nrequire example.invalid/flags v0.0.0\n\nreplace example.invalid/flags => ./flags-false\n' "$toolchain" >"$t/$1/go.mod"
+  runtool "$1" "$(printf 'import "example.invalid/flags"\n\nconst runsStartAfterApproval = flags.On')"
+  for v in false true; do
+    file "$1" "flags-$v/go.mod" "$(printf 'module example.invalid/flags\n\ngo 1.24')"
+    file "$1" "flags-$v/flags.go" "$(printf 'package flags\n\nconst On = %s' "$v")"
+  done
+}
+flags work
+file work go.work "$(printf 'go 1.24\n\nuse .\nuse ./flags-true')"
+expect fail "true only through a go.work" work "$notrue"
+
+flags vendored
+file vendored vendor/modules.txt "$(printf '# example.invalid/flags v0.0.0 => ./flags-false\n## explicit; go 1.24\nexample.invalid/flags\n# example.invalid/flags => ./flags-false')"
+file vendored vendor/example.invalid/flags/flags.go "$(printf 'package flags\n\nconst On = true')"
+expect fail "true only through vendor/" vendored "$notrue"
+
+tree amd
+file amd cmd/vettid-agent/runtool_windows.go "$(printf '//go:build !amd64.v3\n\npackage main\n\nconst runsStartAfterApproval = false')"
+file amd cmd/vettid-agent/runtool_v3_windows.go "$(printf '//go:build amd64.v3\n\npackage main\n\nconst runsStartAfterApproval = true')"
+if out="$(GOAMD64=v3 "$repo/scripts/check-release-guard" "$t/amd" 2>&1)"; then
+  bad "true only for GOAMD64=v3, with GOAMD64=v3 set by the caller: passed"; printf '%s\n' "$out" | sed 's/^/     /'
+else
+  ok "true only for GOAMD64=v3 (set by the caller): refused"
+fi
+
 tree broken; runtool broken 'const runsStartAfterApproval = true'
 file broken cmd/vettid-agent/broken.go "$(printf 'package main\n\nfunc broken( {}')"
 expect fail "a tree that does not build for Windows" broken "does not build for Windows"

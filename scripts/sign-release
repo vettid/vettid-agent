@@ -64,9 +64,13 @@
 #      scripts/check-release-guard (not the tag's): its Windows build,
 #      made as build-release makes it with this checkout's toolchain,
 #      must compile runsStartAfterApproval as a constant that is true
-#      (A3.8b part 4), or nothing is signed. The source is the tag's tree
-#      as a checkout writes it (git read-tree and checkout-index, with
-#      this machine's line-ending and attribute settings off). And the
+#      (A3.8b part 4), or nothing is signed. The source is the tree the
+#      release is built from, build-release's `git archive` of the tag,
+#      which must be the same as a checkout of it (no export-subst or
+#      export-ignore at work); both are written with this machine's git
+#      configuration off (no filter of its own runs on the tag), and only
+#      after every path is found printable ASCII and unique with case
+#      folded (a case-insensitive disk would merge two). And the
 #      files the release build reads from the tag (release_build_files:
 #      scripts/build-release, scripts/check-release-binaries and
 #      .github/workflows/release.yml) must be byte for byte this
@@ -352,10 +356,11 @@ log "draft made by run $run_id of .github/workflows/release.yml for the push of 
 # The tag's source, checked with this checkout's scripts/check-release-guard
 # (main's), not the tag's: its Windows build must compile
 # runsStartAfterApproval as a constant that is true (A3.8b part 4). The
-# tree is written as a checkout writes it (no export-* attributes
-# applied, so a .gitattributes that changes the archive is seen and
-# refused there), with this machine's own line-ending and attribute
-# settings off.
+# tree checked is the one build-release builds, its `git archive` of the
+# tag; it must also be the same as a checkout of the tag, so that no
+# export-subst or export-ignore changes it. Git runs here with this
+# machine's own configuration and attributes off, so no filter of its
+# own (git-lfs, say) runs on the tag's files.
 step "3a. the tag's runs start after an approval"
 # The files the release build reads from the tag: the workflow that runs
 # it, build-release and the binary check build-release calls. Tags are
@@ -367,11 +372,26 @@ for f in "${release_build_files[@]}"; do
   got_blob="$(git rev-parse --verify --quiet "$commit:$f")" || fail "$tag has no $f: it is not released"
   [ "$got_blob" = "$want_blob" ] || fail "$tag's $f differs from this checkout's: the release would be built by other scripts than the ones the check builds as; tags are cut from main, so it is not released"
 done
-mkdir "$work/src"
-if ! GIT_INDEX_FILE="$work/guard-index" git read-tree "$commit" ||
-  ! GIT_INDEX_FILE="$work/guard-index" GIT_ATTR_NOSYSTEM=1 git -c core.autocrlf=false -c core.eol=lf \
-    -c core.attributesFile=/dev/null -c core.symlinks=true checkout-index -a -f --prefix="$work/src/"; then
-  fail "could not read $tag's source ($commit)"
+# Before anything is written: every path in the tag is printable ASCII
+# and no two are the same once case is folded, so a case-insensitive disk
+# (a Mac's, say) writes the same tree the release is built from on Linux.
+git ls-tree -r -t -z --name-only "$commit" >"$work/paths" || fail "could not list $tag's files ($commit)"
+if [ -n "$(LC_ALL=C tr -d '\040-\176\000' <"$work/paths" | head -c 1)" ]; then
+  fail "$tag has a path that is not printable ASCII: it is not released"
+fi
+same="$(tr '\000' '\n' <"$work/paths" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sort | uniq -d | head -n 3)"
+[ -z "$same" ] || fail "$tag has paths that differ only in case ($same): it is not released"
+mkdir "$work/src" "$work/checkout"
+cleangit=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+  git -c core.autocrlf=false -c core.eol=lf -c core.attributesFile=/dev/null)
+"${cleangit[@]}" archive --format=tar "$commit" | tar -x -C "$work/src" || fail "could not read $tag's source ($commit)"
+if ! GIT_INDEX_FILE="$work/guard-index" "${cleangit[@]}" read-tree "$commit" ||
+  ! GIT_INDEX_FILE="$work/guard-index" "${cleangit[@]}" checkout-index -a -f --prefix="$work/checkout/"; then
+  fail "could not check out $tag's source ($commit)"
+fi
+if ! diff -r "$work/src" "$work/checkout" >"$work/archive-diff" 2>&1; then
+  sed 's/^/  /' "$work/archive-diff" | head -n 20 >&2
+  fail "$tag's archive (what the release is built from) differs from a checkout of it: it is not released"
 fi
 "$repo/scripts/check-release-guard" "$work/src" || fail "$tag's Windows build does not start a run approved after its call ended (runsStartAfterApproval is not true): it is not released"
 

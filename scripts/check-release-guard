@@ -25,13 +25,16 @@
 #     same one: the release is built with DIR's.
 #   - DIR is built twice: as it is, which must build, and with the guard.
 #
-# What it does not cover: DIR must be the tree the release is built from.
-# The release is built from `git archive` of the tag; DIR may be a
-# checkout of it. So DIR is refused when it holds a symbolic link, or a
-# .gitattributes that sets export-subst, export-ignore, filter or
-# working-tree-encoding (a macro too): with those an archive is not the
-# same Go source as a checkout. It also trusts the release build's own
-# scripts (the tag's scripts/build-release) to build as described above.
+# DIR must be the tree the release is built from: build-release builds
+# `git archive` of the tag, and sign-release and the release workflow
+# give this check that archive, after finding it the same as a checkout
+# of the tag. As a second line, DIR is refused when it holds a symbolic
+# link, or a .gitattributes (unreadable, or) setting export-subst,
+# export-ignore, filter or working-tree-encoding, a macro too, with
+# Git's separators (space, tab, carriage return). A failed search or
+# read refuses. The release build's own scripts are the caller's to
+# match (sign-release refuses a tag whose build-release,
+# check-release-binaries or release workflow are not its own).
 #
 # It exits 0 only if both builds succeed. It needs Go and a network or a
 # module cache holding the pinned toolchain.
@@ -48,27 +51,31 @@ case "$src" in
   *'"'* | *\\*) fail "$src: a path with a quote or a backslash is not supported" ;;
 esac
 
-# The tree is the one the release builds.
-if link="$(find "$src" -path "$src/.git" -prune -o -type l -print -quit)" && [ -n "$link" ]; then
-  fail "$src holds a symbolic link ($link): not released"
-fi
-attrs="$(find "$src" -path "$src/.git" -prune -o -type f -name .gitattributes -print)"
-if [ -n "$attrs" ]; then
-  while IFS= read -r f; do
-    # Fields after the pattern (or after a macro's name): an attribute,
-    # set, unset (-), unspecified (!) or with a value (=).
-    if hit="$(awk '
-      /^[[:space:]]*(#|$)/ { next }
-      {
-        for (i = 2; i <= NF; i++) {
-          a = $i; sub(/^[-!]/, "", a); sub(/=.*/, "", a)
-          if (a == "export-subst" || a == "export-ignore" || a == "filter" || a == "working-tree-encoding") { print FILENAME ":" NR ": " $0; exit }
-        }
-      }' "$f")" && [ -n "$hit" ]; then
-      fail "$hit: an attribute that makes the release's archive differ from this tree: not released"
-    fi
-  done <<<"$attrs"
-fi
+work="$(mktemp -d "${TMPDIR:-/tmp}/vettid-agent-guard.XXXXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+# The tree is the one the release builds. A failed search or read is a
+# refusal, never "nothing found".
+find "$src" -path "$src/.git" -prune -o -type l -print >"$work/links" || fail "could not search $src for symbolic links"
+[ ! -s "$work/links" ] || fail "$src holds a symbolic link ($(head -n1 "$work/links")): not released"
+find "$src" -path "$src/.git" -prune -o -name .gitattributes -print >"$work/attrs" || fail "could not search $src for .gitattributes files"
+while IFS= read -r f; do
+  [ -f "$f" ] && [ -r "$f" ] || fail "$f is not a readable file: not released"
+  # Git splits a line on spaces, tabs and carriage returns; the fields
+  # after the pattern (or a macro's name) are attributes, set, unset (-),
+  # unspecified (!) or with a value (=).
+  hit="$(awk '
+    {
+      line = $0; sub(/^[ \t\r]+/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      n = split(line, a, /[ \t\r]+/)
+      for (i = 2; i <= n; i++) {
+        x = a[i]; sub(/^[-!]/, "", x); sub(/=.*/, "", x)
+        if (x == "export-subst" || x == "export-ignore" || x == "filter" || x == "working-tree-encoding") { print FILENAME ":" NR; exit }
+      }
+    }' "$f")" || fail "could not read $f: not released"
+  [ -z "$hit" ] || fail "$hit: an attribute that makes the release's archive differ from this tree: not released"
+done <"$work/attrs"
 
 # The toolchain: this checkout's, and the tree's must be the same.
 want="$(awk '$1 == "toolchain" { print $2 }' "$repo/go.mod")"
@@ -76,8 +83,6 @@ want="$(awk '$1 == "toolchain" { print $2 }' "$repo/go.mod")"
 got="$(awk '$1 == "toolchain" { print $2 }' "$src/go.mod")"
 [ "$got" = "$want" ] || fail "$src's go.mod names the toolchain \"$got\", this checkout's $want: the release would be built with another toolchain than the one checked"
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/vettid-agent-guard.XXXXXXXX")"
-trap 'rm -rf "$work"' EXIT
 cat >"$work/guard.go" <<'EOF'
 package main
 

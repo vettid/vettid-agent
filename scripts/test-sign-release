@@ -98,6 +98,40 @@ commit_wf="$(git -C "$t/work" rev-parse HEAD)"
 git -C "$t/work" branch -q other-build "$commit_build"
 git -C "$t/work" branch -q other-wf
 git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+# v0.0.14: another check-release-binaries.
+echo '# changed' >>"$t/work/scripts/check-release-binaries"
+git -C "$t/work" "${gitc[@]}" commit -q -am "flow test: another check-release-binaries"
+commit_bins="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" branch -q other-bins
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+# v0.0.15: an archive that leaves out a file and its own .gitattributes,
+# so only the comparison with a checkout sees it.
+printf '.gitattributes export-ignore\nnotes.txt export-ignore\n' >"$t/work/.gitattributes"
+echo notes >"$t/work/notes.txt"
+git -C "$t/work" add .gitattributes notes.txt
+git -C "$t/work" "${gitc[@]}" commit -q -m "flow test: an archive without some files"
+commit_ignore="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" branch -q ignore
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+# v0.0.16: the constant true in a checkout and false in the archive, its
+# attribute line ending in a carriage return.
+printf 'cmd/vettid-agent/runtool_windows.go export-subst\r\n' >"$t/work/.gitattributes"
+# shellcheck disable=SC2016 # a git placeholder, not a shell variable
+printf 'package main\n\nconst runsStartAfterApproval = "$Format:x$" != "x"\n' >"$t/work/cmd/vettid-agent/runtool_windows.go"
+git -C "$t/work" add .gitattributes cmd/vettid-agent/runtool_windows.go
+git -C "$t/work" "${gitc[@]}" commit -q -m "flow test: true only in a checkout"
+commit_cr="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" branch -q crlf
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+# v0.0.17: two paths that differ only in case, made without writing them
+# (a Mac's disk could not hold both).
+blob="$(printf 'package main\n' | git -C "$t/work" hash-object -w --stdin)"
+git -C "$t/work" update-index --add --cacheinfo "100644,$blob,cmd/vettid-agent/k_windows.go"
+git -C "$t/work" update-index --add --cacheinfo "100644,$blob,cmd/vettid-agent/K_windows.go"
+git -C "$t/work" "${gitc[@]}" commit -q -m "flow test: paths that differ in case"
+commit_case="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" branch -q case
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
 git clone -q --bare "$t/work" "$t/bare.git"
 git clone -q "$t/bare.git" "$t/owner"
 
@@ -114,6 +148,10 @@ git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag
 git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.11" v0.0.11 "$commit_subst"
 git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.12" v0.0.12 "$commit_build"
 git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.13" v0.0.13 "$commit_wf"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.14" v0.0.14 "$commit_bins"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.15" v0.0.15 "$commit_ignore"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.16" v0.0.16 "$commit_cr"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.17" v0.0.17 "$commit_case"
 pgp=0
 if command -v gpg >/dev/null; then
   export GNUPGHOME="$gh_home"
@@ -270,6 +308,18 @@ expect_fail "a tag whose scripts/build-release is not this checkout's" "v0.0.12'
 commit="$commit_wf"
 reset v0.0.13
 expect_fail "a tag whose release workflow is not this checkout's" "v0.0.13's .github/workflows/release.yml differs from this checkout's" sign v0.0.13
+commit="$commit_bins"
+reset v0.0.14
+expect_fail "a tag whose scripts/check-release-binaries is not this checkout's" "v0.0.14's scripts/check-release-binaries differs from this checkout's" sign v0.0.14
+commit="$commit_ignore"
+reset v0.0.15
+expect_fail "a tag whose archive leaves out files (export-ignore, its .gitattributes too)" "archive (what the release is built from) differs from a checkout" sign v0.0.15
+commit="$commit_cr"
+reset v0.0.16
+expect_fail "a tag true in a checkout, false in the archive (a CR-ended attribute line)" "not released" sign v0.0.16
+commit="$commit_case"
+reset v0.0.17
+expect_fail "a tag with paths that differ only in case" "paths that differ only in case" sign v0.0.17
 commit="$commit_on"
 # Without go on the PATH: refused before anything is read. Only where go
 # has a folder of its own on the PATH (it usually has).
