@@ -454,6 +454,10 @@ func TestRunChecksBeforeHook(t *testing.T) {
 		`{` + ids + `,"argv":["git"],"how":"env","name":"V","env":{"V":"x"}}`,
 		`{` + ids + `,"argv":["git"],"how":"env","name":"` + strings.Repeat("N", 65) + `"}`,
 		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":""}`,
+		`{` + ids + `,"argv":["git"],"how":"env","name":"NODE_OPTIONS"}`,
+		`{` + ids + `,"argv":["git"],"how":"file","name":"APPDATA"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","env":{"GIT_SSH_COMMAND":"x"}}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","env":{"OK":"x","LD_PRELOAD":"x"}}`,
 		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"/` + strings.Repeat("c", 4096) + `"}`,
 		`{` + ids + `,"argv":["git"],"how":"stdin","timeout_seconds":0}`,
 	} {

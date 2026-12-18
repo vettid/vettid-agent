@@ -37,6 +37,10 @@ type session struct {
 	// InService: the session is the service's (the separate-account
 	// mode), not the connector's in the agent's own account.
 	InService bool
+	// Runs, if set, gives the session's runs for leash.run_with_secret
+	// (mcp.Options.Runs), with the session's request client: the
+	// service's, where runs are built. Nil: the tool refuses every run.
+	Runs func(*request.Client) mcp.Runs
 }
 
 // run runs the session until In ends or ctx ends (it then returns
@@ -106,6 +110,10 @@ func (s session) run(ctx context.Context) error {
 	// Closed last: it zeroes every result still kept.
 	defer reqs.Close()
 	held := func() bool { return mgr.Held() || grants.Held() }
+	var runs mcp.Runs
+	if s.Runs != nil {
+		runs = s.Runs(reqs)
+	}
 	srv := mcp.New(mcp.Options{
 		Requests: reqs,
 		Info:     grants.ConnectionInfo,
@@ -120,6 +128,7 @@ func (s session) run(ctx context.Context) error {
 		Version:   readVersion().Version,
 		Log:       logger,
 		InService: s.InService,
+		Runs:      runs,
 	})
 
 	ctx, cancel := context.WithCancel(ctx)

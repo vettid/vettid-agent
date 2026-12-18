@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/leash/request"
+	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/state"
 )
@@ -90,13 +94,45 @@ func TestSessionInServiceHidesRun(t *testing.T) {
 // wires it (runSession, with no runs set for the tool yet), does not list
 // leash.run_with_secret: no run can be asked of it.
 func TestHostSessionHidesRun(t *testing.T) {
+	if names := hostSessionTools(t, nil); len(names) == 0 || slices.Contains(names, "leash.run_with_secret") {
+		t.Errorf("the service's session lists %v", names)
+	}
+}
+
+// noRuns is an mcp.Runs that runs nothing.
+type noRuns struct{}
+
+func (noRuns) Run(context.Context, mcp.RunCall) (*mcp.RunOutcome, error) {
+	return nil, errors.New("not here")
+}
+
+// A host with ToolRuns gives each session its runs, made with the
+// session's request client: the tool is listed.
+func TestHostSessionListsRun(t *testing.T) {
+	var made atomic.Int32
+	names := hostSessionTools(t, func(c *request.Client) mcp.Runs {
+		if c != nil {
+			made.Add(1)
+		}
+		return noRuns{}
+	})
+	if !slices.Contains(names, "leash.run_with_secret") || made.Load() != 1 {
+		t.Errorf("the service's session lists %v; runs made %d times with a client", names, made.Load())
+	}
+}
+
+// hostSessionTools serves one paired MCP session through a service host
+// with toolRuns, and returns the tools it lists, once the session has
+// asked the vault (the paired session's, not the not-paired answer's).
+func hostSessionTools(t *testing.T, toolRuns func(*request.Client) mcp.Runs) []string {
+	t.Helper()
 	v := newVault(t)
 	dir := pairedDir(t, v)
 	withTestMCP(t, v, nil)
 	pairOptions = nil
 	h := &serviceHost{Dir: dir, IdleStop: time.Minute, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Protectors: serviceProtectors(dir),
-		resolve:    func(string) state.Protector { return cmdTestProtector{} }}
+		resolve:    func(string) state.Protector { return cmdTestProtector{} }, ToolRuns: toolRuns}
 	th := &testHost{h: h, clients: make(chan *hostConn), done: make(chan error, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	th.cancel = cancel
@@ -116,9 +152,6 @@ func TestHostSessionHidesRun(t *testing.T) {
 	_ = fc.SetDeadline(time.Now().Add(20 * time.Second))
 	go func() { _, _ = io.WriteString(fc, msgInit+"\n"+msgList+"\n") }()
 	names := toolNames(t, fc)
-	if len(names) == 0 || slices.Contains(names, "leash.run_with_secret") {
-		t.Errorf("the service's session lists %v", names)
-	}
 	// The paired session's, which asks the vault (not the not-paired
 	// answer's).
 	deadline := time.Now().Add(10 * time.Second)
@@ -128,4 +161,5 @@ func TestHostSessionHidesRun(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	return names
 }
