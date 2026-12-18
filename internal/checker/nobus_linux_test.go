@@ -9,7 +9,7 @@ import (
 )
 
 // The checker package (which the run helper imports) never uses the bus (AGENT-LINUX-RUNTIME §11.4): the bus
-// library must not be among the packages it links. Skipped where the go
+// library must not be among the packages it links. Skipped only where the go
 // tool is not at hand (a cross-built test binary run on a machine without
 // it); the package list is the same on every machine.
 func TestHelperDoesNotLinkTheBusLibrary(t *testing.T) {
@@ -19,7 +19,7 @@ func TestHelperDoesNotLinkTheBusLibrary(t *testing.T) {
 	}
 	out, err := exec.Command(goTool, "list", "-deps", ".").CombinedOutput()
 	if err != nil {
-		t.Skipf("go list: %v", err)
+		t.Fatalf("go list: %v\n%s", err, out)
 	}
 	for _, p := range strings.Fields(string(out)) {
 		if strings.HasPrefix(p, "github.com/godbus/") {

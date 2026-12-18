@@ -298,10 +298,10 @@ func (a *BusAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
 	if err != nil {
 		return a.noVersion(b)
 	}
-	// What reaches the result is checked here whatever Bus gave: the
-	// version is carried in polkit, so it is valid text first.
+	// The version is carried in polkit: ParseVersion takes ASCII digits
+	// only, so nothing else from Bus reaches the result there.
 	ver, ok := ParseVersion(verStr)
-	if !ok || !okString(verStr) || ver < MinPolkit {
+	if !ok || ver < MinPolkit {
 		return notCheckedAnswer("", checker.CodePolkitVersion)
 	}
 	conds, err := a.Host.Conditions()
