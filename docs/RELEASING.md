@@ -239,7 +239,11 @@ new version.
   `go.mod` must name the same toolchain, and its tree may hold no
   symbolic link and no `.gitattributes` that changes what `git archive`
   writes. It builds the tag's `cmd/vettid-agent` for Windows, so it
-  needs Go on the PATH (and the toolchain, or the network to fetch it);
+  needs Go on the PATH (and the toolchain, or the network to fetch it).
+  The files the release build reads from the tag (`scripts/build-release`,
+  `scripts/check-release-binaries`, `.github/workflows/release.yml`)
+  must be byte for byte this checkout's: tags are cut from main, so a
+  tag made before one of them changed on main is made again;
 - the draft's binaries match its `SHA256SUMS` and a fresh rebuild
   (`scripts/verify-reproducible -m`, or `--rebuilt`, below);
 - the macOS app is built (`scripts/build-macos-app`: the profile must

@@ -66,7 +66,11 @@
 #      must compile runsStartAfterApproval as a constant that is true
 #      (A3.8b part 4), or nothing is signed. The source is the tag's tree
 #      as a checkout writes it (git read-tree and checkout-index, with
-#      this machine's line-ending and attribute settings off).
+#      this machine's line-ending and attribute settings off). And the
+#      files the release build reads from the tag (release_build_files:
+#      scripts/build-release, scripts/check-release-binaries and
+#      .github/workflows/release.yml) must be byte for byte this
+#      checkout's, so the release is built as the check builds.
 #   4. Downloads the draft's binaries and SHA256SUMS, checks their hashes,
 #      and rebuilds the tag on this machine with scripts/verify-reproducible
 #      -m (or takes --rebuilt): the rebuild must be byte-identical to the
@@ -353,6 +357,16 @@ log "draft made by run $run_id of .github/workflows/release.yml for the push of 
 # refused there), with this machine's own line-ending and attribute
 # settings off.
 step "3a. the tag's runs start after an approval"
+# The files the release build reads from the tag: the workflow that runs
+# it, build-release and the binary check build-release calls. Tags are
+# cut from main, so each is byte for byte this checkout's; one that
+# differs could build with other flags or tags than the check below.
+release_build_files=(scripts/build-release scripts/check-release-binaries .github/workflows/release.yml)
+for f in "${release_build_files[@]}"; do
+  want_blob="$(git hash-object --no-filters -- "$repo/$f")" || fail "could not read this checkout's $f"
+  got_blob="$(git rev-parse --verify --quiet "$commit:$f")" || fail "$tag has no $f: it is not released"
+  [ "$got_blob" = "$want_blob" ] || fail "$tag's $f differs from this checkout's: the release would be built by other scripts than the ones the check builds as; tags are cut from main, so it is not released"
+done
 mkdir "$work/src"
 if ! GIT_INDEX_FILE="$work/guard-index" git read-tree "$commit" ||
   ! GIT_INDEX_FILE="$work/guard-index" GIT_ATTR_NOSYSTEM=1 git -c core.autocrlf=false -c core.eol=lf \

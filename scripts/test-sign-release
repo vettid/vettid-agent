@@ -61,6 +61,8 @@ gitc=(-c user.name=flowtest -c user.email=flowtest@invalid -c commit.gpgsign=fal
 mkdir -p "$t/work"
 git -C "$t/work" init -q
 cp -R "$repo/scripts" "$t/work/scripts"
+mkdir -p "$t/work/.github/workflows"
+cp "$repo/.github/workflows/release.yml" "$t/work/.github/workflows/"
 mkdir -p "$t/work/release" "$t/work/cmd/vettid-agent"
 printf 'flowtest namespaces="git,vettid-agent-release" %s\n' "$(cut -d' ' -f1,2 "$t/key.pub")" >"$t/work/release/allowed_signers"
 printf 'module example.invalid/flowtest\n\ngo 1.24\n\ntoolchain %s\n' "$(awk '$1 == "toolchain" { print $2 }' "$repo/go.mod")" >"$t/work/go.mod"
@@ -83,6 +85,19 @@ git -C "$t/work" "${gitc[@]}" commit -q -m "flow test: an archive that is not th
 commit_subst="$(git -C "$t/work" rev-parse HEAD)"
 git -C "$t/work" branch -q subst
 git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+# A fourth, for the tags v0.0.12 and v0.0.13: the constant true, but a
+# release build script that is not this checkout's (here a line added at
+# its end; it could add build tags), and a workflow that is not.
+echo '# changed' >>"$t/work/scripts/build-release"
+git -C "$t/work" "${gitc[@]}" commit -q -am "flow test: another build-release"
+commit_build="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
+echo '# changed' >>"$t/work/.github/workflows/release.yml"
+git -C "$t/work" "${gitc[@]}" commit -q -am "flow test: another release workflow"
+commit_wf="$(git -C "$t/work" rev-parse HEAD)"
+git -C "$t/work" branch -q other-build "$commit_build"
+git -C "$t/work" branch -q other-wf
+git -C "$t/work" "${gitc[@]}" reset -q --hard "$commit"
 git clone -q --bare "$t/work" "$t/bare.git"
 git clone -q "$t/bare.git" "$t/owner"
 
@@ -97,6 +112,8 @@ sshtag "$t/key" v0.0.7
 sshtag "$t/key" v0.0.8
 git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.10" v0.0.10 "$commit_off"
 git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.11" v0.0.11 "$commit_subst"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.12" v0.0.12 "$commit_build"
+git -C "$t/owner" "${gitc[@]}" -c gpg.format=ssh -c user.signingkey="$t/key" tag -s -m "vettid-agent v0.0.13" v0.0.13 "$commit_wf"
 pgp=0
 if command -v gpg >/dev/null; then
   export GNUPGHOME="$gh_home"
@@ -247,6 +264,12 @@ expect_fail "a tag whose Windows build has runsStartAfterApproval = false (and w
 commit="$commit_subst"
 reset v0.0.11
 expect_fail "a tag with a .gitattributes that changes the archive" "an attribute that makes the release's archive differ" sign v0.0.11
+commit="$commit_build"
+reset v0.0.12
+expect_fail "a tag whose scripts/build-release is not this checkout's" "v0.0.12's scripts/build-release differs from this checkout's" sign v0.0.12
+commit="$commit_wf"
+reset v0.0.13
+expect_fail "a tag whose release workflow is not this checkout's" "v0.0.13's .github/workflows/release.yml differs from this checkout's" sign v0.0.13
 commit="$commit_on"
 # Without go on the PATH: refused before anything is read. Only where go
 # has a folder of its own on the PATH (it usually has).
