@@ -775,6 +775,7 @@ jobs:
         run: |
           scripts/test-release-signing
           scripts/test-sign-release
+          scripts/test-release-guard
       # The devstack build (vettid-vault's local dev stack; never a
       # release): vetted, and its unit tests run. The dev-stack tests
       # themselves need a running stack and skip with -short.

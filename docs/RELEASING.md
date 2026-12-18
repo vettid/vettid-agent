@@ -231,6 +231,23 @@ new version.
   according to the runs API, a run of `.github/workflows/release.yml`
   (by path, not by name) for the push of the tag's commit in this
   repository, finished successfully; only the expected assets;
+- the tag's source (`scripts/check-release-guard`, this checkout's copy,
+  not the tag's): its Windows build, made as `scripts/build-release`
+  makes it with this checkout's toolchain, compiles
+  `runsStartAfterApproval` as a constant that is true, so a run approved
+  after its tool call ended is started (A3.8b part 4). It checks the
+  tree the release is built from, the tag's `git archive`, which must be
+  the same as a checkout of the tag. The tag's `go.mod` must name the
+  same toolchain. Its tree may hold no symbolic link, no `.gitattributes`
+  that changes what `git archive` writes, no path that is not printable
+  ASCII, and no two paths that differ only in case. Git runs in a new
+  repository, with this machine's and this checkout's own configuration
+  and attributes off. It builds the tag's `cmd/vettid-agent` for Windows, so it
+  needs Go on the PATH (and the toolchain, or the network to fetch it).
+  The files the release build reads from the tag (`scripts/build-release`,
+  `scripts/check-release-binaries`, `.github/workflows/release.yml`)
+  must be byte for byte this checkout's: tags are cut from main, so a
+  tag made before one of them changed on main is made again;
 - the draft's binaries match its `SHA256SUMS` and a fresh rebuild
   (`scripts/verify-reproducible -m`, or `--rebuilt`, below);
 - the macOS app is built (`scripts/build-macos-app`: the profile must
