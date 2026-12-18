@@ -96,6 +96,7 @@ type RunCgroup struct {
 	procRoot string
 	pidfd    func(pid int) (int, error)
 	signal   func(pidfd int, sig unix.Signal) error
+	sigkill  func(pid int) error // SIGKILL by pid, the fallback when cgroup.kill fails
 }
 
 // NewRun makes <unit>/run-<slot> fresh, with the run's limits, and opens
@@ -146,7 +147,18 @@ func (r *RunCgroup) file(name string, flags int) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
+// cgSigkill is SIGKILL to a process; a test build replaces it.
+var cgSigkill = func(pid int) error { return unix.Kill(pid, unix.SIGKILL) }
+
+// cgWriteHook is a test seam: a file write that fails (-tags runtest).
+var cgWriteHook func(name string) error
+
 func (r *RunCgroup) write(name, v string) error {
+	if cgWriteHook != nil {
+		if err := cgWriteHook(name); err != nil {
+			return err
+		}
+	}
 	f, err := r.file(name, os.O_WRONLY)
 	if err != nil {
 		return err
@@ -200,10 +212,51 @@ func (r *RunCgroup) Kill() error {
 // FreezeKill ends the run at once, with no grace period (AGENT-LINUX-CHECKER
 // §8, unlike `terminate`'s 5 seconds): the cgroup is frozen, so nothing in it
 // forks on, and cgroup.kill is written. A freeze that fails does not stop the
-// kill.
+// kill; a kill that fails is made by signaling each process of the cgroup
+// (chosen; not in the spec), and only when that fails too is there an error.
 func (r *RunCgroup) FreezeKill() error {
 	_ = r.write("cgroup.freeze", "1")
-	return r.Kill()
+	err := r.Kill()
+	if err == nil {
+		return nil
+	}
+	if perr := r.killProcs(); perr != nil {
+		return errors.Join(err, perr)
+	}
+	return nil
+}
+
+// killProcs sends SIGKILL to every process in cgroup.procs, again until it
+// lists none (a process that forked meanwhile is found by the next round), for
+// a bounded time. It is an error when processes are left.
+func (r *RunCgroup) killProcs() error {
+	sig := r.sigkill
+	if sig == nil {
+		sig = cgSigkill
+	}
+	var left int
+	for i := 0; i < 50; i++ {
+		f, err := r.file("cgroup.procs", os.O_RDONLY)
+		if err != nil {
+			return err
+		}
+		b, err := io.ReadAll(f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		pids := strings.Fields(string(b))
+		if left = len(pids); left == 0 {
+			return nil
+		}
+		for _, s := range pids {
+			if pid, err := strconv.Atoi(s); err == nil && pid > 0 {
+				_ = sig(pid)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return fmt.Errorf("the run's cgroup still has %d processes", left)
 }
 
 // populated reads cgroup.events.

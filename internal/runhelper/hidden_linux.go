@@ -43,14 +43,20 @@ const (
 
 // The limits of the walk and of the judging (chosen; not in the spec).
 const (
-	maxWatchDirs   = 512    // folders under /run/systemd that are watched
-	maxRearmRounds = 5      // walks after the first, to find folders made meanwhile
-	maxWalkDepth   = 6      // how deep under /run/systemd the walk goes
-	maxWalkEntries = 200000 // entries looked at in one walk
-	judgeParallel  = 8      // GetInfo questions at once
+	maxWatchDirs   = 512 // folders under /run/systemd that are watched
+	maxRearmRounds = 5   // walks after the first, to find folders made meanwhile
+	maxWalkDepth   = 6   // how deep under /run/systemd the walk goes
+	judgeParallel  = 8   // GetInfo questions at once
 	defaultBudget  = 8 * time.Second
 	eventSettle    = 20 * time.Millisecond // events arriving together are one check
 )
+
+// maxWalkEntries is the entries looked at in one walk (a variable for the
+// tests).
+var maxWalkEntries = 200000
+
+// lstat is unix.Lstat; a test replaces it to make a path unreadable.
+var lstat = unix.Lstat
 
 const watchMask = unix.IN_CREATE | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF | unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW
 
@@ -127,6 +133,10 @@ type HiddenGuard struct {
 	// the queue overflows seen.
 	addWatch  func(fd int, path string, mask uint32) (int, error)
 	overflows atomic.Int32
+	// pollFn and readFn are poll(2) and read(2) on the watches; tests
+	// replace them to make the watcher fail.
+	pollFn func([]unix.PollFd, int) (int, error)
+	readFn func(int, []byte) (int, error)
 }
 
 // NewHiddenGuard records the identity of the empty nodes, in the helper's
@@ -134,7 +144,7 @@ type HiddenGuard struct {
 // until Start.
 func NewHiddenGuard(cfg HiddenConfig) *HiddenGuard {
 	cfg.defaults()
-	g := &HiddenGuard{cfg: cfg, ifd: -1, wds: map[int]string{}, ignoring: map[int]bool{}, judged: map[string]ident{}, listed: map[string]bool{}, addWatch: unix.InotifyAddWatch}
+	g := &HiddenGuard{cfg: cfg, ifd: -1, wds: map[int]string{}, ignoring: map[int]bool{}, judged: map[string]ident{}, listed: map[string]bool{}, addWatch: unix.InotifyAddWatch, pollFn: unix.Poll, readFn: unix.Read}
 	// A node that can't be read is no refusal until a hidden path exists to
 	// compare with it, then "not checked" (chosen; not in the spec). A hidden
 	// path that is a link is not an empty node, so it counts as showing
@@ -143,7 +153,7 @@ func NewHiddenGuard(cfg HiddenConfig) *HiddenGuard {
 	// fail closed; install's own lists name no link).
 	for _, n := range []string{cfg.SockNode, cfg.DirNode} {
 		var st unix.Stat_t
-		if err := unix.Lstat(n, &st); err != nil {
+		if err := lstat(n, &st); err != nil {
 			g.nodesBad = true
 			continue
 		}
@@ -283,7 +293,7 @@ func (g *HiddenGuard) recheckLocked(rearm bool, deadline time.Time) (code, fire 
 	// empty node is a socket showing through.
 	for _, p := range g.hidden {
 		var st unix.Stat_t
-		err := unix.Lstat(p, &st)
+		err := lstat(p, &st)
 		switch {
 		case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR):
 			continue
@@ -310,6 +320,12 @@ func (g *HiddenGuard) recheckLocked(rearm bool, deadline time.Time) (code, fire 
 		soft = firstNonEmpty(soft, c)
 	}
 	return soft, ""
+}
+
+// gone says that an lstat error is the path not being there; any other is
+// a doubt.
+func gone(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)
 }
 
 func firstNonEmpty(a, b string) string {
@@ -368,9 +384,15 @@ func walkSocketTree(root string) (dirs, socks []string, ok bool) {
 		}
 	}
 	var st unix.Stat_t
-	if unix.Lstat(root, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+	switch err := lstat(root, &st); {
+	case err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR:
 		dirs = append(dirs, root)
 		walk(root, 1)
+	case err == nil, errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+		// Not there, or not a folder: nothing to reach through it.
+	default:
+		// Anything else is a doubt: what is in it is unseen.
+		ok = false
 	}
 	return dirs, socks, ok
 }
@@ -483,12 +505,19 @@ func (g *HiddenGuard) judgeLocked(deadline time.Time) (code string, hid bool) {
 		id   ident
 	}
 	var cands []cand
+	doubt := "" // a socket that could not be looked at: neither judged nor gone
 	for _, p := range socks {
 		if g.listed[p] {
 			continue
 		}
 		var st unix.Stat_t
-		if err := unix.Lstat(p, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		if err := lstat(p, &st); err != nil {
+			if !gone(err) {
+				doubt = HiddenWatch
+			}
+			continue
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
 			continue
 		}
 		id := identOf(&st)
@@ -505,6 +534,7 @@ func (g *HiddenGuard) judgeLocked(deadline time.Time) (code string, hid bool) {
 	if !ok {
 		code = HiddenBudget
 	}
+	code = firstNonEmpty(code, doubt)
 	if len(cands) == 0 {
 		return code, false
 	}
@@ -546,8 +576,13 @@ func (g *HiddenGuard) judgeLocked(deadline time.Time) (code string, hid bool) {
 				// A socket that is gone by now (not there to reach) is not
 				// a hidden one.
 				var st unix.Stat_t
-				if r.err != nil && unix.Lstat(cands[r.i].path, &st) != nil {
-					continue
+				if r.err != nil {
+					if lerr := lstat(cands[r.i].path, &st); lerr != nil {
+						if !gone(lerr) {
+							code = firstNonEmpty(code, HiddenWatch)
+						}
+						continue
+					}
 				}
 				g.warn("a socket that is on neither list would be hidden", "code", HiddenNewSock, "path", cands[r.i].path)
 				return code, true
@@ -573,11 +608,18 @@ func (g *HiddenGuard) loop() {
 			fds = append(fds, unix.PollFd{Fd: int32(ifd), Events: unix.POLLIN})
 		}
 		// A watch that could not be made is tried again every so often too.
-		n, err := unix.Poll(fds, 2000)
+		n, err := g.pollFn(fds, 2000)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
-		if err != nil || fds[0].Revents != 0 {
+		if fds[0].Revents != 0 {
+			return
+		}
+		if err != nil || (len(fds) > 1 && fds[1].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0) {
+			// The watches are lost for good: nothing would tell of a path
+			// made again. The guard latches, so that runs are refused and
+			// ended and the next helper is a fresh one.
+			g.loseWatch()
 			return
 		}
 		if n == 0 {
@@ -589,7 +631,12 @@ func (g *HiddenGuard) loop() {
 			}
 		} else {
 			time.Sleep(eventSettle)
-			if !g.drain() {
+			relevant, lost := g.drain()
+			if lost {
+				g.loseWatch()
+				return
+			}
+			if !relevant {
 				continue
 			}
 		}
@@ -600,26 +647,44 @@ func (g *HiddenGuard) loop() {
 	}
 }
 
+// loseWatch is the end of the watching for want of a working watch: the
+// watches are no longer whole, and the guard latches (HiddenWatch), once.
+func (g *HiddenGuard) loseWatch() {
+	g.mu.Lock()
+	g.whole = false
+	fire := ""
+	if g.latched == "" {
+		g.latched, fire = HiddenWatch, HiddenWatch
+		c := HiddenWatch
+		g.latchedA.Store(&c)
+	}
+	g.mu.Unlock()
+	g.warn("the hidden paths' watch failed", "code", HiddenWatch)
+	g.fire(fire)
+}
+
 // eventRelevant says whether an event is a reason to check: every one is; a
 // test narrows it to prove that the lost queue alone is enough.
 var eventRelevant = func(uint32) bool { return true }
 
 // drain reads the queued events and says whether any is a reason to check
 // (all are, but the end of a watch this guard removed itself).
-func (g *HiddenGuard) drain() bool {
+func (g *HiddenGuard) drain() (relevant, lost bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.ifd < 0 {
-		return false
+		return false, false
 	}
-	relevant := false
 	var buf [8192]byte
 	for {
-		n, err := unix.Read(g.ifd, buf[:])
+		n, err := g.readFn(g.ifd, buf[:])
 		if n <= 0 || err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
+			// An empty queue is EAGAIN; any other failure to read is a
+			// watch that no longer works.
+			lost = err != nil && !errors.Is(err, unix.EAGAIN)
 			break
 		}
 		for off := 0; off+unix.SizeofInotifyEvent <= n; {
@@ -639,5 +704,5 @@ func (g *HiddenGuard) drain() bool {
 			relevant = relevant || eventRelevant(mask)
 		}
 	}
-	return relevant
+	return relevant, lost
 }

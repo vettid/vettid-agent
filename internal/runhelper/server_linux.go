@@ -119,11 +119,15 @@ type Helper struct {
 	// has been answered since (see serveConn). pending counts the requests
 	// accepted and not yet answered to the end (a run's `ended`, a check's
 	// answer), which the connection waits for as well.
-	hid     string
-	hidCh   chan struct{}
-	live    sync.WaitGroup
-	settle  chan struct{}
-	pending atomic.Int32
+	hid   string
+	hidCh chan struct{}
+	live  sync.WaitGroup
+	// unkillable is set when a run that something showing through ended could
+	// not be shown to have ended: the helper then exits with an error, so
+	// that the unit's stop kills what the helper could not.
+	unkillable atomic.Bool
+	settle     chan struct{}
+	pending    atomic.Int32
 }
 
 // adminMessage is the `admin` message for a result: every result carries
@@ -332,6 +336,8 @@ func (h *Helper) Clean() bool {
 	return len(h.slots[0].reasons) == 0 && len(h.slots[1].reasons) == 0
 }
 
+var errUnkillable = errors.New("a run that was to end at once could not be shown to have ended")
+
 // Serve takes connections from l until ctx ends, or until a connection
 // has closed and both slots are clean (it then returns nil, so the
 // next connection finds a fresh helper; §6). A caller that is not the
@@ -407,7 +413,7 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 		h.mu.Lock()
 		busy := h.active
 		h.mu.Unlock()
-		if busy || (!h.Clean() && h.hiddenCode() == "") {
+		if busy || (!h.Clean() && h.hiddenCode() == "" && !h.unkillable.Load()) {
 			// A connection was accepted in the meantime: the helper
 			// stays for it, and exits at its end.
 			return false, nil
@@ -440,6 +446,9 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 		}
 		if len(late) == 0 {
 			l.Close()
+			if h.unkillable.Load() {
+				return true, errUnkillable
+			}
 			return true, nil
 		}
 		_ = l.SetDeadline(time.Time{})

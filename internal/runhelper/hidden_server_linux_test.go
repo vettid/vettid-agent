@@ -8,8 +8,11 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 )
@@ -354,5 +357,56 @@ func TestLastCheckTellsTheLatchFromTheGuard(t *testing.T) {
 	}
 	if asked != 0 {
 		t.Errorf("the administrator check was asked %d times for a latch", asked)
+	}
+}
+
+// A proxy opening asks the guard itself: a refusal that does not latch (the
+// watches not whole, varlink.json unusable, the nodes unreadable) is answered
+// as "not checked" with its code, though the proxy's own administrator check
+// is clear.
+func TestProxyOpeningAsksTheGuard(t *testing.T) {
+	for name, tc := range map[string]struct {
+		want  string
+		setup func(tr *hiddenTree) *HiddenGuard
+	}{
+		"watches not whole": {HiddenWatch, func(tr *hiddenTree) *HiddenGuard {
+			g := NewHiddenGuard(tr.cfg)
+			g.addWatch = func(int, string, uint32) (int, error) { return -1, unix.EACCES }
+			return g
+		}},
+		"varlink.json unusable": {HiddenFile, func(tr *hiddenTree) *HiddenGuard {
+			tr.cfg.State = VarlinkBad
+			return NewHiddenGuard(tr.cfg)
+		}},
+		"nodes unreadable": {HiddenNodes, func(tr *hiddenTree) *HiddenGuard {
+			tr.cfg.SockNode = filepath.Join(tr.root, "no-such-node")
+			sockAt(t, tr.cfg.Dbus).Close()
+			return NewHiddenGuard(tr.cfg)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := newHiddenTree(t)
+			g := tc.setup(tr)
+			clear := func(uint32) AdminResult { return AdminResult{Result: AdminClear, Gen: 7} }
+			h := New(Config{
+				Cleaners: [2]*Cleaner{testCleaner(t, uint32(os.Getuid())), testCleaner(t, uint32(os.Getuid()))},
+				Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Admin:    clear, AdminProxy: clear, Hidden: g,
+			})
+			t.Cleanup(h.Close)
+			c := serve(t, h)
+			id, _ := NewRunID()
+			if err := c.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+				t.Fatal(err)
+			}
+			seen := readUntil(t, c, TypeAdmin)
+			m := seen[len(seen)-1]
+			if m.Result != AdminNotChecked || len(m.Reasons) != 1 || m.Reasons[0] != tc.want {
+				t.Errorf("the answer: %+v", m)
+			}
+			if h.hiddenCode() != "" || g.Latched() != "" {
+				t.Errorf("latched %q %q", h.hiddenCode(), g.Latched())
+			}
+		})
 	}
 }

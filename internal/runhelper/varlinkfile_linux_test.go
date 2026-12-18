@@ -3,6 +3,7 @@
 package runhelper
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,22 +64,24 @@ func TestVarlinkFileCanonicalBytesOnly(t *testing.T) {
 
 func TestVarlinkFileContentRules(t *testing.T) {
 	for name, mod := range map[string]func(*VarlinkFile){
-		"a kept path out of /run/systemd":      func(f *VarlinkFile) { f.Kept[0].Path = "/run/other/x" },
-		"a relative path":                      func(f *VarlinkFile) { f.Hidden[0].Path = "run/systemd/x" },
-		"an unclean path":                      func(f *VarlinkFile) { f.Hidden[0].Path = "/run/systemd/a/../b" },
-		"the folder itself":                    func(f *VarlinkFile) { f.Hidden[0].Path = "/run/systemd/" },
-		"an exempt path, kept":                 func(f *VarlinkFile) { f.Kept[0].Path = "/run/systemd/notify" },
-		"an exempt path, hidden":               func(f *VarlinkFile) { f.Hidden[0].Path = "/run/systemd/journal/dev-log" },
-		"a path on both lists":                 func(f *VarlinkFile) { f.Hidden[0].Path = f.Kept[0].Path },
-		"a path twice":                         func(f *VarlinkFile) { f.Hidden = append(f.Hidden, f.Hidden[1]) },
-		"kept out of order":                    func(f *VarlinkFile) { f.Kept[0], f.Kept[1] = f.Kept[1], f.Kept[0] },
-		"hidden out of order":                  func(f *VarlinkFile) { f.Hidden[0], f.Hidden[1] = f.Hidden[1], f.Hidden[0] },
-		"a kept interface that is not allowed": func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"io.systemd.Manager"} },
-		"a prefix of an allowed interface":     func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"io.systemd.Resolve.Monitor"} },
-		"interfaces out of order":              func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"org.varlink.service", "io.systemd"} },
-		"an interface twice":                   func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"io.systemd", "io.systemd"} },
-		"a reason that is no word of ours":     func(f *VarlinkFile) { f.Hidden[0].Reason = "because" },
-		"no reason":                            func(f *VarlinkFile) { f.Hidden[0].Reason = "" },
+		"a kept path out of /run/systemd":          func(f *VarlinkFile) { f.Kept[0].Path = "/run/other/x" },
+		"a relative path":                          func(f *VarlinkFile) { f.Hidden[0].Path = "run/systemd/x" },
+		"an unclean path":                          func(f *VarlinkFile) { f.Hidden[0].Path = "/run/systemd/a/../b" },
+		"the folder itself":                        func(f *VarlinkFile) { f.Hidden[0].Path = "/run/systemd/" },
+		"an exempt path, kept":                     func(f *VarlinkFile) { f.Kept[0].Path = "/run/systemd/notify" },
+		"an exempt path, hidden":                   func(f *VarlinkFile) { f.Hidden[0].Path = "/run/systemd/journal/dev-log" },
+		"a path on both lists":                     func(f *VarlinkFile) { f.Hidden[0].Path = f.Kept[0].Path },
+		"a path twice":                             func(f *VarlinkFile) { f.Hidden = append(f.Hidden, f.Hidden[1]) },
+		"kept out of order":                        func(f *VarlinkFile) { f.Kept[0], f.Kept[1] = f.Kept[1], f.Kept[0] },
+		"hidden out of order":                      func(f *VarlinkFile) { f.Hidden[0], f.Hidden[1] = f.Hidden[1], f.Hidden[0] },
+		"a kept entry without org.varlink.service": func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"io.systemd"} },
+		"a kept entry with no interfaces":          func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{} },
+		"a kept interface that is not allowed":     func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"io.systemd.Manager"} },
+		"a prefix of an allowed interface":         func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"io.systemd.Resolve.Monitor"} },
+		"interfaces out of order":                  func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"org.varlink.service", "io.systemd"} },
+		"an interface twice":                       func(f *VarlinkFile) { f.Kept[0].Interfaces = []string{"io.systemd", "io.systemd"} },
+		"a reason that is no word of ours":         func(f *VarlinkFile) { f.Hidden[0].Reason = "because" },
+		"no reason":                                func(f *VarlinkFile) { f.Hidden[0].Reason = "" },
 	} {
 		f := goodVarlinkFile()
 		mod(&f)
@@ -286,5 +289,31 @@ func TestVarlinkFileStateDecidesTheJudging(t *testing.T) {
 				t.Errorf("%q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// Each list holds 4096 entries at most.
+func TestVarlinkFileEntryBound(t *testing.T) {
+	mk := func(kept, hidden int) []byte {
+		f := VarlinkFile{V: 1}
+		for i := 0; i < kept; i++ {
+			f.Kept = append(f.Kept, VarlinkKept{Path: fmt.Sprintf("/run/systemd/k/%05d", i), Interfaces: []string{"org.varlink.service"}})
+		}
+		for i := 0; i < hidden; i++ {
+			f.Hidden = append(f.Hidden, VarlinkHidden{Path: fmt.Sprintf("/run/systemd/h/%05d", i), Reason: VarlinkReasonInterface})
+		}
+		b, err := f.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for _, tc := range []struct {
+		kept, hidden int
+		ok           bool
+	}{{maxVarlinkEntries, maxVarlinkEntries, true}, {maxVarlinkEntries + 1, 0, false}, {0, maxVarlinkEntries + 1, false}} {
+		if _, err := ParseVarlinkFile(mk(tc.kept, tc.hidden)); (err == nil) != tc.ok {
+			t.Errorf("%d kept, %d hidden: %v", tc.kept, tc.hidden, err)
+		}
 	}
 }

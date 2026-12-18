@@ -18,6 +18,10 @@ import (
 // go.
 var testGate = func() {}
 
+// beforeRunning is a test seam: called just before the loop that waits for
+// the run's end.
+var beforeRunning = func() {}
+
 // runOne is one run, from its `start` to its `ended`.
 func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	slot := rs.slot
@@ -166,6 +170,9 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 				_ = c.FreezeKill()
 			}
 			cancelRun()
+			if c := hcg.Load(); c != nil {
+				h.verifyEnded(c)
+			}
 		case <-runDone:
 		}
 	}()
@@ -178,6 +185,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		}
 		if cg != nil {
 			_ = cg.FreezeKill()
+			h.verifyEnded(cg)
 		}
 		return true
 	}
@@ -298,6 +306,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			// Frozen and killed as any run is when something shows through,
 			// whether or not the helper's own flag is set yet.
 			_ = cg.FreezeKill()
+			h.verifyEnded(cg)
 			failWith(CodeHiddenPath)
 		} else {
 			send(adminMessage("", res))
@@ -329,6 +338,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	stage = "running"
 	hidCh := h.hidCh
 	ended := false // ended at once because something showed through
+	beforeRunning()
 running:
 	for {
 		select {
@@ -339,6 +349,9 @@ running:
 			ended = true
 			_ = cg.FreezeKill()
 			failWith(CodeHiddenPath)
+			// Not waited for the program's own end, which a kill that failed
+			// would never bring: the end below checks the cgroup.
+			break running
 
 		case <-l.Done:
 			waited = true
@@ -358,6 +371,13 @@ running:
 			break running
 		}
 	}
+	// The select above takes either of two ready cases at random: a run that
+	// ended by itself at the moment something showed through is told as the
+	// others are.
+	if !ended && stopped() {
+		ended = true
+		failWith(CodeHiddenPath)
+	}
 	if ended {
 		// The run was ended at once: no outputs are collected.
 		if !waited {
@@ -367,6 +387,7 @@ running:
 			case <-time.After(emptyWait):
 			}
 		}
+		h.verifyEnded(cg)
 		send(Message{Type: TypeExited, Signal: "KILL"})
 		if kill != nil {
 			kill.Stop()
@@ -443,4 +464,18 @@ func endRunDir(c *Cleaner, rd *RunDir, made bool, between func()) (reasons []str
 		}
 	}
 	return reasons, left
+}
+
+// verifyEnded checks that a run that something showing through ended has no
+// process left, within the cgroup's own wait. A run that can't be shown to
+// have ended (its kill failed in both ways) makes the helper exit with an
+// error when its connection is done, and the unit's stop then ends what is
+// left. A cgroup that is gone or closed has nothing left.
+func (h *Helper) verifyEnded(cg *RunCgroup) {
+	err := cg.Empty()
+	if err == nil || errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	h.cfg.Log.Warn("a run that was ended at once is still there", "code", CodeHiddenPath)
+	h.unkillable.Store(true)
 }

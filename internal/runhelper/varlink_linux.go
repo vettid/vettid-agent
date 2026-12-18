@@ -24,6 +24,10 @@ const infoWait = time.Second
 // maxInfoReply bounds the reply read (chosen; not in the spec).
 const maxInfoReply = 64 << 10
 
+// afterOpenPath is a test seam: called between the opening of the socket's
+// file and the connection to it.
+var afterOpenPath = func() {}
+
 var errNoAnswer = errors.New("the socket did not answer GetInfo")
 
 // varlinkInterfaces asks the socket at path what it serves. The socket is
@@ -48,6 +52,7 @@ func varlinkInterfaces(p string, wait time.Duration) ([]string, ident, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
 		return nil, id, errNoAnswer
 	}
+	afterOpenPath()
 	ifs, err := askInfo("/proc/self/fd/"+strconv.Itoa(fd), wait)
 	return ifs, id, err
 }

@@ -342,10 +342,17 @@ func TestRootRunHelperHiddenDaemonReexec(t *testing.T) {
 
 // After a restart of systemd-resolved, whatever the helper's view shows:
 // a socket of resolved's listed as hidden that shows through ends the run,
-// and one that does not (26.04) leaves it going (§8, measured).
+// and one that does not (26.04) leaves it going (§8, measured). Which
+// branch is taken is up to the machine's systemd: on 24.04 the new socket
+// shows (the run ends), on 26.04, where CI runs it, it stays hidden (the
+// run goes on). CI has systemd-resolved running, so there the test does not
+// skip: a machine without it fails (VETTID_TEST_REQUIRE_RESOLVED=1, set by the CI step).
 func TestRootRunHelperHiddenResolvedRestart(t *testing.T) {
 	const sock = "/run/systemd/resolve/io.systemd.Resolve"
 	if out, _ := exec.Command("systemctl", "is-active", "systemd-resolved").Output(); !strings.Contains(string(out), "active") {
+		if os.Getenv("VETTID_TEST_REQUIRE_RESOLVED") != "" {
+			t.Fatal("systemd-resolved is not running on the CI machine")
+		}
 		t.Skip("systemd-resolved is not running")
 	}
 	h := setupHiddenHelper(t, true, sock)
