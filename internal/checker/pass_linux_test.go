@@ -687,6 +687,32 @@ func TestBudgetEndedDuringTheQuestionsIsBudgetNotChanged(t *testing.T) {
 	}
 }
 
+// polkitd that stops answering during the questions (its identity unreadable
+// after them) and a budget that ends: the code is the identity's, not
+// "changed", which is for inputs that changed.
+func TestUnreadableIdentityPastTheBudgetIsNotChanged(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Budget = DefaultBudget
+	e.cfg.Polkit = &statePolkit{reads: func(n int) (int, int64, IdentityState) {
+		if n == 0 {
+			return 7, 5, IdentityKnown
+		}
+		return 0, 0, IdentityUnreadable
+	}}
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer {
+		e.clock.ns += e.cfg.Budget
+		return Answer{Result: ResultClear}
+	})
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || !slices.Equal(r.NotChecked, []string{CodePolkitIdentity}) {
+		t.Errorf("%+v", r)
+	}
+}
+
 type fakePolkit struct {
 	pid   int
 	start int64

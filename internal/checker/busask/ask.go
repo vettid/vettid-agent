@@ -226,6 +226,10 @@ func (a *BusAsker) Close() error {
 
 var _ io.Closer = (*BusAsker)(nil)
 
+// IdentityBound is the longest one read of polkitd's version takes in the
+// identity read.
+const IdentityBound = time.Second
+
 // Identity is polkitd's pid and start time (§5.2 step 1); known is false
 // when it could not be found, whatever the reason (IdentityState says why).
 func (a *BusAsker) Identity() (int, int64, bool) {
@@ -248,7 +252,14 @@ func (a *BusAsker) IdentityState() (int, int64, checker.IdentityState) {
 	if err != nil {
 		return 0, 0, checker.IdentityUnreadable
 	}
-	if _, err := b.BackendVersion(a.ctx()); err != nil {
+	// A polkitd that does not answer must not use the whole budget in the
+	// identity reads before the questions are even asked (polkit 122 has
+	// been measured to stop answering for seconds under load): each read of
+	// the version is bounded (chosen; not in the spec), and the questions
+	// then meet the same silence under their own code.
+	vctx, cancel := context.WithTimeout(a.ctx(), IdentityBound)
+	defer cancel()
+	if _, err := b.BackendVersion(vctx); err != nil {
 		if a.noRoute(b) {
 			return 0, 0, checker.IdentityNoRoute
 		}

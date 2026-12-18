@@ -233,7 +233,13 @@ func Run(c Config) {
 			// The budget ended during the questions: that is what the
 			// asker said, and what changed after it (or a digest that
 			// could not be read in the time left) does not replace it.
-			if !slices.Contains(ans.NotChecked, CodeBudget) {
+			switch {
+			case slices.Contains(ans.NotChecked, CodeBudget):
+			case snap.unreadable || again.unreadable:
+				// polkitd did not answer for its identity: that is what
+				// failed, not an input that changed.
+				ans = notChecked(CodePolkitIdentity)
+			default:
 				ans = notChecked(CodeChanged)
 			}
 			break

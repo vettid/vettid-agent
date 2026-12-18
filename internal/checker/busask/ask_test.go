@@ -581,6 +581,32 @@ func TestIdentityStates(t *testing.T) {
 	}
 }
 
+// stuckBus is a bus whose polkitd does not answer the version: the call waits
+// for its context.
+type stuckBus struct{ *fakeBus }
+
+func (stuckBus) BackendVersion(ctx context.Context) (string, error) {
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// A polkitd that does not answer must not hold the identity read for the
+// whole budget: it is unreadable after IdentityBound.
+func TestIdentityReadIsBounded(t *testing.T) {
+	b, h := newBus(), newHost()
+	h.installed = true
+	a := asker(b, h)
+	a.Open = func(context.Context) (Bus, error) { return stuckBus{b}, nil }
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a.Ctx = ctx
+	start := time.Now()
+	_, _, st := a.IdentityState()
+	if d := time.Since(start); st != checker.IdentityUnreadable || d < IdentityBound || d > IdentityBound+time.Second {
+		t.Errorf("%v after %v", st, d)
+	}
+}
+
 func TestPolkitAbsent(t *testing.T) {
 	noName := errors.New("ServiceUnknown")
 	for _, c := range []struct {
