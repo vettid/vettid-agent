@@ -2,9 +2,11 @@ package install
 
 // The checker oneshot's units and the two tmpfiles.d files, and their
 // writing and removal on Linux (AGENT-LINUX-CHECKER §2, §3.5, §3.6, §7).
-// The text is generated here and is plain text, so it is built and tested
-// on every platform; the writing (checkerfiles.go) takes its folders and
-// its commands from a Host, so it is tested on every platform too.
+// The text is generated here and is plain text, so it is built on every
+// platform; the writing (checkerfiles.go) takes its folders and its
+// commands from a Host. Their unit tests use a Unix file system's paths and
+// modes, so they run on Linux and macOS, not on Windows; the root tests run
+// on Linux only.
 
 import (
 	"fmt"
