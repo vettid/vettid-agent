@@ -342,6 +342,44 @@ func TestVarlinkInfoReplyBound(t *testing.T) {
 	}
 }
 
+// A reply that goes on past 64 KiB with no terminator, from a socket that
+// keeps the connection open, is cut at the bound: no answer long before the
+// deadline, not when the deadline comes.
+func TestVarlinkInfoReplyCutAtTheBound(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "streaming")
+	l := sockAt(t, p)
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 256)
+				_, _ = c.Read(buf)
+				chunk := []byte(strings.Repeat("a", 4096))
+				for sent := 0; sent <= maxInfoReply+4*len(chunk); sent += len(chunk) {
+					if _, err := c.Write(chunk); err != nil {
+						return
+					}
+				}
+				<-stop // the connection stays open: only the bound ends the read
+			}()
+		}
+	}()
+	t0 := time.Now()
+	_, _, err := varlinkInterfaces(p, 5*time.Second)
+	if !errors.Is(err, errNoAnswer) {
+		t.Errorf("a reply streaming past the bound: %v", err)
+	}
+	if d := time.Since(t0); d > time.Second {
+		t.Errorf("cut after %v, at the deadline rather than the bound", d)
+	}
+}
+
 // The connection is made through the descriptor opened at the path, so a
 // socket put in the path's place after the opening is not the one asked.
 func TestVarlinkInterfacesAsksTheSocketItOpened(t *testing.T) {
