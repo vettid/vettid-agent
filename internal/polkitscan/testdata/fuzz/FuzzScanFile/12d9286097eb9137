@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("polkit.addRule(function(A,subject){if(subject.isInGroup(\"\"))return polkit .Result.YES;})")

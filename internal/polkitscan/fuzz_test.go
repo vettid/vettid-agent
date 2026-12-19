@@ -102,7 +102,7 @@ func noneOracle(src string) string {
 			return "none with a group predicate and an else or an admin rule"
 		}
 		for _, m := range guardedReturn.FindAllStringSubmatch(code, -1) {
-			if strings.TrimSpace(m[1]) != "polkit.Result.YES" {
+			if strings.Join(strings.Fields(m[1]), "") != "polkit.Result.YES" {
 				return "none with a non-YES return under a group condition"
 			}
 		}
