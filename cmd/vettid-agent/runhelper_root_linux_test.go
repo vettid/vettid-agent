@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -38,6 +39,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/install"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runhelper"
@@ -82,6 +84,23 @@ func setupHelperWith(t *testing.T, change func([]string) []string) *hEnv {
 	}
 	_ = os.Chmod(h.runRoot, 0o711)
 	t.Cleanup(func() { os.Remove(h.runRoot); os.Remove(h.startedFile()); _ = os.Remove(runhelper.RunRootBase) })
+	// The helper's unit has ReadWritePaths= on its checker folder and on
+	// the policy check's, without "-" (AGENT-LINUX-CHECKER §3.4): a missing
+	// one fails its start. Install has them made at boot by tmpfiles.d; here
+	// the test makes the ones that are not there, root's and 0700, and takes
+	// away only those.
+	for _, d := range []string{checker.BaseDir, checker.Dir(e.name), install.PolicyCheckDir} {
+		d := d
+		if _, err := os.Lstat(d); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(d) })
+	}
 	text, err := install.RunHelperServiceText(e.name, install.HelperOptions{NoSwap: noswapWorks()})
 	if err != nil {
 		t.Fatal(err)

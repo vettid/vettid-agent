@@ -96,7 +96,7 @@ func TestRunHelperUnitOptions(t *testing.T) {
 			t.Errorf("the helper's unit has %s: runs inherit it", bad)
 		}
 	}
-	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=-/run/lock", "InaccessiblePaths=-/run/dbus -/run/systemd/private"} {
+	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=-/run/lock", "ReadWritePaths=/run/vettid-checker/work /run/vettid-policycheck", "After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service", "InaccessiblePaths=-/run/dbus -/run/systemd/private"} {
 		if !strings.Contains(s, "\n"+l+"\n") {
 			t.Errorf("the helper's unit has no %s", l)
 		}
@@ -161,8 +161,8 @@ func hiddenByUnit(text string) (got map[string]bool, problems []string) {
 					got[p] = true
 				}
 			}
-		case "ProtectSystem", "ReadOnlyPaths":
-			// Read-only paths stay readable.
+		case "ProtectSystem", "ReadOnlyPaths", "ReadWritePaths":
+			// Read-only and writable paths stay readable.
 		default:
 			if !unitOptionsThatHideNothing[k] {
 				// Any other option may change what the unit sees: the

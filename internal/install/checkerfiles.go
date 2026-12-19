@@ -104,13 +104,14 @@ func (h Host) writeFile(dir, name, text string) (wasLink bool, err error) {
 }
 
 // AddChecker writes pairing n's checker units and tmpfiles.d file, and the
-// shared tmpfiles.d files (the same text each time, so the first install
-// adds them and the others leave them as they are), makes the /run folders
-// with systemd-tmpfiles, and then enables the request watch and starts it
-// (§2: "install runs systemd-tmpfiles --create on its own file once", and
-// the folders exist before the path unit starts). The policy-check units
-// are not written here (checkerunits.go). A failure leaves what was
-// written; RemoveChecker takes it away.
+// shared files: the tmpfiles.d files and the policy-check units (the same
+// text each time, so the first install adds them and the others leave them
+// as they are). It makes the /run folders with systemd-tmpfiles, and then
+// enables the request watches and the policy-check service and starts the
+// watches (§2: "install runs systemd-tmpfiles --create on its own file
+// once", and the folders exist before the path units start). The
+// policy-check service is enabled for its boot start, and not started
+// here. A failure leaves what was written; RemoveChecker takes it away.
 //
 // A destination that is a link (an administrator's mask of a unit, a link
 // to /dev/null) is replaced by the file of the spec's text, and its path is
@@ -127,6 +128,9 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		{TmpfilesDir, CheckerTmpfiles(n), CheckerTmpfilesText(n)},
 		{UnitDir, CheckerServiceUnit(n), CheckerServiceText(n)},
 		{UnitDir, CheckerPathUnit(n), CheckerPathText(n)},
+		{UnitDir, PolicyCheckServiceUnit, PolicyCheckServiceText()},
+		{UnitDir, PolicyCheckPathUnit, PolicyCheckWatchText()},
+		{UnitDir, PolicyCheckReqPathUnit, PolicyCheckReqPathText()},
 	} {
 		link, err := h.writeFile(f.dir, f.name, f.text)
 		if err != nil {
@@ -147,7 +151,13 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if err := h.run("systemctl", "enable", "--", CheckerPathUnit(n)); err != nil {
 		return replaced, err
 	}
-	return replaced, h.run("systemctl", "start", "--", CheckerPathUnit(n))
+	if err := h.run("systemctl", "enable", "--", PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit); err != nil {
+		return replaced, err
+	}
+	if err := h.run("systemctl", "start", "--", CheckerPathUnit(n)); err != nil {
+		return replaced, err
+	}
+	return replaced, h.run("systemctl", "start", "--", PolicyCheckPathUnit, PolicyCheckReqPathUnit)
 }
 
 // pairingsLeft says whether a pairing other than n has checker files: a
@@ -184,15 +194,16 @@ func (h Host) stopUnit(u string) error {
 	return nil
 }
 
-// disablePath disables a path unit, or, when its file is gone, takes away
-// the link that enabling made (systemctl can't disable a unit with no file).
-func (h Host) disablePath(u string) error {
+// disablePath disables a unit, or, when its file is gone, takes away the
+// link that enabling made, in wants (the .wants folder of the target that
+// wants it); systemctl can't disable a unit with no file.
+func (h Host) disablePath(u, wants string) error {
 	_, err := os.Lstat(filepath.Join(h.path(UnitDir), u))
 	switch {
 	case err == nil:
 		return h.run("systemctl", "disable", "--", u)
 	case errors.Is(err, fs.ErrNotExist):
-		return h.remove(UnitDir+"/paths.target.wants", u)
+		return h.remove(UnitDir+"/"+wants+".wants", u)
 	default:
 		return err
 	}
@@ -207,7 +218,25 @@ func (h Host) stopAndDisable(n string) error {
 			return err
 		}
 	}
-	return h.disablePath(CheckerPathUnit(n))
+	return h.disablePath(CheckerPathUnit(n), "paths.target")
+}
+
+// stopAndDisablePolicyCheck is the same for the shared policy-check units:
+// both path units, then the service, then the disabling of all three.
+func (h Host) stopAndDisablePolicyCheck() error {
+	for _, u := range []string{PolicyCheckReqPathUnit, PolicyCheckPathUnit, PolicyCheckServiceUnit} {
+		if err := h.stopUnit(u); err != nil {
+			return err
+		}
+	}
+	for _, u := range []struct{ name, wants string }{
+		{PolicyCheckReqPathUnit, "paths.target"}, {PolicyCheckPathUnit, "paths.target"}, {PolicyCheckServiceUnit, "multi-user.target"},
+	} {
+		if err := h.disablePath(u.name, u.wants); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h Host) remove(dir, name string) error {
@@ -219,15 +248,26 @@ func (h Host) remove(dir, name string) error {
 
 // RemoveChecker removes pairing n's checker units, tmpfiles.d file and
 // /run folder, and, when no other pairing has checker files, the shared
-// tmpfiles.d files and folders and the parent /run/vettid-checker
+// policy-check units, tmpfiles.d files and folders and the parent /run/vettid-checker
 // (§2, §9 "Uninstall"). It is safe to run again after a failure. A unit
 // that can't be stopped ends the removal before any of its files are removed.
 func RemoveChecker(h Host, n string) error {
 	if !channel.ValidName(n) {
 		return errors.New("not a valid pairing name")
 	}
+	others, err := h.pairingsLeft(n)
+	if err != nil {
+		return err
+	}
 	if err := h.stopAndDisable(n); err != nil {
 		return err
+	}
+	// With the last pairing the shared units are stopped before any file is
+	// removed, so a unit that can't be stopped keeps the files for another try.
+	if !others {
+		if err := h.stopAndDisablePolicyCheck(); err != nil {
+			return err
+		}
 	}
 	for _, f := range []struct{ dir, name string }{
 		{UnitDir, CheckerPathUnit(n)}, {UnitDir, CheckerServiceUnit(n)}, {TmpfilesDir, CheckerTmpfiles(n)},
@@ -239,12 +279,9 @@ func RemoveChecker(h Host, n string) error {
 	if err := os.RemoveAll(h.path(checker.Dir(n))); err != nil {
 		return err
 	}
-	others, err := h.pairingsLeft(n)
-	if err != nil {
-		return err
-	}
 	if !others {
 		for _, f := range []struct{ dir, name string }{
+			{UnitDir, PolicyCheckReqPathUnit}, {UnitDir, PolicyCheckPathUnit}, {UnitDir, PolicyCheckServiceUnit},
 			{TmpfilesDir, PolicyCheckTmpfiles}, {TmpfilesDir, CheckerSharedTmpfiles},
 		} {
 			if err := h.remove(f.dir, f.name); err != nil {

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
@@ -192,7 +193,9 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w("[Unit]")
 	w("Description=VettID agent run helper (%s)", n)
 	w("Requires=%s", RunHelperSocketUnit(n))
-	w("After=%s", RunHelperSocketUnit(n))
+	// After the folders of the checker and the policy check exist (CHECKER
+	// §3.4).
+	w("After=%s systemd-tmpfiles-setup.service", RunHelperSocketUnit(n))
 	// The helper exits after each connection, so every run is a start:
 	// thirty in a minute (systemd's default is five in ten seconds). Past
 	// that systemd stops the units, and the connector says so (chosen; not
@@ -232,6 +235,10 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w("TemporaryFileSystem=%s:mode=0711,size=1G%s", RunRootPath(n), noswap)
 	for _, l := range []string{
 		"ProtectSystem=strict",
+		// The folders the helper writes its checker requests to, without
+		// "-": a missing one fails the start, and status names it (CHECKER
+		// §3.4, §9).
+		"ReadWritePaths=" + checker.Dir(n) + " " + PolicyCheckDir,
 		"ProtectHome=yes",
 		// Measured on systemd 255: with ProtectKernelTunables=yes,
 		// ProtectSystem=strict leaves /run/lock (1777) writable, which

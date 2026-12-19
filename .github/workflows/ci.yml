@@ -415,15 +415,16 @@ jobs:
       # The checker's units and tmpfiles.d files on a real systemd
       # (AGENT-LINUX-CHECKER §2, §9 "Uninstall"): written by AddChecker,
       # verified and loaded, the folders' owner and mode, and taken away by
-      # RemoveChecker, the shared files with the last. The step fails unless
-      # each passed (not skipped).
+      # RemoveChecker, the shared files with the last; and the policy-check
+      # oneshot emptying req/ under its real unit (§3.6, §9). The step fails
+      # unless each passed (not skipped).
       - name: checker units and tmpfiles.d as root, on the real systemd
         if: runner.os == 'Linux'
         run: |
           set -o pipefail
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install.test" ./internal/install
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/install.test" -test.run '^TestRootChecker' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-root.txt"
-          for t in TestRootCheckerUnitsInstallAndUninstall TestRootCheckerRemoveAfterAPartialAdd TestRootCheckerRemoveOfAPairingNeverAdded TestRootCheckerRemoveAfterThePathUnitFileIsGone; do
+          for t in TestRootCheckerUnitsInstallAndUninstall TestRootCheckerRemoveAfterAPartialAdd TestRootCheckerRemoveOfAPairingNeverAdded TestRootCheckerRemoveAfterThePathUnitFileIsGone TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/install-root.txt"; then echo "::error::a checker units root test skipped"; exit 1; fi
