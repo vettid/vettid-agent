@@ -792,17 +792,23 @@ func TestRootGroupsSettlesOnABusyMachine(t *testing.T) {
 }
 
 // A thread churner is this test binary re-exec'd: a few loops that start a
-// goroutine which locks its OS thread and ends, which ends the thread, so the
-// process's threads come and go all the time (as a browser's or a JVM's do).
+// goroutine which locks its OS thread, waits a few milliseconds and ends,
+// which ends the thread, so the process's threads come and go all the time
+// (as a browser's or a JVM's do).
 func init() {
 	if stop := os.Getenv("VETTID_CHURN_STOP"); stop != "" {
-		for i := 0; i < 4; i++ {
+		for i := 0; i < 8; i++ {
 			go func() {
 				for {
 					if _, err := os.Stat(stop); err == nil {
 						os.Exit(0)
 					}
-					go func() { runtime.LockOSThread() }()
+					// Each thread lives a few milliseconds, long enough to
+					// be listed and read, and then ends.
+					go func() {
+						runtime.LockOSThread()
+						time.Sleep(3 * time.Millisecond)
+					}()
 					time.Sleep(time.Millisecond)
 				}
 			}()
@@ -871,7 +877,7 @@ func (m groupsMember) scanChurn(t *testing.T, label string) (clear int) {
 func TestRootGroupsOtherAccountsThreadChurnSettles(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
-	startBallast(t, 300)
+	startBallast(t, 1500)
 	startChurner(t, 65534)
 	if clear := m.scanChurn(t, "another account's thread churn"); clear != 20 {
 		t.Errorf("%d of 20 scans clear", clear)
@@ -919,10 +925,11 @@ func shellLoop(t *testing.T) (stop func()) {
 	return stop
 }
 
+// The same with a process of root's that does it.
 func TestRootGroupsRootsThreadChurnSettles(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
-	startBallast(t, 300)
+	startBallast(t, 1500)
 	startChurner(t, 0)
 	if clear := m.scanChurn(t, "root's thread churn"); clear != 20 {
 		t.Errorf("%d of 20 scans clear", clear)
