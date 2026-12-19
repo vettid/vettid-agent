@@ -1,3 +1,8 @@
+// The checker's units are Linux's: the fake host's paths and modes are a
+// Unix file system's, so these tests do not run on Windows.
+
+//go:build !windows
+
 package install
 
 import (
