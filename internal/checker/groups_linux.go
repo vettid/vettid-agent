@@ -295,7 +295,12 @@ func (sc *scanState) pass(all bool) (int, string, string) {
 			return found, CodeBudget, ""
 		}
 		fresh, gone, ignored, code, detail := sc.process(name, pid, others[name])
-		found += fresh + gone
+		// A verifying pass counts only what it finds in a pid read completely
+		// before (a thread added, an id reused): a process that is new is the
+		// cheap rounds' business, and on a busy machine there always is one.
+		if !all || sc.done[pid] {
+			found += fresh + gone
+		}
 		if !all && gone == 0 && ignored == 0 && code == "" {
 			sc.done[pid] = true
 		}

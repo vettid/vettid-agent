@@ -1173,6 +1173,9 @@ func TestScanRepeatsAVerifyingPassThatFoundSomething(t *testing.T) {
 		"a differing thread":         {bad, CodeGroupsDiffer, 3},
 		// the same without a thread: 1, 2, pass 3, quiet round 4.
 		"nothing found": {"", "", 4},
+		// a process born during the pass is read, and is not a finding of
+		// the pass (a busy machine always has one): 1, 2, pass 3, round 4.
+		"a new process in the pass": {"process", "", 4},
 	} {
 		f := newFakeProc(t)
 		f.proc(10, good)
@@ -1183,7 +1186,11 @@ func TestScanRepeatsAVerifyingPassThatFoundSomething(t *testing.T) {
 			}
 			if n == "task" && lists == 3 && !added && c.thread != "" {
 				added = true
-				f.thread(10, 12, c.thread)
+				if c.thread == "process" {
+					f.proc(60, good)
+				} else {
+					f.thread(10, 12, c.thread)
+				}
 			}
 			return dirNames(fd, n)
 		})
