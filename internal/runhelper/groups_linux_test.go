@@ -1,0 +1,214 @@
+//go:build linux
+
+package runhelper
+
+import (
+	"context"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/checker"
+)
+
+// scanSeen is what a fake scan was given.
+type scanSeen struct {
+	calls   int
+	uid     uint32
+	deadl   time.Duration
+	manager int
+}
+
+func fakeScan(seen *scanSeen, code, detail string) groupScan {
+	return func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error)) (string, string) {
+		seen.calls++
+		seen.uid = uid
+		if d, ok := ctx.Deadline(); ok {
+			seen.deadl = time.Until(d)
+		}
+		seen.manager, _ = mp(ctx, uid)
+		return code, detail
+	}
+}
+
+func extOf(r admincheck.ExternalResult) admincheck.External {
+	return func(context.Context) admincheck.ExternalResult { return r }
+}
+
+// The helper's own scan decides a clear result: a clean scan keeps it, one
+// that differs turns it into not checked with groups_differ and the process
+// named, made safe, and the other codes of the scan pass through as they are.
+func TestHelperScanDecidesAClearResult(t *testing.T) {
+	var seen scanSeen
+	r := withGroupScan(extOf(admincheck.ExternalResult{Reported: []string{"r"}}), 1001, fakeScan(&seen, "", ""))(context.Background())
+	if seen.calls != 1 || seen.uid != 1001 || len(r.NotChecked) != 0 || len(r.Admin) != 0 || !slices.Equal(r.Reported, []string{"r"}) {
+		t.Errorf("clean: %+v %+v", seen, r)
+	}
+	if seen.deadl <= 0 || seen.deadl > GroupScanBudget {
+		t.Errorf("the scan's time: %v", seen.deadl)
+	}
+	seen = scanSeen{}
+	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (a\nb) gid 4"))(context.Background())
+	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (a?b) gid 4" || len(r.Admin) != 0 {
+		t.Errorf("differs: %+v", r)
+	}
+	// What the checker's scan says for /proc or the database is not
+	// detailed to the member.
+	for _, code := range []string{checker.CodeGroupsProc, checker.CodeGroupsDB, checker.CodeBudget} {
+		r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, code, "pid 7 (x)"))(context.Background())
+		if !slices.Equal(r.NotChecked, []string{code}) || r.Detail != "" {
+			t.Errorf("%s: %+v", code, r)
+		}
+	}
+	// Through the administrator check's merge the process reaches the
+	// outcome the connector gets.
+	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (sleep)"))(context.Background())
+	out := admincheck.Merge(AdminResult{Result: AdminClear}, r)
+	if out.Result != AdminNotChecked || out.Detail != "pid 7 (sleep)" || !slices.Equal(out.Reasons, []string{checker.CodeGroupsDiffer}) {
+		t.Errorf("%+v", out)
+	}
+}
+
+// An admin or a not-checked result is not touched, and scans nothing.
+func TestHelperScanLeavesAdminAndNotCheckedAlone(t *testing.T) {
+	for name, in := range map[string]admincheck.ExternalResult{
+		"admin":       {Admin: []string{"polkit_grant:x"}},
+		"not checked": {NotChecked: []string{checker.CodeBus}, Detail: "d"},
+		"timeout":     {NotChecked: []string{checker.CodeTimeout}},
+	} {
+		var seen scanSeen
+		in.ManagerPID, in.ManagerStart = 5, 6
+		got := withGroupScan(extOf(in), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(context.Background())
+		in.ManagerPID, in.ManagerStart = 0, 0
+		if seen.calls != 0 || !slices.Equal(got.Admin, in.Admin) || !slices.Equal(got.NotChecked, in.NotChecked) || got.Detail != in.Detail ||
+			got.ManagerPID != 0 || got.ManagerStart != 0 {
+			t.Errorf("%s: %d scans, %+v", name, seen.calls, got)
+		}
+	}
+}
+
+// A scan that runs past its time is the budget's end, never a clear result.
+func TestHelperScanOverrunIsBudget(t *testing.T) {
+	old := scanBudget
+	scanBudget = 50 * time.Millisecond
+	t.Cleanup(func() { scanBudget = old })
+	scan := func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error)) (string, string) {
+		<-ctx.Done()
+		return checker.CodeBudget, ""
+	}
+	r := withGroupScan(extOf(admincheck.ExternalResult{}), 1001, scan)(context.Background())
+	if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) {
+		t.Errorf("%+v", r)
+	}
+	// The real scan, with a context that has ended, says the same.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if code, _ := scanGroups(ctx, uint32(os.Getuid()), managerFrom(0, 0)); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {
+		t.Errorf("the real scan with no time: %q", code)
+	}
+}
+
+// The result's manager reaches the scan only from a clear result accepted for
+// the request; a malformed one is a bad result.
+func TestManagerComesOnlyFromAnAcceptedResult(t *testing.T) {
+	e := newCenv(t)
+	id := "0123456789abcdef0123456789abcdef"
+	mk := func(mod func(*checker.Result)) []byte {
+		r := checker.Result{ID: id, UID: 1001, Boot: testBoot, Made: bt(), Result: checker.ResultClear, ManagerPID: 812, ManagerStart: 4444}
+		if mod != nil {
+			mod(&r)
+		}
+		b, _ := r.Marshal()
+		return b
+	}
+	out, ok := e.client.accept(id, testBoot, mk(nil))
+	if !ok || out.ManagerPID != 812 || out.ManagerStart != 4444 || len(out.NotChecked) != 0 {
+		t.Errorf("accepted: %+v %v", out, ok)
+	}
+	// Neither an admin nor a not-checked result gives one.
+	for name, mod := range map[string]func(*checker.Result){
+		"admin":       func(r *checker.Result) { r.Result, r.Reasons = checker.ResultAdmin, []string{"polkit_grant:x"} },
+		"not checked": func(r *checker.Result) { r.Result, r.NotChecked = checker.ResultNotChecked, []string{checker.CodeBus} },
+	} {
+		if out, ok := e.client.accept(id, testBoot, mk(mod)); !ok || out.ManagerPID != 0 || out.ManagerStart != 0 {
+			t.Errorf("%s: %+v %v", name, out, ok)
+		}
+	}
+	// Another request's result, another member's, another boot's, and one with
+	// half a manager, are refused whole.
+	if _, ok := e.client.accept("ffffffffffffffffffffffffffffffff", testBoot, mk(nil)); ok {
+		t.Error("another request's result accepted")
+	}
+	if _, ok := e.client.accept(id, "other-boot", mk(nil)); ok {
+		t.Error("another boot's result accepted")
+	}
+	base := mk(func(r *checker.Result) { r.ManagerPID, r.ManagerStart = 0, 0 })
+	half := append(slices.Clone(base[:len(base)-1]), []byte(`,"manager_pid":812}`)...)
+	if _, ok := e.client.accept(id, testBoot, half); ok {
+		t.Errorf("half a manager accepted: %s", half)
+	}
+}
+
+// What the helper does with the manager the checker named: the exemption has
+// its pid only while the process at that pid still has the start time the
+// checker read; otherwise none is exempt, and the scan is not given an error
+// (which would be groups_proc) but a pid nothing has.
+func TestManagerPIDNeedsTheStartTime(t *testing.T) {
+	self := os.Getpid()
+	start, err := checker.ProcStartTime("/proc", self)
+	if err != nil || start == 0 {
+		t.Fatalf("%d %v", start, err)
+	}
+	ctx := context.Background()
+	if pid, err := managerFrom(self, start)(ctx, 1001); err != nil || pid != self {
+		t.Errorf("a matching start time: %d %v", pid, err)
+	}
+	for name, mp := range map[string]func(context.Context, uint32) (int, error){
+		"a changed start time": managerFrom(self, start+1),
+		"no start time":        managerFrom(self, 0),
+		"no pid":               managerFrom(0, start),
+		"pid 1":                managerFrom(1, start),
+		"a pid that is gone":   managerFrom(1<<22-1, start),
+		"nothing named":        managerFrom(0, 0),
+	} {
+		if pid, err := mp(ctx, 1001); err != nil || pid != noManager {
+			t.Errorf("%s: %d %v", name, pid, err)
+		}
+	}
+	// End to end through withGroupScan: the scan is given the pid when the
+	// start time matches and none when it does not.
+	for name, c := range map[string]struct {
+		start uint64
+		want  int
+	}{"matching": {start, self}, "changed": {start + 1, noManager}} {
+		var seen scanSeen
+		withGroupScan(extOf(admincheck.ExternalResult{ManagerPID: self, ManagerStart: c.start}), 1001, fakeScan(&seen, "", ""))(ctx)
+		if seen.manager != c.want {
+			t.Errorf("%s: the scan was given %d, want %d", name, seen.manager, c.want)
+		}
+	}
+	// A result with no manager gives the scan none.
+	var seen scanSeen
+	withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, "", ""))(ctx)
+	if seen.manager != noManager {
+		t.Errorf("no manager named: %d", seen.manager)
+	}
+}
+
+// The production helper's check: the scan is made after the checker's result
+// is accepted, the policy hold still comes after it, and a differing process
+// shows its own code, not the hold's.
+func TestHelperScanComesBeforeThePolicyHold(t *testing.T) {
+	var seen scanSeen
+	clear := extOf(admincheck.ExternalResult{})
+	r := holdPolicyCheck(withGroupScan(clear, 1001, fakeScan(&seen, "", "")))(context.Background())
+	if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || seen.calls != 1 {
+		t.Errorf("clean: %+v", r)
+	}
+	r = holdPolicyCheck(withGroupScan(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)")))(context.Background())
+	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (x)" {
+		t.Errorf("differs: %+v", r)
+	}
+}

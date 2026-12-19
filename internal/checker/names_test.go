@@ -175,3 +175,49 @@ func TestResultDetail(t *testing.T) {
 		}
 	}
 }
+
+// The user manager's pid and start time are optional, canonical, come
+// together, and are never written empty or zero.
+func TestResultManager(t *testing.T) {
+	good := `{"v":1,"id":"x","uid":1001,"boot":"b","made":5,"result":"clear","reasons":[],"not_checked":[],"polkit":"124"`
+	r, err := ParseResult([]byte(good + `,"manager_pid":812,"manager_start":98765}`))
+	if err != nil || r.ManagerPID != 812 || r.ManagerStart != 98765 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if b, _ := r.Marshal(); string(b) != good+`,"manager_pid":812,"manager_start":98765}` {
+		t.Errorf("%s", b)
+	}
+	// With a detail the order is the struct's: detail first.
+	d, err := ParseResult([]byte(good + `,"detail":"pid 7 (sleep)","manager_pid":812,"manager_start":98765}`))
+	if err != nil || d.Detail != "pid 7 (sleep)" || d.ManagerPID != 812 {
+		t.Errorf("%+v %v", d, err)
+	}
+	// Missing: none, and the bytes written have neither key.
+	if r, err := ParseResult([]byte(good + `}`)); err != nil || r.ManagerPID != 0 || r.ManagerStart != 0 {
+		t.Errorf("%+v %v", r, err)
+	}
+	if b, _ := (Result{ID: "x", Result: ResultClear}).Marshal(); strings.Contains(string(b), "manager") {
+		t.Errorf("%s", b)
+	}
+	for name, bad := range map[string]string{
+		"only the pid":         good + `,"manager_pid":812}`,
+		"only the start":       good + `,"manager_start":98765}`,
+		"a zero pid":           good + `,"manager_pid":0,"manager_start":98765}`,
+		"a zero start":         good + `,"manager_pid":812,"manager_start":0}`,
+		"pid 1":                good + `,"manager_pid":1,"manager_start":98765}`,
+		"a negative pid":       good + `,"manager_pid":-5,"manager_start":98765}`,
+		"a pid beyond pid_max": good + `,"manager_pid":4194305,"manager_start":98765}`,
+		"a string pid":         good + `,"manager_pid":"812","manager_start":98765}`,
+		"a float pid":          good + `,"manager_pid":812.0,"manager_start":98765}`,
+		"a null pid":           good + `,"manager_pid":null,"manager_start":98765}`,
+		"a duplicate pid":      good + `,"manager_pid":812,"manager_pid":813,"manager_start":98765}`,
+		"a duplicate start":    good + `,"manager_pid":812,"manager_start":98765,"manager_start":1}`,
+		"reordered":            good + `,"manager_start":98765,"manager_pid":812}`,
+		"before the detail":    good + `,"manager_pid":812,"manager_start":98765,"detail":"a"}`,
+		"a negative start":     good + `,"manager_pid":812,"manager_start":-1}`,
+	} {
+		if _, err := ParseResult([]byte(bad)); err == nil {
+			t.Errorf("%s accepted: %s", name, bad)
+		}
+	}
+}

@@ -1,0 +1,95 @@
+//go:build linux
+
+package runhelper
+
+// The helper's own scan of the groups the member holds (AGENT-LINUX-RUNTIME
+// §11.3 "the held-groups scan", §11.4 "Groups", §11.5): the same scan the
+// checker oneshot makes (checker.ProcGroups, one body of code), made by the
+// helper at each run start and each proxy opening, after it has accepted the
+// checker's result for that request and before the run or proxy goes ahead.
+//
+// What the scan needs of the helper's unit (the host's PID namespace, no
+// ProtectProc=, ProcSubset=, PrivatePIDs= or PrivateUsers=, root's ids and the
+// identity maps) is what the unit already has: install's helper unit sets
+// none of them (TestRunHelperUnitOptions checks it), and every file the scan
+// reads is readable without CAP_SYS_PTRACE, which the unit does not give.
+
+import (
+	"context"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/checker"
+)
+
+// GroupScanBudget is the time the helper's own scan has at a run start and a
+// proxy opening: the 10 s of §11.3 for the helper's own part ("10 s in all"),
+// the figure of admincheck.Overall, counted from the checker's accepted
+// result. Neither it nor the wait for the checker is part of the run's time
+// limit (§11.3, "The cost"). (Chosen; not in the spec: §11.3 gives the 10 s to
+// the sudo calls and the scan together, and the scan has its own 10 s here.)
+const GroupScanBudget = admincheck.Overall
+
+// scanBudget is GroupScanBudget; tests make it short.
+var scanBudget = GroupScanBudget
+
+// noManager is the pid the helper's scan is given when it has no user
+// manager it may rely on: above every pid (pid_max is at most 1<<22), so no
+// process is its child and no "(sd-pam)" is exempt. A no-groups "(sd-pam)" is
+// then a process holding other groups than the database gives, never a
+// pass (fail closed).
+const noManager = 1 << 30
+
+// groupScan is the scan the helper makes: the member's processes against the
+// group database, with the user manager's pid from managerPID.
+type groupScan func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error)) (code, detail string)
+
+// scanGroups is the production scan: the checker's own, unchanged.
+func scanGroups(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error)) (string, string) {
+	return (&checker.ProcGroups{ManagerPID: managerPID}).Scan(ctx, uid)
+}
+
+// managerFrom is the ManagerPID of the helper's scan, built from the user
+// manager the checker named in the result accepted for this request: its pid
+// stands only while the process at that pid still has the start time the
+// checker read, and otherwise there is none (a manager that was restarted, or
+// a pid another process holds now).
+func managerFrom(pid int, start uint64) func(context.Context, uint32) (int, error) {
+	return func(context.Context, uint32) (int, error) {
+		if pid <= 1 || start == 0 {
+			return noManager, nil
+		}
+		if got, err := checker.ProcStartTime("/proc", pid); err != nil || got != start {
+			return noManager, nil
+		}
+		return pid, nil
+	}
+}
+
+// withGroupScan makes the helper's own scan the last decision on a clear
+// result of ext (the checker's, accepted for this request): the result stays
+// clear only if the scan is clean too. Otherwise it is not checked with the
+// scan's code (checker:groups_differ, groups_proc, groups_db or budget),
+// and for groups_differ with the process named, made safe. An admin or
+// not-checked result is not touched, and scans nothing (chosen; not in the
+// spec: the scan can only turn clear into not checked).
+func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admincheck.External {
+	return func(ctx context.Context) admincheck.ExternalResult {
+		r := ext(ctx)
+		pid, start := r.ManagerPID, r.ManagerStart
+		r.ManagerPID, r.ManagerStart = 0, 0
+		if len(r.Admin) != 0 || len(r.NotChecked) != 0 {
+			return r
+		}
+		sctx, cancel := context.WithTimeout(context.Background(), scanBudget)
+		defer cancel()
+		code, detail := scan(sctx, member, managerFrom(pid, start))
+		if code == "" {
+			return r
+		}
+		r.NotChecked = []string{code}
+		if code == checker.CodeGroupsDiffer {
+			r.Detail = checker.SafeDetail(detail)
+		}
+		return r
+	}
+}

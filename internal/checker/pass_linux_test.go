@@ -1497,3 +1497,44 @@ func TestGroupsScanIsInsideTheTwoReadings(t *testing.T) {
 		t.Errorf("an input that never settles: %+v", r)
 	}
 }
+
+// managerScan is a scan that also names the user manager it read.
+type managerScan struct {
+	code string
+	m    Manager
+}
+
+func (s managerScan) Scan(context.Context, uint32) (string, string) { return s.code, "" }
+func (s managerScan) ScanManager(context.Context, uint32) (string, string, Manager) {
+	return s.code, "", s.m
+}
+
+// The user manager a scan read is written into a clear result, and only
+// there: not with a scan that names none, not into a result the scan made
+// not checked.
+func TestResultCarriesTheManagerTheScanRead(t *testing.T) {
+	for name, c := range map[string]struct {
+		scan      GroupScan
+		pid       int
+		start     uint64
+		result    string
+		wantCodes []string
+	}{
+		"read":             {managerScan{m: Manager{PID: 812, Start: 4444}}, 812, 4444, ResultClear, nil},
+		"none read":        {managerScan{}, 0, 0, ResultClear, nil},
+		"a plain scan":     {cleanScan{}, 0, 0, ResultClear, nil},
+		"the scan differs": {managerScan{code: CodeGroupsDiffer, m: Manager{PID: 812, Start: 4444}}, 0, 0, ResultNotChecked, []string{CodeGroupsDiffer}},
+	} {
+		e := newEnv(t)
+		e.rule("50-a.rules", "A")
+		e.settle()
+		e.cfg.Groups = c.scan
+		e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear, Polkit: "124"} })
+		id := e.request()
+		Run(e.cfg)
+		r, ok := e.result(id)
+		if !ok || r.Result != c.result || r.ManagerPID != c.pid || r.ManagerStart != c.start || !slices.Equal(r.NotChecked, c.wantCodes) {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
