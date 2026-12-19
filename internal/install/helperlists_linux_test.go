@@ -335,8 +335,8 @@ func sizedLists(t *testing.T, size int) runhelper.VarlinkFile {
 		f := runhelper.VarlinkFile{V: 1}
 		for i := 0; i < entries; i++ {
 			pad := extra / entries
-			if i == entries-1 {
-				pad += extra % entries
+			if i < extra%entries {
+				pad++
 			}
 			f.Hidden = append(f.Hidden, runhelper.VarlinkHidden{Path: fmt.Sprintf("/run/systemd/x%04d", i) + strings.Repeat("a", pad), Reason: runhelper.VarlinkReasonInterface})
 		}
