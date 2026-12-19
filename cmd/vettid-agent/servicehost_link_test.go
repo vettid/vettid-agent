@@ -30,6 +30,10 @@ type keptRuns struct {
 	// it is closed.
 	reqs *request.Client
 	gate chan struct{}
+	// host, if set, is the host whose lock Kept must be called under;
+	// unlocked counts the calls made without it.
+	host     *serviceHost
+	unlocked int
 }
 
 func (k *keptRuns) Run(context.Context, mcp.RunCall) (*mcp.RunOutcome, error) {
@@ -46,6 +50,10 @@ func (k *keptRuns) Status(ctx context.Context, _ string) (*mcp.RunOutcome, bool,
 func (k *keptRuns) Kept() int {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.host != nil && k.host.mu.TryLock() {
+		k.host.mu.Unlock()
+		k.unlocked++
+	}
 	return k.kept
 }
 
@@ -427,14 +435,21 @@ func TestHostLinkDropSeesWhatCameMeanwhile(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	returned := make(chan struct{})
 	var once sync.Once
-	t.Cleanup(func() { dropLinkHook = nil })
-	dropLinkHook = func(*hostLink) {
+	hl := lh.current()
+	lh.h.mu.Lock()
+	lh.h.dropLinkHook = func(l *hostLink) {
+		if l != hl {
+			return
+		}
 		once.Do(func() {
 			close(entered)
 			<-release
 		})
 	}
-	hl := lh.current()
+	lh.h.mu.Unlock()
+	runs[0].mu.Lock()
+	runs[0].host = lh.h
+	runs[0].mu.Unlock()
 	go func() {
 		runs[0].setKept(0)
 		lh.h.dropLink(hl, false)
@@ -457,6 +472,13 @@ func TestHostLinkDropSeesWhatCameMeanwhile(t *testing.T) {
 	}
 	if closed, _ := runs[0].state(); closed != 0 {
 		t.Fatalf("runs closed %d times", closed)
+	}
+	// What the runs keep was read under the host's lock.
+	runs[0].mu.Lock()
+	unlocked := runs[0].unlocked
+	runs[0].mu.Unlock()
+	if unlocked != 0 {
+		t.Fatalf("Kept read %d times without the host's lock", unlocked)
 	}
 }
 

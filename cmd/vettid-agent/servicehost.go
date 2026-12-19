@@ -186,6 +186,9 @@ type serviceHost struct {
 	// (tests).
 	resolve      state.Resolver
 	runSessionFn func(context.Context, session) error
+	// dropLinkHook, when set, is called by dropLink before it takes the
+	// host's lock (tests).
+	dropLinkHook func(*hostLink)
 
 	store *state.Store
 
@@ -716,10 +719,6 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 	return hl, nil
 }
 
-// dropLinkHook, when set, is called by dropLink before it takes the
-// host's lock (tests).
-var dropLinkHook func(*hostLink)
-
 // dropCurrentLink closes the vault link the host keeps, if any, whatever
 // it keeps.
 func (h *serviceHost) dropCurrentLink() {
@@ -739,8 +738,8 @@ func (h *serviceHost) dropCurrentLink() {
 // returns once hl, if it is closed or closing, has closed and its record
 // is cleared.
 func (h *serviceHost) dropLink(hl *hostLink, force bool) {
-	if dropLinkHook != nil {
-		dropLinkHook(hl)
+	if h.dropLinkHook != nil {
+		h.dropLinkHook(hl)
 	}
 	h.mu.Lock()
 	if hl.closing || h.link != hl {
