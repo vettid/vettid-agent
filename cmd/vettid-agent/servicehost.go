@@ -187,8 +187,10 @@ type serviceHost struct {
 	resolve      state.Resolver
 	runSessionFn func(context.Context, session) error
 	// dropLinkHook, when set, is called by dropLink before it takes the
-	// host's lock (tests).
+	// host's lock, and linkDownHook by a link's watcher once its vault
+	// connection has stopped, before it closes the link (tests).
 	dropLinkHook func(*hostLink)
+	linkDownHook func(*hostLink)
 
 	store *state.Store
 
@@ -711,6 +713,9 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 		case <-l.down:
 			if err := l.err; err != nil && !errors.Is(err, context.Canceled) {
 				h.Log.Warn("the vault link ended", "err", err)
+			}
+			if h.linkDownHook != nil {
+				h.linkDownHook(hl)
 			}
 			h.dropLink(hl, true)
 		case <-hl.closed:

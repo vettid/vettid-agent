@@ -589,3 +589,46 @@ func TestHostLinkAttachWhileClosing(t *testing.T) {
 		t.Fatalf("links %d; the old link still current: %v", made, lh.current() == old)
 	}
 }
+
+// TestHostLinkLateWatcherLeavesReplacement: the watcher of a link whose
+// vault connection stopped, if it acts only after that link has closed
+// and another has replaced it, closes nothing of the replacement.
+func TestHostLinkLateWatcherLeavesReplacement(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	old := lh.current()
+	entered, release := make(chan struct{}), make(chan struct{})
+	lh.h.mu.Lock()
+	lh.h.linkDownHook = func(l *hostLink) {
+		if l == old {
+			close(entered)
+			<-release
+		}
+	}
+	lh.h.mu.Unlock()
+	// The old link's vault connection stops; its watcher is held.
+	old.l.cancel()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the old link's watcher did not see its connection stop")
+	}
+	// Meanwhile the old link closes, and a stub opens a new one.
+	lh.h.dropLink(old, true)
+	lh.stubAs(t, memberA)
+	now := lh.current()
+	if now == nil || now == old {
+		t.Fatal("no new link")
+	}
+	close(release)
+	// The watcher's drop has returned once the new link's state is read
+	// after a pause; nothing of the new link may be closed by it.
+	time.Sleep(300 * time.Millisecond)
+	_, runs := lh.links()
+	if lh.current() != now {
+		t.Fatal("the late watcher closed the replacement link")
+	}
+	if closed, _ := runs[1].state(); closed != 0 {
+		t.Fatalf("the replacement link's runs closed %d times", closed)
+	}
+}
