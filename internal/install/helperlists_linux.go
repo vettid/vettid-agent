@@ -106,11 +106,11 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (rep
 		{UnitDir, RunHelperServiceUnit(n), text},
 	} {
 		link, err := h.writeFile(f.dir, f.name, f.text)
-		if err != nil {
-			return replaced, fmt.Errorf("writing %s: %w", filepath.Join(f.dir, f.name), err)
-		}
 		if link {
 			replaced = append(replaced, filepath.Join(f.dir, f.name))
+		}
+		if err != nil {
+			return replaced, fmt.Errorf("writing %s: %w", filepath.Join(f.dir, f.name), err)
 		}
 	}
 	return replaced, h.run("systemctl", "daemon-reload")
