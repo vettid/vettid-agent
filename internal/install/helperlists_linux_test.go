@@ -289,3 +289,52 @@ func TestWriteHelperListsReportsReplacedLinks(t *testing.T) {
 		t.Error("the link's target was written through")
 	}
 }
+
+// The unit's list comes from the bytes written, not from the judged value: a
+// path that is not UTF-8 (the real judging refuses one) is the same in the
+// file and the unit, and a unit is never made from such a path itself.
+func TestWriteHelperListsUnitMatchesTheFile(t *testing.T) {
+	h := newListsHost(t, "work")
+	f := runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a\xffb", Reason: runhelper.VarlinkReasonInterface}}}
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(f)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(h.VarlinkFilePath("work"))
+	pf, err := runhelper.ParseVarlinkFile(b)
+	if err != nil || len(pf.Hidden) != 1 {
+		t.Fatalf("%s: %v", b, err)
+	}
+	u, _ := os.ReadFile(h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work"))))
+	if !strings.Contains(string(u), "\nInaccessiblePaths=-"+pf.Hidden[0].Path+"\n") || strings.Contains(string(u), "\xff") {
+		t.Errorf("the unit does not name the file's path %q:\n%s", pf.Hidden[0].Path, u)
+	}
+	if _, err := RunHelperServiceText("work", HelperOptions{HiddenSockets: []string{"/run/systemd/a\xffb"}}); err == nil {
+		t.Error("a unit was made with a path that is not UTF-8")
+	}
+}
+
+// The configuration folder is a folder, not a link or a file: a link is not
+// followed.
+func TestWriteHelperListsConfigFolderIsNotALink(t *testing.T) {
+	for name, mk := range map[string]func(p, target string){
+		"a link to a folder": func(p, target string) { _ = os.Symlink(target, p) },
+		"a file":             func(p, target string) { _ = os.WriteFile(p, nil, 0o644) },
+	} {
+		h := newListsHost(t, "work")
+		p := h.path(channel.ConfigDir("work"))
+		target := t.TempDir()
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		mk(p, target)
+		if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile())); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if ents, _ := os.ReadDir(target); len(ents) != 0 || len(*h.ran) != 0 {
+			t.Errorf("%s: written through: %v %v", name, ents, *h.ran)
+		}
+		if _, err := os.Lstat(h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work")))); err == nil {
+			t.Errorf("%s: the unit was written", name)
+		}
+	}
+}

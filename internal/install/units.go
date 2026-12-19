@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runhelper"
@@ -168,7 +169,7 @@ type HelperOptions struct {
 
 // unitPathOK says whether p can be written into a unit's path list as it is.
 func unitPathOK(p string) bool {
-	return path.IsAbs(p) && path.Clean(p) == p && p != "/" && !strings.ContainsFunc(p, func(r rune) bool {
+	return utf8.ValidString(p) && path.IsAbs(p) && path.Clean(p) == p && p != "/" && !strings.ContainsFunc(p, func(r rune) bool {
 		return r <= ' ' || r == 0x7f || r == '%' || r == '$' || r == '\\' || r == '"' || r == '\''
 	})
 }

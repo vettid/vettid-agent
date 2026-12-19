@@ -466,3 +466,18 @@ func TestJudgeVarlinkRefusesAPartialWalk(t *testing.T) {
 		t.Error("a tree too deep gave a list")
 	}
 }
+
+// A socket whose name is not UTF-8 can't be written into varlink.json as it
+// is (JSON would put U+FFFD in its place), so the judging gives an error and
+// no list; a name that is, with other non-ASCII letters, is judged.
+func TestJudgeVarlinkRefusesANameThatIsNotUTF8(t *testing.T) {
+	dir := t.TempDir()
+	fakeVarlink(t, filepath.Join(dir, "café"), infoGood)
+	if f, err := JudgeVarlink(dir, nil, time.Second); err != nil {
+		t.Fatalf("a UTF-8 name: %+v %v", f, err)
+	}
+	fakeVarlink(t, filepath.Join(dir, "bad\xff"), infoGood)
+	if f, err := JudgeVarlink(dir, nil, time.Second); err == nil {
+		t.Errorf("a name that is not UTF-8 gave a list: %+v", f)
+	}
+}

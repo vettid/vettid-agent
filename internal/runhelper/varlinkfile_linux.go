@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 )
@@ -219,7 +220,15 @@ func JudgeVarlink(dir string, exempt []string, wait time.Duration) (VarlinkFile,
 	}
 	slices.Sort(socks)
 	for _, p := range socks {
-		if slices.Contains(exempt, p) || p == path.Join(dir, "private") || strings.HasPrefix(p, path.Join(dir, "inaccessible")+"/") || !listedPathOK(p) {
+		if slices.Contains(exempt, p) || p == path.Join(dir, "private") || strings.HasPrefix(p, path.Join(dir, "inaccessible")+"/") {
+			continue
+		}
+		// A path that is not UTF-8 can't be written into the file as it is
+		// (JSON would change it), so the list would name another socket.
+		if !utf8.ValidString(p) {
+			return VarlinkFile{}, errBadSocketName
+		}
+		if !listedPathOK(p) {
 			continue
 		}
 		ifs, _, err := varlinkInterfaces(p, wait)
@@ -235,5 +244,7 @@ func JudgeVarlink(dir string, exempt []string, wait time.Duration) (VarlinkFile,
 	}
 	return f, nil
 }
+
+var errBadSocketName = errors.New("a socket name is not valid UTF-8")
 
 var errIncompleteWalk = errors.New("the sockets could not all be listed")

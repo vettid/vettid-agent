@@ -38,7 +38,6 @@ func pairingPaths(n string) []string {
 // the shared files or of the named pairings is there.
 func rootCheckerTest(t *testing.T, names ...string) Host {
 	t.Helper()
-	t.Helper()
 	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
 		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
 	}
@@ -305,16 +304,23 @@ func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 	// systemd loaded the unit and holds every hidden socket, with the
 	// two fixed paths.
 	got := strings.Fields(show(t, RunHelperServiceUnit(n), "InaccessiblePaths"))
-	for _, want := range append([]string{"/run/dbus", "/run/systemd/private", fake}, func() []string {
-		var ps []string
-		for _, hd := range f.Hidden {
-			ps = append(ps, hd.Path)
-		}
-		return ps
-	}()...) {
-		if !slices.Contains(got, "-"+want) && !slices.Contains(got, want) {
-			t.Errorf("systemd's InaccessiblePaths= lacks %s: %v", want, got)
-		}
+	wantSet := []string{"/run/dbus", "/run/systemd/private"}
+	for _, hd := range f.Hidden {
+		wantSet = append(wantSet, hd.Path)
+	}
+	if !slices.Contains(wantSet, fake) {
+		t.Errorf("the fake socket is not on the file's hidden list")
+	}
+	// Exactly these, no more: the unit's own two paths and the judged hidden
+	// ones (no home was given).
+	var gotSet []string
+	for _, p := range got {
+		gotSet = append(gotSet, strings.TrimPrefix(p, "-"))
+	}
+	slices.Sort(gotSet)
+	slices.Sort(wantSet)
+	if !slices.Equal(gotSet, wantSet) {
+		t.Errorf("systemd's InaccessiblePaths=\n%v\nwant\n%v", gotSet, wantSet)
 	}
 	// The text verifies as systemd reads it (the program replaced by one that
 	// is there, and the socket unit beside it); only lines about our units

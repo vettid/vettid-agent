@@ -38,14 +38,22 @@ type JudgeFunc func() (runhelper.VarlinkFile, error)
 // accepts, or when a hidden socket's path can't be written into a unit: a
 // list made from part of the folder, or one that leaves a socket out, would
 // be taken for the whole. opt.HiddenSockets is replaced by the judged ones.
-// The configuration folder must be there already; the installer makes and
-// checks it.
+// The configuration folder must be there already, as a folder and not a link;
+// the installer makes and checks it.
+//
+// The unit's list is made from the bytes written (parsed again), so the two
+// can't name different paths.
 //
 // The file is written before the unit. A stop between the two leaves a file
 // and a unit that disagree, and the helper then refuses runs rather than
-// allow one: a socket in the file but not hidden shows through its identity
-// check, one hidden but not in the file is a socket "on neither list" that
-// can't answer (§8).
+// allow one: a socket in the file but not hidden in the unit shows through
+// its identity check, and one hidden in the unit but not in the file stays
+// hidden (the helper's judging skips the empty nodes by identity), so it is
+// only missing from the file's list.
+//
+// The installer must write the helper unit only through this function.
+// Writing it with RunHelperServiceText directly leaves no varlink.json, and
+// every run would then be refused with hidden:varlink_none (§8).
 func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (replaced []string, err error) {
 	if !channel.ValidName(n) {
 		return nil, errors.New("not a valid pairing name")
@@ -63,12 +71,14 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (rep
 	if err != nil {
 		return nil, err
 	}
-	// Only bytes the helper accepts are written.
-	if _, err := runhelper.ParseVarlinkFile(b); err != nil {
+	// Only bytes the helper accepts are written, and the unit is made from
+	// what they say, not from vf.
+	pf, err := runhelper.ParseVarlinkFile(b)
+	if err != nil {
 		return nil, fmt.Errorf("the judged lists are not a varlink.json the helper accepts: %w", err)
 	}
 	opt.HiddenSockets = nil
-	for _, s := range vf.Hidden {
+	for _, s := range pf.Hidden {
 		opt.HiddenSockets = append(opt.HiddenSockets, s.Path)
 	}
 	text, err := RunHelperServiceText(n, opt)
@@ -76,7 +86,7 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (rep
 		return nil, err
 	}
 	cfg := channel.ConfigDir(n)
-	if st, err := os.Stat(h.path(cfg)); err != nil || !st.IsDir() {
+	if st, err := os.Lstat(h.path(cfg)); err != nil || !st.IsDir() {
 		return nil, fmt.Errorf("the configuration folder %s is not there", cfg)
 	}
 	for _, f := range []struct{ dir, name, text string }{
