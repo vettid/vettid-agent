@@ -12,10 +12,14 @@ import (
 )
 
 // OSSource reads the real folders. Nothing is followed: a folder is opened
-// O_NOFOLLOW|O_DIRECTORY and a file relative to that folder's descriptor,
-// O_NOFOLLOW|O_NONBLOCK, and judged by fstat on the descriptor, so a link
-// swapped in is an error and nothing is read from outside the folder (as the
-// digest of internal/checker reads polkit's inputs, digest_linux.go).
+// O_NOFOLLOW|O_DIRECTORY once, and its names and files are read through that
+// one descriptor (a file relative to it, O_NOFOLLOW|O_NONBLOCK, judged by
+// fstat on its own descriptor), so nothing is read from outside the folder
+// that was listed. Before each file the folder's path is checked again to
+// name that same folder (lstat, same device and inode): a folder swapped for
+// a link or another folder after the listing is ErrSymlink or ErrAbsent, as
+// polkitd, reading by path, would not see what was listed (as the digest of
+// internal/checker reads polkit's inputs, digest_linux.go).
 type OSSource struct{}
 
 func openDir(dir string) (int, error) {
@@ -36,15 +40,38 @@ func isLink(p string) bool {
 	return unix.Lstat(p, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK
 }
 
-// ReadDir implements Source.
-func (OSSource) ReadDir(dir string) ([]string, error) {
+// OpenDir implements Source.
+func (OSSource) OpenDir(dir string) (Folder, error) {
 	fd, err := openDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), dir)
-	defer f.Close()
-	names, err := f.Readdirnames(MaxDirEntries + 1)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	return &osFolder{path: dir, fd: fd, dev: uint64(st.Dev), ino: uint64(st.Ino)}, nil
+}
+
+type osFolder struct {
+	path     string
+	fd       int
+	dev, ino uint64
+}
+
+func (f *osFolder) Close() error { return unix.Close(f.fd) }
+
+// Names implements Folder.
+func (f *osFolder) Names() ([]string, error) {
+	// a duplicate: Readdirnames on a File would close the descriptor on Close
+	nfd, err := unix.FcntlInt(uintptr(f.fd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	d := os.NewFile(uintptr(nfd), f.path)
+	defer d.Close()
+	names, err := d.Readdirnames(MaxDirEntries + 1)
 	if err != nil && err != io.EOF {
 		return nil, err
 	}
@@ -54,8 +81,9 @@ func (OSSource) ReadDir(dir string) ([]string, error) {
 	return names, nil
 }
 
-// linkOwner is the owner a link's target must have: root (tests change it).
-var linkOwner uint32
+// fileOwner is the owner a rules file (and a link's target) must have: root
+// (tests change it, as they don't run as root).
+var fileOwner uint32
 
 // plainName says a link's target is a name in the same folder: not empty,
 // no "/", not "." or "..", no NUL.
@@ -63,20 +91,39 @@ func plainName(n string) bool {
 	return n != "" && n != "." && n != ".." && !strings.ContainsAny(n, "/\x00")
 }
 
-// ReadFile implements Source. A link in the folder is followed once, to a
+// stillThere says the folder's path still names the folder that is open.
+func (f *osFolder) stillThere() error {
+	var st unix.Stat_t
+	switch err := unix.Lstat(f.path, &st); {
+	case err == nil:
+	case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR):
+		return ErrAbsent
+	default:
+		return err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return ErrSymlink
+	}
+	if uint64(st.Dev) != f.dev || uint64(st.Ino) != f.ino {
+		return ErrAbsent
+	}
+	return nil
+}
+
+// ReadFile implements Folder. A link in the folder is followed once, to a
 // plain name of the same folder, opened O_NOFOLLOW from the folder's own
 // descriptor, so a link to a link, an absolute link, or one with a "/" or
-// ".." in it is ErrSymlink; the target must be a regular file owned by root
-// and not writable by group or other.
-func (OSSource) ReadFile(dir, name string, max int) ([]byte, error) {
-	dfd, err := openDir(dir)
-	if err != nil {
+// ".." in it is ErrSymlink. Every file read, a link's target or not, must be
+// a regular file owned by root and not writable by group or other: polkitd
+// reads what it finds, and a rules file someone else can write is one that
+// can change after it was scanned.
+func (f *osFolder) ReadFile(name string, max int) ([]byte, error) {
+	if err := f.stillThere(); err != nil {
 		return nil, err
 	}
-	defer unix.Close(dfd)
+	dfd := f.fd
 	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
 	fd, err := unix.Openat(dfd, name, flags, 0)
-	linked := false
 	switch {
 	case err == nil:
 	case errors.Is(err, unix.ENOENT):
@@ -94,12 +141,11 @@ func (OSSource) ReadFile(dir, name string, max int) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		linked = true
 	default:
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
+	file := os.NewFile(uintptr(fd), name)
+	defer file.Close()
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return nil, err
@@ -107,10 +153,10 @@ func (OSSource) ReadFile(dir, name string, max int) ([]byte, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, ErrNotRegular
 	}
-	if linked && (st.Uid != linkOwner || st.Mode&0o022 != 0) {
+	if st.Uid != fileOwner || st.Mode&0o022 != 0 {
 		return nil, ErrUntrusted
 	}
-	b, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
+	b, err := io.ReadAll(io.LimitReader(file, int64(max)+1))
 	if err != nil {
 		return nil, err
 	}
