@@ -237,8 +237,8 @@ func (sc *scanState) cheap() (int, string, string) {
 // pass is a walk over a /proc listing. In a cheap pass (all false) the pids
 // read completely before are skipped; in the verifying pass (all true) every
 // listed pid's task folder is listed again, and a thread whose id and start
-// time were not read is read (what is gone is not a finding there: it was
-// read, or was never of a process the cheap rounds could have missed).
+// time were not read is read. The count of the verifying pass is not used:
+// a quiet cheap round follows it whatever it found.
 func (sc *scanState) pass(all bool) (int, string, string) {
 	names, err := sc.g.list(sc.rootFd, ".")
 	if err != nil {
@@ -254,13 +254,9 @@ func (sc *scanState) pass(all bool) (int, string, string) {
 			return found, CodeBudget, ""
 		}
 		fresh, gone, code, detail := sc.process(name, pid)
-		if all {
-			found += fresh
-		} else {
-			found += fresh + gone
-			if gone == 0 && code == "" {
-				sc.done[pid] = true
-			}
+		found += fresh + gone
+		if !all && gone == 0 && code == "" {
+			sc.done[pid] = true
 		}
 		if code != "" {
 			return found, code, detail

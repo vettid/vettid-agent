@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -308,9 +309,22 @@ func TestScanSdPamExemption(t *testing.T) {
 		f := newFakeProc(t)
 		build(f)
 		c.mod(f)
-		got, _ := f.scanDetail(nil, func(context.Context, uint32) (int, error) { return 20, nil })
-		if got != c.want {
-			t.Errorf("%s: %q, want %q", name, got, c.want)
+		// In either order of the listing: the answer does not depend on which
+		// of two processes is read first.
+		for _, rev := range []bool{false, true} {
+			g := &ProcGroups{Proc: f.root, ManagerPID: func(context.Context, uint32) (int, error) { return 20, nil },
+				DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil },
+				listDir: func(fd int, name string) ([]string, error) {
+					names, err := dirNames(fd, name)
+					slices.Sort(names)
+					if rev {
+						slices.Reverse(names)
+					}
+					return names, err
+				}}
+			if got, _ := g.Scan(context.Background(), 1000); got != c.want {
+				t.Errorf("%s (reversed: %v): %q, want %q", name, rev, got, c.want)
+			}
 		}
 	}
 	// The parent is the user manager's MainPID read over the bus, never
