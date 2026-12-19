@@ -597,12 +597,21 @@ func TestHostLinkLateWatcherLeavesReplacement(t *testing.T) {
 	lh := startLinkHost(t, 1)
 	lh.stubAs(t, memberA)
 	old := lh.current()
-	entered, release := make(chan struct{}), make(chan struct{})
+	entered, release, dropped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	// The watcher is let go however the test ends.
+	var releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(letGo)
 	lh.h.mu.Lock()
 	lh.h.linkDownHook = func(l *hostLink) {
 		if l == old {
 			close(entered)
 			<-release
+		}
+	}
+	lh.h.linkDroppedHook = func(l *hostLink) {
+		if l == old {
+			close(dropped)
 		}
 	}
 	lh.h.mu.Unlock()
@@ -620,10 +629,14 @@ func TestHostLinkLateWatcherLeavesReplacement(t *testing.T) {
 	if now == nil || now == old {
 		t.Fatal("no new link")
 	}
-	close(release)
-	// The watcher's drop has returned once the new link's state is read
-	// after a pause; nothing of the new link may be closed by it.
-	time.Sleep(300 * time.Millisecond)
+	letGo()
+	// Once the watcher's drop has returned, nothing of the new link may
+	// have been closed by it.
+	select {
+	case <-dropped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the old link's watcher did not return from its drop")
+	}
 	_, runs := lh.links()
 	if lh.current() != now {
 		t.Fatal("the late watcher closed the replacement link")
