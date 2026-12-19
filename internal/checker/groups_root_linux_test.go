@@ -536,7 +536,19 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 				pids[f[1]] = true
 			}
 		}
-		code, detail := m.scanDetail()
+		// The first listing of /proc is followed by a pause longer than a
+		// generation lives (a slow machine, a long list): every pid in it
+		// is gone when it is visited, and the next ones were born after it.
+		first := true
+		g := &ProcGroups{listDir: func(fd int, name string) ([]string, error) {
+			names, err := dirNames(fd, name)
+			if name == "." && first {
+				first = false
+				time.Sleep(15 * time.Millisecond)
+			}
+			return names, err
+		}}
+		code, detail := g.Scan(context.Background(), m.uid)
 		if code != CodeGroupsDiffer {
 			t.Fatalf("scan %d: %q %q", i, code, detail)
 		}
