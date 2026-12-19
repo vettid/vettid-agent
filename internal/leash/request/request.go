@@ -102,11 +102,12 @@ const (
 	// TextRunPending is a pending run's text, in its tool's answer and
 	// in leash.check_status: a run approved after its tool call ended
 	// starts on its own, also once the stub's session has ended, unless
-	// the connector's service stops first (A3.8b part 4);
+	// the connector's service stops or the pairing ends first (a pair, a
+	// forget, or the vault connection stopping; A3.8b part 4);
 	// TextRunStarting is such a run's while its start is not confirmed,
 	// TextRunRunning a started run's that has not ended (chosen; not in
 	// the spec).
-	TextRunPending     = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own, even if this session has ended: check its result with leash.check_status. If the connector's service stops first, the run does not start."
+	TextRunPending     = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own, even if this session has ended: check its result with leash.check_status. If the connector's service stops or the pairing ends first, the run does not start."
 	TextRunRunning     = "The run has started and has not finished yet. Check again with leash.check_status."
 	TextRunStarting    = "Your vault answered, and the run is being started. Check again with leash.check_status."
 	TextInFlight       = "Your vault has not answered yet. Check again with leash.check_status."
