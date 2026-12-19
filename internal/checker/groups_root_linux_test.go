@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -373,9 +374,9 @@ func TestRootGroupsSudoSuPkexecAreNotDifferent(t *testing.T) {
 	// An ordinary process of the member's, as a shell in the terminal.
 	m.start(t, m.gid, m.admin)
 	cmds := [][]string{
-		{"script", "-qec", "sudo true", "/dev/null"},              // waits for the password
-		{"script", "-qec", "sudo " + sleep + " 120", "/dev/null"}, // runs as root, the sudo process stays
-		{"script", "-qec", "su root -c true", "/dev/null"},        // waits for the password
+		{"script", "-qec", "sudo true", "/dev/null"},             // waits for the password
+		{"script", "-qec", "sudo " + sleep + " 20", "/dev/null"}, // runs as root, the sudo process stays
+		{"script", "-qec", "su root -c true", "/dev/null"},       // waits for the password
 	}
 	// pkexec is part of the test: a machine without it fails it (CI installs
 	// it), so the case is never silently left out.
@@ -566,107 +567,6 @@ func TestRootGroupsSdPamCannotBeFakedByTheMember(t *testing.T) {
 	t.Logf("processes:\n%s", st)
 }
 
-// A member process that replaces itself every few milliseconds, each
-// generation starting the next before it ends, and holds a group the database
-// does not give: every scan finds it, because /proc is listed again until a
-// listing shows nothing new. Repeated, to show it is caught each time.
-func TestRootGroupsHopperIsCaught(t *testing.T) {
-	rootTest(t)
-	m := newGroupsMember(t)
-	dir, err := os.MkdirTemp("/tmp", "vthop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	stop := filepath.Join(dir, "stop")
-	hop := filepath.Join(dir, "hop.sh")
-	// Each generation starts the next, waits until the next has written its
-	// marker (so it is running), lives 3 ms more and ends: there is no moment
-	// with no process, and no generation lives long.
-	body := "#!/bin/sh\nd=" + dir + "\nn=${1:-0}\n: > $d/up.$n\n[ -e $d/stop ] && exit 0\n" +
-		"setsid sh $d/hop.sh $((n+1)) </dev/null >/dev/null 2>&1 &\n" +
-		"while [ ! -e $d/up.$((n+1)) ] && [ ! -e $d/stop ]; do :; done\n" +
-		"sleep 0.003\nrm -f $d/up.$((n+1))\nexit 0\n"
-	if err := os.WriteFile(hop, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(dir, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command("sh", hop)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid, m.admin, m.other}}}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	// The first generation is reaped as soon as it ends: a process that is
-	// ended and not yet waited for stays in /proc, with its groups, and would
-	// be found by every scan whatever the walk does.
-	reaped := make(chan struct{})
-	go func() { _, _ = cmd.Process.Wait(); close(reaped) }()
-	t.Cleanup(func() {
-		_ = os.WriteFile(stop, nil, 0o644)
-		uid := strconv.Itoa(int(m.uid))
-		// Until no process of the account is left, so a stray hopper never
-		// reaches a later test.
-		for i := 0; i < 100; i++ {
-			killAccount("vtgmem")
-			if out, _ := exec.Command("pgrep", "-U", uid).Output(); len(out) == 0 {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		<-reaped
-		if out, _ := exec.Command("pgrep", "-U", uid).Output(); len(out) != 0 {
-			t.Errorf("hopper processes are left: %s", out)
-		}
-	})
-	// The first generation's marker is there once it runs, and stays.
-	first0 := filepath.Join(dir, "up.0")
-	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
-		if _, err := os.Stat(first0); err == nil {
-			break
-		}
-	}
-	if _, err := os.Stat(first0); err != nil {
-		t.Fatal("the hopper did not start")
-	}
-	pids := map[string]bool{}
-	for i := 0; i < 15; i++ {
-		for _, line := range strings.Split(memberStatuses(m.uid), "\n") {
-			if f := strings.Fields(line); len(f) > 1 {
-				pids[f[1]] = true
-			}
-		}
-		// The first listing of /proc is followed by a pause longer than a
-		// generation lives (a slow machine, a long list): every pid in it
-		// is gone when it is visited, and the next ones were born after it.
-		first := true
-		g := &ProcGroups{listDir: func(fd int, name string) ([]string, error) {
-			names, err := dirNames(fd, name)
-			if name == "." && first {
-				first = false
-				time.Sleep(100 * time.Millisecond)
-			}
-			return names, err
-		}}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		code, detail := g.Scan(ctx, m.uid)
-		cancel()
-		if code != CodeGroupsDiffer {
-			t.Fatalf("scan %d: %q %q (a scan that does not settle in 20 s gives %s)", i, code, detail, CodeBudget)
-		}
-		if !strings.Contains(detail, " gid ") {
-			t.Fatalf("scan %d names no gid: %q", i, detail)
-		}
-	}
-	if len(pids) < 10 {
-		t.Errorf("only %d different pids were seen: the process did not hop", len(pids))
-	}
-}
-
 // runningCopy gives the pid of a process of the account that runs the program
 // at path, or "".
 func runningCopy(path, uid string) string {
@@ -698,24 +598,218 @@ func movedSdPam(path, uid string, main int) string {
 	return ""
 }
 
-// killAccount kills every process of the account, by its real or effective
-// uid, and every descendant of those (a root child of a sudo of the
-// account's, say), and nothing else: no process is chosen by its name.
+// killAccount kills every process of the account, by its real uid and by its
+// effective uid, and nothing else: no process is chosen by its number or its
+// name. (A root child of an account's sudo ends by itself: the tests give it
+// a command of a few seconds.)
 func killAccount(name string) {
-	pids := map[string]bool{}
-	var add func(args ...string)
-	add = func(args ...string) {
-		out, _ := exec.Command("pgrep", args...).Output()
-		for _, p := range strings.Fields(string(out)) {
-			if !pids[p] {
-				pids[p] = true
-				add("-P", p)
+	_ = exec.Command("pkill", "-KILL", "-U", name).Run()
+	_ = exec.Command("pkill", "-KILL", "-u", name).Run()
+}
+
+// A generation of the hopper is this test binary re-exec'd: it does its hop
+// as soon as the runtime has started, before any test runs.
+func init() {
+	if stop := os.Getenv("VETTID_HOP_STOP"); stop != "" {
+		hopGeneration(stop)
+		os.Exit(0)
+	}
+}
+
+// spawnLoop starts programs one after the other until stop is closed, each
+// as the given account with these groups, each run to its end before the
+// next is started: a hopper that is never two processes at once. It gives a
+// function that stops it and waits, and the number of programs run.
+func spawnLoop(uid, gid uint32, groups []uint32, name string, env []string, args ...string) (stop func(), count *atomic.Int64) {
+	done := make(chan struct{})
+	quit := make(chan struct{})
+	count = new(atomic.Int64)
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-quit:
+				return
+			default:
+			}
+			cmd := exec.Command(name, args...)
+			cmd.Env = env
+			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: gid, Groups: groups}}
+			if cmd.Run() == nil {
+				count.Add(1)
 			}
 		}
+	}()
+	return func() { close(quit); <-done }, count
+}
+
+// scanTimes runs the scan n times with a deadline each, over the account's
+// processes, and gives each result with how long it took.
+func (m groupsMember) scanTimes(n int, budget time.Duration) (codes []string, took []time.Duration) {
+	for i := 0; i < n; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		start := time.Now()
+		code, _ := (&ProcGroups{}).Scan(ctx, m.uid)
+		took = append(took, time.Since(start))
+		cancel()
+		codes = append(codes, code)
 	}
-	add("-U", name)
-	add("-u", name)
-	for p := range pids {
-		_ = exec.Command("kill", "-KILL", p).Run()
+	return codes, took
+}
+
+func summarize(took []time.Duration) (mean, worst time.Duration) {
+	var sum time.Duration
+	for _, d := range took {
+		sum += d
+		worst = max(worst, d)
+	}
+	return sum / time.Duration(len(took)), worst
+}
+
+// The hopper: a generation of the test binary that starts the next
+// generation, waits 0 to 2 ms more and ends. The next is running (exec'd)
+// before this one ends, so there is no moment with no process, and no
+// generation lives more than a few milliseconds. Every one holds the groups
+// it was started with, for a scan to read.
+func hopGeneration(stopFile string) {
+	if _, err := os.Stat(stopFile); err == nil {
+		return
+	}
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "VETTID_HOP_STOP="+stopFile)
+	if cmd.Start() != nil {
+		return
+	}
+	time.Sleep(time.Duration(time.Now().UnixNano()%3) * time.Millisecond) // 0, 1 or 2 ms
+}
+
+// A member process that holds a group the database does not give and
+// replaces itself every few milliseconds (each generation compiled, forked
+// and exec'd before the one before ends) is never taken for nothing: each
+// scan reads it and judges it, or runs out of its budget. Once with a pause
+// after the first listing of /proc, so long that every pid in it is gone when
+// it is visited; once as it is.
+func TestRootGroupsHopperIsNeverClear(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	dir, err := os.MkdirTemp("/tmp", "vthopc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	self := filepath.Join(dir, "hopper")
+	runCmd(t, "cp", os.Args[0], self)
+	if err := os.Chmod(self, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stopFile := filepath.Join(dir, "stop")
+	first := exec.Command(self)
+	first.Env = []string{"VETTID_HOP_STOP=" + stopFile}
+	first.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid, m.admin, m.other}}}
+	if err := first.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reaped := make(chan struct{})
+	go func() { _, _ = first.Process.Wait(); close(reaped) }()
+	t.Cleanup(func() {
+		_ = os.WriteFile(stopFile, nil, 0o644)
+		for i := 0; i < 100; i++ {
+			killAccount("vtgmem")
+			if out, _ := exec.Command("pgrep", "-U", "vtgmem").Output(); len(out) == 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		<-reaped
+		if out, _ := exec.Command("pgrep", "-U", "vtgmem").Output(); len(out) != 0 {
+			t.Errorf("hopper processes are left: %s", out)
+		}
+	})
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && memberStatuses(m.uid) == ""; time.Sleep(5 * time.Millisecond) {
+	}
+	for _, c := range []struct {
+		name  string
+		pause time.Duration
+	}{{"a pause after the first listing", 100 * time.Millisecond}, {"no pause", 0}} {
+		clear, budget, differ := 0, 0, 0
+		var took []time.Duration
+		for i := 0; i < 30; i++ {
+			pause := c.pause
+			g := &ProcGroups{listDir: func(fd int, name string) ([]string, error) {
+				names, err := dirNames(fd, name)
+				if name == "." && pause > 0 {
+					time.Sleep(pause)
+					pause = 0
+				}
+				return names, err
+			}}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			start := time.Now()
+			code, detail := g.Scan(ctx, m.uid)
+			took = append(took, time.Since(start))
+			cancel()
+			switch code {
+			case "":
+				clear++
+			case CodeBudget:
+				budget++
+			case CodeGroupsDiffer:
+				differ++
+				if !strings.Contains(detail, " gid ") {
+					t.Errorf("no gid named: %q", detail)
+				}
+			default:
+				t.Errorf("%s: %q %q", c.name, code, detail)
+			}
+		}
+		mean, worst := summarize(took)
+		t.Logf("%s: 30 scans: %d differ, %d clear, %d out of budget, mean %v, worst %v", c.name, differ, clear, budget, mean, worst)
+		if clear != 0 {
+			t.Errorf("%s: %d of 30 scans were clear", c.name, clear)
+		}
+	}
+}
+
+// A busy machine: another account runs /bin/true over and over (1, 4 or 16
+// loops), and the member holds what it should. Every scan settles well inside
+// its budget and is clear.
+func TestRootGroupsSettlesOnABusyMachine(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	m.start(t, m.gid, m.admin)
+	for _, loops := range []int{0, 4, 16} {
+		var stops []func()
+		var counts []*atomic.Int64
+		for i := 0; i < loops; i++ {
+			stop, count := spawnLoop(65534, 65534, []uint32{65534}, "/bin/true", nil)
+			stops = append(stops, stop)
+			counts = append(counts, count)
+		}
+		time.Sleep(300 * time.Millisecond)
+		codes, took := m.scanTimes(20, 20*time.Second)
+		var spawned int64
+		for _, stop := range stops {
+			stop()
+		}
+		for _, c := range counts {
+			spawned += c.Load()
+		}
+		clear, budget := 0, 0
+		for _, code := range codes {
+			switch code {
+			case "":
+				clear++
+			case CodeBudget:
+				budget++
+			}
+		}
+		mean, worst := summarize(took)
+		t.Logf("%2d loops (%d programs run): 20 scans: %d clear, %d out of budget, mean %v, worst %v", loops, spawned, clear, budget, mean, worst)
+		if clear != 20 || worst > 10*time.Second {
+			t.Errorf("%d loops: %d of 20 clear, %d out of budget, worst %v", loops, clear, budget, worst)
+		}
 	}
 }

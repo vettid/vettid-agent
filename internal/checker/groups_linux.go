@@ -160,12 +160,16 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 	}
 	defer unix.Close(rootFd)
 	sc := &scanState{g: g, ctx: ctx, uid: uid, primary: gid, want: want, rootFd: rootFd,
-		seen: map[threadKey]bool{}, minChild: map[int]uint64{}}
-	// Rounds of /proc and of every live process's task folder go on until a
-	// whole round finds no thread that has not been read: a process born
-	// after a listing, a thread added to a process read earlier, or a pid
-	// that was reused (its start time is another) is read in a later round.
-	// A round that never settles is the budget's end.
+		seen: map[threadKey]bool{}, done: map[int]bool{}, minChild: map[int]child{}}
+	// Rounds go on until one finds nothing to do: /proc is listed, and every
+	// pid not read completely yet is read; a name that is gone before its
+	// threads are read counts as something found, so another round follows,
+	// and a process that is born after a listing, or ends before it is
+	// visited, is never taken for nothing. Once such a round is quiet, one
+	// pass reads the task folder of every process read before (a thread
+	// added later, a pid that was reused: its start time is another), and
+	// a last quiet round follows it. A walk that never settles is the
+	// budget's end.
 	if code, detail := walkSettled(ctx, sc.round); code != "" {
 		return code, detail
 	}
@@ -210,29 +214,59 @@ func walkSettled(ctx context.Context, round func() (fresh int, code, detail stri
 	}
 }
 
-// round is one pass over /proc: every pid is opened, its task folder listed,
-// and every thread not read yet (by its id and start time) is read.
+// round is one round of the walk: a cheap round (see cheap), and, the first
+// time one is quiet, the pass over everything read before (see verify), after
+// which one more cheap round must be quiet too.
 func (sc *scanState) round() (int, string, string) {
+	n, code, detail := sc.cheap()
+	if code != "" || n > 0 || sc.verified {
+		return n, code, detail
+	}
+	sc.verified = true
+	_, code, detail = sc.pass(true)
+	return 1, code, detail
+}
+
+// cheap lists /proc and reads only the pids not read completely yet. It gives
+// what it found: threads read, and names that were gone before their threads
+// were read.
+func (sc *scanState) cheap() (int, string, string) {
+	return sc.pass(false)
+}
+
+// pass is a walk over a /proc listing. In a cheap pass (all false) the pids
+// read completely before are skipped; in the verifying pass (all true) every
+// listed pid's task folder is listed again, and a thread whose id and start
+// time were not read is read (what is gone is not a finding there: it was
+// read, or was never of a process the cheap rounds could have missed).
+func (sc *scanState) pass(all bool) (int, string, string) {
 	names, err := sc.g.list(sc.rootFd, ".")
 	if err != nil {
 		return 0, CodeGroupsProc, ""
 	}
-	fresh := 0
+	found := 0
 	for _, name := range names {
 		pid, ok := pidName(name)
-		if !ok {
+		if !ok || (!all && sc.done[pid]) {
 			continue
 		}
 		if sc.ctx.Err() != nil {
-			return fresh, CodeBudget, ""
+			return found, CodeBudget, ""
 		}
-		n, code, detail := sc.process(name, pid)
-		fresh += n
+		fresh, gone, code, detail := sc.process(name, pid)
+		if all {
+			found += fresh
+		} else {
+			found += fresh + gone
+			if gone == 0 && code == "" {
+				sc.done[pid] = true
+			}
+		}
 		if code != "" {
-			return fresh, code, detail
+			return found, code, detail
 		}
 	}
-	return fresh, "", ""
+	return found, "", ""
 }
 
 // openAt opens a folder relative to a descriptor; the descriptor is the
@@ -307,43 +341,46 @@ func readBounded(path string, limit int64) ([]byte, error) {
 
 // process lists the task folder of one /proc entry and reads every thread
 // of it not read yet (a thread can hold other ids than its leader). It gives
-// the number it read; a process or thread that is gone is skipped.
-func (sc *scanState) process(name string, pid int) (int, string, string) {
+// the number it read, and the number of names (the pid, or a thread) that
+// were gone before they were read.
+func (sc *scanState) process(name string, pid int) (fresh, vanished int, code, detail string) {
 	pfd, err := openAt(sc.rootFd, name)
 	if err != nil {
 		if gone(err) {
-			return 0, "", ""
+			return 0, 1, "", ""
 		}
-		return 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
+		return 0, 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 	}
 	defer unix.Close(pfd)
 	names, err := sc.g.list(pfd, "task")
 	if err != nil {
 		if gone(err) {
-			return 0, "", ""
+			return 0, 1, "", ""
 		}
-		return 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
+		return 0, 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 	}
-	fresh := 0
 	for _, tn := range names {
 		if _, ok := pidName(tn); !ok {
-			return fresh, CodeGroupsProc, "pid " + strconv.Itoa(pid)
+			return fresh, vanished, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 		}
 		if sc.ctx.Err() != nil {
-			return fresh, CodeBudget, ""
+			return fresh, vanished, CodeBudget, ""
 		}
-		isNew, code, detail := sc.thread(pfd, pid, tn)
-		if isNew {
+		st, code, detail := sc.thread(pfd, pid, tn)
+		switch st {
+		case threadNew:
 			fresh++
+		case threadGone:
+			vanished++
 		}
 		if code != "" {
-			return fresh, code, detail
+			return fresh, vanished, code, detail
 		}
 		if len(sc.seen) > sc.limit() {
-			return fresh, CodeBudget, ""
+			return fresh, vanished, CodeBudget, ""
 		}
 	}
-	return fresh, "", ""
+	return fresh, vanished, "", ""
 }
 
 func (sc *scanState) limit() int {
@@ -367,10 +404,18 @@ func startTime(b []byte) (uint64, error) {
 	return strconv.ParseUint(f[19], 10, 64)
 }
 
+// What thread found: a thread read before (by its id and start time), one
+// read now, or one that was gone before it could be read.
+const (
+	threadOld = iota
+	threadNew
+	threadGone
+)
+
 // thread reads one task of a process (the process's main thread is one),
-// unless it was read: it says whether it was new. Its program is read
-// through the descriptor that was judged.
-func (sc *scanState) thread(pfd, pid int, tn string) (bool, string, string) {
+// unless it was read. Its program is read through the descriptor that was
+// judged.
+func (sc *scanState) thread(pfd, pid int, tn string) (int, string, string) {
 	tid, _ := pidName(tn)
 	who := "pid " + strconv.Itoa(pid)
 	if tid != pid {
@@ -379,29 +424,29 @@ func (sc *scanState) thread(pfd, pid int, tn string) (bool, string, string) {
 	tfd, err := openAt(pfd, "task/"+tn)
 	if err != nil {
 		if gone(err) {
-			return false, "", ""
+			return threadGone, "", ""
 		}
-		return false, CodeGroupsProc, who
+		return threadOld, CodeGroupsProc, who
 	}
 	defer unix.Close(tfd)
 	sb, err := readAt(tfd, "stat", 4<<10)
 	if err != nil {
 		if gone(err) {
-			return false, "", ""
+			return threadGone, "", ""
 		}
-		return false, CodeGroupsProc, who
+		return threadOld, CodeGroupsProc, who
 	}
 	start, err := startTime(sb)
 	if err != nil {
-		return false, CodeGroupsProc, who
+		return threadOld, CodeGroupsProc, who
 	}
 	key := threadKey{tid, start}
 	if sc.seen[key] {
-		return false, "", ""
+		return threadOld, "", ""
 	}
 	sc.seen[key] = true
 	code, detail := sc.judge(tfd, pid, tid, start, who)
-	return true, code, detail
+	return threadNew, code, detail
 }
 
 // judge compares one thread with the database.
@@ -427,8 +472,13 @@ func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string,
 	if tid == pid {
 		// Every process's start time, by its parent: the oldest child of the
 		// user manager is the one the exemption below can name.
-		if old, ok := sc.minChild[st.PPid]; !ok || start < old {
-			sc.minChild[st.PPid] = start
+		c, ok := sc.minChild[st.PPid]
+		switch {
+		case !ok || start < c.start:
+			sc.minChild[st.PPid] = child{pid: pid, start: start}
+		case start == c.start && pid != c.pid:
+			c.tie = true
+			sc.minChild[st.PPid] = c
 		}
 	}
 	if !st.IsMember(sc.uid) {
@@ -464,17 +514,26 @@ func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string,
 		if exempt {
 			// Whether it is the manager's oldest child is known when every
 			// process has been read (finish).
-			sc.pending = append(sc.pending, exemption{main: main, start: start, detail: d})
+			sc.pending = append(sc.pending, exemption{main: main, pid: pid, start: start, detail: d})
 			return "", ""
 		}
 	}
 	return CodeGroupsDiffer, d
 }
 
+// child is the oldest process read of a parent: its pid and start time, and
+// whether another process shares that start time.
+type child struct {
+	pid   int
+	start uint64
+	tie   bool
+}
+
 // exemption is an "(sd-pam)" process that passed every condition but the
 // last, which needs all processes read.
 type exemption struct {
 	main   int
+	pid    int
 	start  uint64
 	detail string
 }
@@ -483,10 +542,11 @@ type exemption struct {
 // manager before any unit is, so it is the manager's oldest child. A process
 // that moved itself into the manager's init.scope, which an account can do
 // from a service of its own (its parent is the manager's then, as the real
-// one's is), is younger.
+// one's is), is younger. Two children that share the least start time (a
+// clock tick) leave no one the oldest: nothing is exempt then.
 func (sc *scanState) finish() (string, string) {
 	for _, e := range sc.pending {
-		if old, ok := sc.minChild[e.main]; !ok || e.start > old {
+		if c, ok := sc.minChild[e.main]; !ok || c.pid != e.pid || c.tie {
 			return CodeGroupsDiffer, e.detail
 		}
 	}
@@ -561,7 +621,9 @@ type scanState struct {
 	// start time of the processes of each parent; pending the exemptions to
 	// decide at the end.
 	seen     map[threadKey]bool
-	minChild map[int]uint64
+	minChild map[int]child
+	done     map[int]bool
+	verified bool
 	pending  []exemption
 	main     int
 	mainErr  error

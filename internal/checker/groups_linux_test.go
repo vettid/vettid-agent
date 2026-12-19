@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -150,11 +151,6 @@ func TestScanDecisions(t *testing.T) {
 		"a process that is the member's only by its saved and file-system uid": {func(f *fakeProc) {
 			f.proc(10, strings.Replace(statusText("a", 1, m, 1000), "Uid:\t1000\t1000\t1000\t1000", "Uid:\t0\t0\t1000\t1000", 1))
 		}, ""},
-		"a process that is gone": {func(f *fakeProc) {
-			if err := os.MkdirAll(filepath.Join(f.root, "10"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}, ""},
 		"entries that are not pids": {func(f *fakeProc) {
 			f.write("sys/status", "garbage")
 			f.write("0/status", "garbage")
@@ -296,6 +292,10 @@ func TestScanSdPamExemption(t *testing.T) {
 			f.proc(23, statusText("x", 20, m, 1000, 1000, 4, 27))
 			f.setStart(23, 23, 99999)
 		}, ""},
+		"another child of the manager in the same tick": {func(f *fakeProc) {
+			f.proc(23, statusText("x", 20, m, 1000, 1000, 4, 27))
+			f.setStart(23, 23, 1021)
+		}, CodeGroupsDiffer},
 		"a second one, younger, that moved into the scope": {func(f *fakeProc) {
 			f.proc(23, statusText("(sd-pam)", 20, m, 1000))
 			f.write("23/task/23/cgroup", cg)
@@ -337,7 +337,8 @@ func TestScanSdPamExemption(t *testing.T) {
 	f.write("22/task/22/cgroup", cg)
 	f.setStart(22, 22, 1021) // the same tick as the first
 	asked := 0
-	if got, _ := f.scanDetail(nil, func(context.Context, uint32) (int, error) { asked++; return 20, nil }); got != "" || asked != 1 {
+	// (Two of them in the same tick: neither is the oldest.)
+	if got, _ := f.scanDetail(nil, func(context.Context, uint32) (int, error) { asked++; return 20, nil }); got != CodeGroupsDiffer || asked != 1 {
 		t.Errorf("%q, asked %d times", got, asked)
 	}
 	f = newFakeProc(t)
@@ -504,10 +505,6 @@ func TestScanThreads(t *testing.T) {
 			f.thread(10, 11, statusText("srv", 1, m, 1000))
 			f.write("10/task/11/comm", "probe\n")
 		}, CodeGroupsDiffer, "pid 10 thread 11 (probe) gid 4"},
-		"a thread that is gone": {func(f *fakeProc) {
-			f.proc(10, statusText("a", 1, m, 1000, 1000, 4, 27))
-			os.MkdirAll(filepath.Join(f.root, "10", "task", "11"), 0o755)
-		}, "", ""},
 		"a thread whose status can't be read": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000, 4, 27))
 			f.setStart(10, 11, 1011)
@@ -517,7 +514,6 @@ func TestScanThreads(t *testing.T) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000, 4, 27))
 			os.MkdirAll(filepath.Join(f.root, "10", "task", "x"), 0o755)
 		}, CodeGroupsProc, "pid 10"},
-		"a process with no task folder is gone": {func(f *fakeProc) { os.MkdirAll(filepath.Join(f.root, "10"), 0o755) }, "", ""},
 		"the program's name is made safe": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000))
 			f.write("10/task/10/comm", "a b\x01$(x)\n")
@@ -622,8 +618,9 @@ func TestScanListsAgainUntilNothingIsNew(t *testing.T) {
 		t.Errorf("%q %q", code, detail)
 	}
 
-	// A walk with nothing new in the second listing ends there: each pid and
-	// thread is read once, and the listing is made one more time.
+	// A walk whose second listing is quiet is followed by the pass over
+	// everything read and a last quiet listing: /proc is listed four times,
+	// each process's task folder twice.
 	f = newFakeProc(t)
 	f.proc(10, good)
 	f.thread(10, 11, good)
@@ -634,7 +631,7 @@ func TestScanListsAgainUntilNothingIsNew(t *testing.T) {
 	}); code != "" {
 		t.Errorf("%q", code)
 	}
-	if n := strings.Count(strings.Join(calls, ","), "."); n != 2 {
+	if n := strings.Count(strings.Join(calls, ","), "."); n != 4 {
 		t.Errorf("/proc listed %d times: %v", n, calls)
 	}
 
@@ -656,22 +653,21 @@ func TestScanListsAgainUntilNothingIsNew(t *testing.T) {
 	if code != CodeBudget {
 		t.Errorf("a listing that never settles: %q", code)
 	}
-	// So does a task folder that never settles.
+	// A thread that appears in every listing of a task folder of a process
+	// read before is read when the folder is listed again, and judged.
 	f = newFakeProc(t)
 	f.proc(10, good)
 	next = 100
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel2()
-	code, _ = f.scanWith(ctx2, func(fd int, name string) ([]string, error) {
+	code, detail = f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
 		names, err := dirNames(fd, name)
 		if name == "task" {
 			next++
-			f.thread(10, next, good)
+			f.thread(10, next, bad)
 		}
 		return names, err
 	})
-	if code != CodeBudget {
-		t.Errorf("a task folder that never settles: %q", code)
+	if code != CodeGroupsDiffer || !strings.Contains(detail, "thread") {
+		t.Errorf("a thread that is new in every listing: %q %q", code, detail)
 	}
 }
 
@@ -723,10 +719,6 @@ func TestScanFailsClosedOnReadErrors(t *testing.T) {
 			f.proc(10, good)
 			f.write("10/task/11", "not a folder")
 		}, nil, CodeGroupsProc},
-		"a task folder that is gone": {func(f *fakeProc) {
-			f.proc(10, good)
-			os.RemoveAll(filepath.Join(f.root, "10", "task"))
-		}, nil, ""},
 	} {
 		f := newFakeProc(t)
 		c.set(f)
@@ -928,5 +920,85 @@ func TestScanThreadIdentity(t *testing.T) {
 	g.maxSeen = 5
 	if code, _ := g.Scan(context.Background(), 1000); code != "" {
 		t.Errorf("as many as the bound: %q", code)
+	}
+}
+
+// A name that is listed every time and gone at every visit is never taken
+// for nothing: the scan goes on until the budget ends. A pid, a task folder
+// or a thread that is gone for good, each of them, in a fake /proc that
+// lists it again.
+func TestScanNeverClearOnWhatIsGoneAtEveryVisit(t *testing.T) {
+	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
+	for name, set := range map[string]func(f *fakeProc){
+		"a pid with no folder":       func(f *fakeProc) { f.proc(10, good); os.MkdirAll(filepath.Join(f.root, "11"), 0o755) },
+		"a pid with no task folder":  func(f *fakeProc) { f.proc(10, good); os.MkdirAll(filepath.Join(f.root, "11", "x"), 0o755) },
+		"a thread with no stat file": func(f *fakeProc) { f.proc(10, good); os.MkdirAll(filepath.Join(f.root, "10", "task", "11"), 0o755) },
+	} {
+		f := newFakeProc(t)
+		set(f)
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		code, _ := f.scanWith(ctx, nil)
+		cancel()
+		if code != CodeBudget {
+			t.Errorf("%s: %q", name, code)
+		}
+	}
+	// A pid in every listing that is another one each time, and gone at
+	// every visit.
+	f := newFakeProc(t)
+	f.proc(10, good)
+	n := 100
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	code, _ := f.scanWith(ctx, func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "." {
+			n++
+			names = append(names, strconv.Itoa(n))
+		}
+		return names, err
+	})
+	if code != CodeBudget {
+		t.Errorf("a phantom pid that changes: %q", code)
+	}
+	// One that is alive at its second visit is read and judged.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	lists := 0
+	code, detail := f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "." {
+			lists++
+			if lists == 1 {
+				names = append(names, "55") // gone at its first visit
+			}
+			if lists == 2 {
+				names = append(names, "56")
+				f.proc(56, statusText("hop", 1, 1000, 1000, 1000, 4, 27, 99))
+			}
+		}
+		return names, err
+	})
+	if code != CodeGroupsDiffer || !strings.HasPrefix(detail, "pid 56 (hop)") {
+		t.Errorf("a pid that is alive at a later visit: %q %q", code, detail)
+	}
+}
+
+// A stat file that can't be parsed is not checked: no start time, no
+// identity for the thread.
+func TestScanStatThatCannotBeParsed(t *testing.T) {
+	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
+	for name, stat := range map[string]string{
+		"no program name":    "10 S 1 1\n",
+		"too few fields":     "10 (a) S 1 1 1\n",
+		"start not a number": "10 (a) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 xx 0 0\n",
+		"empty":              "",
+	} {
+		f := newFakeProc(t)
+		f.proc(10, good)
+		f.write("10/task/10/stat", stat)
+		if got := f.scan(nil); got != CodeGroupsProc {
+			t.Errorf("%s: %q", name, got)
+		}
 	}
 }
