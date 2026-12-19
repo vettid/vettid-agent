@@ -176,7 +176,7 @@ func TestAdminWhoIsNotTheMember(t *testing.T) {
 		cfg.Service = me
 		ch := dialAsync(cfg)
 		c := s.accepted(t)
-		if c.Op != op || !c.Identity.ElevatedAdmin || c.Identity.Member {
+		if c.Op != op || !c.Identity.ElevatedAdmin || c.Identity.Member || c.Identity.User != me {
 			t.Fatalf("%s: server saw %q %+v", op, c.Op, c.Identity)
 		}
 		_ = c.Accept()
@@ -215,7 +215,7 @@ func TestAdminWhoIsNotTheMember(t *testing.T) {
 			t.Fatalf("%s for the member: %v", op, err)
 		}
 		c := <-seen
-		if !c.Identity.Member || c.Identity.ElevatedAdmin {
+		if !c.Identity.Member || c.Identity.ElevatedAdmin || c.Identity.User != member.sid.String() {
 			t.Fatalf("%s: the member seen as %+v", op, c.Identity)
 		}
 	}

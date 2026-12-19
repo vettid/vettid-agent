@@ -39,9 +39,9 @@ var runWithSecretDef = toolDef{
 		"standard error are each read up to 1 MiB, every occurrence of the value and of its common encodings is replaced " +
 		"with [REDACTED] (redacted counts them), and each is cut to 64 KiB (truncated says something was left out). Or " +
 		"{\"status\":\"pending\",\"request_id\",\"waiting_for_approval\",\"message\"} when the vault has not answered " +
-		"within this call: once approved, the run starts on its own, and leash.check_status on its request_id, in this " +
-		"same session, gives its answer (pending while it runs) for 10 minutes after it ends; if the session ends first, " +
-		"a run still waiting does not start. Or an error, such as vault_unreachable with a request_id. Runs need the connector installed in its own account; otherwise the error is " +
+		"within this call: once approved, the run starts on its own, even if this session has ended, and " +
+		"leash.check_status on its request_id, from the same user account, gives its answer (pending while it runs) for " +
+		"10 minutes after it ends; if the connector's service stops first, a run still waiting does not start. Or an error, such as vault_unreachable with a request_id. Runs need the connector installed in its own account; otherwise the error is " +
 		"separate_account_required.",
 	InputSchema: json.RawMessage(`{"type":"object","properties":{` +
 		`"item_id":` + ulidSchema + `,` +
