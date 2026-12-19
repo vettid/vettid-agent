@@ -98,9 +98,15 @@ func TestHelperScanOverrunIsBudget(t *testing.T) {
 		<-ctx.Done()
 		return checker.CodeBudget, ""
 	}
-	r := withGroupScan(extOf(admincheck.ExternalResult{}), 1001, scan)(context.Background())
-	if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) {
-		t.Errorf("%+v", r)
+	got := make(chan admincheck.ExternalResult, 1)
+	go func() { got <- withGroupScan(extOf(admincheck.ExternalResult{}), 1001, scan)(context.Background()) }()
+	select {
+	case r := <-got:
+		if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) {
+			t.Errorf("%+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the scan was given no time limit")
 	}
 	// The real scan, with a context that has ended, says the same.
 	ctx, cancel := context.WithCancel(context.Background())

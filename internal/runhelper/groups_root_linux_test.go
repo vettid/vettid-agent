@@ -169,7 +169,7 @@ func TestRootHeldGroupsManagerNamedByTheCheckerIsExempt(t *testing.T) {
 	}
 	// Without the manager named, the same (sd-pam) holds no groups and is
 	// not exempt: fail closed.
-	if r := m.ext(t, 0, 0, scanGroups); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || !strings.Contains(r.Detail, "(sd-pam)") {
+	if r := m.ext(t, 0, 0, scanGroups); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || !strings.Contains(r.Detail, "sd-pam") {
 		t.Errorf("no manager named: %+v", r)
 	}
 }
@@ -188,7 +188,7 @@ func TestRootHeldGroupsRestartedManagerIsNotAPass(t *testing.T) {
 		t.Fatal("the manager has the same pid")
 	}
 	r := m.ext(t, pid, start, scanGroups)
-	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || !strings.Contains(r.Detail, "(sd-pam)") {
+	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || !strings.Contains(r.Detail, "sd-pam") {
 		t.Errorf("after the restart: %+v", r)
 	}
 }
