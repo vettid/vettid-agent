@@ -898,6 +898,23 @@ func TestScanThreadIdentity(t *testing.T) {
 	if code != CodeBudget {
 		t.Errorf("a context that ends in the last listing: %q", code)
 	}
+	// ...also when the listing is empty and nothing is left to look at.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	ctx, cancel = context.WithCancel(context.Background())
+	lists = 0
+	code, _ = f.scanWith(ctx, func(fd int, name string) ([]string, error) {
+		if name == "." {
+			if lists++; lists == 2 {
+				cancel()
+				return nil, nil
+			}
+		}
+		return dirNames(fd, name)
+	})
+	if code != CodeBudget {
+		t.Errorf("a context that ends in an empty last listing: %q", code)
+	}
 
 	// Too many threads to remember is the budget's end.
 	f = newFakeProc(t)
