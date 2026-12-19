@@ -99,7 +99,13 @@ func setupHelperWith(t *testing.T, change func([]string) []string) *hEnv {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Remove(d) })
+		t.Cleanup(func() {
+			if d == checker.Dir(e.name) {
+				_ = os.RemoveAll(d) // with the started file the seam leaves in it
+			} else {
+				_ = os.Remove(d)
+			}
+		})
 	}
 	text, err := install.RunHelperServiceText(e.name, install.HelperOptions{NoSwap: noswapWorks()})
 	if err != nil {
