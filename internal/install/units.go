@@ -198,7 +198,7 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	}
 	for _, s := range opt.HiddenSockets {
 		if !unitPathOK(s) {
-			return "", errors.New("a socket to hide can't be written into a unit")
+			return "", fmt.Errorf("the socket %q to hide can't be written into a unit", s)
 		}
 	}
 	noswap := ""

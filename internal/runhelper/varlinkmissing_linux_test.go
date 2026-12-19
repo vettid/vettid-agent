@@ -6,48 +6,27 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
-// An absent varlink.json is "not checked" on an installed unit and is the
-// old no-judging state anywhere else (AGENT-LINUX-CHECKER §8).
-func TestVarlinkAbsentIsMissingOnAnInstalledUnit(t *testing.T) {
-	old := helperInstalled
-	t.Cleanup(func() { helperInstalled = old })
+// With the seam on, an absent varlink.json is "not checked"; with it off (the
+// runtest build's default) it is the state with no judging
+// (AGENT-LINUX-CHECKER §8, "The file as built").
+func TestVarlinkAbsentSeam(t *testing.T) {
+	old := absentVarlinkIsMissing
+	t.Cleanup(func() { absentVarlinkIsMissing = old })
 	const name = "vtnofile"
 	if _, st := ReadVarlinkFile(name); st != VarlinkAbsent {
 		t.Skip("this computer has a file for the test pairing")
 	}
-	helperInstalled = func(n string) bool { return n == name }
+	absentVarlinkIsMissing = true
 	if _, st := readVarlinkState(name); st != VarlinkMissing {
-		t.Errorf("installed, no file: state %v", st)
+		t.Errorf("seam on, no file: state %v", st)
 	}
-	helperInstalled = func(string) bool { return false }
+	absentVarlinkIsMissing = false
 	if _, st := readVarlinkState(name); st != VarlinkAbsent {
-		t.Errorf("not installed, no file: state %v", st)
-	}
-}
-
-func TestInstalledMarkerIsTheUnitFile(t *testing.T) {
-	if got, want := ServiceUnitPath("work"), "/etc/systemd/system/vettid-runhelper-work.service"; got != want {
-		t.Errorf("%s, want %s", got, want)
-	}
-	dir := t.TempDir()
-	unit := filepath.Join(dir, "u.service")
-	if installedAt(unit) {
-		t.Error("an absent unit counts as installed")
-	}
-	if err := os.WriteFile(unit, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !installedAt(unit) {
-		t.Error("a unit file is not installed")
-	}
-	// A doubt (here: a file in the place of a folder) counts as installed.
-	if !installedAt(filepath.Join(unit, "x")) {
-		t.Error("a path that can't be looked at counts as absent")
+		t.Errorf("seam off, no file: state %v", st)
 	}
 }
 

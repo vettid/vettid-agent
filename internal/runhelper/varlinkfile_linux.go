@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"slices"
@@ -37,8 +38,12 @@ import (
 const VarlinkFileName = "varlink.json"
 
 const (
-	// maxVarlinkFile bounds the file (chosen; not in the spec).
+	// maxVarlinkFile bounds the file, for the reader and for the parser, so
+	// that install can't write a file the helper would refuse (chosen; not in
+	// the spec).
 	maxVarlinkFile = 1 << 20
+	// VarlinkFileMax is maxVarlinkFile, for install.
+	VarlinkFileMax = maxVarlinkFile
 	// maxVarlinkEntries bounds each list (chosen; not in the spec).
 	maxVarlinkEntries = 4096
 	// maxVarlinkInterfaces bounds one socket's interfaces (the allowed
@@ -112,6 +117,9 @@ var errBadVarlinkFile = errors.New("varlink.json is not as install writes it")
 // ParseVarlinkFile reads varlink.json's bytes: canonical bytes only.
 func ParseVarlinkFile(b []byte) (VarlinkFile, error) {
 	var f VarlinkFile
+	if len(b) > maxVarlinkFile {
+		return VarlinkFile{}, errBadVarlinkFile
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil {
@@ -157,10 +165,44 @@ func ParseVarlinkFile(b []byte) (VarlinkFile, error) {
 	return f, nil
 }
 
+// BadPath is the first socket path in f that the helper would not accept
+// (not valid UTF-8, not a clean absolute path under /run/systemd or an exempt
+// one, an interface outside the allowed five, no org.varlink.service, a
+// reason that is not one of the two, out of order or twice), or "" when no
+// one path is at fault. Install names it when it refuses a judging.
+func (f VarlinkFile) BadPath() string {
+	prev := ""
+	seen := map[string]bool{}
+	check := func(p string) bool {
+		bad := !utf8.ValidString(p) || !listedPathOK(p) || seen[p]
+		seen[p] = true
+		return bad
+	}
+	for i, k := range f.Kept {
+		if check(k.Path) || (i > 0 && k.Path < prev) || !slices.IsSorted(k.Interfaces) || !slices.Contains(k.Interfaces, "org.varlink.service") ||
+			slices.ContainsFunc(k.Interfaces, func(in string) bool { return !slices.Contains(allowedInterfaces, in) }) {
+			return k.Path
+		}
+		prev = k.Path
+	}
+	prev = ""
+	for i, h := range f.Hidden {
+		if check(h.Path) || (i > 0 && h.Path < prev) || (h.Reason != VarlinkReasonInterface && h.Reason != VarlinkReasonNoAnswer) {
+			return h.Path
+		}
+		prev = h.Path
+	}
+	return ""
+}
+
 // listedPathOK says whether p can be on a list: clean, absolute, under
 // /run/systemd, and not one of the four exempt paths.
-func listedPathOK(p string) bool {
-	return path.IsAbs(p) && path.Clean(p) == p && strings.HasPrefix(p, VarlinkSystemd+"/") &&
+func listedPathOK(p string) bool { return listedPathUnder(VarlinkSystemd, p) }
+
+// listedPathUnder is listedPathOK for the folder dir that is judged
+// (VarlinkSystemd outside the tests).
+func listedPathUnder(dir, p string) bool {
+	return path.IsAbs(p) && path.Clean(p) == p && strings.HasPrefix(p, dir+"/") &&
 		!slices.Contains(exemptSockets, p) && !strings.ContainsRune(p, 0) && len(p) <= 4096
 }
 
@@ -168,10 +210,10 @@ func listedPathOK(p string) bool {
 type VarlinkState int
 
 const (
-	VarlinkAbsent  VarlinkState = iota // no file: judging is off
+	VarlinkAbsent  VarlinkState = iota // no file: judging is off (the runtest build only)
 	VarlinkValid                       // read and valid: judging is on
 	VarlinkBad                         // there, but invalid, unreadable, not root's, or open to writing
-	VarlinkMissing                     // no file, on a computer where install has written the unit: not checked
+	VarlinkMissing                     // no file: not checked, every run and proxy refused
 )
 
 // ReadVarlinkFile reads pairing n's varlink.json as service.json is read
@@ -229,9 +271,9 @@ func JudgeVarlink(dir string, exempt []string, wait time.Duration) (VarlinkFile,
 		// A path that is not UTF-8 can't be written into the file as it is
 		// (JSON would change it), so the list would name another socket.
 		if !utf8.ValidString(p) {
-			return VarlinkFile{}, errBadSocketName
+			return VarlinkFile{}, fmt.Errorf("the socket %q: %w", p, errBadSocketName)
 		}
-		if !listedPathOK(p) {
+		if !listedPathUnder(dir, p) {
 			continue
 		}
 		ifs, _, err := varlinkInterfaces(p, wait)

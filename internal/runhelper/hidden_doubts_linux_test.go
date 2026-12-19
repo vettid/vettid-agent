@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -468,16 +469,56 @@ func TestJudgeVarlinkRefusesAPartialWalk(t *testing.T) {
 }
 
 // A socket whose name is not UTF-8 can't be written into varlink.json as it
-// is (JSON would put U+FFFD in its place), so the judging gives an error and
-// no list; a name that is, with other non-ASCII letters, is judged.
+// is (JSON would put U+FFFD in its place), so the judging gives an error that
+// names it and no list; a name that is, with other non-ASCII letters, is
+// judged and kept.
 func TestJudgeVarlinkRefusesANameThatIsNotUTF8(t *testing.T) {
 	dir := t.TempDir()
 	fakeVarlink(t, filepath.Join(dir, "café"), infoGood)
-	if f, err := JudgeVarlink(dir, nil, time.Second); err != nil {
+	f, err := JudgeVarlink(dir, nil, time.Second)
+	if err != nil {
 		t.Fatalf("a UTF-8 name: %+v %v", f, err)
 	}
+	if len(f.Kept) != 1 || f.Kept[0].Path != filepath.Join(dir, "café") || len(f.Hidden) != 0 {
+		t.Fatalf("a UTF-8 name was not judged and kept: %+v", f)
+	}
 	fakeVarlink(t, filepath.Join(dir, "bad\xff"), infoGood)
-	if f, err := JudgeVarlink(dir, nil, time.Second); err == nil {
-		t.Errorf("a name that is not UTF-8 gave a list: %+v", f)
+	f, err = JudgeVarlink(dir, nil, time.Second)
+	if err == nil {
+		t.Fatalf("a name that is not UTF-8 gave a list: %+v", f)
+	}
+	if !errors.Is(err, errBadSocketName) || !strings.Contains(err.Error(), "bad") {
+		t.Errorf("the error does not name the socket: %v", err)
+	}
+}
+
+// A socket whose GetInfo answer has no org.varlink.service, or no interfaces
+// at all, is hidden with a reason, not kept: no Varlink service lacks that
+// interface, and a kept socket without it would make the file one the helper
+// refuses (chosen; not in the spec, which judges only by the five allowed
+// interfaces).
+func TestJudgeVarlinkHidesAnswerWithoutTheServiceInterface(t *testing.T) {
+	dir := t.TempDir()
+	fakeVarlink(t, filepath.Join(dir, "a-none"), `{"parameters":{"interfaces":[]}}`)
+	fakeVarlink(t, filepath.Join(dir, "b-allowed-only"), `{"parameters":{"interfaces":["io.systemd","io.systemd.Resolve"]}}`)
+	fakeVarlink(t, filepath.Join(dir, "c-null"), `{"parameters":{"interfaces":null}}`)
+	fakeVarlink(t, filepath.Join(dir, "d-good"), infoGood)
+	f, err := JudgeVarlink(dir, nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Kept) != 1 || f.Kept[0].Path != filepath.Join(dir, "d-good") || len(f.Hidden) != 3 {
+		t.Fatalf("%+v", f)
+	}
+	for _, h := range f.Hidden {
+		if h.Reason != VarlinkReasonNoAnswer && h.Reason != VarlinkReasonInterface {
+			t.Errorf("%+v has no reason", h)
+		}
+	}
+	// Every kept socket has the interface the file requires.
+	for _, k := range f.Kept {
+		if !slices.Contains(k.Interfaces, "org.varlink.service") {
+			t.Errorf("kept without it: %+v", k)
+		}
 	}
 }

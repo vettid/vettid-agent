@@ -250,8 +250,9 @@ func TestRootCheckerRemoveAfterAPartialAdd(t *testing.T) {
 }
 
 // The helper's lists on a real systemd (AGENT-LINUX-CHECKER §8, "install
-// writes the lists"): the real sockets under /run/systemd judged, varlink.json
-// written and accepted by the helper's reader, and the unit's
+// writes the lists" and "The file as built"): the real sockets under
+// /run/systemd judged, varlink.json written and read by the helper's own
+// reader (runhelper.ReadVarlinkFile), and the unit's
 // InaccessiblePaths= as systemd loads it holding every hidden socket.
 func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 	h := rootCheckerTest(t)
@@ -308,6 +309,10 @@ func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the helper refuses the file: %v", err)
 	}
+	// And the helper's real reader, with its folder checks, takes it.
+	if rf, rst := runhelper.ReadVarlinkFile(n); rst != runhelper.VarlinkValid || !slices.Equal(rf.Hidden, f.Hidden) || len(rf.Kept) != len(f.Kept) {
+		t.Fatalf("the helper's reader: state %v, %d hidden of %d, %d kept of %d", rst, len(rf.Hidden), len(f.Hidden), len(rf.Kept), len(f.Kept))
+	}
 	var st unix.Stat_t
 	if err := unix.Lstat(filepath.Join(cfg, runhelper.VarlinkFileName), &st); err != nil || st.Uid != 0 || st.Mode&0o7777 != 0o644 {
 		t.Errorf("varlink.json: %v mode %o owner %d", err, st.Mode, st.Uid)
@@ -347,7 +352,12 @@ func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	out, _ := exec.Command("systemd-analyze", "verify", filepath.Join(dir, RunHelperServiceUnit(n)), filepath.Join(dir, RunHelperSocketUnit(n))).CombinedOutput()
+	// As in C4's test, verify must itself succeed: a failure to run, or a
+	// nonzero exit, counts even with no line about our units.
+	out, err := exec.Command("systemd-analyze", "verify", filepath.Join(dir, RunHelperServiceUnit(n)), filepath.Join(dir, RunHelperSocketUnit(n))).CombinedOutput()
+	if err != nil {
+		t.Errorf("systemd-analyze verify: %v\n%s", err, out)
+	}
 	for _, l := range strings.Split(string(out), "\n") {
 		if strings.Contains(l, dir) || strings.Contains(l, "vettid-runhelper-"+n) {
 			t.Errorf("systemd-analyze verify warns about these units: %s", l)

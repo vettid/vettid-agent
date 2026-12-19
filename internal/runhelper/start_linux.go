@@ -5,7 +5,6 @@ package runhelper
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net"
 	"os"
@@ -132,9 +131,8 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	}
 	// What the unit hides is checked from here on (AGENT-LINUX-CHECKER §8).
 	// varlink.json is read once: the unit's list was made from it. With no
-	// file the judging of sockets on neither list is off, unless the helper's
-	// unit is installed, where install always writes the file and its absence
-	// is "not checked"; a file that is there and not usable refuses every run
+	// file every run and proxy is refused as "not checked" (install always
+	// writes it); a file that is there and not usable refuses every run
 	// and proxy.
 	vf, vstate := readVarlinkState(name)
 	switch vstate {
@@ -246,23 +244,20 @@ func homeHidden(home string, eval func(string) (string, error)) []string {
 	return out
 }
 
-// helperInstalled says whether install has written pairing n's helper unit:
-// its file is there, or can't be looked at (a doubt counts as installed). The
-// runtest build says no unless a test asks for it.
-var helperInstalled = realHelperInstalled
-
-func realHelperInstalled(n string) bool { return installedAt(ServiceUnitPath(n)) }
-
-func installedAt(p string) bool {
-	_, err := os.Lstat(p)
-	return err == nil || !errors.Is(err, fs.ErrNotExist)
-}
+// absentVarlinkIsMissing says that an absent varlink.json is "not checked":
+// every run and proxy is refused. It is always so outside the tests: install
+// writes the file with the unit's hidden list, so a helper that finds none was
+// not set up by install (or lost the file) and hides only the two fixed
+// paths, whatever its unit says about itself. No look at where the unit was
+// loaded from is made. The runtest build turns it off for the root tests
+// whose hand-made units have no file, unless a test seam asks for it.
+var absentVarlinkIsMissing = true
 
 // readVarlinkState reads pairing n's varlink.json and says what it found; no
-// file is VarlinkMissing where the unit is installed.
+// file is VarlinkMissing where absentVarlinkIsMissing says so.
 func readVarlinkState(n string) (VarlinkFile, VarlinkState) {
 	vf, st := ReadVarlinkFile(n)
-	if st == VarlinkAbsent && helperInstalled(n) {
+	if st == VarlinkAbsent && absentVarlinkIsMissing {
 		st = VarlinkMissing
 	}
 	return vf, st

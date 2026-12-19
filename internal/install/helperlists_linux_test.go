@@ -7,6 +7,7 @@ package install
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -245,15 +246,6 @@ func TestWriteHelperListsUpgradeRewrites(t *testing.T) {
 	}
 }
 
-// The helper looks for its unit where this package writes it.
-func TestInstalledMarkerIsWhereInstallWritesTheUnit(t *testing.T) {
-	for _, n := range []string{"work", "a"} {
-		if got, want := runhelper.ServiceUnitPath(n), filepath.Join(UnitDir, RunHelperServiceUnit(n)); got != want {
-			t.Errorf("%s, want %s", got, want)
-		}
-	}
-}
-
 // A destination that is a link (a masked unit, a link in the place of the
 // file) is replaced by the file, never followed, and reported as AddChecker
 // reports it.
@@ -331,5 +323,148 @@ func TestWriteHelperListsConfigFolderIsNotALink(t *testing.T) {
 		if _, err := os.Lstat(h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work")))); err == nil {
 			t.Errorf("%s: the unit was written", name)
 		}
+	}
+}
+
+// sizedLists is a judging whose varlink.json is exactly size bytes: 4096
+// hidden sockets with long names.
+func sizedLists(t *testing.T, size int) runhelper.VarlinkFile {
+	t.Helper()
+	const entries = 4096
+	build := func(extra int) (runhelper.VarlinkFile, int) {
+		f := runhelper.VarlinkFile{V: 1}
+		for i := 0; i < entries; i++ {
+			pad := extra / entries
+			if i == entries-1 {
+				pad += extra % entries
+			}
+			f.Hidden = append(f.Hidden, runhelper.VarlinkHidden{Path: fmt.Sprintf("/run/systemd/x%04d", i) + strings.Repeat("a", pad), Reason: runhelper.VarlinkReasonInterface})
+		}
+		b, err := f.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, len(b)
+	}
+	_, n0 := build(0)
+	f, n := build(size - n0)
+	if n != size {
+		t.Fatalf("built %d bytes, want %d", n, size)
+	}
+	return f
+}
+
+// The file is no larger than the helper reads (1 MiB): exactly that is
+// written, one byte more is refused before anything is written, and the old
+// file and unit stay as they were.
+func TestWriteHelperListsSizeLimit(t *testing.T) {
+	h := newListsHost(t, "work")
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile())); err != nil {
+		t.Fatal(err)
+	}
+	unitPath := h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work")))
+	oldFile, _ := os.ReadFile(h.VarlinkFilePath("work"))
+	oldUnit, _ := os.ReadFile(unitPath)
+	ran := len(*h.ran)
+
+	_, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(sizedLists(t, runhelper.VarlinkFileMax+1)))
+	if err == nil {
+		t.Fatal("a file one byte over the limit was written")
+	}
+	gotFile, _ := os.ReadFile(h.VarlinkFilePath("work"))
+	gotUnit, _ := os.ReadFile(unitPath)
+	if string(gotFile) != string(oldFile) || string(gotUnit) != string(oldUnit) || len(*h.ran) != ran || len(h.files(t)) != 2 {
+		t.Errorf("the old pair changed or a file was left: %v %v", h.files(t), *h.ran)
+	}
+
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(sizedLists(t, runhelper.VarlinkFileMax))); err != nil {
+		t.Fatalf("a file exactly at the limit: %v", err)
+	}
+	b, _ := os.ReadFile(h.VarlinkFilePath("work"))
+	if len(b) != runhelper.VarlinkFileMax {
+		t.Errorf("written %d bytes", len(b))
+	}
+	if _, err := runhelper.ParseVarlinkFile(b); err != nil {
+		t.Errorf("the helper refuses the file: %v", err)
+	}
+}
+
+// An error names the socket concerned.
+func TestWriteHelperListsErrorsNameTheSocket(t *testing.T) {
+	for name, c := range map[string]struct {
+		f    runhelper.VarlinkFile
+		opt  HelperOptions
+		want string
+	}{
+		"not UTF-8":     {runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a\xffb", Reason: runhelper.VarlinkReasonInterface}}}, HelperOptions{}, `/run/systemd/a\xffb`},
+		"outside":       {runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a", Reason: runhelper.VarlinkReasonInterface}, {Path: "/run/other/b", Reason: runhelper.VarlinkReasonInterface}}}, HelperOptions{}, "/run/other/b"},
+		"no service":    {runhelper.VarlinkFile{V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/k", Interfaces: []string{"io.systemd"}}}}, HelperOptions{}, "/run/systemd/k"},
+		"not in a unit": {runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a b", Reason: runhelper.VarlinkReasonInterface}}}, HelperOptions{}, "/run/systemd/a b"},
+	} {
+		h := newListsHost(t, "work")
+		_, err := WriteHelperLists(h.Host, "work", c.opt, judgeWith(c.f))
+		if err == nil {
+			t.Errorf("%s: no error", name)
+			continue
+		}
+		if c.want != "" && !strings.Contains(err.Error(), c.want) && !strings.Contains(err.Error(), fmt.Sprintf("%q", c.want)) {
+			t.Errorf("%s: the error does not name the socket %q: %v", name, c.want, err)
+		}
+	}
+	// A write that fails names the path of the file.
+	h := newListsHost(t, "work")
+	if err := os.MkdirAll(h.VarlinkFilePath("work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile())); err == nil || !strings.Contains(err.Error(), "/etc/vettid-agent/work/varlink.json") {
+		t.Errorf("a failed write: %v", err)
+	}
+}
+
+// A stop between the two writes (here: the unit's place is a folder, so its
+// write fails after the file's) leaves the new file and the old unit, and the
+// error names the unit's path; the next call, once the place is clear, makes
+// the pair whole.
+func TestWriteHelperListsStopBetweenFileAndUnit(t *testing.T) {
+	h := newListsHost(t, "work")
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile())); err != nil {
+		t.Fatal(err)
+	}
+	unitPath := h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work")))
+	oldUnit, _ := os.ReadFile(unitPath)
+	// The unit's file can't be replaced: a folder is made in its place after
+	// the old file is moved aside.
+	aside := unitPath + ".aside"
+	if err := os.Rename(unitPath, aside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(unitPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	second := runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/other", Reason: runhelper.VarlinkReasonNoAnswer}}}
+	_, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(second))
+	if err == nil || !strings.Contains(err.Error(), RunHelperServiceUnit("work")) {
+		t.Fatalf("the error does not name the unit: %v", err)
+	}
+	b, _ := os.ReadFile(h.VarlinkFilePath("work"))
+	if f, perr := runhelper.ParseVarlinkFile(b); perr != nil || len(f.Hidden) != 1 || f.Hidden[0].Path != "/run/systemd/other" {
+		t.Errorf("the file after the stop: %s %v", b, perr)
+	}
+	if got, _ := os.ReadFile(aside); string(got) != string(oldUnit) {
+		t.Error("the old unit changed")
+	}
+	if len(*h.ran) != 1 {
+		t.Errorf("systemd was reloaded after a stop: %v", *h.ran)
+	}
+	// Cleared, the same call makes both whole.
+	if err := os.Remove(unitPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(second)); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := os.ReadFile(unitPath)
+	if !strings.Contains(string(u), "InaccessiblePaths=-/run/systemd/other") {
+		t.Errorf("the unit after the retry:\n%s", u)
 	}
 }

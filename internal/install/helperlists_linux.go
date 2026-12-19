@@ -3,7 +3,7 @@
 package install
 
 // Writing the run helper's lists of Varlink sockets (AGENT-LINUX-CHECKER §8,
-// "install writes the lists"; AGENT-LINUX-RUNTIME §6, §8 on `install
+// "install writes the lists"; AGENT-LINUX-RUNTIME §6 on `install
 // --upgrade`): varlink.json, the sockets judged, the kept and the hidden, and
 // the helper unit's InaccessiblePaths= lines for the hidden ones, made from
 // the same judging. These are library functions for the Linux installer,
@@ -71,18 +71,23 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (rep
 	}
 	b, err := vf.Marshal()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("making varlink.json%s: %w", socketNamed(vf), err)
+	}
+	// The file is no larger than the helper reads: one it would refuse is
+	// never written, and the old pair is kept.
+	if len(b) > runhelper.VarlinkFileMax {
+		return nil, fmt.Errorf("varlink.json would be %d bytes, over the %d the run helper reads", len(b), runhelper.VarlinkFileMax)
 	}
 	// Only bytes the helper accepts are written, and the unit is made from
 	// what they say, not from vf.
 	pf, err := runhelper.ParseVarlinkFile(b)
 	if err != nil {
-		return nil, fmt.Errorf("the judged lists are not a varlink.json the helper accepts: %w", err)
+		return nil, fmt.Errorf("the judged lists are not a varlink.json the helper accepts%s: %w", socketNamed(vf), err)
 	}
 	// What the helper will read is what was judged: a path JSON changed (one
 	// that is not UTF-8, from a judging that doesn't refuse it) is an error.
 	if !sameLists(vf, pf) {
-		return nil, errors.New("the judged lists are not what varlink.json says: a socket name is not valid UTF-8")
+		return nil, fmt.Errorf("the judged lists are not what varlink.json says%s: a socket name is not valid UTF-8", socketNamed(vf))
 	}
 	opt.HiddenSockets = nil
 	for _, s := range pf.Hidden {
@@ -102,13 +107,22 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (rep
 	} {
 		link, err := h.writeFile(f.dir, f.name, f.text)
 		if err != nil {
-			return replaced, fmt.Errorf("writing %s: %w", f.name, err)
+			return replaced, fmt.Errorf("writing %s: %w", filepath.Join(f.dir, f.name), err)
 		}
 		if link {
 			replaced = append(replaced, filepath.Join(f.dir, f.name))
 		}
 	}
 	return replaced, h.run("systemctl", "daemon-reload")
+}
+
+// socketNamed is " (socket <path>)" for the first socket of vf the helper
+// would not accept, or nothing when it is not one socket's fault.
+func socketNamed(vf runhelper.VarlinkFile) string {
+	if p := vf.BadPath(); p != "" {
+		return fmt.Sprintf(" (socket %q)", p)
+	}
+	return ""
 }
 
 // sameLists says whether the file as parsed has the lists as judged (a list
