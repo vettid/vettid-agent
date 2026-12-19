@@ -10,8 +10,5 @@ type OSSource struct{}
 
 var errUnsupported = errors.New("polkitscan: reading polkit's folders is for Linux")
 
-// ReadDir implements Source.
-func (OSSource) ReadDir(string) ([]string, error) { return nil, errUnsupported }
-
-// ReadFile implements Source.
-func (OSSource) ReadFile(string, string, int) ([]byte, error) { return nil, errUnsupported }
+// OpenDir implements Source.
+func (OSSource) OpenDir(string) (Folder, error) { return nil, errUnsupported }

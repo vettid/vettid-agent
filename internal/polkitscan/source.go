@@ -8,7 +8,7 @@ var (
 	ErrSymlink    = errors.New("a link")                         // a link where a folder or file should be
 	ErrNotRegular = errors.New("not a regular file")             // a file of another type
 	ErrTooLarge   = errors.New("over the bound")                 // a file or a folder over its bound
-	ErrUntrusted  = errors.New("not owned by root, or writable") // a link's target not owned by root, or writable by group or other
+	ErrUntrusted  = errors.New("not owned by root, or writable") // a file (or a link's target) not owned by root, or writable by group or other
 )
 
 func isErr(err, target error) bool { return errors.Is(err, target) }
@@ -16,18 +16,32 @@ func isErr(err, target error) bool { return errors.Is(err, target) }
 // Source is where the rules come from: the folders of polkitd, in
 // production through OSSource (source_linux.go), in tests from memory.
 type Source interface {
-	// ReadDir lists the names in a folder: ErrAbsent if there is none,
-	// ErrSymlink if the folder is itself a link, ErrTooLarge if it holds
-	// more than MaxDirEntries names.
-	ReadDir(dir string) ([]string, error)
-	// ReadFile reads dir/name in full: ErrAbsent, ErrNotRegular, ErrTooLarge if
-	// it is over max bytes, and for a link: it is followed only if it names a
-	// plain file of the same folder (no "/", not "." or ".."), that is no link
-	// itself, is a regular file owned by root and not writable by group or
-	// other; any other link (absolute, leaving the folder, to a link, dangling)
-	// is ErrSymlink, and an untrusted target ErrUntrusted. The bytes are the
-	// target's.
-	ReadFile(dir, name string, max int) ([]byte, error)
+	// OpenDir opens a folder: ErrAbsent if there is none, ErrSymlink if the
+	// folder is itself a link.
+	OpenDir(dir string) (Folder, error)
+}
+
+// Folder is one opened folder: the names are listed from it and the files
+// read from it, so a folder replaced after the listing is not read in its
+// place. The folder must also still be what its path names before each file
+// is read and, for every folder, once after the last file is read (Check),
+// else the answer is ErrSymlink (it became a link) or ErrAbsent (it is gone
+// or is another folder), because polkitd, reading by path, would not see
+// what was listed. A change after that last check is a change after the scan.
+type Folder interface {
+	// Names lists the names: ErrTooLarge if there are more than MaxDirEntries.
+	Names() ([]string, error)
+	// ReadFile reads name in full: ErrAbsent, ErrNotRegular, ErrTooLarge if
+	// it is over max bytes, and ErrUntrusted if it is not owned by root or is
+	// writable by group or other. A link is followed only if it names a plain
+	// file of the same folder (no "/", not "." or ".."), that is no link
+	// itself and meets the same test; any other link (absolute, leaving the
+	// folder, to a link, dangling) is ErrSymlink. The bytes are the target's.
+	ReadFile(name string, max int) ([]byte, error)
+	// Check says the folder's path still names this folder: ErrSymlink if it
+	// became a link, ErrAbsent if it is gone or is another folder.
+	Check() error
+	Close() error
 }
 
 // MaxDirEntries bounds the names of one folder.

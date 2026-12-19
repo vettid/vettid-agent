@@ -54,7 +54,7 @@ const (
 	ReasonHTMLComment  Reason = "polkitscan:html_comment"   // Undecided: "<!--" or "-->" outside a string or comment
 	ReasonEncoding     Reason = "polkitscan:encoding"       // Undecided: not valid UTF-8 (the engine reads overlong forms as other characters), or a U+2028/9 in a string
 	ReasonGone         Reason = "polkitscan:gone"           // Undecided: a listed file gone before it was read (polkitd may still hold its rules)
-	ReasonUntrusted    Reason = "polkitscan:untrusted"      // Undecided: a link's target not owned by root, or writable by group or other
+	ReasonUntrusted    Reason = "polkitscan:untrusted"      // Undecided: a rules file (or a link's target) not owned by root, or writable by group or other
 	ReasonUnicode      Reason = "polkitscan:unicode"        // Undecided: a character outside ASCII outside a string or comment
 	ReasonUnknownToken Reason = "polkitscan:unknown_token"  // Undecided: a token not in the whitelist
 	ReasonUnknownCall  Reason = "polkitscan:unknown_call"   // Undecided: a call that is not a known polkit API
@@ -163,8 +163,19 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 			worst, why = v, r
 		}
 	}
+	var folders []Folder
+	defer func() {
+		for _, f := range folders {
+			f.Close()
+		}
+	}()
 	for _, d := range dirs {
-		names, err := src.ReadDir(d)
+		fol, err := src.OpenDir(d)
+		var names []string
+		if err == nil {
+			folders = append(folders, fol)
+			names, err = fol.Names()
+		}
 		switch {
 		case err == nil:
 		case isErr(err, ErrAbsent):
@@ -178,7 +189,7 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 		}
 		for _, n := range names {
 			if strings.HasSuffix(n, ".rules") {
-				files = append(files, ruleFile{d, n})
+				files = append(files, ruleFile{d, n, fol})
 			}
 		}
 		if len(files) > MaxFiles {
@@ -194,7 +205,7 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 	})
 	total := 0
 	for _, f := range files {
-		b, err := src.ReadFile(f.dir, f.name, MaxFileSize)
+		b, err := f.folder.ReadFile(f.name, MaxFileSize)
 		switch {
 		case err == nil:
 		case isErr(err, ErrAbsent):
@@ -225,13 +236,29 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 		}
 		note(v, r)
 	}
+	// every folder, those without a .rules name too, must still be what its
+	// path names: one swapped since the listing is not what polkitd reads
+	for _, f := range folders {
+		switch err := f.Check(); {
+		case err == nil:
+		case isErr(err, ErrSymlink):
+			note(Undecided, ReasonSymlink)
+		case isErr(err, ErrAbsent):
+			note(Undecided, ReasonGone)
+		default:
+			note(Undecided, ReasonRead)
+		}
+	}
 	if worst == None && listed != "" {
 		return None, listed
 	}
 	return worst, why
 }
 
-type ruleFile struct{ dir, name string }
+type ruleFile struct {
+	dir, name string
+	folder    Folder
+}
 
 func (v Verdict) String() string { return string(v) }
 

@@ -22,18 +22,22 @@ const TmpfilesDir = "/etc/tmpfiles.d"
 const PolicyCheckDir = "/run/vettid-policycheck"
 
 // The shared files of §2: the first install adds them, the last uninstall
-// removes them.
-//
-// The policy-check units (vettid-agent-polkitcheck.service and .path, and
-// vettid-policycheck-req.path, §2, §3.6) are not here: the part that builds
-// the policy-check oneshot adds them, the service with §3.6's
-// ReadWritePaths=/run/vettid-policycheck and the request watch together.
+// removes them. The policy-check units come with them (PolicyCheckServiceText,
+// PolicyCheckWatchText and PolicyCheckReqPathText below).
 const (
 	// CheckerSharedTmpfiles is the file with the parent /run/vettid-checker.
 	CheckerSharedTmpfiles = "vettid-checker.conf"
 	// PolicyCheckTmpfiles is the file with /run/vettid-policycheck and its
 	// folders.
 	PolicyCheckTmpfiles = "vettid-policycheck.conf"
+)
+
+// The shared policy-check units' names (AGENT-LINUX-RUNTIME §2, AGENT-LINUX-CHECKER
+// §2, §3.6).
+const (
+	PolicyCheckServiceUnit = "vettid-policycheck.service"
+	PolicyCheckPathUnit    = "vettid-policycheck.path"
+	PolicyCheckReqPathUnit = "vettid-policycheck-req.path"
 )
 
 // CheckerServiceUnit is the unit's name for pairing n's checker oneshot.
@@ -81,7 +85,7 @@ func CheckerServiceText(n string) string {
 // pathText is a path unit that starts its same-named oneshot when a folder
 // is not empty. No MakeDirectory= (§2); the trigger limit is written out,
 // not left to the default (§3.5).
-func pathText(description, dir string) string {
+func pathText(description, dir, unit string) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("[Unit]")
@@ -90,6 +94,9 @@ func pathText(description, dir string) string {
 	w("")
 	w("[Path]")
 	w("DirectoryNotEmpty=%s", dir)
+	if unit != "" {
+		w("Unit=%s", unit)
+	}
 	w("TriggerLimitIntervalSec=2s")
 	w("TriggerLimitBurst=200")
 	w("")
@@ -100,7 +107,120 @@ func pathText(description, dir string) string {
 
 // CheckerPathText is pairing n's request watch (§2, §3.5).
 func CheckerPathText(n string) string {
-	return pathText("VettID agent administrator check requests ("+n+")", checker.Dir(n)+"/req")
+	return pathText("VettID agent administrator check requests ("+n+")", checker.Dir(n)+"/req", "")
+}
+
+// PolicyCheckReqPathText is the helpers' request watch for the shared
+// policy check (§2, §3.6): its own path unit, not an entry of
+// vettid-policycheck.path, since a MakeDirectory= there would make
+// polkit's folders (§2); and it has none itself.
+func PolicyCheckReqPathText() string {
+	return pathText("VettID agent policy check requests", PolicyCheckDir+"/req", PolicyCheckServiceUnit)
+}
+
+// polkitBases are the folders polkitd reads, in the order it prefers them
+// (AGENT-LINUX-RUNTIME §2, "The policy check").
+var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/polkit-1", "/usr/share/polkit-1"}
+
+// PolicyCheckWatchText is vettid-policycheck.path (AGENT-LINUX-RUNTIME
+// §2): the policy check runs again when polkit's inputs change. PathChanged=
+// on the actions and rules.d folders and polkitd.conf under each of
+// polkit's folders, and on /etc/subgid and /etc/nsswitch.conf (the subgid
+// scan, §11.4). No MakeDirectory=: it would make every watched path that is
+// missing, which would change what polkitd reads (AGENT-LINUX-CHECKER §2). The
+// trigger limit is written out, as the other path units' is.
+//
+// Not watched yet: the allowed helper programs and the targets of linked
+// .policy files. Watching them needs the package check and the reading of
+// the action files, which a later part builds and adds here.
+func PolicyCheckWatchText() string {
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w("[Unit]")
+	w("Description=VettID agent policy check triggers")
+	w("")
+	w("[Path]")
+	for _, base := range polkitBases {
+		for _, e := range []string{"actions", "rules.d", "polkitd.conf"} {
+			w("PathChanged=%s/%s", base, e)
+		}
+	}
+	w("PathChanged=/etc/subgid")
+	w("PathChanged=/etc/nsswitch.conf")
+	w("TriggerLimitIntervalSec=2s")
+	w("TriggerLimitBurst=200")
+	w("")
+	w("[Install]")
+	w("WantedBy=paths.target")
+	return b.String()
+}
+
+// PolicyCheckServiceText is vettid-policycheck.service
+// (AGENT-LINUX-RUNTIME §2, AGENT-LINUX-CHECKER §3.6): root, a oneshot, started by its two path units and at boot.
+// It always exits 0 and has no start limit, since the request watch is a
+// second trigger and a limit hit would refuse every start (§3.6).
+//
+// The sandbox is what the part that empties the requests needs and no
+// more (chosen; not in the spec): the helper's options that apply, no
+// network, no system bus, and writing to /etc/vettid-agent and the
+// requests' folder only. The later parts that build the policy check loosen
+// what they need: the bus (and so AF_UNIX, the address families and the
+// bus's folders), the package databases and the capabilities for reading
+// polkit's folders.
+//
+// On systemd 255, ProtectKernelTunables=yes leaves /run writable under
+// ProtectSystem=strict (measured), and this service judges polkit's inputs,
+// among them /run/polkit-1/rules.d and /run/polkit-1/actions. So all of /run
+// is read only to it, with ReadWritePaths= making its own folder writable
+// (chosen; not in the spec). A path in ReadWritePaths= stays writable
+// whatever the order of the two lines.
+func PolicyCheckServiceText() string {
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w("[Unit]")
+	w("Description=VettID agent policy check")
+	w("After=nss-user-lookup.target sssd.service systemd-tmpfiles-setup.service")
+	w("StartLimitIntervalSec=0")
+	w("")
+	w("[Service]")
+	w("Type=oneshot")
+	w("ExecStart=%s policycheck", ProgramPath)
+	for _, l := range []string{
+		"UMask=0077",
+		"NoNewPrivileges=yes",
+		"RestrictSUIDSGID=yes",
+		"RestrictRealtime=yes",
+		"LockPersonality=yes",
+		"ProtectKernelTunables=yes",
+		"ProtectKernelModules=yes",
+		"ProtectKernelLogs=yes",
+		"ProtectClock=yes",
+		"ProtectHostname=yes",
+		"SystemCallFilter=~@mount @module @reboot @swap @raw-io @clock",
+		"SystemCallErrorNumber=EPERM",
+		"PrivateDevices=yes",
+		"KeyringMode=private",
+		"LimitCORE=1",
+		"PrivateTmp=yes",
+		"PrivateIPC=yes",
+		"PrivateNetwork=yes",
+		"RestrictAddressFamilies=none",
+		"SystemCallArchitectures=native",
+		"RestrictNamespaces=yes",
+		"ProtectControlGroups=yes",
+		"ProtectSystem=strict",
+		"ProtectHome=yes",
+		"ReadOnlyPaths=/run",
+		"ReadWritePaths=/etc/vettid-agent " + PolicyCheckDir,
+		"InaccessiblePaths=-/run/dbus -/run/systemd/private",
+		"CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
+	} {
+		w("%s", l)
+	}
+	w("")
+	w("[Install]")
+	w("WantedBy=multi-user.target")
+	return b.String()
 }
 
 // dLines are tmpfiles.d `d` lines for folders, root's and 0700.

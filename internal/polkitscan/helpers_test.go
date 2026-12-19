@@ -12,12 +12,13 @@ type memFile struct {
 
 // memSource is a Source in memory: dirs[dir][name].
 type memSource struct {
-	dirs   map[string]map[string]memFile
-	dirErr map[string]error
+	dirs     map[string]map[string]memFile
+	dirErr   map[string]error
+	checkErr map[string]error // what Check says of a folder, after its files are read
 }
 
 func newMem() *memSource {
-	return &memSource{dirs: map[string]map[string]memFile{}, dirErr: map[string]error{}}
+	return &memSource{dirs: map[string]map[string]memFile{}, dirErr: map[string]error{}, checkErr: map[string]error{}}
 }
 
 func (m *memSource) put(dir, name, text string) *memSource {
@@ -36,34 +37,46 @@ func (m *memSource) putErr(dir, name string, err error) *memSource {
 	return m
 }
 
-func (m *memSource) ReadDir(dir string) ([]string, error) {
+type memFolder struct {
+	m   *memSource
+	dir string
+}
+
+func (m *memSource) OpenDir(dir string) (Folder, error) {
 	if err := m.dirErr[dir]; err != nil {
 		return nil, err
 	}
-	d, ok := m.dirs[dir]
-	if !ok {
+	if _, ok := m.dirs[dir]; !ok {
 		return nil, ErrAbsent
 	}
+	return memFolder{m, dir}, nil
+}
+
+func (f memFolder) Names() ([]string, error) {
 	var names []string
-	for n := range d {
+	for n := range f.m.dirs[f.dir] {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	return names, nil
 }
 
-func (m *memSource) ReadFile(dir, name string, max int) ([]byte, error) {
-	f, ok := m.dirs[dir][name]
+func (f memFolder) Close() error { return nil }
+
+func (f memFolder) Check() error { return f.m.checkErr[f.dir] }
+
+func (f memFolder) ReadFile(name string, max int) ([]byte, error) {
+	fl, ok := f.m.dirs[f.dir][name]
 	if !ok {
 		return nil, ErrAbsent
 	}
-	if f.err != nil {
-		return nil, f.err
+	if fl.err != nil {
+		return nil, fl.err
 	}
-	if len(f.data) > max {
+	if len(fl.data) > max {
 		return nil, ErrTooLarge
 	}
-	return f.data, nil
+	return fl.data, nil
 }
 
 // rule wraps a body as one addRule.
