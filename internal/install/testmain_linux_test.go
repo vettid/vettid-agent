@@ -3,10 +3,11 @@
 package install
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -38,35 +39,47 @@ func TestMain(m *testing.M) {
 // did not. A file or folder a wrong success made is removed again.
 func probeSandbox() int {
 	bad := 0
-	ro := func(what, dir string, mk func() error, undo func()) {
-		if err := mk(); err == nil {
-			undo()
-			fmt.Printf("probe: %s: a write succeeded\n", what)
+	// Each probe file has a name of its own, made with O_EXCL, and only a
+	// file made here is removed: nothing that was there is touched.
+	try := func(dir string) (string, error) {
+		var r [8]byte
+		if _, err := rand.Read(r[:]); err != nil {
+			return "", err
+		}
+		p := dir + "/zz-probe-" + hex.EncodeToString(r[:])
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600)
+		if err != nil {
+			return p, err
+		}
+		f.Close()
+		return p, nil
+	}
+	for _, dir := range []string{"/run/systemd", "/run/polkit-1/rules.d", "/run/lock", "/run"} {
+		p, err := try(dir)
+		switch {
+		case err == nil:
+			os.Remove(p)
+			fmt.Printf("probe: %s: a write succeeded\n", dir)
 			bad = 1
-		} else if !errors.Is(err, unix.EROFS) {
-			fmt.Printf("probe: %s: %v, not EROFS\n", what, err)
+		case !errors.Is(err, unix.EROFS):
+			fmt.Printf("probe: %s: %v, not EROFS\n", dir, err)
 			bad = 1
-		} else {
-			fmt.Printf("probe: ro %s ok\n", what)
+		default:
+			fmt.Printf("probe: ro %s ok\n", dir)
 		}
 	}
-	file := func(p string) (func() error, func()) {
-		return func() error { return os.WriteFile(p, []byte("x"), 0o600) }, func() { os.Remove(p) }
-	}
-	for _, p := range []string{"/run/systemd/zz-probe", "/run/polkit-1/rules.d/zz-probe", "/run/lock/zz-probe", "/run/zz-probe"} {
-		mk, undo := file(p)
-		ro(strings.TrimSuffix(p, "/zz-probe"), "", mk, undo)
-	}
-	rw := func(what, p string) {
-		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
-			fmt.Printf("probe: %s: %v\n", what, err)
+	for _, dir := range []string{"/run/vettid-policycheck/tmp", "/etc/vettid-agent"} {
+		p, err := try(dir)
+		if err != nil {
+			fmt.Printf("probe: %s: %v\n", dir, err)
 			bad = 1
-			return
+			continue
 		}
 		os.Remove(p)
-		fmt.Printf("probe: rw %s ok\n", what)
+		if dir == "/run/vettid-policycheck/tmp" {
+			dir = "/run/vettid-policycheck"
+		}
+		fmt.Printf("probe: rw %s ok\n", dir)
 	}
-	rw("/run/vettid-policycheck", "/run/vettid-policycheck/tmp/zz-probe")
-	rw("/etc/vettid-agent", "/etc/vettid-agent/zz-probe")
 	return bad
 }

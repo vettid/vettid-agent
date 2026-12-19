@@ -19,6 +19,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1808,10 +1809,23 @@ func TestRootRunHelperRunIsReadOnlyUnderRun(t *testing.T) {
 	defer func() { <-done }()
 	var pid int
 	waitFor(t, "the helper", 20*time.Second, func() bool { pid = h.mainPID(); return pid != 0 })
-	via := func(p string) string { return fmt.Sprintf("/proc/%d/root%s", pid, p) }
+	// A probe file has a name of its own, made with O_EXCL, and only a file
+	// made here is removed.
+	try := func(dir string) (string, error) {
+		var r [8]byte
+		if _, err := rand.Read(r[:]); err != nil {
+			t.Fatal(err)
+		}
+		p := fmt.Sprintf("/proc/%d/root%s/vt-probe-%x", pid, dir, r)
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600)
+		if err != nil {
+			return p, err
+		}
+		f.Close()
+		return p, nil
+	}
 	for _, p := range []string{"/run/systemd", "/run/polkit-1/rules.d", "/run/lock", "/run"} {
-		f := via(p + "/vt-probe")
-		err := os.WriteFile(f, []byte("x"), 0o600)
+		f, err := try(p)
 		if err == nil {
 			os.Remove(f)
 			t.Errorf("a write under %s from inside the helper's unit succeeded", p)
@@ -1820,8 +1834,7 @@ func TestRootRunHelperRunIsReadOnlyUnderRun(t *testing.T) {
 		}
 	}
 	for _, p := range []string{checker.Dir(h.name), install.PolicyCheckDir} {
-		f := via(p + "/vt-probe")
-		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+		if f, err := try(p); err != nil {
 			t.Errorf("a write under %s from inside the helper's unit: %v", p, err)
 		} else {
 			os.Remove(f)
