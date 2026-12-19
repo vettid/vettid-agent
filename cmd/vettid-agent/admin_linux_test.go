@@ -901,3 +901,26 @@ func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
 		t.Errorf("kept %q", lr.checkerDetail)
 	}
 }
+
+// The message the helper sends crosses the real framing and then gives the
+// groups_differ text naming the process.
+func TestGroupsDifferTextAfterTheRealFraming(t *testing.T) {
+	sent := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
+	sent.Detail = "pid 4242 (sleep)"
+	b, err := runhelper.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := runhelper.Unmarshal(b[4:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lr := newAdminRuns()
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if !strings.Contains(got, "pid 4242 (sleep)") || !strings.Contains(got, "Sign out and in again") {
+		t.Errorf("%q", got)
+	}
+}

@@ -135,8 +135,9 @@ type Result struct {
 	NotChecked []string `json:"not_checked"`
 	Polkit     string   `json:"polkit"`
 	// Detail is the process a held-groups code is about (its pid and
-	// program, SafeDetail text), for the member's refusal text; absent for
-	// every other result. Not part of the code.
+	// program, SafeDetail text), for the member's refusal text: written for
+	// groups_differ and groups_proc, and kept by the helper only for
+	// groups_differ; absent for every other result. Not part of the code.
 	Detail string `json:"detail,omitempty"`
 }
 

@@ -88,7 +88,7 @@ func (m groupsMember) scan() string {
 }
 
 func (m groupsMember) scanDetail() (string, string) {
-	return NewProcGroups().Scan(context.Background(), m.uid)
+	return (&ProcGroups{}).Scan(context.Background(), m.uid)
 }
 
 // A member with a supplementary group a polkit rule can treat as an
@@ -165,7 +165,7 @@ func TestRootGroupsDatabaseCannotResolve(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
 	m.start(t, m.admin)
-	if got, _ := NewProcGroups().Scan(context.Background(), 54329); got != CodeGroupsDB {
+	if got, _ := (&ProcGroups{}).Scan(context.Background(), 54329); got != CodeGroupsDB {
 		t.Errorf("an uid the database does not know: %q", got)
 	}
 	// A database that has the account but no group file entry for the held
@@ -211,7 +211,7 @@ func TestRootPassWithTheGroupsScan(t *testing.T) {
 	e.rule("50-a.rules", "A")
 	e.settle()
 	e.cfg.Member = func() (uint32, error) { return m.uid, nil }
-	e.cfg.Groups = NewProcGroups()
+	e.cfg.Groups = &ProcGroups{}
 	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear, Polkit: "124"} })
 
 	m.start(t, m.admin)

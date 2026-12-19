@@ -49,9 +49,6 @@ type ProcGroups struct {
 	ManagerPID func(ctx context.Context, uid uint32) (int, error)
 }
 
-// NewProcGroups is the production scan.
-func NewProcGroups() *ProcGroups { return &ProcGroups{} }
-
 func (g *ProcGroups) proc() string {
 	if g.Proc == "" {
 		return "/proc"
@@ -175,7 +172,7 @@ func openAt(fd int, name string) (int, error) {
 	return unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 }
 
-// readNames lists a folder given by a descriptor and a name.
+// dirNames lists a folder given by a descriptor and a name.
 func dirNames(fd int, name string) ([]string, error) {
 	d, err := openAt(fd, name)
 	if err != nil {
@@ -493,11 +490,13 @@ type Status struct {
 
 // IsMember says whether the scan covers a process or thread: its effective
 // uid is the member's, or its real uid is the member's and its effective uid
-// is not root's. polkit judges a bus caller by its effective uid and a
-// unix-process subject by its /proc uid. A setuid-root program that kept the
-// member's real uid (sudo after it has authenticated, which also switches to
-// root's groups) is left out; one that is setuid to another account is not
-// (the lead's decision; §11.4 says all four uids).
+// is not root's. polkit judges a bus caller by its effective uid (a
+// unix-process subject by its /proc uid), so a process whose effective uid is
+// the member's is covered whatever its real one; and a process whose
+// effective uid is root's (sudo after it has authenticated, which also
+// switches to root's groups) can't ask polkit as the member. A program setuid
+// to another account is covered. AGENT-LINUX-RUNTIME §11.4 says all four uids
+// are the member's; this is chosen, not in the spec.
 func (s Status) IsMember(uid uint32) bool {
 	return s.Uids[1] == uid || (s.Uids[0] == uid && s.Uids[1] != 0)
 }

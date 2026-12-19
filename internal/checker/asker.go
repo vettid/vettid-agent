@@ -11,9 +11,11 @@ type Answer struct {
 	Reasons    []string
 	NotChecked []string
 	Polkit     string
-	// Detail names what a not-checked answer is about, for the member's
-	// text: the held-groups scan puts the process there (its pid and
-	// program). Always made by SafeDetail; empty for every other answer.
+	// Detail names the process a held-groups code is about (its pid and
+	// program), for the member's text. The scan gives it for groups_differ
+	// and groups_proc (where a process is the cause); it is written and
+	// logged for both, and the helper keeps it only for groups_differ.
+	// Always made by SafeDetail; empty for every other answer.
 	Detail string
 }
 
