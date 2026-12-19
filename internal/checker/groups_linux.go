@@ -689,6 +689,15 @@ func (sc *scanState) judge(pfd, tfd, pid, tid int, start uint64, who string) (st
 	}
 	ok, gid := sc.compare(st, first)
 	if ok {
+		if sc.subsetOK && sdPamShaped(st, first, pid, tid, sc.want) {
+			// The subset rule accepts the (sd-pam) child (no groups), but the
+			// helper's exact scan exempts it only by the manager this result
+			// names: read the manager here as the exemption would, so a clear
+			// answer names it. Its answer changes nothing here; a manager
+			// that can't be read is named by nothing, and the helper then
+			// refuses (chosen; not in the spec).
+			_, _, _ = sc.userManagerChild(st, tfd)
+		}
 		return "", ""
 	}
 	// The groups of a process outside the first user namespace that are
@@ -702,7 +711,7 @@ func (sc *scanState) judge(pfd, tfd, pid, tid int, start uint64, who string) (st
 	if gid != "" {
 		d += " gid " + gid
 	}
-	if first && tid == pid && st.Name == "(sd-pam)" && len(st.Groups) == 0 && subset(gidSet(st.Gids), sc.want) {
+	if sdPamShaped(st, first, pid, tid, sc.want) {
 		main, exempt, err := sc.userManagerChild(st, tfd)
 		if err != nil {
 			return CodeGroupsProc, named()
@@ -715,6 +724,13 @@ func (sc *scanState) judge(pfd, tfd, pid, tid int, start uint64, who string) (st
 		}
 	}
 	return CodeGroupsDiffer, d
+}
+
+// sdPamShaped says a thread has the user manager's "(sd-pam)" child's shape:
+// a process (not another of its threads) in the first user namespace, of that
+// name, with no supplementary groups and Gid values in the member's set.
+func sdPamShaped(st Status, first bool, pid, tid int, want map[uint32]bool) bool {
+	return first && tid == pid && st.Name == "(sd-pam)" && len(st.Groups) == 0 && subset(gidSet(st.Gids), want)
 }
 
 // child is the oldest process read of a parent: its pid and start time, and

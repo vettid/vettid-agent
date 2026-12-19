@@ -377,7 +377,7 @@ jobs:
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps|^TestRootResultMustBeRoots$|^TestRootDeviceInPlaceOfTheResult$|^TestRootStartCheck$|^TestRootHeldGroups' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
           for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove TestRunDirEndKeepsTheFolderAndTheReasons \
                    TestRootResultMustBeRoots TestRootDeviceInPlaceOfTheResult TestRootStartCheck \
-                   TestRootHeldGroupsManagerNamedByTheCheckerIsExempt TestRootHeldGroupsRestartedManagerIsNotAPass TestRootHeldGroupsReusedPidIsNotAPass TestRootHeldGroupsProductionHoldStillSaysPolicyCheck; do
+                   TestRootHeldGroupsManagerNamedByTheCheckerIsExempt TestRootHeldGroupsSubsetScanNamesTheManager TestRootHeldGroupsRestartedManagerIsNotAPass TestRootHeldGroupsReusedPidIsNotAPass TestRootHeldGroupsProductionHoldStillSaysPolicyCheck; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck|TestRootHeldGroups[A-Za-z]*) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi

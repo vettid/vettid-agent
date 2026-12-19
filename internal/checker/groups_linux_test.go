@@ -1428,6 +1428,32 @@ func TestScanManagerNamesWhatItRead(t *testing.T) {
 	}
 }
 
+// With the subset rule the (sd-pam) child is accepted as a subset, and the
+// scan still reads and names the manager, as the helper's exact scan needs it;
+// a manager that can't be read leaves the answer clean and names nothing.
+func TestScanSubsetStillNamesTheManager(t *testing.T) {
+	const m = 1000
+	const cg = "0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"
+	f := newFakeProc(t)
+	f.proc(20, statusText("systemd", 1, m, 1000, 1000, 4, 27))
+	f.write("20/cgroup", cg)
+	f.write("20/stat", "20 (systemd) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7777 0 0\n")
+	f.proc(21, statusText("(sd-pam)", 20, m, 1000))
+	f.write("21/task/21/cgroup", cg)
+	run := func(mgr func(context.Context, uint32) (int, error)) (string, Manager) {
+		g := &ProcGroups{Proc: f.root, ManagerPID: mgr, statOwner: f.statOwner, fstatOwner: f.fstatOwner,
+			DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+		code, _, got := g.ScanSubsetManager(context.Background(), 1000, true)
+		return code, got
+	}
+	if code, got := run(func(context.Context, uint32) (int, error) { return 20, nil }); code != "" || got != (Manager{PID: 20, Start: 7777}) {
+		t.Errorf("read: %q %+v", code, got)
+	}
+	if code, got := run(func(context.Context, uint32) (int, error) { return 0, errors.New("no bus") }); code != "" || got != (Manager{}) {
+		t.Errorf("an error: %q %+v", code, got)
+	}
+}
+
 // The exemption is for the process the manager's pid was read for: the parent
 // opened at judge time must have the start time read next to the pid, and a
 // start time the caller accepted (ManagerStart) must be that one. A pid that

@@ -221,6 +221,33 @@ func TestRootHeldGroupsReusedPidIsNotAPass(t *testing.T) {
 	if r := m.ext(t, pid, start, scanGroups); len(r.NotChecked) != 0 {
 		t.Errorf("control, the true pair: %+v", r)
 	}
+	// scanGroups itself hands the start time on: given the manager's own
+	// pid directly (not through managerFrom) with another start time, the
+	// scan's own comparison refuses the exemption.
+	own := func(context.Context, uint32) (int, error) { return pid, nil }
+	if code, _ := scanGroups(withScanLeft(context.Background(), admincheck.Overall), m.uid, own, start+1); code != checker.CodeGroupsDiffer {
+		t.Errorf("scanGroups with another start time: %q", code)
+	}
+	if code, d := scanGroups(withScanLeft(context.Background(), admincheck.Overall), m.uid, own, start); code != "" {
+		t.Errorf("scanGroups with the true start time: %q %s", code, d)
+	}
+}
+
+// The checker's scan with the subset rule on accepts the "(sd-pam)" child as
+// a subset and still names the user manager, so the helper's exact scan
+// exempts it: the member is clear at both.
+func TestRootHeldGroupsSubsetScanNamesTheManager(t *testing.T) {
+	m := newHeldMember(t)
+	pid, _ := m.manager(t)
+	// The pid as systemd gives it (the checker reads it over the bus).
+	mp := func(context.Context, uint32) (int, error) { return pid, nil }
+	code, d, mgr := (&checker.ProcGroups{ManagerPID: mp}).ScanSubsetManager(context.Background(), m.uid, true)
+	if code != "" || mgr.PID <= 1 || mgr.Start == 0 {
+		t.Fatalf("the checker's subset scan: %q %s %+v", code, d, mgr)
+	}
+	if r := m.ext(t, mgr.PID, mgr.Start, scanGroups); len(r.NotChecked) != 0 {
+		t.Errorf("the helper's scan with the manager the subset scan named: %+v", r)
+	}
 }
 
 // A member process holding a group the database does not give turns a clear
