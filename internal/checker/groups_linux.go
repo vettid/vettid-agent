@@ -817,9 +817,9 @@ const RunHelperUnitPrefix = "vettid-runhelper-"
 // Delegate=yes, so the helper moves itself into that leaf; the unit's own path
 // is accepted too, for the helper before it has moved), read from the
 // process's cgroup file through the scan's descriptor for that process, the
-// one its status is read through. A thread the member started can't be in a
-// system unit's cgroup and can't have root's real, effective and saved uids,
-// so the shape can't be forged. A process of a run has the member's uids (and
+// one its status is read through. Only root can place such a thread: a
+// thread the member started can't be in a system unit's cgroup and can't have
+// root's real, effective and saved uids, so the skip trusts root. A process of a run has the member's uids (and
 // a cgroup folder of its own), and a thread with the member's real, effective
 // or saved uid is judged whatever its cgroup. Such a probe is outside the
 // scan's scope, as the scan would otherwise judge a helper's own probe

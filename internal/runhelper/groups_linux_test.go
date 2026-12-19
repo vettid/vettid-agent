@@ -19,11 +19,13 @@ type scanSeen struct {
 	uid     uint32
 	deadl   time.Duration
 	manager int
+	start   uint64
 }
 
 func fakeScan(seen *scanSeen, code, detail string) groupScan {
-	return func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error), _ uint64) (string, string) {
+	return func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error), start uint64) (string, string) {
 		seen.calls++
+		seen.start = start
 		seen.uid = uid
 		if d, ok := ctx.Deadline(); ok {
 			seen.deadl = time.Until(d)
@@ -210,6 +212,11 @@ func TestManagerPIDNeedsTheStartTime(t *testing.T) {
 		withGroupScan(extOf(admincheck.ExternalResult{ManagerPID: self, ManagerStart: c.start}), 1001, fakeScan(&seen, "", ""))(ctx)
 		if seen.manager != c.want {
 			t.Errorf("%s: the scan was given %d, want %d", name, seen.manager, c.want)
+		}
+		// The scan is given the checker's start too, so the (sd-pam)
+		// exemption is bound to it when the scan judges.
+		if seen.start != c.start {
+			t.Errorf("%s: the scan was given start %d, want %d", name, seen.start, c.start)
 		}
 	}
 	// A result with no manager gives the scan none.
