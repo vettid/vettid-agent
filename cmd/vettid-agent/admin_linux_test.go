@@ -886,7 +886,7 @@ func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
 	lr.mu.Lock()
 	got = lr.notCheckedText()
 	lr.mu.Unlock()
-	if strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, "pid 1 (a??[31mb)") {
+	if strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, "pid 1 (a???31mb)") {
 		t.Errorf("%q", got)
 	}
 	lr.applyAdmin(adminMsgGen(3, runhelper.AdminNotChecked, checker.CodeGroupsDiffer))
