@@ -156,7 +156,7 @@ func TestPipeRoundTrip(t *testing.T) {
 	cfg.Service = me
 	ch := dialAsync(cfg)
 	c := s.accepted(t)
-	if c.Op != memberOp(t) || !c.Identity.Member {
+	if c.Op != memberOp(t) || !c.Identity.Member || c.Identity.User != me {
 		t.Fatalf("server saw op %q identity %+v", c.Op, c.Identity)
 	}
 	if err := c.Accept(); err != nil {

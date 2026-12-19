@@ -506,7 +506,7 @@ func TestRunPendingEncoding(t *testing.T) {
 		}
 		sc, isErr := s.toolCall(i+1, ToolRunWithSecret, runArgs)
 		want := map[string]any{"status": "pending", "request_id": "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", "waiting_for_approval": waiting,
-			"message": "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own: check its result with leash.check_status in this session. If this session ends first, the run does not start."}
+			"message": "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own, even if this session has ended: check its result with leash.check_status. If the connector's service stops first, the run does not start."}
 		if isErr || fmt.Sprint(sc) != fmt.Sprint(want) {
 			t.Errorf("waiting %v: %v"+"; want %v", waiting, sc, want)
 		}
