@@ -618,17 +618,18 @@ func TestScanRootUidThreads(t *testing.T) {
 		db     func(uint32) (uint32, []uint32, error)
 		want   string
 	}{
-		"exactly the member's set":                     {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), db, ""},
-		"exactly root's set":                           {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5"), db, ""},
-		"root's set, order and a repeat do not matter": {root("0\t0\t1000\t0", "0\t0\t0\t0", "5 0 5"), db, ""},
-		"a subset of the member's set":                 {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
-		"no supplementary group at all (empty set)":    {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", ""), db, CodeGroupsDiffer},
-		"a subset of root's set":                       {root("1000\t0\t0\t0", "0\t0\t0\t0", "0"), db, CodeGroupsDiffer},
-		"a group more than the member's set":           {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27 99"), db, CodeGroupsDiffer},
-		"a group more than root's set":                 {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4"), db, CodeGroupsDiffer},
-		"a mix of the two sets":                        {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4 27 1000"), db, CodeGroupsDiffer},
-		"the member's groups with root's gid":          {root("1000\t0\t0\t0", "0\t0\t0\t0", "1000 4 27"), db, CodeGroupsDiffer},
-		"root's groups with the member's gid":          {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "0 5"), db, CodeGroupsDiffer},
+		"exactly the member's set":                                               {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), db, ""},
+		"exactly root's set":                                                     {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5"), db, ""},
+		"root's set, order and a repeat do not matter":                           {root("0\t0\t1000\t0", "0\t0\t0\t0", "5 0 5"), db, ""},
+		"a subset of the member's set":                                           {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
+		"no supplementary group at all (empty set)":                              {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", ""), db, CodeGroupsDiffer},
+		"a subset of root's set":                                                 {root("1000\t0\t0\t0", "0\t0\t0\t0", "0"), db, CodeGroupsDiffer},
+		"a group more than the member's set":                                     {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27 99"), db, CodeGroupsDiffer},
+		"a group more than root's set":                                           {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4"), db, CodeGroupsDiffer},
+		"a mix of the two sets":                                                  {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4 27 1000"), db, CodeGroupsDiffer},
+		"root's groups with the member's gid (su - to root, its waiting parent)": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "0 5"), db, ""},
+		"the member's groups with gid 0":                                         {root("1000\t0\t0\t0", "0\t0\t0\t0", "1000 4 27"), db, ""},
+		"Gid fields in the union, one from each set":                             {root("1000\t0\t0\t0", "1000\t0\t5\t4", "0 5"), db, ""},
 		"root's set cannot be read: the scan is an error, as for the member's": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), func(u uint32) (uint32, []uint32, error) {
 			if u == 0 {
 				return 0, nil, errors.New("no root")
@@ -647,7 +648,14 @@ func TestScanRootUidThreads(t *testing.T) {
 		// "su - other" run by the member: the parent keeps the member's real
 		// uid and root's others, and holds the target's groups, so it is
 		// refused for as long as the session lasts (a known refusal).
-		"su for another account: the target's groups":             {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "2000 2001"), db, CodeGroupsDiffer},
+		"su for another account: the target's groups": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "2000 2001"), db, CodeGroupsDiffer},
+		// Root's uid in one position only, the others the member's, holding a
+		// strict subset that a non-root thread may hold outside the first
+		// user namespace's rule: still refused (each position is looked at).
+		"root's uid in the real position only":                    {root("0\t1000\t1000\t1000", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
+		"root's uid in the effective position only":               {root("1000\t0\t1000\t1000", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
+		"root's uid in the saved position only":                   {root("1000\t1000\t0\t1000", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
+		"root's uid in the fs position only":                      {root("1000\t1000\t1000\t0", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
 		"a non-root thread of the member's keeps the subset rule": {root("1000\t1000\t1000\t1000", "1000\t1000\t1000\t1000", "1000"), db, CodeGroupsDiffer},
 	} {
 		t.Run(name, func(t *testing.T) {

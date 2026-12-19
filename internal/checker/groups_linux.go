@@ -134,8 +134,9 @@ const hostPIDNamespace = "pid:[4026531836]"
 // Scan is the whole scan; "" says every process and thread of the member's
 // holds exactly the groups the database gives (or fewer, in a user namespace
 // of its own), and every one with a uid of root's among its four holds
-// exactly the member's database set or root's. When it says otherwise, detail names the process (its pid and
-// program) where one is the cause.
+// exactly the member's database set or root's as its groups. When it says
+// otherwise, detail names the process (its pid and program) where one is the
+// cause.
 func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string) {
 	db := g.DB
 	if db == nil {
@@ -617,12 +618,15 @@ func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string,
 		return "", ""
 	}
 	if st.hasRootUid() {
-		// A thread with a uid of root's among its four passes only if it
-		// holds exactly the member's database set or root's (the primary gid
-		// included, all four Gid values in the set), whatever its user
-		// namespace; no subset is accepted and the "(sd-pam)" exemption
-		// does not apply (chosen; not in the spec).
-		if ok, gid := sc.compare(st, true); !ok && !sc.rootExact(st) {
+		// A thread with a uid of root's among its four passes only if its
+		// Groups line is exactly the member's database set or root's and its
+		// Gid values are in the two sets together (see rootThreadOK),
+		// whatever its user namespace; no subset is accepted and the
+		// "(sd-pam)" exemption does not apply (chosen; not in the spec).
+		if !sc.rootThreadOK(st) {
+			// Name the first gid that is outside the member's set, as for
+			// any thread.
+			_, gid := sc.compare(st, true)
 			d := named()
 			if gid != "" {
 				d += " gid " + gid
@@ -747,11 +751,16 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 	return false, ""
 }
 
-// rootExact says the thread holds exactly root's database set: every Gid
-// value in it, and the Groups line equal to it.
-func (sc *scanState) rootExact(st Status) bool {
+// rootThreadOK judges a thread with a uid of root's among its four: its
+// Groups line must be exactly the member's database set or exactly root's,
+// and each of the four Gid values may be any gid of the two sets together.
+// The Gid values are free within the union because su ("su -" to root) calls
+// initgroups for the target before it forks its waiting parent, and only the
+// child changes the gids: the parent holds the member's primary gid in all
+// four Gid fields and root's groups (chosen; not in the spec).
+func (sc *scanState) rootThreadOK(st Status) bool {
 	for _, v := range st.Gids {
-		if !sc.rootWant[v] {
+		if !sc.want[v] && !sc.rootWant[v] {
 			return false
 		}
 	}
@@ -759,7 +768,7 @@ func (sc *scanState) rootExact(st Status) bool {
 	for _, v := range st.Groups {
 		groups[v] = true
 	}
-	return sameSet(groups, sc.rootWant)
+	return sameSet(groups, sc.want) || sameSet(groups, sc.rootWant)
 }
 
 func gidSet(l [4]uint32) map[uint32]bool {
@@ -936,14 +945,22 @@ type Status struct {
 // real uid and root's effective uid and still holds the caller's groups; a
 // thread that is the member's only by its saved or file-system uid can return
 // to it. Every such thread is judged; those with a uid of root's among their
-// four are held to the stricter rule of judge. This is wider than
+// four are held to the stricter rule of judge (rootThreadOK). This is wider than
 // AGENT-LINUX-RUNTIME §11.4 says (chosen; not in the spec).
 //
 // A known refusal (chosen; not in the spec): "su - other" run by the member,
 // for another non-root account, leaves a parent process with the member's
 // real uid and root's other uids that holds the target's groups for the
 // whole session; it is neither the member's set nor root's, so the scan says
-// "groups_differ" while that session lasts.
+// "groups_differ" while that session lasts. "su -" to root is not refused:
+// its waiting parent holds root's set. pkexec changes its credentials step by
+// step after the authorization, so a scan in that window refuses for a moment
+// and a retry clears it (chosen; not in the spec). The same goes for sudo
+// (PERM_RUNAS) and su for an instant: they pass through the member's Gid with
+// the target's Groups. When the target is root that is rootThreadOK's shape
+// (the Gid values may be any of the two sets together) and is not refused;
+// when the target is another account it is a momentary refusal that a retry
+// clears (chosen; not in the spec).
 func (s Status) IsMember(uid uint32) bool {
 	return slices.Contains(s.Uids[:], uid)
 }
