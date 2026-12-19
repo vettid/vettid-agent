@@ -1373,3 +1373,57 @@ func TestScanOpenedThenGoneByOwner(t *testing.T) {
 		}
 	}
 }
+
+// The scan says which user manager it read, with the start time of the
+// process at that pid: only when it read one, and only with a start time.
+func TestScanManagerNamesWhatItRead(t *testing.T) {
+	const m = 1000
+	const cg = "0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"
+	build := func(f *fakeProc) {
+		f.proc(20, statusText("systemd", 1, m, 1000, 1000, 4, 27))
+		f.write("20/cgroup", cg)
+		f.write("20/stat", "20 (sys (temd) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7777 0 0\n")
+		f.proc(21, statusText("(sd-pam)", 20, m, 1000))
+		f.write("21/task/21/cgroup", cg)
+	}
+	run := func(f *fakeProc, mgr func(context.Context, uint32) (int, error)) (string, Manager) {
+		g := &ProcGroups{Proc: f.root, ManagerPID: mgr,
+			DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+		code, _, got := g.ScanManager(context.Background(), 1000)
+		return code, got
+	}
+	ok := func(context.Context, uint32) (int, error) { return 20, nil }
+	f := newFakeProc(t)
+	build(f)
+	if code, got := run(f, ok); code != "" || got != (Manager{PID: 20, Start: 7777}) {
+		t.Errorf("read: %q %+v", code, got)
+	}
+	// No stat file for the manager: nothing is named, the exemption stands.
+	f = newFakeProc(t)
+	build(f)
+	os.Remove(filepath.Join(f.root, "20", "stat"))
+	if code, got := run(f, ok); code != "" || got != (Manager{}) {
+		t.Errorf("no start time: %q %+v", code, got)
+	}
+	// No (sd-pam) to judge: the manager was never read.
+	f = newFakeProc(t)
+	f.proc(20, statusText("systemd", 1, m, 1000, 1000, 4, 27))
+	f.write("20/stat", "20 (systemd) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 7777 0 0\n")
+	calls := 0
+	if code, got := run(f, func(context.Context, uint32) (int, error) { calls++; return 20, nil }); code != "" || got != (Manager{}) || calls != 0 {
+		t.Errorf("not read: %q %+v %d", code, got, calls)
+	}
+	// A manager that could not be read is named by nothing.
+	f = newFakeProc(t)
+	build(f)
+	if code, got := run(f, func(context.Context, uint32) (int, error) { return 0, errors.New("no bus") }); code != CodeGroupsProc || got != (Manager{}) {
+		t.Errorf("an error: %q %+v", code, got)
+	}
+	// A differing process still names the manager it read (the pass drops it).
+	f = newFakeProc(t)
+	build(f)
+	f.proc(30, statusText("x", 1, m, 1000, 1000, 99))
+	if code, got := run(f, ok); code != CodeGroupsDiffer {
+		t.Errorf("differing: %q %+v", code, got)
+	}
+}

@@ -252,7 +252,9 @@ func (c *checkerClient) accept(id, boot string, b []byte) (admincheck.ExternalRe
 	if len(r.Reasons) != 0 || len(r.NotChecked) != 0 {
 		return admincheck.ExternalResult{}, false
 	}
-	return admincheck.ExternalResult{}, true
+	// The user manager the checker read is kept for the helper's own scan of
+	// this request, from a clear result only (chosen; not in the spec).
+	return admincheck.ExternalResult{ManagerPID: r.ManagerPID, ManagerStart: r.ManagerStart}, true
 }
 
 // askKind is what a request is for: a run start (one per slot) or a proxy

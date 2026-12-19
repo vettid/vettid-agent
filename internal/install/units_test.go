@@ -91,7 +91,7 @@ func TestRunHelperUnitOptions(t *testing.T) {
 	if strings.Contains(s, "noswap") {
 		t.Error("noswap without the probe")
 	}
-	for _, bad := range []string{"RestrictAddressFamilies", "MemoryDenyWriteExecute", "RestrictNamespaces", "ProtectControlGroups", "ProtectProc", "PrivatePIDs", "AmbientCapabilities"} {
+	for _, bad := range []string{"RestrictAddressFamilies", "MemoryDenyWriteExecute", "RestrictNamespaces", "ProtectControlGroups", "ProtectProc", "ProcSubset", "PrivateUsers", "PrivatePIDs", "AmbientCapabilities"} {
 		if strings.Contains(s, bad) {
 			t.Errorf("the helper's unit has %s: runs inherit it", bad)
 		}

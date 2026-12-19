@@ -107,6 +107,12 @@ type ExternalResult struct {
 	// Detail is the process a not-checked code is about (its pid and
 	// program), already made safe; only the held-groups code has one.
 	Detail string
+	// ManagerPID and ManagerStart are the user manager the checker read
+	// while it scanned the groups the member holds, from a result the helper
+	// accepted for this request; the helper's own scan uses them for the
+	// "(sd-pam)" exemption and drops them. Zero for none. Merge ignores them.
+	ManagerPID   int
+	ManagerStart uint64
 }
 
 // Config is one check's inputs.

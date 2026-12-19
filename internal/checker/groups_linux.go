@@ -138,13 +138,22 @@ const hostPIDNamespace = "pid:[4026531836]"
 // otherwise, detail names the process (its pid and program) where one is the
 // cause.
 func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string) {
+	code, detail, _ = g.ScanManager(ctx, uid)
+	return code, detail
+}
+
+// ScanManager is Scan that also says which user manager it read over the
+// bus, if it read one: its MainPID and the start time of the process at that
+// pid, read right after (field 22 of its stat file). It is zero when the scan
+// never needed the manager, or could not read its start time.
+func (g *ProcGroups) ScanManager(ctx context.Context, uid uint32) (code, detail string, mgr Manager) {
 	db := g.DB
 	if db == nil {
 		db = DatabaseGroups
 	}
 	gid, list, err := db(uid)
 	if err != nil || len(list) == 0 {
-		return CodeGroupsDB, ""
+		return CodeGroupsDB, "", Manager{}
 	}
 	want := map[uint32]bool{gid: true}
 	for _, v := range list {
@@ -156,7 +165,7 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 	// spec).
 	rgid, rlist, err := db(0)
 	if err != nil || len(rlist) == 0 {
-		return CodeGroupsDB, ""
+		return CodeGroupsDB, "", Manager{}
 	}
 	rootWant := map[uint32]bool{rgid: true}
 	for _, v := range rlist {
@@ -167,22 +176,22 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 	// PID namespace (§11.5), and runs with the file-system ids the hidepid
 	// judgment below assumes (effective and file-system uid and gid 0).
 	if l, err := os.Readlink(proc + "/self/ns/pid"); err != nil || l != hostPIDNamespace {
-		return CodeGroupsProc, ""
+		return CodeGroupsProc, "", Manager{}
 	}
 	own, err := readBounded(proc+"/self/status", maxStatus)
 	if err != nil {
-		return CodeGroupsProc, ""
+		return CodeGroupsProc, "", Manager{}
 	}
 	ost, err := ParseStatus(own)
 	if err != nil || ost.NSpid != 1 || ost.Gids[1] != 0 || ost.Gids[3] != 0 || ost.Uids[1] != 0 || ost.Uids[3] != 0 {
-		return CodeGroupsProc, ""
+		return CodeGroupsProc, "", Manager{}
 	}
 	// The checker's own maps are the identity, or unmapped gids read as
 	// 65534 (§11.4).
 	for _, m := range []string{"uid_map", "gid_map"} {
 		b, err := readBounded(proc+"/self/"+m, 4<<10)
 		if err != nil || !IdentityMap(b) {
-			return CodeGroupsProc, ""
+			return CodeGroupsProc, "", Manager{}
 		}
 	}
 	mi := g.Mountinfo
@@ -194,11 +203,11 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 		mount = "/proc"
 	}
 	if b, err := readBounded(mi, 4<<20); err != nil || HidesProcesses(b, mount) != "" {
-		return CodeGroupsProc, ""
+		return CodeGroupsProc, "", Manager{}
 	}
 	rootFd, err := unix.Open(proc, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return CodeGroupsProc, ""
+		return CodeGroupsProc, "", Manager{}
 	}
 	defer unix.Close(rootFd)
 	sc := &scanState{g: g, ctx: ctx, uid: uid, primary: gid, want: want, rootWant: rootWant, rootFd: rootFd,
@@ -214,9 +223,10 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 	// thread added, an id reused, a name gone and not excused) is followed
 	// by another pass. A walk that never settles is the budget's end.
 	if code, detail := walkSettled(ctx, sc.round); code != "" {
-		return code, detail
+		return code, detail, sc.manager()
 	}
-	return sc.finish()
+	code, detail = sc.finish()
+	return code, detail, sc.manager()
 }
 
 // maxSeen bounds the threads a scan remembers (chosen; not in the spec): 1<<20
@@ -824,6 +834,28 @@ type scanState struct {
 	main      int
 	mainErr   error
 	read      bool
+	// mainStart is the start time of the process at main, read right after
+	// the pid, 0 when it could not be.
+	mainStart uint64
+}
+
+// manager is the user manager the scan read, if it read one with its start
+// time.
+func (sc *scanState) manager() Manager {
+	if !sc.read || sc.mainErr != nil || sc.mainStart == 0 {
+		return Manager{}
+	}
+	return Manager{PID: sc.main, Start: sc.mainStart}
+}
+
+// ProcStartTime is the start time (field 22 of /proc/<pid>/stat) of the
+// process with the pid, in the first PID namespace's /proc.
+func ProcStartTime(proc string, pid int) (uint64, error) {
+	b, err := readBounded(proc+"/"+strconv.Itoa(pid)+"/stat", 4<<10)
+	if err != nil {
+		return 0, err
+	}
+	return startTime(b)
 }
 
 func (sc *scanState) managerPID() (int, error) {
@@ -836,6 +868,13 @@ func (sc *scanState) managerPID() (int, error) {
 			sc.main, sc.mainErr = sc.g.ManagerPID(sc.ctx, sc.uid)
 			if sc.mainErr == nil && sc.main <= 1 {
 				sc.mainErr = errors.New("no main pid")
+			}
+			if sc.mainErr == nil {
+				// Read now, next to the pid: a start time that can't be
+				// read leaves the manager unrecorded, not guessed.
+				if st, err := ProcStartTime(sc.g.proc(), sc.main); err == nil {
+					sc.mainStart = st
+				}
 			}
 		}
 	}

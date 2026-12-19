@@ -139,7 +139,21 @@ type Result struct {
 	// groups_differ and groups_proc, and kept by the helper only for
 	// groups_differ; absent for every other result. Not part of the code.
 	Detail string `json:"detail,omitempty"`
+	// ManagerPID and ManagerStart are the member's user manager as the
+	// checker read it over the bus while it scanned the groups the member
+	// holds: the MainPID of user@<uid>.service, and that process's start
+	// time (field 22 of its stat file). The helper's own scan takes the
+	// "(sd-pam)" exemption from them (AGENT-LINUX-RUNTIME §11.3, §11.5), only
+	// while the process at that pid still has that start time. Written only
+	// when the checker read one, both or neither, never zero (chosen; not in
+	// the spec).
+	ManagerPID   int    `json:"manager_pid,omitempty"`
+	ManagerStart uint64 `json:"manager_start,omitempty"`
 }
+
+// MaxManagerPID is the highest pid a manager can have: PID_MAX_LIMIT - 1
+// (pid_max is at most 1<<22, and pids are below it).
+const MaxManagerPID = 1<<22 - 1
 
 // Marshal is the result's file content: empty lists are lists, never null.
 func (r Result) Marshal() ([]byte, error) {
@@ -171,6 +185,9 @@ func ParseResult(b []byte) (Result, error) {
 		NotChecked *[]string `json:"not_checked"`
 		Polkit     *string   `json:"polkit"`
 		Detail     *string   `json:"detail"`
+
+		ManagerPID   *int    `json:"manager_pid"`
+		ManagerStart *uint64 `json:"manager_start"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
@@ -194,6 +211,19 @@ func ParseResult(b []byte) (Result, error) {
 		Reasons: *raw.Reasons, NotChecked: *raw.NotChecked, Polkit: *raw.Polkit}
 	if raw.Detail != nil {
 		r.Detail = *raw.Detail
+	}
+	// The manager's pid and start time come together, or not at all, and
+	// are what a manager can have: more than PID 1, at most pid_max's
+	// ceiling, and a start time above zero. A zero written is not canonical
+	// (the encoder leaves it out), so it is refused here and again below.
+	if (raw.ManagerPID == nil) != (raw.ManagerStart == nil) {
+		return Result{}, ErrBadResult
+	}
+	if raw.ManagerPID != nil {
+		if *raw.ManagerPID <= 1 || *raw.ManagerPID > MaxManagerPID || *raw.ManagerStart == 0 {
+			return Result{}, ErrBadResult
+		}
+		r.ManagerPID, r.ManagerStart = *raw.ManagerPID, *raw.ManagerStart
 	}
 	// The checker's output is canonical, and Go's decoder is lenient (a
 	// duplicate key, a key in another case, a number in another form): so

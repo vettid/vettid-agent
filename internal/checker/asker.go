@@ -17,6 +17,10 @@ type Answer struct {
 	// logged for both, and the helper keeps it only for groups_differ.
 	// Always made by SafeDetail; empty for every other answer.
 	Detail string
+	// ManagerPID and ManagerStart are the user manager the scan read, when
+	// it read one (see Result).
+	ManagerPID   int
+	ManagerStart uint64
 }
 
 // Asker asks logind and polkitd about the member of the uid (§6); the
@@ -73,6 +77,21 @@ type StatePolkit interface {
 // ctx ends with the pass's budget.
 type GroupScan interface {
 	Scan(ctx context.Context, uid uint32) (code, detail string)
+}
+
+// Manager is the user manager a scan read: its MainPID over the bus, and the
+// start time of the process at that pid when it was read.
+type Manager struct {
+	PID   int
+	Start uint64
+}
+
+// ManagerScan is a GroupScan that also says which user manager it read. A
+// pass whose scan is one writes it into the result for the helper's own scan
+// (see Result.ManagerPID).
+type ManagerScan interface {
+	GroupScan
+	ScanManager(ctx context.Context, uid uint32) (code, detail string, m Manager)
 }
 
 // NoGroupScan is the pass with no scan wired in: it confirms nothing, so a
