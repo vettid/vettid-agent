@@ -813,6 +813,7 @@ func TestHiddenPathRefusalsTextAndNoWait(t *testing.T) {
 		runhelper.HiddenShown:   "Try again.",
 		runhelper.HiddenNewSock: "vettid-agent install --upgrade",
 		runhelper.HiddenFile:    "vettid-agent install --upgrade",
+		runhelper.HiddenNoFile:  "vettid-agent install --upgrade",
 		runhelper.HiddenWatch:   "Try again.",
 		runhelper.HiddenBudget:  "Try again.",
 		runhelper.HiddenNodes:   "Tell your administrator.",

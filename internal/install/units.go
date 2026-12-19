@@ -157,6 +157,20 @@ type HelperOptions struct {
 	// character, or the text is not made (HelperServiceText returns an
 	// error).
 	MemberHome string
+	// HiddenSockets are the Varlink sockets under /run/systemd that install
+	// judged and found to hide (AGENT-LINUX-CHECKER §8): each is made
+	// inaccessible, one InaccessiblePaths= line each, with the "-" so that a
+	// socket that is gone when the helper starts doesn't stop it. Each must
+	// be a clean absolute path with no space or control character, or the text
+	// is not made.
+	HiddenSockets []string
+}
+
+// unitPathOK says whether p can be written into a unit's path list as it is.
+func unitPathOK(p string) bool {
+	return path.IsAbs(p) && path.Clean(p) == p && p != "/" && !strings.ContainsFunc(p, func(r rune) bool {
+		return r <= ' ' || r == 0x7f || r == '%' || r == '$' || r == '\\' || r == '"' || r == '\''
+	})
 }
 
 // homeHidden says whether ProtectHome=yes already hides home.
@@ -178,11 +192,12 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	home := opt.MemberHome
-	if home != "" {
-		if !path.IsAbs(home) || path.Clean(home) != home || home == "/" || strings.ContainsFunc(home, func(r rune) bool {
-			return r <= ' ' || r == 0x7f || r == '%' || r == '$' || r == '\\' || r == '"' || r == '\''
-		}) {
-			return "", errors.New("the member's home folder can't be written into a unit")
+	if home != "" && !unitPathOK(home) {
+		return "", errors.New("the member's home folder can't be written into a unit")
+	}
+	for _, s := range opt.HiddenSockets {
+		if !unitPathOK(s) {
+			return "", errors.New("a socket to hide can't be written into a unit")
 		}
 	}
 	noswap := ""
@@ -250,6 +265,9 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	}
 	if home != "" && !homeHidden(home) {
 		w("InaccessiblePaths=-%s", home)
+	}
+	for _, s := range opt.HiddenSockets {
+		w("InaccessiblePaths=-%s", s)
 	}
 	w("CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL")
 	w("SyslogIdentifier=vettid-runhelper-%s", n)

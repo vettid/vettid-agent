@@ -5,6 +5,7 @@ package runhelper
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"os"
@@ -131,12 +132,16 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	}
 	// What the unit hides is checked from here on (AGENT-LINUX-CHECKER §8).
 	// varlink.json is read once: the unit's list was made from it. With no
-	// file the judging of sockets on neither list is off, to be made
-	// not_checked in the install part (install does not write the file yet); a
-	// file that is there and not usable refuses every run and proxy.
-	vf, vstate := ReadVarlinkFile(name)
-	if vstate == VarlinkBad {
+	// file the judging of sockets on neither list is off, unless the helper's
+	// unit is installed, where install always writes the file and its absence
+	// is "not checked"; a file that is there and not usable refuses every run
+	// and proxy.
+	vf, vstate := readVarlinkState(name)
+	switch vstate {
+	case VarlinkBad:
 		log.Warn("varlink.json is not usable", "code", HiddenFile)
+	case VarlinkMissing:
+		log.Warn("varlink.json is not there; install --upgrade writes it", "code", HiddenNoFile)
 	}
 	hc := HiddenConfig{File: vf, State: vstate, Log: log}
 	if hiddenTestConfig != nil {
@@ -239,6 +244,28 @@ func homeHidden(home string, eval func(string) (string, error)) []string {
 		out = append(out, r)
 	}
 	return out
+}
+
+// helperInstalled says whether install has written pairing n's helper unit:
+// its file is there, or can't be looked at (a doubt counts as installed). The
+// runtest build says no unless a test asks for it.
+var helperInstalled = realHelperInstalled
+
+func realHelperInstalled(n string) bool { return installedAt(ServiceUnitPath(n)) }
+
+func installedAt(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil || !errors.Is(err, fs.ErrNotExist)
+}
+
+// readVarlinkState reads pairing n's varlink.json and says what it found; no
+// file is VarlinkMissing where the unit is installed.
+func readVarlinkState(n string) (VarlinkFile, VarlinkState) {
+	vf, st := ReadVarlinkFile(n)
+	if st == VarlinkAbsent && helperInstalled(n) {
+		st = VarlinkMissing
+	}
+	return vf, st
 }
 
 // hiddenTestConfig is a seam of the runtest build: it changes the guard's

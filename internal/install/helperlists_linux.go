@@ -1,0 +1,94 @@
+//go:build linux
+
+package install
+
+// Writing the run helper's lists of Varlink sockets (AGENT-LINUX-CHECKER §8,
+// "install writes the lists"; AGENT-LINUX-RUNTIME §6, §8 on `install
+// --upgrade`): varlink.json, the sockets judged, the kept and the hidden, and
+// the helper unit's InaccessiblePaths= lines for the hidden ones, made from
+// the same judging. These are library functions for the Linux installer,
+// which does not call them yet. The caller holds the installer's lock.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runhelper"
+)
+
+// JudgeFunc judges the sockets under /run/systemd and gives the lists. A nil
+// one in WriteHelperLists is runhelper.JudgeVarlink on /run/systemd with the
+// helper's second for each socket.
+type JudgeFunc func() (runhelper.VarlinkFile, error)
+
+// WriteHelperLists judges the Varlink sockets, writes varlink.json to
+// /etc/vettid-agent/<n>/varlink.json (root, 0644, through a temporary file
+// and a rename) and writes pairing n's helper service unit with the hidden
+// sockets in its InaccessiblePaths=, then reloads systemd. `install` calls it
+// the first time and `install --upgrade` again, which rewrites both lists
+// from a new judging; the caller restarts the helper, whose lists are those
+// of its start.
+//
+// It writes nothing, and gives an error, when the sockets could not all be
+// judged (a walk that is not whole), when the file would not be one the helper
+// accepts, or when a hidden socket's path can't be written into a unit: a
+// list made from part of the folder, or one that leaves a socket out, would
+// be taken for the whole. opt.HiddenSockets is replaced by the judged ones.
+// The configuration folder must be there already; the installer makes and
+// checks it.
+//
+// The file is written before the unit. A stop between the two leaves a file
+// and a unit that disagree, and the helper then refuses runs rather than
+// allow one: a socket in the file but not hidden shows through its identity
+// check, one hidden but not in the file is a socket "on neither list" that
+// can't answer (§8).
+func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) error {
+	if !channel.ValidName(n) {
+		return errors.New("not a valid pairing name")
+	}
+	if judge == nil {
+		judge = func() (runhelper.VarlinkFile, error) {
+			return runhelper.JudgeVarlink(runhelper.VarlinkSystemd, nil, time.Second)
+		}
+	}
+	vf, err := judge()
+	if err != nil {
+		return fmt.Errorf("judging the sockets under %s: %w", runhelper.VarlinkSystemd, err)
+	}
+	b, err := vf.Marshal()
+	if err != nil {
+		return err
+	}
+	// Only bytes the helper accepts are written.
+	if _, err := runhelper.ParseVarlinkFile(b); err != nil {
+		return fmt.Errorf("the judged lists are not a varlink.json the helper accepts: %w", err)
+	}
+	opt.HiddenSockets = nil
+	for _, s := range vf.Hidden {
+		opt.HiddenSockets = append(opt.HiddenSockets, s.Path)
+	}
+	text, err := RunHelperServiceText(n, opt)
+	if err != nil {
+		return err
+	}
+	cfg := channel.ConfigDir(n)
+	if st, err := os.Stat(h.path(cfg)); err != nil || !st.IsDir() {
+		return fmt.Errorf("the configuration folder %s is not there", cfg)
+	}
+	if err := h.writeFile(cfg, runhelper.VarlinkFileName, string(b)); err != nil {
+		return fmt.Errorf("writing %s: %w", runhelper.VarlinkFileName, err)
+	}
+	if err := h.writeFile(UnitDir, RunHelperServiceUnit(n), text); err != nil {
+		return fmt.Errorf("writing %s: %w", RunHelperServiceUnit(n), err)
+	}
+	return h.run("systemctl", "daemon-reload")
+}
+
+// VarlinkFilePath is where WriteHelperLists puts the file, under h's root.
+func (h Host) VarlinkFilePath(n string) string {
+	return filepath.Join(h.path(channel.ConfigDir(n)), runhelper.VarlinkFileName)
+}

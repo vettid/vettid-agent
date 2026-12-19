@@ -38,6 +38,7 @@ const (
 	HiddenWatch   = "hidden:watch"        // the watches could not be kept whole
 	HiddenNodes   = "hidden:nodes"        // the empty nodes, or a hidden path, could not be read
 	HiddenFile    = "hidden:varlink_file" // varlink.json is there and is not usable
+	HiddenNoFile  = "hidden:varlink_none" // the unit is installed and varlink.json is not there
 	HiddenBudget  = "hidden:budget"       // a socket could not be judged in time
 )
 
@@ -73,7 +74,8 @@ type HiddenConfig struct {
 
 	// File is varlink.json as the helper read it at its start, and State
 	// what it found (VarlinkAbsent turns the judging of sockets on neither
-	// list off; the hidden list is then the two fixed paths).
+	// list off; the hidden list is then the two fixed paths; VarlinkMissing
+	// refuses as an absent file does on an installed unit).
 	File  VarlinkFile
 	State VarlinkState
 
@@ -305,13 +307,15 @@ func (g *HiddenGuard) recheckLocked(rearm bool, deadline time.Time) (code, fire 
 		}
 	}
 	// The judging of sockets on neither list is on only when varlink.json
-	// was read and is valid. With no file it is off, to be made not_checked
-	// in the install part (install does not write the file yet; until it
-	// does, every run would be refused); a file that is there and not usable
-	// refuses.
+	// was read and is valid. With no file on a computer where the unit is not
+	// installed (a test or a hand-made run) it is off; on an installed unit an
+	// absent file is not checked (VarlinkMissing), as is one that is there
+	// and not usable.
 	switch g.cfg.State {
 	case VarlinkBad:
 		soft = firstNonEmpty(soft, HiddenFile)
+	case VarlinkMissing:
+		soft = firstNonEmpty(soft, HiddenNoFile)
 	case VarlinkValid:
 		c, hid := g.judgeLocked(deadline)
 		if hid {

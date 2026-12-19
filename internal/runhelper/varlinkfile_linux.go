@@ -167,9 +167,10 @@ func listedPathOK(p string) bool {
 type VarlinkState int
 
 const (
-	VarlinkAbsent VarlinkState = iota // no file: judging is off
-	VarlinkValid                      // read and valid: judging is on
-	VarlinkBad                        // there, but invalid, unreadable, not root's, or open to writing
+	VarlinkAbsent  VarlinkState = iota // no file: judging is off
+	VarlinkValid                       // read and valid: judging is on
+	VarlinkBad                         // there, but invalid, unreadable, not root's, or open to writing
+	VarlinkMissing                     // no file, on a computer where install has written the unit: not checked
 )
 
 // ReadVarlinkFile reads pairing n's varlink.json as service.json is read

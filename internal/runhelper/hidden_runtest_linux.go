@@ -12,6 +12,8 @@ package runhelper
 //	              checks the helper makes itself find what shows through
 //	gate=<path>   a run waits, after the connector's go and before its last
 //	              check, by making <path>.at and waiting for <path>.go
+//	installed     the unit is taken for installed, as it is outside the tests:
+//	              an absent varlink.json refuses (the default is: not installed)
 //	failkill      writes to cgroup.freeze and cgroup.kill fail
 //	failpids      and so do the kill of each process through its pidfd and the
 //	              cleaner's kill of the runner's processes
@@ -31,6 +33,9 @@ import (
 )
 
 func init() {
+	// The root tests write their helper units where install does, so without
+	// the word "installed" the helper takes its unit for a test's.
+	helperInstalled = func(string) bool { return false }
 	v := os.Getenv("VETTID_TEST_HIDDEN")
 	if v == "" {
 		return
@@ -49,6 +54,8 @@ func init() {
 				c.Exempt = []string{}
 				c.File, c.State = VarlinkFile{V: 1}, VarlinkValid
 			}
+		case "installed":
+			helperInstalled = realHelperInstalled
 		case "noevents":
 			eventRelevant = func(uint32) bool { return false }
 		case "gate":
