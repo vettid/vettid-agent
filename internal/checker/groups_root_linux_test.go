@@ -20,7 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -616,33 +616,6 @@ func init() {
 	}
 }
 
-// spawnLoop starts programs one after the other until stop is closed, each
-// as the given account with these groups, each run to its end before the
-// next is started: a hopper that is never two processes at once. It gives a
-// function that stops it and waits, and the number of programs run.
-func spawnLoop(uid, gid uint32, groups []uint32, name string, env []string, args ...string) (stop func(), count *atomic.Int64) {
-	done := make(chan struct{})
-	quit := make(chan struct{})
-	count = new(atomic.Int64)
-	go func() {
-		defer close(done)
-		for {
-			select {
-			case <-quit:
-				return
-			default:
-			}
-			cmd := exec.Command(name, args...)
-			cmd.Env = env
-			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: gid, Groups: groups}}
-			if cmd.Run() == nil {
-				count.Add(1)
-			}
-		}
-	}()
-	return func() { close(quit); <-done }, count
-}
-
 // scanTimes runs the scan n times with a deadline each, over the account's
 // processes, and gives each result with how long it took.
 func (m groupsMember) scanTimes(n int, budget time.Duration) (codes []string, took []time.Duration) {
@@ -786,20 +759,13 @@ func TestRootGroupsSettlesOnABusyMachine(t *testing.T) {
 	startBallast(t, 1500)
 	for _, loops := range []int{0, 4, 16} {
 		var stops []func()
-		var counts []*atomic.Int64
 		for i := 0; i < loops; i++ {
-			stop, count := spawnLoop(65534, 65534, []uint32{65534}, "/bin/true", nil)
-			stops = append(stops, stop)
-			counts = append(counts, count)
+			stops = append(stops, shellLoop(t))
 		}
 		time.Sleep(300 * time.Millisecond)
 		codes, took := m.scanTimes(20, 20*time.Second)
-		var spawned int64
 		for _, stop := range stops {
 			stop()
-		}
-		for _, c := range counts {
-			spawned += c.Load()
 		}
 		clear, budget := 0, 0
 		for _, code := range codes {
@@ -811,7 +777,7 @@ func TestRootGroupsSettlesOnABusyMachine(t *testing.T) {
 			}
 		}
 		mean, worst := summarize(took)
-		t.Logf("%2d loops (%d programs run): 20 scans: %d clear, %d out of budget, mean %v, worst %v", loops, spawned, clear, budget, mean, worst)
+		t.Logf("%2d loops: 20 scans: %d clear, %d out of budget, mean %v, worst %v", loops, clear, budget, mean, worst)
 		if clear != 20 || worst > 10*time.Second {
 			t.Errorf("%d loops: %d of 20 clear, %d out of budget, worst %v", loops, clear, budget, worst)
 		}
@@ -835,4 +801,26 @@ func startBallast(t *testing.T, n int) {
 		<-done
 	})
 	time.Sleep(3 * time.Second)
+}
+
+// shellLoop runs /bin/true over and over as another account, as fast as a
+// shell forks it; the function it gives ends the loop (its process group).
+func shellLoop(t *testing.T) (stop func()) {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", "while :; do /bin/true; done")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{65534}}}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+		})
+	}
+	t.Cleanup(stop)
+	return stop
 }
