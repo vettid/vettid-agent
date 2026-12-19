@@ -11,6 +11,12 @@ type Answer struct {
 	Reasons    []string
 	NotChecked []string
 	Polkit     string
+	// Detail names the process a held-groups code is about (its pid and
+	// program), for the member's text. The scan gives it for groups_differ
+	// and groups_proc (where a process is the cause); it is written and
+	// logged for both, and the helper keeps it only for groups_differ.
+	// Always made by SafeDetail; empty for every other answer.
+	Detail string
 }
 
 // Asker asks logind and polkitd about the member of the uid (§6); the
@@ -55,3 +61,24 @@ const (
 type StatePolkit interface {
 	IdentityState() (pid int, start int64, st IdentityState)
 }
+
+// GroupScan is the scan of the groups the member holds (AGENT-LINUX-RUNTIME
+// §11.4 "Groups" and §11.5): every process of the member's, its held groups
+// against the group database's. The pass runs it after a clear answer and
+// before that answer is written.
+//
+// Scan gives "" when every process holds what the database gives, and
+// otherwise the code that says what could not be confirmed, and, when a
+// process is the cause, its pid and program in detail (SafeDetail text).
+// ctx ends with the pass's budget.
+type GroupScan interface {
+	Scan(ctx context.Context, uid uint32) (code, detail string)
+}
+
+// NoGroupScan is the pass with no scan wired in: it confirms nothing, so a
+// clear answer is held with CodeGroupsUnchecked. It is the default of Config,
+// so that no clear answer is given by a pass that was not given a scan.
+type NoGroupScan struct{}
+
+// Scan confirms nothing.
+func (NoGroupScan) Scan(context.Context, uint32) (string, string) { return CodeGroupsUnchecked, "" }

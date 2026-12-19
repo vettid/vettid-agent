@@ -371,7 +371,7 @@ func TestRootPassTiming(t *testing.T) {
 	var ds []time.Duration
 	for i := 0; i < 20; i++ {
 		d, r := run()
-		if !clearHeld(r) {
+		if !isClear(r) {
 			t.Fatalf("pass %d: %+v", i, r)
 		}
 		ds = append(ds, d)
@@ -705,10 +705,10 @@ func TestRootAskSeatSession(t *testing.T) {
 	}
 }
 
-// clearHeld says the pass's result is what a clear answer is until the groups
-// scan lands: not checked, with that one code.
-func clearHeld(r checker.Result) bool {
-	return r.Result == checker.ResultNotChecked && slices.Equal(r.NotChecked, []string{checker.CodeGroupsUnchecked}) && len(r.Reasons) == 0
+// isClear says the pass's result is clear (the scan of the groups the
+// member holds finds nothing in these tests, groupsClean).
+func isClear(r checker.Result) bool {
+	return r.Result == checker.ResultClear && len(r.NotChecked) == 0 && len(r.Reasons) == 0
 }
 
 type countAsker struct {
@@ -748,7 +748,7 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 	n, r := run(nil)
 	t.Logf("warm-up: %d asks %+v", n, r)
 	time.Sleep(2100 * time.Millisecond)
-	if n, r := run(nil); n != 1 || !clearHeld(r) {
+	if n, r := run(nil); n != 1 || !isClear(r) {
 		t.Fatalf("without a restart: %d asks, %+v", n, r)
 	}
 	restarted := false
@@ -762,7 +762,7 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 	if n < 2 {
 		t.Errorf("the pass was asked %d time: the restart did not discard the answers", n)
 	}
-	if !clearHeld(r) {
+	if !isClear(r) {
 		t.Errorf("%+v", r)
 	}
 }
@@ -892,5 +892,49 @@ func TestRootPassRuleGrantIsAdmin(t *testing.T) {
 	}
 	if r.Result == checker.ResultAdmin {
 		t.Errorf("still admin after the rule was removed: %+v", r)
+	}
+}
+
+// UserManagerPID is the MainPID of user@<uid>.service as the systemd manager
+// gives it, over the real bus; a member with no user manager, or one the
+// manager does not know, is an error, never a pid. The member lingers for the
+// test and does not afterwards.
+func TestRootUserManagerPID(t *testing.T) {
+	u := testMember(t)
+	uid, _ := strconv.ParseUint(u.Uid, 10, 32)
+	unit := "user@" + u.Uid + ".service"
+	_ = exec.Command("systemctl", "stop", unit).Run()
+	if pid, err := UserManagerPID(context.Background(), uint32(uid)); err == nil && pid > 1 {
+		// A manager that is not stopped by this (a session of the member's
+		// keeps it): the next checks still hold.
+		t.Logf("a user manager is running: %d", pid)
+	}
+	if out, err := exec.Command("loginctl", "enable-linger", u.Username).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("loginctl", "disable-linger", u.Username).Run() })
+	if out, err := exec.Command("systemctl", "start", unit).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	want := ""
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		out, _ := exec.Command("systemctl", "show", "-p", "MainPID", "--value", unit).Output()
+		if want = strings.TrimSpace(string(out)); want != "" && want != "0" {
+			break
+		}
+	}
+	got, err := UserManagerPID(context.Background(), uint32(uid))
+	if err != nil || strconv.Itoa(got) != want {
+		t.Errorf("%d %v, systemd says %q", got, err, want)
+	}
+	// An account the manager has no unit loaded for (a uid nothing uses).
+	if pid, err := UserManagerPID(context.Background(), 4294967290); err == nil {
+		t.Errorf("a pid %d for a user with no manager", pid)
+	}
+	// A context that has ended.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if pid, err := UserManagerPID(ctx, uint32(uid)); err == nil {
+		t.Errorf("a pid %d under an ended context", pid)
 	}
 }

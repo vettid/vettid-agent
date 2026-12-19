@@ -104,6 +104,9 @@ type External func(ctx context.Context) ExternalResult
 // ExternalResult is what External gives.
 type ExternalResult struct {
 	Admin, NotChecked, Reported []string
+	// Detail is the process a not-checked code is about (its pid and
+	// program), already made safe; only the held-groups code has one.
+	Detail string
 }
 
 // Config is one check's inputs.
@@ -478,6 +481,9 @@ func Merge(o Outcome, ex ExternalResult) Outcome {
 	}
 	m := c.Outcome()
 	m.Gen = o.Gen
+	if m.Result == OutNotChecked {
+		m.Detail = ex.Detail
+	}
 	return m
 }
 
