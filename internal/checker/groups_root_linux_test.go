@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -746,6 +747,12 @@ func TestRootGroupsHopperIsNeverClear(t *testing.T) {
 		if clear != 0 {
 			t.Errorf("%s: %d of 30 scans were clear", c.name, clear)
 		}
+		// Never clear is not enough (a scan that always ran out of its
+		// budget would be that): the hopper is read and judged by nearly every
+		// scan.
+		if differ < 25 {
+			t.Errorf("%s: only %d of 30 scans found the hopper", c.name, differ)
+		}
 	}
 }
 
@@ -781,6 +788,100 @@ func TestRootGroupsSettlesOnABusyMachine(t *testing.T) {
 		if clear != 20 || worst > 10*time.Second {
 			t.Errorf("%d loops: %d of 20 clear, %d out of budget, worst %v", loops, clear, budget, worst)
 		}
+	}
+}
+
+// A thread churner is this test binary re-exec'd: a few loops that start a
+// goroutine which locks its OS thread, waits a few milliseconds and ends,
+// which ends the thread, so the process's threads come and go all the time
+// (as a browser's or a JVM's do).
+func init() {
+	if stop := os.Getenv("VETTID_CHURN_STOP"); stop != "" {
+		for i := 0; i < 8; i++ {
+			go func() {
+				for {
+					if _, err := os.Stat(stop); err == nil {
+						os.Exit(0)
+					}
+					// Each thread lives a few milliseconds, long enough to
+					// be listed and read, and then ends.
+					go func() {
+						runtime.LockOSThread()
+						time.Sleep(3 * time.Millisecond)
+					}()
+					time.Sleep(time.Millisecond)
+				}
+			}()
+		}
+		select {}
+	}
+}
+
+// startChurner runs the thread churner as uid (root's when it is 0); it is
+// ended and reaped at the end of the test.
+func startChurner(t *testing.T, uid uint32) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "vtchurn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	self := filepath.Join(dir, "churn")
+	runCmd(t, "cp", os.Args[0], self)
+	if err := os.Chmod(self, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stop := filepath.Join(dir, "stop")
+	cmd := exec.Command(self)
+	cmd.Env = []string{"VETTID_CHURN_STOP=" + stop}
+	if uid != 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uid, Gid: uid, Groups: []uint32{uid}}}
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(stop, nil, 0o644)
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		os.RemoveAll(dir)
+	})
+	time.Sleep(500 * time.Millisecond)
+}
+
+// scanChurn scans 20 times with the member holding what it should, and
+// reports the codes and times.
+func (m groupsMember) scanChurn(t *testing.T, label string) (clear int) {
+	t.Helper()
+	m.start(t, m.gid, m.admin)
+	codes, took := m.scanTimes(20, 20*time.Second)
+	budget := 0
+	for _, code := range codes {
+		switch code {
+		case "":
+			clear++
+		case CodeBudget:
+			budget++
+		}
+	}
+	mean, worst := summarize(took)
+	t.Logf("%s: 20 scans: %d clear, %d out of budget, mean %v, worst %v", label, clear, budget, mean, worst)
+	return clear
+}
+
+// Another account's process that starts and ends threads all the time does
+// not keep the walk from settling: every scan is clear, and inside its
+// budget.
+func TestRootGroupsOtherAccountsThreadChurnSettles(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	startBallast(t, 1500)
+	startChurner(t, 65534)
+	if clear := m.scanChurn(t, "another account's thread churn"); clear != 20 {
+		t.Errorf("%d of 20 scans clear", clear)
 	}
 }
 
@@ -823,4 +924,15 @@ func shellLoop(t *testing.T) (stop func()) {
 	}
 	t.Cleanup(stop)
 	return stop
+}
+
+// The same with a process of root's that does it.
+func TestRootGroupsRootsThreadChurnSettles(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	startBallast(t, 1500)
+	startChurner(t, 0)
+	if clear := m.scanChurn(t, "root's thread churn"); clear != 20 {
+		t.Errorf("%d of 20 scans clear", clear)
+	}
 }

@@ -768,3 +768,83 @@ func TestNoPairingNameMakesASharedUnitName(t *testing.T) {
 		}
 	}
 }
+
+// The folder is opened after the rename to make it durable, and a failure to
+// open it is an error, with the replaced link still reported (the file is in
+// place by then).
+func TestWriteFileFolderOpenFailureIsAnError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any folder")
+	}
+	f := newFakeHost(t)
+	dir := f.path(UnitDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent", filepath.Join(dir, "x.service")); err != nil {
+		t.Fatal(err)
+	}
+	// Write and search, no read: the rename works, the folder can't be opened.
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	link, err := f.writeFile(UnitDir, "x.service", "text")
+	if err == nil {
+		t.Error("a folder that can't be opened is no error")
+	}
+	if !link {
+		t.Error("the replaced link is not reported")
+	}
+	_ = os.Chmod(dir, 0o755)
+	if b, _ := os.ReadFile(filepath.Join(dir, "x.service")); string(b) != "text" {
+		t.Errorf("the file: %q", b)
+	}
+}
+
+// A link replaced is reported even when a later step fails.
+func TestAddCheckerReportsLinksWhenALaterStepFails(t *testing.T) {
+	f := newFakeHost(t)
+	f.fail = "systemd-tmpfiles"
+	svc := f.path(UnitDir + "/" + CheckerServiceUnit("work"))
+	if err := os.MkdirAll(filepath.Dir(svc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", svc); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := AddChecker(f.Host, "work")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if want := []string{UnitDir + "/" + CheckerServiceUnit("work")}; !slices.Equal(replaced, want) {
+		t.Errorf("replaced %v, want %v", replaced, want)
+	}
+}
+
+// A link replaced by the write whose folder then can't be opened is reported
+// with the error.
+func TestAddCheckerReportsTheLinkOfAWriteThatFailsAfterTheRename(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any folder")
+	}
+	f := newFakeHost(t)
+	svc := f.path(UnitDir + "/" + CheckerServiceUnit("work"))
+	if err := os.MkdirAll(filepath.Dir(svc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", svc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(svc), 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(svc), 0o755) })
+	replaced, err := AddChecker(f.Host, "work")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if want := []string{UnitDir + "/" + CheckerServiceUnit("work")}; !slices.Equal(replaced, want) {
+		t.Errorf("replaced %v, want %v", replaced, want)
+	}
+}

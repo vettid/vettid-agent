@@ -101,13 +101,16 @@ func (h Host) writeFile(dir, name, text string) (wasLink bool, err error) {
 	}
 	ok = true
 	// The rename is made durable: a crash after it can't bring the old file
-	// back beside a newer one.
-	if df, err := os.Open(d); err == nil {
-		err = df.Sync()
-		df.Close()
-		if err != nil {
-			return wasLink, err
-		}
+	// back beside a newer one. The file is in place by now, so a failure here
+	// still says whether a link was replaced.
+	df, err := os.Open(d)
+	if err != nil {
+		return wasLink, err
+	}
+	err = df.Sync()
+	df.Close()
+	if err != nil {
+		return wasLink, err
 	}
 	return wasLink, nil
 }
@@ -142,11 +145,11 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		{UnitDir, PolicyCheckReqPathUnit, PolicyCheckReqPathText()},
 	} {
 		link, err := h.writeFile(f.dir, f.name, f.text)
-		if err != nil {
-			return replaced, fmt.Errorf("writing %s: %w", f.name, err)
-		}
 		if link {
 			replaced = append(replaced, filepath.Join(f.dir, f.name))
+		}
+		if err != nil {
+			return replaced, fmt.Errorf("writing %s: %w", f.name, err)
 		}
 	}
 	// The shared file first: the parent of the pairing's folders.
