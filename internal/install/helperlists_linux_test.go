@@ -134,8 +134,9 @@ func TestWriteHelperListsRefusesAPartialJudging(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, j := range map[string]JudgeFunc{
-		"an error":    func() (runhelper.VarlinkFile, error) { return runhelper.VarlinkFile{}, errors.New("not whole") },
-		"a deep walk": func() (runhelper.VarlinkFile, error) { return runhelper.JudgeVarlink(deep, nil, 0) },
+		"an error":             func() (runhelper.VarlinkFile, error) { return runhelper.VarlinkFile{}, errors.New("not whole") },
+		"an error with a list": func() (runhelper.VarlinkFile, error) { return listsFile(), errors.New("not whole") },
+		"a deep walk":          func() (runhelper.VarlinkFile, error) { return runhelper.JudgeVarlink(deep, nil, 0) },
 	} {
 		if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, j); err == nil {
 			t.Errorf("%s: no error", name)
