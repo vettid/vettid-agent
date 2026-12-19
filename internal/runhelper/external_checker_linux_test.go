@@ -723,7 +723,7 @@ func (clearAsker) Ask(context.Context, uint32) checker.Answer {
 
 type scanResult string
 
-func (s scanResult) Scan(context.Context, uint32) string { return string(s) }
+func (s scanResult) Scan(context.Context, uint32) (string, string) { return string(s), "pid 7 (sleep)" }
 
 // With the checker's hold lifted (a pass with a scan of the groups the
 // member holds), a clear pass is clear at the checker and the helper reads it
@@ -765,7 +765,14 @@ func TestAClearPassIsClearAtTheCheckerAndStillHeldAtTheHelper(t *testing.T) {
 		t.Errorf("%+v", out)
 	}
 	pass(scanResult(checker.CodeGroupsDiffer))
-	if r := holdPolicyCheck(e.client.External)(context.Background()); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
+	// The process named by the scan reaches the helper's answer and the
+	// merged outcome the helper sends to the connector.
+	r = holdPolicyCheck(e.client.External)(context.Background())
+	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (sleep)" {
 		t.Errorf("a pass whose scan found a difference: %+v", r)
+	}
+	if out := admincheck.Merge(AdminResult{Result: AdminClear}, r); out.Result != AdminNotChecked || out.Detail != "pid 7 (sleep)" ||
+		!slices.Equal(out.Reasons, []string{checker.CodeGroupsDiffer}) {
+		t.Errorf("%+v", out)
 	}
 }

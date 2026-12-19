@@ -894,3 +894,47 @@ func TestRootPassRuleGrantIsAdmin(t *testing.T) {
 		t.Errorf("still admin after the rule was removed: %+v", r)
 	}
 }
+
+// UserManagerPID is the MainPID of user@<uid>.service as the systemd manager
+// gives it, over the real bus; a member with no user manager, or one the
+// manager does not know, is an error, never a pid. The member lingers for the
+// test and does not afterwards.
+func TestRootUserManagerPID(t *testing.T) {
+	u := testMember(t)
+	uid, _ := strconv.ParseUint(u.Uid, 10, 32)
+	unit := "user@" + u.Uid + ".service"
+	_ = exec.Command("systemctl", "stop", unit).Run()
+	if pid, err := UserManagerPID(context.Background(), uint32(uid)); err == nil && pid > 1 {
+		// A manager that is not stopped by this (a session of the member's
+		// keeps it): the next checks still hold.
+		t.Logf("a user manager is running: %d", pid)
+	}
+	if out, err := exec.Command("loginctl", "enable-linger", u.Username).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("loginctl", "disable-linger", u.Username).Run() })
+	if out, err := exec.Command("systemctl", "start", unit).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	want := ""
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		out, _ := exec.Command("systemctl", "show", "-p", "MainPID", "--value", unit).Output()
+		if want = strings.TrimSpace(string(out)); want != "" && want != "0" {
+			break
+		}
+	}
+	got, err := UserManagerPID(context.Background(), uint32(uid))
+	if err != nil || strconv.Itoa(got) != want {
+		t.Errorf("%d %v, systemd says %q", got, err, want)
+	}
+	// An account the manager has no unit loaded for (a uid nothing uses).
+	if pid, err := UserManagerPID(context.Background(), 4294967290); err == nil {
+		t.Errorf("a pid %d for a user with no manager", pid)
+	}
+	// A context that has ended.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if pid, err := UserManagerPID(ctx, uint32(uid)); err == nil {
+		t.Errorf("a pid %d under an ended context", pid)
+	}
+}

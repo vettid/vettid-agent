@@ -187,4 +187,4 @@ func rootEnv(t *testing.T) *env {
 // tests of its own (internal/checker).
 type groupsClean struct{}
 
-func (groupsClean) Scan(context.Context, uint32) string { return "" }
+func (groupsClean) Scan(context.Context, uint32) (string, string) { return "", "" }

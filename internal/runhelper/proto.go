@@ -120,6 +120,10 @@ type Message struct {
 	Result   string   `json:"result,omitempty"`
 	Reasons  []string `json:"reasons,omitempty"`
 	Reported []string `json:"reported,omitempty"`
+	// Detail goes with an `admin` result that is not checked for the
+	// checker's held-groups code: the process (pid and program), made safe
+	// (chosen; not in the spec).
+	Detail string `json:"detail,omitempty"`
 
 	// Code is a number for `exited` and a word for `error`.
 	Code   json.RawMessage `json:"code,omitempty"`

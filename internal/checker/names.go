@@ -134,6 +134,10 @@ type Result struct {
 	Reasons    []string `json:"reasons"`
 	NotChecked []string `json:"not_checked"`
 	Polkit     string   `json:"polkit"`
+	// Detail is the process a held-groups code is about (its pid and
+	// program, SafeDetail text), for the member's refusal text; absent for
+	// every other result. Not part of the code.
+	Detail string `json:"detail,omitempty"`
 }
 
 // Marshal is the result's file content: empty lists are lists, never null.
@@ -165,6 +169,7 @@ func ParseResult(b []byte) (Result, error) {
 		Reasons    *[]string `json:"reasons"`
 		NotChecked *[]string `json:"not_checked"`
 		Polkit     *string   `json:"polkit"`
+		Detail     *string   `json:"detail"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
@@ -186,6 +191,9 @@ func ParseResult(b []byte) (Result, error) {
 	}
 	r := Result{V: 1, ID: *raw.ID, UID: *raw.UID, Boot: *raw.Boot, Made: *raw.Made, Result: *raw.Result,
 		Reasons: *raw.Reasons, NotChecked: *raw.NotChecked, Polkit: *raw.Polkit}
+	if raw.Detail != nil {
+		r.Detail = *raw.Detail
+	}
 	// The checker's output is canonical, and Go's decoder is lenient (a
 	// duplicate key, a key in another case, a number in another form): so
 	// what is read must encode to exactly the bytes read, or it is refused,
@@ -272,4 +280,26 @@ func (r Record) Loaded(now int64, startedAfter bool) (loaded bool, wait int64) {
 		return false, left
 	}
 	return true, 0
+}
+
+// MaxDetail bounds a result's detail.
+const MaxDetail = 96
+
+// SafeDetail makes s safe to carry in a result and a refusal text: only
+// letters, digits, space and ._()-:/ , every other byte a "?", at most
+// MaxDetail bytes. A program's name comes from the member's own process, so
+// it is never taken as it is.
+func SafeDetail(s string) string {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s) && len(b) < MaxDetail; i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == ' ', c == '.', c == '_', c == '(', c == ')', c == '-', c == ':', c == '/':
+			b = append(b, c)
+		default:
+			b = append(b, '?')
+		}
+	}
+	return string(b)
 }

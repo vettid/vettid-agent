@@ -474,3 +474,41 @@ func decodeActions(body []any) (map[string]admincheck.Action, error) {
 	}
 	return out, nil
 }
+
+// UserManagerPID is the MainPID of user@<uid>.service, read from the systemd
+// manager over the system bus on a connection of its own (the unit is looked
+// up, never started). Any failure, a unit that is not loaded, or a pid that
+// is not above 1, is an error.
+func UserManagerPID(ctx context.Context, uid uint32) (int, error) {
+	bus, err := OpenSystemBus(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer bus.Close()
+	b, ok := bus.(*dbusBus)
+	if !ok {
+		return 0, ErrBadReply
+	}
+	const sd = "org.freedesktop.systemd1"
+	body, err := b.call(ctx, sd, "/org/freedesktop/systemd1", sd+".Manager.GetUnit", dbus.FlagNoAutoStart,
+		"user@"+strconv.FormatUint(uint64(uid), 10)+".service")
+	if err != nil {
+		return 0, err
+	}
+	if len(body) != 1 {
+		return 0, ErrBadReply
+	}
+	p, ok := body[0].(dbus.ObjectPath)
+	if !ok || !strings.HasPrefix(string(p), "/org/freedesktop/systemd1/unit/") || !p.IsValid() {
+		return 0, ErrBadReply
+	}
+	body, err = b.call(ctx, sd, string(p), propsGet, dbus.FlagNoAutoStart, sd+".Service", "MainPID")
+	if err != nil {
+		return 0, err
+	}
+	pid, err := decodeUint32Prop(body)
+	if err != nil || pid <= 1 || pid > 1<<22 {
+		return 0, ErrBadReply
+	}
+	return int(pid), nil
+}

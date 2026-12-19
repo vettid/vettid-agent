@@ -11,11 +11,15 @@ package checker
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -79,6 +83,11 @@ func (m groupsMember) start(t *testing.T, groups ...uint32) *os.Process {
 }
 
 func (m groupsMember) scan() string {
+	code, _ := m.scanDetail()
+	return code
+}
+
+func (m groupsMember) scanDetail() (string, string) {
 	return NewProcGroups().Scan(context.Background(), m.uid)
 }
 
@@ -156,7 +165,7 @@ func TestRootGroupsDatabaseCannotResolve(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
 	m.start(t, m.admin)
-	if got := NewProcGroups().Scan(context.Background(), 54329); got != CodeGroupsDB {
+	if got, _ := NewProcGroups().Scan(context.Background(), 54329); got != CodeGroupsDB {
 		t.Errorf("an uid the database does not know: %q", got)
 	}
 	// A database that has the account but no group file entry for the held
@@ -247,4 +256,142 @@ func TestRootGroupsRealProcIsNotHidden(t *testing.T) {
 	if why := HidesProcesses(b, "/proc"); why != "" {
 		t.Errorf("/proc hides processes from root: %s", why)
 	}
+}
+
+// memberStatuses is every process or thread of the machine whose real or
+// effective uid is the member's, with its Uid, Gid and Groups lines: what a
+// failing scan is explained by.
+func memberStatuses(uid uint32) string {
+	var out strings.Builder
+	ents, _ := os.ReadDir("/proc")
+	for _, e := range ents {
+		if _, ok := pidName(e.Name()); !ok {
+			continue
+		}
+		tasks, _ := os.ReadDir("/proc/" + e.Name() + "/task")
+		for _, tk := range tasks {
+			b, err := os.ReadFile("/proc/" + e.Name() + "/task/" + tk.Name() + "/status")
+			if err != nil {
+				continue
+			}
+			st, err := ParseStatus(b)
+			if err != nil || !st.IsMember(uid) {
+				continue
+			}
+			fmt.Fprintf(&out, "pid %s task %s %s: Uid %v Gid %v Groups %v\n", e.Name(), tk.Name(), st.Name, st.Uids, st.Gids, st.Groups)
+		}
+	}
+	return out.String()
+}
+
+func systemctlShow(t *testing.T, prop, unit string) string {
+	t.Helper()
+	out, err := exec.Command("systemctl", "show", "-p", prop, "--value", unit).Output()
+	if err != nil {
+		t.Fatalf("systemctl show %s %s: %v", prop, unit, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// The real "(sd-pam)" child of the member's user manager holds no groups at
+// all: it is exempt only when its parent is the MainPID of
+// user@<uid>.service as the systemd manager gives it, and with no way to read
+// that pid, or another pid, it is not.
+func TestRootGroupsRealSdPamIsExempt(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	unit := "user@" + strconv.Itoa(int(m.uid)) + ".service"
+	runCmd(t, "loginctl", "enable-linger", "vtgmem")
+	t.Cleanup(func() {
+		_ = exec.Command("loginctl", "disable-linger", "vtgmem").Run()
+		_ = exec.Command("systemctl", "stop", unit).Run()
+	})
+	runCmd(t, "systemctl", "start", unit)
+	var main int
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		main, _ = strconv.Atoi(systemctlShow(t, "MainPID", unit))
+		if main > 1 && strings.Contains(memberStatuses(m.uid), "(sd-pam)") {
+			break
+		}
+	}
+	if main <= 1 || !strings.Contains(memberStatuses(m.uid), "(sd-pam)") {
+		t.Fatalf("no user manager with its (sd-pam) child (main pid %d):\n%s", main, memberStatuses(m.uid))
+	}
+	scan := func(mgr func(context.Context, uint32) (int, error)) (string, string) {
+		return (&ProcGroups{ManagerPID: mgr}).Scan(context.Background(), m.uid)
+	}
+	if code, d := scan(func(context.Context, uint32) (int, error) { return main, nil }); code != "" {
+		t.Errorf("the MainPID as systemd gives it: %s (%s)\n%s", code, d, memberStatuses(m.uid))
+	}
+	if code, _ := scan(func(context.Context, uint32) (int, error) { return main + 1, nil }); code != CodeGroupsDiffer {
+		t.Errorf("another pid: %q", code)
+	}
+	if code, _ := scan(func(context.Context, uint32) (int, error) { return 0, errors.New("not read") }); code != CodeGroupsProc {
+		t.Errorf("a pid that could not be read: %q", code)
+	}
+	if code, _ := scan(nil); code != CodeGroupsProc {
+		t.Errorf("no way to read it: %q", code)
+	}
+}
+
+// What a member can do to fake the exemption: a process of the member's with
+// no groups at all can't be made in the first user namespace (dropping groups
+// needs CAP_SETGID), a process in a session scope can't be moved into the
+// user manager's init.scope (the common ancestor of the two is not the
+// member's), and one named "(sd-pam)" that does hold the member's groups is
+// not a difference at all, whatever its parent. The scan finds nothing to
+// forgive in any of them, and the real "(sd-pam)" still stands.
+func TestRootGroupsSdPamCannotBeFakedByTheMember(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	unit := "user@" + strconv.Itoa(int(m.uid)) + ".service"
+	runCmd(t, "loginctl", "enable-linger", "vtgmem")
+	t.Cleanup(func() {
+		_ = exec.Command("loginctl", "disable-linger", "vtgmem").Run()
+		_ = exec.Command("systemctl", "stop", unit).Run()
+	})
+	runCmd(t, "systemctl", "start", unit)
+	var main int
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		main, _ = strconv.Atoi(systemctlShow(t, "MainPID", unit))
+		if main > 1 {
+			break
+		}
+	}
+	asMember := func(script string) ([]byte, error) {
+		cmd := exec.Command("sh", "-c", script)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.admin}}}
+		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+		return cmd.CombinedOutput()
+	}
+	// 1. No groups: the member can't drop them.
+	if out, err := asMember("setpriv --clear-groups sleep 1"); err == nil {
+		t.Errorf("the member dropped its groups: %s", out)
+	}
+	// 2. Moving into the user manager's init.scope from outside it.
+	scope := "/sys/fs/cgroup/user.slice/user-" + strconv.Itoa(int(m.uid)) + ".slice/" + unit + "/init.scope/cgroup.procs"
+	if out, err := asMember("echo $$ > " + scope); err == nil {
+		t.Errorf("the member moved itself into init.scope: %s", out)
+	}
+	// 3. A copy of sleep named "(sd-pam)", a double fork so its parent is not
+	// the shell: it holds the member's groups, so it is no difference.
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sleep, _ := exec.LookPath("sleep")
+	copyTo := filepath.Join(dir, "(sd-pam)")
+	runCmd(t, "cp", sleep, copyTo)
+	if out, err := asMember("(setsid '" + copyTo + "' 120 >/dev/null 2>&1 &) ; sleep 0.3"); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("pkill", "-f", copyTo).Run() })
+	st := memberStatuses(m.uid)
+	if !strings.Contains(st, "(sd-pam)") {
+		t.Fatalf("no faked process:\n%s", st)
+	}
+	if code, d := (&ProcGroups{ManagerPID: func(context.Context, uint32) (int, error) { return main, nil }}).Scan(context.Background(), m.uid); code != "" {
+		t.Errorf("%s (%s)\n%s", code, d, st)
+	}
+	t.Logf("processes:\n%s", st)
 }

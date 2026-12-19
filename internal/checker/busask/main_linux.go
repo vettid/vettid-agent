@@ -38,7 +38,8 @@ func Main(name string, stderr io.Writer) int {
 		Member: member,
 		Inputs: checker.DefaultInputs(),
 		Asker:  asker,
-		Groups: checker.NewProcGroups(),
+		Groups: &checker.ProcGroups{ManagerPID: UserManagerPID},
+		Logf:   func(f string, a ...any) { fmt.Fprintf(stderr, f+"\n", a...) },
 		Polkit: asker,
 	})
 	return 0

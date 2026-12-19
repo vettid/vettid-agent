@@ -11,6 +11,10 @@ type Answer struct {
 	Reasons    []string
 	NotChecked []string
 	Polkit     string
+	// Detail names what a not-checked answer is about, for the member's
+	// text: the held-groups scan puts the process there (its pid and
+	// program). Always made by SafeDetail; empty for every other answer.
+	Detail string
 }
 
 // Asker asks logind and polkitd about the member of the uid (§6); the
@@ -62,10 +66,11 @@ type StatePolkit interface {
 // before that answer is written.
 //
 // Scan gives "" when every process holds what the database gives, and
-// otherwise the code that says what could not be confirmed. ctx ends with
-// the pass's budget.
+// otherwise the code that says what could not be confirmed, and, when a
+// process is the cause, its pid and program in detail (SafeDetail text).
+// ctx ends with the pass's budget.
 type GroupScan interface {
-	Scan(ctx context.Context, uid uint32) (code string)
+	Scan(ctx context.Context, uid uint32) (code, detail string)
 }
 
 // NoGroupScan is the pass with no scan wired in: it confirms nothing, so a
@@ -74,4 +79,4 @@ type GroupScan interface {
 type NoGroupScan struct{}
 
 // Scan confirms nothing.
-func (NoGroupScan) Scan(context.Context, uint32) string { return CodeGroupsUnchecked }
+func (NoGroupScan) Scan(context.Context, uint32) (string, string) { return CodeGroupsUnchecked, "" }

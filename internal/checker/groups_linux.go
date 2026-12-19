@@ -13,7 +13,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/user"
@@ -43,6 +42,11 @@ type ProcGroups struct {
 	// DB gives the member's groups from the group database, its primary gid
 	// first (getgrouplist). Nil uses DatabaseGroups.
 	DB func(uid uint32) (gid uint32, groups []uint32, err error)
+	// ManagerPID gives the MainPID of the member's user manager,
+	// user@<uid>.service, read from the systemd manager over the bus. Nil, or
+	// an error, leaves the (sd-pam) exemption unproven: an error is
+	// "groups_proc" where the exemption would decide, never a guess.
+	ManagerPID func(ctx context.Context, uid uint32) (int, error)
 }
 
 // NewProcGroups is the production scan.
@@ -84,29 +88,48 @@ func DatabaseGroups(uid uint32) (uint32, []uint32, error) {
 	return uint32(gid), out, nil
 }
 
-// Scan is the whole scan; "" says every process of the member's holds
-// exactly the groups the database gives (or fewer, in a user namespace of
-// its own).
-func (g *ProcGroups) Scan(ctx context.Context, uid uint32) string {
+// hostPIDNamespace is the name of the first PID namespace, as
+// readlink(/proc/self/ns/pid) gives it (PROC_PID_INIT_INO).
+const hostPIDNamespace = "pid:[4026531836]"
+
+// Scan is the whole scan; "" says every process and thread of the member's
+// holds exactly the groups the database gives (or fewer, in a user namespace
+// of its own). When it says otherwise, detail names the process (its pid and
+// program) where one is the cause.
+func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string) {
 	db := g.DB
 	if db == nil {
 		db = DatabaseGroups
 	}
 	gid, list, err := db(uid)
 	if err != nil || len(list) == 0 {
-		return CodeGroupsDB
+		return CodeGroupsDB, ""
 	}
 	want := map[uint32]bool{gid: true}
 	for _, v := range list {
 		want[v] = true
 	}
 	proc := g.proc()
+	// The scan must see the host's processes: the checker is in the host's
+	// PID namespace (§11.5), and runs with the file-system ids the hidepid
+	// judgment below assumes (effective and file-system gid 0).
+	if l, err := os.Readlink(proc + "/self/ns/pid"); err != nil || l != hostPIDNamespace {
+		return CodeGroupsProc, ""
+	}
+	own, err := readBounded(proc+"/self/status", maxStatus)
+	if err != nil {
+		return CodeGroupsProc, ""
+	}
+	ost, err := ParseStatus(own)
+	if err != nil || ost.NSpid != 1 || ost.Gids[1] != 0 || ost.Gids[3] != 0 {
+		return CodeGroupsProc, ""
+	}
 	// The checker's own maps are the identity, or unmapped gids read as
 	// 65534 (§11.4).
 	for _, m := range []string{"uid_map", "gid_map"} {
 		b, err := readBounded(proc+"/self/"+m, 4<<10)
 		if err != nil || !IdentityMap(b) {
-			return CodeGroupsProc
+			return CodeGroupsProc, ""
 		}
 	}
 	mi := g.Mountinfo
@@ -118,25 +141,68 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) string {
 		mount = "/proc"
 	}
 	if b, err := readBounded(mi, 4<<20); err != nil || HidesProcesses(b, mount) != "" {
-		return CodeGroupsProc
+		return CodeGroupsProc, ""
 	}
-	ents, err := os.ReadDir(proc)
+	rootFd, err := unix.Open(proc, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return CodeGroupsProc
+		return CodeGroupsProc, ""
 	}
-	for _, ent := range ents {
+	defer unix.Close(rootFd)
+	ents, err := dirNames(rootFd, ".")
+	if err != nil {
+		return CodeGroupsProc, ""
+	}
+	sc := &scanState{g: g, ctx: ctx, uid: uid, want: want, rootFd: rootFd}
+	for _, name := range ents {
 		if ctx.Err() != nil {
-			return CodeBudget
+			return CodeBudget, ""
 		}
-		pid, ok := pidName(ent.Name())
+		pid, ok := pidName(name)
 		if !ok {
 			continue
 		}
-		if code := g.process(proc, pid, uid, want); code != "" {
-			return code
+		if code, detail := sc.process(name, pid); code != "" {
+			return code, detail
 		}
 	}
-	return ""
+	return "", ""
+}
+
+// openAt opens a folder relative to a descriptor; the descriptor is the
+// process's own, so every read of it is of that one process (a pid reused
+// meanwhile is never read).
+func openAt(fd int, name string) (int, error) {
+	return unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+}
+
+// readNames lists a folder given by a descriptor and a name.
+func dirNames(fd int, name string) ([]string, error) {
+	d, err := openAt(fd, name)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(d), "")
+	defer f.Close()
+	return f.Readdirnames(-1)
+}
+
+// readAt reads a file of a folder given by a descriptor, at most limit
+// bytes.
+func readAt(fd int, name string, limit int64) ([]byte, error) {
+	d, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(d), "")
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, errors.New("too long")
+	}
+	return b, nil
 }
 
 // pidName reads a /proc entry's name as a pid: plain decimal digits.
@@ -172,11 +238,67 @@ func readBounded(path string, limit int64) ([]byte, error) {
 	return b, nil
 }
 
-// process judges one /proc entry: "" when it is not the member's, is gone, or
-// holds what it should.
-func (g *ProcGroups) process(proc string, pid int, uid uint32, want map[uint32]bool) string {
-	dir := fmt.Sprintf("%s/%d", proc, pid)
-	b, err := readBounded(dir+"/status", maxStatus)
+// process judges one /proc entry: every thread of it is judged as a process
+// is (a thread can hold other ids than its leader). "" when nothing is
+// wrong; a process or thread that is gone is skipped.
+func (sc *scanState) process(name string, pid int) (string, string) {
+	pfd, err := openAt(sc.rootFd, name)
+	if err != nil {
+		if gone(err) {
+			return "", ""
+		}
+		return CodeGroupsProc, ""
+	}
+	defer unix.Close(pfd)
+	tids, err := dirNames(pfd, "task")
+	if err != nil {
+		if gone(err) {
+			return "", ""
+		}
+		return CodeGroupsProc, ""
+	}
+	for _, tn := range tids {
+		tid, ok := pidName(tn)
+		if !ok {
+			return CodeGroupsProc, ""
+		}
+		if code := sc.thread(pfd, tn); code != "" {
+			d := "pid " + strconv.Itoa(pid)
+			if tid != pid {
+				d += " thread " + strconv.Itoa(tid)
+			}
+			return code, d + programOf(pfd, tn)
+		}
+	}
+	return "", ""
+}
+
+// programOf is " (name)" of a thread's program, made safe; "" if it can't be
+// read.
+func programOf(pfd int, tn string) string {
+	tfd, err := openAt(pfd, "task/"+tn)
+	if err != nil {
+		return ""
+	}
+	defer unix.Close(tfd)
+	b, err := readAt(tfd, "comm", 256)
+	if err != nil {
+		return ""
+	}
+	return " (" + SafeDetail(strings.TrimSpace(string(b))) + ")"
+}
+
+// thread judges one task of a process (the process's main thread is one).
+func (sc *scanState) thread(pfd int, tn string) string {
+	tfd, err := openAt(pfd, "task/"+tn)
+	if err != nil {
+		if gone(err) {
+			return ""
+		}
+		return CodeGroupsProc
+	}
+	defer unix.Close(tfd)
+	b, err := readAt(tfd, "status", maxStatus)
 	if err != nil {
 		if gone(err) {
 			return ""
@@ -187,10 +309,10 @@ func (g *ProcGroups) process(proc string, pid int, uid uint32, want map[uint32]b
 	if err != nil {
 		return CodeGroupsProc
 	}
-	if !st.AllUids(uid) {
+	if !st.IsMember(sc.uid) {
 		return ""
 	}
-	first, err := firstUserNamespace(dir)
+	first, err := firstUserNamespace(tfd)
 	if err != nil {
 		if gone(err) {
 			return ""
@@ -205,49 +327,106 @@ func (g *ProcGroups) process(proc string, pid int, uid uint32, want map[uint32]b
 		held[v] = true
 	}
 	switch {
-	case first && sameSet(held, want):
+	case first && sameSet(held, sc.want):
 		return ""
-	case !first && subset(held, want):
+	case !first && subset(held, sc.want):
 		// Outside the first user namespace fewer groups are accepted
-		// (§11.4). A gid beyond the database's is not, as the subgid
-		// ranges' acceptance rests on a scan that is not built in the
-		// checker (chosen; not in the spec).
+		// (§11.4).
 		return ""
 	}
-	if first && st.Name == "(sd-pam)" && len(st.Groups) == 0 && g.userManagerChild(proc, st, uid) {
-		return ""
+	// The groups of a process outside the first user namespace that are
+	// beyond the database's, and so any gid inside the member's /etc/subgid
+	// ranges, are not accepted here (chosen; not in the spec): the spec
+	// accepts them only on the strength of the overlap scan of those ranges
+	// (getent, the policy-check oneshot's admin.json half), which is not
+	// built. Until it is, such a process is "groups_differ", the member's
+	// rootless containers with subgid groups included.
+	if first && st.Name == "(sd-pam)" && len(st.Groups) == 0 && subset(gidSet(st.Gids), sc.want) {
+		ok, err := sc.userManagerChild(st)
+		if err != nil {
+			return CodeGroupsProc
+		}
+		if ok {
+			return ""
+		}
 	}
 	return CodeGroupsDiffer
 }
 
-// userManagerChild says the parent of a process is the member's service
-// manager (§11.4's one exemption, the user manager's "(sd-pam)" child): the
-// parent is a process of the member's, in the first user namespace, a child
-// of PID 1, in the init.scope of user@<uid>.service (chosen; not in the
-// spec, which says the parent is the MainPID of that unit: the pid is found
-// from the cgroup, not from the bus).
-func (g *ProcGroups) userManagerChild(proc string, st Status, uid uint32) bool {
-	if st.PPid <= 1 {
-		return false
+func gidSet(l [4]uint32) map[uint32]bool {
+	m := map[uint32]bool{}
+	for _, v := range l {
+		m[v] = true
 	}
-	dir := fmt.Sprintf("%s/%d", proc, st.PPid)
-	b, err := readBounded(dir+"/status", maxStatus)
+	return m
+}
+
+// scanState is one scan's own state: its descriptor of /proc and the one
+// read of the user manager's MainPID, made when an exemption needs it.
+type scanState struct {
+	g       *ProcGroups
+	ctx     context.Context
+	uid     uint32
+	want    map[uint32]bool
+	rootFd  int
+	main    int
+	mainErr error
+	read    bool
+}
+
+func (sc *scanState) managerPID() (int, error) {
+	if !sc.read {
+		sc.read = true
+		switch {
+		case sc.g.ManagerPID == nil:
+			sc.mainErr = errors.New("no way to read the user manager's pid")
+		default:
+			sc.main, sc.mainErr = sc.g.ManagerPID(sc.ctx, sc.uid)
+			if sc.mainErr == nil && sc.main <= 1 {
+				sc.mainErr = errors.New("no main pid")
+			}
+		}
+	}
+	return sc.main, sc.mainErr
+}
+
+// userManagerChild says the parent of a process is the member's service
+// manager (§11.4's one exemption, the user manager's "(sd-pam)" child). The
+// parent is the MainPID of user@<uid>.service, read from the systemd manager
+// over the bus; and, as conditions on top of that and never instead of it
+// (chosen; not in the spec), a process of the member's, in the first user
+// namespace, a child of PID 1, in the init.scope of that unit. err is set
+// when the MainPID could not be read: the exemption can't be decided.
+func (sc *scanState) userManagerChild(st Status) (bool, error) {
+	main, err := sc.managerPID()
 	if err != nil {
-		return false
+		return false, err
+	}
+	if st.PPid != main {
+		return false, nil
+	}
+	pfd, err := openAt(sc.rootFd, strconv.Itoa(st.PPid))
+	if err != nil {
+		return false, nil
+	}
+	defer unix.Close(pfd)
+	b, err := readAt(pfd, "status", maxStatus)
+	if err != nil {
+		return false, nil
 	}
 	pst, err := ParseStatus(b)
-	if err != nil || !pst.AllUids(uid) || pst.PPid != 1 {
-		return false
+	if err != nil || !pst.AllUids(sc.uid) || pst.PPid != 1 {
+		return false, nil
 	}
-	if first, err := firstUserNamespace(dir); err != nil || !first {
-		return false
+	if first, err := firstUserNamespace(pfd); err != nil || !first {
+		return false, nil
 	}
-	cg, err := readBounded(dir+"/cgroup", 64<<10)
+	cg, err := readAt(pfd, "cgroup", 64<<10)
 	if err != nil {
-		return false
+		return false, nil
 	}
-	u := strconv.FormatUint(uint64(uid), 10)
-	return cgroupLine(string(cg)) == "/user.slice/user-"+u+".slice/user@"+u+".service/init.scope"
+	u := strconv.FormatUint(uint64(sc.uid), 10)
+	return cgroupLine(string(cg)) == "/user.slice/user-"+u+".slice/user@"+u+".service/init.scope", nil
 }
 
 func cgroupLine(cg string) string {
@@ -263,10 +442,10 @@ func cgroupLine(cg string) string {
 // namespace has the identity over every id. A map that can't be read is
 // taken as the first namespace, so the process is compared exactly; only a
 // process that is gone is an error.
-func firstUserNamespace(dir string) (bool, error) {
+func firstUserNamespace(fd int) (bool, error) {
 	first := true
 	for _, m := range []string{"uid_map", "gid_map"} {
-		b, err := readBounded(dir+"/"+m, 4<<10)
+		b, err := readAt(fd, m, 4<<10)
 		if err != nil {
 			if gone(err) {
 				return false, err
@@ -307,10 +486,19 @@ type Status struct {
 	Uids   [4]uint32
 	Gids   [4]uint32
 	Groups []uint32
+	// NSpid is the number of ids on the NSpid line (one in the host's PID
+	// namespace), 0 if there is no such line.
+	NSpid int
 }
 
-// AllUids says all four uids are uid: the processes the scan covers
-// (§11.4).
+// IsMember says the real or the effective uid is uid: the processes the scan
+// covers. polkit judges a bus caller by its effective uid and a unix-process
+// subject by its /proc uid, so a process that is the member's only by its
+// saved or file-system uid stays out (the lead's decision; §11.4 says all
+// four).
+func (s Status) IsMember(uid uint32) bool { return s.Uids[0] == uid || s.Uids[1] == uid }
+
+// AllUids says all four uids are uid.
 func (s Status) AllUids(uid uint32) bool {
 	return s.Uids == [4]uint32{uid, uid, uid, uid}
 }
@@ -328,7 +516,7 @@ func ParseStatus(b []byte) (Status, error) {
 			continue
 		}
 		switch key {
-		case "Name", "PPid", "Uid", "Gid", "Groups":
+		case "Name", "PPid", "Uid", "Gid", "Groups", "NSpid":
 		default:
 			continue
 		}
@@ -338,6 +526,8 @@ func ParseStatus(b []byte) (Status, error) {
 		seen[key] = true
 		f := strings.Fields(val)
 		switch key {
+		case "NSpid":
+			st.NSpid = len(f)
 		case "Name":
 			st.Name = strings.TrimSpace(val)
 		case "PPid":
@@ -373,7 +563,7 @@ func ParseStatus(b []byte) (Status, error) {
 			}
 		}
 	}
-	if len(seen) != 5 {
+	if !seen["Name"] || !seen["PPid"] || !seen["Uid"] || !seen["Gid"] || !seen["Groups"] {
 		return Status{}, errStatus
 	}
 	return st, nil
@@ -387,7 +577,7 @@ func ParseStatus(b []byte) (Status, error) {
 // (chosen). It returns "" when nothing is hidden, and otherwise why
 // (never shown in a result). A mount that is not there is "no mount".
 func HidesProcesses(mountinfo []byte, mount string) string {
-	var super string
+	var super, fstype string
 	found := false
 	for _, line := range strings.Split(string(mountinfo), "\n") {
 		left, right, ok := strings.Cut(line, " - ")
@@ -396,13 +586,17 @@ func HidesProcesses(mountinfo []byte, mount string) string {
 		}
 		lf := strings.Fields(left)
 		rf := strings.Fields(right)
-		if len(lf) < 5 || len(rf) < 3 || lf[4] != mount || rf[0] != "proc" {
+		if len(lf) < 5 || len(rf) < 3 || lf[4] != mount {
 			continue
 		}
-		super, found = rf[2], true // the last one is the one on top
+		// The last mount at the point is the one on top, whatever it is.
+		super, fstype, found = rf[2], rf[0], true
 	}
 	if !found {
 		return "no mount"
+	}
+	if fstype != "proc" {
+		return "not proc"
 	}
 	mode, gid := "0", "0"
 	for _, o := range strings.Split(super, ",") {

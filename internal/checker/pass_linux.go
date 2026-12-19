@@ -83,6 +83,9 @@ type Config struct {
 	// Groups is the scan of the groups the member holds; nil is
 	// NoGroupScan, which holds every clear answer.
 	Groups GroupScan
+	// Logf, if set, gets a line when the scan finds a process; it never
+	// gets a key, a secret or a message.
+	Logf   func(format string, args ...any)
 	Polkit PolkitStart
 	Budget int64
 	// DigestBound is the whole digest's time (1 second by default).
@@ -261,14 +264,22 @@ func Run(c Config) {
 	// says more than was asked: chosen; the note says every answer, §11.4)
 	// and another not-checked answer keeps its own codes.
 	if ans.Result == ResultClear {
-		if left := deadline - p.now(); p.clockErr != nil {
+		left := deadline - p.now()
+		switch {
+		case p.clockErr != nil:
 			ans = notChecked(CodeNoClock)
-		} else if left > 0 {
+		case left <= 0:
+			// No time to scan in: never clear without the scan.
+			ans = notChecked(CodeLate)
+		default:
 			sctx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
-			code := c.Groups.Scan(sctx, uid)
+			code, detail := c.Groups.Scan(sctx, uid)
 			cancel()
 			if code != "" {
-				ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit}
+				ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
+				if c.Logf != nil {
+					c.Logf("the scan of the groups the member holds: %s %s", code, ans.Detail)
+				}
 			}
 		}
 	}
@@ -480,7 +491,7 @@ func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer
 				a = notChecked(CodeNoClock)
 			}
 			r := Result{ID: id, UID: uid, Boot: boot, Made: made, Result: a.Result,
-				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit}
+				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit, Detail: a.Detail}
 			if b, err := r.Marshal(); err == nil {
 				_ = WriteFileAt(p.tmp, "res-"+id, p.res, id, b)
 			}

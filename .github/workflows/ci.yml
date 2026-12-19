@@ -384,7 +384,7 @@ jobs:
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/checker.test" ./internal/checker
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/checker.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/checker-root.txt"
           for t in TestRootPassWithDevicesAndAForeignRequest TestRootRequestWithTwoLinksIsRemoved TestRootFolderOfAnotherOwnerIsRefused \
-                   TestRootGroupsHeldAsTheDatabaseGives TestRootGroupsFewerOrMore TestRootGroupsOtherAccountsAreNotScanned TestRootGroupsDatabaseCannotResolve TestRootGroupsEndedProcesses TestRootPassWithTheGroupsScan TestRootGroupsRealProcIsNotHidden; do
+                   TestRootGroupsHeldAsTheDatabaseGives TestRootGroupsFewerOrMore TestRootGroupsOtherAccountsAreNotScanned TestRootGroupsDatabaseCannotResolve TestRootGroupsEndedProcesses TestRootPassWithTheGroupsScan TestRootGroupsRealProcIsNotHidden TestRootGroupsRealSdPamIsExempt TestRootGroupsSdPamCannotBeFakedByTheMember; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/checker-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/checker-root.txt"; then echo "::error::a checker root test skipped"; exit 1; fi
@@ -408,7 +408,7 @@ jobs:
           sudo useradd --create-home --shell /bin/bash vtchk
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/busask.test" ./internal/checker/busask
           sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_CHECKER_MEMBER=vtchk VETTID_TEST_CHECKER_TIMING=1 "$RUNNER_TEMP/busask.test" -test.run '^TestRoot' -test.skip '^TestRootAskSeatSession$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/busask-root.txt"
-          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself; do
+          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself TestRootUserManagerPID; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/busask-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/busask-root.txt"; then echo "::error::a checker bus root test skipped"; exit 1; fi

@@ -1112,13 +1112,15 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 	if left <= 0 || left > time.Duration(DefaultBudget) {
 		t.Errorf("the asker was given %v", left)
 	}
-	// An answer at the deadline itself is still in time.
-	e.cfg.Groups = cleanScan{}
+	// A clear answer at the deadline itself has no time left for the scan:
+	// it is never given clear unscanned.
+	scans := 0
+	e.cfg.Groups = scanFunc(func(context.Context, uint32) string { scans++; return CodeGroupsDiffer })
 	e.cfg.Asker = askerFunc2(func(ctx context.Context) Answer { e.clock.ns += DefaultBudget; return Answer{Result: ResultClear} })
 	id = e.request()
 	Run(e.cfg)
-	if r, _ := e.result(id); r.Result != ResultClear {
-		t.Errorf("at the deadline (in time): %+v", r)
+	if r, _ := e.result(id); r.Result == ResultClear || !slices.Equal(r.NotChecked, []string{CodeLate}) || scans != 0 {
+		t.Errorf("at the deadline (no time for the scan): %d scans, %+v", scans, r)
 	}
 	// No budget left to ask in: the asker is not called.
 	e.cfg.Budget = 1
@@ -1137,17 +1139,55 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 // counts its calls.
 type cleanScan struct{ calls *int }
 
-func (c cleanScan) Scan(context.Context, uint32) string {
+func (c cleanScan) Scan(context.Context, uint32) (string, string) {
 	if c.calls != nil {
 		*c.calls++
 	}
-	return ""
+	return "", ""
 }
 
 // scanFunc is a scan of a function.
 type scanFunc func(ctx context.Context, uid uint32) string
 
-func (f scanFunc) Scan(ctx context.Context, uid uint32) string { return f(ctx, uid) }
+func (f scanFunc) Scan(ctx context.Context, uid uint32) (string, string) { return f(ctx, uid), "" }
+
+type scanDetailFunc func() (string, string)
+
+func (f scanDetailFunc) Scan(context.Context, uint32) (string, string) { return f() }
+
+// The process the scan names goes into the result, made safe, and into the
+// log; a code with no process has no detail.
+func TestGroupsScanDetailIsInTheResult(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	var logged []string
+	e.cfg.Logf = func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear} })
+	e.cfg.Groups = scanDetailFunc(func() (string, string) { return CodeGroupsDiffer, "pid 7 (a\nb)" })
+	id := e.request()
+	Run(e.cfg)
+	r, _ := e.result(id)
+	if r.Result != ResultNotChecked || r.Detail != "pid 7 (a?b)" || !slices.Equal(r.NotChecked, []string{CodeGroupsDiffer}) {
+		t.Errorf("%+v", r)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "pid 7 (a?b)") || !strings.Contains(logged[0], CodeGroupsDiffer) {
+		t.Errorf("%q", logged)
+	}
+	e.cfg.Groups = scanDetailFunc(func() (string, string) { return CodeGroupsProc, "" })
+	id = e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Detail != "" || !slices.Equal(r.NotChecked, []string{CodeGroupsProc}) {
+		t.Errorf("%+v", r)
+	}
+	// A clear result and an admin one have none.
+	e.cfg.Groups = cleanScan{}
+	id = e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultClear || r.Detail != "" {
+		t.Errorf("%+v", r)
+	}
+}
 
 // A pass with no scan wired in never answers clear: it is not checked with
 // CodeGroupsUnchecked (AGENT-LINUX-CHECKER §3.2).

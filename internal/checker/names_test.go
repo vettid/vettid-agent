@@ -155,3 +155,23 @@ func TestRecordAndTimeoutsMustBeCanonical(t *testing.T) {
 		}
 	}
 }
+
+// The detail is optional, canonical, and never written empty.
+func TestResultDetail(t *testing.T) {
+	good := `{"v":1,"id":"x","uid":1001,"boot":"b","made":5,"result":"not_checked","reasons":[],"not_checked":["checker:groups_differ"],"polkit":""`
+	r, err := ParseResult([]byte(good + `,"detail":"pid 7 (sleep)"}`))
+	if err != nil || r.Detail != "pid 7 (sleep)" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if b, _ := r.Marshal(); string(b) != good+`,"detail":"pid 7 (sleep)"}` {
+		t.Errorf("%s", b)
+	}
+	if r, err := ParseResult([]byte(good + `}`)); err != nil || r.Detail != "" {
+		t.Errorf("%+v %v", r, err)
+	}
+	for _, bad := range []string{good + `,"detail":""}`, good + `,"detail":"a","detail":"b"}`, good + `,"detail":5}`, good + `,"detail":null}`, good + `,"extra":"a"}`} {
+		if _, err := ParseResult([]byte(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
