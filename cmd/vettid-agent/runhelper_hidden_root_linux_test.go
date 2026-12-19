@@ -149,6 +149,8 @@ func writeVarlink(t *testing.T, h *hEnv, vf runhelper.VarlinkFile) {
 // and is about to wait for its end (the runtest seam VETTID_TEST_STARTED).
 // startedFile is in the helper's own folder under /run, the one place the
 // helper's unit leaves writable there (all of /run is read only to it).
+// The gate files of the seamed tests are in /run/vettid-policycheck, which the
+// unit leaves writable too.
 func (h *hEnv) startedFile() string { return checker.Dir(h.name) + "/vtstarted" }
 
 // holdRun starts a run that sleeps for a few seconds, as the connector, and

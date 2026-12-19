@@ -94,7 +94,7 @@ func TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail(t *testing.T) {
 // hidden_path all the same: the loop that waits for its end sees two ready
 // cases, and the choice between them is random, so it is made a few times.
 func TestRootRunHelperHiddenRunEndingAtTheMomentIsTold(t *testing.T) {
-	gate := "/run/vtbr-" + randHex(t, 4)
+	gate := "/run/vettid-policycheck/vtbr-" + randHex(t, 4)
 	h := setupSeamed(t, "gate2="+gate)
 	t.Cleanup(func() { os.Remove(gate + ".at"); os.Remove(gate + ".go") })
 	for i := 0; i < 6; i++ {
