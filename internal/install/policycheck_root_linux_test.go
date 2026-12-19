@@ -149,8 +149,7 @@ func setupPolicyCheckRoot(t *testing.T) (h Host, prog, dropin string) {
 }
 
 func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
-	h, prog, dropin := setupPolicyCheckRoot(t)
-	_ = prog
+	h, _, dropin := setupPolicyCheckRoot(t)
 	quarantined := "/run/vettid-policycheck/quarantine"
 
 	// What the sandbox is given, as systemd reads it; what it does is
@@ -276,6 +275,10 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 // ProtectKernelTunables=yes leaves /run writable under ProtectSystem=strict
 // unless ReadOnlyPaths=/run says otherwise.
 func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
+	// rootCheckerTest skips too, but the folders below are made before it runs.
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
 	// polkit's own folder is made, if it is not there, so that a write
 	// under it is a real test, and taken away if the test made it. Made
 	// before the units are installed and taken away after they are gone
@@ -296,6 +299,8 @@ func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
 	}
 	systemctl(t, "daemon-reload")
 	out, err := exec.Command("systemctl", "start", "--", PolicyCheckServiceUnit).CombinedOutput()
+	// The oneshot's last lines may still be on their way to the journal.
+	_ = exec.Command("journalctl", "--sync").Run()
 	// Only this start's lines: the journal keeps those of earlier runs.
 	logs, _ := exec.Command("journalctl", "_SYSTEMD_INVOCATION_ID="+show(t, PolicyCheckServiceUnit, "InvocationID"), "--no-pager", "-o", "cat").CombinedOutput()
 	t.Logf("the probe's output:\n%s", logs)
