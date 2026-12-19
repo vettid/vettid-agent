@@ -423,7 +423,7 @@ jobs:
           set -o pipefail
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install.test" ./internal/install
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/install.test" -test.run '^TestRootChecker' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-root.txt"
-          for t in TestRootCheckerUnitsInstallAndUninstall TestRootCheckerRemoveAfterAPartialAdd; do
+          for t in TestRootCheckerUnitsInstallAndUninstall TestRootCheckerRemoveAfterAPartialAdd TestRootCheckerRemoveOfAPairingNeverAdded TestRootCheckerRemoveAfterThePathUnitFileIsGone; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/install-root.txt"; then echo "::error::a checker units root test skipped"; exit 1; fi
