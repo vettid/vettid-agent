@@ -63,7 +63,7 @@ func (h listsHost) files(t *testing.T) []string {
 // and systemd reads them.
 func TestWriteHelperListsGoldens(t *testing.T) {
 	h := newListsHost(t, "work")
-	if err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true, MemberHome: "/var/home/alice"}, judgeWith(listsFile())); err != nil {
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true, MemberHome: "/var/home/alice"}, judgeWith(listsFile())); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(h.VarlinkFilePath("work"))
@@ -101,7 +101,7 @@ func TestWriteHelperListsGoldens(t *testing.T) {
 // empty one.
 func TestWriteHelperListsNothingHidden(t *testing.T) {
 	h := newListsHost(t, "work")
-	if err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true}, judgeWith(runhelper.VarlinkFile{V: 1})); err != nil {
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true}, judgeWith(runhelper.VarlinkFile{V: 1})); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(h.VarlinkFilePath("work"))
@@ -118,7 +118,7 @@ func TestWriteHelperListsNothingHidden(t *testing.T) {
 // not the file, not the unit, and an older pair is left as it was.
 func TestWriteHelperListsRefusesAPartialJudging(t *testing.T) {
 	h := newListsHost(t, "work")
-	if err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile())); err != nil {
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile())); err != nil {
 		t.Fatal(err)
 	}
 	before := map[string]string{}
@@ -137,7 +137,7 @@ func TestWriteHelperListsRefusesAPartialJudging(t *testing.T) {
 		"an error":    func() (runhelper.VarlinkFile, error) { return runhelper.VarlinkFile{}, errors.New("not whole") },
 		"a deep walk": func() (runhelper.VarlinkFile, error) { return runhelper.JudgeVarlink(deep, nil, 0) },
 	} {
-		if err := WriteHelperLists(h.Host, "work", HelperOptions{}, j); err == nil {
+		if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, j); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}
@@ -152,7 +152,7 @@ func TestWriteHelperListsRefusesAPartialJudging(t *testing.T) {
 
 	// And on a first install nothing appears.
 	h2 := newListsHost(t, "work")
-	_ = WriteHelperLists(h2.Host, "work", HelperOptions{}, func() (runhelper.VarlinkFile, error) {
+	_, _ = WriteHelperLists(h2.Host, "work", HelperOptions{}, func() (runhelper.VarlinkFile, error) {
 		return runhelper.VarlinkFile{}, errors.New("not whole")
 	})
 	if got := h2.files(t); len(got) != 0 || len(*h2.ran) != 0 {
@@ -174,7 +174,7 @@ func TestWriteHelperListsRefusesWhatCannotBeWritten(t *testing.T) {
 	}
 	for name, f := range bad {
 		h := newListsHost(t, "work")
-		if err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(f)); err == nil {
+		if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(f)); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 		if got := h.files(t); len(got) != 0 || len(*h.ran) != 0 {
@@ -184,16 +184,16 @@ func TestWriteHelperListsRefusesWhatCannotBeWritten(t *testing.T) {
 	// A member home that can't be written into the unit stops it too, before
 	// the file.
 	h := newListsHost(t, "work")
-	if err := WriteHelperLists(h.Host, "work", HelperOptions{MemberHome: "/home/a b"}, judgeWith(listsFile())); err == nil || len(h.files(t)) != 0 {
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{MemberHome: "/home/a b"}, judgeWith(listsFile())); err == nil || len(h.files(t)) != 0 {
 		t.Errorf("a bad home: %v %v", err, h.files(t))
 	}
 	// So does a name that is not a pairing's, and a missing configuration
 	// folder (the installer makes and checks it).
-	if err := WriteHelperLists(h.Host, "../x", HelperOptions{}, judgeWith(listsFile())); err == nil {
+	if _, err := WriteHelperLists(h.Host, "../x", HelperOptions{}, judgeWith(listsFile())); err == nil {
 		t.Error("a bad name")
 	}
 	h3 := Host{Root: t.TempDir(), Run: func(string, ...string) error { return nil }}
-	if err := WriteHelperLists(h3, "work", HelperOptions{}, judgeWith(listsFile())); err == nil {
+	if _, err := WriteHelperLists(h3, "work", HelperOptions{}, judgeWith(listsFile())); err == nil {
 		t.Error("no configuration folder")
 	}
 	if _, err := os.Lstat(filepath.Join(h3.Root, "etc")); err == nil {
@@ -205,7 +205,7 @@ func TestWriteHelperListsRefusesWhatCannotBeWritten(t *testing.T) {
 // is no longer hidden leaves the unit and the file, a new one enters both.
 func TestWriteHelperListsUpgradeRewrites(t *testing.T) {
 	h := newListsHost(t, "work")
-	if err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true}, judgeWith(listsFile())); err != nil {
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true}, judgeWith(listsFile())); err != nil {
 		t.Fatal(err)
 	}
 	second := runhelper.VarlinkFile{V: 1,
@@ -215,7 +215,7 @@ func TestWriteHelperListsUpgradeRewrites(t *testing.T) {
 			{Path: "/run/systemd/userdb/io.systemd.DynamicUser", Reason: runhelper.VarlinkReasonInterface},
 		}}
 	// The member's home moved too: the list is made again whole.
-	if err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true, MemberHome: "/srv/alice", HiddenSockets: []string{"/run/systemd/stale"}}, judgeWith(second)); err != nil {
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true, MemberHome: "/srv/alice", HiddenSockets: []string{"/run/systemd/stale"}}, judgeWith(second)); err != nil {
 		t.Fatal(err)
 	}
 	u, _ := os.ReadFile(h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work"))))
@@ -250,5 +250,41 @@ func TestInstalledMarkerIsWhereInstallWritesTheUnit(t *testing.T) {
 		if got, want := runhelper.ServiceUnitPath(n), filepath.Join(UnitDir, RunHelperServiceUnit(n)); got != want {
 			t.Errorf("%s, want %s", got, want)
 		}
+	}
+}
+
+// A destination that is a link (a masked unit, a link in the place of the
+// file) is replaced by the file, never followed, and reported as AddChecker
+// reports it.
+func TestWriteHelperListsReportsReplacedLinks(t *testing.T) {
+	h := newListsHost(t, "work")
+	unit := h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work")))
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(h.Root, "target")
+	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []string{unit, h.VarlinkFilePath("work")} {
+		if err := os.Symlink(target, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replaced, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(channel.ConfigDir("work"), runhelper.VarlinkFileName), filepath.Join(UnitDir, RunHelperServiceUnit("work"))}
+	if strings.Join(replaced, " ") != strings.Join(want, " ") {
+		t.Errorf("replaced %v, want %v", replaced, want)
+	}
+	for _, p := range []string{unit, h.VarlinkFilePath("work")} {
+		if st, err := os.Lstat(p); err != nil || !st.Mode().IsRegular() {
+			t.Errorf("%s is still a link: %v", p, err)
+		}
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Error("the link's target was written through")
 	}
 }

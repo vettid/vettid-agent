@@ -57,15 +57,24 @@ func (h Host) run(name string, args ...string) error {
 }
 
 // writeFile writes a root-readable file through a temporary file and a
-// rename, so a reader never sees half of it.
-func (h Host) writeFile(dir, name, text string) error {
+// rename, so a reader never sees half of it, and a link at the destination
+// is replaced, never followed. It says whether the destination was a link
+// (a unit masked with a link to /dev/null, say): the file of the spec's
+// text takes its place, since a foreign unit file is never kept (chosen;
+// not in the spec).
+func (h Host) writeFile(dir, name, text string) (wasLink bool, err error) {
 	d := h.path(dir)
 	if err := os.MkdirAll(d, 0o755); err != nil {
-		return err
+		return false, err
+	}
+	if st, err := os.Lstat(filepath.Join(d, name)); err == nil {
+		wasLink = st.Mode()&fs.ModeSymlink != 0
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
 	}
 	f, err := os.CreateTemp(d, "."+name+".tmp-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	tmp := f.Name()
 	ok := false
@@ -76,27 +85,22 @@ func (h Host) writeFile(dir, name, text string) error {
 		}
 	}()
 	if _, err := f.WriteString(text); err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Chmod(0o644); err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Sync(); err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(tmp, filepath.Join(d, name)); err != nil {
-		return err
+		return false, err
 	}
 	ok = true
-	return nil
-}
-
-func (h Host) exists(dir, name string) bool {
-	_, err := os.Lstat(filepath.Join(h.path(dir), name))
-	return err == nil
+	return wasLink, nil
 }
 
 // AddChecker writes pairing n's checker units and tmpfiles.d file, and the
@@ -107,9 +111,15 @@ func (h Host) exists(dir, name string) bool {
 // the folders exist before the path unit starts). The policy-check units
 // are not written here (checkerunits.go). A failure leaves what was
 // written; RemoveChecker takes it away.
-func AddChecker(h Host, n string) error {
+//
+// A destination that is a link (an administrator's mask of a unit, a link
+// to /dev/null) is replaced by the file of the spec's text, and its path is
+// in replaced, for the installer to tell the administrator (chosen; not in
+// the spec: a foreign unit file is never kept, and refusing would leave the
+// pairing without its check).
+func AddChecker(h Host, n string) (replaced []string, err error) {
 	if !channel.ValidName(n) {
-		return errors.New("not a valid pairing name")
+		return nil, errors.New("not a valid pairing name")
 	}
 	for _, f := range []struct{ dir, name, text string }{
 		{TmpfilesDir, CheckerSharedTmpfiles, CheckerSharedTmpfilesText()},
@@ -118,22 +128,26 @@ func AddChecker(h Host, n string) error {
 		{UnitDir, CheckerServiceUnit(n), CheckerServiceText(n)},
 		{UnitDir, CheckerPathUnit(n), CheckerPathText(n)},
 	} {
-		if err := h.writeFile(f.dir, f.name, f.text); err != nil {
-			return fmt.Errorf("writing %s: %w", f.name, err)
+		link, err := h.writeFile(f.dir, f.name, f.text)
+		if err != nil {
+			return replaced, fmt.Errorf("writing %s: %w", f.name, err)
+		}
+		if link {
+			replaced = append(replaced, filepath.Join(f.dir, f.name))
 		}
 	}
 	// The shared file first: the parent of the pairing's folders.
 	if err := h.run("systemd-tmpfiles", "--create", "--",
 		filepath.Join(TmpfilesDir, CheckerSharedTmpfiles), filepath.Join(TmpfilesDir, PolicyCheckTmpfiles), filepath.Join(TmpfilesDir, CheckerTmpfiles(n))); err != nil {
-		return fmt.Errorf("making the folders: %w", err)
+		return replaced, fmt.Errorf("making the folders: %w", err)
 	}
 	if err := h.run("systemctl", "daemon-reload"); err != nil {
-		return err
+		return replaced, err
 	}
 	if err := h.run("systemctl", "enable", "--", CheckerPathUnit(n)); err != nil {
-		return err
+		return replaced, err
 	}
-	return h.run("systemctl", "start", "--", CheckerPathUnit(n))
+	return replaced, h.run("systemctl", "start", "--", CheckerPathUnit(n))
 }
 
 // pairingsLeft says whether a pairing other than n has checker files: a
@@ -162,30 +176,38 @@ func (h Host) pairingsLeft(n string) (bool, error) {
 	return false, nil
 }
 
-// stopAndDisable stops and disables a unit if its file is there.
-func (h Host) stopAndDisable(units ...string) error {
-	var have []string
-	for _, u := range units {
-		if h.exists(UnitDir, u) {
-			have = append(have, u)
-		}
-	}
-	if len(have) == 0 {
-		return nil
-	}
-	// Stopped before the files go: a unit left running with no file would
-	// keep serving.
-	if err := h.run("systemctl", append([]string{"stop", "--"}, have...)...); err != nil {
+// stopUnit stops a unit; one that is not loaded is stopped already.
+func (h Host) stopUnit(u string) error {
+	if err := h.run("systemctl", "stop", "--", u); err != nil && !strings.Contains(err.Error(), "not loaded") {
 		return err
 	}
-	for _, u := range have {
-		if strings.HasSuffix(u, ".path") {
-			if err := h.run("systemctl", "disable", "--", u); err != nil {
-				return err
-			}
+	return nil
+}
+
+// disablePath disables a path unit, or, when its file is gone, takes away
+// the link that enabling made (systemctl can't disable a unit with no file).
+func (h Host) disablePath(u string) error {
+	_, err := os.Lstat(filepath.Join(h.path(UnitDir), u))
+	switch {
+	case err == nil:
+		return h.run("systemctl", "disable", "--", u)
+	case errors.Is(err, fs.ErrNotExist):
+		return h.remove(UnitDir+"/paths.target.wants", u)
+	default:
+		return err
+	}
+}
+
+// stopAndDisable stops the pairing's two units, always (a unit whose file
+// is gone may still be running), and disables its path unit.
+func (h Host) stopAndDisable(n string) error {
+	// The path unit first, so it starts nothing while the service stops.
+	for _, u := range []string{CheckerPathUnit(n), CheckerServiceUnit(n)} {
+		if err := h.stopUnit(u); err != nil {
+			return err
 		}
 	}
-	return nil
+	return h.disablePath(CheckerPathUnit(n))
 }
 
 func (h Host) remove(dir, name string) error {
@@ -204,7 +226,7 @@ func RemoveChecker(h Host, n string) error {
 	if !channel.ValidName(n) {
 		return errors.New("not a valid pairing name")
 	}
-	if err := h.stopAndDisable(CheckerPathUnit(n), CheckerServiceUnit(n)); err != nil {
+	if err := h.stopAndDisable(n); err != nil {
 		return err
 	}
 	for _, f := range []struct{ dir, name string }{
@@ -217,11 +239,11 @@ func RemoveChecker(h Host, n string) error {
 	if err := os.RemoveAll(h.path(checker.Dir(n))); err != nil {
 		return err
 	}
-	last, err := h.pairingsLeft(n)
+	others, err := h.pairingsLeft(n)
 	if err != nil {
 		return err
 	}
-	if !last {
+	if !others {
 		for _, f := range []struct{ dir, name string }{
 			{TmpfilesDir, PolicyCheckTmpfiles}, {TmpfilesDir, CheckerSharedTmpfiles},
 		} {

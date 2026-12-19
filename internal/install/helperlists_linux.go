@@ -46,9 +46,9 @@ type JudgeFunc func() (runhelper.VarlinkFile, error)
 // allow one: a socket in the file but not hidden shows through its identity
 // check, one hidden but not in the file is a socket "on neither list" that
 // can't answer (§8).
-func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) error {
+func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (replaced []string, err error) {
 	if !channel.ValidName(n) {
-		return errors.New("not a valid pairing name")
+		return nil, errors.New("not a valid pairing name")
 	}
 	if judge == nil {
 		judge = func() (runhelper.VarlinkFile, error) {
@@ -57,15 +57,15 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) erro
 	}
 	vf, err := judge()
 	if err != nil {
-		return fmt.Errorf("judging the sockets under %s: %w", runhelper.VarlinkSystemd, err)
+		return nil, fmt.Errorf("judging the sockets under %s: %w", runhelper.VarlinkSystemd, err)
 	}
 	b, err := vf.Marshal()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Only bytes the helper accepts are written.
 	if _, err := runhelper.ParseVarlinkFile(b); err != nil {
-		return fmt.Errorf("the judged lists are not a varlink.json the helper accepts: %w", err)
+		return nil, fmt.Errorf("the judged lists are not a varlink.json the helper accepts: %w", err)
 	}
 	opt.HiddenSockets = nil
 	for _, s := range vf.Hidden {
@@ -73,19 +73,25 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) erro
 	}
 	text, err := RunHelperServiceText(n, opt)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cfg := channel.ConfigDir(n)
 	if st, err := os.Stat(h.path(cfg)); err != nil || !st.IsDir() {
-		return fmt.Errorf("the configuration folder %s is not there", cfg)
+		return nil, fmt.Errorf("the configuration folder %s is not there", cfg)
 	}
-	if err := h.writeFile(cfg, runhelper.VarlinkFileName, string(b)); err != nil {
-		return fmt.Errorf("writing %s: %w", runhelper.VarlinkFileName, err)
+	for _, f := range []struct{ dir, name, text string }{
+		{cfg, runhelper.VarlinkFileName, string(b)},
+		{UnitDir, RunHelperServiceUnit(n), text},
+	} {
+		link, err := h.writeFile(f.dir, f.name, f.text)
+		if err != nil {
+			return replaced, fmt.Errorf("writing %s: %w", f.name, err)
+		}
+		if link {
+			replaced = append(replaced, filepath.Join(f.dir, f.name))
+		}
 	}
-	if err := h.writeFile(UnitDir, RunHelperServiceUnit(n), text); err != nil {
-		return fmt.Errorf("writing %s: %w", RunHelperServiceUnit(n), err)
-	}
-	return h.run("systemctl", "daemon-reload")
+	return replaced, h.run("systemctl", "daemon-reload")
 }
 
 // VarlinkFilePath is where WriteHelperLists puts the file, under h's root.

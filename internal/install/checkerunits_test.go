@@ -111,7 +111,6 @@ func newFakeHost(t *testing.T) *fakeHost {
 		}
 		return nil
 	}}
-	// What systemd-tmpfiles makes of the files, for the removal.
 	return f
 }
 
@@ -166,7 +165,7 @@ func wantFiles(n string) []string {
 
 func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 	f := newFakeHost(t)
-	if err := AddChecker(f.Host, "work"); err != nil {
+	if _, err := AddChecker(f.Host, "work"); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := f.names(t), wantFiles("work"); !slices.Equal(got, want) {
@@ -199,10 +198,12 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 	}
 }
 
+func addErr(h Host, n string) error { _, err := AddChecker(h, n); return err }
+
 func TestAddCheckerRefusesABadNameAndStopsAtAFailedStep(t *testing.T) {
 	f := newFakeHost(t)
 	for _, n := range []string{"", "../x", "A", "a b", "con"} {
-		if AddChecker(f.Host, n) == nil || RemoveChecker(f.Host, n) == nil {
+		if addErr(f.Host, n) == nil || RemoveChecker(f.Host, n) == nil {
 			t.Errorf("%q accepted", n)
 		}
 	}
@@ -211,7 +212,7 @@ func TestAddCheckerRefusesABadNameAndStopsAtAFailedStep(t *testing.T) {
 	}
 	// A failed folder step starts and enables nothing.
 	f.fail = "systemd-tmpfiles"
-	if AddChecker(f.Host, "work") == nil {
+	if addErr(f.Host, "work") == nil {
 		t.Fatal("no error")
 	}
 	if len(f.calls) != 1 {
@@ -220,7 +221,7 @@ func TestAddCheckerRefusesABadNameAndStopsAtAFailedStep(t *testing.T) {
 	// And nothing is left started by a failed enable.
 	f = newFakeHost(t)
 	f.fail = "systemctl enable"
-	if AddChecker(f.Host, "work") == nil || slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "systemctl start") }) {
+	if addErr(f.Host, "work") == nil || slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "systemctl start") }) {
 		t.Errorf("a failed enable started a unit: %v", f.calls)
 	}
 }
@@ -230,7 +231,7 @@ func TestAddCheckerRefusesABadNameAndStopsAtAFailedStep(t *testing.T) {
 func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 	f := newFakeHost(t)
 	for _, n := range []string{"one", "two"} {
-		if err := AddChecker(f.Host, n); err != nil {
+		if _, err := AddChecker(f.Host, n); err != nil {
 			t.Fatal(err)
 		}
 		f.makeRun(t, n)
@@ -242,7 +243,7 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 	if got, want := f.names(t), wantFiles("two"); !slices.Equal(got, want) {
 		t.Fatalf("after the first uninstall: %v, want %v", got, want)
 	}
-	if want := []string{"systemctl stop -- vettid-checker-one.path vettid-checker-one.service", "systemctl disable -- vettid-checker-one.path", "systemctl daemon-reload"}; !slices.Equal(f.calls, want) {
+	if want := []string{"systemctl stop -- vettid-checker-one.path", "systemctl stop -- vettid-checker-one.service", "systemctl disable -- vettid-checker-one.path", "systemctl daemon-reload"}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%v", f.calls)
 	}
 	if _, err := os.Stat(f.path("/run/vettid-checker/one")); err == nil {
@@ -267,7 +268,7 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 		}
 	}
 	if want := []string{
-		"systemctl stop -- vettid-checker-two.path vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path", "systemctl daemon-reload",
+		"systemctl stop -- vettid-checker-two.path", "systemctl stop -- vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path", "systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%v", f.calls)
 	}
@@ -282,7 +283,7 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 func TestRemoveCheckerCountsOnlyOtherPairings(t *testing.T) {
 	f := newFakeHost(t)
 	for _, n := range []string{"a", "a-b"} {
-		if err := AddChecker(f.Host, n); err != nil {
+		if _, err := AddChecker(f.Host, n); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -298,7 +299,7 @@ func TestRemoveCheckerCountsOnlyOtherPairings(t *testing.T) {
 // run again; a parent folder with a stray entry is left.
 func TestRemoveCheckerFailsClosed(t *testing.T) {
 	f := newFakeHost(t)
-	if err := AddChecker(f.Host, "work"); err != nil {
+	if _, err := AddChecker(f.Host, "work"); err != nil {
 		t.Fatal(err)
 	}
 	f.fail = "systemctl stop"
@@ -318,5 +319,222 @@ func TestRemoveCheckerFailsClosed(t *testing.T) {
 	}
 	if _, err := os.Stat(f.path("/run/vettid-checker/stray")); err != nil {
 		t.Error("a folder with no files of its own was removed")
+	}
+}
+
+// plant makes a file (or, with a trailing "/", a folder) under the fake
+// host's root.
+func (f *fakeHost) plant(t *testing.T, p string) {
+	t.Helper()
+	full := f.path(p)
+	if strings.HasSuffix(p, "/") {
+		if err := os.MkdirAll(full, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Which files make another pairing "remain" for the last-uninstall rule:
+// exactly vettid-checker-<m>.service, .path or .conf, with <m> not empty,
+// in the units' folder or the tmpfiles.d folder. Where one does, the shared
+// files and /run/vettid-policycheck stay; where none does, they go.
+func TestRemoveCheckerWhichFilesMakeAnotherPairing(t *testing.T) {
+	const u, c = UnitDir + "/", TmpfilesDir + "/"
+	for _, tc := range []struct {
+		name   string
+		file   string
+		others bool
+	}{
+		{"only a service", u + "vettid-checker-other.service", true},
+		{"only a path unit", u + "vettid-checker-other.path", true},
+		{"only a tmpfiles file", c + "vettid-checker-other.conf", true},
+		{"a name that is another's prefix", c + "vettid-checker-me-too.conf", true},
+		{"no suffix", u + "vettid-checker-other", false},
+		{"a drop-in folder alone", u + "vettid-checker-other.service.d/", false},
+		{"an empty name", c + "vettid-checker-.conf", false},
+		{"an empty name, a unit", u + "vettid-checker-.service", false},
+		{"another suffix", u + "vettid-checker-other.service.bak", false},
+		{"the shared file's own name", c + "vettid-checker.conf", false},
+		{"a unit's name in the tmpfiles folder", c + "vettid-checker-other.service", true},
+		{"a tmpfiles name in the units folder", u + "vettid-checker-other.conf", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHost(t)
+			if _, err := AddChecker(f.Host, "me"); err != nil {
+				t.Fatal(err)
+			}
+			f.makeRun(t, "me")
+			f.plant(t, tc.file)
+			if err := RemoveChecker(f.Host, "me"); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{c + CheckerSharedTmpfiles, c + PolicyCheckTmpfiles, PolicyCheckDir} {
+				if _, err := os.Lstat(f.path(p)); (err == nil) != tc.others {
+					t.Errorf("%s: present %v, with another pairing %v", p, err == nil, tc.others)
+				}
+			}
+			// The pairing's own are gone either way.
+			for _, p := range []string{u + CheckerPathUnit("me"), u + CheckerServiceUnit("me"), c + CheckerTmpfiles("me"), "/run/vettid-checker/me"} {
+				if _, err := os.Lstat(f.path(p)); err == nil {
+					t.Errorf("%s is left", p)
+				}
+			}
+		})
+	}
+}
+
+// The files are written through a temporary file and a rename: a link at
+// the destination is replaced and its target is not touched, no temporary
+// file is left, and the link is reported (a unit masked with a link to
+// /dev/null is unmasked by the file of the spec's text: chosen; not in the
+// spec).
+func TestAddCheckerReplacesALinkAndLeavesItsTarget(t *testing.T) {
+	f := newFakeHost(t)
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc := f.path(UnitDir + "/" + CheckerServiceUnit("work"))
+	conf := f.path(TmpfilesDir + "/" + CheckerSharedTmpfiles)
+	for _, l := range []string{svc, conf} {
+		if err := os.MkdirAll(filepath.Dir(l), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replaced, err := AddChecker(f.Host, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{TmpfilesDir + "/" + CheckerSharedTmpfiles, UnitDir + "/" + CheckerServiceUnit("work")}; !slices.Equal(replaced, want) {
+		t.Errorf("replaced %v, want %v", replaced, want)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("the link's target was written: %q", b)
+	}
+	for l, want := range map[string]string{svc: CheckerServiceText("work"), conf: CheckerSharedTmpfilesText()} {
+		st, err := os.Lstat(l)
+		if err != nil || !st.Mode().IsRegular() {
+			t.Errorf("%s is not a regular file now: %v", l, err)
+		}
+		if b, _ := os.ReadFile(l); string(b) != want {
+			t.Errorf("%s: %q", l, b)
+		}
+	}
+	if got, want := f.names(t), wantFiles("work"); !slices.Equal(got, want) {
+		t.Errorf("files %v, want %v (a temporary file left?)", got, want)
+	}
+	// A second add replaces nothing.
+	if replaced, err := AddChecker(f.Host, "work"); err != nil || len(replaced) != 0 {
+		t.Errorf("second add: %v, %v", replaced, err)
+	}
+}
+
+// Stopping names both units whatever files are there; a unit that is not
+// loaded is stopped already, and any other failure ends the removal with
+// the files kept.
+func TestRemoveCheckerStopsBothUnitsAlways(t *testing.T) {
+	f := newFakeHost(t)
+	if err := os.MkdirAll(f.path(UnitDir+"/paths.target.wants"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The path unit's file is gone, its enabling link and the service's file
+	// are left.
+	f.plant(t, UnitDir+"/"+CheckerServiceUnit("work"))
+	if err := os.Symlink("x", f.path(UnitDir+"/paths.target.wants/"+CheckerPathUnit("work"))); err != nil {
+		t.Fatal(err)
+	}
+	f.Host.Run = func(name string, args ...string) error {
+		line := name + " " + strings.Join(args, " ")
+		f.calls = append(f.calls, line)
+		if strings.HasPrefix(line, "systemctl stop") && strings.HasSuffix(line, "path") {
+			return errors.New("Failed to stop: Unit vettid-checker-work.path not loaded.")
+		}
+		return nil
+	}
+	if err := RemoveChecker(f.Host, "work"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"systemctl stop -- vettid-checker-work.path", "systemctl stop -- vettid-checker-work.service", "systemctl daemon-reload"}; !slices.Equal(f.calls, want) {
+		t.Errorf("commands:\n%s", strings.Join(f.calls, "\n"))
+	}
+	for _, p := range []string{UnitDir + "/paths.target.wants/" + CheckerPathUnit("work"), UnitDir + "/" + CheckerServiceUnit("work")} {
+		if _, err := os.Lstat(f.path(p)); err == nil {
+			t.Errorf("%s is left", p)
+		}
+	}
+	// Another failure of a stop is an error, with the service file kept.
+	f = newFakeHost(t)
+	f.plant(t, UnitDir+"/"+CheckerServiceUnit("work"))
+	f.fail = "systemctl stop -- vettid-checker-work.service"
+	if RemoveChecker(f.Host, "work") == nil {
+		t.Error("a failed stop of the service passed")
+	}
+	if _, err := os.Lstat(f.path(UnitDir + "/" + CheckerServiceUnit("work"))); err != nil {
+		t.Error("the service's file was removed after a failed stop")
+	}
+}
+
+// The steps that fail: each stops the add or the remove where it is, with
+// the later steps not run and the earlier ones' files kept.
+func TestAddAndRemoveCheckerFailedSteps(t *testing.T) {
+	// daemon-reload fails: nothing is enabled or started.
+	f := newFakeHost(t)
+	f.fail = "systemctl daemon-reload"
+	if addErr(f.Host, "work") == nil {
+		t.Fatal("a failed daemon-reload passed")
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "systemctl enable") || strings.HasPrefix(c, "systemctl start") {
+			t.Errorf("after a failed daemon-reload: %s", c)
+		}
+	}
+	// enable fails: nothing is started.
+	f = newFakeHost(t)
+	f.fail = "systemctl enable"
+	if addErr(f.Host, "work") == nil || slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "systemctl start") }) {
+		t.Errorf("a failed enable: %v", f.calls)
+	}
+	// The service's file can't be written (a folder is in its place): no
+	// command is run, no temporary file is left, and the units after it are
+	// not written.
+	f = newFakeHost(t)
+	f.plant(t, UnitDir+"/"+CheckerServiceUnit("work")+"/")
+	if addErr(f.Host, "work") == nil {
+		t.Fatal("a failed write passed")
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("commands after a failed write: %v", f.calls)
+	}
+	if got := f.names(t); slices.ContainsFunc(got, func(n string) bool {
+		return strings.Contains(n, ".tmp-") || strings.HasSuffix(n, CheckerPathUnit("work"))
+	}) {
+		t.Errorf("files after a failed write: %v", got)
+	}
+	// disable fails: the unit files stay, so the remove can be run again.
+	f = newFakeHost(t)
+	if err := addErr(f.Host, "work"); err != nil {
+		t.Fatal(err)
+	}
+	f.fail = "systemctl disable"
+	if RemoveChecker(f.Host, "work") == nil {
+		t.Fatal("a failed disable passed")
+	}
+	if got, want := f.names(t), wantFiles("work"); !slices.Equal(got, want) {
+		t.Errorf("a failed disable removed files: %v", got)
+	}
+	// daemon-reload fails at the end of a remove: reported, files gone.
+	f.fail = "systemctl daemon-reload"
+	if RemoveChecker(f.Host, "work") == nil {
+		t.Error("a failed final daemon-reload passed")
 	}
 }

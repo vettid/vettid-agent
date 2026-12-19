@@ -9,6 +9,7 @@ package install
 // checker file is there already.
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +24,20 @@ import (
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
-func rootCheckerTest(t *testing.T) Host {
+// pairingPaths are the six places a pairing's checker leaves files: its two
+// units, their enabling link, a drop-in folder, its tmpfiles.d file and its
+// /run folder.
+func pairingPaths(n string) []string {
+	return []string{
+		UnitDir + "/" + CheckerServiceUnit(n), UnitDir + "/" + CheckerPathUnit(n), UnitDir + "/paths.target.wants/" + CheckerPathUnit(n),
+		UnitDir + "/" + CheckerServiceUnit(n) + ".d", TmpfilesDir + "/" + CheckerTmpfiles(n), "/run/vettid-checker/" + n,
+	}
+}
+
+// rootCheckerTest skips unless this is a computer to change: nothing of
+// the shared files or of the named pairings is there.
+func rootCheckerTest(t *testing.T, names ...string) Host {
+	t.Helper()
 	t.Helper()
 	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
 		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
@@ -31,7 +45,11 @@ func rootCheckerTest(t *testing.T) Host {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		t.Skip("no systemctl")
 	}
-	for _, p := range []string{"/run/vettid-checker", "/run/vettid-policycheck", TmpfilesDir + "/" + CheckerSharedTmpfiles, TmpfilesDir + "/" + PolicyCheckTmpfiles} {
+	paths := []string{"/run/vettid-checker", "/run/vettid-policycheck", TmpfilesDir + "/" + CheckerSharedTmpfiles, TmpfilesDir + "/" + PolicyCheckTmpfiles}
+	for _, n := range names {
+		paths = append(paths, pairingPaths(n)...)
+	}
+	for _, p := range paths {
 		if _, err := os.Lstat(p); err == nil {
 			t.Skip(p + " is there: not a computer to change")
 		}
@@ -91,11 +109,11 @@ func cleanupChecker(t *testing.T, h Host, names ...string) {
 // come back from the tmpfiles.d files as they do at a boot. Uninstalling
 // the first leaves the shared files; uninstalling the last takes them.
 func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
-	h := rootCheckerTest(t)
+	h := rootCheckerTest(t, "vtca", "vtcb")
 	cleanupChecker(t, h, "vtca", "vtcb")
 	for _, n := range []string{"vtca", "vtcb"} {
-		if err := AddChecker(h, n); err != nil {
-			t.Fatalf("AddChecker %s: %v", n, err)
+		if replaced, err := AddChecker(h, n); err != nil || len(replaced) != 0 {
+			t.Fatalf("AddChecker %s: %v, replaced %v", n, err, replaced)
 		}
 	}
 	// The texts verify as systemd reads them (the program replaced by one
@@ -194,6 +212,43 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 	}
 }
 
+// An add that fails partway (the folders, the enabling or the start) leaves
+// files and perhaps a link; the remove after it takes every one of them,
+// and the shared files with it.
+func TestRootCheckerRemoveAfterAPartialAdd(t *testing.T) {
+	h := rootCheckerTest(t, "vtcp")
+	cleanupChecker(t, h, "vtcp")
+	for _, failAt := range []string{"systemd-tmpfiles", "systemctl enable", "systemctl start"} {
+		inj := h
+		inj.Run = func(name string, args ...string) error {
+			if strings.HasPrefix(name+" "+strings.Join(args, " "), failAt) {
+				return errors.New("injected")
+			}
+			return h.run(name, args...)
+		}
+		if _, err := AddChecker(inj, "vtcp"); err == nil || !strings.Contains(err.Error(), "injected") {
+			t.Fatalf("%s: AddChecker: %v", failAt, err)
+		}
+		if _, err := os.Lstat(UnitDir + "/" + CheckerPathUnit("vtcp")); err != nil {
+			t.Fatalf("%s: the partial add wrote no unit", failAt)
+		}
+		if err := RemoveChecker(h, "vtcp"); err != nil {
+			t.Fatalf("%s: RemoveChecker: %v", failAt, err)
+		}
+		for _, p := range append(pairingPaths("vtcp"), "/run/vettid-checker", "/run/vettid-policycheck", TmpfilesDir+"/"+CheckerSharedTmpfiles, TmpfilesDir+"/"+PolicyCheckTmpfiles) {
+			gone(t, p)
+		}
+		for _, u := range []string{CheckerServiceUnit("vtcp"), CheckerPathUnit("vtcp")} {
+			if got := show(t, u, "LoadState"); got != "not-found" {
+				t.Errorf("%s: after the remove, %s: %s", failAt, u, got)
+			}
+		}
+		if got := show(t, CheckerPathUnit("vtcp"), "ActiveState"); got != "inactive" {
+			t.Errorf("%s: %s is %s", failAt, CheckerPathUnit("vtcp"), got)
+		}
+	}
+}
+
 // The helper's lists on a real systemd (AGENT-LINUX-CHECKER §8, "install
 // writes the lists"): the real sockets under /run/systemd judged, varlink.json
 // written and accepted by the helper's reader, and the unit's
@@ -232,7 +287,7 @@ func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 		slices.SortFunc(f.Hidden, func(a, b runhelper.VarlinkHidden) int { return strings.Compare(a.Path, b.Path) })
 		return f, nil
 	}
-	if err := WriteHelperLists(h, n, HelperOptions{}, real); err != nil {
+	if _, err := WriteHelperLists(h, n, HelperOptions{}, real); err != nil {
 		t.Fatalf("WriteHelperLists: %v", err)
 	}
 	b, err := os.ReadFile(filepath.Join(cfg, runhelper.VarlinkFileName))
@@ -282,7 +337,7 @@ func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 		}
 	}
 	// An upgrade rewrites both from a new judging.
-	if err := WriteHelperLists(h, n, HelperOptions{}, func() (runhelper.VarlinkFile, error) { return runhelper.VarlinkFile{V: 1}, nil }); err != nil {
+	if _, err := WriteHelperLists(h, n, HelperOptions{}, func() (runhelper.VarlinkFile, error) { return runhelper.VarlinkFile{V: 1}, nil }); err != nil {
 		t.Fatalf("the upgrade: %v", err)
 	}
 	if got := strings.Fields(show(t, RunHelperServiceUnit(n), "InaccessiblePaths")); slices.Contains(got, "-"+fake) || slices.Contains(got, fake) {
