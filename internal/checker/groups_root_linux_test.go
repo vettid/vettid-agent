@@ -445,7 +445,7 @@ func TestRootGroupsStoppedSetuidRootProgramHoldingARemovedGroup(t *testing.T) {
 	helper := filepath.Join(dir, "stopper")
 	runCmd(t, "cp", os.Args[0], helper)
 	runCmd(t, "chown", "root:root", helper)
-	if err := os.Chmod(helper, 0o4755); err != nil {
+	if err := os.Chmod(helper, os.ModeSetuid|0o755); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(helper)

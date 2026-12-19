@@ -252,11 +252,12 @@ func TestScanTheGroupDatabase(t *testing.T) {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
 	}
-	// The database is asked about the member of the scan.
-	var asked uint32
-	_, _ = (&ProcGroups{Proc: f.root, DB: func(u uint32) (uint32, []uint32, error) { asked = u; return 1000, []uint32{1000}, nil }}).Scan(context.Background(), 4242)
-	if asked != 4242 {
-		t.Errorf("asked for %d", asked)
+	// The database is asked about the member of the scan first, then about
+	// root.
+	var asked []uint32
+	_, _ = (&ProcGroups{Proc: f.root, DB: func(u uint32) (uint32, []uint32, error) { asked = append(asked, u); return 1000, []uint32{1000}, nil }}).Scan(context.Background(), 4242)
+	if !slices.Equal(asked, []uint32{4242, 0}) {
+		t.Errorf("asked for %v", asked)
 	}
 }
 
