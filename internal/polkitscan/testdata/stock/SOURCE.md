@@ -81,7 +81,7 @@ the file's own, kept in its text.
 
 ### Fedora 45
 
-- cosmic-initial-setup 1.12.0-2.fc45: the package is GPL-3.0-only with many Rust dependency licenses (see its License tag); the rules file is the gnome-initial-setup rule of GPL-2.0-or-later origin
+- cosmic-initial-setup 1.12.0-2.fc45: the package is GPL-3.0-only with many Rust dependency licenses (see its License tag)
 - bolt 0.9.11-2.fc45: LGPL-2.1-or-later
 - brltty 6.9.1-9.fc45: LGPL-2.0-or-later AND LGPL-2.1-or-later AND GPL-2.0-or-later
 - dnf5daemon-server-polkit 5.4.10.0-1.fc45: GPL-2.0-or-later

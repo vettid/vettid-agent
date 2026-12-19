@@ -8,7 +8,9 @@
 // The answer is one of three: None (no rule grants on absence, proved),
 // Found (a rule clearly does), Undecided (the scan can't tell). The scan is
 // a closed whitelist, incomplete but sound: whatever it doesn't fully
-// understand is Undecided, never None. The grammar is in strict.go; the
+// understand is Undecided, never None, but for a short table of exact stock
+// files, each accepted by the sha256 of its whole content after a reader went
+// through it (listed.go). The grammar is in strict.go; the
 // folders and the order polkit reads them in are in source.go.
 //
 // Reasons are fixed codes, never text from a file.
