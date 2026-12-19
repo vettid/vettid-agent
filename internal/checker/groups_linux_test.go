@@ -175,9 +175,12 @@ func TestScanTheGroupDatabase(t *testing.T) {
 		want string
 	}{
 		"a member the database does not know": {func(uint32) (uint32, []uint32, error) { return 0, nil, errors.New("no such user") }, CodeGroupsDB},
-		"a database that gives no group":      {func(uint32) (uint32, []uint32, error) { return 1000, nil, nil }, CodeGroupsDB},
-		"a database whose list is the held":   {func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 27, 4}, nil }, ""},
-		"a database with one group more":      {func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27, 5}, nil }, CodeGroupsDiffer},
+		"a database that fails, with a list": {func(uint32) (uint32, []uint32, error) {
+			return 1000, []uint32{1000, 4, 27}, errors.New("failed half way")
+		}, CodeGroupsDB},
+		"a database that gives no group":    {func(uint32) (uint32, []uint32, error) { return 1000, nil, nil }, CodeGroupsDB},
+		"a database whose list is the held": {func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 27, 4}, nil }, ""},
+		"a database with one group more":    {func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27, 5}, nil }, CodeGroupsDiffer},
 		"the primary alone from a database that lists no more": {func(uint32) (uint32, []uint32, error) {
 			return 1000, []uint32{1000, 4, 27}, nil
 		}, ""},
