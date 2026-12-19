@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -53,20 +54,47 @@ func (OSSource) ReadDir(dir string) ([]string, error) {
 	return names, nil
 }
 
-// ReadFile implements Source.
+// linkOwner is the owner a link's target must have: root (tests change it).
+var linkOwner uint32
+
+// plainName says a link's target is a name in the same folder: not empty,
+// no "/", not "." or "..", no NUL.
+func plainName(n string) bool {
+	return n != "" && n != "." && n != ".." && !strings.ContainsAny(n, "/\x00")
+}
+
+// ReadFile implements Source. A link in the folder is followed once, to a
+// plain name of the same folder, opened O_NOFOLLOW from the folder's own
+// descriptor, so a link to a link, an absolute link, or one with a "/" or
+// ".." in it is ErrSymlink; the target must be a regular file owned by root
+// and not writable by group or other.
 func (OSSource) ReadFile(dir, name string, max int) ([]byte, error) {
 	dfd, err := openDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer unix.Close(dfd)
-	fd, err := unix.Openat(dfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
+	fd, err := unix.Openat(dfd, name, flags, 0)
+	linked := false
 	switch {
 	case err == nil:
 	case errors.Is(err, unix.ENOENT):
 		return nil, ErrAbsent
 	case errors.Is(err, unix.ELOOP):
-		return nil, ErrSymlink
+		buf := make([]byte, 256)
+		n, rerr := unix.Readlinkat(dfd, name, buf)
+		if rerr != nil || n >= len(buf) || !plainName(string(buf[:n])) {
+			return nil, ErrSymlink
+		}
+		fd, err = unix.Openat(dfd, string(buf[:n]), flags, 0)
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) {
+			return nil, ErrSymlink // dangling, or a link to a link
+		}
+		if err != nil {
+			return nil, err
+		}
+		linked = true
 	default:
 		return nil, err
 	}
@@ -78,6 +106,9 @@ func (OSSource) ReadFile(dir, name string, max int) ([]byte, error) {
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, ErrNotRegular
+	}
+	if linked && (st.Uid != linkOwner || st.Mode&0o022 != 0) {
+		return nil, ErrUntrusted
 	}
 	b, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
 	if err != nil {

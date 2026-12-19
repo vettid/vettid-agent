@@ -353,9 +353,15 @@ func TestScanRules(t *testing.T) {
 			}
 		}
 	})
-	t.Run("a file gone since the listing is skipped", func(t *testing.T) {
-		if v, _ := run(newMem().putErr(etc, "a.rules", ErrAbsent).put(etc, "b.rules", presence)); v != None {
-			t.Error(v)
+	t.Run("a file gone since the listing is undecided", func(t *testing.T) {
+		// polkitd may still hold the rules it read before the file went
+		if v, r := run(newMem().putErr(etc, "a.rules", ErrAbsent).put(etc, "b.rules", presence)); v != Undecided || r != ReasonGone {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("an untrusted link target is undecided", func(t *testing.T) {
+		if v, r := run(newMem().putErr(etc, "a.rules", ErrUntrusted)); v != Undecided || r != ReasonUntrusted {
+			t.Error(Describe(v, r))
 		}
 	})
 	t.Run("too many files", func(t *testing.T) {

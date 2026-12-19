@@ -27,6 +27,15 @@ var stockNotListed = map[string]bool{
 	"fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules": true,
 }
 
+// Fedora's firewalld ships the rules of a desktop as a ".choice" file and its
+// %posttrans scriptlet links org.fedoraproject.FirewallD1.rules to it, in the
+// same folder, by a plain relative name, on workstation, silverblue, kde and
+// kinoite (testdata/stock/SOURCE.md). The link's name is what polkit loads.
+const (
+	firewalldLink   = "org.fedoraproject.FirewallD1.rules"
+	firewalldChoice = "org.fedoraproject.FirewallD1.desktop.rules.choice"
+)
+
 func stockText(t *testing.T, rel string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "stock", rel))
@@ -142,16 +151,22 @@ func TestStockDesktopSets(t *testing.T) {
 			[]string{"bolt", "brltty", "fwupd", "gamemode-daemon", "geoclue-2.0", "gnome-control-center-data", "gnome-initial-setup", "gnome-remote-desktop",
 				"gvfs-backends", "network-manager", "packagekit", "policykit-desktop-privileges", "polkitd", "sssd-common", "systemd"}, Undecided, None},
 		{"Fedora 45 KDE", "fedora-45",
-			[]string{"bolt", "brltty", "fedora-third-party", "flatpak", "fwupd", "geoclue2", "kde-settings", "NetworkManager", "PackageKit", "plasma-setup",
+			[]string{"bolt", "brltty", "fedora-third-party", "firewalld", "flatpak", "fwupd", "geoclue2", "kde-settings", "NetworkManager", "PackageKit", "plasma-setup",
 				"polkit", "polkit-pkla-compat", "sssd-common", "systemd", "systemd-networkd", "upower"}, Undecided, None},
 		{"Fedora 45 Workstation", "fedora-45",
-			[]string{"bolt", "brltty", "dnf5daemon-server-polkit", "fedora-third-party", "flatpak", "fwupd", "gamemode", "gdm", "geoclue2", "gnome-control-center",
+			[]string{"bolt", "brltty", "dnf5daemon-server-polkit", "fedora-third-party", "firewalld", "flatpak", "fwupd", "gamemode", "gdm", "geoclue2", "gnome-control-center",
 				"gnome-initial-setup", "gnome-remote-desktop", "gvfs", "libvirt-daemon-common", "malcontent", "NetworkManager", "PackageKit", "polkit",
 				"polkit-pkla-compat", "sssd-common", "systemd", "systemd-networkd", "upower"}, Undecided, Undecided},
 	}
 	for _, s := range sets {
 		m := newMem()
 		for _, pkg := range s.pkgs {
+			if pkg == "firewalld" {
+				// installed as the package's scriptlet leaves it: the name
+				// org.fedoraproject.FirewallD1.rules is a link to the .choice file
+				m.put(usr, firewalldLink, string(stockText(t, s.dist+"/firewalld/"+firewalldChoice)))
+				continue
+			}
 			files, err := filepath.Glob(filepath.Join("testdata", "stock", s.dist, pkg, "*.rules"))
 			if err != nil || len(files) == 0 {
 				t.Fatalf("%s: no files for %s", s.name, pkg)
@@ -177,5 +192,20 @@ func TestStockDesktopSets(t *testing.T) {
 		if v == None && s.strict == None && r != ReasonClear {
 			t.Errorf("%s: the reason %s should be clear", s.name, r)
 		}
+	}
+}
+
+// The rules of the firewalld link, judged under the link's name, are a
+// presence grant: clear by the whitelist alone.
+func TestFirewalldChoice(t *testing.T) {
+	b := stockText(t, "fedora-45/firewalld/"+firewalldChoice)
+	withoutList(t, func() {
+		if v, r := ScanFile(firewalldLink, b); v != None || r != ReasonClear {
+			t.Errorf("%s", Describe(v, r))
+		}
+	})
+	// and not loaded under its own name: it doesn't end in ".rules"
+	if v, r := ScanFile(firewalldChoice, b); v != None || r != ReasonNotLoaded {
+		t.Errorf("%s", Describe(v, r))
 	}
 }

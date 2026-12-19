@@ -53,6 +53,8 @@ const (
 	ReasonEscape       Reason = "polkitscan:escape"         // Undecided: an escape in an identifier, or in a group name
 	ReasonHTMLComment  Reason = "polkitscan:html_comment"   // Undecided: "<!--" or "-->" outside a string or comment
 	ReasonEncoding     Reason = "polkitscan:encoding"       // Undecided: not valid UTF-8 (the engine reads overlong forms as other characters), or a U+2028/9 in a string
+	ReasonGone         Reason = "polkitscan:gone"           // Undecided: a listed file gone before it was read (polkitd may still hold its rules)
+	ReasonUntrusted    Reason = "polkitscan:untrusted"      // Undecided: a link's target not owned by root, or writable by group or other
 	ReasonUnicode      Reason = "polkitscan:unicode"        // Undecided: a character outside ASCII outside a string or comment
 	ReasonUnknownToken Reason = "polkitscan:unknown_token"  // Undecided: a token not in the whitelist
 	ReasonUnknownCall  Reason = "polkitscan:unknown_call"   // Undecided: a call that is not a known polkit API
@@ -196,7 +198,11 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 		switch {
 		case err == nil:
 		case isErr(err, ErrAbsent):
-			continue // gone since the listing: polkit would not read it either
+			note(Undecided, ReasonGone) // gone since the listing: polkitd may still hold its rules
+			continue
+		case isErr(err, ErrUntrusted):
+			note(Undecided, ReasonUntrusted)
+			continue
 		case isErr(err, ErrTooLarge):
 			note(Undecided, ReasonTooLarge)
 			continue

@@ -20,10 +20,12 @@ import (
 //     polkit.Result;
 //   - uses its second parameter only as .user, .local, .active, .system_unit
 //     or .no_new_privileges, and never passes, stores or logs it;
-//   - for the pkla glue: hands only the user's name, and "local" and "active",
-//     to a program that looks groups up by that name in the group database
-//     (polkit-pkla-compat's pkla-check-authorization takes them from
-//     getgrouplist on the user name), never the caller's held groups.
+//   - for the pkla glue: hands the helper program only the user's name,
+//     "local", "active" and the action id. That alone makes the entry sound:
+//     the helper is given no handle on the caller's process or its groups, so
+//     whatever it does with them, it can't depend on groups the caller holds
+//     (polkit-pkla-compat's own helper looks groups up by that name in the
+//     group database, which agrees, but the entry doesn't rest on it).
 //
 // The answer for such a file is None for ScanFile, and for ScanRules when
 // every other file of the folders is clear or listed too: a listed file is
