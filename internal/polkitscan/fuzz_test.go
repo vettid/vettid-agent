@@ -8,7 +8,9 @@ import (
 	"testing"
 )
 
-var negGroup = regexp.MustCompile(`![ \t\r\n\v\f]*[A-Za-z_$][A-Za-z0-9_$]*[ \t\r\n\v\f]*\.[ \t\r\n\v\f]*isIn`)
+var negGroup = regexp.MustCompile(`(![ \t\r\n\v\f]*)+[A-Za-z_$][A-Za-z0-9_$]*[ \t\r\n\v\f]*\.[ \t\r\n\v\f]*isIn`)
+
+var paramList = regexp.MustCompile(`function[ \t\r\n\v\f]*\([^)]*\)`)
 
 var addCall = regexp.MustCompile(`polkit[ \t\r\n\v\f]*\.[ \t\r\n\v\f]*add(Admin)?Rule`)
 
@@ -69,6 +71,7 @@ func noneOracle(src string) string {
 	if strings.Trim(code, " \t\r\n\v\f;\u2028\u2029") == "" {
 		return ""
 	}
+	code = paramList.ReplaceAllString(code, "function()") // a parameter may be named anything
 	if !addCall.MatchString(code) {
 		return "none without a rule"
 	}
@@ -76,13 +79,15 @@ func noneOracle(src string) string {
 		code = strings.ReplaceAll(code, op, " ")
 	}
 	for _, bad := range []string{"`", "eval", "Function", "\\", "=", "var ", "let ", "const ", "for", "while", "arguments", "switch", "[",
-		"/", "<!--", "-->", "++", "--", "this", "Subject", "Action", "Details", "Object", "prototype", "defineProperty", "assign", "spawn", "globalThis"} {
+		"/", "<!--", "-->", "++", "--", "this", "Object", "prototype", "defineProperty", "assign", "spawn", "globalThis"} {
 		if strings.Contains(code, bad) && !(bad == "[" && strings.Contains(code, "addAdminRule")) {
 			return "none with " + bad
 		}
 	}
-	if negGroup.MatchString(code) {
-		return "none with a negated group predicate"
+	for _, m := range negGroup.FindAllString(code, -1) {
+		if strings.Count(m, "!")%2 == 1 {
+			return "none with a negated group predicate"
+		}
 	}
 	return ""
 }
