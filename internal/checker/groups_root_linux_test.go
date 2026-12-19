@@ -518,19 +518,29 @@ func TestRootGroupsSdPamCannotBeFakedByTheMember(t *testing.T) {
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	sleep, _ := exec.LookPath("sleep")
+	// The copy is of the shell, which does not dispatch on its own name (a
+	// copy of sleep named "(sd-pam)" is an unknown utility where coreutils is
+	// the multicall uutils binary, and ends at once).
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	copyTo := filepath.Join(dir, "(sd-pam)")
-	runCmd(t, "cp", sleep, copyTo)
-	if out, err := asMember("(setsid '" + copyTo + "' 120 >/dev/null 2>&1 &) ; sleep 0.3"); err != nil {
+	runCmd(t, "cp", sh, copyTo)
+	const loop = "while :; do sleep 1; done"
+	uid := strconv.Itoa(int(m.uid))
+	if out, err := asMember("(setsid '" + copyTo + "' -c '" + loop + "' >/dev/null 2>&1 &) ; sleep 0.3"); err != nil {
 		t.Fatalf("%v %s", err, out)
+	}
+	if pid := runningCopy(copyTo, uid); pid == "" {
+		t.Fatalf("the copy of the shell named (sd-pam) is not running:\n%s", memberStatuses(m.uid))
 	}
 	// 4. From a service of its own (systemd-run --user) the member moves a
 	// copy named "(sd-pam)" into init.scope, and its parent is the manager's
 	// then. It holds the member's groups, so it is no difference, and the
 	// scan stays clean with it there.
-	uid := strconv.Itoa(int(m.uid))
 	mv := filepath.Join(dir, "mv.sh")
-	if err := os.WriteFile(mv, []byte("echo $$ > "+scope+"\nexec '"+copyTo+"' 120\n"), 0o755); err != nil {
+	if err := os.WriteFile(mv, []byte("echo $$ > "+scope+"\nexec '"+copyTo+"' -c '"+loop+"'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	run := exec.Command("systemd-run", "--user", "--quiet", "sh", mv)
@@ -655,6 +665,19 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 	if len(pids) < 10 {
 		t.Errorf("only %d different pids were seen: the process did not hop", len(pids))
 	}
+}
+
+// runningCopy gives the pid of a process of the account that runs the program
+// at path, or "".
+func runningCopy(path, uid string) string {
+	out, _ := exec.Command("pgrep", "-U", uid).Output()
+	for _, pid := range strings.Fields(string(out)) {
+		cl, _ := os.ReadFile("/proc/" + pid + "/cmdline")
+		if strings.HasPrefix(string(cl), path+"\x00") {
+			return pid
+		}
+	}
+	return ""
 }
 
 // movedSdPam gives the pid of a process running the program at path whose
