@@ -110,34 +110,16 @@ func newKeyOps() *keyOps {
 // file's creation is install's, a later part). The lock is held until the
 // returned function runs, or the process ends.
 func (k *keyOps) takeLock(n string) (func(), error) {
-	dir := k.configDir(n)
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+	release, err := channel.TakeLock(k.configDir(n))
+	switch {
+	case errors.Is(err, channel.ErrNotInstalled):
 		return nil, errors.New(textNotInstalled)
+	case errors.Is(err, channel.ErrLockBusy):
+		return nil, errors.New(textKeyBusy)
+	case err != nil:
+		return nil, err
 	}
-	if err := channel.CheckRootFolders(dir); err != nil {
-		return nil, fmt.Errorf("the configuration folder is not safe to use: %v", err)
-	}
-	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("the lock can't be opened: %v", err)
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != 0 || st.Nlink != 1 {
-		f.Close()
-		return nil, errors.New("the lock is not a file of root's")
-	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("the lock's mode can't be set: %v", err)
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		f.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, errors.New(textKeyBusy)
-		}
-		return nil, fmt.Errorf("the lock can't be taken: %v", err)
-	}
-	return func() { f.Close() }, nil
+	return release, nil
 }
 
 // keyStepTimeout bounds one systemctl run of the elevated key steps (a

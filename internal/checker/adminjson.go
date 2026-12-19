@@ -1,0 +1,291 @@
+package checker
+
+// The format of /etc/vettid-agent/<n>/admin.json, the last administrator
+// check (AGENT-LINUX-RUNTIME §2, §11.3, §11.4): root's file with the
+// connector's group, mode 0640. The runtime note fixes what it holds (the
+// time, the reasons and the reported settings as fixed codes, never a rule's
+// or a file's text; the policy check's digests, §11.4; the findings of the
+// other checks, which the policy-check oneshot carries forward) and leaves
+// the layout to the code, so the layout is chosen (not in the spec).
+//
+//	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
+//	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
+//	           "d":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>",
+//	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
+//	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
+//
+// Only "policy" is the policy-check oneshot's; "parts" are the findings of
+// the others (install, the elevated status), each with the shape of a
+// part's first five keys. The top-level "result" is the merge of all six.
+//
+// The file is written canonically (this file's Marshal) and read only if it
+// is exactly what Marshal gives for what it holds, so an unknown field, a
+// missing one, a wrong type, a repeated or differently cased key, a number
+// in another form, white space, or anything after the object is refused
+// without emulating a lenient reader.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+// Limits (chosen; not in the spec).
+const (
+	MaxAdmin        = 1 << 20 // bytes of the file
+	maxAdminFiles   = 2048    // entries of policy.files
+	maxAdminCodes   = 256     // codes in one list
+	maxAdminPathLen = 4096    // a path or a link's target (PATH_MAX)
+)
+
+// ErrBadAdmin is any admin.json that is not exactly the format.
+var ErrBadAdmin = errors.New("admin.json is not in the format")
+
+// AdminPart is one check's finding: when it was made (unix seconds, for
+// the member's status only; never compared with a clock), its result, and
+// the codes of AGENT-LINUX-RUNTIME §11.3: the reasons the member is an
+// administrator, what could not be checked, and the reported settings.
+type AdminPart struct {
+	Made       int64    `json:"made"`
+	Result     string   `json:"result"`
+	Admin      []string `json:"admin"`
+	NotChecked []string `json:"not_checked"`
+	Reported   []string `json:"reported"`
+}
+
+// FileDigest is one allowed helper program's or one `.policy` file's
+// record (§11.4): its path and SHA-256, and for a link the target string
+// (dpkg doesn't record a link's target, so it is recorded here and a
+// changed one counts as a changed file); "" for a file that is not a link.
+type FileDigest struct {
+	Path   string `json:"path"`
+	Digest string `json:"digest"`
+	Link   string `json:"link"`
+}
+
+// AdminPolicy is the policy-check oneshot's part: a part, and the digests
+// the helper compares at a run start: D of polkit's inputs (AGENT-LINUX-
+// CHECKER §5.2), the digests of /etc/subgid and nsswitch.conf (§11.5), and
+// the files' (§11.4). A digest that could not be made is "", which only a
+// not-checked part may hold.
+type AdminPolicy struct {
+	AdminPart
+	D        string       `json:"d"`
+	Subgid   string       `json:"subgid"`
+	Nsswitch string       `json:"nsswitch"`
+	Files    []FileDigest `json:"files"`
+}
+
+// AdminParts are the findings of the other checks, which the policy-check
+// oneshot carries forward and never writes (§11.4). The names are those of
+// §11.4's list: "the snapd and Kubernetes items, the sudo, PAM and group
+// findings" (chosen: the five names).
+type AdminParts struct {
+	Groups     AdminPart `json:"groups"`
+	Kubernetes AdminPart `json:"kubernetes"`
+	Pam        AdminPart `json:"pam"`
+	Snapd      AdminPart `json:"snapd"`
+	Sudo       AdminPart `json:"sudo"`
+}
+
+// AdminFile is admin.json.
+type AdminFile struct {
+	V      int         `json:"v"`
+	Made   int64       `json:"made"`
+	Result string      `json:"result"`
+	Policy AdminPolicy `json:"policy"`
+	Parts  AdminParts  `json:"parts"`
+}
+
+// Named returns the other parts with their names, in the file's order.
+func (p *AdminParts) Named() []struct {
+	Name string
+	Part *AdminPart
+} {
+	return []struct {
+		Name string
+		Part *AdminPart
+	}{{"groups", &p.Groups}, {"kubernetes", &p.Kubernetes}, {"pam", &p.Pam}, {"snapd", &p.Snapd}, {"sudo", &p.Sudo}}
+}
+
+var (
+	codeRE   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}(:[a-z0-9_.-]{1,40})?$`)
+	digestRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+func sortedUnique(l []string) []string {
+	out := append([]string{}, l...)
+	sort.Strings(out)
+	n := 0
+	for i, s := range out {
+		if i == 0 || s != out[n-1] {
+			out[n] = s
+			n++
+		}
+	}
+	return out[:n]
+}
+
+func (p AdminPart) canon() AdminPart {
+	p.Admin, p.NotChecked, p.Reported = sortedUnique(p.Admin), sortedUnique(p.NotChecked), sortedUnique(p.Reported)
+	return p
+}
+
+// Canon is f with its lists sorted and without repeats, and no list nil.
+func (f AdminFile) Canon() AdminFile {
+	f.Policy.AdminPart = f.Policy.AdminPart.canon()
+	f.Policy.Files = append([]FileDigest{}, f.Policy.Files...)
+	sort.Slice(f.Policy.Files, func(i, j int) bool { return f.Policy.Files[i].Path < f.Policy.Files[j].Path })
+	for _, n := range f.Parts.Named() {
+		*n.Part = n.Part.canon()
+	}
+	return f
+}
+
+// Merge is the result of the whole file: admin if any part says admin, else
+// not checked if any does, else clear (chosen; not in the spec: "never
+// writes clear for what it didn't check", §11.4).
+func (f AdminFile) Merge() string {
+	parts := []string{f.Policy.Result}
+	for _, n := range f.Parts.Named() {
+		parts = append(parts, n.Part.Result)
+	}
+	out := ResultClear
+	for _, r := range parts {
+		switch r {
+		case ResultAdmin:
+			return ResultAdmin
+		case ResultNotChecked:
+			out = ResultNotChecked
+		}
+	}
+	return out
+}
+
+func validResult(r string) bool {
+	return r == ResultClear || r == ResultAdmin || r == ResultNotChecked
+}
+
+func validCodes(l []string) bool {
+	if len(l) > maxAdminCodes {
+		return false
+	}
+	for i, c := range l {
+		if !codeRE.MatchString(c) || (i > 0 && l[i-1] >= c) { // sorted, no repeat
+			return false
+		}
+	}
+	return true
+}
+
+func (p AdminPart) valid() bool {
+	if p.Made < 0 || !validResult(p.Result) || !validCodes(p.Admin) || !validCodes(p.NotChecked) || !validCodes(p.Reported) {
+		return false
+	}
+	switch p.Result {
+	case ResultClear:
+		return len(p.Admin) == 0 && len(p.NotChecked) == 0
+	case ResultAdmin:
+		return len(p.Admin) > 0
+	}
+	return len(p.NotChecked) > 0
+}
+
+func plainText(s string) bool {
+	if len(s) > maxAdminPathLen || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate says whether f holds only what the format allows. It judges f
+// as it is: Canon first for a value that was built, not read.
+func (f AdminFile) Validate() error {
+	bad := func() error { return ErrBadAdmin }
+	if f.V != 1 || f.Made < 0 || !validResult(f.Result) || f.Result != f.Merge() {
+		return bad()
+	}
+	if !f.Policy.AdminPart.valid() {
+		return bad()
+	}
+	for _, n := range f.Parts.Named() {
+		if !n.Part.valid() {
+			return bad()
+		}
+	}
+	// A digest that could not be made is "": only a part that says it could
+	// not check holds one.
+	for _, d := range []string{f.Policy.D, f.Policy.Subgid, f.Policy.Nsswitch} {
+		if d == "" && f.Policy.Result != ResultNotChecked || d != "" && !digestRE.MatchString(d) {
+			return bad()
+		}
+	}
+	if len(f.Policy.Files) > maxAdminFiles {
+		return bad()
+	}
+	for i, e := range f.Policy.Files {
+		if !path.IsAbs(e.Path) || path.Clean(e.Path) != e.Path || !plainText(e.Path) || !plainText(e.Link) || !digestRE.MatchString(e.Digest) {
+			return bad()
+		}
+		if i > 0 && f.Policy.Files[i-1].Path >= e.Path {
+			return bad()
+		}
+	}
+	return nil
+}
+
+// Marshal is the file's content: the canonical form of f, refused if f is
+// not valid.
+func (f AdminFile) Marshal() ([]byte, error) {
+	f = f.Canon()
+	if err := f.Validate(); err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(f)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxAdmin {
+		return nil, ErrBadAdmin
+	}
+	return b, nil
+}
+
+// ParseAdmin reads admin.json strictly (see the top of this file).
+func ParseAdmin(b []byte) (AdminFile, error) {
+	if len(b) > MaxAdmin {
+		return AdminFile{}, ErrBadAdmin
+	}
+	var f AdminFile
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil {
+		return AdminFile{}, ErrBadAdmin
+	}
+	// What was read must be exactly what Marshal gives for it: Go's decoder
+	// would otherwise keep the last of two equal keys, match "Result" to
+	// "result", read null as an empty list and leave a missing field zero.
+	canon, err := f.Marshal()
+	if err != nil || !bytes.Equal(canon, b) {
+		return AdminFile{}, ErrBadAdmin
+	}
+	return f.Canon(), nil
+}
+
+// UnbuiltPart is a part nothing has written yet: "not checked", with the
+// code external:<name> of the part that is not built here
+// (admincheck.NExternal; AGENT-LINUX-RUNTIME §11.4, "never writes clear for
+// what it didn't check").
+func UnbuiltPart(name string, made int64) AdminPart {
+	return AdminPart{Made: made, Result: ResultNotChecked, NotChecked: []string{"external:" + strings.ToLower(name)}}
+}

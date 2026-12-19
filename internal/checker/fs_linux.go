@@ -85,6 +85,13 @@ var ErrFile = errors.New("the file is not a regular file of the right owner, mod
 // file owned by owner with one link, mode 0600 and at most max bytes. A
 // file that is not there is returned as unix.ENOENT.
 func ReadFileAt(dirfd int, name string, max int64, owner uint32) ([]byte, error) {
+	return ReadOwnedFileAt(dirfd, name, max, owner, -1, 0o600)
+}
+
+// ReadOwnedFileAt is ReadFileAt for a file that may have a group and a
+// wider mode: with gid not -1 the file's group must be gid, and its mode
+// must be exactly mode.
+func ReadOwnedFileAt(dirfd int, name string, max int64, owner uint32, gid int64, mode uint32) ([]byte, error) {
 	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -95,7 +102,8 @@ func ReadFileAt(dirfd int, name string, max int64, owner uint32) ([]byte, error)
 	if err := unix.Fstat(fd, &st); err != nil {
 		return nil, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != owner || st.Nlink != 1 || st.Mode&0o7777 != 0o600 || st.Size > max {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != owner || st.Nlink != 1 || st.Mode&0o7777 != mode || st.Size > max ||
+		(gid >= 0 && int64(st.Gid) != gid) {
 		return nil, ErrFile
 	}
 	b, err := io.ReadAll(io.LimitReader(f, max+1))
@@ -113,6 +121,14 @@ func ReadFileAt(dirfd int, name string, max int64, owner uint32) ([]byte, error)
 // dstfd, so a reader never sees it half written. A leftover of the same
 // name is removed once and the write tried again.
 func WriteFileAt(tmpfd int, tmpName string, dstfd int, dstName string, data []byte) error {
+	return WriteOwnedFileAt(tmpfd, tmpName, dstfd, dstName, data, 0o600, -1, false)
+}
+
+// WriteOwnedFileAt is WriteFileAt for a file with another mode, and with
+// gid not -1 another group (set before the rename, so a reader never sees
+// the file with the wrong group); with sync the data and then the rename
+// are made durable (the file and the folder are fsynced).
+func WriteOwnedFileAt(tmpfd int, tmpName string, dstfd int, dstName string, data []byte, mode uint32, gid int, sync bool) error {
 	fd, err := unix.Openat(tmpfd, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if errors.Is(err, unix.EEXIST) {
 		_ = unix.Unlinkat(tmpfd, tmpName, 0)
@@ -126,7 +142,12 @@ func WriteFileAt(tmpfd int, tmpName string, dstfd int, dstName string, data []by
 		_ = unix.Unlinkat(tmpfd, tmpName, 0)
 		return err
 	}
-	if err := unix.Fchmod(fd, 0o600); err != nil {
+	if gid >= 0 {
+		if err := unix.Fchown(fd, -1, gid); err != nil {
+			return fail(err)
+		}
+	}
+	if err := unix.Fchmod(fd, mode); err != nil {
 		return fail(err)
 	}
 	for b := data; len(b) > 0; {
@@ -139,6 +160,11 @@ func WriteFileAt(tmpfd int, tmpName string, dstfd int, dstName string, data []by
 		}
 		b = b[n:]
 	}
+	if sync {
+		if err := unix.Fsync(fd); err != nil {
+			return fail(err)
+		}
+	}
 	if err := unix.Close(fd); err != nil {
 		_ = unix.Unlinkat(tmpfd, tmpName, 0)
 		return err
@@ -146,6 +172,9 @@ func WriteFileAt(tmpfd int, tmpName string, dstfd int, dstName string, data []by
 	if err := unix.Renameat(tmpfd, tmpName, dstfd, dstName); err != nil {
 		_ = unix.Unlinkat(tmpfd, tmpName, 0)
 		return err
+	}
+	if sync {
+		return unix.Fsync(dstfd)
 	}
 	return nil
 }

@@ -6,7 +6,11 @@ package checker
 // (AGENT-LINUX-CHECKER §3.6): at its start it empties
 // /run/vettid-policycheck/req with §3.1's checks, removal and quarantine,
 // and cleans tmp/. It shares the checker's code for both. It writes nothing
-// else here: the policy check itself (admin.json) is a later part's.
+// else here: the policy check itself is a later part's. The format of
+// admin.json, its strict parser and its writer (the pairing's lock, the
+// carrying forward of the other findings, the two agreeing checks) are
+// adminjson.go and adminwrite_linux.go (part C7d); nothing calls the writer
+// from here yet.
 
 import (
 	"time"
