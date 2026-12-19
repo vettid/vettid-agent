@@ -175,10 +175,10 @@ func TestRootHeldGroupsManagerNamedByTheCheckerIsExempt(t *testing.T) {
 	}
 }
 
-// (The old pid is gone after a restart, so this test cannot tell the start-time
-// comparison from the pid's absence: TestRootHeldGroupsReusedPidIsNotAPass,
-// whose live pids have another start time, and TestManagerPIDNeedsTheStartTime
-// are the ones that guard it.)
+// (The old pid is gone after a restart, so the test below cannot tell the
+// start-time comparison from the pid's absence. The second case of
+// TestRootHeldGroupsReusedPidIsNotAPass, a live pid with another start time,
+// and TestManagerPIDNeedsTheStartTime are the ones that guard it.)
 //
 // A user manager that was restarted after the checker read its pid has
 // another MainPID: the old pid gives no exemption and the new (sd-pam) is a
@@ -199,14 +199,18 @@ func TestRootHeldGroupsRestartedManagerIsNotAPass(t *testing.T) {
 	}
 }
 
-// A pid the checker read that a process of the member's holds now (the
-// manager's pid reused) has another start time: not the manager, so no
-// exemption, and the real manager's "(sd-pam)" differs.
+// A pid the checker read that is not the manager now (the manager's pid
+// reused) has another start time: not the manager, so no exemption, and the
+// real manager's "(sd-pam)" differs. The first case names a pid that is not
+// the (sd-pam)'s parent at all, so it differs with or without the start-time
+// comparison (it shows only that a wrong pid gives no pass); the second names
+// the manager's own pid with another start time, and only the comparison
+// stops that.
 func TestRootHeldGroupsReusedPidIsNotAPass(t *testing.T) {
 	m := newHeldMember(t)
 	pid, start := m.manager(t)
 	other := m.start(t, m.gid)
-	// The pid is a member's process whose start time is not the one named.
+	// A member's process that is not the (sd-pam)'s parent.
 	if r := m.ext(t, other.Pid, start, scanGroups); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
 		t.Errorf("a pid held by another process of the member's: %+v", r)
 	}
