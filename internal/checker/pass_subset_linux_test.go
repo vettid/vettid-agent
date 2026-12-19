@@ -2,7 +2,7 @@
 
 package checker
 
-// The pass with the owner's subset rule: the scan of polkit's rules runs
+// The pass with the subset rule: the scan of polkit's rules runs
 // between the two readings of polkit's inputs, and only None lets a member's
 // thread hold fewer groups than the database gives.
 
@@ -87,6 +87,30 @@ func TestPassSubsetIsClearWhenNoRuleGrantsOnAbsence(t *testing.T) {
 	id := e.request()
 	Run(e.cfg)
 	if r, ok := e.result(id); !ok || r.Result != ResultClear {
+		t.Errorf("%+v", r)
+	}
+}
+
+// A list of rules folders short of the four is no None: the folders left out
+// are not scanned, so the exact rule stays.
+func TestPassSubsetNeedsEveryRulesFolder(t *testing.T) {
+	e, _, _ := subsetEnv(t, plainRule)
+	var kept []Input
+	dropped := false
+	for _, in := range e.cfg.Inputs.Inputs {
+		if !dropped && strings.HasSuffix(in.Label, ".rules.d") {
+			dropped = true
+			continue
+		}
+		kept = append(kept, in)
+	}
+	if !dropped {
+		t.Fatal("no rules folder among the inputs")
+	}
+	e.cfg.Inputs.Inputs = kept
+	id := e.request()
+	Run(e.cfg)
+	if r, ok := e.result(id); !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsDiffer}) {
 		t.Errorf("%+v", r)
 	}
 }

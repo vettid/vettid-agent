@@ -2,11 +2,11 @@
 
 package checker
 
-// The owner's subset rule in the groups scan (AGENT-LINUX-RUNTIME §11.4
+// The subset rule in the groups scan (AGENT-LINUX-RUNTIME §11.4
 // "Groups"; AGENT-LINUX-CHECKER §3.2 step 3): with no polkit rule that
 // grants on a group's absence, a thread of the member's with no uid of
 // root's, in the first user namespace, may hold a strict subset of the
-// database's set.
+// database's set (chosen; not in the spec).
 
 import (
 	"context"

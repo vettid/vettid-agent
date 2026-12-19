@@ -1193,7 +1193,55 @@ func TestRootGroupsStoppedSuToRootShapeIsNotDifferent(t *testing.T) {
 	}
 }
 
-// The owner's subset rule on a real machine: a member process started with
+// The subset rule over rules folders of a test root, whatever the machine's
+// own rules say: real files, root's, mode 0644, under a root-only folder,
+// scanned and hashed through InputsUnder. With a rule that grants on no
+// group's absence the member process with fewer groups is clear; with one
+// that does it is "groups_differ".
+func TestRootPassSubsetRuleUnderATestRoot(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	base := rootTempBase(t)
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	rulesDir := filepath.Join(base, "etc/polkit-1/rules.d")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, rule string) {
+		t.Helper()
+		p := filepath.Join(rulesDir, name)
+		if err := os.WriteFile(p, []byte(rule+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("50-plain.rules", `polkit.addRule(function(a, s) { if (s.isInGroup("vtgadm")) { return polkit.Result.YES; } });`)
+	e := rootEnv(t)
+	e.cfg.Inputs = InputsUnder(base)
+	e.cfg.Member = func() (uint32, error) { return m.uid, nil }
+	e.settle()
+	e.cfg.Groups = &ProcGroups{}
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear, Polkit: "124"} })
+
+	m.start(t, m.gid) // no vtgadm
+	id := e.request()
+	within(t, 20*time.Second, func() { Run(e.cfg) })
+	if r, ok := e.result(id); !ok || r.Result != ResultClear || len(r.NotChecked) != 0 {
+		t.Errorf("no rule grants on absence: %+v %v", r, ok)
+	}
+
+	write("60-absence.rules", `polkit.addRule(function(a, s) { if (!s.isInGroup("vtgadm")) { return polkit.Result.YES; } });`)
+	e.clock.ns += 10e9
+	id = e.request()
+	within(t, 20*time.Second, func() { Run(e.cfg) })
+	if r, ok := e.result(id); !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsDiffer}) {
+		t.Errorf("a rule that grants on absence: %+v %v", r, ok)
+	}
+}
+
+// The subset rule on a real machine: a member process started with
 // fewer groups than the database gives is clear when the real polkit rules
 // folders hold no rule that grants on a group's absence, and
 // "groups_differ" once a rules file that does is among them. The rules file
@@ -1202,10 +1250,11 @@ func TestRootGroupsStoppedSuToRootShapeIsNotDifferent(t *testing.T) {
 func TestRootPassSubsetRuleFollowsThePolkitRules(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
-	dirs := polkitscan.DefaultDirs("")
-	if v, r := polkitscan.ScanRules(polkitscan.OSSource{}, dirs); v != polkitscan.None {
-		t.Skipf("this machine's own polkit rules are not None (%s), so the subset rule is not offered here", polkitscan.Describe(v, r))
-	}
+	// The machine's own rules decide the first answer: clear when they are
+	// None, "groups_differ" otherwise (a desktop's stock rules may be
+	// Undecided); the second answer is "groups_differ" either way.
+	stock, why := polkitscan.ScanRules(polkitscan.OSSource{}, polkitscan.DefaultDirs(""))
+	t.Logf("this machine's own polkit rules: %s", polkitscan.Describe(stock, why))
 	e := rootEnv(t)
 	e.cfg.Inputs = DefaultInputs()
 	e.cfg.Member = func() (uint32, error) { return m.uid, nil }
@@ -1216,8 +1265,12 @@ func TestRootPassSubsetRuleFollowsThePolkitRules(t *testing.T) {
 	m.start(t, m.gid) // no vtgadm
 	id := e.request()
 	within(t, 20*time.Second, func() { Run(e.cfg) })
-	if r, ok := e.result(id); !ok || r.Result != ResultClear || len(r.NotChecked) != 0 {
-		t.Errorf("stock rules: %+v %v", r, ok)
+	r, ok := e.result(id)
+	switch {
+	case stock == polkitscan.None && (!ok || r.Result != ResultClear || len(r.NotChecked) != 0):
+		t.Errorf("stock rules (None): %+v %v", r, ok)
+	case stock != polkitscan.None && (!ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsDiffer})):
+		t.Errorf("stock rules (%s): %+v %v", stock, r, ok)
 	}
 
 	dir := "/etc/polkit-1/rules.d"
@@ -1231,7 +1284,11 @@ func TestRootPassSubsetRuleFollowsThePolkitRules(t *testing.T) {
 	_, _ = rand.Read(rnd[:])
 	file := filepath.Join(dir, "vettid-test-"+hex.EncodeToString(rnd[:])+".rules")
 	t.Cleanup(func() { _ = os.Remove(file) })
-	if err := os.WriteFile(file, []byte(`polkit.addRule(function(action, subject) { if (!subject.isInGroup("vtgadm")) { return polkit.Result.YES; } });`+"\n"), 0o644); err != nil {
+	// The rule grants only an action that exists nowhere, named per run, so
+	// while it is loaded (or if a killed run leaves it) it grants nothing
+	// real; to the scan it is still a grant on a group's absence.
+	rule := `polkit.addRule(function(action, subject) { if (action.id == "org.vettid.test.never-` + hex.EncodeToString(rnd[:]) + `" && !subject.isInGroup("vtgadm")) { return polkit.Result.YES; } });`
+	if err := os.WriteFile(file, []byte(rule+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(file, 0o644); err != nil {

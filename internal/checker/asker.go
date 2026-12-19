@@ -83,8 +83,8 @@ type NoGroupScan struct{}
 // Scan confirms nothing.
 func (NoGroupScan) Scan(context.Context, uint32) (string, string) { return CodeGroupsUnchecked, "" }
 
-// SubsetGroupScan is a GroupScan that can also accept the owner's subset
-// rule (ProcGroups.ScanSubset). The pass runs the scan of polkit's rules
+// SubsetGroupScan is a GroupScan that can also accept the subset rule
+// (ProcGroups.ScanSubset; chosen; not in the spec). The pass runs the scan of polkit's rules
 // only for a scan that has it, and passes subset true only on None.
 type SubsetGroupScan interface {
 	GroupScan

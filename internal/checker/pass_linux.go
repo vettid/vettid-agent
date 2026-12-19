@@ -245,7 +245,7 @@ func Run(c Config) {
 				// No time to scan in: never clear without the scan.
 				ans = notChecked(CodeLate)
 			default:
-				// The owner's subset rule needs the scan of polkit's rules, run
+				// The subset rule needs the scan of polkit's rules, run
 				// here, after the first reading and before the second, so a rules
 				// change after it makes the answer not checked. No time left
 				// counts as Undecided: the exact rule.
@@ -347,7 +347,13 @@ func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason)
 	if p.c.RulesSource != nil {
 		src = p.c.RulesSource
 	}
-	v, r := polkitscan.ScanRules(src, p.c.Inputs.RulesDirs())
+	// Every rules folder polkit reads, or no subset: a list short of the four
+	// says nothing about the folders left out (chosen; not in the spec).
+	dirs := p.c.Inputs.RulesDirs()
+	if len(dirs) != len(polkitscan.BaseFolders("")) {
+		return polkitscan.Undecided, polkitscan.ReasonRead
+	}
+	v, r := polkitscan.ScanRules(src, dirs)
 	if p.now() >= deadline {
 		return polkitscan.Undecided, polkitscan.ReasonRead
 	}
