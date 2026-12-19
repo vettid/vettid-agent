@@ -1306,6 +1306,12 @@ func TestRootPassSubsetRuleFollowsThePolkitRules(t *testing.T) {
 	if err := fh.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// The rule is seen by the scan, whatever the stock rules said; where
+	// they are not None the answers below can't tell it apart, and the
+	// test-root test shows the split.
+	if v, r := polkitscan.ScanRules(polkitscan.OSSource{}, polkitscan.DefaultDirs("")); v != polkitscan.Found {
+		t.Errorf("with the test's rule the scan says %s, want found", polkitscan.Describe(v, r))
+	}
 	if err := os.Chmod(file, 0o644); err != nil {
 		t.Fatal(err)
 	}

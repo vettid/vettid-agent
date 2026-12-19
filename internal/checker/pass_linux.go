@@ -130,16 +130,18 @@ func (c *Config) defaults() {
 }
 
 type pass struct {
-	c        Config
-	owner    uint32
-	tmp, req int
-	res, st  int
-	haveTmp  bool
-	haveRes  bool
-	haveSt   bool
-	lastNow  int64
-	clockErr error  // the clock could not be read: nothing is guessed
-	mem      Record // the record this pass last made, for a file that can't be kept
+	// rulesSaid is the scan of polkit's rules last logged in this pass.
+	rulesSaid string
+	c         Config
+	owner     uint32
+	tmp, req  int
+	res, st   int
+	haveTmp   bool
+	haveRes   bool
+	haveSt    bool
+	lastNow   int64
+	clockErr  error  // the clock could not be read: nothing is guessed
+	mem       Record // the record this pass last made, for a file that can't be kept
 }
 
 // now reads the clock; a failure is remembered (the pass answers not
@@ -255,8 +257,10 @@ func Run(c Config) {
 				if canSubset {
 					v, r := p.scanRules(deadline)
 					subset = v == polkitscan.None
-					if !subset && c.Logf != nil {
-						c.Logf("the scan of polkit's rules: %s", polkitscan.Describe(v, r))
+					// Said once per pass, and again only when it changes.
+					if said := polkitscan.Describe(v, r); !subset && c.Logf != nil && said != p.rulesSaid {
+						c.Logf("the scan of polkit's rules: %s", said)
+						p.rulesSaid = said
 					}
 					sleft = deadline - p.now()
 				}

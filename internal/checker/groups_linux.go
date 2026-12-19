@@ -145,12 +145,15 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 	return g.ScanSubset(ctx, uid, false)
 }
 
-// ScanSubset is Scan with the subset rule when subset is true: a
-// thread of the member's with no uid of root's, in the first user namespace
-// (or whose namespace map can't be read), that holds a strict subset of the database's set (the empty set included)
-// is accepted, as one outside the first user namespace is. Root-uid threads
-// stay exact, extra groups stay "groups_differ", and so do the Gid fields
-// outside the set. The caller sets subset only when the scan of polkit's
+// ProcGroups is the pass's subset-capable scan.
+var _ SubsetGroupScan = (*ProcGroups)(nil)
+
+// ScanSubset is Scan with the subset rule when subset is true: a thread of
+// the member's with no uid of root's, in the first user namespace (or whose
+// namespace map can't be read), that holds a strict subset of the database's
+// set (the empty set included) is accepted, as one outside the first user
+// namespace is. Root-uid threads stay exact, extra groups stay
+// "groups_differ", and so do the Gid fields outside the set. The caller sets subset only when the scan of polkit's
 // rules (polkitscan.ScanRules) said None within the pass's two readings of
 // polkit's inputs (AGENT-LINUX-CHECKER §3.2 step 3). The subset rule is
 // chosen; not in the spec.

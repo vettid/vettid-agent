@@ -189,12 +189,12 @@ func TestPassSubsetIsDifferWhenARuleMightGrantOnAbsence(t *testing.T) {
 }
 
 // With no time left the scan of the rules is Undecided, never None.
-func TestPassSubsetWithNoTimeForTheRulesIsExact(t *testing.T) {
+func TestPassSubsetWithNoTimeForTheRulesIsNotClear(t *testing.T) {
 	e, src, _ := subsetEnv(t, plainRule)
 	src.afterRead = func() { e.clock.ns += DefaultBudget }
 	id := e.request()
 	Run(e.cfg)
-	if r, ok := e.result(id); !ok || r.Result != ResultNotChecked {
+	if r, ok := e.result(id); !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeLate}) {
 		t.Errorf("%+v", r)
 	}
 }
