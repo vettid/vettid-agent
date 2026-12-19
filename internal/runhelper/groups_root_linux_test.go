@@ -151,7 +151,7 @@ func (m *heldMember) ext(t *testing.T, pid int, start uint64, scan groupScan) (r
 }) {
 	t.Helper()
 	wg := m.e.answer(func(id string) []byte {
-		return m.e.result(id, func(r *checker.Result) { r.ManagerPID, r.ManagerStart = pid, start })
+		return m.e.result(id, func(r *checker.Result) { r.UID, r.ManagerPID, r.ManagerStart = m.uid, pid, start })
 	})
 	r := withGroupScan(m.e.client.External, m.uid, scan)(withScanLeft(context.Background(), admincheck.Overall))
 	wg.Wait()
@@ -225,7 +225,9 @@ func TestRootHeldGroupsReusedPidIsNotAPass(t *testing.T) {
 func TestRootHeldGroupsProductionHoldStillSaysPolicyCheck(t *testing.T) {
 	m := newHeldMember(t)
 	hold := func(scan groupScan) ([]string, string) {
-		wg := m.e.answer(func(id string) []byte { return m.e.result(id, nil) })
+		wg := m.e.answer(func(id string) []byte {
+			return m.e.result(id, func(r *checker.Result) { r.UID = m.uid })
+		})
 		r := productionExternal(m.e.client.External, m.uid, scan)(withScanLeft(context.Background(), admincheck.Overall))
 		wg.Wait()
 		return r.NotChecked, r.Detail
