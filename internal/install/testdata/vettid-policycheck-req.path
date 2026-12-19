@@ -4,7 +4,7 @@ After=systemd-tmpfiles-setup.service
 
 [Path]
 DirectoryNotEmpty=/run/vettid-policycheck/req
-Unit=vettid-agent-polkitcheck.service
+Unit=vettid-policycheck.service
 TriggerLimitIntervalSec=2s
 TriggerLimitBurst=200
 

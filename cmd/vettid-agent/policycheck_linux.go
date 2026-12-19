@@ -11,7 +11,7 @@ import (
 )
 
 // runPolicyCheck is `vettid-agent policycheck` (the shared policy-check
-// oneshot, root, started by vettid-agent-polkitcheck.service;
+// oneshot, root, started by vettid-policycheck.service;
 // AGENT-LINUX-CHECKER §3.6). For now it only empties the requests folder
 // and cleans its tmp/; the policy check itself comes in a later part. It
 // has no bus and writes nothing else, and it always exits 0 when started by

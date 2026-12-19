@@ -35,8 +35,8 @@ const (
 // The shared policy-check units' names (AGENT-LINUX-RUNTIME §2, AGENT-LINUX-CHECKER
 // §2, §3.6).
 const (
-	PolicyCheckServiceUnit = "vettid-agent-polkitcheck.service"
-	PolicyCheckPathUnit    = "vettid-agent-polkitcheck.path"
+	PolicyCheckServiceUnit = "vettid-policycheck.service"
+	PolicyCheckPathUnit    = "vettid-policycheck.path"
 	PolicyCheckReqPathUnit = "vettid-policycheck-req.path"
 )
 
@@ -112,7 +112,7 @@ func CheckerPathText(n string) string {
 
 // PolicyCheckReqPathText is the helpers' request watch for the shared
 // policy check (§2, §3.6): its own path unit, not an entry of
-// vettid-agent-polkitcheck.path, since a MakeDirectory= there would make
+// vettid-policycheck.path, since a MakeDirectory= there would make
 // polkit's folders (§2); and it has none itself.
 func PolicyCheckReqPathText() string {
 	return pathText("VettID agent policy check requests", PolicyCheckDir+"/req", PolicyCheckServiceUnit)
@@ -122,7 +122,7 @@ func PolicyCheckReqPathText() string {
 // (AGENT-LINUX-RUNTIME §2, "The policy check").
 var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/polkit-1", "/usr/share/polkit-1"}
 
-// PolicyCheckWatchText is vettid-agent-polkitcheck.path (AGENT-LINUX-RUNTIME
+// PolicyCheckWatchText is vettid-policycheck.path (AGENT-LINUX-RUNTIME
 // §2): the policy check runs again when polkit's inputs change. PathChanged=
 // on the actions and rules.d folders and polkitd.conf under each of
 // polkit's folders, and on /etc/subgid and /etc/nsswitch.conf (the subgid
@@ -155,7 +155,7 @@ func PolicyCheckWatchText() string {
 	return b.String()
 }
 
-// PolicyCheckServiceText is vettid-agent-polkitcheck.service
+// PolicyCheckServiceText is vettid-policycheck.service
 // (AGENT-LINUX-RUNTIME §2, AGENT-LINUX-CHECKER §3.6): root, a oneshot, started by its two path units and at boot.
 // It always exits 0 and has no start limit, since the request watch is a
 // second trigger and a limit hit would refuse every start (§3.6).

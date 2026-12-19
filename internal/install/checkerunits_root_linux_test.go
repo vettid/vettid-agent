@@ -178,7 +178,7 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 		t.Errorf("systemd-analyze verify: %v\n%s", err, out)
 	}
 	for _, l := range strings.Split(string(out), "\n") {
-		if strings.Contains(l, dir) || strings.Contains(l, "vettid-checker-") || strings.Contains(l, "polkitcheck") || strings.Contains(l, "policycheck") {
+		if strings.Contains(l, dir) || strings.Contains(l, "vettid-checker-") || strings.Contains(l, "policycheck") {
 			t.Errorf("systemd-analyze verify warns about these units: %s", l)
 		}
 	}
@@ -296,7 +296,7 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 func TestRootCheckerRemoveAfterAPartialAdd(t *testing.T) {
 	h := rootCheckerTest(t, "vtcp")
 	cleanupChecker(t, h, "vtcp")
-	for _, failAt := range []string{"systemd-tmpfiles", "systemctl enable", "systemctl start", "systemctl enable -- vettid-agent-polkitcheck", "systemctl start -- vettid-agent-polkitcheck"} {
+	for _, failAt := range []string{"systemd-tmpfiles", "systemctl enable", "systemctl start", "systemctl enable -- vettid-policycheck", "systemctl start -- vettid-policycheck"} {
 		inj := h
 		inj.Run = func(name string, args ...string) error {
 			if strings.HasPrefix(name+" "+strings.Join(args, " "), failAt) {

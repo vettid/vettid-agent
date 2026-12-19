@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/vettid/vettid-agent/internal/channel"
 )
 
 // The goldens are written from AGENT-LINUX-CHECKER §2, §3.5, §3.6 and §7,
@@ -32,8 +34,8 @@ func TestCheckerTextGoldens(t *testing.T) {
 		{"vettid-checker-work.conf", CheckerTmpfilesText("work")},
 		{"vettid-checker.conf", CheckerSharedTmpfilesText()},
 		{"vettid-policycheck.conf", PolicyCheckTmpfilesText()},
-		{"vettid-agent-polkitcheck.service", PolicyCheckServiceText()},
-		{"vettid-agent-polkitcheck.path", PolicyCheckWatchText()},
+		{"vettid-policycheck.service", PolicyCheckServiceText()},
+		{"vettid-policycheck.path", PolicyCheckWatchText()},
 		{"vettid-policycheck-req.path", PolicyCheckReqPathText()},
 	} {
 		if want := read(t, c.file); c.got != want {
@@ -158,11 +160,11 @@ func (f *fakeHost) dirs(t *testing.T) []string {
 
 func wantFiles(n string) []string {
 	return []string{
-		"etc/systemd/system/vettid-agent-polkitcheck.path",
-		"etc/systemd/system/vettid-agent-polkitcheck.service",
 		"etc/systemd/system/vettid-checker-" + n + ".path",
 		"etc/systemd/system/vettid-checker-" + n + ".service",
 		"etc/systemd/system/vettid-policycheck-req.path",
+		"etc/systemd/system/vettid-policycheck.path",
+		"etc/systemd/system/vettid-policycheck.service",
 		"etc/tmpfiles.d/vettid-checker-" + n + ".conf",
 		"etc/tmpfiles.d/vettid-checker.conf",
 		"etc/tmpfiles.d/vettid-policycheck.conf",
@@ -178,14 +180,14 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 		t.Fatalf("files %v, want %v", got, want)
 	}
 	for file, want := range map[string]string{
-		"etc/systemd/system/vettid-checker-work.service":      read(t, "vettid-checker-work.service"),
-		"etc/systemd/system/vettid-checker-work.path":         read(t, "vettid-checker-work.path"),
-		"etc/tmpfiles.d/vettid-checker-work.conf":             read(t, "vettid-checker-work.conf"),
-		"etc/tmpfiles.d/vettid-checker.conf":                  read(t, "vettid-checker.conf"),
-		"etc/tmpfiles.d/vettid-policycheck.conf":              read(t, "vettid-policycheck.conf"),
-		"etc/systemd/system/vettid-agent-polkitcheck.service": read(t, "vettid-agent-polkitcheck.service"),
-		"etc/systemd/system/vettid-agent-polkitcheck.path":    read(t, "vettid-agent-polkitcheck.path"),
-		"etc/systemd/system/vettid-policycheck-req.path":      read(t, "vettid-policycheck-req.path"),
+		"etc/systemd/system/vettid-checker-work.service": read(t, "vettid-checker-work.service"),
+		"etc/systemd/system/vettid-checker-work.path":    read(t, "vettid-checker-work.path"),
+		"etc/tmpfiles.d/vettid-checker-work.conf":        read(t, "vettid-checker-work.conf"),
+		"etc/tmpfiles.d/vettid-checker.conf":             read(t, "vettid-checker.conf"),
+		"etc/tmpfiles.d/vettid-policycheck.conf":         read(t, "vettid-policycheck.conf"),
+		"etc/systemd/system/vettid-policycheck.service":  read(t, "vettid-policycheck.service"),
+		"etc/systemd/system/vettid-policycheck.path":     read(t, "vettid-policycheck.path"),
+		"etc/systemd/system/vettid-policycheck-req.path": read(t, "vettid-policycheck-req.path"),
 	} {
 		b, err := os.ReadFile(filepath.Join(f.Root, file))
 		if err != nil || string(b) != want {
@@ -200,9 +202,9 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 		"systemd-tmpfiles --create -- /etc/tmpfiles.d/vettid-checker.conf /etc/tmpfiles.d/vettid-policycheck.conf /etc/tmpfiles.d/vettid-checker-work.conf",
 		"systemctl daemon-reload",
 		"systemctl enable -- vettid-checker-work.path",
-		"systemctl enable -- vettid-agent-polkitcheck.service vettid-agent-polkitcheck.path vettid-policycheck-req.path",
+		"systemctl enable -- vettid-policycheck.service vettid-policycheck.path vettid-policycheck-req.path",
 		"systemctl start -- vettid-checker-work.path",
-		"systemctl start -- vettid-agent-polkitcheck.path vettid-policycheck-req.path",
+		"systemctl start -- vettid-policycheck.path vettid-policycheck-req.path",
 	}
 	if !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%s\nwant:\n%s", strings.Join(f.calls, "\n"), strings.Join(want, "\n"))
@@ -280,8 +282,8 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 	}
 	if want := []string{
 		"systemctl stop -- vettid-checker-two.path", "systemctl stop -- vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path",
-		"systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-agent-polkitcheck.path", "systemctl stop -- vettid-agent-polkitcheck.service",
-		"systemctl disable -- vettid-policycheck-req.path", "systemctl disable -- vettid-agent-polkitcheck.path", "systemctl disable -- vettid-agent-polkitcheck.service",
+		"systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service",
+		"systemctl disable -- vettid-policycheck-req.path", "systemctl disable -- vettid-policycheck.path", "systemctl disable -- vettid-policycheck.service",
 		"systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%v", f.calls)
@@ -488,7 +490,7 @@ func TestRemoveCheckerStopsBothUnitsAlways(t *testing.T) {
 	}
 	if want := []string{
 		"systemctl stop -- vettid-checker-work.path", "systemctl stop -- vettid-checker-work.service",
-		"systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-agent-polkitcheck.path", "systemctl stop -- vettid-agent-polkitcheck.service",
+		"systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service",
 		"systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%s", strings.Join(f.calls, "\n"))
@@ -621,7 +623,7 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 		}
 	}
 	req := units[PolicyCheckReqPathUnit]
-	for _, l := range []string{"DirectoryNotEmpty=/run/vettid-policycheck/req", "Unit=vettid-agent-polkitcheck.service", "After=systemd-tmpfiles-setup.service"} {
+	for _, l := range []string{"DirectoryNotEmpty=/run/vettid-policycheck/req", "Unit=vettid-policycheck.service", "After=systemd-tmpfiles-setup.service"} {
 		if !strings.Contains(req, "\n"+l+"\n") {
 			t.Errorf("the request watch has no %s", l)
 		}
@@ -690,11 +692,79 @@ func TestSharedPolicyCheckUnitsAreTheSameForEveryPairing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range f.calls {
-		if strings.Contains(c, "polkitcheck") || strings.Contains(c, "policycheck") {
+		if strings.Contains(c, "policycheck") {
 			t.Errorf("a shared unit touched with another pairing left: %s", c)
 		}
 	}
 	if got, want := f.names(t), wantFiles("one"); !slices.Equal(got, want) {
 		t.Errorf("%v, want %v", got, want)
+	}
+}
+
+// No valid pairing name can make any unit or file name of a pairing equal
+// to a shared one, and no two kinds of a pairing's names equal each other.
+// By prefixes: every pairing name is "vettid-agent-", "vettid-runhelper-" or
+// "vettid-checker-" followed by the name and a suffix, and the shared units
+// are "vettid-policycheck" followed by "." or "-req.", so a name would have
+// to start with one of the pairing prefixes and with "vettid-policycheck"
+// together; the prefixes differ at their eighth character ("vettid-" and
+// then a, r, c or p). The pairing's name rule (channel.ValidName) is
+// ^[a-z0-9][a-z0-9-]{0,31}$ and it can't change that, since it only adds
+// to the end. A table of edge names, and every name of one or two
+// characters, check it by building the names.
+func TestNoPairingNameMakesASharedUnitName(t *testing.T) {
+	shared := []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit, PolicyCheckTmpfiles, CheckerSharedTmpfiles}
+	prefixes := []string{"vettid-agent-", "vettid-runhelper-", "vettid-checker-"}
+	for _, s := range shared {
+		for _, p := range prefixes {
+			if strings.HasPrefix(s, p) || strings.HasPrefix(p, s) {
+				t.Errorf("shared name %s and the pairing prefix %s overlap", s, p)
+			}
+		}
+	}
+	for i, a := range prefixes {
+		for j, b := range prefixes {
+			if i != j && strings.HasPrefix(a, b) {
+				t.Errorf("the pairing prefixes %s and %s overlap", a, b)
+			}
+		}
+	}
+	names := []string{"policycheck", "policycheck-req", "req", "x", "a-b", "0", "polkitcheck", "policy", "check", "agent", "runhelper", "checker", "work",
+		"-", "policycheck.path", "policycheck-req.path", strings.Repeat("z", 32), strings.Repeat("0-", 16)}
+	const alnum = "abcdefghijklmnopqrstuvwxyz0123456789"
+	for _, a := range alnum {
+		names = append(names, string(a))
+		for _, b := range alnum + "-" {
+			names = append(names, string(a)+string(b))
+		}
+	}
+	seen := map[string]string{}
+	for _, n := range names {
+		if !channel.ValidName(n) {
+			continue // "-", dotted names and the like are not pairing names
+		}
+		for _, u := range []string{
+			ConnectorServiceUnit(n), ConnectorSocketUnit(n), RunHelperServiceUnit(n), RunHelperSocketUnit(n),
+			CheckerServiceUnit(n), CheckerPathUnit(n), CheckerTmpfiles(n),
+		} {
+			if slices.Contains(shared, u) {
+				t.Errorf("pairing %q makes the shared name %s", n, u)
+			}
+			// Two kinds of a pairing's own names, or two pairings', never meet.
+			if prev, ok := seen[u]; ok && prev != n {
+				t.Errorf("%s is made by both %q and %q", u, prev, n)
+			}
+			seen[u] = n
+		}
+	}
+	if len(seen) < 7*36 {
+		t.Errorf("only %d names were tried", len(seen))
+	}
+	// The names it matters for are valid pairing names, so the table is not
+	// empty of them.
+	for _, n := range []string{"policycheck", "policycheck-req", "x"} {
+		if !channel.ValidName(n) {
+			t.Errorf("%q is not a valid pairing name", n)
+		}
 	}
 }
