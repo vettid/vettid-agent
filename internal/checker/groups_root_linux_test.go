@@ -527,6 +527,11 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// The first generation is reaped as soon as it ends: a process that is
+	// ended and not yet waited for stays in /proc, with its groups, and would
+	// be found by every scan whatever the walk does.
+	reaped := make(chan struct{})
+	go func() { _, _ = cmd.Process.Wait(); close(reaped) }()
 	t.Cleanup(func() {
 		_ = os.WriteFile(stop, nil, 0o644)
 		uid := strconv.Itoa(int(m.uid))
@@ -539,7 +544,7 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		_, _ = cmd.Process.Wait()
+		<-reaped
 		if out, _ := exec.Command("pgrep", "-U", uid).Output(); len(out) != 0 {
 			t.Errorf("hopper processes are left: %s", out)
 		}
@@ -555,7 +560,7 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 		t.Fatal("the hopper did not start")
 	}
 	pids := map[string]bool{}
-	for i := 0; i < 40; i++ {
+	for i := 0; i < 15; i++ {
 		for _, line := range strings.Split(memberStatuses(m.uid), "\n") {
 			if f := strings.Fields(line); len(f) > 1 {
 				pids[f[1]] = true
@@ -569,7 +574,7 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 			names, err := dirNames(fd, name)
 			if name == "." && first {
 				first = false
-				time.Sleep(15 * time.Millisecond)
+				time.Sleep(100 * time.Millisecond)
 			}
 			return names, err
 		}}
