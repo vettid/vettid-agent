@@ -79,6 +79,12 @@ func (f *fakeProc) thread(pid, tid int, status string) {
 	f.write(fmt.Sprintf("%d/task/%d/status", pid, tid), status)
 	f.write(fmt.Sprintf("%d/task/%d/uid_map", pid, tid), identity)
 	f.write(fmt.Sprintf("%d/task/%d/gid_map", pid, tid), identity)
+	f.setStart(pid, tid, uint64(1000+tid))
+}
+
+// setStart gives a task its start time (field 22 of its stat file).
+func (f *fakeProc) setStart(pid, tid int, start uint64) {
+	f.write(fmt.Sprintf("%d/task/%d/stat", pid, tid), fmt.Sprintf("%d (x y) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d 0 0\n", tid, start))
 }
 
 func nameOf(status string) string {
@@ -108,9 +114,15 @@ func TestScanDecisions(t *testing.T) {
 		"exactly the database's, the primary among them": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000, 4, 27))
 		}, ""},
-		"exactly the database's, the primary only in Gid:": {func(f *fakeProc) {
+		"the primary only in Gid:, not among the groups": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 27, 4))
-		}, ""},
+		}, CodeGroupsDiffer},
+		"Gid 4 with the groups 4 and 27: the primary gid 1000 is held by nothing": {func(f *fakeProc) {
+			f.proc(10, statusText("a", 1, m, 4, 4, 27))
+		}, CodeGroupsDiffer},
+		"Gid 1000 with the groups 4 and 27": {func(f *fakeProc) {
+			f.proc(10, statusText("a", 1, m, 1000, 4, 27))
+		}, CodeGroupsDiffer},
 		"the order and a repeat do not matter": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 27, 4, 27, 1000))
 		}, ""},
@@ -126,7 +138,7 @@ func TestScanDecisions(t *testing.T) {
 		"a group more that the database does not name": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000, 4, 27, 54321))
 		}, CodeGroupsDiffer},
-		"a primary gid that is not the database's": {func(f *fakeProc) {
+		"a gid value that is another of the database's": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 4, 1000, 4, 27))
 		}, ""},
 		"a gid of the process that is outside the database's": {func(f *fakeProc) {
@@ -150,11 +162,12 @@ func TestScanDecisions(t *testing.T) {
 			f.write("-5/status", "garbage")
 		}, ""},
 		"a status that can't be read": {func(f *fakeProc) {
+			f.setStart(10, 10, 1010)
 			if err := os.MkdirAll(filepath.Join(f.root, "10", "task", "10", "status"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}, CodeGroupsProc},
-		"a status that is garbage": {func(f *fakeProc) { f.write("10/task/10/status", "hello\n") }, CodeGroupsProc},
+		"a status that is garbage": {func(f *fakeProc) { f.setStart(10, 10, 1010); f.write("10/task/10/status", "hello\n") }, CodeGroupsProc},
 		"a status with no Groups line": {func(f *fakeProc) {
 			f.proc(10, strings.Replace(statusText("a", 1, m, 1000, 4), "Groups:\t4\n", "", 1))
 		}, CodeGroupsProc},
@@ -275,6 +288,19 @@ func TestScanSdPamExemption(t *testing.T) {
 		"its parent is gone":                           {func(f *fakeProc) { os.RemoveAll(filepath.Join(f.root, "20")) }, CodeGroupsDiffer},
 		"its parent is PID 1":                          {func(f *fakeProc) { f.proc(21, statusText("(sd-pam)", 1, m, 1000)) }, CodeGroupsDiffer},
 		"its parent is in a user namespace of its own": {func(f *fakeProc) { f.write("20/uid_map", "0 1000 1\n") }, CodeGroupsDiffer},
+		"an older child of the manager": {func(f *fakeProc) {
+			f.proc(23, statusText("x", 20, m, 1000, 1000, 4, 27))
+			f.setStart(23, 23, 5)
+		}, CodeGroupsDiffer},
+		"a younger child of the manager": {func(f *fakeProc) {
+			f.proc(23, statusText("x", 20, m, 1000, 1000, 4, 27))
+			f.setStart(23, 23, 99999)
+		}, ""},
+		"a second one, younger, that moved into the scope": {func(f *fakeProc) {
+			f.proc(23, statusText("(sd-pam)", 20, m, 1000))
+			f.write("23/task/23/cgroup", cg)
+			f.setStart(23, 23, 99999)
+		}, CodeGroupsDiffer},
 		"another unit's cgroup": {func(f *fakeProc) {
 			f.write("20/cgroup", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n")
 		}, CodeGroupsDiffer},
@@ -309,6 +335,7 @@ func TestScanSdPamExemption(t *testing.T) {
 	build(f)
 	f.proc(22, statusText("(sd-pam)", 20, m, 1000))
 	f.write("22/task/22/cgroup", cg)
+	f.setStart(22, 22, 1021) // the same tick as the first
 	asked := 0
 	if got, _ := f.scanDetail(nil, func(context.Context, uint32) (int, error) { asked++; return 20, nil }); got != "" || asked != 1 {
 		t.Errorf("%q, asked %d times", got, asked)
@@ -483,6 +510,7 @@ func TestScanThreads(t *testing.T) {
 		}, "", ""},
 		"a thread whose status can't be read": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000, 4, 27))
+			f.setStart(10, 11, 1011)
 			os.MkdirAll(filepath.Join(f.root, "10", "task", "11", "status"), 0o755)
 		}, CodeGroupsProc, "pid 10 thread 11"},
 		"a task folder that is not a number": {func(f *fakeProc) {
@@ -744,7 +772,7 @@ func TestScanNamesTheDifferingGroup(t *testing.T) {
 		want   string
 	}{
 		"exact, with the primary":    {[]uint32{1000, 4, 27}, ""},
-		"exact, without the primary": {[]uint32{4, 27}, ""},
+		"exact, without the primary": {[]uint32{4, 27}, " gid 1000"},
 		"the primary alone":          {[]uint32{1000}, " gid 4"},
 		"one missing":                {[]uint32{1000, 27}, " gid 4"},
 		"an extra one":               {[]uint32{1000, 4, 27, 60}, " gid 60"},
@@ -795,5 +823,93 @@ func TestSafeName(t *testing.T) {
 		if got := SafeName(in); got != want {
 			t.Errorf("%q: %q", in, got)
 		}
+	}
+}
+
+// A pid that is reused (its start time is another) is read again; a thread
+// added to a process read in an earlier round is read in the next; a context
+// that ends during the last listing is the budget's end; the threads
+// remembered are bounded.
+func TestScanThreadIdentity(t *testing.T) {
+	const m = 1000
+	good := statusText("a", 1, m, 1000, 1000, 4, 27)
+	bad := statusText("hop", 1, m, 1000, 1000, 4, 27, 99)
+
+	f := newFakeProc(t)
+	f.proc(10, good)
+	lists := 0
+	code, detail := f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
+		if name == "." {
+			if lists++; lists == 2 {
+				// The pid is the same, the process another (a new start time).
+				f.proc(10, bad)
+				f.setStart(10, 10, 777777)
+			}
+		}
+		return dirNames(fd, name)
+	})
+	if code != CodeGroupsDiffer || !strings.HasPrefix(detail, "pid 10 (hop)") {
+		t.Errorf("a reused pid: %q %q", code, detail)
+	}
+	// With the same start time it is the same thread, read once.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	lists = 0
+	if code, detail := f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
+		if name == "." {
+			if lists++; lists == 2 {
+				f.proc(10, bad)
+			}
+		}
+		return dirNames(fd, name)
+	}); code != "" {
+		t.Errorf("the same start time is the same thread: %q %q", code, detail)
+	}
+
+	f = newFakeProc(t)
+	f.proc(10, good)
+	lists = 0
+	code, detail = f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
+		if name == "." {
+			if lists++; lists == 2 {
+				f.thread(10, 12, bad) // the process was read in round 1
+			}
+		}
+		return dirNames(fd, name)
+	})
+	if code != CodeGroupsDiffer || !strings.HasPrefix(detail, "pid 10 thread 12") {
+		t.Errorf("a thread added to a process read before: %q %q", code, detail)
+	}
+
+	// The context ends while the last listing is made: the walk is not done.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	ctx, cancel := context.WithCancel(context.Background())
+	lists = 0
+	code, _ = f.scanWith(ctx, func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "." {
+			if lists++; lists == 2 {
+				cancel()
+			}
+		}
+		return names, err
+	})
+	if code != CodeBudget {
+		t.Errorf("a context that ends in the last listing: %q", code)
+	}
+
+	// Too many threads to remember is the budget's end.
+	f = newFakeProc(t)
+	for i := 10; i < 15; i++ {
+		f.proc(i, good)
+	}
+	g := &ProcGroups{Proc: f.root, maxSeen: 3, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+	if code, _ := g.Scan(context.Background(), 1000); code != CodeBudget {
+		t.Errorf("more threads than the bound: %q", code)
+	}
+	g.maxSeen = 5
+	if code, _ := g.Scan(context.Background(), 1000); code != "" {
+		t.Errorf("as many as the bound: %q", code)
 	}
 }

@@ -60,10 +60,9 @@ func newGroupsMember(t *testing.T) groupsMember {
 	t.Cleanup(func() {
 		// Whatever still runs as the account (a sudo's root child, a pkexec
 		// that is asking) goes first, or the account can't be removed.
-		_ = exec.Command("pkill", "-KILL", "-U", "vtgmem").Run()
-		_ = exec.Command("pkill", "-KILL", "-u", "vtgmem").Run()
-		_ = exec.Command("pkill", "-KILL", "-f", "sleep 120").Run()
+		killAccount("vtgmem")
 		for i := 0; i < 20; i++ {
+			killAccount("vtgmem")
 			if exec.Command("userdel", "vtgmem").Run() == nil {
 				return
 			}
@@ -116,7 +115,7 @@ func TestRootGroupsHeldAsTheDatabaseGives(t *testing.T) {
 	if err != nil || gid != m.gid || !slices.Contains(groups, m.admin) || len(groups) != 2 {
 		t.Fatalf("the database: %d %v %v", gid, groups, err)
 	}
-	m.start(t, m.admin)
+	m.start(t, m.gid, m.admin)
 	m.start(t, m.admin, m.gid)
 	if got := m.scan(); got != "" {
 		t.Errorf("exactly the database's groups: %q", got)
@@ -130,10 +129,12 @@ func TestRootGroupsFewerOrMore(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
 	for name, groups := range map[string][]uint32{
-		"fewer: none":                              nil,
-		"more: a group it is not in":               {m.admin, m.other},
-		"more: a group the database does not name": {m.admin, 54321},
-		"other: the wrong group":                   {m.other},
+		"fewer: none":                                    nil,
+		"more: a group it is not in":                     {m.gid, m.admin, m.other},
+		"more: a group the database does not name":       {m.gid, m.admin, 54321},
+		"fewer: the primary gid is not among the groups": {m.admin},
+		"fewer: only the primary gid":                    {m.gid},
+		"other: the wrong group":                         {m.other},
 	} {
 		p := m.start(t, groups...)
 		if got := m.scan(); got != CodeGroupsDiffer {
@@ -146,8 +147,8 @@ func TestRootGroupsFewerOrMore(t *testing.T) {
 		}
 	}
 	// One differing process among several that hold what they should.
-	m.start(t, m.admin)
-	m.start(t, m.admin)
+	m.start(t, m.gid, m.admin)
+	m.start(t, m.gid, m.admin)
 	m.start(t)
 	if got := m.scan(); got != CodeGroupsDiffer {
 		t.Errorf("among others: %q", got)
@@ -176,13 +177,13 @@ func TestRootGroupsOtherAccountsAreNotScanned(t *testing.T) {
 func TestRootGroupsDatabaseCannotResolve(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
-	m.start(t, m.admin)
+	m.start(t, m.gid, m.admin)
 	if got, _ := (&ProcGroups{}).Scan(context.Background(), 54329); got != CodeGroupsDB {
 		t.Errorf("an uid the database does not know: %q", got)
 	}
 	// A database that has the account but no group file entry for the held
 	// group: the process holds a group the database does not give.
-	p := m.start(t, m.admin, 54321)
+	p := m.start(t, m.gid, m.admin, 54321)
 	if got := m.scan(); got != CodeGroupsDiffer {
 		t.Errorf("a held group the database cannot name: %q", got)
 	}
@@ -190,26 +191,60 @@ func TestRootGroupsDatabaseCannotResolve(t *testing.T) {
 	_, _ = p.Wait()
 }
 
-// A process that has ended but is not reaped yet (a zombie) still has its
-// status; a process that is gone is skipped.
+// A process that has ended but is not reaped yet (a zombie) keeps its status
+// for a while; a process that is gone is skipped. The zombie is proved to be
+// one (state Z in its stat file, waited for within a bound) before the scan,
+// and the scan after it is reaped is clean, whatever the first said.
 func TestRootGroupsEndedProcesses(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
 	cmd := exec.Command("sleep", "120")
+	// Fewer groups than the database gives (the primary gid is not among
+	// them), so what it leaves in /proc is of a process that differs.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.admin}}}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
-	_ = cmd.Process.Kill()
-	time.Sleep(200 * time.Millisecond)
-	got := m.scan() // a zombie of the member's, not yet reaped
-	_, _ = cmd.Process.Wait()
-	if got != "" {
-		t.Errorf("a zombie: %q", got)
+	reaped := false
+	t.Cleanup(func() {
+		if !reaped {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	stat := "/proc/" + strconv.Itoa(cmd.Process.Pid) + "/stat"
+	state := func() string {
+		b, err := os.ReadFile(stat)
+		if err != nil {
+			return "gone"
+		}
+		i := strings.LastIndexByte(string(b), ')')
+		if f := strings.Fields(string(b[i+1:])); i >= 0 && len(f) > 0 {
+			return f[0]
+		}
+		return "?"
 	}
+	// It has exec'd sleep and sleeps: the live process differs.
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && m.scan() != CodeGroupsDiffer; time.Sleep(10 * time.Millisecond) {
+	}
+	if got := m.scan(); got != CodeGroupsDiffer {
+		t.Fatalf("the live process: %q", got)
+	}
+	_ = cmd.Process.Kill()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && state() != "Z"; time.Sleep(5 * time.Millisecond) {
+	}
+	if st := state(); st != "Z" {
+		t.Fatalf("the process is not a zombie: state %q", st)
+	}
+	first := m.scan() // a zombie of the member's, not yet reaped
+	t.Logf("with the zombie: %q", first)
+	if first != "" && first != CodeGroupsDiffer {
+		t.Errorf("with the zombie: %q", first)
+	}
+	_, _ = cmd.Process.Wait()
+	reaped = true
 	if got := m.scan(); got != "" {
-		t.Errorf("reaped: %q", got)
+		t.Errorf("after it was reaped: %q", got)
 	}
 }
 
@@ -226,7 +261,7 @@ func TestRootPassWithTheGroupsScan(t *testing.T) {
 	e.cfg.Groups = &ProcGroups{}
 	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear, Polkit: "124"} })
 
-	m.start(t, m.admin)
+	m.start(t, m.gid, m.admin)
 	id := e.request()
 	within(t, 10*time.Second, func() { Run(e.cfg) })
 	if r, ok := e.result(id); !ok || r.Result != ResultClear || r.Polkit != "124" || len(r.NotChecked) != 0 {
@@ -302,7 +337,7 @@ func memberStatuses(uid uint32) string {
 func (m groupsMember) startAsMember(t *testing.T, name string, args ...string) {
 	t.Helper()
 	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.admin}}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid, m.admin}}}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -336,7 +371,7 @@ func TestRootGroupsSudoSuPkexecAreNotDifferent(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Remove(rule) })
 	// An ordinary process of the member's, as a shell in the terminal.
-	m.start(t, m.admin)
+	m.start(t, m.gid, m.admin)
 	cmds := [][]string{
 		{"script", "-qec", "sudo true", "/dev/null"},              // waits for the password
 		{"script", "-qec", "sudo " + sleep + " 120", "/dev/null"}, // runs as root, the sudo process stays
@@ -430,13 +465,15 @@ func TestRootGroupsRealSdPamIsExempt(t *testing.T) {
 	}
 }
 
-// What a member can do to fake the exemption: a process of the member's with
-// no groups at all can't be made in the first user namespace (dropping groups
-// needs CAP_SETGID), a process in a session scope can't be moved into the
-// user manager's init.scope (the common ancestor of the two is not the
-// member's), and one named "(sd-pam)" that does hold the member's groups is
-// not a difference at all, whatever its parent. The scan finds nothing to
-// forgive in any of them, and the real "(sd-pam)" still stands.
+// What a member can do to fake the exemption. A member can drop no group
+// (that needs CAP_SETGID), so a process of its own named "(sd-pam)" holds the
+// member's groups and is no difference at all, wherever it is. It can move a
+// process into the user manager's init.scope: a service it starts with
+// systemd-run --user is inside the manager's cgroup subtree, which the manager
+// delegates, and the moved process's parent is the manager. The exemption
+// does not rest on that place alone: the real "(sd-pam)" is the manager's
+// oldest child, and only that one is exempt (the rule itself is tested on a
+// fake /proc, where a process with no groups can be made; here none can).
 func TestRootGroupsSdPamCannotBeFakedByTheMember(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
@@ -450,13 +487,13 @@ func TestRootGroupsSdPamCannotBeFakedByTheMember(t *testing.T) {
 	var main int
 	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
 		main, _ = strconv.Atoi(systemctlShow(t, "MainPID", unit))
-		if main > 1 {
+		if main > 1 && strings.Contains(memberStatuses(m.uid), "(sd-pam)") {
 			break
 		}
 	}
 	asMember := func(script string) ([]byte, error) {
 		cmd := exec.Command("sh", "-c", script)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.admin}}}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid, m.admin}}}
 		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 		return cmd.CombinedOutput()
 	}
@@ -464,14 +501,20 @@ func TestRootGroupsSdPamCannotBeFakedByTheMember(t *testing.T) {
 	if out, err := asMember("setpriv --clear-groups sleep 1"); err == nil {
 		t.Errorf("the member dropped its groups: %s", out)
 	}
-	// 2. Moving into the user manager's init.scope from outside it.
+	// 2. Moving into the user manager's init.scope from outside its cgroup
+	// subtree is refused.
 	scope := "/sys/fs/cgroup/user.slice/user-" + strconv.Itoa(int(m.uid)) + ".slice/" + unit + "/init.scope/cgroup.procs"
 	if out, err := asMember("echo $$ > " + scope); err == nil {
-		t.Errorf("the member moved itself into init.scope: %s", out)
+		t.Errorf("the member moved itself into init.scope from outside: %s", out)
 	}
 	// 3. A copy of sleep named "(sd-pam)", a double fork so its parent is not
 	// the shell: it holds the member's groups, so it is no difference.
-	dir := t.TempDir()
+	// A folder the account can walk into (t.TempDir's parent is private).
+	dir, err := os.MkdirTemp("/tmp", "vtsdpam")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +524,28 @@ func TestRootGroupsSdPamCannotBeFakedByTheMember(t *testing.T) {
 	if out, err := asMember("(setsid '" + copyTo + "' 120 >/dev/null 2>&1 &) ; sleep 0.3"); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
-	t.Cleanup(func() { _ = exec.Command("pkill", "-f", copyTo).Run() })
+	// 4. From a service of its own (systemd-run --user) the member moves a
+	// copy named "(sd-pam)" into init.scope, and its parent is the manager's
+	// then. It holds the member's groups, so it is no difference, and the
+	// scan stays clean with it there.
+	uid := strconv.Itoa(int(m.uid))
+	mv := filepath.Join(dir, "mv.sh")
+	if err := os.WriteFile(mv, []byte("echo $$ > "+scope+"\nexec '"+copyTo+"' 120\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := exec.Command("systemd-run", "--user", "--quiet", "sh", mv)
+	run.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid, m.admin}}}
+	run.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "XDG_RUNTIME_DIR=/run/user/" + uid, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + uid + "/bus"}
+	if out, err := run.CombinedOutput(); err != nil {
+		t.Fatalf("systemd-run --user: %v %s", err, out)
+	}
+	var moved string
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && moved == ""; time.Sleep(100 * time.Millisecond) {
+		moved = movedSdPam(copyTo, uid, main)
+	}
+	if moved == "" {
+		t.Fatalf("the copy did not reach the manager's init.scope as its child:\n%s", memberStatuses(m.uid))
+	}
 	st := memberStatuses(m.uid)
 	if !strings.Contains(st, "(sd-pam)") {
 		t.Fatalf("no faked process:\n%s", st)
@@ -523,7 +587,7 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", hop)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.admin, m.other}}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid, m.admin, m.other}}}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -538,7 +602,7 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 		// Until no process of the account is left, so a stray hopper never
 		// reaches a later test.
 		for i := 0; i < 100; i++ {
-			_ = exec.Command("pkill", "-KILL", "-U", uid).Run()
+			killAccount("vtgmem")
 			if out, _ := exec.Command("pgrep", "-U", uid).Output(); len(out) == 0 {
 				break
 			}
@@ -578,9 +642,11 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 			}
 			return names, err
 		}}
-		code, detail := g.Scan(context.Background(), m.uid)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		code, detail := g.Scan(ctx, m.uid)
+		cancel()
 		if code != CodeGroupsDiffer {
-			t.Fatalf("scan %d: %q %q", i, code, detail)
+			t.Fatalf("scan %d: %q %q (a scan that does not settle in 20 s gives %s)", i, code, detail, CodeBudget)
 		}
 		if !strings.Contains(detail, " gid ") {
 			t.Fatalf("scan %d names no gid: %q", i, detail)
@@ -588,5 +654,45 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 	}
 	if len(pids) < 10 {
 		t.Errorf("only %d different pids were seen: the process did not hop", len(pids))
+	}
+}
+
+// movedSdPam gives the pid of a process running the program at path whose
+// parent is the pid main and whose cgroup is the user manager's init.scope.
+func movedSdPam(path, uid string, main int) string {
+	out, _ := exec.Command("pgrep", "-U", uid).Output()
+	for _, pid := range strings.Fields(string(out)) {
+		cl, _ := os.ReadFile("/proc/" + pid + "/cmdline")
+		if !strings.HasPrefix(string(cl), path+"\x00") {
+			continue
+		}
+		cg, _ := os.ReadFile("/proc/" + pid + "/cgroup")
+		st, _ := os.ReadFile("/proc/" + pid + "/status")
+		if strings.Contains(string(cg), "user@"+uid+".service/init.scope") && strings.Contains(string(st), "PPid:\t"+strconv.Itoa(main)+"\n") {
+			return pid
+		}
+	}
+	return ""
+}
+
+// killAccount kills every process of the account, by its real or effective
+// uid, and every descendant of those (a root child of a sudo of the
+// account's, say), and nothing else: no process is chosen by its name.
+func killAccount(name string) {
+	pids := map[string]bool{}
+	var add func(args ...string)
+	add = func(args ...string) {
+		out, _ := exec.Command("pgrep", args...).Output()
+		for _, p := range strings.Fields(string(out)) {
+			if !pids[p] {
+				pids[p] = true
+				add("-P", p)
+			}
+		}
+	}
+	add("-U", name)
+	add("-u", name)
+	for p := range pids {
+		_ = exec.Command("kill", "-KILL", p).Run()
 	}
 }

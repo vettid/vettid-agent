@@ -52,6 +52,8 @@ type ProcGroups struct {
 	// listDir lists a folder given by a descriptor and a name; nil is
 	// dirNames. Tests put errors and changes between listings here.
 	listDir func(fd int, name string) ([]string, error)
+	// maxSeen overrides the bound on the threads remembered (tests).
+	maxSeen int
 }
 
 func (g *ProcGroups) list(fd int, name string) ([]string, error) {
@@ -157,62 +159,80 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 		return CodeGroupsProc, ""
 	}
 	defer unix.Close(rootFd)
-	sc := &scanState{g: g, ctx: ctx, uid: uid, primary: gid, want: want, rootFd: rootFd}
-	// /proc is listed again, and every pid not read yet is read, until a
-	// listing shows nothing new: a process that is born after a listing, or
-	// replaces itself faster than the walk can visit it, is read in a later
-	// round. A listing that never settles is the budget's end.
-	return walkSettled(ctx, map[string]bool{}, func() ([]string, error) {
-		names, err := g.list(rootFd, ".")
-		if err != nil {
-			return nil, err
-		}
-		out := names[:0:0]
-		for _, n := range names {
-			if _, ok := pidName(n); ok {
-				out = append(out, n)
-			}
-		}
-		return out, nil
-	}, func(name string) (string, string) {
-		pid, _ := pidName(name)
-		return sc.process(name, pid)
-	})
+	sc := &scanState{g: g, ctx: ctx, uid: uid, primary: gid, want: want, rootFd: rootFd,
+		seen: map[threadKey]bool{}, minChild: map[int]uint64{}}
+	// Rounds of /proc and of every live process's task folder go on until a
+	// whole round finds no thread that has not been read: a process born
+	// after a listing, a thread added to a process read earlier, or a pid
+	// that was reused (its start time is another) is read in a later round.
+	// A round that never settles is the budget's end.
+	if code, detail := walkSettled(ctx, sc.round); code != "" {
+		return code, detail
+	}
+	return sc.finish()
 }
 
-// walkSettled lists, visits every name not seen before, and lists again,
-// until a listing gives nothing new: the walk is done only when it has
-// looked at everything that a listing can show. It stops with CodeBudget
-// when ctx ends first, with CodeGroupsProc when a listing fails, and with
-// the first code a visit gives. The listing and the visit are the caller's, so
-// a scan of another listing (a helper's, say) can use it as it is.
-func walkSettled(ctx context.Context, seen map[string]bool, list func() ([]string, error), visit func(name string) (code, detail string)) (string, string) {
+// maxSeen bounds the threads a scan remembers (chosen; not in the spec): 1<<20
+// of them is a quarter of the highest pid_max (1<<22), and about 50 MB of
+// map, far above what a machine of one member runs; more is the budget's end,
+// never a clear answer.
+const maxSeen = 1 << 20
+
+// threadKey names a thread for the length of its life: its id and the start
+// time of that id (field 22 of its stat file), so an id that is reused is
+// another thread.
+type threadKey struct {
+	tid   int
+	start uint64
+}
+
+// walkSettled runs round until a round reads nothing new. round gives the
+// number of new things it read, and a code (with a detail) to stop with. The
+// context is looked at before each round and again after it, before the walk
+// is called done, so a context that ends during the last round is the
+// budget's end and never a completed walk. A round of another listing (a
+// helper's, say) can use it as it is.
+func walkSettled(ctx context.Context, round func() (fresh int, code, detail string)) (string, string) {
 	for {
 		if ctx.Err() != nil {
 			return CodeBudget, ""
 		}
-		names, err := list()
-		if err != nil {
-			return CodeGroupsProc, ""
+		fresh, code, detail := round()
+		if code != "" {
+			return code, detail
 		}
-		fresh := 0
-		for _, n := range names {
-			if seen[n] {
-				continue
-			}
-			if ctx.Err() != nil {
-				return CodeBudget, ""
-			}
-			seen[n] = true
-			fresh++
-			if code, d := visit(n); code != "" {
-				return code, d
-			}
+		if ctx.Err() != nil {
+			return CodeBudget, ""
 		}
 		if fresh == 0 {
 			return "", ""
 		}
 	}
+}
+
+// round is one pass over /proc: every pid is opened, its task folder listed,
+// and every thread not read yet (by its id and start time) is read.
+func (sc *scanState) round() (int, string, string) {
+	names, err := sc.g.list(sc.rootFd, ".")
+	if err != nil {
+		return 0, CodeGroupsProc, ""
+	}
+	fresh := 0
+	for _, name := range names {
+		pid, ok := pidName(name)
+		if !ok {
+			continue
+		}
+		if sc.ctx.Err() != nil {
+			return fresh, CodeBudget, ""
+		}
+		n, code, detail := sc.process(name, pid)
+		fresh += n
+		if code != "" {
+			return fresh, code, detail
+		}
+	}
+	return fresh, "", ""
 }
 
 // openAt opens a folder relative to a descriptor; the descriptor is the
@@ -285,43 +305,72 @@ func readBounded(path string, limit int64) ([]byte, error) {
 	return b, nil
 }
 
-// process judges one /proc entry: every thread of it is judged as a process
-// is (a thread can hold other ids than its leader), the task folder listed
-// again until it shows no thread not read yet. "" when nothing is wrong; a
-// process or thread that is gone is skipped.
-func (sc *scanState) process(name string, pid int) (string, string) {
+// process lists the task folder of one /proc entry and reads every thread
+// of it not read yet (a thread can hold other ids than its leader). It gives
+// the number it read; a process or thread that is gone is skipped.
+func (sc *scanState) process(name string, pid int) (int, string, string) {
 	pfd, err := openAt(sc.rootFd, name)
 	if err != nil {
 		if gone(err) {
-			return "", ""
+			return 0, "", ""
 		}
-		return CodeGroupsProc, "pid " + strconv.Itoa(pid)
+		return 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 	}
 	defer unix.Close(pfd)
-	code, detail := walkSettled(sc.ctx, map[string]bool{}, func() ([]string, error) {
-		names, err := sc.g.list(pfd, "task")
-		if err != nil {
-			if gone(err) {
-				return nil, nil
-			}
-			return nil, err
+	names, err := sc.g.list(pfd, "task")
+	if err != nil {
+		if gone(err) {
+			return 0, "", ""
 		}
-		for _, n := range names {
-			if _, ok := pidName(n); !ok {
-				return nil, errors.New("a task that is not a number")
-			}
-		}
-		return names, nil
-	}, func(tn string) (string, string) { return sc.thread(pfd, pid, tn) })
-	if code == CodeGroupsProc && detail == "" {
-		detail = "pid " + strconv.Itoa(pid)
+		return 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 	}
-	return code, detail
+	fresh := 0
+	for _, tn := range names {
+		if _, ok := pidName(tn); !ok {
+			return fresh, CodeGroupsProc, "pid " + strconv.Itoa(pid)
+		}
+		if sc.ctx.Err() != nil {
+			return fresh, CodeBudget, ""
+		}
+		isNew, code, detail := sc.thread(pfd, pid, tn)
+		if isNew {
+			fresh++
+		}
+		if code != "" {
+			return fresh, code, detail
+		}
+		if len(sc.seen) > sc.limit() {
+			return fresh, CodeBudget, ""
+		}
+	}
+	return fresh, "", ""
 }
 
-// thread judges one task of a process (the process's main thread is one).
-// Its program is read through the descriptor that was judged.
-func (sc *scanState) thread(pfd, pid int, tn string) (string, string) {
+func (sc *scanState) limit() int {
+	if sc.g.maxSeen > 0 {
+		return sc.g.maxSeen
+	}
+	return maxSeen
+}
+
+// startTime is the start time in a stat file: the field after the program's
+// name, which may hold spaces and parentheses, so the last ")" ends it.
+func startTime(b []byte) (uint64, error) {
+	i := bytes.LastIndexByte(b, ')')
+	if i < 0 {
+		return 0, errors.New("no program name in stat")
+	}
+	f := strings.Fields(string(b[i+1:]))
+	if len(f) < 20 {
+		return 0, errors.New("short stat")
+	}
+	return strconv.ParseUint(f[19], 10, 64)
+}
+
+// thread reads one task of a process (the process's main thread is one),
+// unless it was read: it says whether it was new. Its program is read
+// through the descriptor that was judged.
+func (sc *scanState) thread(pfd, pid int, tn string) (bool, string, string) {
 	tid, _ := pidName(tn)
 	who := "pid " + strconv.Itoa(pid)
 	if tid != pid {
@@ -330,11 +379,33 @@ func (sc *scanState) thread(pfd, pid int, tn string) (string, string) {
 	tfd, err := openAt(pfd, "task/"+tn)
 	if err != nil {
 		if gone(err) {
-			return "", ""
+			return false, "", ""
 		}
-		return CodeGroupsProc, who
+		return false, CodeGroupsProc, who
 	}
 	defer unix.Close(tfd)
+	sb, err := readAt(tfd, "stat", 4<<10)
+	if err != nil {
+		if gone(err) {
+			return false, "", ""
+		}
+		return false, CodeGroupsProc, who
+	}
+	start, err := startTime(sb)
+	if err != nil {
+		return false, CodeGroupsProc, who
+	}
+	key := threadKey{tid, start}
+	if sc.seen[key] {
+		return false, "", ""
+	}
+	sc.seen[key] = true
+	code, detail := sc.judge(tfd, pid, tid, start, who)
+	return true, code, detail
+}
+
+// judge compares one thread with the database.
+func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string, string) {
 	named := func() string {
 		b, err := readAt(tfd, "comm", 256)
 		if err != nil {
@@ -352,6 +423,13 @@ func (sc *scanState) thread(pfd, pid int, tn string) (string, string) {
 	st, err := ParseStatus(b)
 	if err != nil {
 		return CodeGroupsProc, named()
+	}
+	if tid == pid {
+		// Every process's start time, by its parent: the oldest child of the
+		// user manager is the one the exemption below can name.
+		if old, ok := sc.minChild[st.PPid]; !ok || start < old {
+			sc.minChild[st.PPid] = start
+		}
 	}
 	if !st.IsMember(sc.uid) {
 		return "", ""
@@ -374,27 +452,51 @@ func (sc *scanState) thread(pfd, pid int, tn string) (string, string) {
 	// (getent, the policy-check oneshot's admin.json half), which is not
 	// built. Until it is, such a process is "groups_differ", the member's
 	// rootless containers with subgid groups included.
-	if first && st.Name == "(sd-pam)" && len(st.Groups) == 0 && subset(gidSet(st.Gids), sc.want) {
-		exempt, err := sc.userManagerChild(st, tfd)
-		if err != nil {
-			return CodeGroupsProc, named()
-		}
-		if exempt {
-			return "", ""
-		}
-	}
 	d := named()
 	if gid != "" {
 		d += " gid " + gid
 	}
+	if first && tid == pid && st.Name == "(sd-pam)" && len(st.Groups) == 0 && subset(gidSet(st.Gids), sc.want) {
+		main, exempt, err := sc.userManagerChild(st, tfd)
+		if err != nil {
+			return CodeGroupsProc, named()
+		}
+		if exempt {
+			// Whether it is the manager's oldest child is known when every
+			// process has been read (finish).
+			sc.pending = append(sc.pending, exemption{main: main, start: start, detail: d})
+			return "", ""
+		}
+	}
 	return CodeGroupsDiffer, d
+}
+
+// exemption is an "(sd-pam)" process that passed every condition but the
+// last, which needs all processes read.
+type exemption struct {
+	main   int
+	start  uint64
+	detail string
+}
+
+// finish decides the exemptions: the real "(sd-pam)" is forked by the user
+// manager before any unit is, so it is the manager's oldest child. A process
+// that moved itself into the manager's init.scope, which an account can do
+// from a service of its own (its parent is the manager's then, as the real
+// one's is), is younger.
+func (sc *scanState) finish() (string, string) {
+	for _, e := range sc.pending {
+		if old, ok := sc.minChild[e.main]; !ok || e.start > old {
+			return CodeGroupsDiffer, e.detail
+		}
+	}
+	return "", ""
 }
 
 // compare says whether the process holds what the database gives, and, if
 // not, the first gid that differs ("" if none can be named). In the first
-// user namespace its Groups line is exactly the database's list, with or
-// without the primary gid (which the process holds by its Gid line as well);
-// outside it, a subset of it. Each of the four Gid values is in the
+// user namespace its Groups line is exactly the database's list, the primary
+// gid included, as a login holds it; outside it, a subset of it. Each of the four Gid values is in the
 // database's set.
 func (sc *scanState) compare(st Status, first bool) (bool, string) {
 	for _, v := range st.Gids {
@@ -406,14 +508,8 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 	for _, v := range st.Groups {
 		groups[v] = true
 	}
-	supp := map[uint32]bool{}
-	for v := range sc.want {
-		if v != sc.primary {
-			supp[v] = true
-		}
-	}
 	switch {
-	case first && (sameSet(groups, sc.want) || sameSet(groups, supp)):
+	case first && sameSet(groups, sc.want):
 		return true, ""
 	case !first && subset(groups, sc.want):
 		// Outside the first user namespace fewer groups are accepted
@@ -428,7 +524,7 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 			extra = append(extra, v)
 		}
 	}
-	for v := range supp {
+	for v := range sc.want {
 		if !groups[v] {
 			missing = append(missing, v)
 		}
@@ -461,9 +557,15 @@ type scanState struct {
 	want    map[uint32]bool
 	rootFd  int
 	primary uint32
-	main    int
-	mainErr error
-	read    bool
+	// seen is every thread read, by id and start time; minChild the least
+	// start time of the processes of each parent; pending the exemptions to
+	// decide at the end.
+	seen     map[threadKey]bool
+	minChild map[int]uint64
+	pending  []exemption
+	main     int
+	mainErr  error
+	read     bool
 }
 
 func (sc *scanState) managerPID() (int, error) {
@@ -489,44 +591,44 @@ func (sc *scanState) managerPID() (int, error) {
 // (chosen; not in the spec), a process of the member's, in the first user
 // namespace, a child of PID 1, in the init.scope of that unit. err is set
 // when the MainPID could not be read: the exemption can't be decided.
-func (sc *scanState) userManagerChild(st Status, tfd int) (bool, error) {
+func (sc *scanState) userManagerChild(st Status, tfd int) (int, bool, error) {
 	main, err := sc.managerPID()
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if st.PPid != main {
-		return false, nil
+		return 0, false, nil
 	}
-	// The child's own cgroup is the manager's init.scope too: a program the
-	// member runs with no groups (firejail --nogroups, setuid root) named
-	// "(sd-pam)" is not in it, and the member can't move itself there.
+	// The child's own cgroup is the manager's init.scope too. That alone
+	// proves little (an account can move a process of a service of its own
+	// there): the oldest-child rule at the end (finish) is what binds it.
 	u := strconv.FormatUint(uint64(sc.uid), 10)
 	initScope := "/user.slice/user-" + u + ".slice/user@" + u + ".service/init.scope"
 	own, err := readAt(tfd, "cgroup", 64<<10)
 	if err != nil || cgroupLine(string(own)) != initScope {
-		return false, nil
+		return 0, false, nil
 	}
 	pfd, err := openAt(sc.rootFd, strconv.Itoa(st.PPid))
 	if err != nil {
-		return false, nil
+		return 0, false, nil
 	}
 	defer unix.Close(pfd)
 	b, err := readAt(pfd, "status", maxStatus)
 	if err != nil {
-		return false, nil
+		return 0, false, nil
 	}
 	pst, err := ParseStatus(b)
 	if err != nil || !pst.AllUids(sc.uid) || pst.PPid != 1 {
-		return false, nil
+		return 0, false, nil
 	}
 	if first, err := firstUserNamespace(pfd); err != nil || !first {
-		return false, nil
+		return 0, false, nil
 	}
 	cg, err := readAt(pfd, "cgroup", 64<<10)
 	if err != nil {
-		return false, nil
+		return 0, false, nil
 	}
-	return cgroupLine(string(cg)) == initScope, nil
+	return main, cgroupLine(string(cg)) == initScope, nil
 }
 
 func cgroupLine(cg string) string {
