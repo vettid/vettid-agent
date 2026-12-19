@@ -135,7 +135,7 @@ func updateSudo(t *testing.T, w *AdminWriter) {
 		return
 	}
 	defer unix.Close(dirfd)
-	f, found, err := w.readIn(dirfd)
+	f, found, err := w.readIn(dirfd, rootTestGID)
 	if err != nil || !found {
 		t.Errorf("read: %v %v", err, found)
 		return

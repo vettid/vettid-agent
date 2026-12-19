@@ -347,8 +347,8 @@ func TestAdminWriteWithoutTheLockWritesNothing(t *testing.T) {
 	}
 }
 
-// A cancelled run writes nothing, even with the lock taken.
-func TestAdminWriteCancelled(t *testing.T) {
+// A canceled run writes nothing, even with the lock taken.
+func TestAdminWriteCanceled(t *testing.T) {
 	e := newAdminEnv(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	e.w.Lock = func(context.Context) (func(), error) { cancel(); return func() {}, nil }
@@ -450,17 +450,144 @@ func TestAdminWriteFailureKeepsTheOldFile(t *testing.T) {
 	}
 }
 
-// A policy that holds a digest it could not make is only written as not
-// checked.
-func TestAdminWriteRefusesAnInvalidPolicy(t *testing.T) {
-	e := newAdminEnv(t)
-	bad := clearPolicy("")
-	check, _ := checks(bad)
-	if _, err := e.w.RecordPolicy(context.Background(), check); !errors.Is(err, ErrBadAdmin) {
-		t.Fatalf("%v", err)
+// A policy the format can't hold is never left as the old file: the part is
+// written "not checked" with the code external:policy_unrecordable, with no
+// files and no digests, and the other parts are carried forward.
+func TestAdminWriteUnrecordablePolicy(t *testing.T) {
+	long := "/" + strings.Repeat("a", maxAdminPathLen)
+	many := clearPolicy(hexD)
+	many.Files = nil
+	for i := 0; i <= maxAdminFiles; i++ {
+		many.Files = append(many.Files, FileDigest{Path: "/f/" + strings.Repeat("0", 6-len(jsonInt(i))) + jsonInt(i), Digest: hexD})
 	}
-	if _, err := os.Stat(e.path()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("written")
+	bigCodes := clearPolicy(hexD)
+	bigCodes.AdminPart = AdminPart{Result: ResultNotChecked}
+	for i := 0; i <= maxAdminCodes; i++ {
+		bigCodes.NotChecked = append(bigCodes.NotChecked, "c"+jsonInt(i))
+	}
+	withFile := func(f FileDigest) AdminPolicy { p := clearPolicy(hexD); p.Files = []FileDigest{f}; return p }
+	for _, c := range []struct {
+		name string
+		p    AdminPolicy
+	}{
+		{"an empty digest on a clear result", clearPolicy("")},
+		{"a path with a control character", withFile(FileDigest{Path: "/usr/bin/a\x01", Digest: hexD})},
+		{"a path that is not UTF-8", withFile(FileDigest{Path: "/usr/bin/\xff", Digest: hexD})},
+		{"a path that is too long", withFile(FileDigest{Path: long, Digest: hexD})},
+		{"too many files", many},
+		{"too many codes", bigCodes},
+		{"a result that is unknown", AdminPolicy{AdminPart: AdminPart{Result: "maybe"}, D: hexD, Subgid: hexD, Nsswitch: hexD}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAdminEnv(t)
+			// An earlier file that says clear, with a finding of another part.
+			old := AdminFile{V: 1, Made: 1, Policy: clearPolicy(hexD)}
+			old.Parts = AdminParts{Groups: clearPart(), Kubernetes: clearPart(), Pam: clearPart(), Snapd: clearPart(),
+				Sudo: AdminPart{Made: 8, Result: ResultNotChecked, NotChecked: []string{"unreadable:sudoers"}}}
+			old.Result = old.Canon().Merge()
+			if old.Policy.Result != ResultClear {
+				t.Fatal("setup")
+			}
+			e.put(old)
+			check, _ := checks(c.p)
+			got, err := e.w.RecordPolicy(context.Background(), check)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := e.read()
+			if !reflect.DeepEqual(got, f) {
+				t.Fatalf("returned and written differ")
+			}
+			if f.Policy.Result != ResultNotChecked || !reflect.DeepEqual(f.Policy.NotChecked, []string{CodePolicyUnrecordable}) ||
+				len(f.Policy.Files) != 0 || f.Policy.D != "" || f.Policy.Subgid != "" || f.Policy.Nsswitch != "" || len(f.Policy.Admin) != 0 {
+				t.Fatalf("%+v", f.Policy)
+			}
+			if !reflect.DeepEqual(f.Parts, old.Canon().Parts) || f.Result != ResultNotChecked {
+				t.Fatalf("%+v", f)
+			}
+		})
+	}
+}
+
+// Writer B changes a carried part while writer A sits between its second
+// check and its lock: A keeps B's change, because it reads the file under
+// the lock and never before it.
+func TestAdminWriteKeepsAChangeMadeBeforeItsLock(t *testing.T) {
+	e := newAdminEnv(t)
+	prev := AdminFile{V: 1, Policy: AdminPolicy{AdminPart: UnbuiltPart("policy", 1)}}
+	prev.Parts = AdminParts{Groups: clearPart(), Kubernetes: clearPart(), Pam: clearPart(), Snapd: clearPart(), Sudo: clearPart()}
+	prev.Result = prev.Canon().Merge()
+	e.put(prev)
+	inner := e.w.Lock
+	var asked int
+	e.w.Lock = func(ctx context.Context) (func(), error) {
+		asked++
+		// B takes the lock, changes the sudo part, and lets go; then A gets it.
+		relB, err := inner(ctx)
+		if err != nil {
+			return nil, err
+		}
+		b := prev
+		b.Parts.Sudo = AdminPart{Made: 91, Result: ResultAdmin, Admin: []string{"sudo_nopasswd"}}
+		b.Result = b.Canon().Merge()
+		e.put(b)
+		relB()
+		return inner(ctx)
+	}
+	check, _ := checks(clearPolicy(hexD))
+	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+		t.Fatal(err)
+	}
+	if f := e.read(); asked != 1 || f.Parts.Sudo.Made != 91 || f.Result != ResultAdmin {
+		t.Fatalf("B's change was lost: %+v", f.Parts.Sudo)
+	}
+}
+
+// A file that is replaced is told to Logf by a fixed code, and an absent
+// one is not told at all.
+func TestAdminWriteLogsAReplacedFile(t *testing.T) {
+	for _, c := range []struct {
+		name, want string
+		setup      func(e *adminEnv)
+	}{
+		{"absent", "", func(e *adminEnv) {}},
+		{"format", LogFileFormat, func(e *adminEnv) { os.WriteFile(e.path(), []byte("secret-looking text"), 0o640) }},
+		{"link", LogFileRefused, func(e *adminEnv) { os.Symlink("elsewhere", e.path()) }},
+		{"mode", LogFileRefused, func(e *adminEnv) { os.WriteFile(e.path(), []byte("{}"), 0o644); os.Chmod(e.path(), 0o644) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAdminEnv(t)
+			var got []string
+			e.w.Logf = func(code string) { got = append(got, code) }
+			c.setup(e)
+			check, _ := checks(clearPolicy(hexD))
+			if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+				t.Fatal(err)
+			}
+			if c.want == "" && len(got) != 0 || c.want != "" && !reflect.DeepEqual(got, []string{c.want}) {
+				t.Fatalf("%v", got)
+			}
+		})
+	}
+}
+
+// The checks' own times are not a difference.
+func TestAdminAgreeIgnoresTheTimes(t *testing.T) {
+	a, b := clearPolicy(hexD), clearPolicy(hexD)
+	a.Made, b.Made = 1, 2
+	if !agree(a, b) {
+		t.Fatal("two checks that differ only in their times disagree")
+	}
+}
+
+func TestNewAdminWriterRefusesABadName(t *testing.T) {
+	for _, n := range []string{"", "Bad", "a b", "../x", "x/y", strings.Repeat("a", 33)} {
+		if w, err := NewAdminWriter(n); err == nil || w != nil {
+			t.Errorf("%q accepted", n)
+		}
+	}
+	if w, err := NewAdminWriter("work"); err != nil || w == nil {
+		t.Errorf("%v", err)
 	}
 }
 
@@ -483,6 +610,12 @@ func TestUnbuiltPolicy(t *testing.T) {
 	if !agree(p, q) {
 		t.Fatal("two reads of an unchanged tree differ")
 	}
+	// A file whose content is the word "absent" is not an absent file.
+	os.WriteFile(filepath.Join(root, "word"), []byte("absent"), 0o644)
+	w := UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "word"))(context.Background())
+	if w.Nsswitch == absentDigest || !digestRE.MatchString(w.Nsswitch) {
+		t.Fatalf("%+v", w)
+	}
 	// A folder where the file should be is a doubt.
 	os.Mkdir(filepath.Join(root, "nsswitch.conf"), 0o755)
 	p = UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
@@ -501,4 +634,20 @@ func slicesHas(l []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// The connector's group is looked up once for a write, and the file's
+// group is that one.
+func TestAdminWriteLooksUpTheGroupOnce(t *testing.T) {
+	e := newAdminEnv(t)
+	var n int
+	inner := e.w.GID
+	e.w.GID = func() (uint32, error) { n++; return inner() }
+	check, _ := checks(clearPolicy(hexD))
+	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("%d lookups", n)
+	}
 }

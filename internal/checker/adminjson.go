@@ -14,15 +14,24 @@ package checker
 //	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
-// Only "policy" is the policy-check oneshot's; "parts" are the findings of
-// the others (install, the elevated status), each with the shape of a
-// part's first five keys. The top-level "result" is the merge of all six.
+// Only "policy" is the policy-check oneshot's: it rewrites that part and
+// carries "parts" forward. The elevated status writes the whole file, the
+// policy part included (§11.3, §11.4), under the same lock. "parts" are the
+// findings of the other checks, each with the shape of a part's first five
+// keys. The top-level "result" is the merge of all six.
 //
-// The file is written canonically (this file's Marshal) and read only if it
-// is exactly what Marshal gives for what it holds, so an unknown field, a
-// missing one, a wrong type, a repeated or differently cased key, a number
-// in another form, white space, or anything after the object is refused
-// without emulating a lenient reader.
+// The policy part's "result", "admin" and "not_checked" also carry two more
+// results, the subgid scan's (§11.5) and the member's service-manager
+// subject's (§11.4, "Who asks"); no field is added for them. Both are not
+// built, so today they come in through the code external:policycheck.
+//
+// The canonical-bytes rule (chosen; not in the spec): the file is written
+// canonically (this file's Marshal) and read only if it is exactly what
+// Marshal gives for what it holds, so an unknown field, a missing one, a
+// wrong type, a repeated or differently cased key, a number or an escape in
+// another form, white space, or anything after the object is refused
+// without emulating a lenient reader. The 1 MiB limit on the file, 2048
+// files and 256 codes in a list are chosen too (not in the spec).
 
 import (
 	"bytes"

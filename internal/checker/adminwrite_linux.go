@@ -49,6 +49,9 @@ const (
 // that is not decided here).
 const (
 	CodePolicyChanged = "external:policy_changed"
+	// CodePolicyUnrecordable is a policy the format can't hold (chosen; not
+	// in the spec).
+	CodePolicyUnrecordable = "external:policy_unrecordable"
 	// CodePolicyCheck is the policy check that is not built (the same code
 	// as the run helper's hold, AGENT-LINUX-CHECKER §3.2).
 	CodePolicyCheck = "external:policycheck"
@@ -68,11 +71,31 @@ type AdminWriter struct {
 	Now   func() time.Time                                 // the time written as "made", for status only
 	Gap   time.Duration                                    // between the two checks
 	Wait  func(ctx context.Context, d time.Duration) error // sleeps; tests replace it
+	// Logf is told, with a fixed code and never a file's content, when a
+	// file that is there can't be carried forward and is replaced (chosen;
+	// not in the spec). Nil says nothing.
+	Logf func(code string)
+}
+
+// The codes Logf gets: the file there was not a file of the right type,
+// owner, group and mode, or was not in the format.
+const (
+	LogFileRefused = "admin_file_refused"
+	LogFileFormat  = "admin_file_format"
+)
+
+func (w *AdminWriter) logf(code string) {
+	if w.Logf != nil {
+		w.Logf(code)
+	}
 }
 
 // NewAdminWriter is pairing n's writer as production has it: the lock is
 // /etc/vettid-agent/<n>/lock, waited for up to LockWait.
-func NewAdminWriter(n string) *AdminWriter {
+func NewAdminWriter(n string) (*AdminWriter, error) {
+	if !channel.ValidName(n) {
+		return nil, errors.New("not a pairing's name")
+	}
 	return &AdminWriter{
 		Chain: AdminChain(n),
 		GID:   func() (uint32, error) { return channel.ConnectorGID(n) },
@@ -80,7 +103,7 @@ func NewAdminWriter(n string) *AdminWriter {
 		Now:   time.Now,
 		Gap:   AgreeGap,
 		Wait:  sleepCtx,
-	}
+	}, nil
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -129,23 +152,29 @@ func (w *AdminWriter) Read() (f AdminFile, found bool, err error) {
 		return AdminFile{}, false, err
 	}
 	defer unix.Close(dirfd)
-	return w.readIn(dirfd)
-}
-
-func (w *AdminWriter) readIn(dirfd int) (AdminFile, bool, error) {
 	gid, err := w.GID()
 	if err != nil {
 		return AdminFile{}, false, err
 	}
+	return w.readIn(dirfd, gid)
+}
+
+// readIn reads the file in the checked folder dirfd, for the group gid
+// that the caller looked up once.
+func (w *AdminWriter) readIn(dirfd int, gid uint32) (AdminFile, bool, error) {
 	b, err := ReadOwnedFileAt(dirfd, AdminName, MaxAdmin, w.Chain.Owner, int64(gid), AdminMode)
 	switch {
-	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ELOOP), errors.Is(err, ErrFile):
+	case errors.Is(err, unix.ENOENT):
+		return AdminFile{}, false, nil
+	case errors.Is(err, unix.ELOOP), errors.Is(err, ErrFile):
+		w.logf(LogFileRefused)
 		return AdminFile{}, false, nil
 	case err != nil:
 		return AdminFile{}, false, err
 	}
 	f, err := ParseAdmin(b)
 	if err != nil {
+		w.logf(LogFileFormat)
 		return AdminFile{}, false, nil
 	}
 	return f, true, nil
@@ -202,7 +231,9 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 	if err != nil {
 		return AdminFile{}, err
 	}
-	prev, found, err := w.readIn(dirfd)
+	// The file is read here, under the lock and never before it, and the
+	// other parts are carried forward from this copy alone.
+	prev, found, err := w.readIn(dirfd, gid)
 	if err != nil {
 		return AdminFile{}, err
 	}
@@ -220,7 +251,15 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 	next.Result = next.Canon().Merge()
 	data, err := next.Marshal()
 	if err != nil {
-		return AdminFile{}, err
+		// The policy can't be recorded (a path with a control character, too
+		// many files, an empty digest on a clear result, a file too large):
+		// the old file must not stand as if it were current, so "not
+		// checked" with no files and no digests is written instead.
+		next.Policy = AdminPolicy{AdminPart: AdminPart{Made: now, Result: ResultNotChecked, NotChecked: []string{CodePolicyUnrecordable}}}
+		next.Result = next.Canon().Merge()
+		if data, err = next.Marshal(); err != nil {
+			return AdminFile{}, err
+		}
 	}
 	if err := WriteOwnedFileAt(dirfd, adminTmpName, dirfd, AdminName, data, AdminMode, int(gid), true); err != nil {
 		return AdminFile{}, err

@@ -26,8 +26,12 @@ const (
 )
 
 // absentDigest is the digest recorded for a file that is not there (chosen;
-// not in the spec): SHA-256 of the word "absent".
-var absentDigest = func() string { s := sha256.Sum256([]byte("absent")); return hex.EncodeToString(s[:]) }()
+// not in the spec): SHA-256 of a domain-separated input, so a file whose
+// content is the word "absent" does not collide with it.
+var absentDigest = func() string {
+	s := sha256.Sum256([]byte("vettid-agent absent file\x00"))
+	return hex.EncodeToString(s[:])
+}()
 
 // FileSum is the SHA-256 of the regular file at p, read in full as the
 // digest D reads its files (O_NOFOLLOW, O_NONBLOCK); absentDigest if there

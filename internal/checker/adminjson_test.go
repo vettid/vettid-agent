@@ -92,6 +92,12 @@ func TestAdminParserRefuses(t *testing.T) {
 		{"unclean path", strings.Replace(good, `"/usr/bin/a"`, `"/usr/bin/../bin/a"`, 1)},
 		{"files unsorted", strings.Replace(strings.Replace(good, `/usr/bin/a`, `/zzz`, 1), `/usr/share/polkit-1/actions/b.policy`, `/aaa`, 1)},
 		{"control character in a link", strings.Replace(good, `../x/b.policy`, `..\u0001x`, 1)},
+		{"an escape in another form", strings.Replace(good, `"result":"admin","policy"`, `"result":"adm\u0069n","policy"`, 1)},
+		{"a slash escaped", strings.Replace(good, `"/usr/bin/a"`, `"\/usr/bin/a"`, 1)},
+		{"made as minus zero", strings.Replace(good, `"made":9,"result"`, `"made":-0,"result"`, 1)},
+		{"a part with an unknown result", strings.Replace(good, `"snapd":{"made":5,"result":"clear"`, `"snapd":{"made":5,"result":"maybe"`, 1)},
+		{"a part with a negative time", strings.Replace(good, `"snapd":{"made":5,`, `"snapd":{"made":-5,`, 1)},
+		{"a path with a control character", strings.Replace(good, `"/usr/bin/a"`, `"/usr/bin/a\u0001"`, 1)},
 		{"oversize", good[:len(good)-1] + strings.Repeat(" ", MaxAdmin) + "}"},
 	}
 	for _, c := range cases {
@@ -153,5 +159,39 @@ func TestUnbuiltPart(t *testing.T) {
 	p := UnbuiltPart("Sudo", 4)
 	if p.Result != ResultNotChecked || len(p.NotChecked) != 1 || p.NotChecked[0] != "external:sudo" || p.Made != 4 || !p.valid() {
 		t.Fatalf("%+v", p)
+	}
+}
+
+// What the writer can't write, by the values themselves: the cases a text
+// can't show because Go's encoder would change them.
+func TestAdminValidateRefuses(t *testing.T) {
+	mk := func(edit func(f *AdminFile)) AdminFile {
+		f := sampleAdmin()
+		edit(&f)
+		f.Result = f.Canon().Merge()
+		return f
+	}
+	longPath := "/" + strings.Repeat("a", maxAdminPathLen)
+	for name, f := range map[string]AdminFile{
+		"a part with an unknown result":        mk(func(f *AdminFile) { f.Parts.Snapd = AdminPart{Made: 1, Result: "maybe", NotChecked: []string{"x"}} }),
+		"a part with a negative time":          mk(func(f *AdminFile) { f.Parts.Snapd.Made = -1 }),
+		"the policy with a negative time":      mk(func(f *AdminFile) { f.Policy.Made = -1 }),
+		"a file path with a control character": mk(func(f *AdminFile) { f.Policy.Files[0].Path = "/usr/bin/a\x01" }),
+		"a file path that is not UTF-8":        mk(func(f *AdminFile) { f.Policy.Files[0].Path = "/usr/bin/\xff" }),
+		"a link that is not UTF-8":             mk(func(f *AdminFile) { f.Policy.Files[1].Link = "\xff" }),
+		"a link with a control character":      mk(func(f *AdminFile) { f.Policy.Files[1].Link = "a\nb" }),
+		"a path of 4097 bytes":                 mk(func(f *AdminFile) { f.Policy.Files[0].Path = longPath }),
+		"a link of 4097 bytes":                 mk(func(f *AdminFile) { f.Policy.Files[1].Link = strings.Repeat("a", maxAdminPathLen+1) }),
+	} {
+		if _, err := f.Marshal(); err == nil {
+			t.Errorf("%s: written", name)
+		}
+	}
+	ok := mk(func(f *AdminFile) {
+		f.Policy.Files[0].Path = "/" + strings.Repeat("a", maxAdminPathLen-1)
+		f.Policy.Files[1].Link = strings.Repeat("a", maxAdminPathLen)
+	})
+	if _, err := ok.Marshal(); err != nil {
+		t.Errorf("the longest path and link: %v", err)
 	}
 }
