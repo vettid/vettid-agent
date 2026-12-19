@@ -5,6 +5,7 @@ package checker
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -105,7 +106,7 @@ func checks(ps ...AdminPolicy) (func(context.Context) AdminPolicy, *int) {
 }
 
 func clearPolicy(d string) AdminPolicy {
-	return AdminPolicy{AdminPart: AdminPart{Result: ResultClear}, D: d, Subgid: hexD, Nsswitch: hexD,
+	return AdminPolicy{AdminPart: AdminPart{Result: ResultClear}, D: d, M: hexD, Subgid: hexD, Nsswitch: hexD,
 		Files: []FileDigest{{Path: "/usr/bin/x", Digest: hexD}}}
 }
 
@@ -195,20 +196,10 @@ func TestAdminWriteUnusableFileIsReplaced(t *testing.T) {
 			os.WriteFile(filepath.Join(e.dir, "target"), b, 0o640)
 			os.Symlink("target", e.path())
 		}},
-		{"a folder", func(e *adminEnv) { os.Mkdir(e.path(), 0o755) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newAdminEnv(t)
 			c.setup(e)
-			if c.name == "a folder" {
-				// A folder can't be replaced by a rename of a file: the write fails
-				// and the folder stays.
-				check, _ := checks(clearPolicy(hexD))
-				if _, err := e.w.RecordPolicy(context.Background(), check); err == nil {
-					t.Fatal("wrote over a folder")
-				}
-				return
-			}
 			check, _ := checks(clearPolicy(hexD))
 			if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
 				t.Fatal(err)
@@ -259,7 +250,7 @@ func TestAdminWriteTwoAgreeingChecks(t *testing.T) {
 		}()},
 		{"subgid differs", clearPolicy(d1), func() AdminPolicy { p := clearPolicy(d1); p.Subgid = d2; return p }()},
 		{"nsswitch differs", clearPolicy(d1), func() AdminPolicy { p := clearPolicy(d1); p.Nsswitch = d2; return p }()},
-		{"the result differs", clearPolicy(d1), AdminPolicy{AdminPart: AdminPart{Result: ResultAdmin, Admin: []string{"polkit_grant:x"}}, D: d1, Subgid: hexD, Nsswitch: hexD, Files: clearPolicy(d1).Files}},
+		{"the result differs", clearPolicy(d1), AdminPolicy{AdminPart: AdminPart{Result: ResultAdmin, Admin: []string{"polkit_grant:x"}}, D: d1, M: hexD, Subgid: hexD, Nsswitch: hexD, Files: clearPolicy(d1).Files}},
 		{"the first was not checked", AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{"checker:budget"}}, D: d1, Subgid: hexD, Nsswitch: hexD, Files: clearPolicy(d1).Files}, clearPolicy(d1)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -587,11 +578,11 @@ func TestAdminAgreeIgnoresTheTimes(t *testing.T) {
 
 func TestNewAdminWriterRefusesABadName(t *testing.T) {
 	for _, n := range []string{"", "Bad", "a b", "../x", "x/y", strings.Repeat("a", 33)} {
-		if w, err := NewAdminWriter(n); err == nil || w != nil {
+		if w, err := NewAdminWriter(n, func(string) {}); err == nil || w != nil {
 			t.Errorf("%q accepted", n)
 		}
 	}
-	if w, err := NewAdminWriter("work"); err != nil || w == nil {
+	if w, err := NewAdminWriter("work", func(string) {}); err != nil || w == nil {
 		t.Errorf("%v", err)
 	}
 }
@@ -624,7 +615,7 @@ func TestUnbuiltPolicy(t *testing.T) {
 	// A folder where the file should be is a doubt.
 	os.Mkdir(filepath.Join(root, "nsswitch.conf"), 0o755)
 	p = UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
-	if p.Nsswitch != "" || !slicesHas(p.NotChecked, CodeNoRecord) {
+	if p.Nsswitch != "" || !slicesHas(p.NotChecked, CodeNoNsswitch) || slicesHas(p.NotChecked, CodeNoSubgid) {
 		t.Fatalf("%+v", p)
 	}
 	if _, err := (AdminFile{V: 1, Policy: p}).Canon().Policy.D, error(nil); err != nil {
@@ -829,4 +820,300 @@ func TestUnbuiltPolicyRulesVerdict(t *testing.T) {
 			t.Fatalf("%+v", p)
 		}
 	})
+}
+
+// The M the verdict was read under is recorded beside D, and a verdict
+// recorded under another M is not recorded.
+func TestAdminWriteVerdictNeedsTheSameM(t *testing.T) {
+	m2 := "3" + hexD[1:]
+	other := withVerdict(clearPolicy(hexD), rulesNone)
+	other.M = m2
+	for name, c := range map[string]struct {
+		a, b AdminPolicy
+		want AdminRules
+	}{
+		"the same M":        {withVerdict(clearPolicy(hexD), rulesNone), withVerdict(clearPolicy(hexD), rulesNone), rulesNone},
+		"another M":         {withVerdict(clearPolicy(hexD), rulesNone), other, UndecidedRules(RulesReasonChanged)},
+		"another M, a link": {withVerdict(clearPolicy(hexD), rulesFound), func() AdminPolicy { p := withVerdict(clearPolicy(hexD), rulesFound); p.M = m2; return p }(), UndecidedRules(RulesReasonChanged)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newAdminEnv(t)
+			check, _ := checks(c.a, c.b)
+			if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+				t.Fatal(err)
+			}
+			f := e.read()
+			if f.Policy.Rules != c.want || f.Policy.M != c.b.M {
+				t.Fatalf("%+v %s", f.Policy.Rules, f.Policy.M)
+			}
+		})
+	}
+	t.Run("a verdict with no M", func(t *testing.T) {
+		e := newAdminEnv(t)
+		p := withVerdict(AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{"checker:no_digest"}}, D: hexD}, rulesNone)
+		check, _ := checks(p, p)
+		if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+			t.Fatal(err)
+		}
+		if f := e.read(); f.Policy.Rules != UndecidedRules(RulesReasonNoDigest) {
+			t.Fatalf("%+v", f.Policy.Rules)
+		}
+	})
+}
+
+// FileSum follows a link the way D's digester does: a changed target, or a
+// link moved to another file, changes the digest (nsswitch.conf is a link
+// under authselect).
+func TestFileSumFollowsLinks(t *testing.T) {
+	dir := t.TempDir()
+	now := func() int64 { return 0 }
+	sum := func(p string) string {
+		t.Helper()
+		s, err := FileSum(p, now, int64(time.Second))
+		if err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+		return s
+	}
+	write := func(name, text string) { os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644) }
+	link := filepath.Join(dir, "nsswitch.conf")
+	write("a", "passwd: files\n")
+	write("b", "passwd: files sss\n")
+	if err := os.Symlink("a", link); err != nil {
+		t.Fatal(err)
+	}
+	before := sum(link)
+	if !digestRE.MatchString(before) {
+		t.Fatal(before)
+	}
+	write("a", "passwd: files ldap\n") // the target's content changes
+	afterContent := sum(link)
+	if afterContent == before {
+		t.Fatal("a changed target's content did not change the digest")
+	}
+	os.Remove(link)
+	os.Symlink("b", link) // the link moves to another file
+	if afterLink := sum(link); afterLink == afterContent {
+		t.Fatal("a retargeted link did not change the digest")
+	}
+	// The same bytes behind a link and a file are not the same entry.
+	write("c", "passwd: files sss\n")
+	if sum(filepath.Join(dir, "c")) == sum(link) {
+		t.Fatal("a link and a file with the same content have one digest")
+	}
+	// A link to nothing, a loop, a link to a folder.
+	os.Remove(link)
+	os.Symlink("nowhere", link)
+	sum(link)
+	os.Remove(link)
+	os.Symlink("nsswitch.conf", link)
+	if _, err := FileSum(link, now, int64(time.Second)); err == nil {
+		t.Fatal("a loop of links has a digest")
+	}
+	os.Remove(link)
+	os.Symlink(".", link)
+	if _, err := FileSum(link, now, int64(time.Second)); err == nil {
+		t.Fatal("a link to a folder has a digest")
+	}
+}
+
+func TestUnbuiltPolicyRecordsM(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "etc/polkit-1/rules.d"), 0o755)
+	in := InputsUnder(root)
+	p := UnbuiltPolicyWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), &fileSource{})(context.Background())
+	_, m, err := Digest(in, func() int64 { return 0 }, int64(time.Second))
+	if err != nil || p.M != m || !digestRE.MatchString(p.M) {
+		t.Fatalf("%v %s %s", err, p.M, m)
+	}
+	// Each file's own code when its digest can't be made.
+	os.Mkdir(filepath.Join(root, "subgid"), 0o755)
+	os.Mkdir(filepath.Join(root, "nsswitch.conf"), 0o755)
+	p = UnbuiltPolicyWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), &fileSource{})(context.Background())
+	if !slicesHas(p.NotChecked, CodeNoSubgid) || !slicesHas(p.NotChecked, CodeNoNsswitch) || slicesHas(p.NotChecked, CodeNoRecord) {
+		t.Fatalf("%v", p.NotChecked)
+	}
+}
+
+// The first check is copied before the wait.
+func TestAdminWriteFirstCheckIsCopiedBeforeTheWait(t *testing.T) {
+	e := newAdminEnv(t)
+	shared := clearPolicy(hexD)
+	d2 := "2" + hexD[1:]
+	e.w.Wait = func(context.Context, time.Duration) error {
+		shared.Files[0].Digest = d2 // what the first check returned changes in place
+		return nil
+	}
+	check := func(context.Context) AdminPolicy { return shared }
+	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+		t.Fatal(err)
+	}
+	if f := e.read(); !reflect.DeepEqual(f.Policy.NotChecked, []string{CodePolicyChanged}) {
+		t.Fatalf("%+v", f.Policy)
+	}
+}
+
+func TestNewAdminWriterNeedsALogger(t *testing.T) {
+	if w, err := NewAdminWriter("work", nil); err == nil || w != nil {
+		t.Fatal("no logger accepted")
+	}
+}
+
+// A clock before 1970 still writes the file: made is never negative.
+func TestAdminWriteClockBefore1970(t *testing.T) {
+	e := newAdminEnv(t)
+	e.now = -5
+	check, _ := checks(clearPolicy(hexD))
+	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+		t.Fatal(err)
+	}
+	f := e.read()
+	if f.Made != 0 || f.Policy.Made != 0 || f.Parts.Sudo.Made != 0 {
+		t.Fatalf("%+v", f)
+	}
+}
+
+// A folder, a socket, a FIFO or a device at admin.json is moved aside or
+// removed, with a log line, and the file is written in its place.
+func TestAdminWriteReplacesWhatIsNotAFile(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T, path string)
+		aside bool
+	}{
+		{"a folder", func(t *testing.T, p string) {
+			os.Mkdir(p, 0o755)
+			os.WriteFile(filepath.Join(p, "inside"), []byte("x"), 0o644)
+		}, true},
+		{"a socket", func(t *testing.T, p string) {
+			l, err := net.Listen("unix", p)
+			if err != nil {
+				t.Skip(err)
+			}
+			l.(*net.UnixListener).SetUnlinkOnClose(false)
+			l.Close()
+		}, false},
+		{"a FIFO", func(t *testing.T, p string) {
+			if err := unix.Mkfifo(p, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAdminEnv(t)
+			var logs []string
+			e.w.Logf = func(code string) { logs = append(logs, code) }
+			c.setup(t, e.path())
+			check, _ := checks(clearPolicy(hexD))
+			if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+				t.Fatal(err)
+			}
+			e.read()
+			if st, err := os.Lstat(e.path()); err != nil || !st.Mode().IsRegular() {
+				t.Fatalf("%v %v", st, err)
+			}
+			if !slicesHas(logs, LogFileMoved) {
+				t.Fatalf("%v", logs)
+			}
+			ents, _ := os.ReadDir(e.dir)
+			asides := 0
+			for _, en := range ents {
+				if strings.HasPrefix(en.Name(), AdminName+".refused-") {
+					asides++
+				}
+			}
+			if c.aside != (asides == 1) {
+				t.Fatalf("%d moved aside: %v", asides, ents)
+			}
+		})
+	}
+}
+
+// A file with a second link is not carried forward, and is told.
+func TestAdminReadRefusesASecondLink(t *testing.T) {
+	e := newAdminEnv(t)
+	check, _ := checks(clearPolicy(hexD))
+	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := e.w.Read(); err != nil || !found {
+		t.Fatalf("%v %v", found, err)
+	}
+	if err := os.Link(e.path(), filepath.Join(e.dir, "other")); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := e.w.Read(); err != nil || found {
+		t.Fatalf("a file with two links: %v %v", found, err)
+	}
+}
+
+// A wait that fails stops the write: no second check, no file.
+func TestAdminWriteWaitErrorStops(t *testing.T) {
+	e := newAdminEnv(t)
+	boom := errors.New("boom")
+	e.w.Wait = func(context.Context, time.Duration) error { return boom }
+	check, n := checks(clearPolicy(hexD))
+	if _, err := e.w.RecordPolicy(context.Background(), check); !errors.Is(err, boom) {
+		t.Fatalf("%v", err)
+	}
+	if *n != 1 {
+		t.Fatalf("%d checks", *n)
+	}
+	if _, err := os.Stat(e.path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("written")
+	}
+}
+
+// Two checks that differ only in their codes disagree.
+func TestAdminWriteChecksDifferingOnlyInCodes(t *testing.T) {
+	nc := func(codes ...string) AdminPolicy {
+		return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: codes}, D: hexD, M: hexD, Subgid: hexD, Nsswitch: hexD}
+	}
+	rep := func(codes ...string) AdminPolicy {
+		p := clearPolicy(hexD)
+		p.Reported = codes
+		return p
+	}
+	adm := func(codes ...string) AdminPolicy {
+		p := clearPolicy(hexD)
+		p.AdminPart = AdminPart{Result: ResultAdmin, Admin: codes}
+		return p
+	}
+	for name, c := range map[string][2]AdminPolicy{
+		"not-checked codes": {nc("checker:budget"), nc("checker:late")},
+		"one more code":     {nc("checker:budget"), nc("checker:budget", "checker:late")},
+		"reported codes":    {rep("a"), rep("b")},
+		"admin reasons":     {adm("polkit_grant:a"), adm("polkit_grant:b")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if agree(c[0], c[1]) {
+				t.Fatal("agree")
+			}
+			e := newAdminEnv(t)
+			check, _ := checks(c[0], c[1])
+			if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+				t.Fatal(err)
+			}
+			if f := e.read(); !reflect.DeepEqual(f.Policy.NotChecked, []string{CodePolicyChanged}) {
+				t.Fatalf("%+v", f.Policy)
+			}
+		})
+	}
+}
+
+// The real /etc/nsswitch.conf, a link under authselect (Fedora, RHEL), has a
+// digest, the same twice.
+func TestFileSumRealNsswitch(t *testing.T) {
+	now := func() int64 { return 0 }
+	a, err := FileSum(NsswitchPath, now, int64(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := FileSum(NsswitchPath, now, int64(time.Second))
+	if a != b || !digestRE.MatchString(a) {
+		t.Fatalf("%s %s", a, b)
+	}
+	if st, err := os.Lstat(NsswitchPath); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		t.Log("nsswitch.conf is a link here")
+	}
 }

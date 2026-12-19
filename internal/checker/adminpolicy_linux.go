@@ -16,8 +16,6 @@ import (
 	"errors"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
@@ -35,29 +33,38 @@ var absentDigest = func() string {
 	return hex.EncodeToString(s[:])
 }()
 
-// FileSum is the SHA-256 of the regular file at p, read in full as the
-// digest D reads its files (O_NOFOLLOW, O_NONBLOCK); absentDigest if there
-// is none. A link or a file of another type, or one that can't be read, is
-// an error (errUnread).
+// FileSum is the digest of the file at p, made as D's digester makes its
+// entries: the content of a regular file in full (O_NOFOLLOW, O_NONBLOCK),
+// and for a link the target string, with the target following as its own
+// entry at every hop up to maxHops, so a changed target changes the digest
+// (/etc/nsswitch.conf is a link under authselect). absentDigest if there is
+// no file. Any other type at the end (a folder, a FIFO), a loop of links, or
+// a file that can't be read is an error (errUnread).
 func FileSum(p string, now func() int64, bound int64) (string, error) {
-	var st unix.Stat_t
-	if err := unix.Lstat(p, &st); err != nil {
-		if absent(err) {
-			return absentDigest, nil
-		}
-		return "", errUnread
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return "", errUnread
-	}
 	d := &digester{now: now, deadline: now() + bound}
-	sum, ok, err := d.hashFile(p)
-	switch {
-	case err != nil, !ok: // !ok: gone or swapped since the lstat, a doubt
+	if err := d.add(p, 0, map[string]bool{}, false); err != nil {
 		return "", errUnread
 	}
-	return sum, nil
+	for _, r := range d.recs {
+		switch r.kind {
+		case "file", "link", "absent":
+		default: // a folder, a FIFO, a loop of links, a swapped file
+			return "", errUnread
+		}
+	}
+	if len(d.recs) == 1 && d.recs[0].kind == "absent" {
+		return absentDigest, nil
+	}
+	return sumOf(d.recs, false), nil
 }
+
+// The codes of a digest of the two files that could not be made: the
+// spec's "no_digest_<input>" with the file's label (chosen; not in the
+// spec).
+const (
+	CodeNoSubgid   = CodeNoDigest + "subgid"
+	CodeNoNsswitch = CodeNoDigest + "nsswitch"
+)
 
 // UnbuiltPolicy is the policy check as built: it reads D, the scan of
 // polkit's rules and D again, and the two digests of the files, and answers
@@ -101,18 +108,14 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		case err != nil:
 			p.NotChecked = append(p.NotChecked, CodeNoRecord)
 		default:
-			p.D = d
+			p.D, p.M = d, m
 			p.Rules = scanRulesAround(in, src, d, m, now)
 		}
-		var fail bool
 		if p.Subgid, err = FileSum(subgid, now, int64(time.Second)); err != nil {
-			fail = true
+			p.NotChecked = append(p.NotChecked, CodeNoSubgid)
 		}
 		if p.Nsswitch, err = FileSum(nsswitch, now, int64(time.Second)); err != nil {
-			fail = true
-		}
-		if fail {
-			p.NotChecked = append(p.NotChecked, CodeNoRecord)
+			p.NotChecked = append(p.NotChecked, CodeNoNsswitch)
 		}
 		return p
 	}
