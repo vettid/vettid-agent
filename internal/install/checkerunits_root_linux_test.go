@@ -105,8 +105,17 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 		}
 	}
 	vf := []string{"verify", filepath.Join(dir, CheckerServiceUnit("vtca")), filepath.Join(dir, CheckerPathUnit("vtca"))}
-	if out, err := exec.Command("systemd-analyze", vf...).CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "" {
+	// verify also loads the machine's other units and may warn about them
+	// (CI's image has removed options in its own); only a line about these
+	// units counts.
+	out, err := exec.Command("systemd-analyze", vf...).CombinedOutput()
+	if err != nil {
 		t.Errorf("systemd-analyze verify: %v\n%s", err, out)
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		if strings.Contains(l, dir) || strings.Contains(l, "vettid-checker-") {
+			t.Errorf("systemd-analyze verify warns about these units: %s", l)
+		}
 	}
 	for _, n := range []string{"vtca", "vtcb"} {
 		for _, u := range []string{CheckerServiceUnit(n), CheckerPathUnit(n)} {
