@@ -780,6 +780,21 @@ func TestRootGroupsSettlesOnABusyMachine(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
 	m.start(t, m.gid, m.admin)
+	// Ballast, so that a full pass over /proc takes tens of milliseconds as
+	// it does on a real machine: 1500 sleeping processes of the other account
+	// (one process group of ours, ended as a group).
+	ballast := exec.Command("sh", "-c", "i=0; while [ $i -lt 1500 ]; do sleep 300 & i=$((i+1)); done; wait")
+	ballast.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{65534}}}
+	if err := ballast.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ballastDone := make(chan struct{})
+	go func() { _ = ballast.Wait(); close(ballastDone) }()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-ballast.Process.Pid, syscall.SIGKILL)
+		<-ballastDone
+	})
+	time.Sleep(3 * time.Second)
 	for _, loops := range []int{0, 4, 16} {
 		var stops []func()
 		var counts []*atomic.Int64
