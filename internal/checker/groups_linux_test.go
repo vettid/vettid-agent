@@ -168,9 +168,9 @@ func TestScanDecisions(t *testing.T) {
 		"another account's process with other groups": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, 1001, 1001))
 		}, ""},
-		"a process that is the member's only by its saved and file-system uid": {func(f *fakeProc) {
+		"a process that is the member's only by its saved and file-system uid, with root's groups wrong": {func(f *fakeProc) {
 			f.proc(10, strings.Replace(statusText("a", 1, m, 1000), "Uid:\t1000\t1000\t1000\t1000", "Uid:\t0\t0\t1000\t1000", 1))
-		}, ""},
+		}, CodeGroupsDiffer},
 		"entries that are not pids": {func(f *fakeProc) {
 			f.write("sys/status", "garbage")
 			f.write("0/status", "garbage")
@@ -561,10 +561,10 @@ func TestScanThreads(t *testing.T) {
 	}
 }
 
-// A process is scanned when its real or its effective uid is the member's;
-// one that is the member's only by its saved or file-system uid is not.
+// A process is scanned when any of its four uids is the member's. Here the
+// groups (none, gid 7) are the database's for no one, so a process in scope
+// is "groups_differ", root's included.
 func TestScanUidScope(t *testing.T) {
-	const m = 1000
 	with := func(uids string) string {
 		return strings.Replace(statusText("a", 1, 7, 7), "Uid:\t7\t7\t7\t7", "Uid:\t"+uids, 1)
 	}
@@ -572,20 +572,96 @@ func TestScanUidScope(t *testing.T) {
 		uids string
 		want string
 	}{
-		"all four": {"1000\t1000\t1000\t1000", CodeGroupsDiffer},
-		"real only, effective root (sudo after it authenticated)": {"1000	0	0	0", ""},
-		"real only, effective another account (setuid to it)":     {"1000	1001	1001	1001", CodeGroupsDiffer},
-		"real only, effective another account, fs the member's":   {"1000	5	0	1000", CodeGroupsDiffer},
-		"effective only (sudo, su, pkexec before they drop)":      {"0\t1000\t0\t0", CodeGroupsDiffer},
-		"saved only":            {"0\t0\t1000\t0", ""},
-		"file-system only":      {"0\t0\t0\t1000", ""},
-		"saved and file-system": {"0\t0\t1000\t1000", ""},
-		"another account's":     {"1001\t1001\t1001\t1001", ""},
+		"all four":         {"1000\t1000\t1000\t1000", CodeGroupsDiffer},
+		"real only":        {"1000\t5\t6\t7", CodeGroupsDiffer},
+		"effective only":   {"5\t1000\t6\t7", CodeGroupsDiffer},
+		"saved only":       {"5\t6\t1000\t7", CodeGroupsDiffer},
+		"file-system only": {"5\t6\t7\t1000", CodeGroupsDiffer},
+		"real only, effective root (setuid-root program, sudo)": {"1000\t0\t0\t0", CodeGroupsDiffer},
+		"effective only, the rest root":                         {"0\t1000\t0\t0", CodeGroupsDiffer},
+		"saved and file-system":                                 {"0\t0\t1000\t1000", CodeGroupsDiffer},
+		"no uid the member's":                                   {"1001\t1002\t1003\t1004", ""},
+		"root's only":                                           {"0\t0\t0\t0", ""},
 	} {
 		f := newFakeProc(t)
-		f.proc(10, with(c.uids)) // its groups (none, gid 7) differ from the database's
+		f.proc(10, with(c.uids))
 		if got := f.scan(nil); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+	// Each uid position alone is in scope for a plain process that holds the
+	// database's groups too: "" says it was judged and passed.
+	if !(Status{Uids: [4]uint32{1000, 1, 2, 3}}).IsMember(1000) || !(Status{Uids: [4]uint32{1, 1000, 2, 3}}).IsMember(1000) ||
+		!(Status{Uids: [4]uint32{1, 2, 1000, 3}}).IsMember(1000) || !(Status{Uids: [4]uint32{1, 2, 3, 1000}}).IsMember(1000) ||
+		(Status{Uids: [4]uint32{1, 2, 3, 4}}).IsMember(1000) {
+		t.Error("IsMember is not any of the four uids")
+	}
+}
+
+// A thread with a uid of root's among its four passes only holding exactly
+// the member's database set or root's; a subset (an empty set included), a
+// group more, or the exemptions of other threads do not pass it.
+func TestScanRootUidThreads(t *testing.T) {
+	db := func(uid uint32) (uint32, []uint32, error) {
+		if uid == 0 {
+			return 0, []uint32{0, 5}, nil
+		}
+		return 1000, []uint32{1000, 4, 27}, nil
+	}
+	root := func(uids, gid string, groups string) string {
+		s := strings.Replace(statusText("a", 1, 7, 7), "Uid:\t7\t7\t7\t7", "Uid:\t"+uids, 1)
+		s = strings.Replace(s, "Gid:\t7\t7\t7\t7", "Gid:\t"+gid, 1)
+		return strings.Replace(s, "Groups:\t\n", "Groups:\t"+groups+"\n", 1)
+	}
+	for name, c := range map[string]struct {
+		status string
+		db     func(uint32) (uint32, []uint32, error)
+		want   string
+	}{
+		"exactly the member's set":                     {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), db, ""},
+		"exactly root's set":                           {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5"), db, ""},
+		"root's set, order and a repeat do not matter": {root("0\t0\t1000\t0", "0\t0\t0\t0", "5 0 5"), db, ""},
+		"a subset of the member's set":                 {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
+		"no supplementary group at all (empty set)":    {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", ""), db, CodeGroupsDiffer},
+		"a subset of root's set":                       {root("1000\t0\t0\t0", "0\t0\t0\t0", "0"), db, CodeGroupsDiffer},
+		"a group more than the member's set":           {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27 99"), db, CodeGroupsDiffer},
+		"a group more than root's set":                 {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4"), db, CodeGroupsDiffer},
+		"a mix of the two sets":                        {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4 27 1000"), db, CodeGroupsDiffer},
+		"the member's groups with root's gid":          {root("1000\t0\t0\t0", "0\t0\t0\t0", "1000 4 27"), db, CodeGroupsDiffer},
+		"root's groups with the member's gid":          {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "0 5"), db, CodeGroupsDiffer},
+		"root's set cannot be read, the member's holds": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), func(u uint32) (uint32, []uint32, error) {
+			if u == 0 {
+				return 0, nil, errors.New("no root")
+			}
+			return db(u)
+		}, ""},
+		"root's set cannot be read, root's is not enough": {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5"), func(u uint32) (uint32, []uint32, error) {
+			if u == 0 {
+				return 0, nil, errors.New("no root")
+			}
+			return db(u)
+		}, CodeGroupsDiffer},
+		"a non-root thread of the member's keeps the subset rule": {root("1000\t1000\t1000\t1000", "1000\t1000\t1000\t1000", "1000"), db, CodeGroupsDiffer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeProc(t)
+			f.proc(10, c.status)
+			if got := f.scan(c.db); got != c.want {
+				t.Errorf("%q, want %q", got, c.want)
+			}
+		})
+	}
+	// Outside the first user namespace a non-root thread may hold a subset; a
+	// root thread may not.
+	for name, c := range map[string]struct {
+		uids string
+		want string
+	}{"non-root": {"1000\t1000\t1000\t1000", ""}, "root": {"1000\t0\t0\t0", CodeGroupsDiffer}} {
+		f := newFakeProc(t)
+		f.proc(10, root(c.uids, "1000\t1000\t1000\t1000", "1000"))
+		f.write("10/task/10/uid_map", "         0       1000          1\n")
+		if got := f.scan(db); got != c.want {
+			t.Errorf("subset in a user namespace of its own, %s: %q, want %q", name, got, c.want)
 		}
 	}
 }

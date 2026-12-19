@@ -417,6 +417,86 @@ func TestRootGroupsSudoSuPkexecAreNotDifferent(t *testing.T) {
 	t.Logf("scanned clean with:\n%s", memberStatuses(m.uid))
 }
 
+// A setuid-root helper: the test binary itself, installed setuid root. When
+// it runs with VETTID_STOP_AS_ROOT set and its effective uid is root's, it
+// stops itself with SIGSTOP, which is deterministic where newgrp (it asks for
+// a password or ends at once, and its timing is the machine's) is not.
+func init() {
+	if os.Getenv("VETTID_STOP_AS_ROOT") != "" && os.Geteuid() == 0 {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGSTOP)
+		select {}
+	}
+}
+
+// A setuid-root program the member started (newgrp's kind: real uid the
+// member's, effective uid root's, the caller's groups held) that is stopped
+// holds a group that is then removed from the member: the scan finds it.
+func TestRootGroupsStoppedSetuidRootProgramHoldingARemovedGroup(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	dir, err := os.MkdirTemp("/tmp", "vtsetuid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(dir, "stopper")
+	runCmd(t, "cp", os.Args[0], helper)
+	runCmd(t, "chown", "root:root", helper)
+	if err := os.Chmod(helper, 0o4755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(helper)
+	cmd.Env = []string{"VETTID_STOP_AS_ROOT=1"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid, m.admin}}}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGCONT)
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	// Wait until it is stopped, running as root for the member.
+	status := fmt.Sprintf("/proc/%d/status", cmd.Process.Pid)
+	var st Status
+	var state string
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		b, err := os.ReadFile(status)
+		if err == nil {
+			if st, err = ParseStatus(b); err == nil {
+				state = ""
+				for _, l := range strings.Split(string(b), "\n") {
+					if v, ok := strings.CutPrefix(l, "State:"); ok {
+						state = strings.TrimSpace(v)
+					}
+				}
+				if strings.HasPrefix(state, "T") && st.Uids[1] == 0 {
+					break
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the helper did not stop as root: state %q, Uid %v", state, st.Uids)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st.Uids[0] != m.uid || !slices.Contains(st.Groups, m.admin) {
+		t.Fatalf("not the member's by its real uid with the group: Uid %v Groups %v", st.Uids, st.Groups)
+	}
+	// While the database still gives the group, it is not different.
+	if code, detail := m.scanDetail(); code != "" {
+		t.Fatalf("%s (%s) before the group was removed:\n%s", code, detail, memberStatuses(m.uid))
+	}
+	runCmd(t, "gpasswd", "-d", "vtgmem", "vtgadm")
+	if code, detail := m.scanDetail(); code != CodeGroupsDiffer {
+		t.Fatalf("%q (%s), want %s with the stopped setuid-root program holding the removed group", code, detail, CodeGroupsDiffer)
+	}
+}
+
 func systemctlShow(t *testing.T, prop, unit string) string {
 	t.Helper()
 	out, err := exec.Command("systemctl", "show", "-p", prop, "--value", unit).Output()
