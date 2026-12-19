@@ -179,7 +179,8 @@ func (f VarlinkFile) BadPath() string {
 		return bad
 	}
 	for i, k := range f.Kept {
-		if check(k.Path) || (i > 0 && k.Path < prev) || !slices.IsSorted(k.Interfaces) || !slices.Contains(k.Interfaces, "org.varlink.service") ||
+		if check(k.Path) || (i > 0 && k.Path < prev) || len(k.Interfaces) > maxVarlinkInterfaces || !slices.IsSorted(k.Interfaces) || !slices.Contains(k.Interfaces, "org.varlink.service") ||
+			len(slices.Compact(slices.Clone(k.Interfaces))) != len(k.Interfaces) ||
 			slices.ContainsFunc(k.Interfaces, func(in string) bool { return !slices.Contains(allowedInterfaces, in) }) {
 			return k.Path
 		}

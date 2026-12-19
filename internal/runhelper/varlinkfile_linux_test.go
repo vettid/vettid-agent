@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -384,6 +385,8 @@ func TestVarlinkFileBadPath(t *testing.T) {
 		"twice":           {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", ok}}, Hidden: []VarlinkHidden{{"/run/systemd/a", VarlinkReasonInterface}}}, "/run/systemd/a"},
 		"no service":      {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", []string{"io.systemd"}}}}, "/run/systemd/a"},
 		"other interface": {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", []string{"io.systemd.Manager", "org.varlink.service"}}}}, "/run/systemd/a"},
+		"duplicate iface": {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", []string{"io.systemd", "io.systemd", "org.varlink.service"}}}}, "/run/systemd/a"},
+		"too many ifaces": {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", append(slices.Repeat([]string{"io.systemd"}, maxVarlinkInterfaces), "org.varlink.service")}}}, "/run/systemd/a"},
 		"not UTF-8":       {VarlinkFile{V: 1, Hidden: []VarlinkHidden{{"/run/systemd/a\xff", VarlinkReasonInterface}}}, "/run/systemd/a\xff"},
 	} {
 		if got := c.f.BadPath(); got != c.want {

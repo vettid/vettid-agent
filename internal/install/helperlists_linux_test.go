@@ -468,3 +468,23 @@ func TestWriteHelperListsStopBetweenFileAndUnit(t *testing.T) {
 		t.Errorf("the unit after the retry:\n%s", u)
 	}
 }
+
+// A link replaced is reported even when a later step (the reload) fails.
+func TestWriteHelperListsReportsLinksWhenTheReloadFails(t *testing.T) {
+	h := newListsHost(t, "work")
+	h.Host.Run = func(string, ...string) error { return errors.New("failed") }
+	unit := h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work")))
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", unit); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile()))
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if want := filepath.Join(UnitDir, RunHelperServiceUnit("work")); len(replaced) != 1 || replaced[0] != want {
+		t.Errorf("replaced %v, want [%s]", replaced, want)
+	}
+}
