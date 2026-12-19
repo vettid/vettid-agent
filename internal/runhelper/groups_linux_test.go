@@ -22,7 +22,7 @@ type scanSeen struct {
 }
 
 func fakeScan(seen *scanSeen, code, detail string) groupScan {
-	return func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error)) (string, string) {
+	return func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error), _ uint64) (string, string) {
 		seen.calls++
 		seen.uid = uid
 		if d, ok := ctx.Deadline(); ok {
@@ -104,7 +104,7 @@ func TestHelperScanLeavesAdminAndNotCheckedAlone(t *testing.T) {
 
 // A scan that runs past its time is the budget's end, never a clear result.
 func TestHelperScanOverrunIsBudget(t *testing.T) {
-	scan := func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error)) (string, string) {
+	scan := func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error), _ uint64) (string, string) {
 		<-ctx.Done()
 		return checker.CodeBudget, ""
 	}
@@ -123,7 +123,7 @@ func TestHelperScanOverrunIsBudget(t *testing.T) {
 	// The real scan, with a context that has ended, says the same.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if code, _ := scanGroups(ctx, uint32(os.Getuid()), managerFrom(0, 0)); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {
+	if code, _ := scanGroups(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {
 		t.Errorf("the real scan with no time: %q", code)
 	}
 }
@@ -145,12 +145,17 @@ func TestManagerComesOnlyFromAnAcceptedResult(t *testing.T) {
 	if !ok || out.ManagerPID != 812 || out.ManagerStart != 4444 || len(out.NotChecked) != 0 {
 		t.Errorf("accepted: %+v %v", out, ok)
 	}
-	// Neither an admin nor a not-checked result gives one.
+	// Neither an admin nor a not-checked result may name one: refused whole,
+	// and the same results without one are accepted.
 	for name, mod := range map[string]func(*checker.Result){
 		"admin":       func(r *checker.Result) { r.Result, r.Reasons = checker.ResultAdmin, []string{"polkit_grant:x"} },
 		"not checked": func(r *checker.Result) { r.Result, r.NotChecked = checker.ResultNotChecked, []string{checker.CodeBus} },
 	} {
-		if out, ok := e.client.accept(id, testBoot, mk(mod)); !ok || out.ManagerPID != 0 || out.ManagerStart != 0 {
+		if _, ok := e.client.accept(id, testBoot, mk(mod)); ok {
+			t.Errorf("%s with a manager accepted", name)
+		}
+		none := func(r *checker.Result) { mod(r); r.ManagerPID, r.ManagerStart = 0, 0 }
+		if out, ok := e.client.accept(id, testBoot, mk(none)); !ok || out.ManagerPID != 0 || out.ManagerStart != 0 {
 			t.Errorf("%s: %+v %v", name, out, ok)
 		}
 	}
@@ -228,5 +233,27 @@ func TestHelperScanComesBeforeThePolicyHold(t *testing.T) {
 	r = productionExternal(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(fullScan())
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (x)" {
 		t.Errorf("differs: %+v", r)
+	}
+}
+
+// A scan that answers clean after its time is up is not clean: it may have
+// stopped reading.
+func TestHelperScanCleanAfterTheDeadlineIsBudget(t *testing.T) {
+	scan := func(ctx context.Context, _ uint32, _ func(context.Context, uint32) (int, error), _ uint64) (string, string) {
+		<-ctx.Done()
+		return "", "" // clean, though late
+	}
+	r := withGroupScan(extOf(admincheck.ExternalResult{}), 1001, scan)(withScanLeft(context.Background(), 30*time.Millisecond))
+	if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) {
+		t.Errorf("%+v", r)
+	}
+	// A finding made late stays the finding.
+	late := func(ctx context.Context, _ uint32, _ func(context.Context, uint32) (int, error), _ uint64) (string, string) {
+		<-ctx.Done()
+		return checker.CodeGroupsDiffer, "pid 7 (x)"
+	}
+	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, late)(withScanLeft(context.Background(), 30*time.Millisecond))
+	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
+		t.Errorf("a late finding: %+v", r)
 	}
 }

@@ -28,6 +28,9 @@ import (
 // start of the check; the wait for the checker's result (ResultWait) is
 // outside it, as §11.3 says. AdminChecker.check puts what is left in the
 // context (withScanLeft); with nothing left the answer is checker:budget.
+// That is about 10 s less the sudo calls, against the checker's own 20 s, so
+// the helper's scan can answer checker:budget where the checker's was clear;
+// a retry may clear it (chosen; not in the spec; there is no floor).
 // A context that says nothing gives none (fail closed).
 type scanLeftKey struct{}
 
@@ -53,11 +56,11 @@ const noManager = 1 << 30
 
 // groupScan is the scan the helper makes: the member's processes against the
 // group database, with the user manager's pid from managerPID.
-type groupScan func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error)) (code, detail string)
+type groupScan func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (code, detail string)
 
 // scanGroups is the production scan: the checker's own, unchanged.
-func scanGroups(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error)) (string, string) {
-	return (&checker.ProcGroups{ManagerPID: managerPID}).Scan(ctx, uid)
+func scanGroups(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (string, string) {
+	return (&checker.ProcGroups{ManagerPID: managerPID, ManagerStart: managerStart}).Scan(ctx, uid)
 }
 
 // managerFrom is the ManagerPID of the helper's scan, built from the user
@@ -77,6 +80,11 @@ func managerFrom(pid int, start uint64) func(context.Context, uint32) (int, erro
 	}
 }
 
+// A member who signs in between the checker's scan and this one is refused
+// once: the new "(sd-pam)" has no manager named in the result, so it is not
+// exempt and the scan says groups_differ. A retry clears it (chosen; not in
+// the spec).
+//
 // withGroupScan makes the helper's own scan the last decision on a clear
 // result of ext (the checker's, accepted for this request): the result stays
 // clear only if the scan is clean too. Otherwise it is not checked with the
@@ -105,7 +113,12 @@ func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admin
 		// The caller's context ends the scan too (its values are kept).
 		sctx, cancel := context.WithTimeout(ctx, left)
 		defer cancel()
-		code, detail := scan(sctx, member, managerFrom(pid, start))
+		code, detail := scan(sctx, member, managerFrom(pid, start), start)
+		if code == "" && sctx.Err() != nil {
+			// A clean answer that came after the time was up is not clean:
+			// the scan may have stopped reading (chosen; not in the spec).
+			code = checker.CodeBudget
+		}
 		if code == "" {
 			return r
 		}

@@ -299,7 +299,7 @@ func TestScanHasWhatTheNoBusPartLeft(t *testing.T) {
 		clock := time.Unix(1000, 0)
 		var scans atomic.Int32
 		var deadl time.Duration
-		scan := func(ctx context.Context, _ uint32, _ func(context.Context, uint32) (int, error)) (string, string) {
+		scan := func(ctx context.Context, _ uint32, _ func(context.Context, uint32) (int, error), _ uint64) (string, string) {
 			scans.Add(1)
 			d, _ := ctx.Deadline()
 			deadl = time.Until(d)
@@ -337,7 +337,7 @@ func TestJoinerScanHasItsOwnTimeLeft(t *testing.T) {
 	left := map[uint32]time.Duration{}
 	release := make(chan struct{})
 	started := make(chan struct{})
-	scan := func(ctx context.Context, uid uint32, _ func(context.Context, uint32) (int, error)) (string, string) {
+	scan := func(ctx context.Context, uid uint32, _ func(context.Context, uint32) (int, error), _ uint64) (string, string) {
 		d, _ := ctx.Deadline()
 		mu.Lock()
 		left[uint32(len(left))] = time.Until(d)

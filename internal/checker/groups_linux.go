@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/vettid/vettid-agent/internal/channel"
 	"golang.org/x/sys/unix"
 )
 
@@ -48,7 +49,17 @@ type ProcGroups struct {
 	// an error, leaves the (sd-pam) exemption unproven: an error is
 	// "groups_proc" where the exemption would decide, never a guess.
 	ManagerPID func(ctx context.Context, uid uint32) (int, error)
+	// ManagerStart, when not 0, is the start time the manager must have: the
+	// one the caller accepted with the pid (the checker's result). The scan
+	// reads the start right after the pid and, when it is another, has no
+	// manager (no "(sd-pam)" is exempt), whatever the pid. The exemption then
+	// holds the parent descriptor it opens to that same start time
+	// (chosen; not in the spec).
+	ManagerStart uint64
 
+	// afterManager is called once the manager's pid and start time are read;
+	// tests change the process there.
+	afterManager func()
 	// listDir lists a folder given by a descriptor and a name; nil is
 	// dirNames. Tests put errors and changes between listings here.
 	listDir func(fd int, name string) ([]string, error)
@@ -584,7 +595,7 @@ func (sc *scanState) thread(pfd, pid int, tn string) (int, string, string) {
 	}
 	sc.seen[key] = true
 	sc.outside = false
-	code, detail := sc.judge(tfd, pid, tid, start, who)
+	code, detail := sc.judge(pfd, tfd, pid, tid, start, who)
 	if sc.outside {
 		return threadNewOutside, code, detail
 	}
@@ -592,7 +603,7 @@ func (sc *scanState) thread(pfd, pid int, tn string) (int, string, string) {
 }
 
 // judge compares one thread with the database.
-func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string, string) {
+func (sc *scanState) judge(pfd, tfd, pid, tid int, start uint64, who string) (string, string) {
 	named := func() string {
 		b, err := readAt(tfd, "comm", 256)
 		if err != nil {
@@ -623,7 +634,7 @@ func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string,
 			sc.minChild[st.PPid] = c
 		}
 	}
-	if !st.IsMember(sc.uid) {
+	if !st.IsMember(sc.uid) || sc.helperProbeThread(pfd, st) {
 		sc.outside = true
 		return "", ""
 	}
@@ -758,6 +769,60 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 	return false, ""
 }
 
+// RunHelperUnitPrefix is what the name of a run helper's service unit begins
+// with (install.RunHelperServiceUnit gives "<prefix><name>.service"; a test
+// in that package holds the two together).
+const RunHelperUnitPrefix = "vettid-runhelper-"
+
+// helperProbeThread says a thread is a run helper's access probe
+// (AGENT-LINUX-RUNTIME §11.5): the probe sets only its file-system uid and gid
+// to the member's, so its real, effective and saved uids are all root's, and
+// it runs in a run helper's own cgroup, whole-path equal to
+// /system.slice/vettid-runhelper-<name>.service/supervisor (the unit has
+// Delegate=yes, so the helper moves itself into that leaf; the unit's own path
+// is accepted too, for the helper before it has moved), read from the
+// process's cgroup file through the scan's descriptor for that process, the
+// one its status is read through. A thread the member started can't be in a
+// system unit's cgroup and can't have root's real, effective and saved uids,
+// so the shape can't be forged. A process of a run has the member's uids (and
+// a cgroup folder of its own), and a thread with the member's real, effective
+// or saved uid is judged whatever its cgroup. Such a probe is outside the
+// scan's scope, as the scan would otherwise judge a helper's own probe
+// whenever two checks overlap or the checker scans while a helper probes
+// (chosen; not in the spec).
+//
+// The probe's groups are not looked at, so they can't hide a group: the probe
+// sets them from the account data of the check that makes it (becomeMember,
+// from Subject.GIDs, built from /etc/passwd and /etc/group read at the start
+// of that check, not from this scan's own database read), and the thread ends
+// with the probe, at most a few seconds on. Those groups can differ from this
+// scan's only when the account files changed between the two reads, for the
+// length of one probe (chosen; not in the spec).
+func (sc *scanState) helperProbeThread(pfd int, st Status) bool {
+	if st.Uids[0] != 0 || st.Uids[1] != 0 || st.Uids[2] != 0 {
+		return false
+	}
+	cg, err := readAt(pfd, "cgroup", 64<<10)
+	if err != nil {
+		return false
+	}
+	return RunHelperCgroup(cgroupLine(string(cg)))
+}
+
+// RunHelperCgroup says a cgroup path is exactly a run helper unit's, or its
+// "supervisor" leaf: /system.slice/vettid-runhelper-<name>.service[/supervisor]
+// with <name> a valid pairing name. No other path matches, whatever it
+// contains or begins with.
+func RunHelperCgroup(path string) bool {
+	rest, ok := strings.CutPrefix(path, "/system.slice/"+RunHelperUnitPrefix)
+	if !ok {
+		return false
+	}
+	rest, _ = strings.CutSuffix(rest, "/supervisor")
+	name, ok := strings.CutSuffix(rest, ".service")
+	return ok && channel.ValidName(name)
+}
+
 // rootThreadOK judges a thread with a uid of root's among its four: its
 // Groups line must be exactly the member's database set or exactly root's.
 // With the member's groups each of the four Gid values must be in the
@@ -858,6 +923,10 @@ func ProcStartTime(proc string, pid int) (uint64, error) {
 	return startTime(b)
 }
 
+// noManagerPID is above every pid (pid_max is at most 1<<22): no process is
+// its child.
+const noManagerPID = 1 << 30
+
 func (sc *scanState) managerPID() (int, error) {
 	if !sc.read {
 		sc.read = true
@@ -874,6 +943,13 @@ func (sc *scanState) managerPID() (int, error) {
 				// read leaves the manager unrecorded, not guessed.
 				if st, err := ProcStartTime(sc.g.proc(), sc.main); err == nil {
 					sc.mainStart = st
+				}
+				if want := sc.g.ManagerStart; want != 0 && sc.mainStart != want {
+					// Not the process the caller accepted: no manager.
+					sc.main, sc.mainStart = noManagerPID, 0
+				}
+				if sc.g.afterManager != nil {
+					sc.g.afterManager()
 				}
 			}
 		}
@@ -910,6 +986,20 @@ func (sc *scanState) userManagerChild(st Status, tfd int) (int, bool, error) {
 		return 0, false, nil
 	}
 	defer unix.Close(pfd)
+	// The parent opened is the process the pid was read for: when a start
+	// time was read next to the pid, the one through this descriptor is the
+	// same. Another, or none, is not the manager (a pid that was reused). A
+	// start time that could not be read at all leaves the exemption to the
+	// conditions below.
+	if sc.mainStart != 0 {
+		sb, err := readAt(pfd, "stat", 64<<10)
+		if err != nil {
+			return 0, false, nil
+		}
+		if got, err := startTime(sb); err != nil || got != sc.mainStart {
+			return 0, false, nil
+		}
+	}
 	b, err := readAt(pfd, "status", maxStatus)
 	if err != nil {
 		return 0, false, nil

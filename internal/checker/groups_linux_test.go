@@ -1427,3 +1427,115 @@ func TestScanManagerNamesWhatItRead(t *testing.T) {
 		t.Errorf("differing: %q %+v", code, got)
 	}
 }
+
+// The exemption is for the process the manager's pid was read for: the parent
+// opened at judge time must have the start time read next to the pid, and a
+// start time the caller accepted (ManagerStart) must be that one. A pid that
+// matches with another start time (the manager's pid reused in between) is no
+// exemption.
+func TestScanSdPamExemptionBindsTheManagerStart(t *testing.T) {
+	const m = 1000
+	const cg = "0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"
+	const stat = "20 (systemd) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d 0 0\n"
+	build := func(f *fakeProc) {
+		f.proc(20, statusText("systemd", 1, m, 1000, 1000, 4, 27))
+		f.write("20/cgroup", cg)
+		f.write("20/stat", fmt.Sprintf(stat, 7777))
+		f.proc(21, statusText("(sd-pam)", 20, m, 1000))
+		f.write("21/task/21/cgroup", cg)
+	}
+	mgr := func(context.Context, uint32) (int, error) { return 20, nil }
+	run := func(f *fakeProc, bound uint64, after func()) string {
+		g := &ProcGroups{Proc: f.root, ManagerPID: mgr, ManagerStart: bound, afterManager: after,
+			DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+		code, _ := g.Scan(context.Background(), 1000)
+		return code
+	}
+	f := newFakeProc(t)
+	build(f)
+	if got := run(f, 0, nil); got != "" {
+		t.Errorf("control, no bound start: %q", got)
+	}
+	if got := run(f, 7777, nil); got != "" {
+		t.Errorf("control, the bound start is the manager's: %q", got)
+	}
+	if got := run(f, 7778, nil); got != CodeGroupsDiffer {
+		t.Errorf("a bound start that is not the manager's: %q", got)
+	}
+	// The same pid, and the start time read next to it, but another process
+	// by the time the parent is opened and judged.
+	swap := func() { f.write("20/stat", fmt.Sprintf(stat, 8888)) }
+	if got := run(f, 0, swap); got != CodeGroupsDiffer {
+		t.Errorf("a parent with another start time at judge time: %q", got)
+	}
+	f = newFakeProc(t)
+	build(f)
+	if got := run(f, 7777, swap); got != CodeGroupsDiffer {
+		t.Errorf("a parent with another start time at judge time, start bound: %q", got)
+	}
+	f = newFakeProc(t)
+	build(f)
+	gone := func() { os.Remove(filepath.Join(f.root, "20", "stat")) }
+	if got := run(f, 0, gone); got != CodeGroupsDiffer {
+		t.Errorf("a parent whose start time can't be read at judge time: %q", got)
+	}
+}
+
+// A run helper's access probe thread (AGENT-LINUX-RUNTIME §11.5) has root's
+// real, effective and saved uids and the member's file-system uid, and runs in
+// the helper's unit: it is outside the scan. The same shape anywhere else, and
+// every other thread in the unit, is judged.
+func TestScanSkipsARunHelperProbeThread(t *testing.T) {
+	const m = 1000
+	probe := func(uids string) string {
+		return strings.Replace(statusText("probe", 1, 0, 0), "Uid:\t0\t0\t0\t0", "Uid:\t"+uids, 1)
+	}
+	helperCg := "0::/system.slice/vettid-runhelper-lab.service/supervisor\n"
+	for name, c := range map[string]struct {
+		status, cgroup string
+		want           string
+	}{
+		"probe shape in the helper's leaf":                  {probe("0\t0\t0\t1000"), helperCg, ""},
+		"probe shape in the helper's unit":                  {probe("0\t0\t0\t1000"), "0::/system.slice/vettid-runhelper-lab.service\n", ""},
+		"probe shape in another cgroup":                     {probe("0\t0\t0\t1000"), "0::/system.slice/other.service\n", CodeGroupsDiffer},
+		"probe shape in a user's cgroup":                    {probe("0\t0\t0\t1000"), "0::/user.slice/user-1000.slice/session-3.scope\n", CodeGroupsDiffer},
+		"probe shape with no cgroup readable":               {probe("0\t0\t0\t1000"), "", CodeGroupsDiffer},
+		"a lookalike unit name":                             {probe("0\t0\t0\t1000"), "0::/system.slice/vettid-runhelper-lab.servicex/a\n", CodeGroupsDiffer},
+		"an invalid pairing name":                           {probe("0\t0\t0\t1000"), "0::/system.slice/vettid-runhelper-A B.service\n", CodeGroupsDiffer},
+		"another slice":                                     {probe("0\t0\t0\t1000"), "0::/user.slice/vettid-runhelper-lab.service\n", CodeGroupsDiffer},
+		"the member's real uid in the helper's cgroup":      {probe("1000\t0\t0\t1000"), helperCg, CodeGroupsDiffer},
+		"the member's effective uid in the helper's cgroup": {probe("0\t1000\t0\t1000"), helperCg, CodeGroupsDiffer},
+		"the member's saved uid in the helper's cgroup":     {probe("0\t0\t1000\t1000"), helperCg, CodeGroupsDiffer},
+		"a member process in the helper's cgroup":           {statusText("run", 1, m, 1000, 1000, 4, 27, 99), helperCg, CodeGroupsDiffer},
+	} {
+		f := newFakeProc(t)
+		f.proc(30, c.status)
+		if c.cgroup != "" {
+			f.write("30/cgroup", c.cgroup)
+		}
+		if got := f.scan(nil); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+func TestRunHelperCgroup(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/system.slice/vettid-runhelper-lab.service":              true,
+		"/system.slice/vettid-runhelper-lab.service/supervisor":   true,
+		"/system.slice/vettid-runhelper-lab.service/run-1/x":      false,
+		"/system.slice/vettid-runhelper-lab.service/supervisor/x": false,
+		"/system.slice/vettid-runhelper-lab.service-evil":         false,
+		"/x/system.slice/vettid-runhelper-lab.service":            false,
+		"/system.slice/vettid-runhelper-.service":                 false,
+		"/system.slice/vettid-runhelper-lab":                      false,
+		"/system.slice/vettid-runhelper-lab.socket":               false,
+		"/system.slice/vettid-service-lab.service":                false,
+		"vettid-runhelper-lab.service":                            false,
+		"":                                                        false,
+	} {
+		if got := RunHelperCgroup(p); got != want {
+			t.Errorf("%q: %v", p, got)
+		}
+	}
+}

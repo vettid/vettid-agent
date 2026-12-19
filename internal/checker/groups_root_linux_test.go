@@ -43,6 +43,9 @@ import (
 // deterministic, where newgrp (it asks for a password or ends at once, and
 // its timing is the machine's) is not.
 func init() {
+	if v := os.Getenv("VETTID_PROBE_THREAD_UID"); v != "" {
+		probeThreadMain(v) // does not return
+	}
 	if os.Geteuid() == 0 && os.Getuid() != 0 {
 		switch os.Getenv("VETTID_STOP_AS_ROOT") {
 		case "rootgroups":
@@ -1188,5 +1191,90 @@ func TestRootGroupsStoppedSuToRootShapeIsNotDifferent(t *testing.T) {
 	}
 	if code, detail := m.scanDetail(); code != "" {
 		t.Fatalf("%s (%s) with the su-to-root shape stopped:\n%s", code, detail, memberStatuses(m.uid))
+	}
+}
+
+// probeThreadMain is the shape of a run helper's access probe: a locked thread
+// with root's real, effective and saved uids, the member's file-system uid and
+// no supplementary groups, alive until the process is killed.
+func probeThreadMain(uid string) {
+	n, _ := strconv.Atoi(uid)
+	ready := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		if err := unix.Setgroups(nil); err != nil {
+			os.Exit(3)
+		}
+		_, _ = unix.SetfsuidRetUid(n)
+		if got, _ := unix.SetfsuidRetUid(-1); got != n {
+			os.Exit(4)
+		}
+		close(ready)
+		time.Sleep(time.Hour)
+	}()
+	<-ready
+	time.Sleep(time.Hour)
+}
+
+// startProbeThread starts the test binary with a probe-shaped thread, as a
+// transient service of the given unit name (a helper's), or as a plain child
+// of the test; it returns the pid and waits until the thread has the member's
+// file-system uid.
+func (m groupsMember) startProbeThread(t *testing.T, unit string) (int, func()) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := "VETTID_PROBE_THREAD_UID=" + strconv.Itoa(int(m.uid))
+	var pid int
+	var stop func()
+	if unit == "" {
+		cmd := exec.Command(self)
+		cmd.Env = append(os.Environ(), env)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		stop = func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }
+		pid = cmd.Process.Pid
+	} else {
+		runCmd(t, "systemd-run", "--unit="+unit, "--collect", "-E", env, self)
+		stop = func() { _ = exec.Command("systemctl", "stop", unit+".service").Run() }
+		for end := time.Now().Add(10 * time.Second); pid <= 1 && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			pid, _ = strconv.Atoi(systemctlShow(t, "MainPID", unit+".service"))
+		}
+	}
+	want := fmt.Sprintf("Uid:\t0\t0\t0\t%d", m.uid)
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		tasks, _ := filepath.Glob("/proc/" + strconv.Itoa(pid) + "/task/*/status")
+		for _, f := range tasks {
+			if b, err := os.ReadFile(f); err == nil && strings.Contains(string(b), want) {
+				t.Cleanup(stop)
+				return pid, stop
+			}
+		}
+	}
+	stop()
+	t.Fatalf("no probe-shaped thread in %d", pid)
+	return 0, nil
+}
+
+// A real probe-shaped thread (root's real, effective and saved uids, the
+// member's file-system uid, no groups) in a real run helper unit's cgroup is
+// outside the scan; the same thread outside such a unit is judged.
+func TestRootGroupsRunHelperProbeThreadIsSkipped(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	unit := RunHelperUnitPrefix + "test" + hex.EncodeToString(b)
+	_, stop := m.startProbeThread(t, "")
+	if code, d := m.scanDetail(); code != CodeGroupsDiffer {
+		t.Errorf("a probe-shaped thread outside a helper's unit: %q %s", code, d)
+	}
+	stop()
+	_, stop = m.startProbeThread(t, unit)
+	if code, d := m.scanDetail(); code != "" {
+		t.Errorf("a probe-shaped thread in a helper's unit: %q %s", code, d)
 	}
 }
