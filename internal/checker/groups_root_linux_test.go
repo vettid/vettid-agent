@@ -746,6 +746,12 @@ func TestRootGroupsHopperIsNeverClear(t *testing.T) {
 		if clear != 0 {
 			t.Errorf("%s: %d of 30 scans were clear", c.name, clear)
 		}
+		// Never clear is not enough (a scan that always ran out of its
+		// budget would be that): the hopper is read and judged by nearly every
+		// scan.
+		if differ < 25 {
+			t.Errorf("%s: only %d of 30 scans found the hopper", c.name, differ)
+		}
 	}
 }
 

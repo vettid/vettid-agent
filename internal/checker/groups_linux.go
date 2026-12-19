@@ -55,6 +55,9 @@ type ProcGroups struct {
 	// statOwner gives the owner of a name of a folder given by a descriptor
 	// (fstatat, symlinks not followed); nil is the real one. Tests inject it.
 	statOwner func(fd int, name string) (uint32, error)
+	// fstatOwner gives the owner of an open folder (fstat); nil is the real
+	// one. Tests inject it.
+	fstatOwner func(fd int) (uint32, error)
 	// maxSeen overrides the bound on the threads remembered (tests).
 	maxSeen int
 }
@@ -65,6 +68,17 @@ func (g *ProcGroups) owner(fd int, name string) (uint32, error) {
 	}
 	var st unix.Stat_t
 	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, err
+	}
+	return st.Uid, nil
+}
+
+func (g *ProcGroups) ownerFd(fd int) (uint32, error) {
+	if g.fstatOwner != nil {
+		return g.fstatOwner(fd)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
 		return 0, err
 	}
 	return st.Uid, nil
@@ -228,16 +242,21 @@ func walkSettled(ctx context.Context, round func() (fresh int, code, detail stri
 	}
 }
 
-// round is one round of the walk: a cheap round (see cheap), and, the first
-// time one is quiet, the pass over everything read before (see verify), after
-// which one more cheap round must be quiet too.
+// round is one round of the walk: a cheap round (see cheap), and, when one is
+// quiet, the pass over everything read before (see pass), after which one
+// more cheap round must be quiet too; a pass that found anything is followed
+// by another.
 func (sc *scanState) round() (int, string, string) {
 	n, code, detail := sc.cheap()
 	if code != "" || n > 0 || sc.verified {
 		return n, code, detail
 	}
-	sc.verified = true
-	_, code, detail = sc.pass(true)
+	// A verifying pass that found anything (a thread or a reused id read,
+	// a name gone before it was read) is followed by another one, not only
+	// by a cheap round: the walk is done only after a pass that found
+	// nothing, and the quiet cheap round that follows it.
+	found, code, detail := sc.pass(true)
+	sc.verified = found == 0
 	return 1, code, detail
 }
 
@@ -287,6 +306,9 @@ func (sc *scanState) pass(all bool) (int, string, string) {
 	return found, "", ""
 }
 
+// anotherFd says an open folder is owned by an account that is neither the
+// member nor root: what a process or thread that was opened and is gone
+// before it is read was (the owner is of the descriptor, not of the listing).
 // another says a name of a folder is owned by an account that is neither the
 // member nor root, as it was when the name was listed. The owner of a
 // /proc/<pid> is the process's effective uid (root's when it is not
@@ -301,6 +323,13 @@ func (sc *scanState) pass(all bool) (int, string, string) {
 // has its groups judged. A process of the member's whose real uid is the
 // member's and effective uid another's (not root's) is owned by that other
 // account: if it ends before it is read, it is not found either.
+func (sc *scanState) anotherFd(fd int) bool {
+	uid, err := sc.g.ownerFd(fd)
+	return err == nil && uid != sc.uid && uid != 0
+}
+
+// another: see anotherFd for a folder that is open; this is for a name that
+// was listed.
 func (sc *scanState) another(fd int, name string) bool {
 	uid, err := sc.g.owner(fd, name)
 	return err == nil && uid != sc.uid && uid != 0
@@ -393,7 +422,8 @@ func (sc *scanState) process(name string, pid int, other bool) (fresh, vanished,
 	names, err := sc.g.list(pfd, "task")
 	if err != nil {
 		if gone(err) {
-			return 0, 1 - b2i(other), b2i(other), "", ""
+			o := sc.anotherFd(pfd)
+			return 0, 1 - b2i(o), b2i(o), "", ""
 		}
 		return 0, 0, 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 	}
@@ -418,6 +448,10 @@ func (sc *scanState) process(name string, pid int, other bool) (fresh, vanished,
 			} else {
 				vanished++
 			}
+		case threadGoneOpenedOther:
+			ignored++
+		case threadGoneOpened:
+			vanished++
 		}
 		if code != "" {
 			return fresh, vanished, ignored, code, detail
@@ -463,6 +497,10 @@ const (
 	threadOld = iota
 	threadNew
 	threadGone
+	// Gone after it was opened: the owner is of the open folder (another
+	// account's, or not).
+	threadGoneOpenedOther
+	threadGoneOpened
 )
 
 // thread reads one task of a process (the process's main thread is one),
@@ -485,7 +523,10 @@ func (sc *scanState) thread(pfd, pid int, tn string) (int, string, string) {
 	sb, err := readAt(tfd, "stat", 4<<10)
 	if err != nil {
 		if gone(err) {
-			return threadGone, "", ""
+			if sc.anotherFd(tfd) {
+				return threadGoneOpenedOther, "", ""
+			}
+			return threadGoneOpened, "", ""
 		}
 		return threadOld, CodeGroupsProc, who
 	}
