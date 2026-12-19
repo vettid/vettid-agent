@@ -199,7 +199,7 @@ func (h Host) remove(dir, name string) error {
 // /run folder, and, when no other pairing has checker files, the shared
 // tmpfiles.d files and folders and the parent /run/vettid-checker
 // (§2, §9 "Uninstall"). It is safe to run again after a failure. A unit
-// that can't be stopped stops it before anything of that unit is removed.
+// that can't be stopped ends the removal before any of its files are removed.
 func RemoveChecker(h Host, n string) error {
 	if !channel.ValidName(n) {
 		return errors.New("not a valid pairing name")
