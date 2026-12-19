@@ -416,7 +416,7 @@ func TestWriteHelperListsErrorsNameTheSocket(t *testing.T) {
 	if err := os.MkdirAll(h.VarlinkFilePath("work"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile())); err == nil || !strings.Contains(err.Error(), "/etc/vettid-agent/work/varlink.json") {
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile())); err == nil || !strings.Contains(err.Error(), "writing /etc/vettid-agent/work/varlink.json:") {
 		t.Errorf("a failed write: %v", err)
 	}
 }
