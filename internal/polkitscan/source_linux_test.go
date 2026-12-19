@@ -10,6 +10,12 @@ import (
 	"testing"
 )
 
+// The tests don't run as root (some do): the files they make are theirs.
+func TestMain(m *testing.M) {
+	fileOwner = uint32(os.Getuid())
+	os.Exit(m.Run())
+}
+
 func writeFile(t *testing.T, p, text string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -139,9 +145,9 @@ func TestOSSourceLinks(t *testing.T) {
 	presence := rule(`if (subject.isInGroup("g")) return polkit.Result.YES;`)
 	absence := rule(`if (!subject.isInGroup("g")) return polkit.Result.YES;`)
 	// the tests don't run as root: files they make are theirs
-	saved := linkOwner
-	linkOwner = uint32(os.Getuid())
-	defer func() { linkOwner = saved }()
+	saved := fileOwner
+	fileOwner = uint32(os.Getuid())
+	defer func() { fileOwner = saved }()
 
 	// folder: a fresh rules.d with the files of the case made by f; the scan is of it alone
 	scanWith := func(t *testing.T, f func(dir string)) (Verdict, Reason) {
@@ -239,7 +245,7 @@ func TestOSSourceLinks(t *testing.T) {
 		"a target not owned by root": {func(t *testing.T, d string) {
 			file(t, d+"/x.choice", presence, 0o644)
 			link(t, "x.choice", d+"/x.rules")
-			linkOwner = uint32(os.Getuid()) + 1 // so the file's owner (this uid) is not the one wanted
+			fileOwner = uint32(os.Getuid()) + 1 // so the file's owner (this uid) is not the one wanted
 		}, ReasonUntrusted},
 		"a target that is a folder": {func(t *testing.T, d string) {
 			if err := os.Mkdir(d+"/x.choice", 0o755); err != nil {
@@ -260,8 +266,8 @@ func TestOSSourceLinks(t *testing.T) {
 	}
 	for name, c := range refused {
 		t.Run("refused: "+name, func(t *testing.T) {
-			owner := linkOwner
-			defer func() { linkOwner = owner }()
+			owner := fileOwner
+			defer func() { fileOwner = owner }()
 			v, r := scanWith(t, func(d string) { c.make(t, d) })
 			if v != Undecided || r != c.want {
 				t.Errorf("%s, want undecided (%s)", Describe(v, r), c.want)
@@ -282,9 +288,9 @@ func TestOSSourceLinks(t *testing.T) {
 // A Fedora desktop as installed: the stock files of the set, and firewalld's
 // name a link to its .choice file; read from a real folder.
 func TestOSSourceFedoraKDEAsInstalled(t *testing.T) {
-	saved := linkOwner
-	linkOwner = uint32(os.Getuid())
-	defer func() { linkOwner = saved }()
+	saved := fileOwner
+	fileOwner = uint32(os.Getuid())
+	defer func() { fileOwner = saved }()
 	root := t.TempDir()
 	d := root + usr
 	for _, pkg := range []string{"bolt", "brltty", "fedora-third-party", "flatpak", "fwupd", "geoclue2", "kde-settings", "NetworkManager", "PackageKit", "plasma-setup",
@@ -309,4 +315,239 @@ func TestOSSourceFedoraKDEAsInstalled(t *testing.T) {
 	if v, r := ScanRules(OSSource{}, DefaultDirs(root)); v != Undecided || r != ReasonUntrusted {
 		t.Errorf("writable target: %s", Describe(v, r))
 	}
+}
+
+// Every .rules file read, not only a link's target, must be owned by root and
+// not writable by group or other.
+func TestOSSourceUntrustedFiles(t *testing.T) {
+	presence := rule(`if (subject.isInGroup("g")) return polkit.Result.YES;`)
+	cases := map[string]struct {
+		mode  os.FileMode
+		owner int // added to the test's uid for the owner wanted
+	}{
+		"a plain file not owned by root": {0o644, 1},
+		"a group-writable file":          {0o664, 0},
+		"an other-writable file":         {0o646, 0},
+		"a file both writable":           {0o666, 0},
+		"a file group-writable only":     {0o620, 0},
+		"a trusted file":                 {0o644, 0},
+		"a trusted file, mode 0600":      {0o600, 0},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			saved := fileOwner
+			defer func() { fileOwner = saved }()
+			root := t.TempDir()
+			p := root + etc + "/10-a.rules"
+			writeFile(t, p, presence)
+			if err := os.Chmod(p, c.mode); err != nil {
+				t.Fatal(err)
+			}
+			fileOwner = uint32(os.Getuid() + c.owner)
+			v, r := ScanRules(OSSource{}, DefaultDirs(root))
+			if c.mode&0o022 == 0 && c.owner == 0 {
+				if v != None {
+					t.Errorf("%s", Describe(v, r))
+				}
+				return
+			}
+			if v != Undecided || r != ReasonUntrusted {
+				t.Errorf("%s, want undecided (untrusted)", Describe(v, r))
+			}
+		})
+	}
+}
+
+// A folder swapped for a link, or for another folder, between the listing and
+// the reading is not read: the files listed are not what polkitd would find.
+func TestOSSourceFolderSwapped(t *testing.T) {
+	presence := rule(`if (subject.isInGroup("g")) return polkit.Result.YES;`)
+	absence := rule(`if (!subject.isInGroup("g")) return polkit.Result.YES;`)
+	setup := func(t *testing.T) (root string) {
+		root = t.TempDir()
+		writeFile(t, root+etc+"/10-a.rules", presence)
+		writeFile(t, root+"/other/10-a.rules", absence)
+		return root
+	}
+	t.Run("the folder, then a link in its place", func(t *testing.T) {
+		root := setup(t)
+		fol, err := OSSource{}.OpenDir(root + etc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fol.Close()
+		if _, err := fol.Names(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fol.ReadFile("10-a.rules", MaxFileSize); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(root+etc, root+"/moved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(root+"/other", root+etc); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fol.ReadFile("10-a.rules", MaxFileSize); !isErr(err, ErrSymlink) {
+			t.Errorf("a link in its place: %v", err)
+		}
+	})
+	t.Run("the folder, then another folder in its place", func(t *testing.T) {
+		root := setup(t)
+		fol, err := OSSource{}.OpenDir(root + etc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fol.Close()
+		if err := os.Rename(root+etc, root+"/moved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(root+"/other", root+etc); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fol.ReadFile("10-a.rules", MaxFileSize); !isErr(err, ErrAbsent) {
+			t.Errorf("another folder in its place: %v", err)
+		}
+	})
+	t.Run("the folder gone", func(t *testing.T) {
+		root := setup(t)
+		fol, err := OSSource{}.OpenDir(root + etc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fol.Close()
+		if err := os.RemoveAll(root + etc); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fol.ReadFile("10-a.rules", MaxFileSize); !isErr(err, ErrAbsent) {
+			t.Errorf("gone: %v", err)
+		}
+	})
+	t.Run("ScanRules, the swap after the listing", func(t *testing.T) {
+		root := setup(t)
+		src := swapSource{root: root}
+		if v, r := ScanRules(src, DefaultDirs(root)); v != Undecided || r != ReasonSymlink {
+			t.Errorf("%s", Describe(v, r))
+		}
+	})
+}
+
+// swapSource lists the /etc folder, then puts a link to another folder in its
+// place before the first file is read.
+type swapSource struct{ root string }
+
+func (s swapSource) OpenDir(dir string) (Folder, error) {
+	fol, err := OSSource{}.OpenDir(dir)
+	if err != nil || dir != s.root+etc {
+		return fol, err
+	}
+	return &swapFolder{Folder: fol, root: s.root}, nil
+}
+
+type swapFolder struct {
+	Folder
+	root string
+}
+
+func (f *swapFolder) Names() ([]string, error) {
+	names, err := f.Folder.Names()
+	if err == nil {
+		if err = os.Rename(f.root+etc, f.root+"/moved"); err == nil {
+			err = os.Symlink(f.root+"/other", f.root+etc)
+		}
+	}
+	return names, err
+}
+
+// A folder swapped after its listing is undecided even if it held no .rules
+// name, and even if the swap is after the last file was read.
+func TestOSSourceFolderSwappedAfterReads(t *testing.T) {
+	absence := rule(`if (!subject.isInGroup("g")) return polkit.Result.YES;`)
+	presence := rule(`if (subject.isInGroup("g")) return polkit.Result.YES;`)
+	// swap runs when the folder at dir is listed (after=false), or when its
+	// last file was read (after=true: the first Check of the scan is after all reads)
+	run := func(t *testing.T, files bool, swap func(root string), after bool) (Verdict, Reason) {
+		root := t.TempDir()
+		if err := os.MkdirAll(root+etc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if files {
+			writeFile(t, root+etc+"/10-a.rules", presence)
+		}
+		writeFile(t, root+"/other/10-a.rules", absence)
+		src := hookSource{root: root, swap: swap, after: after}
+		return ScanRules(src, DefaultDirs(root))
+	}
+	moveAside := func(root string) {
+		if err := os.Rename(root+etc, root+"/moved"); err != nil {
+			panic(err)
+		}
+	}
+	other := func(root string) {
+		moveAside(root)
+		if err := os.Rename(root+"/other", root+etc); err != nil {
+			panic(err)
+		}
+	}
+	link := func(root string) {
+		moveAside(root)
+		if err := os.Symlink(root+"/other", root+etc); err != nil {
+			panic(err)
+		}
+	}
+	for name, c := range map[string]struct {
+		swap  func(string)
+		files bool
+		after bool
+		want  Reason
+	}{
+		"empty folder, replaced by another": {other, false, false, ReasonGone},
+		"empty folder, replaced by a link":  {link, false, false, ReasonSymlink},
+		"after the last read, another":      {other, true, true, ReasonGone},
+		"after the last read, a link":       {link, true, true, ReasonSymlink},
+		"empty, after the (no) reads, link": {link, false, true, ReasonSymlink},
+	} {
+		if v, r := run(t, c.files, c.swap, c.after); v != Undecided || r != c.want {
+			t.Errorf("%s: %s, want undecided (%s)", name, Describe(v, r), c.want)
+		}
+	}
+	if v, r := run(t, true, func(string) {}, true); v != None {
+		t.Errorf("no swap: %s", Describe(v, r))
+	}
+}
+
+// hookSource runs swap on the /etc folder once its listing is done (or, with
+// after, once the scan first calls Check on it, which is after every read).
+type hookSource struct {
+	root  string
+	swap  func(root string)
+	after bool
+}
+
+func (s hookSource) OpenDir(dir string) (Folder, error) {
+	fol, err := OSSource{}.OpenDir(dir)
+	if err != nil || dir != s.root+etc {
+		return fol, err
+	}
+	return &hookFolder{Folder: fol, s: s}, nil
+}
+
+type hookFolder struct {
+	Folder
+	s hookSource
+}
+
+func (f *hookFolder) Names() ([]string, error) {
+	names, err := f.Folder.Names()
+	if !f.s.after {
+		f.s.swap(f.s.root)
+	}
+	return names, err
+}
+
+func (f *hookFolder) Check() error {
+	if f.s.after {
+		f.s.swap(f.s.root)
+	}
+	return f.Folder.Check()
 }

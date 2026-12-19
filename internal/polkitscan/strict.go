@@ -4,13 +4,14 @@ package polkitscan
 // zero or more of these, nothing else (comments and white space aside):
 //
 //	file       = { ";" | rule }
-//	rule       = "polkit" "." "addRule" "(" "function" "(" A "," S ")" "{" { stmt } "}" ")" [ ";" ]
-//	           | "polkit" "." "addAdminRule" "(" "function" "(" A "," S ")" "{" { admin } "}" ")" [ ";" ]
+//	rule       = "polkit" "." "addRule" "(" "function" "(" A "," S ")" "{" { stmt } "}" ")" end
+//	           | "polkit" "." "addAdminRule" "(" "function" "(" A "," S ")" "{" { admin } "}" ")" end
+//	end        = ";" | (a line break, or the end of the file)
 //	stmt       = ";" | "{" { stmt } "}" | if | return
 //	if         = "if" "(" cond ")" stmt [ "else" stmt ]
 //	return     = "return" [ "polkit" "." "Result" "." RESULT ] ";"
 //	admin      = ";" | "{" { admin } "}" | "if" "(" cond ")" admin [ "else" admin ]
-//	           | "return" [ "null" | "[" [ STR { "," STR } ] "]" ] ";"
+//	           | "return" [ "null" | "[" [ STR { "," STR } [ "," ] ] "]" ] ";"
 //	cond       = and { "||" and }
 //	and        = unary { "&&" unary }
 //	unary      = "!" unary | "(" cond ")" | atom
@@ -23,7 +24,14 @@ package polkitscan
 //	RESULT     = YES | NO | AUTH_SELF | AUTH_SELF_KEEP | AUTH_ADMIN | AUTH_ADMIN_KEEP | NOT_HANDLED
 //
 // A and S are any two distinct names (the two parameters), neither
-// "polkit". STR is a string literal with no backslash. Every simple
+// "polkit" and neither a reserved word of JavaScript (the list is `reserved`: "if",
+// "return", "this", "null", "eval", "arguments" and the rest), which a rule
+// function can't take as a parameter. A trailing comma in the list of an
+// admin rule is valid JavaScript and is accepted (chosen; not in the spec: a
+// refusal would be as sound); an empty element or a second comma is not.
+// A second registration on the line of the first, with no ";" between, is
+// a syntax error in JavaScript (no automatic semicolon insertion without a
+// line break), so it is refused. STR is a string literal with no backslash. Every simple
 // statement ends in ";" (no automatic semicolon insertion), and a line
 // break after "return" is refused (JavaScript would return nothing).
 // Whatever isn't in this grammar is Undecided: a variable, a loop, a
@@ -34,15 +42,22 @@ package polkitscan
 // group predicates stand:
 //
 //   - a group predicate is un-negated if an even number of "!" (and of
-//     "else"s of a group condition) lie between it and the statement; a
-//     group condition's "else" branch runs on the predicate's absence;
+//     "else"s of a group condition) lie between it and the statement; the
+//     "else" branch of a condition whose group predicates are all un-negated
+//     runs on the predicates' absence. The "else" of a condition with a
+//     negated predicate (`if (!g) A else B`) runs on the presence of g, or
+//     in a mix of predicates on neither a sure absence nor a sure presence:
+//     a YES there is not claimed as an absence grant, and the rule is
+//     Undecided because of the negated predicate (a YES in it is a presence
+//     grant at worst, so claiming Found would overstate it, and None would
+//     be unsound for the negated predicate's other branch);
 //   - the rule is None-safe when every return that depends on a group is
 //     YES, and no group predicate is negated: with fewer groups, the
 //     conditions can only turn false, so a YES can only be lost; a rule
 //     function that returns nothing for the lost case falls through to
 //     later rules, which can't give more than YES;
-//   - YES under a negated group condition (or in the "else" of a group
-//     condition) is Found, as is a non-YES return under a group
+//   - YES under a negated group condition (or in the "else" of a condition
+//     of un-negated group predicates only) is Found, as is a non-YES return under a group
 //     condition that a YES return follows in the same function (the
 //     early-return form);
 //   - any other negated group predicate, or non-YES return under a
@@ -57,6 +72,16 @@ var results = map[string]bool{ // name -> is YES
 	"AUTH_ADMIN": false, "AUTH_ADMIN_KEEP": false, "NOT_HANDLED": false,
 }
 
+// reserved are the words a rule function can't take as a parameter name.
+var reserved = map[string]bool{}
+
+func init() {
+	for _, w := range []string{"if", "return", "function", "var", "this", "null", "true", "false", "new", "typeof", "delete", "in", "instanceof", "void", "with", "class", "const", "let", "yield", "await", "enum", "export", "import", "super", "extends", "static", "implements", "interface", "package", "private", "protected", "public", "arguments", "eval",
+		"break", "case", "catch", "continue", "debugger", "default", "do", "else", "finally", "for", "switch", "throw", "try", "while"} {
+		reserved[w] = true
+	}
+}
+
 type ctx struct{ grp, neg bool }
 
 type parser struct {
@@ -65,6 +90,7 @@ type parser struct {
 	depth int
 	a, s  string
 	admin bool
+	glued bool // a rule is followed on its line by a token, with no ";"
 
 	// per rule function
 	sawNeg, foundNeg, negGuard, guard, yesAfter bool
@@ -209,6 +235,9 @@ func strictScan(toks []token) (v Verdict, r Reason) {
 		if rv == Found && v != Found || rv == Undecided && v == None {
 			v, r = rv, rr
 		}
+		if p.glued { // what the rule found stays, as for a later failure
+			fail(ReasonParse)
+		}
 	}
 	return v, r
 }
@@ -238,6 +267,9 @@ func (p *parser) rule() (Verdict, Reason) {
 	if p.a == p.s || p.a == "polkit" || p.s == "polkit" {
 		fail(ReasonAlias)
 	}
+	if reserved[p.a] || reserved[p.s] {
+		fail(ReasonParse) // a syntax error for the engine, or a name the rule can't mean
+	}
 	p.eat(tPunct, "{")
 	p.sawNeg, p.foundNeg, p.negGuard, p.guard, p.yesAfter = false, false, false, false, false
 	p.enter()
@@ -252,6 +284,8 @@ func (p *parser) rule() (Verdict, Reason) {
 	p.eat(tPunct, ")")
 	if p.punct(";") {
 		p.i++
+	} else if p.i < len(p.toks) && !p.peek().nl {
+		p.glued = true // two registrations on a line, with no ";": a syntax error
 	}
 	switch {
 	case p.foundNeg:
@@ -292,10 +326,12 @@ func (p *parser) stmt(c ctx) {
 				fail(ReasonAdminGroup)
 			}
 			in.grp = true
-			out.grp, out.neg = true, true // the else runs on the group's absence
+			out.grp = true
 			if neg {
 				in.neg = true
 				p.sawNeg = true
+			} else {
+				out.neg = true // the else runs on the group's absence
 			}
 		}
 		p.stmt(in)
