@@ -102,7 +102,7 @@ var reasonRE = regexp.MustCompile(`^(polkitscan|external):[a-z0-9_]{1,40}$`)
 // (no rule grants on a group's absence, proved) with an empty reason, "found"
 // or "undecided" with the scan's reason code, never a rule's text. The run
 // helper will apply the member's subset rule only from a "none" whose digest
-// still matches (the owner's approval, to be built later).
+// still matches (a later part builds that).
 //
 // The verdict is bound to D, the policy part's "d": D (AGENT-LINUX-CHECKER
 // §5.2) hashes every file of the four rules.d folders, because InputsUnder
