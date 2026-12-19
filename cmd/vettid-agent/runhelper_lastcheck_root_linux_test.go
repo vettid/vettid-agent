@@ -49,7 +49,7 @@ func lastCheckHelper(t *testing.T, seams ...string) (*hEnv, string) {
 // start, found by the last check alone: the run ends with hidden_path and no
 // `started`, its launcher is gone, and the helper exits 0 having latched.
 func TestRootRunHelperHiddenLastCheckFindsANewSocket(t *testing.T) {
-	gate := "/run/vtlc-gate-" + randHex(t, 4)
+	gate := "/run/vettid-policycheck/vtlc-gate-" + randHex(t, 4)
 	h, sys := lastCheckHelper(t, "gate="+gate)
 	t.Cleanup(func() { os.Remove(gate + ".at"); os.Remove(gate + ".go") })
 	done := make(chan []outcome, 1)

@@ -396,21 +396,27 @@ func (p *pass) writeRecord(r Record) {
 // listReq lists req/ (§3.1, §3.2 step 2): the valid requests, in name
 // order; everything else is removed unanswered, or quarantined.
 func (p *pass) listReq() []string {
-	names := listNames(p.req)
+	return listRequests(p.c.Chain, p.quarantine(), p.req, p.owner)
+}
+
+// listRequests is listReq for any request folder (the policy-check pass
+// shares it with its own quarantine folder).
+func listRequests(ch Chain, quarantine []string, reqfd int, owner uint32) []string {
+	names := listNames(reqfd)
 	var ids []string
 	for i, name := range names {
 		if i >= maxListed {
 			break
 		}
 		if !ValidID(name) {
-			p.discard(name)
+			discardIn(ch, quarantine, reqfd, name)
 			continue
 		}
-		b, err := ReadFileAt(p.req, name, MaxRequest, p.owner)
+		b, err := ReadFileAt(reqfd, name, MaxRequest, owner)
 		switch {
 		case errors.Is(err, unix.ENOENT):
 		case err != nil || !RequestOK(name, b):
-			p.discard(name)
+			discardIn(ch, quarantine, reqfd, name)
 		default:
 			ids = append(ids, name)
 		}
@@ -431,15 +437,18 @@ func listNames(dirfd int) []string {
 	return names
 }
 
-// discard removes an entry of req/ (a folder recursively, never following a
-// link); one that can't be removed is renamed into state/quarantine/.
-func (p *pass) discard(name string) { discardIn(p.c.Chain, p.req, name) }
+// quarantine is where this pass's entries that can't be removed go.
+func (p *pass) quarantine() []string { return []string{StateName, QuarantineName} }
 
-func discardIn(ch Chain, dirfd int, name string) {
+// discardIn removes name beneath dirfd (a folder recursively, never
+// following a link), or, if it can't be removed, renames
+// it into the folder quarantine names below ch (the policy-check pass shares
+// it, with its own folder).
+func discardIn(ch Chain, quarantine []string, dirfd int, name string) {
 	if removeEntry(dirfd, name, 0) {
 		return
 	}
-	q, err := ch.Open(StateName, QuarantineName)
+	q, err := ch.Open(quarantine...)
 	if err != nil {
 		return
 	}
@@ -517,22 +526,25 @@ func (p *pass) cleanRes() {
 				continue
 			}
 		}
-		discardIn(p.c.Chain, p.res, name)
+		discardIn(p.c.Chain, p.quarantine(), p.res, name)
 	}
 }
 
 // cleanTmp removes the tmp/ entries whose ctime is more than 60 seconds
 // old (left by a helper that died while writing). It reads the wall clock,
 // the one place the note does (§1, "Clocks").
-func (p *pass) cleanTmp() {
-	wall := p.c.Wall()
-	for _, name := range listNames(p.tmp) {
+func (p *pass) cleanTmp() { cleanTmpIn(p.c.Chain, p.quarantine(), p.tmp, p.c.Wall()) }
+
+// cleanTmpIn is cleanTmp for any folder: tmpfd's entries older than
+// StaleAfter by ctime at wall are discarded.
+func cleanTmpIn(ch Chain, quarantine []string, tmpfd int, wall time.Time) {
+	for _, name := range listNames(tmpfd) {
 		var st unix.Stat_t
-		if err := unix.Fstatat(p.tmp, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := unix.Fstatat(tmpfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			continue
 		}
 		if wall.Sub(time.Unix(st.Ctim.Unix())) > time.Duration(StaleAfter) {
-			discardIn(p.c.Chain, p.tmp, name)
+			discardIn(ch, quarantine, tmpfd, name)
 		}
 	}
 }
