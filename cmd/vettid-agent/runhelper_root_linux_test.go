@@ -19,10 +19,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -38,6 +40,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/install"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runhelper"
@@ -82,6 +85,29 @@ func setupHelperWith(t *testing.T, change func([]string) []string) *hEnv {
 	}
 	_ = os.Chmod(h.runRoot, 0o711)
 	t.Cleanup(func() { os.Remove(h.runRoot); os.Remove(h.startedFile()); _ = os.Remove(runhelper.RunRootBase) })
+	// The helper's unit has ReadWritePaths= on its checker folder and on
+	// the policy check's, without "-" (AGENT-LINUX-CHECKER §3.4): a missing
+	// one fails its start. Install has them made at boot by tmpfiles.d; here
+	// the test makes the ones that are not there, root's and 0700, and takes
+	// away only those.
+	for _, d := range []string{checker.BaseDir, checker.Dir(e.name), install.PolicyCheckDir} {
+		d := d
+		if _, err := os.Lstat(d); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if d == checker.Dir(e.name) {
+				_ = os.RemoveAll(d) // with the started file the seam leaves in it
+			} else {
+				_ = os.Remove(d)
+			}
+		})
+	}
 	text, err := install.RunHelperServiceText(e.name, install.HelperOptions{NoSwap: noswapWorks()})
 	if err != nil {
 		t.Fatal(err)
@@ -1758,6 +1784,60 @@ func TestRootRunHelperCannotReachTheBus(t *testing.T) {
 		// 0000), not the service's socket.
 		if fi, err := os.Stat(via); err == nil && fi.Mode().Perm() != 0 {
 			t.Errorf("%s is visible to the helper: mode %v", p, fi.Mode())
+		}
+	}
+}
+
+// All of /run is read only to the helper (and so to its runs), but its
+// two request folders are writable: tried through the helper's own root,
+// /proc/<pid>/root, while a run keeps it up. On systemd 255
+// ProtectKernelTunables=yes would leave /run writable without
+// ReadOnlyPaths=/run (CI's systemd 259 is covered by the must-pass list).
+func TestRootRunHelperRunIsReadOnlyUnderRun(t *testing.T) {
+	h := setupHelper(t)
+	for _, d := range []string{"/run/polkit-1", "/run/polkit-1/rules.d"} {
+		if _, err := os.Lstat(d); err != nil {
+			if err := os.Mkdir(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			d := d
+			t.Cleanup(func() { _ = os.Remove(d) })
+		}
+	}
+	done := make(chan []outcome, 1)
+	go func() { done <- h.connector("hold", "VT_SECRET=x") }()
+	defer func() { <-done }()
+	var pid int
+	waitFor(t, "the helper", 20*time.Second, func() bool { pid = h.mainPID(); return pid != 0 })
+	// A probe file has a name of its own, made with O_EXCL, and only a file
+	// made here is removed.
+	try := func(dir string) (string, error) {
+		var r [8]byte
+		if _, err := rand.Read(r[:]); err != nil {
+			t.Fatal(err)
+		}
+		p := fmt.Sprintf("/proc/%d/root%s/vt-probe-%x", pid, dir, r)
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600)
+		if err != nil {
+			return p, err
+		}
+		f.Close()
+		return p, nil
+	}
+	for _, p := range []string{"/run/systemd", "/run/polkit-1/rules.d", "/run/lock", "/run"} {
+		f, err := try(p)
+		if err == nil {
+			os.Remove(f)
+			t.Errorf("a write under %s from inside the helper's unit succeeded", p)
+		} else if !errors.Is(err, unix.EROFS) {
+			t.Errorf("a write under %s: %v, want a read-only file system", p, err)
+		}
+	}
+	for _, p := range []string{checker.Dir(h.name), install.PolicyCheckDir} {
+		if f, err := try(p); err != nil {
+			t.Errorf("a write under %s from inside the helper's unit: %v", p, err)
+		} else {
+			os.Remove(f)
 		}
 	}
 }

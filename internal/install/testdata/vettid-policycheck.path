@@ -1,0 +1,23 @@
+[Unit]
+Description=VettID agent policy check triggers
+
+[Path]
+PathChanged=/etc/polkit-1/actions
+PathChanged=/etc/polkit-1/rules.d
+PathChanged=/etc/polkit-1/polkitd.conf
+PathChanged=/run/polkit-1/actions
+PathChanged=/run/polkit-1/rules.d
+PathChanged=/run/polkit-1/polkitd.conf
+PathChanged=/usr/local/share/polkit-1/actions
+PathChanged=/usr/local/share/polkit-1/rules.d
+PathChanged=/usr/local/share/polkit-1/polkitd.conf
+PathChanged=/usr/share/polkit-1/actions
+PathChanged=/usr/share/polkit-1/rules.d
+PathChanged=/usr/share/polkit-1/polkitd.conf
+PathChanged=/etc/subgid
+PathChanged=/etc/nsswitch.conf
+TriggerLimitIntervalSec=2s
+TriggerLimitBurst=200
+
+[Install]
+WantedBy=paths.target

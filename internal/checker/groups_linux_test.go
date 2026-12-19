@@ -25,6 +25,15 @@ type fakeProc struct {
 	// owner gives the owner of a name (fstatat on a real /proc); nil is the
 	// member's.
 	owner func(fd int, name string) (uint32, error)
+	// fowner gives the owner of an open folder (fstat); nil is the member's.
+	fowner func(fd int) (uint32, error)
+}
+
+func (f *fakeProc) fstatOwner(fd int) (uint32, error) {
+	if f.fowner != nil {
+		return f.fowner(fd)
+	}
+	return 1000, nil
 }
 
 func (f *fakeProc) statOwner(fd int, name string) (uint32, error) {
@@ -113,7 +122,7 @@ func (f *fakeProc) scanDetail(db func(uint32) (uint32, []uint32, error), mgr fun
 	if db == nil {
 		db = func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }
 	}
-	return (&ProcGroups{Proc: f.root, DB: db, ManagerPID: mgr, statOwner: f.statOwner}).Scan(context.Background(), 1000)
+	return (&ProcGroups{Proc: f.root, DB: db, ManagerPID: mgr, statOwner: f.statOwner, fstatOwner: f.fstatOwner}).Scan(context.Background(), 1000)
 }
 
 func TestScanDecisions(t *testing.T) {
@@ -597,7 +606,7 @@ func TestSafeDetail(t *testing.T) {
 
 // scanWith runs the scan over the fake /proc with a listing hook.
 func (f *fakeProc) scanWith(ctx context.Context, list func(fd int, name string) ([]string, error)) (string, string) {
-	g := &ProcGroups{Proc: f.root, listDir: list, statOwner: f.statOwner, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+	g := &ProcGroups{Proc: f.root, listDir: list, statOwner: f.statOwner, fstatOwner: f.fstatOwner, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
 	return g.Scan(ctx, 1000)
 }
 
@@ -1144,5 +1153,94 @@ func TestScanVanishedNamesByOwner(t *testing.T) {
 	})
 	if code != CodeBudget {
 		t.Errorf("an owner carried to a later listing: %q", code)
+	}
+}
+
+// A verifying pass that found anything is followed by another verifying pass:
+// the walk is done after a pass that found nothing, and the quiet cheap round
+// that follows it.
+func TestScanRepeatsAVerifyingPassThatFoundSomething(t *testing.T) {
+	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
+	bad := statusText("late", 1, 1000, 1000, 1000, 4, 27, 99)
+	for name, c := range map[string]struct {
+		thread string
+		want   string
+		lists  int
+	}{
+		// round 1, quiet round 2, verifying pass 3 (finds the thread), quiet
+		// round 4, verifying pass 5 (nothing), quiet round 6.
+		"a thread found by the pass": {good, "", 6},
+		"a differing thread":         {bad, CodeGroupsDiffer, 3},
+		// the same without a thread: 1, 2, pass 3, quiet round 4.
+		"nothing found": {"", "", 4},
+		// a process born during the pass is read, and is not a finding of
+		// the pass (a busy machine always has one): 1, 2, pass 3, round 4.
+		"a new process in the pass": {"process", "", 4},
+	} {
+		f := newFakeProc(t)
+		f.proc(10, good)
+		lists, added := 0, false
+		code, _ := f.scanWith(context.Background(), func(fd int, n string) ([]string, error) {
+			if n == "." {
+				lists++
+				if lists == 3 && c.thread == "process" {
+					f.proc(60, good) // there when the pass lists /proc
+				}
+			}
+			if n == "task" && lists == 3 && !added && c.thread != "" && c.thread != "process" {
+				added = true
+				f.thread(10, 12, c.thread)
+			}
+			return dirNames(fd, n)
+		})
+		if code != c.want || lists != c.lists {
+			t.Errorf("%s: %q after %d listings of /proc, want %q after %d", name, code, lists, c.want, c.lists)
+		}
+	}
+}
+
+// What was opened and is gone before it is read is judged by the owner of
+// the open folder, not by the listing: another account's is not a finding,
+// the member's, root's, an owner that can't be read are. The owner is given
+// through the seam; on Linux the folder of a reaped task reports root, so
+// the "another account's" row tests the code path, which in practice always
+// counts.
+func TestScanOpenedThenGoneByOwner(t *testing.T) {
+	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
+	owners := map[string]func() (uint32, error){
+		"another account's": func() (uint32, error) { return 2000, nil },
+		"the member's":      func() (uint32, error) { return 1000, nil },
+		"root's":            func() (uint32, error) { return 0, nil },
+		"unreadable":        func() (uint32, error) { return 2000, errors.New("EIO") },
+	}
+	for name, owner := range owners {
+		want := CodeBudget
+		if name == "another account's" {
+			want = ""
+		}
+		// A thread whose folder opens and whose stat file is gone; the
+		// listing says it was the member's, so only the open folder (here
+		// through the seam) can tell it was another account's.
+		f := newFakeProc(t)
+		f.proc(10, good)
+		os.MkdirAll(filepath.Join(f.root, "10", "task", "11"), 0o755)
+		f.fowner = func(int) (uint32, error) { return owner() }
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		got, _ := f.scanWith(ctx, nil)
+		cancel()
+		if got != want {
+			t.Errorf("a thread opened and gone, %s: %q, want %q", name, got, want)
+		}
+		// A process whose folder opens and whose task listing is gone.
+		f = newFakeProc(t)
+		f.proc(10, good)
+		os.MkdirAll(filepath.Join(f.root, "11"), 0o755)
+		f.fowner = func(int) (uint32, error) { return owner() }
+		ctx, cancel = context.WithTimeout(context.Background(), 300*time.Millisecond)
+		got, _ = f.scanWith(ctx, nil)
+		cancel()
+		if got != want {
+			t.Errorf("a process opened and gone, %s: %q, want %q", name, got, want)
+		}
 	}
 }

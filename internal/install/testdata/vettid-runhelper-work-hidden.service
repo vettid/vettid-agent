@@ -1,7 +1,7 @@
 [Unit]
 Description=VettID agent run helper (work)
 Requires=vettid-runhelper-work.socket
-After=vettid-runhelper-work.socket
+After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service
 StartLimitIntervalSec=60
 StartLimitBurst=30
 
@@ -32,8 +32,9 @@ PrivateIPC=yes
 TemporaryFileSystem=/dev/shm:mode=1777,size=256M
 TemporaryFileSystem=/var/lib/vettid-agent-run/work:mode=0711,size=1G,noswap
 ProtectSystem=strict
+ReadWritePaths=/run/vettid-checker/work /run/vettid-policycheck
 ProtectHome=yes
-ReadOnlyPaths=-/run/lock
+ReadOnlyPaths=/run
 InaccessiblePaths=-/run/dbus -/run/systemd/private
 InaccessiblePaths=-/var/home/alice
 InaccessiblePaths=-/run/systemd/io.systemd.Manager
