@@ -223,6 +223,11 @@ func ParseResult(b []byte) (Result, error) {
 		if *raw.ManagerPID <= 1 || *raw.ManagerPID > MaxManagerPID || *raw.ManagerStart == 0 {
 			return Result{}, ErrBadResult
 		}
+		// Only a clear result names a manager: the scan that read it ended
+		// clean (an admin or not-checked result has none to rely on).
+		if r.Result != ResultClear {
+			return Result{}, ErrBadResult
+		}
 		r.ManagerPID, r.ManagerStart = *raw.ManagerPID, *raw.ManagerStart
 	}
 	// The checker's output is canonical, and Go's decoder is lenient (a

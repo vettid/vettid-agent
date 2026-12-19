@@ -203,6 +203,22 @@ func TestResultManager(t *testing.T) {
 	if b, _ := (Result{ID: "x", Result: ResultClear}).Marshal(); strings.Contains(string(b), "manager") {
 		t.Errorf("%s", b)
 	}
+	// Only a clear result names a manager.
+	admin := `{"v":1,"id":"x","uid":1001,"boot":"b","made":5,"result":"admin","reasons":["polkit_grant:x"],"not_checked":[],"polkit":"124"`
+	nc := `{"v":1,"id":"x","uid":1001,"boot":"b","made":5,"result":"not_checked","reasons":[],"not_checked":["bus"],"polkit":"124"`
+	for name, bad := range map[string]string{
+		"a manager on an admin result":      admin + `,"manager_pid":812,"manager_start":98765}`,
+		"a manager on a not-checked result": nc + `,"manager_pid":812,"manager_start":98765}`,
+	} {
+		if _, err := ParseResult([]byte(bad)); err == nil {
+			t.Errorf("%s accepted: %s", name, bad)
+		}
+	}
+	for name, ok := range map[string]string{"admin": admin + `}`, "not checked": nc + `}`} {
+		if _, err := ParseResult([]byte(ok)); err != nil {
+			t.Errorf("%s without a manager refused: %v", name, err)
+		}
+	}
 	for name, bad := range map[string]string{
 		"only the pid":           good + `,"manager_pid":812}`,
 		"only the start":         good + `,"manager_start":98765}`,
