@@ -938,7 +938,13 @@ func TestConnectorOutwaitsTheHelpersWorstCase(t *testing.T) {
 	if adminWait-worst < 5*time.Second {
 		t.Errorf("less than the margin of 5 s: %v", adminWait-worst)
 	}
-	if worst >= startGuard {
-		t.Errorf("%v is not inside startGuard %v", worst, startGuard)
+	// startGuard covers two administrator checks of the helper (the one at the
+	// start and the last one before the program starts, each Overall plus the
+	// checker's wait), the hidden-path check's bound between them (Overall),
+	// and the helper's waits for the launcher and the connector's go (30 s and
+	// 60 s).
+	need := 2*worst + admincheck.Overall + 30*time.Second + 60*time.Second
+	if need >= startGuard {
+		t.Errorf("the helper's worst case before a start, %v, is not inside startGuard %v", need, startGuard)
 	}
 }

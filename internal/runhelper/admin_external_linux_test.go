@@ -307,7 +307,7 @@ func TestScanHasWhatTheNoBusPartLeft(t *testing.T) {
 		}
 		waitsOutside := func(ctx context.Context) admincheck.ExternalResult {
 			// The wait for the checker is long and is not the scan's.
-			clock = clock.Add(runhelperResultWaitForTest)
+			clock = clock.Add(ResultWait)
 			return admincheck.ExternalResult{}
 		}
 		a := externalChecker(func(admincheck.Config) AdminResult {
@@ -328,5 +328,55 @@ func TestScanHasWhatTheNoBusPartLeft(t *testing.T) {
 	}
 }
 
-// ResultWait, as the helper waits for the checker.
-const runhelperResultWaitForTest = ResultWait
+// A caller that shares a check in flight has its own time: the scan's is what
+// is left of its 10 s from when it began, not the flight's.
+func TestJoinerScanHasItsOwnTimeLeft(t *testing.T) {
+	var off atomic.Int64
+	base := time.Unix(1000, 0)
+	var mu sync.Mutex
+	left := map[uint32]time.Duration{}
+	release := make(chan struct{})
+	started := make(chan struct{})
+	scan := func(ctx context.Context, uid uint32, _ func(context.Context, uint32) (int, error)) (string, string) {
+		d, _ := ctx.Deadline()
+		mu.Lock()
+		left[uint32(len(left))] = time.Until(d)
+		mu.Unlock()
+		return "", ""
+	}
+	a := externalChecker(func(admincheck.Config) AdminResult {
+		close(started)
+		<-release
+		return AdminResult{Result: AdminClear}
+	}, withGroupScan(func(context.Context) admincheck.ExternalResult { return admincheck.ExternalResult{} }, 1001, scan))
+	a.now = func() time.Time { return base.Add(time.Duration(off.Load())) }
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); a.Check(1001) }()
+	<-started
+	off.Store(int64(3 * time.Second))
+	go func() { defer wg.Done(); a.CheckProxy(1001) }()
+	// The joiner is in the flight once it has taken its count.
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		a.mu.Lock()
+		n := a.running.joined
+		a.mu.Unlock()
+		if n > 0 {
+			break
+		}
+	}
+	off.Store(int64(8 * time.Second))
+	close(release)
+	wg.Wait()
+	if len(left) != 2 {
+		t.Fatalf("%d scans", len(left))
+	}
+	var lo, hi time.Duration = time.Hour, 0
+	for _, d := range left {
+		lo, hi = min(lo, d), max(hi, d)
+	}
+	// The first began at 0 and has 2 s; the joiner began at 3 s and has 5 s.
+	if lo <= 0 || lo > 2*time.Second || hi <= 2*time.Second || hi > 5*time.Second {
+		t.Errorf("the scans had %v", left)
+	}
+}

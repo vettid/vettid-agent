@@ -28,7 +28,7 @@ import (
 // start of the check; the wait for the checker's result (ResultWait) is
 // outside it, as §11.3 says. AdminChecker.check puts what is left in the
 // context (withScanLeft); with nothing left the answer is checker:budget.
-// A context that says nothing gives the whole of it (tests).
+// A context that says nothing gives none (fail closed).
 type scanLeftKey struct{}
 
 // withScanLeft is ctx saying the scan has d left.
@@ -41,7 +41,7 @@ func scanLeft(ctx context.Context) time.Duration {
 	if d, ok := ctx.Value(scanLeftKey{}).(time.Duration); ok {
 		return d
 	}
-	return admincheck.Overall
+	return 0 // no value: no time, so checker:budget (fail closed)
 }
 
 // noManager is the pid the helper's scan is given when it has no user

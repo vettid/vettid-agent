@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/checker"
 )
 
@@ -152,7 +153,7 @@ func (m *heldMember) ext(t *testing.T, pid int, start uint64, scan groupScan) (r
 	wg := m.e.answer(func(id string) []byte {
 		return m.e.result(id, func(r *checker.Result) { r.ManagerPID, r.ManagerStart = pid, start })
 	})
-	r := withGroupScan(m.e.client.External, m.uid, scan)(context.Background())
+	r := withGroupScan(m.e.client.External, m.uid, scan)(withScanLeft(context.Background(), admincheck.Overall))
 	wg.Wait()
 	res.NotChecked, res.Detail = r.NotChecked, r.Detail
 	return res
@@ -225,7 +226,7 @@ func TestRootHeldGroupsProductionHoldStillSaysPolicyCheck(t *testing.T) {
 	m := newHeldMember(t)
 	hold := func(scan groupScan) ([]string, string) {
 		wg := m.e.answer(func(id string) []byte { return m.e.result(id, nil) })
-		r := productionExternal(m.e.client.External, m.uid, scan)(context.Background())
+		r := productionExternal(m.e.client.External, m.uid, scan)(withScanLeft(context.Background(), admincheck.Overall))
 		wg.Wait()
 		return r.NotChecked, r.Detail
 	}

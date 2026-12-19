@@ -33,6 +33,19 @@ func fakeScan(seen *scanSeen, code, detail string) groupScan {
 	}
 }
 
+// fullScan is a context as AdminChecker.check makes it, with all the 10 s left.
+func fullScan() context.Context { return withScanLeft(context.Background(), admincheck.Overall) }
+
+// A context that says nothing of the time left gives the scan none: never a
+// silent full budget, and never clear without the scan.
+func TestNoScanTimeInTheContextIsBudget(t *testing.T) {
+	var seen scanSeen
+	r := withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, "", ""))(context.Background())
+	if seen.calls != 0 || !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) {
+		t.Errorf("%d scans, %+v", seen.calls, r)
+	}
+}
+
 func extOf(r admincheck.ExternalResult) admincheck.External {
 	return func(context.Context) admincheck.ExternalResult { return r }
 }
@@ -42,7 +55,7 @@ func extOf(r admincheck.ExternalResult) admincheck.External {
 // named, made safe, and the other codes of the scan pass through as they are.
 func TestHelperScanDecidesAClearResult(t *testing.T) {
 	var seen scanSeen
-	r := withGroupScan(extOf(admincheck.ExternalResult{Reported: []string{"r"}}), 1001, fakeScan(&seen, "", ""))(context.Background())
+	r := withGroupScan(extOf(admincheck.ExternalResult{Reported: []string{"r"}}), 1001, fakeScan(&seen, "", ""))(fullScan())
 	if seen.calls != 1 || seen.uid != 1001 || len(r.NotChecked) != 0 || len(r.Admin) != 0 || !slices.Equal(r.Reported, []string{"r"}) {
 		t.Errorf("clean: %+v %+v", seen, r)
 	}
@@ -50,21 +63,21 @@ func TestHelperScanDecidesAClearResult(t *testing.T) {
 		t.Errorf("the scan's time: %v", seen.deadl)
 	}
 	seen = scanSeen{}
-	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (a\nb) gid 4"))(context.Background())
+	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (a\nb) gid 4"))(fullScan())
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (a?b) gid 4" || len(r.Admin) != 0 {
 		t.Errorf("differs: %+v", r)
 	}
 	// What the checker's scan says for /proc or the database is not
 	// detailed to the member.
 	for _, code := range []string{checker.CodeGroupsProc, checker.CodeGroupsDB, checker.CodeBudget} {
-		r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, code, "pid 7 (x)"))(context.Background())
+		r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, code, "pid 7 (x)"))(fullScan())
 		if !slices.Equal(r.NotChecked, []string{code}) || r.Detail != "" {
 			t.Errorf("%s: %+v", code, r)
 		}
 	}
 	// Through the administrator check's merge the process reaches the
 	// outcome the connector gets.
-	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (sleep)"))(context.Background())
+	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (sleep)"))(fullScan())
 	out := admincheck.Merge(AdminResult{Result: AdminClear}, r)
 	if out.Result != AdminNotChecked || out.Detail != "pid 7 (sleep)" || !slices.Equal(out.Reasons, []string{checker.CodeGroupsDiffer}) {
 		t.Errorf("%+v", out)
@@ -80,7 +93,7 @@ func TestHelperScanLeavesAdminAndNotCheckedAlone(t *testing.T) {
 	} {
 		var seen scanSeen
 		in.ManagerPID, in.ManagerStart = 5, 6
-		got := withGroupScan(extOf(in), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(context.Background())
+		got := withGroupScan(extOf(in), 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(fullScan())
 		in.ManagerPID, in.ManagerStart = 0, 0
 		if seen.calls != 0 || !slices.Equal(got.Admin, in.Admin) || !slices.Equal(got.NotChecked, in.NotChecked) || got.Detail != in.Detail ||
 			got.ManagerPID != 0 || got.ManagerStart != 0 {
@@ -166,7 +179,7 @@ func TestManagerPIDNeedsTheStartTime(t *testing.T) {
 	if err != nil || start == 0 {
 		t.Fatalf("%d %v", start, err)
 	}
-	ctx := context.Background()
+	ctx := fullScan()
 	if pid, err := managerFrom(self, start)(ctx, 1001); err != nil || pid != self {
 		t.Errorf("a matching start time: %d %v", pid, err)
 	}
@@ -208,11 +221,11 @@ func TestManagerPIDNeedsTheStartTime(t *testing.T) {
 func TestHelperScanComesBeforeThePolicyHold(t *testing.T) {
 	var seen scanSeen
 	clear := extOf(admincheck.ExternalResult{})
-	r := productionExternal(clear, 1001, fakeScan(&seen, "", ""))(context.Background())
+	r := productionExternal(clear, 1001, fakeScan(&seen, "", ""))(fullScan())
 	if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || seen.calls != 1 {
 		t.Errorf("clean: %+v", r)
 	}
-	r = productionExternal(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(context.Background())
+	r = productionExternal(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(fullScan())
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (x)" {
 		t.Errorf("differs: %+v", r)
 	}

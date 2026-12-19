@@ -187,6 +187,10 @@ func TestResultManager(t *testing.T) {
 	if b, _ := r.Marshal(); string(b) != good+`,"manager_pid":812,"manager_start":98765}` {
 		t.Errorf("%s", b)
 	}
+	// The highest pid a manager can have is accepted.
+	if r, err := ParseResult([]byte(good + `,"manager_pid":4194303,"manager_start":98765}`)); err != nil || r.ManagerPID != 4194303 {
+		t.Errorf("the highest pid: %+v %v", r, err)
+	}
 	// With a detail the order is the struct's: detail first.
 	d, err := ParseResult([]byte(good + `,"detail":"pid 7 (sleep)","manager_pid":812,"manager_start":98765}`))
 	if err != nil || d.Detail != "pid 7 (sleep)" || d.ManagerPID != 812 {
