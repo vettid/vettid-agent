@@ -18,6 +18,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 // Input is one of polkit's inputs: a folder or file that polkitd reads.
@@ -39,19 +41,29 @@ func DefaultInputs() Inputs { return InputsUnder("") }
 
 // InputsUnder is DefaultInputs with every path below root (tests).
 func InputsUnder(root string) Inputs {
-	bases := []struct{ label, dir string }{
-		{"etc", "/etc/polkit-1"}, {"run", "/run/polkit-1"},
-		{"usr_local", "/usr/local/share/polkit-1"}, {"usr", "/usr/share/polkit-1"},
-	}
+	labels := []string{"etc", "run", "usr_local", "usr"} // the order of polkitscan.BaseFolders
 	var in Inputs
-	for _, b := range bases {
-		dir := path.Join(root, b.dir)
+	for i, b := range polkitscan.BaseFolders("") {
+		dir := path.Join(root, b)
 		in.Folders = append(in.Folders, dir)
 		for _, n := range []string{"actions", "rules.d", "polkitd.conf"} {
-			in.Inputs = append(in.Inputs, Input{Label: b.label + "." + n, Path: path.Join(dir, n)})
+			in.Inputs = append(in.Inputs, Input{Label: labels[i] + "." + n, Path: path.Join(dir, n)})
 		}
 	}
 	return in
+}
+
+// RulesDirs are the rules.d folders among the inputs: the folders the scan of
+// polkit's rules reads (polkitscan.ScanRules), so what it reads is what the
+// digest covers, content and listing both.
+func (in Inputs) RulesDirs() []string {
+	var out []string
+	for _, i := range in.Inputs {
+		if strings.HasSuffix(i.Label, ".rules.d") {
+			out = append(out, i.Path)
+		}
+	}
+	return out
 }
 
 // maxHops is the longest chain of links the digest follows (§5.2).

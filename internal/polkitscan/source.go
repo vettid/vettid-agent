@@ -47,15 +47,26 @@ type Folder interface {
 // MaxDirEntries bounds the names of one folder.
 const MaxDirEntries = 4096
 
-// DefaultDirs are the folders polkitd reads rules from, under root ("" in
-// production): /etc/polkit-1 and /usr/share/polkit-1 are what polkit's
-// source reads (polkitbackendjsauthority.cpp, rules_dirs), and /run and
-// /usr/local/share are the other two AGENT-LINUX-RUNTIME §2 watches. Reading
-// all four is a superset of what an upstream build loads, so sound.
-func DefaultDirs(root string) []string {
+// BaseFolders are the four base folders polkitd reads from (and that the
+// digest of internal/checker covers), under root ("" in production): the one
+// list both use, in the order polkit reads them. /etc/polkit-1 and
+// /usr/share/polkit-1 are what polkit's source reads
+// (polkitbackendjsauthority.cpp, rules_dirs), and /run and /usr/local/share
+// are the other two AGENT-LINUX-RUNTIME §2 watches. Reading all four is a
+// superset of what an upstream build loads, so sound.
+func BaseFolders(root string) []string {
 	var out []string
 	for _, b := range []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/polkit-1", "/usr/share/polkit-1"} {
-		out = append(out, root+b+"/rules.d")
+		out = append(out, root+b)
+	}
+	return out
+}
+
+// DefaultDirs are the rules.d folders of BaseFolders.
+func DefaultDirs(root string) []string {
+	var out []string
+	for _, b := range BaseFolders(root) {
+		out = append(out, b+"/rules.d")
 	}
 	return out
 }
