@@ -10,7 +10,6 @@ import (
 // The stock rules.d files of Ubuntu 24.04 and Fedora 45 (testdata/stock/SOURCE.md),
 // and what the whitelist alone says of the ones it can't read.
 var stockStrict = map[string]Reason{
-	"fedora-45/cosmic-initial-setup/20-cosmic-initial-setup.rules":              ReasonParse,
 	"fedora-45/gdm/20-gdm.rules":                                                ReasonRegex,
 	"fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules":                ReasonParse,
 	"fedora-45/plasma-setup/plasma-setup-polkit.rules":                          ReasonAlias,
@@ -117,7 +116,7 @@ func TestListedTable(t *testing.T) {
 			t.Errorf("%s: incomplete", e.Name)
 		}
 	}
-	if len(Listed) != 8 {
+	if len(Listed) != 7 {
 		t.Errorf("%d entries", len(Listed))
 	}
 	// one changed byte is no longer listed

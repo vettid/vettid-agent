@@ -10,10 +10,10 @@ load (it must end in `.rules`) is not here: `firewalld`'s
 `10-systemd-logind-root-ignore-inhibitors.rules.example`.
 
 Committed are the files of the four desktop sets of `stock_test.go`, and the
-four that are not in a desktop set but are on the list of `listed.go`
-(Ubuntu arctica-greeter, unity-greeter and polkitd-pkla; Fedora
-cosmic-initial-setup). Each is a test of the whitelist (strict: undecided or
-clear) and of the list (the file is accepted by its sha256). The other
+three that are not in a desktop set but are on the list of `listed.go`
+(Ubuntu arctica-greeter, unity-greeter and polkitd-pkla). Each is a test of the
+whitelist (strict: undecided or clear) and of the list (the file is accepted by
+its sha256). The other
 packages of each distribution that ship a rules file (35 Ubuntu packages in
 all, 41 Fedora packages in all) were measured too, and are not kept.
 
@@ -59,7 +59,6 @@ relicense them. Where a file carries a notice the license is the file's. Where
 it does not, the entry gives the license metadata of the package (the Debian
 copyright file's, or the RPM's License tag) and says so: for a package with
 several licenses the metadata doesn't say which covers the file, and the
-entry then lists them all. Fedora's `cosmic-initial-setup` package's License
 tag is a list of the Rust dependencies' licenses and is not repeated.
 
 | File | Package | License of the file | Basis |
@@ -87,7 +86,6 @@ tag is a list of the Rust dependencies' licenses and is not repeated.
 | fedora-45/PackageKit/org.freedesktop.packagekit.rules | PackageKit 1.4.1-2.fc45 | GPL-2.0-or-later AND LGPL-2.1-or-later AND FSFAP | no notice in the file; the package's license metadata (not tied to this file) |
 | fedora-45/bolt/org.freedesktop.bolt.rules | bolt 0.9.11-2.fc45 | LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
 | fedora-45/brltty/org.a11y.brlapi.rules | brltty 6.9.1-9.fc45 | LGPL-2.0-or-later AND LGPL-2.1-or-later AND GPL-2.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
-| fedora-45/cosmic-initial-setup/20-cosmic-initial-setup.rules | cosmic-initial-setup 1.12.0-2.fc45 | not stated in the file; the repository's LICENSE is GPL-3.0 (version 3, no "or later" in the file); its text is gnome-initial-setup's rule with the names changed | upstream repository pop-os/cosmic-initial-setup, file res/20-cosmic-initial-setup.rules |
 | fedora-45/dnf5daemon-server-polkit/org.rpm.dnf.v0.rules | dnf5daemon-server-polkit 5.4.10.0-1.fc45 | GPL-2.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
 | fedora-45/fedora-third-party/org.fedoraproject.thirdparty.rules | fedora-third-party 0.11-1.fc45 | MIT | no notice in the file; the package's license metadata (not tied to this file) |
 | fedora-45/flatpak/org.freedesktop.Flatpak.rules | flatpak 1.19.0^really1.18.6-1.fc45 | LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
@@ -114,50 +112,49 @@ tag is a list of the Rust dependencies' licenses and is not repeated.
 ## sha256sum of each file
 
 ```
-24aa3870af48cb4168b59e0093df2f6148a015bbf272bc8c79a56b8dfd1058d2 fedora-45/bolt/org.freedesktop.bolt.rules
-f8f1dc555dfc72fd95263e107cd87f44b3d1ce899dbdc0f11b7dfbccaa92a434 fedora-45/brltty/org.a11y.brlapi.rules
-df39cb1a3fd4dd559c7236b5c8b0206dc2d014a64043df6d870060b42f267e61 fedora-45/cosmic-initial-setup/20-cosmic-initial-setup.rules
-50bc559dd1a0aec638d442ac501fa32d2b5e108e2041fb565acd9b12bda5d3f5 fedora-45/dnf5daemon-server-polkit/org.rpm.dnf.v0.rules
-2f35bdf13bd00f25270c10fdab5fae77993acc21642badaf088e10954962b7d5 fedora-45/fedora-third-party/org.fedoraproject.thirdparty.rules
-1bed8cc29dc779cf137d0a050117ea9c394532e0c71cb70ae2a72a34bd497a28 fedora-45/flatpak/org.freedesktop.Flatpak.rules
-304d1a98c5f5aaefb2ad9e31bb503644cbbac5006b8bdc10b0e3fa450bdda12b fedora-45/fwupd/org.freedesktop.fwupd.rules
-9e12a279a21d11c92a41ccd818edcb9b7c89a162984a6e1ca5609b9bbcbbf989 fedora-45/gamemode/gamemode.rules
-134e91ed394511cda9e7aec31d95922cb4cd268314688ecd06fe4c11b1e9ae62 fedora-45/gdm/20-gdm.rules
-392e205d6b993b8e629c35ddd2307ad8460bd41ff893801028c2e530fe816567 fedora-45/geoclue2/org.freedesktop.GeoClue2.rules
-fcb3039801380fe8b8c37244c12204051698f7edf13b51fc25cb60d2cc64de53 fedora-45/gnome-control-center/gnome-control-center.rules
-97fe618c0987ec5fa08367a9ad934e86cd173be4ef05c4f4f7edebe6df566465 fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules
-9d2c94c73e8aad7bb021eb510a4a0a3803256490422cfda66c2e0588f63f575a fedora-45/gnome-remote-desktop/20-gnome-remote-desktop.rules
-3e7c25bb299fde2e652af6e3d445d33e0d88b47b9867410f75559b78ea7c4dbf fedora-45/gvfs/org.gtk.vfs.file-operations.rules
-8c42c743dd285cb86a6872db69c00269f05bab13a5b85906e7c89553e1c759a9 fedora-45/kde-settings/11-fedora-kde-policy.rules
-18ecc523dec42f91c679143043c9b28ef82eac68d1729a21d371c18eb93f2a18 fedora-45/libvirt-daemon-common/50-libvirt.rules
-d1e5b937101b011b02237670cb5d63cfc4ed662274c0b0b9a4b782c057f09584 fedora-45/malcontent/com.endlessm.ParentalControls.rules
-088713232069609bfc9573bbb1d8cb723963064bb6a6957933db72d0765fe31e fedora-45/NetworkManager/org.freedesktop.NetworkManager.rules
-5adff8c575b1b354ffa35425b4767956e3294c66334cfabffc79567e72f413b8 fedora-45/PackageKit/org.freedesktop.packagekit.rules
-04576635bb9f04c663b72170797a8ebe145acb1f08222b0d5f0443ed82e216a6 fedora-45/plasma-setup/plasma-setup-polkit.rules
-43fb533d3b2c548fd43b4f14b9d1f1a76a33db16d6e88299e1aab21859ec7f7d fedora-45/polkit-pkla-compat/49-polkit-pkla-compat.rules
-4192b104907809623aa7ca4c58e1527da19710bae6278abe96f88d9f2d6430e9 fedora-45/polkit/50-default.rules
-c887e7fea560b591305bfb90cd9e1adad6b39db980dae493b77d8f496a785ead fedora-45/sssd-common/sssd-pcsc.rules
-fb2bcf81da84890c74de32b1f4dd6d829058a43bbef9ae7862b92372efe4ddc0 fedora-45/sssd-common/sssd-realmd.rules
-682272c73e766dfb6e1f45cd6e0773d57e96da4073a329c24d42d261907ba52c fedora-45/systemd-networkd/systemd-networkd.rules
-d9a62ab1ec477a4be1657769dfd194c75d1a07a4357e7717aa19ad5c07c3fc26 fedora-45/systemd/empower.rules
-d0462339afb91caaa9585bf275763fd00e868b52932b4a7d4561c34ea7156515 fedora-45/upower/org.freedesktop.upower.rules
-5d740c23d0f2376355b7f9457ca9b803f77fa25e34d4d5235cb55e6058ba248f ubuntu-24.04/arctica-greeter/50-org.Arctica-Project.arctica-greeter.rules
-16da883b6ec384e0018b7e955efef1726e6470c2b4f72bfc23f9aadbec0709ca ubuntu-24.04/bolt/org.freedesktop.bolt.rules
-f8f1dc555dfc72fd95263e107cd87f44b3d1ce899dbdc0f11b7dfbccaa92a434 ubuntu-24.04/brltty/org.a11y.brlapi.rules
-f78e67e4e002dfd135d5bd8cb8d7b66c174d795316a1cd7bf0f3e021b85ee3a0 ubuntu-24.04/fwupd/org.freedesktop.fwupd.rules
-9e12a279a21d11c92a41ccd818edcb9b7c89a162984a6e1ca5609b9bbcbbf989 ubuntu-24.04/gamemode-daemon/gamemode.rules
-392e205d6b993b8e629c35ddd2307ad8460bd41ff893801028c2e530fe816567 ubuntu-24.04/geoclue-2.0/org.freedesktop.GeoClue2.rules
-e8006001eae0c8beefc6aeeed185d28a260d78e6beeceb3560da4707cbca778d ubuntu-24.04/gnome-control-center-data/gnome-control-center.rules
-e8d930c2f4ef56727ab4e64ebe21c98e3ab7aaf3a4079d15ddc6acf324a5a412 ubuntu-24.04/gnome-initial-setup/20-gnome-initial-setup.rules
-559f983aa50bbea8f4927fa96dc06a4e0f781617495339155b2bd4d077ec4607 ubuntu-24.04/gnome-remote-desktop/20-gnome-remote-desktop.rules
-bad48ec3f61a07480c4f52749f3be5757d70d1fa30caa4ada09cbf20304adc1a ubuntu-24.04/gvfs-backends/org.gtk.vfs.file-operations.rules
-c9c419a58f716c4de1f469a362dbb00745c0d35ae3077857b03168bdd9b06ee0 ubuntu-24.04/network-manager/org.freedesktop.NetworkManager.rules
-06c328a41876929d46dfc8c33cfd963ec5b26f0bbe0d0345ea407ba10b6bc9e5 ubuntu-24.04/packagekit/org.freedesktop.packagekit.rules
-67b040fac7c4bd07e050aca9d7645a5714f9170d14cbd9e8fcd79b2e825c556e ubuntu-24.04/policykit-desktop-privileges/com.ubuntu.desktop.rules
-774575a41c374979902e4d775db9b4eae8f34cd65df690cca490f13a68a544c1 ubuntu-24.04/polkitd-pkla/49-polkit-pkla-compat.rules
-543995005caa05d096b9781b27a48e2369ef61e39a8a52234d2d271b6d0a9c1e ubuntu-24.04/polkitd/49-ubuntu-admin.rules
-29f073ed9a8a6996b62f718e2bec962d5c84d311d23bb874830b4f9887eeabbf ubuntu-24.04/polkitd/50-default.rules
-4e59b69d75db5df9e679b9c6abc7dd9712fa8216cb5c0589a991e70c8ee4f0bf ubuntu-24.04/sssd-common/sssd-pcsc.rules
-f199e386a9297858331b00df07ed0b0ee5fcf4bea67f6c0bccc8a92b7e310bbd ubuntu-24.04/systemd/systemd-networkd.rules
-c2f31790da082bd2afc09206a0785ac92fa18437b59476909828fa9c9f9f9a7b ubuntu-24.04/unity-greeter/01-unity-greeter.rules
+24aa3870af48cb4168b59e0093df2f6148a015bbf272bc8c79a56b8dfd1058d2 testdata/stock/fedora-45/bolt/org.freedesktop.bolt.rules
+f8f1dc555dfc72fd95263e107cd87f44b3d1ce899dbdc0f11b7dfbccaa92a434 testdata/stock/fedora-45/brltty/org.a11y.brlapi.rules
+50bc559dd1a0aec638d442ac501fa32d2b5e108e2041fb565acd9b12bda5d3f5 testdata/stock/fedora-45/dnf5daemon-server-polkit/org.rpm.dnf.v0.rules
+2f35bdf13bd00f25270c10fdab5fae77993acc21642badaf088e10954962b7d5 testdata/stock/fedora-45/fedora-third-party/org.fedoraproject.thirdparty.rules
+1bed8cc29dc779cf137d0a050117ea9c394532e0c71cb70ae2a72a34bd497a28 testdata/stock/fedora-45/flatpak/org.freedesktop.Flatpak.rules
+304d1a98c5f5aaefb2ad9e31bb503644cbbac5006b8bdc10b0e3fa450bdda12b testdata/stock/fedora-45/fwupd/org.freedesktop.fwupd.rules
+9e12a279a21d11c92a41ccd818edcb9b7c89a162984a6e1ca5609b9bbcbbf989 testdata/stock/fedora-45/gamemode/gamemode.rules
+134e91ed394511cda9e7aec31d95922cb4cd268314688ecd06fe4c11b1e9ae62 testdata/stock/fedora-45/gdm/20-gdm.rules
+392e205d6b993b8e629c35ddd2307ad8460bd41ff893801028c2e530fe816567 testdata/stock/fedora-45/geoclue2/org.freedesktop.GeoClue2.rules
+fcb3039801380fe8b8c37244c12204051698f7edf13b51fc25cb60d2cc64de53 testdata/stock/fedora-45/gnome-control-center/gnome-control-center.rules
+97fe618c0987ec5fa08367a9ad934e86cd173be4ef05c4f4f7edebe6df566465 testdata/stock/fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules
+9d2c94c73e8aad7bb021eb510a4a0a3803256490422cfda66c2e0588f63f575a testdata/stock/fedora-45/gnome-remote-desktop/20-gnome-remote-desktop.rules
+3e7c25bb299fde2e652af6e3d445d33e0d88b47b9867410f75559b78ea7c4dbf testdata/stock/fedora-45/gvfs/org.gtk.vfs.file-operations.rules
+8c42c743dd285cb86a6872db69c00269f05bab13a5b85906e7c89553e1c759a9 testdata/stock/fedora-45/kde-settings/11-fedora-kde-policy.rules
+18ecc523dec42f91c679143043c9b28ef82eac68d1729a21d371c18eb93f2a18 testdata/stock/fedora-45/libvirt-daemon-common/50-libvirt.rules
+d1e5b937101b011b02237670cb5d63cfc4ed662274c0b0b9a4b782c057f09584 testdata/stock/fedora-45/malcontent/com.endlessm.ParentalControls.rules
+088713232069609bfc9573bbb1d8cb723963064bb6a6957933db72d0765fe31e testdata/stock/fedora-45/NetworkManager/org.freedesktop.NetworkManager.rules
+5adff8c575b1b354ffa35425b4767956e3294c66334cfabffc79567e72f413b8 testdata/stock/fedora-45/PackageKit/org.freedesktop.packagekit.rules
+04576635bb9f04c663b72170797a8ebe145acb1f08222b0d5f0443ed82e216a6 testdata/stock/fedora-45/plasma-setup/plasma-setup-polkit.rules
+43fb533d3b2c548fd43b4f14b9d1f1a76a33db16d6e88299e1aab21859ec7f7d testdata/stock/fedora-45/polkit-pkla-compat/49-polkit-pkla-compat.rules
+4192b104907809623aa7ca4c58e1527da19710bae6278abe96f88d9f2d6430e9 testdata/stock/fedora-45/polkit/50-default.rules
+c887e7fea560b591305bfb90cd9e1adad6b39db980dae493b77d8f496a785ead testdata/stock/fedora-45/sssd-common/sssd-pcsc.rules
+fb2bcf81da84890c74de32b1f4dd6d829058a43bbef9ae7862b92372efe4ddc0 testdata/stock/fedora-45/sssd-common/sssd-realmd.rules
+682272c73e766dfb6e1f45cd6e0773d57e96da4073a329c24d42d261907ba52c testdata/stock/fedora-45/systemd-networkd/systemd-networkd.rules
+d9a62ab1ec477a4be1657769dfd194c75d1a07a4357e7717aa19ad5c07c3fc26 testdata/stock/fedora-45/systemd/empower.rules
+d0462339afb91caaa9585bf275763fd00e868b52932b4a7d4561c34ea7156515 testdata/stock/fedora-45/upower/org.freedesktop.upower.rules
+5d740c23d0f2376355b7f9457ca9b803f77fa25e34d4d5235cb55e6058ba248f testdata/stock/ubuntu-24.04/arctica-greeter/50-org.Arctica-Project.arctica-greeter.rules
+16da883b6ec384e0018b7e955efef1726e6470c2b4f72bfc23f9aadbec0709ca testdata/stock/ubuntu-24.04/bolt/org.freedesktop.bolt.rules
+f8f1dc555dfc72fd95263e107cd87f44b3d1ce899dbdc0f11b7dfbccaa92a434 testdata/stock/ubuntu-24.04/brltty/org.a11y.brlapi.rules
+f78e67e4e002dfd135d5bd8cb8d7b66c174d795316a1cd7bf0f3e021b85ee3a0 testdata/stock/ubuntu-24.04/fwupd/org.freedesktop.fwupd.rules
+9e12a279a21d11c92a41ccd818edcb9b7c89a162984a6e1ca5609b9bbcbbf989 testdata/stock/ubuntu-24.04/gamemode-daemon/gamemode.rules
+392e205d6b993b8e629c35ddd2307ad8460bd41ff893801028c2e530fe816567 testdata/stock/ubuntu-24.04/geoclue-2.0/org.freedesktop.GeoClue2.rules
+e8006001eae0c8beefc6aeeed185d28a260d78e6beeceb3560da4707cbca778d testdata/stock/ubuntu-24.04/gnome-control-center-data/gnome-control-center.rules
+e8d930c2f4ef56727ab4e64ebe21c98e3ab7aaf3a4079d15ddc6acf324a5a412 testdata/stock/ubuntu-24.04/gnome-initial-setup/20-gnome-initial-setup.rules
+559f983aa50bbea8f4927fa96dc06a4e0f781617495339155b2bd4d077ec4607 testdata/stock/ubuntu-24.04/gnome-remote-desktop/20-gnome-remote-desktop.rules
+bad48ec3f61a07480c4f52749f3be5757d70d1fa30caa4ada09cbf20304adc1a testdata/stock/ubuntu-24.04/gvfs-backends/org.gtk.vfs.file-operations.rules
+c9c419a58f716c4de1f469a362dbb00745c0d35ae3077857b03168bdd9b06ee0 testdata/stock/ubuntu-24.04/network-manager/org.freedesktop.NetworkManager.rules
+06c328a41876929d46dfc8c33cfd963ec5b26f0bbe0d0345ea407ba10b6bc9e5 testdata/stock/ubuntu-24.04/packagekit/org.freedesktop.packagekit.rules
+67b040fac7c4bd07e050aca9d7645a5714f9170d14cbd9e8fcd79b2e825c556e testdata/stock/ubuntu-24.04/policykit-desktop-privileges/com.ubuntu.desktop.rules
+774575a41c374979902e4d775db9b4eae8f34cd65df690cca490f13a68a544c1 testdata/stock/ubuntu-24.04/polkitd-pkla/49-polkit-pkla-compat.rules
+543995005caa05d096b9781b27a48e2369ef61e39a8a52234d2d271b6d0a9c1e testdata/stock/ubuntu-24.04/polkitd/49-ubuntu-admin.rules
+29f073ed9a8a6996b62f718e2bec962d5c84d311d23bb874830b4f9887eeabbf testdata/stock/ubuntu-24.04/polkitd/50-default.rules
+4e59b69d75db5df9e679b9c6abc7dd9712fa8216cb5c0589a991e70c8ee4f0bf testdata/stock/ubuntu-24.04/sssd-common/sssd-pcsc.rules
+f199e386a9297858331b00df07ed0b0ee5fcf4bea67f6c0bccc8a92b7e310bbd testdata/stock/ubuntu-24.04/systemd/systemd-networkd.rules
+c2f31790da082bd2afc09206a0785ac92fa18437b59476909828fa9c9f9f9a7b testdata/stock/ubuntu-24.04/unity-greeter/01-unity-greeter.rules
 ```

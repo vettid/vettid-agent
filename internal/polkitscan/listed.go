@@ -42,7 +42,6 @@ var Listed = []ListedEntry{
 	{"fedora-45/plasma-setup", "plasma-setup", "6.8.4-2.fc45", "/usr/share/polkit-1/rules.d/plasma-setup-polkit.rules", "04576635bb9f04c663b72170797a8ebe145acb1f08222b0d5f0443ed82e216a6"},
 	{"fedora-45/upower", "upower", "1.91.6-1.fc45", "/usr/share/polkit-1/rules.d/org.freedesktop.upower.rules", "d0462339afb91caaa9585bf275763fd00e868b52932b4a7d4561c34ea7156515"},
 	{"fedora-45/polkit-pkla-compat", "polkit-pkla-compat", "0.1-33.fc45", "/etc/polkit-1/rules.d/49-polkit-pkla-compat.rules", "43fb533d3b2c548fd43b4f14b9d1f1a76a33db16d6e88299e1aab21859ec7f7d"},
-	{"fedora-45/cosmic-initial-setup", "cosmic-initial-setup", "1.12.0-2.fc45", "/usr/share/polkit-1/rules.d/20-cosmic-initial-setup.rules", "df39cb1a3fd4dd559c7236b5c8b0206dc2d014a64043df6d870060b42f267e61"},
 	{"ubuntu-24.04/arctica-greeter", "arctica-greeter", "0.99.5.0-3ubuntu2", "/usr/share/polkit-1/rules.d/50-org.Arctica-Project.arctica-greeter.rules", "5d740c23d0f2376355b7f9457ca9b803f77fa25e34d4d5235cb55e6058ba248f"},
 	{"ubuntu-24.04/unity-greeter", "unity-greeter", "24.04.1-0ubuntu1", "/usr/share/polkit-1/rules.d/01-unity-greeter.rules", "c2f31790da082bd2afc09206a0785ac92fa18437b59476909828fa9c9f9f9a7b"},
 	{"ubuntu-24.04/gnome-initial-setup", "gnome-initial-setup", "46.3-1ubuntu3~24.04.2", "/usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules", "e8d930c2f4ef56727ab4e64ebe21c98e3ab7aaf3a4079d15ddc6acf324a5a412"},
