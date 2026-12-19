@@ -51,6 +51,10 @@ func TestRunSendsAndParses(t *testing.T) {
 	if len(copies) != 1 {
 		t.Fatalf("%d copies", len(copies))
 	}
+	// The value carries its request's id.
+	if out.RequestID == "" || out.RequestID != copies[0].id {
+		t.Errorf("the value's request id %q, sent %q", out.RequestID, copies[0].id)
+	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(copies[0].body), &m); err != nil {
 		t.Fatal(err)

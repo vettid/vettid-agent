@@ -430,6 +430,9 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		defer end()
 		done := make(chan struct{})
 		if h.MemberAdmin != nil && h.MemberAdmin() {
+			// No run of the member's goes on, nor is kept, once the member
+			// is found to be an administrator (chosen; not in the spec).
+			h.dropCurrentLink()
 			_ = c.refuse(channel.ErrMemberIsAdmin)
 			return
 		}
@@ -442,6 +445,7 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		// read and the claim is seen here, or its end reaches this session.
 		if h.MemberAdmin != nil && h.MemberAdmin() {
 			h.releaseSession(done)
+			h.dropCurrentLink()
 			_ = c.refuse(channel.ErrMemberIsAdmin)
 			return
 		}

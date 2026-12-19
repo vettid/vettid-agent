@@ -351,6 +351,7 @@ func (r *Result) Wipe() {
 type Outcome struct {
 	Result *Result
 	// Pending: no answer yet; check again with Status(RequestID).
+	// RequestID is also set with a run's Result (Client.Run).
 	Pending   bool
 	RequestID string
 	// Waiting: the vault holds the request for the member's approval.

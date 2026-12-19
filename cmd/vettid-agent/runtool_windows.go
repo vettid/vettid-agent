@@ -48,7 +48,7 @@ import (
 // release workflow's draft job and by scripts/sign-release) refuses a
 // tag whose Windows build does not compile it as a constant that is
 // true.
-const runsStartAfterApproval = false
+const runsStartAfterApproval = true
 
 // runAsker is the request client's run (request.Client.Run).
 type runAsker interface {
@@ -108,7 +108,7 @@ const (
 	TextSlotOutOfUse    = "No program can run now: the connector's run slots were not cleaned up after their last runs and stay out of use. Tell your administrator; `vettid-agent status` says which."
 	TextRunCwdLater     = "This version of the connector cannot run a program in a folder you choose yet. Leave out cwd: the program then runs in a folder of its own."
 	TextRunValue        = "The secret's value is empty, or holds characters that can't be passed this way, so nothing was run."
-	TextRunStopped      = "The program was stopped before it finished: the connector's service stopped, or this call ended. Its output is not shown."
+	TextRunStopped      = "The program was stopped before it finished: the connector's service stopped. Its output is not shown."
 	TextRunUnconfirmed  = "The program started, but VettID could not confirm how its run ended, so its output is not shown. Tell your administrator; `vettid-agent status` says more."
 )
 
@@ -182,8 +182,59 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 		out.Result.Wipe()
 		ref.release()
 		return nil, request.ErrRunLate
+	case out.RequestID == "":
+		// No id to keep it under: the run is the call's (the request
+		// client gives every run's value one).
+		return ref.start(ctx, out.Result)
 	}
-	return ref.start(ctx, out.Result)
+	return t.startKept(ctx, out.RequestID, ref, out.Result)
+}
+
+// startKept starts a run whose value came within its call as a referred
+// run is started: under the service's context, and kept under id for
+// its caller (AGENT-SEPARATE-ACCOUNT §5: runs started for a stub go on
+// when it leaves). The call waits for its answer: given within the
+// call, it is not kept; if the call ends first, the run goes on, its
+// answer kept for leash.check_status, and the call answers pending with
+// the run's state (chosen; not in the spec).
+func (t *toolRuns) startKept(ctx context.Context, id string, r *referred, res *request.Result) (*mcp.RunOutcome, error) {
+	r.mu.Lock()
+	r.starting = true
+	r.finished = make(chan struct{})
+	r.mu.Unlock()
+	if !t.keep(id, r, false) {
+		res.Wipe()
+		return nil, request.ErrStopped
+	}
+	go func() {
+		a, err := r.start(t.bg, res)
+		r.finish(a, err)
+	}()
+	select {
+	case <-r.finished:
+		o, err := r.outcome(id)
+		t.drop(id, r)
+		return o, err
+	case <-ctx.Done():
+		return r.outcome(id)
+	}
+}
+
+// drop removes a kept run whose answer was given within its call, and
+// zeroes the kept copy.
+func (t *toolRuns) drop(id string, r *referred) {
+	t.mu.Lock()
+	emptied := false
+	if t.kept[id] == r {
+		delete(t.kept, id)
+		emptied = len(t.kept) == 0
+	}
+	onEmpty := t.onEmpty
+	t.mu.Unlock()
+	r.wipe()
+	if emptied && onEmpty != nil {
+		onEmpty()
+	}
 }
 
 // referred is one run from its reservation on: in the call, or, once
@@ -212,6 +263,7 @@ type referred struct {
 	starting bool // its value came after the call; the start is not confirmed yet
 	running  bool // launch confirmed the program's start
 	done     bool
+	finished chan struct{} // if set, closed once done (startKept)
 	answer   *mcp.RunOutcome
 	err      error
 	expiry   *time.Timer // drops the kept answer (expireLater)
@@ -375,6 +427,9 @@ func (r *referred) late(res *request.Result, rerr *request.Error) {
 func (r *referred) finish(a *mcp.RunOutcome, err error) {
 	r.mu.Lock()
 	r.starting, r.running, r.done, r.answer, r.err = false, false, true, a, err
+	if r.finished != nil {
+		close(r.finished)
+	}
 	r.mu.Unlock()
 	if !r.t.expireLater(r) {
 		r.wipe()
@@ -434,10 +489,11 @@ func (t *toolRuns) ended() bool {
 	return t.closed
 }
 
-// keep records a run whose call returned before the vault's answer, for
-// Status, to its caller only; once the link has closed, the run is given
-// back instead.
-func (t *toolRuns) keep(id string, r *referred, waiting bool) {
+// keep records a run whose call returned before the vault's answer (or
+// that may outlive its call, startKept), for Status, to its caller
+// only; once the link has closed, the run is given back instead, and
+// keep reports false.
+func (t *toolRuns) keep(id string, r *referred, waiting bool) bool {
 	r.mu.Lock()
 	if !r.starting && !r.running && !r.done {
 		r.waiting = waiting
@@ -448,13 +504,14 @@ func (t *toolRuns) keep(id string, r *referred, waiting bool) {
 		t.mu.Unlock()
 		r.release()
 		r.wipe() // an answer that already came is not kept either
-		return
+		return false
 	}
 	if t.kept == nil {
 		t.kept = make(map[string]*referred)
 	}
 	t.kept[id] = r
 	t.mu.Unlock()
+	return true
 }
 
 // expireLater drops r's entry keepFor from now, zeroing its answer;

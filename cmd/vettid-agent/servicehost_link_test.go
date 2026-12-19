@@ -645,3 +645,21 @@ func TestHostLinkLateWatcherLeavesReplacement(t *testing.T) {
 		t.Fatalf("the replacement link's runs closed %d times", closed)
 	}
 }
+
+// TestHostLinkClosedForAdminMember: a member found to be an
+// administrator when a stub comes is refused, and the kept link closes
+// with it: no run of theirs goes on.
+func TestHostLinkClosedForAdminMember(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	lh.h.MemberAdmin = func() bool { return true }
+	fc := lh.connect(t, channel.OpMCP)
+	if a := fc.waitAnswer(t); a != channel.ErrMemberIsAdmin.Error() {
+		t.Fatalf("the stub: %s, want member_is_admin", a)
+	}
+	waitLink(t, "the kept link outlived the administrator check", func() bool { return lh.current() == nil })
+	_, runs := lh.links()
+	if closed, _ := runs[0].state(); closed != 1 {
+		t.Fatalf("runs closed %d times", closed)
+	}
+}

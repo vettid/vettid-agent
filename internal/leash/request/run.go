@@ -210,7 +210,15 @@ func (c *Client) Run(ctx context.Context, r RunRequest) (*Outcome, error) {
 	if err != nil {
 		return nil, badInput("the request could not be encoded")
 	}
-	return c.do(ctx, &entry{op: OpRun, itemID: r.ItemID, fieldID: r.FieldID, body: body, late: r.Late})
+	e := &entry{op: OpRun, itemID: r.ItemID, fieldID: r.FieldID, body: body, late: r.Late}
+	out, err := c.do(ctx, e)
+	if out != nil && out.Result != nil {
+		// A run's value carries its request's id too: a run started with
+		// it may outlive the call, and its answer is then asked for under
+		// that id (chosen; not in the spec).
+		out.RequestID = e.id
+	}
+	return out, err
 }
 
 // RunValue is item.run's answer: the field's value, decoded from its JSON

@@ -44,6 +44,8 @@ type fakeSlotOps struct {
 	// gate, if set, holds launch twice: before the start is confirmed
 	// (OnStart), and after it.
 	gate chan struct{}
+	// launchCtx is the context launch was given.
+	launchCtx context.Context
 }
 
 // add records a call.
@@ -80,8 +82,11 @@ func (f *fakeSlotOps) armRun(_ holder, _ reservedRun, args []string, env []runs.
 	return preparedRun{}, o, f.armOK
 }
 
-func (f *fakeSlotOps) launch(_ context.Context, _ holder, _ preparedRun, timeout time.Duration, fl runFiles, o runOutcome) runOutcome {
+func (f *fakeSlotOps) launch(ctx context.Context, _ holder, _ preparedRun, timeout time.Duration, fl runFiles, o runOutcome) runOutcome {
 	f.add("launch " + timeout.String())
+	f.mu.Lock()
+	f.launchCtx = ctx
+	f.mu.Unlock()
 	if fl.Redact.Empty() {
 		f.add("no redaction")
 	}
@@ -118,7 +123,7 @@ func (a *fakeAsker) Run(ctx context.Context, r request.RunRequest) (*request.Out
 func valueAnswer(a *fakeAsker, v string) func(context.Context) (*request.Outcome, error) {
 	return func(context.Context) (*request.Outcome, error) {
 		a.value = []byte(v)
-		return &request.Outcome{Result: &request.Result{Op: request.OpRun,
+		return &request.Outcome{RequestID: testRunID, Result: &request.Result{Op: request.OpRun,
 			Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: a.value}}}, nil
 	}
 }
@@ -782,3 +787,75 @@ const testMemberSID = "S-1-5-21-1000000001-1000000002-1000000003-1001"
 
 // memberCtx is a context of a call from testMemberSID's stub.
 func memberCtx() context.Context { return withCaller(context.Background(), testMemberSID) }
+
+// TestToolRunOutlivesItsCall: a run whose value came within its call runs
+// under the service's context, not the call's: when the call ends while
+// the run goes on, the call answers pending (running) under the run's
+// request id, and the run's answer is kept for its caller.
+func TestToolRunOutlivesItsCall(t *testing.T) {
+	gate := make(chan struct{})
+	f := &fakeSlotOps{reserveOK: true, armOK: true, gate: gate,
+		launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+	a := &fakeAsker{}
+	a.answer = valueAnswer(a, "S3cret")
+	tr := newTestToolRuns(f, a)
+	ctx, cancel := context.WithCancel(memberCtx())
+	type ret struct {
+		o   *mcp.RunOutcome
+		err error
+	}
+	got := make(chan ret, 1)
+	go func() {
+		o, err := tr.Run(ctx, call("env", "TOKEN"))
+		got <- ret{o, err}
+	}()
+	gate <- struct{}{} // the start is confirmed
+	waitCalls(t, f, []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"})
+	cancel()
+	var r ret
+	select {
+	case r = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call did not end with its context")
+	}
+	if r.err != nil || r.o == nil || r.o.Pending == nil || r.o.Pending.RequestID != testRunID {
+		t.Fatalf("the call's answer: %+v %v", r.o, r.err)
+	}
+	f.mu.Lock()
+	lctx := f.launchCtx
+	f.mu.Unlock()
+	if lctx == nil || lctx.Err() != nil {
+		t.Fatal("the run's context ended with its call")
+	}
+	if tr.Kept() != 1 {
+		t.Fatalf("kept %d, want 1", tr.Kept())
+	}
+	gate <- struct{}{} // the run ends
+	o, known, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
+	if !known || err != nil || o == nil || o.Answer == nil || string(o.Answer.Stdout) != "ok" {
+		t.Fatalf("Status: %+v %v %v", o, known, err)
+	}
+	if _, known, _ := tr.Status(withCaller(context.Background(), "S-1-5-21-1000000001-1000000002-1000000003-1002"), testRunID); known {
+		t.Error("another caller read the run")
+	}
+}
+
+// TestToolRunAnsweredInItsCall: a run that ends within its call is
+// answered there and not kept: its answer is the call's, intact.
+func TestToolRunAnsweredInItsCall(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true,
+		launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+	a := &fakeAsker{}
+	a.answer = valueAnswer(a, "S3cret")
+	tr := newTestToolRuns(f, a)
+	o, err := tr.Run(memberCtx(), call("env", "TOKEN"))
+	if err != nil || o == nil || o.Answer == nil || string(o.Answer.Stdout) != "ok" {
+		t.Fatalf("Run: %+v %v", o, err)
+	}
+	if n := tr.Kept(); n != 0 {
+		t.Errorf("kept %d after an answer given in its call", n)
+	}
+	if _, known, _ := tr.Status(memberCtx(), testRunID); known {
+		t.Error("the run is still kept")
+	}
+}
