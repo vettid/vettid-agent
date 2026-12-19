@@ -206,6 +206,9 @@ func readVarlinkFileAt(p string, uid uint32, walk bool) (VarlinkFile, VarlinkSta
 // the second are what the hidden paths are replaced with). The install part
 // calls it with VarlinkSystemd; the root tests build their files with it.
 //
+// A socket whose name is not valid UTF-8 is an error too: JSON would change
+// the name, and the file would list another socket than the one judged.
+//
 // A folder that was not seen whole (a bound passed, a folder that can't be
 // read) is an error: a list made from part of it would be published as
 // complete.

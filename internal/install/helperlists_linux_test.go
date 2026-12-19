@@ -290,23 +290,18 @@ func TestWriteHelperListsReportsReplacedLinks(t *testing.T) {
 	}
 }
 
-// The unit's list comes from the bytes written, not from the judged value: a
-// path that is not UTF-8 (the real judging refuses one) is the same in the
-// file and the unit, and a unit is never made from such a path itself.
-func TestWriteHelperListsUnitMatchesTheFile(t *testing.T) {
+// A judging whose lists JSON would change (a path that is not UTF-8, from a
+// judge that doesn't refuse it) is refused with nothing written, so the unit
+// and the file can't name different paths; a unit is never made from such a
+// path either.
+func TestWriteHelperListsRefusesListsJSONChanges(t *testing.T) {
 	h := newListsHost(t, "work")
 	f := runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a\xffb", Reason: runhelper.VarlinkReasonInterface}}}
-	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(f)); err != nil {
-		t.Fatal(err)
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(f)); err == nil {
+		t.Error("no error")
 	}
-	b, _ := os.ReadFile(h.VarlinkFilePath("work"))
-	pf, err := runhelper.ParseVarlinkFile(b)
-	if err != nil || len(pf.Hidden) != 1 {
-		t.Fatalf("%s: %v", b, err)
-	}
-	u, _ := os.ReadFile(h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work"))))
-	if !strings.Contains(string(u), "\nInaccessiblePaths=-"+pf.Hidden[0].Path+"\n") || strings.Contains(string(u), "\xff") {
-		t.Errorf("the unit does not name the file's path %q:\n%s", pf.Hidden[0].Path, u)
+	if got := h.files(t); len(got) != 0 || len(*h.ran) != 0 {
+		t.Errorf("written: %v %v", got, *h.ran)
 	}
 	if _, err := RunHelperServiceText("work", HelperOptions{HiddenSockets: []string{"/run/systemd/a\xffb"}}); err == nil {
 		t.Error("a unit was made with a path that is not UTF-8")

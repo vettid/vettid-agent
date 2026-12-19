@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -34,8 +35,10 @@ type JudgeFunc func() (runhelper.VarlinkFile, error)
 // of its start.
 //
 // It writes nothing, and gives an error, when the sockets could not all be
-// judged (a walk that is not whole), when the file would not be one the helper
-// accepts, or when a hidden socket's path can't be written into a unit: a
+// judged (a walk that is not whole, or a socket name that is not valid UTF-8),
+// when the file would not be one the helper accepts or would say other than
+// what was judged, or when a hidden socket's path can't be written into a
+// unit: a
 // list made from part of the folder, or one that leaves a socket out, would
 // be taken for the whole. opt.HiddenSockets is replaced by the judged ones.
 // The configuration folder must be there already, as a folder and not a link;
@@ -77,6 +80,11 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (rep
 	if err != nil {
 		return nil, fmt.Errorf("the judged lists are not a varlink.json the helper accepts: %w", err)
 	}
+	// What the helper will read is what was judged: a path JSON changed (one
+	// that is not UTF-8, from a judging that doesn't refuse it) is an error.
+	if !sameLists(vf, pf) {
+		return nil, errors.New("the judged lists are not what varlink.json says: a socket name is not valid UTF-8")
+	}
 	opt.HiddenSockets = nil
 	for _, s := range pf.Hidden {
 		opt.HiddenSockets = append(opt.HiddenSockets, s.Path)
@@ -102,6 +110,20 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (rep
 		}
 	}
 	return replaced, h.run("systemctl", "daemon-reload")
+}
+
+// sameLists says whether the file as parsed has the lists as judged (a list
+// that is nil and one that is empty are the same).
+func sameLists(a, b runhelper.VarlinkFile) bool {
+	if a.V != b.V || len(a.Kept) != len(b.Kept) || len(a.Hidden) != len(b.Hidden) {
+		return false
+	}
+	for i := range a.Kept {
+		if a.Kept[i].Path != b.Kept[i].Path || !slices.Equal(a.Kept[i].Interfaces, b.Kept[i].Interfaces) {
+			return false
+		}
+	}
+	return slices.Equal(a.Hidden, b.Hidden)
 }
 
 // VarlinkFilePath is where WriteHelperLists puts the file, under h's root.
