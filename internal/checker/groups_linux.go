@@ -619,8 +619,8 @@ func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string,
 	}
 	if st.hasRootUid() {
 		// A thread with a uid of root's among its four passes only if its
-		// Groups line is exactly the member's database set or root's and its
-		// Gid values are in the two sets together (see rootThreadOK),
+		// Groups line is exactly the member's database set or root's, with
+		// Gid values as rootThreadOK allows,
 		// whatever its user namespace; no subset is accepted and the
 		// "(sd-pam)" exemption does not apply (chosen; not in the spec).
 		if ok, gid := sc.rootThreadOK(st); !ok {
@@ -749,25 +749,31 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 }
 
 // rootThreadOK judges a thread with a uid of root's among its four: its
-// Groups line must be exactly the member's database set or exactly root's,
-// and each of the four Gid values may be any gid of the two sets together.
-// The Gid values are free within the union because su ("su -" to root) calls
-// initgroups for the target before it forks its waiting parent, and only the
-// child changes the gids: the parent holds the member's primary gid in all
-// four Gid fields and root's groups (chosen; not in the spec). When it
-// refuses, it names the gid at fault, if there is one.
+// Groups line must be exactly the member's database set or exactly root's.
+// With the member's groups each of the four Gid values must be in the
+// member's set; with root's groups each may be in either set, because su
+// ("su -" to root) calls initgroups for the target before it forks its
+// waiting parent, and only the child changes the gids: the parent holds the
+// member's primary gid in all four Gid fields and root's groups (chosen; not
+// in the spec). When it refuses, it names the gid at fault, if there is one.
 func (sc *scanState) rootThreadOK(st Status) (bool, string) {
-	for _, v := range st.Gids {
-		if !sc.want[v] && !sc.rootWant[v] {
-			return false, strconv.FormatUint(uint64(v), 10)
-		}
-	}
 	groups := map[uint32]bool{}
 	for _, v := range st.Groups {
 		groups[v] = true
 	}
-	if sameSet(groups, sc.want) || sameSet(groups, sc.rootWant) {
+	gidsIn := func(ok func(uint32) bool) (bool, string) {
+		for _, v := range st.Gids {
+			if !ok(v) {
+				return false, strconv.FormatUint(uint64(v), 10)
+			}
+		}
 		return true, ""
+	}
+	switch {
+	case sameSet(groups, sc.want):
+		return gidsIn(func(v uint32) bool { return sc.want[v] })
+	case sameSet(groups, sc.rootWant):
+		return gidsIn(func(v uint32) bool { return sc.want[v] || sc.rootWant[v] })
 	}
 	// The smallest group held that is in neither set; none when every
 	// group held is in one of them (a mix, or a set short of a group), as
@@ -971,7 +977,7 @@ type Status struct {
 // and a retry clears it (chosen; not in the spec). The same goes for sudo
 // (PERM_RUNAS) and su for an instant: they pass through the member's Gid with
 // the target's Groups. When the target is root that is rootThreadOK's shape
-// (the Gid values may be any of the two sets together) and is not refused;
+// (root's groups, the Gid values in either set) and is not refused;
 // when the target is another account it is a momentary refusal that a retry
 // clears (chosen; not in the spec).
 func (s Status) IsMember(uid uint32) bool {

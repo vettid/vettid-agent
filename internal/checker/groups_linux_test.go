@@ -628,7 +628,9 @@ func TestScanRootUidThreads(t *testing.T) {
 		"a group more than root's set":                                           {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4"), db, CodeGroupsDiffer},
 		"a mix of the two sets":                                                  {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4 27 1000"), db, CodeGroupsDiffer},
 		"root's groups with the member's gid (su - to root, its waiting parent)": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "0 5"), db, ""},
-		"the member's groups with gid 0":                                         {root("1000\t0\t0\t0", "0\t0\t0\t0", "1000 4 27"), db, ""},
+		"the member's groups with gid 0":                                         {root("1000\t0\t0\t0", "0\t0\t0\t0", "1000 4 27"), db, CodeGroupsDiffer},
+		"the member's groups, one Gid field root's":                              {root("1000\t0\t0\t0", "1000\t1000\t5\t1000", "1000 4 27"), db, CodeGroupsDiffer},
+		"the member's groups, Gid fields all in the member's set":                {root("1000\t0\t0\t0", "1000\t4\t27\t1000", "1000 4 27"), db, ""},
 		"Gid fields in the union, one from each set":                             {root("1000\t0\t0\t0", "1000\t0\t5\t4", "0 5"), db, ""},
 		"root's set cannot be read: the scan is an error, as for the member's": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), func(u uint32) (uint32, []uint32, error) {
 			if u == 0 {
@@ -704,6 +706,7 @@ func TestScanRootUidThreadDetail(t *testing.T) {
 		"a foreign gid in the real Gid field only":      {root("999\t1000\t1000\t1000", "1000 4 27"), "pid 10 (a) gid 999"},
 		"a foreign gid in the effective Gid field only": {root("1000\t999\t1000\t1000", "1000 4 27"), "pid 10 (a) gid 999"},
 		"root's gid in the Gid fields, a foreign group": {root("0\t0\t0\t0", "0 5 99"), "pid 10 (a) gid 99"},
+		"the member's groups with gid 0 names gid 0":    {root("0\t0\t0\t0", "1000 4 27"), "pid 10 (a) gid 0"},
 		"a mix of the two sets names no gid":            {root("0\t0\t0\t0", "0 5 4"), "pid 10 (a)"},
 		"a set short of a group names no gid":           {root("0\t0\t0\t0", "0"), "pid 10 (a)"},
 	} {
