@@ -435,8 +435,8 @@ func (t *toolRuns) ended() bool {
 }
 
 // keep records a run whose call returned before the vault's answer, for
-// Status, in this session only; once the session has ended, the run is
-// given back instead.
+// Status, to its caller only; once the link has closed, the run is given
+// back instead.
 func (t *toolRuns) keep(id string, r *referred, waiting bool) {
 	r.mu.Lock()
 	if !r.starting && !r.running && !r.done {
@@ -490,8 +490,10 @@ func (t *toolRuns) expireLater(r *referred) bool {
 // Status is mcp.Runs' Status: a run kept for leash.check_status. Only
 // the caller whose call asked reads it, by its token user compared
 // exactly (callerOf; a caller with none reads nothing): a request id is
-// not a capability. To any other caller the run is not known. The runs
-// are the pairing's: a forget or a new pairing closes them.
+// not a capability. To any other caller the run is not known, and the
+// request client, which gives no run's status (request.Options
+// RunsApart), answers it as an id it does not know. The runs are the
+// pairing's: a forget or a new pairing closes them.
 func (t *toolRuns) Status(ctx context.Context, id string) (*mcp.RunOutcome, bool, error) {
 	caller := callerOf(ctx)
 	t.mu.Lock()

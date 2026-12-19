@@ -14,6 +14,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
+	"github.com/vettid/vettid-agent/internal/pairing/pairtest"
 	"github.com/vettid/vettid-agent/internal/state"
 )
 
@@ -25,6 +26,10 @@ type keptRuns struct {
 	onEmpty func()
 	closed  int
 	callers []string // callerOf of each Status
+	// reqs is the link's request client; gate, if set, holds Close until
+	// it is closed.
+	reqs *request.Client
+	gate chan struct{}
 }
 
 func (k *keptRuns) Run(context.Context, mcp.RunCall) (*mcp.RunOutcome, error) {
@@ -52,8 +57,22 @@ func (k *keptRuns) SetOnEmpty(f func()) {
 
 func (k *keptRuns) Close() {
 	k.mu.Lock()
+	gate := k.gate
+	k.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	k.mu.Lock()
 	k.closed++
 	k.kept = 0
+	k.mu.Unlock()
+}
+
+// setKept says what the runs keep, as a run kept by a call does (without
+// onEmpty).
+func (k *keptRuns) setKept(n int) {
+	k.mu.Lock()
+	k.kept = n
 	k.mu.Unlock()
 }
 
@@ -78,6 +97,7 @@ func (k *keptRuns) state() (closed int, callers []string) {
 // made counts the links opened.
 type linkHost struct {
 	*testHost
+	v    *pairtest.Vault
 	made int
 	runs []*keptRuns
 	mu   sync.Mutex
@@ -90,15 +110,15 @@ func startLinkHost(t *testing.T, kept int) *linkHost {
 	dir := pairedDir(t, v)
 	withTestMCP(t, v, nil)
 	pairOptions = nil
-	lh := &linkHost{kept: kept}
+	lh := &linkHost{kept: kept, v: v}
 	h := &serviceHost{Dir: dir, IdleStop: time.Minute, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Protectors: serviceProtectors(dir),
 		resolve:    func(string) state.Protector { return cmdTestProtector{} },
-		ToolRuns: func(*request.Client) mcp.Runs {
+		ToolRuns: func(c *request.Client) mcp.Runs {
 			lh.mu.Lock()
 			defer lh.mu.Unlock()
 			lh.made++
-			k := &keptRuns{kept: lh.kept}
+			k := &keptRuns{kept: lh.kept, reqs: c}
 			lh.runs = append(lh.runs, k)
 			return k
 		}}
@@ -141,6 +161,36 @@ const msgStatus = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name
 // leaves. It returns once the host has closed the stub's connection.
 func (lh *linkHost) stubAs(t *testing.T, user string) {
 	t.Helper()
+	lh.stubOpen(t, user).leave(t)
+}
+
+// openStub is a stub served by the host, still attached.
+type openStub struct {
+	client net.Conn
+	closed chan struct{}
+}
+
+// leave closes the stub's end and waits until the host has closed its
+// connection.
+func (s *openStub) leave(t *testing.T) {
+	t.Helper()
+	s.client.Close()
+	s.ended(t)
+}
+
+// ended waits until the host has closed the stub's connection.
+func (s *openStub) ended(t *testing.T) {
+	t.Helper()
+	select {
+	case <-s.closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stub's session did not end")
+	}
+}
+
+// stubOpen is stubAs without leaving: the stub stays attached.
+func (lh *linkHost) stubOpen(t *testing.T, user string) *openStub {
+	t.Helper()
 	server, client := net.Pipe()
 	closed := make(chan struct{})
 	var once sync.Once
@@ -172,12 +222,22 @@ func (lh *linkHost) stubAs(t *testing.T, user string) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	client.Close()
-	select {
-	case <-closed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the stub's session did not end")
-	}
+	t.Cleanup(func() { client.Close() })
+	return &openStub{client: client, closed: closed}
+}
+
+// current is the host's link (nil if none).
+func (lh *linkHost) current() *hostLink {
+	lh.h.mu.Lock()
+	defer lh.h.mu.Unlock()
+	return lh.h.link
+}
+
+// manager is the host's access manager, as the link set it.
+func (lh *linkHost) manager() bool {
+	lh.h.mu.Lock()
+	defer lh.h.mu.Unlock()
+	return lh.h.mgr != nil
 }
 
 // asked is the callers of every link's runs' Status, and how many.
@@ -231,6 +291,10 @@ func TestHostLinkOutlivesStub(t *testing.T) {
 	if closed, _ := runs[0].state(); made != 1 || closed != 0 {
 		t.Fatalf("after the stub left: %d links, runs closed %d times", made, closed)
 	}
+	// The link's request client gives no run's status: its runs do.
+	if !runs[0].reqs.RunsApart() {
+		t.Error("the link's request client answers for runs")
+	}
 	if lh.h.Held() == 0 {
 		t.Error("the kept link does not hold the host")
 	}
@@ -242,6 +306,9 @@ func TestHostLinkOutlivesStub(t *testing.T) {
 	lh.h.mu.Lock()
 	rec := lh.h.link.rec
 	lh.h.mu.Unlock()
+	if !lh.manager() {
+		t.Fatal("no access manager while the link is kept")
+	}
 	runs[0].empty()
 	waitLink(t, "the link was not closed once nothing was kept", func() bool { kept, _ := lh.linkState(); return !kept })
 	if closed, _ := runs[0].state(); closed != 1 {
@@ -249,6 +316,15 @@ func TestHostLinkOutlivesStub(t *testing.T) {
 	}
 	if !allZero(rec.Device) || !allZero(rec.Leash) {
 		t.Fatal("the link's record was not cleared when it closed")
+	}
+	// The link's hold is given back, the access manager dropped, and the
+	// request client closed (which zeroes every result it kept).
+	waitLink(t, "the link's hold was not given back", func() bool { return lh.h.Held() == 0 })
+	if lh.manager() {
+		t.Error("the access manager is still set after the link closed")
+	}
+	if !runs[0].reqs.Closed() {
+		t.Error("the request client was not closed with the link")
 	}
 	// The next stub opens a new link.
 	lh.stubAs(t, memberA)
@@ -339,4 +415,155 @@ func allZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// TestHostLinkDropSeesWhatCameMeanwhile: a dropLink(false) that is held
+// up before the host's lock (an expiry's, here) decides on what the runs
+// keep when it takes the lock: a run kept meanwhile keeps the link.
+func TestHostLinkDropSeesWhatCameMeanwhile(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	_, runs := lh.links()
+	entered, release := make(chan struct{}), make(chan struct{})
+	returned := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { dropLinkHook = nil })
+	dropLinkHook = func(*hostLink) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	hl := lh.current()
+	go func() {
+		runs[0].setKept(0)
+		lh.h.dropLink(hl, false)
+		close(returned)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dropLink did not start")
+	}
+	runs[0].setKept(1)
+	close(release)
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("dropLink did not return")
+	}
+	if kept, _ := lh.linkState(); !kept {
+		t.Fatal("the link was closed with a run kept")
+	}
+	if closed, _ := runs[0].state(); closed != 0 {
+		t.Fatalf("runs closed %d times", closed)
+	}
+}
+
+// TestHostLinkDropOnlyItsOwn: a late call to close a link that has
+// already closed (its vault connection's watcher, or its expiry) leaves
+// the link that replaced it alone.
+func TestHostLinkDropOnlyItsOwn(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	old := lh.current()
+	_, runs := lh.links()
+	runs[0].empty()
+	waitLink(t, "the first link did not close", func() bool { return lh.current() == nil })
+	lh.stubAs(t, memberA)
+	now := lh.current()
+	if now == nil || now == old {
+		t.Fatal("no new link")
+	}
+	lh.h.dropLink(old, true)
+	lh.h.dropLink(old, false)
+	_, runs = lh.links()
+	if lh.current() != now {
+		t.Fatal("the new link was closed by a call for the old one")
+	}
+	if closed, _ := runs[1].state(); closed != 0 {
+		t.Fatalf("the new link's runs closed %d times", closed)
+	}
+}
+
+// TestHostLinkEndsWithItsConnection: a vault connection that stops (here
+// the device is unlinked) closes the kept link: its runs end.
+func TestHostLinkEndsWithItsConnection(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	if _, err := lh.v.SendEvent("device.unlinked", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitLink(t, "the link outlived its vault connection", func() bool { return lh.current() == nil })
+	_, runs := lh.links()
+	if closed, _ := runs[0].state(); closed != 1 {
+		t.Fatalf("runs closed %d times", closed)
+	}
+}
+
+// TestHostLinkForgetEndsAttachedStub: a forget with a stub attached and a
+// run kept ends the stub's session and closes the link before it runs.
+func TestHostLinkForgetEndsAttachedStub(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	s := lh.stubOpen(t, memberA)
+	if !lh.h.claimExclusive(context.Background(), channel.OpForget) {
+		t.Fatal("not claimed")
+	}
+	defer lh.h.releaseExclusive()
+	s.ended(t)
+	_, runs := lh.links()
+	if closed, _ := runs[0].state(); lh.current() != nil || closed != 1 {
+		t.Fatalf("link %v, runs closed %d times", lh.current(), closed)
+	}
+}
+
+// TestHostLinkAttachedStubKeepsIt: with a stub attached, nothing kept is
+// no reason to close the link; it closes once the stub leaves.
+func TestHostLinkAttachedStubKeepsIt(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	s := lh.stubOpen(t, memberA)
+	hl := lh.current()
+	_, runs := lh.links()
+	runs[0].setKept(0)
+	lh.h.dropLink(hl, false)
+	if lh.current() != hl {
+		t.Fatal("the link was closed with a stub attached")
+	}
+	s.leave(t)
+	waitLink(t, "the link outlived its stub with nothing kept", func() bool { return lh.current() == nil })
+}
+
+// TestHostLinkAttachWhileClosing: a stub that comes while the link is
+// closing waits for the close and is served on a new link.
+func TestHostLinkAttachWhileClosing(t *testing.T) {
+	lh := startLinkHost(t, 1)
+	lh.stubAs(t, memberA)
+	old := lh.current()
+	_, runs := lh.links()
+	gate := make(chan struct{})
+	runs[0].mu.Lock()
+	runs[0].gate = gate
+	runs[0].mu.Unlock()
+	go lh.h.dropLink(old, true)
+	waitLink(t, "the link did not start closing", func() bool {
+		lh.h.mu.Lock()
+		defer lh.h.mu.Unlock()
+		return old.closing
+	})
+	// The close is let go after a while; until then, no new link is
+	// opened (the stub below waits for the close).
+	madeAtRelease := make(chan int, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		made, _ := lh.links()
+		madeAtRelease <- made
+		close(gate)
+	}()
+	lh.stubAs(t, memberA)
+	if n := <-madeAtRelease; n != 1 {
+		t.Fatalf("links %d while the old one closed", n)
+	}
+	if made, _ := lh.links(); made != 2 || lh.current() == old {
+		t.Fatalf("links %d; the old link still current: %v", made, lh.current() == old)
+	}
 }

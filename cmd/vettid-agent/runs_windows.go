@@ -811,8 +811,11 @@ type armGuard struct {
 // abandonArming is armRun's cleanup when arm did not return (a panic):
 // see armRun.
 func (ss *serviceSlots) abandonArming(h holder, rr reservedRun, g *armGuard) {
-	// Given back however the rest goes: a second panic in the file work
-	// below must not keep the count (ss.runs.Wait would hang) or the hold.
+	// Each step is deferred, so each runs however the ones before it go
+	// (a deferred call runs even after an earlier one panicked): a second
+	// panic in the file work must not keep the count (ss.runs.Wait would
+	// hang), the hold, the program's handle or the attempt mark. They run
+	// in the order written below, last to first.
 	defer func() {
 		if !g.gaveBack {
 			g.gaveBack = true
@@ -820,22 +823,30 @@ func (ss *serviceSlots) abandonArming(h holder, rr reservedRun, g *armGuard) {
 			time.AfterFunc(answerKept, h.Release)
 		}
 	}()
+	defer ss.log.Error("a run was interrupted while it was armed; its slot stays taken until the service's next start", "slot", rr.lease.Slot())
+	defer func() {
+		if g.marked {
+			// Only the mark this arming began: an older one may be a logon's.
+			g.marked = false
+			if err := ss.endChecked(rr.gen, rr.lease.Slot(), ""); err != nil {
+				ss.log.Warn("an interrupted run's logon attempt mark could not be cleared", "slot", rr.lease.Slot(), "err", err)
+			}
+		}
+	}()
+	defer rr.prog.Close()
+	defer func() {
+		if g.secret {
+			if err := removeSecret(rr.lease.Folders); err != nil {
+				ss.log.Warn("an interrupted run's secret file could not be removed; the slot's tidy removes it", "slot", rr.lease.Slot(), "err", err)
+			}
+		}
+	}()
 	clear(g.password)
-	if g.secret {
-		if err := rr.lease.Folders.RemoveSecret(); err != nil {
-			ss.log.Warn("an interrupted run's secret file could not be removed; the slot's tidy removes it", "slot", rr.lease.Slot(), "err", err)
-		}
-	}
-	rr.prog.Close()
-	if g.marked {
-		// Only the mark this arming began: an older one may be a logon's.
-		g.marked = false
-		if err := ss.endChecked(rr.gen, rr.lease.Slot(), ""); err != nil {
-			ss.log.Warn("an interrupted run's logon attempt mark could not be cleared", "slot", rr.lease.Slot(), "err", err)
-		}
-	}
-	ss.log.Error("a run was interrupted while it was armed; its slot stays taken until the service's next start", "slot", rr.lease.Slot())
 }
+
+// removeSecret is runfolders.Run's RemoveSecret; a variable so a test can
+// make it panic.
+var removeSecret = (*runfolders.Run).RemoveSecret
 
 // armHook, when set, is called by arm just before it hands the armed run
 // on; a test panics there.
@@ -991,6 +1002,13 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 	for _, a := range args {
 		cmd = append(cmd, windows.EscapeArg(a))
 	}
+	s := runstart.Spec{
+		Slot: slot, RunnerName: name, RunnerSID: sid.String(), ServiceSID: ss.service,
+		Launcher: launcher, LauncherDir: filepath.Dir(launcher), Env: env,
+		Program: program, CmdLine: strings.Join(cmd, " "), Cwd: f.Path(runfolders.Work),
+		ImageVolume: vol, ImageIndex: idx, Way: runstart.WayNone,
+		Folders: f, Record: ss.slots.Records(), Log: ss.log,
+	}
 	// The password is opened last, and returned at once: nothing between
 	// can panic with it open and out of the caller's reach.
 	pw, err := sealed.Open(slot)
@@ -1002,13 +1020,8 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 		}
 		return runstart.Spec{}, true, err
 	}
-	return runstart.Spec{
-		Slot: slot, RunnerName: name, RunnerSID: sid.String(), Password: pw, ServiceSID: ss.service,
-		Launcher: launcher, LauncherDir: filepath.Dir(launcher), Env: env,
-		Program: program, CmdLine: strings.Join(cmd, " "), Cwd: f.Path(runfolders.Work),
-		ImageVolume: vol, ImageIndex: idx, Way: runstart.WayNone,
-		Folders: f, Record: ss.slots.Records(), Log: ss.log,
-	}, false, nil
+	s.Password = pw
+	return s, false, nil
 }
 
 // outputRead is what a run's output came to.

@@ -142,8 +142,10 @@ func (s session) open(ctx context.Context) (*sessionLink, error) {
 	}
 	// A request the vault leaves unanswered, with nothing else from it
 	// since, makes the session unknown until a vault.status answers.
+	// A run's status is its runs' to give (they know who asked): the
+	// request client gives none.
 	ro := request.Options{Log: logger, Suspended: grants.Suspended, OnForbidden: grants.Relist,
-		OnUnanswered: mgr.Unanswered}
+		OnUnanswered: mgr.Unanswered, RunsApart: s.Runs != nil}
 	if mcpRequestOptions != nil {
 		mcpRequestOptions(&ro)
 	}

@@ -386,7 +386,7 @@ func (h *serviceHost) Serve(ctx context.Context, accept func(context.Context) (*
 		wg.Wait()
 		// The vault link, with every run it kept, closes before the state
 		// directory does.
-		h.dropLink(true)
+		h.dropCurrentLink()
 	}()
 	t := time.NewTimer(idleStop)
 	defer t.Stop()
@@ -559,7 +559,7 @@ func (h *serviceHost) claimExclusive(ctx context.Context, op channel.Op) bool {
 	// The pairing's vault link closes before pair or forget runs: its
 	// waiting runs are given back and its kept answers zeroed (chosen; not
 	// in the spec).
-	h.dropLink(true)
+	h.dropCurrentLink()
 	return true
 }
 
@@ -594,7 +594,7 @@ func (h *serviceHost) runSession(ctx context.Context, rw io.ReadWriter, user str
 	h.mu.Lock()
 	hl.attached = false
 	h.mu.Unlock()
-	h.dropLink(false)
+	h.dropLink(hl, false)
 }
 
 // serveNotPaired answers every tool over rw not_paired, until the client
@@ -699,7 +699,7 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 	if e, ok := l.runs.(interface{ SetOnEmpty(func()) }); ok {
 		// Called from an expiry's timer: the close waits for nothing of
 		// the runs' own.
-		e.SetOnEmpty(func() { go h.dropLink(false) })
+		e.SetOnEmpty(func() { go h.dropLink(hl, false) })
 	}
 	// A vault connection that stops closes the link (a stub attached is
 	// ended by its serve).
@@ -709,38 +709,51 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 			if err := l.err; err != nil && !errors.Is(err, context.Canceled) {
 				h.Log.Warn("the vault link ended", "err", err)
 			}
-			h.dropLink(true)
+			h.dropLink(hl, true)
 		case <-hl.closed:
 		}
 	}()
 	return hl, nil
 }
 
-// dropLink closes the vault link: with force, whatever it keeps; else
-// only if no stub is attached and its runs keep nothing. It returns once
-// the link, if it was closed or closing, is closed and its record
-// cleared.
-func (h *serviceHost) dropLink(force bool) {
+// dropLinkHook, when set, is called by dropLink before it takes the
+// host's lock (tests).
+var dropLinkHook func(*hostLink)
+
+// dropCurrentLink closes the vault link the host keeps, if any, whatever
+// it keeps.
+func (h *serviceHost) dropCurrentLink() {
 	h.mu.Lock()
 	hl := h.link
 	h.mu.Unlock()
-	if hl == nil {
-		return
+	if hl != nil {
+		h.dropLink(hl, true)
 	}
-	// Read before the host's lock is taken: the runs take their own. A
-	// run is kept only within a stub's call, so with no stub attached
-	// nothing is kept after this reads none.
-	keeps := !force && hl.keeps()
+}
+
+// dropLink closes the vault link hl, and only that one: a link that has
+// already closed, or been replaced, is left as it is. With force it
+// closes whatever hl keeps; else only if no stub is attached and its
+// runs keep nothing, both read under the host's lock, so a stub that
+// attaches, or a run kept, before the decision keeps the link. It
+// returns once hl, if it is closed or closing, has closed and its record
+// is cleared.
+func (h *serviceHost) dropLink(hl *hostLink, force bool) {
+	if dropLinkHook != nil {
+		dropLinkHook(hl)
+	}
 	h.mu.Lock()
-	if h.link != hl || hl.closing {
-		closing := h.link == hl
+	if hl.closing || h.link != hl {
+		closing := hl.closing
 		h.mu.Unlock()
 		if closing {
 			<-hl.closed
 		}
 		return
 	}
-	if !force && (hl.attached || keeps) {
+	// The runs' own lock is taken under the host's: the runs never call
+	// the host while they hold theirs (onEmpty is called without it).
+	if !force && (hl.attached || hl.keeps()) {
 		h.mu.Unlock()
 		return
 	}
