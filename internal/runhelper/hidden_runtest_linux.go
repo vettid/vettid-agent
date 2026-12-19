@@ -21,6 +21,11 @@ package runhelper
 //	              by making <path>.at and waiting for <path>.go
 //	holdlast=<ms> the guard's lock is held for that long just before the last
 //	              check, whose bound is then 300 ms
+//
+// VETTID_TEST_STARTED=<path>, a variable of its own, makes a run create
+// <path> once it has been told started and is about to wait for its end,
+// so that a test can tell a run that is going from one that is still
+// starting.
 
 import (
 	"os"
@@ -96,5 +101,19 @@ func init() {
 				go func() { time.Sleep(time.Duration(ms) * time.Millisecond); g.mu.Unlock() }()
 			}
 		}
+	}
+}
+
+// init of the started marker runs after the one above, so that it wraps
+// whatever that one made of beforeRunning.
+func init() {
+	p := os.Getenv("VETTID_TEST_STARTED")
+	if p == "" {
+		return
+	}
+	prev := beforeRunning
+	beforeRunning = func() {
+		_ = os.WriteFile(p, nil, 0o600)
+		prev()
 	}
 }

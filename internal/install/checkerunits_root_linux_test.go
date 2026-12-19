@@ -25,18 +25,21 @@ import (
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
-// pairingPaths are the six places a pairing's checker leaves files: its two
-// units, their enabling link, a drop-in folder, its tmpfiles.d file and its
-// /run folder.
+// pairingPaths are the places a pairing's checker leaves files: its two
+// units, their enabling link, a drop-in folder of each unit, its tmpfiles.d
+// file and its /run folder.
 func pairingPaths(n string) []string {
 	return []string{
 		UnitDir + "/" + CheckerServiceUnit(n), UnitDir + "/" + CheckerPathUnit(n), UnitDir + "/paths.target.wants/" + CheckerPathUnit(n),
-		UnitDir + "/" + CheckerServiceUnit(n) + ".d", TmpfilesDir + "/" + CheckerTmpfiles(n), "/run/vettid-checker/" + n,
+		UnitDir + "/" + CheckerServiceUnit(n) + ".d", UnitDir + "/" + CheckerPathUnit(n) + ".d", TmpfilesDir + "/" + CheckerTmpfiles(n), "/run/vettid-checker/" + n,
 	}
 }
 
 // rootCheckerTest skips unless this is a computer to change: nothing of
-// the shared files or of the named pairings is there.
+// the shared files or of the named pairings is there, and systemd itself
+// knows no unit of theirs (a unit can be loaded from /run/systemd/system or
+// /usr/lib/systemd/system, where no file of ours is). A file that can't be
+// looked at fails the test. It is called before any cleanup is registered.
 func rootCheckerTest(t *testing.T, names ...string) Host {
 	t.Helper()
 	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
@@ -52,6 +55,15 @@ func rootCheckerTest(t *testing.T, names ...string) Host {
 	for _, p := range paths {
 		if _, err := os.Lstat(p); err == nil {
 			t.Skip(p + " is there: not a computer to change")
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s: %v", p, err)
+		}
+	}
+	for _, n := range names {
+		for _, u := range []string{CheckerServiceUnit(n), CheckerPathUnit(n)} {
+			if l, a := show(t, u, "LoadState"), show(t, u, "ActiveState"); l != "not-found" || a != "inactive" {
+				t.Skip(u + " is known to systemd (" + l + ", " + a + "): not a computer to change")
+			}
 		}
 	}
 	return Host{}
@@ -92,6 +104,8 @@ func gone(t *testing.T, p string) {
 	t.Helper()
 	if _, err := os.Lstat(p); err == nil {
 		t.Errorf("%s is left", p)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%s: %v", p, err)
 	}
 }
 
@@ -369,5 +383,70 @@ func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 	}
 	if got := strings.Fields(show(t, RunHelperServiceUnit(n), "InaccessiblePaths")); slices.Contains(got, "-"+fake) || slices.Contains(got, fake) {
 		t.Errorf("the upgrade left %s: %v", fake, got)
+	}
+}
+
+// A remove of a pairing that was never added succeeds and does nothing: the
+// other pairing and the shared files stay, and its units keep running.
+func TestRootCheckerRemoveOfAPairingNeverAdded(t *testing.T) {
+	h := rootCheckerTest(t, "vtcs", "vtct")
+	cleanupChecker(t, h, "vtcs", "vtct")
+	if _, err := AddChecker(h, "vtcs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveChecker(h, "vtct"); err != nil {
+		t.Fatalf("RemoveChecker of a pairing never added: %v", err)
+	}
+	for _, p := range pairingPaths("vtct") {
+		gone(t, p)
+	}
+	for _, p := range append(pairingPaths("vtcs")[:3:3], "/run/vettid-checker/vtcs/req", "/run/vettid-policycheck/req", TmpfilesDir+"/"+CheckerSharedTmpfiles, TmpfilesDir+"/"+PolicyCheckTmpfiles, TmpfilesDir+"/"+CheckerTmpfiles("vtcs")) {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+	if show(t, CheckerPathUnit("vtcs"), "ActiveState") != "active" {
+		t.Error("the other pairing's watch was stopped")
+	}
+	for _, u := range []string{CheckerServiceUnit("vtct"), CheckerPathUnit("vtct")} {
+		if l := show(t, u, "LoadState"); l != "not-found" {
+			t.Errorf("%s after the remove: %s", u, l)
+		}
+	}
+}
+
+// A remove after the path unit's file is gone while the unit still runs
+// (the file deleted by hand and systemd told to reload: it keeps the
+// running unit in memory): RemoveChecker stops it, the service that was
+// never loaded counts as stopped, the enabling link and the other files are
+// removed, and the shared files go with the last.
+func TestRootCheckerRemoveAfterThePathUnitFileIsGone(t *testing.T) {
+	h := rootCheckerTest(t, "vtcu")
+	cleanupChecker(t, h, "vtcu")
+	if _, err := AddChecker(h, "vtcu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(UnitDir + "/" + CheckerPathUnit("vtcu")); err != nil {
+		t.Fatal(err)
+	}
+	systemctl(t, "daemon-reload")
+	l, a := show(t, CheckerPathUnit("vtcu"), "LoadState"), show(t, CheckerPathUnit("vtcu"), "ActiveState")
+	t.Logf("the path unit with its file gone: LoadState=%s ActiveState=%s", l, a)
+	if l != "not-found" || a != "active" {
+		t.Fatalf("the path unit with its file gone: %s, %s; want not-found, active", l, a)
+	}
+	if _, err := os.Lstat(UnitDir + "/paths.target.wants/" + CheckerPathUnit("vtcu")); err != nil {
+		t.Fatalf("the enabling link is not there to be removed: %v", err)
+	}
+	if err := RemoveChecker(h, "vtcu"); err != nil {
+		t.Fatalf("RemoveChecker: %v", err)
+	}
+	for _, p := range append(pairingPaths("vtcu"), "/run/vettid-checker", "/run/vettid-policycheck", TmpfilesDir+"/"+CheckerSharedTmpfiles, TmpfilesDir+"/"+PolicyCheckTmpfiles) {
+		gone(t, p)
+	}
+	for _, u := range []string{CheckerServiceUnit("vtcu"), CheckerPathUnit("vtcu")} {
+		if l, a := show(t, u, "LoadState"), show(t, u, "ActiveState"); l != "not-found" || a != "inactive" {
+			t.Errorf("%s: %s, %s", u, l, a)
+		}
 	}
 }
