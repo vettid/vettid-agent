@@ -50,63 +50,66 @@ all, 41 Fedora packages in all) were measured too, and are not kept.
   gvfs, libvirt-daemon-common, malcontent, NetworkManager, PackageKit, polkit,
   polkit-pkla-compat, sssd-common, systemd, systemd-networkd, upower.
 
-## Packages, versions and licenses
+## Licenses
 
-The license is the package's (from the Debian copyright file, or the RPM's
-License tag). A rules file is a few lines of configuration; none is linked
-into the agent or shipped, they are test input only. The repository's license
-is AGPL-3.0; the licenses below are compatible with it for test data, or are
-the file's own, kept in its text.
+Each file is unmodified third-party text, kept here as test input under its
+own license terms. None is compiled into, linked with or shipped in the
+agent; the repository's AGPL-3.0 does not apply to them and does not
+relicense them. Where a file carries a notice the license is the file's. Where
+it does not, the entry gives the license metadata of the package (the Debian
+copyright file's, or the RPM's License tag) and says so: for a package with
+several licenses the metadata doesn't say which covers the file, and the
+entry then lists them all. Fedora's `cosmic-initial-setup` package's License
+tag is a list of the Rust dependencies' licenses and is not repeated.
 
-### Ubuntu 24.04 (arm64 archive, release pocket)
-
-- arctica-greeter 0.99.5.0-3ubuntu2: CC-BY-SA-4.0 or GPL-2+ (the package; see its copyright file)
-- bolt 0.9.7-1: LGPL-2.1+;
-- brltty 6.6-4ubuntu5: LGPL-2.1-or-later
-- fwupd 2.0.20-1ubuntu2~24.04.2: CC0-1.0;LGPL-2.1-or-later;
-- gamemode-daemon 1.8.1-2build1: BSD-3-clause;FSFAP;
-- geoclue-2.0 2.7.0-3ubuntu7: GFDL-NIV-1.1+;GPL-2+;LGPL-2+;
-- gnome-control-center-data 1:46.7-0ubuntu0.24.04.7: CC0-1.0;Expat;GPL-2+;
-- gnome-initial-setup 46.3-1ubuntu3~24.04.2: GPL-2+;public-domain;
-- gnome-remote-desktop 46.3-0ubuntu1.2: GPL-2+;
-- gvfs-backends 1.54.4-0ubuntu1~24.04.5: GPL-2+;GPL-3+;LGPL-2+;
-- network-manager 1.46.0-1ubuntu2.9: GFDL-NIV-1.1+;GPL-2+;LGPL-2.1+;
-- packagekit 1.2.8-2ubuntu1.5: FSFAP;GPL-2+;GPL-2+ and LGPL-2.1+;
-- policykit-desktop-privileges 0.22: GPL-2+;
-- polkitd 124-2ubuntu1.24.04.4: Apache-2.0;Expat;LGPL-2.0+;
-- polkitd-pkla 124-2ubuntu1.24.04.4: Apache-2.0; Expat; LGPL-2.0+
-- sssd-common 2.9.4-1.1ubuntu6.12: GPL-3.0-or-later (the package; parts LGPL-3+, LGPL-2.1+, ISC, BSD-3-clause)
-- systemd 255.4-1ubuntu8.19: CC0-1.0;Expat;GPL-2 with Linux-syscall-note exception;
-- unity-greeter 24.04.1-0ubuntu1: GPL-3
-
-### Fedora 45
-
-- cosmic-initial-setup 1.12.0-2.fc45: the package is GPL-3.0-only with many Rust dependency licenses (see its License tag)
-- bolt 0.9.11-2.fc45: LGPL-2.1-or-later
-- brltty 6.9.1-9.fc45: LGPL-2.0-or-later AND LGPL-2.1-or-later AND GPL-2.0-or-later
-- dnf5daemon-server-polkit 5.4.10.0-1.fc45: GPL-2.0-or-later
-- fedora-third-party 0.11-1.fc45: MIT
-- flatpak 1.19.0^really1.18.6-1.fc45: LGPL-2.1-or-later
-- fwupd 2.1.10-1.fc45: LGPL-2.1-or-later
-- gamemode 1.8.2-5.fc45: BSD-3-Clause
-- gdm 51.2-1.fc45: GPL-2.0-or-later
-- geoclue2 2.8.2-2.fc45: GPL-2.0-or-later
-- gnome-control-center 51.2.1-2.fc45: GPL-2.0-or-later AND CC0-1.0
-- gnome-initial-setup 51.1-1.fc45: GPL-2.0-or-later
-- gnome-remote-desktop 51.1-1.fc45: GPL-2.0-or-later
-- gvfs 1.62.0-4.fc45: LGPL-2.0-or-later AND GPL-3.0-only AND MPL-2.0 AND BSD-3-Clause-Sun
-- kde-settings 44.0-1.fc45: MIT
-- libvirt-daemon-common 12.6.0-4.fc45: GPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND OFL-1.1
-- malcontent 0.14.0-8.fc45: LGPL-2.1-only AND CC-BY-3.0
-- NetworkManager 1.58.1-4.fc45: GPL-2.0-or-later AND LGPL-2.1-or-later
-- PackageKit 1.4.1-2.fc45: GPL-2.0-or-later AND LGPL-2.1-or-later AND FSFAP
-- plasma-setup 6.8.4-2.fc45: (GPL-2.0-or-later or GPL-3.0-or-later) and GPL-2.0-or-later and GPL-3.0-or-later and (LGPL-2.0-or-later or LGPL-3.0-or-later) and (LGPL-2.1-or-later or LGPL-3.0-or-later)
-- polkit 127-5.fc45: LGPL-2.0-or-later
-- polkit-pkla-compat 0.1-33.fc45: LGPL-2.0-or-later
-- sssd-common 2.13.2-2.fc45: GPL-3.0-or-later
-- systemd 262.2-1.fc45: LGPL-2.1-or-later AND MIT AND GPL-2.0-or-later
-- systemd-networkd 262.2-1.fc45: LGPL-2.1-or-later
-- upower 1.91.6-1.fc45: GPL-2.0-or-later
+| File | Package | License of the file | Basis |
+|---|---|---|---|
+| ubuntu-24.04/arctica-greeter/50-org.Arctica-Project.arctica-greeter.rules | arctica-greeter 0.99.5.0-3ubuntu2 | CC-BY-SA-4.0 or GPL-2+ (the package; see its copyright file) | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/bolt/org.freedesktop.bolt.rules | bolt 0.9.7-1 | LGPL-2.1+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/brltty/org.a11y.brlapi.rules | brltty 6.6-4ubuntu5 | LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/fwupd/org.freedesktop.fwupd.rules | fwupd 2.0.20-1ubuntu2~24.04.2 | CC0-1.0;LGPL-2.1-or-later; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/gamemode-daemon/gamemode.rules | gamemode-daemon 1.8.1-2build1 | BSD-3-clause;FSFAP; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/geoclue-2.0/org.freedesktop.GeoClue2.rules | geoclue-2.0 2.7.0-3ubuntu7 | GFDL-NIV-1.1+;GPL-2+;LGPL-2+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/gnome-control-center-data/gnome-control-center.rules | gnome-control-center-data 1:46.7-0ubuntu0.24.04.7 | CC0-1.0;Expat;GPL-2+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/gnome-initial-setup/20-gnome-initial-setup.rules | gnome-initial-setup 46.3-1ubuntu3~24.04.2 | GPL-2+;public-domain; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/gnome-remote-desktop/20-gnome-remote-desktop.rules | gnome-remote-desktop 46.3-0ubuntu1.2 | GPL-2+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/gvfs-backends/org.gtk.vfs.file-operations.rules | gvfs-backends 1.54.4-0ubuntu1~24.04.5 | GPL-2+;GPL-3+;LGPL-2+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/network-manager/org.freedesktop.NetworkManager.rules | network-manager 1.46.0-1ubuntu2.9 | GFDL-NIV-1.1+;GPL-2+;LGPL-2.1+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/packagekit/org.freedesktop.packagekit.rules | packagekit 1.2.8-2ubuntu1.5 | FSFAP;GPL-2+;GPL-2+ and LGPL-2.1+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/policykit-desktop-privileges/com.ubuntu.desktop.rules | policykit-desktop-privileges 0.22 | GPL-2+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/polkitd/49-ubuntu-admin.rules | polkitd 124-2ubuntu1.24.04.4 | Apache-2.0;Expat;LGPL-2.0+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/polkitd/50-default.rules | polkitd 124-2ubuntu1.24.04.4 | Apache-2.0;Expat;LGPL-2.0+; | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/polkitd-pkla/49-polkit-pkla-compat.rules | polkitd-pkla 124-2ubuntu1.24.04.4 | Apache-2.0; Expat; LGPL-2.0+ | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/sssd-common/sssd-pcsc.rules | sssd-common 2.9.4-1.1ubuntu6.12 | GPL-3.0-or-later (the package; parts LGPL-3+, LGPL-2.1+, ISC, BSD-3-clause) | no notice in the file; the package's license metadata (not tied to this file) |
+| ubuntu-24.04/systemd/systemd-networkd.rules | systemd 255.4-1ubuntu8.19 | LGPL-2.1-or-later | as systemd above (the file says it is part of systemd) |
+| ubuntu-24.04/unity-greeter/01-unity-greeter.rules | unity-greeter 24.04.1-0ubuntu1 | GPL-3 | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/NetworkManager/org.freedesktop.NetworkManager.rules | NetworkManager 1.58.1-4.fc45 | GPL-2.0-or-later AND LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/PackageKit/org.freedesktop.packagekit.rules | PackageKit 1.4.1-2.fc45 | GPL-2.0-or-later AND LGPL-2.1-or-later AND FSFAP | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/bolt/org.freedesktop.bolt.rules | bolt 0.9.11-2.fc45 | LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/brltty/org.a11y.brlapi.rules | brltty 6.9.1-9.fc45 | LGPL-2.0-or-later AND LGPL-2.1-or-later AND GPL-2.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/cosmic-initial-setup/20-cosmic-initial-setup.rules | cosmic-initial-setup 1.12.0-2.fc45 | not stated in the file; the repository's LICENSE is GPL-3.0 (version 3, no "or later" in the file); its text is gnome-initial-setup's rule with the names changed | upstream repository pop-os/cosmic-initial-setup, file res/20-cosmic-initial-setup.rules |
+| fedora-45/dnf5daemon-server-polkit/org.rpm.dnf.v0.rules | dnf5daemon-server-polkit 5.4.10.0-1.fc45 | GPL-2.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/fedora-third-party/org.fedoraproject.thirdparty.rules | fedora-third-party 0.11-1.fc45 | MIT | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/flatpak/org.freedesktop.Flatpak.rules | flatpak 1.19.0^really1.18.6-1.fc45 | LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/fwupd/org.freedesktop.fwupd.rules | fwupd 2.1.10-1.fc45 | LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/gamemode/gamemode.rules | gamemode 1.8.2-5.fc45 | BSD-3-Clause | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/gdm/20-gdm.rules | gdm 51.2-1.fc45 | GPL-2.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/geoclue2/org.freedesktop.GeoClue2.rules | geoclue2 2.8.2-2.fc45 | GPL-2.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/gnome-control-center/gnome-control-center.rules | gnome-control-center 51.2.1-2.fc45 | GPL-2.0-or-later AND CC0-1.0 | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules | gnome-initial-setup 51.1-1.fc45 | GPL-2.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/gnome-remote-desktop/20-gnome-remote-desktop.rules | gnome-remote-desktop 51.1-1.fc45 | GPL-2.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/gvfs/org.gtk.vfs.file-operations.rules | gvfs 1.62.0-4.fc45 | LGPL-2.0-or-later AND GPL-3.0-only AND MPL-2.0 AND BSD-3-Clause-Sun | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/kde-settings/11-fedora-kde-policy.rules | kde-settings 44.0-1.fc45 | MIT | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/libvirt-daemon-common/50-libvirt.rules | libvirt-daemon-common 12.6.0-4.fc45 | GPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND OFL-1.1 | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/malcontent/com.endlessm.ParentalControls.rules | malcontent 0.14.0-8.fc45 | LGPL-2.1-or-later | the notice in the file |
+| fedora-45/plasma-setup/plasma-setup-polkit.rules | plasma-setup 6.8.4-2.fc45 | LGPL-2.1-or-later | SPDX-License-Identifier in the file |
+| fedora-45/polkit/50-default.rules | polkit 127-5.fc45 | LGPL-2.0-or-later | no notice in the file; the package's License tag (polkit is one project) |
+| fedora-45/polkit-pkla-compat/49-polkit-pkla-compat.rules | polkit-pkla-compat 0.1-33.fc45 | LGPL-2.0-or-later | no notice in the file; the package's License tag (one project) |
+| fedora-45/sssd-common/sssd-pcsc.rules | sssd-common 2.13.2-2.fc45 | GPL-3.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/sssd-common/sssd-realmd.rules | sssd-common 2.13.2-2.fc45 | GPL-3.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/systemd/empower.rules | systemd 262.2-1.fc45 | LGPL-2.1-or-later | no notice in the file; systemd's README: LGPL-2.1-or-later for all code but the exceptions of its LICENSES/README.md, none of which names this file |
+| fedora-45/systemd-networkd/systemd-networkd.rules | systemd-networkd 262.2-1.fc45 | LGPL-2.1-or-later | as systemd above (the file says it is part of systemd) |
+| fedora-45/upower/org.freedesktop.upower.rules | upower 1.91.6-1.fc45 | GPL-2.0-or-later | the notice in the file |
 
 ## sha256sum of each file
 
