@@ -5,9 +5,20 @@ The `.rules` files that the packages of a stock desktop install of Ubuntu 24.04
 file of `polkit-pkla-compat`, `/etc/polkit-1/rules.d`). They are upstream text,
 unmodified, extracted from the packages with `dpkg-deb --fsys-tarfile` and
 `rpm2cpio`, and are read by `stock_test.go` only. A file that polkit does not
-load (it must end in `.rules`) is not here: `firewalld`'s
-`org.fedoraproject.FirewallD1.desktop.rules.choice` and systemd's
+load (it must end in `.rules`) is not here: systemd's
 `10-systemd-logind-root-ignore-inhibitors.rules.example`.
+
+One file is read through a link. On a desktop (workstation, silverblue, kde,
+kinoite) the `%posttrans` scriptlet of Fedora's `firewalld` 2.5.2-1.fc45 runs
+`ln -sf org.fedoraproject.FirewallD1.desktop.rules.choice
+/usr/share/polkit-1/rules.d/org.fedoraproject.FirewallD1.rules`: a relative
+link with a plain name, in the same folder, made by the scriptlet (the package
+payload holds an empty placeholder with that name, mode 000, and the `.choice`
+file). On other editions the scriptlet removes the name. The fixture
+`fedora-45/firewalld/org.fedoraproject.FirewallD1.desktop.rules.choice` is the
+link's target; `stock_test.go` loads its bytes under the link's name, and
+`source_linux_test.go` makes the link on disk. The server variant has no rules
+file (the scriptlet says "no extra rules choice here (yet)").
 
 Committed are the files of the four desktop sets of `stock_test.go`, and the
 three that are not in a desktop set but are on the list of `listed.go`
@@ -82,6 +93,7 @@ tag is a list of the Rust dependencies' licenses and is not repeated.
 | ubuntu-24.04/sssd-common/sssd-pcsc.rules | sssd-common 2.9.4-1.1ubuntu6.12 | GPL-3.0-or-later (the package; parts LGPL-3+, LGPL-2.1+, ISC, BSD-3-clause) | no notice in the file; the package's license metadata (not tied to this file) |
 | ubuntu-24.04/systemd/systemd-networkd.rules | systemd 255.4-1ubuntu8.19 | LGPL-2.1-or-later | as systemd above (the file says it is part of systemd) |
 | ubuntu-24.04/unity-greeter/01-unity-greeter.rules | unity-greeter 24.04.1-0ubuntu1 | GPL-3 | no notice in the file; the package's license metadata (not tied to this file) |
+| fedora-45/firewalld/org.fedoraproject.FirewallD1.desktop.rules.choice | firewalld 2.5.2-1.fc45 | GPL-2.0-or-later | package license metadata; the file has no notice of its own |
 | fedora-45/NetworkManager/org.freedesktop.NetworkManager.rules | NetworkManager 1.58.1-4.fc45 | GPL-2.0-or-later AND LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
 | fedora-45/PackageKit/org.freedesktop.packagekit.rules | PackageKit 1.4.1-2.fc45 | GPL-2.0-or-later AND LGPL-2.1-or-later AND FSFAP | no notice in the file; the package's license metadata (not tied to this file) |
 | fedora-45/bolt/org.freedesktop.bolt.rules | bolt 0.9.11-2.fc45 | LGPL-2.1-or-later | no notice in the file; the package's license metadata (not tied to this file) |
@@ -157,4 +169,5 @@ c9c419a58f716c4de1f469a362dbb00745c0d35ae3077857b03168bdd9b06ee0 testdata/stock/
 4e59b69d75db5df9e679b9c6abc7dd9712fa8216cb5c0589a991e70c8ee4f0bf testdata/stock/ubuntu-24.04/sssd-common/sssd-pcsc.rules
 f199e386a9297858331b00df07ed0b0ee5fcf4bea67f6c0bccc8a92b7e310bbd testdata/stock/ubuntu-24.04/systemd/systemd-networkd.rules
 c2f31790da082bd2afc09206a0785ac92fa18437b59476909828fa9c9f9f9a7b testdata/stock/ubuntu-24.04/unity-greeter/01-unity-greeter.rules
+9f54043fa031fafdee3d66f78154f0be99799b5beebf5b65370cc0212209a016  testdata/stock/fedora-45/firewalld/org.fedoraproject.FirewallD1.desktop.rules.choice
 ```
