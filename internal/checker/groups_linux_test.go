@@ -1056,7 +1056,7 @@ func TestScanVanishedNamesByOwner(t *testing.T) {
 		"another account's":           {func(string) (uint32, error) { return 2000, nil }, ""},
 		"the member's":                {func(string) (uint32, error) { return 1000, nil }, CodeBudget},
 		"root's":                      {func(string) (uint32, error) { return 0, nil }, CodeBudget},
-		"an owner that can't be read": {func(string) (uint32, error) { return 0, errors.New("ENOENT") }, CodeBudget},
+		"an owner that can't be read": {func(string) (uint32, error) { return 2000, errors.New("ENOENT") }, CodeBudget},
 	} {
 		f := newFakeProc(t)
 		if got, _ := phantom(f, c.owner); got != c.want {
