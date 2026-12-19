@@ -3,8 +3,11 @@ package runhelper
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 const goodRun = "0123456789abcdef0123456789abcdef"
@@ -266,5 +269,41 @@ func TestAdminGenerationIsValidatedOnRead(t *testing.T) {
 	}
 	if _, err := Unmarshal([]byte(`{"type":"admin","gen":1,"result":"clear"}`)); err != nil {
 		t.Error(err)
+	}
+}
+
+// An `admin` message that names a process (the held-groups refusal) goes
+// through the real framing: Marshal then Unmarshal gives the same message. A
+// detail that is empty, too long or not what checker.SafeDetail gives is not
+// a message, and no other type may carry one.
+func TestAdminDetailRoundTripsAndIsValidatedOnRead(t *testing.T) {
+	sent := Message{Type: TypeAdmin, Run: goodRun, Gen: 4, Result: AdminNotChecked,
+		Reasons: []string{checker.CodeGroupsDiffer}, Detail: "pid 4242 thread 4243 (sleep)"}
+	b, err := Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Unmarshal(b[4:])
+	if err != nil || !reflect.DeepEqual(got, sent) {
+		t.Fatalf("%+v %v", got, err)
+	}
+	for name, body := range map[string]string{
+		"empty":        `{"type":"admin","gen":1,"result":"not_checked","detail":""}`,
+		"too long":     `{"type":"admin","gen":1,"result":"not_checked","detail":"` + strings.Repeat("a", checker.MaxDetail+1) + `"}`,
+		"a newline":    `{"type":"admin","gen":1,"result":"not_checked","detail":"a\nb"}`,
+		"an escape":    `{"type":"admin","gen":1,"result":"not_checked","detail":"a\u001bb"}`,
+		"a quote":      `{"type":"admin","gen":1,"result":"not_checked","detail":"a\"b"}`,
+		"not a string": `{"type":"admin","gen":1,"result":"not_checked","detail":5}`,
+		"null":         `{"type":"admin","gen":1,"result":"not_checked","detail":null}`,
+		"on ended":     `{"type":"ended","detail":"pid 1 (x)"}`,
+		"on error":     `{"type":"error","detail":"pid 1 (x)"}`,
+		"on slot":      `{"type":"slot","slot":1,"detail":"pid 1 (x)"}`,
+	} {
+		if _, err := Unmarshal([]byte(body)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if _, err := Unmarshal([]byte(`{"type":"admin","gen":1,"result":"not_checked","detail":"` + strings.Repeat("a", checker.MaxDetail) + `"}`)); err != nil {
+		t.Errorf("a detail of the longest size: %v", err)
 	}
 }
