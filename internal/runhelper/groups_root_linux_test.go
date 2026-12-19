@@ -220,7 +220,7 @@ func TestRootHeldGroupsProductionHoldStillSaysPolicyCheck(t *testing.T) {
 	m := newHeldMember(t)
 	hold := func(scan groupScan) ([]string, string) {
 		wg := m.e.answer(func(id string) []byte { return m.e.result(id, nil) })
-		r := holdPolicyCheck(withGroupScan(m.e.client.External, m.uid, scan))(context.Background())
+		r := productionExternal(m.e.client.External, m.uid, scan)(context.Background())
 		wg.Wait()
 		return r.NotChecked, r.Detail
 	}

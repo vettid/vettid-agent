@@ -93,3 +93,11 @@ func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admin
 		return r
 	}
 }
+
+// productionExternal is the helper's check in a release build: the checker's
+// result, then the helper's own scan, then the hold of the policy-check
+// oneshot's half (so a process that differs shows its own code, not the
+// hold's, and a clean member is still held until that half lands).
+func productionExternal(ext admincheck.External, member uint32, scan groupScan) admincheck.External {
+	return holdPolicyCheck(withGroupScan(ext, member, scan))
+}

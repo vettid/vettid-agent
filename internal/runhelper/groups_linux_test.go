@@ -209,11 +209,11 @@ func TestManagerPIDNeedsTheStartTime(t *testing.T) {
 func TestHelperScanComesBeforeThePolicyHold(t *testing.T) {
 	var seen scanSeen
 	clear := extOf(admincheck.ExternalResult{})
-	r := holdPolicyCheck(withGroupScan(clear, 1001, fakeScan(&seen, "", "")))(context.Background())
+	r := productionExternal(clear, 1001, fakeScan(&seen, "", ""))(context.Background())
 	if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || seen.calls != 1 {
 		t.Errorf("clean: %+v", r)
 	}
-	r = holdPolicyCheck(withGroupScan(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)")))(context.Background())
+	r = productionExternal(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(context.Background())
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (x)" {
 		t.Errorf("differs: %+v", r)
 	}
