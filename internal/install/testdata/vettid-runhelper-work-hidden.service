@@ -1,0 +1,42 @@
+[Unit]
+Description=VettID agent run helper (work)
+Requires=vettid-runhelper-work.socket
+After=vettid-runhelper-work.socket
+StartLimitIntervalSec=60
+StartLimitBurst=30
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/vettid-agent/vettid-agent runhelper --name work
+Restart=on-failure
+RestartSec=5
+Delegate=yes
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallFilter=~@mount @module @reboot @swap @raw-io @clock
+SystemCallErrorNumber=EPERM
+PrivateDevices=yes
+KeyringMode=private
+LimitCORE=1
+PrivateTmp=yes
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777,size=256M
+TemporaryFileSystem=/var/lib/vettid-agent-run/work:mode=0711,size=1G,noswap
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=-/run/lock
+InaccessiblePaths=-/run/dbus -/run/systemd/private
+InaccessiblePaths=-/var/home/alice
+InaccessiblePaths=-/run/systemd/io.systemd.Manager
+InaccessiblePaths=-/run/systemd/userdb/io.systemd.DynamicUser
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
+SyslogIdentifier=vettid-runhelper-work
