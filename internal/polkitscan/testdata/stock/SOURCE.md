@@ -9,9 +9,13 @@ load (it must end in `.rules`) is not here: `firewalld`'s
 `org.fedoraproject.FirewallD1.desktop.rules.choice` and systemd's
 `10-systemd-logind-root-ignore-inhibitors.rules.example`.
 
-Only the files of the four desktop sets of `stock_test.go` are committed. The
-other packages of each distribution that ship a rules file (35 Ubuntu packages
-in all, 41 Fedora packages in all) were measured too, and are not kept.
+Committed are the files of the four desktop sets of `stock_test.go`, and the
+four that are not in a desktop set but are on the list of `listed.go`
+(Ubuntu arctica-greeter, unity-greeter and polkitd-pkla; Fedora
+cosmic-initial-setup). Each is a test of the whitelist (strict: undecided or
+clear) and of the list (the file is accepted by its sha256). The other
+packages of each distribution that ship a rules file (35 Ubuntu packages in
+all, 41 Fedora packages in all) were measured too, and are not kept.
 
 ## How the sets were found
 
@@ -56,8 +60,9 @@ the file's own, kept in its text.
 
 ### Ubuntu 24.04 (arm64 archive, release pocket)
 
+- arctica-greeter 0.99.5.0-3ubuntu2: CC-BY-SA-4.0 or GPL-2+ (the package; see its copyright file)
 - bolt 0.9.7-1: LGPL-2.1+;
-- brltty 6.6-4ubuntu5: see its copyright file
+- brltty 6.6-4ubuntu5: LGPL-2.1-or-later
 - fwupd 2.0.20-1ubuntu2~24.04.2: CC0-1.0;LGPL-2.1-or-later;
 - gamemode-daemon 1.8.1-2build1: BSD-3-clause;FSFAP;
 - geoclue-2.0 2.7.0-3ubuntu7: GFDL-NIV-1.1+;GPL-2+;LGPL-2+;
@@ -69,11 +74,14 @@ the file's own, kept in its text.
 - packagekit 1.2.8-2ubuntu1.5: FSFAP;GPL-2+;GPL-2+ and LGPL-2.1+;
 - policykit-desktop-privileges 0.22: GPL-2+;
 - polkitd 124-2ubuntu1.24.04.4: Apache-2.0;Expat;LGPL-2.0+;
-- sssd-common 2.9.4-1.1ubuntu6.12: License:;BSD (3 clause);ISC;
+- polkitd-pkla 124-2ubuntu1.24.04.4: Apache-2.0; Expat; LGPL-2.0+
+- sssd-common 2.9.4-1.1ubuntu6.12: GPL-3.0-or-later (the package; parts LGPL-3+, LGPL-2.1+, ISC, BSD-3-clause)
 - systemd 255.4-1ubuntu8.19: CC0-1.0;Expat;GPL-2 with Linux-syscall-note exception;
+- unity-greeter 24.04.1-0ubuntu1: GPL-3
 
 ### Fedora 45
 
+- cosmic-initial-setup 1.12.0-2.fc45: the package is GPL-3.0-only with many Rust dependency licenses (see its License tag); the rules file is the gnome-initial-setup rule of GPL-2.0-or-later origin
 - bolt 0.9.11-2.fc45: LGPL-2.1-or-later
 - brltty 6.9.1-9.fc45: LGPL-2.0-or-later AND LGPL-2.1-or-later AND GPL-2.0-or-later
 - dnf5daemon-server-polkit 5.4.10.0-1.fc45: GPL-2.0-or-later
@@ -92,7 +100,7 @@ the file's own, kept in its text.
 - malcontent 0.14.0-8.fc45: LGPL-2.1-only AND CC-BY-3.0
 - NetworkManager 1.58.1-4.fc45: GPL-2.0-or-later AND LGPL-2.1-or-later
 - PackageKit 1.4.1-2.fc45: GPL-2.0-or-later AND LGPL-2.1-or-later AND FSFAP
-- plasma-setup 6.8.4-2.fc45: (GPL-2.0-or-later or GPL-3.0-or-later) and GPL-2.0-or-later and GPL-3.0-or-later and (LGPL-2.0-or-later or LGPL-3.0-or-later) and (LGPL-2.1-or-later or LGPL-3.0-or-later) 
+- plasma-setup 6.8.4-2.fc45: (GPL-2.0-or-later or GPL-3.0-or-later) and GPL-2.0-or-later and GPL-3.0-or-later and (LGPL-2.0-or-later or LGPL-3.0-or-later) and (LGPL-2.1-or-later or LGPL-3.0-or-later)
 - polkit 127-5.fc45: LGPL-2.0-or-later
 - polkit-pkla-compat 0.1-33.fc45: LGPL-2.0-or-later
 - sssd-common 2.13.2-2.fc45: GPL-3.0-or-later
@@ -105,6 +113,7 @@ the file's own, kept in its text.
 ```
 24aa3870af48cb4168b59e0093df2f6148a015bbf272bc8c79a56b8dfd1058d2 fedora-45/bolt/org.freedesktop.bolt.rules
 f8f1dc555dfc72fd95263e107cd87f44b3d1ce899dbdc0f11b7dfbccaa92a434 fedora-45/brltty/org.a11y.brlapi.rules
+df39cb1a3fd4dd559c7236b5c8b0206dc2d014a64043df6d870060b42f267e61 fedora-45/cosmic-initial-setup/20-cosmic-initial-setup.rules
 50bc559dd1a0aec638d442ac501fa32d2b5e108e2041fb565acd9b12bda5d3f5 fedora-45/dnf5daemon-server-polkit/org.rpm.dnf.v0.rules
 2f35bdf13bd00f25270c10fdab5fae77993acc21642badaf088e10954962b7d5 fedora-45/fedora-third-party/org.fedoraproject.thirdparty.rules
 1bed8cc29dc779cf137d0a050117ea9c394532e0c71cb70ae2a72a34bd497a28 fedora-45/flatpak/org.freedesktop.Flatpak.rules
@@ -129,6 +138,7 @@ fb2bcf81da84890c74de32b1f4dd6d829058a43bbef9ae7862b92372efe4ddc0 fedora-45/sssd-
 682272c73e766dfb6e1f45cd6e0773d57e96da4073a329c24d42d261907ba52c fedora-45/systemd-networkd/systemd-networkd.rules
 d9a62ab1ec477a4be1657769dfd194c75d1a07a4357e7717aa19ad5c07c3fc26 fedora-45/systemd/empower.rules
 d0462339afb91caaa9585bf275763fd00e868b52932b4a7d4561c34ea7156515 fedora-45/upower/org.freedesktop.upower.rules
+5d740c23d0f2376355b7f9457ca9b803f77fa25e34d4d5235cb55e6058ba248f ubuntu-24.04/arctica-greeter/50-org.Arctica-Project.arctica-greeter.rules
 16da883b6ec384e0018b7e955efef1726e6470c2b4f72bfc23f9aadbec0709ca ubuntu-24.04/bolt/org.freedesktop.bolt.rules
 f8f1dc555dfc72fd95263e107cd87f44b3d1ce899dbdc0f11b7dfbccaa92a434 ubuntu-24.04/brltty/org.a11y.brlapi.rules
 f78e67e4e002dfd135d5bd8cb8d7b66c174d795316a1cd7bf0f3e021b85ee3a0 ubuntu-24.04/fwupd/org.freedesktop.fwupd.rules
@@ -141,8 +151,10 @@ bad48ec3f61a07480c4f52749f3be5757d70d1fa30caa4ada09cbf20304adc1a ubuntu-24.04/gv
 c9c419a58f716c4de1f469a362dbb00745c0d35ae3077857b03168bdd9b06ee0 ubuntu-24.04/network-manager/org.freedesktop.NetworkManager.rules
 06c328a41876929d46dfc8c33cfd963ec5b26f0bbe0d0345ea407ba10b6bc9e5 ubuntu-24.04/packagekit/org.freedesktop.packagekit.rules
 67b040fac7c4bd07e050aca9d7645a5714f9170d14cbd9e8fcd79b2e825c556e ubuntu-24.04/policykit-desktop-privileges/com.ubuntu.desktop.rules
+774575a41c374979902e4d775db9b4eae8f34cd65df690cca490f13a68a544c1 ubuntu-24.04/polkitd-pkla/49-polkit-pkla-compat.rules
 543995005caa05d096b9781b27a48e2369ef61e39a8a52234d2d271b6d0a9c1e ubuntu-24.04/polkitd/49-ubuntu-admin.rules
 29f073ed9a8a6996b62f718e2bec962d5c84d311d23bb874830b4f9887eeabbf ubuntu-24.04/polkitd/50-default.rules
 4e59b69d75db5df9e679b9c6abc7dd9712fa8216cb5c0589a991e70c8ee4f0bf ubuntu-24.04/sssd-common/sssd-pcsc.rules
 f199e386a9297858331b00df07ed0b0ee5fcf4bea67f6c0bccc8a92b7e310bbd ubuntu-24.04/systemd/systemd-networkd.rules
+c2f31790da082bd2afc09206a0785ac92fa18437b59476909828fa9c9f9f9a7b ubuntu-24.04/unity-greeter/01-unity-greeter.rules
 ```

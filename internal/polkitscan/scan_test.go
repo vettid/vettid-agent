@@ -260,7 +260,7 @@ func TestOwnFile(t *testing.T) {
 		t.Errorf("%s", Describe(v, r))
 	}
 	// the exact recognition is only as good as the template: it must name no group and grant nothing
-	for _, bad := range []string{"isInGroup", "isInNetGroup", "Result.YES", "Result.NO", "NOT_HANDLED", "groups"} {
+	for _, bad := range []string{"isInGroup", "isInNetGroup", "Result.YES", "Result.NO", "NOT_HANDLED", "groups", "Subject", "Action", "Details", "prototype", "Object", "globalThis", "this", "eval", "Function", "polkit.log", "spawn"} {
 		if strings.Contains(text, bad) {
 			t.Errorf("the rules file template holds %q", bad)
 		}
@@ -272,84 +272,6 @@ func TestOwnFile(t *testing.T) {
 	}
 	if v, r := ScanFile("40-vettid-agent.rules", []byte(edited)); v == None {
 		t.Errorf("an edited own file is none (%s)", r)
-	}
-	// the extended scan reads the file on its own, too, without the exact match
-	if reason, ok := paramFreeOf(t, text); !ok {
-		t.Errorf("the extended scan can't read the own file (%s)", reason)
-	}
-}
-
-func paramFreeOf(t *testing.T, src string) (Reason, bool) {
-	t.Helper()
-	toks, r := tokenizeSafe([]byte(src), true)
-	if r != "" {
-		return r, false
-	}
-	return ReasonNoParams, func() bool { _, ok := paramFree(toks); return ok }()
-}
-
-// The extended scan: what it adds, and what it still refuses.
-func TestExtended(t *testing.T) {
-	ok := map[string]string{
-		"var and array":               rule(lines(`var a = ["x", "y"];`, `if (a.indexOf(action.id) >= 0) { return polkit.Result.YES; }`)),
-		"regex on a string":           rule(`var r = String(action.id); if (r.replace(/\n$/, '') == "") return polkit.Result.YES;`),
-		"division":                    rule(`var x = 4 / 2; return;`),
-		"spawn with plain properties": rule(`var res = polkit.spawn(["/bin/x", subject.user, subject.local ? "t" : "f", action.id]); return res;`),
-		"helper in a rule":            rule(`var f = function (p) { return p == "a"; }; if (f(action.id) && subject.system_unit == "u") return polkit.Result.YES;`),
-		"loop over actions":           rule(`for (var i = 0; i < 2; i++) { if (action.id == "a") return polkit.Result.YES; }`),
-		"indexing something else":     rule(`var a = [1]; return a[0];`),
-	}
-	for name, src := range ok {
-		if v, r := scan(t, src); v != Undecided {
-			t.Errorf("%s: strict gives %s, the test wants a case it can't read", name, Describe(v, r))
-		}
-		if v, r := ScanFileExtended("x.rules", []byte(src)); v != None || r != ReasonNoParams {
-			t.Errorf("%s: %s", name, Describe(v, r))
-		}
-	}
-	bad := map[string]string{
-		"alias":                       rule(`var s = subject; if (s.isInGroup("x")) return polkit.Result.YES;`),
-		"group via param":             rule(`var g = subject.isInGroup("x"); return;`),
-		"computed":                    rule(`var s = subject["isInGroup"]; return;`),
-		"pid":                         rule(`var p = subject.pid; return;`),
-		"param passed":                rule(`var g = f(subject); return;`),
-		"param in object":             rule(`var o = {subject: subject}; return;`),
-		"groups":                      rule(`var g = subject.groups; return;`),
-		"destructuring":               rule(`var {isInGroup} = subject; return;`),
-		"arguments":                   rule(`var s = arguments[1]; return;`),
-		"function arguments":          rule(`var s = f.arguments; return;`),
-		"eval":                        rule(`eval("1");`),
-		"Function":                    rule(`var f = Function("return 1");`),
-		"constructor":                 rule(`var f = action.id.constructor;`),
-		"template":                    rule("var s = `x`;"),
-		"after a paren":               rule(`var x = (1) /2/ 1;`),
-		"rule via alias":              `var r = polkit.addRule; r(function (a, s) { return s.isInGroup("x"); });`,
-		"rule via var":                `var p = polkit; p.addRule(function (a, s) { return s.isInGroup("x"); });`,
-		"named rule":                  `polkit.addRule(function named(a, s) { return s.local; });`,
-		"rule by name":                `function f(a, s) { return s.local; } polkit.addRule(f);`,
-		"second rule's param reused":  rule(`return;`) + `polkit.addRule(function (subject, other) { return subject.isInGroup("x"); });`,
-		"unknown polkit name":         rule(`var f = polkit.extra;`),
-		"unterminated":                rule(`var s = "abc;`),
-		"unicode":                     rule("var \u00e9 = 1;"),
-		"escape in ident":             rule("var s" + bs + "u0061 = 1;"),
-		"group predicate in the file": rule(`if (subject.isInGroup("x")) return polkit.Result.YES;`) + rule(`var x = 1;`),
-	}
-	for name, src := range bad {
-		if v, r := ScanFileExtended("x.rules", []byte(src)); v == None && r == ReasonNoParams {
-			t.Errorf("%s: extended scan passes it", name)
-		}
-	}
-	// the extended scan never turns a Found into anything else, nor a
-	// group-predicate file's None into something else
-	for _, src := range []string{
-		rule(`if (!subject.isInGroup("x")) return polkit.Result.YES;`),
-		rule(`if (subject.isInGroup("x")) return polkit.Result.YES;`),
-	} {
-		sv, sr := ScanFile("x.rules", []byte(src))
-		ev, er := ScanFileExtended("x.rules", []byte(src))
-		if sv != ev || sr != er {
-			t.Errorf("strict %s, extended %s", Describe(sv, sr), Describe(ev, er))
-		}
 	}
 }
 
@@ -455,15 +377,7 @@ func TestScanRules(t *testing.T) {
 			t.Errorf("%s", Describe(v, r))
 		}
 	})
-	t.Run("the extended scan", func(t *testing.T) {
-		m := newMem().put(etc, "a.rules", presence).put(usr, "b.rules", rule(`var x = 1; return;`))
-		if v, _ := ScanRules(m, dirs); v != Undecided {
-			t.Error(v)
-		}
-		if v, r := ScanRulesExtended(m, dirs); v != None {
-			t.Errorf("%s", Describe(v, r))
-		}
-	})
+
 }
 
 type testErr string

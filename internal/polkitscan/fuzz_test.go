@@ -10,29 +10,73 @@ import (
 
 var negGroup = regexp.MustCompile(`![ \t\r\n\v\f]*[A-Za-z_$][A-Za-z0-9_$]*[ \t\r\n\v\f]*\.[ \t\r\n\v\f]*isIn`)
 
-var banned = regexp.MustCompile(`(^|[^A-Za-z0-9_$])(isInGroup|isInNetGroup|eval|Function|arguments|constructor)($|[^A-Za-z0-9_$])`)
-
 var addCall = regexp.MustCompile(`polkit[ \t\r\n\v\f]*\.[ \t\r\n\v\f]*add(Admin)?Rule`)
 
-var stringLit = regexp.MustCompile(`"(\\[\s\S]|[^"\\\n])*"|'(\\[\s\S]|[^'\\\n])*'`)
+// codeOf is src with its strings replaced by "" and its comments removed, by
+// a second, independent reading (a plain left-to-right state machine). ok is
+// false when a string or a comment doesn't end.
+func codeOf(src string) (code string, ok bool) {
+	var b strings.Builder
+	for i := 0; i < len(src); {
+		c := src[i]
+		switch {
+		case c == '"' || c == '\'':
+			j := i + 1
+			for ; j < len(src) && src[j] != c; j++ {
+				if src[j] == '\\' {
+					j++
+				}
+				if j < len(src) && (src[j] == '\n' || src[j] == '\r') && src[j-1] != '\\' {
+					return "", false
+				}
+			}
+			if j >= len(src) {
+				return "", false
+			}
+			b.WriteString(`""`)
+			i = j + 1
+		case strings.HasPrefix(src[i:], "//"):
+			j := i + 2
+			for j < len(src) && src[j] != '\n' && src[j] != '\r' && !strings.HasPrefix(src[j:], "\u2028") && !strings.HasPrefix(src[j:], "\u2029") {
+				j++
+			}
+			b.WriteByte(' ')
+			i = j
+		case strings.HasPrefix(src[i:], "/*"):
+			j := strings.Index(src[i+2:], "*/")
+			if j < 0 {
+				return "", false
+			}
+			b.WriteByte(' ')
+			i += 2 + j + 2
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String(), true
+}
 
-// noneOracle holds for every input the strict scan answers None to and
-// that has no "/" (so no comment can hide anything from a plain text
-// search): the text is empty, or it is made of addRule and addAdminRule
-// calls, and (leaving out the string literals) holds none of the things the
-// whitelist refuses.
+// noneOracle holds for every input the scan answers None (clear) to: the
+// text, leaving out its strings and comments, is empty, or it is made of
+// addRule and addAdminRule calls and holds none of the things the whitelist
+// refuses. It gives the reason it fails, or "".
 func noneOracle(src string) string {
-	if strings.Trim(src, " \t\r\n\v\f;\u2028\u2029") == "" {
+	code, ok := codeOf(src)
+	if !ok {
+		return "none with a string or comment that doesn't end"
+	}
+	if strings.Trim(code, " \t\r\n\v\f;\u2028\u2029") == "" {
 		return ""
 	}
-	if !addCall.MatchString(src) {
+	if !addCall.MatchString(code) {
 		return "none without a rule"
 	}
-	code := stringLit.ReplaceAllString(src, `""`)
 	for _, op := range []string{"===", "!==", "==", "!="} {
 		code = strings.ReplaceAll(code, op, " ")
 	}
-	for _, bad := range []string{"`", "eval", "Function", "\\", "=", "var ", "let ", "const ", "for", "while", "arguments", "switch", "["} {
+	for _, bad := range []string{"`", "eval", "Function", "\\", "=", "var ", "let ", "const ", "for", "while", "arguments", "switch", "[",
+		"/", "<!--", "-->", "++", "--", "this", "Subject", "Action", "Details", "Object", "prototype", "defineProperty", "assign", "spawn", "globalThis"} {
 		if strings.Contains(code, bad) && !(bad == "[" && strings.Contains(code, "addAdminRule")) {
 			return "none with " + bad
 		}
@@ -45,18 +89,21 @@ func noneOracle(src string) string {
 
 func fuzzSeeds(f *testing.F) {
 	for _, s := range []string{
-		"", "polkit.addRule(", "`", "\"", "'", "/*", "//", "/", "\\u0061",
+		"", "polkit.addRule(", "`", "\"", "'", "/*", "//", "/", "\\u0061", "<!--", "-->", "++", "a++ /b/ 1",
 		rule(`if (subject.isInGroup("x")) return polkit.Result.YES;`),
 		rule(`if (!subject.isInGroup("x")) return polkit.Result.YES;`),
 		rule(`if (subject.isInGroup("x")) return polkit.Result.NO; return polkit.Result.YES;`),
 		rule(`var s = subject; if (s.isInGroup("x")) return polkit.Result.YES;`),
 		rule(`if (subject["isInGroup"]("x")) return polkit.Result.YES;`),
 		rule("if (action.id == `a`) return;"),
-		rule("// c  if (!subject.isInGroup(\"x\")) return polkit.Result.YES;"),
+		rule("// c\u2028 if (!subject.isInGroup(\"x\")) return polkit.Result.YES;"),
 		admin(`return ["unix-group:sudo"];`),
 		"polkit.addRule(function(action, subject) { if (!/^[0-9]+$/.test(subject.user)) return; });",
 		"\x00\xff\xfe polkit.addRule",
 	} {
+		f.Add([]byte(s))
+	}
+	for _, s := range brokenInputs() {
 		f.Add([]byte(s))
 	}
 	if files, _ := filepath.Glob(filepath.Join("testdata", "stock", "*", "*", "*.rules")); len(files) > 0 {
@@ -68,65 +115,50 @@ func fuzzSeeds(f *testing.F) {
 	}
 }
 
-// FuzzScanFile: the scan never panics, never gives None to something the
-// oracle doesn't allow, and the extended scan never turns a Found into
-// anything else.
+// FuzzScanFile: the scan never panics, and never gives None (by the
+// whitelist) to what the oracle doesn't allow. The list is switched off: it
+// is exact files, and the fuzzer can't reach them.
 func FuzzScanFile(f *testing.F) {
 	fuzzSeeds(f)
 	f.Fuzz(func(t *testing.T, src []byte) {
-		sv, sr := ScanFile("x.rules", src)
-		ev, er := ScanFileExtended("x.rules", src)
-		if sv == "" || ev == "" || sr == "" || er == "" {
-			t.Fatalf("empty answer: %q %q", sv, ev)
+		v, r := ScanFile("x.rules", src)
+		if v == "" || r == "" {
+			t.Fatalf("empty answer: %q %q", v, r)
 		}
-		if sv == Found && ev != Found {
-			t.Fatalf("extended %s for strict found", Describe(ev, er))
-		}
-		if sv == Undecided && ev == Found {
-			t.Fatalf("extended found for strict undecided")
-		}
-		if sv == None && sr == ReasonClear && !strings.Contains(string(src), "/") {
+		if v == None && r == ReasonClear {
 			if why := noneOracle(string(src)); why != "" {
 				t.Fatalf("%s: %q", why, src)
 			}
 		}
-		if ev == None && er == ReasonNoParams && !strings.Contains(string(src), "/") {
-			code := stringLit.ReplaceAllString(string(src), `""`)
-			if banned.MatchString(code) || strings.Contains(code, "`") {
-				t.Fatalf("extended none with a banned word: %q", src)
-			}
-		}
 	})
 }
 
-// FuzzTokenize: the tokenizer never panics except by its own failure,
-// in both modes, and every token has text but a regular expression's.
+// FuzzTokenize: the tokenizer never panics except by its own failure, and
+// every token has text but a string's.
 func FuzzTokenize(f *testing.F) {
 	fuzzSeeds(f)
 	f.Fuzz(func(t *testing.T, src []byte) {
-		for _, loose := range []bool{false, true} {
-			toks, r := tokenizeSafe(src, loose)
-			if r != "" && toks != nil {
-				t.Fatal("tokens with a failure")
-			}
-			for _, k := range toks {
-				if k.s == "" && k.kind != tRegex && k.kind != tStr {
-					t.Fatalf("empty token %v", k.kind)
-				}
+		toks, r := tokenizeSafe(src)
+		if r != "" && toks != nil {
+			t.Fatal("tokens with a failure")
+		}
+		for _, k := range toks {
+			if k.s == "" && k.kind != tStr {
+				t.Fatalf("empty token %v", k.kind)
 			}
 		}
 	})
 }
 
-// Garbage is never None: every byte string of a seed set, cut and
-// mangled, is None only when the oracle says it may be.
+// Garbage is never None: a good file with one byte changed is None only when
+// the oracle says it may be.
 func TestGarbageIsNeverNone(t *testing.T) {
 	good := rule(`if (action.id == "a" && subject.isInGroup("g")) { return polkit.Result.YES; }`)
 	for i := 0; i < len(good); i++ {
-		for _, b := range []byte{0, '`', '"', '\'', '\\', '!', '[', '(', '{', '='} {
+		for _, b := range []byte{0, '`', '"', '\'', '\\', '!', '[', '(', '{', '=', '/', '<', '-', '+'} {
 			m := []byte(good)
 			m[i] = b
-			if v, r := ScanFile("x.rules", m); v == None && !strings.Contains(string(m), "/") {
+			if v, r := ScanFile("x.rules", m); v == None && r == ReasonClear {
 				if why := noneOracle(string(m)); why != "" {
 					t.Errorf("%s (%s): %q", why, r, m)
 				}

@@ -41,7 +41,6 @@ const (
 	ReasonClear        Reason = "polkitscan:clear"          // None: every rule is in the whitelist
 	ReasonOwnFile      Reason = "polkitscan:own_file"       // None: this tool's own rules file, exactly
 	ReasonNotLoaded    Reason = "polkitscan:not_loaded"     // None: polkit reads only names ending in ".rules"
-	ReasonNoParams     Reason = "polkitscan:param_free"     // None (extended): the subject's groups are never reached
 	ReasonAbsence      Reason = "polkitscan:absence_grant"  // Found: YES under a negated group predicate
 	ReasonEarlyReturn  Reason = "polkitscan:early_return"   // Found: a non-YES return under a group, then a YES
 	ReasonParse        Reason = "polkitscan:parse"          // Undecided: not in the grammar
@@ -49,6 +48,7 @@ const (
 	ReasonTemplate     Reason = "polkitscan:template"       // Undecided: a template literal
 	ReasonRegex        Reason = "polkitscan:regex"          // Undecided: a regular expression (or a division)
 	ReasonEscape       Reason = "polkitscan:escape"         // Undecided: an escape in an identifier, or in a group name
+	ReasonHTMLComment  Reason = "polkitscan:html_comment"   // Undecided: "<!--" or "-->" outside a string or comment
 	ReasonUnicode      Reason = "polkitscan:unicode"        // Undecided: a character outside ASCII outside a string or comment
 	ReasonUnknownToken Reason = "polkitscan:unknown_token"  // Undecided: a token not in the whitelist
 	ReasonUnknownCall  Reason = "polkitscan:unknown_call"   // Undecided: a call that is not a known polkit API
@@ -83,17 +83,10 @@ const (
 // ".rules" is a file polkit doesn't read (polkitbackendjsauthority.cpp
 // load_scripts tests g_str_has_suffix (name, ".rules")), so it is None.
 //
-// This is the strict scan: the whitelist of strict.go and nothing more.
-func ScanFile(name string, src []byte) (Verdict, Reason) { return scanFile(name, src, false) }
-
-// ScanFileExtended is ScanFile, and for a file the strict scan can't read it
-// also tries the parameter-free scan of taint.go: a file whose rules never
-// let their subject parameter go anywhere but to a handful of properties
-// has no way to reach the caller's groups. It never turns Found or
-// Undecided of a file that holds a group predicate into None.
-func ScanFileExtended(name string, src []byte) (Verdict, Reason) { return scanFile(name, src, true) }
-
-func scanFile(name string, src []byte, extended bool) (v Verdict, r Reason) {
+// The answer is the whitelist of strict.go, with two exact recognitions
+// before it: this tool's own rules file, and the files of the table in
+// listed.go, each by the sha256 of its whole content.
+func ScanFile(name string, src []byte) (v Verdict, r Reason) {
 	if !strings.HasSuffix(name, ".rules") {
 		return None, ReasonNotLoaded
 	}
@@ -107,28 +100,22 @@ func scanFile(name string, src []byte, extended bool) (v Verdict, r Reason) {
 	if _, err := admincheck.ParseRulesFile(string(src)); err == nil {
 		return None, ReasonOwnFile
 	}
+	if e := listedEntry(src); e != nil {
+		return None, ListedReason(e)
+	}
 	defer func() {
 		if e := recover(); e != nil {
 			v, r = Undecided, ReasonInternal
 		}
 	}()
-	toks, ferr := tokenizeSafe(src, false)
+	toks, ferr := tokenizeSafe(src)
 	if ferr != "" {
-		v, r = Undecided, ferr
-	} else {
-		v, r = strictScan(toks)
+		return Undecided, ferr
 	}
-	if extended && v == Undecided {
-		if loose, e := tokenizeSafe(src, true); e == "" {
-			if reason, ok := paramFree(loose); ok {
-				return None, reason
-			}
-		}
-	}
-	return v, r
+	return strictScan(toks)
 }
 
-func tokenizeSafe(src []byte, loose bool) (toks []token, r Reason) {
+func tokenizeSafe(src []byte) (toks []token, r Reason) {
 	defer func() {
 		if e := recover(); e != nil {
 			f, ok := e.(failure)
@@ -138,7 +125,7 @@ func tokenizeSafe(src []byte, loose bool) (toks []token, r Reason) {
 			toks, r = nil, f.r
 		}
 	}()
-	return tokenize(src, loose), ""
+	return tokenize(src), ""
 }
 
 // ScanRules judges the rules polkitd would read from dirs (DefaultDirs for
@@ -148,18 +135,14 @@ func tokenizeSafe(src []byte, loose bool) (toks []token, r Reason) {
 // none is skipped. The order matters only between rules, and the scan
 // answers None only when no rule has a group-conditioned result but YES, so
 // it holds in any order. Found beats Undecided beats None.
-func ScanRules(src Source, dirs []string) (Verdict, Reason) { return scanRules(src, dirs, false) }
-
-// ScanRulesExtended is ScanRules with ScanFileExtended's reading of each file.
-func ScanRulesExtended(src Source, dirs []string) (Verdict, Reason) {
-	return scanRules(src, dirs, true)
-}
-
-type ruleFile struct{ dir, name string }
-
-func scanRules(src Source, dirs []string, extended bool) (Verdict, Reason) {
+//
+// The answer is the AND over every file of every folder: one Undecided file
+// makes it Undecided. Its reason, for None, is ReasonClear when every file
+// is clear by the whitelist, and the first listed entry's (ListedReason)
+// when every file is clear or listed and at least one is listed.
+func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 	var files []ruleFile
-	worst, why := None, ReasonClear
+	worst, why, listed := None, ReasonClear, Reason("")
 	note := func(v Verdict, r Reason) {
 		if v == Found && worst != Found || v == Undecided && worst == None {
 			worst, why = v, r
@@ -217,11 +200,19 @@ func scanRules(src Source, dirs []string, extended bool) (Verdict, Reason) {
 		if total += len(b); total > MaxTotal {
 			return Undecided, ReasonTooLarge
 		}
-		v, r := scanFile(f.name, b, extended)
+		v, r := ScanFile(f.name, b)
+		if v == None && listed == "" && strings.HasPrefix(string(r), listedPrefix) {
+			listed = r
+		}
 		note(v, r)
+	}
+	if worst == None && listed != "" {
+		return None, listed
 	}
 	return worst, why
 }
+
+type ruleFile struct{ dir, name string }
 
 func (v Verdict) String() string { return string(v) }
 

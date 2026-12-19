@@ -14,7 +14,6 @@ const (
 	tNum
 	tStr
 	tPunct
-	tRegex // a regular expression literal (loose mode only); s is empty
 )
 
 type token struct {
@@ -51,13 +50,8 @@ func lineEnd(src []byte, i int) int {
 
 const punct1 = "{}()[];,.<>=!+-*%&|^~?:"
 
-// tokenize reads src. In loose mode (the extended scan) it also reads regular
-// expression literals as inert tokens, and a "/" that is a division: after a
-// name that is not a keyword, a number, a string or a regular expression a
-// "/" is a division, after an operator, "(", "{", "," or ";" or a keyword like
-// return it starts a regular expression, and after ")", "]" or "}" JavaScript
-// can't be told apart by a tokenizer, so that is a failure.
-func tokenize(src []byte, loose bool) []token {
+// tokenize reads src.
+func tokenize(src []byte) []token {
 	var toks []token
 	nl := false
 	for i := 0; i < len(src); {
@@ -99,11 +93,7 @@ func tokenize(src []byte, loose bool) []token {
 				}
 				i = end + 2
 			default:
-				if !loose {
-					fail(ReasonRegex) // a regular expression, or a division
-				}
-				i = slash(src, i, &toks, nl)
-				nl = false
+				fail(ReasonRegex) // a regular expression, or a division: the whitelist has neither
 			}
 		case c == '"' || c == '\'':
 			j, esc := i+1, false
@@ -150,8 +140,15 @@ func tokenize(src []byte, loose bool) []token {
 			nl = false
 			i = j
 		default:
+			// The engine reads "<!--" anywhere and "-->" at the start of a
+			// line as the start of a line comment (HTML-like comments, ECMAScript
+			// Annex B). They hide code from a tokenizer that doesn't know them, so a
+			// file with either outside a string or a comment is refused.
+			if hasPrefix(src[i:], "<!--") || hasPrefix(src[i:], "-->") {
+				fail(ReasonHTMLComment)
+			}
 			op := ""
-			for _, o := range []string{"===", "!==", "==", "!=", "&&", "||"} {
+			for _, o := range []string{"===", "!==", "==", "!=", "&&", "||", "++", "--"} {
 				if len(src)-i >= len(o) && string(src[i:i+len(o)]) == o {
 					op = o
 					break
@@ -183,54 +180,6 @@ func containsByte(s string, c byte) bool {
 	return false
 }
 
-// slash reads a "/" that is not a comment, in loose mode, at src[i], and
-// returns the index after it.
-func slash(src []byte, i int, toks *[]token, nl bool) int {
-	var prev token
-	if n := len(*toks); n > 0 {
-		prev = (*toks)[n-1]
-	}
-	switch {
-	case prev.kind == tNum || prev.kind == tStr || prev.kind == tRegex,
-		prev.kind == tIdent && !beforeArray[prev.s]:
-		*toks = append(*toks, token{kind: tPunct, s: "/", nl: nl}) // a division
-		return i + 1
-	case prev.kind == tPunct && (prev.s == ")" || prev.s == "]" || prev.s == "}"):
-		fail(ReasonRegex)
-	}
-	inClass := false
-	j := i + 1
-	for ; ; j++ {
-		if j >= len(src) || src[j] == '\n' || src[j] == '\r' || lineEnd(src, j) > 0 {
-			fail(ReasonUnterminated)
-		}
-		c := src[j]
-		if c == '\\' {
-			j++
-			if j >= len(src) {
-				fail(ReasonUnterminated)
-			}
-			continue
-		}
-		if c == '[' {
-			inClass = true
-		} else if c == ']' {
-			inClass = false
-		} else if c == '/' && !inClass {
-			break
-		}
-	}
-	j++
-	for j < len(src) && (isIdentStart(src[j]) || isDigit(src[j])) {
-		j++ // the flags
-	}
-	if j < len(src) && (src[j] == '\\' || src[j] >= 0x80) {
-		fail(ReasonEscape)
-	}
-	*toks = append(*toks, token{kind: tRegex, nl: nl})
-	return j
-}
-
 // numberEnd is the end of the number literal at src[i]: hexadecimal, or
 // decimal digits with an optional fraction and exponent.
 func numberEnd(src []byte, i int) int {
@@ -259,3 +208,5 @@ func numberEnd(src []byte, i int) int {
 	}
 	return j
 }
+
+func hasPrefix(b []byte, p string) bool { return len(b) >= len(p) && string(b[:len(p)]) == p }

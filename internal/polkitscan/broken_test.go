@@ -1,0 +1,119 @@
+package polkitscan
+
+import (
+	"strings"
+	"testing"
+)
+
+// The strict file that a "none" neighbor must not hide: it grants on a
+// group's presence and answers NO otherwise, so it is clear by itself.
+const wheelRule = `polkit.addRule(function(action, subject) { if (action.id == "org.example.x" && subject.isInGroup("wheel")) { return polkit.Result.YES; } return polkit.Result.NO; });` + "\n"
+
+// brokenInputs are files that took a parameter-free reading of the rules
+// apart: one that changes what the engine hands out, one that hides code
+// from a tokenizer, one that a "/" is read wrongly in. Each is Undecided
+// here, alone and beside wheelRule.
+func brokenInputs() map[string]string {
+	return map[string]string{
+		"Subject replaced":      `Subject = function () { var o = {}; o["isIn" + "Group"] = function (g) { return o.groups.indexOf(g) < 0; }; return o; };`,
+		"Subject declared":      `function Subject() { var o = {}; o["isIn" + "Group"] = function (g) { return o.groups.indexOf(g) < 0; }; return o; }`,
+		"Action replaced":       `Action = function () { return {}; };`,
+		"Details replaced":      `var Details = function () { return {}; };`,
+		"Subject in a rule":     `polkit.addRule(function (action, subject) { Subject = function () { return {}; }; });`,
+		"Result swapped":        `var y = polkit.Result.YES; polkit.Result.YES = polkit.Result.NO; polkit.Result.NO = y;`,
+		"Result defineProperty": `Object.defineProperty(polkit.Result, "YES", { value: "no" });`,
+		"Result assign":         `Object.assign(polkit.Result, { YES: "no", NO: "yes" });`,
+		"prototype groups":      `Object.defineProperty(Object.getPrototypeOf({}), "groups", { set: function (v) {}, get: function () { return ["wheel"]; }, configurable: true });`,
+		"html open comment":     "<!-- /*\n" + strings.TrimSpace(`polkit.addRule(function (action, subject) { if (!subject.isInGroup("wheel")) return polkit.Result.YES; });`) + "\n// */\n",
+		"html close comment":    "polkit.log(\"x\");\n--> /*\n" + `polkit.addRule(function (action, subject) { if (!subject.isInGroup("wheel")) return polkit.Result.YES; });` + "\n// */\n",
+		"html open after code":  "var a = 1; <!-- /*\n" + `polkit.addRule(function (action, subject) { if (!subject.isInGroup("wheel")) return polkit.Result.YES; });` + "\n// */\n",
+		"division after ++":     `var a = 1; polkit.addRule(function (action, subject) { var r = a++ /subject.isInGroup("wheel")/ 1; if (r > 1e9) return polkit.Result.YES; });`,
+		"regex after of":        "try { for (var q of /a/*1) {} } catch (e) {}\n" + `polkit.addRule(function (action, subject) { if (!subject.isInGroup("wheel")) return polkit.Result.YES; });` + "\n// */\n",
+		"regex after yield":     "function* g(){ yield /a/*1; polkit.addRule(function (action, subject) { if (!subject.isInGroup(\"wheel\")) return polkit.Result.YES; });\n// */ }\n",
+		"regex after await":     "async function g(){ await /a/*1; polkit.addRule(function (action, subject) { if (!subject.isInGroup(\"wheel\")) return polkit.Result.YES; });\n// */ }\n",
+	}
+}
+
+func TestBrokenInputsAreUndecided(t *testing.T) {
+	dirs := DefaultDirs("")
+	for name, src := range brokenInputs() {
+		if v, r := ScanFile("x.rules", []byte(src)); v != Undecided {
+			t.Errorf("%s alone: %s", name, Describe(v, r))
+		}
+		if v, r := ScanFile("x.rules", []byte(wheelRule)); v != None || r != ReasonClear {
+			t.Fatalf("the strict file: %s", Describe(v, r))
+		}
+		for _, d := range dirs {
+			for _, nm := range []string{"00-a.rules", "99-z.rules"} {
+				m := newMem().put(etc, "50-wheel.rules", wheelRule).put(d, nm, src)
+				if v, r := ScanRules(m, dirs); v != Undecided {
+					t.Errorf("%s as %s in %s beside the strict file: %s", name, nm, d, Describe(v, r))
+				}
+			}
+		}
+	}
+}
+
+// Strict has no assignment, no call but the known ones, no property of a name
+// it doesn't own: each of the engine-changing forms is refused for the
+// token it can't read, and the code says which.
+func TestStrictRefusesWhatChangesTheEngine(t *testing.T) {
+	cases := []struct {
+		name, src string
+		want      Reason
+	}{
+		{"assign Subject in a rule", rule(`Subject = function () { return {}; };`), ReasonParse},
+		{"assign Action in a rule", rule(`Action = 1;`), ReasonParse},
+		{"assign polkit.Result.YES", rule(`polkit.Result.YES = polkit.Result.NO;`), ReasonParse},
+		{"assign polkit.x", rule(`polkit.x = 1;`), ReasonParse},
+		{"defineProperty", rule(`Object.defineProperty(polkit.Result, "YES", {});`), ReasonParse},
+		{"Object.assign", rule(`Object.assign(polkit.Result, {});`), ReasonParse},
+		{"prototype", rule(`Object.prototype.groups = 1;`), ReasonParse},
+		{"getPrototypeOf", rule(`Object.getPrototypeOf({});`), ReasonParse},
+		{"top-level function", `function Subject() {}`, ReasonHelper},
+		{"top-level var", `var Details = 1;`, ReasonAlias},
+		{"top-level assignment", `Subject = 1;`, ReasonParse},
+		{"top-level call", `Object.defineProperty(polkit, "x", {});`, ReasonParse},
+		{"html comment", `<!-- x`, ReasonHTMLComment},
+		{"html comment in a rule", rule("<!-- x\nreturn;"), ReasonHTMLComment},
+		{"html close", "-->", ReasonHTMLComment},
+		{"html close after a line", rule("return;") + "--> x\n", ReasonHTMLComment},
+		{"division", `a / b`, ReasonRegex},
+		{"regex", `/a/`, ReasonRegex},
+		{"increment", rule(`a++;`), ReasonParse},
+		{"decrement", rule(`--a;`), ReasonParse},
+	}
+	for _, c := range cases {
+		if v, r := ScanFile("x.rules", []byte(c.src)); v != Undecided || r != c.want {
+			t.Errorf("%s: %s, want undecided (%s)", c.name, Describe(v, r), c.want)
+		}
+	}
+	// markers inside a string or a comment are inert
+	for _, src := range []string{rule(`if (action.id == "<!--" && subject.isInGroup("g")) return polkit.Result.YES;`), "// <!-- -->\n" + rule(`return;`), "/* --> <!-- */" + rule(`return;`)} {
+		if v, r := ScanFile("x.rules", []byte(src)); v != None {
+			t.Errorf("%q: %s", src, Describe(v, r))
+		}
+	}
+}
+
+// The list never makes a folder none beside a file that is Undecided.
+func TestListedFilesBesideOthers(t *testing.T) {
+	var e *ListedEntry = &Listed[0]
+	text := stockText(t, "fedora-45/plasma-setup/plasma-setup-polkit.rules")
+	dirs := DefaultDirs("")
+	m := newMem().put(usr, "a.rules", string(text)).put(etc, "b.rules", wheelRule)
+	if v, r := ScanRules(m, dirs); v != None || r != ListedReason(e) {
+		t.Errorf("listed beside clear: %s", Describe(v, r))
+	}
+	m.put(usr, "c.rules", "garbage `")
+	if v, _ := ScanRules(m, dirs); v != Undecided {
+		t.Errorf("listed beside garbage: %s", v)
+	}
+	m = newMem().put(usr, "a.rules", string(text)).put(usr, "z.rules", rule(`if (!subject.isInGroup("g")) return polkit.Result.YES;`))
+	if v, _ := ScanRules(m, dirs); v != Found {
+		t.Errorf("listed beside an absence grant: %s", v)
+	}
+	if v, r := ScanRules(newMem().put(usr, "b.rules", wheelRule), dirs); v != None || r != ReasonClear {
+		t.Errorf("clear only: %s", Describe(v, r))
+	}
+}
