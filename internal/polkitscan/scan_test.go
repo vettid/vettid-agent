@@ -364,6 +364,18 @@ func TestScanRules(t *testing.T) {
 			t.Error(Describe(v, r))
 		}
 	})
+	t.Run("a folder that is not what it was after the reads is undecided", func(t *testing.T) {
+		m := newMem().put(etc, "a.rules", presence)
+		m.dirs[usr] = map[string]memFile{} // no .rules name at all
+		m.checkErr[usr] = ErrAbsent
+		if v, r := run(m); v != Undecided || r != ReasonGone {
+			t.Error(Describe(v, r))
+		}
+		m.checkErr[usr] = ErrSymlink
+		if v, r := run(m); v != Undecided || r != ReasonSymlink {
+			t.Error(Describe(v, r))
+		}
+	})
 	t.Run("too many files", func(t *testing.T) {
 		m := newMem()
 		for i := 0; i <= MaxFiles; i++ {
@@ -408,5 +420,124 @@ func TestDefaultDirs(t *testing.T) {
 	want := "/r/etc/polkit-1/rules.d /r/run/polkit-1/rules.d /r/usr/local/share/polkit-1/rules.d /r/usr/share/polkit-1/rules.d"
 	if got != want {
 		t.Error(got)
+	}
+}
+
+// The "else" of a condition with a negated group predicate runs on the
+// group's presence (or on a mix): a YES in it is no absence grant, so it is
+// not Found; the negated predicate makes the rule Undecided, never None.
+func TestElseOfNegatedGroupTest(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want Verdict
+		why  Reason
+	}{
+		{"braces", `if (!subject.isInGroup("x")) { return polkit.Result.NO; } else { return polkit.Result.YES; }`, Undecided, ReasonNegGroup},
+		{"no braces", `if (!subject.isInGroup("x")) return polkit.Result.NO; else return polkit.Result.YES;`, Undecided, ReasonNegGroup},
+		{"empty then", `if (!subject.isInGroup("x")) { } else { return polkit.Result.YES; }`, Undecided, ReasonNegGroup},
+		{"net group", `if (!subject.isInNetGroup("x")) { } else return polkit.Result.YES;`, Undecided, ReasonNegGroup},
+		{"negated or", `if (!(subject.isInGroup("a") || subject.isInGroup("b"))) { } else { return polkit.Result.YES; }`, Undecided, ReasonNegGroup},
+		{"mixed predicates", `if (subject.isInGroup("x") && !subject.isInGroup("y")) { } else { return polkit.Result.YES; }`, Undecided, ReasonNegGroup},
+		{"nested in a then", `if (action.id == "a") { if (!subject.isInGroup("x")) { } else { return polkit.Result.YES; } }`, Undecided, ReasonNegGroup},
+		{"nested in the else", `if (action.id == "a") { return polkit.Result.NO; } else { if (!subject.isInGroup("x")) { } else { return polkit.Result.YES; } }`, Undecided, ReasonNegGroup},
+		{"else if chain", `if (!subject.isInGroup("x")) { } else if (subject.local) { return polkit.Result.YES; }`, Undecided, ReasonNegGroup},
+		// a YES under the negated test itself is still the absence grant
+		{"YES in the then, NO in the else", `if (!subject.isInGroup("x")) { return polkit.Result.YES; } else { return polkit.Result.NO; }`, Found, ReasonAbsence},
+		// the else of an un-negated test is the absence
+		{"else of a plain group test", `if (subject.isInGroup("x")) { return polkit.Result.NO; } else { return polkit.Result.YES; }`, Found, ReasonAbsence},
+		{"else of a double negation", `if (!!subject.isInGroup("x")) { } else return polkit.Result.YES;`, Found, ReasonAbsence},
+		{"else of an or of groups", `if (subject.isInGroup("a") || subject.isInGroup("b")) { } else return polkit.Result.YES;`, Found, ReasonAbsence},
+		{"negated in a nested else of a negation", `if (!subject.isInGroup("x")) { } else { if (subject.isInGroup("y")) { } else { return polkit.Result.YES; } }`, Found, ReasonAbsence},
+	}
+	for _, c := range cases {
+		if v, r := scan(t, rule(c.body)); v != c.want || r != c.why {
+			t.Errorf("%s: %s, want %s (%s)", c.name, Describe(v, r), c.want, c.why)
+		}
+	}
+}
+
+// A rule function can't take a reserved word of JavaScript as a parameter.
+func TestReservedParameterNames(t *testing.T) {
+	words := []string{"if", "return", "function", "var", "this", "null", "true", "false", "new", "typeof", "delete", "in", "instanceof", "void", "with", "class", "const", "let", "yield", "await", "enum", "export", "import", "super", "extends", "static", "implements", "interface", "package", "private", "protected", "public", "arguments", "eval"}
+	for _, w := range words {
+		for _, src := range []string{
+			"polkit.addRule(function(" + w + ", subject) { });",
+			"polkit.addRule(function(action, " + w + ") { });",
+			"polkit.addAdminRule(function(" + w + ", subject) { });",
+		} {
+			if v, r := scan(t, src); v != Undecided || r != ReasonParse {
+				t.Errorf("%q: %s", src, Describe(v, r))
+			}
+		}
+	}
+	for _, src := range []string{
+		"polkit.addRule(function(a, s) { if (!s.isInGroup(\"x\")) return polkit.Result.YES; });",
+		"polkit.addRule(function(act, subj) { });",
+	} {
+		if v, r := scan(t, src); v == Undecided && r == ReasonParse {
+			t.Errorf("ordinary names refused: %q", src)
+		}
+	}
+	if v, _ := scan(t, "polkit.addRule(function(a, s) { });"); v != None {
+		t.Error(v)
+	}
+}
+
+// Two registrations on one line with no ";" are a syntax error in JavaScript;
+// a line break between them is automatic semicolon insertion.
+func TestTwoRegistrationsOnALine(t *testing.T) {
+	one := `polkit.addRule(function(action, subject) { return; })`
+	for name, c := range map[string]struct {
+		src  string
+		want Verdict
+	}{
+		"same line":                               {one + " " + one, Undecided},
+		"same line, no space":                     {one + one, Undecided},
+		"same line, comment":                      {one + " /* c */ " + one, Undecided},
+		"after a block comment with a line break": {one + " /* c\n */ " + one, None},
+		"semicolon":                               {one + "; " + one, None},
+		"line break":                              {one + "\n" + one, None},
+		"CR":                                      {one + "\r" + one, None},
+		"line comment, then line":                 {one + " // c\n" + one, None},
+		"semicolon and none":                      {one + ";", None},
+		"no semicolon at the end":                 {one, None},
+		"admin, same line":                        {`polkit.addAdminRule(function(action, subject) { return null; }) ` + one, Undecided},
+		"junk after":                              {one + " foo", Undecided},
+	} {
+		if v, r := scan(t, c.src); v != c.want {
+			t.Errorf("%s: %s, want %s", name, Describe(v, r), c.want)
+		}
+	}
+	if v, r := scan(t, one+" "+one); r != ReasonParse {
+		t.Errorf("same line: %s", Describe(v, r))
+	}
+	// a Found before the second registration stays Found
+	abs := `polkit.addRule(function(action, subject) { if (!subject.isInGroup("x")) return polkit.Result.YES; })`
+	if v, _ := scan(t, abs+" "+one); v != Found {
+		t.Error(v)
+	}
+}
+
+// A trailing comma in an admin rule's list is valid JavaScript and accepted;
+// an empty element is not.
+func TestAdminListCommas(t *testing.T) {
+	for name, c := range map[string]struct {
+		body string
+		want Verdict
+	}{
+		"trailing comma":        {`return ["unix-group:wheel",];`, None},
+		"trailing comma, two":   {`return ["a", "b",];`, None},
+		"no trailing comma":     {`return ["unix-group:wheel"];`, None},
+		"empty list":            {`return [];`, None},
+		"only a comma":          {`return [,];`, Undecided},
+		"double comma":          {`return ["a",,"b"];`, Undecided},
+		"double trailing comma": {`return ["a",,];`, Undecided},
+		"leading comma":         {`return [,"a"];`, Undecided},
+		"missing comma":         {`return ["a" "b"];`, Undecided},
+	} {
+		if v, r := scan(t, admin(c.body)); v != c.want {
+			t.Errorf("%s: %s, want %s", name, Describe(v, r), c.want)
+		}
 	}
 }
