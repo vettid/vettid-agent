@@ -296,7 +296,8 @@ func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
 	}
 	systemctl(t, "daemon-reload")
 	out, err := exec.Command("systemctl", "start", "--", PolicyCheckServiceUnit).CombinedOutput()
-	logs, _ := exec.Command("journalctl", "-u", PolicyCheckServiceUnit, "-n", "40", "--no-pager", "-o", "cat").CombinedOutput()
+	// Only this start's lines: the journal keeps those of earlier runs.
+	logs, _ := exec.Command("journalctl", "_SYSTEMD_INVOCATION_ID="+show(t, PolicyCheckServiceUnit, "InvocationID"), "--no-pager", "-o", "cat").CombinedOutput()
 	t.Logf("the probe's output:\n%s", logs)
 	if err != nil {
 		t.Fatalf("the probe failed under the unit: %v\n%s", err, out)
