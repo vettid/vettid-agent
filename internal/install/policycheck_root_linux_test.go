@@ -276,9 +276,11 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 // ProtectKernelTunables=yes leaves /run writable under ProtectSystem=strict
 // unless ReadOnlyPaths=/run says otherwise.
 func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
-	_, prog, dropin := setupPolicyCheckRoot(t)
 	// polkit's own folder is made, if it is not there, so that a write
-	// under it is a real test, and taken away if the test made it.
+	// under it is a real test, and taken away if the test made it. Made
+	// before the units are installed and taken away after they are gone
+	// (cleanups run last in, first out): the policy-check path unit watches
+	// these folders and would start the service for each change.
 	for _, d := range []string{"/run/polkit-1", "/run/polkit-1/rules.d"} {
 		if _, err := os.Lstat(d); err != nil {
 			if err := os.Mkdir(d, 0o755); err != nil {
@@ -288,8 +290,7 @@ func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
 			t.Cleanup(func() { _ = os.Remove(d) })
 		}
 	}
-	// Cleanups run last in, first out: the entry above of rules.d is
-	// removed before /run/polkit-1.
+	_, prog, dropin := setupPolicyCheckRoot(t)
 	if err := os.WriteFile(dropin+"/test.conf", []byte("[Service]\nExecStart=\nExecStart="+prog+" policycheck-probe\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
