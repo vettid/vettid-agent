@@ -38,9 +38,8 @@ type JudgeFunc func() (runhelper.VarlinkFile, error)
 // judged (a walk that is not whole, or a socket name that is not valid UTF-8),
 // when the file would not be one the helper accepts or would say other than
 // what was judged, or when a hidden socket's path can't be written into a
-// unit: a
-// list made from part of the folder, or one that leaves a socket out, would
-// be taken for the whole. opt.HiddenSockets is replaced by the judged ones.
+// unit: a list made from part of the folder, or one that leaves a socket
+// out, would be taken for the whole. opt.HiddenSockets is replaced by the judged ones.
 // The configuration folder must be there already, as a folder and not a link;
 // the installer makes and checks it.
 //

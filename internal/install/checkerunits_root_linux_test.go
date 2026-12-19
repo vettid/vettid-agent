@@ -10,6 +10,7 @@ package install
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -260,9 +261,19 @@ func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 	for _, p := range []string{cfg, unit} {
 		if _, err := os.Lstat(p); err == nil {
 			t.Skip(p + " is there: not a computer to change")
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s: %v", p, err)
 		}
 	}
+	// systemd itself must not know the unit (loaded from /run or /usr/lib,
+	// or running), so the cleanup can't take away one that was there.
+	if ls, as := show(t, RunHelperServiceUnit(n), "LoadState"), show(t, RunHelperServiceUnit(n), "ActiveState"); ls != "not-found" || as != "inactive" {
+		t.Skipf("%s is known to systemd (%s, %s): not a computer to change", RunHelperServiceUnit(n), ls, as)
+	}
 	_, baseErr := os.Lstat(filepath.Dir(cfg))
+	if baseErr != nil && !errors.Is(baseErr, fs.ErrNotExist) {
+		t.Fatalf("%s: %v", filepath.Dir(cfg), baseErr)
+	}
 	if err := os.MkdirAll(cfg, 0o755); err != nil {
 		t.Fatal(err)
 	}
