@@ -591,3 +591,30 @@ func TestAddCheckerReportsLinksWhenALaterStepFails(t *testing.T) {
 		t.Errorf("replaced %v, want %v", replaced, want)
 	}
 }
+
+// A link replaced by the write whose folder then can't be opened is reported
+// with the error.
+func TestAddCheckerReportsTheLinkOfAWriteThatFailsAfterTheRename(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any folder")
+	}
+	f := newFakeHost(t)
+	svc := f.path(UnitDir + "/" + CheckerServiceUnit("work"))
+	if err := os.MkdirAll(filepath.Dir(svc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", svc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(svc), 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(svc), 0o755) })
+	replaced, err := AddChecker(f.Host, "work")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if want := []string{UnitDir + "/" + CheckerServiceUnit("work")}; !slices.Equal(replaced, want) {
+		t.Errorf("replaced %v, want %v", replaced, want)
+	}
+}

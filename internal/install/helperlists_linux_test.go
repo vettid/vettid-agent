@@ -488,3 +488,27 @@ func TestWriteHelperListsReportsLinksWhenTheReloadFails(t *testing.T) {
 		t.Errorf("replaced %v, want [%s]", replaced, want)
 	}
 }
+
+// A link replaced by the write whose folder then can't be opened is reported
+// with the error.
+func TestWriteHelperListsReportsTheLinkOfAWriteThatFailsAfterTheRename(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any folder")
+	}
+	h := newListsHost(t, "work")
+	file := h.VarlinkFilePath("work")
+	if err := os.Symlink("/dev/null", file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(file), 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(file), 0o755) })
+	replaced, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(listsFile()))
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if want := filepath.Join(channel.ConfigDir("work"), runhelper.VarlinkFileName); len(replaced) != 1 || replaced[0] != want {
+		t.Errorf("replaced %v, want [%s]", replaced, want)
+	}
+}
