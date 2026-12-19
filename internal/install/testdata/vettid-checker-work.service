@@ -1,0 +1,15 @@
+[Unit]
+Description=VettID agent administrator check (work)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/vettid-agent/vettid-agent checker --name work
+ProtectSystem=strict
+ReadWritePaths=/run/vettid-checker/work
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_DAC_READ_SEARCH

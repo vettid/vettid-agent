@@ -164,7 +164,7 @@ func TestToolRunOrder(t *testing.T) {
 		a.answer = valueAnswer(a, "S3cret-value")
 		c := call(tc.how, tc.name)
 		argv := slices.Clone(c.Argv)
-		o, err := newTestToolRuns(f, a).Run(context.Background(), c)
+		o, err := newTestToolRuns(f, a).Run(memberCtx(), c)
 		if err != nil || o == nil || o.Answer == nil || o.Pending != nil {
 			t.Fatalf("%s: %v %v", tc.how, o, err)
 		}
@@ -235,7 +235,7 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 		if tc.edit != nil {
 			tc.edit(&c)
 		}
-		o, err := newTestToolRuns(f, a).Run(context.Background(), c)
+		o, err := newTestToolRuns(f, a).Run(memberCtx(), c)
 		code, text := codeOf(err)
 		if o != nil || code != tc.code || (tc.text != "" && text != tc.text) {
 			t.Errorf("%s: %v %q %q", tc.desc, o, code, text)
@@ -257,7 +257,7 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 // TestToolRunNoValue: an answer with no value to use gives the reserved
 // slot back, arms nothing, and zeroes a value that came.
 func TestToolRunNoValue(t *testing.T) {
-	ended, cancel := context.WithCancel(context.Background())
+	ended, cancel := context.WithCancel(memberCtx())
 	cancel()
 	for _, tc := range []struct {
 		desc   string
@@ -293,7 +293,7 @@ func TestToolRunNoValue(t *testing.T) {
 		a.answer = tc.answer(a)
 		ctx := tc.ctx
 		if ctx == nil {
-			ctx = context.Background()
+			ctx = memberCtx()
 		}
 		how, name := tc.how, "TOKEN"
 		if how == "" {
@@ -343,7 +343,7 @@ func TestToolRunAnswers(t *testing.T) {
 		f := &fakeSlotOps{reserveOK: true, armOK: tc.armErr == nil, armErr: tc.armErr, launched: tc.o}
 		a := &fakeAsker{}
 		a.answer = valueAnswer(a, "S3cret")
-		o, err := newTestToolRuns(f, a).Run(context.Background(), call("stdin", ""))
+		o, err := newTestToolRuns(f, a).Run(memberCtx(), call("stdin", ""))
 		if tc.code == "" {
 			if err != nil || o == nil || o.Answer == nil || !o.Answer.TimedOut || o.Answer.Exited || string(o.Answer.Stdout) != "o" {
 				t.Errorf("%s: %+v %v", tc.desc, o, err)
@@ -378,7 +378,7 @@ func statusWhen(t *testing.T, tr *toolRuns, ready func(*mcp.RunOutcome, error) b
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		o, known, err := tr.Status(context.Background(), testRunID)
+		o, known, err := tr.Status(memberCtx(), testRunID)
 		if !known || ready(o, err) || time.Now().After(deadline) {
 			return o, known, err
 		}
@@ -403,7 +403,7 @@ func keptOut(tr *toolRuns, id string) []byte {
 }
 
 // TestToolRunReferred: a run answered pending keeps its slot reserved;
-// check_status (Status) answers pending, in this session only. The
+// check_status (Status) answers pending, to the caller that asked only. The
 // vault's late value starts it (armed, launched) and Status gives its
 // answer; a late refusal, or the session's request client closing,
 // gives the slot back with nothing armed (no logon). A value that comes
@@ -426,7 +426,7 @@ func TestToolRunReferred(t *testing.T) {
 		a := &fakeAsker{}
 		a.answer = pendingAnswer(a, tc.silent)
 		tr := newTestToolRuns(f, a)
-		o, err := tr.Run(context.Background(), call("env", "TOKEN"))
+		o, err := tr.Run(memberCtx(), call("env", "TOKEN"))
 		if tc.silent {
 			if code, _ := codeOf(err); o != nil || code != "vault_unreachable" {
 				t.Fatalf("%s: Run: %+v %v", tc.desc, o, err)
@@ -438,14 +438,14 @@ func TestToolRunReferred(t *testing.T) {
 		if !slices.Equal(f.seen(), []string{`reserve C:\tools\git.exe`}) {
 			t.Errorf("%s: calls before the answer %q", tc.desc, f.seen())
 		}
-		if p, known, err := tr.Status(context.Background(), testRunID); !known || err != nil || p.Pending == nil {
+		if p, known, err := tr.Status(memberCtx(), testRunID); !known || err != nil || p.Pending == nil {
 			t.Errorf("%s: Status while waiting: %+v %v %v", tc.desc, p, known, err)
 		}
-		if _, known, _ := tr.Status(context.Background(), "01JB2Z6V9K3M4N5P6Q7R8S9XZZ"); known {
+		if _, known, _ := tr.Status(memberCtx(), "01JB2Z6V9K3M4N5P6Q7R8S9XZZ"); known {
 			t.Errorf("%s: Status knew another id", tc.desc)
 		}
-		// Another session (another toolRuns) knows nothing of it.
-		if _, known, _ := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{}).Status(context.Background(), testRunID); known {
+		// Another link (another toolRuns) knows nothing of it.
+		if _, known, _ := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{}).Status(memberCtx(), testRunID); known {
 			t.Errorf("%s: another session read the run", tc.desc)
 		}
 		late := a.got[0].Late
@@ -478,7 +478,7 @@ func TestToolRunReferred(t *testing.T) {
 			}
 			// Status gives a copy: writing to it leaves the kept answer.
 			clear(got.Answer.Stdout)
-			if again, _, _ := tr.Status(context.Background(), testRunID); again == nil || again.Answer == nil || string(again.Answer.Stdout) != "ok" {
+			if again, _, _ := tr.Status(memberCtx(), testRunID); again == nil || again.Answer == nil || string(again.Answer.Stdout) != "ok" {
 				t.Errorf("%s: Status after its answer was written to: %+v", tc.desc, again)
 			}
 			kept = keptOut(tr, testRunID)
@@ -504,7 +504,7 @@ func TestToolRunReferred(t *testing.T) {
 			}
 		}
 		tr.Close()
-		if _, known, _ := tr.Status(context.Background(), testRunID); known {
+		if _, known, _ := tr.Status(memberCtx(), testRunID); known {
 			t.Errorf("%s: kept after Close", tc.desc)
 		}
 		if tc.late == "value" && (len(kept) == 0 || strings.Trim(string(kept), "\x00") != "") {
@@ -521,8 +521,13 @@ func TestToolRunKeptExpires(t *testing.T) {
 	a.answer = pendingAnswer(a, false)
 	tr := newTestToolRuns(f, a)
 	tr.keepFor = 50 * time.Millisecond
-	if _, err := tr.Run(context.Background(), call("env", "TOKEN")); err != nil {
+	emptied := make(chan struct{}, 2)
+	tr.SetOnEmpty(func() { emptied <- struct{}{} })
+	if _, err := tr.Run(memberCtx(), call("env", "TOKEN")); err != nil {
 		t.Fatal(err)
+	}
+	if n := tr.Kept(); n != 1 {
+		t.Fatalf("kept %d while waiting, want 1", n)
 	}
 	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
 	got, _, _ := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
@@ -535,7 +540,7 @@ func TestToolRunKeptExpires(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, known, _ := tr.Status(context.Background(), testRunID); !known {
+		if _, known, _ := tr.Status(memberCtx(), testRunID); !known {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -546,6 +551,70 @@ func TestToolRunKeptExpires(t *testing.T) {
 	if strings.Trim(string(out), "\x00") != "" {
 		t.Errorf("the output was not zeroed: %q", out)
 	}
+	// The host is told once that nothing is kept any more.
+	select {
+	case <-emptied:
+	case <-time.After(5 * time.Second):
+		t.Fatal("onEmpty was not called")
+	}
+	if n := tr.Kept(); n != 0 {
+		t.Errorf("kept %d after the expiry", n)
+	}
+	select {
+	case <-emptied:
+		t.Error("onEmpty was called twice")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestToolRunKeptForItsCaller: a kept run is read only by the caller
+// whose call asked, its token user compared exactly: not by another
+// user, not by a caller with no user, not by one whose SID differs only
+// in case or by a suffix or prefix. To them the run is not known (the
+// request client is asked instead).
+func TestToolRunKeptForItsCaller(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true, launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+	a := &fakeAsker{}
+	a.answer = pendingAnswer(a, false)
+	tr := newTestToolRuns(f, a)
+	if _, err := tr.Run(memberCtx(), call("env", "TOKEN")); err != nil {
+		t.Fatal(err)
+	}
+	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+	got, known, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
+	if !known || err != nil || got == nil || got.Answer == nil || string(got.Answer.Stdout) != "ok" {
+		t.Fatalf("the caller that asked: %+v %v %v", got, known, err)
+	}
+	for _, other := range []string{
+		"S-1-5-21-1000000001-1000000002-1000000003-1002", // another user
+		"", // none
+		"s-1-5-21-1000000001-1000000002-1000000003-1001",  // case
+		"S-1-5-21-1000000001-1000000002-1000000003-10010", // suffix
+		"S-1-5-21-1000000001-1000000002-1000000003-100",   // prefix
+	} {
+		ctx := context.Background()
+		if other != "" {
+			ctx = withCaller(ctx, other)
+		}
+		if o, known, err := tr.Status(ctx, testRunID); known || o != nil || err != nil {
+			t.Errorf("caller %q read the run: %+v %v %v", other, o, known, err)
+		}
+	}
+	// A run asked with no caller known is read by no one, not even a
+	// caller with none.
+	a2 := &fakeAsker{}
+	a2.answer = pendingAnswer(a2, false)
+	tr2 := newTestToolRuns(f, a2)
+	if _, err := tr2.Run(context.Background(), call("env", "TOKEN")); err != nil {
+		t.Fatal(err)
+	}
+	if tr2.Kept() != 1 {
+		t.Fatal("the run was not kept")
+	}
+	if _, known, _ := tr2.Status(context.Background(), testRunID); known {
+		t.Error("a caller with no user read a run asked with none")
+	}
+	tr2.Close()
 }
 
 // waitCalls waits until f's calls are want.
@@ -574,7 +643,7 @@ func TestToolRunSessionEnds(t *testing.T) {
 		if how == "pending after Close" {
 			tr.Close()
 		}
-		if _, err := tr.Run(context.Background(), call("env", "TOKEN")); err != nil {
+		if _, err := tr.Run(memberCtx(), call("env", "TOKEN")); err != nil {
 			t.Fatalf("%s: Run: %v", how, err)
 		}
 		value := []byte("S3cret")
@@ -591,7 +660,7 @@ func TestToolRunSessionEnds(t *testing.T) {
 		if how != "pending after Close" && strings.Trim(string(value), "\x00") != "" {
 			t.Errorf("%s: the value was not zeroed", how)
 		}
-		if _, known, _ := tr.Status(context.Background(), testRunID); known {
+		if _, known, _ := tr.Status(memberCtx(), testRunID); known {
 			t.Errorf("%s: kept after Close", how)
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -613,7 +682,7 @@ func TestToolRunSessionEnds(t *testing.T) {
 			ref.late(res, nil)
 		} else {
 			tr.beforeClaim = tr.Close
-			if a, err := ref.start(context.Background(), res); a != nil || err != request.ErrStopped {
+			if a, err := ref.start(memberCtx(), res); a != nil || err != request.ErrStopped {
 				t.Errorf("not kept, %s: %+v %v", how, a, err)
 			}
 		}
@@ -639,7 +708,7 @@ func TestToolRunPanicContained(t *testing.T) {
 				a.answer = pendingAnswer(a, false)
 			}
 			tr := newTestToolRuns(f, a)
-			o, err := tr.Run(context.Background(), call("env", "TOKEN"))
+			o, err := tr.Run(memberCtx(), call("env", "TOKEN"))
 			if late {
 				if err != nil || o == nil || o.Pending == nil {
 					t.Fatalf("%s: Run: %+v %v", desc, o, err)
@@ -667,12 +736,12 @@ func TestToolRunStartingThenRunning(t *testing.T) {
 	a.answer = pendingAnswer(a, false)
 	tr := newTestToolRuns(f, a)
 	defer tr.Close()
-	if _, err := tr.Run(context.Background(), call("env", "TOKEN")); err != nil {
+	if _, err := tr.Run(memberCtx(), call("env", "TOKEN")); err != nil {
 		t.Fatal(err)
 	}
 	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
 	waitCalls(t, f, []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"})
-	if o, _, err := tr.Status(context.Background(), testRunID); err != nil || o.Pending == nil || o.Pending.Text != request.TextRunStarting {
+	if o, _, err := tr.Status(memberCtx(), testRunID); err != nil || o.Pending == nil || o.Pending.Text != request.TextRunStarting {
 		t.Errorf("before the start is confirmed: %+v %v", o, err)
 	}
 	f.gate <- struct{}{}
@@ -697,7 +766,7 @@ func TestToolRunKeepAfterClose(t *testing.T) {
 	ref := &referred{t: tr, ended: true, done: true, answer: &mcp.RunOutcome{Answer: &mcp.RunAnswer{Stdout: out}}}
 	tr.Close()
 	tr.keep(testRunID, ref, false)
-	if _, known, _ := tr.Status(context.Background(), testRunID); known {
+	if _, known, _ := tr.Status(memberCtx(), testRunID); known {
 		t.Error("kept after Close")
 	}
 	if strings.Trim(string(out), "\x00") != "" || ref.answer != nil {
@@ -707,3 +776,9 @@ func TestToolRunKeepAfterClose(t *testing.T) {
 		t.Errorf("calls %q (it was given back already)", got)
 	}
 }
+
+// testMemberSID is the token user the tests' calls come from.
+const testMemberSID = "S-1-5-21-1000000001-1000000002-1000000003-1001"
+
+// memberCtx is a context of a call from testMemberSID's stub.
+func memberCtx() context.Context { return withCaller(context.Background(), testMemberSID) }
