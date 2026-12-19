@@ -730,6 +730,9 @@ func TestRootGroupsHopperIsNeverClear(t *testing.T) {
 	})
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && memberStatuses(m.uid) == ""; time.Sleep(5 * time.Millisecond) {
 	}
+	// A pass over /proc takes tens of milliseconds, far more than a
+	// generation lives: what a full pass lists is gone when it is visited.
+	startBallast(t, 1500)
 	for _, c := range []struct {
 		name  string
 		pause time.Duration
@@ -780,21 +783,7 @@ func TestRootGroupsSettlesOnABusyMachine(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
 	m.start(t, m.gid, m.admin)
-	// Ballast, so that a full pass over /proc takes tens of milliseconds as
-	// it does on a real machine: 1500 sleeping processes of the other account
-	// (one process group of ours, ended as a group).
-	ballast := exec.Command("sh", "-c", "i=0; while [ $i -lt 1500 ]; do sleep 300 & i=$((i+1)); done; wait")
-	ballast.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{65534}}}
-	if err := ballast.Start(); err != nil {
-		t.Fatal(err)
-	}
-	ballastDone := make(chan struct{})
-	go func() { _ = ballast.Wait(); close(ballastDone) }()
-	t.Cleanup(func() {
-		_ = syscall.Kill(-ballast.Process.Pid, syscall.SIGKILL)
-		<-ballastDone
-	})
-	time.Sleep(3 * time.Second)
+	startBallast(t, 1500)
 	for _, loops := range []int{0, 4, 16} {
 		var stops []func()
 		var counts []*atomic.Int64
@@ -827,4 +816,23 @@ func TestRootGroupsSettlesOnABusyMachine(t *testing.T) {
 			t.Errorf("%d loops: %d of 20 clear, %d out of budget, worst %v", loops, clear, budget, worst)
 		}
 	}
+}
+
+// startBallast starts n sleeping processes of another account, so that a full
+// pass over /proc takes tens of milliseconds as it does on a real machine:
+// one process group of ours, ended as a group at the end of the test.
+func startBallast(t *testing.T, n int) {
+	t.Helper()
+	ballast := exec.Command("sh", "-c", "i=0; while [ $i -lt "+strconv.Itoa(n)+" ]; do sleep 300 & i=$((i+1)); done; wait")
+	ballast.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{65534}}}
+	if err := ballast.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = ballast.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-ballast.Process.Pid, syscall.SIGKILL)
+		<-done
+	})
+	time.Sleep(3 * time.Second)
 }
