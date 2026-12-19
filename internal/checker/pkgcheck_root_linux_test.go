@@ -23,7 +23,7 @@ func realDpkg(t *testing.T) *PkgChecker {
 	}
 	c := NewPkgChecker()
 	d := c.Backends[0].(*Dpkg)
-	d.LockWait = 2 * time.Minute // a boot-time update may hold it
+	d.LockWait = 20 * time.Second // a boot-time update may hold it; five tests, so at most 100 s of the binary's 600
 	return c
 }
 
@@ -106,5 +106,32 @@ func TestRootPkgRealLockIsFreeOnAnIdleMachine(t *testing.T) {
 	c := realDpkg(t)
 	if err := c.Backends[0].WaitLock(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The merged-/usr aliases of the real machine are links with exactly the
+// target usr/<name>, and pass as link steps on the real database.
+func TestRootPkgMergedUsrAliasesPassOnTheRealDatabase(t *testing.T) {
+	c := realDpkg(t)
+	n := 0
+	for a := range mergedAliases {
+		target, err := os.Readlink(a)
+		if err != nil {
+			continue // not a link here
+		}
+		n++
+		m, err := c.Backends[0].Lookup([]string{a})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if linkReplacesSomething(linkStep{a, target}, m[a]) {
+			t.Errorf("%s -> %s is a change (%+v)", a, target, m[a])
+		}
+		if len(m[a].Owners) == 0 {
+			t.Errorf("%s is listed by no package", a)
+		}
+	}
+	if n == 0 {
+		t.Skip("no merged-/usr alias here")
 	}
 }

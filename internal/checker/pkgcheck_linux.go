@@ -37,6 +37,16 @@ type PkgEntry struct {
 	Algo, Sum string
 	Size      int64   // the recorded size; -1 when the database records none (dpkg's md5sums holds none)
 	Target    *string // the recorded target of a link; nil when the manager records none (dpkg)
+	// For a manager that records no link target (dpkg), what its records
+	// say about the type of the path, so a link can't stand where it shipped
+	// something else: Regular, a package shipped a regular file here (an
+	// md5sums entry); Folder, another listed path lies below it.
+	Regular, Folder bool
+	// State is the state of an owning package that is not installed
+	// ("half_installed", "unpacked", "no_status", ...), "" when every owner
+	// is `install ok installed`. dpkg only: its status file (chosen; not in
+	// the spec).
+	State string
 }
 
 // PkgBackend is one package manager's database.
@@ -169,7 +179,7 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 		var st unix.Stat_t
 		if e := unix.Lstat(c.real(next), &st); e != nil {
 			if absent(e) {
-				return nil, "", true, nil
+				return steps, "", true, nil
 			}
 			return nil, "", false, errUnread
 		}
@@ -326,14 +336,18 @@ func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 			pl.stat = PkgLoop
 		case err != nil:
 			pl.stat = PkgUnreadable
-		case gone:
-			pl.stat = PkgAbsent
 		default:
+			// A link met on the way is judged even when what it leads to
+			// is not there: a dangling link no package lists is unowned.
 			pl.steps, pl.final = steps, final
 			for _, s := range steps {
 				want[s.path] = true
 			}
-			want[final] = true
+			if gone {
+				pl.stat = PkgAbsent
+			} else {
+				want[final] = true
+			}
 		}
 		plans[i] = pl
 	}
@@ -358,9 +372,10 @@ func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 // judge applies §11.4's rules to one path.
 func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus) PkgFile {
 	f := PkgFile{PkgInput: in, Status: stat, Final: final}
-	if stat != "" {
+	if stat != "" && stat != PkgAbsent {
 		return f
 	}
+	gone := stat == PkgAbsent
 	f.Status = PkgOK
 	// worse keeps the first finding that is not ok, in the order met.
 	worse := func(s PkgStatus) {
@@ -382,10 +397,20 @@ func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, st
 		switch {
 		case len(e.Owners) == 0:
 			worse(PkgUnowned)
+		case e.State != "":
+			worse(PkgStatus(e.State))
 		case e.Target != nil && *e.Target != s.target:
+			worse(PkgChanged)
+		case e.Target == nil && linkReplacesSomething(s, e):
 			worse(PkgChanged)
 		}
 		recs = append(recs, FileDigest{Path: s.path, Digest: targetSum(s.target), Link: s.target})
+	}
+	if gone {
+		if f.Status == PkgOK {
+			f.Status = PkgAbsent
+		}
+		return f
 	}
 	e := db[final]
 	sha, other, size, content, err := digestFile(c.real(final), e.Algo, in.Keep)
@@ -401,6 +426,8 @@ func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, st
 	switch {
 	case len(e.Owners) == 0:
 		worse(PkgUnowned)
+	case e.State != "":
+		worse(PkgStatus(e.State))
 	case len(e.Owners) > 1:
 		worse(PkgMultiple)
 	case e.Sum == "":
@@ -413,6 +440,23 @@ func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, st
 		f.Records = recs
 	}
 	return f
+}
+
+// mergedAliases are the links the merged /usr leaves at the root (chosen;
+// not in the spec): each may be a link, and only to usr/<name>.
+var mergedAliases = map[string]bool{"/bin": true, "/sbin": true, "/lib": true, "/lib32": true, "/lib64": true, "/libx32": true, "/libo32": true}
+
+// linkReplacesSomething says whether a link met on the way stands where the
+// database says a package shipped a regular file, or a folder (a manager
+// that records no link target can't compare it, so a packaged file or folder
+// swapped for a link would pass as "listed"). The merged-/usr aliases are
+// the exception, with exactly the target usr/<name> (chosen; not in the
+// spec); an alias with another target is a change.
+func linkReplacesSomething(s linkStep, e PkgEntry) bool {
+	if mergedAliases[s.path] {
+		return s.target != "usr"+s.path
+	}
+	return e.Regular || e.Folder
 }
 
 // RecordsOf collects the records of the files that passed, one for each

@@ -28,6 +28,11 @@ type fakeSys struct {
 	root string
 	pkgs map[string][]string // package: listed paths
 	sums map[string][]string // package: md5sums lines
+	// status overrides a package's Status line (default install ok installed);
+	// noStatus drops the file, badStatus writes one that can't be read
+	status    map[string]string
+	noStatus  bool
+	badStatus bool
 }
 
 func newFakeSys(t *testing.T) *fakeSys {
@@ -36,8 +41,9 @@ func newFakeSys(t *testing.T) *fakeSys {
 	if err := os.Chmod(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeSys{t: t, root: root, pkgs: map[string][]string{}, sums: map[string][]string{}}
+	f := &fakeSys{t: t, root: root, pkgs: map[string][]string{}, sums: map[string][]string{}, status: map[string]string{}}
 	f.mkdir("var/lib/dpkg/info")
+	f.flush()
 	return f
 }
 
@@ -90,6 +96,36 @@ func (f *fakeSys) install(pkg, p, content string) {
 }
 
 func (f *fakeSys) flush() {
+	var st strings.Builder
+	var names []string
+	for pkg := range f.pkgs {
+		names = append(names, pkg)
+	}
+	sort.Strings(names)
+	for _, pkg := range names {
+		name, arch, ok := strings.Cut(pkg, ":")
+		if !ok {
+			arch = "amd64"
+		}
+		line, set := f.status[pkg]
+		if !set {
+			line = "install ok installed"
+		}
+		fmt.Fprintf(&st, "Package: %s\nArchitecture: %s\n", name, arch)
+		if line != "-" {
+			fmt.Fprintf(&st, "Status: %s\n", line)
+		}
+		st.WriteString("Description: x\n y\n\n")
+	}
+	statusPath := filepath.Join(f.root, "var/lib/dpkg/status")
+	switch {
+	case f.noStatus:
+		os.Remove(statusPath)
+	case f.badStatus:
+		put(f.t, statusPath, "this is not a status file\n")
+	default:
+		put(f.t, statusPath, st.String())
+	}
 	info := filepath.Join(f.root, "var/lib/dpkg/info")
 	for pkg, l := range f.pkgs {
 		put(f.t, filepath.Join(info, pkg+".list"), strings.Join(append([]string{"/."}, l...), "\n")+"\n")
@@ -334,6 +370,10 @@ func TestPkgLinkLoopAndDangling(t *testing.T) {
 	if got := one(f, "/usr/libexec/a"); got.Status != PkgLoop {
 		t.Fatalf("%+v", got)
 	}
+	if got := one(f, "/usr/libexec/dangling"); got.Status != PkgUnowned { // a link no package lists
+		t.Fatalf("%+v", got)
+	}
+	f.own("p", "/usr/libexec/dangling", "", false)
 	if got := one(f, "/usr/libexec/dangling"); got.Status != PkgAbsent {
 		t.Fatalf("%+v", got)
 	}

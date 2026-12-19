@@ -109,8 +109,8 @@ func TestPackagePolicyCannotCheck(t *testing.T) {
 	}
 }
 
-// A `.policy` file that is a link no package lists, or one no package has a
-// digest for, is "could not check", not a grant.
+// A `.policy` file that is a link no package lists is unowned (a grant); one
+// no package has a digest for is "could not check".
 func TestPackagePolicyLinkAndNoDigest(t *testing.T) {
 	f := newFakeSys(t)
 	f.write("/usr/share/other/x.policy", policyXML("x.act", "no", "no", "yes"))

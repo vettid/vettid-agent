@@ -8,7 +8,7 @@ package checker
 // check and the allowed helper programs' digests are PackagePolicy's
 // (pkgpolicy_linux.go, which wraps this); the subgid scan and the member's
 // service-manager subject are not built, so the part says "not checked" with
-// the spec's code external:policycheck, and holds no files.
+// the spec's code external:policycheck, and (UnbuiltPolicy alone) holds no files.
 
 import (
 	"context"

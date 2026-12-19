@@ -31,6 +31,9 @@ const (
 	// package manager reports changed (§11.4: "counts likewise" as a grant).
 	CodePkgUnowned = "polkit_unowned"
 	CodePkgChanged = "polkit_changed"
+	// A file in an actions folder named snap.* that no package owns: snapd
+	// wrote it, perhaps, and its exception is not built yet.
+	CodePkgSnap = "pkg_snap"
 	// Could not check: the file's own word is "pkg_" and its status.
 	CodePkgFilePrefix = "pkg_"
 	// Reported: an allowed helper program that exists and is not owned and
@@ -189,6 +192,10 @@ func actionsDirs(in Inputs) []string {
 // part's not-checked codes, as three parts of the policy check are still not
 // built. A check that can't be made (the lock, the manager, the database)
 // adds one code for it and records no files.
+//
+// This is the one code path of the package check: `install`, the elevated
+// `status` and the policy-check oneshot all call it (§11.4), so they judge
+// alike.
 func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in Inputs, helpers []string) func(context.Context) AdminPolicy {
 	return func(ctx context.Context) AdminPolicy {
 		p := base(ctx)
@@ -235,6 +242,14 @@ func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in In
 			switch f.Status {
 			case PkgOK, PkgAbsent:
 			case PkgUnowned:
+				// Until snapd's exception (a file snapd wrote for a snap
+				// installed now, §11.4; a later part) is built, such a
+				// file is "could not check", not a grant (chosen; not in
+				// the spec).
+				if strings.HasPrefix(path.Base(f.Path), "snap.") {
+					p.NotChecked = append(p.NotChecked, CodePkgSnap+":"+name)
+					break
+				}
 				p.Admin = append(p.Admin, CodePkgUnowned+":"+name)
 			case PkgChanged:
 				p.Admin = append(p.Admin, CodePkgChanged+":"+name)
@@ -243,7 +258,8 @@ func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in In
 			}
 		}
 		p.Files = RecordsOf(kept)
-		if len(p.Admin) > 0 && p.D != "" {
+		// Admin only where the format can hold it: D and both digests made.
+		if len(p.Admin) > 0 && p.D != "" && p.Subgid != "" && p.Nsswitch != "" {
 			p.Result = ResultAdmin
 		}
 		return p

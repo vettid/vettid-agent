@@ -12,7 +12,8 @@ package checker
 // md5sums entry, a file more than one package claims, a link listed by a
 // package) are rules about those files and `dpkg --verify` reports none of
 // them, and because no program is run as root. Which of the two is meant is
-// open (chosen; not in the spec) and the report says so.
+// open: §11.4's dpkg records are read from the database files (chosen; not
+// in the spec), and the PR says so.
 //
 // dpkg's records hold an MD5 and no size, and no link target.
 
@@ -20,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -37,9 +39,10 @@ var (
 
 // Limits (chosen; not in the spec).
 const (
-	maxDpkgList = 64 << 20 // bytes of one .list file
-	maxDpkgSums = 32 << 20 // bytes of one .md5sums file
-	maxDpkgInfo = 1 << 17  // entries of the info folder
+	maxDpkgList   = 64 << 20  // bytes of one .list file
+	maxDpkgSums   = 32 << 20  // bytes of one .md5sums file
+	maxDpkgInfo   = 1 << 17   // entries of the info folder
+	maxDpkgStatus = 128 << 20 // bytes of /var/lib/dpkg/status
 )
 
 // DefaultLockWait is how long WaitLock waits for the lock (chosen; not in
@@ -84,9 +87,11 @@ func (d *Dpkg) chain(rel []string) Chain {
 // there is free. Past LockWait it is ErrPkgLocked; a lock that can't be
 // asked about is an error.
 func (d *Dpkg) WaitLock(ctx context.Context) error {
+	// A clock that can't be read is a lock that can't be waited for.
+	clockErr := func(err error) error { return fmt.Errorf("%w: no clock: %v", ErrPkgLocked, err) }
 	start, err := d.Now()
 	if err != nil {
-		return err
+		return clockErr(err)
 	}
 	for {
 		held, err := d.lockHeld()
@@ -98,7 +103,7 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 		}
 		now, err := d.Now()
 		if err != nil {
-			return err
+			return clockErr(err)
 		}
 		if now-start >= int64(d.LockWait) {
 			return ErrPkgLocked
@@ -167,6 +172,7 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		want[p] = true
 	}
 	owners := map[string][]string{}
+	folder := map[string]bool{}
 	for _, n := range names {
 		pkg, ok := strings.CutSuffix(n, ".list")
 		if !ok {
@@ -183,30 +189,85 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 			} else {
 				b = nil
 			}
-			if len(line) > 0 && line[0] == '/' && want[string(line)] {
+			if len(line) == 0 || line[0] != '/' {
+				continue
+			}
+			if want[string(line)] {
 				owners[string(line)] = append(owners[string(line)], pkg)
+			}
+			// A path with another listed path below it is a folder (a
+			// .list holds no types).
+			for i := len(line) - 1; i > 0; i-- {
+				if line[i] == '/' && want[string(line[:i])] {
+					folder[string(line[:i])] = true
+				}
 			}
 		}
 	}
+	var status map[string][]dpkgStatus
+	if len(owners) > 0 {
+		if status, err = d.readStatus(); err != nil {
+			return nil, err
+		}
+	}
 	out := map[string]PkgEntry{}
-	sums := map[string]map[string]string{} // package: path: md5, "" for an ambiguous one
+	sums := map[string]map[string]string{} // package: path: md5, ambiguousSum for an ambiguous one
+	sumsOf := func(pkg string) (map[string]string, error) {
+		m, ok := sums[pkg]
+		if !ok {
+			var err error
+			if m, err = d.readSums(info, pkg); err != nil {
+				return nil, err
+			}
+			sums[pkg] = m
+		}
+		return m, nil
+	}
 	for p, pk := range owners {
-		e := PkgEntry{Owners: pk, Size: -1}
-		if len(pk) == 1 {
-			m, ok := sums[pk[0]]
-			if !ok {
-				if m, err = d.readSums(info, pk[0]); err != nil {
-					return nil, err
-				}
-				sums[pk[0]] = m
+		e := PkgEntry{Owners: pk, Size: -1, Folder: folder[p]}
+		for _, o := range pk {
+			if st := stateOf(status, o); st != "" && e.State == "" {
+				e.State = st
 			}
-			if s := m[p]; s != "" && s != ambiguousSum {
-				e.Algo, e.Sum = "md5", s
+		}
+		var first string
+		same := true
+		for i, o := range pk {
+			m, err := sumsOf(o)
+			if err != nil {
+				return nil, err
 			}
+			s, has := m[p]
+			if has {
+				e.Regular = true
+			}
+			if s == ambiguousSum {
+				s = ""
+			}
+			if i == 0 {
+				first = s
+			} else if s != first || s == "" || multiArchName(o) != multiArchName(pk[0]) {
+				same = false
+			}
+		}
+		// One package installed for two architectures (Multi-Arch: same)
+		// that lists a file with equal sums is one owner (chosen; not in
+		// the spec); differing sums leave it claimed more than once.
+		if len(pk) > 1 && same {
+			e.Owners = pk[:1]
+		}
+		if len(e.Owners) == 1 && first != "" {
+			e.Algo, e.Sum = "md5", first
 		}
 		out[p] = e
 	}
 	return out, nil
+}
+
+// multiArchName is a package's name without its architecture.
+func multiArchName(pkg string) string {
+	n, _, _ := strings.Cut(pkg, ":")
+	return n
 }
 
 // ambiguousSum marks a path an md5sums lists twice with different sums.
@@ -246,4 +307,106 @@ func (d *Dpkg) readSums(info int, pkg string) (map[string]string, error) {
 		m[p] = sum
 	}
 	return m, nil
+}
+
+// dpkgStatus is one stanza of /var/lib/dpkg/status as far as it is read.
+type dpkgStatus struct{ arch, state string }
+
+// stateOf is the state of the package a .list file is named for ("foo" or
+// "foo:arch"): "" for `install ok installed`; else the state's word with
+// "-" as "_" ("half_installed"), "want_<word>" for an installed package
+// that isn't wanted installed (a hold), and "no_status" for no stanza or no
+// Status line. "foo" with several stanzas must have them all installed.
+func stateOf(status map[string][]dpkgStatus, list string) string {
+	name, arch, qualified := strings.Cut(list, ":")
+	ss := status[name]
+	if len(ss) == 0 {
+		return "no_status"
+	}
+	found := false
+	for _, s := range ss {
+		if qualified && s.arch != arch {
+			continue
+		}
+		found = true
+		if s.state != "" {
+			return s.state
+		}
+	}
+	if !found {
+		return "no_status"
+	}
+	return ""
+}
+
+// readStatus reads /var/lib/dpkg/status: stanzas of "Key: value" lines
+// (continuation lines start with a blank), separated by empty lines. Each
+// stanza's state is "" for `install ok installed`. A file that is not in
+// that form, or can't be read, is unreadable (chosen; not in the spec).
+func (d *Dpkg) readStatus() (map[string][]dpkgStatus, error) {
+	dfd, err := d.chain(dpkgDirRel).Open()
+	if err != nil {
+		return nil, errUnread
+	}
+	defer unix.Close(dfd)
+	b, err := ReadOwnedFileAt(dfd, "status", maxDpkgStatus, d.Owner, -1, 0o644)
+	if err != nil {
+		return nil, errUnread
+	}
+	out := map[string][]dpkgStatus{}
+	for _, stanza := range strings.Split(string(b), "\n\n") {
+		var pkg, arch, status string
+		seen := false
+		for _, line := range strings.Split(stanza, "\n") {
+			if line == "" || line[0] == ' ' || line[0] == '\t' {
+				continue
+			}
+			k, v, ok := strings.Cut(line, ": ")
+			if !ok {
+				if strings.HasSuffix(line, ":") {
+					continue // an empty field
+				}
+				return nil, errUnread
+			}
+			seen = true
+			switch k {
+			case "Package":
+				pkg = v
+			case "Architecture":
+				arch = v
+			case "Status":
+				status = v
+			}
+		}
+		if !seen {
+			continue
+		}
+		if pkg == "" {
+			return nil, errUnread
+		}
+		st := dpkgStatus{arch: arch}
+		w := strings.Fields(status)
+		switch {
+		case status == "":
+			st.state = "no_status"
+		case len(w) != 3:
+			return nil, errUnread
+		default:
+			for _, x := range w {
+				for _, c := range []byte(x) {
+					if !(c >= 'a' && c <= 'z' || c == '-') {
+						return nil, errUnread
+					}
+				}
+			}
+			switch {
+			case w[2] != "installed":
+				st.state = strings.ReplaceAll(w[2], "-", "_")
+			case w[0] != "install" || w[1] != "ok":
+				st.state = "want_" + strings.ReplaceAll(w[0]+"_"+w[1], "-", "_")
+			}
+		}
+		out[pkg] = append(out[pkg], st)
+	}
+	return out, nil
 }
