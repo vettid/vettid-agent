@@ -10,3 +10,6 @@ testdata/** -text
 # The administrator check's fixtures are real tool output, parsed byte for
 # byte: always LF.
 internal/admincheck/testdata/** text eol=lf
+# The helper's varlink.json golden is compared byte for byte (it has no final
+# newline): always LF.
+internal/install/testdata/varlink-*.json text eol=lf

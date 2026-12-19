@@ -1,0 +1,1 @@
+{"v":1,"kept":[{"path":"/run/systemd/resolve/io.systemd.Resolve","interfaces":["io.systemd","io.systemd.Resolve","io.systemd.service","org.varlink.service"]}],"hidden":[{"path":"/run/systemd/io.systemd.Manager","reason":"interface"},{"path":"/run/systemd/userdb/io.systemd.DynamicUser","reason":"no_answer"}]}
