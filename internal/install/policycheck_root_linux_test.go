@@ -96,15 +96,12 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 	dropin := UnitDir + "/" + PolicyCheckServiceUnit + ".d"
 	quarantined := "/run/vettid-policycheck/quarantine"
 	t.Cleanup(func() {
-		// Last: the entry that could not be removed, then the rest.
-		if ents, err := os.ReadDir(quarantined); err == nil {
-			for _, e := range ents {
-				filepath.WalkDir(filepath.Join(quarantined, e.Name()), func(p string, d os.DirEntry, err error) error {
-					_ = setImmutable(t, p, false)
-					return nil
-				})
-			}
-		}
+		// First: any entry with the immutable flag, in whichever folder a
+		// failed test left it.
+		filepath.WalkDir("/run/vettid-policycheck", func(p string, d os.DirEntry, err error) error {
+			_ = setImmutable(t, p, false)
+			return nil
+		})
 		_ = RemoveChecker(h, "vtcw")
 		_ = os.RemoveAll(dropin)
 		_ = os.RemoveAll(rootProgramDir)
@@ -144,6 +141,13 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 		t.Fatalf("the drop-in is not read: %s", got)
 	}
 
+	// What the sandbox is given, as systemd reads it. (On systemd 255 this
+	// unit leaves /run writable whatever ReadWritePaths= says, as the
+	// helper's unit does with /run/lock, so the property is what can be
+	// checked here, and the emptying below shows the pass works.)
+	if got := show(t, PolicyCheckServiceUnit, "ReadWritePaths"); got != "/etc/vettid-agent /run/vettid-policycheck" {
+		t.Errorf("ReadWritePaths=%q", got)
+	}
 	req := "/run/vettid-policycheck/req"
 	hex := func(c string) string { return strings.Repeat(c, 32) }
 	invocation := func() string { return show(t, PolicyCheckServiceUnit, "InvocationID") }
