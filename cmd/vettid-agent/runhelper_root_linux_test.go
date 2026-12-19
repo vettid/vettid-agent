@@ -369,9 +369,13 @@ func TestRootHelperConnector(t *testing.T) {
 }
 
 func runRequestWithSecret(t *testing.T, lr *linuxRuns, self, role string, listed []string, secret string) runOutcome {
+	secs := "8"
+	if v := os.Getenv("VT_HOLD_SECS"); v != "" {
+		secs = v
+	}
 	return lr.startRun(t.Context(), &fakeHolder{}, runRequest{
 		Argv0: self, Args: []string{"-test.run=^TestRootProgram$", "-test.count=1"}, Pinned: self,
-		Listed: listed, Env: []runs.Var{{Name: "VT_ROLE", Value: role}, {Name: "VT_SECS", Value: "8"}},
+		Listed: listed, Env: []runs.Var{{Name: "VT_ROLE", Value: role}, {Name: "VT_SECS", Value: secs}},
 		Way: wayFile, SecName: "TOKEN_FILE", Secret: []byte(secret), Timeout: 60 * time.Second,
 	})
 }

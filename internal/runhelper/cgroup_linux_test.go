@@ -119,3 +119,85 @@ func TestNoCgroupKillIsRefused(t *testing.T) {
 		t.Errorf("a cgroup with no cgroup.kill was closed as ended: %v", err)
 	}
 }
+
+// A breach ends the run frozen and then killed; a kill that fails is made by
+// signaling the processes, and only when that fails too is it an error.
+func TestFreezeKillFreezesThenKillsAndFallsBackToPids(t *testing.T) {
+	r, _ := fakeCgroup(t, map[int]string{401: "/unit/run-1"})
+	if err := r.FreezeKill(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"cgroup.freeze", "cgroup.kill"} {
+		if b, _ := os.ReadFile(filepath.Join(r.path, f)); string(b) != "1" {
+			t.Errorf("%s: %q", f, b)
+		}
+	}
+	// A freeze that can't be written does not stop the kill.
+	r, _ = fakeCgroup(t, map[int]string{402: "/unit/run-1"})
+	if err := os.Remove(filepath.Join(r.path, "cgroup.freeze")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.FreezeKill(); err != nil {
+		t.Errorf("no freeze: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(r.path, "cgroup.kill")); string(b) != "1" {
+		t.Errorf("not killed: %q", b)
+	}
+	// No cgroup.kill: each process of the cgroup is killed through a pidfd,
+	// and the cgroup is empty when they have gone.
+	r, _ = fakeCgroup(t, map[int]string{403: "/unit/run-1", 404: "/unit/run-1"})
+	if err := os.Remove(filepath.Join(r.path, "cgroup.kill")); err != nil {
+		t.Fatal(err)
+	}
+	var killed []int
+	cur := 0
+	r.pidfd = func(pid int) (int, error) {
+		cur = pid
+		return unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	}
+	r.signal = func(fd int, sig unix.Signal) error {
+		if sig != unix.SIGKILL {
+			t.Errorf("signal %v", sig)
+		}
+		killed = append(killed, cur)
+		return os.WriteFile(filepath.Join(r.path, "cgroup.procs"), nil, 0o644)
+	}
+	if err := r.FreezeKill(); err != nil || len(killed) == 0 {
+		t.Errorf("by pidfd: %v %v", err, killed)
+	}
+	// A pid that is not in the run's cgroup (a pid reused after the list was
+	// read) is never signaled, and the cgroup is not empty.
+	r, _ = fakeCgroup(t, map[int]string{406: "/unit/run-1", 407: "/unit/run-2"})
+	if err := os.Remove(filepath.Join(r.path, "cgroup.kill")); err != nil {
+		t.Fatal(err)
+	}
+	killed = nil
+	r.pidfd = func(pid int) (int, error) {
+		cur = pid
+		return unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	}
+	r.signal = func(fd int, sig unix.Signal) error {
+		killed = append(killed, cur)
+		return nil
+	}
+	if err := r.FreezeKill(); err == nil {
+		t.Error("a process that is not the run's was taken for gone")
+	}
+	for _, p := range killed {
+		if p == 407 {
+			t.Error("a pid outside the run's cgroup was signaled")
+		}
+	}
+	if len(killed) == 0 {
+		t.Error("the run's own process was not signaled")
+	}
+	// Neither works: an error, which is what makes the helper exit.
+	r, _ = fakeCgroup(t, map[int]string{405: "/unit/run-1"})
+	if err := os.Remove(filepath.Join(r.path, "cgroup.kill")); err != nil {
+		t.Fatal(err)
+	}
+	r.signal = func(int, unix.Signal) error { return unix.EPERM }
+	if err := r.FreezeKill(); err == nil {
+		t.Error("nothing could be killed and there was no error")
+	}
+}
