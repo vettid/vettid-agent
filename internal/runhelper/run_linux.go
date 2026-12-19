@@ -8,10 +8,19 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// testGate is a test seam: just before the last check, after the connector's
+// go.
+var testGate = func() {}
+
+// beforeRunning is a test seam: called just before the loop that waits for
+// the run's end.
+var beforeRunning = func() {}
 
 // runOne is one run, from its `start` to its `ended`.
 func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
@@ -25,7 +34,14 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	// stage is a fixed word for the log: where the run failed, never why in
 	// the error's own words (which can name a path).
 	stage := ""
+	// registered: the run is counted among those that something showing
+	// through ends at once (§8); from then on whatever fails, fails with
+	// hidden_path if that is why.
+	registered := false
 	failWith := func(code string) {
+		if registered && h.hiddenCode() != "" {
+			code = CodeHiddenPath
+		}
 		if stage != "" {
 			h.cfg.Log.Warn("a run failed", "code", code+":"+stage)
 		}
@@ -50,7 +66,11 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			l.Close()
 		}
 		if cg != nil {
-			if err := cg.Close(); err != nil {
+			if h.unkillable.Load() && h.hiddenCode() != "" {
+				// Not closed: its kill failed, and closing waits for it.
+				leftCg = cg
+				reasons = append(reasons, ReasonCgroup)
+			} else if err := cg.Close(); err != nil {
 				leftCg = cg
 				reasons = append(reasons, ReasonCgroup)
 			}
@@ -108,21 +128,19 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			h.cfg.Log.Warn(fmt.Sprintf("slot %d is out of use", slot), "code", m.Reason)
 		}
 		send(m)
+		h.answered()
 		afterEndedSent()
 	}
 
-	// The administrator check comes first, before anything is made.
-	res := h.cfg.Admin(h.cfg.Svc.MemberUID)
+	// The administrator check comes first, before anything is made, with
+	// the hidden-path check in it (§8).
+	res := h.admin(false)
 	send(adminMessage("", res))
 	if res.Result != AdminClear {
 		// A result that is only about the service's own accounts is not the
 		// member's (the connector tells them apart); anything else, a result
 		// that could not be completed included, is member_is_admin (§7).
-		if res.Result == AdminAdmin && !res.MemberAdmin() {
-			failWith(CodeServiceAdmin)
-		} else {
-			failWith(CodeMemberIsAdmin)
-		}
+		failWith(refusalCode(res))
 		end(false)
 		return
 	}
@@ -132,6 +150,47 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		return
 	}
 
+	// From here the run is one something showing through ends at once: its
+	// cgroup is frozen and killed with no grace period, it gets an error
+	// hidden_path, and it is ended as any run is (§8). A run that finds it
+	// already showed through is refused the same way.
+	if !h.enter() {
+		registered = true
+		failWith(CodeHiddenPath)
+		end(false)
+		return
+	}
+	defer h.live.Done()
+	registered = true
+	rctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	var hcg atomic.Pointer[RunCgroup]
+	runDone := make(chan struct{})
+	defer close(runDone)
+	go func() {
+		select {
+		case <-h.hidCh:
+			c := hcg.Load()
+			failed := c != nil && h.killFailed(c)
+			cancelRun()
+			if c != nil && !failed {
+				h.verifyEnded(c)
+			}
+		case <-runDone:
+		}
+	}()
+	// stopped says that this run is to end because something showed through,
+	// and ends its cgroup if it has one: the watcher above may have looked
+	// before the cgroup was made.
+	stopped := func() bool {
+		if h.hiddenCode() == "" {
+			return false
+		}
+		if cg != nil {
+			h.endAtOnce(cg)
+		}
+		return true
+	}
 	made = true
 	uid, gid := h.cfg.Svc.RunnerUIDs[idx], h.cfg.RunnerGIDs[idx]
 	var err error
@@ -167,6 +226,12 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		end(false)
 		return
 	}
+	hcg.Store(cg)
+	if stopped() {
+		failWith(CodeHiddenPath)
+		end(false)
+		return
+	}
 	stage = "launcher"
 	l, err = StartLauncher(LaunchSpec{
 		Path: h.cfg.LauncherPath, UID: uid, GID: gid, CgroupFD: cg.FD(),
@@ -186,12 +251,17 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		end(false)
 		return
 	}
+	if stopped() {
+		failWith(CodeHiddenPath)
+		end(false)
+		return
+	}
 	cwd := rd.Path("work")
 	if rs.cwd != nil {
 		cwd = *rs.cwd
 	}
 	stage = "open"
-	final, writable, code, err := l.Open(ctx, cwd, rs.argv, rs.env, h.cfg.MemberHome, h.cfg.LaunchWait)
+	final, writable, code, err := l.Open(rctx, cwd, rs.argv, rs.env, h.cfg.MemberHome, h.cfg.LaunchWait)
 	switch {
 	case err != nil:
 		failWith(CodeRunFailed)
@@ -211,7 +281,13 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	send(Message{Type: TypeCwd, Final: final, Writable: writable})
 
 	// The connector's decision.
-	approved, gone := awaitGo(ctx, rs.in, l.Done, final, h.cfg.GoWait)
+	approved, gone := awaitGo(rctx, rs.in, l.Done, final, h.cfg.GoWait)
+	if stopped() {
+		failWith(CodeHiddenPath)
+		_ = l.Decide(false)
+		end(false)
+		return
+	}
 	if gone {
 		failWith(CodeRunFailed)
 		end(false)
@@ -222,8 +298,32 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		end(false)
 		return
 	}
+	// One more check right before the program starts: between the first and
+	// this one come the launcher's start, its opening of the folder and the
+	// wait for the connector's go, up to a minute and a half, which only the
+	// watches would cover (AGENT-LINUX-CHECKER §8; chosen; not in the spec).
+	testGate()
+	if res, refuse, latched := h.lastCheck(); refuse {
+		if latched {
+			// Frozen and killed as any run is when something shows through,
+			// whether or not the helper's own flag is set yet.
+			h.endAtOnce(cg)
+			failWith(CodeHiddenPath)
+		} else {
+			send(adminMessage("", res))
+			failWith(refusalCode(res))
+		}
+		_ = l.Decide(false)
+		end(false)
+		return
+	}
 	if err := l.Decide(true); err != nil {
 		failWith(CodeRunFailed)
+		end(false)
+		return
+	}
+	if stopped() {
+		failWith(CodeHiddenPath)
 		end(false)
 		return
 	}
@@ -236,9 +336,24 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 		}
 	}()
 	waited := false
+	stage = "running"
+	hidCh := h.hidCh
+	ended := false // ended at once because something showed through
+	beforeRunning()
 running:
 	for {
 		select {
+		case <-hidCh:
+			// Frozen, then killed, with no grace period (§8); the error
+			// goes to the run before it is cleaned and `ended`.
+			hidCh = nil
+			ended = true
+			_ = h.killFailed(cg)
+			failWith(CodeHiddenPath)
+			// Not waited for the program's own end, which a kill that failed
+			// would never bring: the end below checks the cgroup.
+			break running
+
 		case <-l.Done:
 			waited = true
 			break running
@@ -256,6 +371,35 @@ running:
 			}
 			break running
 		}
+	}
+	// The select above takes either of two ready cases at random: a run that
+	// ended by itself at the moment something showed through is told as the
+	// others are.
+	if !ended && stopped() {
+		ended = true
+		failWith(CodeHiddenPath)
+	}
+	if ended {
+		// The run was ended at once: no outputs are collected.
+		// A run that could not be killed is not waited for, nor is its cgroup:
+		// the cleanup below ends what it can, and the helper exits with an
+		// error for the unit's stop to end the rest.
+		if !waited && !h.unkillable.Load() {
+			select {
+			case <-l.Done:
+				waited = true
+			case <-time.After(emptyWait):
+			}
+		}
+		if !h.unkillable.Load() {
+			h.verifyEnded(cg)
+		}
+		send(Message{Type: TypeExited, Signal: "KILL"})
+		if kill != nil {
+			kill.Stop()
+		}
+		end(false)
+		return
 	}
 	if waited && l.LaunchFailed() {
 		// The launcher failed after the go: no program ran, so there is no
@@ -326,4 +470,38 @@ func endRunDir(c *Cleaner, rd *RunDir, made bool, between func()) (reasons []str
 		}
 	}
 	return reasons, left
+}
+
+// killFailed ends a run's cgroup at once and says whether even that failed
+// (cgroup.kill and the kill by pidfd both): the helper is then to exit with an
+// error, and the run's end skips every wait for what can't come.
+func (h *Helper) killFailed(cg *RunCgroup) bool {
+	if err := cg.FreezeKill(); err != nil {
+		h.cfg.Log.Warn("a run that was to end at once could not be killed", "code", CodeHiddenPath)
+		h.unkillable.Store(true)
+		return true
+	}
+	return false
+}
+
+// endAtOnce is killFailed and, when the kill worked, the check that the
+// cgroup is empty.
+func (h *Helper) endAtOnce(cg *RunCgroup) {
+	if !h.killFailed(cg) {
+		h.verifyEnded(cg)
+	}
+}
+
+// verifyEnded checks that a run that something showing through ended has no
+// process left, within the cgroup's own wait. A run that can't be shown to
+// have ended (its kill failed in both ways) makes the helper exit with an
+// error when its connection is done, and the unit's stop then ends what is
+// left. A cgroup that is gone or closed has nothing left.
+func (h *Helper) verifyEnded(cg *RunCgroup) {
+	err := cg.Empty()
+	if err == nil || errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	h.cfg.Log.Warn("a run that was ended at once is still there", "code", CodeHiddenPath)
+	h.unkillable.Store(true)
 }

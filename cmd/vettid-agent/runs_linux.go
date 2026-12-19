@@ -234,22 +234,43 @@ func (lr *linuxRuns) notCheckedText() string {
 }
 
 // checkerFailure says whether the reasons of a not-checked result are only
-// the checker's own failures (a busy, slow or unusable checker), and which
-// one counts for the text. The build's own holds are not (no_bus, and
+// the checker's own failures (a busy, slow or unusable checker) or the
+// hidden-path check's ("hidden:...", AGENT-LINUX-CHECKER §8: a retry in a
+// minute would change nothing, the next helper is fresh), and which one
+// counts for the text. The build's own holds are not (no_bus, and
 // groups_unchecked until the checker scans the groups): they wait like any
 // other check that could not be completed, and say it is not available.
 func checkerFailure(reasons []string) (string, bool) {
 	if len(reasons) == 0 {
 		return "", false
 	}
-	first := ""
+	first, hidden := "", ""
+	build := false
 	for _, r := range reasons {
-		if !strings.HasPrefix(r, "checker:") || buildHold(r) {
+		switch {
+		case strings.HasPrefix(r, "hidden:"):
+			if hidden == "" {
+				hidden = r
+			}
+			continue
+		case buildHold(r):
+			build = true
+			continue
+		case !strings.HasPrefix(r, "checker:"):
 			return "", false
 		}
 		if first == "" || r == checker.CodeTimeouts {
 			first = r
 		}
+	}
+	// A hidden path's reason takes the text over the checker's: it is the
+	// one the member can act on (the elevated upgrade, say), where the
+	// checker's say "not available" or "try again" (chosen; not in the spec).
+	if hidden != "" {
+		return hidden, true
+	}
+	if build {
+		return "", false
 	}
 	return first, true
 }
@@ -285,6 +306,18 @@ var checkerTexts = map[string]string{
 	checker.CodeNoRequest: "The administrator check could not be asked, so this run or proxy is refused. Tell your administrator.",
 	checker.CodeNoMember:  textCheckerNoMember,
 	checker.CodeNoBoot:    "The administrator check could not be asked, so this run or proxy is refused. Tell your administrator.",
+
+	// The hidden-path check's refusals (NEW; chosen; not in the spec,
+	// AGENT-LINUX-CHECKER §8). A path that showed through says to try again:
+	// the helper has ended its runs and exits, and the next one hides it
+	// afresh. A new socket that would be hidden names the elevated upgrade,
+	// which rewrites the list.
+	runhelper.HiddenShown:   "A path this computer hides from runs showed through, so this run or proxy is refused. Try again.",
+	runhelper.HiddenNewSock: "A new socket under /run/systemd would be hidden from runs, but the list of hidden paths was made before it existed, so this run or proxy is refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
+	runhelper.HiddenWatch:   "The run helper could not watch the paths it hides, so this run or proxy is refused for now. Try again.",
+	runhelper.HiddenNodes:   "The run helper could not check the paths it hides, so this run or proxy is refused. Tell your administrator.",
+	runhelper.HiddenFile:    "The list of sockets the run helper hides (varlink.json) can't be used, so runs and proxies are refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
+	runhelper.HiddenBudget:  "The run helper could not finish checking the sockets under /run/systemd in time, so this run or proxy is refused. Try again.",
 }
 
 // Texts of the administrator check (NEW; chosen; not in the spec).
@@ -457,7 +490,8 @@ func (lr *linuxRuns) signalChecked() {
 // (AGENT-LINUX-CHECKER §4; 22 s, raised from 5 s with the checker's budget
 // of 20 s), and a margin of 5 s for the folder walks, the polling and the
 // connection (chosen; not in the spec). It is 10 + 22 + 5 = 37 s, the only
-// connector wait on an admin answer.
+// connector wait on an admin answer. The helper's hidden-path check runs
+// beside the no-bus checks, in the same bound.
 const adminWait = admincheck.Overall + runhelper.ResultWait + 5*time.Second
 
 // checkConv is the conversation of one `check`.
@@ -599,6 +633,7 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
 	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
+	runhelper.CodeHiddenPath:     "a path this computer hides from runs showed through, so the run was ended; try again",
 	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
 }
 
@@ -813,6 +848,22 @@ func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) (o r
 	}
 	run, err := cl.Start(req)
 	if err != nil {
+		// A helper that has ended its runs for a hidden path closes its
+		// connection a moment after `ended`, while the connection still reads
+		// as open here: once it is known to be closed, the request goes to a
+		// fresh helper, once (AGENT-LINUX-CHECKER §8; chosen; not in the
+		// spec).
+		for i := 0; i < 100 && cl.Alive(); i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !cl.Alive() {
+			if cl2, epoch2, err2 := lr.helperEpoch(ctx); err2 == nil {
+				cl, o.epoch = cl2, epoch2
+				run, err = cl.Start(req)
+			}
+		}
+	}
+	if err != nil {
 		o.Err = fmt.Errorf("the request could not be sent to the run helper: %w", err)
 		return o
 	}
@@ -950,7 +1001,10 @@ type helperRun interface {
 // administrator check (adminWait) and its waits for the launcher and for the
 // connector's go (30 s and 60 s, the helper's defaults), so a helper that
 // never answers still ends the conversation (chosen; not in the spec).
-const startGuard = adminWait + 30*time.Second + 60*time.Second
+//
+// It includes the helper's last check, just before the program starts: the
+// hidden-path check's bound and then, on a refusal, the administrator check.
+const startGuard = adminWait + (admincheck.Overall + adminWait) + 30*time.Second + 60*time.Second
 
 // converse reads the helper's messages for the run until `ended`. The run's
 // own time limit is armed when the helper says `started`: neither the

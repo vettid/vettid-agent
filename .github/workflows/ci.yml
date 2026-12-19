@@ -349,12 +349,18 @@ jobs:
         run: |
           set -o pipefail
           sudo apt-get install -y --no-install-recommends acl at cron opendoas
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootRunHelper' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/runhelper-root.txt"
+          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_REQUIRE_RESOLVED=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootRunHelper' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/runhelper-root.txt"
           for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperCannotReachTheBus TestRootRunHelperChecksSudoRules TestRootRunHelperFirstCheckAdmitsTools TestRootRunHelperHiddenInputsAreNotChecked TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
+                   TestRootRunHelperHiddenPathShowsThroughEndsTheRun TestRootRunHelperHiddenTransientSocketOnTheList TestRootRunHelperHiddenDbusMadeAgain TestRootRunHelperHiddenDaemonReexec TestRootRunHelperHiddenNewSocketJudgedOnTheEvent TestRootRunHelperHiddenNewSocketAtTheRunStart TestRootRunHelperHiddenKeptSocketRefusesNothing TestRootRunHelperHiddenVarlinkFileStates TestRootRunHelperHiddenResolvedRestart TestRootRunHelperHiddenKillFailsAndPidsEndTheRun TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail TestRootRunHelperHiddenRunEndingAtTheMomentIsTold TestRootRunHelperHiddenEndWithAFailedCleanup TestRootRunHelperHiddenLastCheckFindsANewSocket TestRootRunHelperHiddenLastCheckNotWholeRefusesWithoutLatch \
                    "TestRootRunHelperRefusals/a_member_in_a_refusing_group" "TestRootRunHelperRefusals/core_handler:_apport" "TestRootRunHelperRefusals/core_handler:_an_unknown_handler" "TestRootRunHelperRefusals/core_handler:_a_socket" \
                    "TestRootRunHelperRefusals/core_handler:_systemd-coredump" "TestRootRunHelperRefusals/core_handler:_a_file_pattern" "TestRootRunHelperRefusals/a_pinned_program_in_a_folder_the_member_can_change"; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+          # The connector's retry on a fresh helper (a unit test, not root; only
+          # the runtest build has the fake helper's client), which a plain
+          # `go test ./...` does not build.
+          go test -count=1 -v -tags runtest -run 'TestStartRetriesOnAFreshHelperAfterTheOldOneClosed$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/retry.txt"
+          grep -q -- "--- PASS: TestStartRetriesOnAFreshHelperAfterTheOldOneClosed " "$RUNNER_TEMP/retry.txt" || { echo "::error::TestStartRetriesOnAFreshHelperAfterTheOldOneClosed did not pass"; exit 1; }
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/runhelper.test" ./internal/runhelper
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/run.test" ./internal/run
           # The checker's result reading as root (AGENT-LINUX-CHECKER §3.3): the

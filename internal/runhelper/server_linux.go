@@ -65,6 +65,9 @@ type Config struct {
 	CorePattern func() (string, error)
 	Cleaners    [2]*Cleaner
 	Log         *slog.Logger
+	// Hidden checks what the unit hides (AGENT-LINUX-CHECKER §8); nil: no
+	// check is made (the helper's tests that are not about it).
+	Hidden *HiddenGuard
 
 	// Waits; zero means the default.
 	LaunchWait  time.Duration // the launcher's answer (30 s; chosen)
@@ -108,6 +111,23 @@ type Helper struct {
 	mu     sync.Mutex
 	slots  [2]slotState
 	active bool
+
+	// What showed through (AGENT-LINUX-CHECKER §8): hid is its code, set
+	// once, with hidCh closed at the same time; the runs that were going
+	// when it was set are counted in live, which the connection waits for
+	// before it closes. settle is the open connection's: told when a request
+	// has been answered since (see serveConn). pending counts the requests
+	// accepted and not yet answered to the end (a run's `ended`, a check's
+	// answer), which the connection waits for as well.
+	hid   string
+	hidCh chan struct{}
+	live  sync.WaitGroup
+	// unkillable is set when a run that something showing through ended could
+	// not be shown to have ended: the helper then exits with an error, so
+	// that the unit's stop kills what the helper could not.
+	unkillable atomic.Bool
+	settle     chan struct{}
+	pending    atomic.Int32
 }
 
 // adminMessage is the `admin` message for a result: every result carries
@@ -123,7 +143,176 @@ func adminMessage(run string, res AdminResult) Message {
 // New makes a helper. Call StartCleanup before Serve.
 func New(cfg Config) *Helper {
 	cfg.defaults()
-	return &Helper{cfg: cfg}
+	h := &Helper{cfg: cfg, hidCh: make(chan struct{})}
+	if cfg.Hidden != nil {
+		cfg.Hidden.Start(h.onHidden)
+	}
+	return h
+}
+
+// Close lets go of the helper's watches.
+func (h *Helper) Close() {
+	if h.cfg.Hidden != nil {
+		h.cfg.Hidden.Close()
+	}
+}
+
+// onHidden is the guard's word that something shows through (§8): it is
+// kept for good, so every later start and proxy opening is refused, and
+// the runs going are told by hidCh to end at once.
+func (h *Helper) onHidden(code string) {
+	h.mu.Lock()
+	if h.hid != "" {
+		h.mu.Unlock()
+		return
+	}
+	h.hid = code
+	close(h.hidCh)
+	h.mu.Unlock()
+	h.cfg.Log.Warn("a hidden path shows through: runs are refused and the helper will exit", "code", code)
+}
+
+// hiddenCode is the code of what showed through, "" if nothing did.
+func (h *Helper) hiddenCode() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hid
+}
+
+// enter counts a run that has passed its check as going, unless something
+// showed through already; the run's end calls h.live.Done. The count and
+// the latch are one step, so a run is either refused or one onHidden's
+// ending reaches.
+func (h *Helper) enter() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hid != "" {
+		return false
+	}
+	h.live.Add(1)
+	return true
+}
+
+// answered tells the connection that a request has been answered, once
+// something showed through.
+func (h *Helper) answered() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hid == "" || h.settle == nil {
+		return
+	}
+	select {
+	case h.settle <- struct{}{}:
+	default:
+	}
+}
+
+// lastCheckWait is the bound of lastCheck's hidden-path check (the helper's
+// 10 s bound, §8); a test build narrows it.
+var lastCheckWait = admincheck.Overall
+
+// beforeLastCheck is a test seam, called with the guard just before
+// lastCheck's check.
+var beforeLastCheck = func(*HiddenGuard) {}
+
+// lastCheck is the hidden-path check once more, just before a run's program
+// starts. refuse is false when the check is whole and nothing shows through.
+// Otherwise res is the administrator check's answer with the code merged (its
+// own number kept), and latched says that something showed through, which is
+// told by the guard itself, not by the helper's own flag, set a moment later
+// by the guard's callback; the answer is then only "not checked" with the
+// code, the administrator check not asked. The hidden-path check has the one
+// bound (lastCheckWait); the administrator check that follows a refusal
+// that is not a latch is asked without a second hidden-path check, and both
+// are counted in the connector's start guard.
+func (h *Helper) lastCheck() (res AdminResult, refuse, latched bool) {
+	g := h.cfg.Hidden
+	if g == nil {
+		return res, false, false
+	}
+	beforeLastCheck(g)
+	code := g.Check(time.Now().Add(lastCheckWait))
+	latched = g.Latched() != "" || h.hiddenCode() != ""
+	if code == "" && !latched {
+		return res, false, false
+	}
+	if latched {
+		// The run is ended and its answer is not wanted: the administrator
+		// check is not asked, which could take its whole bound.
+		if code == "" {
+			code = g.Latched()
+		}
+		if code == "" {
+			code = h.hiddenCode()
+		}
+		return AdminResult{Result: AdminNotChecked, Reasons: []string{code}}, true, true
+	}
+	res = h.askMerged(false, code)
+	return res, true, false
+}
+
+// refusalCode is the `error` code of a run refused for its administrator
+// check's answer: the service accounts' own admin, or the member's, or a check
+// that could not be completed (§11.3, §7).
+func refusalCode(res AdminResult) string {
+	if res.Result == AdminAdmin && !res.MemberAdmin() {
+		return CodeServiceAdmin
+	}
+	return CodeMemberIsAdmin
+}
+
+// askMerged asks the administrator check and merges code, if any, into its
+// answer.
+func (h *Helper) askMerged(proxy bool, code string) AdminResult {
+	ask := h.cfg.Admin
+	if proxy && h.cfg.AdminProxy != nil {
+		ask = h.cfg.AdminProxy
+	}
+	return h.mergeCode(ask(h.cfg.Svc.MemberUID), code)
+}
+
+// mergeCode puts the hidden-path check's refusal into an administrator
+// check's answer: a clear becomes "not checked" with the code, the check's
+// own number kept, a "not checked" gets the code too, an admin stays one. A
+// helper that has latched refuses with its own code whatever code is given.
+func (h *Helper) mergeCode(res AdminResult, code string) AdminResult {
+	if code == "" {
+		code = h.hiddenCode()
+	}
+	switch {
+	case code == "":
+	case res.Result == AdminClear:
+		res = AdminResult{Result: AdminNotChecked, Reasons: []string{code}, Gen: res.Gen, Reported: res.Reported}
+	case res.Result == AdminNotChecked && !contains(res.Reasons, code):
+		res.Reasons = append(append([]string(nil), res.Reasons...), code)
+	}
+	return res
+}
+
+// admin is the administrator check of a run start or a proxy opening with
+// the hidden-path check before it (§8): a path that shows through, or a
+// check that could not be made, refuses as "not checked" with its own
+// reason, unless the check itself found the member an administrator.
+func (h *Helper) admin(proxy bool) AdminResult {
+	// The two are asked at once, so the hidden-path check's wait and
+	// judging are counted in the helper's 10 s bound (§8) with the check's
+	// own (admincheck.Overall), not after it: with the checker's wait the
+	// whole stays within the connector's.
+	var found chan string
+	if g := h.cfg.Hidden; g != nil {
+		found = make(chan string, 1)
+		go func() { found <- g.Check(time.Now().Add(admincheck.Overall)) }()
+	}
+	ask := h.cfg.Admin
+	if proxy && h.cfg.AdminProxy != nil {
+		ask = h.cfg.AdminProxy
+	}
+	res := ask(h.cfg.Svc.MemberUID)
+	code := ""
+	if found != nil {
+		code = <-found
+	}
+	return h.mergeCode(res, code)
 }
 
 // StartCleanup is the helper's start (§6): it ends every process of both
@@ -146,6 +335,8 @@ func (h *Helper) Clean() bool {
 	defer h.mu.Unlock()
 	return len(h.slots[0].reasons) == 0 && len(h.slots[1].reasons) == 0
 }
+
+var errUnkillable = errors.New("a run that was to end at once could not be shown to have ended")
 
 // Serve takes connections from l until ctx ends, or until a connection
 // has closed and both slots are clean (it then returns nil, so the
@@ -206,53 +397,86 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 			ended <- struct{}{}
 		}()
 	}
+	// tryExit is the end of a connection, or of an idle helper that has
+	// something to say for it: the helper exits when no connection is open
+	// and both slots are clean, or once something has shown through (§8),
+	// whether the slots are clean or not (chosen; not in the spec, which says
+	// "once both slots are clean"). A helper that stayed would keep the mounts
+	// that no longer hide the new file, and every run would end at once. What
+	// a failed cleanup leaves is not lost with the helper: a process, a file
+	// in a shared folder, a job, a key or a crash report of a runner is found
+	// by the next helper's own start (StartCleanup), which marks the slot out
+	// of use again; a run's cgroup and its folder in the run root live in the
+	// unit and go with it (the unit's cgroup, and the tmpfs of
+	// TemporaryFileSystem=), so the next helper starts without them.
+	tryExit := func() (done bool, err error) {
+		h.mu.Lock()
+		busy := h.active
+		h.mu.Unlock()
+		if busy || (!h.Clean() && h.hiddenCode() == "" && !h.unkillable.Load()) {
+			// A connection was accepted in the meantime: the helper
+			// stays for it, and exits at its end.
+			return false, nil
+		}
+		// Done, unless a caller came in at this moment: a connection
+		// this process has accepted would be lost with it, so the
+		// accepting stops first (a deadline), what it had already
+		// accepted is served, and only then does the helper exit;
+		// what has not been accepted waits in the socket unit, which
+		// starts the helper again for it (chosen; not in the spec).
+		_ = l.SetDeadline(time.Now())
+		var late []*net.UnixConn
+	drain:
+		for {
+			select {
+			case c := <-accepted:
+				late = append(late, c)
+			case err := <-acceptErr:
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					for _, c := range late {
+						c.Close()
+					}
+					if ctx.Err() != nil {
+						return true, nil
+					}
+					return true, err
+				}
+				break drain
+			}
+		}
+		if len(late) == 0 {
+			l.Close()
+			if h.unkillable.Load() {
+				return true, errUnkillable
+			}
+			return true, nil
+		}
+		_ = l.SetDeadline(time.Time{})
+		startAccept()
+		for _, c := range late {
+			handle(c)
+		}
+		return false, nil
+	}
+	// hc is the signal that something showed through, once a connection
+	// has been served: a helper that has served none waits for the one
+	// that started it, which is answered (as "not checked") and then closed.
+	// Exiting before it would only start the helper again for the same
+	// caller (chosen; not in the spec).
+	var hc <-chan struct{}
 	for {
 		select {
 		case c := <-accepted:
 			handle(c)
+			hc = h.hidCh
+		case <-hc:
+			hc = nil
+			if done, err := tryExit(); done {
+				return err
+			}
 		case <-ended:
-			h.mu.Lock()
-			busy := h.active
-			h.mu.Unlock()
-			if busy || !h.Clean() {
-				// A connection was accepted in the meantime: the helper
-				// stays for it, and exits at its end.
-				continue
-			}
-			// Done, unless a caller came in at this moment: a connection
-			// this process has accepted would be lost with it, so the
-			// accepting stops first (a deadline), what it had already
-			// accepted is served, and only then does the helper exit;
-			// what has not been accepted waits in the socket unit, which
-			// starts the helper again for it (chosen; not in the spec).
-			_ = l.SetDeadline(time.Now())
-			var late []*net.UnixConn
-		drain:
-			for {
-				select {
-				case c := <-accepted:
-					late = append(late, c)
-				case err := <-acceptErr:
-					if !errors.Is(err, os.ErrDeadlineExceeded) {
-						for _, c := range late {
-							c.Close()
-						}
-						if ctx.Err() != nil {
-							return nil
-						}
-						return err
-					}
-					break drain
-				}
-			}
-			if len(late) == 0 {
-				l.Close()
-				return nil
-			}
-			_ = l.SetDeadline(time.Time{})
-			startAccept()
-			for _, c := range late {
-				handle(c)
+			if done, err := tryExit(); done {
+				return err
 			}
 		case err := <-acceptErr:
 			if ctx.Err() != nil {
@@ -366,6 +590,38 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 		<-ctx.Done()
 		conn.Close()
 	}()
+	// When something shows through (§8) the runs going are ended at once
+	// (runOne), and once their `ended` is sent the connection is closed: the
+	// helper exits at its end, and the next connection finds a fresh one. A
+	// connection that was opened after it showed through is closed only
+	// after one request has been answered, as "not checked", since its
+	// caller is on its way with one (chosen; not in the spec).
+	h.mu.Lock()
+	late := h.hid != ""
+	settle := make(chan struct{}, 1) // this connection's own: an answer of another one's is not its
+	h.settle = settle
+	h.mu.Unlock()
+	go func() {
+		select {
+		case <-h.hidCh:
+		case <-ctx.Done():
+			return
+		}
+		if late {
+			select {
+			case <-settle:
+			case <-ctx.Done():
+				return
+			}
+		}
+		// What is still being answered is answered first: a check or a start
+		// in its administrator check, as well as the runs going.
+		for h.pending.Load() > 0 && ctx.Err() == nil {
+			time.Sleep(5 * time.Millisecond)
+		}
+		h.live.Wait()
+		cancel()
+	}()
 	// A new connection finds out about both slots, and the helper tries
 	// the cleanup of one that is out of use again first.
 	for i := 1; i <= 2; i++ {
@@ -462,9 +718,11 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 					used.finish(rs.run)
 				})
 			}
+			h.pending.Add(1)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer h.pending.Add(-1)
 				h.runOne(ctx, conn, rs)
 				rs.retire()
 				rs.files = nil
@@ -502,14 +760,12 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 			}
 			used.begin(m.Run)
 			outstanding.Add(1)
+			h.pending.Add(1)
 			wg.Add(1)
 			go func(run string) {
 				defer wg.Done()
-				ask := h.cfg.Admin
-				if h.cfg.AdminProxy != nil {
-					ask = h.cfg.AdminProxy
-				}
-				res := ask(h.cfg.Svc.MemberUID)
+				defer h.pending.Add(-1)
+				res := h.admin(true)
 				// Finished before the answer is sent, so a check asked
 				// for on the answer finds the count and the window as
 				// they are.
@@ -520,6 +776,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				defer outstanding.Add(-1)
 				beforeCheckAnswer()
 				_ = conn.Send(adminMessage(run, res))
+				h.answered()
 			}(m.Run)
 		case TypeGo, TypeRefuse, TypeTerminate, TypeCollected:
 			if len(files) > 0 {

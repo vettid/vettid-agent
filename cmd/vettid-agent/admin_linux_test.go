@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/mcp"
@@ -800,5 +801,62 @@ func TestAStaleServiceOnlyAdminChangesNothingOfTheMembers(t *testing.T) {
 	lr.applyAdmin(adminMsgGen(3, runhelper.AdminAdmin, "svc_x"))
 	if !lr.memberAdmin.Load() {
 		t.Error("a stale service-only admin cleared the member's admin")
+	}
+}
+
+// The hidden-path check's refusals (AGENT-LINUX-CHECKER §8) start no
+// minute's wait: a path that showed through says to try again (the next
+// helper is fresh), a new socket that would be hidden names the elevated
+// upgrade, and a run ended for it says so.
+func TestHiddenPathRefusalsTextAndNoWait(t *testing.T) {
+	for code, want := range map[string]string{
+		runhelper.HiddenShown:   "Try again.",
+		runhelper.HiddenNewSock: "vettid-agent install --upgrade",
+		runhelper.HiddenFile:    "vettid-agent install --upgrade",
+		runhelper.HiddenWatch:   "Try again.",
+		runhelper.HiddenBudget:  "Try again.",
+		runhelper.HiddenNodes:   "Tell your administrator.",
+	} {
+		lr := newAdminRuns()
+		lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, code))
+		if err := lr.gate(); err != nil {
+			t.Errorf("%s: the gate waited: %v", code, err)
+		}
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if !strings.Contains(got, want) || strings.Contains(got, "in a minute") {
+			t.Errorf("%s: %q", code, got)
+		}
+	}
+	// A hidden path's reason among the checker's, a build's hold included,
+	// gives its text, with no wait.
+	for _, reasons := range [][]string{
+		{checker.CodeGroupsUnchecked, runhelper.HiddenNewSock},
+		{runhelper.HiddenNewSock, checker.CodeGroupsUnchecked},
+		{checker.CodePolkitIdentity, runhelper.HiddenNewSock},
+		{checker.CodeTimeouts, runhelper.HiddenNewSock},
+		{admincheck.NExternal + ":polkit", runhelper.HiddenNewSock},
+	} {
+		lr := newAdminRuns()
+		lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, reasons...))
+		if err := lr.gate(); err != nil {
+			t.Errorf("%v: the gate waited: %v", reasons, err)
+		}
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if !strings.Contains(got, "vettid-agent install --upgrade") {
+			t.Errorf("%v: %q", reasons, got)
+		}
+	}
+	// Without a hidden reason a build's hold still waits and says so.
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, checker.CodePolkitIdentity, checker.CodeGroupsUnchecked))
+	if lr.gate() == nil {
+		t.Error("a build hold did not wait")
+	}
+	if got := textHelperCodes[runhelper.CodeHiddenPath]; !strings.Contains(got, "showed through") || !strings.Contains(got, "try again") {
+		t.Errorf("%q", got)
 	}
 }
