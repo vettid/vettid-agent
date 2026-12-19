@@ -127,3 +127,36 @@ func TestRootRunHelperHiddenRunEndingAtTheMomentIsTold(t *testing.T) {
 		h.helperExitedClean(t)
 	}
 }
+
+// With the seam "absentrefuses" (the runtest build lets an absent file through
+// otherwise, for the tests' hand-made units; the production build always
+// refuses) an absent varlink.json refuses every run as "not checked" with the
+// code naming it, and the same helper with the file written runs
+// (AGENT-LINUX-CHECKER §8, "The file as built": the install part is to make an
+// absent file "not checked").
+func TestRootRunHelperHiddenVarlinkAbsentRefuses(t *testing.T) {
+	t.Run("absent", func(t *testing.T) {
+		machineFile(t) // skips off root
+		h := setupHelperWith(t, func(lines []string) []string {
+			var out []string
+			for _, l := range lines {
+				out = append(out, l)
+				if l == "[Service]" {
+					out = append(out, "Environment=VETTID_TEST_HIDDEN=absentrefuses")
+				}
+			}
+			return out
+		})
+		res := h.connector("steps", "VT_STEPS=whoami")
+		if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, textUpgrade) || !strings.Contains(res[0].Err, "is not there") {
+			t.Fatalf("%+v", res)
+		}
+		h.helperExitedClean(t)
+	})
+	t.Run("written", func(t *testing.T) {
+		h := setupSeamed(t, "absentrefuses")
+		if res := h.connector("steps", "VT_STEPS=whoami"); len(res) != 1 || res[0].Err != "" || !res[0].Started {
+			t.Fatalf("%+v", res)
+		}
+	})
+}

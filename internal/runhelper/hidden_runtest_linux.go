@@ -12,6 +12,8 @@ package runhelper
 //	              checks the helper makes itself find what shows through
 //	gate=<path>   a run waits, after the connector's go and before its last
 //	              check, by making <path>.at and waiting for <path>.go
+//	absentrefuses an absent varlink.json refuses, as it always does outside the
+//	              tests (the runtest default is: an absent file lets runs through)
 //	failkill      writes to cgroup.freeze and cgroup.kill fail
 //	failpids      and so do the kill of each process through its pidfd and the
 //	              cleaner's kill of the runner's processes
@@ -36,6 +38,9 @@ import (
 )
 
 func init() {
+	// The root tests make helper units with no varlink.json, so without the
+	// word "absentrefuses" an absent file does not refuse.
+	absentVarlinkIsMissing = false
 	v := os.Getenv("VETTID_TEST_HIDDEN")
 	if v == "" {
 		return
@@ -54,6 +59,8 @@ func init() {
 				c.Exempt = []string{}
 				c.File, c.State = VarlinkFile{V: 1}, VarlinkValid
 			}
+		case "absentrefuses":
+			absentVarlinkIsMissing = true
 		case "noevents":
 			eventRelevant = func(uint32) bool { return false }
 		case "gate":

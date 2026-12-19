@@ -810,9 +810,10 @@ func TestAStaleServiceOnlyAdminChangesNothingOfTheMembers(t *testing.T) {
 // upgrade, and a run ended for it says so.
 func TestHiddenPathRefusalsTextAndNoWait(t *testing.T) {
 	for code, want := range map[string]string{
-		runhelper.HiddenShown:   "Try again.",
+		runhelper.HiddenShown:   "Try again; if it keeps happening after an interrupted install, have an administrator run `vettid-agent install --upgrade`",
 		runhelper.HiddenNewSock: "vettid-agent install --upgrade",
 		runhelper.HiddenFile:    "vettid-agent install --upgrade",
+		runhelper.HiddenNoFile:  "vettid-agent install --upgrade",
 		runhelper.HiddenWatch:   "Try again.",
 		runhelper.HiddenBudget:  "Try again.",
 		runhelper.HiddenNodes:   "Tell your administrator.",

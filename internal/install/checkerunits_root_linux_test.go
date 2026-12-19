@@ -14,10 +14,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
 // pairingPaths are the places a pairing's checker leaves files: its two
@@ -319,6 +324,129 @@ func TestRootCheckerRemoveAfterAPartialAdd(t *testing.T) {
 				t.Errorf("%s: %s is %s", failAt, u, got)
 			}
 		}
+	}
+}
+
+// The helper's lists on a real systemd (AGENT-LINUX-CHECKER §8, "install
+// writes the lists" and "The file as built"): the real sockets under
+// /run/systemd judged, varlink.json written and read by the helper's own
+// reader (runhelper.ReadVarlinkFile), and the unit's
+// InaccessiblePaths= as systemd loads it holding every hidden socket.
+func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
+	h := rootCheckerTest(t)
+	const n = "vtlsa"
+	cfg := channel.ConfigDir(n)
+	unit := filepath.Join(UnitDir, RunHelperServiceUnit(n))
+	for _, p := range []string{cfg, unit} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Skip(p + " is there: not a computer to change")
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s: %v", p, err)
+		}
+	}
+	// systemd itself must not know the unit (loaded from /run or /usr/lib,
+	// or running), so the cleanup can't take away one that was there.
+	if ls, as := show(t, RunHelperServiceUnit(n), "LoadState"), show(t, RunHelperServiceUnit(n), "ActiveState"); ls != "not-found" || as != "inactive" {
+		t.Skipf("%s is known to systemd (%s, %s): not a computer to change", RunHelperServiceUnit(n), ls, as)
+	}
+	_, baseErr := os.Lstat(filepath.Dir(cfg))
+	if baseErr != nil && !errors.Is(baseErr, fs.ErrNotExist) {
+		t.Fatalf("%s: %v", filepath.Dir(cfg), baseErr)
+	}
+	if err := os.MkdirAll(cfg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(cfg)
+		if baseErr != nil {
+			_ = os.Remove(filepath.Dir(cfg))
+		}
+		_ = os.Remove(unit)
+		_ = exec.Command("systemctl", "daemon-reload").Run()
+	})
+	// One socket of ours is added to the machine's judged ones, so that the
+	// hidden list is never empty and its entry is known.
+	const fake = "/run/systemd/vt-lists-test.sock"
+	real := func() (runhelper.VarlinkFile, error) {
+		f, err := runhelper.JudgeVarlink(runhelper.VarlinkSystemd, nil, time.Second)
+		if err != nil {
+			return f, err
+		}
+		f.Hidden = append(f.Hidden, runhelper.VarlinkHidden{Path: fake, Reason: runhelper.VarlinkReasonNoAnswer})
+		slices.SortFunc(f.Hidden, func(a, b runhelper.VarlinkHidden) int { return strings.Compare(a.Path, b.Path) })
+		return f, nil
+	}
+	if _, err := WriteHelperLists(h, n, HelperOptions{}, real); err != nil {
+		t.Fatalf("WriteHelperLists: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(cfg, runhelper.VarlinkFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := runhelper.ParseVarlinkFile(b)
+	if err != nil {
+		t.Fatalf("the helper refuses the file: %v", err)
+	}
+	// And the helper's real reader, with its folder checks, takes it.
+	if rf, rst := runhelper.ReadVarlinkFile(n); rst != runhelper.VarlinkValid || !slices.Equal(rf.Hidden, f.Hidden) || len(rf.Kept) != len(f.Kept) {
+		t.Fatalf("the helper's reader: state %v, %d hidden of %d, %d kept of %d", rst, len(rf.Hidden), len(f.Hidden), len(rf.Kept), len(f.Kept))
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(filepath.Join(cfg, runhelper.VarlinkFileName), &st); err != nil || st.Uid != 0 || st.Mode&0o7777 != 0o644 {
+		t.Errorf("varlink.json: %v mode %o owner %d", err, st.Mode, st.Uid)
+	}
+	// systemd loaded the unit and holds every hidden socket, with the
+	// two fixed paths.
+	got := strings.Fields(show(t, RunHelperServiceUnit(n), "InaccessiblePaths"))
+	wantSet := []string{"/run/dbus", "/run/systemd/private"}
+	for _, hd := range f.Hidden {
+		wantSet = append(wantSet, hd.Path)
+	}
+	if !slices.Contains(wantSet, fake) {
+		t.Errorf("the fake socket is not on the file's hidden list")
+	}
+	// Exactly these, no more: the unit's own two paths and the judged hidden
+	// ones (no home was given).
+	var gotSet []string
+	for _, p := range got {
+		gotSet = append(gotSet, strings.TrimPrefix(p, "-"))
+	}
+	slices.Sort(gotSet)
+	slices.Sort(wantSet)
+	if !slices.Equal(gotSet, wantSet) {
+		t.Errorf("systemd's InaccessiblePaths=\n%v\nwant\n%v", gotSet, wantSet)
+	}
+	// The text verifies as systemd reads it (the program replaced by one that
+	// is there, and the socket unit beside it); only lines about our units
+	// count (CI's image warns about its own).
+	dir := t.TempDir()
+	text, _ := os.ReadFile(unit)
+	files := map[string]string{
+		RunHelperServiceUnit(n): strings.ReplaceAll(string(text), ProgramPath, "/usr/bin/true"),
+		RunHelperSocketUnit(n):  RunHelperSocketText(n),
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// As in C4's test, verify must itself succeed: a failure to run, or a
+	// nonzero exit, counts even with no line about our units.
+	out, err := exec.Command("systemd-analyze", "verify", filepath.Join(dir, RunHelperServiceUnit(n)), filepath.Join(dir, RunHelperSocketUnit(n))).CombinedOutput()
+	if err != nil {
+		t.Errorf("systemd-analyze verify: %v\n%s", err, out)
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		if strings.Contains(l, dir) || strings.Contains(l, "vettid-runhelper-"+n) {
+			t.Errorf("systemd-analyze verify warns about these units: %s", l)
+		}
+	}
+	// An upgrade rewrites both from a new judging.
+	if _, err := WriteHelperLists(h, n, HelperOptions{}, func() (runhelper.VarlinkFile, error) { return runhelper.VarlinkFile{V: 1}, nil }); err != nil {
+		t.Fatalf("the upgrade: %v", err)
+	}
+	if got := strings.Fields(show(t, RunHelperServiceUnit(n), "InaccessiblePaths")); slices.Contains(got, "-"+fake) || slices.Contains(got, fake) {
+		t.Errorf("the upgrade left %s: %v", fake, got)
 	}
 }
 

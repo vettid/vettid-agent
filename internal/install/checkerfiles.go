@@ -100,6 +100,15 @@ func (h Host) writeFile(dir, name, text string) (wasLink bool, err error) {
 		return false, err
 	}
 	ok = true
+	// The rename is made durable: a crash after it can't bring the old file
+	// back beside a newer one.
+	if df, err := os.Open(d); err == nil {
+		err = df.Sync()
+		df.Close()
+		if err != nil {
+			return wasLink, err
+		}
+	}
 	return wasLink, nil
 }
 
