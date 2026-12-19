@@ -151,8 +151,9 @@ type Result struct {
 	ManagerStart uint64 `json:"manager_start,omitempty"`
 }
 
-// MaxManagerPID is the highest pid a manager can have (pid_max's ceiling).
-const MaxManagerPID = 1 << 22
+// MaxManagerPID is the highest pid a manager can have: PID_MAX_LIMIT - 1
+// (pid_max is at most 1<<22, and pids are below it).
+const MaxManagerPID = 1<<22 - 1
 
 // Marshal is the result's file content: empty lists are lists, never null.
 func (r Result) Marshal() ([]byte, error) {

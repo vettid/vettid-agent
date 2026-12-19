@@ -200,21 +200,22 @@ func TestResultManager(t *testing.T) {
 		t.Errorf("%s", b)
 	}
 	for name, bad := range map[string]string{
-		"only the pid":         good + `,"manager_pid":812}`,
-		"only the start":       good + `,"manager_start":98765}`,
-		"a zero pid":           good + `,"manager_pid":0,"manager_start":98765}`,
-		"a zero start":         good + `,"manager_pid":812,"manager_start":0}`,
-		"pid 1":                good + `,"manager_pid":1,"manager_start":98765}`,
-		"a negative pid":       good + `,"manager_pid":-5,"manager_start":98765}`,
-		"a pid beyond pid_max": good + `,"manager_pid":4194305,"manager_start":98765}`,
-		"a string pid":         good + `,"manager_pid":"812","manager_start":98765}`,
-		"a float pid":          good + `,"manager_pid":812.0,"manager_start":98765}`,
-		"a null pid":           good + `,"manager_pid":null,"manager_start":98765}`,
-		"a duplicate pid":      good + `,"manager_pid":812,"manager_pid":813,"manager_start":98765}`,
-		"a duplicate start":    good + `,"manager_pid":812,"manager_start":98765,"manager_start":1}`,
-		"reordered":            good + `,"manager_start":98765,"manager_pid":812}`,
-		"before the detail":    good + `,"manager_pid":812,"manager_start":98765,"detail":"a"}`,
-		"a negative start":     good + `,"manager_pid":812,"manager_start":-1}`,
+		"only the pid":           good + `,"manager_pid":812}`,
+		"only the start":         good + `,"manager_start":98765}`,
+		"a zero pid":             good + `,"manager_pid":0,"manager_start":98765}`,
+		"a zero start":           good + `,"manager_pid":812,"manager_start":0}`,
+		"pid 1":                  good + `,"manager_pid":1,"manager_start":98765}`,
+		"a negative pid":         good + `,"manager_pid":-5,"manager_start":98765}`,
+		"a pid of PID_MAX_LIMIT": good + `,"manager_pid":4194304,"manager_start":98765}`,
+		"a pid beyond pid_max":   good + `,"manager_pid":4194305,"manager_start":98765}`,
+		"a string pid":           good + `,"manager_pid":"812","manager_start":98765}`,
+		"a float pid":            good + `,"manager_pid":812.0,"manager_start":98765}`,
+		"a null pid":             good + `,"manager_pid":null,"manager_start":98765}`,
+		"a duplicate pid":        good + `,"manager_pid":812,"manager_pid":813,"manager_start":98765}`,
+		"a duplicate start":      good + `,"manager_pid":812,"manager_start":98765,"manager_start":1}`,
+		"reordered":              good + `,"manager_start":98765,"manager_pid":812}`,
+		"before the detail":      good + `,"manager_pid":812,"manager_start":98765,"detail":"a"}`,
+		"a negative start":       good + `,"manager_pid":812,"manager_start":-1}`,
 	} {
 		if _, err := ParseResult([]byte(bad)); err == nil {
 			t.Errorf("%s accepted: %s", name, bad)

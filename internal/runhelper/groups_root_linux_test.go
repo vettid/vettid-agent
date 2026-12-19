@@ -174,6 +174,11 @@ func TestRootHeldGroupsManagerNamedByTheCheckerIsExempt(t *testing.T) {
 	}
 }
 
+// (The old pid is gone after a restart, so this test cannot tell the start-time
+// comparison from the pid's absence: TestRootHeldGroupsReusedPidIsNotAPass,
+// whose live pids have another start time, and TestManagerPIDNeedsTheStartTime
+// are the ones that guard it.)
+//
 // A user manager that was restarted after the checker read its pid has
 // another MainPID: the old pid gives no exemption and the new (sd-pam) is a
 // process holding no groups, so the member is not clear.

@@ -279,3 +279,54 @@ func TestAJoinersClearDoesNotOutrankAnAdminFoundAfterTheFlightBegan(t *testing.T
 		t.Errorf("a clear of the flight began before the admin was found: leader %d, joiner %d, admin %d", l.Gen, j.Gen, x.Gen)
 	}
 }
+
+// The helper's own part is 10 s in all (AGENT-LINUX-RUNTIME §11.3, "The
+// cost"): the held-groups scan has what the no-bus part left of
+// admincheck.Overall, from the check's start, and the wait for the checker is
+// not counted. With nothing left, the answer is checker:budget.
+func TestScanHasWhatTheNoBusPartLeft(t *testing.T) {
+	for name, c := range map[string]struct {
+		spent    time.Duration
+		scans    int32
+		left     time.Duration // at most, and above zero
+		wantCode string
+	}{
+		"nothing spent":  {0, 1, admincheck.Overall, ""},
+		"most of it":     {8 * time.Second, 1, 2 * time.Second, ""},
+		"all of it":      {admincheck.Overall, 0, 0, "checker:budget"},
+		"more than that": {admincheck.Overall + time.Second, 0, 0, "checker:budget"},
+	} {
+		clock := time.Unix(1000, 0)
+		var scans atomic.Int32
+		var deadl time.Duration
+		scan := func(ctx context.Context, _ uint32, _ func(context.Context, uint32) (int, error)) (string, string) {
+			scans.Add(1)
+			d, _ := ctx.Deadline()
+			deadl = time.Until(d)
+			return "", ""
+		}
+		waitsOutside := func(ctx context.Context) admincheck.ExternalResult {
+			// The wait for the checker is long and is not the scan's.
+			clock = clock.Add(runhelperResultWaitForTest)
+			return admincheck.ExternalResult{}
+		}
+		a := externalChecker(func(admincheck.Config) AdminResult {
+			clock = clock.Add(c.spent)
+			return AdminResult{Result: AdminClear}
+		}, withGroupScan(waitsOutside, 1001, scan))
+		a.now = func() time.Time { return clock }
+		out := a.Check(1001)
+		if scans.Load() != c.scans {
+			t.Errorf("%s: %d scans", name, scans.Load())
+		}
+		if c.scans == 1 && (deadl <= 0 || deadl > c.left) {
+			t.Errorf("%s: the scan had %v, at most %v", name, deadl, c.left)
+		}
+		if c.wantCode == "" && out.Result != AdminClear || c.wantCode != "" && (out.Result != AdminNotChecked || len(out.Reasons) != 1 || out.Reasons[0] != c.wantCode) {
+			t.Errorf("%s: %+v", name, out)
+		}
+	}
+}
+
+// ResultWait, as the helper waits for the checker.
+const runhelperResultWaitForTest = ResultWait

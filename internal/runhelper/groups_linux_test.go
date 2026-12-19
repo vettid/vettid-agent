@@ -46,7 +46,7 @@ func TestHelperScanDecidesAClearResult(t *testing.T) {
 	if seen.calls != 1 || seen.uid != 1001 || len(r.NotChecked) != 0 || len(r.Admin) != 0 || !slices.Equal(r.Reported, []string{"r"}) {
 		t.Errorf("clean: %+v %+v", seen, r)
 	}
-	if seen.deadl <= 0 || seen.deadl > GroupScanBudget {
+	if seen.deadl <= 0 || seen.deadl > admincheck.Overall {
 		t.Errorf("the scan's time: %v", seen.deadl)
 	}
 	seen = scanSeen{}
@@ -91,15 +91,14 @@ func TestHelperScanLeavesAdminAndNotCheckedAlone(t *testing.T) {
 
 // A scan that runs past its time is the budget's end, never a clear result.
 func TestHelperScanOverrunIsBudget(t *testing.T) {
-	old := scanBudget
-	scanBudget = 50 * time.Millisecond
-	t.Cleanup(func() { scanBudget = old })
 	scan := func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error)) (string, string) {
 		<-ctx.Done()
 		return checker.CodeBudget, ""
 	}
 	got := make(chan admincheck.ExternalResult, 1)
-	go func() { got <- withGroupScan(extOf(admincheck.ExternalResult{}), 1001, scan)(context.Background()) }()
+	go func() {
+		got <- withGroupScan(extOf(admincheck.ExternalResult{}), 1001, scan)(withScanLeft(context.Background(), 50*time.Millisecond))
+	}()
 	select {
 	case r := <-got:
 		if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) {

@@ -16,21 +16,33 @@ package runhelper
 
 import (
 	"context"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/checker"
 )
 
-// GroupScanBudget is the time the helper's own scan has at a run start and a
-// proxy opening: the 10 s of §11.3 for the helper's own part ("10 s in all"),
-// the figure of admincheck.Overall, counted from the checker's accepted
-// result. Neither it nor the wait for the checker is part of the run's time
-// limit (§11.3, "The cost"). (Chosen; not in the spec: §11.3 gives the 10 s to
-// the sudo calls and the scan together, and the scan has its own 10 s here.)
-const GroupScanBudget = admincheck.Overall
+// The scan's time is what is left of admincheck.Overall, the 10 s in all that
+// §11.3 ("The cost") gives the helper's own part at a run start and a proxy
+// opening, the sudo calls and the held-groups scan together, counted from the
+// start of the check; the wait for the checker's result (ResultWait) is
+// outside it, as §11.3 says. AdminChecker.check puts what is left in the
+// context (withScanLeft); with nothing left the answer is checker:budget.
+// A context that says nothing gives the whole of it (tests).
+type scanLeftKey struct{}
 
-// scanBudget is GroupScanBudget; tests make it short.
-var scanBudget = GroupScanBudget
+// withScanLeft is ctx saying the scan has d left.
+func withScanLeft(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, scanLeftKey{}, d)
+}
+
+// scanLeft is what ctx says is left for the scan.
+func scanLeft(ctx context.Context) time.Duration {
+	if d, ok := ctx.Value(scanLeftKey{}).(time.Duration); ok {
+		return d
+	}
+	return admincheck.Overall
+}
 
 // noManager is the pid the helper's scan is given when it has no user
 // manager it may rely on: above every pid (pid_max is at most 1<<22), so no
@@ -74,13 +86,24 @@ func managerFrom(pid int, start uint64) func(context.Context, uint32) (int, erro
 // spec: the scan can only turn clear into not checked).
 func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admincheck.External {
 	return func(ctx context.Context) admincheck.ExternalResult {
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		r := ext(ctx)
 		pid, start := r.ManagerPID, r.ManagerStart
 		r.ManagerPID, r.ManagerStart = 0, 0
 		if len(r.Admin) != 0 || len(r.NotChecked) != 0 {
 			return r
 		}
-		sctx, cancel := context.WithTimeout(context.Background(), scanBudget)
+		left := scanLeft(ctx)
+		if left <= 0 {
+			// The sudo calls used the helper's 10 s: no time to scan in, and
+			// never clear without the scan.
+			r.NotChecked = []string{checker.CodeBudget}
+			return r
+		}
+		// The caller's context ends the scan too (its values are kept).
+		sctx, cancel := context.WithTimeout(ctx, left)
 		defer cancel()
 		code, detail := scan(sctx, member, managerFrom(pid, start))
 		if code == "" {

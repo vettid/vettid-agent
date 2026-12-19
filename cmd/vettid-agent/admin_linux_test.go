@@ -925,3 +925,20 @@ func TestGroupsDifferTextAfterTheRealFraming(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+// The connector always outwaits the helper: the helper's worst case at a run
+// start or a proxy opening is its own 10 s (the sudo calls and the held-groups
+// scan together, AGENT-LINUX-RUNTIME §11.3) and the wait for the checker, and
+// that is inside adminWait and startGuard.
+func TestConnectorOutwaitsTheHelpersWorstCase(t *testing.T) {
+	worst := admincheck.Overall + runhelper.ResultWait
+	if worst >= adminWait {
+		t.Errorf("the helper's worst case %v is not inside adminWait %v", worst, adminWait)
+	}
+	if adminWait-worst < 5*time.Second {
+		t.Errorf("less than the margin of 5 s: %v", adminWait-worst)
+	}
+	if worst >= startGuard {
+		t.Errorf("%v is not inside startGuard %v", worst, startGuard)
+	}
+}
