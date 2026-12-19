@@ -90,7 +90,7 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 			}
 			return start + int64(time.Hour) // a clock that failed ends the bound
 		}
-		d, _, err := Digest(in, now, int64(time.Second))
+		d, m, err := Digest(in, now, int64(time.Second))
 		var slow *SlowError
 		var unread *UnreadableError
 		switch {
@@ -102,7 +102,7 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 			p.NotChecked = append(p.NotChecked, CodeNoRecord)
 		default:
 			p.D = d
-			p.Rules = scanRulesAround(in, src, d, now)
+			p.Rules = scanRulesAround(in, src, d, m, now)
 		}
 		var fail bool
 		if p.Subgid, err = FileSum(subgid, now, int64(time.Second)); err != nil {
@@ -120,14 +120,16 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 
 // scanRulesAround scans the rules after D was read as d and reads D again:
 // the verdict stands only if D is d still.
-func scanRulesAround(in Inputs, src polkitscan.Source, d string, now func() int64) AdminRules {
+func scanRulesAround(in Inputs, src polkitscan.Source, d, m string, now func() int64) AdminRules {
 	dirs := in.RulesDirs()
 	if !standardRulesDirs(dirs) {
 		return RulesFrom(polkitscan.Undecided, polkitscan.ReasonRead)
 	}
 	v, r := polkitscan.ScanRules(src, dirs)
-	again, _, err := Digest(in, now, int64(time.Second))
-	if err != nil || again != d {
+	// D and M both held still: a file written and put back while it was
+	// scanned has the same D but not the same M.
+	again, mAgain, err := Digest(in, now, int64(time.Second))
+	if err != nil || again != d || mAgain != m {
 		return UndecidedRules(RulesReasonChanged)
 	}
 	return RulesFrom(v, r)

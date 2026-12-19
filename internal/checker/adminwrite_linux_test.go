@@ -770,14 +770,26 @@ func TestUnbuiltPolicyRulesVerdict(t *testing.T) {
 			t.Fatalf("%+v", p.Rules)
 		}
 	})
-	t.Run("the rules are scanned between the two readings of D", func(t *testing.T) {
+	t.Run("a rules file written and put back while scanned", func(t *testing.T) {
 		root, in := setup(t, plainRule)
 		src := &fileSource{}
-		scanned := 0
-		src.afterRead = func() { scanned++ }
-		run(in, root, src)
-		if scanned == 0 {
-			t.Fatal("not scanned")
+		done := false
+		src.afterRead = func() {
+			if done {
+				return
+			}
+			done = true
+			p := filepath.Join(root, "etc/polkit-1/rules.d/50-a.rules")
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(p, []byte(absenceRule), 0o644)
+			time.Sleep(10 * time.Millisecond)
+			os.WriteFile(p, b, 0o644)
+		}
+		if p := run(in, root, src); p.Rules != UndecidedRules(RulesReasonChanged) {
+			t.Fatalf("%+v", p.Rules)
 		}
 	})
 	t.Run("not the four folders", func(t *testing.T) {
