@@ -386,6 +386,9 @@ func TestVarlinkFileBadPath(t *testing.T) {
 		"no service":      {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", []string{"io.systemd"}}}}, "/run/systemd/a"},
 		"other interface": {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", []string{"io.systemd.Manager", "org.varlink.service"}}}}, "/run/systemd/a"},
 		"duplicate iface": {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", []string{"io.systemd", "io.systemd", "org.varlink.service"}}}}, "/run/systemd/a"},
+		// With only five interfaces allowed, a list over the limit always holds a
+		// duplicate too, so this case cannot tell the limit check apart from the
+		// duplicate check; it pins the answer, not which check gives it.
 		"too many ifaces": {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", append(slices.Repeat([]string{"io.systemd"}, maxVarlinkInterfaces), "org.varlink.service")}}}, "/run/systemd/a"},
 		"not UTF-8":       {VarlinkFile{V: 1, Hidden: []VarlinkHidden{{"/run/systemd/a\xff", VarlinkReasonInterface}}}, "/run/systemd/a\xff"},
 	} {
