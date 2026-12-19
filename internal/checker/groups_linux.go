@@ -52,8 +52,22 @@ type ProcGroups struct {
 	// listDir lists a folder given by a descriptor and a name; nil is
 	// dirNames. Tests put errors and changes between listings here.
 	listDir func(fd int, name string) ([]string, error)
+	// statOwner gives the owner of a name of a folder given by a descriptor
+	// (fstatat, symlinks not followed); nil is the real one. Tests inject it.
+	statOwner func(fd int, name string) (uint32, error)
 	// maxSeen overrides the bound on the threads remembered (tests).
 	maxSeen int
+}
+
+func (g *ProcGroups) owner(fd int, name string) (uint32, error) {
+	if g.statOwner != nil {
+		return g.statOwner(fd, name)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, err
+	}
+	return st.Uid, nil
 }
 
 func (g *ProcGroups) list(fd int, name string) ([]string, error) {
@@ -244,6 +258,14 @@ func (sc *scanState) pass(all bool) (int, string, string) {
 	if err != nil {
 		return 0, CodeGroupsProc, ""
 	}
+	// The owner of every name that is to be read, right after the listing,
+	// from the same descriptor (see another).
+	others := map[string]bool{}
+	for _, name := range names {
+		if pid, ok := pidName(name); ok && (all || !sc.done[pid]) {
+			others[name] = sc.another(sc.rootFd, name)
+		}
+	}
 	found := 0
 	for _, name := range names {
 		pid, ok := pidName(name)
@@ -253,9 +275,9 @@ func (sc *scanState) pass(all bool) (int, string, string) {
 		if sc.ctx.Err() != nil {
 			return found, CodeBudget, ""
 		}
-		fresh, gone, code, detail := sc.process(name, pid)
+		fresh, gone, ignored, code, detail := sc.process(name, pid, others[name])
 		found += fresh + gone
-		if !all && gone == 0 && code == "" {
+		if !all && gone == 0 && ignored == 0 && code == "" {
 			sc.done[pid] = true
 		}
 		if code != "" {
@@ -263,6 +285,25 @@ func (sc *scanState) pass(all bool) (int, string, string) {
 		}
 	}
 	return found, "", ""
+}
+
+// another says a name of a folder is owned by an account that is neither the
+// member nor root, as it was when the name was listed. The owner of a
+// /proc/<pid> is the process's effective uid (root's when it is not
+// dumpable), so a name that is gone before it is read, and was owned by
+// another account, was a process of another account: it is not a finding
+// (chosen; not in the spec), where one owned by the member or by root, one
+// whose owner could not be read, and every other is. The record is of one
+// listing, the one the name came from, and is never kept for a later one; and
+// it is looked at only for a name that could not be opened: a name that is
+// read is judged by what it is when read, whoever owned the pid before, so a
+// pid reused by a process of the member's between the listing and the read
+// has its groups judged. A process of the member's whose real uid is the
+// member's and effective uid another's (not root's) is owned by that other
+// account: if it ends before it is read, it is not found either.
+func (sc *scanState) another(fd int, name string) bool {
+	uid, err := sc.g.owner(fd, name)
+	return err == nil && uid != sc.uid && uid != 0
 }
 
 // openAt opens a folder relative to a descriptor; the descriptor is the
@@ -337,46 +378,62 @@ func readBounded(path string, limit int64) ([]byte, error) {
 
 // process lists the task folder of one /proc entry and reads every thread
 // of it not read yet (a thread can hold other ids than its leader). It gives
-// the number it read, and the number of names (the pid, or a thread) that
-// were gone before they were read.
-func (sc *scanState) process(name string, pid int) (fresh, vanished int, code, detail string) {
+// the number it read, the number of names (the pid, or a thread) that were
+// gone before they were read, and the number of those that were owned by
+// another account (see another) and so are not counted.
+func (sc *scanState) process(name string, pid int, other bool) (fresh, vanished, ignored int, code, detail string) {
 	pfd, err := openAt(sc.rootFd, name)
 	if err != nil {
 		if gone(err) {
-			return 0, 1, "", ""
+			return 0, 1 - b2i(other), b2i(other), "", ""
 		}
-		return 0, 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
+		return 0, 0, 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 	}
 	defer unix.Close(pfd)
 	names, err := sc.g.list(pfd, "task")
 	if err != nil {
 		if gone(err) {
-			return 0, 1, "", ""
+			return 0, 1 - b2i(other), b2i(other), "", ""
 		}
-		return 0, 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
+		return 0, 0, 0, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 	}
-	for _, tn := range names {
+	owners := make([]bool, len(names))
+	for i, tn := range names {
+		owners[i] = sc.another(pfd, "task/"+tn)
+	}
+	for i, tn := range names {
 		if _, ok := pidName(tn); !ok {
-			return fresh, vanished, CodeGroupsProc, "pid " + strconv.Itoa(pid)
+			return fresh, vanished, ignored, CodeGroupsProc, "pid " + strconv.Itoa(pid)
 		}
 		if sc.ctx.Err() != nil {
-			return fresh, vanished, CodeBudget, ""
+			return fresh, vanished, ignored, CodeBudget, ""
 		}
 		st, code, detail := sc.thread(pfd, pid, tn)
 		switch st {
 		case threadNew:
 			fresh++
 		case threadGone:
-			vanished++
+			if owners[i] {
+				ignored++
+			} else {
+				vanished++
+			}
 		}
 		if code != "" {
-			return fresh, vanished, code, detail
+			return fresh, vanished, ignored, code, detail
 		}
 		if len(sc.seen) > sc.limit() {
-			return fresh, vanished, CodeBudget, ""
+			return fresh, vanished, ignored, CodeBudget, ""
 		}
 	}
-	return fresh, vanished, "", ""
+	return fresh, vanished, ignored, "", ""
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (sc *scanState) limit() int {

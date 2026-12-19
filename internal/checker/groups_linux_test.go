@@ -22,6 +22,16 @@ const identity = "         0          0 4294967295\n"
 type fakeProc struct {
 	t    *testing.T
 	root string
+	// owner gives the owner of a name (fstatat on a real /proc); nil is the
+	// member's.
+	owner func(fd int, name string) (uint32, error)
+}
+
+func (f *fakeProc) statOwner(fd int, name string) (uint32, error) {
+	if f.owner != nil {
+		return f.owner(fd, name)
+	}
+	return 1000, nil
 }
 
 func newFakeProc(t *testing.T) *fakeProc {
@@ -103,7 +113,7 @@ func (f *fakeProc) scanDetail(db func(uint32) (uint32, []uint32, error), mgr fun
 	if db == nil {
 		db = func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }
 	}
-	return (&ProcGroups{Proc: f.root, DB: db, ManagerPID: mgr}).Scan(context.Background(), 1000)
+	return (&ProcGroups{Proc: f.root, DB: db, ManagerPID: mgr, statOwner: f.statOwner}).Scan(context.Background(), 1000)
 }
 
 func TestScanDecisions(t *testing.T) {
@@ -587,7 +597,7 @@ func TestSafeDetail(t *testing.T) {
 
 // scanWith runs the scan over the fake /proc with a listing hook.
 func (f *fakeProc) scanWith(ctx context.Context, list func(fd int, name string) ([]string, error)) (string, string) {
-	g := &ProcGroups{Proc: f.root, listDir: list, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+	g := &ProcGroups{Proc: f.root, listDir: list, statOwner: f.statOwner, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
 	return g.Scan(ctx, 1000)
 }
 
@@ -1014,5 +1024,125 @@ func TestScanStatThatCannotBeParsed(t *testing.T) {
 		if got := f.scan(nil); got != CodeGroupsProc {
 			t.Errorf("%s: %q", name, got)
 		}
+	}
+}
+
+// A name that is listed and gone before it is read is a finding unless it was
+// owned, when listed, by an account that is neither the member nor root.
+func TestScanVanishedNamesByOwner(t *testing.T) {
+	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
+	phantom := func(f *fakeProc, owner func(string) (uint32, error)) (string, string) {
+		f.proc(10, good)
+		f.owner = func(fd int, name string) (uint32, error) {
+			if name == "99" || name == "task/99" {
+				return owner(name)
+			}
+			return 1000, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		return f.scanWith(ctx, func(fd int, name string) ([]string, error) {
+			names, err := dirNames(fd, name)
+			if name == "." {
+				names = append(names, "99") // listed in every listing, never there
+			}
+			return names, err
+		})
+	}
+	for name, c := range map[string]struct {
+		owner func(string) (uint32, error)
+		want  string
+	}{
+		"another account's":           {func(string) (uint32, error) { return 2000, nil }, ""},
+		"the member's":                {func(string) (uint32, error) { return 1000, nil }, CodeBudget},
+		"root's":                      {func(string) (uint32, error) { return 0, nil }, CodeBudget},
+		"an owner that can't be read": {func(string) (uint32, error) { return 0, errors.New("ENOENT") }, CodeBudget},
+	} {
+		f := newFakeProc(t)
+		if got, _ := phantom(f, c.owner); got != c.want {
+			t.Errorf("a vanished name owned by %s: %q, want %q", name, got, c.want)
+		}
+	}
+	// A thread, the same way.
+	for name, c := range map[string]struct {
+		owner uint32
+		want  string
+	}{
+		"another account's": {2000, ""},
+		"the member's":      {1000, CodeBudget},
+		"root's":            {0, CodeBudget},
+	} {
+		f := newFakeProc(t)
+		f.proc(10, good)
+		f.owner = func(fd int, n string) (uint32, error) {
+			if n == "task/77" {
+				return c.owner, nil
+			}
+			return 1000, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		got, _ := f.scanWith(ctx, func(fd int, n string) ([]string, error) {
+			names, err := dirNames(fd, n)
+			if n == "task" {
+				names = append(names, "77")
+			}
+			return names, err
+		})
+		cancel()
+		if got != c.want {
+			t.Errorf("a vanished thread owned by %s: %q, want %q", name, got, c.want)
+		}
+	}
+	// Owned by another account when listed, and by the time it is read the
+	// pid is a process of the member's, whose groups differ: what it is when
+	// it is read decides.
+	f := newFakeProc(t)
+	f.proc(10, good)
+	f.owner = func(fd int, name string) (uint32, error) {
+		if name == "56" {
+			return 2000, nil
+		}
+		return 1000, nil
+	}
+	lists := 0
+	code, detail := f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "." {
+			if lists++; lists == 1 {
+				names = append(names, "56")
+				f.proc(56, statusText("hop", 1, 1000, 1000, 1000, 4, 27, 99)) // reused by now
+			}
+		}
+		return names, err
+	})
+	if code != CodeGroupsDiffer || !strings.HasPrefix(detail, "pid 56 (hop)") {
+		t.Errorf("a pid reused by the member's process: %q %q", code, detail)
+	}
+	// An owner that was another account's in one listing is not carried to
+	// the next: the same name, owned by the member then, is a finding.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	lists = 0
+	f.owner = func(fd int, name string) (uint32, error) {
+		if name == "99" {
+			if lists <= 1 {
+				return 2000, nil
+			}
+			return 1000, nil
+		}
+		return 1000, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	code, _ = f.scanWith(ctx, func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "." {
+			lists++
+			names = append(names, "99")
+		}
+		return names, err
+	})
+	if code != CodeBudget {
+		t.Errorf("an owner carried to a later listing: %q", code)
 	}
 }
