@@ -1201,7 +1201,10 @@ func TestScanRepeatsAVerifyingPassThatFoundSomething(t *testing.T) {
 
 // What was opened and is gone before it is read is judged by the owner of
 // the open folder, not by the listing: another account's is not a finding,
-// the member's, root's, an owner that can't be read are.
+// the member's, root's, an owner that can't be read are. The owner is given
+// through the seam; on Linux the folder of a reaped task reports root, so
+// the "another account's" row tests the code path, which in practice always
+// counts.
 func TestScanOpenedThenGoneByOwner(t *testing.T) {
 	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
 	owners := map[string]func() (uint32, error){
@@ -1216,8 +1219,8 @@ func TestScanOpenedThenGoneByOwner(t *testing.T) {
 			want = ""
 		}
 		// A thread whose folder opens and whose stat file is gone; the
-		// listing says it was the member's, so only the open folder can
-		// tell it was another account's.
+		// listing says it was the member's, so only the open folder (here
+		// through the seam) can tell it was another account's.
 		f := newFakeProc(t)
 		f.proc(10, good)
 		os.MkdirAll(filepath.Join(f.root, "10", "task", "11"), 0o755)

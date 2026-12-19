@@ -196,8 +196,9 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 	// visited, is never taken for nothing. Once such a round is quiet, one
 	// pass reads the task folder of every process read before (a thread
 	// added later, a pid that was reused: its start time is another), and
-	// a last quiet round follows it. A walk that never settles is the
-	// budget's end.
+	// a last quiet round follows it; a pass that found something (a member's
+	// thread added, an id reused, a name gone and not excused) is followed
+	// by another pass. A walk that never settles is the budget's end.
 	if code, detail := walkSettled(ctx, sc.round); code != "" {
 		return code, detail
 	}
@@ -270,9 +271,17 @@ func (sc *scanState) cheap() (int, string, string) {
 // pass is a walk over a /proc listing. In a cheap pass (all false) the pids
 // read completely before are skipped; in the verifying pass (all true) every
 // listed pid's task folder is listed again, and a thread whose id and start
-// time were not read is read. The count of the verifying pass is not used:
-// a quiet cheap round follows it whatever it found.
+// time were not read is read. What the verifying pass finds is counted, and
+// one that found anything is followed by another (see round); it counts a
+// new thread only when its status is in the scan's scope (IsMember), and a
+// name that is gone before it is read unless it is excused (see another)
+// (chosen; not in the spec): on a machine where other accounts' and root's
+// long-lived processes (a browser, a JVM, a thread pool) start and end
+// threads all the time, counting those would keep the pass from ever being
+// quiet and every scan would end as the budget's. The member's own thread
+// churn still counts, so a member who hops is never clear.
 func (sc *scanState) pass(all bool) (int, string, string) {
+	sc.verifying = all
 	names, err := sc.g.list(sc.rootFd, ".")
 	if err != nil {
 		return 0, CodeGroupsProc, ""
@@ -311,32 +320,32 @@ func (sc *scanState) pass(all bool) (int, string, string) {
 	return found, "", ""
 }
 
-// anotherFd says an open folder is owned by an account that is neither the
-// member nor root: what a process or thread that was opened and is gone
-// before it is read was (the owner is of the descriptor, not of the listing).
 // another says a name of a folder is owned by an account that is neither the
 // member nor root, as it was when the name was listed. The owner of a
-// /proc/<pid> is the process's effective uid (root's when it is not
-// dumpable), so a name that is gone before it is read, and was owned by
-// another account, was a process of another account: it is not a finding
-// (chosen; not in the spec), where one owned by the member or by root, one
-// whose owner could not be read, and every other is. The record is of one
-// listing, the one the name came from, and is never kept for a later one; and
-// it is looked at only for a name that could not be opened: a name that is
-// read is judged by what it is when read, whoever owned the pid before, so a
-// pid reused by a process of the member's between the listing and the read
-// has its groups judged. A process of the member's whose real uid is the
+// /proc/<pid> or /proc/<pid>/task/<tid> folder is the process's effective
+// uid, so a name that is gone before it is read, and was owned by another
+// account, was a process of another account: it is not a finding (chosen;
+// not in the spec), where one owned by the member or by root, one whose
+// owner could not be read, and every other is. The record is of one listing,
+// the one the name came from, and is never kept for a later one; and it is
+// looked at only for a name that could not be opened: a name that is read is
+// judged by what it is when read, whoever owned the pid before, so a pid
+// reused by a process of the member's between the listing and the read has
+// its groups judged. A process of the member's whose real uid is the
 // member's and effective uid another's (not root's) is owned by that other
 // account: if it ends before it is read, it is not found either.
-func (sc *scanState) anotherFd(fd int) bool {
-	uid, err := sc.g.ownerFd(fd)
+func (sc *scanState) another(fd int, name string) bool {
+	uid, err := sc.g.owner(fd, name)
 	return err == nil && uid != sc.uid && uid != 0
 }
 
-// another: see anotherFd for a folder that is open; this is for a name that
-// was listed.
-func (sc *scanState) another(fd int, name string) bool {
-	uid, err := sc.g.owner(fd, name)
+// anotherFd is another for a folder that is already open (a process or
+// thread that was opened and is gone before it is read), by the owner of the
+// descriptor. It is a defense: on Linux a folder of a task that has been
+// reaped reports root as its owner, so in practice the answer is false and
+// such a name is always counted (the conservative result).
+func (sc *scanState) anotherFd(fd int) bool {
+	uid, err := sc.g.ownerFd(fd)
 	return err == nil && uid != sc.uid && uid != 0
 }
 
@@ -447,6 +456,10 @@ func (sc *scanState) process(name string, pid int, other bool) (fresh, vanished,
 		switch st {
 		case threadNew:
 			fresh++
+		case threadNewOutside:
+			if !sc.verifying {
+				fresh++
+			}
 		case threadGone:
 			if owners[i] {
 				ignored++
@@ -506,6 +519,8 @@ const (
 	// account's, or not).
 	threadGoneOpenedOther
 	threadGoneOpened
+	// Read now, and not in the scan's scope (not the member's): see pass.
+	threadNewOutside
 )
 
 // thread reads one task of a process (the process's main thread is one),
@@ -544,7 +559,11 @@ func (sc *scanState) thread(pfd, pid int, tn string) (int, string, string) {
 		return threadOld, "", ""
 	}
 	sc.seen[key] = true
+	sc.outside = false
 	code, detail := sc.judge(tfd, pid, tid, start, who)
+	if sc.outside {
+		return threadNewOutside, code, detail
+	}
 	return threadNew, code, detail
 }
 
@@ -581,6 +600,7 @@ func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string,
 		}
 	}
 	if !st.IsMember(sc.uid) {
+		sc.outside = true
 		return "", ""
 	}
 	first, err := firstUserNamespace(tfd)
@@ -723,10 +743,14 @@ type scanState struct {
 	minChild map[int]child
 	done     map[int]bool
 	verified bool
-	pending  []exemption
-	main     int
-	mainErr  error
-	read     bool
+	// verifying is set while the verifying pass runs; outside is set by
+	// judge when the thread it read is not in the scan's scope.
+	verifying bool
+	outside   bool
+	pending   []exemption
+	main      int
+	mainErr   error
+	read      bool
 }
 
 func (sc *scanState) managerPID() (int, error) {
