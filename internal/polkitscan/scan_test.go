@@ -328,6 +328,7 @@ func TestExtended(t *testing.T) {
 		"named rule":                  `polkit.addRule(function named(a, s) { return s.local; });`,
 		"rule by name":                `function f(a, s) { return s.local; } polkit.addRule(f);`,
 		"second rule's param reused":  rule(`return;`) + `polkit.addRule(function (subject, other) { return subject.isInGroup("x"); });`,
+		"unknown polkit name":         rule(`var f = polkit.extra;`),
 		"unterminated":                rule(`var s = "abc;`),
 		"unicode":                     rule("var \u00e9 = 1;"),
 		"escape in ident":             rule("var s" + bs + "u0061 = 1;"),
@@ -401,7 +402,8 @@ func TestScanRules(t *testing.T) {
 		}
 	})
 	t.Run("files that are not .rules are not read", func(t *testing.T) {
-		m := newMem().put(etc, "10-a.rules.bak", absence).put(etc, "README", "`").put(usr, "x.rules.example", absence).put(etc, "ok.rules", presence)
+		m := newMem().put(etc, "10-a.rules.bak", absence).put(etc, "README", "`").put(usr, "x.rules.example", absence).put(etc, "ok.rules", presence).
+			putErr(etc, "dir.d", ErrNotRegular).putErr(usr, "unreadable.conf", errTest)
 		if v, r := run(m); v != None {
 			t.Errorf("%s", Describe(v, r))
 		}
