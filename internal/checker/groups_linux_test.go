@@ -648,14 +648,7 @@ func TestScanRootUidThreads(t *testing.T) {
 		// "su - other" run by the member: the parent keeps the member's real
 		// uid and root's others, and holds the target's groups, so it is
 		// refused for as long as the session lasts (a known refusal).
-		"su for another account: the target's groups": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "2000 2001"), db, CodeGroupsDiffer},
-		// Root's uid in one position only, the others the member's, holding a
-		// strict subset that a non-root thread may hold outside the first
-		// user namespace's rule: still refused (each position is looked at).
-		"root's uid in the real position only":                    {root("0\t1000\t1000\t1000", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
-		"root's uid in the effective position only":               {root("1000\t0\t1000\t1000", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
-		"root's uid in the saved position only":                   {root("1000\t1000\t0\t1000", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
-		"root's uid in the fs position only":                      {root("1000\t1000\t1000\t0", "1000\t1000\t1000\t1000", "1000 4"), db, CodeGroupsDiffer},
+		"su for another account: the target's groups":             {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "2000 2001"), db, CodeGroupsDiffer},
 		"a non-root thread of the member's keeps the subset rule": {root("1000\t1000\t1000\t1000", "1000\t1000\t1000\t1000", "1000"), db, CodeGroupsDiffer},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -671,7 +664,16 @@ func TestScanRootUidThreads(t *testing.T) {
 	for name, c := range map[string]struct {
 		uids string
 		want string
-	}{"non-root": {"1000\t1000\t1000\t1000", ""}, "root": {"1000\t0\t0\t0", CodeGroupsDiffer}} {
+	}{
+		"non-root": {"1000\t1000\t1000\t1000", ""}, "root": {"1000\t0\t0\t0", CodeGroupsDiffer},
+		// Root's uid in one position only, the others the member's: the
+		// subset a non-root thread may hold there is refused, so each
+		// position is looked at.
+		"root's uid in the real position only":      {"0\t1000\t1000\t1000", CodeGroupsDiffer},
+		"root's uid in the effective position only": {"1000\t0\t1000\t1000", CodeGroupsDiffer},
+		"root's uid in the saved position only":     {"1000\t1000\t0\t1000", CodeGroupsDiffer},
+		"root's uid in the fs position only":        {"1000\t1000\t1000\t0", CodeGroupsDiffer},
+	} {
 		f := newFakeProc(t)
 		f.proc(10, root(c.uids, "1000\t1000\t1000\t1000", "1000"))
 		f.write("10/task/10/uid_map", "         0       1000          1\n")
