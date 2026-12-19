@@ -1183,14 +1183,13 @@ func TestScanRepeatsAVerifyingPassThatFoundSomething(t *testing.T) {
 		code, _ := f.scanWith(context.Background(), func(fd int, n string) ([]string, error) {
 			if n == "." {
 				lists++
-			}
-			if n == "task" && lists == 3 && !added && c.thread != "" {
-				added = true
-				if c.thread == "process" {
-					f.proc(60, good)
-				} else {
-					f.thread(10, 12, c.thread)
+				if lists == 3 && c.thread == "process" {
+					f.proc(60, good) // there when the pass lists /proc
 				}
+			}
+			if n == "task" && lists == 3 && !added && c.thread != "" && c.thread != "process" {
+				added = true
+				f.thread(10, 12, c.thread)
 			}
 			return dirNames(fd, n)
 		})
