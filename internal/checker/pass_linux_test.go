@@ -1364,6 +1364,7 @@ func TestUnreadableIdentityIsNotChecked(t *testing.T) {
 		}
 		return 7, 5, IdentityKnown
 	}}
+	e.cfg.Groups = cleanScan{}
 	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear} })
 	id := e.request()
 	Run(e.cfg)
@@ -1452,5 +1453,47 @@ func TestLinkHopLimitIsForty(t *testing.T) {
 		if (d1 != d2) != tc.followed {
 			t.Errorf("%d links: the end in D = %v, want %v", tc.links, d1 != d2, tc.followed)
 		}
+	}
+}
+
+// The scan is part of what the two readings of the inputs enclose
+// (AGENT-LINUX-CHECKER §3.2): an input that changes while the scan runs
+// makes the pass ask and scan again, and one that never settles is "changed",
+// never a clear answer.
+func TestGroupsScanIsInsideTheTwoReadings(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	scans := 0
+	e.cfg.Groups = scanFunc(func(context.Context, uint32) string {
+		scans++
+		if scans == 1 {
+			e.rule("60-b.rules", "B") // changes while the scan runs
+		}
+		return ""
+	})
+	asks := 0
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { asks++; return Answer{Result: ResultClear} })
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || r.Result != ResultClear || scans != 2 || asks != 2 {
+		t.Errorf("%+v after %d scans and %d asks", r, scans, asks)
+	}
+
+	e = newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	n := 0
+	e.cfg.Groups = scanFunc(func(context.Context, uint32) string {
+		n++
+		e.rule("70-c.rules", strings.Repeat("x", n))
+		return ""
+	})
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear} })
+	id = e.request()
+	Run(e.cfg)
+	if r, ok := e.result(id); !ok || r.Result != ResultNotChecked || len(r.NotChecked) != 1 || r.NotChecked[0] == CodeGroupsUnchecked {
+		t.Errorf("an input that never settles: %+v", r)
 	}
 }

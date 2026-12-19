@@ -868,7 +868,7 @@ func TestHiddenPathRefusalsTextAndNoWait(t *testing.T) {
 func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
 	lr := newAdminRuns()
 	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
-	m.Detail = "pid 4242 (sleep)"
+	m.Detail = "pid 4242 (sleep) gid 27"
 	lr.applyAdmin(m)
 	err := lr.gate()
 	if err != nil {
@@ -877,7 +877,7 @@ func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
 	lr.mu.Lock()
 	got := lr.notCheckedText()
 	lr.mu.Unlock()
-	if !strings.Contains(got, "pid 4242 (sleep)") || !strings.Contains(got, "Sign out and in again") || got == textCheckerTryAgain || strings.Contains(got, "in a minute") {
+	if !strings.Contains(got, "pid 4242 (sleep) gid 27") || !strings.Contains(got, "Sign out and in again") || got == textCheckerTryAgain || strings.Contains(got, "in a minute") {
 		t.Errorf("%q", got)
 	}
 	m = adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
@@ -906,7 +906,7 @@ func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
 // groups_differ text naming the process.
 func TestGroupsDifferTextAfterTheRealFraming(t *testing.T) {
 	sent := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
-	sent.Detail = "pid 4242 (sleep)"
+	sent.Detail = "pid 4242 (sleep) gid 27"
 	b, err := runhelper.Marshal(sent)
 	if err != nil {
 		t.Fatal(err)
@@ -920,7 +920,7 @@ func TestGroupsDifferTextAfterTheRealFraming(t *testing.T) {
 	lr.mu.Lock()
 	got := lr.notCheckedText()
 	lr.mu.Unlock()
-	if !strings.Contains(got, "pid 4242 (sleep)") || !strings.Contains(got, "Sign out and in again") {
+	if !strings.Contains(got, "pid 4242 (sleep) gid 27") || !strings.Contains(got, "Sign out and in again") {
 		t.Errorf("%q", got)
 	}
 }

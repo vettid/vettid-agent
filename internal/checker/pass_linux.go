@@ -221,6 +221,34 @@ func Run(c Config) {
 		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
 		ans = c.Asker.Ask(actx, uid)
 		cancel()
+		// The scan of the groups the member holds (AGENT-LINUX-RUNTIME
+		// §11.5; AGENT-LINUX-CHECKER §3.2 step 3) decides a clear answer
+		// before the second reading, so a scan that took long is under the
+		// same two-reading check as the questions: a process that differs, or
+		// anything the scan can't be sure of, makes it not checked with the
+		// scan's own code. An admin answer stays admin (it says more than was
+		// asked: chosen; the note says every answer, §11.4) and another
+		// not-checked answer keeps its own codes.
+		if ans.Result == ResultClear {
+			sleft := deadline - p.now()
+			switch {
+			case p.clockErr != nil:
+				ans = notChecked(CodeNoClock)
+			case sleft <= 0:
+				// No time to scan in: never clear without the scan.
+				ans = notChecked(CodeLate)
+			default:
+				sctx, scancel := context.WithTimeout(context.Background(), time.Duration(sleft))
+				code, detail := c.Groups.Scan(sctx, uid)
+				scancel()
+				if code != "" {
+					ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
+					if c.Logf != nil {
+						c.Logf("the scan of the groups the member holds: %s %s", code, ans.Detail)
+					}
+				}
+			}
+		}
 		again, serr := p.snapshot()
 		unreadable := snap.unreadable || again.unreadable
 		if p.clockErr != nil {
@@ -255,32 +283,6 @@ func Run(c Config) {
 				ans = notChecked(CodeChanged)
 			}
 			break
-		}
-	}
-	// The scan of the groups the member holds (AGENT-LINUX-RUNTIME §11.5)
-	// decides a clear answer: a process that holds other groups than the
-	// database gives, or anything the scan can't be sure of, makes it not
-	// checked, with the scan's own code. An admin answer stays admin (it
-	// says more than was asked: chosen; the note says every answer, §11.4)
-	// and another not-checked answer keeps its own codes.
-	if ans.Result == ResultClear {
-		left := deadline - p.now()
-		switch {
-		case p.clockErr != nil:
-			ans = notChecked(CodeNoClock)
-		case left <= 0:
-			// No time to scan in: never clear without the scan.
-			ans = notChecked(CodeLate)
-		default:
-			sctx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
-			code, detail := c.Groups.Scan(sctx, uid)
-			cancel()
-			if code != "" {
-				ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
-				if c.Logf != nil {
-					c.Logf("the scan of the groups the member holds: %s %s", code, ans.Detail)
-				}
-			}
 		}
 	}
 	// The last check before answering: a pass past its deadline publishes

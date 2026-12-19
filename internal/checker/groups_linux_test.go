@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const identity = "         0          0 4294967295\n"
@@ -248,6 +249,7 @@ func TestScanSdPamExemption(t *testing.T) {
 		f.proc(20, statusText("systemd", 1, m, 1000, 1000, 4, 27))
 		f.write("20/cgroup", cg)
 		f.proc(21, statusText("(sd-pam)", 20, m, 1000))
+		f.write("21/task/21/cgroup", cg)
 	}
 	for name, c := range map[string]struct {
 		mod  func(f *fakeProc)
@@ -256,6 +258,10 @@ func TestScanSdPamExemption(t *testing.T) {
 		"as measured":      {func(*fakeProc) {}, ""},
 		"another name":     {func(f *fakeProc) { f.proc(21, statusText("sd-pam", 20, m, 1000)) }, CodeGroupsDiffer},
 		"it holds a group": {func(f *fakeProc) { f.proc(21, statusText("(sd-pam)", 20, m, 1000, 4)) }, CodeGroupsDiffer},
+		"its own cgroup is another": {func(f *fakeProc) {
+			f.write("21/task/21/cgroup", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n")
+		}, CodeGroupsDiffer},
+		"its own cgroup can't be read": {func(f *fakeProc) { os.Remove(filepath.Join(f.root, "21", "task", "21", "cgroup")) }, CodeGroupsDiffer},
 		"its gids are beyond the database's": {func(f *fakeProc) {
 			f.proc(21, strings.Replace(statusText("(sd-pam)", 20, m, 1000), "Gid:\t1000\t1000\t1000\t1000", "Gid:\t1000\t1000\t1000\t99", 1))
 		}, CodeGroupsDiffer},
@@ -302,6 +308,7 @@ func TestScanSdPamExemption(t *testing.T) {
 	f := newFakeProc(t)
 	build(f)
 	f.proc(22, statusText("(sd-pam)", 20, m, 1000))
+	f.write("22/task/22/cgroup", cg)
 	asked := 0
 	if got, _ := f.scanDetail(nil, func(context.Context, uint32) (int, error) { asked++; return 20, nil }); got != "" || asked != 1 {
 		t.Errorf("%q, asked %d times", got, asked)
@@ -344,7 +351,13 @@ func TestParseStatus(t *testing.T) {
 
 func TestIdentityMap(t *testing.T) {
 	for in, want := range map[string]bool{
+		"0 0 4294967295\n\n":            false,
 		identity:                        true,
+		"0 0 4294967295\t":              true,
+		"00 0 4294967295":               false,
+		"0 0 +4294967295":               false,
+		"0 0 4294967295 4294967295":     false,
+		"0\n0\n4294967295\n":            false,
 		"0 0 4294967295":                true,
 		"0 0 4294967295\n0 0 1\n":       false,
 		"0 100000 65536\n":              false,
@@ -458,12 +471,12 @@ func TestScanThreads(t *testing.T) {
 			f.proc(10, statusText("srv", 1, m, 1000, 1000, 4, 27))
 			f.thread(10, 11, statusText("srv", 1, m, 1000, 1000))
 			f.write("10/task/11/comm", "worker\n")
-		}, CodeGroupsDiffer, "pid 10 thread 11 (worker)"},
+		}, CodeGroupsDiffer, "pid 10 thread 11 (worker) gid 4"},
 		"a thread of a root process that is the member's": {func(f *fakeProc) {
 			f.proc(10, statusText("srv", 1, 0, 0))
 			f.thread(10, 11, statusText("srv", 1, m, 1000))
 			f.write("10/task/11/comm", "probe\n")
-		}, CodeGroupsDiffer, "pid 10 thread 11 (probe)"},
+		}, CodeGroupsDiffer, "pid 10 thread 11 (probe) gid 4"},
 		"a thread that is gone": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000, 4, 27))
 			os.MkdirAll(filepath.Join(f.root, "10", "task", "11"), 0o755)
@@ -475,12 +488,12 @@ func TestScanThreads(t *testing.T) {
 		"a task folder that is not a number": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000, 4, 27))
 			os.MkdirAll(filepath.Join(f.root, "10", "task", "x"), 0o755)
-		}, CodeGroupsProc, ""},
+		}, CodeGroupsProc, "pid 10"},
 		"a process with no task folder is gone": {func(f *fakeProc) { os.MkdirAll(filepath.Join(f.root, "10"), 0o755) }, "", ""},
 		"the program's name is made safe": {func(f *fakeProc) {
 			f.proc(10, statusText("a", 1, m, 1000, 1000))
 			f.write("10/task/10/comm", "a b\x01$(x)\n")
-		}, CodeGroupsDiffer, "pid 10 (a b??(x))"},
+		}, CodeGroupsDiffer, "pid 10 (a b???x?) gid 4"},
 	} {
 		f := newFakeProc(t)
 		c.set(f)
@@ -529,6 +542,256 @@ func TestSafeDetail(t *testing.T) {
 		strings.Repeat("a", 500): strings.Repeat("a", MaxDetail),
 	} {
 		if got := SafeDetail(in); got != want {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+}
+
+// scanWith runs the scan over the fake /proc with a listing hook.
+func (f *fakeProc) scanWith(ctx context.Context, list func(fd int, name string) ([]string, error)) (string, string) {
+	g := &ProcGroups{Proc: f.root, listDir: list, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+	return g.Scan(ctx, 1000)
+}
+
+// A process that is born after the listing is read by a later listing; a
+// listing that never settles ends with the budget; the same for threads.
+func TestScanListsAgainUntilNothingIsNew(t *testing.T) {
+	const m = 1000
+	good := statusText("a", 1, m, 1000, 1000, 4, 27)
+	bad := statusText("hop", 1, m, 1000, 1000, 4, 27, 99)
+
+	// A pid added right after the first listing of /proc is found.
+	f := newFakeProc(t)
+	f.proc(10, good)
+	lists := 0
+	code, detail := f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "." {
+			if lists++; lists == 1 {
+				f.proc(11, bad) // born after this listing
+			}
+		}
+		return names, err
+	})
+	if code != CodeGroupsDiffer || !strings.HasPrefix(detail, "pid 11 (hop)") || lists < 2 {
+		t.Errorf("%q %q after %d listings of /proc", code, detail, lists)
+	}
+
+	// A thread added right after the first listing of a task folder is found.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	tl := 0
+	code, detail = f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "task" {
+			if tl++; tl == 1 {
+				f.thread(10, 12, bad)
+			}
+		}
+		return names, err
+	})
+	if code != CodeGroupsDiffer || !strings.HasPrefix(detail, "pid 10 thread 12") {
+		t.Errorf("%q %q", code, detail)
+	}
+
+	// A walk with nothing new in the second listing ends there: each pid and
+	// thread is read once, and the listing is made one more time.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	f.thread(10, 11, good)
+	var calls []string
+	if code, _ := f.scanWith(context.Background(), func(fd int, name string) ([]string, error) {
+		calls = append(calls, name)
+		return dirNames(fd, name)
+	}); code != "" {
+		t.Errorf("%q", code)
+	}
+	if n := strings.Count(strings.Join(calls, ","), "."); n != 2 {
+		t.Errorf("/proc listed %d times: %v", n, calls)
+	}
+
+	// A /proc that always has a new pid never settles: not checked, the
+	// budget's code.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	next := 100
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	code, _ = f.scanWith(ctx, func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "." {
+			next++
+			f.proc(next, good)
+		}
+		return names, err
+	})
+	if code != CodeBudget {
+		t.Errorf("a listing that never settles: %q", code)
+	}
+	// So does a task folder that never settles.
+	f = newFakeProc(t)
+	f.proc(10, good)
+	next = 100
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	code, _ = f.scanWith(ctx2, func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "task" {
+			next++
+			f.thread(10, next, good)
+		}
+		return names, err
+	})
+	if code != CodeBudget {
+		t.Errorf("a task folder that never settles: %q", code)
+	}
+}
+
+// The deadline is looked at between the threads of one process, too.
+func TestScanChecksTheDeadlineBetweenThreads(t *testing.T) {
+	f := newFakeProc(t)
+	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
+	f.proc(10, good)
+	ctx, cancel := context.WithCancel(context.Background())
+	f.thread(10, 11, good)
+	f.thread(10, 12, good)
+	code, _ := f.scanWith(ctx, func(fd int, name string) ([]string, error) {
+		names, err := dirNames(fd, name)
+		if name == "task" {
+			cancel() // the pass's time ends while the threads are walked
+		}
+		return names, err
+	})
+	if code != CodeBudget {
+		t.Errorf("%q", code)
+	}
+}
+
+// What can't be read, other than a process that is gone, is not checked.
+func TestScanFailsClosedOnReadErrors(t *testing.T) {
+	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
+	for name, c := range map[string]struct {
+		set  func(f *fakeProc)
+		list func(fd int, name string) ([]string, error)
+		want string
+	}{
+		"/proc can't be listed": {func(f *fakeProc) { f.proc(10, good) },
+			func(fd int, name string) ([]string, error) { return nil, errors.New("EIO") }, CodeGroupsProc},
+		"a pid that can't be opened": {func(f *fakeProc) { f.write("10", "not a folder") }, nil, CodeGroupsProc},
+		"a task folder that can't be listed": {func(f *fakeProc) {
+			f.proc(10, good)
+			os.RemoveAll(filepath.Join(f.root, "10", "task"))
+			f.write("10/task", "not a folder")
+		}, nil, CodeGroupsProc},
+		"a task folder whose listing fails": {func(f *fakeProc) { f.proc(10, good) },
+			func(fd int, name string) ([]string, error) {
+				if name == "task" {
+					return nil, errors.New("EIO")
+				}
+				return dirNames(fd, name)
+			}, CodeGroupsProc},
+		"a task that can't be opened": {func(f *fakeProc) {
+			f.proc(10, good)
+			f.write("10/task/11", "not a folder")
+		}, nil, CodeGroupsProc},
+		"a task folder that is gone": {func(f *fakeProc) {
+			f.proc(10, good)
+			os.RemoveAll(filepath.Join(f.root, "10", "task"))
+		}, nil, ""},
+	} {
+		f := newFakeProc(t)
+		c.set(f)
+		code, detail := f.scanWith(context.Background(), c.list)
+		if code != c.want {
+			t.Errorf("%s: %q %q, want %q", name, code, detail, c.want)
+		}
+		if c.want == CodeGroupsProc && strings.Contains(detail, "\n") {
+			t.Errorf("%s: %q", name, detail)
+		}
+	}
+}
+
+// Each of the four gids of a process, alone, outside the database's set is a
+// difference, and the detail names it; a gid that is another of the
+// database's groups is not one.
+func TestScanEachGidOnItsOwn(t *testing.T) {
+	const m = 1000
+	for i, name := range []string{"real", "effective", "saved", "file-system"} {
+		gids := []string{"1000", "1000", "1000", "1000"}
+		gids[i] = "555"
+		f := newFakeProc(t)
+		f.proc(10, strings.Replace(statusText("a", 1, m, 1000, 1000, 4, 27), "Gid:\t1000\t1000\t1000\t1000", "Gid:\t"+strings.Join(gids, "\t"), 1))
+		code, detail := f.scanDetail(nil, nil)
+		if code != CodeGroupsDiffer || !strings.HasSuffix(detail, " gid 555") {
+			t.Errorf("%s gid: %q %q", name, code, detail)
+		}
+		gids[i] = "27" // another group of the database's
+		f = newFakeProc(t)
+		f.proc(10, strings.Replace(statusText("a", 1, m, 1000, 1000, 4, 27), "Gid:\t1000\t1000\t1000\t1000", "Gid:\t"+strings.Join(gids, "\t"), 1))
+		if code, _ := f.scanDetail(nil, nil); code != "" {
+			t.Errorf("%s gid in the database: %q", name, code)
+		}
+	}
+}
+
+// The Groups line is the database's list exactly (the primary gid may or may
+// not be in it); the detail names the first group that differs.
+func TestScanNamesTheDifferingGroup(t *testing.T) {
+	const m = 1000
+	for name, c := range map[string]struct {
+		groups []uint32
+		want   string
+	}{
+		"exact, with the primary":    {[]uint32{1000, 4, 27}, ""},
+		"exact, without the primary": {[]uint32{4, 27}, ""},
+		"the primary alone":          {[]uint32{1000}, " gid 4"},
+		"one missing":                {[]uint32{1000, 27}, " gid 4"},
+		"an extra one":               {[]uint32{1000, 4, 27, 60}, " gid 60"},
+		"an extra and a missing one": {[]uint32{27, 60, 70}, " gid 60"},
+		"none":                       {nil, " gid 4"},
+	} {
+		f := newFakeProc(t)
+		f.proc(10, statusText("a", 1, m, 1000, c.groups...))
+		code, detail := f.scanDetail(nil, nil)
+		if c.want == "" {
+			if code != "" {
+				t.Errorf("%s: %q %q", name, code, detail)
+			}
+			continue
+		}
+		if code != CodeGroupsDiffer || !strings.HasSuffix(detail, c.want) {
+			t.Errorf("%s: %q %q", name, code, detail)
+		}
+	}
+}
+
+// The checker's own effective and file-system uid are root's, as its gids.
+func TestScanOwnUids(t *testing.T) {
+	for name, repl := range map[string]string{
+		"effective uid":   "Uid:\t0\t5\t0\t0",
+		"file-system uid": "Uid:\t0\t0\t0\t7",
+	} {
+		f := newFakeProc(t)
+		f.write("self/status", strings.Replace(statusText("c", 1, 0, 0), "Uid:\t0\t0\t0\t0", repl, 1))
+		if got := f.scan(nil); got != CodeGroupsProc {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	f := newFakeProc(t)
+	f.write("self/status", strings.Replace(statusText("c", 1, 0, 0), "Uid:\t0\t0\t0\t0", "Uid:\t9\t0\t9\t0", 1))
+	if got := f.scan(nil); got != "" {
+		t.Errorf("real and saved uid: %q", got)
+	}
+}
+
+func TestSafeName(t *testing.T) {
+	for in, want := range map[string]string{
+		"sleep":       "sleep",
+		"a (pid 1) b": "a ?pid 1? b",
+		"x:y/z":       "x?y?z",
+		"ok_name-1.2": "ok_name-1.2",
+	} {
+		if got := SafeName(in); got != want {
 			t.Errorf("%q: %q", in, got)
 		}
 	}

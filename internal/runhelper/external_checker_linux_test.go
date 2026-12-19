@@ -743,6 +743,12 @@ func TestAClearPassIsClearAtTheCheckerAndStillHeldAtTheHelper(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
+			// The pass starts when the helper's request is in req/, not
+			// before: it lists the requests once, after its load check, and
+			// a request that is not there yet would wait for a pass that
+			// never comes.
+			for end := time.Now().Add(15 * time.Second); len(e.names("req")) == 0 && time.Now().Before(end); time.Sleep(time.Millisecond) {
+			}
 			checker.Run(checker.Config{
 				Chain: e.client.chain, Member: func() (uint32, error) { return 1001, nil },
 				Boot:   func() (string, error) { return testBoot, nil },
@@ -774,5 +780,44 @@ func TestAClearPassIsClearAtTheCheckerAndStillHeldAtTheHelper(t *testing.T) {
 	if out := admincheck.Merge(AdminResult{Result: AdminClear}, r); out.Result != AdminNotChecked || out.Detail != "pid 7 (sleep)" ||
 		!slices.Equal(out.Reasons, []string{checker.CodeGroupsDiffer}) {
 		t.Errorf("%+v", out)
+	}
+}
+
+// A detail comes through only with the held-groups code that names a
+// process: with another code, or on another kind of result, the helper drops
+// it, and one that is not what SafeDetail gives is made safe.
+func TestAcceptKeepsADetailOnlyForGroupsDiffer(t *testing.T) {
+	e := newCenv(t)
+	id := strings.Repeat("a", 32)
+	mk := func(mod func(*checker.Result)) []byte {
+		r := checker.Result{ID: id, UID: 1001, Boot: testBoot, Made: bt(), Result: checker.ResultNotChecked,
+			NotChecked: []string{checker.CodeGroupsDiffer}, Detail: "pid 7 (sleep)"}
+		mod(&r)
+		b, err := r.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for name, c := range map[string]struct {
+		mod  func(*checker.Result)
+		want string
+	}{
+		"groups_differ": {func(*checker.Result) {}, "pid 7 (sleep)"},
+		"groups_proc":   {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsProc} }, ""},
+		"another code":  {func(r *checker.Result) { r.NotChecked = []string{checker.CodeBus} }, ""},
+		"two codes":     {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsDiffer, checker.CodeBus} }, ""},
+		"made safe":     {func(r *checker.Result) { r.Detail = "pid 7 (a\nb)" }, "pid 7 (a?b)"},
+	} {
+		out, ok := e.client.accept(id, testBoot, mk(c.mod))
+		if !ok || out.Detail != c.want {
+			t.Errorf("%s: %+v %v", name, out, ok)
+		}
+	}
+	// An admin result carries none.
+	b, _ := checker.Result{ID: id, UID: 1001, Boot: testBoot, Made: bt(), Result: checker.ResultAdmin,
+		Reasons: []string{"polkit_grant:x"}, Detail: "pid 7 (sleep)"}.Marshal()
+	if out, ok := e.client.accept(id, testBoot, b); !ok || out.Detail != "" {
+		t.Errorf("%+v %v", out, ok)
 	}
 }

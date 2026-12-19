@@ -57,7 +57,19 @@ func newGroupsMember(t *testing.T) groupsMember {
 	runCmd(t, "groupadd", "vtgother")
 	t.Cleanup(func() { _ = exec.Command("groupdel", "vtgother").Run() })
 	runCmd(t, "useradd", "--no-create-home", "--shell", "/usr/sbin/nologin", "-G", "vtgadm", "vtgmem")
-	t.Cleanup(func() { _ = exec.Command("userdel", "vtgmem").Run() })
+	t.Cleanup(func() {
+		// Whatever still runs as the account (a sudo's root child, a pkexec
+		// that is asking) goes first, or the account can't be removed.
+		_ = exec.Command("pkill", "-KILL", "-U", "vtgmem").Run()
+		_ = exec.Command("pkill", "-KILL", "-u", "vtgmem").Run()
+		_ = exec.Command("pkill", "-KILL", "-f", "sleep 120").Run()
+		for i := 0; i < 20; i++ {
+			if exec.Command("userdel", "vtgmem").Run() == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
 	u, err := user.Lookup("vtgmem")
 	if err != nil {
 		t.Fatal(err)
@@ -330,11 +342,13 @@ func TestRootGroupsSudoSuPkexecAreNotDifferent(t *testing.T) {
 		{"script", "-qec", "sudo " + sleep + " 120", "/dev/null"}, // runs as root, the sudo process stays
 		{"script", "-qec", "su root -c true", "/dev/null"},        // waits for the password
 	}
-	if _, err := exec.LookPath("pkexec"); err == nil {
-		cmds = append(cmds, []string{"script", "-qec", "pkexec true", "/dev/null"})
-	} else {
-		t.Log("no pkexec on this machine: not tried")
+	// pkexec is part of the test: a machine without it fails it (CI installs
+	// it), so the case is never silently left out.
+	pkexec, err := exec.LookPath("pkexec")
+	if err != nil {
+		t.Fatal("pkexec is not installed: install pkexec (or policykit-1) to run this test")
 	}
+	cmds = append(cmds, []string{"script", "-qec", pkexec + " true", "/dev/null"})
 	for _, c := range cmds {
 		m.startAsMember(t, c[0], c[1:]...)
 	}
@@ -355,6 +369,10 @@ func TestRootGroupsSudoSuPkexecAreNotDifferent(t *testing.T) {
 		t.Fatalf("the programs did not start:\n%s", seen)
 	}
 	for i := 0; i < 5; i++ {
+		// A new pkexec each round: it is the member's by its real uid with
+		// an effective uid of root while it asks polkit, and ends soon.
+		m.startAsMember(t, "script", "-qec", pkexec+" true", "/dev/null")
+		time.Sleep(30 * time.Millisecond)
 		if code, detail := m.scanDetail(); code != "" {
 			t.Fatalf("a false %s (%s) with sudo, su and pkexec running:\n%s", code, detail, memberStatuses(m.uid))
 		}
@@ -472,4 +490,61 @@ func TestRootGroupsSdPamCannotBeFakedByTheMember(t *testing.T) {
 		t.Errorf("%s (%s)\n%s", code, d, st)
 	}
 	t.Logf("processes:\n%s", st)
+}
+
+// A member process that replaces itself every few milliseconds, each
+// generation starting the next before it ends, and holds a group the database
+// does not give: every scan finds it, because /proc is listed again until a
+// listing shows nothing new. Repeated, to show it is caught each time.
+func TestRootGroupsHopperIsCaught(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	dir, err := os.MkdirTemp("/tmp", "vthop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stop := filepath.Join(dir, "stop")
+	hop := filepath.Join(dir, "hop.sh")
+	body := "#!/bin/sh\n[ -e " + stop + " ] && exit 0\nsetsid sh " + hop + " </dev/null >/dev/null 2>&1 &\nsleep 0.003\nexit 0\n"
+	if err := os.WriteFile(hop, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", hop)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.admin, m.other}}}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(stop, nil, 0o644)
+		_ = exec.Command("pkill", "-KILL", "-U", strconv.Itoa(int(m.uid))).Run()
+		_, _ = cmd.Process.Wait()
+	})
+	go func() { _, _ = cmd.Process.Wait() }()
+	for end := time.Now().Add(3 * time.Second); memberStatuses(m.uid) == "" && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	}
+	if memberStatuses(m.uid) == "" {
+		t.Fatal("the hopper did not start")
+	}
+	pids := map[string]bool{}
+	for i := 0; i < 40; i++ {
+		for _, line := range strings.Split(memberStatuses(m.uid), "\n") {
+			if f := strings.Fields(line); len(f) > 1 {
+				pids[f[1]] = true
+			}
+		}
+		code, detail := m.scanDetail()
+		if code != CodeGroupsDiffer {
+			t.Fatalf("scan %d: %q %q", i, code, detail)
+		}
+		if !strings.Contains(detail, " gid ") {
+			t.Fatalf("scan %d names no gid: %q", i, detail)
+		}
+	}
+	if len(pids) < 10 {
+		t.Errorf("only %d different pids were seen: the process did not hop", len(pids))
+	}
 }

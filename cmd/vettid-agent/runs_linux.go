@@ -334,8 +334,9 @@ var checkerTexts = map[string]string{
 // textGroupsDiffer is the refusal for a process of the member's that holds
 // other groups than the group database gives (AGENT-LINUX-RUNTIME §11.4: the
 // text names the process, and says to sign out and in again, for a group the
-// database no longer gives). The detail is the process's pid and program, made
-// safe again here.
+// database no longer gives). The detail is the process's pid, program and the
+// first gid that differs ("pid N (program) gid G", the group that pam_group
+// gave or took, §11.4), made safe again here.
 func textGroupsDiffer(detail string) string {
 	t := "A process of this account holds other groups than this computer's group database gives"
 	if d := checker.SafeDetail(detail); d != "" {

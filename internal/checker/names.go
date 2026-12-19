@@ -304,3 +304,17 @@ func SafeDetail(s string) string {
 	}
 	return string(b)
 }
+
+// SafeName makes a program's name safe for a detail: SafeDetail's alphabet
+// without "(", ")", ":" and "/", so that a name can't read as another process
+// or another part of the detail.
+func SafeName(s string) string {
+	b := []byte(SafeDetail(s))
+	for i, c := range b {
+		switch c {
+		case '(', ')', ':', '/':
+			b[i] = '?'
+		}
+	}
+	return string(b)
+}
