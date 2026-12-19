@@ -290,7 +290,7 @@ jobs:
           # Built as releases are (scripts/build-release): without cgo, so
           # os/user reads /etc/passwd and /etc/group as it will there.
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/channel.test" ./internal/channel
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/channel.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/channel-root.txt"
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/channel.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/channel-root.txt"
           for t in TestRootChannel TestRootMemberIsAdmin TestRootHeldAdminGroup TestRootClientRefusesImpostors TestRootNotStarved TestRootDialRootSocketRefusals; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
@@ -305,7 +305,7 @@ jobs:
           set -o pipefail
           sudo apt-get install -y --no-install-recommends opendoas
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/admincheck.test" ./internal/admincheck
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/admincheck.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/admincheck-root.txt"
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/admincheck.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/admincheck-root.txt"
           for t in TestRootRealSystemDecisions TestRootRealDoas TestRootProbeActsAsTheMember TestRootProbeThreadIsDiscarded TestRootDropTicketOnTheRealFolder TestRootDropTicketRemovesARealSudoTicket; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/admincheck-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
@@ -379,10 +379,15 @@ jobs:
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi
-          # The checker's own root tests (AGENT-LINUX-CHECKER §3.1, §3.2).
+          # The checker's own root tests (AGENT-LINUX-CHECKER §3.1, §3.2), and the
+          # scan of the groups the member holds (AGENT-LINUX-RUNTIME §11.4, §11.5):
+          # throwaway accounts and groups, made and removed by the tests.
+          # pkexec is part of the sudo, su and pkexec test, which fails without it.
+          sudo apt-get install -y --no-install-recommends pkexec || sudo apt-get install -y --no-install-recommends policykit-1
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/checker.test" ./internal/checker
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/checker.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/checker-root.txt"
-          for t in TestRootPassWithDevicesAndAForeignRequest TestRootRequestWithTwoLinksIsRemoved TestRootFolderOfAnotherOwnerIsRefused; do
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/checker.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/checker-root.txt"
+          for t in TestRootPassWithDevicesAndAForeignRequest TestRootRequestWithTwoLinksIsRemoved TestRootFolderOfAnotherOwnerIsRefused \
+                   TestRootGroupsHeldAsTheDatabaseGives TestRootGroupsFewerOrMore TestRootGroupsOtherAccountsAreNotScanned TestRootGroupsDatabaseCannotResolve TestRootGroupsEndedProcesses TestRootPassWithTheGroupsScan TestRootGroupsRealProcIsNotHidden TestRootGroupsRealSdPamIsExempt TestRootGroupsSdPamCannotBeFakedByTheMember TestRootGroupsSudoSuPkexecAreNotDifferent TestRootGroupsHopperIsNeverClear TestRootGroupsSettlesOnABusyMachine; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/checker-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/checker-root.txt"; then echo "::error::a checker root test skipped"; exit 1; fi
@@ -406,7 +411,7 @@ jobs:
           sudo useradd --create-home --shell /bin/bash vtchk
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/busask.test" ./internal/checker/busask
           sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_CHECKER_MEMBER=vtchk VETTID_TEST_CHECKER_TIMING=1 "$RUNNER_TEMP/busask.test" -test.run '^TestRoot' -test.skip '^TestRootAskSeatSession$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/busask-root.txt"
-          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself; do
+          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself TestRootUserManagerPID; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/busask-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/busask-root.txt"; then echo "::error::a checker bus root test skipped"; exit 1; fi

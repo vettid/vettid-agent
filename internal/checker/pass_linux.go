@@ -80,6 +80,12 @@ type Config struct {
 	Wall   func() time.Time // only for tmp/'s cleanup by ctime (§1, "Clocks")
 	Inputs Inputs
 	Asker  Asker
+	// Groups is the scan of the groups the member holds; nil is
+	// NoGroupScan, which holds every clear answer.
+	Groups GroupScan
+	// Logf, if set, gets a line when the scan finds a process; it never
+	// gets a key, a secret or a message.
+	Logf   func(format string, args ...any)
 	Polkit PolkitStart
 	Budget int64
 	// DigestBound is the whole digest's time (1 second by default).
@@ -101,6 +107,9 @@ func (c *Config) defaults() {
 	}
 	if c.Asker == nil {
 		c.Asker = NoBusAsker{}
+	}
+	if c.Groups == nil {
+		c.Groups = NoGroupScan{}
 	}
 	if c.Polkit == nil {
 		c.Polkit = UnknownPolkit{}
@@ -212,6 +221,34 @@ func Run(c Config) {
 		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
 		ans = c.Asker.Ask(actx, uid)
 		cancel()
+		// The scan of the groups the member holds (AGENT-LINUX-RUNTIME
+		// §11.5; AGENT-LINUX-CHECKER §3.2 step 3) decides a clear answer
+		// before the second reading, so a scan that took long is under the
+		// same two-reading check as the questions: a process that differs, or
+		// anything the scan can't be sure of, makes it not checked with the
+		// scan's own code. An admin answer stays admin (it says more than was
+		// asked: chosen; the note says every answer, §11.4) and another
+		// not-checked answer keeps its own codes.
+		if ans.Result == ResultClear {
+			sleft := deadline - p.now()
+			switch {
+			case p.clockErr != nil:
+				ans = notChecked(CodeNoClock)
+			case sleft <= 0:
+				// No time to scan in: never clear without the scan.
+				ans = notChecked(CodeLate)
+			default:
+				sctx, scancel := context.WithTimeout(context.Background(), time.Duration(sleft))
+				code, detail := c.Groups.Scan(sctx, uid)
+				scancel()
+				if code != "" {
+					ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
+					if c.Logf != nil {
+						c.Logf("the scan of the groups the member holds: %s %s", code, ans.Detail)
+					}
+				}
+			}
+		}
 		again, serr := p.snapshot()
 		unreadable := snap.unreadable || again.unreadable
 		if p.clockErr != nil {
@@ -256,13 +293,6 @@ func Run(c Config) {
 		} else if now > deadline {
 			ans = notChecked(CodeLate)
 		}
-	}
-	// Held until the groups scan lands (AGENT-LINUX-RUNTIME §11.5 gives the
-	// checker a scan of the groups the member holds; none is made yet), no
-	// answer is clear: it would say more than was checked (chosen; not in
-	// the spec).
-	if ans.Result == ResultClear {
-		ans = Answer{Result: ResultNotChecked, NotChecked: []string{CodeGroupsUnchecked}, Polkit: ans.Polkit}
 	}
 	p.answer(ids, ans, uid, boot, canAnswer)
 	if p.haveRes {
@@ -472,7 +502,7 @@ func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer
 				a = notChecked(CodeNoClock)
 			}
 			r := Result{ID: id, UID: uid, Boot: boot, Made: made, Result: a.Result,
-				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit}
+				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit, Detail: a.Detail}
 			if b, err := r.Marshal(); err == nil {
 				_ = WriteFileAt(p.tmp, "res-"+id, p.res, id, b)
 			}

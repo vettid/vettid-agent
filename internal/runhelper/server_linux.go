@@ -137,7 +137,7 @@ func adminMessage(run string, res AdminResult) Message {
 	if res.Gen == 0 {
 		res = AdminResult{Result: AdminNotChecked, Reasons: []string{admincheck.NNoChecker}, Gen: 1}
 	}
-	return Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Gen: res.Gen, Result: res.Result, Reasons: res.Reasons, Reported: res.Reported}
+	return Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Gen: res.Gen, Result: res.Result, Reasons: res.Reasons, Reported: res.Reported, Detail: res.Detail}
 }
 
 // New makes a helper. Call StartCleanup before Serve.

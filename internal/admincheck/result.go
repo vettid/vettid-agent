@@ -31,6 +31,9 @@ type Outcome struct {
 	// helper's checker (0: not set). It orders results that were computed at
 	// different times, which a clock can't (the protocol's `gen`).
 	Gen uint64
+	// Detail is the process the not-checked reason of the held-groups scan
+	// is about (its pid and program), for the member's text.
+	Detail string
 }
 
 // maxName is the longest name a code carries.

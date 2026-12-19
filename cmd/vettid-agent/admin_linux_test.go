@@ -861,3 +861,67 @@ func TestHiddenPathRefusalsTextAndNoWait(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+// A process of the member's that holds other groups is named in the text,
+// which says to sign out and in again, and is not the try-again text; no
+// minute's wait; a later answer without the process drops the name; the name
+// is made safe again here.
+func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
+	lr := newAdminRuns()
+	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
+	m.Detail = "pid 4242 (sleep) gid 27"
+	lr.applyAdmin(m)
+	err := lr.gate()
+	if err != nil {
+		t.Fatalf("the gate waited: %v", err)
+	}
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if !strings.Contains(got, "pid 4242 (sleep) gid 27") || !strings.Contains(got, "Sign out and in again") || got == textCheckerTryAgain || strings.Contains(got, "in a minute") {
+		t.Errorf("%q", got)
+	}
+	m = adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
+	m.Detail = "pid 1 (a\n\x1b[31mb)"
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, "pid 1 (a???31mb)") {
+		t.Errorf("%q", got)
+	}
+	lr.applyAdmin(adminMsgGen(3, runhelper.AdminNotChecked, checker.CodeGroupsDiffer))
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if strings.Contains(got, "(") || !strings.Contains(got, "Sign out") {
+		t.Errorf("no process: %q", got)
+	}
+	lr.applyAdmin(adminMsgGen(4, runhelper.AdminClear))
+	if lr.checkerDetail != "" {
+		t.Errorf("kept %q", lr.checkerDetail)
+	}
+}
+
+// The message the helper sends crosses the real framing and then gives the
+// groups_differ text naming the process.
+func TestGroupsDifferTextAfterTheRealFraming(t *testing.T) {
+	sent := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
+	sent.Detail = "pid 4242 (sleep) gid 27"
+	b, err := runhelper.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := runhelper.Unmarshal(b[4:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lr := newAdminRuns()
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if !strings.Contains(got, "pid 4242 (sleep) gid 27") || !strings.Contains(got, "Sign out and in again") {
+		t.Errorf("%q", got)
+	}
+}
