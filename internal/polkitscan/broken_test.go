@@ -117,3 +117,35 @@ func TestListedFilesBesideOthers(t *testing.T) {
 		t.Errorf("clear only: %s", Describe(v, r))
 	}
 }
+
+// A table entry matches by the whole hash, nothing less.
+func TestListedMatchesTheWholeHash(t *testing.T) {
+	text := []byte(rule(`return;`) + "// not on the table\n")
+	h := listedHashOf(text)
+	saved := Listed
+	defer func() { Listed = saved }()
+	for name, sha := range map[string]string{
+		"a prefix":                 h[:8],
+		"the first half and zeros": h[:32] + strings.Repeat("0", 32),
+		"upper case":               strings.ToUpper(h),
+		"one letter short":         h[:63],
+	} {
+		Listed = []ListedEntry{{Name: "x", Package: "x", Version: "1", Path: "/x", SHA256: sha}}
+		if e := listedEntry(text); e != nil {
+			t.Errorf("%s matched", name)
+		}
+	}
+	Listed = []ListedEntry{{Name: "x", Package: "x", Version: "1", Path: "/x", SHA256: h}}
+	if listedEntry(text) == nil {
+		t.Error("the whole hash didn't match")
+	}
+}
+
+// "++" and "--" are one token each (so a "/" after one is no division the
+// whitelist reads: it refuses the file).
+func TestIncrementTokens(t *testing.T) {
+	toks, r := tokenizeSafe([]byte("a++ b-- c"))
+	if r != "" || len(toks) != 5 || toks[1].s != "++" || toks[3].s != "--" {
+		t.Errorf("%v %s", toks, r)
+	}
+}

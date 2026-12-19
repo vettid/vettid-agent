@@ -55,12 +55,16 @@ const listedPrefix = "polkitscan:listed:"
 func ListedReason(e *ListedEntry) Reason { return Reason(listedPrefix + e.Name) }
 
 func listedEntry(src []byte) *ListedEntry {
-	sum := sha256.Sum256(src)
-	h := hex.EncodeToString(sum[:])
+	h := listedHashOf(src)
 	for i := range Listed {
 		if Listed[i].SHA256 == h {
 			return &Listed[i]
 		}
 	}
 	return nil
+}
+
+func listedHashOf(src []byte) string {
+	sum := sha256.Sum256(src)
+	return hex.EncodeToString(sum[:])
 }
