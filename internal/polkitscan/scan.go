@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 )
@@ -51,6 +52,7 @@ const (
 	ReasonRegex        Reason = "polkitscan:regex"          // Undecided: a regular expression (or a division)
 	ReasonEscape       Reason = "polkitscan:escape"         // Undecided: an escape in an identifier, or in a group name
 	ReasonHTMLComment  Reason = "polkitscan:html_comment"   // Undecided: "<!--" or "-->" outside a string or comment
+	ReasonEncoding     Reason = "polkitscan:encoding"       // Undecided: not valid UTF-8 (the engine reads overlong forms as other characters), or a U+2028/9 in a string
 	ReasonUnicode      Reason = "polkitscan:unicode"        // Undecided: a character outside ASCII outside a string or comment
 	ReasonUnknownToken Reason = "polkitscan:unknown_token"  // Undecided: a token not in the whitelist
 	ReasonUnknownCall  Reason = "polkitscan:unknown_call"   // Undecided: a call that is not a known polkit API
@@ -104,6 +106,15 @@ func ScanFile(name string, src []byte) (v Verdict, r Reason) {
 	}
 	if e := listedEntry(src); e != nil {
 		return None, ListedReason(e)
+	}
+	// polkit's duktape backend reads the bytes unchecked, and duktape (built
+	// without DUK_USE_STRICT_UTF8_SOURCE, its default) takes a non-shortest
+	// form as the character it spells: C0 8A is a line feed, C0 AA C0 AF is
+	// "*/", C0 A2 is a quote. Such bytes in a comment or a string could hide
+	// code from a tokenizer that sees them as plain text. The own file and the
+	// listed ones are valid UTF-8 and were recognized above.
+	if !utf8.Valid(src) {
+		return Undecided, ReasonEncoding
 	}
 	defer func() {
 		if e := recover(); e != nil {

@@ -104,6 +104,9 @@ func tokenize(src []byte) []token {
 				if src[j] == c {
 					break
 				}
+				if lineEnd(src, j) == 3 {
+					fail(ReasonEncoding) // U+2028 or U+2029 in a string: engines differ
+				}
 				if src[j] == '\\' {
 					esc = true
 					j++

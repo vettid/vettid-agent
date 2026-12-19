@@ -6,9 +6,16 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 var negGroup = regexp.MustCompile(`(![ \t\r\n\v\f]*)+[A-Za-z_$][A-Za-z0-9_$]*[ \t\r\n\v\f]*\.[ \t\r\n\v\f]*isIn`)
+
+var elseWord = regexp.MustCompile(`(^|[^A-Za-z0-9_$])else($|[^A-Za-z0-9_$])`)
+
+// guardedReturn: a group predicate's call, the rest of its condition, and the
+// return that follows it, with or without braces.
+var guardedReturn = regexp.MustCompile(`isIn[A-Za-z]*\([^)]*\)[^;{}]*\)[ \t\r\n\v\f]*\{?[ \t\r\n\v\f]*return([^;]*);`)
 
 var paramList = regexp.MustCompile(`function[ \t\r\n\v\f]*\([^)]*\)`)
 
@@ -64,6 +71,9 @@ func codeOf(src string) (code string, ok bool) {
 // addRule and addAdminRule calls and holds none of the things the whitelist
 // refuses. It gives the reason it fails, or "".
 func noneOracle(src string) string {
+	if !utf8.Valid([]byte(src)) {
+		return "none with invalid UTF-8"
+	}
 	code, ok := codeOf(src)
 	if !ok {
 		return "none with a string or comment that doesn't end"
@@ -82,6 +92,19 @@ func noneOracle(src string) string {
 		"/", "<!--", "-->", "++", "--", "this", "Object", "prototype", "defineProperty", "assign", "spawn", "globalThis"} {
 		if strings.Contains(code, bad) && !(bad == "[" && strings.Contains(code, "addAdminRule")) {
 			return "none with " + bad
+		}
+	}
+	if strings.Contains(code, "isIn") {
+		// a group predicate: no else (its branch runs on the group's absence), no
+		// admin rule (a group predicate is refused there), and no return of
+		// anything but YES right under a condition that holds one
+		if elseWord.MatchString(code) || strings.Contains(code, "addAdminRule") {
+			return "none with a group predicate and an else or an admin rule"
+		}
+		for _, m := range guardedReturn.FindAllStringSubmatch(code, -1) {
+			if strings.TrimSpace(m[1]) != "polkit.Result.YES" {
+				return "none with a non-YES return under a group condition"
+			}
 		}
 	}
 	for _, m := range negGroup.FindAllString(code, -1) {

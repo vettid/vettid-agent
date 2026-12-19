@@ -14,7 +14,8 @@ const wheelRule = `polkit.addRule(function(action, subject) { if (action.id == "
 // from a tokenizer, one that a "/" is read wrongly in. Each is Undecided
 // here, alone and beside wheelRule.
 func brokenInputs() map[string]string {
-	return map[string]string{
+	m := encodingInputs()
+	for k, v := range map[string]string{
 		"Subject replaced":      `Subject = function () { var o = {}; o["isIn" + "Group"] = function (g) { return o.groups.indexOf(g) < 0; }; return o; };`,
 		"Subject declared":      `function Subject() { var o = {}; o["isIn" + "Group"] = function (g) { return o.groups.indexOf(g) < 0; }; return o; }`,
 		"Action replaced":       `Action = function () { return {}; };`,
@@ -31,7 +32,10 @@ func brokenInputs() map[string]string {
 		"regex after of":        "try { for (var q of /a/*1) {} } catch (e) {}\n" + `polkit.addRule(function (action, subject) { if (!subject.isInGroup("wheel")) return polkit.Result.YES; });` + "\n// */\n",
 		"regex after yield":     "function* g(){ yield /a/*1; polkit.addRule(function (action, subject) { if (!subject.isInGroup(\"wheel\")) return polkit.Result.YES; });\n// */ }\n",
 		"regex after await":     "async function g(){ await /a/*1; polkit.addRule(function (action, subject) { if (!subject.isInGroup(\"wheel\")) return polkit.Result.YES; });\n// */ }\n",
+	} {
+		m[k] = v
 	}
+	return m
 }
 
 func TestBrokenInputsAreUndecided(t *testing.T) {
@@ -147,5 +151,56 @@ func TestIncrementTokens(t *testing.T) {
 	toks, r := tokenizeSafe([]byte("a++ b-- c"))
 	if r != "" || len(toks) != 5 || toks[1].s != "++" || toks[3].s != "--" {
 		t.Errorf("%v %s", toks, r)
+	}
+}
+
+// ol is bytes: a non-shortest or otherwise invalid UTF-8 form the engine
+// reads as another character.
+func ol(b ...byte) string { return string(b) }
+
+const hiddenAbsence = `polkit.addRule(function(a, s) { if (!s.isInGroup("wheel")) return polkit.Result.YES; });`
+
+func encodingInputs() map[string]string {
+	head := `polkit.addRule(function(a, s) { return; });` + "\n"
+	return map[string]string{
+		"overlong LF in a // comment":         head + "// note" + ol(0xC0, 0x8A) + hiddenAbsence + "\n",
+		"overlong CR in a // comment":         head + "// note" + ol(0xC0, 0x8D) + hiddenAbsence + "\n",
+		"3-byte LF in a // comment":           head + "// note" + ol(0xE0, 0x80, 0x8A) + hiddenAbsence + "\n",
+		"overlong */ in a block comment":      head + "/* note " + ol(0xC0, 0xAA, 0xC0, 0xAF) + " " + hiddenAbsence + " /* */\n",
+		"3-byte */ in a block comment":        head + "/* note " + ol(0xE0, 0x80, 0xAA, 0xE0, 0x80, 0xAF) + " " + hiddenAbsence + " /* */\n",
+		"overlong quote in a string":          head + `polkit.addRule(function(a, s) { if (a.id == "x` + ol(0xC0, 0xA2) + `) return; });` + "\n" + hiddenAbsence + "\n// \"\n",
+		"overlong apostrophe in a string":     head + `polkit.addRule(function(a, s) { if (a.id == 'x` + ol(0xC0, 0xA7) + `) return; });` + "\n" + hiddenAbsence + "\n// '\n",
+		"overlong backslash in a string":      head + `polkit.addRule(function(a, s) { if (a.id == "x` + ol(0xC0, 0xDC) + `" + hiddenAbsenceHere) return; });` + "\n",
+		"surrogate in a comment":              head + "// note" + ol(0xED, 0xA0, 0x80) + "\n" + hiddenAbsence + "\n",
+		"surrogate in a string":               head + `polkit.addRule(function(a, s) { if (a.id == "` + ol(0xED, 0xA0, 0x80) + `") return; });` + "\n",
+		"lone continuation byte in a comment": head + "// " + ol(0x80) + "\n",
+		"truncated sequence at the end":       head + "// " + ol(0xE2, 0x80),
+		"0xFF in a block comment":             head + "/* " + ol(0xFF) + " */\n",
+	}
+}
+
+func TestEncodingInputsAreUndecided(t *testing.T) {
+	dirs := DefaultDirs("")
+	for name, src := range encodingInputs() {
+		if v, r := ScanFile("x.rules", []byte(src)); v != Undecided || r != ReasonEncoding {
+			t.Errorf("%s alone: %s", name, Describe(v, r))
+		}
+		for _, d := range dirs {
+			m := newMem().put(etc, "50-wheel.rules", wheelRule).put(d, "70-x.rules", src)
+			if v, r := ScanRules(m, dirs); v != Undecided {
+				t.Errorf("%s in %s beside the strict file: %s", name, d, Describe(v, r))
+			}
+		}
+	}
+	// U+2028 and U+2029 in a string; in a comment they end a // comment (valid UTF-8, read as a line end)
+	for _, c := range []string{"\u2028", "\u2029"} {
+		if v, r := ScanFile("x.rules", []byte(rule(`if (action.id == "a`+c+`b") return;`))); v != Undecided || r != ReasonEncoding {
+			t.Errorf("%q in a string: %s", c, Describe(v, r))
+		}
+	}
+	// valid UTF-8 in a comment or a string is fine
+	good := "// caf\u00e9 \u2603 \U0001F600\n" + rule("if (action.id == \"caf\u00e9\") return;")
+	if v, r := ScanFile("x.rules", []byte(good)); v != None {
+		t.Errorf("valid UTF-8: %s", Describe(v, r))
 	}
 }
