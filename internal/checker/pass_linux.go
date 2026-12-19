@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 // Budgets (§3.2, §5.2). The pass's is 20 seconds from its start (the
@@ -83,6 +85,10 @@ type Config struct {
 	// Groups is the scan of the groups the member holds; nil is
 	// NoGroupScan, which holds every clear answer.
 	Groups GroupScan
+	// RulesSource is where the scan of polkit's rules reads from; nil is
+	// polkitscan.OSSource. Tests put their own here. The folders are
+	// Inputs.RulesDirs(), the same the digest covers.
+	RulesSource polkitscan.Source
 	// Logf, if set, gets a line when the scan finds a process; it never
 	// gets a key, a secret or a message.
 	Logf   func(format string, args ...any)
@@ -231,6 +237,7 @@ func Run(c Config) {
 		// not-checked answer keeps its own codes.
 		if ans.Result == ResultClear {
 			sleft := deadline - p.now()
+		scanning:
 			switch {
 			case p.clockErr != nil:
 				ans = notChecked(CodeNoClock)
@@ -238,8 +245,35 @@ func Run(c Config) {
 				// No time to scan in: never clear without the scan.
 				ans = notChecked(CodeLate)
 			default:
+				// The owner's subset rule needs the scan of polkit's rules, run
+				// here, after the first reading and before the second, so a rules
+				// change after it makes the answer not checked. No time left
+				// counts as Undecided: the exact rule.
+				subset := false
+				ss, canSubset := c.Groups.(SubsetGroupScan)
+				if canSubset {
+					v, r := p.scanRules(deadline)
+					subset = v == polkitscan.None
+					if !subset && c.Logf != nil {
+						c.Logf("the scan of polkit's rules: %s", polkitscan.Describe(v, r))
+					}
+					sleft = deadline - p.now()
+				}
+				if p.clockErr != nil {
+					ans = notChecked(CodeNoClock)
+					break scanning
+				}
+				if sleft <= 0 {
+					ans = notChecked(CodeLate)
+					break scanning
+				}
 				sctx, scancel := context.WithTimeout(context.Background(), time.Duration(sleft))
-				code, detail := c.Groups.Scan(sctx, uid)
+				var code, detail string
+				if canSubset {
+					code, detail = ss.ScanSubset(sctx, uid, subset)
+				} else {
+					code, detail = c.Groups.Scan(sctx, uid)
+				}
 				scancel()
 				if code != "" {
 					ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
@@ -301,6 +335,23 @@ func Run(c Config) {
 	if p.haveTmp {
 		p.cleanTmp()
 	}
+}
+
+// scanRules is the scan of polkit's rules over the folders the digest
+// covers. With no time left it is Undecided.
+func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason) {
+	if p.now() >= deadline {
+		return polkitscan.Undecided, polkitscan.ReasonRead
+	}
+	var src polkitscan.Source = polkitscan.OSSource{}
+	if p.c.RulesSource != nil {
+		src = p.c.RulesSource
+	}
+	v, r := polkitscan.ScanRules(src, p.c.Inputs.RulesDirs())
+	if p.now() >= deadline {
+		return polkitscan.Undecided, polkitscan.ReasonRead
+	}
+	return v, r
 }
 
 func notChecked(code string) Answer {

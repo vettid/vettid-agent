@@ -137,7 +137,24 @@ const hostPIDNamespace = "pid:[4026531836]"
 // exactly the member's database set or root's as its groups. When it says
 // otherwise, detail names the process (its pid and program) where one is the
 // cause.
+//
+// Scan is the exact rule: a thread in the first user namespace holds exactly
+// the database's set. A caller that has shown, inside its own digest window,
+// that no polkit rule grants on a group's absence uses ScanSubset.
 func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string) {
+	return g.ScanSubset(ctx, uid, false)
+}
+
+// ScanSubset is Scan with the owner's subset rule when subset is true: a
+// thread of the member's with no uid of root's, in the first user namespace,
+// that holds a strict subset of the database's set (the empty set included)
+// is accepted, as one outside the first user namespace is. Root-uid threads
+// stay exact, extra groups stay "groups_differ", and so do the Gid fields
+// outside the set. The caller sets subset only when the scan of polkit's
+// rules (polkitscan.ScanRules) said None within the pass's two readings of
+// polkit's inputs (AGENT-LINUX-CHECKER §3.2 step 3; the subset rule itself is
+// chosen; not in the spec).
+func (g *ProcGroups) ScanSubset(ctx context.Context, uid uint32, subset bool) (code, detail string) {
 	db := g.DB
 	if db == nil {
 		db = DatabaseGroups
@@ -201,7 +218,7 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 		return CodeGroupsProc, ""
 	}
 	defer unix.Close(rootFd)
-	sc := &scanState{g: g, ctx: ctx, uid: uid, primary: gid, want: want, rootWant: rootWant, rootFd: rootFd,
+	sc := &scanState{g: g, ctx: ctx, subsetOK: subset, uid: uid, primary: gid, want: want, rootWant: rootWant, rootFd: rootFd,
 		seen: map[threadKey]bool{}, done: map[int]bool{}, minChild: map[int]child{}}
 	// Rounds go on until one finds nothing to do: /proc is listed, and every
 	// pid not read completely yet is read; a name that is gone before its
@@ -723,6 +740,11 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 		// Outside the first user namespace fewer groups are accepted
 		// (§11.4).
 		return true, ""
+	case first && sc.subsetOK && subset(groups, sc.want):
+		// Fewer groups in the first user namespace, with no polkit rule
+		// that grants on a group's absence. Root-uid threads never get
+		// here (judge sends them to rootThreadOK).
+		return true, ""
 	}
 	// The first group that is in the process and not in the database's set,
 	// else the first the database gives that the process lacks.
@@ -801,10 +823,13 @@ func gidSet(l [4]uint32) map[uint32]bool {
 // scanState is one scan's own state: its descriptor of /proc and the one
 // read of the user manager's MainPID, made when an exemption needs it.
 type scanState struct {
-	g    *ProcGroups
-	ctx  context.Context
-	uid  uint32
-	want map[uint32]bool
+	g   *ProcGroups
+	ctx context.Context
+	// subsetOK accepts a strict subset in the first user namespace, for a
+	// thread without a root uid (compare).
+	subsetOK bool
+	uid      uint32
+	want     map[uint32]bool
 	// rootWant is root's database set, read once per scan.
 	rootWant map[uint32]bool
 	rootFd   int
