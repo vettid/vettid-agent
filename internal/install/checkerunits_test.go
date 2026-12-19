@@ -27,7 +27,6 @@ func TestCheckerTextGoldens(t *testing.T) {
 		{"vettid-checker-work.conf", CheckerTmpfilesText("work")},
 		{"vettid-checker.conf", CheckerSharedTmpfilesText()},
 		{"vettid-policycheck.conf", PolicyCheckTmpfilesText()},
-		{"vettid-policycheck-req.path", PolicyCheckReqPathText()},
 	} {
 		if want := read(t, c.file); c.got != want {
 			t.Errorf("%s:\n%s\nwant:\n%s", c.file, c.got, want)
@@ -63,7 +62,7 @@ func TestCheckerTextFollowsTheName(t *testing.T) {
 // path unit, nothing that hides the bus or narrows /proc in the checker's
 // unit, and every folder of the tmpfiles.d files root's and 0700.
 func TestCheckerTextKeepsItsRules(t *testing.T) {
-	for _, s := range []string{CheckerPathText("work"), PolicyCheckReqPathText()} {
+	for _, s := range []string{CheckerPathText("work")} {
 		if strings.Contains(s, "MakeDirectory") || !strings.Contains(s, "\nTriggerLimitIntervalSec=2s\nTriggerLimitBurst=200\n") ||
 			!strings.Contains(s, "\nAfter=systemd-tmpfiles-setup.service\n") || !strings.Contains(s, "\nWantedBy=paths.target\n") {
 			t.Errorf("path unit:\n%s", s)
@@ -154,7 +153,6 @@ func wantFiles(n string) []string {
 	return []string{
 		"etc/systemd/system/vettid-checker-" + n + ".path",
 		"etc/systemd/system/vettid-checker-" + n + ".service",
-		"etc/systemd/system/vettid-policycheck-req.path",
 		"etc/tmpfiles.d/vettid-checker-" + n + ".conf",
 		"etc/tmpfiles.d/vettid-checker.conf",
 		"etc/tmpfiles.d/vettid-policycheck.conf",
@@ -172,7 +170,6 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 	for file, want := range map[string]string{
 		"etc/systemd/system/vettid-checker-work.service": read(t, "vettid-checker-work.service"),
 		"etc/systemd/system/vettid-checker-work.path":    read(t, "vettid-checker-work.path"),
-		"etc/systemd/system/vettid-policycheck-req.path": read(t, "vettid-policycheck-req.path"),
 		"etc/tmpfiles.d/vettid-checker-work.conf":        read(t, "vettid-checker-work.conf"),
 		"etc/tmpfiles.d/vettid-checker.conf":             read(t, "vettid-checker.conf"),
 		"etc/tmpfiles.d/vettid-policycheck.conf":         read(t, "vettid-policycheck.conf"),
@@ -185,32 +182,15 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 			t.Errorf("%s: mode", file)
 		}
 	}
-	// The folders are made before anything is enabled or started; the
-	// policy-check watch is not started while its oneshot is not there.
+	// The folders are made before anything is enabled or started.
 	want := []string{
 		"systemd-tmpfiles --create -- /etc/tmpfiles.d/vettid-checker.conf /etc/tmpfiles.d/vettid-policycheck.conf /etc/tmpfiles.d/vettid-checker-work.conf",
 		"systemctl daemon-reload",
-		"systemctl enable -- vettid-checker-work.path vettid-policycheck-req.path",
+		"systemctl enable -- vettid-checker-work.path",
 		"systemctl start -- vettid-checker-work.path",
 	}
 	if !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%s\nwant:\n%s", strings.Join(f.calls, "\n"), strings.Join(want, "\n"))
-	}
-}
-
-func TestAddCheckerStartsThePolicyCheckWatchWhenItsOneshotIsThere(t *testing.T) {
-	f := newFakeHost(t)
-	if err := os.MkdirAll(f.path(UnitDir), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(f.path(UnitDir+"/"+PolicyCheckServiceUnit), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := AddChecker(f.Host, "work"); err != nil {
-		t.Fatal(err)
-	}
-	if last := f.calls[len(f.calls)-1]; last != "systemctl start -- vettid-checker-work.path vettid-policycheck-req.path" {
-		t.Errorf("last command %q", last)
 	}
 }
 
@@ -282,8 +262,7 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 		}
 	}
 	if want := []string{
-		"systemctl stop -- vettid-checker-two.path vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path",
-		"systemctl stop -- vettid-policycheck-req.path", "systemctl disable -- vettid-policycheck-req.path", "systemctl daemon-reload",
+		"systemctl stop -- vettid-checker-two.path vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path", "systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%v", f.calls)
 	}

@@ -21,17 +21,17 @@ const PolicyCheckDir = "/run/vettid-policycheck"
 
 // The shared files of §2: the first install adds them, the last uninstall
 // removes them.
+//
+// The policy-check units (vettid-agent-polkitcheck.service and .path, and
+// vettid-policycheck-req.path, §2, §3.6) are not here: the part that builds
+// the policy-check oneshot adds them, the service with §3.6's
+// ReadWritePaths=/run/vettid-policycheck and the request watch together.
 const (
 	// CheckerSharedTmpfiles is the file with the parent /run/vettid-checker.
 	CheckerSharedTmpfiles = "vettid-checker.conf"
 	// PolicyCheckTmpfiles is the file with /run/vettid-policycheck and its
 	// folders.
 	PolicyCheckTmpfiles = "vettid-policycheck.conf"
-	// PolicyCheckReqPathUnit watches the policy-check requests' folder.
-	PolicyCheckReqPathUnit = "vettid-policycheck-req.path"
-	// PolicyCheckServiceUnit is the policy-check oneshot (AGENT-LINUX-RUNTIME
-	// §2) that PolicyCheckReqPathUnit starts. It is not written here.
-	PolicyCheckServiceUnit = "vettid-agent-polkitcheck.service"
 )
 
 // CheckerServiceUnit is the unit's name for pairing n's checker oneshot.
@@ -76,10 +76,10 @@ func CheckerServiceText(n string) string {
 	return b.String()
 }
 
-// pathText is a path unit that starts a oneshot when a folder is not
-// empty. No MakeDirectory= (§2); the trigger limit is written out, not
-// left to the default (§3.5).
-func pathText(description, dir, unit string) string {
+// pathText is a path unit that starts its same-named oneshot when a folder
+// is not empty. No MakeDirectory= (§2); the trigger limit is written out,
+// not left to the default (§3.5).
+func pathText(description, dir string) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("[Unit]")
@@ -88,9 +88,6 @@ func pathText(description, dir, unit string) string {
 	w("")
 	w("[Path]")
 	w("DirectoryNotEmpty=%s", dir)
-	if unit != "" {
-		w("Unit=%s", unit)
-	}
 	w("TriggerLimitIntervalSec=2s")
 	w("TriggerLimitBurst=200")
 	w("")
@@ -101,14 +98,7 @@ func pathText(description, dir, unit string) string {
 
 // CheckerPathText is pairing n's request watch (§2, §3.5).
 func CheckerPathText(n string) string {
-	return pathText("VettID agent administrator check requests ("+n+")", checker.Dir(n)+"/req", "")
-}
-
-// PolicyCheckReqPathText is the shared policy-check requests' watch
-// (§2, §3.6). Its trigger limit is the checker path unit's (chosen; not in
-// the spec).
-func PolicyCheckReqPathText() string {
-	return pathText("VettID agent policy-check requests", PolicyCheckDir+"/req", PolicyCheckServiceUnit)
+	return pathText("VettID agent administrator check requests ("+n+")", checker.Dir(n)+"/req")
 }
 
 // dLines are tmpfiles.d `d` lines for folders, root's and 0700.

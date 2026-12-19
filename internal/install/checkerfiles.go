@@ -1,9 +1,13 @@
 package install
 
 // Writing and removing the checker's units and tmpfiles.d files
-// (AGENT-LINUX-CHECKER §2, §9 "Uninstall"). The caller holds the
-// installer's own lock: two installs or uninstalls at once are not
-// guarded here.
+// (AGENT-LINUX-CHECKER §2, §9 "Uninstall"). These are library functions for
+// the Linux installer, which does not call them yet.
+//
+// The caller must hold the installer's lock, around every add and every
+// remove: nothing here guards two at once, and an add for one pairing
+// racing the last remove of another would drop the shared files the added
+// pairing needs.
 
 import (
 	"errors"
@@ -96,17 +100,13 @@ func (h Host) exists(dir, name string) bool {
 }
 
 // AddChecker writes pairing n's checker units and tmpfiles.d file, and the
-// shared policy-check ones (the same text each time, so the first install
+// shared tmpfiles.d files (the same text each time, so the first install
 // adds them and the others leave them as they are), makes the /run folders
-// with systemd-tmpfiles, and then enables the path units and starts them
+// with systemd-tmpfiles, and then enables the request watch and starts it
 // (§2: "install runs systemd-tmpfiles --create on its own file once", and
-// the folders exist before the path units start).
-//
-// vettid-agent-polkitcheck.service, which the policy-check path unit
-// starts, is the policy-check oneshot's (not written here); until it is
-// there that path unit is enabled and not started (chosen; not in the
-// spec: a path unit whose target is missing fails to start). A failure
-// leaves what was written; RemoveChecker takes it away.
+// the folders exist before the path unit starts). The policy-check units
+// are not written here (checkerunits.go). A failure leaves what was
+// written; RemoveChecker takes it away.
 func AddChecker(h Host, n string) error {
 	if !channel.ValidName(n) {
 		return errors.New("not a valid pairing name")
@@ -117,7 +117,6 @@ func AddChecker(h Host, n string) error {
 		{TmpfilesDir, CheckerTmpfiles(n), CheckerTmpfilesText(n)},
 		{UnitDir, CheckerServiceUnit(n), CheckerServiceText(n)},
 		{UnitDir, CheckerPathUnit(n), CheckerPathText(n)},
-		{UnitDir, PolicyCheckReqPathUnit, PolicyCheckReqPathText()},
 	} {
 		if err := h.writeFile(f.dir, f.name, f.text); err != nil {
 			return fmt.Errorf("writing %s: %w", f.name, err)
@@ -131,14 +130,10 @@ func AddChecker(h Host, n string) error {
 	if err := h.run("systemctl", "daemon-reload"); err != nil {
 		return err
 	}
-	if err := h.run("systemctl", "enable", "--", CheckerPathUnit(n), PolicyCheckReqPathUnit); err != nil {
+	if err := h.run("systemctl", "enable", "--", CheckerPathUnit(n)); err != nil {
 		return err
 	}
-	start := []string{CheckerPathUnit(n)}
-	if h.exists(UnitDir, PolicyCheckServiceUnit) {
-		start = append(start, PolicyCheckReqPathUnit)
-	}
-	return h.run("systemctl", append([]string{"start", "--"}, start...)...)
+	return h.run("systemctl", "start", "--", CheckerPathUnit(n))
 }
 
 // pairingsLeft says whether a pairing other than n has checker files: a
@@ -202,7 +197,7 @@ func (h Host) remove(dir, name string) error {
 
 // RemoveChecker removes pairing n's checker units, tmpfiles.d file and
 // /run folder, and, when no other pairing has checker files, the shared
-// policy-check units, files and folders and the parent /run/vettid-checker
+// tmpfiles.d files and folders and the parent /run/vettid-checker
 // (§2, §9 "Uninstall"). It is safe to run again after a failure. A unit
 // that can't be stopped stops it before anything of that unit is removed.
 func RemoveChecker(h Host, n string) error {
@@ -227,11 +222,8 @@ func RemoveChecker(h Host, n string) error {
 		return err
 	}
 	if !last {
-		if err := h.stopAndDisable(PolicyCheckReqPathUnit); err != nil {
-			return err
-		}
 		for _, f := range []struct{ dir, name string }{
-			{UnitDir, PolicyCheckReqPathUnit}, {TmpfilesDir, PolicyCheckTmpfiles}, {TmpfilesDir, CheckerSharedTmpfiles},
+			{TmpfilesDir, PolicyCheckTmpfiles}, {TmpfilesDir, CheckerSharedTmpfiles},
 		} {
 			if err := h.remove(f.dir, f.name); err != nil {
 				return err
