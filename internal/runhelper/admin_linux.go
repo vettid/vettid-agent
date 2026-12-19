@@ -107,6 +107,7 @@ func (a *AdminChecker) CheckProxy(memberUID uint32) AdminResult {
 // for the checker. An admin result takes a fresh number when it completes
 // (chosen; not in the spec).
 func (a *AdminChecker) check(memberUID uint32, kind askKind) AdminResult {
+	began := a.now()
 	a.mu.Lock()
 	start := a.next()
 	if a.failed && a.now().Sub(a.at) < admincheck.RetryAfter {
@@ -150,7 +151,11 @@ func (a *AdminChecker) check(memberUID uint32, kind askKind) AdminResult {
 	if a.external != nil && noBus.Result == AdminClear {
 		// This caller's own request, after the no-bus part and outside
 		// its bound.
-		out = admincheck.Merge(noBus, a.external(withKind(context.Background(), kind)))
+		// The held-groups scan has what is left of the 10 s of the no-bus
+		// part, from this check's start; the wait for the checker is not
+		// counted (AGENT-LINUX-RUNTIME §11.3, "The cost").
+		ectx := withScanLeft(withKind(context.Background(), kind), admincheck.Overall-a.now().Sub(began))
+		out = admincheck.Merge(noBus, a.external(ectx))
 		if !a.base.Report {
 			out.Reported = nil
 		}
