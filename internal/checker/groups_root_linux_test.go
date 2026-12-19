@@ -509,8 +509,17 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 	}
 	stop := filepath.Join(dir, "stop")
 	hop := filepath.Join(dir, "hop.sh")
-	body := "#!/bin/sh\n[ -e " + stop + " ] && exit 0\nsetsid sh " + hop + " </dev/null >/dev/null 2>&1 &\nsleep 0.003\nexit 0\n"
+	// Each generation starts the next, waits until the next has written its
+	// marker (so it is running), lives 3 ms more and ends: there is no moment
+	// with no process, and no generation lives long.
+	body := "#!/bin/sh\nd=" + dir + "\nn=${1:-0}\n: > $d/up.$n\n[ -e $d/stop ] && exit 0\n" +
+		"setsid sh $d/hop.sh $((n+1)) </dev/null >/dev/null 2>&1 &\n" +
+		"while [ ! -e $d/up.$((n+1)) ] && [ ! -e $d/stop ]; do :; done\n" +
+		"sleep 0.003\nrm -f $d/up.$((n+1))\nexit 0\n"
 	if err := os.WriteFile(hop, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", hop)
@@ -520,13 +529,29 @@ func TestRootGroupsHopperIsCaught(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = os.WriteFile(stop, nil, 0o644)
-		_ = exec.Command("pkill", "-KILL", "-U", strconv.Itoa(int(m.uid))).Run()
+		uid := strconv.Itoa(int(m.uid))
+		// Until no process of the account is left, so a stray hopper never
+		// reaches a later test.
+		for i := 0; i < 100; i++ {
+			_ = exec.Command("pkill", "-KILL", "-U", uid).Run()
+			if out, _ := exec.Command("pgrep", "-U", uid).Output(); len(out) == 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 		_, _ = cmd.Process.Wait()
+		if out, _ := exec.Command("pgrep", "-U", uid).Output(); len(out) != 0 {
+			t.Errorf("hopper processes are left: %s", out)
+		}
 	})
-	go func() { _, _ = cmd.Process.Wait() }()
-	for end := time.Now().Add(3 * time.Second); memberStatuses(m.uid) == "" && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	// The first generation's marker is there once it runs, and stays.
+	first0 := filepath.Join(dir, "up.0")
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+		if _, err := os.Stat(first0); err == nil {
+			break
+		}
 	}
-	if memberStatuses(m.uid) == "" {
+	if _, err := os.Stat(first0); err != nil {
 		t.Fatal("the hopper did not start")
 	}
 	pids := map[string]bool{}
