@@ -280,25 +280,32 @@ func TestRootCheckerRemoveOfAPairingNeverAdded(t *testing.T) {
 	if show(t, CheckerPathUnit("vtcs"), "ActiveState") != "active" {
 		t.Error("the other pairing's watch was stopped")
 	}
+	for _, u := range []string{CheckerServiceUnit("vtct"), CheckerPathUnit("vtct")} {
+		if l := show(t, u, "LoadState"); l != "not-found" {
+			t.Errorf("%s after the remove: %s", u, l)
+		}
+	}
 }
 
-// A remove after the path unit's file is gone (its unit stopped, the file
-// deleted by hand and systemd told to reload, so the unit is not loaded):
-// both units are stopped as far as they are loaded, the enabling link and
-// the other files are removed, and the shared files go with the last.
+// A remove after the path unit's file is gone while the unit still runs
+// (the file deleted by hand and systemd told to reload: it keeps the
+// running unit in memory): RemoveChecker stops it, the service that was
+// never loaded counts as stopped, the enabling link and the other files are
+// removed, and the shared files go with the last.
 func TestRootCheckerRemoveAfterThePathUnitFileIsGone(t *testing.T) {
 	h := rootCheckerTest(t, "vtcu")
 	cleanupChecker(t, h, "vtcu")
 	if _, err := AddChecker(h, "vtcu"); err != nil {
 		t.Fatal(err)
 	}
-	systemctl(t, "stop", "--", CheckerPathUnit("vtcu"))
 	if err := os.Remove(UnitDir + "/" + CheckerPathUnit("vtcu")); err != nil {
 		t.Fatal(err)
 	}
 	systemctl(t, "daemon-reload")
-	if got := show(t, CheckerPathUnit("vtcu"), "LoadState"); got != "not-found" {
-		t.Fatalf("the path unit is still known: %s", got)
+	l, a := show(t, CheckerPathUnit("vtcu"), "LoadState"), show(t, CheckerPathUnit("vtcu"), "ActiveState")
+	t.Logf("the path unit with its file gone: LoadState=%s ActiveState=%s", l, a)
+	if l != "not-found" || a != "active" {
+		t.Fatalf("the path unit with its file gone: %s, %s; want not-found, active", l, a)
 	}
 	if _, err := os.Lstat(UnitDir + "/paths.target.wants/" + CheckerPathUnit("vtcu")); err != nil {
 		t.Fatalf("the enabling link is not there to be removed: %v", err)
