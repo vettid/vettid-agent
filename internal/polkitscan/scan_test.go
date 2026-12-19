@@ -492,18 +492,18 @@ func TestTwoRegistrationsOnALine(t *testing.T) {
 		src  string
 		want Verdict
 	}{
-		"same line":           {one + " " + one, Undecided},
-		"same line, no space": {one + one, Undecided},
-		"same line, comment":  {one + " /* c */ " + one, Undecided},
+		"same line":                               {one + " " + one, Undecided},
+		"same line, no space":                     {one + one, Undecided},
+		"same line, comment":                      {one + " /* c */ " + one, Undecided},
 		"after a block comment with a line break": {one + " /* c\n */ " + one, None},
-		"semicolon":               {one + "; " + one, None},
-		"line break":              {one + "\n" + one, None},
-		"CR":                      {one + "\r" + one, None},
-		"line comment, then line": {one + " // c\n" + one, None},
-		"semicolon and none":      {one + ";", None},
-		"no semicolon at the end": {one, None},
-		"admin, same line":        {`polkit.addAdminRule(function(action, subject) { return null; }) ` + one, Undecided},
-		"junk after":              {one + " foo", Undecided},
+		"semicolon":                               {one + "; " + one, None},
+		"line break":                              {one + "\n" + one, None},
+		"CR":                                      {one + "\r" + one, None},
+		"line comment, then line":                 {one + " // c\n" + one, None},
+		"semicolon and none":                      {one + ";", None},
+		"no semicolon at the end":                 {one, None},
+		"admin, same line":                        {`polkit.addAdminRule(function(action, subject) { return null; }) ` + one, Undecided},
+		"junk after":                              {one + " foo", Undecided},
 	} {
 		if v, r := scan(t, c.src); v != c.want {
 			t.Errorf("%s: %s, want %s", name, Describe(v, r), c.want)
