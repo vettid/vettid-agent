@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 const hexD = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -193,5 +195,101 @@ func TestAdminValidateRefuses(t *testing.T) {
 	})
 	if _, err := ok.Marshal(); err != nil {
 		t.Errorf("the longest path and link: %v", err)
+	}
+}
+
+func withRules(r AdminRules) AdminFile {
+	f := sampleAdmin()
+	f.Policy.Rules = r
+	return f
+}
+
+// None, found and undecided round-trip, and the field is what RulesFrom
+// makes of the scan's answer.
+func TestAdminRulesRoundTrip(t *testing.T) {
+	for _, r := range []AdminRules{
+		{Verdict: RulesNone},
+		{Verdict: RulesFound, Reason: "polkitscan:absence_grant"},
+		{Verdict: RulesUndecided, Reason: "polkitscan:parse"},
+		{Verdict: RulesUndecided, Reason: RulesReasonChanged},
+	} {
+		b := mustMarshal(t, withRules(r))
+		f, err := ParseAdmin(b)
+		if err != nil || f.Policy.Rules != r {
+			t.Fatalf("%+v: %v %+v", r, err, f.Policy.Rules)
+		}
+	}
+	for _, c := range []struct {
+		v    polkitscan.Verdict
+		r    polkitscan.Reason
+		want AdminRules
+	}{
+		{polkitscan.None, polkitscan.ReasonClear, AdminRules{Verdict: RulesNone}},
+		{polkitscan.None, polkitscan.ReasonOwnFile, AdminRules{Verdict: RulesNone}},
+		{polkitscan.Found, polkitscan.ReasonAbsence, AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}},
+		{polkitscan.Undecided, polkitscan.ReasonParse, AdminRules{Verdict: RulesUndecided, Reason: "polkitscan:parse"}},
+		{polkitscan.Verdict("odd"), polkitscan.ReasonClear, AdminRules{Verdict: RulesUndecided, Reason: "polkitscan:read"}},
+		{polkitscan.Found, polkitscan.Reason("text of a rule"), AdminRules{Verdict: RulesUndecided, Reason: "polkitscan:read"}},
+	} {
+		if got := RulesFrom(c.v, c.r); got != c.want {
+			t.Errorf("%v %v: %+v", c.v, c.r, got)
+		}
+	}
+}
+
+func TestAdminRulesRefusals(t *testing.T) {
+	for name, r := range map[string]AdminRules{
+		"an unknown verdict":                  {Verdict: "maybe", Reason: "polkitscan:parse"},
+		"no verdict with a reason":            {Reason: "polkitscan:parse"},
+		"a reason on none":                    {Verdict: RulesNone, Reason: "polkitscan:clear"},
+		"found without a reason":              {Verdict: RulesFound},
+		"undecided without a reason":          {Verdict: RulesUndecided},
+		"a reason that is text":               {Verdict: RulesFound, Reason: "a rule grants YES"},
+		"a reason of another family":          {Verdict: RulesFound, Reason: "other:absence"},
+		"a reason in capitals":                {Verdict: RulesUndecided, Reason: "polkitscan:Parse"},
+		"a reason too long":                   {Verdict: RulesUndecided, Reason: "polkitscan:" + strings.Repeat("a", 41)},
+		"a reason with a path":                {Verdict: RulesUndecided, Reason: "polkitscan:../x"},
+		"a reason with a trailing line break": {Verdict: RulesUndecided, Reason: "polkitscan:parse\n"},
+	} {
+		if _, err := withRules(r).Marshal(); err == nil {
+			t.Errorf("%s: written", name)
+		}
+	}
+	// A verdict with no digest it was read under.
+	f := withRules(AdminRules{Verdict: RulesNone})
+	f.Policy.D = ""
+	if _, err := f.Marshal(); err == nil {
+		t.Error("none without D written")
+	}
+	f.Policy.Rules = AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}
+	if _, err := f.Marshal(); err == nil {
+		t.Error("found without D written")
+	}
+	f.Policy.Rules = UndecidedRules("polkitscan:read")
+	if _, err := f.Marshal(); err != nil {
+		t.Errorf("undecided without D: %v", err)
+	}
+
+	good := string(mustMarshal(t, withRules(AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"})))
+	for name, text := range map[string]string{
+		"the field missing":      strings.Replace(good, `,"rules":{"verdict":"found","reason":"polkitscan:absence_grant"}`, ``, 1),
+		"the reason missing":     strings.Replace(good, `,"reason":"polkitscan:absence_grant"`, ``, 1),
+		"the verdict missing":    strings.Replace(good, `"verdict":"found",`, ``, 1),
+		"an unknown verdict":     strings.Replace(good, `"verdict":"found"`, `"verdict":"yes"`, 1),
+		"an unknown rules field": strings.Replace(good, `"rules":{`, `"rules":{"x":1,`, 1),
+		"a reason on none":       strings.Replace(good, `"verdict":"found"`, `"verdict":"none"`, 1),
+		"rules as a string":      strings.Replace(good, `{"verdict":"found","reason":"polkitscan:absence_grant"}`, `"found"`, 1),
+		"null rules":             strings.Replace(good, `{"verdict":"found","reason":"polkitscan:absence_grant"}`, `null`, 1),
+	} {
+		if text == good {
+			t.Errorf("%s: no change", name)
+			continue
+		}
+		if _, err := ParseAdmin([]byte(text)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := ParseAdmin([]byte(good)); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 // A pairing's configuration folder like §2's, in a temporary folder owned by
@@ -502,6 +504,9 @@ func TestAdminWriteUnrecordablePolicy(t *testing.T) {
 				len(f.Policy.Files) != 0 || f.Policy.D != "" || f.Policy.Subgid != "" || f.Policy.Nsswitch != "" || len(f.Policy.Admin) != 0 {
 				t.Fatalf("%+v", f.Policy)
 			}
+			if f.Policy.Rules != UndecidedRules(RulesReasonUnrecordable) {
+				t.Fatalf("rules: %+v", f.Policy.Rules)
+			}
 			if !reflect.DeepEqual(f.Parts, old.Canon().Parts) || f.Result != ResultNotChecked {
 				t.Fatalf("%+v", f)
 			}
@@ -650,4 +655,166 @@ func TestAdminWriteLooksUpTheGroupOnce(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("%d lookups", n)
 	}
+}
+
+func withVerdict(p AdminPolicy, r AdminRules) AdminPolicy { p.Rules = r; return p }
+
+var (
+	rulesNone  = AdminRules{Verdict: RulesNone}
+	rulesFound = AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}
+)
+
+// A verdict is recorded only when both checks gave the same D and the same
+// verdict, so it is written with the digest it was read under; when they
+// did not, the verdict is undecided, never none.
+func TestAdminWriteVerdictOnlyWithTheDigestItWasReadUnder(t *testing.T) {
+	d2 := "2" + hexD[1:]
+	for _, c := range []struct {
+		name string
+		a, b AdminPolicy
+		want AdminRules
+	}{
+		{"none, twice", withVerdict(clearPolicy(hexD), rulesNone), withVerdict(clearPolicy(hexD), rulesNone), rulesNone},
+		{"found, twice", withVerdict(clearPolicy(hexD), rulesFound), withVerdict(clearPolicy(hexD), rulesFound), rulesFound},
+		{"none, then found", withVerdict(clearPolicy(hexD), rulesNone), withVerdict(clearPolicy(hexD), rulesFound), UndecidedRules(RulesReasonChanged)},
+		{"found, then none", withVerdict(clearPolicy(hexD), rulesFound), withVerdict(clearPolicy(hexD), rulesNone), UndecidedRules(RulesReasonChanged)},
+		{"none, then undecided", withVerdict(clearPolicy(hexD), rulesNone), withVerdict(clearPolicy(hexD), UndecidedRules("polkitscan:parse")), UndecidedRules(RulesReasonChanged)},
+		{"none, then none under another D", withVerdict(clearPolicy(hexD), rulesNone), withVerdict(clearPolicy(d2), rulesNone), UndecidedRules(RulesReasonChanged)},
+		{"a verdict with no D", withVerdict(clearPolicy(hexD), rulesNone), withVerdict(AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{"checker:no_digest"}}}, rulesNone), UndecidedRules(RulesReasonChanged)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAdminEnv(t)
+			check, _ := checks(c.a, c.b)
+			if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+				t.Fatal(err)
+			}
+			f := e.read()
+			if f.Policy.Rules != c.want {
+				t.Fatalf("%+v", f.Policy.Rules)
+			}
+			if f.Policy.Rules.Verdict != RulesUndecided && f.Policy.D != c.b.D {
+				t.Fatalf("the verdict is not with its digest: %s", f.Policy.D)
+			}
+		})
+	}
+	t.Run("the same verdict with no D, twice", func(t *testing.T) {
+		e := newAdminEnv(t)
+		nd := withVerdict(AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{"checker:no_digest"}}}, rulesNone)
+		check, _ := checks(nd, nd)
+		if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+			t.Fatal(err)
+		}
+		if f := e.read(); f.Policy.Rules != UndecidedRules(RulesReasonNoDigest) {
+			t.Fatalf("%+v", f.Policy.Rules)
+		}
+	})
+	t.Run("a policy that was never given a verdict", func(t *testing.T) {
+		e := newAdminEnv(t)
+		check, _ := checks(clearPolicy(hexD))
+		if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+			t.Fatal(err)
+		}
+		if f := e.read(); f.Policy.Rules.Verdict != RulesUndecided {
+			t.Fatalf("%+v", f.Policy.Rules)
+		}
+	})
+}
+
+// UnbuiltPolicy over a test root: none with a plain rule, found with an
+// absence rule, with D beside it; the verdict is undecided when the rules
+// change while it is read, when the folders are not the four, and when D
+// can't be read.
+func TestUnbuiltPolicyRulesVerdict(t *testing.T) {
+	setup := func(t *testing.T, rule string) (root string, in Inputs) {
+		root = t.TempDir()
+		dir := filepath.Join(root, "etc/polkit-1/rules.d")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "50-a.rules"), []byte(rule), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root, InputsUnder(root)
+	}
+	run := func(in Inputs, root string, src polkitscan.Source) AdminPolicy {
+		return UnbuiltPolicyWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), src)(context.Background())
+	}
+	t.Run("none", func(t *testing.T) {
+		root, in := setup(t, plainRule)
+		p := run(in, root, &fileSource{})
+		if p.Rules != rulesNone || !digestRE.MatchString(p.D) || p.Result != ResultNotChecked {
+			t.Fatalf("%+v", p)
+		}
+	})
+	t.Run("found", func(t *testing.T) {
+		root, in := setup(t, absenceRule)
+		p := run(in, root, &fileSource{})
+		if p.Rules != rulesFound || !digestRE.MatchString(p.D) {
+			t.Fatalf("%+v", p)
+		}
+	})
+	t.Run("a rule the scan can't read", func(t *testing.T) {
+		root, in := setup(t, "var x = 1;")
+		if p := run(in, root, &fileSource{}); p.Rules.Verdict != RulesUndecided || !strings.HasPrefix(p.Rules.Reason, "polkitscan:") {
+			t.Fatalf("%+v", p.Rules)
+		}
+	})
+	t.Run("the rules change while they are scanned", func(t *testing.T) {
+		root, in := setup(t, plainRule)
+		src := &fileSource{}
+		src.afterRead = func() {
+			os.WriteFile(filepath.Join(root, "etc/polkit-1/rules.d/60-b.rules"), []byte(absenceRule), 0o644)
+		}
+		p := run(in, root, src)
+		if p.Rules != UndecidedRules(RulesReasonChanged) {
+			t.Fatalf("%+v", p.Rules)
+		}
+	})
+	t.Run("the rules are scanned between the two readings of D", func(t *testing.T) {
+		root, in := setup(t, plainRule)
+		src := &fileSource{}
+		scanned := 0
+		src.afterRead = func() { scanned++ }
+		run(in, root, src)
+		if scanned == 0 {
+			t.Fatal("not scanned")
+		}
+	})
+	t.Run("not the four folders", func(t *testing.T) {
+		root, in := setup(t, plainRule)
+		var kept []Input
+		for _, i := range in.Inputs {
+			if i.Label != "usr.rules.d" {
+				kept = append(kept, i)
+			}
+		}
+		in.Inputs = kept
+		if len(in.RulesDirs()) != 3 {
+			t.Fatal("setup")
+		}
+		if p := run(in, root, &fileSource{}); p.Rules != UndecidedRules("polkitscan:read") {
+			t.Fatalf("%+v", p.Rules)
+		}
+	})
+	t.Run("four folders of two roots", func(t *testing.T) {
+		root, in := setup(t, plainRule)
+		for i := range in.Inputs {
+			if in.Inputs[i].Label == "usr.rules.d" {
+				in.Inputs[i].Path = "/elsewhere/rules.d"
+			}
+		}
+		if p := run(in, root, &fileSource{}); p.Rules != UndecidedRules("polkitscan:read") {
+			t.Fatalf("%+v", p.Rules)
+		}
+	})
+	t.Run("D can't be read", func(t *testing.T) {
+		root, in := setup(t, plainRule)
+		os.Chmod(filepath.Join(root, "etc/polkit-1/rules.d/50-a.rules"), 0)
+		if os.Geteuid() == 0 {
+			t.Skip("root reads it")
+		}
+		if p := run(in, root, &fileSource{}); p.D != "" || p.Rules != UndecidedRules(RulesReasonNoDigest) {
+			t.Fatalf("%+v", p)
+		}
+	})
 }

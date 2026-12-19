@@ -42,6 +42,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 // Limits (chosen; not in the spec).
@@ -77,6 +79,72 @@ type FileDigest struct {
 	Link   string `json:"link"`
 }
 
+// The verdicts of the scan of polkit's rules (internal/polkitscan), and the
+// codes of the reasons this file gives itself for an "undecided" (chosen; not
+// in the spec). A reason is "polkitscan:<word>" from the scan or
+// "external:<word>" from the policy check.
+const (
+	RulesNone      = "none"
+	RulesFound     = "found"
+	RulesUndecided = "undecided"
+	// The reasons of an undecided that the writer gives: the two checks did
+	// not agree (or the rules changed under the digest), the policy is not
+	// recorded, the digest D could not be made, or the field was not set.
+	RulesReasonChanged      = "external:policy_changed"
+	RulesReasonUnrecordable = "external:policy_unrecordable"
+	RulesReasonNoDigest     = "external:rules_no_digest"
+	RulesReasonUnset        = "external:rules_not_read"
+)
+
+var reasonRE = regexp.MustCompile(`^(polkitscan|external):[a-z0-9_]{1,40}$`)
+
+// AdminRules is the verdict of the scan of polkit's rules and why: "none"
+// (no rule grants on a group's absence, proved) with an empty reason, "found"
+// or "undecided" with the scan's reason code, never a rule's text. The run
+// helper will apply the member's subset rule only from a "none" whose digest
+// still matches (the owner's approval, to be built later).
+//
+// The verdict is bound to D, the policy part's "d": D (AGENT-LINUX-CHECKER
+// §5.2) hashes every file of the four rules.d folders, because InputsUnder
+// lists them among the inputs and Inputs.RulesDirs is those same folders, so
+// "d" is what the verdict was read under, and the rules are not written
+// into "files" again (chosen; not in the spec). A verdict other than
+// "undecided" holds only with a D.
+type AdminRules struct {
+	Verdict string `json:"verdict"`
+	Reason  string `json:"reason"`
+}
+
+// RulesFrom is the scan's answer as the field: a reason is kept for found and
+// undecided only, and an answer that is not one of the three, or whose reason
+// is not a fixed code, is undecided.
+func RulesFrom(v polkitscan.Verdict, r polkitscan.Reason) AdminRules {
+	switch v {
+	case polkitscan.None:
+		return AdminRules{Verdict: RulesNone}
+	case polkitscan.Found, polkitscan.Undecided:
+		if reasonRE.MatchString(string(r)) {
+			return AdminRules{Verdict: string(v), Reason: string(r)}
+		}
+	}
+	return AdminRules{Verdict: RulesUndecided, Reason: string(polkitscan.ReasonRead)}
+}
+
+// Undecided is the field for a verdict nobody can rely on, with the reason.
+func UndecidedRules(reason string) AdminRules {
+	return AdminRules{Verdict: RulesUndecided, Reason: reason}
+}
+
+func (r AdminRules) valid() bool {
+	switch r.Verdict {
+	case RulesNone:
+		return r.Reason == ""
+	case RulesFound, RulesUndecided:
+		return reasonRE.MatchString(r.Reason)
+	}
+	return false
+}
+
 // AdminPolicy is the policy-check oneshot's part: a part, and the digests
 // the helper compares at a run start: D of polkit's inputs (AGENT-LINUX-
 // CHECKER §5.2), the digests of /etc/subgid and nsswitch.conf (§11.5), and
@@ -88,6 +156,7 @@ type AdminPolicy struct {
 	Subgid   string       `json:"subgid"`
 	Nsswitch string       `json:"nsswitch"`
 	Files    []FileDigest `json:"files"`
+	Rules    AdminRules   `json:"rules"`
 }
 
 // AdminParts are the findings of the other checks, which the policy-check
@@ -149,6 +218,9 @@ func (p AdminPart) canon() AdminPart {
 func (f AdminFile) Canon() AdminFile {
 	f.Policy.AdminPart = f.Policy.AdminPart.canon()
 	f.Policy.Files = append([]FileDigest{}, f.Policy.Files...)
+	if f.Policy.Rules == (AdminRules{}) { // never set: not a verdict
+		f.Policy.Rules = UndecidedRules(RulesReasonUnset)
+	}
 	sort.Slice(f.Policy.Files, func(i, j int) bool { return f.Policy.Files[i].Path < f.Policy.Files[j].Path })
 	for _, n := range f.Parts.Named() {
 		*n.Part = n.Part.canon()
@@ -238,6 +310,9 @@ func (f AdminFile) Validate() error {
 		if d == "" && f.Policy.Result != ResultNotChecked || d != "" && !digestRE.MatchString(d) {
 			return bad()
 		}
+	}
+	if !f.Policy.Rules.valid() || f.Policy.Rules.Verdict != RulesUndecided && f.Policy.D == "" {
+		return bad()
 	}
 	if len(f.Policy.Files) > maxAdminFiles {
 		return bad()

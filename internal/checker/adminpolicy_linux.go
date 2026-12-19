@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 // Paths of the two files whose digests the policy part records (§11.5).
@@ -57,13 +59,26 @@ func FileSum(p string, now func() int64, bound int64) (string, error) {
 	return sum, nil
 }
 
-// UnbuiltPolicy is the policy check as built: it reads D and the two
-// digests, and answers "not checked" with external:policycheck for the rest
-// (and with the codes of the digest's own failures, §3.2's, when one can't
-// be read). It is never clear.
+// UnbuiltPolicy is the policy check as built: it reads D, the scan of
+// polkit's rules and D again, and the two digests of the files, and answers
+// "not checked" with external:policycheck for the rest (and with the codes of
+// the digest's own failures, §3.2's, when one can't be read). It is never
+// clear.
 func UnbuiltPolicy(in Inputs, subgid, nsswitch string) func(context.Context) AdminPolicy {
+	return UnbuiltPolicyWith(in, subgid, nsswitch, polkitscan.OSSource{})
+}
+
+// UnbuiltPolicyWith is UnbuiltPolicy with the source of the rules given
+// (tests). The verdict of the scan is read between two readings of D, as the
+// checker's pass reads it: D hashes the four rules.d folders (InputsUnder
+// lists them, Inputs.RulesDirs is the same folders), so a verdict that D
+// held still around is a verdict about the content D names. If the two
+// readings differ, if either failed, or if the folders are not the four,
+// the verdict is "undecided".
+func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source) func(context.Context) AdminPolicy {
 	return func(context.Context) AdminPolicy {
-		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}}}
+		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}},
+			Rules: UndecidedRules(RulesReasonNoDigest)}
 		start, err := Boottime()
 		if err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoClock)
@@ -87,6 +102,7 @@ func UnbuiltPolicy(in Inputs, subgid, nsswitch string) func(context.Context) Adm
 			p.NotChecked = append(p.NotChecked, CodeNoRecord)
 		default:
 			p.D = d
+			p.Rules = scanRulesAround(in, src, d, now)
 		}
 		var fail bool
 		if p.Subgid, err = FileSum(subgid, now, int64(time.Second)); err != nil {
@@ -100,4 +116,19 @@ func UnbuiltPolicy(in Inputs, subgid, nsswitch string) func(context.Context) Adm
 		}
 		return p
 	}
+}
+
+// scanRulesAround scans the rules after D was read as d and reads D again:
+// the verdict stands only if D is d still.
+func scanRulesAround(in Inputs, src polkitscan.Source, d string, now func() int64) AdminRules {
+	dirs := in.RulesDirs()
+	if !standardRulesDirs(dirs) {
+		return RulesFrom(polkitscan.Undecided, polkitscan.ReasonRead)
+	}
+	v, r := polkitscan.ScanRules(src, dirs)
+	again, _, err := Digest(in, now, int64(time.Second))
+	if err != nil || again != d {
+		return UndecidedRules(RulesReasonChanged)
+	}
+	return RulesFrom(v, r)
 }
