@@ -389,7 +389,8 @@ jobs:
           for t in TestRootPassWithDevicesAndAForeignRequest TestRootRequestWithTwoLinksIsRemoved TestRootFolderOfAnotherOwnerIsRefused \
                    TestRootGroupsHeldAsTheDatabaseGives TestRootGroupsFewerOrMore TestRootGroupsOtherAccountsAreNotScanned TestRootGroupsDatabaseCannotResolve TestRootGroupsEndedProcesses TestRootGroupsOtherAccountsThreadChurnSettles TestRootGroupsRootsThreadChurnSettles TestRootPassWithTheGroupsScan TestRootGroupsRealProcIsNotHidden TestRootGroupsRealSdPamIsExempt TestRootGroupsSdPamCannotBeFakedByTheMember TestRootGroupsSudoSuPkexecAreNotDifferent TestRootGroupsHopperIsNeverClear TestRootGroupsSettlesOnABusyMachine TestRootPassSubsetRuleFollowsThePolkitRules TestRootPassSubsetRuleUnderATestRoot \
                    TestRootGroupsStoppedSetuidRootProgramHoldingARemovedGroup TestRootGroupsSuToAnotherAccountIsDiffer TestRootGroupsStoppedSuToRootShapeIsNotDifferent \
-                   TestRootAdminJSONOwnerGroupAndMode TestRootAdminJSONWaitsForTheLock TestRootAdminJSONConcurrentWritersUnderTheLock; do
+                   TestRootAdminJSONOwnerGroupAndMode TestRootAdminJSONWaitsForTheLock TestRootAdminJSONConcurrentWritersUnderTheLock \
+                   TestRootPkgManagerIsDpkg TestRootPkgStockFilesCheckClean TestRootPkgStockPolicyPartHasNoFinding TestRootPkgUnownedFileOnTheRealDatabase TestRootPkgRealLockIsFreeOnAnIdleMachine; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/checker-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/checker-root.txt"; then echo "::error::a checker root test skipped"; exit 1; fi

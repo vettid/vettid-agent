@@ -1,0 +1,433 @@
+//go:build linux
+
+package checker
+
+// The package check's framework (AGENT-LINUX-RUNTIME §11.4, "Which default"
+// and "How the package records are read"): which package manager is the
+// system's, each path resolved through its links with every link listed by a
+// package, the final regular file owned by exactly one package and unchanged
+// (its digest and size; a changed time or mode alone is not a change), and
+// what each file's record is in admin.json. A backend (dpkg here, rpm and
+// pacman later) answers only what its database says; everything else is
+// here, so the three judge alike.
+
+import (
+	"context"
+	"crypto/md5" // #nosec G501: dpkg's md5sums records MD5; it is compared, not trusted for secrecy
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"hash"
+	"io"
+	"os"
+	"path"
+	"sort"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// PkgEntry is what a package database says about one path.
+type PkgEntry struct {
+	Owners []string // the packages that list the path; none: no package owns it
+	// The recorded digest of the file's content: Algo is "md5" or "sha256",
+	// Sum lowercase hexadecimal; "" when the database records none (dpkg
+	// with no md5sums entry, rpm's %ghost, a pacman mtree entry with no
+	// sha256digest).
+	Algo, Sum string
+	Size      int64   // the recorded size; -1 when the database records none (dpkg's md5sums holds none)
+	Target    *string // the recorded target of a link; nil when the manager records none (dpkg)
+}
+
+// PkgBackend is one package manager's database.
+type PkgBackend interface {
+	Name() string
+	// WaitLock returns when the manager's lock is free, ErrPkgLocked if it
+	// stays held past the wait, any other error if it can't be told.
+	WaitLock(ctx context.Context) error
+	// Lookup answers for each path (absolute, as the system spells it). A
+	// path no package lists has no key, or an entry with no owners.
+	// ErrPkgNone says there is no such database here; any other error, that
+	// it exists but can't be read.
+	Lookup(paths []string) (map[string]PkgEntry, error)
+}
+
+// Errors of the package check.
+var (
+	ErrPkgLocked = errors.New("the package manager's lock stayed held")
+	ErrPkgNone   = errors.New("no database of this package manager here")
+	ErrPkgLoop   = errors.New("links without an end")
+)
+
+// PkgStatus is the verdict on one path.
+type PkgStatus string
+
+// The statuses. A file with status other than PkgOK or PkgAbsent is a
+// finding: PkgUnowned and PkgChanged are the ones the spec counts as a
+// grant (for a `.policy` file) and the others are "could not check".
+const (
+	PkgOK         PkgStatus = "ok"
+	PkgAbsent     PkgStatus = "absent"     // the path, or a target on the way, is not there: nothing to check
+	PkgUnowned    PkgStatus = "unowned"    // no package lists the file or a link on the way
+	PkgChanged    PkgStatus = "changed"    // its digest or size, or a link's recorded target, differs from the database's
+	PkgNoDigest   PkgStatus = "no_digest"  // owned, but the database records no digest for it
+	PkgMultiple   PkgStatus = "multiple"   // more than one package lists it
+	PkgUnreadable PkgStatus = "unreadable" // it, or a folder, link or record on the way, can't be read, or is not a regular file
+	PkgLoop       PkgStatus = "loop"       // more links than the limit
+)
+
+// PkgKind says why a path is checked.
+type PkgKind int
+
+// The kinds of path.
+const (
+	PkgPolicy PkgKind = iota // a `.policy` file whose defaults include yes
+	PkgHelper                // an allowed helper program (§11.4)
+)
+
+// PkgInput is a path to check.
+type PkgInput struct {
+	Path string
+	Kind PkgKind
+	// Keep asks for the file's content (up to MaxPkgKeep bytes) in the
+	// result.
+	Keep bool
+}
+
+// PkgFile is the verdict on one input, with the records it adds to
+// admin.json: one for each link on the way (its path, the SHA-256 of its
+// target string as the digest, the target string) and one for the final
+// file (its SHA-256, no link). A path with a verdict other than ok records
+// nothing (chosen; not in the spec: a file in the list is a file that
+// passed, so a helper that exists and is not in the list did not).
+type PkgFile struct {
+	PkgInput
+	Status  PkgStatus
+	Final   string // where the links lead
+	Records []FileDigest
+	Content []byte // when Keep was asked and the file was read
+}
+
+// Limits (chosen; not in the spec).
+const (
+	MaxPkgKeep  = 1 << 20 // bytes of a file's content kept
+	maxPkgFile  = 1 << 30 // the largest file digested
+	maxPkgLinks = maxHops // links followed for one path (the digest's 40)
+	pkgChunk    = 64 << 10
+)
+
+// PkgChecker checks paths against the system's package database.
+type PkgChecker struct {
+	Root     string       // "" in production: every path is read below it (tests)
+	Backends []PkgBackend // the managers the code knows
+	// Polkitd lists where polkitd's program may be; the first that is there
+	// decides which manager is the system's.
+	Polkitd []string
+}
+
+// PolkitdPrograms are where distributions put polkitd (the same list the
+// bus questions use; chosen; not in the spec).
+var PolkitdPrograms = []string{"/usr/lib/polkit-1/polkitd", "/usr/libexec/polkitd", "/usr/libexec/polkit-1/polkitd",
+	"/lib/polkit-1/polkitd", "/usr/local/lib/polkit-1/polkitd", "/usr/local/libexec/polkitd"}
+
+// The errors of choosing the manager (§11.4: "none, or more than one, is
+// could not check polkit").
+var (
+	ErrPkgNoManager   = errors.New("no package manager owns polkitd's program")
+	ErrPkgManyManager = errors.New("more than one package manager owns polkitd's program")
+)
+
+func (c *PkgChecker) real(p string) string {
+	if c.Root == "" {
+		return p
+	}
+	return path.Join(c.Root, p)
+}
+
+type linkStep struct{ path, target string }
+
+// resolve follows p through its links, one component at a time. steps are
+// the links met, in order; final is the real path. gone says a component or
+// the target is not there.
+func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone bool, err error) {
+	if !path.IsAbs(p) || path.Clean(p) != p {
+		return nil, "", false, errUnread
+	}
+	rest := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	cur := "/"
+	for len(rest) > 0 {
+		el := rest[0]
+		rest = rest[1:]
+		switch el {
+		case "", ".":
+			continue
+		case "..":
+			cur = path.Dir(cur) // cur holds no link: each was replaced as it was met
+			continue
+		}
+		next := path.Join(cur, el)
+		var st unix.Stat_t
+		if e := unix.Lstat(c.real(next), &st); e != nil {
+			if absent(e) {
+				return nil, "", true, nil
+			}
+			return nil, "", false, errUnread
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFLNK {
+			cur = next
+			continue
+		}
+		if len(steps) >= maxPkgLinks {
+			return nil, "", false, ErrPkgLoop
+		}
+		t, e := os.Readlink(c.real(next))
+		if e != nil || t == "" {
+			return nil, "", false, errUnread
+		}
+		steps = append(steps, linkStep{next, t})
+		parts := strings.Split(t, "/")
+		if path.IsAbs(t) {
+			cur = "/"
+		}
+		rest = append(parts, rest...)
+	}
+	return steps, cur, false, nil
+}
+
+// digestFile reads the regular file at real path rp (O_NOFOLLOW,
+// O_NONBLOCK, judged by fstat on the descriptor): its SHA-256, the digest of
+// the manager's algorithm, its size, and its content when keep.
+func digestFile(rp, algo string, keep bool) (sha, other string, size int64, content []byte, err error) {
+	fd, e := unix.Open(rp, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if e != nil {
+		return "", "", 0, nil, errUnread
+	}
+	f := os.NewFile(uintptr(fd), rp)
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > maxPkgFile {
+		return "", "", 0, nil, errUnread
+	}
+	h256 := sha256.New()
+	var h2 hash.Hash
+	switch algo {
+	case "md5":
+		h2 = md5.New() // #nosec G401: see the import
+	case "sha256":
+		h2 = h256
+	}
+	buf := make([]byte, pkgChunk)
+	for {
+		n, e := f.Read(buf)
+		if n > 0 {
+			size += int64(n)
+			if size > maxPkgFile {
+				return "", "", 0, nil, errUnread
+			}
+			h256.Write(buf[:n])
+			if h2 != nil && h2 != h256 {
+				h2.Write(buf[:n])
+			}
+			if keep && size <= MaxPkgKeep {
+				content = append(content, buf[:n]...)
+			}
+		}
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return "", "", 0, nil, errUnread
+		}
+	}
+	if keep && size > MaxPkgKeep {
+		content = nil
+	}
+	if size != st.Size { // changed while it was read
+		return "", "", 0, nil, errUnread
+	}
+	sha = hex.EncodeToString(h256.Sum(nil))
+	if h2 != nil {
+		other = hex.EncodeToString(h2.Sum(nil))
+	}
+	return sha, other, size, content, nil
+}
+
+func targetSum(t string) string {
+	s := sha256.Sum256([]byte(t))
+	return hex.EncodeToString(s[:])
+}
+
+// Manager picks the package manager whose database owns polkitd's program:
+// none, or more than one, is an error (§11.4). A manager whose database is
+// there and can't be read is that error too.
+func (c *PkgChecker) Manager() (PkgBackend, error) {
+	prog := ""
+	for _, p := range c.Polkitd {
+		_, final, gone, err := c.resolve(p)
+		if err != nil {
+			return nil, err
+		}
+		if !gone {
+			prog = final
+			break
+		}
+	}
+	if prog == "" {
+		return nil, ErrPkgNoManager
+	}
+	var owner PkgBackend
+	for _, b := range c.Backends {
+		m, err := b.Lookup([]string{prog})
+		switch {
+		case errors.Is(err, ErrPkgNone):
+			continue
+		case err != nil:
+			return nil, err
+		}
+		if len(m[prog].Owners) == 0 {
+			continue
+		}
+		if owner != nil {
+			return nil, ErrPkgManyManager
+		}
+		owner = b
+	}
+	if owner == nil {
+		return nil, ErrPkgNoManager
+	}
+	return owner, nil
+}
+
+// Check waits for the manager's lock, and checks every input against its
+// database. An error is the check as a whole not made (the lock held, no or
+// many managers, a database that can't be read); a verdict of one input
+// that can't be made is in its Status.
+func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, []PkgFile, error) {
+	b, err := c.Manager()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := b.WaitLock(ctx); err != nil {
+		return b, nil, err
+	}
+	type plan struct {
+		in    PkgInput
+		steps []linkStep
+		final string
+		stat  PkgStatus
+	}
+	plans := make([]plan, len(inputs))
+	want := map[string]bool{}
+	for i, in := range inputs {
+		pl := plan{in: in}
+		steps, final, gone, err := c.resolve(in.Path)
+		switch {
+		case errors.Is(err, ErrPkgLoop):
+			pl.stat = PkgLoop
+		case err != nil:
+			pl.stat = PkgUnreadable
+		case gone:
+			pl.stat = PkgAbsent
+		default:
+			pl.steps, pl.final = steps, final
+			for _, s := range steps {
+				want[s.path] = true
+			}
+			want[final] = true
+		}
+		plans[i] = pl
+	}
+	paths := make([]string, 0, len(want))
+	for p := range want {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	var db map[string]PkgEntry
+	if len(paths) > 0 {
+		if db, err = b.Lookup(paths); err != nil {
+			return b, nil, err
+		}
+	}
+	out := make([]PkgFile, len(plans))
+	for i, pl := range plans {
+		out[i] = c.judge(b, db, pl.in, pl.steps, pl.final, pl.stat)
+	}
+	return b, out, nil
+}
+
+// judge applies §11.4's rules to one path.
+func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus) PkgFile {
+	f := PkgFile{PkgInput: in, Status: stat, Final: final}
+	if stat != "" {
+		return f
+	}
+	f.Status = PkgOK
+	// worse keeps the first finding that is not ok, in the order met.
+	worse := func(s PkgStatus) {
+		if f.Status == PkgOK {
+			f.Status = s
+		}
+	}
+	var recs []FileDigest
+	// Each link on the way must be listed by a package (by more than one is
+	// fine: base-files and usr-is-merged both list /lib; "more than one
+	// package claims" is said of a regular file, §11.4; chosen); dpkg records no
+	// target, so the target string is recorded here, and a manager that
+	// does record it has it compared.
+	for _, s := range steps {
+		e := db[s.path]
+		if !plainText(s.path) || !plainText(s.target) { // admin.json can't hold it
+			worse(PkgUnreadable)
+		}
+		switch {
+		case len(e.Owners) == 0:
+			worse(PkgUnowned)
+		case e.Target != nil && *e.Target != s.target:
+			worse(PkgChanged)
+		}
+		recs = append(recs, FileDigest{Path: s.path, Digest: targetSum(s.target), Link: s.target})
+	}
+	e := db[final]
+	sha, other, size, content, err := digestFile(c.real(final), e.Algo, in.Keep)
+	if err != nil {
+		worse(PkgUnreadable)
+		f.Records = nil
+		return f
+	}
+	f.Content = content
+	if !plainText(final) {
+		worse(PkgUnreadable)
+	}
+	switch {
+	case len(e.Owners) == 0:
+		worse(PkgUnowned)
+	case len(e.Owners) > 1:
+		worse(PkgMultiple)
+	case e.Sum == "":
+		worse(PkgNoDigest)
+	case other != e.Sum, e.Size >= 0 && size != e.Size:
+		worse(PkgChanged)
+	}
+	recs = append(recs, FileDigest{Path: final, Digest: sha})
+	if f.Status == PkgOK {
+		f.Records = recs
+	}
+	return f
+}
+
+// RecordsOf collects the records of the files that passed, one for each
+// path (a link or a file several inputs lead through is recorded once).
+func RecordsOf(files []PkgFile) []FileDigest {
+	seen := map[string]FileDigest{}
+	var out []FileDigest
+	for _, f := range files {
+		for _, r := range f.Records {
+			if _, ok := seen[r.Path]; !ok {
+				seen[r.Path] = r
+				out = append(out, r)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}

@@ -1,0 +1,265 @@
+//go:build linux
+
+package checker
+
+// The package check's part of the policy check (AGENT-LINUX-RUNTIME §11.4,
+// "Which default"): which files it covers, and what each verdict does to the
+// policy part of admin.json. PackagePolicy lifts only this part of what
+// UnbuiltPolicy leaves as external:policycheck; the subgid scan, nsswitch's
+// and the member's service-manager subject stay unbuilt, so the code stays
+// and the part is never clear.
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"io"
+	"os"
+	"path"
+	"sort"
+	"strings"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+)
+
+// The codes of the package check (chosen; not in the spec, which gives the
+// verdicts and not their codes; each is "<word>:<name>" with the file's own
+// name, or the word alone, and never a path or a text from a file).
+const (
+	// Reasons the member is an administrator: a `.policy` file whose
+	// defaults include yes, that no package owns or whose content the
+	// package manager reports changed (§11.4: "counts likewise" as a grant).
+	CodePkgUnowned = "polkit_unowned"
+	CodePkgChanged = "polkit_changed"
+	// Could not check: the file's own word is "pkg_" and its status.
+	CodePkgFilePrefix = "pkg_"
+	// Reported: an allowed helper program that exists and is not owned and
+	// unchanged, so the action it serves is "could not check" for the
+	// helper at a run start (it finds no record for it).
+	CodePkgHelper = "pkg_helper"
+	// The check as a whole not made.
+	CodePkgLocked      = "pkg_locked"        // the manager's lock stayed held
+	CodePkgNoManager   = "pkg_no_manager"    // none owns polkitd's program
+	CodePkgManyManager = "pkg_many_managers" // more than one does
+	CodePkgDatabase    = "pkg_database"      // the database can't be read
+	CodePkgFolder      = "pkg_actions"       // an actions folder can't be listed
+	CodePkgCanceled    = "pkg_canceled"      // the wait for the lock was canceled
+)
+
+// NewPkgChecker is the production package check: dpkg only until the rpm and
+// pacman backends are built.
+func NewPkgChecker() *PkgChecker {
+	return &PkgChecker{Backends: []PkgBackend{NewDpkg()}, Polkitd: PolkitdPrograms}
+}
+
+// HelperPrograms are the allowed helper programs of §11.4: each program on
+// the `exec.path` allowlist, each allowed with an action's id, and the
+// helpers allowed under a gate (the lists admincheck holds). Sorted.
+func HelperPrograms() []string {
+	set := map[string]bool{}
+	for p := range admincheck.ExecPathAllow {
+		set[p] = true
+	}
+	for _, p := range admincheck.ExecActionPaths() {
+		set[p] = true
+	}
+	for p := range admincheck.ExecPathIf {
+		set[p] = true
+	}
+	out := make([]string, 0, len(set))
+	for p := range set {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// policyHasYes says whether the `.policy` file's defaults include yes for
+// any kind of subject in an action that doesn't refuse whatever its
+// defaults (§11.4). A file that can't be parsed counts as one that does
+// (chosen; not in the spec): polkitd's own reader may take what this one
+// does not.
+func policyHasYes(content []byte) bool {
+	dec := xml.NewDecoder(strings.NewReader(string(content)))
+	dec.Strict = true
+	dec.Entity = nil
+	var (
+		cur    *admincheck.Action
+		inDef  bool
+		field  string
+		annKey string
+		text   strings.Builder
+		yes    bool
+	)
+	flush := func() {
+		if cur != nil && !admincheck.AlwaysRefuses(*cur) &&
+			(cur.Any == admincheck.Yes || cur.Inactive == admincheck.Yes || cur.Active == admincheck.Yes) {
+			yes = true
+		}
+		cur = nil
+	}
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return true
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			text.Reset()
+			switch t.Name.Local {
+			case "action":
+				flush()
+				cur = &admincheck.Action{}
+				for _, a := range t.Attr {
+					if a.Name.Local == "id" {
+						cur.ID = a.Value
+					}
+				}
+			case "defaults":
+				inDef = true
+			case "allow_any", "allow_inactive", "allow_active":
+				field = t.Name.Local
+			case "annotate":
+				annKey = ""
+				for _, a := range t.Attr {
+					if a.Name.Local == "key" {
+						annKey = a.Value
+					}
+				}
+			}
+		case xml.CharData:
+			text.Write(t)
+		case xml.EndElement:
+			v := strings.TrimSpace(text.String())
+			switch t.Name.Local {
+			case "allow_any", "allow_inactive", "allow_active":
+				if cur != nil && inDef && field == t.Name.Local {
+					d := admincheck.Default(v)
+					switch field {
+					case "allow_any":
+						cur.Any = d
+					case "allow_inactive":
+						cur.Inactive = d
+					default:
+						cur.Active = d
+					}
+				}
+				field = ""
+			case "defaults":
+				inDef = false
+			case "annotate":
+				if cur != nil {
+					switch annKey {
+					case "org.freedesktop.policykit.exec.path":
+						cur.ExecPath = v
+					case "org.freedesktop.policykit.exec.argv1":
+						cur.ExecArgv1 = v
+					}
+				}
+				annKey = ""
+			case "action":
+				flush()
+			}
+			text.Reset()
+		}
+	}
+	flush()
+	return yes
+}
+
+// actionsDirs are the `actions` folders among the inputs.
+func actionsDirs(in Inputs) []string {
+	var out []string
+	for _, i := range in.Inputs {
+		if strings.HasSuffix(i.Label, ".actions") {
+			out = append(out, i.Path)
+		}
+	}
+	return out
+}
+
+// PackagePolicy is base (UnbuiltPolicy) with the package check's part built:
+// it checks every `.policy` file of the actions folders (§11.4: those whose
+// defaults include yes) and every allowed helper program against the
+// package database, records the digests and links of those that pass in
+// "files", and says what the rest mean. "external:policycheck" stays in the
+// part's not-checked codes, as three parts of the policy check are still not
+// built. A check that can't be made (the lock, the manager, the database)
+// adds one code for it and records no files.
+func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in Inputs, helpers []string) func(context.Context) AdminPolicy {
+	return func(ctx context.Context) AdminPolicy {
+		p := base(ctx)
+		var inputs []PkgInput
+		for _, dir := range actionsDirs(in) {
+			ents, err := os.ReadDir(c.real(dir))
+			if err != nil {
+				if !absent(err) {
+					p.NotChecked = append(p.NotChecked, CodePkgFolder)
+				}
+				continue
+			}
+			for _, e := range ents {
+				if strings.HasSuffix(e.Name(), ".policy") && !e.IsDir() {
+					inputs = append(inputs, PkgInput{Path: path.Join(dir, e.Name()), Kind: PkgPolicy, Keep: true})
+				}
+			}
+		}
+		for _, h := range helpers {
+			inputs = append(inputs, PkgInput{Path: h, Kind: PkgHelper})
+		}
+		_, files, err := c.Check(ctx, inputs)
+		if err != nil {
+			p.NotChecked = append(p.NotChecked, pkgErrCode(err))
+			return p
+		}
+		kept := files[:0:0]
+		for _, f := range files {
+			switch f.Kind {
+			case PkgHelper:
+				kept = append(kept, f)
+				if f.Status != PkgOK && f.Status != PkgAbsent {
+					p.Reported = append(p.Reported, CodePkgHelper+":"+admincheck.Name(path.Base(f.Path)))
+				}
+				continue
+			}
+			// A `.policy` file that was read and holds no yes is not
+			// checked; one that couldn't be read can't be told, and is.
+			if f.Content != nil && !policyHasYes(f.Content) {
+				continue
+			}
+			kept = append(kept, f)
+			name := admincheck.Name(path.Base(f.Path))
+			switch f.Status {
+			case PkgOK, PkgAbsent:
+			case PkgUnowned:
+				p.Admin = append(p.Admin, CodePkgUnowned+":"+name)
+			case PkgChanged:
+				p.Admin = append(p.Admin, CodePkgChanged+":"+name)
+			default:
+				p.NotChecked = append(p.NotChecked, CodePkgFilePrefix+string(f.Status)+":"+name)
+			}
+		}
+		p.Files = RecordsOf(kept)
+		if len(p.Admin) > 0 && p.D != "" {
+			p.Result = ResultAdmin
+		}
+		return p
+	}
+}
+
+func pkgErrCode(err error) string {
+	switch {
+	case errors.Is(err, ErrPkgLocked):
+		return CodePkgLocked
+	case errors.Is(err, ErrPkgNoManager):
+		return CodePkgNoManager
+	case errors.Is(err, ErrPkgManyManager):
+		return CodePkgManyManager
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return CodePkgCanceled
+	}
+	return CodePkgDatabase
+}
