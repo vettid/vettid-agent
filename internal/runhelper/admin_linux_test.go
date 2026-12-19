@@ -4,10 +4,12 @@ package runhelper
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -205,5 +207,22 @@ func TestAdminCheckerNumbersEveryAnswer(t *testing.T) {
 	m = adminMessage("", AdminResult{Result: AdminClear, Gen: 9})
 	if m.Result != AdminClear || m.Gen != 9 {
 		t.Errorf("%+v", m)
+	}
+}
+
+// The process a not-checked result names goes into the `admin` message, over
+// the wire as `detail`, and into nothing else.
+func TestAdminMessageCarriesTheDetail(t *testing.T) {
+	m := adminMessage("", AdminResult{Result: AdminNotChecked, Gen: 3, Reasons: []string{"checker:groups_differ"}, Detail: "pid 7 (sleep)"})
+	if m.Detail != "pid 7 (sleep)" {
+		t.Errorf("%+v", m)
+	}
+	b, err := json.Marshal(m)
+	if err != nil || !strings.Contains(string(b), `"detail":"pid 7 (sleep)"`) {
+		t.Errorf("%s %v", b, err)
+	}
+	b, _ = json.Marshal(adminMessage("", AdminResult{Result: AdminClear, Gen: 3}))
+	if strings.Contains(string(b), "detail") {
+		t.Errorf("%s", b)
 	}
 }

@@ -6,6 +6,7 @@ package busask
 // waits, requests and results (as the checker package's own tests have).
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,7 @@ func newEnv(t *testing.T) *env {
 		Clock:  e.clock,
 		Wall:   time.Now,
 		Inputs: checker.InputsUnder(e.polk),
+		Groups: groupsClean{},
 	}
 	return e
 }
@@ -175,7 +177,14 @@ func rootEnv(t *testing.T) *env {
 	e.chain = checker.Chain{Start: "/", Rel: append(rel, "x"), Owner: 0}
 	e.cfg = checker.Config{
 		Chain: e.chain, Member: func() (uint32, error) { return 1001, nil }, Boot: func() (string, error) { return "boot-1", nil },
-		Clock: e.clock, Wall: time.Now, Inputs: checker.InputsUnder(e.polk),
+		Clock: e.clock, Wall: time.Now, Inputs: checker.InputsUnder(e.polk), Groups: groupsClean{},
 	}
 	return e
 }
+
+// groupsClean is the scan of the groups the member holds, finding nothing:
+// these tests are of the questions to logind and polkitd, and the scan has
+// tests of its own (internal/checker).
+type groupsClean struct{}
+
+func (groupsClean) Scan(context.Context, uint32) (string, string) { return "", "" }

@@ -29,7 +29,7 @@ func TestPassWithTheBusAskerAnswersClear(t *testing.T) {
 	id := e.request()
 	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || !clearHeld(r) || r.Polkit != "124" {
+	if !ok || !isClear(r) || r.Polkit != "124" {
 		t.Errorf("%+v", r)
 	}
 	if e.clock.slept() != checker.Settle {
@@ -47,7 +47,7 @@ func TestPolkitStartFromTheBus(t *testing.T) {
 	h.ticks = uint64(e.clock.ns/TickNS) + 1
 	id := e.request()
 	checker.Run(e.cfg)
-	if r, ok := e.result(id); !ok || !clearHeld(r) || e.clock.slept() != 0 {
+	if r, ok := e.result(id); !ok || !isClear(r) || e.clock.slept() != 0 {
 		t.Errorf("(a): %+v slept %v", r, e.clock.sleeps)
 	}
 	// started in the same tick as first_seen, or before: not strictly after
@@ -74,7 +74,7 @@ func TestPolkitRestartedDuringThePass(t *testing.T) {
 	b.pids, b.pidCalls = []uint32{500, 500, 501}, 0
 	id := e.request()
 	checker.Run(e.cfg)
-	if r, ok := e.result(id); !ok || !clearHeld(r) {
+	if r, ok := e.result(id); !ok || !isClear(r) {
 		t.Errorf("%+v", r)
 	}
 	if b.listCalls < 4 {
@@ -122,7 +122,7 @@ func TestNoPolkitRouteIsClear(t *testing.T) {
 	id := e.request()
 	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || !clearHeld(r) || r.Polkit != "" {
+	if !ok || !isClear(r) || r.Polkit != "" {
 		t.Errorf("%+v", r)
 	}
 	if len(b.checkSeen) != 0 {
@@ -147,7 +147,7 @@ func TestPolkitAppearingDuringThePassIsAsked(t *testing.T) {
 	id := e.request()
 	checker.Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || n != 1 || !clearHeld(r) || r.Polkit != "124" {
+	if !ok || n != 1 || !isClear(r) || r.Polkit != "124" {
 		t.Errorf("flipped %d: %+v", n, r)
 	}
 }
