@@ -81,7 +81,7 @@ func setupHelperWith(t *testing.T, change func([]string) []string) *hEnv {
 		t.Fatal(err)
 	}
 	_ = os.Chmod(h.runRoot, 0o711)
-	t.Cleanup(func() { os.Remove(h.runRoot); _ = os.Remove(runhelper.RunRootBase) })
+	t.Cleanup(func() { os.Remove(h.runRoot); os.Remove(h.startedFile()); _ = os.Remove(runhelper.RunRootBase) })
 	text, err := install.RunHelperServiceText(e.name, install.HelperOptions{NoSwap: noswapWorks()})
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +100,7 @@ func setupHelperWith(t *testing.T, change func([]string) []string) *hEnv {
 	// The helper itself holds a supplementary group, which no run may keep.
 	for i, l := range lines {
 		if l == "[Service]" {
-			lines[i] = l + "\nSupplementaryGroups=disk"
+			lines[i] = l + "\nSupplementaryGroups=disk\nEnvironment=VETTID_TEST_STARTED=" + h.startedFile()
 		}
 	}
 	for name, body := range map[string]string{h.hService: strings.Join(lines, "\n"), h.hSocket: install.RunHelperSocketText(e.name)} {

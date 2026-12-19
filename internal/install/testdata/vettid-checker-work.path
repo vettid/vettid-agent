@@ -1,0 +1,11 @@
+[Unit]
+Description=VettID agent administrator check requests (work)
+After=systemd-tmpfiles-setup.service
+
+[Path]
+DirectoryNotEmpty=/run/vettid-checker/work/req
+TriggerLimitIntervalSec=2s
+TriggerLimitBurst=200
+
+[Install]
+WantedBy=paths.target
