@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +27,10 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	if len(os.Args) == 2 && os.Args[1] == "policycheck-probe" {
-		os.Exit(probeSandbox())
+		os.Exit(probeSandbox("/run/vettid-policycheck/tmp", "/etc/vettid-agent"))
+	}
+	if len(os.Args) == 3 && os.Args[1] == "checker-probe" {
+		os.Exit(probeSandbox("/run/vettid-checker/" + os.Args[2]))
 	}
 	os.Exit(m.Run())
 }
@@ -37,7 +41,7 @@ func TestMain(m *testing.M) {
 // and in /etc/vettid-agent works. It prints a line "probe: <what> ok" for
 // each check that came out as it should, and returns 1 for the first that
 // did not. A file or folder a wrong success made is removed again.
-func probeSandbox() int {
+func probeSandbox(rwDirs ...string) int {
 	bad := 0
 	// Each probe file has a name of its own, made with O_EXCL, and only a
 	// file made here is removed: nothing that was there is touched.
@@ -68,7 +72,7 @@ func probeSandbox() int {
 			fmt.Printf("probe: ro %s ok\n", dir)
 		}
 	}
-	for _, dir := range []string{"/run/vettid-policycheck/tmp", "/etc/vettid-agent"} {
+	for _, dir := range rwDirs {
 		p, err := try(dir)
 		if err != nil {
 			fmt.Printf("probe: %s: %v\n", dir, err)
@@ -76,9 +80,7 @@ func probeSandbox() int {
 			continue
 		}
 		os.Remove(p)
-		if dir == "/run/vettid-policycheck/tmp" {
-			dir = "/run/vettid-policycheck"
-		}
+		dir = strings.TrimSuffix(dir, "/tmp")
 		fmt.Printf("probe: rw %s ok\n", dir)
 	}
 	return bad

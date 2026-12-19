@@ -318,3 +318,42 @@ func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
 		}
 	}
 }
+
+// The per-pairing checker's unit, from inside it: all of /run outside its
+// own folder is read only to it too. Same probe, started through a drop-in.
+func TestRootCheckerCheckerUnitSandboxUnderRun(t *testing.T) {
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	for _, d := range []string{"/run/polkit-1", "/run/polkit-1/rules.d"} {
+		if _, err := os.Lstat(d); err != nil {
+			if err := os.Mkdir(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			d := d
+			t.Cleanup(func() { _ = os.Remove(d) })
+		}
+	}
+	_, prog, _ := setupPolicyCheckRoot(t)
+	dropin := UnitDir + "/" + CheckerServiceUnit("vtcw") + ".d"
+	t.Cleanup(func() { _ = os.RemoveAll(dropin) })
+	if err := os.Mkdir(dropin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropin+"/test.conf", []byte("[Service]\nExecStart=\nExecStart="+prog+" checker-probe vtcw\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	systemctl(t, "daemon-reload")
+	out, err := exec.Command("systemctl", "start", "--", CheckerServiceUnit("vtcw")).CombinedOutput()
+	_ = exec.Command("journalctl", "--sync").Run()
+	logs, _ := exec.Command("journalctl", "_SYSTEMD_INVOCATION_ID="+show(t, CheckerServiceUnit("vtcw"), "InvocationID"), "--no-pager", "-o", "cat").CombinedOutput()
+	t.Logf("the probe's output:\n%s", logs)
+	if err != nil {
+		t.Fatalf("the probe failed under the unit: %v\n%s", err, out)
+	}
+	for _, want := range []string{"ro /run/systemd", "ro /run/polkit-1/rules.d", "ro /run/lock", "ro /run", "rw /run/vettid-checker/vtcw"} {
+		if !strings.Contains(string(logs), "probe: "+want+" ok") {
+			t.Errorf("no %q in the probe's output", want)
+		}
+	}
+}
