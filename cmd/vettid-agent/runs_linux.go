@@ -312,11 +312,12 @@ var checkerTexts = map[string]string{
 	// the helper has ended its runs and exits, and the next one hides it
 	// afresh. A new socket that would be hidden names the elevated upgrade,
 	// which rewrites the list.
-	runhelper.HiddenShown:   "A path this computer hides from runs showed through, so this run or proxy is refused. Try again.",
+	runhelper.HiddenShown:   "A path this computer hides from runs showed through, so this run or proxy is refused. Try again; if it keeps happening after an interrupted install, have an administrator run `vettid-agent install --upgrade` with elevated rights.",
 	runhelper.HiddenNewSock: "A new socket under /run/systemd would be hidden from runs, but the list of hidden paths was made before it existed, so this run or proxy is refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
 	runhelper.HiddenWatch:   "The run helper could not watch the paths it hides, so this run or proxy is refused for now. Try again.",
 	runhelper.HiddenNodes:   "The run helper could not check the paths it hides, so this run or proxy is refused. Tell your administrator.",
 	runhelper.HiddenFile:    "The list of sockets the run helper hides (varlink.json) can't be used, so runs and proxies are refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
+	runhelper.HiddenNoFile:  "The list of sockets the run helper hides (varlink.json) is not there, so runs and proxies are refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
 	runhelper.HiddenBudget:  "The run helper could not finish checking the sockets under /run/systemd in time, so this run or proxy is refused. Try again.",
 }
 

@@ -317,3 +317,77 @@ func TestVarlinkFileEntryBound(t *testing.T) {
 		}
 	}
 }
+
+// sizedVarlinkFile is a canonical file of exactly size bytes (4096 hidden
+// sockets with long names).
+func sizedVarlinkFile(t *testing.T, size int) (VarlinkFile, []byte) {
+	t.Helper()
+	build := func(extra int) (VarlinkFile, []byte) {
+		f := VarlinkFile{V: 1}
+		per, rest := extra/maxVarlinkEntries, extra%maxVarlinkEntries
+		for i := 0; i < maxVarlinkEntries; i++ {
+			pad := per
+			if i < rest {
+				pad++
+			}
+			f.Hidden = append(f.Hidden, VarlinkHidden{Path: fmt.Sprintf("/run/systemd/x%04d", i) + strings.Repeat("a", pad), Reason: VarlinkReasonInterface})
+		}
+		b, err := f.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, b
+	}
+	_, b0 := build(0)
+	f, b := build(size - len(b0))
+	if len(b) != size {
+		t.Fatalf("built %d bytes, want %d", len(b), size)
+	}
+	return f, b
+}
+
+// The parser has the reader's limit, so install can't write a file the helper
+// refuses: exactly at the limit is accepted (parsed and read), one byte over
+// is refused by both.
+func TestVarlinkFileSizeLimit(t *testing.T) {
+	f, at := sizedVarlinkFile(t, maxVarlinkFile)
+	if g, err := ParseVarlinkFile(at); err != nil || len(g.Hidden) != len(f.Hidden) {
+		t.Fatalf("at the limit: %v", err)
+	}
+	c := newVarlinkFileCase(t)
+	c.write(at, 0o644)
+	if st := c.read(); st != VarlinkValid {
+		t.Errorf("read at the limit: %v", st)
+	}
+	_, over := sizedVarlinkFile(t, maxVarlinkFile+1)
+	if _, err := ParseVarlinkFile(over); err == nil {
+		t.Error("one byte over was parsed")
+	}
+	c2 := newVarlinkFileCase(t)
+	c2.write(over, 0o644)
+	if st := c2.read(); st != VarlinkBad {
+		t.Errorf("read one byte over: %v", st)
+	}
+}
+
+// BadPath names the socket the helper would refuse.
+func TestVarlinkFileBadPath(t *testing.T) {
+	ok := []string{"io.systemd", "org.varlink.service"}
+	for name, c := range map[string]struct {
+		f    VarlinkFile
+		want string
+	}{
+		"none":            {VarlinkFile{V: 1, Hidden: []VarlinkHidden{{"/run/systemd/a", VarlinkReasonInterface}}}, ""},
+		"outside":         {VarlinkFile{V: 1, Hidden: []VarlinkHidden{{"/run/systemd/a", VarlinkReasonInterface}, {"/run/other/b", VarlinkReasonInterface}}}, "/run/other/b"},
+		"reason":          {VarlinkFile{V: 1, Hidden: []VarlinkHidden{{"/run/systemd/a", "x"}}}, "/run/systemd/a"},
+		"order":           {VarlinkFile{V: 1, Hidden: []VarlinkHidden{{"/run/systemd/b", VarlinkReasonInterface}, {"/run/systemd/a", VarlinkReasonInterface}}}, "/run/systemd/a"},
+		"twice":           {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", ok}}, Hidden: []VarlinkHidden{{"/run/systemd/a", VarlinkReasonInterface}}}, "/run/systemd/a"},
+		"no service":      {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", []string{"io.systemd"}}}}, "/run/systemd/a"},
+		"other interface": {VarlinkFile{V: 1, Kept: []VarlinkKept{{"/run/systemd/a", []string{"io.systemd.Manager", "org.varlink.service"}}}}, "/run/systemd/a"},
+		"not UTF-8":       {VarlinkFile{V: 1, Hidden: []VarlinkHidden{{"/run/systemd/a\xff", VarlinkReasonInterface}}}, "/run/systemd/a\xff"},
+	} {
+		if got := c.f.BadPath(); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}

@@ -17,3 +17,6 @@ const RunRootBase = "/var/lib/vettid-agent-run"
 // RunRootPath is pairing n's run root: the mount point of a tmpfs in the
 // helper's namespace only (§2, §6).
 func RunRootPath(n string) string { return path.Join(RunRootBase, n) }
+
+// UnitDir is where install writes the helper's unit (AGENT-LINUX-RUNTIME §6).
+const UnitDir = "/etc/systemd/system"
