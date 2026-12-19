@@ -300,3 +300,97 @@ func TestRunStdinStopAtTheCallsEnd(t *testing.T) {
 		})
 	}
 }
+
+// TestArmRunSecondPanicGivesBack: a panic in arming whose cleanup panics
+// again (here, clearing the attempt mark) still gives back the count of
+// runs and the hold, so the service's stop does not hang on them.
+func TestArmRunSecondPanicGivesBack(t *testing.T) {
+	f := newRunFixture(t)
+	origEnd := endAttempt
+	t.Cleanup(func() { armHook, endAttempt = nil, origEnd })
+	armHook = func(*runstart.Spec) {
+		endAttempt = func(*runslots.Passwords, string, int) error { panic("a test panic in the cleanup") }
+		panic("a test panic")
+	}
+	rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserve: %+v", o)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("no panic went on to the caller")
+			}
+		}()
+		f.ss.armRun(f.h, rr, nil, nil, runSecret{way: runstart.WayEnv, name: "TOKEN", value: []byte("S3cret-env")}, o)
+	}()
+	endAttempt = origEnd
+	done := make(chan struct{})
+	go func() { f.ss.runs.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the count of runs was not given back")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for holds, _ := f.h.now(); holds != 0; holds, _ = f.h.now() {
+		if time.Now().After(deadline) {
+			t.Fatalf("holds %d, want 0", holds)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestArmRunSecretRemovalPanics: a panic in arming whose secret file's
+// removal panics again still closes the program's handle, clears the
+// attempt mark this arming began, and gives back the count of runs and
+// the hold.
+func TestArmRunSecretRemovalPanics(t *testing.T) {
+	f := newRunFixture(t)
+	t.Cleanup(func() { armHook, removeSecret = nil, (*runfolders.Run).RemoveSecret })
+	armHook = func(*runstart.Spec) {
+		removeSecret = func(*runfolders.Run) error { panic("a test panic in the cleanup") }
+		panic("a test panic")
+	}
+	rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserve: %+v", o)
+	}
+	// While the program is held, it can't be opened for writing.
+	if w, err := os.OpenFile(f.prog, os.O_WRONLY, 0); err == nil {
+		w.Close()
+		t.Fatal("the program is not held while the run is reserved")
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("no panic went on to the caller")
+			}
+		}()
+		f.ss.armRun(f.h, rr, []string{"a"}, nil, runSecret{way: runstart.WayFile, name: "TOKEN_FILE", value: []byte("S3cret-file")}, o)
+	}()
+	removeSecret = (*runfolders.Run).RemoveSecret
+	w, err := os.OpenFile(f.prog, os.O_WRONLY, 0)
+	if err != nil {
+		t.Errorf("the program's handle was not closed: %v", err)
+	} else {
+		w.Close()
+	}
+	if m, why, err := f.ss.pws.MarkOf(rr.gen, rr.lease.Slot()); err != nil || m != runslots.NotTried {
+		t.Errorf("the slot's attempt mark after the panic: %v %q %v; want none", m, why, err)
+	}
+	done := make(chan struct{})
+	go func() { f.ss.runs.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the count of runs was not given back")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for holds, _ := f.h.now(); holds != 0; holds, _ = f.h.now() {
+		if time.Now().After(deadline) {
+			t.Fatalf("holds %d, want 0", holds)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

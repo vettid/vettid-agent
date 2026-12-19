@@ -423,7 +423,7 @@ func TestDecodeValue(t *testing.T) {
 // handed on. One never approved stays pending, then lapses as any
 // request does.
 // runPendingText is TextRunPending, word for word.
-const runPendingText = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own: check its result with leash.check_status in this session. If this session ends first, the run does not start."
+const runPendingText = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own, even if this session has ended: check its result with leash.check_status. If the connector's service stops first, the run does not start."
 
 func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 	// valueBuf runs on the request's goroutine.
@@ -661,6 +661,47 @@ func TestRunLateHandedToRun(t *testing.T) {
 		case g := <-lates:
 			t.Errorf("%s: Late called twice: %+v", how, g)
 		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// TestRunStatusApart: with RunsApart, Status gives no run's status: a
+// run pending, and one whose late outcome went to its run, both answer
+// ErrExpired, as an unknown id does. Without it, the pending run is
+// pending.
+func TestRunStatusApart(t *testing.T) {
+	for _, apart := range []bool{false, true} {
+		approve := make(chan struct{})
+		var e *env
+		e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+			waiting(e, id, time.Now().Add(5*time.Second))
+			<-approve
+			return refused("denied"), nil
+		}, func(o *Options) { o.RunsApart = apart })
+		late := make(chan struct{})
+		r := runReq()
+		r.Late = func(*Result, *Error) { close(late) }
+		out, err := e.c.Run(context.Background(), r)
+		if err != nil || !out.Pending {
+			t.Fatalf("apart %v: Run: %+v, %v", apart, out, err)
+		}
+		res, err := e.c.Status(context.Background(), out.RequestID)
+		switch {
+		case apart && (res != nil || !errors.Is(err, ErrExpired)):
+			t.Errorf("apart: Status while pending: %+v, %v; want ErrExpired", res, err)
+		case !apart && (err != nil || res == nil || !res.Pending):
+			t.Errorf("not apart: Status while pending: %+v, %v; want pending", res, err)
+		}
+		close(approve)
+		select {
+		case <-late:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("apart %v: Late was not called", apart)
+		}
+		if apart {
+			if res, err := e.c.Status(context.Background(), out.RequestID); res != nil || !errors.Is(err, ErrExpired) {
+				t.Errorf("apart: Status once handed on: %+v, %v; want ErrExpired", res, err)
+			}
 		}
 	}
 }

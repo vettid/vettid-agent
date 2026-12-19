@@ -251,7 +251,7 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		}
 		id := c.Identity
 		return &hostConn{rw: c, op: c.Op, accept: c.Accept, refuse: c.Refuse, close: c.Close, setDeadline: c.SetDeadline,
-			admin: id.ElevatedAdmin && !id.UACOff && !id.MemberBuiltinAdmin}, nil
+			admin: id.ElevatedAdmin && !id.UACOff && !id.MemberBuiltinAdmin, user: id.User}, nil
 	})
 	st <- svc.Status{State: svc.StopPending}
 	switch {

@@ -549,7 +549,7 @@ func tokenIdentity(tok windows.Token, member, admins *windows.SID) (Identity, er
 	if user.User.Sid.IsWellKnown(windows.WinAnonymousSid) {
 		return Identity{}, errors.New("the client is anonymous")
 	}
-	id := Identity{Member: windows.EqualSid(user.User.Sid, member)}
+	id := Identity{Member: windows.EqualSid(user.User.Sid, member), User: user.User.Sid.String()}
 	holds, err := holdsGroup(tok, admins)
 	if err != nil {
 		return Identity{}, fmt.Errorf("the client's token: %w", err)
