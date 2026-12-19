@@ -623,10 +623,7 @@ func (sc *scanState) judge(tfd, pid, tid int, start uint64, who string) (string,
 		// Gid values are in the two sets together (see rootThreadOK),
 		// whatever its user namespace; no subset is accepted and the
 		// "(sd-pam)" exemption does not apply (chosen; not in the spec).
-		if !sc.rootThreadOK(st) {
-			// Name the first gid that is outside the member's set, as for
-			// any thread.
-			_, gid := sc.compare(st, true)
+		if ok, gid := sc.rootThreadOK(st); !ok {
 			d := named()
 			if gid != "" {
 				d += " gid " + gid
@@ -757,18 +754,34 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 // The Gid values are free within the union because su ("su -" to root) calls
 // initgroups for the target before it forks its waiting parent, and only the
 // child changes the gids: the parent holds the member's primary gid in all
-// four Gid fields and root's groups (chosen; not in the spec).
-func (sc *scanState) rootThreadOK(st Status) bool {
+// four Gid fields and root's groups (chosen; not in the spec). When it
+// refuses, it names the gid at fault, if there is one.
+func (sc *scanState) rootThreadOK(st Status) (bool, string) {
 	for _, v := range st.Gids {
 		if !sc.want[v] && !sc.rootWant[v] {
-			return false
+			return false, strconv.FormatUint(uint64(v), 10)
 		}
 	}
 	groups := map[uint32]bool{}
 	for _, v := range st.Groups {
 		groups[v] = true
 	}
-	return sameSet(groups, sc.want) || sameSet(groups, sc.rootWant)
+	if sameSet(groups, sc.want) || sameSet(groups, sc.rootWant) {
+		return true, ""
+	}
+	// The smallest group held that is in neither set; none when every
+	// group held is in one of them (a mix, or a set short of a group), as
+	// no single gid is then the one at fault.
+	var outside []uint32
+	for v := range groups {
+		if !sc.want[v] && !sc.rootWant[v] {
+			outside = append(outside, v)
+		}
+	}
+	if len(outside) == 0 {
+		return false, ""
+	}
+	return false, strconv.FormatUint(uint64(slices.Min(outside)), 10)
 }
 
 func gidSet(l [4]uint32) map[uint32]bool {

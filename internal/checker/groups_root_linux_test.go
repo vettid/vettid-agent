@@ -465,28 +465,6 @@ func TestRootGroupsSudoSuPkexecAreNotDifferent(t *testing.T) {
 	t.Logf("scanned clean with:\n%s", memberStatuses(m.uid))
 }
 
-// sweepStaleTestFolders removes the folders "vettid-test-*" beside dir (the
-// names rootTempBase gives) that are root's and older than an hour: what a
-// killed run left, a setuid helper in it included. Nothing else is touched.
-func sweepStaleTestFolders(dir string) {
-	base := filepath.Dir(dir)
-	ents, err := os.ReadDir(base)
-	if err != nil {
-		return
-	}
-	for _, e := range ents {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "vettid-test-") || filepath.Join(base, e.Name()) == dir {
-			continue
-		}
-		var st unix.Stat_t
-		p := filepath.Join(base, e.Name())
-		if unix.Lstat(p, &st) != nil || st.Uid != 0 || st.Mode&unix.S_IFMT != unix.S_IFDIR || time.Since(time.Unix(st.Mtim.Sec, st.Mtim.Nsec)) < time.Hour {
-			continue
-		}
-		_ = os.RemoveAll(p)
-	}
-}
-
 // setuidHelper installs the test binary as a setuid-root helper under a
 // root-only folder, owned by root with the account's group and closed to
 // everyone else, and checks that it refuses to run without its variable.
@@ -495,8 +473,10 @@ func setuidHelper(t *testing.T, m groupsMember) string {
 	// Under a folder that is root's and closed to others, owned by root with
 	// the account's group, so only root and the account's group can run it.
 	dir := rootTempBase(t)
+	// Removed with the test's own cleanup. What a killed run leaves is
+	// closed to all but the account's group, and the helper only stops itself
+	// or exits before it reads a flag (see the init above).
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sweepStaleTestFolders(dir)
 	var fs unix.Statfs_t
 	if err := unix.Statfs(dir, &fs); err != nil {
 		t.Fatal(err)

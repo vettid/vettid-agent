@@ -683,6 +683,39 @@ func TestScanRootUidThreads(t *testing.T) {
 	}
 }
 
+// A root-uid thread that is refused names the gid at fault by the rule that
+// refused it: a Gid field or a group outside both sets, never a gid of root's
+// set that the rule allows; and no gid when every gid is in one of the sets.
+func TestScanRootUidThreadDetail(t *testing.T) {
+	db := func(uid uint32) (uint32, []uint32, error) {
+		if uid == 0 {
+			return 0, []uint32{0, 5}, nil
+		}
+		return 1000, []uint32{1000, 4, 27}, nil
+	}
+	root := func(gid, groups string) string {
+		s := strings.Replace(statusText("a", 1, 7, 7), "Uid:\t7\t7\t7\t7", "Uid:\t1000\t0\t0\t0", 1)
+		s = strings.Replace(s, "Gid:\t7\t7\t7\t7", "Gid:\t"+gid, 1)
+		return strings.Replace(s, "Groups:\t\n", "Groups:\t"+groups+"\n", 1)
+	}
+	for name, c := range map[string]struct {
+		status, want string
+	}{
+		"a foreign gid in the real Gid field only":      {root("999\t1000\t1000\t1000", "1000 4 27"), "pid 10 (a) gid 999"},
+		"a foreign gid in the effective Gid field only": {root("1000\t999\t1000\t1000", "1000 4 27"), "pid 10 (a) gid 999"},
+		"root's gid in the Gid fields, a foreign group": {root("0\t0\t0\t0", "0 5 99"), "pid 10 (a) gid 99"},
+		"a mix of the two sets names no gid":            {root("0\t0\t0\t0", "0 5 4"), "pid 10 (a)"},
+		"a set short of a group names no gid":           {root("0\t0\t0\t0", "0"), "pid 10 (a)"},
+	} {
+		f := newFakeProc(t)
+		f.proc(10, c.status)
+		code, detail := f.scanDetail(db, nil)
+		if code != CodeGroupsDiffer || detail != c.want {
+			t.Errorf("%s: %q (%s), want %q (%s)", name, code, detail, CodeGroupsDiffer, c.want)
+		}
+	}
+}
+
 func TestSafeDetail(t *testing.T) {
 	for in, want := range map[string]string{
 		"pid 7 (sleep)":          "pid 7 (sleep)",
