@@ -91,6 +91,9 @@ func plainName(n string) bool {
 	return n != "" && n != "." && n != ".." && !strings.ContainsAny(n, "/\x00")
 }
 
+// Check implements Folder.
+func (f *osFolder) Check() error { return f.stillThere() }
+
 // stillThere says the folder's path still names the folder that is open.
 func (f *osFolder) stillThere() error {
 	var st unix.Stat_t

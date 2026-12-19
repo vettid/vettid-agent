@@ -364,6 +364,18 @@ func TestScanRules(t *testing.T) {
 			t.Error(Describe(v, r))
 		}
 	})
+	t.Run("a folder that is not what it was after the reads is undecided", func(t *testing.T) {
+		m := newMem().put(etc, "a.rules", presence)
+		m.dirs[usr] = map[string]memFile{} // no .rules name at all
+		m.checkErr[usr] = ErrAbsent
+		if v, r := run(m); v != Undecided || r != ReasonGone {
+			t.Error(Describe(v, r))
+		}
+		m.checkErr[usr] = ErrSymlink
+		if v, r := run(m); v != Undecided || r != ReasonSymlink {
+			t.Error(Describe(v, r))
+		}
+	})
 	t.Run("too many files", func(t *testing.T) {
 		m := newMem()
 		for i := 0; i <= MaxFiles; i++ {

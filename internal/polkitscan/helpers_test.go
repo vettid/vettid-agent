@@ -12,12 +12,13 @@ type memFile struct {
 
 // memSource is a Source in memory: dirs[dir][name].
 type memSource struct {
-	dirs   map[string]map[string]memFile
-	dirErr map[string]error
+	dirs     map[string]map[string]memFile
+	dirErr   map[string]error
+	checkErr map[string]error // what Check says of a folder, after its files are read
 }
 
 func newMem() *memSource {
-	return &memSource{dirs: map[string]map[string]memFile{}, dirErr: map[string]error{}}
+	return &memSource{dirs: map[string]map[string]memFile{}, dirErr: map[string]error{}, checkErr: map[string]error{}}
 }
 
 func (m *memSource) put(dir, name, text string) *memSource {
@@ -61,6 +62,8 @@ func (f memFolder) Names() ([]string, error) {
 }
 
 func (f memFolder) Close() error { return nil }
+
+func (f memFolder) Check() error { return f.m.checkErr[f.dir] }
 
 func (f memFolder) ReadFile(name string, max int) ([]byte, error) {
 	fl, ok := f.m.dirs[f.dir][name]

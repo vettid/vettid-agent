@@ -236,6 +236,19 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 		}
 		note(v, r)
 	}
+	// every folder, those without a .rules name too, must still be what its
+	// path names: one swapped since the listing is not what polkitd reads
+	for _, f := range folders {
+		switch err := f.Check(); {
+		case err == nil:
+		case isErr(err, ErrSymlink):
+			note(Undecided, ReasonSymlink)
+		case isErr(err, ErrAbsent):
+			note(Undecided, ReasonGone)
+		default:
+			note(Undecided, ReasonRead)
+		}
+	}
 	if worst == None && listed != "" {
 		return None, listed
 	}

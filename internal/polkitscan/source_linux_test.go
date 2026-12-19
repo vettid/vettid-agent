@@ -458,3 +458,96 @@ func (f *swapFolder) Names() ([]string, error) {
 	}
 	return names, err
 }
+
+// A folder swapped after its listing is undecided even if it held no .rules
+// name, and even if the swap is after the last file was read.
+func TestOSSourceFolderSwappedAfterReads(t *testing.T) {
+	absence := rule(`if (!subject.isInGroup("g")) return polkit.Result.YES;`)
+	presence := rule(`if (subject.isInGroup("g")) return polkit.Result.YES;`)
+	// swap runs when the folder at dir is listed (after=false), or when its
+	// last file was read (after=true: the first Check of the scan is after all reads)
+	run := func(t *testing.T, files bool, swap func(root string), after bool) (Verdict, Reason) {
+		root := t.TempDir()
+		if err := os.MkdirAll(root+etc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if files {
+			writeFile(t, root+etc+"/10-a.rules", presence)
+		}
+		writeFile(t, root+"/other/10-a.rules", absence)
+		src := hookSource{root: root, swap: swap, after: after}
+		return ScanRules(src, DefaultDirs(root))
+	}
+	moveAside := func(root string) {
+		if err := os.Rename(root+etc, root+"/moved"); err != nil {
+			panic(err)
+		}
+	}
+	other := func(root string) {
+		moveAside(root)
+		if err := os.Rename(root+"/other", root+etc); err != nil {
+			panic(err)
+		}
+	}
+	link := func(root string) {
+		moveAside(root)
+		if err := os.Symlink(root+"/other", root+etc); err != nil {
+			panic(err)
+		}
+	}
+	for name, c := range map[string]struct {
+		swap  func(string)
+		files bool
+		after bool
+		want  Reason
+	}{
+		"empty folder, replaced by another": {other, false, false, ReasonGone},
+		"empty folder, replaced by a link":  {link, false, false, ReasonSymlink},
+		"after the last read, another":      {other, true, true, ReasonGone},
+		"after the last read, a link":       {link, true, true, ReasonSymlink},
+		"empty, after the (no) reads, link": {link, false, true, ReasonSymlink},
+	} {
+		if v, r := run(t, c.files, c.swap, c.after); v != Undecided || r != c.want {
+			t.Errorf("%s: %s, want undecided (%s)", name, Describe(v, r), c.want)
+		}
+	}
+	if v, r := run(t, true, func(string) {}, true); v != None {
+		t.Errorf("no swap: %s", Describe(v, r))
+	}
+}
+
+// hookSource runs swap on the /etc folder once its listing is done (or, with
+// after, once the scan first calls Check on it, which is after every read).
+type hookSource struct {
+	root  string
+	swap  func(root string)
+	after bool
+}
+
+func (s hookSource) OpenDir(dir string) (Folder, error) {
+	fol, err := OSSource{}.OpenDir(dir)
+	if err != nil || dir != s.root+etc {
+		return fol, err
+	}
+	return &hookFolder{Folder: fol, s: s}, nil
+}
+
+type hookFolder struct {
+	Folder
+	s hookSource
+}
+
+func (f *hookFolder) Names() ([]string, error) {
+	names, err := f.Folder.Names()
+	if !f.s.after {
+		f.s.swap(f.s.root)
+	}
+	return names, err
+}
+
+func (f *hookFolder) Check() error {
+	if f.s.after {
+		f.s.swap(f.s.root)
+	}
+	return f.Folder.Check()
+}

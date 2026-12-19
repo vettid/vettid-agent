@@ -23,10 +23,11 @@ type Source interface {
 
 // Folder is one opened folder: the names are listed from it and the files
 // read from it, so a folder replaced after the listing is not read in its
-// place. The folder must also still be what its path names when a file is
-// read, else the answer is ErrSymlink (it became a link) or ErrAbsent (it is
-// gone or is another folder), because polkitd, reading by path, would not
-// see what was listed.
+// place. The folder must also still be what its path names before each file
+// is read and, for every folder, once after the last file is read (Check),
+// else the answer is ErrSymlink (it became a link) or ErrAbsent (it is gone
+// or is another folder), because polkitd, reading by path, would not see
+// what was listed. A change after that last check is a change after the scan.
 type Folder interface {
 	// Names lists the names: ErrTooLarge if there are more than MaxDirEntries.
 	Names() ([]string, error)
@@ -37,6 +38,9 @@ type Folder interface {
 	// itself and meets the same test; any other link (absolute, leaving the
 	// folder, to a link, dangling) is ErrSymlink. The bytes are the target's.
 	ReadFile(name string, max int) ([]byte, error)
+	// Check says the folder's path still names this folder: ErrSymlink if it
+	// became a link, ErrAbsent if it is gone or is another folder.
+	Check() error
 	Close() error
 }
 
