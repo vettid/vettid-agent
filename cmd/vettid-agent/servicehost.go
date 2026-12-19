@@ -188,9 +188,11 @@ type serviceHost struct {
 	runSessionFn func(context.Context, session) error
 	// dropLinkHook, when set, is called by dropLink before it takes the
 	// host's lock, and linkDownHook by a link's watcher once its vault
-	// connection has stopped, before it closes the link (tests).
-	dropLinkHook func(*hostLink)
-	linkDownHook func(*hostLink)
+	// connection has stopped, before it closes the link, and
+	// linkDroppedHook once that close has returned (tests).
+	dropLinkHook    func(*hostLink)
+	linkDownHook    func(*hostLink)
+	linkDroppedHook func(*hostLink)
 
 	store *state.Store
 
@@ -718,6 +720,9 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 				h.linkDownHook(hl)
 			}
 			h.dropLink(hl, true)
+			if h.linkDroppedHook != nil {
+				h.linkDroppedHook(hl)
+			}
 		case <-hl.closed:
 		}
 	}()

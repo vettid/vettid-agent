@@ -423,7 +423,7 @@ func TestDecodeValue(t *testing.T) {
 // handed on. One never approved stays pending, then lapses as any
 // request does.
 // runPendingText is TextRunPending, word for word.
-const runPendingText = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own, even if this session has ended: check its result with leash.check_status. If the connector's service stops first, the run does not start."
+const runPendingText = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own, even if this session has ended: check its result with leash.check_status. If the connector's service stops first, or a pair or forget is made, or the connection to your vault ends, the run does not start."
 
 func TestRunReferredValueZeroedOnArrival(t *testing.T) {
 	// valueBuf runs on the request's goroutine.
