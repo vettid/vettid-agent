@@ -80,6 +80,9 @@ type Config struct {
 	Wall   func() time.Time // only for tmp/'s cleanup by ctime (§1, "Clocks")
 	Inputs Inputs
 	Asker  Asker
+	// Groups is the scan of the groups the member holds; nil is
+	// NoGroupScan, which holds every clear answer.
+	Groups GroupScan
 	Polkit PolkitStart
 	Budget int64
 	// DigestBound is the whole digest's time (1 second by default).
@@ -101,6 +104,9 @@ func (c *Config) defaults() {
 	}
 	if c.Asker == nil {
 		c.Asker = NoBusAsker{}
+	}
+	if c.Groups == nil {
+		c.Groups = NoGroupScan{}
 	}
 	if c.Polkit == nil {
 		c.Polkit = UnknownPolkit{}
@@ -248,6 +254,24 @@ func Run(c Config) {
 			break
 		}
 	}
+	// The scan of the groups the member holds (AGENT-LINUX-RUNTIME §11.5)
+	// decides a clear answer: a process that holds other groups than the
+	// database gives, or anything the scan can't be sure of, makes it not
+	// checked, with the scan's own code. An admin answer stays admin (it
+	// says more than was asked: chosen; the note says every answer, §11.4)
+	// and another not-checked answer keeps its own codes.
+	if ans.Result == ResultClear {
+		if left := deadline - p.now(); p.clockErr != nil {
+			ans = notChecked(CodeNoClock)
+		} else if left > 0 {
+			sctx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
+			code := c.Groups.Scan(sctx, uid)
+			cancel()
+			if code != "" {
+				ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit}
+			}
+		}
+	}
 	// The last check before answering: a pass past its deadline publishes
 	// nothing but not checked, whatever the answers were.
 	if ans.Result != ResultNotChecked {
@@ -256,13 +280,6 @@ func Run(c Config) {
 		} else if now > deadline {
 			ans = notChecked(CodeLate)
 		}
-	}
-	// Held until the groups scan lands (AGENT-LINUX-RUNTIME §11.5 gives the
-	// checker a scan of the groups the member holds; none is made yet), no
-	// answer is clear: it would say more than was checked (chosen; not in
-	// the spec).
-	if ans.Result == ResultClear {
-		ans = Answer{Result: ResultNotChecked, NotChecked: []string{CodeGroupsUnchecked}, Polkit: ans.Polkit}
 	}
 	p.answer(ids, ans, uid, boot, canAnswer)
 	if p.haveRes {

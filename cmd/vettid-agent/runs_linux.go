@@ -238,7 +238,7 @@ func (lr *linuxRuns) notCheckedText() string {
 // hidden-path check's ("hidden:...", AGENT-LINUX-CHECKER §8: a retry in a
 // minute would change nothing, the next helper is fresh), and which one
 // counts for the text. The build's own holds are not (no_bus, and
-// groups_unchecked until the checker scans the groups): they wait like any
+// groups_unchecked, a pass built without the scan of the groups): they wait like any
 // other check that could not be completed, and say it is not available.
 func checkerFailure(reasons []string) (string, bool) {
 	if len(reasons) == 0 {

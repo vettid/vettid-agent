@@ -55,3 +55,23 @@ const (
 type StatePolkit interface {
 	IdentityState() (pid int, start int64, st IdentityState)
 }
+
+// GroupScan is the scan of the groups the member holds (AGENT-LINUX-RUNTIME
+// §11.4 "Groups" and §11.5): every process of the member's, its held groups
+// against the group database's. The pass runs it after a clear answer and
+// before that answer is written.
+//
+// Scan gives "" when every process holds what the database gives, and
+// otherwise the code that says what could not be confirmed. ctx ends with
+// the pass's budget.
+type GroupScan interface {
+	Scan(ctx context.Context, uid uint32) (code string)
+}
+
+// NoGroupScan is the pass with no scan wired in: it confirms nothing, so a
+// clear answer is held with CodeGroupsUnchecked. It is the default of Config,
+// so that no clear answer is given by a pass that was not given a scan.
+type NoGroupScan struct{}
+
+// Scan confirms nothing.
+func (NoGroupScan) Scan(context.Context, uint32) string { return CodeGroupsUnchecked }

@@ -371,7 +371,7 @@ func TestRootPassTiming(t *testing.T) {
 	var ds []time.Duration
 	for i := 0; i < 20; i++ {
 		d, r := run()
-		if !clearHeld(r) {
+		if !isClear(r) {
 			t.Fatalf("pass %d: %+v", i, r)
 		}
 		ds = append(ds, d)
@@ -705,10 +705,10 @@ func TestRootAskSeatSession(t *testing.T) {
 	}
 }
 
-// clearHeld says the pass's result is what a clear answer is until the groups
-// scan lands: not checked, with that one code.
-func clearHeld(r checker.Result) bool {
-	return r.Result == checker.ResultNotChecked && slices.Equal(r.NotChecked, []string{checker.CodeGroupsUnchecked}) && len(r.Reasons) == 0
+// isClear says the pass's result is clear (the scan of the groups the
+// member holds finds nothing in these tests, groupsClean).
+func isClear(r checker.Result) bool {
+	return r.Result == checker.ResultClear && len(r.NotChecked) == 0 && len(r.Reasons) == 0
 }
 
 type countAsker struct {
@@ -748,7 +748,7 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 	n, r := run(nil)
 	t.Logf("warm-up: %d asks %+v", n, r)
 	time.Sleep(2100 * time.Millisecond)
-	if n, r := run(nil); n != 1 || !clearHeld(r) {
+	if n, r := run(nil); n != 1 || !isClear(r) {
 		t.Fatalf("without a restart: %d asks, %+v", n, r)
 	}
 	restarted := false
@@ -762,7 +762,7 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 	if n < 2 {
 		t.Errorf("the pass was asked %d time: the restart did not discard the answers", n)
 	}
-	if !clearHeld(r) {
+	if !isClear(r) {
 		t.Errorf("%+v", r)
 	}
 }

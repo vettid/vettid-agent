@@ -714,3 +714,58 @@ func TestClearIsHeldForThePolicyCheck(t *testing.T) {
 		t.Errorf("%+v", out)
 	}
 }
+
+type clearAsker struct{}
+
+func (clearAsker) Ask(context.Context, uint32) checker.Answer {
+	return checker.Answer{Result: checker.ResultClear, Polkit: "124"}
+}
+
+type scanResult string
+
+func (s scanResult) Scan(context.Context, uint32) string { return string(s) }
+
+// With the checker's hold lifted (a pass with a scan of the groups the
+// member holds), a clear pass is clear at the checker and the helper reads it
+// as clear; the production helper still refuses it, through
+// external:policycheck, until the policy-check oneshot lands (AGENT-LINUX-
+// CHECKER §3.2). A pass whose scan finds a difference is not checked with
+// the scan's own code, which the helper carries through.
+func TestAClearPassIsClearAtTheCheckerAndStillHeldAtTheHelper(t *testing.T) {
+	e := newCenv(t)
+	e.client.wait = 20 * time.Second
+	e.client.member = 1001
+	polk := filepath.Join(e.root, "polk")
+	if err := os.MkdirAll(polk, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pass := func(scan checker.GroupScan) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			checker.Run(checker.Config{
+				Chain: e.client.chain, Member: func() (uint32, error) { return 1001, nil },
+				Boot:   func() (string, error) { return testBoot, nil },
+				Inputs: checker.InputsUnder(polk), Asker: clearAsker{}, Groups: scan,
+			})
+		}()
+		t.Cleanup(func() { <-done })
+	}
+	pass(scanResult(""))
+	if r := e.client.External(context.Background()); codes(r) != "" {
+		t.Fatalf("the checker's clear pass, read by the helper: %+v", r)
+	}
+	pass(scanResult(""))
+	r := holdPolicyCheck(e.client.External)(context.Background())
+	if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || len(r.Admin) != 0 {
+		t.Errorf("the production helper: %+v", r)
+	}
+	out := admincheck.Merge(AdminResult{Result: AdminClear}, r)
+	if out.Result != AdminNotChecked || !slices.Equal(out.Reasons, []string{"external:policycheck"}) {
+		t.Errorf("%+v", out)
+	}
+	pass(scanResult(checker.CodeGroupsDiffer))
+	if r := holdPolicyCheck(e.client.External)(context.Background()); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
+		t.Errorf("a pass whose scan found a difference: %+v", r)
+	}
+}

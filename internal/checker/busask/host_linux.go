@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/user"
 	"sort"
 	"strconv"
 	"strings"
@@ -223,29 +222,7 @@ func (h *SysHost) groups(uid uint32) (uint32, []uint32, error) {
 	if h.Groups != nil {
 		return h.Groups(uid)
 	}
-	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	if err != nil {
-		return 0, nil, err
-	}
-	gid, err := strconv.ParseUint(u.Gid, 10, 32)
-	if err != nil {
-		return 0, nil, err
-	}
-	ids, err := u.GroupIds()
-	if err != nil {
-		return 0, nil, err
-	}
-	out := []uint32{uint32(gid)}
-	for _, s := range ids {
-		g, err := strconv.ParseUint(s, 10, 32)
-		if err != nil {
-			return 0, nil, err
-		}
-		if uint32(g) != uint32(gid) {
-			out = append(out, uint32(g))
-		}
-	}
-	return uint32(gid), out, nil
+	return checker.DatabaseGroups(uid)
 }
 
 type childWaiter struct {

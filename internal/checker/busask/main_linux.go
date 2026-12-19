@@ -38,6 +38,7 @@ func Main(name string, stderr io.Writer) int {
 		Member: member,
 		Inputs: checker.DefaultInputs(),
 		Asker:  asker,
+		Groups: checker.NewProcGroups(),
 		Polkit: asker,
 	})
 	return 0

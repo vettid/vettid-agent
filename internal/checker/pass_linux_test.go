@@ -1113,11 +1113,12 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 		t.Errorf("the asker was given %v", left)
 	}
 	// An answer at the deadline itself is still in time.
+	e.cfg.Groups = cleanScan{}
 	e.cfg.Asker = askerFunc2(func(ctx context.Context) Answer { e.clock.ns += DefaultBudget; return Answer{Result: ResultClear} })
 	id = e.request()
 	Run(e.cfg)
-	if r, _ := e.result(id); r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsUnchecked}) {
-		t.Errorf("at the deadline (in time; held for the groups scan): %+v", r)
+	if r, _ := e.result(id); r.Result != ResultClear {
+		t.Errorf("at the deadline (in time): %+v", r)
 	}
 	// No budget left to ask in: the asker is not called.
 	e.cfg.Budget = 1
@@ -1132,21 +1133,66 @@ func TestAnswerPastTheBudgetIsNotChecked(t *testing.T) {
 	}
 }
 
-// Until the groups scan lands, a clear answer of the asker is not clear: it is
-// not checked, with its own code; an admin answer stays admin, and another
-// not-checked answer keeps its own codes.
-func TestClearIsHeldForTheGroupsScan(t *testing.T) {
+// cleanScan is a scan that finds every process holding what it should; it
+// counts its calls.
+type cleanScan struct{ calls *int }
+
+func (c cleanScan) Scan(context.Context, uint32) string {
+	if c.calls != nil {
+		*c.calls++
+	}
+	return ""
+}
+
+// scanFunc is a scan of a function.
+type scanFunc func(ctx context.Context, uid uint32) string
+
+func (f scanFunc) Scan(ctx context.Context, uid uint32) string { return f(ctx, uid) }
+
+// A pass with no scan wired in never answers clear: it is not checked with
+// CodeGroupsUnchecked (AGENT-LINUX-CHECKER §3.2).
+func TestNoScanHoldsAClearAnswer(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear, Polkit: "124"} })
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsUnchecked}) || r.Polkit != "124" {
+		t.Errorf("%+v", r)
+	}
+}
+
+// With the scan finding nothing, a clear answer is clear; with the scan
+// finding something, it is not checked with the scan's own code, and the
+// polkit version is kept. An admin answer stays admin and another
+// not-checked answer keeps its own codes, and neither asks the scan.
+func TestGroupsScanDecidesAClearAnswer(t *testing.T) {
 	for name, c := range map[string]struct {
-		in   Answer
-		want Result
+		in    Answer
+		scan  string
+		want  Result
+		calls int
 	}{
-		"clear":       {Answer{Result: ResultClear, Polkit: "124"}, Result{Result: ResultNotChecked, NotChecked: []string{CodeGroupsUnchecked}, Polkit: "124"}},
-		"admin":       {Answer{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}, Polkit: "124"}, Result{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}, Polkit: "124"}},
-		"not checked": {Answer{Result: ResultNotChecked, NotChecked: []string{CodeBus}}, Result{Result: ResultNotChecked, NotChecked: []string{CodeBus}}},
+		"clear and clean": {Answer{Result: ResultClear, Polkit: "124"}, "", Result{Result: ResultClear, Polkit: "124"}, 1},
+		"clear, a process differs": {Answer{Result: ResultClear, Polkit: "124"}, CodeGroupsDiffer,
+			Result{Result: ResultNotChecked, NotChecked: []string{CodeGroupsDiffer}, Polkit: "124"}, 1},
+		"clear, /proc not scanned": {Answer{Result: ResultClear, Polkit: "124"}, CodeGroupsProc,
+			Result{Result: ResultNotChecked, NotChecked: []string{CodeGroupsProc}, Polkit: "124"}, 1},
+		"clear, no database": {Answer{Result: ResultClear, Polkit: "124"}, CodeGroupsDB,
+			Result{Result: ResultNotChecked, NotChecked: []string{CodeGroupsDB}, Polkit: "124"}, 1},
+		"admin": {Answer{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}, Polkit: "124"}, CodeGroupsDiffer,
+			Result{Result: ResultAdmin, Reasons: []string{"polkit_grant:x"}, Polkit: "124"}, 0},
+		"not checked": {Answer{Result: ResultNotChecked, NotChecked: []string{CodeBus}}, CodeGroupsDiffer,
+			Result{Result: ResultNotChecked, NotChecked: []string{CodeBus}}, 0},
 	} {
 		e := newEnv(t)
 		e.rule("50-a.rules", "A")
 		e.settle()
+		calls := 0
+		var gotUID uint32
+		e.cfg.Groups = scanFunc(func(_ context.Context, uid uint32) string { calls++; gotUID = uid; return c.scan })
 		e.cfg.Asker = askerFunc2(func(context.Context) Answer { return c.in })
 		id := e.request()
 		Run(e.cfg)
@@ -1155,6 +1201,61 @@ func TestClearIsHeldForTheGroupsScan(t *testing.T) {
 			!slices.Equal(r.NotChecked, c.want.NotChecked) || r.Polkit != c.want.Polkit {
 			t.Errorf("%s: %+v", name, r)
 		}
+		if calls != c.calls || (calls > 0 && gotUID != 1001) {
+			t.Errorf("%s: the scan was asked %d times, for uid %d", name, calls, gotUID)
+		}
+	}
+}
+
+// The scan is given what is left of the pass's budget, as a context
+// deadline; and with none left it is not asked and the pass is late.
+func TestGroupsScanGetsTheRestOfTheBudget(t *testing.T) {
+	e := newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	var left time.Duration
+	e.cfg.Groups = scanFunc(func(ctx context.Context, _ uint32) string {
+		d, ok := ctx.Deadline()
+		if !ok {
+			t.Error("no deadline")
+		}
+		left = time.Until(d)
+		return ""
+	})
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear} })
+	id := e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultClear {
+		t.Errorf("%+v", r)
+	}
+	if left <= 0 || left > time.Duration(DefaultBudget) {
+		t.Errorf("the scan was given %v", left)
+	}
+
+	// The asker uses the whole budget: the scan is not asked, and the pass
+	// is not clear.
+	e = newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	calls := 0
+	e.cfg.Groups = cleanScan{&calls}
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { e.clock.ns += DefaultBudget + 1; return Answer{Result: ResultClear} })
+	id = e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultNotChecked || calls != 0 {
+		t.Errorf("%d calls: %+v", calls, r)
+	}
+
+	// A scan that runs past the budget: the pass is late, never clear.
+	e = newEnv(t)
+	e.rule("50-a.rules", "A")
+	e.settle()
+	e.cfg.Groups = scanFunc(func(context.Context, uint32) string { e.clock.ns += DefaultBudget; return "" })
+	e.cfg.Asker = askerFunc2(func(context.Context) Answer { e.clock.ns += 1; return Answer{Result: ResultClear} })
+	id = e.request()
+	Run(e.cfg)
+	if r, _ := e.result(id); r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeLate}) {
+		t.Errorf("%+v", r)
 	}
 }
 
@@ -1177,30 +1278,34 @@ func (f *statePolkit) IdentityState() (int, int64, IdentityState) {
 
 // A polkitd identity that can't be read is not the same polkitd twice: a
 // clear answer is not given. A proven "no polkit route" is no identity by
-// design, and says nothing against a clear answer. (The groups hold is
-// lifted in these tests by an asker that answers admin or by looking at the
-// code that holds.)
+// design, and says nothing against a clear answer. (The groups scan is clean in
+// these tests.)
 func TestUnreadableIdentityIsNotChecked(t *testing.T) {
 	known := func(int) (int, int64, IdentityState) { return 7, 5, IdentityKnown }
 	for name, c := range map[string]struct {
 		reads func(int) (int, int64, IdentityState)
 		want  string // the code of a clear answer
 	}{
-		"known twice": {known, CodeGroupsUnchecked},
+		"known twice": {known, ""},
 		"unreadable twice": {func(int) (int, int64, IdentityState) { return 0, 0, IdentityUnreadable },
 			CodePolkitIdentity},
 		"no route twice": {func(int) (int, int64, IdentityState) { return 0, 0, IdentityNoRoute },
-			CodeGroupsUnchecked},
+			""},
 	} {
 		e := newEnv(t)
 		e.rule("50-a.rules", "A")
 		e.settle()
 		e.cfg.Polkit = &statePolkit{reads: c.reads}
+		e.cfg.Groups = cleanScan{}
 		e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear, Polkit: "124"} })
 		id := e.request()
 		Run(e.cfg)
 		r, ok := e.result(id)
-		if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{c.want}) || r.Polkit != "124" {
+		if c.want == "" {
+			if !ok || r.Result != ResultClear || r.Polkit != "124" {
+				t.Errorf("%s: %+v", name, r)
+			}
+		} else if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{c.want}) || r.Polkit != "124" {
 			t.Errorf("%s: %+v", name, r)
 		}
 	}

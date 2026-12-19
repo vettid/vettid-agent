@@ -82,9 +82,16 @@ const (
 	CodeBudget         = "checker:budget"          // the pass's time ended during the questions
 	CodePolkitRoute    = "checker:polkit_route"    // whether a polkit route exists could not be told
 	CodePolkitIdentity = "checker:polkit_identity" // polkitd's identity could not be read, before or after the questions
-	// CodeGroupsUnchecked holds every answer that would be clear until the
-	// held-groups scan of AGENT-LINUX-RUNTIME §11.5 lands in the checker.
+	// CodeGroupsUnchecked is a pass that has no scan of the groups the
+	// member holds (AGENT-LINUX-RUNTIME §11.5) wired in: no answer is clear
+	// without one. The production checker wires one in.
 	CodeGroupsUnchecked = "checker:groups_unchecked"
+	// The scan's own codes (chosen; not in the spec, §7 of the checker's
+	// note leaves the codes to the code PR). None carries a name, a pid or
+	// a path.
+	CodeGroupsDiffer = "checker:groups_differ" // a process of the member holds groups other than the group database gives
+	CodeGroupsProc   = "checker:groups_proc"   // /proc could not be scanned as §11.4 requires
+	CodeGroupsDB     = "checker:groups_db"     // the member's groups could not be read from the group database
 )
 
 // ReasonGrant is the administrator reason of a polkit grant (§11.4): its
