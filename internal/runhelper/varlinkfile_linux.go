@@ -167,8 +167,9 @@ func ParseVarlinkFile(b []byte) (VarlinkFile, error) {
 
 // BadPath is the first socket path in f that the helper would not accept
 // (not valid UTF-8, not a clean absolute path under /run/systemd or an exempt
-// one, an interface outside the allowed five, no org.varlink.service, a
-// reason that is not one of the two, out of order or twice), or "" when no
+// one, an interface outside the allowed five, an interface twice or more
+// interfaces than the limit, no org.varlink.service, a reason that is not
+// one of the two, a path out of order or twice), or "" when no
 // one path is at fault. Install names it when it refuses a judging.
 func (f VarlinkFile) BadPath() string {
 	prev := ""
@@ -179,7 +180,8 @@ func (f VarlinkFile) BadPath() string {
 		return bad
 	}
 	for i, k := range f.Kept {
-		if check(k.Path) || (i > 0 && k.Path < prev) || !slices.IsSorted(k.Interfaces) || !slices.Contains(k.Interfaces, "org.varlink.service") ||
+		if check(k.Path) || (i > 0 && k.Path < prev) || len(k.Interfaces) > maxVarlinkInterfaces || !slices.IsSorted(k.Interfaces) || !slices.Contains(k.Interfaces, "org.varlink.service") ||
+			len(slices.Compact(slices.Clone(k.Interfaces))) != len(k.Interfaces) ||
 			slices.ContainsFunc(k.Interfaces, func(in string) bool { return !slices.Contains(allowedInterfaces, in) }) {
 			return k.Path
 		}
