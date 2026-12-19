@@ -565,7 +565,18 @@ func TestRootGroupsSuToAnotherAccountIsDiffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { in.Close(); _ = su.Process.Kill(); _, _ = su.Process.Wait() })
-	time.Sleep(2 * time.Second)
+	// su runs as the member's real uid while it asks for the password; type
+	// it once su is there, and a moment later, so a slow host has su asking.
+	for end := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		out, _ := exec.Command("pgrep", "-x", "-U", strconv.FormatUint(uint64(m.uid), 10), "su").Output()
+		if len(out) > 0 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("su did not start:\n%s", memberStatuses(m.uid))
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
 	if _, err := in.Write([]byte("vtg-test-pw\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -585,8 +596,8 @@ func TestRootGroupsSuToAnotherAccountIsDiffer(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	code, detail := m.scanDetail()
-	if code != CodeGroupsDiffer {
-		t.Fatalf("%q (%s), want %s with the su session running:\n%s", code, detail, CodeGroupsDiffer, memberStatuses(m.uid))
+	if code != CodeGroupsDiffer || !strings.Contains(detail, "(su)") {
+		t.Fatalf("%q (%s), want %s naming su with the su session running:\n%s", code, detail, CodeGroupsDiffer, memberStatuses(m.uid))
 	}
 	t.Logf("%s (%s) with:\n%s", code, detail, memberStatuses(m.uid))
 }
