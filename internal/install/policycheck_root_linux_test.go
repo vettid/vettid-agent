@@ -305,7 +305,7 @@ func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
 	}
 	// Each of the probe's checks must have been made (its line is in the
 	// journal), so a probe that silently did less fails here.
-	for _, want := range []string{"ro /run/systemd", "ro /run/polkit-1/rules.d", "ro /run/lock", "ro /run/zz-probe", "rw /run/vettid-policycheck", "rw /etc/vettid-agent"} {
+	for _, want := range []string{"ro /run/systemd", "ro /run/polkit-1/rules.d", "ro /run/lock", "ro /run", "rw /run/vettid-policycheck", "rw /etc/vettid-agent"} {
 		if !strings.Contains(string(logs), "probe: "+want+" ok") {
 			t.Errorf("no %q in the probe's output", want)
 		}
