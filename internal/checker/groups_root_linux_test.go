@@ -275,13 +275,91 @@ func memberStatuses(uid uint32) string {
 				continue
 			}
 			st, err := ParseStatus(b)
-			if err != nil || !st.IsMember(uid) {
+			if err != nil || (st.Uids[0] != uid && st.Uids[1] != uid) {
 				continue
 			}
 			fmt.Fprintf(&out, "pid %s task %s %s: Uid %v Gid %v Groups %v\n", e.Name(), tk.Name(), st.Name, st.Uids, st.Gids, st.Groups)
 		}
 	}
 	return out.String()
+}
+
+// startAsMember runs a command as the account with exactly the groups the
+// database gives (as a login does), its standard input an open pipe that is
+// never written, so a program that waits for a password keeps waiting.
+func (m groupsMember) startAsMember(t *testing.T, name string, args ...string) {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.admin}}}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Dir = "/"
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "TERM=dumb", "HOME=/"}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { in.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+}
+
+// sudo, su and pkexec running for the member, in a terminal (script makes
+// one), are the member's by their real uid with an effective uid of root,
+// and hold the member's own groups: none of them is a false "groups_differ".
+// If one is, the failure prints the processes with their uid, gid and group
+// lines.
+func TestRootGroupsSudoSuPkexecAreNotDifferent(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if real, err := filepath.EvalSymlinks(sleep); err == nil {
+		sleep = real
+	}
+	rule := "/etc/sudoers.d/vtgmem"
+	if err := os.WriteFile(rule, []byte("vtgmem ALL=(root) NOPASSWD: "+sleep+"\n"), 0o440); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(rule) })
+	// An ordinary process of the member's, as a shell in the terminal.
+	m.start(t, m.admin)
+	cmds := [][]string{
+		{"script", "-qec", "sudo true", "/dev/null"},              // waits for the password
+		{"script", "-qec", "sudo " + sleep + " 120", "/dev/null"}, // runs as root, the sudo process stays
+		{"script", "-qec", "su root -c true", "/dev/null"},        // waits for the password
+	}
+	if _, err := exec.LookPath("pkexec"); err == nil {
+		cmds = append(cmds, []string{"script", "-qec", "pkexec true", "/dev/null"})
+	} else {
+		t.Log("no pkexec on this machine: not tried")
+	}
+	for _, c := range cmds {
+		m.startAsMember(t, c[0], c[1:]...)
+	}
+	// Wait for the programs to be there.
+	for _, prog := range []string{"sudo", "su"} {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			out, _ := exec.Command("pgrep", "-x", "-U", strconv.Itoa(int(m.uid)), prog).Output()
+			if len(out) > 0 || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	seen := memberStatuses(m.uid)
+	if !strings.Contains(seen, "sudo:") || !strings.Contains(seen, "su:") {
+		t.Fatalf("the programs did not start:\n%s", seen)
+	}
+	for i := 0; i < 5; i++ {
+		if code, detail := m.scanDetail(); code != "" {
+			t.Fatalf("a false %s (%s) with sudo, su and pkexec running:\n%s", code, detail, memberStatuses(m.uid))
+		}
+	}
+	t.Logf("scanned clean with:\n%s", memberStatuses(m.uid))
 }
 
 func systemctlShow(t *testing.T, prop, unit string) string {

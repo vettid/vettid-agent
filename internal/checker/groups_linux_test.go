@@ -503,8 +503,10 @@ func TestScanUidScope(t *testing.T) {
 		want string
 	}{
 		"all four": {"1000\t1000\t1000\t1000", CodeGroupsDiffer},
-		"real only (a setuid-root program that kept it)":     {"1000\t0\t0\t0", CodeGroupsDiffer},
-		"effective only (sudo, su, pkexec before they drop)": {"0\t1000\t0\t0", CodeGroupsDiffer},
+		"real only, effective root (sudo after it authenticated)": {"1000	0	0	0", ""},
+		"real only, effective another account (setuid to it)":     {"1000	1001	1001	1001", CodeGroupsDiffer},
+		"real only, effective another account, fs the member's":   {"1000	5	0	1000", CodeGroupsDiffer},
+		"effective only (sudo, su, pkexec before they drop)":      {"0\t1000\t0\t0", CodeGroupsDiffer},
 		"saved only":            {"0\t0\t1000\t0", ""},
 		"file-system only":      {"0\t0\t0\t1000", ""},
 		"saved and file-system": {"0\t0\t1000\t1000", ""},

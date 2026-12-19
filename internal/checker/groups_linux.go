@@ -491,12 +491,16 @@ type Status struct {
 	NSpid int
 }
 
-// IsMember says the real or the effective uid is uid: the processes the scan
-// covers. polkit judges a bus caller by its effective uid and a unix-process
-// subject by its /proc uid, so a process that is the member's only by its
-// saved or file-system uid stays out (the lead's decision; §11.4 says all
-// four).
-func (s Status) IsMember(uid uint32) bool { return s.Uids[0] == uid || s.Uids[1] == uid }
+// IsMember says whether the scan covers a process or thread: its effective
+// uid is the member's, or its real uid is the member's and its effective uid
+// is not root's. polkit judges a bus caller by its effective uid and a
+// unix-process subject by its /proc uid. A setuid-root program that kept the
+// member's real uid (sudo after it has authenticated, which also switches to
+// root's groups) is left out; one that is setuid to another account is not
+// (the lead's decision; §11.4 says all four uids).
+func (s Status) IsMember(uid uint32) bool {
+	return s.Uids[1] == uid || (s.Uids[0] == uid && s.Uids[1] != 0)
+}
 
 // AllUids says all four uids are uid.
 func (s Status) AllUids(uid uint32) bool {
