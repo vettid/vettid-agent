@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -347,10 +348,13 @@ func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason)
 	if p.c.RulesSource != nil {
 		src = p.c.RulesSource
 	}
-	// Every rules folder polkit reads, or no subset: a list short of the four
-	// says nothing about the folders left out (chosen; not in the spec).
+	// Every rules folder polkit reads, or no subset: the list must be exactly
+	// the four rules.d folders under one root, in their order; one short, or
+	// one repeated in place of another, says nothing about the folders left
+	// out (chosen; not in the spec).
 	dirs := p.c.Inputs.RulesDirs()
-	if len(dirs) != len(polkitscan.BaseFolders("")) {
+	std := polkitscan.DefaultDirs("")
+	if len(dirs) != len(std) || !strings.HasSuffix(dirs[0], std[0]) || !slices.Equal(dirs, polkitscan.DefaultDirs(strings.TrimSuffix(dirs[0], std[0]))) {
 		return polkitscan.Undecided, polkitscan.ReasonRead
 	}
 	v, r := polkitscan.ScanRules(src, dirs)

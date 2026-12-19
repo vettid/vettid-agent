@@ -115,6 +115,53 @@ func TestPassSubsetNeedsEveryRulesFolder(t *testing.T) {
 	}
 }
 
+// One rules folder in place of another is no None either: the list must be
+// the four folders, each once.
+func TestPassSubsetNeedsTheFourDistinctRulesFolders(t *testing.T) {
+	e, _, _ := subsetEnv(t, plainRule)
+	var first string
+	for i, in := range e.cfg.Inputs.Inputs {
+		if !strings.HasSuffix(in.Label, ".rules.d") {
+			continue
+		}
+		if first == "" {
+			first = in.Path
+			continue
+		}
+		e.cfg.Inputs.Inputs[i].Path = first // a repeat in place of the second
+		break
+	}
+	id := e.request()
+	Run(e.cfg)
+	if r, ok := e.result(id); !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsDiffer}) {
+		t.Errorf("%+v", r)
+	}
+}
+
+// A rule that grants on absence in any of the four folders keeps the exact
+// rule, not only one in the first folder.
+func TestPassSubsetScansEveryRulesFolder(t *testing.T) {
+	for _, base := range []string{"run", "usr/local/share", "usr/share"} {
+		t.Run(base, func(t *testing.T) {
+			e, _, _ := subsetEnv(t, plainRule)
+			p := filepath.Join(e.polk, base, "polkit-1", "rules.d", "60-absence.rules")
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(absenceRule), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			e.settle()
+			e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear} })
+			id := e.request()
+			Run(e.cfg)
+			if r, ok := e.result(id); !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeGroupsDiffer}) {
+				t.Errorf("%+v", r)
+			}
+		})
+	}
+}
+
 func TestPassSubsetIsDifferWhenARuleMightGrantOnAbsence(t *testing.T) {
 	for name, rule := range map[string]string{
 		"found: the absence of a group":      absenceRule,

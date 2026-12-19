@@ -1281,14 +1281,29 @@ func TestRootPassSubsetRuleFollowsThePolkitRules(t *testing.T) {
 		t.Cleanup(func() { _ = os.Remove(dir) })
 	}
 	var rnd [6]byte
-	_, _ = rand.Read(rnd[:])
+	if _, err := rand.Read(rnd[:]); err != nil {
+		t.Fatal(err)
+	}
 	file := filepath.Join(dir, "vettid-test-"+hex.EncodeToString(rnd[:])+".rules")
-	t.Cleanup(func() { _ = os.Remove(file) })
 	// The rule grants only an action that exists nowhere, named per run, so
 	// while it is loaded (or if a killed run leaves it) it grants nothing
 	// real; to the scan it is still a grant on a group's absence.
 	rule := `polkit.addRule(function(action, subject) { if (action.id == "org.vettid.test.never-` + hex.EncodeToString(rnd[:]) + `" && !subject.isInGroup("vtgadm")) { return polkit.Result.YES; } });`
-	if err := os.WriteFile(file, []byte(rule+"\n"), 0o644); err != nil {
+	fh, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Made here, so removed by this test, and a removal that fails is said.
+	t.Cleanup(func() {
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the test's rules file is left: %v", err)
+		}
+	})
+	if _, err := fh.WriteString(rule + "\n"); err != nil {
+		fh.Close()
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(file, 0o644); err != nil {

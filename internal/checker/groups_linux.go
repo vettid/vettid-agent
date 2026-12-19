@@ -146,8 +146,8 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 }
 
 // ScanSubset is Scan with the subset rule when subset is true: a
-// thread of the member's with no uid of root's, in the first user namespace,
-// that holds a strict subset of the database's set (the empty set included)
+// thread of the member's with no uid of root's, in the first user namespace
+// (or whose namespace map can't be read), that holds a strict subset of the database's set (the empty set included)
 // is accepted, as one outside the first user namespace is. Root-uid threads
 // stay exact, extra groups stay "groups_differ", and so do the Gid fields
 // outside the set. The caller sets subset only when the scan of polkit's
@@ -741,9 +741,12 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 		// (§11.4).
 		return true, ""
 	case first && sc.subsetOK && subset(groups, sc.want):
-		// Fewer groups in the first user namespace, with no polkit rule
-		// that grants on a group's absence. Root-uid threads never get
-		// here (judge sends them to rootThreadOK).
+		// Fewer groups in the first user namespace (or a thread whose
+		// namespace map can't be read, which counts as the first), with
+		// no polkit rule that grants on a group's absence: under None any
+		// namespace accepts the same subset, so the fallback opens nothing.
+		// Root-uid threads never get here (judge sends them to
+		// rootThreadOK).
 		return true, ""
 	}
 	// The first group that is in the process and not in the database's set,
