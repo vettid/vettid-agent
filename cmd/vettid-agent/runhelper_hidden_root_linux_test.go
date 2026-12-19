@@ -151,7 +151,8 @@ func (h *hEnv) startedFile() string { return "/run/vtstarted-" + h.name }
 // holdRun starts a run that sleeps for a few seconds, as the connector, and
 // waits until it has started: going in its cgroup, and the helper past
 // telling the connector started. A path that shows through before that ends
-// the run as a refusal, with no exit to tell.
+// the run as a refusal, with no exit to tell. The wait needs the runtest
+// build, whose seam makes the started file.
 func holdRun(t *testing.T, h *hEnv, extra ...string) chan []outcome {
 	t.Helper()
 	_ = os.Remove(h.startedFile())
