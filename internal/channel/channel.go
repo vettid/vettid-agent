@@ -71,6 +71,9 @@ var testOps = map[Op]bool{}
 type Identity struct {
 	// Member: the client's user is the member the pairing is bound to.
 	Member bool
+	// User is the client's token user as a SID string (Windows; empty
+	// elsewhere): what a kept run's answer is bound to.
+	User string
 	// ElevatedAdmin: the client's token has the Administrators group
 	// enabled and is at high integrity or above (System included).
 	ElevatedAdmin bool

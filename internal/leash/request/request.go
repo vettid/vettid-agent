@@ -101,11 +101,12 @@ const (
 	TextWaiting = "Waiting for your approval on your phone. Check again with leash.check_status."
 	// TextRunPending is a pending run's text, in its tool's answer and
 	// in leash.check_status: a run approved after its tool call ended
-	// starts on its own, within the session that asked (A3.8b part 4a);
+	// starts on its own, also once the stub's session has ended, unless
+	// the connector's service stops first (A3.8b part 4);
 	// TextRunStarting is such a run's while its start is not confirmed,
 	// TextRunRunning a started run's that has not ended (chosen; not in
 	// the spec).
-	TextRunPending     = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own: check its result with leash.check_status in this session. If this session ends first, the run does not start."
+	TextRunPending     = "Your vault has not answered this run yet; it may be asking your phone. Once it is approved, the run starts on its own, even if this session has ended: check its result with leash.check_status. If the connector's service stops first, the run does not start."
 	TextRunRunning     = "The run has started and has not finished yet. Check again with leash.check_status."
 	TextRunStarting    = "Your vault answered, and the run is being started. Check again with leash.check_status."
 	TextInFlight       = "Your vault has not answered yet. Check again with leash.check_status."
@@ -237,6 +238,11 @@ type Options struct {
 	// vault_unreachable (silentLocked), or a request's last copy, sent
 	// at sent, ran out with nothing from the vault since.
 	OnUnanswered func(sent time.Time)
+	// RunsApart: a run's leash.check_status answers are given apart, by
+	// the run itself (the service's mcp.Runs, which knows who asked), so
+	// Status says nothing of a run: it answers ErrExpired, as for an id it
+	// does not know (chosen; not in the spec).
+	RunsApart bool
 
 	Wait       time.Duration // a tool call's wait, and the answer deadline (§4.4), before it returns pending or vault_unreachable
 	Attempt    time.Duration // the wait for an answer before a retransmission
@@ -516,6 +522,13 @@ func (c *Client) Use(ctx context.Context, itemID, fieldID string, data []byte) (
 	return c.do(ctx, &entry{op: OpUse, itemID: itemID, fieldID: fieldID, body: body})
 }
 
+// Closed reports whether Close was called (Close zeroes every result
+// kept).
+func (c *Client) Closed() bool { return c.isClosed() }
+
+// RunsApart reports whether the client was made with RunsApart.
+func (c *Client) RunsApart() bool { return c.o.RunsApart }
+
 // isClosed reports whether Close was called.
 func (c *Client) isClosed() bool {
 	c.mu.Lock()
@@ -652,11 +665,12 @@ func (c *Client) unreachableIn(e *entry) *Error {
 // approval window (its exp) has passed it is still pending, but no
 // longer Waiting, with TextApprovalPassed: the vault may still run it
 // and answer under the same id. An id that is not known, whose
-// result was already returned or dropped, gives ErrExpired.
+// result was already returned or dropped, gives ErrExpired; so does a
+// run's with RunsApart.
 func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error) {
 	c.mu.Lock()
 	e := c.entries[requestID]
-	if e == nil || !e.handed {
+	if e == nil || !e.handed || (c.o.RunsApart && e.op == OpRun) {
 		c.mu.Unlock()
 		return nil, ErrExpired
 	}

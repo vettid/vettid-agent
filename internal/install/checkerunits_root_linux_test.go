@@ -1,0 +1,245 @@
+//go:build linux
+
+package install
+
+// The checker's units and tmpfiles.d files written by AddChecker and taken
+// away by RemoveChecker on a real systemd (AGENT-LINUX-CHECKER §2, §9
+// "Uninstall"). They change /etc/systemd/system, /etc/tmpfiles.d and /run,
+// so they run only as root with VETTID_TEST_LINUX_ROOT=1, and only where no
+// checker file is there already.
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// pairingPaths are the six places a pairing's checker leaves files: its two
+// units, their enabling link, a drop-in folder, its tmpfiles.d file and its
+// /run folder.
+func pairingPaths(n string) []string {
+	return []string{
+		UnitDir + "/" + CheckerServiceUnit(n), UnitDir + "/" + CheckerPathUnit(n), UnitDir + "/paths.target.wants/" + CheckerPathUnit(n),
+		UnitDir + "/" + CheckerServiceUnit(n) + ".d", TmpfilesDir + "/" + CheckerTmpfiles(n), "/run/vettid-checker/" + n,
+	}
+}
+
+// rootCheckerTest skips unless this is a computer to change: nothing of
+// the shared files or of the named pairings is there.
+func rootCheckerTest(t *testing.T, names ...string) Host {
+	t.Helper()
+	t.Helper()
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		t.Skip("no systemctl")
+	}
+	paths := []string{"/run/vettid-checker", "/run/vettid-policycheck", TmpfilesDir + "/" + CheckerSharedTmpfiles, TmpfilesDir + "/" + PolicyCheckTmpfiles}
+	for _, n := range names {
+		paths = append(paths, pairingPaths(n)...)
+	}
+	for _, p := range paths {
+		if _, err := os.Lstat(p); err == nil {
+			t.Skip(p + " is there: not a computer to change")
+		}
+	}
+	return Host{}
+}
+
+func systemctl(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("systemctl", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("systemctl %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+// show is one property of a unit.
+func show(t *testing.T, unit, prop string) string {
+	t.Helper()
+	out, err := exec.Command("systemctl", "show", "--value", "-p", prop, "--", unit).Output()
+	if err != nil {
+		t.Fatalf("systemctl show %s: %v", unit, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func wantRootDir(t *testing.T, p string) {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Lstat(p, &st); err != nil {
+		t.Errorf("%s: %v", p, err)
+		return
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != 0 || st.Gid != 0 || st.Mode&0o7777 != 0o700 {
+		t.Errorf("%s: mode %o, owner %d:%d; want a folder, 0700, root's", p, st.Mode, st.Uid, st.Gid)
+	}
+}
+
+func gone(t *testing.T, p string) {
+	t.Helper()
+	if _, err := os.Lstat(p); err == nil {
+		t.Errorf("%s is left", p)
+	}
+}
+
+func cleanupChecker(t *testing.T, h Host, names ...string) {
+	t.Cleanup(func() {
+		for _, n := range names {
+			_ = RemoveChecker(h, n)
+		}
+		_ = exec.Command("systemctl", "daemon-reload").Run()
+	})
+}
+
+// Two pairings: the units load and verify, the path units are enabled and
+// waiting, the folders exist with the right owner and mode, and the folders
+// come back from the tmpfiles.d files as they do at a boot. Uninstalling
+// the first leaves the shared files; uninstalling the last takes them.
+func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
+	h := rootCheckerTest(t, "vtca", "vtcb")
+	cleanupChecker(t, h, "vtca", "vtcb")
+	for _, n := range []string{"vtca", "vtcb"} {
+		if replaced, err := AddChecker(h, n); err != nil || len(replaced) != 0 {
+			t.Fatalf("AddChecker %s: %v, replaced %v", n, err, replaced)
+		}
+	}
+	// The texts verify as systemd reads them (the program replaced by one
+	// that is there).
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		CheckerServiceUnit("vtca"): CheckerServiceText("vtca"), CheckerPathUnit("vtca"): CheckerPathText("vtca"),
+	} {
+		text = strings.ReplaceAll(text, ProgramPath, "/usr/bin/true")
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	vf := []string{"verify", filepath.Join(dir, CheckerServiceUnit("vtca")), filepath.Join(dir, CheckerPathUnit("vtca"))}
+	// verify also loads the machine's other units and may warn about them
+	// (CI's image has removed options in its own); only a line about these
+	// units counts.
+	out, err := exec.Command("systemd-analyze", vf...).CombinedOutput()
+	if err != nil {
+		t.Errorf("systemd-analyze verify: %v\n%s", err, out)
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		if strings.Contains(l, dir) || strings.Contains(l, "vettid-checker-") {
+			t.Errorf("systemd-analyze verify warns about these units: %s", l)
+		}
+	}
+	for _, n := range []string{"vtca", "vtcb"} {
+		for _, u := range []string{CheckerServiceUnit(n), CheckerPathUnit(n)} {
+			if got := show(t, u, "LoadState"); got != "loaded" {
+				t.Errorf("%s: LoadState %s", u, got)
+			}
+		}
+		if cat := systemctl(t, "cat", "--", CheckerPathUnit(n)); !strings.Contains(cat, CheckerPathText(n)) {
+			t.Errorf("systemctl cat of %s:\n%s", CheckerPathUnit(n), cat)
+		}
+		if cat := systemctl(t, "cat", "--", CheckerServiceUnit(n)); !strings.Contains(cat, CheckerServiceText(n)) {
+			t.Errorf("systemctl cat of %s:\n%s", CheckerServiceUnit(n), cat)
+		}
+		if a, e := show(t, CheckerPathUnit(n), "ActiveState"), show(t, CheckerPathUnit(n), "UnitFileState"); a != "active" || e != "enabled" {
+			t.Errorf("%s: %s, %s", CheckerPathUnit(n), a, e)
+		}
+		if show(t, CheckerServiceUnit(n), "Type") != "oneshot" || show(t, CheckerServiceUnit(n), "RemainAfterExit") != "no" {
+			t.Errorf("%s: type", CheckerServiceUnit(n))
+		}
+		b := "/run/vettid-checker/" + n
+		for _, d := range []string{b, b + "/tmp", b + "/req", b + "/res", b + "/state", b + "/state/quarantine"} {
+			wantRootDir(t, d)
+		}
+	}
+	for _, d := range []string{"/run/vettid-checker", "/run/vettid-policycheck", "/run/vettid-policycheck/tmp", "/run/vettid-policycheck/req", "/run/vettid-policycheck/quarantine"} {
+		wantRootDir(t, d)
+	}
+	// As at a boot: the folders gone, the tmpfiles.d files make them.
+	if err := os.RemoveAll("/run/vettid-checker/vtca"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("systemd-tmpfiles", "--create", TmpfilesDir+"/"+CheckerSharedTmpfiles, TmpfilesDir+"/"+CheckerTmpfiles("vtca")).CombinedOutput(); err != nil {
+		t.Fatalf("systemd-tmpfiles: %v\n%s", err, out)
+	}
+	wantRootDir(t, "/run/vettid-checker/vtca/state/quarantine")
+
+	// The first uninstall: its own files go, the other pairing's and the
+	// shared ones stay.
+	if err := RemoveChecker(h, "vtca"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{UnitDir + "/" + CheckerServiceUnit("vtca"), UnitDir + "/" + CheckerPathUnit("vtca"), TmpfilesDir + "/" + CheckerTmpfiles("vtca"),
+		"/run/vettid-checker/vtca", UnitDir + "/paths.target.wants/" + CheckerPathUnit("vtca")} {
+		gone(t, p)
+	}
+	for _, u := range []string{CheckerServiceUnit("vtca"), CheckerPathUnit("vtca")} {
+		if got := show(t, u, "LoadState"); got != "not-found" {
+			t.Errorf("%s after the uninstall: %s", u, got)
+		}
+	}
+	if show(t, CheckerPathUnit("vtcb"), "ActiveState") != "active" {
+		t.Error("the first uninstall stopped a unit that stays")
+	}
+	for _, p := range []string{UnitDir + "/" + CheckerPathUnit("vtcb"), TmpfilesDir + "/" + CheckerTmpfiles("vtcb"),
+		TmpfilesDir + "/" + CheckerSharedTmpfiles, TmpfilesDir + "/" + PolicyCheckTmpfiles} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("the first uninstall removed %s", p)
+		}
+	}
+	wantRootDir(t, "/run/vettid-checker/vtcb/req")
+	wantRootDir(t, "/run/vettid-policycheck/req")
+
+	// The last: the shared ones go too.
+	if err := RemoveChecker(h, "vtcb"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{UnitDir + "/" + CheckerServiceUnit("vtcb"), UnitDir + "/" + CheckerPathUnit("vtcb"), TmpfilesDir + "/" + CheckerTmpfiles("vtcb"),
+		TmpfilesDir + "/" + CheckerSharedTmpfiles, TmpfilesDir + "/" + PolicyCheckTmpfiles,
+		"/run/vettid-checker", "/run/vettid-policycheck", UnitDir + "/paths.target.wants/" + CheckerPathUnit("vtcb")} {
+		gone(t, p)
+	}
+}
+
+// An add that fails partway (the folders, the enabling or the start) leaves
+// files and perhaps a link; the remove after it takes every one of them,
+// and the shared files with it.
+func TestRootCheckerRemoveAfterAPartialAdd(t *testing.T) {
+	h := rootCheckerTest(t, "vtcp")
+	cleanupChecker(t, h, "vtcp")
+	for _, failAt := range []string{"systemd-tmpfiles", "systemctl enable", "systemctl start"} {
+		inj := h
+		inj.Run = func(name string, args ...string) error {
+			if strings.HasPrefix(name+" "+strings.Join(args, " "), failAt) {
+				return errors.New("injected")
+			}
+			return h.run(name, args...)
+		}
+		if _, err := AddChecker(inj, "vtcp"); err == nil || !strings.Contains(err.Error(), "injected") {
+			t.Fatalf("%s: AddChecker: %v", failAt, err)
+		}
+		if _, err := os.Lstat(UnitDir + "/" + CheckerPathUnit("vtcp")); err != nil {
+			t.Fatalf("%s: the partial add wrote no unit", failAt)
+		}
+		if err := RemoveChecker(h, "vtcp"); err != nil {
+			t.Fatalf("%s: RemoveChecker: %v", failAt, err)
+		}
+		for _, p := range append(pairingPaths("vtcp"), "/run/vettid-checker", "/run/vettid-policycheck", TmpfilesDir+"/"+CheckerSharedTmpfiles, TmpfilesDir+"/"+PolicyCheckTmpfiles) {
+			gone(t, p)
+		}
+		for _, u := range []string{CheckerServiceUnit("vtcp"), CheckerPathUnit("vtcp")} {
+			if got := show(t, u, "LoadState"); got != "not-found" {
+				t.Errorf("%s: after the remove, %s: %s", failAt, u, got)
+			}
+		}
+		if got := show(t, CheckerPathUnit("vtcp"), "ActiveState"); got != "inactive" {
+			t.Errorf("%s: %s is %s", failAt, CheckerPathUnit("vtcp"), got)
+		}
+	}
+}

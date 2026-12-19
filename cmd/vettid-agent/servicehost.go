@@ -64,6 +64,49 @@ type hostConn struct {
 	// pair takes (channel.Admit): User Account Control in force and the
 	// member not the built-in Administrator.
 	admin bool
+	// user is the client's token user, as the channel read it (a SID on
+	// Windows; empty where the channel does not give it): the caller a
+	// kept run is bound to (callerOf).
+	user string
+}
+
+// callerKey is the context key of the caller a stub's MCP session serves.
+type callerKey struct{}
+
+// withCaller is ctx serving the stub whose token user is user.
+func withCaller(ctx context.Context, user string) context.Context {
+	return context.WithValue(ctx, callerKey{}, user)
+}
+
+// callerOf is the token user of the stub a tool call came from; empty if
+// none is known (then no kept run is read).
+func callerOf(ctx context.Context) string {
+	s, _ := ctx.Value(callerKey{}).(string)
+	return s
+}
+
+// hostLink is the vault link (sessionLink) the host serves its stubs on,
+// for the one paired record, from the first stub's arrival. It is kept
+// while a stub is attached or its runs keep something (a run waiting
+// for the vault, starting, running, or answered within answerKept), so
+// a run the member approves after the stub has left still starts, and
+// its answer is there for the next stub (AGENT-SEPARATE-ACCOUNT §5,
+// "When the stub leaves"). It is closed, and everything it kept zeroed,
+// once neither holds, when its vault connection stops, before a pair or
+// forget runs, and when the host stops.
+type hostLink struct {
+	l   *sessionLink
+	rec *pairing.Record
+	// attached, closing: under the host's mu.
+	attached bool
+	closing  bool
+	closed   chan struct{} // closed once the link is closed and dropped
+}
+
+// keeps says whether the link's runs keep something.
+func (hl *hostLink) keeps() bool {
+	k, ok := hl.l.runs.(interface{ Kept() int })
+	return ok && k.Kept() > 0
 }
 
 // serviceProtectors is the service's protector choice for its state in
@@ -143,6 +186,11 @@ type serviceHost struct {
 	// (tests).
 	resolve      state.Resolver
 	runSessionFn func(context.Context, session) error
+	// dropLinkHook, when set, is called by dropLink before it takes the
+	// host's lock, and linkDownHook by a link's watcher once its vault
+	// connection has stopped, before it closes the link (tests).
+	dropLinkHook func(*hostLink)
+	linkDownHook func(*hostLink)
 
 	store *state.Store
 
@@ -158,6 +206,11 @@ type serviceHost struct {
 	closing   bool            // closeAll ran: a client handed over later is closed at once
 	mgr       *access.Manager // the stub's session's access manager, while it runs
 	idle      chan struct{}
+
+	// link is the vault link stubs are served on, while it is kept;
+	// linkCtx is the host's context, which it runs under.
+	link    *hostLink
+	linkCtx context.Context
 }
 
 func (h *serviceHost) resolver() state.Resolver {
@@ -293,6 +346,9 @@ func (h *serviceHost) Serve(ctx context.Context, accept func(context.Context) (*
 		idleStop = defaultIdleStop
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
+	h.mu.Lock()
+	h.linkCtx = ctx
+	h.mu.Unlock()
 	var wg sync.WaitGroup
 	// startAccept takes clients until its context ends; it returns that
 	// context's cancel and a channel closed once it has stopped.
@@ -333,6 +389,9 @@ func (h *serviceHost) Serve(ctx context.Context, accept func(context.Context) (*
 		stopAccept()
 		h.closeAll()
 		wg.Wait()
+		// The vault link, with every run it kept, closes before the state
+		// directory does.
+		h.dropCurrentLink()
 	}()
 	t := time.NewTimer(idleStop)
 	defer t.Stop()
@@ -391,7 +450,7 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		if c.accept() != nil {
 			return
 		}
-		h.runSession(sessCtx, c.rw)
+		h.runSession(sessCtx, c.rw, c.user)
 	case channel.OpStatus:
 		defer c.close()
 		_ = c.setDeadline(time.Now().Add(requestWait))
@@ -487,21 +546,26 @@ func (h *serviceHost) claimExclusive(ctx context.Context, op channel.Op) bool {
 	h.exclusive = true
 	end, done := h.mcpEnd, h.mcpDone
 	h.mu.Unlock()
-	if done == nil {
-		return true
+	if done != nil {
+		h.Log.Info("an administrator's command ends the stub's session", "op", string(op))
+		end()
+		t := time.NewTimer(preemptWait)
+		defer t.Stop()
+		select {
+		case <-done:
+		case <-t.C:
+			h.releaseExclusive()
+			return false
+		case <-ctx.Done():
+			h.releaseExclusive()
+			return false
+		}
 	}
-	h.Log.Info("an administrator's command ends the stub's session", "op", string(op))
-	end()
-	t := time.NewTimer(preemptWait)
-	defer t.Stop()
-	select {
-	case <-done:
-		return true
-	case <-t.C:
-	case <-ctx.Done():
-	}
-	h.releaseExclusive()
-	return false
+	// The pairing's vault link closes before pair or forget runs: its
+	// waiting runs are given back and its kept answers zeroed (chosen; not
+	// in the spec).
+	h.dropCurrentLink()
+	return true
 }
 
 func (h *serviceHost) releaseExclusive() {
@@ -510,47 +574,84 @@ func (h *serviceHost) releaseExclusive() {
 	h.mu.Unlock()
 }
 
-// runSession serves one stub: the paired record's MCP session over rw,
-// or, with no finished pairing, every tool answered not_paired. It ends
-// when ctx does, within stopSession's bounds.
-func (h *serviceHost) runSession(ctx context.Context, rw io.ReadWriter) {
+// runSession serves one stub, whose token user is user: an MCP session
+// over rw on the paired record's vault link (attachLink), or, with no
+// finished pairing, every tool answered not_paired. It ends when ctx
+// does, or the link's vault connection stops, within stopSession's
+// bounds; the link is then kept only if its runs keep something.
+func (h *serviceHost) runSession(ctx context.Context, rw io.ReadWriter, user string) {
 	logger := h.Log
+	if h.runSessionFn != nil {
+		h.runSessionOnce(ctx, rw)
+		return
+	}
+	hl, err := h.attachLink()
+	if errors.Is(err, errNoRecord) {
+		logger.Warn("no MCP session", "code", codeNotPaired)
+		h.serveNotPaired(ctx, rw)
+		return
+	}
+	if err != nil {
+		logger.Warn("the MCP session ended", "err", err)
+		return
+	}
+	hl.l.serve(withCaller(ctx, user), rw, rw, false)
+	h.mu.Lock()
+	hl.attached = false
+	h.mu.Unlock()
+	h.dropLink(hl, false)
+}
+
+// serveNotPaired answers every tool over rw not_paired, until the client
+// ends or ctx does.
+func (h *serviceHost) serveNotPaired(ctx context.Context, rw io.ReadWriter) {
+	srv := mcp.New(mcp.Options{Unavailable: &request.Error{Code: codeNotPaired, Text: textNotPaired}, Version: readVersion().Version, Log: h.Log,
+		InService: true})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ctx, rw, rw)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		stopSession(done, rw, h.Log)
+	}
+}
+
+// runSessionOnce is runSession with runSessionFn (tests): the record
+// loaded for this stub alone, and cleared once it has been served.
+func (h *serviceHost) runSessionOnce(ctx context.Context, rw io.ReadWriter) {
 	rec, err := h.loadRecord()
 	if err != nil {
-		logger.Warn("no MCP session", "code", codeNotPaired)
-		srv := mcp.New(mcp.Options{Unavailable: &request.Error{Code: codeNotPaired, Text: textNotPaired}, Version: readVersion().Version, Log: logger,
-			InService: true})
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			_ = srv.Serve(ctx, rw, rw)
-		}()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			stopSession(done, rw, logger)
-		}
+		h.serveNotPaired(ctx, rw)
 		return
 	}
 	defer func() {
 		clear(rec.Device)
 		clear(rec.Leash)
 	}()
-	run := func(ctx context.Context, s session) error { return s.run(ctx) }
-	if h.runSessionFn != nil {
-		run = h.runSessionFn
+	s := h.linkSession(rec)
+	s.In, s.Out = rw, rw
+	if err := h.runSessionFn(ctx, s); err != nil && !errors.Is(err, context.Canceled) {
+		h.Log.Warn("the MCP session ended", "err", err)
 	}
-	err = run(ctx, session{
+}
+
+// errNoRecord: there is no finished pairing to serve.
+var errNoRecord = errors.New("no finished pairing")
+
+// linkSession is the service's session for rec, without its MCP streams.
+func (h *serviceHost) linkSession(rec *pairing.Record) session {
+	return session{
 		Store:         h.store,
 		Resolve:       h.resolver(),
 		Record:        rec,
 		AccessMinutes: h.AccessMinutes,
-		Log:           logger,
+		Log:           h.Log,
 		// The vault connection's notices are for a terminal, and a
 		// service has none; its log carries ids and codes only.
 		Notices: io.Discard,
-		In:      rw,
-		Out:     rw,
 		OnManager: func(m *access.Manager) {
 			h.mu.Lock()
 			h.mgr = m
@@ -558,10 +659,120 @@ func (h *serviceHost) runSession(ctx context.Context, rw io.ReadWriter) {
 		},
 		InService: true,
 		Runs:      h.ToolRuns,
-	})
-	if err != nil && !errors.Is(err, context.Canceled) {
-		logger.Warn("the MCP session ended", "err", err)
 	}
+}
+
+// attachLink attaches the stub to the vault link, opened for the paired
+// record if none is kept (errNoRecord if there is no finished pairing).
+// Only one stub is served at a time (claimSession), so only one opens a
+// link; a link that is closing is waited for first.
+func (h *serviceHost) attachLink() (*hostLink, error) {
+	for {
+		h.mu.Lock()
+		hl := h.link
+		if hl == nil {
+			h.mu.Unlock()
+			break
+		}
+		if !hl.closing {
+			hl.attached = true
+			h.mu.Unlock()
+			return hl, nil
+		}
+		h.mu.Unlock()
+		<-hl.closed
+	}
+	rec, err := h.loadRecord()
+	if err != nil {
+		return nil, errNoRecord
+	}
+	h.mu.Lock()
+	ctx := h.linkCtx
+	h.mu.Unlock()
+	l, err := h.linkSession(rec).open(ctx)
+	if err != nil {
+		clear(rec.Device)
+		clear(rec.Leash)
+		return nil, err
+	}
+	hl := &hostLink{l: l, rec: rec, attached: true, closed: make(chan struct{})}
+	// The link holds the host up while it is kept.
+	h.Hold()
+	h.mu.Lock()
+	h.link = hl
+	h.mu.Unlock()
+	if e, ok := l.runs.(interface{ SetOnEmpty(func()) }); ok {
+		// Called from an expiry's timer: the close waits for nothing of
+		// the runs' own.
+		e.SetOnEmpty(func() { go h.dropLink(hl, false) })
+	}
+	// A vault connection that stops closes the link (a stub attached is
+	// ended by its serve).
+	go func() {
+		select {
+		case <-l.down:
+			if err := l.err; err != nil && !errors.Is(err, context.Canceled) {
+				h.Log.Warn("the vault link ended", "err", err)
+			}
+			if h.linkDownHook != nil {
+				h.linkDownHook(hl)
+			}
+			h.dropLink(hl, true)
+		case <-hl.closed:
+		}
+	}()
+	return hl, nil
+}
+
+// dropCurrentLink closes the vault link the host keeps, if any, whatever
+// it keeps.
+func (h *serviceHost) dropCurrentLink() {
+	h.mu.Lock()
+	hl := h.link
+	h.mu.Unlock()
+	if hl != nil {
+		h.dropLink(hl, true)
+	}
+}
+
+// dropLink closes the vault link hl, and only that one: a link that has
+// already closed, or been replaced, is left as it is. With force it
+// closes whatever hl keeps; else only if no stub is attached and its
+// runs keep nothing, both read under the host's lock, so a stub that
+// attaches, or a run kept, before the decision keeps the link. It
+// returns once hl, if it is closed or closing, has closed and its record
+// is cleared.
+func (h *serviceHost) dropLink(hl *hostLink, force bool) {
+	if h.dropLinkHook != nil {
+		h.dropLinkHook(hl)
+	}
+	h.mu.Lock()
+	if hl.closing || h.link != hl {
+		closing := hl.closing
+		h.mu.Unlock()
+		if closing {
+			<-hl.closed
+		}
+		return
+	}
+	// The runs' own lock is taken under the host's: the runs never call
+	// the host while they hold theirs (onEmpty is called without it).
+	if !force && (hl.attached || hl.keeps()) {
+		h.mu.Unlock()
+		return
+	}
+	hl.closing = true
+	h.mu.Unlock()
+	if err := hl.l.close(); err != nil && !errors.Is(err, context.Canceled) {
+		h.Log.Info("the vault link closed", "err", err)
+	}
+	clear(hl.rec.Device)
+	clear(hl.rec.Leash)
+	h.mu.Lock()
+	h.link = nil
+	h.mu.Unlock()
+	close(hl.closed)
+	h.Release()
 }
 
 // loadRecord reads the finished pairing. The caller clears its Device
