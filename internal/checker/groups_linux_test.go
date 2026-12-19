@@ -647,14 +647,15 @@ func TestScanListsAgainUntilNothingIsNew(t *testing.T) {
 	}
 }
 
-// The deadline is looked at between the threads of one process, too.
+// The deadline is looked at between the threads of one process, too: a
+// thread that is not read in time is not checked, whatever it would give.
 func TestScanChecksTheDeadlineBetweenThreads(t *testing.T) {
 	f := newFakeProc(t)
 	good := statusText("a", 1, 1000, 1000, 1000, 4, 27)
 	f.proc(10, good)
 	ctx, cancel := context.WithCancel(context.Background())
 	f.thread(10, 11, good)
-	f.thread(10, 12, good)
+	f.thread(10, 12, statusText("a", 1, 1000, 1000, 1000, 4, 27, 99))
 	code, _ := f.scanWith(ctx, func(fd int, name string) ([]string, error) {
 		names, err := dirNames(fd, name)
 		if name == "task" {
