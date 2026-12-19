@@ -11,6 +11,7 @@ package install
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,8 +79,13 @@ func listDir(t *testing.T, d string) []string {
 	return out
 }
 
-func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
-	h := rootCheckerTest(t, "vtcw")
+// setupPolicyCheckRoot installs one pairing (so the shared units), points
+// the service's program at a copy of this test binary through a drop-in,
+// and registers the cleanup of all of it. It returns the host, the program's
+// path and the drop-in folder.
+func setupPolicyCheckRoot(t *testing.T) (h Host, prog, dropin string) {
+	t.Helper()
+	h = rootCheckerTest(t, "vtcw")
 	if _, err := os.Lstat(rootProgramDir); err == nil {
 		t.Skip(rootProgramDir + " is there: not a computer to change")
 	}
@@ -93,8 +99,7 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 		}
 		madeEtc = true
 	}
-	dropin := UnitDir + "/" + PolicyCheckServiceUnit + ".d"
-	quarantined := "/run/vettid-policycheck/quarantine"
+	dropin = UnitDir + "/" + PolicyCheckServiceUnit + ".d"
 	t.Cleanup(func() {
 		// First: any entry with the immutable flag, in whichever folder a
 		// failed test left it.
@@ -123,7 +128,7 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prog := filepath.Join(rootProgramDir, "policycheck")
+	prog = filepath.Join(rootProgramDir, "policycheck")
 	if err := os.WriteFile(prog, bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -140,11 +145,16 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 	if got := show(t, PolicyCheckServiceUnit, "ExecStart"); !strings.Contains(got, prog+" policycheck") {
 		t.Fatalf("the drop-in is not read: %s", got)
 	}
+	return h, prog, dropin
+}
 
-	// What the sandbox is given, as systemd reads it. (On systemd 255 this
-	// unit leaves /run writable whatever ReadWritePaths= says, as the
-	// helper's unit does with /run/lock, so the property is what can be
-	// checked here, and the emptying below shows the pass works.)
+func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
+	h, prog, dropin := setupPolicyCheckRoot(t)
+	_ = prog
+	quarantined := "/run/vettid-policycheck/quarantine"
+
+	// What the sandbox is given, as systemd reads it; what it does is
+	// TestRootCheckerPolicyCheckSandboxUnderRun's.
 	if got := show(t, PolicyCheckServiceUnit, "ReadWritePaths"); got != "/etc/vettid-agent /run/vettid-policycheck" {
 		t.Errorf("ReadWritePaths=%q", got)
 	}
@@ -254,6 +264,50 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 	for _, u := range policyCheckUnits {
 		if l, a := show(t, u, "LoadState"), show(t, u, "ActiveState"); l != "not-found" || a != "inactive" {
 			t.Errorf("%s after the uninstall: %s, %s", u, l, a)
+		}
+	}
+}
+
+// The service's sandbox, from inside the real unit: all of /run is read
+// only to it, but its own folder and /etc/vettid-agent are writable. The
+// program is this test binary in probe mode (TestMain), started by systemd
+// through the drop-in, so what it finds is what the service finds. Both
+// systemd 255 (Ubuntu 24.04) and 259 (CI) are meant to pass it: on 255
+// ProtectKernelTunables=yes leaves /run writable under ProtectSystem=strict
+// unless ReadOnlyPaths=/run says otherwise.
+func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
+	_, prog, dropin := setupPolicyCheckRoot(t)
+	// polkit's own folder is made, if it is not there, so that a write
+	// under it is a real test, and taken away if the test made it.
+	for _, d := range []string{"/run/polkit-1", "/run/polkit-1/rules.d"} {
+		if _, err := os.Lstat(d); err != nil {
+			if err := os.Mkdir(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			d := d
+			t.Cleanup(func() { _ = os.Remove(d) })
+		}
+	}
+	// Cleanups run last in, first out: the entry above of rules.d is
+	// removed before /run/polkit-1.
+	if err := os.WriteFile(dropin+"/test.conf", []byte("[Service]\nExecStart=\nExecStart="+prog+" policycheck-probe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	systemctl(t, "daemon-reload")
+	out, err := exec.Command("systemctl", "start", "--", PolicyCheckServiceUnit).CombinedOutput()
+	logs, _ := exec.Command("journalctl", "-u", PolicyCheckServiceUnit, "-n", "40", "--no-pager", "-o", "cat").CombinedOutput()
+	t.Logf("the probe's output:\n%s", logs)
+	if err != nil {
+		t.Fatalf("the probe failed under the unit: %v\n%s", err, out)
+	}
+	if show(t, PolicyCheckServiceUnit, "Result") != "success" {
+		t.Errorf("Result=%s", show(t, PolicyCheckServiceUnit, "Result"))
+	}
+	// Each of the probe's checks must have been made (its line is in the
+	// journal), so a probe that silently did less fails here.
+	for _, want := range []string{"ro /run/systemd", "ro /run/polkit-1/rules.d", "ro /run/lock", "ro /run/zz-probe", "rw /run/vettid-policycheck", "rw /etc/vettid-agent"} {
+		if !strings.Contains(string(logs), "probe: "+want+" ok") {
+			t.Errorf("no %q in the probe's output", want)
 		}
 	}
 }

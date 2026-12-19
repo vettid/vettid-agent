@@ -193,8 +193,8 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w("[Unit]")
 	w("Description=VettID agent run helper (%s)", n)
 	w("Requires=%s", RunHelperSocketUnit(n))
-	// After the folders of the checker and the policy check exist (CHECKER
-	// §3.4).
+	// After the folders of the checker and the policy check exist
+	// (AGENT-LINUX-CHECKER §3.4).
 	w("After=%s systemd-tmpfiles-setup.service", RunHelperSocketUnit(n))
 	// The helper exits after each connection, so every run is a start:
 	// thirty in a minute (systemd's default is five in ten seconds). Past
@@ -236,15 +236,17 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	for _, l := range []string{
 		"ProtectSystem=strict",
 		// The folders the helper writes its checker requests to, without
-		// "-": a missing one fails the start, and status names it (CHECKER
-		// §3.4, §9).
+		// "-": a missing one fails the start, and status names it
+		// (AGENT-LINUX-CHECKER §3.4, §9).
 		"ReadWritePaths=" + checker.Dir(n) + " " + PolicyCheckDir,
 		"ProtectHome=yes",
 		// Measured on systemd 255: with ProtectKernelTunables=yes,
-		// ProtectSystem=strict leaves /run/lock (1777) writable, which
-		// §6 says is read only to runs; this line makes it so (chosen;
-		// not in the spec).
-		"ReadOnlyPaths=-/run/lock",
+		// ProtectSystem=strict leaves all of /run writable (/run/lock,
+		// 1777, among it, which AGENT-LINUX-RUNTIME §6 says is read only
+		// to runs; and /run/polkit-1, which the policy check judges). This
+		// line makes /run read only; the folders in ReadWritePaths= above
+		// stay writable (chosen; not in the spec).
+		"ReadOnlyPaths=/run",
 		// The system bus and systemd's private socket are out of reach of
 		// runs (and of the helper, which needs neither): systemd's polkit
 		// lets any account set linger for itself over the bus, and a

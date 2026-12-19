@@ -127,7 +127,7 @@ var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/p
 // on the actions and rules.d folders and polkitd.conf under each of
 // polkit's folders, and on /etc/subgid and /etc/nsswitch.conf (the subgid
 // scan, §11.4). No MakeDirectory=: it would make every watched path that is
-// missing, which would change what polkitd reads (CHECKER §2). The
+// missing, which would change what polkitd reads (AGENT-LINUX-CHECKER §2). The
 // trigger limit is written out, as the other path units' is.
 //
 // Not watched yet: the allowed helper programs and the targets of linked
@@ -155,17 +155,25 @@ func PolicyCheckWatchText() string {
 	return b.String()
 }
 
-// PolicyCheckServiceText is vettid-agent-polkitcheck.service (RUNTIME §2,
-// CHECKER §3.6): root, a oneshot, started by its two path units and at boot.
+// PolicyCheckServiceText is vettid-agent-polkitcheck.service
+// (AGENT-LINUX-RUNTIME §2, AGENT-LINUX-CHECKER §3.6): root, a oneshot, started by its two path units and at boot.
 // It always exits 0 and has no start limit, since the request watch is a
 // second trigger and a limit hit would refuse every start (§3.6).
 //
 // The sandbox is what the part that empties the requests needs and no
 // more (chosen; not in the spec): the helper's options that apply, no
 // network, no system bus, and writing to /etc/vettid-agent and the
-// requests' folder only. The later parts that build the policy check add
-// what they need: the bus (and so AF_UNIX and the bus's folders), the
-// package databases and the capabilities for reading polkit's folders.
+// requests' folder only. The later parts that build the policy check loosen
+// what they need: the bus (and so AF_UNIX, the address families and the
+// bus's folders), the package databases and the capabilities for reading
+// polkit's folders.
+//
+// On systemd 255, ProtectKernelTunables=yes leaves /run writable under
+// ProtectSystem=strict (measured), and this service judges polkit's inputs,
+// among them /run/polkit-1/rules.d and /run/polkit-1/actions. So all of /run
+// is read only to it, with ReadWritePaths= making its own folder writable
+// (chosen; not in the spec). A path in ReadWritePaths= stays writable
+// whatever the order of the two lines.
 func PolicyCheckServiceText() string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
@@ -196,8 +204,13 @@ func PolicyCheckServiceText() string {
 		"PrivateTmp=yes",
 		"PrivateIPC=yes",
 		"PrivateNetwork=yes",
+		"RestrictAddressFamilies=none",
+		"SystemCallArchitectures=native",
+		"RestrictNamespaces=yes",
+		"ProtectControlGroups=yes",
 		"ProtectSystem=strict",
 		"ProtectHome=yes",
+		"ReadOnlyPaths=/run",
 		"ReadWritePaths=/etc/vettid-agent " + PolicyCheckDir,
 		"InaccessiblePaths=-/run/dbus -/run/systemd/private",
 		"CapabilityBoundingSet=CAP_DAC_READ_SEARCH",

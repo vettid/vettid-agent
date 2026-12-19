@@ -631,13 +631,14 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 		"Type=oneshot", "StartLimitIntervalSec=0", "WantedBy=multi-user.target",
 		"After=nss-user-lookup.target sssd.service systemd-tmpfiles-setup.service",
 		"ReadWritePaths=/etc/vettid-agent /run/vettid-policycheck",
+		"ReadOnlyPaths=/run", "RestrictAddressFamilies=none", "SystemCallArchitectures=native", "RestrictNamespaces=yes", "ProtectControlGroups=yes",
 		"ExecStart=" + ProgramPath + " policycheck",
 	} {
 		if !strings.Contains(svc, "\n"+l+"\n") {
 			t.Errorf("the service has no %s", l)
 		}
 	}
-	for _, bad := range []string{"RemainAfterExit", "User=", "RestrictAddressFamilies"} {
+	for _, bad := range []string{"RemainAfterExit", "User=", "RestrictAddressFamilies=AF_"} {
 		if strings.Contains(svc, bad) {
 			t.Errorf("the service has %s", bad)
 		}

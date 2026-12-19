@@ -1781,6 +1781,48 @@ func TestRootRunHelperCannotReachTheBus(t *testing.T) {
 	}
 }
 
+// All of /run is read only to the helper (and so to its runs), but its
+// two request folders are writable: tried through the helper's own root,
+// /proc/<pid>/root, while a run keeps it up. On systemd 255
+// ProtectKernelTunables=yes would leave /run writable without
+// ReadOnlyPaths=/run (CI's systemd 259 is covered by the must-pass list).
+func TestRootRunHelperRunIsReadOnlyUnderRun(t *testing.T) {
+	h := setupHelper(t)
+	for _, d := range []string{"/run/polkit-1", "/run/polkit-1/rules.d"} {
+		if _, err := os.Lstat(d); err != nil {
+			if err := os.Mkdir(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			d := d
+			t.Cleanup(func() { _ = os.Remove(d) })
+		}
+	}
+	done := make(chan []outcome, 1)
+	go func() { done <- h.connector("hold", "VT_SECRET=x") }()
+	defer func() { <-done }()
+	var pid int
+	waitFor(t, "the helper", 20*time.Second, func() bool { pid = h.mainPID(); return pid != 0 })
+	via := func(p string) string { return fmt.Sprintf("/proc/%d/root%s", pid, p) }
+	for _, p := range []string{"/run/systemd", "/run/polkit-1/rules.d", "/run/lock", "/run"} {
+		f := via(p + "/vt-probe")
+		err := os.WriteFile(f, []byte("x"), 0o600)
+		if err == nil {
+			os.Remove(f)
+			t.Errorf("a write under %s from inside the helper's unit succeeded", p)
+		} else if !errors.Is(err, unix.EROFS) {
+			t.Errorf("a write under %s: %v, want a read-only file system", p, err)
+		}
+	}
+	for _, p := range []string{checker.Dir(h.name), install.PolicyCheckDir} {
+		f := via(p + "/vt-probe")
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Errorf("a write under %s from inside the helper's unit: %v", p, err)
+		} else {
+			os.Remove(f)
+		}
+	}
+}
+
 func TestRootRunHelperKeyringRightsAreReset(t *testing.T) {
 	h := setupHelper(t)
 	// User rights without write (view, read, search, link, setattr).
