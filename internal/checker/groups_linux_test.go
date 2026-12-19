@@ -590,8 +590,7 @@ func TestScanUidScope(t *testing.T) {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
 	}
-	// Each uid position alone is in scope for a plain process that holds the
-	// database's groups too: "" says it was judged and passed.
+	// IsMember on its own: each uid position alone is the member's.
 	if !(Status{Uids: [4]uint32{1000, 1, 2, 3}}).IsMember(1000) || !(Status{Uids: [4]uint32{1, 1000, 2, 3}}).IsMember(1000) ||
 		!(Status{Uids: [4]uint32{1, 2, 1000, 3}}).IsMember(1000) || !(Status{Uids: [4]uint32{1, 2, 3, 1000}}).IsMember(1000) ||
 		(Status{Uids: [4]uint32{1, 2, 3, 4}}).IsMember(1000) {
@@ -630,18 +629,25 @@ func TestScanRootUidThreads(t *testing.T) {
 		"a mix of the two sets":                        {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5 4 27 1000"), db, CodeGroupsDiffer},
 		"the member's groups with root's gid":          {root("1000\t0\t0\t0", "0\t0\t0\t0", "1000 4 27"), db, CodeGroupsDiffer},
 		"root's groups with the member's gid":          {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "0 5"), db, CodeGroupsDiffer},
-		"root's set cannot be read, the member's holds": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), func(u uint32) (uint32, []uint32, error) {
+		"root's set cannot be read: the scan is an error, as for the member's": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), func(u uint32) (uint32, []uint32, error) {
 			if u == 0 {
 				return 0, nil, errors.New("no root")
 			}
 			return db(u)
-		}, ""},
-		"root's set cannot be read, root's is not enough": {root("1000\t0\t0\t0", "0\t0\t0\t0", "0 5"), func(u uint32) (uint32, []uint32, error) {
+		}, CodeGroupsDB},
+		"root's set is empty": {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "1000 4 27"), func(u uint32) (uint32, []uint32, error) {
 			if u == 0 {
-				return 0, nil, errors.New("no root")
+				return 0, nil, nil
 			}
 			return db(u)
-		}, CodeGroupsDiffer},
+		}, CodeGroupsDB},
+		"one Gid field outside both sets, the Groups exact": {root("1000\t0\t0\t0", "1000\t1000\t999\t1000", "1000 4 27"), db, CodeGroupsDiffer},
+		"one Gid field outside both sets, root's Groups":    {root("1000\t0\t0\t0", "0\t0\t0\t999", "0 5"), db, CodeGroupsDiffer},
+		"a root thread named (sd-pam) with no groups":       {strings.Replace(root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", ""), "Name:\ta", "Name:\t(sd-pam)", 1), db, CodeGroupsDiffer},
+		// "su - other" run by the member: the parent keeps the member's real
+		// uid and root's others, and holds the target's groups, so it is
+		// refused for as long as the session lasts (a known refusal).
+		"su for another account: the target's groups":             {root("1000\t0\t0\t0", "1000\t1000\t1000\t1000", "2000 2001"), db, CodeGroupsDiffer},
 		"a non-root thread of the member's keeps the subset rule": {root("1000\t1000\t1000\t1000", "1000\t1000\t1000\t1000", "1000"), db, CodeGroupsDiffer},
 	} {
 		t.Run(name, func(t *testing.T) {

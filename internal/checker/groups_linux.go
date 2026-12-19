@@ -133,7 +133,8 @@ const hostPIDNamespace = "pid:[4026531836]"
 
 // Scan is the whole scan; "" says every process and thread of the member's
 // holds exactly the groups the database gives (or fewer, in a user namespace
-// of its own). When it says otherwise, detail names the process (its pid and
+// of its own), and every one with a uid of root's among its four holds
+// exactly the member's database set or root's. When it says otherwise, detail names the process (its pid and
 // program) where one is the cause.
 func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string) {
 	db := g.DB
@@ -148,12 +149,17 @@ func (g *ProcGroups) Scan(ctx context.Context, uid uint32) (code, detail string)
 	for _, v := range list {
 		want[v] = true
 	}
-	var rootWant map[uint32]bool
-	if rgid, rlist, err := db(0); err == nil && len(rlist) > 0 {
-		rootWant = map[uint32]bool{rgid: true}
-		for _, v := range rlist {
-			rootWant[v] = true
-		}
+	// Root's set too: a thread with a uid of root's must hold exactly the
+	// member's set or root's, so a database that can't give root's is as
+	// much an error as one that can't give the member's (chosen; not in the
+	// spec).
+	rgid, rlist, err := db(0)
+	if err != nil || len(rlist) == 0 {
+		return CodeGroupsDB, ""
+	}
+	rootWant := map[uint32]bool{rgid: true}
+	for _, v := range rlist {
+		rootWant[v] = true
 	}
 	proc := g.proc()
 	// The scan must see the host's processes: the checker is in the host's
@@ -744,9 +750,6 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 // rootExact says the thread holds exactly root's database set: every Gid
 // value in it, and the Groups line equal to it.
 func (sc *scanState) rootExact(st Status) bool {
-	if sc.rootWant == nil {
-		return false
-	}
 	for _, v := range st.Gids {
 		if !sc.rootWant[v] {
 			return false
@@ -774,8 +777,7 @@ type scanState struct {
 	ctx  context.Context
 	uid  uint32
 	want map[uint32]bool
-	// rootWant is root's database set, read once per scan; nil if it could
-	// not be read.
+	// rootWant is root's database set, read once per scan.
 	rootWant map[uint32]bool
 	rootFd   int
 	primary  uint32
@@ -936,6 +938,12 @@ type Status struct {
 // to it. Every such thread is judged; those with a uid of root's among their
 // four are held to the stricter rule of judge. This is wider than
 // AGENT-LINUX-RUNTIME §11.4 says (chosen; not in the spec).
+//
+// A known refusal (chosen; not in the spec): "su - other" run by the member,
+// for another non-root account, leaves a parent process with the member's
+// real uid and root's other uids that holds the target's groups for the
+// whole session; it is neither the member's set nor root's, so the scan says
+// "groups_differ" while that session lasts.
 func (s Status) IsMember(uid uint32) bool {
 	return slices.Contains(s.Uids[:], uid)
 }

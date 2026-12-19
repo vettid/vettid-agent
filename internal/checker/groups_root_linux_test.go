@@ -25,7 +25,27 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+// A setuid-root helper: the test binary itself, installed setuid root for the
+// test account's group alone. This init is the first of the package's (it is
+// the first of the first file with one), so nothing else of the binary runs
+// in it: when the binary runs with an effective uid of root's and a real uid
+// that is not, it stops itself with SIGSTOP if VETTID_STOP_AS_ROOT is set,
+// and otherwise exits at once. A stop that is raised by the program itself
+// is deterministic, where newgrp (it asks for a password or ends at once,
+// and its timing is the machine's) is not.
+func init() {
+	if os.Geteuid() == 0 && os.Getuid() != 0 {
+		if os.Getenv("VETTID_STOP_AS_ROOT") != "" {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGSTOP)
+			select {}
+		}
+		os.Exit(2)
+	}
+}
 
 // groupsMember is a throwaway account in one supplementary group, which a
 // polkit rule can treat as an administrators' group.
@@ -417,36 +437,45 @@ func TestRootGroupsSudoSuPkexecAreNotDifferent(t *testing.T) {
 	t.Logf("scanned clean with:\n%s", memberStatuses(m.uid))
 }
 
-// A setuid-root helper: the test binary itself, installed setuid root. When
-// it runs with VETTID_STOP_AS_ROOT set and its effective uid is root's, it
-// stops itself with SIGSTOP, which is deterministic where newgrp (it asks for
-// a password or ends at once, and its timing is the machine's) is not.
-func init() {
-	if os.Getenv("VETTID_STOP_AS_ROOT") != "" && os.Geteuid() == 0 {
-		_ = syscall.Kill(os.Getpid(), syscall.SIGSTOP)
-		select {}
-	}
-}
-
 // A setuid-root program the member started (newgrp's kind: real uid the
 // member's, effective uid root's, the caller's groups held) that is stopped
 // holds a group that is then removed from the member: the scan finds it.
 func TestRootGroupsStoppedSetuidRootProgramHoldingARemovedGroup(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
-	dir, err := os.MkdirTemp("/tmp", "vtsetuid")
-	if err != nil {
+	// Under a folder that is root's and closed to others, owned by root with
+	// the account's group, so only root and the account's group can run it.
+	dir := rootTempBase(t)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	if err := os.Chmod(dir, 0o755); err != nil {
+	if fs.Flags&unix.ST_NOSUID != 0 {
+		t.Skip(dir + " is on a file system mounted nosuid: a setuid helper can't run here")
+	}
+	if err := os.Chown(dir, 0, int(m.gid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	helper := filepath.Join(dir, "stopper")
 	runCmd(t, "cp", os.Args[0], helper)
-	runCmd(t, "chown", "root:root", helper)
-	if err := os.Chmod(helper, os.ModeSetuid|0o755); err != nil {
+	if err := os.Chown(helper, 0, int(m.gid)); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.Chmod(helper, os.ModeSetuid|0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Run without the variable, as the account, it refuses at once.
+	refuse := exec.Command(helper)
+	refuse.Env = []string{}
+	refuse.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid}}}
+	if err := refuse.Run(); err == nil {
+		t.Fatal("the setuid helper ran to the end without the variable")
+	} else if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 {
+		t.Fatalf("the setuid helper without the variable: %v, want exit 2", err)
 	}
 	cmd := exec.Command(helper)
 	cmd.Env = []string{"VETTID_STOP_AS_ROOT=1"}
@@ -495,6 +524,71 @@ func TestRootGroupsStoppedSetuidRootProgramHoldingARemovedGroup(t *testing.T) {
 	if code, detail := m.scanDetail(); code != CodeGroupsDiffer {
 		t.Fatalf("%q (%s), want %s with the stopped setuid-root program holding the removed group", code, detail, CodeGroupsDiffer)
 	}
+}
+
+// A known refusal: "su - other" run by the member for another non-root
+// account. After it has authenticated, the su process that stays has the
+// member's real uid and root's other uids and holds the target's groups for
+// the whole session, which are neither the member's set nor root's: the scan
+// says "groups_differ" while it lasts.
+func TestRootGroupsSuToAnotherAccountIsDiffer(t *testing.T) {
+	rootTest(t)
+	m := newGroupsMember(t)
+	runCmd(t, "groupadd", "vtgothg")
+	t.Cleanup(func() { _ = exec.Command("groupdel", "vtgothg").Run() })
+	runCmd(t, "useradd", "--no-create-home", "--shell", "/bin/sh", "-G", "vtgothg", "vtgoth")
+	t.Cleanup(func() {
+		for i := 0; i < 20; i++ {
+			killAccount("vtgoth")
+			if exec.Command("userdel", "vtgoth").Run() == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	cmd := exec.Command("chpasswd")
+	cmd.Stdin = strings.NewReader("vtgoth:vtg-test-pw\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("chpasswd: %v: %s", err, out)
+	}
+	// The member runs su in a terminal (script makes one), and the password
+	// is typed after su has asked for it.
+	su := exec.Command("script", "-qec", "su - vtgoth -c 'sleep 60'", "/dev/null")
+	su.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: m.uid, Gid: m.gid, Groups: []uint32{m.gid, m.admin}}}
+	su.Dir = "/"
+	su.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "TERM=dumb", "HOME=/"}
+	in, err := su.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := su.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { in.Close(); _ = su.Process.Kill(); _, _ = su.Process.Wait() })
+	time.Sleep(2 * time.Second)
+	if _, err := in.Write([]byte("vtg-test-pw\n")); err != nil {
+		t.Fatal(err)
+	}
+	other, err := user.Lookup("vtgoth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		out, _ := exec.Command("pgrep", "-x", "-u", other.Uid, "sleep").Output()
+		if len(out) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("su did not start the session:\n%s", memberStatuses(m.uid))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	code, detail := m.scanDetail()
+	if code != CodeGroupsDiffer {
+		t.Fatalf("%q (%s), want %s with the su session running:\n%s", code, detail, CodeGroupsDiffer, memberStatuses(m.uid))
+	}
+	t.Logf("%s (%s) with:\n%s", code, detail, memberStatuses(m.uid))
 }
 
 func systemctlShow(t *testing.T, prop, unit string) string {
