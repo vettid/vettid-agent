@@ -1,0 +1,479 @@
+package polkitscan
+
+// The strict whitelist. A file is None only if it is, token for token,
+// zero or more of these, nothing else (comments and white space aside):
+//
+//	file       = { ";" | rule }
+//	rule       = "polkit" "." "addRule" "(" "function" "(" A "," S ")" "{" { stmt } "}" ")" [ ";" ]
+//	           | "polkit" "." "addAdminRule" "(" "function" "(" A "," S ")" "{" { admin } "}" ")" [ ";" ]
+//	stmt       = ";" | "{" { stmt } "}" | if | return
+//	if         = "if" "(" cond ")" stmt [ "else" stmt ]
+//	return     = "return" [ "polkit" "." "Result" "." RESULT ] ";"
+//	admin      = ";" | "{" { admin } "}" | "if" "(" cond ")" admin [ "else" admin ]
+//	           | "return" [ "null" | "[" [ STR { "," STR } ] "]" ] ";"
+//	cond       = and { "||" and }
+//	and        = unary { "&&" unary }
+//	unary      = "!" unary | "(" cond ")" | atom
+//	atom       = A "." "id" CMP STR
+//	           | A "." "id" "." "indexOf" "(" STR ")" ( "==" | "===" ) "0"
+//	           | S "." ( "user" | "system_unit" ) [ CMP STR ]
+//	           | S "." ( "local" | "active" | "no_new_privileges" ) [ CMP ( "true" | "false" ) ]
+//	           | S "." ( "isInGroup" | "isInNetGroup" ) "(" STR ")"
+//	CMP        = "==" | "===" | "!=" | "!=="
+//	RESULT     = YES | NO | AUTH_SELF | AUTH_SELF_KEEP | AUTH_ADMIN | AUTH_ADMIN_KEEP | NOT_HANDLED
+//
+// A and S are any two distinct names (the two parameters), neither
+// "polkit". STR is a string literal with no backslash. Every simple
+// statement ends in ";" (no automatic semicolon insertion), and a line
+// break after "return" is refused (JavaScript would return nothing).
+// Whatever isn't in this grammar is Undecided: a variable, a loop, a
+// switch, a helper function, a call that is not listed, a computed
+// property, a regular expression, a template literal, eval, an escape.
+//
+// What the scan then decides, for each rule function, from where its
+// group predicates stand:
+//
+//   - a group predicate is un-negated if an even number of "!" (and of
+//     "else"s of a group condition) lie between it and the statement; a
+//     group condition's "else" branch runs on the predicate's absence;
+//   - the rule is None-safe when every return that depends on a group is
+//     YES, and no group predicate is negated: with fewer groups, the
+//     conditions can only turn false, so a YES can only be lost; a rule
+//     function that returns nothing for the lost case falls through to
+//     later rules, which can't give more than YES;
+//   - YES under a negated group condition (or in the "else" of a group
+//     condition) is Found, as is a non-YES return under a group
+//     condition that a YES return follows in the same function (the
+//     early-return form);
+//   - any other negated group predicate, or non-YES return under a
+//     group condition, is Undecided.
+//
+// That a rule with no group predicate passes whatever comes before it
+// follows: a group-conditioned non-YES return anywhere makes the whole
+// answer not None, so no earlier rule can be hiding it.
+
+var results = map[string]bool{ // name -> is YES
+	"YES": true, "NO": false, "AUTH_SELF": false, "AUTH_SELF_KEEP": false,
+	"AUTH_ADMIN": false, "AUTH_ADMIN_KEEP": false, "NOT_HANDLED": false,
+}
+
+type ctx struct{ grp, neg bool }
+
+type parser struct {
+	toks  []token
+	i     int
+	depth int
+	a, s  string
+	admin bool
+
+	// per rule function
+	sawNeg, foundNeg, negGuard, guard, yesAfter bool
+	// per condition
+	pos, neg bool
+}
+
+func (p *parser) peek() token {
+	if p.i < len(p.toks) {
+		return p.toks[p.i]
+	}
+	return token{}
+}
+
+func (p *parser) peekAt(n int) token {
+	if p.i+n < len(p.toks) {
+		return p.toks[p.i+n]
+	}
+	return token{}
+}
+
+func (p *parser) next() token {
+	t := p.peek()
+	if p.i < len(p.toks) {
+		p.i++
+	}
+	return t
+}
+
+func (p *parser) is(kind tokKind, s string) bool {
+	t := p.peek()
+	return t.kind == kind && t.s == s
+}
+
+func (p *parser) punct(s string) bool { return p.is(tPunct, s) }
+func (p *parser) word(s string) bool  { return p.is(tIdent, s) }
+
+func (p *parser) eat(kind tokKind, s string) {
+	if !p.is(kind, s) {
+		p.unexpected()
+	}
+	p.i++
+}
+
+func (p *parser) ident() string {
+	t := p.peek()
+	if t.kind != tIdent {
+		p.unexpected()
+	}
+	p.i++
+	return t.s
+}
+
+func (p *parser) enter() {
+	if p.depth++; p.depth > maxDepth {
+		fail(ReasonDeep)
+	}
+}
+func (p *parser) leave() { p.depth-- }
+
+// unexpected gives up on the token at hand, with the code that says best
+// what it was.
+func (p *parser) unexpected() {
+	t := p.peek()
+	switch t.kind {
+	case tIdent:
+		switch t.s {
+		case "var", "let", "const":
+			fail(ReasonAlias)
+		case "for", "while", "do":
+			fail(ReasonLoop)
+		case "function", "class", "new":
+			fail(ReasonHelper)
+		case "eval", "Function", "with":
+			fail(ReasonEval)
+		}
+		if t.s == p.s || t.s == p.a {
+			if p.peekAt(1).kind == tPunct && p.peekAt(1).s == "[" {
+				fail(ReasonComputed)
+			}
+			fail(ReasonAlias)
+		}
+		if p.peekAt(1).kind == tPunct && p.peekAt(1).s == "(" {
+			fail(ReasonUnknownCall)
+		}
+	case tPunct:
+		if t.s == "[" {
+			fail(ReasonComputed)
+		}
+		if t.s == "=" {
+			fail(ReasonAlias)
+		}
+	case tStr:
+		if t.esc {
+			fail(ReasonEscape)
+		}
+	}
+	fail(ReasonParse)
+}
+
+func (p *parser) str() string {
+	t := p.peek()
+	if t.kind != tStr {
+		if t.kind == tIdent || t.kind == tNum {
+			fail(ReasonGroupName)
+		}
+		p.unexpected()
+	}
+	if t.esc {
+		fail(ReasonEscape)
+	}
+	p.i++
+	return t.s
+}
+
+func isCmp(t token) bool {
+	return t.kind == tPunct && (t.s == "==" || t.s == "===" || t.s == "!=" || t.s == "!==")
+}
+
+// strictScan parses a whole file. Its Found is the first rule's that holds
+// one; a failure in a later rule leaves what was found.
+func strictScan(toks []token) (v Verdict, r Reason) {
+	p := &parser{toks: toks}
+	v, r = None, ReasonClear
+	defer func() {
+		if e := recover(); e != nil {
+			f, ok := e.(failure)
+			if !ok {
+				panic(e)
+			}
+			if v != Found {
+				v, r = Undecided, f.r
+			}
+		}
+	}()
+	for p.i < len(p.toks) {
+		if p.punct(";") {
+			p.i++
+			continue
+		}
+		rv, rr := p.rule()
+		if rv == Found && v != Found || rv == Undecided && v == None {
+			v, r = rv, rr
+		}
+	}
+	return v, r
+}
+
+func (p *parser) rule() (Verdict, Reason) {
+	p.eat(tIdent, "polkit")
+	p.eat(tPunct, ".")
+	switch {
+	case p.word("addRule"):
+		p.admin = false
+	case p.word("addAdminRule"):
+		p.admin = true
+	default:
+		p.unexpected()
+	}
+	p.i++
+	p.eat(tPunct, "(")
+	if !p.word("function") {
+		fail(ReasonHelper) // a rule that is not a literal function
+	}
+	p.i++
+	p.eat(tPunct, "(")
+	p.a = p.ident()
+	p.eat(tPunct, ",")
+	p.s = p.ident()
+	p.eat(tPunct, ")")
+	if p.a == p.s || p.a == "polkit" || p.s == "polkit" {
+		fail(ReasonAlias)
+	}
+	p.eat(tPunct, "{")
+	p.sawNeg, p.foundNeg, p.negGuard, p.guard, p.yesAfter = false, false, false, false, false
+	p.enter()
+	for !p.punct("}") {
+		if p.i >= len(p.toks) {
+			fail(ReasonParse)
+		}
+		p.stmt(ctx{})
+	}
+	p.leave()
+	p.i++
+	p.eat(tPunct, ")")
+	if p.punct(";") {
+		p.i++
+	}
+	switch {
+	case p.foundNeg:
+		return Found, ReasonAbsence
+	case p.guard && p.yesAfter:
+		return Found, ReasonEarlyReturn
+	case p.sawNeg || p.negGuard:
+		return Undecided, ReasonNegGroup
+	case p.guard:
+		return Undecided, ReasonNonYesGroup
+	}
+	return None, ReasonClear
+}
+
+func (p *parser) stmt(c ctx) {
+	p.enter()
+	defer p.leave()
+	switch {
+	case p.punct(";"):
+		p.i++
+	case p.punct("{"):
+		p.i++
+		for !p.punct("}") {
+			if p.i >= len(p.toks) {
+				fail(ReasonParse)
+			}
+			p.stmt(c)
+		}
+		p.i++
+	case p.word("if"):
+		p.i++
+		p.eat(tPunct, "(")
+		pos, neg := p.cond()
+		p.eat(tPunct, ")")
+		in, out := c, c
+		if pos || neg {
+			if p.admin {
+				fail(ReasonAdminGroup)
+			}
+			in.grp = true
+			out.grp, out.neg = true, true // the else runs on the group's absence
+			if neg {
+				in.neg = true
+				p.sawNeg = true
+			}
+		}
+		p.stmt(in)
+		if p.word("else") {
+			p.i++
+			p.stmt(out)
+		}
+	case p.word("return"):
+		p.i++
+		if p.peek().nl {
+			fail(ReasonReturnLine)
+		}
+		p.ret(c)
+		p.eat(tPunct, ";")
+	default:
+		p.unexpected()
+	}
+}
+
+func (p *parser) ret(c ctx) {
+	if p.admin {
+		switch {
+		case p.punct(";"):
+		case p.word("null"):
+			p.i++
+		case p.punct("["):
+			p.i++
+			for !p.punct("]") {
+				p.str()
+				if p.punct(",") {
+					p.i++
+				} else if !p.punct("]") {
+					p.unexpected()
+				}
+			}
+			p.i++
+		default:
+			p.unexpected()
+		}
+		return
+	}
+	yes := false
+	if !p.punct(";") {
+		p.eat(tIdent, "polkit")
+		p.eat(tPunct, ".")
+		p.eat(tIdent, "Result")
+		p.eat(tPunct, ".")
+		name := p.ident()
+		y, ok := results[name]
+		if !ok {
+			fail(ReasonParse)
+		}
+		yes = y
+	}
+	switch {
+	case yes:
+		if c.grp && c.neg {
+			p.foundNeg = true
+		}
+		if p.guard && !c.grp {
+			p.yesAfter = true // a YES that no group stands in front of
+		}
+	case c.grp && c.neg:
+		p.negGuard = true
+	case c.grp:
+		p.guard = true
+	}
+}
+
+// cond parses a condition and says whether it holds a group predicate that
+// is un-negated, and one that is negated.
+func (p *parser) cond() (pos, neg bool) {
+	save := [2]bool{p.pos, p.neg}
+	p.pos, p.neg = false, false
+	p.or(false)
+	pos, neg = p.pos, p.neg
+	p.pos, p.neg = save[0], save[1]
+	return pos, neg
+}
+
+func (p *parser) or(neg bool) {
+	p.and(neg)
+	for p.punct("||") {
+		p.i++
+		p.and(neg)
+	}
+}
+
+func (p *parser) and(neg bool) {
+	p.unary(neg)
+	for p.punct("&&") {
+		p.i++
+		p.unary(neg)
+	}
+}
+
+func (p *parser) unary(neg bool) {
+	p.enter()
+	defer p.leave()
+	switch {
+	case p.punct("!"):
+		p.i++
+		p.unary(!neg)
+	case p.punct("("):
+		p.i++
+		p.or(neg)
+		p.eat(tPunct, ")")
+	default:
+		p.atom(neg)
+	}
+}
+
+func (p *parser) atom(neg bool) {
+	t := p.peek()
+	if t.kind != tIdent {
+		p.unexpected()
+	}
+	switch t.s {
+	case p.a:
+		p.i++
+		p.eat(tPunct, ".")
+		if !p.word("id") {
+			p.unexpected()
+		}
+		p.i++
+		switch {
+		case isCmp(p.peek()):
+			p.i++
+			p.str()
+		case p.punct("."):
+			p.i++
+			p.eat(tIdent, "indexOf")
+			p.eat(tPunct, "(")
+			p.str()
+			p.eat(tPunct, ")")
+			if !p.punct("==") && !p.punct("===") {
+				p.unexpected()
+			}
+			p.i++
+			p.eat(tNum, "0")
+		default:
+			p.unexpected()
+		}
+	case p.s:
+		p.i++
+		p.eat(tPunct, ".")
+		prop := p.ident()
+		switch prop {
+		case "user", "system_unit":
+			if isCmp(p.peek()) {
+				p.i++
+				p.str()
+			}
+		case "local", "active", "no_new_privileges":
+			if isCmp(p.peek()) {
+				p.i++
+				if !p.word("true") && !p.word("false") {
+					p.unexpected()
+				}
+				p.i++
+			}
+		case "isInGroup", "isInNetGroup":
+			p.eat(tPunct, "(")
+			p.str()
+			p.eat(tPunct, ")")
+			if neg {
+				p.neg = true
+			} else {
+				p.pos = true
+			}
+		default:
+			p.i-- // point at the property
+			if p.peekAt(1).kind == tPunct && p.peekAt(1).s == "(" {
+				fail(ReasonUnknownCall)
+			}
+			fail(ReasonUnknownToken)
+		}
+	default:
+		p.unexpected()
+	}
+}
