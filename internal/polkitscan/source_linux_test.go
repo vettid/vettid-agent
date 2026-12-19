@@ -1,0 +1,312 @@
+//go:build linux
+
+package polkitscan
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+func writeFile(t *testing.T, p, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOSSource(t *testing.T) {
+	presence := rule(`if (subject.isInGroup("g")) return polkit.Result.YES;`)
+	absence := rule(`if (!subject.isInGroup("g")) return polkit.Result.YES;`)
+	scanUnder := func(root string) (Verdict, Reason) { return ScanRules(OSSource{}, DefaultDirs(root)) }
+
+	t.Run("no folders", func(t *testing.T) {
+		if v, r := scanUnder(t.TempDir()); v != None {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("real files, in each folder", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root+etc+"/10-a.rules", presence)
+		writeFile(t, root+usr+"/10-a.rules", presence)
+		writeFile(t, root+usr+"/note.txt", "`")
+		if v, r := scanUnder(root); v != None {
+			t.Error(Describe(v, r))
+		}
+		writeFile(t, root+"/usr/local/share/polkit-1/rules.d/50-x.rules", absence)
+		if v, r := scanUnder(root); v != Found {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("a file that is a link out of the folder is not followed", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root+"/outside/x.rules", absence)
+		if err := os.MkdirAll(root+etc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(root+"/outside/x.rules", root+etc+"/10-a.rules"); err != nil {
+			t.Fatal(err)
+		}
+		if v, r := scanUnder(root); v != Undecided || r != ReasonSymlink {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("a folder that is a link is not followed", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root+"/outside/x.rules", absence)
+		if err := os.MkdirAll(root+"/etc/polkit-1", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(root+"/outside", root+etc); err != nil {
+			t.Fatal(err)
+		}
+		if v, r := scanUnder(root); v != Undecided || r != ReasonSymlink {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("a link in a folder above is the kernel's to resolve", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root+"/real/rules.d/x.rules", presence)
+		if err := os.MkdirAll(root+"/etc", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(root+"/real", root+"/etc/polkit-1"); err != nil {
+			t.Fatal(err)
+		}
+		if v, r := scanUnder(root); v != None {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("a fifo is not opened for reading", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(root+etc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(root+etc+"/10-a.rules", 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if v, r := scanUnder(root); v != Undecided || r != ReasonNotRegular {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("a folder named .rules", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(root+etc+"/x.rules", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if v, r := scanUnder(root); v != Undecided || r != ReasonRead && r != ReasonNotRegular {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("a file over the bound", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root+etc+"/10-a.rules", strings.Repeat(" ", MaxFileSize+1))
+		if v, r := scanUnder(root); v != Undecided || r != ReasonTooLarge {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("a folder with too many names", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(root+etc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i <= MaxDirEntries; i++ {
+			if err := os.WriteFile(root+etc+"/f"+itoa(i), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if v, r := scanUnder(root); v != Undecided || r != ReasonTooMany {
+			t.Error(Describe(v, r))
+		}
+	})
+	t.Run("a file where a folder is", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root+"/etc/polkit-1/rules.d", "x")
+		if v, r := scanUnder(root); v != None {
+			t.Error(Describe(v, r)) // polkit's g_dir_open fails: no rules from it
+		}
+	})
+}
+
+// A link in the same folder to a plain name is judged as its target, under
+// the link's name; every other link, and an untrusted target, is Undecided.
+func TestOSSourceLinks(t *testing.T) {
+	presence := rule(`if (subject.isInGroup("g")) return polkit.Result.YES;`)
+	absence := rule(`if (!subject.isInGroup("g")) return polkit.Result.YES;`)
+	// the tests don't run as root: files they make are theirs
+	saved := linkOwner
+	linkOwner = uint32(os.Getuid())
+	defer func() { linkOwner = saved }()
+
+	// folder: a fresh rules.d with the files of the case made by f; the scan is of it alone
+	scanWith := func(t *testing.T, f func(dir string)) (Verdict, Reason) {
+		t.Helper()
+		root := t.TempDir()
+		dir := root + usr
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f(dir)
+		return ScanRules(OSSource{}, DefaultDirs(root))
+	}
+	file := func(t *testing.T, p, text string, mode os.FileMode) {
+		t.Helper()
+		writeFile(t, p, text)
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(t *testing.T, target, p string) {
+		t.Helper()
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("a same-folder relative link is judged as its target", func(t *testing.T) {
+		for text, want := range map[string]Verdict{presence: None, absence: Found} {
+			v, r := scanWith(t, func(d string) {
+				file(t, d+"/x.rules.choice", text, 0o644)
+				link(t, "x.rules.choice", d+"/x.rules")
+			})
+			if v != want {
+				t.Errorf("%s, want %s", Describe(v, r), want)
+			}
+		}
+	})
+	t.Run("the target's own name is not read, the link's is", func(t *testing.T) {
+		// the target alone isn't a .rules name: not loaded; the link is
+		v, _ := scanWith(t, func(d string) { file(t, d+"/x.choice", absence, 0o644) })
+		if v != None {
+			t.Error(v)
+		}
+		v, _ = scanWith(t, func(d string) {
+			file(t, d+"/x.choice", absence, 0o644)
+			link(t, "x.choice", d+"/y.rules")
+		})
+		if v != Found {
+			t.Error(v)
+		}
+	})
+	t.Run("the firewalld shape: the target counted once, both names listed", func(t *testing.T) {
+		v, r := scanWith(t, func(d string) {
+			file(t, d+"/"+firewalldChoice, string(stockText(t, "fedora-45/firewalld/"+firewalldChoice)), 0o644)
+			link(t, firewalldChoice, d+"/"+firewalldLink)
+		})
+		if v != None || r != ReasonClear {
+			t.Errorf("%s", Describe(v, r))
+		}
+	})
+
+	refused := map[string]struct {
+		make func(t *testing.T, d string)
+		want Reason
+	}{
+		"a target with a slash": {func(t *testing.T, d string) {
+			file(t, d+"/sub/x.choice", presence, 0o644)
+			link(t, "sub/x.choice", d+"/x.rules")
+		}, ReasonSymlink},
+		"a target of ..": {func(t *testing.T, d string) { link(t, "..", d+"/x.rules") }, ReasonSymlink},
+		"a target of .":  {func(t *testing.T, d string) { link(t, ".", d+"/x.rules") }, ReasonSymlink},
+		"a target out of the folder": {func(t *testing.T, d string) {
+			file(t, d+"/../outside.choice", presence, 0o644)
+			link(t, "../outside.choice", d+"/x.rules")
+		}, ReasonSymlink},
+		"an absolute target in the same folder": {func(t *testing.T, d string) {
+			file(t, d+"/x.choice", presence, 0o644)
+			link(t, d+"/x.choice", d+"/x.rules")
+		}, ReasonSymlink},
+		"a link to a link": {func(t *testing.T, d string) {
+			file(t, d+"/x.choice", presence, 0o644)
+			link(t, "x.choice", d+"/mid")
+			link(t, "mid", d+"/x.rules")
+		}, ReasonSymlink},
+		"a dangling link":  {func(t *testing.T, d string) { link(t, "nothing", d+"/x.rules") }, ReasonSymlink},
+		"a link to itself": {func(t *testing.T, d string) { link(t, "x.rules", d+"/x.rules") }, ReasonSymlink},
+		"a group-writable target": {func(t *testing.T, d string) {
+			file(t, d+"/x.choice", presence, 0o664)
+			link(t, "x.choice", d+"/x.rules")
+		}, ReasonUntrusted},
+		"an other-writable target": {func(t *testing.T, d string) {
+			file(t, d+"/x.choice", presence, 0o646)
+			link(t, "x.choice", d+"/x.rules")
+		}, ReasonUntrusted},
+		"a target not owned by root": {func(t *testing.T, d string) {
+			file(t, d+"/x.choice", presence, 0o644)
+			link(t, "x.choice", d+"/x.rules")
+			linkOwner = uint32(os.Getuid()) + 1 // so the file's owner (this uid) is not the one wanted
+		}, ReasonUntrusted},
+		"a target that is a folder": {func(t *testing.T, d string) {
+			if err := os.Mkdir(d+"/x.choice", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link(t, "x.choice", d+"/x.rules")
+		}, ReasonNotRegular},
+		"a target that is a fifo": {func(t *testing.T, d string) {
+			if err := syscall.Mkfifo(d+"/x.choice", 0o644); err != nil {
+				t.Fatal(err)
+			}
+			link(t, "x.choice", d+"/x.rules")
+		}, ReasonNotRegular},
+		"an over-size target": {func(t *testing.T, d string) {
+			file(t, d+"/x.choice", strings.Repeat(" ", MaxFileSize+1), 0o644)
+			link(t, "x.choice", d+"/x.rules")
+		}, ReasonTooLarge},
+	}
+	for name, c := range refused {
+		t.Run("refused: "+name, func(t *testing.T) {
+			owner := linkOwner
+			defer func() { linkOwner = owner }()
+			v, r := scanWith(t, func(d string) { c.make(t, d) })
+			if v != Undecided || r != c.want {
+				t.Errorf("%s, want undecided (%s)", Describe(v, r), c.want)
+			}
+		})
+	}
+	t.Run("a link beside a target that is also a .rules file", func(t *testing.T) {
+		v, _ := scanWith(t, func(d string) {
+			file(t, d+"/x.choice.rules", presence, 0o644)
+			link(t, "x.choice.rules", d+"/y.rules")
+		})
+		if v != None {
+			t.Error(v)
+		}
+	})
+}
+
+// A Fedora desktop as installed: the stock files of the set, and firewalld's
+// name a link to its .choice file; read from a real folder.
+func TestOSSourceFedoraKDEAsInstalled(t *testing.T) {
+	saved := linkOwner
+	linkOwner = uint32(os.Getuid())
+	defer func() { linkOwner = saved }()
+	root := t.TempDir()
+	d := root + usr
+	for _, pkg := range []string{"bolt", "brltty", "fedora-third-party", "flatpak", "fwupd", "geoclue2", "kde-settings", "NetworkManager", "PackageKit", "plasma-setup",
+		"polkit", "polkit-pkla-compat", "sssd-common", "systemd", "systemd-networkd", "upower"} {
+		files, _ := filepath.Glob(filepath.Join("testdata", "stock", "fedora-45", pkg, "*.rules"))
+		for _, f := range files {
+			b, _ := os.ReadFile(f)
+			writeFile(t, d+"/"+filepath.Base(f), string(b))
+		}
+	}
+	writeFile(t, d+"/"+firewalldChoice, string(stockText(t, "fedora-45/firewalld/"+firewalldChoice)))
+	if err := os.Symlink(firewalldChoice, d+"/"+firewalldLink); err != nil {
+		t.Fatal(err)
+	}
+	if v, r := ScanRules(OSSource{}, DefaultDirs(root)); v != None || !strings.HasPrefix(string(r), listedPrefix) {
+		t.Errorf("with the list: %s", Describe(v, r))
+	}
+	// without the link's target readable as a trusted file, the folder is undecided
+	if err := os.Chmod(d+"/"+firewalldChoice, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if v, r := ScanRules(OSSource{}, DefaultDirs(root)); v != Undecided || r != ReasonUntrusted {
+		t.Errorf("writable target: %s", Describe(v, r))
+	}
+}
