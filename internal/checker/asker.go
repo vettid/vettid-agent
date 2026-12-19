@@ -17,6 +17,10 @@ type Answer struct {
 	// logged for both, and the helper keeps it only for groups_differ.
 	// Always made by SafeDetail; empty for every other answer.
 	Detail string
+	// ManagerPID and ManagerStart are the user manager the scan read, when
+	// it read one (see Result).
+	ManagerPID   int
+	ManagerStart uint64
 }
 
 // Asker asks logind and polkitd about the member of the uid (§6); the
@@ -75,6 +79,21 @@ type GroupScan interface {
 	Scan(ctx context.Context, uid uint32) (code, detail string)
 }
 
+// Manager is the user manager a scan read: its MainPID over the bus, and the
+// start time of the process at that pid when it was read.
+type Manager struct {
+	PID   int
+	Start uint64
+}
+
+// ManagerScan is a GroupScan that also says which user manager it read. A
+// pass whose scan is one writes it into the result for the helper's own scan
+// (see Result.ManagerPID).
+type ManagerScan interface {
+	GroupScan
+	ScanManager(ctx context.Context, uid uint32) (code, detail string, m Manager)
+}
+
 // NoGroupScan is the pass with no scan wired in: it confirms nothing, so a
 // clear answer is held with CodeGroupsUnchecked. It is the default of Config,
 // so that no clear answer is given by a pass that was not given a scan.
@@ -88,5 +107,5 @@ func (NoGroupScan) Scan(context.Context, uint32) (string, string) { return CodeG
 // only for a scan that has it, and passes subset true only on None.
 type SubsetGroupScan interface {
 	GroupScan
-	ScanSubset(ctx context.Context, uid uint32, subset bool) (code, detail string)
+	ScanSubsetManager(ctx context.Context, uid uint32, subset bool) (code, detail string, m Manager)
 }

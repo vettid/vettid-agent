@@ -274,13 +274,18 @@ func Run(c Config) {
 				}
 				sctx, scancel := context.WithTimeout(context.Background(), time.Duration(sleft))
 				var code, detail string
+				var mgr Manager
 				if canSubset {
-					code, detail = ss.ScanSubset(sctx, uid, subset)
+					code, detail, mgr = ss.ScanSubsetManager(sctx, uid, subset)
+				} else if ms, ok := c.Groups.(ManagerScan); ok {
+					code, detail, mgr = ms.ScanManager(sctx, uid)
 				} else {
 					code, detail = c.Groups.Scan(sctx, uid)
 				}
 				scancel()
-				if code != "" {
+				if code == "" {
+					ans.ManagerPID, ans.ManagerStart = mgr.PID, mgr.Start
+				} else {
 					ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
 					if c.Logf != nil {
 						c.Logf("the scan of the groups the member holds: %s %s", code, ans.Detail)
@@ -567,7 +572,8 @@ func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer
 				a = notChecked(CodeNoClock)
 			}
 			r := Result{ID: id, UID: uid, Boot: boot, Made: made, Result: a.Result,
-				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit, Detail: a.Detail}
+				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit, Detail: a.Detail,
+				ManagerPID: a.ManagerPID, ManagerStart: a.ManagerStart}
 			if b, err := r.Marshal(); err == nil {
 				_ = WriteFileAt(p.tmp, "res-"+id, p.res, id, b)
 			}

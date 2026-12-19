@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
@@ -510,5 +511,18 @@ func TestWriteHelperListsReportsTheLinkOfAWriteThatFailsAfterTheRename(t *testin
 	}
 	if want := filepath.Join(channel.ConfigDir("work"), runhelper.VarlinkFileName); len(replaced) != 1 || replaced[0] != want {
 		t.Errorf("replaced %v, want [%s]", replaced, want)
+	}
+}
+
+// The checker's scan skips a run helper's probe thread by the helper's unit
+// name: it must be the one the installer gives.
+func TestRunHelperUnitNameIsWhatTheCheckerSkips(t *testing.T) {
+	for _, n := range []string{"lab", "a1", "my-pairing"} {
+		if got := checker.RunHelperUnitPrefix + n + ".service"; got != RunHelperServiceUnit(n) {
+			t.Errorf("%q: %q", n, got)
+		}
+		if !checker.RunHelperCgroup("/system.slice/" + RunHelperServiceUnit(n)) {
+			t.Errorf("%q: the unit's cgroup is not matched", n)
+		}
 	}
 }
