@@ -156,9 +156,21 @@ func TestOpenSlots(t *testing.T) {
 	if flushes != 3 {
 		t.Errorf("flushes %d, want 3", flushes)
 	}
-	h := hostWithSlots(filepath.Join(dir, "state"), channel.ServiceConfig{}, testLog, ss)
+	adminSeen := make(chan struct{}, 1)
+	h := hostWithSlots(filepath.Join(dir, "state"), channel.ServiceConfig{}, testLog, ss, adminSeen)
 	if sl, ok := h.Slots.(slotsLive); !ok || sl.s != ss.slots || h.SetRunners == nil || h.RunnersStored == nil || h.SlotLines == nil {
 		t.Errorf("the host: slots %#v, runners op %v, status lines %v", h.Slots, h.SetRunners != nil, h.SlotLines != nil)
+	}
+	// The channel's administrator finding reaches the host, which then
+	// ends the member's runs.
+	if h.MemberAdminSeen != (<-chan struct{})(adminSeen) || h.AbortRuns == nil {
+		t.Errorf("the host: administrator finding wired %v, runs abort %v", h.MemberAdminSeen != nil, h.AbortRuns != nil)
+	} else {
+		before := ss.memberRunCtx()
+		h.AbortRuns()
+		if before.Err() == nil {
+			t.Error("the host's AbortRuns did not end the member's runs")
+		}
 	}
 	ss.Close()
 	if logon.tries[1]+logon.tries[2] != 0 {

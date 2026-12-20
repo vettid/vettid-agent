@@ -186,11 +186,12 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		logger.Error("the run configuration is refused", "refusal", rce.class)
 		return fail(rce.code)
 	}
+	// The channel finds the member an administrator at its admission;
+	// the host is told so through adminSeen (memberFoundAdmin).
+	adminSeen := make(chan struct{}, 1)
 	l, err := channel.Listen(channel.ListenConfig{
 		Pipe: cfg.Pipe, Owner: channel.ServiceAccount(s.name), Member: cfg.Member, Version: readVersion().Version,
-		OnRefused: func(op channel.Op, err error) {
-			logger.Warn("a client was refused", "op", string(op), "refusal", channel.RefusalClass(err))
-		},
+		OnRefused: onRefused(logger, adminSeen),
 	})
 	if errors.Is(err, channel.ErrNameTaken) {
 		return fail(codePipeTaken)
@@ -214,7 +215,7 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 		return fail(codeChannel)
 	}
 	ss.run = runSet
-	h := hostWithSlots(dir, cfg, logger, ss)
+	h := hostWithSlots(dir, cfg, logger, ss, adminSeen)
 	stopTick := ss.startTick(ctx, tidyEvery)
 	defer stopTick() // before ss.Close: the tick ends first
 	stopped := make(chan struct{})
@@ -377,10 +378,27 @@ func startService(n string) error {
 	}
 }
 
+// onRefused is the channel's OnRefused: it logs each refusal, and tells
+// adminSeen (at most one waiting) of one that found the member an
+// administrator. It does not block.
+func onRefused(logger *slog.Logger, adminSeen chan<- struct{}) func(channel.Op, error) {
+	return func(op channel.Op, err error) {
+		logger.Warn("a client was refused", "op", string(op), "refusal", channel.RefusalClass(err))
+		if errors.Is(err, channel.ErrMemberIsAdmin) {
+			select {
+			case adminSeen <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
 // hostWithSlots is the service's host with its run slots and runner
 // passwords (ss): the live query, the runners op and status all read
-// them.
-func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, ss *serviceSlots) *serviceHost {
+// them. adminSeen is told by the channel's onRefused when it finds the
+// member an administrator: the host then ends the member's runs (ss's
+// abortMemberRuns) and closes its kept link.
+func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, ss *serviceSlots, adminSeen <-chan struct{}) *serviceHost {
 	h := windowsHost(dir, cfg, logger, ss.slots)
 	h.SetRunners = ss.setRunners
 	h.RunnersStored = ss.runnersStored
@@ -388,6 +406,8 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h.SlotLines = ss.lines
 	h.RunLine = ss.run.statusLine
 	h.runs = ss
+	h.AbortRuns = ss.abortMemberRuns
+	h.MemberAdminSeen = adminSeen
 	h.ToolRuns = func(reqs *request.Client) mcp.Runs { return newToolRuns(ss, h, reqs, logger) }
 	return h
 }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,7 +113,8 @@ type linkHost struct {
 	kept int // what each new link's runs keep
 }
 
-func startLinkHost(t *testing.T, kept int) *linkHost {
+// configure, if given, sets up the host before it serves.
+func startLinkHost(t *testing.T, kept int, configure ...func(*serviceHost)) *linkHost {
 	t.Helper()
 	v := newVault(t)
 	dir := pairedDir(t, v)
@@ -130,6 +132,9 @@ func startLinkHost(t *testing.T, kept int) *linkHost {
 			lh.runs = append(lh.runs, k)
 			return k
 		}}
+	for _, f := range configure {
+		f(h)
+	}
 	th := &testHost{h: h, clients: make(chan *hostConn), done: make(chan error, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	th.cancel = cancel
@@ -651,5 +656,90 @@ func TestHostLinkLateWatcherLeavesReplacement(t *testing.T) {
 	}
 	if closed, _ := runs[1].state(); closed != 0 {
 		t.Fatalf("the replacement link's runs closed %d times", closed)
+	}
+}
+
+// TestHostLinkClosedForAdminMember: a member found to be an
+// administrator when a stub comes is refused, and the kept link closes
+// with it: no run of theirs goes on.
+func TestHostLinkClosedForAdminMember(t *testing.T) {
+	for _, tc := range []struct {
+		desc string
+		// admin says, at its nth read, whether the member is an
+		// administrator: at the first, or only at the read again once the
+		// session's place is held.
+		admin func(n int) bool
+	}{
+		{"before the claim", func(int) bool { return true }},
+		{"after the claim", func(n int) bool { return n >= 2 }},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			var mu sync.Mutex
+			reads, aborts := 0, 0
+			var closedAtAbort int
+			var lh *linkHost
+			admin := false
+			lh = startLinkHost(t, 1, func(h *serviceHost) {
+				h.MemberAdmin = func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					if !admin {
+						return false
+					}
+					reads++
+					return tc.admin(reads)
+				}
+				h.AbortRuns = func() {
+					_, runs := lh.links()
+					c, _ := runs[0].state()
+					mu.Lock()
+					aborts++
+					closedAtAbort = c
+					mu.Unlock()
+				}
+			})
+			lh.stubAs(t, memberA)
+			mu.Lock()
+			admin = true
+			mu.Unlock()
+			fc := lh.connect(t, channel.OpMCP)
+			if a := fc.waitAnswer(t); a != channel.ErrMemberIsAdmin.Error() {
+				t.Fatalf("the stub: %s, want member_is_admin", a)
+			}
+			waitLink(t, "the kept link outlived the administrator check", func() bool { return lh.current() == nil })
+			_, runs := lh.links()
+			if closed, _ := runs[0].state(); closed != 1 {
+				t.Fatalf("runs closed %d times", closed)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if aborts != 1 || closedAtAbort != 0 {
+				t.Fatalf("runs aborted %d times, the link's runs closed %d times before", aborts, closedAtAbort)
+			}
+		})
+	}
+}
+
+// TestHostAdminSeenEndsAll: told by the channel that the member is an
+// administrator (MemberAdminSeen), the host ends the stub's open
+// session, ends the member's runs in flight (AbortRuns), and closes the
+// kept link.
+func TestHostAdminSeenEndsAll(t *testing.T) {
+	seen := make(chan struct{}, 1)
+	var aborts atomic.Int32
+	lh := startLinkHost(t, 1, func(h *serviceHost) {
+		h.MemberAdminSeen = seen
+		h.AbortRuns = func() { aborts.Add(1) }
+	})
+	s := lh.stubOpen(t, memberA)
+	seen <- struct{}{}
+	s.ended(t)
+	waitLink(t, "the kept link outlived the administrator finding", func() bool { return lh.current() == nil })
+	if n := aborts.Load(); n != 1 {
+		t.Fatalf("runs aborted %d times", n)
+	}
+	_, runs := lh.links()
+	if closed, _ := runs[0].state(); closed != 1 {
+		t.Fatalf("runs closed %d times", closed)
 	}
 }

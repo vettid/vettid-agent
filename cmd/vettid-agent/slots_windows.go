@@ -51,6 +51,13 @@ type serviceSlots struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 	runs      sync.WaitGroup
+	// memberMu guards memberCtx: the context the member's runs are
+	// started under (memberRunCtx), within runCtx. abortMemberRuns ends
+	// it, and the runs under it, when the member is found to be an
+	// administrator; runs asked for after get a new one.
+	memberMu     sync.Mutex
+	memberCtx    context.Context
+	memberCancel context.CancelFunc
 	// held is the task hold this start latched (holdTasks), set before
 	// it is written to the store: a write that fails still holds runs.
 	heldMu sync.Mutex
@@ -319,6 +326,36 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 			ss.log.Warn("a runner password was refused", "slot", slot)
 			refused = slot
 		}
+	}
+}
+
+// memberRunCtx is the context a link's runs are started under: it ends
+// with the service's stop (runCtx), or earlier with abortMemberRuns.
+func (ss *serviceSlots) memberRunCtx() context.Context {
+	ss.memberMu.Lock()
+	defer ss.memberMu.Unlock()
+	if ss.memberCtx == nil {
+		parent := ss.runCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ss.memberCtx, ss.memberCancel = context.WithCancel(parent)
+	}
+	return ss.memberCtx
+}
+
+// abortMemberRuns ends every run started under memberRunCtx so far, as
+// the service's stop does: each program's process tree is ended and its
+// slot cleaned up by launch, and its output not shown. Runs asked for
+// after it get a new context. Called when the member is found to be an
+// administrator (chosen; not in the spec).
+func (ss *serviceSlots) abortMemberRuns() {
+	ss.memberMu.Lock()
+	cancel := ss.memberCancel
+	ss.memberCtx, ss.memberCancel = nil, nil
+	ss.memberMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
