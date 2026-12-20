@@ -915,10 +915,14 @@ jobs:
           for k in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces; do
             echo "$k after: $(sysctl -n "$k" 2>/dev/null || echo absent)"
           done
+      # The kernel lets a gid_map be written only by an opener that holds
+      # CAP_SYS_ADMIN in the target namespace; newgidmap runs as root, not as
+      # the namespace's owner, so it needs the capability in the container's
+      # namespace, which Docker's default set leaves out.
       - name: differential in ${{ matrix.image }}
         run: |
           set -o pipefail
-          docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+          docker run --rm --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
             -v "$RUNNER_TEMP/subgid-diff:/work:ro" -e VETTID_DIFF_INSTALL=1 \
             "${{ matrix.image }}" sh /work/subgid-diff /work/diff.test | tee "$RUNNER_TEMP/subgid-diff.txt"
           for t in TestSubgidDifferential TestSubgidGetentDifferential; do
