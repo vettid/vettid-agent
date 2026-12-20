@@ -581,8 +581,8 @@ jobs:
           grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestHostLinkLateWatcherLeavesReplacement$|TestHostLinkDropSeesWhatCameMeanwhile$|TestHostLinkDropOnlyItsOwn$|TestHostLinkEndsWithItsConnection$|TestHostLinkForgetEndsAttachedStub$|TestHostLinkAttachedStubKeepsIt$|TestHostLinkAttachWhileClosing$|TestRunStatusOtherCaller$|TestArmRunSecretRemovalPanics$|TestToolRunKeptForItsCaller$|TestToolRunKeptExpires$|TestHostLinkOutlivesStub$|TestHostLinkClosesWithStub$|TestHostLinkEndsAtForget$|TestHostLinkEndsAtStop$|TestHostAdminOpsReadNoRun$|TestRunStdinStopAtTheCallsEnd$|TestArmRunPanicGivesBack$|TestArmRunSecondPanicGivesBack$|TestRunWaitsUntilTheDeadline$|TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestRunReadsOutputsBeforeStartReturns$|TestRunRefusedAfterOutput$|TestAnswerOutput|TestReadOutputOwnBuffer$|TestToValidUTF8Exact$|TestRunCompleteOnlyWithJobEmpty$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
-          for t in TestHostLinkLateWatcherLeavesReplacement TestHostLinkDropSeesWhatCameMeanwhile TestHostLinkDropOnlyItsOwn TestHostLinkEndsWithItsConnection TestHostLinkForgetEndsAttachedStub TestHostLinkAttachedStubKeepsIt TestHostLinkAttachWhileClosing TestRunStatusOtherCaller TestArmRunSecretRemovalPanics \
+          go test -count=1 -v -run 'TestToolRunCallAnswerRule$|TestToolRunExpiryAfterDrop$|TestToolRunKeepRefusedWipesValue$|TestToolRunMemberAbortEndsRun$|TestMemberRunCtx$|TestHostAdminSeenEndsAll$|TestHostAdminRefusalEndsRuns$|TestOnRefusedTellsOnlyAdmin$|TestToolRunOutlivesItsCall$|TestToolRunAnsweredInItsCall$|TestHostLinkClosedForAdminMember$|TestHostLinkLateWatcherLeavesReplacement$|TestHostLinkDropSeesWhatCameMeanwhile$|TestHostLinkDropOnlyItsOwn$|TestHostLinkEndsWithItsConnection$|TestHostLinkForgetEndsAttachedStub$|TestHostLinkAttachedStubKeepsIt$|TestHostLinkAttachWhileClosing$|TestRunStatusOtherCaller$|TestArmRunSecretRemovalPanics$|TestToolRunKeptForItsCaller$|TestToolRunKeptExpires$|TestHostLinkOutlivesStub$|TestHostLinkClosesWithStub$|TestHostLinkEndsAtForget$|TestHostLinkEndsAtStop$|TestHostAdminOpsReadNoRun$|TestRunStdinStopAtTheCallsEnd$|TestArmRunPanicGivesBack$|TestArmRunSecondPanicGivesBack$|TestRunWaitsUntilTheDeadline$|TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestRunReadsOutputsBeforeStartReturns$|TestRunRefusedAfterOutput$|TestAnswerOutput|TestReadOutputOwnBuffer$|TestToValidUTF8Exact$|TestRunCompleteOnlyWithJobEmpty$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          for t in TestToolRunCallAnswerRule TestToolRunExpiryAfterDrop TestToolRunKeepRefusedWipesValue TestToolRunMemberAbortEndsRun TestMemberRunCtx TestHostAdminSeenEndsAll TestHostAdminRefusalEndsRuns TestOnRefusedTellsOnlyAdmin TestToolRunOutlivesItsCall TestToolRunAnsweredInItsCall TestHostLinkClosedForAdminMember TestHostLinkLateWatcherLeavesReplacement TestHostLinkDropSeesWhatCameMeanwhile TestHostLinkDropOnlyItsOwn TestHostLinkEndsWithItsConnection TestHostLinkForgetEndsAttachedStub TestHostLinkAttachedStubKeepsIt TestHostLinkAttachWhileClosing TestRunStatusOtherCaller TestArmRunSecretRemovalPanics \
                    TestToolRunKeptForItsCaller TestToolRunKeptExpires TestHostLinkOutlivesStub TestHostLinkClosesWithStub TestHostLinkEndsAtForget TestHostLinkEndsAtStop TestHostAdminOpsReadNoRun \
                    TestRunStdinStopAtTheCallsEnd "TestRunStdinStopAtTheCallsEnd/the_call's_end" "TestRunStdinStopAtTheCallsEnd/the_service's_stop" TestArmRunPanicGivesBack TestArmRunSecondPanicGivesBack TestRunWaitsUntilTheDeadline \
                    TestOpenSlots TestOpenSlotsRefusals TestOpenSlotsAttemptMark TestOpenSlotsEndFails TestOpenSlotsEndUnconfirmed \
@@ -943,6 +943,64 @@ jobs:
           grep -q '^PASS pacman-real: polkit=true explicit=[1-9][0-9]* image=[1-9][0-9][0-9][0-9]* ' "$RUNNER_TEMP/pacman-real-polkit.txt" || { echo "::error::no PASS line with counts"; exit 1; }
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/pacman-real-polkit.txt"; then echo "::error::a test skipped"; exit 1; fi
           grep '^WALK\|^READER\|^REFUSED\|^IMAGE' "$RUNNER_TEMP/pacman-real-polkit.txt"
+
+  # The subgid reader against the real newgidmap and getent
+  # (AGENT-LINUX-RUNTIME §11.4; internal/checker/subgid_diff_linux_test.go):
+  # a corpus and generated /etc/subgid and /etc/passwd contents are judged by
+  # our reader and by what newgidmap, as shipped by each distribution, grants a
+  # non-root account in a fresh user namespace; groups getent can't print are
+  # put inside a scanned range. The test binary runs as a new non-root account
+  # in a throwaway container of each distribution (scripts/subgid-diff makes it
+  # and puts /etc back). Unprivileged user namespaces need the default seccomp
+  # profile lifted (it denies clone and unshare of CLONE_NEWUSER without
+  # CAP_SYS_ADMIN) and, on an Ubuntu runner, AppArmor's container profile; no
+  # --privileged, and no added capability. The step fails unless both tests
+  # print "--- PASS:", so a skip fails it.
+  subgid-differential:
+    name: subgid differential (${{ matrix.image }})
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:13", "ubuntu:26.04", "fedora:45"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/subgid-diff"
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/subgid-diff/diff.test" ./internal/checker
+          cp scripts/subgid-diff "$RUNNER_TEMP/subgid-diff/subgid-diff"
+      # The runner's kernel may restrict unprivileged user namespaces with
+      # AppArmor for every process, a container's included (they then get no
+      # capabilities, and newgidmap's write of a map is refused). The key is
+      # lifted for the job's containers; a runner without the key is left as
+      # it is, and the value before and after is printed.
+      - name: allow unprivileged user namespaces (the containers' test account)
+        run: |
+          for k in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces; do
+            echo "$k before: $(sysctl -n "$k" 2>/dev/null || echo absent)"
+          done
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "no such key: left as it is"
+          for k in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces; do
+            echo "$k after: $(sysctl -n "$k" 2>/dev/null || echo absent)"
+          done
+      # The kernel lets a gid_map be written only by an opener that holds
+      # CAP_SYS_ADMIN in the target namespace; newgidmap runs as root, not as
+      # the namespace's owner, so it needs the capability in the container's
+      # namespace, which Docker's default set leaves out.
+      - name: differential in ${{ matrix.image }}
+        run: |
+          set -o pipefail
+          docker run --rm --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+            -v "$RUNNER_TEMP/subgid-diff:/work:ro" -e VETTID_DIFF_INSTALL=1 \
+            "${{ matrix.image }}" sh /work/subgid-diff /work/diff.test | tee "$RUNNER_TEMP/subgid-diff.txt"
+          for t in TestSubgidDifferential TestSubgidGetentDifferential; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/subgid-diff.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/subgid-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
 
   govulncheck:
     runs-on: ubuntu-26.04

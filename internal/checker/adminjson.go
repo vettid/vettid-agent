@@ -20,10 +20,12 @@ package checker
 // findings of the other checks, each with the shape of a part's first five
 // keys. The top-level "result" is the merge of all six.
 //
-// The policy part's "result", "admin" and "not_checked" also carry two more
-// results, the subgid scan's (§11.5) and the member's service-manager
-// subject's (§11.4, "Who asks"); no field is added for them. Both are not
-// built, so today they come in through the code external:policycheck.
+// The policy part's "result", "admin" and "not_checked" also carry the
+// member's service-manager subject's result (§11.4, "Who asks"), which is
+// not built, so today it comes in through the code external:policycheck. The
+// subgid scan's verdict (§11.4) has a field of its own, "subgid_scan"
+// (AdminScan; chosen, not in the spec), bound to the digests of /etc/subgid
+// and nsswitch.conf it was read under.
 //
 // The canonical-bytes rule (chosen; not in the spec): the file is written
 // canonically (this file's Marshal) and read only if it is exactly what
@@ -139,6 +141,60 @@ func UndecidedRules(reason string) AdminRules {
 	return AdminRules{Verdict: RulesUndecided, Reason: reason}
 }
 
+// The verdicts of the subgid scan (AGENT-LINUX-RUNTIME §11.4) and the codes
+// of the reasons for an overlap or an undecided (chosen; not in the spec;
+// "external:<word>", never a range's, group's or file's text).
+const (
+	ScanClean     = "clean"     // no gid of the member's ranges resolves to a group
+	ScanOverlap   = "overlap"   // a gid of a range resolves to a group
+	ScanUndecided = "undecided" // the scan could not be made or its answer could not be relied on
+
+	ScanReasonOverlap  = "external:subgid_overlap"
+	ScanReasonUnread   = "external:subgid_unread"    // /etc/subgid, or /etc/passwd where it is needed, can't be read
+	ScanReasonSyntax   = "external:subgid_syntax"    // a line of the member's is not name:start:count in plain decimals
+	ScanReasonNoGetent = "external:subgid_no_getent" // getent can't be started
+	ScanReasonGetent   = "external:subgid_getent"    // getent exited other than 0 or 2, or answered against its exit
+	ScanReasonTimeout  = "external:subgid_timeout"   // the time limit of the scan passed
+	ScanReasonCanceled = "external:subgid_canceled"  // the caller's context ended it
+	ScanReasonChanged  = "external:subgid_changed"   // a digest changed between the readings
+	ScanReasonNoDigest = "external:subgid_no_digest"
+	ScanReasonUnset    = "external:subgid_not_run" // the field was not set, or no scan was made
+)
+
+// AdminScan is the subgid scan's verdict and why: "clean" with an empty
+// reason, "overlap" or "undecided" with a fixed code. The run helper accepts
+// subgids as fewer real groups only from a "clean" whose digests ("subgid"
+// and "nsswitch" of the policy part, which it was read under) still match
+// (§11.4). A verdict other than "undecided" holds only with both digests.
+//
+// Ranges are the member's ranges the scan covered, merged and sorted (see
+// FormatRanges; chosen; not in the spec): "" for none, and always "" for an
+// overlap or an undecided (nothing is accepted from them). A clean verdict
+// carries them because the lines that count as the member's depend on
+// /etc/passwd, which no digest covers: the helper accepts only ranges inside
+// these (DecideSubgid).
+type AdminScan struct {
+	Verdict string `json:"verdict"`
+	Reason  string `json:"reason"`
+	Ranges  string `json:"ranges"`
+}
+
+// UndecidedScan is the field for a scan nobody can rely on, with the reason.
+func UndecidedScan(reason string) AdminScan {
+	return AdminScan{Verdict: ScanUndecided, Reason: reason}
+}
+
+func (r AdminScan) valid() bool {
+	switch r.Verdict {
+	case ScanClean:
+		_, ok := ParseRanges(r.Ranges)
+		return r.Reason == "" && ok
+	case ScanOverlap, ScanUndecided:
+		return reasonRE.MatchString(r.Reason) && r.Ranges == ""
+	}
+	return false
+}
+
 func (r AdminRules) valid() bool {
 	switch r.Verdict {
 	case RulesNone:
@@ -162,6 +218,7 @@ type AdminPolicy struct {
 	Nsswitch string       `json:"nsswitch"`
 	Files    []FileDigest `json:"files"`
 	Rules    AdminRules   `json:"rules"`
+	Scan     AdminScan    `json:"subgid_scan"`
 }
 
 // AdminParts are the findings of the other checks, which the policy-check
@@ -225,6 +282,9 @@ func (f AdminFile) Canon() AdminFile {
 	f.Policy.Files = append([]FileDigest{}, f.Policy.Files...)
 	if f.Policy.Rules == (AdminRules{}) { // never set: not a verdict
 		f.Policy.Rules = UndecidedRules(RulesReasonUnset)
+	}
+	if f.Policy.Scan == (AdminScan{}) {
+		f.Policy.Scan = UndecidedScan(ScanReasonUnset)
 	}
 	sort.Slice(f.Policy.Files, func(i, j int) bool { return f.Policy.Files[i].Path < f.Policy.Files[j].Path })
 	for _, n := range f.Parts.Named() {
@@ -354,6 +414,12 @@ func (f AdminFile) Validate() error {
 		}
 	}
 	if !f.Policy.Rules.valid() || f.Policy.Rules.Verdict != RulesUndecided && (f.Policy.D == "" || f.Policy.M == "") {
+		return bad()
+	}
+	// The scan's verdict is bound to the two digests it was read under, and
+	// a policy that says clear says it only over a clean scan.
+	if !f.Policy.Scan.valid() || f.Policy.Scan.Verdict != ScanUndecided && (f.Policy.Subgid == "" || f.Policy.Nsswitch == "") ||
+		f.Policy.Result == ResultClear && f.Policy.Scan.Verdict != ScanClean {
 		return bad()
 	}
 	if len(f.Policy.Files) > maxAdminFiles {

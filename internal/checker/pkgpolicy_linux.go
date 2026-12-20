@@ -5,9 +5,9 @@ package checker
 // The package check's part of the policy check (AGENT-LINUX-RUNTIME §11.4,
 // "Which default"): which files it covers, and what each verdict does to the
 // policy part of admin.json. PackagePolicy lifts only this part of what
-// UnbuiltPolicy leaves as external:policycheck; the subgid scan, nsswitch's
-// and the member's service-manager subject stay unbuilt, so the code stays
-// and the part is never clear.
+// UnbuiltPolicy leaves as external:policycheck; the member's service-manager
+// subject stays unbuilt, so the code stays and the part is never clear. The
+// subgid scan's verdict is the base's (UnbuiltPolicyScan), kept as it is.
 
 import (
 	"bytes"
