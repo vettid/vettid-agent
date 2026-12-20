@@ -24,9 +24,11 @@ const (
 	MinProxySeconds     = 60
 	MaxProxySeconds     = 3600
 	DefaultProxySeconds = 900
-	// proxySkew is the clock skew allowed on an answer's expires_at, as
-	// on an approval's exp (ApprovalTTL; chosen; not in the spec).
-	proxySkew = time.Minute
+	// proxySkew is the clock skew allowed on an answer's expires_at: the
+	// window §5.3 allows an inner ts (chosen; not in the spec for
+	// expires_at). A grant refused for it was approved and counted, so
+	// the window is wide.
+	proxySkew = 5 * time.Minute
 	// MaxProxyHeader and MaxProxyPrefix bound the binding's header name
 	// and prefix.
 	MaxProxyHeader = 64
@@ -45,9 +47,12 @@ type ProxyRequest struct {
 	Seconds int
 	// Late is RunRequest.Late's counterpart: the proxy's final outcome
 	// when it comes after Proxy returned (pending, or an error with the
-	// request's id), with the request's id. It is called once, on the
-	// request's goroutine, after the client's lock is released, and must
-	// not block for long. The client checks that it is not closing before
+	// request's id), with the request's id. It may come before Proxy's
+	// caller has read Proxy's answer: the id is given here too. It is
+	// called once, on the request's goroutine, after the client's lock is
+	// released, and must not block for long; it must not call
+	// Client.Close, which waits for that goroutine (a deadlock). A proxy
+	// whose expires_at has passed by then comes as ErrProxyExpired. The client checks that it is not closing before
 	// it calls Late, but the access session may end between that check
 	// and the call: Late must check its own session (and that its proxy
 	// is still wanted) before it opens anything, and wipe res if it does
@@ -76,12 +81,10 @@ func (r *ProxyRequest) check() *Error {
 
 // ProxyHostProblem says what is wrong with h as a proxy's host, or "": a
 // lower-case DNS name of at least two labels, at most 253 bytes, with an
-// optional :port (1 to 65,535, no leading zero); no IP literal, not
-// localhost or under it, no wildcard (VAULT-MESSAGING §10.11, the
-// binding's rule). A last label that starts with a digit is refused as
-// an IP literal in another notation (1.2.3, 0x7f.1): the vault refuses an
-// all-digit one or one that starts with "0x", so this refuses all that
-// it does and a little more (no top-level domain starts with a digit).
+// optional :port (1 to 65,535, no leading zero); no IP literal (an
+// all-digit last label, or one that starts with "0x", is one in another
+// notation: 1.2.3, 0x7f.1), not localhost or under it, no wildcard
+// (VAULT-MESSAGING §10.11, the binding's rule, as the vault has it).
 func ProxyHostProblem(h string) string {
 	name := h
 	if i := strings.LastIndexByte(h, ':'); i >= 0 {
@@ -114,7 +117,7 @@ func ProxyHostProblem(h string) string {
 			}
 		}
 	}
-	if c := labels[len(labels)-1][0]; c >= '0' && c <= '9' {
+	if last := labels[len(labels)-1]; strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x") {
 		return "is an IP address, not a name"
 	}
 	return ""
@@ -237,8 +240,12 @@ type ProxyValue struct {
 var proxyAnswerMembers = map[string]bool{"item_id": true, "field_id": true, "value": true, "header": true,
 	"prefix": true, "host": true, "expires_at": true}
 
-// errProxyExpired: the answer's expires_at had passed when it arrived.
-var errProxyExpired = errors.New("request: the proxy's time had run out")
+// errProxyExpired: the answer's expires_at had passed when it arrived;
+// errProxyTooFar: it is further ahead than the request asked.
+var (
+	errProxyExpired = errors.New("request: the proxy's time had run out")
+	errProxyTooFar  = errors.New("request: the proxy's expires_at is further ahead than asked")
+)
 
 // parseProxy reads item.proxy's answer {item_id, field_id, value, header,
 // prefix, host, expires_at}, members spelled exactly so, each once. A
@@ -255,9 +262,10 @@ var errProxyExpired = errors.New("request: the proxy's time had run out")
 //     and the prefix is sent alone);
 //   - a header that is not a binding's header name, a prefix over
 //     MaxProxyPrefix bytes or not visible ASCII;
-//   - an expires_at that is not a §10.1 time (UTC, milliseconds), or
-//     further ahead than the seconds asked (900 when not given) and a
-//     minute of clock skew.
+//   - an expires_at that is not a §10.1 time (UTC, milliseconds).
+//
+// An expires_at further ahead than the seconds asked (900 when not
+// given) and 5 minutes of clock skew is errProxyTooFar.
 //
 // The value, header and prefix are decoded straight from the body into
 // buffers of their own: no other copy of them is made.
@@ -308,7 +316,7 @@ func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	now := time.Now()
 	switch {
 	case exp.After(now.Add(time.Duration(asked)*time.Second + proxySkew)):
-		return nil, errParse
+		return nil, errProxyTooFar
 	case !exp.After(now):
 		return nil, errProxyExpired
 	}

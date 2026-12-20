@@ -25,17 +25,22 @@ func parse(e *entry, body json.RawMessage) (*Result, error) {
 	// "withheld": true marks the vault's cached copy (§8.2, 0.92.0; owner
 	// decision a, GC #15273), whatever else the answer carries, for every
 	// op: nothing of it is read. A live answer never carries the member,
-	// so any other value of it is not an answer.
-	var m struct {
-		Withheld json.RawMessage `json:"withheld"`
-	}
-	defer clear(m.Withheld) // a copy of part of the body
-	if json.Unmarshal(body, &m) != nil {
+	// so any other value of it, or a second one, is not an answer. Only
+	// the exact name counts: "Withheld" is another member, which an op
+	// that refuses unknown members refuses (item.proxy). The member's
+	// text is a part of body, not a copy.
+	var withheld []byte
+	n := 0
+	if !eachMember(body, func(key, raw []byte) {
+		if string(key) == "withheld" {
+			withheld, n = raw, n+1
+		}
+	}) {
 		return nil, errParse
 	}
 	switch {
-	case m.Withheld == nil:
-	case bytes.Equal(m.Withheld, []byte("true")):
+	case n == 0:
+	case n == 1 && bytes.Equal(withheld, []byte("true")):
 		return nil, errWithheld
 	default:
 		return nil, errParse

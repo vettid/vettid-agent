@@ -153,6 +153,7 @@ func (v ProxyValue) Format(s fmt.State, _ rune) { _, _ = s.Write([]byte(v.String
 // prefix or the value.
 func (v ProxyValue) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("item_id", v.ItemID), slog.String("field_id", v.FieldID), slog.String("host", v.Host),
+		slog.String("expires_at", v.ExpiresAt.UTC().Format(time.RFC3339)),
 		slog.Int("header_bytes", len(v.Header)), slog.Int("prefix_bytes", len(v.Prefix)), slog.Int("value_bytes", len(v.Value)))
 }
 
@@ -162,10 +163,11 @@ func (v ProxyValue) MarshalJSON() ([]byte, error) {
 		ItemID      string `json:"item_id"`
 		FieldID     string `json:"field_id"`
 		Host        string `json:"host"`
+		ExpiresAt   string `json:"expires_at"`
 		HeaderBytes int    `json:"header_bytes"`
 		PrefixBytes int    `json:"prefix_bytes"`
 		ValueBytes  int    `json:"value_bytes"`
-	}{v.ItemID, v.FieldID, v.Host, len(v.Header), len(v.Prefix), len(v.Value)})
+	}{v.ItemID, v.FieldID, v.Host, v.ExpiresAt.UTC().Format(time.RFC3339), len(v.Header), len(v.Prefix), len(v.Value)})
 }
 
 // LogValue logs the run's ids and the value's size, never the value.
