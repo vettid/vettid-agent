@@ -325,3 +325,34 @@ func TestPkgControlBytesInAPathOrATarget(t *testing.T) {
 		t.Error("stateStatus")
 	}
 }
+
+// The link-step guard itself: the file the links lead to has a plain name, so
+// the only control byte is in a link's target (met through a folder with one
+// in its name) or in a link's own path, and the step is unreadable and
+// records nothing.
+func TestPkgControlByteInALinkStepOnly(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("p", "/usr/libexec/x", "x")
+	f.mkdir("usr/libexec/d\x01")
+	f.link("/usr/libexec/l", "d\x01/../x")
+	f.own("p", "/usr/libexec/l", "", false)
+	got := one(f, "/usr/libexec/l")
+	if got.Final != "/usr/libexec/x" {
+		t.Fatalf("the test no longer reaches the link step alone: %+v", got)
+	}
+	if got.Status != PkgUnreadable || got.Records != nil {
+		t.Errorf("target: %+v", got)
+	}
+	f.link("/usr/libexec/m\x02", "x")
+	f.own("p", "/usr/libexec/m\x02", "", false)
+	got = one(f, "/usr/libexec/m\x02")
+	if got.Final != "/usr/libexec/x" || got.Status != PkgUnreadable || got.Records != nil {
+		t.Errorf("link path: %+v", got)
+	}
+	// the same links with plain names pass
+	f.link("/usr/libexec/n", "x")
+	f.own("p", "/usr/libexec/n", "", false)
+	if got := one(f, "/usr/libexec/n"); got.Status != PkgOK {
+		t.Errorf("plain: %+v", got)
+	}
+}

@@ -51,7 +51,7 @@ func checkLevel(fd int, owner uint32) error {
 func (c Chain) Open(elems ...string) (int, error) {
 	cur, err := unix.Open(c.Start, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, fmt.Errorf("%w: %v", ErrChain, err)
+		return -1, fmt.Errorf("%w: %w", ErrChain, err)
 	}
 	if err := checkLevel(cur, c.Owner); err != nil {
 		unix.Close(cur)
@@ -66,7 +66,7 @@ func (c Chain) Open(elems ...string) (int, error) {
 		next, err := unix.Openat(cur, el, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 		unix.Close(cur)
 		if err != nil {
-			return -1, fmt.Errorf("%w: %v", ErrChain, err)
+			return -1, fmt.Errorf("%w: %w", ErrChain, err)
 		}
 		cur = next
 		if err := checkLevel(cur, c.Owner); err != nil {

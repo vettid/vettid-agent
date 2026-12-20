@@ -1,0 +1,846 @@
+//go:build linux
+
+package checker
+
+// The pacman backend (AGENT-LINUX-RUNTIME §11.4, "How the package records are
+// read"): the owner from `pacman -Qqo <path>`, the database's folder from
+// `pacman-conf DBPath`, and the package's `mtree` (gzip, mtree(5)) in the
+// local database entry whose `desc` names that package. pacman is run with
+// LC_ALL=C and an environment of its own, from fixed absolute paths found
+// once, never through a PATH. pacman's own verdict (`pacman -Qkk`) is never
+// used: the SHA-256 and the size of the mtree entry are compared by the
+// framework, and the modification time is not.
+//
+// The lock is the presence of <DBPath>/db.lck.
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// The programs, at fixed absolute paths.
+const (
+	pacmanProg     = "/usr/bin/pacman"
+	pacmanConfProg = "/usr/bin/pacman-conf"
+	pacmanLockName = "db.lck"
+	// pacmanLocalVersionFile is the one file of the local database folder
+	// that is not a package's folder.
+	pacmanLocalVersionFile = "ALPM_DB_VERSION"
+)
+
+// Limits (chosen; not in the spec).
+const (
+	maxPacmanDesc    = 1 << 20   // bytes of one desc
+	maxPacmanMtreeGz = 128 << 20 // bytes of one mtree file, compressed
+	maxPacmanMtree   = 512 << 20 // bytes of one mtree, uncompressed
+	maxPacmanLine    = 1 << 20   // bytes of one logical line of an mtree
+	maxPacmanLocal   = 1 << 17   // entries of the local database
+	maxPacmanOut     = 1 << 20   // bytes of a program's output
+	pacmanRunTimeout = 60 * time.Second
+)
+
+// PacmanRun runs the program at prog (an absolute path) with args, and says
+// what it wrote and how it ended. An error is a program that could not be run
+// or whose output was too long; a non-zero exit is in code.
+type PacmanRun func(ctx context.Context, prog string, args ...string) (stdout, stderr []byte, code int, err error)
+
+// Pacman is the pacman database below Root ("" in production).
+type Pacman struct {
+	Root     string
+	Owner    uint32 // the owner of the folders and files: root (0) in production
+	LockWait time.Duration
+	Poll     time.Duration
+	Now      func() (int64, error)                            // CLOCK_BOOTTIME ns (tests replace it)
+	Sleep    func(ctx context.Context, d time.Duration) error // sleeps (tests replace it)
+	Run      PacmanRun                                        // runs a program (tests replace it)
+
+	mu    sync.Mutex
+	ready bool
+	dbRel []string // DBPath's elements
+	dbLog string   // DBPath, as the system spells it
+}
+
+// NewPacman is the production pacman backend.
+func NewPacman() *Pacman {
+	return &Pacman{LockWait: DefaultLockWait, Poll: lockPoll, Now: Boottime, Sleep: sleepCtx}
+}
+
+// Name is "pacman".
+func (p *Pacman) Name() string { return "pacman" }
+
+func (p *Pacman) real(s string) string {
+	if p.Root == "" {
+		return s
+	}
+	return path.Join(p.Root, s)
+}
+
+func (p *Pacman) chain(rel ...string) Chain {
+	start := "/"
+	if p.Root != "" {
+		start = p.Root
+	}
+	return Chain{Start: start, Rel: rel, Owner: p.Owner}
+}
+
+// limitedBuf keeps at most max bytes and fails the write that goes past it.
+type limitedBuf struct {
+	b   bytes.Buffer
+	max int
+}
+
+var errPacmanOut = errors.New("a program's output is too long")
+
+func (l *limitedBuf) Write(d []byte) (int, error) {
+	if l.b.Len()+len(d) > l.max {
+		return 0, errPacmanOut
+	}
+	return l.b.Write(d)
+}
+
+// runProgram is the production PacmanRun: no PATH, no locale but C, no
+// standard input, the root folder as the working folder.
+func runProgram(ctx context.Context, prog string, args ...string) ([]byte, []byte, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, pacmanRunTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, prog, args...) // #nosec G204: prog is one of the two fixed paths
+	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin"}
+	cmd.Dir = "/"
+	out, errb := &limitedBuf{max: maxPacmanOut}, &limitedBuf{max: maxPacmanOut}
+	cmd.Stdout, cmd.Stderr = out, errb
+	cmd.WaitDelay = 2 * time.Second
+	err := cmd.Run()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return out.b.Bytes(), errb.b.Bytes(), 0, nil
+	case errors.As(err, &ee) && ee.ExitCode() >= 0:
+		return out.b.Bytes(), errb.b.Bytes(), ee.ExitCode(), nil
+	}
+	return nil, nil, -1, err
+}
+
+func (p *Pacman) run(prog string, args ...string) ([]byte, []byte, int, error) {
+	f := p.Run
+	if f == nil {
+		f = runProgram
+	}
+	return f(context.Background(), p.real(prog), args...)
+}
+
+// findProg says whether the program at prog is there and fit to run as root:
+// a regular file of the owner's, executable, that no group or other can
+// write, in a folder chain of the same kind. Not there is (false, nil).
+func (p *Pacman) findProg(prog string) (bool, error) {
+	dir, base := path.Split(prog)
+	dfd, err := p.chain(strings.Split(strings.Trim(dir, "/"), "/")...).Open()
+	if err != nil {
+		if absent(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer unix.Close(dfd)
+	var st unix.Stat_t
+	if err := unix.Fstatat(dfd, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if absent(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != p.Owner || st.Mode&0o022 != 0 || st.Mode&0o111 == 0 {
+		return false, errUnread
+	}
+	return true, nil
+}
+
+// prepare finds the programs and DBPath, once. No pacman is ErrPkgNone; a
+// pacman with no pacman-conf, or a DBPath that is not a clean absolute path,
+// is an error.
+func (p *Pacman) prepare() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ready {
+		return nil
+	}
+	found, err := p.findProg(pacmanProg)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrPkgNone
+	}
+	found, err = p.findProg(pacmanConfProg)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: pacman-conf is not there", errUnread)
+	}
+	out, _, code, err := p.run(pacmanConfProg, "DBPath")
+	if err != nil || code != 0 {
+		return fmt.Errorf("%w: pacman-conf DBPath failed", errUnread)
+	}
+	s, ok := strings.CutSuffix(string(out), "\n")
+	if !ok {
+		return fmt.Errorf("%w: pacman-conf DBPath is not a line", errUnread)
+	}
+	if t, ok := strings.CutSuffix(s, "/"); ok && t != "" {
+		s = t
+	}
+	if !path.IsAbs(s) || path.Clean(s) != s || s == "/" || !plainText(s) {
+		return fmt.Errorf("%w: pacman-conf DBPath is not a clean absolute path", errUnread)
+	}
+	p.dbLog = s
+	p.dbRel = strings.Split(strings.TrimPrefix(s, "/"), "/")
+	p.ready = true
+	return nil
+}
+
+// lockText is how the lock file is named in an error.
+func (p *Pacman) lockText() string { return path.Join(p.dbLog, pacmanLockName) }
+
+// lockHeld says whether <DBPath>/db.lck is there: its presence is the lock
+// (of whatever kind it is).
+func (p *Pacman) lockHeld() (bool, error) {
+	if err := p.prepare(); err != nil {
+		return false, err
+	}
+	dfd, err := p.chain(p.dbRel...).Open()
+	if err != nil {
+		if absent(err) {
+			return false, ErrPkgNone
+		}
+		return false, err
+	}
+	defer unix.Close(dfd)
+	var st unix.Stat_t
+	if err := unix.Fstatat(dfd, pacmanLockName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if absent(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// WaitLock waits until db.lck is gone. Past LockWait it is ErrPkgLocked, and
+// the text names the file (a lock file a crashed pacman left stays for
+// good); a clock that can't be read is a lock that can't be waited for.
+func (p *Pacman) WaitLock(ctx context.Context) error {
+	clockErr := func(err error) error {
+		return fmt.Errorf("%w: no clock: %v: %s", ErrPkgLocked, err, p.lockText())
+	}
+	start, err := p.Now()
+	if err != nil {
+		return clockErr(err)
+	}
+	for {
+		held, err := p.lockHeld()
+		if err != nil {
+			return err
+		}
+		if !held {
+			return nil
+		}
+		now, err := p.Now()
+		if err != nil {
+			return clockErr(err)
+		}
+		if now-start >= int64(p.LockWait) {
+			return fmt.Errorf("%w: %s is there", ErrPkgLocked, p.lockText())
+		}
+		if err := p.Sleep(ctx, p.Poll); err != nil {
+			return err
+		}
+	}
+}
+
+// LockFree probes db.lck once.
+func (p *Pacman) LockFree() error {
+	held, err := p.lockHeld()
+	if err != nil {
+		return err
+	}
+	if held {
+		return fmt.Errorf("%w: %s is there", ErrPkgLocked, p.lockText())
+	}
+	return nil
+}
+
+// pacmanName says whether s is a package name as pacman prints one.
+func pacmanName(s string) bool {
+	if s == "" || len(s) > 255 || s[0] == '-' || s[0] == '.' {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("@._+-", c) >= 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// ownersOf asks `pacman -Qqo`: the packages that list the path, none for a
+// path no package lists. Anything else is an error.
+func (p *Pacman) ownersOf(file string) ([]string, error) {
+	out, errb, code, err := p.run(pacmanProg, "-Qqo", file)
+	if err != nil {
+		return nil, fmt.Errorf("%w: pacman -Qqo", errUnread)
+	}
+	if code == 1 && len(out) == 0 && bytes.Contains(errb, []byte("No package owns")) {
+		return nil, nil
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("%w: pacman -Qqo failed", errUnread)
+	}
+	s, ok := strings.CutSuffix(string(out), "\n")
+	if !ok || s == "" {
+		return nil, fmt.Errorf("%w: pacman -Qqo wrote no owner", errUnread)
+	}
+	var names []string
+	for _, n := range strings.Split(s, "\n") {
+		if !pacmanName(n) {
+			return nil, fmt.Errorf("%w: pacman -Qqo wrote a name that is not one", errUnread)
+		}
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for i := 1; i < len(names); i++ {
+		if names[i] == names[i-1] {
+			return nil, fmt.Errorf("%w: pacman -Qqo wrote a name twice", errUnread)
+		}
+	}
+	return names, nil
+}
+
+// installedVersion asks `pacman -Q <name>`: the version installed.
+func (p *Pacman) installedVersion(name string) (string, error) {
+	out, _, code, err := p.run(pacmanProg, "-Q", name)
+	if err != nil || code != 0 {
+		return "", fmt.Errorf("%w: pacman -Q", errUnread)
+	}
+	s, ok := strings.CutSuffix(string(out), "\n")
+	f := strings.Split(s, " ")
+	if !ok || len(f) != 2 || f[0] != name || f[1] == "" {
+		return "", fmt.Errorf("%w: pacman -Q wrote an odd line", errUnread)
+	}
+	return f[1], nil
+}
+
+// localEntry is one entry of the local database: its folder's name and what
+// its desc says.
+type localEntry struct{ dir, name, version string }
+
+// localIndex is the local database as read: the entries by %NAME%, and the
+// folders whose desc could not be read.
+type localIndex struct {
+	byName map[string][]localEntry
+	bad    []string
+}
+
+// parseDesc reads a desc: sections "%KEY%" followed by value lines up to an
+// empty line. It returns %NAME% and %VERSION%, each of which must be there
+// exactly once with one value.
+func parseDesc(b []byte) (name, version string, err error) {
+	var nName, nVer int
+	lines := strings.Split(string(b), "\n")
+	for i := 0; i < len(lines); i++ {
+		l := lines[i]
+		if l == "" {
+			continue
+		}
+		if len(l) < 3 || l[0] != '%' || l[len(l)-1] != '%' {
+			return "", "", errUnread
+		}
+		var vals []string
+		for i+1 < len(lines) && lines[i+1] != "" {
+			i++
+			vals = append(vals, lines[i])
+		}
+		switch l {
+		case "%NAME%":
+			nName++
+			if len(vals) == 1 {
+				name = vals[0]
+			}
+		case "%VERSION%":
+			nVer++
+			if len(vals) == 1 {
+				version = vals[0]
+			}
+		}
+	}
+	if nName != 1 || nVer != 1 || !pacmanName(name) || version == "" || !plainText(version) || strings.ContainsAny(version, "/ ") {
+		return "", "", errUnread
+	}
+	return name, version, nil
+}
+
+// readLocal reads every entry's desc: the local database folder is
+// searched by %NAME%, never by what a folder is called.
+func (p *Pacman) readLocal(lfd int) (*localIndex, error) {
+	dup, err := unix.Dup(lfd)
+	if err != nil {
+		return nil, errUnread
+	}
+	f := os.NewFile(uintptr(dup), "")
+	names, err := f.Readdirnames(maxPacmanLocal + 1)
+	f.Close()
+	if err != nil || len(names) > maxPacmanLocal {
+		return nil, errUnread
+	}
+	sort.Strings(names)
+	ix := &localIndex{byName: map[string][]localEntry{}}
+	for _, n := range names {
+		if n == pacmanLocalVersionFile {
+			continue
+		}
+		var st unix.Stat_t
+		if err := unix.Fstatat(lfd, n, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return nil, errUnread
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFDIR:
+		case unix.S_IFLNK: // a link where a package's folder should be
+			return nil, errUnread
+		default: // not a package's folder; pacman skips it too
+			continue
+		}
+		efd, err := unix.Openat(lfd, n, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			ix.bad = append(ix.bad, n)
+			continue
+		}
+		var b []byte
+		if err = checkLevel(efd, p.Owner); err == nil {
+			b, err = ReadOwnedFileAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644)
+		}
+		unix.Close(efd)
+		if err != nil {
+			ix.bad = append(ix.bad, n)
+			continue
+		}
+		name, ver, err := parseDesc(b)
+		if err != nil {
+			ix.bad = append(ix.bad, n)
+			continue
+		}
+		ix.byName[name] = append(ix.byName[name], localEntry{dir: n, name: name, version: ver})
+	}
+	return ix, nil
+}
+
+// find says which entry is the package name at its installed version: the
+// one entry whose desc has that %NAME% (two are a doubt), in the folder
+// <name>-<version> and at the version pacman reports. Anything else is no
+// entry (ok false), never a guess from a folder's name; an entry whose desc
+// could not be read, in a folder that might be this package's, is a doubt
+// too.
+func (ix *localIndex) find(name, installed string) (localEntry, bool) {
+	es := ix.byName[name]
+	if len(es) != 1 {
+		return localEntry{}, false
+	}
+	for _, b := range ix.bad {
+		if strings.HasPrefix(b, name+"-") { // a hint toward doubt only, never a match
+			return localEntry{}, false
+		}
+	}
+	e := es[0]
+	if e.version != installed || e.dir != e.name+"-"+e.version {
+		return localEntry{}, false
+	}
+	return e, true
+}
+
+// mtreeRec is what an mtree says of one path, as far as it is read.
+type mtreeRec struct {
+	typ     string
+	link    string
+	hasLink bool
+	size    int64
+	hasSize bool
+	sum     string
+	dup     bool
+}
+
+// Lookup asks pacman for each path's owners and reads the mtree of each owner.
+// A package that can't be told apart in the local database, or whose mtree
+// can't be read, or has no entry for the path or a duplicate one, leaves the
+// path in StateDatabase (chosen; not in the spec: "pkg_database", not
+// checked).
+func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
+	if err := p.prepare(); err != nil {
+		return nil, err
+	}
+	lfd, err := p.chain(append(append([]string(nil), p.dbRel...), "local")...).Open()
+	if err != nil {
+		if absent(err) {
+			return nil, ErrPkgNone
+		}
+		return nil, err
+	}
+	defer unix.Close(lfd)
+	owners := map[string][]string{}
+	byPkg := map[string]map[string]bool{} // package: its wanted paths
+	for _, f := range paths {
+		// A path that isn't clean and plain is never put to pacman (it is
+		// judged unreadable by the framework).
+		if !path.IsAbs(f) || path.Clean(f) != f || !plainText(f) {
+			continue
+		}
+		own, err := p.ownersOf(f)
+		if err != nil {
+			return nil, err
+		}
+		if len(own) == 0 {
+			continue
+		}
+		owners[f] = own
+		for _, o := range own {
+			if byPkg[o] == nil {
+				byPkg[o] = map[string]bool{}
+			}
+			byPkg[o][f] = true
+		}
+	}
+	out := map[string]PkgEntry{}
+	if len(owners) == 0 {
+		return out, nil
+	}
+	ix, err := p.readLocal(lfd)
+	if err != nil {
+		return nil, err
+	}
+	recs := map[string]map[string]*mtreeRec{} // package: path: record; nil map: package in doubt
+	var pkgNames []string
+	for n := range byPkg {
+		pkgNames = append(pkgNames, n)
+	}
+	sort.Strings(pkgNames)
+	for _, n := range pkgNames {
+		recs[n] = p.readPackage(lfd, ix, n, byPkg[n])
+	}
+	for f, own := range owners {
+		out[f] = combine(own, f, recs)
+	}
+	return out, nil
+}
+
+// readPackage returns the records of the wanted paths in the package's
+// mtree, or nil for a package in doubt.
+func (p *Pacman) readPackage(lfd int, ix *localIndex, name string, want map[string]bool) map[string]*mtreeRec {
+	installed, err := p.installedVersion(name)
+	if err != nil {
+		return nil
+	}
+	e, ok := ix.find(name, installed)
+	if !ok {
+		return nil
+	}
+	efd, err := unix.Openat(lfd, e.dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil
+	}
+	defer unix.Close(efd)
+	if checkLevel(efd, p.Owner) != nil {
+		return nil
+	}
+	gz, err := ReadOwnedFileAt(efd, "mtree", maxPacmanMtreeGz, p.Owner, -1, 0o644)
+	if err != nil {
+		return nil // no mtree, or not a file fit to read
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return nil
+	}
+	defer zr.Close()
+	m, err := parseMtree(&capReader{r: zr, left: maxPacmanMtree}, want)
+	if err != nil {
+		return nil
+	}
+	if m == nil {
+		m = map[string]*mtreeRec{}
+	}
+	return m
+}
+
+// capReader fails, rather than ends, when more than left bytes are asked.
+type capReader struct {
+	r    io.Reader
+	left int64
+}
+
+var errMtreeBig = errors.New("an mtree is too long")
+
+func (c *capReader) Read(b []byte) (int, error) {
+	if c.left <= 0 {
+		// one more byte decides between "exactly the limit" and "past it"
+		var one [1]byte
+		n, err := c.r.Read(one[:])
+		if n > 0 {
+			return 0, errMtreeBig
+		}
+		return 0, err
+	}
+	if int64(len(b)) > c.left {
+		b = b[:c.left]
+	}
+	n, err := c.r.Read(b)
+	c.left -= int64(n)
+	return n, err
+}
+
+// combine makes the entry for one path from its owners' records.
+func combine(own []string, f string, recs map[string]map[string]*mtreeRec) PkgEntry {
+	e := PkgEntry{Owners: own, Size: -1}
+	doubt := func() PkgEntry { return PkgEntry{Owners: own, Size: -1, State: StateDatabase} }
+	var rs []*mtreeRec
+	for _, o := range own {
+		m := recs[o]
+		r := m[f]
+		if m == nil || r == nil || r.dup || r.typ == "" {
+			return doubt()
+		}
+		rs = append(rs, r)
+	}
+	var target *string
+	for i, r := range rs {
+		switch r.typ {
+		case "file":
+			e.Regular = true
+		case "dir":
+			e.Folder = true
+		case "link":
+			if !r.hasLink || r.link == "" || i > 0 && (target == nil || *target != r.link) {
+				return doubt()
+			}
+			t := r.link
+			target = &t
+		default:
+			return doubt()
+		}
+		if i > 0 && (rs[0].typ == "link") != (r.typ == "link") {
+			return doubt() // a link in one package, something else in another
+		}
+	}
+	e.Target = target
+	if len(rs) == 1 && rs[0].typ == "file" && rs[0].sum != "" {
+		e.Algo, e.Sum = "sha256", rs[0].sum
+		if rs[0].hasSize {
+			e.Size = rs[0].size
+		}
+	}
+	return e
+}
+
+// ---- mtree(5)
+
+// mtreeUnescape decodes `\ooo` (three octal digits), the only escape mtree(5)
+// has; any other backslash, and a NUL, is refused.
+func mtreeUnescape(s string) (string, bool) {
+	if !strings.Contains(s, `\`) {
+		return s, !strings.Contains(s, "\x00")
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\\' {
+			b.WriteByte(c)
+			continue
+		}
+		if i+4 > len(s) {
+			return "", false
+		}
+		d := s[i+1 : i+4]
+		if d[0] < '0' || d[0] > '3' || d[1] < '0' || d[1] > '7' || d[2] < '0' || d[2] > '7' {
+			return "", false
+		}
+		v := (d[0]-'0')<<6 | (d[1]-'0')<<3 | (d[2] - '0')
+		if v == 0 {
+			return "", false
+		}
+		b.WriteByte(v)
+		i += 3
+	}
+	return b.String(), true
+}
+
+var errMtree = errors.New("an mtree is not in the format")
+
+// mtreeKeys are the keywords this reads; every other one is ignored.
+var mtreeKeys = map[string]bool{"type": true, "link": true, "size": true, "sha256digest": true}
+
+// scanLines splits on "\n" only (a carriage return is part of the line).
+func scanLines(data []byte, atEOF bool) (int, []byte, error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
+func mtreeSpace(r rune) bool { return r == ' ' || r == '\t' }
+
+// parseMtree reads an mtree as mtree(5) says: `/set` and `/unset` defaults,
+// `\ooo` escapes, lines continued with a backslash, `#` comment lines, the
+// keywords type, link, size and sha256digest. Each name must start with "./"
+// (or be "." alone, which is not recorded); what is left after the "./" must
+// be a clean relative path, and a name that isn't is refused, so is any line
+// it can't read. Only the paths in want are returned; one listed twice is
+// marked dup.
+func parseMtree(r io.Reader, want map[string]bool) (map[string]*mtreeRec, error) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64<<10), maxPacmanLine)
+	sc.Split(scanLines)
+	out := map[string]*mtreeRec{}
+	defaults := map[string]string{}
+	var cont strings.Builder
+	pending := false
+	for sc.Scan() {
+		line := sc.Text()
+		if !pending && strings.HasPrefix(strings.TrimLeft(line, " \t"), "#") {
+			continue // a comment line ends where it ends, whatever it ends with
+		}
+		if t, ok := strings.CutSuffix(line, `\`); ok {
+			cont.WriteString(t)
+			pending = true
+			if cont.Len() > maxPacmanLine {
+				return nil, errMtree
+			}
+			continue
+		}
+		if pending {
+			cont.WriteString(line)
+			line, pending = cont.String(), false
+			cont.Reset()
+			if len(line) > maxPacmanLine {
+				return nil, errMtree
+			}
+		}
+		line = strings.Trim(line, " \t")
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		f := strings.FieldsFunc(line, mtreeSpace)
+		switch f[0] {
+		case "/set":
+			kv, err := mtreeKeywords(f[1:])
+			if err != nil {
+				return nil, err
+			}
+			for k, v := range kv {
+				defaults[k] = v
+			}
+			continue
+		case "/unset":
+			for _, k := range f[1:] {
+				if k == "all" {
+					defaults = map[string]string{}
+				}
+				delete(defaults, k)
+			}
+			continue
+		}
+		if f[0][0] == '/' {
+			return nil, errMtree // no other special command
+		}
+		name, ok := mtreeUnescape(f[0])
+		if !ok {
+			return nil, errMtree
+		}
+		kv, err := mtreeKeywords(f[1:])
+		if err != nil {
+			return nil, err
+		}
+		if name == "." {
+			continue
+		}
+		rel, ok := strings.CutPrefix(name, "./")
+		if !ok || rel == "" || path.Clean(rel) != rel || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+			return nil, errMtree
+		}
+		p := "/" + rel
+		if !want[p] {
+			continue
+		}
+		if old, seen := out[p]; seen {
+			old.dup = true
+			continue
+		}
+		get := func(k string) (string, bool) {
+			if v, ok := kv[k]; ok {
+				return v, true
+			}
+			v, ok := defaults[k]
+			return v, ok
+		}
+		rec := &mtreeRec{}
+		rec.typ, _ = get("type")
+		if v, ok := get("link"); ok {
+			rec.link, rec.hasLink = v, true
+		}
+		if v, ok := get("size"); ok {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n < 0 || v != strconv.FormatInt(n, 10) {
+				return nil, errMtree
+			}
+			rec.size, rec.hasSize = n, true
+		}
+		if v, ok := get("sha256digest"); ok {
+			v = strings.ToLower(v)
+			if len(v) != 64 || strings.Trim(v, "0123456789abcdef") != "" {
+				return nil, errMtree
+			}
+			rec.sum = v
+		}
+		out[p] = rec
+	}
+	if err := sc.Err(); err != nil || pending {
+		return nil, errMtree
+	}
+	return out, nil
+}
+
+// mtreeKeywords reads "key=value" words; the keys this reads are checked for
+// the right form, escapes decoded, and one given twice is refused. A word
+// without "=" is a flag, and the other keywords are ignored.
+func mtreeKeywords(words []string) (map[string]string, error) {
+	kv := map[string]string{}
+	for _, w := range words {
+		k, v, ok := strings.Cut(w, "=")
+		if !ok || !mtreeKeys[k] {
+			continue
+		}
+		if _, dupKey := kv[k]; dupKey {
+			return nil, errMtree
+		}
+		dv, ok := mtreeUnescape(v)
+		if !ok {
+			return nil, errMtree
+		}
+		kv[k] = dv
+	}
+	return kv, nil
+}

@@ -7,8 +7,8 @@ package checker
 // system's, each path resolved through its links with every link listed by a
 // package, the final regular file owned by exactly one package and unchanged
 // (its digest and size; a changed time or mode alone is not a change), and
-// what each file's record is in admin.json. A backend (dpkg here, rpm and
-// pacman later) answers only what its database says; everything else is
+// what each file's record is in admin.json. A backend (dpkg and pacman here, rpm
+// later) answers only what its database says; everything else is
 // here, so the three judge alike.
 
 import (
