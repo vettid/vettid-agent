@@ -131,9 +131,10 @@ func TestPacmanFilesListThatCannotBeRead(t *testing.T) {
 		"mode":      func(d string) { os.Chmod(filepath.Join(d, "files"), 0o600) },
 		"missing":   func(d string) { os.Remove(filepath.Join(d, "files")) },
 		"malformed": func(d string) { put(t, filepath.Join(d, "files"), "%FILES%\n/usr/x\n") },
-		"too big": func(d string) {
+		"too big": func(d string) { // a valid list one byte past 64 MiB
 			f := filepath.Join(d, "files")
-			if err := os.Truncate(f, maxPacmanFiles+1); err != nil {
+			put(t, f, "%FILES%\n")
+			if err := os.Truncate(f, 64<<20+1); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -176,6 +177,19 @@ func TestPacmanLocalFolderChangedDuringTheRead(t *testing.T) {
 	_, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}})
 	if !errors.Is(err, ErrPkgLocked) || pkgErrCode(err) != CodePkgLocked || !strings.Contains(err.Error(), "local") {
 		t.Fatalf("%v", err)
+	}
+	// a change of the folder's ctime alone (a chmod to the same mode)
+	b := newFakeArch(t)
+	b.install("gnome", "/usr/lib/h", "AAAA")
+	c2 := b.checker()
+	b.onRun = func(n int) {
+		if n == 5 {
+			time.Sleep(30 * time.Millisecond)
+			os.Chmod(filepath.Join(b.fs.root, b.dbRel, "local"), 0o755)
+		}
+	}
+	if _, _, err := c2.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}}); !errors.Is(err, ErrPkgLocked) {
+		t.Fatalf("ctime: %v", err)
 	}
 	// and a read with no change is fine
 	a.onRun = nil
@@ -396,7 +410,7 @@ func TestPacmanRunnerOverflowWithAFailingExit(t *testing.T) {
 		t.Fatalf("%v %v", m, err)
 	}
 	// stderr too
-	script("pacman", "head -c 3000000 /dev/zero | tr '\\0' a >&2\necho \"error: No package owns $2\" >&2\nexit 1\n")
+	script("pacman", "echo \"error: No package owns $2\" >&2\nhead -c 3000000 /dev/zero | tr '\\0' a >&2\nexit 1\n")
 	p = &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
 	if m, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
 		t.Fatalf("stderr: %v %v", m, err)
