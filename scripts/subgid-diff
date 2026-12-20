@@ -25,7 +25,7 @@ if [ "${VETTID_DIFF_INSTALL:-}" = 1 ]; then
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends uidmap util-linux passwd libc-bin coreutils
   elif command -v dnf >/dev/null 2>&1; then
-    dnf -y -q install shadow-utils util-linux glibc-common coreutils
+    dnf -y -q install shadow-utils util-linux glibc-common coreutils libcap
   else
     echo "no apt-get or dnf" >&2
     exit 2
@@ -35,7 +35,16 @@ fi
 for p in newgidmap getent setpriv sleep; do
   command -v "$p" >/dev/null 2>&1 || { echo "missing: $p" >&2; exit 2; }
 done
-echo "newgidmap: $(command -v newgidmap) $(stat -c '%A %U' "$(command -v newgidmap)") $(getcap "$(command -v newgidmap)" 2>/dev/null || true)"
+ngm=$(command -v newgidmap)
+echo "newgidmap: $ngm $(stat -c '%A %U' "$ngm") $(getcap "$ngm" 2>/dev/null || true)"
+# Fedora ships newgidmap with the file capability cap_setgid=ep, not setuid.
+# A package installed inside a container can come without the capability
+# (the xattr isn't kept on every storage driver); put back what the package
+# ships, so the judge is newgidmap as installed on a real system.
+if [ ! -u "$ngm" ] && command -v setcap >/dev/null 2>&1 && [ -z "$(getcap "$ngm" 2>/dev/null)" ]; then
+  setcap cap_setgid=ep "$ngm"
+  echo "newgidmap had no file capability here; set cap_setgid=ep as the package ships it: $(getcap "$ngm")"
+fi
 
 # What decides whether a map can be written, for the log: the root mount (a
 # "nosuid" there would make newgidmap an ordinary program) and the kernel's
