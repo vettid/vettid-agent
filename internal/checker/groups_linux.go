@@ -49,6 +49,12 @@ type ProcGroups struct {
 	// an error, leaves the (sd-pam) exemption unproven: an error is
 	// "groups_proc" where the exemption would decide, never a guess.
 	ManagerPID func(ctx context.Context, uid uint32) (int, error)
+	// Subgid holds the member's /etc/subgid ranges the scan found clean
+	// (DecideSubgid gives them, and only under a clean verdict whose digests
+	// still match): outside the first user namespace a gid in them is
+	// accepted as fewer real groups (§11.4). Nil accepts none, and any group
+	// beyond the database's is "groups_differ", as before.
+	Subgid SubgidAccept
 	// ManagerStart, when not 0, is the start time the manager must have: the
 	// one the caller accepted with the pid (the checker's result). The scan
 	// reads the start right after the pid and, when it is another, has no
@@ -701,12 +707,10 @@ func (sc *scanState) judge(pfd, tfd, pid, tid int, start uint64, who string) (st
 		return "", ""
 	}
 	// The groups of a process outside the first user namespace that are
-	// beyond the database's, and so any gid inside the member's /etc/subgid
-	// ranges, are not accepted here (chosen; not in the spec): the spec
-	// accepts them only on the strength of the overlap scan of those ranges
-	// (getent, the policy-check oneshot's admin.json half), which is not
-	// built. Until it is, such a process is "groups_differ", the member's
-	// rootless containers with subgid groups included.
+	// beyond the database's are accepted only inside the member's subgid
+	// ranges the scan found clean (compare, ProcGroups.Subgid); any other
+	// group, and every subgid when no clean verdict was given, is
+	// "groups_differ".
 	d := named()
 	if gid != "" {
 		d += " gid " + gid
@@ -787,6 +791,13 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 		// Outside the first user namespace fewer groups are accepted
 		// (§11.4).
 		return true, ""
+	case !first && sc.subgidFewer(groups):
+		// A process outside the first user namespace (a rootless container
+		// whose image gives its root supplementary groups) holds gids that
+		// map to the member's subgids: accepted as fewer real groups only
+		// for a gid inside a range the scan found clean (ProcGroups.Subgid,
+		// §11.4). Any other group beyond the database's is not.
+		return true, ""
 	case first && sc.subsetOK && subset(groups, sc.want):
 		// Fewer groups in the first user namespace (or a thread whose
 		// namespace map can't be read, which counts as the first), with
@@ -818,6 +829,22 @@ func (sc *scanState) compare(st Status, first bool) (bool, string) {
 		return false, strconv.FormatUint(uint64(missing[0]), 10)
 	}
 	return false, ""
+}
+
+// subgidFewer says every group is the database's or inside an accepted subgid
+// range. The four Gid fields are compared with the database's set alone
+// (compare's first loop): a gid in a range is accepted among the groups only
+// (chosen; not in the spec, which says "groups").
+func (sc *scanState) subgidFewer(groups map[uint32]bool) bool {
+	if len(sc.g.Subgid) == 0 {
+		return false
+	}
+	for v := range groups {
+		if !sc.want[v] && !sc.g.Subgid.Has(v) {
+			return false
+		}
+	}
+	return true
 }
 
 // RunHelperUnitPrefix is what the name of a run helper's service unit begins

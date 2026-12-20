@@ -6,17 +6,21 @@ package checker
 // digests the helper compares, D of polkit's inputs (AGENT-LINUX-CHECKER
 // §5.2) and those of /etc/subgid and nsswitch.conf (§11.5). The package
 // check and the allowed helper programs' digests are PackagePolicy's
-// (pkgpolicy_linux.go, which wraps this); the subgid scan and the member's
-// service-manager subject are not built, so the part says "not checked" with
-// the spec's code external:policycheck, and (UnbuiltPolicy alone) holds no files.
+// (pkgpolicy_linux.go, which wraps this); the subgid scan is
+// subgidscan_linux.go's and its verdict is the part's "subgid_scan"; the
+// member's service-manager subject is not built, so the part says "not
+// checked" with the spec's code external:policycheck, and (UnbuiltPolicy
+// alone) holds no files.
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
@@ -84,9 +88,22 @@ func UnbuiltPolicy(in Inputs, subgid, nsswitch string) func(context.Context) Adm
 // readings differ, if either failed, or if the folders are not the four,
 // the verdict is "undecided".
 func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source) func(context.Context) AdminPolicy {
-	return func(context.Context) AdminPolicy {
+	return UnbuiltPolicyScan(in, subgid, nsswitch, src, nil)
+}
+
+// UnbuiltPolicyScan is UnbuiltPolicyWith with the subgid scan (§11.4): the
+// scan runs once, on the first call, after the two digests are read, and the
+// answer is the part's "subgid_scan" with those digests (the scanner keeps it,
+// so the oneshot's second check does not scan again and a digest that changed
+// between the two checks makes it undecided). A nil scanner makes no scan: the
+// field says so (undecided, not run), as before. An overlap or an undecided
+// adds its code to the part's not-checked codes (chosen; not in the spec):
+// "subgid_overlap:<group>" with the group's name made safe for a code, or
+// "subgid_<word>" of the reason.
+func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, sc *SubgidScanner) func(context.Context) AdminPolicy {
+	return func(ctx context.Context) AdminPolicy {
 		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}},
-			Rules: UndecidedRules(RulesReasonNoDigest)}
+			Rules: UndecidedRules(RulesReasonNoDigest), Scan: UndecidedScan(ScanReasonUnset)}
 		start, err := Boottime()
 		if err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoClock)
@@ -117,6 +134,17 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		}
 		if p.Nsswitch, err = FileSum(nsswitch, now, int64(time.Second)); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoNsswitch)
+		}
+		if sc != nil {
+			p.Scan = sc.Verdict(ctx, p.Subgid, p.Nsswitch)
+			switch p.Scan.Verdict {
+			case ScanOverlap:
+				p.NotChecked = append(p.NotChecked, "subgid_overlap:"+admincheck.Name(sc.Group()))
+			case ScanUndecided:
+				if p.Scan.Reason != ScanReasonNoDigest { // the digest's own code is there
+					p.NotChecked = append(p.NotChecked, strings.TrimPrefix(p.Scan.Reason, "external:"))
+				}
+			}
 		}
 		return p
 	}

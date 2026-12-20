@@ -1,0 +1,226 @@
+package checker
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+)
+
+const passwdText = "root:x:0:0:r:/root:/bin/sh\n" +
+	"alice:x:1000:1000:a:/home/alice:/bin/sh\n" +
+	"alias:x:1000:1000:a:/home/alice:/bin/sh\n" +
+	"bob:x:1001:1001:b:/home/bob:/bin/sh\n" +
+	"dup:x:1001:1001:b:/home/bob:/bin/sh\n" +
+	"dup:x:1000:1000:c:/home/c:/bin/sh\n"
+
+func accounts(t *testing.T) *admincheck.Accounts {
+	t.Helper()
+	a, err := admincheck.ParseAccounts(passwdText, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// Which lines are the member's, as newgidmap counts them: by name, by uid, by
+// another account name with the member's uid.
+func TestMemberRangesWhoseLine(t *testing.T) {
+	acc := accounts(t)
+	for name, c := range map[string]struct {
+		file string
+		want []SubRange
+	}{
+		"by name":                        {"alice:100000:65536\n", []SubRange{{100000, 65536}}},
+		"by uid":                         {"1000:100000:10\n", []SubRange{{100000, 10}}},
+		"by another name with the uid":   {"alias:200000:5\n", []SubRange{{200000, 5}}},
+		"all three, in file order":       {"alice:100:1\n1000:200:1\nalias:300:1\n", []SubRange{{100, 1}, {200, 1}, {300, 1}}},
+		"another member's line":          {"bob:100000:65536\n", nil},
+		"another member's line by uid":   {"1001:100000:65536\n", nil},
+		"a name known to nobody":         {"carol:100000:65536\n", nil},
+		"a name that is a uid of nobody": {"4242:100000:65536\n", nil},
+		// "dup" is listed first for uid 1001, as getpwnam gives it, so it is
+		// bob's, though a later entry has the member's uid.
+		"a name whose first entry is another uid": {"dup:100000:65536\n", nil},
+		"no final newline":                        {"alice:100:7", []SubRange{{100, 7}}},
+		"blank lines and comments":                {"\n# alice:x:y\n\nalice:100:7\n", []SubRange{{100, 7}}},
+		"an empty file":                           {"", nil},
+		"a range of no gids":                      {"alice:100:0\n", nil},
+		"the highest range":                       {"alice:4294967294:2\n", []SubRange{{4294967294, 2}}},
+		"a line of another with a bad shape":      {"bob:x:y:z:1\nbob\n:::\n", nil},
+		"an owner with a space is another":        {"alice :100:1\n alice:100:1\n", nil},
+		"a name in other case is another":         {"Alice:100:1\n", nil},
+	} {
+		got, err := MemberRanges([]byte(c.file), acc, 1000)
+		if err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %v %v, want %v", name, got, err, c.want)
+		}
+	}
+}
+
+// A line of the member's that isn't exactly name:start:count in plain decimals
+// is an error with the syntax reason.
+func TestMemberRangesRefusesBadLines(t *testing.T) {
+	acc := accounts(t)
+	for name, line := range map[string]string{
+		"a leading zero in the start": "alice:0100:5",
+		"a leading zero in the count": "alice:100:05",
+		"a double zero":               "alice:00:5",
+		"a plus sign":                 "alice:+100:5",
+		"a minus sign":                "alice:100:-5",
+		"spaces in the start":         "alice: 100:5",
+		"a space after the count":     "alice:100:5 ",
+		"a carriage return":           "alice:100:5\r",
+		"a hex number":                "alice:0x10:5",
+		"letters":                     "alice:a:b",
+		"an empty start":              "alice::5",
+		"an empty count":              "alice:100:",
+		"two fields":                  "alice:100",
+		"one field":                   "alice",
+		"four fields":                 "alice:100:5:1",
+		"four fields, the last empty": "alice:100:5:",
+		"by uid, two fields":          "1000:100",
+		"by uid, four fields":         "1000:100:5:6",
+		"by alias, a sign":            "alias:+1:5",
+		"a number of eleven digits":   "alice:10000000000:5",
+		"past the highest gid":        "alice:4294967295:2",
+		"a count that is too large":   "alice:1:4294967296",
+		"a count past 32 bits":        "alice:1:99999999999",
+		"a decimal point":             "alice:1.0:5",
+		"a thousands separator":       "alice:1,000:5",
+		"a unicode digit":             "alice:١٠٠:5",
+	} {
+		_, err := MemberRanges([]byte("bob:1:1\n"+line+"\n"), acc, 1000)
+		var se *SubgidError
+		if !errors.As(err, &se) || se.Reason != ScanReasonSyntax {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A NUL anywhere, even in another's line, is refused.
+	if _, err := MemberRanges([]byte("bob:1:1\x00\nalice:100:5\n"), acc, 1000); err == nil {
+		t.Error("a NUL byte accepted")
+	}
+	// A good line after a bad one is not reached: the file is refused whole.
+	if r, err := MemberRanges([]byte("alice:0100:5\nalice:100:5\n"), acc, 1000); err == nil || r != nil {
+		t.Errorf("%v %v", r, err)
+	}
+}
+
+// A file with a line to judge and a member the account file doesn't hold is
+// an error, but a file with nothing to judge is not.
+func TestMemberRangesNeedsTheMember(t *testing.T) {
+	acc := accounts(t)
+	if _, err := MemberRanges([]byte("alice:100:5\n"), acc, 4242); err == nil {
+		t.Error("an unknown member accepted")
+	}
+	if _, err := MemberRanges([]byte("alice:100:5\n"), nil, 1000); err == nil {
+		t.Error("no account file accepted")
+	}
+	if r, err := MemberRanges([]byte("# nothing\n\n"), nil, 1000); err != nil || r != nil {
+		t.Errorf("%v %v", r, err)
+	}
+}
+
+func TestMergeRanges(t *testing.T) {
+	for name, c := range map[string]struct{ in, want []SubRange }{
+		"none":             {nil, nil},
+		"one":              {[]SubRange{{10, 5}}, []SubRange{{10, 5}}},
+		"disjoint, sorted": {[]SubRange{{30, 5}, {10, 5}}, []SubRange{{10, 5}, {30, 5}}},
+		"touching":         {[]SubRange{{10, 5}, {15, 5}}, []SubRange{{10, 10}}},
+		"overlapping":      {[]SubRange{{10, 10}, {15, 10}}, []SubRange{{10, 15}}},
+		"contained":        {[]SubRange{{10, 10}, {12, 2}}, []SubRange{{10, 10}}},
+		"empty ones leave": {[]SubRange{{10, 0}, {20, 1}}, []SubRange{{20, 1}}},
+		"equal":            {[]SubRange{{10, 10}, {10, 10}}, []SubRange{{10, 10}}},
+	} {
+		in := append([]SubRange(nil), c.in...)
+		if got := MergeRanges(c.in); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %v", name, got)
+		}
+		if !reflect.DeepEqual(in, c.in) {
+			t.Errorf("%s: the input was changed", name)
+		}
+	}
+}
+
+func TestSubRangeHas(t *testing.T) {
+	r := SubRange{100, 10}
+	for g, want := range map[uint32]bool{99: false, 100: true, 109: true, 110: false} {
+		if r.Has(g) != want {
+			t.Errorf("%d: %v", g, !want)
+		}
+	}
+	if (SubRange{100, 0}).Has(100) {
+		t.Error("an empty range holds a gid")
+	}
+}
+
+func recorded(sub, nss string, scan AdminScan) AdminPolicy {
+	return AdminPolicy{Subgid: sub, Nsswitch: nss, Scan: scan}
+}
+
+// The helper accepts the ranges only from a clean verdict under digests that
+// still match, and a local group inside a range stops it whatever the file
+// says.
+func TestDecideSubgid(t *testing.T) {
+	ranges := []SubRange{{100000, 65536}, {1000000, 10}}
+	clean := AdminScan{Verdict: ScanClean}
+	local := []admincheck.Group{{Name: "wheel", GID: 10}, {Name: "users", GID: 100}}
+	for name, c := range map[string]struct {
+		rec       AdminPolicy
+		sub, nss  string
+		local     []admincheck.Group
+		accepted  bool
+		code      string
+		detailHas string
+	}{
+		"clean, digests match":                   {recorded("a", "b", clean), "a", "b", local, true, "", ""},
+		"clean, subgid digest changed":           {recorded("a", "b", clean), "x", "b", local, false, SubgidNotChecked, ""},
+		"clean, nsswitch digest changed":         {recorded("a", "b", clean), "a", "x", local, false, SubgidNotChecked, ""},
+		"clean, no digest read now":              {recorded("a", "b", clean), "", "b", local, false, SubgidNotChecked, ""},
+		"clean, no digest read now (nss)":        {recorded("a", "b", clean), "a", "", local, false, SubgidNotChecked, ""},
+		"clean, none recorded, none now":         {recorded("", "", clean), "", "", local, false, SubgidNotChecked, ""},
+		"overlap, digests match":                 {recorded("a", "b", AdminScan{ScanOverlap, ScanReasonOverlap}), "a", "b", local, false, SubgidOverlap, ""},
+		"undecided, digests match":               {recorded("a", "b", UndecidedScan(ScanReasonGetent)), "a", "b", local, false, SubgidUndecided, ""},
+		"unset scan":                             {recorded("a", "b", UndecidedScan(ScanReasonUnset)), "a", "b", local, false, SubgidUndecided, ""},
+		"an unknown verdict":                     {recorded("a", "b", AdminScan{Verdict: "fine"}), "a", "b", local, false, SubgidUndecided, ""},
+		"no verdict":                             {recorded("a", "b", AdminScan{}), "a", "b", local, false, SubgidUndecided, ""},
+		"a local group inside a range":           {recorded("a", "b", clean), "a", "b", []admincheck.Group{{Name: "sssd-mapped", GID: 165535}}, false, SubgidOverlap, "range 100000:65536 holds gid 165535"},
+		"a local group in the second":            {recorded("a", "b", clean), "a", "b", []admincheck.Group{{Name: "x", GID: 1000009}}, false, SubgidOverlap, "range 1000000:10 holds gid 1000009, group x"},
+		"a local group just outside":             {recorded("a", "b", clean), "a", "b", []admincheck.Group{{Name: "x", GID: 1000010}, {Name: "y", GID: 99999}}, true, "", ""},
+		"a local overlap beats a changed digest": {recorded("a", "b", clean), "z", "b", []admincheck.Group{{Name: "x", GID: 100000}}, false, SubgidOverlap, "group x"},
+	} {
+		acc, code, detail := DecideSubgid(c.rec, c.sub, c.nss, ranges, c.local)
+		if code != c.code || (code == "") != c.accepted || (acc != nil) != c.accepted {
+			t.Errorf("%s: %v %q", name, acc, code)
+			continue
+		}
+		if c.detailHas != "" && !strings.Contains(detail, c.detailHas) {
+			t.Errorf("%s: detail %q", name, detail)
+		}
+		if c.accepted && !acc.Has(100000) && !acc.Has(165535) || c.accepted && acc.Has(165536) || c.accepted && acc.Has(99999) {
+			t.Errorf("%s: accepted %v", name, acc)
+		}
+		if !c.accepted && detail != "" && c.code != SubgidOverlap {
+			t.Errorf("%s: a detail for no overlap: %q", name, detail)
+		}
+	}
+	// With no ranges a clean verdict accepts nothing, and says so.
+	acc, code, _ := DecideSubgid(recorded("a", "b", clean), "a", "b", nil, local)
+	if code != "" || acc.Has(1) {
+		t.Errorf("%v %q", acc, code)
+	}
+	// The zero value accepts nothing.
+	if (SubgidAccept(nil)).Has(0) {
+		t.Error("nil accepts")
+	}
+}
+
+func TestDecideSubgidDetailNamesSafely(t *testing.T) {
+	_, _, d := DecideSubgid(recorded("a", "b", AdminScan{Verdict: ScanClean}), "a", "b",
+		[]SubRange{{500, 5}}, []admincheck.Group{{Name: "bad\nname\x1b[0m", GID: 502}})
+	if strings.ContainsAny(d, "\n\x1b") || !strings.Contains(d, "range 500:5 holds gid 502") {
+		t.Errorf("%q", d)
+	}
+}
