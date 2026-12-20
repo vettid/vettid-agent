@@ -423,6 +423,12 @@ func TestRootPacmanFilesOfAnotherOwner(t *testing.T) {
 			c := a.checker()
 			chown(filepath.Join(a.fs.root, a.dbRel, "local/gnome-1.0-1", file))
 			_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}, {Path: "/usr/lib/z"}})
+			if file == "files" { // no path's owners can be counted
+				if err == nil || pkgErrCode(err) != CodePkgDatabase {
+					t.Fatalf("%v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
