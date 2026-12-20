@@ -37,7 +37,7 @@ func TestHostAdminRefusalEndsRuns(t *testing.T) {
 	var aborts atomic.Int32
 	lh := startLinkHost(t, 1, func(h *serviceHost) {
 		h.MemberAdminSeen = seen
-		h.AbortRuns = func() { aborts.Add(1) }
+		h.AbortRuns = func() func() { aborts.Add(1); return func() {} }
 	})
 	lh.stubAs(t, memberA) // a link whose runs keep something
 	if lh.current() == nil {

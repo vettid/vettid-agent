@@ -164,8 +164,9 @@ type serviceHost struct {
 	MemberAdminSeen <-chan struct{}
 	// AbortRuns, if set, ends every run of the member's in flight, its
 	// process tree ended and its slot cleaned up (Windows:
-	// serviceSlots.abortMemberRuns).
-	AbortRuns func()
+	// serviceSlots.abortMemberRuns). The func it returns is called once
+	// the member's link is closed.
+	AbortRuns func() (linkClosed func())
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
 	// KeyLine is what status says of the keys where the protector's name
@@ -750,7 +751,8 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 func (h *serviceHost) memberFoundAdmin() {
 	h.endMCP()
 	if h.AbortRuns != nil {
-		h.AbortRuns()
+		// Called once dropCurrentLink has returned, or panicked.
+		defer h.AbortRuns()()
 	}
 	h.dropCurrentLink()
 }
@@ -877,7 +879,7 @@ func (h *serviceHost) status(rw io.ReadWriter, admin bool) {
 		out.exit(1)
 		return
 	}
-	writeStatusKeys(out, h.Dir, v, rec, time.Now(), h.KeyLine)
+	writeStatusView(out, h.Dir, v, rec, time.Now(), h.KeyLine, false)
 	clear(rec.Device)
 	clear(rec.Leash)
 	h.writeSlots(out, admin)

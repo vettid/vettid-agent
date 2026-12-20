@@ -126,6 +126,18 @@ type runOutcome struct {
 	TimedOut bool
 	Stopped  bool
 	WaitErr  error
+	// OwnStop: the run was stopped by the end of the context it was
+	// started under (launch's ctx) while the service's run context still
+	// ran: before its launch, while it ran, or while its standard input
+	// was written. Which context that is, and so why it ended, is the
+	// caller's to say. Processes is how many processes the run's job held
+	// when its end began (runstart.EndResult.Processes, or Error's for a
+	// refusal after the resume; -1 not known, 0 for a run not launched),
+	// and EndConfirmed says the job's end is confirmed (or nothing was
+	// launched).
+	OwnStop      bool
+	Processes    int
+	EndConfirmed bool
 	// LinkRead says the held working folder has been read after the job
 	// ended (Done's runstart.EndResult): until then BecameLink, Tag and
 	// LinkErr say nothing, and the folder is not known clean (a refusal
@@ -294,6 +306,8 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		unusable = ss.endChecked(pr.gen, slot, "")
 		_, derr := ss.done(pr.lease, nil, nil, unusable)
 		o.Stopped, o.Err = true, errors.Join(errors.New("the service is stopping"), derr)
+		o.OwnStop = ctx.Err() != nil && ss.runCtx.Err() == nil
+		o.EndConfirmed = true // nothing was launched
 		return o
 	}
 	// Both outputs are read at once, from the program's first byte
@@ -325,6 +339,11 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 	if err != nil {
 		var re *runstart.Error
 		o.Started = errors.As(err, &re) && re.Started
+		// Decided now, before Done: a program cut while its standard
+		// input was written (Spec.Stop) by its own context's end is
+		// stopped as a running one is. A refusal of its own is not, even
+		// if that context ends during the cleanup.
+		o.OwnStop = re != nil && re.Started && re.StopCut && ctx.Err() != nil && ss.runCtx.Err() == nil
 		// A run account found not denied scheduled tasks holds runs, not
 		// only this one. Folders that could not be read refuse this run
 		// only: whether an entry is missing is not known.
@@ -338,6 +357,11 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 			o.LinkRead, o.BecameLink, o.Tag, o.LinkErr = true, res.BecameLink, res.Tag, res.LinkErr
 		}
 		o.Err = errors.Join(err, derr)
+		if re != nil {
+			// From Done, which may have finished the refusal's cleanup,
+			// read under the slots' lock.
+			o.Processes, o.EndConfirmed = res.Processes, res.JobEnded
+		}
 		if reading.Load() {
 			// The starter closed the outputs it gave: the readers end, and
 			// what they read (which may hold the value) is cleared.
@@ -364,7 +388,9 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		go func() { readErr <- readOutput(r.Stderr) }()
 	}
 	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, r.Deadline))
+	o.OwnStop = o.Stopped && ctx.Err() != nil && ss.runCtx.Err() == nil
 	res, derr := ss.done(pr.lease, r, nil, unusable)
+	o.Processes, o.EndConfirmed = res.Processes, res.JobEnded
 	if !o.Exited && res.Exited {
 		o.Exited, o.Exit = true, res.ExitCode
 	}

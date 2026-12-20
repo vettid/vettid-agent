@@ -505,7 +505,7 @@ func TestRunAnsweredInTimeHandedOn(t *testing.T) {
 	}, nil)
 	r := runReq()
 	lates := make(chan struct{}, 1)
-	r.Late = func(*Result, *Error) { lates <- struct{}{} }
+	r.Late = func(string, *Result, *Error) { lates <- struct{}{} }
 	out, err := e.c.Run(context.Background(), r)
 	if err != nil || out.Pending || out.Result == nil || string(out.Result.Run.Value) != secret {
 		t.Fatalf("Run: %+v, %v", out, err)
@@ -620,10 +620,12 @@ func TestRunLateHandedToRun(t *testing.T) {
 			return ok(runBody(`"` + secret + `"`)), nil
 		}, nil)
 		lates := make(chan got, 2)
+		lateIDs := make(chan string, 2)
 		r := runReq()
-		r.Late = func(res *Result, err *Error) {
+		r.Late = func(id string, res *Result, err *Error) {
 			// Called after the lock: the client answers here.
 			_, _ = e.c.Status(context.Background(), "01JB2Z6V9K3M4N5P6Q7R8S9XY0")
+			lateIDs <- id
 			lates <- got{res, err}
 		}
 		out, err := e.c.Run(context.Background(), r)
@@ -640,6 +642,11 @@ func TestRunLateHandedToRun(t *testing.T) {
 		case g = <-lates:
 		case <-time.After(10 * time.Second):
 			t.Fatalf("%s: Late was not called", how)
+		}
+		// Late is told the request's id: it may come before the caller
+		// has read Run's answer.
+		if id := <-lateIDs; id != out.RequestID || id == "" {
+			t.Errorf("%s: Late was given the id %q, Run answered %q", how, id, out.RequestID)
 		}
 		switch how {
 		case "approved":
@@ -684,7 +691,7 @@ func TestRunStatusApart(t *testing.T) {
 		}, func(o *Options) { o.RunsApart = apart })
 		late := make(chan struct{})
 		r := runReq()
-		r.Late = func(*Result, *Error) { close(late) }
+		r.Late = func(string, *Result, *Error) { close(late) }
 		out, err := e.c.Run(context.Background(), r)
 		if err != nil || !out.Pending {
 			t.Fatalf("apart %v: Run: %+v, %v", apart, out, err)

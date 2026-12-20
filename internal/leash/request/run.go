@@ -66,12 +66,14 @@ type RunRequest struct {
 	// Env is the request's own variables; nil or empty leaves it out.
 	Env map[string]string
 	// Late, if set, takes the run's final outcome when it comes after Run
-	// returned (pending, or an error with the request's id): the value
-	// (res, which Late then owns and wipes) or why there is none (err).
-	// It is called once, on the request's goroutine, after the client's
-	// lock is released, and must not block for long. Without it a late
-	// value is zeroed on arrival (ErrRunNotStarted, ErrRunLate).
-	Late func(res *Result, err *Error)
+	// returned (pending, or an error with the request's id): the
+	// request's id, then the value (res, which Late then owns and wipes)
+	// or why there is none (err). It may come before Run's caller has
+	// read Run's answer: the id is given here too. It is called once, on
+	// the request's goroutine, after the client's lock is released, and
+	// must not block for long. Without it a late value is zeroed on
+	// arrival (ErrRunNotStarted, ErrRunLate).
+	Late func(id string, res *Result, err *Error)
 }
 
 // check refuses a request the vault would refuse as bad_request for its

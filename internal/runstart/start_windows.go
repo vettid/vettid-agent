@@ -195,7 +195,16 @@ type Error struct {
 	// and LinkErr say nothing (a refusal whose cleanup is pending may not
 	// have read the folder yet).
 	LinkRead bool
-	Err      error
+	// Processes is how many processes the job held when the refusal's
+	// end of it began (as EndResult.Processes): 0 when no job was made
+	// or none was running, -1 when the job could not be read.
+	// JobEnded says the job's end is confirmed, or no job was made.
+	Processes int
+	JobEnded  bool
+	// StopCut says Spec.Stop cut the write to the program's standard
+	// input: the refusal is the stop's, not the program's or the start's.
+	StopCut bool
+	Err     error
 
 	retry func() error
 }
@@ -286,6 +295,14 @@ type EndResult struct {
 	// running, so its outputs were closed by the processes themselves.
 	// False when it held one, or could not be read.
 	JobEmpty bool
+	// Processes is how many processes the job held when the first End
+	// began, read with JobEmpty before the job was ended: what was still
+	// running when the end came. -1 when the job could not be read.
+	Processes int
+	// JobEnded says the job's end is confirmed: terminated, and read
+	// empty after (endJob). False while it is not (the End's error is
+	// then Pending).
+	JobEnded bool
 }
 
 // ErrNotExited: Wait's time passed with the program still running.
@@ -343,6 +360,10 @@ func (r *Run) End() (EndResult, error) {
 	if !r.jobEnded && !r.emptyRead {
 		ids, err := jobProcesses(r.job)
 		r.result.JobEmpty = err == nil && len(ids) == 0
+		r.result.Processes = len(ids)
+		if err != nil {
+			r.result.Processes = -1
+		}
 		r.emptyRead = true
 	}
 	if !r.jobEnded {
@@ -381,11 +402,25 @@ func (r *Run) End() (EndResult, error) {
 		}
 	}
 	errs = append(errs, removeDesk(&r.ws, &r.desk, r.Logon)...)
+	r.result.JobEnded = r.jobEnded
 	if len(errs) > 0 {
 		return r.result, &Error{Step: stepEnd, Pending: true, Err: errors.Join(errs...)}
 	}
 	r.ended = true
 	return r.result, nil
+}
+
+// readProcs reads, once, how many processes the job holds, before its
+// end: -1 when they cannot be listed. No job: none.
+func (st *starter) readProcs() {
+	if st.procsRead || st.job == 0 {
+		return
+	}
+	ids, err := jobProcesses(st.job)
+	st.procs, st.procsRead = len(ids), true
+	if err != nil {
+		st.procs = -1
+	}
 }
 
 // removeDesk removes the logon SID's station entry (ws non-zero) and
@@ -444,6 +479,12 @@ type starter struct {
 	tag      uint32
 	linkErr  error
 	linkRead bool
+	// procs is how many processes the job held when its end began
+	// (readProcs; -1 not read), once procsRead.
+	procs     int
+	procsRead bool
+	// stopCut: Spec.Stop cut the standard input's write (writeStdin).
+	stopCut bool
 	// goneAfter is how long the launcher-gone check took.
 	goneAfter time.Duration
 }
@@ -525,7 +566,11 @@ func refuse(step string, err error) error { return &Error{Step: step, Err: err} 
 // found of the held folder; if the cleanup is left pending, e.Finish runs
 // it again and carries that too.
 func (st *starter) refused(e *Error) {
-	carry := func() { e.BecameLink, e.Tag, e.LinkErr, e.LinkRead = st.link, st.tag, st.linkErr, st.linkRead }
+	carry := func() {
+		e.BecameLink, e.Tag, e.LinkErr, e.LinkRead = st.link, st.tag, st.linkErr, st.linkRead
+		e.Processes, e.JobEnded = st.procs, st.job == 0
+	}
+	e.StopCut = st.stopCut // set before the refusal, never by its retry
 	cerr := st.cleanup()
 	carry()
 	if cerr != nil {
@@ -871,7 +916,9 @@ func (st *starter) writeStdin() error {
 		late = errors.New("the program did not read its standard input within the run's time limit")
 	case <-st.s.Stop:
 		late = errors.New("the service is stopping, or the run's call ended")
+		st.stopCut = true
 	}
+	st.readProcs()
 	if err := windows.TerminateJobObject(st.job, 1); err != nil {
 		late = errors.Join(late, fmt.Errorf("ending the job: %w", err))
 	}
@@ -1009,6 +1056,7 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 // is not done twice.
 func (st *starter) cleanup() error {
 	var errs []error
+	st.readProcs()
 	if st.job != 0 {
 		if err := endJob(st.job, 5*time.Second); err != nil {
 			errs = append(errs, err)

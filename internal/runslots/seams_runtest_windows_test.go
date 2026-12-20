@@ -109,6 +109,43 @@ func TestDoneRefusalLateLink(t *testing.T) {
 	}
 }
 
+// Done gives a refused start's count of processes and whether its job's
+// end is confirmed as its cleanup found them, copied under the slots'
+// lock: finished within Done, or left pending and finished by a later
+// Tidy.
+func TestDoneRefusalProcesses(t *testing.T) {
+	for _, finishInDone := range []bool{true, false} {
+		c := config(t)
+		s := open(t, c)
+		l, err := s.Take(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok := finishInDone
+		var refusal *runstart.Error
+		refusal = runstart.PendingError(runstart.StepSecretWrite, errors.New("a refusal"), func() error {
+			if !ok {
+				refusal.Processes = 2
+				return errors.New("the job is not confirmed ended")
+			}
+			refusal.Processes, refusal.JobEnded = 2, true
+			return nil
+		})
+		refusal.Processes = 3
+		res, err := l.Done(nil, refusal)
+		want := runstart.EndResult{Processes: 2, JobEnded: finishInDone}
+		if res.Processes != want.Processes || res.JobEnded != want.JobEnded || (err == nil) != finishInDone {
+			t.Fatalf("finished in Done %v: Done gave %d processes, confirmed %v, %v", finishInDone, res.Processes, res.JobEnded, err)
+		}
+		if !finishInDone {
+			ok = true
+			if st := s.Tidy()[0]; st.State != Free || st.LateRefusal == nil || !st.LateRefusal.JobEnded || st.LateRefusal.Processes != 2 {
+				t.Fatalf("after Tidy: %v %+v", st.State, st.LateRefusal)
+			}
+		}
+	}
+}
+
 // A key/ replaced before its DELETE open (ErrKeyChanged) marks the slot,
 // through a restart, until Repaired.
 func TestKeyChangedMarksSlot(t *testing.T) {

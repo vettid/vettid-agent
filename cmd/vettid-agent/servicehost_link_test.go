@@ -689,13 +689,14 @@ func TestHostLinkClosedForAdminMember(t *testing.T) {
 					reads++
 					return tc.admin(reads)
 				}
-				h.AbortRuns = func() {
+				h.AbortRuns = func() func() {
 					_, runs := lh.links()
 					c, _ := runs[0].state()
 					mu.Lock()
 					aborts++
 					closedAtAbort = c
 					mu.Unlock()
+					return func() {}
 				}
 			})
 			lh.stubAs(t, memberA)
@@ -723,13 +724,27 @@ func TestHostLinkClosedForAdminMember(t *testing.T) {
 // TestHostAdminSeenEndsAll: told by the channel that the member is an
 // administrator (MemberAdminSeen), the host ends the stub's open
 // session, ends the member's runs in flight (AbortRuns), and closes the
-// kept link.
+// kept link; only then is AbortRuns's func called (the runs' lines are
+// written after the link is closed and what it kept cleared).
 func TestHostAdminSeenEndsAll(t *testing.T) {
 	seen := make(chan struct{}, 1)
 	var aborts atomic.Int32
-	lh := startLinkHost(t, 1, func(h *serviceHost) {
+	var lh *linkHost
+	linkClosed := make(chan [2]int, 1)
+	lh = startLinkHost(t, 1, func(h *serviceHost) {
 		h.MemberAdminSeen = seen
-		h.AbortRuns = func() { aborts.Add(1) }
+		h.AbortRuns = func() func() {
+			aborts.Add(1)
+			return func() {
+				_, runs := lh.links()
+				c, _ := runs[0].state()
+				gone := 0
+				if lh.current() == nil {
+					gone = 1
+				}
+				linkClosed <- [2]int{c, gone}
+			}
+		}
 	})
 	s := lh.stubOpen(t, memberA)
 	seen <- struct{}{}
@@ -741,5 +756,30 @@ func TestHostAdminSeenEndsAll(t *testing.T) {
 	_, runs := lh.links()
 	if closed, _ := runs[0].state(); closed != 1 {
 		t.Fatalf("runs closed %d times", closed)
+	}
+	select {
+	case got := <-linkClosed:
+		if got != [2]int{1, 1} {
+			t.Fatalf("at the abort's link-closed call: runs closed %d times, the link dropped %d", got[0], got[1])
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the abort's link-closed func was not called")
+	}
+}
+
+// The abort's link-closed func is called even when the link's drop
+// panics: the runs it ended are not left waiting for it.
+func TestHostAdminLinkClosedOnPanic(t *testing.T) {
+	called := false
+	h := &serviceHost{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h.link = &hostLink{closed: make(chan struct{})}
+	h.dropLinkHook = func(*hostLink) { panic("the drop") }
+	h.AbortRuns = func() func() { return func() { called = true } }
+	func() {
+		defer func() { _ = recover() }()
+		h.memberFoundAdmin()
+	}()
+	if !called {
+		t.Fatal("the link-closed func was not called after a panic in the drop")
 	}
 }

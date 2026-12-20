@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"io"
+	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/protect"
 	"github.com/vettid/vettid-agent/internal/state"
@@ -134,5 +138,54 @@ func TestStatusDPAPINotices(t *testing.T) {
 	writeStatus(&out, "dir", &state.View{Protector: "tpm", CreatedAt: now}, rec, now)
 	if strings.Contains(out.String(), protect.TextDPAPIDomain) || asked != 1 {
 		t.Errorf("tpm:\n%s", out.String())
+	}
+}
+
+// Status says runs and proxies are off for the connector in the agent's
+// account only: the service's status (writeStatusView with runsOff
+// false) has its own lines for runs, which work there.
+func TestStatusRunsOffOnlyInAgentAccount(t *testing.T) {
+	rec := &pairing.Record{Phase: pairing.PhasePaired, Device: []byte(`{"name":"a","device_id":"d","vault_id":"v"}`)}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	view := &state.View{Protector: "tpm", CreatedAt: now}
+	const lock = "Read without taking the state directory's lock"
+
+	var out bytes.Buffer
+	writeStatus(&out, "dir", view, rec, now)
+	if o := out.String(); !strings.Contains(o, mcp.TextRunsOff+"\n"+lock) {
+		t.Errorf("agent's account:\n%s", o)
+	}
+
+	out.Reset()
+	writeStatusView(&out, "dir", view, rec, now, "", false)
+	if o := out.String(); strings.Contains(o, "Runs and proxies are off") || !strings.Contains(o, "Paired: yes") || !strings.Contains(o, lock) {
+		t.Errorf("service:\n%s", o)
+	}
+}
+
+// The service's status of a paired pairing (serviceHost.status) does not
+// say runs and proxies are off; its slot lines say what runs do.
+func TestServiceStatusPairedNoRunsOff(t *testing.T) {
+	v := newVault(t)
+	dir := pairedDir(t, v)
+	h := &serviceHost{Dir: dir, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		resolve:   func(string) state.Protector { return cmdTestProtector{} },
+		SlotLines: func() []string { return []string{"Run slot 1: free."} }}
+	client, server := net.Pipe()
+	defer client.Close()
+	go func() {
+		defer server.Close()
+		h.status(server, false)
+	}()
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := channel.SendRequest(client, channel.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	code, err := channel.Relay(client, &out)
+	o := out.String()
+	if err != nil || code != 0 || !strings.Contains(o, "Paired: yes") || !strings.Contains(o, "Run slot 1: free.") ||
+		strings.Contains(o, "Runs and proxies are off") {
+		t.Errorf("status: %d %v\n%s", code, err, o)
 	}
 }

@@ -258,10 +258,13 @@ func programMain() int {
 	_, _ = os.Stderr.WriteString(stderrMarker)
 	if os.Getenv(outliveEnv) == "1" {
 		// A child that holds neither output, so they end with the
-		// program, and is still running at the run's end.
+		// program, and is still running at the run's end. Detached: with
+		// no console, none is made for it, so the job holds the child
+		// alone (a console host would be a second process).
 		exe, _ := os.Executable()
 		cmd := exec.Command(exe)
 		cmd.Env = []string{outliveChildEnv + "=1", "SystemRoot=" + os.Getenv("SystemRoot")}
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
 		_ = cmd.Start()
 	}
 	return 0
@@ -364,6 +367,7 @@ type outcome struct {
 	GoneAfter    string   `json:"gone_after,omitempty"`
 	Link         bool     `json:"link,omitempty"`
 	JobEmpty     bool     `json:"job_empty,omitempty"`
+	Processes    int      `json:"processes"`
 	EndErr       string   `json:"end_err,omitempty"`
 	Calls        []string `json:"calls"`
 	// StationClean says the station's list holds no entry for the run's
@@ -757,6 +761,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	}
 	o.Link = res.BecameLink
 	o.JobEmpty = res.JobEmpty
+	o.Processes = res.Processes
 	_ = r.Stdout.Close()
 	_ = r.Stderr.Close()
 	o.StationClean = stationClean(o.Logon)
@@ -1075,8 +1080,8 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 	switch sc.Name {
 	case "plain":
 		// Nothing of the run is left at its end.
-		if !o.JobEmpty {
-			t.Error("the job held a process at the end of a run whose program exited alone")
+		if !o.JobEmpty || o.Processes != 0 {
+			t.Errorf("the job held a process at the end of a run whose program exited alone (%d)", o.Processes)
 		}
 	case "deadline-at-resume":
 		// The run's deadline is taken just before the program's resume,
@@ -1090,9 +1095,10 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	case "outlive":
 		// A child still running at the end: the job is not empty, so the
-		// outputs are not known to be all the run wrote.
-		if o.JobEmpty || !o.Ran {
-			t.Errorf("a child that outlives the program: job empty %v, ran %v", o.JobEmpty, o.Ran)
+		// outputs are not known to be all the run wrote; the end found
+		// that one child.
+		if o.JobEmpty || !o.Ran || o.Processes != 1 {
+			t.Errorf("a child that outlives the program: job empty %v, ran %v, %d processes ended", o.JobEmpty, o.Ran, o.Processes)
 		}
 	case "readback-fail":
 		refused(launcher.StepTokenReadBack)

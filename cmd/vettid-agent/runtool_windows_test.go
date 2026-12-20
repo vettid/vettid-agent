@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -461,17 +462,17 @@ func TestToolRunReferred(t *testing.T) {
 		res := &request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: value}}
 		switch tc.late {
 		case "value":
-			late(res, nil)
+			late(testRunID, res, nil)
 		case "denied":
-			late(nil, &request.Error{Code: "denied", Text: "Declined."})
+			late(testRunID, nil, &request.Error{Code: "denied", Text: "Declined."})
 		case "lapsed":
-			late(nil, &request.Error{Code: "approval_timeout", Text: "Too late."})
+			late(testRunID, nil, &request.Error{Code: "approval_timeout", Text: "Too late."})
 		case "stopped":
-			late(nil, request.ErrStopped)
+			late(testRunID, nil, request.ErrStopped)
 			tr.Close()
 		case "closed-then-value":
-			late(nil, request.ErrStopped)
-			late(res, nil)
+			late(testRunID, nil, request.ErrStopped)
+			late(testRunID, res, nil)
 		}
 		got, known, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
 		code, _ := codeOf(err)
@@ -534,7 +535,7 @@ func TestToolRunKeptExpires(t *testing.T) {
 	if n := tr.Kept(); n != 1 {
 		t.Fatalf("kept %d while waiting, want 1", n)
 	}
-	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+	a.got[0].Late(testRunID, &request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
 	got, _, _ := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
 	if got == nil || got.Answer == nil {
 		t.Fatalf("Status: %+v", got)
@@ -585,7 +586,7 @@ func TestToolRunKeptForItsCaller(t *testing.T) {
 	if _, err := tr.Run(memberCtx(), call("env", "TOKEN")); err != nil {
 		t.Fatal(err)
 	}
-	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+	a.got[0].Late(testRunID, &request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
 	got, known, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
 	if !known || err != nil || got == nil || got.Answer == nil || string(got.Answer.Stdout) != "ok" {
 		t.Fatalf("the caller that asked: %+v %v %v", got, known, err)
@@ -656,10 +657,10 @@ func TestToolRunSessionEnds(t *testing.T) {
 		switch how {
 		case "value after Close":
 			tr.Close()
-			a.got[0].Late(res, nil)
+			a.got[0].Late(testRunID, res, nil)
 		case "value at Close":
 			tr.beforeClaim = tr.Close
-			a.got[0].Late(res, nil)
+			a.got[0].Late(testRunID, res, nil)
 		}
 		waitCalls(t, f, []string{`reserve C:\tools\git.exe`, "release"})
 		if how != "pending after Close" && strings.Trim(string(value), "\x00") != "" {
@@ -684,7 +685,7 @@ func TestToolRunSessionEnds(t *testing.T) {
 		res := &request.Result{Op: request.OpRun, Run: &request.RunValue{Value: value}}
 		if how == "after Close" {
 			tr.Close()
-			ref.late(res, nil)
+			ref.late(testRunID, res, nil)
 		} else {
 			tr.beforeClaim = tr.Close
 			if a, err := ref.start(memberCtx(), res); a != nil || err != request.ErrStopped {
@@ -718,7 +719,7 @@ func TestToolRunPanicContained(t *testing.T) {
 				if err != nil || o == nil || o.Pending == nil {
 					t.Fatalf("%s: Run: %+v %v", desc, o, err)
 				}
-				a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+				a.got[0].Late(testRunID, &request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
 				o, _, err = statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
 			}
 			if code, text := codeOf(err); o != nil || code != "run_failed" || text != TextRunInterrupted {
@@ -744,7 +745,7 @@ func TestToolRunStartingThenRunning(t *testing.T) {
 	if _, err := tr.Run(memberCtx(), call("env", "TOKEN")); err != nil {
 		t.Fatal(err)
 	}
-	a.got[0].Late(&request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+	a.got[0].Late(testRunID, &request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
 	waitCalls(t, f, []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"})
 	if o, _, err := tr.Status(memberCtx(), testRunID); err != nil || o.Pending == nil || o.Pending.Text != request.TextRunStarting {
 		t.Errorf("before the start is confirmed: %+v %v", o, err)
@@ -1006,6 +1007,9 @@ func TestToolRunMemberAbortEndsRun(t *testing.T) {
 	a.answer = valueAnswer(a, "S3cret")
 	tr := newTestToolRuns(f, a)
 	tr.bg = bg
+	// The service's own log: what reaches the system log.
+	sink := &recordSink{}
+	tr.log = slog.New(&eventLogHandler{sink: sink, name: "work"})
 	got := make(chan *mcp.RunOutcome, 1)
 	go func() {
 		o, _ := tr.Run(memberCtx(), call("env", "TOKEN"))
@@ -1024,7 +1028,7 @@ func TestToolRunMemberAbortEndsRun(t *testing.T) {
 		t.Fatal("the member's abort did not reach the run")
 	}
 	f.mu.Lock()
-	f.launched = runOutcome{Started: true, Stopped: true, LinkRead: true, Output: []byte("ok")}
+	f.launched = runOutcome{Slot: 1, Started: true, Stopped: true, OwnStop: true, Processes: 2, EndConfirmed: true, LinkRead: true, Output: []byte("ok")}
 	f.mu.Unlock()
 	gate <- struct{}{} // launch returns, as it does once its context ends
 	select {
@@ -1035,7 +1039,155 @@ func TestToolRunMemberAbortEndsRun(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the call did not end")
 	}
+	// The run's end is logged once, with its request id, the job's
+	// processes when the end began and whether the end was confirmed;
+	// never the value.
+	line := strings.Join(sink.lines, "\n")
+	want := "W pairing work: " + msgRunEndedAdmin + " request_id=" + testRunID + " slot=1 processes=2"
+	if strings.Count(line, want) != 1 || strings.Count(line, "administrator") != 1 || strings.Contains(line, "S3cret") {
+		t.Errorf("log: %q", line)
+	}
 }
+
+// lockedBuffer is a log sink read while a run's goroutine may write.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// A run whose value came with no request id runs under its call's
+// context: its stop is the call's end, never logged as the member found
+// an administrator.
+func TestToolRunNoIDNotLoggedAsAdmin(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true,
+		launched: runOutcome{Slot: 1, Started: true, Stopped: true, OwnStop: true, Processes: 1, EndConfirmed: true, LinkRead: true}}
+	a := &fakeAsker{}
+	a.answer = func(context.Context) (*request.Outcome, error) {
+		a.value = []byte("S3cret")
+		return &request.Outcome{Result: &request.Result{Op: request.OpRun,
+			Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: a.value}}}, nil
+	}
+	tr := newTestToolRuns(f, a)
+	// The member's run context is another context than the call's.
+	bg, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tr.bg = bg
+	var logged bytes.Buffer
+	tr.log = slog.New(slog.NewTextHandler(&logged, nil))
+	if o, _ := tr.Run(memberCtx(), call("env", "TOKEN")); o != nil {
+		t.Fatalf("a stopped run answered %+v", o)
+	}
+	if strings.Contains(logged.String(), "administrator") {
+		t.Errorf("log: %q", logged.String())
+	}
+}
+
+// A late answer that comes before Run has kept the run under its id
+// still logs the id: Late gives it.
+func TestToolRunLateBeforeKeepLogsID(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true,
+		launched: runOutcome{Slot: 2, Started: true, Stopped: true, OwnStop: true, Processes: 1, EndConfirmed: false, LinkRead: true}}
+	a := &fakeAsker{}
+	var logged lockedBuffer
+	const want = `msg="a run's end could not be confirmed: the member is an administrator" request_id=` + testRunID +
+		" slot=2 processes=1"
+	a.answer = func(context.Context) (*request.Outcome, error) {
+		// The vault's approval and value come before Run returns pending,
+		// and the run is stopped and logged before Run keeps it.
+		a.got[0].Late(testRunID, &request.Result{Op: request.OpRun,
+			Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: []byte("S3cret")}}, nil)
+		for end := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), "administrator"); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				break
+			}
+		}
+		return &request.Outcome{Pending: true, RequestID: testRunID, Waiting: true, Text: "t"}, nil
+	}
+	tr := newTestToolRuns(f, a)
+	tr.log = slog.New(slog.NewTextHandler(&logged, nil))
+	if _, err := tr.Run(memberCtx(), call("env", "TOKEN")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logged.String(), want) {
+		t.Fatalf("log: %q", logged.String())
+	}
+}
+
+// A run stopped by the service's stop, not the member's abort, logs no
+// administrator line.
+func TestToolRunServiceStopNotLoggedAsAdmin(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true,
+		launched: runOutcome{Slot: 1, Started: true, Stopped: true, Processes: 2, EndConfirmed: true, LinkRead: true}}
+	a := &fakeAsker{}
+	a.answer = valueAnswer(a, "S3cret")
+	tr := newTestToolRuns(f, a)
+	var logged bytes.Buffer
+	tr.log = slog.New(slog.NewTextHandler(&logged, nil))
+	if o, _ := tr.Run(memberCtx(), call("env", "TOKEN")); o != nil {
+		t.Fatalf("a stopped run answered %+v", o)
+	}
+	if strings.Contains(logged.String(), "administrator") {
+		t.Errorf("log: %q", logged.String())
+	}
+}
+
+// A run the member's abort stops writes its line only once the member's
+// link is closed (bgClosed): before, nothing is logged.
+func TestToolRunAdminLineAfterLinkClosed(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true,
+		launched: runOutcome{Slot: 1, Started: true, Stopped: true, OwnStop: true, Processes: 2, EndConfirmed: true, LinkRead: true}}
+	a := &fakeAsker{}
+	a.answer = valueAnswer(a, "S3cret")
+	tr := newTestToolRuns(f, a)
+	bg, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	closed := make(chan struct{})
+	tr.bg, tr.bgClosed = bg, closed
+	var logged lockedBuffer
+	tr.log = slog.New(&eventLogHandler{sink: &lockedSink{w: &logged}, name: "work"})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = tr.Run(memberCtx(), call("env", "TOKEN"))
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if strings.Contains(logged.String(), "administrator") {
+		t.Fatalf("logged before the link closed: %q", logged.String())
+	}
+	// The value is wiped before the wait, not after it.
+	if len(a.value) == 0 || strings.Trim(string(a.value), string(rune(0))) != "" {
+		t.Fatalf("the value is kept while the line waits: %d bytes", len(a.value))
+	}
+	close(closed)
+	<-done
+	want := "W pairing work: " + msgRunEndedAdmin + " request_id=" + testRunID + " slot=1 processes=2"
+	if strings.Count(logged.String(), want) != 1 {
+		t.Fatalf("log: %q", logged.String())
+	}
+}
+
+// lockedSink is an eventSink over a lockedBuffer, one line per event.
+type lockedSink struct{ w *lockedBuffer }
+
+func (l *lockedSink) line(k, m string) error {
+	_, err := l.w.Write([]byte(k + " " + m + "\n"))
+	return err
+}
+func (l *lockedSink) Info(_ uint32, m string) error    { return l.line("I", m) }
+func (l *lockedSink) Warning(_ uint32, m string) error { return l.line("W", m) }
+func (l *lockedSink) Error(_ uint32, m string) error   { return l.line("E", m) }
 
 // TestMemberRunCtx: the member's run context ends with abortMemberRuns,
 // and runs asked for after get a new one; the service's run context
@@ -1052,16 +1204,34 @@ func TestMemberRunCtx(t *testing.T) {
 	if tr.bg != first {
 		t.Fatal("a link's runs are not under the member's run context")
 	}
-	ss.abortMemberRuns()
+	linkClosed := ss.abortMemberRuns()
 	if first.Err() == nil {
 		t.Fatal("the abort did not end the member's runs")
 	}
 	if ss.runCtx.Err() != nil {
 		t.Fatal("the abort ended the service's run context")
 	}
-	next := ss.memberRunCtx()
-	if next == first || next.Err() != nil {
+	// The runs' lines wait for the link's close, not the abort.
+	select {
+	case <-tr.bgClosed:
+		t.Fatal("the link was taken for closed at the abort")
+	default:
+	}
+	next, nextClosed := ss.memberRun()
+	if next == first || next.Err() != nil || nextClosed == tr.bgClosed {
 		t.Fatal("no new context after the abort")
+	}
+	linkClosed()
+	linkClosed()
+	select {
+	case <-tr.bgClosed:
+	default:
+		t.Fatal("the link's close was not passed on")
+	}
+	select {
+	case <-nextClosed:
+		t.Fatal("the next runs' link was taken for closed")
+	default:
 	}
 	ss.runCancel()
 	if next.Err() == nil {

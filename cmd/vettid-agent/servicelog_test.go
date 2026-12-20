@@ -81,3 +81,37 @@ func TestEventLogHandlerAllowlist(t *testing.T) {
 		}
 	}
 }
+
+// The administrator finding's lines pass on the run's request id, slot
+// and count as the service's log writes them, and nothing else; a value
+// that fails its check is left out. Another message with the
+// same keys, or the keys given by With, pass on none of them.
+func TestEventLogHandlerRunStoppedAdmin(t *testing.T) {
+	sink := &recordSink{}
+	log := slog.New(&eventLogHandler{sink: sink, name: "work"})
+	const id = "01JB2Z6V9K3M4N5P6Q7R8S9XY0"
+	log.Warn(msgRunEndedAdmin, "request_id", id, "slot", 1, "processes", 3, "end_confirmed", true, "started", true, "value", "S3cret")
+	log.Warn(msgRunEndUnconfirmedAdmin, "request_id", "", "slot", 2, "processes", -1)
+	log.Warn(msgRunEndedAdmin, "request_id", `C:\ProgramData\VettID`, "slot", "S3cret", "processes", "x")
+	log.Warn(msgRunEndedAdmin, "request_id", "81JB2Z6V9K3M4N5P6Q7R8S9XY0", "slot", 1, "processes", 0)
+	log.Warn(msgRunEndedAdmin, "request_id", "01jb2z6v9k3m4n5p6q7r8s9xy0", "slot", 1, "processes", 0)
+	log.Warn(msgRunEndedAdmin, "request_id", "01JB2Z6V9K3M4N5P6Q7R8S9XYU", "slot", 1, "processes", 0)
+	log.With("request_id", id, "slot", 1).Warn("tool call", "request_id", id, "processes", 3, "outcome", "ok")
+	log.Info("agent.request: a run's late outcome was handed to its run", "id", id, "request_id", id)
+	log.With("request_id", id, "processes", 3).Warn(msgRunEndedAdmin, "slot", 1)
+	want := []string{
+		"W pairing work: " + msgRunEndedAdmin + " request_id=" + id + " slot=1 processes=3",
+		"W pairing work: " + msgRunEndUnconfirmedAdmin + " slot=2 processes=-1",
+		"W pairing work: " + msgRunEndedAdmin,
+		"W pairing work: " + msgRunEndedAdmin + " slot=1 processes=0",
+		"W pairing work: " + msgRunEndedAdmin + " slot=1 processes=0",
+		"W pairing work: " + msgRunEndedAdmin + " slot=1 processes=0",
+		"W pairing work: tool call outcome=ok",
+		"I pairing work: agent.request: a run's late outcome was handed to its run",
+		"W pairing work: " + msgRunEndedAdmin + " slot=1",
+	}
+	got, w := strings.Join(sink.lines, string(rune(10))), strings.Join(want, string(rune(10)))
+	if got != w {
+		t.Fatalf("logged:%c%s%cwant:%c%s", 10, got, 10, 10, w)
+	}
+}
