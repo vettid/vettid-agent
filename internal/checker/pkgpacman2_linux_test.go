@@ -657,3 +657,35 @@ func TestPacmanAllowlistSeam(t *testing.T) {
 		t.Fatalf("with the allowlist off: %v", err)
 	}
 }
+
+// libalpm names an entry by its folder: a desc that says another name or
+// version is not trusted, and the entry has no name (its files list counts).
+func TestPacmanDescThatDisagreesWithItsFolder(t *testing.T) {
+	for name, desc := range map[string]string{
+		"another name":    "%NAME%\nyyy\n\n%VERSION%\n1-1\n\n",
+		"another version": "%NAME%\nzzz\n\n%VERSION%\n2-1\n\n",
+		"agrees":          "%NAME%\nzzz\n\n%VERSION%\n1-1\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newFakeArch(t)
+			a.install("foo", "/usr/lib/f", "F")
+			a.extraLocal["zzz-1-1"] = map[string]string{"files": "%FILES%\nusr/lib/f\n\n", "desc": desc}
+			p := a.pacman()
+			lfd, err := p.chain("var", "lib", "pacman", "local").Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(lfd)
+			ix, err := p.readLocal(lfd, map[string]bool{"/usr/lib/f": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if named := len(ix.byName["zzz"]) + len(ix.byName["yyy"]); (name == "agrees") != (named == 1) {
+				t.Fatalf("named entries: %d", named)
+			}
+			if len(ix.claims["/usr/lib/f"]) != 2 {
+				t.Fatalf("%v", ix.claims)
+			}
+		})
+	}
+}
