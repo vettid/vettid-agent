@@ -550,7 +550,7 @@ func TestPacmanEntryThatCannotBeReadMightBeThePackages(t *testing.T) {
 	a.install("foo", "/usr/lib/f", "F")
 	a.install("foo-bar", "/usr/lib/fb", "FB")
 	a.install("baz", "/usr/lib/z", "Z")
-	a.extraLocal["foo-3.0-1"] = map[string]string{"desc": "garbage with no sections"}
+	a.extraLocal["foo-3.0-1"] = map[string]string{"desc": "garbage with no sections", "files": "%FILES%\n\n"}
 	got := a.check(PkgInput{Path: "/usr/lib/f"}, PkgInput{Path: "/usr/lib/fb"}, PkgInput{Path: "/usr/lib/z"})
 	if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK || got[2].Status != PkgOK {
 		t.Fatalf("%+v", got)

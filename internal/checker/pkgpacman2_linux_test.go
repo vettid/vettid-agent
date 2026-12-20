@@ -124,10 +124,21 @@ func TestParseFiles(t *testing.T) {
 	}
 }
 
-// A files list that can't be read, is too big or isn't in the format is a
-// doubt for a package whose name prefixes its folder, as an unreadable desc.
+// A files list that can't be read (or is missing, too big, or not in the
+// format) in any entry means no path's owners can be counted: every path is
+// not checked (pkg_database), the unrelated ones too. An unreadable desc only
+// loses the entry's name: a doubt for a package whose name prefixes its
+// folder.
 func TestPacmanFilesListThatCannotBeRead(t *testing.T) {
-	for name, mutate := range map[string]func(dir string){
+	setup := func(t *testing.T) (*fakeArch, *PkgChecker, string) {
+		a := newFakeArch(t)
+		a.install("foo", "/usr/lib/f", "F")
+		a.install("baz", "/usr/lib/z", "Z")
+		a.extraLocal["foo-3.0-1"] = descFiles("other", "3.0-1") // a readable one is no doubt for foo
+		c := a.checker()
+		return a, c, filepath.Join(a.fs.root, a.dbRel, "local/foo-3.0-1")
+	}
+	for name, mutate := range map[string]func(d string){
 		"mode":      func(d string) { os.Chmod(filepath.Join(d, "files"), 0o600) },
 		"missing":   func(d string) { os.Remove(filepath.Join(d, "files")) },
 		"malformed": func(d string) { put(t, filepath.Join(d, "files"), "%FILES%\n/usr/x\n") },
@@ -139,16 +150,24 @@ func TestPacmanFilesListThatCannotBeRead(t *testing.T) {
 			}
 		},
 		"folder open to others": func(d string) { os.Chmod(d, 0o777) },
-		"desc mode":             func(d string) { os.Chmod(filepath.Join(d, "desc"), 0o600) },
-		"desc malformed":        func(d string) { put(t, filepath.Join(d, "desc"), "junk\n") },
 	} {
 		t.Run(name, func(t *testing.T) {
-			a := newFakeArch(t)
-			a.install("foo", "/usr/lib/f", "F")
-			a.install("baz", "/usr/lib/z", "Z")
-			a.extraLocal["foo-3.0-1"] = descFiles("other", "3.0-1") // a readable one is no doubt for foo
-			c := a.checker()
-			mutate(filepath.Join(a.fs.root, a.dbRel, "local/foo-3.0-1"))
+			_, c, d := setup(t)
+			mutate(d)
+			_, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}, {Path: "/usr/lib/z"}})
+			if err == nil || errors.Is(err, ErrPkgNone) || pkgErrCode(err) != CodePkgDatabase {
+				t.Fatalf("%v", err)
+			}
+		})
+	}
+	for name, mutate := range map[string]func(d string){
+		"desc mode":      func(d string) { os.Chmod(filepath.Join(d, "desc"), 0o600) },
+		"desc malformed": func(d string) { put(t, filepath.Join(d, "desc"), "junk\n") },
+		"desc missing":   func(d string) { os.Remove(filepath.Join(d, "desc")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, c, d := setup(t)
+			mutate(d)
 			_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}, {Path: "/usr/lib/z"}})
 			if err != nil {
 				t.Fatal(err)
@@ -157,6 +176,27 @@ func TestPacmanFilesListThatCannotBeRead(t *testing.T) {
 				t.Fatalf("%+v", got)
 			}
 		})
+	}
+}
+
+// An entry whose desc can't be read but whose files list reads is still a
+// possible owner, with no name: if it lists the path that is a second owner.
+func TestPacmanEntryWithUnreadableDescStillCountsAsAnOwner(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("foo", "/usr/lib/f", "F")
+	a.install("baz", "/usr/lib/z", "Z")
+	a.installLink("foo", "/usr/lib/real-l", "f")
+	a.extraLocal["zzz-1-1"] = map[string]string{"desc": "junk\n", "files": "%FILES%\nusr/lib/f\nusr/lib/real-l\n\n"}
+	got := a.check(PkgInput{Path: "/usr/lib/f"}, PkgInput{Path: "/usr/lib/z"}, PkgInput{Path: "/usr/lib/real-l"})
+	if got[0].Status != PkgMultiple {
+		t.Errorf("a file the nameless entry lists: %+v", got[0])
+	}
+	if got[1].Status != PkgOK {
+		t.Errorf("another: %+v", got[1])
+	}
+	// a link it lists: its target is unknown
+	if got[2].Status != PkgStatus(StateDatabase) {
+		t.Errorf("a link: %+v", got[2])
 	}
 }
 

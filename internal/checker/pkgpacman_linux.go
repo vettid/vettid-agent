@@ -384,6 +384,9 @@ type localEntry struct{ dir, name, version string }
 type localIndex struct {
 	byName map[string][]localEntry
 	bad    []string
+	// filesBad: some entry's files list could not be read, so any path might
+	// have one more owner than can be counted.
+	filesBad bool
 	// claims: for each wanted path, the packages whose files list has it, and
 	// whether each lists it as a folder (a trailing slash).
 	claims map[string]map[string]bool
@@ -513,35 +516,49 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 		}
 		efd, err := unix.Openat(lfd, n, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 		if err != nil {
-			ix.bad = append(ix.bad, n) // gone meanwhile or not readable: skipped, and a doubt for its name's prefix
-			continue
+			ix.bad = append(ix.bad, n) // a doubt for its name's prefix
+			if !errors.Is(err, unix.ENOENT) {
+				ix.filesBad = true // there, and its files list can't be read
+			}
+			continue // (gone meanwhile: pacman was removing it)
 		}
 		var b, fb []byte
-		if err = checkLevel(efd, p.Owner); err == nil {
-			if b, err = ReadOwnedFileAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644); err == nil {
-				fb, err = ReadOwnedFileAt(efd, "files", maxPacmanFiles, p.Owner, -1, 0o644)
-			}
+		var derr, ferr error
+		if ferr = checkLevel(efd, p.Owner); ferr == nil {
+			fb, ferr = ReadOwnedFileAt(efd, "files", maxPacmanFiles, p.Owner, -1, 0o644)
+			b, derr = ReadOwnedFileAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644)
 		}
 		unix.Close(efd)
-		if err != nil {
+		var listed map[string]bool
+		if ferr == nil {
+			listed, ferr = parseFiles(fb, want)
+		}
+		if ferr != nil {
+			// This entry might list any path, so no path's owners can be
+			// counted: the whole read fails (pkg_database).
+			ix.filesBad = true
 			ix.bad = append(ix.bad, n)
 			continue
 		}
-		name, ver, err := parseDesc(b)
-		if err != nil {
-			ix.bad = append(ix.bad, n)
-			continue
+		name, ver := "", ""
+		if ferr == nil && derr == nil && b != nil {
+			name, ver, derr = parseDesc(b)
 		}
-		listed, err := parseFiles(fb, want)
-		if err != nil {
+		if derr != nil || b == nil {
+			// An unreadable desc only loses the entry's name: it can't be
+			// found by name (a doubt for a name that prefixes its folder),
+			// but its files list counts, as an owner with no name.
 			ix.bad = append(ix.bad, n)
-			continue
+			name = "/" + n // not a package name: a "/" starts it
 		}
 		for f, dir := range listed {
 			if ix.claims[f] == nil {
 				ix.claims[f] = map[string]bool{}
 			}
 			ix.claims[f][name] = ix.claims[f][name] || dir
+		}
+		if name[0] == '/' {
+			continue
 		}
 		ix.byName[name] = append(ix.byName[name], localEntry{dir: n, name: name, version: ver})
 	}
@@ -645,6 +662,9 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ix.filesBad {
+		return nil, fmt.Errorf("%w: a files list of the local database can't be read", errUnread)
+	}
 	owners := map[string][]string{}
 	doubt := map[string]bool{}
 	byPkg := map[string]map[string]bool{} // package: its wanted paths
@@ -680,6 +700,9 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 			continue
 		}
 		for _, o := range own {
+			if o[0] == '/' {
+				continue // an entry whose desc can't be read
+			}
 			if byPkg[o] == nil {
 				byPkg[o] = map[string]bool{}
 			}
@@ -783,7 +806,12 @@ func combine(own []string, f string, recs map[string]map[string]*mtreeRec) PkgEn
 	e := PkgEntry{Owners: own, Size: -1}
 	doubt := func() PkgEntry { return PkgEntry{Owners: own, Size: -1, State: StateDatabase} }
 	var rs []*mtreeRec
+	anon := false // an owner whose desc can't be read: counted, its mtree not
 	for _, o := range own {
+		if o[0] == '/' {
+			anon = true
+			continue
+		}
 		m := recs[o]
 		r := m[f]
 		if m == nil || r == nil || r.dup || r.typ == "" {
@@ -810,6 +838,9 @@ func combine(own []string, f string, recs map[string]map[string]*mtreeRec) PkgEn
 		if i > 0 && (rs[0].typ == "link") != (r.typ == "link") {
 			return doubt() // a link in one package, something else in another
 		}
+	}
+	if len(rs) == 0 || anon && target != nil {
+		return doubt() // nothing named to read, or a link whose other owner's target is unknown
 	}
 	e.Target = target
 	if len(rs) == 1 && rs[0].typ == "file" && rs[0].sum != "" {
