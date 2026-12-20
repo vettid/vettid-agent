@@ -279,7 +279,7 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 		// the old file must not stand as if it were current, so "not
 		// checked" with no files and no digests is written instead.
 		next.Policy = AdminPolicy{AdminPart: AdminPart{Made: now, Result: ResultNotChecked, NotChecked: []string{CodePolicyUnrecordable}},
-			Rules: UndecidedRules(RulesReasonUnrecordable), Scan: UndecidedScan(CodePolicyUnrecordable)}
+			Rules: UndecidedRules(RulesReasonUnrecordable), Scan: UndecidedScan(RulesReasonUnrecordable)}
 		next.Result = next.Canon().Merge()
 		if data, err = next.Marshal(); err != nil {
 			return AdminFile{}, err

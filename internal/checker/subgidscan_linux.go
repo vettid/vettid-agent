@@ -48,6 +48,13 @@ type GetentFunc func(ctx context.Context, args []string) (stdout []byte, code in
 // errGetentStart is a getent that could not be started.
 var errGetentStart = errors.New("getent can't be started")
 
+// errGetentStderr is a getent that wrote anything to its standard error.
+// glibc's getent prints nothing to stdout for a group it can't print (a name
+// or a member list holding ":", "," or a newline) and says so on stderr, with
+// exit 2 as for "not found", so any byte of stderr is no answer (chosen; not
+// in the spec).
+var errGetentStderr = errors.New("getent wrote to its standard error")
+
 // capped keeps at most max bytes and takes every write, so the program never
 // blocks on a full pipe.
 type capped struct {
@@ -80,7 +87,8 @@ func RunGetent(path string) GetentFunc {
 		cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
 		cmd.Stdin = devnull
 		out := &capped{max: maxGetentOut}
-		cmd.Stdout, cmd.Stderr = out, &capped{max: 1}
+		errb := &capped{max: 1}
+		cmd.Stdout, cmd.Stderr = out, errb
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.WaitDelay = time.Second
 		if err := cmd.Start(); err != nil {
@@ -109,6 +117,9 @@ func RunGetent(path string) GetentFunc {
 		werr := cmd.Wait()
 		if ctx.Err() != nil {
 			return nil, 0, ctx.Err()
+		}
+		if errb.buf.Len() > 0 {
+			return nil, 0, errGetentStderr
 		}
 		var ee *exec.ExitError
 		switch {
@@ -195,13 +206,6 @@ func bootNow() func() int64 {
 	}
 }
 
-// SubgidState is /etc/subgid as read once: the digest of the bytes read and
-// the member's ranges parsed from those same bytes.
-type SubgidState struct {
-	Sum    string
-	Ranges []SubRange
-}
-
 // LoadSubgid reads /etc/subgid once, digests those bytes as FileSum does and
 // parses them (the account file is read only when there is a line to judge,
 // and a member it does not hold is an error then: chosen; not in the spec).
@@ -275,6 +279,15 @@ func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
 	return res
 }
 
+// endReason is why a scan's context ended: its time limit (the timeout), or
+// the caller's own cancellation (its own reason, not a timeout).
+func endReason(ctx context.Context, err error) string {
+	if errors.Is(ctx.Err(), context.Canceled) || ctx.Err() == nil && errors.Is(err, context.Canceled) {
+		return ScanReasonCanceled
+	}
+	return ScanReasonTimeout
+}
+
 // lookup asks getent for every gid of the ranges, GetentBatch keys at a time,
 // until one is found or all are answered "not found".
 func (s *SubgidScanner) lookup(ctx context.Context, ranges []SubRange) AdminScan {
@@ -292,11 +305,11 @@ func (s *SubgidScanner) lookup(ctx context.Context, ranges []SubRange) AdminScan
 		keys := batch
 		batch = nil
 		if ctx.Err() != nil {
-			return UndecidedScan(ScanReasonTimeout), true
+			return UndecidedScan(endReason(ctx, nil)), true
 		}
 		out, code, err := run(ctx, append([]string{"group"}, keys...))
-		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-			return UndecidedScan(ScanReasonTimeout), true
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return UndecidedScan(endReason(ctx, err)), true
 		}
 		switch {
 		case errors.Is(err, errGetentStart):
@@ -343,7 +356,7 @@ func (s *SubgidScanner) lookup(ctx context.Context, ranges []SubRange) AdminScan
 		return res
 	}
 	if ctx.Err() != nil {
-		return UndecidedScan(ScanReasonTimeout)
+		return UndecidedScan(endReason(ctx, nil))
 	}
 	return AdminScan{Verdict: ScanClean}
 }

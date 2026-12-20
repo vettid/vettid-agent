@@ -498,6 +498,10 @@ func TestAdminWriteUnrecordablePolicy(t *testing.T) {
 			if f.Policy.Rules != UndecidedRules(RulesReasonUnrecordable) {
 				t.Fatalf("rules: %+v", f.Policy.Rules)
 			}
+			// The scan's reason is the same fixed code, and a valid one.
+			if f.Policy.Scan != UndecidedScan(RulesReasonUnrecordable) || RulesReasonUnrecordable != CodePolicyUnrecordable {
+				t.Fatalf("scan: %+v", f.Policy.Scan)
+			}
 			if !reflect.DeepEqual(f.Parts, old.Canon().Parts) || f.Result != ResultNotChecked {
 				t.Fatalf("%+v", f)
 			}

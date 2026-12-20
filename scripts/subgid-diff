@@ -1,0 +1,76 @@
+#!/bin/sh
+# The differential of the subgid reader against the real newgidmap and getent
+# (internal/checker/subgid_diff_linux_test.go). It makes a throwaway account,
+# gives it /etc/passwd, /etc/group and /etc/subgid, runs the test binary as
+# that account, and puts the files back. Run as root in a THROWAWAY container
+# or machine only: it rewrites those files.
+#
+#   scripts/subgid-diff <test binary>      (built with: go test -c ./internal/checker)
+#
+# VETTID_DIFF_INSTALL=1   install the programs first (apt or dnf)
+# VETTID_DIFF_ALLOW=1     run outside a container (a test VM)
+# The run fails unless both tests print "--- PASS:" (a skip fails it).
+set -eu
+
+bin=${1:?usage: subgid-diff <test binary>}
+[ "$(id -u)" = 0 ] || { echo "run as root, in a throwaway container" >&2; exit 2; }
+if [ ! -e /.dockerenv ] && [ ! -e /run/.containerenv ] && [ "${VETTID_DIFF_ALLOW:-}" != 1 ]; then
+  echo "not in a container: set VETTID_DIFF_ALLOW=1 to run on a test machine" >&2
+  exit 2
+fi
+
+if [ "${VETTID_DIFF_INSTALL:-}" = 1 ]; then
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends uidmap util-linux passwd libc-bin coreutils
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf -y -q install shadow-utils util-linux glibc-common coreutils
+  else
+    echo "no apt-get or dnf" >&2
+    exit 2
+  fi
+fi
+
+for p in newgidmap getent setpriv sleep; do
+  command -v "$p" >/dev/null 2>&1 || { echo "missing: $p" >&2; exit 2; }
+done
+echo "newgidmap: $(command -v newgidmap) $(stat -c '%A %U' "$(command -v newgidmap)") $(getcap "$(command -v newgidmap)" 2>/dev/null || true)"
+
+work=$(mktemp -d /tmp/subgid-diff.XXXXXX)
+bak=$work/bak
+mkdir "$bak"
+chmod 755 "$work"
+for f in passwd group shadow gshadow subuid subgid; do
+  [ -e "/etc/$f" ] && cp -p "/etc/$f" "$bak/$f"
+done
+restore() {
+  for f in passwd group shadow gshadow subuid subgid; do
+    if [ -e "$bak/$f" ]; then cp -p "$bak/$f" "/etc/$f"; else rm -f "/etc/$f"; fi
+  done
+}
+trap restore EXIT
+
+# The account is two lines (no useradd: it wants a free subordinate range).
+echo "vtdiff:x:61001:61001:subgid differential:/nonexistent:/bin/sh" >>/etc/passwd
+echo "vtdiff:x:61001:" >>/etc/group
+[ -e /etc/subgid ] || : > /etc/subgid
+chown vtdiff /etc/passwd /etc/group /etc/subgid
+chmod 644 /etc/passwd /etc/group /etc/subgid
+cp "$bin" "$work/diff.test"
+chmod 755 "$work/diff.test"
+out=$work/out.txt
+
+set +e
+(cd "$work" && setpriv --reuid=vtdiff --regid=vtdiff --init-groups \
+  env VETTID_TEST_SUBGID_DIFF=1 "VETTID_TEST_SUBGID_DIFF_FUZZ=${VETTID_TEST_SUBGID_DIFF_FUZZ:-300}" HOME=/nonexistent \
+  ./diff.test -test.run '^TestSubgid(Getent)?Differential$' -test.v -test.count=1 -test.timeout=1500s) >"$out" 2>&1
+rc=$?
+set -e
+cat "$out"
+[ "$rc" = 0 ] || { echo "the test binary failed ($rc)" >&2; exit 1; }
+for t in TestSubgidDifferential TestSubgidGetentDifferential; do
+  grep -q -- "--- PASS: $t " "$out" || { echo "$t did not pass" >&2; exit 1; }
+done
+if grep -q -- '--- SKIP' "$out"; then echo "a test skipped" >&2; exit 1; fi
+echo "subgid differential passed"

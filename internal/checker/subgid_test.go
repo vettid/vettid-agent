@@ -44,13 +44,9 @@ func TestMemberRangesWhoseLine(t *testing.T) {
 		// "dup" is listed first for uid 1001, as getpwnam gives it, so it is
 		// bob's, though a later entry has the member's uid.
 		"a name whose first entry is another uid": {"dup:100000:65536\n", nil},
-		"no final newline":                        {"alice:100:7", []SubRange{{100, 7}}},
 		"blank lines and comments":                {"\n# alice:x:y\n\nalice:100:7\n", []SubRange{{100, 7}}},
 		"an empty file":                           {"", nil},
-		"a range of no gids":                      {"alice:100:0\n", nil},
 		"the highest range":                       {"alice:4294967294:2\n", []SubRange{{4294967294, 2}}},
-		"a line of another with a bad shape":      {"bob:x:y:z:1\nbob\n:::\n", nil},
-		"an owner with a space is another":        {"alice :100:1\n alice:100:1\n", nil},
 		"a name in other case is another":         {"Alice:100:1\n", nil},
 	} {
 		got, err := MemberRanges([]byte(c.file), acc, 1000)
@@ -288,5 +284,146 @@ func TestRangesText(t *testing.T) {
 func TestMemberRangesMissingMemberWithOnlyOthersLines(t *testing.T) {
 	if _, err := MemberRanges([]byte("bob:100:5\n"), accounts(t), 4242); err == nil {
 		t.Error("accepted")
+	}
+}
+
+// The allowlist is over the whole file: anything outside it, in the member's
+// line or another's, makes the file an error (the whole file is "could not
+// check").
+func TestMemberRangesAllowlistRefusesTheWholeFile(t *testing.T) {
+	acc := accounts(t)
+	long := func(n int) string { return "# " + strings.Repeat("x", n-3) + "\n" } // n bytes with the newline
+	for name, file := range map[string]string{
+		// 1: a count of 0 (shadow before 4.20 reads it as every gid)
+		"the member's count of 0":         "alice:0:0\n",
+		"the member's count of 0 by uid":  "1000:5:0\n",
+		"another's count of 0":            "bob:100:0\n",
+		"a count of 0 beside a good line": "alice:100:5\nalice:100:0\n",
+		"a count of 00":                   "alice:100:00\n",
+		// 2: owner spellings that shadow 4.20.5 reads as uids
+		"a uid with a leading zero":       "01000:100:5\n",
+		"a uid with a leading space":      " 1000:100:5\n",
+		"a uid after a tab":               "\t1000:100:5\n",
+		"a uid with a sign and a space":   " +1000:100:5\n",
+		"a uid with a plus":               "+1000:100:5\n",
+		"a uid with a trailing space":     "1000 :100:5\n",
+		"a uid of zero with a tab":        "\t0:100:5\n",
+		"a uid in hex":                    "0x3e8:100:5\n",
+		"a uid in exponent form":          "1e3:100:5\n",
+		"a negative uid":                  "-1000:100:5\n",
+		"a uid past 32 bits that wraps":   "4294968296:100:5\n",
+		"a unicode digit uid":             "١٠٠٠:100:5\n",
+		"an empty owner":                  ":100:5\n",
+		"a name with a space":             "al ice:100:5\n",
+		"a name that starts with a digit": "1abc:100:5\n",
+		"a name with an at sign":          "alice@dom:100:5\n",
+		"a name with a backslash":         "DOM\\alice:100:5\n",
+		"a name with a non-ASCII letter":  "ålice:100:5\n",
+		"a name of 65 bytes":              strings.Repeat("a", 65) + ":100:5\n",
+		// other members' lines are judged as well
+		"another's bad shape":          "bob:x:y:z:1\n",
+		"another's spaced owner":       "alice :100:5\n",
+		"another's four fields":        "bob:100:5:1\n",
+		"another's two fields":         "bob:100\n",
+		"another's line with no colon": "bob\n",
+		"another's tab":                "bob:100:5\t\n",
+		"another's carriage return":    "bob:100:5\r\n",
+		"another's leading zero":       "bob:0100:5\n",
+		"a whitespace-only line":       " \n",
+		"a tab-only line":              "\t\n",
+		"a carriage return only":       "\r\n",
+		// comments
+		"a comment with leading white space": " # alice:100:5\n",
+		"a comment after a tab":              "\t#x\n",
+		// 4: the ends of the file and long lines
+		"no final newline":                 "alice:100:5",
+		"no final newline after a comment": "# c",
+		"no final newline after a blank":   "alice:100:5\n\n# x",
+		"a line of 1024 bytes":             long(1024),
+		"a line of 2000 bytes":             long(2000),
+		"a long member line":               "alice:100:5" + strings.Repeat(" ", 1100) + "\n",
+		"a NUL in a comment":               "# a\x00b\n",
+		// ranges
+		"past the highest gid": "bob:4294967295:2\n",
+		"a start with a sign":  "bob:+1:2\n",
+	} {
+		if r, err := MemberRanges([]byte(file), acc, 1000); err == nil {
+			t.Errorf("%s: accepted %v", name, r)
+		}
+	}
+	// What stays valid.
+	for name, c := range map[string]struct {
+		file string
+		want string
+	}{
+		"empty":                       {"", ""},
+		"a lone newline":              {"\n", ""},
+		"comments and blanks":         {"# a\n\n#b\n", ""},
+		"a 1023-byte line":            {long(1023) + "alice:100:5\n", "100:5"},
+		"a name with dots and dashes": {"a.b-c_d:100:5\nalice:7:1\n", "7:1"},
+		"a machine name":              {"host$:100:5\nalice:7:1\n", "7:1"},
+		"a name of 64 bytes":          {strings.Repeat("a", 64) + ":100:5\nalice:7:1\n", "7:1"},
+		"upper case is a name":        {"Alice:100:5\nalice:7:1\n", "7:1"},
+		"the last gid":                {"alice:4294967294:2\n", "4294967294:2"},
+		"the whole space":             {"alice:0:4294967296\n", "0:4294967296"},
+		"a comment with spaces":       {"# some words here\nalice:7:1\n", "7:1"},
+		"a comment after data":        {"alice:7:1\n# x\n", "7:1"},
+	} {
+		r, err := MemberRanges([]byte(c.file), acc, 1000)
+		if err != nil || FormatRanges(r) != c.want {
+			t.Errorf("%s: %v %v", name, r, err)
+		}
+	}
+}
+
+// An all-digit account name that equals a line's owner reads as a uid in one
+// reader and a name in another: the file is refused. Without such a line it
+// is not an issue.
+func TestMemberRangesAllDigitAccountName(t *testing.T) {
+	acc, err := admincheck.ParseAccounts(passwdText+"2000:x:2000:2000::/h:/bin/sh\n", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, file := range map[string]string{
+		"the name as an owner":       "2000:100:5\n",
+		"the name beside a member's": "alice:7:1\n2000:100:5\n",
+	} {
+		if _, err := MemberRanges([]byte(file), acc, 1000); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if r, err := MemberRanges([]byte("alice:7:1\n"), acc, 1000); err != nil || FormatRanges(r) != "7:1" {
+		t.Errorf("%v %v", r, err)
+	}
+	// An all-digit name that matches no owner is not a problem.
+	if r, err := MemberRanges([]byte("1000:7:1\n"), acc, 1000); err != nil || FormatRanges(r) != "7:1" {
+		t.Errorf("%v %v", r, err)
+	}
+}
+
+// A failed read is no acceptance: whatever the recorded verdict says, a
+// LoadSubgid or an /etc/group that failed gives SubgidUndecided and none.
+func TestDecideSubgidFromFailedReads(t *testing.T) {
+	rec := recorded("a", "b", AdminScan{Verdict: ScanClean, Ranges: "100:5"})
+	st := SubgidState{Sum: "a", Ranges: []SubRange{{100, 5}}}
+	acc, code, _ := DecideSubgidFrom(rec, st, nil, "b", nil, nil)
+	if code != "" || !acc.Has(100) {
+		t.Fatalf("%v %q", acc, code)
+	}
+	boom := errors.New("read failed")
+	for name, c := range map[string]struct{ loadErr, groupErr error }{
+		"a failed load":        {boom, nil},
+		"a refused group file": {nil, boom},
+		"both":                 {boom, boom},
+	} {
+		acc, code, _ := DecideSubgidFrom(rec, st, c.loadErr, "b", nil, c.groupErr)
+		if code != SubgidUndecided || acc != nil || acc.Has(100) {
+			t.Errorf("%s: %v %q", name, acc, code)
+		}
+	}
+	// A failed load carries no state, and a nil list is still "none" to
+	// DecideSubgid alone: only the From form is safe.
+	if acc, code, _ := DecideSubgidFrom(rec, SubgidState{}, boom, "b", nil, nil); code != SubgidUndecided || acc != nil {
+		t.Errorf("%v %q", acc, code)
 	}
 }

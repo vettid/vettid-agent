@@ -112,7 +112,6 @@ func TestScanNoRangesNoLookup(t *testing.T) {
 		"no file":                "",
 		"an empty file":          "\n",
 		"another member's range": "bob:100000:65536\n",
-		"a range of no gids":     "alice:100000:0\n",
 		"comments":               "# alice:100000:65536\n",
 	} {
 		fx := newScanFx(t, content)
@@ -328,8 +327,21 @@ func TestScanTimeLimit(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		a, b := fx.digests()
-		if got := fx.sc.Verdict(ctx, a, b); got != UndecidedScan(ScanReasonTimeout) || len(fx.calls) != 0 {
+		if got := fx.sc.Verdict(ctx, a, b); got != UndecidedScan(ScanReasonCanceled) || len(fx.calls) != 0 {
 			t.Errorf("%+v, %d calls", got, len(fx.calls))
+		}
+	})
+	t.Run("cancelled during a call", func(t *testing.T) {
+		fx := newScanFx(t, "alice:100:5\n")
+		ctx, cancel := context.WithCancel(context.Background())
+		fx.override = func(c context.Context, _ int, _ []string) ([]byte, int, error) {
+			cancel()
+			<-c.Done()
+			return nil, 0, c.Err()
+		}
+		a, b := fx.digests()
+		if got := fx.sc.Verdict(ctx, a, b); got != UndecidedScan(ScanReasonCanceled) {
+			t.Errorf("%+v", got)
 		}
 	})
 	t.Run("the default is two minutes", func(t *testing.T) {
@@ -404,10 +416,22 @@ func TestScanFileProblems(t *testing.T) {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
-	// A bad line of another member's is not judged.
-	fx := newScanFx(t, "bob:+1:x:y\nalice:100:5\n")
-	if got := fx.verdict(); got.Verdict != ScanClean {
-		t.Errorf("%+v", got)
+	// The allowlist is over the whole file: another member's bad line, a
+	// count of 0, a missing final newline and a long line are "could not
+	// check", and no getent is run.
+	for name, file := range map[string]string{
+		"another's bad line":      "bob:+1:x:y\nalice:100:5\n",
+		"a count of 0":            "alice:0:0\n",
+		"no final newline":        "alice:100:5",
+		"a line of 1024 bytes":    "# " + strings.Repeat("x", 1021) + "\nalice:100:5\n",
+		"a spaced uid":            " 1000:100:5\n",
+		"a uid with a leading 0":  "01000:100:5\n",
+		"a comment after a space": " #x\nalice:100:5\n",
+	} {
+		fx := newScanFx(t, file)
+		if got := fx.verdict(); got != UndecidedScan(ScanReasonSyntax) || len(fx.calls) != 0 {
+			t.Errorf("%s: %+v, %d calls", name, got, len(fx.calls))
+		}
 	}
 }
 
@@ -523,7 +547,7 @@ func TestRunGetentStubs(t *testing.T) {
 		"0":     {`echo "g:x:5:"; exit 0`, "g:x:5:\n", 0},
 		"2":     {`exit 2`, "", 2},
 		"1":     {`exit 1`, "", 1},
-		"3":     {`echo oops >&2; exit 3`, "", 3},
+		"3":     {`exit 3`, "", 3},
 		"keys":  {`echo "$@"; exit 2`, "group 7 8\n", 2},
 		"env":   {`echo "$LC_ALL $PATH ${HOME:-nohome} ${LD_PRELOAD:-nopreload} ${VETTID_X:-nox}"; exit 2`, "C /usr/bin:/bin nohome nopreload nox\n", 2},
 		"stdin": {`if read x; then echo data; else echo none; fi; exit 2`, "none\n", 2},
@@ -739,5 +763,53 @@ func TestScanOverlapDetailIsTheFirstNonBlankLine(t *testing.T) {
 	}
 	if d := fx.sc.Detail(); d != "range 100:5 holds gid 101, group first" {
 		t.Errorf("%q", d)
+	}
+}
+
+// Any byte on getent's standard error is no answer: glibc prints nothing to
+// stdout for a group it can't print and says so on stderr with the exit of
+// "not found" (measured: "g:x:1005:a:b" in a range gave a clean scan).
+func TestRunGetentStderrIsNoAnswer(t *testing.T) {
+	dir := t.TempDir()
+	stub := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for name, body := range map[string]string{
+		"exit 2 with a message": `echo "cannot print" >&2; exit 2`,
+		"exit 0 with a message": `echo "g:x:5:"; echo w >&2; exit 0`,
+		"exit 2 with one byte":  `printf x >&2; exit 2`,
+		"exit 1 with a message": `echo w >&2; exit 1`,
+		"a message of 100 KiB":  `head -c 102400 /dev/zero | tr '\0' 'e' >&2; exit 2`,
+		"a newline only":        `echo >&2; exit 2`,
+	} {
+		_, _, err := RunGetent(stub(strings.ReplaceAll(name, " ", "_"), body))(context.Background(), []string{"group", "5"})
+		if !errors.Is(err, errGetentStderr) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A quiet exit 2 is still "not found".
+	if _, code, err := RunGetent(stub("quiet", "exit 2"))(context.Background(), []string{"group", "5"}); err != nil || code != 2 {
+		t.Errorf("%d %v", code, err)
+	}
+	// Through the scan: undecided, never clean, with the stub as getent.
+	for name, body := range map[string]string{
+		"exit 2 with a message": `echo "cannot print" >&2; exit 2`,
+		"exit 0 with a message": `echo "g:x:100:" ; echo w >&2; exit 0`,
+	} {
+		fx := newScanFx(t, "alice:100:5\n")
+		fx.sc.Getent = RunGetent(stub("scan_"+strings.ReplaceAll(name, " ", "_"), body))
+		if got := fx.verdict(); got != UndecidedScan(ScanReasonGetent) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	// And through a fake that reports it.
+	fx := newScanFx(t, "alice:100:5\n")
+	fx.override = func(context.Context, int, []string) ([]byte, int, error) { return nil, 0, errGetentStderr }
+	if got := fx.verdict(); got != UndecidedScan(ScanReasonGetent) {
+		t.Errorf("%+v", got)
 	}
 }

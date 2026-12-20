@@ -67,62 +67,104 @@ func plainDecimal(s string) (uint64, bool) {
 	return v, err == nil
 }
 
-// MemberRanges is the member's ranges in the content of /etc/subgid. A line
-// is the member's as newgidmap counts it (shadow's is_same_user in
-// lib/subordinateio.c): its first field is the member's name, the member's uid
-// in decimal, or another account name with the member's uid. Names are looked
-// up in the account file only (acc), never in NSS: the builds are static and
-// read no NSS source (§1). A blank line and a line that begins with "#" are
-// not lines; the others are not the member's unless they match, and are not
-// judged. A line of the member's that is not exactly name:start:count with
-// plain decimal numbers (no sign, no leading zero), a range that passes the
-// highest gid, a NUL byte anywhere in the file (the C readers stop a line at
-// it; chosen; not in the spec), or a member the account file does not hold
-// once there is a line to judge, is an error (a *SubgidError): "could not
-// check polkit". A range of no gids is valid and holds nothing (chosen; not
-// in the spec). A member that /etc/passwd does not hold is an error too, once
-// there is a line to judge (chosen; not in the spec): whose lines they are
-// can't be told, so it fails closed. The ranges come in the order of the file.
+// maxSubgidLine is the longest line the file may hold, with its newline: a
+// line of 1,024 bytes or more is refused (chosen; not in the spec). Shadow's
+// reader takes a line in a buffer of that size.
+const maxSubgidLine = 1024
+
+// nameOK says s is a plain account name: a letter or "_" first, then letters,
+// digits, "_", "." and "-", at most 64 bytes, and one "$" at the end allowed
+// (chosen; not in the spec). An all-digit name is never plain: it would read
+// as a uid.
+func nameOK(s string) bool {
+	s = strings.TrimSuffix(s, "$")
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case i > 0 && (c >= '0' && c <= '9' || c == '.' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// MemberRanges is the member's ranges in the content of /etc/subgid, from an
+// allowlist over the WHOLE file, not a closer emulation of shadow's readers
+// (shadow before 4.20 takes a count of 0 as every gid, and 4.20.5 reads
+// "01000", " 1000" and " +0" as uids): anything outside the list makes the
+// whole file an error (a *SubgidError), "could not check polkit". The list
+// (chosen; not in the spec):
+//   - the file is empty, or ends with a newline, and has no NUL byte;
+//   - a line, with its newline, is under 1,024 bytes;
+//   - a blank line (no byte at all) and a line whose first byte is "#" are
+//     not lines. A comment that begins with white space is not a comment: it
+//     is judged as a line and refused;
+//   - every other line, the member's or not, is exactly three fields
+//     owner:start:count with no byte on the line that is white space, a
+//     control byte or outside ASCII (a space, a tab, a carriage return), where
+//     owner is a plain account name (nameOK) or a canonical decimal uid (no
+//     sign, no leading zero), and start and count are canonical decimals, the
+//     count at least 1, the last gid at most 4294967295, the largest 32-bit
+//     id;
+//   - an all-digit account name in the account file that equals a line's
+//     owner (a name that reads as a uid) refuses the file.
+//
+// A line counts as the member's as newgidmap counts it (shadow's
+// is_same_user in lib/subordinateio.c): its owner is the member's name, the
+// member's uid in decimal, or another account name with the member's uid.
+// Names are looked up in the account file only (acc), never in NSS: the
+// builds are static and read no NSS source (§1). A member that /etc/passwd
+// does not hold is an error too, once there is a line to judge (chosen; not
+// in the spec): whose lines they are can't be told, so it fails closed. The
+// ranges come in the order of the file.
 func MemberRanges(content []byte, acc *admincheck.Accounts, uid uint32) ([]SubRange, error) {
+	if len(content) == 0 {
+		return nil, nil
+	}
 	if bytes.IndexByte(content, 0) >= 0 {
 		return nil, subgidErr(ScanReasonSyntax, "a NUL byte")
 	}
-	uidStr := strconv.FormatUint(uint64(uid), 10)
-	var memberName string
-	first := map[string]uint32{} // the uid of the first entry of a name, as getpwnam gives it
-	if acc != nil {
-		haveMember := false
-		for _, u := range acc.Users {
-			if _, ok := first[u.Name]; !ok {
-				first[u.Name] = u.UID
-			}
-			if !haveMember && u.UID == uid {
-				memberName, haveMember = u.Name, true
-			}
-		}
-		if !haveMember {
-			acc = nil
-		}
+	if content[len(content)-1] != '\n' {
+		return nil, subgidErr(ScanReasonSyntax, "no final newline")
 	}
-	var out []SubRange
-	for _, line := range strings.Split(string(content), "\n") {
+	type entry struct {
+		owner string
+		r     SubRange
+	}
+	var lines []entry
+	owners := map[string]bool{}
+	for _, line := range strings.Split(string(content[:len(content)-1]), "\n") {
+		if len(line)+1 >= maxSubgidLine {
+			return nil, subgidErr(ScanReasonSyntax, "a line of 1,024 bytes or more")
+		}
 		if line == "" || line[0] == '#' {
 			continue
 		}
-		if acc == nil {
-			// A line to judge and no way to say whose it is.
-			return nil, subgidErr(ScanReasonUnread, "the member is not in the account file")
-		}
-		owner, _, _ := strings.Cut(line, ":")
-		if owner == "" {
-			continue
-		}
-		if u, ok := first[owner]; owner != memberName && owner != uidStr && !(ok && u == uid) {
-			continue
+		for i := 0; i < len(line); i++ {
+			if c := line[i]; c <= 0x20 || c >= 0x7f {
+				return nil, subgidErr(ScanReasonSyntax, "white space, a control byte or a non-ASCII byte on a line")
+			}
 		}
 		f := strings.Split(line, ":")
 		if len(f) != 3 {
-			return nil, subgidErr(ScanReasonSyntax, "a line of the member's has "+strconv.Itoa(len(f))+" fields")
+			return nil, subgidErr(ScanReasonSyntax, "a line has "+strconv.Itoa(len(f))+" fields")
+		}
+		if v, isUID := plainDecimal(f[0]); isUID && v > maxGid || !isUID && !nameOK(f[0]) {
+			return nil, subgidErr(ScanReasonSyntax, "an owner is not a plain name or a canonical uid")
 		}
 		start, ok1 := plainDecimal(f[1])
 		count, ok2 := plainDecimal(f[2])
@@ -130,12 +172,44 @@ func MemberRanges(content []byte, acc *admincheck.Accounts, uid uint32) ([]SubRa
 			return nil, subgidErr(ScanReasonSyntax, "a number is not plain decimal")
 		}
 		if count == 0 {
-			continue
+			return nil, subgidErr(ScanReasonSyntax, "a count of 0")
 		}
 		if start+count-1 > maxGid {
 			return nil, subgidErr(ScanReasonSyntax, "a range passes the highest gid")
 		}
-		out = append(out, SubRange{Start: start, Count: count})
+		owners[f[0]] = true
+		lines = append(lines, entry{f[0], SubRange{Start: start, Count: count}})
+	}
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	// A line to judge: whose it is comes from the account file alone.
+	if acc == nil {
+		return nil, subgidErr(ScanReasonUnread, "no account file")
+	}
+	uidStr := strconv.FormatUint(uint64(uid), 10)
+	var memberName string
+	haveMember := false
+	first := map[string]uint32{} // the uid of the first entry of a name, as getpwnam gives it
+	for _, u := range acc.Users {
+		if allDigits(u.Name) && owners[u.Name] {
+			return nil, subgidErr(ScanReasonSyntax, "an all-digit account name equals an owner")
+		}
+		if _, ok := first[u.Name]; !ok {
+			first[u.Name] = u.UID
+		}
+		if !haveMember && u.UID == uid {
+			memberName, haveMember = u.Name, true
+		}
+	}
+	if !haveMember {
+		return nil, subgidErr(ScanReasonUnread, "the member is not in the account file")
+	}
+	var out []SubRange
+	for _, e := range lines {
+		if u, ok := first[e.owner]; e.owner == memberName || e.owner == uidStr || ok && u == uid {
+			out = append(out, e.r)
+		}
 	}
 	return out, nil
 }
@@ -276,6 +350,10 @@ const (
 //     added with the member's uid, a changed uid), so the scanned ranges are
 //     recorded with the verdict and a range the scan never saw is
 //     SubgidNotChecked.
+//
+// It can't tell a failed read from an empty list (nil ranges or nil local
+// groups are "none"), so a caller that read the files must go through
+// DecideSubgidFrom, which gives no acceptance when a read failed.
 func DecideSubgid(rec AdminPolicy, subgid, nsswitch string, ranges []SubRange, local []admincheck.Group) (SubgidAccept, string, string) {
 	for _, g := range local {
 		if r, ok := RangeOf(ranges, g.GID); ok {
@@ -296,4 +374,25 @@ func DecideSubgid(rec AdminPolicy, subgid, nsswitch string, ranges []SubRange, l
 		return nil, SubgidOverlap, ""
 	}
 	return nil, SubgidUndecided, ""
+}
+
+// SubgidState is /etc/subgid as read once: the digest of the bytes read and
+// the member's ranges parsed from those same bytes.
+type SubgidState struct {
+	Sum    string
+	Ranges []SubRange
+}
+
+// DecideSubgidFrom is DecideSubgid for a caller that read the files itself: a
+// failed read gives no acceptance, never a nil pass. A LoadSubgid that failed
+// (loadErr) is SubgidUndecided with no ranges, and so is a refused /etc/group
+// (groupErr): the local overlap check could not be made, and DecideSubgid
+// would take a nil list for "no local group in a range" and accept (chosen;
+// not in the spec; for the helper's wiring, C7h). The ranges given are those
+// of the state's own bytes, whose digest is state.Sum.
+func DecideSubgidFrom(rec AdminPolicy, state SubgidState, loadErr error, nsswitch string, local []admincheck.Group, groupErr error) (SubgidAccept, string, string) {
+	if loadErr != nil || groupErr != nil {
+		return nil, SubgidUndecided, ""
+	}
+	return DecideSubgid(rec, state.Sum, nsswitch, state.Ranges, local)
 }

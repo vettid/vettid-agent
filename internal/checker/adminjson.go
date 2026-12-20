@@ -155,6 +155,7 @@ const (
 	ScanReasonNoGetent = "external:subgid_no_getent" // getent can't be started
 	ScanReasonGetent   = "external:subgid_getent"    // getent exited other than 0 or 2, or answered against its exit
 	ScanReasonTimeout  = "external:subgid_timeout"   // the time limit of the scan passed
+	ScanReasonCanceled = "external:subgid_canceled"  // the caller's context ended it
 	ScanReasonChanged  = "external:subgid_changed"   // a digest changed between the readings
 	ScanReasonNoDigest = "external:subgid_no_digest"
 	ScanReasonUnset    = "external:subgid_not_run" // the field was not set, or no scan was made
