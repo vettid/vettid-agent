@@ -127,8 +127,16 @@ func TestRootPkgMergedUsrAliasesPassOnTheRealDatabase(t *testing.T) {
 		if linkReplacesSomething(linkStep{a, target}, m[a]) {
 			t.Errorf("%s -> %s is a change (%+v)", a, target, m[a])
 		}
+		// /bin, /sbin and /lib are listed on every merged-/usr system; an
+		// architecture's own alias (/lib32, /lib64, ...) may be made by
+		// another package's maintainer script and listed by none, which the
+		// check judges as unowned only if a checked path goes through it.
 		if len(m[a].Owners) == 0 {
-			t.Errorf("%s is listed by no package", a)
+			if a == "/bin" || a == "/sbin" || a == "/lib" {
+				t.Errorf("%s is listed by no package", a)
+			} else {
+				t.Logf("%s is listed by no package", a)
+			}
 		}
 	}
 	if n == 0 {

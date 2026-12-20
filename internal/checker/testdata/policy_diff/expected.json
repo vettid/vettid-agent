@@ -104,7 +104,7 @@
   }
  ],
  "garbage.policy": [],
- "nul.policy": [
+ "nul-byte.policy": [
   {
    "active": "yes",
    "any": "no",
