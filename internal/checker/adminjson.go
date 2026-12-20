@@ -165,9 +165,17 @@ const (
 // subgids as fewer real groups only from a "clean" whose digests ("subgid"
 // and "nsswitch" of the policy part, which it was read under) still match
 // (§11.4). A verdict other than "undecided" holds only with both digests.
+//
+// Ranges are the member's ranges the scan covered, merged and sorted (see
+// FormatRanges; chosen; not in the spec): "" for none, and always "" for an
+// overlap or an undecided (nothing is accepted from them). A clean verdict
+// carries them because the lines that count as the member's depend on
+// /etc/passwd, which no digest covers: the helper accepts only ranges inside
+// these (DecideSubgid).
 type AdminScan struct {
 	Verdict string `json:"verdict"`
 	Reason  string `json:"reason"`
+	Ranges  string `json:"ranges"`
 }
 
 // UndecidedScan is the field for a scan nobody can rely on, with the reason.
@@ -178,9 +186,10 @@ func UndecidedScan(reason string) AdminScan {
 func (r AdminScan) valid() bool {
 	switch r.Verdict {
 	case ScanClean:
-		return r.Reason == ""
+		_, ok := ParseRanges(r.Ranges)
+		return r.Reason == "" && ok
 	case ScanOverlap, ScanUndecided:
-		return reasonRE.MatchString(r.Reason)
+		return reasonRE.MatchString(r.Reason) && r.Ranges == ""
 	}
 	return false
 }

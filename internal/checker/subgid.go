@@ -80,7 +80,9 @@ func plainDecimal(s string) (uint64, bool) {
 // it; chosen; not in the spec), or a member the account file does not hold
 // once there is a line to judge, is an error (a *SubgidError): "could not
 // check polkit". A range of no gids is valid and holds nothing (chosen; not
-// in the spec). The ranges come in the order of the file.
+// in the spec). A member that /etc/passwd does not hold is an error too, once
+// there is a line to judge (chosen; not in the spec): whose lines they are
+// can't be told, so it fails closed. The ranges come in the order of the file.
 func MemberRanges(content []byte, acc *admincheck.Accounts, uid uint32) ([]SubRange, error) {
 	if bytes.IndexByte(content, 0) >= 0 {
 		return nil, subgidErr(ScanReasonSyntax, "a NUL byte")
@@ -159,6 +161,66 @@ func MergeRanges(in []SubRange) []SubRange {
 	return out
 }
 
+// FormatRanges is the canonical text of ranges: merged and sorted, each as
+// "start:count", joined by commas; "" for none. It is what "subgid_scan"
+// records (chosen; not in the spec, which names only the two digests).
+func FormatRanges(in []SubRange) string {
+	var b strings.Builder
+	for i, r := range MergeRanges(in) {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(r.String())
+	}
+	return b.String()
+}
+
+// ParseRanges reads FormatRanges' text and nothing else: ranges of plain
+// decimals with a count of at least 1, below the highest gid, sorted, and
+// neither overlapping nor touching (so merged). "" is none.
+func ParseRanges(s string) ([]SubRange, bool) {
+	if s == "" {
+		return nil, true
+	}
+	var out []SubRange
+	for _, part := range strings.Split(s, ",") {
+		a, b, ok := strings.Cut(part, ":")
+		if !ok {
+			return nil, false
+		}
+		start, ok1 := plainDecimal(a)
+		count, ok2 := plainDecimal(b)
+		if !ok1 || !ok2 || count == 0 || start+count-1 > maxGid {
+			return nil, false
+		}
+		r := SubRange{Start: start, Count: count}
+		if n := len(out); n > 0 && r.Start <= out[n-1].Last()+1 {
+			return nil, false
+		}
+		out = append(out, r)
+	}
+	return out, true
+}
+
+// Within says every range of in lies wholly inside one range of of (both
+// merged here first).
+func Within(in, of []SubRange) bool {
+	of = MergeRanges(of)
+	for _, r := range MergeRanges(in) {
+		ok := false
+		for _, o := range of {
+			if r.Start >= o.Start && r.Last() <= o.Last() {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // RangeOf is the member's own range (as the file gave it) that holds gid.
 func RangeOf(ranges []SubRange, gid uint32) (SubRange, bool) {
 	for _, r := range ranges {
@@ -207,7 +269,13 @@ const (
 //     SubgidNotChecked;
 //   - the scan's "overlap" is SubgidOverlap and its "undecided" is
 //     SubgidUndecided;
-//   - only a "clean" under matching digests accepts the ranges.
+//   - only a "clean" under matching digests accepts the ranges, and only when
+//     the current ranges lie within the ones the scan recorded (chosen; not in
+//     the spec, which names the two digests only): which lines are the
+//     member's also depends on /etc/passwd, which no digest covers (an alias
+//     added with the member's uid, a changed uid), so the scanned ranges are
+//     recorded with the verdict and a range the scan never saw is
+//     SubgidNotChecked.
 func DecideSubgid(rec AdminPolicy, subgid, nsswitch string, ranges []SubRange, local []admincheck.Group) (SubgidAccept, string, string) {
 	for _, g := range local {
 		if r, ok := RangeOf(ranges, g.GID); ok {
@@ -219,6 +287,10 @@ func DecideSubgid(rec AdminPolicy, subgid, nsswitch string, ranges []SubRange, l
 	}
 	switch rec.Scan.Verdict {
 	case ScanClean:
+		scanned, ok := ParseRanges(rec.Scan.Ranges)
+		if !ok || !Within(ranges, scanned) {
+			return nil, SubgidNotChecked, ""
+		}
 		return SubgidAccept(MergeRanges(ranges)), "", ""
 	case ScanOverlap:
 		return nil, SubgidOverlap, ""

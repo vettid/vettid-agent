@@ -13,6 +13,7 @@ package checker
 // alone) holds no files.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -61,6 +62,36 @@ func FileSum(p string, now func() int64, bound int64) (string, error) {
 		return absentDigest, nil
 	}
 	return sumOf(d.recs, false), nil
+}
+
+// FileSumRead is FileSum that also gives the bytes the digest is of: a regular
+// file (or the target a link ends at) is read once, hashed and kept as it is
+// read, so what the caller parses is what was digested. present is false for
+// a file that is not there (the digest is absentDigest and content is nil); a
+// file larger than max is an error (errUnread).
+func FileSumRead(p string, now func() int64, bound int64, max int) (sum string, content []byte, present bool, err error) {
+	d := &digester{now: now, deadline: now() + bound, capture: &bytes.Buffer{}, capMax: max}
+	if err := d.add(p, 0, map[string]bool{}, false); err != nil {
+		return "", nil, false, errUnread
+	}
+	for _, r := range d.recs {
+		switch r.kind {
+		case "file", "link", "absent":
+		default:
+			return "", nil, false, errUnread
+		}
+	}
+	if len(d.recs) == 1 && d.recs[0].kind == "absent" {
+		return absentDigest, nil, false, nil
+	}
+	last := d.recs[len(d.recs)-1]
+	if last.kind == "absent" { // a link to nothing: no file to read
+		return sumOf(d.recs, false), nil, false, nil
+	}
+	if d.capOver {
+		return "", nil, false, errUnread
+	}
+	return sumOf(d.recs, false), append([]byte(nil), d.capture.Bytes()...), true, nil
 }
 
 // The codes of a digest of the two files that could not be made: the

@@ -6,6 +6,7 @@ package checker
 // of content, and M, of inodes and ctimes.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -98,6 +99,12 @@ type digester struct {
 	deadline int64
 	recs     []rec
 	buf      []byte
+	// capture, when not nil, keeps the content of the last regular file
+	// hashed, up to capMax bytes (capOver says there was more): the bytes
+	// the digest is of, for a reader that must parse what it digested.
+	capture *bytes.Buffer
+	capMax  int
+	capOver bool
 }
 
 func (d *digester) expired() bool { return d.now() > d.deadline }
@@ -227,6 +234,10 @@ func (d *digester) hashFile(p string) (sum string, ok bool, err error) {
 		return "", false, nil
 	}
 	h := sha256.New()
+	if d.capture != nil {
+		d.capture.Reset()
+		d.capOver = false
+	}
 	if d.buf == nil {
 		d.buf = make([]byte, 64<<10)
 	}
@@ -236,6 +247,14 @@ func (d *digester) hashFile(p string) (sum string, ok bool, err error) {
 		}
 		n, rerr := f.Read(d.buf)
 		h.Write(d.buf[:n])
+		if d.capture != nil && !d.capOver {
+			if d.capture.Len()+n > d.capMax {
+				d.capOver = true
+				d.capture.Reset()
+			} else {
+				d.capture.Write(d.buf[:n])
+			}
+		}
 		if rerr == io.EOF {
 			break
 		}

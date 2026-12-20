@@ -195,16 +195,25 @@ func bootNow() func() int64 {
 	}
 }
 
-// ReadMemberRanges reads /etc/subgid once and gives the member's ranges: no
-// file is no range, a file that exists and can't be read is a *SubgidError.
-// The account file is read only when there is a line to judge.
-func ReadMemberRanges(subgid, passwd string, uid uint32) ([]SubRange, error) {
-	b, err := readBounded(subgid, MaxSubgid)
-	switch {
-	case errors.Is(err, unix.ENOENT):
-		return nil, nil
-	case err != nil:
-		return nil, subgidErr(ScanReasonUnread, "the file can't be read")
+// SubgidState is /etc/subgid as read once: the digest of the bytes read and
+// the member's ranges parsed from those same bytes.
+type SubgidState struct {
+	Sum    string
+	Ranges []SubRange
+}
+
+// LoadSubgid reads /etc/subgid once, digests those bytes as FileSum does and
+// parses them (the account file is read only when there is a line to judge,
+// and a member it does not hold is an error then: chosen; not in the spec).
+// A file that is not there is no range; one that exists and can't be read, is
+// too large, or has a member's line that is not in the format is a
+// *SubgidError. The run helper and the scan both use it, so the ranges it
+// accepts or scans are the ones its digest names, with no second read for a
+// change to slip between (chosen; not in the spec).
+func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
+	sum, b, _, err := FileSumRead(subgid, bootNow(), int64(time.Second), MaxSubgid)
+	if err != nil {
+		return SubgidState{}, subgidErr(ScanReasonUnread, "the file can't be read")
 	}
 	hasLine := false
 	for _, l := range bytes.Split(b, []byte{'\n'}) {
@@ -216,13 +225,17 @@ func ReadMemberRanges(subgid, passwd string, uid uint32) ([]SubRange, error) {
 	if hasLine {
 		pw, err := readBounded(passwd, MaxSubgid)
 		if err != nil {
-			return nil, subgidErr(ScanReasonUnread, "the account file can't be read")
+			return SubgidState{}, subgidErr(ScanReasonUnread, "the account file can't be read")
 		}
 		if acc, err = admincheck.ParseAccounts(string(pw), ""); err != nil {
-			return nil, subgidErr(ScanReasonUnread, "the account file does not parse")
+			return SubgidState{}, subgidErr(ScanReasonUnread, "the account file does not parse")
 		}
 	}
-	return MemberRanges(b, acc, uid)
+	r, err := MemberRanges(b, acc, uid)
+	if err != nil {
+		return SubgidState{}, err
+	}
+	return SubgidState{Sum: sum, Ranges: r}, nil
 }
 
 func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
@@ -235,7 +248,7 @@ func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	ranges, err := ReadMemberRanges(s.Subgid, s.Passwd, s.UID)
+	st, err := LoadSubgid(s.Subgid, s.Passwd, s.UID)
 	if err != nil {
 		var se *SubgidError
 		if errors.As(err, &se) {
@@ -243,17 +256,21 @@ func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
 		}
 		return UndecidedScan(ScanReasonUnread)
 	}
-	res := s.lookup(ctx, ranges)
+	// The ranges scanned are those of the bytes the digest the caller read
+	// names: another digest means the file changed in between.
+	if st.Sum != sub {
+		return UndecidedScan(ScanReasonChanged)
+	}
+	res := s.lookup(ctx, st.Ranges)
 	if res.Verdict == ScanClean {
-		// The answer stands for the files it read: both digests are made
-		// again after the scan (getent reads nsswitch.conf too), and any
-		// change leaves it undecided until the next scan.
-		now := bootNow()
-		sub2, err1 := FileSum(s.Subgid, now, int64(time.Second))
-		nss2, err2 := FileSum(s.Nsswitch, now, int64(time.Second))
-		if err1 != nil || err2 != nil || sub2 != sub || nss2 != nss {
+		// getent reads nsswitch.conf itself, so that digest is made again
+		// after the scan; /etc/subgid needs no second look, as the scan is of
+		// the bytes its digest was made from.
+		nss2, err := FileSum(s.Nsswitch, bootNow(), int64(time.Second))
+		if err != nil || nss2 != nss {
 			return UndecidedScan(ScanReasonChanged)
 		}
+		res.Ranges = FormatRanges(st.Ranges)
 	}
 	return res
 }
@@ -291,8 +308,16 @@ func (s *SubgidScanner) lookup(ctx context.Context, ranges []SubRange) AdminScan
 		if code != 0 && code != 2 {
 			return UndecidedScan(ScanReasonGetent), true
 		}
-		line, _, _ := strings.Cut(string(out), "\n")
-		if strings.TrimSpace(line) == "" {
+		// Any byte that is not white space, anywhere in the output, is an
+		// answer: a group was found. The detail is the first line with one.
+		line := ""
+		for _, l := range strings.Split(string(out), "\n") {
+			if strings.TrimSpace(l) != "" {
+				line = l
+				break
+			}
+		}
+		if line == "" {
 			if code == 0 { // all found, and nothing found
 				return UndecidedScan(ScanReasonGetent), true
 			}

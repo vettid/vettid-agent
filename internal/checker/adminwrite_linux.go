@@ -179,6 +179,11 @@ func (w *AdminWriter) readIn(dirfd int, gid uint32) (AdminFile, bool, error) {
 	}
 	f, err := ParseAdmin(b)
 	if err != nil {
+		// An admin.json written before "subgid_scan" was added has no such
+		// field and is refused here like any file not in the format: it is
+		// replaced and the other parts read "not checked" once. That is
+		// intended (chosen; not in the spec): nothing reads admin.json in
+		// production yet, and refusing fails closed. "v" is not bumped.
 		w.logf(LogFileFormat)
 		return AdminFile{}, false, nil
 	}

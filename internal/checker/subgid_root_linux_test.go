@@ -84,11 +84,11 @@ func TestRootSubgidScanWithRealGetent(t *testing.T) {
 	if perr != nil {
 		t.Fatal(perr)
 	}
-	ranges, rerr := ReadMemberRanges(SubgidPath, "/etc/passwd", uid)
+	ranges, rerr := loadRanges(SubgidPath, "/etc/passwd", uid)
 	if rerr != nil || len(ranges) != 1 {
 		t.Fatalf("%v %v", ranges, rerr)
 	}
-	clean := AdminPolicy{Subgid: "a", Nsswitch: "b", Scan: AdminScan{Verdict: ScanClean}}
+	clean := AdminPolicy{Subgid: "a", Nsswitch: "b", Scan: AdminScan{Verdict: ScanClean, Ranges: FormatRanges(ranges)}}
 	if _, code, d := DecideSubgid(clean, "a", "b", ranges, acc.Groups); code != SubgidOverlap || !strings.Contains(d, "group vtgsubg") {
 		t.Errorf("%q %q", code, d)
 	}
@@ -125,4 +125,9 @@ func strippedOf(b []byte, name string) []byte {
 		}
 	}
 	return out
+}
+
+func loadRanges(subgid, passwd string, uid uint32) ([]SubRange, error) {
+	st, err := LoadSubgid(subgid, passwd, uid)
+	return st.Ranges, err
 }

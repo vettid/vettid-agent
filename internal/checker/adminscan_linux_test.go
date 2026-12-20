@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -26,7 +27,7 @@ func TestUnbuiltPolicyScanVerdicts(t *testing.T) {
 	t.Run("clean", func(t *testing.T) {
 		fx, run := setup(t, "alice:100:5\n")
 		p := run()
-		if p.Scan != (AdminScan{Verdict: ScanClean}) || !reflect.DeepEqual(p.NotChecked, []string{CodePolicyCheck}) || p.Result != ResultNotChecked {
+		if p.Scan != (AdminScan{Verdict: ScanClean, Ranges: "100:5"}) || !reflect.DeepEqual(p.NotChecked, []string{CodePolicyCheck}) || p.Result != ResultNotChecked {
 			t.Fatalf("%+v", p)
 		}
 		a, b := fx.digests()
@@ -161,8 +162,8 @@ func TestRecordPolicyScanNeedsDigests(t *testing.T) {
 	}
 	// Two checks that gave different verdicts agree on nothing.
 	for _, c := range []struct{ a, b AdminScan }{
-		{clean, AdminScan{ScanOverlap, ScanReasonOverlap}},
-		{AdminScan{ScanOverlap, ScanReasonOverlap}, clean},
+		{clean, AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}},
+		{AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}, clean},
 		{clean, UndecidedScan(ScanReasonGetent)},
 	} {
 		e := newAdminEnv(t)
@@ -185,5 +186,41 @@ func TestRecordPolicyScanNeedsDigests(t *testing.T) {
 	}
 	if f := e.read(); f.Policy.Scan != clean || f.Policy.Subgid != hexD {
 		t.Errorf("%+v", f.Policy)
+	}
+}
+
+// An admin.json from before "subgid_scan" is refused once: logged, replaced,
+// and the other parts read "not checked" (intended; nothing reads the file in
+// production yet).
+func TestRecordPolicyReplacesAnOlderFile(t *testing.T) {
+	e := newAdminEnv(t)
+	e.w.Logf = e.log
+	f := sampleAdmin()
+	f.Policy.Scan = AdminScan{Verdict: ScanClean}
+	b := mustMarshal(t, f)
+	old := strings.Replace(string(b), `,"subgid_scan":{"verdict":"clean","reason":"","ranges":""}`, ``, 1)
+	if old == string(b) {
+		t.Fatal("no change")
+	}
+	if err := os.WriteFile(e.path(), []byte(old), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(e.path(), AdminMode)
+	check, _ := checks(clearPolicy(hexD), clearPolicy(hexD))
+	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+		t.Fatal(err)
+	}
+	got := e.read()
+	if got.Parts.Sudo.Result != ResultNotChecked || got.Policy.Scan.Verdict != ScanClean {
+		t.Fatalf("%+v", got)
+	}
+	n := 0
+	for _, ev := range e.events {
+		if ev == LogFileFormat {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("logged %d times: %v", n, e.events)
 	}
 }

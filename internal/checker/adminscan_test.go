@@ -78,15 +78,43 @@ func TestAdminScanRefusals(t *testing.T) {
 		t.Errorf("clear over a clean scan: %v", err)
 	}
 
+	// The ranges: canonical text for a clean scan (none is valid), nothing
+	// for an overlap or an undecided.
+	for _, r := range []string{"", "1:2", "524288:65536", "1:2,5:1,100:7"} {
+		b := mustMarshal(t, withScan(AdminScan{Verdict: ScanClean, Ranges: r}))
+		if f, err := ParseAdmin(b); err != nil || f.Policy.Scan.Ranges != r || !strings.Contains(string(b), `"ranges":"`+r+`"`) {
+			t.Errorf("%q: %v", r, err)
+		}
+	}
+	for name, s := range map[string]AdminScan{
+		"unsorted":               {Verdict: ScanClean, Ranges: "5:1,1:2"},
+		"overlapping":            {Verdict: ScanClean, Ranges: "1:5,3:5"},
+		"touching, not merged":   {Verdict: ScanClean, Ranges: "1:5,6:5"},
+		"a count of 0":           {Verdict: ScanClean, Ranges: "1:0"},
+		"a leading zero":         {Verdict: ScanClean, Ranges: "01:5"},
+		"a space":                {Verdict: ScanClean, Ranges: "1:5, 9:1"},
+		"a trailing comma":       {Verdict: ScanClean, Ranges: "1:5,"},
+		"three numbers":          {Verdict: ScanClean, Ranges: "1:5:6"},
+		"past the highest gid":   {Verdict: ScanClean, Ranges: "4294967295:2"},
+		"ranges on an overlap":   {Verdict: ScanOverlap, Reason: ScanReasonOverlap, Ranges: "1:2"},
+		"ranges on an undecided": {Verdict: ScanUndecided, Reason: ScanReasonGetent, Ranges: "1:2"},
+	} {
+		if _, err := withScan(s).Marshal(); err == nil {
+			t.Errorf("%s: written", name)
+		}
+	}
+
 	good := string(mustMarshal(t, withScan(AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap})))
 	for name, text := range map[string]string{
-		"the field missing":  strings.Replace(good, `,"subgid_scan":{"verdict":"overlap","reason":"external:subgid_overlap"}`, ``, 1),
-		"the reason missing": strings.Replace(good, `,"reason":"external:subgid_overlap"`, ``, 1),
-		"an unknown field":   strings.Replace(good, `"subgid_scan":{`, `"subgid_scan":{"x":1,`, 1),
+		"the field missing":    strings.Replace(good, `,"subgid_scan":{"verdict":"overlap","reason":"external:subgid_overlap","ranges":""}`, ``, 1),
+		"the ranges missing":   strings.Replace(good, `,"ranges":""`, ``, 1),
+		"ranges on an overlap": strings.Replace(good, `"ranges":""`, `"ranges":"1:2"`, 1),
+		"the reason missing":   strings.Replace(good, `,"reason":"external:subgid_overlap"`, ``, 1),
+		"an unknown field":     strings.Replace(good, `"subgid_scan":{`, `"subgid_scan":{"x":1,`, 1),
 		"clean with a reason": strings.Replace(good, `"verdict":"overlap","reason":"external:subgid_overlap"`,
 			`"verdict":"clean","reason":"external:subgid_overlap"`, 1),
-		"a string":    strings.Replace(good, `{"verdict":"overlap","reason":"external:subgid_overlap"}`, `"overlap"`, 1),
-		"null":        strings.Replace(good, `{"verdict":"overlap","reason":"external:subgid_overlap"}`, `null`, 1),
+		"a string":    strings.Replace(good, `{"verdict":"overlap","reason":"external:subgid_overlap","ranges":""}`, `"overlap"`, 1),
+		"null":        strings.Replace(good, `{"verdict":"overlap","reason":"external:subgid_overlap","ranges":""}`, `null`, 1),
 		"capitalized": strings.Replace(good, `"subgid_scan"`, `"Subgid_scan"`, 1),
 	} {
 		if text == good {

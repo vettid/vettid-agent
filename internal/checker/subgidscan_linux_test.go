@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -230,21 +231,24 @@ func TestScanGetentExits(t *testing.T) {
 		err  error
 		want AdminScan
 	}{
-		"0 with the group":        {line, 0, nil, AdminScan{ScanOverlap, ScanReasonOverlap}},
-		"2 with a group":          {line, 2, nil, AdminScan{ScanOverlap, ScanReasonOverlap}},
-		"2 and nothing found":     {nil, 2, nil, AdminScan{Verdict: ScanClean}},
-		"0 and nothing found":     {nil, 0, nil, UndecidedScan(ScanReasonGetent)},
-		"1":                       {nil, 1, nil, UndecidedScan(ScanReasonGetent)},
-		"1 with output":           {line, 1, nil, UndecidedScan(ScanReasonGetent)},
-		"3":                       {nil, 3, nil, UndecidedScan(ScanReasonGetent)},
-		"127":                     {nil, 127, nil, UndecidedScan(ScanReasonGetent)},
-		"255":                     {nil, 255, nil, UndecidedScan(ScanReasonGetent)},
-		"-1":                      {nil, -1, nil, UndecidedScan(ScanReasonGetent)},
-		"not started":             {nil, 0, errGetentStart, UndecidedScan(ScanReasonNoGetent)},
-		"another error":           {nil, 0, errors.New("signal"), UndecidedScan(ScanReasonGetent)},
-		"2 with a blank line":     {[]byte("\n"), 2, nil, AdminScan{Verdict: ScanClean}},
-		"0 with a blank line":     {[]byte("\n"), 0, nil, UndecidedScan(ScanReasonGetent)},
-		"a line that is no entry": {[]byte("garbage\n"), 2, nil, AdminScan{ScanOverlap, ScanReasonOverlap}},
+		"0 with the group":                      {line, 0, nil, AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}},
+		"2 with a group":                        {line, 2, nil, AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}},
+		"2 and nothing found":                   {nil, 2, nil, AdminScan{Verdict: ScanClean, Ranges: "100:5"}},
+		"0 and nothing found":                   {nil, 0, nil, UndecidedScan(ScanReasonGetent)},
+		"1":                                     {nil, 1, nil, UndecidedScan(ScanReasonGetent)},
+		"1 with output":                         {line, 1, nil, UndecidedScan(ScanReasonGetent)},
+		"3":                                     {nil, 3, nil, UndecidedScan(ScanReasonGetent)},
+		"127":                                   {nil, 127, nil, UndecidedScan(ScanReasonGetent)},
+		"255":                                   {nil, 255, nil, UndecidedScan(ScanReasonGetent)},
+		"-1":                                    {nil, -1, nil, UndecidedScan(ScanReasonGetent)},
+		"not started":                           {nil, 0, errGetentStart, UndecidedScan(ScanReasonNoGetent)},
+		"another error":                         {nil, 0, errors.New("signal"), UndecidedScan(ScanReasonGetent)},
+		"2 with a blank line":                   {[]byte("\n"), 2, nil, AdminScan{Verdict: ScanClean, Ranges: "100:5"}},
+		"2 with a blank line, then a group":     {[]byte("\ng:x:100:\n"), 2, nil, AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}},
+		"0 with a blank line, then a group":     {[]byte(" \n\t\ng:x:100:\n"), 0, nil, AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}},
+		"2 with a group after many blank lines": {[]byte(strings.Repeat("\n", 50) + "g:x:100:"), 2, nil, AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}},
+		"0 with a blank line":                   {[]byte("\n"), 0, nil, UndecidedScan(ScanReasonGetent)},
+		"a line that is no entry":               {[]byte("garbage\n"), 2, nil, AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}},
 	} {
 		fx := newScanFx(t, "alice:100:5\n")
 		fx.override = func(context.Context, int, []string) ([]byte, int, error) { return c.out, c.code, c.err }
@@ -407,30 +411,55 @@ func TestScanFileProblems(t *testing.T) {
 	}
 }
 
-// A clean answer stands only for the files it read: a digest that changed
-// during the scan makes it undecided. An overlap stands.
+// The scan is of the bytes of /etc/subgid it digested: a change during the
+// scan (even one put back) cannot make the verdict about other ranges, and the
+// recorded ranges are those bytes'. nsswitch.conf is read by getent itself, so
+// a change of it during the scan leaves a clean answer undecided; an overlap
+// stands.
 func TestScanDigestsChangeDuringTheScan(t *testing.T) {
-	for _, file := range []string{"subgid", "nsswitch.conf"} {
-		fx := newScanFx(t, "alice:100:5\n")
-		fx.hook = func(int) {
+	change := func(fx *scanFx, file string) func(int) {
+		return func(int) {
 			b, _ := os.ReadFile(fx.path(file))
 			fx.write(file, string(b)+"# changed\n")
-		}
-		if got := fx.verdict(); got != UndecidedScan(ScanReasonChanged) {
-			t.Errorf("%s: %+v", file, got)
-		}
-		fx = newScanFx(t, "alice:100:5\n")
-		fx.resolved[102] = "g"
-		fx.hook = func(int) {
-			b, _ := os.ReadFile(fx.path(file))
-			fx.write(file, string(b)+"# changed\n")
-		}
-		if got := fx.verdict(); got.Verdict != ScanOverlap {
-			t.Errorf("%s: overlap lost: %+v", file, got)
 		}
 	}
-	// A file that goes away, or becomes a folder, is a change too.
 	fx := newScanFx(t, "alice:100:5\n")
+	fx.hook = change(fx, "nsswitch.conf")
+	if got := fx.verdict(); got != UndecidedScan(ScanReasonChanged) {
+		t.Errorf("nsswitch: %+v", got)
+	}
+	fx = newScanFx(t, "alice:100:5\n")
+	fx.resolved[102] = "g"
+	fx.hook = change(fx, "nsswitch.conf")
+	if got := fx.verdict(); got.Verdict != ScanOverlap {
+		t.Errorf("nsswitch, overlap lost: %+v", got)
+	}
+	// /etc/subgid changed during the scan, even A to B to A: the verdict is
+	// of the bytes its digest was made from, with those ranges recorded.
+	fx = newScanFx(t, "alice:100:5\n")
+	fx.hook = func(int) {
+		fx.write("subgid", "alice:100:5\nalice:900:5\n")
+		fx.write("subgid", "alice:100:5\n")
+	}
+	if got := fx.verdict(); got != (AdminScan{Verdict: ScanClean, Ranges: "100:5"}) {
+		t.Errorf("A to B to A: %+v", got)
+	}
+	fx = newScanFx(t, "alice:100:5\n")
+	a, b := fx.digests()
+	fx.hook = func(int) { fx.write("subgid", "alice:900:5\n") }
+	got := fx.sc.Verdict(context.Background(), a, b)
+	if got != (AdminScan{Verdict: ScanClean, Ranges: "100:5"}) {
+		t.Errorf("subgid changed during the scan: %+v", got)
+	}
+	// Changed between the caller's digest and the scan's read: undecided.
+	fx = newScanFx(t, "alice:100:5\n")
+	a, b = fx.digests()
+	fx.write("subgid", "alice:900:5\n")
+	if got := fx.sc.Verdict(context.Background(), a, b); got != UndecidedScan(ScanReasonChanged) || len(fx.calls) != 0 {
+		t.Errorf("subgid changed before the scan: %+v", got)
+	}
+	// A file that goes away, or becomes a folder, is a change too.
+	fx = newScanFx(t, "alice:100:5\n")
 	fx.hook = func(int) { os.Remove(fx.path("nsswitch.conf")); os.Mkdir(fx.path("nsswitch.conf"), 0o755) }
 	if got := fx.verdict(); got != UndecidedScan(ScanReasonChanged) {
 		t.Errorf("%+v", got)
@@ -516,11 +545,30 @@ func TestRunGetentStubs(t *testing.T) {
 	}
 	// A program that sleeps (with a child that holds its pipes) ends with the
 	// limit, and its group with it.
-	slow := stub("slow", "sleep 30 & sleep 30")
+	pidFile := filepath.Join(dir, "child.pid")
+	slow := stub("slow", "sleep 30 &\necho $! > "+pidFile+"\nsleep 30")
 	start := time.Now()
-	_, _, err := RunGetent(slow)(ctx(200*time.Millisecond), []string{"group", "1"})
+	_, _, err := RunGetent(slow)(ctx(500*time.Millisecond), []string{"group", "1"})
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
 		t.Errorf("slow: %v after %v", err, time.Since(start))
+	}
+	// The child it started is gone with the group: a signal 0 to it finds no
+	// process (a short wait for the reap).
+	pb, perr := os.ReadFile(pidFile)
+	pid, aerr := strconv.Atoi(strings.TrimSpace(string(pb)))
+	if perr != nil || aerr != nil || pid <= 1 {
+		t.Fatalf("the stub did not write its child's pid: %q %v %v", pb, perr, aerr)
+	}
+	gone := false
+	for i := 0; i < 50 && !gone; i++ {
+		gone = syscall.Kill(pid, 0) == syscall.ESRCH
+		if !gone {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if !gone {
+		syscall.Kill(pid, syscall.SIGKILL)
+		t.Errorf("the child %d of a timed-out getent is still there", pid)
 	}
 	// A program killed by a signal is no exit code.
 	sig := stub("sig", "kill -9 $$")
@@ -547,8 +595,8 @@ func TestScanWithStubPrograms(t *testing.T) {
 		"exits 1":    {"exit 1", 0, UndecidedScan(ScanReasonGetent), false},
 		"missing":    {"", 0, UndecidedScan(ScanReasonNoGetent), false},
 		"sleeps":     {"sleep 30", 300 * time.Millisecond, UndecidedScan(ScanReasonTimeout), false},
-		"finds":      {`echo "found:x:102:"; exit 2`, 0, AdminScan{ScanOverlap, ScanReasonOverlap}, true},
-		"finds none": {"exit 2", 0, AdminScan{Verdict: ScanClean}, false},
+		"finds":      {`echo "found:x:102:"; exit 2`, 0, AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}, true},
+		"finds none": {"exit 2", 0, AdminScan{Verdict: ScanClean, Ranges: "100:5"}, false},
 	} {
 		fx := newScanFx(t, "alice:100:5\n")
 		prog := filepath.Join(fx.dir, "getent")
@@ -563,5 +611,106 @@ func TestScanWithStubPrograms(t *testing.T) {
 		if c.overlap && fx.sc.Detail() != "range 100:5 holds gid 102, group found" {
 			t.Errorf("%s: %q", name, fx.sc.Detail())
 		}
+	}
+}
+
+// The scan records the merged ranges it covered.
+func TestScanRecordsTheRanges(t *testing.T) {
+	fx := newScanFx(t, "alice:200:5\nalice:100:10\nalice:105:10\nbob:7000:3\n1000:900:1\n")
+	if got := fx.verdict(); got != (AdminScan{Verdict: ScanClean, Ranges: "100:15,200:5,900:1"}) {
+		t.Errorf("%+v", got)
+	}
+	fx = newScanFx(t, "alice:100:5\n")
+	fx.resolved[101] = "g"
+	if got := fx.verdict(); got.Ranges != "" || got.Verdict != ScanOverlap {
+		t.Errorf("%+v", got)
+	}
+	fx = newScanFx(t, "")
+	if got := fx.verdict(); got != (AdminScan{Verdict: ScanClean}) {
+		t.Errorf("%+v", got)
+	}
+}
+
+// What /etc/passwd says is under no digest, so the recorded ranges are what
+// bind the helper: an alias added with the member's uid brings in a range the
+// scan never saw (both digests unchanged), and another uid is another set.
+func TestAcceptedRangesAreTheScannedOnes(t *testing.T) {
+	fx := newScanFx(t, "alice:100:5\nextra:900:5\n1001:500:5\n")
+	a, b := fx.digests()
+	rec := AdminPolicy{Subgid: a, Nsswitch: b, Scan: fx.sc.Verdict(context.Background(), a, b)}
+	if rec.Scan != (AdminScan{Verdict: ScanClean, Ranges: "100:5"}) {
+		t.Fatalf("%+v", rec.Scan)
+	}
+	decide := func(uid uint32) (SubgidAccept, string) {
+		st, err := LoadSubgid(fx.path("subgid"), fx.path("passwd"), uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Sum != a {
+			t.Fatal("the digest of the read is not the file's")
+		}
+		acc, code, _ := DecideSubgid(rec, st.Sum, b, st.Ranges, nil)
+		return acc, code
+	}
+	if acc, code := decide(1000); code != "" || !acc.Has(102) || acc.Has(900) {
+		t.Errorf("as scanned: %v %q", acc, code)
+	}
+	// An alias with the member's uid, added after the scan (usermod -o).
+	fx.write("passwd", fxPasswd+"extra:x:1000:1000:e:/home/e:/bin/sh\n")
+	if acc, code := decide(1000); code != SubgidNotChecked || acc != nil {
+		t.Errorf("an alias added: %v %q", acc, code)
+	}
+	// The member's uid is another account's now: other lines count.
+	fx.write("passwd", fxPasswd)
+	if acc, code := decide(1001); code != SubgidNotChecked || acc != nil {
+		t.Errorf("a uid change: %v %q", acc, code)
+	}
+	// An alias removed again: a subset of the scanned ranges passes.
+	fx.write("passwd", "root:x:0:0:r:/root:/bin/sh\nalice:x:1000:1000:a:/home/alice:/bin/sh\nextra:x:2000:1000:e:/home/e:/bin/sh\n")
+	if acc, code := decide(1000); code != "" || !acc.Has(100) {
+		t.Errorf("as scanned again: %v %q", acc, code)
+	}
+	// A subset: the member's line is gone from /etc/subgid, so the digest
+	// changes and nothing is accepted until the next scan.
+	fx.write("subgid", "extra:900:5\n")
+	st, _ := LoadSubgid(fx.path("subgid"), fx.path("passwd"), 1000)
+	if _, code, _ := DecideSubgid(rec, st.Sum, b, st.Ranges, nil); code != SubgidNotChecked {
+		t.Errorf("%q", code)
+	}
+}
+
+// LoadSubgid digests the bytes it parses: the same digest as FileSum for the
+// same file, a file that is not there is no range, and a link is followed as
+// the digest follows it.
+func TestLoadSubgid(t *testing.T) {
+	fx := newScanFx(t, "alice:100:5\n")
+	st, err := LoadSubgid(fx.path("subgid"), fx.path("passwd"), 1000)
+	want, _ := fx.digests()
+	if err != nil || st.Sum != want || len(st.Ranges) != 1 {
+		t.Fatalf("%+v %v", st, err)
+	}
+	os.Remove(fx.path("subgid"))
+	st, err = LoadSubgid(fx.path("subgid"), fx.path("passwd"), 1000)
+	if err != nil || st.Sum != absentDigest || st.Ranges != nil {
+		t.Errorf("absent: %+v %v", st, err)
+	}
+	fx.write("real", "alice:300:2\n")
+	if err := os.Symlink("real", fx.path("subgid")); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadSubgid(fx.path("subgid"), fx.path("passwd"), 1000)
+	sum, _ := FileSum(fx.path("subgid"), bootNow(), int64(time.Second))
+	if err != nil || st.Sum != sum || FormatRanges(st.Ranges) != "300:2" {
+		t.Errorf("link: %+v %v", st, err)
+	}
+	os.Remove(fx.path("subgid"))
+	os.Symlink("nowhere", fx.path("subgid"))
+	if st, err = LoadSubgid(fx.path("subgid"), fx.path("passwd"), 1000); err != nil || st.Ranges != nil {
+		t.Errorf("dangling link: %+v %v", st, err)
+	}
+	os.Remove(fx.path("subgid"))
+	fx.write("subgid", "# "+strings.Repeat("x", MaxSubgid)+"\n")
+	if _, err = LoadSubgid(fx.path("subgid"), fx.path("passwd"), 1000); err == nil {
+		t.Error("a file over the bound")
 	}
 }

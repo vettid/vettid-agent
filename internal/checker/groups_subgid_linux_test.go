@@ -96,7 +96,7 @@ func TestScanSubgidFromTheVerdict(t *testing.T) {
 	f.proc(10, statusText("c", 1, 1000, 1000, 1000, 100005))
 	f.write("10/task/10/uid_map", containerMap)
 	ranges := []SubRange{{Start: 100000, Count: 65536}}
-	clean := AdminPolicy{Subgid: "a", Nsswitch: "b", Scan: AdminScan{Verdict: ScanClean}}
+	clean := AdminPolicy{Subgid: "a", Nsswitch: "b", Scan: AdminScan{Verdict: ScanClean, Ranges: "100000:65536"}}
 	for name, c := range map[string]struct {
 		rec      AdminPolicy
 		sub, nss string
@@ -106,7 +106,7 @@ func TestScanSubgidFromTheVerdict(t *testing.T) {
 		"clean, matching":         {clean, "a", "b", nil, ""},
 		"clean, subgid changed":   {clean, "x", "b", nil, CodeGroupsDiffer},
 		"clean, nsswitch changed": {clean, "a", "x", nil, CodeGroupsDiffer},
-		"overlap":                 {AdminPolicy{Subgid: "a", Nsswitch: "b", Scan: AdminScan{ScanOverlap, ScanReasonOverlap}}, "a", "b", nil, CodeGroupsDiffer},
+		"overlap":                 {AdminPolicy{Subgid: "a", Nsswitch: "b", Scan: AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}}, "a", "b", nil, CodeGroupsDiffer},
 		"undecided":               {AdminPolicy{Subgid: "a", Nsswitch: "b", Scan: UndecidedScan(ScanReasonGetent)}, "a", "b", nil, CodeGroupsDiffer},
 		"a local group in range":  {clean, "a", "b", []admincheck.Group{{Name: "g", GID: 100007}}, CodeGroupsDiffer},
 	} {

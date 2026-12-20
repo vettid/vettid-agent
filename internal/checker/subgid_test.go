@@ -165,7 +165,7 @@ func recorded(sub, nss string, scan AdminScan) AdminPolicy {
 // says.
 func TestDecideSubgid(t *testing.T) {
 	ranges := []SubRange{{100000, 65536}, {1000000, 10}}
-	clean := AdminScan{Verdict: ScanClean}
+	clean := AdminScan{Verdict: ScanClean, Ranges: "100000:65536,1000000:10"}
 	local := []admincheck.Group{{Name: "wheel", GID: 10}, {Name: "users", GID: 100}}
 	for name, c := range map[string]struct {
 		rec       AdminPolicy
@@ -181,7 +181,7 @@ func TestDecideSubgid(t *testing.T) {
 		"clean, no digest read now":              {recorded("a", "b", clean), "", "b", local, false, SubgidNotChecked, ""},
 		"clean, no digest read now (nss)":        {recorded("a", "b", clean), "a", "", local, false, SubgidNotChecked, ""},
 		"clean, none recorded, none now":         {recorded("", "", clean), "", "", local, false, SubgidNotChecked, ""},
-		"overlap, digests match":                 {recorded("a", "b", AdminScan{ScanOverlap, ScanReasonOverlap}), "a", "b", local, false, SubgidOverlap, ""},
+		"overlap, digests match":                 {recorded("a", "b", AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap}), "a", "b", local, false, SubgidOverlap, ""},
 		"undecided, digests match":               {recorded("a", "b", UndecidedScan(ScanReasonGetent)), "a", "b", local, false, SubgidUndecided, ""},
 		"unset scan":                             {recorded("a", "b", UndecidedScan(ScanReasonUnset)), "a", "b", local, false, SubgidUndecided, ""},
 		"an unknown verdict":                     {recorded("a", "b", AdminScan{Verdict: "fine"}), "a", "b", local, false, SubgidUndecided, ""},
@@ -218,9 +218,75 @@ func TestDecideSubgid(t *testing.T) {
 }
 
 func TestDecideSubgidDetailNamesSafely(t *testing.T) {
-	_, _, d := DecideSubgid(recorded("a", "b", AdminScan{Verdict: ScanClean}), "a", "b",
+	_, _, d := DecideSubgid(recorded("a", "b", AdminScan{Verdict: ScanClean, Ranges: "500:5"}), "a", "b",
 		[]SubRange{{500, 5}}, []admincheck.Group{{Name: "bad\nname\x1b[0m", GID: 502}})
 	if strings.ContainsAny(d, "\n\x1b") || !strings.Contains(d, "range 500:5 holds gid 502") {
 		t.Errorf("%q", d)
+	}
+}
+
+// The ranges the scan recorded bind what may be accepted: a range the scan
+// never saw (an alias added with the member's uid, a changed uid: /etc/passwd
+// is under no digest) is "not checked" with both digests unchanged.
+func TestDecideSubgidAcceptsOnlyWhatWasScanned(t *testing.T) {
+	scanned := AdminScan{Verdict: ScanClean, Ranges: "100000:65536,1000000:10"}
+	rec := recorded("a", "b", scanned)
+	for name, c := range map[string]struct {
+		now  []SubRange
+		ok   bool
+		want string // the accepted ranges, FormatRanges
+	}{
+		"the same":                       {[]SubRange{{100000, 65536}, {1000000, 10}}, true, "100000:65536,1000000:10"},
+		"a subset: one of two":           {[]SubRange{{1000000, 10}}, true, "1000000:10"},
+		"a subset: part of a range":      {[]SubRange{{100100, 50}}, true, "100100:50"},
+		"a subset: none":                 {nil, true, ""},
+		"a subset in two lines":          {[]SubRange{{100000, 10}, {100010, 10}}, true, "100000:20"},
+		"an alias added after the scan":  {[]SubRange{{100000, 65536}, {1000000, 10}, {7000000, 5}}, false, ""},
+		"a uid change to another's line": {[]SubRange{{7000000, 5}}, false, ""},
+		"one gid more":                   {[]SubRange{{100000, 65537}}, false, ""},
+		"one gid before":                 {[]SubRange{{99999, 65536}}, false, ""},
+		"spanning the gap between":       {[]SubRange{{165000, 900000}}, false, ""},
+	} {
+		acc, code, _ := DecideSubgid(rec, "a", "b", c.now, nil)
+		if c.ok != (code == "") || (!c.ok && code != SubgidNotChecked) || (c.ok && FormatRanges(acc) != c.want) || (!c.ok && acc != nil) {
+			t.Errorf("%s: %v %q", name, acc, code)
+		}
+	}
+	// A recorded text that is not canonical accepts nothing.
+	for _, bad := range []string{"1:2,", "b:2", "1:0", "5:5,1:2", "1:5,3:5", "1:5,6:5", "01:5", "1:5 ", "1:2:3", "4294967295:2"} {
+		acc, code, _ := DecideSubgid(recorded("a", "b", AdminScan{Verdict: ScanClean, Ranges: bad}), "a", "b", []SubRange{{1, 1}}, nil)
+		if code != SubgidNotChecked || acc != nil {
+			t.Errorf("%q: %v %q", bad, acc, code)
+		}
+	}
+	// A clean scan of no ranges accepts none.
+	acc, code, _ := DecideSubgid(recorded("a", "b", AdminScan{Verdict: ScanClean}), "a", "b", []SubRange{{1, 1}}, nil)
+	if code != SubgidNotChecked || acc != nil {
+		t.Errorf("%v %q", acc, code)
+	}
+}
+
+func TestRangesText(t *testing.T) {
+	if got := FormatRanges([]SubRange{{30, 5}, {10, 5}, {15, 5}, {10, 0}}); got != "10:10,30:5" {
+		t.Error(got)
+	}
+	if FormatRanges(nil) != "" {
+		t.Error("none")
+	}
+	for _, s := range []string{"", "1:1", "10:10,30:5", "0:4294967296"} {
+		if r, ok := ParseRanges(s); !ok || FormatRanges(r) != s {
+			t.Errorf("%q: %v %v", s, r, ok)
+		}
+	}
+	if r, ok := ParseRanges("1:4294967296"); ok {
+		t.Errorf("past the highest gid: %v", r)
+	}
+}
+
+// A member that /etc/passwd lacks, with another's line the only one: nothing
+// can be told of whose lines they are, so it fails closed.
+func TestMemberRangesMissingMemberWithOnlyOthersLines(t *testing.T) {
+	if _, err := MemberRanges([]byte("bob:100:5\n"), accounts(t), 4242); err == nil {
+		t.Error("accepted")
 	}
 }
