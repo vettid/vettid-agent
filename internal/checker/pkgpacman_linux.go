@@ -404,6 +404,43 @@ func (e *PkgEntryError) Error() string {
 }
 func (e *PkgEntryError) Unwrap() error { return e.Err }
 
+// pacmanAllowlist says the allowlist of plainEntryFile is applied. It is
+// true; only a test (the differential against the real pacman, which shows
+// the allowlist matters) sets it false. It is a variable of this package and
+// not reachable from any configuration.
+var pacmanAllowlist = true
+
+// maxPacmanEntryLine is the longest line of a files or desc file accepted:
+// libalpm reads with a 1,024-byte buffer, splitting a longer line in two and
+// stopping at a NUL, so a line at or past 1,023 bytes is refused, not
+// emulated (chosen; not in the spec).
+const maxPacmanEntryLine = 1022
+
+// plainEntryFile says whether a local entry's files or desc is accepted at
+// all: only printable ASCII (0x20 to 0x7E), the line feed and the tab that
+// %BACKUP% lines hold (parseFiles refuses a tab in a path), no NUL or CR,
+// no line over maxPacmanEntryLine bytes, and a final line feed. Anything else
+// is refused, not read the way libalpm would (chosen; not in the spec).
+func plainEntryFile(b []byte) bool {
+	if len(b) == 0 || b[len(b)-1] != '\n' {
+		return false
+	}
+	line := 0
+	for _, c := range b {
+		if c == '\n' {
+			line = 0
+			continue
+		}
+		if (c < 0x20 || c > 0x7e) && c != '\t' { // a tab is %BACKUP%'s separator
+			return false
+		}
+		if line++; line > maxPacmanEntryLine {
+			return false
+		}
+	}
+	return true
+}
+
 // maxPacmanFiles is the most bytes of one files list (chosen; not in the
 // spec).
 const maxPacmanFiles = 64 << 20
@@ -441,6 +478,9 @@ func parseFiles(b []byte, want map[string]bool) (map[string]bool, error) {
 		}
 		if cur != "%FILES%" {
 			continue
+		}
+		if strings.Contains(l, "\t") {
+			return nil, errUnread
 		}
 		rel, dir := strings.CutSuffix(l, "/")
 		if rel == "" || strings.HasPrefix(rel, "/") || path.Clean(rel) != rel || rel == "." || strings.HasPrefix(rel, "../") || rel == ".." {
@@ -547,6 +587,14 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 			b, derr = ReadOwnedFileAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644)
 		}
 		unix.Close(efd)
+		if pacmanAllowlist {
+			if ferr == nil && !plainEntryFile(fb) {
+				ferr = errUnread
+			}
+			if derr == nil && !plainEntryFile(b) {
+				derr = errUnread
+			}
+		}
 		var listed map[string]bool
 		if ferr == nil {
 			listed, ferr = parseFiles(fb, want)
@@ -561,6 +609,11 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 		name, ver := "", ""
 		if ferr == nil && derr == nil && b != nil {
 			name, ver, derr = parseDesc(b)
+			// libalpm names an entry by its folder: a desc that says another
+			// name is not trusted (chosen; not in the spec)
+			if derr == nil && n != name+"-"+ver {
+				derr = errUnread
+			}
 		}
 		if derr != nil || b == nil {
 			// An unreadable desc only loses the entry's name: it can't be

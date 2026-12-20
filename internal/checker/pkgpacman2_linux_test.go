@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // pacman -Qqo prints only the first owner of what is not a folder, so the
@@ -536,5 +538,122 @@ func TestPacmanLinkStepWhoseOnlyOwnerHasNoName(t *testing.T) {
 	got := a.one("/usr/lib/d")
 	if got.Status != PkgStatus(StateDatabase) {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// The allowlist of a local entry's files and desc: printable ASCII, the line
+// feed and the tab, no NUL or CR, lines under 1,023 bytes, a final line feed.
+func TestPlainEntryFile(t *testing.T) {
+	line := func(n int) string { return strings.Repeat("a", n) }
+	for name, in := range map[string]string{
+		"a short list":           "%FILES%\nusr/bin/x\n\n",
+		"an empty line":          "\n",
+		"empty lines":            "%FILES%\n\n\n\n",
+		"1,022 bytes":            "%FILES%\n" + line(1022) + "\n\n",
+		"every printable byte":   " !\"#$%&'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~\n",
+		"the backup separator":   "%BACKUP%\netc/a\tabcdef\n\n",
+		"two long lines of 1022": line(1022) + "\n" + line(1022) + "\n",
+	} {
+		if !plainEntryFile([]byte(in)) {
+			t.Errorf("%s: refused", name)
+		}
+	}
+	for name, in := range map[string]string{
+		"a non-ASCII byte":    "%FILES%\nusr/\xc3\xa9\n\n",
+		"a high byte":         "%FILES%\nusr/\xff\n\n",
+		"a delete":            "%FILES%\nusr/\x7f\n\n",
+		"a NUL":               "%FILES%\nusr/a\x00b\n\n",
+		"a CR":                "%FILES%\nusr/a\r\n\n",
+		"a CR alone":          "%FILES%\rusr/a\n\n",
+		"an escape":           "%FILES%\nusr/\x1b[0m\n\n",
+		"a 1,023-byte line":   "%FILES%\n" + line(1023) + "\n\n",
+		"a 1,024-byte line":   "%FILES%\n" + line(1024) + "\n\n",
+		"a long last line":    line(1023) + "\n",
+		"no final newline":    "%FILES%\nusr/bin/x\n\n%BACKUP%",
+		"nothing":             "",
+		"a long line, no end": "%FILES%\n" + line(2000),
+	} {
+		if plainEntryFile([]byte(in)) {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// Each refusal, for files (the whole read fails) and for desc (the entry has
+// no name but its files list counts).
+func TestPacmanEntryAllowlistThroughTheReader(t *testing.T) {
+	line := func(n int) string { return strings.Repeat("a", n) }
+	for name, junk := range map[string]string{
+		"non-ASCII": "a\xc3\xa9b", "NUL": "a\x00b", "CR": "a\rb", "long line": line(1023), "no final newline": "x", "boundary ok": line(1022),
+	} {
+		okCase := name == "boundary ok"
+		body := func(head string) string {
+			s := head + junk + "\n\n"
+			if name == "no final newline" {
+				return strings.TrimRight(s, "\n")
+			}
+			return s
+		}
+		mk := func(files, desc string) *fakeArch {
+			a := newFakeArch(t)
+			a.install("foo", "/usr/lib/f", "F")
+			a.install("baz", "/usr/lib/z", "Z")
+			a.extraLocal["zzz-1-1"] = map[string]string{"files": files, "desc": desc}
+			return a
+		}
+		goodDesc := "%NAME%\nzzz\n\n%VERSION%\n1-1\n\n"
+		t.Run("files "+name, func(t *testing.T) {
+			a := mk(body("%FILES%\nusr/lib/q\n"), goodDesc)
+			_, _, err := a.checker().Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}})
+			if okCase {
+				if err != nil {
+					t.Fatalf("%v", err)
+				}
+				return
+			}
+			if pkgErrCode(err) != "pkg_database:zzz-1-1" {
+				t.Fatalf("%v", err)
+			}
+		})
+		t.Run("desc "+name, func(t *testing.T) {
+			a := mk("%FILES%\nusr/lib/f\n\n", body(goodDesc+"%DESC%\n")) // its list has foo's file
+			p := a.pacman()
+			lfd, err := p.chain("var", "lib", "pacman", "local").Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(lfd)
+			ix, err := p.readLocal(lfd, map[string]bool{"/usr/lib/f": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			named := len(ix.byName["zzz"])
+			if okCase != (named == 1) {
+				t.Fatalf("named entries: %d", named)
+			}
+			// named or not, its files list counts as an owner
+			if len(ix.claims["/usr/lib/f"]) != 2 {
+				t.Fatalf("%v", ix.claims)
+			}
+		})
+	}
+}
+
+// The seam of the differential is a variable that turns the allowlist off.
+func TestPacmanAllowlistSeam(t *testing.T) {
+	if !pacmanAllowlist {
+		t.Fatal("the allowlist is off")
+	}
+	defer func() { pacmanAllowlist = true }()
+	a := newFakeArch(t)
+	a.install("foo", "/usr/lib/f", "F")
+	a.extraLocal["zzz-1-1"] = map[string]string{"files": "%FILES%\nusr/lib/f\xc3\xa9\n\n", "desc": "%NAME%\nzzz\n\n%VERSION%\n1-1\n\n"}
+	c := a.checker()
+	if _, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}}); err == nil {
+		t.Fatal("a non-ASCII files list was read")
+	}
+	pacmanAllowlist = false
+	if _, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}}); err != nil {
+		t.Fatalf("with the allowlist off: %v", err)
 	}
 }

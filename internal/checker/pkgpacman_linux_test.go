@@ -459,15 +459,16 @@ func TestPacmanPathInTheOwnersFilesButNotInItsMtree(t *testing.T) {
 func TestPacmanDotSlashAndEscapedNames(t *testing.T) {
 	a := newFakeArch(t)
 	a.install("gnome", "/usr/share/a b/c\\d.policy", "P")
-	a.install("gnome", "/usr/share/tab\there/x", "T")
 	for _, p := range []string{"/usr/share/a b/c\\d.policy"} {
 		if got := a.one(p); got.Status != PkgOK {
 			t.Errorf("%s: %+v", p, got)
 		}
 	}
-	// the control byte is in the name; the framework doubts it
-	if got := a.one("/usr/share/tab\there/x"); got.Status != PkgUnreadable {
-		t.Errorf("%+v", got)
+	// a control byte in a files list is refused: the whole check is not made
+	b := newFakeArch(t)
+	b.install("gnome", "/usr/share/tab\there/x", "T")
+	if _, _, err := b.checker().Check(context.Background(), []PkgInput{{Path: "/usr/share/tab\there/x"}}); err == nil || pkgErrCode(err) != "pkg_database:gnome-1.0-1" {
+		t.Errorf("%v", err)
 	}
 }
 
@@ -516,8 +517,6 @@ func TestPacmanLocalEntryIsFoundByNameNotByPrefix(t *testing.T) {
 	a := newFakeArch(t)
 	a.install("foo", "/usr/lib/f", "F")
 	a.install("foo-bar", "/usr/lib/fb", "FB")
-	// a decoy folder with foo's prefix whose desc names another package
-	a.extraLocal["foo-9.9-1"] = descFiles("unrelated", "9.9-1")
 	if got := a.one("/usr/lib/f"); got.Status != PkgOK {
 		t.Errorf("foo: %+v", got)
 	}
