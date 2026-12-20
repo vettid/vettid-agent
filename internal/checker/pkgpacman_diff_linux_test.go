@@ -9,8 +9,8 @@ package checker
 // CI workflow). Local entries (desc and files) are written into a scratch
 // database (`pacman --dbpath`), and the reader's view of who lists each path
 // is compared with what the real `pacman -Ql` and `pacman -Qqo` say, for
-// hand-made cases (the long-line form and its boundaries, a NUL, a CR,
-// non-ASCII bytes, decoy entries, an unknown section, data after the empty
+// hand-made cases (the long-line form and its boundaries, a NUL, a CR, a DEL,
+// UTF-8 and raw high bytes in a path and in a desc, decoy entries, an unknown section, data after the empty
 // line that ends a section) and seeded fuzzed ones.
 //
 // The rule asserted: whenever the reader accepts the local database (it does
@@ -23,10 +23,15 @@ package checker
 // each hand-made case marked as one the reader must refuse is refused. With
 // VETTID_TEST_PACMAN_DIFF_NOALLOWLIST=1 the allowlist is switched off (the
 // test-only variable pacmanAllowlist) and the test must then fail: the CI job
-// runs it so, to show the allowlist matters.
+// runs it so, to show the allowlist matters. With
+// VETTID_TEST_PACMAN_DIFF_FIRSTOWNER=1 the reader counts only the owner
+// `pacman -Qqo` prints (libalpm's first owner, the only one it names for a
+// path that is not a folder), and the test must fail, which the CI job also
+// requires.
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"math/rand"
@@ -54,10 +59,15 @@ type diffCase struct {
 	entries []diffEntry
 	extra   []string // paths to probe besides what pacman lists
 	refuse  bool     // the reader must refuse this case
+	// twoOwners: a path listed by two entries (not a folder) is in the case, and
+	// the whole lookup must count both and pass it as a clean read (not as a
+	// database it can't read)
+	twoOwners bool
+	wantNamed bool // the reader must read the entry's desc (it names the package foo)
 }
 
 type diffStats struct {
-	cases, probes, accepted, refused, qqo int
+	cases, probes, accepted, refused, qqo, twoOwner int
 }
 
 // descOf is a desc as pacman writes one.
@@ -97,7 +107,7 @@ func handCases(id func() int) []diffCase {
 		for i, e := range extra {
 			ex[i] = "/" + pre + e
 		}
-		cs = append(cs, diffCase{name: name, entries: build(pre), extra: ex, refuse: refuse})
+		cs = append(cs, diffCase{name: name, entries: build(pre), extra: ex, refuse: refuse, twoOwners: name == "decoy: a second entry claims the same path", wantNamed: strings.HasPrefix(name, "a desc with")})
 	}
 	one := func(files ...string) func(pre string) []diffEntry {
 		return func(pre string) []diffEntry {
@@ -155,11 +165,24 @@ func handCases(id func() int) []diffCase {
 	add("CR inside a line", true, []string{"usr/a", "usr/b"}, raw(func(pre string) []byte {
 		return []byte("%FILES%\n" + pre + "usr/a\r" + pre + "usr/b\n\n")
 	}))
-	add("non-ASCII bytes", true, []string{"usr/a"}, raw(func(pre string) []byte {
+	// bytes 0x80 to 0xFF are read as they are, in a path and in a desc
+	add("UTF-8 in a path", false, []string{"usr/a"}, raw(func(pre string) []byte {
 		return []byte("%FILES%\n" + pre + "usr/\xc3\xa9\n" + pre + "usr/a\n\n")
 	}))
-	add("a high byte alone", true, []string{"usr/a"}, raw(func(pre string) []byte {
-		return []byte("%FILES%\n" + pre + "usr/a\xff\n\n")
+	add("raw high bytes in a path", false, []string{"usr/a"}, raw(func(pre string) []byte {
+		return []byte("%FILES%\n" + pre + "usr/a\xff\n" + pre + "usr/\x80\xfe\n" + pre + "usr/a\n\n")
+	}))
+	add("a desc with a UTF-8 packager", false, []string{"usr/a"}, func(pre string) []diffEntry {
+		return []diffEntry{{"foo-1.0-1", descOf("foo", "1.0-1") + "%PACKAGER%\nJos\xc3\xa9 Garc\xc3\xada <j@example.org>\n\n%DESC%\nCaf\xc3\xa9\n\n", filesOf(pre + "usr/a")}}
+	})
+	add("a desc with raw high bytes", false, []string{"usr/a"}, func(pre string) []diffEntry {
+		return []diffEntry{{"foo-1.0-1", descOf("foo", "1.0-1") + "%PACKAGER%\n\x80\xff\xa0\n\n", filesOf(pre + "usr/a")}}
+	})
+	add("a DEL in a path", true, []string{"usr/a"}, raw(func(pre string) []byte {
+		return []byte("%FILES%\n" + pre + "usr/a\x7f\n\n")
+	}))
+	add("an escape in a path", true, []string{"usr/a"}, raw(func(pre string) []byte {
+		return []byte("%FILES%\n" + pre + "usr/a\x1b[0m\n\n")
 	}))
 	add("an unknown section", true, []string{"usr/a", "usr/hidden"}, raw(func(pre string) []byte {
 		return []byte("%FILES%\n" + pre + "usr/a\n\n%DOC%\n" + pre + "usr/hidden\n\n")
@@ -188,7 +211,10 @@ func handCases(id func() int) []diffCase {
 	add("a section twice", true, []string{"usr/a", "usr/b"}, raw(func(pre string) []byte {
 		return []byte("%FILES%\n" + pre + "usr/a\n\n%FILES%\n" + pre + "usr/b\n\n")
 	}))
-	add("an empty list", false, []string{"usr/a"}, raw(func(pre string) []byte { return []byte("%FILES%\n\n") }))
+	// a package with no files has a zero-byte list; the sections-only form is
+	// one pacman never writes, and the differential says how it reads it
+	add("a zero-byte list", false, []string{"usr/a"}, raw(func(pre string) []byte { return nil }))
+	add("an empty list with its section", false, []string{"usr/a"}, raw(func(pre string) []byte { return []byte("%FILES%\n\n") }))
 	return cs
 }
 
@@ -336,8 +362,36 @@ func (d *diffRun) write(c diffCase) {
 		os.Chmod(dir, 0o755)
 		put(t, filepath.Join(dir, "desc"), e.desc)
 		put(t, filepath.Join(dir, "files"), string(e.files))
+		writeMtree(t, filepath.Join(dir, "mtree"), e.files)
 	}
 }
+
+// writeMtree writes the gzip mtree real pacman keeps next to files: one record
+// per plain path of the files list (a folder as dir, anything else an empty
+// regular file), so the whole lookup gets as far as counting owners.
+func writeMtree(t *testing.T, path string, files []byte) {
+	var b strings.Builder
+	b.WriteString("#mtree\n/set type=file uid=0 gid=0 mode=644\n")
+	for _, l := range strings.Split(string(files), "\n") {
+		if !plainText(l) || strings.HasPrefix(l, "%") || l == "" || strings.ContainsAny(l, "\t\\ ") {
+			continue
+		}
+		if strings.HasSuffix(l, "/") {
+			fmt.Fprintf(&b, "./%s type=dir mode=755\n", strings.TrimSuffix(l, "/"))
+		} else {
+			fmt.Fprintf(&b, "./%s type=file size=0 sha256digest=%s\n", l, emptySHA256)
+		}
+	}
+	var z bytes.Buffer
+	zw := gzip.NewWriter(&z)
+	zw.Write([]byte(b.String()))
+	zw.Close()
+	if err := os.WriteFile(path, z.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // folderName is the package name a folder name <name>-<version>-<release>
 // stands for.
@@ -412,6 +466,9 @@ func (d *diffRun) run(c diffCase) {
 	} else {
 		d.stats.accepted++
 	}
+	if c.wantNamed && !refused && len(ix.byName["foo"]) != 1 {
+		t.Errorf("%s: the reader lost the package's name", c.name)
+	}
 	if c.refuse && !refused {
 		t.Errorf("%s: the reader accepted a database it must refuse", c.name)
 	}
@@ -485,11 +542,33 @@ func (d *diffRun) run(c diffCase) {
 	}
 	// And the whole lookup never counts fewer owners than pacman sees.
 	got, lerr := pm.Lookup(created)
-	if lerr == nil {
-		for _, p := range created {
-			if e, ok := got[p]; ok && e.State == "" && len(e.Owners) < len(view[p]) {
-				t.Errorf("%s: %s: Lookup counts %v, pacman sees %v", c.name, p, e.Owners, view[p])
+	if lerr != nil {
+		t.Errorf("%s: the lookup of an accepted database fails: %v", c.name, lerr)
+		return
+	}
+	for _, p := range created {
+		e, ok := got[p]
+		if !ok {
+			continue
+		}
+		dirs, named := false, 0
+		for _, dir := range view[p] {
+			dirs = dirs || dir
+			named++
+		}
+		if e.State == "" && len(e.Owners) < named {
+			t.Errorf("%s: %s: Lookup counts %v, pacman sees %v", c.name, p, e.Owners, view[p])
+		}
+		if c.twoOwners && named >= 2 && !dirs {
+			// libalpm's -Qqo prints one owner of such a path; we count both
+			out, _, _, _ := runProgram(context.Background(), "/usr/bin/pacman", "--dbpath", d.db, "-Qqo", p)
+			if n := len(strings.Fields(string(out))); n != 1 {
+				t.Errorf("%s: %s: pacman -Qqo prints %d names, want exactly one", c.name, p, n)
 			}
+			if e.State != "" || len(e.Owners) != named {
+				t.Errorf("%s: %s: Lookup gives state %q and owners %v for a path of %d owners", c.name, p, e.State, e.Owners, named)
+			}
+			d.stats.twoOwner++
 		}
 	}
 }
@@ -512,6 +591,11 @@ func TestPacmanDifferential(t *testing.T) {
 		pacmanAllowlist = false
 		defer func() { pacmanAllowlist = true }()
 		t.Log("the allowlist is OFF (the test must fail)")
+	}
+	if os.Getenv("VETTID_TEST_PACMAN_DIFF_FIRSTOWNER") == "1" {
+		pacmanFirstOwnerOnly = true
+		defer func() { pacmanFirstOwnerOnly = false }()
+		t.Log("owners are counted from pacman -Qqo only (the test must fail)")
 	}
 	seed := time.Now().UnixNano()
 	if s := os.Getenv("VETTID_TEST_PACMAN_DIFF_SEED"); s != "" {
@@ -555,9 +639,12 @@ func TestPacmanDifferential(t *testing.T) {
 	if stats.accepted == 0 || stats.refused == 0 || stats.probes == 0 || stats.qqo == 0 {
 		t.Errorf("a differential that never accepts, or never refuses, or never probes proves nothing: %+v", *stats)
 	}
+	if stats.twoOwner < 1 {
+		t.Errorf("no path of two owners was checked: %+v", *stats)
+	}
 	if t.Failed() && !failedBefore {
 		return
 	}
-	fmt.Printf("PASS pacman-differential: hand=%d fuzz=%d cases=%d probes=%d qqo-probes=%d accepted=%d refused=%d hand-probes=%d seed=%d\n",
-		len(hand), fuzzN, stats.cases, stats.probes, stats.qqo, stats.accepted, stats.refused, handStats.probes, seed)
+	fmt.Printf("PASS pacman-differential: hand=%d fuzz=%d cases=%d probes=%d qqo-probes=%d accepted=%d refused=%d hand-probes=%d two-owner=%d seed=%d\n",
+		len(hand), fuzzN, stats.cases, stats.probes, stats.qqo, stats.accepted, stats.refused, handStats.probes, stats.twoOwner, seed)
 }

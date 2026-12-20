@@ -410,6 +410,12 @@ func (e *PkgEntryError) Unwrap() error { return e.Err }
 // not reachable from any configuration.
 var pacmanAllowlist = true
 
+// pacmanFirstOwnerOnly is a test-only switch like pacmanAllowlist: true makes
+// Lookup count as owners only what `pacman -Qqo` prints (libalpm's first
+// owner), as the first version of the backend did. The differential must fail
+// with it, which the CI job requires.
+var pacmanFirstOwnerOnly = false
+
 // maxPacmanEntryLine is the longest line of a files or desc file accepted:
 // libalpm reads with a 1,024-byte buffer, splitting a longer line in two and
 // stopping at a NUL, so a line at or past 1,023 bytes is refused, not
@@ -417,10 +423,13 @@ var pacmanAllowlist = true
 const maxPacmanEntryLine = 1022
 
 // plainEntryFile says whether a local entry's files or desc is accepted at
-// all: only printable ASCII (0x20 to 0x7E), the line feed and the tab that
-// %BACKUP% lines hold (parseFiles refuses a tab in a path), no NUL or CR,
-// no line over maxPacmanEntryLine bytes, and a final line feed. Anything else
-// is refused, not read the way libalpm would (chosen; not in the spec). The
+// all. What makes libalpm read a file differently from a plain read is
+// refused, not emulated (chosen; not in the spec): a NUL (it stops the line), a
+// CR, any other byte below 0x20 but the line feed and the tab that %BACKUP%
+// lines hold (parseFiles refuses a tab in a path), DEL, a line of 1,023 bytes
+// or more (libalpm's 1,024-byte buffer splits it), and a missing final line
+// feed. Bytes 0x80 to 0xFF are accepted (real desc files hold UTF-8 packager
+// names): libalpm reads them as they are. The
 // one exception is not here: a zero-byte files list is what pacman writes for
 // a package with no files, and readLocal accepts it; a zero-byte desc is
 // refused.
@@ -440,7 +449,7 @@ func plainEntryReason(b []byte) string {
 			lineNo++
 			continue
 		}
-		if (c < 0x20 || c > 0x7e) && c != '\t' { // a tab is %BACKUP%'s separator
+		if c < 0x20 && c != '\t' || c == 0x7f { // a tab is %BACKUP%'s separator
 			return fmt.Sprintf("byte 0x%02x at offset %d (line %d)", c, i, lineNo)
 		}
 		if line++; line > maxPacmanEntryLine {
@@ -769,6 +778,9 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 			allDirs = allDirs && dir
 		}
 		sort.Strings(counted)
+		if pacmanFirstOwnerOnly && len(q) > 0 {
+			counted = q
+		}
 		if len(counted) == 0 && len(q) == 0 {
 			continue // no package lists it: unowned
 		}

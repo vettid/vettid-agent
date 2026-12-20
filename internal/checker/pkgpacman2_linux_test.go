@@ -553,14 +553,15 @@ func TestPlainEntryFile(t *testing.T) {
 		"every printable byte":   " !\"#$%&'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~\n",
 		"the backup separator":   "%BACKUP%\netc/a\tabcdef\n\n",
 		"two long lines of 1022": line(1022) + "\n" + line(1022) + "\n",
+		"a UTF-8 packager":       "%PACKAGER%\nJos\xc3\xa9 Garc\xc3\xada <j@example.org>\n\n",
+		"a UTF-8 path":           "%FILES%\nusr/\xc3\xa9\n\n",
+		"every high byte":        "%FILES%\nusr/\x80\x81\xa0\xfe\xff\n\n",
 	} {
 		if !plainEntryFile([]byte(in)) {
 			t.Errorf("%s: refused", name)
 		}
 	}
 	for name, in := range map[string]string{
-		"a non-ASCII byte":    "%FILES%\nusr/\xc3\xa9\n\n",
-		"a high byte":         "%FILES%\nusr/\xff\n\n",
 		"a delete":            "%FILES%\nusr/\x7f\n\n",
 		"a NUL":               "%FILES%\nusr/a\x00b\n\n",
 		"a CR":                "%FILES%\nusr/a\r\n\n",
@@ -584,9 +585,9 @@ func TestPlainEntryFile(t *testing.T) {
 func TestPacmanEntryAllowlistThroughTheReader(t *testing.T) {
 	line := func(n int) string { return strings.Repeat("a", n) }
 	for name, junk := range map[string]string{
-		"non-ASCII": "a\xc3\xa9b", "NUL": "a\x00b", "CR": "a\rb", "long line": line(1023), "no final newline": "x", "boundary ok": line(1022),
+		"UTF-8": "a\xc3\xa9b", "high bytes": "a\x80\xff", "DEL": "a\x7fb", "escape": "a\x1bb", "NUL": "a\x00b", "CR": "a\rb", "long line": line(1023), "no final newline": "x", "boundary ok": line(1022),
 	} {
-		okCase := name == "boundary ok"
+		okCase := name == "boundary ok" || name == "UTF-8" || name == "high bytes"
 		body := func(head string) string {
 			s := head + junk + "\n\n"
 			if name == "no final newline" {
@@ -647,10 +648,10 @@ func TestPacmanAllowlistSeam(t *testing.T) {
 	defer func() { pacmanAllowlist = true }()
 	a := newFakeArch(t)
 	a.install("foo", "/usr/lib/f", "F")
-	a.extraLocal["zzz-1-1"] = map[string]string{"files": "%FILES%\nusr/lib/f\xc3\xa9\n\n", "desc": "%NAME%\nzzz\n\n%VERSION%\n1-1\n\n"}
+	a.extraLocal["zzz-1-1"] = map[string]string{"files": "%FILES%\nusr/lib/f\x00\n\n", "desc": "%NAME%\nzzz\n\n%VERSION%\n1-1\n\n"}
 	c := a.checker()
 	if _, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}}); err == nil {
-		t.Fatal("a non-ASCII files list was read")
+		t.Fatal("a files list with a NUL was read")
 	}
 	pacmanAllowlist = false
 	if _, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}}); err != nil {
@@ -732,7 +733,7 @@ func TestPacmanZeroByteFilesIsAcceptedAndZeroByteDescIsNot(t *testing.T) {
 	}
 	// reasons name no content
 	for in, want := range map[string]string{"": "empty", "ab": "no final newline", "a\x00b\n": "byte 0x00 at offset 1 (line 1)",
-		"x\ny\xc3\n": "byte 0xc3 at offset 3 (line 2)", strings.Repeat("a", 1023) + "\n": "line 1 is 1023 bytes", "\n": ""} {
+		"x\ny\x7f\n": "byte 0x7f at offset 3 (line 2)", "a\xc3\xa9\n": "", strings.Repeat("a", 1023) + "\n": "line 1 is 1023 bytes", "\n": ""} {
 		if got := plainEntryReason([]byte(in)); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
