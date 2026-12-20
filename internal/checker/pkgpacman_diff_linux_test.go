@@ -54,7 +54,7 @@ type diffEntry struct {
 	files []byte
 }
 
-type diffCase struct {
+type pacDiffCase struct {
 	name    string
 	entries []diffEntry
 	extra   []string // paths to probe besides what pacman lists
@@ -66,7 +66,7 @@ type diffCase struct {
 	wantNamed bool // the reader must read the entry's desc (it names the package foo)
 }
 
-type diffStats struct {
+type pacDiffStats struct {
 	cases, probes, accepted, refused, qqo, twoOwner int
 }
 
@@ -99,15 +99,15 @@ func pathOfLen(prefix string, n int) string {
 	return p
 }
 
-func handCases(id func() int) []diffCase {
-	var cs []diffCase
+func handCases(id func() int) []pacDiffCase {
+	var cs []pacDiffCase
 	add := func(name string, refuse bool, extra []string, build func(pre string) []diffEntry) {
 		pre := fmt.Sprintf("opt/pacdiff/c%d/", id())
 		ex := make([]string, len(extra))
 		for i, e := range extra {
 			ex[i] = "/" + pre + e
 		}
-		cs = append(cs, diffCase{name: name, entries: build(pre), extra: ex, refuse: refuse, twoOwners: name == "decoy: a second entry claims the same path", wantNamed: strings.HasPrefix(name, "a desc with")})
+		cs = append(cs, pacDiffCase{name: name, entries: build(pre), extra: ex, refuse: refuse, twoOwners: name == "decoy: a second entry claims the same path", wantNamed: strings.HasPrefix(name, "a desc with")})
 	}
 	one := func(files ...string) func(pre string) []diffEntry {
 		return func(pre string) []diffEntry {
@@ -228,10 +228,10 @@ func prefixAll(pre string, l []string) []string {
 
 // fuzzCase makes a case from the seed: a few entries, lists over a pool of
 // paths (some shared), then noise.
-func fuzzCase(r *rand.Rand, id int) diffCase {
+func fuzzCase(r *rand.Rand, id int) pacDiffCase {
 	pre := fmt.Sprintf("opt/pacdiff/c%d/", id)
 	pool := []string{"usr/", "usr/bin/", "usr/bin/a", "usr/bin/b", "usr/lib/", "usr/lib/x.so", "etc/conf", "share/doc/", "share/doc/r", "a b/", "a b/c d", "usr/hidden"}
-	c := diffCase{name: fmt.Sprintf("fuzz-%d", id)}
+	c := pacDiffCase{name: fmt.Sprintf("fuzz-%d", id)}
 	for _, p := range pool {
 		c.extra = append(c.extra, "/"+strings.TrimSuffix(pre+p, "/"))
 	}
@@ -342,10 +342,10 @@ func (d *diffRun) pacmanView() (pacView, error) {
 type diffRun struct {
 	t     *testing.T
 	db    string
-	stats *diffStats
+	stats *pacDiffStats
 }
 
-func (d *diffRun) write(c diffCase) {
+func (d *diffRun) write(c pacDiffCase) {
 	t := d.t
 	if err := os.MkdirAll(filepath.Join(d.db, "local"), 0o755); err != nil {
 		t.Fatal(err)
@@ -404,7 +404,7 @@ func folderName(dir string) string {
 	return dir
 }
 
-func (d *diffRun) run(c diffCase) {
+func (d *diffRun) run(c pacDiffCase) {
 	t := d.t
 	d.write(c)
 	view, err := d.pacmanView()
@@ -616,9 +616,9 @@ func TestPacmanDifferential(t *testing.T) {
 	os.Chmod(diffBase, 0o755)
 	next := 0
 	id := func() int { next++; return next }
-	stats := &diffStats{}
+	stats := &pacDiffStats{}
 	failedBefore := t.Failed()
-	run := func(c diffCase) {
+	run := func(c pacDiffCase) {
 		d := &diffRun{t: t, db: filepath.Join(diffBase, fmt.Sprintf("db%d", id())), stats: stats}
 		before := t.Failed()
 		d.run(c)
