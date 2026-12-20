@@ -298,7 +298,7 @@ func (e *diffEnv) run(c diffCase, st *diffStats, t *testing.T) {
 	wg.Wait()
 }
 
-// The corpus: the reviewers' cases (a count of 0, owner spellings that shadow
+// The corpus: the known cases (a count of 0, owner spellings that shadow
 // reads as uids) and the neighbors of each.
 func diffCorpus() []diffCase {
 	var out []diffCase
