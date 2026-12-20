@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+<action id="a.mp"><allow_active>yes</allow_active></action>
+</policyconfig>

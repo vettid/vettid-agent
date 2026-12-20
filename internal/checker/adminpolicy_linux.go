@@ -5,9 +5,10 @@ package checker
 // The policy check as far as it is built (AGENT-LINUX-RUNTIME §11.4): the
 // digests the helper compares, D of polkit's inputs (AGENT-LINUX-CHECKER
 // §5.2) and those of /etc/subgid and nsswitch.conf (§11.5). The package
-// check, the allowed helper programs' digests, the subgid scan and the
-// member's service-manager subject are not built, so the part says "not
-// checked" with the spec's code external:policycheck, and holds no files.
+// check and the allowed helper programs' digests are PackagePolicy's
+// (pkgpolicy_linux.go, which wraps this); the subgid scan and the member's
+// service-manager subject are not built, so the part says "not checked" with
+// the spec's code external:policycheck, and (UnbuiltPolicy alone) holds no files.
 
 import (
 	"context"

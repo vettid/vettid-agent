@@ -406,6 +406,11 @@ func alwaysRefuses(a Action) (string, bool) {
 	return "", false
 }
 
+// AlwaysRefuses is alwaysRefuses for the package check's choice of which
+// `.policy` files matter (§11.4: only the actions that don't refuse
+// whatever their defaults).
+func AlwaysRefuses(a Action) bool { _, ok := alwaysRefuses(a); return ok }
+
 // AlwaysRefuse names the actions that refuse whatever their defaults.
 var AlwaysRefuse = map[string]string{
 	"org.freedesktop.policykit.exec":                       "pkexec: any program as root",
@@ -508,6 +513,16 @@ var ExecActionAllow = map[string]struct{ path, argv1, why string }{
 	// mokutil --test-key on a fixed key file; --enroll-* stay refused
 	"org.gnome.software.dkms-test":   {"/usr/libexec/gnome-software-dkms-helper", "--test-dkms", "tests whether DKMS's key is enrolled"},
 	"org.gnome.software.akmods-test": {"/usr/libexec/gnome-software-dkms-helper", "--test-akmods", "tests whether akmods' key is enrolled"},
+}
+
+// ExecActionPaths are the programs ExecActionAllow pins, for the package
+// check's list of allowed helper programs (§11.4).
+func ExecActionPaths() []string {
+	var out []string
+	for _, a := range ExecActionAllow {
+		out = append(out, a.path)
+	}
+	return out
 }
 
 // ExecPathIf names the exec.path helpers that run as root but check each
