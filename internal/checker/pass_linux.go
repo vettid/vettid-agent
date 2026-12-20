@@ -13,9 +13,12 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 // Budgets (§3.2, §5.2). The pass's is 20 seconds from its start (the
@@ -80,6 +83,16 @@ type Config struct {
 	Wall   func() time.Time // only for tmp/'s cleanup by ctime (§1, "Clocks")
 	Inputs Inputs
 	Asker  Asker
+	// Groups is the scan of the groups the member holds; nil is
+	// NoGroupScan, which holds every clear answer.
+	Groups GroupScan
+	// RulesSource is where the scan of polkit's rules reads from; nil is
+	// polkitscan.OSSource. Tests put their own here. The folders are
+	// Inputs.RulesDirs(), the same the digest covers.
+	RulesSource polkitscan.Source
+	// Logf, if set, gets a line when the scan finds a process; it never
+	// gets a key, a secret or a message.
+	Logf   func(format string, args ...any)
 	Polkit PolkitStart
 	Budget int64
 	// DigestBound is the whole digest's time (1 second by default).
@@ -102,6 +115,9 @@ func (c *Config) defaults() {
 	if c.Asker == nil {
 		c.Asker = NoBusAsker{}
 	}
+	if c.Groups == nil {
+		c.Groups = NoGroupScan{}
+	}
 	if c.Polkit == nil {
 		c.Polkit = UnknownPolkit{}
 	}
@@ -114,16 +130,18 @@ func (c *Config) defaults() {
 }
 
 type pass struct {
-	c        Config
-	owner    uint32
-	tmp, req int
-	res, st  int
-	haveTmp  bool
-	haveRes  bool
-	haveSt   bool
-	lastNow  int64
-	clockErr error  // the clock could not be read: nothing is guessed
-	mem      Record // the record this pass last made, for a file that can't be kept
+	// rulesSaid is the scan of polkit's rules last logged in this pass.
+	rulesSaid string
+	c         Config
+	owner     uint32
+	tmp, req  int
+	res, st   int
+	haveTmp   bool
+	haveRes   bool
+	haveSt    bool
+	lastNow   int64
+	clockErr  error  // the clock could not be read: nothing is guessed
+	mem       Record // the record this pass last made, for a file that can't be kept
 }
 
 // now reads the clock; a failure is remembered (the pass answers not
@@ -212,6 +230,69 @@ func Run(c Config) {
 		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
 		ans = c.Asker.Ask(actx, uid)
 		cancel()
+		// The scan of the groups the member holds (AGENT-LINUX-RUNTIME
+		// §11.5; AGENT-LINUX-CHECKER §3.2 step 3) decides a clear answer
+		// before the second reading, so a scan that took long is under the
+		// same two-reading check as the questions: a process that differs, or
+		// anything the scan can't be sure of, makes it not checked with the
+		// scan's own code. An admin answer stays admin (it says more than was
+		// asked: chosen; the note says every answer, §11.4) and another
+		// not-checked answer keeps its own codes.
+		if ans.Result == ResultClear {
+			sleft := deadline - p.now()
+		scanning:
+			switch {
+			case p.clockErr != nil:
+				ans = notChecked(CodeNoClock)
+			case sleft <= 0:
+				// No time to scan in: never clear without the scan.
+				ans = notChecked(CodeLate)
+			default:
+				// The subset rule needs the scan of polkit's rules, run
+				// here, after the first reading and before the second, so a rules
+				// change after it makes the answer not checked. No time left
+				// counts as Undecided: the exact rule.
+				subset := false
+				ss, canSubset := c.Groups.(SubsetGroupScan)
+				if canSubset {
+					v, r := p.scanRules(deadline)
+					subset = v == polkitscan.None
+					// Said once per pass, and again only when it changes.
+					if said := polkitscan.Describe(v, r); !subset && c.Logf != nil && said != p.rulesSaid {
+						c.Logf("the scan of polkit's rules: %s", said)
+						p.rulesSaid = said
+					}
+					sleft = deadline - p.now()
+				}
+				if p.clockErr != nil {
+					ans = notChecked(CodeNoClock)
+					break scanning
+				}
+				if sleft <= 0 {
+					ans = notChecked(CodeLate)
+					break scanning
+				}
+				sctx, scancel := context.WithTimeout(context.Background(), time.Duration(sleft))
+				var code, detail string
+				var mgr Manager
+				if canSubset {
+					code, detail, mgr = ss.ScanSubsetManager(sctx, uid, subset)
+				} else if ms, ok := c.Groups.(ManagerScan); ok {
+					code, detail, mgr = ms.ScanManager(sctx, uid)
+				} else {
+					code, detail = c.Groups.Scan(sctx, uid)
+				}
+				scancel()
+				if code == "" {
+					ans.ManagerPID, ans.ManagerStart = mgr.PID, mgr.Start
+				} else {
+					ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
+					if c.Logf != nil {
+						c.Logf("the scan of the groups the member holds: %s %s", code, ans.Detail)
+					}
+				}
+			}
+		}
 		again, serr := p.snapshot()
 		unreadable := snap.unreadable || again.unreadable
 		if p.clockErr != nil {
@@ -257,13 +338,6 @@ func Run(c Config) {
 			ans = notChecked(CodeLate)
 		}
 	}
-	// Held until the groups scan lands (AGENT-LINUX-RUNTIME §11.5 gives the
-	// checker a scan of the groups the member holds; none is made yet), no
-	// answer is clear: it would say more than was checked (chosen; not in
-	// the spec).
-	if ans.Result == ResultClear {
-		ans = Answer{Result: ResultNotChecked, NotChecked: []string{CodeGroupsUnchecked}, Polkit: ans.Polkit}
-	}
 	p.answer(ids, ans, uid, boot, canAnswer)
 	if p.haveRes {
 		p.cleanRes()
@@ -271,6 +345,40 @@ func Run(c Config) {
 	if p.haveTmp {
 		p.cleanTmp()
 	}
+}
+
+// scanRules is the scan of polkit's rules over the folders the digest
+// covers. With no time left it is Undecided.
+func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason) {
+	if p.now() >= deadline {
+		return polkitscan.Undecided, polkitscan.ReasonRead
+	}
+	var src polkitscan.Source = polkitscan.OSSource{}
+	if p.c.RulesSource != nil {
+		src = p.c.RulesSource
+	}
+	// Every rules folder polkit reads, or no subset: the list must be exactly
+	// the four rules.d folders under one root, in their order; one short, or
+	// one repeated in place of another, says nothing about the folders left
+	// out (chosen; not in the spec).
+	dirs := p.c.Inputs.RulesDirs()
+	if !standardRulesDirs(dirs) {
+		return polkitscan.Undecided, polkitscan.ReasonRead
+	}
+	v, r := polkitscan.ScanRules(src, dirs)
+	if p.now() >= deadline {
+		return polkitscan.Undecided, polkitscan.ReasonRead
+	}
+	return v, r
+}
+
+// standardRulesDirs says whether dirs are exactly the four rules.d folders
+// under one root, in their order (the scan of polkit's rules, here and in the
+// policy check, goes ahead only then).
+func standardRulesDirs(dirs []string) bool {
+	std := polkitscan.DefaultDirs("")
+	return len(dirs) == len(std) && strings.HasSuffix(dirs[0], std[0]) &&
+		slices.Equal(dirs, polkitscan.DefaultDirs(strings.TrimSuffix(dirs[0], std[0])))
 }
 
 func notChecked(code string) Answer {
@@ -366,21 +474,27 @@ func (p *pass) writeRecord(r Record) {
 // listReq lists req/ (§3.1, §3.2 step 2): the valid requests, in name
 // order; everything else is removed unanswered, or quarantined.
 func (p *pass) listReq() []string {
-	names := listNames(p.req)
+	return listRequests(p.c.Chain, p.quarantine(), p.req, p.owner)
+}
+
+// listRequests is listReq for any request folder (the policy-check pass
+// shares it with its own quarantine folder).
+func listRequests(ch Chain, quarantine []string, reqfd int, owner uint32) []string {
+	names := listNames(reqfd)
 	var ids []string
 	for i, name := range names {
 		if i >= maxListed {
 			break
 		}
 		if !ValidID(name) {
-			p.discard(name)
+			discardIn(ch, quarantine, reqfd, name)
 			continue
 		}
-		b, err := ReadFileAt(p.req, name, MaxRequest, p.owner)
+		b, err := ReadFileAt(reqfd, name, MaxRequest, owner)
 		switch {
 		case errors.Is(err, unix.ENOENT):
 		case err != nil || !RequestOK(name, b):
-			p.discard(name)
+			discardIn(ch, quarantine, reqfd, name)
 		default:
 			ids = append(ids, name)
 		}
@@ -401,15 +515,18 @@ func listNames(dirfd int) []string {
 	return names
 }
 
-// discard removes an entry of req/ (a folder recursively, never following a
-// link); one that can't be removed is renamed into state/quarantine/.
-func (p *pass) discard(name string) { discardIn(p.c.Chain, p.req, name) }
+// quarantine is where this pass's entries that can't be removed go.
+func (p *pass) quarantine() []string { return []string{StateName, QuarantineName} }
 
-func discardIn(ch Chain, dirfd int, name string) {
+// discardIn removes name beneath dirfd (a folder recursively, never
+// following a link), or, if it can't be removed, renames
+// it into the folder quarantine names below ch (the policy-check pass shares
+// it, with its own folder).
+func discardIn(ch Chain, quarantine []string, dirfd int, name string) {
 	if removeEntry(dirfd, name, 0) {
 		return
 	}
-	q, err := ch.Open(StateName, QuarantineName)
+	q, err := ch.Open(quarantine...)
 	if err != nil {
 		return
 	}
@@ -463,7 +580,8 @@ func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer
 				a = notChecked(CodeNoClock)
 			}
 			r := Result{ID: id, UID: uid, Boot: boot, Made: made, Result: a.Result,
-				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit}
+				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit, Detail: a.Detail,
+				ManagerPID: a.ManagerPID, ManagerStart: a.ManagerStart}
 			if b, err := r.Marshal(); err == nil {
 				_ = WriteFileAt(p.tmp, "res-"+id, p.res, id, b)
 			}
@@ -487,22 +605,25 @@ func (p *pass) cleanRes() {
 				continue
 			}
 		}
-		discardIn(p.c.Chain, p.res, name)
+		discardIn(p.c.Chain, p.quarantine(), p.res, name)
 	}
 }
 
 // cleanTmp removes the tmp/ entries whose ctime is more than 60 seconds
 // old (left by a helper that died while writing). It reads the wall clock,
 // the one place the note does (§1, "Clocks").
-func (p *pass) cleanTmp() {
-	wall := p.c.Wall()
-	for _, name := range listNames(p.tmp) {
+func (p *pass) cleanTmp() { cleanTmpIn(p.c.Chain, p.quarantine(), p.tmp, p.c.Wall()) }
+
+// cleanTmpIn is cleanTmp for any folder: tmpfd's entries older than
+// StaleAfter by ctime at wall are discarded.
+func cleanTmpIn(ch Chain, quarantine []string, tmpfd int, wall time.Time) {
+	for _, name := range listNames(tmpfd) {
 		var st unix.Stat_t
-		if err := unix.Fstatat(p.tmp, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := unix.Fstatat(tmpfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			continue
 		}
 		if wall.Sub(time.Unix(st.Ctim.Unix())) > time.Duration(StaleAfter) {
-			discardIn(p.c.Chain, p.tmp, name)
+			discardIn(ch, quarantine, tmpfd, name)
 		}
 	}
 }

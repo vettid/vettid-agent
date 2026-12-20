@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
@@ -144,13 +145,29 @@ func writeVarlink(t *testing.T, h *hEnv, vf runhelper.VarlinkFile) {
 	}
 }
 
+// startedFile is the file the helper makes when a run has been told started
+// and is about to wait for its end (the runtest seam VETTID_TEST_STARTED). It
+// is in the helper's own folder under /run, the one place the helper's unit
+// leaves writable there (all of /run is read only to it).
+// The gate files of the seamed tests are in /run/vettid-policycheck, which the
+// unit leaves writable too.
+func (h *hEnv) startedFile() string { return checker.Dir(h.name) + "/vtstarted" }
+
 // holdRun starts a run that sleeps for a few seconds, as the connector, and
-// waits until it is going in its cgroup.
+// waits until it has started: going in its cgroup, and the helper past
+// telling the connector started. A path that shows through before that ends
+// the run as a refusal, with no exit to tell. The wait needs the runtest
+// build, whose seam makes the started file.
 func holdRun(t *testing.T, h *hEnv, extra ...string) chan []outcome {
 	t.Helper()
+	_ = os.Remove(h.startedFile())
 	done := make(chan []outcome, 1)
 	go func() { done <- h.connector("hold", append([]string{"VT_SECRET=x"}, extra...)...) }()
 	waitFor(t, "a run going in the helper's cgroup", 30*time.Second, func() bool { return h.runProcs() > 0 })
+	waitFor(t, "the run to have started", 30*time.Second, func() bool {
+		_, err := os.Lstat(h.startedFile())
+		return err == nil
+	})
 	return done
 }
 

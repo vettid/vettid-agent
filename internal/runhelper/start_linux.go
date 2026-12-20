@@ -131,12 +131,15 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	}
 	// What the unit hides is checked from here on (AGENT-LINUX-CHECKER §8).
 	// varlink.json is read once: the unit's list was made from it. With no
-	// file the judging of sockets on neither list is off, to be made
-	// not_checked in the install part (install does not write the file yet); a
-	// file that is there and not usable refuses every run and proxy.
-	vf, vstate := ReadVarlinkFile(name)
-	if vstate == VarlinkBad {
+	// file every run and proxy is refused as "not checked" (install always
+	// writes it); a file that is there and not usable refuses every run
+	// and proxy.
+	vf, vstate := readVarlinkState(name)
+	switch vstate {
+	case VarlinkBad:
 		log.Warn("varlink.json is not usable", "code", HiddenFile)
+	case VarlinkMissing:
+		log.Warn("varlink.json is not there; install --upgrade writes it", "code", HiddenNoFile)
 	}
 	hc := HiddenConfig{File: vf, State: vstate, Log: log}
 	if hiddenTestConfig != nil {
@@ -239,6 +242,25 @@ func homeHidden(home string, eval func(string) (string, error)) []string {
 		out = append(out, r)
 	}
 	return out
+}
+
+// absentVarlinkIsMissing says that an absent varlink.json is "not checked":
+// every run and proxy is refused. It is always so outside the tests: install
+// writes the file with the unit's hidden list, so a helper that finds none was
+// not set up by install (or lost the file) and hides only the two fixed
+// paths, whatever its unit says about itself. No look at where the unit was
+// loaded from is made. The runtest build turns it off for the root tests
+// whose hand-made units have no file, unless a test seam asks for it.
+var absentVarlinkIsMissing = true
+
+// readVarlinkState reads pairing n's varlink.json and says what it found; no
+// file is VarlinkMissing where absentVarlinkIsMissing says so.
+func readVarlinkState(n string) (VarlinkFile, VarlinkState) {
+	vf, st := ReadVarlinkFile(n)
+	if st == VarlinkAbsent && absentVarlinkIsMissing {
+		st = VarlinkMissing
+	}
+	return vf, st
 }
 
 // hiddenTestConfig is a seam of the runtest build: it changes the guard's

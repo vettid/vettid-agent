@@ -237,6 +237,11 @@ func (c *checkerClient) accept(id, boot string, b []byte) (admincheck.ExternalRe
 		return out, true
 	case checker.ResultNotChecked:
 		out := admincheck.ExternalResult{NotChecked: capCodes(r.NotChecked)}
+		if len(out.NotChecked) == 1 && out.NotChecked[0] == checker.CodeGroupsDiffer {
+			// The process is named for the member; what the checker wrote is
+			// made safe again here.
+			out.Detail = checker.SafeDetail(r.Detail)
+		}
 		if len(out.NotChecked) == 0 {
 			out.NotChecked = []string{checker.CodeNoReason}
 		}
@@ -247,7 +252,9 @@ func (c *checkerClient) accept(id, boot string, b []byte) (admincheck.ExternalRe
 	if len(r.Reasons) != 0 || len(r.NotChecked) != 0 {
 		return admincheck.ExternalResult{}, false
 	}
-	return admincheck.ExternalResult{}, true
+	// The user manager the checker read is kept for the helper's own scan of
+	// this request, from a clear result only (chosen; not in the spec).
+	return admincheck.ExternalResult{ManagerPID: r.ManagerPID, ManagerStart: r.ManagerStart}, true
 }
 
 // askKind is what a request is for: a run start (one per slot) or a proxy

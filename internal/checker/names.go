@@ -82,9 +82,16 @@ const (
 	CodeBudget         = "checker:budget"          // the pass's time ended during the questions
 	CodePolkitRoute    = "checker:polkit_route"    // whether a polkit route exists could not be told
 	CodePolkitIdentity = "checker:polkit_identity" // polkitd's identity could not be read, before or after the questions
-	// CodeGroupsUnchecked holds every answer that would be clear until the
-	// held-groups scan of AGENT-LINUX-RUNTIME §11.5 lands in the checker.
+	// CodeGroupsUnchecked is a pass that has no scan of the groups the
+	// member holds (AGENT-LINUX-RUNTIME §11.5) wired in: no answer is clear
+	// without one. The production checker wires one in.
 	CodeGroupsUnchecked = "checker:groups_unchecked"
+	// The scan's own codes (chosen; not in the spec, §7 of the checker's
+	// note leaves the codes to the code PR). None carries a name, a pid or
+	// a path.
+	CodeGroupsDiffer = "checker:groups_differ" // a process of the member holds groups other than the group database gives
+	CodeGroupsProc   = "checker:groups_proc"   // /proc could not be scanned as §11.4 requires
+	CodeGroupsDB     = "checker:groups_db"     // the member's groups could not be read from the group database
 )
 
 // ReasonGrant is the administrator reason of a polkit grant (§11.4): its
@@ -127,7 +134,26 @@ type Result struct {
 	Reasons    []string `json:"reasons"`
 	NotChecked []string `json:"not_checked"`
 	Polkit     string   `json:"polkit"`
+	// Detail is the process a held-groups code is about (its pid and
+	// program, SafeDetail text), for the member's refusal text: written for
+	// groups_differ and groups_proc, and kept by the helper only for
+	// groups_differ; absent for every other result. Not part of the code.
+	Detail string `json:"detail,omitempty"`
+	// ManagerPID and ManagerStart are the member's user manager as the
+	// checker read it over the bus while it scanned the groups the member
+	// holds: the MainPID of user@<uid>.service, and that process's start
+	// time (field 22 of its stat file). The helper's own scan takes the
+	// "(sd-pam)" exemption from them (AGENT-LINUX-RUNTIME §11.3, §11.5), only
+	// while the process at that pid still has that start time. Written only
+	// when the checker read one, both or neither, never zero (chosen; not in
+	// the spec).
+	ManagerPID   int    `json:"manager_pid,omitempty"`
+	ManagerStart uint64 `json:"manager_start,omitempty"`
 }
+
+// MaxManagerPID is the highest pid a manager can have: PID_MAX_LIMIT - 1
+// (pid_max is at most 1<<22, and pids are below it).
+const MaxManagerPID = 1<<22 - 1
 
 // Marshal is the result's file content: empty lists are lists, never null.
 func (r Result) Marshal() ([]byte, error) {
@@ -158,6 +184,10 @@ func ParseResult(b []byte) (Result, error) {
 		Reasons    *[]string `json:"reasons"`
 		NotChecked *[]string `json:"not_checked"`
 		Polkit     *string   `json:"polkit"`
+		Detail     *string   `json:"detail"`
+
+		ManagerPID   *int    `json:"manager_pid"`
+		ManagerStart *uint64 `json:"manager_start"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
@@ -179,6 +209,27 @@ func ParseResult(b []byte) (Result, error) {
 	}
 	r := Result{V: 1, ID: *raw.ID, UID: *raw.UID, Boot: *raw.Boot, Made: *raw.Made, Result: *raw.Result,
 		Reasons: *raw.Reasons, NotChecked: *raw.NotChecked, Polkit: *raw.Polkit}
+	if raw.Detail != nil {
+		r.Detail = *raw.Detail
+	}
+	// The manager's pid and start time come together, or not at all, and
+	// are what a manager can have: more than PID 1, at most pid_max's
+	// ceiling, and a start time above zero. A zero written is not canonical
+	// (the encoder leaves it out), so it is refused here and again below.
+	if (raw.ManagerPID == nil) != (raw.ManagerStart == nil) {
+		return Result{}, ErrBadResult
+	}
+	if raw.ManagerPID != nil {
+		if *raw.ManagerPID <= 1 || *raw.ManagerPID > MaxManagerPID || *raw.ManagerStart == 0 {
+			return Result{}, ErrBadResult
+		}
+		// Only a clear result names a manager: the scan that read it ended
+		// clean (an admin or not-checked result has none to rely on).
+		if r.Result != ResultClear {
+			return Result{}, ErrBadResult
+		}
+		r.ManagerPID, r.ManagerStart = *raw.ManagerPID, *raw.ManagerStart
+	}
 	// The checker's output is canonical, and Go's decoder is lenient (a
 	// duplicate key, a key in another case, a number in another form): so
 	// what is read must encode to exactly the bytes read, or it is refused,
@@ -265,4 +316,40 @@ func (r Record) Loaded(now int64, startedAfter bool) (loaded bool, wait int64) {
 		return false, left
 	}
 	return true, 0
+}
+
+// MaxDetail bounds a result's detail.
+const MaxDetail = 96
+
+// SafeDetail makes s safe to carry in a result and a refusal text: only
+// letters, digits, space and ._()-:/ , every other byte a "?", at most
+// MaxDetail bytes. A program's name comes from the member's own process, so
+// it is never taken as it is.
+func SafeDetail(s string) string {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s) && len(b) < MaxDetail; i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == ' ', c == '.', c == '_', c == '(', c == ')', c == '-', c == ':', c == '/':
+			b = append(b, c)
+		default:
+			b = append(b, '?')
+		}
+	}
+	return string(b)
+}
+
+// SafeName makes a program's name safe for a detail: SafeDetail's alphabet
+// without "(", ")", ":" and "/", so that a name can't read as another process
+// or another part of the detail.
+func SafeName(s string) string {
+	b := []byte(SafeDetail(s))
+	for i, c := range b {
+		switch c {
+		case '(', ')', ':', '/':
+			b[i] = '?'
+		}
+	}
+	return string(b)
 }

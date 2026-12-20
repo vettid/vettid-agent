@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // Limits of the protocol.
@@ -120,6 +122,10 @@ type Message struct {
 	Result   string   `json:"result,omitempty"`
 	Reasons  []string `json:"reasons,omitempty"`
 	Reported []string `json:"reported,omitempty"`
+	// Detail goes with an `admin` result that is not checked for the
+	// checker's held-groups code: the process (pid and program), made safe
+	// (chosen; not in the spec).
+	Detail string `json:"detail,omitempty"`
 
 	// Code is a number for `exited` and a word for `error`.
 	Code   json.RawMessage `json:"code,omitempty"`
@@ -146,7 +152,7 @@ var fields = map[string][]string{
 	TypeRefuse:    {"run"},
 	TypeTerminate: {"run"},
 	TypeCollected: {"run"},
-	TypeAdmin:     {"run", "at", "gen", "result", "reasons", "reported"},
+	TypeAdmin:     {"run", "at", "gen", "result", "reasons", "reported", "detail"},
 	TypeCwd:       {"run", "final", "writable"},
 	TypeStarted:   {"run"},
 	TypeExited:    {"run", "code", "signal"},
@@ -214,6 +220,15 @@ func Unmarshal(body []byte) (Message, error) {
 	// An `admin` result carries its generation, from 1.
 	if m.Type == TypeAdmin && m.Gen == 0 {
 		return Message{}, ErrFrame
+	}
+	// A `detail` is the process a held-groups refusal names: not empty, at
+	// most MaxDetail bytes, and exactly what checker.SafeDetail gives (so no
+	// byte that is not safe to show the member). Only `admin` may carry one;
+	// the field list refuses it elsewhere.
+	if _, has := keys["detail"]; has {
+		if m.Detail == "" || len(m.Detail) > checker.MaxDetail || m.Detail != checker.SafeDetail(m.Detail) {
+			return Message{}, ErrFrame
+		}
 	}
 	return m, nil
 }

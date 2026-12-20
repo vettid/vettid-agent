@@ -12,6 +12,8 @@ package runhelper
 //	              checks the helper makes itself find what shows through
 //	gate=<path>   a run waits, after the connector's go and before its last
 //	              check, by making <path>.at and waiting for <path>.go
+//	absentrefuses an absent varlink.json refuses, as it always does outside the
+//	              tests (the runtest default is: an absent file lets runs through)
 //	failkill      writes to cgroup.freeze and cgroup.kill fail
 //	failpids      and so do the kill of each process through its pidfd and the
 //	              cleaner's kill of the runner's processes
@@ -19,6 +21,11 @@ package runhelper
 //	              by making <path>.at and waiting for <path>.go
 //	holdlast=<ms> the guard's lock is held for that long just before the last
 //	              check, whose bound is then 300 ms
+//
+// VETTID_TEST_STARTED=<path>, a variable of its own, makes a run create
+// <path> once it has been told started and is about to wait for its end,
+// so that a test can tell a run that is going from one that is still
+// starting.
 
 import (
 	"os"
@@ -31,6 +38,9 @@ import (
 )
 
 func init() {
+	// The root tests make helper units with no varlink.json, so without the
+	// word "absentrefuses" an absent file does not refuse.
+	absentVarlinkIsMissing = false
 	v := os.Getenv("VETTID_TEST_HIDDEN")
 	if v == "" {
 		return
@@ -49,6 +59,8 @@ func init() {
 				c.Exempt = []string{}
 				c.File, c.State = VarlinkFile{V: 1}, VarlinkValid
 			}
+		case "absentrefuses":
+			absentVarlinkIsMissing = true
 		case "noevents":
 			eventRelevant = func(uint32) bool { return false }
 		case "gate":
@@ -89,5 +101,19 @@ func init() {
 				go func() { time.Sleep(time.Duration(ms) * time.Millisecond); g.mu.Unlock() }()
 			}
 		}
+	}
+}
+
+// init of the started marker runs after the one above, so that it wraps
+// whatever that one made of beforeRunning.
+func init() {
+	p := os.Getenv("VETTID_TEST_STARTED")
+	if p == "" {
+		return
+	}
+	prev := beforeRunning
+	beforeRunning = func() {
+		_ = os.WriteFile(p, nil, 0o600)
+		prev()
 	}
 }

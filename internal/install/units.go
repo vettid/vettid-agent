@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
@@ -157,6 +159,20 @@ type HelperOptions struct {
 	// character, or the text is not made (HelperServiceText returns an
 	// error).
 	MemberHome string
+	// HiddenSockets are the Varlink sockets under /run/systemd that install
+	// judged and found to hide (AGENT-LINUX-CHECKER §8): each is made
+	// inaccessible, one InaccessiblePaths= line each, with the "-" so that a
+	// socket that is gone when the helper starts doesn't stop it. Each must
+	// be a clean absolute path with no space or control character, or the text
+	// is not made.
+	HiddenSockets []string
+}
+
+// unitPathOK says whether p can be written into a unit's path list as it is.
+func unitPathOK(p string) bool {
+	return utf8.ValidString(p) && path.IsAbs(p) && path.Clean(p) == p && p != "/" && !strings.ContainsFunc(p, func(r rune) bool {
+		return r <= ' ' || r == 0x7f || r == '%' || r == '$' || r == '\\' || r == '"' || r == '\''
+	})
 }
 
 // homeHidden says whether ProtectHome=yes already hides home.
@@ -178,11 +194,12 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	home := opt.MemberHome
-	if home != "" {
-		if !path.IsAbs(home) || path.Clean(home) != home || home == "/" || strings.ContainsFunc(home, func(r rune) bool {
-			return r <= ' ' || r == 0x7f || r == '%' || r == '$' || r == '\\' || r == '"' || r == '\''
-		}) {
-			return "", errors.New("the member's home folder can't be written into a unit")
+	if home != "" && !unitPathOK(home) {
+		return "", errors.New("the member's home folder can't be written into a unit")
+	}
+	for _, s := range opt.HiddenSockets {
+		if !unitPathOK(s) {
+			return "", fmt.Errorf("the socket %q to hide can't be written into a unit", s)
 		}
 	}
 	noswap := ""
@@ -192,7 +209,9 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w("[Unit]")
 	w("Description=VettID agent run helper (%s)", n)
 	w("Requires=%s", RunHelperSocketUnit(n))
-	w("After=%s", RunHelperSocketUnit(n))
+	// After the folders of the checker and the policy check exist
+	// (AGENT-LINUX-CHECKER §3.4).
+	w("After=%s systemd-tmpfiles-setup.service", RunHelperSocketUnit(n))
 	// The helper exits after each connection, so every run is a start:
 	// thirty in a minute (systemd's default is five in ten seconds). Past
 	// that systemd stops the units, and the connector says so (chosen; not
@@ -232,12 +251,18 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w("TemporaryFileSystem=%s:mode=0711,size=1G%s", RunRootPath(n), noswap)
 	for _, l := range []string{
 		"ProtectSystem=strict",
+		// The folders the helper writes its checker requests to, without
+		// "-": a missing one fails the start, and status names it
+		// (AGENT-LINUX-CHECKER §3.4, §9).
+		"ReadWritePaths=" + checker.Dir(n) + " " + PolicyCheckDir,
 		"ProtectHome=yes",
 		// Measured on systemd 255: with ProtectKernelTunables=yes,
-		// ProtectSystem=strict leaves /run/lock (1777) writable, which
-		// §6 says is read only to runs; this line makes it so (chosen;
-		// not in the spec).
-		"ReadOnlyPaths=-/run/lock",
+		// ProtectSystem=strict leaves all of /run writable (/run/lock,
+		// 1777, among it, which AGENT-LINUX-RUNTIME §6 says is read only
+		// to runs; and /run/polkit-1, which the policy check judges). This
+		// line makes /run read only; the folders in ReadWritePaths= above
+		// stay writable (chosen; not in the spec).
+		"ReadOnlyPaths=/run",
 		// The system bus and systemd's private socket are out of reach of
 		// runs (and of the helper, which needs neither): systemd's polkit
 		// lets any account set linger for itself over the bus, and a
@@ -250,6 +275,9 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	}
 	if home != "" && !homeHidden(home) {
 		w("InaccessiblePaths=-%s", home)
+	}
+	for _, s := range opt.HiddenSockets {
+		w("InaccessiblePaths=-%s", s)
 	}
 	w("CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL")
 	w("SyslogIdentifier=vettid-runhelper-%s", n)

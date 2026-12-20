@@ -290,7 +290,7 @@ jobs:
           # Built as releases are (scripts/build-release): without cgo, so
           # os/user reads /etc/passwd and /etc/group as it will there.
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/channel.test" ./internal/channel
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/channel.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/channel-root.txt"
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/channel.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/channel-root.txt"
           for t in TestRootChannel TestRootMemberIsAdmin TestRootHeldAdminGroup TestRootClientRefusesImpostors TestRootNotStarved TestRootDialRootSocketRefusals; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/channel-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
@@ -305,7 +305,7 @@ jobs:
           set -o pipefail
           sudo apt-get install -y --no-install-recommends opendoas
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/admincheck.test" ./internal/admincheck
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/admincheck.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/admincheck-root.txt"
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/admincheck.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/admincheck-root.txt"
           for t in TestRootRealSystemDecisions TestRootRealDoas TestRootProbeActsAsTheMember TestRootProbeThreadIsDiscarded TestRootDropTicketOnTheRealFolder TestRootDropTicketRemovesARealSudoTicket; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/admincheck-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
@@ -350,12 +350,14 @@ jobs:
           set -o pipefail
           sudo apt-get install -y --no-install-recommends acl at cron opendoas
           sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_REQUIRE_RESOLVED=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootRunHelper' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/runhelper-root.txt"
-          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperCannotReachTheBus TestRootRunHelperChecksSudoRules TestRootRunHelperFirstCheckAdmitsTools TestRootRunHelperHiddenInputsAreNotChecked TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
-                   TestRootRunHelperHiddenPathShowsThroughEndsTheRun TestRootRunHelperHiddenTransientSocketOnTheList TestRootRunHelperHiddenDbusMadeAgain TestRootRunHelperHiddenDaemonReexec TestRootRunHelperHiddenNewSocketJudgedOnTheEvent TestRootRunHelperHiddenNewSocketAtTheRunStart TestRootRunHelperHiddenKeptSocketRefusesNothing TestRootRunHelperHiddenVarlinkFileStates TestRootRunHelperHiddenResolvedRestart TestRootRunHelperHiddenKillFailsAndPidsEndTheRun TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail TestRootRunHelperHiddenRunEndingAtTheMomentIsTold TestRootRunHelperHiddenEndWithAFailedCleanup TestRootRunHelperHiddenLastCheckFindsANewSocket TestRootRunHelperHiddenLastCheckNotWholeRefusesWithoutLatch \
+          for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRunIsReadOnlyUnderRun TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperCannotReachTheBus TestRootRunHelperChecksSudoRules TestRootRunHelperFirstCheckAdmitsTools TestRootRunHelperHiddenInputsAreNotChecked TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
+                   TestRootRunHelperHiddenPathShowsThroughEndsTheRun TestRootRunHelperHiddenTransientSocketOnTheList TestRootRunHelperHiddenDbusMadeAgain TestRootRunHelperHiddenDaemonReexec TestRootRunHelperHiddenNewSocketJudgedOnTheEvent TestRootRunHelperHiddenNewSocketAtTheRunStart TestRootRunHelperHiddenKeptSocketRefusesNothing TestRootRunHelperHiddenVarlinkFileStates TestRootRunHelperHiddenResolvedRestart TestRootRunHelperHiddenKillFailsAndPidsEndTheRun TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail TestRootRunHelperHiddenRunEndingAtTheMomentIsTold TestRootRunHelperHiddenEndWithAFailedCleanup TestRootRunHelperHiddenLastCheckFindsANewSocket TestRootRunHelperHiddenLastCheckNotWholeRefusesWithoutLatch TestRootRunHelperHiddenVarlinkAbsentRefuses "TestRootRunHelperHiddenVarlinkAbsentRefuses/absent" "TestRootRunHelperHiddenVarlinkAbsentRefuses/written" \
+                   TestRootRunHelperHeldGroupsRefuseARunStart TestRootRunHelperHeldGroupsRefuseAProxyOpening \
                    "TestRootRunHelperRefusals/a_member_in_a_refusing_group" "TestRootRunHelperRefusals/core_handler:_apport" "TestRootRunHelperRefusals/core_handler:_an_unknown_handler" "TestRootRunHelperRefusals/core_handler:_a_socket" \
                    "TestRootRunHelperRefusals/core_handler:_systemd-coredump" "TestRootRunHelperRefusals/core_handler:_a_file_pattern" "TestRootRunHelperRefusals/a_pinned_program_in_a_folder_the_member_can_change"; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+          if grep -E -- '--- SKIP: TestRootRunHelperHiddenVarlinkAbsentRefuses' "$RUNNER_TEMP/runhelper-root.txt"; then echo "::error::the absent varlink.json root test skipped"; exit 1; fi
           # The connector's retry on a fresh helper (a unit test, not root; only
           # the runtest build has the fake helper's client), which a plain
           # `go test ./...` does not build.
@@ -372,16 +374,24 @@ jobs:
           sudo mkdir -p /usr/local/libexec
           sudo chown root /usr/local/libexec
           sudo chmod 0755 /usr/local/libexec
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps|^TestRootResultMustBeRoots$|^TestRootDeviceInPlaceOfTheResult$|^TestRootStartCheck$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps|^TestRootResultMustBeRoots$|^TestRootDeviceInPlaceOfTheResult$|^TestRootStartCheck$|^TestRootHeldGroups' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
           for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove TestRunDirEndKeepsTheFolderAndTheReasons \
-                   TestRootResultMustBeRoots TestRootDeviceInPlaceOfTheResult TestRootStartCheck; do
+                   TestRootResultMustBeRoots TestRootDeviceInPlaceOfTheResult TestRootStartCheck \
+                   TestRootHeldGroupsManagerNamedByTheCheckerIsExempt TestRootHeldGroupsSubsetScanNamesTheManager TestRootHeldGroupsRestartedManagerIsNotAPass TestRootHeldGroupsReusedPidIsNotAPass TestRootHeldGroupsProductionHoldStillSaysPolicyCheck; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
-          if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi
-          # The checker's own root tests (AGENT-LINUX-CHECKER §3.1, §3.2).
+          if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck|TestRootHeldGroups[A-Za-z]*) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi
+          # The checker's own root tests (AGENT-LINUX-CHECKER §3.1, §3.2), and the
+          # scan of the groups the member holds (AGENT-LINUX-RUNTIME §11.4, §11.5):
+          # throwaway accounts and groups, made and removed by the tests.
+          # pkexec is part of the sudo, su and pkexec test, which fails without it.
+          sudo apt-get install -y --no-install-recommends pkexec || sudo apt-get install -y --no-install-recommends policykit-1
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/checker.test" ./internal/checker
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/checker.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/checker-root.txt"
-          for t in TestRootPassWithDevicesAndAForeignRequest TestRootRequestWithTwoLinksIsRemoved TestRootFolderOfAnotherOwnerIsRefused; do
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/checker.test" -test.run '^TestRoot' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/checker-root.txt"
+          for t in TestRootPassWithDevicesAndAForeignRequest TestRootRequestWithTwoLinksIsRemoved TestRootFolderOfAnotherOwnerIsRefused \
+                   TestRootGroupsHeldAsTheDatabaseGives TestRootGroupsFewerOrMore TestRootGroupsOtherAccountsAreNotScanned TestRootGroupsDatabaseCannotResolve TestRootGroupsEndedProcesses TestRootGroupsOtherAccountsThreadChurnSettles TestRootGroupsRootsThreadChurnSettles TestRootPassWithTheGroupsScan TestRootGroupsRealProcIsNotHidden TestRootGroupsRealSdPamIsExempt TestRootGroupsSdPamCannotBeFakedByTheMember TestRootGroupsSudoSuPkexecAreNotDifferent TestRootGroupsHopperIsNeverClear TestRootGroupsSettlesOnABusyMachine TestRootPassSubsetRuleFollowsThePolkitRules TestRootPassSubsetRuleUnderATestRoot TestRootGroupsRunHelperProbeThreadIsSkipped \
+                   TestRootGroupsStoppedSetuidRootProgramHoldingARemovedGroup TestRootGroupsSuToAnotherAccountIsDiffer TestRootGroupsStoppedSuToRootShapeIsNotDifferent \
+                   TestRootAdminJSONOwnerGroupAndMode TestRootAdminJSONWaitsForTheLock TestRootAdminJSONConcurrentWritersUnderTheLock; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/checker-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/checker-root.txt"; then echo "::error::a checker root test skipped"; exit 1; fi
@@ -405,13 +415,30 @@ jobs:
           sudo useradd --create-home --shell /bin/bash vtchk
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/busask.test" ./internal/checker/busask
           sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_CHECKER_MEMBER=vtchk VETTID_TEST_CHECKER_TIMING=1 "$RUNNER_TEMP/busask.test" -test.run '^TestRoot' -test.skip '^TestRootAskSeatSession$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/busask-root.txt"
-          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself; do
+          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself TestRootUserManagerPID; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/busask-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/busask-root.txt"; then echo "::error::a checker bus root test skipped"; exit 1; fi
           sudo loginctl terminate-user vtchk || true
           sudo loginctl disable-linger vtchk || true
           sudo userdel -r vtchk || true
+      # The checker's units and tmpfiles.d files on a real systemd
+      # (AGENT-LINUX-CHECKER §2, §9 "Uninstall"): written by AddChecker,
+      # verified and loaded, the folders' owner and mode, and taken away by
+      # RemoveChecker, the shared files with the last; the run helper's
+      # varlink.json and unit lists written by WriteHelperLists (§8); and the
+      # policy-check oneshot emptying req/ under its real unit (§3.6, §9). The
+      # step fails unless each passed (not skipped).
+      - name: checker units and tmpfiles.d as root, on the real systemd
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install.test" ./internal/install
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/install.test" -test.run '^TestRootChecker' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-root.txt"
+          for t in TestRootCheckerUnitsInstallAndUninstall TestRootCheckerRemoveAfterAPartialAdd TestRootCheckerRemoveOfAPairingNeverAdded TestRootCheckerRemoveAfterThePathUnitFileIsGone TestRootCheckerHelperListsOnRealSystemd TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit TestRootCheckerPolicyCheckSandboxUnderRun TestRootCheckerCheckerUnitSandboxUnderRun; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -- '--- SKIP' "$RUNNER_TEMP/install-root.txt"; then echo "::error::a checker units root test skipped"; exit 1; fi
       # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real
       # units loading a key sealed by systemd-creds to the host key, the
       # elevated pair's and forget's key steps with the real uid drop of

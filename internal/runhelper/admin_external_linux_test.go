@@ -279,3 +279,104 @@ func TestAJoinersClearDoesNotOutrankAnAdminFoundAfterTheFlightBegan(t *testing.T
 		t.Errorf("a clear of the flight began before the admin was found: leader %d, joiner %d, admin %d", l.Gen, j.Gen, x.Gen)
 	}
 }
+
+// The helper's own part is 10 s in all (AGENT-LINUX-RUNTIME §11.3, "The
+// cost"): the held-groups scan has what the no-bus part left of
+// admincheck.Overall, from the check's start, and the wait for the checker is
+// not counted. With nothing left, the answer is checker:budget.
+func TestScanHasWhatTheNoBusPartLeft(t *testing.T) {
+	for name, c := range map[string]struct {
+		spent    time.Duration
+		scans    int32
+		left     time.Duration // at most, and above zero
+		wantCode string
+	}{
+		"nothing spent":  {0, 1, admincheck.Overall, ""},
+		"most of it":     {8 * time.Second, 1, 2 * time.Second, ""},
+		"all of it":      {admincheck.Overall, 0, 0, "checker:budget"},
+		"more than that": {admincheck.Overall + time.Second, 0, 0, "checker:budget"},
+	} {
+		clock := time.Unix(1000, 0)
+		var scans atomic.Int32
+		var deadl time.Duration
+		scan := func(ctx context.Context, _ uint32, _ func(context.Context, uint32) (int, error), _ uint64) (string, string) {
+			scans.Add(1)
+			d, _ := ctx.Deadline()
+			deadl = time.Until(d)
+			return "", ""
+		}
+		waitsOutside := func(ctx context.Context) admincheck.ExternalResult {
+			// The wait for the checker is long and is not the scan's.
+			clock = clock.Add(ResultWait)
+			return admincheck.ExternalResult{}
+		}
+		a := externalChecker(func(admincheck.Config) AdminResult {
+			clock = clock.Add(c.spent)
+			return AdminResult{Result: AdminClear}
+		}, withGroupScan(waitsOutside, 1001, scan))
+		a.now = func() time.Time { return clock }
+		out := a.Check(1001)
+		if scans.Load() != c.scans {
+			t.Errorf("%s: %d scans", name, scans.Load())
+		}
+		if c.scans == 1 && (deadl <= 0 || deadl > c.left) {
+			t.Errorf("%s: the scan had %v, at most %v", name, deadl, c.left)
+		}
+		if c.wantCode == "" && out.Result != AdminClear || c.wantCode != "" && (out.Result != AdminNotChecked || len(out.Reasons) != 1 || out.Reasons[0] != c.wantCode) {
+			t.Errorf("%s: %+v", name, out)
+		}
+	}
+}
+
+// A caller that shares a check in flight has its own time: the scan's is what
+// is left of its 10 s from when it began, not the flight's.
+func TestJoinerScanHasItsOwnTimeLeft(t *testing.T) {
+	var off atomic.Int64
+	base := time.Unix(1000, 0)
+	var mu sync.Mutex
+	left := map[uint32]time.Duration{}
+	release := make(chan struct{})
+	started := make(chan struct{})
+	scan := func(ctx context.Context, uid uint32, _ func(context.Context, uint32) (int, error), _ uint64) (string, string) {
+		d, _ := ctx.Deadline()
+		mu.Lock()
+		left[uint32(len(left))] = time.Until(d)
+		mu.Unlock()
+		return "", ""
+	}
+	a := externalChecker(func(admincheck.Config) AdminResult {
+		close(started)
+		<-release
+		return AdminResult{Result: AdminClear}
+	}, withGroupScan(func(context.Context) admincheck.ExternalResult { return admincheck.ExternalResult{} }, 1001, scan))
+	a.now = func() time.Time { return base.Add(time.Duration(off.Load())) }
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); a.Check(1001) }()
+	<-started
+	off.Store(int64(3 * time.Second))
+	go func() { defer wg.Done(); a.CheckProxy(1001) }()
+	// The joiner is in the flight once it has taken its count.
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		a.mu.Lock()
+		n := a.running.joined
+		a.mu.Unlock()
+		if n > 0 {
+			break
+		}
+	}
+	off.Store(int64(8 * time.Second))
+	close(release)
+	wg.Wait()
+	if len(left) != 2 {
+		t.Fatalf("%d scans", len(left))
+	}
+	var lo, hi time.Duration = time.Hour, 0
+	for _, d := range left {
+		lo, hi = min(lo, d), max(hi, d)
+	}
+	// The first began at 0 and has 2 s; the joiner began at 3 s and has 5 s.
+	if lo <= 0 || lo > 2*time.Second || hi <= 2*time.Second || hi > 5*time.Second {
+		t.Errorf("the scans had %v", left)
+	}
+}

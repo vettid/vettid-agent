@@ -167,11 +167,14 @@ type linuxRuns struct {
 	// results start no minute's wait (the checker is asked again at the next
 	// run, AGENT-LINUX-CHECKER §3.3, chosen).
 	checkerCode string
-	now         func() time.Time // the clock; tests replace it
-	client      *runhelper.Client
-	busy        [3]bool
-	out         [3]string // the helper's last word on a slot out of use
-	limited     bool      // the last connection failed with the start limit hit
+	// checkerDetail is the process the held-groups code is about (its pid
+	// and program), as the helper sent it.
+	checkerDetail string
+	now           func() time.Time // the clock; tests replace it
+	client        *runhelper.Client
+	busy          [3]bool
+	out           [3]string // the helper's last word on a slot out of use
+	limited       bool      // the last connection failed with the start limit hit
 }
 
 func newLinuxRuns(n string, cfg channel.ServiceConfig, acc *accountsState, log interface{ Warn(string, ...any) }) *linuxRuns {
@@ -219,6 +222,9 @@ func (lr *linuxRuns) notCheckedText() string {
 	if lr.noChecker {
 		return textAdminNotAvailable
 	}
+	if lr.checkerCode == checker.CodeGroupsDiffer {
+		return textGroupsDiffer(lr.checkerDetail)
+	}
 	if lr.checkerCode != "" {
 		if t, ok := checkerTexts[lr.checkerCode]; ok {
 			return t
@@ -238,7 +244,7 @@ func (lr *linuxRuns) notCheckedText() string {
 // hidden-path check's ("hidden:...", AGENT-LINUX-CHECKER §8: a retry in a
 // minute would change nothing, the next helper is fresh), and which one
 // counts for the text. The build's own holds are not (no_bus, and
-// groups_unchecked until the checker scans the groups): they wait like any
+// groups_unchecked, a pass built without the scan of the groups): they wait like any
 // other check that could not be completed, and say it is not available.
 func checkerFailure(reasons []string) (string, bool) {
 	if len(reasons) == 0 {
@@ -307,17 +313,37 @@ var checkerTexts = map[string]string{
 	checker.CodeNoMember:  textCheckerNoMember,
 	checker.CodeNoBoot:    "The administrator check could not be asked, so this run or proxy is refused. Tell your administrator.",
 
+	// The scan of the groups the member holds (AGENT-LINUX-RUNTIME §11.4;
+	// groups_differ has its own text, with the process named).
+	checker.CodeGroupsProc: "The administrator check could not read this computer's processes as it needs to, so this run or proxy is refused. Tell your administrator.",
+	checker.CodeGroupsDB:   "The administrator check could not read this account's groups from the group database, so this run or proxy is refused. Tell your administrator.",
+
 	// The hidden-path check's refusals (NEW; chosen; not in the spec,
 	// AGENT-LINUX-CHECKER §8). A path that showed through says to try again:
 	// the helper has ended its runs and exits, and the next one hides it
 	// afresh. A new socket that would be hidden names the elevated upgrade,
 	// which rewrites the list.
-	runhelper.HiddenShown:   "A path this computer hides from runs showed through, so this run or proxy is refused. Try again.",
+	runhelper.HiddenShown:   "A path this computer hides from runs showed through, so this run or proxy is refused. Try again; if it keeps happening after an interrupted install, have an administrator run `vettid-agent install --upgrade` with elevated rights.",
 	runhelper.HiddenNewSock: "A new socket under /run/systemd would be hidden from runs, but the list of hidden paths was made before it existed, so this run or proxy is refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
 	runhelper.HiddenWatch:   "The run helper could not watch the paths it hides, so this run or proxy is refused for now. Try again.",
 	runhelper.HiddenNodes:   "The run helper could not check the paths it hides, so this run or proxy is refused. Tell your administrator.",
 	runhelper.HiddenFile:    "The list of sockets the run helper hides (varlink.json) can't be used, so runs and proxies are refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
+	runhelper.HiddenNoFile:  "The list of sockets the run helper hides (varlink.json) is not there, so runs and proxies are refused. Have an administrator run `vettid-agent install --upgrade` with elevated rights.",
 	runhelper.HiddenBudget:  "The run helper could not finish checking the sockets under /run/systemd in time, so this run or proxy is refused. Try again.",
+}
+
+// textGroupsDiffer is the refusal for a process of the member's that holds
+// other groups than the group database gives (AGENT-LINUX-RUNTIME §11.4: the
+// text names the process, and says to sign out and in again, for a group the
+// database no longer gives). The detail is the process's pid, program and the
+// first gid that differs ("pid N (program) gid G", the group that pam_group
+// gave or took, §11.4), made safe again here.
+func textGroupsDiffer(detail string) string {
+	t := "A process of this account holds other groups than this computer's group database gives"
+	if d := checker.SafeDetail(detail); d != "" {
+		t += " (" + d + ")"
+	}
+	return t + ", so this run or proxy is refused. Sign out and in again, or end that process, and try again."
 }
 
 // Texts of the administrator check (NEW; chosen; not in the spec).
@@ -382,11 +408,11 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		if code, only := checkerFailure(m.Reasons); only {
 			// The checker's own failure: no minute's wait, so one timeout
 			// does not refuse every run for a minute.
-			lr.notCheckedAt, lr.noChecker, lr.checkerCode = time.Time{}, false, code
+			lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = time.Time{}, false, code, m.Detail
 		} else {
 			lr.notCheckedAt = lr.now()
 			lr.noChecker = slices.ContainsFunc(m.Reasons, buildHold)
-			lr.checkerCode = ""
+			lr.checkerCode, lr.checkerDetail = "", ""
 		}
 		if len(svc) > 0 {
 			lr.svcAdmin = svc
@@ -409,7 +435,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		lr.memberAdmin.Store(false)
 		lr.softOrd = ord
 		lr.mu.Lock()
-		lr.svcAdmin, lr.notCheckedAt, lr.noChecker, lr.checkerCode = nil, time.Time{}, false, ""
+		lr.svcAdmin, lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = nil, time.Time{}, false, "", ""
 		lr.mu.Unlock()
 	case runhelper.AdminAdmin:
 		if !member && !soft {
@@ -448,7 +474,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		}
 		if soft {
 			lr.softOrd = ord
-			lr.notCheckedAt, lr.noChecker, lr.checkerCode = time.Time{}, false, ""
+			lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = time.Time{}, false, "", ""
 		}
 		lr.mu.Unlock()
 		if member && lr.onAdmin != nil {

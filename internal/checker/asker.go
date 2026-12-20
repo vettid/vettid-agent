@@ -11,6 +11,16 @@ type Answer struct {
 	Reasons    []string
 	NotChecked []string
 	Polkit     string
+	// Detail names the process a held-groups code is about (its pid and
+	// program), for the member's text. The scan gives it for groups_differ
+	// and groups_proc (where a process is the cause); it is written and
+	// logged for both, and the helper keeps it only for groups_differ.
+	// Always made by SafeDetail; empty for every other answer.
+	Detail string
+	// ManagerPID and ManagerStart are the user manager the scan read, when
+	// it read one (see Result).
+	ManagerPID   int
+	ManagerStart uint64
 }
 
 // Asker asks logind and polkitd about the member of the uid (§6); the
@@ -54,4 +64,48 @@ const (
 // from an identity that could not be read.
 type StatePolkit interface {
 	IdentityState() (pid int, start int64, st IdentityState)
+}
+
+// GroupScan is the scan of the groups the member holds (AGENT-LINUX-RUNTIME
+// §11.4 "Groups" and §11.5): every process of the member's, its held groups
+// against the group database's. The pass runs it after a clear answer and
+// before that answer is written.
+//
+// Scan gives "" when every process holds what the database gives, and
+// otherwise the code that says what could not be confirmed, and, when a
+// process is the cause, its pid and program in detail (SafeDetail text).
+// ctx ends with the pass's budget.
+type GroupScan interface {
+	Scan(ctx context.Context, uid uint32) (code, detail string)
+}
+
+// Manager is the user manager a scan read: its MainPID over the bus, and the
+// start time of the process at that pid when it was read.
+type Manager struct {
+	PID   int
+	Start uint64
+}
+
+// ManagerScan is a GroupScan that also says which user manager it read. A
+// pass whose scan is one writes it into the result for the helper's own scan
+// (see Result.ManagerPID).
+type ManagerScan interface {
+	GroupScan
+	ScanManager(ctx context.Context, uid uint32) (code, detail string, m Manager)
+}
+
+// NoGroupScan is the pass with no scan wired in: it confirms nothing, so a
+// clear answer is held with CodeGroupsUnchecked. It is the default of Config,
+// so that no clear answer is given by a pass that was not given a scan.
+type NoGroupScan struct{}
+
+// Scan confirms nothing.
+func (NoGroupScan) Scan(context.Context, uint32) (string, string) { return CodeGroupsUnchecked, "" }
+
+// SubsetGroupScan is a GroupScan that can also accept the subset rule
+// (ProcGroups.ScanSubset; chosen; not in the spec). The pass runs the scan of polkit's rules
+// only for a scan that has it, and passes subset true only on None.
+type SubsetGroupScan interface {
+	GroupScan
+	ScanSubsetManager(ctx context.Context, uid uint32, subset bool) (code, detail string, m Manager)
 }

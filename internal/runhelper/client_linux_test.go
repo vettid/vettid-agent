@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // A connection the client gives up on (the helper says it could not start,
@@ -198,5 +200,44 @@ func TestClientForgetsOnlyItsOwnRegistration(t *testing.T) {
 	c.mu.Unlock()
 	if n != 0 {
 		t.Errorf("%d runs still held", n)
+	}
+}
+
+// An `admin` message with a detail crosses the real Conn and Client: the
+// client's reader does not end the connection, and the run gets the message
+// as it was sent.
+func TestClientDeliversAnAdminDetail(t *testing.T) {
+	a, b := connPair(t)
+	hc := NewConn(b)
+	for i := 1; i <= 2; i++ {
+		clean := true
+		_ = hc.Send(Message{Type: TypeSlot, Slot: i, Clean: &clean})
+	}
+	c, err := newClient(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	run, err := c.Check()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = hc.SetDeadline(time.Now().Add(5 * time.Second))
+	if got, _, err := hc.Read(); err != nil || got.Type != TypeCheck {
+		t.Fatalf("%+v %v", got, err)
+	}
+	sent := Message{Type: TypeAdmin, Run: run.ID, Gen: 2, Result: AdminNotChecked,
+		Reasons: []string{checker.CodeGroupsDiffer}, Detail: "pid 7 (sleep)"}
+	if err := hc.Send(sent); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, err := run.Next(ctx)
+	if err != nil || got.Detail != "pid 7 (sleep)" || got.Gen != 2 || got.Result != AdminNotChecked {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if !c.Alive() {
+		t.Error("the connection ended")
 	}
 }

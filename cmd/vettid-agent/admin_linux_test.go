@@ -810,9 +810,10 @@ func TestAStaleServiceOnlyAdminChangesNothingOfTheMembers(t *testing.T) {
 // upgrade, and a run ended for it says so.
 func TestHiddenPathRefusalsTextAndNoWait(t *testing.T) {
 	for code, want := range map[string]string{
-		runhelper.HiddenShown:   "Try again.",
+		runhelper.HiddenShown:   "Try again; if it keeps happening after an interrupted install, have an administrator run `vettid-agent install --upgrade`",
 		runhelper.HiddenNewSock: "vettid-agent install --upgrade",
 		runhelper.HiddenFile:    "vettid-agent install --upgrade",
+		runhelper.HiddenNoFile:  "vettid-agent install --upgrade",
 		runhelper.HiddenWatch:   "Try again.",
 		runhelper.HiddenBudget:  "Try again.",
 		runhelper.HiddenNodes:   "Tell your administrator.",
@@ -858,5 +859,93 @@ func TestHiddenPathRefusalsTextAndNoWait(t *testing.T) {
 	}
 	if got := textHelperCodes[runhelper.CodeHiddenPath]; !strings.Contains(got, "showed through") || !strings.Contains(got, "try again") {
 		t.Errorf("%q", got)
+	}
+}
+
+// A process of the member's that holds other groups is named in the text,
+// which says to sign out and in again, and is not the try-again text; no
+// minute's wait; a later answer without the process drops the name; the name
+// is made safe again here.
+func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
+	lr := newAdminRuns()
+	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
+	m.Detail = "pid 4242 (sleep) gid 27"
+	lr.applyAdmin(m)
+	err := lr.gate()
+	if err != nil {
+		t.Fatalf("the gate waited: %v", err)
+	}
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if !strings.Contains(got, "pid 4242 (sleep) gid 27") || !strings.Contains(got, "Sign out and in again") || got == textCheckerTryAgain || strings.Contains(got, "in a minute") {
+		t.Errorf("%q", got)
+	}
+	m = adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
+	m.Detail = "pid 1 (a\n\x1b[31mb)"
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, "pid 1 (a???31mb)") {
+		t.Errorf("%q", got)
+	}
+	lr.applyAdmin(adminMsgGen(3, runhelper.AdminNotChecked, checker.CodeGroupsDiffer))
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if strings.Contains(got, "(") || !strings.Contains(got, "Sign out") {
+		t.Errorf("no process: %q", got)
+	}
+	lr.applyAdmin(adminMsgGen(4, runhelper.AdminClear))
+	if lr.checkerDetail != "" {
+		t.Errorf("kept %q", lr.checkerDetail)
+	}
+}
+
+// The message the helper sends crosses the real framing and then gives the
+// groups_differ text naming the process.
+func TestGroupsDifferTextAfterTheRealFraming(t *testing.T) {
+	sent := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDiffer)
+	sent.Detail = "pid 4242 (sleep) gid 27"
+	b, err := runhelper.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := runhelper.Unmarshal(b[4:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lr := newAdminRuns()
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if !strings.Contains(got, "pid 4242 (sleep) gid 27") || !strings.Contains(got, "Sign out and in again") {
+		t.Errorf("%q", got)
+	}
+}
+
+// The connector always outwaits the helper: the helper's worst case at a run
+// start or a proxy opening is its own 10 s (the sudo calls and the held-groups
+// scan together, AGENT-LINUX-RUNTIME §11.3) and the wait for the checker, and
+// that is inside adminWait and startGuard. It guards the constants only: it
+// runs no helper and measures no time.
+func TestConnectorOutwaitsTheHelpersWorstCase(t *testing.T) {
+	worst := admincheck.Overall + runhelper.ResultWait
+	if worst >= adminWait {
+		t.Errorf("the helper's worst case %v is not inside adminWait %v", worst, adminWait)
+	}
+	if adminWait-worst < 5*time.Second {
+		t.Errorf("less than the margin of 5 s: %v", adminWait-worst)
+	}
+	// startGuard covers two administrator checks of the helper (the one at the
+	// start and the last one before the program starts, each Overall plus the
+	// checker's wait), the hidden-path check's bound between them (Overall),
+	// and the helper's waits for the launcher and the connector's go (30 s and
+	// 60 s).
+	need := 2*worst + admincheck.Overall + 30*time.Second + 60*time.Second
+	if need >= startGuard {
+		t.Errorf("the helper's worst case before a start, %v, is not inside startGuard %v", need, startGuard)
 	}
 }

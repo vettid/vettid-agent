@@ -26,3 +26,8 @@ func runChecker(_ []string, _, stderr io.Writer) int {
 	fmt.Fprintln(stderr, "vettid-agent checker: the checker is built for Linux only")
 	return 2
 }
+
+func runPolicyCheck(_ []string, _, stderr io.Writer) int {
+	fmt.Fprintln(stderr, "vettid-agent policycheck: the policy check is built for Linux only")
+	return 2
+}
