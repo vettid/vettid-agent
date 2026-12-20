@@ -258,8 +258,9 @@ func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in In
 			}
 		}
 		p.Files = RecordsOf(kept)
-		// Admin only where the format can hold it: D and both digests made.
-		if len(p.Admin) > 0 && p.D != "" && p.Subgid != "" && p.Nsswitch != "" {
+		// Admin only where the format can hold it: D with its M (the base
+		// sets both and they are kept as they are) and both digests made.
+		if len(p.Admin) > 0 && p.D != "" && p.M != "" && p.Subgid != "" && p.Nsswitch != "" {
 			p.Result = ResultAdmin
 		}
 		return p

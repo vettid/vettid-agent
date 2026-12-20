@@ -161,6 +161,7 @@ func TestPackagePolicyDanglingLinks(t *testing.T) {
 func TestPackagePolicyAdminNeedsEveryDigest(t *testing.T) {
 	for name, blank := range map[string]func(*AdminPolicy){
 		"no D":        func(p *AdminPolicy) { p.D = "" },
+		"no M":        func(p *AdminPolicy) { p.M = "" },
 		"no subgid":   func(p *AdminPolicy) { p.Subgid = "" },
 		"no nsswitch": func(p *AdminPolicy) { p.Nsswitch = "" },
 	} {
