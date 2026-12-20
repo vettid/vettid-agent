@@ -1092,8 +1092,9 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	case "outlive":
 		// A child still running at the end: the job is not empty, so the
-		// outputs are not known to be all the run wrote.
-		if o.JobEmpty || !o.Ran || o.Processes < 1 {
+		// outputs are not known to be all the run wrote; the end found
+		// that one child.
+		if o.JobEmpty || !o.Ran || o.Processes != 1 {
 			t.Errorf("a child that outlives the program: job empty %v, ran %v, %d processes ended", o.JobEmpty, o.Ran, o.Processes)
 		}
 	case "readback-fail":

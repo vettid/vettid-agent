@@ -195,7 +195,13 @@ type Error struct {
 	// and LinkErr say nothing (a refusal whose cleanup is pending may not
 	// have read the folder yet).
 	LinkRead bool
-	Err      error
+	// Processes is how many processes the job held when the refusal's
+	// end of it began (as EndResult.Processes): 0 when no job was made
+	// or none was running, -1 when the job could not be read.
+	// JobEnded says the job's end is confirmed, or no job was made.
+	Processes int
+	JobEnded  bool
+	Err       error
 
 	retry func() error
 }
@@ -287,9 +293,13 @@ type EndResult struct {
 	// False when it held one, or could not be read.
 	JobEmpty bool
 	// Processes is how many processes the job held when the first End
-	// began, read with JobEmpty: the processes the end killed. -1 when
-	// the job could not be read.
+	// began, read with JobEmpty before the job was ended: what was still
+	// running when the end came. -1 when the job could not be read.
 	Processes int
+	// JobEnded says the job's end is confirmed: terminated, and read
+	// empty after (endJob). False while it is not (the End's error is
+	// then Pending).
+	JobEnded bool
 }
 
 // ErrNotExited: Wait's time passed with the program still running.
@@ -389,11 +399,25 @@ func (r *Run) End() (EndResult, error) {
 		}
 	}
 	errs = append(errs, removeDesk(&r.ws, &r.desk, r.Logon)...)
+	r.result.JobEnded = r.jobEnded
 	if len(errs) > 0 {
 		return r.result, &Error{Step: stepEnd, Pending: true, Err: errors.Join(errs...)}
 	}
 	r.ended = true
 	return r.result, nil
+}
+
+// readProcs reads, once, how many processes the job holds, before its
+// end: -1 when they cannot be listed. No job: none.
+func (st *starter) readProcs() {
+	if st.procsRead || st.job == 0 {
+		return
+	}
+	ids, err := jobProcesses(st.job)
+	st.procs, st.procsRead = len(ids), true
+	if err != nil {
+		st.procs = -1
+	}
 }
 
 // removeDesk removes the logon SID's station entry (ws non-zero) and
@@ -452,6 +476,10 @@ type starter struct {
 	tag      uint32
 	linkErr  error
 	linkRead bool
+	// procs is how many processes the job held when its end began
+	// (readProcs; -1 not read), once procsRead.
+	procs     int
+	procsRead bool
 	// goneAfter is how long the launcher-gone check took.
 	goneAfter time.Duration
 }
@@ -533,7 +561,10 @@ func refuse(step string, err error) error { return &Error{Step: step, Err: err} 
 // found of the held folder; if the cleanup is left pending, e.Finish runs
 // it again and carries that too.
 func (st *starter) refused(e *Error) {
-	carry := func() { e.BecameLink, e.Tag, e.LinkErr, e.LinkRead = st.link, st.tag, st.linkErr, st.linkRead }
+	carry := func() {
+		e.BecameLink, e.Tag, e.LinkErr, e.LinkRead = st.link, st.tag, st.linkErr, st.linkRead
+		e.Processes, e.JobEnded = st.procs, st.job == 0
+	}
 	cerr := st.cleanup()
 	carry()
 	if cerr != nil {
@@ -880,6 +911,7 @@ func (st *starter) writeStdin() error {
 	case <-st.s.Stop:
 		late = errors.New("the service is stopping, or the run's call ended")
 	}
+	st.readProcs()
 	if err := windows.TerminateJobObject(st.job, 1); err != nil {
 		late = errors.Join(late, fmt.Errorf("ending the job: %w", err))
 	}
@@ -1017,6 +1049,7 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 // is not done twice.
 func (st *starter) cleanup() error {
 	var errs []error
+	st.readProcs()
 	if st.job != 0 {
 		if err := endJob(st.job, 5*time.Second); err != nil {
 			errs = append(errs, err)

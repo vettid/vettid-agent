@@ -54,10 +54,13 @@ type serviceSlots struct {
 	// memberMu guards memberCtx: the context the member's runs are
 	// started under (memberRunCtx), within runCtx. abortMemberRuns ends
 	// it, and the runs under it, when the member is found to be an
-	// administrator; runs asked for after get a new one.
+	// administrator; runs asked for after get a new one. memberClosed is
+	// closed, after such an abort, once the member's link is closed and
+	// what it kept cleared (memberRun).
 	memberMu     sync.Mutex
 	memberCtx    context.Context
 	memberCancel context.CancelFunc
+	memberClosed chan struct{}
 	// held is the task hold this start latched (holdTasks), set before
 	// it is written to the store: a write that fails still holds runs.
 	heldMu sync.Mutex
@@ -332,6 +335,13 @@ func (ss *serviceSlots) tryPasswords(unusable map[int]error, setAll func(string)
 // memberRunCtx is the context a link's runs are started under: it ends
 // with the service's stop (runCtx), or earlier with abortMemberRuns.
 func (ss *serviceSlots) memberRunCtx() context.Context {
+	ctx, _ := ss.memberRun()
+	return ctx
+}
+
+// memberRun is memberRunCtx, and the channel closed once the link is
+// closed after abortMemberRuns ended that context (its returned func).
+func (ss *serviceSlots) memberRun() (context.Context, <-chan struct{}) {
 	ss.memberMu.Lock()
 	defer ss.memberMu.Unlock()
 	if ss.memberCtx == nil {
@@ -340,23 +350,32 @@ func (ss *serviceSlots) memberRunCtx() context.Context {
 			parent = context.Background()
 		}
 		ss.memberCtx, ss.memberCancel = context.WithCancel(parent)
+		ss.memberClosed = make(chan struct{})
 	}
-	return ss.memberCtx
+	return ss.memberCtx, ss.memberClosed
 }
 
 // abortMemberRuns ends every run started under memberRunCtx so far, as
 // the service's stop does: each program's process tree is ended and its
 // slot cleaned up by launch, and its output not shown. Runs asked for
 // after it get a new context. Called when the member is found to be an
-// administrator (chosen; not in the spec).
-func (ss *serviceSlots) abortMemberRuns() {
+// administrator (chosen; not in the spec). The func it returns is
+// called once the member's link is closed and what it kept cleared: the
+// runs it ended log their end only then (AGENT-SEPARATE-ACCOUNT §3
+// "Logs").
+func (ss *serviceSlots) abortMemberRuns() (linkClosed func()) {
 	ss.memberMu.Lock()
-	cancel := ss.memberCancel
-	ss.memberCtx, ss.memberCancel = nil, nil
+	cancel, closed := ss.memberCancel, ss.memberClosed
+	ss.memberCtx, ss.memberCancel, ss.memberClosed = nil, nil, nil
 	ss.memberMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	return sync.OnceFunc(func() {
+		if closed != nil {
+			close(closed)
+		}
+	})
 }
 
 // stopRuns ends every run in flight (their jobs are ended by Done) and

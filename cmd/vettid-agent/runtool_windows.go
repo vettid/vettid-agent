@@ -78,8 +78,10 @@ type toolRuns struct {
 	// bg is the member's run context (serviceSlots.memberRunCtx): every
 	// run of the link runs under it, not under its call's. It ends with
 	// the service's stop, or when the member is found to be an
-	// administrator.
-	bg context.Context
+	// administrator. bgClosed, if set, is closed once the member's link
+	// is closed after such an end (serviceSlots.memberRun).
+	bg       context.Context
+	bgClosed <-chan struct{}
 	// keepFor is how long a kept run's answer stays after its end:
 	// answerKept (AG9's 10 minutes); a seam for tests.
 	keepFor time.Duration
@@ -96,8 +98,10 @@ type toolRuns struct {
 }
 
 func newToolRuns(ss *serviceSlots, h holder, reqs runAsker, log *slog.Logger) *toolRuns {
-	return &toolRuns{slots: ss, h: h, reqs: reqs, runPath: ss.run.path, runVars: runVarNames(ss.run.vars), log: log,
-		resolve: runs.ResolvePinned, bg: ss.memberRunCtx(), keepFor: answerKept}
+	t := &toolRuns{slots: ss, h: h, reqs: reqs, runPath: ss.run.path, runVars: runVarNames(ss.run.vars), log: log,
+		resolve: runs.ResolvePinned, keepFor: answerKept}
+	t.bg, t.bgClosed = ss.memberRun()
+	return t
 }
 
 // The texts of a tool's run. TextRunFailed and TextProgramNotFound are
@@ -416,15 +420,27 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 	}
 	o = r.t.slots.launch(ctx, r.t.h, pr, r.timeout, runFiles{Redact: set, OnStart: onStart}, o)
 	stage = stageAnswered
-	if o.Aborted {
-		// The member was found an administrator (memberFoundAdmin): this
-		// run's end is tied to that finding here, by its request id
-		// (chosen; not in the spec).
+	if o.OwnStop && ctx == r.t.bg {
+		// Stopped by the member's run context, which only abortMemberRuns
+		// ends while the service runs: the member was found an
+		// administrator (memberFoundAdmin). The run's end is tied to that
+		// finding here, by its request id (chosen; not in the spec). A run
+		// under its call's context (no request id) is stopped by the
+		// call's end, not logged so. The line is written once the
+		// member's link is closed and what it kept cleared
+		// (AGENT-SEPARATE-ACCOUNT §3 "Logs"): nothing can use the request
+		// id by then.
+		if r.t.bgClosed != nil {
+			<-r.t.bgClosed
+		}
 		r.mu.Lock()
 		id := r.id
 		r.mu.Unlock()
-		r.t.log.Warn("a run was ended: the member is an administrator", "request_id", id, "slot", o.Slot,
-			"started", o.Started, "processes", o.Processes)
+		msg := msgRunEndedAdmin
+		if !o.EndConfirmed {
+			msg = msgRunEndUnconfirmedAdmin
+		}
+		r.t.log.Warn(msg, "request_id", id, "slot", o.Slot, "processes", o.Processes)
 	}
 	return r.t.answer(o)
 }
@@ -434,7 +450,14 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 // under the service's context, unless the session has ended or the
 // reservation is given back (then the value is wiped at once); no value
 // gives the slot back. Either way the outcome is kept for Status.
-func (r *referred) late(res *request.Result, rerr *request.Error) {
+func (r *referred) late(id string, res *request.Result, rerr *request.Error) {
+	// The id is bound before anything else: the answer can come before
+	// Run has kept the run under it (keep sets the same id).
+	r.mu.Lock()
+	if r.id == "" {
+		r.id = id
+	}
+	r.mu.Unlock()
 	if res == nil {
 		r.release()
 		var err error = rerr

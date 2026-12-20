@@ -164,8 +164,9 @@ type serviceHost struct {
 	MemberAdminSeen <-chan struct{}
 	// AbortRuns, if set, ends every run of the member's in flight, its
 	// process tree ended and its slot cleaned up (Windows:
-	// serviceSlots.abortMemberRuns).
-	AbortRuns func()
+	// serviceSlots.abortMemberRuns). The func it returns is called once
+	// the member's link is closed.
+	AbortRuns func() (linkClosed func())
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
 	// KeyLine is what status says of the keys where the protector's name
@@ -749,10 +750,12 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 // stub that only leaves lets its runs go on.
 func (h *serviceHost) memberFoundAdmin() {
 	h.endMCP()
+	linkClosed := func() {}
 	if h.AbortRuns != nil {
-		h.AbortRuns()
+		linkClosed = h.AbortRuns()
 	}
 	h.dropCurrentLink()
+	linkClosed()
 }
 
 // dropCurrentLink closes the vault link the host keeps, if any, whatever

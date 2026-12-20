@@ -405,7 +405,7 @@ type entry struct {
 	err        *Error
 	handed     bool // the tool call returned pending: kept for Status
 	// late takes a run's outcome that comes once handed (RunRequest.Late).
-	late      func(*Result, *Error)
+	late      func(string, *Result, *Error)
 	abandoned bool // the tool call ended without the id: dropped when done
 	evict     *time.Timer
 }
@@ -1220,8 +1220,8 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		// The run that asked takes its outcome, value and all, after the
 		// lock; Status keeps only ErrRunHandedOn (the run's own answers
 		// are its to give).
-		late, r, er := e.late, res, err
-		hand = func() { late(r, er) }
+		late, id, r, er := e.late, e.id, res, err
+		hand = func() { late(id, r, er) }
 		res, err = nil, ErrRunHandedOn
 		c.log.Info("agent.request: a run's late outcome was handed to its run", "id", e.id, "value", r != nil)
 	}
