@@ -25,7 +25,11 @@ type fakeArch struct {
 	t      *testing.T
 	fs     *fakeSys
 	pkgs   map[string]*archPkg
-	owners map[string][]string // path: the names `pacman -Qqo` prints
+	owners map[string][]string // path: the packages that list it
+	dirs   map[string]bool     // paths that are folders: -Qqo prints every owner of those, the first of the rest, as pacman does
+	log    []string            // every program run, as "<base> <args>"
+	qoRaw  map[string]qoAnswer // a path: what -Qqo says instead
+	qRaw   map[string]qoAnswer // a name: what -Q says instead
 	// what the fakes say instead of the truth
 	confOut    *string           // pacman-conf DBPath
 	version    map[string]string // pacman -Q <name>
@@ -38,12 +42,20 @@ type fakeArch struct {
 	extraLocal map[string]map[string]string // a folder of the local database: file: content
 }
 
+// qoAnswer is a program's answer, as the fake gives it.
+type qoAnswer struct {
+	out, err string
+	code     int
+}
+
 type archPkg struct {
 	name, ver string
 	mtree     []string // lines after "#mtree"
 	noMtree   bool
-	rawMtree  []byte // written as is when not nil (not gzipped by the fake)
-	desc      string // overrides the generated desc
+	rawMtree  []byte   // written as is when not nil (not gzipped by the fake)
+	desc      string   // overrides the generated desc
+	files     []string // the files list's paths, a folder's with a trailing slash
+	backup    string   // a line of the %BACKUP% section
 }
 
 func newFakeArch(t *testing.T) *fakeArch {
@@ -59,7 +71,7 @@ func newFakeArch(t *testing.T) *fakeArch {
 func newFakeArchOn(t *testing.T, fs *fakeSys) *fakeArch {
 	t.Helper()
 	root := fs.root
-	a := &fakeArch{t: t, fs: fs, pkgs: map[string]*archPkg{}, owners: map[string][]string{}, version: map[string]string{},
+	a := &fakeArch{t: t, fs: fs, pkgs: map[string]*archPkg{}, owners: map[string][]string{}, dirs: map[string]bool{}, qoRaw: map[string]qoAnswer{}, qRaw: map[string]qoAnswer{}, version: map[string]string{},
 		qoOut: map[string]string{}, dbRel: "var/lib/pacman", extraLocal: map[string]map[string]string{}}
 	for _, p := range []string{"usr/bin/pacman", "usr/bin/pacman-conf"} {
 		fs.write("/"+p, "#!/bin/sh\n")
@@ -116,6 +128,18 @@ func (a *fakeArch) ship(name, p, line string) {
 }
 
 func (a *fakeArch) own(name, p string) {
+	pk := a.pkg(name, "1.0-1")
+	rel := strings.TrimPrefix(p, "/")
+	if a.dirs[p] {
+		rel += "/"
+	}
+	has := false
+	for _, f := range pk.files {
+		has = has || f == rel
+	}
+	if !has {
+		pk.files = append(pk.files, rel)
+	}
 	for _, o := range a.owners[p] {
 		if o == name {
 			return
@@ -123,6 +147,18 @@ func (a *fakeArch) own(name, p string) {
 	}
 	a.owners[p] = append(a.owners[p], name)
 	sort.Strings(a.owners[p])
+}
+
+// installDir makes a folder on disk that pkg ships.
+func (a *fakeArch) installDir(name, p string) {
+	a.fs.mkdir(strings.TrimPrefix(p, "/"))
+	a.dirs[p] = true
+	a.ship(name, p, fmt.Sprintf("./%s time=1700000000.0 mode=755 type=dir", mtreeEscape(strings.TrimPrefix(p, "/"))))
+}
+
+// descFiles is an entry of the local database for a package with no files.
+func descFiles(name, ver string) map[string]string {
+	return map[string]string{"desc": "%NAME%\n" + name + "\n\n%VERSION%\n" + ver + "\n\n", "files": "%FILES%\n\n"}
 }
 
 func (a *fakeArch) installLink(name, p, target string) {
@@ -151,7 +187,11 @@ func (a *fakeArch) flush() {
 			desc = fmt.Sprintf("%%NAME%%\n%s\n\n%%VERSION%%\n%s\n\n%%DESC%%\nx\n\n%%PACKAGER%%\nsomebody\n\n", p.name, p.ver)
 		}
 		put(a.t, filepath.Join(a.fs.root, dir, "desc"), desc)
-		put(a.t, filepath.Join(a.fs.root, dir, "files"), "%FILES%\n\n")
+		files := "%FILES%\n" + strings.Join(p.files, "\n") + "\n\n"
+		if p.backup != "" {
+			files += "%BACKUP%\n" + p.backup + "\n\n"
+		}
+		put(a.t, filepath.Join(a.fs.root, dir, "files"), files)
 		switch {
 		case p.rawMtree != nil:
 			put(a.t, filepath.Join(a.fs.root, dir, "mtree"), string(p.rawMtree))
@@ -169,6 +209,7 @@ func (a *fakeArch) flush() {
 
 func (a *fakeArch) run(_ context.Context, prog string, args ...string) ([]byte, []byte, int, error) {
 	a.mu.Lock()
+	a.log = append(a.log, filepath.Base(prog)+" "+strings.Join(args, " "))
 	a.runs++
 	n := a.runs
 	a.mu.Unlock()
@@ -188,12 +229,21 @@ func (a *fakeArch) run(_ context.Context, prog string, args ...string) ([]byte, 
 		if o, ok := a.qoOut[args[1]]; ok {
 			return []byte(o), nil, 0, nil
 		}
+		if r, ok := a.qoRaw[args[1]]; ok {
+			return []byte(r.out), []byte(r.err), r.code, nil
+		}
 		o := a.owners[args[1]]
 		if len(o) == 0 {
 			return nil, []byte("error: No package owns " + args[1] + "\n"), 1, nil
 		}
+		if !a.dirs[args[1]] {
+			o = o[:1] // pacman prints only the first owner of what is not a folder
+		}
 		return []byte(strings.Join(o, "\n") + "\n"), nil, 0, nil
 	case strings.HasSuffix(prog, "/usr/bin/pacman") && len(args) == 2 && args[0] == "-Q":
+		if r, ok := a.qRaw[args[1]]; ok {
+			return []byte(r.out), []byte(r.err), r.code, nil
+		}
 		v := a.version[args[1]]
 		if v == "" {
 			if p := a.pkgs[args[1]]; p != nil {
@@ -279,7 +329,7 @@ func TestPacmanModificationTimeIsIgnored(t *testing.T) {
 func TestPacmanBackupFileChangedStillCounts(t *testing.T) {
 	a := newFakeArch(t)
 	a.install("polkit", "/etc/polkit-1/x.conf", "a=1\n")
-	a.pkg("polkit", "1.0-1").desc = "%NAME%\npolkit\n\n%VERSION%\n1.0-1\n\n%BACKUP%\netc/polkit-1/x.conf\tabcdef\n\n"
+	a.pkg("polkit", "1.0-1").backup = "etc/polkit-1/x.conf\tabcdef"
 	a.fs.write("/etc/polkit-1/x.conf", "a=2\n")
 	if got := a.one("/etc/polkit-1/x.conf"); got.Status != PkgChanged {
 		t.Fatalf("%+v", got)
@@ -465,7 +515,7 @@ func TestPacmanLocalEntryIsFoundByNameNotByPrefix(t *testing.T) {
 	a.install("foo", "/usr/lib/f", "F")
 	a.install("foo-bar", "/usr/lib/fb", "FB")
 	// a decoy folder with foo's prefix whose desc names another package
-	a.extraLocal["foo-9.9-1"] = map[string]string{"desc": "%NAME%\nunrelated\n\n%VERSION%\n9.9-1\n\n"}
+	a.extraLocal["foo-9.9-1"] = descFiles("unrelated", "9.9-1")
 	if got := a.one("/usr/lib/f"); got.Status != PkgOK {
 		t.Errorf("foo: %+v", got)
 	}
@@ -486,7 +536,7 @@ func TestPacmanTwoEntriesWithTheSameName(t *testing.T) {
 	a.install("foo", "/usr/lib/f", "F")
 	a.install("bar", "/usr/lib/b", "B")
 	// the other entry sorts after the right one, so taking the first would pass
-	a.extraLocal["foo-1.0-2"] = map[string]string{"desc": "%NAME%\nfoo\n\n%VERSION%\n1.0-2\n\n"}
+	a.extraLocal["foo-1.0-2"] = descFiles("foo", "1.0-2")
 	got := a.check(PkgInput{Path: "/usr/lib/f"}, PkgInput{Path: "/usr/lib/b"})
 	if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK {
 		t.Fatalf("%+v", got)
@@ -692,7 +742,7 @@ func TestPacmanClockErrorIsNotFree(t *testing.T) {
 	a := newFakeArch(t)
 	p := a.pacman()
 	p.Now = func() (int64, error) { return 0, errors.New("no clock") }
-	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) {
+	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || !strings.Contains(err.Error(), "/var/lib/pacman") {
 		t.Fatalf("%v", err)
 	}
 	// with the lock held and a clock that fails after the first reading
@@ -705,7 +755,7 @@ func TestPacmanClockErrorIsNotFree(t *testing.T) {
 		}
 		return 1, nil
 	}
-	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || !strings.Contains(err.Error(), "db.lck") {
+	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || !strings.Contains(err.Error(), "/var/lib/pacman") {
 		t.Fatalf("%v", err)
 	}
 }
@@ -1121,8 +1171,8 @@ func TestPacmanEntryVanishingDuringTheScan(t *testing.T) {
 	a.install("foo", "/usr/lib/f", "F")
 	a.install("foo-bar", "/usr/lib/fb", "FB")
 	a.install("baz", "/usr/lib/z", "Z")
-	a.extraLocal["foo-3.0-1"] = map[string]string{"desc": "%NAME%\nfoo\n\n%VERSION%\n3.0-1\n\n"}
-	a.extraLocal["zzz-1-1"] = map[string]string{"desc": "%NAME%\nzzz\n\n%VERSION%\n1-1\n\n"}
+	a.extraLocal["foo-3.0-1"] = descFiles("foo", "3.0-1")
+	a.extraLocal["zzz-1-1"] = descFiles("zzz", "1-1")
 	c := a.checker()
 	root := filepath.Join(a.fs.root, a.dbRel, "local")
 	seen := map[string]int{}

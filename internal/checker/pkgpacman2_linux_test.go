@@ -1,0 +1,404 @@
+//go:build linux
+
+package checker
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// pacman -Qqo prints only the first owner of what is not a folder, so the
+// files lists decide how many owners there are.
+func TestPacmanOwnersComeFromTheFilesLists(t *testing.T) {
+	// a decoy that sorts first and lists the path: the verdict does not follow it
+	a := newFakeArch(t)
+	a.install("gnome", "/usr/lib/h", "AAAA")
+	a.fs.write("/usr/lib/h", "AAAA")
+	a.ship("aaa-decoy", "/usr/lib/h", fileLine("/usr/lib/h", "AAAA"))
+	if got := a.one("/usr/lib/h"); got.Status != PkgMultiple {
+		t.Errorf("decoy first: %+v", got)
+	}
+	// two owners, the first one's record matching, the second's not
+	b := newFakeArch(t)
+	b.install("gnome", "/usr/lib/h", "AAAA")
+	b.ship("zzz", "/usr/lib/h", fileLine("/usr/lib/h", "BBBB"))
+	if got := b.one("/usr/lib/h"); got.Status != PkgMultiple {
+		t.Errorf("two owners: %+v", got)
+	}
+	// -Qqo's one answer must be among those counted
+	for name, mutate := range map[string]func(a *fakeArch){
+		"pacman names one no list has": func(a *fakeArch) { a.qoOut["/usr/lib/h"] = "stranger\n" },
+		"pacman names none, a file is listed": func(a *fakeArch) {
+			a.qoRaw["/usr/lib/h"] = qoAnswer{err: "error: No package owns /usr/lib/h\n", code: 1}
+		},
+		"pacman names one, none lists it": func(a *fakeArch) { a.owners["/usr/lib/h"] = nil; a.qoOut["/usr/lib/h"] = "gnome\n" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newFakeArch(t)
+			c.install("gnome", "/usr/lib/h", "AAAA")
+			if name == "pacman names one, none lists it" {
+				c.pkg("gnome", "1.0-1").files = nil
+			}
+			mutate(c)
+			if got := c.one("/usr/lib/h"); got.Status != PkgStatus(StateDatabase) {
+				t.Fatalf("%+v", got)
+			}
+		})
+	}
+	// no list has it and pacman agrees: unowned
+	d := newFakeArch(t)
+	d.fs.write("/usr/lib/h", "AAAA")
+	if got := d.one("/usr/lib/h"); got.Status != PkgUnowned {
+		t.Errorf("unowned: %+v", got)
+	}
+}
+
+// A link with two targets recorded by two packages, the first owner alone
+// printed by pacman.
+func TestPacmanLinkWithTwoOwnersAndTwoTargets(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("zed", "/usr/lib/real", "R")
+	a.installLink("zed", "/usr/lib/l", "real")
+	a.ship("aaa", "/usr/lib/l", "./usr/lib/l type=link link=other")
+	if got := a.one("/usr/lib/l"); got.Status != PkgStatus(StateDatabase) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// A packaged folder replaced by a link: pacman says no package owns it, the
+// files list has it as a folder, and the link is a change.
+func TestPacmanFolderReplacedByALink(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("gnome", "/usr/lib/real", "R")
+	a.installDir("filesystem", "/usr/lib/d")
+	os.Remove(filepath.Join(a.fs.root, "usr/lib/d"))
+	a.fs.link("/usr/lib/d", "real")
+	a.qoRaw["/usr/lib/d"] = qoAnswer{err: "error: No package owns /usr/lib/d\n", code: 1}
+	got := a.one("/usr/lib/d")
+	if got.Status != PkgChanged {
+		t.Fatalf("%+v", got)
+	}
+	// the folder as shipped passes through
+	b := newFakeArch(t)
+	b.install("gnome", "/usr/lib/d/f", "F")
+	b.installDir("filesystem", "/usr/lib/d")
+	if got := b.one("/usr/lib/d/f"); got.Status != PkgOK {
+		t.Fatalf("%+v", got)
+	}
+	// a path pacman doesn't name that a list has as a file is a doubt
+	c := newFakeArch(t)
+	c.install("gnome", "/usr/lib/f", "F")
+	c.qoRaw["/usr/lib/f"] = qoAnswer{err: "error: No package owns /usr/lib/f\n", code: 1}
+	if got := c.one("/usr/lib/f"); got.Status != PkgStatus(StateDatabase) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestParseFiles(t *testing.T) {
+	want := map[string]bool{"/usr/bin": true, "/usr/bin/x": true, "/etc/a": true}
+	got, err := parseFiles([]byte("%FILES%\nusr/\nusr/bin/\nusr/bin/x\n\n%BACKUP%\netc/a\tabc\n\n"), want)
+	if err != nil || len(got) != 2 || !got["/usr/bin"] || got["/usr/bin/x"] {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got, err := parseFiles(nil, want); err != nil || len(got) != 0 {
+		t.Fatalf("empty: %v %v", got, err)
+	}
+	for name, in := range map[string]string{
+		"before a header": "usr/bin\n",
+		"a leading slash": "%FILES%\n/usr/bin\n",
+		"unclean":         "%FILES%\nusr//bin\n",
+		"dot dot":         "%FILES%\nusr/../bin\n",
+		"dot dot first":   "%FILES%\n../x\n",
+		"only a slash":    "%FILES%\n/\n",
+		"two lists":       "%FILES%\nusr/\n\n%FILES%\nusr/\n",
+		"dot":             "%FILES%\n./\n",
+	} {
+		if _, err := parseFiles([]byte(in), want); err == nil {
+			t.Errorf("%s: read", name)
+		}
+	}
+}
+
+// A files list that can't be read, is too big or isn't in the format is a
+// doubt for a package whose name prefixes its folder, as an unreadable desc.
+func TestPacmanFilesListThatCannotBeRead(t *testing.T) {
+	for name, mutate := range map[string]func(dir string){
+		"mode":      func(d string) { os.Chmod(filepath.Join(d, "files"), 0o600) },
+		"missing":   func(d string) { os.Remove(filepath.Join(d, "files")) },
+		"malformed": func(d string) { put(t, filepath.Join(d, "files"), "%FILES%\n/usr/x\n") },
+		"too big": func(d string) {
+			f := filepath.Join(d, "files")
+			if err := os.Truncate(f, maxPacmanFiles+1); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"folder open to others": func(d string) { os.Chmod(d, 0o777) },
+		"desc mode":             func(d string) { os.Chmod(filepath.Join(d, "desc"), 0o600) },
+		"desc malformed":        func(d string) { put(t, filepath.Join(d, "desc"), "junk\n") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newFakeArch(t)
+			a.install("foo", "/usr/lib/f", "F")
+			a.install("baz", "/usr/lib/z", "Z")
+			a.extraLocal["foo-3.0-1"] = descFiles("foo", "3.0-1")
+			c := a.checker()
+			mutate(filepath.Join(a.fs.root, a.dbRel, "local/foo-3.0-1"))
+			_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}, {Path: "/usr/lib/z"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK {
+				t.Fatalf("%+v", got)
+			}
+		})
+	}
+}
+
+// An install and a removal between the two lock probes change the local
+// folder's times: the database changed.
+func TestPacmanLocalFolderChangedDuringTheRead(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("gnome", "/usr/lib/h", "AAAA")
+	c := a.checker()
+	local := filepath.Join(a.fs.root, a.dbRel, "local")
+	a.onRun = func(n int) {
+		if n == 5 { // the last question of the reading
+			time.Sleep(30 * time.Millisecond) // past the clock's grain
+			os.Mkdir(filepath.Join(local, "tmp-1"), 0o755)
+			os.Remove(filepath.Join(local, "tmp-1"))
+		}
+	}
+	_, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}})
+	if !errors.Is(err, ErrPkgLocked) || pkgErrCode(err) != CodePkgLocked || !strings.Contains(err.Error(), "local") {
+		t.Fatalf("%v", err)
+	}
+	// and a read with no change is fine
+	a.onRun = nil
+	if _, files, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}}); err != nil || files[0].Status != PkgOK {
+		t.Fatalf("%v %+v", err, files)
+	}
+}
+
+func TestPacmanUnknownMtreeTypeAtALinkStep(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("gnome", "/usr/lib/real", "R")
+	a.fs.link("/usr/lib/l", "real")
+	a.ship("gnome", "/usr/lib/l", "./usr/lib/l type=socket")
+	if got := a.one("/usr/lib/l"); got.Status != PkgStatus(StateDatabase) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestPacmanQqoAnswerForms(t *testing.T) {
+	good := "error: No package owns /usr/lib/h\n"
+	for name, tc := range map[string]struct {
+		ans  qoAnswer
+		none bool // is "unowned"
+	}{
+		"the message":                   {qoAnswer{err: good, code: 1}, true},
+		"the message among other lines": {qoAnswer{err: "warning: x\n" + good, code: 1}, true},
+		"another message, exit 1":       {qoAnswer{err: "error: database is locked\n", code: 1}, false},
+		"the words inside a line":       {qoAnswer{err: "warning: No package owns /usr/lib/h or not\n", code: 1}, false},
+		"the message with a prefix":     {qoAnswer{err: "xerror: No package owns /usr/lib/h\n", code: 1}, false},
+		"the message for another path":  {qoAnswer{err: "error: No package owns /usr/lib/hh\n", code: 1}, false},
+		"the message, exit 2":           {qoAnswer{err: good, code: 2}, false},
+		"the message, exit 0":           {qoAnswer{err: good, code: 0}, false},
+		"the message and an owner":      {qoAnswer{out: "gnome\n", err: good, code: 1}, false},
+		"exit 1 and nothing":            {qoAnswer{code: 1}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newFakeArch(t)
+			a.fs.write("/usr/lib/h", "AAAA")
+			a.qoRaw["/usr/lib/h"] = tc.ans
+			p := a.pacman()
+			m, err := p.Lookup([]string{"/usr/lib/h"})
+			if tc.none && (err != nil || len(m) != 0) {
+				t.Fatalf("%v %v", m, err)
+			}
+			if !tc.none && err == nil {
+				t.Fatalf("%v", m)
+			}
+		})
+	}
+}
+
+func TestPacmanQVersionAnswerForms(t *testing.T) {
+	for name, ans := range map[string]qoAnswer{
+		"exit 1 with the line": {out: "gnome 1.0-1\n", code: 1},
+		"another name":         {out: "other 1.0-1\n"},
+		"no newline":           {out: "gnome 1.0-1"},
+		"an extra field":       {out: "gnome 1.0-1 x\n"},
+		"no version":           {out: "gnome \n"},
+		"two lines":            {out: "gnome 1.0-1\ngnome 1.0-1\n"},
+		"nothing":              {out: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newFakeArch(t)
+			a.install("gnome", "/usr/lib/h", "AAAA")
+			a.install("baz", "/usr/lib/z", "Z")
+			a.qRaw["gnome"] = ans
+			got := a.check(PkgInput{Path: "/usr/lib/h"}, PkgInput{Path: "/usr/lib/z"})
+			if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK {
+				t.Fatalf("%+v", got)
+			}
+		})
+	}
+}
+
+// A path that isn't clean and plain is never put to pacman.
+func TestPacmanUncleanPathsAreNotAsked(t *testing.T) {
+	a := newFakeArch(t)
+	p := a.pacman()
+	m, err := p.Lookup([]string{"/usr/lib/../x", "rel", "/usr/lib//x", "/usr/lib/x/", "/usr/lib/c\x01", "", "/usr/./x"})
+	if err != nil || len(m) != 0 {
+		t.Fatalf("%v %v", m, err)
+	}
+	for _, l := range a.log {
+		if strings.Contains(l, "-Qqo") {
+			t.Fatalf("asked: %s", l)
+		}
+	}
+	// a clean one is
+	if _, err := p.Lookup([]string{"/usr/lib/x"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(a.log, "|"), "-Qqo /usr/lib/x") {
+		t.Fatal("a clean path was not asked")
+	}
+}
+
+// Only a regular file's record has a digest to match.
+func TestPacmanDigestOnANonFileEntryIsNotUsed(t *testing.T) {
+	for _, line := range []string{
+		"./usr/lib/h type=dir size=4 sha256digest=" + sha("AAAA"),
+		"./usr/lib/h type=link link=x size=4 sha256digest=" + sha("AAAA"),
+	} {
+		a := newFakeArch(t)
+		a.fs.write("/usr/lib/h", "AAAA")
+		a.ship("gnome", "/usr/lib/h", line)
+		if got := a.one("/usr/lib/h"); got.Status != PkgNoDigest {
+			t.Errorf("%s: %+v", line, got)
+		}
+	}
+}
+
+func TestPacmanLocalEntryLimit(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("gnome", "/usr/lib/h", "AAAA")
+	a.install("baz", "/usr/lib/z", "Z")
+	p := a.pacman()
+	ents, _ := os.ReadDir(filepath.Join(a.fs.root, a.dbRel, "local"))
+	n := len(ents) // the version file counts
+	p.LocalLimit = n
+	if _, err := p.Lookup([]string{"/usr/lib/h"}); err != nil {
+		t.Fatalf("at the limit: %v", err)
+	}
+	p.LocalLimit = n - 1
+	if _, err := p.Lookup([]string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) {
+		t.Fatalf("past the limit: %v", err)
+	}
+}
+
+// The mtree of the owner must be a plain file of the right owner and mode.
+func TestPacmanMtreeThatIsNotAFitFile(t *testing.T) {
+	for name, mutate := range map[string]func(mt string){
+		"a link": func(mt string) {
+			os.Rename(mt, mt+".real")
+			os.Symlink("mtree.real", mt)
+		},
+		"a hard link": func(mt string) { os.Link(mt, mt+".twin") },
+		"mode 0666":   func(mt string) { os.Chmod(mt, 0o666) },
+		"mode 0600":   func(mt string) { os.Chmod(mt, 0o600) },
+		"mode 0664":   func(mt string) { os.Chmod(mt, 0o664) },
+		"a folder": func(mt string) {
+			os.Remove(mt)
+			os.Mkdir(mt, 0o755)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newFakeArch(t)
+			a.install("gnome", "/usr/lib/h", "AAAA")
+			a.install("baz", "/usr/lib/z", "Z")
+			c := a.checker()
+			mutate(filepath.Join(a.fs.root, a.dbRel, "local/gnome-1.0-1/mtree"))
+			_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}, {Path: "/usr/lib/z"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK {
+				t.Fatalf("%+v", got)
+			}
+		})
+	}
+}
+
+// Things owned by someone else (root only: the test must be able to chown).
+func TestRootPacmanFilesOfAnotherOwner(t *testing.T) {
+	rootTest(t)
+	chown := func(p string) {
+		if err := os.Chown(p, 4242, 4242); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("pacman", func(t *testing.T) {
+		a := newFakeArch(t)
+		p := a.pacman()
+		chown(filepath.Join(a.fs.root, "usr/bin/pacman"))
+		if _, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("pacman-conf", func(t *testing.T) {
+		a := newFakeArch(t)
+		p := a.pacman()
+		chown(filepath.Join(a.fs.root, "usr/bin/pacman-conf"))
+		if _, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+			t.Fatalf("%v", err)
+		}
+	})
+	for _, file := range []string{"mtree", "desc", "files"} {
+		t.Run(file, func(t *testing.T) {
+			a := newFakeArch(t)
+			a.install("gnome", "/usr/lib/h", "AAAA")
+			a.install("baz", "/usr/lib/z", "Z")
+			c := a.checker()
+			chown(filepath.Join(a.fs.root, a.dbRel, "local/gnome-1.0-1", file))
+			_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}, {Path: "/usr/lib/z"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK {
+				t.Fatalf("%+v", got)
+			}
+		})
+	}
+}
+
+// Output past the bound with a non-zero exit is an error, not an answer.
+func TestPacmanRunnerOverflowWithAFailingExit(t *testing.T) {
+	root := t.TempDir()
+	os.Chmod(root, 0o755)
+	fs := &fakeSys{t: t, root: root}
+	script := func(name, body string) {
+		fs.write("/usr/bin/"+name, "#!/bin/sh\n"+body)
+		os.Chmod(filepath.Join(root, "usr/bin", name), 0o755)
+	}
+	fs.mkdir("var/lib/pacman/local")
+	script("pacman-conf", "echo /var/lib/pacman/\n")
+	script("pacman", "head -c 3000000 /dev/zero | tr '\\0' a\necho \"error: No package owns $2\" >&2\nexit 1\n")
+	p := &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
+	if m, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+		t.Fatalf("%v %v", m, err)
+	}
+	// stderr too
+	script("pacman", "head -c 3000000 /dev/zero | tr '\\0' a >&2\necho \"error: No package owns $2\" >&2\nexit 1\n")
+	p = &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
+	if m, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+		t.Fatalf("stderr: %v %v", m, err)
+	}
+}

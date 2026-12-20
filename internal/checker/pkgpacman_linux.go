@@ -65,10 +65,13 @@ type Pacman struct {
 	Owner    uint32 // the owner of the folders and files: root (0) in production
 	LockWait time.Duration
 	Poll     time.Duration
-	Now      func() (int64, error)                            // CLOCK_BOOTTIME ns (tests replace it)
-	Sleep    func(ctx context.Context, d time.Duration) error // sleeps (tests replace it)
-	Run      PacmanRun                                        // runs a program (tests replace it)
-	scanHook func(entry string)                               // called before each local entry is looked at (tests)
+	// LocalLimit is the most entries the local database may have (0: the
+	// default, maxPacmanLocal); tests lower it.
+	LocalLimit int
+	Now        func() (int64, error)                            // CLOCK_BOOTTIME ns (tests replace it)
+	Sleep      func(ctx context.Context, d time.Duration) error // sleeps (tests replace it)
+	Run        PacmanRun                                        // runs a program (tests replace it)
+	scanHook   func(entry string)                               // called before each local entry is looked at (tests)
 
 	mu    sync.Mutex
 	ready bool
@@ -101,14 +104,16 @@ func (p *Pacman) chain(rel ...string) Chain {
 
 // limitedBuf keeps at most max bytes and fails the write that goes past it.
 type limitedBuf struct {
-	b   bytes.Buffer
-	max int
+	b    bytes.Buffer
+	max  int
+	over bool // a write went past max
 }
 
 var errPacmanOut = errors.New("a program's output is too long")
 
 func (l *limitedBuf) Write(d []byte) (int, error) {
 	if l.b.Len()+len(d) > l.max {
+		l.over = true
 		return 0, errPacmanOut
 	}
 	return l.b.Write(d)
@@ -126,6 +131,9 @@ func runProgram(ctx context.Context, prog string, args ...string) ([]byte, []byt
 	cmd.Stdout, cmd.Stderr = out, errb
 	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()
+	if out.over || errb.over { // output that was cut is never an answer, whatever the exit
+		return nil, nil, -1, errPacmanOut
+	}
 	var ee *exec.ExitError
 	switch {
 	case err == nil:
@@ -253,8 +261,11 @@ func (p *Pacman) lockHeld() (bool, error) {
 // the text names the file (a lock file a crashed pacman left stays for
 // good); a clock that can't be read is a lock that can't be waited for.
 func (p *Pacman) WaitLock(ctx context.Context) error {
+	if err := p.prepare(); err != nil {
+		return err
+	}
 	clockErr := func(err error) error {
-		return fmt.Errorf("%w: no clock: %v: %s", ErrPkgLocked, err, p.lockText())
+		return fmt.Errorf("%w: no clock: %v: %s", ErrPkgLocked, err, p.dbLog)
 	}
 	start, err := p.Now()
 	if err != nil {
@@ -313,7 +324,7 @@ func (p *Pacman) ownersOf(file string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: pacman -Qqo", errUnread)
 	}
-	if code == 1 && len(out) == 0 && bytes.Contains(errb, []byte("No package owns")) {
+	if code == 1 && len(out) == 0 && unownedMessage(errb, file) {
 		return nil, nil
 	}
 	if code != 0 {
@@ -339,6 +350,17 @@ func (p *Pacman) ownersOf(file string) ([]string, error) {
 	return names, nil
 }
 
+// unownedMessage says whether pacman's stderr has, as a whole line, what it
+// says of a path no package lists.
+func unownedMessage(errb []byte, file string) bool {
+	for _, l := range strings.Split(string(errb), "\n") {
+		if l == "error: No package owns "+file {
+			return true
+		}
+	}
+	return false
+}
+
 // installedVersion asks `pacman -Q <name>`: the version installed.
 func (p *Pacman) installedVersion(name string) (string, error) {
 	out, _, code, err := p.run(pacmanProg, "-Q", name)
@@ -362,6 +384,52 @@ type localEntry struct{ dir, name, version string }
 type localIndex struct {
 	byName map[string][]localEntry
 	bad    []string
+	// claims: for each wanted path, the packages whose files list has it, and
+	// whether each lists it as a folder (a trailing slash).
+	claims map[string]map[string]bool
+}
+
+// maxPacmanFiles is the most bytes of one files list (chosen; not in the
+// spec).
+const maxPacmanFiles = 64 << 20
+
+// parseFiles reads a local entry's files list: "%FILES%" followed by paths
+// relative to the root with no leading slash, a folder's with a trailing one,
+// then other sections (%BACKUP%) that are skipped. It returns the wanted
+// paths the list has, with whether each is a folder. A line that isn't in
+// that form is refused.
+func parseFiles(b []byte, want map[string]bool) (map[string]bool, error) {
+	out := map[string]bool{}
+	section, seenFiles := "", false
+	for _, l := range strings.Split(string(b), "\n") {
+		if l == "" {
+			continue
+		}
+		if len(l) >= 3 && l[0] == '%' && l[len(l)-1] == '%' && !strings.ContainsAny(l, "/\t ") {
+			section = l
+			if l == "%FILES%" {
+				if seenFiles {
+					return nil, errUnread
+				}
+				seenFiles = true
+			}
+			continue
+		}
+		if section == "" {
+			return nil, errUnread
+		}
+		if section != "%FILES%" {
+			continue
+		}
+		rel, dir := strings.CutSuffix(l, "/")
+		if rel == "" || strings.HasPrefix(rel, "/") || path.Clean(rel) != rel || rel == "." || strings.HasPrefix(rel, "../") || rel == ".." {
+			return nil, errUnread
+		}
+		if p := "/" + rel; want[p] {
+			out[p] = out[p] || dir
+		}
+	}
+	return out, nil
 }
 
 // parseDesc reads a desc: sections "%KEY%" followed by value lines up to an
@@ -404,19 +472,23 @@ func parseDesc(b []byte) (name, version string, err error) {
 
 // readLocal reads every entry's desc: the local database folder is
 // searched by %NAME%, never by what a folder is called.
-func (p *Pacman) readLocal(lfd int) (*localIndex, error) {
+func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 	dup, err := unix.Dup(lfd)
 	if err != nil {
 		return nil, errUnread
 	}
 	f := os.NewFile(uintptr(dup), "")
-	names, err := f.Readdirnames(maxPacmanLocal + 1)
+	limit := maxPacmanLocal
+	if p.LocalLimit > 0 {
+		limit = p.LocalLimit
+	}
+	names, err := f.Readdirnames(limit + 1)
 	f.Close()
-	if err != nil || len(names) > maxPacmanLocal {
+	if err != nil || len(names) > limit {
 		return nil, errUnread
 	}
 	sort.Strings(names)
-	ix := &localIndex{byName: map[string][]localEntry{}}
+	ix := &localIndex{byName: map[string][]localEntry{}, claims: map[string]map[string]bool{}}
 	for _, n := range names {
 		if n == pacmanLocalVersionFile {
 			continue
@@ -444,9 +516,11 @@ func (p *Pacman) readLocal(lfd int) (*localIndex, error) {
 			ix.bad = append(ix.bad, n) // gone meanwhile or not readable: skipped, and a doubt for its name's prefix
 			continue
 		}
-		var b []byte
+		var b, fb []byte
 		if err = checkLevel(efd, p.Owner); err == nil {
-			b, err = ReadOwnedFileAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644)
+			if b, err = ReadOwnedFileAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644); err == nil {
+				fb, err = ReadOwnedFileAt(efd, "files", maxPacmanFiles, p.Owner, -1, 0o644)
+			}
 		}
 		unix.Close(efd)
 		if err != nil {
@@ -457,6 +531,17 @@ func (p *Pacman) readLocal(lfd int) (*localIndex, error) {
 		if err != nil {
 			ix.bad = append(ix.bad, n)
 			continue
+		}
+		listed, err := parseFiles(fb, want)
+		if err != nil {
+			ix.bad = append(ix.bad, n)
+			continue
+		}
+		for f, dir := range listed {
+			if ix.claims[f] == nil {
+				ix.claims[f] = map[string]bool{}
+			}
+			ix.claims[f][name] = ix.claims[f][name] || dir
 		}
 		ix.byName[name] = append(ix.byName[name], localEntry{dir: n, name: name, version: ver})
 	}
@@ -497,11 +582,16 @@ type mtreeRec struct {
 	dup     bool
 }
 
-// Lookup asks pacman for each path's owners and reads the mtree of each owner.
-// A package that can't be told apart in the local database, or whose mtree
-// can't be read, or has no entry for the path or a duplicate one, leaves the
-// path in StateDatabase (chosen; not in the spec: "pkg_database", not
-// checked).
+// Lookup counts each path's owners from every local entry's files list, asks
+// `pacman -Qqo` too, and reads the mtree of each owner. `pacman -Qqo` prints
+// only the first owner of what is not a folder, so the files lists decide how
+// many there are, and its answer must be one of them. A package that can't be
+// told apart in the local database, or whose mtree can't be read, or has no
+// entry for the path or a duplicate one, leaves the path in StateDatabase
+// (chosen; not in the spec: "pkg_database", not checked). If the local
+// folder's times change during the read, the database changed (a whole
+// install and remove can fall between the two lock probes): the same result
+// as a lock taken during the read.
 func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 	if err := p.prepare(); err != nil {
 		return nil, err
@@ -514,8 +604,26 @@ func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 		return nil, err
 	}
 	defer unix.Close(lfd)
-	owners := map[string][]string{}
-	byPkg := map[string]map[string]bool{} // package: its wanted paths
+	var before, after unix.Stat_t
+	if unix.Fstat(lfd, &before) != nil {
+		return nil, errUnread
+	}
+	out, err := p.lookup(lfd, paths)
+	if err != nil {
+		return nil, err
+	}
+	if unix.Fstat(lfd, &after) != nil {
+		return nil, errUnread
+	}
+	if before.Mtim != after.Mtim || before.Ctim != after.Ctim {
+		return nil, fmt.Errorf("%w: %s changed during the read", ErrPkgLocked, path.Join(p.dbLog, "local"))
+	}
+	return out, nil
+}
+
+func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
+	asked := map[string][]string{} // path: what -Qqo printed (none for no owner)
+	want := map[string]bool{}
 	for _, f := range paths {
 		// A path that isn't clean and plain is never put to pacman (it is
 		// judged unreadable by the framework).
@@ -526,24 +634,57 @@ func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(own) == 0 {
-			continue
+		asked[f] = own
+		want[f] = true
+	}
+	out := map[string]PkgEntry{}
+	if len(want) == 0 {
+		return out, nil
+	}
+	ix, err := p.readLocal(lfd, want)
+	if err != nil {
+		return nil, err
+	}
+	owners := map[string][]string{}
+	doubt := map[string]bool{}
+	byPkg := map[string]map[string]bool{} // package: its wanted paths
+	for f, q := range asked {
+		counted := make([]string, 0, len(ix.claims[f]))
+		allDirs := true
+		for n, dir := range ix.claims[f] {
+			counted = append(counted, n)
+			allDirs = allDirs && dir
+		}
+		sort.Strings(counted)
+		if len(counted) == 0 && len(q) == 0 {
+			continue // no package lists it: unowned
+		}
+		own := counted
+		switch {
+		case len(counted) == 0:
+			own, doubt[f] = q, true // pacman names an owner no files list has
+		case len(q) == 0:
+			// pacman names none: a folder a package ships that is a link or
+			// something else on this system (judged by what is there); for
+			// anything else the two disagree
+			doubt[f] = !allDirs
+		default:
+			for _, o := range q {
+				if !contains(counted, o) {
+					doubt[f] = true
+				}
+			}
 		}
 		owners[f] = own
+		if doubt[f] {
+			continue
+		}
 		for _, o := range own {
 			if byPkg[o] == nil {
 				byPkg[o] = map[string]bool{}
 			}
 			byPkg[o][f] = true
 		}
-	}
-	out := map[string]PkgEntry{}
-	if len(owners) == 0 {
-		return out, nil
-	}
-	ix, err := p.readLocal(lfd)
-	if err != nil {
-		return nil, err
 	}
 	recs := map[string]map[string]*mtreeRec{} // package: path: record; nil map: package in doubt
 	var pkgNames []string
@@ -555,9 +696,22 @@ func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 		recs[n] = p.readPackage(lfd, ix, n, byPkg[n])
 	}
 	for f, own := range owners {
+		if doubt[f] {
+			out[f] = PkgEntry{Owners: own, Size: -1, State: StateDatabase}
+			continue
+		}
 		out[f] = combine(own, f, recs)
 	}
 	return out, nil
+}
+
+func contains(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 // readPackage returns the records of the wanted paths in the package's
