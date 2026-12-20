@@ -416,6 +416,16 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 	}
 	o = r.t.slots.launch(ctx, r.t.h, pr, r.timeout, runFiles{Redact: set, OnStart: onStart}, o)
 	stage = stageAnswered
+	if o.Aborted {
+		// The member was found an administrator (memberFoundAdmin): this
+		// run's end is tied to that finding here, by its request id
+		// (chosen; not in the spec).
+		r.mu.Lock()
+		id := r.id
+		r.mu.Unlock()
+		r.t.log.Warn("a run was ended: the member is an administrator", "request_id", id, "slot", o.Slot,
+			"started", o.Started, "processes", o.Processes)
+	}
 	return r.t.answer(o)
 }
 

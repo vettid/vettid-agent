@@ -286,6 +286,10 @@ type EndResult struct {
 	// running, so its outputs were closed by the processes themselves.
 	// False when it held one, or could not be read.
 	JobEmpty bool
+	// Processes is how many processes the job held when the first End
+	// began, read with JobEmpty: the processes the end killed. -1 when
+	// the job could not be read.
+	Processes int
 }
 
 // ErrNotExited: Wait's time passed with the program still running.
@@ -343,6 +347,10 @@ func (r *Run) End() (EndResult, error) {
 	if !r.jobEnded && !r.emptyRead {
 		ids, err := jobProcesses(r.job)
 		r.result.JobEmpty = err == nil && len(ids) == 0
+		r.result.Processes = len(ids)
+		if err != nil {
+			r.result.Processes = -1
+		}
 		r.emptyRead = true
 	}
 	if !r.jobEnded {

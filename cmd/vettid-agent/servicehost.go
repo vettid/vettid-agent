@@ -877,7 +877,7 @@ func (h *serviceHost) status(rw io.ReadWriter, admin bool) {
 		out.exit(1)
 		return
 	}
-	writeStatusKeys(out, h.Dir, v, rec, time.Now(), h.KeyLine)
+	writeStatusView(out, h.Dir, v, rec, time.Now(), h.KeyLine, false)
 	clear(rec.Device)
 	clear(rec.Leash)
 	h.writeSlots(out, admin)

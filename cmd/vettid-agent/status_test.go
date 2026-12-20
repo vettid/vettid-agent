@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/protect"
 	"github.com/vettid/vettid-agent/internal/state"
@@ -134,5 +135,27 @@ func TestStatusDPAPINotices(t *testing.T) {
 	writeStatus(&out, "dir", &state.View{Protector: "tpm", CreatedAt: now}, rec, now)
 	if strings.Contains(out.String(), protect.TextDPAPIDomain) || asked != 1 {
 		t.Errorf("tpm:\n%s", out.String())
+	}
+}
+
+// Status says runs and proxies are off for the connector in the agent's
+// account only: the service's status (writeStatusView with runsOff
+// false) has its own lines for runs, which work there.
+func TestStatusRunsOffOnlyInAgentAccount(t *testing.T) {
+	rec := &pairing.Record{Phase: pairing.PhasePaired, Device: []byte(`{"name":"a","device_id":"d","vault_id":"v"}`)}
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	view := &state.View{Protector: "tpm", CreatedAt: now}
+	const lock = "Read without taking the state directory's lock"
+
+	var out bytes.Buffer
+	writeStatus(&out, "dir", view, rec, now)
+	if o := out.String(); !strings.Contains(o, mcp.TextRunsOff+"\n"+lock) {
+		t.Errorf("agent's account:\n%s", o)
+	}
+
+	out.Reset()
+	writeStatusView(&out, "dir", view, rec, now, "", false)
+	if o := out.String(); strings.Contains(o, "Runs and proxies are off") || !strings.Contains(o, "Paired: yes") || !strings.Contains(o, lock) {
+		t.Errorf("service:\n%s", o)
 	}
 }

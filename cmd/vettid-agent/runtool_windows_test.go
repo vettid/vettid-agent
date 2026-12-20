@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -1006,6 +1007,8 @@ func TestToolRunMemberAbortEndsRun(t *testing.T) {
 	a.answer = valueAnswer(a, "S3cret")
 	tr := newTestToolRuns(f, a)
 	tr.bg = bg
+	var logged bytes.Buffer
+	tr.log = slog.New(slog.NewTextHandler(&logged, nil))
 	got := make(chan *mcp.RunOutcome, 1)
 	go func() {
 		o, _ := tr.Run(memberCtx(), call("env", "TOKEN"))
@@ -1024,7 +1027,7 @@ func TestToolRunMemberAbortEndsRun(t *testing.T) {
 		t.Fatal("the member's abort did not reach the run")
 	}
 	f.mu.Lock()
-	f.launched = runOutcome{Started: true, Stopped: true, LinkRead: true, Output: []byte("ok")}
+	f.launched = runOutcome{Slot: 1, Started: true, Stopped: true, Aborted: true, Processes: 2, LinkRead: true, Output: []byte("ok")}
 	f.mu.Unlock()
 	gate <- struct{}{} // launch returns, as it does once its context ends
 	select {
@@ -1034,6 +1037,31 @@ func TestToolRunMemberAbortEndsRun(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the call did not end")
+	}
+	// The run's end is logged with its request id and the processes the
+	// end killed; never the value.
+	line := logged.String()
+	if !strings.Contains(line, `msg="a run was ended: the member is an administrator" request_id=`+testRunID+" slot=1 started=true processes=2") ||
+		strings.Contains(line, "S3cret") {
+		t.Errorf("log: %q", line)
+	}
+}
+
+// A run stopped by the service's stop, not the member's abort, logs no
+// administrator line.
+func TestToolRunServiceStopNotLoggedAsAdmin(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true,
+		launched: runOutcome{Slot: 1, Started: true, Stopped: true, Processes: 2, LinkRead: true}}
+	a := &fakeAsker{}
+	a.answer = valueAnswer(a, "S3cret")
+	tr := newTestToolRuns(f, a)
+	var logged bytes.Buffer
+	tr.log = slog.New(slog.NewTextHandler(&logged, nil))
+	if o, _ := tr.Run(memberCtx(), call("env", "TOKEN")); o != nil {
+		t.Fatalf("a stopped run answered %+v", o)
+	}
+	if strings.Contains(logged.String(), "administrator") {
+		t.Errorf("log: %q", logged.String())
 	}
 }
 

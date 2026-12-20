@@ -108,15 +108,21 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 }
 
 // writeStatus prints the view: identifiers and times only, never keys,
-// tokens or the state itself.
+// tokens or the state itself: the status of the connector that runs in
+// the agent's account.
 func writeStatus(w io.Writer, dir string, v *state.View, rec *pairing.Record, now time.Time) {
-	writeStatusKeys(w, dir, v, rec, now, "")
+	writeStatusView(w, dir, v, rec, now, "", true)
 }
 
-// writeStatusKeys is writeStatus with the line the service gives for keys
-// of a protector that has no place on the same computer's list: the
-// systemd credential's, which is sealed by the service's installer.
-func writeStatusKeys(w io.Writer, dir string, v *state.View, rec *pairing.Record, now time.Time, keyLine string) {
+// writeStatusView prints the view, as writeStatus does, for the
+// connector's service too (serviceHost.status), with the line it gives
+// for keys of a protector that has no place on the same computer's list:
+// the systemd credential's, which is sealed by the service's installer.
+// runsOff says runs and proxies are off (mcp.TextRunsOff): true for the
+// connector in the agent's account only. The service's status says
+// nothing of runs here: it adds its own lines for them (SlotLines), and
+// its runs are not off for being a service.
+func writeStatusView(w io.Writer, dir string, v *state.View, rec *pairing.Record, now time.Time, keyLine string, runsOff bool) {
 	var dev struct {
 		Name     string `json:"name"`
 		VaultID  string `json:"vault_id"`
@@ -160,9 +166,11 @@ func writeStatusKeys(w io.Writer, dir string, v *state.View, rec *pairing.Record
 			}
 		}
 	}
-	// Runs and proxies need the separate-account mode (AGENT-PLAN §2
-	// AG14, §11).
-	fmt.Fprintln(w, mcp.TextRunsOff)
+	if runsOff {
+		// Runs and proxies need the separate-account mode (AGENT-PLAN §2
+		// AG14, §11).
+		fmt.Fprintln(w, mcp.TextRunsOff)
+	}
 	fmt.Fprintln(w, "Read without taking the state directory's lock: if `vettid-agent mcp` runs for it, this is its last saved state.")
 }
 

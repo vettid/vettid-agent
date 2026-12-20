@@ -126,6 +126,14 @@ type runOutcome struct {
 	TimedOut bool
 	Stopped  bool
 	WaitErr  error
+	// Aborted: Stopped by the end of the run's own context (the member's
+	// run context, ended by abortMemberRuns when the member is found an
+	// administrator) while the service's run context still ran.
+	// Processes is how many processes the job held when the end killed
+	// it (runstart.EndResult.Processes; -1 not known, 0 for a run not
+	// launched).
+	Aborted   bool
+	Processes int
 	// LinkRead says the held working folder has been read after the job
 	// ended (Done's runstart.EndResult): until then BecameLink, Tag and
 	// LinkErr say nothing, and the folder is not known clean (a refusal
@@ -294,6 +302,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		unusable = ss.endChecked(pr.gen, slot, "")
 		_, derr := ss.done(pr.lease, nil, nil, unusable)
 		o.Stopped, o.Err = true, errors.Join(errors.New("the service is stopping"), derr)
+		o.Aborted = ctx.Err() != nil && ss.runCtx.Err() == nil
 		return o
 	}
 	// Both outputs are read at once, from the program's first byte
@@ -364,7 +373,9 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		go func() { readErr <- readOutput(r.Stderr) }()
 	}
 	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, r.Deadline))
+	o.Aborted = o.Stopped && ctx.Err() != nil && ss.runCtx.Err() == nil
 	res, derr := ss.done(pr.lease, r, nil, unusable)
+	o.Processes = res.Processes
 	if !o.Exited && res.Exited {
 		o.Exited, o.Exit = true, res.ExitCode
 	}
