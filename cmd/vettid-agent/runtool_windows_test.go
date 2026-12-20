@@ -789,9 +789,11 @@ const testMemberSID = "S-1-5-21-1000000001-1000000002-1000000003-1001"
 func memberCtx() context.Context { return withCaller(context.Background(), testMemberSID) }
 
 // TestToolRunOutlivesItsCall: a run whose value came within its call runs
-// under the service's context, not the call's: when the call ends while
-// the run goes on, the call answers pending (running) under the run's
-// request id, and the run's answer is kept for its caller.
+// under the member's run context, not the call's: when the call ends
+// while the run goes on, the call answers pending (running) under the
+// run's request id, and the run stays kept for its caller while it runs.
+// That answer reaches no one (the MCP server answers no ended call), so
+// at its end the run's answer is dropped.
 func TestToolRunOutlivesItsCall(t *testing.T) {
 	gate := make(chan struct{})
 	f := &fakeSlotOps{reserveOK: true, armOK: true, gate: gate,
@@ -830,13 +832,27 @@ func TestToolRunOutlivesItsCall(t *testing.T) {
 	if tr.Kept() != 1 {
 		t.Fatalf("kept %d, want 1", tr.Kept())
 	}
-	gate <- struct{}{} // the run ends
-	o, known, err := statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
-	if !known || err != nil || o == nil || o.Answer == nil || string(o.Answer.Stdout) != "ok" {
-		t.Fatalf("Status: %+v %v %v", o, known, err)
+	if o, known, err := tr.Status(memberCtx(), testRunID); !known || err != nil || o == nil || o.Pending == nil {
+		t.Fatalf("Status while it runs: %+v %v %v", o, known, err)
 	}
 	if _, known, _ := tr.Status(withCaller(context.Background(), "S-1-5-21-1000000001-1000000002-1000000003-1002"), testRunID); known {
 		t.Error("another caller read the run")
+	}
+	emptied := make(chan struct{}, 1)
+	tr.SetOnEmpty(func() { emptied <- struct{}{} })
+	gate <- struct{}{} // the run ends
+	// Its call ended unanswered, so no one knows its id: its answer is
+	// dropped at its end, not kept for leash.check_status.
+	select {
+	case <-emptied:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run's answer was kept after its end")
+	}
+	if n := tr.Kept(); n != 0 {
+		t.Fatalf("kept %d after the end of a run no one can ask for", n)
+	}
+	if _, known, _ := tr.Status(memberCtx(), testRunID); known {
+		t.Error("the run is still kept")
 	}
 }
 
@@ -857,5 +873,198 @@ func TestToolRunAnsweredInItsCall(t *testing.T) {
 	}
 	if _, known, _ := tr.Status(memberCtx(), testRunID); known {
 		t.Error("the run is still kept")
+	}
+}
+
+// keptDone is a run kept under testRunID whose answer has come, as
+// finish leaves it (expiry set), with its output buffers.
+func keptDone(t *testing.T, tr *toolRuns) (*referred, []byte) {
+	t.Helper()
+	out := []byte("secret-free output")
+	r := &referred{t: tr, caller: testMemberSID, starting: true, finished: make(chan struct{})}
+	if !tr.keep(testRunID, r, false) {
+		t.Fatal("not kept")
+	}
+	r.finish(&mcp.RunOutcome{Answer: &mcp.RunAnswer{Exited: true, Stdout: out}}, nil)
+	return r, out
+}
+
+// TestToolRunCallAnswerRule: one rule answers a call whose run startKept
+// started, whichever end came first. A run that has ended is answered,
+// the call's copy intact, and its kept copy dropped and zeroed, its
+// expiry stopped, onEmpty told. A run still going is answered pending
+// and stays kept; its answer is dropped at its end, as no one learns
+// its id.
+func TestToolRunCallAnswerRule(t *testing.T) {
+	t.Run("ended", func(t *testing.T) {
+		tr := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{})
+		emptied := 0
+		tr.SetOnEmpty(func() { emptied++ })
+		r, out := keptDone(t, tr)
+		o, err := tr.callAnswer(testRunID, r)
+		if err != nil || o == nil || o.Answer == nil || string(o.Answer.Stdout) != "secret-free output" {
+			t.Fatalf("the call's answer: %+v %v", o, err)
+		}
+		if tr.Kept() != 0 || emptied != 1 {
+			t.Fatalf("kept %d, onEmpty %d", tr.Kept(), emptied)
+		}
+		if !slices.Equal(out, make([]byte, len(out))) {
+			t.Errorf("the kept output was not zeroed: %q", out)
+		}
+		r.mu.Lock()
+		expiry, answer := r.expiry, r.answer
+		r.mu.Unlock()
+		if answer != nil {
+			t.Error("the kept answer stays")
+		}
+		if expiry == nil || expiry.Stop() {
+			t.Error("the expiry was not stopped")
+		}
+	})
+	t.Run("running", func(t *testing.T) {
+		tr := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{})
+		emptied := 0
+		tr.SetOnEmpty(func() { emptied++ })
+		r := &referred{t: tr, caller: testMemberSID, starting: true, finished: make(chan struct{})}
+		if !tr.keep(testRunID, r, false) {
+			t.Fatal("not kept")
+		}
+		o, err := tr.callAnswer(testRunID, r)
+		if err != nil || o == nil || o.Pending == nil || o.Pending.RequestID != testRunID {
+			t.Fatalf("the call's answer: %+v %v", o, err)
+		}
+		if tr.Kept() != 1 || emptied != 0 {
+			t.Fatalf("kept %d, onEmpty %d while it runs", tr.Kept(), emptied)
+		}
+		out := []byte("output")
+		r.finish(&mcp.RunOutcome{Answer: &mcp.RunAnswer{Exited: true, Stdout: out}}, nil)
+		if tr.Kept() != 0 || emptied != 1 {
+			t.Fatalf("kept %d, onEmpty %d after its end", tr.Kept(), emptied)
+		}
+		if !slices.Equal(out, make([]byte, len(out))) {
+			t.Errorf("the answer of a run no one can ask for was not zeroed: %q", out)
+		}
+		r.mu.Lock()
+		expiry := r.expiry
+		r.mu.Unlock()
+		if expiry != nil {
+			t.Error("an expiry was set for a dropped run")
+		}
+	})
+}
+
+// TestToolRunExpiryAfterDrop: an expiry set after the run was dropped
+// (its end racing its call's) is stopped at once.
+func TestToolRunExpiryAfterDrop(t *testing.T) {
+	tr := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{})
+	r := &referred{t: tr, caller: testMemberSID}
+	tr.keep(testRunID, r, false)
+	tr.drop(testRunID, r)
+	if !tr.expireLater(r) {
+		t.Fatal("expireLater refused on an open link")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.expiry != nil {
+		t.Error("an expiry was kept for a dropped run")
+	}
+}
+
+// TestToolRunKeepRefusedWipesValue: a value that came within its call on
+// a link that has closed starts nothing, and is zeroed.
+func TestToolRunKeepRefusedWipesValue(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true}
+	a := &fakeAsker{}
+	tr := newTestToolRuns(f, a)
+	tr.Close()
+	v := []byte("S3cret")
+	res := &request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: v}}
+	r := &referred{t: tr, caller: testMemberSID}
+	if _, err := tr.startKept(memberCtx(), testRunID, r, res); !errors.Is(err, request.ErrStopped) {
+		t.Fatalf("startKept on a closed link: %v", err)
+	}
+	if !slices.Equal(v, make([]byte, len(v))) {
+		t.Errorf("the value was not zeroed: %q", v)
+	}
+	if slices.Contains(f.seen(), "arm") {
+		t.Error("a run was armed")
+	}
+}
+
+// TestToolRunMemberAbortEndsRun: a run in flight is launched under the
+// member's run context; when that ends (the member found to be an
+// administrator), launch is told, and the run ends, stopped, with its
+// output not shown. Its call's end alone does not end it
+// (TestToolRunOutlivesItsCall).
+func TestToolRunMemberAbortEndsRun(t *testing.T) {
+	bg, abort := context.WithCancel(context.Background())
+	defer abort()
+	gate := make(chan struct{})
+	f := &fakeSlotOps{reserveOK: true, armOK: true, gate: gate,
+		launched: runOutcome{Started: true, Exited: true, LinkRead: true, Output: []byte("ok")}}
+	a := &fakeAsker{}
+	a.answer = valueAnswer(a, "S3cret")
+	tr := newTestToolRuns(f, a)
+	tr.bg = bg
+	got := make(chan *mcp.RunOutcome, 1)
+	go func() {
+		o, _ := tr.Run(memberCtx(), call("env", "TOKEN"))
+		got <- o
+	}()
+	gate <- struct{}{} // the start is confirmed
+	waitCalls(t, f, []string{`reserve C:\tools\git.exe`, "arm", "launch 30s"})
+	f.mu.Lock()
+	lctx := f.launchCtx
+	f.mu.Unlock()
+	if lctx.Err() != nil {
+		t.Fatal("the run's context ended early")
+	}
+	abort()
+	if lctx.Err() == nil {
+		t.Fatal("the member's abort did not reach the run")
+	}
+	f.mu.Lock()
+	f.launched = runOutcome{Started: true, Stopped: true, LinkRead: true, Output: []byte("ok")}
+	f.mu.Unlock()
+	gate <- struct{}{} // launch returns, as it does once its context ends
+	select {
+	case o := <-got:
+		if o != nil {
+			t.Fatalf("a stopped run answered %+v", o)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call did not end")
+	}
+}
+
+// TestMemberRunCtx: the member's run context ends with abortMemberRuns,
+// and runs asked for after get a new one; the service's run context
+// stays. A link's runs are started under it (newToolRuns).
+func TestMemberRunCtx(t *testing.T) {
+	ss := &serviceSlots{}
+	ss.runCtx, ss.runCancel = context.WithCancel(context.Background())
+	defer ss.runCancel()
+	first := ss.memberRunCtx()
+	if ss.memberRunCtx() != first {
+		t.Fatal("a second context before any abort")
+	}
+	tr := newToolRuns(ss, toolHolder{}, &fakeAsker{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if tr.bg != first {
+		t.Fatal("a link's runs are not under the member's run context")
+	}
+	ss.abortMemberRuns()
+	if first.Err() == nil {
+		t.Fatal("the abort did not end the member's runs")
+	}
+	if ss.runCtx.Err() != nil {
+		t.Fatal("the abort ended the service's run context")
+	}
+	next := ss.memberRunCtx()
+	if next == first || next.Err() != nil {
+		t.Fatal("no new context after the abort")
+	}
+	ss.runCancel()
+	if next.Err() == nil {
+		t.Fatal("the member's context outlived the service's stop")
 	}
 }

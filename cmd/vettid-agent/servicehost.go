@@ -158,6 +158,14 @@ type serviceHost struct {
 	// is claimed, so a result that came between the channel's admission
 	// and the session is not missed (§11.3).
 	MemberAdmin func() bool
+	// MemberAdminSeen, if set, is told each time the channel refuses the
+	// member because its token holds Administrators (Windows:
+	// adminRefusals): Serve then runs memberFoundAdmin.
+	MemberAdminSeen <-chan struct{}
+	// AbortRuns, if set, ends every run of the member's in flight, its
+	// process tree ended and its slot cleaned up (Windows:
+	// serviceSlots.abortMemberRuns).
+	AbortRuns func()
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
 	// KeyLine is what status says of the keys where the protector's name
@@ -401,6 +409,8 @@ func (h *serviceHost) Serve(ctx context.Context, accept func(context.Context) (*
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
+		case <-h.MemberAdminSeen:
+			h.memberFoundAdmin()
 		case <-h.idle:
 			if h.Held() == 0 {
 				t.Reset(idleStop)
@@ -430,9 +440,7 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		defer end()
 		done := make(chan struct{})
 		if h.MemberAdmin != nil && h.MemberAdmin() {
-			// No run of the member's goes on, nor is kept, once the member
-			// is found to be an administrator (chosen; not in the spec).
-			h.dropCurrentLink()
+			h.memberFoundAdmin()
 			_ = c.refuse(channel.ErrMemberIsAdmin)
 			return
 		}
@@ -445,7 +453,7 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		// read and the claim is seen here, or its end reaches this session.
 		if h.MemberAdmin != nil && h.MemberAdmin() {
 			h.releaseSession(done)
-			h.dropCurrentLink()
+			h.memberFoundAdmin()
 			_ = c.refuse(channel.ErrMemberIsAdmin)
 			return
 		}
@@ -731,6 +739,20 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 		}
 	}()
 	return hl, nil
+}
+
+// memberFoundAdmin is what the host does once the member is found to be
+// an administrator (chosen; not in the spec): the stub's open session
+// ends, every run of the member's in flight is ended (its process tree
+// ended, its slot cleaned up, its output not shown), and the kept link
+// closes, its waiting runs given back and its kept answers zeroed. A
+// stub that only leaves lets its runs go on.
+func (h *serviceHost) memberFoundAdmin() {
+	h.endMCP()
+	if h.AbortRuns != nil {
+		h.AbortRuns()
+	}
+	h.dropCurrentLink()
 }
 
 // dropCurrentLink closes the vault link the host keeps, if any, whatever
