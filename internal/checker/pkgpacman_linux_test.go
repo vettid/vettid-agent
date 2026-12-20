@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // fakeArch is a system under a temp root with a pacman local database:
@@ -1173,21 +1175,45 @@ func TestPacmanEntryVanishingDuringTheScan(t *testing.T) {
 	a.install("baz", "/usr/lib/z", "Z")
 	a.extraLocal["foo-3.0-1"] = descFiles("foo", "3.0-1")
 	a.extraLocal["zzz-1-1"] = descFiles("zzz", "1-1")
-	c := a.checker()
+	p := a.pacman()
+	if err := p.prepare(); err != nil {
+		t.Fatal(err)
+	}
 	root := filepath.Join(a.fs.root, a.dbRel, "local")
-	seen := map[string]int{}
-	c.Backends[0].(*Pacman).scanHook = func(n string) {
-		seen[n]++
-		// the first scan is the manager's question; the entries go in the second
-		if seen[n] == 2 && (n == "foo-3.0-1" || n == "zzz-1-1") {
+	p.scanHook = func(n string) {
+		if n == "foo-3.0-1" || n == "zzz-1-1" {
 			os.RemoveAll(filepath.Join(root, n))
 		}
 	}
-	_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}, {Path: "/usr/lib/fb"}, {Path: "/usr/lib/z"}})
+	lfd, err := p.chain("var", "lib", "pacman", "local").Open()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK || got[2].Status != PkgOK {
-		t.Fatalf("%+v", got)
+	defer unix.Close(lfd)
+	ix, err := p.readLocal(lfd, map[string]bool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ix.find("foo", "1.0-1"); ok {
+		t.Error("foo: the vanished entry might have been its own")
+	}
+	for _, n := range []string{"foo-bar", "baz"} {
+		if _, ok := ix.find(n, "1.0-1"); !ok {
+			t.Errorf("%s", n)
+		}
+	}
+	// and the whole check says the database changed
+	b := newFakeArch(t)
+	b.install("foo", "/usr/lib/f", "F")
+	b.extraLocal["foo-3.0-1"] = descFiles("foo", "3.0-1")
+	c := b.checker()
+	c.Backends[0].(*Pacman).scanHook = func(n string) {
+		if n == "foo-3.0-1" {
+			time.Sleep(30 * time.Millisecond)
+			os.RemoveAll(filepath.Join(b.fs.root, b.dbRel, "local", n))
+		}
+	}
+	if _, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}}); !errors.Is(err, ErrPkgLocked) {
+		t.Fatalf("%v", err)
 	}
 }

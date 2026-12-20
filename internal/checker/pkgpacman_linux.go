@@ -484,7 +484,7 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 	}
 	names, err := f.Readdirnames(limit + 1)
 	f.Close()
-	if err != nil || len(names) > limit {
+	if err != nil && err != io.EOF || len(names) > limit { // an empty folder is io.EOF
 		return nil, errUnread
 	}
 	sort.Strings(names)

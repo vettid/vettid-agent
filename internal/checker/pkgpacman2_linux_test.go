@@ -410,9 +410,24 @@ func TestPacmanRunnerOverflowWithAFailingExit(t *testing.T) {
 		t.Fatalf("%v %v", m, err)
 	}
 	// stderr too
-	script("pacman", "echo \"error: No package owns $2\" >&2\nhead -c 3000000 /dev/zero | tr '\\0' a >&2\nexit 1\n")
+	// just past the bound, so the program is done writing when the reader gives up
+	script("pacman", "echo \"error: No package owns $2\" >&2\nhead -c 1048600 /dev/zero | tr '\\0' a >&2\nexit 1\n")
 	p = &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
-	if m, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+	m, err := p.Lookup([]string{"/usr/lib/x"})
+	if err == nil || errors.Is(err, ErrPkgNone) {
 		t.Fatalf("stderr: %v %v", m, err)
+	}
+}
+
+// A local database with no entry at all (not even the version file) is empty,
+// not unreadable.
+func TestPacmanEmptyLocalFolder(t *testing.T) {
+	a := newFakeArch(t)
+	p := a.pacman()
+	os.Remove(filepath.Join(a.fs.root, a.dbRel, "local/ALPM_DB_VERSION"))
+	a.fs.write("/usr/lib/x", "x")
+	m, err := p.Lookup([]string{"/usr/lib/x"})
+	if err != nil || len(m) != 0 {
+		t.Fatalf("%v %v", m, err)
 	}
 }
