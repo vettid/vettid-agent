@@ -323,6 +323,7 @@ type Result struct {
 	Item    *Item
 	Use     *Use
 	Run     *RunValue
+	Proxy   *ProxyValue
 }
 
 // Wipe zeroes the item's values and notes and the HMAC. The caller that
@@ -344,6 +345,13 @@ func (r *Result) Wipe() {
 		// The whole buffer, not only the value: it was allocated for the
 		// most the value could take (decodeValue).
 		clear(r.Run.Value[:cap(r.Run.Value)])
+	}
+	if r.Proxy != nil {
+		// The whole buffers, as for a run's value (decodeValue,
+		// decodeShort).
+		clear(r.Proxy.Value[:cap(r.Proxy.Value)])
+		clear(r.Proxy.Header[:cap(r.Proxy.Header)])
+		clear(r.Proxy.Prefix[:cap(r.Proxy.Prefix)])
 	}
 }
 
@@ -382,6 +390,7 @@ type entry struct {
 	op       string
 	itemID   string
 	fieldID  string
+	host     string // item.proxy's
 	fields   []string
 	body     json.RawMessage
 	sentWith pairing.Access
@@ -669,11 +678,11 @@ func (c *Client) unreachableIn(e *entry) *Error {
 // longer Waiting, with TextApprovalPassed: the vault may still run it
 // and answer under the same id. An id that is not known, whose
 // result was already returned or dropped, gives ErrExpired; so does a
-// run's with RunsApart.
+// run's or a proxy's with RunsApart.
 func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error) {
 	c.mu.Lock()
 	e := c.entries[requestID]
-	if e == nil || !e.handed || (c.o.RunsApart && e.op == OpRun) {
+	if e == nil || !e.handed || (c.o.RunsApart && handsOn(e.op)) {
 		c.mu.Unlock()
 		return nil, ErrExpired
 	}
@@ -722,8 +731,11 @@ func pendingLocked(e *entry) *Outcome {
 	case e.waiting:
 		o.Text = TextWaiting
 	}
-	if e.op == OpRun {
+	switch e.op {
+	case OpRun:
 		o.Text = TextRunPending
+	case OpProxy:
+		o.Text = TextProxyPending
 	}
 	return o
 }
@@ -1209,33 +1221,37 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		}
 	}()
 	clear(e.body)
-	if e.handed && e.op == OpRun && e.late != nil && res != nil && (c.closed || c.life.Err() != nil) {
+	// A run's or a proxy's (handsOn): what the connector starts with its
+	// value, once its tool call has returned.
+	notStarted, late, handedOn := lateErrors(e.op)
+	if e.handed && handsOn(e.op) && e.late != nil && res != nil && (c.closed || c.life.Err() != nil) {
 		// The client is closing: its session has ended, so the run never
-		// starts. The value is zeroed now, and the run told ErrStopped.
+		// starts (the proxy never opens). The value is zeroed now, and
+		// the run told ErrStopped.
 		res.Wipe()
 		res, err = nil, ErrStopped
-		c.log.Warn("agent.request: a run's value came as its session ended and was not used", "id", e.id)
+		c.log.Warn("agent.request: a value came as its session ended and was not used", "op", e.op, "id", e.id)
 	}
-	if e.handed && e.op == OpRun && e.late != nil {
+	if e.handed && handsOn(e.op) && e.late != nil {
 		// The run that asked takes its outcome, value and all, after the
 		// lock; Status keeps only ErrRunHandedOn (the run's own answers
-		// are its to give).
+		// are its to give). Likewise a proxy.
 		late, id, r, er := e.late, e.id, res, err
 		hand = func() { late(id, r, er) }
-		res, err = nil, ErrRunHandedOn
-		c.log.Info("agent.request: a run's late outcome was handed to its run", "id", e.id, "value", r != nil)
+		res, err = nil, handedOn
+		c.log.Info("agent.request: a late outcome was handed to its run or proxy", "op", e.op, "id", e.id, "value", r != nil)
 	}
-	if e.handed && e.op == OpRun && res != nil {
-		// A run's value that arrives once its tool call returned (pending,
-		// or vault_unreachable with the id) has no run to go to: zeroed
-		// now, never kept for Status. The text says the phone approved it
-		// only when the vault referred it (approval.waiting).
+	if e.handed && handsOn(e.op) && res != nil {
+		// A value that arrives once its tool call returned (pending, or
+		// vault_unreachable with the id) has no run or proxy to go to:
+		// zeroed now, never kept for Status. The text says the phone
+		// approved it only when the vault referred it (approval.waiting).
 		res.Wipe()
-		res, err = nil, ErrRunLate
+		res, err = nil, late
 		if e.waiting {
-			err = ErrRunNotStarted
+			err = notStarted
 		}
-		c.log.Warn("agent.request: a run whose value came after its tool call ended was not started", "id", e.id, "referred", e.waiting)
+		c.log.Warn("agent.request: a value that came after its tool call ended was not used", "op", e.op, "id", e.id, "referred", e.waiting)
 	}
 	e.done, e.res, e.err = true, res, err
 	if finishHook != nil {

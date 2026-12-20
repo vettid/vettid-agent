@@ -108,6 +108,8 @@ func parse(e *entry, body json.RawMessage) (*Result, error) {
 		return &Result{Op: OpUse, Use: &Use{ItemID: b.ItemID, FieldID: b.FieldID, Action: b.Action, Result: mac}}, nil
 	case OpRun:
 		return parseRun(e, body)
+	case OpProxy:
+		return parseProxy(e, body)
 	}
 	return nil, errParse
 }

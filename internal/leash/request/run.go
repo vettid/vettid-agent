@@ -239,7 +239,7 @@ type RunValue struct {
 // decoded straight from the body into one buffer of its own: no other
 // copy of it is made.
 func parseRun(e *entry, body json.RawMessage) (*Result, error) {
-	raw, n, ok := valueMember(body)
+	raw, n, ok := member(body, "value")
 	if !ok || n > 1 {
 		return nil, errParse
 	}
@@ -261,11 +261,11 @@ func parseRun(e *entry, body json.RawMessage) (*Result, error) {
 	return &Result{Op: OpRun, Run: &RunValue{ItemID: b.ItemID, FieldID: b.FieldID, Value: v}}, nil
 }
 
-// valueMember finds the members of the JSON object body named "value"
-// in any case (encoding/json's match), without copying them: it returns
-// the last one's raw text, a part of body, and how many there are. It
-// reports false if body is not a JSON object.
-func valueMember(body []byte) (raw []byte, n int, ok bool) {
+// member finds the members of the JSON object body named name (a short
+// lower-case name) in any case (encoding/json's match), without copying
+// them: it returns the last one's raw text, a part of body, and how many
+// there are. It reports false if body is not a JSON object.
+func member(body []byte, name string) (raw []byte, n int, ok bool) {
 	if !json.Valid(body) {
 		return nil, 0, false
 	}
@@ -286,7 +286,7 @@ func valueMember(body []byte) (raw []byte, n int, ok bool) {
 		i = skipSpace(s, end)
 		i = skipSpace(s, i+1) // the colon
 		vEnd := valueEnd(s, i)
-		if keyOK && bytes.EqualFold(key, []byte("value")) {
+		if keyOK && bytes.EqualFold(key, []byte(name)) {
 			raw, n = s[i:vEnd], n+1
 		}
 		i = skipSpace(s, vEnd)
