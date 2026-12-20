@@ -689,3 +689,52 @@ func TestPacmanDescThatDisagreesWithItsFolder(t *testing.T) {
 		})
 	}
 }
+
+// A package with no files has a zero-byte files list (pacman writes it so):
+// it lists nothing and is accepted. A zero-byte desc is refused.
+func TestPacmanZeroByteFilesIsAcceptedAndZeroByteDescIsNot(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("foo", "/usr/lib/f", "F")
+	a.extraLocal["base-3-3"] = map[string]string{"desc": "%NAME%\nbase\n\n%VERSION%\n3-3\n\n", "files": ""}
+	p := a.pacman()
+	if b, err := os.ReadFile(filepath.Join(a.fs.root, a.dbRel, "local/base-3-3/files")); err != nil || len(b) != 0 {
+		t.Fatalf("the fixture is not zero bytes: %q %v", b, err)
+	}
+	lfd, err := p.chain("var", "lib", "pacman", "local").Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(lfd)
+	ix, err := p.readLocal(lfd, map[string]bool{"/usr/lib/f": true})
+	if err != nil || ix.filesBad != "" {
+		t.Fatalf("a zero-byte files list was refused: %q %v", ix.filesBad, err)
+	}
+	if len(ix.byName["base"]) != 1 || len(ix.bad) != 0 {
+		t.Fatalf("%v %v", ix.byName["base"], ix.bad)
+	}
+	// and a check over the whole database passes
+	if got := a.one("/usr/lib/f"); got.Status != PkgOK {
+		t.Fatalf("%+v", got)
+	}
+	// a zero-byte desc: the entry has no name, its (empty) files list counts nothing
+	b := newFakeArch(t)
+	b.install("foo", "/usr/lib/f", "F")
+	b.extraLocal["base-3-3"] = map[string]string{"desc": "", "files": ""}
+	p = b.pacman()
+	lfd2, err := p.chain("var", "lib", "pacman", "local").Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(lfd2)
+	ix, err = p.readLocal(lfd2, map[string]bool{"/usr/lib/f": true})
+	if err != nil || ix.filesBad != "" || len(ix.byName["base"]) != 0 || len(ix.bad) != 1 {
+		t.Fatalf("%q %v %v %v", ix.filesBad, err, ix.byName, ix.bad)
+	}
+	// reasons name no content
+	for in, want := range map[string]string{"": "empty", "ab": "no final newline", "a\x00b\n": "byte 0x00 at offset 1 (line 1)",
+		"x\ny\xc3\n": "byte 0xc3 at offset 3 (line 2)", strings.Repeat("a", 1023) + "\n": "line 1 is 1023 bytes", "\n": ""} {
+		if got := plainEntryReason([]byte(in)); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}

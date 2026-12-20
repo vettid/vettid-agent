@@ -420,25 +420,41 @@ const maxPacmanEntryLine = 1022
 // all: only printable ASCII (0x20 to 0x7E), the line feed and the tab that
 // %BACKUP% lines hold (parseFiles refuses a tab in a path), no NUL or CR,
 // no line over maxPacmanEntryLine bytes, and a final line feed. Anything else
-// is refused, not read the way libalpm would (chosen; not in the spec).
-func plainEntryFile(b []byte) bool {
-	if len(b) == 0 || b[len(b)-1] != '\n' {
-		return false
+// is refused, not read the way libalpm would (chosen; not in the spec). The
+// one exception is not here: a zero-byte files list is what pacman writes for
+// a package with no files, and readLocal accepts it; a zero-byte desc is
+// refused.
+func plainEntryFile(b []byte) bool { return plainEntryReason(b) == "" }
+
+// plainEntryReason says why plainEntryFile refuses b ("" when it accepts): the
+// first offending byte's value and place, or the length of the first long
+// line. It names no content.
+func plainEntryReason(b []byte) string {
+	if len(b) == 0 {
+		return "empty"
 	}
-	line := 0
-	for _, c := range b {
+	line, start, lineNo := 0, 0, 1
+	for i, c := range b {
 		if c == '\n' {
-			line = 0
+			line, start = 0, i+1
+			lineNo++
 			continue
 		}
 		if (c < 0x20 || c > 0x7e) && c != '\t' { // a tab is %BACKUP%'s separator
-			return false
+			return fmt.Sprintf("byte 0x%02x at offset %d (line %d)", c, i, lineNo)
 		}
 		if line++; line > maxPacmanEntryLine {
-			return false
+			end := bytes.IndexByte(b[start:], '\n')
+			if end < 0 {
+				end = len(b) - start
+			}
+			return fmt.Sprintf("line %d is %d bytes", lineNo, end)
 		}
 	}
-	return true
+	if b[len(b)-1] != '\n' {
+		return "no final newline"
+	}
+	return ""
 }
 
 // maxPacmanFiles is the most bytes of one files list (chosen; not in the
@@ -588,7 +604,7 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 		}
 		unix.Close(efd)
 		if pacmanAllowlist {
-			if ferr == nil && !plainEntryFile(fb) {
+			if ferr == nil && len(fb) != 0 && !plainEntryFile(fb) { // zero bytes: a package with no files
 				ferr = errUnread
 			}
 			if derr == nil && !plainEntryFile(b) {

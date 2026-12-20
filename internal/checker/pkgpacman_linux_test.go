@@ -160,7 +160,7 @@ func (a *fakeArch) installDir(name, p string) {
 
 // descFiles is an entry of the local database for a package with no files.
 func descFiles(name, ver string) map[string]string {
-	return map[string]string{"desc": "%NAME%\n" + name + "\n\n%VERSION%\n" + ver + "\n\n", "files": "%FILES%\n\n"}
+	return map[string]string{"desc": "%NAME%\n" + name + "\n\n%VERSION%\n" + ver + "\n\n", "files": ""} // pacman writes a zero-byte files list for a package with no files
 }
 
 func (a *fakeArch) installLink(name, p, target string) {
@@ -192,6 +192,9 @@ func (a *fakeArch) flush() {
 		files := "%FILES%\n" + strings.Join(p.files, "\n") + "\n\n"
 		if p.backup != "" {
 			files += "%BACKUP%\n" + p.backup + "\n\n"
+		}
+		if len(p.files) == 0 && p.backup == "" {
+			files = "" // pacman writes a zero-byte files list for a package with no files
 		}
 		put(a.t, filepath.Join(a.fs.root, dir, "files"), files)
 		switch {
