@@ -49,12 +49,48 @@ func TestPkgMd5sumsPaths(t *testing.T) {
 	if got := one(f, "/usr/libexec/a"); got.Status != PkgChanged { // the sum is 000..., so a change, but read
 		t.Fatalf("./ prefix: %+v", got)
 	}
-	for _, bad := range []string{"usr/../etc/x", "/usr/libexec/a", "usr//libexec/a", "usr/libexec/a/", "../x", "."} {
+	// a leading "/" is taken off too, as dpkg does
+	f.sums["p"] = []string{sum("/usr/libexec/a")}
+	f.flush()
+	if got := one(f, "/usr/libexec/a"); got.Status != PkgChanged {
+		t.Fatalf("/ prefix: %+v", got)
+	}
+	// anything else that isn't clean makes that package's paths a doubt, and
+	// nothing else
+	for _, bad := range []string{"usr/../etc/x", "//usr/libexec/a", "usr//libexec/a", "usr/libexec/a/", "../x", ".", "./", "./../x"} {
 		f.sums["p"] = []string{sum(bad)}
 		f.flush()
+		if got := one(f, "/usr/libexec/a"); got.Status != PkgStatus(StateDatabase) {
+			t.Errorf("%q was read: %+v", bad, got)
+		}
+	}
+}
+
+// One package's odd md5sums file fails that package's paths and no others.
+func TestPkgOddMd5sumsIsScopedToItsPackage(t *testing.T) {
+	cases := map[string]func(f *fakeSys){
+		"not in the format": func(f *fakeSys) { put(t, filepath.Join(f.root, "var/lib/dpkg/info/bad.md5sums"), "garbage\n") },
+		"another mode":      func(f *fakeSys) { os.Chmod(filepath.Join(f.root, "var/lib/dpkg/info/bad.md5sums"), 0o666) },
+		"a folder": func(f *fakeSys) {
+			os.Remove(filepath.Join(f.root, "var/lib/dpkg/info/bad.md5sums"))
+			os.Mkdir(filepath.Join(f.root, "var/lib/dpkg/info/bad.md5sums"), 0o755)
+		},
+	}
+	for name, mutate := range cases {
+		f := newFakeSys(t)
+		f.install("bad", "/usr/libexec/b", "bb")
+		f.install("good", "/usr/libexec/g", "gg")
+		f.install("polkit", actionsDir+"/ok.policy", policyXML("ok.act", "no", "no", "yes"))
+		f.install("bad", actionsDir+"/bad.policy", policyXML("bad.act", "no", "no", "yes"))
 		c := f.checker()
-		if _, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/libexec/a"}}); err == nil {
-			t.Errorf("%q was read", bad)
+		mutate(f)
+		_, files, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/libexec/b"}, {Path: "/usr/libexec/g"}})
+		if err != nil || files[0].Status != PkgStatus(StateDatabase) || files[0].Records != nil || files[1].Status != PkgOK {
+			t.Errorf("%s: %v %+v", name, err, files)
+		}
+		p := c.PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
+		if !slicesHas(p.NotChecked, "pkg_database:bad.policy") || len(p.Files) != 1 || p.Files[0].Path != actionsDir+"/ok.policy" {
+			t.Errorf("%s: %+v", name, p)
 		}
 	}
 }
@@ -112,8 +148,21 @@ func TestPkgUpdatesFolderNotEmpty(t *testing.T) {
 	if p := c.PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background()); slicesHas(p.NotChecked, CodePkgUpdates) || len(p.Files) != 1 {
 		t.Fatalf("empty: %+v", p)
 	}
-	put(t, filepath.Join(f.root, "var/lib/dpkg/updates/0001"), "x")
+	// names that aren't digits alone are ignored, as dpkg ignores them
+	put(t, filepath.Join(f.root, "var/lib/dpkg/updates/tmp.i"), "x")
+	put(t, filepath.Join(f.root, "var/lib/dpkg/updates/00a1"), "x")
+	if p := c.PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background()); slicesHas(p.NotChecked, CodePkgUpdates) || len(p.Files) != 1 {
+		t.Fatalf("other names: %+v", p)
+	}
+	// a digits-only name that isn't a regular file is a doubt
+	f.mkdir("var/lib/dpkg/updates/0002")
 	p := c.PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
+	if !slicesHas(p.NotChecked, CodePkgDatabase) || slicesHas(p.NotChecked, CodePkgUpdates) || len(p.Files) != 0 {
+		t.Fatalf("a folder: %+v", p)
+	}
+	os.Remove(filepath.Join(f.root, "var/lib/dpkg/updates/0002"))
+	put(t, filepath.Join(f.root, "var/lib/dpkg/updates/0001"), "x")
+	p = c.PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
 	if !slicesHas(p.NotChecked, CodePkgUpdates) || len(p.Files) != 0 {
 		t.Fatalf("%+v", p)
 	}
@@ -230,4 +279,49 @@ func TestPkgDigestFileRefusesALinkAndANonFile(t *testing.T) {
 		t.Error("digested a folder")
 	}
 	_ = time.Second
+}
+
+// The lock is held, and the clock fails on the second reading: an error,
+// never free.
+func TestPkgClockFailsWhileTheLockIsHeld(t *testing.T) {
+	f := newFakeSys(t)
+	holdLock(t, f)
+	d := f.dpkg()
+	calls := 0
+	d.Now = func() (int64, error) {
+		calls++
+		if calls >= 2 {
+			return 0, errors.New("no clock")
+		}
+		return Boottime()
+	}
+	d.LockWait = time.Hour
+	if err := d.WaitLock(context.Background()); err == nil {
+		t.Fatal("a held lock with a clock that failed was free")
+	}
+	if calls < 2 {
+		t.Fatal("the second reading was not made")
+	}
+}
+
+// A control byte in a path or a link's target can't be held by admin.json: a
+// doubt, never recorded.
+func TestPkgControlBytesInAPathOrATarget(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("p", "/usr/libexec/ctl\x01name", "x")
+	if got := one(f, "/usr/libexec/ctl\x01name"); got.Status != PkgUnreadable || got.Records != nil {
+		t.Errorf("path: %+v", got)
+	}
+	f.install("p", "/usr/real/x", "x")
+	f.link("/usr/libexec/l", "../real/x\x02")
+	os.Rename(filepath.Join(f.root, "usr/real/x"), filepath.Join(f.root, "usr/real/x\x02"))
+	f.install("p", "/usr/real/x\x02", "x")
+	f.own("p", "/usr/libexec/l", "", false)
+	if got := one(f, "/usr/libexec/l"); got.Status != PkgUnreadable || got.Records != nil {
+		t.Errorf("target: %+v", got)
+	}
+	// an unknown state is unreadable, never a status of its own
+	if stateStatus("half_installed") != "half_installed" || stateStatus("bogus") != PkgUnreadable || stateStatus("ok") != PkgUnreadable {
+		t.Error("stateStatus")
+	}
 }

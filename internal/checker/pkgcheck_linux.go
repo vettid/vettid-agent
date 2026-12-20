@@ -91,6 +91,33 @@ const (
 	PkgLoop       PkgStatus = "loop"       // more links than the limit
 )
 
+// The statuses a package's state can give, spelled out (no state word of the
+// database becomes a status by conversion): the states of dpkg's Status
+// field, with "-" as "_", "want_<want>_<flag>" for an installed package not
+// wanted installed or held, "no_status", "diverted" and "database".
+var stateStatuses = func() map[string]PkgStatus {
+	m := map[string]PkgStatus{}
+	for _, st := range []string{"not_installed", "config_files", "half_installed", "unpacked", "half_configured",
+		"triggers_awaited", "triggers_pending", "no_status", StateDiverted, StateDatabase} {
+		m[st] = PkgStatus(st) // the keys are the constants above, not input
+	}
+	for _, w := range []string{"unknown", "install", "hold", "deinstall", "purge"} {
+		for _, fl := range []string{"ok", "reinstreq"} {
+			m["want_"+w+"_"+fl] = PkgStatus("want_" + w + "_" + fl)
+		}
+	}
+	return m
+}()
+
+// stateStatus maps a state to its status; a state it doesn't know is
+// unreadable (fail closed), never a status of its own.
+func stateStatus(state string) PkgStatus {
+	if s, ok := stateStatuses[state]; ok {
+		return s
+	}
+	return PkgUnreadable
+}
+
 // PkgKind says why a path is checked.
 type PkgKind int
 
@@ -409,7 +436,7 @@ func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, st
 		}
 		switch {
 		case e.State != "":
-			worse(PkgStatus(e.State))
+			worse(stateStatus(e.State))
 		case len(e.Owners) == 0:
 			worse(PkgUnowned)
 		case e.Target != nil && *e.Target != s.target:
@@ -438,7 +465,7 @@ func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, st
 	}
 	switch {
 	case e.State != "":
-		worse(PkgStatus(e.State))
+		worse(stateStatus(e.State))
 	case len(e.Owners) == 0:
 		worse(PkgUnowned)
 	case len(e.Owners) > 1:

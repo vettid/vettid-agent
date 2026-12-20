@@ -524,11 +524,9 @@ func TestPkgLockFileAbsentOrFree(t *testing.T) {
 
 func TestPkgDatabaseCannotBeRead(t *testing.T) {
 	cases := map[string]func(f *fakeSys){
-		"a list of another mode":    func(f *fakeSys) { os.Chmod(filepath.Join(f.root, "var/lib/dpkg/info/gnome.list"), 0o600) },
-		"a folder in its place":     func(f *fakeSys) { os.Mkdir(filepath.Join(f.root, "var/lib/dpkg/info/zz.list"), 0o755) },
-		"a list that is a link":     func(f *fakeSys) { os.Symlink("gnome.list", filepath.Join(f.root, "var/lib/dpkg/info/zz.list")) },
-		"a md5sums not in format":   func(f *fakeSys) { put(t, filepath.Join(f.root, "var/lib/dpkg/info/gnome.md5sums"), "garbage\n") },
-		"a md5sums of another mode": func(f *fakeSys) { os.Chmod(filepath.Join(f.root, "var/lib/dpkg/info/gnome.md5sums"), 0o666) },
+		"a list of another mode": func(f *fakeSys) { os.Chmod(filepath.Join(f.root, "var/lib/dpkg/info/gnome.list"), 0o600) },
+		"a folder in its place":  func(f *fakeSys) { os.Mkdir(filepath.Join(f.root, "var/lib/dpkg/info/zz.list"), 0o755) },
+		"a list that is a link":  func(f *fakeSys) { os.Symlink("gnome.list", filepath.Join(f.root, "var/lib/dpkg/info/zz.list")) },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

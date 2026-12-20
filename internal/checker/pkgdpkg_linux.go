@@ -22,7 +22,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"sort"
@@ -246,11 +245,21 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 	}
 	out := map[string]PkgEntry{}
 	sums := map[string]map[string]string{} // package: path: md5, ambiguousSum for an ambiguous one
+	// A package whose md5sums can't be read, or is not in the format, makes
+	// every path it owns StateDatabase ("pkg_database:<file>"; chosen; not in
+	// the spec) and the rest of the check goes on: its paths are not judged,
+	// are never recorded, and a `.policy` file or a helper among them is
+	// "could not check", so it is fail-closed for that package's paths.
+	badSums := map[string]bool{}
 	sumsOf := func(pkg string) (map[string]string, error) {
+		if badSums[pkg] {
+			return nil, errUnread
+		}
 		m, ok := sums[pkg]
 		if !ok {
 			var err error
 			if m, err = d.readSums(info, pkg); err != nil {
+				badSums[pkg] = true
 				return nil, err
 			}
 			sums[pkg] = m
@@ -269,7 +278,10 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		for i, o := range pk {
 			m, err := sumsOf(o)
 			if err != nil {
-				return nil, err
+				if e.State == "" {
+					e.State = StateDatabase
+				}
+				continue
 			}
 			s, has := m[p]
 			// What shows a regular file shipped here: an md5sums entry, a
@@ -322,6 +334,9 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 // "pkg_diverted".
 const StateDiverted = "diverted"
 
+// StateDatabase is the state of a path whose owner's md5sums can't be read.
+const StateDatabase = "database"
+
 // quiet says nobody is in the middle of a change: any entry in
 // /var/lib/dpkg/updates (an interrupted or running operation's journal) is
 // ErrPkgUpdates (chosen; not in the spec).
@@ -344,11 +359,25 @@ func (d *Dpkg) quiet() error {
 	if unix.Fstat(ufd, &st) != nil || st.Uid != d.Owner || st.Mode&0o022 != 0 {
 		return errUnread
 	}
-	names, err := f.Readdirnames(1)
-	if err != nil && !errors.Is(err, io.EOF) {
+	names, err := f.Readdirnames(-1)
+	if err != nil {
 		return errUnread
 	}
-	if len(names) > 0 {
+	// dpkg reads only the entries named by digits alone (its journal of
+	// updates); any other name it ignores, so this does too. A digits-only
+	// name that isn't a regular file is a doubt.
+	pending := false
+	for _, n := range names {
+		if n == "" || strings.Trim(n, "0123456789") != "" {
+			continue
+		}
+		var est unix.Stat_t
+		if unix.Fstatat(ufd, n, &est, unix.AT_SYMLINK_NOFOLLOW) != nil || est.Mode&unix.S_IFMT != unix.S_IFREG {
+			return errUnread
+		}
+		pending = true
+	}
+	if pending {
 		return ErrPkgUpdates
 	}
 	return nil
@@ -422,7 +451,14 @@ func (d *Dpkg) readSums(info int, pkg string) (map[string]string, error) {
 				return nil, errUnread
 			}
 		}
-		rel := strings.TrimPrefix(line[34:], "./") // as dpkg does
+		// as dpkg does: a leading "./" or "/" is taken off, and what is left
+		// must be a clean relative path
+		rel := line[34:]
+		if r, ok := strings.CutPrefix(rel, "./"); ok {
+			rel = r
+		} else if r, ok := strings.CutPrefix(rel, "/"); ok {
+			rel = r
+		}
 		if rel == "" || path.Clean(rel) != rel || path.IsAbs(rel) || rel == "." || strings.HasPrefix(rel, "../") {
 			return nil, errUnread
 		}
