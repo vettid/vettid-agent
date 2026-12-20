@@ -471,3 +471,22 @@ func TestPacmanEmptyLocalFolder(t *testing.T) {
 		t.Fatalf("%v %v", m, err)
 	}
 }
+
+// An entry folder that can't be opened (not a vanished one) might list any
+// path: the read fails. (As root the open can't fail.)
+func TestPacmanEntryFolderThatCannotBeOpened(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any folder")
+	}
+	a := newFakeArch(t)
+	a.install("foo", "/usr/lib/f", "F")
+	a.extraLocal["zzz-1-1"] = descFiles("zzz", "1-1")
+	c := a.checker()
+	d := filepath.Join(a.fs.root, a.dbRel, "local/zzz-1-1")
+	os.Chmod(d, 0)
+	defer os.Chmod(d, 0o755)
+	_, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}})
+	if err == nil || errors.Is(err, ErrPkgNone) || pkgErrCode(err) != CodePkgDatabase {
+		t.Fatalf("%v", err)
+	}
+}
