@@ -225,14 +225,18 @@ func (t *toolRuns) startKept(ctx context.Context, id string, r *referred, res *r
 // answered (the MCP server answers no cancelled call), so no one learns
 // the run's id: it is marked unseen, and its answer is dropped as soon
 // as it ends, not kept for leash.check_status (chosen; not in the spec).
+//
+// The choice and the answer are made under one hold of r's lock, so a
+// run that ends between them is neither answered pending and dropped,
+// nor answered and kept.
 func (t *toolRuns) callAnswer(id string, r *referred) (*mcp.RunOutcome, error) {
 	r.mu.Lock()
 	done := r.done
 	if !done {
 		r.unseen = true
 	}
+	o, err := r.outcomeLocked(id)
 	r.mu.Unlock()
-	o, err := r.outcome(id)
 	if done {
 		t.drop(id, r)
 	}
@@ -494,6 +498,11 @@ func (r *referred) wipe() {
 func (r *referred) outcome(id string) (*mcp.RunOutcome, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.outcomeLocked(id)
+}
+
+// outcomeLocked is outcome, with r's lock held.
+func (r *referred) outcomeLocked(id string) (*mcp.RunOutcome, error) {
 	switch {
 	case r.done:
 		if r.err != nil {
