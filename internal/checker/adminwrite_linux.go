@@ -82,6 +82,7 @@ type AdminWriter struct {
 const (
 	LogFileRefused = "admin_file_refused"
 	LogFileFormat  = "admin_file_format"
+	LogFileMoved   = "admin_file_moved" // a folder, socket or the like at admin.json was moved aside or removed
 )
 
 func (w *AdminWriter) logf(code string) {
@@ -92,11 +93,15 @@ func (w *AdminWriter) logf(code string) {
 
 // NewAdminWriter is pairing n's writer as production has it: the lock is
 // /etc/vettid-agent/<n>/lock, waited for up to LockWait.
-func NewAdminWriter(n string) (*AdminWriter, error) {
+func NewAdminWriter(n string, logf func(code string)) (*AdminWriter, error) {
 	if !channel.ValidName(n) {
 		return nil, errors.New("not a pairing's name")
 	}
+	if logf == nil {
+		return nil, errors.New("no logger")
+	}
 	return &AdminWriter{
+		Logf:  logf,
 		Chain: AdminChain(n),
 		GID:   func() (uint32, error) { return channel.ConnectorGID(n) },
 		Lock:  func(ctx context.Context) (func(), error) { return waitLock(ctx, channel.ConfigDir(n), LockWait) },
@@ -166,7 +171,7 @@ func (w *AdminWriter) readIn(dirfd int, gid uint32) (AdminFile, bool, error) {
 	switch {
 	case errors.Is(err, unix.ENOENT):
 		return AdminFile{}, false, nil
-	case errors.Is(err, unix.ELOOP), errors.Is(err, ErrFile):
+	case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENXIO), errors.Is(err, ErrFile): // a link, a socket (ENXIO), a device or a file of another kind
 		w.logf(LogFileRefused)
 		return AdminFile{}, false, nil
 	case err != nil:
@@ -198,7 +203,9 @@ func (p AdminPolicy) canonPolicy() AdminPolicy {
 // to write the new one, not across the wait, and it carries every other
 // part forward from what it reads under the lock. It returns what it wrote.
 func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Context) AdminPolicy) (AdminFile, error) {
-	first := check(ctx)
+	// The first check is copied before the wait, so nothing the check
+	// returned (its lists) can change under the comparison.
+	first := check(ctx).canonPolicy()
 	if err := w.Wait(ctx, w.Gap); err != nil {
 		return AdminFile{}, err
 	}
@@ -207,11 +214,11 @@ func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Conte
 	if !agree(first, second) {
 		policy = AdminPolicy{
 			AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyChanged}},
-			D:         second.D, Subgid: second.Subgid, Nsswitch: second.Nsswitch, Files: second.Files,
+			D:         second.D, M: second.M, Subgid: second.Subgid, Nsswitch: second.Nsswitch, Files: second.Files,
 			Rules: UndecidedRules(RulesReasonChanged),
 		}
 	}
-	if policy.D == "" && policy.Rules.Verdict != RulesUndecided {
+	if (policy.D == "" || policy.M == "") && policy.Rules.Verdict != RulesUndecided {
 		// A verdict is recorded only with the digest it was read under.
 		policy.Rules = UndecidedRules(RulesReasonNoDigest)
 	}
@@ -243,6 +250,9 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 		return AdminFile{}, err
 	}
 	now := w.Now().Unix()
+	if now < 0 { // a clock before 1970 still writes the file (made is never negative)
+		now = 0
+	}
 	next := AdminFile{V: 1, Made: now}
 	if found {
 		next.Parts = prev.Parts // every finding that is not the policy check's
@@ -267,8 +277,48 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 			return AdminFile{}, err
 		}
 	}
+	if !found {
+		if err := w.clearUnusable(dirfd); err != nil {
+			return AdminFile{}, err
+		}
+	}
 	if err := WriteOwnedFileAt(dirfd, adminTmpName, dirfd, AdminName, data, AdminMode, int(gid), true); err != nil {
 		return AdminFile{}, err
 	}
 	return next.Canon(), nil
+}
+
+// clearUnusable makes room for the new file where a folder, a socket, a FIFO
+// or a device stands at admin.json (a rename of a file over a folder fails,
+// and the others are not a file to leave in place): a folder is renamed aside
+// to admin.json.refused-<id>, anything else is unlinked, relative to the
+// checked folder's descriptor, and Logf is told by a fixed code (chosen; not
+// in the spec). A regular file or a link is left to the rename, which
+// replaces it and never follows it.
+func (w *AdminWriter) clearUnusable(dirfd int) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, AdminName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return err
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG, unix.S_IFLNK:
+		return nil
+	case unix.S_IFDIR:
+		id, err := NewID()
+		if err != nil {
+			return err
+		}
+		if err := unix.Renameat(dirfd, AdminName, dirfd, AdminName+".refused-"+id); err != nil {
+			return err
+		}
+	default:
+		if err := unix.Unlinkat(dirfd, AdminName, 0); err != nil {
+			return err
+		}
+	}
+	w.logf(LogFileMoved)
+	return nil
 }

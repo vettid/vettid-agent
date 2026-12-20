@@ -18,7 +18,7 @@ func sampleAdmin() AdminFile {
 	f := AdminFile{V: 1, Made: 9, Result: ResultAdmin}
 	f.Policy = AdminPolicy{
 		AdminPart: AdminPart{Made: 9, Result: ResultNotChecked, NotChecked: []string{"external:policycheck", "checker:no_digest"}, Reported: []string{"x"}},
-		D:         hexD, Subgid: hexD, Nsswitch: hexD,
+		D:         hexD, M: hexD, Subgid: hexD, Nsswitch: hexD,
 		Files: []FileDigest{{Path: "/usr/bin/a", Digest: hexD}, {Path: "/usr/share/polkit-1/actions/b.policy", Digest: hexD, Link: "../x/b.policy"}},
 	}
 	f.Parts = AdminParts{
@@ -137,25 +137,6 @@ func TestAdminParserRefusesTooManyFilesAndCodes(t *testing.T) {
 }
 
 func jsonInt(i int) string { b, _ := json.Marshal(i); return string(b) }
-
-// The merge never says clear for what is not checked.
-func TestAdminMerge(t *testing.T) {
-	f := sampleAdmin()
-	for _, c := range []struct {
-		policy, sudo, want string
-	}{
-		{ResultClear, ResultClear, ResultClear},
-		{ResultNotChecked, ResultClear, ResultNotChecked},
-		{ResultClear, ResultNotChecked, ResultNotChecked},
-		{ResultNotChecked, ResultAdmin, ResultAdmin},
-		{ResultAdmin, ResultNotChecked, ResultAdmin},
-	} {
-		f.Policy.Result, f.Parts.Sudo.Result = c.policy, c.sudo
-		if got := f.Merge(); got != c.want {
-			t.Errorf("%v: %s", c, got)
-		}
-	}
-}
 
 func TestUnbuiltPart(t *testing.T) {
 	p := UnbuiltPart("Sudo", 4)
@@ -291,5 +272,117 @@ func TestAdminRulesRefusals(t *testing.T) {
 	}
 	if _, err := ParseAdmin([]byte(good)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func part(result string, admin, notChecked []string) AdminPart {
+	return AdminPart{Made: 1, Result: result, Admin: admin, NotChecked: notChecked}
+}
+
+// The merge ranks as admincheck's outcome does: the member's admin, then not
+// checked, then the service accounts' admin alone, then clear.
+func TestAdminMergeRanking(t *testing.T) {
+	member := part(ResultAdmin, []string{"sudo_nopasswd"}, nil)
+	svc := part(ResultAdmin, []string{"svc_group:sudo"}, nil)
+	nc := part(ResultNotChecked, nil, []string{"unreadable:x"})
+	ncSvc := part(ResultNotChecked, []string{"svc_sudo_rule"}, []string{"unreadable:x"})
+	clr := part(ResultClear, nil, nil)
+	for name, c := range map[string]struct {
+		a, b AdminPart
+		want string
+	}{
+		"clear, clear":                    {clr, clr, ResultClear},
+		"svc admin alone":                 {svc, clr, ResultAdmin},
+		"svc admin and not checked":       {svc, nc, ResultNotChecked},
+		"not checked with svc codes":      {ncSvc, clr, ResultNotChecked},
+		"not checked and clear":           {nc, clr, ResultNotChecked},
+		"member admin and not checked":    {member, nc, ResultAdmin},
+		"member admin and svc admin":      {member, svc, ResultAdmin},
+		"member admin and clear":          {member, clr, ResultAdmin},
+		"svc admin, not checked with svc": {svc, ncSvc, ResultNotChecked},
+	} {
+		f := sampleAdmin()
+		f.Policy.AdminPart = part(ResultClear, nil, nil)
+		f.Policy.Reported = nil
+		f.Parts = AdminParts{Groups: clr, Kubernetes: clr, Pam: clr, Snapd: c.a, Sudo: c.b}
+		if got := f.Merge(); got != c.want {
+			t.Errorf("%s: %s", name, got)
+		}
+		f.Parts.Snapd, f.Parts.Sudo = c.b, c.a // in either order
+		if got := f.Merge(); got != c.want {
+			t.Errorf("%s, swapped: %s", name, got)
+		}
+		f.Result = f.Merge()
+		if _, err := f.Marshal(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// What a part may hold follows the same ranking.
+func TestAdminPartValidity(t *testing.T) {
+	for name, c := range map[string]struct {
+		p  AdminPart
+		ok bool
+	}{
+		"clear":                               {part(ResultClear, nil, nil), true},
+		"clear with a reason":                 {part(ResultClear, []string{"x"}, nil), false},
+		"clear with a not-checked code":       {part(ResultClear, nil, []string{"x"}), false},
+		"admin with a member reason":          {part(ResultAdmin, []string{"sudo_nopasswd"}, nil), true},
+		"admin with a service reason":         {part(ResultAdmin, []string{"svc_group"}, nil), true},
+		"admin with no reason":                {part(ResultAdmin, nil, nil), false},
+		"admin with a not-checked code":       {part(ResultAdmin, []string{"sudo_nopasswd"}, []string{"x"}), false},
+		"not checked":                         {part(ResultNotChecked, nil, []string{"x"}), true},
+		"not checked with a service reason":   {part(ResultNotChecked, []string{"svc_group"}, []string{"x"}), true},
+		"not checked with a member reason":    {part(ResultNotChecked, []string{"sudo_nopasswd"}, []string{"x"}), false},
+		"not checked with a mixed reason set": {part(ResultNotChecked, []string{"svc_group", "uid_zero"}, []string{"x"}), false},
+		"not checked with no code":            {part(ResultNotChecked, []string{"svc_group"}, nil), false},
+	} {
+		if got := c.p.valid(); got != c.ok {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
+
+// The file's size is limited when it is written too.
+func TestAdminMarshalLimit(t *testing.T) {
+	f := sampleAdmin()
+	f.Policy.Files = nil
+	// About 1.2 MiB in 300 files, each within the limits.
+	for i := 0; i < 300; i++ {
+		f.Policy.Files = append(f.Policy.Files, FileDigest{Path: "/" + strings.Repeat("a", maxAdminPathLen-8) + jsonInt(1000+i), Digest: hexD})
+	}
+	if _, err := f.Marshal(); err == nil {
+		t.Fatal("a file over 1 MiB was written")
+	}
+	f.Policy.Files = f.Policy.Files[:100]
+	if _, err := f.Marshal(); err != nil {
+		t.Fatalf("under the limit: %v", err)
+	}
+}
+
+// A clear part holding not-checked codes, and the missing M.
+func TestAdminValidateMore(t *testing.T) {
+	f := sampleAdmin()
+	f.Parts.Snapd = AdminPart{Made: 1, Result: ResultClear, NotChecked: []string{"x"}}
+	f.Result = f.Merge()
+	if _, err := f.Marshal(); err == nil {
+		t.Error("a clear part with a not-checked code written")
+	}
+	g := withRules(AdminRules{Verdict: RulesNone})
+	g.Policy.M = ""
+	if _, err := g.Marshal(); err == nil {
+		t.Error("none without M written")
+	}
+	g.Policy.Rules = UndecidedRules("polkitscan:read")
+	if _, err := g.Marshal(); err != nil {
+		t.Errorf("undecided without M: %v", err)
+	}
+	h := sampleAdmin()
+	h.Policy.AdminPart = AdminPart{Made: 1, Result: ResultClear}
+	h.Policy.M = ""
+	h.Result = h.Merge()
+	if _, err := h.Marshal(); err == nil {
+		t.Error("a clear policy with no M written")
 	}
 }

@@ -10,7 +10,7 @@ package checker
 //
 //	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
 //	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
-//	           "d":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>",
+//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>",
 //	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
@@ -43,6 +43,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
@@ -108,8 +109,11 @@ var reasonRE = regexp.MustCompile(`^(polkitscan|external):[a-z0-9_]{1,40}$`)
 // §5.2) hashes every file of the four rules.d folders, because InputsUnder
 // lists them among the inputs and Inputs.RulesDirs is those same folders, so
 // "d" is what the verdict was read under, and the rules are not written
-// into "files" again (chosen; not in the spec). A verdict other than
-// "undecided" holds only with a D.
+// into "files" again (chosen; not in the spec). "m" is M beside it (§5.2:
+// the inodes and ctimes of the same inputs): a rules file written and put
+// back leaves D as it was and changes M, so the later helper uses "none"
+// only when both still match. A verdict other than
+// "undecided" holds only with a D and an M.
 type AdminRules struct {
 	Verdict string `json:"verdict"`
 	Reason  string `json:"reason"`
@@ -153,6 +157,7 @@ func (r AdminRules) valid() bool {
 type AdminPolicy struct {
 	AdminPart
 	D        string       `json:"d"`
+	M        string       `json:"m"`
 	Subgid   string       `json:"subgid"`
 	Nsswitch string       `json:"nsswitch"`
 	Files    []FileDigest `json:"files"`
@@ -228,24 +233,51 @@ func (f AdminFile) Canon() AdminFile {
 	return f
 }
 
-// Merge is the result of the whole file: admin if any part says admin, else
-// not checked if any does, else clear (chosen; not in the spec: "never
-// writes clear for what it didn't check", §11.4).
-func (f AdminFile) Merge() string {
-	parts := []string{f.Policy.Result}
-	for _, n := range f.Parts.Named() {
-		parts = append(parts, n.Part.Result)
+// memberAdmin says whether the part is an administrator's by a reason that
+// is the member's own: an admin result with a code that is not one of the
+// service accounts' ("svc_", admincheck.ServiceReason).
+func (p AdminPart) memberAdmin() bool {
+	if p.Result != ResultAdmin {
+		return false
 	}
-	out := ResultClear
-	for _, r := range parts {
-		switch r {
-		case ResultAdmin:
-			return ResultAdmin
-		case ResultNotChecked:
-			out = ResultNotChecked
+	for _, c := range p.Admin {
+		if !admincheck.ServiceReason(c) {
+			return true
 		}
 	}
-	return out
+	return false
+}
+
+// Merge is the result of the whole file, ranked as admincheck's outcome
+// ranks it (Collector.Outcome) and as the service reads it
+// (applyAdminFrom): the member's admin first, then not checked (which may
+// carry the service accounts' codes), then an admin of the service accounts'
+// alone, then clear. The ranking is the spec's ("never writes clear for what
+// it didn't check", RUNTIME §11.4) as built in admincheck; the merge of parts
+// is chosen (not in the spec).
+func (f AdminFile) Merge() string {
+	parts := []AdminPart{f.Policy.AdminPart}
+	for _, n := range f.Parts.Named() {
+		parts = append(parts, *n.Part)
+	}
+	notChecked, svcAdmin := false, false
+	for _, p := range parts {
+		switch {
+		case p.memberAdmin():
+			return ResultAdmin
+		case p.Result == ResultAdmin:
+			svcAdmin = true
+		case p.Result == ResultNotChecked:
+			notChecked = true
+		}
+	}
+	switch {
+	case notChecked:
+		return ResultNotChecked
+	case svcAdmin:
+		return ResultAdmin
+	}
+	return ResultClear
 }
 
 func validResult(r string) bool {
@@ -268,11 +300,21 @@ func (p AdminPart) valid() bool {
 	if p.Made < 0 || !validResult(p.Result) || !validCodes(p.Admin) || !validCodes(p.NotChecked) || !validCodes(p.Reported) {
 		return false
 	}
+	// As admincheck's outcome has it: an admin result holds reasons and no
+	// not-checked code (a member's admin outranks them, and the service
+	// accounts' alone are only given when nothing is unchecked); a
+	// not-checked result may carry the service accounts' codes, never one of
+	// the member's.
 	switch p.Result {
 	case ResultClear:
 		return len(p.Admin) == 0 && len(p.NotChecked) == 0
 	case ResultAdmin:
-		return len(p.Admin) > 0
+		return len(p.Admin) > 0 && len(p.NotChecked) == 0
+	}
+	for _, c := range p.Admin {
+		if !admincheck.ServiceReason(c) {
+			return false
+		}
 	}
 	return len(p.NotChecked) > 0
 }
@@ -306,12 +348,12 @@ func (f AdminFile) Validate() error {
 	}
 	// A digest that could not be made is "": only a part that says it could
 	// not check holds one.
-	for _, d := range []string{f.Policy.D, f.Policy.Subgid, f.Policy.Nsswitch} {
+	for _, d := range []string{f.Policy.D, f.Policy.M, f.Policy.Subgid, f.Policy.Nsswitch} {
 		if d == "" && f.Policy.Result != ResultNotChecked || d != "" && !digestRE.MatchString(d) {
 			return bad()
 		}
 	}
-	if !f.Policy.Rules.valid() || f.Policy.Rules.Verdict != RulesUndecided && f.Policy.D == "" {
+	if !f.Policy.Rules.valid() || f.Policy.Rules.Verdict != RulesUndecided && (f.Policy.D == "" || f.Policy.M == "") {
 		return bad()
 	}
 	if len(f.Policy.Files) > maxAdminFiles {
