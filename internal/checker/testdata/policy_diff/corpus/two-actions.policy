@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+<action id="a.one"><description>d</description><defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>no</allow_active></defaults></action>
+<action id="a.two"><description>d</description><defaults><allow_any>yes</allow_any><allow_inactive>no</allow_inactive><allow_active>no</allow_active></defaults></action>
+</policyconfig>

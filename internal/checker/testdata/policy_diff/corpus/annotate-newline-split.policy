@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+<action id="a.ns"><defaults><allow_active>yes</allow_active></defaults><annotate key="org.freedesktop.policykit.exec.path">/bin/sh
+/usr/libexec/gsd-backlight-helper</annotate></action>
+</policyconfig>

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+<action id="a.ry"><defaults><allow_active>no</allow_active><allow_active>yes</allow_active></defaults></action>
+</policyconfig>

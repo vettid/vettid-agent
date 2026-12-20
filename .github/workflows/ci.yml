@@ -363,6 +363,13 @@ jobs:
           # `go test ./...` does not build.
           go test -count=1 -v -tags runtest -run 'TestStartRetriesOnAFreshHelperAfterTheOldOneClosed$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/retry.txt"
           grep -q -- "--- PASS: TestStartRetriesOnAFreshHelperAfterTheOldOneClosed " "$RUNNER_TEMP/retry.txt" || { echo "::error::TestStartRetriesOnAFreshHelperAfterTheOldOneClosed did not pass"; exit 1; }
+          # The package check's reading of `.policy` files against polkit's own
+          # parser logic (testdata/policy_diff/polkit_logic.py, run by python3):
+          # 6000 generated files with a fixed seed; policyHasYes may say yes
+          # more often than polkit, never less. A skip fails the step.
+          command -v python3
+          VETTID_TEST_POLICY_FUZZ=1 VETTID_TEST_POLICY_FUZZ_SEED=1 VETTID_TEST_POLICY_FUZZ_N=6000 go test -count=1 -v -run '^TestPolicyFuzzAgainstPolkitLogic$' ./internal/checker | tee "$RUNNER_TEMP/policyfuzz.txt"
+          grep -q -- "--- PASS: TestPolicyFuzzAgainstPolkitLogic " "$RUNNER_TEMP/policyfuzz.txt" || { echo "::error::TestPolicyFuzzAgainstPolkitLogic did not pass"; exit 1; }
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/runhelper.test" ./internal/runhelper
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/run.test" ./internal/run
           # The checker's result reading as root (AGENT-LINUX-CHECKER §3.3): the
@@ -391,7 +398,8 @@ jobs:
           for t in TestRootPassWithDevicesAndAForeignRequest TestRootRequestWithTwoLinksIsRemoved TestRootFolderOfAnotherOwnerIsRefused \
                    TestRootGroupsHeldAsTheDatabaseGives TestRootGroupsFewerOrMore TestRootGroupsOtherAccountsAreNotScanned TestRootGroupsDatabaseCannotResolve TestRootGroupsEndedProcesses TestRootGroupsOtherAccountsThreadChurnSettles TestRootGroupsRootsThreadChurnSettles TestRootPassWithTheGroupsScan TestRootGroupsRealProcIsNotHidden TestRootGroupsRealSdPamIsExempt TestRootGroupsSdPamCannotBeFakedByTheMember TestRootGroupsSudoSuPkexecAreNotDifferent TestRootGroupsHopperIsNeverClear TestRootGroupsSettlesOnABusyMachine TestRootPassSubsetRuleFollowsThePolkitRules TestRootPassSubsetRuleUnderATestRoot TestRootGroupsRunHelperProbeThreadIsSkipped \
                    TestRootGroupsStoppedSetuidRootProgramHoldingARemovedGroup TestRootGroupsSuToAnotherAccountIsDiffer TestRootGroupsStoppedSuToRootShapeIsNotDifferent \
-                   TestRootAdminJSONOwnerGroupAndMode TestRootAdminJSONWaitsForTheLock TestRootAdminJSONConcurrentWritersUnderTheLock; do
+                   TestRootAdminJSONOwnerGroupAndMode TestRootAdminJSONWaitsForTheLock TestRootAdminJSONConcurrentWritersUnderTheLock \
+                   TestRootPkgManagerIsDpkg TestRootPkgStockFilesCheckClean TestRootPkgStockPolicyPartHasNoFinding TestRootPkgUnownedFileOnTheRealDatabase TestRootPkgRealLockIsFreeOnAnIdleMachine TestRootPkgMergedUsrAliasesPassOnTheRealDatabase; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/checker-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/checker-root.txt"; then echo "::error::a checker root test skipped"; exit 1; fi
