@@ -19,6 +19,16 @@
    "inactive": "yes"
   }
  ],
+ "annotate-newline-split.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "/usr/libexec/gsd-backlight-helper",
+   "id": "a.ns",
+   "inactive": "no"
+  }
+ ],
  "bad-value.policy": [],
  "cdata-only.policy": [
   {
@@ -57,6 +67,16 @@
    "exec_argv1": "",
    "exec_path": "",
    "id": "a.c",
+   "inactive": "no"
+  }
+ ],
+ "empty-default-after-yes.policy": [
+  {
+   "active": "no",
+   "any": "yes",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.ey",
    "inactive": "no"
   }
  ],

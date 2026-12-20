@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+<action id="a.ey"><defaults><allow_any>yes</allow_any><allow_any/></defaults></action>
+</policyconfig>

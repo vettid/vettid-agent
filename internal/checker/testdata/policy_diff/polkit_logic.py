@@ -12,6 +12,7 @@ parse error stops the parser, and the actions completed before it stay.
 
     python3 polkit_logic.py        # rewrites expected.json
     python3 polkit_logic.py check  # fails if expected.json differs
+    python3 polkit_logic.py dump DIR  # prints the same for the files of DIR
 
 The Go test (policydiff_linux_test.go) reads expected.json and needs no
 Python. Standard library only (pyexpat).
@@ -114,7 +115,17 @@ def load(path):
     ]
 
 
+def dump(directory):
+    """Prints {file: actions} for every .policy file of directory (the fuzz
+    test's input); nothing is written."""
+    out = {n: load(os.path.join(directory, n)) for n in sorted(os.listdir(directory)) if n.endswith(".policy")}
+    print(json.dumps(out, sort_keys=True))
+
+
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "dump":
+        dump(sys.argv[2])
+        return
     here = os.path.dirname(os.path.abspath(__file__))
     corpus = os.path.join(here, "corpus")
     out = {n: load(os.path.join(corpus, n)) for n in sorted(os.listdir(corpus)) if n.endswith(".policy")}

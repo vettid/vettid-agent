@@ -91,44 +91,74 @@ func HelperPrograms() []string {
 //	              icon_name (no attribute), annotate (one attribute, key)
 //	defaults:     allow_any, allow_inactive, allow_active
 //
-// It reads each text piece of a default on its own and the last valid piece
-// wins, so a comment, CDATA or an entity inside the text can make polkitd
-// read "yes" where one reading of the whole says otherwise; a prefixed
-// element is an unknown one to it. This code does not emulate that: it
-// refuses what is unusual (below) and counts such a file as having a yes.
+// It reads each text piece of a default and of an annotate on its own (expat
+// delivers a text in pieces, one for each line and around each reference),
+// the last valid piece wins, and an empty element changes nothing. This code
+// does not emulate that. The rule (chosen; not in the spec) is that a file
+// "has a yes" unless every default and annotate text in it is plain:
+//
+//   - the text of allow_any, allow_inactive, allow_active and annotate is one
+//     piece of character data (no child, comment, processing instruction,
+//     CDATA, entity or character reference), not empty, equal to its trimmed
+//     value, and holds no white space or control byte;
+//   - each of the three defaults appears at most once in an action (so each
+//     kind sits in one <defaults>);
+//
+// and, inside <defaults> and its children, inside <annotate>, and for an
+// unknown or prefixed element directly in an <action>, there is no comment,
+// processing instruction, CDATA, entity or character reference in a text,
+// prefixed name or element polkit doesn't know there. Elsewhere (a
+// description with an &amp;, a comment between elements) none of this
+// counts. A file that can't be parsed, or is not well formed, has a yes.
 // internal/checker/testdata/policy_diff holds a script that runs polkit's
-// logic over a corpus, and a test that this never says "no" where it says
-// "yes".
+// logic over a corpus, and tests (a corpus and a fuzzer) that this never
+// says "no" where polkit loads a yes.
+const polkitRoot = "^"
+
 var polkitChildren = map[string]map[string]bool{
-	"":             {"policyconfig": true},
+	polkitRoot:     {"policyconfig": true},
 	"policyconfig": {"action": true, "vendor": true, "vendor_url": true, "icon_name": true},
 	"action":       {"defaults": true, "description": true, "message": true, "vendor": true, "vendor_url": true, "icon_name": true, "annotate": true},
 	"defaults":     {"allow_any": true, "allow_inactive": true, "allow_active": true},
 }
 
+// plainPiece: one non-empty piece with no white space or control byte, so
+// expat delivers it whole and it equals its trimmed value.
+func plainPiece(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // policyHasYes says whether the `.policy` file's defaults include yes for
 // any kind of subject in an action that doesn't refuse whatever its
-// defaults (§11.4). It says yes (never less than polkitd) when the file
-// can't be parsed, or when an action holds a comment, a processing
-// instruction, CDATA, a character or entity reference in a text, a prefixed
-// name, an element polkit doesn't know there, or an attribute list other
-// than polkit's (chosen; not in the spec): polkitd's reader may take what
-// this one does not.
+// defaults (§11.4), by the rule above.
 func policyHasYes(content []byte) bool {
 	dec := xml.NewDecoder(bytes.NewReader(content))
 	dec.Strict = true
 	dec.Entity = nil
 	type frame struct {
-		name string // "" for an unknown element, else polkit's element name
+		name string // "?" for an unknown element, else polkit's element name
 		raw  xml.Name
 	}
 	var (
 		stack  []frame
-		inAct  int // depth of the open action, 0 if none
+		inAct  bool
 		cur    *admincheck.Action
+		seen   map[string]int // allow_* elements met in this action
 		annKey string
-		text   strings.Builder
-		yes    bool
+		// the leaf (allow_* or annotate) being read: its text pieces and
+		// whether anything else is in it
+		leaf       string
+		leafPieces int
+		leafText   string
+		yes        bool
 	)
 	flush := func() {
 		if cur != nil && !admincheck.AlwaysRefuses(*cur) &&
@@ -139,9 +169,18 @@ func policyHasYes(content []byte) bool {
 	}
 	parent := func() string {
 		if len(stack) == 0 {
-			return ""
+			return polkitRoot
 		}
 		return stack[len(stack)-1].name
+	}
+	// inside says whether a defaults or an annotate is open
+	inside := func() bool {
+		for _, f := range stack {
+			if f.name == "defaults" || f.name == "annotate" {
+				return true
+			}
+		}
+		return false
 	}
 	for {
 		off0 := dec.InputOffset()
@@ -155,7 +194,7 @@ func policyHasYes(content []byte) bool {
 		raw := content[off0:dec.InputOffset()]
 		switch t := tok.(type) {
 		case xml.Comment, xml.ProcInst, xml.Directive:
-			if inAct > 0 {
+			if inAct && inside() {
 				return true
 			}
 		case xml.StartElement:
@@ -164,71 +203,77 @@ func policyHasYes(content []byte) bool {
 			if known {
 				switch {
 				case name == "action" && !(len(t.Attr) == 1 && t.Attr[0].Name.Space == "" && t.Attr[0].Name.Local == "id"),
-					name == "annotate" && !(len(t.Attr) == 1 && t.Attr[0].Name.Space == "" && t.Attr[0].Name.Local == "key"),
-					(name == "vendor" || name == "vendor_url" || name == "icon_name") && len(t.Attr) != 0:
-					known = false // polkit stops the parser or skips it
-					if inAct > 0 || name == "action" {
-						return true
-					}
+					name == "annotate" && !(len(t.Attr) == 1 && t.Attr[0].Name.Space == "" && t.Attr[0].Name.Local == "key"):
+					return true // polkit stops the parser
+				case (name == "vendor" || name == "vendor_url" || name == "icon_name") && len(t.Attr) != 0:
+					known = false // polkit skips it
 				}
 			}
-			if !known && inAct > 0 {
-				return true // an element polkit doesn't know here, or a prefixed one
+			if !known && inAct && (inside() || parent() == "action") {
+				return true // unknown or prefixed where it matters
 			}
-			f := frame{raw: t.Name}
+			if leaf != "" { // anything inside a leaf besides its text
+				return true
+			}
+			f := frame{raw: t.Name, name: "?"}
 			if known {
 				f.name = name
 			}
 			stack = append(stack, f)
-			text.Reset()
 			switch {
 			case known && name == "action":
 				flush()
-				inAct = len(stack)
-				cur = &admincheck.Action{}
-				cur.ID = t.Attr[0].Value
+				inAct = true
+				cur = &admincheck.Action{ID: t.Attr[0].Value}
+				seen = map[string]int{}
 			case known && name == "annotate":
 				annKey = t.Attr[0].Value
+				leaf, leafPieces, leafText = "annotate", 0, ""
+			case known && (name == "allow_any" || name == "allow_inactive" || name == "allow_active"):
+				if seen[name]++; seen[name] > 1 {
+					return true // a kind twice in an action
+				}
+				leaf, leafPieces, leafText = name, 0, ""
 			}
 		case xml.CharData:
-			if inAct > 0 && (bytes.IndexByte(raw, '&') >= 0 || bytes.Contains(raw, []byte("<![CDATA["))) {
+			if inAct && inside() && (bytes.IndexByte(raw, '&') >= 0 || bytes.Contains(raw, []byte("<![CDATA["))) {
 				return true
 			}
-			text.Write(t)
+			if leaf != "" {
+				leafPieces++
+				leafText = string(t)
+			}
 		case xml.EndElement:
 			if len(stack) == 0 || stack[len(stack)-1].raw != t.Name {
 				return true // not well formed
 			}
 			f := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			v := strings.TrimSpace(text.String())
-			text.Reset()
-			switch f.name {
-			case "allow_any", "allow_inactive", "allow_active":
-				if cur != nil && parent() == "defaults" {
-					d := admincheck.Default(v)
-					switch f.name {
-					case "allow_any":
-						cur.Any = d
-					case "allow_inactive":
-						cur.Inactive = d
-					default:
-						cur.Active = d
-					}
+			if f.name == leaf && leaf != "" {
+				if leafPieces != 1 || !plainPiece(leafText) {
+					return true // not plain text
 				}
-			case "annotate":
-				if cur != nil {
+				switch leaf {
+				case "annotate":
 					switch annKey {
 					case "org.freedesktop.policykit.exec.path":
-						cur.ExecPath = v
+						cur.ExecPath = leafText
 					case "org.freedesktop.policykit.exec.argv1":
-						cur.ExecArgv1 = v
+						cur.ExecArgv1 = leafText
 					}
+					annKey = ""
+				case "allow_any":
+					cur.Any = admincheck.Default(leafText)
+				case "allow_inactive":
+					cur.Inactive = admincheck.Default(leafText)
+				default:
+					cur.Active = admincheck.Default(leafText)
 				}
-				annKey = ""
-			case "action":
+				leaf = ""
+			}
+			if f.name == "action" {
 				flush()
-				inAct = 0
+				inAct = false
 			}
 		}
 	}
