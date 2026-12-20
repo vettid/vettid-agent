@@ -179,6 +179,11 @@ func (w *AdminWriter) readIn(dirfd int, gid uint32) (AdminFile, bool, error) {
 	}
 	f, err := ParseAdmin(b)
 	if err != nil {
+		// An admin.json written before "subgid_scan" was added has no such
+		// field and is refused here like any file not in the format: it is
+		// replaced and the other parts read "not checked" once. That is
+		// intended (chosen; not in the spec): nothing reads admin.json in
+		// production yet, and refusing fails closed. "v" is not bumped.
 		w.logf(LogFileFormat)
 		return AdminFile{}, false, nil
 	}
@@ -215,12 +220,15 @@ func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Conte
 		policy = AdminPolicy{
 			AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyChanged}},
 			D:         second.D, M: second.M, Subgid: second.Subgid, Nsswitch: second.Nsswitch, Files: second.Files,
-			Rules: UndecidedRules(RulesReasonChanged),
+			Rules: UndecidedRules(RulesReasonChanged), Scan: UndecidedScan(ScanReasonChanged),
 		}
 	}
 	if (policy.D == "" || policy.M == "") && policy.Rules.Verdict != RulesUndecided {
 		// A verdict is recorded only with the digest it was read under.
 		policy.Rules = UndecidedRules(RulesReasonNoDigest)
+	}
+	if (policy.Subgid == "" || policy.Nsswitch == "") && policy.Scan.Verdict != ScanUndecided {
+		policy.Scan = UndecidedScan(ScanReasonNoDigest)
 	}
 	return w.writePolicy(ctx, policy)
 }
@@ -271,7 +279,7 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 		// the old file must not stand as if it were current, so "not
 		// checked" with no files and no digests is written instead.
 		next.Policy = AdminPolicy{AdminPart: AdminPart{Made: now, Result: ResultNotChecked, NotChecked: []string{CodePolicyUnrecordable}},
-			Rules: UndecidedRules(RulesReasonUnrecordable)}
+			Rules: UndecidedRules(RulesReasonUnrecordable), Scan: UndecidedScan(RulesReasonUnrecordable)}
 		next.Result = next.Canon().Merge()
 		if data, err = next.Marshal(); err != nil {
 			return AdminFile{}, err
