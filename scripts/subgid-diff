@@ -37,6 +37,15 @@ for p in newgidmap getent setpriv sleep; do
 done
 echo "newgidmap: $(command -v newgidmap) $(stat -c '%A %U' "$(command -v newgidmap)") $(getcap "$(command -v newgidmap)" 2>/dev/null || true)"
 
+# What decides whether a map can be written, for the log: the root mount (a
+# "nosuid" there would make newgidmap an ordinary program) and the kernel's
+# user-namespace switches.
+echo "root mount options: $(awk '$5 == "/" { print $6; exit }' /proc/self/mountinfo)"
+for k in apparmor_restrict_unprivileged_userns unprivileged_userns_clone; do
+  [ -r "/proc/sys/kernel/$k" ] && echo "kernel.$k=$(cat "/proc/sys/kernel/$k")"
+done
+echo "user.max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo absent)"
+
 work=$(mktemp -d /tmp/subgid-diff.XXXXXX)
 bak=$work/bak
 mkdir "$bak"

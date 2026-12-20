@@ -901,6 +901,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/subgid-diff"
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/subgid-diff/diff.test" ./internal/checker
           cp scripts/subgid-diff "$RUNNER_TEMP/subgid-diff/subgid-diff"
+      # The runner's kernel may restrict unprivileged user namespaces with
+      # AppArmor for every process, a container's included (they then get no
+      # capabilities, and newgidmap's write of a map is refused). The key is
+      # lifted for the job's containers; a runner without the key is left as
+      # it is, and the value before and after is printed.
+      - name: allow unprivileged user namespaces (the containers' test account)
+        run: |
+          for k in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces; do
+            echo "$k before: $(sysctl -n "$k" 2>/dev/null || echo absent)"
+          done
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "no such key: left as it is"
+          for k in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces; do
+            echo "$k after: $(sysctl -n "$k" 2>/dev/null || echo absent)"
+          done
       - name: differential in ${{ matrix.image }}
         run: |
           set -o pipefail

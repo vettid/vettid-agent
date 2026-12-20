@@ -207,32 +207,115 @@ func (e *diffEnv) probes(content string) []uint32 {
 	return out
 }
 
-// grants says whether the real newgidmap maps host gid g to gid 0 of a fresh
-// user namespace of a process of this account.
-func (e *diffEnv) grants(g uint32) (bool, error) {
+// probeResult is one newgidmap run in full: what it said and what the
+// namespace it wrote to looked like, for the failure that has no other cause
+// to show.
+type probeResult struct {
+	granted  bool
+	startErr error  // the namespace (or its child) could not be made
+	runErr   error  // newgidmap could not be run, or ended by a signal
+	exit     int    // its exit status (0 when it granted)
+	output   string // its stderr and stdout
+	uidMap   string
+	gidMap   string
+	setgroup string
+	owner    string // the child's /proc entry: owner and mode
+}
+
+// probe asks the real newgidmap, run as this account, to map host gid g to
+// gid 0 of a fresh user namespace made by this test process: this process
+// clones a child with CLONE_NEWUSER (the child, a "sleep", holds the
+// namespace), and newgidmap (setuid root, or with file capabilities) writes
+// the child's gid_map with the privileges it keeps in the parent namespace.
+func (e *diffEnv) probe(g uint32) probeResult {
+	var r probeResult
 	cmd := exec.Command("sleep", "30")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUSER, Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
-		return false, fmt.Errorf("a fresh user namespace could not be made: %w", err)
+		r.startErr = err
+		return r
 	}
 	defer func() {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	}()
+	pid := cmd.Process.Pid
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, e.newgid, strconv.Itoa(cmd.Process.Pid), "0", strconv.FormatUint(uint64(g), 10), "1").CombinedOutput()
-	if err == nil {
-		m, rerr := os.ReadFile(fmt.Sprintf("/proc/%d/gid_map", cmd.Process.Pid))
-		if f := strings.Fields(string(m)); rerr == nil && len(f) >= 3 && f[1] == strconv.FormatUint(uint64(g), 10) {
-			return true, nil
+	out, err := exec.CommandContext(ctx, e.newgid, strconv.Itoa(pid), "0", strconv.FormatUint(uint64(g), 10), "1").CombinedOutput()
+	r.output = strings.TrimSpace(string(out))
+	rd := func(name string) string {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/%s", pid, name))
+		if err != nil {
+			return "(" + err.Error() + ")"
 		}
-		return false, fmt.Errorf("newgidmap said yes and the map is %q", m)
+		return strings.TrimSpace(string(b))
+	}
+	r.uidMap, r.gidMap, r.setgroup = rd("uid_map"), rd("gid_map"), rd("setgroups")
+	var st syscall.Stat_t
+	if syscall.Stat(fmt.Sprintf("/proc/%d", pid), &st) == nil {
+		r.owner = fmt.Sprintf("uid %d gid %d mode %o", st.Uid, st.Gid, st.Mode&0o7777)
+	}
+	if err == nil {
+		if f := strings.Fields(r.gidMap); len(f) >= 3 && f[1] == strconv.FormatUint(uint64(g), 10) {
+			r.granted = true
+			return r
+		}
+		r.runErr = fmt.Errorf("newgidmap said yes and the map is %q", r.gidMap)
+		return r
 	}
 	if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() > 0 {
-		return false, nil
+		r.exit = ee.ExitCode()
+		return r
 	}
-	return false, fmt.Errorf("%v: %s", err, out)
+	r.runErr = err
+	return r
+}
+
+func (r probeResult) String() string {
+	return fmt.Sprintf("granted=%v clone-error=%v run-error=%v newgidmap-exit=%d newgidmap-output=%q\nchild /proc entry: %s\nchild uid_map=%q gid_map=%q setgroups=%q",
+		r.granted, r.startErr, r.runErr, r.exit, r.output, r.owner, r.uidMap, r.gidMap, r.setgroup)
+}
+
+// grants says whether the real newgidmap maps host gid g to gid 0 of a fresh
+// user namespace of a process of this account.
+func (e *diffEnv) grants(g uint32) (bool, error) {
+	r := e.probe(g)
+	switch {
+	case r.startErr != nil:
+		return false, fmt.Errorf("a fresh user namespace could not be made: %w", r.startErr)
+	case r.runErr != nil:
+		return false, r.runErr
+	}
+	return r.granted, nil
+}
+
+// environment is what decides whether a user namespace can be written to at
+// all, for the log of a run that fails before any case.
+func (e *diffEnv) environment() string {
+	var b strings.Builder
+	line := func(name, path string) {
+		if v, err := os.ReadFile(path); err == nil {
+			fmt.Fprintf(&b, "%s: %s\n", name, strings.TrimSpace(string(v)))
+		} else {
+			fmt.Fprintf(&b, "%s: (%v)\n", name, err)
+		}
+	}
+	line("kernel.apparmor_restrict_unprivileged_userns", "/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+	line("kernel.unprivileged_userns_clone", "/proc/sys/kernel/unprivileged_userns_clone")
+	line("user.max_user_namespaces", "/proc/sys/user/max_user_namespaces")
+	line("this process's AppArmor label", "/proc/self/attr/current")
+	if st, err := os.ReadFile("/proc/self/status"); err == nil {
+		for _, l := range strings.Split(string(st), "\n") {
+			if strings.HasPrefix(l, "Uid:") || strings.HasPrefix(l, "Gid:") || strings.HasPrefix(l, "Cap") || strings.HasPrefix(l, "NoNewPrivs") || strings.HasPrefix(l, "Seccomp:") {
+				fmt.Fprintf(&b, "%s\n", l)
+			}
+		}
+	}
+	if fi, err := os.Stat(e.newgid); err == nil {
+		fmt.Fprintf(&b, "%s: %v\n", e.newgid, fi.Mode())
+	}
+	return b.String()
 }
 
 type diffStats struct {
@@ -429,11 +512,11 @@ func TestSubgidDifferential(t *testing.T) {
 	// judge is alive (a judge that always says no would pass anything).
 	e.write(diffPasswd, e.passwd)
 	e.write(diffSubgid, e.expand("{U}:5000000:3\n"))
-	if ok, err := e.grants(5000001); err != nil || !ok {
-		t.Fatalf("newgidmap does not grant a gid of a plain range: %v %v", ok, err)
+	if r := e.probe(5000001); !r.granted {
+		t.Fatalf("newgidmap does not grant a gid of a plain range:\n%s\n%s", r, e.environment())
 	}
 	if ok, err := e.grants(5000003); err != nil || ok {
-		t.Fatalf("newgidmap grants a gid past a plain range: %v %v", ok, err)
+		t.Fatalf("newgidmap grants a gid past a plain range: %v %v\n%s", ok, err, e.environment())
 	}
 	if ok, err := e.grants(0); err != nil || ok {
 		t.Fatalf("newgidmap grants gid 0 to a plain range: %v %v", ok, err)
