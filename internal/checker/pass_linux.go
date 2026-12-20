@@ -362,8 +362,7 @@ func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason)
 	// one repeated in place of another, says nothing about the folders left
 	// out (chosen; not in the spec).
 	dirs := p.c.Inputs.RulesDirs()
-	std := polkitscan.DefaultDirs("")
-	if len(dirs) != len(std) || !strings.HasSuffix(dirs[0], std[0]) || !slices.Equal(dirs, polkitscan.DefaultDirs(strings.TrimSuffix(dirs[0], std[0]))) {
+	if !standardRulesDirs(dirs) {
 		return polkitscan.Undecided, polkitscan.ReasonRead
 	}
 	v, r := polkitscan.ScanRules(src, dirs)
@@ -371,6 +370,15 @@ func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason)
 		return polkitscan.Undecided, polkitscan.ReasonRead
 	}
 	return v, r
+}
+
+// standardRulesDirs says whether dirs are exactly the four rules.d folders
+// under one root, in their order (the scan of polkit's rules, here and in the
+// policy check, goes ahead only then).
+func standardRulesDirs(dirs []string) bool {
+	std := polkitscan.DefaultDirs("")
+	return len(dirs) == len(std) && strings.HasSuffix(dirs[0], std[0]) &&
+		slices.Equal(dirs, polkitscan.DefaultDirs(strings.TrimSuffix(dirs[0], std[0])))
 }
 
 func notChecked(code string) Answer {
