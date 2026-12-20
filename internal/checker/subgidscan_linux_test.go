@@ -714,3 +714,17 @@ func TestLoadSubgid(t *testing.T) {
 		t.Error("a file over the bound")
 	}
 }
+
+// The detail names the first line that holds anything, however many follow.
+func TestScanOverlapDetailIsTheFirstNonBlankLine(t *testing.T) {
+	fx := newScanFx(t, "alice:100:5\n")
+	fx.override = func(context.Context, int, []string) ([]byte, int, error) {
+		return []byte("\n \nfirst:x:101:\nsecond:x:103:\n"), 2, nil
+	}
+	if got := fx.verdict(); got.Verdict != ScanOverlap {
+		t.Fatal(got)
+	}
+	if d := fx.sc.Detail(); d != "range 100:5 holds gid 101, group first" {
+		t.Errorf("%q", d)
+	}
+}
