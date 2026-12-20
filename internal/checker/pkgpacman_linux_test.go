@@ -912,7 +912,6 @@ func TestMtreeParser(t *testing.T) {
 		"continued name":   {"./a\\\nb type=file\n", []string{"/ab"}, map[string]want{"/ab": {"file", "", "", -1, false}}},
 		"comments and blanks": {"#mtree\n\n   # indented\n\t\n./a type=file\n# ./b type=file\n", []string{"/a", "/b"},
 			map[string]want{"/a": {"file", "", "", -1, false}}},
-		"a comment's backslash does not continue": {"# note \\\n./a type=file\n", []string{"/a"}, map[string]want{"/a": {"file", "", "", -1, false}}},
 		"duplicate":                  {"./a type=file size=1\n./a type=file size=1\n", []string{"/a"}, map[string]want{"/a": {"file", "", "", 1, true}}},
 		"dot entry":                  {"/set type=dir\n. type=dir\n./a\n", []string{"/a"}, map[string]want{"/a": {"dir", "", "", -1, false}}},
 		"upper-case hex":             {"./a type=file sha256digest=" + strings.ToUpper(h) + "\n", []string{"/a"}, map[string]want{"/a": {"file", "", h, -1, false}}},
@@ -951,36 +950,37 @@ func TestMtreeParser(t *testing.T) {
 		})
 	}
 	bad := map[string]string{
-		"no ./":                   "usr/bin/foo type=file\n",
-		"absolute":                "/usr/bin/foo type=file\n",
-		"double slash":            "./usr//foo type=file\n",
-		"dot dot":                 "./usr/../foo type=file\n",
-		"dot dot first":           "./../foo type=file\n",
-		"dot dot alone":           "./.. type=dir\n",
-		"dot in the middle":       "./usr/./foo type=file\n",
-		"two dot slash":           "././foo type=file\n",
-		"trailing slash":          "./usr/ type=dir\n",
-		"nothing after the dot":   "./ type=dir\n",
-		"escaped slash dot dot":   "./usr\\057..\\057foo type=file\n",
-		"a dot dot name alone":    ".. type=dir\n",
-		"unknown command":         "/bogus type=file\n",
-		"short escape":            "./a\\04 type=file\n",
-		"escape at the end":       "./a\\0 type=file\n",
-		"bad escape digit":        "./a\\089 type=file\n",
-		"escape over 377":         "./a\\400 type=file\n",
-		"a letter escape":         "./a\\n type=file\n",
-		"NUL":                     "./a\\000b type=file\n",
-		"bad escape in a value":   "./a type=link link=x\\9\n",
-		"bad size":                "./a type=file size=1x\n",
-		"negative size":           "./a type=file size=-1\n",
-		"leading zero size":       "./a type=file size=01\n",
-		"huge size":               "./a type=file size=99999999999999999999\n",
-		"short digest":            "./a type=file sha256digest=abcd\n",
-		"non-hex digest":          "./a type=file sha256digest=" + strings.Repeat("g", 64) + "\n",
-		"a key twice":             "./a type=file type=dir\n",
-		"carriage return":         "./a type=file size=3\r\n",
-		"continuation at the end": "./a type=file \\",
-		"bad default":             "/set size=zz\n./a type=file\n",
+		"a comment ending in a backslash": "# note \\\n./a type=file\n",
+		"no ./":                           "usr/bin/foo type=file\n",
+		"absolute":                        "/usr/bin/foo type=file\n",
+		"double slash":                    "./usr//foo type=file\n",
+		"dot dot":                         "./usr/../foo type=file\n",
+		"dot dot first":                   "./../foo type=file\n",
+		"dot dot alone":                   "./.. type=dir\n",
+		"dot in the middle":               "./usr/./foo type=file\n",
+		"two dot slash":                   "././foo type=file\n",
+		"trailing slash":                  "./usr/ type=dir\n",
+		"nothing after the dot":           "./ type=dir\n",
+		"escaped slash dot dot":           "./usr\\057..\\057foo type=file\n",
+		"a dot dot name alone":            ".. type=dir\n",
+		"unknown command":                 "/bogus type=file\n",
+		"short escape":                    "./a\\04 type=file\n",
+		"escape at the end":               "./a\\0 type=file\n",
+		"bad escape digit":                "./a\\089 type=file\n",
+		"escape over 377":                 "./a\\400 type=file\n",
+		"a letter escape":                 "./a\\n type=file\n",
+		"NUL":                             "./a\\000b type=file\n",
+		"bad escape in a value":           "./a type=link link=x\\9\n",
+		"bad size":                        "./a type=file size=1x\n",
+		"negative size":                   "./a type=file size=-1\n",
+		"leading zero size":               "./a type=file size=01\n",
+		"huge size":                       "./a type=file size=99999999999999999999\n",
+		"short digest":                    "./a type=file sha256digest=abcd\n",
+		"non-hex digest":                  "./a type=file sha256digest=" + strings.Repeat("g", 64) + "\n",
+		"a key twice":                     "./a type=file type=dir\n",
+		"carriage return":                 "./a type=file size=3\r\n",
+		"continuation at the end":         "./a type=file \\",
+		"bad default":                     "/set size=zz\n./a type=file\n",
 	}
 	for name, in := range bad {
 		t.Run("bad "+name, func(t *testing.T) {
@@ -1060,4 +1060,84 @@ func FuzzParseMtree(f *testing.F) {
 			}
 		}
 	})
+}
+
+// Only ENOENT of a chain open is "not there": a link, or a file where a folder
+// should be, is a wrong level and an error.
+func TestPacmanAndDpkgWrongChainLevelIsNotAbsent(t *testing.T) {
+	notNone := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil || errors.Is(err, ErrPkgNone) {
+			t.Fatalf("%v", err)
+		}
+	}
+	swap := func(root, rel string, how string) {
+		p := filepath.Join(root, rel)
+		os.RemoveAll(p + ".real")
+		if err := os.Rename(p, p+".real"); err != nil {
+			t.Fatal(err)
+		}
+		switch how {
+		case "link":
+			if err := os.Symlink(filepath.Base(p)+".real", p); err != nil {
+				t.Fatal(err)
+			}
+		case "file":
+			put(t, p, "x")
+		}
+	}
+	for _, how := range []string{"link", "file"} {
+		for _, rel := range []string{"var/lib/pacman/local", "var/lib/pacman", "usr/bin"} {
+			t.Run("pacman "+how+" "+rel, func(t *testing.T) {
+				a := newFakeArch(t)
+				p := a.pacman()
+				swap(a.fs.root, rel, how)
+				_, err := p.Lookup([]string{"/usr/lib/x"})
+				notNone(t, err)
+				if rel == "var/lib/pacman" {
+					notNone(t, p.LockFree())
+				}
+			})
+		}
+		for _, rel := range []string{"var/lib/dpkg/info", "var/lib/dpkg"} {
+			t.Run("dpkg "+how+" "+rel, func(t *testing.T) {
+				f := newFakeSys(t)
+				d := f.dpkg()
+				swap(f.root, rel, how)
+				_, err := d.Lookup([]string{"/usr/lib/x"})
+				notNone(t, err)
+				if rel == "var/lib/dpkg" {
+					notNone(t, d.LockFree())
+				}
+			})
+		}
+	}
+}
+
+// An entry that vanishes during the scan is skipped, but if its folder might
+// be the wanted package's it is a doubt, like an unreadable one.
+func TestPacmanEntryVanishingDuringTheScan(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("foo", "/usr/lib/f", "F")
+	a.install("foo-bar", "/usr/lib/fb", "FB")
+	a.install("baz", "/usr/lib/z", "Z")
+	a.extraLocal["foo-3.0-1"] = map[string]string{"desc": "%NAME%\nfoo\n\n%VERSION%\n3.0-1\n\n"}
+	a.extraLocal["zzz-1-1"] = map[string]string{"desc": "%NAME%\nzzz\n\n%VERSION%\n1-1\n\n"}
+	c := a.checker()
+	root := filepath.Join(a.fs.root, a.dbRel, "local")
+	seen := map[string]int{}
+	c.Backends[0].(*Pacman).scanHook = func(n string) {
+		seen[n]++
+		// the first scan is the manager's question; the entries go in the second
+		if seen[n] == 2 && (n == "foo-3.0-1" || n == "zzz-1-1") {
+			os.RemoveAll(filepath.Join(root, n))
+		}
+	}
+	_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}, {Path: "/usr/lib/fb"}, {Path: "/usr/lib/z"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK || got[2].Status != PkgOK {
+		t.Fatalf("%+v", got)
+	}
 }

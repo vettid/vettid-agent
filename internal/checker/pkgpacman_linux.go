@@ -68,6 +68,7 @@ type Pacman struct {
 	Now      func() (int64, error)                            // CLOCK_BOOTTIME ns (tests replace it)
 	Sleep    func(ctx context.Context, d time.Duration) error // sleeps (tests replace it)
 	Run      PacmanRun                                        // runs a program (tests replace it)
+	scanHook func(entry string)                               // called before each local entry is looked at (tests)
 
 	mu    sync.Mutex
 	ready bool
@@ -135,6 +136,15 @@ func runProgram(ctx context.Context, prog string, args ...string) ([]byte, []byt
 	return nil, nil, -1, err
 }
 
+// chainAbsent says a folder chain's open failed because a level is not there.
+// Only ENOENT is that: a link (ENOTDIR under O_NOFOLLOW|O_DIRECTORY), a file
+// where a folder should be, or any other error is a wrong level, not an
+// absent database.
+func chainAbsent(err error) bool { return errors.Is(err, unix.ENOENT) }
+
+// Limit: the context given to WaitLock does not reach a pacman that is
+// running (Lookup has no context), so a cancel waits for the program's own
+// timeout.
 func (p *Pacman) run(prog string, args ...string) ([]byte, []byte, int, error) {
 	f := p.Run
 	if f == nil {
@@ -150,7 +160,7 @@ func (p *Pacman) findProg(prog string) (bool, error) {
 	dir, base := path.Split(prog)
 	dfd, err := p.chain(strings.Split(strings.Trim(dir, "/"), "/")...).Open()
 	if err != nil {
-		if absent(err) {
+		if chainAbsent(err) {
 			return false, nil
 		}
 		return false, err
@@ -223,7 +233,7 @@ func (p *Pacman) lockHeld() (bool, error) {
 	}
 	dfd, err := p.chain(p.dbRel...).Open()
 	if err != nil {
-		if absent(err) {
+		if chainAbsent(err) {
 			return false, ErrPkgNone
 		}
 		return false, err
@@ -411,8 +421,15 @@ func (p *Pacman) readLocal(lfd int) (*localIndex, error) {
 		if n == pacmanLocalVersionFile {
 			continue
 		}
+		if p.scanHook != nil {
+			p.scanHook(n)
+		}
 		var st unix.Stat_t
 		if err := unix.Fstatat(lfd, n, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) { // pacman removed it meanwhile; it can't be the match
+				ix.bad = append(ix.bad, n)
+				continue
+			}
 			return nil, errUnread
 		}
 		switch st.Mode & unix.S_IFMT {
@@ -424,7 +441,7 @@ func (p *Pacman) readLocal(lfd int) (*localIndex, error) {
 		}
 		efd, err := unix.Openat(lfd, n, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 		if err != nil {
-			ix.bad = append(ix.bad, n)
+			ix.bad = append(ix.bad, n) // gone meanwhile or not readable: skipped, and a doubt for its name's prefix
 			continue
 		}
 		var b []byte
@@ -491,7 +508,7 @@ func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 	}
 	lfd, err := p.chain(append(append([]string(nil), p.dbRel...), "local")...).Open()
 	if err != nil {
-		if absent(err) {
+		if chainAbsent(err) {
 			return nil, ErrPkgNone
 		}
 		return nil, err
@@ -721,7 +738,12 @@ func parseMtree(r io.Reader, want map[string]bool) (map[string]*mtreeRec, error)
 	for sc.Scan() {
 		line := sc.Text()
 		if !pending && strings.HasPrefix(strings.TrimLeft(line, " \t"), "#") {
-			continue // a comment line ends where it ends, whatever it ends with
+			if strings.HasSuffix(line, `\`) {
+				// libarchive's reader joins the next line into the comment; the
+				// other reading ends it here. Neither is emulated: refused.
+				return nil, errMtree
+			}
+			continue
 		}
 		if t, ok := strings.CutSuffix(line, `\`); ok {
 			cont.WriteString(t)
