@@ -391,6 +391,7 @@ type entry struct {
 	itemID   string
 	fieldID  string
 	host     string // item.proxy's
+	seconds  int    // item.proxy's asked lifetime; 0 for the default
 	fields   []string
 	body     json.RawMessage
 	sentWith pairing.Access
@@ -608,10 +609,19 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	case <-t.C:
 	case <-ctx.Done():
 	}
+	if beforeCollect != nil {
+		beforeCollect(c)
+	}
 	c.mu.Lock()
 	if e.done {
 		res, rerr := c.takeLocked(e)
 		c.mu.Unlock()
+		if res == nil && rerr == nil {
+			// Close dropped (and zeroed) the result between its arrival
+			// and this collection: the call has nothing to give, and
+			// never answers success without it.
+			return nil, ErrStopped
+		}
 		return c.report(ctx, res, rerr, budgetEnd)
 	}
 	if ctx.Err() != nil {
@@ -706,6 +716,11 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 	c.mu.Unlock()
 	return c.report(ctx, nil, rerr, time.Now().Add(c.o.Wait))
 }
+
+// beforeCollect, when set, runs in do between the request's end (or its
+// call's deadline) and the collection of its outcome: a test sees the
+// window through it.
+var beforeCollect func(*Client)
 
 // heldLocked counts the requests in flight and the results kept (kept
 // errors are small and do not count).
@@ -1126,6 +1141,10 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 			c.log.Warn("agent.request answered without the value again", "op", e.op, "id", e.id, "inner_id", e.wire)
 			c.finish(e, nil, ErrWithheld)
 			return false
+		case errors.Is(err, errProxyExpired):
+			c.log.Warn("agent.request: a proxy's time had run out when its answer arrived", "op", e.op, "id", e.id)
+			c.finish(e, nil, ErrProxyExpired)
+			return false
 		case err != nil:
 			c.log.Warn("agent.request answer not readable", "op", e.op, "id", e.id)
 			c.finish(e, nil, ErrProtocol)
@@ -1237,7 +1256,18 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		// lock; Status keeps only ErrRunHandedOn (the run's own answers
 		// are its to give). Likewise a proxy.
 		late, id, r, er := e.late, e.id, res, err
-		hand = func() { late(id, r, er) }
+		hand = func() {
+			// Late owns r once it returns. If it panics instead, r is
+			// zeroed on the way out: nothing else holds it.
+			owned := false
+			defer func() {
+				if !owned {
+					r.Wipe()
+				}
+			}()
+			late(id, r, er)
+			owned = true
+		}
 		res, err = nil, handedOn
 		c.log.Info("agent.request: a late outcome was handed to its run or proxy", "op", e.op, "id", e.id, "value", r != nil)
 	}

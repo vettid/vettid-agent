@@ -3,6 +3,7 @@ package request
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -20,8 +21,12 @@ const OpProxy = "item.proxy"
 
 // Bounds of item.proxy and of a proxy binding (VAULT-MESSAGING §10.11).
 const (
-	MinProxySeconds = 60
-	MaxProxySeconds = 3600
+	MinProxySeconds     = 60
+	MaxProxySeconds     = 3600
+	DefaultProxySeconds = 900
+	// proxySkew is the clock skew allowed on an answer's expires_at, as
+	// on an approval's exp (ApprovalTTL; chosen; not in the spec).
+	proxySkew = time.Minute
 	// MaxProxyHeader and MaxProxyPrefix bound the binding's header name
 	// and prefix.
 	MaxProxyHeader = 64
@@ -40,8 +45,15 @@ type ProxyRequest struct {
 	Seconds int
 	// Late is RunRequest.Late's counterpart: the proxy's final outcome
 	// when it comes after Proxy returned (pending, or an error with the
-	// request's id), with the request's id. The value it hands on is
-	// Late's to wipe.
+	// request's id), with the request's id. It is called once, on the
+	// request's goroutine, after the client's lock is released, and must
+	// not block for long. The client checks that it is not closing before
+	// it calls Late, but the access session may end between that check
+	// and the call: Late must check its own session (and that its proxy
+	// is still wanted) before it opens anything, and wipe res if it does
+	// not. Once Late returns, res is Late's to wipe; if Late panics, res
+	// is wiped on the way out. Without Late a late value is zeroed on
+	// arrival (ErrProxyNotOpened, ErrProxyLate).
 	Late func(id string, res *Result, err *Error)
 }
 
@@ -64,9 +76,12 @@ func (r *ProxyRequest) check() *Error {
 
 // ProxyHostProblem says what is wrong with h as a proxy's host, or "": a
 // lower-case DNS name of at least two labels, at most 253 bytes, with an
-// optional :port (1 to 65,535, no leading zero); no IP literal (a
-// numeric last label included), not localhost or under it, no wildcard
-// (VAULT-MESSAGING §10.11, the binding's rule).
+// optional :port (1 to 65,535, no leading zero); no IP literal, not
+// localhost or under it, no wildcard (VAULT-MESSAGING §10.11, the
+// binding's rule). A last label that starts with a digit is refused as
+// an IP literal in another notation (1.2.3, 0x7f.1): the vault refuses an
+// all-digit one or one that starts with "0x", so this refuses all that
+// it does and a little more (no top-level domain starts with a digit).
 func ProxyHostProblem(h string) string {
 	name := h
 	if i := strings.LastIndexByte(h, ':'); i >= 0 {
@@ -99,7 +114,7 @@ func ProxyHostProblem(h string) string {
 			}
 		}
 	}
-	if strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+	if c := labels[len(labels)-1][0]; c >= '0' && c <= '9' {
 		return "is an IP address, not a name"
 	}
 	return ""
@@ -115,11 +130,29 @@ func ProxyHostKey(h string) string {
 }
 
 // refusedProxyHeaders are the header names a binding may not use:
-// hop-by-hop fields, Host, Content-Length and Cookie (§10.11).
-var refusedProxyHeaders = map[string]bool{
-	"connection": true, "keep-alive": true, "proxy-authenticate": true, "proxy-authorization": true,
-	"proxy-connection": true, "te": true, "trailer": true, "transfer-encoding": true, "upgrade": true,
-	"host": true, "content-length": true, "cookie": true,
+// hop-by-hop fields, Host, Content-Length and Cookie (§10.11), in lower
+// case.
+var refusedProxyHeaders = []string{
+	"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+	"proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+	"host", "content-length", "cookie",
+}
+
+// asciiFold reports whether b equals lower, a lower-case ASCII string,
+// with ASCII letters compared without case. It makes no copy of b.
+func asciiFold(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // validProxyHeader reports whether h is a binding's header name: an HTTP
@@ -134,7 +167,12 @@ func validProxyHeader(h []byte) bool {
 			return false
 		}
 	}
-	return !refusedProxyHeaders[strings.ToLower(string(h))]
+	for _, r := range refusedProxyHeaders {
+		if asciiFold(h, r) {
+			return false
+		}
+	}
+	return true
 }
 
 // headerSafe reports whether b can go in an HTTP header's value: visible
@@ -168,7 +206,7 @@ func (c *Client) Proxy(ctx context.Context, r ProxyRequest) (*Outcome, error) {
 	if err != nil {
 		return nil, badInput("the request could not be encoded")
 	}
-	e := &entry{op: OpProxy, itemID: r.ItemID, fieldID: r.FieldID, host: r.Host, body: body, late: r.Late}
+	e := &entry{op: OpProxy, itemID: r.ItemID, fieldID: r.FieldID, host: r.Host, seconds: r.Seconds, body: body, late: r.Late}
 	out, err := c.do(ctx, e)
 	if out != nil && out.Result != nil {
 		// As for a run: a proxy opened with it is kept under its
@@ -194,61 +232,93 @@ type ProxyValue struct {
 	ExpiresAt time.Time
 }
 
+// proxyAnswerMembers are the members item.proxy's answer has (§10.11);
+// "withheld" is parse's.
+var proxyAnswerMembers = map[string]bool{"item_id": true, "field_id": true, "value": true, "header": true,
+	"prefix": true, "host": true, "expires_at": true}
+
+// errProxyExpired: the answer's expires_at had passed when it arrived.
+var errProxyExpired = errors.New("request: the proxy's time had run out")
+
 // parseProxy reads item.proxy's answer {item_id, field_id, value, header,
-// prefix, host, expires_at}. A missing `value` is the vault's cached copy
-// (errWithheld). Anything else wrong is not an answer (errParse), and
-// what was decoded of it is zeroed:
+// prefix, host, expires_at}, members spelled exactly so, each once. A
+// missing `value` is the vault's cached copy (errWithheld). An
+// expires_at already past is errProxyExpired: nothing of the answer is
+// decoded. Anything else wrong is not an answer (errParse), and what was
+// decoded of it is zeroed:
+//   - any other member, a member given twice, or one spelled in another
+//     case;
 //   - an answer about another item or field, or for another host;
-//   - a member given twice (in any case, as encoding/json would match it)
-//     among value, header and prefix;
-//   - a value that is not a string, over MaxRunValue bytes, empty, or
-//     not safe in a header (visible ASCII and spaces only);
+//   - a missing header, prefix, host or expires_at;
+//   - a value that is not a string, over MaxRunValue bytes, or not safe
+//     in a header (visible ASCII and spaces only; an empty value passes,
+//     and the prefix is sent alone);
 //   - a header that is not a binding's header name, a prefix over
 //     MaxProxyPrefix bytes or not visible ASCII;
-//   - an expires_at that is not an RFC 3339 time.
+//   - an expires_at that is not a §10.1 time (UTC, milliseconds), or
+//     further ahead than the seconds asked (900 when not given) and a
+//     minute of clock skew.
 //
 // The value, header and prefix are decoded straight from the body into
 // buffers of their own: no other copy of them is made.
 func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
-	rawValue, nValue, ok := member(body, "value")
-	if !ok {
+	got := map[string][]byte{}
+	bad := false
+	if !eachMember(body, func(key, raw []byte) {
+		name := string(key) // a name, not secret
+		if !proxyAnswerMembers[name] || got[name] != nil {
+			bad = true
+			return
+		}
+		got[name] = raw
+	}) || bad {
 		return nil, errParse
 	}
-	rawHeader, nHeader, _ := member(body, "header")
-	rawPrefix, nPrefix, _ := member(body, "prefix")
-	if nValue > 1 || nHeader > 1 || nPrefix > 1 {
+	// str reads a member that must be a JSON string (not a value).
+	str := func(name string) (string, bool) {
+		raw := got[name]
+		var v string
+		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &v) != nil {
+			return "", false
+		}
+		return v, true
+	}
+	itemID, iok := str("item_id")
+	fieldID, fok := str("field_id")
+	if !iok || !fok || itemID != e.itemID || fieldID != e.fieldID {
 		return nil, errParse
 	}
-	// encoding/json skips value, header and prefix here.
-	var b struct {
-		ItemID    string `json:"item_id"`
-		FieldID   string `json:"field_id"`
-		Host      string `json:"host"`
-		ExpiresAt string `json:"expires_at"`
-	}
-	switch {
-	case json.Unmarshal(body, &b) != nil || b.ItemID != e.itemID || b.FieldID != e.fieldID:
-		return nil, errParse
-	case nValue == 0:
+	if got["value"] == nil {
 		return nil, errWithheld
-	case ProxyHostProblem(b.Host) != "" || ProxyHostKey(b.Host) != ProxyHostKey(e.host):
+	}
+	host, hok := str("host")
+	expText, eok := str("expires_at")
+	if !hok || !eok || got["header"] == nil || got["prefix"] == nil ||
+		ProxyHostProblem(host) != "" || ProxyHostKey(host) != ProxyHostKey(e.host) {
 		return nil, errParse
 	}
-	exp, err := time.Parse(time.RFC3339Nano, b.ExpiresAt)
+	exp, err := envelope.ParseTS(expText)
 	if err != nil {
 		return nil, errParse
 	}
-	p := &ProxyValue{ItemID: b.ItemID, FieldID: b.FieldID, Host: b.Host, ExpiresAt: exp}
-	res := &Result{Op: OpProxy, Proxy: p}
-	var vok, hok, pok bool
-	p.Value, vok = decodeValue(rawValue)
-	p.Header, hok = decodeShort(rawHeader, MaxProxyHeader)
-	p.Prefix, pok = decodeShort(rawPrefix, MaxProxyPrefix)
-	if nPrefix == 0 {
-		p.Prefix, pok = []byte{}, true
+	asked := e.seconds
+	if asked == 0 {
+		asked = DefaultProxySeconds
 	}
-	if !vok || !hok || !pok || nHeader == 0 || len(p.Value) == 0 || !headerSafe(p.Value) ||
-		!validProxyHeader(p.Header) || !headerSafe(p.Prefix) {
+	now := time.Now()
+	switch {
+	case exp.After(now.Add(time.Duration(asked)*time.Second + proxySkew)):
+		return nil, errParse
+	case !exp.After(now):
+		return nil, errProxyExpired
+	}
+	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp}
+	res := &Result{Op: OpProxy, Proxy: p}
+	var vok, hdok, pok bool
+	p.Value, vok = decodeValue(got["value"])
+	p.Header, hdok = decodeShort(got["header"], MaxProxyHeader)
+	p.Prefix, pok = decodeShort(got["prefix"], MaxProxyPrefix)
+	if !vok || !hdok || !pok || !headerSafe(p.Value) || !validProxyHeader(p.Header) || !headerSafe(p.Prefix) {
 		res.Wipe()
 		return nil, errParse
 	}
@@ -281,6 +351,7 @@ const (
 	TextProxyPending   = "Your vault has not answered this proxy yet; it is asking your phone. Once it is approved, the proxy opens on its own: get its address with leash.check_status. If the connector's service stops first, or the connection to your vault ends, the proxy does not open."
 	TextProxyNotOpened = "Your phone approved the proxy, but the connector could not open it then, so no proxy was opened. Try again."
 	TextProxyLate      = "Your vault's answer came after this call ended, so no proxy was opened. Try again."
+	TextProxyExpired   = "Your vault's answer came after the proxy's time had run out, so no proxy was opened. Try again."
 )
 
 // ErrProxyNotOpened and ErrProxyLate are ErrRunNotStarted and ErrRunLate
@@ -290,6 +361,9 @@ var (
 	ErrProxyNotOpened = &Error{Code: "proxy_not_opened", Text: TextProxyNotOpened}
 	ErrProxyLate      = &Error{Code: "proxy_not_opened", Text: TextProxyLate}
 	ErrProxyHandedOn  = &Error{Code: "internal_error", Text: "This proxy's address is kept by the proxy itself. Check again with leash.check_status."}
+	// ErrProxyExpired is an answer whose expires_at had passed when it
+	// arrived (chosen; not in the spec).
+	ErrProxyExpired = &Error{Code: "proxy_not_opened", Text: TextProxyExpired}
 )
 
 // handsOn reports whether op's value goes to something the connector

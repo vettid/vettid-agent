@@ -3,6 +3,7 @@ package request
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/vaultconn"
+	"github.com/vettid/vettid-vault/features/itemspec"
+	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
 const proxyHost = "api.example.com"
@@ -24,9 +27,14 @@ func proxyReq() ProxyRequest { return ProxyRequest{ItemID: itemID, FieldID: "pw"
 // empty text leaves the member out.
 type proxyAnswer struct{ item, field, host, header, prefix, value, expires, extra string }
 
+// expIn is an expires_at d from now, as JSON text (§10.1's form).
+func expIn(d time.Duration) string {
+	return `"` + time.Now().Add(d).UTC().Format(envelope.TSLayout) + `"`
+}
+
 func goodProxy() proxyAnswer {
 	return proxyAnswer{item: `"` + itemID + `"`, field: `"pw"`, host: `"` + proxyHost + `"`, header: `"Authorization"`,
-		prefix: `"Bearer "`, value: `"` + secret + `"`, expires: `"2030-01-02T03:04:05.678Z"`}
+		prefix: `"Bearer "`, value: `"` + secret + `"`, expires: expIn(10 * time.Minute)}
 }
 
 func (a proxyAnswer) body() string {
@@ -86,9 +94,9 @@ func TestProxySendsAndParses(t *testing.T) {
 		t.Fatalf("Proxy: %+v, %v", out, err)
 	}
 	p := out.Result.Proxy
-	want := time.Date(2030, 1, 2, 3, 4, 5, 678e6, time.UTC)
+	left := time.Until(p.ExpiresAt)
 	if string(p.Value) != secret || string(p.Header) != "Authorization" || string(p.Prefix) != "Bearer " || p.Host != proxyHost ||
-		!p.ExpiresAt.Equal(want) || p.ItemID != itemID || p.FieldID != "pw" || out.Result.Op != OpProxy {
+		left < 9*time.Minute || left > 10*time.Minute || p.ItemID != itemID || p.FieldID != "pw" || out.Result.Op != OpProxy {
 		t.Fatalf("answer: %s %q %q %q", p, p.Value, p.Header, p.Prefix)
 	}
 	copies := e.conn.copies()
@@ -108,11 +116,31 @@ func TestProxySendsAndParses(t *testing.T) {
 			t.Errorf("printed form holds the prefix: %s", s)
 		}
 	}
+	// Every verb gives String, so no form spells the bytes out (%#v
+	// and %x would, as []byte{0x73, …} or hex).
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%x", "%q"} {
+		if got := fmt.Sprintf(verb, *p); got != p.String() {
+			t.Errorf("%s gives %s", verb, got)
+		}
+	}
 	j, _ := json.Marshal(out.Result.Proxy)
 	noSecretIn(t, "JSON", string(j))
+	// Nor as encoding/json writes a []byte: base64.
+	for _, b := range [][]byte{p.Value, p.Prefix, append(slices.Clone(p.Prefix), p.Value...)} {
+		b64 := base64.StdEncoding.EncodeToString(b)
+		if strings.Contains(string(j), b64[:len(b64)-4]) {
+			t.Errorf("the JSON form holds %d bytes in base64: %s", len(b), j)
+		}
+	}
+	if !strings.Contains(string(j), `"value_bytes":17`) {
+		t.Errorf("JSON: %s", j)
+	}
 	var lb bytes.Buffer
 	slog.New(slog.NewTextHandler(&lb, nil)).Info("x", "res", *out.Result)
 	noSecretIn(t, "slog", lb.String())
+	if !strings.Contains(lb.String(), "value_bytes=17") || strings.Contains(lb.String(), "Bearer") {
+		t.Errorf("slog: %s", lb.String())
+	}
 	if n := len(bufs()); n != 3 {
 		t.Fatalf("%d buffers decoded; want the value, the header and the prefix", n)
 	}
@@ -123,13 +151,13 @@ func TestProxySendsAndParses(t *testing.T) {
 
 	// seconds, when given; a host with a port.
 	r := proxyReq()
-	r.Seconds, r.Host = 300, "api.example.com:443"
+	r.Seconds, r.Host = 600, "api.example.com:443"
 	if _, err := e.c.Proxy(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
 	m = nil
 	_ = json.Unmarshal([]byte(e.conn.copies()[1].body), &m)
-	if m["seconds"] != float64(300) || m["host"] != "api.example.com:443" {
+	if m["seconds"] != float64(600) || m["host"] != "api.example.com:443" {
 		t.Errorf("sent %v", m)
 	}
 }
@@ -168,6 +196,10 @@ func TestProxyCheckRefuses(t *testing.T) {
 		"too long":       func(r *ProxyRequest) { r.Host = strings.Repeat("a.", 127) + "com" },
 		"long label":     func(r *ProxyRequest) { r.Host = strings.Repeat("a", 64) + ".com" },
 		"non-ASCII host": func(r *ProxyRequest) { r.Host = "äpi.example.com" },
+		"hyphen at end":  func(r *ProxyRequest) { r.Host = "api-.example.com" },
+		"254 bytes":      func(r *ProxyRequest) { r.Host = name254 },
+		"digit TLD":      func(r *ProxyRequest) { r.Host = "example.1a" },
+		"0x TLD":         func(r *ProxyRequest) { r.Host = "example.0x1f" },
 	}
 	for name, mod := range bad {
 		r := proxyReq()
@@ -181,7 +213,7 @@ func TestProxyCheckRefuses(t *testing.T) {
 	if n := len(e.conn.copies()); n != 0 {
 		t.Fatalf("%d requests sent", n)
 	}
-	for _, h := range []string{"api.example.com:8443", "a.b", "x-1.example.co.uk:1", strings.Repeat("a", 63) + ".com"} {
+	for _, h := range []string{"api.example.com:8443", "a.b", "x-1.example.co.uk:1", strings.Repeat("a", 63) + ".com", name253, "1.example.com"} {
 		r := proxyReq()
 		r.Host, r.Seconds = h, 60
 		// Sent: the answer (for another host) is not this request's.
@@ -196,6 +228,43 @@ func TestProxyCheckRefuses(t *testing.T) {
 	r.Seconds = 3600
 	if _, err := e.c.Proxy(context.Background(), r); err != nil {
 		t.Errorf("3600 s: %v", err)
+	}
+}
+
+// name253 and name254 are host names of 253 and 254 bytes.
+var (
+	name253 = strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 57) + ".com"
+	name254 = strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 58) + ".com"
+)
+
+// TestProxyHostParity: whatever host the connector accepts, the vault's
+// binding rule accepts too (features/itemspec at the pinned version);
+// the connector refuses a few more, each a last label that starts with
+// a digit.
+func TestProxyHostParity(t *testing.T) {
+	if len(name253) != 253 || len(name254) != 254 {
+		t.Fatal("bad fixtures")
+	}
+	hosts := []string{"api.example.com", "api.example.com:443", "api.example.com:8443", "a.b", "a.b:1", "a.b:65535",
+		"a.b:65536", "a.b:0", "a.b:01", "a.b:", "a.b:+1", "a.b: 1", "x-1.example.co.uk", "-a.b", "a-.b", "a..b", ".a.b",
+		"a.b.", "A.b", "a.B", "localhost", "a.localhost", "intranet", "127.0.0.1", "[::1]", "::1", "1.2.3", "0x7f.1",
+		"2130706433", "a.1", "a.1a", "a.0x", "a.0xg", "a.x0", "a.b1", "*.a.b", "a_b.c", "a.b/c", "u@a.b", "äpi.a.b",
+		name253, name254, strings.Repeat("a", 63) + ".com", strings.Repeat("a", 64) + ".com", "1a.example.com", ""}
+	for _, h := range hosts {
+		ours, vaults := ProxyHostProblem(h) == "", itemspec.ValidProxyHost(h)
+		switch {
+		case ours && !vaults:
+			t.Errorf("%q: the connector accepts it, the vault refuses it", h)
+		case !ours && vaults:
+			name := h
+			if i := strings.LastIndexByte(h, ':'); i >= 0 {
+				name = h[:i]
+			}
+			last := name[strings.LastIndexByte(name, '.')+1:]
+			if last == "" || last[0] < '0' || last[0] > '9' {
+				t.Errorf("%q: refused by the connector only, not for a digit-led last label", h)
+			}
+		}
 	}
 }
 
@@ -217,7 +286,6 @@ func TestProxyAnswerRefused(t *testing.T) {
 		"value CR LF":         func(a *proxyAnswer) { a.value = `"` + secret + `\r\nX-Other: 1"` },
 		"value NUL":           func(a *proxyAnswer) { a.value = `"` + secret + `\u0000"` },
 		"value non-ASCII":     func(a *proxyAnswer) { a.value = `"` + secret + `é"` },
-		"value empty":         func(a *proxyAnswer) { a.value = `""` },
 		"value number":        func(a *proxyAnswer) { a.value = `12345` },
 		"value too long":      func(a *proxyAnswer) { a.value = `"` + strings.Repeat("a", MaxRunValue+1) + `"` },
 		"no header":           func(a *proxyAnswer) { a.header = "" },
@@ -237,7 +305,33 @@ func TestProxyAnswerRefused(t *testing.T) {
 		"prefix null":         func(a *proxyAnswer) { a.prefix = `null` },
 		"no expiry":           func(a *proxyAnswer) { a.expires = "" },
 		"bad expiry":          func(a *proxyAnswer) { a.expires = `"tomorrow"` },
-		"not an object":       func(a *proxyAnswer) { *a = proxyAnswer{extra: "x"} },
+		"expiry not ms":       func(a *proxyAnswer) { a.expires = `"` + time.Now().Add(time.Minute).UTC().Format(time.RFC3339) + `"` },
+		"expiry offset": func(a *proxyAnswer) {
+			a.expires = `"` + time.Now().Add(time.Minute).Format("2006-01-02T15:04:05.000-07:00") + `"`
+		},
+		"expiry number":  func(a *proxyAnswer) { a.expires = `123` },
+		"expiry too far": func(a *proxyAnswer) { a.expires = expIn(17 * time.Minute) },
+		"no prefix":      func(a *proxyAnswer) { a.prefix = "" },
+		"item twice":     func(a *proxyAnswer) { a.extra = `"item_id":"` + itemID + `"` },
+		"field twice":    func(a *proxyAnswer) { a.extra = `"field_id":"pw"` },
+		"host twice":     func(a *proxyAnswer) { a.extra = `"host":"` + proxyHost + `"` },
+		"expiry twice":   func(a *proxyAnswer) { a.extra = `"expires_at":` + expIn(time.Minute) },
+		"VALUE":          func(a *proxyAnswer) { a.value, a.extra = "", `"VALUE":"`+secret+`"` },
+		"Header":         func(a *proxyAnswer) { a.header, a.extra = "", `"Header":"Authorization"` },
+		"unknown member": func(a *proxyAnswer) { a.extra = `"note":"x"` },
+		"host number":    func(a *proxyAnswer) { a.host = `443` },
+		"item null":      func(a *proxyAnswer) { a.item = `null` },
+		"value DEL":      func(a *proxyAnswer) { a.value = `"` + secret + `\u007f"` },
+		"value 0x1f":     func(a *proxyAnswer) { a.value = `"` + secret + `\u001f"` },
+		"value TAB":      func(a *proxyAnswer) { a.value = `"` + secret + `\t"` },
+		"prefix DEL":     func(a *proxyAnswer) { a.prefix = `"Bearer\u007f"` },
+		"prefix 0x1f":    func(a *proxyAnswer) { a.prefix = `"Bearer\u001f"` },
+		"prefix TAB":     func(a *proxyAnswer) { a.prefix = `"Bearer\t"` },
+		"not an object":  func(a *proxyAnswer) { *a = proxyAnswer{extra: "x"} },
+	}
+	// Every refused header name, in another case.
+	for _, h := range refusedProxyHeaders {
+		cases["header "+h] = func(a *proxyAnswer) { a.header = `"` + strings.ToUpper(h[:1]) + h[1:] + `"` }
 	}
 	for name, mod := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -264,42 +358,137 @@ func TestProxyAnswerRefused(t *testing.T) {
 		})
 	}
 	for name, mod := range map[string]func(*proxyAnswer){
-		"explicit port": func(a *proxyAnswer) { a.host = `"api.example.com:443"` },
-		"no prefix":     func(a *proxyAnswer) { a.prefix = "" },
-		"empty prefix":  func(a *proxyAnswer) { a.prefix = `""` },
-		"header case":   func(a *proxyAnswer) { a.header = `"x-api-key"` },
+		"explicit port":   func(a *proxyAnswer) { a.host = `"api.example.com:443"` },
+		"empty prefix":    func(a *proxyAnswer) { a.prefix = `""` },
+		"header case":     func(a *proxyAnswer) { a.header = `"x-api-key"` },
+		"header Te-Foo":   func(a *proxyAnswer) { a.header = `"Te-Foo"` },
+		"header Hosts":    func(a *proxyAnswer) { a.header = `"Hosts"` },
+		"under 60 s left": func(a *proxyAnswer) { a.expires = expIn(30 * time.Second) },
+		"spaces":          func(a *proxyAnswer) { a.value = `" ` + secret + ` "` },
+		"empty value":     func(a *proxyAnswer) { a.value = `""` },
 	} {
 		a := goodProxy()
 		mod(&a)
 		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(a.body()), nil }, nil)
 		out, err := e.c.Proxy(context.Background(), proxyReq())
-		if err != nil || out.Result == nil || string(out.Result.Proxy.Value) != secret {
+		if err != nil || out.Result == nil {
 			t.Errorf("%s: %+v, %v", name, out, err)
 			continue
 		}
+		want := map[string]string{"spaces": " " + secret + " ", "empty value": ""}[name]
+		if _, special := map[string]bool{"spaces": true, "empty value": true}[name]; !special {
+			want = secret
+		}
+		if got := string(out.Result.Proxy.Value); got != want {
+			t.Errorf("%s: value %q", name, got)
+		}
+		out.Result.Wipe()
+	}
+	// A proxy asked for 3,600 seconds may end an hour ahead.
+	a := goodProxy()
+	a.expires = expIn(time.Hour)
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(a.body()), nil }, nil)
+	r := proxyReq()
+	r.Seconds = 3600
+	if out, err := e.c.Proxy(context.Background(), r); err != nil {
+		t.Errorf("an hour: %v", err)
+	} else {
 		out.Result.Wipe()
 	}
 }
 
 // TestProxyWithheldAskedAgain: an answer without `value` (the vault's
-// cached copy) is asked again once; the value comes from that one.
+// cached copy, marked withheld or not: §8.2's backstop) is asked again
+// once; the value comes from that one.
 func TestProxyWithheldAskedAgain(t *testing.T) {
-	e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
-		if n == 1 {
-			a := goodProxy()
-			a.value, a.extra = "", `"withheld":true`
-			return ok(a.body()), nil
+	for _, extra := range []string{`"withheld":true`, ""} {
+		e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				a := goodProxy()
+				a.value, a.extra = "", extra
+				return ok(a.body()), nil
+			}
+			return ok(goodProxy().body()), nil
+		}, nil)
+		out, err := e.c.Proxy(context.Background(), proxyReq())
+		if err == nil && out.Pending {
+			out, err = status(t, e, out.RequestID)
 		}
-		return ok(goodProxy().body()), nil
+		if err != nil || out.Result == nil || string(out.Result.Proxy.Value) != secret || len(e.conn.copies()) != 2 {
+			t.Fatalf("%q: %+v, %v, %d copies", extra, out, err, len(e.conn.copies()))
+		}
+		out.Result.Wipe()
+	}
+}
+
+// TestProxyExpiredOnArrival: an answer whose expires_at has passed when
+// it arrives (a delayed grant) opens nothing: within the call, and
+// through Late after a referral, it is proxy_not_opened with
+// TextProxyExpired, and nothing of the value, header or prefix is
+// decoded.
+func TestProxyExpiredOnArrival(t *testing.T) {
+	expired := goodProxy()
+	expired.expires = expIn(-time.Second)
+	isExpired := func(err error) bool {
+		var re *Error
+		return errors.As(err, &re) && re.Code == "proxy_not_opened" && re.Text == TextProxyExpired
+	}
+	bufs := captureBufs(t)
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(expired.body()), nil }, nil)
+	if out, err := e.c.Proxy(context.Background(), proxyReq()); out != nil || !isExpired(err) {
+		t.Errorf("within the call: %+v, %v", out, err)
+	}
+
+	approve := make(chan struct{})
+	approveNow := sync.OnceFunc(func() { close(approve) })
+	t.Cleanup(approveNow)
+	var e2 *env
+	e2 = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		waiting(e2, id, time.Now().Add(5*time.Second))
+		<-approve
+		return ok(expired.body()), nil
 	}, nil)
+	type got struct {
+		res *Result
+		err *Error
+	}
+	lates := make(chan got, 1)
+	r := proxyReq()
+	r.Late = func(_ string, res *Result, err *Error) { lates <- got{res, err} }
+	out, err := e2.c.Proxy(context.Background(), r)
+	if err != nil || !out.Pending {
+		t.Fatalf("Proxy: %+v, %v", out, err)
+	}
+	approveNow()
+	select {
+	case g := <-lates:
+		if g.res != nil || !isExpired(g.err) {
+			t.Errorf("Late: %+v, %v", g.res, g.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Late was not called")
+	}
+	if n := len(bufs()); n != 0 {
+		t.Errorf("%d buffers decoded for an expired answer", n)
+	}
+}
+
+// TestProxyCloseBeforeCollect: Close that drops a success between its
+// arrival and its collection by the call gives the call ErrStopped,
+// never success without a result; the value, header and prefix are
+// zeroed.
+func TestProxyCloseBeforeCollect(t *testing.T) {
+	bufs := captureBufs(t)
+	beforeCollect = func(c *Client) { c.Close() }
+	t.Cleanup(func() { beforeCollect = nil })
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(goodProxy().body()), nil }, nil)
 	out, err := e.c.Proxy(context.Background(), proxyReq())
-	if err == nil && out.Pending {
-		out, err = status(t, e, out.RequestID)
+	if out != nil || !errors.Is(err, ErrStopped) {
+		t.Fatalf("%+v, %v; want ErrStopped", out, err)
 	}
-	if err != nil || out.Result == nil || string(out.Result.Proxy.Value) != secret || len(e.conn.copies()) != 2 {
-		t.Fatalf("%+v, %v, %d copies", out, err, len(e.conn.copies()))
+	if len(bufs()) != 3 || !allZero(bufs()) {
+		t.Errorf("%d buffers, zeroed: %v", len(bufs()), allZero(bufs()))
 	}
-	out.Result.Wipe()
 }
 
 // TestProxyLate: a proxy referred to the phone returns pending with the

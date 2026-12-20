@@ -266,18 +266,33 @@ func parseRun(e *entry, body json.RawMessage) (*Result, error) {
 // them: it returns the last one's raw text, a part of body, and how many
 // there are. It reports false if body is not a JSON object.
 func member(body []byte, name string) (raw []byte, n int, ok bool) {
+	ok = eachMember(body, func(key, v []byte) {
+		if key != nil && bytes.EqualFold(key, []byte(name)) {
+			raw, n = v, n+1
+		}
+	})
+	return raw, n, ok
+}
+
+// eachMember calls f with each member of the JSON object body, in order:
+// its decoded name (nil when it is over 64 bytes of JSON: no name this
+// package reads is that long) and its value's raw text, a part of body.
+// The name's buffer is reused between calls. It reports false, calling
+// nothing, if body is not a JSON object.
+func eachMember(body []byte, f func(key, raw []byte)) bool {
 	if !json.Valid(body) {
-		return nil, 0, false
+		return false
 	}
 	s := trimSpace(body)
 	if len(s) == 0 || s[0] != '{' {
-		return nil, 0, false
+		return false
 	}
 	key := make([]byte, 0, 64)
 	i := skipSpace(s, 1)
 	for i < len(s) && s[i] == '"' {
 		end := stringEnd(s, i)
-		// A key is not secret; one too long to be "value" is not decoded.
+		// A key is not secret; one too long to be a name read here is
+		// not decoded.
 		var keyOK bool
 		key, keyOK = key[:0], false
 		if end-i <= 64 {
@@ -286,15 +301,17 @@ func member(body []byte, name string) (raw []byte, n int, ok bool) {
 		i = skipSpace(s, end)
 		i = skipSpace(s, i+1) // the colon
 		vEnd := valueEnd(s, i)
-		if keyOK && bytes.EqualFold(key, []byte(name)) {
-			raw, n = s[i:vEnd], n+1
+		if keyOK {
+			f(key, s[i:vEnd])
+		} else {
+			f(nil, s[i:vEnd])
 		}
 		i = skipSpace(s, vEnd)
 		if i < len(s) && s[i] == ',' {
 			i = skipSpace(s, i+1)
 		}
 	}
-	return raw, n, true
+	return true
 }
 
 // The scanners below run on text json.Valid accepted.
