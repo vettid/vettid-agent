@@ -258,10 +258,13 @@ func programMain() int {
 	_, _ = os.Stderr.WriteString(stderrMarker)
 	if os.Getenv(outliveEnv) == "1" {
 		// A child that holds neither output, so they end with the
-		// program, and is still running at the run's end.
+		// program, and is still running at the run's end. Detached: with
+		// no console, none is made for it, so the job holds the child
+		// alone (a console host would be a second process).
 		exe, _ := os.Executable()
 		cmd := exec.Command(exe)
 		cmd.Env = []string{outliveChildEnv + "=1", "SystemRoot=" + os.Getenv("SystemRoot")}
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
 		_ = cmd.Start()
 	}
 	return 0
