@@ -4,6 +4,8 @@ package checker
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -22,7 +24,10 @@ func TestPkgOwnerStateFromTheStatusFile(t *testing.T) {
 		{"install ok triggers-awaited", "triggers_awaited"},
 		{"install ok triggers-pending", "triggers_pending"},
 		{"install ok not-installed", "not_installed"},
-		{"hold ok installed", "want_hold_ok"},
+		{"hold ok installed", PkgOK}, // a hold is a selection, not a state
+		{"deinstall ok installed", "want_deinstall_ok"},
+		{"purge ok installed", "want_purge_ok"},
+		{"install reinstreq installed", "want_install_reinstreq"},
 		{"-", "no_status"}, // no Status line
 	} {
 		f := newFakeSys(t)
@@ -95,5 +100,105 @@ func TestPackagePolicyHalfInstalledOwnerIsNotChecked(t *testing.T) {
 	if !slicesHas(p.NotChecked, "pkg_half_installed:ok.policy") || len(p.Admin) != 0 || len(p.Files) != 0 ||
 		strings.Join(p.Reported, " ") != "pkg_helper:gsd-backlight-helper" {
 		t.Fatalf("%+v", p)
+	}
+}
+
+// A leftover stanza of another architecture or version: exactly one installed
+// and the others only config-files or not-installed passes; any other mix is
+// not checked.
+func TestPkgUnqualifiedNameWithLeftoverStanzas(t *testing.T) {
+	cases := []struct {
+		name  string
+		other string // the second stanza's Status
+		want  PkgStatus
+	}{
+		{"config-files leftover", "deinstall ok config-files", PkgOK},
+		{"not-installed leftover", "deinstall ok not-installed", PkgOK},
+		{"two installed", "install ok installed", PkgOK},
+		{"half-installed other", "install ok half-installed", "half_installed"},
+		{"unpacked other", "install ok unpacked", "unpacked"},
+	}
+	for _, tc := range cases {
+		f := newFakeSys(t)
+		f.install("foo", "/usr/libexec/h", "AAAA")
+		f.flush()
+		appendStanza(t, f, "foo", "i386", tc.other)
+		if got := one(f, "/usr/libexec/h"); got.Status != tc.want {
+			t.Errorf("%s: %+v, want %s", tc.name, got, tc.want)
+		}
+	}
+	// No stanza of it installed: not checked.
+	f := newFakeSys(t)
+	f.install("foo", "/usr/libexec/h", "AAAA")
+	f.status["foo"] = "deinstall ok config-files"
+	f.flush()
+	appendStanza(t, f, "foo", "i386", "deinstall ok config-files")
+	if got := one(f, "/usr/libexec/h"); got.Status != "config_files" {
+		t.Errorf("none installed: %+v", got)
+	}
+}
+
+func appendStanza(t *testing.T, f *fakeSys, pkg, arch, status string) {
+	t.Helper()
+	f.checker() // makes polkitd's package first: that rewrites the status file
+	p := filepath.Join(f.root, "var/lib/dpkg/status")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, p, string(b)+"Package: "+pkg+"\nArchitecture: "+arch+"\nStatus: "+status+"\n\n")
+}
+
+// What shows a regular file where a link stands: a Conffiles entry, or a
+// package with no md5sums file at all.
+func TestPkgLinkReplacingAConffileOrAFileOfAPackageWithoutMd5sums(t *testing.T) {
+	// a conffile: its sum is in the status file, not in md5sums
+	f := newFakeSys(t)
+	f.install("p", "/usr/bin/bash", "bash")
+	f.write("/etc/conf", "c")
+	f.own("p", "/etc/conf", "c", false)
+	f.write("/usr/real", "r")
+	f.own("p", "/usr/real", "r", true)
+	f.link("/etc/lnk", "/usr/bin/bash")
+	f.own("p", "/etc/lnk", "", false)
+	os.Remove(filepath.Join(f.root, "etc/conf"))
+	f.link("/etc/conf", "/usr/bin/bash")
+	f.conf["p"] = []string{"/etc/conf"}
+	f.flush()
+	if got := one(f, "/etc/conf"); got.Status != PkgChanged {
+		t.Errorf("conffile: %+v", got)
+	}
+	// without the Conffiles entry the same link passes (no evidence): the
+	// link /etc/lnk, and /etc/conf too
+	if got := one(f, "/etc/lnk"); got.Status != PkgOK {
+		t.Errorf("a packaged link: %+v", got)
+	}
+	f.conf["p"] = nil
+	f.flush()
+	if got := one(f, "/etc/conf"); got.Status != PkgOK {
+		t.Errorf("no evidence: %+v", got)
+	}
+	// a package with no md5sums file: every path may be regular
+	g := newFakeSys(t)
+	g.install("q", "/usr/bin/bash", "bash")
+	g.link("/usr/libexec/h", "/usr/bin/bash")
+	g.own("nosums", "/usr/libexec/h", "", false)
+	if got := one(g, "/usr/libexec/h"); got.Status != PkgChanged {
+		t.Errorf("no md5sums: %+v", got)
+	}
+}
+
+// The stated limit: a packaged empty folder (a listed path with nothing
+// listed below it, no md5sums entry and no conffile entry) is not told from a
+// link's path, so a link put there passes as a link step. It takes root, and
+// leaves the content genuine (what the link leads to is still checked).
+func TestPkgEmptyPackagedFolderIsAStatedLimit(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("p", "/usr/real/x", "x")
+	f.withSums("p")
+	f.own("p", "/usr/share/emptydir", "", false)
+	f.link("/usr/share/emptydir", "../real")
+	if got := one(f, "/usr/share/emptydir/x"); got.Status != PkgOK {
+		t.Fatalf("documented limit: %+v", got)
 	}
 }

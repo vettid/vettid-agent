@@ -46,6 +46,7 @@ func TestPkgDpkgLinkListedTwiceRecordsItsTarget(t *testing.T) {
 	f.install("p", "/usr/real/b", "x")
 	f.link("/usr/l", "real/a")
 	f.own("p", "/usr/l", "", false)
+	f.withSums("q")
 	f.own("q", "/usr/l", "", false)
 	a := one(f, "/usr/l")
 	os.Remove(filepath.Join(f.root, "usr/l"))
@@ -136,9 +137,8 @@ func TestPkgMergedUsrAliases(t *testing.T) {
 func TestPackagePolicySnapFileIsNotAGrant(t *testing.T) {
 	f := newFakeSys(t)
 	f.write(actionsDir+"/snap.foo.bar.policy", policyXML("snap.foo.bar", "no", "no", "yes"))
-	f.write(actionsDir+"/other.policy", policyXML("o.a", "no", "no", "yes"))
 	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
-	if !slicesHas(p.NotChecked, CodePkgSnap+":snap.foo.bar.policy") || strings.Join(p.Admin, " ") != "polkit_unowned:other.policy" {
+	if !slicesHas(p.NotChecked, CodePkgSnap+":snap.foo.bar.policy") || len(p.Admin) != 0 || p.Result != ResultNotChecked {
 		t.Fatalf("%v %v", p.NotChecked, p.Admin)
 	}
 }
@@ -148,6 +148,7 @@ func TestPackagePolicyDanglingLinks(t *testing.T) {
 	f.link(actionsDir+"/d.policy", "nowhere")
 	f.link(actionsDir+"/listed.policy", "nowhere")
 	f.own("polkit", actionsDir+"/listed.policy", "", false)
+	f.withSums("polkit")
 	f.link("/usr/libexec/gsd-backlight-helper", "nowhere")
 	f.link("/usr/libexec/gsd-wacom-oled-helper", "nowhere")
 	f.own("polkit", "/usr/libexec/gsd-wacom-oled-helper", "", false)
@@ -169,7 +170,7 @@ func TestPackagePolicyAdminNeedsEveryDigest(t *testing.T) {
 		f.write(actionsDir+"/u.policy", policyXML("u.a", "no", "no", "yes"))
 		base := func(ctx context.Context) AdminPolicy { p := stubBase(ctx); blank(&p); return p }
 		p := f.checker().PackagePolicy(base, InputsUnder(""), nil)(context.Background())
-		if p.Result != ResultNotChecked || len(p.Admin) != 1 {
+		if p.Result != ResultNotChecked || len(p.Admin) != 0 || !slicesHas(p.NotChecked, CodePolicyUnrecordable) {
 			t.Errorf("%s: %+v", name, p)
 		}
 	}

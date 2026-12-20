@@ -260,8 +260,19 @@ func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in In
 		p.Files = RecordsOf(kept)
 		// Admin only where the format can hold it: D with its M (the base
 		// sets both and they are kept as they are) and both digests made.
-		if len(p.Admin) > 0 && p.D != "" && p.M != "" && p.Subgid != "" && p.Nsswitch != "" {
-			p.Result = ResultAdmin
+		// The format has an admin result hold reasons and no not-checked
+		// code, and a not-checked one hold none of the member's reasons
+		// (admincheck's outcome): so an admin result drops the not-checked
+		// codes (the unbuilt parts among them), and where it can't be
+		// recorded the reasons are replaced by external:policy_unrecordable
+		// and the result stays not checked.
+		if len(p.Admin) > 0 {
+			if p.D != "" && p.M != "" && p.Subgid != "" && p.Nsswitch != "" {
+				p.Result, p.NotChecked = ResultAdmin, nil
+			} else {
+				p.Admin = nil
+				p.NotChecked = append(p.NotChecked, CodePolicyUnrecordable)
+			}
 		}
 		return p
 	}

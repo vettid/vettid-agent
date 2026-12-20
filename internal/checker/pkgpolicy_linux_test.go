@@ -62,7 +62,7 @@ func TestPackagePolicy(t *testing.T) {
 	if strings.Join(p.Admin, " ") != "polkit_changed:changed.policy polkit_unowned:unowned.policy" && strings.Join(sortedUnique(p.Admin), " ") != "polkit_changed:changed.policy polkit_unowned:unowned.policy" {
 		t.Errorf("admin %v", p.Admin)
 	}
-	if len(p.NotChecked) != 1 || p.NotChecked[0] != CodePolicyCheck {
+	if len(p.NotChecked) != 0 { // an admin result holds no not-checked code
 		t.Errorf("not checked %v", p.NotChecked)
 	}
 	if got := strings.Join(sortedUnique(p.Reported), " "); got != "pkg_helper:gsd-wacom-oled-helper pkg_helper:gvfsd-admin" {
@@ -109,18 +109,20 @@ func TestPackagePolicyCannotCheck(t *testing.T) {
 	}
 }
 
-// A `.policy` file that is a link no package lists is unowned (a grant); one
-// no package has a digest for is "could not check".
+// A `.policy` file that is a link, and one, that no package has a digest for
+// are "could not check", not a grant.
 func TestPackagePolicyLinkAndNoDigest(t *testing.T) {
 	f := newFakeSys(t)
 	f.write("/usr/share/other/x.policy", policyXML("x.act", "no", "no", "yes"))
+	f.withSums("polkit")
 	f.own("polkit", "/usr/share/other/x.policy", "", false)
 	f.link(actionsDir+"/x.policy", "../../other/x.policy")
+	f.own("polkit", actionsDir+"/x.policy", "", false)
 	f.write(actionsDir+"/y.policy", policyXML("y.act", "no", "no", "yes"))
 	f.own("polkit", actionsDir+"/y.policy", "", false)
 	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
 	got := strings.Join(sortedUnique(p.NotChecked), " ")
-	if !strings.Contains(got, "pkg_no_digest:y.policy") || len(p.Admin) != 1 || p.Admin[0] != "polkit_unowned:x.policy" {
+	if !strings.Contains(got, "pkg_no_digest:y.policy") || !strings.Contains(got, "pkg_no_digest:x.policy") || len(p.Admin) != 0 {
 		t.Fatalf("%v %v", p.NotChecked, p.Admin)
 	}
 }

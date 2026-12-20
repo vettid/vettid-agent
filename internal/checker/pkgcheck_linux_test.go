@@ -33,6 +33,7 @@ type fakeSys struct {
 	status    map[string]string
 	noStatus  bool
 	badStatus bool
+	conf      map[string][]string // package: Conffiles paths
 }
 
 func newFakeSys(t *testing.T) *fakeSys {
@@ -41,7 +42,7 @@ func newFakeSys(t *testing.T) *fakeSys {
 	if err := os.Chmod(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeSys{t: t, root: root, pkgs: map[string][]string{}, sums: map[string][]string{}, status: map[string]string{}}
+	f := &fakeSys{t: t, root: root, pkgs: map[string][]string{}, sums: map[string][]string{}, status: map[string]string{}, conf: map[string][]string{}}
 	f.mkdir("var/lib/dpkg/info")
 	f.flush()
 	return f
@@ -89,6 +90,13 @@ func (f *fakeSys) own(pkg, p, content string, withSum bool) {
 	f.flush()
 }
 
+// withSums gives pkg an md5sums file (with an entry for something else), as
+// a package that ships regular files has; one without it has every path
+// possibly regular.
+func (f *fakeSys) withSums(pkg string) {
+	f.sums[pkg] = append(f.sums[pkg], strings.Repeat("0", 32)+"  usr/share/unrelated")
+}
+
 // install writes a file and has pkg own it, with its sum.
 func (f *fakeSys) install(pkg, p, content string) {
 	f.write(p, content)
@@ -114,6 +122,12 @@ func (f *fakeSys) flush() {
 		fmt.Fprintf(&st, "Package: %s\nArchitecture: %s\n", name, arch)
 		if line != "-" {
 			fmt.Fprintf(&st, "Status: %s\n", line)
+		}
+		if cf := f.conf[pkg]; len(cf) > 0 {
+			st.WriteString("Conffiles:\n")
+			for _, c := range cf {
+				fmt.Fprintf(&st, " %s %s\n", c, strings.Repeat("0", 32))
+			}
 		}
 		st.WriteString("Description: x\n y\n\n")
 	}
@@ -373,6 +387,7 @@ func TestPkgLinkLoopAndDangling(t *testing.T) {
 	if got := one(f, "/usr/libexec/dangling"); got.Status != PkgUnowned { // a link no package lists
 		t.Fatalf("%+v", got)
 	}
+	f.withSums("p")
 	f.own("p", "/usr/libexec/dangling", "", false)
 	if got := one(f, "/usr/libexec/dangling"); got.Status != PkgAbsent {
 		t.Fatalf("%+v", got)

@@ -238,7 +238,15 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 				return nil, err
 			}
 			s, has := m[p]
-			if has {
+			// What shows a regular file shipped here: an md5sums entry, a
+			// Conffiles entry, or a package with no md5sums file at all,
+			// whose every path may be one. A packaged empty folder (a
+			// listed path with nothing below it and no such evidence)
+			// looks like a link's path and passes as a link step: a stated
+			// limit (chosen; not in the spec). It takes root, and leaves the
+			// content genuine (the target's content is still checked). Link
+			// steps are not refused in general: /etc/alternatives is full of them.
+			if has || m == nil || conffile(status, o, p) {
 				e.Regular = true
 			}
 			if s == ambiguousSum {
@@ -281,7 +289,7 @@ func (d *Dpkg) readSums(info int, pkg string) (map[string]string, error) {
 	b, err := ReadOwnedFileAt(info, pkg+".md5sums", maxDpkgSums, d.Owner, -1, 0o644)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return map[string]string{}, nil
+			return nil, nil // no md5sums file at all: nil
 		}
 		return nil, errUnread
 	}
@@ -310,7 +318,10 @@ func (d *Dpkg) readSums(info int, pkg string) (map[string]string, error) {
 }
 
 // dpkgStatus is one stanza of /var/lib/dpkg/status as far as it is read.
-type dpkgStatus struct{ arch, state string }
+type dpkgStatus struct {
+	arch, state string
+	conf        map[string]bool // the paths of its Conffiles field
+}
 
 // stateOf is the state of the package a .list file is named for ("foo" or
 // "foo:arch"): "" for `install ok installed`; else the state's word with
@@ -323,18 +334,64 @@ func stateOf(status map[string][]dpkgStatus, list string) string {
 	if len(ss) == 0 {
 		return "no_status"
 	}
-	found := false
-	for _, s := range ss {
-		if qualified && s.arch != arch {
-			continue
+	if qualified {
+		for _, s := range ss {
+			if s.arch == arch {
+				return s.state
+			}
 		}
-		found = true
-		if s.state != "" {
-			return s.state
+		return "no_status"
+	}
+	// An unqualified name: all stanzas installed, or exactly one installed
+	// with the others only leftovers (config-files, not-installed) of an
+	// earlier architecture or version (chosen; not in the spec). Any other
+	// mix is the first state that isn't installed.
+	installed, first := 0, ""
+	leftovers := true
+	for _, s := range ss {
+		switch s.state {
+		case "":
+			installed++
+		case "config_files", "not_installed":
+		default:
+			leftovers = false
+		}
+		if s.state != "" && first == "" {
+			first = s.state
 		}
 	}
-	if !found {
-		return "no_status"
+	if first == "" || installed == 1 && leftovers {
+		return ""
+	}
+	return first
+}
+
+// conffile says whether the package a .list file is named for lists p in
+// its Conffiles field (a path dpkg ships as a regular file whose md5 is
+// kept there, not in md5sums).
+func conffile(status map[string][]dpkgStatus, list, p string) bool {
+	name, arch, qualified := strings.Cut(list, ":")
+	for _, s := range status[name] {
+		if (!qualified || s.arch == arch) && s.conf[p] {
+			return true
+		}
+	}
+	return false
+}
+
+// installedState is the one place that says which states of dpkg's three
+// status words count as installed: "" for `install ok installed`; otherwise
+// the state's word with "-" as "_" ("half_installed"), or "want_<want>_<flag>"
+// for an installed package that isn't wanted installed (a hold). Whether a
+// held package counts is decided here: hold is a selection, not a state, so
+// `hold ok installed` is installed; deinstall, purge and the rest are not
+// (chosen; not in the spec).
+func installedState(want, flag, state string) string {
+	switch {
+	case state != "installed":
+		return strings.ReplaceAll(state, "-", "_")
+	case want != "install" && want != "hold" || flag != "ok":
+		return "want_" + strings.ReplaceAll(want+"_"+flag, "-", "_")
 	}
 	return ""
 }
@@ -356,14 +413,27 @@ func (d *Dpkg) readStatus() (map[string][]dpkgStatus, error) {
 	out := map[string][]dpkgStatus{}
 	for _, stanza := range strings.Split(string(b), "\n\n") {
 		var pkg, arch, status string
-		seen := false
+		var conf map[string]bool
+		inConf, seen := false, false
 		for _, line := range strings.Split(stanza, "\n") {
-			if line == "" || line[0] == ' ' || line[0] == '\t' {
+			if line == "" {
 				continue
 			}
+			if line[0] == ' ' || line[0] == '\t' {
+				// a continuation line: of Conffiles, " <path> <md5> [obsolete]"
+				if f := strings.Fields(line); inConf && len(f) > 0 {
+					if conf == nil {
+						conf = map[string]bool{}
+					}
+					conf[f[0]] = true
+				}
+				continue
+			}
+			inConf = false
 			k, v, ok := strings.Cut(line, ": ")
 			if !ok {
 				if strings.HasSuffix(line, ":") {
+					inConf = strings.TrimSuffix(line, ":") == "Conffiles"
 					continue // an empty field
 				}
 				return nil, errUnread
@@ -376,6 +446,8 @@ func (d *Dpkg) readStatus() (map[string][]dpkgStatus, error) {
 				arch = v
 			case "Status":
 				status = v
+			case "Conffiles":
+				inConf = true
 			}
 		}
 		if !seen {
@@ -384,7 +456,7 @@ func (d *Dpkg) readStatus() (map[string][]dpkgStatus, error) {
 		if pkg == "" {
 			return nil, errUnread
 		}
-		st := dpkgStatus{arch: arch}
+		st := dpkgStatus{arch: arch, conf: conf}
 		w := strings.Fields(status)
 		switch {
 		case status == "":
@@ -399,12 +471,7 @@ func (d *Dpkg) readStatus() (map[string][]dpkgStatus, error) {
 					}
 				}
 			}
-			switch {
-			case w[2] != "installed":
-				st.state = strings.ReplaceAll(w[2], "-", "_")
-			case w[0] != "install" || w[1] != "ok":
-				st.state = "want_" + strings.ReplaceAll(w[0]+"_"+w[1], "-", "_")
-			}
+			st.state = installedState(w[0], w[1], w[2])
 		}
 		out[pkg] = append(out[pkg], st)
 	}
