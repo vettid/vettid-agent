@@ -553,15 +553,28 @@ func TestRunGetentStubs(t *testing.T) {
 		t.Errorf("slow: %v after %v", err, time.Since(start))
 	}
 	// The child it started is gone with the group: a signal 0 to it finds no
-	// process (a short wait for the reap).
+	// process, or one that has ended and waits to be reaped (a zombie, where
+	// nothing reaps the orphans), after a short wait.
 	pb, perr := os.ReadFile(pidFile)
 	pid, aerr := strconv.Atoi(strings.TrimSpace(string(pb)))
 	if perr != nil || aerr != nil || pid <= 1 {
 		t.Fatalf("the stub did not write its child's pid: %q %v %v", pb, perr, aerr)
 	}
+	ended := func() bool {
+		if syscall.Kill(pid, 0) == syscall.ESRCH {
+			return true
+		}
+		st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return os.IsNotExist(err)
+		}
+		// The state follows the last ')' of the command name.
+		i := strings.LastIndexByte(string(st), ')')
+		return i >= 0 && i+2 < len(st) && st[i+2] == 'Z'
+	}
 	gone := false
 	for i := 0; i < 50 && !gone; i++ {
-		gone = syscall.Kill(pid, 0) == syscall.ESRCH
+		gone = ended()
 		if !gone {
 			time.Sleep(100 * time.Millisecond)
 		}
