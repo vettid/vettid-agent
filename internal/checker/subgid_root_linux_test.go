@@ -64,7 +64,7 @@ func TestRootSubgidScanWithRealGetent(t *testing.T) {
 		}
 		return sc.Verdict(context.Background(), a, b), sc
 	}
-	if got, _ := scan(); got != (AdminScan{Verdict: ScanClean}) {
+	if got, _ := scan(); got != (AdminScan{Verdict: ScanClean, Ranges: strconv.Itoa(start) + ":" + strconv.Itoa(count)}) {
 		t.Fatalf("a range with no group in it: %+v", got)
 	}
 
