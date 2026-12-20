@@ -1166,6 +1166,10 @@ func TestToolRunAdminLineAfterLinkClosed(t *testing.T) {
 	if strings.Contains(logged.String(), "administrator") {
 		t.Fatalf("logged before the link closed: %q", logged.String())
 	}
+	// The value is wiped before the wait, not after it.
+	if len(a.value) == 0 || strings.Trim(string(a.value), string(rune(0))) != "" {
+		t.Fatalf("the value is kept while the line waits: %d bytes", len(a.value))
+	}
 	close(closed)
 	<-done
 	want := "W pairing work: " + msgRunEndedAdmin + " request_id=" + testRunID + " slot=1 processes=2"

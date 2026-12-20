@@ -750,12 +750,11 @@ func (h *serviceHost) attachLink() (*hostLink, error) {
 // stub that only leaves lets its runs go on.
 func (h *serviceHost) memberFoundAdmin() {
 	h.endMCP()
-	linkClosed := func() {}
 	if h.AbortRuns != nil {
-		linkClosed = h.AbortRuns()
+		// Called once dropCurrentLink has returned, or panicked.
+		defer h.AbortRuns()()
 	}
 	h.dropCurrentLink()
-	linkClosed()
 }
 
 // dropCurrentLink closes the vault link the host keeps, if any, whatever

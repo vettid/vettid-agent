@@ -429,7 +429,10 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 		// call's end, not logged so. The line is written once the
 		// member's link is closed and what it kept cleared
 		// (AGENT-SEPARATE-ACCOUNT §3 "Logs"): nothing can use the request
-		// id by then.
+		// id by then. The value is wiped before the wait (and again by the
+		// defers).
+		res.Wipe()
+		set.Clear()
 		if r.t.bgClosed != nil {
 			<-r.t.bgClosed
 		}

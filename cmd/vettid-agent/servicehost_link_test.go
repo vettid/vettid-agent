@@ -766,3 +766,20 @@ func TestHostAdminSeenEndsAll(t *testing.T) {
 		t.Fatal("the abort's link-closed func was not called")
 	}
 }
+
+// The abort's link-closed func is called even when the link's drop
+// panics: the runs it ended are not left waiting for it.
+func TestHostAdminLinkClosedOnPanic(t *testing.T) {
+	called := false
+	h := &serviceHost{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h.link = &hostLink{closed: make(chan struct{})}
+	h.dropLinkHook = func(*hostLink) { panic("the drop") }
+	h.AbortRuns = func() func() { return func() { called = true } }
+	func() {
+		defer func() { _ = recover() }()
+		h.memberFoundAdmin()
+	}()
+	if !called {
+		t.Fatal("the link-closed func was not called after a panic in the drop")
+	}
+}

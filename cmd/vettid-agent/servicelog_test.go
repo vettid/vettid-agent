@@ -84,7 +84,7 @@ func TestEventLogHandlerAllowlist(t *testing.T) {
 
 // The administrator finding's lines pass on the run's request id, slot
 // and count as the service's log writes them, and nothing else; a value
-// that fails its check is written "invalid". Another message with the
+// that fails its check is left out. Another message with the
 // same keys, or the keys given by With, pass on none of them.
 func TestEventLogHandlerRunStoppedAdmin(t *testing.T) {
 	sink := &recordSink{}
@@ -101,11 +101,11 @@ func TestEventLogHandlerRunStoppedAdmin(t *testing.T) {
 	log.With("request_id", id, "processes", 3).Warn(msgRunEndedAdmin, "slot", 1)
 	want := []string{
 		"W pairing work: " + msgRunEndedAdmin + " request_id=" + id + " slot=1 processes=3",
-		"W pairing work: " + msgRunEndUnconfirmedAdmin + " request_id=invalid slot=2 processes=-1",
-		"W pairing work: " + msgRunEndedAdmin + " request_id=invalid slot=invalid processes=invalid",
-		"W pairing work: " + msgRunEndedAdmin + " request_id=invalid slot=1 processes=0",
-		"W pairing work: " + msgRunEndedAdmin + " request_id=invalid slot=1 processes=0",
-		"W pairing work: " + msgRunEndedAdmin + " request_id=invalid slot=1 processes=0",
+		"W pairing work: " + msgRunEndUnconfirmedAdmin + " slot=2 processes=-1",
+		"W pairing work: " + msgRunEndedAdmin,
+		"W pairing work: " + msgRunEndedAdmin + " slot=1 processes=0",
+		"W pairing work: " + msgRunEndedAdmin + " slot=1 processes=0",
+		"W pairing work: " + msgRunEndedAdmin + " slot=1 processes=0",
 		"W pairing work: tool call outcome=ok",
 		"I pairing work: agent.request: a run's late outcome was handed to its run",
 		"W pairing work: " + msgRunEndedAdmin + " slot=1",

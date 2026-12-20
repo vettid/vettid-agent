@@ -201,7 +201,10 @@ type Error struct {
 	// JobEnded says the job's end is confirmed, or no job was made.
 	Processes int
 	JobEnded  bool
-	Err       error
+	// StopCut says Spec.Stop cut the write to the program's standard
+	// input: the refusal is the stop's, not the program's or the start's.
+	StopCut bool
+	Err     error
 
 	retry func() error
 }
@@ -480,6 +483,8 @@ type starter struct {
 	// (readProcs; -1 not read), once procsRead.
 	procs     int
 	procsRead bool
+	// stopCut: Spec.Stop cut the standard input's write (writeStdin).
+	stopCut bool
 	// goneAfter is how long the launcher-gone check took.
 	goneAfter time.Duration
 }
@@ -565,6 +570,7 @@ func (st *starter) refused(e *Error) {
 		e.BecameLink, e.Tag, e.LinkErr, e.LinkRead = st.link, st.tag, st.linkErr, st.linkRead
 		e.Processes, e.JobEnded = st.procs, st.job == 0
 	}
+	e.StopCut = st.stopCut // set before the refusal, never by its retry
 	cerr := st.cleanup()
 	carry()
 	if cerr != nil {
@@ -910,6 +916,7 @@ func (st *starter) writeStdin() error {
 		late = errors.New("the program did not read its standard input within the run's time limit")
 	case <-st.s.Stop:
 		late = errors.New("the service is stopping, or the run's call ended")
+		st.stopCut = true
 	}
 	st.readProcs()
 	if err := windows.TerminateJobObject(st.job, 1); err != nil {

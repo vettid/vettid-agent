@@ -510,8 +510,12 @@ func TestWriteStdinStopped(t *testing.T) {
 	}
 	windows.CloseHandle(st.pipes.inR)
 	st.pipes.inR = 0
-	if err := st.cleanup(); err != nil {
-		t.Errorf("cleanup: %v", err)
+	// The refusal says the stop cut the write, with the job's end
+	// confirmed.
+	e := &Error{Step: StepSecretWrite, Err: err}
+	st.refused(e)
+	if !e.StopCut || e.Pending || !e.JobEnded || e.Processes != 0 {
+		t.Errorf("the refusal: stop cut %v, pending %v (%v), job ended %v, processes %d", e.StopCut, e.Pending, e.Err, e.JobEnded, e.Processes)
 	}
 }
 
@@ -536,7 +540,10 @@ func TestWriteStdinPastDeadline(t *testing.T) {
 	}
 	windows.CloseHandle(st.pipes.inR)
 	st.pipes.inR = 0
-	if err := st.cleanup(); err != nil {
-		t.Errorf("cleanup: %v", err)
+	// The deadline, not a stop: no StopCut.
+	e := &Error{Step: StepSecretWrite, Err: err}
+	st.refused(e)
+	if e.StopCut || e.Pending {
+		t.Errorf("the refusal: stop cut %v, pending %v (%v)", e.StopCut, e.Pending, e.Err)
 	}
 }

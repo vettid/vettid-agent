@@ -339,6 +339,11 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 	if err != nil {
 		var re *runstart.Error
 		o.Started = errors.As(err, &re) && re.Started
+		// Decided now, before Done: a program cut while its standard
+		// input was written (Spec.Stop) by its own context's end is
+		// stopped as a running one is. A refusal of its own is not, even
+		// if that context ends during the cleanup.
+		o.OwnStop = re != nil && re.Started && re.StopCut && ctx.Err() != nil && ss.runCtx.Err() == nil
 		// A run account found not denied scheduled tasks holds runs, not
 		// only this one. Folders that could not be read refuse this run
 		// only: whether an entry is missing is not known.
@@ -353,11 +358,9 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		}
 		o.Err = errors.Join(err, derr)
 		if re != nil {
-			// Read after Done, which may have finished the refusal's
-			// cleanup. A program cut while its standard input was written
-			// (Spec.Stop) was stopped as a running one is.
-			o.Processes, o.EndConfirmed = re.Processes, re.JobEnded
-			o.OwnStop = re.Started && ctx.Err() != nil && ss.runCtx.Err() == nil
+			// From Done, which may have finished the refusal's cleanup,
+			// read under the slots' lock.
+			o.Processes, o.EndConfirmed = res.Processes, res.JobEnded
 		}
 		if reading.Load() {
 			// The starter closed the outputs it gave: the readers end, and

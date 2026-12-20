@@ -131,6 +131,17 @@ type LinkResult struct {
 	// LinkRead says the read has been made; until then the other fields
 	// say nothing.
 	LinkRead bool
+	// Processes and JobEnded are the refusal's end of the job, as far as
+	// its cleanup has gone (runstart.Error's).
+	Processes int
+	JobEnded  bool
+}
+
+// refusalResult copies what a refused start's cleanup found. The caller
+// holds the lock, and the refusal's Finish is not running.
+func refusalResult(e *runstart.Error) *LinkResult {
+	return &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead,
+		Processes: e.Processes, JobEnded: e.JobEnded}
 }
 
 // endRun ends a started run (runstart.Run.End); a variable so a test
@@ -321,7 +332,10 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 		// A refusal whose cleanup was not pending read it in Start; one
 		// pending gives what its cleanup has read, finished in this
 		// Done's tidy or not.
-		link := &LinkResult{BecameLink: re.BecameLink, Tag: re.Tag, LinkErr: re.LinkErr, LinkRead: re.LinkRead}
+		// The same for the job's end: the count when it began and whether
+		// it is confirmed, read here under the lock (a later Tidy may
+		// finish the refusal without it).
+		link := refusalResult(re)
 		if re.Pending {
 			link = sl.pendingLink
 			if sl.refusal == nil {
@@ -330,6 +344,9 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 		}
 		if link != nil && link.LinkRead {
 			res.BecameLink, res.Tag, res.LinkErr, res.LinkRead = link.BecameLink, link.Tag, link.LinkErr, true
+		}
+		if link != nil {
+			res.Processes, res.JobEnded = link.Processes, link.JobEnded
 		}
 	}
 	if sl.state == Free {
@@ -458,9 +475,9 @@ func (s *Slots) tidyApply(sl *slot, end bool, r tidyResult) {
 	if e := sl.refusal; e != nil {
 		// Finish has returned: its fields are read here, under the lock.
 		if r.refusalDone {
-			sl.refusal, sl.pendingLink, sl.lateRefusal = nil, nil, &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
+			sl.refusal, sl.pendingLink, sl.lateRefusal = nil, nil, refusalResult(e)
 		} else {
-			sl.pendingLink = &LinkResult{BecameLink: e.BecameLink, Tag: e.Tag, LinkErr: e.LinkErr, LinkRead: e.LinkRead}
+			sl.pendingLink = refusalResult(e)
 			pending = append(pending, fmt.Errorf("the refused run's cleanup is not done: %w", r.refusalErr))
 		}
 	}

@@ -43,7 +43,7 @@ const (
 
 // messageKeys are attributes the service's log passes on for one message
 // only, each with the check its value must pass: a value that fails is
-// written as "invalid", never passed through. They come from the
+// left out, never passed through. They come from the
 // record's own attributes, not a logger's With (chosen; not in the
 // spec). The run the administrator finding stops is named by its request
 // id, a ULID, its slot and its job's processes when the end began, so
@@ -134,11 +134,9 @@ func (h *eventLogHandler) Handle(_ context.Context, r slog.Record) error {
 		if !ok {
 			return add(a)
 		}
-		v := "invalid"
 		if a.Value = a.Value.Resolve(); check(a.Value) {
-			v = capValue(a.Value.String())
+			fmt.Fprintf(&b, " %s=%s", a.Key, capValue(a.Value.String()))
 		}
-		fmt.Fprintf(&b, " %s=%s", a.Key, v)
 		return true
 	})
 	if h.sink == nil {

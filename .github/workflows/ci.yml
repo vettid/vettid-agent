@@ -562,7 +562,7 @@ jobs:
           set -o pipefail
           go test -count=1 -v -tags runtest ./internal/runslots | tee "$RUNNER_TEMP/runslots.txt"
           for t in TestRecords TestOpenEndsARecordedLauncher TestOpenAnotherCreationTime TestOpenUnresolvedRecords \
-                   TestOpenStartPass TestTakeAndDone TestDonePendingRefusal TestDoneRefusalFinished \
+                   TestOpenStartPass TestTakeAndDone TestDonePendingRefusal TestDoneRefusalFinished TestDoneRefusalProcesses \
                    TestDoneUnconfirmedEnd TestDoneLeft TestSlotsKeepRunsApart TestRecordsFolder \
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \

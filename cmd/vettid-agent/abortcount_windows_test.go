@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
 )
 
@@ -103,22 +104,29 @@ func TestRunOwnStopBeforeLaunch(t *testing.T) {
 }
 
 // A member's abort while the program's standard input is written cuts
-// the write (Spec.Stop): Start refuses after the resume, and the run is
-// OwnStop with the refusal's count. A refusal after the resume with the
-// contexts still running is not; nor is one before the resume.
+// the write (Spec.Stop, StopCut): Start refuses after the resume, and
+// the run is OwnStop with the count and confirmation Done gives. A
+// refusal of its own is not, even when the abort comes during its
+// cleanup (Done); nor is one before the resume.
 func TestRunOwnStopDuringStdinWrite(t *testing.T) {
 	for _, c := range []struct {
-		name        string
-		abort       bool
-		started     bool
-		wantOwnStop bool
-		processes   int
-		jobEnded    bool
+		name         string
+		abort        bool // the member's abort, before Start returns
+		abortInDone  bool // the member's abort, during Done
+		stopCut      bool
+		started      bool
+		wantOwnStop  bool
+		processes    int
+		jobEnded     bool
+		doneOverride bool // Done gives another count than the refusal's
 	}{
-		{"cut by the abort", true, true, true, 2, true},
-		{"cut, end not confirmed", true, true, true, 1, false},
-		{"refused, no abort", false, true, false, 1, true},
-		{"refused before the resume", true, false, false, 0, true},
+		{name: "cut by the abort", abort: true, stopCut: true, started: true, wantOwnStop: true, processes: 2, jobEnded: true},
+		{name: "cut, end not confirmed", abort: true, stopCut: true, started: true, wantOwnStop: true, processes: 1},
+		{name: "refused, no abort", started: true, processes: 1, jobEnded: true},
+		{name: "refused, abort during the cleanup", abortInDone: true, started: true, processes: 1, jobEnded: true},
+		{name: "refused, abort before it returned", abort: true, started: true, processes: 1, jobEnded: true},
+		{name: "refused before the resume", abort: true, stopCut: true, processes: 0, jobEnded: true},
+		{name: "count from Done", abort: true, stopCut: true, started: true, wantOwnStop: true, processes: 2, jobEnded: true, doneOverride: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newRunFixture(t)
@@ -130,7 +138,23 @@ func TestRunOwnStopDuringStdinWrite(t *testing.T) {
 					f.ss.abortMemberRuns()
 				}
 				return nil, &runstart.Error{Step: runstart.StepSecretWrite, Started: c.started, Pending: !c.jobEnded,
-					Processes: c.processes, JobEnded: c.jobEnded, Err: errors.New("the write was cut")}
+					Processes: c.processes, JobEnded: c.jobEnded, StopCut: c.stopCut, Err: errors.New("the write was cut")}
+			}
+			orig := leaseDone
+			t.Cleanup(func() { leaseDone = orig })
+			leaseDone = func(l *runslots.Lease, r *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+				if c.abortInDone {
+					f.ss.abortMemberRuns()
+				}
+				res, err := orig(l, r, startErr, why)
+				if c.doneOverride {
+					// What the refusal's fields say after Done is not read.
+					var re *runstart.Error
+					if errors.As(startErr, &re) {
+						re.Processes, re.JobEnded = 9, false
+					}
+				}
+				return res, err
 			}
 			o := f.ss.startRun(ctx, f.h, f.prog, nil, time.Minute)
 			if o.Started != c.started || o.OwnStop != c.wantOwnStop || o.Processes != c.processes || o.EndConfirmed != c.jobEnded {
