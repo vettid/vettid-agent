@@ -11,3 +11,6 @@ d7d98f13d917b9d8af6a8691b69edf442a7bf253:internal/crypto/keys_test.go:generic-ap
 0bcf0fcdb4acbedf03698bdae8cb7eb93a59dba1:docs/vettid-agent-connector-design.md:generic-api-key:1176
 0bcf0fcdb4acbedf03698bdae8cb7eb93a59dba1:docs/vettid-agent-connector-design.md:generic-api-key:1181
 0bcf0fcdb4acbedf03698bdae8cb7eb93a59dba1:docs/vettid-agent-connector-design.md:generic-api-key:1223
+# A made-up test value for the local proxy's tests (internal/proxy), since
+# replaced by one that does not look like a key. It protects nothing.
+47b5f6d0a31586768eb857aa8152183ac8bc75f7:internal/proxy/helpers_test.go:generic-api-key:25

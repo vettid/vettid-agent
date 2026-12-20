@@ -22,7 +22,7 @@ import (
 
 const (
 	boundHost = "api.example.com"
-	secret    = "sk-test-0123456789abcdef"
+	secret    = "not-a-key-but-test-value"
 	prefix    = "Bearer "
 )
 

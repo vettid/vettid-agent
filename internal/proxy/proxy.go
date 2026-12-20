@@ -147,7 +147,11 @@ func Open(b Binding, o Options) (*Proxy, error) {
 		BaseContext:                  func(net.Listener) context.Context { return p.ctx },
 	}
 	go func() { _ = p.srv.Serve(ln) }()
+	// Under the lock: the timer may fire, and Close read p.timer, before
+	// AfterFunc has returned.
+	p.mu.Lock()
 	p.timer = time.AfterFunc(time.Until(b.ExpiresAt), p.Close)
+	p.mu.Unlock()
 	p.log.Info("proxy opened", "host", b.Host, "expires_at", b.ExpiresAt.UTC().Format(time.RFC3339))
 	return p, nil
 }
@@ -174,8 +178,9 @@ func (p *Proxy) Close() {
 		return
 	}
 	p.closed = true
+	timer := p.timer
 	p.mu.Unlock()
-	p.timer.Stop()
+	timer.Stop()
 	p.cancel()
 	_ = p.srv.Close()
 	p.inflight.Wait()
