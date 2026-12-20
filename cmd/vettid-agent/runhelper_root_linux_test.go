@@ -293,6 +293,14 @@ func TestRootHelperConnector(t *testing.T) {
 			o := step(role)
 			printOutcome(o, fmt.Sprintf("took_ms=%d", time.Since(t0).Milliseconds()))
 		}
+	case "check":
+		// A proxy opening: the helper's answer to `check`, as the connector
+		// applies it.
+		m, err := lr.askHelper(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Printf("CHECK %s %s %q\n", m.Result, strings.Join(m.Reasons, ","), m.Detail)
 	case "hold":
 		o := runRequestWithSecret(t, lr, self, "sleep", []string{"VT_ROLE", "VT_SECS"}, os.Getenv("VT_SECRET"))
 		printOutcome(o)
