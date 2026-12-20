@@ -52,13 +52,15 @@ type ProxyRequest struct {
 	// called once, on the request's goroutine, after the client's lock is
 	// released, and must not block for long; it must not call
 	// Client.Close, which waits for that goroutine (a deadlock). A proxy
-	// whose expires_at has passed by then comes as ErrProxyExpired. The client checks that it is not closing before
-	// it calls Late, but the access session may end between that check
-	// and the call: Late must check its own session (and that its proxy
-	// is still wanted) before it opens anything, and wipe res if it does
-	// not. Once Late returns, res is Late's to wipe; if Late panics, res
-	// is wiped on the way out. Without Late a late value is zeroed on
-	// arrival (ErrProxyNotOpened, ErrProxyLate).
+	// whose expires_at has passed by then comes as ErrProxyExpired.
+	//
+	// The client checks that it is not closing before it calls Late, but
+	// the access session may end between that check and the call: Late
+	// must check its own session (and that its proxy is still wanted)
+	// before it opens anything, and wipe res if it does not. Once Late
+	// returns, res is Late's to wipe; if Late panics, res is wiped on the
+	// way out. Without Late a late value is zeroed on arrival
+	// (ErrProxyNotOpened, ErrProxyLate).
 	Late func(id string, res *Result, err *Error)
 }
 
@@ -240,6 +242,10 @@ type ProxyValue struct {
 var proxyAnswerMembers = map[string]bool{"item_id": true, "field_id": true, "value": true, "header": true,
 	"prefix": true, "host": true, "expires_at": true}
 
+// proxyNow is the clock a proxy's expires_at is judged by (a test sets
+// it).
+var proxyNow = time.Now
+
 // errProxyExpired: the answer's expires_at had passed when it arrived;
 // errProxyTooFar: it is further ahead than the request asked.
 var (
@@ -313,7 +319,7 @@ func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	if asked == 0 {
 		asked = DefaultProxySeconds
 	}
-	now := time.Now()
+	now := proxyNow()
 	switch {
 	case exp.After(now.Add(time.Duration(asked)*time.Second + proxySkew)):
 		return nil, errProxyTooFar
@@ -359,7 +365,7 @@ const (
 	TextProxyPending   = "Your vault has not answered this proxy yet; it is asking your phone. Once it is approved, the proxy opens on its own: get its address with leash.check_status. If the connector's service stops first, or the connection to your vault ends, the proxy does not open."
 	TextProxyNotOpened = "Your phone approved the proxy, but the connector could not open it then, so no proxy was opened. Try again."
 	TextProxyLate      = "Your vault's answer came after this call ended, so no proxy was opened. Try again."
-	TextProxyExpired   = "Your vault's answer came after the proxy's time had run out, so no proxy was opened. Try again."
+	TextProxyExpired   = "The proxy's time ran out before it could open, so no proxy was opened. Try again."
 )
 
 // ErrProxyNotOpened and ErrProxyLate are ErrRunNotStarted and ErrRunLate

@@ -132,7 +132,7 @@ func TestProxySendsAndParses(t *testing.T) {
 		t.Errorf("JSON: %s", j)
 	}
 	// Nor as encoding/json writes a []byte: base64.
-	for _, b := range [][]byte{p.Value, p.Prefix, append(slices.Clone(p.Prefix), p.Value...)} {
+	for _, b := range [][]byte{p.Value, p.Prefix, p.Header, append(slices.Clone(p.Prefix), p.Value...)} {
 		b64 := base64.StdEncoding.EncodeToString(b)
 		if strings.Contains(string(j), b64[:len(b64)-4]) {
 			t.Errorf("the JSON form holds %d bytes in base64: %s", len(b), j)
@@ -667,10 +667,10 @@ func TestProxyTooFarClock(t *testing.T) {
 // call answers ErrProxyExpired.
 func TestProxyExpiredAtCollection(t *testing.T) {
 	bufs := captureBufs(t)
-	beforeCollect = func(*Client) { time.Sleep(400 * time.Millisecond) }
+	beforeCollect = func(*Client) { time.Sleep(1500 * time.Millisecond) }
 	t.Cleanup(func() { beforeCollect = nil })
 	a := goodProxy()
-	a.expires = expIn(200 * time.Millisecond)
+	a.expires = expIn(time.Second)
 	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(a.body()), nil }, nil)
 	out, err := e.c.Proxy(context.Background(), proxyReq())
 	var re *Error
@@ -748,5 +748,88 @@ func TestWithheldExactName(t *testing.T) {
 		if out != nil || !errors.As(err, &re) || re.Code != ErrProtocol.Code || len(e.conn.copies()) != 1 {
 			t.Errorf("%s: %+v, %v, %d copies", name, out, err, len(e.conn.copies()))
 		}
+	}
+}
+
+// TestProxySkewBound: with the clock fixed, an expires_at exactly the
+// seconds asked plus 5 minutes ahead is accepted, and one a millisecond
+// later is refused; for the default (900 s) and for an asked 600 s.
+func TestProxySkewBound(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	proxyNow = func() time.Time { return now }
+	t.Cleanup(func() { proxyNow = time.Now })
+	for _, asked := range []int{0, 600} {
+		ahead := time.Duration(asked) * time.Second
+		if asked == 0 {
+			ahead = DefaultProxySeconds * time.Second
+		}
+		for extra, want := range map[time.Duration]bool{0: true, time.Millisecond: false} {
+			a := goodProxy()
+			a.expires = `"` + now.Add(ahead+5*time.Minute+extra).Format(envelope.TSLayout) + `"`
+			e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(a.body()), nil }, nil)
+			r := proxyReq()
+			r.Seconds = asked
+			out, err := e.c.Proxy(context.Background(), r)
+			if got := err == nil; got != want {
+				t.Errorf("asked %d, %v past the bound: %+v, %v", asked, extra, out, err)
+			}
+			if err == nil {
+				out.Result.Wipe()
+			}
+		}
+	}
+}
+
+// TestProxyLateExpiredAtHandOff: a referred proxy whose time runs out
+// between its answer's arrival and the call of Late (through finish)
+// reaches Late as ErrProxyExpired, with its buffers zeroed.
+func TestProxyLateExpiredAtHandOff(t *testing.T) {
+	bufs := captureBufs(t)
+	// The first reading of the clock is parseProxy's, at arrival; every
+	// later one is an hour on.
+	var mu sync.Mutex
+	calls := 0
+	proxyNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			return time.Now()
+		}
+		return time.Now().Add(time.Hour)
+	}
+	t.Cleanup(func() { proxyNow = time.Now })
+	approve := make(chan struct{})
+	approveNow := sync.OnceFunc(func() { close(approve) })
+	t.Cleanup(approveNow)
+	var e *env
+	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		waiting(e, id, time.Now().Add(5*time.Second))
+		<-approve
+		return ok(goodProxy().body()), nil
+	}, nil)
+	type got struct {
+		res *Result
+		err *Error
+	}
+	lates := make(chan got, 1)
+	r := proxyReq()
+	r.Late = func(_ string, res *Result, err *Error) { lates <- got{res, err} }
+	out, err := e.c.Proxy(context.Background(), r)
+	if err != nil || !out.Pending {
+		t.Fatalf("Proxy: %+v, %v", out, err)
+	}
+	approveNow()
+	select {
+	case g := <-lates:
+		if g.res != nil || g.err != ErrProxyExpired {
+			g.res.Wipe()
+			t.Errorf("Late: %+v, %v", g.res, g.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Late was not called")
+	}
+	if len(bufs()) != 3 || !allZero(bufs()) {
+		t.Errorf("%d buffers, zeroed: %v", len(bufs()), allZero(bufs()))
 	}
 }

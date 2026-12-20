@@ -711,6 +711,9 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 	if e.res != nil {
 		res, _ := c.takeLocked(e)
 		c.mu.Unlock()
+		// A backstop: a proxy's result is never kept for Status (its
+		// late value goes to Late or is zeroed on arrival), but one that
+		// were would be checked as its call's is.
 		res, rerr := expireAtCollect(res, nil)
 		return c.report(ctx, res, rerr, time.Now().Add(c.o.Wait))
 	}
@@ -741,7 +744,7 @@ func handOff(late func(string, *Result, *Error), id string, r *Result, er *Error
 // call, or to Late): a proxy whose expires_at has passed since its
 // answer arrived is zeroed, and ErrProxyExpired given instead.
 func expireAtCollect(res *Result, err *Error) (*Result, *Error) {
-	if res != nil && res.Proxy != nil && !res.Proxy.ExpiresAt.After(time.Now()) {
+	if res != nil && res.Proxy != nil && !res.Proxy.ExpiresAt.After(proxyNow()) {
 		res.Wipe()
 		return nil, ErrProxyExpired
 	}
@@ -1176,9 +1179,10 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 			// A grant further ahead than asked is not this request's
 			// answer; when this computer's clock is suspect, the clock
 			// is the likelier cause, and the text says so.
-			c.log.Warn("agent.request: a proxy's expires_at is further ahead than asked", "op", e.op, "id", e.id, "clock_suspect", c.conn.ClockSuspect())
+			suspect := c.conn.ClockSuspect()
+			c.log.Warn("agent.request: a proxy's expires_at is further ahead than asked", "op", e.op, "id", e.id, "clock_suspect", suspect)
 			perr := ErrProtocol
-			if c.conn.ClockSuspect() {
+			if suspect {
 				perr = &Error{Code: ErrProtocol.Code, Text: ErrClockWrong.Text}
 			}
 			c.finish(e, nil, perr)
