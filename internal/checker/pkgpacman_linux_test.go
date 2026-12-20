@@ -744,7 +744,7 @@ func TestPacmanClockErrorIsNotFree(t *testing.T) {
 	a := newFakeArch(t)
 	p := a.pacman()
 	p.Now = func() (int64, error) { return 0, errors.New("no clock") }
-	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || !strings.Contains(err.Error(), "/var/lib/pacman") {
+	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || !strings.Contains(err.Error(), "/var/lib/pacman/db.lck") {
 		t.Fatalf("%v", err)
 	}
 	// with the lock held and a clock that fails after the first reading
@@ -757,7 +757,7 @@ func TestPacmanClockErrorIsNotFree(t *testing.T) {
 		}
 		return 1, nil
 	}
-	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || !strings.Contains(err.Error(), "/var/lib/pacman") {
+	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || !strings.Contains(err.Error(), "/var/lib/pacman/db.lck") {
 		t.Fatalf("%v", err)
 	}
 }

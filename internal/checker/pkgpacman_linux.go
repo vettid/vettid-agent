@@ -265,7 +265,7 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 		return err
 	}
 	clockErr := func(err error) error {
-		return fmt.Errorf("%w: no clock: %v: %s", ErrPkgLocked, err, p.dbLog)
+		return fmt.Errorf("%w: no clock: %v: %s", ErrPkgLocked, err, p.lockText())
 	}
 	start, err := p.Now()
 	if err != nil {
@@ -386,42 +386,60 @@ type localIndex struct {
 	bad    []string
 	// filesBad: some entry's files list could not be read, so any path might
 	// have one more owner than can be counted.
-	filesBad bool
+	filesBad string // the first such entry's folder
 	// claims: for each wanted path, the packages whose files list has it, and
 	// whether each lists it as a folder (a trailing slash).
 	claims map[string]map[string]bool
 }
 
+// PkgEntryError is a damaged entry of the local database that stops the whole
+// check; it names the entry's folder, and the check's code carries the name.
+type PkgEntryError struct {
+	Entry string
+	Err   error
+}
+
+func (e *PkgEntryError) Error() string {
+	return fmt.Sprintf("the local database entry %q is damaged (its files list can't be read): %v", e.Entry, e.Err)
+}
+func (e *PkgEntryError) Unwrap() error { return e.Err }
+
 // maxPacmanFiles is the most bytes of one files list (chosen; not in the
 // spec).
 const maxPacmanFiles = 64 << 20
 
-// parseFiles reads a local entry's files list: "%FILES%" followed by paths
-// relative to the root with no leading slash, a folder's with a trailing one,
-// then other sections (%BACKUP%) that are skipped. It returns the wanted
-// paths the list has, with whether each is a folder. A line that isn't in
-// that form is refused.
+// parseFiles reads a local entry's files list as libalpm does: a section is
+// its "%NAME%" line and the lines up to the first empty line; the sections
+// pacman's local database holds are %FILES% (paths relative to the root with
+// no leading slash, a folder's with a trailing one) and %BACKUP%
+// (path, tab, md5), each at most once. Empty lines between sections are
+// fine. What is unusual is refused, not emulated: a "%...%" line inside a
+// section (libalpm would take it as data), another section name, and any
+// line outside a section. It returns the wanted paths the list has, with
+// whether each is a folder.
 func parseFiles(b []byte, want map[string]bool) (map[string]bool, error) {
 	out := map[string]bool{}
-	section, seenFiles := "", false
+	cur := ""
+	seen := map[string]bool{}
 	for _, l := range strings.Split(string(b), "\n") {
-		if l == "" {
-			continue
-		}
-		if len(l) >= 3 && l[0] == '%' && l[len(l)-1] == '%' && !strings.ContainsAny(l, "/\t ") {
-			section = l
-			if l == "%FILES%" {
-				if seenFiles {
-					return nil, errUnread
-				}
-				seenFiles = true
+		if cur == "" {
+			switch {
+			case l == "":
+			case (l == "%FILES%" || l == "%BACKUP%") && !seen[l]:
+				cur, seen[l] = l, true
+			default:
+				return nil, errUnread
 			}
 			continue
 		}
-		if section == "" {
+		if l == "" { // the first empty line ends the section
+			cur = ""
+			continue
+		}
+		if len(l) >= 2 && l[0] == '%' && l[len(l)-1] == '%' {
 			return nil, errUnread
 		}
-		if section != "%FILES%" {
+		if cur != "%FILES%" {
 			continue
 		}
 		rel, dir := strings.CutSuffix(l, "/")
@@ -518,7 +536,7 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 		if err != nil {
 			ix.bad = append(ix.bad, n) // a doubt for its name's prefix
 			if !errors.Is(err, unix.ENOENT) {
-				ix.filesBad = true // there, and its files list can't be read
+				ix.noteBad(n) // there, and its files list can't be read
 			}
 			continue // (gone meanwhile: pacman was removing it)
 		}
@@ -536,7 +554,7 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 		if ferr != nil {
 			// This entry might list any path, so no path's owners can be
 			// counted: the whole read fails (pkg_database).
-			ix.filesBad = true
+			ix.noteBad(n)
 			ix.bad = append(ix.bad, n)
 			continue
 		}
@@ -563,6 +581,12 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 		ix.byName[name] = append(ix.byName[name], localEntry{dir: n, name: name, version: ver})
 	}
 	return ix, nil
+}
+
+func (ix *localIndex) noteBad(n string) {
+	if ix.filesBad == "" {
+		ix.filesBad = n
+	}
 }
 
 // find says which entry is the package name at its installed version: the
@@ -662,8 +686,8 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ix.filesBad {
-		return nil, fmt.Errorf("%w: a files list of the local database can't be read", errUnread)
+	if ix.filesBad != "" {
+		return nil, &PkgEntryError{Entry: ix.filesBad, Err: errUnread}
 	}
 	owners := map[string][]string{}
 	doubt := map[string]bool{}

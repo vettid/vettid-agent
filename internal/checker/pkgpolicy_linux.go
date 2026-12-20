@@ -404,5 +404,9 @@ func pkgErrCode(err error) string {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return CodePkgCanceled
 	}
+	var ee *PkgEntryError
+	if errors.As(err, &ee) { // a damaged entry of the local database, named
+		return CodePkgDatabase + ":" + admincheck.Name(ee.Entry)
+	}
 	return CodePkgDatabase
 }

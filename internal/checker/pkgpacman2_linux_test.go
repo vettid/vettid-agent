@@ -105,18 +105,35 @@ func TestParseFiles(t *testing.T) {
 	if err != nil || len(got) != 2 || !got["/usr/bin"] || got["/usr/bin/x"] {
 		t.Fatalf("%v %v", got, err)
 	}
+	// the folder flag is kept whatever the order of the two spellings
+	for _, in := range []string{"%FILES%\nusr/bin/\nusr/bin\n", "%FILES%\nusr/bin\nusr/bin/\n"} {
+		if got, err := parseFiles([]byte(in), want); err != nil || !got["/usr/bin"] {
+			t.Errorf("%q: %v %v", in, got, err)
+		}
+	}
+	// empty lines between sections, and a list with no end line
+	if got, err := parseFiles([]byte("\n%BACKUP%\n\n\n%FILES%\nusr/bin/x"), want); err != nil || got["/usr/bin/x"] {
+		t.Errorf("blank lines: %v %v", got, err)
+	}
 	if got, err := parseFiles(nil, want); err != nil || len(got) != 0 {
 		t.Fatalf("empty: %v %v", got, err)
 	}
 	for name, in := range map[string]string{
-		"before a header": "usr/bin\n",
-		"a leading slash": "%FILES%\n/usr/bin\n",
-		"unclean":         "%FILES%\nusr//bin\n",
-		"dot dot":         "%FILES%\nusr/../bin\n",
-		"dot dot first":   "%FILES%\n../x\n",
-		"only a slash":    "%FILES%\n/\n",
-		"two lists":       "%FILES%\nusr/\n\n%FILES%\nusr/\n",
-		"dot":             "%FILES%\n./\n",
+		"before a header":     "usr/bin\n",
+		"a leading slash":     "%FILES%\n/usr/bin\n",
+		"unclean":             "%FILES%\nusr//bin\n",
+		"dot dot":             "%FILES%\nusr/../bin\n",
+		"dot dot first":       "%FILES%\n../x\n",
+		"only a slash":        "%FILES%\n/\n",
+		"two lists":           "%FILES%\nusr/\n\n%FILES%\nusr/\n",
+		"two backups":         "%FILES%\nusr/\n\n%BACKUP%\n\n%BACKUP%\n",
+		"a header inside":     "%FILES%\n%DOC%\nusr/bin/x\n",
+		"a header last":       "%FILES%\nusr/bin/x\n%DOC%\n",
+		"a backup header":     "%FILES%\nusr/\n\n%BACKUP%\n%DOC%\n",
+		"after the end":       "%FILES%\nusr/\n\nusr/bin/x\n",
+		"another section":     "%FILES%\nusr/\n\n%DOC%\nx\n",
+		"data after a backup": "%FILES%\nusr/\n\n%BACKUP%\netc/a\tabc\n\netc/b\n",
+		"dot":                 "%FILES%\n./\n",
 	} {
 		if _, err := parseFiles([]byte(in), want); err == nil {
 			t.Errorf("%s: read", name)
@@ -150,13 +167,24 @@ func TestPacmanFilesListThatCannotBeRead(t *testing.T) {
 			}
 		},
 		"folder open to others": func(d string) { os.Chmod(d, 0o777) },
+		"a section name inside the list": func(d string) { // a "%X%" ahead of a path other packages list too
+			put(t, filepath.Join(d, "files"), "%FILES%\n%DOC%\nusr/lib/f\n\n")
+		},
+		"data after the empty line": func(d string) {
+			put(t, filepath.Join(d, "files"), "%FILES%\nusr/lib/q\n\nusr/lib/f\n")
+		},
+		"another section": func(d string) { put(t, filepath.Join(d, "files"), "%FILES%\nusr/lib/q\n\n%DOC%\nusr/lib/f\n") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, c, d := setup(t)
 			mutate(d)
 			_, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}, {Path: "/usr/lib/z"}})
-			if err == nil || errors.Is(err, ErrPkgNone) || pkgErrCode(err) != CodePkgDatabase {
-				t.Fatalf("%v", err)
+			if err == nil || errors.Is(err, ErrPkgNone) || pkgErrCode(err) != "pkg_database:foo-3.0-1" {
+				t.Fatalf("%v %q", err, pkgErrCode(err))
+			}
+			var ee *PkgEntryError
+			if !errors.As(err, &ee) || !strings.Contains(err.Error(), "foo-3.0-1") {
+				t.Fatalf("the text does not name the entry: %v", err)
 			}
 		})
 	}
@@ -424,8 +452,8 @@ func TestRootPacmanFilesOfAnotherOwner(t *testing.T) {
 			chown(filepath.Join(a.fs.root, a.dbRel, "local/gnome-1.0-1", file))
 			_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}, {Path: "/usr/lib/z"}})
 			if file == "files" { // no path's owners can be counted
-				if err == nil || pkgErrCode(err) != CodePkgDatabase {
-					t.Fatalf("%v", err)
+				if err == nil || pkgErrCode(err) != "pkg_database:gnome-1.0-1" {
+					t.Fatalf("%v %q", err, pkgErrCode(err))
 				}
 				return
 			}
@@ -492,7 +520,21 @@ func TestPacmanEntryFolderThatCannotBeOpened(t *testing.T) {
 	os.Chmod(d, 0)
 	defer os.Chmod(d, 0o755)
 	_, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}})
-	if err == nil || errors.Is(err, ErrPkgNone) || pkgErrCode(err) != CodePkgDatabase {
-		t.Fatalf("%v", err)
+	if err == nil || errors.Is(err, ErrPkgNone) || pkgErrCode(err) != "pkg_database:zzz-1-1" {
+		t.Fatalf("%v %q", err, pkgErrCode(err))
+	}
+}
+
+// A link step whose only owner has an unreadable desc, and lists the path as a
+// folder: there is no record to judge it by, so it doesn't pass as "listed".
+func TestPacmanLinkStepWhoseOnlyOwnerHasNoName(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("gnome", "/usr/lib/real", "R")
+	a.extraLocal["zzz-1-1"] = map[string]string{"desc": "junk\n", "files": "%FILES%\nusr/\nusr/lib/\nusr/lib/d/\n\n"}
+	a.fs.link("/usr/lib/d", "real")
+	a.qoRaw["/usr/lib/d"] = qoAnswer{err: "error: No package owns /usr/lib/d\n", code: 1}
+	got := a.one("/usr/lib/d")
+	if got.Status != PkgStatus(StateDatabase) {
+		t.Fatalf("%+v", got)
 	}
 }
