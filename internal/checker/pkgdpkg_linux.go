@@ -143,7 +143,7 @@ func (d *Dpkg) LockFree() error {
 func (d *Dpkg) lockHeldOn(name string) (bool, error) {
 	dfd, err := d.chain(dpkgDirRel).Open()
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+		if chainAbsent(err) {
 			return false, ErrPkgNone
 		}
 		return false, err
@@ -176,7 +176,7 @@ func (d *Dpkg) lockHeldOn(name string) (bool, error) {
 func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 	info, err := d.chain(dpkgInfoRel).Open()
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+		if chainAbsent(err) {
 			return nil, ErrPkgNone
 		}
 		return nil, err

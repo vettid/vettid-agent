@@ -53,10 +53,10 @@ const (
 	CodePkgCanceled    = "pkg_canceled"      // the wait for the lock was canceled
 )
 
-// NewPkgChecker is the production package check: dpkg only until the rpm and
-// pacman backends are built.
+// NewPkgChecker is the production package check: dpkg and pacman until the
+// rpm backend is built.
 func NewPkgChecker() *PkgChecker {
-	return &PkgChecker{Backends: []PkgBackend{NewDpkg()}, Polkitd: PolkitdPrograms}
+	return &PkgChecker{Backends: []PkgBackend{NewDpkg(), NewPacman()}, Polkitd: PolkitdPrograms}
 }
 
 // HelperPrograms are the allowed helper programs of §11.4: each program on
@@ -403,6 +403,10 @@ func pkgErrCode(err error) string {
 		return CodePkgManyManager
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return CodePkgCanceled
+	}
+	var ee *PkgEntryError
+	if errors.As(err, &ee) { // a damaged entry of the local database, named
+		return CodePkgDatabase + ":" + admincheck.Name(ee.Entry)
 	}
 	return CodePkgDatabase
 }

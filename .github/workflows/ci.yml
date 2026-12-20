@@ -872,6 +872,78 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # The pacman backend's reader of a local database entry against the real
+  # pacman (AGENT-LINUX-RUNTIME §11.4; internal/checker/pkgpacman_diff_linux_test.go,
+  # build tag pacmandiff): fake local entries (desc and files) in a scratch
+  # database (`pacman --dbpath`; no package database of the container is
+  # touched) are read by our reader and by `pacman -Ql` and `pacman -Qqo`, for
+  # hand-made cases (the long-line form and its boundaries, a NUL, a CR,
+  # non-ASCII bytes, decoy entries, an unknown section, data after the empty
+  # line that ends a section) and seeded fuzzed ones (the seed is logged). The
+  # test binary runs as root in a throwaway archlinux container. The first
+  # step fails unless the differential prints its PASS lines, and a skip
+  # fails it. The second step switches the allowlist off (a test-only
+  # variable) and fails the job unless the differential then FAILS: the
+  # allowlist is what keeps our read equal to pacman's.
+  pacman-differential:
+    name: pacman differential (archlinux)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/pacman-diff"
+          CGO_ENABLED=0 go test -tags pacmandiff -c -o "$RUNNER_TEMP/pacman-diff/diff.test" ./internal/checker
+      - name: differential against pacman
+        run: |
+          set -o pipefail
+          docker run --rm -v "$RUNNER_TEMP/pacman-diff:/work:ro" -e VETTID_TEST_PACMAN_DIFF=1 \
+            archlinux:latest /work/diff.test -test.run '^TestPacmanDifferential$' -test.v | tee "$RUNNER_TEMP/pacman-diff.txt"
+          grep -q -- '^--- PASS: TestPacmanDifferential ' "$RUNNER_TEMP/pacman-diff.txt" || { echo "::error::the differential did not pass"; exit 1; }
+          grep -q '^PASS pacman-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* cases=[1-9][0-9]* probes=[1-9][0-9]* ' "$RUNNER_TEMP/pacman-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/pacman-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
+      - name: the differential fails with the allowlist off
+        run: |
+          set +e
+          docker run --rm -v "$RUNNER_TEMP/pacman-diff:/work:ro" -e VETTID_TEST_PACMAN_DIFF=1 -e VETTID_TEST_PACMAN_DIFF_NOALLOWLIST=1 \
+            archlinux:latest /work/diff.test -test.run '^TestPacmanDifferential$' -test.v > "$RUNNER_TEMP/pacman-diff-off.txt" 2>&1
+          set -e
+          if grep -q '^PASS pacman-differential:' "$RUNNER_TEMP/pacman-diff-off.txt"; then echo "::error::the differential passed with the allowlist off"; exit 1; fi
+          grep -q -- '^--- FAIL: TestPacmanDifferential ' "$RUNNER_TEMP/pacman-diff-off.txt" || { echo "::error::the differential did not fail as a test"; exit 1; }
+          grep -q 'pacman sees\|the reader accepted a database it must refuse' "$RUNNER_TEMP/pacman-diff-off.txt" || { echo "::error::it failed for another reason"; exit 1; }
+          echo "failed as it must: $(grep -c 'pacman_diff_linux_test.go' "$RUNNER_TEMP/pacman-diff-off.txt") findings"
+      - name: the differential fails when owners are counted from pacman -Qqo only
+        run: |
+          set +e
+          docker run --rm -v "$RUNNER_TEMP/pacman-diff:/work:ro" -e VETTID_TEST_PACMAN_DIFF=1 -e VETTID_TEST_PACMAN_DIFF_FIRSTOWNER=1 \
+            archlinux:latest /work/diff.test -test.run '^TestPacmanDifferential$' -test.v > "$RUNNER_TEMP/pacman-diff-first.txt" 2>&1
+          set -e
+          if grep -q '^PASS pacman-differential:' "$RUNNER_TEMP/pacman-diff-first.txt"; then echo "::error::the differential passed with first-owner counting"; exit 1; fi
+          grep -q -- '^--- FAIL: TestPacmanDifferential ' "$RUNNER_TEMP/pacman-diff-first.txt" || { echo "::error::the differential did not fail as a test"; exit 1; }
+          grep -q 'Lookup gives state\|Lookup counts' "$RUNNER_TEMP/pacman-diff-first.txt" || { echo "::error::it failed for another reason"; exit 1; }
+          echo "failed as it must: $(grep -c 'pacman_diff_linux_test.go' "$RUNNER_TEMP/pacman-diff-first.txt") findings"
+      - name: the real database of the stock image (Lookup against pacman -Qkk)
+        run: |
+          set -o pipefail
+          docker run --rm -v "$RUNNER_TEMP/pacman-diff:/work:ro" -e VETTID_TEST_PACMAN_REAL=1 \
+            archlinux:latest /work/diff.test -test.run '^TestPacmanRealDatabase$' -test.v -test.timeout 20m | tee "$RUNNER_TEMP/pacman-real.txt"
+          grep -q -- '^--- PASS: TestPacmanRealDatabase ' "$RUNNER_TEMP/pacman-real.txt" || { echo "::error::the real-database test did not pass"; exit 1; }
+          grep -q '^PASS pacman-real: polkit=false explicit=[1-9][0-9]* image=[1-9][0-9][0-9][0-9]* ' "$RUNNER_TEMP/pacman-real.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/pacman-real.txt"; then echo "::error::a test skipped"; exit 1; fi
+          grep '^WALK\|^READER\|^REFUSED\|^IMAGE' "$RUNNER_TEMP/pacman-real.txt"
+      - name: the real database with polkit installed
+        run: |
+          set -o pipefail
+          docker run --rm -v "$RUNNER_TEMP/pacman-diff:/work:ro" -e VETTID_TEST_PACMAN_REAL=1 -e VETTID_TEST_PACMAN_REAL_POLKIT=1 \
+            archlinux:latest sh -c 'pacman -Syu --noconfirm --disable-sandbox polkit >/dev/null && /work/diff.test -test.run "^TestPacmanRealDatabase$" -test.v -test.timeout 20m' | tee "$RUNNER_TEMP/pacman-real-polkit.txt"
+          grep -q -- '^--- PASS: TestPacmanRealDatabase ' "$RUNNER_TEMP/pacman-real-polkit.txt" || { echo "::error::the real-database test did not pass"; exit 1; }
+          grep -q '^PASS pacman-real: polkit=true explicit=[1-9][0-9]* image=[1-9][0-9][0-9][0-9]* ' "$RUNNER_TEMP/pacman-real-polkit.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/pacman-real-polkit.txt"; then echo "::error::a test skipped"; exit 1; fi
+          grep '^WALK\|^READER\|^REFUSED\|^IMAGE' "$RUNNER_TEMP/pacman-real-polkit.txt"
+
   # The subgid reader against the real newgidmap and getent
   # (AGENT-LINUX-RUNTIME §11.4; internal/checker/subgid_diff_linux_test.go):
   # a corpus and generated /etc/subgid and /etc/passwd contents are judged by
