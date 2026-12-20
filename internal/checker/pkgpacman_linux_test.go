@@ -485,7 +485,8 @@ func TestPacmanTwoEntriesWithTheSameName(t *testing.T) {
 	a := newFakeArch(t)
 	a.install("foo", "/usr/lib/f", "F")
 	a.install("bar", "/usr/lib/b", "B")
-	a.extraLocal["foo-0.9-1"] = map[string]string{"desc": "%NAME%\nfoo\n\n%VERSION%\n0.9-1\n\n"}
+	// the other entry sorts after the right one, so taking the first would pass
+	a.extraLocal["foo-1.0-2"] = map[string]string{"desc": "%NAME%\nfoo\n\n%VERSION%\n1.0-2\n\n"}
 	got := a.check(PkgInput{Path: "/usr/lib/f"}, PkgInput{Path: "/usr/lib/b"})
 	if got[0].Status != PkgStatus(StateDatabase) || got[1].Status != PkgOK {
 		t.Fatalf("%+v", got)
@@ -558,6 +559,33 @@ func TestPacmanLinks(t *testing.T) {
 	a.fs.link("/usr/lib/f", "real")
 	if got := a.one("/usr/lib/f"); got.Status != PkgChanged {
 		t.Errorf("a link for a file: %+v", got)
+	}
+}
+
+// A link two packages list is fine when both record the same target; two
+// targets are a doubt.
+func TestPacmanLinkListedByTwoPackages(t *testing.T) {
+	a := newFakeArch(t)
+	a.install("one", "/usr/lib/real", "R")
+	a.installLink("one", "/usr/lib/l", "real")
+	a.ship("two", "/usr/lib/l", "./usr/lib/l type=link link=real")
+	if got := a.one("/usr/lib/l"); got.Status != PkgOK {
+		t.Fatalf("same target: %+v", got)
+	}
+	b := newFakeArch(t)
+	b.install("one", "/usr/lib/real", "R")
+	b.installLink("one", "/usr/lib/l", "real")
+	b.ship("two", "/usr/lib/l", "./usr/lib/l type=link link=other")
+	if got := b.one("/usr/lib/l"); got.Status != PkgStatus(StateDatabase) {
+		t.Fatalf("two targets: %+v", got)
+	}
+	// a link in one package and a file in the other
+	c := newFakeArch(t)
+	c.install("one", "/usr/lib/real", "R")
+	c.installLink("one", "/usr/lib/l", "real")
+	c.ship("two", "/usr/lib/l", fileLine("/usr/lib/l", "x"))
+	if got := c.one("/usr/lib/l"); got.Status != PkgStatus(StateDatabase) {
+		t.Fatalf("link and file: %+v", got)
 	}
 }
 
