@@ -10,6 +10,7 @@ package checker
 // and the part is never clear.
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -18,6 +19,8 @@ import (
 	"path"
 	"sort"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 )
@@ -46,6 +49,7 @@ const (
 	CodePkgManyManager = "pkg_many_managers" // more than one does
 	CodePkgDatabase    = "pkg_database"      // the database can't be read
 	CodePkgFolder      = "pkg_actions"       // an actions folder can't be listed
+	CodePkgUpdates     = "pkg_updates"       // /var/lib/dpkg/updates is not empty
 	CodePkgCanceled    = "pkg_canceled"      // the wait for the lock was canceled
 )
 
@@ -77,19 +81,51 @@ func HelperPrograms() []string {
 	return out
 }
 
+// polkit's own parser (src/polkitbackend/polkitbackendactionpool.c, _start,
+// _cdata and _end; read from polkit's source) knows exactly these elements,
+// each only under its parent, and skips any other whole, with its content:
+//
+//	policyconfig: action (one attribute, id), vendor, vendor_url, icon_name
+//	              (no attribute)
+//	action:       defaults, description, message, vendor, vendor_url,
+//	              icon_name (no attribute), annotate (one attribute, key)
+//	defaults:     allow_any, allow_inactive, allow_active
+//
+// It reads each text piece of a default on its own and the last valid piece
+// wins, so a comment, CDATA or an entity inside the text can make polkitd
+// read "yes" where one reading of the whole says otherwise; a prefixed
+// element is an unknown one to it. This code does not emulate that: it
+// refuses what is unusual (below) and counts such a file as having a yes.
+// internal/checker/testdata/policy_diff holds a script that runs polkit's
+// logic over a corpus, and a test that this never says "no" where it says
+// "yes".
+var polkitChildren = map[string]map[string]bool{
+	"":             {"policyconfig": true},
+	"policyconfig": {"action": true, "vendor": true, "vendor_url": true, "icon_name": true},
+	"action":       {"defaults": true, "description": true, "message": true, "vendor": true, "vendor_url": true, "icon_name": true, "annotate": true},
+	"defaults":     {"allow_any": true, "allow_inactive": true, "allow_active": true},
+}
+
 // policyHasYes says whether the `.policy` file's defaults include yes for
 // any kind of subject in an action that doesn't refuse whatever its
-// defaults (§11.4). A file that can't be parsed counts as one that does
-// (chosen; not in the spec): polkitd's own reader may take what this one
-// does not.
+// defaults (§11.4). It says yes (never less than polkitd) when the file
+// can't be parsed, or when an action holds a comment, a processing
+// instruction, CDATA, a character or entity reference in a text, a prefixed
+// name, an element polkit doesn't know there, or an attribute list other
+// than polkit's (chosen; not in the spec): polkitd's reader may take what
+// this one does not.
 func policyHasYes(content []byte) bool {
-	dec := xml.NewDecoder(strings.NewReader(string(content)))
+	dec := xml.NewDecoder(bytes.NewReader(content))
 	dec.Strict = true
 	dec.Entity = nil
+	type frame struct {
+		name string // "" for an unknown element, else polkit's element name
+		raw  xml.Name
+	}
 	var (
+		stack  []frame
+		inAct  int // depth of the open action, 0 if none
 		cur    *admincheck.Action
-		inDef  bool
-		field  string
 		annKey string
 		text   strings.Builder
 		yes    bool
@@ -101,47 +137,77 @@ func policyHasYes(content []byte) bool {
 		}
 		cur = nil
 	}
+	parent := func() string {
+		if len(stack) == 0 {
+			return ""
+		}
+		return stack[len(stack)-1].name
+	}
 	for {
-		tok, err := dec.Token()
+		off0 := dec.InputOffset()
+		tok, err := dec.RawToken()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return true
 		}
+		raw := content[off0:dec.InputOffset()]
 		switch t := tok.(type) {
+		case xml.Comment, xml.ProcInst, xml.Directive:
+			if inAct > 0 {
+				return true
+			}
 		case xml.StartElement:
-			text.Reset()
-			switch t.Name.Local {
-			case "action":
-				flush()
-				cur = &admincheck.Action{}
-				for _, a := range t.Attr {
-					if a.Name.Local == "id" {
-						cur.ID = a.Value
-					}
-				}
-			case "defaults":
-				inDef = true
-			case "allow_any", "allow_inactive", "allow_active":
-				field = t.Name.Local
-			case "annotate":
-				annKey = ""
-				for _, a := range t.Attr {
-					if a.Name.Local == "key" {
-						annKey = a.Value
+			name := t.Name.Local
+			known := t.Name.Space == "" && polkitChildren[parent()][name]
+			if known {
+				switch {
+				case name == "action" && !(len(t.Attr) == 1 && t.Attr[0].Name.Space == "" && t.Attr[0].Name.Local == "id"),
+					name == "annotate" && !(len(t.Attr) == 1 && t.Attr[0].Name.Space == "" && t.Attr[0].Name.Local == "key"),
+					(name == "vendor" || name == "vendor_url" || name == "icon_name") && len(t.Attr) != 0:
+					known = false // polkit stops the parser or skips it
+					if inAct > 0 || name == "action" {
+						return true
 					}
 				}
 			}
+			if !known && inAct > 0 {
+				return true // an element polkit doesn't know here, or a prefixed one
+			}
+			f := frame{raw: t.Name}
+			if known {
+				f.name = name
+			}
+			stack = append(stack, f)
+			text.Reset()
+			switch {
+			case known && name == "action":
+				flush()
+				inAct = len(stack)
+				cur = &admincheck.Action{}
+				cur.ID = t.Attr[0].Value
+			case known && name == "annotate":
+				annKey = t.Attr[0].Value
+			}
 		case xml.CharData:
+			if inAct > 0 && (bytes.IndexByte(raw, '&') >= 0 || bytes.Contains(raw, []byte("<![CDATA["))) {
+				return true
+			}
 			text.Write(t)
 		case xml.EndElement:
+			if len(stack) == 0 || stack[len(stack)-1].raw != t.Name {
+				return true // not well formed
+			}
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
 			v := strings.TrimSpace(text.String())
-			switch t.Name.Local {
+			text.Reset()
+			switch f.name {
 			case "allow_any", "allow_inactive", "allow_active":
-				if cur != nil && inDef && field == t.Name.Local {
+				if cur != nil && parent() == "defaults" {
 					d := admincheck.Default(v)
-					switch field {
+					switch f.name {
 					case "allow_any":
 						cur.Any = d
 					case "allow_inactive":
@@ -150,9 +216,6 @@ func policyHasYes(content []byte) bool {
 						cur.Active = d
 					}
 				}
-				field = ""
-			case "defaults":
-				inDef = false
 			case "annotate":
 				if cur != nil {
 					switch annKey {
@@ -165,9 +228,12 @@ func policyHasYes(content []byte) bool {
 				annKey = ""
 			case "action":
 				flush()
+				inAct = 0
 			}
-			text.Reset()
 		}
+	}
+	if len(stack) != 0 {
+		return true
 	}
 	flush()
 	return yes
@@ -203,10 +269,12 @@ func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in In
 		for _, dir := range actionsDirs(in) {
 			ents, err := os.ReadDir(c.real(dir))
 			if err != nil {
-				if !absent(err) {
+				// only a folder that is not there is nothing; one that is a
+				// file, or can't be listed, is a doubt (a partial listing
+				// is still checked)
+				if !errors.Is(err, unix.ENOENT) {
 					p.NotChecked = append(p.NotChecked, CodePkgFolder)
 				}
-				continue
 			}
 			for _, e := range ents {
 				if strings.HasSuffix(e.Name(), ".policy") && !e.IsDir() {
@@ -282,6 +350,8 @@ func pkgErrCode(err error) string {
 	switch {
 	case errors.Is(err, ErrPkgLocked):
 		return CodePkgLocked
+	case errors.Is(err, ErrPkgUpdates):
+		return CodePkgUpdates
 	case errors.Is(err, ErrPkgNoManager):
 		return CodePkgNoManager
 	case errors.Is(err, ErrPkgManyManager):

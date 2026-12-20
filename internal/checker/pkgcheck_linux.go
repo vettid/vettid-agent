@@ -55,6 +55,9 @@ type PkgBackend interface {
 	// WaitLock returns when the manager's lock is free, ErrPkgLocked if it
 	// stays held past the wait, any other error if it can't be told.
 	WaitLock(ctx context.Context) error
+	// LockFree probes the lock once: nil if free, ErrPkgLocked if held. It
+	// is asked again after the database and the files were read.
+	LockFree() error
 	// Lookup answers for each path (absolute, as the system spells it). A
 	// path no package lists has no key, or an entry with no owners.
 	// ErrPkgNone says there is no such database here; any other error, that
@@ -67,6 +70,8 @@ var (
 	ErrPkgLocked = errors.New("the package manager's lock stayed held")
 	ErrPkgNone   = errors.New("no database of this package manager here")
 	ErrPkgLoop   = errors.New("links without an end")
+	// ErrPkgUpdates: the manager has an operation under way or interrupted.
+	ErrPkgUpdates = errors.New("the package manager has updates pending")
 )
 
 // PkgStatus is the verdict on one path.
@@ -178,7 +183,7 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 		next := path.Join(cur, el)
 		var st unix.Stat_t
 		if e := unix.Lstat(c.real(next), &st); e != nil {
-			if absent(e) {
+			if errors.Is(e, unix.ENOENT) { // ENOTDIR and the rest are not "gone"
 				return steps, "", true, nil
 			}
 			return nil, "", false, errUnread
@@ -217,6 +222,9 @@ func digestFile(rp, algo string, keep bool) (sha, other string, size int64, cont
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > maxPkgFile {
 		return "", "", 0, nil, errUnread
+	}
+	if keep {
+		content = []byte{} // an empty file is empty, not unread
 	}
 	h256 := sha256.New()
 	var h2 hash.Hash
@@ -366,6 +374,11 @@ func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 	for i, pl := range plans {
 		out[i] = c.judge(b, db, pl.in, pl.steps, pl.final, pl.stat)
 	}
+	// What was read must have been read under no lock, and with none taken
+	// meanwhile: asked again now.
+	if err := b.LockFree(); err != nil {
+		return b, nil, err
+	}
 	return b, out, nil
 }
 
@@ -395,10 +408,10 @@ func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, st
 			worse(PkgUnreadable)
 		}
 		switch {
-		case len(e.Owners) == 0:
-			worse(PkgUnowned)
 		case e.State != "":
 			worse(PkgStatus(e.State))
+		case len(e.Owners) == 0:
+			worse(PkgUnowned)
 		case e.Target != nil && *e.Target != s.target:
 			worse(PkgChanged)
 		case e.Target == nil && linkReplacesSomething(s, e):
@@ -424,10 +437,10 @@ func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, st
 		worse(PkgUnreadable)
 	}
 	switch {
-	case len(e.Owners) == 0:
-		worse(PkgUnowned)
 	case e.State != "":
 		worse(PkgStatus(e.State))
+	case len(e.Owners) == 0:
+		worse(PkgUnowned)
 	case len(e.Owners) > 1:
 		worse(PkgMultiple)
 	case e.Sum == "":

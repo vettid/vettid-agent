@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig xmlns:x="urn:x">
+<action id="a.px"><x:annotate key="org.freedesktop.policykit.exec.path">/bin/sh</x:annotate><description>d</description><defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>yes</allow_active></defaults></action>
+</policyconfig>

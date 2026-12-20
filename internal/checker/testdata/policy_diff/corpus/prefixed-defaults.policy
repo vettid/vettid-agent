@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+<action id="a.pd"><x:defaults xmlns:x="urn:x"><x:allow_active>yes</x:allow_active></x:defaults></action>
+</policyconfig>

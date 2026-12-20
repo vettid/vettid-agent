@@ -227,10 +227,13 @@ type fakeBackend struct {
 	entries map[string]PkgEntry
 	none    bool
 	err     error
+	// lockAfter is what the probe after the reading says
+	lockAfter error
 }
 
 func (b *fakeBackend) Name() string                   { return b.name }
 func (b *fakeBackend) WaitLock(context.Context) error { return nil }
+func (b *fakeBackend) LockFree() error                { return b.lockAfter }
 func (b *fakeBackend) Lookup(ps []string) (map[string]PkgEntry, error) {
 	if b.none {
 		return nil, ErrPkgNone
@@ -429,8 +432,13 @@ func TestPkgLockHolder(t *testing.T) {
 
 func holdLock(t *testing.T, f *fakeSys) (release func()) {
 	t.Helper()
+	return holdLockOn(t, f, "lock-frontend")
+}
+
+func holdLockOn(t *testing.T, f *fakeSys, name string) (release func()) {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run", "^TestPkgLockHolder$")
-	cmd.Env = append(os.Environ(), "VETTID_TEST_PKG_LOCK="+filepath.Join(f.root, "var/lib/dpkg/lock-frontend"))
+	cmd.Env = append(os.Environ(), "VETTID_TEST_PKG_LOCK="+filepath.Join(f.root, "var/lib/dpkg", name))
 	in, _ := cmd.StdinPipe()
 	out, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {

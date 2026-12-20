@@ -1,0 +1,237 @@
+{
+ "allow-misplaced.policy": [
+  {
+   "active": "no",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.mp",
+   "inactive": "no"
+  }
+ ],
+ "always-refuses.policy": [
+  {
+   "active": "yes",
+   "any": "yes",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "org.freedesktop.systemd1.manage-units",
+   "inactive": "yes"
+  }
+ ],
+ "bad-value.policy": [],
+ "cdata-only.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.cdo",
+   "inactive": "no"
+  }
+ ],
+ "cdata-split.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.cd",
+   "inactive": "no"
+  }
+ ],
+ "comment-outside.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.co",
+   "inactive": "no"
+  }
+ ],
+ "comment-split.policy": [
+  {
+   "active": "no",
+   "any": "yes",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.c",
+   "inactive": "no"
+  }
+ ],
+ "empty.policy": [],
+ "entity-between.policy": [],
+ "entity-split.policy": [],
+ "error-after-yes.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.first",
+   "inactive": "no"
+  }
+ ],
+ "exec-allowed.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "/usr/libexec/gsd-backlight-helper",
+   "id": "a.ea",
+   "inactive": "no"
+  }
+ ],
+ "exec-in-comment.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "/bin/sh",
+   "id": "a.ec",
+   "inactive": "no"
+  }
+ ],
+ "exec-refusing.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "/bin/sh",
+   "id": "a.er",
+   "inactive": "no"
+  }
+ ],
+ "garbage.policy": [],
+ "nul.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.nul",
+   "inactive": "no"
+  }
+ ],
+ "padded.policy": [],
+ "pi-in-action.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.pi",
+   "inactive": "no"
+  }
+ ],
+ "plain-no.policy": [
+  {
+   "active": "auth_admin_keep",
+   "any": "auth_admin",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.no",
+   "inactive": "auth_admin"
+  }
+ ],
+ "plain-yes.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.yes",
+   "inactive": "no"
+  }
+ ],
+ "prefixed-annotate.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.px",
+   "inactive": "no"
+  }
+ ],
+ "prefixed-defaults.policy": [
+  {
+   "active": "no",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.pd",
+   "inactive": "no"
+  }
+ ],
+ "repeat-last-no.policy": [
+  {
+   "active": "no",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.rl",
+   "inactive": "no"
+  }
+ ],
+ "repeat-last-yes.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.ry",
+   "inactive": "no"
+  }
+ ],
+ "two-actions.policy": [
+  {
+   "active": "no",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.one",
+   "inactive": "no"
+  },
+  {
+   "active": "no",
+   "any": "yes",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.two",
+   "inactive": "no"
+  }
+ ],
+ "unknown-child-in-default.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.uc",
+   "inactive": "no"
+  }
+ ],
+ "unknown-in-action.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.ua",
+   "inactive": "no"
+  }
+ ],
+ "wrong-root.policy": [],
+ "xmlns-default.policy": [
+  {
+   "active": "yes",
+   "any": "no",
+   "exec_argv1": "",
+   "exec_path": "",
+   "id": "a.xd",
+   "inactive": "no"
+  }
+ ]
+}

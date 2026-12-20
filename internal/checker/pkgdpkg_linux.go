@@ -22,7 +22,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -32,9 +34,11 @@ import (
 
 // The files of dpkg's database.
 var (
-	dpkgInfoRel  = []string{"var", "lib", "dpkg", "info"}
-	dpkgDirRel   = []string{"var", "lib", "dpkg"}
-	dpkgLockName = "lock-frontend" // dpkg's frontend lock (§11.4)
+	dpkgInfoRel = []string{"var", "lib", "dpkg", "info"}
+	dpkgDirRel  = []string{"var", "lib", "dpkg"}
+	// dpkg's frontend lock (§11.4) and its database lock, both probed
+	// (the second is chosen; not in the spec)
+	dpkgLockNames = []string{"lock-frontend", "lock"}
 )
 
 // Limits (chosen; not in the spec).
@@ -115,6 +119,29 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 }
 
 func (d *Dpkg) lockHeld() (bool, error) {
+	for _, n := range dpkgLockNames {
+		held, err := d.lockHeldOn(n)
+		if held || err != nil {
+			return held, err
+		}
+	}
+	return false, nil
+}
+
+// LockFree probes the locks once: nil when neither is held, ErrPkgLocked
+// when one is, any other error when it can't be told.
+func (d *Dpkg) LockFree() error {
+	held, err := d.lockHeld()
+	if err != nil {
+		return err
+	}
+	if held {
+		return ErrPkgLocked
+	}
+	return nil
+}
+
+func (d *Dpkg) lockHeldOn(name string) (bool, error) {
 	dfd, err := d.chain(dpkgDirRel).Open()
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
@@ -123,7 +150,7 @@ func (d *Dpkg) lockHeld() (bool, error) {
 		return false, err
 	}
 	defer unix.Close(dfd)
-	fd, err := unix.Openat(dfd, dpkgLockName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(dfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if absent(err) {
 			return false, nil
@@ -156,6 +183,13 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		return nil, err
 	}
 	defer unix.Close(info)
+	if err := d.quiet(); err != nil {
+		return nil, err
+	}
+	diverted, err := d.readDiversions()
+	if err != nil {
+		return nil, err
+	}
 	dup, err := unix.Dup(info)
 	if err != nil {
 		return nil, errUnread
@@ -267,7 +301,88 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		if len(e.Owners) == 1 && first != "" {
 			e.Algo, e.Sum = "md5", first
 		}
+		if diverted[p] {
+			e.State = StateDiverted
+		}
 		out[p] = e
+	}
+	// A diverted path with no owner is still not judged.
+	for _, p := range paths {
+		if _, ok := out[p]; !ok && diverted[p] {
+			out[p] = PkgEntry{State: StateDiverted, Size: -1}
+		}
+	}
+	return out, nil
+}
+
+// StateDiverted is the state of a path that dpkg's diversions name, as the
+// path diverted or the one it is diverted to: its real file is not the one
+// the package's records are about, and this reads no further than saying so
+// (chosen; not in the spec; a stated limit): the file is not checked,
+// "pkg_diverted".
+const StateDiverted = "diverted"
+
+// quiet says nobody is in the middle of a change: any entry in
+// /var/lib/dpkg/updates (an interrupted or running operation's journal) is
+// ErrPkgUpdates (chosen; not in the spec).
+func (d *Dpkg) quiet() error {
+	dfd, err := d.chain(dpkgDirRel).Open()
+	if err != nil {
+		return errUnread
+	}
+	defer unix.Close(dfd)
+	ufd, err := unix.Openat(dfd, "updates", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return errUnread
+	}
+	f := os.NewFile(uintptr(ufd), "")
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(ufd, &st) != nil || st.Uid != d.Owner || st.Mode&0o022 != 0 {
+		return errUnread
+	}
+	names, err := f.Readdirnames(1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return errUnread
+	}
+	if len(names) > 0 {
+		return ErrPkgUpdates
+	}
+	return nil
+}
+
+// readDiversions reads /var/lib/dpkg/diversions: groups of three lines (the
+// path, where it is diverted to, the package). A file that is not in that
+// form is unreadable; none is no diversions.
+func (d *Dpkg) readDiversions() (map[string]bool, error) {
+	dfd, err := d.chain(dpkgDirRel).Open()
+	if err != nil {
+		return nil, errUnread
+	}
+	defer unix.Close(dfd)
+	b, err := ReadOwnedFileAt(dfd, "diversions", maxDpkgSums, d.Owner, -1, 0o644)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, nil
+		}
+		return nil, errUnread
+	}
+	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	if string(b) == "" {
+		return nil, nil
+	}
+	if len(lines)%3 != 0 {
+		return nil, errUnread
+	}
+	out := map[string]bool{}
+	for i := 0; i < len(lines); i += 3 {
+		if lines[i][:min(1, len(lines[i]))] != "/" || lines[i+1][:min(1, len(lines[i+1]))] != "/" {
+			return nil, errUnread
+		}
+		out[lines[i]], out[lines[i+1]] = true, true
 	}
 	return out, nil
 }
@@ -307,7 +422,11 @@ func (d *Dpkg) readSums(info int, pkg string) (map[string]string, error) {
 				return nil, errUnread
 			}
 		}
-		p := "/" + strings.TrimPrefix(line[34:], "/")
+		rel := strings.TrimPrefix(line[34:], "./") // as dpkg does
+		if rel == "" || path.Clean(rel) != rel || path.IsAbs(rel) || rel == "." || strings.HasPrefix(rel, "../") {
+			return nil, errUnread
+		}
+		p := "/" + rel
 		if old, seen := m[p]; seen && (old != sum || old == ambiguousSum) {
 			m[p] = ambiguousSum
 			continue
@@ -316,6 +435,14 @@ func (d *Dpkg) readSums(info int, pkg string) (map[string]string, error) {
 	}
 	return m, nil
 }
+
+// dpkg's own words of the Status field: want, flag and status.
+var (
+	dpkgWants  = map[string]bool{"unknown": true, "install": true, "hold": true, "deinstall": true, "purge": true}
+	dpkgFlags  = map[string]bool{"ok": true, "reinstreq": true}
+	dpkgStates = map[string]bool{"not-installed": true, "config-files": true, "half-installed": true, "unpacked": true,
+		"half-configured": true, "triggers-awaited": true, "triggers-pending": true, "installed": true}
+)
 
 // dpkgStatus is one stanza of /var/lib/dpkg/status as far as it is read.
 type dpkgStatus struct {
@@ -463,14 +590,11 @@ func (d *Dpkg) readStatus() (map[string][]dpkgStatus, error) {
 			st.state = "no_status"
 		case len(w) != 3:
 			return nil, errUnread
+		case !dpkgWants[w[0]] || !dpkgFlags[w[1]] || !dpkgStates[w[2]]:
+			// only dpkg's own words; a state word is never turned into a
+			// verdict (chosen; not in the spec)
+			return nil, errUnread
 		default:
-			for _, x := range w {
-				for _, c := range []byte(x) {
-					if !(c >= 'a' && c <= 'z' || c == '-') {
-						return nil, errUnread
-					}
-				}
-			}
 			st.state = installedState(w[0], w[1], w[2])
 		}
 		out[pkg] = append(out[pkg], st)
