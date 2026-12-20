@@ -146,7 +146,7 @@ func TestPacmanFilesListThatCannotBeRead(t *testing.T) {
 			a := newFakeArch(t)
 			a.install("foo", "/usr/lib/f", "F")
 			a.install("baz", "/usr/lib/z", "Z")
-			a.extraLocal["foo-3.0-1"] = descFiles("foo", "3.0-1")
+			a.extraLocal["foo-3.0-1"] = descFiles("other", "3.0-1") // a readable one is no doubt for foo
 			c := a.checker()
 			mutate(filepath.Join(a.fs.root, a.dbRel, "local/foo-3.0-1"))
 			_, got, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}, {Path: "/usr/lib/z"}})
