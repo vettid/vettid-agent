@@ -104,6 +104,8 @@ type Vault struct {
 	// locked: see SetLocked; held keeps the deposits made meanwhile.
 	locked bool
 	held   [][]byte
+	// ownerCheck: see SetOwnerCheck.
+	ownerCheck string
 	// SessionSeconds, if positive, makes the approval grant a first
 	// access session of that length (device.paired session_expires_at).
 	SessionSeconds int
@@ -203,6 +205,16 @@ func (v *Vault) SetLocked(locked bool) {
 func (v *Vault) SetFailAcks(fail bool) {
 	v.mu.Lock()
 	v.failAcks = fail
+	v.mu.Unlock()
+}
+
+// SetOwnerCheck makes vault.status answer the owner check state given
+// ("ok", "due" or "held"); "" goes back to the default (held when
+// GrantListError is owner_check_required, else ok). It takes the lock, so
+// a test may call it while a device runs.
+func (v *Vault) SetOwnerCheck(state string) {
+	v.mu.Lock()
+	v.ownerCheck = state
 	v.mu.Unlock()
 }
 
@@ -911,6 +923,9 @@ func (v *Vault) toVault(payload []byte) {
 					oc := "ok"
 					if v.GrantListError == "owner_check_required" {
 						oc = "held"
+					}
+					if v.ownerCheck != "" {
+						oc = v.ownerCheck
 					}
 					sess := v.sessionJSON
 					switch {

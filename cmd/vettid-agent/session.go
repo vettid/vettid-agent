@@ -94,6 +94,9 @@ type sessionLink struct {
 	// proxies is the proxies of the MCP session being served, if any:
 	// the link's vault events and statuses reach them.
 	proxies atomic.Pointer[toolProxies]
+	// ownerCheck is the owner check state of the last vault.status, for
+	// the proxies of the next MCP session served.
+	ownerCheck atomic.Pointer[string]
 }
 
 // open starts the session's vault link under ctx.
@@ -105,7 +108,10 @@ func (s session) open(ctx context.Context) (*sessionLink, error) {
 	var mgr *access.Manager
 	var reqs *request.Client
 	var l *sessionLink
-	grants := newGrants(s.Record, logger, func(code string, sentWith pairing.Access) { mgr.OnAnswer(code, sentWith) })
+	grants := newGrants(s.Record, logger, func(code string, sentWith pairing.Access) {
+		mgr.OnAnswer(code, sentWith)
+		l.proxyAnswer(code)
+	})
 	o := vaultconn.Options{
 		Store:   s.Store,
 		Resolve: s.Resolve,
@@ -167,7 +173,7 @@ func (s session) open(ctx context.Context) (*sessionLink, error) {
 	if mcpRequestOptions != nil {
 		mcpRequestOptions(&ro)
 	}
-	reqs = request.New(conn, mgr, ro)
+	reqs = request.New(conn, answerHook{Manager: mgr, after: func(code string) { l.proxyAnswer(code) }}, ro)
 	l = &sessionLink{s: s, logger: logger, mgr: mgr, grants: grants, reqs: reqs,
 		held: func() bool { return mgr.Held() || grants.Held() },
 		down: make(chan struct{}), startDone: make(chan struct{}), clockDone: make(chan struct{}), grantsDone: make(chan struct{})}
@@ -228,15 +234,49 @@ func (l *sessionLink) proxyStatus(oc string) {
 	if l == nil {
 		return
 	}
+	l.ownerCheck.Store(&oc)
 	if px := l.proxies.Load(); px != nil {
 		px.OnStatus(oc)
 	}
 }
 
+// proxyAnswer has the MCP session's proxies, if any, check again after an
+// answer that ends the access session or shows the vault held.
+func (l *sessionLink) proxyAnswer(code string) {
+	if code == "session_required" || code == "owner_check_required" {
+		l.proxyCheck()
+	}
+}
+
+// answerHook is the access manager as the request client uses it, with
+// after told of each answer's code once the manager has it.
+type answerHook struct {
+	*access.Manager
+	after func(code string)
+}
+
+func (a answerHook) OnAnswer(code string, sentWith pairing.Access) {
+	a.Manager.OnAnswer(code, sentWith)
+	a.after(code)
+}
+
 // proxyEnv is what an MCP session's proxies read of the link.
 func (l *sessionLink) proxyEnv() proxyEnv {
 	return proxyEnv{Access: l.mgr.Snapshot, Held: l.held, Suspended: l.grants.Suspended,
-		WhenSuspended: l.grants.WhenSuspended, CheckHold: l.mgr.CheckHold}
+		WhenSuspended: l.grants.WhenSuspended, CheckStatus: l.mgr.CheckStatus}
+}
+
+// startProxies makes the proxies of an MCP session about to be served,
+// and makes them the link's: they start with the last owner check state
+// the link saw, so a vault held or due before the session began keeps
+// them from opening.
+func (l *sessionLink) startProxies(logger *slog.Logger) *toolProxies {
+	px := l.s.Proxies(l.proxyEnv(), l.reqs, logger)
+	if oc := l.ownerCheck.Load(); oc != nil {
+		px.OnStatus(*oc)
+	}
+	l.proxies.Store(px)
+	return px
 }
 
 // serve serves one MCP session over in and out on the link, until in
@@ -253,9 +293,8 @@ func (l *sessionLink) serve(ctx context.Context, in io.Reader, out io.Writer, en
 	var proxies mcp.Proxies
 	var px *toolProxies
 	if l.s.Proxies != nil {
-		px = l.s.Proxies(l.proxyEnv(), l.reqs, logger)
+		px = l.startProxies(logger)
 		proxies = px
-		l.proxies.Store(px)
 	}
 	shutProxies := func() {
 		if px != nil {

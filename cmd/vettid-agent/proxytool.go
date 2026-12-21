@@ -2,13 +2,15 @@ package main
 
 // The service's proxies (AGENT-PLAN §4.9 "Proxy", §6 A3.9): mcp.Proxies
 // for one MCP session. A proxy opens only once the vault has answered
-// item.proxy with the value (the member approved it), and only while the
-// access session it was asked in lasts, the vault is neither held nor
-// waiting for the daily check, and the agent is not suspended. Every
-// proxy closes, and its value is zeroed, at its expires_at, on
-// leash.close_proxy, and as soon as any of those stops being so, or the
-// MCP session ends (the stub leaves, the member is found an
-// administrator, the vault link closes or the service stops).
+// item.proxy with the value (the member approved it), only in the
+// access session its request was sent in and while that session lasts,
+// while the vault is neither held nor waiting for the daily check, the
+// agent is not suspended, and the call that asked (if it is still
+// waiting) has not ended. Every proxy closes, and its value is zeroed,
+// at its expires_at, on leash.close_proxy, and as soon as any of those
+// stops being so, or the MCP session ends (the stub leaves, the member
+// is found an administrator, the vault link closes or the service
+// stops).
 
 import (
 	"context"
@@ -30,7 +32,7 @@ const maxProxies = 4
 
 // proxyWatchEvery is how often the holder asks vault.status while a
 // proxy is open (§4.9 "The end": once a minute), and checks the access
-// session and the agent's suspension again.
+// session, the hold and the agent's suspension again.
 const proxyWatchEvery = time.Minute
 
 // proxyKeptFor is how long a proxy's outcome stays for
@@ -38,9 +40,12 @@ const proxyWatchEvery = time.Minute
 // closed, as a run's answer (chosen; not in the spec).
 const proxyKeptFor = 10 * time.Minute
 
-// proxyAsker is the request client's item.proxy (request.Client.Proxy).
+// proxyAsker is what the holder uses of the request client: item.proxy
+// (request.Client.Proxy), and the state of one still in flight
+// (request.Client.Pending).
 type proxyAsker interface {
 	Proxy(ctx context.Context, r request.ProxyRequest) (*request.Outcome, error)
+	Pending(requestID string) (*request.Outcome, error)
 }
 
 // openProxy is an open proxy (*proxy.Proxy); a seam for tests.
@@ -61,9 +66,10 @@ type proxyEnv struct {
 	// Suspended and WhenSuspended are internal/leash's.
 	Suspended     func() bool
 	WhenSuspended func() <-chan struct{}
-	// CheckHold sends vault.status in the background, at most once a
-	// minute (access.Manager.CheckHold); its answer comes to OnStatus.
-	CheckHold func()
+	// CheckStatus sends vault.status in the background, unless one is
+	// waiting for its answer (access.Manager.CheckStatus); the answer
+	// comes to OnStatus.
+	CheckStatus func()
 }
 
 // toolProxies is the service's mcp.Proxies for one MCP session.
@@ -74,11 +80,15 @@ type toolProxies struct {
 	open  func(proxy.Binding) (openProxy, error)
 	now   func() time.Time
 	every time.Duration
+	// rearm wakes the watch to watch the suspension again (buffered 1).
+	rearm chan struct{}
 
 	mu     sync.Mutex
 	closed bool
 	stop   chan struct{}
-	wg     sync.WaitGroup
+	// wg counts what Shut waits for: each proxy until its place is given
+	// back, each closing, each opening, and the watch.
+	wg sync.WaitGroup
 	// places counts the proxies open and the requests that may still
 	// open one (maxProxies).
 	places int
@@ -95,15 +105,15 @@ type heldProxy struct {
 	p       openProxy
 	session string
 	ask     *proxyAsk
+	closing bool // closeAll has started closing it
 }
 
 // proxyAsk is one leash.open_proxy call, from the place it holds: its
 // request's id once known, and its outcome once settled (an open proxy,
 // or an error). The holder's lock guards it.
 type proxyAsk struct {
-	call    mcp.ProxyCall
-	id      string
-	waiting bool
+	call mcp.ProxyCall
+	id   string
 	// place: the ask holds a place (until it is settled without a proxy,
 	// or its proxy closes).
 	place   bool
@@ -119,6 +129,7 @@ func newToolProxies(env proxyEnv, reqs proxyAsker, log *slog.Logger) *toolProxie
 		open:  func(b proxy.Binding) (openProxy, error) { return proxy.Open(b, proxy.Options{Log: log}) },
 		now:   time.Now,
 		every: proxyWatchEvery,
+		rearm: make(chan struct{}, 1),
 		stop:  make(chan struct{}),
 		byURL: map[string]*heldProxy{},
 		kept:  map[string]*proxyAsk{},
@@ -132,19 +143,30 @@ var (
 	errProxyNotFound = &request.Error{Code: mcp.CodeProxyNotFound, Text: mcp.TextProxyNotFound}
 )
 
-// refusalLocked is why no proxy may open now, or nil: the vault held or
-// its daily check due (the vault.status also asked again, so the
-// refusal ends soon after the member's check), the agent suspended.
-// t.mu is held.
+// refusalLocked is why no proxy may open now, or nil: the holder shut;
+// the vault held or its daily check due (vault.status is then asked
+// again, so the refusal ends soon after the member's check); the agent
+// suspended. t.mu is held.
 func (t *toolProxies) refusalLocked() *request.Error {
 	switch {
 	case t.closed:
 		return request.ErrStopped
 	case t.due || t.env.Held():
-		t.env.CheckHold()
+		t.env.CheckStatus()
 		return request.ErrOwnerCheck
 	case t.env.Suspended():
 		return request.ErrSuspended
+	}
+	return nil
+}
+
+// sessionRefusal is why a proxy whose request was sent in session sent
+// may not be open now, by the access session acc, or nil: none is
+// active, or another replaced it, or its end has passed.
+func (t *toolProxies) sessionRefusal(acc pairing.Access, sent string) *request.Error {
+	if acc.State != pairing.AccessActive || acc.SessionID == "" || acc.SessionID != sent ||
+		!acc.ExpiresAt.IsZero() && !t.now().Before(acc.ExpiresAt) {
+		return request.ErrSession
 	}
 	return nil
 }
@@ -171,14 +193,18 @@ func (t *toolProxies) Open(ctx context.Context, c mcp.ProxyCall) (*mcp.ProxyOutc
 	var rerr *request.Error
 	switch {
 	case err == nil && out != nil && out.Result != nil:
-		return t.settleOpen(a, out.RequestID, out.Result)
+		return t.settleOpen(ctx, a, out.RequestID, out.Result)
 	case err == nil && out != nil && out.Pending:
-		return t.keepPending(a, out.RequestID, out.Waiting)
+		if o, err2, settled := t.keep(a, out.RequestID); settled {
+			return o, err2
+		}
+		return &mcp.ProxyOutcome{Pending: &mcp.RunPending{RequestID: out.RequestID, Waiting: out.Waiting, Text: request.TextProxyPending}}, nil
 	case errors.As(err, &rerr) && rerr.RequestID != "":
 		// The request goes on (vault_unreachable with its id): its
 		// outcome comes to late, and the place stays held until then.
-		if _, err2 := t.keepPending(a, rerr.RequestID, false); err2 != nil {
-			return nil, err2
+		// If it came already, it is the call's.
+		if o, err2, settled := t.keep(a, rerr.RequestID); settled {
+			return o, err2
 		}
 		return nil, err
 	case err == nil:
@@ -190,26 +216,27 @@ func (t *toolProxies) Open(ctx context.Context, c mcp.ProxyCall) (*mcp.ProxyOutc
 	return nil, err
 }
 
-// keepPending keeps a for leash.check_status under id; if late came
-// first, its outcome is the call's.
-func (t *toolProxies) keepPending(a *proxyAsk, id string, waiting bool) (*mcp.ProxyOutcome, error) {
+// keep keeps a for leash.check_status under id, and says whether late
+// has settled it already, with its outcome.
+func (t *toolProxies) keep(a *proxyAsk, id string) (*mcp.ProxyOutcome, error, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	a.id = id
 	t.kept[id] = a
-	if a.settled {
-		return a.outcomeLocked()
+	if !a.settled {
+		return nil, nil, false
 	}
-	a.waiting = waiting
-	return &mcp.ProxyOutcome{Pending: &mcp.RunPending{RequestID: id, Waiting: waiting, Text: request.TextProxyPending}}, nil
+	o, err := a.outcomeLocked()
+	return o, err, true
 }
 
 // late takes the vault's outcome of a request that answered pending (or
 // unreachable with its id), on the request client's goroutine: a value
-// opens the proxy now, as a call's would; an error settles the ask.
+// opens the proxy now, as a call's would (there is no call to end it
+// then); an error settles the ask.
 func (t *toolProxies) late(a *proxyAsk, id string, res *request.Result, rerr *request.Error) {
 	if res != nil {
-		_, _ = t.settleOpen(a, id, res)
+		_, _ = t.settleOpen(nil, a, id, res)
 		return
 	}
 	var err error = request.ErrProxyNotOpened
@@ -224,15 +251,23 @@ func (t *toolProxies) late(a *proxyAsk, id string, res *request.Result, rerr *re
 }
 
 // settleOpen opens the proxy for res, which it owns: on any refusal the
-// value is zeroed. The checks of the moment come first (closed, held or
-// due, suspended, the access session), then the binding's (proxy.Open).
+// value is zeroed. The checks of the moment come first: the holder, the
+// hold, the suspension, the call (ctx, nil for a late approval: a call
+// that ended has nobody to give the proxy's address to), and the access
+// session, which must be the one the request was sent in (SentIn), not
+// one that replaced it. Then the binding's (proxy.Open). Once open, the
+// same checks are made again: what changed meanwhile closes it.
 // expires_at is cut to the access session's end when the vault gave a
 // later one (chosen; not in the spec, which says the vault never does).
-func (t *toolProxies) settleOpen(a *proxyAsk, id string, res *request.Result) (o *mcp.ProxyOutcome, err error) {
-	owned := false
+func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, res *request.Result) (o *mcp.ProxyOutcome, err error) {
+	owned, counted := false, false
 	defer func() {
+		// The value is zeroed before Shut can see this opening end.
 		if !owned {
 			res.Wipe()
+		}
+		if counted {
+			t.wg.Done()
 		}
 	}()
 	t.mu.Lock()
@@ -245,10 +280,12 @@ func (t *toolProxies) settleOpen(a *proxyAsk, id string, res *request.Result) (o
 	refuse := t.refusalLocked()
 	switch {
 	case refuse != nil:
+	case ctx != nil && ctx.Err() != nil:
+		refuse = request.ErrProxyLate
 	case pv == nil:
 		refuse = request.ErrProtocol
-	case acc.State != pairing.AccessActive || acc.SessionID == "" || !acc.ExpiresAt.IsZero() && !t.now().Before(acc.ExpiresAt):
-		refuse = request.ErrSession
+	default:
+		refuse = t.sessionRefusal(acc, pv.SentIn)
 	}
 	if refuse != nil {
 		t.settleLocked(a, refuse)
@@ -257,7 +294,7 @@ func (t *toolProxies) settleOpen(a *proxyAsk, id string, res *request.Result) (o
 	}
 	// Counted while it opens, so Shut waits for it to close.
 	t.wg.Add(1)
-	defer t.wg.Done()
+	counted = true
 	t.mu.Unlock()
 
 	expires := pv.ExpiresAt
@@ -284,21 +321,30 @@ func (t *toolProxies) settleOpen(a *proxyAsk, id string, res *request.Result) (o
 	// The proxy owns the header, prefix and value now.
 	owned = true
 	t.mu.Lock()
-	if refuse := t.refusalLocked(); refuse != nil || t.env.Access().SessionID != acc.SessionID {
-		// Something closed while it opened.
-		if refuse == nil {
-			refuse = request.ErrSession
-		}
-		t.settleLocked(a, refuse)
+	refuse = t.refusalLocked()
+	switch {
+	case refuse != nil:
+	case ctx != nil && ctx.Err() != nil:
+		refuse = request.ErrProxyLate
+	default:
+		refuse = t.sessionRefusal(t.env.Access(), pv.SentIn)
+	}
+	if refuse != nil {
+		// Something changed while it opened: it closes, and only then is
+		// its place given back.
 		t.mu.Unlock()
 		p.Close()
+		t.mu.Lock()
+		t.settleLocked(a, refuse)
+		t.mu.Unlock()
 		return nil, refuse
 	}
 	po := &mcp.ProxyOpen{BaseURL: p.BaseURL(), Host: pv.Host, ExpiresAt: p.ExpiresAt()}
 	a.settled, a.open = true, po
-	t.byURL[po.BaseURL] = &heldProxy{p: p, session: acc.SessionID, ask: a}
+	h := &heldProxy{p: p, session: pv.SentIn, ask: a}
+	t.byURL[po.BaseURL] = h
 	t.wg.Add(1)
-	go t.untilClosed(po.BaseURL, p, a)
+	go t.untilClosed(po.BaseURL, h)
 	t.startWatchLocked()
 	t.mu.Unlock()
 	return &mcp.ProxyOutcome{Open: po}, nil
@@ -322,18 +368,34 @@ func (t *toolProxies) releaseLocked(a *proxyAsk) {
 	}
 }
 
-// untilClosed waits for p to close, for whatever reason, and then gives
-// its place back; check_status then answers proxy_not_found for it.
-func (t *toolProxies) untilClosed(url string, p openProxy, a *proxyAsk) {
+// untilClosed waits for h's proxy to close, for whatever reason, and
+// then finishes it.
+func (t *toolProxies) untilClosed(url string, h *heldProxy) {
 	defer t.wg.Done()
-	<-p.Done()
+	<-h.p.Done()
+	t.finish(url, h)
+}
+
+// finish forgets h, whose proxy has closed (its value zeroed), and gives
+// its place back; check_status then answers proxy_not_found for it. It
+// may be called more than once.
+func (t *toolProxies) finish(url string, h *heldProxy) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if h := t.byURL[url]; h != nil && h.p == p {
-		delete(t.byURL, url)
+	if t.byURL[url] != h {
+		return
 	}
+	delete(t.byURL, url)
+	a := h.ask
 	a.open, a.err, a.endedAt = nil, errProxyNotFound, t.now()
 	t.releaseLocked(a)
+	if len(t.byURL) == 0 && t.watching {
+		// The last one closed: the watch ends now.
+		select {
+		case t.rearm <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // outcomeLocked is a settled ask's outcome. t.mu is held.
@@ -345,20 +407,38 @@ func (a *proxyAsk) outcomeLocked() (*mcp.ProxyOutcome, error) {
 	return nil, a.err
 }
 
-// Status is mcp.Proxies' Status.
+// Status is mcp.Proxies' Status. A request still in flight is as the
+// request client has it (pending, waiting for approval, or unreachable
+// while the vault is silent).
 func (t *toolProxies) Status(_ context.Context, id string) (*mcp.ProxyOutcome, bool, error) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.purgeLocked()
 	a := t.kept[id]
 	if a == nil {
+		t.mu.Unlock()
 		return nil, false, nil
 	}
-	if !a.settled {
-		return &mcp.ProxyOutcome{Pending: &mcp.RunPending{RequestID: id, Waiting: a.waiting, Text: request.TextProxyPending}}, true, nil
+	if a.settled {
+		o, err := a.outcomeLocked()
+		t.mu.Unlock()
+		return o, true, err
 	}
-	o, err := a.outcomeLocked()
-	return o, true, err
+	t.mu.Unlock()
+	out, err := t.reqs.Pending(id)
+	switch {
+	case err == nil && out != nil && out.Pending:
+		return &mcp.ProxyOutcome{Pending: &mcp.RunPending{RequestID: id, Waiting: out.Waiting, Text: request.TextProxyPending}}, true, nil
+	case err != nil && !errors.Is(err, request.ErrExpired):
+		return nil, true, err
+	}
+	// Done between the two looks: its outcome is on its way to late.
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if a.settled {
+		o, err := a.outcomeLocked()
+		return o, true, err
+	}
+	return &mcp.ProxyOutcome{Pending: &mcp.RunPending{RequestID: id, Text: request.TextProxyPending}}, true, nil
 }
 
 // purgeLocked drops the outcomes settled more than proxyKeptFor ago.
@@ -373,7 +453,7 @@ func (t *toolProxies) purgeLocked() {
 }
 
 // Close is mcp.Proxies' Close: leash.close_proxy. It returns once the
-// proxy has closed and its value is zeroed.
+// proxy has closed, its value is zeroed and its place given back.
 func (t *toolProxies) Close(url string) error {
 	t.mu.Lock()
 	h := t.byURL[url]
@@ -382,24 +462,36 @@ func (t *toolProxies) Close(url string) error {
 		return errProxyNotFound
 	}
 	h.p.Close()
+	t.finish(url, h)
 	return nil
 }
 
-// closeAll closes every open proxy, logging why, and returns once each
-// has closed and its value is zeroed.
+// closeAll starts closing every open proxy, logging why: each in a
+// goroutine of its own, so they close at once and the caller (a vault
+// event or status, on the vault connection's goroutine) is not held up.
+// Each place is given back once its proxy has closed; Shut waits for
+// that.
 func (t *toolProxies) closeAll(why string) {
 	t.mu.Lock()
-	ps := make([]openProxy, 0, len(t.byURL))
-	for _, h := range t.byURL {
-		ps = append(ps, h.p)
+	n := 0
+	for url, h := range t.byURL {
+		if h.closing {
+			continue
+		}
+		h.closing = true
+		n++
+		// While h is in byURL its untilClosed has not returned: wg is
+		// above 0, so this Add never races Shut's Wait.
+		t.wg.Add(1)
+		go func() {
+			defer t.wg.Done()
+			h.p.Close()
+			t.finish(url, h)
+		}()
 	}
 	t.mu.Unlock()
-	if len(ps) == 0 {
-		return
-	}
-	t.log.Info("proxies closed", "why", why, "count", len(ps))
-	for _, p := range ps {
-		p.Close()
+	if n != 0 {
+		t.log.Info("proxies closing", "why", why, "count", n)
 	}
 }
 
@@ -418,7 +510,8 @@ func (t *toolProxies) OnStatus(ownerCheck string) {
 
 // Check closes every proxy if the access session it opened in has ended
 // or been replaced, the vault is held, or the agent suspended. It runs on
-// each vault event and each tick of the watch.
+// each vault event, each session_required or owner_check_required
+// answer, and each tick of the watch.
 func (t *toolProxies) Check() {
 	t.mu.Lock()
 	acc := t.env.Access()
@@ -430,7 +523,7 @@ func (t *toolProxies) Check() {
 		why = "suspended"
 	default:
 		for _, h := range t.byURL {
-			if acc.State != pairing.AccessActive || acc.SessionID != h.session {
+			if t.sessionRefusal(acc, h.session) != nil {
 				why = "session_ended"
 				break
 			}
@@ -442,12 +535,18 @@ func (t *toolProxies) Check() {
 	}
 }
 
-// startWatchLocked starts the watch, if it does not run, once a proxy is
-// open: every t.every it asks vault.status (CheckHold) and checks again;
-// a suspension closes every proxy at once. It ends when no proxy is open
-// or the holder closes. t.mu is held.
+// startWatchLocked starts the watch once a proxy is open, if it does not
+// run; if it does, it wakes it to look at the suspension again. t.mu is
+// held.
 func (t *toolProxies) startWatchLocked() {
-	if t.watching || t.closed {
+	if t.closed {
+		return
+	}
+	if t.watching {
+		select {
+		case t.rearm <- struct{}{}:
+		default:
+		}
 		return
 	}
 	t.watching = true
@@ -455,6 +554,10 @@ func (t *toolProxies) startWatchLocked() {
 	go t.watch()
 }
 
+// watch runs while a proxy is open: every t.every it asks vault.status
+// (CheckStatus, whose answer comes to OnStatus) and checks again; a
+// suspension closes every proxy at once. It ends when no proxy is open
+// or the holder shuts.
 func (t *toolProxies) watch() {
 	defer t.wg.Done()
 	t.mu.Lock()
@@ -462,22 +565,28 @@ func (t *toolProxies) watch() {
 	t.mu.Unlock()
 	tick := time.NewTicker(every)
 	defer tick.Stop()
-	susp := t.env.WhenSuspended()
+	var susp <-chan struct{}
 	for {
+		if susp == nil {
+			// A proxy opens only while the agent is not suspended: a
+			// channel already closed is a suspension since, which closes
+			// them now. One still open is watched.
+			if ch := t.env.WhenSuspended(); chanClosed(ch) {
+				t.closeAll("suspended")
+			} else {
+				susp = ch
+			}
+		}
 		select {
 		case <-t.stop:
 			return
 		case <-susp:
 			t.closeAll("suspended")
-			// Wait for the channel to open again (a resume) before
-			// watching it: until then the ticks check the flag.
 			susp = nil
+		case <-t.rearm:
 		case <-tick.C:
-			t.env.CheckHold()
+			t.env.CheckStatus()
 			t.Check()
-			if susp == nil && !t.env.Suspended() {
-				susp = t.env.WhenSuspended()
-			}
 		}
 		t.mu.Lock()
 		if len(t.byURL) == 0 {
@@ -486,6 +595,19 @@ func (t *toolProxies) watch() {
 			return
 		}
 		t.mu.Unlock()
+	}
+}
+
+// chanClosed reports whether ch is closed (a nil channel is not).
+func chanClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
 

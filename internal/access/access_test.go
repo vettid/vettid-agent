@@ -701,6 +701,66 @@ func TestCheckHold(t *testing.T) {
 	}
 }
 
+// TestCheckStatus: CheckStatus sends vault.status each time, whatever the
+// time since the last, but not while one is waiting for its answer; its
+// answers reach OnStatus and the hook, and it moves CheckHold's window.
+func TestCheckStatus(t *testing.T) {
+	f, c, m := setup(none)
+	var mu sync.Mutex
+	var hooked []string
+	m.SetStatusHook(func(s string) { mu.Lock(); hooked = append(hooked, s); mu.Unlock() })
+	f.answer("vault.status", ok(`{"owner_check":{"state":"due"}}`))
+	waitSent := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			m.mu.Lock()
+			busy := m.checking
+			m.mu.Unlock()
+			if f.count("vault.status") == n && !busy {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d vault.status, want %d", f.count("vault.status"), n)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	for n := 1; n <= 3; n++ {
+		m.CheckStatus()
+		waitSent(n)
+		c.add(time.Second)
+	}
+	// CheckHold within HoldRecheck of the last: nothing.
+	m.CheckHold()
+	waitSent(3)
+	mu.Lock()
+	if len(hooked) != 3 || hooked[2] != "due" {
+		t.Errorf("hook got %v", hooked)
+	}
+	mu.Unlock()
+	// One waiting: a second call sends nothing more.
+	release := make(chan struct{})
+	f.mu.Lock()
+	f.block = release
+	f.mu.Unlock()
+	m.CheckStatus()
+	deadline := time.Now().Add(5 * time.Second)
+	for f.count("vault.status") != 4 {
+		if time.Now().After(deadline) {
+			t.Fatal("no fourth vault.status")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	m.CheckStatus()
+	time.Sleep(20 * time.Millisecond)
+	if n := f.count("vault.status"); n != 4 {
+		t.Errorf("%d vault.status while one waited", n)
+	}
+	close(release)
+	waitSent(4)
+}
+
 // TestWait: Wait returns once the requests running in the background
 // (an Ensure whose caller stopped waiting, CheckHold) have ended.
 func TestWait(t *testing.T) {

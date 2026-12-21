@@ -843,10 +843,20 @@ func (m *Manager) SetStatusHook(f func(ownerCheck string)) {
 // A tool call calls it while the vault is held; the vault's own
 // vault.status at start and every 6 hours (internal/vaultconn) is not
 // enough for that. The answer goes to OnStatus and the status hook.
-func (m *Manager) CheckHold() {
+func (m *Manager) CheckHold() { m.checkStatus(true) }
+
+// CheckStatus is CheckHold without its limit of once per HoldRecheck:
+// it sends vault.status unless one it sent is still waiting for its
+// answer. The connector's proxies call it once a minute while one is
+// open (AGENT-PLAN §4.9 "The end"): with the limit, a tick that came a
+// little early would be skipped, leaving two minutes between checks.
+func (m *Manager) CheckStatus() { m.checkStatus(false) }
+
+// checkStatus is CheckHold, with its limit when limited.
+func (m *Manager) checkStatus(limited bool) {
 	now := m.now()
 	m.mu.Lock()
-	if m.checking || (!m.statusAt.IsZero() && now.Before(m.statusAt.Add(HoldRecheck))) {
+	if m.checking || (limited && !m.statusAt.IsZero() && now.Before(m.statusAt.Add(HoldRecheck))) {
 		m.mu.Unlock()
 		return
 	}

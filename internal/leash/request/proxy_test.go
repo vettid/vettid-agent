@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/vaultconn"
 	"github.com/vettid/vettid-vault/features/itemspec"
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -878,5 +879,96 @@ func TestProxyLateExpiredAtHandOff(t *testing.T) {
 	}
 	if len(bufs()) != 3 || !allZero(bufs()) {
 		t.Errorf("%d buffers, zeroed: %v", len(bufs()), allZero(bufs()))
+	}
+}
+
+// TestProxySentIn: the answer names the access session its request was
+// sent in; asked again (the vault's cached copy) in a session that
+// replaced it, the second sending's.
+func TestProxySentIn(t *testing.T) {
+	var e *env
+	e = newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+		if n == 1 {
+			e.acc.mu.Lock()
+			e.acc.snap = pairing.Access{State: pairing.AccessActive, SessionID: "s2"}
+			e.acc.mu.Unlock()
+			a := goodProxy()
+			a.value, a.extra = "", `"withheld":true`
+			return ok(a.body()), nil
+		}
+		return ok(goodProxy().body()), nil
+	}, nil)
+	e.acc.snap = pairing.Access{State: pairing.AccessActive, SessionID: "s1"}
+	out, err := e.c.Proxy(context.Background(), proxyReq())
+	if err == nil && out.Pending {
+		out, err = status(t, e, out.RequestID)
+	}
+	if err != nil || out.Result == nil || out.Result.Proxy.SentIn != "s2" {
+		t.Fatalf("asked again: %+v, %v", out, err)
+	}
+	out.Result.Wipe()
+
+	e2 := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(goodProxy().body()), nil }, nil)
+	e2.acc.snap = pairing.Access{State: pairing.AccessActive, SessionID: "s7"}
+	out, err = e2.c.Proxy(context.Background(), proxyReq())
+	if err != nil || out.Result == nil || out.Result.Proxy.SentIn != "s7" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	out.Result.Wipe()
+}
+
+// TestProxyPending: with RunsApart, Pending gives a proxy's request in
+// flight: pending (Waiting while held for approval) until it is done,
+// then ErrExpired, as for an unknown id; while the vault is silent,
+// vault_unreachable with its id.
+func TestProxyPending(t *testing.T) {
+	approve := make(chan struct{})
+	var e *env
+	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		waiting(e, id, time.Now().Add(5*time.Second))
+		<-approve
+		return refused("denied"), nil
+	}, func(o *Options) { o.RunsApart = true })
+	lates := make(chan *Error, 1)
+	r := proxyReq()
+	r.Late = func(_ string, _ *Result, err *Error) { lates <- err }
+	out, err := e.c.Proxy(context.Background(), r)
+	if err != nil || !out.Pending {
+		t.Fatalf("Proxy: %+v, %v", out, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		o, err := e.c.Pending(out.RequestID)
+		if err == nil && o.Pending && o.Waiting && o.RequestID == out.RequestID {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Pending: %+v, %v", o, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := e.c.Status(context.Background(), out.RequestID); !errors.Is(err, ErrExpired) {
+		t.Errorf("Status with RunsApart: %v", err)
+	}
+	close(approve)
+	if got := <-lates; !errors.Is(got, ErrDenied) {
+		t.Fatalf("late: %v", got)
+	}
+	if _, err := e.c.Pending(out.RequestID); !errors.Is(err, ErrExpired) {
+		t.Errorf("done: %v", err)
+	}
+	if _, err := e.c.Pending("01JB2Z6V9K3M4N5P6Q7R8S9XYZ"); !errors.Is(err, ErrExpired) {
+		t.Errorf("unknown: %v", err)
+	}
+
+	s, _ := silentEnv(t, func(o *Options) { o.RunsApart = true })
+	r = proxyReq()
+	r.Late = func(string, *Result, *Error) {}
+	_, err = s.c.Proxy(context.Background(), r)
+	id := inFlight(t, "Proxy", err)
+	if _, err := s.c.Pending(id); err == nil {
+		t.Fatal("silent: no error")
+	} else {
+		inFlight(t, "Pending", err)
 	}
 }

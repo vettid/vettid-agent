@@ -239,6 +239,10 @@ type ProxyValue struct {
 	// ExpiresAt is when the proxy ends (the vault's choice, within the
 	// access session).
 	ExpiresAt time.Time
+	// SentIn is the access session the request was sent in (its last
+	// sending): a proxy opens only in that session, never in one that
+	// replaced it before the answer came (chosen; not in the spec).
+	SentIn string
 }
 
 // proxyAnswerMembers are the members item.proxy's answer has (§10.11);
@@ -337,7 +341,7 @@ func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	case !exp.After(now):
 		return nil, errProxyExpired
 	}
-	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp}
+	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp, SentIn: e.sentWith.SessionID}
 	res := &Result{Op: OpProxy, Proxy: p}
 	var vok, hdok, pok bool
 	p.Value, vok = decodeValue(got["value"])

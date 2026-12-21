@@ -20,12 +20,13 @@ const pxItem = "01JB2Z6V9K3M4N5P6Q7R8S9XYZ"
 
 // pxEnv is a link as the holder sees it, changed by the test.
 type pxEnv struct {
-	mu     sync.Mutex
-	acc    pairing.Access
-	held   bool
-	susp   bool
-	suspCh chan struct{}
-	checks int // CheckHold calls
+	mu      sync.Mutex
+	acc     pairing.Access
+	held    bool
+	susp    bool
+	suspCh  chan struct{}
+	checks  int // CheckStatus calls
+	watched int // WhenSuspended calls
 }
 
 func newPxEnv(end time.Time) *pxEnv {
@@ -40,15 +41,27 @@ func (e *pxEnv) env() proxyEnv {
 		WhenSuspended: func() <-chan struct{} {
 			e.mu.Lock()
 			defer e.mu.Unlock()
+			e.watched++
 			return e.suspCh
 		},
-		CheckHold: func() { e.mu.Lock(); e.checks++; e.mu.Unlock() },
+		CheckStatus: func() { e.mu.Lock(); e.checks++; e.mu.Unlock() },
 	}
 }
 
 func (e *pxEnv) set(f func(*pxEnv)) { e.mu.Lock(); f(e); e.mu.Unlock() }
 
 func (e *pxEnv) checked() int { e.mu.Lock(); defer e.mu.Unlock(); return e.checks }
+
+// resume ends a suspension: a new channel, open, as internal/leash
+// makes.
+func (e *pxEnv) resume() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.susp {
+		e.susp = false
+		e.suspCh = make(chan struct{})
+	}
+}
 
 // suspend marks the agent suspended and closes the channel, as
 // internal/leash does.
@@ -62,10 +75,12 @@ func (e *pxEnv) suspend() {
 }
 
 // pxAsker answers item.proxy with answer; it keeps each request's Late.
+// pending, if set, answers Pending.
 type pxAsker struct {
-	mu     sync.Mutex
-	asked  []request.ProxyRequest
-	answer func(n int) (*request.Outcome, error)
+	mu      sync.Mutex
+	asked   []request.ProxyRequest
+	answer  func(n int) (*request.Outcome, error)
+	pending func(id string) (*request.Outcome, error)
 }
 
 func (a *pxAsker) Proxy(_ context.Context, r request.ProxyRequest) (*request.Outcome, error) {
@@ -75,6 +90,18 @@ func (a *pxAsker) Proxy(_ context.Context, r request.ProxyRequest) (*request.Out
 	f := a.answer
 	a.mu.Unlock()
 	return f(n)
+}
+
+// Pending: by default every request the fake was asked is in flight,
+// waiting.
+func (a *pxAsker) Pending(id string) (*request.Outcome, error) {
+	a.mu.Lock()
+	f := a.pending
+	a.mu.Unlock()
+	if f != nil {
+		return f(id)
+	}
+	return &request.Outcome{Pending: true, RequestID: id, Waiting: true}, nil
 }
 
 func (a *pxAsker) late(i int) func(string, *request.Result, *request.Error) {
@@ -98,7 +125,7 @@ type pxValue struct {
 func newPxValue(exp time.Time) pxValue {
 	h, p, v := []byte("Authorization"), []byte("Bearer "), []byte("secret-value-1")
 	return pxValue{res: &request.Result{Op: request.OpProxy, Proxy: &request.ProxyValue{ItemID: pxItem, FieldID: "k",
-		Host: "api.example.com", Header: h, Prefix: p, Value: v, ExpiresAt: exp}}, parts: [][]byte{h, p, v}}
+		Host: "api.example.com", Header: h, Prefix: p, Value: v, ExpiresAt: exp, SentIn: "s1"}}, parts: [][]byte{h, p, v}}
 }
 
 func (v pxValue) zeroed() bool {
@@ -119,12 +146,17 @@ type pxOpened struct {
 	b    proxy.Binding
 	done chan struct{}
 	once sync.Once
+	// onClose, if set, runs at the start of Close.
+	onClose func()
 }
 
 func (p *pxOpened) BaseURL() string       { return p.url }
 func (p *pxOpened) ExpiresAt() time.Time  { return p.b.ExpiresAt }
 func (p *pxOpened) Done() <-chan struct{} { return p.done }
 func (p *pxOpened) Close() {
+	if p.onClose != nil {
+		p.onClose()
+	}
 	p.once.Do(func() {
 		clear(p.b.Header)
 		clear(p.b.Prefix)
@@ -295,7 +327,7 @@ func TestProxyCloseTriggers(t *testing.T) {
 }
 
 // TestProxyWatchAsksStatus: while a proxy is open the watch asks
-// vault.status every period (CheckHold), and stops once none is open.
+// vault.status every period (CheckStatus), and stops once none is open.
 func TestProxyWatchAsksStatus(t *testing.T) {
 	f := newPxFixture(t)
 	f.tp.every = 5 * time.Millisecond
@@ -534,4 +566,289 @@ func TestProxyShutWaits(t *testing.T) {
 		t.Errorf("after Shut: %v", err)
 	}
 	f.tp.Shut() // again: nothing
+}
+
+// TestProxySessionSentIn: a proxy opens only in the access session its
+// request was sent in: an approval that comes once another session
+// replaced it (in one batch, or later) opens nothing and its value is
+// zeroed; one sent in the session now open does open, and is closed when
+// that session is replaced.
+func TestProxySessionSentIn(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		sentIn string
+		now    string
+		opens  bool
+	}{
+		{"sent in s1, s2 now", "s1", "s2", false},
+		{"sent in none", "", "s1", false},
+		{"sent in s2 (asked again), s2 now", "s2", "s2", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newPxFixture(t)
+			i := f.pending()
+			f.env.set(func(e *pxEnv) { e.acc.SessionID = c.now })
+			v := newPxValue(f.now.Add(5 * time.Minute))
+			v.res.Proxy.SentIn = c.sentIn
+			f.asker.late(i)("req1", v.res, nil)
+			o, _, err := f.tp.Status(context.Background(), "req1")
+			if !c.opens {
+				if !v.zeroed() || len(f.opened) != 0 || f.places() != 0 || !errors.Is(err, request.ErrSession) {
+					t.Errorf("zeroed %v, opened %d, places %d, %v", v.zeroed(), len(f.opened), f.places(), err)
+				}
+				return
+			}
+			if err != nil || o.Open == nil || len(f.opened) != 1 {
+				t.Fatalf("not open: %+v %v", o, err)
+			}
+			f.env.set(func(e *pxEnv) { e.acc.SessionID = "s3" })
+			f.tp.Check()
+			pxWaitFor(t, "the proxy to close", f.opened[0].isClosed)
+		})
+	}
+}
+
+// TestProxyCallCancelled: a value that comes within a call whose context
+// has ended opens nothing (nobody would get its address): the value is
+// zeroed, the place given back, and check_status says so.
+func TestProxyCallCancelled(t *testing.T) {
+	f := newPxFixture(t)
+	v := newPxValue(f.now.Add(time.Minute))
+	f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.tp.Open(ctx, mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"}); !errors.Is(err, request.ErrProxyLate) {
+		t.Fatalf("got %v", err)
+	}
+	if !v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
+		t.Errorf("zeroed %v, opened %d, places %d", v.zeroed(), len(f.opened), f.places())
+	}
+	if _, _, err := f.tp.Status(context.Background(), "now1"); !errors.Is(err, request.ErrProxyLate) {
+		t.Errorf("check_status: %v", err)
+	}
+	// Four of them leave every place free.
+	for range 4 {
+		v = newPxValue(f.now.Add(time.Minute))
+		_, _ = f.tp.Open(ctx, mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+	}
+	f.asker.answer = pxPendingAnswer
+	f.pending()
+}
+
+// TestProxyChangeWhileOpening: what changes while proxy.Open runs (a
+// hold, the daily check due, a suspension, the session replaced or
+// ended, the MCP session's end, the call cancelled) closes the proxy as
+// soon as it is open, before its place is given back; the call gets the
+// refusal and the value is zeroed.
+func TestProxyChangeWhileOpening(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(f *pxFixture, cancel context.CancelFunc)
+		want   *request.Error
+	}{
+		{"held", func(f *pxFixture, _ context.CancelFunc) { f.env.set(func(e *pxEnv) { e.held = true }) }, request.ErrOwnerCheck},
+		{"due", func(f *pxFixture, _ context.CancelFunc) { f.tp.OnStatus("due") }, request.ErrOwnerCheck},
+		{"suspended", func(f *pxFixture, _ context.CancelFunc) { f.env.suspend() }, request.ErrSuspended},
+		{"session replaced", func(f *pxFixture, _ context.CancelFunc) { f.env.set(func(e *pxEnv) { e.acc.SessionID = "s2" }) }, request.ErrSession},
+		{"session ended", func(f *pxFixture, _ context.CancelFunc) {
+			f.env.set(func(e *pxEnv) { e.acc = pairing.Access{State: pairing.AccessNone} })
+		}, request.ErrSession},
+		{"call cancelled", func(_ *pxFixture, cancel context.CancelFunc) { cancel() }, request.ErrProxyLate},
+		{"MCP session ended", func(f *pxFixture, _ context.CancelFunc) {
+			go f.tp.Shut()
+			pxWaitFor(f.t, "Shut to start", func() bool { f.tp.mu.Lock(); defer f.tp.mu.Unlock(); return f.tp.closed })
+		}, request.ErrStopped},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newPxFixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			v := newPxValue(f.now.Add(time.Minute))
+			f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+			open := f.tp.open
+			placesAtClose := -1
+			f.tp.open = func(b proxy.Binding) (openProxy, error) {
+				p, err := open(b)
+				p.(*pxOpened).onClose = func() {
+					if placesAtClose < 0 {
+						placesAtClose = f.places()
+					}
+				}
+				c.change(f, cancel)
+				return p, err
+			}
+			_, err := f.tp.Open(ctx, mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+			if !errors.Is(err, c.want) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+			if !f.opened[0].isClosed() || !v.zeroed() || f.places() != 0 {
+				t.Errorf("closed %v, zeroed %v, places %d", f.opened[0].isClosed(), v.zeroed(), f.places())
+			}
+			if placesAtClose != 1 {
+				t.Errorf("places when it closed: %d, want 1", placesAtClose)
+			}
+			f.tp.mu.Lock()
+			n := len(f.tp.byURL)
+			f.tp.mu.Unlock()
+			if n != 0 {
+				t.Errorf("%d proxies kept", n)
+			}
+		})
+	}
+}
+
+// TestProxyCloseFreesAtOnce: once close_proxy has returned, its place is
+// free: a fifth call right after is not refused with proxy_limit.
+func TestProxyCloseFreesAtOnce(t *testing.T) {
+	f := newPxFixture(t)
+	var ps []*pxOpened
+	for range 4 {
+		p, _ := f.openOne()
+		ps = append(ps, p)
+	}
+	if _, err := f.call(mcp.ProxyCall{}); !errors.Is(err, errProxyLimit) {
+		t.Fatalf("fifth: %v", err)
+	}
+	if err := f.tp.Close(ps[0].url); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.call(mcp.ProxyCall{}); err != nil {
+		t.Errorf("after close_proxy: %v", err)
+	}
+}
+
+// TestProxyCloseAllAtOnce: a vault.status that closes every proxy
+// returns without waiting for them, and they close side by side; Shut
+// waits for every one.
+func TestProxyCloseAllAtOnce(t *testing.T) {
+	f := newPxFixture(t)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	closing := 0
+	var ps []*pxOpened
+	for range 3 {
+		p, _ := f.openOne()
+		p.onClose = func() {
+			mu.Lock()
+			closing++
+			mu.Unlock()
+			<-release
+		}
+		ps = append(ps, p)
+	}
+	returned := make(chan struct{})
+	go func() { f.tp.OnStatus("held"); close(returned) }()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnStatus waited for the proxies to close")
+	}
+	pxWaitFor(t, "all three closing at once", func() bool { mu.Lock(); defer mu.Unlock(); return closing == 3 })
+	shut := make(chan struct{})
+	go func() { f.tp.Shut(); close(shut) }()
+	select {
+	case <-shut:
+		t.Fatal("Shut returned before the proxies closed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	<-shut
+	for _, p := range ps {
+		if !p.isClosed() || p.b.Value[0] != 0 {
+			t.Error("a proxy left open")
+		}
+	}
+	if f.places() != 0 {
+		t.Errorf("places %d", f.places())
+	}
+}
+
+// TestProxySuspendedAgain: after a suspension and its end, a proxy that
+// opens is closed by the next suspension at once, with no tick of the
+// watch (its period an hour here).
+func TestProxySuspendedAgain(t *testing.T) {
+	f := newPxFixture(t)
+	p1, _ := f.openOne()
+	q1, _ := f.openOne()
+	f.env.suspend()
+	pxWaitFor(t, "the first suspension to close them", func() bool { return p1.isClosed() && q1.isClosed() })
+	f.env.resume()
+	p2, _ := f.openOne()
+	f.env.suspend()
+	pxWaitFor(t, "the second suspension to close it", p2.isClosed)
+}
+
+// TestProxyStatusInFlight: check_status on a request still in flight is
+// as the request client has it: vault_unreachable with its id while the
+// vault is silent, then pending again.
+func TestProxyStatusInFlight(t *testing.T) {
+	f := newPxFixture(t)
+	f.pending()
+	unreachable := &request.Error{Code: request.ErrUnreachable.Code, Text: request.ErrUnreachable.Text, RequestID: "req1"}
+	f.asker.mu.Lock()
+	f.asker.pending = func(string) (*request.Outcome, error) { return nil, unreachable }
+	f.asker.mu.Unlock()
+	if _, known, err := f.tp.Status(context.Background(), "req1"); !known || !errors.Is(err, request.ErrUnreachable) {
+		t.Errorf("silent: %v %v", known, err)
+	}
+	f.asker.mu.Lock()
+	f.asker.pending = func(id string) (*request.Outcome, error) { return &request.Outcome{Pending: true, RequestID: id}, nil }
+	f.asker.mu.Unlock()
+	if o, known, err := f.tp.Status(context.Background(), "req1"); !known || err != nil || o.Pending == nil || o.Pending.Waiting {
+		t.Errorf("heard again: %+v %v %v", o, known, err)
+	}
+	// Done between the two looks (its outcome on its way): still pending.
+	f.asker.mu.Lock()
+	f.asker.pending = func(string) (*request.Outcome, error) { return nil, request.ErrExpired }
+	f.asker.mu.Unlock()
+	if o, known, err := f.tp.Status(context.Background(), "req1"); !known || err != nil || o.Pending == nil {
+		t.Errorf("done, not settled: %+v %v %v", o, known, err)
+	}
+}
+
+// TestProxyUnreachableLateFirst: an approval that comes before a call
+// answered vault_unreachable has returned makes the call give the open
+// proxy, not the error.
+func TestProxyUnreachableLateFirst(t *testing.T) {
+	f := newPxFixture(t)
+	f.asker.answer = func(n int) (*request.Outcome, error) {
+		v := newPxValue(f.now.Add(time.Minute))
+		f.asker.late(n-1)("req1", v.res, nil)
+		return nil, &request.Error{Code: request.ErrUnreachable.Code, Text: request.ErrUnreachable.Text, RequestID: "req1"}
+	}
+	o, err := f.call(mcp.ProxyCall{})
+	if err != nil || o == nil || o.Open == nil || o.Open.BaseURL != f.opened[0].url {
+		t.Fatalf("%+v %v", o, err)
+	}
+}
+
+// TestProxySuspendedWhileClosing: a suspension and its end while a proxy
+// is still closing (the watch still runs): a proxy opened after the end
+// stays open, and the next suspension closes it at once, with no tick of
+// the watch (its period an hour here).
+func TestProxySuspendedWhileClosing(t *testing.T) {
+	f := newPxFixture(t)
+	release := make(chan struct{})
+	releaseNow := sync.OnceFunc(func() { close(release) })
+	defer releaseNow()
+	p1, _ := f.openOne()
+	// The watch is waiting on the suspension's channel: the suspension
+	// reaches it there, not as a channel already closed.
+	pxWaitFor(t, "the watch to look at the suspension", func() bool { f.env.mu.Lock(); defer f.env.mu.Unlock(); return f.env.watched > 0 })
+	time.Sleep(10 * time.Millisecond)
+	var closing sync.WaitGroup
+	closing.Add(1)
+	p1.onClose = sync.OnceFunc(func() { closing.Done(); <-release })
+	f.env.suspend()
+	closing.Wait()
+	f.env.resume()
+	p2, _ := f.openOne()
+	time.Sleep(30 * time.Millisecond)
+	if p2.isClosed() {
+		t.Fatal("a proxy opened after the resume was closed")
+	}
+	f.env.suspend()
+	pxWaitFor(t, "the second suspension to close it", p2.isClosed)
+	releaseNow()
+	pxWaitFor(t, "the first to close", p1.isClosed)
 }

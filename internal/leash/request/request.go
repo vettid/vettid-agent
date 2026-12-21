@@ -680,6 +680,25 @@ func (c *Client) unreachableIn(e *entry) *Error {
 	return &Error{Code: ErrUnreachable.Code, Text: text, RequestID: e.id}
 }
 
+// Pending is Status for a run's or a proxy's request still in flight,
+// whose outcome the run or the proxy keeps (RunsApart): pending
+// (Waiting while the vault holds it for approval) or, while the vault
+// has given no sign since the tool call began, ErrUnreachable with its
+// id. A request that is done, or not known, gives ErrExpired: its
+// outcome is the run's or the proxy's to give.
+func (c *Client) Pending(requestID string) (*Outcome, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[requestID]
+	if e == nil || !e.handed || e.done {
+		return nil, ErrExpired
+	}
+	if c.silentLocked(e) {
+		return nil, c.unreachableIn(e)
+	}
+	return pendingLocked(e), nil
+}
+
 // Status returns a pending request's outcome (leash.check_status): still
 // pending (Waiting when the vault holds it for approval), its result
 // (once), or its error. While the vault has given no sign since the
