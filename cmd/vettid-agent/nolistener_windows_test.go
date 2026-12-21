@@ -70,7 +70,9 @@ func socketsOf(t *testing.T, pid uint32) []string {
 // as a client. Run as a built binary without a service (no configuration
 // file for the name), it answers the MCP client and holds no TCP or UDP
 // endpoint. (The connected case is the same code with the pipe open:
-// TestStubOverPipe.)
+// TestStubOverPipe.) The proxy's loopback listener (AGENT-PLAN §4.9) is
+// the service's, opened only while an approved proxy lasts: the stub
+// never opens one.
 func TestStubNoListener(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "vettid-agent.exe")
 	if out, err := exec.Command("go", "build", "-o", exe, ".").CombinedOutput(); err != nil {

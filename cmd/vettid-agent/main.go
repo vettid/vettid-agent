@@ -43,9 +43,25 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+// certEnv are the variables that make Go's TLS on Unix trust other
+// roots than the system's (crypto/x509): a proxy's TLS to its bound host
+// trusts the system's only (AGENT-PLAN §4.9 "Tests": no flag, variable or
+// file sets another root).
+var certEnv = []string{"SSL_CERT_FILE", "SSL_CERT_DIR"}
+
+// clearCertEnv removes certEnv from this process's environment, before
+// anything can load the system roots (chosen; not in the spec). Windows
+// reads neither, and loses nothing.
+func clearCertEnv() {
+	for _, n := range certEnv {
+		_ = os.Unsetenv(n)
+	}
+}
+
 // run dispatches args to a subcommand and returns the process exit code:
 // 0 on success, 1 on failure, 2 on a usage error.
 func run(args []string, stdout, stderr io.Writer) int {
+	clearCertEnv()
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
