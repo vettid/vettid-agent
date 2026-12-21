@@ -76,6 +76,12 @@ type Options struct {
 	// it the tool answers separate_account_required, and with InService
 	// it is not listed.
 	Runs Runs
+	// Proxies opens proxies for leash.open_proxy and closes them for
+	// leash.close_proxy, as Runs runs programs: set only in the service,
+	// and only with the administrator check at each opening (part 3b of
+	// A3.9). Without it both tools answer separate_account_required, and
+	// with InService they are not listed.
+	Proxies Proxies
 	// Info returns what leash.connection_info shows (internal/leash).
 	Info func() leash.Info
 	// Held reports whether the vault waits for the member's daily check

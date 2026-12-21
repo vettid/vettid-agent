@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -12,6 +13,26 @@ func runArgs(args ...string) (code int, stdout, stderr string) {
 	var out, errb bytes.Buffer
 	code = run(args, &out, &errb)
 	return code, out.String(), errb.String()
+}
+
+// TestRunClearsCertEnv: whatever the command, the variables that would
+// make Go's TLS trust other roots are gone from the process once run has
+// begun, set or empty.
+func TestRunClearsCertEnv(t *testing.T) {
+	for _, args := range [][]string{{"version"}, {}, {"no-such-command"}} {
+		for _, n := range certEnv {
+			t.Setenv(n, "/tmp/roots")
+		}
+		runArgs(args...)
+		for _, n := range certEnv {
+			if v, set := os.LookupEnv(n); set {
+				t.Errorf("%v: %s still set: %q", args, n, v)
+			}
+		}
+	}
+	if len(certEnv) != 2 || certEnv[0] != "SSL_CERT_FILE" || certEnv[1] != "SSL_CERT_DIR" {
+		t.Errorf("certEnv %v", certEnv)
+	}
 }
 
 func TestVersionPrintsVersionCommitAndGo(t *testing.T) {

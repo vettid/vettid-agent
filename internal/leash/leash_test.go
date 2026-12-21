@@ -169,7 +169,11 @@ func TestForbiddenSuspends(t *testing.T) {
 	mustPresent(t, e, gid(2))
 	e.c.Add(700 * time.Second)
 	e.f.statusGet = func(string) *vaultconn.Response { return fail("forbidden") }
+	open := e.m.WhenSuspended()
 	refused(t, e, gid(1), ErrSuspended)
+	if !isClosed(open) {
+		t.Error("WhenSuspended not closed by forbidden")
+	}
 	e.c.Add(-650 * time.Second) // gid(2)'s statement would be fresh again
 	refused(t, e, gid(2), ErrSuspended)
 	s, err := ReadSaved(e.m.Snapshot(), testAgent, e.c.Now())

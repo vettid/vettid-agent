@@ -13,7 +13,9 @@ daemon, no network listener. The one exception is the separate-account
 mode (AGENT-PLAN AG14): the connector runs as a service per pairing in
 an account of its own, and `vettid-agent mcp --name <n>` is a stub
 that passes MCP messages to it over a checked local channel
-(`internal/channel`; a named pipe on Windows). No other socket, pipe or
+(`internal/channel`; a named pipe on Windows). The service also opens a
+listener on 127.0.0.1 for each approved proxy (`leash.open_proxy`,
+AGENT-PLAN §4.9), only while it lasts. No other socket, pipe or
 listener.
 
 It is being rebuilt from scratch. The plan, its decisions (§2) and its

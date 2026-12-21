@@ -22,6 +22,8 @@ const (
 	ToolRequestSecret  = "leash.request_secret"
 	ToolExecuteAction  = "leash.execute_action"
 	ToolRunWithSecret  = "leash.run_with_secret"
+	ToolOpenProxy      = "leash.open_proxy"
+	ToolCloseProxy     = "leash.close_proxy"
 	ToolCheckStatus    = "leash.check_status"
 	ToolConnectionInfo = "leash.connection_info"
 )
@@ -154,6 +156,26 @@ func (s *Server) toolSet() []*tool {
 				}
 				return nil
 			}(),
+		},
+		{
+			def: openProxyDef,
+			run: s.openProxy,
+			// As the run tool, with Proxies (proxiesHere).
+			hide:  s.o.InService && !s.proxiesHere(),
+			local: !s.proxiesHere(),
+			check: func() func(json.RawMessage) *toolOut {
+				if s.proxiesHere() {
+					return checkOpenProxy
+				}
+				return nil
+			}(),
+		},
+		{
+			def: closeProxyDef,
+			run: s.closeProxy,
+			// It asks the vault nothing: local wherever it is listed.
+			hide:  s.o.InService && !s.proxiesHere(),
+			local: true,
 		},
 		{
 			def: toolDef{
@@ -571,6 +593,12 @@ func (s *Server) checkStatus(ctx context.Context, args json.RawMessage) *toolOut
 		// request client's results.
 		if o, known, err := s.o.Runs.Status(ctx, *a.RequestID); known {
 			return s.runOutcomeOut(o, err)
+		}
+	}
+	if s.proxiesHere() {
+		// Likewise a proxy Proxies kept: its value stays with the proxy.
+		if o, known, err := s.o.Proxies.Status(ctx, *a.RequestID); known {
+			return s.proxyOutcomeOut(o, err)
 		}
 	}
 	return s.outcomeOut(s.o.Requests.Status(ctx, *a.RequestID))

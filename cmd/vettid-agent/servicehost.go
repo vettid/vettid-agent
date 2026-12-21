@@ -189,6 +189,10 @@ type serviceHost struct {
 	// ToolRuns gives an MCP session's runs (session.Runs); nil where
 	// runs are not built.
 	ToolRuns func(*request.Client) mcp.Runs
+	// ToolProxies gives an MCP session's proxies (session.Proxies); nil
+	// where proxies are not offered (no service sets it before the
+	// administrator check at each opening, A3.9).
+	ToolProxies func(proxyEnv, *request.Client, *slog.Logger) *toolProxies
 	// pairOptions adjusts a pairing's options (tests).
 	pairOptions func(*pairing.Options)
 	// resolve replaces Protectors.Resolve, and runSessionFn session.run
@@ -674,6 +678,7 @@ func (h *serviceHost) linkSession(rec *pairing.Record) session {
 		},
 		InService: true,
 		Runs:      h.ToolRuns,
+		Proxies:   h.ToolProxies,
 	}
 }
 

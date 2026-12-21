@@ -347,7 +347,10 @@ func TestRunTooLongCut(t *testing.T) {
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/end" {
 			// Held from the first part; the rest ends the body, within
-			// the hold, so only the stream's end finds it too long.
+			// the hold, so only the stream's end finds it too long. The
+			// flush and the pause make the first part a read of its own,
+			// so the rest reaches the stream only at end(), not in the
+			// same step.
 			_, _ = io.WriteString(w, "start "+strings.Repeat("a", runRoom-24))
 			w.(http.Flusher).Flush()
 			time.Sleep(20 * time.Millisecond)
@@ -364,8 +367,9 @@ func TestRunTooLongCut(t *testing.T) {
 		}
 		got, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err == nil || !strings.HasPrefix("start ", string(got)) &&
-			(!strings.HasPrefix(string(got), "start ") || strings.Contains(string(got[len("start "):]), "a")) {
+		// Cut: what came is the text before the run, or nothing if the
+		// cut came before it was flushed; never a byte of the run.
+		if err == nil || string(got) != "start " && len(got) != 0 {
 			t.Errorf("%s: %v, got %.40q", path, err, got)
 		}
 	}

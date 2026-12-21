@@ -140,6 +140,71 @@
         }
       },
       {
+        "name": "leash.open_proxy",
+        "title": "Open a local proxy that adds a field's value to an API's requests",
+        "description": "Opens a proxy on this computer for one host: requests sent to its base_url (http://127.0.0.1:\u003cport\u003e/\u003ctoken\u003e/) go to https://\u003chost\u003e/ with the path, query and body as given, and with one field's value from the member's VettID vault added in the header the item's binding names. The value never enters this conversation: use leash.execute_action where it suffices, then leash.run_with_secret, then this, and leash.request_secret only as the last resort. Point your HTTP client or SDK at base_url in place of the API's https URL; the binding's host is the only host it reaches, and the value and its common encodings are replaced with [REDACTED] in what comes back. The member's phone is asked first, and shows the host, the header's name and the value's length. Result: {\"status\":\"ok\",\"base_url\",\"host\",\"expires_at\"}; or {\"status\":\"pending\",\"request_id\",\"waiting_for_approval\",\"message\"} until the member approves: the proxy then opens on its own, and leash.check_status on its request_id gives its base_url. It lasts seconds (60 to 3600, default 900), never past the access session, and closes earlier on leash.close_proxy, when this session ends, or when access is held or suspended. At most 4 are open at once (proxy_limit). Only for an item whose ways (leash.list_available) include proxy. Proxies need the connector installed in its own account; otherwise the error is separate_account_required.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "item_id": {
+              "type": "string",
+              "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+            },
+            "field_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,32}$"
+            },
+            "host": {
+              "type": "string",
+              "maxLength": 259,
+              "description": "The host the item's binding names: a lower-case DNS name, with :port if not 443."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 3600,
+              "default": 900,
+              "description": "How long the proxy lasts."
+            }
+          },
+          "required": [
+            "item_id",
+            "field_id",
+            "host"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "title": "Open a local proxy that adds a field's value to an API's requests",
+          "openWorldHint": true,
+          "idempotentHint": false
+        }
+      },
+      {
+        "name": "leash.close_proxy",
+        "title": "Close a proxy",
+        "description": "Closes a proxy leash.open_proxy opened, given its base_url: it stops taking requests, the ones in flight end, and its copy of the value is erased. Result: {\"status\":\"ok\"}, or the error proxy_not_found when no open proxy has that base_url (it may have ended already).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "base_url": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "The proxy's base_url, as leash.open_proxy or leash.check_status gave it."
+            }
+          },
+          "required": [
+            "base_url"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "title": "Close a proxy",
+          "openWorldHint": false,
+          "idempotentHint": true
+        }
+      },
+      {
         "name": "leash.request_secret",
         "title": "Show an item's values (last resort)",
         "description": "Shows you an item's values from the member's VettID vault, as text: all its fields, or only those named in fields. The last resort: only for an item whose ways (leash.list_available) include reveal, and the member is asked on their phone every time. The values may stay in your app's chat history or logs after the task, so use leash.execute_action instead whenever it does the job. The values are the member's secrets: use them only for the task at hand and do not repeat them in your answers. While the member is asked, the result is {\"status\":\"pending\",\"request_id\"} and leash.check_status gives the outcome later (the member has up to 5 minutes to answer). If the vault sends nothing at all within about 20 seconds (it may be locked), the error is vault_unreachable with a request_id: the request goes on, and leash.check_status gives its outcome too. Result: {\"status\":\"ok\",\"item\":{\"item_id\",\"name\",\"category\",\"fields\":[{\"field_id\",\"label\",\"kind\",\"value\"}],\"notes\"}}. An item that does not allow reveal is refused with the code way_not_allowed and the ways it allows.",

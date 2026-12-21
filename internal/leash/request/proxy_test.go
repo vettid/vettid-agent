@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/vaultconn"
 	"github.com/vettid/vettid-vault/features/itemspec"
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -731,7 +732,7 @@ func proxyResult(t *testing.T, exp time.Time) (*Result, func() [][]byte) {
 func TestHandOff(t *testing.T) {
 	res, bufs := proxyResult(t, time.Now().Add(time.Minute))
 	var got *Result
-	handOff(func(_ string, r *Result, _ *Error) { got = r }, "id", res, nil)()
+	handOff(func(_ string, r *Result, _ *Error) { got = r }, "id", res, nil, nil)()
 	if got != res || allZero(bufs()) {
 		t.Fatal("a live proxy was not handed on whole")
 	}
@@ -739,9 +740,27 @@ func TestHandOff(t *testing.T) {
 
 	res, bufs = proxyResult(t, time.Now().Add(-time.Millisecond))
 	var gerr *Error
-	handOff(func(_ string, r *Result, e *Error) { got, gerr = r, e }, "id", res, nil)()
+	handOff(func(_ string, r *Result, e *Error) { got, gerr = r, e }, "id", res, nil, nil)()
 	if got != nil || gerr != ErrProxyExpired || !allZero(bufs()) {
 		t.Errorf("expired: %+v, %v, zeroed %v", got, gerr, allZero(bufs()))
+	}
+
+	// With this computer's clock suspect, the same proxy is the clock's
+	// text, under the same code; a clock not suspect keeps the plain one.
+	for _, suspect := range []bool{true, false} {
+		res, bufs = proxyResult(t, time.Now().Add(-time.Millisecond))
+		got, gerr = nil, nil
+		handOff(func(_ string, r *Result, e *Error) { got, gerr = r, e }, "id", res, nil, func() bool { return suspect })()
+		want := ErrProxyExpired
+		if suspect {
+			want = errProxyExpiredClock
+		}
+		if got != nil || gerr != want || !allZero(bufs()) {
+			t.Errorf("expired, clock suspect %v: %+v, %v, zeroed %v", suspect, got, gerr, allZero(bufs()))
+		}
+	}
+	if errProxyExpiredClock.Code != ErrProxyExpired.Code || errProxyExpiredClock.Text != ErrClockWrong.Text {
+		t.Errorf("errProxyExpiredClock = %+v", errProxyExpiredClock)
 	}
 
 	res, bufs = proxyResult(t, time.Now().Add(time.Minute))
@@ -751,7 +770,7 @@ func TestHandOff(t *testing.T) {
 				t.Error("no panic")
 			}
 		}()
-		handOff(func(string, *Result, *Error) { panic("late") }, "id", res, nil)()
+		handOff(func(string, *Result, *Error) { panic("late") }, "id", res, nil, nil)()
 	}()
 	if !allZero(bufs()) {
 		t.Error("a value handed to a Late that panicked was left")
@@ -860,5 +879,96 @@ func TestProxyLateExpiredAtHandOff(t *testing.T) {
 	}
 	if len(bufs()) != 3 || !allZero(bufs()) {
 		t.Errorf("%d buffers, zeroed: %v", len(bufs()), allZero(bufs()))
+	}
+}
+
+// TestProxySentIn: the answer names the access session its request was
+// sent in; asked again (the vault's cached copy) in a session that
+// replaced it, the second sending's.
+func TestProxySentIn(t *testing.T) {
+	var e *env
+	e = newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+		if n == 1 {
+			e.acc.mu.Lock()
+			e.acc.snap = pairing.Access{State: pairing.AccessActive, SessionID: "s2"}
+			e.acc.mu.Unlock()
+			a := goodProxy()
+			a.value, a.extra = "", `"withheld":true`
+			return ok(a.body()), nil
+		}
+		return ok(goodProxy().body()), nil
+	}, nil)
+	e.acc.snap = pairing.Access{State: pairing.AccessActive, SessionID: "s1"}
+	out, err := e.c.Proxy(context.Background(), proxyReq())
+	if err == nil && out.Pending {
+		out, err = status(t, e, out.RequestID)
+	}
+	if err != nil || out.Result == nil || out.Result.Proxy.SentIn != "s2" {
+		t.Fatalf("asked again: %+v, %v", out, err)
+	}
+	out.Result.Wipe()
+
+	e2 := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(goodProxy().body()), nil }, nil)
+	e2.acc.snap = pairing.Access{State: pairing.AccessActive, SessionID: "s7"}
+	out, err = e2.c.Proxy(context.Background(), proxyReq())
+	if err != nil || out.Result == nil || out.Result.Proxy.SentIn != "s7" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	out.Result.Wipe()
+}
+
+// TestProxyPending: with RunsApart, Pending gives a proxy's request in
+// flight: pending (Waiting while held for approval) until it is done,
+// then ErrExpired, as for an unknown id; while the vault is silent,
+// vault_unreachable with its id.
+func TestProxyPending(t *testing.T) {
+	approve := make(chan struct{})
+	var e *env
+	e = newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		waiting(e, id, time.Now().Add(5*time.Second))
+		<-approve
+		return refused("denied"), nil
+	}, func(o *Options) { o.RunsApart = true })
+	lates := make(chan *Error, 1)
+	r := proxyReq()
+	r.Late = func(_ string, _ *Result, err *Error) { lates <- err }
+	out, err := e.c.Proxy(context.Background(), r)
+	if err != nil || !out.Pending {
+		t.Fatalf("Proxy: %+v, %v", out, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		o, err := e.c.Pending(out.RequestID)
+		if err == nil && o.Pending && o.Waiting && o.RequestID == out.RequestID {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Pending: %+v, %v", o, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := e.c.Status(context.Background(), out.RequestID); !errors.Is(err, ErrExpired) {
+		t.Errorf("Status with RunsApart: %v", err)
+	}
+	close(approve)
+	if got := <-lates; !errors.Is(got, ErrDenied) {
+		t.Fatalf("late: %v", got)
+	}
+	if _, err := e.c.Pending(out.RequestID); !errors.Is(err, ErrExpired) {
+		t.Errorf("done: %v", err)
+	}
+	if _, err := e.c.Pending("01JB2Z6V9K3M4N5P6Q7R8S9XYZ"); !errors.Is(err, ErrExpired) {
+		t.Errorf("unknown: %v", err)
+	}
+
+	s, _ := silentEnv(t, func(o *Options) { o.RunsApart = true })
+	r = proxyReq()
+	r.Late = func(string, *Result, *Error) {}
+	_, err = s.c.Proxy(context.Background(), r)
+	id := inFlight(t, "Proxy", err)
+	if _, err := s.c.Pending(id); err == nil {
+		t.Fatal("silent: no error")
+	} else {
+		inFlight(t, "Pending", err)
 	}
 }
