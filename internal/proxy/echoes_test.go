@@ -17,7 +17,15 @@ func TestCharset(t *testing.T) {
 	var ctype, body string
 	var stream bool
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		if ctype != "" {
+		switch ctype {
+		case "":
+		case "none":
+			w.Header()["Content-Type"] = nil // no Content-Type at all (net/http would sniff one)
+		case "empty":
+			w.Header()["Content-Type"] = []string{""}
+		case "two":
+			w.Header()["Content-Type"] = []string{"text/plain", "text/plain"}
+		default:
 			w.Header().Set("Content-Type", ctype)
 		}
 		if stream {
@@ -36,6 +44,18 @@ func TestCharset(t *testing.T) {
 		{"text/plain; charset=shift_jis", "ab"},
 		{"text/plain; charset=\"ebcdic\"", "ab"},
 		{"text/plain; charset", "ab"},
+		{"text/plain;charset=utf-16;;", "ab"},
+		{"text/plain;charset=utf-8;;", "ab"},
+		{"application/json;;", "ab"},
+		{"text/plain; charset=utf-8 x", "ab"},
+		{"text/plain; charset=utf-8; charset=utf-8", "ab"},
+		{"text/plain; charset=utf-16; charset*=utf-8''utf-8", "ab"},
+		{"text/plain; charset*=utf-8''utf-8", "ab"},
+		{"text/plain; CHARSET*0=utf-8", "ab"},
+		{"text/plain; charset=Shift_JIS", "ab"},
+		{"text/plain; charset=utf-7", "ab"},
+		{"empty", "ab"},
+		{"two", "ab"},
 		{"", "\xFF\xFEa\x00"},
 		{"", "\xFE\xFF\x00a"},
 		{"", "\x00\x00\xFE\xFF\x00\x00\x00a"},
@@ -49,7 +69,10 @@ func TestCharset(t *testing.T) {
 		}
 	}
 	for _, ct := range []string{"text/plain; charset=utf-8", "text/plain; charset=US-ASCII", "text/html; charset=iso-8859-1",
-		"text/plain; charset=Windows-1252", "application/json", ""} {
+		"text/plain; charset=Windows-1252", "application/json", "", "none",
+		"text/plain; charset=utf8", `text/plain; charset="UTF-8"`, "text/plain; charset=latin1", "text/plain; charset=CP1252",
+		"text/plain; charset=us-ascii", "text/plain; charset=ascii", "text/plain; charset=ISO_8859-1",
+		"text/plain; charset=ibm819", "text/plain; charset=ANSI_X3.4-1968", `text/plain; q="a;charset=x"; charset=utf-8`} {
 		for _, s := range []bool{false, true} {
 			ctype, body, stream = ct, "plain text", s
 			if resp, got := get(t, p, "x"); resp.StatusCode != 200 || got != "plain text" {
@@ -59,9 +82,9 @@ func TestCharset(t *testing.T) {
 	}
 }
 
-// TestHashesDropped: when redaction changed an answer, its ETag and digest
-// headers are dropped; an answer of known length redaction left alone
-// keeps them; a stream drops them always.
+// TestHashesDropped: no answer carries Content-MD5, Digest,
+// Content-Digest or Repr-Digest, whether redaction changed it or not, of
+// known length or streamed; ETag passes (§4.9 "Never passed back").
 func TestHashesDropped(t *testing.T) {
 	var body string
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
@@ -76,21 +99,18 @@ func TestHashesDropped(t *testing.T) {
 	p := openFor(t, u, binding(secret))
 	hashes := func(h http.Header) int {
 		n := 0
-		for _, k := range []string{"Etag", "Content-Md5", "Digest", "Content-Digest", "Repr-Digest"} {
+		for _, k := range []string{"Content-Md5", "Digest", "Content-Digest", "Repr-Digest"} {
 			n += len(h.Values(k))
 		}
 		return n
 	}
-	body = "nothing secret"
-	if resp, _ := get(t, p, "whole"); hashes(resp.Header) != 5 {
-		t.Errorf("unchanged: %v", resp.Header)
-	}
-	if resp, _ := get(t, p, "stream"); hashes(resp.Header) != 0 {
-		t.Errorf("stream: %v", resp.Header)
-	}
-	body = "echo " + secret
-	if resp, got := get(t, p, "whole"); hashes(resp.Header) != 0 || got != "echo [REDACTED]" {
-		t.Errorf("changed: %q %v", got, resp.Header)
+	for _, b := range []string{"nothing secret", "echo " + secret} {
+		body = b
+		for _, path := range []string{"whole", "stream"} {
+			if resp, _ := get(t, p, path); hashes(resp.Header) != 0 || resp.Header.Get("ETag") != "h" {
+				t.Errorf("%q %s: %v", b, path, resp.Header)
+			}
+		}
 	}
 }
 

@@ -47,6 +47,10 @@ func TestRedirects(t *testing.T) {
 		"https://api.example.com:443/p#frag": base + "/p",
 		"//api.example.com/p":                base + "/p",
 		"https://api.example.com":            base + "/",
+		"https://api.example.com?q":          base + "/?q",
+		// The path and query as written, not re-encoded.
+		"/a|b/%7e?q=|&r=%41":              base + "/a|b/%7e?q=|&r=%41",
+		"https://api.example.com/a|b?%2F": base + "/a|b?%2F",
 	}
 	for l, want := range same {
 		loc = []string{l}
@@ -67,19 +71,23 @@ func TestRedirects(t *testing.T) {
 		}
 	}
 	// On an answer that is not a redirect, a Location for another host
-	// (or two) is dropped, not a 502 (the action may be done); one on the
-	// same host is rewritten.
+	// is dropped, not a 502 (the action may be done); two are 502 on any
+	// status; one on the same host is rewritten.
 	var loc2 []string
 	u2 := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header()["Location"] = loc2
 		w.WriteHeader(201)
 	})
 	p2 := openFor(t, u2, binding(secret))
-	for _, l := range [][]string{{"https://evil.example/created"}, {"/a", "/b"}} {
-		loc2 = l
+	for _, l := range []string{"https://evil.example/created", "//other.example/", "https://user@api.example.com/p"} {
+		loc2 = []string{l}
 		if resp, _ := get(t, p2, "x"); resp.StatusCode != 201 || resp.Header.Get("Location") != "" {
 			t.Errorf("201 with %q: %d %q", l, resp.StatusCode, resp.Header.Get("Location"))
 		}
+	}
+	loc2 = []string{"/a", "/b"}
+	if resp, body := get(t, p2, "x"); resp.StatusCode != 502 || body != `{"code":"redirect_refused"}` {
+		t.Errorf("201 with two: %d %q", resp.StatusCode, body)
 	}
 	loc2 = []string{"/created/1"}
 	if resp, _ := get(t, p2, "x"); resp.StatusCode != 201 || resp.Header.Get("Location") != strings.TrimSuffix(p2.BaseURL(), "/")+"/created/1" {
@@ -206,11 +214,8 @@ func redactsEchoes(t *testing.T, value string) {
 					t.Errorf("%s %s: header name %q passed", name, mode, k)
 				}
 			}
-			if mode == "length" && resp.ContentLength != int64(len(body)) {
-				t.Errorf("%s: Content-Length %d for %d bytes", name, resp.ContentLength, len(body))
-			}
-			if mode == "stream" && resp.ContentLength != -1 {
-				t.Errorf("%s: a stream came with Content-Length %d", name, resp.ContentLength)
+			if resp.ContentLength != -1 || len(resp.TransferEncoding) != 1 {
+				t.Errorf("%s %s: Content-Length %d, Transfer-Encoding %q", name, mode, resp.ContentLength, resp.TransferEncoding)
 			}
 			p.Close()
 		}
@@ -355,7 +360,8 @@ func TestResponseLimit(t *testing.T) {
 	}
 }
 
-// TestHeadAndNoBody: HEAD, 204 and 304 answers pass back with no body.
+// TestHeadAndNoBody: HEAD, 204 and 304 answers pass back with no body
+// and no Content-Length; an empty 200 goes back chunked (§4.9 "Echoes").
 func TestHeadAndNoBody(t *testing.T) {
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -363,20 +369,26 @@ func TestHeadAndNoBody(t *testing.T) {
 			w.WriteHeader(204)
 		case "/304":
 			w.WriteHeader(304)
+		case "/empty":
+			w.Header().Set("Content-Length", "0")
 		default:
 			_, _ = io.WriteString(w, "body")
 		}
 	})
 	p := openFor(t, u, binding(secret))
 	resp, err := client.Head(p.BaseURL() + "x")
-	if err != nil || resp.StatusCode != 200 || resp.ContentLength != 4 {
+	if err != nil || resp.StatusCode != 200 || resp.ContentLength != -1 || resp.Header.Get("Content-Length") != "" {
 		t.Fatalf("HEAD: %v %v", resp, err)
 	}
 	resp.Body.Close()
 	for _, s := range []string{"204", "304"} {
-		if resp, body := get(t, p, s); resp.Status[:3] != s || body != "" {
-			t.Errorf("%s: %d %q", s, resp.StatusCode, body)
+		if resp, body := get(t, p, s); resp.Status[:3] != s || body != "" || resp.Header.Get("Content-Length") != "" {
+			t.Errorf("%s: %d %q %v", s, resp.StatusCode, body, resp.Header)
 		}
+	}
+	if resp, body := get(t, p, "empty"); resp.StatusCode != 200 || body != "" || resp.ContentLength != -1 ||
+		len(resp.TransferEncoding) != 1 {
+		t.Errorf("empty: %d %q %d %q", resp.StatusCode, body, resp.ContentLength, resp.TransferEncoding)
 	}
 }
 

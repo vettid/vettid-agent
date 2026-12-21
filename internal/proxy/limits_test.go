@@ -3,7 +3,6 @@ package proxy
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -28,7 +27,10 @@ func TestDroppedRequestHeaders(t *testing.T) {
 		"Range", "If-Range", "Referer", "Cookie", "Cookie2", "Forwarded", "Via", "X-Real-IP", "Accept-Charset",
 		"Want-Digest", "Want-Content-Digest", "Want-Repr-Digest", "Max-Forwards",
 		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Proxy-Foo", "Keep-Alive",
+		"X-Host", "X-Original-Host", "X-HTTP-Host-Override", "X-Original-URL", "X-Rewrite-URL",
+		"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override",
 		"range", "REFERER", "x-forwarded-for", "x-real-ip", "COOKIE2", "authorization",
+		"x-original-url", "X-Http-Method-Override", "ACCEPT-CHARSET", "want-digest", "FORWARDED", "if-RANGE",
 	}
 	for _, name := range dropped {
 		resp, _ := raw(t, p, "GET "+tp+"x HTTP/1.1\r\n"+host+name+": 1\r\n\r\n")
@@ -101,6 +103,7 @@ func TestTwoRangeEcho(t *testing.T) {
 		{nil, 206, ""},
 		{[]string{"bytes 0-9/31"}, 200, ""},
 		{[]string{"BYTES 0-9/31"}, 200, ""},
+		{[]string{"Bytes 0-9/31"}, 200, ""},
 		{[]string{"bytes"}, 200, ""},
 		{[]string{" 0-9/31"}, 200, ""},
 		{[]string{"items 0-9/31", "items 10-19/31"}, 200, ""},
@@ -264,8 +267,9 @@ func TestInFlightLimit(t *testing.T) {
 	}
 }
 
-// TestSlowUpload: an agent that stops sending its body gets 408
-// request_timeout by the request's deadline, and the request ends.
+// TestSlowUpload: an agent that stops sending its body gets 504
+// host_timeout by the request's deadline (whichever side was slow), and
+// the request ends.
 func TestSlowUpload(t *testing.T) {
 	requestTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { requestTimeout = RequestTimeout })
@@ -286,7 +290,7 @@ func TestSlowUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 408 || string(b) != `{"code":"request_timeout"}` {
+	if resp.StatusCode != 504 || string(b) != `{"code":"host_timeout"}` {
 		t.Errorf("%d %q", resp.StatusCode, b)
 	}
 	select {
@@ -499,9 +503,9 @@ func TestRedactorCleared(t *testing.T) {
 	}
 }
 
-// TestLocationRedacted: a same-host Location is redacted before base_url
-// is put in front of it, so the base stays whole even for a value that
-// appears in it, and a value echoed in the Location is replaced.
+// TestLocationRedacted: a same-host Location is redacted as received,
+// and again once rewritten to base_url (§4.9: so a value that appears in
+// the base is replaced there too).
 func TestLocationRedacted(t *testing.T) {
 	var loc string
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
@@ -514,22 +518,30 @@ func TestLocationRedacted(t *testing.T) {
 	if resp, _ := get(t, p, "x"); resp.Header.Get("Location") != base+"/next?key=[REDACTED]" {
 		t.Errorf("echo: %q", resp.Header.Get("Location"))
 	}
+	loc = "https://" + boundHost + "/next?key=" + secret
+	if resp, _ := get(t, p, "x"); resp.Header.Get("Location") != base+"/next?key=[REDACTED]" {
+		t.Errorf("absolute echo: %q", resp.Header.Get("Location"))
+	}
 	p2 := openFor(t, u, binding("127"))
 	loc = "/next"
-	if resp, _ := get(t, p2, "x"); resp.Header.Get("Location") != strings.TrimSuffix(p2.BaseURL(), "/")+"/next" {
-		t.Errorf("a value in the base: %q, base %q", resp.Header.Get("Location"), p2.BaseURL())
+	want := strings.Replace(strings.TrimSuffix(p2.BaseURL(), "/"), "127", "[REDACTED]", 1) + "/next"
+	if resp, _ := raw(t, p2, "GET "+token(p2)+"x HTTP/1.1\r\nHost: "+p2.listen+"\r\n\r\n"); resp.Header.Get("Location") != want {
+		t.Errorf("a value in the base: %q, want %q", resp.Header.Get("Location"), want)
 	}
 }
 
-// TestTargetFragment: a fragment in the request's target is not sent on.
+// TestTargetFragment: a target with a fragment, which HTTP does not
+// send, is 400 request_refused and reaches nothing.
 func TestTargetFragment(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	p := openFor(t, u, binding(secret))
-	resp, _ := raw(t, p, "GET "+token(p)+"x?q=1#frag HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")
-	if resp.StatusCode != 200 {
-		t.Fatal(resp.StatusCode)
+	for _, target := range []string{"x?q=1#frag", "x#", "#"} {
+		resp, body := raw(t, p, "GET "+token(p)+target+" HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")
+		if resp.StatusCode != 400 || string(body) != `{"code":"request_refused"}` {
+			t.Errorf("%q: %d %q", target, resp.StatusCode, body)
+		}
 	}
-	if g := u.requests(); len(g) != 1 || g[0].uri != "/x?q=1" {
-		t.Errorf("%v", fmt.Sprint(g[0].uri))
+	if g := u.requests(); len(g) != 0 {
+		t.Errorf("reached the host: %v", g)
 	}
 }

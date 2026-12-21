@@ -49,7 +49,7 @@ func TestForward(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 201 || string(body) != "created" || resp.Header.Get("X-Answer") != "yes" ||
-		resp.Header.Get("Content-Length") != "7" {
+		resp.ContentLength != -1 || len(resp.TransferEncoding) != 1 {
 		t.Fatalf("answer %d %q %v", resp.StatusCode, body, resp.Header)
 	}
 	got := u.requests()

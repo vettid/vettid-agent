@@ -258,9 +258,12 @@ var (
 )
 
 // parseProxy reads item.proxy's answer {item_id, field_id, value, header,
-// prefix, host, expires_at}, members spelled exactly so, each once. A
-// missing `value` is the vault's cached copy (errWithheld). An
-// expires_at already past is errProxyExpired: nothing of the answer is
+// prefix, host, expires_at}, in VAULT-MESSAGING 0.100.23 §10.11's order:
+// "withheld" was read by parse (true: the cached copy; any other value:
+// not an answer); then an answer with no member spelled exactly `value`
+// is the vault's cached copy (errWithheld), whatever else it carries;
+// then the seven members, spelled exactly so, each once. An expires_at
+// already past is errProxyExpired: nothing of the answer is
 // decoded. Anything else wrong is not an answer (errParse), and what was
 // decoded of it is zeroed:
 //   - any other member, a member given twice, or one spelled in another
@@ -281,15 +284,22 @@ var (
 // buffers of their own: no other copy of them is made.
 func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	got := map[string][]byte{}
-	bad := false
+	bad, value := false, false
 	if !eachMember(body, func(key, raw []byte) {
 		name := string(key) // a name, not secret
+		value = value || name == "value"
 		if !proxyAnswerMembers[name] || got[name] != nil {
 			bad = true
 			return
 		}
 		got[name] = raw
-	}) || bad {
+	}) {
+		return nil, errParse
+	}
+	if !value {
+		return nil, errWithheld
+	}
+	if bad {
 		return nil, errParse
 	}
 	// str reads a member that must be a JSON string (not a value).
@@ -305,9 +315,6 @@ func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	fieldID, fok := str("field_id")
 	if !iok || !fok || itemID != e.itemID || fieldID != e.fieldID {
 		return nil, errParse
-	}
-	if got["value"] == nil {
-		return nil, errWithheld
 	}
 	host, hok := str("host")
 	expText, eok := str("expires_at")

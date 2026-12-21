@@ -48,8 +48,8 @@ const (
 	MaxRequestBody  = 16 << 20
 	MaxResponseBody = 64 << 20
 	RequestTimeout  = 120 * time.Second
-	// maxHeaderBytes bounds a request's head (chosen; not in the spec):
-	// an API request's headers are small.
+	// maxHeaderBytes bounds a request's head as net/http counts it (it
+	// allows 4,096 bytes more); past it, net/http's 431.
 	maxHeaderBytes = 64 << 10
 	// maxResponseHead bounds the host's answer heads, interim (1xx) ones
 	// included, together.
@@ -62,12 +62,17 @@ const (
 )
 
 // readHeaderTimeout bounds how long the agent may take to send a
-// request's head (chosen; not in the spec); idleTimeout closes a
-// kept-alive connection from the agent that has carried no request for
-// that long. Tests shorten them.
+// request's head; idleTimeout closes a kept-alive connection from the
+// agent that has carried no request for that long (§4.9 "Limits on both
+// sides"). clockEvery is how often an open proxy compares the time of day
+// with its expiry (§4.9 "The end": once a minute). closeGrace is how long
+// Close lets the requests it ended write their 503 before it cuts every
+// connection (chosen; not in the spec). Tests shorten them.
 var (
 	readHeaderTimeout = 30 * time.Second
 	idleTimeout       = 30 * time.Second
+	clockEvery        = time.Minute
+	closeGrace        = time.Second
 )
 
 // now is the time of day a proxy's expiry is judged by, without a
@@ -208,6 +213,7 @@ func Open(b Binding, o Options) (*Proxy, error) {
 	p.mu.Lock()
 	p.timer = time.AfterFunc(min(b.ExpiresAt.Sub(t), asked), p.Close)
 	p.mu.Unlock()
+	go p.watchClock(clockEvery)
 	p.log.Info("proxy opened", "host", b.Host, "expires_at", b.ExpiresAt.UTC().Format(time.RFC3339))
 	return p, nil
 }
@@ -222,10 +228,13 @@ func (p *Proxy) ExpiresAt() time.Time { return p.expires }
 // Done is closed once the proxy has closed and its value is zeroed.
 func (p *Proxy) Done() <-chan struct{} { return p.done }
 
-// Close closes the listener and every connection, ends the requests in
-// flight, waits for them, and then zeroes the header, the prefix, the
-// value and their redaction forms. It is safe to call more than once and
-// from any goroutine but a request's own.
+// Close closes the listener, ends the requests in flight and waits for
+// them, closes every connection, and then zeroes the header, the prefix,
+// the value and their redaction forms. A request whose final answer's
+// head is not yet written gets 503 proxy_closed, its host connection
+// closed; one whose answer has started is cut (§4.9 "Limits on both
+// sides"). It is safe to call more than once and from any goroutine but
+// a request's own.
 func (p *Proxy) Close() {
 	p.mu.Lock()
 	if p.closed {
@@ -238,8 +247,20 @@ func (p *Proxy) Close() {
 	p.mu.Unlock()
 	timer.Stop()
 	p.cancel()
+	_ = p.ln.Close()
+	ended := make(chan struct{})
+	go func() {
+		p.inflight.Wait()
+		close(ended)
+	}()
+	grace := time.NewTimer(closeGrace)
+	select {
+	case <-ended:
+	case <-grace.C:
+	}
+	grace.Stop()
 	_ = p.srv.Close()
-	p.inflight.Wait()
+	<-ended
 	clear(p.header)
 	clear(p.prefix)
 	clear(p.value)
@@ -257,15 +278,31 @@ var (
 )
 
 // CheckClock closes the proxy if the time of day has reached ExpiresAt,
-// and says whether it did. The connector calls it on its vault.status
-// tick, so a proxy is closed soon after the machine wakes even with no
-// request (§4.9 "The end").
+// and says whether it did. The proxy calls it every clockEvery while it
+// is open, so it is closed within a minute of the machine waking even
+// with no request (§4.9 "The end").
 func (p *Proxy) CheckClock() bool {
 	if now().Before(p.expires) {
 		return false
 	}
 	p.Close()
 	return true
+}
+
+// watchClock calls CheckClock every d until the proxy closes.
+func (p *Proxy) watchClock(d time.Duration) {
+	t := time.NewTicker(d)
+	defer t.Stop()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-t.C:
+			if p.CheckClock() {
+				return
+			}
+		}
+	}
 }
 
 // enter counts a request in flight, or says why it is refused: the proxy

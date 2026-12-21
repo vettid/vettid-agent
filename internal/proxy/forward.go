@@ -12,16 +12,13 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // Refusals once a request has been checked (502 unless said): a fixed
-// code in a JSON body (§4.9 names redirect_refused and encoded_response,
-// and the owner's choice of 2026-12-21 the refusal of a partial answer;
-// the codes but those two are chosen; not in the spec).
+// code in a JSON body (§4.9 "The proxy's own answers").
 var (
 	refuseUnreachable = &refusal{status: http.StatusBadGateway, code: "host_unreachable"}
 	refuseCertificate = &refusal{status: http.StatusBadGateway, code: "certificate_invalid"}
@@ -49,14 +46,22 @@ const maxInterim = 8
 // droppedRequest are the request headers never passed on, in lower case;
 // they are dropped and the request still goes (§4.9 "Which request
 // headers pass"): Range, If-Range, Referer, Cookie, Cookie2, Forwarded,
-// Via, X-Real-IP, Accept-Charset, the Want-*Digest fields, Max-Forwards;
-// the hop-by-hop fields; Expect, Host, Accept-Encoding and the framing,
-// which the proxy sets itself; and Origin (refused before here). Any
-// X-Forwarded-* or Proxy-* field, any field Connection names, and the
-// item's own header are dropped too (dropRequestHeader).
+// Via, X-Real-IP; the headers that steer a front end's route or method
+// (X-Host, X-Original-Host, X-HTTP-Host-Override, X-Original-URL,
+// X-Rewrite-URL, X-HTTP-Method-Override, X-HTTP-Method,
+// X-Method-Override); Accept-Charset, the Want-*Digest fields,
+// Max-Forwards; the hop-by-hop fields; Expect (net/http answers
+// 100-continue itself, as the body is read), Host, Accept-Encoding and
+// the framing, which the proxy sets itself. Upgrade, Trailer and Origin
+// are refused before here; they are listed so that no binding can name
+// them. Any X-Forwarded-* or Proxy-* field, any field Connection names,
+// and the item's own header are dropped too (dropRequestHeader).
 var droppedRequest = map[string]bool{
 	"range": true, "if-range": true, "referer": true, "cookie": true, "cookie2": true, "forwarded": true,
-	"via": true, "x-real-ip": true, "accept-charset": true, "want-digest": true, "want-content-digest": true,
+	"via": true, "x-real-ip": true,
+	"x-host": true, "x-original-host": true, "x-http-host-override": true, "x-original-url": true,
+	"x-rewrite-url": true, "x-http-method-override": true, "x-http-method": true, "x-method-override": true,
+	"accept-charset": true, "want-digest": true, "want-content-digest": true,
 	"want-repr-digest": true, "max-forwards": true,
 	"connection": true, "keep-alive": true, "te": true, "trailer": true, "transfer-encoding": true, "upgrade": true,
 	"expect": true, "host": true, "accept-encoding": true, "content-length": true, "origin": true,
@@ -81,54 +86,120 @@ func (p *Proxy) dropRequestHeader(r *http.Request, name string) bool {
 	return false
 }
 
-// droppedResponse are the response headers never passed back:
-// hop-by-hop fields (Trailer among them: the host's trailers are never
-// passed back), the framing (recomputed), Content-Encoding (only
-// identity gets here) and Location (rewritten). Any Proxy-* field and
-// any field Connection names are dropped too.
+// droppedResponse are the response headers never passed back (§4.9
+// "Echoes"): hop-by-hop fields (Trailer among them: the host's trailers
+// are never passed back), the framing (the host's Content-Length never
+// passes: redaction can change a body's length, and on a HEAD of an echo
+// it would show the value's length), Content-Encoding (only identity
+// gets here), Location (rewritten) and the hashes of the body
+// (Content-MD5, Digest, Content-Digest, Repr-Digest: a hash of an echo is
+// an offline guessing test). ETag passes. Any Proxy-* field and any field
+// Connection names are dropped too.
 var droppedResponse = map[string]bool{
 	"Connection": true, "Keep-Alive": true, "Te": true, "Trailer": true, "Transfer-Encoding": true,
 	"Upgrade": true, "Content-Length": true, "Content-Encoding": true, "Location": true,
+	"Content-Md5": true, "Digest": true, "Content-Digest": true, "Repr-Digest": true,
 }
-
-// hashHeaders are dropped from an answer redaction changed (§4.9
-// "Echoes": a hash of an echo is a guessing test). A streamed answer's
-// headers go before its body is read, so a stream drops them always
-// (chosen; not in the spec).
-var hashHeaders = []string{"Etag", "Content-Md5", "Digest", "Content-Digest", "Repr-Digest"}
 
 // redirects are the statuses whose Location is followed by a client
 // (§4.9 "Other hosts and redirects").
 var redirects = map[int]bool{300: true, 301: true, 302: true, 303: true, 307: true, 308: true}
 
-// allowedCharsets are the charsets a Content-Type may declare (§4.9
-// "Echoes"); redaction knows the value's forms only in them.
-var allowedCharsets = map[string]bool{"utf-8": true, "us-ascii": true, "iso-8859-1": true, "windows-1252": true}
+// allowedCharsets are the charsets a Content-Type may declare, in lower
+// case (§4.9 "Charsets"): UTF-8, US-ASCII, ISO-8859-1 and windows-1252,
+// and the common aliases of those four. Redaction knows the value's forms
+// only in them.
+var allowedCharsets = map[string]bool{
+	"utf-8": true, "utf8": true,
+	"us-ascii": true, "ascii": true, "us": true, "iso646-us": true, "ansi_x3.4-1968": true,
+	"iso-8859-1": true, "latin1": true, "l1": true, "iso_8859-1": true, "iso8859-1": true, "cp819": true, "ibm819": true,
+	"windows-1252": true, "cp1252": true,
+}
 
-// textHidden reports whether an answer's Content-Type hides its text
-// from redaction: a charset outside allowedCharsets, compared without
-// case. A Content-Type that does not parse but names a charset counts
-// (chosen; not in the spec).
+// textHidden reports whether an answer's Content-Type may hide its text
+// from redaction (§4.9 "Charsets"): more than one Content-Type; one that
+// is present (an empty one included) and does not parse as a media type;
+// more than one charset parameter, or any parameter named charset*…
+// (mime.ParseMediaType folds the RFC 2231 forms into charset and accepts
+// a repeated charset with equal values, so the parameters are counted
+// here); or a charset outside allowedCharsets, compared without case. An
+// answer with no Content-Type, or no charset, passes.
 func textHidden(h http.Header) bool {
-	for _, ct := range h.Values("Content-Type") {
-		_, params, err := mime.ParseMediaType(ct)
-		if err != nil {
-			if strings.Contains(strings.ToLower(ct), "charset") {
-				return true
-			}
-			continue
-		}
-		if cs, ok := params["charset"]; ok && !allowedCharsets[strings.ToLower(cs)] {
+	cts := h.Values("Content-Type")
+	switch len(cts) {
+	case 0:
+		return false
+	case 1:
+	default:
+		return true
+	}
+	_, params, err := mime.ParseMediaType(cts[0])
+	if err != nil {
+		return true
+	}
+	n := 0
+	for _, name := range paramNames(cts[0]) {
+		switch {
+		case strings.HasPrefix(name, "charset*"):
 			return true
+		case name == "charset":
+			n++
 		}
 	}
-	return false
+	if n > 1 {
+		return true
+	}
+	cs, ok := params["charset"]
+	return ok && !allowedCharsets[strings.ToLower(cs)]
+}
+
+// paramNames gives the names of a media type's parameters, in lower
+// case, as written: the text past the first ";", split on ";" outside
+// quoted strings. ct has parsed as a media type; this only counts.
+func paramNames(ct string) []string {
+	var names []string
+	i := strings.IndexByte(ct, ';')
+	if i < 0 {
+		return nil
+	}
+	s := ct[i:]
+	for len(s) > 0 && s[0] == ';' {
+		s = s[1:]
+		j := strings.IndexAny(s, "=;")
+		if j < 0 {
+			j = len(s)
+		}
+		if name := strings.ToLower(strings.TrimSpace(s[:j])); name != "" {
+			names = append(names, name)
+		}
+		s = s[j:]
+		if len(s) == 0 || s[0] != '=' {
+			continue
+		}
+		s = strings.TrimLeft(s[1:], " \t")
+		if len(s) > 0 && s[0] == '"' {
+			k := 1
+			for k < len(s) && s[k] != '"' {
+				if s[k] == '\\' {
+					k++
+				}
+				k++
+			}
+			s = s[min(k+1, len(s)):]
+		}
+		if k := strings.IndexByte(s, ';'); k >= 0 {
+			s = s[k:]
+		} else {
+			s = ""
+		}
+	}
+	return names
 }
 
 // partial reports whether an answer is a part of something (§4.9
-// "Echoes"): a 206; a multipart/byteranges body; a Content-Range whose
-// unit is bytes or that does not parse (more than one counts as not
-// parsing; chosen, not in the spec). Another unit passes.
+// "Parts"): a 206; a multipart/byteranges body; a Content-Range whose
+// unit is bytes (compared without case), that does not parse, or that is
+// given more than once. Another unit passes.
 func partial(resp *http.Response) bool {
 	if resp.StatusCode == http.StatusPartialContent {
 		return true
@@ -157,28 +228,27 @@ func bom(b []byte) bool {
 }
 
 // forward sends r on to the bound host and passes the answer back,
-// redacted, by deadline.
+// redacted, by deadline. A request that fails before the final answer's
+// head is written gets, in this order (§4.9 "Limits on both sides",
+// "Echoes"): 503 proxy_closed if the proxy closed; 504 host_timeout if
+// the deadline passed, whichever side was slow; else the refusal of the
+// rule that ended it (413, the trailer rule's 400, the head limit, the
+// interim count), or 502 response_unreadable for any other failure once
+// the TLS handshake is done.
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, deadline time.Time) {
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
+	// Ending the request also ends a read of the agent's body: the
+	// read deadline is the only thing that stops one.
+	rc := http.NewResponseController(w)
+	stop := context.AfterFunc(ctx, func() { _ = rc.SetReadDeadline(time.Now()) })
+	defer stop()
 	// The target past "/<token>", as the agent wrote it: "/" + path and
-	// query; a fragment, which has no place in a request, is dropped.
+	// query (a fragment was refused).
 	target := r.RequestURI[len(p.path)-1:]
-	if i := strings.IndexByte(target, '#'); i >= 0 {
-		target = target[:i]
-	}
 	resp, conn, f := p.exchange(ctx, r, target)
 	if f != nil {
-		if timedOut(ctx) && f != refuseSlow {
-			f = refuseTimeout
-		}
-		if !time.Now().Before(deadline) {
-			// The deadline has passed for writing too: give the few bytes
-			// of the refusal a moment.
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(refusalGrace))
-		}
-		p.log.Info("proxy: request not answered", "method", r.Method, "code", f.code)
-		p.refuse(w, f)
+		p.refuseAfter(ctx, w, f)
 		return
 	}
 	defer conn.Close()
@@ -263,6 +333,11 @@ func (p *Proxy) exchange(ctx context.Context, r *http.Request, target string) (*
 		case resp.StatusCode < 200:
 			_ = resp.Body.Close()
 			continue
+		case resp.ProtoMajor != 1 || resp.ProtoMinor != 1:
+			// Below 1.1 net/http drops the answer's Transfer-Encoding
+			// unseen; HTTP/1.1 is all the proxy speaks (§4.9).
+			_ = tc.Close()
+			return nil, nil, refuseUnreadable
 		}
 		hl.on = false
 		return resp, tc, nil
@@ -271,38 +346,25 @@ func (p *Proxy) exchange(ctx context.Context, r *http.Request, target string) (*
 	return nil, nil, refuseUnreadable
 }
 
-// agentBody reads the agent's request body, keeping the error reading it
-// gave (so a slow or broken upload is told from a failing host).
-type agentBody struct {
-	r   io.Reader
-	err error
-}
-
-func (a *agentBody) Read(b []byte) (int, error) {
-	n, err := a.r.Read(b)
-	if err != nil && err != io.EOF {
-		a.err = err
-	}
-	return n, err
-}
-
 // sentHead is given each request's head before it is written; a test
 // keeps it to see that it is zeroed.
 var sentHead = func([]byte) {}
 
 // send writes the request: its head, framed afresh, and its body. A body
-// over MaxRequestBody is 413; one the agent sends too slowly (past the
-// read deadline) 408; trailers sent without being declared 400, and the
-// host never gets the end of that body.
+// over MaxRequestBody is 413; trailers sent without being declared 400,
+// and the host never gets the end of that body. Any other failure
+// (writing to the host, or reading the agent's body: a malformed chunk,
+// a read ended by the deadline or Close, which forward answers as such)
+// is 502 response_unreadable.
 func (p *Proxy) send(w io.Writer, r *http.Request, target string) *refusal {
 	head := p.head(r, target)
 	sentHead(head)
 	_, err := w.Write(head)
 	clear(head)
 	if err != nil {
-		return refuseUnreachable
+		return refuseUnreadable
 	}
-	body := &agentBody{r: http.MaxBytesReader(nil, r.Body, MaxRequestBody)}
+	body := http.MaxBytesReader(nil, r.Body, MaxRequestBody)
 	switch {
 	case r.ContentLength > 0:
 		_, err = io.CopyN(w, body, r.ContentLength)
@@ -319,14 +381,10 @@ func (p *Proxy) send(w io.Writer, r *http.Request, target string) *refusal {
 	}
 	var mbe *http.MaxBytesError
 	switch {
-	case errors.As(body.err, &mbe):
+	case errors.As(err, &mbe):
 		return refuseTooLarge
-	case errors.Is(body.err, os.ErrDeadlineExceeded):
-		return refuseSlow
-	case body.err != nil:
-		return refuseUnusual
 	case err != nil:
-		return refuseUnreachable
+		return refuseUnreadable
 	}
 	return nil
 }
@@ -393,28 +451,29 @@ func foldEqual(name string, h []byte) bool {
 // respond passes the host's answer back (§4.9 "Other hosts and
 // redirects", "Echoes", "A cut answer"), redacted:
 //
-//   - a Content-Encoding other than identity, a charset redaction does
-//     not know (textHidden), or a body starting with a UTF-16 or UTF-32
-//     byte-order mark is 502 encoded_response;
+//   - a Content-Encoding other than identity, a Content-Type that may hide
+//     the text from redaction (textHidden), or a body starting with a
+//     UTF-16 or UTF-32 byte-order mark is 502 encoded_response;
 //   - a part of something (partial) is 502 partial_response: ranges of an
 //     echo could each pass redaction;
-//   - a Location is resolved against the request's URL on the host; on
-//     the same host it is redacted and rewritten to base_url (its
-//     fragment dropped). On a redirect (redirects) one for another host,
-//     or more than one, is 502 redirect_refused; on any other answer such
-//     a Location is dropped and the answer passes;
-//   - hop-by-hop headers are dropped, every header redacted, one whose
-//     name would be redacted dropped, and the hash headers dropped when
-//     redaction changed the answer;
-//   - a body of known length is read whole (at most MaxResponseBody),
-//     redacted and sent with its new Content-Length (502
-//     response_too_large if redaction made it longer than that); one of
+//   - Location follows one rule on any status (location);
+//   - a declared body over MaxResponseBody is 502 response_too_large
+//     before any of it is read (not for a HEAD, 204 or 304: they carry
+//     none);
+//   - the headers in droppedResponse (the host's Content-Length and the
+//     hashes among them) are dropped, every other header redacted, and one
+//     whose name would be redacted dropped;
+//   - an answer with a body goes back chunked, an empty one included: its
+//     head is flushed before any of it, so net/http adds no length of its
+//     own. A body of known length is read whole (at most MaxResponseBody)
+//     and redacted (502 response_too_large if that made it longer); one of
 //     unknown length (chunked, or ended by the connection: a stream) is
-//     redacted through a sliding window and sent chunked, piece by piece;
-//     a stream cut short (past MaxResponseBody read or written, the
-//     deadline, Close, the host failing, or the agent no longer reading)
-//     aborts the connection to the agent, and the bytes the window holds
-//     are never sent.
+//     redacted through a sliding window and sent piece by piece, its head
+//     held until its first bomBytes or its end. An answer cut short once
+//     its head is written (a declared length not reached, past
+//     MaxResponseBody read or written, the deadline, Close, the host
+//     failing, or the agent no longer reading) aborts the connection to
+//     the agent, and the bytes the window holds are never sent.
 //
 // Every buffer that held the answer's raw bytes is zeroed.
 func (p *Proxy) respond(ctx context.Context, w http.ResponseWriter, r *http.Request, resp *http.Response, target string) {
@@ -434,71 +493,65 @@ func (p *Proxy) respond(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		p.refuse(w, refusePartial)
 		return
 	}
-	var location string
-	locs := resp.Header.Values("Location")
-	if redirects[resp.StatusCode] && len(locs) > 1 {
-		p.refuse(w, refuseRedirect)
+	location, f := p.location(resp, target)
+	if f != nil {
+		p.refuse(w, f)
 		return
 	}
-	if len(locs) == 1 {
-		rest, ok := p.rewriteLocation(locs[0], target)
-		switch {
-		case ok:
-			location = strings.TrimSuffix(p.base, "/") + string(p.red.all([]byte(rest)))
-		case redirects[resp.StatusCode]:
-			p.refuse(w, refuseRedirect)
-			return
-		}
-	}
-	if resp.ContentLength > MaxResponseBody {
+	noBody := r.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent ||
+		resp.StatusCode == http.StatusNotModified
+	if !noBody && resp.ContentLength > MaxResponseBody {
 		p.refuse(w, refuseRespTooBig)
 		return
 	}
 	out := w.Header()
-	changed := false
 	for name, vals := range resp.Header {
-		if droppedResponse[name] || strings.HasPrefix(name, "Proxy-") || headerHasToken(resp.Header, "Connection", name) {
-			continue
-		}
-		if string(p.red.all([]byte(name))) != name {
-			changed = true
+		if droppedResponse[name] || strings.HasPrefix(name, "Proxy-") || headerHasToken(resp.Header, "Connection", name) ||
+			string(p.red.all([]byte(name))) != name {
 			continue
 		}
 		for _, v := range vals {
-			red := string(p.red.all([]byte(v)))
-			changed = changed || red != v
-			out.Add(name, red)
+			out.Add(name, string(p.red.all([]byte(v))))
 		}
 	}
 	if location != "" {
 		out.Set("Location", location)
 	}
 	switch {
-	case r.Method == http.MethodHead:
-		if resp.ContentLength >= 0 {
-			out.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-		}
-		dropHashes(out, changed)
+	case noBody:
 		w.WriteHeader(resp.StatusCode)
-		return
-	case resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified:
-		dropHashes(out, changed)
-		w.WriteHeader(resp.StatusCode)
-		return
 	case resp.ContentLength >= 0:
-		p.respondWhole(ctx, w, resp, changed)
-		return
+		p.respondWhole(ctx, w, resp)
+	default:
+		p.respondStream(ctx, w, resp)
 	}
-	p.respondStream(ctx, w, resp)
 }
 
-// dropHashes drops the hash headers when redaction changed the answer.
-func dropHashes(h http.Header, changed bool) {
-	if changed {
-		for _, k := range hashHeaders {
-			delete(h, k)
-		}
+// location applies the Location rule (§4.9 "Other hosts and
+// redirects"), on any status: more than one Location is 502
+// redirect_refused. One is redacted as received, then resolved against
+// the request's URL on the host and judged (rewriteLocation). On the same
+// host it is rewritten to base_url and redacted again; for another host
+// it is 502 redirect_refused on a redirect (redirects) and dropped on any
+// other answer (the action may already be done). It gives the Location
+// to send back ("" for none), or the refusal.
+func (p *Proxy) location(resp *http.Response, target string) (string, *refusal) {
+	locs := resp.Header.Values("Location")
+	switch len(locs) {
+	case 0:
+		return "", nil
+	case 1:
+	default:
+		return "", refuseRedirect
 	}
+	rest, ok := p.rewriteLocation(string(p.red.all([]byte(locs[0]))), target)
+	switch {
+	case ok:
+		return string(p.red.all([]byte(strings.TrimSuffix(p.base, "/") + rest))), nil
+	case redirects[resp.StatusCode]:
+		return "", refuseRedirect
+	}
+	return "", nil
 }
 
 // timedOut reports whether the request's deadline has passed. The
@@ -509,20 +562,29 @@ func timedOut(ctx context.Context) bool {
 	return ctx.Err() == context.DeadlineExceeded || ok && !time.Now().Before(dl)
 }
 
-// refuseAfter answers a refusal for an answer that could not be read:
-// 504 host_timeout once the deadline has passed (the refusal is given a
-// moment to be written), else f. Headers already copied are cleared.
+// refuseAfter answers a request that failed before the final answer's
+// head was written, in forward's order: 503 proxy_closed if the proxy
+// closed, 504 host_timeout once the deadline has passed, else f. Headers
+// already copied are cleared. Past the deadline, which writing to the
+// agent shares, the refusal is given a moment to be written.
 func (p *Proxy) refuseAfter(ctx context.Context, w http.ResponseWriter, f *refusal) {
 	clear(w.Header())
-	if timedOut(ctx) {
+	late := timedOut(ctx)
+	switch {
+	case p.ctx.Err() != nil:
+		f = refuseClosed
+	case late:
 		f = refuseTimeout
+	}
+	if late {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(refusalGrace))
 	}
+	p.log.Info("proxy: request not answered", "code", f.code)
 	p.refuse(w, f)
 }
 
 // respondWhole passes back a body of known length.
-func (p *Proxy) respondWhole(ctx context.Context, w http.ResponseWriter, resp *http.Response, changed bool) {
+func (p *Proxy) respondWhole(ctx context.Context, w http.ResponseWriter, resp *http.Response) {
 	data, err := io.ReadAll(io.LimitReader(resp.Body, resp.ContentLength))
 	defer clear(data)
 	if err != nil || int64(len(data)) != resp.ContentLength {
@@ -539,13 +601,16 @@ func (p *Proxy) respondWhole(ctx context.Context, w http.ResponseWriter, resp *h
 		return
 	}
 	if !sameStart(red, data) {
-		changed = true
 		defer clear(red)
 	}
-	dropHashes(w.Header(), changed)
-	w.Header().Set("Content-Length", strconv.Itoa(len(red)))
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(red)
+	// The head first, alone: the body then goes chunked.
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	if _, err := w.Write(red); err != nil {
+		panic(http.ErrAbortHandler) // the agent stopped reading
+	}
 }
 
 // bomBytes is how much of a stream is read before its head is sent, to
@@ -576,9 +641,11 @@ func (p *Proxy) respondStream(ctx context.Context, w http.ResponseWriter, resp *
 		p.refuseAfter(ctx, w, refuseEncoded)
 		return
 	}
-	dropHashes(w.Header(), true)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush() // the head alone: the body then goes chunked
+	}
 	read, written := len(first), 0
 	// The head is gone: the only way to say the answer is cut is to cut
 	// the connection, so the agent sees an incomplete answer.
@@ -625,15 +692,23 @@ func (p *Proxy) respondStream(ctx context.Context, w http.ResponseWriter, resp *
 // host and, if it names the same host, gives its path and query, to go
 // after base_url. "The same host" is https, the same name compared
 // without case and without a trailing dot, and the same port, an absent
-// port meaning 443 (§4.9); anything else, user info included, is another
-// host (false). The fragment is dropped.
+// port meaning 443 (§4.9); anything else, a reference that does not
+// parse or one with user info included, is another host (false). The
+// path and query are given as loc wrote them, not re-encoded, when loc
+// gives them whole (an absolute URL, or a path from the root); a relative
+// path is resolved, and given as net/url writes it. The fragment is
+// dropped.
 func (p *Proxy) rewriteLocation(loc, target string) (string, bool) {
 	base, err := url.Parse("https://" + p.hostHdr + target)
 	if err != nil {
 		return "", false
 	}
-	u, err := base.Parse(loc)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" {
+	ref, err := url.Parse(loc)
+	if err != nil {
+		return "", false
+	}
+	u := base.ResolveReference(ref)
+	if u.Scheme != "https" || u.User != nil || u.Opaque != "" {
 		return "", false
 	}
 	port := u.Port()
@@ -643,12 +718,25 @@ func (p *Proxy) rewriteLocation(loc, target string) (string, bool) {
 	if !strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), p.hostName) || port != p.hostPort {
 		return "", false
 	}
-	path := u.EscapedPath()
-	if path == "" {
-		path = "/"
+	raw, _, _ := strings.Cut(loc, "#")
+	switch {
+	case ref.Host != "":
+		// "https://name/…" or "//name/…": what follows the authority.
+		after := raw[strings.Index(raw, "//")+2:]
+		if i := strings.IndexAny(after, "/?"); i >= 0 {
+			raw = after[i:]
+		} else {
+			raw = ""
+		}
+	case strings.HasPrefix(raw, "/"):
+	default:
+		raw = u.EscapedPath()
+		if u.ForceQuery || u.RawQuery != "" {
+			raw += "?" + u.RawQuery
+		}
 	}
-	if u.ForceQuery || u.RawQuery != "" {
-		path += "?" + u.RawQuery
+	if !strings.HasPrefix(raw, "/") {
+		raw = "/" + raw
 	}
-	return path, true
+	return raw, true
 }

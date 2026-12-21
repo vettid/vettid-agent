@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,17 +29,21 @@ var (
 	refuseMethod    = &refusal{status: http.StatusMethodNotAllowed}
 	refuseUnusual   = &refusal{status: http.StatusBadRequest, code: "request_refused"}
 	refuseTooLarge  = &refusal{status: http.StatusRequestEntityTooLarge, code: "request_too_large"}
-	refuseSlow      = &refusal{status: http.StatusRequestTimeout, code: "request_timeout"}
 )
 
-// The order of checks is §4.9's: form (405), sender (403), expiry (503
-// proxy_closed), requests in flight (503 proxy_busy), header names and
-// framing (400), size (413), then forwarding. checkSender makes the first
-// two, enter the next two, checkRequest the last two.
+// The order of checks is §4.9's: net/http's own answers (400, 417, 431,
+// 501, 505) first, its general OPTIONS * answer turned off (Open); then
+// form (405), sender (403), expiry (503 proxy_closed), requests in flight
+// (503 proxy_busy), header names and framing (400), size (413), then
+// forwarding. checkSender makes the first two, enter the next two,
+// checkRequest the last two.
 //
 // Duplicate Host headers, differing Content-Lengths, invalid header
 // names and values with CR, LF or NUL never get here: net/http refuses
-// them (400). An obs-fold, Transfer-Encoding with Content-Length, bare LF
+// them (400), as it refuses a Transfer-Encoding other than chunked alone
+// (501), an Expect whose first line is not empty and has no
+// 100-continue (417), and an HTTP version it does not speak (505). An
+// obs-fold, Transfer-Encoding with Content-Length, bare LF
 // line ends, chunk extensions and two equal Content-Lengths are
 // normalized by net/http before here (a folded value joined with a
 // space; Content-Length dropped for chunked; the equal ones merged), and
@@ -78,9 +84,11 @@ func (p *Proxy) checkSender(r *http.Request) *refusal {
 
 // checkRequest refuses a request by its header names (400,
 // request_refused): every name the agent sent, before anything is
-// dropped, must be letters, digits and "-" only. Then by its framing
-// (400), what net/http passes but this proxy does not frame again:
-// declared trailers; and, as backstops for what net/http refuses or
+// dropped, must be letters, digits and "-" only. Then by its target and
+// framing (400), what net/http passes but this proxy does not send on: a
+// fragment ("#…", which HTTP does not send); declared trailers (a Trailer
+// header, whether net/http left it among the headers or moved it to the
+// request's trailers); and, as backstops for what net/http refuses or
 // merges today, Content-Length given more than once and a
 // Transfer-Encoding other than chunked alone (trailers sent without being
 // declared are refused once the body has been read: send). Then by its
@@ -91,7 +99,7 @@ func (p *Proxy) checkRequest(r *http.Request) *refusal {
 			return refuseUnusual
 		}
 	}
-	if len(r.Header["Content-Length"]) > 1 || r.Trailer != nil || len(r.Header["Trailer"]) > 0 ||
+	if strings.IndexByte(r.RequestURI, '#') >= 0 || len(r.Header["Content-Length"]) > 1 || r.Trailer != nil || len(r.Header["Trailer"]) > 0 ||
 		(r.TransferEncoding != nil && !(len(r.TransferEncoding) == 1 && r.TransferEncoding[0] == "chunked")) {
 		return refuseUnusual
 	}
@@ -134,15 +142,12 @@ func headerHasToken(h http.Header, name, token string) bool {
 var served = func() {}
 
 // ServeHTTP checks a request and passes it on. One deadline runs from the
-// request's arrival to the last byte written back (RequestTimeout, or the
-// proxy's expiry if sooner), covering the agent's body, the host and the
-// answer: a stalled agent cannot hold a request in flight, so Close is
-// never kept waiting.
+// end of the request's head (net/http calls the handler then) to the last
+// byte written back (RequestTimeout), covering the agent's body, the host
+// and the answer (§4.9 "Limits on both sides"); a proxy that closes first
+// ends the request (forward).
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	deadline := time.Now().Add(requestTimeout)
-	if p.expires.Before(deadline) {
-		deadline = p.expires
-	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(deadline)
 	_ = rc.SetWriteDeadline(deadline)
@@ -154,9 +159,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f := p.enter(); f != nil {
 		p.refuse(w, f)
 		if f == refuseExpired {
-			// The refusal first: closing cuts every connection.
-			_ = rc.Flush()
-			go p.Close()
+			go p.Close() // the refusal is written: closing cuts every connection
 		}
 		return
 	}
@@ -171,14 +174,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // refuse answers a refusal: no detail for 403 and 405, a fixed code
-// otherwise. The connection is closed after it.
+// otherwise. It is written out at once, with its own length, so a Close
+// that follows does not cut it; the connection is closed after it.
 func (p *Proxy) refuse(w http.ResponseWriter, f *refusal) {
-	w.Header().Set("Connection", "close")
-	if f.code == "" {
-		w.WriteHeader(f.status)
-		return
+	body := ""
+	if f.code != "" {
+		body = `{"code":"` + f.code + `"}`
+		w.Header().Set("Content-Type", "application/json")
 	}
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(f.status)
-	_, _ = w.Write([]byte(`{"code":"` + f.code + `"}`))
+	_, _ = io.WriteString(w, body)
+	_ = http.NewResponseController(w).Flush()
 }
