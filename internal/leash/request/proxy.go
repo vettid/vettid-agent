@@ -160,6 +160,10 @@ func asciiFold(b []byte, lower string) bool {
 	return true
 }
 
+// ValidProxyHeader reports whether h is a binding's header name (the
+// local proxy checks it again when it opens).
+func ValidProxyHeader(h []byte) bool { return validProxyHeader(h) }
+
 // validProxyHeader reports whether h is a binding's header name: an HTTP
 // token of 1 to MaxProxyHeader characters, not one of
 // refusedProxyHeaders.
@@ -254,9 +258,12 @@ var (
 )
 
 // parseProxy reads item.proxy's answer {item_id, field_id, value, header,
-// prefix, host, expires_at}, members spelled exactly so, each once. A
-// missing `value` is the vault's cached copy (errWithheld). An
-// expires_at already past is errProxyExpired: nothing of the answer is
+// prefix, host, expires_at}, in VAULT-MESSAGING 0.100.23 §10.11's order:
+// "withheld" was read by parse (true: the cached copy; any other value:
+// not an answer); then an answer with no member spelled exactly `value`
+// is the vault's cached copy (errWithheld), whatever else it carries;
+// then the seven members, spelled exactly so, each once. An expires_at
+// already past is errProxyExpired: nothing of the answer is
 // decoded. Anything else wrong is not an answer (errParse), and what was
 // decoded of it is zeroed:
 //   - any other member, a member given twice, or one spelled in another
@@ -277,15 +284,22 @@ var (
 // buffers of their own: no other copy of them is made.
 func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	got := map[string][]byte{}
-	bad := false
+	bad, value := false, false
 	if !eachMember(body, func(key, raw []byte) {
 		name := string(key) // a name, not secret
+		value = value || name == "value"
 		if !proxyAnswerMembers[name] || got[name] != nil {
 			bad = true
 			return
 		}
 		got[name] = raw
-	}) || bad {
+	}) {
+		return nil, errParse
+	}
+	if !value {
+		return nil, errWithheld
+	}
+	if bad {
 		return nil, errParse
 	}
 	// str reads a member that must be a JSON string (not a value).
@@ -301,9 +315,6 @@ func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	fieldID, fok := str("field_id")
 	if !iok || !fok || itemID != e.itemID || fieldID != e.fieldID {
 		return nil, errParse
-	}
-	if got["value"] == nil {
-		return nil, errWithheld
 	}
 	host, hok := str("host")
 	expText, eok := str("expires_at")
@@ -375,8 +386,9 @@ var (
 	ErrProxyNotOpened = &Error{Code: "proxy_not_opened", Text: TextProxyNotOpened}
 	ErrProxyLate      = &Error{Code: "proxy_not_opened", Text: TextProxyLate}
 	ErrProxyHandedOn  = &Error{Code: "internal_error", Text: "This proxy's address is kept by the proxy itself. Check again with leash.check_status."}
-	// ErrProxyExpired is an answer whose expires_at had passed when it
-	// arrived (chosen; not in the spec).
+	// ErrProxyExpired is a proxy whose expires_at passed after its answer
+	// arrived, before it was handed over (chosen; not in the spec). One
+	// already past on arrival is ErrProtocol (AGENT-PLAN §4.9 "The end").
 	ErrProxyExpired = &Error{Code: "proxy_not_opened", Text: TextProxyExpired}
 )
 

@@ -734,3 +734,48 @@ func (s Set) Spans(data []byte, end int) ([]Span, int) {
 	}
 	return spans, count
 }
+
+// Merge is one Set holding the forms of every set given, each once,
+// longest first, so one pass finds an occurrence of any of them
+// (overlapping ones together, as Redact does). The forms move: the sets
+// given are left empty, and the merged Set's Clear clears them all.
+func Merge(sets ...Set) Set {
+	var all []form
+	for _, s := range sets {
+		all = append(all, s.list()...)
+		if s.f != nil {
+			s.f.list = nil
+		}
+	}
+	out := uniqueForms(all)
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].b) > len(out[j].b) })
+	return Set{f: &forms{list: out}}
+}
+
+// Longest is the length of the set's longest form, 0 for an empty set:
+// a stream that holds back this many bytes less one sees every
+// occurrence that starts before what it passes on.
+func (s Set) Longest() int {
+	if l := s.list(); len(l) > 0 {
+		return len(l[0].b)
+	}
+	return 0
+}
+
+// ContainsFold reports whether any form occurs in data with ASCII case
+// folded everywhere (for text whose case may have been changed, such as
+// a header name net/http canonicalized).
+func (s Set) ContainsFold(data []byte) bool {
+	for _, f := range s.list() {
+		for i := 0; i+len(f.b) <= len(data); i++ {
+			k := 0
+			for k < len(f.b) && lower(data[i+k]) == lower(f.b[k]) {
+				k++
+			}
+			if k == len(f.b) {
+				return true
+			}
+		}
+	}
+	return false
+}

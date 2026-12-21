@@ -302,25 +302,27 @@ func TestProxyAnswerRefused(t *testing.T) {
 		"expiry offset": func(a *proxyAnswer) {
 			a.expires = `"` + time.Now().Add(time.Minute).Format("2006-01-02T15:04:05.000-07:00") + `"`
 		},
-		"expiry number":  func(a *proxyAnswer) { a.expires = `123` },
-		"expiry too far": func(a *proxyAnswer) { a.expires = expIn(21 * time.Minute) },
-		"no prefix":      func(a *proxyAnswer) { a.prefix = "" },
-		"item twice":     func(a *proxyAnswer) { a.extra = `"item_id":"` + itemID + `"` },
-		"field twice":    func(a *proxyAnswer) { a.extra = `"field_id":"pw"` },
-		"host twice":     func(a *proxyAnswer) { a.extra = `"host":"` + proxyHost + `"` },
-		"expiry twice":   func(a *proxyAnswer) { a.extra = `"expires_at":` + expIn(time.Minute) },
-		"VALUE":          func(a *proxyAnswer) { a.value, a.extra = "", `"VALUE":"`+secret+`"` },
-		"Header":         func(a *proxyAnswer) { a.header, a.extra = "", `"Header":"Authorization"` },
-		"unknown member": func(a *proxyAnswer) { a.extra = `"note":"x"` },
-		"host number":    func(a *proxyAnswer) { a.host = `443` },
-		"item null":      func(a *proxyAnswer) { a.item = `null` },
-		"value DEL":      func(a *proxyAnswer) { a.value = `"` + secret + `\u007f"` },
-		"value 0x1f":     func(a *proxyAnswer) { a.value = `"` + secret + `\u001f"` },
-		"value TAB":      func(a *proxyAnswer) { a.value = `"` + secret + `\t"` },
-		"prefix DEL":     func(a *proxyAnswer) { a.prefix = `"Bearer\u007f"` },
-		"prefix 0x1f":    func(a *proxyAnswer) { a.prefix = `"Bearer\u001f"` },
-		"prefix TAB":     func(a *proxyAnswer) { a.prefix = `"Bearer\t"` },
-		"not an object":  func(a *proxyAnswer) { *a = proxyAnswer{extra: "x"} },
+		"expiry number":            func(a *proxyAnswer) { a.expires = `123` },
+		"expiry too far":           func(a *proxyAnswer) { a.expires = expIn(21 * time.Minute) },
+		"no prefix":                func(a *proxyAnswer) { a.prefix = "" },
+		"item twice":               func(a *proxyAnswer) { a.extra = `"item_id":"` + itemID + `"` },
+		"field twice":              func(a *proxyAnswer) { a.extra = `"field_id":"pw"` },
+		"host twice":               func(a *proxyAnswer) { a.extra = `"host":"` + proxyHost + `"` },
+		"expiry twice":             func(a *proxyAnswer) { a.extra = `"expires_at":` + expIn(time.Minute) },
+		"VALUE":                    func(a *proxyAnswer) { a.extra = `"VALUE":"` + secret + `"` },
+		"value null":               func(a *proxyAnswer) { a.value = `null` },
+		"withheld false, no value": func(a *proxyAnswer) { a.value, a.extra = "", `"withheld":false` },
+		"Header":                   func(a *proxyAnswer) { a.header, a.extra = "", `"Header":"Authorization"` },
+		"unknown member":           func(a *proxyAnswer) { a.extra = `"note":"x"` },
+		"host number":              func(a *proxyAnswer) { a.host = `443` },
+		"item null":                func(a *proxyAnswer) { a.item = `null` },
+		"value DEL":                func(a *proxyAnswer) { a.value = `"` + secret + `\u007f"` },
+		"value 0x1f":               func(a *proxyAnswer) { a.value = `"` + secret + `\u001f"` },
+		"value TAB":                func(a *proxyAnswer) { a.value = `"` + secret + `\t"` },
+		"prefix DEL":               func(a *proxyAnswer) { a.prefix = `"Bearer\u007f"` },
+		"prefix 0x1f":              func(a *proxyAnswer) { a.prefix = `"Bearer\u001f"` },
+		"prefix TAB":               func(a *proxyAnswer) { a.prefix = `"Bearer\t"` },
+		"not an object":            func(a *proxyAnswer) { *a = proxyAnswer{extra: "x"} },
 	}
 	// Every refused header name (§10.11's list, written out here, not
 	// taken from the code), in another case.
@@ -393,15 +395,28 @@ func TestProxyAnswerRefused(t *testing.T) {
 	}
 }
 
-// TestProxyWithheldAskedAgain: an answer without `value` (the vault's
-// cached copy, marked withheld or not: §8.2's backstop) is asked again
-// once; the value comes from that one.
+// TestProxyWithheldAskedAgain: the vault's cached copy (§8.2's
+// backstop; VAULT-MESSAGING §10.11's order) is asked again once, and the
+// value comes from that one: an answer with "withheld": true, whatever
+// else it carries (a value, an unknown member), and one with no
+// "withheld" and no member spelled `value` (whatever else it carries: a
+// case variant of it, an unknown member, a member missing).
 func TestProxyWithheldAskedAgain(t *testing.T) {
-	for _, extra := range []string{`"withheld":true`, ""} {
+	for name, mod := range map[string]func(a *proxyAnswer){
+		"withheld":             func(a *proxyAnswer) { a.value, a.extra = "", `"withheld":true` },
+		"withheld, value":      func(a *proxyAnswer) { a.extra = `"withheld":true` },
+		"withheld, unknown":    func(a *proxyAnswer) { a.extra = `"withheld":true,"note":"x"` },
+		"no value":             func(a *proxyAnswer) { a.value = "" },
+		"no value, VALUE":      func(a *proxyAnswer) { a.value, a.extra = "", `"VALUE":"`+secret+`"` },
+		"no value, unknown":    func(a *proxyAnswer) { a.value, a.extra = "", `"note":"x"` },
+		"no value, no prefix":  func(a *proxyAnswer) { a.value, a.prefix = "", "" },
+		"no value, item twice": func(a *proxyAnswer) { a.value, a.extra = "", `"item_id":"`+itemID+`"` },
+	} {
+		extra := name
 		e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
 			if n == 1 {
 				a := goodProxy()
-				a.value, a.extra = "", extra
+				mod(&a)
 				return ok(a.body()), nil
 			}
 			return ok(goodProxy().body()), nil
@@ -418,16 +433,29 @@ func TestProxyWithheldAskedAgain(t *testing.T) {
 }
 
 // TestProxyExpiredOnArrival: an answer whose expires_at has passed when
-// it arrives (a delayed grant) opens nothing: within the call, and
-// through Late after a referral, it is proxy_not_opened with
-// TextProxyExpired, and nothing of the value, header or prefix is
-// decoded.
+// it arrives (a delayed grant), and one both expired and malformed,
+// open nothing: within the call, and through Late after a referral, it is
+// exactly ErrProtocol (AGENT-PLAN §4.9 "The end"), and nothing of the
+// value, header or prefix is decoded.
 func TestProxyExpiredOnArrival(t *testing.T) {
 	expired := goodProxy()
 	expired.expires = expIn(-time.Second)
 	isExpired := func(err error) bool {
 		var re *Error
-		return errors.As(err, &re) && re.Code == "proxy_not_opened" && re.Text == TextProxyExpired
+		return errors.As(err, &re) && re == ErrProtocol
+	}
+	for _, mod := range []func(a *proxyAnswer){
+		func(a *proxyAnswer) { a.header = `"Bad Name"` },
+		func(a *proxyAnswer) { a.value = `"` + secret + `\u0000"` },
+		func(a *proxyAnswer) { a.expires = expIn(0) },
+	} {
+		a := goodProxy()
+		a.expires = expIn(-time.Second)
+		mod(&a)
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(a.body()), nil }, nil)
+		if out, err := e.c.Proxy(context.Background(), proxyReq()); out != nil || !isExpired(err) {
+			t.Errorf("expired and %s: %+v, %v", a.body(), out, err)
+		}
 	}
 	bufs := captureBufs(t)
 	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(expired.body()), nil }, nil)
@@ -738,6 +766,7 @@ func TestWithheldExactName(t *testing.T) {
 		"case variant": `"Withheld":true`,
 		"twice":        `"withheld":true,"withheld":true`,
 		"false":        `"withheld":false`,
+		"null":         `"withheld":null`,
 		"string":       `"withheld":"true"`,
 	} {
 		a := goodProxy()

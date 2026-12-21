@@ -1188,8 +1188,17 @@ func (c *Client) answer(e *entry, resp *vaultconn.Response, mayAskAgain bool) bo
 			c.finish(e, nil, perr)
 			return false
 		case errors.Is(err, errProxyExpired):
-			c.log.Warn("agent.request: a proxy's time had run out when its answer arrived", "op", e.op, "id", e.id)
-			c.finish(e, nil, ErrProxyExpired)
+			// An answer whose expires_at is at or before this computer's
+			// time of day opens no proxy and is protocol_error (AGENT-PLAN
+			// §4.9 "The end"), its clock text when the clock is suspect,
+			// as for one too far ahead.
+			suspect := c.conn.ClockSuspect()
+			c.log.Warn("agent.request: a proxy's time had run out when its answer arrived", "op", e.op, "id", e.id, "clock_suspect", suspect)
+			perr := ErrProtocol
+			if suspect {
+				perr = &Error{Code: ErrProtocol.Code, Text: ErrClockWrong.Text}
+			}
+			c.finish(e, nil, perr)
 			return false
 		case err != nil:
 			c.log.Warn("agent.request answer not readable", "op", e.op, "id", e.id)
