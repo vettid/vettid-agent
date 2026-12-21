@@ -641,9 +641,17 @@ func (p *Proxy) respondBody(ctx context.Context, w http.ResponseWriter, resp *ht
 			flusher.Flush()
 		}
 	}
-	if piece := s.feed(first); len(piece) > 0 {
-		pass(piece)
+	feed := func(b []byte) {
+		piece, err := s.feed(b)
+		if err != nil {
+			p.log.Warn("proxy: a streamed answer was cut off", "reason", err.Error())
+			panic(http.ErrAbortHandler)
+		}
+		if len(piece) > 0 {
+			pass(piece)
+		}
 	}
+	feed(first)
 	for err == nil {
 		var n int
 		n, err = resp.Body.Read(buf)
@@ -653,9 +661,7 @@ func (p *Proxy) respondBody(ctx context.Context, w http.ResponseWriter, resp *ht
 			panic(http.ErrAbortHandler)
 		}
 		if n > 0 {
-			if piece := s.feed(buf[:n]); len(piece) > 0 {
-				pass(piece)
-			}
+			feed(buf[:n])
 		}
 	}
 	if err != io.EOF {

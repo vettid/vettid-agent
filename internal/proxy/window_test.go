@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -164,19 +167,28 @@ func TestHeaderNameFolded(t *testing.T) {
 }
 
 // TestTargetCharacters: a target with a character RFC 3986 does not
-// allow in a path or query is 400 (request_refused, or net/http's own
-// 400 for what it refuses first: a bad escape, a control byte) and
-// reaches nothing; the ones it allows pass as written.
+// allow in a path or query is 400 request_refused and reaches nothing;
+// one net/http refuses first (a space or a control in the path or the
+// query, a bad escape in the path) gets its plain 400, with no code. The
+// ones allowed pass as written.
 func TestTargetCharacters(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	p := openFor(t, u, binding(secret))
+	send := func(target string) (*http.Response, []byte) {
+		return raw(t, p, "GET "+token(p)+target+" HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")
+	}
 	for _, target := range []string{"a{b", "a}b", "a|b", "a^b", "a`b", "a\"b", "a<b", "a>b", "a" + string(rune(0xe9)) + "b",
-		"a%zz", "a%4", "a%", "a" + string([]byte{0x7f}) + "b", "a\\b", "a[b", "a]b", "a[]?x=1", "a?x={1}", "a?x=1|2",
-		"a?x=" + string(rune(0xe9)), "a?x=\"y\"", "a?x=^", "a?x=\\", "a?x=<", "a?x=>", "a?x=`", "a?x=" + string([]byte{0x7f}),
+		"a\\b", "a[b", "a]b", "a[]?x=1", "a?x={1}", "a?x=1|2",
+		"a?x=" + string(rune(0xe9)), "a?x=\"y\"", "a?x=^", "a?x=\\", "a?x=<", "a?x=>", "a?x=`", "a?x=%zz",
 		// An encoded "?" opens no query.
 		"a%3Fb[", "a%3f]"} {
-		resp, body := raw(t, p, "GET "+token(p)+target+" HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")
-		if resp.StatusCode != 400 || string(body) != `{"code":"request_refused"}` && !strings.HasPrefix(string(body), "400 Bad Request") {
+		if resp, body := send(target); resp.StatusCode != 400 || string(body) != `{"code":"request_refused"}` {
+			t.Errorf("%q: %d %q", target, resp.StatusCode, body)
+		}
+	}
+	for _, target := range []string{"a b", "a?x=1 2", "a\tb", "a?x=\t", "a\x01b", "a?x=\x01", "a\x7fb", "a?x=\x7f",
+		"a%zz", "a%4", "a%"} {
+		if resp, body := send(target); resp.StatusCode != 400 || !strings.HasPrefix(string(body), "400 Bad Request") {
 			t.Errorf("%q: %d %q", target, resp.StatusCode, body)
 		}
 	}
@@ -189,6 +201,137 @@ func TestTargetCharacters(t *testing.T) {
 	}
 	if g := u.requests(); len(g) != 1 || g[0].uri != "/"+ok {
 		t.Errorf("%v", g)
+	}
+}
+
+// TestPlainTarget: plainTarget itself, for what net/http lets through to
+// it and what it refuses first: in the path and in the query, every
+// control, DEL, a space, a byte past ASCII and each character RFC 3986
+// does not allow are refused; what it allows passes.
+func TestPlainTarget(t *testing.T) {
+	var bad []string
+	for c := 0; c < 0x20; c++ {
+		bad = append(bad, string(rune(c)))
+	}
+	bad = append(bad, "\x7f", " ", "\x80", "\xff", "{", "}", "|", "^", "`", "\"", "<", ">", "\\", "#", "%", "%4", "%zz", "%g0")
+	for _, b := range bad {
+		for _, target := range []string{"/t/a" + b + "z", "/t/a?x=" + b} {
+			if plainTarget(target) {
+				t.Errorf("%q passed", target)
+			}
+		}
+	}
+	for _, target := range []string{"/t/a[b", "/t/a]b", "/t/a%3Fb[", "/t/a%3f]"} {
+		if plainTarget(target) {
+			t.Errorf("%q passed", target)
+		}
+	}
+	for _, target := range []string{"/t/a-._~!$&'()*+,;=:@/b", "/t/a?x=[]&y[z]=1&w=?/:@", "/t/%2F%2f?q=%41", "/t/", "/t/a??"} {
+		if !plainTarget(target) {
+			t.Errorf("%q refused", target)
+		}
+	}
+}
+
+// overlapBodies are the bodies of chained, overlapping forms the
+// overlap cases use: for the field "Bearer <value>", its unpadded base64
+// B (starting and ending with "Q") then B less its first byte; hex copies
+// of a value whose hex starts and ends with "5", overlapping by a digit;
+// the JSON form of a value starting and ending with a backslash, chained;
+// and a value that repeats itself, back to back.
+func overlapBodies(t *testing.T) []struct{ prefix, value, body string } {
+	t.Helper()
+	var cases []struct{ prefix, value, body string }
+	for _, v := range []string{"abcdeqwP", "k3yValuead"} {
+		b := base64.RawStdEncoding.EncodeToString([]byte(prefix + v))
+		if b[0] != 'Q' || b[len(b)-1] != 'Q' {
+			t.Fatalf("B is %q", b)
+		}
+		cases = append(cases, struct{ prefix, value, body string }{prefix, v, b + b[1:]})
+	}
+	h := hex.EncodeToString([]byte("Zk3yU"))
+	cases = append(cases, struct{ prefix, value, body string }{"", "Zk3yU", h + h[1:] + h[1:]})
+	j, _ := json.Marshal(`\ntok9X\`)
+	js := strings.Trim(string(j), `"`)
+	cases = append(cases, struct{ prefix, value, body string }{"", `\ntok9X\`, js + js[1:] + js[1:]})
+	cases = append(cases, struct{ prefix, value, body string }{"", "abcabcabcabc", strings.Repeat("abcabcabcabc", 3)})
+	return cases
+}
+
+// TestStreamOverlapExact: for each overlap case, a first read ending at
+// every byte and the rest in one piece give exactly what redacting the
+// whole body gives (one mark for the run): a later occurrence that
+// overlaps one already found never passes in part.
+func TestStreamOverlapExact(t *testing.T) {
+	for _, c := range overlapBodies(t) {
+		r := newRedactor([]byte(c.prefix), []byte(c.value))
+		want := string(r.all([]byte(c.body)))
+		if strings.Count(want, "[REDACTED]") != 1 {
+			t.Fatalf("%q: the whole body gives %q", c.body, want)
+		}
+		for first := 1; first < len(c.body); first++ {
+			s := newStream(r, len(c.body))
+			a, err1 := s.feed([]byte(c.body[:first]))
+			b, err2 := s.feed([]byte(c.body[first:]))
+			got := string(a) + string(b) + string(s.end())
+			if err1 != nil || err2 != nil || got != want {
+				t.Errorf("%q, first read %d: %q (%v %v), want %q", c.body, first, got, err1, err2, want)
+			}
+		}
+		r.clear()
+	}
+}
+
+// TestOverlapEndToEnd: a host that writes the first part of an overlap
+// case, flushes and pauses, then writes the rest: the agent gets exactly
+// what redacting the whole body gives.
+func TestOverlapEndToEnd(t *testing.T) {
+	for _, c := range overlapBodies(t) {
+		var mu sync.Mutex
+		first := 0
+		u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			n := first
+			mu.Unlock()
+			_, _ = io.WriteString(w, c.body[:n])
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+			_, _ = io.WriteString(w, c.body[n:])
+		})
+		b := binding(c.value)
+		b.Prefix = []byte(c.prefix)
+		p := openFor(t, u, b)
+		r := newRedactor([]byte(c.prefix), []byte(c.value))
+		want := string(r.all([]byte(c.body)))
+		r.clear()
+		for n := 5; n < len(c.body); n += 3 {
+			mu.Lock()
+			first = n
+			mu.Unlock()
+			if resp, got := get(t, p, "x"); resp.StatusCode != 200 || got != want {
+				t.Errorf("%q, first part %d: %d %q, want %q", c.body, n, resp.StatusCode, got, want)
+			}
+		}
+	}
+}
+
+// TestRunTooLongCut: an answer with a run of overlapping occurrences too
+// long to hold is cut, and none of the run is sent.
+func TestRunTooLongCut(t *testing.T) {
+	runRoom = 1024
+	t.Cleanup(func() { runRoom = 64 << 10 })
+	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "start "+strings.Repeat("a", 200<<10))
+	})
+	p := openFor(t, u, binding("aaaa"))
+	resp, err := client.Get(p.BaseURL() + "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err == nil || strings.Contains(string(got), "aaaa") {
+		t.Errorf("%v, got %d bytes", err, len(got))
 	}
 }
 

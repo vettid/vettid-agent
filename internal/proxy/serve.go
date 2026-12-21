@@ -30,7 +30,8 @@ var (
 	refuseUnusual   = &refusal{status: http.StatusBadRequest, code: "request_refused"}
 	refuseTooLarge  = &refusal{status: http.StatusRequestEntityTooLarge, code: "request_too_large"}
 	// refuseVersion is net/http's 505 for a version it does not speak,
-	// given here to HTTP/1.2 and later, which net/http takes as 1.1.
+	// given here to HTTP/1.2 to HTTP/1.9, which net/http takes as 1.1 (it
+	// refuses a two-digit minor itself).
 	refuseVersion = &refusal{status: http.StatusHTTPVersionNotSupported}
 )
 
@@ -94,9 +95,8 @@ func (p *Proxy) checkSender(r *http.Request) *refusal {
 // framing (400), what net/http passes but this proxy does not send on: a
 // target with a character RFC 3986 does not allow (plainTarget; a
 // fragment among them; "[" and "]" pass in the query only); declared
-// trailers (a Trailer
-// header, whether net/http left it among the headers or moved it to the
-// request's trailers); and, as backstops for what net/http refuses or
+// trailers (a Trailer header, whether net/http left it among the headers
+// or moved it to the request's trailers); and, as backstops for what net/http refuses or
 // merges today, Content-Length given more than once and a
 // Transfer-Encoding other than chunked alone (trailers sent without being
 // declared are refused once the body has been read: send). Then by its
