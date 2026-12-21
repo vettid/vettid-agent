@@ -471,13 +471,36 @@ func TestSuspendResumeByNumber(t *testing.T) {
 	g1 := grant(t, now, spec{id: gid(1)})
 	e.listingN(t, 80, false, g1)
 	mustPresent(t, e, gid(1))
+	before := e.m.WhenSuspended()
+	if isClosed(before) {
+		t.Fatal("WhenSuspended closed before any suspension")
+	}
 	e.updateN(t, 81, true, grant(t, now, spec{id: gid(1), noStatus: true}))
 	refused(t, e, gid(1), ErrSuspended)
+	if !isClosed(before) || !isClosed(e.m.WhenSuspended()) {
+		t.Error("WhenSuspended not closed by a set that suspends")
+	}
 	e.ownLate(t, 80, false, g1)
 	e.updateN(t, 80, false, g1)
 	refused(t, e, gid(1), ErrSuspended)
+	if !isClosed(e.m.WhenSuspended()) {
+		t.Error("WhenSuspended open while still suspended")
+	}
 	e.updateN(t, 82, false, g1) // resumed
 	mustPresent(t, e, gid(1))
+	if isClosed(e.m.WhenSuspended()) {
+		t.Error("WhenSuspended still closed once resumed")
+	}
+}
+
+// isClosed reports whether ch is closed.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // TestVersionNeverDecreases: a higher set carrying a grant in a lower

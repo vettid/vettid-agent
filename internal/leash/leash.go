@@ -179,8 +179,11 @@ type Manager struct {
 	// changed, or when this process's own list last found them unchanged.
 	grants    []*Grant
 	suspended bool
-	asOf      time.Time
-	saved     bool // grants, suspended, asOf and seq hold something to save
+	// suspendedCh is closed while suspended is true, and replaced by an
+	// open one when it turns false (WhenSuspended; syncSuspendedLocked).
+	suspendedCh chan struct{}
+	asOf        time.Time
+	saved       bool // grants, suspended, asOf and seq hold something to save
 	// seq is the grant_seq of the grants held (saved with them); 0: not
 	// known (none applied yet, or a state saved before numbers were
 	// kept). While it is 0, floor is the highest number of a set applied
@@ -244,7 +247,7 @@ func New(o Options) *Manager {
 	}
 	m := &Manager{o: o, now: o.Now, log: o.Log, wake: make(chan struct{}, 1), lists: map[string]uint64{},
 		statements: map[string]*statement{}, fetched: map[string]time.Time{}, refreshed: map[string]time.Time{},
-		wanted: map[string]time.Time{}, fails: map[string]int{}, dead: map[string]bool{}}
+		wanted: map[string]time.Time{}, fails: map[string]int{}, dead: map[string]bool{}, suspendedCh: make(chan struct{})}
 	if m.log == nil {
 		m.log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
@@ -271,6 +274,7 @@ func (m *Manager) Bind(conn Conn) error {
 			m.log.Warn("saved grants ignored", "err", err)
 		} else {
 			m.grants, m.suspended, m.asOf, m.seq, m.saved = m.forMe(s.grants), s.suspended, s.asOf, s.seq, true
+			m.syncSuspendedLocked()
 		}
 	}
 	return nil
@@ -422,6 +426,9 @@ func parseSeq(raw json.RawMessage) uint64 {
 // suspension answered forbidden) holds whatever the number, until the
 // answer to a list sent after it was learned.
 func (m *Manager) applySet(body json.RawMessage, src source) {
+	// Whatever path the set takes (narrow and clearMarks included), the
+	// channel follows the flag once it is applied.
+	defer m.syncSuspendedLocked()
 	now := m.now()
 	own := src != fromEvent
 	var set grantSet
@@ -730,6 +737,31 @@ func (m *Manager) Suspended() bool {
 	return m.suspended
 }
 
+// WhenSuspended returns a channel that is closed while the agent is
+// suspended: at once if it is now, else when the vault suspends it. Once
+// it is no longer suspended, a later call returns a new channel. Proxies
+// close on it (AGENT-PLAN §4.9 "The end").
+func (m *Manager) WhenSuspended() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.suspendedCh
+}
+
+// syncSuspendedLocked makes suspendedCh follow suspended; m.mu is held.
+// Every write of suspended is followed by it (Bind, applySet, refresh).
+func (m *Manager) syncSuspendedLocked() {
+	select {
+	case <-m.suspendedCh:
+		if !m.suspended {
+			m.suspendedCh = make(chan struct{})
+		}
+	default:
+		if m.suspended {
+			close(m.suspendedCh)
+		}
+	}
+}
+
 // activeAt reports whether a is a session usable at now.
 func activeAt(a pairing.Access, now time.Time) bool {
 	return a.State == pairing.AccessActive && (a.ExpiresAt.IsZero() || now.Before(a.ExpiresAt))
@@ -921,6 +953,7 @@ func (m *Manager) refresh(ctx context.Context, id string) error {
 			// Suspended (§10.11): nothing is presented until a list sent
 			// after this says otherwise.
 			m.suspended, m.forbidden, m.saved = true, true, true
+			m.syncSuspendedLocked()
 			m.statements = map[string]*statement{}
 			m.gen++
 			m.needList = true
