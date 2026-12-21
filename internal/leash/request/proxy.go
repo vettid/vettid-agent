@@ -160,6 +160,10 @@ func asciiFold(b []byte, lower string) bool {
 	return true
 }
 
+// ValidProxyHeader reports whether h is a binding's header name (the
+// local proxy checks it again when it opens).
+func ValidProxyHeader(h []byte) bool { return validProxyHeader(h) }
+
 // validProxyHeader reports whether h is a binding's header name: an HTTP
 // token of 1 to MaxProxyHeader characters, not one of
 // refusedProxyHeaders.

@@ -276,6 +276,13 @@ func TestOpenRefuses(t *testing.T) {
 		"prefix LF":       func(b *Binding) { b.Prefix = []byte("B\n") },
 		"value non-ASCII": func(b *Binding) { b.Value = []byte("é") },
 		"expired":         func(b *Binding) { b.ExpiresAt = time.Now().Add(-time.Second) },
+		"Accept-Encoding": func(b *Binding) { b.Header = []byte("accept-encoding") },
+		"Expect":          func(b *Binding) { b.Header = []byte("Expect") },
+		"Origin":          func(b *Binding) { b.Header = []byte("Origin") },
+		"Proxy-*":         func(b *Binding) { b.Header = []byte("proxy-x") },
+		"Cookie":          func(b *Binding) { b.Header = []byte("Cookie") },
+		"Content-Length":  func(b *Binding) { b.Header = []byte("Content-Length") },
+		"too long":        func(b *Binding) { b.Header = []byte(strings.Repeat("a", 65)) },
 	} {
 		b := binding(secret)
 		mod(&b)
@@ -352,7 +359,8 @@ func TestRequestTimeout(t *testing.T) {
 func TestRequestBodyLimit(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	p := openFor(t, u, binding(secret))
-	for _, n := range []int{MaxRequestBody, MaxRequestBody + 1} {
+	const limit = 16 << 20
+	for _, n := range []int{limit, limit + 1} {
 		req, _ := http.NewRequest("POST", p.BaseURL()+"up", io.NopCloser(bytes.NewReader(make([]byte, n))))
 		req.ContentLength = -1 // chunked
 		resp, err := client.Do(req)
@@ -362,7 +370,7 @@ func TestRequestBodyLimit(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		want := 200
-		if n > MaxRequestBody {
+		if n > limit {
 			want = 413
 		}
 		if resp.StatusCode != want {
@@ -384,9 +392,10 @@ func TestNoProxyVariables(t *testing.T) {
 	}
 }
 
-// TestTLSVersion: a host that offers nothing past TLS 1.1 is not used.
+// TestTLSVersion: a host that offers TLS 1.0 and 1.1 only is not used.
 func TestTLSVersion(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
+	u.srv.TLS.MinVersion = 0x0301 // TLS 1.0
 	u.srv.TLS.MaxVersion = 0x0302 // TLS 1.1
 	p := openFor(t, u, binding(secret))
 	resp, _ := raw(t, p, "GET "+token(p)+"x HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")

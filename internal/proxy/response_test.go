@@ -44,7 +44,7 @@ func TestRedirects(t *testing.T) {
 		"../up":                              base + "/up",
 		"https://api.example.com/p":          base + "/p",
 		"https://API.Example.COM./p?q":       base + "/p?q",
-		"https://api.example.com:443/p#frag": base + "/p#frag",
+		"https://api.example.com:443/p#frag": base + "/p",
 		"//api.example.com/p":                base + "/p",
 		"https://api.example.com":            base + "/",
 	}
@@ -66,14 +66,24 @@ func TestRedirects(t *testing.T) {
 			t.Errorf("%q: %d %q %q", l, resp.StatusCode, body, resp.Header.Get("Location"))
 		}
 	}
-	// A Location on any answer, not only a 3xx, is judged the same way.
+	// On an answer that is not a redirect, a Location for another host
+	// (or two) is dropped, not a 502 (the action may be done); one on the
+	// same host is rewritten.
+	var loc2 []string
 	u2 := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", "https://evil.example/created")
+		w.Header()["Location"] = loc2
 		w.WriteHeader(201)
 	})
 	p2 := openFor(t, u2, binding(secret))
-	if resp, body := get(t, p2, "x"); resp.StatusCode != 502 || body != `{"code":"redirect_refused"}` {
-		t.Errorf("201 with another host: %d %s", resp.StatusCode, body)
+	for _, l := range [][]string{{"https://evil.example/created"}, {"/a", "/b"}} {
+		loc2 = l
+		if resp, _ := get(t, p2, "x"); resp.StatusCode != 201 || resp.Header.Get("Location") != "" {
+			t.Errorf("201 with %q: %d %q", l, resp.StatusCode, resp.Header.Get("Location"))
+		}
+	}
+	loc2 = []string{"/created/1"}
+	if resp, _ := get(t, p2, "x"); resp.StatusCode != 201 || resp.Header.Get("Location") != strings.TrimSuffix(p2.BaseURL(), "/")+"/created/1" {
+		t.Errorf("201 on the same host: %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 }
 
@@ -81,10 +91,10 @@ func TestRedirects(t *testing.T) {
 // same host.
 func TestRedirectPort(t *testing.T) {
 	p := &Proxy{hostName: "api.example.com", hostPort: "8443", hostHdr: "api.example.com:8443", base: "http://127.0.0.1:1/T/"}
-	if s, ok := p.rewriteLocation("https://api.example.com:8443/a", "/x"); !ok || s != "http://127.0.0.1:1/T/a" {
+	if s, ok := p.rewriteLocation("https://api.example.com:8443/a", "/x"); !ok || s != "/a" {
 		t.Errorf("same port: %q %v", s, ok)
 	}
-	if s, ok := p.rewriteLocation("/a", "/x"); !ok || s != "http://127.0.0.1:1/T/a" {
+	if s, ok := p.rewriteLocation("/a", "/x"); !ok || s != "/a" {
 		t.Errorf("relative: %q %v", s, ok)
 	}
 	for _, l := range []string{"https://api.example.com/a", "https://api.example.com:443/a"} {
@@ -359,7 +369,7 @@ func TestHeadAndNoBody(t *testing.T) {
 	})
 	p := openFor(t, u, binding(secret))
 	resp, err := client.Head(p.BaseURL() + "x")
-	if err != nil || resp.StatusCode != 200 {
+	if err != nil || resp.StatusCode != 200 || resp.ContentLength != 4 {
 		t.Fatalf("HEAD: %v %v", resp, err)
 	}
 	resp.Body.Close()

@@ -68,3 +68,33 @@ func TestRedactorTexts(t *testing.T) {
 		t.Error("clear left sets")
 	}
 }
+
+// TestStreamBackstop: past holdLimit, with occurrences chained so no cut
+// is safe, the stream still passes on no complete form of the value.
+func TestStreamBackstop(t *testing.T) {
+	holdLimit = 16
+	t.Cleanup(func() { holdLimit = 1 << 20 })
+	rng := rand.New(rand.NewPCG(3, 4))
+	for _, value := range []string{"abcab", "aa", "aba", "xyx"} {
+		r := newRedactor(nil, []byte(value))
+		for range 300 {
+			var body []byte
+			for range 4 + rng.IntN(40) {
+				body = append(body, value[rng.IntN(len(value))])
+			}
+			body = append(body, value...)
+			s := &stream{r: r}
+			var got []byte
+			for rest := body; len(rest) > 0; {
+				n := 1 + rng.IntN(min(len(rest), 5))
+				got = append(got, s.feed(rest[:n])...)
+				rest = rest[n:]
+			}
+			got = append(got, s.end()...)
+			if bytes.Contains(got, []byte(value)) {
+				t.Fatalf("value %q, body %q: the stream gave %q", value, body, got)
+			}
+		}
+		r.clear()
+	}
+}

@@ -3,18 +3,20 @@ package proxy
 import (
 	"net/http"
 	"strings"
+	"time"
 )
 
-// allowedMethods are the methods passed on (chosen; not in the spec):
-// those an HTTP API uses. CONNECT, TRACE, a lower-case or unknown method,
-// and the HTTP/2 preface's PRI are refused (405).
+// allowedMethods are the methods passed on (§4.9 "The listener"): those
+// an HTTP API uses. CONNECT, TRACE (a full echo by design), a lower-case
+// or unknown method, and the HTTP/2 preface's PRI are refused (405).
 var allowedMethods = map[string]bool{
 	http.MethodGet: true, http.MethodHead: true, http.MethodPost: true, http.MethodPut: true,
 	http.MethodPatch: true, http.MethodDelete: true, http.MethodOptions: true,
 }
 
-// refusal is why a request is not passed on: its status, and for 400
-// and 413 a fixed code in a JSON body. 403 has no detail (§4.9).
+// refusal is why a request is not passed on: its status, and for most a
+// fixed code in a JSON body. 403 and 405 have no detail (§4.9 "The
+// proxy's own answers").
 type refusal struct {
 	status int
 	code   string
@@ -25,33 +27,31 @@ var (
 	refuseMethod    = &refusal{status: http.StatusMethodNotAllowed}
 	refuseUnusual   = &refusal{status: http.StatusBadRequest, code: "request_refused"}
 	refuseTooLarge  = &refusal{status: http.StatusRequestEntityTooLarge, code: "request_too_large"}
+	refuseSlow      = &refusal{status: http.StatusRequestTimeout, code: "request_timeout"}
 )
 
-// check decides whether r may be passed on, in this order:
-//
-//   - its form (405): a method outside allowedMethods (CONNECT and PRI
-//     among them); a target that is not origin-form (absolute-form,
-//     asterisk-form, authority-form); an Upgrade header, or Connection
-//     naming upgrade (a protocol upgrade);
-//   - who sent it (403, no detail): Host other than exactly
-//     127.0.0.1:<port>; any Origin header, or a browser's Sec-Fetch-*
-//     header (a web page, DNS rebinding included); a target that does
-//     not start with /<token>/;
-//   - its framing (400, request_refused), what net/http passes but this
-//     proxy does not frame again: declared trailers; and, as backstops
-//     for what net/http refuses or merges today, Content-Length given
-//     more than once and a Transfer-Encoding other than chunked alone;
-//   - its size (413, request_too_large): a Content-Length over
-//     MaxRequestBody.
+// The order of checks is §4.9's: form (405), sender (403), expiry (503
+// proxy_closed), requests in flight (503 proxy_busy), header names and
+// framing (400), size (413), then forwarding. checkSender makes the first
+// two, enter the next two, checkRequest the last two.
 //
 // Duplicate Host headers, differing Content-Lengths, invalid header
 // names and values with CR, LF or NUL never get here: net/http refuses
 // them (400). An obs-fold, Transfer-Encoding with Content-Length, bare LF
 // line ends, chunk extensions and two equal Content-Lengths are
 // normalized by net/http before here (a folded value joined with a
-// space; Content-Length dropped for chunked; the equal ones merged), and the request sent on is framed afresh from what it
-// parsed, so none of them reaches the host as sent (the tests pin each).
-func (p *Proxy) check(r *http.Request) *refusal {
+// space; Content-Length dropped for chunked; the equal ones merged), and
+// the request sent on is framed afresh from what it parsed, so none of
+// them reaches the host as sent (the tests pin each).
+
+// checkSender refuses a request by its form (405): a method outside
+// allowedMethods; a target that is not origin-form (absolute-form,
+// asterisk-form, authority-form); an Upgrade header, or Connection naming
+// upgrade (a protocol upgrade). Then by who sent it (403, no detail): Host
+// other than exactly 127.0.0.1:<port>; any Origin header, or a browser's
+// Sec-Fetch-* header (a web page, DNS rebinding included); a target that
+// does not start with /<token>/.
+func (p *Proxy) checkSender(r *http.Request) *refusal {
 	if !allowedMethods[r.Method] || r.ProtoMajor != 1 || !strings.HasPrefix(r.RequestURI, "/") ||
 		r.URL.IsAbs() || r.URL.Host != "" {
 		return refuseMethod
@@ -73,6 +73,24 @@ func (p *Proxy) check(r *http.Request) *refusal {
 	if !p.tokenMatch(r.RequestURI) {
 		return refuseForbidden
 	}
+	return nil
+}
+
+// checkRequest refuses a request by its header names (400,
+// request_refused): every name the agent sent, before anything is
+// dropped, must be letters, digits and "-" only. Then by its framing
+// (400), what net/http passes but this proxy does not frame again:
+// declared trailers; and, as backstops for what net/http refuses or
+// merges today, Content-Length given more than once and a
+// Transfer-Encoding other than chunked alone (trailers sent without being
+// declared are refused once the body has been read: send). Then by its
+// size (413, request_too_large): a Content-Length over MaxRequestBody.
+func (p *Proxy) checkRequest(r *http.Request) *refusal {
+	for name := range r.Header {
+		if !plainName(name) {
+			return refuseUnusual
+		}
+	}
 	if len(r.Header["Content-Length"]) > 1 || r.Trailer != nil || len(r.Header["Trailer"]) > 0 ||
 		(r.TransferEncoding != nil && !(len(r.TransferEncoding) == 1 && r.TransferEncoding[0] == "chunked")) {
 		return refuseUnusual
@@ -81,6 +99,21 @@ func (p *Proxy) check(r *http.Request) *refusal {
 		return refuseTooLarge
 	}
 	return nil
+}
+
+// plainName reports whether a header name has only letters, digits and
+// "-" (§4.9 "Which request headers pass").
+func plainName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // headerHasToken reports whether any of the named header's values lists
@@ -96,24 +129,40 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-// ServeHTTP checks a request and passes it on.
 // served is called as each request the proxy took ends; tests set it to
 // see that Close waits for them.
 var served = func() {}
 
+// ServeHTTP checks a request and passes it on. One deadline runs from the
+// request's arrival to the last byte written back (RequestTimeout, or the
+// proxy's expiry if sooner), covering the agent's body, the host and the
+// answer: a stalled agent cannot hold a request in flight, so Close is
+// never kept waiting.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !p.enter() {
-		p.refuse(w, &refusal{status: http.StatusServiceUnavailable, code: "proxy_closed"})
+	deadline := time.Now().Add(requestTimeout)
+	if p.expires.Before(deadline) {
+		deadline = p.expires
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(deadline)
+	_ = rc.SetWriteDeadline(deadline)
+	if f := p.checkSender(r); f != nil {
+		p.log.Info("proxy: request refused", "status", f.status)
+		p.refuse(w, f)
 		return
 	}
-	defer p.inflight.Done()
+	if f := p.enter(); f != nil {
+		p.refuse(w, f)
+		return
+	}
+	defer p.leave()
 	defer served()
-	if f := p.check(r); f != nil {
+	if f := p.checkRequest(r); f != nil {
 		p.log.Info("proxy: request refused", "status", f.status, "code", f.code)
 		p.refuse(w, f)
 		return
 	}
-	p.forward(w, r)
+	p.forward(w, r, deadline)
 }
 
 // refuse answers a refusal: no detail for 403 and 405, a fixed code

@@ -49,12 +49,39 @@ func newRedactor(prefix, value []byte) *redactor {
 // a field value's surrounding whitespace is not part of it).
 func trimOWS(b []byte) []byte { return bytes.Trim(b, " \t") }
 
-// all redacts data whole.
+// all redacts data whole. Each set's pass makes a new buffer when it
+// replaces anything; the ones between passes still hold forms of the
+// longer texts, and are zeroed. The caller's data is its own to zero.
 func (r *redactor) all(data []byte) []byte {
+	out, _ := r.allMax(data, -1)
+	return out
+}
+
+// allMax is all, refused (redact.ErrTooLong) once the result would pass
+// limit bytes (a negative limit: none): a short value echoed often grows
+// the output.
+func (r *redactor) allMax(data []byte, limit int) ([]byte, error) {
+	cur := data
 	for _, s := range r.sets {
-		data, _ = s.Redact(data)
+		next, _, err := s.RedactMax(cur, limit)
+		if err != nil {
+			if !sameStart(cur, data) {
+				clear(cur)
+			}
+			return nil, err
+		}
+		if !sameStart(next, cur) && !sameStart(cur, data) {
+			clear(cur)
+		}
+		cur = next
 	}
-	return data
+	return cur, nil
+}
+
+// sameStart reports whether a and b are the same buffer (redaction
+// returns its input when it replaces nothing).
+func sameStart(a, b []byte) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
 }
 
 // tail is how many bytes at the end of data could start a form of any
@@ -76,48 +103,93 @@ func (r *redactor) clear() {
 }
 
 // holdLimit bounds what a stream holds back while no cut is safe
-// (below); past it the stream cuts as the redacted text allows.
-const holdLimit = 1 << 20
+// (below); past it the stream takes the backstop. A test lowers it.
+var holdLimit = 1 << 20
 
-// stream redacts a body read in pieces (§4.9: a sliding window), so
-// that what it passes on is exactly what redacting the whole body would
-// give. It holds the bytes not yet passed on, raw, and cuts them where
-// nothing can be in progress: before the longest end that could still
-// start a form of any text (so a form that is complete but could grow,
-// base64 without its padding, waits for the rest), and only where
-// redacting the two sides apart gives what redacting them together does
-// (so no complete occurrence is split). Before the cut it passes on the
-// redacted bytes, and keeps the rest raw for the next piece.
+// stream redacts a body read in pieces (§4.9: a sliding window). It
+// holds the bytes not yet passed on, raw, and cuts them where nothing
+// can be in progress: before the longest end that could still start a
+// form of any text (so a form that is complete but could grow, base64
+// without its padding, waits for the rest), and only where redacting the
+// two sides apart gives what redacting them together does (so no
+// complete occurrence is split). Before the cut it passes on the
+// redacted bytes, and keeps the rest raw for the next piece. Below
+// holdLimit, what it passes on is exactly what redacting the whole body
+// would give.
+//
+// Past holdLimit with no such cut (occurrences overlapping in a chain
+// that keeps growing, such as a long run of one byte for a value of
+// that byte repeated), the backstop redacts what it holds, passes on all
+// but the end that could still start a form, and keeps that end, now
+// redacted text, as the start of what it holds next. No complete form
+// passes, but the result can differ from the whole body's: a chain
+// redacted whole becomes several marks, and an occurrence that overlaps
+// one already replaced can pass in part (for the value "abcab", the
+// stream "abcabcab" can give a mark and then "cab").
 type stream struct {
 	r       *redactor
 	pending []byte
 }
 
-// feed takes the next piece and returns what may be passed on.
+// feed takes the next piece and returns what may be passed on, in a
+// buffer of its own (the caller zeroes it once written).
 func (s *stream) feed(p []byte) []byte {
 	s.pending = append(s.pending, p...)
 	cut := len(s.pending) - s.r.tail(s.pending)
 	if cut == 0 {
 		return nil
 	}
-	head := s.r.all(slices.Clone(s.pending[:cut]))
-	rest := s.r.all(slices.Clone(s.pending[cut:]))
-	if whole := s.r.all(slices.Clone(s.pending)); !bytes.Equal(whole, append(slices.Clone(head), rest...)) {
+	head := s.redacted(s.pending[:cut])
+	rest := s.redacted(s.pending[cut:])
+	whole := s.redacted(s.pending)
+	joined := append(slices.Clone(head), rest...)
+	same := bytes.Equal(whole, joined)
+	clear(joined)
+	clear(rest)
+	if !same {
+		clear(head)
 		if len(s.pending) < holdLimit {
+			clear(whole)
 			return nil // an occurrence crosses the cut: wait for more
 		}
-		// A pathological body: cut after redacting, as a backstop.
 		t := s.r.tail(whole)
-		s.pending = slices.Clone(whole[len(whole)-t:])
-		return whole[:len(whole)-t]
+		s.keep(whole[len(whole)-t:])
+		out := slices.Clone(whole[:len(whole)-t])
+		clear(whole)
+		return out
 	}
-	s.pending = slices.Clone(s.pending[cut:])
+	clear(whole)
+	s.keep(s.pending[cut:])
 	return head
+}
+
+// redacted is b redacted, in a buffer of its own.
+func (s *stream) redacted(b []byte) []byte {
+	c := slices.Clone(b)
+	out := s.r.all(c)
+	if !sameStart(out, c) {
+		clear(c)
+	}
+	return out
+}
+
+// keep makes b, a part of what is held or of a buffer about to be
+// zeroed, the whole of what is held, zeroing the old buffer.
+func (s *stream) keep(b []byte) {
+	next := slices.Clone(b)
+	clear(s.pending)
+	s.pending = next
 }
 
 // end returns the rest, redacted, once the body has ended.
 func (s *stream) end() []byte {
-	out := s.r.all(s.pending)
-	s.pending = nil
+	out := s.redacted(s.pending)
+	s.wipe()
 	return out
+}
+
+// wipe zeroes what is held.
+func (s *stream) wipe() {
+	clear(s.pending[:cap(s.pending)])
+	s.pending = nil
 }

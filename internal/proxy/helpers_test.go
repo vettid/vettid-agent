@@ -73,6 +73,7 @@ type seen struct {
 	method, uri, host string
 	header            http.Header
 	body              []byte
+	bodyErr           error // reading the body to its end
 	te                []string
 	cl                int64
 }
@@ -88,20 +89,30 @@ type upstream struct {
 
 func newUpstream(t *testing.T, h http.HandlerFunc, names ...string) *upstream {
 	t.Helper()
+	return newUpstreamWith(t, h, nil, names...)
+}
+
+// newUpstreamWith is newUpstream with setup run on the server before it
+// starts.
+func newUpstreamWith(t *testing.T, h http.HandlerFunc, setup func(*httptest.Server), names ...string) *upstream {
+	t.Helper()
 	if len(names) == 0 {
 		names = []string{boundHost}
 	}
 	u := &upstream{ca: newCA(t)}
 	u.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
 		u.mu.Lock()
-		u.got = append(u.got, seen{method: r.Method, uri: r.RequestURI, host: r.Host, header: r.Header.Clone(), body: b,
+		u.got = append(u.got, seen{method: r.Method, uri: r.RequestURI, host: r.Host, header: r.Header.Clone(), body: b, bodyErr: err,
 			te: r.TransferEncoding, cl: r.ContentLength})
 		u.mu.Unlock()
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		h(w, r)
 	}))
 	u.srv.TLS = &tls.Config{Certificates: []tls.Certificate{u.ca.leaf(t, names...)}}
+	if setup != nil {
+		setup(u.srv)
+	}
 	u.srv.StartTLS()
 	t.Cleanup(u.srv.Close)
 	return u

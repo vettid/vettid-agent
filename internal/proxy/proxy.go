@@ -12,6 +12,14 @@
 // sent on is framed by this package from what net/http parsed, so how
 // the agent framed its request (chunked or not, folded or not) never
 // reaches the host.
+//
+// The value is held in the Binding's three buffers, in the redaction
+// forms, and in the one buffer each request's head is written from; the
+// proxy zeroes all of them, and every raw buffer of a response it reads
+// into. Copies it cannot reach remain: the strings net/textproto makes of
+// a response's header fields (an echo of the value in a header of the
+// answer), the bufio buffer the answer is read through, the TLS
+// connection's record buffers, and the kernel's socket buffers.
 package proxy
 
 import (
@@ -30,9 +38,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/leash/request"
 )
 
-// Limits (§4.9 "Forwarding").
+// Limits (§4.9 "Forwarding", "Limits on both sides").
 const (
 	MaxRequestBody  = 16 << 20
 	MaxResponseBody = 64 << 20
@@ -40,12 +50,30 @@ const (
 	// maxHeaderBytes bounds a request's head (chosen; not in the spec):
 	// an API request's headers are small.
 	maxHeaderBytes = 64 << 10
-	// readHeaderTimeout bounds how long the agent may take to send a
-	// request's head (chosen; not in the spec).
-	readHeaderTimeout = 30 * time.Second
+	// maxResponseHead bounds the host's answer heads, interim (1xx) ones
+	// included, together.
+	maxResponseHead = 1 << 20
+	// maxInFlight bounds a proxy's requests in flight; more are refused
+	// with 503 proxy_busy.
+	maxInFlight = 8
 	// tokenBytes is the token's length before base64url (§4.9).
 	tokenBytes = 32
 )
+
+// readHeaderTimeout bounds how long the agent may take to send a
+// request's head (chosen; not in the spec); idleTimeout closes a
+// kept-alive connection from the agent that has carried no request for
+// that long. Tests shorten them.
+var (
+	readHeaderTimeout = 30 * time.Second
+	idleTimeout       = 30 * time.Second
+)
+
+// now is the time of day a proxy's expiry is judged by, without a
+// monotonic reading (§4.9 "The end"; a test moves it). The timer that
+// closes a proxy does not run while the machine sleeps, so each request,
+// and CheckClock, also compares the time of day with ExpiresAt.
+var now = func() time.Time { return time.Now().Round(0) }
 
 // Binding is what a proxy sends: the bound host and the item's header,
 // prefix and value (VAULT-MESSAGING §10.11), until ExpiresAt. Open takes
@@ -58,7 +86,18 @@ type Binding struct {
 	// Header is the header's name; the proxy sends Header: Prefix+Value.
 	Header, Prefix, Value []byte
 	ExpiresAt             time.Time
+	// Seconds is how long the agent asked the proxy to last (0: the
+	// default, 900). The timer that closes the proxy never runs longer.
+	Seconds int
 }
+
+// DefaultSeconds is a proxy's time when the agent asked for none (§4.9
+// "The end"); proxySkew is how much later than that ExpiresAt may be
+// (the clock difference with the vault, §5.3).
+const (
+	DefaultSeconds = 900
+	proxySkew      = 5 * time.Minute
+)
 
 // Options are a proxy's settings. The unexported fields are for this
 // package's tests: a member's build never sets them.
@@ -96,6 +135,7 @@ type Proxy struct {
 	mu       sync.Mutex
 	closed   bool
 	inflight sync.WaitGroup
+	busy     int // requests in flight, at most maxInFlight
 	done     chan struct{}
 
 	// The secret and its redaction; read by requests in flight, zeroed by
@@ -109,8 +149,13 @@ type Proxy struct {
 // does. It closes at b.ExpiresAt, or at Close.
 func Open(b Binding, o Options) (*Proxy, error) {
 	name, port, ok := splitHost(b.Host)
-	if !ok || !validHeaderName(b.Header) || !headerSafe(b.Prefix) || !headerSafe(b.Value) ||
-		!b.ExpiresAt.After(time.Now()) {
+	asked := time.Duration(b.Seconds) * time.Second
+	if b.Seconds == 0 {
+		asked = DefaultSeconds * time.Second
+	}
+	t := now()
+	if !ok || !validHeaderName(b.Header) || !headerSafe(b.Prefix) || !headerSafe(b.Value) || b.Seconds < 0 ||
+		!b.ExpiresAt.After(t) || b.ExpiresAt.After(t.Add(asked+proxySkew)) {
 		return nil, ErrBinding
 	}
 	if o.Log == nil {
@@ -141,6 +186,7 @@ func Open(b Binding, o Options) (*Proxy, error) {
 	p.srv = &http.Server{
 		Handler:                      p,
 		ReadHeaderTimeout:            readHeaderTimeout,
+		IdleTimeout:                  idleTimeout,
 		MaxHeaderBytes:               maxHeaderBytes,
 		DisableGeneralOptionsHandler: true, // OPTIONS * is refused here, not answered by net/http
 		ErrorLog:                     log.New(io.Discard, "", 0),
@@ -150,7 +196,7 @@ func Open(b Binding, o Options) (*Proxy, error) {
 	// Under the lock: the timer may fire, and Close read p.timer, before
 	// AfterFunc has returned.
 	p.mu.Lock()
-	p.timer = time.AfterFunc(time.Until(b.ExpiresAt), p.Close)
+	p.timer = time.AfterFunc(min(b.ExpiresAt.Sub(t), asked), p.Close)
 	p.mu.Unlock()
 	p.log.Info("proxy opened", "host", b.Host, "expires_at", b.ExpiresAt.UTC().Format(time.RFC3339))
 	return p, nil
@@ -192,15 +238,49 @@ func (p *Proxy) Close() {
 	close(p.done)
 }
 
-// enter counts a request in flight, unless the proxy is closing.
-func (p *Proxy) enter() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
+var (
+	refuseClosed = &refusal{status: http.StatusServiceUnavailable, code: "proxy_closed"}
+	refuseBusy   = &refusal{status: http.StatusServiceUnavailable, code: "proxy_busy"}
+)
+
+// CheckClock closes the proxy if the time of day has reached ExpiresAt,
+// and says whether it did. The connector calls it on its vault.status
+// tick, so a proxy is closed soon after the machine wakes even with no
+// request (§4.9 "The end").
+func (p *Proxy) CheckClock() bool {
+	if now().Before(p.expires) {
 		return false
 	}
-	p.inflight.Add(1)
+	p.Close()
 	return true
+}
+
+// enter counts a request in flight, or says why it is refused: the proxy
+// is closing, or past its expiry by the clock (then it closes: its timer
+// may have slept through ExpiresAt), or has maxInFlight requests already.
+func (p *Proxy) enter() *refusal {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case p.closed:
+		return refuseClosed
+	case !now().Before(p.expires):
+		go p.Close() // not here: Close takes the lock
+		return refuseClosed
+	case p.busy >= maxInFlight:
+		return refuseBusy
+	}
+	p.busy++
+	p.inflight.Add(1)
+	return nil
+}
+
+// leave ends a request entered.
+func (p *Proxy) leave() {
+	p.mu.Lock()
+	p.busy--
+	p.mu.Unlock()
+	p.inflight.Done()
 }
 
 // splitHost splits a bound host into its name and port (443 when
@@ -219,15 +299,17 @@ func splitHost(h string) (name, port string, ok bool) {
 	return name, port, true
 }
 
-// validHeaderName reports whether h is an HTTP token of 1 to 64 bytes
-// (the binding's rule, VAULT-MESSAGING §10.11; the request client
-// checked the rest).
+// validHeaderName reports whether h may be a proxy's header: a name the
+// request client accepts for a binding (VAULT-MESSAGING §10.11), and not
+// one this proxy sets or drops itself (Accept-Encoding, Expect, Origin,
+// the framing, any Proxy-* field: droppedRequest), which would be sent
+// twice or not at all.
 func validHeaderName(h []byte) bool {
-	if len(h) == 0 || len(h) > 64 {
+	if !request.ValidProxyHeader(h) || len(h) >= len("Proxy-") && foldEqual("proxy-", h[:len("Proxy-")]) {
 		return false
 	}
-	for _, c := range h {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+	for name := range droppedRequest {
+		if foldEqual(name, h) {
 			return false
 		}
 	}
