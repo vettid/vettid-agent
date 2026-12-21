@@ -147,6 +147,12 @@ type Manager struct {
 	suspect    bool
 	suspectGen uint64
 	verifying  *flight
+	// holds counts the holds seen (an owner_check_required answer, a
+	// vault.status held or due); doubts counts the resumes, clock jumps
+	// and unanswered requests (Suspect, a jump). See HoldCount and
+	// DoubtCount.
+	holds  uint64
+	doubts uint64
 	// vaultLive is the session id the vault last named current in a
 	// vault.status at a moment when this computer's clock already put its
 	// end in the past: the clock is then known to be wrong, and that
@@ -261,6 +267,7 @@ func (m *Manager) Suspect() {
 	m.mu.Lock()
 	m.suspect = true
 	m.suspectGen++
+	m.doubts++
 	m.mu.Unlock()
 }
 
@@ -280,6 +287,7 @@ func (m *Manager) checkClockLocked() {
 	if jumped(wall.Sub(m.baseWall), mono-m.baseMono) {
 		m.suspect = true
 		m.suspectGen++
+		m.doubts++
 		m.baseWall, m.baseMono = wall, mono
 	}
 	// The vault's word on a session the local clock puts past its end
@@ -534,6 +542,7 @@ func (m *Manager) probe(ctx context.Context) error {
 	case r.ErrorCode == "owner_check_required":
 		m.mu.Lock()
 		m.held = true
+		m.holds++
 		m.mu.Unlock()
 		return ErrOwnerCheck
 	default:
@@ -762,6 +771,7 @@ func (m *Manager) request(ctx context.Context, sentAt time.Time) error {
 		return quiet(ErrAccessRequested, m.allowedAfter, "your vault allows one request every 10 minutes")
 	case r.ErrorCode == "owner_check_required":
 		m.held = true
+		m.holds++
 		return ErrOwnerCheck
 	default:
 		return fmt.Errorf("the vault refused the access request: %s", r.ErrorCode)
@@ -814,6 +824,40 @@ func (m *Manager) OnStatus(ownerCheck string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.held = ownerCheck == "held"
+	if ownerCheck == "held" || ownerCheck == "due" {
+		m.holds++
+	}
+}
+
+// HoldCount is the number of holds seen: each owner_check_required
+// answer (to any request, the access manager's own included) and each
+// vault.status held or due, counted where it is seen. An approval given
+// before the count moved is not used (AGENT-PLAN §4.9, owner decision
+// 2026-12-21: a hold voids the approvals not yet used).
+func (m *Manager) HoldCount() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.holds
+}
+
+// NoteHold counts a hold seen elsewhere: a refusal that finds the vault
+// held (the proxies' admission, AGENT-PLAN §4.9).
+func (m *Manager) NoteHold() {
+	m.mu.Lock()
+	m.holds++
+	m.mu.Unlock()
+}
+
+// DoubtCount is the number of times this computer's word on time became
+// doubtful: a resume, a clock jump (looked for now) or a request left
+// unanswered by a silent vault (Suspect). An approval given before the
+// count moved is not used: the computer may have slept through a hold
+// that has ended since (chosen; not in the spec).
+func (m *Manager) DoubtCount() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.checkClockLocked()
+	return m.doubts
 }
 
 // HoldRecheck is how often, at most, CheckHold asks the vault whether
@@ -930,6 +974,7 @@ func (m *Manager) OnAnswer(code string, sentWith pairing.Access) {
 	case "owner_check_required":
 		m.mu.Lock()
 		m.held = true
+		m.holds++
 		m.mu.Unlock()
 	}
 }

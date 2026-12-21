@@ -515,3 +515,58 @@ func TestVaultWordFromQuestion(t *testing.T) {
 		t.Fatal("the vault's word was counted from the answer, not the question")
 	}
 }
+
+// TestHoldAndDoubtCounts: HoldCount moves at each hold where it is seen
+// (an owner_check_required answer to any request, the manager's own
+// probe and session request included; a vault.status held or due;
+// NoteHold), and not on ok; DoubtCount moves at a resume or a silence
+// (Suspect) and at a clock jump, looked for when it is read.
+func TestHoldAndDoubtCounts(t *testing.T) {
+	f, _, m := setup(none)
+	n := m.HoldCount()
+	step := func(what string, do func(), moves bool) {
+		t.Helper()
+		do()
+		got := m.HoldCount()
+		if moves && got != n+1 || !moves && got != n {
+			t.Errorf("%s: HoldCount %d after %d", what, got, n)
+		}
+		n = got
+	}
+	step("answer", func() { m.OnAnswer("owner_check_required", m.Snapshot()) }, true)
+	step("answer, again while held", func() { m.OnAnswer("owner_check_required", m.Snapshot()) }, true)
+	step("status ok", func() { m.OnStatus("ok") }, false)
+	step("status held", func() { m.OnStatus("held") }, true)
+	step("status due", func() { m.OnStatus("due") }, true)
+	step("other answer", func() { m.OnAnswer("forbidden", m.Snapshot()) }, false)
+	step("NoteHold", m.NoteHold, true)
+	m.OnStatus("ok")
+	f.answer("device.session.request", fail("owner_check_required", `{}`))
+	step("session request", func() { _ = ensure(t, m) }, true)
+
+	f2, _, m2 := setup(pairing.Access{})
+	f2.answer("leash.grant.list", fail("owner_check_required", `{}`))
+	h := m2.HoldCount()
+	if err := ensure(t, m2); !errors.Is(err, ErrOwnerCheck) || m2.HoldCount() != h+1 {
+		t.Errorf("probe: %v, HoldCount %d after %d", err, m2.HoldCount(), h)
+	}
+
+	_, _, m3 := setup(none)
+	clocks := &fakeClocks{wall: t0}
+	m3.setClock(clocks.read)
+	d := m3.DoubtCount()
+	if m3.DoubtCount() != d {
+		t.Error("moved with nothing")
+	}
+	m3.Suspect()
+	if m3.DoubtCount() != d+1 {
+		t.Error("Suspect")
+	}
+	clocks.step(3*time.Hour, 0) // slept
+	if m3.DoubtCount() != d+2 {
+		t.Error("a jump")
+	}
+	if m3.DoubtCount() != d+2 {
+		t.Error("the same jump counted twice")
+	}
+}

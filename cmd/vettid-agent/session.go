@@ -274,7 +274,8 @@ func (a answerHook) OnAnswer(code string, sentWith pairing.Access) {
 // proxyEnv is what an MCP session's proxies read of the link.
 func (l *sessionLink) proxyEnv() proxyEnv {
 	return proxyEnv{Access: l.mgr.Snapshot, Held: l.held, Suspended: l.grants.Suspended,
-		WhenSuspended: l.grants.WhenSuspended, CheckHold: l.mgr.CheckHold, CheckStatus: l.mgr.CheckStatus}
+		WhenSuspended: l.grants.WhenSuspended, CheckHold: l.mgr.CheckHold, CheckStatus: l.mgr.CheckStatus,
+		HoldCount: l.mgr.HoldCount, DoubtCount: l.mgr.DoubtCount, NoteHold: l.mgr.NoteHold}
 }
 
 // startProxies makes the proxies of an MCP session about to be served,

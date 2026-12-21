@@ -18,6 +18,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/proxy"
 	"github.com/vettid/vettid-agent/internal/state"
 	"github.com/vettid/vettid-agent/internal/vaultconn"
+	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
 // fixedProxyEnv is env with a live access session that never changes,
@@ -35,7 +36,7 @@ func fixedProxyEnv(env proxyEnv) proxyEnv {
 // access session session would.
 func injectOpen(tp *toolProxies, session string) *pxOpened {
 	p := &pxOpened{url: "http://127.0.0.1:1/x/", b: proxy.Binding{Value: []byte("v")}, done: make(chan struct{})}
-	a := &proxyAsk{settled: true, place: true, open: &mcp.ProxyOpen{BaseURL: p.url}}
+	a := &proxyAsk{settled: true, place: true, open: &mcp.ProxyOpen{BaseURL: p.url}, susp: tp.env.WhenSuspended()}
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
 	tp.places++
@@ -434,5 +435,91 @@ func TestProxyLinkRefusalLimit(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if n := countStatus(v); n != start+1 {
 		t.Errorf("%d vault.status for 10 refusals within a minute, want 1", n-start)
+	}
+}
+
+// TestProxyLinkVoids: on the real link, a call admitted before a change
+// opens nothing when its approval comes after the change has ended: a
+// vault.status held the access manager saw (HoldCount), a refusal that
+// found the vault held (NoteHold), the access session becoming unknown
+// (DoubtCount). The approval's value is the test vault's answer to the
+// request, held for approval meanwhile.
+func TestProxyLinkVoids(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(t *testing.T, v *pairtest.Vault, ph *proxyHost, tp *toolProxies)
+		want   *request.Error
+	}{
+		{"a status held, then ok", func(t *testing.T, v *pairtest.Vault, _ *proxyHost, tp *toolProxies) {
+			n := tp.env.HoldCount()
+			v.SetOwnerCheck("held")
+			tp.env.CheckStatus()
+			pxWaitFor(t, "the hold to be counted", func() bool { return tp.env.HoldCount() != n })
+			v.SetOwnerCheck("ok")
+			pxWaitFor(t, "the hold to end", func() bool { tp.env.CheckStatus(); time.Sleep(5 * time.Millisecond); return !tp.env.Held() })
+		}, request.ErrOwnerCheck},
+		{"a refusal found a hold, then ok", func(t *testing.T, _ *pairtest.Vault, _ *proxyHost, tp *toolProxies) {
+			tp.OnStatus("held") // the holder's own: the access manager has not counted it
+			if _, err := tp.Open(context.Background(), mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"}); !errors.Is(err, request.ErrOwnerCheck) {
+				t.Fatalf("refusal: %v", err)
+			}
+			tp.OnStatus("ok")
+		}, request.ErrOwnerCheck},
+		{"a resume", func(t *testing.T, _ *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
+			ph.link(t).mgr.Suspect()
+		}, request.ErrProxyNotOpened},
+		// Control: with no change, the same approval opens.
+		{"no change", func(*testing.T, *pairtest.Vault, *proxyHost, *toolProxies) {}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			old := mcpRequestOptions
+			mcpRequestOptions = func(o *request.Options) { o.Wait = 300 * time.Millisecond }
+			t.Cleanup(func() { mcpRequestOptions = old })
+			v := newVault(t)
+			ids := make(chan string, 4)
+			v.OnRequest = func(id, typ string, _ []byte) {
+				if typ != "agent.request" {
+					return
+				}
+				ids <- id
+				exp := time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339Nano)
+				_, _ = v.SendEvent("approval.waiting", []byte(`{"approval_id":"ap1","request_id":"`+id+`","exp":"`+exp+`"}`))
+			}
+			ph := startProxyHost(t, v, 0, nil)
+			tp := ph.last()
+			liveSession(t, tp)
+			o, err := tp.Open(context.Background(), mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+			if err != nil || o.Pending == nil {
+				t.Fatalf("not pending: %+v %v", o, err)
+			}
+			id := <-ids
+			c.change(t, v, ph, tp)
+			// Within the default seconds asked.
+			exp := time.Now().Add(2 * time.Minute).UTC().Format(envelope.TSLayout)
+			body := `{"item_id":"` + pxItem + `","field_id":"k","host":"api.example.com","header":"Authorization","prefix":"Bearer ","value":"link-test-value","expires_at":"` + exp + `"}`
+			if _, err := v.SendResponse(id, "agent.request", []byte(body), ""); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				so, known, err := tp.Status(context.Background(), o.Pending.RequestID)
+				if c.want == nil && err == nil && so != nil && so.Open != nil {
+					return
+				}
+				if c.want != nil && errors.Is(err, c.want) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("check_status: %+v %v %v, want %v", so, known, err, c.want)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			tp.mu.Lock()
+			n, places := len(tp.byURL), tp.places
+			tp.mu.Unlock()
+			if n != 0 || places != 0 {
+				t.Errorf("open %d, places %d", n, places)
+			}
+		})
 	}
 }
