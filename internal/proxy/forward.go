@@ -514,7 +514,7 @@ func (p *Proxy) respond(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			continue
 		}
 		for _, v := range vals {
-			out.Add(name, string(p.red.all([]byte(v))))
+			out.Add(name, p.red.text(v))
 		}
 	}
 	if location != "" {
@@ -544,10 +544,10 @@ func (p *Proxy) location(resp *http.Response, target string) (string, *refusal) 
 	default:
 		return "", refuseRedirect
 	}
-	rest, ok := p.rewriteLocation(string(p.red.all([]byte(locs[0]))), target)
+	rest, ok := p.rewriteLocation(p.red.text(locs[0]), target)
 	switch {
 	case ok:
-		return string(p.red.all([]byte(strings.TrimSuffix(p.base, "/") + rest))), nil
+		return p.red.text(strings.TrimSuffix(p.base, "/") + rest), nil
 	case redirects[resp.StatusCode]:
 		return "", refuseRedirect
 	}
@@ -641,9 +641,17 @@ func (p *Proxy) respondBody(ctx context.Context, w http.ResponseWriter, resp *ht
 			flusher.Flush()
 		}
 	}
-	if piece := s.feed(first); len(piece) > 0 {
-		pass(piece)
+	feed := func(b []byte) {
+		piece, err := s.feed(b)
+		if err != nil {
+			p.log.Warn("proxy: a streamed answer was cut off", "reason", err.Error())
+			panic(http.ErrAbortHandler)
+		}
+		if len(piece) > 0 {
+			pass(piece)
+		}
 	}
+	feed(first)
 	for err == nil {
 		var n int
 		n, err = resp.Body.Read(buf)
@@ -653,9 +661,7 @@ func (p *Proxy) respondBody(ctx context.Context, w http.ResponseWriter, resp *ht
 			panic(http.ErrAbortHandler)
 		}
 		if n > 0 {
-			if piece := s.feed(buf[:n]); len(piece) > 0 {
-				pass(piece)
-			}
+			feed(buf[:n])
 		}
 	}
 	if err != io.EOF {
