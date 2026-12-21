@@ -1091,3 +1091,37 @@ func TestStaleEqualListNarrows(t *testing.T) {
 	e2.m.step(ctx)
 	mustPresent(t, e2, gid(2))
 }
+
+// TestMissedSuspension: a suspension whose set arrives after the set
+// that resumed the agent (out of order) was never in force here: it is
+// counted (MissedSuspensions), once. A suspension seen in force, a set
+// delivered again, or a higher number alone (the vault's one counter
+// serves all its agents) is not.
+func TestMissedSuspension(t *testing.T) {
+	e := newEnv(t)
+	now := e.c.Now()
+	g1 := grant(t, now, spec{id: gid(1)})
+	e.listingN(t, 80, false, g1)
+	e.updateN(t, 85, false, g1) // a jump: other agents' changes
+	if n := e.m.MissedSuspensions(); n != 0 {
+		t.Fatalf("a jump counted: %d", n)
+	}
+	e.updateN(t, 87, false, g1) // resumed, its suspension (86) not seen
+	e.updateN(t, 86, true, grant(t, now, spec{id: gid(1), noStatus: true}))
+	if n := e.m.MissedSuspensions(); n != 1 {
+		t.Fatalf("missed suspension: %d, want 1", n)
+	}
+	if e.m.Suspended() {
+		t.Error("the older set suspended the agent")
+	}
+	e.updateN(t, 86, true, grant(t, now, spec{id: gid(1), noStatus: true})) // again
+	if n := e.m.MissedSuspensions(); n != 1 {
+		t.Errorf("delivered again: %d", n)
+	}
+	e.updateN(t, 88, true, grant(t, now, spec{id: gid(1), noStatus: true})) // seen in force
+	e.updateN(t, 89, false, g1)
+	e.updateN(t, 88, true, grant(t, now, spec{id: gid(1), noStatus: true})) // its copy, late
+	if n := e.m.MissedSuspensions(); n != 1 {
+		t.Errorf("a suspension seen in force, delivered again late: %d", n)
+	}
+}

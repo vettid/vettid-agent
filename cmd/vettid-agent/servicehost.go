@@ -281,15 +281,28 @@ func (h *serviceHost) Held() int {
 var hostDecoded func(*pairing.Record)
 
 // Resumed tells the stub's session, if one runs, that the computer
-// resumed from sleep or may have (on Windows, also a change of the
-// display's state): its access session is unknown until a vault.status
-// answers (AGENT-SEPARATE-ACCOUNT §5). It reports whether a session ran.
-// A session started later checks its saved session at start anyway.
-func (h *serviceHost) Resumed() bool {
+// resumed from sleep (a power event, or the clocks' gap): its access
+// session is unknown until a vault.status answers (AGENT-SEPARATE-ACCOUNT
+// §5), and, on that evidence, the proxy calls not yet approved are void
+// (access.Manager.Doubt; AGENT-PLAN §4.9). It reports whether a session
+// ran. A session started later checks its saved session at start anyway.
+func (h *serviceHost) Resumed() bool { return h.suspect(true) }
+
+// MaySleep is Resumed for a change that may, or may not, have been a
+// sleep (on Windows, a change of the display's state, or the periodic
+// suspicion while it can't be followed): the access session is checked,
+// but no doubt is counted, so approvals are not voided by it.
+func (h *serviceHost) MaySleep() bool { return h.suspect(false) }
+
+func (h *serviceHost) suspect(evidence bool) bool {
 	h.mu.Lock()
 	m := h.mgr
 	h.mu.Unlock()
-	if m != nil {
+	switch {
+	case m == nil:
+	case evidence:
+		m.Doubt()
+	default:
 		m.Suspect()
 	}
 	return m != nil

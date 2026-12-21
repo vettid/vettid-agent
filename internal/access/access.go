@@ -153,6 +153,9 @@ type Manager struct {
 	// DoubtCount.
 	holds  uint64
 	doubts uint64
+	// holdHook, if set, is told (in a goroutine of its own) of each hold
+	// the manager's own requests are answered with (SetHoldHook).
+	holdHook func()
 	// vaultLive is the session id the vault last named current in a
 	// vault.status at a moment when this computer's clock already put its
 	// end in the past: the clock is then known to be wrong, and that
@@ -267,6 +270,19 @@ func (m *Manager) Suspect() {
 	m.mu.Lock()
 	m.suspect = true
 	m.suspectGen++
+	m.mu.Unlock()
+}
+
+// Doubt is Suspect on evidence that this computer slept or lost the
+// vault for a while (a resume, a silence): it also counts a doubt
+// (DoubtCount). A suspicion with no evidence (a session's start, a
+// change of the display's state, the periodic suspicion while the
+// display can't be followed) is Suspect alone: counting it would void
+// every approval slower than its period.
+func (m *Manager) Doubt() {
+	m.mu.Lock()
+	m.suspect = true
+	m.suspectGen++
 	m.doubts++
 	m.mu.Unlock()
 }
@@ -293,7 +309,10 @@ func (m *Manager) checkClockLocked() {
 	// The vault's word on a session the local clock puts past its end
 	// holds for VaultWord only: then the session is suspect, so whoever
 	// looks first (Ensure, Verify, Suspected, VaultNamed) checks it with
-	// vault.status rather than taking it as ended.
+	// vault.status rather than taking it as ended. It is no doubt
+	// (DoubtCount): only the word's age, not any sign that the computer
+	// slept or a hold went by, makes it lapse, every VaultWord while the
+	// clocks disagree.
 	if m.vaultLive != "" && mono-m.vaultLiveMono > VaultWord {
 		m.vaultLive = ""
 		m.suspect = true
@@ -542,7 +561,7 @@ func (m *Manager) probe(ctx context.Context) error {
 	case r.ErrorCode == "owner_check_required":
 		m.mu.Lock()
 		m.held = true
-		m.holds++
+		m.ownHoldLocked()
 		m.mu.Unlock()
 		return ErrOwnerCheck
 	default:
@@ -771,7 +790,7 @@ func (m *Manager) request(ctx context.Context, sentAt time.Time) error {
 		return quiet(ErrAccessRequested, m.allowedAfter, "your vault allows one request every 10 minutes")
 	case r.ErrorCode == "owner_check_required":
 		m.held = true
-		m.holds++
+		m.ownHoldLocked()
 		return ErrOwnerCheck
 	default:
 		return fmt.Errorf("the vault refused the access request: %s", r.ErrorCode)
@@ -840,6 +859,58 @@ func (m *Manager) HoldCount() uint64 {
 	return m.holds
 }
 
+// ownHoldLocked counts a hold one of the manager's own requests was
+// answered with, and tells the hold hook. m.mu is held.
+func (m *Manager) ownHoldLocked() {
+	m.holds++
+	if h := m.holdHook; h != nil {
+		m.bg.Add(1)
+		go func() { defer m.bg.Done(); h() }()
+	}
+}
+
+// SetHoldHook makes f be told, in a goroutine of its own, of each hold
+// the manager's own requests (its probe, device.session.request) are
+// answered with: the connector's proxies close at once on it.
+func (m *Manager) SetHoldHook(f func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.holdHook = f
+}
+
+// StatusNow sends vault.status now, whatever was sent before, and
+// returns the owner check state it shows, once OnStatus and the status
+// hook have it. It is not a tool call's (§4.4's limit is CheckHold's):
+// a proxy's opening asks it once its approval is in, so that a hold the
+// connector has not been told of opens nothing.
+func (m *Manager) StatusNow(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, RequestTimeout)
+	defer cancel()
+	m.mu.Lock()
+	hook := m.statusHook
+	m.mu.Unlock()
+	r, err := m.conn.Request(ctx, "vault.status", json.RawMessage(`{}`))
+	if err != nil {
+		return "", err
+	}
+	if !r.OK {
+		return "", fmt.Errorf("vault.status: %s", r.ErrorCode)
+	}
+	var s struct {
+		OwnerCheck struct {
+			State string `json:"state"`
+		} `json:"owner_check"`
+	}
+	if json.Unmarshal(r.Body, &s) != nil || s.OwnerCheck.State == "" {
+		return "", errors.New("vault.status: no owner check state")
+	}
+	m.OnStatus(s.OwnerCheck.State)
+	if hook != nil {
+		hook(s.OwnerCheck.State)
+	}
+	return s.OwnerCheck.State, nil
+}
+
 // NoteHold counts a hold seen elsewhere: a refusal that finds the vault
 // held (the proxies' admission, AGENT-PLAN §4.9).
 func (m *Manager) NoteHold() {
@@ -849,8 +920,8 @@ func (m *Manager) NoteHold() {
 }
 
 // DoubtCount is the number of times this computer's word on time became
-// doubtful: a resume, a clock jump (looked for now) or a request left
-// unanswered by a silent vault (Suspect). An approval given before the
+// doubtful on evidence: a resume or a request left unanswered by a
+// silent vault (Doubt), or a clock jump (looked for now). An approval given before the
 // count moved is not used: the computer may have slept through a hold
 // that has ended since (chosen; not in the spec).
 func (m *Manager) DoubtCount() uint64 {
@@ -949,7 +1020,7 @@ func (m *Manager) Unanswered(sent time.Time) {
 	if !m.conn.LastContact().Before(sent) {
 		return
 	}
-	m.Suspect()
+	m.Doubt()
 }
 
 // Snapshot returns the access session; a caller takes it before

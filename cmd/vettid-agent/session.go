@@ -158,6 +158,9 @@ func (s session) open(ctx context.Context) (*sessionLink, error) {
 		grants.OnStatus(oc)
 		l.proxyStatus(oc)
 	})
+	// A hold the access manager's own requests are answered with closes
+	// the proxies at once, as one answered to the agent's does.
+	mgr.SetHoldHook(func() { l.proxyCheck() })
 	// Every grant must name this device (the client's device id); without
 	// one nothing could be checked, so the connector does not run.
 	if err := grants.Bind(conn); err != nil {
@@ -275,7 +278,8 @@ func (a answerHook) OnAnswer(code string, sentWith pairing.Access) {
 func (l *sessionLink) proxyEnv() proxyEnv {
 	return proxyEnv{Access: l.mgr.Snapshot, Held: l.held, Suspended: l.grants.Suspended,
 		WhenSuspended: l.grants.WhenSuspended, CheckHold: l.mgr.CheckHold, CheckStatus: l.mgr.CheckStatus,
-		HoldCount: l.mgr.HoldCount, DoubtCount: l.mgr.DoubtCount, NoteHold: l.mgr.NoteHold}
+		HoldCount: l.mgr.HoldCount, DoubtCount: l.mgr.DoubtCount, NoteHold: l.mgr.NoteHold,
+		MissedSuspensions: l.grants.MissedSuspensions, StatusNow: l.mgr.StatusNow}
 }
 
 // startProxies makes the proxies of an MCP session about to be served,

@@ -191,6 +191,11 @@ type Manager struct {
 	// learned from that set.
 	seq   uint64
 	floor uint64
+	// suspSeq is the highest grant_seq of a set seen saying suspended
+	// (applied or not); missed counts the suspensions learned only from
+	// a set ignored as older than the one held (MissedSuspensions).
+	suspSeq uint64
+	missed  uint64
 	// gen counts what the connector learned outside the sets: not_found
 	// and forbidden (forbidden: the suspension it taught). lists maps the
 	// id of each list this process sent to gen at the time it was sent;
@@ -483,6 +488,17 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 		byID[g.ID] = g
 	}
 
+	if *set.Suspended && seq > m.suspSeq {
+		if m.seq != 0 && seq < m.seq || m.seq == 0 && seq < m.floor {
+			// A suspension numbered after any seen, in a set older than
+			// the one held: the agent was suspended and resumed, and the
+			// sets came out of order (§8.4), so it was never seen as
+			// suspended.
+			m.missed++
+			m.log.Warn("a suspension arrived after the set that ended it")
+		}
+		m.suspSeq = seq
+	}
 	switch {
 	case m.seq != 0 && seq < m.seq, m.seq == 0 && seq < m.floor:
 		// Older than what is held.
@@ -735,6 +751,18 @@ func (m *Manager) Suspended() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.suspended
+}
+
+// MissedSuspensions counts the suspensions this process never saw in
+// force: a grant set saying suspended, numbered above any such set seen,
+// that arrived after a set numbered above it had been applied (the
+// vault suspended and resumed the agent, and the two sets came out of
+// order). The connector's proxies void the calls admitted before it
+// moved and close the proxies they opened (AGENT-PLAN §4.9).
+func (m *Manager) MissedSuspensions() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.missed
 }
 
 // WhenSuspended returns a channel that is closed while the agent is

@@ -558,9 +558,13 @@ func TestHoldAndDoubtCounts(t *testing.T) {
 	if m3.DoubtCount() != d {
 		t.Error("moved with nothing")
 	}
-	m3.Suspect()
+	m3.Suspect() // no evidence: a session's start, the display's state
+	if m3.DoubtCount() != d || !m3.Suspected() {
+		t.Error("Suspect counted a doubt, or did not suspect")
+	}
+	m3.Doubt()
 	if m3.DoubtCount() != d+1 {
-		t.Error("Suspect")
+		t.Error("Doubt")
 	}
 	clocks.step(3*time.Hour, 0) // slept
 	if m3.DoubtCount() != d+2 {
@@ -568,5 +572,82 @@ func TestHoldAndDoubtCounts(t *testing.T) {
 	}
 	if m3.DoubtCount() != d+2 {
 		t.Error("the same jump counted twice")
+	}
+	m3.Unanswered(time.Now()) // nothing from the vault since: a silence
+	if m3.DoubtCount() != d+3 {
+		t.Error("a silence")
+	}
+}
+
+// TestStatusNow: StatusNow sends vault.status even while one sent in the
+// background waits, and returns its owner check state once OnStatus and
+// the hook have it; an error answer or no state is an error.
+func TestStatusNow(t *testing.T) {
+	f, _, m := setup(none)
+	var mu sync.Mutex
+	var hooked []string
+	m.SetStatusHook(func(s string) { mu.Lock(); hooked = append(hooked, s); mu.Unlock() })
+	f.answer("vault.status", ok(`{"owner_check":{"state":"held"}}`))
+	h := m.HoldCount()
+	st, err := m.StatusNow(context.Background())
+	if err != nil || st != "held" || !m.Held() || m.HoldCount() != h+1 {
+		t.Fatalf("held: %q %v, held %v", st, err, m.Held())
+	}
+	mu.Lock()
+	if len(hooked) != 1 || hooked[0] != "held" {
+		t.Errorf("hook got %v", hooked)
+	}
+	mu.Unlock()
+	f.answer("vault.status", ok(`{"owner_check":{"state":"ok"}}`))
+	if st, err := m.StatusNow(context.Background()); err != nil || st != "ok" || m.Held() {
+		t.Errorf("ok: %q %v", st, err)
+	}
+	// A background one waiting does not stop it.
+	release := make(chan struct{})
+	f.mu.Lock()
+	f.block = release
+	f.mu.Unlock()
+	m.CheckStatus()
+	done := make(chan struct{})
+	go func() { _, _ = m.StatusNow(context.Background()); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for f.count("vault.status") < 4 {
+		if time.Now().After(deadline) {
+			t.Fatal("StatusNow sent nothing while another waited")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(release)
+	<-done
+	f.answer("vault.status", fail("internal_error", `{}`))
+	if _, err := m.StatusNow(context.Background()); err == nil {
+		t.Error("error answer: no error")
+	}
+	f.answer("vault.status", ok(`{}`))
+	if _, err := m.StatusNow(context.Background()); err == nil {
+		t.Error("no state: no error")
+	}
+}
+
+// TestHoldHook: the hold hook is told of a hold the manager's own
+// requests are answered with (the probe, device.session.request).
+func TestHoldHook(t *testing.T) {
+	for _, own := range []string{"leash.grant.list", "device.session.request"} {
+		a := none
+		if own == "leash.grant.list" {
+			a = pairing.Access{}
+		}
+		f, _, m := setup(a)
+		told := make(chan struct{}, 4)
+		m.SetHoldHook(func() { told <- struct{}{} })
+		f.answer(own, fail("owner_check_required", `{}`))
+		if err := ensure(t, m); !errors.Is(err, ErrOwnerCheck) {
+			t.Fatalf("%s: %v", own, err)
+		}
+		select {
+		case <-told:
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: hook not told", own)
+		}
 	}
 }

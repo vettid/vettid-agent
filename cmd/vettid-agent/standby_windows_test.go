@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"sync/atomic"
@@ -19,18 +20,20 @@ import (
 
 // Each power event that may follow a sleep or a standby makes the running
 // session's access session suspect, with one log line; the event's data is
-// never read (it is 0 here). Other power events do neither.
+// never read (it is 0 here). Other power events do neither. Only a resume
+// counts a doubt (voiding proxy approvals); a display change does not.
 func TestPowerEventSuspectsSession(t *testing.T) {
 	const pbtAPMPowerStatusChange = 0xA // the battery or AC state changed
 	for _, c := range []struct {
-		name string
-		t    uint32
-		want string // the log line's start, "" for none
+		name  string
+		t     uint32
+		want  string // the log line's start, "" for none
+		doubt bool
 	}{
-		{"resume automatic", pbtResumeAutomatic, "resumed from sleep: the access session is checked"},
-		{"resume suspend", pbtResumeSuspend, "resumed from sleep: the access session is checked"},
-		{"display state", pbtPowerSettingChange, "the display's state changed, perhaps for a standby: the access session is checked"},
-		{"power status", pbtAPMPowerStatusChange, ""},
+		{"resume automatic", pbtResumeAutomatic, "resumed from sleep: the access session is checked", true},
+		{"resume suspend", pbtResumeSuspend, "resumed from sleep: the access session is checked", true},
+		{"display state", pbtPowerSettingChange, "the display's state changed, perhaps for a standby: the access session is checked", false},
+		{"power status", pbtAPMPowerStatusChange, "", false},
 	} {
 		m := access.New(noVault{}, 0, nil)
 		h := &serviceHost{mgr: m}
@@ -39,7 +42,11 @@ func TestPowerEventSuspectsSession(t *testing.T) {
 		if m.Suspected() {
 			t.Fatalf("%s: suspect before the event", c.name)
 		}
+		doubts := m.DoubtCount()
 		powerEvent(h, logger, svc.ChangeRequest{Cmd: svc.PowerEvent, EventType: c.t})
+		if got := m.DoubtCount() != doubts; got != c.doubt {
+			t.Errorf("%s: doubt counted %v, want %v", c.name, got, c.doubt)
+		}
 		if got := m.Suspected(); got != (c.want != "") {
 			t.Errorf("%s: suspect = %v, want %v", c.name, got, c.want != "")
 		}
@@ -107,5 +114,29 @@ func TestFollowDisplayRegistrationFails(t *testing.T) {
 	end()
 	if !ended {
 		t.Fatal("the registration's end function was not returned")
+	}
+}
+
+// The service host's fallback, when the display can't be followed, makes
+// the session suspect and counts no doubt.
+func TestFollowHostDisplayNoDoubt(t *testing.T) {
+	old := hostUnregisteredEvery
+	hostUnregisteredEvery = 10 * time.Millisecond
+	t.Cleanup(func() { hostUnregisteredEvery = old })
+	m := access.New(noVault{}, 0, nil)
+	h := &serviceHost{mgr: m}
+	end := followHostDisplay(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), h,
+		func() (func(), error) { return nil, errors.New("refused") })
+	deadline := time.Now().Add(5 * time.Second)
+	for !m.Suspected() {
+		if time.Now().After(deadline) {
+			end()
+			t.Fatal("never suspect")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	end()
+	if n := m.DoubtCount(); n != 0 {
+		t.Errorf("doubts %d, want 0", n)
 	}
 }

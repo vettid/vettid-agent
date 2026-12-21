@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/access"
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
@@ -208,6 +209,22 @@ func liveSession(t *testing.T, tp *toolProxies) string {
 	return id
 }
 
+// missedOutOfOrder sends the set that resumed the agent, then the one
+// that suspended it (numbered below), and waits for the grants to count
+// the suspension they never saw.
+func missedOutOfOrder(t *testing.T, v *pairtest.Vault, ph *proxyHost) {
+	t.Helper()
+	g := ph.link(t).grants
+	n := g.MissedSuspensions()
+	for _, b := range []string{`{"grants":[],"suspended":false,"grant_seq":50}`, `{"grants":[],"suspended":true,"grant_seq":49}`} {
+		if _, err := v.SendEvent("leash.grant.updated", []byte(b)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond) // in this order
+	}
+	pxWaitFor(t, "the missed suspension to be counted", func() bool { return g.MissedSuspensions() != n })
+}
+
 func countStatus(v *pairtest.Vault) int {
 	n := 0
 	for _, typ := range v.Received() {
@@ -388,6 +405,41 @@ func TestProxyLinkMore(t *testing.T) {
 		ph.link(t).grants.Relist()
 		pxWaitFor(t, "the proxy to close", p.isClosed)
 	})
+	t.Run("a suspension missed closes at the next event", func(t *testing.T) {
+		v := newVault(t)
+		ph := startProxyHost(t, v, 0, nil)
+		tp := ph.last()
+		p := injectOpen(tp, liveSession(t, tp))
+		missedOutOfOrder(t, v, ph)
+		pxWaitFor(t, "the proxy to close", p.isClosed)
+	})
+	t.Run("the access manager's own hold", func(t *testing.T) {
+		// Its device.session.request is answered owner_check_required:
+		// the proxies are checked at once (nothing else would check them
+		// before the watch's tick).
+		v := newVault(t)
+		v.OnRequest = func(id, typ string, _ []byte) {
+			if typ == "device.session.request" {
+				_, _ = v.SendResponse(id, typ, nil, "owner_check_required")
+			}
+		}
+		ph := startProxyHost(t, v, 0, nil)
+		tp := ph.last()
+		liveSession(t, tp)
+		if _, err := v.SendEvent("device.session.ended", []byte(`{"reason":"expired"}`)); err != nil {
+			t.Fatal(err)
+		}
+		l := ph.link(t)
+		pxWaitFor(t, "the session to end", func() bool { return tp.env.Access().State != pairing.AccessActive })
+		time.Sleep(50 * time.Millisecond) // the event's own check has run
+		p := injectOpen(tp, "s-old")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := l.mgr.Ensure(ctx); !errors.Is(err, access.ErrOwnerCheck) {
+			t.Fatalf("Ensure: %v", err)
+		}
+		pxWaitFor(t, "the proxy to close", p.isClosed)
+	})
 	t.Run("suspended, then a check", func(t *testing.T) {
 		v := newVault(t)
 		ph := startProxyHost(t, v, 0, nil)
@@ -466,8 +518,27 @@ func TestProxyLinkVoids(t *testing.T) {
 			tp.OnStatus("ok")
 		}, request.ErrOwnerCheck},
 		{"a resume", func(t *testing.T, _ *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
-			ph.link(t).mgr.Suspect()
+			if !ph.th.h.Resumed() {
+				t.Fatal("no session told")
+			}
 		}, request.ErrProxyNotOpened},
+		// The vault is held, and the connector has not been told: the
+		// vault.status asked before opening finds it.
+		{"a hold not told", func(_ *testing.T, v *pairtest.Vault, _ *proxyHost, _ *toolProxies) {
+			v.SetOwnerCheck("held")
+		}, request.ErrOwnerCheck},
+		// The agent was suspended and resumed, and the two sets came out
+		// of order: the suspension was never seen in force.
+		{"a suspension missed", func(t *testing.T, v *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
+			missedOutOfOrder(t, v, ph)
+		}, request.ErrSuspended},
+		// A change of the display's state may or may not have been a
+		// sleep: the session is checked, and the approval still opens.
+		{"a display change", func(t *testing.T, _ *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
+			if !ph.th.h.MaySleep() {
+				t.Fatal("no session told")
+			}
+		}, nil},
 		// Control: with no change, the same approval opens.
 		{"no change", func(*testing.T, *pairtest.Vault, *proxyHost, *toolProxies) {}, nil},
 	} {
