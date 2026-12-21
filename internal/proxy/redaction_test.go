@@ -101,6 +101,25 @@ func TestStreamHoldFixed(t *testing.T) {
 	}
 }
 
+// TestStreamWipe: wipe zeroes the bytes a stream holds, and the spare
+// room behind them, and leaves it holding none.
+func TestStreamWipe(t *testing.T) {
+	r := newRedactor([]byte(prefix), []byte("sk-Q7x2Lm9Pz4"))
+	defer r.clear()
+	s := newStream(r, 64)
+	if out := s.feed([]byte("abc sk-Q7x2")); len(out) != 0 {
+		t.Fatalf("passed %q", out)
+	}
+	held := s.pending[:cap(s.pending)]
+	if !bytes.Contains(held, []byte("sk-Q7x2")) {
+		t.Fatal("the stream holds no start of the value")
+	}
+	s.wipe()
+	if len(s.pending) != 0 || bytes.ContainsFunc(held, func(r rune) bool { return r != 0 }) {
+		t.Errorf("after wipe: %d held, %q", len(s.pending), held)
+	}
+}
+
 // TestRedactorTexts: the texts redacted are the value, the prefix and
 // value, and each trimmed, in one set; an echo of the whole field is one
 // mark; an empty value gives none.

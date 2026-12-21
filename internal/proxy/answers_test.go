@@ -33,6 +33,8 @@ func TestAnswerUnreadable(t *testing.T) {
 		"bad status":          "HTTP/1.1 2x0 OK\r\nContent-Length: 2\r\n\r\nok",
 		"nothing":             "",
 		"status 99":           "HTTP/1.1 099 Odd\r\nContent-Length: 2\r\n\r\nok",
+		"status 600":          "HTTP/1.1 600 Odd\r\nContent-Length: 2\r\n\r\nok",
+		"status 999":          "HTTP/1.1 999 Odd\r\nContent-Length: 2\r\n\r\nok",
 		"status 0":            "HTTP/1.1 000 Odd\r\nContent-Length: 2\r\n\r\nok",
 		"status 99, then 200": "HTTP/1.1 099 Odd\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
 	} {

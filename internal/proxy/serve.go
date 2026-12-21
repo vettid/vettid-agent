@@ -123,11 +123,17 @@ func (p *Proxy) checkRequest(r *http.Request) *refusal {
 // brace, a byte past ASCII) is refused (the owner's rule: fail closed on
 // anything unusual).
 func plainTarget(t string) bool {
+	query := false
 	for i := 0; i < len(t); i++ {
 		c := t[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
-			strings.IndexByte("-._~!$&'()*+,;=:@/?", c) >= 0:
+			strings.IndexByte("-._~!$&'()*+,;=:@/", c) >= 0:
+		case c == '?':
+			query = true
+		case query && (c == '[' || c == ']'):
+			// Unencoded in many clients' queries (expand[]=x,
+			// filter[name]=y), so allowed there; never in the path.
 		case c == '%' && i+2 < len(t) && isHex(t[i+1]) && isHex(t[i+2]):
 			i += 2
 		default:

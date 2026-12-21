@@ -171,7 +171,8 @@ func TestTargetCharacters(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	p := openFor(t, u, binding(secret))
 	for _, target := range []string{"a{b", "a}b", "a|b", "a^b", "a`b", "a\"b", "a<b", "a>b", "a" + string(rune(0xe9)) + "b",
-		"a%zz", "a%4", "a%", "a" + string([]byte{0x7f}) + "b", "a\\b", "a[b", "a]b"} {
+		"a%zz", "a%4", "a%", "a" + string([]byte{0x7f}) + "b", "a\\b", "a[b", "a]b", "a[]?x=1", "a?x={1}", "a?x=1|2",
+		"a?x=" + string(rune(0xe9)), "a?x=\"y\"", "a?x=^"} {
 		resp, body := raw(t, p, "GET "+token(p)+target+" HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")
 		if resp.StatusCode != 400 || string(body) != `{"code":"request_refused"}` && !strings.HasPrefix(string(body), "400 Bad Request") {
 			t.Errorf("%q: %d %q", target, resp.StatusCode, body)
@@ -180,7 +181,7 @@ func TestTargetCharacters(t *testing.T) {
 	if n := len(u.requests()); n != 0 {
 		t.Fatalf("%d requests reached the host", n)
 	}
-	ok := "a-._~!$&'()*+,;=:@/b?c=%2F%2f&d=/?"
+	ok := "a-._~!$&'()*+,;=:@/b?c=%2F%2f&d=/?&expand[]=x&filter[name]=y"
 	if resp, _ := raw(t, p, "GET "+token(p)+ok+" HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n"); resp.StatusCode != 200 {
 		t.Fatalf("%q: %d", ok, resp.StatusCode)
 	}
@@ -286,6 +287,46 @@ func TestZeroedAfterInFlight(t *testing.T) {
 	defer mu.Unlock()
 	if len(whole) != 1 || !whole[0] {
 		t.Errorf("value whole as the request ended: %v", whole)
+	}
+	if strings.Trim(string(b.Value), "\x00") != "" {
+		t.Error("the value was left after Close")
+	}
+}
+
+// TestZeroedAfterGrace: a request that is still ending past closeGrace
+// (here its last step is slow) is waited for: Close zeroes the value only
+// after it, though every connection was cut at closeGrace.
+func TestZeroedAfterGrace(t *testing.T) {
+	closeGrace = 100 * time.Millisecond
+	t.Cleanup(func() { closeGrace = time.Second })
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {
+		arrived <- struct{}{}
+		<-release
+	})
+	t.Cleanup(func() { close(release) })
+	b := binding(secret)
+	p := openFor(t, u, b)
+	whole := make(chan bool, 1)
+	served = func() {
+		time.Sleep(5 * closeGrace)
+		whole <- strings.Trim(string(b.Value), "\x00") != ""
+	}
+	t.Cleanup(func() { served = func() {} })
+	go func() {
+		<-arrived
+		p.Close()
+	}()
+	go func() { _, _ = client.Get(p.BaseURL() + "x") }()
+	<-p.Done()
+	select {
+	case w := <-whole:
+		if !w {
+			t.Error("the value was zeroed before the request ended")
+		}
+	default:
+		t.Fatal("Close returned before the request ended")
 	}
 	if strings.Trim(string(b.Value), "\x00") != "" {
 		t.Error("the value was left after Close")

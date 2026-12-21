@@ -329,8 +329,8 @@ func (p *Proxy) exchange(ctx context.Context, r *http.Request, target string) (*
 		case err != nil:
 			_ = tc.Close()
 			return nil, nil, refuseUnreadable
-		case resp.StatusCode < 100:
-			// Only 100-199 is interim; below is no status (§4.9).
+		case resp.StatusCode < 100 || resp.StatusCode > 599:
+			// Only 100-199 is interim, and 100-599 a status at all (§4.9).
 			_ = tc.Close()
 			return nil, nil, refuseUnreadable
 		case resp.StatusCode == http.StatusSwitchingProtocols:
@@ -475,7 +475,10 @@ func foldEqual(name string, h []byte) bool {
 //     own. Every body, of declared length or not, goes through the
 //     redaction window (respondBody).
 //
-// Every buffer that held the answer's raw bytes is zeroed.
+// The buffers the proxy owns that held the answer's raw bytes are
+// zeroed. Those it does not own are not: the bufio reader under the
+// answer, the TLS connection's record buffers, and the strings net/http
+// makes of the answer's head.
 func (p *Proxy) respond(ctx context.Context, w http.ResponseWriter, r *http.Request, resp *http.Response, target string) {
 	for _, v := range resp.Header.Values("Content-Encoding") {
 		for _, item := range strings.Split(v, ",") {
