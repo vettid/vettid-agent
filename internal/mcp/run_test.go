@@ -52,7 +52,7 @@ func TestRunOutsideTheService(t *testing.T) {
 	s := newSession(t, f, nil)
 	s.init()
 	names, def := listTools(t, s)
-	want := []string{ToolListAvailable, ToolExecuteAction, ToolRunWithSecret, ToolRequestSecret, ToolCheckStatus, ToolConnectionInfo}
+	want := []string{ToolListAvailable, ToolExecuteAction, ToolRunWithSecret, ToolOpenProxy, ToolCloseProxy, ToolRequestSecret, ToolCheckStatus, ToolConnectionInfo}
 	if !slices.Equal(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
