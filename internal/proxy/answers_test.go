@@ -22,16 +22,19 @@ func TestAnswerUnreadable(t *testing.T) {
 	u := rawUpstream(t, func(*http.Request) string { return text })
 	p := openFor(t, u, binding(secret))
 	for name, a := range map[string]string{
-		"1.0":              "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
-		"0.9":              "HTTP/0.9 200 OK\r\nContent-Length: 2\r\n\r\nok",
-		"1.2":              "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok",
-		"2.0":              "HTTP/2.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
-		"no status line":   "ok\r\n\r\n",
-		"TE gzip":          "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nok",
-		"TE gzip, chunked": "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
-		"malformed head":   "HTTP/1.1 200 OK\r\nNo colon here\r\n\r\nok",
-		"bad status":       "HTTP/1.1 2x0 OK\r\nContent-Length: 2\r\n\r\nok",
-		"nothing":          "",
+		"1.0":                 "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		"0.9":                 "HTTP/0.9 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		"1.2":                 "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		"2.0":                 "HTTP/2.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		"no status line":      "ok\r\n\r\n",
+		"TE gzip":             "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nok",
+		"TE gzip, chunked":    "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+		"malformed head":      "HTTP/1.1 200 OK\r\nNo colon here\r\n\r\nok",
+		"bad status":          "HTTP/1.1 2x0 OK\r\nContent-Length: 2\r\n\r\nok",
+		"nothing":             "",
+		"status 99":           "HTTP/1.1 099 Odd\r\nContent-Length: 2\r\n\r\nok",
+		"status 0":            "HTTP/1.1 000 Odd\r\nContent-Length: 2\r\n\r\nok",
+		"status 99, then 200": "HTTP/1.1 099 Odd\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
 	} {
 		text = a
 		if resp, got := get(t, p, "x"); resp.StatusCode != 502 || got != `{"code":"response_unreadable"}` {

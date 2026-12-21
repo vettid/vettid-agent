@@ -264,31 +264,44 @@ func TestNetHTTPNormalizes(t *testing.T) {
 // listens.
 func TestOpenRefuses(t *testing.T) {
 	for name, mod := range map[string]func(*Binding){
-		"no host":         func(b *Binding) { b.Host = "" },
-		"IP host":         func(b *Binding) { b.Host = "127.0.0.1" },
-		"upper case":      func(b *Binding) { b.Host = "API.example.com" },
-		"bad port":        func(b *Binding) { b.Host = "api.example.com:0" },
-		"path":            func(b *Binding) { b.Host = "api.example.com/x" },
-		"no header":       func(b *Binding) { b.Header = nil },
-		"header space":    func(b *Binding) { b.Header = []byte("X Y") },
-		"header colon":    func(b *Binding) { b.Header = []byte("X:") },
-		"value CR LF":     func(b *Binding) { b.Value = []byte("a\r\nX-Evil: 1") },
-		"prefix LF":       func(b *Binding) { b.Prefix = []byte("B\n") },
-		"value non-ASCII": func(b *Binding) { b.Value = []byte("é") },
-		"expired":         func(b *Binding) { b.ExpiresAt = time.Now().Add(-time.Second) },
-		"Accept-Encoding": func(b *Binding) { b.Header = []byte("accept-encoding") },
-		"Expect":          func(b *Binding) { b.Header = []byte("Expect") },
-		"Origin":          func(b *Binding) { b.Header = []byte("Origin") },
-		"Proxy-*":         func(b *Binding) { b.Header = []byte("proxy-x") },
-		"Cookie":          func(b *Binding) { b.Header = []byte("Cookie") },
-		"Content-Length":  func(b *Binding) { b.Header = []byte("Content-Length") },
-		"too long":        func(b *Binding) { b.Header = []byte(strings.Repeat("a", 65)) },
+		"no host":               func(b *Binding) { b.Host = "" },
+		"IP host":               func(b *Binding) { b.Host = "127.0.0.1" },
+		"upper case":            func(b *Binding) { b.Host = "API.example.com" },
+		"bad port":              func(b *Binding) { b.Host = "api.example.com:0" },
+		"path":                  func(b *Binding) { b.Host = "api.example.com/x" },
+		"no header":             func(b *Binding) { b.Header = nil },
+		"header space":          func(b *Binding) { b.Header = []byte("X Y") },
+		"header colon":          func(b *Binding) { b.Header = []byte("X:") },
+		"value CR LF":           func(b *Binding) { b.Value = []byte("a\r\nX-Evil: 1") },
+		"prefix LF":             func(b *Binding) { b.Prefix = []byte("B\n") },
+		"value non-ASCII":       func(b *Binding) { b.Value = []byte("é") },
+		"expired":               func(b *Binding) { b.ExpiresAt = time.Now().Add(-time.Second) },
+		"Accept-Encoding":       func(b *Binding) { b.Header = []byte("accept-encoding") },
+		"Accept-Encoding, case": func(b *Binding) { b.Header = []byte("ACCEPT-Encoding") },
+		"Cookie":                func(b *Binding) { b.Header = []byte("Cookie") },
+		"Host":                  func(b *Binding) { b.Header = []byte("Host") },
+		"Transfer-Encoding":     func(b *Binding) { b.Header = []byte("transfer-encoding") },
+		"host's problem":        func(b *Binding) { b.Host = "api..example.com" },
+		"Content-Length":        func(b *Binding) { b.Header = []byte("Content-Length") },
+		"too long":              func(b *Binding) { b.Header = []byte(strings.Repeat("a", 65)) },
 	} {
 		b := binding(secret)
 		mod(&b)
 		if p, err := Open(b, Options{}); err != ErrBinding || p != nil {
 			t.Errorf("%s: %v, %v", name, p, err)
 		}
+	}
+	// Names the proxy drops from the agent's request are only the agent's
+	// copies: a binding may use them.
+	for _, h := range []string{"Expect", "Origin", "Proxy-X", "Referer", "X-Api-Key"} {
+		b := binding(secret)
+		b.Header = []byte(h)
+		p, err := Open(b, Options{})
+		if err != nil {
+			t.Errorf("%s: %v", h, err)
+			continue
+		}
+		p.Close()
 	}
 }
 

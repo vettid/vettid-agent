@@ -386,8 +386,9 @@ var (
 	ErrProxyNotOpened = &Error{Code: "proxy_not_opened", Text: TextProxyNotOpened}
 	ErrProxyLate      = &Error{Code: "proxy_not_opened", Text: TextProxyLate}
 	ErrProxyHandedOn  = &Error{Code: "internal_error", Text: "This proxy's address is kept by the proxy itself. Check again with leash.check_status."}
-	// ErrProxyExpired is an answer whose expires_at had passed when it
-	// arrived (chosen; not in the spec).
+	// ErrProxyExpired is a proxy whose expires_at passed after its answer
+	// arrived, before it was handed over (chosen; not in the spec). One
+	// already past on arrival is ErrProtocol (AGENT-PLAN §4.9 "The end").
 	ErrProxyExpired = &Error{Code: "proxy_not_opened", Text: TextProxyExpired}
 )
 

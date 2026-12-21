@@ -29,6 +29,9 @@ var (
 	refuseMethod    = &refusal{status: http.StatusMethodNotAllowed}
 	refuseUnusual   = &refusal{status: http.StatusBadRequest, code: "request_refused"}
 	refuseTooLarge  = &refusal{status: http.StatusRequestEntityTooLarge, code: "request_too_large"}
+	// refuseVersion is net/http's 505 for a version it does not speak,
+	// given here to HTTP/1.2 and later, which net/http takes as 1.1.
+	refuseVersion = &refusal{status: http.StatusHTTPVersionNotSupported}
 )
 
 // The order of checks is §4.9's: net/http's own answers (400, 417, 431,
@@ -58,6 +61,9 @@ var (
 // Sec-Fetch-* header (a web page, DNS rebinding included); a target that
 // does not start with /<token>/.
 func (p *Proxy) checkSender(r *http.Request) *refusal {
+	if r.ProtoMajor == 1 && r.ProtoMinor > 1 {
+		return refuseVersion
+	}
 	if !allowedMethods[r.Method] || r.ProtoMajor != 1 || !strings.HasPrefix(r.RequestURI, "/") ||
 		r.URL.IsAbs() || r.URL.Host != "" {
 		return refuseMethod
@@ -86,7 +92,8 @@ func (p *Proxy) checkSender(r *http.Request) *refusal {
 // request_refused): every name the agent sent, before anything is
 // dropped, must be letters, digits and "-" only. Then by its target and
 // framing (400), what net/http passes but this proxy does not send on: a
-// fragment ("#…", which HTTP does not send); declared trailers (a Trailer
+// target with a character RFC 3986 does not allow (plainTarget; a
+// fragment among them); declared trailers (a Trailer
 // header, whether net/http left it among the headers or moved it to the
 // request's trailers); and, as backstops for what net/http refuses or
 // merges today, Content-Length given more than once and a
@@ -99,7 +106,7 @@ func (p *Proxy) checkRequest(r *http.Request) *refusal {
 			return refuseUnusual
 		}
 	}
-	if strings.IndexByte(r.RequestURI, '#') >= 0 || len(r.Header["Content-Length"]) > 1 || r.Trailer != nil || len(r.Header["Trailer"]) > 0 ||
+	if !plainTarget(r.RequestURI) || len(r.Header["Content-Length"]) > 1 || r.Trailer != nil || len(r.Header["Trailer"]) > 0 ||
 		(r.TransferEncoding != nil && !(len(r.TransferEncoding) == 1 && r.TransferEncoding[0] == "chunked")) {
 		return refuseUnusual
 	}
@@ -107,6 +114,31 @@ func (p *Proxy) checkRequest(r *http.Request) *refusal {
 		return refuseTooLarge
 	}
 	return nil
+}
+
+// plainTarget reports whether a request target is made only of what RFC
+// 3986 allows in a path and query: unreserved and sub-delims characters,
+// ":", "@", "/", "?", and "%" followed by two hex digits. Anything else
+// ("#" for a fragment, which HTTP does not send, a space, a quote, a
+// brace, a byte past ASCII) is refused (the owner's rule: fail closed on
+// anything unusual).
+func plainTarget(t string) bool {
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			strings.IndexByte("-._~!$&'()*+,;=:@/?", c) >= 0:
+		case c == '%' && i+2 < len(t) && isHex(t[i+1]) && isHex(t[i+2]):
+			i += 2
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
 // plainName reports whether a header name has only letters, digits and

@@ -251,8 +251,10 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, deadline time.Ti
 		p.refuseAfter(ctx, w, f)
 		return
 	}
-	defer conn.Close()
+	// The connection closes first, so closing the body never reads the
+	// rest of an answer that was refused or cut.
 	defer resp.Body.Close()
+	defer conn.Close()
 	p.respond(ctx, w, r, resp, target)
 }
 
@@ -325,6 +327,10 @@ func (p *Proxy) exchange(ctx context.Context, r *http.Request, target string) (*
 			_ = tc.Close()
 			return nil, nil, refuseRespTooBig
 		case err != nil:
+			_ = tc.Close()
+			return nil, nil, refuseUnreadable
+		case resp.StatusCode < 100:
+			// Only 100-199 is interim; below is no status (§4.9).
 			_ = tc.Close()
 			return nil, nil, refuseUnreadable
 		case resp.StatusCode == http.StatusSwitchingProtocols:
@@ -462,18 +468,12 @@ func foldEqual(name string, h []byte) bool {
 //     none);
 //   - the headers in droppedResponse (the host's Content-Length and the
 //     hashes among them) are dropped, every other header redacted, and one
-//     whose name would be redacted dropped;
+//     whose name holds a form, with case folded (net/http canonicalizes
+//     names), dropped;
 //   - an answer with a body goes back chunked, an empty one included: its
 //     head is flushed before any of it, so net/http adds no length of its
-//     own. A body of known length is read whole (at most MaxResponseBody)
-//     and redacted (502 response_too_large if that made it longer); one of
-//     unknown length (chunked, or ended by the connection: a stream) is
-//     redacted through a sliding window and sent piece by piece, its head
-//     held until its first bomBytes or its end. An answer cut short once
-//     its head is written (a declared length not reached, past
-//     MaxResponseBody read or written, the deadline, Close, the host
-//     failing, or the agent no longer reading) aborts the connection to
-//     the agent, and the bytes the window holds are never sent.
+//     own. Every body, of declared length or not, goes through the
+//     redaction window (respondBody).
 //
 // Every buffer that held the answer's raw bytes is zeroed.
 func (p *Proxy) respond(ctx context.Context, w http.ResponseWriter, r *http.Request, resp *http.Response, target string) {
@@ -507,7 +507,7 @@ func (p *Proxy) respond(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	out := w.Header()
 	for name, vals := range resp.Header {
 		if droppedResponse[name] || strings.HasPrefix(name, "Proxy-") || headerHasToken(resp.Header, "Connection", name) ||
-			string(p.red.all([]byte(name))) != name {
+			p.red.hidesIn(name) {
 			continue
 		}
 		for _, v := range vals {
@@ -517,14 +517,11 @@ func (p *Proxy) respond(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	if location != "" {
 		out.Set("Location", location)
 	}
-	switch {
-	case noBody:
+	if noBody {
 		w.WriteHeader(resp.StatusCode)
-	case resp.ContentLength >= 0:
-		p.respondWhole(ctx, w, resp)
-	default:
-		p.respondStream(ctx, w, resp)
+		return
 	}
+	p.respondBody(ctx, w, resp)
 }
 
 // location applies the Location rule (§4.9 "Other hosts and
@@ -583,46 +580,24 @@ func (p *Proxy) refuseAfter(ctx context.Context, w http.ResponseWriter, f *refus
 	p.refuse(w, f)
 }
 
-// respondWhole passes back a body of known length.
-func (p *Proxy) respondWhole(ctx context.Context, w http.ResponseWriter, resp *http.Response) {
-	data, err := io.ReadAll(io.LimitReader(resp.Body, resp.ContentLength))
-	defer clear(data)
-	if err != nil || int64(len(data)) != resp.ContentLength {
-		p.refuseAfter(ctx, w, refuseUnreadable)
-		return
-	}
-	if bom(data) {
-		p.refuseAfter(ctx, w, refuseEncoded)
-		return
-	}
-	red, err := p.red.allMax(data, MaxResponseBody)
-	if err != nil {
-		p.refuseAfter(ctx, w, refuseRespTooBig)
-		return
-	}
-	if !sameStart(red, data) {
-		defer clear(red)
-	}
-	w.WriteHeader(resp.StatusCode)
-	// The head first, alone: the body then goes chunked.
-	if err := http.NewResponseController(w).Flush(); err != nil {
-		panic(http.ErrAbortHandler)
-	}
-	if _, err := w.Write(red); err != nil {
-		panic(http.ErrAbortHandler) // the agent stopped reading
-	}
-}
-
-// bomBytes is how much of a stream is read before its head is sent, to
-// see whether it starts with a byte-order mark.
+// bomBytes is how much of a body is read before its head is sent, to
+// see whether it starts with a byte-order mark (§4.9 "Charsets").
 const bomBytes = 4
 
-// respondStream passes back a body of unknown length.
-func (p *Proxy) respondStream(ctx context.Context, w http.ResponseWriter, resp *http.Response) {
-	s := &stream{r: p.red}
-	defer s.wipe() // a cut answer's held bytes are never sent
+// respondBody passes back an answer's body, of declared length or not,
+// through the redaction window (stream), piece by piece as it arrives.
+// Its head waits for the first bomBytes, or the body's end: a byte-order
+// mark, or a host that fails at once, is answered plainly (502). After
+// the head, a body that ends before its own end (a declared length not
+// reached, a chunked body with no last chunk, the host failing), passes
+// MaxResponseBody read or written, or meets the deadline or Close, is
+// cut: the connection to the agent is aborted, and the bytes the window
+// holds are never sent.
+func (p *Proxy) respondBody(ctx context.Context, w http.ResponseWriter, resp *http.Response) {
 	buf := make([]byte, 32<<10)
 	defer clear(buf)
+	s := newStream(p.red, len(buf))
+	defer s.wipe() // a cut answer's held bytes are never sent
 	// The first bytes, before the head goes: a byte-order mark, or a
 	// host that fails at once, can still be answered plainly.
 	first := make([]byte, 0, bomBytes)
@@ -694,10 +669,10 @@ func (p *Proxy) respondStream(ctx context.Context, w http.ResponseWriter, resp *
 // without case and without a trailing dot, and the same port, an absent
 // port meaning 443 (§4.9); anything else, a reference that does not
 // parse or one with user info included, is another host (false). The
-// path and query are given as loc wrote them, not re-encoded, when loc
-// gives them whole (an absolute URL, or a path from the root); a relative
-// path is resolved, and given as net/url writes it. The fragment is
-// dropped.
+// path and query are given as loc wrote them, never re-encoded: whole
+// when loc gives them (an absolute URL, or a path from the root), and a
+// relative reference resolved against the target as written
+// (resolveRaw). The fragment is dropped.
 func (p *Proxy) rewriteLocation(loc, target string) (string, bool) {
 	base, err := url.Parse("https://" + p.hostHdr + target)
 	if err != nil {
@@ -730,13 +705,55 @@ func (p *Proxy) rewriteLocation(loc, target string) (string, bool) {
 		}
 	case strings.HasPrefix(raw, "/"):
 	default:
-		raw = u.EscapedPath()
-		if u.ForceQuery || u.RawQuery != "" {
-			raw += "?" + u.RawQuery
-		}
+		raw = resolveRaw(target, raw)
 	}
 	if !strings.HasPrefix(raw, "/") {
 		raw = "/" + raw
 	}
 	return raw, true
+}
+
+// resolveRaw resolves the relative reference ref (no scheme, no
+// authority, no path from the root, no fragment) against base, the
+// request's target ("/path?query"), as RFC 3986 §5.2 does, on the text
+// as written: nothing is decoded or encoded again.
+func resolveRaw(base, ref string) string {
+	bpath, bquery, bq := strings.Cut(base, "?")
+	rpath, rquery, rq := strings.Cut(ref, "?")
+	path, query, hasQuery := bpath, bquery, bq
+	switch {
+	case rpath != "":
+		path = removeDotSegments(bpath[:strings.LastIndexByte(bpath, '/')+1] + rpath)
+		query, hasQuery = rquery, rq
+	case rq:
+		query, hasQuery = rquery, true
+	}
+	if hasQuery {
+		return path + "?" + query
+	}
+	return path
+}
+
+// removeDotSegments removes "." and ".." segments from a path that
+// starts with "/" (RFC 3986 §5.2.4).
+func removeDotSegments(p string) string {
+	segs := strings.Split(p, "/")[1:]
+	var out []string
+	for i, s := range segs {
+		last := i == len(segs)-1
+		switch s {
+		case ".":
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+		default:
+			out = append(out, s)
+			continue
+		}
+		if last {
+			out = append(out, "")
+		}
+	}
+	return "/" + strings.Join(out, "/")
 }

@@ -48,6 +48,12 @@ func TestRedirects(t *testing.T) {
 		"//api.example.com/p":                base + "/p",
 		"https://api.example.com":            base + "/",
 		"https://api.example.com?q":          base + "/?q",
+		// Relative references resolved as written (RFC 3986 §5.2).
+		"./c%2fd?x":   base + "/v1/c%2fd?x",
+		"a|b":         base + "/v1/a|b",
+		"../x/./y/..": base + "/x/",
+		"?q=1":        base + "/v1/x?q=1",
+		"":            base + "/v1/x",
 		// The path and query as written, not re-encoded.
 		"/a|b/%7e?q=|&r=%41":              base + "/a|b/%7e?q=|&r=%41",
 		"https://api.example.com/a|b?%2F": base + "/a|b?%2F",
@@ -241,13 +247,13 @@ func TestStreamEndsWithValue(t *testing.T) {
 }
 
 // TestStreamPassesOn: a streamed answer reaches the agent piece by
-// piece, not only at its end (server-sent events), holding back only
-// what could start a form of the value.
+// piece, not only at its end (server-sent events), trailing by the
+// redaction window: what it holds back is the window's size.
 func TestStreamPassesOn(t *testing.T) {
 	next := make(chan struct{})
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		f := w.(http.Flusher)
-		_, _ = io.WriteString(w, "data: one\n\n")
+		_, _ = io.WriteString(w, "data: one\n\n: "+strings.Repeat("x", 4096)+"\n\n")
 		f.Flush()
 		<-next
 		_, _ = io.WriteString(w, "data: two\n\n")
@@ -265,7 +271,7 @@ func TestStreamPassesOn(t *testing.T) {
 	}
 	close(next)
 	rest, _ := io.ReadAll(br)
-	if string(rest) != "\ndata: two\n\n" {
+	if string(rest) != "\n: "+strings.Repeat("x", 4096)+"\n\ndata: two\n\n" {
 		t.Errorf("rest %q", rest)
 	}
 }

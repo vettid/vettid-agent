@@ -9,32 +9,25 @@ import (
 	"testing"
 )
 
-// TestStreamMatchesWhole: for values that overlap themselves, values
-// with spaces HTTP trims, and short ones, a body made of their forms and
-// noise, fed in pieces of random sizes (one byte included), gives exactly
-// what redacting the whole body gives.
+// TestStreamMatchesWhole: for values that do not overlap themselves,
+// values with spaces HTTP trims, and short ones, a body made of their
+// forms and noise, fed in pieces of random sizes (one byte included),
+// gives exactly what redacting the whole body gives.
 func TestStreamMatchesWhole(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
-	values := []string{"aba", "abab", "aaaa", " ab  ", "sk-0123", "x", "Bearer", "ab\t"}
+	values := []string{" ab  ", "sk-0123", "x", "Bearer", "ab\t", "k3y-Value_9"}
 	for _, value := range values {
 		r := newRedactor([]byte(prefix), []byte(value))
 		forms := []string{value, prefix + value, base64.StdEncoding.EncodeToString([]byte(value)),
 			base64.RawURLEncoding.EncodeToString([]byte(prefix + value)), hex.EncodeToString([]byte(value)),
-			url.QueryEscape(value), "[REDACTED]", "a", "b", " ", "=", "abab"}
-		for range 200 {
+			url.QueryEscape(value), "[REDACTED]", "q", "z", " ", "=", "--"}
+		for range 300 {
 			var body []byte
 			for range rng.IntN(12) {
 				body = append(body, forms[rng.IntN(len(forms))]...)
 			}
 			want := r.all(bytes.Clone(body))
-			s := &stream{r: r}
-			var got []byte
-			for rest := body; len(rest) > 0; {
-				n := 1 + rng.IntN(min(len(rest), 7))
-				got = append(got, s.feed(rest[:n])...)
-				rest = rest[n:]
-			}
-			got = append(got, s.end()...)
+			got := streamed(r, body, rng, 7)
 			if !bytes.Equal(got, want) {
 				t.Fatalf("value %q, body %q: the stream gave %q, the whole %q", value, body, got, want)
 			}
@@ -43,39 +36,25 @@ func TestStreamMatchesWhole(t *testing.T) {
 	}
 }
 
-// TestRedactorTexts: the texts redacted are the value, the prefix and
-// value, and each trimmed, each once, shortest first; an empty value
-// gives none.
-func TestRedactorTexts(t *testing.T) {
-	if r := newRedactor([]byte(prefix), nil); len(r.sets) != 0 {
-		t.Errorf("an empty value: %d sets", len(r.sets))
+// streamed feeds body to a new stream in pieces of random sizes, at most
+// most bytes each, and gives all it passed on.
+func streamed(r *redactor, body []byte, rng *rand.Rand, most int) []byte {
+	s := newStream(r, most)
+	var got []byte
+	for rest := body; len(rest) > 0; {
+		n := 1 + rng.IntN(min(len(rest), most))
+		got = append(got, s.feed(rest[:n])...)
+		rest = rest[n:]
 	}
-	// "v" and "Bearer v": trimming changes neither.
-	if r := newRedactor([]byte(prefix), []byte("v")); len(r.sets) != 2 {
-		t.Errorf("a plain value: %d sets", len(r.sets))
-	}
-	// " v ": four texts.
-	r := newRedactor([]byte(prefix), []byte(" v "))
-	if len(r.sets) != 4 {
-		t.Fatalf("a spaced value: %d sets", len(r.sets))
-	}
-	// Shortest first: "v" alone is replaced by the first set.
-	if out, _ := r.sets[0].Redact([]byte("v")); string(out) != "[REDACTED]" {
-		t.Errorf("the first set does not replace the trimmed value: %q", out)
-	}
-	r.clear()
-	if len(r.sets) != 0 {
-		t.Error("clear left sets")
-	}
+	return append(got, s.end()...)
 }
 
-// TestStreamBackstop: past holdLimit, with occurrences chained so no cut
-// is safe, the stream still passes on no complete form of the value.
-func TestStreamBackstop(t *testing.T) {
-	holdLimit = 16
-	t.Cleanup(func() { holdLimit = 1 << 20 })
+// TestStreamNoFormPasses: for values that overlap themselves, in runs of
+// occurrences that cross what the stream has read, no complete form of
+// the value passes, though the result can differ from the whole body's.
+func TestStreamNoFormPasses(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
-	for _, value := range []string{"abcab", "aa", "aba", "xyx"} {
+	for _, value := range []string{"abcab", "aa", "aba", "xyx", "abab", "aaaa"} {
 		r := newRedactor(nil, []byte(value))
 		for range 300 {
 			var body []byte
@@ -83,18 +62,60 @@ func TestStreamBackstop(t *testing.T) {
 				body = append(body, value[rng.IntN(len(value))])
 			}
 			body = append(body, value...)
-			s := &stream{r: r}
-			var got []byte
-			for rest := body; len(rest) > 0; {
-				n := 1 + rng.IntN(min(len(rest), 5))
-				got = append(got, s.feed(rest[:n])...)
-				rest = rest[n:]
-			}
-			got = append(got, s.end()...)
-			if bytes.Contains(got, []byte(value)) {
+			if got := streamed(r, body, rng, 5); bytes.Contains(got, []byte(value)) {
 				t.Fatalf("value %q, body %q: the stream gave %q", value, body, got)
 			}
 		}
 		r.clear()
+	}
+}
+
+// TestStreamHoldFixed: what a stream passes on depends on how much it
+// has read, not on whether the end of it could start a form (§4.9
+// "Redaction"): for every end of a body, the length passed on is the
+// body's less the hold, and the bytes are the same whether that end is a
+// start of the value or other bytes of the same length.
+func TestStreamHoldFixed(t *testing.T) {
+	const value = "sk-Q7x2Lm9Pz4"
+	r := newRedactor([]byte(prefix), []byte(value))
+	defer r.clear()
+	hold := r.hold()
+	// The longest form of these texts is the hex of the whole field.
+	if want := 2*len(prefix+value) - 1; hold != want {
+		t.Fatalf("hold %d, want %d", hold, want)
+	}
+	filler := bytes.Repeat([]byte("0123456789"), 20)
+	for k := 1; k < len(value); k++ {
+		var outs [2][]byte
+		for i, guess := range []string{value[:k], string(bytes.Repeat([]byte("#"), k))} {
+			s := newStream(r, 1024)
+			outs[i] = s.feed(append(bytes.Clone(filler), guess...))
+			if spare := s.pending[len(s.pending):cap(s.pending)]; bytes.ContainsFunc(spare, func(r rune) bool { return r != 0 }) {
+				t.Fatal("the bytes moved out of the held part were left behind")
+			}
+			s.wipe()
+		}
+		if len(outs[0]) != len(filler)+k-hold || !bytes.Equal(outs[0], outs[1]) {
+			t.Fatalf("a %d-byte start of the value: passed %q, other bytes: %q (hold %d)", k, outs[0], outs[1], hold)
+		}
+	}
+}
+
+// TestRedactorTexts: the texts redacted are the value, the prefix and
+// value, and each trimmed, in one set; an echo of the whole field is one
+// mark; an empty value gives none.
+func TestRedactorTexts(t *testing.T) {
+	if r := newRedactor([]byte(prefix), nil); !r.set.Empty() || r.hold() != 0 {
+		t.Errorf("an empty value: forms, hold %d", r.hold())
+	}
+	r := newRedactor([]byte(prefix), []byte(" v "))
+	for _, in := range []string{"v", " v ", prefix + " v ", prefix + " v"} {
+		if out := r.all([]byte("<" + in + ">")); string(out) != "<[REDACTED]>" {
+			t.Errorf("%q: %q", in, out)
+		}
+	}
+	r.clear()
+	if !r.set.Empty() {
+		t.Error("clear left forms")
 	}
 }

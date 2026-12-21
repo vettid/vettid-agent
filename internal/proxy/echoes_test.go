@@ -246,13 +246,16 @@ func TestCheckClock(t *testing.T) {
 func TestTimerCapped(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	b := binding(secret)
-	b.Seconds = 1
+	b.Seconds = 60
 	b.ExpiresAt = time.Now().Add(5 * time.Minute)
 	p := openFor(t, u, b)
-	select {
-	case <-p.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("the proxy outlived the seconds asked")
+	if p.life > 60*time.Second || p.life < 59*time.Second {
+		t.Errorf("the timer runs %v for 60 s asked", p.life)
+	}
+	b.Seconds = 0
+	b.ExpiresAt = time.Now().Add(2 * time.Minute)
+	if p := openFor(t, u, b); p.life > 2*time.Minute || p.life < 119*time.Second {
+		t.Errorf("the timer runs %v for an ExpiresAt 2 min ahead", p.life)
 	}
 	for name, c := range map[string]struct {
 		seconds int
@@ -264,6 +267,9 @@ func TestTimerCapped(t *testing.T) {
 		"60 s, at the bound":      {60, 60*time.Second + 5*time.Minute - time.Second, true},
 		"60 s, past the bound":    {60, 60*time.Second + 5*time.Minute + time.Second, false},
 		"negative seconds":        {-1, time.Minute, false},
+		"59 s":                    {59, 30 * time.Second, false},
+		"3,600 s":                 {3600, time.Hour, true},
+		"3,601 s":                 {3601, time.Hour, false},
 	} {
 		b := binding(secret)
 		b.Seconds, b.ExpiresAt = c.seconds, time.Now().Add(c.ahead)

@@ -191,13 +191,25 @@ func TestExpiredByClock(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	b := binding(secret)
 	p := openFor(t, u, b)
+	p2 := openFor(t, u, binding(secret))
 	if resp, _ := get(t, p, "x"); resp.StatusCode != 200 {
 		t.Fatal(resp.StatusCode)
 	}
-	setClock(func() time.Time { return b.ExpiresAt })
+	setClock(func() time.Time { return b.ExpiresAt.Add(time.Second) })
 	t.Cleanup(func() { setClock(nil) })
 	if resp, body := get(t, p, "x"); resp.StatusCode != 503 || body != `{"code":"proxy_closed"}` {
 		t.Errorf("past expiry: %d %q", resp.StatusCode, body)
+	}
+	// A POST whose body the proxy never reads still gets its 503 whole:
+	// the proxy's closing does not reset the connection under it.
+	resp, err := client.Post(p2.BaseURL()+"x", "text/plain", strings.NewReader(strings.Repeat("b", 64<<10)))
+	if err != nil {
+		t.Fatalf("POST past expiry: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 503 || string(body) != `{"code":"proxy_closed"}` {
+		t.Errorf("POST past expiry: %d %q", resp.StatusCode, body)
 	}
 	select {
 	case <-p.Done():
@@ -454,17 +466,16 @@ func TestRedactedOutputLimit(t *testing.T) {
 		}
 	})
 	p := openFor(t, u, binding("Z"))
-	if resp, body := get(t, p, "whole"); resp.StatusCode != 502 || body != `{"code":"response_too_large"}` {
-		t.Errorf("whole: %d %.40q", resp.StatusCode, body)
-	}
-	resp, err := client.Get(p.BaseURL() + "stream")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if err == nil || got > max {
-		t.Errorf("stream: %d bytes, %v", got, err)
+	for _, path := range []string{"whole", "stream"} {
+		resp, err := client.Get(p.BaseURL() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if err == nil || got > max {
+			t.Errorf("%s: %d bytes, %v", path, got, err)
+		}
 	}
 }
 
@@ -494,11 +505,11 @@ func TestHeadZeroed(t *testing.T) {
 func TestRedactorCleared(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	p := openFor(t, u, binding(secret))
-	if len(p.red.sets) == 0 {
+	if p.red.set.Empty() {
 		t.Fatal("no forms")
 	}
 	p.Close()
-	if len(p.red.sets) != 0 {
+	if !p.red.set.Empty() {
 		t.Error("the forms were left")
 	}
 }

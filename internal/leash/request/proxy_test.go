@@ -433,16 +433,29 @@ func TestProxyWithheldAskedAgain(t *testing.T) {
 }
 
 // TestProxyExpiredOnArrival: an answer whose expires_at has passed when
-// it arrives (a delayed grant) opens nothing: within the call, and
-// through Late after a referral, it is proxy_not_opened with
-// TextProxyExpired, and nothing of the value, header or prefix is
-// decoded.
+// it arrives (a delayed grant), and one both expired and malformed,
+// open nothing: within the call, and through Late after a referral, it is
+// exactly ErrProtocol (AGENT-PLAN §4.9 "The end"), and nothing of the
+// value, header or prefix is decoded.
 func TestProxyExpiredOnArrival(t *testing.T) {
 	expired := goodProxy()
 	expired.expires = expIn(-time.Second)
 	isExpired := func(err error) bool {
 		var re *Error
-		return errors.As(err, &re) && re.Code == "proxy_not_opened" && re.Text == TextProxyExpired
+		return errors.As(err, &re) && re == ErrProtocol
+	}
+	for _, mod := range []func(a *proxyAnswer){
+		func(a *proxyAnswer) { a.header = `"Bad Name"` },
+		func(a *proxyAnswer) { a.value = `"` + secret + `\u0000"` },
+		func(a *proxyAnswer) { a.expires = expIn(0) },
+	} {
+		a := goodProxy()
+		a.expires = expIn(-time.Second)
+		mod(&a)
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(a.body()), nil }, nil)
+		if out, err := e.c.Proxy(context.Background(), proxyReq()); out != nil || !isExpired(err) {
+			t.Errorf("expired and %s: %+v, %v", a.body(), out, err)
+		}
 	}
 	bufs := captureBufs(t)
 	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(expired.body()), nil }, nil)

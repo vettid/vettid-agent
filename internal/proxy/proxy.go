@@ -66,7 +66,7 @@ const (
 // agent that has carried no request for that long (§4.9 "Limits on both
 // sides"). clockEvery is how often an open proxy compares the time of day
 // with its expiry (§4.9 "The end": once a minute). closeGrace is how long
-// Close lets the requests it ended write their 503 before it cuts every
+// Close lets the requests it ended finish their 503 before it cuts every
 // connection (chosen; not in the spec). Tests shorten them.
 var (
 	readHeaderTimeout = 30 * time.Second
@@ -101,8 +101,9 @@ type Binding struct {
 	// Header is the header's name; the proxy sends Header: Prefix+Value.
 	Header, Prefix, Value []byte
 	ExpiresAt             time.Time
-	// Seconds is how long the agent asked the proxy to last (0: the
-	// default, 900). The timer that closes the proxy never runs longer.
+	// Seconds is how long the agent asked the proxy to last: 60 to 3,600,
+	// or 0 for the default, 900 (§4.9 "The end"). The timer that closes
+	// the proxy never runs longer.
 	Seconds int
 }
 
@@ -111,6 +112,8 @@ type Binding struct {
 // (the clock difference with the vault, §5.3).
 const (
 	DefaultSeconds = 900
+	MinSeconds     = 60
+	MaxSeconds     = 3600
 	proxySkew      = 5 * time.Minute
 )
 
@@ -146,6 +149,7 @@ type Proxy struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	timer  *time.Timer
+	life   time.Duration // the timer's: until ExpiresAt, never past the seconds asked
 
 	mu       sync.Mutex
 	closed   bool
@@ -169,7 +173,8 @@ func Open(b Binding, o Options) (*Proxy, error) {
 		asked = DefaultSeconds * time.Second
 	}
 	t := now()
-	if !ok || !validHeaderName(b.Header) || !headerSafe(b.Prefix) || !headerSafe(b.Value) || b.Seconds < 0 ||
+	if !ok || request.ProxyHostProblem(b.Host) != "" || !validHeaderName(b.Header) || !headerSafe(b.Prefix) ||
+		!headerSafe(b.Value) || b.Seconds != 0 && (b.Seconds < MinSeconds || b.Seconds > MaxSeconds) ||
 		!b.ExpiresAt.After(t) || b.ExpiresAt.After(t.Add(asked+proxySkew)) {
 		return nil, ErrBinding
 	}
@@ -211,7 +216,8 @@ func Open(b Binding, o Options) (*Proxy, error) {
 	// Under the lock: the timer may fire, and Close read p.timer, before
 	// AfterFunc has returned.
 	p.mu.Lock()
-	p.timer = time.AfterFunc(min(b.ExpiresAt.Sub(t), asked), p.Close)
+	p.life = min(b.ExpiresAt.Sub(t), asked)
+	p.timer = time.AfterFunc(p.life, p.Close)
 	p.mu.Unlock()
 	go p.watchClock(clockEvery)
 	p.log.Info("proxy opened", "host", b.Host, "expires_at", b.ExpiresAt.UTC().Format(time.RFC3339))
@@ -247,20 +253,15 @@ func (p *Proxy) Close() {
 	p.mu.Unlock()
 	timer.Stop()
 	p.cancel()
-	_ = p.ln.Close()
-	ended := make(chan struct{})
-	go func() {
-		p.inflight.Wait()
-		close(ended)
-	}()
-	grace := time.NewTimer(closeGrace)
-	select {
-	case <-ended:
-	case <-grace.C:
-	}
-	grace.Stop()
+	// Shutdown closes the listener and idle connections, and lets each
+	// request it ended finish its answer (its 503, and a body the agent is
+	// still sending discarded) for up to closeGrace; then every connection
+	// is cut.
+	sctx, stop := context.WithTimeout(context.Background(), closeGrace)
+	_ = p.srv.Shutdown(sctx)
+	stop()
 	_ = p.srv.Close()
-	<-ended
+	p.inflight.Wait()
 	clear(p.header)
 	clear(p.prefix)
 	clear(p.value)
@@ -350,20 +351,14 @@ func splitHost(h string) (name, port string, ok bool) {
 }
 
 // validHeaderName reports whether h may be a proxy's header: a name the
-// request client accepts for a binding (VAULT-MESSAGING §10.11), and not
-// one this proxy sets or drops itself (Accept-Encoding, Expect, Origin,
-// the framing, any Proxy-* field: droppedRequest), which would be sent
-// twice or not at all.
+// request client accepts for a binding (VAULT-MESSAGING §10.11, which
+// already refuses Host, the framing and the hop-by-hop names), and not
+// Accept-Encoding, which the proxy sends itself (identity), so the host
+// would get it twice. Other names the proxy drops from the agent's
+// request (Expect, Referer and the rest) are only the agent's copies:
+// the item's own line is the proxy's.
 func validHeaderName(h []byte) bool {
-	if !request.ValidProxyHeader(h) || len(h) >= len("Proxy-") && foldEqual("proxy-", h[:len("Proxy-")]) {
-		return false
-	}
-	for name := range droppedRequest {
-		if foldEqual(name, h) {
-			return false
-		}
-	}
-	return true
+	return request.ValidProxyHeader(h) && !foldEqual("accept-encoding", h)
 }
 
 // headerSafe reports whether b can go in a header's value: visible ASCII
