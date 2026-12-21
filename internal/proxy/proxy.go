@@ -163,6 +163,10 @@ type Proxy struct {
 	red                   *redactor
 }
 
+// refusedForms is given the redactor Open refused for a form too long,
+// once cleared; tests set it.
+var refusedForms = func(*redactor) {}
+
 // Open opens a proxy for b on a random port of 127.0.0.1. On success the
 // proxy owns b's header, prefix and value; on an error the caller still
 // does. It closes at b.ExpiresAt, or at Close.
@@ -183,6 +187,7 @@ func Open(b Binding, o Options) (*Proxy, error) {
 	red := newRedactor(b.Prefix, b.Value)
 	if red.set.Longest() > runRoom {
 		red.clear()
+		refusedForms(red)
 		return nil, ErrBinding
 	}
 	if o.Log == nil {

@@ -140,7 +140,11 @@ func (s *stream) feed(p []byte) ([]byte, error) {
 			if out == nil {
 				out = part
 			} else {
-				out = append(out, part...)
+				grown := append(out, part...)
+				if &grown[0] != &out[0] {
+					clear(out) // the old buffer, left behind by the growth
+				}
+				out = grown
 				clear(part)
 			}
 		}

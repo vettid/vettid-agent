@@ -163,6 +163,9 @@ func TestStreamReadSizes(t *testing.T) {
 		} else {
 			passed++
 		}
+		if want := l > runRoom; (first == "cut") != want {
+			t.Errorf("run %d (runRoom %d): %s", l, runRoom, first)
+		}
 	}
 	if cut == 0 || passed == 0 {
 		t.Errorf("runs cut %d, passed %d: the limit was not crossed", cut, passed)
@@ -316,6 +319,71 @@ func TestStreamHoldFixed(t *testing.T) {
 				t.Fatalf("a %d-byte start of %q: passed %q, other bytes: %q (hold %d)", k, form, outs[0], outs[1], hold)
 			}
 		}
+	}
+	// After a held run: an occurrence that ends within the hold is held
+	// whole; the guess that follows releases it, and what passes is the
+	// same whether the guess starts a form or not.
+	pad := bytes.Repeat([]byte("_"), hold-1)
+	first := append(append(bytes.Clone(filler), value...), pad...)
+	want := r.all(append(bytes.Clone(first), "#"...))
+	for _, form := range encodedStarts(value) {
+		for k := 1; k < len(form); k++ {
+			var outs [2][]byte
+			for i, guess := range []string{form[:k], string(bytes.Repeat([]byte("#"), k))} {
+				s := newStream(r, 1024)
+				a, _ := s.feed(bytes.Clone(first))
+				if s.run == 0 {
+					t.Fatal("the occurrence is not held")
+				}
+				b, _ := s.feed([]byte(guess))
+				outs[i] = append(a, b...)
+				s.wipe()
+			}
+			if !bytes.Equal(outs[0], outs[1]) || len(outs[0]) != len(want)-hold-1+k {
+				t.Fatalf("after a held run, a %d-byte start of %q: passed %q, other bytes: %q", k, form, outs[0], outs[1])
+			}
+		}
+	}
+}
+
+// TestStreamAfterRelease: once a held run is released, the stream holds
+// no run: each byte that follows passes as soon as hold() more have come.
+func TestStreamAfterRelease(t *testing.T) {
+	r := newRedactor(nil, []byte("sk-Q7x2Lm9Pz4"))
+	defer r.clear()
+	hold := r.hold()
+	s := newStream(r, 64)
+	defer s.wipe()
+	body := "sk-Q7x2Lm9Pz4" + strings.Repeat("_", hold-1)
+	if out, _ := s.feed([]byte(body)); len(out) != 0 || s.run == 0 {
+		t.Fatalf("not held: %q", out)
+	}
+	out, _ := s.feed([]byte("_"))
+	if string(out) != "[REDACTED]" {
+		t.Fatalf("released as %q", out)
+	}
+	for i := range 3 * hold {
+		out, err := s.feed([]byte{'0' + byte(i%10)})
+		if err != nil || len(out) != 1 {
+			t.Fatalf("byte %d after the release: %q %v", i, out, err)
+		}
+	}
+}
+
+// TestStreamEndWipes: end, refusing a run too long, wipes what it held.
+func TestStreamEndWipes(t *testing.T) {
+	runRoom = 64
+	t.Cleanup(func() { runRoom = 64 << 10 })
+	r := newRedactor(nil, []byte("aaaa"))
+	defer r.clear()
+	s := newStream(r, 128)
+	s.pending = append(s.pending, strings.Repeat("a", runRoom+1)...)
+	all := s.pending[:cap(s.pending)]
+	if _, err := s.end(); err != errRunTooLong {
+		t.Fatalf("%v", err)
+	}
+	if len(s.pending) != 0 || bytes.ContainsFunc(all, func(r rune) bool { return r != 0 }) {
+		t.Error("end left the run")
 	}
 }
 

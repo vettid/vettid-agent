@@ -84,6 +84,15 @@ func TestContainsFold(t *testing.T) {
 // TestLongestAt: the longest form found whole at a place, as Spans
 // chooses it; 0 where none is whole, a start of one included.
 func TestLongestAt(t *testing.T) {
+	// Two forms at one place: the longer is given.
+	n := Merge(NewSet([]byte("note")), NewSet([]byte("notebook")))
+	defer n.Clear()
+	if got := n.LongestAt([]byte("a notebook"), 2); got != len("notebook") {
+		t.Errorf("notebook: %d", got)
+	}
+	if got := n.LongestAt([]byte("a notes"), 2); got != len("note") {
+		t.Errorf("notes: %d", got)
+	}
 	s := Merge(NewSet([]byte("Bearer sk-9")), NewSet([]byte("sk-9")))
 	defer s.Clear()
 	data := []byte("x Bearer sk-9 sk-9 sk-")

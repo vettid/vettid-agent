@@ -27,27 +27,35 @@ import (
 func TestPauseSameBytes(t *testing.T) {
 	filler := strings.Repeat("0123456789", 40)
 	var mu sync.Mutex
-	var guess string
+	var parts []string
 	release := make(chan struct{})
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		g := guess
+		ps := parts
 		mu.Unlock()
-		_, _ = io.WriteString(w, filler+g)
-		w.(http.Flusher).Flush()
+		for i, part := range ps {
+			if i > 0 {
+				time.Sleep(20 * time.Millisecond)
+			}
+			_, _ = io.WriteString(w, part)
+			w.(http.Flusher).Flush()
+		}
 		<-release
 	})
 	t.Cleanup(func() { close(release) }) // before the host's Close, which waits for its handlers
 	p := openFor(t, u, binding(secret))
 	r := newRedactor([]byte(prefix), []byte(secret))
+	defer r.clear()
 	hold := r.hold()
-	r.clear()
-	// got reads what the agent is sent before the pause: the bytes less
-	// the hold, then nothing more.
-	got := func(g string) string {
+	// got has the host write the parts, then pause, and reads what the
+	// agent is sent before the pause: all but the last hold bytes,
+	// redacted, then nothing more.
+	got := func(ps ...string) string {
 		mu.Lock()
-		guess = g
+		parts = ps
 		mu.Unlock()
+		all := strings.Join(ps, "")
+		filler := string(r.all([]byte(all[:len(all)-hold])))
 		c, err := net.Dial("tcp", p.listen)
 		if err != nil {
 			t.Fatal(err)
@@ -59,21 +67,27 @@ func TestPauseSameBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body := make([]byte, len(filler)+len(g)-hold)
+		body := make([]byte, len(filler))
 		if _, err := io.ReadFull(resp.Body, body); err != nil {
-			t.Fatalf("%q: %v", g, err)
+			t.Fatalf("%q: %v", all, err)
 		}
 		_ = c.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
 		if n, _ := resp.Body.Read(make([]byte, 1)); n != 0 {
-			t.Fatalf("%q: more was sent before the pause", g)
+			t.Fatalf("%q: more was sent before the pause", all)
 		}
 		return string(body)
 	}
+	held := filler + secret + strings.Repeat("_", hold-1) // the value, held: it ends within the hold
 	for _, form := range encodedStarts(secret) {
 		for _, k := range []int{1, len(form) / 2, len(form) - 1} {
-			a, b := got(form[:k]), got(strings.Repeat("#", k))
+			a, b := got(filler+form[:k]), got(filler+strings.Repeat("#", k))
 			if a != b || a == "" {
 				t.Fatalf("%d bytes of %q: a start gave %q, other bytes %q", k, form, a, b)
+			}
+			// After a held occurrence, written first: the guess releases it.
+			a, b = got(held, form[:k]), got(held, strings.Repeat("#", k))
+			if a != b || !strings.Contains(a, "[REDACTED]") {
+				t.Fatalf("after a held run, %d bytes of %q: a start gave %q, other bytes %q", k, form, a, b)
 			}
 		}
 	}
@@ -353,6 +367,50 @@ func TestRunTooLongCut(t *testing.T) {
 		if err == nil || !strings.HasPrefix("start ", string(got)) &&
 			(!strings.HasPrefix(string(got), "start ") || strings.Contains(string(got[len("start "):]), "a")) {
 			t.Errorf("%s: %v, got %.40q", path, err, got)
+		}
+	}
+}
+
+// TestOpenLongFormBound: Open opens a binding whose longest form is
+// exactly runRoom long and refuses one a byte longer, the longest form
+// of the value alone or of the whole field; a refused binding's forms
+// are cleared.
+func TestOpenLongFormBound(t *testing.T) {
+	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
+	opts := Options{roots: u.ca.pool, dialAddr: u.srv.Listener.Addr().String()}
+	t.Cleanup(func() { runRoom = 64 << 10; refusedForms = func(*redactor) {} })
+	var refused []*redactor
+	refusedForms = func(r *redactor) { refused = append(refused, r) }
+	longest := func(pre, value string) int {
+		r := newRedactor([]byte(pre), []byte(value))
+		defer r.clear()
+		return r.set.Longest()
+	}
+	for _, c := range []struct{ name, prefix, value string }{
+		{"value", "", strings.Repeat("<", 40)},
+		{"field", "Bearer-long-prefix-" + strings.Repeat("p", 60) + " ", "v"},
+	} {
+		n := longest(c.prefix, c.value)
+		if c.name == "field" && n <= longest("", c.value) {
+			t.Fatalf("the field's form is not the longest: %d", n)
+		}
+		for _, room := range []int{n, n - 1} {
+			runRoom = room
+			b := binding(c.value)
+			b.Prefix = []byte(c.prefix)
+			refused = nil
+			p, err := Open(b, opts)
+			if room == n {
+				if err != nil {
+					t.Errorf("%s at runRoom %d: %v", c.name, room, err)
+				} else {
+					p.Close()
+				}
+				continue
+			}
+			if err != ErrBinding || len(refused) != 1 || !refused[0].set.Empty() {
+				t.Errorf("%s past runRoom %d: %v, refused %d", c.name, room, err, len(refused))
+			}
 		}
 	}
 }
