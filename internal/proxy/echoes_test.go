@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -14,9 +15,20 @@ import (
 // mark (of known length or streamed), is 502 encoded_response; the four
 // known charsets, in any case, pass.
 func TestCharset(t *testing.T) {
-	var ctype, body string
-	var stream bool
+	// The case, set by the test and read by the host's handler, which
+	// may still be writing the last answer when the proxy has refused it.
+	var mu sync.Mutex
+	var cCtype, cBody string
+	var cStream bool
+	set := func(ct, b string, s bool) {
+		mu.Lock()
+		cCtype, cBody, cStream = ct, b, s
+		mu.Unlock()
+	}
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ctype, body, stream := cCtype, cBody, cStream
+		mu.Unlock()
 		switch ctype {
 		case "":
 		case "none":
@@ -62,7 +74,7 @@ func TestCharset(t *testing.T) {
 		{"", "\xFF\xFE\x00\x00a\x00\x00\x00"},
 	} {
 		for _, s := range []bool{false, true} {
-			ctype, body, stream = c.ctype, c.body, s
+			set(c.ctype, c.body, s)
 			if resp, got := get(t, p, "x"); resp.StatusCode != 502 || got != `{"code":"encoded_response"}` {
 				t.Errorf("%q %q stream %v: %d %q", c.ctype, c.body, s, resp.StatusCode, got)
 			}
@@ -74,7 +86,7 @@ func TestCharset(t *testing.T) {
 		"text/plain; charset=us-ascii", "text/plain; charset=ascii", "text/plain; charset=ISO_8859-1",
 		"text/plain; charset=ibm819", "text/plain; charset=ANSI_X3.4-1968", `text/plain; q="a;charset=x"; charset=utf-8`} {
 		for _, s := range []bool{false, true} {
-			ctype, body, stream = ct, "plain text", s
+			set(ct, "plain text", s)
 			if resp, got := get(t, p, "x"); resp.StatusCode != 200 || got != "plain text" {
 				t.Errorf("%q stream %v: %d %q", ct, s, resp.StatusCode, got)
 			}
