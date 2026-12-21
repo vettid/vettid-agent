@@ -735,6 +735,17 @@ func (s Set) Spans(data []byte, end int) ([]Span, int) {
 	return spans, count
 }
 
+// LongestAt is the length of the longest form that occurs whole at
+// data[i:], as Redact and Spans choose it, or 0 for none.
+func (s Set) LongestAt(data []byte, i int) int {
+	for _, f := range s.list() { // longest first
+		if f.match(data[i:]) {
+			return len(f.b)
+		}
+	}
+	return 0
+}
+
 // Merge is one Set holding the forms of every set given, each once,
 // longest first, so one pass finds an occurrence of any of them
 // (overlapping ones together, as Redact does). The forms move: the sets

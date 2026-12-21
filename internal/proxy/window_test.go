@@ -21,50 +21,74 @@ import (
 
 // TestPauseSameBytes: a host writes agent-chosen bytes at the end of a
 // flushed write and pauses; what the agent has got by then is the same
-// whether those bytes start the value or not (§4.9 "Redaction": the hold
-// does not depend on the bytes).
+// whether those bytes start the value, the whole field, or the base64 or
+// hex of either, or not (§4.9 "Redaction": the hold does not depend on
+// the bytes).
 func TestPauseSameBytes(t *testing.T) {
 	filler := strings.Repeat("0123456789", 40)
 	var mu sync.Mutex
-	var guess string
+	var parts []string
 	release := make(chan struct{})
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		g := guess
+		ps := parts
 		mu.Unlock()
-		_, _ = io.WriteString(w, filler+g)
-		w.(http.Flusher).Flush()
+		for i, part := range ps {
+			if i > 0 {
+				time.Sleep(20 * time.Millisecond)
+			}
+			_, _ = io.WriteString(w, part)
+			w.(http.Flusher).Flush()
+		}
 		<-release
 	})
 	t.Cleanup(func() { close(release) }) // before the host's Close, which waits for its handlers
 	p := openFor(t, u, binding(secret))
-	got := func(g string) string {
+	r := newRedactor([]byte(prefix), []byte(secret))
+	defer r.clear()
+	hold := r.hold()
+	// got has the host write the parts, then pause, and reads what the
+	// agent is sent before the pause: all but the last hold bytes,
+	// redacted, then nothing more.
+	got := func(ps ...string) string {
 		mu.Lock()
-		guess = g
+		parts = ps
 		mu.Unlock()
+		all := strings.Join(ps, "")
+		filler := string(r.all([]byte(all[:len(all)-hold])))
 		c, err := net.Dial("tcp", p.listen)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 		_, _ = io.WriteString(c, "GET "+token(p)+"x HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")
-		var all []byte
-		buf := make([]byte, 4096)
-		_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		for {
-			n, err := c.Read(buf)
-			all = append(all, buf[:n]...)
-			if err != nil {
-				break
-			}
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		_, body, _ := strings.Cut(string(all), "\r\n\r\n")
-		return body
+		body := make([]byte, len(filler))
+		if _, err := io.ReadFull(resp.Body, body); err != nil {
+			t.Fatalf("%q: %v", all, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if n, _ := resp.Body.Read(make([]byte, 1)); n != 0 {
+			t.Fatalf("%q: more was sent before the pause", all)
+		}
+		return string(body)
 	}
-	for _, k := range []int{1, 4, 9} {
-		a, b := got(secret[:k]), got(strings.Repeat("#", k))
-		if a != b || a == "" {
-			t.Fatalf("%d bytes: a start of the value gave %q, other bytes %q", k, a, b)
+	held := filler + secret + strings.Repeat("_", hold-1) // the value, held: it ends within the hold
+	for _, form := range encodedStarts(secret) {
+		for _, k := range []int{1, len(form) / 2, len(form) - 1} {
+			a, b := got(filler+form[:k]), got(filler+strings.Repeat("#", k))
+			if a != b || a == "" {
+				t.Fatalf("%d bytes of %q: a start gave %q, other bytes %q", k, form, a, b)
+			}
+			// After a held occurrence, written first: the guess releases it.
+			a, b = got(held, form[:k]), got(held, strings.Repeat("#", k))
+			if a != b || !strings.Contains(a, "[REDACTED]") {
+				t.Fatalf("after a held run, %d bytes of %q: a start gave %q, other bytes %q", k, form, a, b)
+			}
 		}
 	}
 }
@@ -273,7 +297,7 @@ func TestStreamOverlapExact(t *testing.T) {
 			s := newStream(r, len(c.body))
 			a, err1 := s.feed([]byte(c.body[:first]))
 			b, err2 := s.feed([]byte(c.body[first:]))
-			got := string(a) + string(b) + string(s.end())
+			got := string(a) + string(b) + string(ended(t, s))
 			if err1 != nil || err2 != nil || got != want {
 				t.Errorf("%q, first read %d: %q (%v %v), want %q", c.body, first, got, err1, err2, want)
 			}
@@ -321,18 +345,91 @@ func TestRunTooLongCut(t *testing.T) {
 	runRoom = 1024
 	t.Cleanup(func() { runRoom = 64 << 10 })
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/end" {
+			// Held from the first part; the rest ends the body, within
+			// the hold, so only the stream's end finds it too long.
+			_, _ = io.WriteString(w, "start "+strings.Repeat("a", runRoom-24))
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+			_, _ = io.WriteString(w, strings.Repeat("a", 26))
+			return
+		}
 		_, _ = io.WriteString(w, "start "+strings.Repeat("a", 200<<10))
 	})
 	p := openFor(t, u, binding("aaaa"))
-	resp, err := client.Get(p.BaseURL() + "x")
+	for _, path := range []string{"long", "end"} {
+		resp, err := client.Get(p.BaseURL() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err == nil || !strings.HasPrefix("start ", string(got)) &&
+			(!strings.HasPrefix(string(got), "start ") || strings.Contains(string(got[len("start "):]), "a")) {
+			t.Errorf("%s: %v, got %.40q", path, err, got)
+		}
+	}
+}
+
+// TestOpenLongFormBound: Open opens a binding whose longest form is
+// exactly runRoom long and refuses one a byte longer, the longest form
+// of the value alone or of the whole field; a refused binding's forms
+// are cleared.
+func TestOpenLongFormBound(t *testing.T) {
+	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
+	opts := Options{roots: u.ca.pool, dialAddr: u.srv.Listener.Addr().String()}
+	t.Cleanup(func() { runRoom = 64 << 10; refusedForms = func(*redactor) {} })
+	var refused []*redactor
+	refusedForms = func(r *redactor) { refused = append(refused, r) }
+	longest := func(pre, value string) int {
+		r := newRedactor([]byte(pre), []byte(value))
+		defer r.clear()
+		return r.set.Longest()
+	}
+	for _, c := range []struct{ name, prefix, value string }{
+		{"value", "", strings.Repeat("<", 40)},
+		{"field", "Bearer-long-prefix-" + strings.Repeat("p", 60) + " ", "v"},
+	} {
+		n := longest(c.prefix, c.value)
+		if c.name == "field" && n <= longest("", c.value) {
+			t.Fatalf("the field's form is not the longest: %d", n)
+		}
+		for _, room := range []int{n, n - 1} {
+			runRoom = room
+			b := binding(c.value)
+			b.Prefix = []byte(c.prefix)
+			refused = nil
+			p, err := Open(b, opts)
+			if room == n {
+				if err != nil {
+					t.Errorf("%s at runRoom %d: %v", c.name, room, err)
+				} else {
+					p.Close()
+				}
+				continue
+			}
+			if err != ErrBinding || len(refused) != 1 || !refused[0].set.Empty() {
+				t.Errorf("%s past runRoom %d: %v, refused %d", c.name, room, err, len(refused))
+			}
+		}
+	}
+}
+
+// TestOpenLongForm: a value one of whose forms is longer than a stream
+// can hold as one run (here the JSON form of "<", 6 bytes each) is
+// refused at Open; one just short of it opens.
+func TestOpenLongForm(t *testing.T) {
+	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
+	b := binding(strings.Repeat("<", 11<<10))
+	if p, err := Open(b, Options{roots: u.ca.pool, dialAddr: u.srv.Listener.Addr().String()}); err != ErrBinding || p != nil {
+		t.Errorf("11 KiB of <: %v", err)
+	}
+	b = binding(strings.Repeat("<", 10<<10))
+	p, err := Open(b, Options{roots: u.ca.pool, dialAddr: u.srv.Listener.Addr().String()})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("10 KiB of <: %v", err)
 	}
-	got, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err == nil || strings.Contains(string(got), "aaaa") {
-		t.Errorf("%v, got %d bytes", err, len(got))
-	}
+	p.Close()
 }
 
 // TestServerErrorsPass: a host's 500 and 599 pass through as they are.

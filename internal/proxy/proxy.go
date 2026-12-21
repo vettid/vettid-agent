@@ -163,6 +163,10 @@ type Proxy struct {
 	red                   *redactor
 }
 
+// refusedForms is given the redactor Open refused for a form too long,
+// once cleared; tests set it.
+var refusedForms = func(*redactor) {}
+
 // Open opens a proxy for b on a random port of 127.0.0.1. On success the
 // proxy owns b's header, prefix and value; on an error the caller still
 // does. It closes at b.ExpiresAt, or at Close.
@@ -178,15 +182,25 @@ func Open(b Binding, o Options) (*Proxy, error) {
 		!b.ExpiresAt.After(t) || b.ExpiresAt.After(t.Add(asked+proxySkew)) {
 		return nil, ErrBinding
 	}
+	// A value one of whose forms is longer than a stream can hold as one
+	// run is refused, not redacted by cutting every answer that echoes it.
+	red := newRedactor(b.Prefix, b.Value)
+	if red.set.Longest() > runRoom {
+		red.clear()
+		refusedForms(red)
+		return nil, ErrBinding
+	}
 	if o.Log == nil {
 		o.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	tok := make([]byte, tokenBytes)
 	if _, err := rand.Read(tok); err != nil {
+		red.clear()
 		return nil, err
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
+		red.clear()
 		return nil, err
 	}
 	p := &Proxy{
@@ -201,7 +215,7 @@ func Open(b Binding, o Options) (*Proxy, error) {
 	clear(tok)
 	p.path = []byte("/" + token + "/")
 	p.base = "http://" + p.listen + "/" + token + "/"
-	p.red = newRedactor(b.Prefix, b.Value)
+	p.red = red
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.srv = &http.Server{
 		Handler:                      p,
