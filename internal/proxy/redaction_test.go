@@ -54,7 +54,17 @@ func streamed(t *testing.T, r *redactor, body []byte, rng *rand.Rand, most int) 
 		got = append(got, out...)
 		rest = rest[n:]
 	}
-	return append(got, s.end()...)
+	return append(got, ended(t, s)...)
+}
+
+// ended is s.end(), failing the test on an error.
+func ended(t *testing.T, s *stream) []byte {
+	t.Helper()
+	out, err := s.end()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // chain is copies of f, each overlapping the one before by the longest
@@ -108,6 +118,138 @@ func TestStreamOverlapsWhole(t *testing.T) {
 	}
 }
 
+// TestStreamReadSizes: whether a run near what the stream can hold is
+// passed on or cuts the answer depends on the bytes, not on how they were
+// read: reads of 1, 4 and 32,768 bytes give the same outcome, and the
+// same output, for runs on both sides of the limit.
+func TestStreamReadSizes(t *testing.T) {
+	runRoom = 64
+	t.Cleanup(func() { runRoom = 64 << 10 })
+	const piece = 32 << 10
+	r := newRedactor(nil, []byte("aaaa"))
+	defer r.clear()
+	cut, passed := 0, 0
+	for l := runRoom - 6; l <= runRoom+6; l++ {
+		body := []byte("x" + strings.Repeat("a", l) + strings.Repeat("z", 2*r.hold()))
+		var first string
+		for i, size := range []int{1, 4, piece} {
+			s := newStream(r, piece)
+			var got []byte
+			var err error
+			for rest := body; len(rest) > 0 && err == nil; {
+				n := min(size, len(rest))
+				var out []byte
+				out, err = s.feed(rest[:n])
+				got = append(got, out...)
+				rest = rest[n:]
+			}
+			outcome := "cut"
+			if err == nil {
+				got = append(got, ended(t, s)...)
+				if want := r.all(bytes.Clone(body)); !bytes.Equal(got, want) {
+					t.Fatalf("run %d, reads of %d: %q", l, size, got)
+				}
+				outcome = "passed"
+			}
+			s.wipe()
+			if i == 0 {
+				first = outcome
+			} else if outcome != first {
+				t.Fatalf("run %d: reads of 1 byte %s, reads of %d %s", l, first, size, outcome)
+			}
+		}
+		if first == "cut" {
+			cut++
+		} else {
+			passed++
+		}
+	}
+	if cut == 0 || passed == 0 {
+		t.Errorf("runs cut %d, passed %d: the limit was not crossed", cut, passed)
+	}
+}
+
+// TestStreamRunScannedOnce: a run held across many small reads is
+// scanned once, not again at each read: a 64 KiB run in 7-byte reads
+// costs a few places scanned per byte.
+func TestStreamRunScannedOnce(t *testing.T) {
+	r := newRedactor(nil, []byte("aaaa"))
+	defer r.clear()
+	body := []byte("x" + strings.Repeat("a", 60<<10) + strings.Repeat("z", 64))
+	s := newStream(r, 7)
+	var got []byte
+	for rest := body; len(rest) > 0; {
+		n := min(7, len(rest))
+		out, err := s.feed(rest[:n])
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, out...)
+		rest = rest[n:]
+	}
+	got = append(got, ended(t, s)...)
+	if want := r.all(bytes.Clone(body)); !bytes.Equal(got, want) {
+		t.Fatalf("%.80q", got)
+	}
+	if s.work > 4*len(body) {
+		t.Errorf("%d places scanned for %d bytes", s.work, len(body))
+	}
+}
+
+// TestStreamRunCutAtLength: a run that keeps growing is cut as soon as
+// what has been read shows it longer than runRoom, not later when the
+// buffer fills.
+func TestStreamRunCutAtLength(t *testing.T) {
+	runRoom = 64
+	t.Cleanup(func() { runRoom = 64 << 10 })
+	r := newRedactor(nil, []byte("aaaa"))
+	defer r.clear()
+	s := newStream(r, 32)
+	defer s.wipe()
+	fed := 0
+	for ; fed < 10*runRoom; fed++ {
+		if _, err := s.feed([]byte("a")); err == errRunTooLong {
+			break
+		}
+	}
+	// The run is known once runRoom+1 places are read whole: hold() more.
+	if fed > runRoom+r.hold()+1 {
+		t.Errorf("cut after %d bytes; runRoom %d, hold %d", fed, runRoom, r.hold())
+	}
+}
+
+// TestStreamRunAtEnd: a run longer than runRoom that ends the body,
+// within the last hold() bytes, is cut too: by end, as feed would.
+func TestStreamRunAtEnd(t *testing.T) {
+	runRoom = 64
+	t.Cleanup(func() { runRoom = 64 << 10 })
+	r := newRedactor(nil, []byte("aaaa"))
+	defer r.clear()
+	for _, l := range []int{runRoom, runRoom + 1, runRoom + r.hold()} {
+		s := newStream(r, 8)
+		body := []byte("x" + strings.Repeat("a", l))
+		var err error
+		var got []byte
+		for i := 0; i < len(body) && err == nil; i += 8 {
+			var out []byte
+			out, err = s.feed(body[i:min(i+8, len(body))])
+			got = append(got, out...)
+		}
+		if err == nil {
+			var out []byte
+			out, err = s.end()
+			got = append(got, out...)
+		}
+		if l > runRoom && (err != errRunTooLong || bytes.Contains(got, []byte("a"))) {
+			t.Errorf("run %d: %v, %q", l, err, got)
+		}
+		if l <= runRoom && (err != nil || !bytes.Equal(got, r.all(bytes.Clone(body)))) {
+			t.Errorf("run %d: %v, %q", l, err, got)
+		}
+		s.wipe()
+	}
+}
+
 // TestStreamRunTooLong: a run of overlapping occurrences longer than the
 // stream can hold is errRunTooLong, with nothing of it passed on; one
 // that fits is passed on as the whole body's redaction gives it.
@@ -138,7 +280,7 @@ func TestStreamRunTooLong(t *testing.T) {
 		}
 		got = append(got, out...)
 	}
-	got = append(got, s.end()...)
+	got = append(got, ended(t, s)...)
 	if want := r.all(bytes.Clone(body)); !bytes.Equal(got, want) {
 		t.Errorf("%q, want %q", got, want)
 	}
@@ -158,6 +300,45 @@ func TestStreamHoldFixed(t *testing.T) {
 	if want := 2*len(prefix+value) - 1; hold != want {
 		t.Fatalf("hold %d, want %d", hold, want)
 	}
+	filler := bytes.Repeat([]byte("_~"), 100)
+	for _, form := range encodedStarts(value) {
+		for k := 1; k < len(form); k++ {
+			var outs [2][]byte
+			for i, guess := range []string{form[:k], string(bytes.Repeat([]byte("#"), k))} {
+				s := newStream(r, 1024)
+				outs[i], _ = s.feed(append(bytes.Clone(filler), guess...))
+				if spare := s.pending[len(s.pending):cap(s.pending)]; bytes.ContainsFunc(spare, func(r rune) bool { return r != 0 }) {
+					t.Fatal("the bytes moved out of the held part were left behind")
+				}
+				s.wipe()
+			}
+			if len(outs[0]) != len(filler)+k-hold || !bytes.Equal(outs[0], outs[1]) {
+				t.Fatalf("a %d-byte start of %q: passed %q, other bytes: %q (hold %d)", k, form, outs[0], outs[1], hold)
+			}
+		}
+	}
+}
+
+// encodedStarts is what a guess may be a start of: the value, the whole
+// field, and the base64 (all four kinds) and hex (both cases) of each.
+func encodedStarts(value string) []string {
+	var out []string
+	for _, text := range []string{value, prefix + value} {
+		b := []byte(text)
+		out = append(out, text, base64.StdEncoding.EncodeToString(b), base64.RawStdEncoding.EncodeToString(b),
+			base64.URLEncoding.EncodeToString(b), base64.RawURLEncoding.EncodeToString(b),
+			hex.EncodeToString(b), strings.ToUpper(hex.EncodeToString(b)))
+	}
+	return out
+}
+
+// TestStreamHoldFixedRaw is TestStreamHoldFixed's first case, kept by
+// its own name: raw starts of the value.
+func TestStreamHoldFixedRaw(t *testing.T) {
+	const value = "sk-Q7x2Lm9Pz4"
+	r := newRedactor([]byte(prefix), []byte(value))
+	defer r.clear()
+	hold := r.hold()
 	filler := bytes.Repeat([]byte("0123456789"), 20)
 	for k := 1; k < len(value); k++ {
 		var outs [2][]byte
@@ -193,7 +374,11 @@ func TestStreamWipe(t *testing.T) {
 	for i := len(s.pending); i < cap(s.pending); i++ {
 		held[i] = 'x'
 	}
+	s.run, s.next = 3, 2 // as a held run leaves them
 	s.wipe()
+	if s.run != 0 || s.next != 0 {
+		t.Error("wipe left a held run")
+	}
 	if len(s.pending) != 0 || bytes.ContainsFunc(held, func(r rune) bool { return r != 0 }) {
 		t.Errorf("after wipe: %d held, %q", len(s.pending), held)
 	}

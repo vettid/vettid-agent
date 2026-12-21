@@ -85,16 +85,26 @@ func (r *redactor) clear() { r.set.Clear() }
 // until it ends at or before that point: then every occurrence that
 // overlaps it starts before that point too, and so is complete and in
 // the run. What it holds depends on the bytes only through complete
-// occurrences, never on a partial match. A run longer than runRoom (only
-// a value that overlaps itself, repeated, makes one) cannot be held, and
-// the answer is cut.
+// occurrences, never on a partial match.
+//
+// A held run is scanned once: each feed goes on from where the last one
+// stopped. A run longer than runRoom (64 KiB) cuts the answer, on its
+// length alone: occurrences of forms that overlap themselves or one
+// another, chained, make one. Open refuses a value whose longest form is
+// longer than runRoom, so a single occurrence never does. Each read is
+// taken in parts that fit, so whether the answer is cut depends on the
+// bytes, not on how the host's writes were split.
 type stream struct {
 	r       *redactor
 	pending []byte // the raw bytes held: hold(), or a run and what follows it
+	run     int    // held: the run is pending[:run]; 0 when none is held
+	next    int    // held: the first place in the run not yet scanned for a longer one
+	work    int    // places scanned, for tests
 }
 
-// runRoom is how much more than hold() and one piece a stream can hold
-// for a run of overlapping occurrences. Tests shorten it.
+// runRoom is the longest run of occurrences a stream holds; its buffer
+// has room for that, hold() and one piece. A package variable tests
+// shorten; no test that changes it runs in parallel.
 var runRoom = 64 << 10
 
 // errRunTooLong: a run of overlapping occurrences outgrew the stream.
@@ -106,22 +116,72 @@ func newStream(r *redactor, piece int) *stream {
 	return &stream{r: r, pending: make([]byte, 0, r.hold()+piece+runRoom)}
 }
 
-// feed takes the next piece (at most the piece size newStream was given)
-// and returns what may be passed on, in a buffer of its own (the caller
-// zeroes it once written), or nil; or errRunTooLong, when the answer
-// must be cut.
+// feed takes the next piece and returns what may be passed on, in a
+// buffer of its own (the caller zeroes it once written), or nil; or
+// errRunTooLong, when the answer must be cut. The piece is taken in
+// parts that fit the free room, each handled before the next.
 func (s *stream) feed(p []byte) ([]byte, error) {
-	if len(s.pending)+len(p) > cap(s.pending) {
-		return nil, errRunTooLong
+	var out []byte
+	for len(p) > 0 {
+		free := cap(s.pending) - len(s.pending)
+		if free == 0 {
+			clear(out)
+			return nil, errRunTooLong
+		}
+		n := min(free, len(p))
+		s.pending = append(s.pending, p[:n]...)
+		p = p[n:]
+		part, err := s.step()
+		if err != nil {
+			clear(out)
+			return nil, err
+		}
+		if len(part) > 0 {
+			if out == nil {
+				out = part
+			} else {
+				out = append(out, part...)
+				clear(part)
+			}
+		}
 	}
-	s.pending = append(s.pending, p...)
+	return out, nil
+}
+
+// step passes on what it can of what is held, or gives errRunTooLong.
+func (s *stream) step() ([]byte, error) {
 	cut := len(s.pending) - s.r.hold()
+	if s.run > 0 {
+		// Go on scanning the held run where the last step stopped, at
+		// places whose every form has been read whole.
+		for ; s.next < s.run && s.next < cut; s.next++ {
+			s.work++
+			s.run = max(s.run, s.next+s.r.set.LongestAt(s.pending, s.next))
+		}
+		if s.run > runRoom {
+			return nil, errRunTooLong
+		}
+		if s.run > cut {
+			return nil, nil // still held
+		}
+		s.run, s.next = 0, 0 // released: it ends before the hold
+	}
 	if cut <= 0 {
 		return nil, nil
 	}
+	s.work += cut
 	spans, _ := s.r.set.Spans(s.pending, cut)
+	for _, sp := range spans {
+		if sp.Mark && sp.End-sp.Start > runRoom {
+			return nil, errRunTooLong // whether it was held or came whole
+		}
+	}
 	if n := len(spans); n > 0 && spans[n-1].Mark && spans[n-1].End > cut {
-		cut = spans[n-1].Start // held whole until it ends before the hold
+		// Held whole until it ends before the hold; the places before
+		// the hold are scanned already.
+		start := spans[n-1].Start
+		s.run, s.next = spans[n-1].End-start, cut-start
+		cut = start
 	}
 	if cut == 0 {
 		return nil, nil
@@ -142,18 +202,27 @@ func sameStart(a, b []byte) bool {
 	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
 }
 
-// end returns the rest, redacted, once the body has ended.
-func (s *stream) end() []byte {
+// end returns the rest, redacted, once the body has ended; or
+// errRunTooLong for a run in it longer than runRoom, as feed would.
+func (s *stream) end() ([]byte, error) {
+	spans, _ := s.r.set.Spans(s.pending, len(s.pending))
+	for _, sp := range spans {
+		if sp.Mark && sp.End-sp.Start > runRoom {
+			s.wipe()
+			return nil, errRunTooLong
+		}
+	}
 	out := s.r.all(s.pending)
 	if sameStart(out, s.pending) {
 		out = slices.Clone(out)
 	}
 	s.wipe()
-	return out
+	return out, nil
 }
 
 // wipe zeroes what is held.
 func (s *stream) wipe() {
 	clear(s.pending[:cap(s.pending)])
 	s.pending = s.pending[:0]
+	s.run, s.next = 0, 0
 }

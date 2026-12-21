@@ -80,3 +80,22 @@ func TestContainsFold(t *testing.T) {
 		t.Error("an empty set found something")
 	}
 }
+
+// TestLongestAt: the longest form found whole at a place, as Spans
+// chooses it; 0 where none is whole, a start of one included.
+func TestLongestAt(t *testing.T) {
+	s := Merge(NewSet([]byte("Bearer sk-9")), NewSet([]byte("sk-9")))
+	defer s.Clear()
+	data := []byte("x Bearer sk-9 sk-9 sk-")
+	for i, want := range map[int]int{0: 0, 2: len("Bearer sk-9"), 9: len("sk-9"), 14: len("sk-9"), 19: 0, 21: 0} {
+		if got := s.LongestAt(data, i); got != want {
+			t.Errorf("at %d: %d, want %d", i, got, want)
+		}
+	}
+	spans, _ := s.Spans(data, len(data))
+	for _, sp := range spans {
+		if sp.Mark && s.LongestAt(data, sp.Start) == 0 {
+			t.Errorf("a mark at %d that LongestAt does not find", sp.Start)
+		}
+	}
+}

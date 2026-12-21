@@ -21,8 +21,9 @@ import (
 
 // TestPauseSameBytes: a host writes agent-chosen bytes at the end of a
 // flushed write and pauses; what the agent has got by then is the same
-// whether those bytes start the value or not (§4.9 "Redaction": the hold
-// does not depend on the bytes).
+// whether those bytes start the value, the whole field, or the base64 or
+// hex of either, or not (§4.9 "Redaction": the hold does not depend on
+// the bytes).
 func TestPauseSameBytes(t *testing.T) {
 	filler := strings.Repeat("0123456789", 40)
 	var mu sync.Mutex
@@ -38,6 +39,11 @@ func TestPauseSameBytes(t *testing.T) {
 	})
 	t.Cleanup(func() { close(release) }) // before the host's Close, which waits for its handlers
 	p := openFor(t, u, binding(secret))
+	r := newRedactor([]byte(prefix), []byte(secret))
+	hold := r.hold()
+	r.clear()
+	// got reads what the agent is sent before the pause: the bytes less
+	// the hold, then nothing more.
 	got := func(g string) string {
 		mu.Lock()
 		guess = g
@@ -47,24 +53,28 @@ func TestPauseSameBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 		_, _ = io.WriteString(c, "GET "+token(p)+"x HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")
-		var all []byte
-		buf := make([]byte, 4096)
-		_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		for {
-			n, err := c.Read(buf)
-			all = append(all, buf[:n]...)
-			if err != nil {
-				break
-			}
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		_, body, _ := strings.Cut(string(all), "\r\n\r\n")
-		return body
+		body := make([]byte, len(filler)+len(g)-hold)
+		if _, err := io.ReadFull(resp.Body, body); err != nil {
+			t.Fatalf("%q: %v", g, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if n, _ := resp.Body.Read(make([]byte, 1)); n != 0 {
+			t.Fatalf("%q: more was sent before the pause", g)
+		}
+		return string(body)
 	}
-	for _, k := range []int{1, 4, 9} {
-		a, b := got(secret[:k]), got(strings.Repeat("#", k))
-		if a != b || a == "" {
-			t.Fatalf("%d bytes: a start of the value gave %q, other bytes %q", k, a, b)
+	for _, form := range encodedStarts(secret) {
+		for _, k := range []int{1, len(form) / 2, len(form) - 1} {
+			a, b := got(form[:k]), got(strings.Repeat("#", k))
+			if a != b || a == "" {
+				t.Fatalf("%d bytes of %q: a start gave %q, other bytes %q", k, form, a, b)
+			}
 		}
 	}
 }
@@ -273,7 +283,7 @@ func TestStreamOverlapExact(t *testing.T) {
 			s := newStream(r, len(c.body))
 			a, err1 := s.feed([]byte(c.body[:first]))
 			b, err2 := s.feed([]byte(c.body[first:]))
-			got := string(a) + string(b) + string(s.end())
+			got := string(a) + string(b) + string(ended(t, s))
 			if err1 != nil || err2 != nil || got != want {
 				t.Errorf("%q, first read %d: %q (%v %v), want %q", c.body, first, got, err1, err2, want)
 			}
@@ -321,18 +331,47 @@ func TestRunTooLongCut(t *testing.T) {
 	runRoom = 1024
 	t.Cleanup(func() { runRoom = 64 << 10 })
 	u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/end" {
+			// Held from the first part; the rest ends the body, within
+			// the hold, so only the stream's end finds it too long.
+			_, _ = io.WriteString(w, "start "+strings.Repeat("a", runRoom-24))
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+			_, _ = io.WriteString(w, strings.Repeat("a", 26))
+			return
+		}
 		_, _ = io.WriteString(w, "start "+strings.Repeat("a", 200<<10))
 	})
 	p := openFor(t, u, binding("aaaa"))
-	resp, err := client.Get(p.BaseURL() + "x")
+	for _, path := range []string{"long", "end"} {
+		resp, err := client.Get(p.BaseURL() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err == nil || !strings.HasPrefix("start ", string(got)) &&
+			(!strings.HasPrefix(string(got), "start ") || strings.Contains(string(got[len("start "):]), "a")) {
+			t.Errorf("%s: %v, got %.40q", path, err, got)
+		}
+	}
+}
+
+// TestOpenLongForm: a value one of whose forms is longer than a stream
+// can hold as one run (here the JSON form of "<", 6 bytes each) is
+// refused at Open; one just short of it opens.
+func TestOpenLongForm(t *testing.T) {
+	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
+	b := binding(strings.Repeat("<", 11<<10))
+	if p, err := Open(b, Options{roots: u.ca.pool, dialAddr: u.srv.Listener.Addr().String()}); err != ErrBinding || p != nil {
+		t.Errorf("11 KiB of <: %v", err)
+	}
+	b = binding(strings.Repeat("<", 10<<10))
+	p, err := Open(b, Options{roots: u.ca.pool, dialAddr: u.srv.Listener.Addr().String()})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("10 KiB of <: %v", err)
 	}
-	got, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err == nil || strings.Contains(string(got), "aaaa") {
-		t.Errorf("%v, got %d bytes", err, len(got))
-	}
+	p.Close()
 }
 
 // TestServerErrorsPass: a host's 500 and 599 pass through as they are.

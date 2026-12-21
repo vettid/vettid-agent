@@ -667,7 +667,12 @@ func (p *Proxy) respondBody(ctx context.Context, w http.ResponseWriter, resp *ht
 	if err != io.EOF {
 		panic(http.ErrAbortHandler)
 	}
-	if piece := s.end(); len(piece) > 0 {
+	piece, err := s.end()
+	if err != nil {
+		p.log.Warn("proxy: a streamed answer was cut off", "reason", err.Error())
+		panic(http.ErrAbortHandler)
+	}
+	if len(piece) > 0 {
 		pass(piece)
 	}
 }
