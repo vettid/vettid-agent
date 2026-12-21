@@ -106,6 +106,8 @@ type Vault struct {
 	held   [][]byte
 	// ownerCheck: see SetOwnerCheck.
 	ownerCheck string
+	// suspended: see SetSuspended.
+	suspended bool
 	// SessionSeconds, if positive, makes the approval grant a first
 	// access session of that length (device.paired session_expires_at).
 	SessionSeconds int
@@ -215,6 +217,22 @@ func (v *Vault) SetFailAcks(fail bool) {
 func (v *Vault) SetOwnerCheck(state string) {
 	v.mu.Lock()
 	v.ownerCheck = state
+	v.mu.Unlock()
+}
+
+// SetGrantListError is GrantListError, set under the lock, so a test may
+// call it while a device runs.
+func (v *Vault) SetGrantListError(code string) {
+	v.mu.Lock()
+	v.GrantListError = code
+	v.mu.Unlock()
+}
+
+// SetSuspended makes leash.grant.list answer that the agent is
+// suspended (under the same grant_seq), or no longer.
+func (v *Vault) SetSuspended(suspended bool) {
+	v.mu.Lock()
+	v.suspended = suspended
 	v.mu.Unlock()
 }
 
@@ -906,9 +924,10 @@ func (v *Vault) toVault(payload []byte) {
 					hook = func() { f(id, typ, body) }
 				}
 				if in.Type == "leash.grant.list" && in.Re == "" {
-					body := `{"grants":[],"suspended":false}`
+					susp := strconv.FormatBool(v.suspended)
+					body := `{"grants":[],"suspended":` + susp + `}`
 					if !v.NoGrantSeq {
-						body = `{"grants":[],"suspended":false,"grant_seq":` + strconv.FormatUint(max(v.GrantSeq, 1), 10) + `}`
+						body = `{"grants":[],"suspended":` + susp + `,"grant_seq":` + strconv.FormatUint(max(v.GrantSeq, 1), 10) + `}`
 					}
 					resp := &envelope.Inner{Type: in.Type, Re: in.ID, Status: envelope.StatusOK, Body: []byte(body)}
 					if v.GrantListError != "" {

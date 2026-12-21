@@ -294,7 +294,10 @@ func TestProxyLinkNextSession(t *testing.T) {
 				l.proxyStatus(c.seen)
 			}
 			px := l.startProxies(slog.New(slog.NewTextHandler(io.Discard, nil)))
-			if l.proxies.Load() != px {
+			l.pxMu.Lock()
+			mine := l.proxies == px
+			l.pxMu.Unlock()
+			if !mine {
 				t.Error("not the link's")
 			}
 			px.mu.Lock()
@@ -321,4 +324,115 @@ func TestProxyLinkWatchEveryMinute(t *testing.T) {
 	tp.startWatchLocked()
 	tp.mu.Unlock()
 	pxWaitFor(t, "four vault.status from the watch", func() bool { return countStatus(v) >= start+4 })
+}
+
+// link is the host's vault link (the MCP session's).
+func (ph *proxyHost) link(t *testing.T) *sessionLink {
+	t.Helper()
+	ph.th.h.mu.Lock()
+	defer ph.th.h.mu.Unlock()
+	if ph.th.h.link == nil {
+		t.Fatal("no link")
+	}
+	return ph.th.h.link.l
+}
+
+// TestProxyLinkMore: more ways the real link reaches the proxies. A
+// leash.grant.list answered owner_check_required (the grants' answer
+// hook) and a request answered session_required each close an open
+// proxy. A suspension the grants learn from their own list closes it
+// through WhenSuspended (the watch), with no event; once suspended, a
+// check (as on any event) closes one through Suspended.
+func TestProxyLinkMore(t *testing.T) {
+	t.Run("grant list owner_check_required", func(t *testing.T) {
+		v := newVault(t)
+		ph := startProxyHost(t, v, 0, nil)
+		tp := ph.last()
+		p := injectOpen(tp, liveSession(t, tp))
+		v.SetGrantListError("owner_check_required")
+		ph.link(t).grants.Relist()
+		pxWaitFor(t, "the proxy to close", p.isClosed)
+	})
+	t.Run("session_required answer", func(t *testing.T) {
+		v := newVault(t)
+		v.OnRequest = func(id, typ string, _ []byte) {
+			if typ == "agent.request" {
+				_, _ = v.SendResponse(id, typ, nil, "session_required")
+			}
+		}
+		ph := startProxyHost(t, v, 0, nil)
+		tp := ph.last()
+		p := injectOpen(tp, liveSession(t, tp))
+		// The request client asks again for a session after the answer;
+		// the call is left to its context.
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = tp.Open(ctx, mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+		}()
+		pxWaitFor(t, "the proxy to close", p.isClosed)
+		cancel()
+		<-done
+	})
+	t.Run("suspended by the grants' own list (watch)", func(t *testing.T) {
+		v := newVault(t)
+		ph := startProxyHost(t, v, 0, nil)
+		tp := ph.last()
+		p := injectOpen(tp, liveSession(t, tp))
+		tp.mu.Lock()
+		tp.startWatchLocked()
+		tp.mu.Unlock()
+		v.SetSuspended(true)
+		ph.link(t).grants.Relist()
+		pxWaitFor(t, "the proxy to close", p.isClosed)
+	})
+	t.Run("suspended, then a check", func(t *testing.T) {
+		v := newVault(t)
+		ph := startProxyHost(t, v, 0, nil)
+		tp := ph.last()
+		p := injectOpen(tp, liveSession(t, tp))
+		v.SetSuspended(true)
+		l := ph.link(t)
+		l.grants.Relist()
+		pxWaitFor(t, "the grants to see the suspension", l.grants.Suspended)
+		time.Sleep(20 * time.Millisecond)
+		if p.isClosed() {
+			t.Fatal("closed before any check")
+		}
+		tp.Check()
+		pxWaitFor(t, "the proxy to close", p.isClosed)
+	})
+}
+
+// TestProxyLinkRefusalLimit: refusals while the vault is held ask
+// vault.status at most once a minute (AGENT-PLAN §4.4), through the real
+// access manager.
+func TestProxyLinkRefusalLimit(t *testing.T) {
+	v := newVault(t)
+	ph := startProxyHost(t, v, 0, nil)
+	tp := ph.last()
+	liveSession(t, tp)
+	time.Sleep(50 * time.Millisecond) // the link's own statuses at start
+	start := countStatus(v)
+	v.SetOwnerCheck("held")
+	tp.OnStatus("held")
+	for range 5 {
+		if _, err := tp.Open(context.Background(), mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"}); !errors.Is(err, request.ErrOwnerCheck) {
+			t.Fatalf("open_proxy: %v", err)
+		}
+	}
+	pxWaitFor(t, "one vault.status", func() bool { return countStatus(v) == start+1 })
+	// Its answer has come: a vault.status without the limit would be
+	// sent again now.
+	time.Sleep(200 * time.Millisecond)
+	for range 5 {
+		if _, err := tp.Open(context.Background(), mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"}); !errors.Is(err, request.ErrOwnerCheck) {
+			t.Fatalf("open_proxy after the status: %v", err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := countStatus(v); n != start+1 {
+		t.Errorf("%d vault.status for 10 refusals within a minute, want 1", n-start)
+	}
 }

@@ -5,7 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 
 	"github.com/vettid/vettid-agent/internal/access"
 	"github.com/vettid/vettid-agent/internal/leash"
@@ -91,12 +90,15 @@ type sessionLink struct {
 	closeOnce                        sync.Once
 	closeErr                         error
 
+	// pxMu guards proxies and ownerCheck, so that a vault.status's state
+	// is applied in order and reaches a holder made at the same time.
+	pxMu sync.Mutex
 	// proxies is the proxies of the MCP session being served, if any:
 	// the link's vault events and statuses reach them.
-	proxies atomic.Pointer[toolProxies]
-	// ownerCheck is the owner check state of the last vault.status, for
-	// the proxies of the next MCP session served.
-	ownerCheck atomic.Pointer[string]
+	proxies *toolProxies
+	// ownerCheck is the owner check state of the last vault.status ("":
+	// none yet), for the proxies of the next MCP session served.
+	ownerCheck string
 }
 
 // open starts the session's vault link under ctx.
@@ -223,7 +225,13 @@ func (l *sessionLink) proxyCheck() {
 	if l == nil {
 		return
 	}
-	if px := l.proxies.Load(); px != nil {
+	// Check reads the access manager and the grants, which may call the
+	// link: it runs without pxMu. It reads the state of the moment, so
+	// order does not matter.
+	l.pxMu.Lock()
+	px := l.proxies
+	l.pxMu.Unlock()
+	if px != nil {
 		px.Check()
 	}
 }
@@ -234,9 +242,12 @@ func (l *sessionLink) proxyStatus(oc string) {
 	if l == nil {
 		return
 	}
-	l.ownerCheck.Store(&oc)
-	if px := l.proxies.Load(); px != nil {
-		px.OnStatus(oc)
+	// OnStatus takes only the holder's own lock.
+	l.pxMu.Lock()
+	defer l.pxMu.Unlock()
+	l.ownerCheck = oc
+	if l.proxies != nil {
+		l.proxies.OnStatus(oc)
 	}
 }
 
@@ -263,7 +274,7 @@ func (a answerHook) OnAnswer(code string, sentWith pairing.Access) {
 // proxyEnv is what an MCP session's proxies read of the link.
 func (l *sessionLink) proxyEnv() proxyEnv {
 	return proxyEnv{Access: l.mgr.Snapshot, Held: l.held, Suspended: l.grants.Suspended,
-		WhenSuspended: l.grants.WhenSuspended, CheckStatus: l.mgr.CheckStatus}
+		WhenSuspended: l.grants.WhenSuspended, CheckHold: l.mgr.CheckHold, CheckStatus: l.mgr.CheckStatus}
 }
 
 // startProxies makes the proxies of an MCP session about to be served,
@@ -272,10 +283,12 @@ func (l *sessionLink) proxyEnv() proxyEnv {
 // them from opening.
 func (l *sessionLink) startProxies(logger *slog.Logger) *toolProxies {
 	px := l.s.Proxies(l.proxyEnv(), l.reqs, logger)
-	if oc := l.ownerCheck.Load(); oc != nil {
-		px.OnStatus(*oc)
+	l.pxMu.Lock()
+	defer l.pxMu.Unlock()
+	if l.ownerCheck != "" {
+		px.OnStatus(l.ownerCheck)
 	}
-	l.proxies.Store(px)
+	l.proxies = px
 	return px
 }
 
@@ -298,7 +311,11 @@ func (l *sessionLink) serve(ctx context.Context, in io.Reader, out io.Writer, en
 	}
 	shutProxies := func() {
 		if px != nil {
-			l.proxies.CompareAndSwap(px, nil)
+			l.pxMu.Lock()
+			if l.proxies == px {
+				l.proxies = nil
+			}
+			l.pxMu.Unlock()
 			px.Shut()
 		}
 	}

@@ -10,7 +10,9 @@ package main
 // at its expires_at, on leash.close_proxy, and as soon as any of those
 // stops being so, or the MCP session ends (the stub leaves, the member
 // is found an administrator, the vault link closes or the service
-// stops).
+// stops). A hold, the daily check due or a suspension also voids every
+// approval not yet used: a request sent before it opens nothing, even
+// once it has ended (owner decision, 2026-12-21).
 
 import (
 	"context"
@@ -66,9 +68,12 @@ type proxyEnv struct {
 	// Suspended and WhenSuspended are internal/leash's.
 	Suspended     func() bool
 	WhenSuspended func() <-chan struct{}
-	// CheckStatus sends vault.status in the background, unless one is
-	// waiting for its answer (access.Manager.CheckStatus); the answer
-	// comes to OnStatus.
+	// CheckHold sends vault.status in the background, at most once a
+	// minute (access.Manager.CheckHold): for a refusal, which comes from
+	// a tool call (AGENT-PLAN §4.4). CheckStatus sends it without that
+	// limit (access.Manager.CheckStatus): for the watch's tick, once a
+	// minute. Their answers come to OnStatus.
+	CheckHold   func()
 	CheckStatus func()
 }
 
@@ -82,6 +87,9 @@ type toolProxies struct {
 	every time.Duration
 	// rearm wakes the watch to watch the suspension again (buffered 1).
 	rearm chan struct{}
+	// wipe zeroes a value no proxy took (request.Result.Wipe); a seam
+	// for tests.
+	wipe func(*request.Result)
 
 	mu     sync.Mutex
 	closed bool
@@ -94,7 +102,12 @@ type toolProxies struct {
 	places int
 	// due: the last vault.status showed the vault held or its daily
 	// check due (OnStatus).
-	due      bool
+	due bool
+	// voids counts the holds, daily checks due and suspensions seen;
+	// voidErr is the last one's refusal. An ask made before the count
+	// moved opens nothing.
+	voids    uint64
+	voidErr  *request.Error
 	byURL    map[string]*heldProxy // by base URL
 	kept     map[string]*proxyAsk  // by request id
 	watching bool
@@ -114,6 +127,11 @@ type heldProxy struct {
 type proxyAsk struct {
 	call mcp.ProxyCall
 	id   string
+	// voids and susp are the holder's count of voids and the agent's
+	// suspension channel when the ask was made: a void or a suspension
+	// since voids its approval.
+	voids uint64
+	susp  <-chan struct{}
 	// place: the ask holds a place (until it is settled without a proxy,
 	// or its proxy closes).
 	place   bool
@@ -130,6 +148,7 @@ func newToolProxies(env proxyEnv, reqs proxyAsker, log *slog.Logger) *toolProxie
 		now:   time.Now,
 		every: proxyWatchEvery,
 		rearm: make(chan struct{}, 1),
+		wipe:  (*request.Result).Wipe,
 		stop:  make(chan struct{}),
 		byURL: map[string]*heldProxy{},
 		kept:  map[string]*proxyAsk{},
@@ -143,6 +162,27 @@ var (
 	errProxyNotFound = &request.Error{Code: mcp.CodeProxyNotFound, Text: mcp.TextProxyNotFound}
 )
 
+// voidLocked voids every approval not yet used, for err: a hold or the
+// daily check due (ErrOwnerCheck). A suspension voids them through the
+// channel each ask keeps. t.mu is held.
+func (t *toolProxies) voidLocked(err *request.Error) {
+	t.voids++
+	t.voidErr = err
+}
+
+// voidedLocked is why a's approval can no longer open a proxy, or nil:
+// a hold, the daily check due or a suspension since a was made. t.mu is
+// held.
+func (t *toolProxies) voidedLocked(a *proxyAsk) *request.Error {
+	switch {
+	case chanClosed(a.susp):
+		return request.ErrSuspended
+	case a.voids != t.voids:
+		return t.voidErr
+	}
+	return nil
+}
+
 // refusalLocked is why no proxy may open now, or nil: the holder shut;
 // the vault held or its daily check due (vault.status is then asked
 // again, so the refusal ends soon after the member's check); the agent
@@ -152,7 +192,7 @@ func (t *toolProxies) refusalLocked() *request.Error {
 	case t.closed:
 		return request.ErrStopped
 	case t.due || t.env.Held():
-		t.env.CheckStatus()
+		t.env.CheckHold()
 		return request.ErrOwnerCheck
 	case t.env.Suspended():
 		return request.ErrSuspended
@@ -186,6 +226,7 @@ func (t *toolProxies) Open(ctx context.Context, c mcp.ProxyCall) (*mcp.ProxyOutc
 	}
 	t.places++
 	a.place = true
+	a.voids, a.susp = t.voids, t.env.WhenSuspended()
 	t.mu.Unlock()
 
 	out, err := t.reqs.Proxy(ctx, request.ProxyRequest{ItemID: c.ItemID, FieldID: c.FieldID, Host: c.Host, Seconds: c.Seconds,
@@ -195,7 +236,7 @@ func (t *toolProxies) Open(ctx context.Context, c mcp.ProxyCall) (*mcp.ProxyOutc
 	case err == nil && out != nil && out.Result != nil:
 		return t.settleOpen(ctx, a, out.RequestID, out.Result)
 	case err == nil && out != nil && out.Pending:
-		if o, err2, settled := t.keep(a, out.RequestID); settled {
+		if o, err2, settled := t.keep(ctx, a, out.RequestID); settled {
 			return o, err2
 		}
 		return &mcp.ProxyOutcome{Pending: &mcp.RunPending{RequestID: out.RequestID, Waiting: out.Waiting, Text: request.TextProxyPending}}, nil
@@ -203,7 +244,7 @@ func (t *toolProxies) Open(ctx context.Context, c mcp.ProxyCall) (*mcp.ProxyOutc
 		// The request goes on (vault_unreachable with its id): its
 		// outcome comes to late, and the place stays held until then.
 		// If it came already, it is the call's.
-		if o, err2, settled := t.keep(a, rerr.RequestID); settled {
+		if o, err2, settled := t.keep(ctx, a, rerr.RequestID); settled {
 			return o, err2
 		}
 		return nil, err
@@ -217,12 +258,27 @@ func (t *toolProxies) Open(ctx context.Context, c mcp.ProxyCall) (*mcp.ProxyOutc
 }
 
 // keep keeps a for leash.check_status under id, and says whether late
-// has settled it already, with its outcome.
-func (t *toolProxies) keep(a *proxyAsk, id string) (*mcp.ProxyOutcome, error, bool) {
+// has settled it already, with its outcome. If the call has ended
+// (ctx), nobody will be given id: the ask ends with ErrProxyLate, and a
+// proxy a late approval opened meanwhile closes.
+func (t *toolProxies) keep(ctx context.Context, a *proxyAsk, id string) (*mcp.ProxyOutcome, error, bool) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	a.id = id
 	t.kept[id] = a
+	if ctx.Err() != nil {
+		var h *heldProxy
+		if a.open != nil {
+			h = t.byURL[a.open.BaseURL]
+		}
+		t.settleLocked(a, request.ErrProxyLate)
+		t.mu.Unlock()
+		if h != nil {
+			h.p.Close()
+			t.finish(a.open.BaseURL, h)
+		}
+		return nil, request.ErrProxyLate, true
+	}
+	defer t.mu.Unlock()
 	if !a.settled {
 		return nil, nil, false
 	}
@@ -260,11 +316,12 @@ func (t *toolProxies) late(a *proxyAsk, id string, res *request.Result, rerr *re
 // expires_at is cut to the access session's end when the vault gave a
 // later one (chosen; not in the spec, which says the vault never does).
 func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, res *request.Result) (o *mcp.ProxyOutcome, err error) {
-	owned, counted := false, false
+	// handled: the value was zeroed here, or a proxy took it.
+	handled, counted := false, false
 	defer func() {
 		// The value is zeroed before Shut can see this opening end.
-		if !owned {
-			res.Wipe()
+		if !handled {
+			t.wipe(res)
 		}
 		if counted {
 			t.wg.Done()
@@ -280,15 +337,24 @@ func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, re
 	refuse := t.refusalLocked()
 	switch {
 	case refuse != nil:
+	case a.settled:
+		// Ended already (its call ended as it went pending): nobody has
+		// its id.
+		refuse = request.ErrProxyLate
 	case ctx != nil && ctx.Err() != nil:
 		refuse = request.ErrProxyLate
 	case pv == nil:
 		refuse = request.ErrProtocol
 	default:
-		refuse = t.sessionRefusal(acc, pv.SentIn)
+		if refuse = t.voidedLocked(a); refuse == nil {
+			refuse = t.sessionRefusal(acc, pv.SentIn)
+		}
 	}
 	if refuse != nil {
 		t.settleLocked(a, refuse)
+		// Zeroed before anything else can see the ask settled.
+		t.wipe(res)
+		handled = true
 		t.mu.Unlock()
 		return nil, refuse
 	}
@@ -319,15 +385,19 @@ func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, re
 		return nil, err
 	}
 	// The proxy owns the header, prefix and value now.
-	owned = true
+	handled = true
 	t.mu.Lock()
+	// A hold or a suspension that came and went while it opened shows in
+	// voidedLocked.
 	refuse = t.refusalLocked()
 	switch {
 	case refuse != nil:
-	case ctx != nil && ctx.Err() != nil:
+	case a.settled, ctx != nil && ctx.Err() != nil:
 		refuse = request.ErrProxyLate
 	default:
-		refuse = t.sessionRefusal(t.env.Access(), pv.SentIn)
+		if refuse = t.voidedLocked(a); refuse == nil {
+			refuse = t.sessionRefusal(t.env.Access(), pv.SentIn)
+		}
 	}
 	if refuse != nil {
 		// Something changed while it opened: it closes, and only then is
@@ -502,6 +572,9 @@ func (t *toolProxies) OnStatus(ownerCheck string) {
 	t.mu.Lock()
 	t.due = ownerCheck == "held" || ownerCheck == "due"
 	due := t.due
+	if due {
+		t.voidLocked(request.ErrOwnerCheck)
+	}
 	t.mu.Unlock()
 	if due {
 		t.closeAll("vault_" + ownerCheck)
@@ -519,7 +592,10 @@ func (t *toolProxies) Check() {
 	switch {
 	case t.due || t.env.Held():
 		why = "vault_held"
+		t.voidLocked(request.ErrOwnerCheck)
 	case t.env.Suspended():
+		// Approvals asked before it are voided by its channel
+		// (voidedLocked).
 		why = "suspended"
 	default:
 		for _, h := range t.byURL {
