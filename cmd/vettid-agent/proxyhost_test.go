@@ -215,14 +215,14 @@ func liveSession(t *testing.T, tp *toolProxies) string {
 func missedOutOfOrder(t *testing.T, v *pairtest.Vault, ph *proxyHost) {
 	t.Helper()
 	g := ph.link(t).grants
-	n := g.MissedSuspensions()
+	n := g.MissedSuspension()
 	for _, b := range []string{`{"grants":[],"suspended":false,"grant_seq":50}`, `{"grants":[],"suspended":true,"grant_seq":49}`} {
 		if _, err := v.SendEvent("leash.grant.updated", []byte(b)); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(50 * time.Millisecond) // in this order
 	}
-	pxWaitFor(t, "the missed suspension to be counted", func() bool { return g.MissedSuspensions() != n })
+	pxWaitFor(t, "the missed suspension to be counted", func() bool { return g.MissedSuspension() != n })
 }
 
 func countStatus(v *pairtest.Vault) int {
@@ -498,11 +498,13 @@ func TestProxyLinkRefusalLimit(t *testing.T) {
 // request, held for approval meanwhile.
 func TestProxyLinkVoids(t *testing.T) {
 	for _, c := range []struct {
-		name   string
+		name string
+		// before, if set, runs before the call is admitted.
+		before func(t *testing.T, v *pairtest.Vault, ph *proxyHost)
 		change func(t *testing.T, v *pairtest.Vault, ph *proxyHost, tp *toolProxies)
 		want   *request.Error
 	}{
-		{"a status held, then ok", func(t *testing.T, v *pairtest.Vault, _ *proxyHost, tp *toolProxies) {
+		{"a status held, then ok", nil, func(t *testing.T, v *pairtest.Vault, _ *proxyHost, tp *toolProxies) {
 			n := tp.env.HoldCount()
 			v.SetOwnerCheck("held")
 			tp.env.CheckStatus()
@@ -510,37 +512,59 @@ func TestProxyLinkVoids(t *testing.T) {
 			v.SetOwnerCheck("ok")
 			pxWaitFor(t, "the hold to end", func() bool { tp.env.CheckStatus(); time.Sleep(5 * time.Millisecond); return !tp.env.Held() })
 		}, request.ErrOwnerCheck},
-		{"a refusal found a hold, then ok", func(t *testing.T, _ *pairtest.Vault, _ *proxyHost, tp *toolProxies) {
+		{"a refusal found a hold, then ok", nil, func(t *testing.T, _ *pairtest.Vault, _ *proxyHost, tp *toolProxies) {
 			tp.OnStatus("held") // the holder's own: the access manager has not counted it
 			if _, err := tp.Open(context.Background(), mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"}); !errors.Is(err, request.ErrOwnerCheck) {
 				t.Fatalf("refusal: %v", err)
 			}
 			tp.OnStatus("ok")
 		}, request.ErrOwnerCheck},
-		{"a resume", func(t *testing.T, _ *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
+		{"a resume", nil, func(t *testing.T, _ *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
 			if !ph.th.h.Resumed() {
 				t.Fatal("no session told")
 			}
 		}, request.ErrProxyNotOpened},
 		// The vault is held, and the connector has not been told: the
 		// vault.status asked before opening finds it.
-		{"a hold not told", func(_ *testing.T, v *pairtest.Vault, _ *proxyHost, _ *toolProxies) {
+		{"a hold not told", nil, func(_ *testing.T, v *pairtest.Vault, _ *proxyHost, _ *toolProxies) {
 			v.SetOwnerCheck("held")
 		}, request.ErrOwnerCheck},
+		// The agent is suspended and the connector has not been told: the
+		// fresh leash.grant.list asked before opening finds it, whatever
+		// comes of the suspended set itself (here: never sent).
+		{"a suspension not told", nil, func(_ *testing.T, v *pairtest.Vault, _ *proxyHost, _ *toolProxies) {
+			v.SetSuspended(true)
+		}, request.ErrSuspended},
 		// The agent was suspended and resumed, and the two sets came out
 		// of order: the suspension was never seen in force.
-		{"a suspension missed", func(t *testing.T, v *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
+		{"a suspension missed", nil, func(t *testing.T, v *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
 			missedOutOfOrder(t, v, ph)
 		}, request.ErrSuspended},
+		// The same late set, but the call was admitted after the set that
+		// resumed the agent: it is not voided.
+		{"a suspension missed before the admission", func(t *testing.T, v *pairtest.Vault, ph *proxyHost) {
+			v.SetGrantSeq(50) // the fresh list before opening: the resumed set
+			if _, err := v.SendEvent("leash.grant.updated", []byte(`{"grants":[],"suspended":false,"grant_seq":50}`)); err != nil {
+				t.Fatal(err)
+			}
+			g := ph.link(t).grants
+			pxWaitFor(t, "the resumed set", func() bool { return g.GrantSeq() == 50 })
+		}, func(t *testing.T, v *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
+			if _, err := v.SendEvent("leash.grant.updated", []byte(`{"grants":[],"suspended":true,"grant_seq":49}`)); err != nil {
+				t.Fatal(err)
+			}
+			g := ph.link(t).grants
+			pxWaitFor(t, "the missed suspension", func() bool { return g.MissedSuspension() == 49 })
+		}, nil},
 		// A change of the display's state may or may not have been a
 		// sleep: the session is checked, and the approval still opens.
-		{"a display change", func(t *testing.T, _ *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
+		{"a display change", nil, func(t *testing.T, _ *pairtest.Vault, ph *proxyHost, _ *toolProxies) {
 			if !ph.th.h.MaySleep() {
 				t.Fatal("no session told")
 			}
 		}, nil},
 		// Control: with no change, the same approval opens.
-		{"no change", func(*testing.T, *pairtest.Vault, *proxyHost, *toolProxies) {}, nil},
+		{"no change", nil, func(*testing.T, *pairtest.Vault, *proxyHost, *toolProxies) {}, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			old := mcpRequestOptions
@@ -559,6 +583,9 @@ func TestProxyLinkVoids(t *testing.T) {
 			ph := startProxyHost(t, v, 0, nil)
 			tp := ph.last()
 			liveSession(t, tp)
+			if c.before != nil {
+				c.before(t, v, ph)
+			}
 			o, err := tp.Open(context.Background(), mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
 			if err != nil || o.Pending == nil {
 				t.Fatalf("not pending: %+v %v", o, err)
@@ -592,5 +619,27 @@ func TestProxyLinkVoids(t *testing.T) {
 				t.Errorf("open %d, places %d", n, places)
 			}
 		})
+	}
+}
+
+// TestProxyLinkUnknownState: the vault's own vault.status carrying an
+// owner check state other than ok, due and held changes nothing: the
+// daily check due stays due for the proxies.
+func TestProxyLinkUnknownState(t *testing.T) {
+	v := newVault(t)
+	ph := startProxyHost(t, v, 20*time.Millisecond, nil)
+	tp := ph.last()
+	liveSession(t, tp)
+	v.SetOwnerCheck("due")
+	pxWaitFor(t, "due", func() bool { tp.mu.Lock(); defer tp.mu.Unlock(); return tp.due })
+	v.SetOwnerCheck("unknown")
+	n := countStatus(v)
+	pxWaitFor(t, "two more statuses", func() bool { return countStatus(v) >= n+2 })
+	time.Sleep(20 * time.Millisecond)
+	tp.mu.Lock()
+	due := tp.due
+	tp.mu.Unlock()
+	if !due {
+		t.Fatal("an unknown state cleared due")
 	}
 }

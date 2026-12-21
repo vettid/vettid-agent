@@ -55,7 +55,45 @@ var (
 	// status did not say whether this agent has an access session, so the
 	// session stays unknown (chosen text; the code is vault_unreachable's).
 	errStatusNoSession = &Error{Code: "vault_unreachable", Text: "Your vault's answer did not say whether this agent has an access session. Try again in a moment."}
+	// errStatusMalformed: a vault.status whose owner check state is not
+	// one of ok, due and held (VAULT-MESSAGING §16); nothing of it is
+	// used (chosen text; the code is vault_unreachable's).
+	errStatusMalformed = &Error{Code: "vault_unreachable", Text: "Your vault's answer could not be read. Try again in a moment."}
+	// ErrStatusRefused: the vault answered vault.status with an error.
+	ErrStatusRefused = errors.New("vault.status refused")
 )
+
+// ValidOwnerCheck reports whether s is an owner check state a
+// vault.status may carry: ok, due or held (VAULT-MESSAGING §16). Any
+// other is not used.
+func ValidOwnerCheck(s string) bool { return s == "ok" || s == "due" || s == "held" }
+
+// sendStatusLocked numbers a vault.status about to be sent (m.mu held).
+func (m *Manager) sendStatusLocked() uint64 {
+	m.statusSent++
+	return m.statusSent
+}
+
+// applyStatus applies the owner check state state (valid) that the
+// vault.status numbered gen was answered with, and tells hook, unless the
+// answer to a vault.status sent after it was applied already. It
+// reports whether it applied it.
+func (m *Manager) applyStatus(gen uint64, state string, hook func(string)) bool {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	m.mu.Lock()
+	if gen <= m.statusApplied {
+		m.mu.Unlock()
+		return false
+	}
+	m.statusApplied = gen
+	m.onStatusLocked(state)
+	m.mu.Unlock()
+	if hook != nil {
+		hook(state)
+	}
+	return true
+}
 
 // Error is an access outcome with a stable code (AGENT-PLAN §4.1).
 type Error struct {
@@ -137,6 +175,13 @@ type Manager struct {
 	statusAt   time.Time
 	checking   bool
 	statusHook func(ownerCheck string)
+	// statusSent numbers each vault.status the manager sends (verify,
+	// checkStatus, StatusNow); statusApplied is the number of the newest
+	// one whose answer was applied. An answer to an older one, arriving
+	// after it, is not applied (applyStatus). applyMu keeps an answer's
+	// OnStatus and its hook together, in order.
+	statusSent, statusApplied uint64
+	applyMu                   sync.Mutex
 	// bg counts the requests running in goroutines of their own (Wait).
 	bg sync.WaitGroup
 
@@ -406,6 +451,7 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 	m.mu.Lock()
 	gen := m.suspectGen
 	hook := m.statusHook
+	sent := m.sendStatusLocked()
 	// The vault's word counts from when the question was sent.
 	_, sentMono := m.clock()
 	m.mu.Unlock()
@@ -433,6 +479,10 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 		// 0.41.0); without it nothing is learned, and the session stays
 		// suspect.
 		return false, errStatusNoSession
+	}
+	if s.OwnerCheck.State != "" && !ValidOwnerCheck(s.OwnerCheck.State) {
+		// Nothing of it is used, the session included: it stays suspect.
+		return false, errStatusMalformed
 	}
 	a := pairing.Access{State: pairing.AccessNone}
 	if string(s.Session) != "null" {
@@ -472,10 +522,7 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 	// The owner check, and the status hook, after the suspicion is cleared:
 	// the hook's taker (internal/leash) may resume work it held off for it.
 	if s.OwnerCheck.State != "" {
-		m.OnStatus(s.OwnerCheck.State)
-		if hook != nil {
-			hook(s.OwnerCheck.State)
-		}
+		m.applyStatus(sent, s.OwnerCheck.State, hook)
 	}
 	return live, nil
 }
@@ -840,8 +887,16 @@ func (m *Manager) OnEvent(ev vaultconn.Event) {
 // OnStatus takes the owner check state of each vault.status
 // (vaultconn.Options.OnStatus).
 func (m *Manager) OnStatus(ownerCheck string) {
+	if !ValidOwnerCheck(ownerCheck) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.onStatusLocked(ownerCheck)
+}
+
+// onStatusLocked is OnStatus with m.mu held, for a valid state.
+func (m *Manager) onStatusLocked(ownerCheck string) {
 	m.held = ownerCheck == "held"
 	if ownerCheck == "held" || ownerCheck == "due" {
 		m.holds++
@@ -888,26 +943,27 @@ func (m *Manager) StatusNow(ctx context.Context) (string, error) {
 	defer cancel()
 	m.mu.Lock()
 	hook := m.statusHook
+	sent := m.sendStatusLocked()
 	m.mu.Unlock()
 	r, err := m.conn.Request(ctx, "vault.status", json.RawMessage(`{}`))
 	if err != nil {
 		return "", err
 	}
 	if !r.OK {
-		return "", fmt.Errorf("vault.status: %s", r.ErrorCode)
+		return "", ErrStatusRefused
 	}
 	var s struct {
 		OwnerCheck struct {
 			State string `json:"state"`
 		} `json:"owner_check"`
 	}
-	if json.Unmarshal(r.Body, &s) != nil || s.OwnerCheck.State == "" {
-		return "", errors.New("vault.status: no owner check state")
+	if json.Unmarshal(r.Body, &s) != nil || !ValidOwnerCheck(s.OwnerCheck.State) {
+		return "", errStatusMalformed
 	}
-	m.OnStatus(s.OwnerCheck.State)
-	if hook != nil {
-		hook(s.OwnerCheck.State)
-	}
+	// Its own answer is returned even if a newer one was applied first:
+	// that one shows in HoldCount and Held, which the caller checks
+	// after.
+	m.applyStatus(sent, s.OwnerCheck.State, hook)
 	return s.OwnerCheck.State, nil
 }
 
@@ -977,6 +1033,7 @@ func (m *Manager) checkStatus(limited bool) {
 	}
 	m.checking, m.statusAt = true, now
 	hook := m.statusHook
+	sent := m.sendStatusLocked()
 	m.bg.Add(1)
 	m.mu.Unlock()
 	go func() {
@@ -997,13 +1054,10 @@ func (m *Manager) checkStatus(limited bool) {
 				State string `json:"state"`
 			} `json:"owner_check"`
 		}
-		if json.Unmarshal(r.Body, &s) != nil || s.OwnerCheck.State == "" {
+		if json.Unmarshal(r.Body, &s) != nil || !ValidOwnerCheck(s.OwnerCheck.State) {
 			return
 		}
-		m.OnStatus(s.OwnerCheck.State)
-		if hook != nil {
-			hook(s.OwnerCheck.State)
-		}
+		m.applyStatus(sent, s.OwnerCheck.State, hook)
 	}()
 }
 

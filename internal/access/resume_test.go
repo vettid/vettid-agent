@@ -440,12 +440,16 @@ func TestVaultWordLapses(t *testing.T) {
 	if !m.VaultNamed(f.Access()) {
 		t.Fatal("the vault's word lapsed before VaultWord")
 	}
+	d := m.DoubtCount()
 	clocks.step(2*time.Second, 2*time.Second) // past VaultWord; the clocks together
 	if m.VaultNamed(f.Access()) {
 		t.Fatal("the vault's word still holds past VaultWord")
 	}
 	if !m.Suspected() {
 		t.Fatal("not suspect once the vault's word lapsed")
+	}
+	if m.DoubtCount() != d {
+		t.Fatal("the lapse counted a doubt: it is no evidence of a sleep")
 	}
 	if err := ensure(t, m); err != nil {
 		t.Fatal(err)
@@ -649,5 +653,86 @@ func TestHoldHook(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Errorf("%s: hook not told", own)
 		}
+	}
+}
+
+// TestStatusEnum: an owner check state other than ok, due and held is
+// not used, by any of the manager's vault.status nor by OnStatus: held,
+// the hold count and the hook are left as they were. StatusNow and
+// verify answer an error.
+func TestStatusEnum(t *testing.T) {
+	for _, st := range []string{"HELD", "locked", "ok "} {
+		f, _, m := setup(none)
+		var mu sync.Mutex
+		hooked := 0
+		m.SetStatusHook(func(string) { mu.Lock(); hooked++; mu.Unlock() })
+		m.OnStatus("held")
+		h := m.HoldCount()
+		body := `{"owner_check":{"state":"` + st + `"},"session":null}`
+		f.answer("vault.status", ok(body))
+		if _, err := m.StatusNow(context.Background()); err == nil {
+			t.Errorf("%q: StatusNow took it", st)
+		}
+		m.CheckStatus()
+		m.Wait()
+		if _, err := m.verify(context.Background()); !errors.Is(err, errStatusMalformed) {
+			t.Errorf("%q: verify: %v", st, err)
+		}
+		m.OnStatus(st)
+		mu.Lock()
+		n := hooked
+		mu.Unlock()
+		if !m.Held() || m.HoldCount() != h || n != 0 {
+			t.Errorf("%q: held %v, holds %d (want %d), hooked %d", st, m.Held(), m.HoldCount(), h, n)
+		}
+		if f.count("vault.status") != 3 {
+			t.Errorf("%q: %d sent", st, f.count("vault.status"))
+		}
+	}
+}
+
+// TestStatusOrder: the answer to a vault.status sent before another,
+// arriving after the other's was applied, is not applied: an older held
+// does not override a newer ok (nor count a hold), and the hook hears
+// only the newer.
+func TestStatusOrder(t *testing.T) {
+	f, _, m := setup(none)
+	var mu sync.Mutex
+	var hooked []string
+	m.SetStatusHook(func(s string) { mu.Lock(); hooked = append(hooked, s); mu.Unlock() })
+	release := make(chan struct{})
+	var calls int
+	f.answer("vault.status", func() (*vaultconn.Response, error) {
+		f.mu.Lock()
+		calls++
+		first := calls == 1
+		f.mu.Unlock()
+		if first {
+			<-release
+			return ok(`{"owner_check":{"state":"held"},"session":null}`)()
+		}
+		return ok(`{"owner_check":{"state":"ok"},"session":null}`)()
+	})
+	done := make(chan string)
+	go func() { st, _ := m.StatusNow(context.Background()); done <- st }()
+	deadline := time.Now().Add(5 * time.Second)
+	for f.count("vault.status") < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("not sent")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h := m.HoldCount()
+	if st, err := m.StatusNow(context.Background()); err != nil || st != "ok" {
+		t.Fatalf("second: %q %v", st, err)
+	}
+	close(release)
+	if st := <-done; st != "held" {
+		t.Errorf("first returned %q, want its own answer", st)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if m.Held() || m.HoldCount() != h || len(hooked) != 1 || hooked[0] != "ok" {
+		t.Errorf("held %v, holds %d (want %d), hooked %v", m.Held(), m.HoldCount(), h, hooked)
 	}
 }

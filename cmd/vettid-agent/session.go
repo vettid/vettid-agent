@@ -127,6 +127,10 @@ func (s session) open(ctx context.Context) (*sessionLink, error) {
 			l.proxyCheck()
 		},
 		OnStatus: func(oc string) {
+			// Only ok, due and held are used (VAULT-MESSAGING §16).
+			if !access.ValidOwnerCheck(oc) {
+				return
+			}
 			mgr.OnStatus(oc)
 			grants.OnStatus(oc)
 			l.proxyStatus(oc)
@@ -279,7 +283,7 @@ func (l *sessionLink) proxyEnv() proxyEnv {
 	return proxyEnv{Access: l.mgr.Snapshot, Held: l.held, Suspended: l.grants.Suspended,
 		WhenSuspended: l.grants.WhenSuspended, CheckHold: l.mgr.CheckHold, CheckStatus: l.mgr.CheckStatus,
 		HoldCount: l.mgr.HoldCount, DoubtCount: l.mgr.DoubtCount, NoteHold: l.mgr.NoteHold,
-		MissedSuspensions: l.grants.MissedSuspensions, StatusNow: l.mgr.StatusNow}
+		GrantSeq: l.grants.GrantSeq, MissedSuspension: l.grants.MissedSuspension, StatusNow: l.mgr.StatusNow, ListNow: l.grants.ListNow}
 }
 
 // startProxies makes the proxies of an MCP session about to be served,

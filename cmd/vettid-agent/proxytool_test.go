@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/access"
+	"github.com/vettid/vettid-agent/internal/leash"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
@@ -29,16 +33,25 @@ type pxEnv struct {
 	holds  int // CheckHold calls
 	// holdCount, doubtCount: HoldCount and DoubtCount (NoteHold adds to
 	// holdCount, as the access manager does).
-	holdCount, doubtCount, missed uint64
-	watched                       int // WhenSuspended calls
+	holdCount, doubtCount uint64
+	// grantSeq, missedSeq: GrantSeq and MissedSuspension.
+	grantSeq, missedSeq uint64
+	watched             int // WhenSuspended calls
 	// status is what StatusNow answers ("": "ok"); statusErr, if set,
 	// fails it; statusAsked counts its calls.
 	status      string
 	statusErr   error
 	statusAsked int
 	// statusIn, if set, is closed as StatusNow begins; StatusNow then
-	// waits for statusGo.
+	// waits for statusGo. statusCtx makes it wait for its context's end
+	// and fail with it. statusDo, if set, runs (with e.mu held) as it
+	// answers.
 	statusIn, statusGo chan struct{}
+	statusCtx          bool
+	statusDo           func(e *pxEnv)
+	// listErr is what ListNow answers; listAsked counts its calls.
+	listErr   error
+	listAsked int
 	// suspendAt, if positive, suspends the agent inside the WhenSuspended
 	// call of that number, before it returns. onHeld, if set, runs (with
 	// e.mu held) inside each Held call.
@@ -72,14 +85,30 @@ func (e *pxEnv) env() proxyEnv {
 			}
 			return e.suspCh
 		},
-		CheckHold:         func() { e.mu.Lock(); e.holds++; e.mu.Unlock() },
-		CheckStatus:       func() { e.mu.Lock(); e.checks++; e.mu.Unlock() },
-		HoldCount:         func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.holdCount },
-		DoubtCount:        func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.doubtCount },
-		NoteHold:          func() { e.mu.Lock(); e.holdCount++; e.mu.Unlock() },
-		MissedSuspensions: func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.missed },
-		StatusNow: func(context.Context) (string, error) {
+		CheckHold:        func() { e.mu.Lock(); e.holds++; e.mu.Unlock() },
+		CheckStatus:      func() { e.mu.Lock(); e.checks++; e.mu.Unlock() },
+		HoldCount:        func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.holdCount },
+		DoubtCount:       func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.doubtCount },
+		NoteHold:         func() { e.mu.Lock(); e.holdCount++; e.mu.Unlock() },
+		GrantSeq:         func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.grantSeq },
+		MissedSuspension: func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.missedSeq },
+		ListNow: func(context.Context) error {
 			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.listAsked++
+			return e.listErr
+		},
+		StatusNow: func(ctx context.Context) (string, error) {
+			e.mu.Lock()
+			if e.statusCtx {
+				e.statusAsked++
+				e.mu.Unlock()
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+			if e.statusDo != nil {
+				e.statusDo(e)
+			}
 			if e.statusIn != nil {
 				in, gate := e.statusIn, e.statusGo
 				e.statusIn = nil
@@ -180,7 +209,7 @@ type pxValue struct {
 func newPxValue(exp time.Time) pxValue {
 	h, p, v := []byte("Authorization"), []byte("Bearer "), []byte("secret-value-1")
 	return pxValue{res: &request.Result{Op: request.OpProxy, Proxy: &request.ProxyValue{ItemID: pxItem, FieldID: "k",
-		Host: "api.example.com", Header: h, Prefix: p, Value: v, ExpiresAt: exp, SentIn: "s1"}}, parts: [][]byte{h, p, v}}
+		Host: "api.example.com", Header: h, Prefix: p, Value: v, ExpiresAt: exp, SentIn: "s1", SentAt: time.Now()}}, parts: [][]byte{h, p, v}}
 }
 
 func (v pxValue) zeroed() bool {
@@ -1251,20 +1280,26 @@ func TestProxySuspendedAtFirstLook(t *testing.T) {
 // within the call.
 func TestProxyStatusBeforeOpen(t *testing.T) {
 	for _, c := range []struct {
-		name   string
-		status string
-		err    error
-		want   *request.Error
+		name    string
+		status  string
+		err     error
+		listErr error
+		want    *request.Error
 	}{
-		{"held", "held", nil, request.ErrOwnerCheck},
-		{"due", "due", nil, request.ErrOwnerCheck},
-		{"no answer", "", errors.New("vault_unreachable"), request.ErrProxyNotOpened},
-		{"ok", "ok", nil, nil},
+		{"list suspended", "ok", nil, leash.ErrSuspended, request.ErrSuspended},
+		{"list held", "ok", nil, access.ErrOwnerCheck, request.ErrOwnerCheck},
+		{"list no answer", "ok", nil, leash.ErrUnconfirmed, request.ErrProxyNotOpened},
+		{"list no session", "ok", nil, leash.ErrNoSession, request.ErrProxyNotOpened},
+		{"held", "held", nil, nil, request.ErrOwnerCheck},
+		{"due", "due", nil, nil, request.ErrOwnerCheck},
+		{"no answer", "", errors.New("vault_unreachable"), nil, request.ErrProxyNotOpened},
+		{"not ok", "unknown", nil, nil, request.ErrProxyNotOpened},
+		{"ok", "ok", nil, nil, nil},
 	} {
 		for _, late := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, late %v", c.name, late), func(t *testing.T) {
 				f := newPxFixture(t)
-				f.env.set(func(e *pxEnv) { e.status, e.statusErr = c.status, c.err })
+				f.env.set(func(e *pxEnv) { e.status, e.statusErr, e.listErr = c.status, c.err, c.listErr })
 				var v pxValue
 				var err error
 				if late {
@@ -1277,10 +1312,10 @@ func TestProxyStatusBeforeOpen(t *testing.T) {
 					_, err = f.call(mcp.ProxyCall{})
 				}
 				f.env.mu.Lock()
-				asked := f.env.statusAsked
+				asked, listed := f.env.statusAsked, f.env.listAsked
 				f.env.mu.Unlock()
-				if asked != 1 {
-					t.Errorf("vault.status asked %d times", asked)
+				if asked != 1 || listed != 1 {
+					t.Errorf("vault.status asked %d times, leash.grant.list %d", asked, listed)
 				}
 				if c.want == nil {
 					if err != nil || len(f.opened) != 1 {
@@ -1297,26 +1332,34 @@ func TestProxyStatusBeforeOpen(t *testing.T) {
 }
 
 // TestProxyMissedSuspension: a suspension the grants learned only out of
-// order voids the calls admitted before it and closes the proxies they
-// opened (on a check); a call admitted after it opens and stays.
+// order (86, after the resume at 87) voids the calls admitted under a
+// lower grant_seq and closes the proxies they opened (on a check); calls
+// admitted under the resume's grant_seq open and stay.
 func TestProxyMissedSuspension(t *testing.T) {
 	f := newPxFixture(t)
+	f.env.set(func(e *pxEnv) { e.grantSeq = 80 })
 	p1, _ := f.openOne()
-	i := f.pending()
-	f.env.set(func(e *pxEnv) { e.missed++ })
-	v := f.approve(i, f.now.Add(time.Minute))
+	before := f.pending()
+	f.env.set(func(e *pxEnv) { e.grantSeq = 87 }) // the resume, applied
+	after := f.pending()
+	f.env.set(func(e *pxEnv) { e.missedSeq = 86 }) // then the suspension, late
+	v := f.approve(before, f.now.Add(time.Minute))
 	if !v.zeroed() || len(f.opened) != 1 {
-		t.Errorf("pending one: zeroed %v, opened %d", v.zeroed(), len(f.opened))
+		t.Errorf("admitted at 80: zeroed %v, opened %d", v.zeroed(), len(f.opened))
 	}
-	if _, _, err := f.tp.Status(context.Background(), fmt.Sprintf("req%d", i+1)); !errors.Is(err, request.ErrSuspended) {
+	if _, _, err := f.tp.Status(context.Background(), fmt.Sprintf("req%d", before+1)); !errors.Is(err, request.ErrSuspended) {
 		t.Errorf("check_status: %v", err)
 	}
+	if v := f.approve(after, f.now.Add(time.Minute)); v.zeroed() || len(f.opened) != 2 {
+		t.Errorf("admitted at 87: zeroed %v, opened %d", v.zeroed(), len(f.opened))
+	}
+	p2 := f.opened[1]
 	p3, _ := f.openOne()
 	f.tp.Check()
-	pxWaitFor(t, "the one admitted before to close", p1.isClosed)
+	pxWaitFor(t, "the one admitted at 80 to close", p1.isClosed)
 	time.Sleep(20 * time.Millisecond)
-	if p3.isClosed() {
-		t.Error("the one admitted after was closed")
+	if p2.isClosed() || p3.isClosed() {
+		t.Error("one admitted at 87 was closed")
 	}
 }
 
@@ -1486,4 +1529,179 @@ func TestProxyLinkStateInWindow(t *testing.T) {
 	if !due {
 		t.Fatal("a status at the holder's making was lost")
 	}
+}
+
+// TestProxyStatusBarrier: what arrives before the status's answer is
+// seen: a suspension, then the answer ok, opens nothing.
+func TestProxyStatusBarrier(t *testing.T) {
+	f := newPxFixture(t)
+	f.env.set(func(e *pxEnv) {
+		e.statusDo = func(e *pxEnv) {
+			if !e.susp {
+				e.susp = true
+				close(e.suspCh)
+			}
+		}
+	})
+	i := f.pending()
+	v := f.approve(i, f.now.Add(time.Minute))
+	if !v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
+		t.Errorf("zeroed %v, opened %d, places %d", v.zeroed(), len(f.opened), f.places())
+	}
+	if _, _, err := f.tp.Status(context.Background(), fmt.Sprintf("req%d", i+1)); !errors.Is(err, request.ErrSuspended) {
+		t.Errorf("check_status: %v", err)
+	}
+}
+
+// TestProxyStatusShut: Shut does not wait for the status before an
+// opening: it is given up, and nothing opens.
+func TestProxyStatusShut(t *testing.T) {
+	f := newPxFixture(t)
+	f.env.set(func(e *pxEnv) { e.statusCtx = true })
+	v := newPxValue(f.now.Add(time.Minute))
+	f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+	got := make(chan error, 1)
+	go func() { _, err := f.call(mcp.ProxyCall{}); got <- err }()
+	pxWaitFor(t, "the status to be asked", func() bool { f.env.mu.Lock(); defer f.env.mu.Unlock(); return f.env.statusAsked == 1 })
+	shut := make(chan struct{})
+	go func() { f.tp.Shut(); close(shut) }()
+	select {
+	case <-shut:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shut waited for the status")
+	}
+	if err := <-got; err == nil || len(f.opened) != 0 || !v.zeroed() {
+		t.Errorf("%v, opened %d, zeroed %v", err, len(f.opened), v.zeroed())
+	}
+}
+
+// TestProxyStatusCallEnded: a call that ends while the status before its
+// opening is asked answers proxy_late, not proxy_not_opened.
+func TestProxyStatusCallEnded(t *testing.T) {
+	f := newPxFixture(t)
+	f.env.set(func(e *pxEnv) { e.statusCtx = true })
+	v := newPxValue(f.now.Add(time.Minute))
+	f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	got := make(chan error, 1)
+	go func() {
+		_, err := f.tp.Open(ctx, mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+		got <- err
+	}()
+	pxWaitFor(t, "the status to be asked", func() bool { f.env.mu.Lock(); defer f.env.mu.Unlock(); return f.env.statusAsked == 1 })
+	cancel()
+	// proxy_not_opened either way; the text says the call had ended.
+	if err := <-got; err != request.ErrProxyLate {
+		t.Errorf("got %v, want ErrProxyLate's text", err)
+	}
+	if len(f.opened) != 0 || !v.zeroed() || f.places() != 0 {
+		t.Errorf("opened %d, zeroed %v, places %d", len(f.opened), v.zeroed(), f.places())
+	}
+}
+
+// TestProxyAdmissionChannel: admission judges a suspension by the channel
+// it reads (closed here while Suspended still says no): refused.
+func TestProxyAdmissionChannel(t *testing.T) {
+	f := newPxFixture(t)
+	f.env.set(func(e *pxEnv) { close(e.suspCh) })
+	if _, err := f.call(mcp.ProxyCall{}); !errors.Is(err, request.ErrSuspended) {
+		t.Errorf("got %v, want suspended", err)
+	}
+	if n := f.asker.count(); n != 0 {
+		t.Errorf("%d requests sent", n)
+	}
+}
+
+// TestStatusFailureLogged: the log names why the status failed from a
+// fixed set, never the error's text.
+func TestStatusFailureLogged(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "no_answer"},
+		{fmt.Errorf("wrapped: %w", context.Canceled), "no_answer"},
+		{access.ErrStatusRefused, "refused"},
+		{&access.Error{Code: "vault_unreachable", Text: "from the vault"}, "unreadable"},
+		{errors.New("anything else"), "unreachable"},
+	} {
+		if got := statusFailure(c.err); got != c.want {
+			t.Errorf("%v: %q, want %q", c.err, got, c.want)
+		}
+	}
+}
+
+// TestProxyApprovalBound: an approval opens a proxy only within
+// ApprovalTTL, the seconds asked (900 if none) and a minute of its
+// request's making, on the monotonic clock: at the bound it opens, past
+// it nothing opens (proxy_not_opened), the value zeroed and the place
+// given back.
+func TestProxyApprovalBound(t *testing.T) {
+	for _, c := range []struct {
+		seconds int
+		bound   time.Duration
+	}{
+		{0, 5*time.Minute + 900*time.Second + time.Minute},
+		{60, 5*time.Minute + 60*time.Second + time.Minute},
+		{3600, 5*time.Minute + 3600*time.Second + time.Minute},
+	} {
+		for _, past := range []bool{false, true} {
+			t.Run(fmt.Sprintf("seconds %d, past %v", c.seconds, past), func(t *testing.T) {
+				f := newPxFixture(t)
+				elapsed := c.bound
+				if past {
+					elapsed += time.Nanosecond
+				}
+				var asked time.Time
+				f.tp.since = func(at time.Time) time.Duration { asked = at; return elapsed }
+				v := newPxValue(f.now.Add(time.Minute))
+				f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+				_, err := f.call(mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com", Seconds: c.seconds})
+				if !asked.Equal(v.res.Proxy.SentAt) {
+					t.Errorf("judged from %v, not the request's making", asked)
+				}
+				if !past {
+					if err != nil || len(f.opened) != 1 {
+						t.Errorf("at the bound: %v, opened %d", err, len(f.opened))
+					}
+					return
+				}
+				if !errors.Is(err, request.ErrProxyExpired) || !v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
+					t.Errorf("past it: %v, zeroed %v, opened %d, places %d", err, v.zeroed(), len(f.opened), f.places())
+				}
+			})
+		}
+	}
+}
+
+// TestProxyStatusFailureLog: a vault.status that fails before an opening
+// is logged once, with why from the fixed set and nothing of the error.
+func TestProxyStatusFailureLog(t *testing.T) {
+	f := newPxFixture(t)
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	f.tp.log = slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, nil))
+	f.env.set(func(e *pxEnv) { e.statusErr = errors.New("text from the vault") })
+	v := newPxValue(f.now.Add(time.Minute))
+	f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+	if _, err := f.call(mcp.ProxyCall{}); err != request.ErrProxyNotOpened {
+		t.Errorf("got %v", err)
+	}
+	mu.Lock()
+	out := buf.String()
+	mu.Unlock()
+	if strings.Count(out, "vault.status before it failed") != 1 || !strings.Contains(out, "why=unreachable") || strings.Contains(out, "text from the vault") {
+		t.Errorf("log: %q", out)
+	}
+}
+
+type lockedWriter struct {
+	w  io.Writer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(b)
 }

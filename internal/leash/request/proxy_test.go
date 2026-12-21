@@ -972,3 +972,56 @@ func TestProxyPending(t *testing.T) {
 		inFlight(t, "Pending", err)
 	}
 }
+
+// TestProxySentAt: a proxy's SentAt is when its request was made, before
+// its first copy, with a monotonic reading; a copy sent again keeps it,
+// and a new request after a withheld value has its own.
+func TestProxySentAt(t *testing.T) {
+	t.Run("sent again", func(t *testing.T) {
+		var first time.Time
+		e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				first = time.Now()
+				time.Sleep(20 * time.Millisecond)
+				return nil, errors.New("lost on the way")
+			}
+			return ok(goodProxy().body()), nil
+		}, nil)
+		out, err := e.c.Proxy(context.Background(), proxyReq())
+		if err == nil && out.Pending {
+			out, err = status(t, e, out.RequestID)
+		}
+		if err != nil || out.Result == nil {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		defer out.Result.Wipe()
+		at := out.Result.Proxy.SentAt
+		if len(e.conn.copies()) != 2 || at.After(first) || !strings.Contains(at.String(), "m=") {
+			t.Errorf("%d copies; SentAt %v, first copy %v", len(e.conn.copies()), at, first)
+		}
+	})
+	t.Run("asked again", func(t *testing.T) {
+		var second time.Time
+		e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				time.Sleep(20 * time.Millisecond)
+				second = time.Now()
+				a := goodProxy()
+				a.value, a.extra = "", `"withheld":true`
+				return ok(a.body()), nil
+			}
+			return ok(goodProxy().body()), nil
+		}, nil)
+		out, err := e.c.Proxy(context.Background(), proxyReq())
+		if err == nil && out.Pending {
+			out, err = status(t, e, out.RequestID)
+		}
+		if err != nil || out.Result == nil {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		defer out.Result.Wipe()
+		if at := out.Result.Proxy.SentAt; at.Before(second) {
+			t.Errorf("SentAt %v is the first request's (answered at %v)", at, second)
+		}
+	})
+}

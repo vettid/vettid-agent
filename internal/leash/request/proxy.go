@@ -243,6 +243,12 @@ type ProxyValue struct {
 	// sending): a proxy opens only in that session, never in one that
 	// replaced it before the answer came (chosen; not in the spec).
 	SentIn string
+	// SentAt is when the request answered was made, just before its
+	// first sending (retransmissions keep it; a new request asked after a
+	// withheld value has its own), with Go's monotonic reading: the
+	// connector opens a proxy only within ApprovalTTL, the seconds asked
+	// and a minute of it (AGENT-PLAN §4.9).
+	SentAt time.Time
 }
 
 // proxyAnswerMembers are the members item.proxy's answer has (§10.11);
@@ -341,7 +347,7 @@ func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	case !exp.After(now):
 		return nil, errProxyExpired
 	}
-	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp, SentIn: e.sentWith.SessionID}
+	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp, SentIn: e.sentWith.SessionID, SentAt: e.created}
 	res := &Result{Op: OpProxy, Proxy: p}
 	var vok, hdok, pok bool
 	p.Value, vok = decodeValue(got["value"])

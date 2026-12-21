@@ -236,6 +236,14 @@ func (v *Vault) SetSuspended(suspended bool) {
 	v.mu.Unlock()
 }
 
+// SetGrantSeq sets the grant_seq the agent's leash.grant.list answer
+// carries, under the vault's lock (GrantSeq, for a vault in use).
+func (v *Vault) SetGrantSeq(seq uint64) {
+	v.mu.Lock()
+	v.GrantSeq = seq
+	v.mu.Unlock()
+}
+
 // Close stops the servers.
 func (v *Vault) Close() { v.srv.Close(); v.alt.Close() }
 

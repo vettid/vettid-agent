@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/access"
+	"github.com/vettid/vettid-agent/internal/leash"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
@@ -82,22 +84,31 @@ type proxyEnv struct {
 	HoldCount  func() uint64
 	DoubtCount func() uint64
 	NoteHold   func()
-	// MissedSuspensions counts the suspensions learned only from a grant
-	// set that arrived after the set that ended them (internal/leash).
-	MissedSuspensions func() uint64
+	// GrantSeq is the grant_seq of the grants held; MissedSuspension, that
+	// of the latest suspension learned only from a set that arrived after
+	// the set that ended it (internal/leash).
+	GrantSeq         func() uint64
+	MissedSuspension func() uint64
 	// StatusNow sends vault.status now and returns the owner check state
 	// it shows (access.Manager.StatusNow): asked once an approval is in,
 	// before its proxy opens.
 	StatusNow func(ctx context.Context) (string, error)
+	// ListNow sends a fresh leash.grant.list now (leash.Manager.ListNow):
+	// nil only if the vault answered it with suspended false. Asked beside
+	// StatusNow.
+	ListNow func(ctx context.Context) error
 }
 
 // toolProxies is the service's mcp.Proxies for one MCP session.
 type toolProxies struct {
-	env   proxyEnv
-	reqs  proxyAsker
-	log   *slog.Logger
-	open  func(proxy.Binding) (openProxy, error)
-	now   func() time.Time
+	env  proxyEnv
+	reqs proxyAsker
+	log  *slog.Logger
+	open func(proxy.Binding) (openProxy, error)
+	now  func() time.Time
+	// since is how long ago a time was, on Go's monotonic clock where it
+	// has a reading (time.Since); a seam for tests.
+	since func(time.Time) time.Duration
 	every time.Duration
 	// rearm wakes the watch to watch the suspension again (buffered 1).
 	rearm chan struct{}
@@ -141,8 +152,8 @@ type proxyAsk struct {
 	// holds, doubts and susp are the counts and the agent's suspension
 	// channel at the ask's admission: a hold, a doubt or a suspension
 	// since voids its approval.
-	holds, doubts, missed uint64
-	susp                  <-chan struct{}
+	holds, doubts, seq uint64
+	susp               <-chan struct{}
 	// place: the ask holds a place (until it is settled without a proxy,
 	// or its proxy closes). opening: a proxy is opening for it; its
 	// place is then given back by the opening, once that has closed
@@ -160,6 +171,7 @@ func newToolProxies(env proxyEnv, reqs proxyAsker, log *slog.Logger) *toolProxie
 		env: env, reqs: reqs, log: log,
 		open:  func(b proxy.Binding) (openProxy, error) { return proxy.Open(b, proxy.Options{Log: log}) },
 		now:   time.Now,
+		since: time.Since,
 		every: proxyWatchEvery,
 		rearm: make(chan struct{}, 1),
 		wipe:  (*request.Result).Wipe,
@@ -183,7 +195,7 @@ var (
 // hold; chosen; not in the spec which answer that gives). t.mu is held.
 func (t *toolProxies) voidedLocked(a *proxyAsk) *request.Error {
 	switch {
-	case chanClosed(a.susp), t.env.MissedSuspensions() != a.missed:
+	case chanClosed(a.susp), t.env.MissedSuspension() > a.seq:
 		return request.ErrSuspended
 	case t.env.HoldCount() != a.holds:
 		return request.ErrOwnerCheck
@@ -232,7 +244,7 @@ func (t *toolProxies) Open(ctx context.Context, c mcp.ProxyCall) (*mcp.ProxyOutc
 	// one since the admission. The suspension is judged by the channel
 	// read here, so the two never disagree.
 	a.susp = t.env.WhenSuspended()
-	a.holds, a.doubts, a.missed = t.env.HoldCount(), t.env.DoubtCount(), t.env.MissedSuspensions()
+	a.holds, a.doubts, a.seq = t.env.HoldCount(), t.env.DoubtCount(), t.env.GrantSeq()
 	if chanClosed(a.susp) {
 		t.mu.Unlock()
 		return nil, request.ErrSuspended
@@ -360,23 +372,7 @@ func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, re
 		t.kept[id] = a
 	}
 	pv := res.Proxy
-	acc := t.env.Access()
-	refuse := t.refusalLocked()
-	switch {
-	case refuse != nil:
-	case a.settled:
-		// Ended already (its call ended as it went pending): nobody has
-		// its id.
-		refuse = request.ErrProxyLate
-	case ctx != nil && ctx.Err() != nil:
-		refuse = request.ErrProxyLate
-	case pv == nil:
-		refuse = request.ErrProtocol
-	default:
-		if refuse = t.voidedLocked(a); refuse == nil {
-			refuse = t.sessionRefusal(acc, pv.SentIn)
-		}
-	}
+	refuse := t.openRefusalLocked(ctx, a, pv)
 	if refuse != nil {
 		t.settleLocked(a, refuse)
 		// Zeroed before anything else can see the ask settled.
@@ -392,11 +388,20 @@ func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, re
 	a.opening = true
 	t.mu.Unlock()
 
-	// The answer may have been sent before a hold the connector has not
-	// been told of: one vault.status, now, decides (AGENT-PLAN §4.9). If
-	// it shows the vault held or due, or can't be had, nothing opens.
-	if refuse := t.statusBeforeOpen(ctx); refuse != nil {
-		t.mu.Lock()
+	// The answer may have been sent before a hold or a suspension the
+	// connector has not been told of: one vault.status and one fresh
+	// leash.grant.list, now, decide (AGENT-PLAN §4.9 "Checks before
+	// opening"). Unless the vault is ok and the agent not suspended, or if
+	// either can't be had, nothing opens. Then everything is checked
+	// again: what arrived before their answers (a suspension, a hold, the
+	// session's end, the call's end) is seen.
+	refuse = t.checksBeforeOpen(ctx)
+	t.mu.Lock()
+	acc := t.env.Access()
+	if refuse == nil {
+		refuse = t.openRefusalLocked(ctx, a, pv)
+	}
+	if refuse != nil {
 		a.opening = false
 		t.settleLocked(a, refuse)
 		t.releaseLocked(a)
@@ -405,6 +410,7 @@ func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, re
 		t.mu.Unlock()
 		return nil, refuse
 	}
+	t.mu.Unlock()
 
 	expires := pv.ExpiresAt
 	if !acc.ExpiresAt.IsZero() && expires.After(acc.ExpiresAt) {
@@ -434,17 +440,7 @@ func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, re
 	t.mu.Lock()
 	// A hold or a suspension that came and went while it opened shows in
 	// voidedLocked.
-	refuse = t.refusalLocked()
-	switch {
-	case refuse != nil:
-	case a.settled, ctx != nil && ctx.Err() != nil:
-		refuse = request.ErrProxyLate
-	default:
-		if refuse = t.voidedLocked(a); refuse == nil {
-			refuse = t.sessionRefusal(t.env.Access(), pv.SentIn)
-		}
-	}
-	if refuse != nil {
+	if refuse = t.openRefusalLocked(ctx, a, pv); refuse != nil {
 		// Something changed while it opened: it closes, and only then is
 		// its place given back (the ask stays opening through the close,
 		// so an ended call does not give it back first).
@@ -469,14 +465,53 @@ func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, re
 	return &mcp.ProxyOutcome{Open: po}, nil
 }
 
+// openRefusalLocked returns why a's approval, carrying pv, may not open
+// (or keep) a proxy now, or nil: the holder's refusal, the ask settled or
+// its call ended (ErrProxyLate: nobody has its id), no binding
+// (ErrProtocol), a change since its admission (voidedLocked), or its
+// access session. t.mu is held.
+func (t *toolProxies) openRefusalLocked(ctx context.Context, a *proxyAsk, pv *request.ProxyValue) *request.Error {
+	if refuse := t.refusalLocked(); refuse != nil {
+		return refuse
+	}
+	switch {
+	case a.settled, ctx != nil && ctx.Err() != nil:
+		return request.ErrProxyLate
+	case pv == nil:
+		return request.ErrProtocol
+	case t.since(pv.SentAt) > approvalBound(a.call.Seconds):
+		return request.ErrProxyExpired
+	}
+	if refuse := t.voidedLocked(a); refuse != nil {
+		return refuse
+	}
+	return t.sessionRefusal(t.env.Access(), pv.SentIn)
+}
+
+// approvalBound is how long after its request was made an approval may
+// still open a proxy, whatever the clocks say (owner decision
+// 2026-12-21; AGENT-PLAN §4.9): the vault's ApprovalTTL, the seconds
+// asked (DefaultProxySeconds if none) and a minute, at most 66 minutes.
+// It is judged on Go's monotonic clock: on Linux and macOS it stops while
+// the computer sleeps (a resume already voids the approval, as a doubt);
+// on Windows it counts the sleep, which only makes the bound shorter.
+func approvalBound(seconds int) time.Duration {
+	if seconds <= 0 {
+		seconds = request.DefaultProxySeconds
+	}
+	return request.ApprovalTTL + time.Duration(seconds)*time.Second + time.Minute
+}
+
 // statusWait bounds the vault.status asked before a proxy opens.
 const statusWait = 30 * time.Second
 
-// statusBeforeOpen asks vault.status (StatusNow) and returns why the
-// proxy may not open, or nil: the vault held or its daily check due
-// (ErrOwnerCheck); no answer (ErrProxyNotOpened, or ErrProxyLate if the
-// call ended meanwhile). It gives up when the holder shuts.
-func (t *toolProxies) statusBeforeOpen(ctx context.Context) *request.Error {
+// checksBeforeOpen asks vault.status (StatusNow) and, beside it, a fresh
+// leash.grant.list (ListNow). It returns nil only if the status shows the
+// vault ok and the list the agent not suspended; else why the proxy may
+// not open: held or its daily check due (ErrOwnerCheck); suspended
+// (ErrSuspended); no usable answer (ErrProxyNotOpened, or ErrProxyLate if
+// the call ended meanwhile). Both are given up when the holder shuts.
+func (t *toolProxies) checksBeforeOpen(ctx context.Context) *request.Error {
 	base := ctx
 	if base == nil {
 		base = context.Background()
@@ -490,17 +525,69 @@ func (t *toolProxies) statusBeforeOpen(ctx context.Context) *request.Error {
 		case <-sctx.Done():
 		}
 	}()
+	listed := make(chan error, 1)
+	go func() { listed <- t.env.ListNow(sctx) }()
 	st, err := t.env.StatusNow(sctx)
+	lerr := <-listed
+	if refuse := t.statusRefusal(ctx, st, err); refuse != nil {
+		return refuse
+	}
+	switch {
+	case lerr == nil:
+		return nil
+	case errors.Is(lerr, access.ErrOwnerCheck):
+		return request.ErrOwnerCheck
+	case errors.Is(lerr, leash.ErrSuspended):
+		return request.ErrSuspended
+	case ctx != nil && ctx.Err() != nil:
+		return request.ErrProxyLate
+	}
+	t.log.Warn("proxy not opened: leash.grant.list before it failed", "why", listFailure(lerr))
+	return request.ErrProxyNotOpened
+}
+
+// statusRefusal maps StatusNow's outcome: nil only for ok.
+func (t *toolProxies) statusRefusal(ctx context.Context, st string, err error) *request.Error {
 	switch {
 	case err != nil && ctx != nil && ctx.Err() != nil:
 		return request.ErrProxyLate
 	case err != nil:
-		t.log.Warn("proxy not opened: vault.status before it failed", "err", err)
+		t.log.Warn("proxy not opened: vault.status before it failed", "why", statusFailure(err))
 		return request.ErrProxyNotOpened
 	case st == "held" || st == "due":
 		return request.ErrOwnerCheck
+	case st != "ok":
+		return request.ErrProxyNotOpened
 	}
 	return nil
+}
+
+// listFailure names, from a fixed set, why ListNow failed, for the log.
+func listFailure(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "no_answer"
+	case errors.Is(err, leash.ErrNoSession):
+		return "session_required"
+	case errors.Is(err, leash.ErrVaultTooOld):
+		return "vault_too_old"
+	}
+	return "unconfirmed"
+}
+
+// statusFailure names, from a fixed set, why StatusNow failed, for the
+// log: nothing the vault wrote is logged.
+func statusFailure(err error) string {
+	var ae *access.Error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "no_answer"
+	case errors.Is(err, access.ErrStatusRefused):
+		return "refused"
+	case errors.As(err, &ae):
+		return "unreadable"
+	}
+	return "unreachable"
 }
 
 // settleLocked settles a without a proxy: err is kept for
@@ -697,9 +784,9 @@ func (t *toolProxies) Check() {
 	default:
 		// Each proxy whose access session has ended or been replaced,
 		// and each admitted before a suspension it never saw.
-		acc, missed := t.env.Access(), t.env.MissedSuspensions()
+		acc, missed := t.env.Access(), t.env.MissedSuspension()
 		t.closeLocked("session_ended", func(h *heldProxy) bool { return t.sessionRefusal(acc, h.session) != nil })
-		t.closeLocked("suspension_missed", func(h *heldProxy) bool { return h.ask.missed != missed })
+		t.closeLocked("suspension_missed", func(h *heldProxy) bool { return missed > h.ask.seq })
 	}
 }
 
