@@ -622,7 +622,7 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 			// never answers success without it.
 			return nil, ErrStopped
 		}
-		res, rerr = expireAtCollect(res, rerr)
+		res, rerr = expireAtCollect(res, rerr, c.conn.ClockSuspect)
 		return c.report(ctx, res, rerr, budgetEnd)
 	}
 	if ctx.Err() != nil {
@@ -714,7 +714,7 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 		// A backstop: a proxy's result is never kept for Status (its
 		// late value goes to Late or is zeroed on arrival), but one that
 		// were would be checked as its call's is.
-		res, rerr := expireAtCollect(res, nil)
+		res, rerr := expireAtCollect(res, nil, c.conn.ClockSuspect)
 		return c.report(ctx, res, rerr, time.Now().Add(c.o.Wait))
 	}
 	rerr := e.err // errors are kept until evicted: they hold no secret
@@ -724,11 +724,12 @@ func (c *Client) Status(ctx context.Context, requestID string) (*Outcome, error)
 
 // handOff is the call that gives Late a late outcome, after the lock.
 // A proxy whose time has run out by then is zeroed and handed on as
-// ErrProxyExpired. Late owns r once it returns; if it panics instead, r
-// is zeroed as the panic unwinds: nothing else holds it.
-func handOff(late func(string, *Result, *Error), id string, r *Result, er *Error) func() {
+// ErrProxyExpired (expireAtCollect, with suspect). Late owns r once it
+// returns; if it panics instead, r is zeroed as the panic unwinds:
+// nothing else holds it.
+func handOff(late func(string, *Result, *Error), id string, r *Result, er *Error, suspect func() bool) func() {
 	return func() {
-		r, er = expireAtCollect(r, er)
+		r, er = expireAtCollect(r, er, suspect)
 		owned := false
 		defer func() {
 			if !owned {
@@ -742,10 +743,16 @@ func handOff(late func(string, *Result, *Error), id string, r *Result, er *Error
 
 // expireAtCollect checks a result again as it is handed over (to its
 // call, or to Late): a proxy whose expires_at has passed since its
-// answer arrived is zeroed, and ErrProxyExpired given instead.
-func expireAtCollect(res *Result, err *Error) (*Result, *Error) {
+// answer arrived is zeroed, and ErrProxyExpired given instead; with the
+// clock's text when suspect (if not nil) says this computer's clock is
+// suspect, the likelier cause then, as for an answer already past on
+// arrival.
+func expireAtCollect(res *Result, err *Error, suspect func() bool) (*Result, *Error) {
 	if res != nil && res.Proxy != nil && !res.Proxy.ExpiresAt.After(proxyNow()) {
 		res.Wipe()
+		if suspect != nil && suspect() {
+			return nil, errProxyExpiredClock
+		}
 		return nil, ErrProxyExpired
 	}
 	return res, err
@@ -1310,7 +1317,7 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		// The run that asked takes its outcome, value and all, after the
 		// lock; Status keeps only ErrRunHandedOn (the run's own answers
 		// are its to give). Likewise a proxy.
-		hand = handOff(e.late, e.id, res, err)
+		hand = handOff(e.late, e.id, res, err, c.conn.ClockSuspect)
 		r := res
 		res, err = nil, handedOn
 		c.log.Info("agent.request: a late outcome was handed to its run or proxy", "op", e.op, "id", e.id, "value", r != nil)

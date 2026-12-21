@@ -390,6 +390,9 @@ var (
 	// arrived, before it was handed over (chosen; not in the spec). One
 	// already past on arrival is ErrProtocol (AGENT-PLAN §4.9 "The end").
 	ErrProxyExpired = &Error{Code: "proxy_not_opened", Text: TextProxyExpired}
+	// errProxyExpiredClock is ErrProxyExpired when this computer's clock
+	// is suspect: the clock's text (chosen; not in the spec).
+	errProxyExpiredClock = &Error{Code: ErrProxyExpired.Code, Text: ErrClockWrong.Text}
 )
 
 // handsOn reports whether op's value goes to something the connector

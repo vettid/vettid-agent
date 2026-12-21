@@ -731,7 +731,7 @@ func proxyResult(t *testing.T, exp time.Time) (*Result, func() [][]byte) {
 func TestHandOff(t *testing.T) {
 	res, bufs := proxyResult(t, time.Now().Add(time.Minute))
 	var got *Result
-	handOff(func(_ string, r *Result, _ *Error) { got = r }, "id", res, nil)()
+	handOff(func(_ string, r *Result, _ *Error) { got = r }, "id", res, nil, nil)()
 	if got != res || allZero(bufs()) {
 		t.Fatal("a live proxy was not handed on whole")
 	}
@@ -739,9 +739,27 @@ func TestHandOff(t *testing.T) {
 
 	res, bufs = proxyResult(t, time.Now().Add(-time.Millisecond))
 	var gerr *Error
-	handOff(func(_ string, r *Result, e *Error) { got, gerr = r, e }, "id", res, nil)()
+	handOff(func(_ string, r *Result, e *Error) { got, gerr = r, e }, "id", res, nil, nil)()
 	if got != nil || gerr != ErrProxyExpired || !allZero(bufs()) {
 		t.Errorf("expired: %+v, %v, zeroed %v", got, gerr, allZero(bufs()))
+	}
+
+	// With this computer's clock suspect, the same proxy is the clock's
+	// text, under the same code; a clock not suspect keeps the plain one.
+	for _, suspect := range []bool{true, false} {
+		res, bufs = proxyResult(t, time.Now().Add(-time.Millisecond))
+		got, gerr = nil, nil
+		handOff(func(_ string, r *Result, e *Error) { got, gerr = r, e }, "id", res, nil, func() bool { return suspect })()
+		want := ErrProxyExpired
+		if suspect {
+			want = errProxyExpiredClock
+		}
+		if got != nil || gerr != want || !allZero(bufs()) {
+			t.Errorf("expired, clock suspect %v: %+v, %v, zeroed %v", suspect, got, gerr, allZero(bufs()))
+		}
+	}
+	if errProxyExpiredClock.Code != ErrProxyExpired.Code || errProxyExpiredClock.Text != ErrClockWrong.Text {
+		t.Errorf("errProxyExpiredClock = %+v", errProxyExpiredClock)
 	}
 
 	res, bufs = proxyResult(t, time.Now().Add(time.Minute))
@@ -751,7 +769,7 @@ func TestHandOff(t *testing.T) {
 				t.Error("no panic")
 			}
 		}()
-		handOff(func(string, *Result, *Error) { panic("late") }, "id", res, nil)()
+		handOff(func(string, *Result, *Error) { panic("late") }, "id", res, nil, nil)()
 	}()
 	if !allZero(bufs()) {
 		t.Error("a value handed to a Late that panicked was left")
