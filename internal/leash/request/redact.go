@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"time"
 )
 
 // Item values must never reach a log or a formatted string by accident
@@ -63,6 +64,8 @@ func (r Result) String() string {
 		return fmt.Sprintf("Result{op: %q, use: %s}", r.Op, r.Use.String())
 	case r.Run != nil:
 		return fmt.Sprintf("Result{op: %q, run: %s}", r.Op, r.Run.String())
+	case r.Proxy != nil:
+		return fmt.Sprintf("Result{op: %q, proxy: %s}", r.Op, r.Proxy.String())
 	default:
 		return fmt.Sprintf("Result{op: %q, catalog: %d items}", r.Op, len(r.Catalog))
 	}
@@ -81,6 +84,8 @@ func (r Result) LogValue() slog.Value {
 		attrs = append(attrs, slog.Any("use", r.Use.LogValue()))
 	case r.Run != nil:
 		attrs = append(attrs, slog.Any("run", r.Run.LogValue()))
+	case r.Proxy != nil:
+		attrs = append(attrs, slog.Any("proxy", r.Proxy.LogValue()))
 	default:
 		attrs = append(attrs, slog.Int("catalog", len(r.Catalog)))
 	}
@@ -133,6 +138,37 @@ func (v RunValue) String() string {
 
 // Format writes String for every verb.
 func (v RunValue) Format(s fmt.State, _ rune) { _, _ = s.Write([]byte(v.String())) }
+
+// String summarises a proxy's answer: the ids, the host and the time,
+// and only the sizes of the header, the prefix and the value.
+func (v ProxyValue) String() string {
+	return fmt.Sprintf("ProxyValue{item_id: %q, field_id: %q, host: %q, expires_at: %s, header: %s, prefix: %s, value: %s}",
+		v.ItemID, v.FieldID, v.Host, v.ExpiresAt.UTC().Format(time.RFC3339), redacted(v.Header), redacted(v.Prefix), redacted(v.Value))
+}
+
+// Format writes String for every verb.
+func (v ProxyValue) Format(s fmt.State, _ rune) { _, _ = s.Write([]byte(v.String())) }
+
+// LogValue logs the proxy's ids, host and sizes, never the header, the
+// prefix or the value.
+func (v ProxyValue) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("item_id", v.ItemID), slog.String("field_id", v.FieldID), slog.String("host", v.Host),
+		slog.String("expires_at", v.ExpiresAt.UTC().Format(time.RFC3339)),
+		slog.Int("header_bytes", len(v.Header)), slog.Int("prefix_bytes", len(v.Prefix)), slog.Int("value_bytes", len(v.Value)))
+}
+
+// MarshalJSON writes what LogValue logs.
+func (v ProxyValue) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		ItemID      string `json:"item_id"`
+		FieldID     string `json:"field_id"`
+		Host        string `json:"host"`
+		ExpiresAt   string `json:"expires_at"`
+		HeaderBytes int    `json:"header_bytes"`
+		PrefixBytes int    `json:"prefix_bytes"`
+		ValueBytes  int    `json:"value_bytes"`
+	}{v.ItemID, v.FieldID, v.Host, v.ExpiresAt.UTC().Format(time.RFC3339), len(v.Header), len(v.Prefix), len(v.Value)})
+}
 
 // LogValue logs the run's ids and the value's size, never the value.
 func (v RunValue) LogValue() slog.Value {
