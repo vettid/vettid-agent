@@ -37,6 +37,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/leash/request"
@@ -70,10 +71,19 @@ var (
 )
 
 // now is the time of day a proxy's expiry is judged by, without a
-// monotonic reading (§4.9 "The end"; a test moves it). The timer that
-// closes a proxy does not run while the machine sleeps, so each request,
-// and CheckClock, also compares the time of day with ExpiresAt.
-var now = func() time.Time { return time.Now().Round(0) }
+// monotonic reading (§4.9 "The end"). The timer that closes a proxy does
+// not run while the machine sleeps, so each request, and CheckClock, also
+// compares the time of day with ExpiresAt.
+func now() time.Time {
+	if f := testClock.Load(); f != nil {
+		return (*f)()
+	}
+	return time.Now().Round(0)
+}
+
+// testClock replaces the time of day in this package's tests; it is
+// read by requests on the server's goroutines, so it is atomic.
+var testClock atomic.Pointer[func() time.Time]
 
 // Binding is what a proxy sends: the bound host and the item's header,
 // prefix and value (VAULT-MESSAGING §10.11), until ExpiresAt. Open takes
@@ -240,7 +250,10 @@ func (p *Proxy) Close() {
 
 var (
 	refuseClosed = &refusal{status: http.StatusServiceUnavailable, code: "proxy_closed"}
-	refuseBusy   = &refusal{status: http.StatusServiceUnavailable, code: "proxy_busy"}
+	// refuseExpired is refuseClosed for a request that found the proxy
+	// past its expiry: the proxy closes once the refusal is written.
+	refuseExpired = &refusal{status: http.StatusServiceUnavailable, code: "proxy_closed"}
+	refuseBusy    = &refusal{status: http.StatusServiceUnavailable, code: "proxy_busy"}
 )
 
 // CheckClock closes the proxy if the time of day has reached ExpiresAt,
@@ -256,8 +269,9 @@ func (p *Proxy) CheckClock() bool {
 }
 
 // enter counts a request in flight, or says why it is refused: the proxy
-// is closing, or past its expiry by the clock (then it closes: its timer
-// may have slept through ExpiresAt), or has maxInFlight requests already.
+// is closing, or past its expiry by the clock (refuseExpired: the caller
+// closes it once the refusal is written, as its timer may have slept
+// through ExpiresAt), or has maxInFlight requests already.
 func (p *Proxy) enter() *refusal {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -265,8 +279,7 @@ func (p *Proxy) enter() *refusal {
 	case p.closed:
 		return refuseClosed
 	case !now().Before(p.expires):
-		go p.Close() // not here: Close takes the lock
-		return refuseClosed
+		return refuseExpired
 	case p.busy >= maxInFlight:
 		return refuseBusy
 	}

@@ -176,3 +176,13 @@ func noSecret(t *testing.T, what, s string) {
 		t.Errorf("%s holds the value: %q", what, s)
 	}
 }
+
+// setClock makes f the time of day the proxy judges expiry by (nil: the
+// real one).
+func setClock(f func() time.Time) {
+	if f == nil {
+		testClock.Store(nil)
+		return
+	}
+	testClock.Store(&f)
+}

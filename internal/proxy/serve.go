@@ -153,6 +153,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if f := p.enter(); f != nil {
 		p.refuse(w, f)
+		if f == refuseExpired {
+			// The refusal first: closing cuts every connection.
+			_ = rc.Flush()
+			go p.Close()
+		}
 		return
 	}
 	defer p.leave()

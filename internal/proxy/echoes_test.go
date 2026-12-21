@@ -151,8 +151,8 @@ func TestCheckOrder(t *testing.T) {
 	if resp, _ := raw(t, p, "GET /nope HTTP/1.1\r\nHost: "+p.listen+"\r\nX_Bad: 1\r\n\r\n"); resp.StatusCode != 403 {
 		t.Errorf("sender before names: %d", resp.StatusCode)
 	}
-	now = func() time.Time { return b.ExpiresAt }
-	t.Cleanup(func() { now = func() time.Time { return time.Now().Round(0) } })
+	setClock(func() time.Time { return b.ExpiresAt })
+	t.Cleanup(func() { setClock(nil) })
 	if resp, _ := raw(t, p, "GET /nope HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n"); resp.StatusCode != 403 {
 		t.Errorf("sender before expiry: %d", resp.StatusCode)
 	}
@@ -189,12 +189,12 @@ func TestCheckClock(t *testing.T) {
 	u := newUpstream(t, func(http.ResponseWriter, *http.Request) {})
 	b := binding(secret)
 	p := openFor(t, u, b)
-	t.Cleanup(func() { now = func() time.Time { return time.Now().Round(0) } })
-	now = func() time.Time { return b.ExpiresAt.Add(-time.Millisecond) }
+	t.Cleanup(func() { setClock(nil) })
+	setClock(func() time.Time { return b.ExpiresAt.Add(-time.Millisecond) })
 	if p.CheckClock() {
 		t.Fatal("closed early")
 	}
-	now = func() time.Time { return b.ExpiresAt }
+	setClock(func() time.Time { return b.ExpiresAt })
 	if !p.CheckClock() {
 		t.Fatal("not closed at ExpiresAt")
 	}

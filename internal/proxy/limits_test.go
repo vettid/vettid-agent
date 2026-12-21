@@ -191,8 +191,8 @@ func TestExpiredByClock(t *testing.T) {
 	if resp, _ := get(t, p, "x"); resp.StatusCode != 200 {
 		t.Fatal(resp.StatusCode)
 	}
-	now = func() time.Time { return b.ExpiresAt }
-	t.Cleanup(func() { now = func() time.Time { return time.Now().Round(0) } })
+	setClock(func() time.Time { return b.ExpiresAt })
+	t.Cleanup(func() { setClock(nil) })
 	if resp, body := get(t, p, "x"); resp.StatusCode != 503 || body != `{"code":"proxy_closed"}` {
 		t.Errorf("past expiry: %d %q", resp.StatusCode, body)
 	}
