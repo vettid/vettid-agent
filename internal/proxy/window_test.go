@@ -172,7 +172,9 @@ func TestTargetCharacters(t *testing.T) {
 	p := openFor(t, u, binding(secret))
 	for _, target := range []string{"a{b", "a}b", "a|b", "a^b", "a`b", "a\"b", "a<b", "a>b", "a" + string(rune(0xe9)) + "b",
 		"a%zz", "a%4", "a%", "a" + string([]byte{0x7f}) + "b", "a\\b", "a[b", "a]b", "a[]?x=1", "a?x={1}", "a?x=1|2",
-		"a?x=" + string(rune(0xe9)), "a?x=\"y\"", "a?x=^"} {
+		"a?x=" + string(rune(0xe9)), "a?x=\"y\"", "a?x=^", "a?x=\\", "a?x=<", "a?x=>", "a?x=`", "a?x=" + string([]byte{0x7f}),
+		// An encoded "?" opens no query.
+		"a%3Fb[", "a%3f]"} {
 		resp, body := raw(t, p, "GET "+token(p)+target+" HTTP/1.1\r\nHost: "+p.listen+"\r\n\r\n")
 		if resp.StatusCode != 400 || string(body) != `{"code":"request_refused"}` && !strings.HasPrefix(string(body), "400 Bad Request") {
 			t.Errorf("%q: %d %q", target, resp.StatusCode, body)
@@ -187,6 +189,19 @@ func TestTargetCharacters(t *testing.T) {
 	}
 	if g := u.requests(); len(g) != 1 || g[0].uri != "/"+ok {
 		t.Errorf("%v", g)
+	}
+}
+
+// TestServerErrorsPass: a host's 500 and 599 pass through as they are.
+func TestServerErrorsPass(t *testing.T) {
+	var text string
+	u := rawUpstream(t, func(*http.Request) string { return text })
+	p := openFor(t, u, binding(secret))
+	for _, code := range []int{500, 599} {
+		text = "HTTP/1.1 " + strconv.Itoa(code) + " Odd\r\nContent-Length: 4\r\n\r\noops"
+		if resp, body := get(t, p, "x"); resp.StatusCode != code || body != "oops" {
+			t.Errorf("%d: %d %q", code, resp.StatusCode, body)
+		}
 	}
 }
 

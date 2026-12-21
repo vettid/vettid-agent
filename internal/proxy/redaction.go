@@ -51,6 +51,15 @@ func (r *redactor) all(data []byte) []byte {
 	return out
 }
 
+// text is all for a string: the copy it redacts is zeroed once the
+// result is made. (The string given, net/http's, cannot be.)
+func (r *redactor) text(s string) string {
+	b := []byte(s)
+	out := string(r.all(b))
+	clear(b)
+	return out
+}
+
 // hidesIn reports whether a form occurs in name with case folded: a
 // header name net/http canonicalized may hold an echo in another case.
 func (r *redactor) hidesIn(name string) bool { return r.set.ContainsFold([]byte(name)) }

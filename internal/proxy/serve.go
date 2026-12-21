@@ -93,7 +93,8 @@ func (p *Proxy) checkSender(r *http.Request) *refusal {
 // dropped, must be letters, digits and "-" only. Then by its target and
 // framing (400), what net/http passes but this proxy does not send on: a
 // target with a character RFC 3986 does not allow (plainTarget; a
-// fragment among them); declared trailers (a Trailer
+// fragment among them; "[" and "]" pass in the query only); declared
+// trailers (a Trailer
 // header, whether net/http left it among the headers or moved it to the
 // request's trailers); and, as backstops for what net/http refuses or
 // merges today, Content-Length given more than once and a
@@ -118,7 +119,9 @@ func (p *Proxy) checkRequest(r *http.Request) *refusal {
 
 // plainTarget reports whether a request target is made only of what RFC
 // 3986 allows in a path and query: unreserved and sub-delims characters,
-// ":", "@", "/", "?", and "%" followed by two hex digits. Anything else
+// ":", "@", "/", "?", and "%" followed by two hex digits; and "[" and "]"
+// in the query, after the first "?" as sent (an encoded %3F opens none),
+// since many clients send them there unencoded. Anything else
 // ("#" for a fragment, which HTTP does not send, a space, a quote, a
 // brace, a byte past ASCII) is refused (the owner's rule: fail closed on
 // anything unusual).

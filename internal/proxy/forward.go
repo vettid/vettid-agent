@@ -514,7 +514,7 @@ func (p *Proxy) respond(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			continue
 		}
 		for _, v := range vals {
-			out.Add(name, string(p.red.all([]byte(v))))
+			out.Add(name, p.red.text(v))
 		}
 	}
 	if location != "" {
@@ -544,10 +544,10 @@ func (p *Proxy) location(resp *http.Response, target string) (string, *refusal) 
 	default:
 		return "", refuseRedirect
 	}
-	rest, ok := p.rewriteLocation(string(p.red.all([]byte(locs[0]))), target)
+	rest, ok := p.rewriteLocation(p.red.text(locs[0]), target)
 	switch {
 	case ok:
-		return string(p.red.all([]byte(strings.TrimSuffix(p.base, "/") + rest))), nil
+		return p.red.text(strings.TrimSuffix(p.base, "/") + rest), nil
 	case redirects[resp.StatusCode]:
 		return "", refuseRedirect
 	}

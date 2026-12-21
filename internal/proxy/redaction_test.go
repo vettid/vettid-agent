@@ -114,6 +114,11 @@ func TestStreamWipe(t *testing.T) {
 	if !bytes.Contains(held, []byte("sk-Q7x2")) {
 		t.Fatal("the stream holds no start of the value")
 	}
+	// Bytes in the spare room too, as a larger feed leaves before it is
+	// cut back.
+	for i := len(s.pending); i < cap(s.pending); i++ {
+		held[i] = 'x'
+	}
 	s.wipe()
 	if len(s.pending) != 0 || bytes.ContainsFunc(held, func(r rune) bool { return r != 0 }) {
 		t.Errorf("after wipe: %d held, %q", len(s.pending), held)
