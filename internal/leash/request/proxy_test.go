@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/awake"
 	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/vaultconn"
 	"github.com/vettid/vettid-vault/features/itemspec"
@@ -970,5 +971,103 @@ func TestProxyPending(t *testing.T) {
 		t.Fatal("silent: no error")
 	} else {
 		inFlight(t, "Pending", err)
+	}
+}
+
+// TestProxySentAt: a proxy's SentAt is when its request was made, before
+// its first copy, with a monotonic reading, and SentAwake the reading of
+// the clock that counts sleep then; a copy sent again keeps both, and a
+// new request after a withheld value has its own. With no reading of
+// that clock, SentAwakeOK is false.
+func TestProxySentAt(t *testing.T) {
+	t.Run("sent again", func(t *testing.T) {
+		var first time.Time
+		var firstAwake time.Duration
+		e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				first = time.Now()
+				firstAwake, _ = awake.Now()
+				time.Sleep(20 * time.Millisecond)
+				return nil, errors.New("lost on the way")
+			}
+			return ok(goodProxy().body()), nil
+		}, nil)
+		out, err := e.c.Proxy(context.Background(), proxyReq())
+		if err == nil && out.Pending {
+			out, err = status(t, e, out.RequestID)
+		}
+		if err != nil || out.Result == nil {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		defer out.Result.Wipe()
+		at := out.Result.Proxy.SentAt
+		if len(e.conn.copies()) != 2 || at.After(first) || !strings.Contains(at.String(), "m=") {
+			t.Errorf("%d copies; SentAt %v, first copy %v", len(e.conn.copies()), at, first)
+		}
+		if p := out.Result.Proxy; !p.SentAwakeOK || p.SentAwake == 0 || p.SentAwake > firstAwake {
+			t.Errorf("SentAwake %v (ok %v), first copy at %v", p.SentAwake, p.SentAwakeOK, firstAwake)
+		}
+	})
+	t.Run("asked again", func(t *testing.T) {
+		var second time.Time
+		var secondAwake time.Duration
+		e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				time.Sleep(20 * time.Millisecond)
+				second = time.Now()
+				secondAwake, _ = awake.Now()
+				a := goodProxy()
+				a.value, a.extra = "", `"withheld":true`
+				return ok(a.body()), nil
+			}
+			return ok(goodProxy().body()), nil
+		}, nil)
+		out, err := e.c.Proxy(context.Background(), proxyReq())
+		if err == nil && out.Pending {
+			out, err = status(t, e, out.RequestID)
+		}
+		if err != nil || out.Result == nil {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		defer out.Result.Wipe()
+		if at := out.Result.Proxy.SentAt; at.Before(second) {
+			t.Errorf("SentAt %v is the first request's (answered at %v)", at, second)
+		}
+		if p := out.Result.Proxy; !p.SentAwakeOK || p.SentAwake < secondAwake {
+			t.Errorf("SentAwake %v (ok %v) is the first request's (answered at %v)", p.SentAwake, p.SentAwakeOK, secondAwake)
+		}
+	})
+	t.Run("no reading", func(t *testing.T) {
+		old := awakeNow
+		awakeNow = func() (time.Duration, bool) { return 0, false }
+		t.Cleanup(func() { awakeNow = old })
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(goodProxy().body()), nil }, nil)
+		out, err := e.c.Proxy(context.Background(), proxyReq())
+		if err == nil && out.Pending {
+			out, err = status(t, e, out.RequestID)
+		}
+		if err != nil || out.Result == nil {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		defer out.Result.Wipe()
+		if out.Result.Proxy.SentAwakeOK {
+			t.Error("SentAwakeOK with no reading")
+		}
+	})
+}
+
+// TestProxyOutcomeDeadline: a value answered within the call carries the
+// end of the call's budget (Wait from the call's start), for what the
+// connector still does with it before answering.
+func TestProxyOutcomeDeadline(t *testing.T) {
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(goodProxy().body()), nil }, nil)
+	start := time.Now()
+	out, err := e.c.Proxy(context.Background(), proxyReq())
+	if err != nil || out.Result == nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	defer out.Result.Wipe()
+	if d := out.Deadline; d.Before(start.Add(e.c.o.Wait)) || d.After(time.Now().Add(e.c.o.Wait)) {
+		t.Errorf("Deadline %v, want the call's start %v plus %v", d, start, e.c.o.Wait)
 	}
 }

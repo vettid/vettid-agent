@@ -55,7 +55,74 @@ var (
 	// status did not say whether this agent has an access session, so the
 	// session stays unknown (chosen text; the code is vault_unreachable's).
 	errStatusNoSession = &Error{Code: "vault_unreachable", Text: "Your vault's answer did not say whether this agent has an access session. Try again in a moment."}
+	// errStatusMalformed: a vault.status whose owner check state is not
+	// one of ok, due and held (VAULT-MESSAGING §16); nothing of it is
+	// used (chosen text; the code is vault_unreachable's).
+	errStatusMalformed = &Error{Code: "vault_unreachable", Text: "Your vault's answer could not be read. Try again in a moment."}
+	// ErrStatusRefused: the vault answered vault.status with an error.
+	ErrStatusRefused = errors.New("vault.status refused")
 )
+
+// ValidOwnerCheck reports whether s is an owner check state a
+// vault.status may carry: ok, due or held (VAULT-MESSAGING §16). Any
+// other is not used.
+func ValidOwnerCheck(s string) bool { return s == "ok" || s == "due" || s == "held" }
+
+// sendStatusLocked numbers a vault.status about to be sent (m.mu held).
+func (m *Manager) sendStatusLocked() uint64 {
+	m.statusSent++
+	return m.statusSent
+}
+
+// NumberStatus numbers a vault.status the connection is about to send
+// itself (vaultconn.Options.NumberStatus): its answer goes to TakeStatus
+// with the number, in the same order as the manager's own.
+func (m *Manager) NumberStatus() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sendStatusLocked()
+}
+
+// TakeStatus takes the owner check state of the connection's own
+// vault.status numbered n (vaultconn.Options.OnStatus), as the manager's
+// own are taken: OnStatus, then the status hook. A state other than ok,
+// due and held is not used.
+func (m *Manager) TakeStatus(n uint64, ownerCheck string) {
+	if !ValidOwnerCheck(ownerCheck) {
+		return
+	}
+	m.mu.Lock()
+	hook := m.statusHook
+	m.mu.Unlock()
+	m.applyStatus(n, ownerCheck, hook)
+}
+
+// applyStatus takes the owner check state state (valid) that the
+// vault.status numbered gen was answered with. Held or due counts as a
+// hold whatever its number (a hold was seen: an approval given before it
+// is void, and the hold hook closes the proxies). The held flag, and
+// hook, follow it only unless the answer to a vault.status sent after it
+// was applied already; it reports whether they did. Each number is given
+// before its vault.status is sent.
+func (m *Manager) applyStatus(gen uint64, state string, hook func(string)) bool {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	m.mu.Lock()
+	if state == "held" || state == "due" {
+		m.countHoldLocked()
+	}
+	if gen <= m.statusApplied {
+		m.mu.Unlock()
+		return false
+	}
+	m.statusApplied = gen
+	m.held = state == "held"
+	m.mu.Unlock()
+	if hook != nil {
+		hook(state)
+	}
+	return true
+}
 
 // Error is an access outcome with a stable code (AGENT-PLAN §4.1).
 type Error struct {
@@ -137,6 +204,14 @@ type Manager struct {
 	statusAt   time.Time
 	checking   bool
 	statusHook func(ownerCheck string)
+	// statusSent numbers each vault.status the manager sends (verify,
+	// checkStatus, StatusNow); statusApplied is the number of the newest
+	// one whose answer was applied. An answer to an older one, arriving
+	// after it, sets neither the held flag nor the hook, though held or due
+	// is still counted (applyStatus). applyMu keeps an answer's flag and
+	// its hook together, in order.
+	statusSent, statusApplied uint64
+	applyMu                   sync.Mutex
 	// bg counts the requests running in goroutines of their own (Wait).
 	bg sync.WaitGroup
 
@@ -147,6 +222,15 @@ type Manager struct {
 	suspect    bool
 	suspectGen uint64
 	verifying  *flight
+	// holds counts the holds seen (an owner_check_required answer, a
+	// vault.status held or due); doubts counts the resumes, clock jumps
+	// and unanswered requests (Suspect, a jump). See HoldCount and
+	// DoubtCount.
+	holds  uint64
+	doubts uint64
+	// holdHook, if set, is told (in a goroutine of its own) of each hold
+	// the manager's own requests are answered with (SetHoldHook).
+	holdHook func()
 	// vaultLive is the session id the vault last named current in a
 	// vault.status at a moment when this computer's clock already put its
 	// end in the past: the clock is then known to be wrong, and that
@@ -264,6 +348,20 @@ func (m *Manager) Suspect() {
 	m.mu.Unlock()
 }
 
+// Doubt is Suspect on evidence that this computer slept or lost the
+// vault for a while (a resume, a silence): it also counts a doubt
+// (DoubtCount). A suspicion with no evidence (a session's start, a
+// change of the display's state, the periodic suspicion while the
+// display can't be followed) is Suspect alone: counting it would void
+// every approval slower than its period.
+func (m *Manager) Doubt() {
+	m.mu.Lock()
+	m.suspect = true
+	m.suspectGen++
+	m.doubts++
+	m.mu.Unlock()
+}
+
 // jumped reports whether the wall clock moved apart from the monotonic
 // clock by more than ClockJump: the clock was set, or the computer slept
 // (monoNow stops while it sleeps).
@@ -280,12 +378,16 @@ func (m *Manager) checkClockLocked() {
 	if jumped(wall.Sub(m.baseWall), mono-m.baseMono) {
 		m.suspect = true
 		m.suspectGen++
+		m.doubts++
 		m.baseWall, m.baseMono = wall, mono
 	}
 	// The vault's word on a session the local clock puts past its end
 	// holds for VaultWord only: then the session is suspect, so whoever
 	// looks first (Ensure, Verify, Suspected, VaultNamed) checks it with
-	// vault.status rather than taking it as ended.
+	// vault.status rather than taking it as ended. It is no doubt
+	// (DoubtCount): only the word's age, not any sign that the computer
+	// slept or a hold went by, makes it lapse, every VaultWord while the
+	// clocks disagree.
 	if m.vaultLive != "" && mono-m.vaultLiveMono > VaultWord {
 		m.vaultLive = ""
 		m.suspect = true
@@ -379,6 +481,7 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 	m.mu.Lock()
 	gen := m.suspectGen
 	hook := m.statusHook
+	sent := m.sendStatusLocked()
 	// The vault's word counts from when the question was sent.
 	_, sentMono := m.clock()
 	m.mu.Unlock()
@@ -406,6 +509,11 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 		// 0.41.0); without it nothing is learned, and the session stays
 		// suspect.
 		return false, errStatusNoSession
+	}
+	if !ValidOwnerCheck(s.OwnerCheck.State) {
+		// Missing or not one of ok, due and held (VAULT-MESSAGING §16):
+		// nothing of it is used, the session included; it stays suspect.
+		return false, errStatusMalformed
 	}
 	a := pairing.Access{State: pairing.AccessNone}
 	if string(s.Session) != "null" {
@@ -444,12 +552,7 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 	m.mu.Unlock()
 	// The owner check, and the status hook, after the suspicion is cleared:
 	// the hook's taker (internal/leash) may resume work it held off for it.
-	if s.OwnerCheck.State != "" {
-		m.OnStatus(s.OwnerCheck.State)
-		if hook != nil {
-			hook(s.OwnerCheck.State)
-		}
-	}
+	m.applyStatus(sent, s.OwnerCheck.State, hook)
 	return live, nil
 }
 
@@ -534,6 +637,7 @@ func (m *Manager) probe(ctx context.Context) error {
 	case r.ErrorCode == "owner_check_required":
 		m.mu.Lock()
 		m.held = true
+		m.countHoldLocked()
 		m.mu.Unlock()
 		return ErrOwnerCheck
 	default:
@@ -762,6 +866,7 @@ func (m *Manager) request(ctx context.Context, sentAt time.Time) error {
 		return quiet(ErrAccessRequested, m.allowedAfter, "your vault allows one request every 10 minutes")
 	case r.ErrorCode == "owner_check_required":
 		m.held = true
+		m.countHoldLocked()
 		return ErrOwnerCheck
 	default:
 		return fmt.Errorf("the vault refused the access request: %s", r.ErrorCode)
@@ -808,12 +913,100 @@ func (m *Manager) OnEvent(ev vaultconn.Event) {
 	// CheckHold asks at most once per HoldRecheck), as in internal/leash.
 }
 
-// OnStatus takes the owner check state of each vault.status
-// (vaultconn.Options.OnStatus).
+// OnStatus takes the owner check state of a vault.status answered just
+// now, as the newest: numbered at its arrival, without the status hook.
+// A state other than ok, due and held is not used. The connector's own
+// connection uses NumberStatus and TakeStatus instead.
 func (m *Manager) OnStatus(ownerCheck string) {
+	if !ValidOwnerCheck(ownerCheck) {
+		return
+	}
+	m.applyStatus(m.NumberStatus(), ownerCheck, nil)
+}
+
+// HoldCount is the number of holds seen: each owner_check_required
+// answer (to any request, the access manager's own included) and each
+// vault.status held or due, counted where it is seen. An approval given
+// before the count moved is not used (AGENT-PLAN §4.9, owner decision
+// 2026-12-21: a hold voids the approvals not yet used).
+func (m *Manager) HoldCount() uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.held = ownerCheck == "held"
+	return m.holds
+}
+
+// countHoldLocked counts a hold: one of the manager's own requests was
+// answered with owner_check_required, or a vault.status showed held or
+// due. It tells the hold hook. m.mu is held.
+func (m *Manager) countHoldLocked() {
+	m.holds++
+	if h := m.holdHook; h != nil {
+		m.bg.Add(1)
+		go func() { defer m.bg.Done(); h() }()
+	}
+}
+
+// SetHoldHook makes f be told, in a goroutine of its own, of each hold
+// counted here (countHoldLocked): the connector's proxies close at once
+// on it, even on a vault.status held whose answer came after a newer one.
+func (m *Manager) SetHoldHook(f func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.holdHook = f
+}
+
+// StatusNow sends vault.status now, whatever was sent before, and
+// returns the owner check state it shows, once OnStatus and the status
+// hook have it. It is not a tool call's (§4.4's limit is CheckHold's):
+// a proxy's opening asks it once its approval is in, so that a hold the
+// connector has not been told of opens nothing.
+func (m *Manager) StatusNow(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, RequestTimeout)
+	defer cancel()
+	m.mu.Lock()
+	hook := m.statusHook
+	sent := m.sendStatusLocked()
+	m.mu.Unlock()
+	r, err := m.conn.Request(ctx, "vault.status", json.RawMessage(`{}`))
+	if err != nil {
+		return "", err
+	}
+	if !r.OK {
+		return "", ErrStatusRefused
+	}
+	var s struct {
+		OwnerCheck struct {
+			State string `json:"state"`
+		} `json:"owner_check"`
+	}
+	if json.Unmarshal(r.Body, &s) != nil || !ValidOwnerCheck(s.OwnerCheck.State) {
+		return "", errStatusMalformed
+	}
+	// Its own answer is returned even if a newer one was applied first:
+	// that one shows in HoldCount and Held, which the caller checks
+	// after.
+	m.applyStatus(sent, s.OwnerCheck.State, hook)
+	return s.OwnerCheck.State, nil
+}
+
+// NoteHold counts a hold seen elsewhere: a refusal that finds the vault
+// held (the proxies' admission, AGENT-PLAN §4.9).
+func (m *Manager) NoteHold() {
+	m.mu.Lock()
+	m.holds++
+	m.mu.Unlock()
+}
+
+// DoubtCount is the number of times this computer's word on time became
+// doubtful on evidence: a resume or a request left unanswered by a
+// silent vault (Doubt), or a clock jump (looked for now). An approval given before the
+// count moved is not used: the computer may have slept through a hold
+// that has ended since (chosen; not in the spec).
+func (m *Manager) DoubtCount() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.checkClockLocked()
+	return m.doubts
 }
 
 // HoldRecheck is how often, at most, CheckHold asks the vault whether
@@ -862,6 +1055,7 @@ func (m *Manager) checkStatus(limited bool) {
 	}
 	m.checking, m.statusAt = true, now
 	hook := m.statusHook
+	sent := m.sendStatusLocked()
 	m.bg.Add(1)
 	m.mu.Unlock()
 	go func() {
@@ -882,13 +1076,10 @@ func (m *Manager) checkStatus(limited bool) {
 				State string `json:"state"`
 			} `json:"owner_check"`
 		}
-		if json.Unmarshal(r.Body, &s) != nil || s.OwnerCheck.State == "" {
+		if json.Unmarshal(r.Body, &s) != nil || !ValidOwnerCheck(s.OwnerCheck.State) {
 			return
 		}
-		m.OnStatus(s.OwnerCheck.State)
-		if hook != nil {
-			hook(s.OwnerCheck.State)
-		}
+		m.applyStatus(sent, s.OwnerCheck.State, hook)
 	}()
 }
 
@@ -905,7 +1096,7 @@ func (m *Manager) Unanswered(sent time.Time) {
 	if !m.conn.LastContact().Before(sent) {
 		return
 	}
-	m.Suspect()
+	m.Doubt()
 }
 
 // Snapshot returns the access session; a caller takes it before
@@ -930,6 +1121,7 @@ func (m *Manager) OnAnswer(code string, sentWith pairing.Access) {
 	case "owner_check_required":
 		m.mu.Lock()
 		m.held = true
+		m.holds++
 		m.mu.Unlock()
 	}
 }

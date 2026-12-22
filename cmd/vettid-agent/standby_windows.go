@@ -78,6 +78,18 @@ func registerDisplayNotice(h windows.Handle) (func(), error) {
 // (internal/access's clockEvery).
 const unregisteredEvery = 15 * time.Second
 
+// followHostDisplay is followDisplay for the service host h: while the
+// display can't be followed, its session is checked every
+// unregisteredEvery, with no doubt counted (MaySleep): no evidence of a
+// sleep, and counting it would void every proxy approval slower than
+// that.
+func followHostDisplay(ctx context.Context, logger *slog.Logger, h *serviceHost, register func() (func(), error)) func() {
+	return followDisplay(ctx, logger, register, func() { h.MaySleep() }, hostUnregisteredEvery)
+}
+
+// hostUnregisteredEvery is unregisteredEvery, shortened only by tests.
+var hostUnregisteredEvery = unregisteredEvery
+
 // followDisplay registers for the display's state changes (register). If
 // that fails it logs it once and, until ctx ends, calls suspect every
 // every instead: a standby can't be ruled out, so the session is treated

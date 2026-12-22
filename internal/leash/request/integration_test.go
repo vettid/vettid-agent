@@ -133,7 +133,7 @@ func TestOverVault(t *testing.T) {
 			mgr.OnEvent(ev)
 			reqc.OnEvent(ev)
 		},
-		OnStatus: func(oc string) { mgr.OnStatus(oc) }})
+		OnStatus: func(_ uint64, oc string) { mgr.OnStatus(oc) }})
 	if err != nil {
 		t.Fatal(err)
 	}

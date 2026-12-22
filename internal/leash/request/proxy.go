@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/awake"
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
@@ -243,6 +244,24 @@ type ProxyValue struct {
 	// sending): a proxy opens only in that session, never in one that
 	// replaced it before the answer came (chosen; not in the spec).
 	SentIn string
+	// SentAt is when the request answered was made, just before its
+	// first sending (retransmissions keep it; a new request asked after a
+	// withheld value has its own), with Go's monotonic reading: the
+	// connector opens a proxy only within ApprovalTTL, the seconds asked
+	// and a minute of it (AGENT-PLAN §4.9).
+	SentAt time.Time
+	// SentAwake is the reading of a clock that counts sleep
+	// (awake.Now) at SentAt, which the bound is judged on; SentAwakeOK
+	// is false if it could not be read, and then no proxy opens.
+	SentAwake   time.Duration
+	SentAwakeOK bool
+}
+
+// awakeNow reads awake.Now, reporting whether it could; a seam for
+// tests.
+var awakeNow = func() (time.Duration, bool) {
+	d, err := awake.Now()
+	return d, err == nil
 }
 
 // proxyAnswerMembers are the members item.proxy's answer has (§10.11);
@@ -341,7 +360,8 @@ func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	case !exp.After(now):
 		return nil, errProxyExpired
 	}
-	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp, SentIn: e.sentWith.SessionID}
+	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp, SentIn: e.sentWith.SessionID, SentAt: e.created,
+		SentAwake: e.createdAwake, SentAwakeOK: e.createdAwakeOK}
 	res := &Result{Op: OpProxy, Proxy: p}
 	var vok, hdok, pok bool
 	p.Value, vok = decodeValue(got["value"])

@@ -2,6 +2,7 @@ package leash
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 
+	"github.com/vettid/vettid-agent/internal/access"
 	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/vaultconn"
 )
@@ -1090,4 +1092,236 @@ func TestStaleEqualListNarrows(t *testing.T) {
 	e2.listingN(t, 330, false, grant(t, start, spec{id: gid(2), statusAt: e.c.Now()}))
 	e2.m.step(ctx)
 	mustPresent(t, e2, gid(2))
+}
+
+// TestMissedSuspension: a suspension whose set arrives after the set
+// that resumed the agent (out of order) was never in force here: its
+// grant_seq is kept (MissedSuspension), the latest. A suspension seen in
+// force, a set delivered again, or a higher number alone (the vault's
+// one counter serves all its agents) is not. Both with the grants'
+// number known (a list applied) and while it is not (sets applied only
+// as narrowings).
+func TestMissedSuspension(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		t.Run(map[bool]string{true: "number known", false: "number not known"}[known], func(t *testing.T) {
+			e := newEnv(t)
+			now := e.c.Now()
+			g1 := grant(t, now, spec{id: gid(1)})
+			susp := grant(t, now, spec{id: gid(1), noStatus: true})
+			if known {
+				e.listingN(t, 80, false, g1)
+				mustPresent(t, e, gid(1))
+			}
+			e.updateN(t, 85, false, g1) // a jump: other agents' changes
+			if got := e.m.GrantSeq(); got != 85 {
+				t.Fatalf("GrantSeq %d, want 85", got)
+			}
+			if n := e.m.MissedSuspension(); n != 0 {
+				t.Fatalf("a jump counted: %d", n)
+			}
+			e.updateN(t, 87, false, g1) // resumed, its suspension (86) not seen
+			e.updateN(t, 86, true, susp)
+			if n := e.m.MissedSuspension(); n != 86 {
+				t.Fatalf("missed suspension: %d, want 86", n)
+			}
+			if e.m.Suspended() || e.m.GrantSeq() != 87 {
+				t.Errorf("the older set was applied: suspended %v, seq %d", e.m.Suspended(), e.m.GrantSeq())
+			}
+			e.updateN(t, 86, true, susp) // again
+			e.updateN(t, 84, true, susp) // older than one seen suspended
+			if n := e.m.MissedSuspension(); n != 86 {
+				t.Errorf("delivered again, or an older one: %d", n)
+			}
+			e.updateN(t, 88, true, susp) // seen in force
+			e.updateN(t, 90, false, g1)
+			e.updateN(t, 88, true, susp) // its copy, late
+			if n := e.m.MissedSuspension(); n != 86 {
+				t.Errorf("a suspension seen in force, delivered again late: %d", n)
+			}
+			e.updateN(t, 89, true, susp) // a later one, missed
+			if n := e.m.MissedSuspension(); n != 89 {
+				t.Errorf("the latest missed: %d, want 89", n)
+			}
+		})
+	}
+}
+
+// TestListNow: ListNow sends a list of its own even while another is in
+// flight and while failed lists are paced, applies its answer as any
+// list's, and opens only on suspended false.
+func TestListNow(t *testing.T) {
+	t.Run("answers", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			resp func(t *testing.T, e *env) *vaultconn.Response
+			want error
+			susp bool
+		}{
+			{"not suspended", func(t *testing.T, e *env) *vaultconn.Response {
+				return ok(setN(t, 90, false, grant(t, e.c.Now(), spec{id: gid(1), version: 2})))
+			}, nil, false},
+			{"suspended", func(t *testing.T, e *env) *vaultconn.Response {
+				return ok(setN(t, 90, true, grant(t, e.c.Now(), spec{id: gid(1), version: 2, noStatus: true})))
+			}, ErrSuspended, true},
+			{"forbidden", func(*testing.T, *env) *vaultconn.Response { return fail("forbidden") }, ErrSuspended, true},
+			{"held", func(*testing.T, *env) *vaultconn.Response { return fail("owner_check_required") }, access.ErrOwnerCheck, false},
+			{"session_required", func(*testing.T, *env) *vaultconn.Response { return fail("session_required") }, ErrNoSession, false},
+			{"other error", func(*testing.T, *env) *vaultconn.Response { return fail("internal_error") }, ErrUnconfirmed, false},
+			{"no grant_seq", func(*testing.T, *env) *vaultconn.Response {
+				return ok(json.RawMessage(`{"grants":[],"suspended":false}`))
+			}, ErrVaultTooOld, false},
+			{"no suspended member", func(*testing.T, *env) *vaultconn.Response {
+				return ok(json.RawMessage(`{"grants":[],"grant_seq":90}`))
+			}, ErrUnconfirmed, false},
+			// OK and suspended false, but not what is held: Apply did not
+			// take it.
+			{"older than the set held", func(t *testing.T, e *env) *vaultconn.Response {
+				return ok(setN(t, 70, false, grant(t, e.c.Now(), spec{id: gid(1)})))
+			}, ErrUnconfirmed, false},
+			{"a grant in an older version", func(t *testing.T, e *env) *vaultconn.Response {
+				return ok(setN(t, 90, false, grant(t, e.c.Now(), spec{id: gid(1), version: 1})))
+			}, ErrUnconfirmed, false},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				e := newEnv(t)
+				e.listingN(t, 80, false, grant(t, e.c.Now(), spec{id: gid(1), version: 2}))
+				mustPresent(t, e, gid(1))
+				r := c.resp(t, e)
+				e.f.mu.Lock()
+				e.f.list = func() *vaultconn.Response { return r }
+				e.f.mu.Unlock()
+				err := e.m.ListNow(context.Background())
+				if !errors.Is(err, c.want) || c.want == nil && err != nil {
+					t.Errorf("got %v, want %v", err, c.want)
+				}
+				if e.m.Suspended() != c.susp {
+					t.Errorf("suspended %v, want %v (applied as any list)", e.m.Suspended(), c.susp)
+				}
+				if c.name == "forbidden" {
+					// The list that follows is paced, as after a failed one.
+					e.m.mu.Lock()
+					paced := e.m.listFails > 0 && e.m.nextList.After(e.c.Now())
+					e.m.mu.Unlock()
+					if !paced {
+						t.Error("the next list is not paced")
+					}
+				}
+			})
+		}
+	})
+	// Another list of the process's, applied between ListNow's answer
+	// and its reading, changes the shared flags; ListNow reads its own
+	// list's outcome.
+	t.Run("another list between", func(t *testing.T) {
+		for _, c := range []struct {
+			name        string
+			mine, other uint64 // the two answers' grant_seq (80 held; 0: none)
+			// first: the other is applied before its own, not after.
+			first bool
+			want  error
+			// mineVer: the version of grant 1 in its own answer (0: 1,
+			// as held).
+			mineVer uint64
+		}{
+			// Its own is taken; the other's, older, asks for a list.
+			{"its own taken, the other refused", 90, 70, false, nil, 0},
+			// The other, sent after it but applied first, is refused (and
+			// asks for a list): its own, applied next, is still taken.
+			{"the other refused first, its own taken", 90, 70, true, nil, 0},
+			// Its own, older, is refused; the other, sent after it, is
+			// taken (and clears the shared request for a list).
+			{"its own refused, the other taken", 70, 95, false, ErrUnconfirmed, 0},
+			// The other, without grant_seq, is applied after its own and
+			// before it is read: its own is still taken.
+			{"its own taken, the other too old", 90, 0, false, nil, 0},
+			// The other, without grant_seq, is applied first: its own,
+			// applied next, is still taken.
+			{"the other too old first, its own taken", 90, 0, true, nil, 0},
+			// Its own, without grant_seq, is too old, whatever the other
+			// did since.
+			{"its own too old, the other taken", 0, 95, false, ErrVaultTooOld, 0},
+			// Its own, under the number held, lists grant 1 in another
+			// version (not trusted, nor asking for a list itself); the
+			// other is taken.
+			{"its own differs under the same number, the other taken", 80, 95, false, ErrUnconfirmed, 2},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				e := newEnv(t)
+				e.listingN(t, 80, false, grant(t, e.c.Now(), spec{id: gid(1)}))
+				mustPresent(t, e, gid(1))
+				before := e.f.count("leash.grant.list")
+				var n int
+				e.f.mu.Lock()
+				e.f.list = func() *vaultconn.Response {
+					e.f.mu.Lock()
+					n++
+					seq, ver := c.mine, c.mineVer
+					if n > 1 {
+						seq, ver = c.other, 0
+					}
+					e.f.mu.Unlock()
+					return ok(setN(t, seq, false, grant(t, e.c.Now(), spec{id: gid(1), version: ver})))
+				}
+				other := func() {
+					e.m.mu.Lock()
+					conn := e.m.conn
+					e.m.mu.Unlock()
+					_, _ = e.m.listOnce(context.Background(), conn)
+				}
+				if c.first {
+					e.f.beforeList = other
+				} else {
+					e.f.afterList = other
+				}
+				e.f.mu.Unlock()
+				err := e.m.ListNow(context.Background())
+				if !errors.Is(err, c.want) || c.want == nil && err != nil {
+					t.Errorf("got %v, want %v", err, c.want)
+				}
+				if got := e.f.count("leash.grant.list") - before; got != 2 {
+					t.Errorf("%d lists answered, want 2", got)
+				}
+			})
+		}
+	})
+	t.Run("not the one in flight", func(t *testing.T) {
+		e := newEnv(t)
+		release := make(chan struct{})
+		var n int
+		e.f.mu.Lock()
+		e.f.list = func() *vaultconn.Response {
+			e.f.mu.Lock()
+			n++
+			first := n == 1
+			e.f.mu.Unlock()
+			if first {
+				<-release
+			}
+			return ok(setN(t, 95, false))
+		}
+		e.f.mu.Unlock()
+		go func() { _ = e.m.List(context.Background()) }()
+		for e.f.count("leash.grant.list") < 1 {
+			time.Sleep(time.Millisecond)
+		}
+		if err := e.m.ListNow(context.Background()); err != nil {
+			t.Errorf("ListNow: %v", err)
+		}
+		if got := e.f.count("leash.grant.list"); got != 2 {
+			t.Errorf("%d lists sent, want ListNow's own", got)
+		}
+		close(release)
+	})
+	t.Run("not paced", func(t *testing.T) {
+		e := newEnv(t)
+		e.f.mu.Lock()
+		e.f.list = func() *vaultconn.Response { return fail("internal_error") }
+		e.f.mu.Unlock()
+		for range 3 {
+			_ = e.m.ListNow(context.Background())
+		}
+		if got := e.f.count("leash.grant.list"); got != 3 {
+			t.Errorf("%d lists sent while paced, want 3", got)
+		}
+	})
 }

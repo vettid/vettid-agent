@@ -191,6 +191,12 @@ type Manager struct {
 	// learned from that set.
 	seq   uint64
 	floor uint64
+	// suspSeq is the highest grant_seq of a set seen saying suspended
+	// (applied or not); missed is the highest of a suspension learned
+	// only from a set ignored as older than the one held
+	// (MissedSuspension).
+	suspSeq uint64
+	missed  uint64
 	// gen counts what the connector learned outside the sets: not_found
 	// and forbidden (forbidden: the suspension it taught). lists maps the
 	// id of each list this process sent to gen at the time it was sent;
@@ -237,7 +243,29 @@ type Manager struct {
 	fails      map[string]int
 	dead       map[string]bool
 	started    time.Time
+
+	// listTaken: for each answer to a list of this process's that Apply
+	// applied, by its request id, what its own set did (set by applySet
+	// through setConfirmed, setAsked and setTooOld); taken by listOnceSaw.
+	listTaken                         map[string]listOutcome
+	setConfirmed, setAsked, setTooOld bool
 }
+
+// listOutcome is what one list's own answer did when Apply applied it,
+// whatever other lists did to the shared flags since.
+type listOutcome int
+
+const (
+	// listNotTaken: not applied, or its set did not confirm the grants
+	// (older than the set held, refused, malformed, or asking for
+	// another list).
+	listNotTaken listOutcome = iota
+	// listConfirmed: its set confirmed the grants without asking for
+	// another list.
+	listConfirmed
+	// listTooOld: its set had no grant_seq.
+	listTooOld
+)
 
 // New returns a Manager; Bind loads the saved grants (for display only
 // until they are listed again).
@@ -245,7 +273,7 @@ func New(o Options) *Manager {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	m := &Manager{o: o, now: o.Now, log: o.Log, wake: make(chan struct{}, 1), lists: map[string]uint64{},
+	m := &Manager{o: o, now: o.Now, log: o.Log, wake: make(chan struct{}, 1), lists: map[string]uint64{}, listTaken: map[string]listOutcome{},
 		statements: map[string]*statement{}, fetched: map[string]time.Time{}, refreshed: map[string]time.Time{},
 		wanted: map[string]time.Time{}, fails: map[string]int{}, dead: map[string]bool{}, suspendedCh: make(chan struct{})}
 	if m.log == nil {
@@ -334,7 +362,20 @@ func (m *Manager) Apply(batch []vaultconn.Message) {
 				}
 			}
 			delete(m.lists, msg.Re)
+			m.setConfirmed, m.setAsked, m.setTooOld = false, false, false
 			m.applySet(msg.Body, src)
+			if src != fromEvent {
+				// This list's own outcome, whatever other lists do to the
+				// shared flags meanwhile (ListNow reads it).
+				switch {
+				case m.setTooOld:
+					m.listTaken[msg.Re] = listTooOld
+				case m.setConfirmed && !m.setAsked:
+					m.listTaken[msg.Re] = listConfirmed
+				default:
+					m.listTaken[msg.Re] = listNotTaken
+				}
+			}
 		case msg.Re == "" && msg.Type == "device.session.granted":
 			if m.sessionMsgSeen(msg.ID) {
 				continue
@@ -434,7 +475,8 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 	var set grantSet
 	if json.Unmarshal(body, &set) != nil || set.Grants == nil || set.Suspended == nil || len(*set.Grants) > MaxGrants {
 		m.log.Warn("malformed grant set; nothing is presented until the grants are listed again")
-		m.listed, m.needList = false, true
+		m.listed = false
+		m.askListLocked()
 		m.signal()
 		return
 	}
@@ -446,7 +488,8 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 		}
 		// It may have been a revocation: nothing is presented until a
 		// list with a number is applied.
-		m.tooOld, m.needList, m.listed = true, true, false
+		m.tooOld, m.listed, m.setTooOld = true, false, true
+		m.askListLocked()
 		m.listFailed()
 		m.signal()
 		return
@@ -483,11 +526,22 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 		byID[g.ID] = g
 	}
 
+	if *set.Suspended && seq > m.suspSeq {
+		if m.seq != 0 && seq < m.seq || m.seq == 0 && seq < m.floor {
+			// A suspension numbered after any seen, in a set older than
+			// the one held: the agent was suspended and resumed, and the
+			// sets came out of order (§8.4), so it was never seen as
+			// suspended.
+			m.missed = seq
+			m.log.Warn("a suspension arrived after the set that ended it")
+		}
+		m.suspSeq = seq
+	}
 	switch {
 	case m.seq != 0 && seq < m.seq, m.seq == 0 && seq < m.floor:
 		// Older than what is held.
 		if own {
-			m.needList = true
+			m.askListLocked()
 			m.signal()
 		}
 		return
@@ -559,7 +613,7 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 	case m.seq == 0 && !own:
 		m.narrow(byID, *set.Suspended, now)
 		m.floor = max(m.floor, seq)
-		m.needList = true
+		m.askListLocked()
 		m.signal()
 		return
 	}
@@ -573,7 +627,7 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 	for _, g := range in {
 		if old := m.find(g.ID); old != nil && g.Version < old.Version {
 			m.log.Warn("grant in an older version dropped", "grant", g.ID)
-			m.needList = true
+			m.askListLocked()
 			continue
 		}
 		gs = append(gs, g)
@@ -635,13 +689,20 @@ func (m *Manager) clearMarks(suspended bool) {
 	// answers not_found for, and a successful refresh resets it.
 }
 
+// askListLocked asks for another list (m.mu held), and notes that the
+// set being applied asked for it (setAsked).
+func (m *Manager) askListLocked() {
+	m.needList = true
+	m.setAsked = true
+}
+
 // confirmed records that the answer to this process's own list was
 // applied (m.mu held): the grants count as listed in this session; one
 // sent before a mark asks for another, which can clear it.
 func (m *Manager) confirmed(src source) {
-	m.listed = true
+	m.listed, m.setConfirmed = true, true
 	if src == fromOwnStale && (m.forbidden || len(m.dead) > 0) {
-		m.needList = true
+		m.askListLocked()
 	}
 	if !m.needList {
 		m.listFails, m.nextList = 0, time.Time{}
@@ -737,6 +798,31 @@ func (m *Manager) Suspended() bool {
 	return m.suspended
 }
 
+// MissedSuspension is the grant_seq of the latest suspension this
+// process never saw in force (0: none): a grant set saying suspended,
+// numbered above any such set seen, that arrived after a set numbered
+// above it had been applied (the vault suspended and resumed the agent,
+// and the two sets came out of order). The connector's proxies void the
+// calls admitted under a lower GrantSeq, and close the proxies they
+// opened (AGENT-PLAN §4.9).
+func (m *Manager) MissedSuspension() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.missed
+}
+
+// GrantSeq is the grant_seq of the grants held, or, while that is not
+// known, of the highest set applied as a narrowing (0: neither): what a
+// later set is judged older or newer by.
+func (m *Manager) GrantSeq() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.seq != 0 {
+		return m.seq
+	}
+	return m.floor
+}
+
 // WhenSuspended returns a channel that is closed while the agent is
 // suspended: at once if it is now, else when the vault suspends it. Once
 // it is no longer suspended, a later call returns a new channel. Proxies
@@ -823,9 +909,74 @@ func (m *Manager) List(ctx context.Context) error {
 	return ErrUnconfirmed
 }
 
+// ListNow sends a leash.grant.list of its own, now: never one in flight
+// or one sent before it, never the set held, and whatever the failed
+// lists' pacing says. Its answer is applied as any list's (Apply, by
+// grant_seq), so a suspension it shows is recorded. It returns nil only
+// if the vault answered it with suspended false; ErrSuspended if
+// suspended or forbidden; access.ErrOwnerCheck if the vault is held;
+// any other error otherwise. The connector asks it before a proxy opens
+// (AGENT-PLAN §4.9 "Checks before opening").
+func (m *Manager) ListNow(ctx context.Context) error {
+	m.mu.Lock()
+	conn := m.conn
+	m.mu.Unlock()
+	if conn == nil {
+		return ErrUnconfirmed
+	}
+	var resp *vaultconn.Response
+	var own listOutcome
+	_, err := m.listOnceSaw(ctx, conn, func(r *vaultconn.Response, o listOutcome) { resp, own = r, o })
+	switch {
+	case resp == nil:
+		if err == nil {
+			err = ErrUnconfirmed
+		}
+		return err
+	case !resp.OK && resp.ErrorCode == "owner_check_required":
+		return access.ErrOwnerCheck
+	case !resp.OK && err != nil:
+		// listOnce's: ErrSuspended for forbidden, ErrNoSession, or
+		// ErrUnconfirmed with the code.
+		return err
+	case !resp.OK:
+		return ErrUnconfirmed
+	case own == listTooOld:
+		// Its own set had no grant_seq.
+		return ErrVaultTooOld
+	case own != listConfirmed:
+		// An OK answer not applied, or whose own set did not confirm the
+		// grants (older than the set held, refused, or asking for
+		// another list), as Apply recorded it for this list: what it
+		// says is not what is held.
+		return ErrUnconfirmed
+	}
+	// From here on only this list's own outcome is read: listOnceSaw's
+	// error for an OK answer comes from the shared flags (m.tooOld,
+	// m.listed, m.needList), which another list answered meanwhile may
+	// have set.
+	var b struct {
+		Suspended *bool `json:"suspended"`
+	}
+	switch {
+	case json.Unmarshal(resp.Body, &b) != nil || b.Suspended == nil:
+		return ErrUnconfirmed
+	case *b.Suspended:
+		return ErrSuspended
+	}
+	return nil
+}
+
 // listOnce sends one list; done is false when its answer was overtaken
 // (older than what was learned meanwhile, or sent before a mark).
 func (m *Manager) listOnce(ctx context.Context, conn Conn) (done bool, err error) {
+	return m.listOnceSaw(ctx, conn, nil)
+}
+
+// listOnceSaw is listOnce; saw, if set, is given the vault's answer,
+// once its effects are recorded (m.mu not held), and whether Apply
+// recorded for this list's own set (listTaken).
+func (m *Manager) listOnceSaw(ctx context.Context, conn Conn, saw func(*vaultconn.Response, listOutcome)) (done bool, err error) {
 	now := m.now()
 	id, err := envelope.NewULID(now)
 	if err != nil {
@@ -839,7 +990,15 @@ func (m *Manager) listOnce(ctx context.Context, conn Conn) (done bool, err error
 	rctx, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
 	r, err := conn.RequestWithID(rctx, id, "leash.grant.list", json.RawMessage(`{}`))
+	var own listOutcome
+	if saw != nil && err == nil {
+		// Deferred before m.mu is taken: it runs after every return
+		// below has let go of it.
+		defer func() { saw(r, own) }()
+	}
 	m.mu.Lock()
+	own = m.listTaken[id]
+	delete(m.listTaken, id)
 	if err != nil || !r.OK {
 		delete(m.lists, id)
 		m.needList = true
@@ -862,12 +1021,23 @@ func (m *Manager) listOnce(ctx context.Context, conn Conn) (done bool, err error
 		case "owner_check_required":
 			m.held = true
 			out = access.ErrOwnerCheck
+		case "forbidden":
+			// Not an answer the spec lists for an agent's own list (a
+			// suspension comes as suspended: true); taken as leash.status.get's
+			// is, failing secure. The list that follows is paced as after
+			// a failed one.
+			m.forbiddenLocked()
+			m.listFailed()
+			out = ErrSuspended
 		default:
 			m.listFailed()
 			out = fmt.Errorf("%w (the vault answered %s)", ErrUnconfirmed, logID(code))
 		}
 		m.mu.Unlock()
 		m.answer(code, sentWith)
+		if code == "forbidden" {
+			m.signal()
+		}
 		return true, out
 	}
 	defer m.mu.Unlock()
@@ -892,6 +1062,17 @@ func (m *Manager) listOnce(ctx context.Context, conn Conn) (done bool, err error
 		return true, ErrUnconfirmed
 	}
 	return true, nil
+}
+
+// forbiddenLocked records a forbidden answer: the agent is suspended
+// (§10.11), and nothing is presented until a list sent after this says
+// otherwise. m.mu is held.
+func (m *Manager) forbiddenLocked() {
+	m.suspended, m.forbidden, m.saved = true, true, true
+	m.syncSuspendedLocked()
+	m.statements = map[string]*statement{}
+	m.gen++
+	m.needList = true
 }
 
 func (m *Manager) listFailed() {
@@ -950,13 +1131,7 @@ func (m *Manager) refresh(ctx context.Context, id string) error {
 			m.needList = true
 			out = ErrNotGranted
 		case "forbidden":
-			// Suspended (§10.11): nothing is presented until a list sent
-			// after this says otherwise.
-			m.suspended, m.forbidden, m.saved = true, true, true
-			m.syncSuspendedLocked()
-			m.statements = map[string]*statement{}
-			m.gen++
-			m.needList = true
+			m.forbiddenLocked()
 			out = ErrSuspended
 		case "owner_check_required":
 			m.held = true

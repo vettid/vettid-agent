@@ -366,6 +366,10 @@ type Outcome struct {
 	// Waiting: the vault holds the request for the member's approval.
 	Waiting bool
 	Text    string
+	// Deadline, with a Result, is when the call's budget (AG9) ends:
+	// what the caller still does with the result before answering (a
+	// proxy's checks before opening) ends by then.
+	Deadline time.Time
 }
 
 // Client makes agent.request requests. It is safe for concurrent use.
@@ -402,6 +406,10 @@ type entry struct {
 	// its goroutine, in askAgain):
 	wire    string    // the inner id in flight: id, or a new one after askAgain
 	created time.Time // when the request in flight was made
+	// createdAwake is awake.Now at created (createdAwakeOK if it could be
+	// read): the clock that counts sleep.
+	createdAwake   time.Duration
+	createdAwakeOK bool
 	// since: when the tool call began, access check included (set once,
 	// before the request runs); silence is judged from it.
 	since time.Time
@@ -581,6 +589,7 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		return nil, ErrStopped
 	}
 	e.id, e.wire, e.created, e.since = id, id, time.Now(), since
+	e.createdAwake, e.createdAwakeOK = awakeNow()
 	e.sentWith = c.acc.Snapshot()
 	e.poke, e.finished = make(chan struct{}, 1), make(chan struct{})
 	c.mu.Lock()
@@ -852,7 +861,7 @@ func (c *Client) report(ctx context.Context, res *Result, err *Error, deadline t
 		}
 		return nil, err
 	}
-	return &Outcome{Result: res}, nil
+	return &Outcome{Result: res, Deadline: deadline}, nil
 }
 
 // fromAccess converts internal/access's errors.
@@ -988,6 +997,7 @@ func (c *Client) askAgain(e *entry) bool {
 		return false
 	}
 	e.wire, e.created = id, time.Now()
+	e.createdAwake, e.createdAwakeOK = awakeNow()
 	e.waiting, e.exp, e.approvalID = false, time.Time{}, ""
 	c.mu.Unlock()
 	e.sentWith = c.acc.Snapshot()

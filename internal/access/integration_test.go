@@ -79,7 +79,7 @@ func TestStartProbeOverVault(t *testing.T) {
 		rec, _ := pairing.DecodeRecord(raw)
 		var m *access.Manager
 		c, err := vaultconn.New(vaultconn.Options{Store: s, Resolve: resolve, Record: rec, HTTP: v.HTTPClient(),
-			PollWait: 10 * time.Millisecond, OnEvent: func(ev vaultconn.Event) { m.OnEvent(ev) }, OnStatus: func(oc string) { m.OnStatus(oc) }})
+			PollWait: 10 * time.Millisecond, OnEvent: func(ev vaultconn.Event) { m.OnEvent(ev) }, OnStatus: func(_ uint64, oc string) { m.OnStatus(oc) }})
 		if err != nil {
 			t.Fatal(err)
 		}

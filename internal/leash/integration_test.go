@@ -143,7 +143,7 @@ func TestOverVault(t *testing.T) {
 		}
 		o.c, err = vaultconn.New(vaultconn.Options{Store: st, Resolve: resolve, Record: rec, HTTP: v.HTTPClient(),
 			PollWait: 10 * time.Millisecond, Grants: o.m,
-			OnEvent: func(ev vaultconn.Event) { o.a.OnEvent(ev) }, OnStatus: func(oc string) { o.a.OnStatus(oc); o.m.OnStatus(oc) }})
+			OnEvent: func(ev vaultconn.Event) { o.a.OnEvent(ev) }, OnStatus: func(_ uint64, oc string) { o.a.OnStatus(oc); o.m.OnStatus(oc) }})
 		if err != nil {
 			t.Fatal(err)
 		}

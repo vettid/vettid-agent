@@ -242,8 +242,7 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 	// Windows sends the display's state at once; if that event is lost
 	// because the Running status has not reached the service manager yet,
 	// nothing is missed: the next change makes the session suspect too.
-	stopFollowing := followDisplay(ctx, logger, func() (func(), error) { return registerDisplayNotice(svc.StatusHandle()) },
-		func() { h.Resumed() }, unregisteredEvery)
+	stopFollowing := followHostDisplay(ctx, logger, h, func() (func(), error) { return registerDisplayNotice(svc.StatusHandle()) })
 	defer stopFollowing()
 	err = h.Serve(ctx, func(ctx context.Context) (*hostConn, error) {
 		c, err := l.Accept(ctx)
@@ -271,16 +270,19 @@ func (s *winService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<
 // Standby may have begun or ended; see standby_windows.go), and logs it.
 func powerEvent(h *serviceHost, logger *slog.Logger, c svc.ChangeRequest) {
 	var what string
+	tell := h.Resumed
 	switch c.EventType {
 	case pbtResumeAutomatic, pbtResumeSuspend:
 		what = "resumed from sleep"
 	case pbtPowerSettingChange:
-		what = "the display's state changed, perhaps for a standby"
+		// No evidence of a sleep: the session is checked, and no
+		// approval is voided for it.
+		what, tell = "the display's state changed, perhaps for a standby", h.MaySleep
 	default:
 		return
 	}
 	// The session is made suspect first, then the line is written.
-	if h.Resumed() {
+	if tell() {
 		logger.Info(what + ": the access session is checked with the vault")
 	} else {
 		logger.Info(what + ": no session runs")
