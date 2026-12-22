@@ -45,8 +45,9 @@ type session struct {
 	Runs func(*request.Client) mcp.Runs
 	// Proxies, if set, gives each MCP session served its proxies for
 	// leash.open_proxy and leash.close_proxy (mcp.Options.Proxies): the
-	// service's, once it checks for an administrator at each opening
-	// (A3.9). Nil: the tools are not offered in the service.
+	// Windows service's (Linux's once A5.6 serves runs and proxies, with
+	// its administrator check at each opening). Nil: the tools are not
+	// offered in the service.
 	Proxies func(env proxyEnv, reqs *request.Client, log *slog.Logger) *toolProxies
 }
 

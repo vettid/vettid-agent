@@ -411,6 +411,13 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h.AbortRuns = ss.abortMemberRuns
 	h.MemberAdminSeen = adminSeen
 	h.ToolRuns = func(reqs *request.Client) mcp.Runs { return newToolRuns(ss, h, reqs, logger) }
+	// Proxies, with no administrator check of their own at each opening:
+	// as for runs, the channel checks the member when it admits it, and
+	// a member found an administrator ends the MCP sessions
+	// (memberFoundAdmin), which closes their proxies.
+	h.ToolProxies = func(env proxyEnv, reqs *request.Client, log *slog.Logger) *toolProxies {
+		return newToolProxies(env, reqs, log)
+	}
 	return h
 }
 
