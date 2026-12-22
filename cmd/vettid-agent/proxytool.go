@@ -95,8 +95,8 @@ type proxyEnv struct {
 	// before its proxy opens.
 	StatusNow func(ctx context.Context) (string, error)
 	// ListNow sends a fresh leash.grant.list now (leash.Manager.ListNow):
-	// nil only if the vault answered it with suspended false. Asked beside
-	// StatusNow.
+	// nil only if the vault answered it with suspended false. Asked before
+	// StatusNow, which is sent once it has answered.
 	ListNow func(ctx context.Context) error
 }
 
@@ -529,8 +529,8 @@ func approvalBound(seconds int) time.Duration {
 	return request.ApprovalTTL + time.Duration(seconds)*time.Second + time.Minute
 }
 
-// statusWait bounds the checks before a proxy opens: the vault.status and
-// the leash.grant.list asked beside it.
+// statusWait bounds the checks before a proxy opens: the leash.grant.list
+// and the vault.status asked once it has answered.
 const statusWait = 30 * time.Second
 
 // checksBeforeOpen asks a fresh leash.grant.list (ListNow) and, once it

@@ -1795,13 +1795,22 @@ func TestProxyChecksCallDeadline(t *testing.T) {
 			f := newPxFixture(t)
 			f.env.set(c.set)
 			v := newPxValue(f.now.Add(time.Minute))
+			deadline := time.Now().Add(100 * time.Millisecond)
 			f.asker.answer = func(int) (*request.Outcome, error) {
-				return &request.Outcome{Result: v.res, RequestID: "now1", Deadline: time.Now().Add(100 * time.Millisecond)}, nil
+				return &request.Outcome{Result: v.res, RequestID: "now1", Deadline: deadline}, nil
 			}
-			start := time.Now()
-			_, err := f.call(mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
-			if took := time.Since(start); took > 10*time.Second {
-				t.Errorf("the checks took %v, past the call's budget", took)
+			done := make(chan error, 1)
+			go func() {
+				_, err := f.call(mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+				done <- err
+			}()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(time.Until(deadline) + 5*time.Second):
+				// Well short of statusWait: the checks did not stop at
+				// the call's deadline.
+				t.Fatal("the call had not returned 5 s after its deadline")
 			}
 			if err != request.ErrProxyNotOpened || !v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
 				t.Errorf("%v, zeroed %v, opened %d, places %d", err, v.zeroed(), len(f.opened), f.places())

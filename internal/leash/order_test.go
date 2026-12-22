@@ -1215,19 +1215,35 @@ func TestListNow(t *testing.T) {
 	t.Run("another list between", func(t *testing.T) {
 		for _, c := range []struct {
 			name        string
-			mine, other uint64 // the two answers' grant_seq (80 held)
+			mine, other uint64 // the two answers' grant_seq (80 held; 0: none)
 			// first: the other is applied before its own, not after.
 			first bool
 			want  error
+			// mineVer: the version of grant 1 in its own answer (0: 1,
+			// as held).
+			mineVer uint64
 		}{
 			// Its own is taken; the other's, older, asks for a list.
-			{"its own taken, the other refused", 90, 70, false, nil},
+			{"its own taken, the other refused", 90, 70, false, nil, 0},
 			// The other, sent after it but applied first, is refused (and
 			// asks for a list): its own, applied next, is still taken.
-			{"the other refused first, its own taken", 90, 70, true, nil},
+			{"the other refused first, its own taken", 90, 70, true, nil, 0},
 			// Its own, older, is refused; the other, sent after it, is
 			// taken (and clears the shared request for a list).
-			{"its own refused, the other taken", 70, 95, false, ErrUnconfirmed},
+			{"its own refused, the other taken", 70, 95, false, ErrUnconfirmed, 0},
+			// The other, without grant_seq, is applied after its own and
+			// before it is read: its own is still taken.
+			{"its own taken, the other too old", 90, 0, false, nil, 0},
+			// The other, without grant_seq, is applied first: its own,
+			// applied next, is still taken.
+			{"the other too old first, its own taken", 90, 0, true, nil, 0},
+			// Its own, without grant_seq, is too old, whatever the other
+			// did since.
+			{"its own too old, the other taken", 0, 95, false, ErrVaultTooOld, 0},
+			// Its own, under the number held, lists grant 1 in another
+			// version (not trusted, nor asking for a list itself); the
+			// other is taken.
+			{"its own differs under the same number, the other taken", 80, 95, false, ErrUnconfirmed, 2},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				e := newEnv(t)
@@ -1239,12 +1255,12 @@ func TestListNow(t *testing.T) {
 				e.f.list = func() *vaultconn.Response {
 					e.f.mu.Lock()
 					n++
-					seq := c.mine
+					seq, ver := c.mine, c.mineVer
 					if n > 1 {
-						seq = c.other
+						seq, ver = c.other, 0
 					}
 					e.f.mu.Unlock()
-					return ok(setN(t, seq, false, grant(t, e.c.Now(), spec{id: gid(1)})))
+					return ok(setN(t, seq, false, grant(t, e.c.Now(), spec{id: gid(1), version: ver})))
 				}
 				other := func() {
 					e.m.mu.Lock()

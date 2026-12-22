@@ -245,12 +245,27 @@ type Manager struct {
 	started    time.Time
 
 	// listTaken: for each answer to a list of this process's that Apply
-	// applied, by its request id, whether its set confirmed the grants
-	// without asking for another list (set by applySet through
-	// setConfirmed and setAsked); taken by listOnceSaw.
-	listTaken              map[string]bool
-	setConfirmed, setAsked bool
+	// applied, by its request id, what its own set did (set by applySet
+	// through setConfirmed, setAsked and setTooOld); taken by listOnceSaw.
+	listTaken                         map[string]listOutcome
+	setConfirmed, setAsked, setTooOld bool
 }
+
+// listOutcome is what one list's own answer did when Apply applied it,
+// whatever other lists did to the shared flags since.
+type listOutcome int
+
+const (
+	// listNotTaken: not applied, or its set did not confirm the grants
+	// (older than the set held, refused, malformed, or asking for
+	// another list).
+	listNotTaken listOutcome = iota
+	// listConfirmed: its set confirmed the grants without asking for
+	// another list.
+	listConfirmed
+	// listTooOld: its set had no grant_seq.
+	listTooOld
+)
 
 // New returns a Manager; Bind loads the saved grants (for display only
 // until they are listed again).
@@ -258,7 +273,7 @@ func New(o Options) *Manager {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	m := &Manager{o: o, now: o.Now, log: o.Log, wake: make(chan struct{}, 1), lists: map[string]uint64{}, listTaken: map[string]bool{},
+	m := &Manager{o: o, now: o.Now, log: o.Log, wake: make(chan struct{}, 1), lists: map[string]uint64{}, listTaken: map[string]listOutcome{},
 		statements: map[string]*statement{}, fetched: map[string]time.Time{}, refreshed: map[string]time.Time{},
 		wanted: map[string]time.Time{}, fails: map[string]int{}, dead: map[string]bool{}, suspendedCh: make(chan struct{})}
 	if m.log == nil {
@@ -347,12 +362,19 @@ func (m *Manager) Apply(batch []vaultconn.Message) {
 				}
 			}
 			delete(m.lists, msg.Re)
-			m.setConfirmed, m.setAsked = false, false
+			m.setConfirmed, m.setAsked, m.setTooOld = false, false, false
 			m.applySet(msg.Body, src)
 			if src != fromEvent {
 				// This list's own outcome, whatever other lists do to the
 				// shared flags meanwhile (ListNow reads it).
-				m.listTaken[msg.Re] = m.setConfirmed && !m.setAsked
+				switch {
+				case m.setTooOld:
+					m.listTaken[msg.Re] = listTooOld
+				case m.setConfirmed && !m.setAsked:
+					m.listTaken[msg.Re] = listConfirmed
+				default:
+					m.listTaken[msg.Re] = listNotTaken
+				}
 			}
 		case msg.Re == "" && msg.Type == "device.session.granted":
 			if m.sessionMsgSeen(msg.ID) {
@@ -466,7 +488,7 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 		}
 		// It may have been a revocation: nothing is presented until a
 		// list with a number is applied.
-		m.tooOld, m.listed = true, false
+		m.tooOld, m.listed, m.setTooOld = true, false, true
 		m.askListLocked()
 		m.listFailed()
 		m.signal()
@@ -903,8 +925,8 @@ func (m *Manager) ListNow(ctx context.Context) error {
 		return ErrUnconfirmed
 	}
 	var resp *vaultconn.Response
-	var taken bool
-	_, err := m.listOnceSaw(ctx, conn, func(r *vaultconn.Response, ok bool) { resp, taken = r, ok })
+	var own listOutcome
+	_, err := m.listOnceSaw(ctx, conn, func(r *vaultconn.Response, o listOutcome) { resp, own = r, o })
 	switch {
 	case resp == nil:
 		if err == nil {
@@ -919,16 +941,20 @@ func (m *Manager) ListNow(ctx context.Context) error {
 		return err
 	case !resp.OK:
 		return ErrUnconfirmed
-	case err != nil:
-		// An OK answer not taken (no grant_seq, or not applied).
-		return err
-	case !taken:
-		// An OK answer whose own set did not confirm the grants (older
-		// than the set held, refused, or asking for another list), as
-		// Apply recorded it for this list: what it says is not what is
-		// held. Another list's outcome is not read.
+	case own == listTooOld:
+		// Its own set had no grant_seq.
+		return ErrVaultTooOld
+	case own != listConfirmed:
+		// An OK answer not applied, or whose own set did not confirm the
+		// grants (older than the set held, refused, or asking for
+		// another list), as Apply recorded it for this list: what it
+		// says is not what is held.
 		return ErrUnconfirmed
 	}
+	// From here on only this list's own outcome is read: listOnceSaw's
+	// error for an OK answer comes from the shared flags (m.tooOld,
+	// m.listed, m.needList), which another list answered meanwhile may
+	// have set.
 	var b struct {
 		Suspended *bool `json:"suspended"`
 	}
@@ -949,8 +975,8 @@ func (m *Manager) listOnce(ctx context.Context, conn Conn) (done bool, err error
 
 // listOnceSaw is listOnce; saw, if set, is given the vault's answer,
 // once its effects are recorded (m.mu not held), and whether Apply
-// recorded this list's own set as confirming the grants (listTaken).
-func (m *Manager) listOnceSaw(ctx context.Context, conn Conn, saw func(*vaultconn.Response, bool)) (done bool, err error) {
+// recorded for this list's own set (listTaken).
+func (m *Manager) listOnceSaw(ctx context.Context, conn Conn, saw func(*vaultconn.Response, listOutcome)) (done bool, err error) {
 	now := m.now()
 	id, err := envelope.NewULID(now)
 	if err != nil {
@@ -964,14 +990,15 @@ func (m *Manager) listOnceSaw(ctx context.Context, conn Conn, saw func(*vaultcon
 	rctx, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
 	r, err := conn.RequestWithID(rctx, id, "leash.grant.list", json.RawMessage(`{}`))
-	m.mu.Lock()
-	taken := m.listTaken[id]
-	delete(m.listTaken, id)
-	m.mu.Unlock()
+	var own listOutcome
 	if saw != nil && err == nil {
-		defer saw(r, taken)
+		// Deferred before m.mu is taken: it runs after every return
+		// below has let go of it.
+		defer func() { saw(r, own) }()
 	}
 	m.mu.Lock()
+	own = m.listTaken[id]
+	delete(m.listTaken, id)
 	if err != nil || !r.OK {
 		delete(m.lists, id)
 		m.needList = true
