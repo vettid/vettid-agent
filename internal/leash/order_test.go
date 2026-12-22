@@ -1158,10 +1158,10 @@ func TestListNow(t *testing.T) {
 			susp bool
 		}{
 			{"not suspended", func(t *testing.T, e *env) *vaultconn.Response {
-				return ok(setN(t, 90, false, grant(t, e.c.Now(), spec{id: gid(1)})))
+				return ok(setN(t, 90, false, grant(t, e.c.Now(), spec{id: gid(1), version: 2})))
 			}, nil, false},
 			{"suspended", func(t *testing.T, e *env) *vaultconn.Response {
-				return ok(setN(t, 90, true, grant(t, e.c.Now(), spec{id: gid(1), noStatus: true})))
+				return ok(setN(t, 90, true, grant(t, e.c.Now(), spec{id: gid(1), version: 2, noStatus: true})))
 			}, ErrSuspended, true},
 			{"forbidden", func(*testing.T, *env) *vaultconn.Response { return fail("forbidden") }, ErrSuspended, true},
 			{"held", func(*testing.T, *env) *vaultconn.Response { return fail("owner_check_required") }, access.ErrOwnerCheck, false},
@@ -1173,10 +1173,18 @@ func TestListNow(t *testing.T) {
 			{"no suspended member", func(*testing.T, *env) *vaultconn.Response {
 				return ok(json.RawMessage(`{"grants":[],"grant_seq":90}`))
 			}, ErrUnconfirmed, false},
+			// OK and suspended false, but not what is held: Apply did not
+			// take it.
+			{"older than the set held", func(t *testing.T, e *env) *vaultconn.Response {
+				return ok(setN(t, 70, false, grant(t, e.c.Now(), spec{id: gid(1)})))
+			}, ErrUnconfirmed, false},
+			{"a grant in an older version", func(t *testing.T, e *env) *vaultconn.Response {
+				return ok(setN(t, 90, false, grant(t, e.c.Now(), spec{id: gid(1), version: 1})))
+			}, ErrUnconfirmed, false},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				e := newEnv(t)
-				e.listingN(t, 80, false, grant(t, e.c.Now(), spec{id: gid(1)}))
+				e.listingN(t, 80, false, grant(t, e.c.Now(), spec{id: gid(1), version: 2}))
 				mustPresent(t, e, gid(1))
 				r := c.resp(t, e)
 				e.f.mu.Lock()
@@ -1188,6 +1196,15 @@ func TestListNow(t *testing.T) {
 				}
 				if e.m.Suspended() != c.susp {
 					t.Errorf("suspended %v, want %v (applied as any list)", e.m.Suspended(), c.susp)
+				}
+				if c.name == "forbidden" {
+					// The list that follows is paced, as after a failed one.
+					e.m.mu.Lock()
+					paced := e.m.listFails > 0 && e.m.nextList.After(e.c.Now())
+					e.m.mu.Unlock()
+					if !paced {
+						t.Error("the next list is not paced")
+					}
 				}
 			})
 		}

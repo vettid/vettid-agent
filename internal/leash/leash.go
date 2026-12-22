@@ -881,7 +881,7 @@ func (m *Manager) ListNow(ctx context.Context) error {
 		return ErrUnconfirmed
 	}
 	var resp *vaultconn.Response
-	_, err := m.listOnceSaw(ctx, conn, func(r *vaultconn.Response) { resp = r })
+	done, err := m.listOnceSaw(ctx, conn, func(r *vaultconn.Response) { resp = r })
 	switch {
 	case resp == nil:
 		if err == nil {
@@ -899,6 +899,10 @@ func (m *Manager) ListNow(ctx context.Context) error {
 	case err != nil:
 		// An OK answer not taken (no grant_seq, or not applied).
 		return err
+	case !done:
+		// An OK answer overtaken, or whose set Apply refused: what it
+		// says is not what is held.
+		return ErrUnconfirmed
 	}
 	var b struct {
 		Suspended *bool `json:"suspended"`
@@ -963,8 +967,10 @@ func (m *Manager) listOnceSaw(ctx context.Context, conn Conn, saw func(*vaultcon
 		case "forbidden":
 			// Not an answer the spec lists for an agent's own list (a
 			// suspension comes as suspended: true); taken as leash.status.get's
-			// is, failing secure.
+			// is, failing secure. The list that follows is paced as after
+			// a failed one.
 			m.forbiddenLocked()
+			m.listFailed()
 			out = ErrSuspended
 		default:
 			m.listFailed()

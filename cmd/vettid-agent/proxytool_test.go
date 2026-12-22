@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/access"
+	"github.com/vettid/vettid-agent/internal/awake"
 	"github.com/vettid/vettid-agent/internal/leash"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
@@ -209,7 +210,7 @@ type pxValue struct {
 func newPxValue(exp time.Time) pxValue {
 	h, p, v := []byte("Authorization"), []byte("Bearer "), []byte("secret-value-1")
 	return pxValue{res: &request.Result{Op: request.OpProxy, Proxy: &request.ProxyValue{ItemID: pxItem, FieldID: "k",
-		Host: "api.example.com", Header: h, Prefix: p, Value: v, ExpiresAt: exp, SentIn: "s1", SentAt: time.Now()}}, parts: [][]byte{h, p, v}}
+		Host: "api.example.com", Header: h, Prefix: p, Value: v, ExpiresAt: exp, SentIn: "s1", SentAt: time.Now(), SentAwakeOK: true}}, parts: [][]byte{h, p, v}}
 }
 
 func (v pxValue) zeroed() bool {
@@ -281,6 +282,8 @@ func newPxFixture(t *testing.T) *pxFixture {
 	f.tp = newToolProxies(f.env.env(), f.asker, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	f.tp.now = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.now }
 	f.tp.every = time.Hour // ticks only where a test asks
+	// The clock that counts sleep stands still at the values' reading (0).
+	f.tp.awake = func() (time.Duration, error) { return 0, nil }
 	f.tp.open = func(b proxy.Binding) (openProxy, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -1554,7 +1557,8 @@ func TestProxyStatusBarrier(t *testing.T) {
 }
 
 // TestProxyStatusShut: Shut does not wait for the status before an
-// opening: it is given up, and nothing opens.
+// opening: it is given up, nothing opens, and the call answers
+// ErrStopped.
 func TestProxyStatusShut(t *testing.T) {
 	f := newPxFixture(t)
 	f.env.set(func(e *pxEnv) { e.statusCtx = true })
@@ -1570,7 +1574,7 @@ func TestProxyStatusShut(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Shut waited for the status")
 	}
-	if err := <-got; err == nil || len(f.opened) != 0 || !v.zeroed() {
+	if err := <-got; err != request.ErrStopped || len(f.opened) != 0 || !v.zeroed() {
 		t.Errorf("%v, opened %d, zeroed %v", err, len(f.opened), v.zeroed())
 	}
 }
@@ -1633,9 +1637,11 @@ func TestStatusFailureLogged(t *testing.T) {
 
 // TestProxyApprovalBound: an approval opens a proxy only within
 // ApprovalTTL, the seconds asked (900 if none) and a minute of its
-// request's making, on the monotonic clock: at the bound it opens, past
-// it nothing opens (proxy_not_opened), the value zeroed and the place
-// given back.
+// request's making, on the clock that counts sleep, at each of the three
+// checks (before the vault is asked, after its answers, once open): at
+// the bound it opens, past it nothing opens or what opened closes
+// (proxy_not_opened), the value zeroed and the place given back. With no
+// reading of that clock, at the making or now, nothing opens.
 func TestProxyApprovalBound(t *testing.T) {
 	for _, c := range []struct {
 		seconds int
@@ -1645,32 +1651,88 @@ func TestProxyApprovalBound(t *testing.T) {
 		{60, 5*time.Minute + 60*time.Second + time.Minute},
 		{3600, 5*time.Minute + 3600*time.Second + time.Minute},
 	} {
-		for _, past := range []bool{false, true} {
-			t.Run(fmt.Sprintf("seconds %d, past %v", c.seconds, past), func(t *testing.T) {
+		// past: the check (1, 2 or 3) at which the bound has passed, 0
+		// for none.
+		for past := 0; past <= 3; past++ {
+			t.Run(fmt.Sprintf("seconds %d, past at check %d", c.seconds, past), func(t *testing.T) {
 				f := newPxFixture(t)
-				elapsed := c.bound
-				if past {
-					elapsed += time.Nanosecond
+				const sent = 7 * time.Hour
+				var reads int
+				f.tp.awake = func() (time.Duration, error) {
+					reads++ // under the holder's lock
+					if reads == past {
+						return sent + c.bound + time.Nanosecond, nil
+					}
+					return sent + c.bound, nil
 				}
-				var asked time.Time
-				f.tp.since = func(at time.Time) time.Duration { asked = at; return elapsed }
 				v := newPxValue(f.now.Add(time.Minute))
+				v.res.Proxy.SentAwake = sent
 				f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
 				_, err := f.call(mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com", Seconds: c.seconds})
-				if !asked.Equal(v.res.Proxy.SentAt) {
-					t.Errorf("judged from %v, not the request's making", asked)
-				}
-				if !past {
-					if err != nil || len(f.opened) != 1 {
-						t.Errorf("at the bound: %v, opened %d", err, len(f.opened))
+				if past == 0 {
+					if err != nil || len(f.opened) != 1 || reads != 3 {
+						t.Errorf("at the bound: %v, opened %d, read %d times", err, len(f.opened), reads)
 					}
 					return
 				}
-				if !errors.Is(err, request.ErrProxyExpired) || !v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
-					t.Errorf("past it: %v, zeroed %v, opened %d, places %d", err, v.zeroed(), len(f.opened), f.places())
+				closed := past < 3 || len(f.opened) == 1 && chanClosed(f.opened[0].done)
+				if !errors.Is(err, request.ErrProxyExpired) || !v.zeroed() || !closed || f.places() != 0 || reads != past {
+					t.Errorf("past it: %v, zeroed %v, opened %d (closed %v), places %d, read %d times", err, v.zeroed(), len(f.opened), closed, f.places(), reads)
 				}
 			})
 		}
+	}
+	for _, c := range []struct {
+		name   string
+		sentOK bool
+		nowErr error
+	}{
+		{"no reading at the making", false, nil},
+		{"no reading now", true, awake.ErrNoClock},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newPxFixture(t)
+			f.tp.awake = func() (time.Duration, error) { return 0, c.nowErr }
+			v := newPxValue(f.now.Add(time.Minute))
+			v.res.Proxy.SentAwakeOK = c.sentOK
+			f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+			_, err := f.call(mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+			if err != request.ErrProxyNotOpened || !v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
+				t.Errorf("%v, zeroed %v, opened %d, places %d", err, v.zeroed(), len(f.opened), f.places())
+			}
+		})
+	}
+}
+
+// TestProxyAwakeClock: the holder judges the bound on awake.Now, the
+// clock that counts sleep.
+func TestProxyAwakeClock(t *testing.T) {
+	tp := newToolProxies(proxyEnv{}, &pxAsker{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	got, err := tp.awake()
+	want, werr := awake.Now()
+	if err != nil || werr != nil || got > want || want-got > time.Second {
+		t.Errorf("the holder's clock read %v (%v), awake.Now %v (%v)", got, err, want, werr)
+	}
+}
+
+// TestProxyChecksCallDeadline: the checks before opening an approval
+// given within the call end with the call's budget (Outcome.Deadline,
+// AG9), not a fresh statusWait after it: nothing opens, the value is
+// zeroed and the place given back.
+func TestProxyChecksCallDeadline(t *testing.T) {
+	f := newPxFixture(t)
+	f.env.set(func(e *pxEnv) { e.statusCtx = true })
+	v := newPxValue(f.now.Add(time.Minute))
+	f.asker.answer = func(int) (*request.Outcome, error) {
+		return &request.Outcome{Result: v.res, RequestID: "now1", Deadline: time.Now().Add(100 * time.Millisecond)}, nil
+	}
+	start := time.Now()
+	_, err := f.call(mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("the checks took %v, past the call's budget", took)
+	}
+	if err != request.ErrProxyNotOpened || !v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
+		t.Errorf("%v, zeroed %v, opened %d, places %d", err, v.zeroed(), len(f.opened), f.places())
 	}
 }
 
@@ -1691,6 +1753,30 @@ func TestProxyStatusFailureLog(t *testing.T) {
 	out := buf.String()
 	mu.Unlock()
 	if strings.Count(out, "vault.status before it failed") != 1 || !strings.Contains(out, "why=unreachable") || strings.Contains(out, "text from the vault") {
+		t.Errorf("log: %q", out)
+	}
+}
+
+// TestProxyListFailureLog: a leash.grant.list that fails before an
+// opening is logged once, with why from the fixed set and nothing of the
+// error (the vault's code included).
+func TestProxyListFailureLog(t *testing.T) {
+	f := newPxFixture(t)
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	f.tp.log = slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, nil))
+	f.env.set(func(e *pxEnv) {
+		e.listErr = fmt.Errorf("%w (the vault answered %s)", leash.ErrUnconfirmed, "code_from_the_vault")
+	})
+	v := newPxValue(f.now.Add(time.Minute))
+	f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+	if _, err := f.call(mcp.ProxyCall{}); err != request.ErrProxyNotOpened {
+		t.Errorf("got %v", err)
+	}
+	mu.Lock()
+	out := buf.String()
+	mu.Unlock()
+	if strings.Count(out, "leash.grant.list before it failed") != 1 || !strings.Contains(out, "why=unconfirmed") || strings.Contains(out, "code_from_the_vault") {
 		t.Errorf("log: %q", out)
 	}
 }

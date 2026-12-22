@@ -34,10 +34,11 @@ func fixedProxyEnv(env proxyEnv) proxyEnv {
 }
 
 // injectOpen puts an open (fake) proxy into tp, as an approval in the
-// access session session would.
+// access session session would, admitted now.
 func injectOpen(tp *toolProxies, session string) *pxOpened {
 	p := &pxOpened{url: "http://127.0.0.1:1/x/", b: proxy.Binding{Value: []byte("v")}, done: make(chan struct{})}
-	a := &proxyAsk{settled: true, place: true, open: &mcp.ProxyOpen{BaseURL: p.url}, susp: tp.env.WhenSuspended()}
+	a := &proxyAsk{settled: true, place: true, open: &mcp.ProxyOpen{BaseURL: p.url}, susp: tp.env.WhenSuspended(),
+		holds: tp.env.HoldCount(), doubts: tp.env.DoubtCount(), seq: tp.env.GrantSeq()}
 	tp.mu.Lock()
 	defer tp.mu.Unlock()
 	tp.places++
@@ -412,6 +413,24 @@ func TestProxyLinkMore(t *testing.T) {
 		p := injectOpen(tp, liveSession(t, tp))
 		missedOutOfOrder(t, v, ph)
 		pxWaitFor(t, "the proxy to close", p.isClosed)
+	})
+	t.Run("an older vault.status held after a newer ok", func(t *testing.T) {
+		// The link's own vault.status, numbered before the access
+		// manager's, is answered held after the manager's ok: the held
+		// flag stays as the newer said, but the hold is counted and the
+		// proxy closes.
+		v := newVault(t)
+		ph := startProxyHost(t, v, 0, nil)
+		tp := ph.last()
+		l := ph.link(t)
+		older := l.mgr.NumberStatus()
+		l.mgr.TakeStatus(l.mgr.NumberStatus(), "ok")
+		p := injectOpen(tp, liveSession(t, tp))
+		l.mgr.TakeStatus(older, "held")
+		pxWaitFor(t, "the proxy to close", p.isClosed)
+		if l.mgr.Held() {
+			t.Error("the older held set the flag")
+		}
 	})
 	t.Run("the access manager's own hold", func(t *testing.T) {
 		// Its device.session.request is answered owner_check_required:

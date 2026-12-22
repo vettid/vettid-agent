@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/awake"
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
@@ -249,6 +250,18 @@ type ProxyValue struct {
 	// connector opens a proxy only within ApprovalTTL, the seconds asked
 	// and a minute of it (AGENT-PLAN §4.9).
 	SentAt time.Time
+	// SentAwake is the reading of a clock that counts sleep
+	// (awake.Now) at SentAt, which the bound is judged on; SentAwakeOK
+	// is false if it could not be read, and then no proxy opens.
+	SentAwake   time.Duration
+	SentAwakeOK bool
+}
+
+// awakeNow reads awake.Now, reporting whether it could; a seam for
+// tests.
+var awakeNow = func() (time.Duration, bool) {
+	d, err := awake.Now()
+	return d, err == nil
 }
 
 // proxyAnswerMembers are the members item.proxy's answer has (§10.11);
@@ -347,7 +360,8 @@ func parseProxy(e *entry, body json.RawMessage) (*Result, error) {
 	case !exp.After(now):
 		return nil, errProxyExpired
 	}
-	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp, SentIn: e.sentWith.SessionID, SentAt: e.created}
+	p := &ProxyValue{ItemID: itemID, FieldID: fieldID, Host: host, ExpiresAt: exp, SentIn: e.sentWith.SessionID, SentAt: e.created,
+		SentAwake: e.createdAwake, SentAwakeOK: e.createdAwakeOK}
 	res := &Result{Op: OpProxy, Proxy: p}
 	var vok, hdok, pok bool
 	p.Value, vok = decodeValue(got["value"])

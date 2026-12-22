@@ -126,16 +126,15 @@ func (s session) open(ctx context.Context) (*sessionLink, error) {
 			// An event may end the access session (or start another).
 			l.proxyCheck()
 		},
-		OnStatus: func(oc string) {
-			// Only ok, due and held are used (VAULT-MESSAGING §16).
-			if !access.ValidOwnerCheck(oc) {
-				return
-			}
-			mgr.OnStatus(oc)
-			grants.OnStatus(oc)
-			l.proxyStatus(oc)
-		},
-		Grants: grants,
+		// The connection's own vault.status (at start and every 6 hours)
+		// is numbered before it is sent and taken as the access manager's
+		// own are: held or due counted whatever its order, the rest (the
+		// held flag, the grants' hold, the proxies) only if no newer
+		// answer came first. Only ok, due and held are used
+		// (VAULT-MESSAGING §16).
+		NumberStatus: func() uint64 { return mgr.NumberStatus() },
+		OnStatus:     func(n uint64, oc string) { mgr.TakeStatus(n, oc) },
+		Grants:       grants,
 	}
 	if mcpOptions != nil {
 		mcpOptions(&o)

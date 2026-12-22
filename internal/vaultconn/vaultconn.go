@@ -108,8 +108,14 @@ type Options struct {
 	// device.unlinked is not passed on (vaultconn acts on it itself).
 	OnEvent func(Event)
 	// OnStatus, if set, receives the owner check state ("ok", "due",
-	// "held") of every vault.status response, in Run's goroutine.
-	OnStatus func(ownerCheck string)
+	// "held") of every vault.status response, in Run's goroutine, with
+	// the number NumberStatus gave that vault.status before it was sent
+	// (0 without NumberStatus).
+	OnStatus func(n uint64, ownerCheck string)
+	// NumberStatus, if set, numbers each vault.status Run is about to
+	// send, in Run's goroutine (access.Manager.NumberStatus), so that its
+	// answer is ordered with the vault.status sent elsewhere.
+	NumberStatus func() uint64
 	// StatusEvery is how often Run sends vault.status after the one at
 	// start; default 6 hours.
 	StatusEvery time.Duration
@@ -255,6 +261,7 @@ type Conn struct {
 	// first by the next takeCalls.
 	held       []*call
 	statusID   string
+	statusN    uint64 // NumberStatus's number for statusID
 	ownerCheck string
 
 	// The access session (VAULT-MESSAGING §6.8) as saved with each
@@ -815,6 +822,10 @@ func (c *Conn) refuseCall(cl *call) {
 // statusRetryMax; only a sent request schedules the next one at
 // StatusEvery.
 func (c *Conn) sendStatus(ctx context.Context) {
+	var n uint64
+	if c.o.NumberStatus != nil {
+		n = c.o.NumberStatus()
+	}
 	id, err := c.dev.Send(ctx, "vault.status", json.RawMessage(`{}`))
 	if err != nil {
 		c.sendFailed(ctx, err)
@@ -830,7 +841,7 @@ func (c *Conn) sendStatus(ctx context.Context) {
 	c.noteRelay(nil)
 	c.statusBackoff = 0
 	c.refreshAt = c.o.Now().Add(c.o.StatusEvery)
-	c.statusID = id
+	c.statusID, c.statusN = id, n
 	c.log.Info("sent", "type", "vault.status", "id", id)
 }
 
@@ -956,7 +967,7 @@ func (c *Conn) handResponse(in *envelope.Inner) {
 	c.log.Info("response", "type", in.Type, "re", in.Re, "ok", resp.OK, "code", resp.ErrorCode)
 	if in.Re == c.statusID {
 		c.statusID = ""
-		c.readStatus(resp)
+		c.readStatus(resp, c.statusN)
 		dropResponse(in.Body)
 		return
 	}
@@ -973,7 +984,7 @@ func (c *Conn) handResponse(in *envelope.Inner) {
 }
 
 // readStatus keeps what vault.status says about the owner check.
-func (c *Conn) readStatus(r *Response) {
+func (c *Conn) readStatus(r *Response, n uint64) {
 	if !r.OK {
 		return
 	}
@@ -985,7 +996,7 @@ func (c *Conn) readStatus(r *Response) {
 	if json.Unmarshal(r.Body, &s) == nil {
 		c.ownerCheck = s.OwnerCheck.State
 		if c.o.OnStatus != nil && s.OwnerCheck.State != "" {
-			c.o.OnStatus(s.OwnerCheck.State)
+			c.o.OnStatus(n, s.OwnerCheck.State)
 		}
 	}
 }

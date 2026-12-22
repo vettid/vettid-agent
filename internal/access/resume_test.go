@@ -661,7 +661,8 @@ func TestHoldHook(t *testing.T) {
 // the hold count and the hook are left as they were. StatusNow and
 // verify answer an error.
 func TestStatusEnum(t *testing.T) {
-	for _, st := range []string{"HELD", "locked", "ok "} {
+	// "" and "(none)": the state, or the whole owner_check, missing.
+	for _, st := range []string{"HELD", "locked", "ok ", "", "(none)"} {
 		f, _, m := setup(none)
 		var mu sync.Mutex
 		hooked := 0
@@ -669,6 +670,9 @@ func TestStatusEnum(t *testing.T) {
 		m.OnStatus("held")
 		h := m.HoldCount()
 		body := `{"owner_check":{"state":"` + st + `"},"session":null}`
+		if st == "(none)" {
+			body = `{"session":null}`
+		}
 		f.answer("vault.status", ok(body))
 		if _, err := m.StatusNow(context.Background()); err == nil {
 			t.Errorf("%q: StatusNow took it", st)
@@ -691,48 +695,133 @@ func TestStatusEnum(t *testing.T) {
 	}
 }
 
-// TestStatusOrder: the answer to a vault.status sent before another,
-// arriving after the other's was applied, is not applied: an older held
-// does not override a newer ok (nor count a hold), and the hook hears
-// only the newer.
+// TestStatusOrder: an answer to a vault.status sent before another, that
+// arrives after the other's was applied, does not set the held flag nor
+// reach the status hook, but held or due in it still counts as a hold
+// and tells the hold hook. Numbers are given before the send: the
+// connection's own vault.status (NumberStatus, TakeStatus) is ordered
+// with the manager's.
 func TestStatusOrder(t *testing.T) {
-	f, _, m := setup(none)
-	var mu sync.Mutex
-	var hooked []string
-	m.SetStatusHook(func(s string) { mu.Lock(); hooked = append(hooked, s); mu.Unlock() })
-	release := make(chan struct{})
-	var calls int
-	f.answer("vault.status", func() (*vaultconn.Response, error) {
-		f.mu.Lock()
-		calls++
-		first := calls == 1
-		f.mu.Unlock()
-		if first {
-			<-release
-			return ok(`{"owner_check":{"state":"held"},"session":null}`)()
+	// The older is sent by each of the manager's senders in turn.
+	senders := map[string]func(m *Manager) string{
+		"StatusNow": func(m *Manager) string { st, _ := m.StatusNow(context.Background()); return st },
+		"verify":    func(m *Manager) string { _, _ = m.verify(context.Background()); return "" },
+		"CheckStatus": func(m *Manager) string {
+			m.CheckStatus()
+			m.Wait()
+			return ""
+		},
+	}
+	for sender, send := range senders {
+		t.Run("an older answer after a newer one, "+sender, func(t *testing.T) {
+			testOlderStatus(t, send)
+		})
+		// Its own answer, the newest, is applied: the flag and the hook.
+		t.Run("its own answer, "+sender, func(t *testing.T) {
+			f, _, m := setup(none)
+			var mu sync.Mutex
+			var hooked []string
+			m.SetStatusHook(func(s string) { mu.Lock(); hooked = append(hooked, s); mu.Unlock() })
+			m.OnStatus("ok")
+			f.answer("vault.status", ok(`{"owner_check":{"state":"held"},"session":null}`))
+			send(m)
+			m.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if !m.Held() || len(hooked) != 1 || hooked[0] != "held" {
+				t.Errorf("held %v, hooked %v", m.Held(), hooked)
+			}
+		})
+	}
+	t.Run("numbered before the send", func(t *testing.T) {
+		f, _, m := setup(none)
+		var hooked []string
+		m.SetStatusHook(func(s string) { hooked = append(hooked, s) })
+		f.answer("vault.status", ok(`{"owner_check":{"state":"held"},"session":null}`))
+		// The connection numbers its own before sending it; the
+		// manager's, sent after, is answered first.
+		n := m.NumberStatus()
+		if st, err := m.StatusNow(context.Background()); err != nil || st != "held" {
+			t.Fatalf("StatusNow: %q %v", st, err)
 		}
-		return ok(`{"owner_check":{"state":"ok"},"session":null}`)()
+		h := m.HoldCount()
+		m.TakeStatus(n, "ok")
+		if !m.Held() || m.HoldCount() != h || len(hooked) != 1 {
+			t.Errorf("the older ok was applied: held %v, holds %d (want %d), hooked %v", m.Held(), m.HoldCount(), h, hooked)
+		}
+		// One numbered after the manager's is newer.
+		m.TakeStatus(m.NumberStatus(), "ok")
+		if m.Held() || len(hooked) != 2 || hooked[1] != "ok" {
+			t.Errorf("the newer ok was not applied: held %v, hooked %v", m.Held(), hooked)
+		}
+		// An older held after it is counted, the flag left alone.
+		m.TakeStatus(n, "held")
+		if m.Held() || m.HoldCount() != h+1 || len(hooked) != 2 {
+			t.Errorf("the older held: held %v, holds %d (want %d), hooked %v", m.Held(), m.HoldCount(), h+1, hooked)
+		}
+		// An unknown state is not used at all.
+		m.TakeStatus(m.NumberStatus(), "paused")
+		if m.HoldCount() != h+1 || len(hooked) != 2 {
+			t.Errorf("an unknown state was used: holds %d, hooked %v", m.HoldCount(), hooked)
+		}
 	})
-	done := make(chan string)
-	go func() { st, _ := m.StatusNow(context.Background()); done <- st }()
-	deadline := time.Now().Add(5 * time.Second)
-	for f.count("vault.status") < 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("not sent")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	h := m.HoldCount()
-	if st, err := m.StatusNow(context.Background()); err != nil || st != "ok" {
-		t.Fatalf("second: %q %v", st, err)
-	}
-	close(release)
-	if st := <-done; st != "held" {
-		t.Errorf("first returned %q, want its own answer", st)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if m.Held() || m.HoldCount() != h || len(hooked) != 1 || hooked[0] != "ok" {
-		t.Errorf("held %v, holds %d (want %d), hooked %v", m.Held(), m.HoldCount(), h, hooked)
+}
+
+// testOlderStatus: send sends a vault.status answered (after a newer
+// StatusNow's ok was applied) with held, due or ok; it returns the state
+// it got, or "" if it does not return one.
+func testOlderStatus(t *testing.T, send func(m *Manager) string) {
+	for _, older := range []string{"held", "due", "ok"} {
+		t.Run(older, func(t *testing.T) {
+			f, _, m := setup(none)
+			var mu sync.Mutex
+			var hooked []string
+			m.SetStatusHook(func(s string) { mu.Lock(); hooked = append(hooked, s); mu.Unlock() })
+			holdHooked := make(chan struct{}, 4)
+			m.SetHoldHook(func() { holdHooked <- struct{}{} })
+			release := make(chan struct{})
+			var calls int
+			f.answer("vault.status", func() (*vaultconn.Response, error) {
+				f.mu.Lock()
+				calls++
+				first := calls == 1
+				f.mu.Unlock()
+				if first {
+					<-release
+					return ok(`{"owner_check":{"state":"` + older + `"},"session":null}`)()
+				}
+				return ok(`{"owner_check":{"state":"ok"},"session":null}`)()
+			})
+			done := make(chan string)
+			go func() { done <- send(m) }()
+			deadline := time.Now().Add(5 * time.Second)
+			for f.count("vault.status") < 1 {
+				if time.Now().After(deadline) {
+					t.Fatal("not sent")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			h := m.HoldCount()
+			if st, err := m.StatusNow(context.Background()); err != nil || st != "ok" {
+				t.Fatalf("second: %q %v", st, err)
+			}
+			close(release)
+			if st := <-done; st != "" && st != older {
+				t.Errorf("first returned %q, want its own answer", st)
+			}
+			m.Wait()
+			want := h
+			if older != "ok" {
+				want++
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if m.Held() || m.HoldCount() != want || len(hooked) != 1 || hooked[0] != "ok" {
+				t.Errorf("held %v, holds %d (want %d), hooked %v", m.Held(), m.HoldCount(), want, hooked)
+			}
+			if got := len(holdHooked); (got == 1) != (older != "ok") || got > 1 {
+				t.Errorf("hold hook told %d times", got)
+			}
+		})
 	}
 }

@@ -74,20 +74,49 @@ func (m *Manager) sendStatusLocked() uint64 {
 	return m.statusSent
 }
 
-// applyStatus applies the owner check state state (valid) that the
-// vault.status numbered gen was answered with, and tells hook, unless the
-// answer to a vault.status sent after it was applied already. It
-// reports whether it applied it.
+// NumberStatus numbers a vault.status the connection is about to send
+// itself (vaultconn.Options.NumberStatus): its answer goes to TakeStatus
+// with the number, in the same order as the manager's own.
+func (m *Manager) NumberStatus() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sendStatusLocked()
+}
+
+// TakeStatus takes the owner check state of the connection's own
+// vault.status numbered n (vaultconn.Options.OnStatus), as the manager's
+// own are taken: OnStatus, then the status hook. A state other than ok,
+// due and held is not used.
+func (m *Manager) TakeStatus(n uint64, ownerCheck string) {
+	if !ValidOwnerCheck(ownerCheck) {
+		return
+	}
+	m.mu.Lock()
+	hook := m.statusHook
+	m.mu.Unlock()
+	m.applyStatus(n, ownerCheck, hook)
+}
+
+// applyStatus takes the owner check state state (valid) that the
+// vault.status numbered gen was answered with. Held or due counts as a
+// hold whatever its number (a hold was seen: an approval given before it
+// is void, and the hold hook closes the proxies). The held flag, and
+// hook, follow it only unless the answer to a vault.status sent after it
+// was applied already; it reports whether they did. Each number is given
+// before its vault.status is sent.
 func (m *Manager) applyStatus(gen uint64, state string, hook func(string)) bool {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 	m.mu.Lock()
+	if state == "held" || state == "due" {
+		m.countHoldLocked()
+	}
 	if gen <= m.statusApplied {
 		m.mu.Unlock()
 		return false
 	}
 	m.statusApplied = gen
-	m.onStatusLocked(state)
+	m.held = state == "held"
 	m.mu.Unlock()
 	if hook != nil {
 		hook(state)
@@ -178,8 +207,9 @@ type Manager struct {
 	// statusSent numbers each vault.status the manager sends (verify,
 	// checkStatus, StatusNow); statusApplied is the number of the newest
 	// one whose answer was applied. An answer to an older one, arriving
-	// after it, is not applied (applyStatus). applyMu keeps an answer's
-	// OnStatus and its hook together, in order.
+	// after it, sets neither the held flag nor the hook, though held or due
+	// is still counted (applyStatus). applyMu keeps an answer's flag and
+	// its hook together, in order.
 	statusSent, statusApplied uint64
 	applyMu                   sync.Mutex
 	// bg counts the requests running in goroutines of their own (Wait).
@@ -480,8 +510,9 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 		// suspect.
 		return false, errStatusNoSession
 	}
-	if s.OwnerCheck.State != "" && !ValidOwnerCheck(s.OwnerCheck.State) {
-		// Nothing of it is used, the session included: it stays suspect.
+	if !ValidOwnerCheck(s.OwnerCheck.State) {
+		// Missing or not one of ok, due and held (VAULT-MESSAGING §16):
+		// nothing of it is used, the session included; it stays suspect.
 		return false, errStatusMalformed
 	}
 	a := pairing.Access{State: pairing.AccessNone}
@@ -521,9 +552,7 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 	m.mu.Unlock()
 	// The owner check, and the status hook, after the suspicion is cleared:
 	// the hook's taker (internal/leash) may resume work it held off for it.
-	if s.OwnerCheck.State != "" {
-		m.applyStatus(sent, s.OwnerCheck.State, hook)
-	}
+	m.applyStatus(sent, s.OwnerCheck.State, hook)
 	return live, nil
 }
 
@@ -608,7 +637,7 @@ func (m *Manager) probe(ctx context.Context) error {
 	case r.ErrorCode == "owner_check_required":
 		m.mu.Lock()
 		m.held = true
-		m.ownHoldLocked()
+		m.countHoldLocked()
 		m.mu.Unlock()
 		return ErrOwnerCheck
 	default:
@@ -837,7 +866,7 @@ func (m *Manager) request(ctx context.Context, sentAt time.Time) error {
 		return quiet(ErrAccessRequested, m.allowedAfter, "your vault allows one request every 10 minutes")
 	case r.ErrorCode == "owner_check_required":
 		m.held = true
-		m.ownHoldLocked()
+		m.countHoldLocked()
 		return ErrOwnerCheck
 	default:
 		return fmt.Errorf("the vault refused the access request: %s", r.ErrorCode)
@@ -884,23 +913,15 @@ func (m *Manager) OnEvent(ev vaultconn.Event) {
 	// CheckHold asks at most once per HoldRecheck), as in internal/leash.
 }
 
-// OnStatus takes the owner check state of each vault.status
-// (vaultconn.Options.OnStatus).
+// OnStatus takes the owner check state of a vault.status answered just
+// now, as the newest: numbered at its arrival, without the status hook.
+// A state other than ok, due and held is not used. The connector's own
+// connection uses NumberStatus and TakeStatus instead.
 func (m *Manager) OnStatus(ownerCheck string) {
 	if !ValidOwnerCheck(ownerCheck) {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.onStatusLocked(ownerCheck)
-}
-
-// onStatusLocked is OnStatus with m.mu held, for a valid state.
-func (m *Manager) onStatusLocked(ownerCheck string) {
-	m.held = ownerCheck == "held"
-	if ownerCheck == "held" || ownerCheck == "due" {
-		m.holds++
-	}
+	m.applyStatus(m.NumberStatus(), ownerCheck, nil)
 }
 
 // HoldCount is the number of holds seen: each owner_check_required
@@ -914,9 +935,10 @@ func (m *Manager) HoldCount() uint64 {
 	return m.holds
 }
 
-// ownHoldLocked counts a hold one of the manager's own requests was
-// answered with, and tells the hold hook. m.mu is held.
-func (m *Manager) ownHoldLocked() {
+// countHoldLocked counts a hold: one of the manager's own requests was
+// answered with owner_check_required, or a vault.status showed held or
+// due. It tells the hold hook. m.mu is held.
+func (m *Manager) countHoldLocked() {
 	m.holds++
 	if h := m.holdHook; h != nil {
 		m.bg.Add(1)
@@ -925,8 +947,8 @@ func (m *Manager) ownHoldLocked() {
 }
 
 // SetHoldHook makes f be told, in a goroutine of its own, of each hold
-// the manager's own requests (its probe, device.session.request) are
-// answered with: the connector's proxies close at once on it.
+// counted here (countHoldLocked): the connector's proxies close at once
+// on it, even on a vault.status held whose answer came after a newer one.
 func (m *Manager) SetHoldHook(f func()) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
