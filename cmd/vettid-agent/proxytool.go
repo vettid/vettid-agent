@@ -98,6 +98,14 @@ type proxyEnv struct {
 	// nil only if the vault answered it with suspended false. Asked before
 	// StatusNow, which is sent once it has answered.
 	ListNow func(ctx context.Context) error
+	// CheckAdmin, if set, is the service's administrator check at each
+	// opening (AGENT-LINUX-RUNTIME §11.3: a proxy opens only on a clear
+	// result): nil only if the check came back clear. It is the first of
+	// the checks before opening, under the same budget. Nil where the
+	// service checks the member only when its channel admits it
+	// (Windows: a member found an administrator then ends the MCP
+	// sessions, and their proxies with them).
+	CheckAdmin func(ctx context.Context) *request.Error
 }
 
 // toolProxies is the service's mcp.Proxies for one MCP session.
@@ -529,11 +537,14 @@ func approvalBound(seconds int) time.Duration {
 	return request.ApprovalTTL + time.Duration(seconds)*time.Second + time.Minute
 }
 
-// statusWait bounds the checks before a proxy opens: the leash.grant.list
-// and the vault.status asked once it has answered.
+// statusWait bounds the checks before a proxy opens: the administrator
+// check (where the service makes one), the leash.grant.list and the
+// vault.status asked once it has answered.
 const statusWait = 30 * time.Second
 
-// checksBeforeOpen asks a fresh leash.grant.list (ListNow) and, once it
+// checksBeforeOpen first asks the service's administrator check
+// (CheckAdmin, where set; its refusal is answered as adminRefusal maps
+// it, and nothing more is asked), then a fresh leash.grant.list (ListNow) and, once it
 // has answered, vault.status (StatusNow): the status is the later of the
 // two, so a hold that starts while the list is asked is seen (the owner's
 // decision, GC #32319, narrowing the window between the checks and the
@@ -563,6 +574,15 @@ func (t *toolProxies) checksBeforeOpen(ctx context.Context, deadline time.Time) 
 		case <-sctx.Done():
 		}
 	}()
+	if t.env.CheckAdmin != nil {
+		aerr := t.env.CheckAdmin(sctx)
+		if chanClosed(t.stop) {
+			return request.ErrStopped
+		}
+		if refuse := t.adminRefusal(ctx, aerr); refuse != nil {
+			return refuse
+		}
+	}
 	lerr := t.env.ListNow(sctx)
 	if chanClosed(t.stop) {
 		// The holder shut: the checks were given up, and nothing opens.
@@ -576,6 +596,22 @@ func (t *toolProxies) checksBeforeOpen(ctx context.Context, deadline time.Time) 
 		return request.ErrStopped
 	}
 	return t.statusRefusal(ctx, st, err)
+}
+
+// adminRefusal maps CheckAdmin's outcome: nil only for a clear result.
+// A member found an administrator is said whatever else happened; any
+// other refusal after the call ended is ErrProxyLate.
+func (t *toolProxies) adminRefusal(ctx context.Context, aerr *request.Error) *request.Error {
+	switch {
+	case aerr == nil:
+		return nil
+	case aerr.Code == mcp.CodeMemberIsAdmin:
+		return aerr
+	case ctx != nil && ctx.Err() != nil:
+		return request.ErrProxyLate
+	}
+	t.log.Warn("proxy not opened: the administrator check before it was not clear", "code", aerr.Code)
+	return aerr
 }
 
 // listRefusal maps ListNow's outcome: nil only for suspended false.

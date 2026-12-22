@@ -172,6 +172,16 @@ func TestOpenSlots(t *testing.T) {
 			t.Error("the host's AbortRuns did not end the member's runs")
 		}
 	}
+	// The host offers proxies, with no administrator check of their own
+	// at each opening: the channel's admission and the finding above
+	// cover the member.
+	if h.ToolProxies == nil {
+		t.Error("the host offers no proxies")
+	} else if px := h.ToolProxies(proxyEnv{}, nil, testLog); px == nil || px.env.CheckAdmin != nil {
+		t.Errorf("the host's proxies: %v", px)
+	} else {
+		px.Shut()
+	}
 	ss.Close()
 	if logon.tries[1]+logon.tries[2] != 0 {
 		t.Errorf("logons with no pair stored: %v", logon.tries)

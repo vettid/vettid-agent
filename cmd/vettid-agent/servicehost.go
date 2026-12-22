@@ -189,9 +189,9 @@ type serviceHost struct {
 	// ToolRuns gives an MCP session's runs (session.Runs); nil where
 	// runs are not built.
 	ToolRuns func(*request.Client) mcp.Runs
-	// ToolProxies gives an MCP session's proxies (session.Proxies); nil
-	// where proxies are not offered (no service sets it before the
-	// administrator check at each opening, A3.9).
+	// ToolProxies gives an MCP session's proxies (session.Proxies), with
+	// the service's administrator check at each opening where it makes
+	// one (proxyEnv.CheckAdmin); nil where proxies are not offered.
 	ToolProxies func(proxyEnv, *request.Client, *slog.Logger) *toolProxies
 	// pairOptions adjusts a pairing's options (tests).
 	pairOptions func(*pairing.Options)

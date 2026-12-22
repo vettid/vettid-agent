@@ -34,6 +34,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/install"
+	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runhelper"
@@ -601,8 +602,8 @@ var startupRetry = 5 * time.Second
 
 // checkAdmin is the connector's side of a proxy's opening (§11.3, §7): it
 // sends `check`, applies the answer, and returns nil only on a clear
-// result, so a proxy opens only on one. The proxy that calls it is not
-// built on Linux yet (A5.6's later parts); this is its seam.
+// result, so a proxy opens only on one (proxyCheck gives it to the
+// proxies).
 func (lr *linuxRuns) checkAdmin(ctx context.Context) error {
 	if err := lr.gate(); err != nil {
 		return err
@@ -612,6 +613,26 @@ func (lr *linuxRuns) checkAdmin(ctx context.Context) error {
 		return err
 	}
 	return lr.refuseAfter(m, epoch)
+}
+
+// proxyCheck is checkAdmin for the proxies (proxyEnv.CheckAdmin), with
+// §11.3's codes: a member found an administrator answers
+// member_is_admin, as every tool does until a later check is clear; the
+// service's own accounts answer service_account_admin (they block runs
+// and proxies, §7); a check not completed answers proxy_not_opened with
+// the run path's text (try again, or the minute's wait), refusing only
+// that opening.
+func (lr *linuxRuns) proxyCheck(ctx context.Context) *request.Error {
+	err := lr.checkAdmin(ctx)
+	switch {
+	case err == nil:
+		return nil
+	case err.Error() == mcp.TextMemberIsAdmin:
+		return mcp.MemberIsAdmin()
+	case err.Error() == textServiceAdmin:
+		return &request.Error{Code: runhelper.CodeServiceAdmin, Text: textServiceAdmin}
+	}
+	return &request.Error{Code: request.ErrProxyNotOpened.Code, Text: err.Error()}
 }
 
 // refuseAfter is checkAdmin's decision on the answer it asked for (which

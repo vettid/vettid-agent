@@ -64,6 +64,19 @@ type pxEnv struct {
 	// e.mu held) inside each Held call.
 	suspendAt int
 	onHeld    func(e *pxEnv)
+	// adminOn makes CheckAdmin check (else it answers nil, recording
+	// nothing); adminErr is its answer, adminAsked counts its checks, and
+	// adminCtx makes it wait for its context's end and answer
+	// ErrProxyNotOpened. adminDo, if set, runs (without e.mu) as it checks.
+	// It records "admin" in order.
+	adminOn    bool
+	adminErr   *request.Error
+	adminAsked int
+	adminCtx   bool
+	adminDo    func(ctx context.Context)
+	// waitErr is the context error a check that waited for its context's
+	// end (listCtx, statusCtx, adminCtx) ended with.
+	waitErr error
 }
 
 func newPxEnv(end time.Time) *pxEnv {
@@ -99,12 +112,33 @@ func (e *pxEnv) env() proxyEnv {
 		NoteHold:         func() { e.mu.Lock(); e.holdCount++; e.mu.Unlock() },
 		GrantSeq:         func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.grantSeq },
 		MissedSuspension: func() uint64 { e.mu.Lock(); defer e.mu.Unlock(); return e.missedSeq },
+		CheckAdmin: func(ctx context.Context) *request.Error {
+			e.mu.Lock()
+			if !e.adminOn {
+				e.mu.Unlock()
+				return nil
+			}
+			e.adminAsked++
+			e.order = append(e.order, "admin")
+			wait, do, ans := e.adminCtx, e.adminDo, e.adminErr
+			e.mu.Unlock()
+			if do != nil {
+				do(ctx)
+			}
+			if wait {
+				<-ctx.Done()
+				e.set(func(e *pxEnv) { e.waitErr = ctx.Err() })
+				return request.ErrProxyNotOpened
+			}
+			return ans
+		},
 		ListNow: func(ctx context.Context) error {
 			e.mu.Lock()
 			e.listAsked++
 			if e.listCtx {
 				e.mu.Unlock()
 				<-ctx.Done()
+				e.set(func(e *pxEnv) { e.waitErr = ctx.Err() })
 				return ctx.Err()
 			}
 			defer e.mu.Unlock()
@@ -121,6 +155,7 @@ func (e *pxEnv) env() proxyEnv {
 				e.statusAsked++
 				e.mu.Unlock()
 				<-ctx.Done()
+				e.set(func(e *pxEnv) { e.waitErr = ctx.Err() })
 				return "", ctx.Err()
 			}
 			if e.statusDo != nil {
@@ -1614,6 +1649,7 @@ func TestProxyStatusShut(t *testing.T) {
 		set   func(e *pxEnv)
 		asked func(e *pxEnv) bool
 	}{
+		{"the administrator check waits", func(e *pxEnv) { e.adminOn, e.adminCtx = true, true }, func(e *pxEnv) bool { return e.adminAsked == 1 }},
 		{"the list waits", func(e *pxEnv) { e.listCtx = true }, func(e *pxEnv) bool { return e.listAsked == 1 }},
 		{"the status waits", func(e *pxEnv) { e.statusCtx = true }, func(e *pxEnv) bool { return e.statusAsked == 1 }},
 	} {
@@ -1660,6 +1696,88 @@ func TestProxyStatusCallEnded(t *testing.T) {
 	}
 	if len(f.opened) != 0 || !v.zeroed() || f.places() != 0 {
 		t.Errorf("opened %d, zeroed %v, places %d", len(f.opened), v.zeroed(), f.places())
+	}
+}
+
+// TestProxyAdminBeforeOpen: the service's administrator check is the
+// first of the checks before opening, for a late approval and one within
+// the call: nothing else is asked unless it is clear, and its refusal is
+// answered as it is, the value zeroed.
+func TestProxyAdminBeforeOpen(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		ans  *request.Error
+	}{
+		{"clear", nil},
+		{"the member", mcp.MemberIsAdmin()},
+		{"the service's accounts", &request.Error{Code: "service_account_admin", Text: "service"}},
+		{"not checked", &request.Error{Code: request.ErrProxyNotOpened.Code, Text: "not checked"}},
+	} {
+		for _, late := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, late %v", c.name, late), func(t *testing.T) {
+				f := newPxFixture(t)
+				f.env.set(func(e *pxEnv) { e.adminOn, e.adminErr = true, c.ans })
+				var v pxValue
+				var err error
+				if late {
+					i := f.pending()
+					v = f.approve(i, f.now.Add(time.Minute))
+					_, _, err = f.tp.Status(context.Background(), "req1")
+				} else {
+					v = newPxValue(f.now.Add(time.Minute))
+					f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+					_, err = f.call(mcp.ProxyCall{})
+				}
+				f.env.mu.Lock()
+				admin, order := f.env.adminAsked, strings.Join(f.env.order, ",")
+				f.env.mu.Unlock()
+				if c.ans == nil {
+					if err != nil || len(f.opened) != 1 || admin != 1 || order != "admin,list,status" {
+						t.Errorf("%v, opened %d, admin %d, order %q", err, len(f.opened), admin, order)
+					}
+					return
+				}
+				var re *request.Error
+				if !errors.As(err, &re) || re.Code != c.ans.Code || re.Text != c.ans.Text || admin != 1 || order != "admin" ||
+					!v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
+					t.Errorf("%v, admin %d, order %q, zeroed %v, opened %d, places %d", err, admin, order, v.zeroed(), len(f.opened), f.places())
+				}
+			})
+		}
+	}
+}
+
+// TestProxyAdminCallEnded: a call that ends while the administrator check
+// is made answers proxy_late, unless the check found the member an
+// administrator, which is said whatever else happened.
+func TestProxyAdminCallEnded(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		ans  *request.Error
+		want *request.Error
+	}{
+		{"not checked", &request.Error{Code: request.ErrProxyNotOpened.Code, Text: "not checked"}, request.ErrProxyLate},
+		{"the member", mcp.MemberIsAdmin(), mcp.MemberIsAdmin()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newPxFixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f.env.set(func(e *pxEnv) {
+				e.adminOn, e.adminErr = true, c.ans
+				e.adminDo = func(context.Context) { cancel() }
+			})
+			v := newPxValue(f.now.Add(time.Minute))
+			f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
+			_, err := f.tp.Open(ctx, mcp.ProxyCall{ItemID: pxItem, FieldID: "k", Host: "api.example.com"})
+			var re *request.Error
+			if !errors.As(err, &re) || re.Code != c.want.Code || re.Text != c.want.Text {
+				t.Errorf("got %v, want %v", err, c.want)
+			}
+			if len(f.opened) != 0 || !v.zeroed() || f.places() != 0 {
+				t.Errorf("opened %d, zeroed %v, places %d", len(f.opened), v.zeroed(), f.places())
+			}
+		})
 	}
 }
 
@@ -1786,6 +1904,7 @@ func TestProxyChecksCallDeadline(t *testing.T) {
 	}{
 		{"the status waits", func(e *pxEnv) { e.statusCtx = true }},
 		{"the list waits", func(e *pxEnv) { e.listCtx = true }},
+		{"the administrator check waits", func(e *pxEnv) { e.adminOn, e.adminCtx = true, true }},
 		// Both answer ok, but only once the budget has ended.
 		{"both answer after it", func(e *pxEnv) {
 			e.statusDo = func(*pxEnv) { time.Sleep(200 * time.Millisecond) }
@@ -1814,6 +1933,14 @@ func TestProxyChecksCallDeadline(t *testing.T) {
 			}
 			if err != request.ErrProxyNotOpened || !v.zeroed() || len(f.opened) != 0 || f.places() != 0 {
 				t.Errorf("%v, zeroed %v, opened %d, places %d", err, v.zeroed(), len(f.opened), f.places())
+			}
+			// A check that waited ended at the call's deadline, not
+			// otherwise (the statusWait bound, or a cancel).
+			f.env.mu.Lock()
+			waited, werr := f.env.listCtx || f.env.statusCtx || f.env.adminCtx, f.env.waitErr
+			f.env.mu.Unlock()
+			if waited && !errors.Is(werr, context.DeadlineExceeded) {
+				t.Errorf("the waiting check's context ended with %v, want its deadline", werr)
 			}
 		})
 	}
