@@ -432,6 +432,37 @@ func TestProxyLinkMore(t *testing.T) {
 			t.Error("the older held set the flag")
 		}
 	})
+	t.Run("the link's own vault.status is ordered with the manager's", func(t *testing.T) {
+		// The link's periodic vault.status is held unanswered; the
+		// manager's, sent after it, is answered ok first; the link's then
+		// answers held. Numbered before its send, the link's is the older:
+		// the hold is counted, the flag stays as the newer said.
+		v := newVault(t)
+		ph := startProxyHost(t, v, 2*time.Second, nil)
+		tp := ph.last()
+		liveSession(t, tp)
+		l := ph.link(t)
+		v.HoldStatus(true)
+		pxWaitFor(t, "the link's own vault.status", func() bool { return v.HeldStatus() == 1 })
+		h := l.mgr.HoldCount()
+		got := make(chan string, 1)
+		go func() { st, _ := l.mgr.StatusNow(context.Background()); got <- st }()
+		pxWaitFor(t, "the manager's vault.status", func() bool { return v.HeldStatus() == 2 })
+		v.HoldStatus(false)
+		if err := v.ReleaseStatus(1, "ok"); err != nil {
+			t.Fatal(err)
+		}
+		if st := <-got; st != "ok" {
+			t.Fatalf("StatusNow: %q", st)
+		}
+		if err := v.ReleaseStatus(0, "held"); err != nil {
+			t.Fatal(err)
+		}
+		pxWaitFor(t, "the older held to be counted", func() bool { return l.mgr.HoldCount() == h+1 })
+		if l.mgr.Held() {
+			t.Error("the older held set the flag")
+		}
+	})
 	t.Run("the access manager's own hold", func(t *testing.T) {
 		// Its device.session.request is answered owner_check_required:
 		// the proxies are checked at once (nothing else would check them

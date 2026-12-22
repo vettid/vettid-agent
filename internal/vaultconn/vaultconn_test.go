@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1007,7 +1008,9 @@ func TestParseGranted(t *testing.T) {
 }
 
 // TestOnStatus: each vault.status's owner check reaches OnStatus, with
-// the number NumberStatus gave it before it was sent.
+// the number NumberStatus gave it before it was sent: the number counts
+// the vault.status the vault had received when it was taken, so one
+// taken after the send would count its own.
 func TestOnStatus(t *testing.T) {
 	e := newPaired(t)
 	got := make(chan string, 4)
@@ -1022,7 +1025,7 @@ func TestOnStatus(t *testing.T) {
 	}
 	rec, _ := pairing.DecodeRecord(raw)
 	c, err := New(Options{Store: s, Resolve: e.resolve, Record: rec, HTTP: e.v.HTTPClient(), PollWait: 10 * time.Millisecond,
-		NumberStatus: func() uint64 { return 41 },
+		NumberStatus: func() uint64 { return 41 + uint64(slices.Index(e.v.Received(), "vault.status")+1) },
 		OnStatus:     func(n uint64, oc string) { gotN <- n; got <- oc }})
 	if err != nil {
 		t.Fatal(err)

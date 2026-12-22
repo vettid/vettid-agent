@@ -1209,6 +1209,65 @@ func TestListNow(t *testing.T) {
 			})
 		}
 	})
+	// Another list of the process's, applied between ListNow's answer
+	// and its reading, changes the shared flags; ListNow reads its own
+	// list's outcome.
+	t.Run("another list between", func(t *testing.T) {
+		for _, c := range []struct {
+			name        string
+			mine, other uint64 // the two answers' grant_seq (80 held)
+			// first: the other is applied before its own, not after.
+			first bool
+			want  error
+		}{
+			// Its own is taken; the other's, older, asks for a list.
+			{"its own taken, the other refused", 90, 70, false, nil},
+			// The other, sent after it but applied first, is refused (and
+			// asks for a list): its own, applied next, is still taken.
+			{"the other refused first, its own taken", 90, 70, true, nil},
+			// Its own, older, is refused; the other, sent after it, is
+			// taken (and clears the shared request for a list).
+			{"its own refused, the other taken", 70, 95, false, ErrUnconfirmed},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				e := newEnv(t)
+				e.listingN(t, 80, false, grant(t, e.c.Now(), spec{id: gid(1)}))
+				mustPresent(t, e, gid(1))
+				before := e.f.count("leash.grant.list")
+				var n int
+				e.f.mu.Lock()
+				e.f.list = func() *vaultconn.Response {
+					e.f.mu.Lock()
+					n++
+					seq := c.mine
+					if n > 1 {
+						seq = c.other
+					}
+					e.f.mu.Unlock()
+					return ok(setN(t, seq, false, grant(t, e.c.Now(), spec{id: gid(1)})))
+				}
+				other := func() {
+					e.m.mu.Lock()
+					conn := e.m.conn
+					e.m.mu.Unlock()
+					_, _ = e.m.listOnce(context.Background(), conn)
+				}
+				if c.first {
+					e.f.beforeList = other
+				} else {
+					e.f.afterList = other
+				}
+				e.f.mu.Unlock()
+				err := e.m.ListNow(context.Background())
+				if !errors.Is(err, c.want) || c.want == nil && err != nil {
+					t.Errorf("got %v, want %v", err, c.want)
+				}
+				if got := e.f.count("leash.grant.list") - before; got != 2 {
+					t.Errorf("%d lists answered, want 2", got)
+				}
+			})
+		}
+	})
 	t.Run("not the one in flight", func(t *testing.T) {
 		e := newEnv(t)
 		release := make(chan struct{})

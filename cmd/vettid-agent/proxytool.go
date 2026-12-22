@@ -357,7 +357,8 @@ func (t *toolProxies) late(a *proxyAsk, id string, res *request.Result, rerr *re
 // later one (chosen; not in the spec, which says the vault never does).
 //
 // deadline, if set, is when the call's budget ends (AG9): the checks
-// before opening give up then, and nothing opens.
+// before opening give up then, and nothing opens, nor if they answered
+// after it.
 func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, res *request.Result, deadline time.Time) (o *mcp.ProxyOutcome, err error) {
 	// handled: the value was zeroed here, or a proxy took it.
 	handled, counted := false, false
@@ -404,6 +405,11 @@ func (t *toolProxies) settleOpen(ctx context.Context, a *proxyAsk, id string, re
 	acc := t.env.Access()
 	if refuse == nil {
 		refuse = t.openRefusalLocked(ctx, a, pv)
+	}
+	if refuse == nil && !deadline.IsZero() && !time.Now().Before(deadline) {
+		// Both checks answered, but after the call's budget ended: the
+		// call is answered as if they had not.
+		refuse = request.ErrProxyNotOpened
 	}
 	if refuse != nil {
 		a.opening = false
@@ -527,13 +533,17 @@ func approvalBound(seconds int) time.Duration {
 // the leash.grant.list asked beside it.
 const statusWait = 30 * time.Second
 
-// checksBeforeOpen asks vault.status (StatusNow) and, beside it, a fresh
-// leash.grant.list (ListNow). It returns nil only if the status shows the
-// vault ok and the list the agent not suspended; else why the proxy may
-// not open: held or its daily check due (ErrOwnerCheck); suspended
-// (ErrSuspended); no usable answer (ErrProxyNotOpened, or ErrProxyLate if
-// the call ended meanwhile). Both are given up when the holder shuts
-// (ErrStopped), and at deadline if set (the call's budget).
+// checksBeforeOpen asks a fresh leash.grant.list (ListNow) and, once it
+// has answered, vault.status (StatusNow): the status is the later of the
+// two, so a hold that starts while the list is asked is seen (the owner's
+// decision, GC #32319, narrowing the window between the checks and the
+// opening). It returns nil only if the list shows the agent not
+// suspended and the status the vault ok; else why the proxy may not
+// open: suspended (ErrSuspended); held or its daily check due
+// (ErrOwnerCheck); no usable answer (ErrProxyNotOpened, or ErrProxyLate if
+// the call ended meanwhile). A list that refuses sends no status. Both
+// are given up when the holder shuts (ErrStopped), and at deadline if set
+// (the call's budget).
 func (t *toolProxies) checksBeforeOpen(ctx context.Context, deadline time.Time) *request.Error {
 	base := ctx
 	if base == nil {
@@ -553,17 +563,23 @@ func (t *toolProxies) checksBeforeOpen(ctx context.Context, deadline time.Time) 
 		case <-sctx.Done():
 		}
 	}()
-	listed := make(chan error, 1)
-	go func() { listed <- t.env.ListNow(sctx) }()
-	st, err := t.env.StatusNow(sctx)
-	lerr := <-listed
+	lerr := t.env.ListNow(sctx)
 	if chanClosed(t.stop) {
 		// The holder shut: the checks were given up, and nothing opens.
 		return request.ErrStopped
 	}
-	if refuse := t.statusRefusal(ctx, st, err); refuse != nil {
+	if refuse := t.listRefusal(ctx, lerr); refuse != nil {
 		return refuse
 	}
+	st, err := t.env.StatusNow(sctx)
+	if chanClosed(t.stop) {
+		return request.ErrStopped
+	}
+	return t.statusRefusal(ctx, st, err)
+}
+
+// listRefusal maps ListNow's outcome: nil only for suspended false.
+func (t *toolProxies) listRefusal(ctx context.Context, lerr error) *request.Error {
 	switch {
 	case lerr == nil:
 		return nil

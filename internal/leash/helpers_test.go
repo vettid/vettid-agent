@@ -209,6 +209,10 @@ type fakeConn struct {
 	device    string
 	// clockStale: ClockSuspect.
 	clockStale bool
+	// afterList, if set, runs once after a list's answer is applied and
+	// before it is returned; beforeList, once before it is applied (each
+	// is cleared first).
+	afterList, beforeList func()
 }
 
 func (f *fakeConn) RequestWithID(ctx context.Context, id, typ string, body json.RawMessage) (*vaultconn.Response, error) {
@@ -226,8 +230,22 @@ func (f *fakeConn) RequestWithID(ctx context.Context, id, typ string, body json.
 			return nil, fmt.Errorf("no list handler")
 		}
 		r = list()
+		f.mu.Lock()
+		before := f.beforeList
+		f.beforeList = nil
+		f.mu.Unlock()
+		if before != nil {
+			before()
+		}
 		if r.OK {
 			f.m.Apply([]vaultconn.Message{{ID: nextULID(), Type: typ, Re: id, OK: true, Body: r.Body}})
+		}
+		f.mu.Lock()
+		after := f.afterList
+		f.afterList = nil
+		f.mu.Unlock()
+		if after != nil {
+			after()
 		}
 	case "leash.status.get":
 		var b struct {

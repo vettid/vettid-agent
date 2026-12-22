@@ -106,6 +106,10 @@ type Vault struct {
 	held   [][]byte
 	// ownerCheck: see SetOwnerCheck.
 	ownerCheck string
+	// holdStatus, heldStatus: see HoldStatus (the inner ids held; "" once
+	// released).
+	holdStatus bool
+	heldStatus []string
 	// suspended: see SetSuspended.
 	suspended bool
 	// SessionSeconds, if positive, makes the approval grant a first
@@ -234,6 +238,53 @@ func (v *Vault) SetSuspended(suspended bool) {
 	v.mu.Lock()
 	v.suspended = suspended
 	v.mu.Unlock()
+}
+
+// HoldStatus makes the vault leave each vault.status that arrives from
+// now on unanswered, until ReleaseStatus answers it (or, with false,
+// answers those that arrive after).
+func (v *Vault) HoldStatus(hold bool) {
+	v.mu.Lock()
+	v.holdStatus = hold
+	v.mu.Unlock()
+}
+
+// HeldStatus is how many vault.status wait for ReleaseStatus.
+func (v *Vault) HeldStatus() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.heldStatus)
+}
+
+// ReleaseStatus answers the i-th vault.status held (in the order they
+// arrived) with the owner check state given, now.
+func (v *Vault) ReleaseStatus(i int, state string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if i < 0 || i >= len(v.heldStatus) || v.heldStatus[i] == "" {
+		return errors.New("pairtest: no such vault.status held")
+	}
+	id := v.heldStatus[i]
+	v.heldStatus[i] = ""
+	return v.answerStatusLocked(id, state)
+}
+
+// answerStatusLocked answers the vault.status with inner id re with the
+// owner check state oc and the session as set (v.mu held).
+func (v *Vault) answerStatusLocked(re, oc string) error {
+	sess := v.sessionJSON
+	switch {
+	case v.StatusSession != "":
+		sess = v.StatusSession
+	case sess != "":
+	case v.sessionEnded || v.GrantListError == "session_required":
+		sess = "null"
+	default:
+		sess = `{"session_id":"s-test","expires_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+	}
+	_, err := v.sealLocked(&envelope.Inner{Type: "vault.status", Re: re, Status: envelope.StatusOK,
+		Body: []byte(`{"vault_id":"` + VaultID + `","state_seq":1,"header_seq":1,"provisional":false,"devices":[],"connections":[],"owner_check":{"state":"` + oc + `"},"session":` + sess + `}`)})
+	return err
 }
 
 // SetGrantSeq sets the grant_seq the agent's leash.grant.list answer
@@ -945,6 +996,10 @@ func (v *Vault) toVault(payload []byte) {
 					_, _ = v.sealLocked(resp)
 				}
 				if in.Type == "vault.status" && in.Re == "" {
+					if v.holdStatus {
+						v.heldStatus = append(v.heldStatus, in.ID)
+						break
+					}
 					// A vault set to answer leash.grant.list owner_check_required
 					// is held, and says so here too.
 					oc := "ok"
@@ -954,18 +1009,7 @@ func (v *Vault) toVault(payload []byte) {
 					if v.ownerCheck != "" {
 						oc = v.ownerCheck
 					}
-					sess := v.sessionJSON
-					switch {
-					case v.StatusSession != "":
-						sess = v.StatusSession
-					case sess != "":
-					case v.sessionEnded || v.GrantListError == "session_required":
-						sess = "null"
-					default:
-						sess = `{"session_id":"s-test","expires_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
-					}
-					_, _ = v.sealLocked(&envelope.Inner{Type: in.Type, Re: in.ID, Status: envelope.StatusOK,
-						Body: []byte(`{"vault_id":"` + VaultID + `","state_seq":1,"header_seq":1,"provisional":false,"devices":[],"connections":[],"owner_check":{"state":"` + oc + `"},"session":` + sess + `}`)})
+					_ = v.answerStatusLocked(in.ID, oc)
 				}
 				break
 			}

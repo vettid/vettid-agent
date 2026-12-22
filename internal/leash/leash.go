@@ -243,6 +243,13 @@ type Manager struct {
 	fails      map[string]int
 	dead       map[string]bool
 	started    time.Time
+
+	// listTaken: for each answer to a list of this process's that Apply
+	// applied, by its request id, whether its set confirmed the grants
+	// without asking for another list (set by applySet through
+	// setConfirmed and setAsked); taken by listOnceSaw.
+	listTaken              map[string]bool
+	setConfirmed, setAsked bool
 }
 
 // New returns a Manager; Bind loads the saved grants (for display only
@@ -251,7 +258,7 @@ func New(o Options) *Manager {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	m := &Manager{o: o, now: o.Now, log: o.Log, wake: make(chan struct{}, 1), lists: map[string]uint64{},
+	m := &Manager{o: o, now: o.Now, log: o.Log, wake: make(chan struct{}, 1), lists: map[string]uint64{}, listTaken: map[string]bool{},
 		statements: map[string]*statement{}, fetched: map[string]time.Time{}, refreshed: map[string]time.Time{},
 		wanted: map[string]time.Time{}, fails: map[string]int{}, dead: map[string]bool{}, suspendedCh: make(chan struct{})}
 	if m.log == nil {
@@ -340,7 +347,13 @@ func (m *Manager) Apply(batch []vaultconn.Message) {
 				}
 			}
 			delete(m.lists, msg.Re)
+			m.setConfirmed, m.setAsked = false, false
 			m.applySet(msg.Body, src)
+			if src != fromEvent {
+				// This list's own outcome, whatever other lists do to the
+				// shared flags meanwhile (ListNow reads it).
+				m.listTaken[msg.Re] = m.setConfirmed && !m.setAsked
+			}
 		case msg.Re == "" && msg.Type == "device.session.granted":
 			if m.sessionMsgSeen(msg.ID) {
 				continue
@@ -440,7 +453,8 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 	var set grantSet
 	if json.Unmarshal(body, &set) != nil || set.Grants == nil || set.Suspended == nil || len(*set.Grants) > MaxGrants {
 		m.log.Warn("malformed grant set; nothing is presented until the grants are listed again")
-		m.listed, m.needList = false, true
+		m.listed = false
+		m.askListLocked()
 		m.signal()
 		return
 	}
@@ -452,7 +466,8 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 		}
 		// It may have been a revocation: nothing is presented until a
 		// list with a number is applied.
-		m.tooOld, m.needList, m.listed = true, true, false
+		m.tooOld, m.listed = true, false
+		m.askListLocked()
 		m.listFailed()
 		m.signal()
 		return
@@ -504,7 +519,7 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 	case m.seq != 0 && seq < m.seq, m.seq == 0 && seq < m.floor:
 		// Older than what is held.
 		if own {
-			m.needList = true
+			m.askListLocked()
 			m.signal()
 		}
 		return
@@ -576,7 +591,7 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 	case m.seq == 0 && !own:
 		m.narrow(byID, *set.Suspended, now)
 		m.floor = max(m.floor, seq)
-		m.needList = true
+		m.askListLocked()
 		m.signal()
 		return
 	}
@@ -590,7 +605,7 @@ func (m *Manager) applySet(body json.RawMessage, src source) {
 	for _, g := range in {
 		if old := m.find(g.ID); old != nil && g.Version < old.Version {
 			m.log.Warn("grant in an older version dropped", "grant", g.ID)
-			m.needList = true
+			m.askListLocked()
 			continue
 		}
 		gs = append(gs, g)
@@ -652,13 +667,20 @@ func (m *Manager) clearMarks(suspended bool) {
 	// answers not_found for, and a successful refresh resets it.
 }
 
+// askListLocked asks for another list (m.mu held), and notes that the
+// set being applied asked for it (setAsked).
+func (m *Manager) askListLocked() {
+	m.needList = true
+	m.setAsked = true
+}
+
 // confirmed records that the answer to this process's own list was
 // applied (m.mu held): the grants count as listed in this session; one
 // sent before a mark asks for another, which can clear it.
 func (m *Manager) confirmed(src source) {
-	m.listed = true
+	m.listed, m.setConfirmed = true, true
 	if src == fromOwnStale && (m.forbidden || len(m.dead) > 0) {
-		m.needList = true
+		m.askListLocked()
 	}
 	if !m.needList {
 		m.listFails, m.nextList = 0, time.Time{}
@@ -881,7 +903,8 @@ func (m *Manager) ListNow(ctx context.Context) error {
 		return ErrUnconfirmed
 	}
 	var resp *vaultconn.Response
-	done, err := m.listOnceSaw(ctx, conn, func(r *vaultconn.Response) { resp = r })
+	var taken bool
+	_, err := m.listOnceSaw(ctx, conn, func(r *vaultconn.Response, ok bool) { resp, taken = r, ok })
 	switch {
 	case resp == nil:
 		if err == nil {
@@ -899,9 +922,11 @@ func (m *Manager) ListNow(ctx context.Context) error {
 	case err != nil:
 		// An OK answer not taken (no grant_seq, or not applied).
 		return err
-	case !done:
-		// An OK answer overtaken, or whose set Apply refused: what it
-		// says is not what is held.
+	case !taken:
+		// An OK answer whose own set did not confirm the grants (older
+		// than the set held, refused, or asking for another list), as
+		// Apply recorded it for this list: what it says is not what is
+		// held. Another list's outcome is not read.
 		return ErrUnconfirmed
 	}
 	var b struct {
@@ -923,8 +948,9 @@ func (m *Manager) listOnce(ctx context.Context, conn Conn) (done bool, err error
 }
 
 // listOnceSaw is listOnce; saw, if set, is given the vault's answer,
-// once its effects are recorded (m.mu not held).
-func (m *Manager) listOnceSaw(ctx context.Context, conn Conn, saw func(*vaultconn.Response)) (done bool, err error) {
+// once its effects are recorded (m.mu not held), and whether Apply
+// recorded this list's own set as confirming the grants (listTaken).
+func (m *Manager) listOnceSaw(ctx context.Context, conn Conn, saw func(*vaultconn.Response, bool)) (done bool, err error) {
 	now := m.now()
 	id, err := envelope.NewULID(now)
 	if err != nil {
@@ -938,8 +964,12 @@ func (m *Manager) listOnceSaw(ctx context.Context, conn Conn, saw func(*vaultcon
 	rctx, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
 	r, err := conn.RequestWithID(rctx, id, "leash.grant.list", json.RawMessage(`{}`))
+	m.mu.Lock()
+	taken := m.listTaken[id]
+	delete(m.listTaken, id)
+	m.mu.Unlock()
 	if saw != nil && err == nil {
-		defer saw(r)
+		defer saw(r, taken)
 	}
 	m.mu.Lock()
 	if err != nil || !r.OK {
