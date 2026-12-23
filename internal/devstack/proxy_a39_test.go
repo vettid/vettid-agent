@@ -267,10 +267,11 @@ func TestProxyA39(t *testing.T) {
 	type late struct {
 		res *request.Result
 		err *request.Error
+		at  time.Time // when the connector got it
 	}
 	ask := func(c *request.Client, host string, ch chan late) (*request.Outcome, error) {
 		return c.Proxy(ctx, request.ProxyRequest{ItemID: item, FieldID: fid, Host: host, Seconds: proxySecs,
-			Late: func(_ string, res *request.Result, err *request.Error) { ch <- late{res, err} }})
+			Late: func(_ string, res *request.Result, err *request.Error) { ch <- late{res, err, time.Now()} }})
 	}
 
 	t.Log("a host the item does not bind is refused")
@@ -353,17 +354,17 @@ func TestProxyA39(t *testing.T) {
 	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=true")
 
 	var res *request.Result
+	var received time.Time
 	select {
 	case lt := <-lateCh:
 		if lt.err != nil {
 			lt.res.Wipe()
-			t.Fatalf("item.proxy, approved: error %s", lt.err.Code)
+			t.Fatalf("item.proxy, approved: error %s", safeCode(lt.err.Code))
 		}
-		res = lt.res
+		res, received = lt.res, lt.at
 	case <-time.After(6 * time.Minute):
 		t.Fatal("item.proxy: no answer 6 minutes after the approval")
 	}
-	received := time.Now()
 	defer res.Wipe()
 	if res == nil || res.Proxy == nil {
 		t.Fatal("item.proxy's answer carries no proxy value")
@@ -371,15 +372,18 @@ func TestProxyA39(t *testing.T) {
 	pv := res.Proxy
 	if pv.Host != proxyHost || string(pv.Header) != proxyHeader || string(pv.Prefix) != proxyPrefix ||
 		string(pv.Value) != proxyValue {
-		t.Fatalf("item.proxy's answer: host %q header %q prefix as expected %v, value as expected %v", pv.Host, pv.Header,
-			string(pv.Prefix) == proxyPrefix, string(pv.Value) == proxyValue)
+		t.Fatalf("item.proxy's answer as expected: host %v, header %v, prefix %v, value %v", pv.Host == proxyHost,
+			string(pv.Header) == proxyHeader, string(pv.Prefix) == proxyPrefix, string(pv.Value) == proxyValue)
 	}
 	// The access session lasts an hour, so the proxy lasts the seconds
 	// asked from the decision (VAULT-MESSAGING §10.11), within the
 	// stack's and this machine's clock difference: the answer must come
 	// within the slack after the decision, and the request was made at
 	// least holdBeforeDecision before it, so an expiry counted from the
-	// request falls below the window.
+	// request falls below the window. With the pending answer's wait
+	// before the hold, that margin is proxyWait plus holdBeforeDecision
+	// less the slack, about 25 s: the check tells the two apart only while
+	// the clocks differ by less than that.
 	const slack = 30 * time.Second
 	if d := received.Sub(decided); d > slack {
 		t.Fatalf("item.proxy's answer came %v after the decision, more than %v", d.Round(time.Second), slack)
@@ -459,6 +463,12 @@ func TestProxyA39(t *testing.T) {
 	pastCooldown()
 	deniedCh := make(chan late, 1)
 	ap = askReferred(deniedCh)
+	select {
+	case lt := <-deniedCh:
+		lt.res.Wipe()
+		t.Fatal("item.proxy: an outcome came before the denial")
+	default:
+	}
 	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=false")
 	select {
 	case lt := <-deniedCh:
@@ -469,7 +479,7 @@ func TestProxyA39(t *testing.T) {
 			if lt.err != nil {
 				code = lt.err.Code
 			}
-			t.Fatalf("item.proxy, denied: a value %v, error %q", gotValue, code)
+			t.Fatalf("item.proxy, denied: a value %v, error %q", gotValue, safeCode(code))
 		}
 	case <-time.After(6 * time.Minute):
 		t.Fatal("item.proxy: no outcome 6 minutes after the denial")
@@ -527,7 +537,7 @@ func outcomeKind(out *request.Outcome, err error) string {
 	var re *request.Error
 	switch {
 	case errors.As(err, &re):
-		return "error " + re.Code
+		return "error " + safeCode(re.Code)
 	case err != nil:
 		return fmt.Sprintf("error %T", err)
 	case out == nil:
@@ -538,6 +548,16 @@ func outcomeKind(out *request.Outcome, err error) string {
 		return "pending"
 	}
 	return "an empty outcome"
+}
+
+// safeCode returns an error code for a failure message, or a placeholder
+// if the code holds a form of the test's value: the client keeps an
+// unknown code's letters, digits and _.- as they came.
+func safeCode(c string) string {
+	if holdsForm([]byte(c), redact.Forms([]byte(proxyValue))) {
+		return "(a code holding a form of the value)"
+	}
+	return c
 }
 
 // holdsForm reports whether b holds any of forms.
