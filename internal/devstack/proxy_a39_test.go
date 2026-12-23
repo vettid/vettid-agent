@@ -9,19 +9,31 @@ package devstack
 // internal/proxy, run in the test process on the paired connector's
 // state: item.proxy referred to vaultctl as the member's app, approved,
 // and the value it brings sent by a local proxy to a TLS test host. The
-// MCP tool and the service around them are not covered here.
+// MCP tool and the service around them are not covered here, nor are the
+// checks the connector makes before it opens a proxy, which this test's
+// direct proxy.Open skips: the administrator check, the fresh grant list
+// and vault.status (hold, owner check due, suspension), the access
+// session the request was sent in, the approval's time bound on the
+// sleep-counting clock, and the tool call's deadline (AGENT-PLAN §4.9
+// "Proxy"; unit tests in cmd/vettid-agent). They come with A5.6, which
+// runs the MCP path on the Linux service.
 
 import (
 	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +44,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/proxy"
+	"github.com/vettid/vettid-agent/internal/redact"
 	"github.com/vettid/vettid-agent/internal/state"
 	"github.com/vettid/vettid-agent/internal/vaultconn"
 )
@@ -45,6 +58,13 @@ const (
 	proxyHost   = "api.proxytest.example"
 	proxyOther  = "other.proxytest.example"
 	proxySecs   = 600
+	// otherValue is the value of a binding made up for another host
+	// (TEST-ONLY, never the vault's).
+	otherValue = "devstack-other-binding-value"
+	// proxyWait is the request client's wait before a call answers
+	// pending: short, so that a referred item.proxy is seen pending before
+	// the member decides.
+	proxyWait = 10 * time.Second
 )
 
 // link is the paired connector's vault link, opened in the test
@@ -58,9 +78,10 @@ type link struct {
 }
 
 // openLink opens a's state with its passphrase and connects to the dev
-// stack's vault through the stack's relay mapping. The connector's own
+// stack's vault through the stack's relay mapping, with wait as the
+// request client's wait (request.Options.Wait). The connector's own
 // process must not run on the same state meanwhile.
-func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent) *link {
+func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent, wait time.Duration) *link {
 	t.Helper()
 	r, err := FetchRelay(ctx, s.Ctl)
 	if err != nil {
@@ -85,9 +106,13 @@ func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent) *link {
 	}
 	rec, err := pairing.DecodeRecord(raw)
 	clear(raw)
-	if err != nil || rec.Phase != pairing.PhasePaired {
+	if err != nil {
 		store.Close()
-		t.Fatalf("the pairing record: %v (phase %v)", err, rec.Phase)
+		t.Fatalf("the pairing record: %v", err)
+	}
+	if rec.Phase != pairing.PhasePaired {
+		store.Close()
+		t.Fatalf("the pairing record's phase: %v", rec.Phase)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	var dev struct {
@@ -123,7 +148,7 @@ func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent) *link {
 		t.Fatal(err)
 	}
 	reqs = request.New(conn, mgr, request.Options{Log: logger, Suspended: grants.Suspended,
-		OnForbidden: grants.Relist, OnUnanswered: mgr.Unanswered})
+		OnForbidden: grants.Relist, OnUnanswered: mgr.Unanswered, Wait: wait})
 	l := &link{reqs: reqs, store: store}
 	lctx, cancel := context.WithCancel(ctx)
 	l.cancel = cancel
@@ -184,14 +209,17 @@ func newProxyHost(t *testing.T) *proxyHostServer {
 	return h
 }
 
-// TestProxyA39 is A3.9's dev-stack check: item.proxy is refused for a
-// host the item does not bind; for the bound one it is referred even
-// under an auto rule, and the approval shows the host, the header name,
-// the prefix and the length asked, never the value; once approved, the
-// value comes with the binding, and a proxy opened with it sends the
-// header to the bound host only, drops the agent's own copy, and redacts
-// the value in what comes back; once closed, its copy of the value is
-// zeroed.
+// TestProxyA39 is A3.9's dev-stack check. Under an auto rule that is
+// live (item.use answers at once), item.proxy is refused for a host the
+// item does not bind; for the bound one it is referred: the call answers
+// pending before the member decides, and the approval shows the host,
+// the header name, the prefix and the length asked, never the value.
+// Once approved, the value comes with the binding, its expires_at the
+// length asked from the decision. A proxy opened with it sends the header
+// to the bound host, drops the agent's own copy, and redacts the value in
+// the answer's body and headers; a binding for another host pointed at
+// the same server is refused for its certificate; once closed, the
+// proxy's copy of the value is zeroed.
 func TestProxyA39(t *testing.T) {
 	s := devStack(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
@@ -210,39 +238,49 @@ func TestProxyA39(t *testing.T) {
 		t.Fatalf("leash.item.set: %s", r.Error)
 	}
 
-	l := openLink(ctx, t, s, a)
+	l := openLink(ctx, t, s, a, proxyWait)
+
+	t.Log("the auto rule is live: item.use answers at once, with no approval")
+	data := "devstack proxy data"
+	out, err := l.reqs.Use(ctx, item, fid, []byte(data))
+	if k := outcomeKind(out, err); k != "a result" || out.Result.Use == nil {
+		t.Fatalf("item.use under the auto rule: %s", k)
+	}
+	mac := base64.StdEncoding.EncodeToString(out.Result.Use.Result)
+	out.Result.Wipe()
+	if mac != hmacOf(proxyValue, data) {
+		t.Fatal("item.use: not the HMAC of the item's value")
+	}
+
 	type late struct {
 		res *request.Result
 		err *request.Error
 	}
-	ask := func(host string) (*request.Outcome, error, chan late) {
-		ch := make(chan late, 1)
-		out, err := l.reqs.Proxy(ctx, request.ProxyRequest{ItemID: item, FieldID: fid, Host: host, Seconds: proxySecs,
+	ask := func(host string, ch chan late) (*request.Outcome, error) {
+		return l.reqs.Proxy(ctx, request.ProxyRequest{ItemID: item, FieldID: fid, Host: host, Seconds: proxySecs,
 			Late: func(_ string, res *request.Result, err *request.Error) { ch <- late{res, err} }})
-		return out, err, ch
 	}
 
 	t.Log("a host the item does not bind is refused")
-	if out, err, _ := ask(proxyOther); err == nil || out != nil && out.Result != nil {
-		if out != nil && out.Result != nil {
-			out.Result.Wipe()
-		}
-		t.Fatalf("item.proxy for another host: %+v %v", out, err)
-	} else if e, ok := err.(*request.Error); !ok || e.Code != "bad_request" {
-		t.Fatalf("item.proxy for another host: %v", err)
+	out, err = ask(proxyOther, make(chan late, 1))
+	if out != nil && out.Result != nil {
+		out.Result.Wipe()
+	}
+	if k := outcomeKind(out, err); k != "error bad_request" {
+		t.Fatalf("item.proxy for another host: %s", k)
 	}
 	pastCooldown()
 
-	t.Log("the bound host: referred under an auto rule; the approval shows host, header, prefix and length")
+	t.Log("the bound host: referred under the auto rule; the approval shows host, header, prefix and length")
 	type asked struct {
 		out *request.Outcome
 		err error
-		ch  chan late
 	}
 	first := make(chan asked, 1)
+	lateCh := make(chan late, 1)
 	go func() {
-		out, err, ch := ask(proxyHost)
-		first <- asked{out, err, ch}
+		out, err := ask(proxyHost, lateCh)
+		first <- asked{out, err}
 	}()
 	ap := m.waitEvent(ctx, "approval.pending", has("device_id", dev), 2*time.Minute)
 	if bytes.Contains(ap.Body, []byte(proxyValue)) {
@@ -269,77 +307,109 @@ func TestProxyA39(t *testing.T) {
 		shown.Proxy.Header != proxyHeader || shown.Proxy.Prefix != proxyPrefix {
 		t.Fatalf("approval.pending: %s", ap.Body)
 	}
-	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=true")
 
-	var res *request.Result
+	t.Log("the call answers pending, with no value, before the member decides")
 	var got asked
 	select {
 	case got = <-first:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	case <-time.After(proxyWait + time.Minute):
+		t.Fatalf("item.proxy: the call has not answered %v after the approval was shown", proxyWait+time.Minute)
 	}
-	switch {
-	case got.err != nil:
-		t.Fatalf("item.proxy: %v", got.err)
-	case got.out.Result != nil:
-		res = got.out.Result
-	case got.out.Pending:
-		select {
-		case lt := <-got.ch:
-			if lt.err != nil {
-				t.Fatalf("item.proxy, approved: %v", lt.err)
-			}
-			res = lt.res
-		case <-time.After(6 * time.Minute):
-			t.Fatal("item.proxy: no answer 6 minutes after the approval")
-		}
+	if got.out != nil && got.out.Result != nil {
+		got.out.Result.Wipe()
+	}
+	if k := outcomeKind(got.out, got.err); k != "pending" {
+		t.Fatalf("item.proxy before the decision: %s, want pending", k)
+	}
+	select {
+	case lt := <-lateCh:
+		lt.res.Wipe()
+		t.Fatal("item.proxy: an outcome came before the decision")
 	default:
-		t.Fatalf("item.proxy: %+v", got.out)
 	}
+	decided := time.Now()
+	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=true")
+
+	var res *request.Result
+	select {
+	case lt := <-lateCh:
+		if lt.err != nil {
+			lt.res.Wipe()
+			t.Fatalf("item.proxy, approved: error %s", lt.err.Code)
+		}
+		res = lt.res
+	case <-time.After(6 * time.Minute):
+		t.Fatal("item.proxy: no answer 6 minutes after the approval")
+	}
+	received := time.Now()
 	defer res.Wipe()
-	pv := res.Proxy
-	if pv == nil || string(pv.Value) != proxyValue || string(pv.Header) != proxyHeader ||
-		string(pv.Prefix) != proxyPrefix || pv.Host != proxyHost {
-		t.Fatalf("item.proxy's answer: host %q header %q (value and prefix as expected: %v)", pvHost(pv), pvHeader(pv),
-			pv != nil && string(pv.Value) == proxyValue && string(pv.Prefix) == proxyPrefix)
+	if res == nil || res.Proxy == nil {
+		t.Fatal("item.proxy's answer carries no proxy value")
 	}
-	if left := time.Until(pv.ExpiresAt); left <= 0 || left > proxySecs*time.Second+5*time.Minute {
-		t.Fatalf("item.proxy's expires_at is %v away", left)
+	pv := res.Proxy
+	if pv.Host != proxyHost || string(pv.Header) != proxyHeader || string(pv.Prefix) != proxyPrefix ||
+		string(pv.Value) != proxyValue {
+		t.Fatalf("item.proxy's answer: host %q header %q prefix as expected %v, value as expected %v", pv.Host, pv.Header,
+			string(pv.Prefix) == proxyPrefix, string(pv.Value) == proxyValue)
+	}
+	// The access session lasts an hour, so the proxy lasts the seconds
+	// asked from the decision (VAULT-MESSAGING §10.11), within the
+	// stack's and this machine's clock difference.
+	const slack = 30 * time.Second
+	if lo, hi := decided.Add(proxySecs*time.Second-slack), received.Add(proxySecs*time.Second+slack); pv.ExpiresAt.Before(lo) || pv.ExpiresAt.After(hi) {
+		t.Fatalf("item.proxy's expires_at is %v after the decision, want %v (±%v)",
+			pv.ExpiresAt.Sub(decided).Round(time.Second), proxySecs*time.Second, slack)
 	}
 
 	t.Log("a proxy opened with it: the header reaches the bound host, the agent's copy is dropped, the value is redacted back")
 	host := newProxyHost(t)
+	addr := host.srv.Listener.Addr().String()
+	forms := redact.Forms([]byte(proxyValue)) // the test constant's forms, not the vault's copy
 	value := pv.Value
 	p, err := proxy.Open(proxy.Binding{Host: pv.Host, Header: pv.Header, Prefix: pv.Prefix, Value: pv.Value,
-		ExpiresAt: pv.ExpiresAt, Seconds: proxySecs}, proxy.DevstackHost(proxy.Options{}, host.roots, host.srv.Listener.Addr().String()))
+		ExpiresAt: pv.ExpiresAt, Seconds: proxySecs}, proxy.DevstackHost(proxy.Options{}, host.roots, addr))
 	if err != nil {
 		t.Fatalf("proxy.Open: %v", err)
 	}
 	defer p.Close()
-	rq, _ := http.NewRequestWithContext(ctx, http.MethodGet, p.BaseURL()+"v1/check", nil)
-	rq.Header.Set(proxyHeader, "the agent's own copy")
-	rs, err := http.DefaultClient.Do(rq)
+	status, body := proxyGet(ctx, t, p.BaseURL(), func(h http.Header) {
+		h.Set(proxyHeader, "the agent's own copy")
+	})
+	if gotHdr, gotHosts := host.seen(); len(gotHdr) != 1 || len(gotHdr[0]) != 1 || gotHdr[0][0] != proxyPrefix+proxyValue || gotHosts[0] != proxyHost {
+		t.Fatalf("the bound host got %d requests; the header as expected: %v; Host as expected: %v", len(gotHdr),
+			len(gotHdr) == 1 && len(gotHdr[0]) == 1 && gotHdr[0][0] == proxyPrefix+proxyValue,
+			len(gotHosts) == 1 && gotHosts[0] == proxyHost)
+	}
+	if status.code != http.StatusOK {
+		t.Fatalf("the answer through the proxy: status %d", status.code)
+	}
+	if want := "the host got: [REDACTED]\n"; string(body) != want {
+		t.Fatalf("the answer's body: %d bytes, not %q; holds a form of the value: %v", len(body), want, holdsForm(body, forms))
+	}
+	if e := status.header.Values("X-Echo"); len(e) != 1 || e[0] != "[REDACTED]" {
+		t.Fatalf("the answer's X-Echo: %d values, the one [REDACTED]: %v", len(e), len(e) == 1 && e[0] == "[REDACTED]")
+	}
+	for name, vals := range status.header {
+		for _, v := range vals {
+			if holdsForm([]byte(name+": "+v), forms) {
+				t.Fatalf("the answer's header %s holds a form of the value", name)
+			}
+		}
+	}
+
+	t.Log("a binding for another host, dialled to the same server, is refused: the certificate is not valid for it")
+	other, err := proxy.Open(proxy.Binding{Host: proxyOther, Header: []byte(proxyHeader), Value: []byte(otherValue),
+		ExpiresAt: time.Now().Add(5 * time.Minute), Seconds: 300}, proxy.DevstackHost(proxy.Options{}, host.roots, addr))
 	if err != nil {
-		t.Fatalf("a request through the proxy: %v", err)
+		t.Fatalf("proxy.Open (another host): %v", err)
 	}
-	body, _ := io.ReadAll(rs.Body)
-	rs.Body.Close()
-	host.mu.Lock()
-	gotHdr, gotHosts := host.got, host.hosts
-	host.mu.Unlock()
-	if len(gotHdr) != 1 || len(gotHdr[0]) != 1 || gotHdr[0][0] != proxyPrefix+proxyValue {
-		t.Fatalf("the bound host got %d requests; the header as expected: %v", len(gotHdr),
-			len(gotHdr) == 1 && len(gotHdr[0]) == 1 && gotHdr[0][0] == proxyPrefix+proxyValue)
+	status, body = proxyGet(ctx, t, other.BaseURL(), nil)
+	other.Close()
+	if status.code != http.StatusBadGateway || string(body) != `{"code":"certificate_invalid"}` {
+		t.Fatalf("another host's binding: status %d, body %q", status.code, body)
 	}
-	if gotHosts[0] != proxyHost {
-		t.Fatalf("the bound host was sent Host %q", gotHosts[0])
-	}
-	if rs.StatusCode != http.StatusOK || bytes.Contains(body, []byte(proxyValue)) ||
-		strings.Contains(strings.Join(rs.Header.Values("X-Echo"), ","), proxyValue) ||
-		!bytes.Contains(body, []byte("[REDACTED]")) {
-		t.Fatalf("the answer through the proxy: status %d, value hidden in body %v and header %v, body redacted %v",
-			rs.StatusCode, !bytes.Contains(body, []byte(proxyValue)),
-			!strings.Contains(strings.Join(rs.Header.Values("X-Echo"), ","), proxyValue), bytes.Contains(body, []byte("[REDACTED]")))
+	if gotHdr, _ := host.seen(); len(gotHdr) != 1 {
+		t.Fatalf("the server got %d requests, want still 1", len(gotHdr))
 	}
 
 	t.Log("closed: no request gets through, and its copy of the value is zeroed")
@@ -352,24 +422,81 @@ func TestProxyA39(t *testing.T) {
 	if !bytes.Equal(value, make([]byte, len(value))) {
 		t.Fatal("the value is not zeroed after the close")
 	}
-	host.mu.Lock()
-	n := len(host.got)
-	host.mu.Unlock()
-	if n != 1 {
-		t.Fatalf("the bound host got %d requests", n)
+	if gotHdr, _ := host.seen(); len(gotHdr) != 1 {
+		t.Fatalf("the bound host got %d requests", len(gotHdr))
 	}
 }
 
-func pvHost(pv *request.ProxyValue) string {
-	if pv == nil {
-		return ""
-	}
-	return pv.Host
+// seen returns the header values and Host of each request the host got.
+func (h *proxyHostServer) seen() ([][]string, []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.got), slices.Clone(h.hosts)
 }
 
-func pvHeader(pv *request.ProxyValue) string {
-	if pv == nil {
-		return ""
+type answer struct {
+	code   int
+	header http.Header
+}
+
+// proxyGet sends GET base+"v1/check" through a proxy and reads the whole
+// answer. A failure says only the kind of error: the proxy's URL holds
+// its token.
+func proxyGet(ctx context.Context, t *testing.T, base string, set func(http.Header)) (answer, []byte) {
+	t.Helper()
+	rq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"v1/check", nil)
+	if err != nil {
+		t.Fatalf("the request: %s", errKind(err))
 	}
-	return string(pv.Header)
+	if set != nil {
+		set(rq.Header)
+	}
+	rs, err := http.DefaultClient.Do(rq)
+	if err != nil {
+		t.Fatalf("a request through the proxy: %s", errKind(err))
+	}
+	defer rs.Body.Close()
+	body, err := io.ReadAll(rs.Body)
+	if err != nil {
+		t.Fatalf("reading the answer: %s", errKind(err))
+	}
+	return answer{rs.StatusCode, rs.Header}, body
+}
+
+// errKind describes err without its text: a *url.Error's text holds the
+// URL, and with it the proxy's token.
+func errKind(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Sprintf("%s: %T", ue.Op, ue.Err)
+	}
+	return fmt.Sprintf("%T", err)
+}
+
+// outcomeKind describes what a request client call gave, without values.
+func outcomeKind(out *request.Outcome, err error) string {
+	var re *request.Error
+	switch {
+	case errors.As(err, &re):
+		return "error " + re.Code
+	case err != nil:
+		return fmt.Sprintf("error %T", err)
+	case out == nil:
+		return "no outcome"
+	case out.Result != nil:
+		return "a result"
+	case out.Pending:
+		return "pending"
+	}
+	return "an empty outcome"
+}
+
+// holdsForm reports whether b holds any of forms.
+func holdsForm(b []byte, forms [][]byte) bool {
+	for _, f := range forms {
+		if len(f) > 0 && bytes.Contains(b, f) {
+			return true
+		}
+	}
+	return false
 }
