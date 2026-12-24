@@ -148,6 +148,17 @@ func TestRealReadOnlyShare(t *testing.T) {
 	mkdirs(t, dir)
 	file := filepath.Join(dir, "there.txt")
 	writeFile(t, file)
+	// Entries the folder had before the share (copies of its folder's,
+	// where that is not marked auto-inherited): not the share's.
+	type key struct {
+		typ, flags byte
+		mask       uint32
+		sid        string
+	}
+	had := map[key]bool{}
+	for _, e := range entriesOf(t, dir) {
+		had[key{e.typ, e.flags, e.mask, e.sid.String()}] = true
+	}
 	f := hold(t, dir)
 	if _, err := f.Apply(a, false); err != nil {
 		t.Fatal(err)
@@ -170,8 +181,8 @@ func TestRealReadOnlyShare(t *testing.T) {
 		}
 	}
 	for _, e := range entriesOf(t, dir) {
-		if e.inherited() {
-			continue // inherited from above, not the share's
+		if e.inherited() || had[key{e.typ, e.flags, e.mask, e.sid.String()}] {
+			continue // inherited from above, or there before: not the share's
 		}
 		if !a.runner(e.sid) && e.sid.String() != ownerRightsSID && !e.sid.Equals(a.Member) {
 			t.Errorf("an explicit entry for another account: %s (in %s)", e.sid, sddl(t, dir))

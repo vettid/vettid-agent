@@ -678,3 +678,47 @@ func TestWalkFileHeldOpen(t *testing.T) {
 		t.Fatalf("Remove with a file held open: %v", err)
 	}
 }
+
+// A share marks the folder's list auto-inherited, so a file made in it
+// afterwards inherits the share's entries as inherited ones (Windows
+// copies them as the file's own otherwise), and a switch from read-only
+// to --write leaves it no deny entry.
+func TestApplyMarksAutoInherited(t *testing.T) {
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	// Not marked, as a folder a program made with a list of its own.
+	sd, err := readSD(f.h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, _ := sd.DACL()
+	if err := writeList(f.h, acl, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if autoInherited(rawSD(t, dir)) {
+		t.Fatal("the folder is still marked")
+	}
+	if _, err := f.Apply(a, false); err != nil {
+		t.Fatal(err)
+	}
+	if !autoInherited(rawSD(t, dir)) {
+		t.Errorf("the share did not mark the folder: %s", sddl(t, dir))
+	}
+	later := filepath.Join(dir, "later.txt")
+	writeFile(t, later)
+	for _, e := range entriesOf(t, later) {
+		if !e.inherited() {
+			t.Errorf("a file made after the share has its own entry for %s: %s", e.sid, sddl(t, later))
+		}
+	}
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entriesOf(t, later) {
+		if denyKind(e.typ) && a.runner(e.sid) {
+			t.Errorf("after the switch to --write the file still denies a runner: %s", sddl(t, later))
+		}
+	}
+}
