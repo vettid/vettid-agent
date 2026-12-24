@@ -315,6 +315,9 @@ func (v *Vault) relayPK() ed25519.PublicKey { return v.relayKey.Public().(ed2551
 
 func (v *Vault) mailbox() string { return handshake.MailboxID(v.relayPK()) }
 
+// Mailbox is the vault's mailbox id, the path the device deposits to.
+func (v *Vault) Mailbox() string { return v.mailbox() }
+
 func (v *Vault) relayClient() *relayclient.Client { return relayclient.New(v.srv.URL, v.relayKey) }
 
 // Code creates a pairing invitation of kind k that expires after ttl

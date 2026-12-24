@@ -898,6 +898,12 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 		cl.done <- result{err: cl.ctx.Err()}
 		return
 	}
+	if ctx.Err() != nil {
+		// Run has ended: nothing more is deposited (its end reaches the
+		// deposit's context below only through a goroutine).
+		cl.done <- result{err: ErrStopped}
+		return
+	}
 	if c.refused {
 		cl.done <- result{err: ErrRefused}
 		return
