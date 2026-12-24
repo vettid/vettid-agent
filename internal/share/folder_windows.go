@@ -310,20 +310,27 @@ func (f *Folder) Apply(a Accounts, write bool) (WalkResult, error) {
 		allow = append(allow, newACE(false, 0, ReadMask, or), newACE(false, oiciioFlags, ReadMask, or))
 	}
 	allow = append(allow, newACE(false, oiciioFlags, MemberMask, a.Member))
-	return f.rewrite(a, deny, allow, !write, Want(write))
+	return f.rewrite(a, deny, allow, !write, Want(write), true)
 }
 
 // Remove takes the share's entries out of the folder's list, keeping
 // every other entry and its protection, reads it back, and carries it
 // down to everything inside, giving back what runners own (walk).
 func (f *Folder) Remove(a Accounts) (WalkResult, error) {
-	return f.rewrite(a, nil, nil, true, Found{})
+	return f.rewrite(a, nil, nil, true, Found{}, false)
 }
 
 // rewrite writes the folder's list with the share's entries replaced by
 // deny and allow, checks it reads back as written and holds the share's
-// entries as want, and walks what is inside.
-func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack bool, want Found) (WalkResult, error) {
+// entries as want, and walks what is inside. With markAI the list is
+// marked auto-inherited (SE_DACL_AUTO_INHERITED), as a share writes it
+// (chosen; not in the spec): Windows marks the entries a new file or
+// folder inherits as inherited only where its folder's list is so
+// marked (measured: a folder made by a program with a list of its own is
+// not), and an entry copied without the mark would stay as the new
+// item's own when the share changes (a read-only share's deny entries,
+// after a switch to --write). Otherwise the mark is kept as it was.
+func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack bool, want Found, markAI bool) (WalkResult, error) {
 	var res WalkResult
 	err := withPrivileges(func(tok windows.Token) error {
 		sd, es, prot, err := f.list()
@@ -343,7 +350,7 @@ func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack bool, want F
 		if err != nil {
 			return err
 		}
-		ai := autoInherited(sd)
+		ai := markAI || autoInherited(sd)
 		if err := writeList(f.h, acl, prot, ai); err != nil {
 			return fmt.Errorf("writing its access list: %w", err)
 		}
