@@ -463,11 +463,20 @@ func (f *Folder) list() (*windows.SECURITY_DESCRIPTOR, []ace, bool, error) {
 
 // dropShare is es without a share's entries: every explicit entry for a
 // runner, of any kind, and the share's own member and OWNER RIGHTS
-// entries.
+// entries. The OWNER RIGHTS entries are kept while another pairing's
+// read-only share holds the folder too (a deny entry of the share's form
+// for an account not this pairing's runners): they are the same for
+// every pairing.
 func dropShare(es []ace, a Accounts) []ace {
+	other := false
+	for _, e := range es {
+		if !e.inherited() && !a.runner(e.sid) && e.typ == 1 && e.flags == oiciFlags && e.mask == DenyMask {
+			other = true
+		}
+	}
 	out := es[:0:0]
 	for _, e := range es {
-		if !e.inherited() && (a.runner(e.sid) || membersEntry(e, a.Member) || ownersEntry(e)) {
+		if !e.inherited() && (a.runner(e.sid) || membersEntry(e, a.Member) || (ownersEntry(e) && !other)) {
 			continue
 		}
 		out = append(out, e)

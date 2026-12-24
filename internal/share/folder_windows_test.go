@@ -3,6 +3,7 @@
 package share
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
@@ -310,7 +311,7 @@ func TestWalkRaceJunction(t *testing.T) {
 	base := realTemp(t)
 	dir := filepath.Join(base, "shared")
 	target := filepath.Join(base, "target")
-	for _, d := range []string{filepath.Join(dir, "sub", "deep"), target} {
+	for _, d := range []string{filepath.Join(dir, "a"), filepath.Join(dir, "b", "deep"), target} {
 		mkdirs(t, d)
 	}
 	outside := filepath.Join(target, "b.txt")
@@ -335,15 +336,15 @@ func TestWalkRaceJunction(t *testing.T) {
 	t.Cleanup(func() { walkHook = nil })
 	walkHook = func(rel string) {
 		switch rel {
-		case "sub": // level 1: swapped between the listing and the open
-			if err := swap(filepath.Join(dir, "sub")); err == nil {
+		case "a": // level 1: swapped between the listing and the open
+			if err := swap(filepath.Join(dir, "a")); err == nil {
 				swapped = append(swapped, rel)
 			}
-		case `sub-moved\deep`: // level 2, while the walk holds sub-moved
-			if os.Rename(filepath.Join(dir, "sub-moved"), filepath.Join(dir, "sub-moved2")) == nil {
-				heldRenamed = append(heldRenamed, "sub-moved")
+		case `b\deep`: // level 2, while the walk holds b
+			if os.Rename(filepath.Join(dir, "b"), filepath.Join(dir, "b-moved")) == nil {
+				heldRenamed = append(heldRenamed, "b")
 			}
-			if err := swap(filepath.Join(dir, "sub-moved", "deep")); err == nil {
+			if err := swap(filepath.Join(dir, "b", "deep")); err == nil {
 				swapped = append(swapped, rel)
 			}
 		}
@@ -353,8 +354,8 @@ func TestWalkRaceJunction(t *testing.T) {
 		t.Fatalf("Apply: %v", err)
 	}
 	walkHook = nil
-	if len(swapped) < 1 {
-		t.Fatalf("the test swapped nothing: %v", swapped)
+	if len(swapped) != 2 {
+		t.Fatalf("the test swapped %v, want a and b\\deep", swapped)
 	}
 	if len(heldRenamed) > 0 {
 		t.Errorf("a folder the walk was inside was renamed: %v", heldRenamed)
@@ -364,8 +365,10 @@ func TestWalkRaceJunction(t *testing.T) {
 			t.Errorf("%s, swapped in mid-walk, changed: %s", p, sddl(t, p))
 		}
 	}
-	if s := sddl(t, filepath.Join(dir, "sub")); !strings.Contains(s, testRunner1) {
-		t.Errorf("the junction itself did not inherit: %s", s)
+	for _, j := range []string{filepath.Join(dir, "a"), filepath.Join(dir, "b", "deep")} {
+		if s := sddl(t, j); !strings.Contains(s, testRunner1) {
+			t.Errorf("the junction %s itself did not inherit: %s", j, s)
+		}
 	}
 }
 
@@ -575,4 +578,48 @@ func makeFile(path string) error {
 	defer windows.CloseHandle(h)
 	_, err = windows.Write(h, []byte("x"))
 	return err
+}
+
+// A folder inside that is a reparse point but not a link (a cloud
+// placeholder folder, say; here a third party's tag) stops the walk in
+// every mode: it is neither skipped as a link nor entered.
+func TestWalkSpecialFolder(t *testing.T) {
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	special := filepath.Join(dir, "cloud")
+	mkdirs(t, special)
+	setThirdPartyReparse(t, special) // Windows sets it only on an empty folder
+	f := hold(t, dir)
+	for name, do := range map[string]func() (WalkResult, error){
+		"write":     func() (WalkResult, error) { return f.Apply(a, true) },
+		"read-only": func() (WalkResult, error) { return f.Apply(a, false) },
+		"remove":    func() (WalkResult, error) { return f.Remove(a) },
+	} {
+		if _, err := do(); err == nil || !strings.Contains(err.Error(), "special folder") {
+			t.Errorf("%s: %v, want the walk stopped at the special folder", name, err)
+		}
+	}
+}
+
+// setThirdPartyReparse gives the empty folder p a reparse
+// point with a tag that is neither Microsoft's nor a name surrogate.
+func setThirdPartyReparse(t *testing.T, p string) {
+	t.Helper()
+	u, _ := windows.UTF16PtrFromString(p)
+	h, err := windows.CreateFile(u, windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	// REPARSE_GUID_DATA_BUFFER: tag, data length, reserved, GUID, data.
+	buf := make([]byte, 24+4)
+	const tag = 0x00000777
+	binary.LittleEndian.PutUint32(buf, tag)
+	buf[4] = 4
+	copy(buf[8:24], []byte("vettid-test-tag!"))
+	var n uint32
+	if err := windows.DeviceIoControl(h, windows.FSCTL_SET_REPARSE_POINT, &buf[0], uint32(len(buf)), nil, 0, &n, nil); err != nil {
+		t.Fatalf("setting a reparse point: %v", err)
+	}
 }

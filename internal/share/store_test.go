@@ -165,3 +165,29 @@ func TestLoadRefusesABadRecord(t *testing.T) {
 		}
 	}
 }
+
+// A share inside a shared folder, or holding one, is refused; a removal
+// of such a folder is not, and nor is the same folder again.
+func TestBeginRefusesNested(t *testing.T) {
+	dir := t.TempDir()
+	outer := filepath.Join(string(filepath.Separator)+"x", "outer")
+	if _, err := Begin(dir, outer, false, false); err != nil {
+		t.Fatal(err)
+	}
+	var ne *NestedError
+	if _, err := Begin(dir, filepath.Join(outer, "inner"), false, false); !errors.As(err, &ne) || !ne.Inside {
+		t.Errorf("inside: %v", err)
+	}
+	if _, err := Begin(dir, filepath.Dir(outer), true, false); !errors.As(err, &ne) || ne.Inside {
+		t.Errorf("holding: %v", err)
+	}
+	if _, err := Begin(dir, outer+"-sibling", false, false); err != nil {
+		t.Errorf("a sibling with the same start: %v", err)
+	}
+	if _, err := Begin(dir, outer, true, false); err != nil {
+		t.Errorf("the same folder again: %v", err)
+	}
+	if _, err := Begin(dir, filepath.Join(outer, "inner"), false, true); err != nil {
+		t.Errorf("a removal inside: %v", err)
+	}
+}

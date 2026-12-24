@@ -98,7 +98,10 @@ func (w *walker) under(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel st
 		if walkHook != nil {
 			walkHook(path)
 		}
-		c, err := ntOpen(h, name, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, 0)
+		// FILE_TRAVERSE: a handle with only these other rights takes no
+		// part in sharing checks, so without it the folder could still
+		// be renamed while it is held (measured).
+		c, err := ntOpen(h, name, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE|fileTraverse, 0)
 		if errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) {
 			continue // gone since the listing
 		}
@@ -123,6 +126,20 @@ func (w *walker) entry(c windows.Handle, parent *windows.SECURITY_DESCRIPTOR, pa
 	}
 	link := info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
 	dir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+	if dir && link {
+		// Only a name surrogate (a junction, a symbolic link, a mount
+		// point) leads elsewhere and is not entered. Another reparse
+		// point folder (a cloud placeholder, say) holds what is in it:
+		// leaving it out would leave runners' access inside it while
+		// the record says it is gone; entering it is not safe either.
+		tag, err := reparseTag(c)
+		if err != nil {
+			return fmt.Errorf("%s: reading its reparse point: %w", path, err)
+		}
+		if tag&nameSurrogate == 0 {
+			return fmt.Errorf("%s: it is a special folder (a cloud folder, say: reparse tag %#x), which share does not change; move it out of the folder, then run share again", path, tag)
+		}
+	}
 	old, err := readSD(c)
 	if err != nil {
 		return fmt.Errorf("%s: reading its access: %w", path, err)
@@ -239,6 +256,20 @@ func (w *walker) newSD(parent *windows.SECURITY_DESCRIPTOR, owner, group *window
 		return nil, err
 	}
 	return inherit(parent, creator, dir, w.tok)
+}
+
+// nameSurrogate is the reparse tag bit of a reparse point that names
+// another file or folder (IsReparseTagNameSurrogate).
+const nameSurrogate = 0x20000000
+
+// reparseTag reads the reparse tag of the object open as h
+// (FILE_ATTRIBUTE_TAG_INFO).
+func reparseTag(h windows.Handle) (uint32, error) {
+	var info struct{ FileAttributes, ReparseTag uint32 }
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		return 0, err
+	}
+	return info.ReparseTag, nil
 }
 
 // readBack checks the object open as h has owner, list acl, and its
