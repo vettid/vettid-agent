@@ -685,7 +685,9 @@ func (lr *linuxRuns) proxyCheck(ctx context.Context) *request.Error {
 		return mcp.MemberIsAdmin()
 	case isAdmin && ae.kind == adminService:
 		return &request.Error{Code: runhelper.CodeServiceAdmin, Text: ae.text}
-	case errors.As(err, &na) && na.timedOut:
+	case errors.As(err, &na) && na.timedOut, !isAdmin && errors.Is(err, context.DeadlineExceeded):
+		// Its time ran out waiting for the answer, or before the helper
+		// could be reached or asked.
 		return &request.Error{Code: request.ErrProxyNotOpened.Code, Text: textAdminNotChecked}
 	}
 	return &request.Error{Code: request.ErrProxyNotOpened.Code, Text: err.Error()}

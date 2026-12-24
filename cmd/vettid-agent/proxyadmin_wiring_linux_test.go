@@ -208,3 +208,18 @@ func TestProxyCheckTimeout(t *testing.T) {
 		t.Errorf("cancelled: %+v", got)
 	}
 }
+
+// TestProxyCheckTimeoutConnecting: the call's budget running out while the
+// helper is still being reached says to try again too, not a Go error.
+func TestProxyCheckTimeoutConnecting(t *testing.T) {
+	lr := proxyCheckRuns(nil)
+	lr.connect = func(ctx context.Context, _ string) (*runhelper.Client, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if got := lr.proxyCheck(ctx); got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textAdminNotChecked {
+		t.Fatalf("timed out connecting: %+v", got)
+	}
+}
