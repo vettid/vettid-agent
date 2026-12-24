@@ -167,7 +167,12 @@ func Begin(dir, folder string, write, remove bool) (Record, error) {
 	if i >= 0 {
 		prior = rs[i]
 	}
-	if !remove {
+	// Nesting is refused for a share, and for a removal of a folder with
+	// no record of its own: taking entries off a folder inside a shared
+	// one, or holding one, would say "no longer shared" of a folder that
+	// still inherits them, or strip another share's entries under its
+	// record.
+	if !remove || i < 0 {
 		for _, r := range rs {
 			switch {
 			case under(folder, r.Folder):

@@ -623,3 +623,27 @@ func setThirdPartyReparse(t *testing.T, p string) {
 		t.Fatalf("setting a reparse point: %v", err)
 	}
 }
+
+// A file inside held open by another program without sharing (a log, a
+// mailbox) doesn't stop the walk: a file is opened with no right that
+// takes part in sharing checks.
+func TestWalkFileHeldOpen(t *testing.T) {
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	p := filepath.Join(dir, "busy.log")
+	writeFile(t, p)
+	u, _ := windows.UTF16PtrFromString(p)
+	h, err := windows.CreateFile(u, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	f := hold(t, dir)
+	if _, err := f.Apply(a, false); err != nil {
+		t.Fatalf("Apply with a file held open: %v", err)
+	}
+	if _, err := f.Remove(a); err != nil {
+		t.Fatalf("Remove with a file held open: %v", err)
+	}
+}

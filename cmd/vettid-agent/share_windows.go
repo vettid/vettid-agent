@@ -99,8 +99,9 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 // service runs in a less trusted account than the administrator, and
 // the plan's accounts get rights on the folder (or, on a removal, give
 // what they own to the member). The runners must be this pairing's two
-// local run accounts, by name; the member a user account, not a group,
-// a well-known account or a run account.
+// local run accounts, by name; the member the one this pairing was
+// installed for, as its configuration (which only an administrator can
+// change) names it.
 func checkPlan(n string, a share.Accounts) error {
 	for i, r := range a.Runners {
 		want, ok, err := planRunnerSID(n, i+1)
@@ -113,21 +114,23 @@ func checkPlan(n string, a share.Accounts) error {
 			return fmt.Errorf("the connector service named an account that is not pairing %s's run account %d", n, i+1)
 		}
 	}
-	if t, err := planSIDType(a.Member); err != nil {
-		return fmt.Errorf("the member's account can't be looked up: %w", err)
-	} else if t != windows.SidTypeUser || !strings.HasPrefix(a.Member.String(), "S-1-5-21-") {
-		return errors.New("the connector service named a member that is not a user's account")
+	m, err := planMember(n)
+	if err != nil {
+		return fmt.Errorf("pairing %s's configuration can't be read: %w", n, err)
+	}
+	if want, err := windows.StringToSid(m); err != nil || !want.Equals(a.Member) {
+		return fmt.Errorf("the connector service named a member that is not the one pairing %s is installed for", n)
 	}
 	return nil
 }
 
-// planRunnerSID and planSIDType are runner.LocalSID and the SID's account
-// type; variables for tests.
+// planRunnerSID and planMember are runner.LocalSID and the member's SID
+// in the pairing's configuration; variables for tests.
 var (
 	planRunnerSID = runner.LocalSID
-	planSIDType   = func(s *windows.SID) (uint32, error) {
-		_, _, t, err := s.LookupAccount("")
-		return t, err
+	planMember    = func(n string) (string, error) {
+		c, err := channel.ReadServiceConfig(n)
+		return c.Member, err
 	}
 )
 
