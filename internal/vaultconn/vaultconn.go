@@ -907,12 +907,15 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 	// caller gone meanwhile (a request abandoned, or past its deadline) must
 	// not have its copy land later. Only a POST already on the wire is out
 	// of reach.
-	sctx, cancel := context.WithCancel(ctx)
+	// The deposit's context is the call's own, so no retry starts once the
+	// caller is gone; Run's end cancels it too.
+	sctx, cancel := context.WithCancel(cl.ctx)
 	defer cancel()
-	defer context.AfterFunc(cl.ctx, cancel)()
+	defer context.AfterFunc(ctx, cancel)()
 	id, err := c.dev.SendWithID(sctx, cl.id, cl.typ, cl.body)
-	if err != nil && ctx.Err() == nil && cl.ctx.Err() != nil && errors.Is(err, context.Canceled) {
-		// Withdrawn by its caller: no failed send to warn of.
+	if err != nil && ctx.Err() == nil && cl.ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		// Withdrawn by its caller (gone, or past its deadline): no failed
+		// send to warn of.
 		cl.done <- result{err: cl.ctx.Err()}
 		return
 	}
