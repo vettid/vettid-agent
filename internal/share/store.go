@@ -167,6 +167,16 @@ func Begin(dir, folder string, write, remove bool) (Record, error) {
 	if i >= 0 {
 		prior = rs[i]
 	}
+	if !remove {
+		for _, r := range rs {
+			switch {
+			case under(folder, r.Folder):
+				return Record{}, &NestedError{Folder: folder, Other: r.Folder, Inside: true}
+			case under(r.Folder, folder):
+				return Record{}, &NestedError{Folder: folder, Other: r.Folder}
+			}
+		}
+	}
 	next := Record{Folder: folder}
 	switch {
 	case remove && i >= 0:
@@ -185,6 +195,22 @@ func Begin(dir, folder string, write, remove bool) (Record, error) {
 		rs = append(rs, next)
 	}
 	return prior, save(dir, rs)
+}
+
+// NestedError: a share inside another shared folder, or holding one, is
+// refused (chosen; not in the spec): a read-only share or a removal of
+// the outer folder walks into the inner one and takes its entries away,
+// while its record would still say they are there.
+type NestedError struct {
+	Folder, Other string
+	Inside        bool // Folder is inside Other; else it holds Other
+}
+
+func (e *NestedError) Error() string {
+	if e.Inside {
+		return fmt.Sprintf("it is inside %s, which is shared already; change or remove that share instead", e.Other)
+	}
+	return fmt.Sprintf("it holds %s, which is shared already; remove that share first", e.Other)
 }
 
 // Finish makes the record final once the client confirmed its write: a

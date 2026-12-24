@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/share"
 )
 
@@ -79,6 +80,9 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 		return rc
 	}
 	a, err := share.ParseAccounts(plan.Runners, plan.Member)
+	if err == nil {
+		err = checkPlan(n, a)
+	}
 	if err != nil {
 		fail(err.Error() + "; nothing was changed")
 		return finish(false)
@@ -89,6 +93,43 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 	}
 	return finish(true)
 }
+
+// checkPlan checks the service's answer against this computer, as the
+// elevated client sees it, before anything is written with it: the
+// service runs in a less trusted account than the administrator, and
+// the plan's accounts get rights on the folder (or, on a removal, give
+// what they own to the member). The runners must be this pairing's two
+// local run accounts, by name; the member a user account, not a group,
+// a well-known account or a run account.
+func checkPlan(n string, a share.Accounts) error {
+	for i, r := range a.Runners {
+		want, ok, err := planRunnerSID(n, i+1)
+		switch {
+		case err != nil:
+			return fmt.Errorf("run account %d of pairing %s can't be looked up: %w", i+1, n, err)
+		case !ok:
+			return fmt.Errorf("pairing %s has no run account %d on this computer", n, i+1)
+		case !want.Equals(r):
+			return fmt.Errorf("the connector service named an account that is not pairing %s's run account %d", n, i+1)
+		}
+	}
+	if t, err := planSIDType(a.Member); err != nil {
+		return fmt.Errorf("the member's account can't be looked up: %w", err)
+	} else if t != windows.SidTypeUser || !strings.HasPrefix(a.Member.String(), "S-1-5-21-") {
+		return errors.New("the connector service named a member that is not a user's account")
+	}
+	return nil
+}
+
+// planRunnerSID and planSIDType are runner.LocalSID and the SID's account
+// type; variables for tests.
+var (
+	planRunnerSID = runner.LocalSID
+	planSIDType   = func(s *windows.SID) (uint32, error) {
+		_, _, t, err := s.LookupAccount("")
+		return t, err
+	}
+)
 
 // shareHold is share.Hold; a variable for tests.
 var shareHold = share.Hold

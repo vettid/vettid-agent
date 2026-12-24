@@ -339,7 +339,10 @@ run accounts write. `--remove` takes the share away:
     "C:\Program Files\VettID\<n>\vettid-agent.exe" share --name <n> --remove C:\Projects\app
 
 A link, a junction, a network folder, a drive's root and the connector's
-own folders can't be shared. Links inside the folder are not followed. A
+own folders can't be shared, nor can a folder inside a shared folder or
+holding one. Links inside the folder are not followed; another special
+folder inside (a cloud folder, say) stops `share`, which then says to
+move it out. A
 file inside with a second name (a hard link) may have that name outside
 the folder: with `--write`, `share` names the ones you own, since runs
 can change them there too; one a run account or anyone else owns stops

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/windows"
+
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/share"
 )
@@ -40,6 +42,14 @@ func dialHost(t *testing.T, th *testHost) *int {
 	t.Cleanup(func() {
 		stubReadPipe, stubDial, stubStartService, stubServiceRefusal = oldRead, oldDial, oldStart, oldRefusal
 	})
+	// This computer's run accounts are the plan's, and its member a user.
+	oldRunner, oldType := planRunnerSID, planSIDType
+	planRunnerSID = func(_ string, slot int) (*windows.SID, bool, error) {
+		s, err := windows.StringToSid(testSharePlan.Runners[slot-1])
+		return s, err == nil, err
+	}
+	planSIDType = func(*windows.SID) (uint32, error) { return windows.SidTypeUser, nil }
+	t.Cleanup(func() { planRunnerSID, planSIDType = oldRunner, oldType })
 	return dials
 }
 
@@ -182,4 +192,42 @@ func TestShareUsage(t *testing.T) {
 			t.Errorf("%s: %d %q", name, rc, errOut.String())
 		}
 	}
+}
+
+// A plan naming other accounts than this pairing's run accounts, or a
+// member that is not a user, is refused before anything is written, and
+// the share stays unfinished.
+func TestShareForgedPlan(t *testing.T) {
+	for name, plan := range map[string]channel.SharePlan{
+		"Everyone and Authenticated Users": {Runners: []string{"S-1-1-0", "S-1-5-11"}, Member: testSharePlan.Member},
+		"runners swapped":                  {Runners: []string{testSharePlan.Runners[1], testSharePlan.Runners[0]}, Member: testSharePlan.Member},
+		"a group as the member":            {Runners: testSharePlan.Runners, Member: "S-1-5-32-544"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			th := shareHost(t)
+			th.h.ShareAccounts = func() (channel.SharePlan, error) { return plan, nil }
+			dialHost(t, th)
+			dir := testFolder(t)
+			before := folderList(t, dir)
+			var out, errOut bytes.Buffer
+			if rc := shareFolder("p", dir, true, false, &out, &errOut); rc != 1 {
+				t.Errorf("rc %d, out %q %q", rc, out.String(), errOut.String())
+			}
+			if after := folderList(t, dir); after != before {
+				t.Errorf("the folder's list changed: %s", after)
+			}
+			if rs := records(t, th); len(rs) != 1 || rs[0].State != share.Pending {
+				t.Errorf("record: %+v", rs)
+			}
+		})
+	}
+}
+
+func folderList(t *testing.T, p string) string {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sd.String()
 }

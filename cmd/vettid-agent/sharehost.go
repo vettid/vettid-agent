@@ -18,8 +18,8 @@ const shareWait = 30 * time.Minute
 // Texts of the share op.
 const (
 	textShareNotBuilt   = "Shared folders are not built for this system."
-	textShareUnfinished = "The folder's access list was not confirmed written, so the share stays recorded as unfinished: runs can't start in it, status shows it, and uninstall removes its entries. Run share again to finish it."
-	textUnshareUnfinish = "The folder's entries were not confirmed removed, so the share stays recorded as being removed: runs can't start in it, status shows it, and uninstall removes its entries. Run share --remove again to finish it."
+	textShareUnfinished = "The folder's access list was not confirmed written, so the share stays recorded as unfinished, and status shows it. Run share again to finish it."
+	textUnshareUnfinish = "The folder's entries were not confirmed removed, so the share stays recorded as being removed, and status shows it. Run share --remove again to finish it."
 )
 
 // share answers the share op (an elevated administrator only, Admit;
@@ -85,7 +85,7 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 	}
 	switch {
 	case req.Remove:
-		fmt.Fprintf(out, "%s is no longer shared with this pairing's runs.\n", req.Folder)
+		fmt.Fprintf(out, "%s is no longer shared with this pairing's runs. A folder moved out of it before now keeps the entries it had; remove them by hand.\n", req.Folder)
 	case req.Write:
 		fmt.Fprintf(out, "%s is shared with this pairing's runs, with write.\n", req.Folder)
 	default:
