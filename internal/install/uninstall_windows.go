@@ -354,12 +354,37 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		deleted[slot] = true
 	}
 
-	gone := map[int]bool{}
+	// What is known of each run account now. One gone before this
+	// uninstall is gone only if its SID names no account: one that names
+	// another account, or can't be looked up, counts as left for what is
+	// kept.
+	slots := make([]slotGone, runner.Slots)
+	accountLeft := runnerLeft
 	for slot := 1; slot <= runner.Slots; slot++ {
-		gone[slot] = sids[slot] == nil || deleted[slot]
+		g := &slots[slot-1]
+		switch sid := shares.SIDs[slot]; {
+		case deleted[slot]:
+			g.Gone = true
+		case sids[slot] != nil:
+		case sid == nil:
+			g.Gone = true
+		default:
+			there, err := sidThere(sid)
+			switch {
+			case err != nil:
+				g.Note = fmt.Sprintf("could not be looked up (%v)", err)
+			case there:
+				g.Note = "now names another account"
+			default:
+				g.Gone = true
+			}
+		}
+		if !g.Gone {
+			accountLeft = true
+		}
 	}
 	if stateForShares {
-		if keepState(shares, runnerLeft) {
+		if keepState(shares, accountLeft) {
 			why := "kept, since it may be the only record of a shared folder whose entries are left, and a run account is left too"
 			if !u.Forgotten {
 				why += "; the keys in it are not overwritten"
@@ -370,9 +395,12 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			removeState()
 		}
 	}
-	listKept := shares.Listed && runnerLeft && (len(shares.Left) > 0 || shares.Unread != "")
-	reportShares(u, shares, gone, stateKept || listKept)
-	finishSharesLeft(u, progDir, shares, !runnerLeft)
+	listKept := shares.Listed && accountLeft && (len(shares.Left) > 0 || shares.Unread != "")
+	reportShares(u, shares, slots, stateKept || listKept)
+	finishSharesLeft(u, progDir, shares, !accountLeft)
+	for _, p := range sharesAsideThere(progDir) {
+		left(p, errors.New("a list of shared folders an earlier uninstall could not read, moved aside and never read again; an administrator looks at it and deletes it. Until then the program folder stays, and an install of this pairing's name is refused"))
+	}
 
 	// kept: what the service needs to start again, for a later
 	// uninstall's forget: its rights, the service, its event source, the
@@ -437,7 +465,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err := removeIfThere(agentDir); err != nil && !inUse(err) {
 		left("the folder "+agentDir, err)
 	}
-	removeProgramFolder(n, u, runnerLeft)
+	removeProgramFolder(n, u, accountLeft)
 	// After the program folder: a shortcut left does not keep the
 	// upgrade's hold.
 	uninstallShortcuts(n, u)

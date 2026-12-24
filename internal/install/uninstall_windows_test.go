@@ -51,6 +51,11 @@ type fakeUninstall struct {
 	// noEntries names folders whose list holds no run-account entry.
 	noEntries   map[string]bool
 	sidsThere   map[string]bool
+	sidThereErr error
+	// leftReads counts the list's reads; asideThere is what
+	// sharesAsideThere finds.
+	leftReads   int
+	asideThere  []string
 	shareLocked bool
 }
 
@@ -107,9 +112,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		})
 	}
 	{
-		a, b, c, d, e, g, h, i := sharesRead, shareUndo, shareMember, shareOwn, shareRetries, shareTime, shareNow, sharesLeftAside
+		a, b, c, d, e, g, h, i, j := sharesRead, shareUndo, shareMember, shareOwn, shareRetries, shareTime, shareNow, sharesLeftAside, sharesAsideThere
 		save(func() {
-			sharesRead, shareUndo, shareMember, shareOwn, shareRetries, shareTime, shareNow, sharesLeftAside = a, b, c, d, e, g, h, i
+			sharesRead, shareUndo, shareMember, shareOwn, shareRetries, shareTime, shareNow, sharesLeftAside, sharesAsideThere = a, b, c, d, e, g, h, i, j
 		})
 	}
 	{
@@ -244,6 +249,7 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		if dir != progDir {
 			t.Errorf("the list of shares left read from %s", dir)
 		}
+		f.leftReads++
 		if f.leftReadErr != nil {
 			return nil, f.leftReadErr
 		}
@@ -279,7 +285,8 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		f.aside, f.leftReadErr, f.left = true, nil, nil
 		return filepath.Join(dir, asideSharesLeftName), nil
 	}
-	sidThere = func(sid *windows.SID) (bool, error) { return f.sidsThere[sid.String()], nil }
+	sidThere = func(sid *windows.SID) (bool, error) { return f.sidsThere[sid.String()], f.sidThereErr }
+	sharesAsideThere = func(string) []string { return f.asideThere }
 	uninstallShareLock = func(string) (func() error, error) {
 		if f.shareLocked {
 			return nil, ErrShareLocked

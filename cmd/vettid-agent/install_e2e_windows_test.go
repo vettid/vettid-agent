@@ -888,8 +888,10 @@ func TestInstallEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The fifth's oplock is let go one second after its break begins:
+		// a retry then finds it free, and the folder is done.
 		shared := []string{filepath.Join(top, "shared read"), filepath.Join(top, "shared write"),
-			filepath.Join(top, "shared oplocked"), filepath.Join(top, "shared open")}
+			filepath.Join(top, "shared oplocked"), filepath.Join(top, "shared open"), filepath.Join(top, "shared oplock let go")}
 		held := map[string]bool{shared[2]: true, shared[3]: true}
 		entries := func(d string) share.Found {
 			t.Helper()
@@ -926,8 +928,10 @@ func TestInstallEndToEnd(t *testing.T) {
 				t.Fatalf("%s after share: %s", d, got)
 			}
 		}
-		releaseOplock := holdOplock(t, filepath.Join(shared[2], "inside", "held.txt"))
+		releaseOplock := holdOplock(t, filepath.Join(shared[2], "inside", "held.txt"), 0)
 		defer releaseOplock()
+		letGo := holdOplock(t, filepath.Join(shared[4], "inside", "held.txt"), time.Second)
+		defer letGo()
 		closeOpen := openUnshared(t, filepath.Join(shared[3], "inside", "held.txt"))
 		defer closeOpen()
 		stopService(t, s)
@@ -1252,8 +1256,9 @@ func stageAdminOnly(t *testing.T, src string) string {
 }
 
 // holdOplock takes a batch oplock on path, from a handle of its own, and
-// never answers its break; the returned func closes it (once).
-func holdOplock(t *testing.T, path string) func() {
+// never answers its break; with after set, it closes the handle that
+// long after the break begins. The returned func closes it (once).
+func holdOplock(t *testing.T, path string, after time.Duration) func() {
 	t.Helper()
 	u, _ := windows.UTF16PtrFromString(path)
 	h, err := windows.CreateFile(u, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
@@ -1271,13 +1276,27 @@ func holdOplock(t *testing.T, path string) func() {
 		t.Fatalf("the oplock was not granted: %v", err)
 	}
 	var once sync.Once
-	return func() {
+	release := func() {
 		once.Do(func() {
 			windows.CloseHandle(h)
-			windows.CloseHandle(ev)
 			_ = ov
 		})
 	}
+	if after > 0 {
+		go func() {
+			// The event is set when the break begins (the oplock's request
+			// completes); it stays open until the test's end.
+			if ev, err := windows.WaitForSingleObject(ev, windows.INFINITE); err == nil && ev == windows.WAIT_OBJECT_0 {
+				time.Sleep(after)
+				release()
+			}
+		}()
+	}
+	t.Cleanup(func() {
+		release()
+		windows.CloseHandle(ev)
+	})
+	return release
 }
 
 // openUnshared opens path for read and write with no sharing; the

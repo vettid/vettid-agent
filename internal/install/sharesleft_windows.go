@@ -43,6 +43,7 @@ var (
 	sharesLeftWrite  = writeSharesLeft
 	sharesLeftRemove = func(dir string) error { return removeIfThere(filepath.Join(dir, sharesLeftName)) }
 	sharesLeftAside  = asideSharesLeft
+	sharesAsideThere = asideLeft
 	// uninstallShareLock is shareLockAt, with uninstall's own text when it
 	// is taken: uninstall holds the share lock.
 	uninstallShareLock = func(dir string) (func() error, error) {
@@ -86,17 +87,22 @@ func readSharesLeft(dir string) (*sharesLeft, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
-		return nil, fmt.Errorf("%s is not a plain file", path)
+		return nil, fmt.Errorf("%s is not a plain file: %w", path, errBadList)
 	}
 	if err := adminOnlyFile(h); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		var errno windows.Errno
+		if errors.As(err, &errno) {
+			// Its security could not be read: that may pass.
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		return nil, fmt.Errorf("%s: %w: %w", path, errBadList, err)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxSharesLeft+1))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if len(b) > maxSharesLeft {
-		return nil, fmt.Errorf("%s is too large", path)
+		return nil, fmt.Errorf("%s is too large: %w", path, errBadList)
 	}
 	return parseSharesLeft(path, b)
 }
@@ -104,24 +110,24 @@ func readSharesLeft(dir string) (*sharesLeft, error) {
 func parseSharesLeft(path string, b []byte) (*sharesLeft, error) {
 	var l sharesLeft
 	if err := json.Unmarshal(b, &l); err != nil || len(l.Runners) != runner.Slots || l.Member == "" || l.Folders == nil {
-		return nil, fmt.Errorf("%s is not of its form", path)
+		return nil, fmt.Errorf("%s is not of its form: %w", path, errBadList)
 	}
 	var seen []*windows.SID
 	for _, s := range append(append([]string{}, l.Runners...), l.Member) {
 		sid, err := windows.StringToSid(s)
 		if err != nil {
-			return nil, fmt.Errorf("%s is not of its form", path)
+			return nil, fmt.Errorf("%s is not of its form: %w", path, errBadList)
 		}
 		for _, o := range seen {
 			if o.Equals(sid) {
-				return nil, fmt.Errorf("%s names one SID twice", path)
+				return nil, fmt.Errorf("%s names one SID twice: %w", path, errBadList)
 			}
 		}
 		seen = append(seen, sid)
 	}
 	for _, d := range l.Folders {
 		if d == "" {
-			return nil, fmt.Errorf("%s is not of its form", path)
+			return nil, fmt.Errorf("%s is not of its form: %w", path, errBadList)
 		}
 	}
 	return &l, nil
@@ -166,21 +172,54 @@ func (e *shareLockedError) Error() string {
 
 func (e *shareLockedError) Unwrap() error { return ErrShareLocked }
 
+// errBadList: the list of shares left is of a bad form, owner or access,
+// which no retry changes; such a list is moved aside (asideSharesLeft).
+var errBadList = errors.New("it is not a list uninstall can use")
+
 // asideSharesLeftName is where a list that can't be read is moved, in
-// the same folder, untouched (chosen; not in the spec).
+// the same folder, untouched: the first of it and asideSharesLeftName.2
+// to .9 that is free (chosen; not in the spec).
 const asideSharesLeftName = sharesLeftName + ".unread"
+
+// asideNames are the names a list moved aside may have.
+func asideNames() []string {
+	names := []string{asideSharesLeftName}
+	for i := 2; i <= 9; i++ {
+		names = append(names, fmt.Sprintf("%s.%d", asideSharesLeftName, i))
+	}
+	return names
+}
 
 // asideSharesLeft moves the list in dir aside, never over another file:
 // its new path.
 func asideSharesLeft(dir string) (string, error) {
-	path := filepath.Join(dir, sharesLeftName)
-	aside := filepath.Join(dir, asideSharesLeftName)
-	from, _ := windows.UTF16PtrFromString(path)
-	to, _ := windows.UTF16PtrFromString(aside)
-	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH); err != nil {
-		return "", err
+	from, _ := windows.UTF16PtrFromString(filepath.Join(dir, sharesLeftName))
+	for _, n := range asideNames() {
+		aside := filepath.Join(dir, n)
+		to, _ := windows.UTF16PtrFromString(aside)
+		err := windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH)
+		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.ERROR_FILE_EXISTS) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return aside, nil
 	}
-	return aside, nil
+	return "", fmt.Errorf("%s to .9 are all there already", asideSharesLeftName)
+}
+
+// asideLeft lists the lists moved aside in dir by an uninstall, now or
+// before (sharesAsideThere is it, a test seam).
+func asideLeft(dir string) []string {
+	var out []string
+	for _, n := range asideNames() {
+		p := filepath.Join(dir, n)
+		if _, err := os.Lstat(p); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // withoutFolder is folders less folder (compared without regard to case).

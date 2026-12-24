@@ -418,11 +418,34 @@ func TestSharesLeftFile(t *testing.T) {
 	if b, err := os.ReadFile(aside); err != nil || !strings.Contains(string(b), `C:\\x`) {
 		t.Errorf("the list moved aside: %q %v", b, err)
 	}
+	// A second goes to the next free name, never over the first; both
+	// are found.
 	if err := os.WriteFile(filepath.Join(dir, sharesLeftName), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := asideSharesLeft(dir); err == nil {
-		t.Error("moved aside over another")
+	if second, err := asideSharesLeft(dir); err != nil || second != filepath.Join(dir, asideSharesLeftName+".2") {
+		t.Errorf("the second moved aside: %q %v", second, err)
+	}
+	if b, err := os.ReadFile(aside); err != nil || !strings.Contains(string(b), `C:\\x`) {
+		t.Errorf("the first moved aside, after the second: %q %v", b, err)
+	}
+	if got := asideLeft(dir); len(got) != 2 {
+		t.Errorf("found moved aside: %v", got)
+	}
+	// With every name taken, nothing is moved.
+	for _, n := range asideNames() {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, sharesLeftName), []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := asideSharesLeft(dir); err == nil {
+		t.Errorf("moved aside to %s with every name taken", p)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, sharesLeftName)); err != nil || string(b) != "y" {
+		t.Errorf("the list not moved: %q %v", b, err)
 	}
 	if err := os.Remove(filepath.Join(dir, sharesLeftName)); err != nil {
 		t.Fatal(err)
