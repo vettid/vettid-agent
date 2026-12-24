@@ -882,8 +882,14 @@ func TestInstallEndToEnd(t *testing.T) {
 		// answering its break; the fourth a file open with no sharing.
 		// Neither holds the uninstall up: each is tried a few times, then
 		// named as left.
-		shared := []string{filepath.Join(t.TempDir(), "shared read"), filepath.Join(t.TempDir(), "shared write"),
-			filepath.Join(t.TempDir(), "shared oplocked"), filepath.Join(t.TempDir(), "shared open")}
+		// By the real path: share refuses another (a short 8.3 name, on
+		// CI's runner).
+		top, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared := []string{filepath.Join(top, "shared read"), filepath.Join(top, "shared write"),
+			filepath.Join(top, "shared oplocked"), filepath.Join(top, "shared open")}
 		held := map[string]bool{shared[2]: true, shared[3]: true}
 		entries := func(d string) share.Found {
 			t.Helper()
