@@ -1228,3 +1228,74 @@ func TestTwoPairingsOneFolder(t *testing.T) {
 		t.Errorf("a look-alike kept the share's entries: %s", got)
 	}
 }
+
+// protectAsIs protects path's list as it is stored, its entries marked
+// inherited kept so (as a program writing the list unconverted does).
+func protectAsIs(t *testing.T, path string) {
+	t.Helper()
+	p, _ := windows.UTF16PtrFromString(path)
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	sd, err := readSD(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, _ := sd.DACL()
+	if err := writeSecurity(h, nil, acl, true, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A runner's entry marked inherited on a protected list goes too: under
+// --write then a removal, and from read-only to --write; the list's other
+// entries marked inherited stay.
+func TestRunnerEntriesMarkedInheritedGo(t *testing.T) {
+	a := testAccounts(t)
+	runnerIn := func(s string) bool {
+		return strings.Contains(s, testRunner1) || strings.Contains(s, testRunner2)
+	}
+	for _, c := range []struct {
+		name  string
+		first bool // the first mode: --write or read-only
+		then  func(f *Folder) (WalkResult, error)
+	}{
+		{"--write, then --remove", true, func(f *Folder) (WalkResult, error) { return f.Remove(a) }},
+		{"read-only, then --write", false, func(f *Folder) (WalkResult, error) { return f.Apply(a, true) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := filepath.Join(realTemp(t), "shared")
+			mkdirs(t, dir)
+			f := hold(t, dir)
+			defer f.Close()
+			if _, err := f.Apply(a, c.first); err != nil {
+				t.Fatal(err)
+			}
+			p := filepath.Join(dir, "prot.txt")
+			writeFile(t, p)
+			protectAsIs(t, p)
+			before := sddl(t, p)
+			if !runnerIn(before) || !strings.Contains(before, "P(") {
+				t.Fatalf("not as wanted before: %s", before)
+			}
+			if _, err := c.then(f); err != nil {
+				t.Fatal(err)
+			}
+			after := sddl(t, p)
+			if c.first {
+				if runnerIn(after) {
+					t.Errorf("a runner's entry is left: %s", after)
+				}
+			} else if strings.Contains(after, "(D;") {
+				t.Errorf("a deny entry is left under --write: %s", after)
+			}
+			for _, ace := range strings.SplitAfter(before, ")") {
+				if strings.Contains(ace, ";ID;") && !runnerIn(ace) && !strings.Contains(after, ace) {
+					t.Errorf("%s was not kept: %s", ace, after)
+				}
+			}
+		})
+	}
+}

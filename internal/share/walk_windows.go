@@ -243,9 +243,10 @@ func (w *walker) entry(c windows.Handle, parent *windows.SECURITY_DESCRIPTOR, pa
 		}
 		for _, e := range es {
 			switch {
-			case !e.inherited() && w.a.runner(e.sid):
-				// A runner's own entries go in every mode: a read-only
-				// share's deny entries are put back below.
+			case w.a.runner(e.sid):
+				// A runner's entries go in every mode, those marked
+				// inherited on a protected list too: a read-only share's
+				// deny entries are put back below.
 				continue
 			case e.inherited() && !prot:
 				continue // what it inherits is made again from its folder's
