@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -56,6 +57,9 @@ func TestRefusedDepositStopsWithItsCaller(t *testing.T) {
 				cancel()
 			}
 			e.v.SetDepositError(nil) // a retry would now land
+			// From here the relay refuses nothing: a failed send logged
+			// after this mark is the withdrawn call's.
+			mark := len(e.log.String())
 			select {
 			case err := <-done:
 				if !errors.Is(err, c.want) {
@@ -65,6 +69,14 @@ func TestRefusedDepositStopsWithItsCaller(t *testing.T) {
 				t.Fatal("the request did not end with its caller")
 			}
 			time.Sleep(3 * time.Second) // past the retry_after
+			// Withdrawn, not failed: no warning, and the relay's state
+			// (its clock verdict) as it was.
+			if after := e.log.String()[mark:]; strings.Contains(after, "send failed") {
+				t.Errorf("a withdrawn call was logged as a failed send:\n%s", after)
+			}
+			if o.conn.ClockSuspect() {
+				t.Error("a withdrawn call changed the relay's clock verdict")
+			}
 			mu.Lock()
 			n := got
 			mu.Unlock()
