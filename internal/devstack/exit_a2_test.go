@@ -120,7 +120,7 @@ func TestExitA2(t *testing.T) {
 	out, isErr := c.call(ctx, "leash.list_available", nil)
 	if msg, _ := out["message"].(string); !isErr || code(out) != "access_denied" ||
 		!strings.HasPrefix(msg, "Access was ended on your phone. No new request is sent before ") {
-		t.Fatalf("list_available after the app ended the session: %v", out)
+		t.Fatalf("list_available after the app ended the session: %s", maskedAny(out))
 	}
 
 	t.Logf("wait out the quiet period (%v)", access.QuietAfterRefusal)
@@ -137,7 +137,7 @@ func TestExitA2(t *testing.T) {
 	t.Log("then a tool call asks for a new session; the app approves it")
 	out, isErr = c.call(ctx, "leash.list_available", nil)
 	if !isErr || code(out) != "access_requested" {
-		t.Fatalf("list_available without a session: %v", out)
+		t.Fatalf("list_available without a session: %s", maskedAny(out))
 	}
 	ev := m.waitEvent(ctx, "device.session.pending", has("device_id", dev), 2*time.Minute)
 	if n := jsonInt(ev.Body, "seconds"); n != 3600 {

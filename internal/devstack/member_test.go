@@ -31,7 +31,8 @@ const (
 )
 
 // fixtureValues are the values these tests put in items, and the test
-// credentials.
+// credentials. A fixture added to the package goes here and in
+// TestMaskedFixtures' own list.
 var fixtureValues = []string{askValue, autoValue, hmacKey, critValue, proxyValue, otherValue,
 	testPassword, testPIN, testPassphrase}
 
@@ -44,6 +45,10 @@ var fixtureForms = func() redact.Set {
 	return redact.Merge(sets...)
 }()
 
+// maskedAny is masked for a value printed with %v, such as an MCP
+// result.
+func maskedAny(v any) string { return masked([]byte(fmt.Sprint(v))) }
+
 // masked returns b for a failure message, or only its length if it holds
 // a form of a fixture value.
 func masked(b []byte) string {
@@ -55,9 +60,12 @@ func masked(b []byte) string {
 
 // TestMaskedFixtures: masked prints none of the fixture values, in any
 // of their forms, the percent escapes in lower case too. It needs no
-// dev stack.
+// dev stack. Its list names the package's fixtures one by one, apart
+// from fixtureValues, so that one left out of fixtureValues fails here:
+// a fixture added to the package must be added to both.
 func TestMaskedFixtures(t *testing.T) {
-	for i, v := range fixtureValues {
+	for i, v := range []string{askValue, autoValue, hmacKey, critValue, proxyValue, otherValue,
+		testPassword, testPIN, testPassphrase} {
 		forms := redact.Forms([]byte(v))
 		if len(forms) == 0 {
 			t.Fatalf("fixture value %d: no forms", i)

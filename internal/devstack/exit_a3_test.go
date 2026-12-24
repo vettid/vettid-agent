@@ -34,7 +34,7 @@ func catalogIDs(t *testing.T, out map[string]any) []string {
 	t.Helper()
 	items, ok := out["items"].([]any)
 	if !ok {
-		t.Fatalf("list_available: %v", out)
+		t.Fatalf("list_available: %s", maskedAny(out))
 	}
 	var ids []string
 	for _, it := range items {
@@ -59,7 +59,7 @@ func itemValue(t *testing.T, out map[string]any) (value, fieldID string) {
 			return v, id
 		}
 	}
-	t.Fatalf("request_secret: no Key field: %v", out)
+	t.Fatalf("request_secret: no Key field: %s", maskedAny(out))
 	return "", ""
 }
 
@@ -201,7 +201,7 @@ func TestExitA3(t *testing.T) {
 	askRule := str(t, rule, "rule_id")
 	out, isErr := c.call(ctx, "leash.list_available", nil)
 	if isErr || len(catalogIDs(t, out)) != 0 {
-		t.Fatalf("list_available before the approval: %v", out)
+		t.Fatalf("list_available before the approval: %s", maskedAny(out))
 	}
 	pend := m.obj(ctx, "share", "pending", "-agent", dev)
 	if b, _ := json.Marshal(pend); !strings.Contains(string(b), ask) || strings.Contains(string(b), crit) {
@@ -210,22 +210,22 @@ func TestExitA3(t *testing.T) {
 	m.must(ctx, "share", "decide", "-rule", askRule, "-items", ask)
 	out, isErr = c.call(ctx, "leash.list_available", nil)
 	if ids := catalogIDs(t, out); isErr || !contains(ids, ask) || contains(ids, crit) || len(ids) != 1 {
-		t.Fatalf("list_available after the approval: %v", out)
+		t.Fatalf("list_available after the approval: %s", maskedAny(out))
 	}
 	t.Log("an item without reveal is refused way_not_allowed, with its ways (VAULT-MESSAGING §10.11, 0.42.0)")
 	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": ask})
 	if ways, _ := out["ways"].([]any); !isErr || code(out) != "way_not_allowed" || len(ways) != 1 || ways[0] != "use" {
-		t.Fatalf("request_secret without reveal: %v", out)
+		t.Fatalf("request_secret without reveal: %s", maskedAny(out))
 	}
 	pastCooldown()
 	t.Log("with reveal on, request_secret is referred every time and returns the value once approved")
 	m.reveal(ctx, dev, ask)
 	out, isErr = c.call(ctx, "leash.list_available", nil)
 	if w := itemWays(out, ask); isErr || !slices.Equal(w, []string{"use", "reveal"}) {
-		t.Fatalf("list_available after the reveal: ways %v (%v)", w, out)
+		t.Fatalf("list_available after the reveal: ways %v (%s)", w, maskedAny(out))
 	}
 	if v := m.readApproved(ctx, t, c, dev, ask); v != askValue {
-		t.Fatalf("request_secret (ask rule, revealed, approved): %q", v)
+		t.Fatalf("request_secret (ask rule, revealed, approved): not the item's value (%d bytes)", len(v))
 	}
 	pastCooldown()
 
@@ -241,7 +241,7 @@ func TestExitA3(t *testing.T) {
 		start := time.Now()
 		out, isErr = c.call(ctx, "leash.execute_action", autoArgs)
 		if isErr || out["result"] != autoMAC {
-			t.Fatalf("execute_action (auto rule) %d: %v", i, out)
+			t.Fatalf("execute_action (auto rule) %d: %s", i, maskedAny(out))
 		}
 		if d := time.Since(start); d > 15*time.Second {
 			t.Errorf("execute_action (auto rule) %d took %v", i, d)
@@ -249,7 +249,7 @@ func TestExitA3(t *testing.T) {
 	}
 	out, isErr = m.approved(ctx, t, c, dev, "leash.execute_action", autoArgs)
 	if isErr || out["result"] != autoMAC {
-		t.Fatalf("execute_action past per_hour, approved: %v", out)
+		t.Fatalf("execute_action past per_hour, approved: %s", maskedAny(out))
 	}
 
 	t.Log("execute_action returns the HMAC the test computes")
@@ -257,29 +257,29 @@ func TestExitA3(t *testing.T) {
 	m.obj(ctx, "share", "set", "-agent", dev, "-tags", "agent-use", "-mode", "auto")
 	out, isErr = c.call(ctx, "leash.execute_action", map[string]any{"item_id": use, "field_id": m.fieldID(ctx, use, "Key"), "data": data})
 	if want := hmacOf(hmacKey, data); isErr || out["result"] != want {
-		t.Fatalf("execute_action: %v, want result %s", out, want)
+		t.Fatalf("execute_action: %s, want result %s", maskedAny(out), want)
 	}
 	t.Log("a reveal under an auto rule with no limits is referred too (every reveal is, §10.11)")
 	m.reveal(ctx, dev, use)
 	if v := m.readApproved(ctx, t, c, dev, use); v != hmacKey {
-		t.Fatalf("request_secret (auto rule, revealed, approved): %q", v)
+		t.Fatalf("request_secret (auto rule, revealed, approved): not the item's value (%d bytes)", len(v))
 	}
 
 	t.Log("a critical item is never listed or readable")
 	out, isErr = c.call(ctx, "leash.list_available", nil)
 	if ids := catalogIDs(t, out); isErr || contains(ids, crit) || !contains(ids, ask) || !contains(ids, auto) || !contains(ids, use) {
-		t.Fatalf("list_available: %v", out)
+		t.Fatalf("list_available: %s", maskedAny(out))
 	}
 	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": crit})
 	if !isErr || code(out) != "forbidden" {
-		t.Fatalf("request_secret (critical): %v", out)
+		t.Fatalf("request_secret (critical): %s", maskedAny(out))
 	}
 	pastCooldown()
 	// The critical item's own field: forbidden comes from the critical
 	// rule, not from a field of another item.
 	out, isErr = c.call(ctx, "leash.execute_action", map[string]any{"item_id": crit, "field_id": m.fieldID(ctx, crit, "Key"), "data": data})
 	if !isErr || code(out) != "forbidden" {
-		t.Fatalf("execute_action (critical): %v", out)
+		t.Fatalf("execute_action (critical): %s", maskedAny(out))
 	}
 	pastCooldown()
 	pastCooldown()
@@ -288,7 +288,7 @@ func TestExitA3(t *testing.T) {
 	m.must(ctx, "leash", "revoke", "-id", autoRule)
 	out, isErr = c.call(ctx, "leash.execute_action", autoArgs)
 	if !isErr || code(out) != "forbidden" {
-		t.Fatalf("execute_action after the revocation: %v", out)
+		t.Fatalf("execute_action after the revocation: %s", maskedAny(out))
 	}
 
 	t.Log("a loop of refused requests suspends the connector; connection_info shows it")
@@ -301,7 +301,7 @@ func TestExitA3(t *testing.T) {
 		case "suspended":
 			suspended = true
 		default:
-			t.Fatalf("refused request %d: %v", i, out)
+			t.Fatalf("refused request %d: %s", i, maskedAny(out))
 		}
 		if !suspended && i >= 30 {
 			time.Sleep(time.Second)
@@ -311,14 +311,14 @@ func TestExitA3(t *testing.T) {
 	t.Logf("suspended after %d refused calls; connection_info: suspended=%v", calls, in["suspended"])
 	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": ask})
 	if !isErr || code(out) != "suspended" {
-		t.Fatalf("request_secret while suspended: %v", out)
+		t.Fatalf("request_secret while suspended: %s", maskedAny(out))
 	}
 
 	t.Log("leash.agent.resume restores it")
 	m.must(ctx, "leash", "resume", "-agent", dev)
 	c.waitInfo(ctx, "resumed", func(in map[string]any) bool { return in["suspended"] == false }, time.Minute)
 	if v := m.readApproved(ctx, t, c, dev, ask); v != askValue {
-		t.Fatalf("request_secret after the resume: %q", v)
+		t.Fatalf("request_secret after the resume: not the item's value (%d bytes)", len(v))
 	}
 
 	t.Log("unlink: the connector wipes itself")
@@ -392,7 +392,7 @@ func TestExitA3Hold(t *testing.T) {
 	holdArgs := map[string]any{"item_id": item, "field_id": m.fieldID(ctx, item, "Key"), "data": "devstack hold"}
 	out, isErr := c.call(ctx, "leash.execute_action", holdArgs)
 	if isErr || out["result"] != hmacOf(askValue, "devstack hold") {
-		t.Fatalf("execute_action before the deadline: %v", out)
+		t.Fatalf("execute_action before the deadline: %s", maskedAny(out))
 	}
 
 	wait := time.Until(deadline) + time.Minute

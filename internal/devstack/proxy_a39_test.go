@@ -425,7 +425,7 @@ func TestProxyA39(t *testing.T) {
 	i := 0
 	for name, vals := range status.header {
 		for _, v := range vals {
-			if holdsForm([]byte(name+": "+v), forms) {
+			if holdsForm([]byte(name+": "+v), forms) || forms.ContainsFold([]byte(name)) {
 				t.Fatalf("the answer's header field %d (a name of %d bytes) holds a form of the value", i, len(name))
 			}
 			i++

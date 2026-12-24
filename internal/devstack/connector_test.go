@@ -321,7 +321,7 @@ func (m *MCP) info(ctx context.Context) map[string]any {
 	m.t.Helper()
 	out, isErr := m.call(ctx, "leash.connection_info", nil)
 	if isErr {
-		m.t.Fatalf("leash.connection_info: %v", out)
+		m.t.Fatalf("leash.connection_info: %s", maskedAny(out))
 	}
 	return out
 }
