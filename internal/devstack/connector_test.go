@@ -63,7 +63,7 @@ func agentBinary(t *testing.T) string {
 		}
 	})
 	if binErr != nil {
-		t.Fatal(binErr)
+		fatal(t, binErr)
 	}
 	return binPath
 }
@@ -82,7 +82,7 @@ func newAgent(t *testing.T, s *Stack) *Agent {
 	tmp := t.TempDir()
 	a := &Agent{t: t, s: s, bin: agentBinary(t), Dir: filepath.Join(tmp, "state"), passFile: filepath.Join(tmp, "passphrase")}
 	if err := os.WriteFile(a.passFile, []byte(testPassphrase+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	return a
 }
@@ -175,10 +175,10 @@ func (a *Agent) pair(ctx context.Context, code string) *Pairing {
 	p := &Pairing{cmd: cmd, stderr: newLines(), done: make(chan struct{})}
 	pr, err := cmd.StderrPipe()
 	if err != nil {
-		a.t.Fatal(err)
+		fatal(a.t, err)
 	}
 	if err := cmd.Start(); err != nil {
-		a.t.Fatal(err)
+		fatal(a.t, err)
 	}
 	go func() {
 		sc := bufio.NewScanner(pr)
@@ -204,7 +204,7 @@ func (p *Pairing) sas(t *testing.T) string {
 	t.Helper()
 	m, ok := p.stderr.waitOr(sasLine, p.done, 2*time.Minute)
 	if !ok {
-		t.Fatalf("pair showed no SAS:\n%s", p.stderr)
+		fatalf(t, "pair showed no SAS:\n%s", p.stderr)
 	}
 	return m[1] + m[2]
 }
@@ -216,14 +216,14 @@ func (p *Pairing) wait(t *testing.T) (int, string) {
 	select {
 	case <-p.done:
 	case <-time.After(3 * time.Minute):
-		t.Fatalf("pair did not exit:\n%s", p.stderr)
+		fatalf(t, "pair did not exit:\n%s", p.stderr)
 	}
 	code := 0
 	var ee *exec.ExitError
 	if errors.As(p.err, &ee) {
 		code = ee.ExitCode()
 	} else if p.err != nil {
-		t.Fatalf("pair: %v", p.err)
+		fatalf(t, "pair: %v", p.err)
 	}
 	return code, p.stderr.String()
 }
@@ -235,7 +235,7 @@ func (a *Agent) status(ctx context.Context) string {
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		a.t.Fatalf("status: %v: %s", err, errb.String())
+		fatalf(a.t, "status: %v: %s", err, errb.String())
 	}
 	return out.String()
 }
@@ -245,7 +245,7 @@ func (a *Agent) assertWiped() {
 	a.t.Helper()
 	p := filepath.Join(a.Dir, state.StateFileName)
 	if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
-		a.t.Errorf("the state file is still there after the unlink (%v)", err)
+		errorf(a.t, "the state file is still there after the unlink (%v)", err)
 	}
 }
 
@@ -271,7 +271,7 @@ func (a *Agent) mcp(ctx context.Context, extra ...string) *MCP {
 	defer cancel()
 	cs, err := client.Connect(cctx, &sdk.CommandTransport{Command: cmd, TerminateDuration: 30 * time.Second}, nil)
 	if err != nil {
-		a.t.Fatalf("connecting to vettid-agent mcp: %v\n%s", err, m.Stderr)
+		fatalf(a.t, "connecting to vettid-agent mcp: %v\n%s", err, m.Stderr)
 	}
 	m.cs = cs
 	a.t.Cleanup(func() { m.close() })
@@ -301,7 +301,7 @@ func (m *MCP) call(ctx context.Context, name string, args map[string]any) (map[s
 	}
 	res, err := m.cs.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
-		m.t.Fatalf("%s: %v\nconnector log:\n%s", name, err, m.Stderr)
+		fatalf(m.t, "%s: %v\nconnector log:\n%s", name, err, m.Stderr)
 	}
 	b, _ := json.Marshal(res.StructuredContent)
 	if res.StructuredContent == nil && len(res.Content) == 1 {
@@ -311,7 +311,7 @@ func (m *MCP) call(ctx context.Context, name string, args map[string]any) (map[s
 	}
 	var out map[string]any
 	if err := json.Unmarshal(b, &out); err != nil {
-		m.t.Fatalf("%s: structured content: %v", name, err)
+		fatalf(m.t, "%s: structured content: %v", name, err)
 	}
 	return out, res.IsError
 }
@@ -321,7 +321,7 @@ func (m *MCP) info(ctx context.Context) map[string]any {
 	m.t.Helper()
 	out, isErr := m.call(ctx, "leash.connection_info", nil)
 	if isErr {
-		m.t.Fatalf("leash.connection_info: %v", out)
+		fatalf(m.t, "leash.connection_info: %s", maskedAny(out))
 	}
 	return out
 }
@@ -336,7 +336,7 @@ func (m *MCP) waitInfo(ctx context.Context, what string, ok func(map[string]any)
 			return in
 		}
 		if time.Now().After(end) {
-			m.t.Fatalf("connection_info: not %s within %v: %v", what, timeout, in)
+			fatalf(m.t, "connection_info: not %s within %v: %v", what, timeout, in)
 		}
 		time.Sleep(time.Second)
 	}

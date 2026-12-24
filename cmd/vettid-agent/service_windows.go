@@ -416,6 +416,7 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	// a member found an administrator ends the MCP sessions
 	// (memberFoundAdmin), which closes their proxies.
 	h.ToolProxies = func(env proxyEnv, reqs *request.Client, log *slog.Logger) *toolProxies {
+		env.AdminAtAdmission = true
 		return newToolProxies(env, reqs, log)
 	}
 	return h

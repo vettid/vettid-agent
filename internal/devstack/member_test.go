@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/redact"
 )
 
 // TEST-ONLY credentials of the test vaults (the vettid-vault README's).
@@ -27,6 +29,75 @@ const (
 	testPassword = "development password"
 	testPIN      = "13572468"
 )
+
+// fixtureValues are the values these tests put in items, and the test
+// credentials. A fixture added to the package goes here and in
+// TestMaskedFixtures' own list.
+var fixtureValues = []string{askValue, autoValue, hmacKey, critValue, proxyValue, otherValue,
+	testPassword, testPIN, testPassphrase}
+
+// fixtureForms are fixtureValues' forms (internal/redact's).
+var fixtureForms = formsOf(fixtureValues)
+
+// formsOf is the forms of values, in one set.
+func formsOf(values []string) redact.Set {
+	var sets []redact.Set
+	for _, v := range values {
+		sets = append(sets, redact.NewSet([]byte(v)))
+	}
+	return redact.Merge(sets...)
+}
+
+// maskedAny is v as the report helpers print it (safeArg): an MCP
+// result as JSON, with each string and number masked.
+func maskedAny(v any) string { return fmt.Sprint(safeArg(v)) }
+
+// masked returns b for a failure message, or only its length if it holds
+// a form of a fixture value.
+func masked(b []byte) string {
+	if holdsForm(b, fixtureForms) {
+		return fmt.Sprintf("(%d bytes holding a fixture value)", len(b))
+	}
+	return fmt.Sprintf("%q", b)
+}
+
+// TestMaskedFixtures: masked prints none of the fixture values, in any
+// of their forms, the percent escapes in lower case too. It needs no
+// dev stack. Its list names the package's fixtures one by one, apart
+// from fixtureValues, so that one left out of fixtureValues fails here:
+// a fixture added to the package must be added to both.
+func TestMaskedFixtures(t *testing.T) {
+	for i, v := range []string{askValue, autoValue, hmacKey, critValue, proxyValue, otherValue,
+		testPassword, testPIN, testPassphrase} {
+		forms := redact.Forms([]byte(v))
+		if len(forms) == 0 {
+			fatalf(t, "fixture value %d: no forms", i)
+		}
+		for j, f := range forms {
+			for _, b := range [][]byte{f, lowerEscapes(f)} {
+				if got := masked([]byte("error " + string(b) + " end")); strings.Contains(got, string(b)) {
+					errorf(t, "fixture value %d, form %d: masked prints it", i, j)
+				}
+			}
+		}
+	}
+	if got := masked([]byte("error not_found")); got != `"error not_found"` {
+		errorf(t, "masked(a plain error) = %s", got)
+	}
+}
+
+// lowerEscapes returns f with each percent escape's hex digits in lower
+// case.
+func lowerEscapes(f []byte) []byte {
+	b := bytes.Clone(f)
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] == '%' {
+			b[i+1] |= 0x20 // a hex digit: 0-9 keep, A-F become a-f
+			b[i+2] |= 0x20
+		}
+	}
+	return b
+}
 
 // Event is an event the member's app received.
 type Event struct {
@@ -73,7 +144,7 @@ func (m *Member) run(ctx context.Context, args ...string) ([]byte, error) {
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return out.Bytes(), fmt.Errorf("vaultctl %s: %v: %s", args[0], err, strings.TrimSpace(errb.String()))
+		return out.Bytes(), fmt.Errorf("vaultctl %s: %v: %s", args[0], err, masked(bytes.TrimSpace(errb.Bytes())))
 	}
 	return out.Bytes(), nil
 }
@@ -82,7 +153,7 @@ func (m *Member) must(ctx context.Context, args ...string) []byte {
 	m.t.Helper()
 	out, err := m.run(ctx, args...)
 	if err != nil {
-		m.t.Fatal(err)
+		fatal(m.t, err)
 	}
 	return out
 }
@@ -113,11 +184,11 @@ func (m *Member) obj(ctx context.Context, args ...string) map[string]json.RawMes
 	out := m.must(ctx, args...)
 	objs := objects(out)
 	if len(objs) == 0 {
-		m.t.Fatalf("vaultctl %s printed no object: %q", args[0], out)
+		fatalf(m.t, "vaultctl %s printed no object: %s", args[0], masked(out))
 	}
 	var o map[string]json.RawMessage
 	if err := json.Unmarshal(objs[0], &o); err != nil {
-		m.t.Fatalf("vaultctl %s: %v", args[0], err)
+		fatalf(m.t, "vaultctl %s: %v", args[0], err)
 	}
 	return o
 }
@@ -136,11 +207,11 @@ func (m *Member) request(ctx context.Context, typ, body string) Response {
 	out := m.must(ctx, "request", typ, body)
 	objs := objects(out)
 	if len(objs) == 0 {
-		m.t.Fatalf("vaultctl request %s printed nothing", typ)
+		fatalf(m.t, "vaultctl request %s printed nothing", typ)
 	}
 	var r Response
 	if err := json.Unmarshal(objs[0], &r); err != nil {
-		m.t.Fatalf("vaultctl request %s: %v", typ, err)
+		fatalf(m.t, "vaultctl request %s: %v", typ, err)
 	}
 	m.keep(objs[1:])
 	return r
@@ -182,12 +253,9 @@ func (m *Member) waitEvent(ctx context.Context, typ string, match func(json.RawM
 		}
 		if time.Now().After(end) {
 			m.mu.Lock()
-			var seen []string
-			for _, ev := range m.events {
-				seen = append(seen, ev.Type)
-			}
+			seen := len(m.events)
 			m.mu.Unlock()
-			m.t.Fatalf("no %s event within %v (kept: %v)", typ, timeout, seen)
+			fatalf(m.t, "no %s event within %v (%d other events kept)", typ, timeout, seen)
 		}
 		m.keep(objects(m.must(ctx, "events", "-wait", "3s")))
 	}
@@ -217,23 +285,15 @@ func (m *Member) fieldID(ctx context.Context, item, label string) string {
 		Label string `json:"label"`
 	}
 	if err := json.Unmarshal(o["fields"], &fields); err != nil {
-		m.t.Fatalf("item get %s: fields: %v", item, err)
+		fatalf(m.t, "item get %s: fields: %v", item, err)
 	}
 	for _, f := range fields {
 		if f.Label == label && f.ID != "" {
 			return f.ID
 		}
 	}
-	m.t.Fatalf("item get %s: no field labelled %q", item, label)
+	fatalf(m.t, "item get %s: no field labelled %q", item, label)
 	return ""
-}
-
-func keys(o map[string]json.RawMessage) []string {
-	var ks []string
-	for k := range o {
-		ks = append(ks, k)
-	}
-	return ks
 }
 
 // str returns a string member of o.
@@ -241,7 +301,7 @@ func str(t *testing.T, o map[string]json.RawMessage, k string) string {
 	t.Helper()
 	var s string
 	if err := json.Unmarshal(o[k], &s); err != nil || s == "" {
-		t.Fatalf("no string %q in %s", k, keys(o))
+		fatalf(t, "no string %q in an object of %d members", k, len(o))
 	}
 	return s
 }
@@ -251,7 +311,7 @@ func field(t *testing.T, b json.RawMessage, k string) string {
 	t.Helper()
 	var o map[string]json.RawMessage
 	if err := json.Unmarshal(b, &o); err != nil {
-		t.Fatalf("not an object: %v", err)
+		fatalf(t, "not an object: %v", err)
 	}
 	return str(t, o, k)
 }

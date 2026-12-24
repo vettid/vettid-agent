@@ -30,6 +30,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/protect"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/state"
@@ -120,6 +121,8 @@ type serveParts struct {
 	// clocks and resumeEvery: the suspend watcher's (resume_linux.go).
 	clocks      func() (boot, mono time.Duration, err error)
 	resumeEvery time.Duration
+	// onHost, if set, is given the host before it serves (tests).
+	onHost func(*serviceHost)
 }
 
 func productionServe(n string, logger *slog.Logger) serveParts {
@@ -230,6 +233,12 @@ func serveLinux(ctx context.Context, n string, logger *slog.Logger, p serveParts
 	// part will feed this too.
 	lr.onAdmin = h.endMCP
 	h.MemberAdmin = lr.memberAdmin.Load
+	if linuxProxiesOn {
+		h.ToolProxies = linuxProxies(lr)
+	}
+	if p.onHost != nil {
+		p.onHost(h)
+	}
 	go lr.startupCheck(ctx)
 	logger.Info("started")
 	stopFollowing := followResume(ctx, logger, p.clocks, p.resumeEvery, func() { h.Resumed() })
@@ -354,3 +363,18 @@ func (j *journalSink) line(prio int, msg string) error {
 func (j *journalSink) Info(_ uint32, msg string) error    { return j.line(6, msg) }
 func (j *journalSink) Warning(_ uint32, msg string) error { return j.line(4, msg) }
 func (j *journalSink) Error(_ uint32, msg string) error   { return j.line(3, msg) }
+
+// linuxProxiesOn says whether the Linux service offers proxies. It does
+// not yet: A5.6 turns Linux runs and proxies on together (AGENT-PLAN's
+// dependency table). Turned on, the host's proxies are linuxProxies'.
+const linuxProxiesOn = false
+
+// linuxProxies is the Linux service's proxies for an MCP session: every
+// opening first asks lr's administrator check, and opens only on a clear
+// result (AGENT-LINUX-RUNTIME §11.3, §7), whatever check env carries.
+func linuxProxies(lr *linuxRuns) func(proxyEnv, *request.Client, *slog.Logger) *toolProxies {
+	return func(env proxyEnv, reqs *request.Client, log *slog.Logger) *toolProxies {
+		env.CheckAdmin, env.AdminAtAdmission = lr.proxyCheck, false
+		return newToolProxies(env, reqs, log)
+	}
+}

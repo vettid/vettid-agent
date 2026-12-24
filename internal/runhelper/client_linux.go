@@ -72,6 +72,17 @@ func ConnectTo(ctx context.Context, path string, gid uint32) (*Client, error) {
 	return newClient(ctx, uc)
 }
 
+// ErrNoAnswer is a connect whose time ran out before the helper said a
+// word. It reads as before ("the run helper did not answer"), and it is a
+// context.DeadlineExceeded (errors.Is), so a caller can tell its time ran
+// out from a helper that cannot be reached.
+var ErrNoAnswer error = noAnswer{}
+
+type noAnswer struct{}
+
+func (noAnswer) Error() string        { return "the run helper did not answer" }
+func (noAnswer) Is(target error) bool { return target == context.DeadlineExceeded }
+
 // newClient starts the reader on a connection and waits for the helper's
 // word on both slots; it lets the connection go when it gives up.
 func newClient(ctx context.Context, uc *net.UnixConn) (*Client, error) {
@@ -91,7 +102,7 @@ func newClient(ctx context.Context, uc *net.UnixConn) (*Client, error) {
 	case <-ctx.Done():
 		c.Close()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, errors.New("the run helper did not answer")
+			return nil, ErrNoAnswer
 		}
 		return nil, ctx.Err()
 	}

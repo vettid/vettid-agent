@@ -177,7 +177,7 @@ func TestOpenSlots(t *testing.T) {
 	// cover the member.
 	if h.ToolProxies == nil {
 		t.Error("the host offers no proxies")
-	} else if px := h.ToolProxies(proxyEnv{}, nil, testLog); px == nil || px.env.CheckAdmin != nil {
+	} else if px := h.ToolProxies(proxyEnv{}, nil, testLog); px == nil || px.env.CheckAdmin != nil || !px.env.AdminAtAdmission {
 		t.Errorf("the host's proxies: %v", px)
 	} else {
 		px.Shut()
