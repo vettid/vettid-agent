@@ -902,7 +902,20 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 		cl.done <- result{err: ErrRefused}
 		return
 	}
-	id, err := c.dev.SendWithID(ctx, cl.id, cl.typ, cl.body)
+	// The deposit stops when the call's context ends too, not only Run's:
+	// a refused deposit is tried again after the relay's retry_after, and a
+	// caller gone meanwhile (a request abandoned, or past its deadline) must
+	// not have its copy land later. Only a POST already on the wire is out
+	// of reach.
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(cl.ctx, cancel)()
+	id, err := c.dev.SendWithID(sctx, cl.id, cl.typ, cl.body)
+	if err != nil && ctx.Err() == nil && cl.ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		// Withdrawn by its caller: no failed send to warn of.
+		cl.done <- result{err: cl.ctx.Err()}
+		return
+	}
 	if err != nil {
 		c.sendFailed(ctx, err)
 		switch w := relayRetryAfter(err); {

@@ -178,6 +178,7 @@ func TestHandedRequestStillSentAgain(t *testing.T) {
 		}
 		return ok(itemBody), nil
 	}, nil)
+	start := time.Now()
 	out, err := e.c.Get(context.Background(), itemID, nil)
 	if err != nil || !out.Pending {
 		t.Fatalf("Get: %+v, %v; want pending", out, err)
@@ -187,6 +188,12 @@ func TestHandedRequestStillSentAgain(t *testing.T) {
 		t.Fatalf("Status: %+v, %v", got, err)
 	}
 	got.Result.Wipe()
+	// The second copy went at the first one's deadline (300 ms), not at
+	// once: the handed request's wait was not cut short.
+	if d := time.Since(start); d < 250*time.Millisecond {
+		t.Errorf("answered %v after the call: the first copy's wait was cut short", d)
+	}
+	notDeposited(t, e)
 	cs := e.conn.copies()
 	if len(cs) != 2 || cs[0].id != cs[1].id {
 		t.Fatalf("copies %+v; want two under one inner id", cs)
@@ -213,5 +220,39 @@ func TestAbandonedIsNotSilence(t *testing.T) {
 	time.Sleep(4 * attempt) // past every copy's deadline
 	if n := u.count(); n != 0 {
 		t.Fatalf("OnUnanswered called %d times for an abandoned request", n)
+	}
+}
+
+// TestFinishedRequestEndsItsContext: a request's own context ends once it
+// is done, not only at Close: a request kept for Status holds nothing live.
+func TestFinishedRequestEndsItsContext(t *testing.T) {
+	release := make(chan struct{})
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+		<-release
+		return ok(itemBody), nil
+	}, nil)
+	out, err := e.c.Get(context.Background(), itemID, nil)
+	if err != nil || !out.Pending {
+		t.Fatalf("Get: %+v, %v; want pending", out, err)
+	}
+	e.c.mu.Lock()
+	en := e.c.entries[out.RequestID]
+	e.c.mu.Unlock()
+	if en == nil || en.ctx.Err() != nil {
+		t.Fatal("the pending request has no live context")
+	}
+	close(release)
+	eventually(t, "the request done", func() bool {
+		e.c.mu.Lock()
+		defer e.c.mu.Unlock()
+		return en.done
+	})
+	if en.ctx.Err() == nil {
+		t.Error("a finished request's context is still live")
+	}
+	if got, err := status(t, e, out.RequestID); err != nil || got.Result == nil {
+		t.Fatalf("Status: %+v, %v", got, err)
+	} else {
+		got.Result.Wipe()
 	}
 }
