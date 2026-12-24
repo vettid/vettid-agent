@@ -76,13 +76,44 @@ func hold(t *testing.T, path string) *Folder {
 }
 
 // sddl is path's list as SDDL.
+// sddl is path's owner, group and list as stored, read through a handle
+// (GetNamedSecurityInfo converts a list not marked auto-inherited
+// against its folder's list as it is now, which can show a list that
+// did not change as changed).
 func sddl(t *testing.T, path string) string {
 	t.Helper()
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	return rawSD(t, path).String()
+}
+
+// rawSD reads path's security descriptor as stored, not following a link.
+func rawSD(t *testing.T, path string) *windows.SECURITY_DESCRIPTOR {
+	t.Helper()
+	p, _ := windows.UTF16PtrFromString(path)
+	h, err := windows.CreateFile(p, windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatalf("opening %s: %v", path, err)
+	}
+	defer windows.CloseHandle(h)
+	sd, err := readSD(h)
+	if err != nil {
+		t.Fatalf("reading %s's access: %v", path, err)
+	}
+	return sd
+}
+
+// entriesOf is path's list as stored.
+func entriesOf(t *testing.T, path string) []ace {
+	t.Helper()
+	acl, _, err := rawSD(t, path).DACL()
+	if err != nil || acl == nil {
+		t.Fatalf("%s's list: %v", path, err)
+	}
+	es, err := aces(acl)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sd.String()
+	return es
 }
 
 func TestDrivePath(t *testing.T) {
