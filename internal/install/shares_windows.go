@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -34,63 +35,152 @@ type shareLeft struct {
 type sharesUndone struct {
 	Removed []string
 	Left    []shareLeft
-	// Unread: the record of the shares could not be read, so shared
-	// folders may hold entries no one knows of (the why).
+	// Unread: the record of the shares, or the list an earlier uninstall
+	// left, could not be read, so shared folders may hold entries no one
+	// knows of (the why).
 	Unread string
+	// KeepState: the list of shares left could not be written, so none
+	// was removed, and the state folder, which holds their record, is
+	// kept for a later uninstall.
+	KeepState bool
+	// Listed: the program folder holds the list of shares left
+	// (sharesLeftName), to be removed once the run accounts are gone or
+	// every share is removed (finishSharesLeft).
+	Listed bool
 }
 
 // removeShares removes every recorded share's entries (final, pending or
-// being removed: any may have entries), each from a folder held as
-// share --remove holds it, before the run accounts are deleted. One that
-// fails does not stop the others, and one that is busy is tried again
-// briefly first (chosen; not in the spec).
-func removeShares(n, state string, sids map[int]*windows.SID) sharesUndone {
+// being removed: any may have entries), and those of every folder the
+// list an earlier uninstall left names, each from a folder held as share
+// --remove holds it, before the run accounts are deleted. The list in
+// the program folder progDir is written with every folder before the
+// first removal, and rewritten without each folder once its removal is
+// finished, so a later uninstall finds what is left once the state
+// folder is gone. One that fails does not stop the others, and one that
+// is busy is tried again briefly first (chosen; not in the spec).
+func removeShares(n, state, progDir string, sids map[int]*windows.SID) sharesUndone {
 	var out sharesUndone
+	var unread []string
+	prior, err := sharesLeftRead(progDir)
+	if err != nil {
+		unread = append(unread, "the list of shares an earlier uninstall left: "+err.Error())
+	}
+	out.Listed = prior != nil
 	rs, err := sharesRead(state)
 	if err != nil {
-		out.Unread = err.Error()
-		return out
+		unread = append(unread, err.Error())
 	}
-	if len(rs) == 0 {
+	out.Unread = strings.Join(unread, "; ")
+	var folders []string
+	add := func(d string) {
+		for _, f := range folders {
+			if strings.EqualFold(f, d) {
+				return
+			}
+		}
+		folders = append(folders, d)
+	}
+	if prior != nil {
+		for _, d := range prior.Folders {
+			add(d)
+		}
+	}
+	for _, r := range rs {
+		add(r.Folder)
+	}
+	if len(folders) == 0 {
 		return out
 	}
 	fail := func(why string) sharesUndone {
-		for _, r := range rs {
-			out.Left = append(out.Left, shareLeft{Folder: r.Folder, Why: why})
+		for _, d := range folders {
+			out.Left = append(out.Left, shareLeft{Folder: d, Why: why})
 		}
 		return out
 	}
 	var a share.Accounts
 	for i := range a.Runners {
-		if a.Runners[i] = sids[i+1]; a.Runners[i] == nil {
-			return fail(fmt.Sprintf("the SID of the run account of slot %d is not known", i+1))
+		slot := i + 1
+		now := sids[slot]
+		if prior != nil {
+			was, _ := windows.StringToSid(prior.Runners[i])
+			switch {
+			case now != nil && !now.Equals(was):
+				return fail(fmt.Sprintf("the run account of slot %d now has the SID %s, not %s, which an earlier uninstall listed", slot, now, was))
+			case now == nil:
+				// Listed, and not this computer's account now: its entries
+				// are removed only if the SID names no account at all.
+				there, err := sidThere(was)
+				if err != nil {
+					return fail(fmt.Sprintf("the SID %s an earlier uninstall listed for slot %d could not be looked up: %v", was, slot, err))
+				}
+				if there {
+					return fail(fmt.Sprintf("the SID %s an earlier uninstall listed for slot %d now names another account", was, slot))
+				}
+				now = was
+			}
+		}
+		if a.Runners[i] = now; a.Runners[i] == nil {
+			return fail(fmt.Sprintf("the SID of the run account of slot %d is not known", slot))
 		}
 	}
 	m, err := shareMember(n)
-	if err != nil {
+	switch {
+	case prior != nil && err != nil:
+		// The configuration is removed by an uninstall that went on.
+		m, _ = windows.StringToSid(prior.Member)
+	case err != nil:
 		return fail(fmt.Sprintf("the member could not be read from the configuration: %v", err))
+	case prior != nil && m.String() != prior.Member:
+		return fail(fmt.Sprintf("the configuration's member %s is not %s, which an earlier uninstall listed", m, prior.Member))
 	}
 	a.Member = m
 	own, err := shareOwn()
 	if err != nil {
 		return fail(fmt.Sprintf("the connector's own folders could not be read: %v", err))
 	}
-	for _, r := range rs {
-		err := shareUndo(r.Folder, a, own)
-		for _, d := range shareRetries {
+	list := &sharesLeft{Runners: []string{a.Runners[0].String(), a.Runners[1].String()}, Member: a.Member.String(), Folders: folders}
+	if err := sharesLeftWrite(progDir, list); err != nil {
+		out.KeepState = true
+		return fail(fmt.Sprintf("the list of shares left could not be written in the program folder, so no share's entries were removed: %v", err))
+	}
+	out.Listed = true
+	for _, d := range folders {
+		err := shareUndo(d, a, own)
+		for _, w := range shareRetries {
 			if !busy(err) {
 				break
 			}
-			time.Sleep(d)
-			err = shareUndo(r.Folder, a, own)
+			time.Sleep(w)
+			err = shareUndo(d, a, own)
 		}
 		if err != nil {
-			out.Left = append(out.Left, shareLeft{Folder: r.Folder, Why: err.Error()})
+			out.Left = append(out.Left, shareLeft{Folder: d, Why: err.Error()})
 			continue
 		}
-		out.Removed = append(out.Removed, r.Folder)
+		out.Removed = append(out.Removed, d)
+		// A folder still listed after its removal is only removed again
+		// by a later uninstall, which changes nothing there.
+		list.Folders = withoutFolder(list.Folders, d)
+		_ = sharesLeftWrite(progDir, list)
 	}
 	return out
+}
+
+// finishSharesLeft removes the list of shares left from the program
+// folder once the run accounts are gone (what is left then gives nobody
+// access) or every share's entries are removed; otherwise it is kept, and
+// named, for a later uninstall.
+func finishSharesLeft(u *Uninstalled, progDir string, s sharesUndone, accountsGone bool) {
+	if !s.Listed {
+		return
+	}
+	if accountsGone || (len(s.Left) == 0 && s.Unread == "") {
+		if err := sharesLeftRemove(progDir); err != nil {
+			u.Left = append(u.Left, fmt.Sprintf("%s (%v)", filepath.Join(progDir, sharesLeftName), err))
+		}
+		return
+	}
+	u.Left = append(u.Left, fmt.Sprintf("%s (the list of shared folders whose entries are left, kept for uninstall to be run again)", filepath.Join(progDir, sharesLeftName)))
 }
 
 // busy: something else holds the folder or a file in it for now.

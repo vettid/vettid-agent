@@ -147,7 +147,15 @@ func Uninstall(o UninstallOptions) (Uninstalled, error) {
 	if err != nil {
 		return u, fmt.Errorf("%w: %w", ErrUninstallStopped, err)
 	}
+	// And the share lock: no share command changes a folder of this
+	// pairing while its shares' entries are removed.
+	sunlock, err := uninstallShareLock(vettidPD)
+	if err != nil {
+		_ = unlock(true)
+		return u, fmt.Errorf("%w: %w", ErrUninstallStopped, err)
+	}
 	err = uninstallLocked(o, cfg, &u)
+	_ = sunlock()
 	uerr := unlock(true)
 	if err != nil {
 		return u, err
@@ -301,8 +309,11 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	for slot, sid := range sids {
 		shareSIDs[slot] = sid
 	}
-	shares := removeShares(n, state, shareSIDs)
-	if err != nil {
+	shares := removeShares(n, state, progDir, shareSIDs)
+	if shares.KeepState && there {
+		left("the state folder "+state+", which holds the record of the shared folders", errors.New("kept, since the list of shares left could not be written"))
+		stateKept = true
+	} else if err != nil {
 		left("the state folder "+state, err)
 		stateKept = true
 	} else if there {
@@ -345,6 +356,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	}
 
 	reportShares(u, shares, shareSIDs, !runnerLeft)
+	finishSharesLeft(u, progDir, shares, !runnerLeft)
 
 	// kept: what the service needs to start again, for a later
 	// uninstall's forget: its rights, the service, its event source, the
@@ -463,7 +475,8 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 		}
 	}
 	later := false
-	names := []string{programName, launcherName}
+	// A list of shares left that a stop left half written goes too.
+	names := []string{programName, launcherName, sharesLeftName + ".next"}
 	if keepRecord {
 		// A later uninstall checks the accounts left against it.
 		u.Left = append(u.Left, fmt.Sprintf("%s (kept while a run account is left)", filepath.Join(dir, sidRecordName)))

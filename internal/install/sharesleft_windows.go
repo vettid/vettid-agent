@@ -1,0 +1,150 @@
+package install
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/vettid/vettid-agent/internal/runner"
+)
+
+// sharesLeftName is the file in the pairing's program folder that lists
+// the shares an uninstall has yet to finish: written with every recorded
+// share before the first one's entries are removed, and rewritten without
+// each folder once its removal is finished. The record of the shares is
+// in the state folder, which uninstall removes; this file keeps what is
+// left for a later uninstall, while the run accounts it names are still
+// there. Administrators and SYSTEM only, set when it is made (chosen; not
+// in the spec).
+const sharesLeftName = "shares.left"
+
+// sharesLeft is that file's content.
+type sharesLeft struct {
+	// Runners are the run accounts' SIDs, slot 1 then slot 2.
+	Runners []string `json:"runners"`
+	// Member is the member's SID.
+	Member string `json:"member"`
+	// Folders are the shared folders whose entries are not yet removed.
+	Folders []string `json:"folders"`
+}
+
+// maxSharesLeft bounds the file read (chosen).
+const maxSharesLeft = 1 << 20
+
+// Test seams for the file, the real calls outside tests.
+var (
+	sharesLeftRead   = readSharesLeft
+	sharesLeftWrite  = writeSharesLeft
+	sharesLeftRemove = func(dir string) error { return removeIfThere(filepath.Join(dir, sharesLeftName)) }
+	// uninstallShareLock is shareLockAt: uninstall holds the share lock.
+	uninstallShareLock = shareLockAt
+	// sidThere says whether sid names an account on this computer.
+	sidThere = func(sid *windows.SID) (bool, error) {
+		_, _, _, err := sid.LookupAccount("")
+		if errors.Is(err, windows.ERROR_NONE_MAPPED) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+)
+
+// readSharesLeft reads the file in dir as readSIDRecord reads its record:
+// not a link, owned by Administrators or SYSTEM, no entry letting anyone
+// else change it. nil, nil when it is not there.
+func readSharesLeft(dir string) (*sharesLeft, error) {
+	path := filepath.Join(dir, sharesLeftName)
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return nil, fmt.Errorf("%s is not a plain file", path)
+	}
+	if err := adminOnlyFile(h); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxSharesLeft+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if len(b) > maxSharesLeft {
+		return nil, fmt.Errorf("%s is too large", path)
+	}
+	return parseSharesLeft(path, b)
+}
+
+func parseSharesLeft(path string, b []byte) (*sharesLeft, error) {
+	var l sharesLeft
+	if err := json.Unmarshal(b, &l); err != nil || len(l.Runners) != runner.Slots || l.Member == "" || l.Folders == nil {
+		return nil, fmt.Errorf("%s is not of its form", path)
+	}
+	for _, s := range append(append([]string{}, l.Runners...), l.Member) {
+		if _, err := windows.StringToSid(s); err != nil {
+			return nil, fmt.Errorf("%s is not of its form", path)
+		}
+	}
+	for _, d := range l.Folders {
+		if d == "" {
+			return nil, fmt.Errorf("%s is not of its form", path)
+		}
+	}
+	return &l, nil
+}
+
+// writeSharesLeft writes l in dir: a new file made with recordSDDL, moved
+// over the old one (a move keeps the new file's owner and list), or, with
+// no folder left in l, removes it.
+func writeSharesLeft(dir string, l *sharesLeft) error {
+	path := filepath.Join(dir, sharesLeftName)
+	if len(l.Folders) == 0 {
+		return removeIfThere(path)
+	}
+	b, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	next := path + ".next"
+	if err := removeIfThere(next); err != nil {
+		return err
+	}
+	if err := writeNewWithAccess(next, b, recordSDDL); err != nil {
+		return err
+	}
+	from, _ := windows.UTF16PtrFromString(next)
+	to, _ := windows.UTF16PtrFromString(path)
+	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		return withCleanup(err, removeIfThere(next))
+	}
+	return nil
+}
+
+// withoutFolder is folders less folder (compared without regard to case).
+func withoutFolder(folders []string, folder string) []string {
+	out := []string{}
+	for _, d := range folders {
+		if !strings.EqualFold(d, folder) {
+			out = append(out, d)
+		}
+	}
+	return out
+}

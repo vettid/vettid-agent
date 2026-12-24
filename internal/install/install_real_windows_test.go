@@ -373,3 +373,40 @@ func TestShareLock(t *testing.T) {
 	}
 	u3()
 }
+
+// The list of shares left: none when absent; written Administrators and
+// SYSTEM only and read back; a file of that name others may change is
+// refused; written with no folder, it is removed.
+func TestSharesLeftFile(t *testing.T) {
+	requireElevatedInstall(t)
+	dir := t.TempDir()
+	if l, err := readSharesLeft(dir); l != nil || err != nil {
+		t.Fatalf("none: %+v %v", l, err)
+	}
+	want := &sharesLeft{Runners: []string{"S-1-5-21-1-2-3-2001", "S-1-5-21-1-2-3-2002"}, Member: "S-1-5-21-1-2-3-1001", Folders: []string{`C:\a`, `C:\b`}}
+	if err := writeSharesLeft(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	want.Folders = want.Folders[1:]
+	if err := writeSharesLeft(dir, want); err != nil {
+		t.Fatalf("rewritten: %v", err)
+	}
+	got, err := readSharesLeft(dir)
+	if err != nil || got == nil || strings.Join(got.Folders, "|") != `C:\b` || got.Member != want.Member || got.Runners[1] != want.Runners[1] {
+		t.Fatalf("read back: %+v %v", got, err)
+	}
+	if err := writeSharesLeft(dir, &sharesLeft{Runners: want.Runners, Member: want.Member, Folders: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, sharesLeftName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("written with no folder: %v, want it removed", err)
+	}
+	// Made as any file here is, its list inherited from the temporary
+	// folder, which lets this test's user change it.
+	if err := os.WriteFile(filepath.Join(dir, sharesLeftName), []byte(`{"runners":["S-1-5-21-1-2-3-2001","S-1-5-21-1-2-3-2002"],"member":"S-1-5-21-1-2-3-1001","folders":["C:\\x"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := readSharesLeft(dir); err == nil {
+		t.Errorf("a file others may change was read: %+v", l)
+	}
+}

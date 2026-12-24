@@ -362,7 +362,10 @@ lists the shares, and one that stopped part way as unfinished; a run
 can't start in that folder until `share` is run again. Uninstall
 takes every share's entries away before it deletes the run accounts; a
 folder it can't reach (moved or deleted, say) is named at the end, with
-what is left in it.
+what is left in it. While a run account is left too, the folders still
+to finish are kept in `shares.left` in the program folder (Administrators
+and SYSTEM only), and running uninstall again finishes them. Uninstall
+waits for no `share`: if one is running, it stops and changes nothing.
 
 **Upgrade.** Put the new version's two files in a folder only
 administrators can change, and from a prompt opened with "Run as

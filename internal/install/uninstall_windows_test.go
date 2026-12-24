@@ -38,6 +38,13 @@ type fakeUninstall struct {
 	shareErr  map[string]error
 	busy      map[string]int
 	sharesErr error
+	// The list of shares left, in memory; leftWriteErr fails its writes;
+	// leftWrites counts them; sidsThere names SIDs that are accounts.
+	left         *sharesLeft
+	leftWriteErr error
+	leftWrites   int
+	sidsThere    map[string]bool
+	shareLocked  bool
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -95,6 +102,12 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	{
 		a, b, c, d, e := sharesRead, shareUndo, shareMember, shareOwn, shareRetries
 		save(func() { sharesRead, shareUndo, shareMember, shareOwn, shareRetries = a, b, c, d, e })
+	}
+	{
+		a, b, c, d, e := sharesLeftRead, sharesLeftWrite, sharesLeftRemove, sidThere, uninstallShareLock
+		save(func() {
+			sharesLeftRead, sharesLeftWrite, sharesLeftRemove, sidThere, uninstallShareLock = a, b, c, d, e
+		})
 	}
 	t.Cleanup(func() {
 		for _, r := range saved {
@@ -192,6 +205,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		if f.sharesErr != nil {
 			return nil, f.sharesErr
 		}
+		if _, err := os.Lstat(state); errors.Is(err, os.ErrNotExist) {
+			return nil, nil // as readShares: no state folder, no record
+		}
 		var rs []share.Record
 		for _, d := range f.shares {
 			rs = append(rs, share.Record{Folder: d, State: share.Final})
@@ -214,6 +230,43 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		return f.shareErr[folder]
 	}
 	profileDelete = func(string, *windows.SID, time.Duration) error { logf("profile"); return nil }
+	progDir := filepath.Join(f.pf, "VettID", "work")
+	sharesLeftRead = func(dir string) (*sharesLeft, error) {
+		if dir != progDir {
+			t.Errorf("the list of shares left read from %s", dir)
+		}
+		if f.left == nil {
+			return nil, nil
+		}
+		c := *f.left
+		c.Folders = append([]string{}, f.left.Folders...)
+		return &c, nil
+	}
+	sharesLeftWrite = func(dir string, l *sharesLeft) error {
+		if dir != progDir {
+			t.Errorf("the list of shares left written in %s", dir)
+		}
+		if f.leftWriteErr != nil {
+			return f.leftWriteErr
+		}
+		f.leftWrites++
+		if len(l.Folders) == 0 {
+			f.left = nil
+			return nil
+		}
+		c := *l
+		c.Folders = append([]string{}, l.Folders...)
+		f.left = &c
+		return nil
+	}
+	sharesLeftRemove = func(string) error { logf("unlist"); f.left = nil; return nil }
+	sidThere = func(sid *windows.SID) (bool, error) { return f.sidsThere[sid.String()], nil }
+	uninstallShareLock = func(string) (func() error, error) {
+		if f.shareLocked {
+			return nil, ErrShareLocked
+		}
+		return func() error { return nil }, nil
+	}
 	return f
 }
 
