@@ -188,16 +188,18 @@ func newLinuxRuns(n string, cfg channel.ServiceConfig, acc *accountsState, log i
 	}
 }
 
-// errRunsRefused is the refusal of runs and proxies, with status's text.
+// gate is the refusal of runs and proxies before any check is asked: the
+// accounts check's (with status's text), and the newest administrator
+// result's.
 func (lr *linuxRuns) gate() error {
 	if err := lr.acc.RunsRefused(); err != nil {
-		return errors.New(textRunsRefused(err))
+		return &adminErr{kind: accountsKind(err), text: textRunsRefused(err)}
 	}
 	// The newest administrator result, until a later check is clear
 	// (AGENT-LINUX-RUNTIME §11.3): the member's refuses every tool, the
 	// service accounts' refuse runs and proxies.
 	if lr.memberAdmin.Load() {
-		return errors.New(mcp.TextMemberIsAdmin)
+		return &adminErr{kind: adminMember, text: mcp.TextMemberIsAdmin}
 	}
 	lr.mu.Lock()
 	svc := len(lr.svcAdmin) > 0
@@ -206,7 +208,7 @@ func (lr *linuxRuns) gate() error {
 	lr.mu.Unlock()
 	switch {
 	case svc:
-		return errors.New(textServiceAdmin)
+		return &adminErr{kind: adminService, text: textServiceAdmin}
 	case wait:
 		// A check that could not be completed is not made again for a
 		// minute: the run or proxy is refused without one (chosen in §11.3).
@@ -214,6 +216,44 @@ func (lr *linuxRuns) gate() error {
 	}
 	return nil
 }
+
+// adminKind is what a refusal of runs and proxies is about, for its code
+// (AGENT-LINUX-RUNTIME §11.3, §7).
+type adminKind int
+
+const (
+	adminOther   adminKind = iota // not an administrator result
+	adminMember                   // the member is an administrator: member_is_admin
+	adminService                  // only the service's own accounts: service_account_admin
+)
+
+// adminErr is a refusal of runs and proxies with its kind; its text is
+// what the member is told.
+type adminErr struct {
+	kind adminKind
+	text string
+}
+
+func (e *adminErr) Error() string { return e.text }
+
+// accountsKind is the kind of the accounts check's refusal: a service
+// account in an administrator's group is the service's own accounts'
+// administrator rights (§7); any other reason is not an administrator
+// result.
+func accountsKind(err error) adminKind {
+	var ae *channel.AccountsError
+	if errors.As(err, &ae) && (ae.Reason == channel.ReasonConnectorAdmin || ae.Reason == channel.ReasonRunnerAdmin) {
+		return adminService
+	}
+	return adminOther
+}
+
+// errNoAnswer is the helper's `check` not answered; timedOut when the
+// wait's time ran out (the call's budget included), rather than being
+// cancelled.
+type errNoAnswer struct{ timedOut bool }
+
+func (e *errNoAnswer) Error() string { return "the run helper did not answer the administrator check" }
 
 // notCheckedText is what a refusal for a check that could not be completed
 // says: to try again in a minute, or, when the cause is that this build has
@@ -385,17 +425,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 	if ord.after(lr.latestOrd) {
 		lr.latestOrd = ord
 	}
-	var svc []string
-	member := false
-	for _, r := range m.Reasons {
-		if admincheck.ServiceReason(r) {
-			svc = append(svc, r)
-		} else {
-			member = true
-		}
-	}
-	// An admin result with no reason is the member's (fail closed).
-	member = member || (m.Result == runhelper.AdminAdmin && len(m.Reasons) == 0)
+	svc, member := adminParts(m)
 	switch m.Result {
 	case runhelper.AdminNotChecked:
 		if !soft {
@@ -486,6 +516,21 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 	}
 }
 
+// adminParts splits an `admin` answer's reasons: the service's accounts'
+// own, and whether any is the member's. An admin result with no reason
+// is the member's (fail closed).
+func adminParts(m runhelper.Message) (svc []string, member bool) {
+	for _, r := range m.Reasons {
+		if admincheck.ServiceReason(r) {
+			svc = append(svc, r)
+		} else {
+			member = true
+		}
+	}
+	member = member || (m.Result == runhelper.AdminAdmin && len(m.Reasons) == 0)
+	return svc, member
+}
+
 // adminOrder is the order of an `admin` answer: the connection it came on
 // and the helper's count (a clear's or not-checked's number is taken when its check begins, an admin's when it completes; 0: not known).
 type adminOrder struct{ epoch, gen uint64 }
@@ -554,7 +599,7 @@ func (lr *linuxRuns) askHelperFrom(ctx context.Context) (runhelper.Message, uint
 	for {
 		m, err := run.Next(ctx)
 		if err != nil {
-			return runhelper.Message{}, 0, errors.New("the run helper did not answer the administrator check")
+			return runhelper.Message{}, 0, &errNoAnswer{timedOut: errors.Is(ctx.Err(), context.DeadlineExceeded)}
 		}
 		if m.Type != runhelper.TypeAdmin {
 			continue
@@ -622,15 +667,26 @@ func (lr *linuxRuns) checkAdmin(ctx context.Context) error {
 // and proxies, §7); a check not completed answers proxy_not_opened with
 // the run path's text (try again, or the minute's wait), refusing only
 // that opening.
+//
+// It decides on the refusal's kind, never its text. The member's result
+// wins over an accounts refusal (§11.3: service_account_admin only when
+// the service's accounts alone are the cause). A check whose time ran out
+// says to try again, refusing that opening only (no minute's wait).
 func (lr *linuxRuns) proxyCheck(ctx context.Context) *request.Error {
 	err := lr.checkAdmin(ctx)
-	switch {
-	case err == nil:
+	if err == nil {
 		return nil
-	case err.Error() == mcp.TextMemberIsAdmin:
+	}
+	var ae *adminErr
+	var na *errNoAnswer
+	isAdmin := errors.As(err, &ae)
+	switch {
+	case isAdmin && ae.kind == adminMember, lr.memberAdmin.Load():
 		return mcp.MemberIsAdmin()
-	case err.Error() == textServiceAdmin:
-		return &request.Error{Code: runhelper.CodeServiceAdmin, Text: textServiceAdmin}
+	case isAdmin && ae.kind == adminService:
+		return &request.Error{Code: runhelper.CodeServiceAdmin, Text: ae.text}
+	case errors.As(err, &na) && na.timedOut:
+		return &request.Error{Code: request.ErrProxyNotOpened.Code, Text: textAdminNotChecked}
 	}
 	return &request.Error{Code: request.ErrProxyNotOpened.Code, Text: err.Error()}
 }
@@ -661,7 +717,13 @@ func (lr *linuxRuns) refuseAfter(m runhelper.Message, epoch uint64) error {
 	if err := lr.gate(); err != nil {
 		return err
 	}
-	return errors.New(mcp.TextMemberIsAdmin)
+	// A newer clear lifted what it set before this decision: refused all
+	// the same, as its own answer says (the member's, or only the
+	// service's accounts').
+	if _, member := adminParts(m); !member {
+		return &adminErr{kind: adminService, text: textServiceAdmin}
+	}
+	return &adminErr{kind: adminMember, text: mcp.TextMemberIsAdmin}
 }
 
 // Texts of the helper's slot and error codes (NEW; chosen; not in the

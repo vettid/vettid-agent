@@ -46,7 +46,7 @@ func TestProxyCheckCodes(t *testing.T) {
 		{"the member", func() runhelper.Message { return adminMsg(runhelper.AdminAdmin, "group:docker") }, mcp.CodeMemberIsAdmin, mcp.TextMemberIsAdmin, true},
 		{"the service's accounts", func() runhelper.Message { return adminMsg(runhelper.AdminAdmin, "svc_group") }, runhelper.CodeServiceAdmin, textServiceAdmin, false},
 		{"not checked", func() runhelper.Message { return adminMsg(runhelper.AdminNotChecked, "timeout") }, request.ErrProxyNotOpened.Code, textAdminNotChecked, false},
-		{"no helper", nil, request.ErrProxyNotOpened.Code, "", false},
+		{"no helper", nil, request.ErrProxyNotOpened.Code, "the run helper can't be reached: no helper", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			lr := proxyCheckRuns(c.ans)
@@ -54,7 +54,7 @@ func TestProxyCheckCodes(t *testing.T) {
 			switch {
 			case c.code == "" && got != nil:
 				t.Errorf("refused: %v", got)
-			case c.code != "" && (got == nil || got.Code != c.code || c.text != "" && got.Text != c.text):
+			case c.code != "" && (got == nil || got.Code != c.code || got.Text != c.text):
 				t.Errorf("got %+v, want %s %q", got, c.code, c.text)
 			}
 			if lr.memberAdmin.Load() != c.memberIn {
