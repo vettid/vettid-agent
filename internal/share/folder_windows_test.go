@@ -1128,7 +1128,7 @@ func TestTwoPairingsOneFolder(t *testing.T) {
 	}
 	saved := otherRunner
 	t.Cleanup(func() { otherRunner = saved })
-	otherRunner = func(s *windows.SID) bool { return A.runner(s) || B.runner(s) }
+	otherRunner = func(s *windows.SID, _ Accounts) (bool, error) { return A.runner(s) || B.runner(s), nil }
 	// What a file inside inherits for pairing x in mode write: its
 	// runners' read or modify entries, and with read-only their deny
 	// entries and OWNER RIGHTS.
@@ -1211,7 +1211,7 @@ func TestTwoPairingsOneFolder(t *testing.T) {
 	}
 	// A look-alike: a deny entry of the share's form for an account that
 	// is not a run account doesn't keep OWNER RIGHTS or the member's entry.
-	otherRunner = func(s *windows.SID) bool { return A.runner(s) }
+	otherRunner = func(s *windows.SID, _ Accounts) (bool, error) { return A.runner(s), nil }
 	dir := filepath.Join(realTemp(t), "shared")
 	mkdirs(t, dir)
 	f := hold(t, dir)
@@ -1297,5 +1297,95 @@ func TestRunnerEntriesMarkedInheritedGo(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Two pairings of different members on one folder: a share is refused
+// in both modes with the list unchanged; a removal is never refused, and
+// leaves the other pairing's entries.
+func TestTwoMembersOneFolder(t *testing.T) {
+	A := testAccounts(t)
+	B, err := ParseAccounts([]string{"S-1-5-21-1000000001-1000000002-1000000003-3001", "S-1-5-21-1000000001-1000000002-1000000003-3002"}, "S-1-5-21-1000000001-1000000002-1000000003-3999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := otherRunner
+	t.Cleanup(func() { otherRunner = saved })
+	otherRunner = func(s *windows.SID, _ Accounts) (bool, error) { return A.runner(s) || B.runner(s), nil }
+	for _, bWrite := range []bool{false, true} {
+		dir := filepath.Join(realTemp(t), "shared")
+		mkdirs(t, dir)
+		f := hold(t, dir)
+		if _, err := f.Apply(B, bWrite); err != nil {
+			t.Fatal(err)
+		}
+		was := aclOf(t, dir)
+		for _, w := range []bool{false, true} {
+			var om *OtherMemberError
+			if _, err := f.Apply(A, w); !errors.As(err, &om) {
+				t.Errorf("B write %v: A write %v: %v, want OtherMemberError", bWrite, w, err)
+			}
+			if got := aclOf(t, dir); got != was {
+				t.Errorf("B write %v: A write %v: the list changed: %s", bWrite, w, sddl(t, dir))
+			}
+		}
+		if _, err := f.Remove(A); err != nil {
+			t.Errorf("B write %v: removing A: %v", bWrite, err)
+		}
+		if got, _ := f.Entries(B); !got.holds(Want(bWrite)) {
+			t.Errorf("B write %v: B's entries after A's removal: %s", bWrite, got)
+		}
+		f.Close()
+	}
+}
+
+// A failing lookup of whether an entry is another pairing's stops the
+// change, with the list unchanged.
+func TestOtherRunnerLookupFails(t *testing.T) {
+	A := testAccounts(t)
+	B, err := ParseAccounts([]string{"S-1-5-21-1000000001-1000000002-1000000003-3001", "S-1-5-21-1000000001-1000000002-1000000003-3002"}, A.Member.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := otherRunner
+	t.Cleanup(func() { otherRunner = saved })
+	otherRunner = func(s *windows.SID, _ Accounts) (bool, error) { return A.runner(s) || B.runner(s), nil }
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	if _, err := f.Apply(B, false); err != nil {
+		t.Fatal(err)
+	}
+	was := aclOf(t, dir)
+	otherRunner = func(*windows.SID, Accounts) (bool, error) { return false, windows.ERROR_ACCESS_DENIED }
+	for name, do := range map[string]func() (WalkResult, error){
+		"write":     func() (WalkResult, error) { return f.Apply(A, true) },
+		"read-only": func() (WalkResult, error) { return f.Apply(A, false) },
+		"remove":    func() (WalkResult, error) { return f.Remove(A) },
+	} {
+		if _, err := do(); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Errorf("%s: %v, want the lookup's error", name, err)
+		}
+		if got := aclOf(t, dir); got != was {
+			t.Errorf("%s: the list changed: %s", name, sddl(t, dir))
+		}
+	}
+}
+
+// sameMachine: the same authority and subauthorities but the last.
+func TestSameMachine(t *testing.T) {
+	r, _ := windows.StringToSid(testRunner1)
+	for s, want := range map[string]bool{
+		"S-1-5-21-1000000001-1000000002-1000000003-3001": true,
+		"S-1-5-21-1000000001-1000000002-1000000004-2001": false,
+		"S-1-5-21-1000000001-1000000002-2001":            false,
+		"S-1-5-32-544":                                   false,
+		"S-1-1-0":                                        false,
+	} {
+		sid, _ := windows.StringToSid(s)
+		if got := sameMachine(sid, r); got != want {
+			t.Errorf("%s: %v, want %v", s, got, want)
+		}
 	}
 }

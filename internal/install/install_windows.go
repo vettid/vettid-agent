@@ -1325,7 +1325,9 @@ func ShareLock() (func() error, error) {
 }
 
 func shareLockAt(dir string) (func() error, error) {
-	unlock, err := lockAt(dir, "share.lock", false, 0, func(string) error { return ErrShareLocked })
+	unlock, err := lockAt(dir, "share.lock", false, 0, func(lockPath string) error {
+		return fmt.Errorf("%w (%s is there; if no share command is running, it was left, by a power loss say, and an administrator may delete it)", ErrShareLocked, lockPath)
+	})
 	if errors.Is(err, errNoSharedFolder) {
 		return nil, fmt.Errorf("%s is not there, so no pairing is installed", dir)
 	}

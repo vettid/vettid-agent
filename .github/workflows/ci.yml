@@ -586,7 +586,7 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd TestHoldForShare TestArmAndHoldRace; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The service's live query from its own run slots, with a run's

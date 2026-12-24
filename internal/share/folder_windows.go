@@ -83,6 +83,15 @@ func (e *PathError) Error() string {
 // run accounts.
 type RunnerOwnedError struct{ Folder string }
 
+// OtherMemberError: another pairing shares the folder for another member
+// (chosen; not in the spec): its member entry would stay once this
+// share is removed, so the two are refused together.
+type OtherMemberError struct{ Folder string }
+
+func (e *OtherMemberError) Error() string {
+	return fmt.Sprintf("%s is shared with another member's pairing; remove that share first, then run this command again (share --remove for this pairing clears this unfinished one)", e.Folder)
+}
+
 func (e *RunnerOwnedError) Error() string {
 	return fmt.Sprintf("%s is owned by one of this pairing's run accounts, so a run could change its access whatever share writes; make yourself its owner, or replace the folder with one you make, then run the command again", e.Folder)
 }
@@ -320,14 +329,14 @@ func (f *Folder) Apply(a Accounts, write bool) (WalkResult, error) {
 		allow = append(allow, newACE(false, 0, ReadMask, or), newACE(false, oiciioFlags, ReadMask, or))
 	}
 	allow = append(allow, newACE(false, oiciioFlags, MemberMask, a.Member))
-	return f.rewrite(a, deny, allow, !write, !write, Want(write), true)
+	return f.rewrite(a, deny, allow, !write, !write, Want(write), true, true)
 }
 
 // Remove takes the share's entries out of the folder's list, keeping
 // every other entry and its protection, reads it back, and carries it
 // down to everything inside, giving back what runners own (walk).
 func (f *Folder) Remove(a Accounts) (WalkResult, error) {
-	return f.rewrite(a, nil, nil, true, false, Found{}, false)
+	return f.rewrite(a, nil, nil, true, false, Found{}, false, false)
 }
 
 // rewrite writes the folder's list with the share's entries replaced by
@@ -340,7 +349,11 @@ func (f *Folder) Remove(a Accounts) (WalkResult, error) {
 // not), and an entry copied without the mark would stay as the new
 // item's own when the share changes (a read-only share's deny entries,
 // after a switch to --write). Otherwise the mark is kept as it was.
-func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack, readOnly bool, want Found, markAI bool) (WalkResult, error) {
+//
+// A share (apply) is refused, before anything is written, where another
+// pairing shares the folder for another member (OtherMemberError); a
+// removal never is.
+func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack, readOnly bool, want Found, markAI, apply bool) (WalkResult, error) {
 	var res WalkResult
 	err := withPrivileges(func(tok windows.Token) error {
 		sd, es, prot, err := f.list()
@@ -355,8 +368,19 @@ func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack, readOnly bo
 		} else if a.runner(o) {
 			return &RunnerOwnedError{Folder: f.Path}
 		}
+		kept, other, err := dropShare(es, a)
+		if err != nil {
+			return err
+		}
+		if apply && other {
+			for _, e := range es {
+				if !e.inherited() && membersEntry(e, e.sid) && !e.sid.Equals(a.Member) {
+					return &OtherMemberError{Folder: f.Path}
+				}
+			}
+		}
 		var explicit, inherited [][]byte
-		for _, e := range dropShare(es, a) {
+		for _, e := range kept {
 			if e.inherited() {
 				inherited = append(inherited, e.raw)
 			} else {
@@ -503,10 +527,20 @@ func (f *Folder) list() (*windows.SECURITY_DESCRIPTOR, []ace, bool, error) {
 // one has a deny entry (its share is read-only). Another pairing's run
 // account is a local account named as run accounts are (otherRunner), not
 // any account with an entry of the same form.
-func dropShare(es []ace, a Accounts) []ace {
+//
+// It also says whether another pairing shares the folder. A lookup that
+// fails is an error, so nothing is written on a guess.
+func dropShare(es []ace, a Accounts) ([]ace, bool, error) {
 	otherShare, otherReadOnly := false, false
 	for _, e := range es {
-		if e.inherited() || a.runner(e.sid) || !otherRunner(e.sid) {
+		if e.inherited() || a.runner(e.sid) {
+			continue
+		}
+		other, err := otherRunner(e.sid, a)
+		if err != nil {
+			return nil, false, fmt.Errorf("whether %s is another pairing's run account can't be told: %w", e.sid, err)
+		}
+		if !other {
 			continue
 		}
 		otherShare = true
@@ -521,22 +555,42 @@ func dropShare(es []ace, a Accounts) []ace {
 		}
 		out = append(out, e)
 	}
-	return out
+	return out, otherShare, nil
 }
 
 // otherRunner reports whether sid is a local account named as a
-// pairing's run account is (runner.Name: vtdr-<8 hexadecimal digits>-<slot>);
-// a variable for tests.
-var otherRunner = func(sid *windows.SID) bool {
-	acct, dom, use, err := sid.LookupAccount("")
-	if err != nil || use != windows.SidTypeUser {
+// pairing's run account is (runner.Name: vtdr-<8 hexadecimal digits>-<slot>):
+// only a SID of this computer's accounts (the same machine part as a's
+// runners) is looked up, so an offline domain can't stop a share; for
+// those, no such account is no, and any other failure is an error. A
+// variable for tests.
+var otherRunner = func(sid *windows.SID, a Accounts) (bool, error) {
+	if !sameMachine(sid, a.Runners[0]) {
+		return false, nil
+	}
+	acct, _, use, err := sid.LookupAccount("")
+	if errors.Is(err, windows.ERROR_NONE_MAPPED) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return use == windows.SidTypeUser && runnerName.MatchString(acct), nil
+}
+
+// sameMachine says whether s and r have the same authority and the same
+// subauthorities but the last (the account's own).
+func sameMachine(s, r *windows.SID) bool {
+	n := s.SubAuthorityCount()
+	if n < 2 || n != r.SubAuthorityCount() || s.IdentifierAuthority() != r.IdentifierAuthority() {
 		return false
 	}
-	host, err := windows.ComputerName()
-	if err != nil || !strings.EqualFold(dom, host) {
-		return false
+	for i := uint32(0); i < uint32(n)-1; i++ {
+		if s.SubAuthority(i) != r.SubAuthority(i) {
+			return false
+		}
 	}
-	return runnerName.MatchString(acct)
+	return true
 }
 
 // runnerName is the form of a run account's name.

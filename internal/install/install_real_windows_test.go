@@ -329,6 +329,18 @@ func TestShareLock(t *testing.T) {
 	}
 	u2()
 
+	// A file left (a power loss): named, with what to do.
+	left := filepath.Join(dir, "share.lock")
+	if err := os.WriteFile(left, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shareLockAt(dir); !errors.Is(err, ErrShareLocked) || !strings.Contains(err.Error(), left) || !strings.Contains(err.Error(), "may delete it") {
+		t.Errorf("a left file: %v", err)
+	}
+	if err := os.Remove(left); err != nil {
+		t.Fatal(err)
+	}
+
 	// Held by another process, which is then killed.
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
 	cmd.Env = append(os.Environ(), shareLockHoldEnv+"="+dir)
