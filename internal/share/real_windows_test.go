@@ -392,3 +392,25 @@ func TestRealWalkLinks(t *testing.T) {
 		}
 	}
 }
+
+// A held folder made a directory symlink in place (only an administrator
+// can set one): nothing outside is reached either.
+func TestRealHeldFolderMadeASymlink(t *testing.T) {
+	requireRunners(t)
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	var luid windows.LUID
+	p, _ := windows.UTF16PtrFromString("SeCreateSymbolicLinkPrivilege")
+	if err := windows.LookupPrivilegeValue(nil, p, &luid); err != nil {
+		t.Fatal(err)
+	}
+	tp := windows.Tokenprivileges{PrivilegeCount: 1}
+	tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
+	if err := windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil); err != nil {
+		t.Fatalf("enabling the symbolic link privilege: %v", err)
+	}
+	heldFolderMadeALink(t, true)
+}

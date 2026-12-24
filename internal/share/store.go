@@ -91,29 +91,43 @@ func Load(dir string) ([]Record, error) {
 	if len(b) > maxFile {
 		return nil, ErrBadRecord
 	}
-	var v file
-	if err := json.Unmarshal(b, &v); err != nil {
+	// Every field is required: "shares" an array (empty once the last
+	// share is removed), and each record's "write" a boolean, so a record
+	// missing one is never read as read-only.
+	var v struct {
+		Shares *[]struct {
+			Folder string `json:"folder"`
+			Write  *bool  `json:"write"`
+			State  string `json:"state"`
+		} `json:"shares"`
+	}
+	if err := json.Unmarshal(b, &v); err != nil || v.Shares == nil {
 		return nil, ErrBadRecord
 	}
-	if len(v.Shares) > MaxShares {
+	if len(*v.Shares) > MaxShares {
 		return nil, ErrBadRecord
 	}
-	for i, r := range v.Shares {
-		if r.Folder == "" || (r.State != Pending && r.State != Final && r.State != Removing) {
+	rs := []Record{}
+	for _, r := range *v.Shares {
+		if r.Folder == "" || r.Write == nil || (r.State != Pending && r.State != Final && r.State != Removing) {
 			return nil, ErrBadRecord
 		}
-		for _, o := range v.Shares[:i] {
+		for _, o := range rs {
 			if sameFolder(o.Folder, r.Folder) {
 				return nil, ErrBadRecord
 			}
 		}
+		rs = append(rs, Record{Folder: r.Folder, Write: *r.Write, State: r.State})
 	}
-	return v.Shares, nil
+	return rs, nil
 }
 
 // save writes rs to the state folder dir: a temporary file, flushed, then
 // renamed over the record.
 func save(dir string, rs []Record) error {
+	if rs == nil {
+		rs = []Record{} // an array, never null
+	}
 	b, err := json.Marshal(file{Shares: rs})
 	if err != nil {
 		return err

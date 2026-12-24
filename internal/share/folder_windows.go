@@ -169,7 +169,8 @@ func (f *Folder) check(path string, own []string) error {
 
 // drivePath reports whether p is a clean full path on a drive: "X:\"
 // alone, or "X:\" and names separated by single backslashes, with no
-// trailing one, no "." or ".." name, no forward slash.
+// trailing one, no "." or ".." name, no forward slash, and no colon but
+// the drive's (a name with one names a stream, not a folder).
 func drivePath(p string) bool {
 	if len(p) < 3 || p[1] != ':' || p[2] != '\\' {
 		return false
@@ -181,7 +182,7 @@ func drivePath(p string) bool {
 	if len(p) == 3 {
 		return true
 	}
-	if strings.ContainsRune(p, '/') || filepath.Clean(p) != p {
+	if strings.ContainsRune(p, '/') || strings.ContainsRune(p[2:], ':') || filepath.Clean(p) != p {
 		return false
 	}
 	for _, n := range strings.Split(p[3:], `\`) {
@@ -499,9 +500,11 @@ const writeBits = DenyMask | 0x10000000 | 0x40000000
 
 // runnerGroups are the groups a runner's batch logon holds (a standard
 // local account: Everyone, Users, Authenticated Users, BATCH, This
-// Organization, Local account), and OWNER RIGHTS, which reaches a runner
-// on what it owns.
-var runnerGroups = []string{"S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-3", "S-1-5-15", "S-1-5-113", ownerRightsSID}
+// Organization, Local account, LOCAL, CONSOLE LOGON, NTLM
+// Authentication), and OWNER RIGHTS, which reaches a runner on what it
+// owns.
+var runnerGroups = []string{"S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-3", "S-1-5-15", "S-1-5-113",
+	"S-1-2-0", "S-1-2-1", "S-1-5-64-10", ownerRightsSID}
 
 // OtherWrite lists the folder's allow entries of any kind (plain, object,
 // conditional), other than the share's, that give the runners a right to
@@ -562,16 +565,19 @@ func accountName(sid *windows.SID) string {
 // left unfinished. If the thread can't be reverted, it is left locked,
 // so the runtime ends it with the goroutine and no other goroutine runs
 // impersonating.
-func withPrivileges(fn func(tok windows.Token) error) error {
+func withPrivileges(fn func(tok windows.Token) error) (err error) {
 	runtime.LockOSThread()
 	if err := windows.ImpersonateSelf(windows.SecurityImpersonation); err != nil {
 		runtime.UnlockOSThread()
 		return fmt.Errorf("impersonating itself: %w", err)
 	}
 	defer func() {
-		if windows.RevertToSelf() == nil {
-			runtime.UnlockOSThread()
+		// A failed revert is an error: the share is then not confirmed.
+		if rerr := revertToSelf(); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("its thread could not stop using the backup and restore privileges: %w", rerr))
+			return
 		}
+		runtime.UnlockOSThread()
 	}()
 	var tok windows.Token
 	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, true, &tok); err != nil {
@@ -596,6 +602,9 @@ func withPrivileges(fn func(tok windows.Token) error) error {
 }
 
 var procAdjustPrivileges = windows.NewLazySystemDLL("advapi32.dll").NewProc("AdjustTokenPrivileges")
+
+// revertToSelf is windows.RevertToSelf; a test seam.
+var revertToSelf = windows.RevertToSelf
 
 // CheckFolder is the service's check of a share request's folder, by its
 // form only (the service never opens it; the elevated client checks the

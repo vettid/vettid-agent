@@ -238,3 +238,30 @@ func folderList(t *testing.T, p string) string {
 	}
 	return sd.String()
 }
+
+// Ctrl-C is caught only until the dial is done: in the walk it ends the
+// client, and the record stays unfinished.
+func TestShareSignalsReleasedBeforeTheWalk(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	dir := testFolder(t)
+	savedSig, savedWrite := mcpSignals, shareWriteStep
+	t.Cleanup(func() { mcpSignals, shareWriteStep = savedSig, savedWrite })
+	released := false
+	mcpSignals = func(ctx context.Context) (context.Context, context.CancelFunc) {
+		c, cancel := context.WithCancel(ctx)
+		return c, func() { released = true; cancel() }
+	}
+	var inWalk bool
+	shareWriteStep = func(f *share.Folder, a share.Accounts, write, remove bool, out io.Writer) error {
+		inWalk = released
+		return savedWrite(f, a, write, remove, out)
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", dir, false, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share: %d %q %q", rc, out.String(), errOut.String())
+	}
+	if !inWalk {
+		t.Error("Ctrl-C was still caught during the walk")
+	}
+}

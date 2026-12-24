@@ -49,6 +49,10 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 	ctx, stop := mcpSignals(context.Background())
 	defer stop()
 	conn, err := dialService(ctx, n, channel.OpShare)
+	// Ctrl-C ends the client again from here on, in the walk too (an
+	// oplock on a file inside can stall it): the service then keeps the
+	// share unfinished.
+	stop()
 	if err != nil {
 		return dialFailed("share", channel.OpShare, err, stderr)
 	}
@@ -87,7 +91,7 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 		fail(err.Error() + "; nothing was changed")
 		return finish(false)
 	}
-	if err := shareWrite(f, a, write, remove, stdout); err != nil {
+	if err := shareWriteStep(f, a, write, remove, stdout); err != nil {
 		fail(err.Error())
 		return finish(false)
 	}
@@ -136,6 +140,9 @@ var (
 
 // shareHold is share.Hold; a variable for tests.
 var shareHold = share.Hold
+
+// shareWriteStep is shareWrite; a test seam.
+var shareWriteStep = shareWrite
 
 // shareWrite changes the folder's access list for the share, and every
 // list inside, and says what the person should know.

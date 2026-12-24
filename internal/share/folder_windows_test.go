@@ -120,6 +120,7 @@ func TestDrivePath(t *testing.T) {
 	for p, want := range map[string]bool{
 		`C:\`: true, `C:\a`: true, `c:\a\b c\d`: true, `Z:\x`: true,
 		`C:`: false, `C:a`: false, `C:\a\`: false, `C:/a`: false, `C:\a/b`: false, `C:\a\\b`: false,
+		`C:\dir:stream`: false, `C:\a\b:c`: false, `C::\a`: false,
 		`C:\a\..\b`: false, `C:\.\a`: false, `\\server\share\a`: false, `\\?\C:\a`: false, `1:\a`: false, `a`: false, ``: false,
 	} {
 		if got := drivePath(p); got != want {
@@ -531,6 +532,47 @@ func TestOtherWrite(t *testing.T) {
 	if len(got) != 2 || !strings.Contains(all, "(inherited)") || !strings.Contains(all, "(explicit)") || strings.Contains(all, "Backup") {
 		t.Errorf("OtherWrite: %q", got)
 	}
+	// LOCAL, CONSOLE LOGON and NTLM Authentication: each named.
+	for _, sid := range []string{"S-1-2-0", "S-1-2-1", "S-1-5-64-10"} {
+		addEntriesHeld(t, f, modify(sid, windows.NO_INHERITANCE))
+		got, err := f.OtherWrite(a)
+		if err != nil || len(got) != 3 {
+			t.Errorf("a write entry for %s: %q %v", sid, got, err)
+		}
+		if _, err := f.Apply(a, true); err != nil { // drops it again
+			t.Fatal(err)
+		}
+		f.dropEntriesFor(t, sid)
+	}
+}
+
+// dropEntriesFor takes every explicit entry for sid off the held folder's
+// list.
+func (f *Folder) dropEntriesFor(t *testing.T, sid string) {
+	t.Helper()
+	sd, err := readSD(f.h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, _ := sd.DACL()
+	es, err := aces(acl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keep [][]byte
+	for _, e := range es {
+		if e.sid.String() != sid || e.inherited() {
+			keep = append(keep, e.raw)
+		}
+	}
+	n, err := buildACL(keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prot, _ := protected(sd)
+	if err := writeList(f.h, n, prot, autoInherited(sd)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mustSID(t *testing.T, s string) *windows.SID {
@@ -722,3 +764,106 @@ func TestApplyMarksAutoInherited(t *testing.T) {
 		}
 	}
 }
+
+// A revert that fails after the walk is an error, so the share is not
+// confirmed.
+func TestRevertFailureIsAnError(t *testing.T) {
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	saved := revertToSelf
+	t.Cleanup(func() { revertToSelf = saved })
+	revertToSelf = func() error {
+		if err := saved(); err != nil {
+			return err
+		}
+		return windows.ERROR_ACCESS_DENIED
+	}
+	for name, do := range map[string]func() (WalkResult, error){
+		"write":     func() (WalkResult, error) { return f.Apply(a, true) },
+		"read-only": func() (WalkResult, error) { return f.Apply(a, false) },
+		"remove":    func() (WalkResult, error) { return f.Remove(a) },
+	} {
+		if _, err := do(); err == nil || !strings.Contains(err.Error(), "could not stop using") {
+			t.Errorf("%s: %v, want the failed revert", name, err)
+		}
+	}
+}
+
+// setLink makes the empty folder p, in place, a mount point (a junction)
+// or, with symlink, a directory symlink to target.
+func setLink(p, target string, symlink bool) error {
+	u, _ := windows.UTF16PtrFromString(p)
+	h, err := windows.CreateFile(u, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	sub := windows.StringToUTF16(`\??\` + target)
+	pr := windows.StringToUTF16(target)
+	tag, extra := uint32(windows.IO_REPARSE_TAG_MOUNT_POINT), 0
+	if symlink {
+		tag, extra = windows.IO_REPARSE_TAG_SYMLINK, 4 // Flags: 0, an absolute target
+	}
+	dataLen := 8 + extra + 2*(len(sub)+len(pr))
+	b := make([]byte, 8+dataLen)
+	binary.LittleEndian.PutUint32(b[0:], tag)
+	binary.LittleEndian.PutUint16(b[4:], uint16(dataLen))
+	binary.LittleEndian.PutUint16(b[10:], uint16(2*(len(sub)-1)))
+	binary.LittleEndian.PutUint16(b[12:], uint16(2*len(sub)))
+	binary.LittleEndian.PutUint16(b[14:], uint16(2*(len(pr)-1)))
+	off := 16 + extra
+	for _, c := range append(sub, pr...) {
+		binary.LittleEndian.PutUint16(b[off:], c)
+		off += 2
+	}
+	var n uint32
+	return windows.DeviceIoControl(h, windows.FSCTL_SET_REPARSE_POINT, &b[0], uint32(len(b)), nil, 0, &n, nil)
+}
+
+// heldFolderMadeALink: in the walk, inside S\d, d's file is deleted and d
+// made a link to T in place; the walk stops, and T and T\x.txt are
+// unchanged, byte for byte.
+func heldFolderMadeALink(t *testing.T, symlink bool) {
+	a := testAccounts(t)
+	for _, write := range []bool{false, true} {
+		base := realTemp(t)
+		S, T := filepath.Join(base, "S"), filepath.Join(base, "T")
+		mkdirs(t, filepath.Join(S, "d"))
+		mkdirs(t, T)
+		writeFile(t, filepath.Join(S, "d", "x.txt"))
+		tx := filepath.Join(T, "x.txt")
+		writeFile(t, tx)
+		was := map[string]string{T: sddl(t, T), tx: sddl(t, tx)}
+		var swapErr error
+		t.Cleanup(func() { walkHook = nil })
+		walkHook = func(rel string) {
+			if rel == `d\x.txt` {
+				if swapErr = os.Remove(filepath.Join(S, "d", "x.txt")); swapErr == nil {
+					swapErr = setLink(filepath.Join(S, "d"), T, symlink)
+				}
+			}
+		}
+		f := hold(t, S)
+		_, err := f.Apply(a, write)
+		walkHook = nil
+		f.Close()
+		if swapErr != nil {
+			t.Fatalf("making the held d a link: %v", swapErr)
+		}
+		if err == nil || !errors.Is(err, windows.STATUS_REPARSE_POINT_NOT_RESOLVED) {
+			t.Errorf("write %v: %v, want the walk stopped at d", write, err)
+		}
+		for p, s := range was {
+			if got := sddl(t, p); got != s {
+				t.Errorf("write %v: %s changed: %s", write, p, got)
+			}
+		}
+	}
+}
+
+// A held folder made a junction in place: nothing outside is reached.
+func TestWalkHeldFolderMadeAJunction(t *testing.T) { heldFolderMadeALink(t, false) }

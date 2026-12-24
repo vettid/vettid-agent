@@ -41,7 +41,11 @@ var walkHook func(rel string)
 // opened relative to its folder's handle, never following a link, and
 // held without delete sharing while it is changed and, for a folder,
 // while its own entries are walked; so neither it nor a folder above it
-// can be renamed or swapped for a link meanwhile. A folder's list is
+// can be renamed meanwhile. A held folder can still be made a junction or
+// a directory symlink in place once it is empty, but every name then
+// opened relative to its handle is refused (measured:
+// STATUS_REPARSE_POINT_NOT_RESOLVED, with or without OBJ_DONT_REPARSE), so
+// the walk stops there and nothing outside is reached. A folder's list is
 // written before it is listed: what is created in it meanwhile inherits
 // the new list as it is made. A link is changed as itself, never
 // entered. Windows' own propagation (by path) is never used.

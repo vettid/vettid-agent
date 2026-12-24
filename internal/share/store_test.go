@@ -153,16 +153,44 @@ func TestLoadRefusesABadRecord(t *testing.T) {
 		"not JSON":     `{`,
 		"no folder":    `{"shares":[{"folder":"","write":false,"state":"final"}]}`,
 		"a bad state":  `{"shares":[{"folder":"C:\\a","write":false,"state":"done"}]}`,
-		"a duplicate":  `{"shares":[{"folder":"C:\\a","state":"final"},{"folder":"C:\\a","state":"pending"}]}`,
+		"a duplicate":  `{"shares":[{"folder":"C:\\a","write":false,"state":"final"},{"folder":"C:\\a","write":true,"state":"pending"}]}`,
 		"an extra key": `{"shares":[]}x`,
+		"empty object": `{}`,
+		"null":         `null`,
+		"null shares":  `{"shares":null}`,
+		"no write":     `{"shares":[{"folder":"C:\\a","state":"final"}]}`,
+		"null write":   `{"shares":[{"folder":"C:\\a","write":null,"state":"final"}]}`,
+		"string write": `{"shares":[{"folder":"C:\\a","write":"false","state":"final"}]}`,
 	} {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, fileName), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Load(dir); err == nil {
-			t.Errorf("%s: loaded", name)
+		if _, err := Load(dir); !errors.Is(err, ErrBadRecord) {
+			t.Errorf("%s: %v, want ErrBadRecord", name, err)
 		}
+	}
+}
+
+// The file saved after the last removal (no shares) loads as none.
+func TestLoadAfterLastRemoval(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Begin(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Begin(dir, `C:\a`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\a`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, fileName))
+	rs, err := Load(dir)
+	if err != nil || len(rs) != 0 {
+		t.Errorf("after the last removal (%s): %v %v", b, rs, err)
 	}
 }
 
