@@ -133,8 +133,15 @@ func TestShareReadOnlyAndRemoveEndToEnd(t *testing.T) {
 	if rc := shareFolder("p", dir, true, false, &out, &errOut); rc != 0 {
 		t.Fatalf("share --write: %d %q", rc, errOut.String())
 	}
+	if strings.Contains(out.String(), "moved out of it") {
+		t.Errorf("a first share speaks of folders moved out: %q", out.String())
+	}
+	out.Reset()
 	if rc := shareFolder("p", dir, false, false, &out, &errOut); rc != 0 {
 		t.Fatalf("read-only: %d %q", rc, errOut.String())
+	}
+	if !strings.Contains(out.String(), "A folder moved out of it before now keeps the entries it had") {
+		t.Errorf("the switch to read-only doesn't name folders moved out: %q", out.String())
 	}
 	if rs := records(t, th); len(rs) != 1 || rs[0].Write || rs[0].State != share.Final {
 		t.Errorf("read-only: %+v", rs)

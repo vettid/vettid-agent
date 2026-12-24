@@ -399,7 +399,7 @@ func (e *LinkedOwnedError) Error() string {
 type LinkedError struct{ Path, Owner string }
 
 func (e *LinkedError) Error() string {
-	return fmt.Sprintf("%s has more than one name (a hard link) and is owned by %s, not you, so it is not changed; move it out of the folder, then run share again", e.Path, e.Owner)
+	return fmt.Sprintf("%s has more than one name (a hard link) and is owned by %s, not the member, so it is not changed; move it out of the folder, then run share again", e.Path, e.Owner)
 }
 
 // show is a path inside the share for a message: "the folder" for its top.

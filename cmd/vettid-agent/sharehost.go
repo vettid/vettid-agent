@@ -10,9 +10,9 @@ import (
 	"github.com/vettid/vettid-agent/internal/share"
 )
 
-// shareWait bounds the elevated client's write of the access list: on a
-// large folder Windows carries the entries to every file inside, and a
-// read-only share then walks it (chosen; not in the spec).
+// shareWait bounds the elevated client's write of the access lists: on a
+// large folder the client's walk writes the list of every file inside
+// (chosen; not in the spec).
 const shareWait = 30 * time.Minute
 
 // Texts of the share op.
@@ -103,6 +103,8 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 		fmt.Fprintf(out, "%s is no longer shared with this pairing's runs. A folder moved out of it before now keeps the entries it had; remove them by hand.\n", req.Folder)
 	case req.Write:
 		fmt.Fprintf(out, "%s is shared with this pairing's runs, with write.\n", req.Folder)
+	case prior.State != "" && prior.Write:
+		fmt.Fprintf(out, "%s is shared with this pairing's runs, read-only. A folder moved out of it before now keeps the entries it had; remove them by hand.\n", req.Folder)
 	default:
 		fmt.Fprintf(out, "%s is shared with this pairing's runs, read-only.\n", req.Folder)
 	}

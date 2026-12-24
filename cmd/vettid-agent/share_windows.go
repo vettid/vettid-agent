@@ -189,7 +189,7 @@ func shareWrite(f *share.Folder, a share.Accounts, write, remove bool, out io.Wr
 		if write {
 			fmt.Fprintf(out, "Note: other entries in %s's access list also give the run accounts write: %s.\n", f.Path, strings.Join(others, ", "))
 		} else {
-			fmt.Fprintf(out, "Warning: other entries in %s's access list give the run accounts write: %s. This share's deny entries stop that on everything that inherits them; a file or folder inside whose own list doesn't inherit is not covered.\n", f.Path, strings.Join(others, ", "))
+			fmt.Fprintf(out, "Warning: other entries in %s's access list give the run accounts write: %s. This share's deny entries stop that.\n", f.Path, strings.Join(others, ", "))
 		}
 	}
 	return nil
