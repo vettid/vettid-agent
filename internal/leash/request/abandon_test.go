@@ -63,7 +63,12 @@ func TestQueuedCopyWithdrawnWhenAbandoned(t *testing.T) {
 	t.Cleanup(c.Close)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		eventually(t, "the first copy taken", func() bool { n, _ := q.counts(); return n == 1 })
+		// Not eventually: t.Fatal is for the test's own goroutine.
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if n, _ := q.counts(); n == 1 {
+				break
+			}
+		}
 		cancel()
 	}()
 	if _, err := c.Get(ctx, itemID, nil); !errors.Is(err, context.Canceled) {
@@ -100,15 +105,23 @@ func TestNoCopyAfterAbandonWhileWaiting(t *testing.T) {
 	if n := len(e.conn.copies()); n != 1 {
 		t.Fatalf("%d copies sent; want 1", n)
 	}
-	if strings.Contains(e.log.String(), "not sent") {
-		t.Fatalf("an abandoned request was treated as a failed deposit:\n%s", e.log.String())
+	notDeposited(t, e)
+}
+
+// notDeposited fails t if the log says the request was treated as a
+// failed deposit (the relay kept a copy back) rather than abandoned.
+func notDeposited(t *testing.T, e *env) {
+	t.Helper()
+	l := e.log.String()
+	if strings.Contains(l, `msg="agent.request not sent"`) || strings.Contains(l, "no copy left within its deadline") {
+		t.Fatalf("an abandoned request was treated as a failed deposit:\n%s", l)
 	}
 }
 
-// TestNoCopyAfterAbandonWhenTheWaitIgnoresIt: a connection that does not
-// give up its copy's wait when the tool call is abandoned, and fails it
-// only after the copy's deadline: still no other copy is sent.
-func TestNoCopyAfterAbandonWhenTheWaitIgnoresIt(t *testing.T) {
+// TestNoCopyAfterAbandonWhenTheCopyFailsLate: a connection that does not
+// give up its copy's wait when the tool call is abandoned, and fails the
+// copy later: still no other copy is sent.
+func TestNoCopyAfterAbandonWhenTheCopyFailsLate(t *testing.T) {
 	e := newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
 		if n == 1 {
 			time.Sleep(400 * time.Millisecond) // past the 300 ms deadline
@@ -126,9 +139,7 @@ func TestNoCopyAfterAbandonWhenTheWaitIgnoresIt(t *testing.T) {
 	if n := len(e.conn.copies()); n != 1 {
 		t.Fatalf("%d copies sent; want 1", n)
 	}
-	if strings.Contains(e.log.String(), "not sent") {
-		t.Fatalf("an abandoned request was treated as a failed deposit:\n%s", e.log.String())
-	}
+	notDeposited(t, e)
 }
 
 // TestPauseEndsWhenAbandoned: a tool call that ends without the id during
@@ -179,5 +190,22 @@ func TestHandedRequestStillSentAgain(t *testing.T) {
 	cs := e.conn.copies()
 	if len(cs) != 2 || cs[0].id != cs[1].id {
 		t.Fatalf("copies %+v; want two under one inner id", cs)
+	}
+}
+
+// TestAbandonedIsNotSilence: a request abandoned while the vault is
+// silent does not make the session suspect: it did not wait out its
+// copies (OnUnanswered is not called).
+func TestAbandonedIsNotSilence(t *testing.T) {
+	e, u := silentEnv(t, func(o *Options) { o.Wait = 5 * time.Second; o.Attempt = 100 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := e.c.Get(ctx, itemID, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Get: %v", err)
+	}
+	eventually(t, "the drop", func() bool { return entries(e.c) == 0 })
+	time.Sleep(4 * 100 * time.Millisecond) // past every copy's deadline
+	if n := u.count(); n != 0 {
+		t.Fatalf("OnUnanswered called %d times for an abandoned request", n)
 	}
 }

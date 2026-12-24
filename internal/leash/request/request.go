@@ -404,8 +404,9 @@ type entry struct {
 	// ctx is the request's lifetime (set by do before the request runs):
 	// it ends at Close, when the tool call ends without the id
 	// (abandoned), and once e is done. Every copy is sent under it, so a
-	// copy the connection has not deposited yet is not deposited after
-	// the tool call is abandoned.
+	// copy the connection has not yet taken for deposit is never
+	// deposited after the tool call is abandoned (one whose deposit has
+	// begun cannot be called back).
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -646,10 +647,10 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		// The tool call ended before it got the id: nobody can collect
 		// the result, so it is dropped when it arrives, and no copy of
 		// the request is deposited from now on: one the connection has
-		// not deposited yet is withdrawn, and none is sent again.
+		// not yet taken for deposit is withdrawn, and none is sent again.
 		e.abandoned = true
-		c.mu.Unlock()
 		e.cancel()
+		c.mu.Unlock()
 		return nil, ctx.Err()
 	}
 	e.handed = true
@@ -1046,6 +1047,9 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 		case c.isAbandoned(e):
 			// The copy was withdrawn, or its wait cut short, when the
 			// tool call ended without the id; no other copy follows.
+			// The vault's silence is not judged (OnUnanswered): the
+			// request did not wait out its copies, so a short tool call
+			// would make every session suspect.
 			c.log.Info("agent.request ended: nobody waits for it", "op", e.op, "id", e.id)
 			c.finish(e, nil, c.unreachableEnd())
 			return nil
