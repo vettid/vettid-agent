@@ -409,4 +409,30 @@ func TestSharesLeftFile(t *testing.T) {
 	if l, err := readSharesLeft(dir); err == nil {
 		t.Errorf("a file others may change was read: %+v", l)
 	}
+	// One that can't be read is moved aside, untouched, never over
+	// another; a new list may then be written.
+	aside, err := asideSharesLeft(dir)
+	if err != nil || aside != filepath.Join(dir, asideSharesLeftName) {
+		t.Fatalf("moved aside: %q %v", aside, err)
+	}
+	if b, err := os.ReadFile(aside); err != nil || !strings.Contains(string(b), `C:\\x`) {
+		t.Errorf("the list moved aside: %q %v", b, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, sharesLeftName), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := asideSharesLeft(dir); err == nil {
+		t.Error("moved aside over another")
+	}
+	if err := os.Remove(filepath.Join(dir, sharesLeftName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSharesLeft(dir, want); err != nil {
+		t.Errorf("written after the move aside: %v", err)
+	}
+	// One larger than may be read is not written.
+	big := &sharesLeft{Runners: want.Runners, Member: want.Member, Folders: []string{strings.Repeat("x", maxSharesLeft)}}
+	if err := writeSharesLeft(dir, big); err == nil {
+		t.Error("a list too large was written")
+	}
 }

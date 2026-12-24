@@ -43,8 +43,15 @@ type fakeUninstall struct {
 	left         *sharesLeft
 	leftWriteErr error
 	leftWrites   int
-	sidsThere    map[string]bool
-	shareLocked  bool
+	// leftReadErr fails the list's read (one that can't be read);
+	// asideErr fails its move aside; aside says it was moved.
+	leftReadErr error
+	asideErr    error
+	aside       bool
+	// noEntries names folders whose list holds no run-account entry.
+	noEntries   map[string]bool
+	sidsThere   map[string]bool
+	shareLocked bool
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -100,8 +107,10 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		})
 	}
 	{
-		a, b, c, d, e := sharesRead, shareUndo, shareMember, shareOwn, shareRetries
-		save(func() { sharesRead, shareUndo, shareMember, shareOwn, shareRetries = a, b, c, d, e })
+		a, b, c, d, e, g, h, i := sharesRead, shareUndo, shareMember, shareOwn, shareRetries, shareTime, shareNow, sharesLeftAside
+		save(func() {
+			sharesRead, shareUndo, shareMember, shareOwn, shareRetries, shareTime, shareNow, sharesLeftAside = a, b, c, d, e, g, h, i
+		})
 	}
 	{
 		a, b, c, d, e := sharesLeftRead, sharesLeftWrite, sharesLeftRemove, sidThere, uninstallShareLock
@@ -198,7 +207,7 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		return os.RemoveAll(f.state())
 	}
 	agentFolderRevoke = func(string) error { logf("revoke"); return nil }
-	sharesRead = func(state string) ([]share.Record, error) {
+	sharesRead = func(state string, _ *windows.SID) ([]share.Record, error) {
 		if state != f.state() {
 			t.Errorf("shares read from %s, not the state folder", state)
 		}
@@ -218,22 +227,25 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	shareMember = func(string) (*windows.SID, error) { return member, nil }
 	shareOwn = func() ([]string, error) { return nil, nil }
 	shareRetries = []time.Duration{0, 0, 0}
-	shareUndo = func(folder string, a share.Accounts, _ []string) error {
+	shareUndo = func(folder string, a share.Accounts, _ []string, _ time.Time) (bool, error) {
 		logf("unshare %s", filepath.Base(folder))
 		if !a.Runners[0].Equals(f.sids[1]) || !a.Runners[1].Equals(f.sids[2]) || !a.Member.Equals(member) {
 			t.Errorf("%s unshared for %v, %v, %v", folder, a.Runners[0], a.Runners[1], a.Member)
 		}
 		if f.busy[folder] > 0 {
 			f.busy[folder]--
-			return windows.ERROR_SHARING_VIOLATION
+			return false, windows.ERROR_SHARING_VIOLATION
 		}
-		return f.shareErr[folder]
+		return !f.noEntries[folder], f.shareErr[folder]
 	}
 	profileDelete = func(string, *windows.SID, time.Duration) error { logf("profile"); return nil }
 	progDir := filepath.Join(f.pf, "VettID", "work")
 	sharesLeftRead = func(dir string) (*sharesLeft, error) {
 		if dir != progDir {
 			t.Errorf("the list of shares left read from %s", dir)
+		}
+		if f.leftReadErr != nil {
+			return nil, f.leftReadErr
 		}
 		if f.left == nil {
 			return nil, nil
@@ -260,6 +272,13 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		return nil
 	}
 	sharesLeftRemove = func(string) error { logf("unlist"); f.left = nil; return nil }
+	sharesLeftAside = func(dir string) (string, error) {
+		if f.asideErr != nil {
+			return "", f.asideErr
+		}
+		f.aside, f.leftReadErr, f.left = true, nil, nil
+		return filepath.Join(dir, asideSharesLeftName), nil
+	}
 	sidThere = func(sid *windows.SID) (bool, error) { return f.sidsThere[sid.String()], nil }
 	uninstallShareLock = func(string) (func() error, error) {
 		if f.shareLocked {

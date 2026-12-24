@@ -300,23 +300,9 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	// shares are still there (chosen; not in the spec): by the SIDs the
 	// accounts have, or the ones install recorded for an account already
 	// gone.
-	shareSIDs := map[int]*windows.SID{}
-	if rec, err := readSIDRecord(progDir); err == nil {
-		for slot, sid := range rec {
-			shareSIDs[slot] = sid
-		}
-	}
-	for slot, sid := range sids {
-		shareSIDs[slot] = sid
-	}
-	shares := removeShares(n, state, progDir, shareSIDs)
-	if shares.KeepState && there {
-		left("the state folder "+state+", which holds the record of the shared folders", errors.New("kept, since the list of shares left could not be written"))
-		stateKept = true
-	} else if err != nil {
-		left("the state folder "+state, err)
-		stateKept = true
-	} else if there {
+	recorded, _ := recordRead(progDir)
+	shares := removeShares(n, state, progDir, svcSID, recorded, sids)
+	removeState := func() {
 		overwrite := !u.Forgotten
 		switch err := stateRemove(state, svcSID, overwrite); {
 		case err != nil && overwrite:
@@ -330,11 +316,23 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			done("the state folder " + state)
 		}
 	}
+	// A state folder that may be the only record of a share left waits
+	// until it is known whether a run account is left (keepState).
+	stateForShares := shares.Keep && there
+	switch {
+	case stateForShares:
+	case err != nil:
+		left("the state folder "+state, err)
+		stateKept = true
+	case there:
+		removeState()
+	}
 
 	// 5. Each runner: its deny entries, then the account. An account
 	// whose entries could not all be taken off is kept with them, and the
 	// record of the run accounts' SIDs is kept while any is left.
 	runnerLeft := false
+	deleted := map[int]bool{}
 	for slot := 1; slot <= runner.Slots; slot++ {
 		sid := sids[slot]
 		if sid == nil {
@@ -353,9 +351,27 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			continue
 		}
 		done("the run account " + name)
+		deleted[slot] = true
 	}
 
-	reportShares(u, shares, shareSIDs, !runnerLeft)
+	gone := map[int]bool{}
+	for slot := 1; slot <= runner.Slots; slot++ {
+		gone[slot] = sids[slot] == nil || deleted[slot]
+	}
+	if stateForShares {
+		if keepState(shares, runnerLeft) {
+			why := "kept, since it may be the only record of a shared folder whose entries are left, and a run account is left too"
+			if !u.Forgotten {
+				why += "; the keys in it are not overwritten"
+			}
+			left("the state folder "+state+", which holds the record of the shared folders", errors.New(why))
+			stateKept = true
+		} else {
+			removeState()
+		}
+	}
+	listKept := shares.Listed && runnerLeft && (len(shares.Left) > 0 || shares.Unread != "")
+	reportShares(u, shares, gone, stateKept || listKept)
 	finishSharesLeft(u, progDir, shares, !runnerLeft)
 
 	// kept: what the service needs to start again, for a later

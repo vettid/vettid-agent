@@ -42,8 +42,16 @@ var (
 	sharesLeftRead   = readSharesLeft
 	sharesLeftWrite  = writeSharesLeft
 	sharesLeftRemove = func(dir string) error { return removeIfThere(filepath.Join(dir, sharesLeftName)) }
-	// uninstallShareLock is shareLockAt: uninstall holds the share lock.
-	uninstallShareLock = shareLockAt
+	sharesLeftAside  = asideSharesLeft
+	// uninstallShareLock is shareLockAt, with uninstall's own text when it
+	// is taken: uninstall holds the share lock.
+	uninstallShareLock = func(dir string) (func() error, error) {
+		unlock, err := shareLockAt(dir)
+		if errors.Is(err, ErrShareLocked) {
+			return nil, &shareLockedError{lock: filepath.Join(dir, "share.lock")}
+		}
+		return unlock, err
+	}
 	// sidThere says whether sid names an account on this computer.
 	sidThere = func(sid *windows.SID) (bool, error) {
 		_, _, _, err := sid.LookupAccount("")
@@ -98,10 +106,18 @@ func parseSharesLeft(path string, b []byte) (*sharesLeft, error) {
 	if err := json.Unmarshal(b, &l); err != nil || len(l.Runners) != runner.Slots || l.Member == "" || l.Folders == nil {
 		return nil, fmt.Errorf("%s is not of its form", path)
 	}
+	var seen []*windows.SID
 	for _, s := range append(append([]string{}, l.Runners...), l.Member) {
-		if _, err := windows.StringToSid(s); err != nil {
+		sid, err := windows.StringToSid(s)
+		if err != nil {
 			return nil, fmt.Errorf("%s is not of its form", path)
 		}
+		for _, o := range seen {
+			if o.Equals(sid) {
+				return nil, fmt.Errorf("%s names one SID twice", path)
+			}
+		}
+		seen = append(seen, sid)
 	}
 	for _, d := range l.Folders {
 		if d == "" {
@@ -123,6 +139,9 @@ func writeSharesLeft(dir string, l *sharesLeft) error {
 	if err != nil {
 		return err
 	}
+	if len(b) > maxSharesLeft {
+		return fmt.Errorf("the list would be %d bytes, more than the %d it may be", len(b), maxSharesLeft)
+	}
 	next := path + ".next"
 	if err := removeIfThere(next); err != nil {
 		return err
@@ -136,6 +155,32 @@ func writeSharesLeft(dir string, l *sharesLeft) error {
 		return withCleanup(err, removeIfThere(next))
 	}
 	return nil
+}
+
+// shareLockedError is uninstall's refusal while the share lock is held.
+type shareLockedError struct{ lock string }
+
+func (e *shareLockedError) Error() string {
+	return fmt.Sprintf("a share command is running on this computer (%s is there): wait for it to end, then run uninstall again; if no share command is running, the file was left, by a power loss say, and an administrator may delete it", e.lock)
+}
+
+func (e *shareLockedError) Unwrap() error { return ErrShareLocked }
+
+// asideSharesLeftName is where a list that can't be read is moved, in
+// the same folder, untouched (chosen; not in the spec).
+const asideSharesLeftName = sharesLeftName + ".unread"
+
+// asideSharesLeft moves the list in dir aside, never over another file:
+// its new path.
+func asideSharesLeft(dir string) (string, error) {
+	path := filepath.Join(dir, sharesLeftName)
+	aside := filepath.Join(dir, asideSharesLeftName)
+	from, _ := windows.UTF16PtrFromString(path)
+	to, _ := windows.UTF16PtrFromString(aside)
+	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		return "", err
+	}
+	return aside, nil
 }
 
 // withoutFolder is folders less folder (compared without regard to case).

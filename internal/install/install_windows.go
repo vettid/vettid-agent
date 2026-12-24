@@ -1116,6 +1116,11 @@ func writeNewWithAccess(path string, b []byte, sddl string) error {
 	}
 	f := os.NewFile(uintptr(h), path)
 	_, werr := f.Write(b)
+	// Flushed before it is closed: a file moved over another (a record's
+	// .next) is then whole on the disk before the move.
+	if werr == nil {
+		werr = f.Sync()
+	}
 	if err := errors.Join(werr, f.Close()); err != nil {
 		return withCleanup(err, removeIfThere(path))
 	}
