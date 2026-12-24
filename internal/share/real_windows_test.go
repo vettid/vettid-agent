@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"unsafe"
 
@@ -170,14 +169,12 @@ func TestRealReadOnlyShare(t *testing.T) {
 			t.Errorf("runner %d deleting: %v, want access denied", i+1, err)
 		}
 	}
-	s := sddl(t, dir)
-	for _, part := range strings.Split(strings.TrimPrefix(s, "D:"), ")(") {
-		if strings.Contains(part, "ID") {
+	for _, e := range entriesOf(t, dir) {
+		if e.inherited() {
 			continue // inherited from above, not the share's
 		}
-		if !strings.Contains(part, a.Runners[0].String()) && !strings.Contains(part, a.Runners[1].String()) &&
-			!strings.Contains(part, ";OW") && !strings.Contains(part, a.Member.String()) {
-			t.Errorf("an explicit entry for another account: %s (in %s)", part, s)
+		if !a.runner(e.sid) && e.sid.String() != ownerRightsSID && !e.sid.Equals(a.Member) {
+			t.Errorf("an explicit entry for another account: %s (in %s)", e.sid, sddl(t, dir))
 		}
 	}
 }
@@ -216,8 +213,11 @@ func TestRealWriteThenReadOnly(t *testing.T) {
 			} else {
 				err = makeFile(p)
 			}
-			if err != nil || list == "" {
+			if err != nil {
 				return err
+			}
+			if list == "" {
+				continue
 			}
 			sd, err := windows.SecurityDescriptorFromString(list)
 			if err != nil {
@@ -237,8 +237,14 @@ func TestRealWriteThenReadOnly(t *testing.T) {
 	if o := owner(t, made); !o.Equals(a.Runners[0]) {
 		t.Errorf("made.txt's owner %s, want runner 1", o)
 	}
-	if s := sddl(t, made); !strings.Contains(s, "(A;ID;FA;;;"+a.Member.String()+")") {
-		t.Errorf("made.txt doesn't give the member full control: %s", s)
+	full := false
+	for _, e := range entriesOf(t, made) {
+		if e.inherited() && e.typ == 0 && e.mask == 0x1F01FF && e.sid.Equals(a.Member) {
+			full = true
+		}
+	}
+	if !full {
+		t.Errorf("made.txt doesn't give the member full control: %s", sddl(t, made))
 	}
 	res, err := f.Apply(a, false)
 	if err != nil {
@@ -252,13 +258,19 @@ func TestRealWriteThenReadOnly(t *testing.T) {
 		if o := owner(t, p); !o.Equals(a.Member) {
 			t.Errorf("%s's owner %s, want the member", name, o)
 		}
-		s := sddl(t, p)
-		if strings.HasPrefix(s, "D:P") || strings.Contains(s, "NO_ACCESS_CONTROL") || strings.Contains(s, "XA;") || strings.Contains(s, ";WD)") {
-			t.Errorf("%s's list is not only what it inherits: %s", name, s)
-		}
-		for _, part := range strings.Split(strings.TrimPrefix(strings.TrimPrefix(s, "D:AI"), "D:"), ")(") {
-			if !strings.Contains(part, "ID") {
-				t.Errorf("%s has an explicit entry: %s (in %s)", name, part, s)
+		sd := rawSD(t, p)
+		acl, _, err := sd.DACL()
+		if prot, _ := protected(sd); err != nil || acl == nil || prot {
+			t.Errorf("%s's list is NULL or protected: %s", name, sddl(t, p))
+		} else {
+			es, err := aces(acl)
+			if err != nil || len(es) == 0 {
+				t.Errorf("%s's list: %v %s", name, err, sddl(t, p))
+			}
+			for _, e := range es {
+				if !e.inherited() {
+					t.Errorf("%s has an explicit entry for %s: %s", name, e.sid, sddl(t, p))
+				}
 			}
 		}
 		if name == "private" {
