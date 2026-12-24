@@ -32,6 +32,9 @@ type WalkResult struct {
 	LinkedPaths []string
 }
 
+// entryWrite is writeSecurity; a test seam.
+var entryWrite = writeSecurity
+
 // walkHook, when set (by tests), is called between listing a folder and
 // opening each name in it, with the name's path inside the share.
 var walkHook func(rel string)
@@ -65,16 +68,17 @@ var walkHook func(rel string)
 // walk (LinkedError). An entry whose list can't be read or written, or
 // holds an entry of a kind not known, stops the walk; so does a NULL list
 // on anything a runner does not own. Every list written is read back.
-func walk(h windows.Handle, top *windows.SECURITY_DESCRIPTOR, a Accounts, giveBack bool, tok windows.Token) (WalkResult, error) {
+func walk(h windows.Handle, top *windows.SECURITY_DESCRIPTOR, a Accounts, giveBack, readOnly bool, tok windows.Token) (WalkResult, error) {
 	var res WalkResult
 	budget := maxEntries
-	w := walker{a: a, giveBack: giveBack, tok: tok, budget: &budget, res: &res}
+	w := walker{a: a, giveBack: giveBack, readOnly: readOnly, tok: tok, budget: &budget, res: &res}
 	return res, w.under(h, top, "", 0)
 }
 
 type walker struct {
 	a        Accounts
 	giveBack bool
+	readOnly bool
 	tok      windows.Token
 	budget   *int
 	res      *WalkResult
@@ -85,14 +89,36 @@ func (w *walker) under(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel st
 	if depth > maxDepth {
 		return fmt.Errorf("%s: folders nested deeper than %d; make the folder shallower, or share a folder further down", show(rel), maxDepth)
 	}
+	// A name gone between the listing and its open was renamed or
+	// removed meanwhile: the folder is listed and walked again, so a
+	// renamed entry is changed under its new name; at most maxPasses
+	// times (chosen; not in the spec).
+	for pass := 1; ; pass++ {
+		missing, err := w.pass(h, sd, rel, depth)
+		if err != nil || !missing {
+			return err
+		}
+		if pass == maxPasses {
+			return fmt.Errorf("%s: names in it keep changing (renamed or removed while share went through it); run the command again once nothing is changing it", show(rel))
+		}
+	}
+}
+
+// maxPasses bounds how many times a folder whose names change in the walk
+// is listed and walked.
+const maxPasses = 3
+
+// pass lists the folder held as h once and changes each entry, saying
+// whether a listed name was gone at its open.
+func (w *walker) pass(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel string, depth int) (missing bool, err error) {
 	l, err := ntOpen(h, "", windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE, windows.FILE_DIRECTORY_FILE)
 	if err != nil {
-		return fmt.Errorf("%s: opening it to list it: %w", show(rel), err)
+		return false, fmt.Errorf("%s: opening it to list it: %w", show(rel), err)
 	}
 	names, dirs, err := listNames(l, w.budget)
 	windows.CloseHandle(l)
 	if err != nil {
-		return fmt.Errorf("%s: %w", show(rel), err)
+		return false, fmt.Errorf("%s: %w", show(rel), err)
 	}
 	for k, name := range names {
 		path := name
@@ -118,18 +144,19 @@ func (w *walker) under(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel st
 		}
 		c, err := ntOpen(h, name, rights, opts)
 		if errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) {
-			continue // gone since the listing
+			missing = true // gone since the listing
+			continue
 		}
 		if err != nil {
-			return fmt.Errorf("%s: opening it: %w", path, err)
+			return false, fmt.Errorf("%s: opening it: %w", path, err)
 		}
 		err = w.entry(c, sd, path, depth)
 		windows.CloseHandle(c)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return missing, nil
 }
 
 // entry changes one entry, open as c in a folder whose list is parent,
@@ -142,17 +169,32 @@ func (w *walker) entry(c windows.Handle, parent *windows.SECURITY_DESCRIPTOR, pa
 	link := info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
 	dir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
 	if dir && link {
-		// Only a name surrogate (a junction, a symbolic link, a mount
-		// point) leads elsewhere and is not entered. Another reparse
-		// point folder (a cloud placeholder, say) holds what is in it:
-		// leaving it out would leave runners' access inside it while
-		// the record says it is gone; entering it is not safe either.
+		// Only a junction (a mount point) and a directory symbolic link
+		// lead elsewhere; they are changed as themselves and not entered.
+		// Any other reparse point folder (a cloud placeholder, say, or a
+		// tag anyone may choose) may hold what is in it: leaving it out
+		// would leave runners' access inside it while the record says it
+		// is gone, and entering it is not safe either.
 		tag, err := reparseTag(c)
 		if err != nil {
 			return fmt.Errorf("%s: reading its reparse point: %w", path, err)
 		}
-		if tag&nameSurrogate == 0 {
-			return fmt.Errorf("%s: it is a special folder (a cloud folder, say: reparse tag %#x), which share does not change; move it out of the folder, then run share again", path, tag)
+		if tag != windows.IO_REPARSE_TAG_MOUNT_POINT && tag != windows.IO_REPARSE_TAG_SYMLINK {
+			return fmt.Errorf("%s: it is a special folder (a cloud folder, say: reparse tag %#x), which share does not change; move it out of the folder, then run the command again", path, tag)
+		}
+		// Listed through its own handle, a link holds nothing; one that
+		// does is not taken for a link.
+		l, err := ntOpen(c, "", windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE, windows.FILE_DIRECTORY_FILE)
+		if err != nil {
+			return fmt.Errorf("%s: opening the link to list it: %w", path, err)
+		}
+		names, _, err := listNames(l, w.budget)
+		windows.CloseHandle(l)
+		if err != nil {
+			return fmt.Errorf("%s: listing the link: %w", path, err)
+		}
+		if len(names) > 0 {
+			return fmt.Errorf("%s: it is a link that holds names of its own, which share does not change; move it out of the folder, then run the command again", path)
 		}
 	}
 	old, err := readSD(c)
@@ -187,54 +229,86 @@ func (w *walker) entry(c windows.Handle, parent *windows.SECURITY_DESCRIPTOR, pa
 	}
 	newOwner, prot := owner, oldProt
 	var explicit [][]byte
+	ownAllow := false
 	switch {
 	case w.giveBack && runnerOwned:
 		// Only what it inherits: nothing explicit, not protected.
 		newOwner, prot = w.a.Member, false
 	case oldACL == nil:
-		return fmt.Errorf("%s: it has a NULL access list (anyone may do anything); give it a list, then run share again", path)
+		return fmt.Errorf("%s: it has a NULL access list (anyone may do anything); give it a list, then run the command again", path)
 	default:
 		es, err := aces(oldACL)
 		if err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		for _, e := range es {
-			if e.inherited() || (w.giveBack && w.a.runner(e.sid)) {
+			switch {
+			case !e.inherited() && w.a.runner(e.sid):
+				// A runner's own entries go in every mode: a read-only
+				// share's deny entries are put back below.
 				continue
+			case e.inherited() && !prot:
+				continue // what it inherits is made again from its folder's
+			}
+			// A protected list keeps every other entry as it is, those
+			// marked inherited too: nothing replaces them.
+			if !e.inherited() && allowKind(e.typ) {
+				ownAllow = true
 			}
 			explicit = append(explicit, e.raw)
 		}
 	}
-	next, err := w.newSD(parent, newOwner, group, explicit, prot, dir)
-	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	defer freeSD(next)
-	made, _, err := next.DACL()
-	if err != nil || made == nil {
-		return fmt.Errorf("%s: its new access list could not be made", path)
-	}
-	nextACL, err := canonical(made)
-	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	ai := autoInherited(next)
-	if !newOwner.Equals(owner) {
-		o, err := windows.NewSecurityDescriptor()
-		if err == nil {
-			err = o.SetOwner(newOwner, false)
+	// Read-only: an entry with an allow entry of its own, read before the
+	// inherited deny entries, or a protected list, which inherits none,
+	// gets the runners' deny entries first in its list (chosen; not in
+	// the spec), so no entry of its own gives them write.
+	if w.readOnly && (ownAllow || prot) {
+		var flags byte
+		if dir {
+			flags = oiciFlags
 		}
-		if err == nil {
-			err = windows.SetKernelObjectSecurity(c, windows.OWNER_SECURITY_INFORMATION, o)
+		var deny [][]byte
+		for _, r := range w.a.Runners {
+			deny = append(deny, newACE(true, flags, DenyMask, r))
 		}
+		explicit = append(deny, explicit...)
+	}
+	var nextACL *windows.ACL
+	var ai bool
+	if prot {
+		// Kept as it is, without what its folder gives.
+		if nextACL, err = buildACL(explicit); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		ai = autoInherited(old)
+	} else {
+		next, err := w.newSD(parent, newOwner, group, explicit, false, dir)
 		if err != nil {
-			return fmt.Errorf("%s: making the member its owner: %w", path, err)
+			return fmt.Errorf("%s: %w", path, err)
 		}
-		w.res.Owners++
+		made, _, err := next.DACL()
+		if err != nil || made == nil {
+			freeSD(next)
+			return fmt.Errorf("%s: its new access list could not be made", path)
+		}
+		nextACL, err = canonical(made)
+		ai = autoInherited(next)
+		freeSD(next)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
 	}
-	if !bytes.Equal(aclBytes(oldACL), aclBytes(nextACL)) || oldProt != prot || autoInherited(old) != ai {
-		if err := writeList(c, nextACL, prot, ai); err != nil {
-			return fmt.Errorf("%s: writing its access list: %w", path, err)
+	// The owner and the list in one call.
+	var setOwner *windows.SID
+	if !newOwner.Equals(owner) {
+		setOwner = newOwner
+	}
+	if setOwner != nil || !bytes.Equal(aclBytes(oldACL), aclBytes(nextACL)) || oldProt != prot || autoInherited(old) != ai {
+		if err := entryWrite(c, setOwner, nextACL, prot, ai); err != nil {
+			return fmt.Errorf("%s: writing its owner and access list: %w", path, err)
+		}
+		if setOwner != nil {
+			w.res.Owners++
 		}
 		w.res.Lists++
 	}
@@ -242,7 +316,12 @@ func (w *walker) entry(c windows.Handle, parent *windows.SECURITY_DESCRIPTOR, pa
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	if dir && !link {
-		return w.under(c, next, path, depth+1)
+		// What is inside inherits from the list as stored.
+		stored, err := readSD(c)
+		if err != nil {
+			return fmt.Errorf("%s: reading its access list: %w", path, err)
+		}
+		return w.under(c, stored, path, depth+1)
 	}
 	return nil
 }
@@ -272,10 +351,6 @@ func (w *walker) newSD(parent *windows.SECURITY_DESCRIPTOR, owner, group *window
 	}
 	return inherit(parent, creator, dir, w.tok)
 }
-
-// nameSurrogate is the reparse tag bit of a reparse point that names
-// another file or folder (IsReparseTagNameSurrogate).
-const nameSurrogate = 0x20000000
 
 // reparseTag reads the reparse tag of the object open as h
 // (FILE_ATTRIBUTE_TAG_INFO).

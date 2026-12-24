@@ -180,9 +180,24 @@ func protected(sd *windows.SECURITY_DESCRIPTOR) (bool, error) {
 // when asked to with SE_DACL_AUTO_INHERIT_REQ; measured: the list is
 // stored as given either way).
 func writeList(h windows.Handle, acl *windows.ACL, prot, ai bool) error {
+	return writeSecurity(h, nil, acl, prot, ai)
+}
+
+// writeSecurity is writeList that also makes owner, when not nil, the
+// object's owner, in the same call (measured: one SetKernelObjectSecurity
+// call with both sets the owner, the list and its marks as asked), so no
+// stop between the two can leave a new owner over an old list.
+func writeSecurity(h windows.Handle, owner *windows.SID, acl *windows.ACL, prot, ai bool) error {
 	sd, err := windows.NewSecurityDescriptor()
 	if err != nil {
 		return err
+	}
+	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
+	if owner != nil {
+		if err := sd.SetOwner(owner, false); err != nil {
+			return err
+		}
+		info |= windows.OWNER_SECURITY_INFORMATION
 	}
 	if err := sd.SetDACL(acl, true, false); err != nil {
 		return err
@@ -197,7 +212,7 @@ func writeList(h windows.Handle, acl *windows.ACL, prot, ai bool) error {
 	if err := sd.SetControl(windows.SE_DACL_PROTECTED|windows.SE_DACL_AUTO_INHERITED|windows.SE_DACL_AUTO_INHERIT_REQ, bits); err != nil {
 		return err
 	}
-	return windows.SetKernelObjectSecurity(h, windows.DACL_SECURITY_INFORMATION, sd)
+	return windows.SetKernelObjectSecurity(h, info, sd)
 }
 
 // autoInherited reports whether sd's list is marked SE_DACL_AUTO_INHERITED.

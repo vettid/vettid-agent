@@ -311,14 +311,14 @@ func (f *Folder) Apply(a Accounts, write bool) (WalkResult, error) {
 		allow = append(allow, newACE(false, 0, ReadMask, or), newACE(false, oiciioFlags, ReadMask, or))
 	}
 	allow = append(allow, newACE(false, oiciioFlags, MemberMask, a.Member))
-	return f.rewrite(a, deny, allow, !write, Want(write), true)
+	return f.rewrite(a, deny, allow, !write, !write, Want(write), true)
 }
 
 // Remove takes the share's entries out of the folder's list, keeping
 // every other entry and its protection, reads it back, and carries it
 // down to everything inside, giving back what runners own (walk).
 func (f *Folder) Remove(a Accounts) (WalkResult, error) {
-	return f.rewrite(a, nil, nil, true, Found{}, false)
+	return f.rewrite(a, nil, nil, true, false, Found{}, false)
 }
 
 // rewrite writes the folder's list with the share's entries replaced by
@@ -331,7 +331,7 @@ func (f *Folder) Remove(a Accounts) (WalkResult, error) {
 // not), and an entry copied without the mark would stay as the new
 // item's own when the share changes (a read-only share's deny entries,
 // after a switch to --write). Otherwise the mark is kept as it was.
-func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack bool, want Found, markAI bool) (WalkResult, error) {
+func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack, readOnly bool, want Found, markAI bool) (WalkResult, error) {
 	var res WalkResult
 	err := withPrivileges(func(tok windows.Token) error {
 		sd, es, prot, err := f.list()
@@ -373,7 +373,7 @@ func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack bool, want F
 		if err != nil {
 			return fmt.Errorf("reading its access list: %w", err)
 		}
-		res, err = walk(f.h, top, a, giveBack, tok)
+		res, err = walk(f.h, top, a, giveBack, readOnly, tok)
 		return err
 	})
 	return res, err

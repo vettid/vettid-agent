@@ -5,6 +5,7 @@ package share
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -657,12 +658,21 @@ func makeFile(path string) error {
 // placeholder folder, say; here a third party's tag) stops the walk in
 // every mode: it is neither skipped as a link nor entered.
 func TestWalkSpecialFolder(t *testing.T) {
+	// A third party's tag, and one with the name-surrogate bit that anyone
+	// may choose: only a junction and a directory symlink count as links.
+	for _, tag := range []uint32{0x00000777, 0x20000777} {
+		walkSpecialFolder(t, tag)
+	}
+}
+
+func walkSpecialFolder(t *testing.T, tag uint32) {
 	a := testAccounts(t)
 	dir := filepath.Join(realTemp(t), "shared")
 	special := filepath.Join(dir, "cloud")
 	mkdirs(t, special)
-	setThirdPartyReparse(t, special) // Windows sets it only on an empty folder
+	setThirdPartyReparse(t, special, tag) // Windows sets it only on an empty folder
 	f := hold(t, dir)
+	defer f.Close()
 	for name, do := range map[string]func() (WalkResult, error){
 		"write":     func() (WalkResult, error) { return f.Apply(a, true) },
 		"read-only": func() (WalkResult, error) { return f.Apply(a, false) },
@@ -676,7 +686,7 @@ func TestWalkSpecialFolder(t *testing.T) {
 
 // setThirdPartyReparse gives the empty folder p a reparse
 // point with a tag that is neither Microsoft's nor a name surrogate.
-func setThirdPartyReparse(t *testing.T, p string) {
+func setThirdPartyReparse(t *testing.T, p string, tag uint32) {
 	t.Helper()
 	u, _ := windows.UTF16PtrFromString(p)
 	h, err := windows.CreateFile(u, windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
@@ -687,7 +697,6 @@ func setThirdPartyReparse(t *testing.T, p string) {
 	defer windows.CloseHandle(h)
 	// REPARSE_GUID_DATA_BUFFER: tag, data length, reserved, GUID, data.
 	buf := make([]byte, 24+4)
-	const tag = 0x00000777
 	binary.LittleEndian.PutUint32(buf, tag)
 	buf[4] = 4
 	copy(buf[8:24], []byte("vettid-test-tag!"))
@@ -695,6 +704,20 @@ func setThirdPartyReparse(t *testing.T, p string) {
 	if err := windows.DeviceIoControl(h, windows.FSCTL_SET_REPARSE_POINT, &buf[0], uint32(len(buf)), nil, 0, &n, nil); err != nil {
 		t.Fatalf("setting a reparse point: %v", err)
 	}
+	// Taken off again, so the temporary folder can be removed.
+	t.Cleanup(func() {
+		h, err := windows.CreateFile(u, windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			return
+		}
+		defer windows.CloseHandle(h)
+		del := make([]byte, 24) // REPARSE_GUID_DATA_BUFFER header, no data
+		copy(del, buf[:4])
+		copy(del[8:24], buf[8:24])
+		var n uint32
+		_ = windows.DeviceIoControl(h, windows.FSCTL_DELETE_REPARSE_POINT, &del[0], uint32(len(del)), nil, 0, &n, nil)
+	})
 }
 
 // A file inside held open by another program without sharing (a log, a
@@ -839,12 +862,30 @@ func heldFolderMadeALink(t *testing.T, symlink bool) {
 		writeFile(t, tx)
 		was := map[string]string{T: sddl(t, T), tx: sddl(t, tx)}
 		var swapErr error
+		byPath := ""
 		t.Cleanup(func() { walkHook = nil })
 		walkHook = func(rel string) {
-			if rel == `d\x.txt` {
-				if swapErr = os.Remove(filepath.Join(S, "d", "x.txt")); swapErr == nil {
-					swapErr = setLink(filepath.Join(S, "d"), T, symlink)
-				}
+			if rel != `d\x.txt` {
+				return
+			}
+			if swapErr = os.Remove(filepath.Join(S, "d", "x.txt")); swapErr == nil {
+				swapErr = setLink(filepath.Join(S, "d"), T, symlink)
+			}
+			if swapErr != nil {
+				return
+			}
+			// The control: the link works by path (followed), with d
+			// still held by the walk.
+			p, _ := windows.UTF16PtrFromString(filepath.Join(S, "d", "x.txt"))
+			h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+			if err != nil {
+				byPath = "not opened: " + err.Error()
+				return
+			}
+			byPath, err = finalPath(h)
+			windows.CloseHandle(h)
+			if err != nil {
+				byPath = "no final path: " + err.Error()
 			}
 		}
 		f := hold(t, S)
@@ -853,6 +894,9 @@ func heldFolderMadeALink(t *testing.T, symlink bool) {
 		f.Close()
 		if swapErr != nil {
 			t.Fatalf("making the held d a link: %v", swapErr)
+		}
+		if !strings.EqualFold(byPath, tx) {
+			t.Fatalf("write %v: by path, S\\d\\x.txt reached %q, not %s: the link is not a working one", write, byPath, tx)
 		}
 		if err == nil || !errors.Is(err, windows.STATUS_REPARSE_POINT_NOT_RESOLVED) {
 			t.Errorf("write %v: %v, want the walk stopped at d", write, err)
@@ -867,3 +911,170 @@ func heldFolderMadeALink(t *testing.T, symlink bool) {
 
 // A held folder made a junction in place: nothing outside is reached.
 func TestWalkHeldFolderMadeAJunction(t *testing.T) { heldFolderMadeALink(t, false) }
+
+// aclOf is path's list as stored, its bytes and protection, read through
+// a handle.
+func aclOf(t *testing.T, path string) string {
+	t.Helper()
+	sd := rawSD(t, path)
+	acl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prot, _ := protected(sd)
+	return fmt.Sprintf("%v %x", prot, aclBytes(acl))
+}
+
+// Read-only: an item inside with an allow entry of its own, a protected
+// file and a protected folder get the runners' deny entries first; an
+// item with nothing of its own gets none. --write takes them away, and a
+// removal leaves each list as it was before the share; a protected list
+// keeps its entries marked inherited throughout.
+func TestReadOnlyDeniesItemsWithTheirOwnEntries(t *testing.T) {
+	a := testAccounts(t)
+	me := a.Member.String()
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	// Marked auto-inherited first, so what is made in it inherits as
+	// inherited entries, not copies of its own.
+	sd, err := readSD(f.h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topACL, _, _ := sd.DACL()
+	if err := writeList(f.h, topACL, false, true); err != nil {
+		t.Fatal(err)
+	}
+	plain, own, prot, protDir := filepath.Join(dir, "plain.txt"), filepath.Join(dir, "own.txt"), filepath.Join(dir, "prot.txt"), filepath.Join(dir, "protdir")
+	for _, p := range []string{plain, own, prot} {
+		writeFile(t, p)
+	}
+	mkdirs(t, protDir)
+	addEntries(t, own, windows.EXPLICIT_ACCESS{AccessPermissions: 0x1301bf, AccessMode: windows.GRANT_ACCESS, Inheritance: windows.NO_INHERITANCE,
+		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeValue: windows.TrusteeValueFromSID(mustSID(t, "S-1-5-11"))}})
+	setList := func(p, s string) {
+		t.Helper()
+		d, err := windows.SecurityDescriptorFromString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acl, _, _ := d.DACL()
+		u, _ := windows.UTF16PtrFromString(p)
+		h, err := windows.CreateFile(u, windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(h)
+		if err := writeList(h, acl, true, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A protected list with an entry marked inherited (kept as it is).
+	setList(prot, "D:P(A;;FA;;;"+me+")(A;ID;FA;;;SY)")
+	setList(protDir, "D:P(A;OICI;FA;;;"+me+")")
+	before := map[string]string{}
+	for _, p := range []string{plain, own, prot, protDir} {
+		before[p] = aclOf(t, p)
+	}
+	denies := func(p string) (n int, first bool) {
+		es := entriesOf(t, p)
+		for i, e := range es {
+			if denyKind(e.typ) && !e.inherited() && a.runner(e.sid) && e.mask == DenyMask {
+				n++
+				if i < 2 {
+					first = true
+				}
+			}
+		}
+		return
+	}
+	if _, err := f.Apply(a, false); err != nil {
+		t.Fatalf("read-only: %v", err)
+	}
+	for _, p := range []string{own, prot, protDir} {
+		if n, first := denies(p); n != 2 || !first {
+			t.Errorf("read-only: %s has %d deny entries of its own (first %v): %s", filepath.Base(p), n, first, sddl(t, p))
+		}
+	}
+	if n, _ := denies(plain); n != 0 {
+		t.Errorf("read-only: plain.txt has deny entries of its own: %s", sddl(t, plain))
+	}
+	for _, e := range entriesOf(t, protDir) {
+		if denyKind(e.typ) && a.runner(e.sid) && e.flags != oiciFlags {
+			t.Errorf("the protected folder's deny entry is not inheritable: %s", sddl(t, protDir))
+		}
+	}
+	if s := sddl(t, prot); !strings.Contains(s, "(A;ID;FA;;;SY)") {
+		t.Errorf("read-only: the protected list lost its entry marked inherited: %s", s)
+	}
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatalf("--write: %v", err)
+	}
+	for _, p := range []string{plain, own, prot, protDir} {
+		if n, _ := denies(p); n != 0 {
+			t.Errorf("--write: %s still has deny entries of its own: %s", filepath.Base(p), sddl(t, p))
+		}
+	}
+	if _, err := f.Remove(a); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	for p, s := range before {
+		if got := aclOf(t, p); got != s {
+			t.Errorf("remove: %s's list is not as it was before the share: %s", filepath.Base(p), sddl(t, p))
+		}
+	}
+}
+
+// A name renamed after the listing (by the member's own programs, say)
+// is changed under its new name; one that keeps changing stops the walk.
+func TestWalkRenamedInTheWalk(t *testing.T) {
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatal(err)
+	}
+	z, y := filepath.Join(dir, "z.txt"), filepath.Join(dir, "y.txt")
+	writeFile(t, z)
+	// A runner's own entry, which every mode takes out.
+	addEntries(t, z, windows.EXPLICIT_ACCESS{AccessPermissions: WriteMask, AccessMode: windows.GRANT_ACCESS, Inheritance: windows.NO_INHERITANCE,
+		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeValue: windows.TrusteeValueFromSID(a.Runners[0])}})
+	renamed := false
+	t.Cleanup(func() { walkHook = nil })
+	walkHook = func(rel string) {
+		if rel == "z.txt" && !renamed {
+			if err := os.Rename(z, y); err != nil {
+				t.Errorf("renaming in the walk: %v", err)
+			}
+			renamed = true
+		}
+	}
+	if _, err := f.Apply(a, false); err != nil {
+		t.Fatalf("read-only: %v", err)
+	}
+	walkHook = nil
+	if !renamed {
+		t.Fatal("the test did not rename")
+	}
+	for _, e := range entriesOf(t, y) {
+		if !e.inherited() && a.runner(e.sid) && !denyKind(e.typ) {
+			t.Errorf("y.txt, renamed in the walk, keeps the runner's own entry: %s", sddl(t, y))
+		}
+	}
+	// Renamed back and forth on every listing: the walk stops.
+	walkHook = func(rel string) {
+		switch rel {
+		case "y.txt":
+			os.Rename(y, z)
+		case "z.txt":
+			os.Rename(z, y)
+		}
+	}
+	if _, err := f.Apply(a, true); err == nil || !strings.Contains(err.Error(), "keep changing") {
+		t.Errorf("names that keep changing: %v, want the walk stopped", err)
+	}
+}

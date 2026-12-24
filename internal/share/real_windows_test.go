@@ -414,3 +414,143 @@ func TestRealHeldFolderMadeASymlink(t *testing.T) {
 	}
 	heldFolderMadeALink(t, true)
 }
+
+// setProtected gives path the protected list s, as this process.
+func setProtected(t *testing.T, path, s string) {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, _ := sd.DACL()
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Read-only, with real runners: a file inside whose own entry gives
+// Authenticated Users modify, a protected file and a protected folder
+// that give everyone write are denied to the runners; --write lets them
+// write the file that inherits; a removal leaves each list as it was.
+func TestRealOwnEntriesDenied(t *testing.T) {
+	requireRunners(t)
+	a, toks := runners(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	sd, err := readSD(f.h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topACL, _, _ := sd.DACL()
+	if err := writeList(f.h, topACL, false, true); err != nil {
+		t.Fatal(err)
+	}
+	own, prot, protDir := filepath.Join(dir, "own.txt"), filepath.Join(dir, "prot.txt"), filepath.Join(dir, "protdir")
+	writeFile(t, own)
+	writeFile(t, prot)
+	mkdirs(t, protDir)
+	addEntries(t, own, windows.EXPLICIT_ACCESS{AccessPermissions: 0x1301bf, AccessMode: windows.GRANT_ACCESS, Inheritance: windows.NO_INHERITANCE,
+		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeValue: windows.TrusteeValueFromSID(mustSID(t, "S-1-5-11"))}})
+	setProtected(t, prot, "D:P(A;;FA;;;WD)")
+	setProtected(t, protDir, "D:P(A;OICI;FA;;;WD)")
+	inDir := filepath.Join(protDir, "in.txt")
+	writeFile(t, inDir)
+	before := map[string]string{}
+	for _, p := range []string{own, prot, protDir, inDir} {
+		before[p] = aclOf(t, p)
+	}
+	if _, err := f.Apply(a, false); err != nil {
+		t.Fatalf("read-only: %v", err)
+	}
+	for _, p := range []string{own, prot, inDir} {
+		for i, tok := range toks {
+			if err := openAs(t, tok, p, windows.FILE_WRITE_DATA, windows.OPEN_EXISTING); !denied(err) {
+				t.Errorf("read-only: runner %d writing %s: %v, want access denied (%s)", i+1, filepath.Base(p), err, sddl(t, p))
+			}
+		}
+	}
+	if err := openAs(t, toks[0], filepath.Join(protDir, "new.txt"), windows.GENERIC_WRITE, windows.CREATE_NEW); !denied(err) {
+		t.Errorf("read-only: runner 1 making a file in the protected folder: %v, want access denied", err)
+	}
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatalf("--write: %v", err)
+	}
+	if err := openAs(t, toks[0], own, windows.FILE_WRITE_DATA, windows.OPEN_EXISTING); err != nil {
+		t.Errorf("--write: runner 1 writing own.txt: %v (%s)", err, sddl(t, own))
+	}
+	if _, err := f.Remove(a); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	for p, s := range before {
+		if got := aclOf(t, p); got != s {
+			t.Errorf("remove: %s's list is not as it was before the share: %s", filepath.Base(p), sddl(t, p))
+		}
+	}
+}
+
+// The owner and the list are written in one call: a write that fails on
+// a runner-owned file with a protected "Everyone: Full" list leaves it as
+// it was, and the next command, read-only or a removal, gives it to the
+// member with only what it inherits.
+func TestRealOwnerAndListTogether(t *testing.T) {
+	requireRunners(t)
+	for _, then := range []string{"read-only", "remove"} {
+		a, toks := runners(t)
+		dir := filepath.Join(realTemp(t), "shared")
+		mkdirs(t, dir)
+		f := hold(t, dir)
+		if _, err := f.Apply(a, true); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "r.txt")
+		if err := as(t, toks[0], func() error {
+			if err := makeFile(p); err != nil {
+				return err
+			}
+			sd, _ := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+			acl, _, _ := sd.DACL()
+			return windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+		}); err != nil {
+			t.Fatalf("as runner 1: %v", err)
+		}
+		was := sddl(t, p)
+		saved := entryWrite
+		entryWrite = func(h windows.Handle, owner *windows.SID, acl *windows.ACL, prot, ai bool) error {
+			if owner != nil {
+				return windows.ERROR_ACCESS_DENIED // cut off at the owner's item
+			}
+			return saved(h, owner, acl, prot, ai)
+		}
+		_, err := f.Apply(a, false)
+		entryWrite = saved
+		if err == nil {
+			t.Fatalf("%s: the cut-off command succeeded", then)
+		}
+		if got := sddl(t, p); got != was {
+			t.Errorf("%s: a write that failed changed r.txt: %s", then, got)
+		}
+		if then == "read-only" {
+			_, err = f.Apply(a, false)
+		} else {
+			_, err = f.Remove(a)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", then, err)
+		}
+		if o := owner(t, p); !o.Equals(a.Member) {
+			t.Errorf("%s: r.txt's owner %s, want the member", then, o)
+		}
+		sd := rawSD(t, p)
+		if prot, _ := protected(sd); prot {
+			t.Errorf("%s: r.txt still protected: %s", then, sddl(t, p))
+		}
+		for _, e := range entriesOf(t, p) {
+			if !e.inherited() {
+				t.Errorf("%s: r.txt keeps an entry of its own for %s: %s", then, e.sid, sddl(t, p))
+			}
+		}
+		f.Close()
+	}
+}
