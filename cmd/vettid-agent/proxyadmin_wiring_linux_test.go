@@ -202,7 +202,7 @@ func TestProxyCheckTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	got := lr.proxyCheck(ctx)
-	if got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textAdminNotChecked {
+	if got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textCheckerTryAgain {
 		t.Fatalf("timed out: %+v", got)
 	}
 	lr.mu.Lock()
@@ -213,7 +213,7 @@ func TestProxyCheckTimeout(t *testing.T) {
 	}
 	cctx, ccancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(20 * time.Millisecond); ccancel() }()
-	if got := lr.proxyCheck(cctx); got == nil || got.Text == textAdminNotChecked || !strings.Contains(got.Text, "did not answer") {
+	if got := lr.proxyCheck(cctx); got == nil || got.Text == textCheckerTryAgain || !strings.Contains(got.Text, "did not answer") {
 		t.Errorf("cancelled: %+v", got)
 	}
 }
@@ -225,7 +225,7 @@ func TestProxyCheckTimeout(t *testing.T) {
 func TestProxyCheckTimeoutConnecting(t *testing.T) {
 	silent := proxyCheckRuns(nil)
 	silent.connect = func(context.Context, string) (*runhelper.Client, error) { return nil, runhelper.ErrNoAnswer }
-	if got := silent.proxyCheck(context.Background()); got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textAdminNotChecked {
+	if got := silent.proxyCheck(context.Background()); got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textCheckerTryAgain {
 		t.Fatalf("a helper that never spoke: %+v", got)
 	}
 	lr := proxyCheckRuns(nil)
@@ -235,7 +235,7 @@ func TestProxyCheckTimeoutConnecting(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if got := lr.proxyCheck(ctx); got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textAdminNotChecked {
+	if got := lr.proxyCheck(ctx); got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textCheckerTryAgain {
 		t.Fatalf("timed out connecting: %+v", got)
 	}
 }
@@ -258,6 +258,8 @@ func TestRefuseAfterOwnAnswerFirst(t *testing.T) {
 		{"the member, then a clear and a check not completed", member, []runhelper.Message{adminMsg(runhelper.AdminClear), adminMsg(runhelper.AdminNotChecked, "timeout")}, adminMember},
 		{"no reason", adminMsg(runhelper.AdminAdmin), []runhelper.Message{adminMsg(runhelper.AdminClear)}, adminMember},
 		{"a result not known", adminMsg("maybe"), nil, adminMember},
+		{"a result not known, a service reason", adminMsg("maybe", "svc_group"), nil, adminMember},
+		{"admin with no reason", adminMsg(runhelper.AdminAdmin), nil, adminMember},
 		{"the service's accounts, then the member", adminMsg(runhelper.AdminAdmin, "svc_group"), []runhelper.Message{adminMsg(runhelper.AdminAdmin, "group:docker")}, adminMember},
 		{"the service's accounts, then a check not completed", adminMsg(runhelper.AdminAdmin, "svc_group"), []runhelper.Message{adminMsg(runhelper.AdminClear), adminMsg(runhelper.AdminNotChecked, "timeout")}, adminService},
 	} {

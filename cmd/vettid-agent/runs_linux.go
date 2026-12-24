@@ -687,8 +687,8 @@ func (lr *linuxRuns) proxyCheck(ctx context.Context) *request.Error {
 		return &request.Error{Code: runhelper.CodeServiceAdmin, Text: ae.text}
 	case errors.As(err, &na) && na.timedOut, !isAdmin && errors.Is(err, context.DeadlineExceeded):
 		// Its time ran out waiting for the answer, or before the helper
-		// could be reached or asked.
-		return &request.Error{Code: request.ErrProxyNotOpened.Code, Text: textAdminNotChecked}
+		// could be reached or asked: try again (no minute's wait starts).
+		return &request.Error{Code: request.ErrProxyNotOpened.Code, Text: textCheckerTryAgain}
 	}
 	return &request.Error{Code: request.ErrProxyNotOpened.Code, Text: err.Error()}
 }
@@ -715,12 +715,13 @@ func (lr *linuxRuns) refuseAfter(m runhelper.Message, epoch uint64) error {
 		lr.mu.Unlock()
 		return errors.New(text)
 	}
-	// Its own answer is admin (or a result not known, read as one):
-	// refused, whatever else is in force, as its own answer says first. One
-	// naming the member, or giving no reason (the member's, fail closed),
-	// is member_is_admin (§11.3), whatever newer result came since.
+	// Its own answer is admin, or a result not known: refused, whatever
+	// else is in force, as its own answer says first. One naming the
+	// member, giving no reason, or with a result not known (the member's,
+	// fail closed) is member_is_admin (§11.3), whatever newer result came
+	// since.
 	_, member := adminParts(m)
-	if member || len(m.Reasons) == 0 {
+	if member || len(m.Reasons) == 0 || m.Result != runhelper.AdminAdmin {
 		return &adminErr{kind: adminMember, text: mcp.TextMemberIsAdmin}
 	}
 	// Only the service's accounts: service_account_admin, unless the member
