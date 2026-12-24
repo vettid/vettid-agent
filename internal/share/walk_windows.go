@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -68,10 +69,12 @@ var walkHook func(rel string)
 // walk (LinkedError). An entry whose list can't be read or written, or
 // holds an entry of a kind not known, stops the walk; so does a NULL list
 // on anything a runner does not own. Every list written is read back.
-func walk(h windows.Handle, top *windows.SECURITY_DESCRIPTOR, a Accounts, giveBack, readOnly bool, tok windows.Token) (WalkResult, error) {
+//
+// With until set, the walk stops with ErrOutOfTime once it has passed.
+func walk(h windows.Handle, top *windows.SECURITY_DESCRIPTOR, a Accounts, giveBack, readOnly bool, tok windows.Token, until time.Time) (WalkResult, error) {
 	var res WalkResult
 	budget := maxEntries
-	w := walker{a: a, giveBack: giveBack, readOnly: readOnly, tok: tok, budget: &budget, res: &res}
+	w := walker{a: a, giveBack: giveBack, readOnly: readOnly, tok: tok, budget: &budget, res: &res, until: until}
 	return res, w.under(h, top, "", 0)
 }
 
@@ -82,6 +85,7 @@ type walker struct {
 	tok      windows.Token
 	budget   *int
 	res      *WalkResult
+	until    time.Time
 }
 
 // under walks what is in the folder held as h, whose list is sd.
@@ -127,6 +131,9 @@ func (w *walker) pass(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel str
 		}
 		if walkHook != nil {
 			walkHook(path)
+		}
+		if !w.until.IsZero() && time.Now().After(w.until) {
+			return false, fmt.Errorf("%s: %w", show(rel), ErrOutOfTime)
 		}
 		// A folder, as listed, is opened as a folder only and with
 		// FILE_TRAVERSE: a handle with only the other rights takes no
@@ -422,15 +429,34 @@ func ntOpen(root windows.Handle, name string, rights, opts uint32) (windows.Hand
 	}
 	oa := windows.OBJECT_ATTRIBUTES{RootDirectory: root, ObjectName: n}
 	oa.Length = uint32(unsafe.Sizeof(oa))
-	opts |= windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT | windows.FILE_SYNCHRONOUS_IO_NONALERT
+	// FILE_COMPLETE_IF_OPLOCKED: an open that would break another
+	// handle's oplock never waits for its holder to let it go, which a
+	// program may never do; it is refused as busy (ErrOplocked).
+	opts |= windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT | windows.FILE_SYNCHRONOUS_IO_NONALERT | windows.FILE_COMPLETE_IF_OPLOCKED
 	var h windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
-	if err := windows.NtCreateFile(&h, rights, &oa, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, opts, 0, 0); err != nil {
-		return 0, err
+	err = windows.NtCreateFile(&h, rights, &oa, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, opts, 0, 0)
+	var st windows.NTStatus
+	switch {
+	case err == nil:
+		return h, nil
+	case errors.As(err, &st) && uint32(st) < 0x80000000:
+		// A success or information status: opened, but not as asked (an
+		// oplock being broken, STATUS_OPLOCK_BREAK_IN_PROGRESS).
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%w (status %#x)", ErrOplocked, uint32(st))
 	}
-	return h, nil
+	return 0, err
 }
+
+// Errors of an open or a walk that may pass: retried, they may succeed.
+var (
+	// ErrOplocked: another program holds an oplock on the item.
+	ErrOplocked = errors.New("another program has it open and holds an oplock on it")
+	// ErrOutOfTime: the walk's time ran out (a walk with a deadline).
+	ErrOutOfTime = errors.New("the time for this ran out before the folder was done")
+)
 
 // errTooMany: the walk found more entries than its budget.
 var errTooMany = fmt.Errorf("more than %d entries inside; share a folder further down, or move some out", maxEntries)
