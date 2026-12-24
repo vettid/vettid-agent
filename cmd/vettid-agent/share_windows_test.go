@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,9 @@ import (
 
 // dialHost makes the client's dial reach th's share op directly (no pipe,
 // no hello), and counts the dials.
+// lastShareServer is the service's end of the last share dialed.
+var lastShareServer net.Conn
+
 func dialHost(t *testing.T, th *testHost) *int {
 	t.Helper()
 	dials := new(int)
@@ -37,6 +41,7 @@ func dialHost(t *testing.T, th *testHost) *int {
 			t.Errorf("dialed for %q", cfg.Op)
 		}
 		server, client := net.Pipe()
+		lastShareServer = server
 		th.clients <- &hostConn{rw: server, op: channel.OpShare,
 			accept: func() error { return nil }, refuse: func(error) error { return server.Close() },
 			close: server.Close, setDeadline: server.SetDeadline}
@@ -348,5 +353,89 @@ func TestShareNotElevated(t *testing.T) {
 	}
 	if locked || *dials != 0 {
 		t.Errorf("locked %v, dials %d", locked, *dials)
+	}
+}
+
+// pausedShare starts a read-only share of a new folder whose walk pauses;
+// exit stands in for the process's end (the client goroutine that calls
+// it ends there).
+func pausedShare(t *testing.T, th *testHost) (inWalk chan struct{}, goOn chan struct{}, exited chan int, errOut *lockedBuffer, dir string) {
+	t.Helper()
+	dir = testFolder(t)
+	saved, savedExit := shareWriteStep, shareExit
+	t.Cleanup(func() { shareWriteStep, shareExit = saved, savedExit })
+	inWalk, goOn, exited = make(chan struct{}), make(chan struct{}), make(chan int, 1)
+	shareWriteStep = func(f *share.Folder, a share.Accounts, write, remove bool, out io.Writer) error {
+		close(inWalk)
+		<-goOn
+		return saved(f, a, write, remove, out)
+	}
+	shareExit = func(code int) {
+		exited <- code
+		runtime.Goexit()
+	}
+	errOut = &lockedBuffer{}
+	go func() {
+		var out bytes.Buffer
+		shareFolder("p", dir, false, false, &out, errOut)
+	}()
+	<-inWalk
+	return
+}
+
+// The service's end closes while the client walks: the client exits at
+// once, before its next write, and the record stays unfinished.
+func TestShareClientEndsWithItsService(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	_, goOn, exited, errOut, dir := pausedShare(t, th)
+	defer close(goOn)
+	lastShareServer.Close()
+	select {
+	case code := <-exited:
+		if code != 1 || !strings.Contains(errOut.String(), "stopped while this command was writing") {
+			t.Errorf("exit %d: %q", code, errOut.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client did not exit when its service's end closed")
+	}
+	waitRecord(t, th, dir, share.Pending)
+}
+
+// By its own timer, a minute before the service's wait ends, the client
+// exits before its next write.
+func TestShareClientTimer(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	saved := shareClientWait
+	t.Cleanup(func() { shareClientWait = saved })
+	shareClientWait = 100 * time.Millisecond
+	_, goOn, exited, errOut, dir := pausedShare(t, th)
+	defer close(goOn)
+	select {
+	case code := <-exited:
+		if code != 1 || !strings.Contains(errOut.String(), "ran too long") {
+			t.Errorf("exit %d: %q", code, errOut.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client's timer did not end it")
+	}
+	if rs := records(t, th); len(rs) != 1 || rs[0].State != share.Pending || !strings.EqualFold(rs[0].Folder, dir) {
+		t.Errorf("records: %+v", rs)
+	}
+}
+
+// waitRecord waits for dir's record to be in state.
+func waitRecord(t *testing.T, th *testHost, dir, state string) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); ; {
+		rs := records(t, th)
+		if len(rs) == 1 && rs[0].State == state && strings.EqualFold(rs[0].Folder, dir) {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("records: %+v, want %s %s", rs, dir, state)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -80,21 +83,56 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 	case plan == nil:
 		return code
 	}
-	// From here on the service has the share recorded as unfinished: every
-	// way out tells it whether the list was written.
+	// From here on the service has the share recorded as unfinished and
+	// holds runs: every way out tells it whether the list was written.
+	//
+	// The client writes only while the service holds runs. Once the plan
+	// is read, the service's end is read for good: if it ends before the
+	// client has sent its word (the service stopped or restarted), the
+	// client ends at once, and it ends by its own timer a minute before
+	// the service stops waiting for it, so a run let start again never
+	// meets a write still going (chosen; not in the spec). What is left
+	// is the moment between a service's end and this process's exit: a
+	// new service must start, reach the vault and log a runner on before
+	// a run can use the folder.
+	// state: 0 while writing; 1 once the word is being sent; 2 once the
+	// client is leaving without it. Only the first change counts.
+	var state atomic.Int32
+	leave := func(text string) {
+		if state.CompareAndSwap(0, 2) {
+			fmt.Fprintf(stderr, "vettid-agent share: %s\n", text)
+			shareExit(1)
+		}
+	}
+	type relayed struct {
+		rc  int
+		err error
+	}
+	answer := make(chan relayed, 1)
+	go func() {
+		rc, err := channel.Relay(conn, stdout)
+		leave(textShareServiceGone) // only before the word
+		answer <- relayed{rc, err}
+	}()
+	timer := time.AfterFunc(shareClientWait, func() { leave(textShareClientTimeout) })
+	defer timer.Stop()
 	finish := func(applied bool) int {
+		if !state.CompareAndSwap(0, 1) {
+			return 1 // leaving: its exit is under way
+		}
+		timer.Stop()
 		if err := channel.SendShareDone(conn, channel.ShareDone{Applied: applied}); err != nil {
 			fail(fmt.Sprintf("the connector service's channel failed: %v", err))
 			return 1
 		}
-		rc, err := channel.Relay(conn, stdout)
-		if err != nil {
-			return fail(err.Error())
+		r := <-answer
+		if r.err != nil {
+			return fail(r.err.Error())
 		}
-		if !applied && rc == 0 {
+		if !applied && r.rc == 0 {
 			return 1
 		}
-		return rc
+		return r.rc
 	}
 	a, err := share.ParseAccounts(plan.Runners, plan.Member)
 	if err == nil {
@@ -153,6 +191,19 @@ var (
 
 // shareHold is share.Hold; a variable for tests.
 var shareHold = share.Hold
+
+// Texts of a client that ends before it has sent its word.
+const (
+	textShareServiceGone   = "the connector service stopped while this command was writing, so it stopped too; the share stays unfinished. Run the command again once the service runs."
+	textShareClientTimeout = "this command ran too long, so it stopped before the connector service stops waiting for it; the share stays unfinished. Run the command again."
+)
+
+// shareExit ends the process; a test seam.
+var shareExit = os.Exit
+
+// shareClientWait is how long the client may write: a minute less than
+// the service waits for its word (shareWait); a test seam.
+var shareClientWait = shareWait - time.Minute
 
 // shareElevated says whether this process is elevated; a test seam.
 var shareElevated = func() bool { return windows.GetCurrentThreadEffectiveToken().IsElevated() }
