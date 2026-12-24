@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
@@ -71,6 +73,7 @@ func parse(e *entry, body json.RawMessage) (*Result, error) {
 					it.Programs[j].Env = []string{}
 				}
 			}
+			it.Folders = cleanFolders(it.Folders)
 		}
 		items := *b.Items
 		if items == nil {
@@ -171,4 +174,28 @@ func base64Bytes(raw json.RawMessage) ([]byte, bool) {
 		return nil, false
 	}
 	return out[:n], true
+}
+
+// cleanFolders keeps the folders whose path is a clean absolute path,
+// not a root (CwdProblem, as the vault requires them), the first of any
+// two with the same path, at most MaxFolders (chosen; not in the spec):
+// a folder left out is one a run can't use, never one it can.
+func cleanFolders(fs []CatalogFolder) []CatalogFolder {
+	if fs == nil {
+		return nil
+	}
+	out := []CatalogFolder{}
+	for _, f := range fs {
+		if len(out) == MaxFolders {
+			break
+		}
+		if CwdProblem(f.Path) != "" || f.Path == "/" || len(f.Path) == 3 && f.Path[1] == ':' {
+			continue
+		}
+		if slices.ContainsFunc(out, func(g CatalogFolder) bool { return strings.EqualFold(g.Path, f.Path) }) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }

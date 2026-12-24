@@ -1174,3 +1174,48 @@ func TestLockedVaultClockWrong(t *testing.T) {
 		t.Fatalf("final: %#v", err)
 	}
 }
+
+// TestCatalogFolders: an item's folders (VAULT-MESSAGING 0.93.0) are
+// passed on, write false when absent; a path that is not a clean
+// absolute path, a root, a repeat or a 17th is left out; an empty list
+// stays one, and none stays none.
+func TestCatalogFolders(t *testing.T) {
+	var next string
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(next), nil }, nil)
+	item := func(folders string) string {
+		return `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["run"]` + folders + `}]}`
+	}
+	get := func() CatalogItem {
+		t.Helper()
+		out, err := e.c.Catalog(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Result.Catalog[0]
+	}
+	next = item(`,"folders":[{"path":"C:\\m\\proj","write":true},{"path":"C:\\m\\docs"},{"path":"c:\\M\\PROJ"},` +
+		`{"path":"C:\\"},{"path":"/"},{"path":"C:\\m\\..\\x"},{"path":"proj"},{"path":"C:\\m\\x\\"}]`)
+	if it := get(); !slices.Equal(it.Folders, []CatalogFolder{{`C:\m\proj`, true}, {`C:\m\docs`, false}}) {
+		t.Errorf("folders %+v", it.Folders)
+	}
+	var many []string
+	for i := range 17 {
+		many = append(many, fmt.Sprintf(`{"path":"/m/f%d"}`, i))
+	}
+	next = item(`,"folders":[` + strings.Join(many, ",") + `]`)
+	if it := get(); len(it.Folders) != MaxFolders || it.Folders[15].Path != "/m/f15" {
+		t.Errorf("17 folders: %+v", it.Folders)
+	}
+	next = item(`,"folders":[]`)
+	if it := get(); it.Folders == nil || len(it.Folders) != 0 {
+		t.Errorf("an empty list: %+v", it.Folders)
+	} else if b, _ := json.Marshal(it); !bytes.Contains(b, []byte(`"folders":[]`)) {
+		t.Errorf("an empty list not shown: %s", b)
+	}
+	next = item(``)
+	if it := get(); it.Folders != nil {
+		t.Errorf("none: %+v", it.Folders)
+	} else if b, _ := json.Marshal(it); bytes.Contains(b, []byte(`"folders"`)) {
+		t.Errorf("none sent, some shown: %s", b)
+	}
+}

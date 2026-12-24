@@ -274,8 +274,20 @@ type CatalogItem struct {
 	Labels   []Label          `json:"labels"`
 	Ways     []string         `json:"ways,omitzero"`
 	Programs []CatalogProgram `json:"programs,omitempty"`
+	Folders  []CatalogFolder  `json:"folders,omitzero"`
 	Hosts    []string         `json:"hosts,omitempty"`
 }
+
+// CatalogFolder is one of an item's folders (VAULT-MESSAGING 0.93.0
+// §10.11 "Member folders for runs"): a folder a run of the item may use
+// as its cwd, and Write, whether the member allows changes there.
+type CatalogFolder struct {
+	Path  string `json:"path"`
+	Write bool   `json:"write"`
+}
+
+// MaxFolders is the most folders an item has (§10.11).
+const MaxFolders = 16
 
 // CatalogProgram is a program an item may be run with: its name or
 // path as the member allowed it, the pinned path when there is a pin,
