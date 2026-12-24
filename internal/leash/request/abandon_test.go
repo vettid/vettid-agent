@@ -194,17 +194,23 @@ func TestHandedRequestStillSentAgain(t *testing.T) {
 }
 
 // TestAbandonedIsNotSilence: a request abandoned while the vault is
-// silent does not make the session suspect: it did not wait out its
-// copies (OnUnanswered is not called).
+// silent, after a first copy the vault was given went unanswered, does
+// not make the session suspect: it did not wait out its copies
+// (OnUnanswered is not called).
 func TestAbandonedIsNotSilence(t *testing.T) {
-	e, u := silentEnv(t, func(o *Options) { o.Wait = 5 * time.Second; o.Attempt = 100 * time.Millisecond })
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	const attempt = 100 * time.Millisecond
+	e, u := silentEnv(t, func(o *Options) { o.Wait = 5 * time.Second; o.Attempt = attempt })
+	// Abandoned during the second copy's wait.
+	ctx, cancel := context.WithTimeout(context.Background(), attempt+attempt/2)
 	defer cancel()
 	if _, err := e.c.Get(ctx, itemID, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Get: %v", err)
 	}
 	eventually(t, "the drop", func() bool { return entries(e.c) == 0 })
-	time.Sleep(4 * 100 * time.Millisecond) // past every copy's deadline
+	if n := len(e.conn.copies()); n != 2 {
+		t.Fatalf("%d copies sent before the abandon; want 2", n)
+	}
+	time.Sleep(4 * attempt) // past every copy's deadline
 	if n := u.count(); n != 0 {
 		t.Fatalf("OnUnanswered called %d times for an abandoned request", n)
 	}
