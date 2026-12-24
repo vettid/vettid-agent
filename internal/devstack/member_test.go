@@ -37,17 +37,20 @@ var fixtureValues = []string{askValue, autoValue, hmacKey, critValue, proxyValue
 	testPassword, testPIN, testPassphrase}
 
 // fixtureForms are fixtureValues' forms (internal/redact's).
-var fixtureForms = func() redact.Set {
+var fixtureForms = formsOf(fixtureValues)
+
+// formsOf is the forms of values, in one set.
+func formsOf(values []string) redact.Set {
 	var sets []redact.Set
-	for _, v := range fixtureValues {
+	for _, v := range values {
 		sets = append(sets, redact.NewSet([]byte(v)))
 	}
 	return redact.Merge(sets...)
-}()
+}
 
-// maskedAny is masked for a value printed with %v, such as an MCP
-// result.
-func maskedAny(v any) string { return masked([]byte(fmt.Sprint(v))) }
+// maskedAny is v as the report helpers print it (safeArg): an MCP
+// result as JSON, with each string and number masked.
+func maskedAny(v any) string { return fmt.Sprint(safeArg(v)) }
 
 // masked returns b for a failure message, or only its length if it holds
 // a form of a fixture value.
