@@ -716,3 +716,20 @@ func TestRunStatusApart(t *testing.T) {
 		}
 	}
 }
+
+// TestCwdProblem: a cwd is a clean absolute path (AGENT-PLAN §4.9 "The
+// directory"); the root itself is one.
+func TestCwdProblem(t *testing.T) {
+	for _, p := range []string{`C:\`, `C:\m\proj`, `c:/m/proj`, `/`, `/home/m/proj`, `C:\m\proj.d\a b`, `C:\m\...x`} {
+		if what := CwdProblem(p); what != "" {
+			t.Errorf("%q: %s", p, what)
+		}
+	}
+	for _, p := range []string{"", `proj`, `C:`, `C:proj`, `C:\m\`, `/home/`, `C:\m\\p`, `//srv/s`, `\\srv\s`,
+		`C:\m\.`, `C:\m\..\p`, `/a/./b`, `C:\m\p:x`, `C:\m\p` + "\x07", `C:\m\p` + "\u200e", `C:\m\p` + "\u2029",
+		`C:\` + strings.Repeat("c", MaxPath)} {
+		if CwdProblem(p) == "" {
+			t.Errorf("%q passed", p)
+		}
+	}
+}

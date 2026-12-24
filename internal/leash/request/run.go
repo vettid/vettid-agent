@@ -93,7 +93,7 @@ func (r *RunRequest) check() *Error {
 		return badInput("the program " + what)
 	}
 	if r.Cwd != "" {
-		if what := pathProblem(r.Cwd, true); what != "" {
+		if what := CwdProblem(r.Cwd); what != "" {
 			return badInput("cwd " + what)
 		}
 	}
@@ -183,6 +183,34 @@ func pathProblem(p string, root bool) string {
 		return "is not an absolute path"
 	case len(p) > n && sep(p[n]):
 		return "is not an absolute path"
+	}
+	return ""
+}
+
+// CwdProblem checks a run's cwd (AGENT-PLAN §4.9 "The directory"):
+// pathProblem's checks, and a clean path: no trailing separator but the
+// root's, no empty, "." or ".." element, and no ":" in an element after
+// the root. It returns what is wrong, or "".
+func CwdProblem(p string) string {
+	if what := pathProblem(p, true); what != "" {
+		return what
+	}
+	n := 1
+	if p[0] != '/' {
+		n = 3
+	}
+	if len(p) == n {
+		return ""
+	}
+	for _, el := range strings.Split(strings.ReplaceAll(p[n:], `\`, "/"), "/") {
+		switch {
+		case el == "":
+			return "is not a clean path (an empty element, or a separator at its end)"
+		case el == "." || el == "..":
+			return "is not a clean path (a . or .. element)"
+		case strings.Contains(el, ":"):
+			return "holds a : after its root"
+		}
 	}
 	return ""
 }
