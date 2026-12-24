@@ -715,17 +715,21 @@ func (lr *linuxRuns) refuseAfter(m runhelper.Message, epoch uint64) error {
 		lr.mu.Unlock()
 		return errors.New(text)
 	}
-	// Its own answer is admin: refused, whatever else is in force.
-	if err := lr.gate(); err != nil {
+	// Its own answer is admin (or a result not known, read as one):
+	// refused, whatever else is in force, as its own answer says first. One
+	// naming the member, or giving no reason (the member's, fail closed),
+	// is member_is_admin (§11.3), whatever newer result came since.
+	_, member := adminParts(m)
+	if member || len(m.Reasons) == 0 {
+		return &adminErr{kind: adminMember, text: mcp.TextMemberIsAdmin}
+	}
+	// Only the service's accounts: service_account_admin, unless the member
+	// is found an administrator by now.
+	var ae *adminErr
+	if err := lr.gate(); errors.As(err, &ae) && ae.kind == adminMember {
 		return err
 	}
-	// A newer clear lifted what it set before this decision: refused all
-	// the same, as its own answer says (the member's, or only the
-	// service's accounts').
-	if _, member := adminParts(m); !member {
-		return &adminErr{kind: adminService, text: textServiceAdmin}
-	}
-	return &adminErr{kind: adminMember, text: mcp.TextMemberIsAdmin}
+	return &adminErr{kind: adminService, text: textServiceAdmin}
 }
 
 // Texts of the helper's slot and error codes (NEW; chosen; not in the

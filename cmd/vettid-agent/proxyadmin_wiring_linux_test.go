@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,11 @@ func TestLinuxProxiesAskTheCheck(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := newPxFixture(t)
 			lr := proxyCheckRuns(c.ans)
+			// Count the `check`s sent: the opening must ask the helper, not
+			// merely refuse.
+			var sent atomic.Int32
+			start := lr.startCheck
+			lr.startCheck = func(cl *runhelper.Client) (checkConv, error) { sent.Add(1); return start(cl) }
 			// The session's env as a Windows host would mark it: the
 			// Linux factory must not keep that mark.
 			env := f.env.env()
@@ -47,6 +53,9 @@ func TestLinuxProxiesAskTheCheck(t *testing.T) {
 			v := newPxValue(f.now.Add(time.Minute))
 			f.asker.answer = func(int) (*request.Outcome, error) { return &request.Outcome{Result: v.res, RequestID: "now1"}, nil }
 			_, err := f.call(mcp.ProxyCall{})
+			if n := sent.Load(); n != 1 {
+				t.Errorf("%d checks sent to the helper for one opening, want 1", n)
+			}
 			if c.code == "" {
 				if err != nil || len(f.opened) != 1 {
 					t.Errorf("clear: %v, opened %d", err, len(f.opened))
@@ -210,8 +219,15 @@ func TestProxyCheckTimeout(t *testing.T) {
 }
 
 // TestProxyCheckTimeoutConnecting: the call's budget running out while the
-// helper is still being reached says to try again too, not a Go error.
+// helper is still being reached says to try again too, not a Go error:
+// whether the connect gives the context's error, or the real client's for a
+// helper that never spoke (runhelper.ErrNoAnswer, which reads as before).
 func TestProxyCheckTimeoutConnecting(t *testing.T) {
+	silent := proxyCheckRuns(nil)
+	silent.connect = func(context.Context, string) (*runhelper.Client, error) { return nil, runhelper.ErrNoAnswer }
+	if got := silent.proxyCheck(context.Background()); got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textAdminNotChecked {
+		t.Fatalf("a helper that never spoke: %+v", got)
+	}
 	lr := proxyCheckRuns(nil)
 	lr.connect = func(ctx context.Context, _ string) (*runhelper.Client, error) {
 		<-ctx.Done()
@@ -221,5 +237,40 @@ func TestProxyCheckTimeoutConnecting(t *testing.T) {
 	defer cancel()
 	if got := lr.proxyCheck(ctx); got == nil || got.Code != request.ErrProxyNotOpened.Code || got.Text != textAdminNotChecked {
 		t.Fatalf("timed out connecting: %+v", got)
+	}
+}
+
+// TestRefuseAfterOwnAnswerFirst: an admin answer refuses as its own reasons
+// say, whatever newer result landed before the decision: one naming the
+// member is member_is_admin over a newer service-only admin, and over a
+// newer clear then a check not completed; one with no reason, or with a
+// result not known, is the member's; a service-only answer is
+// member_is_admin only once the member is found an administrator.
+func TestRefuseAfterOwnAnswerFirst(t *testing.T) {
+	member := adminMsg(runhelper.AdminAdmin, "group:docker")
+	for _, c := range []struct {
+		name  string
+		own   runhelper.Message
+		newer []runhelper.Message
+		want  adminKind
+	}{
+		{"the member, then a service-only admin", member, []runhelper.Message{adminMsg(runhelper.AdminAdmin, "svc_group")}, adminMember},
+		{"the member, then a clear and a check not completed", member, []runhelper.Message{adminMsg(runhelper.AdminClear), adminMsg(runhelper.AdminNotChecked, "timeout")}, adminMember},
+		{"no reason", adminMsg(runhelper.AdminAdmin), []runhelper.Message{adminMsg(runhelper.AdminClear)}, adminMember},
+		{"a result not known", adminMsg("maybe"), nil, adminMember},
+		{"the service's accounts, then the member", adminMsg(runhelper.AdminAdmin, "svc_group"), []runhelper.Message{adminMsg(runhelper.AdminAdmin, "group:docker")}, adminMember},
+		{"the service's accounts, then a check not completed", adminMsg(runhelper.AdminAdmin, "svc_group"), []runhelper.Message{adminMsg(runhelper.AdminClear), adminMsg(runhelper.AdminNotChecked, "timeout")}, adminService},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lr := newAdminRuns()
+			lr.applyAdminFrom(c.own, 1)
+			for _, n := range c.newer {
+				lr.applyAdminFrom(n, 1)
+			}
+			var ae *adminErr
+			if err := lr.refuseAfter(c.own, 1); !errors.As(err, &ae) || ae.kind != c.want {
+				t.Errorf("refuseAfter: %v, want kind %d", err, c.want)
+			}
+		})
 	}
 }

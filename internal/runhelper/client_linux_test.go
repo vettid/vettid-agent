@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
@@ -143,7 +142,8 @@ func TestConnectToUsesTheWholeConnectBound(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	_, err := ConnectTo(parent, "/x", 1)
-	if err == nil || !strings.Contains(err.Error(), "did not answer") && !errors.Is(err, context.DeadlineExceeded) {
+	// Its time ran out: ErrNoAnswer, with its text, and a DeadlineExceeded.
+	if !errors.Is(err, ErrNoAnswer) || !errors.Is(err, context.DeadlineExceeded) || err.Error() != "the run helper did not answer" {
 		t.Fatalf("a helper that never speaks: %v", err)
 	}
 	if time.Since(start) > 3*time.Second {
