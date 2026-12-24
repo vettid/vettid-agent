@@ -620,8 +620,12 @@ func TestProxyLinkVoids(t *testing.T) {
 		{"no change", nil, func(*testing.T, *pairtest.Vault, *proxyHost, *toolProxies) {}, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			// The call returns pending only if the vault's approval.waiting
+			// came within the wait (else "your vault did not answer"), and
+			// the wait always runs its length: 2 s, as the other tests
+			// here, so a loaded machine still gets it in time.
 			old := mcpRequestOptions
-			mcpRequestOptions = func(o *request.Options) { o.Wait = 300 * time.Millisecond }
+			mcpRequestOptions = func(o *request.Options) { o.Wait = 2 * time.Second }
 			t.Cleanup(func() { mcpRequestOptions = old })
 			v := newVault(t)
 			ids := make(chan string, 4)
