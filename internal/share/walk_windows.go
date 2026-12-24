@@ -85,12 +85,12 @@ func (w *walker) under(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel st
 	if err != nil {
 		return fmt.Errorf("%s: opening it to list it: %w", show(rel), err)
 	}
-	names, err := listNames(l, w.budget)
+	names, dirs, err := listNames(l, w.budget)
 	windows.CloseHandle(l)
 	if err != nil {
 		return fmt.Errorf("%s: %w", show(rel), err)
 	}
-	for _, name := range names {
+	for k, name := range names {
 		path := name
 		if rel != "" {
 			path = rel + `\` + name
@@ -98,10 +98,21 @@ func (w *walker) under(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel st
 		if walkHook != nil {
 			walkHook(path)
 		}
-		// FILE_TRAVERSE: a handle with only these other rights takes no
+		// A folder, as listed, is opened as a folder only and with
+		// FILE_TRAVERSE: a handle with only the other rights takes no
 		// part in sharing checks, so without it the folder could still
-		// be renamed while it is held (measured).
-		c, err := ntOpen(h, name, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE|fileTraverse, 0)
+		// be renamed while it is held (measured). Anything else is opened
+		// as a non-folder only and without it (on a file it is
+		// FILE_EXECUTE, which would make the open fail against a handle
+		// that doesn't share read): a file is never entered, so it need
+		// not be held. Swapped between the listing and the open, the
+		// open fails, and the walk stops.
+		rights := uint32(windows.READ_CONTROL | windows.WRITE_DAC | windows.WRITE_OWNER | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+		opts := uint32(windows.FILE_NON_DIRECTORY_FILE)
+		if dirs[k] {
+			rights, opts = rights|fileTraverse, windows.FILE_DIRECTORY_FILE
+		}
+		c, err := ntOpen(h, name, rights, opts)
 		if errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) {
 			continue // gone since the listing
 		}
@@ -345,30 +356,34 @@ func ntOpen(root windows.Handle, name string, rights, opts uint32) (windows.Hand
 var errTooMany = fmt.Errorf("more than %d entries inside; share a folder further down, or move some out", maxEntries)
 
 // listNames reads the names in the folder h (opened with
-// FILE_LIST_DIRECTORY), but "." and "..", one taken from budget for each.
-func listNames(h windows.Handle, budget *int) ([]string, error) {
+// FILE_LIST_DIRECTORY), but "." and "..", one taken from budget for each,
+// and whether each is a folder.
+func listNames(h windows.Handle, budget *int) ([]string, []bool, error) {
 	var names []string
+	var dirs []bool
 	buf := make([]uint64, 8192) // 64 KiB, 8-byte aligned
 	b := unsafe.Slice((*byte)(unsafe.Pointer(&buf[0])), 8*len(buf))
 	for class := uint32(windows.FileFullDirectoryRestartInfo); ; class = windows.FileFullDirectoryInfo {
 		err := windows.GetFileInformationByHandleEx(h, class, &b[0], uint32(len(b)))
 		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-			return names, nil
+			return names, dirs, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("listing it: %w", err)
+			return nil, nil, fmt.Errorf("listing it: %w", err)
 		}
 		for off := 0; ; {
-			// FILE_FULL_DIR_INFO: NextEntryOffset (0), FileNameLength
-			// (60), FileName (68).
+			// FILE_FULL_DIR_INFO: NextEntryOffset (0), FileAttributes
+			// (56), FileNameLength (60), FileName (68).
 			next := *(*uint32)(unsafe.Pointer(&b[off]))
+			attrs := *(*uint32)(unsafe.Pointer(&b[off+56]))
 			n := *(*uint32)(unsafe.Pointer(&b[off+60]))
 			name := windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&b[off+68])), n/2))
 			if name != "." && name != ".." {
 				if *budget--; *budget < 0 {
-					return nil, errTooMany
+					return nil, nil, errTooMany
 				}
 				names = append(names, name)
+				dirs = append(dirs, attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0)
 			}
 			if next == 0 {
 				break

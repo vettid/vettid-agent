@@ -42,14 +42,21 @@ func dialHost(t *testing.T, th *testHost) *int {
 	t.Cleanup(func() {
 		stubReadPipe, stubDial, stubStartService, stubServiceRefusal = oldRead, oldDial, oldStart, oldRefusal
 	})
-	// This computer's run accounts are the plan's, and its member a user.
-	oldRunner, oldType := planRunnerSID, planSIDType
+	// This computer's run accounts and the pairing's member are the
+	// plan's (or, where a test changes the plan's member, that one).
+	oldRunner, oldMember := planRunnerSID, planMember
 	planRunnerSID = func(_ string, slot int) (*windows.SID, bool, error) {
 		s, err := windows.StringToSid(testSharePlan.Runners[slot-1])
 		return s, err == nil, err
 	}
-	planSIDType = func(*windows.SID) (uint32, error) { return windows.SidTypeUser, nil }
-	t.Cleanup(func() { planRunnerSID, planSIDType = oldRunner, oldType })
+	planMember = func(string) (string, error) {
+		p, err := th.h.ShareAccounts()
+		if p.Member == "S-1-5-32-544" { // the forged plan's
+			return testSharePlan.Member, err
+		}
+		return p.Member, err
+	}
+	t.Cleanup(func() { planRunnerSID, planMember = oldRunner, oldMember })
 	return dials
 }
 
@@ -201,7 +208,7 @@ func TestShareForgedPlan(t *testing.T) {
 	for name, plan := range map[string]channel.SharePlan{
 		"Everyone and Authenticated Users": {Runners: []string{"S-1-1-0", "S-1-5-11"}, Member: testSharePlan.Member},
 		"runners swapped":                  {Runners: []string{testSharePlan.Runners[1], testSharePlan.Runners[0]}, Member: testSharePlan.Member},
-		"a group as the member":            {Runners: testSharePlan.Runners, Member: "S-1-5-32-544"},
+		"another member":                   {Runners: testSharePlan.Runners, Member: "S-1-5-32-544"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			th := shareHost(t)
