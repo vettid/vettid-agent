@@ -103,9 +103,14 @@ type proxyEnv struct {
 	// result): nil only if the check came back clear. It is the first of
 	// the checks before opening, under the same budget. Nil where the
 	// service checks the member only when its channel admits it
-	// (Windows: a member found an administrator then ends the MCP
-	// sessions, and their proxies with them).
+	// (AdminAtAdmission).
 	CheckAdmin func(ctx context.Context) *request.Error
+	// AdminAtAdmission says that the service checks the member when its
+	// channel admits it, and that a member found an administrator ends
+	// the MCP sessions and their proxies with them (Windows), so no
+	// check is made at each opening. With neither it nor CheckAdmin, no
+	// proxy opens (fail closed).
+	AdminAtAdmission bool
 }
 
 // toolProxies is the service's mcp.Proxies for one MCP session.
@@ -574,14 +579,26 @@ func (t *toolProxies) checksBeforeOpen(ctx context.Context, deadline time.Time) 
 		case <-sctx.Done():
 		}
 	}()
-	if t.env.CheckAdmin != nil {
+	switch {
+	case t.env.CheckAdmin != nil:
 		aerr := t.env.CheckAdmin(sctx)
+		// A member found an administrator is said even when the holder
+		// shut meanwhile: finding it ends the member's MCP sessions, and
+		// with them this holder (AGENT-LINUX-RUNTIME §11.3: every tool
+		// answers member_is_admin).
+		if aerr != nil && aerr.Code == mcp.CodeMemberIsAdmin {
+			return aerr
+		}
 		if chanClosed(t.stop) {
 			return request.ErrStopped
 		}
 		if refuse := t.adminRefusal(ctx, aerr); refuse != nil {
 			return refuse
 		}
+	case !t.env.AdminAtAdmission:
+		// No administrator check at all: a wiring fault, never opened.
+		t.log.Error("proxy not opened: the service makes no administrator check for it")
+		return request.ErrProxyNotOpened
 	}
 	lerr := t.env.ListNow(sctx)
 	if chanClosed(t.stop) {

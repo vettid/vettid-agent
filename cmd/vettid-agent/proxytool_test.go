@@ -85,7 +85,10 @@ func newPxEnv(end time.Time) *pxEnv {
 
 func (e *pxEnv) env() proxyEnv {
 	return proxyEnv{
-		Access: func() pairing.Access { e.mu.Lock(); defer e.mu.Unlock(); return e.acc },
+		// The member checked at admission, as on Windows; the Linux
+		// check is set by its tests.
+		AdminAtAdmission: true,
+		Access:           func() pairing.Access { e.mu.Lock(); defer e.mu.Unlock(); return e.acc },
 		Held: func() bool {
 			e.mu.Lock()
 			defer e.mu.Unlock()
@@ -1298,6 +1301,7 @@ func TestProxySuspensionScoped(t *testing.T) {
 func TestProxyLinkStateRace(t *testing.T) {
 	for range 200 {
 		l := &sessionLink{s: session{Proxies: func(env proxyEnv, _ *request.Client, log *slog.Logger) *toolProxies {
+			env.AdminAtAdmission = true // as the Windows service's
 			return newToolProxies(env, &pxAsker{answer: pxPendingAnswer}, log)
 		}}}
 		var wg sync.WaitGroup
@@ -1514,6 +1518,7 @@ func TestProxyEndedCallDuringClose(t *testing.T) {
 // the link's lock, so a later one waits for it.
 func TestProxyStatusOrdered(t *testing.T) {
 	l := &sessionLink{s: session{Proxies: func(env proxyEnv, _ *request.Client, log *slog.Logger) *toolProxies {
+		env.AdminAtAdmission = true // as the Windows service's
 		return newToolProxies(env, &pxAsker{answer: pxPendingAnswer}, log)
 	}}}
 	px := l.startProxies(slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -1567,6 +1572,7 @@ func TestProxyEndedCallStatusRefused(t *testing.T) {
 func TestProxyLinkStateInWindow(t *testing.T) {
 	made := make(chan *toolProxies, 1)
 	l := &sessionLink{ownerCheck: "ok", s: session{Proxies: func(env proxyEnv, _ *request.Client, log *slog.Logger) *toolProxies {
+		env.AdminAtAdmission = true // as the Windows service's
 		px := newToolProxies(env, &pxAsker{answer: pxPendingAnswer}, log)
 		px.mu.Lock() // startProxies stops in its OnStatus("ok")
 		made <- px
