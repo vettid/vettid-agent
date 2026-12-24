@@ -36,7 +36,7 @@ import (
 type Op string
 
 // The operations. Tools (OpMCP) are for the member only; OpPair,
-// OpForget, OpLive and OpRunners for an elevated administrator only;
+// OpForget, OpShare, OpLive and OpRunners for an elevated administrator only;
 // OpStatus for either (Admit).
 const (
 	OpMCP    Op = "mcp"
@@ -50,11 +50,16 @@ const (
 	// OpRunners carries the pairing's runner passwords to the service,
 	// which keeps them under its own DPAPI (AGENT-PLAN A3.10c).
 	OpRunners Op = "runners"
+	// OpShare gives the pairing's runner accounts access to a folder the
+	// administrator names, or takes it back (AGENT-PLAN A5.5a): the service
+	// records the share and hands out the runners' SIDs, and the elevated
+	// client writes the folder's access list.
+	OpShare Op = "share"
 )
 
 func (o Op) valid() bool {
 	switch o {
-	case OpMCP, OpStatus, OpPair, OpForget, OpLive, OpRunners:
+	case OpMCP, OpStatus, OpPair, OpForget, OpLive, OpRunners, OpShare:
 		return true
 	}
 	return testOps[o]
@@ -95,9 +100,9 @@ type Identity struct {
 // the member is an administrator (ErrMemberIsAdmin: the connector's own
 // account protects its keys only from a standard account; owner decision
 // a, GC #15862); the member for status; an elevated administrator for
-// pair, forget, the live query and status, never for tools unless they
+// pair, forget, share, the live query and status, never for tools unless they
 // are the member too (AGENT-PLAN §6 A3.10a, the lead's call). pair,
-// forget and the live query from the member's normal process are refused
+// forget, share and the live query from the member's normal process are refused
 // whatever the client says.
 func Admit(op Op, id Identity) error {
 	switch op {
@@ -112,7 +117,7 @@ func Admit(op Op, id Identity) error {
 		if id.Member || id.ElevatedAdmin {
 			return nil
 		}
-	case OpPair, OpForget: // and share, when it comes (A5.5a)
+	case OpPair, OpForget, OpShare:
 		// An elevated client is judged by its token's integrity, which
 		// means nothing when User Account Control is off or the member is
 		// the built-in Administrator: the member's own programs then run
@@ -126,7 +131,9 @@ func Admit(op Op, id Identity) error {
 		// elevate through a known User Account Control bypass, without a
 		// prompt. It may still forget the pairing, elevated (owner decision
 		// a, GC #27295; AGENT-PLAN 0.1.31, A5.5).
-		if op == OpPair && id.Member && id.HoldsAdmins {
+		// share is refused to such a member too (chosen; not in the spec):
+		// its runs are refused, so a share would serve nothing.
+		if (op == OpPair || op == OpShare) && id.Member && id.HoldsAdmins {
 			return ErrMemberIsAdmin
 		}
 		if id.ElevatedAdmin {
@@ -156,7 +163,7 @@ const (
 
 // Errors a client or server sees.
 var (
-	// ErrElevationUnproven: pair or forget from an elevated administrator,
+	// ErrElevationUnproven: pair, forget or share from an elevated administrator,
 	// refused because User Account Control is off or the member is the
 	// built-in Administrator, so being elevated proves nothing. The client
 	// learns only not_allowed.

@@ -1301,7 +1301,47 @@ const lockSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)"
 // The release closes the lock and the folder; with remove, it also
 // removes the folder if the lock made it and it is empty.
 func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
-	lockPath := filepath.Join(dir, "install.lock")
+	return lockAt(dir, "install.lock", create, lockWait, func(lockPath string) error {
+		return fmt.Errorf("the install lock %s stayed there for %v: another install holds it, or, if none is running, it was left (an administrator may remove it)", lockPath, lockWait)
+	})
+}
+
+// ErrShareLocked: another share command holds the computer's share lock.
+var ErrShareLocked = errors.New("another share command is running on this computer (for this pairing or another); wait for it to end, then run this one again")
+
+// ShareLock takes the computer's share lock, at once or not at all
+// (ErrShareLocked): the file share.lock in %ProgramData%\VettID, made as
+// the install lock is (Administrators and SYSTEM only, never through a
+// link, in the shared folder checked and held), so one share command
+// runs at a time on the computer, for every pairing, and the member's
+// agent can't take it first. Windows removes it when the command ends,
+// however it ends (chosen; not in the spec).
+func ShareLock() (func() error, error) {
+	pd, err := knownFolder(windows.FOLDERID_ProgramData)
+	if err != nil {
+		return nil, fmt.Errorf("the ProgramData folder: %w", err)
+	}
+	return shareLockAt(filepath.Join(pd, "VettID"))
+}
+
+func shareLockAt(dir string) (func() error, error) {
+	unlock, err := lockAt(dir, "share.lock", false, 0, func(lockPath string) error {
+		return fmt.Errorf("%w (%s is there; if no share command is running, it was left, by a power loss say, and an administrator may delete it)", ErrShareLocked, lockPath)
+	})
+	if errors.Is(err, errNoSharedFolder) {
+		return nil, fmt.Errorf("%s is not there, so no pairing is installed", dir)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return unlock(false) }, nil
+}
+
+// lockAt takes the lock file name in dir, made new and removed when it is
+// closed, as realInstallLock describes, waiting up to wait for one that is
+// held; taken says what a lock still held after the wait is.
+func lockAt(dir, name string, create bool, wait time.Duration, taken func(lockPath string) error) (func(remove bool) error, error) {
+	lockPath := filepath.Join(dir, name)
 	lp, err := windows.UTF16PtrFromString(lockPath)
 	if err != nil {
 		return nil, err
@@ -1311,7 +1351,7 @@ func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
 		return nil, err
 	}
 	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
-	deadline := time.Now().Add(lockWait)
+	deadline := time.Now().Add(wait)
 	for {
 		made := false
 		if create {
@@ -1341,7 +1381,7 @@ func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
 			if ierr := windows.GetFileInformationByHandle(h, &info); ierr != nil || info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
 				windows.CloseHandle(h)
 				windows.CloseHandle(hold)
-				return nil, fmt.Errorf("the install lock %s is a link or not a file", lockPath)
+				return nil, fmt.Errorf("the lock %s is a link or not a file", lockPath)
 			}
 			return func(remove bool) error {
 				windows.CloseHandle(h)
@@ -1363,10 +1403,10 @@ func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
 		windows.CloseHandle(hold)
 		// Held by another install, or being removed as it releases it.
 		if !errors.Is(err, windows.ERROR_FILE_EXISTS) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return nil, fmt.Errorf("the install lock %s: %v", lockPath, err)
+			return nil, fmt.Errorf("the lock %s: %v", lockPath, err)
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("the install lock %s stayed there for %v: another install holds it, or, if none is running, it was left (an administrator may remove it)", lockPath, lockWait)
+		if !time.Now().Before(deadline) {
+			return nil, taken(lockPath)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

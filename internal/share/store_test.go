@@ -1,0 +1,228 @@
+package share
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func mustLoad(t *testing.T, dir string) []Record {
+	t.Helper()
+	rs, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rs
+}
+
+func one(t *testing.T, dir string) Record {
+	t.Helper()
+	rs := mustLoad(t, dir)
+	if len(rs) != 1 {
+		t.Fatalf("records: %+v, want one", rs)
+	}
+	return rs[0]
+}
+
+// No file is no share.
+func TestLoadNone(t *testing.T) {
+	if rs := mustLoad(t, t.TempDir()); rs != nil {
+		t.Errorf("no file: %+v", rs)
+	}
+}
+
+// A share is recorded pending before its list is written, and is usable
+// only once finished; an unfinished one stays pending.
+func TestBeginFinishShare(t *testing.T) {
+	dir := t.TempDir()
+	prior, err := Begin(dir, `C:\a`, false, false)
+	if err != nil || prior.State != "" {
+		t.Fatalf("Begin: %+v %v", prior, err)
+	}
+	if r := one(t, dir); r != (Record{Folder: `C:\a`, Write: false, State: Pending}) || r.Usable() {
+		t.Errorf("after Begin: %+v (usable %v)", r, r.Usable())
+	}
+	if err := Finish(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if r := one(t, dir); r != (Record{Folder: `C:\a`, State: Final}) || !r.Usable() {
+		t.Errorf("after Finish: %+v", r)
+	}
+}
+
+// A change of mode is recorded, until confirmed, as whichever grants more:
+// a switch from write to read-only cut short still says write.
+func TestBeginKeepsTheWiderMode(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Begin(dir, `C:\a`, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\a`, true, false); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := Begin(dir, `C:\a`, false, false)
+	if err != nil || prior != (Record{Folder: `C:\a`, Write: true, State: Final}) {
+		t.Fatalf("Begin read-only: %+v %v", prior, err)
+	}
+	if r := one(t, dir); !r.Write || r.State != Pending {
+		t.Errorf("switch to read-only, unconfirmed: %+v", r)
+	}
+	if err := Finish(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if r := one(t, dir); r.Write || r.State != Final {
+		t.Errorf("switch to read-only, confirmed: %+v", r)
+	}
+	// From read-only to write: write at once.
+	if _, err := Begin(dir, `C:\a`, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if r := one(t, dir); !r.Write || r.State != Pending {
+		t.Errorf("switch to write, unconfirmed: %+v", r)
+	}
+}
+
+// A removal keeps the record, marked, until the client confirms; a removal
+// of a folder with no record is recorded too, as possibly granting write.
+func TestBeginFinishRemove(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Begin(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Begin(dir, `C:\a`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if r := one(t, dir); r.State != Removing || r.Write || r.Usable() {
+		t.Errorf("removing: %+v", r)
+	}
+	if err := Finish(dir, `C:\a`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if rs := mustLoad(t, dir); len(rs) != 0 {
+		t.Errorf("removed: %+v", rs)
+	}
+	if _, err := Begin(dir, `C:\b`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if r := one(t, dir); r != (Record{Folder: `C:\b`, Write: true, State: Removing}) {
+		t.Errorf("removing an unrecorded folder: %+v", r)
+	}
+}
+
+// Finish changes nothing when the record is not the one Begin made.
+func TestFinishRefusesAChangedRecord(t *testing.T) {
+	dir := t.TempDir()
+	if err := Finish(dir, `C:\a`, false, false); err == nil {
+		t.Error("Finish with no record")
+	}
+	if _, err := Begin(dir, `C:\a`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\a`, false, false); err == nil {
+		t.Error("Finish of a share over a removal")
+	}
+	if r := one(t, dir); r.State != Removing {
+		t.Errorf("after a refused Finish: %+v", r)
+	}
+}
+
+// At most MaxShares; a folder already recorded doesn't count again.
+func TestMaxShares(t *testing.T) {
+	dir := t.TempDir()
+	for i := range MaxShares {
+		if _, err := Begin(dir, fmt.Sprintf(`C:\f%d`, i), false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Begin(dir, `C:\one-more`, false, false); !errors.Is(err, ErrTooMany) {
+		t.Errorf("one more: %v", err)
+	}
+	if _, err := Begin(dir, `C:\f0`, true, false); err != nil {
+		t.Errorf("a recorded folder again: %v", err)
+	}
+}
+
+// A record not of its form is refused, not taken for none.
+func TestLoadRefusesABadRecord(t *testing.T) {
+	for name, body := range map[string]string{
+		"not JSON":     `{`,
+		"no folder":    `{"shares":[{"folder":"","write":false,"state":"final"}]}`,
+		"a bad state":  `{"shares":[{"folder":"C:\\a","write":false,"state":"done"}]}`,
+		"a duplicate":  `{"shares":[{"folder":"C:\\a","write":false,"state":"final"},{"folder":"C:\\a","write":true,"state":"pending"}]}`,
+		"an extra key": `{"shares":[]}x`,
+		"empty object": `{}`,
+		"null":         `null`,
+		"null shares":  `{"shares":null}`,
+		"no write":     `{"shares":[{"folder":"C:\\a","state":"final"}]}`,
+		"null write":   `{"shares":[{"folder":"C:\\a","write":null,"state":"final"}]}`,
+		"string write": `{"shares":[{"folder":"C:\\a","write":"false","state":"final"}]}`,
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, fileName), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(dir); !errors.Is(err, ErrBadRecord) {
+			t.Errorf("%s: %v, want ErrBadRecord", name, err)
+		}
+	}
+}
+
+// The file saved after the last removal (no shares) loads as none.
+func TestLoadAfterLastRemoval(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Begin(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Begin(dir, `C:\a`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\a`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, fileName))
+	rs, err := Load(dir)
+	if err != nil || len(rs) != 0 {
+		t.Errorf("after the last removal (%s): %v %v", b, rs, err)
+	}
+}
+
+// A share inside a shared folder, or holding one, is refused, and so is
+// a removal of such a folder without a record of its own; the same
+// folder again, and its removal, are not.
+func TestBeginRefusesNested(t *testing.T) {
+	dir := t.TempDir()
+	outer := filepath.Join(string(filepath.Separator)+"x", "outer")
+	if _, err := Begin(dir, outer, false, false); err != nil {
+		t.Fatal(err)
+	}
+	var ne *NestedError
+	if _, err := Begin(dir, filepath.Join(outer, "inner"), false, false); !errors.As(err, &ne) || !ne.Inside {
+		t.Errorf("inside: %v", err)
+	}
+	if _, err := Begin(dir, filepath.Dir(outer), true, false); !errors.As(err, &ne) || ne.Inside {
+		t.Errorf("holding: %v", err)
+	}
+	if _, err := Begin(dir, outer+"-sibling", false, false); err != nil {
+		t.Errorf("a sibling with the same start: %v", err)
+	}
+	if _, err := Begin(dir, outer, true, false); err != nil {
+		t.Errorf("the same folder again: %v", err)
+	}
+	if _, err := Begin(dir, filepath.Join(outer, "inner"), false, true); !errors.As(err, &ne) || !ne.Inside {
+		t.Errorf("a removal inside: %v", err)
+	}
+	if _, err := Begin(dir, filepath.Dir(outer), false, true); !errors.As(err, &ne) || ne.Inside {
+		t.Errorf("a removal holding: %v", err)
+	}
+	if _, err := Begin(dir, outer, false, true); err != nil {
+		t.Errorf("the removal of the share: %v", err)
+	}
+}

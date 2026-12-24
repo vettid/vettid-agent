@@ -199,6 +199,25 @@ jobs:
                    TestDenies TestFolders TestCheckUndenied TestAddRemove TestOwnEntries TestNullListRefused TestWalk TestAddToRoots TestStillMade TestRemoveNullListItem; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
+      # Shared folders (AGENT-PLAN A5.5a), with real runner accounts signed
+      # in by batch: a read-only share stops a runner's write; a share with
+      # --write switched to read-only gives the runner's files to the member,
+      # whatever lists the runner gave them, and the runner can change
+      # neither them nor their lists; write inherited from above is denied;
+      # a junction inside is not entered, and a runner-owned hard link stops
+      # every mode. Throwaway accounts, only in this step, which fails unless
+      # each test passed (not skipped).
+      - name: shared folder tests, verbose, with runner accounts
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v -run "TestReal" ./internal/share | tee "$RUNNER_TEMP/share.txt"
+          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused TestRealHandleKeptAcrossReadOnly; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/share.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
       # The installer's member checks (AGENT-PLAN A5.5): a throwaway standard
       # user passes the account check, and is refused while in Backup
       # Operators, while Administrators holds Local account or Authenticated
@@ -222,7 +241,7 @@ jobs:
                    TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder TestMakeShortcutsKeepsExisting TestShortcutsParentReal TestRefreshShortcutsCheckFails \
                    TestRepairChecks TestStartAsFound TestStartNotSetBackKeepsHold TestHoldState TestRepairRefusedAfterMixedRetry \
                    TestStartDisabledAcrossAttempts TestSettleLeftoversNotScheduled TestRepairRefusedOnBadHold TestHoldUpdateFails \
-                   TestStartDefaultedHold TestHoldFilesReal TestRepairRegrants; do
+                   TestStartDefaultedHold TestHoldFilesReal TestRepairRegrants TestShareLock; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
@@ -567,7 +586,7 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd TestHoldForShare TestArmAndHoldRace; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The service's live query from its own run slots, with a run's

@@ -319,6 +319,49 @@ scheduled-task entries. It says when an upgrade or repair holds runs:
 one that stopped part way (its window closed, say) may also have left
 the service's start disabled; run the upgrade or the repair again.
 
+**Share a folder.** A run starts in a folder of its own. To let it start
+in a folder of yours (a run's `cwd`), an administrator shares that
+folder with the pairing's run accounts, from a prompt opened with "Run
+as administrator", by the program's full path, as for `pair`:
+
+    "C:\Program Files\VettID\<n>\vettid-agent.exe" share --name <n> C:\Projects\app
+
+The share is read-only unless `--write` is added; runs then may change
+what is in the folder. The member must also list the folder for the
+item on the phone: neither alone lets a run start there. A run can
+read every folder shared with the pairing, not only the ones its item
+lists. A read-only share also denies the run accounts write that comes
+from elsewhere (for example "Authenticated Users: Modify" inherited from
+`C:\`, or a file's own entry giving it), and it gives you what a run
+account owns inside the folder. A folder a run account owns itself
+can't be shared: make yourself its owner first.
+`share` says when another entry in the folder's permissions gives the
+run accounts write. `--remove` takes the share away:
+
+    "C:\Program Files\VettID\<n>\vettid-agent.exe" share --name <n> --remove C:\Projects\app
+
+A link, a junction, a network folder, a drive's root and the connector's
+own folders can't be shared, nor can a folder inside a shared folder or
+holding one. Links inside the folder are not followed; another special
+folder inside (a cloud folder, say) stops `share`, which then says to
+move it out. A
+file inside with a second name (a hard link) may have that name outside
+the folder: with `--write`, `share` names the ones you own, since runs
+can change them there too; one a run account owns stops `share`, which
+then says to delete it, and one anyone else owns stops it and says to
+move it out. Name the folder by its real path. `share` is refused while
+a run of the pairing that has started is live (wait for it to end, or
+restart the service), and no run starts while it works; a request still
+waiting for approval doesn't stop it, but if it is approved meanwhile
+it must be made again. One `share` runs at a time on the computer, for
+every pairing. A folder can be shared with the pairings of one member
+only. Don't move things inside the folder while `share` works: an item
+moved meanwhile may keep the permissions it had; run the command again.
+`status`
+lists the shares, and one that stopped part way as unfinished; a run
+can't start in that folder until `share` is run again. Uninstall does
+not yet take the shares' permissions away: remove each share first.
+
 **Upgrade.** Put the new version's two files in a folder only
 administrators can change, and from a prompt opened with "Run as
 administrator" run that new program:

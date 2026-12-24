@@ -773,8 +773,33 @@ var (
 	errSlotOutOfUse = errors.New("no run slot can be used: a slot is out of use")
 )
 
+// errShareInProgress: a share command holds the slots.
+var errShareInProgress = errors.New("a shared folder of this pairing is being changed; run it again once that ends")
+
+// shareHoldRuns holds the run slots for a share op (runslots'
+// HoldForShare), its refusal as a runBusyError.
+func (ss *serviceSlots) shareHoldRuns() (func(), error) {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
+	if ss.slots == nil {
+		return nil, &runBusyError{why: ss.why}
+	}
+	release, err := ss.slots.HoldForShare()
+	var busy *runslots.ShareBusyError
+	if errors.As(err, &busy) {
+		return nil, &runBusyError{live: busy.Live}
+	}
+	if err != nil {
+		return nil, &runBusyError{}
+	}
+	return release, nil
+}
+
 // noSlot adds to Take's error why no slot was free, when none was.
 func noSlot(sl *runslots.Slots, err error) error {
+	if errors.Is(err, runslots.ErrHeldForShare) {
+		return errors.Join(errShareInProgress, err)
+	}
 	if !errors.Is(err, runslots.ErrNoFreeSlot) {
 		return err
 	}
@@ -891,6 +916,16 @@ func (ss *serviceSlots) arm(h holder, rr reservedRun, args []string, env []runs.
 		ss.runs.Done()
 		time.AfterFunc(answerKept, h.Release)
 		return preparedRun{}, o, false
+	}
+	// Before anything of the start is made: a share command may hold the
+	// slots since the reservation. The value is wiped by the caller, as
+	// on any refused start.
+	if err := rr.lease.Arm(); err != nil {
+		_, derr := ss.done(rr.lease, nil, nil, nil)
+		if errors.Is(err, runslots.ErrHeldForShare) {
+			err = errors.Join(errShareInProgress, err)
+		}
+		return fail(errors.Join(err, derr))
 	}
 	var secretPath string
 	if sec.way == runstart.WayFile {
