@@ -215,7 +215,7 @@ jobs:
         run: |
           set -o pipefail
           go test -count=1 -v -run "TestReal" ./internal/share | tee "$RUNNER_TEMP/share.txt"
-          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused; do
+          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused TestRealHandleKeptAcrossReadOnly; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/share.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The installer's member checks (AGENT-PLAN A5.5): a throwaway standard

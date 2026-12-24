@@ -1183,3 +1183,61 @@ func TestAfterEnd(t *testing.T) {
 		t.Errorf("a refused start: AfterEnd ran")
 	}
 }
+
+// HoldForShare: refused while a run is live or a slot's last run is not
+// confirmed ended, with nothing changed; a slot out of use only as
+// unusable doesn't refuse it; while it holds, Take refuses; after the
+// release runs start again.
+func TestHoldForShare(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var busy *ShareBusyError
+	if _, err := s.HoldForShare(); !errors.As(err, &busy) || !busy.Live || busy.Slot != 1 {
+		t.Errorf("with a run live: %v", err)
+	}
+	if l2, err := s.Take(false); err != nil {
+		t.Errorf("Take after a refused hold: %v", err)
+	} else if _, err := l2.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A run whose end can't be confirmed (no job at all).
+	if err := l.Folders.GrantRun(testLogon); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Done(&runstart.Run{}, nil); err == nil {
+		t.Fatal("Done confirmed an end")
+	}
+	if _, err := s.HoldForShare(); !errors.As(err, &busy) || busy.Live || busy.Slot != 1 {
+		t.Errorf("with an unconfirmed end: %v", err)
+	}
+
+	// Slot 1 unusable only (its password refused): no refusal.
+	c2 := config(t)
+	s2 := open(t, c2)
+	if err := s2.Unusable(1, errors.New("refused its stored password")); err != nil {
+		t.Fatal(err)
+	}
+	release, err := s2.HoldForShare()
+	if err != nil {
+		t.Fatalf("with a slot only unusable: %v", err)
+	}
+	if _, err := s2.Take(false); !errors.Is(err, ErrHeldForShare) {
+		t.Errorf("Take while held: %v, want ErrHeldForShare", err)
+	}
+	if _, err := s2.HoldForShare(); !errors.Is(err, ErrHeldForShare) {
+		t.Errorf("a second hold: %v", err)
+	}
+	release()
+	release() // twice is fine
+	l3, err := s2.Take(false)
+	if err != nil || l3.Slot() != 2 {
+		t.Fatalf("Take after the release: %v", err)
+	}
+	if _, err := l3.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}

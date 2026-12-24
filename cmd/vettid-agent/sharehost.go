@@ -20,6 +20,8 @@ const (
 	textShareNotBuilt   = "Shared folders are not built for this system."
 	textShareUnfinished = "The folder's access list was not confirmed written, so the share stays recorded as unfinished, and status shows it. Run share again to finish it."
 	textUnshareUnfinish = "The folder's entries were not confirmed removed, so the share stays recorded as being removed, and status shows it. Run share --remove again to finish it."
+	textShareRunLive    = "A run of this pairing is live, so nothing was changed: a run that started before a change could keep the access it had. Wait for it to end, or restart the connector service, which ends it, then run the command again."
+	textShareRunNotEnd  = "The end of a run of this pairing is not confirmed yet, so nothing was changed. Wait a little, or restart the connector service, which ends it, then run the command again."
 )
 
 // share answers the share op (an elevated administrator only, Admit;
@@ -54,6 +56,19 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 		fmt.Fprintf(out, "The pairing's run accounts can't be read, so nothing was changed: %v\n", err)
 		out.exit(1)
 		return
+	}
+	// No run lives through a change of a share, in any mode: a run that
+	// keeps a handle opened with write keeps that access whatever the
+	// list says afterwards. New runs wait until the op ends, however it
+	// ends (chosen; not in the spec).
+	if h.ShareHoldRuns != nil {
+		release, err := h.ShareHoldRuns()
+		if err != nil {
+			fmt.Fprintln(out, shareBusyText(err))
+			out.exit(1)
+			return
+		}
+		defer release()
 	}
 	prior, err := share.Begin(h.Dir, req.Folder, req.Write, req.Remove)
 	if err != nil {
@@ -92,6 +107,26 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 		fmt.Fprintf(out, "%s is shared with this pairing's runs, read-only.\n", req.Folder)
 	}
 	out.exit(0)
+}
+
+// shareBusyText is the refusal of a share op while runs can't be held.
+func shareBusyText(err error) string {
+	var busy *runBusyError
+	if errors.As(err, &busy) && busy.live {
+		return textShareRunLive
+	}
+	return textShareRunNotEnd
+}
+
+// runBusyError is the platform's refusal to hold runs (see
+// shareHoldRuns): live, a run is live.
+type runBusyError struct{ live bool }
+
+func (e *runBusyError) Error() string {
+	if e.live {
+		return "a run is live"
+	}
+	return "a run's end is not confirmed"
 }
 
 // shareLines is what status says of the pairing's shares: one line each,

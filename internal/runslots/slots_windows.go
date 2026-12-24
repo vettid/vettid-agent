@@ -69,6 +69,9 @@ type Slots struct {
 	mu    sync.Mutex
 	recs  *Records
 	slots [Count]*slot
+	// shareHeld: a share command holds the slots (HoldForShare): Take
+	// refuses until it ends.
+	shareHeld bool
 }
 
 type slot struct {
@@ -150,6 +153,58 @@ var endRun = (*runstart.Run).End
 
 // ErrNoFreeSlot: both slots are in use or out of use.
 var ErrNoFreeSlot = errors.New("runslots: no free slot")
+
+// ErrHeldForShare: a share command holds the slots (HoldForShare), so no
+// run starts until it ends.
+var ErrHeldForShare = errors.New("runslots: a shared folder of this pairing is being changed")
+
+// ShareBusyError: HoldForShare was refused, because a run is live in
+// Slot, or the end of the slot's last run is not confirmed.
+type ShareBusyError struct {
+	Slot int
+	Live bool
+}
+
+func (e *ShareBusyError) Error() string {
+	if e.Live {
+		return fmt.Sprintf("runslots: a run is live in slot %d", e.Slot)
+	}
+	return fmt.Sprintf("runslots: the end of slot %d's last run is not confirmed", e.Slot)
+}
+
+// HoldForShare keeps new runs from starting (Take refuses with
+// ErrHeldForShare) until release is called, for a share command: a run
+// live through it could keep what the share takes away (a handle opened
+// with write keeps that access whatever the list says later). It is
+// refused (ShareBusyError), changing nothing, while a run is live or
+// being made, or a slot's last run, a refused start's cleanup or a
+// crash's record is not confirmed ended. A slot out of use only for its
+// password or its key mark does not refuse it: no run of it lives
+// (chosen; not in the spec). release may be called more than once.
+func (s *Slots) HoldForShare() (release func(), err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shareHeld {
+		return nil, ErrHeldForShare
+	}
+	for _, sl := range s.slots {
+		switch {
+		case sl.state == InUse:
+			return nil, &ShareBusyError{Slot: sl.n, Live: true}
+		case sl.run != nil || sl.refusal != nil || sl.recorded || sl.tidying:
+			return nil, &ShareBusyError{Slot: sl.n}
+		}
+	}
+	s.shareHeld = true
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.shareHeld = false
+			s.mu.Unlock()
+		})
+	}, nil
+}
 
 // Open opens the slots at the service's start. For each slot, before it
 // is used: a record a crash left is handled (§3 (e)); key/ is removed in
@@ -244,6 +299,9 @@ func (l *Lease) Slot() int { return l.sl.n }
 func (s *Slots) Take(key bool) (*Lease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.shareHeld {
+		return nil, ErrHeldForShare
+	}
 	var errs []error
 	for _, sl := range s.slots {
 		if sl.state != Free {

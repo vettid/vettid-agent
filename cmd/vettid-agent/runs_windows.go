@@ -773,8 +773,31 @@ var (
 	errSlotOutOfUse = errors.New("no run slot can be used: a slot is out of use")
 )
 
+// errShareInProgress: a share command holds the slots.
+var errShareInProgress = errors.New("a shared folder of this pairing is being changed; run it again once that ends")
+
+// shareHoldRuns holds the run slots for a share op (runslots'
+// HoldForShare), its refusal as a runBusyError.
+func (ss *serviceSlots) shareHoldRuns() (func(), error) {
+	if ss.slots == nil {
+		return nil, &runBusyError{}
+	}
+	release, err := ss.slots.HoldForShare()
+	var busy *runslots.ShareBusyError
+	if errors.As(err, &busy) {
+		return nil, &runBusyError{live: busy.Live}
+	}
+	if err != nil {
+		return nil, &runBusyError{}
+	}
+	return release, nil
+}
+
 // noSlot adds to Take's error why no slot was free, when none was.
 func noSlot(sl *runslots.Slots, err error) error {
+	if errors.Is(err, runslots.ErrHeldForShare) {
+		return errors.Join(errShareInProgress, err)
+	}
 	if !errors.Is(err, runslots.ErrNoFreeSlot) {
 		return err
 	}

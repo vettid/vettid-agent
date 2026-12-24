@@ -421,6 +421,7 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	}
 	h.ShareAccounts = func() (channel.SharePlan, error) { return sharePlan(ss.n, cfg.Member) }
 	h.ShareOwn = connectorFolders()
+	h.ShareHoldRuns = ss.shareHoldRuns
 	return h
 }
 

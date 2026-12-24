@@ -591,3 +591,54 @@ func TestRealRunnerOwnedFolderRefused(t *testing.T) {
 		}
 	}
 }
+
+// Why the service holds runs for a share and refuses one while a run is
+// live: a handle with WRITE_DAC that a run opened under --write keeps that
+// access across the switch to read-only, and a list set through it lets
+// both runners write again. A share can't take that back, so no run may
+// live through it.
+func TestRealHandleKeptAcrossReadOnly(t *testing.T) {
+	requireRunners(t)
+	a, toks := runners(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "kept.txt")
+	var h windows.Handle
+	err := as(t, toks[0], func() error {
+		if err := makeFile(p); err != nil {
+			return err
+		}
+		q, _ := windows.UTF16PtrFromString(p)
+		var err error
+		h, err = windows.CreateFile(q, windows.WRITE_DAC|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, 0, 0)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("runner 1's handle: %v", err)
+	}
+	defer windows.CloseHandle(h)
+	if _, err := f.Apply(a, false); err != nil {
+		t.Fatalf("read-only: %v", err)
+	}
+	if err := openAs(t, toks[1], p, windows.FILE_WRITE_DATA, windows.OPEN_EXISTING); !denied(err) {
+		t.Fatalf("read-only, before the kept handle is used: runner 2 writing: %v, want access denied", err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, _ := sd.DACL()
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatalf("the kept handle no longer sets a list (the hazard is gone; the hold may be revisited): %v", err)
+	}
+	for i, tok := range toks {
+		if err := openAs(t, tok, p, windows.FILE_WRITE_DATA, windows.OPEN_EXISTING); err != nil {
+			t.Errorf("runner %d writing after the list set through the kept handle: %v, want it to succeed (the hazard)", i+1, err)
+		}
+	}
+}

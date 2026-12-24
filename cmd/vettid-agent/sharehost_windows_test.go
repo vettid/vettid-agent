@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -201,5 +202,71 @@ func TestHostShareRefusals(t *testing.T) {
 	}
 	if rs := records(t, th); len(rs) != 0 {
 		t.Errorf("refusals recorded: %+v", rs)
+	}
+}
+
+// The share op holds new runs from before it records anything until it
+// ends: refused, with nothing recorded, while a run is live or a run's
+// end is not confirmed; held between the plan and the client's word; let
+// go after success, failure and a lost client.
+func TestHostShareHoldsRuns(t *testing.T) {
+	th := shareHost(t)
+	var mu sync.Mutex
+	held := 0
+	var refuse error
+	th.h.ShareHoldRuns = func() (func(), error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if refuse != nil {
+			return nil, refuse
+		}
+		held++
+		return func() { mu.Lock(); held--; mu.Unlock() }, nil
+	}
+	heldNow := func() int { mu.Lock(); defer mu.Unlock(); return held }
+	released := func(what string) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); heldNow() != 0; {
+			if time.Now().After(end) {
+				t.Fatalf("%s: runs still held", what)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	for _, c := range []struct {
+		err  error
+		text string
+	}{{&runBusyError{live: true}, "A run of this pairing is live"}, {&runBusyError{}, "is not confirmed yet"}} {
+		mu.Lock()
+		refuse = c.err
+		mu.Unlock()
+		_, p, text, code := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})
+		if p != nil || code != 1 || !strings.Contains(text, c.text) || !strings.Contains(text, "restart the connector service") {
+			t.Errorf("refused hold: plan %v, %d %q", p, code, text)
+		}
+		if rs := records(t, th); len(rs) != 0 {
+			t.Errorf("recorded with runs not held: %+v", rs)
+		}
+	}
+	mu.Lock()
+	refuse = nil
+	mu.Unlock()
+	for _, end := range []string{"applied", "not applied", "lost"} {
+		c, p, _, _ := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})
+		if p == nil {
+			t.Fatalf("%s: no plan", end)
+		}
+		if heldNow() != 1 {
+			t.Errorf("%s: runs not held between the plan and the client's word", end)
+		}
+		switch end {
+		case "applied":
+			endShare(t, c, true)
+		case "not applied":
+			endShare(t, c, false)
+		case "lost":
+			c.Close()
+		}
+		released(end)
 	}
 }

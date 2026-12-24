@@ -173,6 +173,11 @@ type serviceHost struct {
 	// accounts' SIDs and the member's (Windows); nil where shares are not
 	// built, and the op is refused.
 	ShareAccounts func() (channel.SharePlan, error)
+	// ShareHoldRuns keeps new runs from starting for the length of a share
+	// op, and is refused while a run is live or a run's end is not
+	// confirmed (runslots.Slots.HoldForShare); nil where there are no run
+	// slots.
+	ShareHoldRuns func() (release func(), err error)
 	// ShareOwn are the connector's own folders, which a share may not be,
 	// hold, or be inside (AGENT-PLAN A5.5a).
 	ShareOwn []string
