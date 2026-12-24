@@ -30,6 +30,11 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 		fmt.Fprintf(stderr, "vettid-agent share: %s\n", text)
 		return 1
 	}
+	// Elevation first: the lock's file can't be made without it, which
+	// would read as a lock held.
+	if !shareElevated() {
+		return fail(TextNeedsAdmin)
+	}
 	// One share command at a time on the computer, for every pairing,
 	// held until this one exits (chosen; not in the spec).
 	unlock, err := shareLock()
@@ -148,6 +153,9 @@ var (
 
 // shareHold is share.Hold; a variable for tests.
 var shareHold = share.Hold
+
+// shareElevated says whether this process is elevated; a test seam.
+var shareElevated = func() bool { return windows.GetCurrentThreadEffectiveToken().IsElevated() }
 
 // shareLock is installer.ShareLock; a test seam.
 var shareLock = installer.ShareLock

@@ -45,6 +45,9 @@ func dialHost(t *testing.T, th *testHost) *int {
 	t.Cleanup(func() {
 		stubReadPipe, stubDial, stubStartService, stubServiceRefusal = oldRead, oldDial, oldStart, oldRefusal
 	})
+	oldElevated := shareElevated
+	shareElevated = func() bool { return true }
+	t.Cleanup(func() { shareElevated = oldElevated })
 	// The computer's share lock, in memory.
 	oldLock := shareLock
 	var lockMu sync.Mutex
@@ -329,5 +332,21 @@ func TestShareOneAtATime(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if rc := shareFolder("p", other, true, false, &out, &errOut); rc != 0 {
 		t.Errorf("after the first ended: %d %q", rc, errOut.String())
+	}
+}
+
+// Not elevated: the administrator text, with no lock taken and no dial.
+func TestShareNotElevated(t *testing.T) {
+	th := shareHost(t)
+	dials := dialHost(t, th)
+	shareElevated = func() bool { return false }
+	locked := false
+	shareLock = func() (func() error, error) { locked = true; return func() error { return nil }, nil }
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", testFolder(t), false, false, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), TextNeedsAdmin) {
+		t.Errorf("not elevated: %d %q", rc, errOut.String())
+	}
+	if locked || *dials != 0 {
+		t.Errorf("locked %v, dials %d", locked, *dials)
 	}
 }
