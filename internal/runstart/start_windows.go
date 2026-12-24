@@ -87,6 +87,10 @@ type Spec struct {
 	// Program, CmdLine, Cwd and ReadOnly go to the launcher (§3 (f)).
 	Program, CmdLine, Cwd string
 	ReadOnly              bool
+	// CwdWithin is the folder the launcher's held working folder must
+	// be in, by its final path (launcher.InFolder): the approved entry
+	// for a member's folder (AGENT-PLAN §4.9); empty, Cwd itself.
+	CwdWithin string
 	// ImageVolume and ImageIndex are the program file's identity, read
 	// by the service from the file it holds (internal/run's Prepare).
 	ImageVolume uint32
@@ -562,6 +566,29 @@ func Start(s Spec) (*Run, error) {
 
 func refuse(step string, err error) error { return &Error{Step: step, Err: err} }
 
+// checkCwdReport is the service's own decision on the launcher's claims
+// about the working folder (AGENT-PLAN §4.9): its final path, from the
+// held handle, is in s.CwdWithin (s.Cwd when empty), and for a
+// read-only run the read-only check ran and found no write or delete
+// right for the program's token on the folder itself.
+func checkCwdReport(s *Spec, rep *launcher.Report) error {
+	within := s.CwdWithin
+	if within == "" {
+		within = s.Cwd
+	}
+	if !launcher.InFolder(rep.CwdFinal, within) {
+		return refuse(StepCwdOutside, fmt.Errorf("the held folder %q is not in %q", rep.CwdFinal, within))
+	}
+	switch {
+	case !s.ReadOnly:
+	case !rep.ReadOnlyChecked:
+		return refuse(StepReadOnlyWrite, errors.New("the read-only check was asked for and not reported"))
+	case rep.WriteGranted:
+		return refuse(StepReadOnlyWrite, errors.New("the program's token may write or delete in the read-only working folder"))
+	}
+	return nil
+}
+
 // refused runs the cleanup for the refusal e and carries onto e what it
 // found of the held folder; if the cleanup is left pending, e.Finish runs
 // it again and carries that too.
@@ -824,6 +851,9 @@ func (st *starter) start() (*Run, error) {
 	// the last hive check.
 	if final.LogonSID != st.logon {
 		return nil, refuse(StepLauncherReport, fmt.Errorf("the reported logon SID %s is not the token's %s", final.LogonSID, st.logon))
+	}
+	if err := checkCwdReport(&s, final); err != nil {
+		return nil, err
 	}
 	// The launcher's part is over: the watchdog stops before the program
 	// is checked and resumed.

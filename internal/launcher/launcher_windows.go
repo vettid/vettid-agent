@@ -894,6 +894,34 @@ var procCompareStringOrdinal = windows.NewLazySystemDLL("kernel32.dll").NewProc(
 // CompareStringOrdinal with case ignored. It fails closed.
 func sameOrdinalIgnoreCase(a, b string) bool { return compareOrdinalIgnoreCase(a, b) == 0 }
 
+// InFolder says whether path is folder or below it, compared as
+// sameOrdinalIgnoreCase does, element by element: "/" is read as "\"
+// and trailing separators are dropped, so C:\a\bc is not in C:\a\b.
+// Both are drive paths, as the launcher's final path is (finalPath); a
+// path holding a NUL is in nothing.
+func InFolder(path, folder string) bool {
+	p := strings.TrimRight(strings.ReplaceAll(path, "/", `\`), `\`)
+	f := strings.TrimRight(strings.ReplaceAll(folder, "/", `\`), `\`)
+	if !absWindows.MatchString(p+`\`) || !absWindows.MatchString(f+`\`) {
+		return false
+	}
+	if sameOrdinalIgnoreCase(p, f) {
+		return true
+	}
+	// The prefix is cut in UTF-16 units: ordinal case folding maps one
+	// unit to one, so the folder's units match the path's first ones.
+	pu, err1 := windows.UTF16FromString(p)
+	fu, err2 := windows.UTF16FromString(f)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	pu, fu = pu[:len(pu)-1], fu[:len(fu)-1]
+	if len(pu) <= len(fu) || pu[len(fu)] != '\\' {
+		return false
+	}
+	return sameOrdinalIgnoreCase(windows.UTF16ToString(pu[:len(fu)]), f)
+}
+
 // compareOrdinalIgnoreCase is CompareStringOrdinal with case ignored, as
 // -1, 0 or 1; a string it cannot compare (one holding a NUL) is never
 // equal, and sorts after.

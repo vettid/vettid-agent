@@ -16,6 +16,7 @@ func TestClass(t *testing.T) {
 		ClassIDs: true, ClassTheJob: true, ClassResume: true,
 		launcher.ClassAccessList: true, launcher.ClassLock: true, launcher.ClassStart: true,
 		launcher.ClassRestricted: true, launcher.ClassImage: true, launcher.ClassReport: true,
+		launcher.ClassCwd: true,
 	}
 	for step := range serviceClass {
 		if c := Class(step); !approved[c] {
@@ -115,6 +116,8 @@ func TestServiceClassTable(t *testing.T) {
 		StepCwdBeforeResume: "the resume",
 		StepProgramResume:   "the resume",
 		StepCwdAfterResume:  "the resume",
+		StepCwdOutside:      "the working folder",
+		StepReadOnlyWrite:   "the working folder",
 	}
 	if len(serviceClass) != len(want) {
 		t.Errorf("the table holds %d steps, want %d", len(serviceClass), len(want))

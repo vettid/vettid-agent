@@ -338,6 +338,12 @@ type scenario struct {
 	// before the program's resume, take slowSetUp; the resume's time is
 	// recorded, to see where Start takes the run's deadline from.
 	SlowSetUp bool `json:"slow_set_up,omitempty"`
+	// ReadOnly asks for the read-only check, on a cwd whose protected list
+	// gives the runner read only, or with RunnerWrites full control.
+	ReadOnly     bool `json:"read_only,omitempty"`
+	RunnerWrites bool `json:"runner_writes,omitempty"`
+	// Outside sets CwdWithin to a sibling of cwd.
+	Outside bool `json:"outside,omitempty"`
 }
 
 // slowLimit and slowSetUp: the SlowSetUp scenario's run time limit and
@@ -446,6 +452,9 @@ var scenarios = []scenario{
 	{Name: "sentinel", Hooks: "sentinel", Sentinel: true},
 	{Name: "outlive", Outlive: true},
 	{Name: "deadline-at-resume", SlowSetUp: true},
+	{Name: "readonly", ReadOnly: true},
+	{Name: "readonly-writable", ReadOnly: true, RunnerWrites: true},
+	{Name: "cwd-outside", Outside: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -564,6 +573,19 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 			return o
 		}
 	}
+	if sc.ReadOnly {
+		runner := "0x1200a9" // read, list and execute
+		if sc.RunnerWrites {
+			runner = "FA"
+		}
+		sd, _ := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + c.ServiceSID + ")(A;OICI;" + runner + ";;;" + c.RunnerSID + ")")
+		dacl, _, _ := sd.DACL()
+		if err := windows.SetNamedSecurityInfo(cwd, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+			o.Err = err.Error()
+			return o
+		}
+	}
 	env := []string{
 		"SystemRoot=" + os.Getenv("SystemRoot"), "windir=" + os.Getenv("SystemRoot"), "SystemDrive=" + os.Getenv("SystemDrive"),
 		"PATH=" + filepath.Join(os.Getenv("SystemRoot"), "System32"),
@@ -593,6 +615,10 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	}
 	if sc.BadImage {
 		spec.ImageIndex++
+	}
+	spec.ReadOnly = sc.ReadOnly
+	if sc.Outside {
+		spec.CwdWithin = filepath.Join(run, "cw")
 	}
 	if sc.Way == WayEnv || sc.Way == WayStdin {
 		spec.Value = scenarioValue(sc)
@@ -1102,6 +1128,22 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	case "readback-fail":
 		refused(launcher.StepTokenReadBack)
+		return
+	case "readonly":
+		// Read only to the program's token: it runs there, as the runner,
+		// and its marker's write in the folder fails.
+		if o.Step != "" || o.Err != "" || o.EndErr != "" {
+			t.Fatalf("a read-only cwd: step %q: %s; end: %s", o.Step, o.Err, o.EndErr)
+		}
+		if o.Facts.User != c.RunnerSID || !strings.EqualFold(o.Facts.Cwd, o.Cwd) || o.Ran {
+			t.Errorf("facts %+v, marker written %v; want the runner %s in %s, no marker", o.Facts, o.Ran, c.RunnerSID, o.Cwd)
+		}
+		return
+	case "readonly-writable":
+		refused(StepReadOnlyWrite)
+		return
+	case "cwd-outside":
+		refused(StepCwdOutside)
 		return
 	case "denied":
 		refused(launcher.StepCwdEntriesDenied)
