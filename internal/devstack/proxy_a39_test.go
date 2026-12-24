@@ -92,34 +92,34 @@ func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent) *link {
 	t.Helper()
 	r, err := FetchRelay(ctx, s.Ctl)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	hc := r.HTTPClient()
 	pass, err := os.ReadFile(a.passFile)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	prot := &pairing.Protectors{NoPrompt: true, Dir: a.Dir, Pass: bytes.TrimRight(pass, "\n")}
 	t.Cleanup(prot.Clear)
 	store, err := state.Open(a.Dir)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	resolve := state.Resolver(prot.Resolve)
 	raw, err := store.Load(resolve)
 	if err != nil {
 		store.Close()
-		t.Fatalf("the state file cannot be opened: %v", err)
+		fatalf(t, "the state file cannot be opened: %v", err)
 	}
 	rec, err := pairing.DecodeRecord(raw)
 	clear(raw)
 	if err != nil {
 		store.Close()
-		t.Fatalf("the pairing record: %v", err)
+		fatalf(t, "the pairing record: %v", err)
 	}
 	if rec.Phase != pairing.PhasePaired {
 		store.Close()
-		t.Fatalf("the pairing record's phase: %v", rec.Phase)
+		fatalf(t, "the pairing record's phase: %v", rec.Phase)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	var dev struct {
@@ -144,7 +144,7 @@ func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent) *link {
 	})
 	if err != nil {
 		store.Close()
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	mgr = access.New(conn, 3600, nil)
 	mgr.Suspect()
@@ -153,7 +153,7 @@ func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent) *link {
 	mgr.SetStatusHook(grants.OnStatus)
 	if err := grants.Bind(conn); err != nil {
 		store.Close()
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	ro := request.Options{Log: logger, Suspended: grants.Suspended, OnForbidden: grants.Relist, OnUnanswered: mgr.Unanswered}
 	reqs = request.New(conn, mgr, ro)
@@ -166,7 +166,7 @@ func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent) *link {
 	go func() {
 		defer l.done.Done()
 		if err := mgr.Start(lctx); err != nil && lctx.Err() == nil {
-			t.Logf("access session check at start: %s", errKind(err))
+			logf(t, "access session check at start: %s", errKind(err))
 		}
 	}()
 	go func() { defer l.done.Done(); grants.Run(lctx) }()
@@ -201,7 +201,7 @@ func newProxyHost(t *testing.T) *proxyHostServer {
 	h := &proxyHostServer{roots: x509.NewCertPool()}
 	cert, err := x509.ParseCertificate(ca.der)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	h.roots.AddCert(cert)
 	h.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -244,26 +244,26 @@ func TestProxyA39(t *testing.T) {
 	fid := m.fieldID(ctx, item, "Key")
 	m.unlock(ctx)
 	m.obj(ctx, "share", "set", "-agent", dev, "-tags", "agent-proxy", "-mode", "auto")
-	t.Log("the member binds the item to one host, with its header and prefix (leash.item.set, §10.11)")
+	logln(t, "the member binds the item to one host, with its header and prefix (leash.item.set, §10.11)")
 	set, _ := json.Marshal(map[string]any{"agent_id": dev, "item_id": item, "ways": []string{"use", "proxy"},
 		"proxy": map[string]any{"hosts": []string{proxyHost}, "header": proxyHeader, "prefix": proxyPrefix}})
 	if r := m.request(ctx, "leash.item.set", string(set)); r.Error != "" {
-		t.Fatalf("leash.item.set: %s", safeCode(r.Error))
+		fatalf(t, "leash.item.set: %s", safeCode(r.Error))
 	}
 
 	l := openLink(ctx, t, s, a)
 	forms := redact.NewSet([]byte(proxyValue)) // the test constant's forms, not the vault's copy
 
-	t.Log("the auto rule is live: item.use answers at once, with no approval")
+	logln(t, "the auto rule is live: item.use answers at once, with no approval")
 	data := "devstack proxy data"
 	out, err := l.reqs.Use(ctx, item, fid, []byte(data))
 	if k := outcomeKind(out, err); k != "a result" || out.Result.Use == nil {
-		t.Fatalf("item.use under the auto rule: %s", k)
+		fatalf(t, "item.use under the auto rule: %s", k)
 	}
 	mac := base64.StdEncoding.EncodeToString(out.Result.Use.Result)
 	out.Result.Wipe()
 	if mac != hmacOf(proxyValue, data) {
-		t.Fatal("item.use: not the HMAC of the item's value")
+		fatal(t, "item.use: not the HMAC of the item's value")
 	}
 
 	type late struct {
@@ -276,17 +276,17 @@ func TestProxyA39(t *testing.T) {
 			Late: func(_ string, res *request.Result, err *request.Error) { ch <- late{res, err, time.Now()} }})
 	}
 
-	t.Log("a host the item does not bind is refused")
+	logln(t, "a host the item does not bind is refused")
 	out, err = ask(l.reqs, proxyOther, make(chan late, 1))
 	if out != nil && out.Result != nil {
 		out.Result.Wipe()
 	}
 	if k := outcomeKind(out, err); k != "error bad_request" {
-		t.Fatalf("item.proxy for another host: %s", k)
+		fatalf(t, "item.proxy for another host: %s", k)
 	}
 	pastCooldown()
 
-	t.Log("the bound host: referred under the auto rule; the approval shows host, header, prefix and length")
+	logln(t, "the bound host: referred under the auto rule; the approval shows host, header, prefix and length")
 	type asked struct {
 		out *request.Outcome
 		err error
@@ -302,19 +302,19 @@ func TestProxyA39(t *testing.T) {
 		}()
 		ap := m.waitEvent(ctx, "approval.pending", has("device_id", dev), 2*time.Minute)
 		if holdsForm(ap.Body, forms) {
-			t.Fatal("the approval carries a form of the value")
+			fatal(t, "the approval carries a form of the value")
 		}
 		var got asked
 		select {
 		case got = <-first:
 		case <-time.After(proxyWait + time.Minute):
-			t.Fatalf("item.proxy: the call has not answered %v after the approval was shown", proxyWait+time.Minute)
+			fatalf(t, "item.proxy: the call has not answered %v after the approval was shown", proxyWait+time.Minute)
 		}
 		if got.out != nil && got.out.Result != nil {
 			got.out.Result.Wipe()
 		}
 		if k := outcomeKind(got.out, got.err); k != "pending" {
-			t.Fatalf("item.proxy before the decision: %s, want pending", k)
+			fatalf(t, "item.proxy before the decision: %s, want pending", k)
 		}
 		return ap
 	}
@@ -334,22 +334,22 @@ func TestProxyA39(t *testing.T) {
 		} `json:"proxy"`
 	}
 	if err := json.Unmarshal(ap.Body, &shown); err != nil {
-		t.Fatalf("approval.pending: %v", err)
+		fatalf(t, "approval.pending: %v", err)
 	}
 	if shown.Type != "agent.request" || shown.Body.Op != request.OpProxy || shown.Body.Host != proxyHost ||
 		shown.Body.Seconds != proxySecs || shown.Proxy == nil || shown.Proxy.Host != proxyHost ||
 		shown.Proxy.Header != proxyHeader || shown.Proxy.Prefix != proxyPrefix {
-		t.Fatalf("approval.pending: type as expected %v, op %v, host %v, seconds %v, proxy shown %v, its host %v, header %v, prefix %v",
+		fatalf(t, "approval.pending: type as expected %v, op %v, host %v, seconds %v, proxy shown %v, its host %v, header %v, prefix %v",
 			shown.Type == "agent.request", shown.Body.Op == request.OpProxy, shown.Body.Host == proxyHost,
 			shown.Body.Seconds == proxySecs, shown.Proxy != nil, shown.Proxy != nil && shown.Proxy.Host == proxyHost,
 			shown.Proxy != nil && shown.Proxy.Header == proxyHeader, shown.Proxy != nil && shown.Proxy.Prefix == proxyPrefix)
 	}
 
-	t.Logf("the call answered pending, with no value; nothing more comes in the %v before the member decides", holdBeforeDecision)
+	logf(t, "the call answered pending, with no value; nothing more comes in the %v before the member decides", holdBeforeDecision)
 	select {
 	case lt := <-lateCh:
 		lt.res.Wipe()
-		t.Fatal("item.proxy: an outcome came before the decision")
+		fatal(t, "item.proxy: an outcome came before the decision")
 	case <-time.After(holdBeforeDecision):
 	}
 	decided := time.Now()
@@ -361,20 +361,20 @@ func TestProxyA39(t *testing.T) {
 	case lt := <-lateCh:
 		if lt.err != nil {
 			lt.res.Wipe()
-			t.Fatalf("item.proxy, approved: error %s", safeCode(lt.err.Code))
+			fatalf(t, "item.proxy, approved: error %s", safeCode(lt.err.Code))
 		}
 		res, received = lt.res, lt.at
 	case <-time.After(6 * time.Minute):
-		t.Fatal("item.proxy: no answer 6 minutes after the approval")
+		fatal(t, "item.proxy: no answer 6 minutes after the approval")
 	}
 	defer res.Wipe()
 	if res == nil || res.Proxy == nil {
-		t.Fatal("item.proxy's answer carries no proxy value")
+		fatal(t, "item.proxy's answer carries no proxy value")
 	}
 	pv := res.Proxy
 	if pv.Host != proxyHost || string(pv.Header) != proxyHeader || string(pv.Prefix) != proxyPrefix ||
 		string(pv.Value) != proxyValue {
-		t.Fatalf("item.proxy's answer as expected: host %v, header %v, prefix %v, value %v", pv.Host == proxyHost,
+		fatalf(t, "item.proxy's answer as expected: host %v, header %v, prefix %v, value %v", pv.Host == proxyHost,
 			string(pv.Header) == proxyHeader, string(pv.Prefix) == proxyPrefix, string(pv.Value) == proxyValue)
 	}
 	// The access session lasts an hour, so the proxy lasts the seconds
@@ -388,87 +388,87 @@ func TestProxyA39(t *testing.T) {
 	// the two apart only while the clocks differ by less than that.
 	const slack = 30 * time.Second
 	if d := received.Sub(decided); d < 0 || d > slack {
-		t.Fatalf("item.proxy's answer came %v after the decision, want between 0 and %v", d.Round(time.Second), slack)
+		fatalf(t, "item.proxy's answer came %v after the decision, want between 0 and %v", d.Round(time.Second), slack)
 	}
 	if lo, hi := decided.Add(proxySecs*time.Second-slack), received.Add(proxySecs*time.Second+slack); pv.ExpiresAt.Before(lo) || pv.ExpiresAt.After(hi) {
-		t.Fatalf("item.proxy's expires_at is %v after the decision, want %v (±%v)",
+		fatalf(t, "item.proxy's expires_at is %v after the decision, want %v (±%v)",
 			pv.ExpiresAt.Sub(decided).Round(time.Second), proxySecs*time.Second, slack)
 	}
 
-	t.Log("a proxy opened with it: the header reaches the bound host, the agent's copy is dropped, the value is redacted back")
+	logln(t, "a proxy opened with it: the header reaches the bound host, the agent's copy is dropped, the value is redacted back")
 	host := newProxyHost(t)
 	addr := host.srv.Listener.Addr().String()
 	value := pv.Value
 	p, err := proxy.Open(proxy.Binding{Host: pv.Host, Header: pv.Header, Prefix: pv.Prefix, Value: pv.Value,
 		ExpiresAt: pv.ExpiresAt, Seconds: proxySecs}, proxy.DevstackHost(proxy.Options{}, host.roots, addr))
 	if err != nil {
-		t.Fatalf("proxy.Open: %v", err)
+		fatalf(t, "proxy.Open: %v", err)
 	}
 	defer p.Close()
 	status, body := proxyGet(ctx, t, p.BaseURL(), func(h http.Header) {
 		h.Set(proxyHeader, "the agent's own copy")
 	})
 	if gotHdr, gotHosts := host.seen(); len(gotHdr) != 1 || len(gotHdr[0]) != 1 || gotHdr[0][0] != proxyPrefix+proxyValue || gotHosts[0] != proxyHost {
-		t.Fatalf("the bound host got %d requests; the header as expected: %v; Host as expected: %v", len(gotHdr),
+		fatalf(t, "the bound host got %d requests; the header as expected: %v; Host as expected: %v", len(gotHdr),
 			len(gotHdr) == 1 && len(gotHdr[0]) == 1 && gotHdr[0][0] == proxyPrefix+proxyValue,
 			len(gotHosts) == 1 && gotHosts[0] == proxyHost)
 	}
 	if status.code != http.StatusOK {
-		t.Fatalf("the answer through the proxy: status %d", status.code)
+		fatalf(t, "the answer through the proxy: status %d", status.code)
 	}
 	if want := "the host got: [REDACTED]\n"; string(body) != want {
-		t.Fatalf("the answer's body: %d bytes, not %q; holds a form of the value: %v", len(body), want, holdsForm(body, forms))
+		fatalf(t, "the answer's body: %d bytes, not %q; holds a form of the value: %v", len(body), want, holdsForm(body, forms))
 	}
 	if e := status.header.Values("X-Echo"); len(e) != 1 || e[0] != "[REDACTED]" {
-		t.Fatalf("the answer's X-Echo: %d values, the one [REDACTED]: %v", len(e), len(e) == 1 && e[0] == "[REDACTED]")
+		fatalf(t, "the answer's X-Echo: %d values, the one [REDACTED]: %v", len(e), len(e) == 1 && e[0] == "[REDACTED]")
 	}
 	i := 0
 	for name, vals := range status.header {
 		for _, v := range vals {
 			if holdsForm([]byte(name+": "+v), forms) || forms.ContainsFold([]byte(name)) {
-				t.Fatalf("the answer's header field %d (a name of %d bytes) holds a form of the value", i, len(name))
+				fatalf(t, "the answer's header field %d (a name of %d bytes) holds a form of the value", i, len(name))
 			}
 			i++
 		}
 	}
 
-	t.Log("a binding for another host, dialled to the same server, is refused: the certificate is not valid for it")
+	logln(t, "a binding for another host, dialled to the same server, is refused: the certificate is not valid for it")
 	other, err := proxy.Open(proxy.Binding{Host: proxyOther, Header: []byte(proxyHeader), Value: []byte(otherValue),
 		ExpiresAt: time.Now().Add(5 * time.Minute), Seconds: 300}, proxy.DevstackHost(proxy.Options{}, host.roots, addr))
 	if err != nil {
-		t.Fatalf("proxy.Open (another host): %v", err)
+		fatalf(t, "proxy.Open (another host): %v", err)
 	}
 	status, body = proxyGet(ctx, t, other.BaseURL(), nil)
 	other.Close()
 	if want := `{"code":"certificate_invalid"}`; status.code != http.StatusBadGateway || string(body) != want {
-		t.Fatalf("another host's binding: status %d, body of %d bytes, the expected one: %v", status.code, len(body), string(body) == want)
+		fatalf(t, "another host's binding: status %d, body of %d bytes, the expected one: %v", status.code, len(body), string(body) == want)
 	}
 	if gotHdr, _ := host.seen(); len(gotHdr) != 1 {
-		t.Fatalf("the server got %d requests, want still 1", len(gotHdr))
+		fatalf(t, "the server got %d requests, want still 1", len(gotHdr))
 	}
 
-	t.Log("closed: no request gets through, and its copy of the value is zeroed")
+	logln(t, "closed: no request gets through, and its copy of the value is zeroed")
 	p.Close()
 	<-p.Done()
 	if rs, err := http.Get(p.BaseURL() + "v1/check"); err == nil {
 		rs.Body.Close()
-		t.Fatalf("a request after the close: status %d", rs.StatusCode)
+		fatalf(t, "a request after the close: status %d", rs.StatusCode)
 	}
 	if !bytes.Equal(value, make([]byte, len(value))) {
-		t.Fatal("the value is not zeroed after the close")
+		fatal(t, "the value is not zeroed after the close")
 	}
 	if gotHdr, _ := host.seen(); len(gotHdr) != 1 {
-		t.Fatalf("the bound host got %d requests", len(gotHdr))
+		fatalf(t, "the bound host got %d requests", len(gotHdr))
 	}
 
-	t.Log("denied: a second item.proxy for the bound host, pending, then denied, ends denied with no value")
+	logln(t, "denied: a second item.proxy for the bound host, pending, then denied, ends denied with no value")
 	pastCooldown()
 	deniedCh := make(chan late, 1)
 	ap = askReferred(deniedCh)
 	select {
 	case lt := <-deniedCh:
 		lt.res.Wipe()
-		t.Fatal("item.proxy: an outcome came before the denial")
+		fatal(t, "item.proxy: an outcome came before the denial")
 	case <-time.After(holdBeforeDenial):
 	}
 	denyAt := time.Now()
@@ -477,7 +477,7 @@ func TestProxyA39(t *testing.T) {
 	case lt := <-deniedCh:
 		if lt.at.Before(denyAt) {
 			lt.res.Wipe()
-			t.Fatal("item.proxy: an outcome came before the denial")
+			fatal(t, "item.proxy: an outcome came before the denial")
 		}
 		gotValue := lt.res != nil
 		lt.res.Wipe()
@@ -486,10 +486,10 @@ func TestProxyA39(t *testing.T) {
 			if lt.err != nil {
 				code = lt.err.Code
 			}
-			t.Fatalf("item.proxy, denied: a value %v, error %q", gotValue, safeCode(code))
+			fatalf(t, "item.proxy, denied: a value %v, error %q", gotValue, safeCode(code))
 		}
 	case <-time.After(6 * time.Minute):
-		t.Fatal("item.proxy: no outcome 6 minutes after the denial")
+		fatal(t, "item.proxy: no outcome 6 minutes after the denial")
 	}
 }
 
@@ -512,19 +512,19 @@ func proxyGet(ctx context.Context, t *testing.T, base string, set func(http.Head
 	t.Helper()
 	rq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"v1/check", nil)
 	if err != nil {
-		t.Fatalf("the request: %s", errKind(err))
+		fatalf(t, "the request: %s", errKind(err))
 	}
 	if set != nil {
 		set(rq.Header)
 	}
 	rs, err := http.DefaultClient.Do(rq)
 	if err != nil {
-		t.Fatalf("a request through the proxy: %s", errKind(err))
+		fatalf(t, "a request through the proxy: %s", errKind(err))
 	}
 	defer rs.Body.Close()
 	body, err := io.ReadAll(rs.Body)
 	if err != nil {
-		t.Fatalf("reading the answer: %s", errKind(err))
+		fatalf(t, "reading the answer: %s", errKind(err))
 	}
 	return answer{rs.StatusCode, rs.Header}, body
 }

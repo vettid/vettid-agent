@@ -35,26 +35,26 @@ func newTestCA(t *testing.T, host string, isCA bool) *testCA {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "devstack relay test root"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		IsCA: isCA, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	ca, _ := x509.ParseCertificate(caDER)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: host}, DNSNames: []string{host},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	return &testCA{der: caDER, leaf: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}}
 }
@@ -93,27 +93,27 @@ func TestRelayMapping(t *testing.T) {
 	addr := front(t, ca)
 	r, err := newRelay("https://relay.vettid.test", addr, ca.b64())
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	if r.URL != "https://relay.vettid.test" {
-		t.Errorf("URL %q", r.URL)
+		errorf(t, "URL %q", r.URL)
 	}
 	hc := r.HTTPClient()
 	if body, err := get(t, hc, "https://relay.vettid.test/x"); err != nil || body != "relay relay.vettid.test" {
-		t.Fatalf("mapped request: %q %v", body, err)
+		fatalf(t, "mapped request: %q %v", body, err)
 	}
 	for _, u := range []string{"https://other.vettid.test/", "https://relay.vettid.test:8443/", "https://vettid.org/", "http://relay.vettid.test/"} {
 		if _, err := get(t, hc, u); err == nil || !strings.Contains(err.Error(), "is not the dev stack's relay") {
-			t.Errorf("%s: %v", u, err)
+			errorf(t, "%s: %v", u, err)
 		}
 	}
 	other := newTestCA(t, "relay.vettid.test", true)
 	r2, err := newRelay("https://relay.vettid.test", addr, other.b64())
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	if _, err := get(t, r2.HTTPClient(), "https://relay.vettid.test/x"); err == nil || !strings.Contains(err.Error(), "unknown authority") {
-		t.Errorf("front under another root: %v", err)
+		errorf(t, "front under another root: %v", err)
 	}
 }
 
@@ -137,22 +137,22 @@ func TestRelayChecks(t *testing.T) {
 	}
 	for _, c := range cases {
 		if _, err := newRelay(c.url, c.tls, c.root); err == nil {
-			t.Errorf("accepted %q %q", c.url, c.tls)
+			errorf(t, "accepted %q %q", c.url, c.tls)
 		}
 	}
 	for _, ok := range [][2]string{{"https://relay.vettid.test", "127.0.0.1:18443"}, {"https://relay.vettid.test:443/", "[::1]:18443"}} {
 		if _, err := newRelay(ok[0], ok[1], ca.b64()); err != nil {
-			t.Errorf("refused %q %q: %v", ok[0], ok[1], err)
+			errorf(t, "refused %q %q: %v", ok[0], ok[1], err)
 		}
 	}
 	for _, bad := range []string{"https://127.0.0.1:18082", "http://10.0.0.1:18082", "http://example.com:18082", "http://127.0.0.1", "http://127.0.0.1:18082/dev", "http://u@127.0.0.1:18082"} {
 		if _, err := controlURL(bad); err == nil {
-			t.Errorf("control URL %q accepted", bad)
+			errorf(t, "control URL %q accepted", bad)
 		}
 	}
 	for _, good := range []string{"http://127.0.0.1:18082", "http://127.0.0.1:18082/", "http://localhost:18082", "http://[::1]:18082"} {
 		if _, err := controlURL(good); err != nil {
-			t.Errorf("control URL %q refused: %v", good, err)
+			errorf(t, "control URL %q refused: %v", good, err)
 		}
 	}
 }
@@ -175,18 +175,18 @@ func TestFetchRelay(t *testing.T) {
 	defer ctl.Close()
 	r, err := FetchRelay(context.Background(), ctl.URL)
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	if body, err := get(t, r.HTTPClient(), "https://relay.vettid.test/"); err != nil || body != "relay relay.vettid.test" {
-		t.Fatalf("%q %v", body, err)
+		fatalf(t, "%q %v", body, err)
 	}
 	t.Setenv(EnvControl, "")
 	if hc, err := FromEnv(context.Background()); hc != nil || err != nil {
-		t.Errorf("FromEnv without %s: %v %v", EnvControl, hc, err)
+		errorf(t, "FromEnv without %s: %v %v", EnvControl, hc, err)
 	}
 	t.Setenv(EnvControl, "http://"+ln(t))
 	if _, err := FromEnv(context.Background()); err == nil {
-		t.Error("FromEnv with nothing listening: no error")
+		errorf(t, "FromEnv with nothing listening: no error")
 	}
 }
 
@@ -195,7 +195,7 @@ func ln(t *testing.T) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	a := l.Addr().String()
 	l.Close()

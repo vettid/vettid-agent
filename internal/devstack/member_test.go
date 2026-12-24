@@ -68,18 +68,18 @@ func TestMaskedFixtures(t *testing.T) {
 		testPassword, testPIN, testPassphrase} {
 		forms := redact.Forms([]byte(v))
 		if len(forms) == 0 {
-			t.Fatalf("fixture value %d: no forms", i)
+			fatalf(t, "fixture value %d: no forms", i)
 		}
 		for j, f := range forms {
 			for _, b := range [][]byte{f, lowerEscapes(f)} {
 				if got := masked([]byte("error " + string(b) + " end")); strings.Contains(got, string(b)) {
-					t.Errorf("fixture value %d, form %d: masked prints it", i, j)
+					errorf(t, "fixture value %d, form %d: masked prints it", i, j)
 				}
 			}
 		}
 	}
 	if got := masked([]byte("error not_found")); got != `"error not_found"` {
-		t.Errorf("masked(a plain error) = %s", got)
+		errorf(t, "masked(a plain error) = %s", got)
 	}
 }
 
@@ -150,7 +150,7 @@ func (m *Member) must(ctx context.Context, args ...string) []byte {
 	m.t.Helper()
 	out, err := m.run(ctx, args...)
 	if err != nil {
-		m.t.Fatal(err)
+		fatal(m.t, err)
 	}
 	return out
 }
@@ -181,11 +181,11 @@ func (m *Member) obj(ctx context.Context, args ...string) map[string]json.RawMes
 	out := m.must(ctx, args...)
 	objs := objects(out)
 	if len(objs) == 0 {
-		m.t.Fatalf("vaultctl %s printed no object: %s", args[0], masked(out))
+		fatalf(m.t, "vaultctl %s printed no object: %s", args[0], masked(out))
 	}
 	var o map[string]json.RawMessage
 	if err := json.Unmarshal(objs[0], &o); err != nil {
-		m.t.Fatalf("vaultctl %s: %v", args[0], err)
+		fatalf(m.t, "vaultctl %s: %v", args[0], err)
 	}
 	return o
 }
@@ -204,11 +204,11 @@ func (m *Member) request(ctx context.Context, typ, body string) Response {
 	out := m.must(ctx, "request", typ, body)
 	objs := objects(out)
 	if len(objs) == 0 {
-		m.t.Fatalf("vaultctl request %s printed nothing", typ)
+		fatalf(m.t, "vaultctl request %s printed nothing", typ)
 	}
 	var r Response
 	if err := json.Unmarshal(objs[0], &r); err != nil {
-		m.t.Fatalf("vaultctl request %s: %v", typ, err)
+		fatalf(m.t, "vaultctl request %s: %v", typ, err)
 	}
 	m.keep(objs[1:])
 	return r
@@ -252,7 +252,7 @@ func (m *Member) waitEvent(ctx context.Context, typ string, match func(json.RawM
 			m.mu.Lock()
 			seen := len(m.events)
 			m.mu.Unlock()
-			m.t.Fatalf("no %s event within %v (%d other events kept)", typ, timeout, seen)
+			fatalf(m.t, "no %s event within %v (%d other events kept)", typ, timeout, seen)
 		}
 		m.keep(objects(m.must(ctx, "events", "-wait", "3s")))
 	}
@@ -282,14 +282,14 @@ func (m *Member) fieldID(ctx context.Context, item, label string) string {
 		Label string `json:"label"`
 	}
 	if err := json.Unmarshal(o["fields"], &fields); err != nil {
-		m.t.Fatalf("item get %s: fields: %v", item, err)
+		fatalf(m.t, "item get %s: fields: %v", item, err)
 	}
 	for _, f := range fields {
 		if f.Label == label && f.ID != "" {
 			return f.ID
 		}
 	}
-	m.t.Fatalf("item get %s: no field labelled %q", item, label)
+	fatalf(m.t, "item get %s: no field labelled %q", item, label)
 	return ""
 }
 
@@ -298,7 +298,7 @@ func str(t *testing.T, o map[string]json.RawMessage, k string) string {
 	t.Helper()
 	var s string
 	if err := json.Unmarshal(o[k], &s); err != nil || s == "" {
-		t.Fatalf("no string %q in an object of %d members", k, len(o))
+		fatalf(t, "no string %q in an object of %d members", k, len(o))
 	}
 	return s
 }
@@ -308,7 +308,7 @@ func field(t *testing.T, b json.RawMessage, k string) string {
 	t.Helper()
 	var o map[string]json.RawMessage
 	if err := json.Unmarshal(b, &o); err != nil {
-		t.Fatalf("not an object: %v", err)
+		fatalf(t, "not an object: %v", err)
 	}
 	return str(t, o, k)
 }
