@@ -169,6 +169,15 @@ type serviceHost struct {
 	AbortRuns func() (linkClosed func())
 	// runnersMu serializes the runners op (handle).
 	runnersMu sync.Mutex
+	// ShareAccounts gives the share op's plan: the pairing's two runner
+	// accounts' SIDs and the member's (Windows); nil where shares are not
+	// built, and the op is refused.
+	ShareAccounts func() (channel.SharePlan, error)
+	// ShareOwn are the connector's own folders, which a share may not be,
+	// hold, or be inside (AGENT-PLAN A5.5a).
+	ShareOwn []string
+	// shareMu serializes the share op (handle).
+	shareMu sync.Mutex
 	// KeyLine is what status says of the keys where the protector's name
 	// is not enough (Linux: the systemd credential, sealed to a TPM 2.0 or
 	// to the host key only); "" says nothing more.
@@ -510,6 +519,16 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 			return
 		}
 		h.runners(c.rw)
+	case channel.OpShare:
+		defer c.close()
+		// One share at a time: each reads the record and writes it again.
+		h.shareMu.Lock()
+		defer h.shareMu.Unlock()
+		_ = c.setDeadline(time.Now().Add(requestWait))
+		if c.accept() != nil {
+			return
+		}
+		h.share(c.rw, func(d time.Duration) { _ = c.setDeadline(time.Now().Add(d)) })
 	case channel.OpPair, channel.OpForget:
 		if !h.claimExclusive(ctx, c.op) {
 			_ = c.refuse(channel.ErrInUse)
@@ -922,6 +941,9 @@ func (h *serviceHost) writeSlots(w io.Writer, admin bool) {
 	}
 	if admin && h.RunLine != nil {
 		fmt.Fprintln(w, h.RunLine())
+	}
+	for _, l := range h.shareLines() {
+		fmt.Fprintln(w, l)
 	}
 }
 
