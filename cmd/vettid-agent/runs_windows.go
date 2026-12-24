@@ -1066,7 +1066,7 @@ func (ss *serviceSlots) runSpec(lease *runslots.Lease, launcher, program string,
 	s := runstart.Spec{
 		Slot: slot, RunnerName: name, RunnerSID: sid.String(), ServiceSID: ss.service,
 		Launcher: launcher, LauncherDir: filepath.Dir(launcher), Env: env,
-		Program: program, CmdLine: strings.Join(cmd, " "), Cwd: f.Path(runfolders.Work),
+		Program: program, CmdLine: strings.Join(cmd, " "), Cwd: f.Path(runfolders.Work), CwdWithin: f.Path(runfolders.Work),
 		ImageVolume: vol, ImageIndex: idx, Way: runstart.WayNone,
 		Folders: f, Record: ss.slots.Records(), Log: ss.log,
 	}

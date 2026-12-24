@@ -274,7 +274,7 @@ jobs:
                    "TestLaunchRefusals/a_junction" "TestLaunchRefusals/under_a_junction" "TestLaunchRefusals/no_folder" \
                    "TestLaunchRefusals/a_junction_the_runner_cannot_open" "TestLaunchRefusals/under_a_junction_the_runner_cannot_open" \
                    "TestLaunchRefusals/a_folder_the_runner_cannot_open" "TestLaunchRefusals/the_key_path_taken" \
-                   TestLauncherIsGUI TestNoArgsExits2 TestPipeOpenExact TestListsPinned TestParseArgs TestReportRoundTrip TestReportRefused TestStepClass; do
+                   TestLauncherIsGUI TestNoArgsExits2 TestPipeOpenExact TestListsPinned TestParseArgs TestReportRoundTrip TestReportRefused TestStepClass TestInFolder; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/launcher.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The member's administrator check (AGENT-LINUX-RUNTIME §11) judges
@@ -525,7 +525,10 @@ jobs:
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password TestStartInService/held-launcher \
                    TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
-                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestStartInService/outlive TestStartInService/stdin-after-output TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
+                   TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestStartInService/outlive TestStartInService/stdin-after-output \
+                   TestStartInService/readonly TestStartInService/readonly-writable TestStartInService/cwd-outside \
+                   TestStartInService/readonly-writable-env TestStartInService/readonly-writable-key TestStartInService/cwd-outside-env TestStartInService/cwd-outside-key \
+                   TestCheckCwdReport TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
                    TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason TestPasswordClearedAtTheLogon; do

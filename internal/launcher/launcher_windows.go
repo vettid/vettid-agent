@@ -896,13 +896,14 @@ func sameOrdinalIgnoreCase(a, b string) bool { return compareOrdinalIgnoreCase(a
 
 // InFolder says whether path is folder or below it, compared as
 // sameOrdinalIgnoreCase does, element by element: "/" is read as "\"
-// and trailing separators are dropped, so C:\a\bc is not in C:\a\b.
-// Both are drive paths, as the launcher's final path is (finalPath); a
-// path holding a NUL is in nothing.
+// and one trailing separator is dropped, so C:\a\bc is not in C:\a\b.
+// Both must be clean drive paths (cleanDrivePath), as the launcher's
+// final path is (finalPath); any other, such as C: or one with a . or ..
+// element, is in nothing and holds nothing.
 func InFolder(path, folder string) bool {
-	p := strings.TrimRight(strings.ReplaceAll(path, "/", `\`), `\`)
-	f := strings.TrimRight(strings.ReplaceAll(folder, "/", `\`), `\`)
-	if !absWindows.MatchString(p+`\`) || !absWindows.MatchString(f+`\`) {
+	p, ok1 := cleanDrivePath(path)
+	f, ok2 := cleanDrivePath(folder)
+	if !ok1 || !ok2 {
 		return false
 	}
 	if sameOrdinalIgnoreCase(p, f) {
@@ -920,6 +921,29 @@ func InFolder(path, folder string) bool {
 		return false
 	}
 	return sameOrdinalIgnoreCase(windows.UTF16ToString(pu[:len(fu)]), f)
+}
+
+// cleanDrivePath reads "/" as "\" and checks that s is a clean full
+// path on a drive: a drive letter, a colon and a separator, then
+// elements that are not empty, ".", ".." or hold a colon or a NUL, with
+// at most one trailing separator. It returns s without that separator,
+// and a drive's root as its letter and colon, so that the root holds
+// every path on its drive.
+func cleanDrivePath(s string) (string, bool) {
+	s = strings.ReplaceAll(s, "/", `\`)
+	if !absWindows.MatchString(s) || strings.ContainsRune(s, 0) {
+		return "", false
+	}
+	rest := strings.TrimSuffix(s[3:], `\`)
+	if rest == "" {
+		return s[:2], true
+	}
+	for _, e := range strings.Split(rest, `\`) {
+		if e == "" || e == "." || e == ".." || strings.Contains(e, ":") {
+			return "", false
+		}
+	}
+	return s[:3] + rest, true
 }
 
 // compareOrdinalIgnoreCase is CompareStringOrdinal with case ignored, as

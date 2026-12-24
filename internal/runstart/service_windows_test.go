@@ -385,9 +385,13 @@ type outcome struct {
 	// HeldAtResume says the held folder had passed to the starter, and
 	// was not closed, when the program's resume was tried; Closes counts
 	// its closes (heldWrap). Tag is the link read's tag on a refusal.
-	HeldAtResume bool   `json:"held_at_resume,omitempty"`
-	Closes       int    `json:"closes,omitempty"`
-	Tag          uint32 `json:"tag,omitempty"`
+	HeldAtResume bool `json:"held_at_resume,omitempty"`
+	// SecretWritten says a write to the secret pipe was made; Resumed that
+	// the program's resume was tried.
+	SecretWritten bool   `json:"secret_written,omitempty"`
+	Resumed       bool   `json:"resumed,omitempty"`
+	Closes        int    `json:"closes,omitempty"`
+	Tag           uint32 `json:"tag,omitempty"`
 	// SentinelInheritable says the sentinel's handle was inheritable in
 	// the service through the start.
 	SentinelInheritable bool `json:"sentinel_inheritable,omitempty"`
@@ -455,6 +459,12 @@ var scenarios = []scenario{
 	{Name: "readonly", ReadOnly: true},
 	{Name: "readonly-writable", ReadOnly: true, RunnerWrites: true},
 	{Name: "cwd-outside", Outside: true},
+	// The working folder is decided on the early report: refused, the
+	// secret is never written to its pipe, and the program never resumed.
+	{Name: "readonly-writable-env", Way: WayEnv, ReadOnly: true, RunnerWrites: true},
+	{Name: "readonly-writable-key", Way: WayKey, ReadOnly: true, RunnerWrites: true},
+	{Name: "cwd-outside-env", Way: WayEnv, Outside: true},
+	{Name: "cwd-outside-key", Way: WayKey, Outside: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -607,7 +617,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	spec := Spec{
 		Slot: 1, RunnerName: c.RunnerName, RunnerSID: c.RunnerSID, Password: pw, ServiceSID: c.ServiceSID,
 		Launcher: exe, LauncherDir: filepath.Dir(exe), Env: env,
-		Program: c.Program, CmdLine: windows.EscapeArg(c.Program), Cwd: cwd,
+		Program: c.Program, CmdLine: windows.EscapeArg(c.Program), Cwd: cwd, CwdWithin: cwd,
 		ImageVolume: c.ImageVolume, ImageIndex: c.ImageIndex,
 		Way: sc.Way, SecretName: testSecretName,
 		Folders: testFolders{run: run, calls: &o.Calls},
@@ -620,8 +630,21 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	if sc.Outside {
 		spec.CwdWithin = filepath.Join(run, "cw")
 	}
-	if sc.Way == WayEnv || sc.Way == WayStdin {
+	if sc.Way == WayEnv || sc.Way == WayStdin || sc.Way == WayKey {
 		spec.Value = scenarioValue(sc)
+	}
+	if sc.Way == WayKey {
+		spec.KeyPath = filepath.Join(run, "key", "secret.key")
+	}
+	secretWrite = func(h windows.Handle, b []byte) error {
+		o.SecretWritten = true
+		return writeAll(h, b)
+	}
+	if sc.Resume == "" && !sc.SlowSetUp {
+		programResume = func(th windows.Handle) (uint32, error) {
+			o.Resumed = true
+			return windows.ResumeThread(th)
+		}
 	}
 	var kept windows.Handle
 	if sc.HoldLauncher {
@@ -710,7 +733,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	if sentinel != 0 {
 		windows.CloseHandle(sentinel)
 	}
-	programResume, launcherCreated, disableCheck, heldWrap = windows.ResumeThread, creationTime, disableVerified, nil
+	programResume, launcherCreated, disableCheck, heldWrap, secretWrite = windows.ResumeThread, creationTime, disableVerified, nil, writeAll
 	if rec != nil {
 		o.Closes = rec.closes
 	}
@@ -1139,11 +1162,15 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 			t.Errorf("facts %+v, marker written %v; want the runner %s in %s, no marker", o.Facts, o.Ran, c.RunnerSID, o.Cwd)
 		}
 		return
-	case "readonly-writable":
-		refused(StepReadOnlyWrite)
-		return
-	case "cwd-outside":
-		refused(StepCwdOutside)
+	case "readonly-writable", "cwd-outside", "readonly-writable-env", "readonly-writable-key", "cwd-outside-env", "cwd-outside-key":
+		want := StepCwdOutside
+		if sc.ReadOnly {
+			want = StepReadOnlyWrite
+		}
+		refused(want)
+		if o.SecretWritten || o.Resumed || o.Ran {
+			t.Errorf("secret written %v, program resumed %v, marker %v; want none", o.SecretWritten, o.Resumed, o.Ran)
+		}
 		return
 	case "denied":
 		refused(launcher.StepCwdEntriesDenied)

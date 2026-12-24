@@ -19,15 +19,20 @@ func TestCheckCwdReport(t *testing.T) {
 		rep  launcher.Report
 		step string
 	}{
-		{"work folder", Spec{Cwd: `C:\r\work`}, launcher.Report{CwdFinal: `C:\R\Work`}, ""},
-		{"work folder elsewhere", Spec{Cwd: `C:\r\work`}, launcher.Report{CwdFinal: `C:\r\other`}, StepCwdOutside},
+		{"work folder", Spec{Cwd: `C:\r\work`, CwdWithin: `C:\r\work`}, launcher.Report{CwdFinal: `C:\R\Work`}, ""},
+		{"work folder elsewhere", Spec{Cwd: `C:\r\work`, CwdWithin: `C:\r\work`}, launcher.Report{CwdFinal: `C:\r\other`}, StepCwdOutside},
+		{"no folder to be in", Spec{Cwd: `C:\r\work`}, launcher.Report{CwdFinal: `C:\r\work`}, StepCwdOutside},
 		{"below the entry", Spec{Cwd: `C:\m\p\src`, CwdWithin: `C:\m\p`}, launcher.Report{CwdFinal: `C:\m\p\src`}, ""},
 		{"outside the entry", Spec{Cwd: `C:\m\p\src`, CwdWithin: `C:\m\p`}, launcher.Report{CwdFinal: `C:\m\q\src`}, StepCwdOutside},
-		{"no final path", Spec{Cwd: `C:\r\work`}, launcher.Report{}, StepCwdOutside},
-		{"read only, checked", Spec{Cwd: `C:\m\p`, ReadOnly: true}, launcher.Report{CwdFinal: `C:\m\p`, ReadOnlyChecked: true}, ""},
-		{"read only, not checked", Spec{Cwd: `C:\m\p`, ReadOnly: true}, launcher.Report{CwdFinal: `C:\m\p`}, StepReadOnlyWrite},
-		{"read only, writable", Spec{Cwd: `C:\m\p`, ReadOnly: true}, launcher.Report{CwdFinal: `C:\m\p`, ReadOnlyChecked: true, WriteGranted: true}, StepReadOnlyWrite},
-		{"writable, not asked", Spec{Cwd: `C:\m\p`}, launcher.Report{CwdFinal: `C:\m\p`, WriteGranted: true}, ""},
+		// These two fail if Cwd is used in place of CwdWithin.
+		{"beside the cwd, in the entry", Spec{Cwd: `C:\m\p\src`, CwdWithin: `C:\m\p`}, launcher.Report{CwdFinal: `C:\m\p\lib`}, ""},
+		{"in the cwd, outside the entry", Spec{Cwd: `C:\m\p`, CwdWithin: `C:\m\p\src`}, launcher.Report{CwdFinal: `C:\m\p`}, StepCwdOutside},
+		{"an entry not clean", Spec{Cwd: `C:\m\p`, CwdWithin: `C:`}, launcher.Report{CwdFinal: `C:\m\p`}, StepCwdOutside},
+		{"no final path", Spec{Cwd: `C:\r\work`, CwdWithin: `C:\r\work`}, launcher.Report{}, StepCwdOutside},
+		{"read only, checked", Spec{Cwd: `C:\m\p`, CwdWithin: `C:\m\p`, ReadOnly: true}, launcher.Report{CwdFinal: `C:\m\p`, ReadOnlyChecked: true}, ""},
+		{"read only, not checked", Spec{Cwd: `C:\m\p`, CwdWithin: `C:\m\p`, ReadOnly: true}, launcher.Report{CwdFinal: `C:\m\p`}, StepReadOnlyWrite},
+		{"read only, writable", Spec{Cwd: `C:\m\p`, CwdWithin: `C:\m\p`, ReadOnly: true}, launcher.Report{CwdFinal: `C:\m\p`, ReadOnlyChecked: true, WriteGranted: true}, StepReadOnlyWrite},
+		{"writable, not asked", Spec{Cwd: `C:\m\p`, CwdWithin: `C:\m\p`}, launcher.Report{CwdFinal: `C:\m\p`, WriteGranted: true}, ""},
 	} {
 		err := checkCwdReport(&c.s, &c.rep)
 		var e *Error

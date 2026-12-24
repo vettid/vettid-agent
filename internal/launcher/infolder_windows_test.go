@@ -24,6 +24,23 @@ func TestInFolder(t *testing.T) {
 		{`\\server\share\x`, `\\server\share`, false},
 		{`x\y`, `x`, false},
 		{"C:\\x\x00\\y", `C:\x`, false},
+		// Only clean drive paths, on either side.
+		{`C:\x`, `C:`, false},
+		{`C:x`, `C:\`, false},
+		{`C:\x`, `C:x`, false},
+		{`C:\a\.\b`, `C:\a`, false},
+		{`C:\a\..\b`, `C:\a`, false},
+		{`C:\b`, `C:\a\..`, false},
+		{`C:\a\b`, `C:\a\.`, false},
+		{`C:\a\\b`, `C:\a`, false},
+		{`C:\a\\`, `C:\a`, false},
+		{`C:\a:s\b`, `C:\a:s`, false},
+		{`C:\`, `C:\`, true},
+		// The prefix is cut in UTF-16 units, not bytes: U+023A (two bytes)
+		// folds to U+2C65 (three).
+		{`C:\Ⱥ\a`, `C:\ⱥ`, true},
+		{`C:\ⱥ\a`, `C:\Ⱥ`, true},
+		{`C:\Ⱥb\a`, `C:\ⱥ`, false},
 	} {
 		if got := InFolder(c.path, c.folder); got != c.in {
 			t.Errorf("InFolder(%q, %q) = %v, want %v", c.path, c.folder, got, c.in)
