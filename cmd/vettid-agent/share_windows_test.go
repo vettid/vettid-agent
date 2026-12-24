@@ -6,13 +6,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	installer "github.com/vettid/vettid-agent/internal/install"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -42,6 +45,16 @@ func dialHost(t *testing.T, th *testHost) *int {
 	t.Cleanup(func() {
 		stubReadPipe, stubDial, stubStartService, stubServiceRefusal = oldRead, oldDial, oldStart, oldRefusal
 	})
+	// The computer's share lock, in memory.
+	oldLock := shareLock
+	var lockMu sync.Mutex
+	shareLock = func() (func() error, error) {
+		if !lockMu.TryLock() {
+			return nil, installer.ErrShareLocked
+		}
+		return func() error { lockMu.Unlock(); return nil }, nil
+	}
+	t.Cleanup(func() { shareLock = oldLock })
 	// This computer's run accounts and the pairing's member are the
 	// plan's (or, where a test changes the plan's member, that one).
 	oldRunner, oldMember := planRunnerSID, planMember
@@ -263,5 +276,51 @@ func TestShareSignalsReleasedBeforeTheWalk(t *testing.T) {
 	}
 	if !inWalk {
 		t.Error("Ctrl-C was still caught during the walk")
+	}
+}
+
+// While a share command holds the computer's share lock (paused in its
+// walk), another, for the same pairing or another, is refused at once
+// with nothing recorded; the lock is free once the first ends.
+func TestShareOneAtATime(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	dir, other := testFolder(t), testFolder(t)
+	savedWrite := shareWriteStep
+	t.Cleanup(func() { shareWriteStep = savedWrite })
+	inWalk, goOn := make(chan struct{}), make(chan struct{})
+	shareWriteStep = func(f *share.Folder, a share.Accounts, write, remove bool, out io.Writer) error {
+		close(inWalk)
+		<-goOn
+		return savedWrite(f, a, write, remove, out)
+	}
+	first := make(chan int, 1)
+	go func() {
+		var out, errOut bytes.Buffer
+		first <- shareFolder("p", dir, false, false, &out, &errOut)
+	}()
+	<-inWalk
+	shareWriteStep = savedWrite
+	for _, n := range []string{"p", "q"} {
+		var out, errOut bytes.Buffer
+		start := time.Now()
+		if rc := shareFolder(n, other, true, false, &out, &errOut); rc == 0 || !strings.Contains(errOut.String(), "another share command is running") {
+			t.Errorf("pairing %s, while another command runs: %d %q", n, rc, errOut.String())
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("pairing %s waited %v", n, d)
+		}
+	}
+	close(goOn)
+	if rc := <-first; rc != 0 {
+		t.Fatalf("the first command: %d", rc)
+	}
+	rs := records(t, th)
+	if len(rs) != 1 || !strings.EqualFold(rs[0].Folder, dir) {
+		t.Errorf("records: %+v, want only the first command's", rs)
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", other, true, false, &out, &errOut); rc != 0 {
+		t.Errorf("after the first ended: %d %q", rc, errOut.String())
 	}
 }

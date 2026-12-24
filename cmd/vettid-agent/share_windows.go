@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	installer "github.com/vettid/vettid-agent/internal/install"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/share"
 )
@@ -29,6 +30,13 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 		fmt.Fprintf(stderr, "vettid-agent share: %s\n", text)
 		return 1
 	}
+	// One share command at a time on the computer, for every pairing,
+	// held until this one exits (chosen; not in the spec).
+	unlock, err := shareLock()
+	if err != nil {
+		return fail(fmt.Sprintf("%v; nothing was changed", err))
+	}
+	defer unlock()
 	own, err := ownFolders()
 	if err != nil {
 		return fail(fmt.Sprintf("the connector's own folders can't be read, so nothing was changed: %v", err))
@@ -140,6 +148,9 @@ var (
 
 // shareHold is share.Hold; a variable for tests.
 var shareHold = share.Hold
+
+// shareLock is installer.ShareLock; a test seam.
+var shareLock = installer.ShareLock
 
 // shareWriteStep is shareWrite; a test seam.
 var shareWriteStep = shareWrite

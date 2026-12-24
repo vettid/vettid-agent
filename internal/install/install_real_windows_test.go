@@ -3,10 +3,13 @@
 package install
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -275,4 +278,86 @@ func TestInstallLockKeepsOtherFile(t *testing.T) {
 	if b, err := os.ReadFile(other); err != nil || string(b) != "not the lock" {
 		t.Errorf("the other file: %q, %v", b, err)
 	}
+}
+
+// shareLockHoldEnv, set by TestShareLock for a copy of the test program,
+// makes that copy take the share lock in the folder it names and wait.
+const shareLockHoldEnv = "VETTID_AGENT_TEST_SHARE_LOCK_HOLD"
+
+func init() {
+	dir := os.Getenv(shareLockHoldEnv)
+	if dir == "" {
+		return
+	}
+	if _, err := shareLockAt(dir); err != nil {
+		fmt.Println("not held:", err)
+		os.Exit(1)
+	}
+	fmt.Println("held")
+	time.Sleep(time.Minute)
+	os.Exit(0)
+}
+
+// One share command at a time on the computer: a second taker is refused
+// at once; the lock is free once its holder ends, even killed.
+func TestShareLock(t *testing.T) {
+	requireElevatedInstall(t)
+	dir := filepath.Join(t.TempDir(), "VettID")
+	if _, err := shareLockAt(dir); err == nil {
+		t.Fatal("taken with no shared folder")
+	}
+	if _, err := makeFolder(dir, sharedFolderSDDL, false); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := shareLockAt(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := shareLockAt(dir); !errors.Is(err, ErrShareLocked) {
+		t.Errorf("the second taker: %v, want ErrShareLocked", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the second taker waited %v", d)
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	u2, err := shareLockAt(dir)
+	if err != nil {
+		t.Fatalf("after the release: %v", err)
+	}
+	u2()
+
+	// Held by another process, which is then killed.
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), shareLockHoldEnv+"="+dir)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, _ := bufio.NewReader(out).ReadString('\n')
+	if strings.TrimSpace(line) != "held" {
+		cmd.Process.Kill()
+		t.Fatalf("the other process: %q", line)
+	}
+	if _, err := shareLockAt(dir); !errors.Is(err, ErrShareLocked) {
+		t.Errorf("while another process holds it: %v, want ErrShareLocked", err)
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	var u3 func() error
+	for end := time.Now().Add(5 * time.Second); ; {
+		if u3, err = shareLockAt(dir); err == nil || time.Now().After(end) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("after its holder was killed: %v", err)
+	}
+	u3()
 }
