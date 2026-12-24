@@ -898,11 +898,33 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 		cl.done <- result{err: cl.ctx.Err()}
 		return
 	}
+	if ctx.Err() != nil {
+		// Run has ended: nothing more is deposited (its end reaches the
+		// deposit's context below only through a goroutine).
+		cl.done <- result{err: ErrStopped}
+		return
+	}
 	if c.refused {
 		cl.done <- result{err: ErrRefused}
 		return
 	}
-	id, err := c.dev.SendWithID(ctx, cl.id, cl.typ, cl.body)
+	// The deposit stops when the call's context ends too, not only Run's:
+	// a refused deposit is tried again after the relay's retry_after, and a
+	// caller gone meanwhile (a request abandoned, or past its deadline) must
+	// not have its copy land later. Only a POST already on the wire is out
+	// of reach.
+	// The deposit's context is the call's own, so no retry starts once the
+	// caller is gone; Run's end cancels it too.
+	sctx, cancel := context.WithCancel(cl.ctx)
+	defer cancel()
+	defer context.AfterFunc(ctx, cancel)()
+	id, err := c.dev.SendWithID(sctx, cl.id, cl.typ, cl.body)
+	if err != nil && ctx.Err() == nil && cl.ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		// Withdrawn by its caller (gone, or past its deadline): no failed
+		// send to warn of.
+		cl.done <- result{err: cl.ctx.Err()}
+		return
+	}
 	if err != nil {
 		c.sendFailed(ctx, err)
 		switch w := relayRetryAfter(err); {

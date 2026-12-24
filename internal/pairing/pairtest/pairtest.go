@@ -66,11 +66,14 @@ const (
 
 // Vault is the relay and the vault's pairing side.
 type Vault struct {
-	srv      *httptest.Server
-	alt      *httptest.Server
-	ik       ed25519.PrivateKey
-	kem      *suite.PrivateKey
-	relayKey ed25519.PrivateKey
+	// depositsRefused counts the device's deposits DepositError refused
+	// (mu).
+	depositsRefused int
+	srv             *httptest.Server
+	alt             *httptest.Server
+	ik              ed25519.PrivateKey
+	kem             *suite.PrivateKey
+	relayKey        ed25519.PrivateKey
 
 	mu sync.Mutex
 	// RegisterError, if set, makes register answer with this status
@@ -311,6 +314,9 @@ func (v *Vault) URL() string { return v.srv.URL }
 func (v *Vault) relayPK() ed25519.PublicKey { return v.relayKey.Public().(ed25519.PublicKey) }
 
 func (v *Vault) mailbox() string { return handshake.MailboxID(v.relayPK()) }
+
+// Mailbox is the vault's mailbox id, the path the device deposits to.
+func (v *Vault) Mailbox() string { return v.mailbox() }
 
 func (v *Vault) relayClient() *relayclient.Client { return relayclient.New(v.srv.URL, v.relayKey) }
 
@@ -715,6 +721,14 @@ func (v *Vault) SetDepositError(e *RelayError) {
 	v.DepositError = e
 }
 
+// DepositsRefused is how many of the device's deposits DepositError has
+// refused.
+func (v *Vault) DepositsRefused() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.depositsRefused
+}
+
 // SetCollectError sets CollectError while the vault runs.
 func (v *Vault) SetCollectError(e *RelayError) {
 	v.mu.Lock()
@@ -844,6 +858,8 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 			var onInit func()
 			if v.session == nil {
 				fail, onInit = v.InitError, v.OnInit
+			} else if fail != nil {
+				v.depositsRefused++
 			}
 			v.mu.Unlock()
 			if onInit != nil {
