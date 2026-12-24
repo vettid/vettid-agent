@@ -1081,7 +1081,8 @@ func TestWalkRenamedInTheWalk(t *testing.T) {
 
 // A shared folder owned by one of the pairing's run accounts is refused
 // in every mode, before anything is written. (The run account here is
-// this process's user, who owns what it makes.)
+// this process's user, made the folder's owner: an elevated process's
+// new folders are owned by Administrators.)
 func TestRunnerOwnedFolderRefused(t *testing.T) {
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -1093,6 +1094,9 @@ func TestRunnerOwnedFolderRefused(t *testing.T) {
 	}
 	dir := filepath.Join(realTemp(t), "shared")
 	mkdirs(t, dir)
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, u.User.Sid, nil, nil, nil); err != nil {
+		t.Fatalf("making this user the folder's owner: %v", err)
+	}
 	f := hold(t, dir)
 	defer f.Close()
 	was := aclOf(t, dir)
