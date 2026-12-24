@@ -35,6 +35,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/redact"
@@ -53,6 +54,7 @@ const runsStartAfterApproval = true
 // runAsker is the request client's run (request.Client.Run).
 type runAsker interface {
 	Run(ctx context.Context, r request.RunRequest) (*request.Outcome, error)
+	Catalog(ctx context.Context) (*request.Outcome, error)
 }
 
 // runSlotOps is serviceSlots' side of a tool's run; a seam for tests.
@@ -113,7 +115,7 @@ const (
 	TextTwoRunning      = "Two programs are already running with secrets. Wait for one to finish, then try again."
 	TextSlotOutOfUse    = "No program can run now: the connector's run slots were not cleaned up after their last runs and stay out of use. Tell your administrator; `vettid-agent status` says which."
 	TextShareInProgress = "The program was not started: an administrator is changing a folder shared with this connector's runs. Ask again once that is done."
-	TextRunCwdLater     = "This version of the connector cannot run a program in a folder you choose yet. Leave out cwd: the program then runs in a folder of its own."
+	TextCwdNoCatalog    = "Your vault's list of items did not come in time, so the folder could not be checked and nothing was run. Try again."
 	TextRunValue        = "The secret's value is empty, or holds characters that can't be passed this way, so nothing was run."
 	TextRunStopped      = "The program was stopped before it finished: the connector's service stopped, or the run was ended. Its output is not shown."
 	TextRunUnconfirmed  = "The program started, but VettID could not confirm how its run ended, so its output is not shown. Tell your administrator; `vettid-agent status` says more."
@@ -130,8 +132,6 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 	switch {
 	case !ok || len(c.Argv) == 0:
 		return nil, &request.Error{Code: runs.CodeBadRequest, Text: "The request is not valid."}
-	case c.Cwd != "":
-		return nil, &request.Error{Code: runs.CodeBadRequest, Text: TextRunCwdLater}
 	}
 	if c.Name != "" && !runs.ValidName(c.Name) {
 		return nil, &request.Error{Code: runs.CodeBadRequest, Text: "The variable name " + c.Name + " is not allowed."}
@@ -153,15 +153,32 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 	if err != nil {
 		return nil, t.refusal(err)
 	}
+	// A member folder: its entry in the item's folders, from a catalog
+	// read now, in this vault session (AGENT-PLAN §4.9), before a slot
+	// is reserved. Its share is checked once the run is armed.
+	var cwd *memberCwd
+	if c.Cwd != "" {
+		e, err := t.cwdEntry(ctx, c.ItemID, c.Cwd)
+		var ce *cwdRefused
+		switch {
+		case errors.As(err, &ce):
+			return nil, t.refusal(err)
+		case err != nil:
+			// The catalog's own outcome, as leash.list_available's.
+			return nil, err
+		}
+		cwd = &memberCwd{path: c.Cwd, entry: e}
+	}
 	// The slot is reserved before item.run is sent (AGENT-PLAN §4.9), so
 	// a value never arrives for a run that can't start.
 	rr, o, ok := t.slots.reserveRun(ctx, t.h, program)
 	if !ok {
 		return nil, t.refusal(o.Err)
 	}
+	rr.cwd = cwd
 	ref := &referred{t: t, rr: rr, caller: callerOf(ctx), o: o, way: way, name: c.Name, args: c.Argv[1:], vars: vars, timeout: c.Timeout}
 	out, err := t.reqs.Run(ctx, request.RunRequest{ItemID: c.ItemID, FieldID: c.FieldID, Program: rr.path, SHA256: rr.sha,
-		Argv: c.Argv, How: c.How, Name: c.Name, Env: c.Env, Late: ref.late})
+		Argv: c.Argv, Cwd: c.Cwd, How: c.How, Name: c.Name, Env: c.Env, Late: ref.late})
 	var ue *request.Error
 	switch {
 	case err == nil && out != nil && out.Pending:
@@ -735,7 +752,10 @@ func (t *toolRuns) refusal(err error) error {
 	t.log.Warn("a run was refused", "err", err)
 	var se *runstart.Error
 	var re *runs.Error
+	var ce *cwdRefused
 	switch {
+	case errors.As(err, &ce):
+		return &request.Error{Code: codeCwdNotAllowed, Text: ce.text, Where: "cwd"}
 	case errors.Is(err, errTwoRunning):
 		return &request.Error{Code: "rate_limited_local", Text: TextTwoRunning}
 	case errors.Is(err, errSlotOutOfUse):
@@ -764,4 +784,79 @@ func envVars(env map[string]string) []runs.Var {
 		out = append(out, runs.Var{Name: k, Value: env[k]})
 	}
 	return out
+}
+
+// codeCwdNotAllowed is the vault's code for a cwd outside the item's
+// folders (VAULT-MESSAGING 0.93.0), which the connector also answers for
+// a folder not shared on this computer, outside the shared folder, or
+// shared with write for a read-only entry (AGENT-PLAN §4.5, §4.9).
+const codeCwdNotAllowed = "cwd_not_allowed"
+
+// TextCwdReadOnly is AGENT-PLAN §11 "Read-only folder, share writable":
+// %[1]s is the shared folder, %[2]s the pairing's name.
+const TextCwdReadOnly = "%[1]s is read only for this item, but it is shared with write access on this computer. Ask your administrator to share it read only (`vettid-agent share --name %[2]s %[1]s`, without `--write`), or allow changes to it for this item on your phone."
+
+// memberCwd is a run's cwd in a member folder (AGENT-PLAN §4.9): the
+// path as given (clean, never resolved) and the item's folders entry it
+// is in.
+type memberCwd struct {
+	path  string
+	entry request.CatalogFolder
+}
+
+// cwdRefused is a run refused for its cwd: cwd_not_allowed with text.
+type cwdRefused struct {
+	text string
+	err  error
+}
+
+func (e *cwdRefused) Error() string {
+	if e.err != nil {
+		return "the working folder: " + e.err.Error()
+	}
+	return "the working folder: " + e.text
+}
+
+func (e *cwdRefused) Unwrap() error { return e.err }
+
+// cwdNotShared is the refusal of a cwd not in the item's folders, not in
+// a shared folder, or found elsewhere by the launcher.
+func cwdNotShared(err error) *cwdRefused {
+	return &cwdRefused{text: request.TextCwdNotShared, err: err}
+}
+
+// cwdEntry reads the catalog and returns the entry of item's folders
+// that cwd is in, the folder itself or one above it (compared as the
+// launcher compares a final path, case ignored): cwd_not_allowed when
+// none is. Were two to hold it (the vault refuses nested entries), the
+// deeper is returned, read only if either is (fail secure). A catalog
+// not answered now refuses the run; the vault decides again on item.run.
+func (t *toolRuns) cwdEntry(ctx context.Context, item, cwd string) (request.CatalogFolder, error) {
+	out, err := t.reqs.Catalog(ctx)
+	switch {
+	case err != nil:
+		return request.CatalogFolder{}, err
+	case out == nil || out.Result == nil:
+		return request.CatalogFolder{}, &request.Error{Code: runs.CodeRunFailed, Text: TextCwdNoCatalog}
+	}
+	found, write := request.CatalogFolder{}, true
+	for _, it := range out.Result.Catalog {
+		if it.ItemID != item {
+			continue
+		}
+		for _, f := range it.Folders {
+			if !launcher.InFolder(cwd, f.Path) {
+				continue
+			}
+			write = write && f.Write
+			if len(f.Path) > len(found.Path) {
+				found = f
+			}
+		}
+	}
+	if found.Path == "" {
+		return request.CatalogFolder{}, cwdNotShared(fmt.Errorf("%q is in none of the item's folders", cwd))
+	}
+	found.Write = write
+	return found, nil
 }

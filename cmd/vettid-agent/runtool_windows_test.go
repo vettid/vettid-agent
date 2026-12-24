@@ -47,6 +47,8 @@ type fakeSlotOps struct {
 	gate chan struct{}
 	// launchCtx is the context launch was given.
 	launchCtx context.Context
+	// armCwd is the member folder armRun was given.
+	armCwd *memberCwd
 }
 
 // add records a call.
@@ -73,8 +75,11 @@ func (f *fakeSlotOps) releaseRun(holder, reservedRun) error {
 	return nil
 }
 
-func (f *fakeSlotOps) armRun(_ holder, _ reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (preparedRun, runOutcome, bool) {
+func (f *fakeSlotOps) armRun(_ holder, rr reservedRun, args []string, env []runs.Var, sec runSecret, o runOutcome) (preparedRun, runOutcome, bool) {
 	f.add("arm")
+	f.mu.Lock()
+	f.armCwd = rr.cwd
+	f.mu.Unlock()
 	if f.panicIn == "arm" {
 		panic("arm")
 	}
@@ -114,6 +119,22 @@ type fakeAsker struct {
 	got    []request.RunRequest
 	answer func(ctx context.Context) (*request.Outcome, error)
 	value  []byte
+	// folders are testRunItem's in the catalog; catalog, if set, is its
+	// answer instead. catalogs counts the reads.
+	folders  []request.CatalogFolder
+	catalog  func() (*request.Outcome, error)
+	catalogs int
+}
+
+func (a *fakeAsker) Catalog(context.Context) (*request.Outcome, error) {
+	a.catalogs++
+	if a.catalog != nil {
+		return a.catalog()
+	}
+	return &request.Outcome{Result: &request.Result{Op: request.OpCatalog, Catalog: []request.CatalogItem{
+		{ItemID: "01JB2Z6V9K3M4N5P6Q7R8S9XY0", Folders: []request.CatalogFolder{{Path: `C:\work`, Write: true}}},
+		{ItemID: testRunItem, Folders: a.folders},
+	}}}, nil
 }
 
 func (a *fakeAsker) Run(ctx context.Context, r request.RunRequest) (*request.Outcome, error) {
@@ -205,6 +226,47 @@ func TestToolRunOrder(t *testing.T) {
 	}
 }
 
+// TestToolRunMemberCwd: a cwd in one of the item's folders, from a
+// catalog read for the call, is sent as given and armed with its entry;
+// below a read-only entry nested in a writable one (which the vault
+// refuses), the entry is the deeper and read only. A run without cwd
+// reads no catalog.
+func TestToolRunMemberCwd(t *testing.T) {
+	for _, tc := range []struct {
+		cwd     string
+		folders []request.CatalogFolder
+		want    request.CatalogFolder
+	}{
+		{`C:\M\Proj\src`, []request.CatalogFolder{{Path: `C:\m\docs`, Write: true}, {Path: `C:\m\proj`}}, request.CatalogFolder{Path: `C:\m\proj`}},
+		{`C:\m\docs`, []request.CatalogFolder{{Path: `C:\m\docs`, Write: true}}, request.CatalogFolder{Path: `C:\m\docs`, Write: true}},
+		{`C:\m\a\b`, []request.CatalogFolder{{Path: `C:\m`, Write: true}, {Path: `C:\m\a`}}, request.CatalogFolder{Path: `C:\m\a`}},
+		{`C:\m\a\b`, []request.CatalogFolder{{Path: `C:\m\a`, Write: true}, {Path: `C:\m`}}, request.CatalogFolder{Path: `C:\m\a`}},
+	} {
+		f := &fakeSlotOps{reserveOK: true, armOK: true, reserveO: runOutcome{Slot: 1},
+			launched: runOutcome{Slot: 1, Started: true, Exited: true, LinkRead: true}}
+		a := &fakeAsker{folders: tc.folders}
+		a.answer = valueAnswer(a, "v")
+		c := call("env", "TOKEN")
+		c.Cwd = tc.cwd
+		if _, err := newTestToolRuns(f, a).Run(memberCtx(), c); err != nil {
+			t.Fatalf("%s: %v", tc.cwd, err)
+		}
+		if len(a.got) != 1 || a.got[0].Cwd != tc.cwd || a.catalogs != 1 {
+			t.Errorf("%s: sent %+v, %d catalog reads", tc.cwd, a.got, a.catalogs)
+		}
+		if f.armCwd == nil || f.armCwd.path != tc.cwd || f.armCwd.entry != tc.want {
+			t.Errorf("%s: armed with %+v, want %+v", tc.cwd, f.armCwd, tc.want)
+		}
+	}
+	f := &fakeSlotOps{reserveOK: true, armOK: true, reserveO: runOutcome{Slot: 1},
+		launched: runOutcome{Slot: 1, Started: true, Exited: true, LinkRead: true}}
+	a := &fakeAsker{}
+	a.answer = valueAnswer(a, "v")
+	if _, err := newTestToolRuns(f, a).Run(memberCtx(), call("env", "TOKEN")); err != nil || a.catalogs != 0 || f.armCwd != nil {
+		t.Errorf("no cwd: %v, %d catalog reads, armed with %+v", err, a.catalogs, f.armCwd)
+	}
+}
+
 // TestToolRunRefusedBeforeSend: what the run rules refuse, a program not
 // found and a slot not free are answered before anything is sent, and a
 // slot reserved is given back.
@@ -217,8 +279,19 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 		text      string
 		reserved  bool
 		reserveOK bool
+		folders   []request.CatalogFolder
+		catalog   func() (*request.Outcome, error)
 	}{
-		{desc: "cwd", edit: func(c *mcp.RunCall) { c.Cwd = `C:\work` }, code: "bad_request", text: TextRunCwdLater},
+		// A cwd in none of the item's folders (another item's here).
+		{desc: "cwd", edit: func(c *mcp.RunCall) { c.Cwd = `C:\work` }, code: "cwd_not_allowed", text: request.TextCwdNotShared},
+		{desc: "cwd beside a folder", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\project` },
+			code: "cwd_not_allowed", text: request.TextCwdNotShared},
+		{desc: "cwd above a folder", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, edit: func(c *mcp.RunCall) { c.Cwd = `C:\m` },
+			code: "cwd_not_allowed", text: request.TextCwdNotShared},
+		{desc: "catalog pending", catalog: func() (*request.Outcome, error) { return &request.Outcome{Pending: true, RequestID: "r"}, nil },
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "run_failed", text: TextCwdNoCatalog},
+		{desc: "catalog refused", catalog: func() (*request.Outcome, error) { return nil, &request.Error{Code: "vault_locked", Text: "locked"} },
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "vault_locked", text: "locked"},
 		{desc: "a refused secret name", edit: func(c *mcp.RunCall) { c.Name = "NODE_OPTIONS" }, code: "bad_request"},
 		{desc: "a minimal name", edit: func(c *mcp.RunCall) { c.Name = "APPDATA" }, code: "bad_request"},
 		{desc: "a refused env name", edit: func(c *mcp.RunCall) { c.Env = map[string]string{"GIT_SSH_COMMAND": "x"} }, code: "bad_request"},
@@ -235,7 +308,7 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 		{desc: "held runs", reserveO: runOutcome{Err: errors.New("runs are held")}, reserved: true, code: "run_failed", text: TextRunFailed},
 	} {
 		f := &fakeSlotOps{reserveOK: tc.reserveOK, reserveO: tc.reserveO}
-		a := &fakeAsker{}
+		a := &fakeAsker{folders: tc.folders, catalog: tc.catalog}
 		a.answer = valueAnswer(a, "v")
 		c := call("env", "TOKEN")
 		if tc.edit != nil {
