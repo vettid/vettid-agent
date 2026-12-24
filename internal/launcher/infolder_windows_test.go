@@ -36,6 +36,8 @@ func TestInFolder(t *testing.T) {
 		{`C:\a\\`, `C:\a`, false},
 		{`C:\a:s\b`, `C:\a:s`, false},
 		{`C:\`, `C:\`, true},
+		{`C:\\`, `C:\`, false},
+		{`C:\x`, `C:\\`, false},
 		// The prefix is cut in UTF-16 units, not bytes: U+023A (two bytes)
 		// folds to U+2C65 (three).
 		{`C:\Ⱥ\a`, `C:\ⱥ`, true},

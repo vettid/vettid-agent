@@ -541,10 +541,10 @@ var errBadSpec = errors.New("runstart: the spec is not complete")
 // checks, the program's resume and the check after it). On a refusal it
 // returns *Error, having removed what it made; with Pending set, some of
 // it could not be removed, and Error.Finish tries again. A Spec without
-// Folders or Record, or with an unknown Way, is refused before anything
-// is made (errBadSpec).
+// Folders, Record or CwdWithin, or with an unknown Way, is refused before
+// anything is made (errBadSpec).
 func Start(s Spec) (*Run, error) {
-	if s.Folders == nil || s.Record == nil || s.Way < WayNone || s.Way > WayStdin {
+	if s.Folders == nil || s.Record == nil || s.CwdWithin == "" || s.Way < WayNone || s.Way > WayStdin {
 		return nil, errBadSpec
 	}
 	st := &starter{s: s, log: s.Log}
@@ -901,8 +901,11 @@ func (st *starter) sendSecret(deadline time.Time) error {
 	if early.Kind != launcher.KindEarly || early.LogonSID != st.logon {
 		return refuse(StepLauncherReport, fmt.Errorf("the early report: kind %q, logon SID %s, the token's %s", early.Kind, early.LogonSID, st.logon))
 	}
-	// The working folder is decided before the value leaves the service:
-	// a run refused for it never has its secret in the launcher.
+	// The working folder is decided on the early report before the value
+	// leaves the service: a run refused here never has its secret in the
+	// launcher. A refusal on the final report, or by the later checks of
+	// the folder, comes after the hand-over; the program is still never
+	// resumed.
 	if err := checkCwdReport(&st.s, early); err != nil {
 		return err
 	}

@@ -934,9 +934,12 @@ func cleanDrivePath(s string) (string, bool) {
 	if !absWindows.MatchString(s) || strings.ContainsRune(s, 0) {
 		return "", false
 	}
+	if s[3:] == "" {
+		return s[:2], true
+	}
 	rest := strings.TrimSuffix(s[3:], `\`)
 	if rest == "" {
-		return s[:2], true
+		return "", false // C:\\
 	}
 	for _, e := range strings.Split(rest, `\`) {
 		if e == "" || e == "." || e == ".." || strings.Contains(e, ":") {

@@ -10,7 +10,7 @@ import (
 )
 
 // The service decides on the launcher's report of the working folder: its
-// final path is in CwdWithin (Cwd when empty), and a read-only run needs
+// final path is in CwdWithin (refused when empty), and a read-only run needs
 // the read-only check run and finding no write right.
 func TestCheckCwdReport(t *testing.T) {
 	for _, c := range []struct {

@@ -1127,6 +1127,11 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	}
 	switch sc.Name {
+	case "env":
+		// The hooks the refusals rely on are live: here both fire.
+		if !o.SecretWritten || !o.Resumed {
+			t.Errorf("secret written %v, program resumed %v; want both", o.SecretWritten, o.Resumed)
+		}
 	case "plain":
 		// Nothing of the run is left at its end.
 		if !o.JobEmpty || o.Processes != 0 {
