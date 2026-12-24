@@ -401,6 +401,13 @@ type entry struct {
 	sentWith pairing.Access
 	poke     chan struct{} // buffered 1: the deadline may have changed
 	finished chan struct{} // closed when done
+	// ctx is the request's lifetime (set by do before the request runs):
+	// it ends at Close, when the tool call ends without the id
+	// (abandoned), and once e is done. Every copy is sent under it, so a
+	// copy the connection has not deposited yet is not deposited after
+	// the tool call is abandoned.
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	// Client.mu (set by do before the request runs; then written only by
 	// its goroutine, in askAgain):
@@ -605,6 +612,7 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		c.mu.Unlock()
 		return nil, ErrTooMany
 	}
+	e.ctx, e.cancel = context.WithCancel(c.life)
 	c.entries[id] = e
 	c.wg.Add(1)
 	c.mu.Unlock()
@@ -636,9 +644,12 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	}
 	if ctx.Err() != nil {
 		// The tool call ended before it got the id: nobody can collect
-		// the result, so it is dropped when it arrives.
+		// the result, so it is dropped when it arrives, and no copy of
+		// the request is deposited from now on: one the connection has
+		// not deposited yet is withdrawn, and none is sent again.
 		e.abandoned = true
 		c.mu.Unlock()
+		e.cancel()
 		return nil, ctx.Err()
 	}
 	e.handed = true
@@ -1013,6 +1024,14 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 	var deposited time.Time // when the last copy the vault was given was sent (zero: none)
 	for n := 0; n <= Retransmissions; n++ {
 		if n > 0 {
+			// A tool call that ended without the id: nobody can collect
+			// the answer, so nothing more is sent (the vault would run
+			// it, and may ask the member).
+			if c.isAbandoned(e) {
+				c.log.Info("agent.request not sent again: nobody waits for it", "op", e.op, "id", e.id)
+				c.finish(e, nil, c.unreachableEnd())
+				return nil
+			}
 			c.log.Info("agent.request sent again", "op", e.op, "id", e.id, "inner_id", e.wire, "attempt", n+1)
 		}
 		last = time.Now()
@@ -1023,6 +1042,12 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 		switch {
 		case c.life.Err() != nil:
 			c.finish(e, nil, ErrStopped)
+			return nil
+		case c.isAbandoned(e):
+			// The copy was withdrawn, or its wait cut short, when the
+			// tool call ended without the id; no other copy follows.
+			c.log.Info("agent.request ended: nobody waits for it", "op", e.op, "id", e.id)
+			c.finish(e, nil, c.unreachableEnd())
 			return nil
 		case errors.Is(err, vaultconn.ErrRefused):
 			c.finish(e, nil, ErrRefused)
@@ -1063,23 +1088,16 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 				return nil
 			}
 			c.log.Warn("agent.request not sent", "op", e.op, "id", e.id, "wait", d.Round(time.Second).String())
+			// The pause ends early when the tool call ends without the
+			// id; the check at the next copy then ends the request.
 			t := time.NewTimer(d)
 			select {
 			case <-t.C:
-			case <-c.life.Done():
+			case <-e.ctx.Done():
 				t.Stop()
-				c.finish(e, nil, ErrStopped)
-				return nil
 			}
-			// A tool call that ended without the id during the pause:
-			// nobody can collect the answer, so nothing more is sent
-			// (the vault would run it, and may ask the member).
-			c.mu.Lock()
-			abandoned := e.abandoned
-			c.mu.Unlock()
-			if abandoned {
-				c.log.Info("agent.request not sent again: nobody waits for it", "op", e.op, "id", e.id)
-				c.finish(e, nil, c.unreachableEnd())
+			if c.life.Err() != nil {
+				c.finish(e, nil, ErrStopped)
 				return nil
 			}
 		}
@@ -1091,6 +1109,13 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 	c.unanswered(deposited)
 	c.finish(e, nil, c.unreachableEnd())
 	return nil
+}
+
+// isAbandoned reports whether e's tool call ended without its id.
+func (c *Client) isAbandoned(e *entry) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return e.abandoned
 }
 
 // unanswered calls OnUnanswered when the vault has sent nothing at all
@@ -1130,7 +1155,7 @@ func (c *Client) deadline(e *entry, start time.Time) time.Time {
 // attempt sends one copy of e's request and waits for its answer until
 // the deadline, which approval.waiting may move while it waits.
 func (c *Client) attempt(e *entry) (*vaultconn.Response, error) {
-	ctx, cancel := context.WithCancel(c.life)
+	ctx, cancel := context.WithCancel(e.ctx)
 	defer cancel()
 	start := time.Now()
 	timedOut := make(chan struct{})
@@ -1364,6 +1389,7 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		c.log.Warn("agent.request: a value that came after its tool call ended was not used", "op", e.op, "id", e.id, "referred", e.waiting)
 	}
 	e.done, e.res, e.err = true, res, err
+	e.cancel()
 	if finishHook != nil {
 		finishHook()
 	}
