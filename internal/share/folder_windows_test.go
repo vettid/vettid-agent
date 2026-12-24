@@ -1439,3 +1439,28 @@ func setProtectedList(t *testing.T, path, s string) {
 		t.Fatal(err)
 	}
 }
+
+// A folder closed twice closes its handle once: a handle opened in
+// between, which may get the same number, still works afterwards.
+func TestFolderCloseTwice(t *testing.T) {
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f, err := Hold(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(ev)
+	if err := f.Close(); err != nil {
+		t.Errorf("the second close: %v", err)
+	}
+	if err := windows.SetEvent(ev); err != nil {
+		t.Errorf("a handle opened between the closes no longer works: %v", err)
+	}
+}
