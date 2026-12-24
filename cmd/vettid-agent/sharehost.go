@@ -20,8 +20,8 @@ const (
 	textShareNotBuilt   = "Shared folders are not built for this system."
 	textShareUnfinished = "The folder's access list was not confirmed written, so the share stays recorded as unfinished, and status shows it. Run share again to finish it."
 	textUnshareUnfinish = "The folder's entries were not confirmed removed, so the share stays recorded as being removed, and status shows it. Run share --remove again to finish it."
-	textShareRunLive    = "A run of this pairing is live, so nothing was changed: a run that started before a change could keep the access it had. Wait for it to end, or restart the connector service, which ends it, then run the command again."
-	textShareRunNotEnd  = "The end of a run of this pairing is not confirmed yet, so nothing was changed. Wait a little, or restart the connector service, which ends it, then run the command again."
+	textShareRunLive    = "A run of this pairing is live, so nothing was changed: a run that started before a change could keep the access it had. Wait for it to end, or restart the connector service, which ends it, then run the command again. If runs keep starting, first close the program that asks for them."
+	textShareRunNotEnd  = "The end of a run of this pairing is not confirmed yet, so nothing was changed. Wait a little, or restart the connector service, then run the command again. If it stays, `vettid-agent status` says why."
 )
 
 // share answers the share op (an elevated administrator only, Admit;

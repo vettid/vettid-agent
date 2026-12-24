@@ -350,9 +350,14 @@ the folder: with `--write`, `share` names the ones you own, since runs
 can change them there too; one a run account owns stops `share`, which
 then says to delete it, and one anyone else owns stops it and says to
 move it out. Name the folder by its real path. `share` is refused while
-a run of the pairing is live (wait for it to end, or restart the
-service), and runs don't start while it works; one `share` runs at a
-time on the computer, for every pairing. `status`
+a run of the pairing that has started is live (wait for it to end, or
+restart the service), and no run starts while it works; a request still
+waiting for approval doesn't stop it, but if it is approved meanwhile
+it must be made again. One `share` runs at a time on the computer, for
+every pairing. A folder can be shared with the pairings of one member
+only. Don't move things inside the folder while `share` works: an item
+moved meanwhile may keep the permissions it had; run the command again.
+`status`
 lists the shares, and one that stopped part way as unfinished; a run
 can't start in that folder until `share` is run again. Uninstall does
 not yet take the shares' permissions away: remove each share first.
