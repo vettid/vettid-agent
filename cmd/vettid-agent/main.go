@@ -27,6 +27,7 @@ var commands = []command{
 	{name: "mcp", summary: "run as the MCP server of an MCP client, over standard input and output", run: runMCP},
 	{name: "status", summary: "show the saved pairing and access state", run: runStatus},
 	{name: "forget", summary: "delete this connector's keys and state (not yet available; with --name, a connector service's)", run: runForget},
+	{name: "share", summary: "give a pairing's run accounts access to a folder, or take it away (Windows, as an administrator)", run: runShare},
 	{name: "install", summary: "install a pairing's connector as a service for a member account (Windows, as an administrator)", run: runInstall},
 	{name: "uninstall", summary: "remove a pairing's connector service and what its install made (Windows, as an administrator)", run: runUninstall},
 	{name: "service", summary: "run as a pairing's connector service (started by the system's service manager only)", run: runService},

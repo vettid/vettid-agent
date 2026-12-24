@@ -1,0 +1,130 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/share"
+)
+
+// shareWait bounds the elevated client's write of the access list: on a
+// large folder Windows carries the entries to every file inside, and a
+// read-only share then walks it (chosen; not in the spec).
+const shareWait = 30 * time.Minute
+
+// Texts of the share op.
+const (
+	textShareNotBuilt   = "Shared folders are not built for this system."
+	textShareUnfinished = "The folder's access list was not confirmed written, so the share stays recorded as unfinished: runs can't start in it, status shows it, and uninstall removes its entries. Run share again to finish it."
+	textUnshareUnfinish = "The folder's entries were not confirmed removed, so the share stays recorded as being removed: runs can't start in it, status shows it, and uninstall removes its entries. Run share --remove again to finish it."
+)
+
+// share answers the share op (an elevated administrator only, Admit;
+// AGENT-PLAN A5.5a). It reads the request, checks the folder's form,
+// records the share (pending, or being removed) before anything is
+// changed, and sends the plan: the runner accounts' SIDs and the member's.
+// The elevated client writes the folder's access list, never the service,
+// which never opens the folder. On the client's word that it was written,
+// the record is made final; on anything else it stays as it is, which
+// keeps a run from starting there (share.Record.Usable). deadline sets
+// the channel's deadline from now.
+func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
+	out := &consoleWriter{w: rw}
+	req, err := channel.ReadShare(rw)
+	if err != nil {
+		fmt.Fprintln(out, "The share request could not be read.")
+		out.exit(1)
+		return
+	}
+	if h.ShareAccounts == nil {
+		fmt.Fprintln(out, textShareNotBuilt)
+		out.exit(1)
+		return
+	}
+	if err := share.CheckFolder(req.Folder, h.ShareOwn); err != nil {
+		fmt.Fprintf(out, "%s can't be shared: %v\n", req.Folder, err)
+		out.exit(1)
+		return
+	}
+	plan, err := h.ShareAccounts()
+	if err != nil {
+		fmt.Fprintf(out, "The pairing's run accounts can't be read, so nothing was changed: %v\n", err)
+		out.exit(1)
+		return
+	}
+	prior, err := share.Begin(h.Dir, req.Folder, req.Write, req.Remove)
+	if err != nil {
+		fmt.Fprintf(out, "The share can't be recorded, so nothing was changed: %v\n", err)
+		out.exit(1)
+		return
+	}
+	h.Log.Info("a share was recorded before its access list is written", "remove", req.Remove, "write", req.Write, "was", prior.State)
+	if err := channel.WriteSharePlan(rw, plan); err != nil {
+		return
+	}
+	deadline(shareWait)
+	done, err := channel.ReadShareDone(rw)
+	if err != nil || !done.Applied {
+		h.Log.Warn("a share's access list was not confirmed written", "remove", req.Remove, "lost", err != nil)
+		if req.Remove {
+			fmt.Fprintln(out, textUnshareUnfinish)
+		} else {
+			fmt.Fprintln(out, textShareUnfinished)
+		}
+		out.exit(1)
+		return
+	}
+	if err := share.Finish(h.Dir, req.Folder, req.Write, req.Remove); err != nil {
+		h.Log.Warn("a share's record could not be made final", "remove", req.Remove)
+		fmt.Fprintf(out, "The access list was written, but the share's record can't be made final, so runs can't start in the folder until share is run again: %v\n", err)
+		out.exit(1)
+		return
+	}
+	switch {
+	case req.Remove:
+		fmt.Fprintf(out, "%s is no longer shared with this pairing's runs.\n", req.Folder)
+	case req.Write:
+		fmt.Fprintf(out, "%s is shared with this pairing's runs, with write.\n", req.Folder)
+	default:
+		fmt.Fprintf(out, "%s is shared with this pairing's runs, read-only.\n", req.Folder)
+	}
+	out.exit(0)
+}
+
+// shareLines is what status says of the pairing's shares: one line each,
+// or why the record can't be read; nothing with no share and nothing where
+// shares are not built.
+func (h *serviceHost) shareLines() []string {
+	if h.ShareAccounts == nil {
+		return nil
+	}
+	rs, err := share.Load(h.Dir)
+	if err != nil {
+		return []string{fmt.Sprintf("Shared folders: their record can't be read (%v), so runs start in no shared folder.", err)}
+	}
+	if len(rs) == 0 {
+		return []string{"Shared folders: none."}
+	}
+	lines := []string{"Shared folders:"}
+	for _, r := range rs {
+		mode := "read-only"
+		if r.Write {
+			mode = "with write"
+		}
+		switch r.State {
+		case share.Final:
+			lines = append(lines, fmt.Sprintf("  %s (%s)", r.Folder, mode))
+		case share.Pending:
+			lines = append(lines, fmt.Sprintf("  %s (unfinished: runs can't start in it; run share again to finish it)", r.Folder))
+		default:
+			lines = append(lines, fmt.Sprintf("  %s (being removed: runs can't start in it; run share --remove again to finish it)", r.Folder))
+		}
+	}
+	return lines
+}
+
+// errShareNoRunners: a runner account of the pairing is not there.
+var errShareNoRunners = errors.New("a run account of this pairing is not there; install it again")

@@ -54,6 +54,11 @@ const TextNeedsAdmin = "This needs an administrator: start it as an administrato
 // as it refuses it the tools (chosen; not in the spec).
 const TextMemberIsAdminPair = "This account is the pairing's member and an administrator on this computer, so the connector service refuses to pair from it: its programs can get an administrator's rights without asking. Ask another administrator of this computer to run it, or take this account out of Administrators."
 
+// TextMemberIsAdminShare refuses share from a member who is an
+// administrator (chosen; not in the spec): such a member's runs are
+// refused, and its programs can elevate without asking.
+const TextMemberIsAdminShare = "This account is the pairing's member and an administrator on this computer, so the connector service refuses to share a folder from it: its programs can get an administrator's rights without asking, and its runs are refused. Ask another administrator of this computer to run it, or take this account out of Administrators."
+
 // stubStartService, where set (Windows), starts pairing name's service
 // and waits until it runs: the service is started on demand
 // (AGENT-SEPARATE-ACCOUNT §5, question 5). It returns a
@@ -308,25 +313,8 @@ func runChannelCommand(cmd, name string, op channel.Op, req func() (channel.Requ
 	ctx, stop := mcpSignals(context.Background())
 	defer stop()
 	conn, err := dialService(ctx, name, op)
-	switch {
-	case err == nil:
-	case errors.Is(err, channel.ErrVersionsDiffer):
-		return fail(mcp.TextVersionsDiffer)
-	case errors.Is(err, channel.ErrAccessDenied):
-		return fail(mcp.TextAccessDenied)
-	case errors.Is(err, channel.ErrMemberIsAdmin) && op == channel.OpPair:
-		return fail(TextMemberIsAdminPair)
-	case errors.Is(err, channel.ErrMemberIsAdmin):
-		return fail(mcp.TextMemberIsAdmin)
-	case errors.Is(err, channel.ErrNotAllowed) && (op == channel.OpPair || op == channel.OpForget):
-		return fail(TextNeedsAdmin)
-	case errors.Is(err, channel.ErrNotAllowed):
-		return fail(mcp.TextNotTheMember)
-	case errors.Is(err, channel.ErrInUse), errors.Is(err, channel.ErrBusy):
-		return fail(err.Error())
-	default:
-		fmt.Fprintf(stderr, "vettid-agent %s: %s (%v)\n", cmd, noService(err).Text, err)
-		return 1
+	if err != nil {
+		return dialFailed(cmd, op, err, stderr)
 	}
 	defer conn.Close()
 	r, err := req()
@@ -341,6 +329,36 @@ func runChannelCommand(cmd, name string, op channel.Op, req func() (channel.Requ
 		return fail(err.Error())
 	}
 	return code
+}
+
+// dialFailed says why the channel could not be opened for cmd (op) and
+// returns its exit code.
+func dialFailed(cmd string, op channel.Op, err error, stderr io.Writer) int {
+	failWith := func(text string) int {
+		fmt.Fprintf(stderr, "vettid-agent %s: %s\n", cmd, text)
+		return 1
+	}
+	switch {
+	case errors.Is(err, channel.ErrVersionsDiffer):
+		return failWith(mcp.TextVersionsDiffer)
+	case errors.Is(err, channel.ErrAccessDenied):
+		return failWith(mcp.TextAccessDenied)
+	case errors.Is(err, channel.ErrMemberIsAdmin) && op == channel.OpPair:
+		return failWith(TextMemberIsAdminPair)
+	case errors.Is(err, channel.ErrMemberIsAdmin) && op == channel.OpShare:
+		return failWith(TextMemberIsAdminShare)
+	case errors.Is(err, channel.ErrMemberIsAdmin):
+		return failWith(mcp.TextMemberIsAdmin)
+	case errors.Is(err, channel.ErrNotAllowed) && (op == channel.OpPair || op == channel.OpForget || op == channel.OpShare):
+		return failWith(TextNeedsAdmin)
+	case errors.Is(err, channel.ErrNotAllowed):
+		return failWith(mcp.TextNotTheMember)
+	case errors.Is(err, channel.ErrInUse), errors.Is(err, channel.ErrBusy):
+		return failWith(err.Error())
+	default:
+		fmt.Fprintf(stderr, "vettid-agent %s: %s (%v)\n", cmd, noService(err).Text, err)
+		return 1
+	}
 }
 
 // textBadName answers a pairing's name that isn't valid.

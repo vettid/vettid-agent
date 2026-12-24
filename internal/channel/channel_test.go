@@ -61,7 +61,12 @@ func TestAdmit(t *testing.T) {
 		{OpRunners, admin, true},
 		{OpRunners, both, true},
 		{OpRunners, nobody, false},
-		{Op("share"), both, false},
+		{OpShare, member, false}, // the member's normal process: never share
+		{OpShare, memberAdmin, false},
+		{OpShare, admin, true},
+		{OpShare, both, false}, // a member who is an administrator: refused, as for pair
+		{OpShare, nobody, false},
+		{Op("unknown"), both, false},
 		{Op(""), both, false},
 	}
 	for _, c := range cases {
@@ -70,7 +75,7 @@ func TestAdmit(t *testing.T) {
 			t.Errorf("Admit(%q, %+v) = %v, want allowed %v", c.op, c.id, err, c.want)
 		}
 		wantErr := ErrNotAllowed
-		if (c.op == OpMCP || c.op == OpPair) && c.id.Member && c.id.HoldsAdmins {
+		if (c.op == OpMCP || c.op == OpPair || c.op == OpShare) && c.id.Member && c.id.HoldsAdmins {
 			wantErr = ErrMemberIsAdmin
 		}
 		if err != nil && !errors.Is(err, wantErr) {
@@ -90,7 +95,7 @@ func TestAdmitElevationUnproven(t *testing.T) {
 		both.Member, both.ElevatedAdmin, both.HoldsAdmins = true, true, true
 		member.Member = true
 		for _, id := range []Identity{admin, both} {
-			for _, op := range []Op{OpPair, OpForget} {
+			for _, op := range []Op{OpPair, OpForget, OpShare} {
 				if err := Admit(op, id); !errors.Is(err, ErrElevationUnproven) {
 					t.Errorf("Admit(%q, %+v) = %v, want ErrElevationUnproven", op, id, err)
 				}
@@ -101,7 +106,7 @@ func TestAdmitElevationUnproven(t *testing.T) {
 				}
 			}
 		}
-		for _, op := range []Op{OpPair, OpForget} {
+		for _, op := range []Op{OpPair, OpForget, OpShare} {
 			if err := Admit(op, member); !errors.Is(err, ErrNotAllowed) {
 				t.Errorf("Admit(%q, %+v) = %v, want ErrNotAllowed", op, member, err)
 			}
@@ -195,7 +200,7 @@ func TestHello(t *testing.T) {
 		t.Fatalf("versions differ: client %v, server %v", cerr, serr)
 	}
 	// An unknown operation is refused by the server.
-	cerr, serr, _ = hello(t, Op("share"), "v1", "v1")
+	cerr, serr, _ = hello(t, Op("unknown"), "v1", "v1")
 	if !errors.Is(cerr, ErrBadHello) || !errors.Is(serr, ErrBadHello) {
 		t.Fatalf("unknown op: client %v, server %v", cerr, serr)
 	}

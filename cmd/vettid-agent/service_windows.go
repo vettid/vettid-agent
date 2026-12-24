@@ -418,7 +418,44 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h.ToolProxies = func(env proxyEnv, reqs *request.Client, log *slog.Logger) *toolProxies {
 		return newToolProxies(env, reqs, log)
 	}
+	h.ShareAccounts = func() (channel.SharePlan, error) { return sharePlan(ss.n, cfg.Member) }
+	h.ShareOwn = connectorFolders()
 	return h
+}
+
+// sharePlan is the share op's plan for pairing n and the member's SID:
+// the two run accounts' SIDs, looked up now (AGENT-PLAN A5.5a).
+func sharePlan(n, member string) (channel.SharePlan, error) {
+	if member == "" {
+		return channel.SharePlan{}, errors.New("the pairing's configuration names no member")
+	}
+	p := channel.SharePlan{Member: member}
+	for slot := 1; slot <= runslots.Count; slot++ {
+		sid, ok, err := localSID(n, slot)
+		switch {
+		case err != nil:
+			return channel.SharePlan{}, fmt.Errorf("slot %d's run account could not be looked up: %w", slot, err)
+		case !ok:
+			return channel.SharePlan{}, errShareNoRunners
+		}
+		p.Runners = append(p.Runners, sid.String())
+	}
+	return p, nil
+}
+
+// connectorFolders are the connector's own folders, which a share may not
+// be, hold or be inside (AGENT-PLAN A5.5a): %ProgramData%\VettID and
+// %ProgramFiles%\VettID, from Windows' known folders. One that can't be
+// read is left out; the elevated client checks the folders again, by their
+// final paths.
+func connectorFolders() []string {
+	var out []string
+	for _, id := range []*windows.KNOWNFOLDERID{windows.FOLDERID_ProgramData, windows.FOLDERID_ProgramFiles} {
+		if p, err := windows.KnownFolderPath(id, 0); err == nil {
+			out = append(out, filepath.Join(p, "VettID"))
+		}
+	}
+	return out
 }
 
 // windowsHost is the service's host for pairing state dir and its
