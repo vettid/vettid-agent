@@ -163,7 +163,7 @@ func TestLoadRefusesABadRecord(t *testing.T) {
 		"string write": `{"shares":[{"folder":"C:\\a","write":"false","state":"final"}]}`,
 	} {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, fileName), []byte(body), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, FileName), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Load(dir); !errors.Is(err, ErrBadRecord) {

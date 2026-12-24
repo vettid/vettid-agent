@@ -198,9 +198,12 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 
 	// The run accounts, by the SIDs install recorded: a name that now
 	// has another SID is not this install's, and nothing is touched.
-	if pf, err := knownFolder(windows.FOLDERID_ProgramFiles); err != nil {
+	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
+	if err != nil {
 		return stop("the Program Files folder: %v", err)
-	} else if err := checkRecorded(filepath.Join(pf, "VettID", n), n); err != nil {
+	}
+	progDir := filepath.Join(pf, "VettID", n)
+	if err := checkRecorded(progDir, n); err != nil {
 		return stop("%v", err)
 	}
 
@@ -284,6 +287,21 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		// Seen only now, with no forget: overwritten only with the flag.
 		return stopKeys("the state folder %s is there, and no service deleted the pairing's keys in it", state)
 	}
+
+	// The shares' entries, while the run accounts and the record of the
+	// shares are still there (chosen; not in the spec): by the SIDs the
+	// accounts have, or the ones install recorded for an account already
+	// gone.
+	shareSIDs := map[int]*windows.SID{}
+	if rec, err := readSIDRecord(progDir); err == nil {
+		for slot, sid := range rec {
+			shareSIDs[slot] = sid
+		}
+	}
+	for slot, sid := range sids {
+		shareSIDs[slot] = sid
+	}
+	shares := removeShares(n, state, shareSIDs)
 	if err != nil {
 		left("the state folder "+state, err)
 		stateKept = true
@@ -325,6 +343,8 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		}
 		done("the run account " + name)
 	}
+
+	reportShares(u, shares, shareSIDs, !runnerLeft)
 
 	// kept: what the service needs to start again, for a later
 	// uninstall's forget: its rights, the service, its event source, the

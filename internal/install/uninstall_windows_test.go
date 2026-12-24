@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/share"
 )
 
 // fakeUninstall replaces every step Uninstall takes with one that logs it,
@@ -30,6 +31,13 @@ type fakeUninstall struct {
 	checkErr, stateErr                            error
 	sids                                          map[int]*windows.SID
 	pf, cfg, programs                             string
+	// shares are the recorded shared folders; shareErr fails a folder's
+	// removal (busy[folder] times with a sharing violation first);
+	// sharesErr fails reading the record.
+	shares    []string
+	shareErr  map[string]error
+	busy      map[string]int
+	sharesErr error
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -83,6 +91,10 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		save(func() {
 			sweepRunners, serviceRights, eventSourceRemove, stateRemove, agentFolderRevoke, profileDelete = a, b, c, d, e, g
 		})
+	}
+	{
+		a, b, c, d, e := sharesRead, shareUndo, shareMember, shareOwn, shareRetries
+		save(func() { sharesRead, shareUndo, shareMember, shareOwn, shareRetries = a, b, c, d, e })
 	}
 	t.Cleanup(func() {
 		for _, r := range saved {
@@ -173,6 +185,34 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		return os.RemoveAll(f.state())
 	}
 	agentFolderRevoke = func(string) error { logf("revoke"); return nil }
+	sharesRead = func(state string) ([]share.Record, error) {
+		if state != f.state() {
+			t.Errorf("shares read from %s, not the state folder", state)
+		}
+		if f.sharesErr != nil {
+			return nil, f.sharesErr
+		}
+		var rs []share.Record
+		for _, d := range f.shares {
+			rs = append(rs, share.Record{Folder: d, State: share.Final})
+		}
+		return rs, nil
+	}
+	member, _ := windows.StringToSid("S-1-5-21-1-2-3-1001")
+	shareMember = func(string) (*windows.SID, error) { return member, nil }
+	shareOwn = func() ([]string, error) { return nil, nil }
+	shareRetries = []time.Duration{0, 0, 0}
+	shareUndo = func(folder string, a share.Accounts, _ []string) error {
+		logf("unshare %s", filepath.Base(folder))
+		if !a.Runners[0].Equals(f.sids[1]) || !a.Runners[1].Equals(f.sids[2]) || !a.Member.Equals(member) {
+			t.Errorf("%s unshared for %v, %v, %v", folder, a.Runners[0], a.Runners[1], a.Member)
+		}
+		if f.busy[folder] > 0 {
+			f.busy[folder]--
+			return windows.ERROR_SHARING_VIOLATION
+		}
+		return f.shareErr[folder]
+	}
 	profileDelete = func(string, *windows.SID, time.Duration) error { logf("profile"); return nil }
 	return f
 }

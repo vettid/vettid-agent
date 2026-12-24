@@ -54,11 +54,11 @@ func (r Record) Usable() bool { return r.State == Final }
 // binding lists at most 16 folders, VAULT-MESSAGING §10.11).
 const MaxShares = 64
 
-// fileName is the record's file in the state folder.
-const fileName = "shares.json"
+// FileName is the record's file in the state folder.
+const FileName = "shares.json"
 
-// maxFile bounds the file read.
-const maxFile = 1 << 20
+// MaxFile bounds the file read.
+const MaxFile = 1 << 20
 
 // file is the record's form on disk.
 type file struct {
@@ -76,7 +76,7 @@ var (
 // Load reads the record in the state folder dir: none when there is no
 // file.
 func Load(dir string) ([]Record, error) {
-	f, err := os.Open(filepath.Join(dir, fileName))
+	f, err := os.Open(filepath.Join(dir, FileName))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -84,11 +84,16 @@ func Load(dir string) ([]Record, error) {
 		return nil, err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, maxFile+1))
+	b, err := io.ReadAll(io.LimitReader(f, MaxFile+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(b) > maxFile {
+	return Parse(b)
+}
+
+// Parse reads the record's file b (Load's check of its form).
+func Parse(b []byte) ([]Record, error) {
+	if len(b) > MaxFile {
 		return nil, ErrBadRecord
 	}
 	// Every field is required: "shares" an array (empty once the last
@@ -132,7 +137,7 @@ func save(dir string, rs []Record) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, fileName+".*.tmp")
+	tmp, err := os.CreateTemp(dir, FileName+".*.tmp")
 	if err != nil {
 		return err
 	}
@@ -153,7 +158,7 @@ func save(dir string, rs []Record) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, filepath.Join(dir, fileName)); err != nil {
+	if err := os.Rename(name, filepath.Join(dir, FileName)); err != nil {
 		return err
 	}
 	ok = true

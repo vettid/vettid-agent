@@ -359,8 +359,10 @@ only. Don't move things inside the folder while `share` works: an item
 moved meanwhile may keep the permissions it had; run the command again.
 `status`
 lists the shares, and one that stopped part way as unfinished; a run
-can't start in that folder until `share` is run again. Uninstall does
-not yet take the shares' permissions away: remove each share first.
+can't start in that folder until `share` is run again. Uninstall
+takes every share's entries away before it deletes the run accounts; a
+folder it can't reach (moved or deleted, say) is named at the end, with
+what is left in it.
 
 **Upgrade.** Put the new version's two files in a folder only
 administrators can change, and from a prompt opened with "Run as
