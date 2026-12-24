@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	installer "github.com/vettid/vettid-agent/internal/install"
 	"io"
 	"net"
@@ -359,7 +360,7 @@ func TestShareNotElevated(t *testing.T) {
 // pausedShare starts a read-only share of a new folder whose walk pauses;
 // exit stands in for the process's end (the client goroutine that calls
 // it ends there).
-func pausedShare(t *testing.T, th *testHost) (inWalk chan struct{}, goOn chan struct{}, exited chan int, errOut *lockedBuffer, dir string) {
+func pausedShare(t *testing.T, th *testHost, errOut io.Writer) (inWalk chan struct{}, goOn chan struct{}, exited chan int, dir string) {
 	t.Helper()
 	dir = testFolder(t)
 	saved, savedExit := shareWriteStep, shareExit
@@ -374,13 +375,32 @@ func pausedShare(t *testing.T, th *testHost) (inWalk chan struct{}, goOn chan st
 		exited <- code
 		runtime.Goexit()
 	}
-	errOut = &lockedBuffer{}
 	go func() {
 		var out bytes.Buffer
 		shareFolder("p", dir, false, false, &out, errOut)
 	}()
-	<-inWalk
+	// The walk, or an exit before it (a short timer): its code is kept.
+	select {
+	case <-inWalk:
+	case code := <-exited:
+		exited <- code
+	}
 	return
+}
+
+// blockedWriter's Write blocks until the test ends, as a console write
+// does while text is selected in it.
+type blockedWriter struct{ until chan struct{} }
+
+func (b blockedWriter) Write(p []byte) (int, error) {
+	<-b.until
+	return len(p), nil
+}
+
+func newBlockedWriter(t *testing.T) blockedWriter {
+	b := blockedWriter{until: make(chan struct{})}
+	t.Cleanup(func() { close(b.until) })
+	return b
 }
 
 // The service's end closes while the client walks: the client exits at
@@ -388,7 +408,8 @@ func pausedShare(t *testing.T, th *testHost) (inWalk chan struct{}, goOn chan st
 func TestShareClientEndsWithItsService(t *testing.T) {
 	th := shareHost(t)
 	dialHost(t, th)
-	_, goOn, exited, errOut, dir := pausedShare(t, th)
+	errOut := &lockedBuffer{}
+	_, goOn, exited, dir := pausedShare(t, th, errOut)
 	defer close(goOn)
 	lastShareServer.Close()
 	select {
@@ -410,7 +431,8 @@ func TestShareClientTimer(t *testing.T) {
 	saved := shareClientWait
 	t.Cleanup(func() { shareClientWait = saved })
 	shareClientWait = 100 * time.Millisecond
-	_, goOn, exited, errOut, dir := pausedShare(t, th)
+	errOut := &lockedBuffer{}
+	_, goOn, exited, dir := pausedShare(t, th, errOut)
 	defer close(goOn)
 	select {
 	case code := <-exited:
@@ -437,5 +459,36 @@ func waitRecord(t *testing.T, th *testHost, dir, state string) {
 			t.Fatalf("records: %+v, want %s %s", rs, dir, state)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A blocked stderr (text selected in the console) doesn't hold up the
+// exit: closing the service's end, or the client's timer, ends it within
+// seconds, the record unfinished.
+func TestShareClientExitsWithStderrBlocked(t *testing.T) {
+	for _, viaTimer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("timer %v", viaTimer), func(t *testing.T) {
+			th := shareHost(t)
+			dialHost(t, th)
+			saved := shareClientWait
+			t.Cleanup(func() { shareClientWait = saved })
+			if viaTimer {
+				shareClientWait = 100 * time.Millisecond
+			}
+			_, goOn, exited, dir := pausedShare(t, th, newBlockedWriter(t))
+			defer close(goOn)
+			if !viaTimer {
+				lastShareServer.Close()
+			}
+			select {
+			case code := <-exited:
+				if code != 1 {
+					t.Errorf("exit %d", code)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no exit with stderr blocked")
+			}
+			waitRecord(t, th, dir, share.Pending)
+		})
 	}
 }

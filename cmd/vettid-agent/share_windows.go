@@ -98,11 +98,27 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 	// state: 0 while writing; 1 once the word is being sent; 2 once the
 	// client is leaving without it. Only the first change counts.
 	var state atomic.Int32
+	//
+	// The text never holds up the exit: a console write blocks while the
+	// administrator has text selected in it, and the walk must not go on
+	// meanwhile. It is written in a goroutine, waited for at most a second
+	// (os.Exit ends the process with such a write pending: measured).
+	left := make(chan struct{})
 	leave := func(text string) {
-		if state.CompareAndSwap(0, 2) {
-			fmt.Fprintf(stderr, "vettid-agent share: %s\n", text)
-			shareExit(1)
+		if !state.CompareAndSwap(0, 2) {
+			return
 		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fmt.Fprintf(stderr, "vettid-agent share: %s\n", text)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+		close(left)
+		shareExit(1)
 	}
 	type relayed struct {
 		rc  int
@@ -118,7 +134,10 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 	defer timer.Stop()
 	finish := func(applied bool) int {
 		if !state.CompareAndSwap(0, 1) {
-			return 1 // leaving: its exit is under way
+			// Leaving: its exit is under way, once its text is out (or a
+			// second has passed).
+			<-left
+			return 1
 		}
 		timer.Stop()
 		if err := channel.SendShareDone(conn, channel.ShareDone{Applied: applied}); err != nil {
