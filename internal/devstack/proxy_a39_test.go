@@ -69,6 +69,8 @@ const (
 	// holdBeforeDecision is how long the member waits before deciding,
 	// with no value allowed to arrive meanwhile.
 	holdBeforeDecision = 45 * time.Second
+	// holdBeforeDenial is the same wait, shorter, before the denial.
+	holdBeforeDenial = 10 * time.Second
 )
 
 // link is the paired connector's vault link, opened in the test
@@ -164,7 +166,7 @@ func openLink(ctx context.Context, t *testing.T, s *Stack, a *Agent) *link {
 	go func() {
 		defer l.done.Done()
 		if err := mgr.Start(lctx); err != nil && lctx.Err() == nil {
-			t.Logf("access session check at start: %v", err)
+			t.Logf("access session check at start: %s", errKind(err))
 		}
 	}()
 	go func() { defer l.done.Done(); grants.Run(lctx) }()
@@ -246,7 +248,7 @@ func TestProxyA39(t *testing.T) {
 	set, _ := json.Marshal(map[string]any{"agent_id": dev, "item_id": item, "ways": []string{"use", "proxy"},
 		"proxy": map[string]any{"hosts": []string{proxyHost}, "header": proxyHeader, "prefix": proxyPrefix}})
 	if r := m.request(ctx, "leash.item.set", string(set)); r.Error != "" {
-		t.Fatalf("leash.item.set: %s", r.Error)
+		t.Fatalf("leash.item.set: %s", safeCode(r.Error))
 	}
 
 	l := openLink(ctx, t, s, a)
@@ -380,13 +382,13 @@ func TestProxyA39(t *testing.T) {
 	// stack's and this machine's clock difference: the answer must come
 	// within the slack after the decision, and the request was made at
 	// least holdBeforeDecision before it, so an expiry counted from the
-	// request falls below the window. With the pending answer's wait
-	// before the hold, that margin is proxyWait plus holdBeforeDecision
-	// less the slack, about 25 s: the check tells the two apart only while
-	// the clocks differ by less than that.
+	// request falls below the window. That margin is at least
+	// holdBeforeDecision less the slack, 15 s, and about 25 s typically
+	// (the pending answer's wait comes before the hold): the check tells
+	// the two apart only while the clocks differ by less than that.
 	const slack = 30 * time.Second
-	if d := received.Sub(decided); d > slack {
-		t.Fatalf("item.proxy's answer came %v after the decision, more than %v", d.Round(time.Second), slack)
+	if d := received.Sub(decided); d < 0 || d > slack {
+		t.Fatalf("item.proxy's answer came %v after the decision, want between 0 and %v", d.Round(time.Second), slack)
 	}
 	if lo, hi := decided.Add(proxySecs*time.Second-slack), received.Add(proxySecs*time.Second+slack); pv.ExpiresAt.Before(lo) || pv.ExpiresAt.After(hi) {
 		t.Fatalf("item.proxy's expires_at is %v after the decision, want %v (±%v)",
@@ -467,7 +469,7 @@ func TestProxyA39(t *testing.T) {
 	case lt := <-deniedCh:
 		lt.res.Wipe()
 		t.Fatal("item.proxy: an outcome came before the denial")
-	default:
+	case <-time.After(holdBeforeDenial):
 	}
 	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=false")
 	select {
@@ -550,14 +552,33 @@ func outcomeKind(out *request.Outcome, err error) string {
 	return "an empty outcome"
 }
 
-// safeCode returns an error code for a failure message, or a placeholder
-// if the code holds a form of the test's value: the client keeps an
-// unknown code's letters, digits and _.- as they came.
-func safeCode(c string) string {
-	if holdsForm([]byte(c), redact.Forms([]byte(proxyValue))) {
-		return "(a code holding a form of the value)"
+// knownCodes are the error codes this test may print as they are: the
+// request client's own and the vault's.
+var knownCodes = map[string]bool{}
+
+func init() {
+	for _, e := range []*request.Error{request.ErrDenied, request.ErrForbidden, request.ErrSuspended,
+		request.ErrTimeout, request.ErrExpired, request.ErrOwnerCheck, request.ErrUnreachable,
+		request.ErrClockWrong, request.ErrSession, request.ErrNotFound, request.ErrLimit, request.ErrTooMany,
+		request.ErrProtocol, request.ErrStopped, request.ErrRefused, request.ErrSuperseded, request.ErrWithheld,
+		request.ErrProxyNotOpened, request.ErrProxyHandedOn} {
+		knownCodes[e.Code] = true
 	}
-	return c
+	for _, c := range []string{"error", "bad_request", "unauthorized", "not_found", "conflict", "rate_limited",
+		"internal_error", "unavailable", "locked", "held", "timeout"} {
+		knownCodes[c] = true
+	}
+}
+
+// safeCode returns an error code for a failure message if it is a known
+// one, and otherwise only its length: the client keeps an unknown code's
+// letters, digits and _.- as they came, up to 64 of them, so it could
+// carry part of a value.
+func safeCode(c string) string {
+	if knownCodes[c] {
+		return c
+	}
+	return fmt.Sprintf("(an unknown code of %d bytes)", len(c))
 }
 
 // holdsForm reports whether b holds any of forms.

@@ -16,10 +16,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/redact"
 )
 
 // TEST-ONLY credentials of the test vaults (the vettid-vault README's).
@@ -27,6 +28,25 @@ const (
 	testPassword = "development password"
 	testPIN      = "13572468"
 )
+
+// fixtureForms are the forms (internal/redact's) of the values these
+// tests put in items, and of the test credentials.
+var fixtureForms = func() [][]byte {
+	var f [][]byte
+	for _, v := range []string{askValue, autoValue, critValue, proxyValue, otherValue, testPassword, testPIN, testPassphrase} {
+		f = append(f, redact.Forms([]byte(v))...)
+	}
+	return f
+}()
+
+// masked returns b for a failure message, or only its length if it holds
+// a form of a fixture value.
+func masked(b []byte) string {
+	if holdsForm(b, fixtureForms) {
+		return fmt.Sprintf("(%d bytes holding a fixture value)", len(b))
+	}
+	return fmt.Sprintf("%q", b)
+}
 
 // Event is an event the member's app received.
 type Event struct {
@@ -73,7 +93,7 @@ func (m *Member) run(ctx context.Context, args ...string) ([]byte, error) {
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return out.Bytes(), fmt.Errorf("vaultctl %s: %v: %s", args[0], err, strings.TrimSpace(errb.String()))
+		return out.Bytes(), fmt.Errorf("vaultctl %s: %v: %s", args[0], err, masked(bytes.TrimSpace(errb.Bytes())))
 	}
 	return out.Bytes(), nil
 }
@@ -113,7 +133,7 @@ func (m *Member) obj(ctx context.Context, args ...string) map[string]json.RawMes
 	out := m.must(ctx, args...)
 	objs := objects(out)
 	if len(objs) == 0 {
-		m.t.Fatalf("vaultctl %s printed no object: %q", args[0], out)
+		m.t.Fatalf("vaultctl %s printed no object: %s", args[0], masked(out))
 	}
 	var o map[string]json.RawMessage
 	if err := json.Unmarshal(objs[0], &o); err != nil {
