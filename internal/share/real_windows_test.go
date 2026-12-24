@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -145,15 +146,11 @@ func TestRealReadOnlyShare(t *testing.T) {
 	requireRunners(t)
 	a, toks := runners(t)
 	dir := filepath.Join(realTemp(t), "shared")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirs(t, dir)
 	file := filepath.Join(dir, "there.txt")
-	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, file)
 	f := hold(t, dir)
-	if err := f.Apply(a, false); err != nil {
+	if _, err := f.Apply(a, false); err != nil {
 		t.Fatal(err)
 	}
 	for i, tok := range toks {
@@ -185,70 +182,97 @@ func TestRealReadOnlyShare(t *testing.T) {
 	}
 }
 
-// With --write a runner makes a file, which it owns and the member
-// controls fully. Switched to read-only, the file is the member's, and a
-// runner can neither change it nor its list; a folder whose list a run
-// protected loses its entries for the runners too.
+// With --write a runner makes files and a folder, which it owns and the
+// member controls fully, and gives some lists of its own: protected and
+// granting only itself, protected and granting Everyone full control, a
+// NULL list, and a conditional allow entry for itself. Switched to
+// read-only, each is the member's, its list is only what it inherits (not
+// protected, nothing explicit, never NULL), and a runner can change
+// neither it nor its list.
 func TestRealWriteThenReadOnly(t *testing.T) {
 	requireRunners(t)
 	a, toks := runners(t)
 	dir := filepath.Join(realTemp(t), "shared")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirs(t, dir)
 	f := hold(t, dir)
-	if err := f.Apply(a, true); err != nil {
+	if _, err := f.Apply(a, true); err != nil {
 		t.Fatal(err)
 	}
-	made := filepath.Join(dir, "made.txt")
-	private := filepath.Join(dir, "private")
+	r := a.Runners[0].String()
+	lists := map[string]string{
+		"made.txt":     "",
+		"private":      "D:P(A;OICI;FA;;;" + r + ")",
+		"everyone.txt": "D:P(A;;FA;;;WD)",
+		"null.txt":     "D:NO_ACCESS_CONTROL",
+		"cond.txt":     "D:P(XA;;FA;;;" + r + ";(Member_of {SID(WD)}))",
+	}
 	err := as(t, toks[0], func() error {
-		if err := os.WriteFile(made, []byte("x"), 0o600); err != nil {
-			return err
+		for name, list := range lists {
+			p := filepath.Join(dir, name)
+			var err error
+			if name == "private" {
+				q, _ := windows.UTF16PtrFromString(p)
+				err = windows.CreateDirectory(q, nil)
+			} else {
+				err = makeFile(p)
+			}
+			if err != nil || list == "" {
+				return err
+			}
+			sd, err := windows.SecurityDescriptorFromString(list)
+			if err != nil {
+				return err
+			}
+			acl, _, _ := sd.DACL()
+			if err := windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
 		}
-		if err := os.Mkdir(private, 0o700); err != nil {
-			return err
-		}
-		// A list of its own, protected, granting only itself.
-		sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + a.Runners[0].String() + ")")
-		if err != nil {
-			return err
-		}
-		acl, _, _ := sd.DACL()
-		return windows.SetNamedSecurityInfo(private, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+		return nil
 	})
 	if err != nil {
 		t.Fatalf("as runner 1, with write: %v", err)
 	}
+	made := filepath.Join(dir, "made.txt")
 	if o := owner(t, made); !o.Equals(a.Runners[0]) {
 		t.Errorf("made.txt's owner %s, want runner 1", o)
 	}
 	if s := sddl(t, made); !strings.Contains(s, "(A;ID;FA;;;"+a.Member.String()+")") {
 		t.Errorf("made.txt doesn't give the member full control: %s", s)
 	}
-	if err := f.Apply(a, false); err != nil {
-		t.Fatal(err)
-	}
-	res, err := f.GiveBack(a)
+	res, err := f.Apply(a, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Owners != 2 || res.Lists != 1 {
-		t.Errorf("GiveBack: %+v, want 2 owners and 1 list", res)
+	if res.Owners != len(lists) {
+		t.Errorf("Apply: %+v, want %d owners", res, len(lists))
 	}
-	for _, p := range []string{made, private} {
+	for name := range lists {
+		p := filepath.Join(dir, name)
 		if o := owner(t, p); !o.Equals(a.Member) {
-			t.Errorf("%s's owner %s, want the member", p, o)
+			t.Errorf("%s's owner %s, want the member", name, o)
 		}
-	}
-	if err := openAs(t, toks[0], made, windows.FILE_WRITE_DATA, windows.OPEN_EXISTING); !denied(err) {
-		t.Errorf("runner 1 writing made.txt: %v, want access denied", err)
-	}
-	if err := openAs(t, toks[0], made, windows.WRITE_DAC, windows.OPEN_EXISTING); !denied(err) {
-		t.Errorf("runner 1 changing made.txt's list: %v, want access denied", err)
-	}
-	if err := openAs(t, toks[0], filepath.Join(private, "new.txt"), windows.GENERIC_WRITE, windows.CREATE_NEW); !denied(err) {
-		t.Errorf("runner 1 making a file in its protected folder: %v, want access denied", err)
+		s := sddl(t, p)
+		if strings.HasPrefix(s, "D:P") || strings.Contains(s, "NO_ACCESS_CONTROL") || strings.Contains(s, "XA;") || strings.Contains(s, ";WD)") {
+			t.Errorf("%s's list is not only what it inherits: %s", name, s)
+		}
+		for _, part := range strings.Split(strings.TrimPrefix(strings.TrimPrefix(s, "D:AI"), "D:"), ")(") {
+			if !strings.Contains(part, "ID") {
+				t.Errorf("%s has an explicit entry: %s (in %s)", name, part, s)
+			}
+		}
+		if name == "private" {
+			if err := openAs(t, toks[0], filepath.Join(p, "new.txt"), windows.GENERIC_WRITE, windows.CREATE_NEW); !denied(err) {
+				t.Errorf("runner 1 making a file in its protected folder: %v, want access denied", err)
+			}
+			continue
+		}
+		if err := openAs(t, toks[0], p, windows.FILE_WRITE_DATA, windows.OPEN_EXISTING); !denied(err) {
+			t.Errorf("runner 1 writing %s: %v, want access denied", name, err)
+		}
+		if err := openAs(t, toks[0], p, windows.WRITE_DAC, windows.OPEN_EXISTING); !denied(err) {
+			t.Errorf("runner 1 changing %s's list: %v, want access denied", name, err)
+		}
 	}
 }
 
@@ -260,9 +284,7 @@ func TestRealInheritedWriteDenied(t *testing.T) {
 	a, toks := runners(t)
 	above := filepath.Join(realTemp(t), "above")
 	dir := filepath.Join(above, "shared")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirs(t, dir)
 	addEntries(t, above, windows.EXPLICIT_ACCESS{AccessPermissions: WriteMask, AccessMode: windows.GRANT_ACCESS,
 		Inheritance: windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 		Trustee:     windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeValue: windows.TrusteeValueFromSID(mustSID(t, "S-1-5-11"))}})
@@ -270,7 +292,7 @@ func TestRealInheritedWriteDenied(t *testing.T) {
 		t.Fatalf("without a share, Authenticated Users' write should reach the runner: %v", err)
 	}
 	f := hold(t, dir)
-	if err := f.Apply(a, false); err != nil {
+	if _, err := f.Apply(a, false); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := f.OtherWrite(a); err != nil || len(got) == 0 {
@@ -281,41 +303,47 @@ func TestRealInheritedWriteDenied(t *testing.T) {
 	}
 }
 
-// GiveBack stops at a file a runner owns that has a second name (a hard
-// link), and changes nothing behind a junction inside the folder.
-func TestRealGiveBackLinks(t *testing.T) {
+// A file a runner owns that has a second name (a hard link) stops the
+// walk in every mode, and is not changed; nothing behind a junction
+// inside the folder changes.
+func TestRealWalkLinks(t *testing.T) {
 	requireRunners(t)
 	a, toks := runners(t)
 	base := realTemp(t)
 	dir := filepath.Join(base, "shared")
 	target := filepath.Join(base, "target")
 	for _, d := range []string{dir, target} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		mkdirs(t, d)
 	}
 	// The runner may write in the target, outside the share.
 	addEntries(t, target, windows.EXPLICIT_ACCESS{AccessPermissions: WriteMask, AccessMode: windows.GRANT_ACCESS,
 		Inheritance: windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 		Trustee:     windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeValue: windows.TrusteeValueFromSID(a.Runners[0])}})
 	outside := filepath.Join(target, "outside.txt")
-	if err := as(t, toks[0], func() error { return os.WriteFile(outside, []byte("x"), 0o600) }); err != nil {
+	if err := as(t, toks[0], func() error { return makeFile(outside) }); err != nil {
 		t.Fatal(err)
 	}
 	junction(t, filepath.Join(dir, "j"), target)
+	was := sddl(t, outside)
 	f := hold(t, dir)
-	if err := f.Apply(a, true); err != nil {
+	if _, err := f.Apply(a, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.GiveBack(a); err != nil {
-		t.Fatalf("GiveBack with a junction inside: %v", err)
+	if _, err := f.Apply(a, false); err != nil {
+		t.Fatalf("read-only with a junction inside: %v", err)
 	}
 	if o := owner(t, outside); !o.Equals(a.Runners[0]) {
 		t.Errorf("a file behind the junction changed owner to %s", o)
 	}
+	if s := sddl(t, outside); s != was {
+		t.Errorf("a file behind the junction changed its list: %s", s)
+	}
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatal(err)
+	}
 	inside := filepath.Join(dir, "inside.txt")
 	err := as(t, toks[0], func() error {
-		if err := os.WriteFile(inside, []byte("x"), 0o600); err != nil {
+		if err := makeFile(inside); err != nil {
 			return err
 		}
 		return os.Link(inside, filepath.Join(dir, "second-name.txt"))
@@ -323,8 +351,21 @@ func TestRealGiveBackLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := sddl(t, inside)
 	var le *LinkedOwnedError
-	if _, err := f.GiveBack(a); !errors.As(err, &le) {
-		t.Errorf("GiveBack with a runner-owned hard link: %v", err)
+	for name, do := range map[string]func() (WalkResult, error){
+		"write":     func() (WalkResult, error) { return f.Apply(a, true) },
+		"read-only": func() (WalkResult, error) { return f.Apply(a, false) },
+		"remove":    func() (WalkResult, error) { return f.Remove(a) },
+	} {
+		if _, err := do(); !errors.As(err, &le) {
+			t.Errorf("%s with a runner-owned hard link: %v", name, err)
+		}
+		if o := owner(t, inside); !o.Equals(a.Runners[0]) {
+			t.Errorf("%s: the linked file's owner changed to %s", name, o)
+		}
+		if s := sddl(t, inside); s != before {
+			t.Errorf("%s: the linked file's list changed: %s", name, s)
+		}
 	}
 }

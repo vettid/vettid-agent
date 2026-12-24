@@ -14,8 +14,6 @@ import (
 	"strings"
 	"testing"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/share"
 )
@@ -65,8 +63,6 @@ func testFolder(t *testing.T) string {
 	return ""
 }
 
-func elevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
-
 // share --write writes the entries through the folder it holds and the
 // service makes the record final; the folder's path sent is its final
 // path.
@@ -96,11 +92,9 @@ func TestShareWriteEndToEnd(t *testing.T) {
 	}
 }
 
-// A read-only share and a removal walk what is inside, which needs the
-// backup and restore privileges: without them (not elevated) the client
-// says so, tells the service the list was not written, and the record
-// stays unfinished (a switch to read-only still says write); elevated,
-// both finish.
+// A switch to read-only and a removal finish, and the record follows:
+// read-only, then gone. (Not elevated, the walk goes on without the
+// backup and restore privileges; this folder needs none.)
 func TestShareReadOnlyAndRemoveEndToEnd(t *testing.T) {
 	th := shareHost(t)
 	dialHost(t, th)
@@ -109,27 +103,44 @@ func TestShareReadOnlyAndRemoveEndToEnd(t *testing.T) {
 	if rc := shareFolder("p", dir, true, false, &out, &errOut); rc != 0 {
 		t.Fatalf("share --write: %d %q", rc, errOut.String())
 	}
-	out.Reset()
-	errOut.Reset()
-	rc := shareFolder("p", dir, false, false, &out, &errOut)
-	rs := records(t, th)
-	if elevated() {
-		if rc != 0 || len(rs) != 1 || rs[0].Write || rs[0].State != share.Final {
-			t.Errorf("read-only, elevated: %d %+v %q", rc, rs, errOut.String())
-		}
-	} else if rc != 1 || len(rs) != 1 || !rs[0].Write || rs[0].State != share.Pending || !strings.Contains(out.String(), "unfinished") {
-		t.Errorf("read-only, not elevated: %d %+v %q %q", rc, rs, out.String(), errOut.String())
+	if rc := shareFolder("p", dir, false, false, &out, &errOut); rc != 0 {
+		t.Fatalf("read-only: %d %q", rc, errOut.String())
 	}
-	out.Reset()
-	errOut.Reset()
-	rc = shareFolder("p", dir, false, true, &out, &errOut)
-	rs = records(t, th)
-	if elevated() {
-		if rc != 0 || len(rs) != 0 {
-			t.Errorf("remove, elevated: %d %+v %q", rc, rs, errOut.String())
-		}
-	} else if rc != 1 || len(rs) != 1 || rs[0].State != share.Removing || !strings.Contains(out.String(), "being removed") {
-		t.Errorf("remove, not elevated: %d %+v %q %q", rc, rs, out.String(), errOut.String())
+	if rs := records(t, th); len(rs) != 1 || rs[0].Write || rs[0].State != share.Final {
+		t.Errorf("read-only: %+v", rs)
+	}
+	if rc := shareFolder("p", dir, false, true, &out, &errOut); rc != 0 {
+		t.Fatalf("remove: %d %q", rc, errOut.String())
+	}
+	if rs := records(t, th); len(rs) != 0 {
+		t.Errorf("remove: %+v", rs)
+	}
+}
+
+// A walk that stops (here a hard-linked file owned by neither the member
+// nor a runner) leaves the record unfinished, its mode the wider one, and
+// the client says so.
+func TestShareStoppedWalkEndToEnd(t *testing.T) {
+	th := shareHost(t)
+	th.h.ShareAccounts = func() (channel.SharePlan, error) {
+		// A member who owns nothing here.
+		return channel.SharePlan{Runners: testSharePlan.Runners, Member: "S-1-5-21-1-2-3-1009"}, nil
+	}
+	dialHost(t, th)
+	dir := testFolder(t)
+	one := filepath.Join(dir, "one.txt")
+	if err := os.WriteFile(one, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(one, filepath.Join(dir, "two.txt")); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", dir, true, false, &out, &errOut); rc != 1 || !strings.Contains(out.String()+errOut.String(), "hard link") {
+		t.Errorf("a stopped walk: %d %q %q", rc, out.String(), errOut.String())
+	}
+	if rs := records(t, th); len(rs) != 1 || rs[0].State != share.Pending || !rs[0].Write {
+		t.Errorf("record: %+v", rs)
 	}
 }
 
