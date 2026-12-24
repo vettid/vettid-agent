@@ -1078,3 +1078,149 @@ func TestWalkRenamedInTheWalk(t *testing.T) {
 		t.Errorf("names that keep changing: %v, want the walk stopped", err)
 	}
 }
+
+// A shared folder owned by one of the pairing's run accounts is refused
+// in every mode, before anything is written. (The run account here is
+// this process's user, who owns what it makes.)
+func TestRunnerOwnedFolderRefused(t *testing.T) {
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := ParseAccounts([]string{u.User.Sid.String(), testRunner2}, "S-1-5-21-1000000001-1000000002-1000000003-3001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	was := aclOf(t, dir)
+	for name, do := range map[string]func() (WalkResult, error){
+		"write":     func() (WalkResult, error) { return f.Apply(a, true) },
+		"read-only": func() (WalkResult, error) { return f.Apply(a, false) },
+		"remove":    func() (WalkResult, error) { return f.Remove(a) },
+	} {
+		var ro *RunnerOwnedError
+		if _, err := do(); !errors.As(err, &ro) {
+			t.Errorf("%s: %v, want RunnerOwnedError", name, err)
+		}
+		if got := aclOf(t, dir); got != was {
+			t.Errorf("%s: the list changed: %s", name, sddl(t, dir))
+		}
+	}
+}
+
+// Two pairings, A and B, share one folder (the same member): every
+// command for A, with B read-only or --write, and in both orders,
+// succeeds, and leaves B's entries, the member's and OWNER RIGHTS right
+// on the folder and on a file inside. A look-alike deny entry for an
+// account that is not a run account keeps nothing.
+func TestTwoPairingsOneFolder(t *testing.T) {
+	A := testAccounts(t)
+	B, err := ParseAccounts([]string{"S-1-5-21-1000000001-1000000002-1000000003-3001", "S-1-5-21-1000000001-1000000002-1000000003-3002"}, A.Member.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := otherRunner
+	t.Cleanup(func() { otherRunner = saved })
+	otherRunner = func(s *windows.SID) bool { return A.runner(s) || B.runner(s) }
+	// What a file inside inherits for pairing x in mode write: its
+	// runners' read or modify entries, and with read-only their deny
+	// entries and OWNER RIGHTS.
+	inherits := func(t *testing.T, p string, x Accounts, write bool) {
+		t.Helper()
+		var allow, deny int
+		ow := false
+		for _, e := range entriesOf(t, p) {
+			if !e.inherited() {
+				continue
+			}
+			switch {
+			case x.runner(e.sid) && denyKind(e.typ) && e.mask == DenyMask:
+				deny++
+			case x.runner(e.sid) && allowKind(e.typ) && (e.mask == ReadMask && !write || e.mask == WriteMask && write):
+				allow++
+			case e.sid.String() == ownerRightsSID:
+				ow = true
+			}
+		}
+		if allow != 2 || (deny == 2) == write || (!write && !ow) {
+			t.Errorf("%s: inherits %d allow, %d deny, OWNER RIGHTS %v for the pairing (write %v): %s", filepath.Base(p), allow, deny, ow, write, sddl(t, p))
+		}
+	}
+	for _, bWrite := range []bool{false, true} {
+		for _, bFirst := range []bool{true, false} {
+			for _, aCmd := range []string{"write", "read-only", "remove"} {
+				name := fmt.Sprintf("B write %v, B first %v, A %s", bWrite, bFirst, aCmd)
+				dir := filepath.Join(realTemp(t), "shared")
+				mkdirs(t, dir)
+				f := hold(t, dir)
+				file := filepath.Join(dir, "f.txt")
+				writeFile(t, file)
+				apply := func(x Accounts, w bool) {
+					t.Helper()
+					if _, err := f.Apply(x, w); err != nil {
+						t.Fatalf("%s: Apply: %v", name, err)
+					}
+				}
+				if bFirst {
+					apply(B, bWrite)
+					apply(A, false)
+				} else {
+					apply(A, false)
+					apply(B, bWrite)
+				}
+				var aErr error
+				switch aCmd {
+				case "write":
+					_, aErr = f.Apply(A, true)
+				case "read-only":
+					_, aErr = f.Apply(A, false)
+				case "remove":
+					_, aErr = f.Remove(A)
+				}
+				if aErr != nil {
+					t.Errorf("%s: %v", name, aErr)
+				}
+				gotB, err := f.Entries(B)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantB := Want(bWrite)
+				if !gotB.holds(wantB) || !gotB.Member || (!bWrite && !gotB.OwnerRights) {
+					t.Errorf("%s: B's entries on the folder: %s, want %s", name, gotB, wantB)
+				}
+				inherits(t, file, B, bWrite)
+				if aCmd != "remove" {
+					inherits(t, file, A, aCmd == "write")
+				} else {
+					for _, e := range entriesOf(t, file) {
+						if A.runner(e.sid) {
+							t.Errorf("%s: f.txt keeps an entry for A's runner: %s", name, sddl(t, file))
+						}
+					}
+				}
+				f.Close()
+			}
+		}
+	}
+	// A look-alike: a deny entry of the share's form for an account that
+	// is not a run account doesn't keep OWNER RIGHTS or the member's entry.
+	otherRunner = func(s *windows.SID) bool { return A.runner(s) }
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	if _, err := f.Apply(A, false); err != nil {
+		t.Fatal(err)
+	}
+	addEntriesHeld(t, f, windows.EXPLICIT_ACCESS{AccessPermissions: DenyMask, AccessMode: windows.DENY_ACCESS, Inheritance: windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeValue: windows.TrusteeValueFromSID(mustSID(t, "S-1-5-21-1000000001-1000000002-1000000003-4001"))}})
+	if _, err := f.Remove(A); err != nil {
+		t.Fatalf("remove with a look-alike: %v", err)
+	}
+	if got, _ := f.Entries(A); got.OwnerRights || got.Member {
+		t.Errorf("a look-alike kept the share's entries: %s", got)
+	}
+}

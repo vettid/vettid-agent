@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"unsafe"
@@ -76,6 +77,14 @@ type PathError struct{ Asked, Final string }
 
 func (e *PathError) Error() string {
 	return fmt.Sprintf("its real path is %s; share it by that path", e.Final)
+}
+
+// RunnerOwnedError: the folder itself is owned by one of the pairing's
+// run accounts.
+type RunnerOwnedError struct{ Folder string }
+
+func (e *RunnerOwnedError) Error() string {
+	return fmt.Sprintf("%s is owned by one of this pairing's run accounts, so a run could change its access whatever share writes; make yourself its owner, or replace the folder with one you make, then run the command again", e.Folder)
 }
 
 // ConnectorError: the folder is, holds, or is inside one of the
@@ -338,6 +347,14 @@ func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack, readOnly bo
 		if err != nil {
 			return err
 		}
+		// A folder a run account owns (made by a run, at the path, under
+		// --write) stays its own whatever the list says: refused before
+		// anything is written, in every mode (chosen; not in the spec).
+		if o, _, err := sd.Owner(); err != nil || o == nil {
+			return errors.New("its owner can't be read")
+		} else if a.runner(o) {
+			return &RunnerOwnedError{Folder: f.Path}
+		}
 		var explicit, inherited [][]byte
 		for _, e := range dropShare(es, a) {
 			if e.inherited() {
@@ -366,7 +383,7 @@ func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack, readOnly bo
 		if err != nil {
 			return err
 		}
-		if got != want {
+		if !got.holds(want) {
 			return fmt.Errorf("its access list, read back, holds the share's entries as %s, not as %s", got, want)
 		}
 		top, err := readSD(f.h)
@@ -393,6 +410,15 @@ type Found struct {
 func (f Found) String() string {
 	return fmt.Sprintf("%d runner entries (%d read, %d modify, %d deny), OWNER RIGHTS %v, member %v",
 		f.Runners, f.ReadRunners, f.WriteRunners, f.DenyRunners, f.OwnerRights, f.Member)
+}
+
+// holds reports whether f, read back, is what want asks for: this
+// pairing's runner entries exactly, and the member and OWNER RIGHTS
+// entries where want needs them (another pairing's share may keep them
+// where it doesn't).
+func (f Found) holds(want Found) bool {
+	return f.Runners == want.Runners && f.ReadRunners == want.ReadRunners && f.WriteRunners == want.WriteRunners &&
+		f.DenyRunners == want.DenyRunners && (f.OwnerRights || !want.OwnerRights) && (f.Member || !want.Member)
 }
 
 // Want is what Apply leaves.
@@ -471,26 +497,50 @@ func (f *Folder) list() (*windows.SECURITY_DESCRIPTOR, []ace, bool, error) {
 
 // dropShare is es without a share's entries: every explicit entry for a
 // runner, of any kind, and the share's own member and OWNER RIGHTS
-// entries. The OWNER RIGHTS entries are kept while another pairing's
-// read-only share holds the folder too (a deny entry of the share's form
-// for an account not this pairing's runners): they are the same for
-// every pairing.
+// entries. Another pairing may share the folder too, with the same member
+// and OWNER RIGHTS entries: the member's is kept while another pairing's
+// run account has an explicit entry, and the OWNER RIGHTS entries while
+// one has a deny entry (its share is read-only). Another pairing's run
+// account is a local account named as run accounts are (otherRunner), not
+// any account with an entry of the same form.
 func dropShare(es []ace, a Accounts) []ace {
-	other := false
+	otherShare, otherReadOnly := false, false
 	for _, e := range es {
-		if !e.inherited() && !a.runner(e.sid) && e.typ == 1 && e.flags == oiciFlags && e.mask == DenyMask {
-			other = true
+		if e.inherited() || a.runner(e.sid) || !otherRunner(e.sid) {
+			continue
+		}
+		otherShare = true
+		if denyKind(e.typ) {
+			otherReadOnly = true
 		}
 	}
 	out := es[:0:0]
 	for _, e := range es {
-		if !e.inherited() && (a.runner(e.sid) || membersEntry(e, a.Member) || (ownersEntry(e) && !other)) {
+		if !e.inherited() && (a.runner(e.sid) || (membersEntry(e, a.Member) && !otherShare) || (ownersEntry(e) && !otherReadOnly)) {
 			continue
 		}
 		out = append(out, e)
 	}
 	return out
 }
+
+// otherRunner reports whether sid is a local account named as a
+// pairing's run account is (runner.Name: vtdr-<8 hexadecimal digits>-<slot>);
+// a variable for tests.
+var otherRunner = func(sid *windows.SID) bool {
+	acct, dom, use, err := sid.LookupAccount("")
+	if err != nil || use != windows.SidTypeUser {
+		return false
+	}
+	host, err := windows.ComputerName()
+	if err != nil || !strings.EqualFold(dom, host) {
+		return false
+	}
+	return runnerName.MatchString(acct)
+}
+
+// runnerName is the form of a run account's name.
+var runnerName = regexp.MustCompile(`^vtdr-[0-9a-f]{8}-[12]$`)
 
 // writeBits are the rights that let a runner change what is in a folder or
 // its list: FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_WRITE_EA,

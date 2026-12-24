@@ -554,3 +554,40 @@ func TestRealOwnerAndListTogether(t *testing.T) {
 		f.Close()
 	}
 }
+
+// A folder a real runner made (under --write, at a path then shared) is
+// refused in every mode, its list unchanged.
+func TestRealRunnerOwnedFolderRefused(t *testing.T) {
+	requireRunners(t)
+	a, toks := runners(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatal(err)
+	}
+	x := filepath.Join(dir, "x")
+	if err := as(t, toks[0], func() error {
+		q, _ := windows.UTF16PtrFromString(x)
+		return windows.CreateDirectory(q, nil)
+	}); err != nil {
+		t.Fatalf("runner 1 making x: %v", err)
+	}
+	f.Close()
+	g := hold(t, x)
+	defer g.Close()
+	was := aclOf(t, x)
+	for name, do := range map[string]func() (WalkResult, error){
+		"write":     func() (WalkResult, error) { return g.Apply(a, true) },
+		"read-only": func() (WalkResult, error) { return g.Apply(a, false) },
+		"remove":    func() (WalkResult, error) { return g.Remove(a) },
+	} {
+		var ro *RunnerOwnedError
+		if _, err := do(); !errors.As(err, &ro) {
+			t.Errorf("%s: %v, want RunnerOwnedError", name, err)
+		}
+		if got := aclOf(t, x); got != was {
+			t.Errorf("%s: the list changed: %s", name, sddl(t, x))
+		}
+	}
+}
