@@ -22,7 +22,7 @@ func pairAgent(ctx context.Context, t *testing.T, s *Stack, m *Member, sessionSe
 	a := newAgent(t, s)
 	r := m.request(ctx, "device.pair.create", `{"role":"agent"}`)
 	if r.Error != "" {
-		t.Fatalf("device.pair.create: %s", r.Error)
+		t.Fatalf("device.pair.create: %s", safeCode(r.Error))
 	}
 	link, pid := field(t, r.Body, "link"), field(t, r.Body, "pairing_id")
 	p := a.pair(ctx, link)
@@ -37,7 +37,7 @@ func pairAgent(ctx context.Context, t *testing.T, s *Stack, m *Member, sessionSe
 	m.unlock(ctx)
 	body, _ := json.Marshal(map[string]any{"pairing_id": pid, "session_seconds": sessionSeconds})
 	if r := m.request(ctx, "device.pair.approve", string(body)); r.Error != "" {
-		t.Fatalf("device.pair.approve: %s", r.Error)
+		t.Fatalf("device.pair.approve: %s", safeCode(r.Error))
 	}
 	code, out := p.wait(t)
 	if code != 0 || !strings.Contains(out, "Paired with your vault.") {
@@ -148,7 +148,7 @@ func TestExitA2(t *testing.T) {
 
 	t.Log("unlink: the connector wipes itself")
 	if r := m.request(ctx, "device.unlink", `{"device_id":"`+dev+`"}`); r.Error != "" {
-		t.Fatalf("device.unlink: %s", r.Error)
+		t.Fatalf("device.unlink: %s", safeCode(r.Error))
 	}
 	if _, ok := c.Stderr.wait(regexp.MustCompile(regexp.QuoteMeta("This agent was removed from your vault. Its keys have been deleted from this computer.")), 2*time.Minute); !ok {
 		t.Fatalf("no unlink notice:\n%s", c.Stderr)
@@ -165,7 +165,7 @@ func TestExitA2(t *testing.T) {
 	b := newAgent(t, s)
 	r := m.request(ctx, "device.pair.create", `{"role":"agent"}`)
 	if r.Error != "" {
-		t.Fatalf("device.pair.create: %s", r.Error)
+		t.Fatalf("device.pair.create: %s", safeCode(r.Error))
 	}
 	pid := field(t, r.Body, "pairing_id")
 	p := b.pair(ctx, field(t, r.Body, "link"))
@@ -175,7 +175,7 @@ func TestExitA2(t *testing.T) {
 		t.Fatalf("SAS: the connector shows %s, the phone %s", sas, got)
 	}
 	if r := m.request(ctx, "device.pair.reject", `{"pairing_id":"`+pid+`"}`); r.Error != "" {
-		t.Fatalf("device.pair.reject: %s", r.Error)
+		t.Fatalf("device.pair.reject: %s", safeCode(r.Error))
 	}
 	code, stderr := p.wait(t)
 	if code != 1 || !strings.Contains(stderr, "Rejected on your phone.") {

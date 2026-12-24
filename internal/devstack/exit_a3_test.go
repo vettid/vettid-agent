@@ -323,7 +323,7 @@ func TestExitA3(t *testing.T) {
 
 	t.Log("unlink: the connector wipes itself")
 	if r := m.request(ctx, "device.unlink", `{"device_id":"`+dev+`"}`); r.Error != "" {
-		t.Fatalf("device.unlink: %s", r.Error)
+		t.Fatalf("device.unlink: %s", safeCode(r.Error))
 	}
 	if code := waitExit(t, c); code != 1 {
 		t.Errorf("mcp exit code after the unlink: %d, want 1", code)
@@ -368,7 +368,7 @@ func TestExitA3Hold(t *testing.T) {
 	st := m.obj(ctx, "settings", "get")
 	var version uint64
 	if err := json.Unmarshal(st["version"], &version); err != nil {
-		t.Fatalf("settings get: no version (%v)", keys(st))
+		t.Fatalf("settings get: no version (an object of %d members)", len(st))
 	}
 	m.obj(ctx, "settings", "set", fmt.Sprint(version), `{"owner_check.interval_seconds":3600}`)
 	oc := m.obj(ctx, "owner-check")

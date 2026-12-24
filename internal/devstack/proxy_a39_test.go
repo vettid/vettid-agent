@@ -252,7 +252,7 @@ func TestProxyA39(t *testing.T) {
 	}
 
 	l := openLink(ctx, t, s, a)
-	forms := redact.Forms([]byte(proxyValue)) // the test constant's forms, not the vault's copy
+	forms := redact.NewSet([]byte(proxyValue)) // the test constant's forms, not the vault's copy
 
 	t.Log("the auto rule is live: item.use answers at once, with no approval")
 	data := "devstack proxy data"
@@ -471,9 +471,14 @@ func TestProxyA39(t *testing.T) {
 		t.Fatal("item.proxy: an outcome came before the denial")
 	case <-time.After(holdBeforeDenial):
 	}
+	denyAt := time.Now()
 	m.obj(ctx, "approval", "decide", "-id", field(t, ap.Body, "approval_id"), "-approve=false")
 	select {
 	case lt := <-deniedCh:
+		if lt.at.Before(denyAt) {
+			lt.res.Wipe()
+			t.Fatal("item.proxy: an outcome came before the denial")
+		}
 		gotValue := lt.res != nil
 		lt.res.Wipe()
 		if gotValue || lt.err == nil || lt.err.Code != request.ErrDenied.Code {
@@ -565,7 +570,8 @@ func init() {
 		knownCodes[e.Code] = true
 	}
 	for _, c := range []string{"error", "bad_request", "unauthorized", "not_found", "conflict", "rate_limited",
-		"internal_error", "unavailable", "locked", "held", "timeout"} {
+		"internal_error", "unavailable", "locked", "held", "timeout", "access_requested", "access_denied",
+		"access_error", "way_not_allowed", "credential_locked", "vault_too_old"} {
 		knownCodes[c] = true
 	}
 }
@@ -581,12 +587,9 @@ func safeCode(c string) string {
 	return fmt.Sprintf("(an unknown code of %d bytes)", len(c))
 }
 
-// holdsForm reports whether b holds any of forms.
-func holdsForm(b []byte, forms [][]byte) bool {
-	for _, f := range forms {
-		if len(f) > 0 && bytes.Contains(b, f) {
-			return true
-		}
-	}
-	return false
+// holdsForm reports whether b holds any of forms, matched as the proxy's
+// redaction matches them (a percent escape's hex digits in either case).
+func holdsForm(b []byte, forms redact.Set) bool {
+	_, found := forms.Redact(b)
+	return found
 }

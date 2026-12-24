@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,14 +30,18 @@ const (
 	testPIN      = "13572468"
 )
 
-// fixtureForms are the forms (internal/redact's) of the values these
-// tests put in items, and of the test credentials.
-var fixtureForms = func() [][]byte {
-	var f [][]byte
-	for _, v := range []string{askValue, autoValue, critValue, proxyValue, otherValue, testPassword, testPIN, testPassphrase} {
-		f = append(f, redact.Forms([]byte(v))...)
+// fixtureValues are the values these tests put in items, and the test
+// credentials.
+var fixtureValues = []string{askValue, autoValue, hmacKey, critValue, proxyValue, otherValue,
+	testPassword, testPIN, testPassphrase}
+
+// fixtureForms are fixtureValues' forms (internal/redact's).
+var fixtureForms = func() redact.Set {
+	var sets []redact.Set
+	for _, v := range fixtureValues {
+		sets = append(sets, redact.NewSet([]byte(v)))
 	}
-	return f
+	return redact.Merge(sets...)
 }()
 
 // masked returns b for a failure message, or only its length if it holds
@@ -46,6 +51,41 @@ func masked(b []byte) string {
 		return fmt.Sprintf("(%d bytes holding a fixture value)", len(b))
 	}
 	return fmt.Sprintf("%q", b)
+}
+
+// TestMaskedFixtures: masked prints none of the fixture values, in any
+// of their forms, the percent escapes in lower case too. It needs no
+// dev stack.
+func TestMaskedFixtures(t *testing.T) {
+	for i, v := range fixtureValues {
+		forms := redact.Forms([]byte(v))
+		if len(forms) == 0 {
+			t.Fatalf("fixture value %d: no forms", i)
+		}
+		for j, f := range forms {
+			for _, b := range [][]byte{f, lowerEscapes(f)} {
+				if got := masked([]byte("error " + string(b) + " end")); strings.Contains(got, string(b)) {
+					t.Errorf("fixture value %d, form %d: masked prints it", i, j)
+				}
+			}
+		}
+	}
+	if got := masked([]byte("error not_found")); got != `"error not_found"` {
+		t.Errorf("masked(a plain error) = %s", got)
+	}
+}
+
+// lowerEscapes returns f with each percent escape's hex digits in lower
+// case.
+func lowerEscapes(f []byte) []byte {
+	b := bytes.Clone(f)
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] == '%' {
+			b[i+1] |= 0x20 // a hex digit: 0-9 keep, A-F become a-f
+			b[i+2] |= 0x20
+		}
+	}
+	return b
 }
 
 // Event is an event the member's app received.
@@ -202,12 +242,9 @@ func (m *Member) waitEvent(ctx context.Context, typ string, match func(json.RawM
 		}
 		if time.Now().After(end) {
 			m.mu.Lock()
-			var seen []string
-			for _, ev := range m.events {
-				seen = append(seen, ev.Type)
-			}
+			seen := len(m.events)
 			m.mu.Unlock()
-			m.t.Fatalf("no %s event within %v (kept: %v)", typ, timeout, seen)
+			m.t.Fatalf("no %s event within %v (%d other events kept)", typ, timeout, seen)
 		}
 		m.keep(objects(m.must(ctx, "events", "-wait", "3s")))
 	}
@@ -248,20 +285,12 @@ func (m *Member) fieldID(ctx context.Context, item, label string) string {
 	return ""
 }
 
-func keys(o map[string]json.RawMessage) []string {
-	var ks []string
-	for k := range o {
-		ks = append(ks, k)
-	}
-	return ks
-}
-
 // str returns a string member of o.
 func str(t *testing.T, o map[string]json.RawMessage, k string) string {
 	t.Helper()
 	var s string
 	if err := json.Unmarshal(o[k], &s); err != nil || s == "" {
-		t.Fatalf("no string %q in %s", k, keys(o))
+		t.Fatalf("no string %q in an object of %d members", k, len(o))
 	}
 	return s
 }
