@@ -374,7 +374,7 @@ func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack, readOnly bo
 		}
 		if apply && other {
 			for _, e := range es {
-				if !e.inherited() && membersEntry(e, e.sid) && !e.sid.Equals(a.Member) {
+				if !e.inherited() && membersEntry(e, e.sid) && !e.sid.Equals(a.Member) && memberKind(e.sid) {
 					return &OtherMemberError{Folder: f.Path}
 				}
 			}
@@ -576,6 +576,16 @@ var otherRunner = func(sid *windows.SID, a Accounts) (bool, error) {
 		return false, err
 	}
 	return use == windows.SidTypeUser && runnerName.MatchString(acct), nil
+}
+
+// memberKind says whether s can be a member's: an account of a computer
+// or a domain (S-1-5-21-...) or a Microsoft Entra account (S-1-12-1-...).
+// Windows' own entries (Administrators, SYSTEM, CREATOR OWNER) can have a
+// member entry's form where inheritance was turned off with its entries
+// kept, and are not another member.
+func memberKind(s *windows.SID) bool {
+	str := s.String()
+	return strings.HasPrefix(str, "S-1-5-21-") || strings.HasPrefix(str, "S-1-12-1-")
 }
 
 // sameMachine says whether s and r have the same authority and the same

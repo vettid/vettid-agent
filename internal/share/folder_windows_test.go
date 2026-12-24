@@ -1389,3 +1389,53 @@ func TestSameMachine(t *testing.T) {
 		}
 	}
 }
+
+// One member, two pairings, a folder whose list holds explicit entries of
+// the member entry's form for Administrators, SYSTEM and CREATOR OWNER
+// (inheritance turned off, its entries kept): both shares go through.
+// Another member with an Entra SID is still refused.
+func TestOneMemberWithWindowsEntriesOfTheForm(t *testing.T) {
+	A := testAccounts(t)
+	B, err := ParseAccounts([]string{"S-1-5-21-1000000001-1000000002-1000000003-3001", "S-1-5-21-1000000001-1000000002-1000000003-3002"}, A.Member.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := otherRunner
+	t.Cleanup(func() { otherRunner = saved })
+	otherRunner = func(s *windows.SID, _ Accounts) (bool, error) { return A.runner(s) || B.runner(s), nil }
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	me := A.Member.String()
+	setProtectedList(t, dir, "D:P(A;OICI;FA;;;"+me+")(A;OICIIO;GA;;;BA)(A;OICIIO;GA;;;SY)(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	f := hold(t, dir)
+	defer f.Close()
+	for _, x := range []Accounts{A, B} {
+		for _, w := range []bool{false, true} {
+			if _, err := f.Apply(x, w); err != nil {
+				t.Errorf("one member, write %v: %v", w, err)
+			}
+		}
+	}
+	C, err := ParseAccounts([]string{"S-1-5-21-1000000001-1000000002-1000000003-4001", "S-1-5-21-1000000001-1000000002-1000000003-4002"}, "S-1-12-1-1111111111-2222222222-3333333333-4444444444")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRunner = func(s *windows.SID, _ Accounts) (bool, error) { return A.runner(s) || B.runner(s) || C.runner(s), nil }
+	var om *OtherMemberError
+	if _, err := f.Apply(C, false); !errors.As(err, &om) {
+		t.Errorf("an Entra member: %v, want OtherMemberError", err)
+	}
+}
+
+// setProtectedList gives path the protected list s, as this process.
+func setProtectedList(t *testing.T, path, s string) {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, _ := sd.DACL()
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
