@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1195,9 +1196,22 @@ func TestHoldForShare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Only reserved: the hold is taken, and the reservation's start is
+	// then refused.
+	release, err := s.HoldForShare()
+	if err != nil {
+		t.Fatalf("with a slot only reserved: %v", err)
+	}
+	if err := l.Arm(); !errors.Is(err, ErrHeldForShare) {
+		t.Errorf("Arm while held: %v, want ErrHeldForShare", err)
+	}
+	release()
+	if err := l.Arm(); err != nil {
+		t.Fatalf("Arm: %v", err)
+	}
 	var busy *ShareBusyError
 	if _, err := s.HoldForShare(); !errors.As(err, &busy) || !busy.Live || busy.Slot != 1 {
-		t.Errorf("with a run live: %v", err)
+		t.Errorf("with a run armed: %v", err)
 	}
 	if l2, err := s.Take(false); err != nil {
 		t.Errorf("Take after a refused hold: %v", err)
@@ -1221,7 +1235,7 @@ func TestHoldForShare(t *testing.T) {
 	if err := s2.Unusable(1, errors.New("refused its stored password")); err != nil {
 		t.Fatal(err)
 	}
-	release, err := s2.HoldForShare()
+	release, err = s2.HoldForShare()
 	if err != nil {
 		t.Fatalf("with a slot only unusable: %v", err)
 	}
@@ -1239,5 +1253,34 @@ func TestHoldForShare(t *testing.T) {
 	}
 	if _, err := l3.Done(nil, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Arm and HoldForShare race: either the hold is refused (the slot armed)
+// or Arm is (the slots held), never both taken.
+func TestArmAndHoldRace(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	for i := 0; i < 200; i++ {
+		l, err := s.Take(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var armErr, holdErr error
+		var release func()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); armErr = l.Arm() }()
+		go func() { defer wg.Done(); release, holdErr = s.HoldForShare() }()
+		wg.Wait()
+		if (armErr == nil) == (holdErr == nil) {
+			t.Fatalf("round %d: Arm %v, HoldForShare %v: want exactly one refused", i, armErr, holdErr)
+		}
+		if release != nil {
+			release()
+		}
+		if _, err := l.Done(nil, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

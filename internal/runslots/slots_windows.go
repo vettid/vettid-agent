@@ -109,6 +109,10 @@ type slot struct {
 	lateRefusal *LinkResult
 	// endErr is why Done could not confirm the run's end.
 	endErr error
+	// armed is set once the lease's run is being started (Lease.Arm):
+	// a share is then refused while the slot is in use. A slot only
+	// reserved, its request still waiting for the member, is not.
+	armed bool
 	// started is set once the lease's start has returned (Lease.Started)
 	// and live is its run, if it started one; until then a slot in use
 	// is a create in progress (Live).
@@ -172,13 +176,16 @@ func (e *ShareBusyError) Error() string {
 	return fmt.Sprintf("runslots: the end of slot %d's last run is not confirmed", e.Slot)
 }
 
-// HoldForShare keeps new runs from starting (Take refuses with
+// HoldForShare keeps new runs from starting (Take and Arm refuse with
 // ErrHeldForShare) until release is called, for a share command: a run
 // live through it could keep what the share takes away (a handle opened
 // with write keeps that access whatever the list says later). It is
-// refused (ShareBusyError), changing nothing, while a run is live or
-// being made, or a slot's last run, a refused start's cleanup or a
-// crash's record is not confirmed ended. A slot out of use only for its
+// refused (ShareBusyError), changing nothing, while a run is being
+// started or is live (armed), or a slot's last run, a refused start's
+// cleanup or a crash's record is not confirmed ended. A slot only
+// reserved (taken, not armed) doesn't refuse it: its start does the
+// check (Arm), so a request no one has approved can't keep shares
+// refused. A slot out of use only for its
 // password or its key mark does not refuse it: no run of it lives
 // (chosen; not in the spec). release may be called more than once.
 func (s *Slots) HoldForShare() (release func(), err error) {
@@ -189,7 +196,7 @@ func (s *Slots) HoldForShare() (release func(), err error) {
 	}
 	for _, sl := range s.slots {
 		switch {
-		case sl.state == InUse:
+		case sl.state == InUse && sl.armed:
 			return nil, &ShareBusyError{Slot: sl.n, Live: true}
 		case sl.run != nil || sl.refusal != nil || sl.recorded || sl.tidying:
 			return nil, &ShareBusyError{Slot: sl.n}
@@ -315,7 +322,7 @@ func (s *Slots) Take(key bool) (*Lease, error) {
 		}
 		sl.gen++
 		sl.state, sl.reason, sl.lateEnd, sl.lateRefusal = InUse, nil, nil, nil
-		sl.started, sl.live = false, nil
+		sl.started, sl.live, sl.armed = false, nil, false
 		return &Lease{s: s, sl: sl, Folders: r, gen: sl.gen}, nil
 	}
 	return nil, errors.Join(append([]error{ErrNoFreeSlot}, errs...)...)
@@ -729,6 +736,26 @@ func (s *Slots) status() []Status {
 		out = append(out, st)
 	}
 	return out
+}
+
+// Arm marks the lease's run as being started, before anything of the
+// start is made (a logon, a process, the secret's file). It is refused
+// with ErrHeldForShare while a share command holds the slots, and the
+// caller then gives the slot back (Done). Arm and HoldForShare take one
+// lock, so one of them always sees the other.
+func (l *Lease) Arm() error {
+	s := l.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sl := l.sl
+	if sl.state != InUse || sl.gen != l.gen {
+		return errors.New("runslots: the lease is already done")
+	}
+	if s.shareHeld {
+		return ErrHeldForShare
+	}
+	sl.armed = true
+	return nil
 }
 
 // Started marks the lease's start as returned, with run the started run

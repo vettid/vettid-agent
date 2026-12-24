@@ -779,8 +779,10 @@ var errShareInProgress = errors.New("a shared folder of this pairing is being ch
 // shareHoldRuns holds the run slots for a share op (runslots'
 // HoldForShare), its refusal as a runBusyError.
 func (ss *serviceSlots) shareHoldRuns() (func(), error) {
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
 	if ss.slots == nil {
-		return nil, &runBusyError{}
+		return nil, &runBusyError{why: ss.why}
 	}
 	release, err := ss.slots.HoldForShare()
 	var busy *runslots.ShareBusyError
@@ -914,6 +916,16 @@ func (ss *serviceSlots) arm(h holder, rr reservedRun, args []string, env []runs.
 		ss.runs.Done()
 		time.AfterFunc(answerKept, h.Release)
 		return preparedRun{}, o, false
+	}
+	// Before anything of the start is made: a share command may hold the
+	// slots since the reservation. The value is wiped by the caller, as
+	// on any refused start.
+	if err := rr.lease.Arm(); err != nil {
+		_, derr := ss.done(rr.lease, nil, nil, nil)
+		if errors.Is(err, runslots.ErrHeldForShare) {
+			err = errors.Join(errShareInProgress, err)
+		}
+		return fail(errors.Join(err, derr))
 	}
 	var secretPath string
 	if sec.way == runstart.WayFile {

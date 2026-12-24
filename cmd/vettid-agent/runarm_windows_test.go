@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/leash/request"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runslots"
@@ -392,5 +393,78 @@ func TestArmRunSecretRemovalPanics(t *testing.T) {
 			t.Fatalf("holds %d, want 0", holds)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A share op while a run is only reserved: the hold is taken; the value
+// that arrives meanwhile starts nothing (no secret's file, no logon), the
+// slot is given back, and the refusal is the share's; an armed run
+// refuses the hold.
+func TestArmDuringShare(t *testing.T) {
+	f := newRunFixture(t)
+	started := 0
+	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+		started++
+		clear(s.Password)
+		s.AfterLogon(0, nil)
+		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Err: errors.New("a test refusal")}
+	}
+	rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserve: %+v", o)
+	}
+	release, err := f.ss.shareHoldRuns()
+	if err != nil {
+		t.Fatalf("the share's hold with a run only reserved: %v", err)
+	}
+	sec := runSecret{way: runstart.WayFile, name: "TOKEN_FILE", value: []byte("S3cret-file")}
+	pr, o, ok := f.ss.armRun(f.h, rr, []string{"a"}, nil, sec, o)
+	if ok {
+		// Started during the share: end it, so the fixture can close.
+		f.ss.launch(context.Background(), f.h, pr, time.Second, runFiles{}, o)
+		t.Fatal("a run was armed while a share held the slots")
+	}
+	if !errors.Is(o.Err, errShareInProgress) {
+		t.Fatalf("armed during the share: %v %v", ok, o.Err)
+	}
+	if started != 0 || f.attemptMarked(t, 1) {
+		t.Error("a start or a logon attempt during the share")
+	}
+	if _, err := os.Stat(filepath.Join(rr.lease.Folders.Path(runfolders.Secret), secretFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the secret's file: %v", err)
+	}
+	if got := joined(f.ss); got != "Run slot 1: free.\nRun slot 2: free." {
+		t.Errorf("the slots after the refused start: %q", got)
+	}
+	tr := &toolRuns{log: f.ss.log}
+	var re *request.Error
+	if err := tr.refusal(o.Err); !errors.As(err, &re) || re.Text != TextShareInProgress {
+		t.Errorf("the refusal: %v", err)
+	}
+	release()
+
+	// Armed: the hold is refused.
+	rr, o, ok = f.ss.reserveRun(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserve: %+v", o)
+	}
+	if err := rr.lease.Arm(); err != nil {
+		t.Fatal(err)
+	}
+	var busy *runBusyError
+	if _, err := f.ss.shareHoldRuns(); !errors.As(err, &busy) || !busy.live {
+		t.Errorf("the hold with a run armed: %v", err)
+	}
+	if err := f.ss.releaseRun(f.h, rr); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With no run slots, the share's refusal says why.
+func TestShareHoldNoSlots(t *testing.T) {
+	ss := &serviceSlots{why: "the slots' folder can't be opened"}
+	_, err := ss.shareHoldRuns()
+	if got := shareBusyText(err); !strings.Contains(got, "the slots' folder can't be opened") {
+		t.Errorf("text: %q", got)
 	}
 }

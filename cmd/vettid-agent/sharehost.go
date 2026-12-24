@@ -114,19 +114,29 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 // shareBusyText is the refusal of a share op while runs can't be held.
 func shareBusyText(err error) string {
 	var busy *runBusyError
-	if errors.As(err, &busy) && busy.live {
+	switch {
+	case errors.As(err, &busy) && busy.live:
 		return textShareRunLive
+	case errors.As(err, &busy) && busy.why != "":
+		return fmt.Sprintf("Runs of this pairing can't be held, so nothing was changed: %s", busy.why)
 	}
 	return textShareRunNotEnd
 }
 
 // runBusyError is the platform's refusal to hold runs (see
-// shareHoldRuns): live, a run is live.
-type runBusyError struct{ live bool }
+// shareHoldRuns): live, a run is live; why, the run slots are not open,
+// and why.
+type runBusyError struct {
+	live bool
+	why  string
+}
 
 func (e *runBusyError) Error() string {
-	if e.live {
+	switch {
+	case e.live:
 		return "a run is live"
+	case e.why != "":
+		return "no run slots: " + e.why
 	}
 	return "a run's end is not confirmed"
 }

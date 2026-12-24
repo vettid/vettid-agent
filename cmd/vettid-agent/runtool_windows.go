@@ -112,6 +112,7 @@ const (
 	TextProgramNotFound = "The program was not found or cannot be run. Give an absolute path, or a name found in the connector's search path."
 	TextTwoRunning      = "Two programs are already running with secrets. Wait for one to finish, then try again."
 	TextSlotOutOfUse    = "No program can run now: the connector's run slots were not cleaned up after their last runs and stay out of use. Tell your administrator; `vettid-agent status` says which."
+	TextShareInProgress = "The program was not started: an administrator is changing a folder shared with this connector's runs. Ask again once that is done."
 	TextRunCwdLater     = "This version of the connector cannot run a program in a folder you choose yet. Leave out cwd: the program then runs in a folder of its own."
 	TextRunValue        = "The secret's value is empty, or holds characters that can't be passed this way, so nothing was run."
 	TextRunStopped      = "The program was stopped before it finished: the connector's service stopped, or the run was ended. Its output is not shown."
@@ -739,6 +740,8 @@ func (t *toolRuns) refusal(err error) error {
 		return &request.Error{Code: "rate_limited_local", Text: TextTwoRunning}
 	case errors.Is(err, errSlotOutOfUse):
 		return &request.Error{Code: runs.CodeRunFailed, Text: TextSlotOutOfUse}
+	case errors.Is(err, errShareInProgress):
+		return &request.Error{Code: runs.CodeRunFailed, Text: TextShareInProgress}
 	case errors.As(err, &se):
 		if text, ok := se.Text(); ok {
 			return &request.Error{Code: runs.CodeRunFailed, Text: text}
