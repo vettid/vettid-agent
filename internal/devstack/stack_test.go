@@ -79,7 +79,7 @@ func TestMain(m *testing.M) {
 	}
 	if stackVal != nil {
 		if err := stackVal.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "devstack: stopping the dev stack: %v\n", err)
+			stderrf("devstack: stopping the dev stack: %v\n", err)
 			if code == 0 {
 				code = 1
 			}
@@ -94,11 +94,11 @@ func TestMain(m *testing.M) {
 func devStack(t *testing.T) *Stack {
 	t.Helper()
 	if testing.Short() {
-		t.Skip("dev-stack test (-short)")
+		skip(t, "dev-stack test (-short)")
 	}
 	stackOnce.Do(func() { stackVal, stackErr = openStack(context.Background()) })
 	if stackErr != nil {
-		t.Fatalf("dev stack: %v", stackErr)
+		fatalf(t, "dev stack: %v", stackErr)
 	}
 	return stackVal
 }
@@ -122,7 +122,7 @@ func openStack(ctx context.Context) (*Stack, error) {
 		return nil, err
 	}
 	if s, err := findStack(ctx, data); err == nil {
-		fmt.Fprintf(os.Stderr, "devstack: using the dev stack that runs (pid %d, %s)\n", s.PID, data)
+		stderrf("devstack: using the dev stack that runs (pid %d, %s)\n", s.PID, data)
 		return s, nil
 	}
 	src := os.Getenv(envSrc)
@@ -226,7 +226,7 @@ func startStack(ctx context.Context, data, src string) (*Stack, error) {
 		return nil, err
 	}
 	bin := filepath.Join(data, "devstack")
-	fmt.Fprintf(os.Stderr, "devstack: building cmd/devstack from %s\n", src)
+	stderrf("devstack: building cmd/devstack from %s\n", src)
 	build := exec.CommandContext(ctx, "go", "build", "-p", "2", "-tags", "devenclave", "-o", bin, "./cmd/devstack")
 	build.Dir = src
 	build.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=readonly")
@@ -241,7 +241,7 @@ func startStack(ctx context.Context, data, src string) (*Stack, error) {
 	cmd := exec.Command(bin, "-data", data, "-src", src, "-wait-free-mem", strconv.Itoa(minAvailableGB))
 	cmd.Stdout, cmd.Stderr = logf, logf
 	setStackAttrs(cmd)
-	fmt.Fprintf(os.Stderr, "devstack: starting the dev stack (log %s)\n", logf.Name())
+	stderrf("devstack: starting the dev stack (log %s)\n", logf.Name())
 	// The stack is started and waited for on one goroutine locked to its
 	// thread, never unlocked: on Linux the stack's Pdeathsig fires when
 	// the thread that started it exits (setStackAttrs), so that thread
@@ -272,7 +272,7 @@ func startStack(ctx context.Context, data, src string) (*Stack, error) {
 		if s, err := readReady(data); err == nil && s.PID == cmd.Process.Pid {
 			if err := s.health(ctx); err == nil {
 				s.proc, s.done, s.log = cmd, done, logf
-				fmt.Fprintf(os.Stderr, "devstack: the dev stack is up (pid %d)\n", s.PID)
+				stderrf("devstack: the dev stack is up (pid %d)\n", s.PID)
 				return s, nil
 			}
 		}
@@ -314,6 +314,6 @@ func (s *Stack) Close() error {
 	if s.Ctl != "" && s.health(context.Background()) == nil {
 		return errors.New("the dev stack's control port still answers after it stopped")
 	}
-	fmt.Fprintln(os.Stderr, "devstack: the dev stack stopped")
+	stderrf("devstack: the dev stack stopped\n")
 	return nil
 }

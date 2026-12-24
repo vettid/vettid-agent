@@ -34,7 +34,7 @@ func catalogIDs(t *testing.T, out map[string]any) []string {
 	t.Helper()
 	items, ok := out["items"].([]any)
 	if !ok {
-		t.Fatalf("list_available: %v", out)
+		fatalf(t, "list_available: %s", maskedAny(out))
 	}
 	var ids []string
 	for _, it := range items {
@@ -59,7 +59,7 @@ func itemValue(t *testing.T, out map[string]any) (value, fieldID string) {
 			return v, id
 		}
 	}
-	t.Fatalf("request_secret: no Key field: %v", out)
+	fatalf(t, "request_secret: no Key field: %s", maskedAny(out))
 	return "", ""
 }
 
@@ -132,12 +132,12 @@ func (m *Member) approved(ctx context.Context, t *testing.T, c *MCP, dev, tool s
 	select { // the call's goroutine may have failed the test and sent nothing
 	case r = <-done:
 	case <-time.After(6 * time.Minute):
-		t.Fatalf("%s: no tool result 6 minutes after the approval", tool)
+		fatalf(t, "%s: no tool result 6 minutes after the approval", tool)
 	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		fatal(t, ctx.Err())
 	}
 	out, isErr := r.out, r.isErr
-	t.Logf("%s: the referred request was approved (tool result: %s)", tool, map[bool]string{true: "pending, then leash.check_status", false: "at once"}[code(out) == "pending"])
+	logf(t, "%s: the referred request was approved (tool result: %s)", tool, map[bool]string{true: "pending, then leash.check_status", false: "at once"}[code(out) == "pending"])
 	if !isErr && code(out) == "pending" {
 		rid, _ := out["request_id"].(string)
 		for range 60 {
@@ -157,7 +157,7 @@ func (m *Member) readApproved(ctx context.Context, t *testing.T, c *MCP, dev, it
 	t.Helper()
 	out, isErr := m.approved(ctx, t, c, dev, "leash.request_secret", map[string]any{"item_id": item})
 	if isErr {
-		t.Fatalf("request_secret %s, approved: %v", item, code(out))
+		fatalf(t, "request_secret %s, approved: %v", item, code(out))
 	}
 	v, _ := itemValue(t, out)
 	return v
@@ -195,42 +195,42 @@ func TestExitA3(t *testing.T) {
 	use := m.putItem(ctx, "secret", "agent-use", itemContent("hmac item", hmacKey))
 	crit := m.putItem(ctx, "critical", "agent-ask,agent-auto,agent-use", itemContent("critical item", critValue))
 
-	t.Log("an ask rule: list_available is empty until the member approves the item")
+	logln(t, "an ask rule: list_available is empty until the member approves the item")
 	m.unlock(ctx)
 	rule := m.obj(ctx, "share", "set", "-agent", dev, "-tags", "agent-ask", "-mode", "ask")
 	askRule := str(t, rule, "rule_id")
 	out, isErr := c.call(ctx, "leash.list_available", nil)
 	if isErr || len(catalogIDs(t, out)) != 0 {
-		t.Fatalf("list_available before the approval: %v", out)
+		fatalf(t, "list_available before the approval: %s", maskedAny(out))
 	}
 	pend := m.obj(ctx, "share", "pending", "-agent", dev)
 	if b, _ := json.Marshal(pend); !strings.Contains(string(b), ask) || strings.Contains(string(b), crit) {
-		t.Fatalf("share pending: %s", b)
+		fatalf(t, "share pending: %s", b)
 	}
 	m.must(ctx, "share", "decide", "-rule", askRule, "-items", ask)
 	out, isErr = c.call(ctx, "leash.list_available", nil)
 	if ids := catalogIDs(t, out); isErr || !contains(ids, ask) || contains(ids, crit) || len(ids) != 1 {
-		t.Fatalf("list_available after the approval: %v", out)
+		fatalf(t, "list_available after the approval: %s", maskedAny(out))
 	}
-	t.Log("an item without reveal is refused way_not_allowed, with its ways (VAULT-MESSAGING §10.11, 0.42.0)")
+	logln(t, "an item without reveal is refused way_not_allowed, with its ways (VAULT-MESSAGING §10.11, 0.42.0)")
 	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": ask})
 	if ways, _ := out["ways"].([]any); !isErr || code(out) != "way_not_allowed" || len(ways) != 1 || ways[0] != "use" {
-		t.Fatalf("request_secret without reveal: %v", out)
+		fatalf(t, "request_secret without reveal: %s", maskedAny(out))
 	}
 	pastCooldown()
-	t.Log("with reveal on, request_secret is referred every time and returns the value once approved")
+	logln(t, "with reveal on, request_secret is referred every time and returns the value once approved")
 	m.reveal(ctx, dev, ask)
 	out, isErr = c.call(ctx, "leash.list_available", nil)
 	if w := itemWays(out, ask); isErr || !slices.Equal(w, []string{"use", "reveal"}) {
-		t.Fatalf("list_available after the reveal: ways %v (%v)", w, out)
+		fatalf(t, "list_available after the reveal: ways %v (%s)", w, maskedAny(out))
 	}
 	if v := m.readApproved(ctx, t, c, dev, ask); v != askValue {
-		t.Fatalf("request_secret (ask rule, revealed, approved): %q", v)
+		fatalf(t, "request_secret (ask rule, revealed, approved): not the item's value (%d bytes)", len(v))
 	}
 	pastCooldown()
 
-	t.Log("an auto rule within its limits answers at once; past per_hour the request is referred and approved")
-	t.Log("(through execute_action, the item's use: a reveal is referred whatever the rule, §10.11)")
+	logln(t, "an auto rule within its limits answers at once; past per_hour the request is referred and approved")
+	logln(t, "(through execute_action, the item's use: a reveal is referred whatever the rule, §10.11)")
 	m.unlock(ctx)
 	rule = m.obj(ctx, "share", "set", "-agent", dev, "-tags", "agent-auto", "-mode", "auto", "-per-hour", "2", "-per-day", "50")
 	autoRule := str(t, rule, "rule_id")
@@ -241,57 +241,57 @@ func TestExitA3(t *testing.T) {
 		start := time.Now()
 		out, isErr = c.call(ctx, "leash.execute_action", autoArgs)
 		if isErr || out["result"] != autoMAC {
-			t.Fatalf("execute_action (auto rule) %d: %v", i, out)
+			fatalf(t, "execute_action (auto rule) %d: %s", i, maskedAny(out))
 		}
 		if d := time.Since(start); d > 15*time.Second {
-			t.Errorf("execute_action (auto rule) %d took %v", i, d)
+			errorf(t, "execute_action (auto rule) %d took %v", i, d)
 		}
 	}
 	out, isErr = m.approved(ctx, t, c, dev, "leash.execute_action", autoArgs)
 	if isErr || out["result"] != autoMAC {
-		t.Fatalf("execute_action past per_hour, approved: %v", out)
+		fatalf(t, "execute_action past per_hour, approved: %s", maskedAny(out))
 	}
 
-	t.Log("execute_action returns the HMAC the test computes")
+	logln(t, "execute_action returns the HMAC the test computes")
 	m.unlock(ctx)
 	m.obj(ctx, "share", "set", "-agent", dev, "-tags", "agent-use", "-mode", "auto")
 	out, isErr = c.call(ctx, "leash.execute_action", map[string]any{"item_id": use, "field_id": m.fieldID(ctx, use, "Key"), "data": data})
 	if want := hmacOf(hmacKey, data); isErr || out["result"] != want {
-		t.Fatalf("execute_action: %v, want result %s", out, want)
+		fatalf(t, "execute_action: %s, want result %s", maskedAny(out), want)
 	}
-	t.Log("a reveal under an auto rule with no limits is referred too (every reveal is, §10.11)")
+	logln(t, "a reveal under an auto rule with no limits is referred too (every reveal is, §10.11)")
 	m.reveal(ctx, dev, use)
 	if v := m.readApproved(ctx, t, c, dev, use); v != hmacKey {
-		t.Fatalf("request_secret (auto rule, revealed, approved): %q", v)
+		fatalf(t, "request_secret (auto rule, revealed, approved): not the item's value (%d bytes)", len(v))
 	}
 
-	t.Log("a critical item is never listed or readable")
+	logln(t, "a critical item is never listed or readable")
 	out, isErr = c.call(ctx, "leash.list_available", nil)
 	if ids := catalogIDs(t, out); isErr || contains(ids, crit) || !contains(ids, ask) || !contains(ids, auto) || !contains(ids, use) {
-		t.Fatalf("list_available: %v", out)
+		fatalf(t, "list_available: %s", maskedAny(out))
 	}
 	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": crit})
 	if !isErr || code(out) != "forbidden" {
-		t.Fatalf("request_secret (critical): %v", out)
+		fatalf(t, "request_secret (critical): %s", maskedAny(out))
 	}
 	pastCooldown()
 	// The critical item's own field: forbidden comes from the critical
 	// rule, not from a field of another item.
 	out, isErr = c.call(ctx, "leash.execute_action", map[string]any{"item_id": crit, "field_id": m.fieldID(ctx, crit, "Key"), "data": data})
 	if !isErr || code(out) != "forbidden" {
-		t.Fatalf("execute_action (critical): %v", out)
+		fatalf(t, "execute_action (critical): %s", maskedAny(out))
 	}
 	pastCooldown()
 	pastCooldown()
 
-	t.Log("revoking a rule stops reads at once")
+	logln(t, "revoking a rule stops reads at once")
 	m.must(ctx, "leash", "revoke", "-id", autoRule)
 	out, isErr = c.call(ctx, "leash.execute_action", autoArgs)
 	if !isErr || code(out) != "forbidden" {
-		t.Fatalf("execute_action after the revocation: %v", out)
+		fatalf(t, "execute_action after the revocation: %s", maskedAny(out))
 	}
 
-	t.Log("a loop of refused requests suspends the connector; connection_info shows it")
+	logln(t, "a loop of refused requests suspends the connector; connection_info shows it")
 	suspended, calls := false, 0
 	for i := 0; i < 60 && !suspended; i++ {
 		calls++
@@ -301,32 +301,32 @@ func TestExitA3(t *testing.T) {
 		case "suspended":
 			suspended = true
 		default:
-			t.Fatalf("refused request %d: %v", i, out)
+			fatalf(t, "refused request %d: %s", i, maskedAny(out))
 		}
 		if !suspended && i >= 30 {
 			time.Sleep(time.Second)
 		}
 	}
 	in := c.waitInfo(ctx, "suspended", func(in map[string]any) bool { return in["suspended"] == true }, time.Minute)
-	t.Logf("suspended after %d refused calls; connection_info: suspended=%v", calls, in["suspended"])
+	logf(t, "suspended after %d refused calls; connection_info: suspended=%v", calls, in["suspended"])
 	out, isErr = c.call(ctx, "leash.request_secret", map[string]any{"item_id": ask})
 	if !isErr || code(out) != "suspended" {
-		t.Fatalf("request_secret while suspended: %v", out)
+		fatalf(t, "request_secret while suspended: %s", maskedAny(out))
 	}
 
-	t.Log("leash.agent.resume restores it")
+	logln(t, "leash.agent.resume restores it")
 	m.must(ctx, "leash", "resume", "-agent", dev)
 	c.waitInfo(ctx, "resumed", func(in map[string]any) bool { return in["suspended"] == false }, time.Minute)
 	if v := m.readApproved(ctx, t, c, dev, ask); v != askValue {
-		t.Fatalf("request_secret after the resume: %q", v)
+		fatalf(t, "request_secret after the resume: not the item's value (%d bytes)", len(v))
 	}
 
-	t.Log("unlink: the connector wipes itself")
+	logln(t, "unlink: the connector wipes itself")
 	if r := m.request(ctx, "device.unlink", `{"device_id":"`+dev+`"}`); r.Error != "" {
-		t.Fatalf("device.unlink: %s", r.Error)
+		fatalf(t, "device.unlink: %s", safeCode(r.Error))
 	}
 	if code := waitExit(t, c); code != 1 {
-		t.Errorf("mcp exit code after the unlink: %d, want 1", code)
+		errorf(t, "mcp exit code after the unlink: %d, want 1", code)
 	}
 	x.a.assertWiped()
 }
@@ -338,7 +338,7 @@ func waitExit(t *testing.T, c *MCP) int {
 	end := time.Now().Add(2 * time.Minute)
 	for !strings.Contains(c.Stderr.String(), "This agent was removed from your vault.") {
 		if time.Now().After(end) {
-			t.Fatalf("no unlink notice:\n%s", c.Stderr)
+			fatalf(t, "no unlink notice:\n%s", c.Stderr)
 		}
 		time.Sleep(time.Second)
 	}
@@ -357,30 +357,30 @@ const envHold = "VETTID_DEVSTACK_HOLD"
 // devstack-test`.
 func TestExitA3Hold(t *testing.T) {
 	if os.Getenv(envHold) != "1" {
-		t.Skip("takes over an hour; set " + envHold + "=1 (make devstack-hold-test)")
+		skip(t, "takes over an hour; set "+envHold+"=1 (make devstack-hold-test)")
 	}
 	s := devStack(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Minute)
 	defer cancel()
 	m := newMember(ctx, t, s)
 
-	t.Log("the owner check interval set to one hour (the shortest), and a check done now")
+	logln(t, "the owner check interval set to one hour (the shortest), and a check done now")
 	st := m.obj(ctx, "settings", "get")
 	var version uint64
 	if err := json.Unmarshal(st["version"], &version); err != nil {
-		t.Fatalf("settings get: no version (%v)", keys(st))
+		fatalf(t, "settings get: no version (an object of %d members)", len(st))
 	}
 	m.obj(ctx, "settings", "set", fmt.Sprint(version), `{"owner_check.interval_seconds":3600}`)
 	oc := m.obj(ctx, "owner-check")
 	deadline, err := time.Parse(time.RFC3339, str(t, oc, "deadline"))
 	if err != nil {
-		t.Fatal(err)
+		fatal(t, err)
 	}
 	var hold bool
 	_ = json.Unmarshal(oc["hold"], &hold)
-	t.Logf("owner check deadline %s (hold %v)", deadline.Format(time.RFC3339), hold)
+	logf(t, "owner check deadline %s (hold %v)", deadline.Format(time.RFC3339), hold)
 	if !hold {
-		t.Fatalf("the owner check does not hold the vault: %v", oc)
+		fatalf(t, "the owner check does not hold the vault: %v", oc)
 	}
 
 	a, dev := pairAgent(ctx, t, s, m, 86400)
@@ -392,15 +392,15 @@ func TestExitA3Hold(t *testing.T) {
 	holdArgs := map[string]any{"item_id": item, "field_id": m.fieldID(ctx, item, "Key"), "data": "devstack hold"}
 	out, isErr := c.call(ctx, "leash.execute_action", holdArgs)
 	if isErr || out["result"] != hmacOf(askValue, "devstack hold") {
-		t.Fatalf("execute_action before the deadline: %v", out)
+		fatalf(t, "execute_action before the deadline: %s", maskedAny(out))
 	}
 
 	wait := time.Until(deadline) + time.Minute
-	t.Logf("waiting %v for the deadline", wait.Round(time.Second))
+	logf(t, "waiting %v for the deadline", wait.Round(time.Second))
 	select {
 	case <-time.After(wait):
 	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		fatal(t, ctx.Err())
 	}
 	end := time.Now().Add(20 * time.Minute)
 	for {
@@ -411,14 +411,14 @@ func TestExitA3Hold(t *testing.T) {
 		// The error's message and request_id (never a result): its
 		// causes share the code vault_unreachable, and a request_id says
 		// the request was sent and went unanswered.
-		t.Logf("execute_action past the deadline: %s %q request_id %v", code(out), out["message"], out["request_id"])
+		logf(t, "execute_action past the deadline: %s %q request_id %v", code(out), out["message"], out["request_id"])
 		if time.Now().After(end) {
-			t.Fatalf("no owner_check_required 20 minutes past the deadline: %s\nthe connector's log:\n%s", code(out), c.Stderr)
+			fatalf(t, "no owner_check_required 20 minutes past the deadline: %s\nthe connector's log:\n%s", code(out), c.Stderr)
 		}
 		time.Sleep(time.Minute)
 	}
-	t.Log("the held vault gives owner_check_required")
+	logln(t, "the held vault gives owner_check_required")
 	if code := c.close(); code != 0 {
-		t.Errorf("mcp exit code: %d", code)
+		errorf(t, "mcp exit code: %d", code)
 	}
 }
