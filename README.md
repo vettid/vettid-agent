@@ -339,7 +339,11 @@ run accounts write. `--remove` takes the share away:
     "C:\Program Files\VettID\<n>\vettid-agent.exe" share --name <n> --remove C:\Projects\app
 
 A link, a junction, a network folder, a drive's root and the connector's
-own folders can't be shared. Name the folder by its real path. `status`
+own folders can't be shared. Links inside the folder are not followed. A
+file inside with a second name (a hard link) may have that name outside
+the folder: with `--write`, `share` names the ones you own, since runs
+can change them there too; one a run account or anyone else owns stops
+`share`, which then says to move it out. Name the folder by its real path. `status`
 lists the shares, and one that stopped part way as unfinished; a run
 can't start in that folder until `share` is run again. Uninstall does
 not yet take the shares' permissions away: remove each share first.

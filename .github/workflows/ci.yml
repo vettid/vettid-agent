@@ -201,11 +201,12 @@ jobs:
           done
       # Shared folders (AGENT-PLAN A5.5a), with real runner accounts signed
       # in by batch: a read-only share stops a runner's write; a share with
-      # --write switched to read-only gives the runner's files to the member
-      # and the runner can change neither them nor their lists; write
-      # inherited from above is denied; a junction inside is not entered and
-      # a runner-owned hard link stops the walk. Throwaway accounts, only in
-      # this step, which fails unless each test passed (not skipped).
+      # --write switched to read-only gives the runner's files to the member,
+      # whatever lists the runner gave them, and the runner can change
+      # neither them nor their lists; write inherited from above is denied;
+      # a junction inside is not entered, and a runner-owned hard link stops
+      # every mode. Throwaway accounts, only in this step, which fails unless
+      # each test passed (not skipped).
       - name: shared folder tests, verbose, with runner accounts
         if: runner.os == 'Windows'
         shell: bash
@@ -214,7 +215,7 @@ jobs:
         run: |
           set -o pipefail
           go test -count=1 -v -run "TestReal" ./internal/share | tee "$RUNNER_TEMP/share.txt"
-          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealGiveBackLinks; do
+          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/share.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The installer's member checks (AGENT-PLAN A5.5): a throwaway standard

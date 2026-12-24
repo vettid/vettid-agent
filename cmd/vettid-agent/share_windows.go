@@ -93,31 +93,31 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 // shareHold is share.Hold; a variable for tests.
 var shareHold = share.Hold
 
-// shareWrite changes the folder's access list for the share and says what
-// the person should know.
+// shareWrite changes the folder's access list for the share, and every
+// list inside, and says what the person should know.
 func shareWrite(f *share.Folder, a share.Accounts, write, remove bool, out io.Writer) error {
-	switch {
-	case remove:
-		if err := f.Remove(a); err != nil {
+	var res share.WalkResult
+	var err error
+	if remove {
+		res, err = f.Remove(a)
+	} else {
+		res, err = f.Apply(a, write)
+	}
+	if res.Owners > 0 {
+		fmt.Fprintf(out, "%d files and folders a run account owned in %s are now the member's.\n", res.Owners, f.Path)
+	}
+	if err != nil {
+		if remove {
 			return fmt.Errorf("the share's entries could not all be removed: %w", err)
 		}
-		if err := giveBack(f, a, out); err != nil {
-			return err
-		}
-	case write:
-		if err := f.Apply(a, true); err != nil {
-			return fmt.Errorf("the share's entries could not all be written: %w", err)
-		}
-	default:
-		if err := f.Apply(a, false); err != nil {
-			return fmt.Errorf("the share's entries could not all be written: %w", err)
-		}
-		if err := giveBack(f, a, out); err != nil {
-			return err
-		}
+		return fmt.Errorf("the share's entries could not all be written: %w", err)
 	}
 	if remove {
 		return nil
+	}
+	if write && res.Linked > 0 {
+		fmt.Fprintf(out, "Note: %d files in %s have a second name (a hard link), which may be outside it; runs can change them there too. The first: %s.\n",
+			res.Linked, f.Path, strings.Join(res.LinkedPaths, ", "))
 	}
 	others, err := f.OtherWrite(a)
 	if err != nil {
@@ -129,21 +129,6 @@ func shareWrite(f *share.Folder, a share.Accounts, write, remove bool, out io.Wr
 		} else {
 			fmt.Fprintf(out, "Warning: other entries in %s's access list give the run accounts write: %s. This share's deny entries stop that on everything that inherits them; a file or folder inside whose own list doesn't inherit is not covered.\n", f.Path, strings.Join(others, ", "))
 		}
-	}
-	return nil
-}
-
-// giveBack is share.Folder.GiveBack, with what it did said.
-func giveBack(f *share.Folder, a share.Accounts, out io.Writer) error {
-	res, err := f.GiveBack(a)
-	if res.Owners > 0 {
-		fmt.Fprintf(out, "%d files and folders a run account owned in %s are now the member's.\n", res.Owners, f.Path)
-	}
-	if res.Lists > 0 {
-		fmt.Fprintf(out, "%d files and folders in %s had their own entries for a run account; those entries are removed.\n", res.Lists, f.Path)
-	}
-	if err != nil {
-		return fmt.Errorf("what the run accounts own inside could not all be given to the member: %w", err)
 	}
 	return nil
 }

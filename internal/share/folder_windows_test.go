@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -213,22 +214,31 @@ func TestHoldPinsThePath(t *testing.T) {
 // Read-only: two read entries and two deny entries for the runners, the
 // OWNER RIGHTS entry and the member's inherit-only entry; with write, two
 // modify entries and the member's. Each mode replaces the other's
-// entries, other entries and the protection stay, and Remove takes
-// exactly the share's entries out.
+// entries; other entries, the same member and OWNER RIGHTS entries set by
+// hand, and the protection stay; and Remove takes exactly the share's
+// entries out, of the folder and of what is inside.
 func TestApplyAndRemove(t *testing.T) {
 	a := testAccounts(t)
 	dir := filepath.Join(realTemp(t), "shared")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
+	mkdirs(t, dir)
+	grant := func(sid *windows.SID, mask uint32, inh uint32) windows.EXPLICIT_ACCESS {
+		return windows.EXPLICIT_ACCESS{AccessPermissions: windows.ACCESS_MASK(mask), AccessMode: windows.GRANT_ACCESS, Inheritance: inh,
+			Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeValue: windows.TrusteeValueFromSID(sid)}}
 	}
-	// An entry of the member's own, which the share leaves alone.
-	other := windows.EXPLICIT_ACCESS{AccessPermissions: 0x1200A9, AccessMode: windows.GRANT_ACCESS, Inheritance: windows.NO_INHERITANCE,
-		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeValue: windows.TrusteeValueFromSID(mustSID(t, "S-1-5-32-545"))}}
-	addEntries(t, dir, other)
-	before := sddl(t, dir)
+	// An entry of the member's own, and member and OWNER RIGHTS entries
+	// like the share's as Windows' permission editor writes them, set by
+	// hand: the share leaves them.
+	addEntries(t, dir, grant(mustSID(t, "S-1-5-32-545"), 0x1200A9, windows.NO_INHERITANCE),
+		grant(a.Member, 0x1F01FF, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT|windows.INHERIT_ONLY),
+		grant(mustSID(t, ownerRightsSID), ReadMask, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+	// Made after them, so it inherits them as it is made.
+	mkdirs(t, filepath.Join(dir, "sub"))
+	child := filepath.Join(dir, "sub", "a.txt")
+	writeFile(t, child)
+	before, beforeChild := sddl(t, dir), sddl(t, child)
 	f := hold(t, dir)
-	for _, write := range []bool{false, true, false} {
-		if err := f.Apply(a, write); err != nil {
+	for _, write := range []bool{false, true, false, false} {
+		if _, err := f.Apply(a, write); err != nil {
 			t.Fatalf("Apply(write %v): %v", write, err)
 		}
 		if got, err := f.Entries(a); err != nil || got != Want(write) {
@@ -237,38 +247,46 @@ func TestApplyAndRemove(t *testing.T) {
 		if !strings.Contains(sddl(t, dir), "(A;;0x1200a9;;;BU)") {
 			t.Errorf("Apply(write %v) took another entry away: %s", write, sddl(t, dir))
 		}
+		if s := sddl(t, child); !strings.Contains(s, testRunner1) {
+			t.Errorf("Apply(write %v): a file inside did not inherit: %s", write, s)
+		}
 	}
-	if err := f.Remove(a); err != nil {
+	if _, err := f.Remove(a); err != nil {
 		t.Fatal(err)
 	}
 	if after := sddl(t, dir); after != before {
 		t.Errorf("after Remove:\n%s\nbefore the share:\n%s", after, before)
 	}
+	if after := sddl(t, child); after != beforeChild {
+		t.Errorf("a file inside, after Remove:\n%s\nbefore the share:\n%s", after, beforeChild)
+	}
+	if _, err := f.Remove(a); err != nil {
+		t.Fatalf("Remove again: %v", err)
+	}
+	if after := sddl(t, dir); after != before {
+		t.Errorf("after a second Remove:\n%s\nbefore the share:\n%s", after, before)
+	}
 }
 
 // The inheritable entries reach what is already inside, and a junction
-// inside, but never the junction's target (measured: Windows does not
-// follow it).
+// inside (as itself), but never the junction's target.
 func TestApplyReachesInsideButNotThroughAJunction(t *testing.T) {
 	a := testAccounts(t)
 	base := realTemp(t)
 	dir := filepath.Join(base, "shared")
 	target := filepath.Join(base, "target")
 	for _, d := range []string{filepath.Join(dir, "sub"), target} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		mkdirs(t, d)
 	}
 	inside := filepath.Join(dir, "sub", "a.txt")
 	outside := filepath.Join(target, "b.txt")
 	for _, p := range []string{inside, outside} {
-		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeFile(t, p)
 	}
 	junction(t, filepath.Join(dir, "j"), target)
+	was := map[string]string{target: sddl(t, target), outside: sddl(t, outside)}
 	f := hold(t, dir)
-	if err := f.Apply(a, false); err != nil {
+	if _, err := f.Apply(a, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{filepath.Join(dir, "sub"), inside, filepath.Join(dir, "j")} {
@@ -276,10 +294,175 @@ func TestApplyReachesInsideButNotThroughAJunction(t *testing.T) {
 			t.Errorf("%s did not inherit the share's entries: %s", p, s)
 		}
 	}
-	for _, p := range []string{target, outside} {
-		if s := sddl(t, p); strings.Contains(s, testRunner1) || strings.Contains(s, testRunner2) {
-			t.Errorf("%s, behind a junction inside, got the share's entries: %s", p, s)
+	for p, s := range was {
+		if got := sddl(t, p); got != s {
+			t.Errorf("%s, behind a junction inside, changed:\n%s\nwas:\n%s", p, got, s)
 		}
+	}
+}
+
+// A folder swapped for a junction between the listing and the open is
+// changed as the junction, never through it: the target's list, and its
+// file's, stay byte for byte. A folder the walk is inside can't be
+// renamed (it is held without delete sharing), at any depth.
+func TestWalkRaceJunction(t *testing.T) {
+	a := testAccounts(t)
+	base := realTemp(t)
+	dir := filepath.Join(base, "shared")
+	target := filepath.Join(base, "target")
+	for _, d := range []string{filepath.Join(dir, "sub", "deep"), target} {
+		mkdirs(t, d)
+	}
+	outside := filepath.Join(target, "b.txt")
+	writeFile(t, outside)
+	bytesOf := func(p string) string {
+		t.Helper()
+		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(unsafe.Slice((*byte)(unsafe.Pointer(sd)), sd.Length()))
+	}
+	was := map[string]string{target: bytesOf(target), outside: bytesOf(outside)}
+	swap := func(p string) error {
+		if err := os.Rename(p, p+"-moved"); err != nil {
+			return err
+		}
+		junction(t, p, target)
+		return nil
+	}
+	var swapped, heldRenamed []string
+	t.Cleanup(func() { walkHook = nil })
+	walkHook = func(rel string) {
+		switch rel {
+		case "sub": // level 1: swapped between the listing and the open
+			if err := swap(filepath.Join(dir, "sub")); err == nil {
+				swapped = append(swapped, rel)
+			}
+		case `sub-moved\deep`: // level 2, while the walk holds sub-moved
+			if os.Rename(filepath.Join(dir, "sub-moved"), filepath.Join(dir, "sub-moved2")) == nil {
+				heldRenamed = append(heldRenamed, "sub-moved")
+			}
+			if err := swap(filepath.Join(dir, "sub-moved", "deep")); err == nil {
+				swapped = append(swapped, rel)
+			}
+		}
+	}
+	f := hold(t, dir)
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	walkHook = nil
+	if len(swapped) < 1 {
+		t.Fatalf("the test swapped nothing: %v", swapped)
+	}
+	if len(heldRenamed) > 0 {
+		t.Errorf("a folder the walk was inside was renamed: %v", heldRenamed)
+	}
+	for p, s := range was {
+		if got := bytesOf(p); got != s {
+			t.Errorf("%s, swapped in mid-walk, changed: %s", p, sddl(t, p))
+		}
+	}
+	if s := sddl(t, filepath.Join(dir, "sub")); !strings.Contains(s, testRunner1) {
+		t.Errorf("the junction itself did not inherit: %s", s)
+	}
+}
+
+// accountsOwning is testAccounts with the member the owner of path (a
+// file an elevated process makes is owned by Administrators).
+func accountsOwning(t *testing.T, path string) Accounts {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _, _ := sd.Owner()
+	a, err := ParseAccounts([]string{testRunner1, testRunner2}, o.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// A file with a second name the member owns gets the entries, and loses
+// them on Remove, and is counted with its path; one owned by another
+// account stops the walk, which changes nothing of it.
+func TestWalkLinked(t *testing.T) {
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	one := filepath.Join(dir, "one.txt")
+	writeFile(t, one)
+	if err := os.Link(one, filepath.Join(dir, "two.txt")); err != nil {
+		t.Fatal(err)
+	}
+	a := accountsOwning(t, one)
+	f := hold(t, dir)
+	res, err := f.Apply(a, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Linked != 2 || len(res.LinkedPaths) != 2 || res.LinkedPaths[0] != "one.txt" {
+		t.Errorf("Apply: %+v, want both names counted", res)
+	}
+	if s := sddl(t, one); !strings.Contains(s, testRunner1) {
+		t.Errorf("the linked file did not inherit: %s", s)
+	}
+	if _, err := f.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	if s := sddl(t, one); strings.Contains(s, testRunner1) {
+		t.Errorf("Remove left the share's entries on the linked file: %s", s)
+	}
+	// Another owner: here the member is someone else.
+	b, err := ParseAccounts([]string{testRunner1, testRunner2}, "S-1-5-21-1000000001-1000000002-1000000003-2003")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := sddl(t, one)
+	var le *LinkedError
+	if _, err := f.Apply(b, true); !errors.As(err, &le) {
+		t.Errorf("Apply with a linked file the member doesn't own: %v", err)
+	}
+	if after := sddl(t, one); after != before {
+		t.Errorf("the linked file changed: %s", after)
+	}
+	if _, err := f.Remove(b); !errors.As(err, &le) {
+		t.Errorf("Remove with a linked file the member doesn't own: %v", err)
+	}
+}
+
+// An access list with an entry of a kind not known is refused; a
+// conditional allow entry is read, and OtherWrite names it.
+func TestEntryKinds(t *testing.T) {
+	sid := mustSID(t, "S-1-1-0")
+	unknown := newACE(false, 0, ReadMask, sid)
+	unknown[0] = 0x11 // a mandatory label, which belongs in a SACL
+	acl, err := buildACL([][]byte{newACE(false, 0, ReadMask, sid), unknown})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aces(acl); !errors.Is(err, errUnknownEntry) {
+		t.Errorf("an unknown kind: %v", err)
+	}
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	sd, err := windows.SecurityDescriptorFromString("D:(XA;;FA;;;WD;(Member_of {SID(WD)}))(A;OICI;FA;;;" + a.Member.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cond, _, _ := sd.DACL()
+	es, err := aces(cond)
+	if err != nil || len(es) != 2 || es[0].typ != 9 || es[0].sid.String() != "S-1-1-0" {
+		t.Fatalf("a conditional entry: %+v %v", es, err)
+	}
+	if err := writeList(f.h, cond, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.OtherWrite(a); err != nil || len(got) != 1 || !strings.Contains(got[0], "(explicit)") {
+		t.Errorf("OtherWrite with a conditional entry: %q %v", got, err)
 	}
 }
 
@@ -290,11 +473,9 @@ func TestOtherWrite(t *testing.T) {
 	a := testAccounts(t)
 	base := filepath.Join(realTemp(t), "above")
 	dir := filepath.Join(base, "shared")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirs(t, dir)
 	f := hold(t, dir)
-	if err := f.Apply(a, true); err != nil {
+	if _, err := f.Apply(a, true); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := f.OtherWrite(a); err != nil || len(got) != 0 {
@@ -347,15 +528,51 @@ func addEntries(t *testing.T, path string, e ...windows.EXPLICIT_ACCESS) {
 // addEntriesHeld adds e to the held folder's list, through its handle.
 func addEntriesHeld(t *testing.T, f *Folder, e ...windows.EXPLICIT_ACCESS) {
 	t.Helper()
-	sd, acl, err := f.list()
+	sd, err := readSD(f.h)
 	if err != nil {
 		t.Fatal(err)
 	}
+	acl, _, _ := sd.DACL()
+	prot, _ := protected(sd)
 	n, err := windows.ACLFromEntries(e, acl)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := setList(f.h, sd, n); err != nil {
+	if err := writeList(f.h, n, prot, autoInherited(sd)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// mkdirs makes path and the folders above it that are not there, each
+// with a list that inherits (os.Mkdir gives a new folder a protected
+// list of its own), as a program's folders get.
+func mkdirs(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+	mkdirs(t, filepath.Dir(path))
+	p, _ := windows.UTF16PtrFromString(path)
+	if err := windows.CreateDirectory(p, nil); err != nil {
+		t.Fatalf("making %s: %v", path, err)
+	}
+}
+
+// writeFile makes the file path holding "x", with a list that inherits.
+func writeFile(t *testing.T, path string) {
+	t.Helper()
+	if err := makeFile(path); err != nil {
+		t.Fatalf("making %s: %v", path, err)
+	}
+}
+
+func makeFile(path string) error {
+	p, _ := windows.UTF16PtrFromString(path)
+	h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	_, err = windows.Write(h, []byte("x"))
+	return err
 }

@@ -25,9 +25,10 @@ const (
 	// (FILE_APPEND_DATA), FILE_WRITE_EA, FILE_DELETE_CHILD,
 	// FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC and WRITE_OWNER.
 	DenyMask = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000
-	// MemberMask is full control: the member's entry, for what is inside
-	// the folder only (inherit-only).
-	MemberMask = 0x1F01FF
+	// MemberMask is full control (GENERIC_ALL): the member's entry, for
+	// what is inside the folder only (inherit-only), mapped to
+	// FILE_ALL_ACCESS as it is inherited.
+	MemberMask = 0x10000000
 )
 
 // ACE flags: object and container inherit, and inherit-only.
@@ -268,88 +269,106 @@ func (a Accounts) runner(s *windows.SID) bool {
 	return s.Equals(a.Runners[0]) || s.Equals(a.Runners[1])
 }
 
-// Apply writes the share's entries to the folder's access list, through
-// the held handle, keeping every other entry and the list's protection:
-// first every entry for the runners and the share's other entries of an
-// earlier share are taken out, then
+// Apply writes the share's entries to the folder's list through the held
+// handle, then carries the list down to everything inside (walk). Every
+// other entry of the folder's list, and its protection, are kept; the
+// list is built here, entry by entry, never merged with other entries
+// (deny entries first, then the explicit entries already there, then
+// the allow entries, then the inherited ones), and read back. First the
+// runners' explicit entries and an earlier share's member and OWNER
+// RIGHTS entries are taken out (dropShare), then:
 //   - write: an allow entry for each runner, modify, inherited by files
 //     and folders;
 //   - read-only: an allow entry for each runner, read and execute; a deny
-//     entry for each runner (DenyMask); and an OWNER RIGHTS allow entry,
-//     read and execute, so a runner that owns a file from an earlier share
-//     with --write can't rewrite its list; all inherited by files and
-//     folders;
-//   - an inherit-only entry giving the member full control of what is
-//     inside.
+//     entry for each runner (DenyMask); all inherited by files and
+//     folders; and OWNER RIGHTS read and execute, so a runner that owns a
+//     file can't rewrite its list, as two entries: one for the folder
+//     only and one inherit-only;
+//   - an inherit-only entry giving the member full control (GENERIC_ALL)
+//     of what is inside.
 //
-// Windows carries the inheritable entries to what is already inside (not
-// through a link inside: measured). It then reads the list back and
-// checks the entries are there.
-func (f *Folder) Apply(a Accounts, write bool) error {
-	sd, acl, err := f.list()
-	if err != nil {
-		return err
-	}
-	if err := dropShare(acl, a); err != nil {
-		return err
-	}
-	var e []windows.EXPLICIT_ACCESS
-	add := func(sid *windows.SID, mask uint32, mode windows.ACCESS_MODE, inh uint32) {
-		e = append(e, windows.EXPLICIT_ACCESS{AccessPermissions: windows.ACCESS_MASK(mask), AccessMode: mode, Inheritance: inh,
-			Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_UNKNOWN, TrusteeValue: windows.TrusteeValueFromSID(sid)}})
-	}
-	inh := uint32(windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+// The member's and OWNER RIGHTS entries have forms Windows' permission
+// editor does not write (chosen; not in the spec), so an entry an
+// administrator set by hand is not taken for one: it stays through
+// shares and a removal. (Windows keeps one of two entries byte for byte
+// the same, so an entry the same as the share's could not be told from
+// it.)
+//
+// A read-only share gives back what runners own inside (walk).
+func (f *Folder) Apply(a Accounts, write bool) (WalkResult, error) {
+	var deny, allow [][]byte
 	for _, r := range a.Runners {
 		if write {
-			add(r, WriteMask, windows.GRANT_ACCESS, inh)
+			allow = append(allow, newACE(false, oiciFlags, WriteMask, r))
 		} else {
-			add(r, ReadMask, windows.GRANT_ACCESS, inh)
-			add(r, DenyMask, windows.DENY_ACCESS, inh)
+			allow = append(allow, newACE(false, oiciFlags, ReadMask, r))
+			deny = append(deny, newACE(true, oiciFlags, DenyMask, r))
 		}
 	}
 	if !write {
 		or, _ := windows.StringToSid(ownerRightsSID)
-		add(or, ReadMask, windows.GRANT_ACCESS, inh)
+		allow = append(allow, newACE(false, 0, ReadMask, or), newACE(false, oiciioFlags, ReadMask, or))
 	}
-	add(a.Member, MemberMask, windows.GRANT_ACCESS, inh|windows.INHERIT_ONLY)
-	nacl, err := windows.ACLFromEntries(e, acl)
-	if err != nil {
-		return fmt.Errorf("making its access list: %w", err)
-	}
-	if err := setList(f.h, sd, nacl); err != nil {
-		return fmt.Errorf("writing its access list: %w", err)
-	}
-	got, err := f.Entries(a)
-	if err != nil {
-		return err
-	}
-	if want := Want(write); got != want {
-		return fmt.Errorf("its access list, read back, holds the share's entries as %s, not as %s", got, want)
-	}
-	return nil
+	allow = append(allow, newACE(false, oiciioFlags, MemberMask, a.Member))
+	return f.rewrite(a, deny, allow, !write, Want(write))
 }
 
-// Remove takes the share's entries out of the folder's access list,
-// keeping every other entry and its protection, and checks they are gone.
-func (f *Folder) Remove(a Accounts) error {
-	sd, acl, err := f.list()
-	if err != nil {
+// Remove takes the share's entries out of the folder's list, keeping
+// every other entry and its protection, reads it back, and carries it
+// down to everything inside, giving back what runners own (walk).
+func (f *Folder) Remove(a Accounts) (WalkResult, error) {
+	return f.rewrite(a, nil, nil, true, Found{})
+}
+
+// rewrite writes the folder's list with the share's entries replaced by
+// deny and allow, checks it reads back as written and holds the share's
+// entries as want, and walks what is inside.
+func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack bool, want Found) (WalkResult, error) {
+	var res WalkResult
+	err := withPrivileges(func(tok windows.Token) error {
+		sd, es, prot, err := f.list()
+		if err != nil {
+			return err
+		}
+		var explicit, inherited [][]byte
+		for _, e := range dropShare(es, a) {
+			if e.inherited() {
+				inherited = append(inherited, e.raw)
+			} else {
+				explicit = append(explicit, e.raw)
+			}
+		}
+		entries := append(append(append(append([][]byte{}, deny...), explicit...), allow...), inherited...)
+		acl, err := buildACL(entries)
+		if err != nil {
+			return err
+		}
+		ai := autoInherited(sd)
+		if err := writeList(f.h, acl, prot, ai); err != nil {
+			return fmt.Errorf("writing its access list: %w", err)
+		}
+		owner, _, err := sd.Owner()
+		if err != nil {
+			return err
+		}
+		if err := readBack(f.h, owner, acl, prot, ai); err != nil {
+			return err
+		}
+		got, err := f.Entries(a)
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("its access list, read back, holds the share's entries as %s, not as %s", got, want)
+		}
+		top, err := readSD(f.h)
+		if err != nil {
+			return fmt.Errorf("reading its access list: %w", err)
+		}
+		res, err = walk(f.h, top, a, giveBack, tok)
 		return err
-	}
-	if err := dropShare(acl, a); err != nil {
-		return err
-	}
-	if err := setList(f.h, sd, acl); err != nil {
-		return fmt.Errorf("writing its access list: %w", err)
-	}
-	got, err := f.Entries(a)
-	if err != nil {
-		return err
-	}
-	if got != (Found{}) {
-		return fmt.Errorf("its access list, read back, still holds share entries (%s)", got)
-	}
-	return nil
+	})
+	return res, err
 }
 
 // Found is what a folder's explicit entries for a share are.
@@ -358,8 +377,8 @@ type Found struct {
 	// WriteRunners those of exactly the share's read and modify allow
 	// entries, DenyRunners the deny entries of exactly DenyMask.
 	Runners, ReadRunners, WriteRunners, DenyRunners int
-	// OwnerRights and Member: the share's OWNER RIGHTS and member entries
-	// are there, exactly.
+	// OwnerRights: both of the share's OWNER RIGHTS entries are there;
+	// Member: the share's member entry is.
 	OwnerRights, Member bool
 }
 
@@ -378,116 +397,82 @@ func Want(write bool) Found {
 
 // Entries reads the folder's explicit share entries.
 func (f *Folder) Entries(a Accounts) (Found, error) {
-	_, acl, err := f.list()
+	_, es, _, err := f.list()
 	if err != nil {
 		return Found{}, err
 	}
 	var got Found
-	err = eachACE(acl, func(i int, ace *windows.ACCESS_ALLOWED_ACE, sid *windows.SID) (bool, error) {
-		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
-			return false, nil
+	var owners [2]bool
+	for _, e := range es {
+		if e.inherited() {
+			continue
 		}
-		allow := ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE
-		deny := ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE
-		m := uint32(ace.Mask)
 		switch {
-		case a.runner(sid):
+		case a.runner(e.sid):
 			got.Runners++
 			switch {
-			case allow && ace.Header.AceFlags == oiciFlags && m == ReadMask:
+			case e.typ == 0 && e.flags == oiciFlags && e.mask == ReadMask:
 				got.ReadRunners++
-			case allow && ace.Header.AceFlags == oiciFlags && m == WriteMask:
+			case e.typ == 0 && e.flags == oiciFlags && e.mask == WriteMask:
 				got.WriteRunners++
-			case deny && ace.Header.AceFlags == oiciFlags && m == DenyMask:
+			case e.typ == 1 && e.flags == oiciFlags && e.mask == DenyMask:
 				got.DenyRunners++
 			}
-		case ownersEntry(ace, sid):
-			got.OwnerRights = true
-		case membersEntry(ace, sid, a.Member):
+		case ownersEntry(e):
+			owners[e.flags&1] = true // the folder's (0), the inherit-only (1)
+		case membersEntry(e, a.Member):
 			got.Member = true
 		}
-		return false, nil
-	})
-	return got, err
+	}
+	got.OwnerRights = owners[0] && owners[1]
+	return got, nil
 }
 
-// ownersEntry reports whether ace is the share's OWNER RIGHTS entry.
-func ownersEntry(ace *windows.ACCESS_ALLOWED_ACE, sid *windows.SID) bool {
-	return ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE && ace.Header.AceFlags == oiciFlags &&
-		uint32(ace.Mask) == ReadMask && sid.String() == ownerRightsSID
+// ownersEntry reports whether e is exactly one of the share's two OWNER
+// RIGHTS entries.
+func ownersEntry(e ace) bool {
+	return e.typ == 0 && (e.flags == 0 || e.flags == oiciioFlags) && e.mask == ReadMask && e.sid.String() == ownerRightsSID
 }
 
-// membersEntry reports whether ace is the share's member entry.
-func membersEntry(ace *windows.ACCESS_ALLOWED_ACE, sid, member *windows.SID) bool {
-	return ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE && ace.Header.AceFlags == oiciioFlags &&
-		uint32(ace.Mask) == MemberMask && sid.Equals(member)
+// membersEntry reports whether e is exactly the share's member entry.
+func membersEntry(e ace, member *windows.SID) bool {
+	return e.typ == 0 && e.flags == oiciioFlags && e.mask == MemberMask && e.sid.Equals(member)
 }
 
-// list reads the folder's security descriptor and a list it may change.
-func (f *Folder) list() (*windows.SECURITY_DESCRIPTOR, *windows.ACL, error) {
-	sd, err := windows.GetSecurityInfo(f.h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+// list reads the folder's security descriptor, its entries and whether
+// it is protected. A NULL list is refused.
+func (f *Folder) list() (*windows.SECURITY_DESCRIPTOR, []ace, bool, error) {
+	sd, err := readSD(f.h)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading its access list: %w", err)
+		return nil, nil, false, fmt.Errorf("reading its access list: %w", err)
 	}
 	acl, _, err := sd.DACL()
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading its access list: %w", err)
+		return nil, nil, false, fmt.Errorf("reading its access list: %w", err)
 	}
 	if acl == nil {
-		return nil, nil, errors.New("its access list is NULL (anyone may do anything), so it is not changed")
+		return nil, nil, false, errors.New("its access list is NULL (anyone may do anything), so it is not changed")
 	}
-	return sd, acl, nil
+	es, err := aces(acl)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	prot, err := protected(sd)
+	return sd, es, prot, err
 }
 
-var procDeleteAce = windows.NewLazySystemDLL("advapi32.dll").NewProc("DeleteAce")
-
-// dropShare deletes from acl, in place, every explicit entry for a runner
-// and the share's exact OWNER RIGHTS and member entries.
-func dropShare(acl *windows.ACL, a Accounts) error {
-	return eachACE(acl, func(i int, ace *windows.ACCESS_ALLOWED_ACE, sid *windows.SID) (bool, error) {
-		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
-			return false, nil
-		}
-		if !a.runner(sid) && !ownersEntry(ace, sid) && !membersEntry(ace, sid, a.Member) {
-			return false, nil
-		}
-		if r, _, e := procDeleteAce.Call(uintptr(unsafe.Pointer(acl)), uintptr(i)); r == 0 {
-			return false, fmt.Errorf("deleting an entry of its access list: %w", e)
-		}
-		return true, nil
-	})
-}
-
-// eachACE calls fn for each allow or deny entry of the plain layout in
-// acl, last first (so fn may delete the entry it is given, and say so).
-// An entry of another layout is passed over: a share writes none.
-func eachACE(acl *windows.ACL, fn func(i int, ace *windows.ACCESS_ALLOWED_ACE, sid *windows.SID) (bool, error)) error {
-	for i := int(acl.AceCount) - 1; i >= 0; i-- {
-		var ace *windows.ACCESS_ALLOWED_ACE
-		if err := windows.GetAce(acl, uint32(i), &ace); err != nil {
-			return fmt.Errorf("reading its access list: %w", err)
-		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE && ace.Header.AceType != windows.ACCESS_DENIED_ACE_TYPE {
+// dropShare is es without a share's entries: every explicit entry for a
+// runner, of any kind, and the share's own member and OWNER RIGHTS
+// entries.
+func dropShare(es []ace, a Accounts) []ace {
+	out := es[:0:0]
+	for _, e := range es {
+		if !e.inherited() && (a.runner(e.sid) || membersEntry(e, a.Member) || ownersEntry(e)) {
 			continue
 		}
-		if _, err := fn(i, ace, (*windows.SID)(unsafe.Pointer(&ace.SidStart))); err != nil {
-			return err
-		}
+		out = append(out, e)
 	}
-	return nil
-}
-
-// setList writes acl as h's list, keeping its protection.
-func setList(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, acl *windows.ACL) error {
-	ctl, _, err := sd.Control()
-	if err != nil {
-		return err
-	}
-	prot := windows.SECURITY_INFORMATION(windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
-	if ctl&windows.SE_DACL_PROTECTED != 0 {
-		prot = windows.PROTECTED_DACL_SECURITY_INFORMATION
-	}
-	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|prot, nil, nil, acl, nil)
+	return out
 }
 
 // writeBits are the rights that let a runner change what is in a folder or
@@ -502,46 +487,42 @@ const writeBits = DenyMask | 0x10000000 | 0x40000000
 // on what it owns.
 var runnerGroups = []string{"S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-3", "S-1-5-15", "S-1-5-113", ownerRightsSID}
 
-// OtherWrite lists the folder's allow entries, other than the share's, that
-// give the runners a right to change what is in it or its list, explicit or
-// inherited, each as "<account> (inherited|explicit)". A read-only share's
-// deny entries stop those rights on everything that inherits them; the
-// list says what would reach the runners without them.
+// OtherWrite lists the folder's allow entries of any kind (plain, object,
+// conditional), other than the share's, that give the runners a right to
+// change what is in it or its list, explicit or inherited, each as
+// "<account> (inherited|explicit)". A read-only share's deny entries
+// stop those rights on everything that inherits them; the list says what
+// would reach the runners without them.
 func (f *Folder) OtherWrite(a Accounts) ([]string, error) {
-	_, acl, err := f.list()
+	_, es, _, err := f.list()
 	if err != nil {
 		return nil, err
 	}
 	var out []string
-	err = eachACE(acl, func(i int, ace *windows.ACCESS_ALLOWED_ACE, sid *windows.SID) (bool, error) {
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || uint32(ace.Mask)&writeBits == 0 {
-			return false, nil
+	for _, e := range es {
+		if !allowKind(e.typ) || e.mask&writeBits == 0 {
+			continue
 		}
-		inherited := ace.Header.AceFlags&windows.INHERITED_ACE != 0
-		if !inherited && (a.runner(sid) || ownersEntry(ace, sid) || membersEntry(ace, sid, a.Member)) {
-			return false, nil
+		inherited := e.inherited()
+		if !inherited && (a.runner(e.sid) || ownersEntry(e) || membersEntry(e, a.Member)) {
+			continue
 		}
-		reach := a.runner(sid)
+		reach := a.runner(e.sid)
 		for _, g := range runnerGroups {
-			if sid.String() == g {
+			if e.sid.String() == g {
 				reach = true
 			}
 		}
 		if !reach {
-			return false, nil
+			continue
 		}
 		how := "explicit"
 		if inherited {
 			how = "inherited"
 		}
-		out = append(out, fmt.Sprintf("%s (%s)", accountName(sid), how))
-		return false, nil
-	})
-	// eachACE goes last first; the list reads first first.
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
+		out = append(out, fmt.Sprintf("%s (%s)", accountName(e.sid), how))
 	}
-	return out, err
+	return out, nil
 }
 
 // accountName is sid's account as "DOMAIN\name", or the SID.
@@ -558,15 +539,24 @@ func accountName(sid *windows.SID) string {
 
 // withPrivileges runs fn on one locked thread impersonating this process,
 // with the backup and restore privileges enabled on that thread's token
-// only (the process token is not changed), and reverts before it
-// returns. It refuses to run fn if either can't be enabled.
-func withPrivileges(fn func() error) error {
+// where the token holds them (the process token is not changed), and
+// reverts before it returns. Without them (not an administrator's
+// elevated token) the walk can change only what the caller may change,
+// and stops at the first entry it can't: never more access, only a share
+// left unfinished. If the thread can't be reverted, it is left locked,
+// so the runtime ends it with the goroutine and no other goroutine runs
+// impersonating.
+func withPrivileges(fn func(tok windows.Token) error) error {
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 	if err := windows.ImpersonateSelf(windows.SecurityImpersonation); err != nil {
+		runtime.UnlockOSThread()
 		return fmt.Errorf("impersonating itself: %w", err)
 	}
-	defer windows.RevertToSelf()
+	defer func() {
+		if windows.RevertToSelf() == nil {
+			runtime.UnlockOSThread()
+		}
+	}()
 	var tok windows.Token
 	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, true, &tok); err != nil {
 		return fmt.Errorf("its thread's token: %w", err)
@@ -580,14 +570,13 @@ func withPrivileges(fn func() error) error {
 		}
 		tp := windows.Tokenprivileges{PrivilegeCount: 1}
 		tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
-		// It succeeds without the privilege, and says so only in the last
-		// error.
-		r, _, e := procAdjustPrivileges.Call(uintptr(tok), 0, uintptr(unsafe.Pointer(&tp)), 0, 0, 0)
-		if r == 0 || errors.Is(e, windows.ERROR_NOT_ALL_ASSIGNED) {
+		// Without the privilege it succeeds and says so only in the last
+		// error (ERROR_NOT_ALL_ASSIGNED): then it goes on without it.
+		if r, _, e := procAdjustPrivileges.Call(uintptr(tok), 0, uintptr(unsafe.Pointer(&tp)), 0, 0, 0); r == 0 {
 			return fmt.Errorf("the privilege %s: %v", name, e)
 		}
 	}
-	return fn()
+	return fn(tok)
 }
 
 var procAdjustPrivileges = windows.NewLazySystemDLL("advapi32.dll").NewProc("AdjustTokenPrivileges")
