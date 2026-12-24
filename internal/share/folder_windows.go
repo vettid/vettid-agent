@@ -63,8 +63,17 @@ type Folder struct {
 // passed, leaving what they had not reached as it was.
 func (f *Folder) SetDeadline(t time.Time) { f.until = t }
 
-// Close lets the folder go.
-func (f *Folder) Close() error { return windows.CloseHandle(f.h) }
+// Close lets the folder go. Its handle is closed once: a later call does
+// nothing, so it never closes a handle Windows has since given the same
+// number to.
+func (f *Folder) Close() error {
+	h := f.h
+	if h == 0 {
+		return nil
+	}
+	f.h = 0
+	return windows.CloseHandle(h)
+}
 
 // Refusals of a folder.
 var (
