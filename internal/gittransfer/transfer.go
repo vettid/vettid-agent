@@ -72,8 +72,13 @@ type Command struct {
 	// Path is git; Args its arguments, Args[0] being Path.
 	Path string
 	Args []string
-	// Env is the whole environment; Dir the working folder.
+	// Env is the whole environment of the command: nothing is added to
+	// it and nothing inherited. For the commands that name the server's
+	// URL it holds the secret (GIT_CONFIG_VALUE_0), which the service's
+	// starter hands over through runstart's WayEnv; the others' hold no
+	// secret. No other handle than the three standard ones is inherited.
 	Env []string
+	// Dir is the working folder.
 	Dir string
 	// Stdin is nil for none; Stdout and Stderr receive the output.
 	Stdin          io.Reader
@@ -84,13 +89,23 @@ type Command struct {
 type Process interface {
 	// Wait waits for the command to exit and its output to be copied.
 	Wait() error
-	// End ends the command and every process it started (the run's
-	// job); Wait returns soon after.
-	End()
+	// End ends whatever is left of the command and every process it
+	// started (the run's job), and confirms that nothing is: it is called
+	// after every command, once Wait has returned, and on a stop before
+	// that (then Wait returns soon after). It may be called more than
+	// once. An error means it could not be confirmed that nothing is
+	// left: then no further command starts, the Result says so
+	// (Unconfirmed), and the caller keeps work/ until a later cleanup
+	// confirms it.
+	End() error
 }
 
-// Starter starts one command as the slot's runner, in the run's job.
-type Starter func(Command) (Process, error)
+// Starter starts one command as the slot's runner, in the run's job,
+// with the run's context: a stop during a start reaches it. It returns
+// an error only when no process exists (a definite local failure: the
+// command never ran); once one exists it returns it, and its End cleans
+// up whatever the start left half done.
+type Starter func(ctx context.Context, c Command) (Process, error)
 
 // Transfer is one fetch or push, as the service runs it once the vault
 // has answered (AGENT-PLAN §4.9 "Git transfers", "The run"). One
@@ -135,7 +150,22 @@ type Result struct {
 	Code     string
 	Reason   string
 	Stderr   string
+	// Unconfirmed, when set, says why a command's end could not be
+	// confirmed (Process.End failed, or the command did not end after
+	// it): something of the run may be left, and no command started
+	// after it. It sits beside the answer: what happened on the server
+	// is still answered in OK, Pushed or Code.
+	Unconfirmed string
 }
+
+// LocalError: a step of the transfer was never started, because git
+// could not be started or a previous command's end was not confirmed. A
+// definite local failure: nothing of that step reached the server. Push
+// and Fetch return it with a Result that carries only Tip (when a fetch
+// reached the server) and Unconfirmed.
+type LocalError struct{ Reason string }
+
+func (e *LocalError) Error() string { return "git transfer: " + e.Reason }
 
 // step is one git command of a transfer.
 type step struct {
@@ -153,6 +183,11 @@ type runner struct {
 	header string
 	redact redact.Set
 	stderr []byte
+	// tip is the branch's tip once a fetch has read it back.
+	tip string
+	// unconfirmed: a command's end was not confirmed (Result.Unconfirmed);
+	// blocked: a step was not started (LocalError).
+	unconfirmed, blocked string
 }
 
 func (t *Transfer) repo() string { return filepath.Join(t.Work, "git", "repo.git") }
@@ -195,8 +230,9 @@ func (t *Transfer) environment() []string {
 // redactSet is the forms of the secret redacted from everything git or
 // the server wrote: the secret's own forms (redact.NewRunSet), and the
 // header's: base64 of user:secret, padded and not, standard and
-// URL-safe, and the secret's base64 at the two other alignments, without
-// the characters that depend on its neighbours.
+// URL-safe, and the secret's base64 inside a longer text at each of the
+// three alignments, without the characters that depend on its
+// neighbours.
 func redactSet(user string, secret []byte) (redact.Set, error) {
 	vs, err := redact.NewRunSet(secret)
 	if err != nil {
@@ -215,12 +251,13 @@ func redactSet(user string, secret []byte) (redact.Set, error) {
 		add(enc.EncodeToString(cred))
 	}
 	clear(cred)
-	for k := 1; k <= 2; k++ {
+	for k := 0; k <= 2; k++ {
 		shifted := append(make([]byte, k), secret...)
 		for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
 			s := enc.EncodeToString(shifted)
-			// The first k*8 bits hold the neighbour (2 or 3 characters),
-			// and the last character may hold the next one's bits.
+			// The first k*8 bits hold the neighbour (0, 2 or 3
+			// characters), and the last character may hold the next
+			// one's bits.
 			lead := (k*8 + 5) / 6
 			if len(s) > lead+1 {
 				add(s[lead : len(s)-1])
@@ -251,6 +288,9 @@ func (t *Transfer) prepare(ctx context.Context) (*runner, error) {
 	}
 	if len(t.Secret) == 0 {
 		return nil, errors.New("git transfer: no secret")
+	}
+	if _, err := os.Lstat(t.repo()); !errors.Is(err, fs.ErrNotExist) {
+		return nil, errors.New("git transfer: work/git/repo.git exists: a work/ folder serves one transfer")
 	}
 	for _, d := range []string{filepath.Join(t.Work, "git", "wd"), filepath.Join(t.Work, "git", "home"), filepath.Join(t.Work, "tmp")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -311,9 +351,19 @@ var (
 	errStopped    = errors.New("git transfer: stopped")
 )
 
+// errLocal: the command was not started (runner.blocked says why).
+var errLocal = errors.New("git transfer: the command was not started")
+
 // run runs one step and returns its standard output. Its standard error
 // is kept, redacted, for the answer. No command starts after a stop.
 func (r *runner) run(s step) ([]byte, error) {
+	if r.blocked != "" {
+		return nil, errLocal
+	}
+	if r.unconfirmed != "" {
+		r.blocked = "a command was not started: the previous one's end was not confirmed"
+		return nil, errLocal
+	}
 	if r.ctx.Err() != nil {
 		return nil, errNotStarted
 	}
@@ -326,24 +376,37 @@ func (r *runner) run(s step) ([]byte, error) {
 	}
 	c := Command{Path: r.t.Git, Args: append(append([]string{r.t.Git}, r.config(s.file)...), s.args...),
 		Env: env, Dir: filepath.Join(r.t.Work, "git", "wd"), Stdin: s.stdin, Stdout: stdout, Stderr: stderr}
-	p, err := r.t.Start(c)
-	if err != nil {
-		return nil, fmt.Errorf("git transfer: start git: %w", err)
+	p, err := r.t.Start(r.ctx, c)
+	if err == nil && p == nil {
+		err = errors.New("the starter returned no process")
 	}
-	if p == nil {
-		return nil, errors.New("git transfer: the starter returned no process")
+	if err != nil {
+		if r.ctx.Err() != nil {
+			// The stop reached the start.
+			return nil, errNotStarted
+		}
+		r.blocked = r.cut([]byte("git could not be started: "+err.Error()), maxReason)
+		return nil, errLocal
 	}
 	done := make(chan error, 1)
 	go func() { done <- p.Wait() }()
 	select {
 	case err = <-done:
 	case <-r.ctx.Done():
-		p.End()
+		endErr := p.End()
 		select {
 		case <-done:
+			if endErr != nil {
+				r.unconfirmed = "the stopped command's end was not confirmed"
+			}
 		case <-time.After(endWait):
+			r.unconfirmed = "the stopped command did not end"
 		}
 		err = errStopped
+	}
+	// After every command, its job is confirmed empty.
+	if endErr := p.End(); endErr != nil && r.unconfirmed == "" {
+		r.unconfirmed = "a command's end was not confirmed"
 	}
 	// A command still writing after its End (endWait passed) writes into
 	// buffers no longer read: snapshot copies them under the lock.
@@ -353,8 +416,12 @@ func (r *runner) run(s step) ([]byte, error) {
 	}
 	r.stderr, _, _ = r.redact.RedactMax(e, -1)
 	o, oOver := stdout.snapshot()
-	if err == nil && oOver {
-		err = errOverflow
+	if oOver {
+		// A line cut by the limit is not read, as on standard error.
+		o = o[:bytes.LastIndexByte(o, '\n')+1]
+		if err == nil {
+			err = errOverflow
+		}
 	}
 	return o, err
 }
@@ -395,18 +462,32 @@ func (r *runner) cut(s []byte, n int) string {
 	return string(red)
 }
 
-// fail is a Result with code and reason, and the last standard error. A
-// stop overrides any other code, except maybe_pushed, which keeps the
-// stop as its reason: one place decides what a stop is answered as.
+// fail is a Result with code and reason, the last standard error, and
+// the tip a fetch read. A stop overrides any other code, except
+// maybe_pushed, which keeps the stop as its reason, and the server's
+// definite refusals (rejected, not_fast_forward), which stay: one place
+// decides what a stop is answered as. reason is redacted and cut here.
 func (r *runner) fail(code, reason string) Result {
 	if c, why, ok := stopped(r.ctx); ok {
-		if code == CodeMaybePushed {
+		switch code {
+		case CodeMaybePushed:
 			reason = why
-		} else {
+		case CodeRejected, CodeNotFastForward:
+		default:
 			code, reason = c, why
 		}
 	}
-	return Result{Code: code, Reason: r.cut([]byte(reason), maxReason), Stderr: r.cut(r.stderr, maxStderr)}
+	return Result{Code: code, Reason: r.cut([]byte(reason), maxReason), Stderr: r.cut(r.stderr, maxStderr), Tip: r.tip}
+}
+
+// finish adds what the runner knows to a step's Result: Unconfirmed, and
+// a LocalError in place of the answer when a step was never started.
+func (r *runner) finish(res Result) (Result, error) {
+	if r.blocked != "" {
+		return Result{Tip: r.tip, Unconfirmed: r.unconfirmed}, &LocalError{Reason: r.blocked}
+	}
+	res.Unconfirmed = r.unconfirmed
+	return res, nil
 }
 
 // stopped is the code for a run ended from outside: the size watch, the
@@ -426,6 +507,14 @@ func stopped(ctx context.Context) (string, string, bool) {
 		return CodeTimedOut, "the run was stopped", true
 	}
 }
+
+// rereadTries and rereadWait: how often, and after how long, dirSize
+// looks again at a folder it could not list or a file it could not
+// read.
+const (
+	rereadTries = 5
+	rereadWait  = 20 * time.Millisecond
+)
 
 var (
 	errTooLarge   = errors.New("work/ passed its limit")
@@ -470,18 +559,47 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 // dirSize is the bytes of the files under dir. Each size is read from
 // the file itself (os.Lstat), never from the folder listing, which on
 // Windows shows a file still being written as it was when opened
-// (measured: 0 bytes for 50 MiB written). A folder that can't be listed
-// is an error; a file gone meanwhile counts as nothing.
+// (measured: 0 bytes for 50 MiB written). An entry gone between the
+// listing and its Lstat, or a folder gone before it was listed, counts
+// as nothing (git makes and removes folders while it runs). A folder
+// that can't be listed, or a file that can't be read, for another
+// reason is looked at again: gone, it counts as nothing; still there, it
+// is measured again, up to rereadTries times (on Windows an entry being
+// deleted can't be opened for a moment before it is gone). An error
+// that stays, or dir itself missing, is an error.
 func dirSize(dir string) (int64, error) {
 	var n int64
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if p == dir {
+				return err
+			}
+			for range rereadTries {
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				time.Sleep(rereadWait)
+				if _, err = os.Lstat(p); err != nil {
+					continue
+				}
+				var m int64
+				if m, err = dirSize(p); err == nil {
+					n += m
+					return fs.SkipDir
+				}
+			}
 			return err
 		}
 		if d.IsDir() {
 			return nil
 		}
 		fi, err := os.Lstat(p)
+		for i := 0; err != nil && !errors.Is(err, fs.ErrNotExist) && i < rereadTries; i++ {
+			// A file being deleted can't be read for a moment (access
+			// denied on Windows) before it is gone.
+			time.Sleep(rereadWait)
+			fi, err = os.Lstat(p)
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
@@ -614,12 +732,15 @@ func readHeader(path string) (bundleHeader, error) {
 // Push runs a push of the agent's bundle (an absolute path) with commit
 // id onto the branch, in the order of AGENT-PLAN §4.9 "Push": a failing
 // step 1-5 sends nothing.
+//
+// ctx must have a deadline (the transfer's one time limit). The bundle
+// must be in Work. A LocalError says a step was never started.
 func (t *Transfer) Push(ctx context.Context, bundle, id string) (Result, error) {
 	if err := CheckID(id); err != nil {
 		return Result{}, err
 	}
-	if !filepath.IsAbs(bundle) {
-		return Result{}, formErr("bundle", "an absolute path")
+	if err := t.checkRun(ctx, "bundle", bundle); err != nil {
+		return Result{}, err
 	}
 	ctx, stop := t.watch(ctx)
 	defer stop()
@@ -628,7 +749,21 @@ func (t *Transfer) Push(ctx context.Context, bundle, id string) (Result, error) 
 		return Result{}, err
 	}
 	defer r.redact.Clear()
-	return r.push(bundle, id), nil
+	return r.finish(r.push(bundle, id))
+}
+
+// checkRun checks what Push and Fetch share: a context with a deadline,
+// and a file (the bundle, or out) that is a clean absolute path inside
+// Work.
+func (t *Transfer) checkRun(ctx context.Context, name, file string) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("git transfer: the context has no deadline")
+	}
+	if !filepath.IsAbs(file) || filepath.Clean(file) != file || !filepath.IsAbs(t.Work) ||
+		!strings.HasPrefix(file, filepath.Clean(t.Work)+string(filepath.Separator)) {
+		return formErr(name, "an absolute path inside work/")
+	}
+	return nil
 }
 
 func (r *runner) push(bundle, id string) Result {
@@ -722,7 +857,8 @@ func (r *runner) push(bundle, id string) Result {
 // the update was sent (pushResult).
 func (r *runner) pushStep(id string) Result {
 	out, err := r.run(step{args: []string{"push", "--porcelain", r.t.URL, id + ":refs/heads/" + r.t.Branch}, secret: true})
-	if errors.Is(err, errNotStarted) {
+	if errors.Is(err, errNotStarted) || errors.Is(err, errLocal) {
+		// Never started: nothing was sent (finish answers errLocal).
 		return r.fail(CodeTimedOut, "stopped before the push")
 	}
 	return r.pushResult(out, err, id)
@@ -769,16 +905,20 @@ func (r *runner) pushSize(id string) (string, string) {
 	return "", ""
 }
 
-// pushResult reads push --porcelain, redacted before it is parsed. The
-// server's report for the ref decides; only "[rejected]" and "[remote
-// rejected]" are definite refusals. Without a report, a failure before
-// anything was sent (git's own discovery failure, no "RPC failed" and no
-// "send-pack:" line) has its own code; anything else, an interruption
-// included, may have landed: maybe_pushed, with the reason.
+// pushResult reads push --porcelain. The ref and the flag are matched in
+// git's own line; only the text that leaves (the reason) is redacted
+// and cut, by fail. The server's report for the ref decides; only
+// "[rejected]" and "[remote rejected]" are definite refusals. Without a
+// report, a failure before anything was sent (git's own discovery
+// failure, no "RPC failed" and no "send-pack:" line) has its own code
+// when it is auth_failed or not_found; anything else, an interruption
+// included, may have landed: maybe_pushed, with the reason. That
+// includes a 500 (or any other error) at the push's discovery, when
+// nothing was sent: git's text alone can't tell it from one after the
+// pack, so it is answered on the safe side.
 func (r *runner) pushResult(out []byte, err error, id string) Result {
-	red, _, _ := r.redact.RedactMax(out, -1)
 	dst := "refs/heads/" + r.t.Branch
-	for _, l := range strings.Split(string(red), "\n") {
+	for _, l := range strings.Split(string(out), "\n") {
 		parts := strings.SplitN(l, "\t", 3)
 		if len(parts) < 2 || len(parts[0]) != 1 || parts[1] != id+":"+dst {
 			continue
@@ -814,8 +954,9 @@ func (r *runner) pushResult(out []byte, err error, id string) Result {
 
 // Fetch runs a fetch of the branch and writes a bundle of what the agent
 // lacks to out (an absolute path in work/), or answers UpToDate; the
-// answer carries the branch's tip, as fetched, either way (AGENT-PLAN
-// §4.9 "Fetch").
+// answer carries the branch's tip, as fetched, either way, and on any
+// failure after the fetch (AGENT-PLAN §4.9 "Fetch"). ctx must have a
+// deadline. A LocalError says a step was never started.
 func (t *Transfer) Fetch(ctx context.Context, out string, have []string) (Result, error) {
 	if len(have) > maxHave {
 		return Result{}, formErr("have", "at most 16")
@@ -825,8 +966,8 @@ func (t *Transfer) Fetch(ctx context.Context, out string, have []string) (Result
 			return Result{}, err
 		}
 	}
-	if !filepath.IsAbs(out) {
-		return Result{}, formErr("out", "an absolute path")
+	if err := t.checkRun(ctx, "out", out); err != nil {
+		return Result{}, err
 	}
 	ctx, stop := t.watch(ctx)
 	defer stop()
@@ -835,7 +976,7 @@ func (t *Transfer) Fetch(ctx context.Context, out string, have []string) (Result
 		return Result{}, err
 	}
 	defer r.redact.Clear()
-	return r.fetch(out, have), nil
+	return r.finish(r.fetch(out, have))
 }
 
 func (r *runner) fetch(out string, have []string) Result {
@@ -867,6 +1008,7 @@ func (r *runner) fetch(out string, have []string) Result {
 		return r.fail(CodeUnreachable, "the fetched branch could not be read")
 	}
 	tip := tips[0]
+	r.tip = tip
 	var excl []string
 	for _, h := range have {
 		if o, err := r.run(step{args: []string{"cat-file", "-t", h}}); err != nil || strings.TrimSpace(string(o)) != "commit" {

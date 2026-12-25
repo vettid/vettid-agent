@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -157,18 +158,33 @@ func testTransfer(tr *Transfer) *Transfer {
 // execProc is a command started with os/exec, for the tests: its End
 // kills it, and WaitDelay closes its pipes soon after, so a child left
 // holding them doesn't hold Wait. The service's starter is the run's.
-type execProc struct{ c *exec.Cmd }
+type execProc struct {
+	c      *exec.Cmd
+	waited atomic.Bool
+}
 
-func (p execProc) Wait() error { return p.c.Wait() }
-func (p execProc) End()        { _ = p.c.Process.Kill() }
+func (p *execProc) Wait() error { err := p.c.Wait(); p.waited.Store(true); return err }
 
-func execStart(c Command) (Process, error) {
+// End kills the command; once it has been waited for there is nothing to
+// end. A grandchild is not followed here: the service's starter ends the
+// job.
+func (p *execProc) End() error {
+	if p.waited.Load() {
+		return nil
+	}
+	if err := p.c.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	return nil
+}
+
+func execStart(_ context.Context, c Command) (Process, error) {
 	cmd := &exec.Cmd{Path: c.Path, Args: c.Args, Env: c.Env, Dir: c.Dir,
 		Stdin: c.Stdin, Stdout: c.Stdout, Stderr: c.Stderr, WaitDelay: time.Second}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return execProc{cmd}, nil
+	return &execProc{c: cmd}, nil
 }
 
 // pkt is a pkt-line; report is a receive-pack answer on side band 1
@@ -197,7 +213,7 @@ func wantHeader(user string) string {
 func TestPushAndFetch(t *testing.T) {
 	f := newFixture(t)
 	tr := f.transfer(t, "x-access-token")
-	res, err := tr.Push(context.Background(), f.bundle, f.id)
+	res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id)
 	if err != nil || !res.OK || res.Pushed != f.id {
 		t.Fatalf("Push: %+v, %v", res, err)
 	}
@@ -224,7 +240,7 @@ func TestPushAndFetch(t *testing.T) {
 	tip := sh(t, f.srv.repo, "rev-parse", "main")
 	tr = f.transfer(t, "oauth2")
 	out := filepath.Join(tr.Work, "out.bundle")
-	res, err = tr.Fetch(context.Background(), out, []string{f.id})
+	res, err = tr.Fetch(limitCtx(t), out, []string{f.id})
 	if err != nil || !res.OK || res.Tip != tip || res.Bundle != out || res.UpToDate {
 		t.Fatalf("Fetch: %+v, %v", res, err)
 	}
@@ -233,13 +249,13 @@ func TestPushAndFetch(t *testing.T) {
 		t.Fatalf("the clone's origin/main is %s, want %s", got, tip)
 	}
 	tr = f.transfer(t, "oauth2")
-	res, err = tr.Fetch(context.Background(), filepath.Join(tr.Work, "none.bundle"), []string{tip})
+	res, err = tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "none.bundle"), []string{tip})
 	if err != nil || !res.OK || !res.UpToDate || res.Tip != tip || res.Bundle != "" {
 		t.Fatalf("Fetch with nothing new: %+v, %v", res, err)
 	}
 	// A have that is not a commit there is left out, not an error.
 	tr = f.transfer(t, "oauth2")
-	res, err = tr.Fetch(context.Background(), filepath.Join(tr.Work, "all.bundle"), []string{strings.Repeat("ab", 20)})
+	res, err = tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "all.bundle"), []string{strings.Repeat("ab", 20)})
 	if err != nil || !res.OK || res.Bundle == "" {
 		t.Fatalf("Fetch with an unknown have: %+v, %v", res, err)
 	}
@@ -254,11 +270,11 @@ func TestSecretOnlyForTheServer(t *testing.T) {
 	f := newFixture(t)
 	tr := f.transfer(t, "x-access-token")
 	var cmds []Command
-	tr.Start = func(c Command) (Process, error) {
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
 		cmds = append(cmds, c)
-		return execStart(c)
+		return execStart(sctx, c)
 	}
-	if res, err := tr.Push(context.Background(), f.bundle, f.id); err != nil || !res.OK {
+	if res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id); err != nil || !res.OK {
 		t.Fatalf("Push: %+v, %v", res, err)
 	}
 	spec := []string{
@@ -311,7 +327,7 @@ func TestSecretOnlyForTheServer(t *testing.T) {
 		if !slices.Equal(c.Env, want) {
 			t.Errorf("the environment of %q:\n%q\nwant\n%q", args, c.Env, want)
 		}
-		file := slices.Contains(args, "fetch") && slices.Contains(args, f.bundle)
+		file := slices.Contains(args, "fetch") && slices.Contains(args, filepath.Join(tr.Work, "in", filepath.Base(f.bundle)))
 		wc := slices.Clone(wantC)
 		if file {
 			wc = append(wc, "-c", "protocol.file.allow=always")
@@ -334,7 +350,7 @@ func TestSecretOnlyForTheServer(t *testing.T) {
 func TestNoStarter(t *testing.T) {
 	tr := &Transfer{Git: gitPathOr(t), Work: t.TempDir(), URL: "https://h.example/r", Branch: "main",
 		User: "u", Secret: []byte(testSecret)}
-	if _, err := tr.Fetch(context.Background(), filepath.Join(tr.Work, "o"), nil); err == nil {
+	if _, err := tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "o"), nil); err == nil {
 		t.Fatal("Fetch ran with no starter")
 	}
 }
@@ -345,7 +361,7 @@ func TestPushChecksItsInput(t *testing.T) {
 	ran := false
 	base := func() *Transfer {
 		return &Transfer{Git: gitPathOr(t), Work: t.TempDir(), URL: "https://h.example/r", Branch: "main",
-			User: "u", Secret: []byte(testSecret), Start: func(Command) (Process, error) { ran = true; return nil, errors.New("no") }}
+			User: "u", Secret: []byte(testSecret), Start: func(context.Context, Command) (Process, error) { ran = true; return nil, errors.New("no") }}
 	}
 	abs := filepath.Join(t.TempDir(), "b.bundle")
 	id := strings.Repeat("ab", 20)
@@ -367,7 +383,7 @@ func TestPushChecksItsInput(t *testing.T) {
 	} {
 		tr := base()
 		c.mod(tr)
-		if res, err := tr.Push(context.Background(), c.bundle, c.id); err == nil {
+		if res, err := tr.Push(limitCtx(t), c.bundle, c.id); err == nil {
 			t.Errorf("%s: %+v; want an error", name, res)
 		}
 	}
@@ -386,7 +402,7 @@ func TestPushRefusedRows(t *testing.T) {
 		if tr == nil {
 			tr = f.transfer(t, "x-access-token")
 		}
-		res, err := tr.Push(context.Background(), bundle, id)
+		res, err := pushIn(t, tr, limitCtx(t), bundle, id)
 		if err != nil || res.OK || res.Code != code {
 			t.Errorf("%s: %+v, %v; want %s", name, res, err, code)
 		}
@@ -429,7 +445,7 @@ func TestPushRefusedRows(t *testing.T) {
 	empty := newServer(t, f.git)
 	tr := f.transfer(t, "x-access-token")
 	tr.URL = empty.url
-	if res, err := tr.Push(context.Background(), f.bundle, f.id); err != nil || res.Code != CodeBadBundle {
+	if res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id); err != nil || res.Code != CodeBadBundle {
 		t.Errorf("an empty repository, a bundle with a prerequisite: %+v, %v", res, err)
 	}
 
@@ -531,7 +547,7 @@ func TestPushAnswers(t *testing.T) {
 			f := newFixture(t)
 			base := sh(t, f.srv.repo, "rev-parse", "main")
 			f.srv.setHook(c.answer)
-			res, err := f.transfer(t, "x-access-token").Push(context.Background(), f.bundle, f.id)
+			res, err := pushIn(t, f.transfer(t, "x-access-token"), limitCtx(t), f.bundle, f.id)
 			if err != nil || res.OK || res.Code != c.code {
 				t.Errorf("%+v, %v; want %s", res, err, c.code)
 			}
@@ -560,7 +576,7 @@ func TestReasonRedacted(t *testing.T) {
 			report("unpack ok", "ng refs/heads/main denied "+auth+" "+string(dec)+" "+strings.Repeat("z", 600)))
 		return true
 	})
-	res, err := f.transfer(t, "oauth2").Push(context.Background(), f.bundle, f.id)
+	res, err := pushIn(t, f.transfer(t, "oauth2"), limitCtx(t), f.bundle, f.id)
 	if err != nil || res.Code != CodeRejected {
 		t.Fatalf("Push: %+v, %v", res, err)
 	}
@@ -590,7 +606,7 @@ func (p *fakeProc) Wait() error {
 	}
 	return p.err
 }
-func (p *fakeProc) End() {
+func (p *fakeProc) End() error {
 	if p.blocked != nil {
 		select {
 		case <-p.blocked:
@@ -598,6 +614,7 @@ func (p *fakeProc) End() {
 			close(p.blocked)
 		}
 	}
+	return nil
 }
 
 // TestStderrRedactedAndCut: git's standard error reaches the answer
@@ -609,23 +626,23 @@ func TestStderrRedactedAndCut(t *testing.T) {
 	forms := []string{testSecret,
 		base64.StdEncoding.EncodeToString(cred), base64.RawStdEncoding.EncodeToString(cred),
 		base64.URLEncoding.EncodeToString(cred), base64.RawURLEncoding.EncodeToString(cred)}
-	// The secret's base64 at the two other alignments, after one or two
-	// other bytes: embedded whole, and its middle, which depends on the
-	// secret alone, must be gone.
+	// The secret's base64 inside a longer text, at each of the three
+	// alignments (after three, one or two other bytes): embedded whole,
+	// and its middle, which depends on the secret alone, must be gone.
 	var shifted, cores []string
-	for _, pre := range []string{"x", "xy"} {
-		e := base64.StdEncoding.EncodeToString([]byte(pre + testSecret))
+	for _, pre := range []string{"abc", "x", "xy"} {
+		e := base64.StdEncoding.EncodeToString([]byte(pre + testSecret + "zz"))
 		shifted = append(shifted, e)
-		cores = append(cores, e[3:len(e)-2])
+		cores = append(cores, e[(len(pre)*8+5)/6+1:len(e)-6])
 	}
 	fetch := func(errOut string) Result {
 		t.Helper()
 		tr := &Transfer{Git: gitPathOr(t), Work: t.TempDir(), URL: "https://h.example/r", Branch: "main",
 			User: user, Secret: []byte(testSecret),
-			Start: func(c Command) (Process, error) {
+			Start: func(sctx context.Context, c Command) (Process, error) {
 				return &fakeProc{c: c, errOut: []byte(errOut), err: errors.New("exit 128")}, nil
 			}}
-		res, err := tr.Fetch(context.Background(), filepath.Join(tr.Work, "o.bundle"), nil)
+		res, err := tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "o.bundle"), nil)
 		if err != nil || res.OK {
 			t.Fatalf("Fetch: %+v, %v", res, err)
 		}
@@ -668,7 +685,7 @@ func TestStopEndsTheRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	start := time.Now()
-	res, err := f.transfer(t, "x-access-token").Push(ctx, f.bundle, f.id)
+	res, err := pushIn(t, f.transfer(t, "x-access-token"), ctx, f.bundle, f.id)
 	took := time.Since(start)
 	t.Logf("a stalled ls-remote with a 1 s limit: %+v after %v", res, took.Round(10*time.Millisecond))
 	if err != nil || res.Code != CodeTimedOut {
@@ -681,12 +698,12 @@ func TestStopEndsTheRun(t *testing.T) {
 	// A stop before the run: nothing starts, no request is made.
 	f.srv.setHook(nil)
 	n := len(f.srv.requests())
-	ctx, cancel = context.WithCancel(context.Background())
+	ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
 	cancel()
 	started := 0
 	tr := f.transfer(t, "x-access-token")
-	tr.Start = func(c Command) (Process, error) { started++; return execStart(c) }
-	res, err = tr.Push(ctx, f.bundle, f.id)
+	tr.Start = func(sctx context.Context, c Command) (Process, error) { started++; return execStart(sctx, c) }
+	res, err = pushIn(t, tr, ctx, f.bundle, f.id)
 	if err != nil || res.Code != CodeTimedOut || started != 0 || len(f.srv.requests()) != n {
 		t.Errorf("stopped before: %+v, %v, %d started", res, err, started)
 	}
@@ -695,18 +712,18 @@ func TestStopEndsTheRun(t *testing.T) {
 	// later step started.
 	var ended bool
 	var steps []string
-	ctx, cancel = context.WithCancel(context.Background())
+	ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
 	tr = f.transfer(t, "x-access-token")
-	tr.Start = func(c Command) (Process, error) {
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
 		steps = append(steps, c.Args[len(c.Args)-1])
 		if slices.Contains(c.Args, "list-heads") {
 			p := &fakeProc{c: c, blocked: make(chan struct{})}
 			go cancel()
 			return endSpy{p, &ended}, nil
 		}
-		return execStart(c)
+		return execStart(sctx, c)
 	}
-	res, err = tr.Push(ctx, f.bundle, f.id)
+	res, err = pushIn(t, tr, ctx, f.bundle, f.id)
 	if err != nil || res.Code != CodeTimedOut || !ended || len(steps) != 2 {
 		t.Errorf("stopped during list-heads: %+v, %v, ended %v, steps %q", res, err, ended, steps)
 	}
@@ -718,7 +735,7 @@ func TestStopEndsTheRun(t *testing.T) {
 	cancel()
 	pushes := 0
 	tr = f.transfer(t, "x-access-token")
-	tr.Start = func(c Command) (Process, error) { pushes++; return execStart(c) }
+	tr.Start = func(sctx context.Context, c Command) (Process, error) { pushes++; return execStart(sctx, c) }
 	rs, _ := redactSet("x-access-token", []byte(testSecret))
 	r := &runner{t: tr, ctx: ctx, redact: rs}
 	if res := r.pushStep(f.id); res.Code != CodeTimedOut || pushes != 0 {
@@ -731,7 +748,7 @@ type endSpy struct {
 	ended *bool
 }
 
-func (e endSpy) End() { *e.ended = true; e.fakeProc.End() }
+func (e endSpy) End() error { *e.ended = true; return e.fakeProc.End() }
 
 // TestFetchTipIsWhatWasFetched: the branch moves between ls-remote and
 // the fetch; the answer's tip is the commit fetched, and the bundle
@@ -748,15 +765,15 @@ func TestFetchTipIsWhatWasFetched(t *testing.T) {
 	for _, have := range [][]string{nil, {old}} {
 		sh(t, f.srv.repo, "update-ref", "refs/heads/main", old)
 		tr := f.transfer(t, "x-access-token")
-		tr.Start = func(c Command) (Process, error) {
-			p, err := execStart(c)
+		tr.Start = func(sctx context.Context, c Command) (Process, error) {
+			p, err := execStart(sctx, c)
 			if err == nil && slices.Contains(c.Args, "ls-remote") {
 				return moveAfter{p, func() { sh(t, s, "push", "-q", "-f", "origin", "HEAD:main") }}, nil
 			}
 			return p, err
 		}
 		out := filepath.Join(tr.Work, "out.bundle")
-		res, err := tr.Fetch(context.Background(), out, have)
+		res, err := tr.Fetch(limitCtx(t), out, have)
 		if err != nil || !res.OK || res.UpToDate || res.Tip != moved {
 			t.Fatalf("have %v: %+v, %v; want the tip %s", have, res, err, moved)
 		}
@@ -790,11 +807,11 @@ func TestManyBranches(t *testing.T) {
 	tr := f.transfer(t, "x-access-token")
 	tr.Branch = "agent/new"
 	longest := 0
-	tr.Start = func(c Command) (Process, error) {
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
 		longest = max(longest, len(strings.Join(c.Args, " ")))
-		return execStart(c)
+		return execStart(sctx, c)
 	}
-	res, err := tr.Push(context.Background(), f.bundle, f.id)
+	res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id)
 	if err != nil || !res.OK {
 		t.Fatalf("Push: %+v, %v", res, err)
 	}
@@ -809,7 +826,7 @@ func TestFetchWholeName(t *testing.T) {
 	f := newFixture(t)
 	sh(t, f.srv.repo, "branch", "-m", "main", "agent/main")
 	tr := f.transfer(t, "x-access-token")
-	res, err := tr.Fetch(context.Background(), filepath.Join(tr.Work, "o.bundle"), nil)
+	res, err := tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "o.bundle"), nil)
 	if err != nil || res.Code != CodeNotFound {
 		t.Fatalf("Fetch: %+v, %v", res, err)
 	}
@@ -888,6 +905,9 @@ func TestPushResult(t *testing.T) {
 		{"remote failure", line("!", "[remote failure] (remote failed to report status)"), "", fail, CodeMaybePushed, false},
 		{"an unknown summary", line("!", "[no match]"), "", fail, CodeMaybePushed, false},
 		{"another ref's line", "To x\n!\t" + id + ":refs/heads/other\t[rejected] (non-fast-forward)\n", "", fail, CodeMaybePushed, false},
+		{"a longer name", "To x\n \t" + id + ":refs/heads/main-2\t1..2\n", "", fail, CodeMaybePushed, false},
+		{"a shorter name", "To x\n \t" + id + ":refs/heads/mai\t1..2\n", "", fail, CodeMaybePushed, false},
+		{"another commit", "To x\n \t" + strings.Repeat("9", 40) + ":refs/heads/main\t1..2\n", "", fail, CodeMaybePushed, false},
 		{"no report, RPC failed", "", "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nsend-pack: unexpected disconnect", fail, CodeMaybePushed, false},
 		{"no report, a hook's text", "", "remote: fatal: Authentication failed\nremote: The requested URL returned error: 404\nfatal: the remote end hung up unexpectedly", fail, CodeMaybePushed, false},
 		{"no report, exit 0", "", "", nil, CodeMaybePushed, false},
@@ -899,6 +919,18 @@ func TestPushResult(t *testing.T) {
 		if res.OK != c.ok || res.Code != c.code {
 			t.Errorf("%s: %+v; want ok %v code %q", c.name, res, c.ok, c.code)
 		}
+	}
+	// The ref and flag are matched in git's own line, so a branch whose
+	// name holds the secret's text still matches; the reason that leaves
+	// is redacted.
+	r := &runner{t: &Transfer{Branch: "agent/" + testSecret}, ctx: bg, redact: rs}
+	ref := id + ":refs/heads/agent/" + testSecret
+	if res := r.pushResult([]byte("To x\n*\t"+ref+"\t[new branch]\n"), nil, id); !res.OK {
+		t.Errorf("a branch named like the secret: %+v", res)
+	}
+	res := r.pushResult([]byte("To x\n!\t"+ref+"\t[remote rejected] (no "+testSecret+")\n"), fail, id)
+	if res.Code != CodeRejected || strings.Contains(res.Reason, testSecret) {
+		t.Errorf("a refusal naming the secret: %+v", res)
 	}
 	for _, cause := range []error{errTooLarge, context.DeadlineExceeded, context.Canceled} {
 		ctx, cancel := context.WithCancelCause(bg)
@@ -912,7 +944,8 @@ func TestPushResult(t *testing.T) {
 }
 
 // TestFailCodeAfterAStop: a stop is answered as the stop, whatever the
-// step that noticed it would have answered.
+// step that noticed it would have answered, except the server's definite
+// refusals, which stay.
 func TestFailCodeAfterAStop(t *testing.T) {
 	rs, _ := redactSet("u", []byte(testSecret))
 	ctx, cancel := context.WithTimeout(context.Background(), 0)
@@ -922,6 +955,23 @@ func TestFailCodeAfterAStop(t *testing.T) {
 	for _, code := range []string{CodeBadBundle, CodeUnreachable, CodeTooLarge, CodeNotFound} {
 		if res := r.fail(code, "x"); res.Code != CodeTimedOut {
 			t.Errorf("%s after the limit: %+v", code, res)
+		}
+	}
+	for _, code := range []string{CodeRejected, CodeNotFastForward} {
+		if res := r.fail(code, "x"); res.Code != code || res.Reason != "x" {
+			t.Errorf("%s after the limit: %+v", code, res)
+		}
+	}
+	for _, cause := range []error{errTooLarge, context.DeadlineExceeded} {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(cause)
+		r := &runner{t: &Transfer{Branch: "main"}, ctx: ctx, redact: rs}
+		const id = "0123456789012345678901234567890123456789"
+		for flag, want := range map[string]string{"!": CodeNotFastForward, " ": ""} {
+			out := []byte("To x\n" + flag + "\t" + id + ":refs/heads/main\t[rejected] (non-fast-forward)\nDone\n")
+			if res := r.pushResult(out, errStopped, id); res.Code != want || (want == "") != res.OK {
+				t.Errorf("%q after %v: %+v", flag, cause, res)
+			}
 		}
 	}
 }
@@ -962,7 +1012,7 @@ func TestPushRefused(t *testing.T) {
 	before := sh(t, f.srv.repo, "rev-parse", "main")
 	check := func(name, bundle, id, code string) {
 		t.Helper()
-		res, err := f.transfer(t, "x-access-token").Push(context.Background(), bundle, id)
+		res, err := pushIn(t, f.transfer(t, "x-access-token"), limitCtx(t), bundle, id)
 		if err != nil || res.OK || res.Code != code {
 			t.Errorf("%s: %+v, %v; want %s", name, res, err, code)
 		}
@@ -1009,7 +1059,7 @@ func TestFetchNotFound(t *testing.T) {
 	tr := f.transfer(t, "x-access-token")
 	tr.Branch = "no-such"
 	out := filepath.Join(tr.Work, "out.bundle")
-	res, err := tr.Fetch(context.Background(), out, nil)
+	res, err := tr.Fetch(limitCtx(t), out, nil)
 	if err != nil || res.OK || res.Code != CodeNotFound {
 		t.Fatalf("Fetch: %+v, %v", res, err)
 	}
@@ -1040,7 +1090,7 @@ func TestPushNewBranchAndMerge(t *testing.T) {
 		t.Helper()
 		tr := f.transfer(t, "x-access-token")
 		tr.Branch = branch
-		res, err := tr.Push(context.Background(), bundle, id)
+		res, err := pushIn(t, tr, limitCtx(t), bundle, id)
 		if err != nil || !res.OK || res.Pushed != id {
 			t.Fatalf("%s: %+v, %v", name, res, err)
 		}
@@ -1074,4 +1124,31 @@ func TestPushNewBranchAndMerge(t *testing.T) {
 	b3 := filepath.Join(dir, "whole.bundle")
 	sh(t, f.clone, "bundle", "create", "-q", b3, "agent/y")
 	push("the whole-branch fallback", "agent/y", b3, sh(t, f.clone, "rev-parse", "agent/y"))
+}
+
+// limitCtx is a context with the deadline Push and Fetch require.
+func limitCtx(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// pushIn puts the bundle in the run's work/ (work/in/<name>), where the
+// service puts the stub's upload, and pushes it; a folder stays a folder.
+func pushIn(t *testing.T, tr *Transfer, ctx context.Context, bundle, id string) (Result, error) {
+	t.Helper()
+	dst := filepath.Join(tr.Work, "in", filepath.Base(bundle))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(bundle); err == nil && fi.IsDir() {
+		if err := os.Mkdir(dst, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	} else if b, err := os.ReadFile(bundle); err == nil {
+		if err := os.WriteFile(dst, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return tr.Push(ctx, dst, id)
 }
