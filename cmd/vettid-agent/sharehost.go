@@ -68,16 +68,17 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 	// ends (chosen; not in the spec).
 	if h.ShareHoldRuns != nil {
 		release, err := h.ShareHoldRuns()
+		// The hold may have waited for the slots' lock past the request's
+		// deadline: set again from now, so that its refusal reaches the
+		// client, and a share is not recorded only for its plan to fail
+		// to go out.
+		deadline(requestWait)
 		if err != nil {
 			fmt.Fprintln(out, shareBusyText(err))
 			out.exit(1)
 			return
 		}
 		defer release()
-		// The hold may have waited for the slots' lock past the request's
-		// deadline: set again from now, so that the share is not recorded
-		// only for its plan to fail to go out.
-		deadline(requestWait)
 	}
 	prior, err := share.BeginAs(h.Dir, req.Folder, req.ID, req.Write, req.Remove)
 	if err != nil {
@@ -159,13 +160,16 @@ func (h *serviceHost) shareLines() []string {
 	}
 	rs, err := share.Load(h.Dir)
 	if err != nil {
-		return []string{fmt.Sprintf("Shared folders: their record can't be read (%v), so runs start in no shared folder.", err)}
+		return []string{fmt.Sprintf("Shared folders: their record can't be read (%s), so runs start in no shared folder.", share.Display(err.Error()))}
 	}
 	if len(rs) == 0 {
 		return []string{"Shared folders: none."}
 	}
 	lines := []string{"Shared folders:"}
 	for _, r := range rs {
+		// A folder's name is shown escaped (share.Display): status runs
+		// on an administrator's console.
+		r.Folder = share.Display(r.Folder)
 		mode := "read-only"
 		if r.Write {
 			mode = "with write"

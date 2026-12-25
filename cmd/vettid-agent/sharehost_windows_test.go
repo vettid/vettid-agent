@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -292,5 +293,39 @@ func TestHostShareSlowHold(t *testing.T) {
 	}
 	if rs := records(t, th); len(rs) != 1 || rs[0].State != share.Final {
 		t.Errorf("records: %+v", rs)
+	}
+}
+
+// status shows a folder's name escaped: one with a bidirectional
+// override, chosen by whoever named it, reaches the console as codes.
+func TestHostShareLinesEscaped(t *testing.T) {
+	th := shareHost(t)
+	folder := `C:\Projects\a` + "\u202e" + `txt`
+	if err := os.MkdirAll(th.h.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := share.Begin(th.h.Dir, folder, false, false); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join(th.h.shareLines(), "\n")
+	if strings.ContainsRune(lines, '\u202e') || !strings.Contains(lines, `\u{202e}`) {
+		t.Errorf("status: %q", lines)
+	}
+}
+
+// A refusal of the hold that comes past the request's deadline still
+// reaches the client.
+func TestHostShareSlowHoldRefused(t *testing.T) {
+	old := requestWait
+	requestWait = 200 * time.Millisecond
+	t.Cleanup(func() { requestWait = old })
+	th := shareHost(t)
+	th.h.ShareHoldRuns = func() (func(), error) {
+		time.Sleep(3 * requestWait)
+		return nil, &runBusyError{live: true}
+	}
+	_, p, text, code := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})
+	if p != nil || code != 1 || !strings.Contains(text, "A run of this pairing is live") {
+		t.Errorf("slow refusal: plan %v, %d %q", p, code, text)
 	}
 }
