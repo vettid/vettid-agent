@@ -743,6 +743,11 @@ jobs:
               ok=1
             fi
           done
+          # The test binary goes with any dump of it, so a debugger can
+          # read the dump.
+          if compgen -G "$RUNNER_TEMP/dumps/state.test.exe.*.dmp" > /dev/null; then
+            cp "$RUNNER_TEMP/state.test.exe" "$RUNNER_TEMP/dumps/"
+          fi
           exit $ok
       - name: keep the crash hunt's output
         if: runner.os == 'Windows' && !cancelled()
