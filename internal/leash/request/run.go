@@ -187,10 +187,20 @@ func pathProblem(p string, root bool) string {
 	return ""
 }
 
+// deviceName is a Windows reserved device name, alone or with an
+// extension: the launcher's own rule (internal/launcher, absPath).
+var deviceName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\x{b9}\x{b2}\x{b3}])(\..*)?$`)
+
 // CwdProblem checks a run's cwd (AGENT-PLAN §4.9 "The directory"):
 // pathProblem's checks, and a clean path: no trailing separator but the
-// root's, no empty, "." or ".." element, and no ":" in an element after
-// the root. It returns what is wrong, or "".
+// root's, no empty, "." or ".." element, no element of only dots and
+// spaces (VAULT-MESSAGING §10.11, 0.93.1: Windows trims them, so such an
+// element can name "." or ".."), and no ":" in an element after the
+// root. In a drive path, no element is a reserved device name (CON,
+// AUX, COM1, …), alone or with an extension, trailing dots and spaces
+// ignored: the launcher refuses one (launcher.ParseArgs), so it is
+// refused before the member is asked (chosen; not in the spec). It
+// returns what is wrong, or "".
 func CwdProblem(p string) string {
 	if what := pathProblem(p, true); what != "" {
 		return what
@@ -208,6 +218,10 @@ func CwdProblem(p string) string {
 			return "is not a clean path (an empty element, or a separator at its end)"
 		case el == "." || el == "..":
 			return "is not a clean path (a . or .. element)"
+		case strings.Trim(el, ". ") == "":
+			return "is not a clean path (an element of only dots and spaces)"
+		case n == 3 && deviceName.MatchString(strings.TrimRight(el, ". ")):
+			return "names a device (such as CON, AUX or COM1) in an element"
 		case strings.Contains(el, ":"):
 			return "holds a : after its root"
 		}
@@ -293,34 +307,64 @@ func parseRun(e *entry, body json.RawMessage) (*Result, error) {
 	if !ok {
 		return nil, errParse
 	}
-	_, nf, _ := member(body, "folders")
+	_, _, nf, _ := exactMember(body, "folders")
 	return &Result{Op: OpRun, Run: &RunValue{ItemID: b.ItemID, FieldID: b.FieldID, Value: v, Folders: nf > 0, Cwd: runCwd(body)}}, nil
 }
 
 // runCwd is the answer's `folders.cwd`, {path, write}: nil if `folders`
-// or its `cwd` is missing, a member is given twice (in any case), or it
-// can't be read (a path that is not a string, a write that is missing or
-// not a boolean). A run in a member folder starts only with one
-// (AGENT-PLAN §4.9, step 3), so nil fails closed.
+// or its `cwd` is missing, a name is not exactly `folders`, `cwd`,
+// `path` or `write`, a member is given twice (in any case), or it can't
+// be read (a path that is not a string, a write that is missing or not a
+// boolean). Its write gives write access, so nothing is read loosely. A
+// run in a member folder starts only with one (AGENT-PLAN §4.9, step 3),
+// so nil fails closed.
 func runCwd(body []byte) *CatalogFolder {
-	fs, n, ok := member(body, "folders")
-	if !ok || n != 1 {
+	fs, ok := onlyMember(body, "folders")
+	if !ok {
 		return nil
 	}
-	raw, n, ok := member(fs, "cwd")
-	if !ok || n != 1 {
+	c, ok := onlyMember(fs, "cwd")
+	if !ok {
 		return nil
 	}
-	var c struct {
-		Path  *string `json:"path"`
-		Write *bool   `json:"write"`
-	}
-	_, np, _ := member(raw, "path")
-	_, nw, _ := member(raw, "write")
-	if np != 1 || nw != 1 || json.Unmarshal(raw, &c) != nil || c.Path == nil || c.Write == nil {
+	path, ok1 := onlyMember(c, "path")
+	write, ok2 := onlyMember(c, "write")
+	var p string
+	var w bool
+	if !ok1 || !ok2 || json.Unmarshal(path, &p) != nil || json.Unmarshal(write, &w) != nil ||
+		!bytes.HasPrefix(bytes.TrimSpace(path), []byte(`"`)) || !isBool(write) {
 		return nil
 	}
-	return &CatalogFolder{Path: *c.Path, Write: *c.Write}
+	return &CatalogFolder{Path: p, Write: w}
+}
+
+// isBool reports whether raw is a JSON boolean (null, which
+// encoding/json reads into a bool unchanged, is not one).
+func isBool(raw []byte) bool {
+	t := bytes.TrimSpace(raw)
+	return bytes.Equal(t, []byte("true")) || bytes.Equal(t, []byte("false"))
+}
+
+// exactMember finds body's member named exactly name: its raw text, how
+// many have that exact name, and how many have it in any case; false if
+// body is not a JSON object.
+func exactMember(body []byte, name string) (raw []byte, exact, anyCase int, ok bool) {
+	ok = eachMember(body, func(key, v []byte) {
+		if key != nil && bytes.EqualFold(key, []byte(name)) {
+			anyCase++
+			if string(key) == name {
+				raw, exact = v, exact+1
+			}
+		}
+	})
+	return raw, exact, anyCase, ok
+}
+
+// onlyMember is body's member named exactly name, when it is the only
+// one with that name in any case.
+func onlyMember(body []byte, name string) ([]byte, bool) {
+	raw, exact, anyCase, ok := exactMember(body, name)
+	return raw, ok && exact == 1 && anyCase == 1
 }
 
 // member finds the members of the JSON object body named name (a short

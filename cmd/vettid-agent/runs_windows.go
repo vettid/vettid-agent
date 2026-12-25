@@ -986,7 +986,11 @@ func (ss *serviceSlots) arm(h holder, rr reservedRun, args []string, env []runs.
 		spec.Env = append(spec.Env, sec.name+"="+secretPath)
 	}
 	if rr.cwd != nil {
-		spec.Cwd, spec.CwdWithin, spec.CwdEntry, spec.CwdShared, spec.ReadOnly = rr.cwd.path, within, rr.cwd.entry.Path, shared, !rr.cwd.entry.Write
+		// / separates elements on Windows as \ does (VAULT-MESSAGING
+		// §10.11): the launcher, which takes \ only, is given \; the
+		// vault was sent the path as the agent wrote it.
+		spec.Cwd = strings.ReplaceAll(rr.cwd.path, "/", `\`)
+		spec.CwdWithin, spec.CwdEntry, spec.CwdShared, spec.ReadOnly = within, rr.cwd.entry.Path, shared, !rr.cwd.entry.Write
 	}
 	if armHook != nil {
 		armHook(&spec)
@@ -1224,7 +1228,7 @@ func waitRun(ctx, stop context.Context, wait func(time.Duration) (uint32, error)
 func (ss *serviceSlots) shareFor(c *memberCwd) (within, shared string, err error) {
 	rs, err := share.Load(ss.dir)
 	if err != nil {
-		return "", "", sharesUnreadable(fmt.Errorf("the record of shared folders: %w", err))
+		return "", "", sharesUnreadable("shares_unreadable", fmt.Errorf("the record of shared folders: %w", err))
 	}
 	exact, folded := -1, false
 	for i, r := range rs {
@@ -1233,20 +1237,20 @@ func (ss *serviceSlots) shareFor(c *memberCwd) (within, shared string, err error
 		case !launcher.InFolderExact(c.path, r.Folder):
 			folded = true
 		case exact >= 0:
-			return "", "", sharesUnreadable(fmt.Errorf("the record of shared folders: both %q and %q hold %q", rs[exact].Folder, r.Folder, c.path))
+			return "", "", sharesUnreadable("shares_overlap", fmt.Errorf("the record of shared folders: both %q and %q hold %q", rs[exact].Folder, r.Folder, c.path))
 		default:
 			exact = i
 		}
 	}
 	switch {
 	case exact < 0 && folded:
-		return "", "", &cwdRefused{text: TextCwdCase, err: fmt.Errorf("%q is in a finished share of this pairing only if case is ignored", c.path)}
+		return "", "", &cwdRefused{text: TextCwdCase, cause: "share_case", err: fmt.Errorf("%q is in a finished share of this pairing only if case is ignored", c.path)}
 	case exact < 0:
-		return "", "", cwdNotShared(fmt.Errorf("%q is in no finished share of this pairing", c.path))
+		return "", "", cwdNotShared("not_shared", fmt.Errorf("%q is in no finished share of this pairing", c.path))
 	}
 	r := rs[exact]
 	if !c.entry.Write && r.Write {
-		return "", "", &cwdRefused{text: fmt.Sprintf(TextCwdReadOnly, c.entry.Path, r.Folder, ss.n)}
+		return "", "", &cwdRefused{text: fmt.Sprintf(TextCwdReadOnly, c.entry.Path, r.Folder, ss.n), cause: "share_writable"}
 	}
 	within = c.entry.Path
 	if len(r.Folder) > len(within) {
@@ -1265,8 +1269,8 @@ func (ss *serviceSlots) judgeShare(c *memberCwd) error {
 
 // sharesUnreadable is the refusal of a run whose record of shared
 // folders can't be read or contradicts itself.
-func sharesUnreadable(err error) *cwdRefused {
-	return &cwdRefused{code: runs.CodeRunFailed, text: TextSharesUnreadable, err: err}
+func sharesUnreadable(cause string, err error) *cwdRefused {
+	return &cwdRefused{code: runs.CodeRunFailed, text: TextSharesUnreadable, cause: cause, err: err}
 }
 
 // cwdStepRefused is err, a start's refusal, with AGENT-PLAN §4.9's code
@@ -1283,13 +1287,13 @@ func (ss *serviceSlots) cwdStepRefused(pr preparedRun, re *runstart.Error, err e
 	}
 	switch re.Step {
 	case launcher.StepCwd:
-		return &cwdRefused{code: runs.CodeRunFailed, text: TextCwdNotOpenable, err: err}
+		return &cwdRefused{code: runs.CodeRunFailed, text: TextCwdNotOpenable, cause: "step_" + re.Step, err: err}
 	case runstart.StepCwdOutside:
-		return cwdNotShared(err)
+		return cwdNotShared("step_"+re.Step, err)
 	case runstart.StepCwdCase:
-		return &cwdRefused{text: TextCwdCase, err: err}
+		return &cwdRefused{text: TextCwdCase, cause: "step_" + re.Step, err: err}
 	case runstart.StepReadOnlyWrite:
-		return &cwdRefused{text: fmt.Sprintf(TextCwdReadOnly, pr.spec.CwdEntry, pr.shared, ss.n), err: err}
+		return &cwdRefused{text: fmt.Sprintf(TextCwdReadOnly, pr.spec.CwdEntry, pr.shared, ss.n), cause: "step_" + re.Step, err: err}
 	}
 	return err
 }

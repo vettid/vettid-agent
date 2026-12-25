@@ -347,6 +347,9 @@ type scenario struct {
 	// OtherCase sets CwdEntry to cwd with its last element in capitals,
 	// as a member who listed the folder in other capitals than it has.
 	OtherCase bool `json:"other_case,omitempty"`
+	// FinalDiffers makes the final report's working folder a folder
+	// inside cwd: each report passes alone, but they differ.
+	FinalDiffers bool `json:"final_differs,omitempty"`
 }
 
 // slowLimit and slowSetUp: the SlowSetUp scenario's run time limit and
@@ -469,6 +472,7 @@ var scenarios = []scenario{
 	{Name: "cwd-outside-env", Way: WayEnv, Outside: true},
 	{Name: "cwd-outside-key", Way: WayKey, Outside: true},
 	{Name: "cwd-case-env", Way: WayEnv, OtherCase: true},
+	{Name: "report-differs-env", Way: WayEnv, FinalDiffers: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -648,6 +652,15 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	secretWrite = func(h windows.Handle, b []byte) error {
 		o.SecretWritten = true
 		return writeAll(h, b)
+	}
+	if sc.FinalDiffers {
+		reportRead = func(r io.Reader) (*launcher.Report, error) {
+			rep, err := launcher.ReadFrame(r)
+			if err == nil && rep.Kind == launcher.KindFinal {
+				rep.CwdFinal += `\x`
+			}
+			return rep, err
+		}
 	}
 	if sc.Resume == "" && !sc.SlowSetUp {
 		programResume = func(th windows.Handle) (uint32, error) {
@@ -1184,6 +1197,14 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		refused(want)
 		if o.SecretWritten || o.Resumed || o.Ran {
 			t.Errorf("secret written %v, program resumed %v, marker %v; want none", o.SecretWritten, o.Resumed, o.Ran)
+		}
+		return
+	case "report-differs-env":
+		// The early report was accepted and the value written; the final
+		// one, fine alone, differs from it: the program is never resumed.
+		refused(StepLauncherReport)
+		if !o.SecretWritten || o.Resumed || o.Ran {
+			t.Errorf("secret written %v, program resumed %v, marker %v; want written, neither of the others", o.SecretWritten, o.Resumed, o.Ran)
 		}
 		return
 	case "cwd-case-env":

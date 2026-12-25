@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"runtime"
 	"slices"
 	"strings"
@@ -582,5 +584,23 @@ func TestRunCheckStatus(t *testing.T) {
 	}
 	if got := reqs.calls; len(got) != 1 || got[0].reqID != other {
 		t.Errorf("calls %+v", got)
+	}
+}
+
+// TestRunWithSecretCwdForm: runWithSecret checks the cwd's form again
+// on its own (checkRun runs first in a call, but runWithSecret does not
+// rely on it): a cwd of a bad form is bad_request, and Runs is never
+// asked.
+func TestRunWithSecretCwdForm(t *testing.T) {
+	r := &fakeRuns{run: answered(RunAnswer{Exited: true})}
+	s := New(Options{InService: true, Runs: r, Version: "test", Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	for _, cwd := range []string{`C:\\m\\aux`, `C:\\m\\. .`, `C:\\m\\..`, `proj`} {
+		out := s.runWithSecret(context.Background(), json.RawMessage(`{"item_id":"`+testItem+`","field_id":"pw","argv":["git"],"how":"stdin","cwd":"`+cwd+`"}`))
+		if out == nil || !out.isError || out.logCode != "bad_request" || !strings.Contains(string(out.body), "cwd ") {
+			t.Errorf("%s: %+v", cwd, out)
+		}
+	}
+	if len(r.seen()) != 0 {
+		t.Errorf("Runs was asked: %+v", r.seen())
 	}
 }

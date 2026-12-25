@@ -42,6 +42,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/redact"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runstart"
+	"github.com/vettid/vettid-vault/features/itemspec"
 )
 
 // runsStartAfterApproval says a run the vault answers after its tool
@@ -56,6 +57,9 @@ const runsStartAfterApproval = true
 type runAsker interface {
 	Run(ctx context.Context, r request.RunRequest) (*request.Outcome, error)
 	Catalog(ctx context.Context) (*request.Outcome, error)
+	// CatalogCheck is the catalog for a member folder's check: withdrawn,
+	// with request.ErrNotInTime, if not answered within the call's budget.
+	CatalogCheck(ctx context.Context) (*request.Outcome, error)
 }
 
 // runSlotOps is serviceSlots' side of a tool's run; a seam for tests.
@@ -146,6 +150,9 @@ var ways = map[string]runstart.Way{
 
 // Run is mcp.Runs' Run.
 func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, error) {
+	// The member folder's catalog check and item.run share the call's
+	// one budget (AG9; AGENT-PLAN §4.9, step 2).
+	ctx = request.WithCallStart(ctx, time.Now())
 	way, ok := ways[c.How]
 	switch {
 	case !ok || len(c.Argv) == 0:
@@ -441,23 +448,27 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunValue}
 	}
 	defer set.Clear()
-	if r.rr.cwd != nil {
+	// rr is the reservation as armed: r.rr itself is never changed here,
+	// since Close may read it meanwhile.
+	rr := r.rr
+	if rr.cwd != nil {
 		// What the member approved: the entry the vault's answer names
 		// decides from here on, never the catalog's (AGENT-PLAN §4.9,
-		// step 3). It must hold cwd; its write says whether the run is
-		// read only. Without one nothing starts.
+		// step 3). It must be a valid entry (not a root) and hold cwd;
+		// its write says whether the run is read only. Without one
+		// nothing starts.
 		a := res.Run.Cwd
 		switch {
 		case !res.Run.Folders:
 			r.release()
 			r.t.log.Warn("a run was refused: the vault's answer names no folders (a vault before VAULT-MESSAGING 0.100.31)")
 			return nil, errOldVaultFolders
-		case a == nil || request.CwdProblem(a.Path) != "" || !launcher.InFolderExact(r.rr.cwd.path, a.Path):
+		case a == nil || !itemspec.ValidFolderPath(a.Path) || !launcher.InFolderExact(rr.cwd.path, a.Path):
 			r.release()
 			r.t.log.Warn("a run was refused: the vault's answer does not name an approved folder that holds the working folder", "named", a != nil)
 			return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextCwdNoCatalog}
 		}
-		r.rr.cwd = &memberCwd{item: r.rr.cwd.item, path: r.rr.cwd.path, entry: *a}
+		rr.cwd = &memberCwd{item: rr.cwd.item, path: rr.cwd.path, entry: *a}
 	}
 	if r.t.beforeClaim != nil {
 		r.t.beforeClaim()
@@ -470,7 +481,7 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 		return nil, request.ErrStopped
 	}
 	stage = stageArming
-	pr, o, ok := r.t.slots.armRun(r.t.h, r.rr, r.args, r.vars, runSecret{way: r.way, name: r.name, value: v}, r.o)
+	pr, o, ok := r.t.slots.armRun(r.t.h, rr, r.args, r.vars, runSecret{way: r.way, name: r.name, value: v}, r.o)
 	if !ok {
 		stage = stageAnswered
 		return nil, r.t.refusal(o.Err)
@@ -794,7 +805,7 @@ func (t *toolRuns) refusal(err error) error {
 	if err == nil {
 		err = errors.New("no reason")
 	}
-	t.log.Warn("a run was refused", "err", err)
+	t.log.Warn("a run was refused", "err", err, "refusal", refusalCause(err))
 	var se *runstart.Error
 	var re *runs.Error
 	var ce *cwdRefused
@@ -859,7 +870,11 @@ type memberCwd struct {
 type cwdRefused struct {
 	code string
 	text string
-	err  error
+	// cause is what was wrong, as a fixed name with no path: the Event
+	// Log's only reason for it (its handler drops err, which can hold
+	// paths).
+	cause string
+	err   error
 }
 
 func (e *cwdRefused) Error() string {
@@ -871,10 +886,30 @@ func (e *cwdRefused) Error() string {
 
 func (e *cwdRefused) Unwrap() error { return e.err }
 
+// refusalCause is a run's refusal named for the Event Log, with no path
+// or value: a working folder's cause, a start's step, or a code.
+func refusalCause(err error) string {
+	var ce *cwdRefused
+	var se *runstart.Error
+	var re *runs.Error
+	var qe *request.Error
+	switch {
+	case errors.As(err, &ce) && ce.cause != "":
+		return "cwd_" + ce.cause
+	case errors.As(err, &se):
+		return "step_" + se.Step
+	case errors.As(err, &re):
+		return re.Code
+	case errors.As(err, &qe):
+		return qe.Code
+	}
+	return "other"
+}
+
 // cwdNotShared is the refusal of a cwd not in the item's folders, not in
 // a shared folder, or found elsewhere by the launcher.
-func cwdNotShared(err error) *cwdRefused {
-	return &cwdRefused{text: request.TextCwdNotShared, err: err}
+func cwdNotShared(cause string, err error) *cwdRefused {
+	return &cwdRefused{text: request.TextCwdNotShared, cause: cause, err: err}
 }
 
 // cwdEntry sends a new catalog request and returns the entry of item's
@@ -889,9 +924,18 @@ func cwdNotShared(err error) *cwdRefused {
 // not answered in time is run_failed, TextCwdNoCatalog; one answered with
 // an error gives that error.
 func (t *toolRuns) cwdEntry(ctx context.Context, item, cwd string) (request.CatalogFolder, error) {
-	out, err := t.reqs.Catalog(ctx)
+	out, err := t.reqs.CatalogCheck(ctx)
 	switch {
-	case err == nil && (out == nil || out.Result == nil):
+	case errors.Is(err, request.ErrNotInTime), errors.Is(err, request.ErrUnreachable),
+		err == nil && (out == nil || out.Result == nil):
+		// No answer in time, the vault silent, or the link gone: not an
+		// error the vault sent. The request is withdrawn; no id is
+		// passed on.
+		code := "no_outcome"
+		if re := (*request.Error)(nil); errors.As(err, &re) {
+			code = re.Code
+		}
+		t.log.Warn("a run was refused: the item's folders did not come in time", "code", code)
 		return request.CatalogFolder{}, &request.Error{Code: runs.CodeRunFailed, Text: TextCwdNoCatalog}
 	case err != nil:
 		return request.CatalogFolder{}, err
@@ -911,7 +955,7 @@ func (t *toolRuns) cwdEntry(ctx context.Context, item, cwd string) (request.Cata
 	case it.Folders == nil:
 		return request.CatalogFolder{}, errOldVaultFolders
 	case it.FoldersRefused:
-		return request.CatalogFolder{}, cwdNotShared(errors.New("the item's folders break the vault's rules, so none is used"))
+		return request.CatalogFolder{}, cwdNotShared("entries_refused", errors.New("the item's folders break the vault's rules, so none is used"))
 	}
 	// The vault's rules leave at most one entry holding cwd.
 	for _, f := range it.Folders {
@@ -919,5 +963,5 @@ func (t *toolRuns) cwdEntry(ctx context.Context, item, cwd string) (request.Cata
 			return f, nil
 		}
 	}
-	return request.CatalogFolder{}, cwdNotShared(fmt.Errorf("%q is in none of the item's folders", cwd))
+	return request.CatalogFolder{}, cwdNotShared("no_entry", fmt.Errorf("%q is in none of the item's folders", cwd))
 }

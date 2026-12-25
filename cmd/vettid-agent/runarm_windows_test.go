@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	runs "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runfolders"
@@ -524,5 +525,59 @@ func TestArmMemberCwd(t *testing.T) {
 	o = f.ss.launch(context.Background(), f.h, pr, time.Second, runFiles{}, o)
 	if len(got) != 1 || got[0].Cwd != `C:\m\ro\src\x` {
 		t.Errorf("started with %+v", got)
+	}
+
+	// A cwd written with / (VAULT-MESSAGING §10.11: / separates as \
+	// does): the launcher is given \, and its command line parses.
+	rr, o, ok = f.ss.reserveRun(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserve: %+v", o)
+	}
+	rr.cwd = &memberCwd{path: `C:/m/ro/src/x`, entry: request.CatalogFolder{Path: `C:/m/ro/src`}}
+	pr, o, ok = f.ss.armRun(f.h, rr, nil, nil, runSecret{}, o)
+	if !ok {
+		t.Fatalf("armed with a /: %v", o.Err)
+	}
+	if pr.spec.Cwd != `C:\m\ro\src\x` || pr.spec.CwdEntry != `C:/m/ro/src` {
+		t.Errorf("spec cwd %q entry %q", pr.spec.Cwd, pr.spec.CwdEntry)
+	}
+	if _, err := launcher.ParseArgs([]string{"-report", `\\.\pipe\vettid-run-0123456789abcdef`, "-service", "S-1-5-18",
+		"-cwd", pr.spec.Cwd, "-program", `C:\tools\git.exe`, "-cmdline", "git"}); err != nil {
+		t.Errorf("the launcher refuses the cwd it is given: %v", err)
+	}
+	f.ss.launch(context.Background(), f.h, pr, time.Second, runFiles{}, o)
+}
+
+// TestLaunchMapsCwdStep: launch gives a start refused at a working-folder
+// step its member-folder answer (cwdStepRefused), and leaves a work/
+// run's refusal as it is.
+func TestLaunchMapsCwdStep(t *testing.T) {
+	f := newRunFixture(t)
+	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+		clear(s.Password)
+		s.AfterLogon(0, nil)
+		return nil, &runstart.Error{Step: runstart.StepCwdCase, Err: errors.New("a test refusal")}
+	}
+	writeShares(t, f.dir, `{"shares":[{"folder":"C:\\m\\ro","write":false,"state":"final"}]}`)
+	for _, member := range []bool{true, false} {
+		rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+		if !ok {
+			t.Fatalf("reserve: %+v", o)
+		}
+		if member {
+			rr.cwd = &memberCwd{path: `C:\m\ro\src`, entry: request.CatalogFolder{Path: `C:\m\ro`}}
+		}
+		pr, o, ok := f.ss.armRun(f.h, rr, nil, nil, runSecret{}, o)
+		if !ok {
+			t.Fatalf("arm (member %v): %v", member, o.Err)
+		}
+		o = f.ss.launch(context.Background(), f.h, pr, time.Second, runFiles{}, o)
+		code, text := codeOf((&toolRuns{log: f.ss.log}).refusal(o.Err))
+		switch {
+		case member && (code != "cwd_not_allowed" || text != TextCwdCase):
+			t.Errorf("member folder: %q %q", code, text)
+		case !member && (code != "run_failed" || text == TextCwdCase):
+			t.Errorf("work/: %q %q", code, text)
+		}
 	}
 }

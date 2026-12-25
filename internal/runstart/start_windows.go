@@ -169,6 +169,9 @@ var (
 	// secretWrite writes the value to the secret pipe (writeAll).
 	secretWrite     = writeAll
 	launcherCreated = creationTime
+	// reportRead reads the launcher's early and final reports
+	// (launcher.ReadFrame); a test can make them differ.
+	reportRead = launcher.ReadFrame
 )
 
 // heldWrap, when set (tests only), wraps the held folder as it passes to
@@ -845,7 +848,7 @@ func (st *starter) start() (*Run, error) {
 			return nil, err
 		}
 	}
-	final, err := launcher.ReadFrame(st.report)
+	final, err := reportRead(st.report)
 	if err != nil {
 		return nil, refuse(StepLauncherReport, fmt.Errorf("the final report: %w", err))
 	}
@@ -926,7 +929,7 @@ func (st *starter) sendSecret(deadline time.Time) error {
 		}
 		return refuse(StepSecretPipe, err)
 	}
-	early, err := launcher.ReadFrame(st.report)
+	early, err := reportRead(st.report)
 	if err != nil {
 		return refuse(StepLauncherReport, fmt.Errorf("the early report: %w", err))
 	}

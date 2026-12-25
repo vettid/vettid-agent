@@ -5,8 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"strings"
+	"slices"
 
+	"github.com/vettid/vettid-vault/features/itemspec"
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
@@ -72,7 +73,9 @@ func parse(e *entry, body json.RawMessage) (*Result, error) {
 					it.Programs[j].Env = []string{}
 				}
 			}
-			it.Folders, it.FoldersRefused = checkFolders(it.Folders)
+			if !it.FoldersRefused {
+				it.Folders, it.FoldersRefused = checkFolders(it.Folders)
+			}
 		}
 		items := *b.Items
 		if items == nil {
@@ -177,11 +180,13 @@ func base64Bytes(raw json.RawMessage) ([]byte, bool) {
 
 // checkFolders passes an item's folders on as the vault gave them, or,
 // if the list breaks the vault's own rules (VAULT-MESSAGING §10.11: more
-// than MaxFolders entries, a path not clean and absolute (CwdProblem), a
-// root, two equal without case or one inside another), none of them:
-// an empty list, and refused true (AGENT-PLAN §4.9 "A run in a member
-// folder, Windows", step 2). Nothing is dropped singly. No list stays
-// none (a vault before 0.93.0).
+// than MaxFolders entries, a path that is not a valid entry's (the
+// vault's itemspec.ValidFolderPath: absolute, clean, not a root, no
+// element of only dots and spaces, no control or format character), or
+// two equal to, under or above each other by §10.11's folded key, the
+// vault's itemspec.FolderKey), none of them: an empty list, and refused
+// true (AGENT-PLAN §4.9 "A run in a member folder, Windows", step 2).
+// Nothing is dropped singly. No list stays none (a vault before 0.93.0).
 func checkFolders(fs []CatalogFolder) ([]CatalogFolder, bool) {
 	if fs == nil {
 		return nil, false
@@ -189,16 +194,16 @@ func checkFolders(fs []CatalogFolder) ([]CatalogFolder, bool) {
 	if len(fs) > MaxFolders {
 		return []CatalogFolder{}, true
 	}
-	keys := make([]string, len(fs))
+	keys := make([][]string, len(fs))
 	for i, f := range fs {
-		if CwdProblem(f.Path) != "" || f.Path == "/" || len(f.Path) == 3 && f.Path[1] == ':' {
+		if !itemspec.ValidFolderPath(f.Path) {
 			return []CatalogFolder{}, true
 		}
-		keys[i] = folderKey(f.Path)
+		keys[i] = itemspec.FolderKey(f.Path)
 	}
 	for i := range keys {
 		for j := range keys {
-			if i != j && (keys[i] == keys[j] || strings.HasPrefix(keys[i], keys[j]+"/")) {
+			if i != j && keyWithin(keys[i], keys[j]) {
 				return []CatalogFolder{}, true
 			}
 		}
@@ -206,8 +211,8 @@ func checkFolders(fs []CatalogFolder) ([]CatalogFolder, bool) {
 	return fs, false
 }
 
-// folderKey is p for comparing folders without case: / for \, case
-// folded.
-func folderKey(p string) string {
-	return strings.ToLower(strings.ToUpper(strings.ReplaceAll(p, `\`, "/")))
+// keyWithin reports whether the folder key a is b's or lies under it,
+// element by element.
+func keyWithin(a, b []string) bool {
+	return len(a) >= len(b) && slices.Equal(a[:len(b)], b)
 }

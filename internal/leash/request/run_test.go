@@ -198,6 +198,12 @@ func TestRunApprovedFolder(t *testing.T) {
 		{`,"folders":{"cwd":{"path":"C:\\m","PATH":"C:\\n","write":true}}`, nil},
 		{`,"folders":{"cwd":{"path":"C:\\m"},"CWD":{"path":"C:\\n","write":true}}`, nil},
 		{`,"folders":{"cwd":{"path":"C:\\m"}},"Folders":{"cwd":{"path":"C:\\n","write":true}}`, nil},
+		// Only the exact names count.
+		{`,"folders":{"cwd":{"path":"C:\\m","Write":true}}`, nil},
+		{`,"folders":{"cwd":{"Path":"C:\\m","write":true}}`, nil},
+		{`,"folders":{"Cwd":{"path":"C:\\m","write":true}}`, nil},
+		{`,"Folders":{"cwd":{"path":"C:\\m","write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":null,"write":true}}`, nil},
 	} {
 		body := head + tc.folders + `}`
 		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(body), nil }, nil)
@@ -764,13 +770,15 @@ func TestRunStatusApart(t *testing.T) {
 // TestCwdProblem: a cwd is a clean absolute path (AGENT-PLAN §4.9 "The
 // directory"); the root itself is one.
 func TestCwdProblem(t *testing.T) {
-	for _, p := range []string{`C:\`, `C:\m\proj`, `c:/m/proj`, `/`, `/home/m/proj`, `C:\m\proj.d\a b`, `C:\m\...x`} {
+	for _, p := range []string{`C:\`, `C:\m\proj`, `c:/m/proj`, `/`, `/home/m/proj`, `C:\m\proj.d\a b`, `C:\m\...x`,
+		`C:\m\auxiliary`, `C:\m\com10`, `C:\m\console`, `/m/aux`, `/m/con.txt`} {
 		if what := CwdProblem(p); what != "" {
 			t.Errorf("%q: %s", p, what)
 		}
 	}
 	for _, p := range []string{"", `proj`, `C:`, `C:proj`, `C:\m\`, `/home/`, `C:\m\\p`, `//srv/s`, `\\srv\s`,
-		`C:\m\.`, `C:\m\..\p`, `/a/./b`, `C:\m\p:x`, `C:\m\p` + "\x07", `C:\m\p` + "\u200e", `C:\m\p` + "\u2029",
+		`C:\m\.`, `C:\m\..\p`, `/a/./b`, `C:\m\p:x`,
+		`C:\m\...`, `C:\m\. .\p`, `/m/ `, `/m/.. `, `C:\m\aux`, `C:\m\AUX.txt`, `c:/m/nul`, `C:\m\com1.`, `C:\m\lpt¹`, `C:\m\conin$`, `C:\m\p` + "\x07", `C:\m\p` + "\u200e", `C:\m\p` + "\u2029",
 		`C:\` + strings.Repeat("c", MaxPath)} {
 		if CwdProblem(p) == "" {
 			t.Errorf("%q passed", p)

@@ -154,6 +154,10 @@ func (a *fakeAsker) Catalog(context.Context) (*request.Outcome, error) {
 	return &request.Outcome{Result: &request.Result{Op: request.OpCatalog, Catalog: items}}, nil
 }
 
+func (a *fakeAsker) CatalogCheck(ctx context.Context) (*request.Outcome, error) {
+	return a.Catalog(ctx)
+}
+
 func (a *fakeAsker) Run(ctx context.Context, r request.RunRequest) (*request.Outcome, error) {
 	a.got = append(a.got, r)
 	return a.answer(ctx)
@@ -318,6 +322,8 @@ func TestToolRunApprovedFolder(t *testing.T) {
 			{desc: "another case", approved: &request.CatalogFolder{Path: `C:\m\Proj`, Write: true}},
 			{desc: "inside cwd", approved: &request.CatalogFolder{Path: `C:\m\proj\src\x`, Write: true}},
 			{desc: "not clean", approved: &request.CatalogFolder{Path: `C:\m\proj\..\proj`, Write: true}},
+			{desc: "a drive root", approved: &request.CatalogFolder{Path: `C:\`, Write: true}},
+			{desc: "dots and spaces", approved: &request.CatalogFolder{Path: `C:\m\proj\. .`, Write: true}},
 		} {
 			desc := fmt.Sprintf("%s (late %v)", tc.desc, late)
 			f := &fakeSlotOps{reserveOK: true, armOK: true, reserveO: runOutcome{Slot: 1},
@@ -390,7 +396,7 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 		{desc: "no run way", item: &request.CatalogItem{ItemID: testRunItem, Ways: []string{"use"}, Folders: []request.CatalogFolder{{Path: `C:\m\proj`}}},
 			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "way_not_allowed", text: fmt.Sprintf(request.TextWayNotAllowed, "use")},
 		{desc: "item gone", noItem: true, edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "forbidden"},
-		{desc: "share refused", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, shareErr: sharesUnreadable(errors.New("x")),
+		{desc: "share refused", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, shareErr: sharesUnreadable("shares_unreadable", errors.New("x")),
 			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "run_failed", text: TextSharesUnreadable},
 		{desc: "share in another case", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, shareErr: &cwdRefused{text: TextCwdCase},
 			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "cwd_not_allowed", text: TextCwdCase},

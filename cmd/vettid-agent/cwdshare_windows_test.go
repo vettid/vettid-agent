@@ -95,17 +95,27 @@ func TestShareFor(t *testing.T) {
 }
 
 // TestRefusalLogsCause: a run refused for its working folder is answered
-// with the member's text, and the log line holds the reason under it: a
-// record of shared folders that can't be read is said so there.
+// with the member's text; the console log holds the reason, and the
+// Event Log, which drops every error's text, a fixed cause with no path.
 func TestRefusalLogsCause(t *testing.T) {
 	var buf bytes.Buffer
 	tr := &toolRuns{log: slog.New(slog.NewTextHandler(&buf, nil))}
-	err := tr.refusal(sharesUnreadable(fmt.Errorf("the record of shared folders: %w", errors.New("not of its form"))))
+	cause := fmt.Errorf("the record of shared folders: %w", errors.New(`not of its form at C:\m\proj`))
+	err := tr.refusal(sharesUnreadable("shares_unreadable", cause))
 	if code, text := codeOf(err); code != "run_failed" || text != TextSharesUnreadable {
 		t.Errorf("answer %q %q", code, text)
 	}
-	if !strings.Contains(buf.String(), "the record of shared folders: not of its form") {
+	if !strings.Contains(buf.String(), "the record of shared folders: not of its form") || !strings.Contains(buf.String(), "refusal=cwd_shares_unreadable") {
 		t.Errorf("log: %s", buf.String())
+	}
+	sink := &recordSink{}
+	tr = &toolRuns{log: slog.New(&eventLogHandler{sink: sink, name: "work"})}
+	tr.refusal(sharesUnreadable("shares_unreadable", cause))
+	re := &runstart.Error{Step: runstart.StepCwdCase, Err: errors.New(`C:\m\rw`)}
+	tr.refusal((&serviceSlots{n: "work"}).cwdStepRefused(preparedRun{shared: `C:\m`, spec: runstart.Spec{CwdEntry: `C:\m\rw`}}, re, re))
+	want := "W pairing work: a run was refused refusal=cwd_shares_unreadable\nW pairing work: a run was refused refusal=cwd_step_cwd_case"
+	if got := strings.Join(sink.lines, "\n"); got != want {
+		t.Errorf("Event Log:\n%s\nwant:\n%s", got, want)
 	}
 }
 

@@ -1206,6 +1206,13 @@ func TestCatalogFolders(t *testing.T) {
 		`{"path":"C:\\m\\Proj\\a"},{"path":"C:\\m\\proj"}`,
 		`{"path":"/m"},{"path":"/m/a"}`,
 		`{"path":"C:\\"}`, `{"path":"/"}`, `{"path":"C:\\m\\..\\x"}`, `{"path":"proj"}`, `{"path":"C:\\m\\x\\"}`,
+		// §10.11's key: trailing dots and spaces dropped, Unicode forms
+		// and the dotless i merged; and no element of only dots and spaces.
+		`{"path":"C:\\m\\proj"},{"path":"C:\\m\\proj. "}`,
+		`{"path":"C:\\m\\caf\u00e9"},{"path":"C:\\m\\cafe\u0301\\x"}`,
+		`{"path":"C:\\m\\\u0131"},{"path":"C:\\m\\I"}`,
+		`{"path":"C:\\m\\..."}`, `{"path":"/m/. ./x"}`,
+		`{"path":"C:\\m\\p\u200e"}`,
 	} {
 		next = item(`,"folders":[{"path":"C:\\m\\docs","write":true},` + bad + `]`)
 		if it := get(); !it.FoldersRefused || it.Folders == nil || len(it.Folders) != 0 {
@@ -1223,6 +1230,17 @@ func TestCatalogFolders(t *testing.T) {
 	next = item(`,"folders":[` + strings.Join(many, ",") + `]`)
 	if it := get(); !it.FoldersRefused || len(it.Folders) != 0 {
 		t.Errorf("17 folders: %+v", it)
+	}
+	// A list that can't be read refuses that item's folders only; a null
+	// one is none (a vault before 0.93.0).
+	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\m","write":"yes"}]},` +
+		`{"item_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYA","name":"Mail","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\n","write":true}]},` +
+		`{"item_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYB","name":"Wiki","category":"login","labels":[],"ways":["run"],"folders":null}]}`
+	if out, err := e.c.Catalog(context.Background()); err != nil {
+		t.Errorf("one bad item's folders: %v", err)
+	} else if c := out.Result.Catalog; len(c) != 3 || !c[0].FoldersRefused || len(c[0].Folders) != 0 ||
+		c[1].FoldersRefused || !slices.Equal(c[1].Folders, []CatalogFolder{{`C:\n`, true}}) || c[2].Folders != nil || c[2].FoldersRefused {
+		t.Errorf("one bad item's folders: %+v", c)
 	}
 	// Siblings with a common prefix are not nested.
 	next = item(`,"folders":[{"path":"C:\\m\\proj"},{"path":"C:\\m\\project"}]`)
