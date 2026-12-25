@@ -249,6 +249,8 @@ type Taken struct {
 	ref  string
 	Path string
 	Size int64
+	// Sum is the SHA-256 the upload was received with.
+	Sum [32]byte
 }
 
 // Release deletes the taken file (the request ended, was refused, denied
@@ -266,7 +268,7 @@ func (s *Store) Take(ref, user string) (*Taken, error) {
 		return nil, ErrUnknownRef
 	}
 	e.taken = true
-	return &Taken{s: s, ref: ref, Path: e.path, Size: e.size}, nil
+	return &Taken{s: s, ref: ref, Path: e.path, Size: e.size, Sum: e.sum}, nil
 }
 
 // OfferFile copies a file the service read on a handle it checked (a

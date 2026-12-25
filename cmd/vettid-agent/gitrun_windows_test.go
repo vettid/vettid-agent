@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/filexfer"
 	"github.com/vettid/vettid-agent/internal/gittransfer"
+	"github.com/vettid/vettid-agent/internal/leash/request"
+	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
 )
@@ -256,5 +260,137 @@ func TestGitLeaseRefusesBadCommands(t *testing.T) {
 	}
 	if len(s.specs) != 0 {
 		t.Fatalf("%d starts", len(s.specs))
+	}
+}
+
+// gitJobFixture is a reserved transfer, the store, and a push's bundle
+// taken from it.
+type gitJobFixture struct {
+	f     *runFixture
+	s     *gitStandIn
+	g     *gitLease
+	store *filexfer.Store
+	j     *gitJob
+}
+
+func newGitJob(t *testing.T, op string, bundle []byte) *gitJobFixture {
+	t.Helper()
+	f := newRunFixture(t)
+	s := useGitStandIn(t)
+	origCheck := checkInstallation
+	t.Cleanup(func() { checkInstallation = origCheck })
+	checkInstallation = func(context.Context, string) error { return nil }
+	store, err := filexfer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, o, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserveGit: %+v", o)
+	}
+	c := mcp.GitCall{ItemID: testRunItem, FieldID: "pw", Op: op, URL: "https://github.com/acme/site.git", Branch: "main", Seconds: 60}
+	j := &gitJob{g: g, c: c, store: store, user: testMemberSID}
+	if bundle != nil {
+		ref, err := store.Receive(testMemberSID, int64(len(bundle)), sha256.Sum256(bundle), bytes.NewReader(bundle))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.bundle, err = store.Take(ref, testMemberSID); err != nil {
+			t.Fatal(err)
+		}
+		j.c.ID, j.c.BundleRef = strings.Repeat("ab", 20), ref
+	}
+	return &gitJobFixture{f: f, s: s, g: g, store: store, j: j}
+}
+
+// gitValue is the vault's answer for the call, its git as given.
+func gitValue(git *request.RunGitAnswer) *request.Result {
+	return &request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: []byte("S3cret"), Git: git}}
+}
+
+// slotFree says whether the fixture's slot is free again.
+func (x *gitJobFixture) slotFree() bool {
+	return x.f.ss.slots.Status()[x.g.rr.lease.Slot()-1].State == runslots.Free
+}
+
+// A transfer is refused, and nothing starts, when the vault's answer has
+// no git or one that differs from the request, when git's installation
+// is refused (git_not_protected), or when the bundle read back differs
+// from what was received. On each, the value is wiped, the slot freed
+// and the bundle released.
+func TestGitTransferRefusedBeforeStart(t *testing.T) {
+	good := &request.RunGitAnswer{Op: "push", URL: "https://github.com/acme/site.git", Branch: "main", User: "x-access-token"}
+	for _, tc := range []struct {
+		name  string
+		git   *request.RunGitAnswer
+		setup func(x *gitJobFixture)
+		code  string // the error's code, or the answer's error
+		text  string
+	}{
+		{"no git", nil, nil, "run_failed", TextGitAnswer},
+		{"another branch", &request.RunGitAnswer{Op: "push", URL: good.URL, Branch: "dev", User: "u"}, nil, "run_failed", TextGitAnswer},
+		{"another op", &request.RunGitAnswer{Op: "fetch", URL: good.URL, Branch: "main", User: "u"}, nil, "run_failed", TextGitAnswer},
+		{"installation", good, func(x *gitJobFixture) {
+			checkInstallation = func(context.Context, string) error { return gittransfer.ErrNotProtected }
+		}, "git_not_protected", TextGitNotProtected},
+		{"bundle changed", good, func(x *gitJobFixture) {
+			if err := os.WriteFile(x.j.bundle.Path, []byte("another bundle!"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "run_failed", TextGitBundleChanged},
+		{"bundle changed, same length", good, func(x *gitJobFixture) {
+			if err := os.WriteFile(x.j.bundle.Path, []byte("the bundlE"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "run_failed", TextGitBundleChanged},
+		{"bundle grew", good, func(x *gitJobFixture) {
+			if err := os.WriteFile(x.j.bundle.Path, []byte("the bundle and more"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "run_failed", TextGitBundleChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newGitJob(t, "push", []byte("the bundle"))
+			if tc.setup != nil {
+				tc.setup(x)
+			}
+			res := gitValue(tc.git)
+			v := res.Run.Value
+			a, err := x.j.transferWith(context.Background(), res)
+			code, text := codeOf(err)
+			if a != nil {
+				code, text = a.Error, a.Reason
+			}
+			if code != tc.code || text != tc.text {
+				t.Fatalf("answer %+v, error %v", a, err)
+			}
+			if len(x.s.specs) != 0 {
+				t.Fatalf("%d commands started", len(x.s.specs))
+			}
+			if !bytes.Equal(v, make([]byte, len(v))) {
+				t.Error("the value was not wiped")
+			}
+			if !x.slotFree() {
+				t.Error("the slot was not freed")
+			}
+			if _, err := os.Stat(x.j.bundle.Path); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the bundle was not released: %v", err)
+			}
+		})
+	}
+}
+
+// A push whose first command can't be started (after the service read
+// the bundle's header) sends nothing, and is answered as not run; the
+// slot is freed.
+func TestGitTransferNotStarted(t *testing.T) {
+	x := newGitJob(t, "push", []byte("# v2 git bundle\n"+strings.Repeat("ab", 20)+" refs/heads/main\n\nPACK"))
+	x.s.refuse = &runstart.Error{Step: runstart.StepSignIn, Err: errors.New("no logon")}
+	a, err := x.j.transferWith(context.Background(), gitValue(&request.RunGitAnswer{Op: "push", URL: "https://github.com/acme/site.git", Branch: "main", User: "u"}))
+	if code, text := codeOf(err); code != "run_failed" || text != TextGitNotRun || a != nil {
+		t.Fatalf("%+v, %v", a, err)
+	}
+	if !x.slotFree() {
+		t.Error("the slot was not freed")
 	}
 }

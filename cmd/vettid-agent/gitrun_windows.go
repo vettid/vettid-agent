@@ -57,6 +57,16 @@ type gitLease struct {
 	over        bool
 	unconfirmed error
 	closed      bool
+	// runner is the slot's runner SID, as the last command's spec gave
+	// it: the owner a fetched bundle must have.
+	runner string
+}
+
+// runnerSID is the slot's runner SID ("" before any command started).
+func (g *gitLease) runnerSID() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.runner
 }
 
 // reserveGit takes a slot for a transfer, before the vault is asked:
@@ -152,6 +162,9 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 		return nil, err
 	}
 	defer clear(spec.Password)
+	g.mu.Lock()
+	g.runner = spec.RunnerSID
+	g.mu.Unlock()
 	spec.Env, spec.Cwd = env, c.Dir
 	switch {
 	case secret != nil:
