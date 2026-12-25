@@ -254,23 +254,58 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 // a stub go on when it leaves). The call waits for its end, or its own
 // end, then answers by callAnswer.
 func (t *toolRuns) startKept(ctx context.Context, id string, r *referred, res *request.Result) (*mcp.RunOutcome, error) {
+	if !t.startAndWait(ctx, id, r, res) {
+		return nil, request.ErrStopped
+	}
+	return t.callAnswer(id, r)
+}
+
+// startAndWait starts r, kept under id, with a value that came within
+// its call, and waits for its end or the call's: false if the link has
+// closed (res is wiped, and r given back by keep).
+func (t *toolRuns) startAndWait(ctx context.Context, id string, r *referred, res *request.Result) bool {
 	r.mu.Lock()
 	r.starting = true
 	r.finished = make(chan struct{})
 	r.mu.Unlock()
 	if !t.keep(id, r, false) {
 		res.Wipe()
-		return nil, request.ErrStopped
+		return false
 	}
-	go func() {
-		a, err := r.start(t.bg, res)
-		r.finish(a, err)
-	}()
+	go r.run(t.bg, res)
 	select {
 	case <-r.finished:
 	case <-ctx.Done():
 	}
-	return t.callAnswer(id, r)
+	return true
+}
+
+// startKeptJob is startKept for a job's entry: the call's answer is a
+// copy of the job's, or pending, by callAnswer's rule; an answer that
+// holds something to collect stays kept until it expires.
+func (t *toolRuns) startKeptJob(ctx context.Context, id string, r *referred, res *request.Result) (*mcp.RunPending, keptAnswer, error) {
+	if !t.startAndWait(ctx, id, r, res) {
+		return nil, nil, request.ErrStopped
+	}
+	return t.callAnswerJob(id, r)
+}
+
+// callAnswerJob is callAnswer for a job's entry. A done entry whose
+// answer holds something the caller collects later is not dropped: it
+// expires as a kept answer does.
+func (t *toolRuns) callAnswerJob(id string, r *referred) (*mcp.RunPending, keptAnswer, error) {
+	r.mu.Lock()
+	done := r.done
+	if !done {
+		r.unseen = true
+	}
+	p, a, err := r.jobOutcomeLocked(id)
+	holds := done && r.other != nil && r.other.holds()
+	r.mu.Unlock()
+	if done && !holds {
+		t.drop(id, r)
+	}
+	return p, a, err
 }
 
 // callAnswer is the answer of a call whose run startKept started, by one
@@ -319,12 +354,69 @@ func (t *toolRuns) drop(id string, r *referred) {
 	}
 }
 
-// referred is one run from its reservation on: in the call, or, once
-// the call has returned pending, kept for the vault's late answer
-// (late) and leash.check_status (Status). Its fields after mu are
-// guarded by it.
+// keptKind is what a kept entry is, and part of what is kept: a run
+// (the zero value; leash.run_with_secret) or a git transfer
+// (leash.git_transfer, AGENT-PLAN §4.9 "Git transfers"). An entry is
+// answered only as its own kind: to a check for another kind, its id is
+// not known.
+type keptKind int
+
+const (
+	keptRun keptKind = iota
+	keptGitTransfer
+)
+
+// keptJob is what an entry of a kind other than a run does where a
+// run's is referred's own code (start, releaseNow, the answer's
+// wipe). The keeping is referred's and toolRuns' for every kind: kept
+// under the request id for the caller's token user only, started once
+// claimed, answered for keepFor, given back or dropped when the link
+// closes, and counted in Kept until then.
+type keptJob interface {
+	// kind is the entry's kind (never keptRun); it does not change.
+	kind() keptKind
+	// texts are the entry's own texts while it waits, starts and runs,
+	// and when it is interrupted.
+	texts() keptTexts
+	// begin starts the entry with the vault's answer under ctx, once
+	// claimed, and answers. res is the keeper's: it is wiped once begin
+	// returns, whatever begin does. An answer given with an error is
+	// forgotten at once.
+	begin(ctx context.Context, res *request.Result) (keptAnswer, error)
+	// release gives back what was reserved for the entry. The keeper
+	// calls it exactly once: with started false when the entry ends
+	// without being claimed (the reservation is still the job's), with
+	// started true once begin has returned or panicked.
+	release(started bool)
+}
+
+// keptTexts are a job's texts (keptJob.texts).
+type keptTexts struct {
+	pending, starting, running, interrupted string
+}
+
+// keptAnswer is a job's answer.
+type keptAnswer interface {
+	// copy is a copy for one reader, made under the entry's lock: what
+	// forget does to the kept answer never reaches it.
+	copy() keptAnswer
+	// holds says whether it names something the caller collects later
+	// (a fetched bundle): answered within its call, the entry then stays
+	// kept until it expires, so that it lives as long as a kept answer.
+	holds() bool
+	// forget zeroes it and drops what it names. The keeper calls it once,
+	// outside every lock, and contains a panic in it. Something a reader
+	// is collecting is deleted only once that reader lets go.
+	forget()
+}
+
+// referred is one run (or another kind's entry, with a job) from its
+// reservation on: in the call, or, once the call has returned pending,
+// kept for the vault's late answer (late) and leash.check_status
+// (Status). Its fields after mu are guarded by it.
 type referred struct {
 	t       *toolRuns
+	job     keptJob // nil for a run
 	rr      reservedRun
 	o       runOutcome
 	way     runstart.Way
@@ -347,7 +439,10 @@ type referred struct {
 	done     bool
 	finished chan struct{} // if set, closed once done (startKept)
 	answer   *mcp.RunOutcome
+	other    keptAnswer // a job's answer (begin's)
 	err      error
+	// released: the job's release has been called (releaseJob).
+	released bool
 	expiry   *time.Timer // drops the kept answer (expireLater)
 	// id is the request id it is kept under (keep).
 	id string
@@ -357,6 +452,49 @@ type referred struct {
 	// dropped: drop has taken it out of the kept runs; an expiry set
 	// after is stopped at once.
 	dropped bool
+}
+
+// kind is r's kind: its job's, or keptRun.
+func (r *referred) kind() keptKind {
+	if r.job == nil {
+		return keptRun
+	}
+	return r.job.kind()
+}
+
+// releaseJob calls the job's release, once (keptJob.release), outside
+// r's lock, containing a panic in it.
+func (r *referred) releaseJob(started bool) {
+	if r.job == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.released {
+		r.mu.Unlock()
+		return
+	}
+	r.released = true
+	r.mu.Unlock()
+	defer func() {
+		if p := recover(); p != nil {
+			r.t.log.Error("a kept request's release panicked", "kind", r.kind(), "panic", fmt.Sprintf("%T", p))
+		}
+	}()
+	r.job.release(started)
+}
+
+// forgetAnswer forgets a job's answer taken out of r (keptAnswer.forget),
+// outside every lock, containing a panic in it.
+func (r *referred) forgetAnswer(a keptAnswer) {
+	if a == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			r.t.log.Error("a kept answer's forget panicked", "kind", r.kind(), "panic", fmt.Sprintf("%T", p))
+		}
+	}()
+	a.forget()
 }
 
 // end marks the reservation spent; false if it was already.
@@ -378,8 +516,13 @@ func (r *referred) release() {
 	r.releaseNow()
 }
 
-// releaseNow gives the reserved slot back: the caller has ended it.
+// releaseNow gives the reserved slot back (a job's reservation, by
+// giveBack): the caller has ended it.
 func (r *referred) releaseNow() {
+	if r.job != nil {
+		r.releaseJob(false)
+		return
+	}
 	if err := r.t.slots.releaseRun(r.t.h, r.rr); err != nil {
 		r.t.log.Warn("a reserved run slot was given back with an error", "slot", r.o.Slot, "err", err)
 	}
@@ -560,10 +703,50 @@ func (r *referred) late(id string, res *request.Result, rerr *request.Error) {
 	}
 	r.starting, r.waiting = true, false
 	r.mu.Unlock()
-	go func() {
-		a, err := r.start(r.t.bg, res)
+	go r.run(r.t.bg, res)
+}
+
+// run starts r with res under ctx and records its outcome (finish): a
+// run by start, another kind by its job (startJob).
+func (r *referred) run(ctx context.Context, res *request.Result) {
+	if r.job == nil {
+		a, err := r.start(ctx, res)
 		r.finish(a, err)
+		return
+	}
+	o, err := r.startJob(ctx, res)
+	r.finishWith(nil, o, err)
+}
+
+// startJob claims a job's entry and begins it with res: an entry the
+// session has ended, or whose reservation is given back, begins nothing
+// (its reservation is given back if Close has not). res is wiped on
+// every path. Once claimed, the job's release is called once begin has
+// returned or panicked; a panic is contained and answered with the
+// job's interrupted text.
+func (r *referred) startJob(ctx context.Context, res *request.Result) (o keptAnswer, err error) {
+	defer res.Wipe()
+	if r.t.beforeClaim != nil {
+		r.t.beforeClaim()
+	}
+	if !r.t.claim(r) {
+		r.release()
+		return nil, request.ErrStopped
+	}
+	r.mu.Lock()
+	r.starting, r.running = false, true
+	r.mu.Unlock()
+	defer r.releaseJob(true)
+	defer func() {
+		if p := recover(); p != nil {
+			r.t.log.Error("a kept request panicked and was stopped", "kind", r.kind(), "panic", fmt.Sprintf("%T", p))
+			if o != nil {
+				r.forgetAnswer(o)
+			}
+			o, err = nil, &request.Error{Code: runs.CodeRunFailed, Text: r.job.texts().interrupted}
+		}
 	}()
+	return r.job.begin(ctx, res)
 }
 
 // finish records a kept run's outcome, kept for answerKept and then
@@ -571,9 +754,17 @@ func (r *referred) late(id string, res *request.Result, rerr *request.Error) {
 // A run whose call ended unanswered (unseen) keeps nothing. The expiry
 // is set before the call waiting in startKept is woken, so the call's
 // drop stops it.
-func (r *referred) finish(a *mcp.RunOutcome, err error) {
+func (r *referred) finish(a *mcp.RunOutcome, err error) { r.finishWith(a, nil, err) }
+
+// finishWith is finish, with a job's answer (other) too. An answer
+// given with an error is not kept: it is forgotten at once.
+func (r *referred) finishWith(a *mcp.RunOutcome, other keptAnswer, err error) {
+	if other != nil && err != nil {
+		r.forgetAnswer(other)
+		other = nil
+	}
 	r.mu.Lock()
-	r.starting, r.running, r.done, r.answer, r.err = false, false, true, a, err
+	r.starting, r.running, r.done, r.answer, r.other, r.err = false, false, true, a, other, err
 	unseen, id := r.unseen, r.id
 	r.mu.Unlock()
 	switch {
@@ -589,10 +780,10 @@ func (r *referred) finish(a *mcp.RunOutcome, err error) {
 	r.mu.Unlock()
 }
 
-// wipe zeroes a kept answer's output and stops its expiry.
+// wipe zeroes a kept answer's output and stops its expiry. A job's
+// answer is taken out under the lock, once, and forgotten after it.
 func (r *referred) wipe() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.expiry != nil {
 		r.expiry.Stop()
 	}
@@ -601,6 +792,39 @@ func (r *referred) wipe() {
 		clear(r.answer.Answer.Stderr)
 	}
 	r.answer = nil
+	other := r.other
+	r.other = nil
+	r.mu.Unlock()
+	r.forgetAnswer(other)
+}
+
+// jobOutcome is a job entry's state for its kind's check: pending (with
+// the job's texts), or done, with a copy of begin's answer, made under
+// the lock (forget never reaches it), or its error.
+func (r *referred) jobOutcome(id string) (pending *mcp.RunPending, answer keptAnswer, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.jobOutcomeLocked(id)
+}
+
+// jobOutcomeLocked is jobOutcome, with r's lock held.
+func (r *referred) jobOutcomeLocked(id string) (pending *mcp.RunPending, answer keptAnswer, err error) {
+	tx := r.job.texts()
+	switch {
+	case r.done:
+		if r.err != nil {
+			return nil, nil, r.err
+		}
+		if r.other == nil {
+			return nil, nil, request.ErrStopped
+		}
+		return nil, r.other.copy(), nil
+	case r.running:
+		return &mcp.RunPending{RequestID: id, Text: tx.running}, nil, nil
+	case r.starting:
+		return &mcp.RunPending{RequestID: id, Text: tx.starting}, nil, nil
+	}
+	return &mcp.RunPending{RequestID: id, Waiting: r.waiting, Text: tx.pending}, nil, nil
 }
 
 // outcome is a kept run's answer for leash.check_status: a copy, made
@@ -715,15 +939,26 @@ func (t *toolRuns) expireLater(r *referred) bool {
 // RunsApart), answers it as an id it does not know. The runs are the
 // pairing's: a forget or a new pairing closes them.
 func (t *toolRuns) Status(ctx context.Context, id string) (*mcp.RunOutcome, bool, error) {
-	caller := callerOf(ctx)
-	t.mu.Lock()
-	r, ok := t.kept[id]
-	t.mu.Unlock()
-	if !ok || caller == "" || r.caller != caller {
+	r := t.lookup(ctx, id, keptRun)
+	if r == nil {
 		return nil, false, nil
 	}
 	o, err := r.outcome(id)
 	return o, true, err
+}
+
+// lookup is the entry kept under id for ctx's caller, of kind: nil when
+// there is none, it is another caller's (or the caller has no token
+// user), or it is of another kind.
+func (t *toolRuns) lookup(ctx context.Context, id string, kind keptKind) *referred {
+	caller := callerOf(ctx)
+	t.mu.Lock()
+	r, ok := t.kept[id]
+	t.mu.Unlock()
+	if !ok || caller == "" || r.caller != caller || r.kind() != kind {
+		return nil
+	}
+	return r
 }
 
 // Kept is how many runs are kept (waiting, starting, running, or
