@@ -54,14 +54,23 @@ func (g toolGits) Transfer(ctx context.Context, c mcp.GitCall) (*mcp.GitOutcome,
 	if caller == "" {
 		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextGitNotRun}
 	}
+	// A push refused before it takes its bundle drops the bundle at once
+	// (it was uploaded for this call only).
+	discard := func() {
+		if c.Op == request.GitPush && c.BundleRef != "" {
+			t.files.Discard(c.BundleRef, caller)
+		}
+	}
 	// git as a run's git is found (the operator's run path), and only
 	// <root>\cmd\git.exe, with its whole installation, before the vault
 	// is asked: no member approves a transfer that can't run.
 	git, err := t.resolve("git", t.runPath, "")
 	if err != nil {
+		discard()
 		return nil, t.refusal(err)
 	}
 	if err := checkInstallation(ctx, git); err != nil {
+		discard()
 		if ctx.Err() != nil {
 			return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunStopped}
 		}
@@ -88,7 +97,11 @@ func (g toolGits) Transfer(ctx context.Context, c mcp.GitCall) (*mcp.GitOutcome,
 	var ue *request.Error
 	switch {
 	case err == nil && out != nil && out.Pending:
-		t.keep(out.RequestID, r, out.Waiting)
+		// A link already closed keeps nothing: the transfer will not
+		// start.
+		if !t.keep(out.RequestID, r, out.Waiting) {
+			return nil, request.ErrStopped
+		}
 		return &mcp.GitOutcome{Pending: &mcp.RunPending{RequestID: out.RequestID, Waiting: out.Waiting, Text: TextGitPending}}, nil
 	case errors.As(err, &ue) && ue.RequestID != "":
 		// The vault was silent: its answer may still come, under this id.

@@ -32,6 +32,9 @@ const (
 	CodeUnreachable    = "unreachable"
 	CodeTimedOut       = "timed_out"
 	CodeNotProtected   = "git_not_protected"
+	// CodeBundleMissing: the fetch reached the server and knows the tip,
+	// but no bundle was made; nothing was changed there.
+	CodeBundleMissing = "bundle_missing"
 )
 
 // The limits of AGENT-PLAN §4.9 "Git transfers". Variables, so that the
@@ -1035,14 +1038,12 @@ func (r *runner) fetch(out string, have []string) Result {
 		}
 		excl = append(excl, "^"+h)
 	}
+	// out is the runner's file: the service reads it only through a
+	// checked handle, takes its size from that handle and leaves its
+	// removal to the run's cleanup, never touching it by name here.
 	args := append([]string{"bundle", "create", "-q", out, ref}, excl...)
 	if _, err := r.run(step{args: args}); err != nil {
-		_ = os.Remove(out)
-		return r.fail(CodeUnreachable, "the bundle could not be made")
-	}
-	if fi, err := os.Stat(out); err != nil || fi.Size() > maxBundle {
-		_ = os.Remove(out)
-		return r.fail(CodeTooLarge, "the bundle is over 256 MiB")
+		return r.fail(CodeBundleMissing, "the bundle could not be made")
 	}
 	return Result{OK: true, Tip: tip, Bundle: out}
 }

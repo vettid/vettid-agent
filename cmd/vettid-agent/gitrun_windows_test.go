@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,8 +18,10 @@ import (
 	"github.com/vettid/vettid-agent/internal/gittransfer"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
+	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
+	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // gitStandIn stands in for runstart's start, a run's wait and its end in
@@ -348,6 +351,13 @@ func TestGitTransferRefusedBeforeStart(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "run_failed", TextGitBundleChanged},
+		// A copy that can't be written (here, its name is taken, as a full
+		// disk would fail it) is a transfer not run, not a changed bundle.
+		{"the copy can't be written", good, func(x *gitJobFixture) {
+			if err := os.WriteFile(filepath.Join(x.g.rr.lease.Folders.Path(runfolders.In), gitPushName), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "run_failed", TextGitNotRun},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x := newGitJob(t, "push", []byte("the bundle"))
@@ -438,5 +448,45 @@ func TestGitLeaseStopDuringStart(t *testing.T) {
 	}
 	if len(s.specs) != starts {
 		t.Error("the start was attempted")
+	}
+}
+
+// A git command refused because the run account is not denied scheduled
+// tasks holds runs as a run's start does: the transfer starts no further
+// command, and the next run is refused before it starts. Task folders
+// that could not be read refuse that command only.
+func TestGitLeaseTaskDenyHolds(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		f := newRunFixture(t)
+		s := useGitStandIn(t)
+		cause := errors.New("the task folder C:\\Windows\\Tasks could not be read: Access is denied.")
+		if missing {
+			cause = fmt.Errorf("%w: C:\\Windows\\Tasks has no deny entry for it", taskdeny.ErrMissing)
+		}
+		s.refuse = &runstart.Error{Step: runstart.StepTaskDeny, Err: cause}
+		g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+		if !ok {
+			t.Fatal("reserveGit")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "ls-remote"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+		if _, err := g.Start(ctx, c); err == nil {
+			t.Fatalf("missing %v: the refused command started", missing)
+		}
+		s.refuse = nil
+		_, err := g.Start(ctx, c)
+		if (err != nil) != missing {
+			t.Errorf("missing %v: a second command: %v", missing, err)
+		}
+		cancel()
+		g.Close()
+		_, held := f.ss.taskHeld()
+		if held != missing {
+			t.Errorf("missing %v: runs held %v", missing, held)
+		}
+		o := f.ss.startRunFiles(context.Background(), f.h, f.prog, nil, time.Second, runFiles{})
+		if heldRun := o.Err != nil && strings.HasPrefix(o.Err.Error(), "runs are held: "); heldRun != missing {
+			t.Errorf("missing %v: the next run: %v", missing, o.Err)
+		}
 	}
 }

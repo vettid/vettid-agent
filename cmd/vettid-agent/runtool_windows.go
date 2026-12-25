@@ -227,8 +227,11 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 	switch {
 	case err == nil && out != nil && out.Pending:
 		// Referred, or slow: the slot stays reserved until the vault's
-		// answer comes (ref.late) or the session ends.
-		t.keep(out.RequestID, ref, out.Waiting)
+		// answer comes (ref.late) or the session ends. A link already
+		// closed keeps nothing: the run will not start.
+		if !t.keep(out.RequestID, ref, out.Waiting) {
+			return nil, request.ErrStopped
+		}
 		return &mcp.RunOutcome{Pending: &mcp.RunPending{RequestID: out.RequestID, Waiting: out.Waiting, Text: request.TextRunPending}}, nil
 	case errors.As(err, &ue) && ue.RequestID != "":
 		// The vault was silent: its answer may still come, under this id.

@@ -195,6 +195,12 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 		}
 	}
 	if err != nil {
+		// Runs are held, as for a run, and the transfer goes no further.
+		if why := ss.taskHoldOf(err, slot); why != nil {
+			g.mu.Lock()
+			g.unusable, g.over = errors.Join(g.unusable, why), true
+			g.mu.Unlock()
+		}
 		var re *runstart.Error
 		if errors.As(err, &re) && (re.Started || re.Pending) {
 			// The program may have run, or something of it is left: a

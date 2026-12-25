@@ -101,9 +101,17 @@ func (j *gitJob) transferWith(ctx context.Context, res *request.Result) (*mcp.Gi
 	switch j.c.Op {
 	case request.GitPush:
 		var in string
-		if in, err = j.copyBundle(); err != nil {
+		if in, err = j.copyBundle(ctx); err != nil {
 			j.g.ss.log.Warn("a git transfer was refused: the bundle", "err", err)
-			return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextGitBundleChanged}
+			// Only bytes that differ are "the bundle changed"; a write that
+			// failed (a full disk) or the deadline is a transfer not run.
+			if errors.Is(err, errBundleDiffers) {
+				return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextGitBundleChanged}
+			}
+			if ctx.Err() != nil {
+				return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunStopped}
+			}
+			return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextGitNotRun}
 		}
 		r, err = tr.Push(ctx, in, j.c.ID)
 	case request.GitFetch:
@@ -113,6 +121,9 @@ func (j *gitJob) transferWith(ctx context.Context, res *request.Result) (*mcp.Gi
 	}
 	a := &mcp.GitAnswer{Op: j.c.Op, OK: r.OK, Pushed: r.Pushed, UpToDate: r.UpToDate, Tip: r.Tip, Error: r.Code, Reason: r.Reason}
 	textMissing := "The server was reached and nothing was changed there, but the fetched bundle could not be handed over on this computer: fetch again."
+	if a.Error == gittransfer.CodeBundleMissing {
+		a.Reason = textMissing
+	}
 	var le *gittransfer.LocalError
 	switch {
 	case errors.As(err, &le):
@@ -144,11 +155,14 @@ func (j *gitJob) transferWith(ctx context.Context, res *request.Result) (*mcp.Gi
 		r.Bundle = ""
 	}
 	if j.c.Op == request.GitFetch && a.OK && r.Bundle != "" {
-		ref, err := j.offer()
-		if err != nil {
+		ref, err := j.offer(ctx)
+		switch {
+		case errors.Is(err, errFetchedTooLarge):
+			a.OK, a.Error, a.Reason = false, gittransfer.CodeTooLarge, "The fetched bundle is over 256 MiB. The server was reached and nothing was changed there."
+		case err != nil:
 			j.g.ss.log.Warn("a fetched bundle could not be kept for the stub", "err", err)
 			a.OK, a.Error, a.Reason = false, "bundle_missing", textMissing
-		} else {
+		default:
 			a.BundleRef = ref
 		}
 	}
@@ -158,10 +172,21 @@ func (j *gitJob) transferWith(ctx context.Context, res *request.Result) (*mcp.Gi
 	return a, nil
 }
 
+// errBundleDiffers: the bundle read back is not the bytes received.
+var errBundleDiffers = errors.New("the bundle read back differs from the one received")
+
+// errFetchedTooLarge: the fetched bundle is over maxFetched.
+var errFetchedTooLarge = errors.New("the fetched bundle is too large")
+
+// maxFetched is a fetched bundle's largest size (filexfer.MaxBundle); a
+// variable for the tests.
+var maxFetched int64 = filexfer.MaxBundle
+
 // copyBundle copies the agent's bundle into work\in as a new file,
 // checking that exactly the bytes received, with their SHA-256, are
-// written; it returns the copy's path.
-func (j *gitJob) copyBundle() (string, error) {
+// written (errBundleDiffers otherwise); it stops with ctx. It returns
+// the copy's path.
+func (j *gitJob) copyBundle(ctx context.Context) (string, error) {
 	if j.bundle == nil {
 		return "", errors.New("no bundle")
 	}
@@ -176,7 +201,7 @@ func (j *gitJob) copyBundle() (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	n, cerr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, j.bundle.Size+1))
+	n, cerr := io.Copy(io.MultiWriter(dst, h), ctxReader{ctx, io.LimitReader(src, j.bundle.Size+1)})
 	if werr := dst.Close(); cerr == nil {
 		cerr = werr
 	}
@@ -186,20 +211,38 @@ func (j *gitJob) copyBundle() (string, error) {
 	case cerr != nil:
 		return "", cerr
 	case n != j.bundle.Size || !bytes.Equal(sum[:], j.bundle.Sum[:]):
-		return "", fmt.Errorf("the bundle read back is %d bytes, not the %d received, or its SHA-256 differs", n, j.bundle.Size)
+		return "", fmt.Errorf("%w: %d bytes, not the %d received, or its SHA-256 differs", errBundleDiffers, n, j.bundle.Size)
 	}
 	return in, nil
 }
 
+// ctxReader is r, stopped with ctx between reads.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 // offer reads the fetched bundle on a checked handle (a regular file of
-// the runner's, link count 1) into the store, for the caller.
-func (j *gitJob) offer() (string, error) {
+// the runner's, link count 1) into the store, for the caller, within
+// ctx. Its size is the handle's; over maxFetched it is
+// errFetchedTooLarge. The file itself is left to the run's cleanup.
+func (j *gitJob) offer(ctx context.Context) (string, error) {
 	f, size, err := j.g.rr.lease.Folders.OpenOutput(gitFetchName, j.g.runnerSID())
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	return j.store.OfferFile(context.Background(), j.user, f, size)
+	if size > maxFetched {
+		return "", errFetchedTooLarge
+	}
+	return j.store.OfferFile(ctx, j.user, f, size)
 }
 
 // gitStarter is a lease's Start as the transfer's starter; a variable

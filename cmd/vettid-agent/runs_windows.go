@@ -28,7 +28,6 @@ import (
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
 	"github.com/vettid/vettid-agent/internal/share"
-	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
 // answerKept is how long the service is held after a run's end for its
@@ -348,12 +347,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		// stopped as a running one is. A refusal of its own is not, even
 		// if that context ends during the cleanup.
 		o.OwnStop = re != nil && re.Started && re.StopCut && ctx.Err() != nil && ss.runCtx.Err() == nil
-		// A run account found not denied scheduled tasks holds runs, not
-		// only this one. Folders that could not be read refuse this run
-		// only: whether an entry is missing is not known.
-		if errors.As(err, &re) && re.Step == runstart.StepTaskDeny && errors.Is(re.Err, taskdeny.ErrMissing) {
-			unusable = errors.Join(unusable, ss.holdTasks(re.Err, slot))
-		}
+		unusable = errors.Join(unusable, ss.taskHoldOf(err, slot))
 		// The held folder's read comes through Done: made in Start, or
 		// by the cleanup Done finishes.
 		res, derr := ss.done(pr.lease, nil, err, unusable)

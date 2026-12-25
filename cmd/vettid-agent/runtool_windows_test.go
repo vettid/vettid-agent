@@ -842,7 +842,7 @@ func waitCalls(t *testing.T, f *fakeSlotOps, want []string) {
 // still waiting is given back and never armed: a value that comes after
 // Close, or as Close runs (between the late answer and its claim), is
 // zeroed and starts nothing; a run whose call is answered pending after
-// Close is given back at once.
+// Close is given back at once and answered stopped.
 func TestToolRunSessionEnds(t *testing.T) {
 	for _, how := range []string{"value after Close", "value at Close", "pending after Close"} {
 		f := &fakeSlotOps{reserveOK: true, armOK: true, launched: runOutcome{Started: true, Exited: true}}
@@ -852,7 +852,12 @@ func TestToolRunSessionEnds(t *testing.T) {
 		if how == "pending after Close" {
 			tr.Close()
 		}
-		if _, err := tr.Run(memberCtx(), call("env", "TOKEN")); err != nil {
+		_, err := tr.Run(memberCtx(), call("env", "TOKEN"))
+		switch {
+		case how == "pending after Close" && !errors.Is(err, request.ErrStopped):
+			// Nothing is kept to start it: stopped, never pending.
+			t.Fatalf("%s: Run: %v, want stopped", how, err)
+		case how != "pending after Close" && err != nil:
 			t.Fatalf("%s: Run: %v", how, err)
 		}
 		value := []byte("S3cret")
@@ -1439,5 +1444,25 @@ func TestMemberRunCtx(t *testing.T) {
 	ss.runCancel()
 	if next.Err() == nil {
 		t.Fatal("the member's context outlived the service's stop")
+	}
+}
+
+// A referred run on a link that closed while the vault was asked answers
+// stopped, never pending: nothing is kept to start it, and its slot is
+// given back.
+func TestToolRunKeepOnClosedLink(t *testing.T) {
+	f := &fakeSlotOps{reserveOK: true, armOK: true}
+	a := &fakeAsker{}
+	tr := newTestToolRuns(f, a)
+	a.answer = func(context.Context) (*request.Outcome, error) {
+		tr.Close()
+		return &request.Outcome{Pending: true, RequestID: testRunID, Waiting: true, Text: "t"}, nil
+	}
+	o, err := tr.Run(memberCtx(), call("env", "TOKEN"))
+	if !errors.Is(err, request.ErrStopped) || o != nil {
+		t.Fatalf("%+v %v; want stopped", o, err)
+	}
+	if tr.Kept() != 0 || !slices.Contains(f.calls, "release") {
+		t.Fatalf("kept %d, calls %v", tr.Kept(), f.calls)
 	}
 }

@@ -249,9 +249,11 @@ func TestRunChecks(t *testing.T) {
 	}
 }
 
-// TestFetchedBundleLimit: a fetched bundle over the limit is too_large,
-// with the tip, and is removed.
-func TestFetchedBundleLimit(t *testing.T) {
+// TestFetchLeavesTheBundle: Fetch neither sizes nor removes the bundle
+// it names, whatever the limit: the file is the runner's, which the
+// service reads only through a checked handle and leaves to the run's
+// cleanup.
+func TestFetchLeavesTheBundle(t *testing.T) {
 	f := newFixture(t)
 	old := maxBundle
 	t.Cleanup(func() { maxBundle = old })
@@ -259,11 +261,28 @@ func TestFetchedBundleLimit(t *testing.T) {
 	tr := f.transfer(t, "x-access-token")
 	out := filepath.Join(tr.Work, "o.bundle")
 	res, err := tr.Fetch(limitCtx(t), out, nil)
-	if err != nil || res.Code != CodeTooLarge || res.Tip != sh(t, f.srv.repo, "rev-parse", "main") {
+	if err != nil || !res.OK || res.Bundle != out || res.Tip != sh(t, f.srv.repo, "rev-parse", "main") {
 		t.Fatalf("Fetch: %+v, %v", res, err)
 	}
-	if _, err := os.Stat(out); err == nil {
-		t.Fatal("the bundle is still there")
+	if fi, err := os.Stat(out); err != nil || fi.Size() <= 100 {
+		t.Fatalf("the bundle: %v, %v", fi, err)
+	}
+}
+
+// TestFetchBundleNotMade: a bundle create that fails after the tip is
+// known is bundle_missing, with the tip.
+func TestFetchBundleNotMade(t *testing.T) {
+	f := newFixture(t)
+	tr := f.transfer(t, "x-access-token")
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		if argsHave(c, "bundle", "create") {
+			return &fakeProc{c: c, err: errors.New("exit status 128")}, nil
+		}
+		return execStart(sctx, c)
+	}
+	res, err := tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "o.bundle"), nil)
+	if err != nil || res.OK || res.Code != CodeBundleMissing || res.Tip != sh(t, f.srv.repo, "rev-parse", "main") {
+		t.Fatalf("Fetch: %+v, %v", res, err)
 	}
 }
 

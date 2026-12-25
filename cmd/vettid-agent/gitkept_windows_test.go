@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -300,5 +301,37 @@ func TestGitToolLinkClosesBetweenCommands(t *testing.T) {
 	}
 	if !zeroed(x.a.value) {
 		t.Error("the value was not wiped")
+	}
+}
+
+// A push refused before it takes its bundle (here, git's installation)
+// drops the bundle at once, not at its TTL.
+func TestGitToolRefusalDiscards(t *testing.T) {
+	x := newGitTool(t)
+	checkInstallation = func(context.Context, string) error { return errTestNotProtected }
+	x.upload(t, []byte("b"))
+	ref := x.upload(t, []byte("c"))
+	if _, err := x.gits.Transfer(x.ctx, gitPushCall(ref)); err != nil {
+		t.Fatal(err)
+	}
+	if n := x.storeFiles(t); n != 1 {
+		t.Fatalf("%d files; want only the other upload", n)
+	}
+}
+
+// A referred transfer on a link that closed while the vault was asked
+// answers stopped, never pending: nothing is kept to start it.
+func TestGitToolKeepOnClosedLink(t *testing.T) {
+	x := newGitTool(t)
+	x.a.answer = func(context.Context) (*request.Outcome, error) {
+		x.tr.Close()
+		return &request.Outcome{Pending: true, RequestID: testRunID, Waiting: true, Text: "t"}, nil
+	}
+	o, err := x.gits.Transfer(x.ctx, gitPushCall(x.upload(t, []byte("b"))))
+	if !errors.Is(err, request.ErrStopped) || o != nil {
+		t.Fatalf("%+v %v; want stopped", o, err)
+	}
+	if !x.slotsFree() || x.tr.Kept() != 0 || x.storeFiles(t) != 0 {
+		t.Fatalf("slots free %v, kept %d, files %d", x.slotsFree(), x.tr.Kept(), x.storeFiles(t))
 	}
 }
