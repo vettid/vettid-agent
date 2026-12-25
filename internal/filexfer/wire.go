@@ -137,8 +137,25 @@ func (s *Store) Serve(c conn, user string) error {
 		if err := writeLine(c, Answer{Length: d.Size, SHA256: SumHex(d.Sum)}); err != nil {
 			return err
 		}
-		_, err = io.CopyN(c, d, d.Size)
-		return err
+		// A client that stops reading ends the download within Stall.
+		wd, _ := c.(interface{ SetWriteDeadline(time.Time) error })
+		buf := make([]byte, 64<<10)
+		for left := d.Size; left > 0; {
+			k, err := d.Read(buf[:min(int64(len(buf)), left)])
+			if k > 0 {
+				if wd != nil {
+					_ = wd.SetWriteDeadline(s.now().Add(Stall))
+				}
+				if _, err := c.Write(buf[:k]); err != nil {
+					return err
+				}
+				left -= int64(k)
+			}
+			if err != nil && left > 0 {
+				return err
+			}
+		}
+		return nil
 	}
 	return writeLine(c, Answer{Error: ErrBadRequest.Error()})
 }
