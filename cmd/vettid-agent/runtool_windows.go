@@ -926,7 +926,7 @@ func cwdNotShared(cause string, err error) *cwdRefused {
 func (t *toolRuns) cwdEntry(ctx context.Context, item, cwd string) (request.CatalogFolder, error) {
 	out, err := t.reqs.CatalogCheck(ctx)
 	switch {
-	case errors.Is(err, request.ErrNotInTime), errors.Is(err, request.ErrUnreachable),
+	case errors.Is(err, request.ErrNotInTime), request.LocalUnreachable(err),
 		err == nil && (out == nil || out.Result == nil):
 		// No answer in time, the vault silent, or the link gone: not an
 		// error the vault sent. The request is withdrawn; no id is

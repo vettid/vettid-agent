@@ -15,8 +15,10 @@ access to FOLDER, so that a run may start in it, or takes that access
 away. It needs an administrator. A share is read-only unless --write is
 given; a run may start in the folder only if the member also lists it for
 the item on the phone. FOLDER is the folder's full path (such as
-C:\Projects\app); a link, a network folder, a drive's root and the
-connector's own folders can't be shared. Windows only.
+C:\Projects\app); a link, a network folder, a drive's root, the
+connector's own folders and Windows' own folders (the Windows and
+Program Files folders, anything inside or above them, ProgramData and
+the Users folder) can't be shared. Windows only.
 
 Flags:
 `

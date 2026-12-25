@@ -57,6 +57,9 @@ type Folder struct {
 	Path string
 	// until, when set (SetDeadline), stops a walk that passes it.
 	until time.Time
+	// ID is the folder's identity on its volume (FolderID), as the handle
+	// reads it.
+	ID string
 }
 
 // SetDeadline makes Apply and Remove stop with ErrOutOfTime once t has
@@ -124,7 +127,10 @@ func (e *ConnectorError) Error() string {
 // link), its final path equal to path, not a drive's root, on a fixed
 // local drive that keeps access lists, and not one of own (the
 // connector's folders, as final paths), a folder above one, or a folder
-// inside one. Every check is made on the held handle.
+// inside one. Every check is made on the held handle. It is opened with
+// the backup and restore privileges on, as the walk's opens are, so that
+// a folder whose list gives Administrators no WRITE_DAC can be shared
+// (chosen; not in the spec).
 func Hold(path string, own []string) (*Folder, error) {
 	if !drivePath(path) {
 		return nil, ErrNotDrivePath
@@ -141,11 +147,22 @@ func Hold(path string, own []string) (*Folder, error) {
 	// Opened as walk's opens are (ntOpen): never through a link, and
 	// never waiting on another handle's oplock. A failure's status is
 	// given as its Windows error.
-	h, err := ntOpen(0, `\??\`+path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE|fileTraverse, 0)
+	var h windows.Handle
+	var oerr error
+	err := withPrivileges(func(windows.Token) error {
+		h, oerr = ntOpen(0, `\??\`+path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE|fileTraverse, 0)
+		return oerr
+	})
 	if err != nil {
+		if h != 0 {
+			// Opened, but the thread's return to itself failed.
+			windows.CloseHandle(h)
+		}
+		// The open's status as its Windows error; a failed revert,
+		// joined to it, is kept.
 		var st windows.NTStatus
-		if errors.As(err, &st) {
-			err = st.Errno()
+		if oerr != nil && errors.As(oerr, &st) {
+			err = errors.Join(append([]error{st.Errno()}, others(err, oerr)...)...)
 		}
 		return nil, fmt.Errorf("it can't be opened: %w", err)
 	}
@@ -202,6 +219,7 @@ func (f *Folder) check(path string, own []string) error {
 		}
 	}
 	f.Path = final
+	f.ID = FolderID(info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
 	return nil
 }
 
@@ -696,10 +714,19 @@ func accountName(sid *windows.SID) string {
 // reverts before it returns. Without them (not an administrator's
 // elevated token) the walk can change only what the caller may change,
 // and stops at the first entry it can't: never more access, only a share
-// left unfinished. If the thread can't be reverted, it is left locked,
-// so the runtime ends it with the goroutine and no other goroutine runs
-// impersonating.
-func withPrivileges(fn func(tok windows.Token) error) (err error) {
+// left unfinished. fn runs on a goroutine of withPrivileges' own: if the
+// thread can't be reverted, it is left locked, so the runtime ends it
+// with that goroutine, no other goroutine runs impersonating, and the
+// error is returned to the caller, whose own thread never impersonated.
+func withPrivileges(fn func(tok windows.Token) error) error {
+	// On a goroutine of its own, so that a thread left impersonating (its
+	// revert failed) ends with that goroutine and never carries on the
+	// caller's work, which goes on without the privileges and is told.
+	return onOwnGoroutine(func() error { return onPrivilegedThread(fn) })
+}
+
+// onPrivilegedThread is withPrivileges' work, on the calling goroutine.
+func onPrivilegedThread(fn func(tok windows.Token) error) (err error) {
 	runtime.LockOSThread()
 	if err := windows.ImpersonateSelf(windows.SecurityImpersonation); err != nil {
 		runtime.UnlockOSThread()
@@ -736,6 +763,25 @@ func withPrivileges(fn func(tok windows.Token) error) (err error) {
 }
 
 var procAdjustPrivileges = windows.NewLazySystemDLL("advapi32.dll").NewProc("AdjustTokenPrivileges")
+
+// others is the errors joined in err other than e (err itself when it
+// joins none).
+func others(err, e error) []error {
+	j, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		if err == e {
+			return nil
+		}
+		return []error{err}
+	}
+	var out []error
+	for _, x := range j.Unwrap() {
+		if x != e {
+			out = append(out, x)
+		}
+	}
+	return out
+}
 
 // revertToSelf is windows.RevertToSelf; a test seam.
 var revertToSelf = windows.RevertToSelf

@@ -32,6 +32,10 @@ type ShareRequest struct {
 	Folder string `json:"folder"`
 	Write  bool   `json:"write,omitempty"`
 	Remove bool   `json:"remove,omitempty"`
+	// ID is the folder's identity (share.FolderID) as the client's held
+	// handle read it, so that a folder renamed only in case is found under
+	// its record (chosen; not in the spec).
+	ID string `json:"id,omitempty"`
 }
 
 // SharePlan is the service's go-ahead: the SIDs of the pairing's two runner

@@ -13,6 +13,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
 	"github.com/vettid/vettid-agent/internal/protect"
+	"github.com/vettid/vettid-agent/internal/share"
 	"github.com/vettid/vettid-agent/internal/state"
 )
 
@@ -60,6 +61,9 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		}
 		dropSudoTicket()
 		defer dropSudoTicket()
+		// What the service says (folders' names among it) is shown
+		// escaped on the console (share.DisplayWriter).
+		stdout, stderr = share.DisplayWriter(stdout), share.DisplayWriter(stderr)
 		code := runChannelCommand("status", *name, channel.OpStatus, noRequest, stdout, stderr)
 		// From an elevated process, status also sweeps the runner
 		// processes (AGENT-SEPARATE-ACCOUNT §3), whether or not the

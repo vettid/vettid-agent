@@ -28,6 +28,9 @@ import (
 // same handle; and tells the service whether it did, which then makes the
 // record final or keeps it unfinished. The service never opens the folder.
 func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer) int {
+	// Names in what is printed (a file inside, chosen by a run, say) are
+	// shown escaped on the administrator's console (share.DisplayLines).
+	stdout, stderr = share.DisplayWriter(stdout), share.DisplayWriter(stderr)
 	fail := func(text string) int {
 		fmt.Fprintf(stderr, "vettid-agent share: %s\n", text)
 		return 1
@@ -61,6 +64,11 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 		return fail(fmt.Sprintf("%s can't be shared: %v", folder, err))
 	}
 	defer f.Close()
+	if !remove {
+		if err := share.CheckSystem(f.Path); err != nil {
+			return fail(fmt.Sprintf("%s can't be shared: %v", f.Path, err))
+		}
+	}
 	ctx, stop := mcpSignals(context.Background())
 	defer stop()
 	conn, err := dialService(ctx, n, channel.OpShare)
@@ -72,7 +80,7 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 		return dialFailed("share", channel.OpShare, err, stderr)
 	}
 	defer conn.Close()
-	if err := channel.SendShare(conn, channel.ShareRequest{Folder: f.Path, Write: write, Remove: remove}); err != nil {
+	if err := channel.SendShare(conn, channel.ShareRequest{Folder: f.Path, Write: write, Remove: remove, ID: f.ID}); err != nil {
 		return fail(fmt.Sprintf("the connector service's channel failed: %v", err))
 	}
 	plan, code, err := channel.ReadSharePlan(conn, stdout)
@@ -251,12 +259,21 @@ func shareWrite(f *share.Folder, a share.Accounts, write, remove bool, out io.Wr
 		}
 		return fmt.Errorf("the share's entries could not all be written: %w", err)
 	}
+	if res.Linked > 0 {
+		// A file's access list is the same under each of its names: every
+		// mode changed it at the other name too.
+		what := "runs can change them there too"
+		switch {
+		case remove:
+			what = "the run accounts' entries were taken off them there too"
+		case !write:
+			what = "runs can read them there too"
+		}
+		fmt.Fprintf(out, "Note: %d files in %s have a second name (a hard link), which may be outside it; %s. The first: %s.\n",
+			res.Linked, f.Path, what, strings.Join(res.LinkedPaths, ", "))
+	}
 	if remove {
 		return nil
-	}
-	if write && res.Linked > 0 {
-		fmt.Fprintf(out, "Note: %d files in %s have a second name (a hard link), which may be outside it; runs can change them there too. The first: %s.\n",
-			res.Linked, f.Path, strings.Join(res.LinkedPaths, ", "))
 	}
 	others, err := f.OtherWrite(a)
 	if err != nil {

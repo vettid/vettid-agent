@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -1427,6 +1428,33 @@ func TestOneMemberWithWindowsEntriesOfTheForm(t *testing.T) {
 	}
 }
 
+// A folder shared already for a member whose SID is an Entra ID one
+// (S-1-12-1-...): another member's share is refused, as for a local
+// member.
+func TestOtherEntraMemberRefused(t *testing.T) {
+	A := testAccounts(t)
+	E, err := ParseAccounts([]string{"S-1-5-21-1000000001-1000000002-1000000003-5001", "S-1-5-21-1000000001-1000000002-1000000003-5002"}, "S-1-12-1-1111111111-2222222222-3333333333-4444444444")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := otherRunner
+	t.Cleanup(func() { otherRunner = saved })
+	otherRunner = func(s *windows.SID, _ Accounts) (bool, error) { return A.runner(s) || E.runner(s), nil }
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	if _, err := f.Apply(E, false); err != nil {
+		t.Fatalf("the Entra member's share: %v", err)
+	}
+	var om *OtherMemberError
+	for _, w := range []bool{false, true} {
+		if _, err := f.Apply(A, w); !errors.As(err, &om) {
+			t.Errorf("another member after an Entra one, write %v: %v, want OtherMemberError", w, err)
+		}
+	}
+}
+
 // setProtectedList gives path the protected list s, as this process.
 func setProtectedList(t *testing.T, path, s string) {
 	t.Helper()
@@ -1462,5 +1490,97 @@ func TestFolderCloseTwice(t *testing.T) {
 	}
 	if err := windows.SetEvent(ev); err != nil {
 		t.Errorf("a handle opened between the closes no longer works: %v", err)
+	}
+}
+
+// A file of the member's with two names inside the folder, in a folder
+// listed again (a name gone between its listing and its open): each
+// name is counted and named once.
+func TestLinkedCountedOnce(t *testing.T) {
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	x := filepath.Join(dir, "x")
+	if err := os.WriteFile(x, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(x, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, a.Member, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(x, filepath.Join(dir, "y")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "z"), []byte("z"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gone := false
+	t.Cleanup(func() { walkHook = nil })
+	walkHook = func(rel string) {
+		if rel == "z" && !gone {
+			gone = os.Remove(filepath.Join(dir, "z")) == nil
+		}
+	}
+	f := hold(t, dir)
+	res, err := f.Apply(a, false)
+	walkHook = nil
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !gone {
+		t.Fatal("z was not removed mid-walk, so the folder was not listed again")
+	}
+	if res.Linked != 2 || len(res.LinkedPaths) != 2 || res.LinkedPaths[0] == res.LinkedPaths[1] {
+		t.Errorf("linked %d, paths %q; want x and y, once each", res.Linked, res.LinkedPaths)
+	}
+}
+
+// Hold with a revert that fails: an error naming it, the folder's handle
+// closed (it can be renamed), and with an open that fails too, both
+// errors kept.
+func TestHoldRevertFailure(t *testing.T) {
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	saved := revertToSelf
+	t.Cleanup(func() { revertToSelf = saved })
+	revertToSelf = func() error {
+		if err := saved(); err != nil {
+			return err
+		}
+		return windows.ERROR_ACCESS_DENIED
+	}
+	if f, err := Hold(dir, nil); err == nil || !strings.Contains(err.Error(), "could not stop using") {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("Hold: %v, want the failed revert", err)
+	}
+	if err := os.Rename(dir, dir+"-moved"); err != nil {
+		t.Errorf("the folder's handle was kept: %v", err)
+	}
+	_, err := Hold(filepath.Join(filepath.Dir(dir), "missing"), nil)
+	if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || !strings.Contains(err.Error(), "could not stop using") {
+		t.Errorf("Hold of a missing folder: %v, want both errors", err)
+	}
+}
+
+// A thread whose revert fails is never the caller's: after it, the
+// calling thread holds no impersonation token.
+func TestRevertFailureNotOnCallersThread(t *testing.T) {
+	saved := revertToSelf
+	t.Cleanup(func() { revertToSelf = saved })
+	revertToSelf = func() error { return windows.ERROR_ACCESS_DENIED } // left impersonating
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := withPrivileges(func(windows.Token) error { return nil }); err == nil {
+		t.Fatal("no error for the failed revert")
+	}
+	var tok windows.Token
+	err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok)
+	if err == nil {
+		tok.Close()
+		t.Fatal("the calling thread is impersonating")
+	}
+	if !errors.Is(err, windows.ERROR_NO_TOKEN) {
+		t.Errorf("OpenThreadToken: %v", err)
 	}
 }

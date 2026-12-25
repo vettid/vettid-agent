@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -490,5 +491,171 @@ func TestShareClientExitsWithStderrBlocked(t *testing.T) {
 			}
 			waitRecord(t, th, dir, share.Pending)
 		})
+	}
+}
+
+// In a folder that keeps case, proj and PROJ are two folders: share proj
+// --write, then PROJ read-only, makes two records, PROJ's read-only and
+// proj's still with write; neither replaces the other.
+func TestShareCaseSensitiveFolders(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	cs := filepath.Join(filepath.Dir(testFolder(t)), "cs")
+	if err := os.Mkdir(cs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := windows.UTF16PtrFromString(cs)
+	h, err := windows.CreateFile(u, windows.FILE_WRITE_ATTRIBUTES|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// FileCaseSensitiveInfo (23), FILE_CS_FLAG_CASE_SENSITIVE_DIR.
+	flags := uint32(1)
+	err = windows.SetFileInformationByHandle(h, 23, (*byte)(unsafe.Pointer(&flags)), 4)
+	windows.CloseHandle(h)
+	if err != nil {
+		t.Skipf("case sensitivity can't be set here: %v", err)
+	}
+	lower, upper := filepath.Join(cs, "proj"), filepath.Join(cs, "PROJ")
+	for _, d := range []string{lower, upper} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", lower, true, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share proj --write: %d %q", rc, errOut.String())
+	}
+	if rc := shareFolder("p", upper, false, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share PROJ: %d %q", rc, errOut.String())
+	}
+	rs := records(t, th)
+	if len(rs) != 2 || !strings.HasSuffix(rs[0].Folder, `\proj`) || !rs[0].Write || !strings.HasSuffix(rs[1].Folder, `\PROJ`) || rs[1].Write ||
+		rs[0].State != share.Final || rs[1].State != share.Final {
+		t.Fatalf("records: %+v", rs)
+	}
+	// Each removal takes only its own record.
+	if rc := shareFolder("p", upper, false, true, &out, &errOut); rc != 0 {
+		t.Fatalf("remove PROJ: %d %q", rc, errOut.String())
+	}
+	if rs := records(t, th); len(rs) != 1 || !strings.HasSuffix(rs[0].Folder, `\proj`) || !rs[0].Write {
+		t.Errorf("after PROJ's removal: %+v", rs)
+	}
+}
+
+// A file of the member's with a second name (a hard link) is named in
+// every mode, each saying what it changed at the other name, and its
+// name, chosen by whoever made it, is shown escaped.
+func TestShareLinkedNamedEachMode(t *testing.T) {
+	th := shareHost(t)
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := tu.User.Sid.String()
+	th.h.ShareAccounts = func() (channel.SharePlan, error) {
+		return channel.SharePlan{Runners: testSharePlan.Runners, Member: me}, nil
+	}
+	dialHost(t, th)
+	dir := testFolder(t)
+	one := filepath.Join(dir, "a\u202etxt.exe")
+	if err := os.WriteFile(one, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The member's, as an elevated process would make it the
+	// Administrators group's.
+	if err := windows.SetNamedSecurityInfo(one, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(one, filepath.Join(t.TempDir(), "elsewhere.txt")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		desc          string
+		write, remove bool
+		want          string
+	}{
+		{"read-only", false, false, "runs can read them there too"},
+		{"write", true, false, "runs can change them there too"},
+		{"remove", false, true, "the run accounts' entries were taken off them there too"},
+	} {
+		var out, errOut bytes.Buffer
+		if rc := shareFolder("p", dir, c.write, c.remove, &out, &errOut); rc != 0 {
+			t.Fatalf("%s: %d %q %q", c.desc, rc, out.String(), errOut.String())
+		}
+		o := out.String()
+		if !strings.Contains(o, "Note: 1 files in") || !strings.Contains(o, c.want) || !strings.Contains(o, `a\u{202e}txt.exe`) || strings.Contains(o, "\u202e") {
+			t.Errorf("%s: %q", c.desc, o)
+		}
+	}
+}
+
+// What the command prints is escaped wherever it comes from: here a
+// refusal naming the folder asked for.
+func TestShareOutputEscaped(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	var out, errOut bytes.Buffer
+	missing := filepath.Join(t.TempDir(), "gone\u202e\x1b[2J")
+	if rc := shareFolder("p", missing, false, false, &out, &errOut); rc != 1 {
+		t.Fatalf("rc %d", rc)
+	}
+	if e := errOut.String(); !strings.Contains(e, `gone\u{202e}\u{1b}[2J`) || strings.ContainsAny(e, "\u202e\x1b") || !strings.HasSuffix(e, "\n") {
+		t.Errorf("stderr: %q", e)
+	}
+}
+
+// A shared folder renamed only in case, then shared again under its new
+// name (read-only now), keeps one record: the old one, under the new
+// spelling; a removal then leaves no record.
+func TestShareRenamedInCase(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	base := filepath.Dir(testFolder(t))
+	old, renamed := filepath.Join(base, "Proj"), filepath.Join(base, "proj")
+	if err := os.Mkdir(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", old, true, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share Proj --write: %d %q", rc, errOut.String())
+	}
+	if err := os.Rename(old, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if rc := shareFolder("p", renamed, false, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share proj: %d %q", rc, errOut.String())
+	}
+	rs := records(t, th)
+	if len(rs) != 1 || !strings.HasSuffix(rs[0].Folder, `\proj`) || rs[0].Write || rs[0].State != share.Final {
+		t.Fatalf("records after the rename: %+v", rs)
+	}
+	if rc := shareFolder("p", renamed, false, true, &out, &errOut); rc != 0 {
+		t.Fatalf("remove proj: %d %q", rc, errOut.String())
+	}
+	if rs := records(t, th); len(rs) != 0 {
+		t.Errorf("records after the removal: %+v", rs)
+	}
+}
+
+// A share of the Windows folder is refused before the service is asked;
+// nothing is recorded.
+func TestShareSystemFolderRefused(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("needs an elevated process: Hold opens the Windows folder only with the backup and restore privileges")
+	}
+	th := shareHost(t)
+	dialHost(t, th)
+	win, err := windows.KnownFolderPath(windows.FOLDERID_Windows, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", win, true, false, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "system folder") {
+		t.Errorf("share --write %s: %d %q", win, rc, errOut.String())
+	}
+	if rs := records(t, th); len(rs) != 0 {
+		t.Errorf("recorded: %+v", rs)
 	}
 }

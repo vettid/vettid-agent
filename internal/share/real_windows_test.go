@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -640,5 +641,83 @@ func TestRealHandleKeptAcrossReadOnly(t *testing.T) {
 		if err := openAs(t, tok, p, windows.FILE_WRITE_DATA, windows.OPEN_EXISTING); err != nil {
 			t.Errorf("runner %d writing after the list set through the kept handle: %v, want it to succeed (the hazard)", i+1, err)
 		}
+	}
+}
+
+// setPrivileged gives path the owner and protected list of the SDDL s,
+// with the backup and restore privileges on, whatever its list allows
+// this process.
+func setPrivileged(t *testing.T, path, s string) {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, _ := sd.Owner()
+	acl, _, _ := sd.DACL()
+	err = withPrivileges(func(windows.Token) error {
+		h, err := ntOpen(0, `\??\`+path, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.SYNCHRONIZE, 0)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, owner, nil, acl, nil)
+	})
+	if err != nil {
+		t.Fatalf("setting %s on %s: %v", s, path, err)
+	}
+}
+
+// A folder whose list gives Administrators, SYSTEM and this process's
+// user only read, owned by another account (LOCAL SERVICE: an owner may
+// always change the list), can't be opened for WRITE_DAC as it is, and is
+// held and shared: Hold opens it with the backup and restore privileges
+// on, as the walk opens what is inside.
+func TestRealHoldWithoutWriteDAC(t *testing.T) {
+	requireRunners(t)
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	me := a.Member.String()
+	setPrivileged(t, dir, "O:LSD:P(A;OICI;FA;;;LS)(A;OICI;FR;;;SY)(A;OICI;FR;;;BA)(A;OICI;FR;;;"+me+")")
+	// This goroutine's thread now runs with every privilege off (a
+	// process may have them on already, as CI's does), so an open made on
+	// it, as Hold's was before it turned them on itself, is refused.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.ImpersonateSelf(windows.SecurityImpersonation); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.RevertToSelf()
+	var tok windows.Token
+	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, true, &tok); err != nil {
+		t.Fatal(err)
+	}
+	err := windows.AdjustTokenPrivileges(tok, true, nil, 0, nil, nil)
+	tok.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := windows.UTF16PtrFromString(dir)
+	if h, err := windows.CreateFile(u, windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err == nil {
+		windows.CloseHandle(h)
+		t.Fatal("the folder opened for WRITE_DAC with every privilege off: the test shows nothing")
+	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("a plain open: %v", err)
+	}
+	// Given back before the temporary folder is removed.
+	t.Cleanup(func() { setPrivileged(t, dir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;"+me+")") })
+	f, err := Hold(dir, nil)
+	if err != nil {
+		t.Fatalf("Hold: %v", err)
+	}
+	defer f.Close()
+	if _, err := f.Apply(a, false); err != nil {
+		t.Errorf("Apply: %v", err)
+	}
+	if s := sddl(t, dir); !strings.Contains(s, testRunner1) {
+		t.Errorf("the runners' entries were not written: %s", s)
 	}
 }

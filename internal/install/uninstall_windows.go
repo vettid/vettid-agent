@@ -64,6 +64,10 @@ type Uninstalled struct {
 	Later []string
 	// Left names what could not be removed, each with why.
 	Left []string
+	// Notes says what was found and left as it is, which does not make the
+	// uninstall fail (a run account gone by its name whose SID still names
+	// an account, with no shared folder left).
+	Notes []string
 }
 
 // ErrUninstallStopped: the uninstall stopped before removing anything,
@@ -277,7 +281,11 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	}
 
 	// From here on, every step is tried, and what fails is named.
-	left := func(what string, err error) { u.Left = append(u.Left, fmt.Sprintf("%s (%v)", what, err)) }
+	// err's text may name files inside the state folder, which the
+	// service's account chose: shown escaped.
+	left := func(what string, err error) {
+		u.Left = append(u.Left, fmt.Sprintf("%s (%s)", what, displayText(err.Error())))
+	}
 	done := func(what string) { u.Removed = append(u.Removed, what) }
 
 	// 4. The state folder, looked up again (forget's own start may have
@@ -362,6 +370,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	accountLeft := runnerLeft
 	for slot := 1; slot <= runner.Slots; slot++ {
 		g := &slots[slot-1]
+		g.Name, _ = runner.Name(n, slot)
 		switch sid := shares.SIDs[slot]; {
 		case deleted[slot]:
 			g.Gone = true
@@ -374,7 +383,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			case err != nil:
 				g.Note = fmt.Sprintf("could not be looked up (%v)", err)
 			case there:
-				g.Note = "now names another account"
+				g.Note, g.Named = "now names another account", true
 			default:
 				g.Gone = true
 			}
@@ -399,7 +408,10 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	reportShares(u, shares, slots, stateKept || listKept)
 	finishSharesLeft(u, progDir, shares, !accountLeft)
 	for _, p := range sharesAsideThere(progDir) {
-		left(p, errors.New("a list of shared folders an earlier uninstall could not read, moved aside and never read again; an administrator looks at it and deletes it. Until then the program folder stays, and an install of this pairing's name is refused"))
+		if strings.EqualFold(p, shares.SetAside) {
+			continue // named above, as moved aside now
+		}
+		left(p, errors.New("a list of shared folders an earlier uninstall could not read, moved aside and never read again; "+asideAdvice))
 	}
 
 	// kept: what the service needs to start again, for a later
@@ -465,7 +477,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err := removeIfThere(agentDir); err != nil && !inUse(err) {
 		left("the folder "+agentDir, err)
 	}
-	removeProgramFolder(n, u, accountLeft)
+	// The record of the run accounts' SIDs is kept for a share's entries
+	// left, or for an account left by its name. An account gone by its
+	// name whose SID names another account, or can't be looked up, keeps
+	// nothing when no share is left: there is nothing for a later
+	// uninstall to do with it, and a record kept would fail every
+	// uninstall and refuse an install of the name.
+	sharesOpen := len(shares.Left) > 0 || shares.Unread != ""
+	removeProgramFolder(n, u, runnerLeft || (accountLeft && sharesOpen))
 	// After the program folder: a shortcut left does not keep the
 	// upgrade's hold.
 	uninstallShortcuts(n, u)

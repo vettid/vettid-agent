@@ -46,6 +46,11 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 		out.exit(1)
 		return
 	}
+	if req.ID != "" && !share.ValidID(req.ID) {
+		fmt.Fprintln(out, "The share request could not be read.")
+		out.exit(1)
+		return
+	}
 	if err := share.CheckFolder(req.Folder, h.ShareOwn); err != nil {
 		fmt.Fprintf(out, "%s can't be shared: %v\n", req.Folder, err)
 		out.exit(1)
@@ -63,6 +68,11 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 	// ends (chosen; not in the spec).
 	if h.ShareHoldRuns != nil {
 		release, err := h.ShareHoldRuns()
+		// The hold may have waited for the slots' lock past the request's
+		// deadline: set again from now, so that its refusal reaches the
+		// client, and a share is not recorded only for its plan to fail
+		// to go out.
+		deadline(requestWait)
 		if err != nil {
 			fmt.Fprintln(out, shareBusyText(err))
 			out.exit(1)
@@ -70,7 +80,7 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 		}
 		defer release()
 	}
-	prior, err := share.Begin(h.Dir, req.Folder, req.Write, req.Remove)
+	prior, err := share.BeginAs(h.Dir, req.Folder, req.ID, req.Write, req.Remove)
 	if err != nil {
 		fmt.Fprintf(out, "The share can't be recorded, so nothing was changed: %v\n", err)
 		out.exit(1)
@@ -94,7 +104,11 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 	}
 	if err := share.Finish(h.Dir, req.Folder, req.Write, req.Remove); err != nil {
 		h.Log.Warn("a share's record could not be made final", "remove", req.Remove)
-		fmt.Fprintf(out, "The access list was written, but the share's record can't be made final, so runs can't start in the folder until share is run again: %v\n", err)
+		if req.Remove {
+			fmt.Fprintf(out, "The entries were removed, but the share's record still says it is being removed, so status lists it until share --remove is run again: %v\n", err)
+		} else {
+			fmt.Fprintf(out, "The access list was written, but the share's record can't be made final, so runs can't start in the folder until share is run again: %v\n", err)
+		}
 		out.exit(1)
 		return
 	}
@@ -150,13 +164,16 @@ func (h *serviceHost) shareLines() []string {
 	}
 	rs, err := share.Load(h.Dir)
 	if err != nil {
-		return []string{fmt.Sprintf("Shared folders: their record can't be read (%v), so runs start in no shared folder.", err)}
+		return []string{fmt.Sprintf("Shared folders: their record can't be read (%s), so runs start in no shared folder.", share.Display(err.Error()))}
 	}
 	if len(rs) == 0 {
 		return []string{"Shared folders: none."}
 	}
 	lines := []string{"Shared folders:"}
 	for _, r := range rs {
+		// A folder's name is shown escaped (share.Display): status runs
+		// on an administrator's console.
+		r.Folder = share.Display(r.Folder)
 		mode := "read-only"
 		if r.Write {
 			mode = "with write"

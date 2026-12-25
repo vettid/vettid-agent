@@ -63,3 +63,50 @@ func followedPath(path string) (string, error) {
 	}
 	return s, nil
 }
+
+// SystemError: the folder is, holds or is inside one of Windows' own
+// folders, which share does not change (chosen; not in the spec).
+type SystemError struct{ Folder string }
+
+func (e *SystemError) Error() string {
+	return fmt.Sprintf("it is, holds or is inside the system folder %s, which share does not change", e.Folder)
+}
+
+// CheckSystem refuses a share of final (a held folder's final path) that
+// is the Windows folder or either Program Files folder, or is inside or
+// above one, or is ProgramData or the folder that holds the users'
+// profiles itself, or above one; a member's own folders inside the
+// profiles' folder pass. With the backup and restore privileges, Hold
+// opens such folders; a removal of one that has a record still goes
+// through (it is not checked).
+func CheckSystem(final string) error {
+	type kf struct {
+		id     *windows.KNOWNFOLDERID
+		inside bool // a folder inside it is refused too
+	}
+	for _, k := range []kf{
+		{windows.FOLDERID_Windows, true},
+		{windows.FOLDERID_ProgramFiles, true},
+		{windows.FOLDERID_ProgramFilesX86, true},
+		{windows.FOLDERID_ProgramData, false},
+		{windows.FOLDERID_UserProfiles, false},
+	} {
+		p, err := windows.KnownFolderPath(k.id, 0)
+		if err != nil {
+			if k.id == windows.FOLDERID_ProgramFilesX86 {
+				continue // none on a 32-bit system
+			}
+			return fmt.Errorf("the system's folders can't be read: %w", err)
+		}
+		paths := []string{p}
+		if f, err := followedPath(p); err == nil && !strings.EqualFold(f, p) {
+			paths = append(paths, f)
+		}
+		for _, d := range paths {
+			if within(d, final) || (k.inside && within(final, d)) {
+				return &SystemError{Folder: d}
+			}
+		}
+	}
+	return nil
+}

@@ -205,7 +205,8 @@ jobs:
       # whatever lists the runner gave them, and the runner can change
       # neither them nor their lists; write inherited from above is denied;
       # a junction inside is not entered, and a runner-owned hard link stops
-      # every mode. Throwaway accounts, only in this step, which fails unless
+      # every mode; a folder that gives Administrators no WRITE_DAC is held
+      # and shared. Throwaway accounts, only in this step, which fails unless
       # each test passed (not skipped).
       - name: shared folder tests, verbose, with runner accounts
         if: runner.os == 'Windows'
@@ -215,7 +216,7 @@ jobs:
         run: |
           set -o pipefail
           go test -count=1 -v -run "TestReal" ./internal/share | tee "$RUNNER_TEMP/share.txt"
-          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused TestRealHandleKeptAcrossReadOnly; do
+          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused TestRealHandleKeptAcrossReadOnly TestRealHoldWithoutWriteDAC; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/share.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The installer's member checks (AGENT-PLAN A5.5): a throwaway standard

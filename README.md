@@ -342,12 +342,17 @@ run accounts write. `--remove` takes the share away:
 
 A link, a junction, a network folder, a drive's root and the connector's
 own folders can't be shared, nor can a folder inside a shared folder or
-holding one. Links inside the folder are not followed; another special
+holding one. Nor can Windows' own folders: the Windows folder and the
+Program Files folders, with anything inside or above them, and
+ProgramData and the Users folder themselves or anything above them (a
+user's own folders under Users can be shared). Links inside the folder are not followed; another special
 folder inside (a cloud folder, say) stops `share`, which then says to
 move it out. A
 file inside with a second name (a hard link) may have that name outside
-the folder: with `--write`, `share` names the ones you own, since runs
-can change them there too; one a run account owns stops `share`, which
+the folder: in every mode `share` names the ones you own, since it
+changes them under that name too (with `--write` runs can change them
+there, read-only they can read them there, and `--remove` takes the
+run accounts' entries off there too); one a run account owns stops `share`, which
 then says to delete it, and one anyone else owns stops it and says to
 move it out. Name the folder by its real path. `share` is refused while
 a run of the pairing that has started is live (wait for it to end, or
@@ -369,7 +374,8 @@ program folder (Administrators and SYSTEM only), and running uninstall
 again finishes them; when that list can't be written or read, the state
 folder is kept instead, as the record of the shares. A `shares.left`
 that is not of its form, or that others could change, is moved aside to
-`shares.left.unread` and never read: uninstall names it each time, and
+`shares.left.unread` (or, when that is taken, `shares.left.unread.2` to
+`.9`) and never read: uninstall names it each time, and
 an administrator looks at it and deletes it, since the program folder,
 and so a new install of the pairing's name, waits for that. Uninstall
 waits for no `share`: if one is running, it stops and changes nothing.

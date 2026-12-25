@@ -7,11 +7,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/share"
 )
 
 // sharesLeftName is the file in the pairing's program folder that lists
@@ -72,8 +72,10 @@ func readSharesLeft(dir string) (*sharesLeft, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Backup semantics so that a folder by its name opens too, and is
+	// found to be one below: never a passing error.
 	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 		return nil, nil
 	}
@@ -222,11 +224,12 @@ func asideLeft(dir string) []string {
 	return out
 }
 
-// withoutFolder is folders less folder (compared without regard to case).
+// withoutFolder is folders less folder (share.SameFolder: case kept, the
+// drive letter aside).
 func withoutFolder(folders []string, folder string) []string {
 	out := []string{}
 	for _, d := range folders {
-		if !strings.EqualFold(d, folder) {
+		if !share.SameFolder(d, folder) {
 			out = append(out, d)
 		}
 	}

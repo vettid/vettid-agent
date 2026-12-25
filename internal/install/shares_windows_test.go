@@ -683,19 +683,41 @@ func TestFinishSharesLeftKeeps(t *testing.T) {
 // folder's name is shown with its control and bidirectional characters
 // as codes.
 func TestUninstallTexts(t *testing.T) {
-	for _, c := range []struct{ in, want string }{
-		{"x: move it out of the folder, then run the command again", "x: move it out of the folder"},
-		{"y; delete it from the folder, then run share again", "y; delete it from the folder"},
-		{"z: names in it keep changing (renamed or removed while share went through it); run the command again once nothing is changing it", "z: names in it keep changing (renamed or removed while share went through it)"},
-		{share.ErrLink.Error(), "it is a link or another reparse point (a junction, a symbolic link, a mount point or a cloud folder); uninstall does not go through it"},
-		{"a: folders nested deeper than 64; make the folder shallower, or share a folder further down", "a: folders nested deeper than 64; uninstall does not go deeper"},
+	// share's own errors, as its walk and Hold make them.
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{&share.RunnerOwnedError{Folder: "x"}, "x is owned by one of this pairing's run accounts, so a run could change its access whatever share writes; make yourself its owner, or replace the folder with one you make"},
+		{&share.LinkedOwnedError{Path: "y"}, "y is owned by a run account and has more than one name (a hard link), so it is not changed; delete it from the folder"},
+		{&share.LinkedError{Path: "y", Owner: "o"}, "y has more than one name (a hard link) and is owned by o, not the member, so it is not changed; move it out of the folder"},
+		{&share.OtherMemberError{Folder: "w"}, "w is shared with another member's pairing; remove that share first (share --remove for this pairing clears this unfinished one)"},
+		{fmt.Errorf("z: %w", share.ErrChanging), "z: names in it keep changing (renamed or removed while share went through it)"},
+		{share.ErrLink, "it is a link or another reparse point (a junction, a symbolic link, a mount point or a cloud folder); uninstall does not go through it"},
+		{fmt.Errorf("a: %w", share.ErrTooDeep), "a: folders nested deeper than 512; uninstall does not go deeper"},
+		{share.ErrTooManyEntries, "more than 1000000 entries inside"},
+		{&share.PathError{Asked: `C:\a`, Final: `D:\b`}, `its real path is now D:\b, not the one recorded (a folder above it is a link, or a drive letter is substituted); uninstall does not go through it`},
+		{share.ErrDriveRoot, "it is now a drive's root; uninstall does not change it"},
 	} {
-		if got := uninstallWhy(errors.New(c.in)); got != c.want {
-			t.Errorf("why %q: %q, want %q", c.in, got, c.want)
+		if got := uninstallWhy(c.err); got != c.want {
+			t.Errorf("why %q: %q, want %q", c.err, got, c.want)
 		}
 	}
-	if got := uninstallWhy(errors.New("more than 100 entries inside; share a folder further down, or move some out")); strings.Contains(got, "share a folder") {
-		t.Errorf("why: %q", got)
+	// Whatever the error, no advice to share again or to run share again
+	// is left.
+	for _, e := range []error{share.ErrTooManyEntries, share.ErrTooDeep, share.ErrChanging, share.ErrLink, share.ErrDriveRoot, &share.PathError{Final: "x"},
+		&share.LinkedOwnedError{}, &share.LinkedError{}, &share.RunnerOwnedError{}, &share.OtherMemberError{}} {
+		if got := uninstallWhy(e); strings.Contains(got, "share it") || strings.Contains(got, "share a folder") || strings.Contains(got, "run share") ||
+			strings.Contains(got, "run the command") || strings.Contains(got, "run this command") || strings.Contains(got, "instead") {
+			t.Errorf("why %q: %q", e, got)
+		}
+	}
+	long := strings.Repeat(`C:\a\`, 300) + ": the cause at the end"
+	if got := []rune(displayText(long)); len(got) != maxDisplay || !strings.HasPrefix(string(got), `C:\a\`) || !strings.HasSuffix(string(got), "the cause at the end") || !strings.Contains(string(got), "…") {
+		t.Errorf("cut: %d %q", len(got), string(got))
+	}
+	if got := displayText("short"); got != "short" {
+		t.Errorf("short: %q", got)
 	}
 	if got := displayPath("C:\\a\u202eb\x07c\u2028d é"); got != `C:\a\u{202e}b\u{7}c\u{2028}d é` {
 		t.Errorf("display: %q", got)
@@ -805,9 +827,10 @@ func TestUninstallSharesSIDStillThere(t *testing.T) {
 		there bool
 		err   error
 		want  string
+		out   string
 	}{
-		{"names another", true, nil, "now names another account"},
-		{"not looked up", false, errors.New("the lookup failed"), "could not be looked up"},
+		{"names another", true, nil, "now names another account", "an administrator renames it back to vtdr-"},
+		{"not looked up", false, errors.New("the lookup failed"), "could not be looked up", "Once the SID S-1-5-21-1-2-3-2002 of slot 2's run account can be looked up, run uninstall again."},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeUninstall(t)
@@ -824,8 +847,10 @@ func TestUninstallSharesSIDStillThere(t *testing.T) {
 			if !strings.Contains(l, "slot 2 is gone, but its SID "+gone.String()+" "+c.want) || strings.Contains(l, "slot 2 ("+gone.String()+") is deleted") {
 				t.Errorf("left: %q", l)
 			}
-			if !strings.Contains(l, "Run uninstall again") {
-				t.Errorf("no rerun offered: %q", l)
+			// The way out is said for the slot; a plain rerun, which
+			// would fail the same way, is not offered.
+			if !strings.Contains(l, c.out) || strings.Contains(l, "Run uninstall again") {
+				t.Errorf("the way out: %q", l)
 			}
 			if _, err := os.Lstat(f.state()); err != nil {
 				t.Errorf("the state folder: %v, want it kept", err)
@@ -895,5 +920,202 @@ func TestUninstallSharesSameSIDs(t *testing.T) {
 	u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	if f.leftWrites != 0 || !strings.Contains(leftWith(u, ds[0]), "not three different SIDs") {
 		t.Errorf("%d writes, left %v", f.leftWrites, u.Left)
+	}
+}
+
+// slotGoneBefore makes slot 2's run account gone by its name, with its
+// SID, recorded (record) or not, naming another account (there) or not
+// looked up.
+func slotGoneBefore(t *testing.T, f *fakeUninstall, record, there bool) *windows.SID {
+	t.Helper()
+	gone := f.sids[2]
+	saved := recordRead
+	t.Cleanup(func() { recordRead = saved })
+	rec := map[int]*windows.SID{1: f.sids[1]}
+	if record {
+		rec[2] = gone
+	}
+	recordRead = func(string) (map[int]*windows.SID, error) { return rec, nil }
+	delete(f.sids, 2)
+	f.sidsThere = map[string]bool{gone.String(): there}
+	if !there {
+		f.sidThereErr = errors.New("the lookup failed")
+	}
+	return gone
+}
+
+// A run account gone by its name whose SID still names an account, or
+// can't be looked up, keeps nothing when there is no share: uninstall
+// succeeds, the record of the SIDs goes, and so does the program folder,
+// so the name can be installed again; a rerun finds nothing to do.
+func TestUninstallGoneAccountNoShares(t *testing.T) {
+	for _, there := range []bool{true, false} {
+		t.Run(fmt.Sprint("there=", there), func(t *testing.T) {
+			f := newFakeUninstall(t)
+			gone := slotGoneBefore(t, f, true, there)
+			rec := filepath.Join(f.pf, "VettID", "work", sidRecordName)
+			if err := os.WriteFile(rec, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+			if err != nil || len(u.Left) > 0 {
+				t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+			}
+			// One line with the SID, said, not left.
+			if len(u.Notes) != 1 || !strings.Contains(u.Notes[0], gone.String()) || !strings.Contains(u.Notes[0], "did not delete") {
+				t.Errorf("notes: %q", u.Notes)
+			}
+			if _, err := os.Lstat(rec); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s: %v, want it gone", sidRecordName, err)
+			}
+			if f.programThere() {
+				t.Error("the program folder is still there")
+			}
+			if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || len(u.Left) > 0 {
+				t.Errorf("rerun: %v, left %q", err, u.Left)
+			}
+		})
+	}
+}
+
+// With only an earlier uninstall's list (no record of the shares, no
+// record of the SIDs), a run account gone by its name whose SID, as the
+// list names it, still names an account or can't be looked up: the
+// list is kept, its folder named with the slot, the SID and the way
+// out, and a rerun keeps it again.
+func TestUninstallGoneAccountListOnly(t *testing.T) {
+	for _, there := range []bool{true, false} {
+		t.Run(fmt.Sprint("there=", there), func(t *testing.T) {
+			f := newFakeUninstall(t)
+			d := filepath.Join(t.TempDir(), "a")
+			f.left = &sharesLeft{Runners: []string{f.sids[1].String(), f.sids[2].String()}, Member: "S-1-5-21-1-2-3-1001", Folders: []string{d}}
+			gone := slotGoneBefore(t, f, false, there)
+			for run := 1; run <= 2; run++ {
+				u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+				if err == nil {
+					t.Fatalf("run %d: no error, left %q", run, u.Left)
+				}
+				if f.left == nil || !slices.Contains(f.left.Folders, d) {
+					t.Fatalf("run %d: the list is %+v, want it kept with %s", run, f.left, d)
+				}
+				l := leftWith(u, d)
+				if !strings.Contains(l, "slot 2 is gone, but its SID "+gone.String()) || strings.Contains(l, "Run uninstall again") {
+					t.Errorf("run %d: %q", run, l)
+				}
+				if leftWith(u, sharesLeftName) == "" {
+					t.Errorf("run %d: the list is not named as kept: %q", run, u.Left)
+				}
+			}
+		})
+	}
+}
+
+// A folder by the list's name is a bad list, never a passing error, and
+// is moved aside as one.
+func TestSharesLeftIsFolder(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, sharesLeftName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := readSharesLeft(dir); !errors.Is(err, errBadList) {
+		t.Fatalf("a folder: %+v %v, want errBadList", l, err)
+	}
+	if aside, err := asideSharesLeft(dir); err != nil || aside != filepath.Join(dir, asideSharesLeftName) {
+		t.Errorf("moved aside: %q %v", aside, err)
+	}
+}
+
+// A bad list that can't be moved aside, with no folder known: the reason
+// is said.
+func TestUninstallSharesNotAsideSaid(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.left = &sharesLeft{}
+	f.leftReadErr = fmt.Errorf("x: %w", errBadList)
+	f.asideErr = errors.New("the move was refused")
+	u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if l := leftWith(u, "could not be moved aside"); !strings.Contains(l, "the move was refused") {
+		t.Errorf("left: %q", u.Left)
+	}
+}
+
+// A rewrite of the list that fails, then a later one that goes: the list
+// names only what is left, and is not said to be stale.
+func TestUninstallSharesListStaleThenGood(t *testing.T) {
+	f := newFakeUninstall(t)
+	ds := withShares(t, f, "a", "b")
+	undo := shareUndo
+	shareUndo = func(folder string, a share.Accounts, own []string, until time.Time) (bool, error) {
+		// The write after a fails, the one after b goes.
+		if folder == ds[0] {
+			f.leftWriteErr = errors.New("disk full")
+		} else {
+			f.leftWriteErr = nil
+		}
+		return undo(folder, a, own, until)
+	}
+	u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if l := leftWith(u, "could not be rewritten"); l != "" {
+		t.Errorf("left: %q", l)
+	}
+}
+
+// A list moved aside by this uninstall is named once, with what to do.
+func TestUninstallSharesAsideNamedOnce(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.left = &sharesLeft{}
+	f.leftReadErr = fmt.Errorf("x: %w", errBadList)
+	f.asideThere = []string{filepath.Join(f.pf, "VettID", "work", asideSharesLeftName)}
+	u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	n := 0
+	for _, l := range u.Left {
+		if strings.Contains(l, asideSharesLeftName) {
+			n++
+			if !strings.Contains(l, "install of this pairing's name is refused") {
+				t.Errorf("left: %q", l)
+			}
+		}
+	}
+	if !f.aside || n != 1 {
+		t.Errorf("moved aside %v, named %d times: %q", f.aside, n, u.Left)
+	}
+}
+
+// The state folder's errors, which may name files the service's account
+// chose, are shown escaped.
+func TestUninstallStateErrorEscaped(t *testing.T) {
+	f := newFakeUninstall(t)
+	if err := os.Mkdir(f.state(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.stateErr = errors.New("cannot remove a\u202eb\x1b[2Jc")
+	u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	l := leftWith(u, "the state folder")
+	if !strings.Contains(l, `a\u{202e}b\u{1b}[2Jc`) || strings.ContainsAny(l, "\u202e\x1b") {
+		t.Errorf("left: %q", l)
+	}
+}
+
+// The slot's lookup note is shown escaped.
+func TestUninstallSlotNoteEscaped(t *testing.T) {
+	f := newFakeUninstall(t)
+	ds := withShares(t, f, "a")
+	slotGoneBefore(t, f, true, false)
+	f.sidThereErr = errors.New("lookup a\u202eb failed")
+	u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	l := leftWith(u, ds[0])
+	if !strings.Contains(l, `could not be looked up (lookup a\u{202e}b failed)`) || strings.Contains(l, "\u202e") {
+		t.Errorf("left: %q", l)
+	}
+}
+
+// Two records whose folders differ only in case (in a folder that keeps
+// case) are two folders: uninstall removes the entries of both.
+func TestUninstallSharesCaseKept(t *testing.T) {
+	f := newFakeUninstall(t)
+	withShares(t, f, "proj", "PROJ")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	steps := strings.Join(f.log, " ")
+	if err != nil || !strings.Contains(steps, "unshare proj") || !strings.Contains(steps, "unshare PROJ") {
+		t.Errorf("Uninstall: %v, steps %s, left %q", err, steps, u.Left)
 	}
 }

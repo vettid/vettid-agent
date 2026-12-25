@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -268,5 +270,87 @@ func TestHostShareHoldsRuns(t *testing.T) {
 			c.Close()
 		}
 		released(end)
+	}
+}
+
+// A hold of the runs that waits past the request's deadline (for the
+// slots' lock) doesn't leave the share recorded with no plan sent: the
+// deadline is set again once runs are held.
+func TestHostShareSlowHold(t *testing.T) {
+	old := requestWait
+	requestWait = 200 * time.Millisecond
+	t.Cleanup(func() { requestWait = old })
+	th := shareHost(t)
+	th.h.ShareHoldRuns = func() (func(), error) {
+		time.Sleep(3 * requestWait)
+		return func() {}, nil
+	}
+	c, p, text, _ := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})
+	if p == nil {
+		t.Fatalf("no plan after a slow hold: %q", text)
+	}
+	if out, code := endShare(t, c, true); code != 0 {
+		t.Errorf("applied: %d %q", code, out)
+	}
+	if rs := records(t, th); len(rs) != 1 || rs[0].State != share.Final {
+		t.Errorf("records: %+v", rs)
+	}
+}
+
+// status shows a folder's name escaped: one with a bidirectional
+// override, chosen by whoever named it, reaches the console as codes.
+func TestHostShareLinesEscaped(t *testing.T) {
+	th := shareHost(t)
+	folder := `C:\Projects\a` + "\u202e" + `txt`
+	if err := os.MkdirAll(th.h.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := share.Begin(th.h.Dir, folder, false, false); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join(th.h.shareLines(), "\n")
+	if strings.ContainsRune(lines, '\u202e') || !strings.Contains(lines, `\u{202e}`) {
+		t.Errorf("status: %q", lines)
+	}
+}
+
+// A refusal of the hold that comes past the request's deadline still
+// reaches the client.
+func TestHostShareSlowHoldRefused(t *testing.T) {
+	old := requestWait
+	requestWait = 200 * time.Millisecond
+	t.Cleanup(func() { requestWait = old })
+	th := shareHost(t)
+	th.h.ShareHoldRuns = func() (func(), error) {
+		time.Sleep(3 * requestWait)
+		return nil, &runBusyError{live: true}
+	}
+	_, p, text, code := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})
+	if p != nil || code != 1 || !strings.Contains(text, "A run of this pairing is live") {
+		t.Errorf("slow refusal: plan %v, %d %q", p, code, text)
+	}
+}
+
+// A record that can't be made final after the list was written says
+// which command to run again: share for a share, share --remove for a
+// removal.
+func TestHostShareFinishFailedText(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		th := shareHost(t)
+		c, p, _, _ := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`, Remove: remove})
+		if p == nil {
+			t.Fatalf("remove=%v: no plan", remove)
+		}
+		if err := os.WriteFile(filepath.Join(th.h.Dir, share.FileName), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		text, code := endShare(t, c, true)
+		want := "until share is run again"
+		if remove {
+			want = "until share --remove is run again"
+		}
+		if code != 1 || !strings.Contains(text, want) {
+			t.Errorf("remove=%v: %d %q", remove, code, text)
+		}
 	}
 }

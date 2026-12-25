@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 
@@ -60,8 +58,10 @@ type sharesUndone struct {
 	// through again, changing nothing there.
 	ListStale string
 	// SetAside: an earlier list that could not be read, moved aside to
-	// this path, untouched, for an administrator to look at.
+	// this path, untouched, for an administrator to look at. NotAside:
+	// why such a list could not be moved aside (it stays as it is).
 	SetAside string
+	NotAside string
 	// NoEntries are folders of a final share done whose own list held no
 	// entry for a run account: perhaps not the folder that was shared
 	// (moved, and another put at its path).
@@ -107,6 +107,15 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 	// not read for another reason, so it stays and nothing is removed.
 	priorBad := errors.Is(err, errBadList)
 	priorErr := err != nil && !priorBad
+	if prior != nil {
+		// A slot with no SID yet takes the list's, before any return: the
+		// report, and what is kept for its account, go by it.
+		for slot := 1; slot <= runner.Slots; slot++ {
+			if out.SIDs[slot] == nil {
+				out.SIDs[slot], _ = windows.StringToSid(prior.Runners[slot-1])
+			}
+		}
+	}
 	if err != nil {
 		unread = append(unread, "the list of shares an earlier uninstall left: "+err.Error())
 	}
@@ -121,9 +130,11 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 	}
 	out.Unread = strings.Join(unread, "; ")
 	var folders []string
+	// Folders are told apart as the record tells them: with case kept,
+	// the drive letter aside (share.SameFolder).
 	add := func(d string) {
 		for _, f := range folders {
-			if strings.EqualFold(f, d) {
+			if share.SameFolder(f, d) {
 				return
 			}
 		}
@@ -134,10 +145,12 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 			add(d)
 		}
 	}
-	final := map[string]bool{}
+	final := func(d string) bool {
+		i := share.Find(rs, d)
+		return i >= 0 && rs[i].State == share.Final
+	}
 	for _, r := range rs {
 		add(r.Folder)
-		final[strings.ToLower(r.Folder)] = r.State == share.Final
 	}
 	if priorErr {
 		// It may name folders the record doesn't: nothing is removed
@@ -153,6 +166,7 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 		// written. If it can't be, nothing is removed, and it stays.
 		aside, err := sharesLeftAside(progDir)
 		if err != nil {
+			out.NotAside = err.Error()
 			out.Keep = out.Keep || len(folders) > 0
 			for _, d := range folders {
 				out.Left = append(out.Left, shareLeft{Folder: d, Why: fmt.Sprintf("the list of shares an earlier uninstall left can't be read, nor moved aside (%v), so it is kept as it is and no share's entries were removed", err)})
@@ -254,7 +268,7 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 		out.Removed = append(out.Removed, d)
 		// Not said after an earlier uninstall's list: that one may have
 		// cleared the folder already.
-		if !had && prior == nil && final[strings.ToLower(d)] {
+		if !had && prior == nil && final(d) {
 			out.NoEntries = append(out.NoEntries, d)
 		}
 		list.Folders = withoutFolder(list.Folders, d)
@@ -262,6 +276,8 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 			out.ListStale = err.Error()
 			continue
 		}
+		// A good write names only what is left: no longer stale.
+		out.ListStale = ""
 		// A list written with no folder is removed.
 		out.Listed = len(list.Folders) > 0
 	}
@@ -272,6 +288,13 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 // it again, or to share another folder, is left out (reportShares says
 // whether a rerun helps).
 func uninstallWhy(err error) string {
+	var pe *share.PathError
+	switch {
+	case errors.As(err, &pe):
+		return fmt.Sprintf("its real path is now %s, not the one recorded (a folder above it is a link, or a drive letter is substituted); uninstall does not go through it", pe.Final)
+	case errors.Is(err, share.ErrDriveRoot):
+		return "it is now a drive's root; uninstall does not change it"
+	}
 	return strings.NewReplacer(
 		", then run share again", "",
 		", then run the command again", "",
@@ -413,7 +436,7 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 		u.Left = append(u.Left, fmt.Sprintf("the shared folder %s held no entry for the run accounts: it may not be the folder that was shared (moved away, say, and another put at its path), or an earlier uninstall already removed them; the one shared, wherever it is now, may still hold its entries", displayPath(f)))
 	}
 	var each []string
-	left := false
+	left, other := false, false
 	for i, g := range slots {
 		slot := i + 1
 		sid := "its SID not known"
@@ -423,20 +446,42 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 		switch {
 		case g.Note != "":
 			left = true
-			each = append(each, fmt.Sprintf("The run account of slot %d is gone, but its SID %s %s, so its entries may give that account access.", slot, sid, g.Note))
+			each = append(each, fmt.Sprintf("The run account of slot %d is gone, but its SID %s %s, so its entries may give that account access.", slot, sid, displayText(g.Note)))
+			if g.Named {
+				each = append(each, fmt.Sprintf("That account is likely slot %d's run account under another name: an administrator renames it back to %s, or deletes it, then runs uninstall again.", slot, g.Name))
+			} else {
+				each = append(each, fmt.Sprintf("Once the SID %s of slot %d's run account can be looked up, run uninstall again.", sid, slot))
+			}
 		case g.Gone && s.SIDs[slot] == nil:
 			each = append(each, fmt.Sprintf("The run account of slot %d is deleted; its SID is not known, so whether its entries give an account access can't be told.", slot))
 		case g.Gone:
 			each = append(each, fmt.Sprintf("The run account of slot %d (%s) is deleted, so its entries give nobody access.", slot, sid))
 		default:
-			left = true
+			left, other = true, true
 			each = append(each, fmt.Sprintf("The run account of slot %d (%s) was not deleted, so its entries still give it access.", slot, sid))
+		}
+	}
+	if len(s.Left) == 0 && s.Unread == "" {
+		// No shared folder is left, so no entry of theirs: an account
+		// that may be a run account under another name is said once.
+		for i, g := range slots {
+			slot := i + 1
+			if g.Note == "" {
+				continue
+			}
+			sid := "its SID not known"
+			if v := s.SIDs[slot]; v != nil {
+				sid = v.String()
+			}
+			u.Notes = append(u.Notes, fmt.Sprintf("The run account of slot %d is gone by its name, but its SID %s %s; this uninstall did not delete that account.", slot, sid, displayText(g.Note)))
 		}
 	}
 	tail := strings.Join(each, " ") + " The member's own entry, and on a read-only share an OWNER RIGHTS entry, may be left too, and files the run accounts owned."
 	switch {
-	case left && kept:
+	case other && kept:
 		tail += " Run uninstall again to remove them."
+	case left && kept:
+		// Each account gone by its name has its own way out above.
 	case left:
 		tail += " Nothing records them now: take them off by hand, in the folder's Properties, Security."
 	}
@@ -449,8 +494,12 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 	if s.ListStale != "" {
 		u.Left = append(u.Left, fmt.Sprintf("the list of shares left could not be rewritten after a removal (%s): it may name a folder already done, which a later uninstall goes through again, changing nothing there", displayText(s.ListStale)))
 	}
+	if s.NotAside != "" && len(s.Left) == 0 {
+		// With a folder known, each folder left says it.
+		u.Left = append(u.Left, fmt.Sprintf("the list of shares an earlier uninstall left, which can't be read, could not be moved aside (%s): it is kept as it is, and the folders it names may still hold entries", displayText(s.NotAside)))
+	}
 	if s.SetAside != "" {
-		u.Left = append(u.Left, fmt.Sprintf("%s (a list of shares an earlier uninstall left, which could not be read: moved aside, untouched; the folders it names may still hold entries)", displayPath(s.SetAside)))
+		u.Left = append(u.Left, fmt.Sprintf("%s (a list of shares an earlier uninstall left, which could not be read: moved aside, untouched; the folders it names may still hold entries. %s)", displayPath(s.SetAside), asideAdvice))
 	}
 }
 
@@ -460,34 +509,32 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 type slotGone struct {
 	Gone bool
 	Note string
+	// Named: the note is that the SID names another account. Name is
+	// the run account's name.
+	Named bool
+	Name  string
 }
+
+// asideAdvice is what is said of a list of shares left moved aside.
+const asideAdvice = "an administrator looks at it and deletes it. Until then the program folder stays, and an install of this pairing's name is refused"
 
 // maxDisplay bounds a reason as it is shown, in characters (chosen; not
 // in the spec).
 const maxDisplay = 600
 
 // displayText is a reason as display text: as displayPath shows it, and
-// cut at maxDisplay characters.
+// cut to maxDisplay characters in the middle, so that both a long path
+// at its start and the cause at its end are kept.
 func displayText(s string) string {
 	d := []rune(displayPath(s))
 	if len(d) <= maxDisplay {
 		return string(d)
 	}
-	return string(d[:maxDisplay]) + "…"
+	head := (maxDisplay - 1) / 2
+	tail := maxDisplay - 1 - head
+	return string(d[:head]) + "…" + string(d[len(d)-tail:])
 }
 
-// displayPath is p as display text: a control, format (Cf, which holds
-// the bidirectional marks), line or paragraph separator character is
-// shown as its code (\u{...}), so a folder's name can't change how the
-// rest of the text reads.
-func displayPath(p string) string {
-	var b strings.Builder
-	for _, c := range p {
-		if unicode.IsControl(c) || unicode.In(c, unicode.Cf, unicode.Zl, unicode.Zp) || c == utf8.RuneError {
-			fmt.Fprintf(&b, "\\u{%x}", c)
-			continue
-		}
-		b.WriteRune(c)
-	}
-	return b.String()
-}
+// displayPath is p as display text (share.Display), so a folder's name
+// can't change how the rest of the text reads.
+func displayPath(p string) string { return share.Display(p) }
