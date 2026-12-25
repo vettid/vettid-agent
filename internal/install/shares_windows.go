@@ -107,6 +107,15 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 	// not read for another reason, so it stays and nothing is removed.
 	priorBad := errors.Is(err, errBadList)
 	priorErr := err != nil && !priorBad
+	if prior != nil {
+		// A slot with no SID yet takes the list's, before any return: the
+		// report, and what is kept for its account, go by it.
+		for slot := 1; slot <= runner.Slots; slot++ {
+			if out.SIDs[slot] == nil {
+				out.SIDs[slot], _ = windows.StringToSid(prior.Runners[slot-1])
+			}
+		}
+	}
 	if err != nil {
 		unread = append(unread, "the list of shares an earlier uninstall left: "+err.Error())
 	}
@@ -413,7 +422,7 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 		u.Left = append(u.Left, fmt.Sprintf("the shared folder %s held no entry for the run accounts: it may not be the folder that was shared (moved away, say, and another put at its path), or an earlier uninstall already removed them; the one shared, wherever it is now, may still hold its entries", displayPath(f)))
 	}
 	var each []string
-	left := false
+	left, other := false, false
 	for i, g := range slots {
 		slot := i + 1
 		sid := "its SID not known"
@@ -423,20 +432,27 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 		switch {
 		case g.Note != "":
 			left = true
-			each = append(each, fmt.Sprintf("The run account of slot %d is gone, but its SID %s %s, so its entries may give that account access.", slot, sid, g.Note))
+			each = append(each, fmt.Sprintf("The run account of slot %d is gone, but its SID %s %s, so its entries may give that account access.", slot, sid, displayText(g.Note)))
+			if g.Named {
+				each = append(each, fmt.Sprintf("That account is likely slot %d's run account under another name: an administrator renames it back to %s, or deletes it, then runs uninstall again.", slot, g.Name))
+			} else {
+				each = append(each, fmt.Sprintf("Once the SID %s of slot %d's run account can be looked up, run uninstall again.", sid, slot))
+			}
 		case g.Gone && s.SIDs[slot] == nil:
 			each = append(each, fmt.Sprintf("The run account of slot %d is deleted; its SID is not known, so whether its entries give an account access can't be told.", slot))
 		case g.Gone:
 			each = append(each, fmt.Sprintf("The run account of slot %d (%s) is deleted, so its entries give nobody access.", slot, sid))
 		default:
-			left = true
+			left, other = true, true
 			each = append(each, fmt.Sprintf("The run account of slot %d (%s) was not deleted, so its entries still give it access.", slot, sid))
 		}
 	}
 	tail := strings.Join(each, " ") + " The member's own entry, and on a read-only share an OWNER RIGHTS entry, may be left too, and files the run accounts owned."
 	switch {
-	case left && kept:
+	case other && kept:
 		tail += " Run uninstall again to remove them."
+	case left && kept:
+		// Each account gone by its name has its own way out above.
 	case left:
 		tail += " Nothing records them now: take them off by hand, in the folder's Properties, Security."
 	}
@@ -460,6 +476,10 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 type slotGone struct {
 	Gone bool
 	Note string
+	// Named: the note is that the SID names another account. Name is
+	// the run account's name.
+	Named bool
+	Name  string
 }
 
 // maxDisplay bounds a reason as it is shown, in characters (chosen; not

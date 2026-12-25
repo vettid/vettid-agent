@@ -805,9 +805,10 @@ func TestUninstallSharesSIDStillThere(t *testing.T) {
 		there bool
 		err   error
 		want  string
+		out   string
 	}{
-		{"names another", true, nil, "now names another account"},
-		{"not looked up", false, errors.New("the lookup failed"), "could not be looked up"},
+		{"names another", true, nil, "now names another account", "an administrator renames it back to vtdr-"},
+		{"not looked up", false, errors.New("the lookup failed"), "could not be looked up", "Once the SID S-1-5-21-1-2-3-2002 of slot 2's run account can be looked up, run uninstall again."},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeUninstall(t)
@@ -824,8 +825,10 @@ func TestUninstallSharesSIDStillThere(t *testing.T) {
 			if !strings.Contains(l, "slot 2 is gone, but its SID "+gone.String()+" "+c.want) || strings.Contains(l, "slot 2 ("+gone.String()+") is deleted") {
 				t.Errorf("left: %q", l)
 			}
-			if !strings.Contains(l, "Run uninstall again") {
-				t.Errorf("no rerun offered: %q", l)
+			// The way out is said for the slot; a plain rerun, which
+			// would fail the same way, is not offered.
+			if !strings.Contains(l, c.out) || strings.Contains(l, "Run uninstall again") {
+				t.Errorf("the way out: %q", l)
 			}
 			if _, err := os.Lstat(f.state()); err != nil {
 				t.Errorf("the state folder: %v, want it kept", err)
@@ -895,5 +898,88 @@ func TestUninstallSharesSameSIDs(t *testing.T) {
 	u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	if f.leftWrites != 0 || !strings.Contains(leftWith(u, ds[0]), "not three different SIDs") {
 		t.Errorf("%d writes, left %v", f.leftWrites, u.Left)
+	}
+}
+
+// slotGoneBefore makes slot 2's run account gone by its name, with its
+// SID, recorded (record) or not, naming another account (there) or not
+// looked up.
+func slotGoneBefore(t *testing.T, f *fakeUninstall, record, there bool) *windows.SID {
+	t.Helper()
+	gone := f.sids[2]
+	saved := recordRead
+	t.Cleanup(func() { recordRead = saved })
+	rec := map[int]*windows.SID{1: f.sids[1]}
+	if record {
+		rec[2] = gone
+	}
+	recordRead = func(string) (map[int]*windows.SID, error) { return rec, nil }
+	delete(f.sids, 2)
+	f.sidsThere = map[string]bool{gone.String(): there}
+	if !there {
+		f.sidThereErr = errors.New("the lookup failed")
+	}
+	return gone
+}
+
+// A run account gone by its name whose SID still names an account, or
+// can't be looked up, keeps nothing when there is no share: uninstall
+// succeeds, the record of the SIDs goes, and so does the program folder,
+// so the name can be installed again; a rerun finds nothing to do.
+func TestUninstallGoneAccountNoShares(t *testing.T) {
+	for _, there := range []bool{true, false} {
+		t.Run(fmt.Sprint("there=", there), func(t *testing.T) {
+			f := newFakeUninstall(t)
+			slotGoneBefore(t, f, true, there)
+			rec := filepath.Join(f.pf, "VettID", "work", sidRecordName)
+			if err := os.WriteFile(rec, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+			if err != nil || len(u.Left) > 0 {
+				t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+			}
+			if _, err := os.Lstat(rec); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s: %v, want it gone", sidRecordName, err)
+			}
+			if f.programThere() {
+				t.Error("the program folder is still there")
+			}
+			if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || len(u.Left) > 0 {
+				t.Errorf("rerun: %v, left %q", err, u.Left)
+			}
+		})
+	}
+}
+
+// With only an earlier uninstall's list (no record of the shares, no
+// record of the SIDs), a run account gone by its name whose SID, as the
+// list names it, still names an account or can't be looked up: the
+// list is kept, its folder named with the slot, the SID and the way
+// out, and a rerun keeps it again.
+func TestUninstallGoneAccountListOnly(t *testing.T) {
+	for _, there := range []bool{true, false} {
+		t.Run(fmt.Sprint("there=", there), func(t *testing.T) {
+			f := newFakeUninstall(t)
+			d := filepath.Join(t.TempDir(), "a")
+			f.left = &sharesLeft{Runners: []string{f.sids[1].String(), f.sids[2].String()}, Member: "S-1-5-21-1-2-3-1001", Folders: []string{d}}
+			gone := slotGoneBefore(t, f, false, there)
+			for run := 1; run <= 2; run++ {
+				u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+				if err == nil {
+					t.Fatalf("run %d: no error, left %q", run, u.Left)
+				}
+				if f.left == nil || !slices.Contains(f.left.Folders, d) {
+					t.Fatalf("run %d: the list is %+v, want it kept with %s", run, f.left, d)
+				}
+				l := leftWith(u, d)
+				if !strings.Contains(l, "slot 2 is gone, but its SID "+gone.String()) || strings.Contains(l, "Run uninstall again") {
+					t.Errorf("run %d: %q", run, l)
+				}
+				if leftWith(u, sharesLeftName) == "" {
+					t.Errorf("run %d: the list is not named as kept: %q", run, u.Left)
+				}
+			}
+		})
 	}
 }

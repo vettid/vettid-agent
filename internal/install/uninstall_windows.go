@@ -362,6 +362,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	accountLeft := runnerLeft
 	for slot := 1; slot <= runner.Slots; slot++ {
 		g := &slots[slot-1]
+		g.Name, _ = runner.Name(n, slot)
 		switch sid := shares.SIDs[slot]; {
 		case deleted[slot]:
 			g.Gone = true
@@ -374,7 +375,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			case err != nil:
 				g.Note = fmt.Sprintf("could not be looked up (%v)", err)
 			case there:
-				g.Note = "now names another account"
+				g.Note, g.Named = "now names another account", true
 			default:
 				g.Gone = true
 			}
@@ -465,7 +466,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err := removeIfThere(agentDir); err != nil && !inUse(err) {
 		left("the folder "+agentDir, err)
 	}
-	removeProgramFolder(n, u, accountLeft)
+	// The record of the run accounts' SIDs is kept for a share's entries
+	// left, or for an account left by its name. An account gone by its
+	// name whose SID names another account, or can't be looked up, keeps
+	// nothing when no share is left: there is nothing for a later
+	// uninstall to do with it, and a record kept would fail every
+	// uninstall and refuse an install of the name.
+	sharesOpen := len(shares.Left) > 0 || shares.Unread != ""
+	removeProgramFolder(n, u, runnerLeft || (accountLeft && sharesOpen))
 	// After the program folder: a shortcut left does not keep the
 	// upgrade's hold.
 	uninstallShortcuts(n, u)
