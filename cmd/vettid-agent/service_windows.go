@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sys/windows/svc/eventlog"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/filexfer"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	runs "github.com/vettid/vettid-agent/internal/run"
@@ -410,7 +411,21 @@ func hostWithSlots(dir string, cfg channel.ServiceConfig, logger *slog.Logger, s
 	h.runs = ss
 	h.AbortRuns = ss.abortMemberRuns
 	h.MemberAdminSeen = adminSeen
-	h.ToolRuns = func(reqs *request.Client) mcp.Runs { return newToolRuns(ss, h, reqs, logger) }
+	// The file store for git transfers' bundles: one per start of the
+	// service, outliving pairings (filexfer.Open), and only while
+	// transfers are offered.
+	if gitTransfersOn {
+		if fs, err := filexfer.Open(filepath.Join(dir, "files")); err != nil {
+			logger.Warn("the file store for git transfers could not be opened; transfers are not offered", "err", err)
+		} else {
+			h.Files = fs
+		}
+	}
+	h.ToolRuns = func(reqs *request.Client) mcp.Runs {
+		tr := newToolRuns(ss, h, reqs, logger)
+		tr.files = h.Files
+		return tr
+	}
 	// Proxies, with no administrator check of their own at each opening:
 	// as for runs, the channel checks the member when it admits it, and
 	// a member found an administrator ends the MCP sessions

@@ -60,14 +60,12 @@ type gitJob struct {
 var checkInstallation = gittransfer.CheckInstallation
 
 // transferWith runs j's transfer with res's value under ctx: res is
-// wiped, the lease closed and the agent's bundle released on every path.
+// wiped and the lease closed on every path; the agent's bundle is the
+// keeper's to release (gitKeptJob.release), once.
 // A transfer refused before git started answers an error (*request.Error)
 // and sent nothing.
 func (j *gitJob) transferWith(ctx context.Context, res *request.Result) (*mcp.GitAnswer, error) {
 	defer res.Wipe()
-	if j.bundle != nil {
-		defer j.bundle.Release()
-	}
 	closed := false
 	closeLease := func() error {
 		closed = true

@@ -357,6 +357,7 @@ func TestGitTransferRefusedBeforeStart(t *testing.T) {
 			res := gitValue(tc.git)
 			v := res.Run.Value
 			a, err := x.j.transferWith(context.Background(), res)
+			(&gitKeptJob{x.j}).release(true)
 			code, text := codeOf(err)
 			if a != nil {
 				code, text = a.Error, a.Reason

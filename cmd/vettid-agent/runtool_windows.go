@@ -35,6 +35,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/vettid/vettid-agent/internal/filexfer"
 	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/leash"
 	"github.com/vettid/vettid-agent/internal/leash/request"
@@ -98,6 +99,10 @@ type toolRuns struct {
 	// beforeClaim, if set, is called just before a run claims its
 	// reservation; a seam for tests.
 	beforeClaim func()
+	// files is the service's file store, and reserveGit
+	// serviceSlots.reserveGit: a git transfer's (gitkept_windows.go).
+	files      *filexfer.Store
+	reserveGit func(ctx context.Context, h holder, git string) (*gitLease, runOutcome, bool)
 
 	mu     sync.Mutex
 	kept   map[string]*referred // by request id
@@ -111,6 +116,7 @@ func newToolRuns(ss *serviceSlots, h holder, reqs runAsker, log *slog.Logger) *t
 	t := &toolRuns{slots: ss, h: h, reqs: reqs, runPath: ss.run.path, runVars: runVarNames(ss.run.vars), log: log,
 		resolve: runs.ResolvePinned, keepFor: answerKept}
 	t.bg, t.bgClosed = ss.memberRun()
+	t.reserveGit = ss.reserveGit
 	return t
 }
 
