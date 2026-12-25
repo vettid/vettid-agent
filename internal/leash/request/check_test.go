@@ -235,3 +235,26 @@ func TestLocalUnreachable(t *testing.T) {
 		}
 	}
 }
+
+// A check whose answer in hand, at the end of the budget, turns out to be
+// a copy without the value stops waiting when it is asked again: the
+// budget is over, and the next answer is not waited for.
+func TestCatalogCheckWithheldInHand(t *testing.T) {
+	e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+		if n == 1 {
+			return ok(`{"items":[],"withheld":true}`), nil
+		}
+		time.Sleep(2 * time.Second)
+		return ok(`{"items":[]}`), nil
+	}, func(o *Options) {
+		o.Log = slog.New(slowLog{Handler: slog.NewTextHandler(io.Discard, nil), msg: "agent.request answered without the value", delay: 250 * time.Millisecond})
+	})
+	start := time.Now()
+	_, err := e.c.CatalogCheck(context.Background())
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("answered after %v: it waited for the answer asked again", d)
+	}
+	if !errors.Is(err, ErrNotInTime) {
+		t.Errorf("CatalogCheck: %v, want ErrNotInTime", err)
+	}
+}

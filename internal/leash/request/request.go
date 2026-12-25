@@ -529,6 +529,10 @@ type entry struct {
 	// id was received, before it is read and logged (zero: none yet).
 	// doneAt is this time for an outcome that came with an answer.
 	arrived time.Time
+	// reasked (Client.mu) is closed, and replaced, when the request is
+	// asked again: an answer in hand was a copy without the value, so a
+	// call waiting for it stops waiting.
+	reasked chan struct{}
 }
 
 // New returns a Client over the vault connection and the access
@@ -724,7 +728,7 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	e.id, e.wire, e.created, e.since = id, id, time.Now(), since
 	e.createdAwake, e.createdAwakeOK = awakeNow()
 	e.sentWith = c.acc.Snapshot()
-	e.poke, e.finished = make(chan struct{}, 1), make(chan struct{})
+	e.poke, e.finished, e.reasked = make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -758,10 +762,14 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 	c.mu.Lock()
 	if !e.done && e.withdraw && !e.arrived.IsZero() && !e.arrived.After(budgetEnd) {
 		// A check's answer that came within the budget is in hand, still
-		// being read: the call waits for it rather than take it for none.
+		// being read: the call waits for it rather than take it for none,
+		// unless it turns out to be a copy without the value, which is
+		// asked again: then the budget is over.
+		reasked := e.reasked
 		c.mu.Unlock()
 		select {
 		case <-e.finished:
+		case <-reasked:
 		case <-ctx.Done():
 		}
 		c.mu.Lock()
@@ -1172,6 +1180,10 @@ func (c *Client) askAgain(e *entry) bool {
 		return false
 	}
 	e.wire, e.created, e.arrived = id, time.Now(), time.Time{}
+	if e.reasked != nil {
+		close(e.reasked)
+	}
+	e.reasked = make(chan struct{})
 	e.createdAwake, e.createdAwakeOK = awakeNow()
 	e.waiting, e.exp, e.approvalID = false, time.Time{}, ""
 	c.mu.Unlock()
