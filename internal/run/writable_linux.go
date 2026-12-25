@@ -183,3 +183,13 @@ func chainAdminOnly(p string) error {
 	}
 	return nil
 }
+
+// dirAttribute reports whether the entry at p is a folder; any link
+// counts as one, so it is checked rather than passed by.
+func dirAttribute(p string) (bool, error) {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return false, err
+	}
+	return fi.IsDir() || fi.Mode()&os.ModeSymlink != 0, nil
+}

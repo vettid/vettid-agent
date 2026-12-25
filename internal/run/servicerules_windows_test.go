@@ -693,3 +693,28 @@ func TestSameNames(t *testing.T) {
 		}
 	}
 }
+
+// TestDirAttributeJunction: a junction has the directory attribute, read
+// from the junction itself, so a junction of a skipped name is checked
+// (AdminOnlyTree); a plain file has not.
+func TestDirAttributeJunction(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "hosts")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J: %v %s", err, out)
+	}
+	if d, err := dirAttribute(link); err != nil || !d {
+		t.Fatalf("a junction: %v, %v; want the directory attribute", d, err)
+	}
+	file := filepath.Join(dir, "services")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := dirAttribute(file); err != nil || d {
+		t.Fatalf("a file: %v, %v; want no directory attribute", d, err)
+	}
+}

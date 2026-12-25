@@ -574,6 +574,9 @@ func adminOnlyWalk(dir string, ancestors bool) error {
 	}
 }
 
+// dirAttributeAt is dirAttribute, replaced by tests.
+var dirAttributeAt = dirAttribute
+
 // installEntriesAt is installEntries, replaced by tests of the walk.
 var installEntriesAt = installEntries
 
@@ -616,8 +619,10 @@ func (e *TreeError) Error() string {
 // than maxTreeEntries entries, ends it with a plain error. It is the git
 // transfer's check of git's whole installation (AGENT-PLAN §4.9 "Git
 // transfers", "Which git"). skip, if not nil, names entries below root
-// (by their path relative to it) that are not checked at all, nor
-// walked into.
+// (by their path relative to it) that are passed by, never opened, when
+// they lack the directory attribute; a folder, junction or folder link
+// of such a name is checked like any other (AGENT-PLAN 0.1.48). An entry
+// whose attributes can't be read is checked.
 func AdminOnlyTree(root string, skip func(rel string) bool) error {
 	// root's name by the same rules as AdminOnlyFolders' (no short name,
 	// stream or trailing dot), then the folders above it.
@@ -654,7 +659,9 @@ func AdminOnlyTree(root string, skip func(rel string) bool) error {
 			p := filepath.Join(dir, e.Name())
 			if skip != nil {
 				if rel, err := filepath.Rel(root, p); err == nil && skip(rel) {
-					continue
+					if dir, err := dirAttributeAt(p); err == nil && !dir {
+						continue
+					}
 				}
 			}
 			err := adminOnlyAt(p, false)

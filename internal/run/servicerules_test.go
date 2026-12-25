@@ -321,8 +321,10 @@ func TestAdminOnlyTree(t *testing.T) {
 	}
 }
 
-// TestAdminOnlyTreeSkip: an entry skip names is neither checked nor
-// walked into; its siblings and its folder still are.
+// TestAdminOnlyTreeSkip: an entry skip names is passed by, never
+// opened, only when it lacks the directory attribute; a folder of such a
+// name is checked and walked like any other, and so is an entry whose
+// attributes can't be read.
 func TestAdminOnlyTreeSkip(t *testing.T) {
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -330,41 +332,55 @@ func TestAdminOnlyTreeSkip(t *testing.T) {
 	}
 	root := filepath.Join(tmp, "Git")
 	etc := filepath.Join(root, "etc")
-	if err := os.MkdirAll(filepath.Join(etc, "skipped-dir"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(etc, "services"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{"hosts", "gitconfig", filepath.Join("skipped-dir", "inner")} {
+	for _, f := range []string{"hosts", "mtab", "gitconfig", filepath.Join("services", "inner")} {
 		if err := os.WriteFile(filepath.Join(etc, f), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	oldAt := adminOnlyAt
-	t.Cleanup(func() { adminOnlyAt = oldAt })
+	oldAt, oldDir := adminOnlyAt, dirAttributeAt
+	t.Cleanup(func() { adminOnlyAt, dirAttributeAt = oldAt, oldDir })
 	checked := map[string]bool{}
 	skip := func(rel string) bool {
-		return rel == filepath.Join("etc", "hosts") || rel == filepath.Join("etc", "skipped-dir")
+		for _, n := range []string{"hosts", "mtab", "services"} {
+			if rel == filepath.Join("etc", n) {
+				return true
+			}
+		}
+		return false
 	}
-	// Every file is refused; the root and etc pass, so the walk goes on.
+	// Every file is refused; the root and the folders pass, so the walk
+	// goes on.
 	adminOnlyAt = func(p string, parent bool) error {
 		if !parent {
 			checked[p] = true
 		}
-		if p == root || p == etc || parent {
+		if fi, err := os.Lstat(p); parent || (err == nil && fi.IsDir()) {
 			return nil
 		}
 		return errors.New("is owned by S-1-5-21-1")
 	}
+	// mtab's attributes can't be read: it is checked.
+	dirAttributeAt = func(p string) (bool, error) {
+		if p == filepath.Join(etc, "mtab") {
+			return false, errors.New("access denied")
+		}
+		return dirAttribute(p)
+	}
 	err = AdminOnlyTree(root, skip)
 	var te *TreeError
-	if !errors.As(err, &te) || te.Count != 1 || te.Refused[0].Path != filepath.Join(etc, "gitconfig") {
-		t.Fatalf("AdminOnlyTree: %v; want only etc\\gitconfig refused", err)
+	if !errors.As(err, &te) || te.Count != 3 {
+		t.Fatalf("AdminOnlyTree: %v; want etc\\mtab, etc\\gitconfig and etc\\services\\inner refused", err)
 	}
-	for _, p := range []string{filepath.Join(etc, "hosts"), filepath.Join(etc, "skipped-dir"), filepath.Join(etc, "skipped-dir", "inner")} {
-		if checked[p] {
-			t.Errorf("%s was checked", p)
+	if checked[filepath.Join(etc, "hosts")] {
+		t.Error("etc\\hosts, a file of a skipped name, was checked")
+	}
+	for _, p := range []string{etc, filepath.Join(etc, "gitconfig"), filepath.Join(etc, "mtab"),
+		filepath.Join(etc, "services"), filepath.Join(etc, "services", "inner")} {
+		if !checked[p] {
+			t.Errorf("%s was not checked", p)
 		}
-	}
-	if !checked[etc] || !checked[filepath.Join(etc, "gitconfig")] {
-		t.Errorf("etc or etc\\gitconfig was not checked: %v", checked)
 	}
 }

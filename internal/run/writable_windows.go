@@ -384,6 +384,21 @@ func adminOnlyCheck(dir string, parent bool, extra func(*windows.SID) bool) erro
 	return admincheck.AdminOnlyAllowing(sd, want, extra)
 }
 
+// dirAttribute reports whether the entry at p, itself and not what a
+// link names, has the directory attribute: a folder, a junction or a
+// folder link does.
+func dirAttribute(p string) (bool, error) {
+	u, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return false, err
+	}
+	attrs, err := windows.GetFileAttributes(u)
+	if err != nil {
+		return false, err
+	}
+	return attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0, nil
+}
+
 // plainEntry refuses a junction or other reparse point outright: links
 // were resolved before this, but junctions aren't (Go 1.23+), and the
 // security read of writable would describe its target, which its owner
