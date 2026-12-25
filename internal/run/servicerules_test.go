@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -277,7 +278,7 @@ func TestAdminOnlyTree(t *testing.T) {
 		}
 		return nil
 	}
-	if err := AdminOnlyTree(root, nil); err != nil {
+	if err := AdminOnlyTree(context.Background(), root, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{root, filepath.Join(root, "cmd"), filepath.Join(root, "etc"), filepath.Join(root, "ucrt64"),
@@ -295,7 +296,7 @@ func TestAdminOnlyTree(t *testing.T) {
 		}
 		return nil
 	}
-	err = AdminOnlyTree(root, nil)
+	err = AdminOnlyTree(context.Background(), root, nil)
 	var te *TreeError
 	if !errors.As(err, &te) || te.Count != 3 || len(te.Refused) != 3 {
 		t.Fatalf("three files refused: %v", err)
@@ -312,13 +313,65 @@ func TestAdminOnlyTree(t *testing.T) {
 		}
 		return nil
 	}
-	if err := AdminOnlyTree(root, nil); !errors.As(err, &te) || te.Count != 1 || te.Refused[0].Path != filepath.Join(root, "ucrt64", "libexec") {
+	if err := AdminOnlyTree(context.Background(), root, nil); !errors.As(err, &te) || te.Count != 1 || te.Refused[0].Path != filepath.Join(root, "ucrt64", "libexec") {
 		t.Fatalf("a folder deep in the tree: %v", err)
 	}
 	adminOnlyAt = func(string, bool) error { return nil }
 	maxTreeEntries = 4
-	if err := AdminOnlyTree(root, nil); err == nil || !strings.Contains(err.Error(), "too many to check") {
+	if err := AdminOnlyTree(context.Background(), root, nil); err == nil || !strings.Contains(err.Error(), "too many to check") {
 		t.Fatalf("a tree over the bound: %v", err)
+	}
+}
+
+// TestAdminOnlyTreeStops: a context ended before the walk checks
+// nothing; one ended during it stops it between two entries; either
+// way the error is the context's, never a pass and never a refusal.
+func TestAdminOnlyTreeStops(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(tmp, "Git")
+	for _, d := range []string{"a", "b", "c", "d"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldAt := adminOnlyAt
+	t.Cleanup(func() { adminOnlyAt = oldAt })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	checked := 0
+	adminOnlyAt = func(string, bool) error { checked++; return nil }
+	if err := AdminOnlyTree(ctx, root, nil); !errors.Is(err, context.Canceled) || checked != 0 {
+		t.Fatalf("ended before: %v, %d checked", err, checked)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	below := 0
+	adminOnlyAt = func(p string, parent bool) error {
+		if !parent && p != root {
+			below++
+			if below == 2 {
+				cancel()
+			}
+		}
+		return nil
+	}
+	if err := AdminOnlyTree(ctx, root, nil); !errors.Is(err, context.Canceled) || below != 2 {
+		t.Fatalf("ended during: %v, %d entries below the root checked", err, below)
+	}
+	// Ended during the last entry: the walk is over, and still no pass.
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	adminOnlyAt = func(p string, parent bool) error {
+		if p == filepath.Join(root, "d") {
+			cancel()
+		}
+		return nil
+	}
+	if err := AdminOnlyTree(ctx, root, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ended at the last entry: %v", err)
 	}
 }
 
@@ -370,7 +423,7 @@ func TestAdminOnlyTreeSkip(t *testing.T) {
 		}
 		return dirAttribute(e)
 	}
-	err = AdminOnlyTree(root, skip)
+	err = AdminOnlyTree(context.Background(), root, skip)
 	var te *TreeError
 	if !errors.As(err, &te) || te.Count != 3 {
 		t.Fatalf("AdminOnlyTree: %v; want etc\\mtab, etc\\gitconfig and etc\\services\\inner refused", err)

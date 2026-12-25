@@ -1,6 +1,7 @@
 package gittransfer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -56,13 +57,18 @@ func asciiEqualFold(a, b string) bool {
 // root and every folder and file below it, and each folder above the
 // root (AGENT-PLAN §4.9 "Git transfers", "Which git"). A git in the
 // member's profile, or anywhere the member can write, is refused. It
-// runs before the vault is asked and again when the run starts.
-func CheckInstallation(program string) error {
+// runs before the vault is asked and again when the run starts. ctx's
+// end stops the check, with ctx's error: never a pass, and not
+// ErrNotProtected.
+func CheckInstallation(ctx context.Context, program string) error {
 	root, err := Root(program)
 	if err != nil {
 		return err
 	}
-	if err := adminOnlyTree(root, installerFile); err != nil {
+	if err := adminOnlyTree(ctx, root, installerFile); err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
 		var te *run.TreeError
 		if !errors.As(err, &te) {
 			return fmt.Errorf("%w: git's installation at %s: %w", ErrNotProtected, root, err)
