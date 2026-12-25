@@ -71,8 +71,11 @@ func TestCheckURLMore(t *testing.T) {
 	label63 := strings.Repeat("a", 63)
 	// A host of exactly 253 bytes: four labels of 63 and one of "x".
 	host253 := label63 + "." + label63 + "." + label63 + "." + label63[:59] + ".x"
-	if len(host253) != 253 {
-		t.Fatalf("the 253-byte host is %d bytes", len(host253))
+	// A host of 254 bytes whose labels are each valid: only its length
+	// refuses it.
+	host254 := "a." + label63 + "." + label63 + "." + label63 + "." + label63[:58] + ".x"
+	if len(host253) != 253 || len(host254) != 254 {
+		t.Fatalf("the hosts are %d and %d bytes", len(host253), len(host254))
 	}
 	for _, c := range []struct {
 		url string
@@ -81,7 +84,7 @@ func TestCheckURLMore(t *testing.T) {
 		{"https://" + label63 + ".example/r", true},
 		{"https://" + label63 + "a.example/r", false},
 		{"https://" + host253 + "/r", true},
-		{"https://a" + host253 + "/r", false},
+		{"https://" + host254 + "/r", false},
 		{"https://-a.example/r", false},
 		{"https://a-.example/r", false},
 		{"https://a..example/r", false},
@@ -93,6 +96,8 @@ func TestCheckURLMore(t *testing.T) {
 		{"https://h.example/a#f", false},
 		{"https://h.example/a b", false},
 		{"https://h.example/a~b_c-d.e", true},
+		{"https://h.example/a+b", false},
+		{"https://h.example/a/b+", false},
 		{"https://u:p@h.example/r", false},
 		{"https://h.example/", false},
 		{"", false},
@@ -135,6 +140,34 @@ func TestCheckID(t *testing.T) {
 	} {
 		if err := CheckID(c.id); c.ok != (err == nil) {
 			t.Errorf("CheckID(%q): %v; want valid %v", c.id, err, c.ok)
+		}
+	}
+}
+
+// TestCheckEveryByte: each of the 256 byte values in a host label, a
+// port, a path segment and a branch is accepted exactly when the spec's
+// set holds it.
+func TestCheckEveryByte(t *testing.T) {
+	in := func(set string, c byte) bool { return strings.IndexByte(set, c) >= 0 }
+	const lower, upper, digit = "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"
+	for i := 0; i < 256; i++ {
+		c := byte(i)
+		x := string([]byte{c})
+		for _, k := range []struct {
+			what, url string
+			ok        bool
+		}{
+			// A / ends the host: https://a/a.example/r is the host a.
+			{"host", "https://a" + x + "a.example/r", in(lower+digit+"-./", c)},
+			{"port", "https://h.example:8" + x + "/r", in(digit, c)},
+			{"path", "https://h.example/a" + x + "a", in(lower+upper+digit+"._~-", c) || c == '/'},
+		} {
+			if _, err := CheckURL(k.url); (err == nil) != k.ok {
+				t.Errorf("%s with byte %#02x: %v; want valid %v", k.what, c, err, k.ok)
+			}
+		}
+		if err := CheckBranch("a" + x + "a"); (err == nil) != (in(lower+upper+digit+"._-/", c)) {
+			t.Errorf("branch with byte %#02x: %v", c, err)
 		}
 	}
 }
