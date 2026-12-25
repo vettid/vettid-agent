@@ -1427,6 +1427,33 @@ func TestOneMemberWithWindowsEntriesOfTheForm(t *testing.T) {
 	}
 }
 
+// A folder shared already for a member whose SID is an Entra ID one
+// (S-1-12-1-...): another member's share is refused, as for a local
+// member.
+func TestOtherEntraMemberRefused(t *testing.T) {
+	A := testAccounts(t)
+	E, err := ParseAccounts([]string{"S-1-5-21-1000000001-1000000002-1000000003-5001", "S-1-5-21-1000000001-1000000002-1000000003-5002"}, "S-1-12-1-1111111111-2222222222-3333333333-4444444444")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := otherRunner
+	t.Cleanup(func() { otherRunner = saved })
+	otherRunner = func(s *windows.SID, _ Accounts) (bool, error) { return A.runner(s) || E.runner(s), nil }
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	f := hold(t, dir)
+	defer f.Close()
+	if _, err := f.Apply(E, false); err != nil {
+		t.Fatalf("the Entra member's share: %v", err)
+	}
+	var om *OtherMemberError
+	for _, w := range []bool{false, true} {
+		if _, err := f.Apply(A, w); !errors.As(err, &om) {
+			t.Errorf("another member after an Entra one, write %v: %v, want OtherMemberError", w, err)
+		}
+	}
+}
+
 // setProtectedList gives path the protected list s, as this process.
 func setProtectedList(t *testing.T, path, s string) {
 	t.Helper()
