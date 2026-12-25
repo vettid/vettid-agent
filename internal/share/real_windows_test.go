@@ -681,12 +681,29 @@ func TestRealHoldWithoutWriteDAC(t *testing.T) {
 	mkdirs(t, dir)
 	me := a.Member.String()
 	setPrivileged(t, dir, "O:LSD:P(A;OICI;FA;;;LS)(A;OICI;FR;;;SY)(A;OICI;FR;;;BA)(A;OICI;FR;;;"+me+")")
-	// Without the privileges, this process can't open it for WRITE_DAC.
+	// This goroutine's thread now runs with every privilege off (a
+	// process may have them on already, as CI's does), so an open made on
+	// it, as Hold's was before it turned them on itself, is refused.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.ImpersonateSelf(windows.SecurityImpersonation); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.RevertToSelf()
+	var tok windows.Token
+	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, true, &tok); err != nil {
+		t.Fatal(err)
+	}
+	err := windows.AdjustTokenPrivileges(tok, true, nil, 0, nil, nil)
+	tok.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 	u, _ := windows.UTF16PtrFromString(dir)
 	if h, err := windows.CreateFile(u, windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err == nil {
 		windows.CloseHandle(h)
-		t.Fatal("the folder opened for WRITE_DAC without the privileges: the test shows nothing")
+		t.Fatal("the folder opened for WRITE_DAC with every privilege off: the test shows nothing")
 	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("a plain open: %v", err)
 	}
