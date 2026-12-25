@@ -2,6 +2,8 @@ package runfolders
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -509,5 +511,89 @@ func TestReadExactly(t *testing.T) {
 	windows.CloseHandle(h)
 	if err == nil || b != nil {
 		t.Errorf("a final read that fails: %q, %v", b, err)
+	}
+}
+
+// OpenOutput: a regular file owned by the runner is opened, its size
+// read on the handle, and held against writes and deletes while open;
+// a missing name is os.ErrNotExist; a folder, a second hard link, a
+// junction, another owner, and work\out a junction are refused; a name
+// that is not flat is refused before anything is opened; a file held for
+// writing is an error.
+func TestOpenOutput(t *testing.T) {
+	s, svc := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := r.Path(Out)
+	p := filepath.Join(out, "fetched.bundle")
+	body := bytes.Repeat([]byte("b"), 3<<20)
+	if err := os.WriteFile(p, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := ownerOf(t, p)
+	f, size, err := r.OpenOutput("fetched.bundle", runner)
+	if err != nil || size != int64(len(body)) {
+		t.Fatalf("OpenOutput: %d, %v", size, err)
+	}
+	if err := os.WriteFile(p, []byte("changed"), 0o600); err == nil {
+		t.Error("the file was written while the service held it")
+	}
+	if err := os.Remove(p); err == nil {
+		t.Error("the file was removed while the service held it")
+	}
+	got, err := io.ReadAll(f)
+	f.Close()
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("read %d bytes, %v", len(got), err)
+	}
+	if _, _, err := r.OpenOutput("missing", runner); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(out, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(p, filepath.Join(out, "second")); err != nil {
+		t.Fatal(err)
+	}
+	junction(t, filepath.Join(out, "j"), t.TempDir())
+	t.Cleanup(func() { os.Remove(filepath.Join(out, "j")) })
+	for _, name := range []string{"dir", "second", "fetched.bundle", "j"} {
+		if f, _, err := r.OpenOutput(name, runner); !errors.Is(err, ErrOutputRefused) {
+			if f != nil {
+				f.Close()
+			}
+			t.Errorf("%s (two names, or not a file): %v", name, err)
+		}
+	}
+	os.Remove(filepath.Join(out, "second"))
+	if _, _, err := r.OpenOutput("fetched.bundle", "S-1-5-18"); !errors.Is(err, ErrOutputRefused) {
+		t.Errorf("another owner: %v", err)
+	}
+	if _, _, err := r.OpenOutput(`a\b`, runner); err == nil || errors.Is(err, ErrOutputRefused) {
+		t.Errorf("a name that is not flat: %v", err)
+	}
+	u, _ := windows.UTF16PtrFromString(p)
+	h, err := windows.CreateFile(u, windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, _, err := r.OpenOutput("fetched.bundle", runner); err == nil {
+		f.Close()
+		t.Error("a file held for writing was opened")
+	}
+	windows.CloseHandle(h)
+	// work\out a junction: refused, the target untouched.
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "state.json"), []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.RemoveAll(out)
+	junction(t, out, target)
+	t.Cleanup(func() { os.Remove(out) })
+	if _, _, err := r.OpenOutput("state.json", svc); !errors.Is(err, ErrOutputRefused) {
+		t.Errorf("through work\\out a junction: %v", err)
 	}
 }
