@@ -412,6 +412,11 @@ type outcome struct {
 	// ResumeToDeadline is the Run's Deadline less the time of the
 	// program's resume, in milliseconds (SlowSetUp).
 	ResumeToDeadline int64 `json:"resume_to_deadline,omitempty"`
+	// StartMs is how long Start took, EndMs how long End took, in
+	// milliseconds: the cost of one run's start and end, for a caller
+	// that starts several runs one after another.
+	StartMs int64 `json:"start_ms,omitempty"`
+	EndMs   int64 `json:"end_ms,omitempty"`
 }
 
 // recHeld wraps the held folder: it counts the closes, and its link read
@@ -445,6 +450,11 @@ type serviceConfig struct {
 
 var scenarios = []scenario{
 	{Name: "plain"},
+	// Starts one after another, as a git transfer makes them: their
+	// times are logged (StartMs, EndMs).
+	{Name: "plain-2"}, {Name: "plain-3"}, {Name: "plain-4"}, {Name: "plain-5"}, {Name: "plain-6"},
+	{Name: "env-2", Way: WayEnv}, {Name: "env-3", Way: WayEnv},
+	{Name: "stdin-2", Way: WayStdin},
 	{Name: "env", Way: WayEnv},
 	{Name: "stdin", Way: WayStdin},
 	{Name: "stdin-after-output", Way: WayStdin, WriteFirst: true},
@@ -751,7 +761,9 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 			}
 		}
 	}
+	startAt := time.Now()
 	r, err := Start(spec)
+	o.StartMs = time.Since(startAt).Milliseconds()
 	if sentinel != 0 {
 		windows.CloseHandle(sentinel)
 	}
@@ -827,7 +839,9 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	_, rerr = os.Stat(filepath.Join(cwd, "ran.txt"))
 	o.Ran = rerr == nil
 	o.Logon = r.Logon
+	endAt := time.Now()
 	res, err := r.End()
+	o.EndMs = time.Since(endAt).Milliseconds()
 	if err != nil {
 		o.EndErr = err.Error()
 	}
@@ -1087,8 +1101,18 @@ func TestStartInService(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := map[string]outcome{}
+	var starts, ends []int64
 	for _, o := range out {
 		got[o.Name] = o
+		if o.Step == "" && o.Err == "" && o.StartMs > 0 {
+			starts, ends = append(starts, o.StartMs), append(ends, o.EndMs)
+		}
+	}
+	slices.Sort(starts)
+	slices.Sort(ends)
+	if len(starts) > 0 {
+		t.Logf("%d runs started and ended: Start %v ms (median %d), End %v ms (median %d)",
+			len(starts), starts, starts[len(starts)/2], ends, ends[len(ends)/2])
 	}
 	for _, sc := range scenarios {
 		t.Run(sc.Name, func(t *testing.T) {
