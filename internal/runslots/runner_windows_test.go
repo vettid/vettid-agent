@@ -187,3 +187,113 @@ func TestSlotsKeepRunsApart(t *testing.T) {
 func denied(err error) bool {
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, os.ErrPermission)
 }
+
+// TestGitFoldersAcrossLogons: a git transfer's folders across two
+// commands of one lease, each on a logon of its own of the slot's
+// runner (two batch logons, two logon SIDs). The first writes a
+// repository in work\git and a file in work\tmp; once the second's
+// grant has walked them, the second reads and appends to the first's
+// files and adds its own, and the first's logon reaches none of them.
+// The control: a folder the first command made itself in work\ (not a
+// run folder, so not walked) stays out of the second's reach.
+func TestGitFoldersAcrossLogons(t *testing.T) {
+	requireElevated(t)
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	pairing := "rg-" + hex.EncodeToString(b)
+	acct, pw, err := runner.Create(pairing, 1)
+	if err != nil {
+		t.Fatalf("runner.Create: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := runner.Remove(pairing, 1); err != nil {
+			t.Errorf("runner.Remove: %v", err)
+		}
+	})
+	var toks [2]windows.Token
+	var logons [2]string
+	for i := range toks {
+		toks[i] = logonBatch(t, acct.Name, pw)
+		defer toks[i].Close()
+		if logons[i], err = launcher.LogonSID(toks[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clear(pw)
+	if logons[0] == logons[1] {
+		t.Fatal("the two logons share a logon SID")
+	}
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Folders.ForGit(); err != nil {
+		t.Fatal(err)
+	}
+	p := l.Folders.Path
+	pack := p(`work\git\repo.git\objects\pack\p.pack`)
+	tmp := p(`work\tmp\t.tmp`)
+	own := p(`work\made-by-the-first`)
+
+	if err := l.Folders.GrantRun(logons[0]); err != nil {
+		t.Fatalf("the first grant: %v", err)
+	}
+	if err := as(t, toks[0], func() error {
+		if err := os.MkdirAll(filepath.Dir(pack), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(pack, []byte("first"), 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(tmp, []byte("first"), 0o600); err != nil {
+			return err
+		}
+		if err := os.Mkdir(own, 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(own, "f"), []byte("first"), 0o600)
+	}); err != nil {
+		t.Fatalf("the first command's writes: %v", err)
+	}
+
+	if err := l.Folders.GrantRun(logons[1]); err != nil {
+		t.Fatalf("the second grant: %v", err)
+	}
+	appendTo := func(path string) error {
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = f.WriteString(" second")
+		return err
+	}
+	for _, path := range []string{pack, tmp} {
+		if err := as(t, toks[1], func() error { return appendTo(path) }); err != nil {
+			t.Errorf("the second command appending to %s: %v", filepath.Base(path), err)
+		}
+		if got, _ := os.ReadFile(path); string(got) != "first second" {
+			t.Errorf("%s holds %q", filepath.Base(path), got)
+		}
+		if err := as(t, toks[0], func() error { return appendTo(path) }); !denied(err) {
+			t.Errorf("the first logon writing %s after the second grant: %v", filepath.Base(path), err)
+		}
+	}
+	if err := as(t, toks[1], func() error {
+		return os.WriteFile(p(`work\git\repo.git\objects\pack\q.pack`), []byte("second"), 0o600)
+	}); err != nil {
+		t.Errorf("the second command adding a file: %v", err)
+	}
+	if err := as(t, toks[1], func() error { return appendTo(filepath.Join(own, "f")) }); !denied(err) {
+		t.Errorf("the control: the second command wrote in a folder no grant walks: %v", err)
+	}
+	t.Logf("logons %s then %s: the second wrote the first's files in work\\git and work\\tmp; the first was refused after; the control folder was refused", logons[0], logons[1])
+	if _, err := l.Done(nil, nil); err != nil {
+		t.Fatalf("Done: %v", err)
+	}
+	wantState(t, s, 1, Free)
+}

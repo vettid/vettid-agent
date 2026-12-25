@@ -97,6 +97,15 @@ func (ss *serviceSlots) reserveGit(ctx context.Context, h holder, git string) (*
 	if !ok {
 		return nil, o, false
 	}
+	// work\git and work\tmp are run folders: each command's grant gives
+	// them, and what earlier commands left in them, to that command's
+	// logon SID only (runfolders.Run.ForGit).
+	if err := rr.lease.Folders.ForGit(); err != nil {
+		if rerr := ss.releaseRun(h, rr); rerr != nil {
+			err = errors.Join(err, rerr)
+		}
+		return nil, runOutcome{Slot: o.Slot, Err: fmt.Errorf("the transfer's folders: %w", err)}, false
+	}
 	return &gitLease{ss: ss, h: h, rr: rr}, o, true
 }
 
