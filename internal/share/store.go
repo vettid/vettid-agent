@@ -93,6 +93,10 @@ var (
 // recorded, say), and two changes must not interleave.
 var recordMu sync.Mutex
 
+// saveHook, when set (tests only), runs in save between the write of the
+// temporary file and its rename over the record.
+var saveHook func()
+
 // Load reads the record in the state folder dir: none when there is no
 // file.
 func Load(dir string) ([]Record, error) {
@@ -187,6 +191,9 @@ func save(dir string, rs []Record) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if saveHook != nil {
+		saveHook()
 	}
 	if err := os.Rename(name, filepath.Join(dir, FileName)); err != nil {
 		return err

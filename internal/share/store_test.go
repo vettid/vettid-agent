@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func mustLoad(t *testing.T, dir string) []Record {
@@ -250,7 +251,9 @@ func TestBeginRefusesNested(t *testing.T) {
 }
 
 // status reads the record while shares are recorded and finished: every
-// change goes through, and every read succeeds.
+// change goes through, and every read succeeds. (It shows the failure on
+// Windows, where a read that has the file open makes the rename fail;
+// elsewhere TestLoadWaitsForSave shows the lock.)
 func TestLoadDuringChanges(t *testing.T) {
 	dir := t.TempDir()
 	stop := make(chan struct{})
@@ -377,5 +380,37 @@ func TestRecordFull(t *testing.T) {
 	}
 	if rs := mustLoad(t, dir); len(rs) != n {
 		t.Errorf("records: %d, want %d", len(rs), n)
+	}
+}
+
+// A read of the record never runs while a change is between its write
+// and its rename: it waits for the lock (on every system; on Windows a
+// read there would make the rename fail).
+func TestLoadWaitsForSave(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Begin(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	t.Cleanup(func() { saveHook = nil })
+	saveHook = func() {
+		ran++
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = Load(dir)
+		}()
+		select {
+		case <-done:
+			t.Error("Load ran while a save was between its write and its rename")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err := Finish(dir, `C:\a`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	saveHook = nil
+	if ran != 1 {
+		t.Fatalf("the hook ran %d times", ran)
 	}
 }

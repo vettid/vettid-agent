@@ -669,16 +669,27 @@ func setPrivileged(t *testing.T, path, s string) {
 	}
 }
 
-// A folder owned by SYSTEM whose list gives Administrators only read (no
-// WRITE_DAC) is held and shared: Hold opens it with the backup and
-// restore privileges on, as the walk opens what is inside.
+// A folder whose list gives Administrators, SYSTEM and this process's
+// user only read, owned by another account (LOCAL SERVICE: an owner may
+// always change the list), can't be opened for WRITE_DAC as it is, and is
+// held and shared: Hold opens it with the backup and restore privileges
+// on, as the walk opens what is inside.
 func TestRealHoldWithoutWriteDAC(t *testing.T) {
 	requireRunners(t)
 	a := testAccounts(t)
 	dir := filepath.Join(realTemp(t), "shared")
 	mkdirs(t, dir)
 	me := a.Member.String()
-	setPrivileged(t, dir, "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;BA)(A;OICI;FR;;;"+me+")")
+	setPrivileged(t, dir, "O:LSD:P(A;OICI;FA;;;LS)(A;OICI;FR;;;SY)(A;OICI;FR;;;BA)(A;OICI;FR;;;"+me+")")
+	// Without the privileges, this process can't open it for WRITE_DAC.
+	u, _ := windows.UTF16PtrFromString(dir)
+	if h, err := windows.CreateFile(u, windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0); err == nil {
+		windows.CloseHandle(h)
+		t.Fatal("the folder opened for WRITE_DAC without the privileges: the test shows nothing")
+	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("a plain open: %v", err)
+	}
 	// Given back before the temporary folder is removed.
 	t.Cleanup(func() { setPrivileged(t, dir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;"+me+")") })
 	f, err := Hold(dir, nil)
