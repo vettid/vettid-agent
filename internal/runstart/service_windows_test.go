@@ -84,6 +84,10 @@ func scenarioValue(sc scenario) []byte {
 }
 
 func TestMain(m *testing.M) {
+	if os.Getenv(memberProbeChildEnv) == "1" {
+		waitProbed()
+		os.Exit(0)
+	}
 	if os.Getenv(outliveChildEnv) == "1" {
 		time.Sleep(2 * time.Minute) // until the job's end kills it
 		os.Exit(0)
@@ -227,6 +231,9 @@ func programMain() int {
 	// A marker in the working folder: the program ran (a refused run
 	// never resumes it).
 	_ = os.WriteFile("ran.txt", nil, 0o600)
+	if os.Getenv(memberProbeEnv) == "1" {
+		probeProgram()
+	}
 	var f programFacts
 	f.Cwd, _ = os.Getwd()
 	if u, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil {
@@ -350,6 +357,9 @@ type scenario struct {
 	// FinalDiffers makes the final report's working folder a folder
 	// inside cwd: each report passes alone, but they differ.
 	FinalDiffers bool `json:"final_differs,omitempty"`
+	// MemberProbe: the program starts a child and both wait for the
+	// outer test's probe as the member (memberprobe_windows_test.go).
+	MemberProbe bool `json:"member_probe,omitempty"`
 }
 
 // slowLimit and slowSetUp: the SlowSetUp scenario's run time limit and
@@ -473,6 +483,9 @@ var scenarios = []scenario{
 	{Name: "cwd-outside-key", Way: WayKey, Outside: true},
 	{Name: "cwd-case-env", Way: WayEnv, OtherCase: true},
 	{Name: "report-differs-env", Way: WayEnv, FinalDiffers: true},
+	// The member's process opens neither the program nor its child for
+	// PROCESS_VM_READ, nor reads their environments (memberprobe).
+	{Name: memberProbeName, Way: WayEnv, MemberProbe: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -612,6 +625,9 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	}
 	if sc.Outlive {
 		env = append(env, outliveEnv+"=1")
+	}
+	if sc.MemberProbe {
+		env = append(env, memberProbeEnv+"=1")
 	}
 	exe := c.Launcher
 	if sc.Hooks != "" {
@@ -1068,6 +1084,11 @@ func TestStartInService(t *testing.T) {
 	if err := windows.ChangeServiceConfig2(s.Handle, windows.SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, (*byte)(unsafe.Pointer(&rp))); err != nil {
 		t.Fatalf("required privileges: %v", err)
 	}
+	member := newProbeUser(t)
+	probed := make(chan *memberProbe, 1)
+	go func() {
+		probed <- watchMemberProbe(member, filepath.Join(dir, "runs", memberProbeName, "cwd"), testValue, 4*time.Minute)
+	}()
 	if err := s.Start(); err != nil {
 		t.Fatalf("starting the service: %v", err)
 	}
@@ -1085,6 +1106,10 @@ func TestStartInService(t *testing.T) {
 	var out []outcome
 	if err := json.Unmarshal(rec, &out); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case probeResult = <-probed:
+	case <-time.After(time.Minute):
 	}
 	got := map[string]outcome{}
 	for _, o := range out {
@@ -1150,6 +1175,8 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	}
 	switch sc.Name {
+	case memberProbeName:
+		checkMemberProbe(t, o, vh)
 	case "env":
 		// The hooks the refusals rely on are live: here both fire.
 		if !o.SecretWritten || !o.Resumed {
