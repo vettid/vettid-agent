@@ -104,7 +104,9 @@ type Store struct {
 
 // Open makes a store in dir, the service's own folder (made if absent),
 // and removes everything in it: a file a stopped service left is never
-// handed out.
+// handed out. It is opened once per start of the service and outlives
+// its pairings: a lost pairing is Clear, never a new Open, so a forget
+// or a reader's close that comes late touches only its own old file.
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err

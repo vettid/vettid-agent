@@ -317,3 +317,56 @@ func TestDownloadHeldAcrossForget(t *testing.T) {
 		}
 	}
 }
+
+// TestLateForgetAfterClear: the store outlives a pairing (a lost
+// pairing is Clear, never a new Open under a reader). A forget, or a
+// reader's close, that comes after Clear, while the next pairing's files
+// arrive, touches only its own old file.
+func TestLateForgetAfterClear(t *testing.T) {
+	s, _ := newStore(t)
+	old := []byte("the old pairing's bundle")
+	ref, err := s.OfferFile(alice, bytes.NewReader(old), int64(len(old)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Send(ref, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, err := s.OfferFile(alice, bytes.NewReader(old), int64(len(old)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Clear()
+	body := []byte("the new pairing's bundle")
+	newUp, err := s.Receive(bob, int64(len(body)), sha256.Sum256(body), bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newDown, err := s.OfferFile(bob, bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Forget(ref)
+	s.Forget(gone)
+	if _, err := io.ReadAll(d); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if got := files(t, s); len(got) != 2 {
+		t.Fatalf("files after the late forget and close: %v", got)
+	}
+	tk, err := s.Take(newUp, bob)
+	if err != nil {
+		t.Fatalf("the new pairing's upload: %v", err)
+	}
+	tk.Release()
+	d2, err := s.Send(newDown, bob)
+	if err != nil {
+		t.Fatalf("the new pairing's download: %v", err)
+	}
+	if got, _ := io.ReadAll(d2); !bytes.Equal(got, body) {
+		t.Fatalf("the new pairing's download: %q", got)
+	}
+	d2.Close()
+}
