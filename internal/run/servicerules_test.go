@@ -2,6 +2,7 @@ package run
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -363,11 +364,11 @@ func TestAdminOnlyTreeSkip(t *testing.T) {
 		return errors.New("is owned by S-1-5-21-1")
 	}
 	// mtab's attributes can't be read: it is checked.
-	dirAttributeAt = func(p string) (bool, error) {
-		if p == filepath.Join(etc, "mtab") {
+	dirAttributeAt = func(e fs.DirEntry) (bool, error) {
+		if e.Name() == "mtab" {
 			return false, errors.New("access denied")
 		}
-		return dirAttribute(p)
+		return dirAttribute(e)
 	}
 	err = AdminOnlyTree(root, skip)
 	var te *TreeError

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -384,19 +385,20 @@ func adminOnlyCheck(dir string, parent bool, extra func(*windows.SID) bool) erro
 	return admincheck.AdminOnlyAllowing(sd, want, extra)
 }
 
-// dirAttribute reports whether the entry at p, itself and not what a
-// link names, has the directory attribute: a folder, a junction or a
-// folder link does.
-func dirAttribute(p string) (bool, error) {
-	u, err := windows.UTF16PtrFromString(p)
+// dirAttribute reports whether a folder listing's entry, itself and not
+// what a link names, has the directory attribute: a folder, a junction
+// or a folder link does. It is read from the listing (the find data Go
+// keeps for Info), so the entry is never opened.
+func dirAttribute(e fs.DirEntry) (bool, error) {
+	fi, err := e.Info()
 	if err != nil {
 		return false, err
 	}
-	attrs, err := windows.GetFileAttributes(u)
-	if err != nil {
-		return false, err
+	a, ok := fi.Sys().(*syscall.Win32FileAttributeData)
+	if !ok {
+		return false, fmt.Errorf("%s: no attributes in the listing", e.Name())
 	}
-	return attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0, nil
+	return a.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0, nil
 }
 
 // plainEntry refuses a junction or other reparse point outright: links

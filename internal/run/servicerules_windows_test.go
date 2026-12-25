@@ -694,27 +694,72 @@ func TestSameNames(t *testing.T) {
 	}
 }
 
-// TestDirAttributeJunction: a junction has the directory attribute, read
-// from the junction itself, so a junction of a skipped name is checked
-// (AdminOnlyTree); a plain file has not.
-func TestDirAttributeJunction(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "target")
+// TestAdminOnlyTreeInstallerNames: through the walk, on NTFS, with the
+// five installer names skipped: a folder etc\hosts is checked and a
+// foreign file in it refused; a junction etc\services is checked and
+// refused; a file etc\networks held open with no sharing is passed by
+// (never opened); a missing etc\protocols and a plain etc\mtab pass.
+func TestAdminOnlyTreeInstallerNames(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(tmp, "Git")
+	etc := filepath.Join(root, "etc")
+	if err := os.MkdirAll(filepath.Join(etc, "hosts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(tmp, "elsewhere")
 	if err := os.Mkdir(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(dir, "hosts")
-	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
-		t.Skipf("mklink /J: %v %s", err, out)
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(etc, "services"), target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v %s", err, out)
 	}
-	if d, err := dirAttribute(link); err != nil || !d {
-		t.Fatalf("a junction: %v, %v; want the directory attribute", d, err)
+	for _, f := range []string{filepath.Join("hosts", "foreign"), "mtab", "networks"} {
+		if err := os.WriteFile(filepath.Join(etc, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	file := filepath.Join(dir, "services")
-	if err := os.WriteFile(file, nil, 0o644); err != nil {
+	u, _ := windows.UTF16PtrFromString(filepath.Join(etc, "networks"))
+	h, err := windows.CreateFile(u, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if d, err := dirAttribute(file); err != nil || d {
-		t.Fatalf("a file: %v, %v; want no directory attribute", d, err)
+	defer windows.CloseHandle(h)
+	names := map[string]bool{"hosts": true, "mtab": true, "networks": true, "protocols": true, "services": true}
+	skip := func(rel string) bool { return filepath.Dir(rel) == "etc" && names[filepath.Base(rel)] }
+
+	old := adminOnlyAt
+	t.Cleanup(func() { adminOnlyAt = old })
+	checked := map[string]bool{}
+	// The foreign file and any reparse point are refused; the rest pass.
+	adminOnlyAt = func(p string, parent bool) error {
+		if parent {
+			return nil
+		}
+		checked[p] = true
+		if filepath.Base(p) == "foreign" {
+			return errors.New("is owned by S-1-5-21-1")
+		}
+		if fi, err := os.Lstat(p); err != nil || fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return errors.New("is a reparse point")
+		}
+		return nil
+	}
+	err = AdminOnlyTree(root, skip)
+	var te *TreeError
+	if !errors.As(err, &te) || te.Count != 2 {
+		t.Fatalf("AdminOnlyTree: %v; want etc\\hosts\\foreign and etc\\services refused", err)
+	}
+	for _, p := range []string{filepath.Join(etc, "hosts"), filepath.Join(etc, "hosts", "foreign"), filepath.Join(etc, "services")} {
+		if !checked[p] {
+			t.Errorf("%s was not checked", p)
+		}
+	}
+	for _, p := range []string{filepath.Join(etc, "networks"), filepath.Join(etc, "mtab"), filepath.Join(target)} {
+		if checked[p] {
+			t.Errorf("%s was checked", p)
+		}
 	}
 }

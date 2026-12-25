@@ -16,10 +16,6 @@ func TestRoot(t *testing.T) {
 	}
 	for _, c := range []struct{ program, root string }{
 		{`C:\Program Files\Git\cmd\git.exe`, `C:\Program Files\Git`},
-		{`C:\Program Files\Git\bin\git.exe`, `C:\Program Files\Git`},
-		{`C:\Program Files\Git\ucrt64\bin\git.exe`, `C:\Program Files\Git`},
-		{`C:\Program Files\Git\mingw64\bin\git.exe`, `C:\Program Files\Git`},
-		{`C:\Program Files\Git\clangarm64\bin\git.exe`, `C:\Program Files\Git`},
 		{`C:\Program Files\Git\CMD\GIT.EXE`, `C:\Program Files\Git`},
 	} {
 		got, err := Root(c.program)
@@ -29,6 +25,11 @@ func TestRoot(t *testing.T) {
 	}
 	for _, p := range []string{
 		`C:\tools\git.exe`,
+		`C:\Program Files\Git\bin\git.exe`,
+		`C:\Program Files\Git\ucrt64\bin\git.exe`,
+		`C:\Program Files\Git\mingw32\bin\git.exe`,
+		`C:\Program Files\Git\usr\bin\git.exe`,
+		"C:\\Program Files\\Git\\cmd\\git.ex\u212a",
 		`C:\Program Files\Git\cmd\gitk.exe`,
 		`C:\Program Files\Git\libexec\git-core\git.exe`,
 		`git.exe`,
@@ -51,7 +52,7 @@ func TestCheckInstallationWalksRoot(t *testing.T) {
 	t.Cleanup(func() { adminOnlyTree = old })
 	var got string
 	adminOnlyTree = func(root string, _ func(string) bool) error { got = root; return nil }
-	prog := filepath.Join(`C:\Program Files\Git`, "ucrt64", "bin", "git.exe")
+	prog := filepath.Join(`C:\Program Files\Git`, "cmd", "git.exe")
 	if err := CheckInstallation(prog); err != nil || got != `C:\Program Files\Git` {
 		t.Fatalf("CheckInstallation: %v, walked %q", err, got)
 	}
@@ -107,7 +108,8 @@ func TestInstallerFiles(t *testing.T) {
 			t.Errorf("%s is checked", rel)
 		}
 	}
-	for _, rel := range []string{`etc`, `etc\gitconfig`, `etc\hosts.bak`, `etc\hosts\x`, `usr\etc\hosts`, `hosts`, `etc\protocol`} {
+	for _, rel := range []string{`etc`, `etc\gitconfig`, `etc\hosts.bak`, `etc\hosts\x`, `usr\etc\hosts`, `hosts`, `etc\protocol`,
+		"etc\\ho\u017fts", "etc\\networ\u212as", `etc\hosts `} {
 		if installerFile(rel) {
 			t.Errorf("%s is left out", rel)
 		}

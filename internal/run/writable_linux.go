@@ -12,6 +12,7 @@ package run
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -184,12 +185,9 @@ func chainAdminOnly(p string) error {
 	return nil
 }
 
-// dirAttribute reports whether the entry at p is a folder; any link
-// counts as one, so it is checked rather than passed by.
-func dirAttribute(p string) (bool, error) {
-	fi, err := os.Lstat(p)
-	if err != nil {
-		return false, err
-	}
-	return fi.IsDir() || fi.Mode()&os.ModeSymlink != 0, nil
+// dirAttribute reports whether a folder listing's entry is a folder,
+// from the listing's type; any link counts as one, so it is checked
+// rather than passed by.
+func dirAttribute(e fs.DirEntry) (bool, error) {
+	return e.IsDir() || e.Type()&fs.ModeSymlink != 0, nil
 }

@@ -659,7 +659,7 @@ func AdminOnlyTree(root string, skip func(rel string) bool) error {
 			p := filepath.Join(dir, e.Name())
 			if skip != nil {
 				if rel, err := filepath.Rel(root, p); err == nil && skip(rel) {
-					if dir, err := dirAttributeAt(p); err == nil && !dir {
+					if dir, err := dirAttributeAt(e); err == nil && !dir {
 						continue
 					}
 				}
