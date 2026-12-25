@@ -42,6 +42,11 @@ func TestAdmit(t *testing.T) {
 		{OpForget, both, true}, // a member who is an administrator may still forget, elevated
 		{OpForget, memberAdmin, false},
 		{OpMCP, nobody, false},
+		{OpFile, member, true}, // a file goes as tools do: the member only
+		{OpFile, admin, false},
+		{OpFile, both, false},
+		{OpFile, memberAdmin, false},
+		{OpFile, nobody, false},
 		{OpStatus, member, true},
 		{OpStatus, admin, true},
 		{OpStatus, nobody, false},
@@ -75,7 +80,7 @@ func TestAdmit(t *testing.T) {
 			t.Errorf("Admit(%q, %+v) = %v, want allowed %v", c.op, c.id, err, c.want)
 		}
 		wantErr := ErrNotAllowed
-		if (c.op == OpMCP || c.op == OpPair || c.op == OpShare) && c.id.Member && c.id.HoldsAdmins {
+		if (c.op == OpMCP || c.op == OpFile || c.op == OpPair || c.op == OpShare) && c.id.Member && c.id.HoldsAdmins {
 			wantErr = ErrMemberIsAdmin
 		}
 		if err != nil && !errors.Is(err, wantErr) {

@@ -55,11 +55,16 @@ const (
 	// records the share and hands out the runners' SIDs, and the elevated
 	// client writes the folder's access list.
 	OpShare Op = "share"
+	// OpFile carries one file between the stub and the service: for now
+	// a git transfer's bundle, either way (AGENT-PLAN §4.9 "Git
+	// transfers", "The bundle's way"); the kind is in the request
+	// (internal/filexfer). For the member only, as tools.
+	OpFile Op = "file"
 )
 
 func (o Op) valid() bool {
 	switch o {
-	case OpMCP, OpStatus, OpPair, OpForget, OpLive, OpRunners, OpShare:
+	case OpMCP, OpFile, OpStatus, OpPair, OpForget, OpLive, OpRunners, OpShare:
 		return true
 	}
 	return testOps[o]
@@ -106,7 +111,7 @@ type Identity struct {
 // whatever the client says.
 func Admit(op Op, id Identity) error {
 	switch op {
-	case OpMCP:
+	case OpMCP, OpFile:
 		if id.Member && id.HoldsAdmins {
 			return ErrMemberIsAdmin
 		}
