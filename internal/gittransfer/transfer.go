@@ -54,8 +54,6 @@ const (
 	maxReason = 256
 	// maxHave: the commits a fetch's request may name.
 	maxHave = 16
-	// endWait: how long run waits for a command after its End.
-	endWait = 10 * time.Second
 )
 
 // maxStdout and maxErrRead: what is read of a command's standard output
@@ -66,6 +64,14 @@ var (
 	maxStdout  = 64 << 20
 	maxErrRead = 1 << 20
 )
+
+// endWait: how long run waits for a stopped command after its End; a
+// variable for the tests.
+var endWait = 10 * time.Second
+
+// lstat reads an entry's size for the size watch; a variable for the
+// tests.
+var lstat = os.Lstat
 
 // Command is one git command of a transfer, for Start.
 type Command struct {
@@ -541,7 +547,7 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
-				n, err := dirSize(t.Work)
+				n, err := dirSize(ctx, t.Work)
 				switch {
 				case err != nil:
 					cancel(errUnmeasured)
@@ -567,9 +573,13 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 // is measured again, up to rereadTries times (on Windows an entry being
 // deleted can't be opened for a moment before it is gone). An error
 // that stays, or dir itself missing, is an error.
-func dirSize(dir string) (int64, error) {
+func dirSize(ctx context.Context, dir string) (int64, error) {
 	var n int64
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		// A stop ends the walk between entries: its waits add up.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			if p == dir {
 				return err
@@ -579,11 +589,11 @@ func dirSize(dir string) (int64, error) {
 					return nil
 				}
 				time.Sleep(rereadWait)
-				if _, err = os.Lstat(p); err != nil {
+				if _, err = lstat(p); err != nil {
 					continue
 				}
 				var m int64
-				if m, err = dirSize(p); err == nil {
+				if m, err = dirSize(ctx, p); err == nil {
 					n += m
 					return fs.SkipDir
 				}
@@ -593,12 +603,12 @@ func dirSize(dir string) (int64, error) {
 		if d.IsDir() {
 			return nil
 		}
-		fi, err := os.Lstat(p)
+		fi, err := lstat(p)
 		for i := 0; err != nil && !errors.Is(err, fs.ErrNotExist) && i < rereadTries; i++ {
 			// A file being deleted can't be read for a moment (access
 			// denied on Windows) before it is gone.
 			time.Sleep(rereadWait)
-			fi, err = os.Lstat(p)
+			fi, err = lstat(p)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
