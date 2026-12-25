@@ -155,7 +155,8 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 	}
 	// A member folder: its entry in the item's folders, from a catalog
 	// read now, in this vault session (AGENT-PLAN §4.9), before a slot
-	// is reserved. Its share is checked once the run is armed.
+	// is reserved; read again once the vault has answered (start). Its
+	// share is checked once the run is armed.
 	var cwd *memberCwd
 	if c.Cwd != "" {
 		e, err := t.cwdEntry(ctx, c.ItemID, c.Cwd)
@@ -167,7 +168,7 @@ func (t *toolRuns) Run(ctx context.Context, c mcp.RunCall) (*mcp.RunOutcome, err
 			// The catalog's own outcome, as leash.list_available's.
 			return nil, err
 		}
-		cwd = &memberCwd{path: c.Cwd, entry: e}
+		cwd = &memberCwd{item: c.ItemID, path: c.Cwd, entry: e}
 	}
 	// The slot is reserved before item.run is sent (AGENT-PLAN §4.9), so
 	// a value never arrives for a run that can't start.
@@ -414,6 +415,19 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextRunValue}
 	}
 	defer set.Clear()
+	if r.rr.cwd != nil {
+		// The item's folders may have changed while the vault held the
+		// run for the member's approval, or while its answer was slow:
+		// the entry is decided again on a catalog read made now, after
+		// the answer (AGENT-PLAN §4.9). The vault judges a held run again
+		// but can't enforce read only; this reading does.
+		c, err := r.t.cwdAgain(ctx, r.rr.cwd)
+		if err != nil {
+			r.release()
+			return nil, err
+		}
+		r.rr.cwd = c
+	}
 	if r.t.beforeClaim != nil {
 		r.t.beforeClaim()
 	}
@@ -800,8 +814,27 @@ const TextCwdReadOnly = "%[1]s is read only for this item, but it is shared with
 // path as given (clean, never resolved) and the item's folders entry it
 // is in.
 type memberCwd struct {
+	item  string
 	path  string
 	entry request.CatalogFolder
+}
+
+// cwdAgain is c decided again on a catalog read made after the vault's
+// answer: a cwd no longer in the item's folders is cwd_not_allowed; a
+// catalog not read now, for any reason, refuses the run with
+// TextCwdNoCatalog (the first reading is not trusted in its place), the
+// reason in the log.
+func (t *toolRuns) cwdAgain(ctx context.Context, c *memberCwd) (*memberCwd, error) {
+	e, err := t.cwdEntry(ctx, c.item, c.path)
+	var ce *cwdRefused
+	switch {
+	case errors.As(err, &ce):
+		return nil, t.refusal(err)
+	case err != nil:
+		t.log.Warn("a run was refused: the item's folders could not be read again after the vault's answer", "err", err)
+		return nil, &request.Error{Code: runs.CodeRunFailed, Text: TextCwdNoCatalog}
+	}
+	return &memberCwd{item: c.item, path: c.path, entry: e}, nil
 }
 
 // cwdRefused is a run refused for its cwd: cwd_not_allowed with text.

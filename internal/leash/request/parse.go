@@ -177,22 +177,26 @@ func base64Bytes(raw json.RawMessage) ([]byte, bool) {
 }
 
 // cleanFolders keeps the folders whose path is a clean absolute path,
-// not a root (CwdProblem, as the vault requires them), the first of any
-// two with the same path, at most MaxFolders (chosen; not in the spec):
-// a folder left out is one a run can't use, never one it can.
+// not a root (CwdProblem, as the vault requires them), one of any two
+// with the same path (case ignored), read only if either is, at most
+// MaxFolders (chosen; not in the spec): a folder left out is one a run
+// can't use, never one it can, and a repeat never adds write.
 func cleanFolders(fs []CatalogFolder) []CatalogFolder {
 	if fs == nil {
 		return nil
 	}
 	out := []CatalogFolder{}
 	for _, f := range fs {
-		if len(out) == MaxFolders {
-			break
-		}
 		if CwdProblem(f.Path) != "" || f.Path == "/" || len(f.Path) == 3 && f.Path[1] == ':' {
 			continue
 		}
-		if slices.ContainsFunc(out, func(g CatalogFolder) bool { return strings.EqualFold(g.Path, f.Path) }) {
+		// A repeat is looked for past the cap too, so a read-only one
+		// there still counts.
+		if i := slices.IndexFunc(out, func(g CatalogFolder) bool { return strings.EqualFold(g.Path, f.Path) }); i >= 0 {
+			out[i].Write = out[i].Write && f.Write
+			continue
+		}
+		if len(out) == MaxFolders {
 			continue
 		}
 		out = append(out, f)

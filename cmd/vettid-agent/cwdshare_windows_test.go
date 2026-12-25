@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/vettid/vettid-agent/internal/launcher"
@@ -60,7 +62,8 @@ func TestShareFor(t *testing.T) {
 		}
 	}
 	// A record that can't be read starts no run in a shared folder; nor
-	// does none at all.
+	// does none at all. The member is told the folder is not shared; the
+	// log says what it was (TestRefusalLogsCause).
 	for _, body := range []string{`{"shares":[{"folder":"C:\\m\\rw","state":"final"}]}`, ""} {
 		if body == "" {
 			os.Remove(filepath.Join(dir, "shares.json"))
@@ -68,9 +71,28 @@ func TestShareFor(t *testing.T) {
 			writeShares(t, dir, body)
 		}
 		var ce *cwdRefused
-		if _, _, err := ss.shareFor(&memberCwd{path: `C:\m\rw`, entry: request.CatalogFolder{Path: `C:\m\rw`, Write: true}}); !errors.As(err, &ce) || ce.text != request.TextCwdNotShared {
+		_, _, err := ss.shareFor(&memberCwd{path: `C:\m\rw`, entry: request.CatalogFolder{Path: `C:\m\rw`, Write: true}})
+		if !errors.As(err, &ce) || ce.text != request.TextCwdNotShared {
 			t.Errorf("record %q: %v", body, err)
 		}
+		if body != "" && !strings.Contains(err.Error(), "the record of shared folders: ") {
+			t.Errorf("record %q: the reason %q does not name the record", body, err)
+		}
+	}
+}
+
+// TestRefusalLogsCause: a run refused for its working folder is answered
+// with the member's text, and the log line holds the reason under it: a
+// record of shared folders that can't be read is said so there.
+func TestRefusalLogsCause(t *testing.T) {
+	var buf bytes.Buffer
+	tr := &toolRuns{log: slog.New(slog.NewTextHandler(&buf, nil))}
+	err := tr.refusal(cwdNotShared(fmt.Errorf("the record of shared folders: %w", errors.New("not of its form"))))
+	if code, text := codeOf(err); code != "cwd_not_allowed" || text != request.TextCwdNotShared {
+		t.Errorf("answer %q %q", code, text)
+	}
+	if !strings.Contains(buf.String(), "the record of shared folders: not of its form") {
+		t.Errorf("log: %s", buf.String())
 	}
 }
 

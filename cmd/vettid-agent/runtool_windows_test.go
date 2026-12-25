@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -251,7 +252,7 @@ func TestToolRunMemberCwd(t *testing.T) {
 		if _, err := newTestToolRuns(f, a).Run(memberCtx(), c); err != nil {
 			t.Fatalf("%s: %v", tc.cwd, err)
 		}
-		if len(a.got) != 1 || a.got[0].Cwd != tc.cwd || a.catalogs != 1 {
+		if len(a.got) != 1 || a.got[0].Cwd != tc.cwd || a.catalogs != 2 {
 			t.Errorf("%s: sent %+v, %d catalog reads", tc.cwd, a.got, a.catalogs)
 		}
 		if f.armCwd == nil || f.armCwd.path != tc.cwd || f.armCwd.entry != tc.want {
@@ -264,6 +265,76 @@ func TestToolRunMemberCwd(t *testing.T) {
 	a.answer = valueAnswer(a, "v")
 	if _, err := newTestToolRuns(f, a).Run(memberCtx(), call("env", "TOKEN")); err != nil || a.catalogs != 0 || f.armCwd != nil {
 		t.Errorf("no cwd: %v, %d catalog reads, armed with %+v", err, a.catalogs, f.armCwd)
+	}
+}
+
+// TestToolRunCwdReadAgain: a member folder's entry is decided again on
+// a catalog read made after the vault's answer, whether it came within
+// the call or late (held for approval): a folder turned read only
+// meanwhile is armed read only; one taken out is cwd_not_allowed; a
+// catalog not read then, for any reason, refuses the run with
+// TextCwdNoCatalog. A refused run is never armed and its slot is given
+// back.
+func TestToolRunCwdReadAgain(t *testing.T) {
+	rw := []request.CatalogFolder{{Path: `C:\m\proj`, Write: true}}
+	catalogItem := func(fs []request.CatalogFolder) *request.Outcome {
+		return &request.Outcome{Result: &request.Result{Op: request.OpCatalog, Catalog: []request.CatalogItem{{ItemID: testRunItem, Folders: fs}}}}
+	}
+	for _, late := range []bool{false, true} {
+		for _, tc := range []struct {
+			desc   string
+			second func() (*request.Outcome, error)
+			code   string
+			text   string
+		}{
+			{desc: "turned read only", second: func() (*request.Outcome, error) {
+				return catalogItem([]request.CatalogFolder{{Path: `C:\m\proj`}}), nil
+			}},
+			{desc: "taken out", second: func() (*request.Outcome, error) { return catalogItem(nil), nil },
+				code: "cwd_not_allowed", text: request.TextCwdNotShared},
+			{desc: "pending", second: func() (*request.Outcome, error) { return &request.Outcome{Pending: true, RequestID: "c"}, nil },
+				code: "run_failed", text: TextCwdNoCatalog},
+			{desc: "refused", second: func() (*request.Outcome, error) { return nil, &request.Error{Code: "vault_locked", Text: "locked"} },
+				code: "run_failed", text: TextCwdNoCatalog},
+		} {
+			desc := fmt.Sprintf("%s (late %v)", tc.desc, late)
+			f := &fakeSlotOps{reserveOK: true, armOK: true, reserveO: runOutcome{Slot: 1},
+				launched: runOutcome{Slot: 1, Started: true, Exited: true, LinkRead: true}}
+			a := &fakeAsker{}
+			a.catalog = func() (*request.Outcome, error) {
+				if a.catalogs == 1 {
+					return catalogItem(rw), nil
+				}
+				return tc.second()
+			}
+			if late {
+				a.answer = pendingAnswer(a, false)
+			} else {
+				a.answer = valueAnswer(a, "v")
+			}
+			c := call("env", "TOKEN")
+			c.Cwd = `C:\m\proj\src`
+			tr := newTestToolRuns(f, a)
+			o, err := tr.Run(memberCtx(), c)
+			if late {
+				if err != nil || o == nil || o.Pending == nil {
+					t.Fatalf("%s: %+v %v", desc, o, err)
+				}
+				a.got[0].Late(testRunID, &request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+				o, _, err = statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
+			}
+			code, text := codeOf(err)
+			if a.catalogs != 2 || code != tc.code || (tc.text != "" && text != tc.text) {
+				t.Errorf("%s: %d catalog reads, %+v %q %q", desc, a.catalogs, o, code, text)
+			}
+			calls := f.seen()
+			switch {
+			case tc.code == "" && (f.armCwd == nil || f.armCwd.entry != request.CatalogFolder{Path: `C:\m\proj`}):
+				t.Errorf("%s: armed with %+v, want the entry read only", desc, f.armCwd)
+			case tc.code != "" && (slices.Contains(calls, "arm") || !slices.Contains(calls, "release")):
+				t.Errorf("%s: calls %q", desc, calls)
+			}
+		}
 	}
 }
 

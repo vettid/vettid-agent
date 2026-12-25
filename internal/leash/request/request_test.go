@@ -1177,8 +1177,9 @@ func TestLockedVaultClockWrong(t *testing.T) {
 
 // TestCatalogFolders: an item's folders (VAULT-MESSAGING 0.93.0) are
 // passed on, write false when absent; a path that is not a clean
-// absolute path, a root, a repeat or a 17th is left out; an empty list
-// stays one, and none stays none.
+// absolute path, a root, a repeat or a 17th is left out, a repeat
+// (case ignored, past the 16th too) leaving its path read only if
+// either is; an empty list stays one, and none stays none.
 func TestCatalogFolders(t *testing.T) {
 	var next string
 	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(next), nil }, nil)
@@ -1195,16 +1196,21 @@ func TestCatalogFolders(t *testing.T) {
 	}
 	next = item(`,"folders":[{"path":"C:\\m\\proj","write":true},{"path":"C:\\m\\docs"},{"path":"c:\\M\\PROJ"},` +
 		`{"path":"C:\\"},{"path":"/"},{"path":"C:\\m\\..\\x"},{"path":"proj"},{"path":"C:\\m\\x\\"}]`)
-	if it := get(); !slices.Equal(it.Folders, []CatalogFolder{{`C:\m\proj`, true}, {`C:\m\docs`, false}}) {
+	if it := get(); !slices.Equal(it.Folders, []CatalogFolder{{`C:\m\proj`, false}, {`C:\m\docs`, false}}) {
 		t.Errorf("folders %+v", it.Folders)
+	}
+	next = item(`,"folders":[{"path":"C:\\m\\proj"},{"path":"C:\\M\\Proj","write":true},{"path":"C:\\m\\docs","write":true},{"path":"C:\\m\\docs","write":true}]`)
+	if it := get(); !slices.Equal(it.Folders, []CatalogFolder{{`C:\m\proj`, false}, {`C:\m\docs`, true}}) {
+		t.Errorf("repeats: %+v", it.Folders)
 	}
 	var many []string
 	for i := range 17 {
-		many = append(many, fmt.Sprintf(`{"path":"/m/f%d"}`, i))
+		many = append(many, fmt.Sprintf(`{"path":"/m/f%d","write":true}`, i))
 	}
+	many = append(many, `{"path":"/m/f3"}`)
 	next = item(`,"folders":[` + strings.Join(many, ",") + `]`)
-	if it := get(); len(it.Folders) != MaxFolders || it.Folders[15].Path != "/m/f15" {
-		t.Errorf("17 folders: %+v", it.Folders)
+	if it := get(); len(it.Folders) != MaxFolders || it.Folders[15].Path != "/m/f15" || it.Folders[3].Write || !it.Folders[2].Write {
+		t.Errorf("17 folders and a repeat: %+v", it.Folders)
 	}
 	next = item(`,"folders":[]`)
 	if it := get(); it.Folders == nil || len(it.Folders) != 0 {
