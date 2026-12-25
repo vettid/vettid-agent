@@ -72,8 +72,10 @@ func readSharesLeft(dir string) (*sharesLeft, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Backup semantics so that a folder by its name opens too, and is
+	// found to be one below: never a passing error.
 	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 		return nil, nil
 	}

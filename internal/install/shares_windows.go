@@ -60,8 +60,10 @@ type sharesUndone struct {
 	// through again, changing nothing there.
 	ListStale string
 	// SetAside: an earlier list that could not be read, moved aside to
-	// this path, untouched, for an administrator to look at.
+	// this path, untouched, for an administrator to look at. NotAside:
+	// why such a list could not be moved aside (it stays as it is).
 	SetAside string
+	NotAside string
 	// NoEntries are folders of a final share done whose own list held no
 	// entry for a run account: perhaps not the folder that was shared
 	// (moved, and another put at its path).
@@ -162,6 +164,7 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 		// written. If it can't be, nothing is removed, and it stays.
 		aside, err := sharesLeftAside(progDir)
 		if err != nil {
+			out.NotAside = err.Error()
 			out.Keep = out.Keep || len(folders) > 0
 			for _, d := range folders {
 				out.Left = append(out.Left, shareLeft{Folder: d, Why: fmt.Sprintf("the list of shares an earlier uninstall left can't be read, nor moved aside (%v), so it is kept as it is and no share's entries were removed", err)})
@@ -271,6 +274,8 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 			out.ListStale = err.Error()
 			continue
 		}
+		// A good write names only what is left: no longer stale.
+		out.ListStale = ""
 		// A list written with no folder is removed.
 		out.Listed = len(list.Folders) > 0
 	}
@@ -281,6 +286,13 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 // it again, or to share another folder, is left out (reportShares says
 // whether a rerun helps).
 func uninstallWhy(err error) string {
+	var pe *share.PathError
+	switch {
+	case errors.As(err, &pe):
+		return fmt.Sprintf("its real path is now %s, not the one recorded (a folder above it is a link, or a drive letter is substituted); uninstall does not go through it", pe.Final)
+	case errors.Is(err, share.ErrDriveRoot):
+		return "it is now a drive's root; uninstall does not change it"
+	}
 	return strings.NewReplacer(
 		", then run share again", "",
 		", then run the command again", "",
@@ -465,8 +477,12 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 	if s.ListStale != "" {
 		u.Left = append(u.Left, fmt.Sprintf("the list of shares left could not be rewritten after a removal (%s): it may name a folder already done, which a later uninstall goes through again, changing nothing there", displayText(s.ListStale)))
 	}
+	if s.NotAside != "" && len(s.Left) == 0 {
+		// With a folder known, each folder left says it.
+		u.Left = append(u.Left, fmt.Sprintf("the list of shares an earlier uninstall left, which can't be read, could not be moved aside (%s): it is kept as it is, and the folders it names may still hold entries", displayText(s.NotAside)))
+	}
 	if s.SetAside != "" {
-		u.Left = append(u.Left, fmt.Sprintf("%s (a list of shares an earlier uninstall left, which could not be read: moved aside, untouched; the folders it names may still hold entries)", displayPath(s.SetAside)))
+		u.Left = append(u.Left, fmt.Sprintf("%s (a list of shares an earlier uninstall left, which could not be read: moved aside, untouched; the folders it names may still hold entries. %s)", displayPath(s.SetAside), asideAdvice))
 	}
 }
 
@@ -482,18 +498,24 @@ type slotGone struct {
 	Name  string
 }
 
+// asideAdvice is what is said of a list of shares left moved aside.
+const asideAdvice = "an administrator looks at it and deletes it. Until then the program folder stays, and an install of this pairing's name is refused"
+
 // maxDisplay bounds a reason as it is shown, in characters (chosen; not
 // in the spec).
 const maxDisplay = 600
 
 // displayText is a reason as display text: as displayPath shows it, and
-// cut at maxDisplay characters.
+// cut to maxDisplay characters in the middle, so that both a long path
+// at its start and the cause at its end are kept.
 func displayText(s string) string {
 	d := []rune(displayPath(s))
 	if len(d) <= maxDisplay {
 		return string(d)
 	}
-	return string(d[:maxDisplay]) + "…"
+	head := (maxDisplay - 1) / 2
+	tail := maxDisplay - 1 - head
+	return string(d[:head]) + "…" + string(d[len(d)-tail:])
 }
 
 // displayPath is p as display text: a control, format (Cf, which holds

@@ -91,7 +91,7 @@ type walker struct {
 // under walks what is in the folder held as h, whose list is sd.
 func (w *walker) under(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel string, depth int) error {
 	if depth > maxDepth {
-		return fmt.Errorf("%s: folders nested deeper than %d; make the folder shallower, or share a folder further down", show(rel), maxDepth)
+		return fmt.Errorf("%s: %w", show(rel), ErrTooDeep)
 	}
 	// A name gone between the listing and its open was renamed or
 	// removed meanwhile: the folder is listed and walked again, so a
@@ -103,7 +103,7 @@ func (w *walker) under(h windows.Handle, sd *windows.SECURITY_DESCRIPTOR, rel st
 			return err
 		}
 		if pass == maxPasses {
-			return fmt.Errorf("%s: names in it keep changing (renamed or removed while share went through it); run the command again once nothing is changing it", show(rel))
+			return fmt.Errorf("%s: %w", show(rel), ErrChanging)
 		}
 	}
 }
@@ -460,6 +460,17 @@ var (
 
 // errTooMany: the walk found more entries than its budget.
 var errTooMany = fmt.Errorf("more than %d entries inside; share a folder further down, or move some out", maxEntries)
+
+// The walk's own refusals, for errors.Is and for the texts others show
+// of them (uninstall leaves out their advice to share again).
+var (
+	// ErrTooDeep: folders inside nest deeper than the walk goes.
+	ErrTooDeep = fmt.Errorf("folders nested deeper than %d; make the folder shallower, or share a folder further down", maxDepth)
+	// ErrChanging: names inside kept changing while it was walked.
+	ErrChanging = errors.New("names in it keep changing (renamed or removed while share went through it); run the command again once nothing is changing it")
+	// ErrTooManyEntries: more entries inside than the walk's budget.
+	ErrTooManyEntries = errTooMany
+)
 
 // listNames reads the names in the folder h (opened with
 // FILE_LIST_DIRECTORY), but "." and "..", one taken from budget for each,

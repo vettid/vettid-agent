@@ -277,7 +277,11 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	}
 
 	// From here on, every step is tried, and what fails is named.
-	left := func(what string, err error) { u.Left = append(u.Left, fmt.Sprintf("%s (%v)", what, err)) }
+	// err's text may name files inside the state folder, which the
+	// service's account chose: shown escaped.
+	left := func(what string, err error) {
+		u.Left = append(u.Left, fmt.Sprintf("%s (%s)", what, displayText(err.Error())))
+	}
 	done := func(what string) { u.Removed = append(u.Removed, what) }
 
 	// 4. The state folder, looked up again (forget's own start may have
@@ -400,7 +404,10 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	reportShares(u, shares, slots, stateKept || listKept)
 	finishSharesLeft(u, progDir, shares, !accountLeft)
 	for _, p := range sharesAsideThere(progDir) {
-		left(p, errors.New("a list of shared folders an earlier uninstall could not read, moved aside and never read again; an administrator looks at it and deletes it. Until then the program folder stays, and an install of this pairing's name is refused"))
+		if strings.EqualFold(p, shares.SetAside) {
+			continue // named above, as moved aside now
+		}
+		left(p, errors.New("a list of shared folders an earlier uninstall could not read, moved aside and never read again; "+asideAdvice))
 	}
 
 	// kept: what the service needs to start again, for a later

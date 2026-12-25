@@ -369,7 +369,8 @@ program folder (Administrators and SYSTEM only), and running uninstall
 again finishes them; when that list can't be written or read, the state
 folder is kept instead, as the record of the shares. A `shares.left`
 that is not of its form, or that others could change, is moved aside to
-`shares.left.unread` and never read: uninstall names it each time, and
+`shares.left.unread` (or, when that is taken, `shares.left.unread.2` to
+`.9`) and never read: uninstall names it each time, and
 an administrator looks at it and deletes it, since the program folder,
 and so a new install of the pairing's name, waits for that. Uninstall
 waits for no `share`: if one is running, it stops and changes nothing.
