@@ -1,0 +1,554 @@
+package main
+
+// The stub's part in a git transfer (AGENT-PLAN §4.9 "Git transfers",
+// "The bundle's way"). The service never opens a member's path: for a
+// push, the stub reads the agent's bundle (as the member), sends it over
+// the channel's file operation and puts the reference it got in place of
+// the path; for a fetch, it takes the bundle the answer names by
+// reference and puts the path it wrote in its place. Every other line
+// passes byte for byte. The stub is no trust boundary: any program of
+// the member can speak to the channel, and the service checks
+// everything again; what the stub refuses here it refuses so that the
+// agent gets a plain answer.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/vettid/vettid-agent/internal/filexfer"
+	"github.com/vettid/vettid-agent/internal/mcp"
+)
+
+// maxStubLine bounds a line the stub reads whole; a longer one passes
+// through unread (the service refuses it).
+const maxStubLine = 1 << 20
+
+// member is one member of a JSON object, in its order.
+type member struct {
+	name string
+	raw  json.RawMessage
+}
+
+// members reads raw as exactly one JSON object, keeping its members in
+// order and as they are.
+func members(raw []byte) ([]member, bool) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	var ms []member
+	for d.More() {
+		t, err := d.Token()
+		if err != nil {
+			return nil, false
+		}
+		name, ok := t.(string)
+		if !ok {
+			return nil, false
+		}
+		var v json.RawMessage
+		if err := d.Decode(&v); err != nil {
+			return nil, false
+		}
+		ms = append(ms, member{name, v})
+	}
+	if t, err := d.Token(); err != nil || t != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return ms, true
+}
+
+// get is the value of the member named name (exactly), and how many
+// there are.
+func get(ms []member, name string) (json.RawMessage, int) {
+	var v json.RawMessage
+	n := 0
+	for _, m := range ms {
+		if m.name == name {
+			v = m.raw
+			n++
+		}
+	}
+	return v, n
+}
+
+func repeated(ms []member) bool {
+	seen := map[string]bool{}
+	for _, m := range ms {
+		if seen[m.name] {
+			return true
+		}
+		seen[m.name] = true
+	}
+	return false
+}
+
+func encodeObject(ms []member) []byte {
+	b := []byte{'{'}
+	for i, m := range ms {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		k, _ := json.Marshal(m.name)
+		b = append(b, k...)
+		b = append(b, ':')
+		b = append(b, m.raw...)
+	}
+	return append(b, '}')
+}
+
+func jsonString(raw json.RawMessage) (string, bool) {
+	var s string
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// compactID is an id as the service repeats it: compacted, so that a
+// number and a string never match (1 is not "1").
+func compactID(raw json.RawMessage) string {
+	var b bytes.Buffer
+	if json.Compact(&b, raw) != nil {
+		return ""
+	}
+	return b.String()
+}
+
+// callKind is what the stub does with a client's line.
+type callKind int
+
+const (
+	passLine   callKind = iota // byte for byte
+	pushCall                   // a push whose bundle the stub sends
+	watchCall                  // a call whose answer may name a bundle
+	refuseCall                 // answered by the stub
+	cancelNote                 // notifications/cancelled
+)
+
+// classified is a client's line as the stub reads it.
+type classified struct {
+	kind   callKind
+	id     string // compacted
+	why    string // refuseCall's reason
+	bundle string // pushCall's path
+	// top, params and args are the call's members, for the rewriting.
+	top, params, args []member
+}
+
+// classify reads one client line. Only a single tools/call of
+// leash.git_transfer is read closely; anything else passes, a batch
+// included (the service refuses a path in it). A git_transfer call with
+// a member named twice at any of its three levels, a bundle_ref, or
+// both bundle and bundle_ref is refused here.
+func classify(line []byte) classified {
+	top, ok := members(line)
+	if !ok {
+		return classified{kind: passLine}
+	}
+	method, _ := get(top, "method")
+	m, _ := jsonString(method)
+	idRaw, _ := get(top, "id")
+	id := compactID(idRaw)
+	if m == "notifications/cancelled" {
+		params, _ := get(top, "params")
+		pm, _ := members(params)
+		rid, _ := get(pm, "requestId")
+		return classified{kind: cancelNote, id: compactID(rid)}
+	}
+	if m != "tools/call" {
+		return classified{kind: passLine}
+	}
+	params, _ := get(top, "params")
+	pm, ok := members(params)
+	if !ok {
+		return classified{kind: passLine}
+	}
+	nameRaw, _ := get(pm, "name")
+	name, _ := jsonString(nameRaw)
+	switch name {
+	case mcp.ToolCheckStatus:
+		return classified{kind: watchCall, id: id}
+	case mcp.ToolGitTransfer:
+	default:
+		return classified{kind: passLine}
+	}
+	if id == "" {
+		return classified{kind: passLine}
+	}
+	argsRaw, _ := get(pm, "arguments")
+	am, ok := members(argsRaw)
+	if !ok {
+		return classified{kind: passLine}
+	}
+	c := classified{id: id, top: top, params: pm, args: am}
+	if repeated(top) || repeated(pm) || repeated(am) {
+		c.kind, c.why = refuseCall, "a member is named twice"
+		return c
+	}
+	if _, n := get(am, "bundle_ref"); n > 0 {
+		c.kind, c.why = refuseCall, "bundle_ref: the connector sets it; give bundle, the file's path"
+		return c
+	}
+	opRaw, _ := get(am, "op")
+	op, _ := jsonString(opRaw)
+	bundleRaw, n := get(am, "bundle")
+	if op != "push" || n == 0 {
+		// A fetch, or a call the service answers bad_request.
+		c.kind = watchCall
+		return c
+	}
+	b, ok := jsonString(bundleRaw)
+	if !ok || !filepath.IsAbs(b) || filepath.Clean(b) != b || len(b) > 1024 {
+		c.kind, c.why = refuseCall, "bundle: a clean absolute path of at most 1024 bytes"
+		return c
+	}
+	c.kind, c.bundle = pushCall, b
+	return c
+}
+
+// rewritePush is the call with bundle replaced by bundle_ref, in its
+// place; every other member unchanged.
+func (c classified) rewritePush(ref string) []byte {
+	r, _ := json.Marshal(ref)
+	args := make([]member, 0, len(c.args))
+	for _, m := range c.args {
+		if m.name == "bundle" {
+			m = member{"bundle_ref", r}
+		}
+		args = append(args, m)
+	}
+	params := make([]member, 0, len(c.params))
+	for _, m := range c.params {
+		if m.name == "arguments" {
+			m.raw = encodeObject(args)
+		}
+		params = append(params, m)
+	}
+	top := make([]member, 0, len(c.top))
+	for _, m := range c.top {
+		if m.name == "params" {
+			m.raw = encodeObject(params)
+		}
+		top = append(top, m)
+	}
+	return append(encodeObject(top), '\n')
+}
+
+// gitAnswerLine is a tool result in the service's form, with a's JSON as
+// its structured content and its text.
+func gitAnswerLine(id string, a any, isError bool) []byte {
+	body, _ := json.Marshal(a)
+	text, _ := json.Marshal(string(body))
+	isErr := "false"
+	if isError {
+		isErr = "true"
+	}
+	return []byte(`{"jsonrpc":"2.0","id":` + id + `,"result":{"content":[{"type":"text","text":` + string(text) +
+		`}],"structuredContent":` + string(body) + `,"isError":` + isErr + "}}\n")
+}
+
+// refusedLine answers a call the stub refuses, as the service answers
+// bad_request.
+func refusedLine(id, why string) []byte {
+	return gitAnswerLine(id, map[string]string{"status": "error", "code": "bad_request",
+		"message": "The request is not valid: " + why + "."}, true)
+}
+
+// gitStub is one stub session's git part.
+type gitStub struct {
+	// dialFile opens the channel's file operation.
+	dialFile func(ctx context.Context) (io.ReadWriteCloser, error)
+	// dir is where fetched bundles are written: a folder of the member's.
+	dir string
+
+	toService, toClient *lineWriter
+
+	mu      sync.Mutex
+	uploads map[string]context.CancelFunc // by id
+	watched map[string]bool               // ids whose answer may name a bundle
+	wg      sync.WaitGroup
+}
+
+// lineWriter writes whole lines, one at a time.
+type lineWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lineWriter) write(b []byte) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, err := l.w.Write(b)
+	return err
+}
+
+func newGitStub(dialFile func(ctx context.Context) (io.ReadWriteCloser, error), dir string, service, client io.Writer) *gitStub {
+	return &gitStub{dialFile: dialFile, dir: dir, toService: &lineWriter{w: service}, toClient: &lineWriter{w: client},
+		uploads: map[string]context.CancelFunc{}, watched: map[string]bool{}}
+}
+
+// readLines calls line for each line of r (with its newline, if it
+// has one) up to maxStubLine bytes; a longer line goes to long in parts,
+// unread. It returns when r ends (io.EOF) or a call fails.
+func readLines(r io.Reader, line, long func([]byte) error) error {
+	br := bufio.NewReaderSize(r, 64<<10)
+	var cur []byte
+	tooLong := false
+	for {
+		b, err := br.ReadSlice('\n')
+		switch {
+		case tooLong:
+			if e := long(b); e != nil {
+				return e
+			}
+		case len(cur)+len(b) > maxStubLine:
+			tooLong = true
+			if e := long(append(cur, b...)); e != nil {
+				return e
+			}
+			cur = cur[:0]
+		default:
+			cur = append(cur, b...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if !tooLong && len(cur) > 0 {
+			if e := line(cur); e != nil {
+				return e
+			}
+		}
+		cur, tooLong = cur[:0], false
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// fromClient takes the client's lines to the service until in ends.
+func (g *gitStub) fromClient(ctx context.Context, in io.Reader) error {
+	return readLines(in, func(b []byte) error {
+		c := classify(b)
+		switch c.kind {
+		case refuseCall:
+			return g.toClient.write(refusedLine(c.id, c.why))
+		case pushCall:
+			g.startUpload(ctx, c)
+			return nil
+		case watchCall:
+			g.mu.Lock()
+			g.watched[c.id] = true
+			g.mu.Unlock()
+		case cancelNote:
+			g.mu.Lock()
+			cancel := g.uploads[c.id]
+			g.mu.Unlock()
+			if cancel != nil {
+				// The call never reached the service: nothing more is sent
+				// for it, and no answer is owed.
+				cancel()
+				return nil
+			}
+		}
+		return g.toService.write(b)
+	}, g.toService.write)
+}
+
+// startUpload sends the push's bundle without holding up other lines,
+// then the call with its reference. A cancel, or the session's end,
+// ends the upload, and the call is not sent.
+func (g *gitStub) startUpload(ctx context.Context, c classified) {
+	uctx, cancel := context.WithCancel(ctx)
+	g.mu.Lock()
+	if old := g.uploads[c.id]; old != nil {
+		g.mu.Unlock()
+		cancel()
+		_ = g.toClient.write(refusedLine(c.id, "a call with this id is still being sent"))
+		return
+	}
+	g.uploads[c.id] = cancel
+	g.mu.Unlock()
+	g.wg.Add(1)
+	go func() {
+		defer g.wg.Done()
+		defer func() {
+			g.mu.Lock()
+			delete(g.uploads, c.id)
+			g.mu.Unlock()
+			cancel()
+		}()
+		ref, code, why := g.upload(uctx, c.bundle)
+		if uctx.Err() != nil {
+			return
+		}
+		if ref == "" {
+			_ = g.toClient.write(gitAnswerLine(c.id, mcp.GitAnswer{Op: "push", Error: code, Reason: why}, false))
+			return
+		}
+		_ = g.toService.write(c.rewritePush(ref))
+	}()
+}
+
+// upload sends the file at path and answers its reference, or a code
+// and reason.
+func (g *gitStub) upload(ctx context.Context, path string) (ref, code, why string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "bad_bundle", "the bundle can't be opened"
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	switch {
+	case err != nil || !fi.Mode().IsRegular():
+		return "", "bad_bundle", "the bundle is not a regular file"
+	case fi.Size() == 0:
+		return "", "bad_bundle", "the bundle is empty"
+	case fi.Size() > filexfer.MaxBundle:
+		return "", "too_large", "the bundle is over 256 MiB"
+	}
+	h := sha256.New()
+	if n, err := io.Copy(h, io.LimitReader(f, fi.Size()+1)); err != nil || n != fi.Size() {
+		return "", "bad_bundle", "the bundle changed while it was read"
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", "bad_bundle", "the bundle can't be read"
+	}
+	conn, err := g.dialFile(ctx)
+	if err != nil {
+		return "", "bad_bundle", "the bundle could not be handed to the connector service"
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	defer conn.Close()
+	ref, err = filexfer.Upload(conn, fi.Size(), sum, f)
+	var re *filexfer.RefusedError
+	switch {
+	case err == nil:
+		return ref, "", ""
+	case errors.As(err, &re) && re.Code == filexfer.ErrMismatch.Error():
+		return "", "bad_bundle", "the bundle changed while it was sent"
+	case errors.As(err, &re) && re.Code == filexfer.ErrTooLarge.Error():
+		return "", "too_large", "the bundle is over 256 MiB"
+	case errors.As(err, &re):
+		return "", "bad_bundle", "the connector service refused the bundle (" + re.Code + ")"
+	}
+	return "", "bad_bundle", "the bundle could not be handed to the connector service"
+}
+
+// fromService takes the service's lines to the client until conn ends.
+// An answer to a watched call that names a bundle by reference is held
+// while the bundle is taken, without holding up other lines.
+func (g *gitStub) fromService(ctx context.Context, conn io.Reader) error {
+	return readLines(conn, func(b []byte) error {
+		top, ok := members(b)
+		if !ok {
+			return g.toClient.write(b)
+		}
+		idRaw, _ := get(top, "id")
+		id := compactID(idRaw)
+		g.mu.Lock()
+		watched := id != "" && g.watched[id]
+		delete(g.watched, id)
+		g.mu.Unlock()
+		if !watched {
+			return g.toClient.write(b)
+		}
+		a, isErr, ok := gitAnswerIn(top)
+		if !ok || a.BundleRef == "" {
+			return g.toClient.write(b)
+		}
+		g.wg.Add(1)
+		go func() {
+			defer g.wg.Done()
+			_ = g.toClient.write(gitAnswerLine(id, g.download(ctx, a), isErr))
+		}()
+		return nil
+	}, g.toClient.write)
+}
+
+// gitAnswerIn reads a tool result's structured content as a git answer.
+func gitAnswerIn(top []member) (mcp.GitAnswer, bool, bool) {
+	var a mcp.GitAnswer
+	res, _ := get(top, "result")
+	rm, ok := members(res)
+	if !ok {
+		return a, false, false
+	}
+	sc, _ := get(rm, "structuredContent")
+	isErr, _ := get(rm, "isError")
+	d := json.NewDecoder(bytes.NewReader(sc))
+	d.DisallowUnknownFields()
+	if d.Decode(&a) != nil || a.Op != "fetch" {
+		return a, false, false
+	}
+	return a, string(isErr) == "true", true
+}
+
+// download takes the answer's bundle into g.dir and answers with its
+// path. The file is kept only if its length and SHA-256 match the
+// service's; on any failure the answer keeps tip and says that only the
+// file is missing (chosen; not in the spec).
+func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
+	ref := a.BundleRef
+	a.BundleRef = ""
+	missing := func(why string) mcp.GitAnswer {
+		a.OK, a.Bundle, a.Error = false, "", "bundle_missing"
+		a.Reason = "the fetch succeeded and tip is the branch's tip; the bundle could not be handed over: " + why
+		return a
+	}
+	if len(ref) != 32 {
+		return missing("the reference is not in its form")
+	}
+	if err := os.MkdirAll(g.dir, 0o700); err != nil {
+		return missing("its folder can't be made")
+	}
+	final := filepath.Join(g.dir, ref+".bundle")
+	part := final + ".part"
+	f, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return missing("the file can't be made")
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			f.Close()
+			os.Remove(part)
+		}
+	}()
+	conn, err := g.dialFile(ctx)
+	if err != nil {
+		return missing("the connector service's channel can't be opened")
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	defer conn.Close()
+	if _, err := filexfer.Fetch(conn, ref, filexfer.MaxBundle, f); err != nil {
+		return missing(fmt.Sprintf("%v", err))
+	}
+	if err := f.Close(); err != nil {
+		return missing("the file can't be written")
+	}
+	if err := os.Rename(part, final); err != nil {
+		os.Remove(part)
+		ok = true
+		return missing("the file can't be put in place")
+	}
+	ok = true
+	a.Bundle = final
+	return a
+}

@@ -1,0 +1,376 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/filexfer"
+	"github.com/vettid/vettid-agent/internal/mcp"
+)
+
+// lines collects whole writes, one per line.
+type lines struct {
+	mu sync.Mutex
+	ch chan string
+}
+
+func newLines() *lines { return &lines{ch: make(chan string, 100)} }
+
+func (l *lines) Write(p []byte) (int, error) {
+	l.ch <- string(p)
+	return len(p), nil
+}
+
+func (l *lines) next(t *testing.T) string {
+	t.Helper()
+	select {
+	case s := <-l.ch:
+		return s
+	case <-time.After(10 * time.Second):
+		t.Fatal("no line came")
+		return ""
+	}
+}
+
+func (l *lines) none(t *testing.T, within time.Duration) {
+	t.Helper()
+	select {
+	case s := <-l.ch:
+		t.Fatalf("an unexpected line: %.200q", s)
+	case <-time.After(within):
+	}
+}
+
+const stubUser = "S-1-5-21-1-1001"
+
+// stubHarness is a gitStub whose file operation is served by a real
+// store, for stubUser.
+type stubHarness struct {
+	g        *gitStub
+	store    *filexfer.Store
+	toSvc    *lines
+	toClient *lines
+	dials    chan struct{} // one per dial, when set: a dial waits for it
+	closed   chan struct{} // a dialed connection was closed
+}
+
+func newStubHarness(t *testing.T) *stubHarness {
+	t.Helper()
+	st, err := filexfer.Open(filepath.Join(t.TempDir(), "files"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &stubHarness{store: st, toSvc: newLines(), toClient: newLines(), closed: make(chan struct{}, 10)}
+	dial := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		if h.dials != nil {
+			select {
+			case <-h.dials:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		a, b := net.Pipe()
+		go func() { _ = st.Serve(a, stubUser); a.Close() }()
+		return closeSpy{b, h.closed}, nil
+	}
+	h.g = newGitStub(dial, filepath.Join(t.TempDir(), "bundles"), h.toSvc, h.toClient)
+	return h
+}
+
+type closeSpy struct {
+	net.Conn
+	closed chan struct{}
+}
+
+func (c closeSpy) Close() error {
+	select {
+	case c.closed <- struct{}{}:
+	default:
+	}
+	return c.Conn.Close()
+}
+
+// run feeds the client's lines to the stub and returns when it has read
+// them all.
+func (h *stubHarness) run(t *testing.T, ctx context.Context, in string) {
+	t.Helper()
+	if err := h.g.fromClient(ctx, strings.NewReader(in)); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+}
+
+const testItemID = "01JB2Z6V9K3M4N5P6Q7R8S9XYZ"
+
+func gitCall(id, args string) string {
+	return `{"jsonrpc":"2.0","id":` + id + `,"method":"tools/call","params":{"name":"leash.git_transfer","arguments":` + args + "}}\n"
+}
+
+func pushArgs(bundle string) string {
+	b, _ := json.Marshal(bundle)
+	return `{"item_id":"` + testItemID + `","field_id":"token","op":"push","url":"https://git.example.com/o/r.git","branch":"agent/x","id":"` +
+		strings.Repeat("ab", 20) + `","bundle":` + string(b) + `}`
+}
+
+// TestStubPushByReference: a push's bundle goes over the file operation;
+// the call reaching the service names it by reference, in the path's
+// place, every other member unchanged; the reference is the uploader's.
+func TestStubPushByReference(t *testing.T) {
+	h := newStubHarness(t)
+	body := bytes.Repeat([]byte("pack"), 10000)
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, body, 0o600)
+	h.run(t, context.Background(), gitCall("7", pushArgs(bundle)))
+	got := h.toSvc.next(t)
+	var m struct {
+		ID     json.RawMessage `json:"id"`
+		Params struct {
+			Name      string            `json:"name"`
+			Arguments map[string]string `json:"arguments"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(got), &m); err != nil {
+		t.Fatal(err)
+	}
+	ref := m.Params.Arguments["bundle_ref"]
+	if string(m.ID) != "7" || ref == "" || m.Params.Arguments["bundle"] != "" || m.Params.Arguments["branch"] != "agent/x" {
+		t.Fatalf("the call sent: %s", got)
+	}
+	want := strings.Replace(gitCall("7", pushArgs(bundle)), `"bundle":`+mustJSON(bundle), `"bundle_ref":"`+ref+`"`, 1)
+	if got != want {
+		t.Fatalf("the call sent:\n%s\nwant\n%s", got, want)
+	}
+	if _, err := h.store.Take(ref, "S-1-5-21-1-1002"); err == nil {
+		t.Fatal("another user took it")
+	}
+	tk, err := h.store.Take(ref, stubUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(tk.Path); !bytes.Equal(b, body) {
+		t.Fatal("the kept bundle differs")
+	}
+	tk.Release()
+}
+
+func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+// TestStubPassesOtherLines: every other line passes byte for byte, a
+// batch holding a git_transfer with a path and a line over the limit
+// included; a fetch passes unchanged.
+func TestStubPassesOtherLines(t *testing.T) {
+	h := newStubHarness(t)
+	long := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"a":"` + strings.Repeat("z", maxStubLine) + `"}}}` + "\n"
+	in := []string{
+		`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}` + "\n",
+		`{ "jsonrpc" : "2.0", "method" : "notifications/initialized" }` + "\n",
+		"[" + strings.TrimSuffix(gitCall("2", pushArgs(`C:\b\x.bundle`)), "\n") + "]\n",
+		gitCall("3", `{"item_id":"`+testItemID+`","field_id":"token","op":"fetch","url":"https://git.example.com/o/r.git","branch":"main"}`),
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"Name":"leash.git_transfer","arguments":{"bundle":"C:\\b"}}}` + "\n",
+		"not json\n",
+		`{"jsonrpc":"2.0","id":5,"method":"ping"}`,
+	}
+	h.run(t, context.Background(), strings.Join(in[:5], "")+long+strings.Join(in[5:], ""))
+	var got strings.Builder
+	for got.Len() < len(strings.Join(in, ""))+len(long) {
+		got.WriteString(h.toSvc.next(t))
+	}
+	if want := strings.Join(in[:5], "") + long + strings.Join(in[5:], ""); got.String() != want {
+		t.Fatalf("the lines changed (%d bytes, want %d)", got.Len(), len(want))
+	}
+}
+
+// TestStubRefuses: a git_transfer call with a member named twice (at
+// each level), a bundle_ref from the client, both members, or a path not
+// in its form is answered by the stub and never sent.
+func TestStubRefuses(t *testing.T) {
+	h := newStubHarness(t)
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("x"), 0o600)
+	args := pushArgs(bundle)
+	ref := `"bundle_ref":"00112233445566778899aabbccddeeff"`
+	for name, line := range map[string]string{
+		"twice at the top":  strings.Replace(gitCall("1", args), `"jsonrpc":"2.0"`, `"jsonrpc":"2.0","jsonrpc":"2.0"`, 1),
+		"twice in params":   strings.Replace(gitCall("1", args), `"name":"leash.git_transfer"`, `"name":"leash.git_transfer","name":"leash.git_transfer"`, 1),
+		"twice in args":     gitCall("1", strings.Replace(args, `"op":"push"`, `"op":"push","op":"push"`, 1)),
+		"bundle twice":      gitCall("1", strings.Replace(args, `"op":"push"`, `"bundle":"C:\\a","op":"push"`, 1)),
+		"a bundle_ref":      gitCall("1", strings.Replace(args, `"bundle":`+mustJSON(bundle), ref, 1)),
+		"both":              gitCall("1", strings.Replace(args, `"op":"push"`, ref+`,"op":"push"`, 1)),
+		"a fetch with ref":  gitCall("1", `{"op":"fetch",`+ref+`}`),
+		"a relative bundle": gitCall("1", pushArgs("x.bundle")),
+		"a bundle number":   gitCall("1", strings.Replace(args, `"bundle":`+mustJSON(bundle), `"bundle":1`, 1)),
+	} {
+		h.run(t, context.Background(), line)
+		got := h.toClient.next(t)
+		if !strings.Contains(got, `"id":1,`) || !strings.Contains(got, `\"code\":\"bad_request\"`) || !strings.Contains(got, `"isError":true`) {
+			t.Errorf("%s: %s", name, got)
+		}
+		h.toSvc.none(t, 50*time.Millisecond)
+	}
+}
+
+// TestStubUploadDoesNotHoldLines: while a bundle is sent, other lines
+// pass; a cancel of the push ends its upload, and the call is never
+// sent, nor the cancel (the service never saw the call).
+func TestStubUploadDoesNotHoldLines(t *testing.T) {
+	h := newStubHarness(t)
+	h.dials = make(chan struct{})
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("x"), 0o600)
+	ping := `{"jsonrpc":"2.0","id":2,"method":"ping"}` + "\n"
+	cancel := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"p"}}` + "\n"
+	pr, pw := io.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- h.g.fromClient(context.Background(), pr) }()
+	send(t, pw, gitCall(`"p"`, pushArgs(bundle)))
+	send(t, pw, ping)
+	if got := h.toSvc.next(t); got != ping {
+		t.Fatalf("got %q; want the ping", got)
+	}
+	send(t, pw, cancel)
+	h.toSvc.none(t, 200*time.Millisecond)
+	h.toClient.none(t, 10*time.Millisecond)
+	pw.Close()
+	<-done
+	h.g.wg.Wait()
+	h.toSvc.none(t, 10*time.Millisecond)
+
+	// A cancel during the upload itself closes its connection.
+	h = newStubHarness(t)
+	big := filepath.Join(t.TempDir(), "big.bundle")
+	os.WriteFile(big, make([]byte, 4<<20), 0o600)
+	blocked := make(chan struct{})
+	h.g.dialFile = func(ctx context.Context) (io.ReadWriteCloser, error) {
+		a, b := net.Pipe()
+		go func() { <-blocked; a.Close() }() // reads nothing: the upload stalls
+		return closeSpy{b, h.closed}, nil
+	}
+	defer close(blocked)
+	pr, pw = io.Pipe()
+	go func() { done <- h.g.fromClient(context.Background(), pr) }()
+	send(t, pw, gitCall("9", pushArgs(big)))
+	time.Sleep(100 * time.Millisecond)
+	send(t, pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}`+"\n")
+	select {
+	case <-h.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upload's connection was not closed")
+	}
+	pw.Close()
+	<-done
+	h.g.wg.Wait()
+	h.toSvc.none(t, 10*time.Millisecond)
+	h.toClient.none(t, 10*time.Millisecond)
+}
+
+// send writes s to w, failing the test if the stub doesn't take it
+// within 5 s (a stub that holds its input up).
+func send(t *testing.T, w io.Writer, s string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { io.WriteString(w, s); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stub took no more input")
+	}
+}
+
+// answerLine is the service's answer to a call, in its form.
+func answerLine(id string, a mcp.GitAnswer) string {
+	return string(gitAnswerLine(id, a, false))
+}
+
+// TestStubFetchDownload: an answer that names a bundle by reference is
+// taken into the member's folder and answered with its path; the id is
+// matched with its type; a download that fails keeps the tip and says
+// only the file is missing, leaving nothing behind.
+func TestStubFetchDownload(t *testing.T) {
+	h := newStubHarness(t)
+	tip := strings.Repeat("cd", 20)
+	body := []byte("a fetched bundle")
+	src := filepath.Join(t.TempDir(), "out.bundle")
+	os.WriteFile(src, body, 0o600)
+	ref, err := h.store.Offer(stubUser, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.run(t, context.Background(), gitCall("1", `{"op":"fetch"}`)+gitCall(`"2"`, `{"op":"fetch"}`))
+	h.toSvc.next(t)
+	h.toSvc.next(t)
+	// The answer to "1" (a string) is not the answer to 1: it passes.
+	wrong := answerLine(`"1"`, mcp.GitAnswer{Op: "fetch", OK: true, Tip: tip, BundleRef: ref})
+	in := wrong + answerLine("1", mcp.GitAnswer{Op: "fetch", OK: true, Tip: tip, BundleRef: ref}) +
+		answerLine(`"2"`, mcp.GitAnswer{Op: "fetch", OK: true, Tip: tip, BundleRef: strings.Repeat("0", 32)})
+	if err := h.g.fromService(context.Background(), strings.NewReader(in)); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	h.g.wg.Wait()
+	got := map[string]mcp.GitAnswer{}
+	for range 3 {
+		l := h.toClient.next(t)
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Result struct {
+				SC mcp.GitAnswer `json:"structuredContent"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatal(err)
+		}
+		if string(m.ID) == `"1"` && l != wrong {
+			t.Errorf("the answer to \"1\" changed: %s", l)
+		}
+		got[string(m.ID)] = m.Result.SC
+	}
+	a := got["1"]
+	if !a.OK || a.Tip != tip || a.BundleRef != "" || a.Bundle == "" {
+		t.Fatalf("the answer to 1: %+v", a)
+	}
+	if b, _ := os.ReadFile(a.Bundle); !bytes.Equal(b, body) {
+		t.Fatal("the written bundle differs")
+	}
+	b := got[`"2"`]
+	if b.OK || b.Tip != tip || b.Error != "bundle_missing" || b.Bundle != "" || b.BundleRef != "" {
+		t.Fatalf("a failed download: %+v", b)
+	}
+	ents, _ := os.ReadDir(h.g.dir)
+	if len(ents) != 1 {
+		t.Fatalf("the folder holds %d files", len(ents))
+	}
+}
+
+// TestStubDownloadChecked: bytes that don't match the announced length
+// or SHA-256 are not kept, and no .part is left.
+func TestStubDownloadChecked(t *testing.T) {
+	h := newStubHarness(t)
+	sum := sha256.Sum256([]byte("abc"))
+	h.g.dialFile = func(ctx context.Context) (io.ReadWriteCloser, error) {
+		a, b := net.Pipe()
+		go func() {
+			buf := make([]byte, 4096)
+			a.Read(buf)
+			io.WriteString(a, `{"length":3,"sha256":"`+filexfer.SumHex(sum)+`"}`+"\nabd")
+			a.Close()
+		}()
+		return b, nil
+	}
+	h.g.watched[`1`] = true
+	a := h.g.download(context.Background(), mcp.GitAnswer{Op: "fetch", OK: true, Tip: "t", BundleRef: strings.Repeat("1", 32)})
+	if a.OK || a.Error != "bundle_missing" || a.Tip != "t" {
+		t.Fatalf("%+v", a)
+	}
+	if ents, _ := os.ReadDir(h.g.dir); len(ents) != 0 {
+		t.Fatalf("left: %v", ents)
+	}
+}
