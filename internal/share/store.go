@@ -118,7 +118,7 @@ func Parse(b []byte) ([]Record, error) {
 			return nil, ErrBadRecord
 		}
 		for _, o := range rs {
-			if sameFolder(o.Folder, r.Folder) {
+			if SameFolder(o.Folder, r.Folder) {
 				return nil, ErrBadRecord
 			}
 		}
@@ -165,9 +165,10 @@ func save(dir string, rs []Record) error {
 	return nil
 }
 
-// Find returns the index of folder's record in rs, or -1.
+// Find returns the index of folder's record in rs, or -1 (SameFolder:
+// case kept, the drive letter aside).
 func Find(rs []Record, folder string) int {
-	return slices.IndexFunc(rs, func(r Record) bool { return sameFolder(r.Folder, folder) })
+	return slices.IndexFunc(rs, func(r Record) bool { return SameFolder(r.Folder, folder) })
 }
 
 // Begin records a share's change before the client writes the access

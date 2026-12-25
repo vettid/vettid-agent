@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -490,5 +491,55 @@ func TestShareClientExitsWithStderrBlocked(t *testing.T) {
 			}
 			waitRecord(t, th, dir, share.Pending)
 		})
+	}
+}
+
+// In a folder that keeps case, proj and PROJ are two folders: share proj
+// --write, then PROJ read-only, makes two records, PROJ's read-only and
+// proj's still with write; neither replaces the other.
+func TestShareCaseSensitiveFolders(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	cs := filepath.Join(filepath.Dir(testFolder(t)), "cs")
+	if err := os.Mkdir(cs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := windows.UTF16PtrFromString(cs)
+	h, err := windows.CreateFile(u, windows.FILE_WRITE_ATTRIBUTES|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// FileCaseSensitiveInfo (23), FILE_CS_FLAG_CASE_SENSITIVE_DIR.
+	flags := uint32(1)
+	err = windows.SetFileInformationByHandle(h, 23, (*byte)(unsafe.Pointer(&flags)), 4)
+	windows.CloseHandle(h)
+	if err != nil {
+		t.Skipf("case sensitivity can't be set here: %v", err)
+	}
+	lower, upper := filepath.Join(cs, "proj"), filepath.Join(cs, "PROJ")
+	for _, d := range []string{lower, upper} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", lower, true, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share proj --write: %d %q", rc, errOut.String())
+	}
+	if rc := shareFolder("p", upper, false, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share PROJ: %d %q", rc, errOut.String())
+	}
+	rs := records(t, th)
+	if len(rs) != 2 || !strings.HasSuffix(rs[0].Folder, `\proj`) || !rs[0].Write || !strings.HasSuffix(rs[1].Folder, `\PROJ`) || rs[1].Write ||
+		rs[0].State != share.Final || rs[1].State != share.Final {
+		t.Fatalf("records: %+v", rs)
+	}
+	// Each removal takes only its own record.
+	if rc := shareFolder("p", upper, false, true, &out, &errOut); rc != 0 {
+		t.Fatalf("remove PROJ: %d %q", rc, errOut.String())
+	}
+	if rs := records(t, th); len(rs) != 1 || !strings.HasSuffix(rs[0].Folder, `\proj`) || !rs[0].Write {
+		t.Errorf("after PROJ's removal: %+v", rs)
 	}
 }

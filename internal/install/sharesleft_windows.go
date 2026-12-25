@@ -7,11 +7,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/share"
 )
 
 // sharesLeftName is the file in the pairing's program folder that lists
@@ -224,11 +224,12 @@ func asideLeft(dir string) []string {
 	return out
 }
 
-// withoutFolder is folders less folder (compared without regard to case).
+// withoutFolder is folders less folder (share.SameFolder: case kept, the
+// drive letter aside).
 func withoutFolder(folders []string, folder string) []string {
 	out := []string{}
 	for _, d := range folders {
-		if !strings.EqualFold(d, folder) {
+		if !share.SameFolder(d, folder) {
 			out = append(out, d)
 		}
 	}

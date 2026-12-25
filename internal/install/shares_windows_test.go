@@ -1103,3 +1103,15 @@ func TestUninstallSlotNoteEscaped(t *testing.T) {
 		t.Errorf("left: %q", l)
 	}
 }
+
+// Two records whose folders differ only in case (in a folder that keeps
+// case) are two folders: uninstall removes the entries of both.
+func TestUninstallSharesCaseKept(t *testing.T) {
+	f := newFakeUninstall(t)
+	withShares(t, f, "proj", "PROJ")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	steps := strings.Join(f.log, " ")
+	if err != nil || !strings.Contains(steps, "unshare proj") || !strings.Contains(steps, "unshare PROJ") {
+		t.Errorf("Uninstall: %v, steps %s, left %q", err, steps, u.Left)
+	}
+}

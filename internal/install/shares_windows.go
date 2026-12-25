@@ -132,9 +132,11 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 	}
 	out.Unread = strings.Join(unread, "; ")
 	var folders []string
+	// Folders are told apart as the record tells them: with case kept,
+	// the drive letter aside (share.SameFolder).
 	add := func(d string) {
 		for _, f := range folders {
-			if strings.EqualFold(f, d) {
+			if share.SameFolder(f, d) {
 				return
 			}
 		}
@@ -145,10 +147,12 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 			add(d)
 		}
 	}
-	final := map[string]bool{}
+	final := func(d string) bool {
+		i := share.Find(rs, d)
+		return i >= 0 && rs[i].State == share.Final
+	}
 	for _, r := range rs {
 		add(r.Folder)
-		final[strings.ToLower(r.Folder)] = r.State == share.Final
 	}
 	if priorErr {
 		// It may name folders the record doesn't: nothing is removed
@@ -266,7 +270,7 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 		out.Removed = append(out.Removed, d)
 		// Not said after an earlier uninstall's list: that one may have
 		// cleared the folder already.
-		if !had && prior == nil && final[strings.ToLower(d)] {
+		if !had && prior == nil && final(d) {
 			out.NoEntries = append(out.NoEntries, d)
 		}
 		list.Folders = withoutFolder(list.Folders, d)
