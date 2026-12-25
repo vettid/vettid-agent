@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -640,5 +641,55 @@ func TestRealHandleKeptAcrossReadOnly(t *testing.T) {
 		if err := openAs(t, tok, p, windows.FILE_WRITE_DATA, windows.OPEN_EXISTING); err != nil {
 			t.Errorf("runner %d writing after the list set through the kept handle: %v, want it to succeed (the hazard)", i+1, err)
 		}
+	}
+}
+
+// setPrivileged gives path the owner and protected list of the SDDL s,
+// with the backup and restore privileges on, whatever its list allows
+// this process.
+func setPrivileged(t *testing.T, path, s string) {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, _ := sd.Owner()
+	acl, _, _ := sd.DACL()
+	err = withPrivileges(func(windows.Token) error {
+		h, err := ntOpen(0, `\??\`+path, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.SYNCHRONIZE, 0)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, owner, nil, acl, nil)
+	})
+	if err != nil {
+		t.Fatalf("setting %s on %s: %v", s, path, err)
+	}
+}
+
+// A folder owned by SYSTEM whose list gives Administrators only read (no
+// WRITE_DAC) is held and shared: Hold opens it with the backup and
+// restore privileges on, as the walk opens what is inside.
+func TestRealHoldWithoutWriteDAC(t *testing.T) {
+	requireRunners(t)
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	me := a.Member.String()
+	setPrivileged(t, dir, "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;BA)(A;OICI;FR;;;"+me+")")
+	// Given back before the temporary folder is removed.
+	t.Cleanup(func() { setPrivileged(t, dir, "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;"+me+")") })
+	f, err := Hold(dir, nil)
+	if err != nil {
+		t.Fatalf("Hold: %v", err)
+	}
+	defer f.Close()
+	if _, err := f.Apply(a, false); err != nil {
+		t.Errorf("Apply: %v", err)
+	}
+	if s := sddl(t, dir); !strings.Contains(s, testRunner1) {
+		t.Errorf("the runners' entries were not written: %s", s)
 	}
 }

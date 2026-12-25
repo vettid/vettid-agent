@@ -124,7 +124,10 @@ func (e *ConnectorError) Error() string {
 // link), its final path equal to path, not a drive's root, on a fixed
 // local drive that keeps access lists, and not one of own (the
 // connector's folders, as final paths), a folder above one, or a folder
-// inside one. Every check is made on the held handle.
+// inside one. Every check is made on the held handle. It is opened with
+// the backup and restore privileges on, as the walk's opens are, so that
+// a folder whose list gives Administrators no WRITE_DAC can be shared
+// (chosen; not in the spec).
 func Hold(path string, own []string) (*Folder, error) {
 	if !drivePath(path) {
 		return nil, ErrNotDrivePath
@@ -141,8 +144,17 @@ func Hold(path string, own []string) (*Folder, error) {
 	// Opened as walk's opens are (ntOpen): never through a link, and
 	// never waiting on another handle's oplock. A failure's status is
 	// given as its Windows error.
-	h, err := ntOpen(0, `\??\`+path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE|fileTraverse, 0)
+	var h windows.Handle
+	err := withPrivileges(func(windows.Token) error {
+		var oerr error
+		h, oerr = ntOpen(0, `\??\`+path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE|fileTraverse, 0)
+		return oerr
+	})
 	if err != nil {
+		if h != 0 {
+			// Opened, but the thread's return to itself failed.
+			windows.CloseHandle(h)
+		}
 		var st windows.NTStatus
 		if errors.As(err, &st) {
 			err = st.Errno()
