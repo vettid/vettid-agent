@@ -8,6 +8,8 @@ package run
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -572,8 +574,120 @@ func adminOnlyWalk(dir string, ancestors bool) error {
 	}
 }
 
+// dirAttributeAt is dirAttribute, replaced by tests.
+var dirAttributeAt = dirAttribute
+
 // installEntriesAt is installEntries, replaced by tests of the walk.
 var installEntriesAt = installEntries
+
+// maxTreeEntries bounds the entries AdminOnlyTree checks below its root;
+// a tree holding more is refused rather than checked in part. (chosen;
+// not in the spec) Git for Windows 2.56 holds about 9,600. A variable for
+// its test.
+var maxTreeEntries = 50000
+
+// TreeError is AdminOnlyTree's refusal of entries below or at its root:
+// how many were refused and, for the first maxTreeListed, which and why.
+type TreeError struct {
+	Root    string
+	Count   int
+	Refused []TreeEntry
+}
+
+// TreeEntry is one refused entry of a tree.
+type TreeEntry struct {
+	Path string
+	Err  error
+}
+
+// maxTreeListed bounds the refused entries a TreeError names.
+const maxTreeListed = 20
+
+func (e *TreeError) Error() string {
+	first := e.Refused[0]
+	return fmt.Sprintf("%d entries of %s can be changed by an account other than an administrator's; the first: %s %v",
+		e.Count, e.Root, first.Path, first.Err)
+}
+
+// AdminOnlyTree applies the separate-account rule to root and to every
+// folder, file and link below it, at any depth, and the rule for a
+// folder above to each folder above root: each entry one no one but an
+// administrator can change in any way (no other account allowed, no
+// system-directory exception), and no link or other reparse point
+// anywhere, none followed. It goes on past a refused entry, so that its
+// *TreeError counts them all; a folder that can't be listed, or more
+// than maxTreeEntries entries, ends it with a plain error. It is the git
+// transfer's check of git's whole installation (AGENT-PLAN §4.9 "Git
+// transfers", "Which git"). skip, if not nil, names entries below root
+// (by their path relative to it) that are passed by, never opened, when
+// they lack the directory attribute; a folder, junction or folder link
+// of such a name is checked like any other (AGENT-PLAN 0.1.48). An entry
+// whose attributes can't be read is checked.
+func AdminOnlyTree(root string, skip func(rel string) bool) error {
+	// root's name by the same rules as AdminOnlyFolders' (no short name,
+	// stream or trailing dot), then the folders above it.
+	if err := AdminOnlyAncestors(root); err != nil {
+		return err
+	}
+	te := &TreeError{Root: root}
+	refuse := func(p string, err error) {
+		te.Count++
+		if len(te.Refused) < maxTreeListed {
+			te.Refused = append(te.Refused, TreeEntry{Path: p, Err: err})
+		}
+	}
+	if err := adminOnlyAt(root, false); err != nil {
+		refuse(root, err)
+	}
+	n := 0
+	var walk func(dir string) error
+	walk = func(dir string) error {
+		f, err := os.Open(dir)
+		if err != nil {
+			return fmt.Errorf("the folder %s can't be listed: %w", dir, err)
+		}
+		entries, err := f.ReadDir(maxTreeEntries - n + 1)
+		f.Close()
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("the folder %s can't be listed: %w", dir, err)
+		}
+		n += len(entries)
+		if n > maxTreeEntries {
+			return fmt.Errorf("%s holds more than %d entries, too many to check", root, maxTreeEntries)
+		}
+		for _, e := range entries {
+			p := filepath.Join(dir, e.Name())
+			if skip != nil {
+				if rel, err := filepath.Rel(root, p); err == nil && skip(rel) {
+					if dir, err := dirAttributeAt(e); err == nil && !dir {
+						continue
+					}
+				}
+			}
+			err := adminOnlyAt(p, false)
+			if err != nil {
+				refuse(p, err)
+			}
+			// A plain folder that passed is walked; a link or other
+			// reparse point was refused above and is never followed.
+			if err == nil && e.IsDir() && e.Type()&fs.ModeSymlink == 0 && e.Type()&fs.ModeIrregular == 0 {
+				if err := walk(p); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if te.Count == 0 {
+		if err := walk(root); err != nil {
+			return err
+		}
+	}
+	if te.Count > 0 {
+		return te
+	}
+	return nil
+}
 
 // writableAt is writable, replaced by tests of the levels.
 var writableAt = writable
