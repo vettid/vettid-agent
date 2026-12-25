@@ -333,7 +333,7 @@ func checkMemberProbe(t *testing.T, o outcome, vh string) {
 	if p.Err != "" {
 		t.Fatal(p.Err)
 	}
-	for i, who := range []string{"program", "its child"} {
+	for i, who := range []string{"program", "program's child"} {
 		for what, err := range map[string]error{"open for PROCESS_VM_READ": p.VMRead[i], "open for PROCESS_QUERY_INFORMATION|PROCESS_VM_READ": p.QueryAndRead[i]} {
 			if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 				t.Errorf("the member's %s of the %s: %v, want access denied", what, who, err)
