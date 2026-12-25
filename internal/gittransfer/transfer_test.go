@@ -394,3 +394,50 @@ func gitPathOr(t *testing.T) string {
 	}
 	return filepath.Join(t.TempDir(), "git")
 }
+
+// TestPushNewBranchAndMerge: the agent's three bundles (AGENT-PLAN §4.9,
+// "What the agent does") each land: a new branch (<branch> --not
+// --remotes=origin), a branch with main merged into it
+// (origin/<branch>..<branch>), and the whole branch as the fallback for
+// a new branch with no new commit.
+func TestPushNewBranchAndMerge(t *testing.T) {
+	f := newFixture(t)
+	push := func(name, branch, bundle, id string) {
+		t.Helper()
+		tr := f.transfer(t, "x-access-token")
+		tr.Branch = branch
+		res, err := tr.Push(context.Background(), bundle, id)
+		if err != nil || !res.OK || res.Pushed != id {
+			t.Fatalf("%s: %+v, %v", name, res, err)
+		}
+		if got := sh(t, f.srv.repo, "rev-parse", "refs/heads/"+branch); got != id {
+			t.Fatalf("%s: the server's %s is %s, want %s", name, branch, got, id)
+		}
+	}
+	dir := t.TempDir()
+	// A new branch from the member's work.
+	sh(t, f.clone, "checkout", "-q", "-b", "agent/x")
+	b1 := filepath.Join(dir, "new.bundle")
+	sh(t, f.clone, "bundle", "create", "-q", b1, "agent/x", "--not", "--remotes=origin")
+	push("a new branch", "agent/x", b1, sh(t, f.clone, "rev-parse", "agent/x"))
+
+	// main moves on the server; the agent merges it into agent/x and pushes.
+	s := filepath.Join(dir, "s")
+	sh(t, dir, "clone", "-q", f.srv.repo, "s")
+	os.WriteFile(filepath.Join(s, "m"), []byte("m\n"), 0o644)
+	sh(t, s, "add", "m")
+	sh(t, s, "commit", "-q", "-m", "main moves")
+	sh(t, s, "push", "-q", "origin", "main")
+	sh(t, f.clone, "fetch", "-q", "origin")
+	sh(t, f.clone, "merge", "-q", "--no-edit", "origin/main")
+	b2 := filepath.Join(dir, "merge.bundle")
+	sh(t, f.clone, "bundle", "create", "-q", b2, "origin/agent/x..agent/x")
+	push("after merging main", "agent/x", b2, sh(t, f.clone, "rev-parse", "agent/x"))
+
+	// A new branch at an existing commit: the first form is empty, so the
+	// whole branch is bundled.
+	sh(t, f.clone, "branch", "agent/y", "origin/main")
+	b3 := filepath.Join(dir, "whole.bundle")
+	sh(t, f.clone, "bundle", "create", "-q", b3, "agent/y")
+	push("the whole-branch fallback", "agent/y", b3, sh(t, f.clone, "rev-parse", "agent/y"))
+}
