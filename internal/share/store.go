@@ -51,7 +51,10 @@ type Record struct {
 func (r Record) Usable() bool { return r.State == Final }
 
 // MaxShares bounds a pairing's shares (chosen; not in the spec: a
-// binding lists at most 16 folders, VAULT-MESSAGING §10.11).
+// binding lists at most 16 folders, VAULT-MESSAGING §10.11). A removal of
+// a folder with no record may make one more, so that one can always be
+// recorded while its entries are taken off; a record holds at most
+// MaxShares+1.
 const MaxShares = 64
 
 // FileName is the record's file in the state folder.
@@ -109,7 +112,7 @@ func Parse(b []byte) ([]Record, error) {
 	if err := json.Unmarshal(b, &v); err != nil || v.Shares == nil {
 		return nil, ErrBadRecord
 	}
-	if len(*v.Shares) > MaxShares {
+	if len(*v.Shares) > MaxShares+1 {
 		return nil, ErrBadRecord
 	}
 	rs := []Record{}
@@ -214,12 +217,19 @@ func Begin(dir, folder string, write, remove bool) (Record, error) {
 	if i >= 0 {
 		rs[i] = next
 	} else {
-		if len(rs) >= MaxShares {
+		if limit := MaxShares + boolInt(remove); len(rs) >= limit {
 			return Record{}, ErrTooMany
 		}
 		rs = append(rs, next)
 	}
 	return prior, save(dir, rs)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // NestedError: a share inside another shared folder, or holding one, is

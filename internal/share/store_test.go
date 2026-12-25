@@ -145,6 +145,27 @@ func TestMaxShares(t *testing.T) {
 	if _, err := Begin(dir, `C:\f0`, true, false); err != nil {
 		t.Errorf("a recorded folder again: %v", err)
 	}
+	// A removal of a folder with no record passes the limit by one, and
+	// the record is still read; a second such removal, or a share, is
+	// refused then; once it finishes, the record is back to MaxShares.
+	if _, err := Begin(dir, `C:\unrecorded`, false, true); err != nil {
+		t.Fatalf("a removal at the limit: %v", err)
+	}
+	if rs := mustLoad(t, dir); len(rs) != MaxShares+1 {
+		t.Fatalf("records: %d", len(rs))
+	}
+	if _, err := Begin(dir, `C:\another`, false, true); !errors.Is(err, ErrTooMany) {
+		t.Errorf("a second removal past the limit: %v", err)
+	}
+	if _, err := Begin(dir, `C:\another`, false, false); !errors.Is(err, ErrTooMany) {
+		t.Errorf("a share past the limit: %v", err)
+	}
+	if err := Finish(dir, `C:\unrecorded`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if rs := mustLoad(t, dir); len(rs) != MaxShares {
+		t.Errorf("records after the removal: %d", len(rs))
+	}
 }
 
 // A record not of its form is refused, not taken for none.
