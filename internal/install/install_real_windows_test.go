@@ -19,6 +19,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/share"
 )
 
 func requireElevatedInstall(t *testing.T) {
@@ -457,5 +458,23 @@ func TestSharesLeftFile(t *testing.T) {
 	big := &sharesLeft{Runners: want.Runners, Member: want.Member, Folders: []string{strings.Repeat("x", maxSharesLeft)}}
 	if err := writeSharesLeft(dir, big); err == nil {
 		t.Error("a list too large was written")
+	}
+	// The list from the fullest record a share can make (65 folders of
+	// 4,096 bytes, each byte escaped in JSON) is written and read back.
+	full := &sharesLeft{Runners: want.Runners, Member: want.Member}
+	for n := 0; n <= share.MaxShares; n++ {
+		f := fmt.Sprintf(`C:\%02d`, n)
+		full.Folders = append(full.Folders, f+strings.Repeat("&", 4096-len(f)))
+	}
+	if err := os.Remove(filepath.Join(dir, sharesLeftName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSharesLeft(dir, full); err != nil {
+		t.Fatalf("the list from a full record: %v", err)
+	}
+	if got, err := readSharesLeft(dir); err != nil {
+		t.Errorf("reading the list from a full record: %v", err)
+	} else if len(got.Folders) != share.MaxShares+1 {
+		t.Errorf("read back %d folders, want %d", len(got.Folders), share.MaxShares+1)
 	}
 }

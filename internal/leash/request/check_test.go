@@ -258,3 +258,56 @@ func TestCatalogCheckWithheldInHand(t *testing.T) {
 		t.Errorf("CatalogCheck: %v, want ErrNotInTime", err)
 	}
 }
+
+// The same, when asking again first checks the session with the vault (as
+// after a resume or a clock jump) and that check is slow: the check's call
+// is not held by it, since the copy in hand was known to be without the
+// value before the session check began.
+func TestCatalogCheckWithheldSlowVerify(t *testing.T) {
+	e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+		if n == 1 {
+			return ok(`{"items":[],"withheld":true}`), nil
+		}
+		return ok(`{"items":[]}`), nil
+	}, func(o *Options) {
+		o.Log = slog.New(slowLog{Handler: slog.NewTextHandler(io.Discard, nil), msg: "agent.request answered without the value", delay: 250 * time.Millisecond})
+	})
+	e.acc.mu.Lock()
+	e.acc.verifyDelay = 2 * time.Second
+	e.acc.mu.Unlock()
+	start := time.Now()
+	_, err := e.c.CatalogCheck(context.Background())
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("answered after %v: it waited for the session check of the request asked again", d)
+	}
+	if !errors.Is(err, ErrNotInTime) {
+		t.Errorf("CatalogCheck: %v, want ErrNotInTime", err)
+	}
+}
+
+// TestCatalogCheckBudgetEndsDuringVerify: the answer without the value
+// comes within the budget, and the budget ends while the request asked
+// again waits for its session check. The call returns then, not after
+// the check and the second answer.
+func TestCatalogCheckBudgetEndsDuringVerify(t *testing.T) {
+	e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+		if n == 1 {
+			return ok(`{"items":[],"withheld":true}`), nil
+		}
+		time.Sleep(3 * time.Second)
+		return ok(`{"items":[]}`), nil
+	}, func(o *Options) {
+		o.Attempt = 10 * time.Second
+	})
+	e.acc.mu.Lock()
+	e.acc.verifyDelay = time.Second
+	e.acc.mu.Unlock()
+	start := time.Now()
+	_, err := e.c.CatalogCheck(context.Background())
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Errorf("answered after %v: it waited past its budget for the request asked again", d)
+	}
+	if !errors.Is(err, ErrNotInTime) {
+		t.Errorf("CatalogCheck: %v, want ErrNotInTime", err)
+	}
+}
