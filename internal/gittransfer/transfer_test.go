@@ -213,10 +213,14 @@ func wantHeader(user string) string {
 func TestPushAndFetch(t *testing.T) {
 	f := newFixture(t)
 	tr := f.transfer(t, "x-access-token")
+	n := 0
+	tr.Start = func(sctx context.Context, c Command) (Process, error) { n++; return execStart(sctx, c) }
+	start := time.Now()
 	res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id)
 	if err != nil || !res.OK || res.Pushed != f.id {
 		t.Fatalf("Push: %+v, %v", res, err)
 	}
+	t.Logf("a whole push: %d commands in %v", n, time.Since(start).Round(time.Millisecond))
 	if got := sh(t, f.srv.repo, "rev-parse", "main"); got != f.id {
 		t.Fatalf("the server's main is %s, want %s", got, f.id)
 	}
@@ -240,7 +244,11 @@ func TestPushAndFetch(t *testing.T) {
 	tip := sh(t, f.srv.repo, "rev-parse", "main")
 	tr = f.transfer(t, "oauth2")
 	out := filepath.Join(tr.Work, "out.bundle")
+	n = 0
+	tr.Start = func(sctx context.Context, c Command) (Process, error) { n++; return execStart(sctx, c) }
+	start = time.Now()
 	res, err = tr.Fetch(limitCtx(t), out, []string{f.id})
+	t.Logf("a whole fetch: %d commands in %v", n, time.Since(start).Round(time.Millisecond))
 	if err != nil || !res.OK || res.Tip != tip || res.Bundle != out || res.UpToDate {
 		t.Fatalf("Fetch: %+v, %v", res, err)
 	}
