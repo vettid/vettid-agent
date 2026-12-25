@@ -420,6 +420,56 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 	return res, sl.reason
 }
 
+// ErrEndNotConfirmed: EndOne could not confirm a run's end, or finish a
+// refused start's cleanup. The lease is then done as Done does it (the
+// slot out of use until Tidy confirms the end), and no further run
+// starts in it.
+var ErrEndNotConfirmed = errors.New("runslots: the run's end is not confirmed")
+
+// EndOne ends one run of a lease that runs several, one after another (a
+// git transfer: AGENT-PLAN §4.9, each command in a job of its own within
+// one lease of the slot). run is the started run (nil if Start refused),
+// startErr Start's error. Once run's end is confirmed (runstart.Run.End:
+// the job terminated, confirmed empty and closed) and a refused start's
+// pending cleanup is finished (runstart.Error.Finish), the lease stays in
+// use with its folders, for the next Arm and Start: the slot is never
+// free in between, so no other run gets it. Otherwise the lease is done
+// as Done does it, and the error wraps ErrEndNotConfirmed. The lease's
+// last run is ended with Done, as a single run's is; AfterEnd runs only
+// there.
+func (l *Lease) EndOne(run *runstart.Run, startErr error) (runstart.EndResult, error) {
+	s := l.s
+	s.mu.Lock()
+	sl := l.sl
+	if sl.state != InUse || sl.gen != l.gen {
+		s.mu.Unlock()
+		return runstart.EndResult{}, errors.New("runslots: the lease is already done")
+	}
+	var res runstart.EndResult
+	var err error
+	if run != nil {
+		res, err = endRun(run)
+	}
+	var re *runstart.Error
+	if err == nil && errors.As(startErr, &re) && re.Pending {
+		err = re.Finish()
+	}
+	if err == nil {
+		sl.started, sl.live, sl.armed = false, nil, false
+		s.mu.Unlock()
+		return res, nil
+	}
+	s.mu.Unlock()
+	// Done tries the end once more, then leaves it to Tidy.
+	dres, derr := l.done(run, startErr, nil)
+	if run == nil {
+		res = dres
+	} else if derr == nil {
+		res = dres
+	}
+	return res, errors.Join(ErrEndNotConfirmed, err, derr)
+}
+
 // Unusable keeps slot n out of use for as long as these slots are open,
 // for reason: its runner's stored password was refused, so no run could
 // sign it on. Tidy never clears it. A slot in use is refused.

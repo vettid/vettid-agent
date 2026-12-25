@@ -430,3 +430,45 @@ func TestDoneUnusableHoldsTheSlot(t *testing.T) {
 		t.Error("the retiring slot did not carry its unusable reason during the cleanup")
 	}
 }
+
+// EndOne finishes a refused start's pending cleanup before the lease
+// goes on; a cleanup that doesn't finish ends the lease as Done would,
+// and Tidy frees the slot once it does.
+func TestEndOneRefusal(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tries := 0
+	ok := true
+	refusal := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		tries++
+		if ok {
+			return nil
+		}
+		return errors.New("the job is not confirmed ended")
+	})
+	if _, err := l.EndOne(nil, fmt.Errorf("starting: %w", refusal)); err != nil || tries != 1 {
+		t.Fatalf("EndOne: %v, %d tries", err, tries)
+	}
+	wantState(t, s, 1, InUse)
+
+	ok = false
+	refusal = runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal"), func() error {
+		if ok {
+			return nil
+		}
+		return errors.New("the job is not confirmed ended")
+	})
+	if _, err := l.EndOne(nil, refusal); !errors.Is(err, ErrEndNotConfirmed) {
+		t.Fatalf("EndOne: %v", err)
+	}
+	wantState(t, s, 1, OutOfUse)
+	s.Tidy()
+	wantState(t, s, 1, OutOfUse)
+	ok = true
+	s.Tidy()
+	wantState(t, s, 1, Free)
+}
