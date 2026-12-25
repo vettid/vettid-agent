@@ -96,6 +96,7 @@ func (j *gitJob) transferWith(ctx context.Context, res *request.Result) (*mcp.Gi
 	}
 	tr := &gittransfer.Transfer{Git: j.g.Git(), Work: j.g.Work(), URL: j.c.URL, Branch: j.c.Branch,
 		User: res.Run.Git.User, Secret: res.Run.Value, Start: gitStarter(j.g)}
+	tweakTransfer(tr)
 	var r gittransfer.Result
 	var err error
 	switch j.c.Op {

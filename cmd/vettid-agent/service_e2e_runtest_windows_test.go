@@ -128,6 +128,9 @@ func realRunAndStopRule(t *testing.T, in *installed) {
 	if !strings.Contains(a.Output, "ran-as-the-runner") || strings.Contains(a.Output, "to-standard-error") || !strings.Contains(a.ErrOutput, "to-standard-error") {
 		t.Errorf("standard output %q, standard error %q: want each line on its own", a.Output, a.ErrOutput)
 	}
+	// A whole git transfer through the service's starter (A3.10e), while
+	// both runners are set and denied scheduled tasks.
+	t.Run("a whole git push and fetch", func(t *testing.T) { realGitTransfer(t, in) })
 	// A run can't schedule a task: schtasks, run as the runner, fails,
 	// and no task of that name exists after.
 	schtasks := finalPath(t, filepath.Join(sys, "schtasks.exe"))
