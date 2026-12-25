@@ -275,3 +275,45 @@ func TestParseSum(t *testing.T) {
 		}
 	}
 }
+
+// TestDownloadHeldAcrossForget: a download that has begun keeps its file
+// through Forget (a kept answer's expiry, or the link's close) and Clear
+// (a lost pairing): the reader reads it whole; no new download starts;
+// the file goes when the reader closes.
+func TestDownloadHeldAcrossForget(t *testing.T) {
+	for _, how := range []string{"forget", "clear"} {
+		s, _ := newStore(t)
+		body := bytes.Repeat([]byte("bundle "), 20000)
+		ref, err := s.OfferFile(alice, bytes.NewReader(body), int64(len(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := s.Send(ref, alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := make([]byte, 1000)
+		if _, err := io.ReadFull(d, first); err != nil {
+			t.Fatal(err)
+		}
+		if how == "forget" {
+			s.Forget(ref)
+		} else {
+			s.Clear()
+		}
+		if got := files(t, s); len(got) != 1 {
+			t.Fatalf("%s: the file being read was removed: %v", how, got)
+		}
+		if _, err := s.Send(ref, alice); !errors.Is(err, ErrUnknownRef) {
+			t.Fatalf("%s: a new download started: %v", how, err)
+		}
+		rest, err := io.ReadAll(d)
+		if err != nil || !bytes.Equal(append(first, rest...), body) {
+			t.Fatalf("%s: read %d bytes, %v", how, len(first)+len(rest), err)
+		}
+		d.Close()
+		if got := files(t, s); len(got) != 0 {
+			t.Fatalf("%s: the file stays after the reader closed: %v", how, got)
+		}
+	}
+}

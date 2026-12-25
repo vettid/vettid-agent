@@ -74,6 +74,21 @@ type entry struct {
 	sum     [32]byte
 	created time.Time
 	taken   bool
+	// reading: a download has begun and its reader is open; the file is
+	// removed only once it closes (release).
+	reading bool
+}
+
+// removeLocked removes ref's entry and, unless a reader holds it, its
+// file; a file being read goes when its reader closes. No new download
+// starts either way: the entry is gone. The caller holds mu.
+func (s *Store) removeLocked(ref string, e *entry) {
+	if s.files[ref] == e {
+		delete(s.files, ref)
+	}
+	if e.path != "" && !e.reading {
+		_ = os.Remove(e.path)
+	}
 }
 
 // Store is the files of one pairing's service.
@@ -164,11 +179,17 @@ func (s *Store) drop(ref string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.files[ref]; e != nil {
-		if e.path != "" {
-			_ = os.Remove(e.path)
-		}
-		delete(s.files, ref)
+		s.removeLocked(ref, e)
 	}
+}
+
+// release ends e's download: its reader has closed, so its file is
+// removed, and its entry if still there.
+func (s *Store) release(ref string, e *entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e.reading = false
+	s.removeLocked(ref, e)
 }
 
 // deadliner is a connection whose reads can be bounded.
@@ -342,14 +363,14 @@ func (s *Store) Send(ref, user string) (*Download, error) {
 		s.mu.Unlock()
 		return nil, ErrUnknownRef
 	}
-	e.taken = true
+	e.taken, e.reading = true, true
 	s.mu.Unlock()
 	f, err := os.Open(e.path)
 	if err != nil {
-		s.drop(ref)
+		s.release(ref, e)
 		return nil, err
 	}
-	return &Download{Size: e.size, Sum: e.sum, ReadCloser: &dropOnClose{f: f, drop: func() { s.drop(ref) }}}, nil
+	return &Download{Size: e.size, Sum: e.sum, ReadCloser: &dropOnClose{f: f, drop: func() { s.release(ref, e) }}}, nil
 }
 
 type dropOnClose struct {
@@ -366,18 +387,18 @@ func (d *dropOnClose) Close() error {
 }
 
 // Forget deletes ref's file whatever its state (a refused request, a
-// denial, a stop, a lost pairing).
+// denial, a stop, a lost pairing, a kept answer that expired). A
+// download that has begun keeps it until its reader closes; no new one
+// starts.
 func (s *Store) Forget(ref string) { s.drop(ref) }
 
-// Clear deletes every file (the pairing is lost, or the service stops).
+// Clear deletes every file (the pairing is lost, or the service stops);
+// one being downloaded goes when its reader closes.
 func (s *Store) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for ref, e := range s.files {
-		if e.path != "" {
-			_ = os.Remove(e.path)
-		}
-		delete(s.files, ref)
+		s.removeLocked(ref, e)
 	}
 }
 
