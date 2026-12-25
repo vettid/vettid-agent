@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -282,5 +283,99 @@ func TestLoadDuringChanges(t *testing.T) {
 	close(stop)
 	if err := <-readErr; err != nil {
 		t.Errorf("Load: %v", err)
+	}
+}
+
+// A record whose folder differs only in case and has the same identity is
+// the same folder renamed: it is changed, under the new spelling (prior
+// is the old record); with another identity, or none, it is another
+// folder.
+func TestBeginRenamedInCase(t *testing.T) {
+	dir := t.TempDir()
+	id, other := FolderID(1, 2, 3), FolderID(1, 2, 4)
+	if _, err := BeginAs(dir, `C:\m\Proj`, id, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\m\Proj`, true, false); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := BeginAs(dir, `C:\m\proj`, id, false, false)
+	if err != nil || prior.Folder != `C:\m\Proj` || !prior.Write {
+		t.Fatalf("renamed: %+v %v", prior, err)
+	}
+	if err := Finish(dir, `C:\m\proj`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if rs := mustLoad(t, dir); len(rs) != 1 || rs[0].Folder != `C:\m\proj` || rs[0].Write || rs[0].ID != id {
+		t.Fatalf("records: %+v", rs)
+	}
+	if _, err := BeginAs(dir, `C:\m\PROJ`, other, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BeginAs(dir, `C:\m\pROJ`, "", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if rs := mustLoad(t, dir); len(rs) != 3 {
+		t.Errorf("another identity, or none, is another folder: %+v", rs)
+	}
+}
+
+// An identity not of its form is refused when read.
+func TestParseRefusesBadID(t *testing.T) {
+	for _, id := range []string{"x", FolderID(1, 2, 3) + "0", "0000000100000002000000003"} {
+		b := fmt.Sprintf(`{"shares":[{"folder":"C:\\a","write":false,"state":"final","id":%q}]}`, id)
+		if _, err := Parse([]byte(b)); !errors.Is(err, ErrBadRecord) {
+			t.Errorf("%q: %v", id, err)
+		}
+	}
+}
+
+// With MaxShares shares and an unfinished removal of a folder with no
+// record, sharing that folder is refused: it would be share 65.
+func TestMaxSharesRemovalThenShare(t *testing.T) {
+	dir := t.TempDir()
+	for i := range MaxShares {
+		if _, err := Begin(dir, fmt.Sprintf(`C:\f%d`, i), false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Begin(dir, `C:\x`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Begin(dir, `C:\x`, false, false); !errors.Is(err, ErrTooMany) {
+		t.Errorf("a share of the folder being removed, past the limit: %v", err)
+	}
+	// Below the limit it may become a share again.
+	if err := Finish(dir, `C:\f0`, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Begin(dir, `C:\f0`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := Finish(dir, `C:\f0`, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Begin(dir, `C:\x`, false, false); err != nil {
+		t.Errorf("a share of it below the limit: %v", err)
+	}
+}
+
+// A record that would be larger than Load reads is refused, and the one
+// there is kept.
+func TestRecordFull(t *testing.T) {
+	dir := t.TempDir()
+	long := `C:\` + strings.Repeat("&", 4000)
+	var err error
+	n := 0
+	for ; n < MaxShares; n++ {
+		if _, err = Begin(dir, fmt.Sprintf(`%s\%d`, long, n)[:3]+fmt.Sprintf("%d", n)+long[3:], false, false); err != nil {
+			break
+		}
+	}
+	if !errors.Is(err, ErrRecordFull) {
+		t.Fatalf("after %d shares: %v", n, err)
+	}
+	if rs := mustLoad(t, dir); len(rs) != n {
+		t.Errorf("records: %d, want %d", len(rs), n)
 	}
 }

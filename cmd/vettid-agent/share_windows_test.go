@@ -605,3 +605,36 @@ func TestShareOutputEscaped(t *testing.T) {
 		t.Errorf("stderr: %q", e)
 	}
 }
+
+// A shared folder renamed only in case, then shared again under its new
+// name (read-only now), keeps one record: the old one, under the new
+// spelling; a removal then leaves no record.
+func TestShareRenamedInCase(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	base := filepath.Dir(testFolder(t))
+	old, renamed := filepath.Join(base, "Proj"), filepath.Join(base, "proj")
+	if err := os.Mkdir(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", old, true, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share Proj --write: %d %q", rc, errOut.String())
+	}
+	if err := os.Rename(old, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if rc := shareFolder("p", renamed, false, false, &out, &errOut); rc != 0 {
+		t.Fatalf("share proj: %d %q", rc, errOut.String())
+	}
+	rs := records(t, th)
+	if len(rs) != 1 || !strings.HasSuffix(rs[0].Folder, `\proj`) || rs[0].Write || rs[0].State != share.Final {
+		t.Fatalf("records after the rename: %+v", rs)
+	}
+	if rc := shareFolder("p", renamed, false, true, &out, &errOut); rc != 0 {
+		t.Fatalf("remove proj: %d %q", rc, errOut.String())
+	}
+	if rs := records(t, th); len(rs) != 0 {
+		t.Errorf("records after the removal: %+v", rs)
+	}
+}

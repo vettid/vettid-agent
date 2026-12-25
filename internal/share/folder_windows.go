@@ -57,6 +57,9 @@ type Folder struct {
 	Path string
 	// until, when set (SetDeadline), stops a walk that passes it.
 	until time.Time
+	// ID is the folder's identity on its volume (FolderID), as the handle
+	// reads it.
+	ID string
 }
 
 // SetDeadline makes Apply and Remove stop with ErrOutOfTime once t has
@@ -214,6 +217,7 @@ func (f *Folder) check(path string, own []string) error {
 		}
 	}
 	f.Path = final
+	f.ID = FolderID(info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
 	return nil
 }
 

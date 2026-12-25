@@ -75,7 +75,7 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 		return dialFailed("share", channel.OpShare, err, stderr)
 	}
 	defer conn.Close()
-	if err := channel.SendShare(conn, channel.ShareRequest{Folder: f.Path, Write: write, Remove: remove}); err != nil {
+	if err := channel.SendShare(conn, channel.ShareRequest{Folder: f.Path, Write: write, Remove: remove, ID: f.ID}); err != nil {
 		return fail(fmt.Sprintf("the connector service's channel failed: %v", err))
 	}
 	plan, code, err := channel.ReadSharePlan(conn, stdout)

@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -44,6 +45,12 @@ type Record struct {
 	Write bool `json:"write"`
 	// State is Pending, Final or Removing.
 	State string `json:"state"`
+	// ID is the folder's identity on its volume (FolderID) as the client's
+	// held handle read it; empty in a record from before it was kept. A
+	// share of a folder whose path differs from a record's only in case,
+	// with the same ID, is that record's folder renamed (chosen; not in
+	// the spec).
+	ID string `json:"id,omitempty"`
 }
 
 // Usable reports whether a run may start in the folder: its share is
@@ -75,6 +82,8 @@ var (
 	ErrTooMany = fmt.Errorf("this pairing has %d shared folders already, the most it may have", MaxShares)
 	// ErrBadRecord: the file is not of its form.
 	ErrBadRecord = errors.New("the record of shared folders is not of its form")
+	// ErrRecordFull: the record would be larger than Load reads.
+	ErrRecordFull = fmt.Errorf("the record of shared folders would be larger than %d bytes; remove a share first", MaxFile)
 )
 
 // recordMu is held around every read of the record in this process, and
@@ -121,6 +130,7 @@ func Parse(b []byte) ([]Record, error) {
 			Folder string `json:"folder"`
 			Write  *bool  `json:"write"`
 			State  string `json:"state"`
+			ID     string `json:"id"`
 		} `json:"shares"`
 	}
 	if err := json.Unmarshal(b, &v); err != nil || v.Shares == nil {
@@ -131,7 +141,7 @@ func Parse(b []byte) ([]Record, error) {
 	}
 	rs := []Record{}
 	for _, r := range *v.Shares {
-		if r.Folder == "" || r.Write == nil || (r.State != Pending && r.State != Final && r.State != Removing) {
+		if r.Folder == "" || r.Write == nil || (r.State != Pending && r.State != Final && r.State != Removing) || (r.ID != "" && !ValidID(r.ID)) {
 			return nil, ErrBadRecord
 		}
 		for _, o := range rs {
@@ -139,7 +149,7 @@ func Parse(b []byte) ([]Record, error) {
 				return nil, ErrBadRecord
 			}
 		}
-		rs = append(rs, Record{Folder: r.Folder, Write: *r.Write, State: r.State})
+		rs = append(rs, Record{Folder: r.Folder, Write: *r.Write, State: r.State, ID: r.ID})
 	}
 	return rs, nil
 }
@@ -153,6 +163,9 @@ func save(dir string, rs []Record) error {
 	b, err := json.Marshal(file{Shares: rs})
 	if err != nil {
 		return err
+	}
+	if len(b) > MaxFile {
+		return ErrRecordFull
 	}
 	tmp, err := os.CreateTemp(dir, FileName+".*.tmp")
 	if err != nil {
@@ -195,6 +208,14 @@ func Find(rs []Record, folder string) int {
 // Write kept (a removal of a folder with no record is recorded too, with
 // Write true: what its list holds is not known).
 func Begin(dir, folder string, write, remove bool) (Record, error) {
+	return BeginAs(dir, folder, "", write, remove)
+}
+
+// BeginAs is Begin with the folder's identity id (FolderID; "" when not
+// known): a record whose folder differs from folder only in case and has
+// the same id is the same folder renamed in case, and is the one changed,
+// now under folder's spelling.
+func BeginAs(dir, folder, id string, write, remove bool) (Record, error) {
 	recordMu.Lock()
 	defer recordMu.Unlock()
 	rs, err := load(dir)
@@ -202,6 +223,9 @@ func Begin(dir, folder string, write, remove bool) (Record, error) {
 		return Record{}, err
 	}
 	i := Find(rs, folder)
+	if i < 0 && id != "" {
+		i = slices.IndexFunc(rs, func(r Record) bool { return r.ID == id && strings.EqualFold(r.Folder, folder) })
+	}
 	var prior Record
 	if i >= 0 {
 		prior = rs[i]
@@ -221,7 +245,10 @@ func Begin(dir, folder string, write, remove bool) (Record, error) {
 			}
 		}
 	}
-	next := Record{Folder: folder}
+	next := Record{Folder: folder, ID: id}
+	if id == "" && i >= 0 {
+		next.ID = prior.ID
+	}
 	switch {
 	case remove && i >= 0:
 		next.Write, next.State = prior.Write, Removing
@@ -230,10 +257,24 @@ func Begin(dir, folder string, write, remove bool) (Record, error) {
 	default:
 		next.Write, next.State = write || (i >= 0 && prior.Write), Pending
 	}
+	// At most MaxShares records that are not removals; a removal of a
+	// folder with no record may make one more record (MaxShares+1 in
+	// all), and such a record never becomes a share past MaxShares.
+	if !remove {
+		shares := 0
+		for j, r := range rs {
+			if j != i && r.State != Removing {
+				shares++
+			}
+		}
+		if shares >= MaxShares {
+			return Record{}, ErrTooMany
+		}
+	}
 	if i >= 0 {
 		rs[i] = next
 	} else {
-		if limit := MaxShares + boolInt(remove); len(rs) >= limit {
+		if len(rs) >= MaxShares+1 {
 			return Record{}, ErrTooMany
 		}
 		rs = append(rs, next)
@@ -241,11 +282,24 @@ func Begin(dir, folder string, write, remove bool) (Record, error) {
 	return prior, save(dir, rs)
 }
 
-func boolInt(b bool) int {
-	if b {
-		return 1
+// ValidID reports whether s is of FolderID's form.
+func ValidID(s string) bool {
+	if len(s) != 25 || s[8] != '-' {
+		return false
 	}
-	return 0
+	for k, c := range s {
+		if k != 8 && !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// FolderID is a folder's identity as a record keeps it: its volume's
+// serial number and its file index, in lowercase hex ("vvvvvvvv-" and 16
+// digits).
+func FolderID(vol, hi, lo uint32) string {
+	return fmt.Sprintf("%08x-%08x%08x", vol, hi, lo)
 }
 
 // NestedError: a share inside another shared folder, or holding one, is
@@ -286,7 +340,7 @@ func Finish(dir, folder string, write, remove bool) error {
 	if remove {
 		rs = slices.Delete(rs, i, i+1)
 	} else {
-		rs[i] = Record{Folder: rs[i].Folder, Write: write, State: Final}
+		rs[i] = Record{Folder: rs[i].Folder, Write: write, State: Final, ID: rs[i].ID}
 	}
 	return save(dir, rs)
 }

@@ -46,6 +46,11 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 		out.exit(1)
 		return
 	}
+	if req.ID != "" && !share.ValidID(req.ID) {
+		fmt.Fprintln(out, "The share request could not be read.")
+		out.exit(1)
+		return
+	}
 	if err := share.CheckFolder(req.Folder, h.ShareOwn); err != nil {
 		fmt.Fprintf(out, "%s can't be shared: %v\n", req.Folder, err)
 		out.exit(1)
@@ -74,7 +79,7 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 		// only for its plan to fail to go out.
 		deadline(requestWait)
 	}
-	prior, err := share.Begin(h.Dir, req.Folder, req.Write, req.Remove)
+	prior, err := share.BeginAs(h.Dir, req.Folder, req.ID, req.Write, req.Remove)
 	if err != nil {
 		fmt.Fprintf(out, "The share can't be recorded, so nothing was changed: %v\n", err)
 		out.exit(1)
