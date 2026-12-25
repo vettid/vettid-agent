@@ -43,7 +43,11 @@ type Report struct {
 	// is why the launcher stopped.
 	Steps []Step `json:"steps"`
 
-	// The rest is in the final report only.
+	// The rest is set as the steps run, and a frame carries what is set
+	// when it is sent. The early report (sent before the secret is read)
+	// carries the working folder's fields, its entry and the read-only
+	// check, which the service decides on before it writes the secret;
+	// the program's handles and the image are in the final report only.
 
 	// CwdFinal is the working folder's final path, from the held handle.
 	CwdFinal string `json:"cwd_final,omitempty"`

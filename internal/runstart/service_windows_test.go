@@ -338,6 +338,12 @@ type scenario struct {
 	// before the program's resume, take slowSetUp; the resume's time is
 	// recorded, to see where Start takes the run's deadline from.
 	SlowSetUp bool `json:"slow_set_up,omitempty"`
+	// ReadOnly asks for the read-only check, on a cwd whose protected list
+	// gives the runner read only, or with RunnerWrites full control.
+	ReadOnly     bool `json:"read_only,omitempty"`
+	RunnerWrites bool `json:"runner_writes,omitempty"`
+	// Outside sets CwdWithin to a sibling of cwd.
+	Outside bool `json:"outside,omitempty"`
 }
 
 // slowLimit and slowSetUp: the SlowSetUp scenario's run time limit and
@@ -379,9 +385,13 @@ type outcome struct {
 	// HeldAtResume says the held folder had passed to the starter, and
 	// was not closed, when the program's resume was tried; Closes counts
 	// its closes (heldWrap). Tag is the link read's tag on a refusal.
-	HeldAtResume bool   `json:"held_at_resume,omitempty"`
-	Closes       int    `json:"closes,omitempty"`
-	Tag          uint32 `json:"tag,omitempty"`
+	HeldAtResume bool `json:"held_at_resume,omitempty"`
+	// SecretWritten says a write to the secret pipe was made; Resumed that
+	// the program's resume was tried.
+	SecretWritten bool   `json:"secret_written,omitempty"`
+	Resumed       bool   `json:"resumed,omitempty"`
+	Closes        int    `json:"closes,omitempty"`
+	Tag           uint32 `json:"tag,omitempty"`
 	// SentinelInheritable says the sentinel's handle was inheritable in
 	// the service through the start.
 	SentinelInheritable bool `json:"sentinel_inheritable,omitempty"`
@@ -446,6 +456,15 @@ var scenarios = []scenario{
 	{Name: "sentinel", Hooks: "sentinel", Sentinel: true},
 	{Name: "outlive", Outlive: true},
 	{Name: "deadline-at-resume", SlowSetUp: true},
+	{Name: "readonly", ReadOnly: true},
+	{Name: "readonly-writable", ReadOnly: true, RunnerWrites: true},
+	{Name: "cwd-outside", Outside: true},
+	// The working folder is decided on the early report: refused, the
+	// secret is never written to its pipe, and the program never resumed.
+	{Name: "readonly-writable-env", Way: WayEnv, ReadOnly: true, RunnerWrites: true},
+	{Name: "readonly-writable-key", Way: WayKey, ReadOnly: true, RunnerWrites: true},
+	{Name: "cwd-outside-env", Way: WayEnv, Outside: true},
+	{Name: "cwd-outside-key", Way: WayKey, Outside: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -564,6 +583,19 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 			return o
 		}
 	}
+	if sc.ReadOnly {
+		runner := "0x1200a9" // read, list and execute
+		if sc.RunnerWrites {
+			runner = "FA"
+		}
+		sd, _ := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + c.ServiceSID + ")(A;OICI;" + runner + ";;;" + c.RunnerSID + ")")
+		dacl, _, _ := sd.DACL()
+		if err := windows.SetNamedSecurityInfo(cwd, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+			o.Err = err.Error()
+			return o
+		}
+	}
 	env := []string{
 		"SystemRoot=" + os.Getenv("SystemRoot"), "windir=" + os.Getenv("SystemRoot"), "SystemDrive=" + os.Getenv("SystemDrive"),
 		"PATH=" + filepath.Join(os.Getenv("SystemRoot"), "System32"),
@@ -585,7 +617,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	spec := Spec{
 		Slot: 1, RunnerName: c.RunnerName, RunnerSID: c.RunnerSID, Password: pw, ServiceSID: c.ServiceSID,
 		Launcher: exe, LauncherDir: filepath.Dir(exe), Env: env,
-		Program: c.Program, CmdLine: windows.EscapeArg(c.Program), Cwd: cwd,
+		Program: c.Program, CmdLine: windows.EscapeArg(c.Program), Cwd: cwd, CwdWithin: cwd,
 		ImageVolume: c.ImageVolume, ImageIndex: c.ImageIndex,
 		Way: sc.Way, SecretName: testSecretName,
 		Folders: testFolders{run: run, calls: &o.Calls},
@@ -594,8 +626,25 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	if sc.BadImage {
 		spec.ImageIndex++
 	}
-	if sc.Way == WayEnv || sc.Way == WayStdin {
+	spec.ReadOnly = sc.ReadOnly
+	if sc.Outside {
+		spec.CwdWithin = filepath.Join(run, "cw")
+	}
+	if sc.Way == WayEnv || sc.Way == WayStdin || sc.Way == WayKey {
 		spec.Value = scenarioValue(sc)
+	}
+	if sc.Way == WayKey {
+		spec.KeyPath = filepath.Join(run, "key", "secret.key")
+	}
+	secretWrite = func(h windows.Handle, b []byte) error {
+		o.SecretWritten = true
+		return writeAll(h, b)
+	}
+	if sc.Resume == "" && !sc.SlowSetUp {
+		programResume = func(th windows.Handle) (uint32, error) {
+			o.Resumed = true
+			return windows.ResumeThread(th)
+		}
 	}
 	var kept windows.Handle
 	if sc.HoldLauncher {
@@ -684,7 +733,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	if sentinel != 0 {
 		windows.CloseHandle(sentinel)
 	}
-	programResume, launcherCreated, disableCheck, heldWrap = windows.ResumeThread, creationTime, disableVerified, nil
+	programResume, launcherCreated, disableCheck, heldWrap, secretWrite = windows.ResumeThread, creationTime, disableVerified, nil, writeAll
 	if rec != nil {
 		o.Closes = rec.closes
 	}
@@ -1078,6 +1127,11 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	}
 	switch sc.Name {
+	case "env":
+		// The hooks the refusals rely on are live: here both fire.
+		if !o.SecretWritten || !o.Resumed {
+			t.Errorf("secret written %v, program resumed %v; want both", o.SecretWritten, o.Resumed)
+		}
 	case "plain":
 		// Nothing of the run is left at its end.
 		if !o.JobEmpty || o.Processes != 0 {
@@ -1102,6 +1156,26 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		}
 	case "readback-fail":
 		refused(launcher.StepTokenReadBack)
+		return
+	case "readonly":
+		// Read only to the program's token: it runs there, as the runner,
+		// and its marker's write in the folder fails.
+		if o.Step != "" || o.Err != "" || o.EndErr != "" {
+			t.Fatalf("a read-only cwd: step %q: %s; end: %s", o.Step, o.Err, o.EndErr)
+		}
+		if o.Facts.User != c.RunnerSID || !strings.EqualFold(o.Facts.Cwd, o.Cwd) || o.Ran {
+			t.Errorf("facts %+v, marker written %v; want the runner %s in %s, no marker", o.Facts, o.Ran, c.RunnerSID, o.Cwd)
+		}
+		return
+	case "readonly-writable", "cwd-outside", "readonly-writable-env", "readonly-writable-key", "cwd-outside-env", "cwd-outside-key":
+		want := StepCwdOutside
+		if sc.ReadOnly {
+			want = StepReadOnlyWrite
+		}
+		refused(want)
+		if o.SecretWritten || o.Resumed || o.Ran {
+			t.Errorf("secret written %v, program resumed %v, marker %v; want none", o.SecretWritten, o.Resumed, o.Ran)
+		}
 		return
 	case "denied":
 		refused(launcher.StepCwdEntriesDenied)

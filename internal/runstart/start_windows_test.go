@@ -25,10 +25,12 @@ func TestStartRefusesAnIncompleteSpec(t *testing.T) {
 	var calls []string
 	f, r := testFolders{calls: &calls}, testRecord{calls: &calls}
 	for _, s := range []Spec{
-		{Record: r},
-		{Folders: f},
-		{Folders: f, Record: r, Way: WayStdin + 1},
-		{Folders: f, Record: r, Way: -1},
+		{Record: r, CwdWithin: `C:\r\work`},
+		{Folders: f, CwdWithin: `C:\r\work`},
+		{Folders: f, Record: r},
+		{Folders: f, Record: r, Cwd: `C:\r\work`},
+		{Folders: f, Record: r, CwdWithin: `C:\r\work`, Way: WayStdin + 1},
+		{Folders: f, Record: r, CwdWithin: `C:\r\work`, Way: -1},
 	} {
 		if run, err := Start(s); run != nil || !errors.Is(err, errBadSpec) {
 			t.Errorf("Start(%+v) = %v, %v; want %v", s, run, err, errBadSpec)
@@ -423,7 +425,7 @@ func TestPasswordClearedAtTheLogon(t *testing.T) {
 	}
 	pw := []byte("Aa1!-a-test-password")
 	called := false
-	s := Spec{Slot: 1, RunnerName: "vtdr-test-1", Password: pw, Folders: testFolders{calls: &calls}, Record: testRecord{calls: &calls},
+	s := Spec{Slot: 1, RunnerName: "vtdr-test-1", Password: pw, CwdWithin: `C:\r\work`, Folders: testFolders{calls: &calls}, Record: testRecord{calls: &calls},
 		AfterLogon: func(code uint32, err error) {
 			called = true
 			for _, c := range pw {
@@ -461,7 +463,7 @@ func TestTaskDenyRefused(t *testing.T) {
 	for _, deny := range []error{fmt.Errorf("%w: a test", taskdeny.ErrMissing), errors.New("the folder could not be read")} {
 		taskDenyCheck = func(sid string) error { asked = sid; return deny }
 		calls = nil
-		s := Spec{Slot: 1, RunnerName: "vtdr-test-1", RunnerSID: "S-1-5-21-1-2-3-2001", Password: []byte("Aa1!-a-test-password"),
+		s := Spec{Slot: 1, RunnerName: "vtdr-test-1", RunnerSID: "S-1-5-21-1-2-3-2001", Password: []byte("Aa1!-a-test-password"), CwdWithin: `C:\r\work`,
 			Folders: testFolders{calls: &calls}, Record: testRecord{calls: &calls},
 			AfterLogon: func(uint32, error) { t.Error("AfterLogon called") }}
 		_, err := Start(s)

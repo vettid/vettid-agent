@@ -87,6 +87,11 @@ type Spec struct {
 	// Program, CmdLine, Cwd and ReadOnly go to the launcher (§3 (f)).
 	Program, CmdLine, Cwd string
 	ReadOnly              bool
+	// CwdWithin is the folder the launcher's held working folder must
+	// be in, by its final path (launcher.InFolder): the approved entry
+	// for a member's folder (AGENT-PLAN §4.9), or the run's own work/.
+	// Required: an empty one refuses the run.
+	CwdWithin string
 	// ImageVolume and ImageIndex are the program file's identity, read
 	// by the service from the file it holds (internal/run's Prepare).
 	ImageVolume uint32
@@ -151,8 +156,10 @@ var (
 	logonUser = logonBatch
 	// taskDenyCheck is checkTaskDeny; a variable so a test of a later step
 	// can pass it.
-	taskDenyCheck   = checkTaskDeny
-	programResume   = windows.ResumeThread
+	taskDenyCheck = checkTaskDeny
+	programResume = windows.ResumeThread
+	// secretWrite writes the value to the secret pipe (writeAll).
+	secretWrite     = writeAll
 	launcherCreated = creationTime
 )
 
@@ -534,10 +541,10 @@ var errBadSpec = errors.New("runstart: the spec is not complete")
 // checks, the program's resume and the check after it). On a refusal it
 // returns *Error, having removed what it made; with Pending set, some of
 // it could not be removed, and Error.Finish tries again. A Spec without
-// Folders or Record, or with an unknown Way, is refused before anything
-// is made (errBadSpec).
+// Folders, Record or CwdWithin, or with an unknown Way, is refused before
+// anything is made (errBadSpec).
 func Start(s Spec) (*Run, error) {
-	if s.Folders == nil || s.Record == nil || s.Way < WayNone || s.Way > WayStdin {
+	if s.Folders == nil || s.Record == nil || s.CwdWithin == "" || s.Way < WayNone || s.Way > WayStdin {
 		return nil, errBadSpec
 	}
 	st := &starter{s: s, log: s.Log}
@@ -561,6 +568,30 @@ func Start(s Spec) (*Run, error) {
 }
 
 func refuse(step string, err error) error { return &Error{Step: step, Err: err} }
+
+// checkCwdReport is the service's own decision on the launcher's claims
+// about the working folder (AGENT-PLAN §4.9): its final path, from the
+// held handle, is in s.CwdWithin, and for a read-only run the read-only
+// check ran and found no write or delete right for the program's token
+// on the folder itself. It is made on the early report, before a secret
+// is written, and again on the final one.
+func checkCwdReport(s *Spec, rep *launcher.Report) error {
+	within := s.CwdWithin
+	if within == "" {
+		return refuse(StepCwdOutside, errors.New("no folder was given for the working folder to be in"))
+	}
+	if !launcher.InFolder(rep.CwdFinal, within) {
+		return refuse(StepCwdOutside, fmt.Errorf("the held folder %q is not in %q", rep.CwdFinal, within))
+	}
+	switch {
+	case !s.ReadOnly:
+	case !rep.ReadOnlyChecked:
+		return refuse(StepReadOnlyWrite, errors.New("the read-only check was asked for and not reported"))
+	case rep.WriteGranted:
+		return refuse(StepReadOnlyWrite, errors.New("the program's token may write or delete in the read-only working folder"))
+	}
+	return nil
+}
 
 // refused runs the cleanup for the refusal e and carries onto e what it
 // found of the held folder; if the cleanup is left pending, e.Finish runs
@@ -825,6 +856,9 @@ func (st *starter) start() (*Run, error) {
 	if final.LogonSID != st.logon {
 		return nil, refuse(StepLauncherReport, fmt.Errorf("the reported logon SID %s is not the token's %s", final.LogonSID, st.logon))
 	}
+	if err := checkCwdReport(&s, final); err != nil {
+		return nil, err
+	}
 	// The launcher's part is over: the watchdog stops before the program
 	// is checked and resumed.
 	wd.stop()
@@ -841,8 +875,9 @@ func msUntil(deadline time.Time) uint32 {
 }
 
 // sendSecret reads the launcher's early report and, if every step
-// succeeded, the SID matches and the hive check passes, writes the value
-// to the secret pipe and closes it.
+// succeeded, the SID matches, the working folder is allowed
+// (checkCwdReport) and the hive check passes, writes the value to the
+// secret pipe and closes it.
 func (st *starter) sendSecret(deadline time.Time) error {
 	if err := st.secret.accept(st.pi.Process, st.pi.ProcessId, deadline); err != nil {
 		if errors.Is(err, errLauncherExited) {
@@ -866,10 +901,18 @@ func (st *starter) sendSecret(deadline time.Time) error {
 	if early.Kind != launcher.KindEarly || early.LogonSID != st.logon {
 		return refuse(StepLauncherReport, fmt.Errorf("the early report: kind %q, logon SID %s, the token's %s", early.Kind, early.LogonSID, st.logon))
 	}
+	// The working folder is decided on the early report before the value
+	// leaves the service: a run refused here never has its secret in the
+	// launcher. A refusal on the final report, or by the later checks of
+	// the folder, comes after the hand-over; the program is still never
+	// resumed.
+	if err := checkCwdReport(&st.s, early); err != nil {
+		return err
+	}
 	if err := hiveCheck(st.s.RunnerSID); err != nil {
 		return refuse(StepHive, err)
 	}
-	if err := writeAll(st.secret.h, st.s.Value); err != nil {
+	if err := secretWrite(st.secret.h, st.s.Value); err != nil {
 		return refuse(StepSecretWrite, err)
 	}
 	if err := windows.FlushFileBuffers(st.secret.h); err != nil {

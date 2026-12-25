@@ -894,6 +894,61 @@ var procCompareStringOrdinal = windows.NewLazySystemDLL("kernel32.dll").NewProc(
 // CompareStringOrdinal with case ignored. It fails closed.
 func sameOrdinalIgnoreCase(a, b string) bool { return compareOrdinalIgnoreCase(a, b) == 0 }
 
+// InFolder says whether path is folder or below it, compared as
+// sameOrdinalIgnoreCase does, element by element: "/" is read as "\"
+// and one trailing separator is dropped, so C:\a\bc is not in C:\a\b.
+// Both must be clean drive paths (cleanDrivePath), as the launcher's
+// final path is (finalPath); any other, such as C: or one with a . or ..
+// element, is in nothing and holds nothing.
+func InFolder(path, folder string) bool {
+	p, ok1 := cleanDrivePath(path)
+	f, ok2 := cleanDrivePath(folder)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if sameOrdinalIgnoreCase(p, f) {
+		return true
+	}
+	// The prefix is cut in UTF-16 units: ordinal case folding maps one
+	// unit to one, so the folder's units match the path's first ones.
+	pu, err1 := windows.UTF16FromString(p)
+	fu, err2 := windows.UTF16FromString(f)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	pu, fu = pu[:len(pu)-1], fu[:len(fu)-1]
+	if len(pu) <= len(fu) || pu[len(fu)] != '\\' {
+		return false
+	}
+	return sameOrdinalIgnoreCase(windows.UTF16ToString(pu[:len(fu)]), f)
+}
+
+// cleanDrivePath reads "/" as "\" and checks that s is a clean full
+// path on a drive: a drive letter, a colon and a separator, then
+// elements that are not empty, ".", ".." or hold a colon or a NUL, with
+// at most one trailing separator. It returns s without that separator,
+// and a drive's root as its letter and colon, so that the root holds
+// every path on its drive.
+func cleanDrivePath(s string) (string, bool) {
+	s = strings.ReplaceAll(s, "/", `\`)
+	if !absWindows.MatchString(s) || strings.ContainsRune(s, 0) {
+		return "", false
+	}
+	if s[3:] == "" {
+		return s[:2], true
+	}
+	rest := strings.TrimSuffix(s[3:], `\`)
+	if rest == "" {
+		return "", false // C:\\
+	}
+	for _, e := range strings.Split(rest, `\`) {
+		if e == "" || e == "." || e == ".." || strings.Contains(e, ":") {
+			return "", false
+		}
+	}
+	return s[:3] + rest, true
+}
+
 // compareOrdinalIgnoreCase is CompareStringOrdinal with case ignored, as
 // -1, 0 or 1; a string it cannot compare (one holding a NUL) is never
 // equal, and sorts after.
