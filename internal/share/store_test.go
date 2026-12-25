@@ -163,7 +163,7 @@ func TestLoadRefusesABadRecord(t *testing.T) {
 		"string write": `{"shares":[{"folder":"C:\\a","write":"false","state":"final"}]}`,
 	} {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, fileName), []byte(body), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, FileName), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Load(dir); !errors.Is(err, ErrBadRecord) {
@@ -187,7 +187,7 @@ func TestLoadAfterLastRemoval(t *testing.T) {
 	if err := Finish(dir, `C:\a`, false, true); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, fileName))
+	b, _ := os.ReadFile(filepath.Join(dir, FileName))
 	rs, err := Load(dir)
 	if err != nil || len(rs) != 0 {
 		t.Errorf("after the last removal (%s): %v %v", b, rs, err)

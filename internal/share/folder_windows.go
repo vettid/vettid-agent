@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -54,10 +55,25 @@ type Folder struct {
 	// Path is the folder's final path (a drive path), as the handle reads
 	// it.
 	Path string
+	// until, when set (SetDeadline), stops a walk that passes it.
+	until time.Time
 }
 
-// Close lets the folder go.
-func (f *Folder) Close() error { return windows.CloseHandle(f.h) }
+// SetDeadline makes Apply and Remove stop with ErrOutOfTime once t has
+// passed, leaving what they had not reached as it was.
+func (f *Folder) SetDeadline(t time.Time) { f.until = t }
+
+// Close lets the folder go. Its handle is closed once: a later call does
+// nothing, so it never closes a handle Windows has since given the same
+// number to.
+func (f *Folder) Close() error {
+	h := f.h
+	if h == 0 {
+		return nil
+	}
+	f.h = 0
+	return windows.CloseHandle(h)
+}
 
 // Refusals of a folder.
 var (
@@ -116,17 +132,21 @@ func Hold(path string, own []string) (*Folder, error) {
 	if len(path) == 3 {
 		return nil, ErrDriveRoot
 	}
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
+	if _, err := windows.UTF16PtrFromString(path); err != nil {
 		return nil, ErrNotDrivePath
 	}
 	// FILE_TRAVERSE makes the open one sharing is checked against: a
 	// handle with only attribute and security rights doesn't keep the
 	// folder from being renamed (measured).
-	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE|fileTraverse,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	// Opened as walk's opens are (ntOpen): never through a link, and
+	// never waiting on another handle's oplock. A failure's status is
+	// given as its Windows error.
+	h, err := ntOpen(0, `\??\`+path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE|fileTraverse, 0)
 	if err != nil {
+		var st windows.NTStatus
+		if errors.As(err, &st) {
+			err = st.Errno()
+		}
 		return nil, fmt.Errorf("it can't be opened: %w", err)
 	}
 	f := &Folder{h: h}
@@ -414,7 +434,7 @@ func (f *Folder) rewrite(a Accounts, deny, allow [][]byte, giveBack, readOnly bo
 		if err != nil {
 			return fmt.Errorf("reading its access list: %w", err)
 		}
-		res, err = walk(f.h, top, a, giveBack, readOnly, tok)
+		res, err = walk(f.h, top, a, giveBack, readOnly, tok, f.until)
 		return err
 	})
 	return res, err

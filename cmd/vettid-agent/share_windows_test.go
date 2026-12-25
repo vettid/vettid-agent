@@ -320,7 +320,7 @@ func TestShareOneAtATime(t *testing.T) {
 	for _, n := range []string{"p", "q"} {
 		var out, errOut bytes.Buffer
 		start := time.Now()
-		if rc := shareFolder(n, other, true, false, &out, &errOut); rc == 0 || !strings.Contains(errOut.String(), "another share command is running") {
+		if rc := shareFolder(n, other, true, false, &out, &errOut); rc == 0 || !strings.Contains(errOut.String(), "another share command or an uninstall is running") {
 			t.Errorf("pairing %s, while another command runs: %d %q", n, rc, errOut.String())
 		}
 		if d := time.Since(start); d > 2*time.Second {

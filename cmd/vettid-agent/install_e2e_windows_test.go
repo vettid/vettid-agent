@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -24,6 +25,7 @@ import (
 	installer "github.com/vettid/vettid-agent/internal/install"
 	runpkg "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runner"
+	"github.com/vettid/vettid-agent/internal/share"
 	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
 
@@ -873,6 +875,65 @@ func TestInstallEndToEnd(t *testing.T) {
 			}
 			sids = append(sids, sid)
 		}
+		// Two folders shared, one with write, before the uninstall: their
+		// entries are removed by it (AGENT-SEPARATE-ACCOUNT §6).
+		accounts := share.Accounts{Runners: [2]*windows.SID{sids[0], sids[1]}, Member: member.sid}
+		// The third holds a file another handle keeps an oplock on, never
+		// answering its break; the fourth a file open with no sharing.
+		// Neither holds the uninstall up: each is tried a few times, then
+		// named as left.
+		// By the real path: share refuses another (a short 8.3 name, on
+		// CI's runner).
+		top, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The fifth's oplock is let go one second after its break begins:
+		// a retry then finds it free, and the folder is done.
+		shared := []string{filepath.Join(top, "shared read"), filepath.Join(top, "shared write"),
+			filepath.Join(top, "shared oplocked"), filepath.Join(top, "shared open"), filepath.Join(top, "shared oplock let go")}
+		held := map[string]bool{shared[2]: true, shared[3]: true}
+		entries := func(d string) share.Found {
+			t.Helper()
+			own, err := share.OwnFolders()
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := share.Hold(d, own)
+			if err != nil {
+				t.Fatalf("holding %s: %v", d, err)
+			}
+			defer f.Close()
+			got, err := f.Entries(accounts)
+			if err != nil {
+				t.Fatalf("the entries of %s: %v", d, err)
+			}
+			return got
+		}
+		for i, d := range shared {
+			if err := os.MkdirAll(filepath.Join(d, "inside"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "inside", "held.txt"), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"share", "--name", n, d}
+			if i == 1 {
+				args = []string{"share", "--name", n, "--write", d}
+			}
+			if rc, out, errOut := runAs(t, nil, args...); rc != 0 {
+				t.Fatalf("share %s: exit %d\nstdout %s\nstderr %s", d, rc, out, errOut)
+			}
+			if got := entries(d); got.Runners == 0 {
+				t.Fatalf("%s after share: %s", d, got)
+			}
+		}
+		releaseOplock := holdOplock(t, filepath.Join(shared[2], "inside", "held.txt"), 0)
+		defer releaseOplock()
+		letGo := holdOplock(t, filepath.Join(shared[4], "inside", "held.txt"), time.Second)
+		defer letGo()
+		closeOpen := openUnshared(t, filepath.Join(shared[3], "inside", "held.txt"))
+		defer closeOpen()
 		stopService(t, s)
 		if err := windows.ChangeServiceConfig(s.Handle, windows.SERVICE_NO_CHANGE, windows.SERVICE_DISABLED, windows.SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil); err != nil {
 			t.Fatalf("disabling it: %v", err)
@@ -881,8 +942,35 @@ func TestInstallEndToEnd(t *testing.T) {
 		// once no one holds it open (and its account's profile only after).
 		s.Close()
 		sOpen = false
+		began := time.Now()
 		rc, uout, uerr := runAs(t, nil, "uninstall", "--name", n, "--yes")
-		t.Logf("uninstall: exit %d\nstdout %s\nstderr %s", rc, uout, uerr)
+		t.Logf("uninstall: exit %d in %v\nstdout %s\nstderr %s", rc, time.Since(began), uout, uerr)
+		releaseOplock()
+		closeOpen()
+		// The held folders' lines are taken out before what is left is
+		// counted below.
+		var rest []string
+		for _, l := range strings.SplitAfter(uerr, "\n") {
+			isHeld := false
+			for d := range held {
+				isHeld = isHeld || strings.HasPrefix(l, "  the shared folder "+d+" (")
+			}
+			if !isHeld {
+				rest = append(rest, l)
+			}
+		}
+		if !strings.Contains(uerr, "  the shared folder "+shared[2]+" (") || !strings.Contains(uerr, "oplock") {
+			t.Errorf("the folder with an oplock held is not named as left")
+		}
+		t.Logf("the folder with a file open with no sharing: left %v, done %v", strings.Contains(uerr, "  the shared folder "+shared[3]+" ("),
+			strings.Contains(uout, "the shared folder entries on "+shared[3]))
+		rc0 := rc
+		if rc == 1 && len(rest) < len(strings.SplitAfter(uerr, "\n")) && strings.Count(strings.Join(rest, ""), "\n  ") == 0 {
+			// Only held folders are left (the header line ends in ":").
+			rc0 = 0
+		}
+		uerr = strings.Join(rest, "")
+		rc = rc0
 		// Never paired: the service has nothing to forget. Everything is
 		// removed, but for the service account's profile, which Windows may
 		// hold for a while after the service is deleted: then that alone
@@ -897,6 +985,17 @@ func TestInstallEndToEnd(t *testing.T) {
 			// deleted, so it is reported, not waited for.
 			_, err := exec.Command("reg", "query", `HKU\`+svcSID).CombinedOutput()
 			t.Logf("the profile is left; its hive is loaded: %v", err == nil)
+		}
+		for _, d := range shared {
+			if held[d] {
+				continue
+			}
+			if !strings.Contains(uout, "the shared folder entries on "+d) {
+				t.Errorf("uninstall does not name %s as done", d)
+			}
+			if got := entries(d); got.Runners != 0 || got.OwnerRights {
+				t.Errorf("%s after uninstall: %s", d, got)
+			}
 		}
 		if ss, err := m.OpenService(name); err == nil {
 			ss.Close()
@@ -1154,4 +1253,61 @@ func stageAdminOnly(t *testing.T, src string) string {
 		t.Fatalf("the staged folder: %v", err)
 	}
 	return staged
+}
+
+// holdOplock takes a batch oplock on path, from a handle of its own, and
+// never answers its break; with after set, it closes the handle that
+// long after the break begins. The returned func closes it (once).
+func holdOplock(t *testing.T, path string, after time.Duration) func() {
+	t.Helper()
+	u, _ := windows.UTF16PtrFromString(path)
+	h, err := windows.CreateFile(u, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov := &windows.Overlapped{HEvent: ev}
+	const fsctlRequestBatchOplock = 0x00090008
+	if err := windows.DeviceIoControl(h, fsctlRequestBatchOplock, nil, 0, nil, 0, nil, ov); err != windows.ERROR_IO_PENDING {
+		t.Fatalf("the oplock was not granted: %v", err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			windows.CloseHandle(h)
+			_ = ov
+		})
+	}
+	if after > 0 {
+		go func() {
+			// The event is set when the break begins (the oplock's request
+			// completes); it stays open until the test's end.
+			if ev, err := windows.WaitForSingleObject(ev, windows.INFINITE); err == nil && ev == windows.WAIT_OBJECT_0 {
+				time.Sleep(after)
+				release()
+			}
+		}()
+	}
+	t.Cleanup(func() {
+		release()
+		windows.CloseHandle(ev)
+	})
+	return release
+}
+
+// openUnshared opens path for read and write with no sharing; the
+// returned func closes it (once).
+func openUnshared(t *testing.T, path string) func() {
+	t.Helper()
+	u, _ := windows.UTF16PtrFromString(path)
+	h, err := windows.CreateFile(u, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	return func() { once.Do(func() { windows.CloseHandle(h) }) }
 }

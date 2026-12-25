@@ -359,8 +359,20 @@ only. Don't move things inside the folder while `share` works: an item
 moved meanwhile may keep the permissions it had; run the command again.
 `status`
 lists the shares, and one that stopped part way as unfinished; a run
-can't start in that folder until `share` is run again. Uninstall does
-not yet take the shares' permissions away: remove each share first.
+can't start in that folder until `share` is run again. Uninstall
+takes every share's entries away before it deletes the run accounts,
+within ten minutes for all of them; a busy folder is tried again a few
+times. A folder it can't finish (moved, deleted or busy, say) is named at
+the end, with why and what is left in it. While a run account is left
+too, the folders still to finish are kept in `shares.left` in the
+program folder (Administrators and SYSTEM only), and running uninstall
+again finishes them; when that list can't be written or read, the state
+folder is kept instead, as the record of the shares. A `shares.left`
+that is not of its form, or that others could change, is moved aside to
+`shares.left.unread` and never read: uninstall names it each time, and
+an administrator looks at it and deletes it, since the program folder,
+and so a new install of the pairing's name, waits for that. Uninstall
+waits for no `share`: if one is running, it stops and changes nothing.
 
 **Upgrade.** Put the new version's two files in a folder only
 administrators can change, and from a prompt opened with "Run as
