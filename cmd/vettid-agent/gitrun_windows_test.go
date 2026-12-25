@@ -394,3 +394,48 @@ func TestGitTransferNotStarted(t *testing.T) {
 		t.Error("the slot was not freed")
 	}
 }
+
+// A stop during a start: runstart is given the stop (Spec.Stop), and a
+// refusal it answers with its cleanup pending is a process, whose End
+// ends it in the lease. After the stop, no further command starts.
+func TestGitLeaseStopDuringStart(t *testing.T) {
+	f := newRunFixture(t)
+	s := useGitStandIn(t)
+	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatal("reserveGit")
+	}
+	defer g.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	inStart := make(chan struct{})
+	startProgram = func(spec runstart.Spec) (*runstart.Run, error) {
+		clear(spec.Password)
+		spec.AfterLogon(0, nil)
+		close(inStart)
+		<-spec.Stop // the stop reaches the start
+		return nil, &runstart.Error{Step: runstart.StepLauncherResume, Pending: true, Err: errors.New("stopped during the start")}
+	}
+	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "ls-remote"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+	go func() { <-inStart; cancel() }()
+	p, err := g.Start(ctx, c)
+	if err != nil || p == nil {
+		t.Fatalf("a stop during a start: %v; want a process", err)
+	}
+	if werr := p.Wait(); werr == nil {
+		t.Error("Wait: no error")
+	}
+	if err := p.End(); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	if n := len(s.ends); n != 1 || s.ends[0] == nil {
+		t.Fatalf("ends %v", s.ends)
+	}
+	starts := len(s.specs)
+	if _, err := g.Start(ctx, c); err == nil {
+		t.Fatal("a command started after the stop")
+	}
+	if len(s.specs) != starts {
+		t.Error("the start was attempted")
+	}
+}
