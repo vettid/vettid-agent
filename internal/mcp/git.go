@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -25,8 +24,6 @@ const (
 	MaxGitSeconds     = 600
 	DefaultGitSeconds = 600
 	maxGitHave        = 16
-	// maxBundlePath bounds the bundle's path (chosen; not in the spec).
-	maxBundlePath = 1024
 )
 
 // gitTransferDef is leash.git_transfer.
@@ -147,10 +144,11 @@ func badGit(what string) error {
 // parseGitArgs reads git_transfer's arguments: one object of the
 // schema's members, each once and never null; item_id a ULID, field_id a
 // field id; op fetch or push; url and branch in the vault's forms
-// (gittransfer.CheckURL, CheckBranch); id and bundle (an absolute path)
-// required for a push and refused for a fetch; have (0 to 16 commit ids,
-// each once) for a fetch only; timeout_seconds 1 to 600. A form problem
-// names its rule.
+// (gittransfer.CheckURL, CheckBranch); id and bundle_ref (the stub's
+// reference) required for a push and refused for a fetch, and bundle (a
+// path) refused always: the stub puts bundle_ref in its place; have (0
+// to 16 commit ids, each once) for a fetch only; timeout_seconds 1 to
+// 600. A form problem names its rule.
 func parseGitArgs(args json.RawMessage) (GitCall, error) {
 	if !utf8.Valid(args) || loneSurrogate(args) {
 		return GitCall{}, badGit("the arguments are not valid UTF-8")
@@ -195,10 +193,8 @@ func parseGitArgs(args json.RawMessage) (GitCall, error) {
 		if a.Bundle != nil {
 			// The path is the stub's to read; one reaching the service
 			// came past it (a program of the member's speaking to the
-			// channel itself), and the service never opens it.
-			if b := *a.Bundle; len(b) > maxBundlePath || !filepath.IsAbs(b) || filepath.Clean(b) != b {
-				return GitCall{}, badGit("bundle: a clean absolute path of at most 1024 bytes")
-			}
+			// channel itself), and the service never opens it, whatever
+			// its form.
 			return GitCall{}, badGit("bundle: the connector's stub reads the bundle; this call did not come through it")
 		}
 		if !bundleRefRE.MatchString(*a.Ref) {
