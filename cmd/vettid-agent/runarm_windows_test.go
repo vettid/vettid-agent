@@ -518,8 +518,8 @@ func TestArmMemberCwd(t *testing.T) {
 	if !ok {
 		t.Fatalf("armed in a read-only share: %v", o.Err)
 	}
-	if pr.spec.Cwd != `C:\m\ro\src\x` || pr.spec.CwdWithin != `C:\m\ro\src` || !pr.spec.ReadOnly || pr.shared != `C:\m\ro` {
-		t.Errorf("spec cwd %q within %q read-only %v, shared %q", pr.spec.Cwd, pr.spec.CwdWithin, pr.spec.ReadOnly, pr.shared)
+	if pr.spec.Cwd != `C:\m\ro\src\x` || pr.spec.CwdWithin != `C:\m\ro\src` || pr.spec.CwdShared != `C:\m\ro` || !pr.spec.ReadOnly || pr.shared != `C:\m\ro` {
+		t.Errorf("spec cwd %q within %q shared %q read-only %v, shared %q", pr.spec.Cwd, pr.spec.CwdWithin, pr.spec.CwdShared, pr.spec.ReadOnly, pr.shared)
 	}
 	o = f.ss.launch(context.Background(), f.h, pr, time.Second, runFiles{}, o)
 	if len(got) != 1 || got[0].Cwd != `C:\m\ro\src\x` {

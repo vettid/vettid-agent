@@ -28,6 +28,9 @@ func TestCheckCwdReport(t *testing.T) {
 		{"beside the cwd, in the entry", Spec{Cwd: `C:\m\p\src`, CwdWithin: `C:\m\p`}, launcher.Report{CwdFinal: `C:\m\p\lib`}, ""},
 		{"in the cwd, outside the entry", Spec{Cwd: `C:\m\p`, CwdWithin: `C:\m\p\src`}, launcher.Report{CwdFinal: `C:\m\p`}, StepCwdOutside},
 		{"an entry not clean", Spec{Cwd: `C:\m\p`, CwdWithin: `C:`}, launcher.Report{CwdFinal: `C:\m\p`}, StepCwdOutside},
+		// The shared folder, with case kept.
+		{"in the share", Spec{Cwd: `C:\m\proj\a`, CwdWithin: `C:\m\proj\a`, CwdShared: `C:\m\proj`}, launcher.Report{CwdFinal: `C:\m\proj\a`}, ""},
+		{"in another case of the share", Spec{Cwd: `C:\m\PROJ\a`, CwdWithin: `C:\m\proj\a`, CwdShared: `C:\m\proj`}, launcher.Report{CwdFinal: `C:\m\PROJ\a`}, StepCwdOutside},
 		{"no final path", Spec{Cwd: `C:\r\work`, CwdWithin: `C:\r\work`}, launcher.Report{}, StepCwdOutside},
 		{"read only, checked", Spec{Cwd: `C:\m\p`, CwdWithin: `C:\m\p`, ReadOnly: true}, launcher.Report{CwdFinal: `C:\m\p`, ReadOnlyChecked: true}, ""},
 		{"read only, not checked", Spec{Cwd: `C:\m\p`, CwdWithin: `C:\m\p`, ReadOnly: true}, launcher.Report{CwdFinal: `C:\m\p`}, StepReadOnlyWrite},

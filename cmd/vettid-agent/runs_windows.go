@@ -986,7 +986,7 @@ func (ss *serviceSlots) arm(h holder, rr reservedRun, args []string, env []runs.
 		spec.Env = append(spec.Env, sec.name+"="+secretPath)
 	}
 	if rr.cwd != nil {
-		spec.Cwd, spec.CwdWithin, spec.ReadOnly = rr.cwd.path, within, !rr.cwd.entry.Write
+		spec.Cwd, spec.CwdWithin, spec.CwdShared, spec.ReadOnly = rr.cwd.path, within, shared, !rr.cwd.entry.Write
 	}
 	if armHook != nil {
 		armHook(&spec)

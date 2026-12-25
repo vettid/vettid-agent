@@ -92,6 +92,11 @@ type Spec struct {
 	// for a member's folder (AGENT-PLAN §4.9), or the run's own work/.
 	// Required: an empty one refuses the run.
 	CwdWithin string
+	// CwdShared, when set, is the shared folder's final path as it was
+	// recorded: the held folder's final path must be in it with case kept
+	// (launcher.InFolderExact), so that under a folder with case
+	// sensitivity on, PROJ is not taken for the shared proj.
+	CwdShared string
 	// ImageVolume and ImageIndex are the program file's identity, read
 	// by the service from the file it holds (internal/run's Prepare).
 	ImageVolume uint32
@@ -582,6 +587,9 @@ func checkCwdReport(s *Spec, rep *launcher.Report) error {
 	}
 	if !launcher.InFolder(rep.CwdFinal, within) {
 		return refuse(StepCwdOutside, fmt.Errorf("the held folder %q is not in %q", rep.CwdFinal, within))
+	}
+	if s.CwdShared != "" && !launcher.InFolderExact(rep.CwdFinal, s.CwdShared) {
+		return refuse(StepCwdOutside, fmt.Errorf("the held folder %q is not in the shared folder %q, with case kept", rep.CwdFinal, s.CwdShared))
 	}
 	switch {
 	case !s.ReadOnly:
