@@ -104,7 +104,11 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 	}
 	if err := share.Finish(h.Dir, req.Folder, req.Write, req.Remove); err != nil {
 		h.Log.Warn("a share's record could not be made final", "remove", req.Remove)
-		fmt.Fprintf(out, "The access list was written, but the share's record can't be made final, so runs can't start in the folder until share is run again: %v\n", err)
+		if req.Remove {
+			fmt.Fprintf(out, "The entries were removed, but the share's record still says it is being removed, so status lists it until share --remove is run again: %v\n", err)
+		} else {
+			fmt.Fprintf(out, "The access list was written, but the share's record can't be made final, so runs can't start in the folder until share is run again: %v\n", err)
+		}
 		out.exit(1)
 		return
 	}

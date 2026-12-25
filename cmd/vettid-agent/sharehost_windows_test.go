@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -327,5 +328,29 @@ func TestHostShareSlowHoldRefused(t *testing.T) {
 	_, p, text, code := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})
 	if p != nil || code != 1 || !strings.Contains(text, "A run of this pairing is live") {
 		t.Errorf("slow refusal: plan %v, %d %q", p, code, text)
+	}
+}
+
+// A record that can't be made final after the list was written says
+// which command to run again: share for a share, share --remove for a
+// removal.
+func TestHostShareFinishFailedText(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		th := shareHost(t)
+		c, p, _, _ := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`, Remove: remove})
+		if p == nil {
+			t.Fatalf("remove=%v: no plan", remove)
+		}
+		if err := os.WriteFile(filepath.Join(th.h.Dir, share.FileName), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		text, code := endShare(t, c, true)
+		want := "until share is run again"
+		if remove {
+			want = "until share --remove is run again"
+		}
+		if code != 1 || !strings.Contains(text, want) {
+			t.Errorf("remove=%v: %d %q", remove, code, text)
+		}
 	}
 }

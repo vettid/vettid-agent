@@ -64,6 +64,10 @@ type Uninstalled struct {
 	Later []string
 	// Left names what could not be removed, each with why.
 	Left []string
+	// Notes says what was found and left as it is, which does not make the
+	// uninstall fail (a run account gone by its name whose SID still names
+	// an account, with no shared folder left).
+	Notes []string
 }
 
 // ErrUninstallStopped: the uninstall stopped before removing anything,

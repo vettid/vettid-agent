@@ -346,8 +346,10 @@ holding one. Links inside the folder are not followed; another special
 folder inside (a cloud folder, say) stops `share`, which then says to
 move it out. A
 file inside with a second name (a hard link) may have that name outside
-the folder: with `--write`, `share` names the ones you own, since runs
-can change them there too; one a run account owns stops `share`, which
+the folder: in every mode `share` names the ones you own, since it
+changes them under that name too (with `--write` runs can change them
+there, read-only they can read them there, and `--remove` takes the
+run accounts' entries off there too); one a run account owns stops `share`, which
 then says to delete it, and one anyone else owns stops it and says to
 move it out. Name the folder by its real path. `share` is refused while
 a run of the pairing that has started is live (wait for it to end, or

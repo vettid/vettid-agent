@@ -952,7 +952,7 @@ func TestUninstallGoneAccountNoShares(t *testing.T) {
 	for _, there := range []bool{true, false} {
 		t.Run(fmt.Sprint("there=", there), func(t *testing.T) {
 			f := newFakeUninstall(t)
-			slotGoneBefore(t, f, true, there)
+			gone := slotGoneBefore(t, f, true, there)
 			rec := filepath.Join(f.pf, "VettID", "work", sidRecordName)
 			if err := os.WriteFile(rec, []byte("x"), 0o644); err != nil {
 				t.Fatal(err)
@@ -960,6 +960,10 @@ func TestUninstallGoneAccountNoShares(t *testing.T) {
 			u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 			if err != nil || len(u.Left) > 0 {
 				t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+			}
+			// One line with the SID, said, not left.
+			if len(u.Notes) != 1 || !strings.Contains(u.Notes[0], gone.String()) || !strings.Contains(u.Notes[0], "did not delete") {
+				t.Errorf("notes: %q", u.Notes)
 			}
 			if _, err := os.Lstat(rec); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("%s: %v, want it gone", sidRecordName, err)

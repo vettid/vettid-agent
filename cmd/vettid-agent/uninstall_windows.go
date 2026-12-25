@@ -160,6 +160,9 @@ The vault is not told: remove the agent in the VettID app as well.
 	if u.Overwritten {
 		fmt.Fprintln(stdout, "The pairing's keys and state were overwritten by this uninstall, not deleted by the service.")
 	}
+	for _, l := range u.Notes {
+		fmt.Fprintln(stdout, l)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "vettid-agent uninstall: %v:\n", err)
 		for _, l := range u.Left {

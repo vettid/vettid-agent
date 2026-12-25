@@ -461,6 +461,21 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 			each = append(each, fmt.Sprintf("The run account of slot %d (%s) was not deleted, so its entries still give it access.", slot, sid))
 		}
 	}
+	if len(s.Left) == 0 && s.Unread == "" {
+		// No shared folder is left, so no entry of theirs: an account
+		// that may be a run account under another name is said once.
+		for i, g := range slots {
+			slot := i + 1
+			if g.Note == "" {
+				continue
+			}
+			sid := "its SID not known"
+			if v := s.SIDs[slot]; v != nil {
+				sid = v.String()
+			}
+			u.Notes = append(u.Notes, fmt.Sprintf("The run account of slot %d is gone by its name, but its SID %s %s; this uninstall did not delete that account.", slot, sid, displayText(g.Note)))
+		}
+	}
 	tail := strings.Join(each, " ") + " The member's own entry, and on a read-only share an OWNER RIGHTS entry, may be left too, and files the run accounts owned."
 	switch {
 	case other && kept:
