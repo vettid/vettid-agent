@@ -28,6 +28,10 @@ import (
 	"github.com/vettid/vettid-agent/internal/mcp"
 )
 
+// codeNotSent answers a push whose bundle could not be handed to the
+// service: nothing was asked or sent (chosen; not in the spec).
+const codeNotSent = "bundle_not_sent"
+
 // maxStubLine bounds a line the stub reads whole; a longer one passes
 // through unread (the service refuses it).
 const maxStubLine = 1 << 20
@@ -403,7 +407,10 @@ func (g *gitStub) startUpload(ctx context.Context, c classified) {
 }
 
 // upload sends the file at path and answers its reference, or a code
-// and reason.
+// and reason: bad_bundle or too_large for the file itself, and
+// bundle_not_sent when it could not be handed to the service (no room,
+// too many files, the channel), before the vault is asked (chosen; not
+// in the spec).
 func (g *gitStub) upload(ctx context.Context, path string) (ref, code, why string) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -430,7 +437,7 @@ func (g *gitStub) upload(ctx context.Context, path string) (ref, code, why strin
 	}
 	conn, err := g.dialFile(ctx)
 	if err != nil {
-		return "", "bad_bundle", "the bundle could not be handed to the connector service"
+		return "", codeNotSent, "the bundle could not be handed to the connector service: nothing was asked or sent"
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
@@ -445,9 +452,9 @@ func (g *gitStub) upload(ctx context.Context, path string) (ref, code, why strin
 	case errors.As(err, &re) && re.Code == filexfer.ErrTooLarge.Error():
 		return "", "too_large", "the bundle is over 256 MiB"
 	case errors.As(err, &re):
-		return "", "bad_bundle", "the connector service refused the bundle (" + re.Code + ")"
+		return "", codeNotSent, "the connector service did not take the bundle (" + re.Code + "): nothing was asked or sent"
 	}
-	return "", "bad_bundle", "the bundle could not be handed to the connector service"
+	return "", codeNotSent, "the bundle could not be handed to the connector service: nothing was asked or sent"
 }
 
 // fromService takes the service's lines to the client until conn ends.
@@ -501,14 +508,15 @@ func gitAnswerIn(top []member) (mcp.GitAnswer, bool, bool) {
 
 // download takes the answer's bundle into g.dir and answers with its
 // path. The file is kept only if its length and SHA-256 match the
-// service's; on any failure the answer keeps tip and says that only the
-// file is missing (chosen; not in the spec).
+// service's; on any failure the answer is ok false, bundle_missing, with
+// tip, and says that the server was reached, nothing changed there, and
+// a fetch again will do (the lead's answer; AGENT-PLAN §4.9 to follow).
 func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	ref := a.BundleRef
 	a.BundleRef = ""
 	missing := func(why string) mcp.GitAnswer {
 		a.OK, a.Bundle, a.Error = false, "", "bundle_missing"
-		a.Reason = "the fetch succeeded and tip is the branch's tip; the bundle could not be handed over: " + why
+		a.Reason = "the server was reached and nothing was changed there; tip is the branch's tip, but the bundle could not be handed over (" + why + "): fetch again"
 		return a
 	}
 	if len(ref) != 32 {

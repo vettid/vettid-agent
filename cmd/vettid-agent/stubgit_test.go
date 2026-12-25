@@ -374,3 +374,37 @@ func TestStubDownloadChecked(t *testing.T) {
 		t.Fatalf("left: %v", ents)
 	}
 }
+
+// TestStubBundleNotSent: a push whose bundle can't be handed to the
+// service (the channel, or the store refusing it) is answered
+// bundle_not_sent by the stub, and the call is never sent.
+func TestStubBundleNotSent(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("x"), 0o600)
+	for name, dial := range map[string]func(*stubHarness) func(context.Context) (io.ReadWriteCloser, error){
+		"no channel": func(*stubHarness) func(context.Context) (io.ReadWriteCloser, error) {
+			return func(context.Context) (io.ReadWriteCloser, error) { return nil, errors.New("no service") }
+		},
+		"refused": func(h *stubHarness) func(context.Context) (io.ReadWriteCloser, error) {
+			return func(context.Context) (io.ReadWriteCloser, error) {
+				a, b := net.Pipe()
+				go io.Copy(io.Discard, a) // the request and the bytes
+				go func() {
+					io.WriteString(a, `{"error":"no_room"}`+"\n")
+					a.Close()
+				}()
+				return b, nil
+			}
+		},
+	} {
+		h := newStubHarness(t)
+		h.g.dialFile = dial(h)
+		h.run(t, context.Background(), gitCall("4", pushArgs(bundle)))
+		h.g.wg.Wait()
+		got := h.toClient.next(t)
+		if !strings.Contains(got, `\"error\":\"bundle_not_sent\"`) || !strings.Contains(got, `"id":4,`) {
+			t.Errorf("%s: %s", name, got)
+		}
+		h.toSvc.none(t, 20*time.Millisecond)
+	}
+}
