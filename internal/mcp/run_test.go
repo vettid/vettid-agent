@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"runtime"
 	"slices"
 	"strings"
@@ -469,6 +471,17 @@ func TestRunChecksBeforeHook(t *testing.T) {
 		`{` + ids + `,"argv":["git"],"how":"stdin","env":{"OK":"x","LD_PRELOAD":"x"}}`,
 		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"/` + strings.Repeat("c", 4096) + `"}`,
 		`{` + ids + `,"argv":["git"],"how":"stdin","timeout_seconds":0}`,
+		// The cwd's form (AGENT-PLAN §4.9 "The directory").
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"proj"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\proj\\"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\..\\proj"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\.\\proj"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\\\proj"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\proj:ads"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\pr\u0007oj"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\pr\u200eoj"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\pr\u2028oj"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"\\\\server\\share"}`,
 	} {
 		if sc, isErr := s.toolCall(i+1, ToolRunWithSecret, args); !isErr || sc["code"] != "bad_request" {
 			t.Errorf("%.100s: %v", args, sc)
@@ -481,12 +494,13 @@ func TestRunChecksBeforeHook(t *testing.T) {
 		`{` + ids + `,"argv":["git"],"how":"env","name":"` + strings.Repeat("N", 64) + `"}`,
 		`{` + ids + `,"argv":["git"],"how":"file","name":"_","cwd":"/` + strings.Repeat("c", 4095) + `"}`,
 		`{"item_id":"7` + testItem[1:] + `","field_id":"pw","argv":["git"],"how":"stdin"}`,
+		`{` + ids + `,"argv":["git"],"how":"stdin","cwd":"C:\\m\\proj"}`,
 	} {
 		if sc, isErr := s.toolCall(100+i, ToolRunWithSecret, args); isErr {
 			t.Errorf("%.100s: %v", args, sc)
 		}
 	}
-	if got := seen(); !slices.Equal(got, []string{"hook", "run", "hook", "run", "hook", "run"}) {
+	if got := seen(); !slices.Equal(got, []string{"hook", "run", "hook", "run", "hook", "run", "hook", "run"}) {
 		t.Errorf("order %v, want the hook before Runs, each call", got)
 	}
 }
@@ -570,5 +584,23 @@ func TestRunCheckStatus(t *testing.T) {
 	}
 	if got := reqs.calls; len(got) != 1 || got[0].reqID != other {
 		t.Errorf("calls %+v", got)
+	}
+}
+
+// TestRunWithSecretCwdForm: runWithSecret checks the cwd's form again
+// on its own (checkRun runs first in a call, but runWithSecret does not
+// rely on it): a cwd of a bad form is bad_request, and Runs is never
+// asked.
+func TestRunWithSecretCwdForm(t *testing.T) {
+	r := &fakeRuns{run: answered(RunAnswer{Exited: true})}
+	s := New(Options{InService: true, Runs: r, Version: "test", Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	for _, cwd := range []string{`C:\\m\\aux`, `C:\\m\\. .`, `C:\\m\\..`, `proj`} {
+		out := s.runWithSecret(context.Background(), json.RawMessage(`{"item_id":"`+testItem+`","field_id":"pw","argv":["git"],"how":"stdin","cwd":"`+cwd+`"}`))
+		if out == nil || !out.isError || out.logCode != "bad_request" || !strings.Contains(string(out.body), "cwd ") {
+			t.Errorf("%s: %+v", cwd, out)
+		}
+	}
+	if len(r.seen()) != 0 {
+		t.Errorf("Runs was asked: %+v", r.seen())
 	}
 }

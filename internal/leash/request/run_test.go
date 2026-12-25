@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/vaultconn"
 )
 
@@ -166,6 +167,56 @@ func TestRunAnswerChecked(t *testing.T) {
 		out, err := e.c.Run(context.Background(), runReq())
 		if !errors.Is(err, ErrProtocol) {
 			t.Errorf("%s: %+v, %v", body, out, err)
+		}
+	}
+}
+
+// TestRunApprovedFolder: the answer's folders.cwd (VAULT-MESSAGING
+// 0.100.31 §10.11) is read into RunValue.Cwd; one missing, given twice
+// (in any case), or that can't be read (no boolean write among them) is
+// nil, and the value is still the answer's. RunValue.Folders says
+// whether the answer has folders at all.
+func TestRunApprovedFolder(t *testing.T) {
+	head := `{"item_id":"` + itemID + `","field_id":"pw","value":"` + secret + `"`
+	for _, tc := range []struct {
+		folders string
+		want    *CatalogFolder
+	}{
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj","write":true}}`, &CatalogFolder{`C:\m\proj`, true}},
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj","write":false},"output":{"path":"C:\\m\\out","write":true}}`, &CatalogFolder{`C:\m\proj`, false}},
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj","write":false}}`, &CatalogFolder{`C:\m\proj`, false}},
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj"},"output":{"path":"C:\\m\\out","write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj","write":null}}`, nil},
+		{``, nil},
+		{`,"folders":{}`, nil},
+		{`,"folders":{"output":{"path":"C:\\m\\out","write":true}}`, nil},
+		{`,"folders":null`, nil},
+		{`,"folders":{"cwd":null}`, nil},
+		{`,"folders":{"cwd":{"write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":7,"write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m","write":"yes"}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m","write":false,"Write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m","PATH":"C:\\n","write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m"},"CWD":{"path":"C:\\n","write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m"}},"Folders":{"cwd":{"path":"C:\\n","write":true}}`, nil},
+		// Only the exact names count.
+		{`,"folders":{"cwd":{"path":"C:\\m","Write":true}}`, nil},
+		{`,"folders":{"cwd":{"Path":"C:\\m","write":true}}`, nil},
+		{`,"folders":{"Cwd":{"path":"C:\\m","write":true}}`, nil},
+		{`,"Folders":{"cwd":{"path":"C:\\m","write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":null,"write":true}}`, nil},
+	} {
+		body := head + tc.folders + `}`
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(body), nil }, nil)
+		out, err := e.c.Run(context.Background(), runReq())
+		if err != nil || out.Result == nil || string(out.Result.Run.Value) != secret {
+			t.Fatalf("%s: %+v %v", body, out, err)
+		}
+		if got := out.Result.Run.Cwd; (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Errorf("%s: %+v, want %+v", tc.folders, got, tc.want)
+		}
+		if got, want := out.Result.Run.Folders, tc.folders != ""; got != want {
+			t.Errorf("%s: folders given %v, want %v", tc.folders, got, want)
 		}
 	}
 }
@@ -713,6 +764,40 @@ func TestRunStatusApart(t *testing.T) {
 			if res, err := e.c.Status(context.Background(), out.RequestID); res != nil || !errors.Is(err, ErrExpired) {
 				t.Errorf("apart: Status once handed on: %+v, %v; want ErrExpired", res, err)
 			}
+		}
+	}
+}
+
+// TestCwdProblem: a cwd is a clean absolute path (AGENT-PLAN §4.9 "The
+// directory"); the root itself is one.
+func TestCwdProblem(t *testing.T) {
+	for _, p := range []string{`C:\`, `C:\m\proj`, `c:/m/proj`, `/`, `/home/m/proj`, `C:\m\proj.d\a b`, `C:\m\...x`,
+		`C:\m\auxiliary`, `C:\m\com10`, `C:\m\console`, `/m/aux`, `/m/con.txt`} {
+		if what := CwdProblem(p); what != "" {
+			t.Errorf("%q: %s", p, what)
+		}
+	}
+	for _, p := range []string{"", `proj`, `C:`, `C:proj`, `C:\m\`, `/home/`, `C:\m\\p`, `//srv/s`, `\\srv\s`,
+		`C:\m\.`, `C:\m\..\p`, `/a/./b`, `C:\m\p:x`,
+		`C:\m\...`, `C:\m\. .\p`, `/m/ `, `/m/.. `, `C:\m\aux`, `C:\m\AUX.txt`, `c:/m/nul`, `C:\m\com1.`, `C:\m\lpt¹`, `C:\m\conin$`, `C:\m\p` + "\x07", `C:\m\p` + "\u200e", `C:\m\p` + "\u2029",
+		`C:\` + strings.Repeat("c", MaxPath)} {
+		if CwdProblem(p) == "" {
+			t.Errorf("%q passed", p)
+		}
+	}
+}
+
+// TestDeviceNameAsLauncher: the form check's device-name rule is the
+// launcher's: for each element, a drive path the form passes is one the
+// launcher takes as -cwd, and one it refuses the launcher refuses.
+func TestDeviceNameAsLauncher(t *testing.T) {
+	for _, el := range []string{"con", "CON", "con.txt", "aux.d", "aux.", "aux ", "aux .x", "nul..", "prn", "com0", "COM9", "com\u00b9",
+		"lpt\u00b3.x", "conin$", "CONOUT$.log", "auxiliary", "com10", "console", "lpt", "c0n", "nul_", "x.aux", "a b"} {
+		p := `C:\m\` + el
+		_, err := launcher.ParseArgs([]string{"-report", `\\.\pipe\vettid-run-0123456789abcdef`, "-service", "S-1-5-18",
+			"-cwd", p, "-program", `C:\tools\git.exe`, "-cmdline", "git"})
+		if form, launch := CwdProblem(p) == "", err == nil; form != launch {
+			t.Errorf("%q: the form passes it %v, the launcher takes it %v", p, form, launch)
 		}
 	}
 }

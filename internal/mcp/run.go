@@ -134,8 +134,24 @@ func (s *Server) runsHere() bool { return s.o.InService && s.o.Runs != nil }
 // Options.BeforeCall, which may ask the vault (the hold's recheck), and
 // before Runs.
 func checkRun(args json.RawMessage) *toolOut {
-	if _, ok := parseRunArgs(args); !ok {
+	c, ok := parseRunArgs(args)
+	if !ok {
 		return badArguments()
+	}
+	if out := cwdForm(c.Cwd); out != nil {
+		return out
+	}
+	return nil
+}
+
+// cwdForm answers a cwd whose form is wrong (request.CwdProblem) with
+// bad_request, naming what is wrong; nil for none or a good one.
+func cwdForm(cwd string) *toolOut {
+	if cwd == "" {
+		return nil
+	}
+	if what := request.CwdProblem(cwd); what != "" {
+		return errorOut(&request.Error{Code: "bad_request", Text: "The request is not valid: cwd " + what + "."}, time.Time{})
 	}
 	return nil
 }
@@ -157,6 +173,9 @@ func (s *Server) runWithSecret(ctx context.Context, args json.RawMessage) *toolO
 	c, ok := parseRunArgs(args)
 	if !ok {
 		return badArguments()
+	}
+	if out := cwdForm(c.Cwd); out != nil {
+		return out
 	}
 	return s.runOutcomeOut(s.o.Runs.Run(ctx, c))
 }

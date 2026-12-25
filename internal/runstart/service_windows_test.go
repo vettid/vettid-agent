@@ -344,6 +344,12 @@ type scenario struct {
 	RunnerWrites bool `json:"runner_writes,omitempty"`
 	// Outside sets CwdWithin to a sibling of cwd.
 	Outside bool `json:"outside,omitempty"`
+	// OtherCase sets CwdEntry to cwd with its last element in capitals,
+	// as a member who listed the folder in other capitals than it has.
+	OtherCase bool `json:"other_case,omitempty"`
+	// FinalDiffers makes the final report's working folder a folder
+	// inside cwd: each report passes alone, but they differ.
+	FinalDiffers bool `json:"final_differs,omitempty"`
 }
 
 // slowLimit and slowSetUp: the SlowSetUp scenario's run time limit and
@@ -465,6 +471,8 @@ var scenarios = []scenario{
 	{Name: "readonly-writable-key", Way: WayKey, ReadOnly: true, RunnerWrites: true},
 	{Name: "cwd-outside-env", Way: WayEnv, Outside: true},
 	{Name: "cwd-outside-key", Way: WayKey, Outside: true},
+	{Name: "cwd-case-env", Way: WayEnv, OtherCase: true},
+	{Name: "report-differs-env", Way: WayEnv, FinalDiffers: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -630,6 +638,11 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	if sc.Outside {
 		spec.CwdWithin = filepath.Join(run, "cw")
 	}
+	if sc.OtherCase {
+		// (A name with no lower-case letter would run, and fail the
+		// scenario's check.)
+		spec.CwdEntry = filepath.Join(filepath.Dir(cwd), strings.ToUpper(filepath.Base(cwd)))
+	}
 	if sc.Way == WayEnv || sc.Way == WayStdin || sc.Way == WayKey {
 		spec.Value = scenarioValue(sc)
 	}
@@ -639,6 +652,15 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	secretWrite = func(h windows.Handle, b []byte) error {
 		o.SecretWritten = true
 		return writeAll(h, b)
+	}
+	if sc.FinalDiffers {
+		reportRead = func(r io.Reader) (*launcher.Report, error) {
+			rep, err := launcher.ReadFrame(r)
+			if err == nil && rep.Kind == launcher.KindFinal {
+				rep.CwdFinal += `\x`
+			}
+			return rep, err
+		}
 	}
 	if sc.Resume == "" && !sc.SlowSetUp {
 		programResume = func(th windows.Handle) (uint32, error) {
@@ -734,6 +756,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		windows.CloseHandle(sentinel)
 	}
 	programResume, launcherCreated, disableCheck, heldWrap, secretWrite = windows.ResumeThread, creationTime, disableVerified, nil, writeAll
+	reportRead = launcher.ReadFrame
 	if rec != nil {
 		o.Closes = rec.closes
 	}
@@ -1173,6 +1196,22 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 			want = StepReadOnlyWrite
 		}
 		refused(want)
+		if o.SecretWritten || o.Resumed || o.Ran {
+			t.Errorf("secret written %v, program resumed %v, marker %v; want none", o.SecretWritten, o.Resumed, o.Ran)
+		}
+		return
+	case "report-differs-env":
+		// The early report was accepted and the value written; the final
+		// one, fine alone, differs from it: the program is never resumed.
+		refused(StepLauncherReport)
+		if !o.SecretWritten || o.Resumed || o.Ran {
+			t.Errorf("secret written %v, program resumed %v, marker %v; want written, neither of the others", o.SecretWritten, o.Resumed, o.Ran)
+		}
+		return
+	case "cwd-case-env":
+		// Decided on the early report: the value never reaches the
+		// launcher.
+		refused(StepCwdCase)
 		if o.SecretWritten || o.Resumed || o.Ran {
 			t.Errorf("secret written %v, program resumed %v, marker %v; want none", o.SecretWritten, o.Resumed, o.Ran)
 		}

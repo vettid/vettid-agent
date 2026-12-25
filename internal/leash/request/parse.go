@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 
+	"github.com/vettid/vettid-vault/features/itemspec"
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
@@ -70,6 +72,9 @@ func parse(e *entry, body json.RawMessage) (*Result, error) {
 				if it.Programs[j].Env == nil {
 					it.Programs[j].Env = []string{}
 				}
+			}
+			if !it.FoldersRefused {
+				it.Folders, it.FoldersRefused = checkFolders(it.Folders)
 			}
 		}
 		items := *b.Items
@@ -171,4 +176,43 @@ func base64Bytes(raw json.RawMessage) ([]byte, bool) {
 		return nil, false
 	}
 	return out[:n], true
+}
+
+// checkFolders passes an item's folders on as the vault gave them, or,
+// if the list breaks the vault's own rules (VAULT-MESSAGING §10.11: more
+// than MaxFolders entries, a path that is not a valid entry's (the
+// vault's itemspec.ValidFolderPath: absolute, clean, not a root, no
+// element of only dots and spaces, no control or format character), or
+// two equal to, under or above each other by §10.11's folded key, the
+// vault's itemspec.FolderKey), none of them: an empty list, and refused
+// true (AGENT-PLAN §4.9 "A run in a member folder, Windows", step 2).
+// Nothing is dropped singly. No list stays none (a vault before 0.93.0).
+func checkFolders(fs []CatalogFolder) ([]CatalogFolder, bool) {
+	if fs == nil {
+		return nil, false
+	}
+	if len(fs) > MaxFolders {
+		return []CatalogFolder{}, true
+	}
+	keys := make([][]string, len(fs))
+	for i, f := range fs {
+		if !itemspec.ValidFolderPath(f.Path) {
+			return []CatalogFolder{}, true
+		}
+		keys[i] = itemspec.FolderKey(f.Path)
+	}
+	for i := range keys {
+		for j := range keys {
+			if i != j && keyWithin(keys[i], keys[j]) {
+				return []CatalogFolder{}, true
+			}
+		}
+	}
+	return fs, false
+}
+
+// keyWithin reports whether the folder key a is b's or lies under it,
+// element by element.
+func keyWithin(a, b []string) bool {
+	return len(a) >= len(b) && slices.Equal(a[:len(b)], b)
 }

@@ -535,7 +535,7 @@ func TestLocationRedacted(t *testing.T) {
 	}
 	p2 := openFor(t, u, binding("127"))
 	loc = "/next"
-	want := strings.Replace(strings.TrimSuffix(p2.BaseURL(), "/"), "127", "[REDACTED]", 1) + "/next"
+	want := strings.ReplaceAll(strings.TrimSuffix(p2.BaseURL(), "/"), "127", "[REDACTED]") + "/next"
 	if resp, _ := raw(t, p2, "GET "+token(p2)+"x HTTP/1.1\r\nHost: "+p2.listen+"\r\n\r\n"); resp.Header.Get("Location") != want {
 		t.Errorf("a value in the base: %q, want %q", resp.Header.Get("Location"), want)
 	}

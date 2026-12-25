@@ -1,0 +1,177 @@
+package request
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/access"
+	"github.com/vettid/vettid-agent/internal/pairing"
+	"github.com/vettid/vettid-agent/internal/vaultconn"
+)
+
+// TestCatalogCheckNotInTime: a check's catalog request with no answer
+// within the budget is withdrawn: the call answers ErrNotInTime, never
+// pending nor vault_unreachable with an id; Status does not know its id;
+// a silent vault still makes the session suspect; a late answer is
+// dropped.
+func TestCatalogCheckNotInTime(t *testing.T) {
+	t.Run("silent", func(t *testing.T) {
+		e, u := silentEnv(t, nil)
+		out, err := e.c.CatalogCheck(context.Background())
+		if out != nil || !errors.Is(err, ErrNotInTime) {
+			t.Fatalf("CatalogCheck: %+v %v", out, err)
+		}
+		id := sentOnce(e)
+		if id == "" {
+			t.Fatal("nothing was sent")
+		}
+		if _, err := e.c.Status(context.Background(), id); !errors.Is(err, ErrExpired) {
+			t.Errorf("Status of the withdrawn request: %v", err)
+		}
+		if u.count() != 1 {
+			t.Errorf("OnUnanswered told %d times", u.count())
+		}
+	})
+	t.Run("alive, slow", func(t *testing.T) {
+		release := make(chan struct{})
+		var once sync.Once
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+			<-release
+			return ok(`{"items":[]}`), nil
+		}, nil)
+		// After newEnv's, so it runs before Close waits for the request.
+		t.Cleanup(func() { once.Do(func() { close(release) }) })
+		if out, err := e.c.CatalogCheck(context.Background()); out != nil || !errors.Is(err, ErrNotInTime) {
+			t.Fatalf("CatalogCheck: %+v %v", out, err)
+		}
+		once.Do(func() { close(release) })
+		eventually(t, "the late answer dropped", func() bool {
+			e.c.mu.Lock()
+			defer e.c.mu.Unlock()
+			return len(e.c.entries) == 0
+		})
+	})
+	t.Run("in time", func(t *testing.T) {
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(`{"items":[]}`), nil }, nil)
+		out, err := e.c.CatalogCheck(context.Background())
+		if err != nil || out.Pending || out.Result == nil || out.Result.Catalog == nil {
+			t.Fatalf("CatalogCheck: %+v %v", out, err)
+		}
+	})
+}
+
+// TestCallStartShared: requests made under WithCallStart share one
+// budget from the call's start, so a check made first counts in the
+// next request's wait; a start later than now is ignored.
+func TestCallStartShared(t *testing.T) {
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, nil }, func(o *Options) { o.Wait = 400 * time.Millisecond })
+	begin := time.Now()
+	ctx := WithCallStart(context.Background(), begin.Add(-300*time.Millisecond))
+	out, err := e.c.Catalog(ctx)
+	if err != nil || !out.Pending {
+		t.Fatalf("Catalog: %+v %v", out, err)
+	}
+	if d := time.Since(begin); d > 250*time.Millisecond {
+		t.Errorf("waited %v with 100 ms of the budget left", d)
+	}
+	begin = time.Now()
+	if _, err := e.c.Catalog(WithCallStart(context.Background(), begin.Add(time.Hour))); err != nil {
+		t.Fatalf("Catalog: %v", err)
+	}
+	if d := time.Since(begin); d < 350*time.Millisecond {
+		t.Errorf("waited %v: a later start shortened the budget", d)
+	}
+}
+
+// TestCatalogCheckArrival: a check's answer is judged by when it
+// arrived: one that came after the budget is not in time even if the
+// call collects it then; one that came in time and is collected late
+// counts.
+func TestCatalogCheckArrival(t *testing.T) {
+	t.Cleanup(func() { beforeCollect = nil })
+	// After the budget (100 ms), and the collector waits for it.
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+		time.Sleep(150 * time.Millisecond)
+		return ok(`{"items":[]}`), nil
+	}, nil)
+	beforeCollect = func(c *Client) {
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			c.mu.Lock()
+			done := false
+			for _, en := range c.entries {
+				done = done || en.done
+			}
+			c.mu.Unlock()
+			if done {
+				return
+			}
+		}
+	}
+	if out, err := e.c.CatalogCheck(context.Background()); out != nil || !errors.Is(err, ErrNotInTime) {
+		t.Errorf("came after the budget: %+v %v", out, err)
+	}
+	e.c.mu.Lock()
+	left := len(e.c.entries)
+	e.c.mu.Unlock()
+	if left != 0 {
+		t.Errorf("came after the budget: %d entries kept", left)
+	}
+	// In time (50 ms), collected after the budget.
+	e = newEnv(t, func(int, string) (*vaultconn.Response, error) {
+		time.Sleep(50 * time.Millisecond)
+		return ok(`{"items":[]}`), nil
+	}, nil)
+	beforeCollect = func(*Client) { time.Sleep(100 * time.Millisecond) }
+	if out, err := e.c.CatalogCheck(context.Background()); err != nil || out == nil || out.Result == nil {
+		t.Errorf("came in time: %+v %v", out, err)
+	}
+}
+
+// liveVault is an access.Conn with a live session that is never asked
+// anything.
+type liveVault struct{ a pairing.Access }
+
+func (liveVault) Request(context.Context, string, json.RawMessage) (*vaultconn.Response, error) {
+	return nil, errors.New("not asked")
+}
+func (v liveVault) Access() pairing.Access                     { return v.a }
+func (liveVault) CompareAndSetAccess(_, _ pairing.Access) bool { return false }
+func (liveVault) LastContact() time.Time                       { return time.Now() }
+func (liveVault) ClockSuspect() bool                           { return false }
+
+// TestSpentBudgetRealAccess: with the real access manager, a request made
+// once an earlier request of its call spent the budget is still sent
+// when the session is live, and handed back pending under its own id;
+// with no session it is refused at once, without waiting.
+func TestSpentBudgetRealAccess(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		a := pairing.Access{State: pairing.AccessNone}
+		if live {
+			a = pairing.Access{State: pairing.AccessActive, SessionID: "s1", ExpiresAt: time.Now().Add(time.Hour)}
+		}
+		conn := &fakeConn{answer: func(int, string) (*vaultconn.Response, error) { return nil, nil }, alive: true}
+		c := New(conn, access.New(liveVault{a}, 0, nil), Options{Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Wait: 200 * time.Millisecond, Attempt: time.Minute, Grace: 100 * time.Millisecond, Keep: time.Second, RetryPause: 10 * time.Millisecond})
+		t.Cleanup(c.Close)
+		begin := time.Now()
+		out, err := c.Catalog(WithCallStart(context.Background(), begin.Add(-300*time.Millisecond)))
+		d := time.Since(begin)
+		switch {
+		case live && (err != nil || out == nil || !out.Pending || out.RequestID == ""):
+			t.Errorf("live session: %+v %v", out, err)
+		case live:
+			eventually(t, "the request sent", func() bool { return len(conn.copies()) == 1 })
+		case !live && (!errors.Is(err, ErrUnreachable) || len(conn.copies()) != 0):
+			t.Errorf("no session: %+v %v, %d sent", out, err, len(conn.copies()))
+		}
+		if d > 100*time.Millisecond {
+			t.Errorf("live %v: waited %v past a spent budget", live, d)
+		}
+	}
+}

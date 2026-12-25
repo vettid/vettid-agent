@@ -1174,3 +1174,100 @@ func TestLockedVaultClockWrong(t *testing.T) {
 		t.Fatalf("final: %#v", err)
 	}
 }
+
+// TestCatalogFolders: an item's folders (VAULT-MESSAGING 0.93.0) are
+// passed on as given, write false when absent; a list that breaks the
+// vault's own rules (a path not clean and absolute, a root, two equal
+// without case, one inside another, a 17th) is not used at all: empty,
+// FoldersRefused (AGENT-PLAN §4.9, step 2). An empty list stays one, and
+// none stays none.
+func TestCatalogFolders(t *testing.T) {
+	var next string
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(next), nil }, nil)
+	item := func(folders string) string {
+		return `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["run"]` + folders + `}]}`
+	}
+	get := func() CatalogItem {
+		t.Helper()
+		out, err := e.c.Catalog(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Result.Catalog[0]
+	}
+	next = item(`,"folders":[{"path":"C:\\m\\proj","write":true},{"path":"C:\\m\\docs"},{"path":"/m/x"}]`)
+	if it := get(); it.FoldersRefused || !slices.Equal(it.Folders, []CatalogFolder{{`C:\m\proj`, true}, {`C:\m\docs`, false}, {"/m/x", false}}) {
+		t.Errorf("folders %+v", it)
+	}
+	for _, bad := range []string{
+		`{"path":"C:\\m\\proj"},{"path":"c:\\M\\PROJ","write":true}`,
+		`{"path":"C:\\m\\proj"},{"path":"C:/m/proj"}`,
+		`{"path":"C:\\m"},{"path":"C:\\m\\proj"}`,
+		`{"path":"C:\\m\\Proj\\a"},{"path":"C:\\m\\proj"}`,
+		`{"path":"/m"},{"path":"/m/a"}`,
+		`{"path":"C:\\"}`, `{"path":"/"}`, `{"path":"C:\\m\\..\\x"}`, `{"path":"proj"}`, `{"path":"C:\\m\\x\\"}`,
+		// §10.11's key: trailing dots and spaces dropped, Unicode forms
+		// and the dotless i merged; and no element of only dots and spaces.
+		`{"path":"C:\\m\\proj"},{"path":"C:\\m\\proj. "}`,
+		`{"path":"C:\\m\\caf\u00e9"},{"path":"C:\\m\\cafe\u0301\\x"}`,
+		`{"path":"C:\\m\\\u0131"},{"path":"C:\\m\\I"}`,
+		`{"path":"C:\\m\\..."}`, `{"path":"/m/. ./x"}`,
+		`{"path":"C:\\m\\p\u200e"}`,
+	} {
+		next = item(`,"folders":[{"path":"C:\\m\\docs","write":true},` + bad + `]`)
+		if it := get(); !it.FoldersRefused || it.Folders == nil || len(it.Folders) != 0 {
+			t.Errorf("%s: %+v", bad, it)
+		}
+	}
+	var many []string
+	for i := range 17 {
+		many = append(many, fmt.Sprintf(`{"path":"/m/f%d"}`, i))
+	}
+	next = item(`,"folders":[` + strings.Join(many[:16], ",") + `]`)
+	if it := get(); it.FoldersRefused || len(it.Folders) != MaxFolders {
+		t.Errorf("16 folders: %+v", it)
+	}
+	next = item(`,"folders":[` + strings.Join(many, ",") + `]`)
+	if it := get(); !it.FoldersRefused || len(it.Folders) != 0 {
+		t.Errorf("17 folders: %+v", it)
+	}
+	// A list that can't be read refuses that item's folders only; a null
+	// one is none (a vault before 0.93.0).
+	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\m","write":"yes"}]},` +
+		`{"item_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYA","name":"Mail","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\n","write":true}]},` +
+		`{"item_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYB","name":"Wiki","category":"login","labels":[],"ways":["run"],"folders":null}]}`
+	if out, err := e.c.Catalog(context.Background()); err != nil {
+		t.Errorf("one bad item's folders: %v", err)
+	} else if c := out.Result.Catalog; len(c) != 3 || !c[0].FoldersRefused || len(c[0].Folders) != 0 ||
+		c[1].FoldersRefused || !slices.Equal(c[1].Folders, []CatalogFolder{{`C:\n`, true}}) || c[2].Folders != nil || c[2].FoldersRefused {
+		t.Errorf("one bad item's folders: %+v", c)
+	}
+	// write as the vault reads it: exact name, absent false, null refused.
+	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\m","write":null}]},` +
+		`{"item_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYA","name":"Mail","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\n","Write":true}]},` +
+		`{"item_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYB","name":"Wiki","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\o"}]}]}`
+	if out, err := e.c.Catalog(context.Background()); err != nil {
+		t.Errorf("write forms: %v", err)
+	} else if c := out.Result.Catalog; len(c) != 3 || !c[0].FoldersRefused || len(c[0].Folders) != 0 ||
+		c[1].FoldersRefused || !slices.Equal(c[1].Folders, []CatalogFolder{{`C:\n`, false}}) ||
+		c[2].FoldersRefused || !slices.Equal(c[2].Folders, []CatalogFolder{{`C:\o`, false}}) {
+		t.Errorf("write forms: %+v", c)
+	}
+	// Siblings with a common prefix are not nested.
+	next = item(`,"folders":[{"path":"C:\\m\\proj"},{"path":"C:\\m\\project"}]`)
+	if it := get(); it.FoldersRefused || len(it.Folders) != 2 {
+		t.Errorf("siblings: %+v", it)
+	}
+	next = item(`,"folders":[]`)
+	if it := get(); it.Folders == nil || len(it.Folders) != 0 {
+		t.Errorf("an empty list: %+v", it.Folders)
+	} else if b, _ := json.Marshal(it); !bytes.Contains(b, []byte(`"folders":[]`)) {
+		t.Errorf("an empty list not shown: %s", b)
+	}
+	next = item(``)
+	if it := get(); it.Folders != nil {
+		t.Errorf("none: %+v", it.Folders)
+	} else if b, _ := json.Marshal(it); bytes.Contains(b, []byte(`"folders"`)) {
+		t.Errorf("none sent, some shown: %s", b)
+	}
+}

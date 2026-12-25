@@ -118,6 +118,7 @@ func TestServiceClassTable(t *testing.T) {
 		StepCwdAfterResume:  "the resume",
 		StepCwdOutside:      "the working folder",
 		StepReadOnlyWrite:   "the working folder",
+		StepCwdCase:         "the working folder",
 	}
 	if len(serviceClass) != len(want) {
 		t.Errorf("the table holds %d steps, want %d", len(serviceClass), len(want))

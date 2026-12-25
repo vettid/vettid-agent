@@ -374,6 +374,24 @@ an administrator looks at it and deletes it, since the program folder,
 and so a new install of the pairing's name, waits for that. Uninstall
 waits for no `share`: if one is running, it stops and changes nothing.
 
+**Run in a shared folder.** A run's `cwd` must be in a folder the item
+lists on the phone and in a finished share of this pairing; otherwise
+the run is refused before it starts. The folder the phone approved, as
+the vault's answer names it, decides; until a vault sends it, nothing
+runs in a member folder. Folders are matched with their capitals as this
+computer shows them (only the drive letter's case is ignored): list a
+folder on the phone exactly so, and share it again if it is renamed in
+case only. For a folder
+the item lists as read only, the run is also refused while its share
+grants write, or while the run account may write or delete in the
+folder itself for any other reason: share it read only, or allow
+changes to it for the item on the phone. Write deeper inside the folder
+is not checked there; a read-only share denies it. A program run for an
+item can reach every folder that is shared with this computer's
+pairing, not only the folders listed for that item. The item's list
+decides where a run may start and where files are copied. Share only
+folders you are willing for every item of this pairing to reach.
+
 **Upgrade.** Put the new version's two files in a folder only
 administrators can change, and from a prompt opened with "Run as
 administrator" run that new program:

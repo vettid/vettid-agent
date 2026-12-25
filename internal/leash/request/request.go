@@ -55,6 +55,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/strictjson"
 
 	"github.com/vettid/vettid-agent/internal/access"
 	"github.com/vettid/vettid-agent/internal/pairing"
@@ -274,8 +275,77 @@ type CatalogItem struct {
 	Labels   []Label          `json:"labels"`
 	Ways     []string         `json:"ways,omitzero"`
 	Programs []CatalogProgram `json:"programs,omitempty"`
+	Folders  []CatalogFolder  `json:"folders,omitzero"`
 	Hosts    []string         `json:"hosts,omitempty"`
+	// FoldersRefused: the vault's folders broke its own rules, or could
+	// not be read, so none is used and Folders is empty (checkFolders).
+	FoldersRefused bool `json:"-"`
 }
+
+// UnmarshalJSON reads an item as encoding/json would, but its folders
+// on their own: a list that can't be read (a member of the wrong type)
+// refuses that item's folders (FoldersRefused), not the whole catalog.
+// An absent or null list stays none.
+func (it *CatalogItem) UnmarshalJSON(b []byte) error {
+	type plain CatalogItem
+	var aux struct {
+		plain
+		Folders json.RawMessage `json:"folders"`
+	}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*it = CatalogItem(aux.plain)
+	it.Folders, it.FoldersRefused = nil, false
+	if len(aux.Folders) == 0 || string(aux.Folders) == "null" {
+		return nil
+	}
+	if it.Folders = readFolders(aux.Folders); it.Folders == nil {
+		it.Folders, it.FoldersRefused = []CatalogFolder{}, true
+	}
+	return nil
+}
+
+// readFolders reads a folders list as the vault does (itemspec
+// parseFolders, with its strictjson): a list of objects, each with
+// exactly the member `path`, a string, and an optional `write`, a
+// boolean, false when absent (null is refused). nil if it can't be read;
+// the vault's path and nesting rules are checkFolders'.
+func readFolders(raw json.RawMessage) []CatalogFolder {
+	arr, err := strictjson.AsArray(raw)
+	if err != nil {
+		return nil
+	}
+	fs := make([]CatalogFolder, 0, len(arr))
+	for _, r := range arr {
+		o, err := strictjson.AsObject(r)
+		if err != nil {
+			return nil
+		}
+		var f CatalogFolder
+		if f.Path, err = o.String("path"); err != nil {
+			return nil
+		}
+		if o.Has("write") {
+			if f.Write, err = o.Bool("write"); err != nil {
+				return nil
+			}
+		}
+		fs = append(fs, f)
+	}
+	return fs
+}
+
+// CatalogFolder is one of an item's folders (VAULT-MESSAGING 0.93.0
+// §10.11 "Member folders for runs"): a folder a run of the item may use
+// as its cwd, and Write, whether the member allows changes there.
+type CatalogFolder struct {
+	Path  string `json:"path"`
+	Write bool   `json:"write"`
+}
+
+// MaxFolders is the most folders an item has (§10.11).
+const MaxFolders = 16
 
 // CatalogProgram is a program an item may be run with: its name or
 // path as the member allowed it, the pinned path when there is a pin,
@@ -428,6 +498,7 @@ type entry struct {
 	approvalID string
 	exp        time.Time
 	done       bool
+	doneAt     time.Time // when done was set: when the outcome arrived
 	res        *Result
 	err        *Error
 	handed     bool // the tool call returned pending: kept for Status
@@ -435,6 +506,10 @@ type entry struct {
 	late      func(string, *Result, *Error)
 	abandoned bool // the tool call ended without the id: dropped when done
 	evict     *time.Timer
+	// withdraw: a check's request (CatalogCheck), never handed on: one
+	// not answered within the budget is withdrawn as an abandoned one is,
+	// and the call answers ErrNotInTime.
+	withdraw bool
 }
 
 // New returns a Client over the vault connection and the access
@@ -503,6 +578,33 @@ func cleanWays(in []string) []string {
 func badInput(what string) *Error {
 	return &Error{Code: "bad_request", Text: "The request is not valid: " + what + "."}
 }
+
+// ErrNotInTime: a check's request (CatalogCheck) had no answer within
+// the budget and was withdrawn. Never an answer to a caller as it is:
+// the caller says what could not be checked. Not an *Error: only this
+// client makes it, so no error the vault sends (matched by code) is
+// ever taken for it.
+var ErrNotInTime = errors.New("request: a check had no answer within the budget")
+
+// CatalogCheck is Catalog for a check the connector makes on its own
+// (AGENT-PLAN §4.9, step 2): an answer within the budget is returned as
+// Catalog's is; without one the request is withdrawn (Status never
+// knows its id, and a late answer is dropped) and the call returns
+// ErrNotInTime, never pending nor ErrUnreachable with an id.
+func (c *Client) CatalogCheck(ctx context.Context) (*Outcome, error) {
+	return c.do(ctx, &entry{op: OpCatalog, body: json.RawMessage(`{"op":"catalog"}`), withdraw: true})
+}
+
+// WithCallStart gives ctx the time its tool call began: every request
+// made under it shares one budget (Options.Wait) from then on, so that
+// a check made before a run's request counts in the run's 20 s (AG9;
+// AGENT-PLAN §4.9, step 2). A start later than the request's own is
+// ignored.
+func WithCallStart(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, callStartKey{}, t)
+}
+
+type callStartKey struct{}
 
 // Catalog lists the items the agent's grants include
 // (agent.request{op: "catalog"}; leash.list_available).
@@ -583,6 +685,9 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		return nil, ErrSuspended
 	}
 	since := time.Now()
+	if t, ok := ctx.Value(callStartKey{}).(time.Time); ok && t.Before(since) {
+		since = t
+	}
 	budgetEnd := since.Add(c.o.Wait)
 	bctx, cancel := context.WithDeadline(ctx, budgetEnd)
 	err := c.acc.Ensure(bctx)
@@ -632,6 +737,15 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		beforeCollect(c)
 	}
 	c.mu.Lock()
+	if e.done && e.withdraw && e.doneAt.After(budgetEnd) {
+		// A check's answer is judged by when it arrived, not by when
+		// this call got the lock: one that came after the budget is not
+		// in time, and is dropped.
+		c.dropLocked(e.id, e)
+		c.mu.Unlock()
+		c.log.Info("agent.request withdrawn: its answer came after the budget", "op", e.op, "id", e.id)
+		return nil, ErrNotInTime
+	}
 	if e.done {
 		res, rerr := c.takeLocked(e)
 		c.mu.Unlock()
@@ -653,6 +767,20 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		e.cancel()
 		c.mu.Unlock()
 		return nil, ctx.Err()
+	}
+	if e.withdraw {
+		// A check is never handed on: withdrawn as an abandoned call's
+		// request is, so no one can ask for it by its id. A silent
+		// vault still makes the access session suspect.
+		silent := c.silentLocked(e)
+		e.abandoned = true
+		e.cancel()
+		c.mu.Unlock()
+		if silent && c.o.OnUnanswered != nil {
+			c.o.OnUnanswered(since)
+		}
+		c.log.Info("agent.request withdrawn: no answer within the budget", "op", e.op, "id", e.id)
+		return nil, ErrNotInTime
 	}
 	e.handed = true
 	if c.silentLocked(e) {
@@ -1393,7 +1521,7 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		}
 		c.log.Warn("agent.request: a value that came after its tool call ended was not used", "op", e.op, "id", e.id, "referred", e.waiting)
 	}
-	e.done, e.res, e.err = true, res, err
+	e.done, e.doneAt, e.res, e.err = true, time.Now(), res, err
 	e.cancel()
 	if finishHook != nil {
 		finishHook()

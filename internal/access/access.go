@@ -669,9 +669,23 @@ func (m *Manager) setIfUnchanged(before, a pairing.Access) {
 // RequestTimeout, with what it learns recorded when it ends (while a
 // device.session.request is on its way, Ensure answers
 // ErrAccessRequested and sends no other). A ctx that has already ended
-// sends nothing.
+// sends nothing and waits for nothing: a session already live is used
+// (it needs neither), the vault held is ErrOwnerCheck, and anything
+// else is the vault not answering. That is a call whose budget an
+// earlier request of the same call spent (AGENT-PLAN §4.9, step 2).
 func (m *Manager) Ensure(ctx context.Context) error {
 	if ctx.Err() != nil {
+		m.mu.Lock()
+		m.checkClockLocked()
+		suspect, held, a, now := m.suspect, m.held, m.conn.Access(), m.now()
+		live := !suspect && !held && (active(a, now) || m.vaultNamedLocked(a))
+		m.mu.Unlock()
+		switch {
+		case live:
+			return nil
+		case held && !suspect:
+			return ErrOwnerCheck
+		}
 		return m.unreachable()
 	}
 	m.mu.Lock()

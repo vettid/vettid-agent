@@ -88,10 +88,18 @@ type Spec struct {
 	Program, CmdLine, Cwd string
 	ReadOnly              bool
 	// CwdWithin is the folder the launcher's held working folder must
-	// be in, by its final path (launcher.InFolder): the approved entry
-	// for a member's folder (AGENT-PLAN §4.9), or the run's own work/.
-	// Required: an empty one refuses the run.
+	// be in, by its final path, case ignored (launcher.InFolder): for a
+	// member's folder the deeper of the approved entry and the share
+	// (AGENT-PLAN §4.9), or the run's own work/. Required: an empty one
+	// refuses the run.
 	CwdWithin string
+	// CwdEntry and CwdShared, for a member's folder, are the approved
+	// entry and the shared folder's recorded path: the held folder's
+	// final path must be in each with case kept, the drive letter aside
+	// (launcher.InFolderExact), so that in a tree with case sensitivity
+	// on, PROJ is not taken for proj. In either but for case is
+	// StepCwdCase.
+	CwdEntry, CwdShared string
 	// ImageVolume and ImageIndex are the program file's identity, read
 	// by the service from the file it holds (internal/run's Prepare).
 	ImageVolume uint32
@@ -161,6 +169,9 @@ var (
 	// secretWrite writes the value to the secret pipe (writeAll).
 	secretWrite     = writeAll
 	launcherCreated = creationTime
+	// reportRead reads the launcher's early and final reports
+	// (launcher.ReadFrame); a test can make them differ.
+	reportRead = launcher.ReadFrame
 )
 
 // heldWrap, when set (tests only), wraps the held folder as it passes to
@@ -492,6 +503,9 @@ type starter struct {
 	procsRead bool
 	// stopCut: Spec.Stop cut the standard input's write (writeStdin).
 	stopCut bool
+	// early is the early report the working folder was accepted on
+	// (sendSecret): the final report must say the same of it.
+	early *launcher.Report
 	// goneAfter is how long the launcher-gone check took.
 	goneAfter time.Duration
 }
@@ -570,11 +584,14 @@ func Start(s Spec) (*Run, error) {
 func refuse(step string, err error) error { return &Error{Step: step, Err: err} }
 
 // checkCwdReport is the service's own decision on the launcher's claims
-// about the working folder (AGENT-PLAN §4.9): its final path, from the
-// held handle, is in s.CwdWithin, and for a read-only run the read-only
-// check ran and found no write or delete right for the program's token
-// on the folder itself. It is made on the early report, before a secret
-// is written, and again on the final one.
+// about the working folder (AGENT-PLAN §4.9 "A run in a member folder,
+// Windows", steps 6 and 7): its final path, from the held handle, is in
+// s.CwdWithin (else StepCwdOutside), and in s.CwdEntry and s.CwdShared
+// with case kept (else StepCwdCase); for a read-only run the read-only
+// check was reported as made (else StepLauncherReport) and found no
+// write or delete right for the program's token on the folder itself
+// (else StepReadOnlyWrite). It is made on the early report, before a
+// secret is written, and again on the final one.
 func checkCwdReport(s *Spec, rep *launcher.Report) error {
 	within := s.CwdWithin
 	if within == "" {
@@ -583,14 +600,32 @@ func checkCwdReport(s *Spec, rep *launcher.Report) error {
 	if !launcher.InFolder(rep.CwdFinal, within) {
 		return refuse(StepCwdOutside, fmt.Errorf("the held folder %q is not in %q", rep.CwdFinal, within))
 	}
+	for _, f := range []string{s.CwdEntry, s.CwdShared} {
+		if f != "" && !launcher.InFolderExact(rep.CwdFinal, f) {
+			return refuse(StepCwdCase, fmt.Errorf("the held folder %q is in %q only if case is ignored", rep.CwdFinal, f))
+		}
+	}
 	switch {
 	case !s.ReadOnly:
 	case !rep.ReadOnlyChecked:
-		return refuse(StepReadOnlyWrite, errors.New("the read-only check was asked for and not reported"))
+		return refuse(StepLauncherReport, errors.New("the read-only check was asked for and not reported"))
 	case rep.WriteGranted:
 		return refuse(StepReadOnlyWrite, errors.New("the program's token may write or delete in the read-only working folder"))
 	}
 	return nil
+}
+
+// sameCwdReport refuses, at StepLauncherReport, a final report whose
+// working folder (its final path, the read-only check's being made and
+// its result) is not the one of early, the early report the folder was
+// accepted on (AGENT-PLAN §4.9, "When 6 and 7 are decided"). With no
+// early report (a stdin secret), there is nothing to compare.
+func sameCwdReport(early, final *launcher.Report) error {
+	if early == nil || final.CwdFinal == early.CwdFinal && final.ReadOnlyChecked == early.ReadOnlyChecked && final.WriteGranted == early.WriteGranted {
+		return nil
+	}
+	return refuse(StepLauncherReport, fmt.Errorf("the final report's working folder %q (read-only check %v, write %v) is not the early one's %q (%v, %v)",
+		final.CwdFinal, final.ReadOnlyChecked, final.WriteGranted, early.CwdFinal, early.ReadOnlyChecked, early.WriteGranted))
 }
 
 // refused runs the cleanup for the refusal e and carries onto e what it
@@ -813,7 +848,7 @@ func (st *starter) start() (*Run, error) {
 			return nil, err
 		}
 	}
-	final, err := launcher.ReadFrame(st.report)
+	final, err := reportRead(st.report)
 	if err != nil {
 		return nil, refuse(StepLauncherReport, fmt.Errorf("the final report: %w", err))
 	}
@@ -856,6 +891,9 @@ func (st *starter) start() (*Run, error) {
 	if final.LogonSID != st.logon {
 		return nil, refuse(StepLauncherReport, fmt.Errorf("the reported logon SID %s is not the token's %s", final.LogonSID, st.logon))
 	}
+	if err := sameCwdReport(st.early, final); err != nil {
+		return nil, err
+	}
 	if err := checkCwdReport(&s, final); err != nil {
 		return nil, err
 	}
@@ -891,7 +929,7 @@ func (st *starter) sendSecret(deadline time.Time) error {
 		}
 		return refuse(StepSecretPipe, err)
 	}
-	early, err := launcher.ReadFrame(st.report)
+	early, err := reportRead(st.report)
 	if err != nil {
 		return refuse(StepLauncherReport, fmt.Errorf("the early report: %w", err))
 	}
@@ -909,6 +947,7 @@ func (st *starter) sendSecret(deadline time.Time) error {
 	if err := checkCwdReport(&st.s, early); err != nil {
 		return err
 	}
+	st.early = early
 	if err := hiveCheck(st.s.RunnerSID); err != nil {
 		return refuse(StepHive, err)
 	}

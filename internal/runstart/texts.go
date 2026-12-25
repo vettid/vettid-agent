@@ -47,7 +47,8 @@ const (
 	StepProgramResume   = "program_resume"     // the program's ResumeThread count
 	StepCwdAfterResume  = "cwd_after_resume"   // CwdAfterResume
 	StepCwdOutside      = "cwd_outside"        // the held folder's final path outside Spec.CwdWithin
-	StepReadOnlyWrite   = "readonly_write"     // a read-only cwd the program's token may write, or no check reported
+	StepReadOnlyWrite   = "readonly_write"     // a read-only cwd the program's token may write
+	StepCwdCase         = "cwd_case"           // the held folder in Spec.CwdEntry or CwdShared only if case is ignored
 )
 
 // The §11 <step> names the service's steps map to, beyond the
@@ -93,6 +94,7 @@ var serviceClass = map[string]string{
 	StepCwdAfterResume:  ClassResume,
 	StepCwdOutside:      launcher.ClassCwd,
 	StepReadOnlyWrite:   launcher.ClassCwd,
+	StepCwdCase:         launcher.ClassCwd,
 }
 
 // Class is the §11 <step> name of a failed step, the service's or the

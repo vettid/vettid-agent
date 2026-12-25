@@ -923,6 +923,20 @@ func InFolder(path, folder string) bool {
 	return sameOrdinalIgnoreCase(windows.UTF16ToString(pu[:len(fu)]), f)
 }
 
+// InFolderExact is InFolder with case kept, the drive letter aside: for
+// final paths, read from handles, which give each name as the folder
+// holds it. Under a folder with case sensitivity on, proj and PROJ are
+// two folders, which InFolder takes for one.
+func InFolderExact(path, folder string) bool {
+	p, ok1 := cleanDrivePath(path)
+	f, ok2 := cleanDrivePath(folder)
+	if !ok1 || !ok2 {
+		return false
+	}
+	p, f = strings.ToUpper(p[:1])+p[1:], strings.ToUpper(f[:1])+f[1:]
+	return p == f || strings.HasPrefix(p, f+`\`)
+}
+
 // cleanDrivePath reads "/" as "\" and checks that s is a clean full
 // path on a drive: a drive letter, a colon and a separator, then
 // elements that are not empty, ".", ".." or hold a colon or a NUL, with
