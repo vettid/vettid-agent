@@ -1116,6 +1116,11 @@ func writeNewWithAccess(path string, b []byte, sddl string) error {
 	}
 	f := os.NewFile(uintptr(h), path)
 	_, werr := f.Write(b)
+	// Flushed before it is closed: a file moved over another (a record's
+	// .next) is then whole on the disk before the move.
+	if werr == nil {
+		werr = f.Sync()
+	}
 	if err := errors.Join(werr, f.Close()); err != nil {
 		return withCleanup(err, removeIfThere(path))
 	}
@@ -1306,8 +1311,9 @@ func realInstallLock(dir string, create bool) (func(remove bool) error, error) {
 	})
 }
 
-// ErrShareLocked: another share command holds the computer's share lock.
-var ErrShareLocked = errors.New("another share command is running on this computer (for this pairing or another); wait for it to end, then run this one again")
+// ErrShareLocked: another share command, or an uninstall, holds the
+// computer's share lock.
+var ErrShareLocked = errors.New("another share command or an uninstall is running on this computer (for this pairing or another); wait for it to end, then run this one again")
 
 // ShareLock takes the computer's share lock, at once or not at all
 // (ErrShareLocked): the file share.lock in %ProgramData%\VettID, made as

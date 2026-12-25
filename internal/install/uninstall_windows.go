@@ -147,7 +147,15 @@ func Uninstall(o UninstallOptions) (Uninstalled, error) {
 	if err != nil {
 		return u, fmt.Errorf("%w: %w", ErrUninstallStopped, err)
 	}
+	// And the share lock: no share command changes a folder of this
+	// pairing while its shares' entries are removed.
+	sunlock, err := uninstallShareLock(vettidPD)
+	if err != nil {
+		_ = unlock(true)
+		return u, fmt.Errorf("%w: %w", ErrUninstallStopped, err)
+	}
 	err = uninstallLocked(o, cfg, &u)
+	_ = sunlock()
 	uerr := unlock(true)
 	if err != nil {
 		return u, err
@@ -198,9 +206,12 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 
 	// The run accounts, by the SIDs install recorded: a name that now
 	// has another SID is not this install's, and nothing is touched.
-	if pf, err := knownFolder(windows.FOLDERID_ProgramFiles); err != nil {
+	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
+	if err != nil {
 		return stop("the Program Files folder: %v", err)
-	} else if err := checkRecorded(filepath.Join(pf, "VettID", n), n); err != nil {
+	}
+	progDir := filepath.Join(pf, "VettID", n)
+	if err := checkRecorded(progDir, n); err != nil {
 		return stop("%v", err)
 	}
 
@@ -284,10 +295,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		// Seen only now, with no forget: overwritten only with the flag.
 		return stopKeys("the state folder %s is there, and no service deleted the pairing's keys in it", state)
 	}
-	if err != nil {
-		left("the state folder "+state, err)
-		stateKept = true
-	} else if there {
+
+	// The shares' entries, while the run accounts and the record of the
+	// shares are still there (chosen; not in the spec): by the SIDs the
+	// accounts have, or the ones install recorded for an account already
+	// gone.
+	recorded, _ := recordRead(progDir)
+	shares := removeShares(n, state, progDir, svcSID, recorded, sids)
+	removeState := func() {
 		overwrite := !u.Forgotten
 		switch err := stateRemove(state, svcSID, overwrite); {
 		case err != nil && overwrite:
@@ -301,11 +316,23 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			done("the state folder " + state)
 		}
 	}
+	// A state folder that may be the only record of a share left waits
+	// until it is known whether a run account is left (keepState).
+	stateForShares := shares.Keep && there
+	switch {
+	case stateForShares:
+	case err != nil:
+		left("the state folder "+state, err)
+		stateKept = true
+	case there:
+		removeState()
+	}
 
 	// 5. Each runner: its deny entries, then the account. An account
 	// whose entries could not all be taken off is kept with them, and the
 	// record of the run accounts' SIDs is kept while any is left.
 	runnerLeft := false
+	deleted := map[int]bool{}
 	for slot := 1; slot <= runner.Slots; slot++ {
 		sid := sids[slot]
 		if sid == nil {
@@ -324,6 +351,55 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			continue
 		}
 		done("the run account " + name)
+		deleted[slot] = true
+	}
+
+	// What is known of each run account now. One gone before this
+	// uninstall is gone only if its SID names no account: one that names
+	// another account, or can't be looked up, counts as left for what is
+	// kept.
+	slots := make([]slotGone, runner.Slots)
+	accountLeft := runnerLeft
+	for slot := 1; slot <= runner.Slots; slot++ {
+		g := &slots[slot-1]
+		switch sid := shares.SIDs[slot]; {
+		case deleted[slot]:
+			g.Gone = true
+		case sids[slot] != nil:
+		case sid == nil:
+			g.Gone = true
+		default:
+			there, err := sidThere(sid)
+			switch {
+			case err != nil:
+				g.Note = fmt.Sprintf("could not be looked up (%v)", err)
+			case there:
+				g.Note = "now names another account"
+			default:
+				g.Gone = true
+			}
+		}
+		if !g.Gone {
+			accountLeft = true
+		}
+	}
+	if stateForShares {
+		if keepState(shares, accountLeft) {
+			why := "kept, since it may be the only record of a shared folder whose entries are left, and a run account is left too"
+			if !u.Forgotten {
+				why += "; the keys in it are not overwritten"
+			}
+			left("the state folder "+state+", which holds the record of the shared folders", errors.New(why))
+			stateKept = true
+		} else {
+			removeState()
+		}
+	}
+	listKept := shares.Listed && accountLeft && (len(shares.Left) > 0 || shares.Unread != "")
+	reportShares(u, shares, slots, stateKept || listKept)
+	finishSharesLeft(u, progDir, shares, !accountLeft)
+	for _, p := range sharesAsideThere(progDir) {
+		left(p, errors.New("a list of shared folders an earlier uninstall could not read, moved aside and never read again; an administrator looks at it and deletes it. Until then the program folder stays, and an install of this pairing's name is refused"))
 	}
 
 	// kept: what the service needs to start again, for a later
@@ -389,7 +465,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err := removeIfThere(agentDir); err != nil && !inUse(err) {
 		left("the folder "+agentDir, err)
 	}
-	removeProgramFolder(n, u, runnerLeft)
+	removeProgramFolder(n, u, accountLeft)
 	// After the program folder: a shortcut left does not keep the
 	// upgrade's hold.
 	uninstallShortcuts(n, u)
@@ -443,7 +519,8 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 		}
 	}
 	later := false
-	names := []string{programName, launcherName}
+	// A list of shares left that a stop left half written goes too.
+	names := []string{programName, launcherName, sharesLeftName + ".next"}
 	if keepRecord {
 		// A later uninstall checks the accounts left against it.
 		u.Left = append(u.Left, fmt.Sprintf("%s (kept while a run account is left)", filepath.Join(dir, sidRecordName)))

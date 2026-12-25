@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/share"
 )
 
 // fakeUninstall replaces every step Uninstall takes with one that logs it,
@@ -30,6 +31,32 @@ type fakeUninstall struct {
 	checkErr, stateErr                            error
 	sids                                          map[int]*windows.SID
 	pf, cfg, programs                             string
+	// shares are the recorded shared folders; shareErr fails a folder's
+	// removal (busy[folder] times with a sharing violation first);
+	// sharesErr fails reading the record.
+	shares    []string
+	shareErr  map[string]error
+	busy      map[string]int
+	sharesErr error
+	// The list of shares left, in memory; leftWriteErr fails its writes;
+	// leftWrites counts them; sidsThere names SIDs that are accounts.
+	left         *sharesLeft
+	leftWriteErr error
+	leftWrites   int
+	// leftReadErr fails the list's read (one that can't be read);
+	// asideErr fails its move aside; aside says it was moved.
+	leftReadErr error
+	asideErr    error
+	aside       bool
+	// noEntries names folders whose list holds no run-account entry.
+	noEntries   map[string]bool
+	sidsThere   map[string]bool
+	sidThereErr error
+	// leftReads counts the list's reads; asideThere is what
+	// sharesAsideThere finds.
+	leftReads   int
+	asideThere  []string
+	shareLocked bool
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -82,6 +109,18 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		a, b, c, d, e, g := sweepRunners, serviceRights, eventSourceRemove, stateRemove, agentFolderRevoke, profileDelete
 		save(func() {
 			sweepRunners, serviceRights, eventSourceRemove, stateRemove, agentFolderRevoke, profileDelete = a, b, c, d, e, g
+		})
+	}
+	{
+		a, b, c, d, e, g, h, i, j := sharesRead, shareUndo, shareMember, shareOwn, shareRetries, shareTime, shareNow, sharesLeftAside, sharesAsideThere
+		save(func() {
+			sharesRead, shareUndo, shareMember, shareOwn, shareRetries, shareTime, shareNow, sharesLeftAside, sharesAsideThere = a, b, c, d, e, g, h, i, j
+		})
+	}
+	{
+		a, b, c, d, e := sharesLeftRead, sharesLeftWrite, sharesLeftRemove, sidThere, uninstallShareLock
+		save(func() {
+			sharesLeftRead, sharesLeftWrite, sharesLeftRemove, sidThere, uninstallShareLock = a, b, c, d, e
 		})
 	}
 	t.Cleanup(func() {
@@ -173,7 +212,87 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		return os.RemoveAll(f.state())
 	}
 	agentFolderRevoke = func(string) error { logf("revoke"); return nil }
+	sharesRead = func(state string, _ *windows.SID) ([]share.Record, error) {
+		if state != f.state() {
+			t.Errorf("shares read from %s, not the state folder", state)
+		}
+		if f.sharesErr != nil {
+			return nil, f.sharesErr
+		}
+		if _, err := os.Lstat(state); errors.Is(err, os.ErrNotExist) {
+			return nil, nil // as readShares: no state folder, no record
+		}
+		var rs []share.Record
+		for _, d := range f.shares {
+			rs = append(rs, share.Record{Folder: d, State: share.Final})
+		}
+		return rs, nil
+	}
+	member, _ := windows.StringToSid("S-1-5-21-1-2-3-1001")
+	shareMember = func(string) (*windows.SID, error) { return member, nil }
+	shareOwn = func() ([]string, error) { return nil, nil }
+	shareRetries = []time.Duration{0, 0, 0}
+	shareUndo = func(folder string, a share.Accounts, _ []string, _ time.Time) (bool, error) {
+		logf("unshare %s", filepath.Base(folder))
+		if !a.Runners[0].Equals(f.sids[1]) || !a.Runners[1].Equals(f.sids[2]) || !a.Member.Equals(member) {
+			t.Errorf("%s unshared for %v, %v, %v", folder, a.Runners[0], a.Runners[1], a.Member)
+		}
+		if f.busy[folder] > 0 {
+			f.busy[folder]--
+			return false, windows.ERROR_SHARING_VIOLATION
+		}
+		return !f.noEntries[folder], f.shareErr[folder]
+	}
 	profileDelete = func(string, *windows.SID, time.Duration) error { logf("profile"); return nil }
+	progDir := filepath.Join(f.pf, "VettID", "work")
+	sharesLeftRead = func(dir string) (*sharesLeft, error) {
+		if dir != progDir {
+			t.Errorf("the list of shares left read from %s", dir)
+		}
+		f.leftReads++
+		if f.leftReadErr != nil {
+			return nil, f.leftReadErr
+		}
+		if f.left == nil {
+			return nil, nil
+		}
+		c := *f.left
+		c.Folders = append([]string{}, f.left.Folders...)
+		return &c, nil
+	}
+	sharesLeftWrite = func(dir string, l *sharesLeft) error {
+		if dir != progDir {
+			t.Errorf("the list of shares left written in %s", dir)
+		}
+		if f.leftWriteErr != nil {
+			return f.leftWriteErr
+		}
+		f.leftWrites++
+		if len(l.Folders) == 0 {
+			f.left = nil
+			return nil
+		}
+		c := *l
+		c.Folders = append([]string{}, l.Folders...)
+		f.left = &c
+		return nil
+	}
+	sharesLeftRemove = func(string) error { logf("unlist"); f.left = nil; return nil }
+	sharesLeftAside = func(dir string) (string, error) {
+		if f.asideErr != nil {
+			return "", f.asideErr
+		}
+		f.aside, f.leftReadErr, f.left = true, nil, nil
+		return filepath.Join(dir, asideSharesLeftName), nil
+	}
+	sidThere = func(sid *windows.SID) (bool, error) { return f.sidsThere[sid.String()], f.sidThereErr }
+	sharesAsideThere = func(string) []string { return f.asideThere }
+	uninstallShareLock = func(string) (func() error, error) {
+		if f.shareLocked {
+			return nil, ErrShareLocked
+		}
+		return func() error { return nil }, nil
+	}
 	return f
 }
 

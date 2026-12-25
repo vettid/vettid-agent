@@ -373,3 +373,89 @@ func TestShareLock(t *testing.T) {
 	}
 	u3()
 }
+
+// The list of shares left: none when absent; written Administrators and
+// SYSTEM only and read back; a file of that name others may change is
+// refused; written with no folder, it is removed.
+func TestSharesLeftFile(t *testing.T) {
+	requireElevatedInstall(t)
+	dir := t.TempDir()
+	if l, err := readSharesLeft(dir); l != nil || err != nil {
+		t.Fatalf("none: %+v %v", l, err)
+	}
+	want := &sharesLeft{Runners: []string{"S-1-5-21-1-2-3-2001", "S-1-5-21-1-2-3-2002"}, Member: "S-1-5-21-1-2-3-1001", Folders: []string{`C:\a`, `C:\b`}}
+	if err := writeSharesLeft(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	want.Folders = want.Folders[1:]
+	if err := writeSharesLeft(dir, want); err != nil {
+		t.Fatalf("rewritten: %v", err)
+	}
+	got, err := readSharesLeft(dir)
+	if err != nil || got == nil || strings.Join(got.Folders, "|") != `C:\b` || got.Member != want.Member || got.Runners[1] != want.Runners[1] {
+		t.Fatalf("read back: %+v %v", got, err)
+	}
+	if err := writeSharesLeft(dir, &sharesLeft{Runners: want.Runners, Member: want.Member, Folders: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, sharesLeftName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("written with no folder: %v, want it removed", err)
+	}
+	// Made as any file here is, its list inherited from the temporary
+	// folder, which lets this test's user change it.
+	if err := os.WriteFile(filepath.Join(dir, sharesLeftName), []byte(`{"runners":["S-1-5-21-1-2-3-2001","S-1-5-21-1-2-3-2002"],"member":"S-1-5-21-1-2-3-1001","folders":["C:\\x"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := readSharesLeft(dir); err == nil {
+		t.Errorf("a file others may change was read: %+v", l)
+	}
+	// One that can't be read is moved aside, untouched, never over
+	// another; a new list may then be written.
+	aside, err := asideSharesLeft(dir)
+	if err != nil || aside != filepath.Join(dir, asideSharesLeftName) {
+		t.Fatalf("moved aside: %q %v", aside, err)
+	}
+	if b, err := os.ReadFile(aside); err != nil || !strings.Contains(string(b), `C:\\x`) {
+		t.Errorf("the list moved aside: %q %v", b, err)
+	}
+	// A second goes to the next free name, never over the first; both
+	// are found.
+	if err := os.WriteFile(filepath.Join(dir, sharesLeftName), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if second, err := asideSharesLeft(dir); err != nil || second != filepath.Join(dir, asideSharesLeftName+".2") {
+		t.Errorf("the second moved aside: %q %v", second, err)
+	}
+	if b, err := os.ReadFile(aside); err != nil || !strings.Contains(string(b), `C:\\x`) {
+		t.Errorf("the first moved aside, after the second: %q %v", b, err)
+	}
+	if got := asideLeft(dir); len(got) != 2 {
+		t.Errorf("found moved aside: %v", got)
+	}
+	// With every name taken, nothing is moved.
+	for _, n := range asideNames() {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, sharesLeftName), []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := asideSharesLeft(dir); err == nil {
+		t.Errorf("moved aside to %s with every name taken", p)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, sharesLeftName)); err != nil || string(b) != "y" {
+		t.Errorf("the list not moved: %q %v", b, err)
+	}
+	if err := os.Remove(filepath.Join(dir, sharesLeftName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSharesLeft(dir, want); err != nil {
+		t.Errorf("written after the move aside: %v", err)
+	}
+	// One larger than may be read is not written.
+	big := &sharesLeft{Runners: want.Runners, Member: want.Member, Folders: []string{strings.Repeat("x", maxSharesLeft)}}
+	if err := writeSharesLeft(dir, big); err == nil {
+		t.Error("a list too large was written")
+	}
+}
