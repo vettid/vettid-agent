@@ -638,3 +638,24 @@ func TestShareRenamedInCase(t *testing.T) {
 		t.Errorf("records after the removal: %+v", rs)
 	}
 }
+
+// A share of the Windows folder is refused before the service is asked;
+// nothing is recorded.
+func TestShareSystemFolderRefused(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("needs an elevated process: Hold opens the Windows folder only with the backup and restore privileges")
+	}
+	th := shareHost(t)
+	dialHost(t, th)
+	win, err := windows.KnownFolderPath(windows.FOLDERID_Windows, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if rc := shareFolder("p", win, true, false, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "system folder") {
+		t.Errorf("share --write %s: %d %q", win, rc, errOut.String())
+	}
+	if rs := records(t, th); len(rs) != 0 {
+		t.Errorf("recorded: %+v", rs)
+	}
+}

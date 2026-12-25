@@ -64,6 +64,11 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 		return fail(fmt.Sprintf("%s can't be shared: %v", folder, err))
 	}
 	defer f.Close()
+	if !remove {
+		if err := share.CheckSystem(f.Path); err != nil {
+			return fail(fmt.Sprintf("%s can't be shared: %v", f.Path, err))
+		}
+	}
 	ctx, stop := mcpSignals(context.Background())
 	defer stop()
 	conn, err := dialService(ctx, n, channel.OpShare)
