@@ -35,14 +35,18 @@ var gitTransferDef = toolDef{
 		"folders: commits go in and out as one bundle file. Push: make a bundle with your own git (git bundle create " +
 		"<file> origin/<branch>..<branch>; for a new branch <branch> --not --remotes=origin; the whole branch for an " +
 		"empty repository, or when the first form is empty or the push ends bad_bundle), then call with op push, url, " +
-		"branch, id (git rev-parse <branch>) and bundle (the file's absolute path). Fetch: call with op fetch, url, " +
+		"branch, id (git rev-parse <branch>) and bundle (the file's absolute path on a local drive: the file itself, not " +
+		"a link, with no other name). Fetch: call with op fetch, url, " +
 		"branch and have (the commits you have, e.g. git rev-parse origin/<branch>); the result names a bundle to run " +
 		"git fetch <bundle> refs/heads/<branch>:refs/remotes/origin/<branch> on, or says up_to_date, and always gives " +
 		"the branch's tip. url is https://<host>[:port]/<path> with a lower-case host and no user, query or trailing /. " +
 		"Result: {\"op\",\"ok\",\"pushed\"?,\"up_to_date\"?,\"tip\"?,\"bundle\"?,\"error\"?,\"reason\"?}; error is one of " +
 		"not_fast_forward, rejected, maybe_pushed (the server may have received the push: check the branch before " +
-		"trying again), not_found, too_large, bad_bundle, refused_objects, auth_failed, unreachable, timed_out, " +
-		"git_not_protected. The member's phone may be asked first: then {\"status\":\"pending\",\"request_id\"} until " +
+		"trying again), not_found, too_large, bad_bundle, bundle_not_sent (the push's bundle could not be handed to the " +
+		"connector: nothing was asked or sent), bundle_missing (the fetch reached the server and changed nothing there, " +
+		"but its bundle could not be handed over: fetch again), refused_objects, auth_failed, unreachable, timed_out, " +
+		"git_not_protected. A push whose call was canceled may still land: check the branch before pushing again. " +
+		"The member's phone may be asked first: then {\"status\":\"pending\",\"request_id\"} until " +
 		"they answer, and leash.check_status gives the outcome. Only for a git entry whose ways include run; it needs " +
 		"the connector installed in its own account, otherwise separate_account_required.",
 	InputSchema: json.RawMessage(`{"type":"object","properties":{` +

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -85,6 +86,7 @@ func newStubHarness(t *testing.T) *stubHarness {
 		return closeSpy{b, h.closed}, nil
 	}
 	h.g = newGitStub(dial, filepath.Join(t.TempDir(), "bundles"), h.toSvc, h.toClient)
+	h.g.offered = true // the service listed the tool
 	return h
 }
 
@@ -507,3 +509,179 @@ func TestStubTidy(t *testing.T) {
 		}
 	}
 }
+
+// TestStubLongLineHeld: a line over maxStubLine is passed in parts, the
+// last one marked, and holds the writer from its first part to its last:
+// a line written meanwhile (an upload's call) comes after it, whole.
+func TestStubLongLineHeld(t *testing.T) {
+	long := strings.Repeat("x", maxStubLine+200<<10)
+	for _, end := range []string{"\n", ""} { // a line, and one cut by the end of input
+		var parts []bool
+		var got strings.Builder
+		err := readLines(strings.NewReader(long+end+"short\n"), func(b []byte) error {
+			got.WriteString("[" + string(b) + "]")
+			return nil
+		}, func(b []byte, last bool) error {
+			parts = append(parts, last)
+			got.Write(b)
+			return nil
+		})
+		if !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		if len(parts) < 2 || !parts[len(parts)-1] || slices.Contains(parts[:len(parts)-1], true) {
+			t.Fatalf("end %q: parts' last marks %v", end, parts)
+		}
+		if want := long + end + "[short\n]"; end == "" {
+			if got.String() != long+"short\n" {
+				t.Fatal("a cut line's parts differ")
+			}
+		} else if got.String() != want {
+			t.Fatal("the parts differ")
+		}
+	}
+
+	var out lines
+	out.ch = make(chan string, 10)
+	w := &lineWriter{w: &out}
+	if err := w.part([]byte("first "), false); err != nil {
+		t.Fatal(err)
+	}
+	wrote := make(chan struct{})
+	go func() { _ = w.write([]byte("other\n")); close(wrote) }()
+	select {
+	case <-wrote:
+		t.Fatal("a line came between a long line's parts")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := w.part([]byte("last\n"), true); err != nil {
+		t.Fatal(err)
+	}
+	<-wrote
+	for _, want := range []string{"first ", "last\n", "other\n"} {
+		if s := out.next(t); s != want {
+			t.Fatalf("%q, want %q", s, want)
+		}
+	}
+}
+
+// TestStubCancelAfterSend: a cancel that comes as the push's call is
+// being sent (here, while its write is under way) is passed on to the
+// service, after the call; never dropped.
+func TestStubCancelAfterSend(t *testing.T) {
+	h := newStubHarness(t)
+	cancel := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}` + "\n"
+	cw := &cancelWriter{lines: h.toSvc, cancel: func() { h.run(t, context.Background(), cancel) }}
+	h.g.toService.w = cw
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("pack"), 0o600)
+	h.run(t, context.Background(), gitCall("7", pushArgs(bundle)))
+	if got := h.toSvc.next(t); !strings.Contains(got, `"bundle_ref"`) {
+		t.Fatal(got)
+	}
+	if got := h.toSvc.next(t); got != cancel {
+		t.Fatalf("%q, want the cancel passed on", got)
+	}
+}
+
+// cancelWriter, on the push's call, has the client's cancel come while
+// the call's write is under way.
+type cancelWriter struct {
+	*lines
+	cancel func()
+	once   sync.Once
+}
+
+func (c *cancelWriter) Write(p []byte) (int, error) {
+	n, err := c.lines.Write(p)
+	if bytes.Contains(p, []byte(`"bundle_ref"`)) {
+		c.once.Do(func() {
+			done := make(chan struct{})
+			go func() { c.cancel(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(200 * time.Millisecond):
+			}
+		})
+	}
+	return n, err
+}
+
+// TestStubTransfersOff: until the service lists leash.git_transfer, a
+// push passes byte for byte (the service answers it has no such tool);
+// once a tools/list answer lists it, a push's bundle is sent by
+// reference.
+func TestStubTransfersOff(t *testing.T) {
+	h := newStubHarness(t)
+	h.g.offered = false
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("pack"), 0o600)
+	call := gitCall("7", pushArgs(bundle))
+	h.run(t, context.Background(), call)
+	if got := h.toSvc.next(t); got != call {
+		t.Fatalf("with transfers off: %s", got)
+	}
+	refuse := gitCall("8", `{"op":"push","bundle_ref":"x"}`)
+	h.run(t, context.Background(), refuse)
+	if got := h.toSvc.next(t); got != refuse {
+		t.Fatalf("with transfers off, a call the stub would refuse: %s", got)
+	}
+	list := `{"jsonrpc":"2.0","id":9,"method":"tools/list"}` + "\n"
+	h.run(t, context.Background(), list)
+	h.toSvc.next(t)
+	for _, tools := range []string{`[{"name":"leash.run"}]`, `[{"name":"leash.git_transfer"}]`} {
+		if tools != `[{"name":"leash.run"}]` {
+			h.run(t, context.Background(), list)
+			h.toSvc.next(t)
+		}
+		answer := `{"jsonrpc":"2.0","id":9,"result":{"tools":` + tools + `}}` + "\n"
+		if err := h.g.fromService(context.Background(), strings.NewReader(answer)); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		h.toClient.next(t)
+		h.run(t, context.Background(), call)
+		got := h.toSvc.next(t)
+		if offered := strings.Contains(got, `"bundle_ref"`); offered != strings.Contains(tools, "git_transfer") {
+			t.Fatalf("tools %s: the call sent %s", tools, got)
+		}
+	}
+}
+
+// TestStubWriteDeadlines: each write to the service's channel has a
+// deadline; a file operation whose service stops reading ends within
+// the stall limit, bundle_not_sent.
+func TestStubWriteDeadlines(t *testing.T) {
+	dw := &deadlineWriter{}
+	g := newGitStub(nil, t.TempDir(), dw, io.Discard)
+	if err := g.toService.write([]byte("a line\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.toService.part([]byte("a part"), true); err != nil {
+		t.Fatal(err)
+	}
+	if dw.set != 2 {
+		t.Fatalf("%d deadlines set for 2 writes", dw.set)
+	}
+
+	old := filexfer.Stall
+	filexfer.Stall = 200 * time.Millisecond
+	t.Cleanup(func() { filexfer.Stall = old })
+	stuck := func(context.Context) (io.ReadWriteCloser, error) {
+		a, b := net.Pipe()
+		t.Cleanup(func() { a.Close() })
+		return b, nil // nobody reads a
+	}
+	g = newGitStub(stuck, t.TempDir(), io.Discard, io.Discard)
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("pack"), 0o600)
+	start := time.Now()
+	_, code, _ := g.upload(context.Background(), bundle)
+	if code != codeNotSent || time.Since(start) > 5*time.Second {
+		t.Fatalf("%q after %v", code, time.Since(start))
+	}
+}
+
+type deadlineWriter struct{ set int }
+
+func (d *deadlineWriter) Write(p []byte) (int, error)      { return len(p), nil }
+func (d *deadlineWriter) SetWriteDeadline(time.Time) error { d.set++; return nil }

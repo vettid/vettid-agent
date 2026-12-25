@@ -142,6 +142,7 @@ const (
 	watchCall                  // a call whose answer may name a bundle
 	refuseCall                 // answered by the stub
 	cancelNote                 // notifications/cancelled
+	listCall                   // a tools/list call: its answer says if the git tool is offered
 )
 
 // classified is a client's line as the stub reads it.
@@ -173,6 +174,9 @@ func classify(line []byte) classified {
 		pm, _ := members(params)
 		rid, _ := get(pm, "requestId")
 		return classified{kind: cancelNote, id: compactID(rid)}
+	}
+	if m == "tools/list" && id != "" {
+		return classified{kind: listCall, id: id}
 	}
 	if m != "tools/call" {
 		return classified{kind: passLine}
@@ -283,53 +287,109 @@ type gitStub struct {
 	toService, toClient *lineWriter
 
 	mu      sync.Mutex
+	watched map[string]bool // ids whose answer may name a bundle
+	listing map[string]bool // ids of tools/list calls, whose answer says if the tool is offered
+	offered bool            // the service listed leash.git_transfer
+	// upMu orders an upload's end against a cancel: an upload leaves
+	// uploads, and its call is sent, under upMu, so a cancel either ends
+	// it before its call is sent or is passed on after it.
+	upMu    sync.Mutex
 	uploads map[string]context.CancelFunc // by id
-	watched map[string]bool               // ids whose answer may name a bundle
 	wg      sync.WaitGroup
 }
 
-// lineWriter writes whole lines, one at a time.
+// lineWriter writes whole lines, one at a time. A line over maxStubLine
+// is written in parts (part), and holds the writer from its first part
+// to its last, so no other line comes between them. On the channel
+// (stall), each write must be taken within filexfer.Stall.
 type lineWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu      sync.Mutex
+	w       io.Writer
+	stall   bool
+	holding bool // by part, between a long line's first part and its last
 }
 
 func (l *lineWriter) write(b []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.put(b)
+}
+
+// part writes one part of a long line; last ends the line. The writer is
+// held from the first part until the last, or until a write fails.
+func (l *lineWriter) part(b []byte, last bool) error {
+	if !l.holding {
+		l.mu.Lock()
+		l.holding = true
+	}
+	err := l.put(b)
+	if last || err != nil {
+		l.holding = false
+		l.mu.Unlock()
+	}
+	return err
+}
+
+func (l *lineWriter) put(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	if wd, ok := l.w.(interface{ SetWriteDeadline(time.Time) error }); ok && l.stall {
+		_ = wd.SetWriteDeadline(time.Now().Add(filexfer.Stall))
+	}
 	_, err := l.w.Write(b)
 	return err
 }
 
+// stallConn is a file operation's connection whose every read and write
+// must make progress within filexfer.Stall, where it can set deadlines.
+type stallConn struct{ io.ReadWriteCloser }
+
+func (c stallConn) Read(p []byte) (int, error) {
+	if d, ok := c.ReadWriteCloser.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = d.SetReadDeadline(time.Now().Add(filexfer.Stall))
+	}
+	return c.ReadWriteCloser.Read(p)
+}
+
+func (c stallConn) Write(p []byte) (int, error) {
+	if d, ok := c.ReadWriteCloser.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = d.SetWriteDeadline(time.Now().Add(filexfer.Stall))
+	}
+	return c.ReadWriteCloser.Write(p)
+}
+
 func newGitStub(dialFile func(ctx context.Context) (io.ReadWriteCloser, error), dir string, service, client io.Writer) *gitStub {
-	return &gitStub{dialFile: dialFile, dir: dir, toService: &lineWriter{w: service}, toClient: &lineWriter{w: client},
-		uploads: map[string]context.CancelFunc{}, watched: map[string]bool{}}
+	return &gitStub{dialFile: dialFile, dir: dir, toService: &lineWriter{w: service, stall: true}, toClient: &lineWriter{w: client},
+		uploads: map[string]context.CancelFunc{}, watched: map[string]bool{}, listing: map[string]bool{}}
 }
 
 // readLines calls line for each line of r (with its newline, if it
 // has one) up to maxStubLine bytes; a longer line goes to long in parts,
-// unread. It returns when r ends (io.EOF) or a call fails.
-func readLines(r io.Reader, line, long func([]byte) error) error {
+// unread, last true with its last part (which may be empty). It returns
+// when r ends (io.EOF) or a call fails.
+func readLines(r io.Reader, line func([]byte) error, long func(b []byte, last bool) error) error {
 	br := bufio.NewReaderSize(r, 64<<10)
 	var cur []byte
 	tooLong := false
 	for {
 		b, err := br.ReadSlice('\n')
+		end := !errors.Is(err, bufio.ErrBufferFull)
 		switch {
 		case tooLong:
-			if e := long(b); e != nil {
+			if e := long(b, end); e != nil {
 				return e
 			}
 		case len(cur)+len(b) > maxStubLine:
 			tooLong = true
-			if e := long(append(cur, b...)); e != nil {
+			if e := long(append(cur, b...), end); e != nil {
 				return e
 			}
 			cur = cur[:0]
 		default:
 			cur = append(cur, b...)
 		}
-		if errors.Is(err, bufio.ErrBufferFull) {
+		if !end {
 			continue
 		}
 		if !tooLong && len(cur) > 0 {
@@ -348,6 +408,11 @@ func readLines(r io.Reader, line, long func([]byte) error) error {
 func (g *gitStub) fromClient(ctx context.Context, in io.Reader) error {
 	return readLines(in, func(b []byte) error {
 		c := classify(b)
+		if (c.kind == refuseCall || c.kind == pushCall) && !g.isOffered() {
+			// Transfers are off: the call passes as it is, and the
+			// service answers that it has no such tool.
+			c.kind = passLine
+		}
 		switch c.kind {
 		case refuseCall:
 			return g.toClient.write(refusedLine(c.id, c.why))
@@ -358,19 +423,32 @@ func (g *gitStub) fromClient(ctx context.Context, in io.Reader) error {
 			g.mu.Lock()
 			g.watched[c.id] = true
 			g.mu.Unlock()
-		case cancelNote:
+		case listCall:
 			g.mu.Lock()
-			cancel := g.uploads[c.id]
+			g.listing[c.id] = true
 			g.mu.Unlock()
+		case cancelNote:
+			g.upMu.Lock()
+			cancel := g.uploads[c.id]
 			if cancel != nil {
-				// The call never reached the service: nothing more is sent
-				// for it, and no answer is owed.
+				// The call never reached the service and now never will:
+				// nothing more is sent for it, and no answer is owed.
+				delete(g.uploads, c.id)
 				cancel()
+			}
+			g.upMu.Unlock()
+			if cancel != nil {
 				return nil
 			}
 		}
 		return g.toService.write(b)
-	}, g.toService.write)
+	}, g.toService.part)
+}
+
+func (g *gitStub) isOffered() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.offered
 }
 
 // startUpload sends the push's bundle without holding up other lines,
@@ -378,28 +456,29 @@ func (g *gitStub) fromClient(ctx context.Context, in io.Reader) error {
 // ends the upload, and the call is not sent.
 func (g *gitStub) startUpload(ctx context.Context, c classified) {
 	uctx, cancel := context.WithCancel(ctx)
-	g.mu.Lock()
+	g.upMu.Lock()
 	if old := g.uploads[c.id]; old != nil {
-		g.mu.Unlock()
+		g.upMu.Unlock()
 		cancel()
 		_ = g.toClient.write(refusedLine(c.id, "a call with this id is still being sent"))
 		return
 	}
 	g.uploads[c.id] = cancel
-	g.mu.Unlock()
+	g.upMu.Unlock()
 	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
-		defer func() {
-			g.mu.Lock()
-			delete(g.uploads, c.id)
-			g.mu.Unlock()
-			cancel()
-		}()
+		defer cancel()
 		ref, code, why := g.upload(uctx, c.bundle)
+		// The upload leaves the map, and its call is sent, under upMu:
+		// a cancel taken before this ended it (nothing is sent); one
+		// after is passed on to the service, after the call.
+		g.upMu.Lock()
+		defer g.upMu.Unlock()
 		if uctx.Err() != nil {
 			return
 		}
+		delete(g.uploads, c.id)
 		if ref == "" {
 			_ = g.toClient.write(gitAnswerLine(c.id, mcp.GitAnswer{Op: "push", Error: code, Reason: why}, false))
 			return
@@ -448,7 +527,7 @@ func (g *gitStub) upload(ctx context.Context, path string) (ref, code, why strin
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	defer conn.Close()
-	ref, err = filexfer.Upload(conn, fi.Size(), sum, f)
+	ref, err = filexfer.Upload(stallConn{conn}, fi.Size(), sum, f)
 	var re *filexfer.RefusedError
 	switch {
 	case err == nil:
@@ -538,6 +617,12 @@ func (g *gitStub) fromService(ctx context.Context, conn io.Reader) error {
 		g.mu.Lock()
 		watched := id != "" && g.watched[id]
 		delete(g.watched, id)
+		if id != "" && g.listing[id] {
+			delete(g.listing, id)
+			if listsGitTool(top) {
+				g.offered = true
+			}
+		}
 		g.mu.Unlock()
 		if !watched {
 			return g.toClient.write(b)
@@ -552,7 +637,27 @@ func (g *gitStub) fromService(ctx context.Context, conn io.Reader) error {
 			_ = g.toClient.write(gitAnswerLine(id, g.download(ctx, a), isErr))
 		}()
 		return nil
-	}, g.toClient.write)
+	}, g.toClient.part)
+}
+
+// listsGitTool reports whether a tools/list answer lists
+// leash.git_transfer.
+func listsGitTool(top []member) bool {
+	res, _ := get(top, "result")
+	var r struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if json.Unmarshal(res, &r) != nil {
+		return false
+	}
+	for _, t := range r.Tools {
+		if t.Name == mcp.ToolGitTransfer {
+			return true
+		}
+	}
+	return false
 }
 
 // gitAnswerIn reads a tool result's structured content as a git answer.
@@ -612,7 +717,7 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	defer conn.Close()
-	if _, err := filexfer.Fetch(conn, ref, filexfer.MaxBundle, f); err != nil {
+	if _, err := filexfer.Fetch(stallConn{conn}, ref, filexfer.MaxBundle, f); err != nil {
 		return missing(fmt.Sprintf("%v", err))
 	}
 	if err := f.Close(); err != nil {
