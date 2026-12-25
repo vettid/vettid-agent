@@ -519,11 +519,19 @@ func stopped(ctx context.Context) (string, string, bool) {
 
 // rereadTries and rereadWait: how often, and after how long, dirSize
 // looks again at a folder it could not list or a file it could not
-// read.
+// read; each wait is twice the one before, at most rereadMax, about a
+// second in all (a file being deleted stays unreadable while another
+// handle, such as a scanner's, holds it).
 const (
-	rereadTries = 5
+	rereadTries = 8
 	rereadWait  = 20 * time.Millisecond
+	rereadMax   = 200 * time.Millisecond
 )
+
+// rereadAfter is the wait before try i (from 0).
+func rereadAfter(i int) time.Duration {
+	return min(rereadWait<<i, rereadMax)
+}
 
 var (
 	errTooLarge   = errors.New("work/ passed its limit")
@@ -587,11 +595,11 @@ func dirSize(ctx context.Context, dir string) (int64, error) {
 			if p == dir {
 				return err
 			}
-			for range rereadTries {
+			for i := range rereadTries {
 				if errors.Is(err, fs.ErrNotExist) {
 					return nil
 				}
-				time.Sleep(rereadWait)
+				time.Sleep(rereadAfter(i))
 				if _, err = lstat(p); err != nil {
 					continue
 				}
@@ -610,7 +618,7 @@ func dirSize(ctx context.Context, dir string) (int64, error) {
 		for i := 0; err != nil && !errors.Is(err, fs.ErrNotExist) && i < rereadTries; i++ {
 			// A file being deleted can't be read for a moment (access
 			// denied on Windows) before it is gone.
-			time.Sleep(rereadWait)
+			time.Sleep(rereadAfter(i))
 			fi, err = lstat(p)
 		}
 		if errors.Is(err, fs.ErrNotExist) {

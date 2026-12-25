@@ -548,3 +548,19 @@ func TestSizeWatchStopsBetweenEntries(t *testing.T) {
 		t.Fatalf("the walk took %v after a stop at 50 ms", took)
 	}
 }
+
+// TestRereadAfter: the rereads back off from rereadWait to rereadMax and
+// wait about a second in all, never longer than 2 s.
+func TestRereadAfter(t *testing.T) {
+	var total time.Duration
+	for i := range rereadTries {
+		d := rereadAfter(i)
+		if d < rereadWait || d > rereadMax || (i > 0 && d < rereadAfter(i-1)) {
+			t.Fatalf("try %d waits %v", i, d)
+		}
+		total += d
+	}
+	if total < 900*time.Millisecond || total > 2*time.Second {
+		t.Fatalf("the rereads wait %v in all", total)
+	}
+}
