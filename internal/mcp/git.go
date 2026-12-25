@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -76,13 +77,17 @@ type GitTransfers interface {
 }
 
 // GitCall is a leash.git_transfer call, checked against the schema and
-// the forms of VAULT-MESSAGING §10.11 "Git transfers". ID and Bundle are
-// set for a push only, Have for a fetch only; Seconds is 600 when absent.
+// the forms of VAULT-MESSAGING §10.11 "Git transfers". ID and BundleRef
+// are set for a push only, Have for a fetch only; Seconds is 600 when
+// absent. BundleRef is the reference the stub got when it uploaded the
+// agent's bundle over the channel's file operation, in place of the
+// path the agent gave (AGENT-PLAN §4.9, "The bundle's way"): the service
+// never opens a member's path.
 type GitCall struct {
 	ItemID, FieldID string
 	Op              string
 	URL, Branch     string
-	ID, Bundle      string
+	ID, BundleRef   string
 	Have            []string
 	Seconds         int
 }
@@ -101,8 +106,11 @@ type GitAnswer struct {
 	UpToDate bool   `json:"up_to_date,omitempty"`
 	Tip      string `json:"tip,omitempty"`
 	Bundle   string `json:"bundle,omitempty"`
-	Error    string `json:"error,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	// BundleRef names a fetch's bundle in the service's answer, for the
+	// stub to download; the stub puts the path it wrote in Bundle.
+	BundleRef string `json:"bundle_ref,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // gitHere says whether this server runs transfers: only in the service
@@ -155,10 +163,11 @@ func parseGitArgs(args json.RawMessage) (GitCall, error) {
 		Branch  *string   `json:"branch"`
 		ID      *string   `json:"id"`
 		Bundle  *string   `json:"bundle"`
+		Ref     *string   `json:"bundle_ref"`
 		Have    *[]string `json:"have"`
 		Seconds *int      `json:"timeout_seconds"`
 	}
-	if !decodeArgs(args, &a, "item_id", "field_id", "op", "url", "branch", "id", "bundle", "have", "timeout_seconds") ||
+	if !decodeArgs(args, &a, "item_id", "field_id", "op", "url", "branch", "id", "bundle", "bundle_ref", "have", "timeout_seconds") ||
 		a.ItemID == nil || a.FieldID == nil || a.Op == nil || a.URL == nil || a.Branch == nil {
 		return GitCall{}, &request.Error{Code: "bad_request", Text: TextBadArguments}
 	}
@@ -174,7 +183,7 @@ func parseGitArgs(args json.RawMessage) (GitCall, error) {
 	}
 	switch c.Op {
 	case "push":
-		if a.ID == nil || a.Bundle == nil {
+		if a.ID == nil || a.Bundle == nil && a.Ref == nil {
 			return GitCall{}, badGit("a push needs id and bundle")
 		}
 		if a.Have != nil {
@@ -183,12 +192,21 @@ func parseGitArgs(args json.RawMessage) (GitCall, error) {
 		if err := gittransfer.CheckID(*a.ID); err != nil {
 			return GitCall{}, badGit(formRule(err))
 		}
-		if b := *a.Bundle; len(b) > maxBundlePath || !filepath.IsAbs(b) || filepath.Clean(b) != b {
-			return GitCall{}, badGit("bundle: a clean absolute path of at most 1024 bytes")
+		if a.Bundle != nil {
+			// The path is the stub's to read; one reaching the service
+			// came past it (a program of the member's speaking to the
+			// channel itself), and the service never opens it.
+			if b := *a.Bundle; len(b) > maxBundlePath || !filepath.IsAbs(b) || filepath.Clean(b) != b {
+				return GitCall{}, badGit("bundle: a clean absolute path of at most 1024 bytes")
+			}
+			return GitCall{}, badGit("bundle: the connector's stub reads the bundle; this call did not come through it")
 		}
-		c.ID, c.Bundle = *a.ID, *a.Bundle
+		if !bundleRefRE.MatchString(*a.Ref) {
+			return GitCall{}, badGit("bundle_ref: the stub's reference")
+		}
+		c.ID, c.BundleRef = *a.ID, *a.Ref
 	case "fetch":
-		if a.ID != nil || a.Bundle != nil {
+		if a.ID != nil || a.Bundle != nil || a.Ref != nil {
 			return GitCall{}, badGit("id and bundle are for a push only")
 		}
 		if a.Have != nil {
@@ -218,6 +236,10 @@ func parseGitArgs(args json.RawMessage) (GitCall, error) {
 	}
 	return c, nil
 }
+
+// bundleRefRE is the form of the file operation's references (128 bits
+// in lower-case hex).
+var bundleRefRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // formRule is the rule in a gittransfer form error: "url: needs a path".
 func formRule(err error) string {

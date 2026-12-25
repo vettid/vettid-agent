@@ -39,7 +39,8 @@ func (f *fakeGit) seen() []GitCall {
 
 const (
 	gitID    = "0123456789abcdef0123456789abcdef01234567"
-	gitPush  = `{"item_id":"` + testItem + `","field_id":"token","op":"push","url":"https://git.example.com/o/r.git","branch":"agent/x","id":"` + gitID + `","bundle":"C:\\b\\x.bundle"}`
+	gitRef   = "00112233445566778899aabbccddeeff"
+	gitPush  = `{"item_id":"` + testItem + `","field_id":"token","op":"push","url":"https://git.example.com/o/r.git","branch":"agent/x","id":"` + gitID + `","bundle_ref":"` + gitRef + `"}`
 	gitFetch = `{"item_id":"` + testItem + `","field_id":"token","op":"fetch","url":"https://git.example.com/o/r.git","branch":"main","have":["` + gitID + `"]}`
 )
 
@@ -96,12 +97,11 @@ func TestGitInTheService(t *testing.T) {
 	}
 	calls := g.seen()
 	wantCalls := []GitCall{
-		{ItemID: testItem, FieldID: "token", Op: "push", URL: "https://git.example.com/o/r.git", Branch: "agent/x", ID: gitID, Bundle: `C:\b\x.bundle`, Seconds: 600},
+		{ItemID: testItem, FieldID: "token", Op: "push", URL: "https://git.example.com/o/r.git", Branch: "agent/x", ID: gitID, BundleRef: gitRef, Seconds: 600},
 		{ItemID: testItem, FieldID: "token", Op: "fetch", URL: "https://git.example.com/o/r.git", Branch: "main", Have: []string{gitID}, Seconds: 600},
 	}
-	if len(calls) != 2 || calls[0].Bundle != wantCalls[0].Bundle && !strings.HasSuffix(calls[0].Bundle, "x.bundle") ||
-		calls[0].ID != gitID || calls[0].Seconds != 600 || calls[1].Op != "fetch" || !slices.Equal(calls[1].Have, wantCalls[1].Have) {
-		t.Errorf("calls %+v", calls)
+	if len(calls) != 2 || !equalCall(calls[0], wantCalls[0]) || !equalCall(calls[1], wantCalls[1]) {
+		t.Errorf("calls %+v, want %+v", calls, wantCalls)
 	}
 	g.transfer = func(c GitCall) (*GitOutcome, error) {
 		return &GitOutcome{Answer: &GitAnswer{Op: "push", Error: "maybe_pushed", Reason: "the time limit passed"}}, nil
@@ -145,7 +145,7 @@ func TestGitBadArguments(t *testing.T) {
 	base := func(op, extra string) string {
 		return `{"item_id":"` + testItem + `","field_id":"token","op":"` + op + `","url":"https://git.example.com/r","branch":"main"` + extra + `}`
 	}
-	push := `,"id":"` + gitID + `","bundle":"C:\\b\\x.bundle"`
+	push := `,"id":"` + gitID + `","bundle_ref":"` + gitRef + `"`
 	if s, _ := s.toolCall(1, ToolGitTransfer, base("push", push)); s["ok"] != true {
 		t.Fatalf("the base push: %v", s)
 	}
@@ -158,7 +158,7 @@ func TestGitBadArguments(t *testing.T) {
 		{"bad branch", strings.Replace(base("fetch", ""), `"main"`, `"a..b"`, 1), ".."},
 		{"refs/heads", strings.Replace(base("fetch", ""), `"main"`, `"x.lock"`, 1), ".lock"},
 		{"op", base("pull", ""), "op"},
-		{"push without id", base("push", `,"bundle":"C:\\b\\x.bundle"`), "id and bundle"},
+		{"push without id", base("push", `,"bundle_ref":"`+gitRef+`"`), "id and bundle"},
 		{"push without bundle", base("push", `,"id":"`+gitID+`"`), "id and bundle"},
 		{"push with have", base("push", push+`,"have":[]`), "have"},
 		{"fetch with id", base("fetch", `,"id":"`+gitID+`"`), "push only"},
@@ -167,12 +167,16 @@ func TestGitBadArguments(t *testing.T) {
 		{"short id", base("push", strings.Replace(push, gitID, gitID[:39], 1)), "hex"},
 		{"relative bundle", base("push", `,"id":"`+gitID+`","bundle":"x.bundle"`), "absolute"},
 		{"unclean bundle", base("push", `,"id":"`+gitID+`","bundle":"C:\\b\\..\\x.bundle"`), "absolute"},
+		{"a path past the stub", base("push", `,"id":"`+gitID+`","bundle":"C:\\b\\x.bundle"`), "stub"},
+		{"a path and a ref", base("push", push+`,"bundle":"C:\\b\\x.bundle"`), "stub"},
+		{"a bad ref", base("push", `,"id":"`+gitID+`","bundle_ref":"ABC"`), "reference"},
+		{"fetch with a ref", base("fetch", `,"bundle_ref":"`+gitRef+`"`), "push only"},
 		{"17 haves", base("fetch", `,"have":[`+strings.TrimSuffix(strings.Repeat(`"`+gitID+`",`, 17), ",")+`]`), "16"},
 		{"a have twice", base("fetch", `,"have":["`+gitID+`","`+gitID+`"]`), "once"},
 		{"a bad have", base("fetch", `,"have":["HEAD"]`), "hex"},
 		{"timeout 0", base("fetch", `,"timeout_seconds":0`), "600"},
 		{"timeout 601", base("fetch", `,"timeout_seconds":601`), "600"},
-		{"unknown member", base("fetch", `,"bundle_ref":"x"`), ""},
+		{"unknown member", base("fetch", `,"path":"x"`), ""},
 		{"null url", strings.Replace(base("fetch", ""), `"https://git.example.com/r"`, "null", 1), ""},
 		{"bad item", strings.Replace(base("fetch", ""), testItem, "x", 1), ""},
 	} {
@@ -185,4 +189,9 @@ func TestGitBadArguments(t *testing.T) {
 	if got := len(g.seen()); got != n {
 		t.Errorf("GitTransfers was asked %d more times", got-n)
 	}
+}
+
+func equalCall(a, b GitCall) bool {
+	return a.ItemID == b.ItemID && a.FieldID == b.FieldID && a.Op == b.Op && a.URL == b.URL && a.Branch == b.Branch &&
+		a.ID == b.ID && a.BundleRef == b.BundleRef && slices.Equal(a.Have, b.Have) && a.Seconds == b.Seconds
 }
