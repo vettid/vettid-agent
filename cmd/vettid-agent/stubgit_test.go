@@ -299,9 +299,7 @@ func TestStubFetchDownload(t *testing.T) {
 	h := newStubHarness(t)
 	tip := strings.Repeat("cd", 20)
 	body := []byte("a fetched bundle")
-	src := filepath.Join(t.TempDir(), "out.bundle")
-	os.WriteFile(src, body, 0o600)
-	ref, err := h.store.Offer(stubUser, src)
+	ref, err := h.store.OfferFile(stubUser, bytes.NewReader(body), int64(len(body)))
 	if err != nil {
 		t.Fatal(err)
 	}

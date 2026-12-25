@@ -269,36 +269,40 @@ func (s *Store) Take(ref, user string) (*Taken, error) {
 	return &Taken{s: s, ref: ref, Path: e.path, Size: e.size}, nil
 }
 
-// Offer moves src, a file the service made (a fetch's bundle in the
-// run's work/), into the store for user to download, and answers its
-// reference. src is gone afterwards, whatever the outcome.
-func (s *Store) Offer(user, src string) (string, error) {
-	fi, err := os.Lstat(src)
+// OfferFile copies a file the service read on a handle it checked (a
+// fetch's bundle in the run's work\out: runfolders.Run.OpenOutput) into
+// a new file of the store's own, for user to download, and answers its
+// reference. Exactly size bytes are copied, and nothing may follow them;
+// otherwise nothing is kept (ErrMismatch). The caller closes f and
+// removes the source.
+func (s *Store) OfferFile(user string, f io.Reader, size int64) (string, error) {
+	ref, e, err := s.reserve(Down, user, size)
 	if err != nil {
-		_ = os.Remove(src)
-		return "", err
-	}
-	if !fi.Mode().IsRegular() {
-		_ = os.Remove(src)
-		return "", ErrMismatch
-	}
-	ref, e, err := s.reserve(Down, user, fi.Size())
-	if err != nil {
-		_ = os.Remove(src)
 		return "", err
 	}
 	path := filepath.Join(s.dir, ref+".down")
-	if err := os.Rename(src, path); err != nil {
-		_ = os.Remove(src)
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		s.drop(ref)
 		return "", err
 	}
-	sum, size, err := hashFile(path)
-	if err != nil || size != e.size {
-		s.drop(ref)
+	h := sha256.New()
+	n, cerr := io.Copy(io.MultiWriter(out, h), io.LimitReader(f, size))
+	var one [1]byte
+	extra, _ := io.ReadFull(f, one[:])
+	if werr := out.Close(); cerr == nil {
+		cerr = werr
+	}
+	if cerr != nil || n != size || extra != 0 {
 		_ = os.Remove(path)
+		s.drop(ref)
+		if cerr != nil {
+			return "", cerr
+		}
 		return "", ErrMismatch
 	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
 	s.mu.Lock()
 	e.path, e.sum = path, sum
 	s.mu.Unlock()

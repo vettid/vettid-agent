@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -159,9 +160,7 @@ func TestLimits(t *testing.T) {
 	if _, err := s.Receive(bob, 3, sum, bytes.NewReader(body)); !errors.Is(err, ErrTooMany) {
 		t.Fatalf("a third: %v", err)
 	}
-	src := filepath.Join(t.TempDir(), "out.bundle")
-	os.WriteFile(src, body, 0o600)
-	if _, err := s.Offer(alice, src); err != nil {
+	if _, err := s.OfferFile(alice, bytes.NewReader(body), 3); err != nil {
 		t.Fatalf("the other direction is counted apart: %v", err)
 	}
 	s.Clear()
@@ -193,6 +192,38 @@ func TestLimits(t *testing.T) {
 	}
 }
 
+// TestOfferFile: exactly size bytes are kept, in a new file of the
+// store's own; a source shorter than size, or one with more after it,
+// keeps nothing.
+func TestOfferFile(t *testing.T) {
+	s, _ := newStore(t)
+	body := []byte("fetched bundle")
+	for name, tc := range map[string]struct {
+		r    io.Reader
+		size int64
+	}{
+		"shorter": {bytes.NewReader(body), int64(len(body)) + 1},
+		"longer":  {bytes.NewReader(body), int64(len(body)) - 1},
+		"failing": {io.MultiReader(bytes.NewReader(body[:3]), iotest.ErrReader(errors.New("read failed"))), int64(len(body))},
+	} {
+		if _, err := s.OfferFile(alice, tc.r, tc.size); err == nil {
+			t.Errorf("%s: kept", name)
+		}
+	}
+	if got := files(t, s); len(got) != 0 {
+		t.Fatalf("files kept: %v", got)
+	}
+	ref, err := s.OfferFile(alice, bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Send(ref, alice)
+	if err != nil || d.Sum != sha256.Sum256(body) {
+		t.Fatalf("Send: %+v %v", d, err)
+	}
+	d.Close()
+}
+
 type countReader struct {
 	r io.Reader
 	n int
@@ -205,18 +236,13 @@ func (c *countReader) Read(p []byte) (int, error) {
 }
 
 // TestDownloadOnce: an offered file goes once to its user with its size
-// and SHA-256, and is deleted once read; the source in work/ is gone.
+// and SHA-256, and is deleted once read.
 func TestDownloadOnce(t *testing.T) {
 	s, _ := newStore(t)
 	body := []byte("fetched bundle")
-	src := filepath.Join(t.TempDir(), "out.bundle")
-	os.WriteFile(src, body, 0o600)
-	ref, err := s.Offer(alice, src)
+	ref, err := s.OfferFile(alice, bytes.NewReader(body), int64(len(body)))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the source is still there: %v", err)
 	}
 	if _, err := s.Send(ref, bob); !errors.Is(err, ErrUnknownRef) {
 		t.Fatalf("another user: %v", err)

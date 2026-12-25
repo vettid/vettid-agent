@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -45,9 +44,7 @@ func TestUploadAndDownload(t *testing.T) {
 	}
 	tk.Release()
 
-	src := filepath.Join(t.TempDir(), "out.bundle")
-	os.WriteFile(src, body, 0o600)
-	ref, err = s.Offer(alice, src)
+	ref, err = s.OfferFile(alice, bytes.NewReader(body), int64(len(body)))
 	if err != nil {
 		t.Fatal(err)
 	}
