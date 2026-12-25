@@ -247,3 +247,40 @@ func TestBeginRefusesNested(t *testing.T) {
 		t.Errorf("the removal of the share: %v", err)
 	}
 }
+
+// status reads the record while shares are recorded and finished: every
+// change goes through, and every read succeeds.
+func TestLoadDuringChanges(t *testing.T) {
+	dir := t.TempDir()
+	stop := make(chan struct{})
+	readErr := make(chan error, 1)
+	go func() {
+		defer close(readErr)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := Load(dir); err != nil {
+				readErr <- err
+				return
+			}
+		}
+	}()
+	for i := range 100 {
+		folder := fmt.Sprintf(`C:\f%d`, i%3)
+		if _, err := Begin(dir, folder, i%2 == 0, false); err != nil {
+			close(stop)
+			t.Fatalf("Begin %d: %v", i, err)
+		}
+		if err := Finish(dir, folder, i%2 == 0, false); err != nil {
+			close(stop)
+			t.Fatalf("Finish %d: %v", i, err)
+		}
+	}
+	close(stop)
+	if err := <-readErr; err != nil {
+		t.Errorf("Load: %v", err)
+	}
+}

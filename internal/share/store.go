@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 )
 
 // The states of a share's record.
@@ -76,9 +77,22 @@ var (
 	ErrBadRecord = errors.New("the record of shared folders is not of its form")
 )
 
+// recordMu is held around every read of the record in this process, and
+// around Begin's and Finish's read and write together: on Windows a read
+// that has the file open makes save's rename over it fail, which would
+// leave a share unfinished (status reading the record while a share is
+// recorded, say), and two changes must not interleave.
+var recordMu sync.Mutex
+
 // Load reads the record in the state folder dir: none when there is no
 // file.
 func Load(dir string) ([]Record, error) {
+	recordMu.Lock()
+	defer recordMu.Unlock()
+	return load(dir)
+}
+
+func load(dir string) ([]Record, error) {
 	f, err := os.Open(filepath.Join(dir, FileName))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -181,7 +195,9 @@ func Find(rs []Record, folder string) int {
 // Write kept (a removal of a folder with no record is recorded too, with
 // Write true: what its list holds is not known).
 func Begin(dir, folder string, write, remove bool) (Record, error) {
-	rs, err := Load(dir)
+	recordMu.Lock()
+	defer recordMu.Unlock()
+	rs, err := load(dir)
 	if err != nil {
 		return Record{}, err
 	}
@@ -253,7 +269,9 @@ func (e *NestedError) Error() string {
 // deleted. A record that is not the one Begin made (gone, or of another
 // state) is an error, and nothing is changed.
 func Finish(dir, folder string, write, remove bool) error {
-	rs, err := Load(dir)
+	recordMu.Lock()
+	defer recordMu.Unlock()
+	rs, err := load(dir)
 	if err != nil {
 		return err
 	}
