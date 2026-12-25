@@ -363,23 +363,42 @@ func TestMaxSharesRemovalThenShare(t *testing.T) {
 	}
 }
 
-// A record that would be larger than Load reads is refused, and the one
-// there is kept.
+// The largest record a share can make, 64 final shares of 4,096-byte
+// folders whose every byte is escaped in JSON, is written; removing one
+// of them (final to removing, a longer state) still goes through, and so
+// does its finish. A record over the bound is never written.
 func TestRecordFull(t *testing.T) {
 	dir := t.TempDir()
-	long := `C:\` + strings.Repeat("&", 4000)
-	var err error
-	n := 0
-	for ; n < MaxShares; n++ {
-		if _, err = Begin(dir, fmt.Sprintf(`%s\%d`, long, n)[:3]+fmt.Sprintf("%d", n)+long[3:], false, false); err != nil {
-			break
+	folder := func(n int) string {
+		f := fmt.Sprintf(`C:\%02d`, n)
+		return f + strings.Repeat("&", 4096-len(f))
+	}
+	for n := 0; n < MaxShares; n++ {
+		if _, err := Begin(dir, folder(n), true, false); err != nil {
+			t.Fatalf("share %d: %v", n, err)
+		}
+		if err := Finish(dir, folder(n), true, false); err != nil {
+			t.Fatalf("finish %d: %v", n, err)
 		}
 	}
-	if !errors.Is(err, ErrRecordFull) {
-		t.Fatalf("after %d shares: %v", n, err)
+	if _, err := Begin(dir, folder(7), false, true); err != nil {
+		t.Fatalf("removing one of a full record: %v", err)
 	}
-	if rs := mustLoad(t, dir); len(rs) != n {
-		t.Errorf("records: %d, want %d", len(rs), n)
+	if err := Finish(dir, folder(7), false, true); err != nil {
+		t.Fatalf("finishing the removal: %v", err)
+	}
+	if rs := mustLoad(t, dir); len(rs) != MaxShares-1 {
+		t.Errorf("records: %d, want %d", len(rs), MaxShares-1)
+	}
+	big := make([]Record, 0, 2*MaxShares)
+	for n := 0; n < 2*MaxShares; n++ {
+		big = append(big, Record{Folder: folder(n), State: Final})
+	}
+	if err := save(dir, big); !errors.Is(err, ErrRecordFull) {
+		t.Errorf("an oversized record: %v, want ErrRecordFull", err)
+	}
+	if rs := mustLoad(t, dir); len(rs) != MaxShares-1 {
+		t.Errorf("after the refused save: %d records", len(rs))
 	}
 }
 

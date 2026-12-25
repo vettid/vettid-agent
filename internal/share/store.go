@@ -68,8 +68,13 @@ const MaxShares = 64
 // FileName is the record's file in the state folder.
 const FileName = "shares.json"
 
-// MaxFile bounds the file read.
-const MaxFile = 1 << 20
+// MaxFile bounds the file, read and written. It holds every record a
+// share can make: at most MaxShares+1 folders (one more while a removal
+// is unfinished) of at most 4,096 bytes each, as the share request
+// bounds them, each byte at most 6 bytes in JSON (a \u escape), is
+// 1,597,440 bytes, with the rest of each entry well under 2 MiB. So a
+// change of state (final to removing) never fails for the size.
+const MaxFile = 2 << 20
 
 // file is the record's form on disk.
 type file struct {

@@ -722,13 +722,7 @@ func withPrivileges(fn func(tok windows.Token) error) error {
 	// On a goroutine of its own, so that a thread left impersonating (its
 	// revert failed) ends with that goroutine and never carries on the
 	// caller's work, which goes on without the privileges and is told.
-	done := make(chan error, 1)
-	go func() {
-		var err error
-		defer func() { done <- err }()
-		err = onPrivilegedThread(fn)
-	}()
-	return <-done
+	return onOwnGoroutine(func() error { return onPrivilegedThread(fn) })
 }
 
 // onPrivilegedThread is withPrivileges' work, on the calling goroutine.

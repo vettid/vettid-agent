@@ -342,7 +342,10 @@ run accounts write. `--remove` takes the share away:
 
 A link, a junction, a network folder, a drive's root and the connector's
 own folders can't be shared, nor can a folder inside a shared folder or
-holding one. Links inside the folder are not followed; another special
+holding one. Nor can Windows' own folders: the Windows folder and the
+Program Files folders, with anything inside or above them, and
+ProgramData and the Users folder themselves or anything above them (a
+user's own folders under Users can be shared). Links inside the folder are not followed; another special
 folder inside (a cloud folder, say) stops `share`, which then says to
 move it out. A
 file inside with a second name (a hard link) may have that name outside
