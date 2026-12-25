@@ -55,6 +55,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/strictjson"
 
 	"github.com/vettid/vettid-agent/internal/access"
 	"github.com/vettid/vettid-agent/internal/pairing"
@@ -299,10 +300,40 @@ func (it *CatalogItem) UnmarshalJSON(b []byte) error {
 	if len(aux.Folders) == 0 || string(aux.Folders) == "null" {
 		return nil
 	}
-	if json.Unmarshal(aux.Folders, &it.Folders) != nil || it.Folders == nil {
+	if it.Folders = readFolders(aux.Folders); it.Folders == nil {
 		it.Folders, it.FoldersRefused = []CatalogFolder{}, true
 	}
 	return nil
+}
+
+// readFolders reads a folders list as the vault does (itemspec
+// parseFolders, with its strictjson): a list of objects, each with
+// exactly the member `path`, a string, and an optional `write`, a
+// boolean, false when absent (null is refused). nil if it can't be read;
+// the vault's path and nesting rules are checkFolders'.
+func readFolders(raw json.RawMessage) []CatalogFolder {
+	arr, err := strictjson.AsArray(raw)
+	if err != nil {
+		return nil
+	}
+	fs := make([]CatalogFolder, 0, len(arr))
+	for _, r := range arr {
+		o, err := strictjson.AsObject(r)
+		if err != nil {
+			return nil
+		}
+		var f CatalogFolder
+		if f.Path, err = o.String("path"); err != nil {
+			return nil
+		}
+		if o.Has("write") {
+			if f.Write, err = o.Bool("write"); err != nil {
+				return nil
+			}
+		}
+		fs = append(fs, f)
+	}
+	return fs
 }
 
 // CatalogFolder is one of an item's folders (VAULT-MESSAGING 0.93.0
@@ -467,6 +498,7 @@ type entry struct {
 	approvalID string
 	exp        time.Time
 	done       bool
+	doneAt     time.Time // when done was set: when the outcome arrived
 	res        *Result
 	err        *Error
 	handed     bool // the tool call returned pending: kept for Status
@@ -549,8 +581,10 @@ func badInput(what string) *Error {
 
 // ErrNotInTime: a check's request (CatalogCheck) had no answer within
 // the budget and was withdrawn. Never an answer to a caller as it is:
-// the caller says what could not be checked.
-var ErrNotInTime = &Error{Code: "not_in_time", Text: "Your vault did not answer in time."}
+// the caller says what could not be checked. Not an *Error: only this
+// client makes it, so no error the vault sends (matched by code) is
+// ever taken for it.
+var ErrNotInTime = errors.New("request: a check had no answer within the budget")
 
 // CatalogCheck is Catalog for a check the connector makes on its own
 // (AGENT-PLAN §4.9, step 2): an answer within the budget is returned as
@@ -703,6 +737,15 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		beforeCollect(c)
 	}
 	c.mu.Lock()
+	if e.done && e.withdraw && e.doneAt.After(budgetEnd) {
+		// A check's answer is judged by when it arrived, not by when
+		// this call got the lock: one that came after the budget is not
+		// in time, and is dropped.
+		c.dropLocked(e.id, e)
+		c.mu.Unlock()
+		c.log.Info("agent.request withdrawn: its answer came after the budget", "op", e.op, "id", e.id)
+		return nil, ErrNotInTime
+	}
 	if e.done {
 		res, rerr := c.takeLocked(e)
 		c.mu.Unlock()
@@ -1478,7 +1521,7 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		}
 		c.log.Warn("agent.request: a value that came after its tool call ended was not used", "op", e.op, "id", e.id, "referred", e.waiting)
 	}
-	e.done, e.res, e.err = true, res, err
+	e.done, e.doneAt, e.res, e.err = true, time.Now(), res, err
 	e.cancel()
 	if finishHook != nil {
 		finishHook()

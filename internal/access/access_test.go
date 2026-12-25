@@ -916,3 +916,47 @@ func TestClockWrongSuspect(t *testing.T) {
 		}
 	}
 }
+
+// TestEnsureEnded: with a ctx already ended (a call whose budget an
+// earlier request spent), Ensure sends nothing and waits for nothing,
+// but a session already live is used; the vault held is owner_check;
+// no session, or a suspect one, is the vault not answering.
+func TestEnsureEnded(t *testing.T) {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	live := pairing.Access{State: pairing.AccessActive, SessionID: "s", ExpiresAt: t0.Add(time.Hour)}
+
+	f, _, m := setup(live)
+	if err := m.Ensure(ended); err != nil {
+		t.Errorf("live session: %v", err)
+	}
+	f2, _, m2 := setup(none)
+	if err := m2.Ensure(ended); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("no session: %v", err)
+	}
+	f3, _, m3 := setup(live)
+	m3.mu.Lock()
+	m3.held = true
+	m3.mu.Unlock()
+	if err := m3.Ensure(ended); !errors.Is(err, ErrOwnerCheck) {
+		t.Errorf("held: %v", err)
+	}
+	f4, _, m4 := setup(live)
+	m4.Suspect()
+	if err := m4.Ensure(ended); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("suspect: %v", err)
+	}
+	expired := live
+	expired.ExpiresAt = t0.Add(-time.Second)
+	f5, _, m5 := setup(expired)
+	if err := m5.Ensure(ended); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("expired: %v", err)
+	}
+	for i, f := range []*fakeConn{f, f2, f3, f4, f5} {
+		f.mu.Lock()
+		if len(f.sent) != 0 {
+			t.Errorf("%d: sent %q", i, f.sent)
+		}
+		f.mu.Unlock()
+	}
+}

@@ -934,6 +934,8 @@ func (t *toolRuns) cwdEntry(ctx context.Context, item, cwd string) (request.Cata
 		code := "no_outcome"
 		if re := (*request.Error)(nil); errors.As(err, &re) {
 			code = re.Code
+		} else if errors.Is(err, request.ErrNotInTime) {
+			code = "not_in_time"
 		}
 		t.log.Warn("a run was refused: the item's folders did not come in time", "code", code)
 		return request.CatalogFolder{}, &request.Error{Code: runs.CodeRunFailed, Text: TextCwdNoCatalog}

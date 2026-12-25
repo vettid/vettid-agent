@@ -16,6 +16,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/vettid/vettid-vault/vms/envelope"
 
+	"github.com/vettid/vettid-agent/internal/access"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
@@ -211,4 +212,62 @@ func TestRunCatalogCheckRealClient(t *testing.T) {
 	if d > wait+150*time.Millisecond {
 		t.Errorf("late catalog: the call took %v, more than one budget of %v", d, wait)
 	}
+
+	// The real access manager with a live session: the catalog answers
+	// within the budget, the share check then spends the rest, and
+	// item.run is still sent and handed back pending under its own id,
+	// at once, not refused as if the vault were locked.
+	f = &fakeSlotOps{reserveOK: true, armOK: true}
+	tr = newTestToolRuns(f, nil)
+	tr.slots = slowJudge{f, 200 * time.Millisecond}
+	ids = make(chan string, 4)
+	reqs = request.New(scriptedVault{catalogAfter: 300 * time.Millisecond, ids: ids},
+		access.New(liveAccessConn{}, 0, nil), request.Options{Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Wait: wait, Attempt: time.Minute, RunsApart: true})
+	t.Cleanup(reqs.Close)
+	tr.reqs = reqs
+	t.Cleanup(tr.Close)
+	begin = time.Now()
+	o, err = tr.Run(memberCtx(), c)
+	d = time.Since(begin)
+	if err != nil || o == nil || o.Pending == nil || o.Pending.RequestID == "" {
+		t.Fatalf("budget spent, live session: %+v %v", o, err)
+	}
+	if d > wait+300*time.Millisecond {
+		t.Errorf("budget spent, live session: the call took %v", d)
+	}
+	<-ids // the catalog's
+	select {
+	case id := <-ids:
+		if id != o.Pending.RequestID {
+			t.Errorf("budget spent: item.run sent as %s, handed back as %s", id, o.Pending.RequestID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("budget spent, live session: item.run was not sent")
+	}
 }
+
+// slowJudge is fakeSlotOps with a share check that takes d.
+type slowJudge struct {
+	*fakeSlotOps
+	d time.Duration
+}
+
+func (s slowJudge) judgeShare(c *memberCwd) error {
+	time.Sleep(s.d)
+	return s.fakeSlotOps.judgeShare(c)
+}
+
+// liveAccessConn is an access.Conn with a live access session that is
+// never asked anything.
+type liveAccessConn struct{}
+
+func (liveAccessConn) Request(context.Context, string, json.RawMessage) (*vaultconn.Response, error) {
+	return nil, errors.New("not asked")
+}
+func (liveAccessConn) Access() pairing.Access {
+	return pairing.Access{State: pairing.AccessActive, SessionID: "s1", ExpiresAt: time.Now().Add(time.Hour)}
+}
+func (liveAccessConn) CompareAndSetAccess(_, _ pairing.Access) bool { return false }
+func (liveAccessConn) LastContact() time.Time                       { return time.Now() }
+func (liveAccessConn) ClockSuspect() bool                           { return false }

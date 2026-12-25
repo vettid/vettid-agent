@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/vaultconn"
 )
 
@@ -782,6 +783,21 @@ func TestCwdProblem(t *testing.T) {
 		`C:\` + strings.Repeat("c", MaxPath)} {
 		if CwdProblem(p) == "" {
 			t.Errorf("%q passed", p)
+		}
+	}
+}
+
+// TestDeviceNameAsLauncher: the form check's device-name rule is the
+// launcher's: for each element, a drive path the form passes is one the
+// launcher takes as -cwd, and one it refuses the launcher refuses.
+func TestDeviceNameAsLauncher(t *testing.T) {
+	for _, el := range []string{"con", "CON", "con.txt", "aux.d", "aux.", "aux ", "aux .x", "nul..", "prn", "com0", "COM9", "com\u00b9",
+		"lpt\u00b3.x", "conin$", "CONOUT$.log", "auxiliary", "com10", "console", "lpt", "c0n", "nul_", "x.aux", "a b"} {
+		p := `C:\m\` + el
+		_, err := launcher.ParseArgs([]string{"-report", `\\.\pipe\vettid-run-0123456789abcdef`, "-service", "S-1-5-18",
+			"-cwd", p, "-program", `C:\tools\git.exe`, "-cmdline", "git"})
+		if form, launch := CwdProblem(p) == "", err == nil; form != launch {
+			t.Errorf("%q: the form passes it %v, the launcher takes it %v", p, form, launch)
 		}
 	}
 }

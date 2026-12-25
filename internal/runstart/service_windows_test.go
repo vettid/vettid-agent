@@ -756,6 +756,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		windows.CloseHandle(sentinel)
 	}
 	programResume, launcherCreated, disableCheck, heldWrap, secretWrite = windows.ResumeThread, creationTime, disableVerified, nil, writeAll
+	reportRead = launcher.ReadFrame
 	if rec != nil {
 		o.Closes = rec.closes
 	}

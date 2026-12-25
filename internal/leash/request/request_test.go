@@ -1242,6 +1242,17 @@ func TestCatalogFolders(t *testing.T) {
 		c[1].FoldersRefused || !slices.Equal(c[1].Folders, []CatalogFolder{{`C:\n`, true}}) || c[2].Folders != nil || c[2].FoldersRefused {
 		t.Errorf("one bad item's folders: %+v", c)
 	}
+	// write as the vault reads it: exact name, absent false, null refused.
+	next = `{"items":[{"item_id":"` + itemID + `","name":"Bank","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\m","write":null}]},` +
+		`{"item_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYA","name":"Mail","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\n","Write":true}]},` +
+		`{"item_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYB","name":"Wiki","category":"login","labels":[],"ways":["run"],"folders":[{"path":"C:\\o"}]}]}`
+	if out, err := e.c.Catalog(context.Background()); err != nil {
+		t.Errorf("write forms: %v", err)
+	} else if c := out.Result.Catalog; len(c) != 3 || !c[0].FoldersRefused || len(c[0].Folders) != 0 ||
+		c[1].FoldersRefused || !slices.Equal(c[1].Folders, []CatalogFolder{{`C:\n`, false}}) ||
+		c[2].FoldersRefused || !slices.Equal(c[2].Folders, []CatalogFolder{{`C:\o`, false}}) {
+		t.Errorf("write forms: %+v", c)
+	}
 	// Siblings with a common prefix are not nested.
 	next = item(`,"folders":[{"path":"C:\\m\\proj"},{"path":"C:\\m\\project"}]`)
 	if it := get(); it.FoldersRefused || len(it.Folders) != 2 {
