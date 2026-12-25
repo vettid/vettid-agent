@@ -832,13 +832,19 @@ func (h *serviceHost) memberFoundAdmin() {
 }
 
 // dropCurrentLink closes the vault link the host keeps, if any, whatever
-// it keeps.
+// it keeps, and clears the file store: the pairing goes.
 func (h *serviceHost) dropCurrentLink() {
 	h.mu.Lock()
 	hl := h.link
 	h.mu.Unlock()
 	if hl != nil {
 		h.dropLink(hl, true)
+	}
+	// The pairing goes (pair, forget, a member found an administrator):
+	// its files go with it, those under way ended, and none of them is
+	// handed out after.
+	if h.Files != nil {
+		h.Files.Clear()
 	}
 }
 

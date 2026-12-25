@@ -103,6 +103,10 @@ type toolRuns struct {
 	// serviceSlots.reserveGit: a git transfer's (gitkept_windows.go).
 	files      *filexfer.Store
 	reserveGit func(ctx context.Context, h holder, git string) (*gitLease, runOutcome, bool)
+	// linkCtx is cancelled by Close: a transfer, unlike a run, ends with
+	// its link (linkContext).
+	linkCtx  context.Context
+	linkStop context.CancelFunc
 
 	mu     sync.Mutex
 	kept   map[string]*referred // by request id
@@ -1005,11 +1009,29 @@ func (t *toolRuns) Close() {
 	t.closed = true
 	kept := t.kept
 	t.kept = nil
+	if t.linkStop != nil {
+		t.linkStop()
+	}
 	t.mu.Unlock()
 	for _, r := range kept {
 		r.release()
 		r.wipe()
 	}
+}
+
+// linkContext is a context that the link's Close cancels (one already
+// closed gives one cancelled): a git transfer's, which ends with the
+// link, its command ended and no further one started.
+func (t *toolRuns) linkContext() context.Context {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.linkCtx == nil {
+		t.linkCtx, t.linkStop = context.WithCancel(context.Background())
+		if t.closed {
+			t.linkStop()
+		}
+	}
+	return t.linkCtx
 }
 
 // answer is a launched run's answer, or why it has none: a run that did

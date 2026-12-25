@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -83,4 +86,49 @@ func TestFileOpUploads(t *testing.T) {
 		t.Fatalf("Take: %+v, %v", tk, err)
 	}
 	tk.Release()
+}
+
+// TestFileUploadEndsWithThePairing: an upload under way when an
+// administrator's forget or pair begins is ended at once (not after the
+// stall), answered cleared, and leaves no file; the next upload works.
+func TestFileUploadEndsWithThePairing(t *testing.T) {
+	for _, op := range []channel.Op{channel.OpForget, channel.OpPair} {
+		t.Run(string(op), func(t *testing.T) {
+			th := startHost(t, time.Hour)
+			dir := filepath.Join(t.TempDir(), "files")
+			st, err := filexfer.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			th.h.Files = st
+			fc := th.connectAs(t, channel.OpFile, "S-1-5-21-1-1001")
+			if a := fc.waitAnswer(t); a != "accept" {
+				t.Fatalf("answer %q", a)
+			}
+			body := bytes.Repeat([]byte("b"), 100000)
+			sum := sha256.Sum256(body)
+			_ = fc.SetDeadline(time.Now().Add(20 * time.Second))
+			req := `{"kind":"bundle","dir":"up","length":100000,"sha256":"` + filexfer.SumHex(sum) + `"}` + "\n"
+			if _, err := fc.Write(append([]byte(req), body[:1000]...)); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			adm := th.connect(t, op)
+			if a := adm.waitAnswer(t); a != "accept" {
+				t.Fatalf("%s: %q", op, a)
+			}
+			line, err := bufio.NewReader(fc).ReadString('\n')
+			if err != nil || !strings.Contains(line, `"error":"cleared"`) {
+				t.Fatalf("the upload under way: %q, %v; want cleared", line, err)
+			}
+			ents, _ := os.ReadDir(dir)
+			if len(ents) != 0 {
+				t.Fatalf("files left: %v", ents)
+			}
+			small := []byte("abc")
+			if _, err := st.Receive("S-1-5-21-1-1001", 3, sha256.Sum256(small), bytes.NewReader(small)); err != nil {
+				t.Fatalf("an upload after: %v", err)
+			}
+		})
+	}
 }

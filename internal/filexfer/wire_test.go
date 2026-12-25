@@ -3,6 +3,7 @@ package filexfer
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
@@ -44,7 +45,7 @@ func TestUploadAndDownload(t *testing.T) {
 	}
 	tk.Release()
 
-	ref, err = s.OfferFile(alice, bytes.NewReader(body), int64(len(body)))
+	ref, err = s.OfferFile(context.Background(), alice, bytes.NewReader(body), int64(len(body)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,9 +58,15 @@ func TestUploadAndDownload(t *testing.T) {
 	if n, err := Fetch(c, ref, MaxBundle, &got); err != nil || n != int64(len(body)) || !bytes.Equal(got.Bytes(), body) {
 		t.Fatalf("Fetch: %d, %v", n, err)
 	}
+	got.Reset()
+	c, _ = serve(t, s, alice)
+	if _, err := Fetch(c, ref, MaxBundle, &got); err != nil || !bytes.Equal(got.Bytes(), body) {
+		t.Fatalf("a second download: %v", err)
+	}
+	s.Forget(ref)
 	c, _ = serve(t, s, alice)
 	if _, err := Fetch(c, ref, MaxBundle, io.Discard); !isRefused(err, "unknown_ref") {
-		t.Fatalf("a second download: %v", err)
+		t.Fatalf("after Forget: %v", err)
 	}
 }
 
@@ -145,5 +152,31 @@ func TestServeRefusesBadRequests(t *testing.T) {
 	}
 	if got := files(t, s); len(got) != 0 {
 		t.Fatalf("files kept: %v", got)
+	}
+}
+
+// TestAnswerHasAWriteDeadline: an answer to a stub that never reads ends
+// within Stall: the write has a deadline.
+func TestAnswerHasAWriteDeadline(t *testing.T) {
+	s, _ := newStore(t)
+	s.now = time.Now
+	old := Stall
+	Stall = 200 * time.Millisecond
+	t.Cleanup(func() { Stall = old })
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(a, alice) }()
+	// A request refused at once; its answer is never read.
+	if _, err := b.Write([]byte("{\"kind\":\"other\",\"dir\":\"up\"}\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("the unread answer: %v, want a deadline", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the answer's write waits for ever")
 	}
 }

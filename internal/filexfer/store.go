@@ -6,15 +6,21 @@
 //
 // A file comes with its exact length and SHA-256; bytes that are short,
 // long or different are thrown away and no reference is given. Each file
-// gets a random reference, which works once, for the Windows user that
-// made it. Until a request takes an upload, or the stub takes a download,
-// the file lives at most TTL; a taken upload lives as long as the request
-// that took it. The store's folder is the service's own, which no runner
-// can read, and it is emptied when the store opens.
+// gets a random reference, for the Windows user that made it or that it
+// is for. An upload works once: until a request takes it, it lives at
+// most TTL from the end of its upload, and a taken one lives as long as
+// the request that took it. A download (a fetched bundle) lives exactly
+// as long as the answer that names it, and its user may read it more
+// than once until then. Every file belongs to the store's generation:
+// Clear, when the pairing goes, raises it, ends the uploads and
+// downloads under way and deletes every file, and nothing of an earlier
+// generation is ever handed out. The store's folder is the service's
+// own, which no runner can read, and it is emptied when the store opens.
 package filexfer
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,15 +41,17 @@ const KindBundle = "bundle"
 const (
 	// MaxBundle is a bundle's largest size, as §4.9 bounds it.
 	MaxBundle = 256 << 20
-	// MaxPending is how many files not yet taken each direction may hold.
+	// MaxPending is how many uploads not yet taken the store may hold,
+	// those under way included.
 	MaxPending = 2
-	// TTL is how long a file not yet taken is kept.
-	TTL = 10 * time.Minute
 )
 
-// Stall ends an upload that sent nothing for this long; a variable for
-// the tests.
-var Stall = 60 * time.Second
+// Stall ends an upload that sent nothing for this long, and TTL is how
+// long a whole upload not yet taken is kept; variables for the tests.
+var (
+	Stall = 60 * time.Second
+	TTL   = 10 * time.Minute
+)
 
 // The refusals, as codes the channel's answer carries.
 var (
@@ -54,6 +62,8 @@ var (
 	ErrUnknownRef  = errors.New("unknown_ref")
 	ErrStalled     = errors.New("upload_stalled")
 	ErrUnknownKind = errors.New("unknown_kind")
+	// ErrCleared: the pairing went (Clear) while the file was under way.
+	ErrCleared = errors.New("cleared")
 )
 
 // Direction is which way a file goes.
@@ -67,28 +77,52 @@ const (
 )
 
 type entry struct {
-	dir     Direction
-	user    string
-	path    string
-	size    int64
-	sum     [32]byte
-	created time.Time
-	taken   bool
-	// reading: a download has begun and its reader is open; the file is
-	// removed only once it closes (release).
-	reading bool
+	dir  Direction
+	user string
+	size int64
+	gen  uint64
+	// path and sum are set when the file is whole and published; until
+	// then the entry is under way and its bytes are reserved.
+	path string
+	sum  [32]byte
+	// taken: an upload a request took (once).
+	taken bool
+	// readers counts the open downloads of a fetched bundle; gone says the
+	// entry was removed, so its file goes when the last reader closes.
+	readers int
+	gone    bool
+	// timer removes an upload not taken within TTL of its publishing.
+	timer *time.Timer
 }
 
-// removeLocked removes ref's entry and, unless a reader holds it, its
-// file; a file being read goes when its reader closes. No new download
-// starts either way: the entry is gone. The caller holds mu.
-func (s *Store) removeLocked(ref string, e *entry) {
-	if s.files[ref] == e {
-		delete(s.files, ref)
+// op is a file operation under way: Clear ends it.
+type op struct {
+	mu    sync.Mutex
+	ended bool
+	// d bounds an upload's reads; f is a download's file.
+	d deadliner
+	f *os.File
+}
+
+// end ends o: an upload's next read fails at once, a download's file
+// is closed.
+func (o *op) end() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.ended = true
+	if o.d != nil {
+		_ = o.d.SetReadDeadline(time.Unix(1, 0))
 	}
-	if e.path != "" && !e.reading {
-		_ = os.Remove(e.path)
+	if o.f != nil {
+		_ = o.f.Close()
 	}
+}
+
+// isEnded says Clear ended o.
+func (o *op) isEnded() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.ended
 }
 
 // Store is the files of one pairing's service.
@@ -98,15 +132,21 @@ type Store struct {
 	now     func() time.Time
 	free    func(dir string) (uint64, error)
 	maxSize int64
-	mu      sync.Mutex
-	files   map[string]*entry
+	// remove deletes a file (os.Remove); replaced by tests.
+	remove func(string) error
+	mu     sync.Mutex
+	files  map[string]*entry
+	gen    uint64
+	ops    map[*op]struct{}
+	// retry holds the files whose delete failed: tried again at every
+	// sweep, and by the timer.
+	retry []string
 }
 
 // Open makes a store in dir, the service's own folder (made if absent),
 // and removes everything in it: a file a stopped service left is never
 // handed out. It is opened once per start of the service and outlives
-// its pairings: a lost pairing is Clear, never a new Open, so a forget
-// or a reader's close that comes late touches only its own old file.
+// its pairings: a lost pairing is Clear, never a new Open.
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -120,7 +160,8 @@ func Open(dir string) (*Store, error) {
 			return nil, fmt.Errorf("emptying %s: %w", dir, err)
 		}
 	}
-	return &Store{dir: dir, now: time.Now, free: freeSpace, maxSize: MaxBundle, files: map[string]*entry{}}, nil
+	return &Store{dir: dir, now: time.Now, free: freeSpace, maxSize: MaxBundle, remove: os.Remove,
+		files: map[string]*entry{}, ops: map[*op]struct{}{}}, nil
 }
 
 func newRef() (string, error) {
@@ -131,66 +172,126 @@ func newRef() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// sweep removes the files not taken within TTL. The caller holds mu.
-func (s *Store) sweep() {
-	now := s.now()
-	for ref, e := range s.files {
-		if !e.taken && now.Sub(e.created) > TTL {
-			_ = os.Remove(e.path)
-			delete(s.files, ref)
-		}
+// deleteLocked deletes path; a failed delete is kept to be tried again.
+// The caller holds mu.
+func (s *Store) deleteLocked(path string) {
+	if err := s.remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.retry = append(s.retry, path)
 	}
 }
 
-// pending counts the files of dir not yet taken. The caller holds mu.
-func (s *Store) pending(dir Direction) int {
+// sweep tries the failed deletes again. The caller holds mu.
+func (s *Store) sweep() {
+	left := s.retry[:0:0]
+	for _, p := range s.retry {
+		if err := s.remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			left = append(left, p)
+		}
+	}
+	s.retry = left
+}
+
+// removeLocked removes ref's entry and, unless a reader holds it, its
+// file; a file being read goes when its last reader closes. No new use
+// starts either way: the entry is gone. The caller holds mu.
+func (s *Store) removeLocked(ref string, e *entry) {
+	if s.files[ref] == e {
+		delete(s.files, ref)
+	}
+	e.gone = true
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
+	if e.path != "" && e.readers == 0 {
+		s.deleteLocked(e.path)
+	}
+}
+
+// pending counts the uploads not yet taken, those under way included.
+// The caller holds mu.
+func (s *Store) pending() int {
 	n := 0
 	for _, e := range s.files {
-		if e.dir == dir && !e.taken {
+		if e.dir == Up && !e.taken {
 			n++
 		}
 	}
 	return n
 }
 
+// reserved is the bytes of the files under way. The caller holds mu.
+func (s *Store) reserved() uint64 {
+	var n uint64
+	for _, e := range s.files {
+		if e.path == "" {
+			n += uint64(e.size)
+		}
+	}
+	return n
+}
+
 // reserve checks the limits for a new file of size and makes its entry,
-// not yet usable (its path empty).
-func (s *Store) reserve(dir Direction, user string, size int64) (string, *entry, error) {
+// under way (its path empty), with an op Clear can end.
+func (s *Store) reserve(dir Direction, user string, size int64) (string, *entry, *op, error) {
 	if size < 0 || size > s.maxSize {
-		return "", nil, ErrTooLarge
+		return "", nil, nil, ErrTooLarge
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweep()
-	if s.pending(dir) >= MaxPending {
-		return "", nil, ErrTooMany
+	if dir == Up && s.pending() >= MaxPending {
+		return "", nil, nil, ErrTooMany
 	}
-	if free, err := s.free(s.dir); err != nil || free < uint64(size) {
-		return "", nil, ErrNoRoom
+	if free, err := s.free(s.dir); err != nil || free < s.reserved()+uint64(size) {
+		return "", nil, nil, ErrNoRoom
 	}
 	ref, err := newRef()
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	e := &entry{dir: dir, user: user, size: size, created: s.now()}
+	e := &entry{dir: dir, user: user, size: size, gen: s.gen}
 	s.files[ref] = e
-	return ref, e, nil
+	o := &op{}
+	s.ops[o] = struct{}{}
+	return ref, e, o, nil
 }
 
-func (s *Store) drop(ref string) {
+// publish makes e's whole file at path usable, under the lock and only
+// if the entry is still there and of this generation; otherwise the file
+// is deleted and the answer is ErrCleared. An upload gets its TTL timer.
+func (s *Store) publish(ref string, e *entry, o *op, path string, sum [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e := s.files[ref]; e != nil {
+	delete(s.ops, o)
+	if s.files[ref] != e || e.gen != s.gen || o.isEnded() {
+		s.deleteLocked(path)
 		s.removeLocked(ref, e)
+		return ErrCleared
 	}
+	e.path, e.sum = path, sum
+	if e.dir == Up {
+		e.timer = time.AfterFunc(TTL, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.files[ref] == e && !e.taken {
+				s.removeLocked(ref, e)
+			}
+			s.sweep()
+		})
+	}
+	return nil
 }
 
-// release ends e's download: its reader has closed, so its file is
-// removed, and its entry if still there.
-func (s *Store) release(ref string, e *entry) {
+// fail ends an operation under way: its file is deleted and its entry
+// removed.
+func (s *Store) fail(ref string, e *entry, o *op, path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e.reading = false
+	delete(s.ops, o)
+	if path != "" {
+		s.deleteLocked(path)
+	}
 	s.removeLocked(ref, e)
 }
 
@@ -202,27 +303,40 @@ type deadliner interface {
 // Receive takes an upload of exactly size bytes whose SHA-256 is sum,
 // from user, read from r; each read must bring bytes within Stall (when
 // r can set a deadline). It answers the file's reference; on any
-// failure the bytes are thrown away and no reference is given.
+// failure, Clear included, the bytes are thrown away and no reference is
+// given.
 func (s *Store) Receive(user string, size int64, sum [32]byte, r io.Reader) (string, error) {
-	ref, e, err := s.reserve(Up, user, size)
+	ref, e, o, err := s.reserve(Up, user, size)
 	if err != nil {
 		return "", err
 	}
 	path := filepath.Join(s.dir, ref+".up")
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		s.drop(ref)
+		s.fail(ref, e, o, "")
 		return "", err
 	}
 	h := sha256.New()
 	d, _ := r.(deadliner)
+	o.mu.Lock()
+	o.d = d
+	o.mu.Unlock()
 	buf := make([]byte, 64<<10)
 	var n int64
 	var rerr error
 	for n < size {
+		// The deadline is set under o's lock, so a Clear's past deadline
+		// is never replaced by a later one.
+		o.mu.Lock()
+		if o.ended {
+			o.mu.Unlock()
+			rerr = ErrCleared
+			break
+		}
 		if d != nil {
 			_ = d.SetReadDeadline(s.now().Add(Stall))
 		}
+		o.mu.Unlock()
 		k, err := r.Read(buf[:min(int64(len(buf)), size-n)])
 		if k > 0 {
 			if _, werr := f.Write(buf[:k]); werr != nil {
@@ -237,32 +351,35 @@ func (s *Store) Receive(user string, size int64, sum [32]byte, r io.Reader) (str
 			break
 		}
 	}
-	if d != nil {
+	o.mu.Lock()
+	if d != nil && !o.ended {
 		_ = d.SetReadDeadline(time.Time{})
 	}
+	ended := o.ended
+	o.mu.Unlock()
 	cerr := f.Close()
 	var got [32]byte
 	copy(got[:], h.Sum(nil))
 	switch {
+	case ended:
+		s.fail(ref, e, o, path)
+		return "", ErrCleared
 	case rerr != nil && n < size:
-		_ = os.Remove(path)
-		s.drop(ref)
+		s.fail(ref, e, o, path)
 		if errors.Is(rerr, os.ErrDeadlineExceeded) {
 			return "", ErrStalled
 		}
 		return "", ErrMismatch
 	case cerr != nil:
-		_ = os.Remove(path)
-		s.drop(ref)
+		s.fail(ref, e, o, path)
 		return "", cerr
 	case got != sum:
-		_ = os.Remove(path)
-		s.drop(ref)
+		s.fail(ref, e, o, path)
 		return "", ErrMismatch
 	}
-	s.mu.Lock()
-	e.path, e.sum = path, sum
-	s.mu.Unlock()
+	if err := s.publish(ref, e, o, path, sum); err != nil {
+		return "", err
+	}
 	return ref, nil
 }
 
@@ -280,47 +397,110 @@ type Taken struct {
 // or stopped, or the pairing was lost) unless it was moved away.
 func (t *Taken) Release() { t.s.drop(t.ref) }
 
+func (s *Store) drop(ref string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.files[ref]; e != nil {
+		s.removeLocked(ref, e)
+	}
+}
+
+// usable is ref's entry if it is whole, of this generation, of dir and
+// for user. The caller holds mu.
+func (s *Store) usable(ref, user string, dir Direction) *entry {
+	e := s.files[ref]
+	if e == nil || e.dir != dir || e.user != user || e.path == "" || e.gen != s.gen {
+		return nil
+	}
+	return e
+}
+
 // Take hands an upload to a request, once, for the user that made it.
 // From then on it lives until Release, however long the member takes.
 func (s *Store) Take(ref, user string) (*Taken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweep()
-	e := s.files[ref]
-	if e == nil || e.dir != Up || e.user != user || e.taken || e.path == "" {
+	e := s.usable(ref, user, Up)
+	if e == nil || e.taken {
 		return nil, ErrUnknownRef
 	}
 	e.taken = true
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
 	return &Taken{s: s, ref: ref, Path: e.path, Size: e.size, Sum: e.sum}, nil
+}
+
+// Discard deletes an upload of user's not yet taken (a request refused
+// before it took its bundle); any other reference is left alone.
+func (s *Store) Discard(ref, user string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.usable(ref, user, Up); e != nil && !e.taken {
+		s.removeLocked(ref, e)
+	}
 }
 
 // OfferFile copies a file the service read on a handle it checked (a
 // fetch's bundle in the run's work\out: runfolders.Run.OpenOutput) into
 // a new file of the store's own, for user to download, and answers its
 // reference. Exactly size bytes are copied, and nothing may follow them;
-// otherwise nothing is kept (ErrMismatch). The caller closes f and
-// removes the source.
-func (s *Store) OfferFile(user string, f io.Reader, size int64) (string, error) {
-	ref, e, err := s.reserve(Down, user, size)
+// otherwise nothing is kept (ErrMismatch). It stops with ctx, and with
+// Clear. The file lives until Forget or Clear. The caller closes f.
+func (s *Store) OfferFile(ctx context.Context, user string, f io.Reader, size int64) (string, error) {
+	ref, e, o, err := s.reserve(Down, user, size)
 	if err != nil {
 		return "", err
 	}
 	path := filepath.Join(s.dir, ref+".down")
 	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		s.drop(ref)
+		s.fail(ref, e, o, "")
 		return "", err
 	}
 	h := sha256.New()
-	n, cerr := io.Copy(io.MultiWriter(out, h), io.LimitReader(f, size))
-	var one [1]byte
-	extra, _ := io.ReadFull(f, one[:])
+	buf := make([]byte, 64<<10)
+	var n int64
+	var cerr error
+	lr := io.LimitReader(f, size)
+	for {
+		if err := ctx.Err(); err != nil {
+			cerr = err
+			break
+		}
+		if o.isEnded() {
+			cerr = ErrCleared
+			break
+		}
+		k, err := lr.Read(buf)
+		if k > 0 {
+			if _, werr := out.Write(buf[:k]); werr != nil {
+				cerr = werr
+				break
+			}
+			h.Write(buf[:k])
+			n += int64(k)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			cerr = err
+			break
+		}
+	}
+	extra := 0
+	if cerr == nil {
+		var one [1]byte
+		extra, _ = io.ReadFull(f, one[:])
+	}
 	if werr := out.Close(); cerr == nil {
 		cerr = werr
 	}
 	if cerr != nil || n != size || extra != 0 {
-		_ = os.Remove(path)
-		s.drop(ref)
+		s.fail(ref, e, o, path)
 		if cerr != nil {
 			return "", cerr
 		}
@@ -328,23 +508,10 @@ func (s *Store) OfferFile(user string, f io.Reader, size int64) (string, error) 
 	}
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
-	s.mu.Lock()
-	e.path, e.sum = path, sum
-	s.mu.Unlock()
-	return ref, nil
-}
-
-func hashFile(path string) ([32]byte, int64, error) {
-	var sum [32]byte
-	f, err := os.Open(path)
-	if err != nil {
-		return sum, 0, err
+	if err := s.publish(ref, e, o, path, sum); err != nil {
+		return "", err
 	}
-	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	copy(sum[:], h.Sum(nil))
-	return sum, n, err
+	return ref, nil
 }
 
 // Download is a file handed to the stub: its size and SHA-256, for the
@@ -355,53 +522,82 @@ type Download struct {
 	io.ReadCloser
 }
 
-// Send hands a download over, once, for the user it was offered to; the
-// file is deleted when the returned reader is closed.
+// Send hands a fetched bundle over to the user it was offered to, as
+// often as asked until it is forgotten; a forgotten or cleared file goes
+// when its last reader closes, and Clear ends the readers under way.
 func (s *Store) Send(ref, user string) (*Download, error) {
 	s.mu.Lock()
 	s.sweep()
-	e := s.files[ref]
-	if e == nil || e.dir != Down || e.user != user || e.taken || e.path == "" {
+	e := s.usable(ref, user, Down)
+	if e == nil {
 		s.mu.Unlock()
 		return nil, ErrUnknownRef
 	}
-	e.taken, e.reading = true, true
-	s.mu.Unlock()
 	f, err := os.Open(e.path)
 	if err != nil {
-		s.release(ref, e)
+		s.mu.Unlock()
 		return nil, err
 	}
-	return &Download{Size: e.size, Sum: e.sum, ReadCloser: &dropOnClose{f: f, drop: func() { s.release(ref, e) }}}, nil
+	e.readers++
+	o := &op{f: f}
+	s.ops[o] = struct{}{}
+	s.mu.Unlock()
+	return &Download{Size: e.size, Sum: e.sum, ReadCloser: &reader{s: s, e: e, o: o}}, nil
 }
 
-type dropOnClose struct {
-	f    *os.File
-	drop func()
+// reader is one download of a fetched bundle.
+type reader struct {
+	s    *Store
+	e    *entry
+	o    *op
 	once sync.Once
 }
 
-func (d *dropOnClose) Read(p []byte) (int, error) { return d.f.Read(p) }
-func (d *dropOnClose) Close() error {
-	err := d.f.Close()
-	d.once.Do(d.drop)
+func (r *reader) Read(p []byte) (int, error) {
+	if r.o.isEnded() {
+		return 0, ErrCleared
+	}
+	return r.o.f.Read(p)
+}
+
+func (r *reader) Close() error {
+	err := r.o.f.Close()
+	r.once.Do(func() {
+		s := r.s
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.ops, r.o)
+		r.e.readers--
+		if r.e.gone && r.e.readers == 0 && r.e.path != "" {
+			s.deleteLocked(r.e.path)
+		}
+	})
+	if r.o.isEnded() {
+		return nil
+	}
 	return err
 }
 
 // Forget deletes ref's file whatever its state (a refused request, a
-// denial, a stop, a lost pairing, a kept answer that expired). A
-// download that has begun keeps it until its reader closes; no new one
-// starts.
+// denial, a stop, a kept answer that expired). A download that has begun
+// keeps it until its reader closes; no new one starts.
 func (s *Store) Forget(ref string) { s.drop(ref) }
 
-// Clear deletes every file (the pairing is lost, or the service stops);
-// one being downloaded goes when its reader closes.
+// Clear is the pairing's end: the generation is raised, the uploads and
+// downloads under way are ended, and every file is deleted (one being
+// read goes when its reader closes). Nothing of an earlier generation is
+// handed out after it.
 func (s *Store) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.gen++
+	for o := range s.ops {
+		o.end()
+	}
 	for ref, e := range s.files {
 		s.removeLocked(ref, e)
 	}
+	s.sweep()
 }
 
 // SumHex and ParseSum are the header's form of a SHA-256.

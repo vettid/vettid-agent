@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/filexfer"
+	"github.com/vettid/vettid-agent/internal/gittransfer"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/runslots"
@@ -234,7 +235,7 @@ func TestGitKeptAnswerCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := []byte("fetched")
-	ref, err := store.OfferFile(testMemberSID, bytes.NewReader(b), int64(len(b)))
+	ref, err := store.OfferFile(context.Background(), testMemberSID, bytes.NewReader(b), int64(len(b)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,10 +250,55 @@ func TestGitKeptAnswerCopy(t *testing.T) {
 		t.Fatalf("forgetting the copy removed the file: %v", err)
 	}
 	d.Close()
-	ref2, _ := store.OfferFile(testMemberSID, bytes.NewReader(b), int64(len(b)))
+	ref2, _ := store.OfferFile(context.Background(), testMemberSID, bytes.NewReader(b), int64(len(b)))
 	kept2 := &gitKeptAnswer{a: mcp.GitAnswer{BundleRef: ref2}, store: store}
 	kept2.forget()
 	if _, err := store.Send(ref2, testMemberSID); err == nil {
 		t.Error("forgetting the kept answer left the file")
+	}
+}
+
+// The link closes (a lost pairing among others) between two commands
+// of a transfer: the command under way is the last; no further one
+// starts, the slot is freed and nothing stays kept.
+func TestGitToolLinkClosesBetweenCommands(t *testing.T) {
+	x := newGitTool(t)
+	x.a.answer = gitValueAnswer(x.a, "fetch")
+	// ls-remote's answer names the branch, so the fetch goes on to its
+	// next command (init).
+	x.s.stdout = strings.Repeat("a", 40) + "\trefs/heads/main\n"
+	orig := gitStarter
+	t.Cleanup(func() { gitStarter = orig })
+	starts := 0
+	gitStarter = func(g *gitLease) gittransfer.Starter {
+		return func(ctx context.Context, c gittransfer.Command) (gittransfer.Process, error) {
+			p, err := g.Start(ctx, c)
+			if starts++; starts == 1 {
+				x.tr.Close()
+			}
+			return p, err
+		}
+	}
+	c := gitPushCall("")
+	c.Op, c.BundleRef = "fetch", ""
+	o, err := x.gits.Transfer(x.ctx, c)
+	if o != nil && o.Answer != nil && o.Answer.OK {
+		t.Fatalf("a transfer ended by the link's close answered ok: %+v", o.Answer)
+	}
+	t.Logf("the call's answer: %+v, %v", o, err)
+	// The call ends with the link; the transfer ends in the background.
+	for end := time.Now().Add(10 * time.Second); !x.slotsFree(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the slot was not freed")
+		}
+	}
+	if starts != 1 || len(x.s.specs) != 1 {
+		t.Fatalf("%d commands tried, %d started; want only the one under way at the close", starts, len(x.s.specs))
+	}
+	if x.tr.Kept() != 0 {
+		t.Fatalf("kept %d", x.tr.Kept())
+	}
+	if !zeroed(x.a.value) {
+		t.Error("the value was not wiped")
 	}
 }

@@ -99,46 +99,62 @@ func (b bufConn) SetReadDeadline(t time.Time) error { return b.c.SetReadDeadline
 // Serve answers one file request from user on c: an upload is kept and
 // its reference answered; a download is sent and deleted. The request
 // line must come within Stall.
+// writeDeadliner is c's write deadline, if it can set one.
+func writeDeadliner(c any) interface{ SetWriteDeadline(time.Time) error } {
+	wd, _ := c.(interface{ SetWriteDeadline(time.Time) error })
+	return wd
+}
+
+// answer writes an answer line to c within Stall, when c can bound its
+// writes: no write to the channel waits for ever on a stub that stopped
+// reading.
+func (s *Store) answer(c conn, a Answer) error {
+	if wd := writeDeadliner(c); wd != nil {
+		_ = wd.SetWriteDeadline(s.now().Add(Stall))
+	}
+	return writeLine(c, a)
+}
+
 func (s *Store) Serve(c conn, user string) error {
 	r := bufio.NewReaderSize(c, maxLine)
 	_ = c.SetReadDeadline(s.now().Add(Stall))
 	line, err := readLine(r)
 	_ = c.SetReadDeadline(time.Time{})
 	if err != nil {
-		return writeLine(c, Answer{Error: ErrBadRequest.Error()})
+		return s.answer(c, Answer{Error: ErrBadRequest.Error()})
 	}
 	var req Request
 	if err := strictJSON(line, &req); err != nil {
-		return writeLine(c, Answer{Error: ErrBadRequest.Error()})
+		return s.answer(c, Answer{Error: ErrBadRequest.Error()})
 	}
 	if req.Kind != KindBundle {
-		return writeLine(c, Answer{Error: ErrUnknownKind.Error()})
+		return s.answer(c, Answer{Error: ErrUnknownKind.Error()})
 	}
 	switch req.Dir {
 	case "up":
 		sum, ok := ParseSum(req.SHA256)
 		if !ok || req.Ref != "" || req.Length <= 0 {
-			return writeLine(c, Answer{Error: ErrBadRequest.Error()})
+			return s.answer(c, Answer{Error: ErrBadRequest.Error()})
 		}
 		ref, err := s.Receive(user, req.Length, sum, bufConn{r: r, c: c})
 		if err != nil {
-			return writeLine(c, Answer{Error: code(err)})
+			return s.answer(c, Answer{Error: code(err)})
 		}
-		return writeLine(c, Answer{Ref: ref})
+		return s.answer(c, Answer{Ref: ref})
 	case "down":
 		if req.Ref == "" || req.Length != 0 || req.SHA256 != "" {
-			return writeLine(c, Answer{Error: ErrBadRequest.Error()})
+			return s.answer(c, Answer{Error: ErrBadRequest.Error()})
 		}
 		d, err := s.Send(req.Ref, user)
 		if err != nil {
-			return writeLine(c, Answer{Error: code(err)})
+			return s.answer(c, Answer{Error: code(err)})
 		}
 		defer d.Close()
-		if err := writeLine(c, Answer{Length: d.Size, SHA256: SumHex(d.Sum)}); err != nil {
+		if err := s.answer(c, Answer{Length: d.Size, SHA256: SumHex(d.Sum)}); err != nil {
 			return err
 		}
 		// A client that stops reading ends the download within Stall.
-		wd, _ := c.(interface{ SetWriteDeadline(time.Time) error })
+		wd := writeDeadliner(c)
 		buf := make([]byte, 64<<10)
 		for left := d.Size; left > 0; {
 			k, err := d.Read(buf[:min(int64(len(buf)), left)])
@@ -157,12 +173,12 @@ func (s *Store) Serve(c conn, user string) error {
 		}
 		return nil
 	}
-	return writeLine(c, Answer{Error: ErrBadRequest.Error()})
+	return s.answer(c, Answer{Error: ErrBadRequest.Error()})
 }
 
 // code is err's code on the wire: one of the store's, or io_error.
 func code(err error) string {
-	for _, e := range []error{ErrTooLarge, ErrTooMany, ErrNoRoom, ErrMismatch, ErrUnknownRef, ErrStalled, ErrUnknownKind, ErrBadRequest} {
+	for _, e := range []error{ErrTooLarge, ErrTooMany, ErrNoRoom, ErrMismatch, ErrUnknownRef, ErrStalled, ErrUnknownKind, ErrBadRequest, ErrCleared} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}

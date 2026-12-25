@@ -81,7 +81,7 @@ func (g toolGits) Transfer(ctx context.Context, c mcp.GitCall) (*mcp.GitOutcome,
 		}
 		return nil, t.refusal(o.Err)
 	}
-	job := &gitKeptJob{j: &gitJob{g: lease, c: c, bundle: bundle, store: t.files, user: caller}}
+	job := &gitKeptJob{j: &gitJob{g: lease, c: c, bundle: bundle, store: t.files, user: caller}, link: t.linkContext()}
 	r := &referred{t: t, job: job, caller: caller}
 	out, err := t.reqs.Run(ctx, request.RunRequest{ItemID: c.ItemID, FieldID: c.FieldID, Program: lease.rr.path, SHA256: lease.rr.sha,
 		Argv: []string{lease.rr.path}, How: request.HowEnv, Git: &request.RunGit{Op: c.Op, URL: c.URL, Branch: c.Branch}, Late: r.late})
@@ -145,8 +145,13 @@ func gitOutcome(p *mcp.RunPending, a keptAnswer, err error) (*mcp.GitOutcome, er
 	return &mcp.GitOutcome{Answer: &c}, nil
 }
 
-// gitKeptJob is a transfer as a kept entry (keptJob).
-type gitKeptJob struct{ j *gitJob }
+// gitKeptJob is a transfer as a kept entry (keptJob). link is cancelled
+// when the link closes (a lost pairing among others): the transfer then
+// ends, its command ended and no further one started.
+type gitKeptJob struct {
+	j    *gitJob
+	link context.Context
+}
 
 func (k *gitKeptJob) kind() keptKind { return keptGitTransfer }
 
@@ -155,6 +160,13 @@ func (k *gitKeptJob) texts() keptTexts {
 }
 
 func (k *gitKeptJob) begin(ctx context.Context, res *request.Result) (keptAnswer, error) {
+	if k.link != nil {
+		c, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(k.link, cancel)
+		defer stop()
+		ctx = c
+	}
 	a, err := k.j.transferWith(ctx, res)
 	if err != nil {
 		return nil, err

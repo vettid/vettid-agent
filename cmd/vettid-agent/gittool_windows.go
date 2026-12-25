@@ -199,7 +199,7 @@ func (j *gitJob) offer() (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	return j.store.OfferFile(j.user, f, size)
+	return j.store.OfferFile(context.Background(), j.user, f, size)
 }
 
 // gitStarter is a lease's Start as the transfer's starter; a variable

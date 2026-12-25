@@ -299,7 +299,7 @@ func TestStubFetchDownload(t *testing.T) {
 	h := newStubHarness(t)
 	tip := strings.Repeat("cd", 20)
 	body := []byte("a fetched bundle")
-	ref, err := h.store.OfferFile(stubUser, bytes.NewReader(body), int64(len(body)))
+	ref, err := h.store.OfferFile(context.Background(), stubUser, bytes.NewReader(body), int64(len(body)))
 	if err != nil {
 		t.Fatal(err)
 	}
