@@ -334,7 +334,7 @@ func TestGitWholePushAndFetch(t *testing.T) {
 	c.BundleRef = w.upload(t, w.bundle)
 	o, err := w.gits.Transfer(w.ctx, c)
 	if err != nil || o == nil || o.Answer == nil || !o.Answer.OK || o.Answer.Pushed != w.id {
-		t.Fatalf("push: %s %v; commands %v", answerOf(o), err, w.rg.verbs())
+		t.Fatalf("push: %s %v; commands %v", gitOutcomeText(o), err, w.rg.verbs())
 	}
 	if got := gitIn(t, w.rg.git, w.srv.repo, "rev-parse", "main"); got != w.id {
 		t.Fatalf("the server's main is %s, want the agent's %s", got, w.id)
@@ -360,7 +360,7 @@ func TestGitWholePushAndFetch(t *testing.T) {
 	w.a.answer = w.answer("fetch")
 	o, err = w.gits.Transfer(w.ctx, w.call("fetch"))
 	if err != nil || o == nil || o.Answer == nil || !o.Answer.OK || o.Answer.BundleRef == "" || o.Answer.Tip != w.id {
-		t.Fatalf("fetch: %s %v; commands %v", answerOf(o), err, w.rg.verbs()[n:])
+		t.Fatalf("fetch: %s %v; commands %v", gitOutcomeText(o), err, w.rg.verbs()[n:])
 	}
 	all := w.rg.secretCmds()
 	t.Logf("fetch: commands %v; with the secret %v", w.rg.verbs()[n:], all[len(pushSecret):])
@@ -410,7 +410,7 @@ func TestGitWholeFetchFailures(t *testing.T) {
 			w.a.answer = w.answer("fetch")
 			o, err := w.gits.Transfer(w.ctx, w.call("fetch"))
 			if err != nil || o == nil || o.Answer == nil || o.Answer.OK || o.Answer.Error != tc.code || o.Answer.Tip != w.id || o.Answer.BundleRef != "" {
-				t.Fatalf("%s %v", answerOf(o), err)
+				t.Fatalf("%s %v", gitOutcomeText(o), err)
 			}
 			if tc.code == "bundle_missing" && !strings.Contains(o.Answer.Reason, "nothing was changed there") {
 				t.Errorf("the reason: %q", o.Answer.Reason)
@@ -452,8 +452,8 @@ func TestGitWholePushUnconfirmed(t *testing.T) {
 	}
 }
 
-// answerOf prints an outcome's answer, for a failure's message.
-func answerOf(o *mcp.GitOutcome) string {
+// gitOutcomeText prints an outcome's answer, for a failure's message.
+func gitOutcomeText(o *mcp.GitOutcome) string {
 	if o == nil || o.Answer == nil {
 		return fmt.Sprintf("%+v", o)
 	}
