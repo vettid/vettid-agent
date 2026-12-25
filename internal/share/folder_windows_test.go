@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -1530,5 +1531,56 @@ func TestLinkedCountedOnce(t *testing.T) {
 	}
 	if res.Linked != 2 || len(res.LinkedPaths) != 2 || res.LinkedPaths[0] == res.LinkedPaths[1] {
 		t.Errorf("linked %d, paths %q; want x and y, once each", res.Linked, res.LinkedPaths)
+	}
+}
+
+// Hold with a revert that fails: an error naming it, the folder's handle
+// closed (it can be renamed), and with an open that fails too, both
+// errors kept.
+func TestHoldRevertFailure(t *testing.T) {
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	saved := revertToSelf
+	t.Cleanup(func() { revertToSelf = saved })
+	revertToSelf = func() error {
+		if err := saved(); err != nil {
+			return err
+		}
+		return windows.ERROR_ACCESS_DENIED
+	}
+	if f, err := Hold(dir, nil); err == nil || !strings.Contains(err.Error(), "could not stop using") {
+		if f != nil {
+			f.Close()
+		}
+		t.Fatalf("Hold: %v, want the failed revert", err)
+	}
+	if err := os.Rename(dir, dir+"-moved"); err != nil {
+		t.Errorf("the folder's handle was kept: %v", err)
+	}
+	_, err := Hold(filepath.Join(filepath.Dir(dir), "missing"), nil)
+	if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || !strings.Contains(err.Error(), "could not stop using") {
+		t.Errorf("Hold of a missing folder: %v, want both errors", err)
+	}
+}
+
+// A thread whose revert fails is never the caller's: after it, the
+// calling thread holds no impersonation token.
+func TestRevertFailureNotOnCallersThread(t *testing.T) {
+	saved := revertToSelf
+	t.Cleanup(func() { revertToSelf = saved })
+	revertToSelf = func() error { return windows.ERROR_ACCESS_DENIED } // left impersonating
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := withPrivileges(func(windows.Token) error { return nil }); err == nil {
+		t.Fatal("no error for the failed revert")
+	}
+	var tok windows.Token
+	err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok)
+	if err == nil {
+		tok.Close()
+		t.Fatal("the calling thread is impersonating")
+	}
+	if !errors.Is(err, windows.ERROR_NO_TOKEN) {
+		t.Errorf("OpenThreadToken: %v", err)
 	}
 }
