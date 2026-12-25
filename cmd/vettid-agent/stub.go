@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/leash/request"
@@ -301,6 +302,7 @@ func pump(ctx context.Context, conn io.ReadWriteCloser, in io.Reader, out, stder
 	defer cancel()
 	defer conn.Close()
 	g := newGitStub(git.dialFile, git.dir, conn, out)
+	g.tidy(time.Now())
 	inDone := make(chan struct{})
 	outDone := make(chan error, 1)
 	go func() {

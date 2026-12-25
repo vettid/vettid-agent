@@ -406,3 +406,104 @@ func TestStubBundleNotSent(t *testing.T) {
 		h.toSvc.none(t, 20*time.Millisecond)
 	}
 }
+
+// TestStubBundleFileChecks: the push's bundle must be the file itself,
+// with one name, at an absolute path; each refusal is bad_bundle with
+// its reason, and nothing is uploaded.
+func TestStubBundleFileChecks(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "b.bundle")
+	if err := os.WriteFile(good, []byte("a bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ name, path, why string }{
+		{"relative", "b.bundle", "not absolute"},
+		{"a folder", dir, ""}, // refused at the open on Windows, by its type elsewhere
+	}
+	hard := filepath.Join(dir, "hard.bundle")
+	other := filepath.Join(dir, "other.bundle")
+	os.WriteFile(other, []byte("a bundle"), 0o600)
+	if err := os.Link(other, hard); err == nil {
+		cases = append(cases, struct{ name, path, why string }{"a hard link", hard, "more than one name"})
+	} else {
+		t.Logf("no hard link: %v", err)
+	}
+	link := filepath.Join(dir, "link.bundle")
+	if err := os.Symlink(good, link); err == nil {
+		cases = append(cases, struct{ name, path, why string }{"a symbolic link", link, "a link"})
+	} else {
+		t.Logf("no symbolic link: %v", err)
+	}
+	cases = append(cases, platformBundleCases(dir)...)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newStubHarness(t)
+			ref, code, why := h.g.upload(context.Background(), tc.path)
+			if ref != "" || code != "bad_bundle" || !strings.Contains(why, tc.why) {
+				t.Fatalf("%q: %q %q %q, want bad_bundle with %q", tc.path, ref, code, why, tc.why)
+			}
+		})
+	}
+	h := newStubHarness(t)
+	if ref, code, why := h.g.upload(context.Background(), good); ref == "" {
+		t.Fatalf("the file itself: %q %q", code, why)
+	}
+}
+
+// TestStubRefForm: a reference is 32 lowercase hex digits; an answer
+// naming any other is bundle_missing, with no file made.
+func TestStubRefForm(t *testing.T) {
+	for _, ref := range []string{strings.Repeat("a", 32), "0123456789abcdef0123456789abcdef"} {
+		if !isRef(ref) {
+			t.Errorf("%q refused", ref)
+		}
+	}
+	for _, ref := range []string{"", strings.Repeat("a", 31), strings.Repeat("A", 32), strings.Repeat("g", 32), "../../../../../../../../../../x/y", strings.Repeat("a", 33)} {
+		if isRef(ref) {
+			t.Errorf("%q taken", ref)
+		}
+	}
+	h := newStubHarness(t)
+	a := h.g.download(context.Background(), mcp.GitAnswer{Op: "fetch", OK: true, Tip: strings.Repeat("ab", 20), BundleRef: strings.Repeat("A", 32)})
+	if a.OK || a.Error != "bundle_missing" || a.Bundle != "" {
+		t.Fatalf("%+v", a)
+	}
+	if ents, _ := os.ReadDir(h.g.dir); len(ents) != 0 {
+		t.Fatalf("files made: %v", ents)
+	}
+}
+
+// TestStubTidy: at a stub's start, fetched bundles older than a day and
+// part files not written for partUnused are removed; newer ones, and
+// files not named as the stub names them, are left.
+func TestStubTidy(t *testing.T) {
+	dir := t.TempDir()
+	g := newGitStub(nil, dir, io.Discard, io.Discard)
+	now := time.Now()
+	ref := func(c string) string { return strings.Repeat(c, 32) }
+	files := map[string]time.Duration{ // name: age
+		ref("a") + ".bundle":      25 * time.Hour,
+		ref("b") + ".bundle":      23 * time.Hour,
+		ref("c") + ".bundle.part": partUnused + time.Minute,
+		ref("d") + ".bundle.part": partUnused - time.Minute,
+		"notes.txt":               48 * time.Hour,
+		ref("E") + ".bundle":      48 * time.Hour,
+	}
+	for name, age := range files {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, now.Add(-age), now.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.tidy(now)
+	gone := map[string]bool{ref("a") + ".bundle": true, ref("c") + ".bundle.part": true}
+	for name := range files {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		if gone[name] != os.IsNotExist(err) {
+			t.Errorf("%s: removed %v, want %v", name, os.IsNotExist(err), gone[name])
+		}
+	}
+}

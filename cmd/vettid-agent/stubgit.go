@@ -22,7 +22,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/filexfer"
 	"github.com/vettid/vettid-agent/internal/mcp"
@@ -412,8 +414,12 @@ func (g *gitStub) startUpload(ctx context.Context, c classified) {
 // too many files, the channel), before the vault is asked (chosen; not
 // in the spec).
 func (g *gitStub) upload(ctx context.Context, path string) (ref, code, why string) {
-	f, err := os.Open(path)
-	if err != nil {
+	f, err := openBundle(path)
+	var form errBundleForm
+	switch {
+	case errors.As(err, &form):
+		return "", "bad_bundle", string(form)
+	case err != nil:
 		return "", "bad_bundle", "the bundle can't be opened"
 	}
 	defer f.Close()
@@ -455,6 +461,67 @@ func (g *gitStub) upload(ctx context.Context, path string) (ref, code, why strin
 		return "", codeNotSent, "the connector service did not take the bundle (" + re.Code + "): nothing was asked or sent"
 	}
 	return "", codeNotSent, "the bundle could not be handed to the connector service: nothing was asked or sent"
+}
+
+// errBundleForm is why a bundle's path or file is refused, in words for
+// the agent.
+type errBundleForm string
+
+func (e errBundleForm) Error() string { return string(e) }
+
+// isRef reports whether ref is a store reference: 32 lowercase hex
+// digits.
+func isRef(ref string) bool {
+	if len(ref) != 32 {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		if c := ref[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// Fetched bundles the stub keeps: a bundle is the agent's for a day
+// (bundleKept), then removed at a stub's start; a part file not written
+// for partUnused is a download no longer under way (a download writes
+// within the store's stall limit), removed then too (chosen; not in the
+// spec).
+var (
+	bundleKept = 24 * time.Hour
+	partUnused = 10 * filexfer.Stall
+)
+
+// tidy removes, from g.dir, fetched bundles older than bundleKept and
+// part files not written for partUnused. Only regular files named as
+// the stub names them (<ref>.bundle, <ref>.bundle.part) are touched;
+// what can't be removed (a file another stub is writing) is left.
+func (g *gitStub) tidy(now time.Time) {
+	if g.dir == "" {
+		return
+	}
+	ents, err := os.ReadDir(g.dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		name := e.Name()
+		var age time.Duration
+		switch {
+		case strings.HasSuffix(name, ".bundle.part") && isRef(strings.TrimSuffix(name, ".bundle.part")):
+			age = partUnused
+		case strings.HasSuffix(name, ".bundle") && isRef(strings.TrimSuffix(name, ".bundle")):
+			age = bundleKept
+		default:
+			continue
+		}
+		fi, err := e.Info() // not following a link
+		if err != nil || !fi.Mode().IsRegular() || now.Sub(fi.ModTime()) < age {
+			continue
+		}
+		_ = os.Remove(filepath.Join(g.dir, name))
+	}
 }
 
 // fromService takes the service's lines to the client until conn ends.
@@ -519,7 +586,7 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 		a.Reason = "the server was reached and nothing was changed there; tip is the branch's tip, but the bundle could not be handed over (" + why + "): fetch again"
 		return a
 	}
-	if len(ref) != 32 {
+	if !isRef(ref) {
 		return missing("the reference is not in its form")
 	}
 	if err := os.MkdirAll(g.dir, 0o700); err != nil {
