@@ -294,14 +294,20 @@ func (t *toolRuns) startKeptJob(ctx context.Context, id string, r *referred, res
 // answer holds something the caller collects later is not dropped: it
 // expires as a kept answer does.
 func (t *toolRuns) callAnswerJob(id string, r *referred) (*mcp.RunPending, keptAnswer, error) {
-	r.mu.Lock()
-	done := r.done
-	if !done {
-		r.unseen = true
-	}
-	p, a, err := r.jobOutcomeLocked(id)
-	holds := done && r.other != nil && r.other.holds()
-	r.mu.Unlock()
+	// The job's texts, copy and holds run under r's lock: the unlock is
+	// deferred, so a panic in one of them cannot leave it held (Close
+	// would wait on it for ever).
+	done, holds, p, a, err := func() (done, holds bool, p *mcp.RunPending, a keptAnswer, err error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		done = r.done
+		if !done {
+			r.unseen = true
+		}
+		p, a, err = r.jobOutcomeLocked(id)
+		holds = done && r.other != nil && r.other.holds()
+		return
+	}()
 	if done && !holds {
 		t.drop(id, r)
 	}
@@ -398,15 +404,20 @@ type keptTexts struct {
 // keptAnswer is a job's answer.
 type keptAnswer interface {
 	// copy is a copy for one reader, made under the entry's lock: what
-	// forget does to the kept answer never reaches it.
+	// forget does to the kept answer never reaches it, and the copy holds
+	// nothing itself (forgetting it is not needed, and does nothing).
 	copy() keptAnswer
 	// holds says whether it names something the caller collects later
 	// (a fetched bundle): answered within its call, the entry then stays
 	// kept until it expires, so that it lives as long as a kept answer.
 	holds() bool
 	// forget zeroes it and drops what it names. The keeper calls it once,
-	// outside every lock, and contains a panic in it. Something a reader
-	// is collecting is deleted only once that reader lets go.
+	// outside every lock, and contains a panic in it. It may run after
+	// the link's Close has returned (an expiry already cleaning up, or
+	// begin still running at Close), also once a new pairing has started:
+	// what it drops must be its own, never the next pairing's. No new
+	// collection starts after it; something a reader is collecting is
+	// deleted only once that reader lets go.
 	forget()
 }
 
@@ -517,7 +528,7 @@ func (r *referred) release() {
 }
 
 // releaseNow gives the reserved slot back (a job's reservation, by
-// giveBack): the caller has ended it.
+// release, as not started): the caller has ended it.
 func (r *referred) releaseNow() {
 	if r.job != nil {
 		r.releaseJob(false)
@@ -740,9 +751,6 @@ func (r *referred) startJob(ctx context.Context, res *request.Result) (o keptAns
 	defer func() {
 		if p := recover(); p != nil {
 			r.t.log.Error("a kept request panicked and was stopped", "kind", r.kind(), "panic", fmt.Sprintf("%T", p))
-			if o != nil {
-				r.forgetAnswer(o)
-			}
 			o, err = nil, &request.Error{Code: runs.CodeRunFailed, Text: r.job.texts().interrupted}
 		}
 	}()
