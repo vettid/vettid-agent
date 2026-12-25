@@ -1491,3 +1491,44 @@ func TestFolderCloseTwice(t *testing.T) {
 		t.Errorf("a handle opened between the closes no longer works: %v", err)
 	}
 }
+
+// A file of the member's with two names inside the folder, in a folder
+// listed again (a name gone between its listing and its open): each
+// name is counted and named once.
+func TestLinkedCountedOnce(t *testing.T) {
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	x := filepath.Join(dir, "x")
+	if err := os.WriteFile(x, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(x, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, a.Member, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(x, filepath.Join(dir, "y")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "z"), []byte("z"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gone := false
+	t.Cleanup(func() { walkHook = nil })
+	walkHook = func(rel string) {
+		if rel == "z" && !gone {
+			gone = os.Remove(filepath.Join(dir, "z")) == nil
+		}
+	}
+	f := hold(t, dir)
+	res, err := f.Apply(a, false)
+	walkHook = nil
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !gone {
+		t.Fatal("z was not removed mid-walk, so the folder was not listed again")
+	}
+	if res.Linked != 2 || len(res.LinkedPaths) != 2 || res.LinkedPaths[0] == res.LinkedPaths[1] {
+		t.Errorf("linked %d, paths %q; want x and y, once each", res.Linked, res.LinkedPaths)
+	}
+}

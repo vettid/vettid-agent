@@ -74,7 +74,7 @@ var walkHook func(rel string)
 func walk(h windows.Handle, top *windows.SECURITY_DESCRIPTOR, a Accounts, giveBack, readOnly bool, tok windows.Token, until time.Time) (WalkResult, error) {
 	var res WalkResult
 	budget := maxEntries
-	w := walker{a: a, giveBack: giveBack, readOnly: readOnly, tok: tok, budget: &budget, res: &res, until: until}
+	w := walker{a: a, giveBack: giveBack, readOnly: readOnly, tok: tok, budget: &budget, res: &res, until: until, linked: map[string]bool{}}
 	return res, w.under(h, top, "", 0)
 }
 
@@ -86,6 +86,10 @@ type walker struct {
 	budget   *int
 	res      *WalkResult
 	until    time.Time
+	// linked: the names of files with a second name counted already, so
+	// that one met again (its folder listed again) is counted and named
+	// once.
+	linked map[string]bool
 }
 
 // under walks what is in the folder held as h, whose list is sd.
@@ -221,9 +225,12 @@ func (w *walker) entry(c windows.Handle, parent *windows.SECURITY_DESCRIPTOR, pa
 		case !owner.Equals(w.a.Member):
 			return &LinkedError{Path: path, Owner: accountName(owner)}
 		}
-		w.res.Linked++
-		if len(w.res.LinkedPaths) < maxLinked {
-			w.res.LinkedPaths = append(w.res.LinkedPaths, path)
+		if !w.linked[path] {
+			w.linked[path] = true
+			w.res.Linked++
+			if len(w.res.LinkedPaths) < maxLinked {
+				w.res.LinkedPaths = append(w.res.LinkedPaths, path)
+			}
 		}
 	}
 	oldACL, _, err := old.DACL()

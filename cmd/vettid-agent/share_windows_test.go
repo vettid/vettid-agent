@@ -543,3 +543,65 @@ func TestShareCaseSensitiveFolders(t *testing.T) {
 		t.Errorf("after PROJ's removal: %+v", rs)
 	}
 }
+
+// A file of the member's with a second name (a hard link) is named in
+// every mode, each saying what it changed at the other name, and its
+// name, chosen by whoever made it, is shown escaped.
+func TestShareLinkedNamedEachMode(t *testing.T) {
+	th := shareHost(t)
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := tu.User.Sid.String()
+	th.h.ShareAccounts = func() (channel.SharePlan, error) {
+		return channel.SharePlan{Runners: testSharePlan.Runners, Member: me}, nil
+	}
+	dialHost(t, th)
+	dir := testFolder(t)
+	one := filepath.Join(dir, "a\u202etxt.exe")
+	if err := os.WriteFile(one, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The member's, as an elevated process would make it the
+	// Administrators group's.
+	if err := windows.SetNamedSecurityInfo(one, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(one, filepath.Join(t.TempDir(), "elsewhere.txt")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		desc          string
+		write, remove bool
+		want          string
+	}{
+		{"read-only", false, false, "runs can read them there too"},
+		{"write", true, false, "runs can change them there too"},
+		{"remove", false, true, "the run accounts' entries were taken off them there too"},
+	} {
+		var out, errOut bytes.Buffer
+		if rc := shareFolder("p", dir, c.write, c.remove, &out, &errOut); rc != 0 {
+			t.Fatalf("%s: %d %q %q", c.desc, rc, out.String(), errOut.String())
+		}
+		o := out.String()
+		if !strings.Contains(o, "Note: 1 files in") || !strings.Contains(o, c.want) || !strings.Contains(o, `a\u{202e}txt.exe`) || strings.Contains(o, "\u202e") {
+			t.Errorf("%s: %q", c.desc, o)
+		}
+	}
+}
+
+// What the command prints is escaped wherever it comes from: here a
+// refusal naming the folder asked for.
+func TestShareOutputEscaped(t *testing.T) {
+	th := shareHost(t)
+	dialHost(t, th)
+	var out, errOut bytes.Buffer
+	missing := filepath.Join(t.TempDir(), "gone\u202e\x1b[2J")
+	if rc := shareFolder("p", missing, false, false, &out, &errOut); rc != 1 {
+		t.Fatalf("rc %d", rc)
+	}
+	if e := errOut.String(); !strings.Contains(e, `gone\u{202e}\u{1b}[2J`) || strings.ContainsAny(e, "\u202e\x1b") || !strings.HasSuffix(e, "\n") {
+		t.Errorf("stderr: %q", e)
+	}
+}

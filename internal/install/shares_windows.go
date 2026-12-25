@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 
@@ -522,18 +520,6 @@ func displayText(s string) string {
 	return string(d[:head]) + "…" + string(d[len(d)-tail:])
 }
 
-// displayPath is p as display text: a control, format (Cf, which holds
-// the bidirectional marks), line or paragraph separator character is
-// shown as its code (\u{...}), so a folder's name can't change how the
-// rest of the text reads.
-func displayPath(p string) string {
-	var b strings.Builder
-	for _, c := range p {
-		if unicode.IsControl(c) || unicode.In(c, unicode.Cf, unicode.Zl, unicode.Zp) || c == utf8.RuneError {
-			fmt.Fprintf(&b, "\\u{%x}", c)
-			continue
-		}
-		b.WriteRune(c)
-	}
-	return b.String()
-}
+// displayPath is p as display text (share.Display), so a folder's name
+// can't change how the rest of the text reads.
+func displayPath(p string) string { return share.Display(p) }
