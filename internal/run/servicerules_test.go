@@ -276,7 +276,7 @@ func TestAdminOnlyTree(t *testing.T) {
 		}
 		return nil
 	}
-	if err := AdminOnlyTree(root); err != nil {
+	if err := AdminOnlyTree(root, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{root, filepath.Join(root, "cmd"), filepath.Join(root, "etc"), filepath.Join(root, "ucrt64"),
@@ -294,7 +294,7 @@ func TestAdminOnlyTree(t *testing.T) {
 		}
 		return nil
 	}
-	err = AdminOnlyTree(root)
+	err = AdminOnlyTree(root, nil)
 	var te *TreeError
 	if !errors.As(err, &te) || te.Count != 3 || len(te.Refused) != 3 {
 		t.Fatalf("three files refused: %v", err)
@@ -311,12 +311,60 @@ func TestAdminOnlyTree(t *testing.T) {
 		}
 		return nil
 	}
-	if err := AdminOnlyTree(root); !errors.As(err, &te) || te.Count != 1 || te.Refused[0].Path != filepath.Join(root, "ucrt64", "libexec") {
+	if err := AdminOnlyTree(root, nil); !errors.As(err, &te) || te.Count != 1 || te.Refused[0].Path != filepath.Join(root, "ucrt64", "libexec") {
 		t.Fatalf("a folder deep in the tree: %v", err)
 	}
 	adminOnlyAt = func(string, bool) error { return nil }
 	maxTreeEntries = 4
-	if err := AdminOnlyTree(root); err == nil || !strings.Contains(err.Error(), "too many to check") {
+	if err := AdminOnlyTree(root, nil); err == nil || !strings.Contains(err.Error(), "too many to check") {
 		t.Fatalf("a tree over the bound: %v", err)
+	}
+}
+
+// TestAdminOnlyTreeSkip: an entry skip names is neither checked nor
+// walked into; its siblings and its folder still are.
+func TestAdminOnlyTreeSkip(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(tmp, "Git")
+	etc := filepath.Join(root, "etc")
+	if err := os.MkdirAll(filepath.Join(etc, "skipped-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"hosts", "gitconfig", filepath.Join("skipped-dir", "inner")} {
+		if err := os.WriteFile(filepath.Join(etc, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldAt := adminOnlyAt
+	t.Cleanup(func() { adminOnlyAt = oldAt })
+	checked := map[string]bool{}
+	skip := func(rel string) bool {
+		return rel == filepath.Join("etc", "hosts") || rel == filepath.Join("etc", "skipped-dir")
+	}
+	// Every file is refused; the root and etc pass, so the walk goes on.
+	adminOnlyAt = func(p string, parent bool) error {
+		if !parent {
+			checked[p] = true
+		}
+		if p == root || p == etc || parent {
+			return nil
+		}
+		return errors.New("is owned by S-1-5-21-1")
+	}
+	err = AdminOnlyTree(root, skip)
+	var te *TreeError
+	if !errors.As(err, &te) || te.Count != 1 || te.Refused[0].Path != filepath.Join(etc, "gitconfig") {
+		t.Fatalf("AdminOnlyTree: %v; want only etc\\gitconfig refused", err)
+	}
+	for _, p := range []string{filepath.Join(etc, "hosts"), filepath.Join(etc, "skipped-dir"), filepath.Join(etc, "skipped-dir", "inner")} {
+		if checked[p] {
+			t.Errorf("%s was checked", p)
+		}
+	}
+	if !checked[etc] || !checked[filepath.Join(etc, "gitconfig")] {
+		t.Errorf("etc or etc\\gitconfig was not checked: %v", checked)
 	}
 }

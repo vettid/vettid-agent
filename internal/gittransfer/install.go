@@ -58,7 +58,7 @@ func CheckInstallation(program string) error {
 	if err != nil {
 		return err
 	}
-	if err := adminOnlyTree(root); err != nil {
+	if err := adminOnlyTree(root, installerFile); err != nil {
 		var te *run.TreeError
 		if !errors.As(err, &te) {
 			return fmt.Errorf("%w: git's installation at %s: %w", ErrNotProtected, root, err)
@@ -86,6 +86,21 @@ type treeRefused struct {
 
 func (e *treeRefused) Error() string   { return e.msg }
 func (e *treeRefused) Unwrap() []error { return []error{ErrNotProtected, e.te} }
+
+// installerFiles are the five files the Git for Windows installer
+// leaves under etc with the installing account as owner; git doesn't
+// read them, so they are not checked (AGENT-PLAN 0.1.48 §4.9 "Which
+// git"). Exact paths under the root, compared without case.
+var installerFiles = []string{`etc\hosts`, `etc\mtab`, `etc\networks`, `etc\protocols`, `etc\services`}
+
+func installerFile(rel string) bool {
+	for _, f := range installerFiles {
+		if strings.EqualFold(rel, filepath.FromSlash(strings.ReplaceAll(f, `\`, "/"))) {
+			return true
+		}
+	}
+	return false
+}
 
 // adminOnlyTree is run.AdminOnlyTree, replaced by tests.
 var adminOnlyTree = run.AdminOnlyTree

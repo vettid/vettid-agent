@@ -615,8 +615,10 @@ func (e *TreeError) Error() string {
 // *TreeError counts them all; a folder that can't be listed, or more
 // than maxTreeEntries entries, ends it with a plain error. It is the git
 // transfer's check of git's whole installation (AGENT-PLAN §4.9 "Git
-// transfers", "Which git").
-func AdminOnlyTree(root string) error {
+// transfers", "Which git"). skip, if not nil, names entries below root
+// (by their path relative to it) that are not checked at all, nor
+// walked into.
+func AdminOnlyTree(root string, skip func(rel string) bool) error {
 	// root's name by the same rules as AdminOnlyFolders' (no short name,
 	// stream or trailing dot), then the folders above it.
 	if err := AdminOnlyAncestors(root); err != nil {
@@ -650,6 +652,11 @@ func AdminOnlyTree(root string) error {
 		}
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
+			if skip != nil {
+				if rel, err := filepath.Rel(root, p); err == nil && skip(rel) {
+					continue
+				}
+			}
 			err := adminOnlyAt(p, false)
 			if err != nil {
 				refuse(p, err)

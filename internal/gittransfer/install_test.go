@@ -50,18 +50,18 @@ func TestCheckInstallationWalksRoot(t *testing.T) {
 	old := adminOnlyTree
 	t.Cleanup(func() { adminOnlyTree = old })
 	var got string
-	adminOnlyTree = func(root string) error { got = root; return nil }
+	adminOnlyTree = func(root string, _ func(string) bool) error { got = root; return nil }
 	prog := filepath.Join(`C:\Program Files\Git`, "ucrt64", "bin", "git.exe")
 	if err := CheckInstallation(prog); err != nil || got != `C:\Program Files\Git` {
 		t.Fatalf("CheckInstallation: %v, walked %q", err, got)
 	}
-	adminOnlyTree = func(string) error { return errors.New("can't be listed") }
+	adminOnlyTree = func(string, func(string) bool) error { return errors.New("can't be listed") }
 	if err := CheckInstallation(prog); !errors.Is(err, ErrNotProtected) {
 		t.Fatalf("CheckInstallation with a folder that can't be listed: %v; want ErrNotProtected", err)
 	}
 	te := &run.TreeError{Root: `C:\Program Files\Git`, Count: 5, Refused: []run.TreeEntry{
 		{Path: `C:\Program Files\Git\etc\hosts`, Err: errors.New("is owned by S-1-5-21-1")}}}
-	adminOnlyTree = func(string) error { return te }
+	adminOnlyTree = func(string, func(string) bool) error { return te }
 	err := CheckInstallation(prog)
 	var gotTE *run.TreeError
 	if !errors.Is(err, ErrNotProtected) || !errors.As(err, &gotTE) || gotTE != te {
@@ -92,5 +92,24 @@ func TestCheckInstallationReal(t *testing.T) {
 	t.Logf("CheckInstallation(%s): %v", prog, err)
 	if err != nil && (!errors.Is(err, ErrNotProtected) || !strings.Contains(err.Error(), "/setowner *S-1-5-32-544 /L")) {
 		t.Fatalf("CheckInstallation: %v; want nil, or git_not_protected naming the fix", err)
+	}
+}
+
+// TestInstallerFiles: the five files are left out by exact path under
+// the root, compared without case; etc itself, etc\gitconfig, another
+// file in etc, a path below one of the five and usr\etc\hosts are not.
+func TestInstallerFiles(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Git for Windows layouts")
+	}
+	for _, rel := range []string{`etc\hosts`, `etc\mtab`, `etc\networks`, `etc\protocols`, `etc\services`, `ETC\Hosts`} {
+		if !installerFile(rel) {
+			t.Errorf("%s is checked", rel)
+		}
+	}
+	for _, rel := range []string{`etc`, `etc\gitconfig`, `etc\hosts.bak`, `etc\hosts\x`, `usr\etc\hosts`, `hosts`, `etc\protocol`} {
+		if installerFile(rel) {
+			t.Errorf("%s is left out", rel)
+		}
 	}
 }
