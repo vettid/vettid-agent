@@ -59,14 +59,33 @@ func CheckInstallation(program string) error {
 		return err
 	}
 	if err := adminOnlyTree(root); err != nil {
-		// A file owned by the account that installed git is refused too:
-		// its owner can change its access without elevation. An
-		// administrator fixes that once (chosen; not in the spec).
-		return fmt.Errorf("%w: git's installation at %s: %w. An administrator can make Administrators the owner of the whole installation with: icacls \"%s\" /setowner *S-1-5-32-544 /T",
-			ErrNotProtected, root, err, root)
+		var te *run.TreeError
+		if !errors.As(err, &te) {
+			return fmt.Errorf("%w: git's installation at %s: %w", ErrNotProtected, root, err)
+		}
+		// The entries refused are named, the first in the message and the
+		// rest in the error (te) for the connector's log. A file owned by
+		// the account that installed git is refused like any other: its
+		// owner can change its access without elevation. The command is
+		// for one entry, with /L so that a link itself is changed and
+		// never what it points to (chosen; not in the spec).
+		first := te.Refused[0]
+		return &treeRefused{te: te, msg: fmt.Sprintf("%v: %d entries of git's installation at %s can be changed by an account other than an administrator's; the first is %s, which %v. If such an entry is owned by the account that installed git, an administrator can give it to Administrators, one entry at a time: icacls \"%s\" /setowner *S-1-5-32-544 /L",
+			ErrNotProtected, te.Count, root, first.Path, first.Err, first.Path)}
 	}
 	return nil
 }
+
+// treeRefused is git_not_protected for refused entries: its text names
+// the first and the fix, and it wraps the tree's error, whose Refused
+// lists them for the connector's log.
+type treeRefused struct {
+	te  *run.TreeError
+	msg string
+}
+
+func (e *treeRefused) Error() string   { return e.msg }
+func (e *treeRefused) Unwrap() []error { return []error{ErrNotProtected, e.te} }
 
 // adminOnlyTree is run.AdminOnlyTree, replaced by tests.
 var adminOnlyTree = run.AdminOnlyTree

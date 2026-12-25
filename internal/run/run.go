@@ -583,16 +583,54 @@ var installEntriesAt = installEntries
 // its test.
 var maxTreeEntries = 50000
 
-// AdminOnlyTree is AdminOnlyFolders for root, then every folder below
-// it, at any depth, by the same rule as root: a folder no one but an
-// administrator can change in any way, its files and links checked by
-// installEntries (no other account allowed). No link is followed: a
-// junction or other reparse point anywhere in the tree is refused. It is
-// the git transfer's check of git's whole installation (AGENT-PLAN §4.9
-// "Git transfers", "Which git").
+// TreeError is AdminOnlyTree's refusal of entries below or at its root:
+// how many were refused and, for the first maxTreeListed, which and why.
+type TreeError struct {
+	Root    string
+	Count   int
+	Refused []TreeEntry
+}
+
+// TreeEntry is one refused entry of a tree.
+type TreeEntry struct {
+	Path string
+	Err  error
+}
+
+// maxTreeListed bounds the refused entries a TreeError names.
+const maxTreeListed = 20
+
+func (e *TreeError) Error() string {
+	first := e.Refused[0]
+	return fmt.Sprintf("%d entries of %s can be changed by an account other than an administrator's; the first: %s %v",
+		e.Count, e.Root, first.Path, first.Err)
+}
+
+// AdminOnlyTree applies the separate-account rule to root and to every
+// folder, file and link below it, at any depth, and the rule for a
+// folder above to each folder above root: each entry one no one but an
+// administrator can change in any way (no other account allowed, no
+// system-directory exception), and no link or other reparse point
+// anywhere, none followed. It goes on past a refused entry, so that its
+// *TreeError counts them all; a folder that can't be listed, or more
+// than maxTreeEntries entries, ends it with a plain error. It is the git
+// transfer's check of git's whole installation (AGENT-PLAN §4.9 "Git
+// transfers", "Which git").
 func AdminOnlyTree(root string) error {
-	if err := AdminOnlyFolders(root); err != nil {
+	// root's name by the same rules as AdminOnlyFolders' (no short name,
+	// stream or trailing dot), then the folders above it.
+	if err := AdminOnlyAncestors(root); err != nil {
 		return err
+	}
+	te := &TreeError{Root: root}
+	refuse := func(p string, err error) {
+		te.Count++
+		if len(te.Refused) < maxTreeListed {
+			te.Refused = append(te.Refused, TreeEntry{Path: p, Err: err})
+		}
+	}
+	if err := adminOnlyAt(root, false); err != nil {
+		refuse(root, err)
 	}
 	n := 0
 	var walk func(dir string) error
@@ -611,25 +649,30 @@ func AdminOnlyTree(root string) error {
 			return fmt.Errorf("%s holds more than %d entries, too many to check", root, maxTreeEntries)
 		}
 		for _, e := range entries {
-			// Links and other reparse points were refused by
-			// installEntries, as files; a plain folder is walked.
-			if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 || e.Type()&fs.ModeIrregular != 0 {
-				continue
-			}
 			p := filepath.Join(dir, e.Name())
-			if err := adminOnlyAt(p, false); err != nil {
-				return fmt.Errorf("%s %w; it must be one only an administrator can change", p, err)
+			err := adminOnlyAt(p, false)
+			if err != nil {
+				refuse(p, err)
 			}
-			if err := installEntriesAt(p); err != nil {
-				return err
-			}
-			if err := walk(p); err != nil {
-				return err
+			// A plain folder that passed is walked; a link or other
+			// reparse point was refused above and is never followed.
+			if err == nil && e.IsDir() && e.Type()&fs.ModeSymlink == 0 && e.Type()&fs.ModeIrregular == 0 {
+				if err := walk(p); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
 	}
-	return walk(root)
+	if te.Count == 0 {
+		if err := walk(root); err != nil {
+			return err
+		}
+	}
+	if te.Count > 0 {
+		return te
+	}
+	return nil
 }
 
 // writableAt is writable, replaced by tests of the levels.

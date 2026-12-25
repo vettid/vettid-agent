@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/vettid/vettid-agent/internal/run"
 )
 
 func TestRoot(t *testing.T) {
@@ -53,9 +55,23 @@ func TestCheckInstallationWalksRoot(t *testing.T) {
 	if err := CheckInstallation(prog); err != nil || got != `C:\Program Files\Git` {
 		t.Fatalf("CheckInstallation: %v, walked %q", err, got)
 	}
-	adminOnlyTree = func(string) error { return errors.New("a DLL is writable") }
+	adminOnlyTree = func(string) error { return errors.New("can't be listed") }
 	if err := CheckInstallation(prog); !errors.Is(err, ErrNotProtected) {
-		t.Fatalf("CheckInstallation with a writable file: %v; want ErrNotProtected", err)
+		t.Fatalf("CheckInstallation with a folder that can't be listed: %v; want ErrNotProtected", err)
+	}
+	te := &run.TreeError{Root: `C:\Program Files\Git`, Count: 5, Refused: []run.TreeEntry{
+		{Path: `C:\Program Files\Git\etc\hosts`, Err: errors.New("is owned by S-1-5-21-1")}}}
+	adminOnlyTree = func(string) error { return te }
+	err := CheckInstallation(prog)
+	var gotTE *run.TreeError
+	if !errors.Is(err, ErrNotProtected) || !errors.As(err, &gotTE) || gotTE != te {
+		t.Fatalf("CheckInstallation with five files refused: %v; want ErrNotProtected wrapping the tree's error", err)
+	}
+	for _, want := range []string{"5 entries", `the first is C:\Program Files\Git\etc\hosts, which is owned by S-1-5-21-1`,
+		`icacls "C:\Program Files\Git\etc\hosts" /setowner *S-1-5-32-544 /L`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q lacks %q", err, want)
+		}
 	}
 }
 
@@ -74,7 +90,7 @@ func TestCheckInstallationReal(t *testing.T) {
 	}
 	err := CheckInstallation(prog)
 	t.Logf("CheckInstallation(%s): %v", prog, err)
-	if err != nil && (!errors.Is(err, ErrNotProtected) || !strings.Contains(err.Error(), "/setowner *S-1-5-32-544")) {
+	if err != nil && (!errors.Is(err, ErrNotProtected) || !strings.Contains(err.Error(), "/setowner *S-1-5-32-544 /L")) {
 		t.Fatalf("CheckInstallation: %v; want nil, or git_not_protected naming the fix", err)
 	}
 }

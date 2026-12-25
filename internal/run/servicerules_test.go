@@ -241,10 +241,10 @@ func TestAdminOnlyAncestors(t *testing.T) {
 	}
 }
 
-// TestAdminOnlyTree: after AdminOnlyFolders' walk up from the root, every
-// plain folder below the root, at any depth, gets the rule for the
-// folder itself and its entries checked; a refusal deep in the tree is
-// the tree's, and a tree with more entries than the bound is refused.
+// TestAdminOnlyTree: the folders above the root get the rule for a
+// folder above; the root and every entry below it, at any depth, files
+// and folders alike, get the full rule; the walk goes on past a refused
+// entry and counts them all; a tree over the bound is refused.
 func TestAdminOnlyTree(t *testing.T) {
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -257,46 +257,61 @@ func TestAdminOnlyTree(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(deep, "git-remote-https.exe"), nil, 0o644); err != nil {
-		t.Fatal(err)
+	helper := filepath.Join(deep, "git-remote-https.exe")
+	hosts := filepath.Join(root, "etc", "hosts")
+	services := filepath.Join(root, "etc", "services")
+	for _, f := range []string{helper, hosts, services} {
+		if err := os.WriteFile(f, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	oldAt, oldEntries, oldMax := adminOnlyAt, installEntriesAt, maxTreeEntries
-	t.Cleanup(func() { adminOnlyAt, installEntriesAt, maxTreeEntries = oldAt, oldEntries, oldMax })
-	checked := map[string]bool{}
+	oldAt, oldMax := adminOnlyAt, maxTreeEntries
+	t.Cleanup(func() { adminOnlyAt, maxTreeEntries = oldAt, oldMax })
+	full, above := map[string]bool{}, map[string]bool{}
 	adminOnlyAt = func(p string, parent bool) error {
-		if !parent {
-			checked[p] = true
+		if parent {
+			above[p] = true
+		} else {
+			full[p] = true
 		}
 		return nil
 	}
-	listed := map[string]bool{}
-	installEntriesAt = func(d string) error { listed[d] = true; return nil }
 	if err := AdminOnlyTree(root); err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{root, filepath.Join(root, "cmd"), filepath.Join(root, "etc"), filepath.Join(root, "ucrt64"),
-		filepath.Join(root, "ucrt64", "libexec"), deep} {
-		if !checked[d] || !listed[d] {
-			t.Errorf("%s: folder checked %v, entries checked %v", d, checked[d], listed[d])
+	for _, p := range []string{root, filepath.Join(root, "cmd"), filepath.Join(root, "etc"), filepath.Join(root, "ucrt64"),
+		filepath.Join(root, "ucrt64", "libexec"), deep, helper, hosts, services} {
+		if !full[p] {
+			t.Errorf("%s was not checked by the full rule", p)
 		}
 	}
-	installEntriesAt = func(d string) error {
-		if d == deep {
-			return errors.New("git-remote-https.exe is owned by S-1-5-21-1")
+	if !above[tmp] || full[tmp] {
+		t.Errorf("the folder above the root: full %v, above %v", full[tmp], above[tmp])
+	}
+	adminOnlyAt = func(p string, parent bool) error {
+		if p == hosts || p == services || p == helper {
+			return errors.New("is owned by S-1-5-21-1")
 		}
 		return nil
 	}
-	if err := AdminOnlyTree(root); err == nil || !strings.Contains(err.Error(), "git-remote-https.exe") {
-		t.Fatalf("a file deep in the tree: %v", err)
+	err = AdminOnlyTree(root)
+	var te *TreeError
+	if !errors.As(err, &te) || te.Count != 3 || len(te.Refused) != 3 {
+		t.Fatalf("three files refused: %v", err)
 	}
-	installEntriesAt = func(string) error { return nil }
+	if !strings.Contains(err.Error(), "3 entries of "+root) {
+		t.Errorf("the refusal: %v", err)
+	}
 	adminOnlyAt = func(p string, parent bool) error {
 		if p == filepath.Join(root, "ucrt64", "libexec") {
 			return errors.New("can be changed by S-1-5-32-545 (access 0x2)")
 		}
+		if p == helper {
+			t.Errorf("a folder that was refused was walked")
+		}
 		return nil
 	}
-	if err := AdminOnlyTree(root); err == nil || !strings.Contains(err.Error(), "libexec can be changed") {
+	if err := AdminOnlyTree(root); !errors.As(err, &te) || te.Count != 1 || te.Refused[0].Path != filepath.Join(root, "ucrt64", "libexec") {
 		t.Fatalf("a folder deep in the tree: %v", err)
 	}
 	adminOnlyAt = func(string, bool) error { return nil }
