@@ -412,6 +412,14 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "not_in_time", text: "the vault's"},
 		{desc: "not in time", catalog: func() (*request.Outcome, error) { return nil, request.ErrNotInTime },
 			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "run_failed", text: TextCwdNoCatalog},
+		{desc: "the vault's vault_unreachable", catalog: func() (*request.Outcome, error) {
+			return nil, &request.Error{Code: "vault_unreachable", Text: "the vault's"}
+		},
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "vault_unreachable", text: "the vault's"},
+		{desc: "unreachable", catalog: func() (*request.Outcome, error) { return nil, request.ErrUnreachable },
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "run_failed", text: TextCwdNoCatalog},
+		{desc: "stopped", catalog: func() (*request.Outcome, error) { return nil, request.ErrStopped },
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "run_failed", text: TextCwdNoCatalog},
 		{desc: "a refused secret name", edit: func(c *mcp.RunCall) { c.Name = "NODE_OPTIONS" }, code: "bad_request"},
 		{desc: "a minimal name", edit: func(c *mcp.RunCall) { c.Name = "APPDATA" }, code: "bad_request"},
 		{desc: "a refused env name", edit: func(c *mcp.RunCall) { c.Env = map[string]string{"GIT_SSH_COMMAND": "x"} }, code: "bad_request"},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -133,6 +134,41 @@ func TestCatalogCheckArrival(t *testing.T) {
 	}
 }
 
+// slowLog is a log handler that takes `delay` to write the record
+// named msg, as a slow disk might.
+type slowLog struct {
+	slog.Handler
+	msg   string
+	delay time.Duration
+}
+
+func (h slowLog) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		time.Sleep(h.delay)
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+// TestCatalogCheckSlowLog: a check's answer that came within the budget
+// is judged by when it was received, not by when it was read and logged:
+// a log write that ends after the budget doesn't make it late.
+func TestCatalogCheckSlowLog(t *testing.T) {
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+		time.Sleep(20 * time.Millisecond)
+		return ok(`{"items":[]}`), nil
+	}, func(o *Options) {
+		o.Log = slog.New(slowLog{Handler: slog.NewTextHandler(io.Discard, nil), msg: "agent.request answered", delay: 250 * time.Millisecond})
+	})
+	start := time.Now()
+	out, err := e.c.CatalogCheck(context.Background())
+	if err != nil || out == nil || out.Result == nil {
+		t.Fatalf("an answer received in time, logged after the budget: %+v %v", out, err)
+	}
+	if d := time.Since(start); d < 200*time.Millisecond {
+		t.Errorf("answered after %v, before the slow log write ended", d)
+	}
+}
+
 // liveVault is an access.Conn with a live session that is never asked
 // anything.
 type liveVault struct{ a pairing.Access }
@@ -172,6 +208,30 @@ func TestSpentBudgetRealAccess(t *testing.T) {
 		}
 		if d > 100*time.Millisecond {
 			t.Errorf("live %v: waited %v past a spent budget", live, d)
+		}
+	}
+}
+
+// TestLocalUnreachable: only the connector's own vault_unreachable is
+// local; the same code sent by the vault is not.
+func TestLocalUnreachable(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{ErrUnreachable, true},
+		{ErrStopped, true},
+		{fmt.Errorf("wrapped: %w", ErrUnreachable), true},
+		{fromAccess(access.ErrUnreachable), true},
+		{(&Client{conn: &fakeConn{}}).unreachableIn(&entry{id: "r"}), true},
+		{&Error{Code: "vault_unreachable", Text: "the vault's"}, false},
+		{ErrClockWrong, false},
+		{ErrDenied, false},
+		{errors.New("vault_unreachable"), false},
+		{nil, false},
+	} {
+		if got := LocalUnreachable(tc.err); got != tc.want {
+			t.Errorf("LocalUnreachable(%v) = %v, want %v", tc.err, got, tc.want)
 		}
 	}
 }

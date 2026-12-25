@@ -147,9 +147,24 @@ type Error struct {
 	// "input" or "output".
 	Names []string
 	Where string
+	// local: made by this connector (no answer, the link or the access
+	// check), never an error the vault sent, whatever its code.
+	local bool
 }
 
 func (e *Error) Error() string { return e.Text }
+
+// Local reports whether e was made by this connector rather than sent
+// by the vault: a vault may send any code, vault_unreachable included.
+func (e *Error) Local() bool { return e != nil && e.local }
+
+// LocalUnreachable reports whether err is this connector's own
+// vault_unreachable (the vault silent, the link gone, or the access
+// check unable to reach it), not one the vault sent.
+func LocalUnreachable(err error) bool {
+	var re *Error
+	return errors.As(err, &re) && re.Local() && re.Code == ErrUnreachable.Code
+}
 
 // Is matches by code.
 func (e *Error) Is(target error) bool {
@@ -165,14 +180,14 @@ var (
 	ErrTimeout     = &Error{Code: "approval_timeout", Text: TextTimeout}
 	ErrExpired     = &Error{Code: "expired", Text: TextExpired}
 	ErrOwnerCheck  = &Error{Code: access.ErrOwnerCheck.Code, Text: access.ErrOwnerCheck.Text}
-	ErrUnreachable = &Error{Code: access.ErrUnreachable.Code, Text: access.ErrUnreachable.Text}
-	ErrClockWrong  = &Error{Code: access.ErrClockWrong.Code, Text: access.ErrClockWrong.Text}
+	ErrUnreachable = &Error{Code: access.ErrUnreachable.Code, Text: access.ErrUnreachable.Text, local: true}
+	ErrClockWrong  = &Error{Code: access.ErrClockWrong.Code, Text: access.ErrClockWrong.Text, local: true}
 	ErrSession     = &Error{Code: "session_required", Text: TextSession}
 	ErrNotFound    = &Error{Code: "not_found", Text: TextNotFound}
 	ErrLimit       = &Error{Code: "limit", Text: TextLimit}
 	ErrTooMany     = &Error{Code: "rate_limited_local", Text: TextTooMany}
 	ErrProtocol    = &Error{Code: "protocol_error", Text: TextProtocol}
-	ErrStopped     = &Error{Code: "vault_unreachable", Text: TextStopped}
+	ErrStopped     = &Error{Code: "vault_unreachable", Text: TextStopped, local: true}
 	ErrRefused     = &Error{Code: "refused", Text: vaultconn.TextRefused}
 	ErrSuperseded  = &Error{Code: "superseded", Text: TextSuperseded}
 	ErrWithheld    = &Error{Code: "withheld", Text: TextWithheld}
@@ -510,6 +525,10 @@ type entry struct {
 	// not answered within the budget is withdrawn as an abandoned one is,
 	// and the call answers ErrNotInTime.
 	withdraw bool
+	// arrived (Client.mu): when the vault's answer to the current inner
+	// id was received, before it is read and logged (zero: none yet).
+	// doneAt is this time for an outcome that came with an answer.
+	arrived time.Time
 }
 
 // New returns a Client over the vault connection and the access
@@ -737,6 +756,16 @@ func (c *Client) do(ctx context.Context, e *entry) (*Outcome, error) {
 		beforeCollect(c)
 	}
 	c.mu.Lock()
+	if !e.done && e.withdraw && !e.arrived.IsZero() && !e.arrived.After(budgetEnd) {
+		// A check's answer that came within the budget is in hand, still
+		// being read: the call waits for it rather than take it for none.
+		c.mu.Unlock()
+		select {
+		case <-e.finished:
+		case <-ctx.Done():
+		}
+		c.mu.Lock()
+	}
 	if e.done && e.withdraw && e.doneAt.After(budgetEnd) {
 		// A check's answer is judged by when it arrived, not by when
 		// this call got the lock: one that came after the budget is not
@@ -827,7 +856,7 @@ func (c *Client) unreachableIn(e *entry) *Error {
 	if c.conn.ClockSuspect() {
 		text = ErrClockWrong.Text
 	}
-	return &Error{Code: ErrUnreachable.Code, Text: text, RequestID: e.id}
+	return &Error{Code: ErrUnreachable.Code, Text: text, RequestID: e.id, local: true}
 }
 
 // Pending is Status for a run's or a proxy's request still in flight,
@@ -1010,7 +1039,7 @@ func fromAccess(err error) *Error {
 	var ae *access.Error
 	switch {
 	case errors.As(err, &ae):
-		return &Error{Code: ae.Code, Text: ae.Text, Until: ae.Until}
+		return &Error{Code: ae.Code, Text: ae.Text, Until: ae.Until, local: true}
 	case errors.Is(err, vaultconn.ErrRefused):
 		return ErrRefused
 	default:
@@ -1082,6 +1111,11 @@ func (c *Client) run(e *entry) {
 	defer c.wg.Done()
 	for asked := 0; ; asked++ {
 		resp := c.send(e)
+		if resp != nil {
+			c.mu.Lock()
+			e.arrived = time.Now()
+			c.mu.Unlock()
+		}
 		if resp == nil || !c.answer(e, resp, asked < AskAgain) || !c.askAgain(e) {
 			return
 		}
@@ -1137,7 +1171,7 @@ func (c *Client) askAgain(e *entry) bool {
 		c.finish(e, nil, ErrStopped)
 		return false
 	}
-	e.wire, e.created = id, time.Now()
+	e.wire, e.created, e.arrived = id, time.Now(), time.Time{}
 	e.createdAwake, e.createdAwakeOK = awakeNow()
 	e.waiting, e.exp, e.approvalID = false, time.Time{}, ""
 	c.mu.Unlock()
@@ -1521,7 +1555,11 @@ func (c *Client) finish(e *entry, res *Result, err *Error) {
 		}
 		c.log.Warn("agent.request: a value that came after its tool call ended was not used", "op", e.op, "id", e.id, "referred", e.waiting)
 	}
-	e.done, e.doneAt, e.res, e.err = true, time.Now(), res, err
+	at := e.arrived
+	if at.IsZero() {
+		at = time.Now()
+	}
+	e.done, e.doneAt, e.res, e.err = true, at, res, err
 	e.cancel()
 	if finishHook != nil {
 		finishHook()
