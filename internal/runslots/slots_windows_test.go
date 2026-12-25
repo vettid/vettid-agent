@@ -1307,7 +1307,7 @@ func TestEndOneKeepsTheLease(t *testing.T) {
 		if err := l.Started(&runstart.Run{}); err != nil {
 			t.Fatal(err)
 		}
-		res, err := l.EndOne(&runstart.Run{}, nil)
+		res, err := l.EndOne(&runstart.Run{}, nil, nil)
 		if err != nil || !res.Exited || res.ExitCode != 7 {
 			t.Fatalf("EndOne %d: %+v, %v", i, res, err)
 		}
@@ -1333,7 +1333,7 @@ func TestEndOneKeepsTheLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantState(t, s, 1, Free)
-	if _, err := l.EndOne(nil, nil); err == nil {
+	if _, err := l.EndOne(nil, nil, nil); err == nil {
 		t.Fatal("EndOne after Done")
 	}
 }
@@ -1349,14 +1349,14 @@ func TestEndOneUnconfirmed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.EndOne(&runstart.Run{}, nil); !errors.Is(err, ErrEndNotConfirmed) {
+	if _, err := l.EndOne(&runstart.Run{}, nil, nil); !errors.Is(err, ErrEndNotConfirmed) {
 		t.Fatalf("EndOne: %v", err)
 	}
 	wantState(t, s, 1, OutOfUse)
 	if err := l.Arm(); err == nil {
 		t.Fatal("a run armed after an unconfirmed end")
 	}
-	if _, err := l.EndOne(nil, nil); err == nil {
+	if _, err := l.EndOne(nil, nil, nil); err == nil {
 		t.Fatal("EndOne after the lease was done")
 	}
 	if _, err := os.Lstat(filepath.Join(c.RunsDir, "1", runfolders.Work)); err != nil {
@@ -1364,4 +1364,44 @@ func TestEndOneUnconfirmed(t *testing.T) {
 	}
 	s.Tidy()
 	wantState(t, s, 1, Free)
+}
+
+// An end that panics is an end not confirmed: the slots' lock is free
+// (Status answers), the slot out of use. The reason given as unusable is
+// kept: once the end is confirmed, Tidy keeps the slot out of use for
+// it.
+func TestEndOnePanicsAndUnusable(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	orig := endRun
+	t.Cleanup(func() { endRun = orig })
+	panics := 1
+	endRun = func(*runstart.Run) (runstart.EndResult, error) {
+		if panics > 0 {
+			panics--
+			panic("an end that panics")
+		}
+		return runstart.EndResult{JobEmpty: true, JobEnded: true}, nil
+	}
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reason := errors.New("the runner's password was refused")
+	if _, err := l.EndOne(&runstart.Run{}, nil, reason); !errors.Is(err, ErrEndNotConfirmed) {
+		t.Fatalf("EndOne: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { s.Status(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the slots' lock is held after a panic in the end")
+	}
+	s.Tidy()
+	wantState(t, s, 1, OutOfUse)
+	st := s.Status()[0]
+	if !strings.Contains(st.Reason, reason.Error()) {
+		t.Fatalf("the slot's reason: %v; want it to keep %q", st.Reason, reason)
+	}
 }

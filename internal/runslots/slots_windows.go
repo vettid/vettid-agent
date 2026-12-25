@@ -434,34 +434,43 @@ var ErrEndNotConfirmed = errors.New("runslots: the run's end is not confirmed")
 // pending cleanup is finished (runstart.Error.Finish), the lease stays in
 // use with its folders, for the next Arm and Start: the slot is never
 // free in between, so no other run gets it. Otherwise the lease is done
-// as Done does it, and the error wraps ErrEndNotConfirmed. The lease's
-// last run is ended with Done, as a single run's is; AfterEnd runs only
-// there.
-func (l *Lease) EndOne(run *runstart.Run, startErr error) (runstart.EndResult, error) {
+// as Done does it, with unusable (a logon's word that the slot can't be
+// used, kept for Tidy), and the error wraps ErrEndNotConfirmed; so does
+// a panic in the end, which never leaves the slots' lock held. The
+// lease's last run is ended with Done, as a single run's is; AfterEnd
+// runs only there.
+func (l *Lease) EndOne(run *runstart.Run, startErr, unusable error) (runstart.EndResult, error) {
 	s := l.s
-	s.mu.Lock()
-	sl := l.sl
-	if sl.state != InUse || sl.gen != l.gen {
-		s.mu.Unlock()
-		return runstart.EndResult{}, errors.New("runslots: the lease is already done")
+	res, err, ok := func() (res runstart.EndResult, err error, ok bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		sl := l.sl
+		if sl.state != InUse || sl.gen != l.gen {
+			return res, errors.New("runslots: the lease is already done"), false
+		}
+		ok = true
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("runslots: a run's end panicked: %v", p)
+			}
+		}()
+		if run != nil {
+			res, err = endRun(run)
+		}
+		var re *runstart.Error
+		if err == nil && errors.As(startErr, &re) && re.Pending {
+			err = re.Finish()
+		}
+		if err == nil {
+			sl.started, sl.live, sl.armed = false, nil, false
+		}
+		return res, err, ok
+	}()
+	if !ok || err == nil {
+		return res, err
 	}
-	var res runstart.EndResult
-	var err error
-	if run != nil {
-		res, err = endRun(run)
-	}
-	var re *runstart.Error
-	if err == nil && errors.As(startErr, &re) && re.Pending {
-		err = re.Finish()
-	}
-	if err == nil {
-		sl.started, sl.live, sl.armed = false, nil, false
-		s.mu.Unlock()
-		return res, nil
-	}
-	s.mu.Unlock()
 	// Done tries the end once more, then leaves it to Tidy.
-	dres, derr := l.done(run, startErr, nil)
+	dres, derr := l.done(run, startErr, unusable)
 	if run == nil {
 		res = dres
 	} else if derr == nil {

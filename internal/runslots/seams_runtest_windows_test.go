@@ -450,7 +450,7 @@ func TestEndOneRefusal(t *testing.T) {
 		}
 		return errors.New("the job is not confirmed ended")
 	})
-	if _, err := l.EndOne(nil, fmt.Errorf("starting: %w", refusal)); err != nil || tries != 1 {
+	if _, err := l.EndOne(nil, fmt.Errorf("starting: %w", refusal), nil); err != nil || tries != 1 {
 		t.Fatalf("EndOne: %v, %d tries", err, tries)
 	}
 	wantState(t, s, 1, InUse)
@@ -462,7 +462,7 @@ func TestEndOneRefusal(t *testing.T) {
 		}
 		return errors.New("the job is not confirmed ended")
 	})
-	if _, err := l.EndOne(nil, refusal); !errors.Is(err, ErrEndNotConfirmed) {
+	if _, err := l.EndOne(nil, refusal, nil); !errors.Is(err, ErrEndNotConfirmed) {
 		t.Fatalf("EndOne: %v", err)
 	}
 	wantState(t, s, 1, OutOfUse)

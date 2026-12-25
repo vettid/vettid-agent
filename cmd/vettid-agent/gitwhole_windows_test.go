@@ -126,7 +126,7 @@ func useRealGit(t *testing.T) *realGit {
 			return rg.exits[r], nil
 		}
 	}
-	leaseEndOne = func(_ *runslots.Lease, r *runstart.Run, startErr error) (runstart.EndResult, error) {
+	leaseEndOne = func(_ *runslots.Lease, r *runstart.Run, startErr, _ error) (runstart.EndResult, error) {
 		rg.mu.Lock()
 		defer rg.mu.Unlock()
 		var err error

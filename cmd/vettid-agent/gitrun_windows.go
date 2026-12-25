@@ -222,18 +222,23 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 }
 
 // endOne ends one command's run in the lease (leaseEndOne); an end it
-// can't confirm ends the lease.
-func (g *gitLease) endOne(r *runstart.Run, startErr error) (runstart.EndResult, error) {
+// can't confirm ends the lease, keeping what made the slot unusable. A
+// panic in the end counts as an end not confirmed.
+func (g *gitLease) endOne(r *runstart.Run, startErr error) (res runstart.EndResult, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.over {
 		return runstart.EndResult{}, errGitLeaseOver
 	}
-	res, err := leaseEndOne(g.rr.lease, r, startErr)
-	if err != nil {
-		g.over, g.unconfirmed = true, err
-	}
-	return res, err
+	defer func() {
+		if p := recover(); p != nil {
+			err = errors.Join(runslots.ErrEndNotConfirmed, fmt.Errorf("a git command's end panicked: %v", p))
+		}
+		if err != nil {
+			g.over, g.unconfirmed = true, err
+		}
+	}()
+	return leaseEndOne(g.rr.lease, r, startErr, g.unusable)
 }
 
 // Close ends the transfer's lease once its last command's end is
@@ -330,7 +335,10 @@ type errGitExit uint32
 func (e errGitExit) Error() string { return fmt.Sprintf("git exited with %d", uint32(e)) }
 
 // Wait waits for the command to exit (or the time limit, or a stop) and
-// for its outputs to be copied.
+// for its outputs to be copied. After a stop, the time limit or an error
+// the run is ended first (End's once), so a process left in its job that
+// holds the outputs ends with it, and the outputs are finished after;
+// the run and its token never outlive the stop by the readers' wait.
 func (p *gitProc) Wait() error {
 	p.waiting.Lock()
 	defer p.waiting.Unlock()
@@ -339,6 +347,9 @@ func (p *gitProc) Wait() error {
 		return p.startErr
 	}
 	w := waitRun(p.ctx, p.g.ss.runCtx, runWait(p.run), waitStep, p.run.Deadline)
+	if !w.exited {
+		p.endLocked()
+	}
 	p.out.finish(readerWait)
 	switch {
 	case w.exited && w.exit == 0:
@@ -358,6 +369,11 @@ func (p *gitProc) Wait() error {
 func (p *gitProc) End() error {
 	p.waiting.Lock()
 	defer p.waiting.Unlock()
+	return p.endLocked()
+}
+
+// endLocked is End's once; the caller holds waiting.
+func (p *gitProc) endLocked() error {
 	p.endOnce.Do(func() {
 		_, p.endErr = p.g.endOne(p.run, p.startErr)
 	})

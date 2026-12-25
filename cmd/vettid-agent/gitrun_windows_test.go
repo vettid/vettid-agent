@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,7 +64,7 @@ func useGitStandIn(t *testing.T) *gitStandIn {
 	runWait = func(*runstart.Run) func(time.Duration) (uint32, error) {
 		return func(time.Duration) (uint32, error) { return 0, nil }
 	}
-	leaseEndOne = func(l *runslots.Lease, r *runstart.Run, startErr error) (runstart.EndResult, error) {
+	leaseEndOne = func(l *runslots.Lease, r *runstart.Run, startErr, _ error) (runstart.EndResult, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.ends = append(s.ends, startErr)
@@ -488,5 +489,62 @@ func TestGitLeaseTaskDenyHolds(t *testing.T) {
 		if heldRun := o.Err != nil && strings.HasPrefix(o.Err.Error(), "runs are held: "); heldRun != missing {
 			t.Errorf("missing %v: the next run: %v", missing, o.Err)
 		}
+	}
+}
+
+// A stopped command whose job holds a process that keeps the outputs
+// open (a child of git's): Wait ends the run first, which ends that
+// process and closes the outputs, then finishes them; it returns well
+// within the readers' wait, not after it.
+func TestGitProcStopEndsBeforeOutputs(t *testing.T) {
+	f := newRunFixture(t)
+	s := useGitStandIn(t)
+	var held *os.File
+	startProgram = func(spec runstart.Spec) (*runstart.Run, error) {
+		clear(spec.Password)
+		spec.AfterLogon(0, nil)
+		outR, outW, _ := os.Pipe()
+		errR, errW, _ := os.Pipe()
+		errW.Close()
+		held = outW // a child still holds standard output
+		s.mu.Lock()
+		s.specs = append(s.specs, spec)
+		s.mu.Unlock()
+		return &runstart.Run{Stdout: outR, Stderr: errR, Deadline: time.Now().Add(spec.Limit)}, nil
+	}
+	runWait = func(*runstart.Run) func(time.Duration) (uint32, error) {
+		return func(d time.Duration) (uint32, error) {
+			time.Sleep(d)
+			return 0, runstart.ErrNotExited
+		}
+	}
+	ended := false
+	leaseEndOne = func(_ *runslots.Lease, _ *runstart.Run, startErr, _ error) (runstart.EndResult, error) {
+		ended = true
+		held.Close() // the job's end ends the child
+		return runstart.EndResult{JobEmpty: true, JobEnded: true}, nil
+	}
+	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatal("reserveGit")
+	}
+	defer g.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "fetch"}, Env: []string{"PATH=x"}, Dir: g.Work(), Stdout: io.Discard, Stderr: io.Discard}
+	p, err := g.Start(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	start := time.Now()
+	werr := p.Wait()
+	if d := time.Since(start); d > readerWait/2 {
+		t.Fatalf("Wait took %v after the stop; the run was not ended first", d)
+	}
+	if !errors.Is(werr, context.Canceled) || !ended {
+		t.Fatalf("Wait: %v, ended %v", werr, ended)
+	}
+	if err := p.End(); err != nil {
+		t.Fatal(err)
 	}
 }
