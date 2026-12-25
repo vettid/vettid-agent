@@ -132,3 +132,27 @@ func TestFileUploadEndsWithThePairing(t *testing.T) {
 		})
 	}
 }
+
+// TestFileOpRefusesAnAdministrator: a member found an administrator is
+// refused the file operation before anything is read, and what the
+// store holds for it goes, as with the pairing.
+func TestFileOpRefusesAnAdministrator(t *testing.T) {
+	th := startHost(t, time.Hour)
+	st, err := filexfer.Open(filepath.Join(t.TempDir(), "files"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	th.h.Files = st
+	body := []byte("a bundle")
+	ref, err := st.OfferFile(t.Context(), "S-1-5-21-1-1001", bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	th.h.MemberAdmin = func() bool { return true }
+	if a := th.connectAs(t, channel.OpFile, "S-1-5-21-1-1001").waitAnswer(t); a != channel.ErrMemberIsAdmin.Error() {
+		t.Fatalf("answer %q", a)
+	}
+	if _, err := st.Send(ref, "S-1-5-21-1-1001"); !errors.Is(err, filexfer.ErrUnknownRef) {
+		t.Fatalf("the store kept the member's bundle: %v", err)
+	}
+}

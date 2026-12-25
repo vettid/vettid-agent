@@ -602,3 +602,35 @@ func TestOfferFileStops(t *testing.T) {
 		t.Fatalf("files left: %v", got)
 	}
 }
+
+// TestDirection: an upload is only taken, never sent; a download only
+// sent, never taken.
+func TestDirection(t *testing.T) {
+	s, _ := newStore(t)
+	s.now = time.Now
+	body := []byte("a bundle")
+	up, err := s.Receive(alice, int64(len(body)), sha256.Sum256(body), bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Send(up, alice); !errors.Is(err, ErrUnknownRef) {
+		t.Fatalf("an upload sent: %v", err)
+	}
+	down, err := s.OfferFile(context.Background(), alice, bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Take(down, alice); !errors.Is(err, ErrUnknownRef) {
+		t.Fatalf("a download taken: %v", err)
+	}
+	tk, err := s.Take(up, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk.Release()
+	d, err := s.Send(down, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+}

@@ -685,3 +685,57 @@ type deadlineWriter struct{ set int }
 
 func (d *deadlineWriter) Write(p []byte) (int, error)      { return len(p), nil }
 func (d *deadlineWriter) SetWriteDeadline(time.Time) error { d.set++; return nil }
+
+// TestStubCheckStatusDownload: a pending fetch's outcome, from
+// leash.check_status, that names a bundle is taken as a fetch's answer
+// is: the bundle is written and named by path.
+func TestStubCheckStatusDownload(t *testing.T) {
+	h := newStubHarness(t)
+	body := []byte("a fetched bundle")
+	ref, err := h.store.OfferFile(context.Background(), stubUser, bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.run(t, context.Background(), `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"leash.check_status","arguments":{"request_id":"r"}}}`+"\n")
+	h.toSvc.next(t)
+	tip := strings.Repeat("cd", 20)
+	in := answerLine("3", mcp.GitAnswer{Op: "fetch", OK: true, Tip: tip, BundleRef: ref})
+	if err := h.g.fromService(context.Background(), strings.NewReader(in)); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	h.g.wg.Wait()
+	var m struct {
+		Result struct {
+			SC mcp.GitAnswer `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(h.toClient.next(t)), &m); err != nil {
+		t.Fatal(err)
+	}
+	a := m.Result.SC
+	if !a.OK || a.BundleRef != "" || a.Bundle == "" {
+		t.Fatalf("%+v", a)
+	}
+	if b, _ := os.ReadFile(a.Bundle); !bytes.Equal(b, body) {
+		t.Fatal("the written bundle differs")
+	}
+}
+
+// TestStubSecondPushSameID: a push whose id is still being uploaded is
+// refused at once; the first goes on, and its call is sent once.
+func TestStubSecondPushSameID(t *testing.T) {
+	h := newStubHarness(t)
+	h.dials = make(chan struct{})
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("pack"), 0o600)
+	h.run(t, context.Background(), gitCall("7", pushArgs(bundle)))
+	h.run(t, context.Background(), gitCall("7", pushArgs(bundle)))
+	if got := h.toClient.next(t); !strings.Contains(got, "still being sent") || !strings.Contains(got, `"id":7`) {
+		t.Fatalf("the second push: %s", got)
+	}
+	h.dials <- struct{}{}
+	if got := h.toSvc.next(t); !strings.Contains(got, `"bundle_ref"`) {
+		t.Fatal(got)
+	}
+	h.toSvc.none(t, 200*time.Millisecond)
+}
