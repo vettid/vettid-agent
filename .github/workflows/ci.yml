@@ -528,7 +528,7 @@ jobs:
                    TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
                    TestStartInService/ctime-fail TestStartInService/disable-fail TestStartInService/sentinel TestStartInService/outlive TestStartInService/stdin-after-output \
                    TestStartInService/readonly TestStartInService/readonly-writable TestStartInService/cwd-outside \
-                   TestStartInService/readonly-writable-env TestStartInService/readonly-writable-key TestStartInService/cwd-outside-env TestStartInService/cwd-outside-key TestStartInService/cwd-case-env TestStartInService/report-differs-env \
+                   TestStartInService/readonly-writable-env TestStartInService/readonly-writable-key TestStartInService/cwd-outside-env TestStartInService/cwd-outside-key TestStartInService/cwd-case-env TestStartInService/report-differs-env TestStartInService/member-probe TestReadEnv \
                    TestCheckCwdReport TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
