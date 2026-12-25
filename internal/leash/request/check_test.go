@@ -284,3 +284,30 @@ func TestCatalogCheckWithheldSlowVerify(t *testing.T) {
 		t.Errorf("CatalogCheck: %v, want ErrNotInTime", err)
 	}
 }
+
+// TestCatalogCheckBudgetEndsDuringVerify: the answer without the value
+// comes within the budget, and the budget ends while the request asked
+// again waits for its session check. The call returns then, not after
+// the check and the second answer.
+func TestCatalogCheckBudgetEndsDuringVerify(t *testing.T) {
+	e := newEnv(t, func(n int, _ string) (*vaultconn.Response, error) {
+		if n == 1 {
+			return ok(`{"items":[],"withheld":true}`), nil
+		}
+		time.Sleep(3 * time.Second)
+		return ok(`{"items":[]}`), nil
+	}, func(o *Options) {
+		o.Attempt = 10 * time.Second
+	})
+	e.acc.mu.Lock()
+	e.acc.verifyDelay = time.Second
+	e.acc.mu.Unlock()
+	start := time.Now()
+	_, err := e.c.CatalogCheck(context.Background())
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Errorf("answered after %v: it waited past its budget for the request asked again", d)
+	}
+	if !errors.Is(err, ErrNotInTime) {
+		t.Errorf("CatalogCheck: %v, want ErrNotInTime", err)
+	}
+}

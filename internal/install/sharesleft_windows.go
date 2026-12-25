@@ -34,9 +34,10 @@ type sharesLeft struct {
 	Folders []string `json:"folders"`
 }
 
-// maxSharesLeft bounds the file, read and written: the record of the
-// shared folders' bound, since the list holds at most the folders the
-// record does, with less around each (chosen).
+// maxSharesLeft bounds the file, read and written: the bound of the
+// shared folders' record (chosen). The list can hold more folders than
+// the record, since an earlier list is merged into it; past the bound,
+// writing it fails, nothing is removed and every folder is reported.
 const maxSharesLeft = share.MaxFile
 
 // Test seams for the file, the real calls outside tests.

@@ -1146,11 +1146,14 @@ func (c *Client) askAgain(e *entry) bool {
 	abandoned := e.abandoned
 	// The answer in hand is now known to be a copy without the value: a
 	// call waiting for it stops now, before the session check below, which
-	// may take a while (its budget is over).
+	// may take a while (its budget is over). The answer is forgotten in
+	// the same step, so that a call whose budget ends during that check
+	// doesn't wait on the new channel for the next answer.
 	if e.reasked != nil {
 		close(e.reasked)
 	}
 	e.reasked = make(chan struct{})
+	e.arrived = time.Time{}
 	c.mu.Unlock()
 	switch {
 	case abandoned:
