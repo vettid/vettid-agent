@@ -110,6 +110,9 @@ type fakeAccess struct {
 	held     bool
 	verify   error
 	verifies int
+	// verifyDelay is how long Verify takes (a check with the vault after
+	// a resume or a clock jump).
+	verifyDelay time.Duration
 }
 
 func (a *fakeAccess) Ensure(context.Context) error {
@@ -130,6 +133,10 @@ func (a *fakeAccess) OnAnswer(code string, sentWith pairing.Access) {
 	a.sentWith = append(a.sentWith, sentWith)
 }
 func (a *fakeAccess) Verify(context.Context) error {
+	a.mu.Lock()
+	d := a.verifyDelay
+	a.mu.Unlock()
+	time.Sleep(d)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.verifies++
