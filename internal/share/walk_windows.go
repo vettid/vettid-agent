@@ -4,6 +4,7 @@ package share
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
@@ -74,7 +75,7 @@ var walkHook func(rel string)
 func walk(h windows.Handle, top *windows.SECURITY_DESCRIPTOR, a Accounts, giveBack, readOnly bool, tok windows.Token, until time.Time) (WalkResult, error) {
 	var res WalkResult
 	budget := maxEntries
-	w := walker{a: a, giveBack: giveBack, readOnly: readOnly, tok: tok, budget: &budget, res: &res, until: until, linked: map[string]bool{}}
+	w := walker{a: a, giveBack: giveBack, readOnly: readOnly, tok: tok, budget: &budget, res: &res, until: until, linked: map[[16]byte]bool{}}
 	return res, w.under(h, top, "", 0)
 }
 
@@ -88,8 +89,10 @@ type walker struct {
 	until    time.Time
 	// linked: the names of files with a second name counted already, so
 	// that one met again (its folder listed again) is counted and named
-	// once.
-	linked map[string]bool
+	// once; kept as a hash of the name (16 bytes of its SHA-256), so its
+	// size doesn't grow with the names' length (the walk's budget bounds
+	// their number).
+	linked map[[16]byte]bool
 }
 
 // under walks what is in the folder held as h, whose list is sd.
@@ -225,8 +228,8 @@ func (w *walker) entry(c windows.Handle, parent *windows.SECURITY_DESCRIPTOR, pa
 		case !owner.Equals(w.a.Member):
 			return &LinkedError{Path: path, Owner: accountName(owner)}
 		}
-		if !w.linked[path] {
-			w.linked[path] = true
+		if k := linkKey(path); !w.linked[k] {
+			w.linked[k] = true
 			w.res.Linked++
 			if len(w.res.LinkedPaths) < maxLinked {
 				w.res.LinkedPaths = append(w.res.LinkedPaths, path)
@@ -515,4 +518,10 @@ func listNames(h windows.Handle, budget *int) ([]string, []bool, error) {
 			off += int(next)
 		}
 	}
+}
+
+// linkKey is the walk's key for a name in linked.
+func linkKey(path string) [16]byte {
+	h := sha256.Sum256([]byte(path))
+	return [16]byte(h[:16])
 }
