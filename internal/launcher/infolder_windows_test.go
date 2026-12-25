@@ -12,7 +12,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// InFolderExact keeps case: proj and PROJ are two folders.
+// InFolderExact keeps case, the drive letter aside: proj and PROJ are
+// two folders.
 func TestInFolderExact(t *testing.T) {
 	for _, c := range []struct {
 		path, folder string
@@ -22,6 +23,9 @@ func TestInFolderExact(t *testing.T) {
 		{`C:\m\proj\src`, `C:\m\proj`, true},
 		{`C:\m\proj\src`, `C:\m\proj\`, true},
 		{`C:\m\PROJ\src`, `C:\m\proj`, false},
+		{`c:\m\proj\src`, `C:\m\proj`, true},
+		{`C:\m\proj`, `c:\m\proj`, true},
+		{`D:\m\proj`, `C:\m\proj`, false},
 		{`C:\m\PROJ`, `C:\m\proj`, false},
 		{`C:\m\projects`, `C:\m\proj`, false},
 		{`C:\x`, `C:\`, true},

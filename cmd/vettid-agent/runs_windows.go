@@ -986,7 +986,7 @@ func (ss *serviceSlots) arm(h holder, rr reservedRun, args []string, env []runs.
 		spec.Env = append(spec.Env, sec.name+"="+secretPath)
 	}
 	if rr.cwd != nil {
-		spec.Cwd, spec.CwdWithin, spec.CwdShared, spec.ReadOnly = rr.cwd.path, within, shared, !rr.cwd.entry.Write
+		spec.Cwd, spec.CwdWithin, spec.CwdEntry, spec.CwdShared, spec.ReadOnly = rr.cwd.path, within, rr.cwd.entry.Path, shared, !rr.cwd.entry.Write
 	}
 	if armHook != nil {
 		armHook(&spec)
@@ -1212,29 +1212,41 @@ func waitRun(ctx, stop context.Context, wait func(time.Duration) (uint32, error)
 }
 
 // shareFor is the share a member-folder cwd starts under (AGENT-PLAN
-// §4.9, A5.5a): a final share of this pairing holding c.path, else
-// cwd_not_allowed; and for a read-only entry, a share without write, else
-// TextCwdReadOnly. within is the deeper of the entry and the shared
-// folder (both hold c.path, so one holds the other): the launcher's held
-// folder must be in it. A record that can't be read starts no run in a
-// shared folder.
+// §4.9 "A run in a member folder, Windows", steps 4 and 5): the finished
+// share of this pairing that holds c.path, element by element with case
+// kept, the drive letter aside. None is cwd_not_allowed, the
+// working-folder text, or TextCwdCase when one holds it but for case. A
+// record that can't be read, or in which two shares hold it (share never
+// writes one), is run_failed, TextSharesUnreadable; the log says which.
+// For a read-only entry, a share with write is TextCwdReadOnly. within is
+// the deeper of the entry and the shared folder (both hold c.path, so one
+// holds the other): the launcher's held folder must be in it.
 func (ss *serviceSlots) shareFor(c *memberCwd) (within, shared string, err error) {
 	rs, err := share.Load(ss.dir)
 	if err != nil {
-		return "", "", cwdNotShared(fmt.Errorf("the record of shared folders: %w", err))
+		return "", "", sharesUnreadable(fmt.Errorf("the record of shared folders: %w", err))
 	}
-	best := -1
+	exact, folded := -1, false
 	for i, r := range rs {
-		if r.Usable() && launcher.InFolder(c.path, r.Folder) && (best < 0 || len(r.Folder) > len(rs[best].Folder)) {
-			best = i
+		switch {
+		case !r.Usable() || !launcher.InFolder(c.path, r.Folder):
+		case !launcher.InFolderExact(c.path, r.Folder):
+			folded = true
+		case exact >= 0:
+			return "", "", sharesUnreadable(fmt.Errorf("the record of shared folders: both %q and %q hold %q", rs[exact].Folder, r.Folder, c.path))
+		default:
+			exact = i
 		}
 	}
-	if best < 0 {
+	switch {
+	case exact < 0 && folded:
+		return "", "", &cwdRefused{text: TextCwdCase, err: fmt.Errorf("%q is in a finished share of this pairing only if case is ignored", c.path)}
+	case exact < 0:
 		return "", "", cwdNotShared(fmt.Errorf("%q is in no finished share of this pairing", c.path))
 	}
-	r := rs[best]
+	r := rs[exact]
 	if !c.entry.Write && r.Write {
-		return "", "", &cwdRefused{text: fmt.Sprintf(TextCwdReadOnly, r.Folder, ss.n)}
+		return "", "", &cwdRefused{text: fmt.Sprintf(TextCwdReadOnly, c.entry.Path, r.Folder, ss.n)}
 	}
 	within = c.entry.Path
 	if len(r.Folder) > len(within) {
@@ -1243,20 +1255,41 @@ func (ss *serviceSlots) shareFor(c *memberCwd) (within, shared string, err error
 	return within, r.Folder, nil
 }
 
-// cwdStepRefused is err, a start's refusal, as cwd_not_allowed when the
-// run's cwd is a member folder and the refusal is the folder's: the
-// launcher could not hold it (not shared with the runner, or not there),
-// its final path is outside the approved folder, or the program's token
-// may write in a read-only one (AGENT-PLAN §4.9). Otherwise err.
+// judgeShare is shareFor before the vault is asked, with nothing held:
+// it only spares asking for a run that would be refused; the reading
+// once the run is armed decides.
+func (ss *serviceSlots) judgeShare(c *memberCwd) error {
+	_, _, err := ss.shareFor(c)
+	return err
+}
+
+// sharesUnreadable is the refusal of a run whose record of shared
+// folders can't be read or contradicts itself.
+func sharesUnreadable(err error) *cwdRefused {
+	return &cwdRefused{code: runs.CodeRunFailed, text: TextSharesUnreadable, err: err}
+}
+
+// cwdStepRefused is err, a start's refusal, with AGENT-PLAN §4.9's code
+// and text when the run's cwd is a member folder and the refusal is the
+// folder's (steps 6 and 7): the launcher could not open it or refused
+// its path (run_failed, TextCwdNotOpenable), its final path is outside
+// the entry or the share (the working-folder text) or in one only if
+// case is ignored (TextCwdCase), or the program's token may write in a
+// read-only one (TextCwdReadOnly). Otherwise err, so a run in work/
+// keeps its "could not be started safely" text.
 func (ss *serviceSlots) cwdStepRefused(pr preparedRun, re *runstart.Error, err error) error {
 	if pr.shared == "" || re == nil || re.Started {
 		return err
 	}
 	switch re.Step {
-	case launcher.StepCwd, runstart.StepCwdOutside:
+	case launcher.StepCwd:
+		return &cwdRefused{code: runs.CodeRunFailed, text: TextCwdNotOpenable, err: err}
+	case runstart.StepCwdOutside:
 		return cwdNotShared(err)
+	case runstart.StepCwdCase:
+		return &cwdRefused{text: TextCwdCase, err: err}
 	case runstart.StepReadOnlyWrite:
-		return &cwdRefused{text: fmt.Sprintf(TextCwdReadOnly, pr.shared, ss.n), err: err}
+		return &cwdRefused{text: fmt.Sprintf(TextCwdReadOnly, pr.spec.CwdEntry, pr.shared, ss.n), err: err}
 	}
 	return err
 }

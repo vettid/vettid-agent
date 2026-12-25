@@ -276,6 +276,9 @@ type CatalogItem struct {
 	Programs []CatalogProgram `json:"programs,omitempty"`
 	Folders  []CatalogFolder  `json:"folders,omitzero"`
 	Hosts    []string         `json:"hosts,omitempty"`
+	// FoldersRefused: the vault's folders broke its own rules, so none
+	// is used and Folders is empty (checkFolders).
+	FoldersRefused bool `json:"-"`
 }
 
 // CatalogFolder is one of an item's folders (VAULT-MESSAGING 0.93.0

@@ -376,10 +376,12 @@ waits for no `share`: if one is running, it stops and changes nothing.
 
 **Run in a shared folder.** A run's `cwd` must be in a folder the item
 lists on the phone and in a finished share of this pairing; otherwise
-the run is refused (`cwd_not_allowed`) before it starts. The item's
-list is read when the run is asked for and again once the vault has
-answered (after the phone's approval, for a run that waited for it), and
-the second reading decides; if it can't be read then, nothing runs. For a folder
+the run is refused before it starts. The folder the phone approved, as
+the vault's answer names it, decides; until a vault sends it, nothing
+runs in a member folder. Folders are matched with their capitals as this
+computer shows them (only the drive letter's case is ignored): list a
+folder on the phone exactly so, and share it again if it is renamed in
+case only. For a folder
 the item lists as read only, the run is also refused while its share
 grants write, or while the run account may write or delete in the
 folder itself for any other reason: share it read only, or allow

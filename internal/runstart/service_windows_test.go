@@ -344,6 +344,9 @@ type scenario struct {
 	RunnerWrites bool `json:"runner_writes,omitempty"`
 	// Outside sets CwdWithin to a sibling of cwd.
 	Outside bool `json:"outside,omitempty"`
+	// OtherCase sets CwdEntry to cwd with its last element in capitals,
+	// as a member who listed the folder in other capitals than it has.
+	OtherCase bool `json:"other_case,omitempty"`
 }
 
 // slowLimit and slowSetUp: the SlowSetUp scenario's run time limit and
@@ -465,6 +468,7 @@ var scenarios = []scenario{
 	{Name: "readonly-writable-key", Way: WayKey, ReadOnly: true, RunnerWrites: true},
 	{Name: "cwd-outside-env", Way: WayEnv, Outside: true},
 	{Name: "cwd-outside-key", Way: WayKey, Outside: true},
+	{Name: "cwd-case-env", Way: WayEnv, OtherCase: true},
 }
 
 // TestStartServiceHelper is the service's side, run by the SCM.
@@ -629,6 +633,11 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	spec.ReadOnly = sc.ReadOnly
 	if sc.Outside {
 		spec.CwdWithin = filepath.Join(run, "cw")
+	}
+	if sc.OtherCase {
+		// (A name with no lower-case letter would run, and fail the
+		// scenario's check.)
+		spec.CwdEntry = filepath.Join(filepath.Dir(cwd), strings.ToUpper(filepath.Base(cwd)))
 	}
 	if sc.Way == WayEnv || sc.Way == WayStdin || sc.Way == WayKey {
 		spec.Value = scenarioValue(sc)
@@ -1173,6 +1182,14 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 			want = StepReadOnlyWrite
 		}
 		refused(want)
+		if o.SecretWritten || o.Resumed || o.Ran {
+			t.Errorf("secret written %v, program resumed %v, marker %v; want none", o.SecretWritten, o.Resumed, o.Ran)
+		}
+		return
+	case "cwd-case-env":
+		// Decided on the early report: the value never reaches the
+		// launcher.
+		refused(StepCwdCase)
 		if o.SecretWritten || o.Resumed || o.Ran {
 			t.Errorf("secret written %v, program resumed %v, marker %v; want none", o.SecretWritten, o.Resumed, o.Ran)
 		}

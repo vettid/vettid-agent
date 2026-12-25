@@ -50,6 +50,8 @@ type fakeSlotOps struct {
 	launchCtx context.Context
 	// armCwd is the member folder armRun was given.
 	armCwd *memberCwd
+	// shareErr is judgeShare's answer.
+	shareErr error
 }
 
 // add records a call.
@@ -69,6 +71,11 @@ func (f *fakeSlotOps) seen() []string {
 func (f *fakeSlotOps) reserveRun(_ context.Context, _ holder, program string) (reservedRun, runOutcome, bool) {
 	f.add("reserve " + program)
 	return reservedRun{path: program, sha: strings.Repeat("ab", 32)}, f.reserveO, f.reserveOK
+}
+
+func (f *fakeSlotOps) judgeShare(c *memberCwd) error {
+	f.add("judge " + c.path)
+	return f.shareErr
 }
 
 func (f *fakeSlotOps) releaseRun(holder, reservedRun) error {
@@ -125,6 +132,10 @@ type fakeAsker struct {
 	folders  []request.CatalogFolder
 	catalog  func() (*request.Outcome, error)
 	catalogs int
+	// item, if set, is testRunItem's catalog entry in place of one with
+	// the run way and folders; noItem leaves the item out.
+	item   *request.CatalogItem
+	noItem bool
 }
 
 func (a *fakeAsker) Catalog(context.Context) (*request.Outcome, error) {
@@ -132,10 +143,15 @@ func (a *fakeAsker) Catalog(context.Context) (*request.Outcome, error) {
 	if a.catalog != nil {
 		return a.catalog()
 	}
-	return &request.Outcome{Result: &request.Result{Op: request.OpCatalog, Catalog: []request.CatalogItem{
-		{ItemID: "01JB2Z6V9K3M4N5P6Q7R8S9XY0", Folders: []request.CatalogFolder{{Path: `C:\work`, Write: true}}},
-		{ItemID: testRunItem, Folders: a.folders},
-	}}}, nil
+	items := []request.CatalogItem{{ItemID: "01JB2Z6V9K3M4N5P6Q7R8S9XY0", Ways: []string{"run"}, Folders: []request.CatalogFolder{{Path: `C:\work`, Write: true}}}}
+	switch {
+	case a.noItem:
+	case a.item != nil:
+		items = append(items, *a.item)
+	default:
+		items = append(items, request.CatalogItem{ItemID: testRunItem, Ways: []string{"run"}, Folders: a.folders})
+	}
+	return &request.Outcome{Result: &request.Result{Op: request.OpCatalog, Catalog: items}}, nil
 }
 
 func (a *fakeAsker) Run(ctx context.Context, r request.RunRequest) (*request.Outcome, error) {
@@ -238,25 +254,32 @@ func TestToolRunMemberCwd(t *testing.T) {
 		folders []request.CatalogFolder
 		want    request.CatalogFolder
 	}{
-		{`C:\M\Proj\src`, []request.CatalogFolder{{Path: `C:\m\docs`, Write: true}, {Path: `C:\m\proj`}}, request.CatalogFolder{Path: `C:\m\proj`}},
+		{`C:\m\proj\src`, []request.CatalogFolder{{Path: `C:\m\docs`, Write: true}, {Path: `C:\m\proj`}}, request.CatalogFolder{Path: `C:\m\proj`}},
 		{`C:\m\docs`, []request.CatalogFolder{{Path: `C:\m\docs`, Write: true}}, request.CatalogFolder{Path: `C:\m\docs`, Write: true}},
-		{`C:\m\a\b`, []request.CatalogFolder{{Path: `C:\m`, Write: true}, {Path: `C:\m\a`}}, request.CatalogFolder{Path: `C:\m\a`}},
-		{`C:\m\a\b`, []request.CatalogFolder{{Path: `C:\m\a`, Write: true}, {Path: `C:\m`}}, request.CatalogFolder{Path: `C:\m\a`}},
+		{`c:\m\proj\src`, []request.CatalogFolder{{Path: `C:\m\proj`}}, request.CatalogFolder{Path: `C:\m\proj`}},
 	} {
 		f := &fakeSlotOps{reserveOK: true, armOK: true, reserveO: runOutcome{Slot: 1},
 			launched: runOutcome{Slot: 1, Started: true, Exited: true, LinkRead: true}}
 		a := &fakeAsker{folders: tc.folders}
-		a.answer = valueAnswer(a, "v")
+		approved := tc.want
+		a.answer = func(context.Context) (*request.Outcome, error) {
+			a.value = []byte("v")
+			return &request.Outcome{RequestID: testRunID, Result: &request.Result{Op: request.OpRun,
+				Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: a.value, Folders: true, Cwd: &approved}}}, nil
+		}
 		c := call("env", "TOKEN")
 		c.Cwd = tc.cwd
 		if _, err := newTestToolRuns(f, a).Run(memberCtx(), c); err != nil {
 			t.Fatalf("%s: %v", tc.cwd, err)
 		}
-		if len(a.got) != 1 || a.got[0].Cwd != tc.cwd || a.catalogs != 2 {
+		if len(a.got) != 1 || a.got[0].Cwd != tc.cwd || a.catalogs != 1 {
 			t.Errorf("%s: sent %+v, %d catalog reads", tc.cwd, a.got, a.catalogs)
 		}
 		if f.armCwd == nil || f.armCwd.path != tc.cwd || f.armCwd.entry != tc.want {
 			t.Errorf("%s: armed with %+v, want %+v", tc.cwd, f.armCwd, tc.want)
+		}
+		if calls := f.seen(); len(calls) == 0 || calls[0] != "judge "+tc.cwd {
+			t.Errorf("%s: the share was not judged first: %q", tc.cwd, calls)
 		}
 	}
 	f := &fakeSlotOps{reserveOK: true, armOK: true, reserveO: runOutcome{Slot: 1},
@@ -268,49 +291,45 @@ func TestToolRunMemberCwd(t *testing.T) {
 	}
 }
 
-// TestToolRunCwdReadAgain: a member folder's entry is decided again on
-// a catalog read made after the vault's answer, whether it came within
-// the call or late (held for approval): a folder turned read only
-// meanwhile is armed read only; one taken out is cwd_not_allowed; a
-// catalog not read then, for any reason, refuses the run with
-// TextCwdNoCatalog. A refused run is never armed and its slot is given
-// back.
-func TestToolRunCwdReadAgain(t *testing.T) {
-	rw := []request.CatalogFolder{{Path: `C:\m\proj`, Write: true}}
-	catalogItem := func(fs []request.CatalogFolder) *request.Outcome {
-		return &request.Outcome{Result: &request.Result{Op: request.OpCatalog, Catalog: []request.CatalogItem{{ItemID: testRunItem, Folders: fs}}}}
-	}
+// TestToolRunApprovedFolder: for a run in a member folder, the entry
+// the vault's answer names (folders.cwd, VAULT-MESSAGING 0.100.31)
+// decides, within the call or late, never the catalog's: its write says
+// whether the run is read only. An answer without folders is
+// vault_too_old; one whose entry is missing, does not hold cwd (case
+// kept) or is not clean is run_failed, "Folder check failed". Either
+// starts nothing, is never armed, gives the slot back and wipes the
+// value. The catalog is read once, before the vault is asked.
+func TestToolRunApprovedFolder(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		for _, tc := range []struct {
-			desc   string
-			second func() (*request.Outcome, error)
-			code   string
-			text   string
+			desc     string
+			approved *request.CatalogFolder
+			want     *request.CatalogFolder
+			// noFolders: the answer has no folders member (a vault
+			// before 0.100.31).
+			noFolders bool
 		}{
-			{desc: "turned read only", second: func() (*request.Outcome, error) {
-				return catalogItem([]request.CatalogFolder{{Path: `C:\m\proj`}}), nil
-			}},
-			{desc: "taken out", second: func() (*request.Outcome, error) { return catalogItem(nil), nil },
-				code: "cwd_not_allowed", text: request.TextCwdNotShared},
-			{desc: "pending", second: func() (*request.Outcome, error) { return &request.Outcome{Pending: true, RequestID: "c"}, nil },
-				code: "run_failed", text: TextCwdNoCatalog},
-			{desc: "refused", second: func() (*request.Outcome, error) { return nil, &request.Error{Code: "vault_locked", Text: "locked"} },
-				code: "run_failed", text: TextCwdNoCatalog},
+			{desc: "no folders", noFolders: true},
+			{desc: "read only", approved: &request.CatalogFolder{Path: `C:\m\proj`}, want: &request.CatalogFolder{Path: `C:\m\proj`}},
+			{desc: "with write", approved: &request.CatalogFolder{Path: `C:\m\proj`, Write: true}, want: &request.CatalogFolder{Path: `C:\m\proj`, Write: true}},
+			{desc: "the folder itself", approved: &request.CatalogFolder{Path: `C:\m\proj\src`}, want: &request.CatalogFolder{Path: `C:\m\proj\src`}},
+			{desc: "none named"},
+			{desc: "another folder", approved: &request.CatalogFolder{Path: `C:\m\docs`, Write: true}},
+			{desc: "another case", approved: &request.CatalogFolder{Path: `C:\m\Proj`, Write: true}},
+			{desc: "inside cwd", approved: &request.CatalogFolder{Path: `C:\m\proj\src\x`, Write: true}},
+			{desc: "not clean", approved: &request.CatalogFolder{Path: `C:\m\proj\..\proj`, Write: true}},
 		} {
 			desc := fmt.Sprintf("%s (late %v)", tc.desc, late)
 			f := &fakeSlotOps{reserveOK: true, armOK: true, reserveO: runOutcome{Slot: 1},
 				launched: runOutcome{Slot: 1, Started: true, Exited: true, LinkRead: true}}
-			a := &fakeAsker{}
-			a.catalog = func() (*request.Outcome, error) {
-				if a.catalogs == 1 {
-					return catalogItem(rw), nil
-				}
-				return tc.second()
-			}
+			a := &fakeAsker{folders: []request.CatalogFolder{{Path: `C:\m\proj`, Write: true}}}
+			res := &request.Result{Op: request.OpRun, Run: &request.RunValue{ItemID: testRunItem, FieldID: "pw", Value: []byte("S3cret"), Folders: !tc.noFolders, Cwd: tc.approved}}
 			if late {
 				a.answer = pendingAnswer(a, false)
 			} else {
-				a.answer = valueAnswer(a, "v")
+				a.answer = func(context.Context) (*request.Outcome, error) {
+					return &request.Outcome{RequestID: testRunID, Result: res}, nil
+				}
 			}
 			c := call("env", "TOKEN")
 			c.Cwd = `C:\m\proj\src`
@@ -320,19 +339,23 @@ func TestToolRunCwdReadAgain(t *testing.T) {
 				if err != nil || o == nil || o.Pending == nil {
 					t.Fatalf("%s: %+v %v", desc, o, err)
 				}
-				a.got[0].Late(testRunID, &request.Result{Op: request.OpRun, Run: &request.RunValue{Value: []byte("S3cret")}}, nil)
+				a.got[0].Late(testRunID, res, nil)
 				o, _, err = statusWhen(t, tr, func(o *mcp.RunOutcome, err error) bool { return err != nil || o.Answer != nil })
 			}
 			code, text := codeOf(err)
-			if a.catalogs != 2 || code != tc.code || (tc.text != "" && text != tc.text) {
-				t.Errorf("%s: %d catalog reads, %+v %q %q", desc, a.catalogs, o, code, text)
-			}
 			calls := f.seen()
 			switch {
-			case tc.code == "" && (f.armCwd == nil || f.armCwd.entry != request.CatalogFolder{Path: `C:\m\proj`}):
-				t.Errorf("%s: armed with %+v, want the entry read only", desc, f.armCwd)
-			case tc.code != "" && (slices.Contains(calls, "arm") || !slices.Contains(calls, "release")):
-				t.Errorf("%s: calls %q", desc, calls)
+			case a.catalogs != 1:
+				t.Errorf("%s: %d catalog reads, want 1", desc, a.catalogs)
+			case tc.want != nil && (err != nil || f.armCwd == nil || f.armCwd.entry != *tc.want):
+				t.Errorf("%s: %v, armed with %+v, want %+v", desc, err, f.armCwd, tc.want)
+			case tc.noFolders && (code != "vault_too_old" || text != TextOldVaultFolders || slices.Contains(calls, "arm") || !slices.Contains(calls, "release")):
+				t.Errorf("%s: %+v %q %q, calls %q", desc, o, code, text, calls)
+			case tc.want == nil && !tc.noFolders && (code != "run_failed" || text != TextCwdNoCatalog || slices.Contains(calls, "arm") || !slices.Contains(calls, "release")):
+				t.Errorf("%s: %+v %q %q, calls %q", desc, o, code, text, calls)
+			}
+			if tc.want == nil && strings.Trim(string(res.Run.Value), "\x00") != "" {
+				t.Errorf("%s: the value was not wiped", desc)
 			}
 		}
 	}
@@ -352,9 +375,25 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 		reserveOK bool
 		folders   []request.CatalogFolder
 		catalog   func() (*request.Outcome, error)
+		item      *request.CatalogItem
+		noItem    bool
+		shareErr  error
 	}{
 		// A cwd in none of the item's folders (another item's here).
-		{desc: "cwd", edit: func(c *mcp.RunCall) { c.Cwd = `C:\work` }, code: "cwd_not_allowed", text: request.TextCwdNotShared},
+		{desc: "cwd", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, edit: func(c *mcp.RunCall) { c.Cwd = `C:\work` }, code: "cwd_not_allowed", text: request.TextCwdNotShared},
+		{desc: "cwd in another case", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\Proj` },
+			code: "cwd_not_allowed", text: request.TextCwdNotShared},
+		{desc: "folders refused", item: &request.CatalogItem{ItemID: testRunItem, Ways: []string{"run"}, Folders: []request.CatalogFolder{}, FoldersRefused: true},
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "cwd_not_allowed", text: request.TextCwdNotShared},
+		{desc: "no folders", item: &request.CatalogItem{ItemID: testRunItem, Ways: []string{"run"}},
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "vault_too_old", text: TextOldVaultFolders},
+		{desc: "no run way", item: &request.CatalogItem{ItemID: testRunItem, Ways: []string{"use"}, Folders: []request.CatalogFolder{{Path: `C:\m\proj`}}},
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "way_not_allowed", text: fmt.Sprintf(request.TextWayNotAllowed, "use")},
+		{desc: "item gone", noItem: true, edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "forbidden"},
+		{desc: "share refused", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, shareErr: sharesUnreadable(errors.New("x")),
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "run_failed", text: TextSharesUnreadable},
+		{desc: "share in another case", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, shareErr: &cwdRefused{text: TextCwdCase},
+			edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\proj` }, code: "cwd_not_allowed", text: TextCwdCase},
 		{desc: "cwd beside a folder", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, edit: func(c *mcp.RunCall) { c.Cwd = `C:\m\project` },
 			code: "cwd_not_allowed", text: request.TextCwdNotShared},
 		{desc: "cwd above a folder", folders: []request.CatalogFolder{{Path: `C:\m\proj`}}, edit: func(c *mcp.RunCall) { c.Cwd = `C:\m` },
@@ -378,8 +417,8 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 			code: "program_not_found", text: TextProgramNotFound},
 		{desc: "held runs", reserveO: runOutcome{Err: errors.New("runs are held")}, reserved: true, code: "run_failed", text: TextRunFailed},
 	} {
-		f := &fakeSlotOps{reserveOK: tc.reserveOK, reserveO: tc.reserveO}
-		a := &fakeAsker{folders: tc.folders, catalog: tc.catalog}
+		f := &fakeSlotOps{reserveOK: tc.reserveOK, reserveO: tc.reserveO, shareErr: tc.shareErr}
+		a := &fakeAsker{folders: tc.folders, catalog: tc.catalog, item: tc.item, noItem: tc.noItem}
 		a.answer = valueAnswer(a, "v")
 		c := call("env", "TOKEN")
 		if tc.edit != nil {
@@ -393,12 +432,14 @@ func TestToolRunRefusedBeforeSend(t *testing.T) {
 		if len(a.got) != 0 {
 			t.Errorf("%s: item.run was sent", tc.desc)
 		}
+		// Judging the share holds nothing: only a reservation counts.
+		calls := slices.DeleteFunc(f.seen(), func(c string) bool { return strings.HasPrefix(c, "judge ") })
 		if want := 0; tc.reserved {
 			want = 1
-			if len(f.seen()) != want || !strings.HasPrefix(f.seen()[0], "reserve") {
+			if len(calls) != want || !strings.HasPrefix(calls[0], "reserve") {
 				t.Errorf("%s: calls %q", tc.desc, f.seen())
 			}
-		} else if len(f.seen()) != 0 {
+		} else if len(calls) != 0 {
 			t.Errorf("%s: calls %q", tc.desc, f.seen())
 		}
 	}

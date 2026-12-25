@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -73,7 +72,7 @@ func parse(e *entry, body json.RawMessage) (*Result, error) {
 					it.Programs[j].Env = []string{}
 				}
 			}
-			it.Folders = cleanFolders(it.Folders)
+			it.Folders, it.FoldersRefused = checkFolders(it.Folders)
 		}
 		items := *b.Items
 		if items == nil {
@@ -176,30 +175,39 @@ func base64Bytes(raw json.RawMessage) ([]byte, bool) {
 	return out[:n], true
 }
 
-// cleanFolders keeps the folders whose path is a clean absolute path,
-// not a root (CwdProblem, as the vault requires them), one of any two
-// with the same path (case ignored), read only if either is, at most
-// MaxFolders (chosen; not in the spec): a folder left out is one a run
-// can't use, never one it can, and a repeat never adds write.
-func cleanFolders(fs []CatalogFolder) []CatalogFolder {
+// checkFolders passes an item's folders on as the vault gave them, or,
+// if the list breaks the vault's own rules (VAULT-MESSAGING §10.11: more
+// than MaxFolders entries, a path not clean and absolute (CwdProblem), a
+// root, two equal without case or one inside another), none of them:
+// an empty list, and refused true (AGENT-PLAN §4.9 "A run in a member
+// folder, Windows", step 2). Nothing is dropped singly. No list stays
+// none (a vault before 0.93.0).
+func checkFolders(fs []CatalogFolder) ([]CatalogFolder, bool) {
 	if fs == nil {
-		return nil
+		return nil, false
 	}
-	out := []CatalogFolder{}
-	for _, f := range fs {
+	if len(fs) > MaxFolders {
+		return []CatalogFolder{}, true
+	}
+	keys := make([]string, len(fs))
+	for i, f := range fs {
 		if CwdProblem(f.Path) != "" || f.Path == "/" || len(f.Path) == 3 && f.Path[1] == ':' {
-			continue
+			return []CatalogFolder{}, true
 		}
-		// A repeat is looked for past the cap too, so a read-only one
-		// there still counts.
-		if i := slices.IndexFunc(out, func(g CatalogFolder) bool { return strings.EqualFold(g.Path, f.Path) }); i >= 0 {
-			out[i].Write = out[i].Write && f.Write
-			continue
-		}
-		if len(out) == MaxFolders {
-			continue
-		}
-		out = append(out, f)
+		keys[i] = folderKey(f.Path)
 	}
-	return out
+	for i := range keys {
+		for j := range keys {
+			if i != j && (keys[i] == keys[j] || strings.HasPrefix(keys[i], keys[j]+"/")) {
+				return []CatalogFolder{}, true
+			}
+		}
+	}
+	return fs, false
+}
+
+// folderKey is p for comparing folders without case: / for \, case
+// folded.
+func folderKey(p string) string {
+	return strings.ToLower(strings.ToUpper(strings.ReplaceAll(p, `\`, "/")))
 }

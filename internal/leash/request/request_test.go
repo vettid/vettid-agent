@@ -1176,10 +1176,11 @@ func TestLockedVaultClockWrong(t *testing.T) {
 }
 
 // TestCatalogFolders: an item's folders (VAULT-MESSAGING 0.93.0) are
-// passed on, write false when absent; a path that is not a clean
-// absolute path, a root, a repeat or a 17th is left out, a repeat
-// (case ignored, past the 16th too) leaving its path read only if
-// either is; an empty list stays one, and none stays none.
+// passed on as given, write false when absent; a list that breaks the
+// vault's own rules (a path not clean and absolute, a root, two equal
+// without case, one inside another, a 17th) is not used at all: empty,
+// FoldersRefused (AGENT-PLAN §4.9, step 2). An empty list stays one, and
+// none stays none.
 func TestCatalogFolders(t *testing.T) {
 	var next string
 	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(next), nil }, nil)
@@ -1194,23 +1195,39 @@ func TestCatalogFolders(t *testing.T) {
 		}
 		return out.Result.Catalog[0]
 	}
-	next = item(`,"folders":[{"path":"C:\\m\\proj","write":true},{"path":"C:\\m\\docs"},{"path":"c:\\M\\PROJ"},` +
-		`{"path":"C:\\"},{"path":"/"},{"path":"C:\\m\\..\\x"},{"path":"proj"},{"path":"C:\\m\\x\\"}]`)
-	if it := get(); !slices.Equal(it.Folders, []CatalogFolder{{`C:\m\proj`, false}, {`C:\m\docs`, false}}) {
-		t.Errorf("folders %+v", it.Folders)
+	next = item(`,"folders":[{"path":"C:\\m\\proj","write":true},{"path":"C:\\m\\docs"},{"path":"/m/x"}]`)
+	if it := get(); it.FoldersRefused || !slices.Equal(it.Folders, []CatalogFolder{{`C:\m\proj`, true}, {`C:\m\docs`, false}, {"/m/x", false}}) {
+		t.Errorf("folders %+v", it)
 	}
-	next = item(`,"folders":[{"path":"C:\\m\\proj"},{"path":"C:\\M\\Proj","write":true},{"path":"C:\\m\\docs","write":true},{"path":"C:\\m\\docs","write":true}]`)
-	if it := get(); !slices.Equal(it.Folders, []CatalogFolder{{`C:\m\proj`, false}, {`C:\m\docs`, true}}) {
-		t.Errorf("repeats: %+v", it.Folders)
+	for _, bad := range []string{
+		`{"path":"C:\\m\\proj"},{"path":"c:\\M\\PROJ","write":true}`,
+		`{"path":"C:\\m\\proj"},{"path":"C:/m/proj"}`,
+		`{"path":"C:\\m"},{"path":"C:\\m\\proj"}`,
+		`{"path":"C:\\m\\Proj\\a"},{"path":"C:\\m\\proj"}`,
+		`{"path":"/m"},{"path":"/m/a"}`,
+		`{"path":"C:\\"}`, `{"path":"/"}`, `{"path":"C:\\m\\..\\x"}`, `{"path":"proj"}`, `{"path":"C:\\m\\x\\"}`,
+	} {
+		next = item(`,"folders":[{"path":"C:\\m\\docs","write":true},` + bad + `]`)
+		if it := get(); !it.FoldersRefused || it.Folders == nil || len(it.Folders) != 0 {
+			t.Errorf("%s: %+v", bad, it)
+		}
 	}
 	var many []string
 	for i := range 17 {
-		many = append(many, fmt.Sprintf(`{"path":"/m/f%d","write":true}`, i))
+		many = append(many, fmt.Sprintf(`{"path":"/m/f%d"}`, i))
 	}
-	many = append(many, `{"path":"/m/f3"}`)
+	next = item(`,"folders":[` + strings.Join(many[:16], ",") + `]`)
+	if it := get(); it.FoldersRefused || len(it.Folders) != MaxFolders {
+		t.Errorf("16 folders: %+v", it)
+	}
 	next = item(`,"folders":[` + strings.Join(many, ",") + `]`)
-	if it := get(); len(it.Folders) != MaxFolders || it.Folders[15].Path != "/m/f15" || it.Folders[3].Write || !it.Folders[2].Write {
-		t.Errorf("17 folders and a repeat: %+v", it.Folders)
+	if it := get(); !it.FoldersRefused || len(it.Folders) != 0 {
+		t.Errorf("17 folders: %+v", it)
+	}
+	// Siblings with a common prefix are not nested.
+	next = item(`,"folders":[{"path":"C:\\m\\proj"},{"path":"C:\\m\\project"}]`)
+	if it := get(); it.FoldersRefused || len(it.Folders) != 2 {
+		t.Errorf("siblings: %+v", it)
 	}
 	next = item(`,"folders":[]`)
 	if it := get(); it.Folders == nil || len(it.Folders) != 0 {

@@ -499,7 +499,7 @@ func TestArmMemberCwd(t *testing.T) {
 	}
 	var re *request.Error
 	if err := (&toolRuns{log: f.ss.log}).refusal(o.Err); !errors.As(err, &re) || re.Code != "cwd_not_allowed" || re.Where != "cwd" ||
-		re.Text != fmt.Sprintf(TextCwdReadOnly, `C:\m\rw`, "test") {
+		re.Text != fmt.Sprintf(TextCwdReadOnly, `C:\m\rw`, `C:\m\rw`, "test") {
 		t.Errorf("the refusal: %v", err)
 	}
 	if len(got) != 0 || f.attemptMarked(t, 1) {
@@ -518,8 +518,8 @@ func TestArmMemberCwd(t *testing.T) {
 	if !ok {
 		t.Fatalf("armed in a read-only share: %v", o.Err)
 	}
-	if pr.spec.Cwd != `C:\m\ro\src\x` || pr.spec.CwdWithin != `C:\m\ro\src` || pr.spec.CwdShared != `C:\m\ro` || !pr.spec.ReadOnly || pr.shared != `C:\m\ro` {
-		t.Errorf("spec cwd %q within %q shared %q read-only %v, shared %q", pr.spec.Cwd, pr.spec.CwdWithin, pr.spec.CwdShared, pr.spec.ReadOnly, pr.shared)
+	if pr.spec.Cwd != `C:\m\ro\src\x` || pr.spec.CwdWithin != `C:\m\ro\src` || pr.spec.CwdEntry != `C:\m\ro\src` || pr.spec.CwdShared != `C:\m\ro` || !pr.spec.ReadOnly || pr.shared != `C:\m\ro` {
+		t.Errorf("spec cwd %q within %q entry %q shared %q read-only %v, shared %q", pr.spec.Cwd, pr.spec.CwdWithin, pr.spec.CwdEntry, pr.spec.CwdShared, pr.spec.ReadOnly, pr.shared)
 	}
 	o = f.ss.launch(context.Background(), f.h, pr, time.Second, runFiles{}, o)
 	if len(got) != 1 || got[0].Cwd != `C:\m\ro\src\x` {

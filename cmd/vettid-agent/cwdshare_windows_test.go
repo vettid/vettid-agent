@@ -24,16 +24,20 @@ func writeShares(t *testing.T, dir, body string) {
 	}
 }
 
-// TestShareFor: a member-folder cwd starts only in a final share of the
-// pairing that holds it; a read-only entry under a share with write is
-// refused with the §11 text naming the shared folder and the pairing;
-// the launcher's folder must be in the deeper of the entry and the share.
+// TestShareFor: a member-folder cwd starts only in a finished share of
+// the pairing that holds it, element by element with case kept, the
+// drive letter aside (AGENT-PLAN §4.9, step 4): one that holds it but
+// for case is "Folder name differs in capitals". A read-only entry under
+// a share with write is refused with the §11 text naming the entry, the
+// shared folder and the pairing (step 5). The launcher's folder must be
+// in the deeper of the entry and the share.
 func TestShareFor(t *testing.T) {
 	dir := t.TempDir()
 	ss := &serviceSlots{n: "work", dir: dir}
 	writeShares(t, dir, `{"shares":[`+
 		`{"folder":"C:\\m\\rw","write":true,"state":"final"},`+
 		`{"folder":"C:\\m\\ro","write":false,"state":"final"},`+
+		`{"folder":"C:\\m\\Cs","write":false,"state":"final"},`+
 		`{"folder":"C:\\m\\half","write":false,"state":"pending"},`+
 		`{"folder":"C:\\m\\going","write":false,"state":"removing"}]}`)
 	for _, tc := range []struct {
@@ -43,10 +47,15 @@ func TestShareFor(t *testing.T) {
 		text   string
 	}{
 		{`C:\m\rw\src`, request.CatalogFolder{Path: `C:\m\rw`, Write: true}, `C:\m\rw`, ""},
-		{`C:\M\RO\src`, request.CatalogFolder{Path: `C:\m\ro\src`}, `C:\m\ro\src`, ""},
+		{`c:\m\ro\src`, request.CatalogFolder{Path: `c:\m\ro\src`}, `c:\m\ro\src`, ""},
 		{`C:\m\ro\src`, request.CatalogFolder{Path: `C:\m`, Write: true}, `C:\m\ro`, ""},
-		{`C:\m\rw\src`, request.CatalogFolder{Path: `C:\m\rw`}, "",
-			fmt.Sprintf(TextCwdReadOnly, `C:\m\rw`, "work")},
+		{`C:\m\rw\src`, request.CatalogFolder{Path: `C:\m\rw\src`}, "",
+			fmt.Sprintf(TextCwdReadOnly, `C:\m\rw\src`, `C:\m\rw`, "work")},
+		{`C:\m\rw\src`, request.CatalogFolder{Path: `C:\m`}, "",
+			fmt.Sprintf(TextCwdReadOnly, `C:\m`, `C:\m\rw`, "work")},
+		{`C:\M\RO\src`, request.CatalogFolder{Path: `C:\M\RO\src`}, "", TextCwdCase},
+		{`C:\m\cs`, request.CatalogFolder{Path: `C:\m\cs`}, "", TextCwdCase},
+		{`C:\m\Cs`, request.CatalogFolder{Path: `C:\m\Cs`}, `C:\m\Cs`, ""},
 		{`C:\m\half`, request.CatalogFolder{Path: `C:\m\half`}, "", request.TextCwdNotShared},
 		{`C:\m\going\x`, request.CatalogFolder{Path: `C:\m\going`}, "", request.TextCwdNotShared},
 		{`C:\m\rwx`, request.CatalogFolder{Path: `C:\m\rwx`, Write: true}, "", request.TextCwdNotShared},
@@ -57,25 +66,29 @@ func TestShareFor(t *testing.T) {
 		switch {
 		case tc.text == "" && (err != nil || within != tc.within || shared == ""):
 			t.Errorf("%s: %q %q %v, want within %q", tc.cwd, within, shared, err, tc.within)
-		case tc.text != "" && (!errors.As(err, &ce) || ce.text != tc.text):
-			t.Errorf("%s: %v, want %q", tc.cwd, err, tc.text)
+		case tc.text != "" && (!errors.As(err, &ce) || ce.text != tc.text || ce.code != ""):
+			t.Errorf("%s: %v, want cwd_not_allowed %q", tc.cwd, err, tc.text)
 		}
 	}
-	// A record that can't be read starts no run in a shared folder; nor
-	// does none at all. The member is told the folder is not shared; the
-	// log says what it was (TestRefusalLogsCause).
-	for _, body := range []string{`{"shares":[{"folder":"C:\\m\\rw","state":"final"}]}`, ""} {
-		if body == "" {
-			os.Remove(filepath.Join(dir, "shares.json"))
-		} else {
-			writeShares(t, dir, body)
-		}
-		var ce *cwdRefused
+	// No record at all: not shared.
+	os.Remove(filepath.Join(dir, "shares.json"))
+	var ce *cwdRefused
+	if _, _, err := ss.shareFor(&memberCwd{path: `C:\m\rw`, entry: request.CatalogFolder{Path: `C:\m\rw`, Write: true}}); !errors.As(err, &ce) || ce.text != request.TextCwdNotShared {
+		t.Errorf("no record: %v", err)
+	}
+	// A record that can't be read, or in which two shares hold the cwd
+	// with case: run_failed, "Shared folders not readable", the log
+	// saying which (TestRefusalLogsCause).
+	for _, body := range []string{
+		`{"shares":[{"folder":"C:\\m\\rw","state":"final"}]}`,
+		`{"shares":[{"folder":"C:\\m","write":false,"state":"final"},{"folder":"C:\\m\\rw","write":false,"state":"final"}]}`,
+	} {
+		writeShares(t, dir, body)
 		_, _, err := ss.shareFor(&memberCwd{path: `C:\m\rw`, entry: request.CatalogFolder{Path: `C:\m\rw`, Write: true}})
-		if !errors.As(err, &ce) || ce.text != request.TextCwdNotShared {
+		if !errors.As(err, &ce) || ce.code != "run_failed" || ce.text != TextSharesUnreadable {
 			t.Errorf("record %q: %v", body, err)
 		}
-		if body != "" && !strings.Contains(err.Error(), "the record of shared folders: ") {
+		if err != nil && !strings.Contains(err.Error(), "the record of shared folders: ") {
 			t.Errorf("record %q: the reason %q does not name the record", body, err)
 		}
 	}
@@ -87,8 +100,8 @@ func TestShareFor(t *testing.T) {
 func TestRefusalLogsCause(t *testing.T) {
 	var buf bytes.Buffer
 	tr := &toolRuns{log: slog.New(slog.NewTextHandler(&buf, nil))}
-	err := tr.refusal(cwdNotShared(fmt.Errorf("the record of shared folders: %w", errors.New("not of its form"))))
-	if code, text := codeOf(err); code != "cwd_not_allowed" || text != request.TextCwdNotShared {
+	err := tr.refusal(sharesUnreadable(fmt.Errorf("the record of shared folders: %w", errors.New("not of its form"))))
+	if code, text := codeOf(err); code != "run_failed" || text != TextSharesUnreadable {
 		t.Errorf("answer %q %q", code, text)
 	}
 	if !strings.Contains(buf.String(), "the record of shared folders: not of its form") {
@@ -97,22 +110,30 @@ func TestRefusalLogsCause(t *testing.T) {
 }
 
 // TestCwdStepRefused: for a member-folder run, a refusal at the working
-// folder's steps is cwd_not_allowed; for a work/ run, or another step, or
-// a run already started, it is left as it is.
+// folder's steps gets AGENT-PLAN §4.9's code and text: the open or the
+// path refused, run_failed "Folder not openable"; outside the entry or
+// the share, the working-folder text; in one only but for case, "Folder
+// name differs in capitals"; write in a read-only folder, the read-only
+// text naming the entry and the share. For a work/ run, or another step
+// (the launcher's report among them), or a run already started, it is
+// left as it is.
 func TestCwdStepRefused(t *testing.T) {
 	ss := &serviceSlots{n: "work"}
-	member := preparedRun{shared: `C:\m\rw`}
+	member := preparedRun{shared: `C:\m`, spec: runstart.Spec{CwdEntry: `C:\m\rw`}}
 	for _, tc := range []struct {
 		pr   preparedRun
 		step string
+		code string
 		text string
 	}{
-		{member, launcher.StepCwd, request.TextCwdNotShared},
-		{member, runstart.StepCwdOutside, request.TextCwdNotShared},
-		{member, runstart.StepReadOnlyWrite, fmt.Sprintf(TextCwdReadOnly, `C:\m\rw`, "work")},
-		{member, launcher.StepImage, ""},
-		{preparedRun{}, launcher.StepCwd, ""},
-		{preparedRun{}, runstart.StepReadOnlyWrite, ""},
+		{member, launcher.StepCwd, "run_failed", TextCwdNotOpenable},
+		{member, runstart.StepCwdOutside, "cwd_not_allowed", request.TextCwdNotShared},
+		{member, runstart.StepCwdCase, "cwd_not_allowed", TextCwdCase},
+		{member, runstart.StepReadOnlyWrite, "cwd_not_allowed", fmt.Sprintf(TextCwdReadOnly, `C:\m\rw`, `C:\m`, "work")},
+		{member, launcher.StepImage, "", ""},
+		{member, runstart.StepLauncherReport, "", ""},
+		{preparedRun{}, launcher.StepCwd, "", ""},
+		{preparedRun{}, runstart.StepReadOnlyWrite, "", ""},
 	} {
 		re := &runstart.Error{Step: tc.step, Err: errors.New("x")}
 		got := ss.cwdStepRefused(tc.pr, re, re)
@@ -123,8 +144,8 @@ func TestCwdStepRefused(t *testing.T) {
 		case tc.text != "" && (!errors.As(got, &ce) || ce.text != tc.text || !errors.As(got, &re)):
 			t.Errorf("%s: %v, want %q", tc.step, got, tc.text)
 		}
-		if code, _ := codeOf((&toolRuns{log: slog.New(slog.NewTextHandler(io.Discard, nil))}).refusal(got)); tc.text != "" && code != "cwd_not_allowed" {
-			t.Errorf("%s: code %q", tc.step, code)
+		if code, _ := codeOf((&toolRuns{log: slog.New(slog.NewTextHandler(io.Discard, nil))}).refusal(got)); tc.text != "" && code != tc.code {
+			t.Errorf("%s: code %q, want %q", tc.step, code, tc.code)
 		}
 	}
 	started := &runstart.Error{Step: launcher.StepCwd, Started: true}

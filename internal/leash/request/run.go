@@ -257,6 +257,13 @@ type RunValue struct {
 	ItemID  string
 	FieldID string
 	Value   []byte
+	// Folders: the answer has a `folders` member (VAULT-MESSAGING
+	// 0.100.31 §10.11); a vault before it sends none.
+	Folders bool
+	// Cwd is the item's folders entry the vault decided the run's cwd on
+	// (`folders.cwd`), as the approval showed it; nil when the answer has
+	// none, or one that can't be read.
+	Cwd *CatalogFolder
 }
 
 // parseRun reads item.run's answer {item_id, field_id, value}. A missing
@@ -286,7 +293,34 @@ func parseRun(e *entry, body json.RawMessage) (*Result, error) {
 	if !ok {
 		return nil, errParse
 	}
-	return &Result{Op: OpRun, Run: &RunValue{ItemID: b.ItemID, FieldID: b.FieldID, Value: v}}, nil
+	_, nf, _ := member(body, "folders")
+	return &Result{Op: OpRun, Run: &RunValue{ItemID: b.ItemID, FieldID: b.FieldID, Value: v, Folders: nf > 0, Cwd: runCwd(body)}}, nil
+}
+
+// runCwd is the answer's `folders.cwd`, {path, write}: nil if `folders`
+// or its `cwd` is missing, a member is given twice (in any case), or it
+// can't be read (a path that is not a string, a write that is missing or
+// not a boolean). A run in a member folder starts only with one
+// (AGENT-PLAN §4.9, step 3), so nil fails closed.
+func runCwd(body []byte) *CatalogFolder {
+	fs, n, ok := member(body, "folders")
+	if !ok || n != 1 {
+		return nil
+	}
+	raw, n, ok := member(fs, "cwd")
+	if !ok || n != 1 {
+		return nil
+	}
+	var c struct {
+		Path  *string `json:"path"`
+		Write *bool   `json:"write"`
+	}
+	_, np, _ := member(raw, "path")
+	_, nw, _ := member(raw, "write")
+	if np != 1 || nw != 1 || json.Unmarshal(raw, &c) != nil || c.Path == nil || c.Write == nil {
+		return nil
+	}
+	return &CatalogFolder{Path: *c.Path, Write: *c.Write}
 }
 
 // member finds the members of the JSON object body named name (a short

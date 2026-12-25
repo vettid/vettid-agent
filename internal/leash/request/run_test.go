@@ -170,6 +170,50 @@ func TestRunAnswerChecked(t *testing.T) {
 	}
 }
 
+// TestRunApprovedFolder: the answer's folders.cwd (VAULT-MESSAGING
+// 0.100.31 §10.11) is read into RunValue.Cwd; one missing, given twice
+// (in any case), or that can't be read (no boolean write among them) is
+// nil, and the value is still the answer's. RunValue.Folders says
+// whether the answer has folders at all.
+func TestRunApprovedFolder(t *testing.T) {
+	head := `{"item_id":"` + itemID + `","field_id":"pw","value":"` + secret + `"`
+	for _, tc := range []struct {
+		folders string
+		want    *CatalogFolder
+	}{
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj","write":true}}`, &CatalogFolder{`C:\m\proj`, true}},
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj","write":false},"output":{"path":"C:\\m\\out","write":true}}`, &CatalogFolder{`C:\m\proj`, false}},
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj","write":false}}`, &CatalogFolder{`C:\m\proj`, false}},
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj"},"output":{"path":"C:\\m\\out","write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m\\proj","write":null}}`, nil},
+		{``, nil},
+		{`,"folders":{}`, nil},
+		{`,"folders":{"output":{"path":"C:\\m\\out","write":true}}`, nil},
+		{`,"folders":null`, nil},
+		{`,"folders":{"cwd":null}`, nil},
+		{`,"folders":{"cwd":{"write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":7,"write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m","write":"yes"}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m","write":false,"Write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m","PATH":"C:\\n","write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m"},"CWD":{"path":"C:\\n","write":true}}`, nil},
+		{`,"folders":{"cwd":{"path":"C:\\m"}},"Folders":{"cwd":{"path":"C:\\n","write":true}}`, nil},
+	} {
+		body := head + tc.folders + `}`
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(body), nil }, nil)
+		out, err := e.c.Run(context.Background(), runReq())
+		if err != nil || out.Result == nil || string(out.Result.Run.Value) != secret {
+			t.Fatalf("%s: %+v %v", body, out, err)
+		}
+		if got := out.Result.Run.Cwd; (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Errorf("%s: %+v, want %+v", tc.folders, got, tc.want)
+		}
+		if got, want := out.Result.Run.Folders, tc.folders != ""; got != want {
+			t.Errorf("%s: folders given %v, want %v", tc.folders, got, want)
+		}
+	}
+}
+
 // TestRunRefusals: the vault's run refusals carry their codes and §11's
 // texts; env_not_allowed names the refused variables (only names that
 // follow the rule, once each); cwd_not_allowed chooses its text by
