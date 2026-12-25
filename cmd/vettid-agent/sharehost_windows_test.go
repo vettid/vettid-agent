@@ -270,3 +270,27 @@ func TestHostShareHoldsRuns(t *testing.T) {
 		released(end)
 	}
 }
+
+// A hold of the runs that waits past the request's deadline (for the
+// slots' lock) doesn't leave the share recorded with no plan sent: the
+// deadline is set again once runs are held.
+func TestHostShareSlowHold(t *testing.T) {
+	old := requestWait
+	requestWait = 200 * time.Millisecond
+	t.Cleanup(func() { requestWait = old })
+	th := shareHost(t)
+	th.h.ShareHoldRuns = func() (func(), error) {
+		time.Sleep(3 * requestWait)
+		return func() {}, nil
+	}
+	c, p, text, _ := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})
+	if p == nil {
+		t.Fatalf("no plan after a slow hold: %q", text)
+	}
+	if out, code := endShare(t, c, true); code != 0 {
+		t.Errorf("applied: %d %q", code, out)
+	}
+	if rs := records(t, th); len(rs) != 1 || rs[0].State != share.Final {
+		t.Errorf("records: %+v", rs)
+	}
+}

@@ -69,6 +69,10 @@ func (h *serviceHost) share(rw io.ReadWriter, deadline func(time.Duration)) {
 			return
 		}
 		defer release()
+		// The hold may have waited for the slots' lock past the request's
+		// deadline: set again from now, so that the share is not recorded
+		// only for its plan to fail to go out.
+		deadline(requestWait)
 	}
 	prior, err := share.Begin(h.Dir, req.Folder, req.Write, req.Remove)
 	if err != nil {
