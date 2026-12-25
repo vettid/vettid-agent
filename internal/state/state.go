@@ -638,8 +638,10 @@ func (s *Store) WipeAll(ps []Protector) error {
 // (an interface holding (*T)(nil)) is refused here, without calling its
 // Wipe: a nil dereference in Wipe would otherwise be relied on to become
 // a recoverable panic, which on Windows it does not always do (the
-// process dies instead, part way through the wipe). The recover stays as
-// a backstop for other panics.
+// process dies instead, part way through the wipe: on processors whose
+// extended state makes the exception frame larger than Go's stack
+// reserve, golang/go#81238). The recover stays as a backstop for other
+// panics.
 func safeWipe(p Protector) (err error) {
 	if typedNil(p) {
 		return errors.New("a nil protector (its key, if any, cannot be deleted through it)")

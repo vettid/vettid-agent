@@ -1178,29 +1178,6 @@ func TestWipeAllTypedNilNotCalled(t *testing.T) {
 	}
 }
 
-// Go turns a nil dereference into a panic that recover catches. On
-// Windows CI that has failed: the process died with an access violation
-// and no Go trace, at the dereference in fixedProtector.Wipe on a nil
-// receiver. This repeats that dereference, recovered, many times. It
-// runs only with VETTID_AGENT_TEST_NILDEREF=1 (the CI crash hunt), as it
-// can crash the test binary.
-func TestRecoveredNilDereference(t *testing.T) {
-	if os.Getenv("VETTID_AGENT_TEST_NILDEREF") != "1" {
-		t.Skip("VETTID_AGENT_TEST_NILDEREF=1 runs it (it can crash the binary)")
-	}
-	var p Protector = (*fixedProtector)(nil)
-	for i := 0; i < 20000; i++ {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Fatalf("round %d: no panic from a nil dereference", i)
-				}
-			}()
-			_ = p.Wipe()
-		}()
-	}
-}
-
 // A typed nil pointer in WipeAll does not crash the wipe.
 func TestWipeAllTypedNil(t *testing.T) {
 	s := openTest(t)
