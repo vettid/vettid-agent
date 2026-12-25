@@ -1,0 +1,412 @@
+package gittransfer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// argsHave says whether a command's arguments hold every one of want.
+func argsHave(c Command, want ...string) bool {
+	for _, w := range want {
+		if !slices.Contains(c.Args, w) {
+			return false
+		}
+	}
+	return true
+}
+
+// noPost fails if a push reached the server.
+func noPost(t *testing.T, s *server) {
+	t.Helper()
+	for _, l := range s.requests() {
+		if strings.HasPrefix(l, "POST /site.git/git-receive-pack") {
+			t.Fatal("a push was sent")
+		}
+	}
+}
+
+// TestStartFails: a command that could not be started is a definite
+// local failure (LocalError), never maybe_pushed, bad_bundle or
+// unreachable, and nothing after it starts; a fetch that reached the
+// server still answers its tip.
+func TestStartFails(t *testing.T) {
+	f := newFixture(t)
+	base := sh(t, f.srv.repo, "rev-parse", "main")
+	for _, at := range []string{"init", "list-heads", "ls-remote", "rev-list", "push"} {
+		tr := f.transfer(t, "x-access-token")
+		var after []string
+		failed := false
+		tr.Start = func(sctx context.Context, c Command) (Process, error) {
+			if failed {
+				after = append(after, c.Args[len(c.Args)-1])
+			}
+			if argsHave(c, at) {
+				failed = true
+				return nil, errors.New("CreateProcessWithLogonW: the account is locked out")
+			}
+			return execStart(sctx, c)
+		}
+		res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id)
+		var le *LocalError
+		if !errors.As(err, &le) || res.Code != "" || res.OK || !strings.Contains(le.Reason, "could not be started") {
+			t.Errorf("a start failing at %s: %+v, %v", at, res, err)
+		}
+		if len(after) != 0 {
+			t.Errorf("at %s: commands started after it: %q", at, after)
+		}
+		if got := sh(t, f.srv.repo, "rev-parse", "main"); got != base {
+			t.Fatalf("at %s: the server's main moved", at)
+		}
+	}
+	noPost(t, f.srv)
+
+	// A fetch whose bundle can't be made: the tip it fetched is answered.
+	tip := sh(t, f.srv.repo, "rev-parse", "main")
+	tr := f.transfer(t, "x-access-token")
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		if argsHave(c, "bundle", "create") {
+			return nil, errors.New("no")
+		}
+		return execStart(sctx, c)
+	}
+	res, err := tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "o.bundle"), nil)
+	var le *LocalError
+	if !errors.As(err, &le) || res.Tip != tip || res.Code != "" {
+		t.Errorf("a fetch whose bundle step didn't start: %+v, %v", res, err)
+	}
+}
+
+// TestStopDuringAStart: the starter gets the run's context; a stop that
+// reaches it during a start is the stop (timed_out), not a local failure.
+func TestStopDuringAStart(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	tr := f.transfer(t, "x-access-token")
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		if argsHave(c, "ls-remote") {
+			go cancel()
+			<-sctx.Done()
+			return nil, sctx.Err()
+		}
+		return execStart(sctx, c)
+	}
+	res, err := pushIn(t, tr, ctx, f.bundle, f.id)
+	if err != nil || res.Code != CodeTimedOut {
+		t.Fatalf("a stop during a start: %+v, %v", res, err)
+	}
+}
+
+// endProc is a command whose End is counted and may fail.
+type endProc struct {
+	Process
+	mu    *sync.Mutex
+	ends  *int
+	err   error
+	label string
+}
+
+func (p endProc) End() error {
+	p.mu.Lock()
+	*p.ends++
+	p.mu.Unlock()
+	if err := p.Process.End(); err != nil {
+		return err
+	}
+	return p.err
+}
+
+// TestEndAfterEveryCommand: End runs after every command, success
+// included. When it can't confirm the end, no further command starts and
+// the Result says so beside the server's answer: a step that never
+// started is a LocalError; after the last command (the push) the push's
+// own answer stays, with Unconfirmed.
+func TestEndAfterEveryCommand(t *testing.T) {
+	f := newFixture(t)
+	var mu sync.Mutex
+	started, ends := 0, 0
+	tr := f.transfer(t, "x-access-token")
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		p, err := execStart(sctx, c)
+		if err != nil {
+			return nil, err
+		}
+		started++
+		return endProc{Process: p, mu: &mu, ends: &ends}, nil
+	}
+	f2 := newFixture(t)
+	if res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id); err != nil || !res.OK || res.Unconfirmed != "" {
+		t.Fatalf("Push: %+v, %v", res, err)
+	}
+	if ends < started || started < 8 {
+		t.Fatalf("%d commands, %d ends", started, ends)
+	}
+
+	for _, at := range []string{"ls-remote", "list-heads"} {
+		tr = f2.transfer(t, "x-access-token")
+		var after []string
+		failed := false
+		tr.Start = func(sctx context.Context, c Command) (Process, error) {
+			if failed {
+				after = append(after, strings.Join(c.Args, " "))
+			}
+			p, err := execStart(sctx, c)
+			if err != nil || !argsHave(c, at) {
+				return p, err
+			}
+			failed = true
+			return endProc{Process: p, mu: &mu, ends: new(int), err: errors.New("the job still holds a process")}, nil
+		}
+		res, err := pushIn(t, tr, limitCtx(t), f2.bundle, f2.id)
+		var le *LocalError
+		if !errors.As(err, &le) || res.Unconfirmed == "" || res.Code != "" || len(after) != 0 {
+			t.Errorf("End failing after %s: %+v, %v, started after: %q", at, res, err, after)
+		}
+	}
+	noPost(t, f2.srv)
+
+	// After the push itself: pushed, and Unconfirmed beside it.
+	tr = f2.transfer(t, "x-access-token")
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		p, err := execStart(sctx, c)
+		if err != nil || !argsHave(c, "push") {
+			return p, err
+		}
+		return endProc{Process: p, mu: &mu, ends: new(int), err: errors.New("left over")}, nil
+	}
+	res, err := pushIn(t, tr, limitCtx(t), f2.bundle, f2.id)
+	if err != nil || !res.OK || res.Pushed != f2.id || res.Unconfirmed == "" {
+		t.Fatalf("End failing after the push: %+v, %v", res, err)
+	}
+
+	// A stopped command whose End fails: Unconfirmed, beside timed_out.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	tr = f2.transfer(t, "x-access-token")
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		if argsHave(c, "list-heads") {
+			go cancel()
+			return endProc{Process: &fakeProc{c: c, blocked: make(chan struct{})}, mu: &mu, ends: new(int), err: errors.New("left over")}, nil
+		}
+		return execStart(sctx, c)
+	}
+	res, err = pushIn(t, tr, ctx, f2.bundle, f2.id)
+	if err != nil || res.Code != CodeTimedOut || res.Unconfirmed == "" {
+		t.Fatalf("a stop whose End fails: %+v, %v", res, err)
+	}
+}
+
+// TestRunChecks: a work/ that already holds repo.git, a context with no
+// deadline, a bundle or out outside work/, and more than 16 commits in
+// have are refused before anything runs.
+func TestRunChecks(t *testing.T) {
+	ran := false
+	base := func() *Transfer {
+		return &Transfer{Git: gitPathOr(t), Work: t.TempDir(), URL: "https://h.example/r", Branch: "main",
+			User: "u", Secret: []byte(testSecret),
+			Start: func(context.Context, Command) (Process, error) { ran = true; return nil, errors.New("no") }}
+	}
+	id := strings.Repeat("ab", 20)
+	tr := base()
+	in := filepath.Join(tr.Work, "in.bundle")
+	if _, err := tr.Push(context.Background(), in, id); err == nil {
+		t.Error("a push with no deadline")
+	}
+	if _, err := tr.Fetch(context.Background(), filepath.Join(tr.Work, "o.bundle"), nil); err == nil {
+		t.Error("a fetch with no deadline")
+	}
+	for _, p := range []string{filepath.Join(t.TempDir(), "x.bundle"), tr.Work, filepath.Join(tr.Work, "a", "..", "..", "x.bundle"), tr.Work + "x" + string(filepath.Separator) + "b"} {
+		if _, err := tr.Push(limitCtx(t), p, id); err == nil {
+			t.Errorf("a bundle at %s", p)
+		}
+		if _, err := tr.Fetch(limitCtx(t), p, nil); err == nil {
+			t.Errorf("out at %s", p)
+		}
+	}
+	tr = base()
+	os.MkdirAll(filepath.Join(tr.Work, "git", "repo.git"), 0o700)
+	if _, err := tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "o.bundle"), nil); err == nil || !strings.Contains(err.Error(), "repo.git") {
+		t.Errorf("repo.git there: %v", err)
+	}
+	have := make([]string, 17)
+	for i := range have {
+		have[i] = fmt.Sprintf("%040x", i+1)
+	}
+	if _, err := base().Fetch(limitCtx(t), filepath.Join(t.TempDir(), "o"), have); err == nil {
+		t.Error("17 commits in have")
+	}
+	if ran {
+		t.Error("a command ran")
+	}
+}
+
+// TestFetchedBundleLimit: a fetched bundle over the limit is too_large,
+// with the tip, and is removed.
+func TestFetchedBundleLimit(t *testing.T) {
+	f := newFixture(t)
+	old := maxBundle
+	t.Cleanup(func() { maxBundle = old })
+	maxBundle = 100
+	tr := f.transfer(t, "x-access-token")
+	out := filepath.Join(tr.Work, "o.bundle")
+	res, err := tr.Fetch(limitCtx(t), out, nil)
+	if err != nil || res.Code != CodeTooLarge || res.Tip != sh(t, f.srv.repo, "rev-parse", "main") {
+		t.Fatalf("Fetch: %+v, %v", res, err)
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("the bundle is still there")
+	}
+}
+
+// TestSizeCountMatchesIds: cat-file giving fewer sizes than ids is
+// bad_bundle, and nothing is pushed.
+func TestSizeCountMatchesIds(t *testing.T) {
+	f := newFixture(t)
+	tr := f.transfer(t, "x-access-token")
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		if argsHave(c, "cat-file", "--batch-check=%(objectsize)") {
+			return &fakeProc{c: c, out: []byte("12\n")}, nil
+		}
+		return execStart(sctx, c)
+	}
+	res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id)
+	if err != nil || res.Code != CodeBadBundle {
+		t.Fatalf("Push: %+v, %v", res, err)
+	}
+	noPost(t, f.srv)
+}
+
+// TestSizeIsOnlyTheNew: the size step counts only the objects the
+// server lacks (--glob of the fetched tips): a limit equal to the new
+// objects' bytes lets the push through.
+func TestSizeIsOnlyTheNew(t *testing.T) {
+	f := newFixture(t)
+	var sum int64
+	for _, o := range strings.Fields(sh(t, f.clone, "rev-list", "--objects", "--no-object-names", "origin/main..main")) {
+		var n int64
+		fmt.Sscan(sh(t, f.clone, "cat-file", "-s", o), &n)
+		sum += n
+	}
+	old := maxPushBytes
+	t.Cleanup(func() { maxPushBytes = old })
+	maxPushBytes = sum
+	res, err := pushIn(t, f.transfer(t, "x-access-token"), limitCtx(t), f.bundle, f.id)
+	if err != nil || !res.OK {
+		t.Fatalf("Push with the limit at the new objects' %d bytes: %+v, %v", sum, res, err)
+	}
+}
+
+// TestRepoForm: repo.git is made without a template (no hooks, no
+// description), as reftable, and takes no tags from the server.
+func TestRepoForm(t *testing.T) {
+	f := newFixture(t)
+	sh(t, f.srv.repo, "tag", "v0", "main")
+	sh(t, f.srv.repo, "tag", "-a", "-m", "t", "v0a", "main")
+	check := func(name string, tr *Transfer) {
+		t.Helper()
+		repo := filepath.Join(tr.Work, "git", "repo.git")
+		for _, p := range []string{"hooks", "description", "info"} {
+			if _, err := os.Lstat(filepath.Join(repo, p)); err == nil {
+				t.Errorf("%s: repo.git has %s: a template was used", name, p)
+			}
+		}
+		if fi, err := os.Stat(filepath.Join(repo, "reftable")); err != nil || !fi.IsDir() {
+			t.Errorf("%s: repo.git is not reftable: %v", name, err)
+		}
+		if tags := sh(t, tr.Work, "--git-dir="+repo, "for-each-ref", "refs/tags/"); tags != "" {
+			t.Errorf("%s: tags taken: %s", name, tags)
+		}
+	}
+	tr := f.transfer(t, "x-access-token")
+	if res, err := pushIn(t, tr, limitCtx(t), f.bundle, f.id); err != nil || !res.OK {
+		t.Fatalf("Push: %+v, %v", res, err)
+	}
+	check("push", tr)
+	tr = f.transfer(t, "x-access-token")
+	if res, err := tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "o.bundle"), nil); err != nil || !res.OK {
+		t.Fatalf("Fetch: %+v, %v", res, err)
+	}
+	check("fetch", tr)
+}
+
+// TestOverflowLineHasNoText: push --porcelain cut by the output limit:
+// the cut line is not read, so its text never reaches the answer.
+func TestOverflowLineHasNoText(t *testing.T) {
+	const id = "0123456789012345678901234567890123456789"
+	old := maxStdout
+	t.Cleanup(func() { maxStdout = old })
+	full := "To x\n!\t" + id + ":refs/heads/main\t[rejected] (non-fast-forward) " + testSecret[:10]
+	maxStdout = len(full)
+	rs, _ := redactSet("u", []byte(testSecret))
+	tr := &Transfer{Branch: "main", Git: "git", Work: t.TempDir(),
+		Start: func(_ context.Context, c Command) (Process, error) {
+			return &fakeProc{c: c, out: []byte(full + testSecret[10:] + "\n")}, nil
+		}}
+	r := &runner{t: tr, ctx: limitCtx(t), redact: rs}
+	res := r.pushStep(id)
+	if res.Code != CodeMaybePushed || strings.Contains(res.Reason, "DUMMY") || strings.Contains(res.Reason, "rejected") {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// TestDirSizeChurn: folders that come and go while the walk runs (git
+// makes and removes them) are counted as nothing, never an error.
+func TestDirSizeChurn(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "keep"), make([]byte, 100), 0o600)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				d := filepath.Join(dir, fmt.Sprintf("tmp_%d_%d", w, i%3), "a", "b")
+				os.MkdirAll(d, 0o700)
+				os.WriteFile(filepath.Join(d, "f"), []byte("x"), 0o600)
+				os.RemoveAll(filepath.Join(dir, fmt.Sprintf("tmp_%d_%d", w, (i+1)%3)))
+			}
+		}()
+	}
+	failed := 0
+	for range 1000 {
+		if n, err := dirSize(dir); err != nil || n < 100 {
+			failed++
+			if failed < 3 {
+				t.Logf("dirSize: %d, %v", n, err)
+			}
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if failed != 0 {
+		t.Fatalf("%d of 1000 walks failed", failed)
+	}
+	if _, err := dirSize(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("a missing root measured")
+	}
+	// A folder that stays unreadable is still an error.
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		locked := filepath.Join(dir, "locked")
+		os.Mkdir(locked, 0o700)
+		os.Chmod(locked, 0)
+		t.Cleanup(func() { os.Chmod(locked, 0o700) })
+		if _, err := dirSize(dir); err == nil {
+			t.Fatal("an unreadable folder measured")
+		}
+	}
+}
