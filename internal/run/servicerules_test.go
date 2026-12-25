@@ -2,6 +2,7 @@ package run
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -237,5 +238,70 @@ func TestAdminOnlyAncestors(t *testing.T) {
 	}
 	if err := AdminOnlyAncestors("relative"); err == nil {
 		t.Error("a relative path was accepted")
+	}
+}
+
+// TestAdminOnlyTree: after AdminOnlyFolders' walk up from the root, every
+// plain folder below the root, at any depth, gets the rule for the
+// folder itself and its entries checked; a refusal deep in the tree is
+// the tree's, and a tree with more entries than the bound is refused.
+func TestAdminOnlyTree(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(tmp, "Git")
+	deep := filepath.Join(root, "ucrt64", "libexec", "git-core")
+	for _, d := range []string{deep, filepath.Join(root, "cmd"), filepath.Join(root, "etc")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(deep, "git-remote-https.exe"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldAt, oldEntries, oldMax := adminOnlyAt, installEntriesAt, maxTreeEntries
+	t.Cleanup(func() { adminOnlyAt, installEntriesAt, maxTreeEntries = oldAt, oldEntries, oldMax })
+	checked := map[string]bool{}
+	adminOnlyAt = func(p string, parent bool) error {
+		if !parent {
+			checked[p] = true
+		}
+		return nil
+	}
+	listed := map[string]bool{}
+	installEntriesAt = func(d string) error { listed[d] = true; return nil }
+	if err := AdminOnlyTree(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{root, filepath.Join(root, "cmd"), filepath.Join(root, "etc"), filepath.Join(root, "ucrt64"),
+		filepath.Join(root, "ucrt64", "libexec"), deep} {
+		if !checked[d] || !listed[d] {
+			t.Errorf("%s: folder checked %v, entries checked %v", d, checked[d], listed[d])
+		}
+	}
+	installEntriesAt = func(d string) error {
+		if d == deep {
+			return errors.New("git-remote-https.exe is owned by S-1-5-21-1")
+		}
+		return nil
+	}
+	if err := AdminOnlyTree(root); err == nil || !strings.Contains(err.Error(), "git-remote-https.exe") {
+		t.Fatalf("a file deep in the tree: %v", err)
+	}
+	installEntriesAt = func(string) error { return nil }
+	adminOnlyAt = func(p string, parent bool) error {
+		if p == filepath.Join(root, "ucrt64", "libexec") {
+			return errors.New("can be changed by S-1-5-32-545 (access 0x2)")
+		}
+		return nil
+	}
+	if err := AdminOnlyTree(root); err == nil || !strings.Contains(err.Error(), "libexec can be changed") {
+		t.Fatalf("a folder deep in the tree: %v", err)
+	}
+	adminOnlyAt = func(string, bool) error { return nil }
+	maxTreeEntries = 4
+	if err := AdminOnlyTree(root); err == nil || !strings.Contains(err.Error(), "too many to check") {
+		t.Fatalf("a tree over the bound: %v", err)
 	}
 }

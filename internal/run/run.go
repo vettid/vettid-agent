@@ -8,6 +8,8 @@ package run
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -574,6 +576,61 @@ func adminOnlyWalk(dir string, ancestors bool) error {
 
 // installEntriesAt is installEntries, replaced by tests of the walk.
 var installEntriesAt = installEntries
+
+// maxTreeEntries bounds the entries AdminOnlyTree checks below its root;
+// a tree holding more is refused rather than checked in part. (chosen;
+// not in the spec) Git for Windows 2.56 holds about 9,600. A variable for
+// its test.
+var maxTreeEntries = 50000
+
+// AdminOnlyTree is AdminOnlyFolders for root, then every folder below
+// it, at any depth, by the same rule as root: a folder no one but an
+// administrator can change in any way, its files and links checked by
+// installEntries (no other account allowed). No link is followed: a
+// junction or other reparse point anywhere in the tree is refused. It is
+// the git transfer's check of git's whole installation (AGENT-PLAN §4.9
+// "Git transfers", "Which git").
+func AdminOnlyTree(root string) error {
+	if err := AdminOnlyFolders(root); err != nil {
+		return err
+	}
+	n := 0
+	var walk func(dir string) error
+	walk = func(dir string) error {
+		f, err := os.Open(dir)
+		if err != nil {
+			return fmt.Errorf("the folder %s can't be listed: %w", dir, err)
+		}
+		entries, err := f.ReadDir(maxTreeEntries - n + 1)
+		f.Close()
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("the folder %s can't be listed: %w", dir, err)
+		}
+		n += len(entries)
+		if n > maxTreeEntries {
+			return fmt.Errorf("%s holds more than %d entries, too many to check", root, maxTreeEntries)
+		}
+		for _, e := range entries {
+			// Links and other reparse points were refused by
+			// installEntries, as files; a plain folder is walked.
+			if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 || e.Type()&fs.ModeIrregular != 0 {
+				continue
+			}
+			p := filepath.Join(dir, e.Name())
+			if err := adminOnlyAt(p, false); err != nil {
+				return fmt.Errorf("%s %w; it must be one only an administrator can change", p, err)
+			}
+			if err := installEntriesAt(p); err != nil {
+				return err
+			}
+			if err := walk(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(root)
+}
 
 // writableAt is writable, replaced by tests of the levels.
 var writableAt = writable
