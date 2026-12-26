@@ -452,10 +452,12 @@ func checkLinkRun(t *testing.T, r *linkRun, o outcome) {
 	if o.EntryKind != launcher.EntryLink || o.EntryID != r.id || o.EntryName != linkName {
 		t.Errorf("the report's entry: kind %q, id %s, name %q; want %q, %s (the link as made), %q", o.EntryKind, o.EntryID, o.EntryName, launcher.EntryLink, r.id, linkName)
 	}
-	if !strings.EqualFold(o.EntryFinal, `\\?\`+r.link) {
-		t.Errorf("the service's final path of the entry: %q; want %q", o.EntryFinal, `\\?\`+r.link)
+	// The service's read requires the \\?\ prefix and strips it: what
+	// GetFinalPathNameByHandleW returned is the prefix and EntryFinal.
+	if o.EntryFinal != r.link {
+		t.Errorf("the service's final path of the entry: %q; want %q", o.EntryFinal, r.link)
 	}
-	t.Logf("the service's final path of the entry (GetFinalPathNameByHandleW): %q", o.EntryFinal)
+	t.Logf("the service's final path of the entry (GetFinalPathNameByHandleW): %q", `\\?\`+o.EntryFinal)
 	if o.Facts.LinkErr != "" {
 		t.Errorf("the program's look at its copy: %s", o.Facts.LinkErr)
 	}

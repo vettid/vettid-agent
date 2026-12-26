@@ -263,8 +263,8 @@ func (c *HeldCwd) HoldsEntry() bool { return c.entry != 0 }
 func (c *HeldCwd) EntryName() string { return c.entryName }
 
 // EntryFinal is the held entry's final path as the service read it
-// through its own duplicate (GetFinalPathNameByHandleW, as returned), or
-// "" with none held.
+// through its own duplicate: what GetFinalPathNameByHandleW returned,
+// less its `\\?\` prefix, which the read requires; or "" with none held.
 func (c *HeldCwd) EntryFinal() string { return c.entryFinal }
 
 // Close closes the service's duplicates (the folder's and the entry's),
