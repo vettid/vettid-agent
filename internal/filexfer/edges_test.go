@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -16,15 +18,17 @@ import (
 // TestRequestLineWithinStall: a channel that sends no request line is
 // answered bad_request within Stall; nothing waits for ever on it.
 func TestRequestLineWithinStall(t *testing.T) {
-	s, _ := newStore(t)
-	s.now = time.Now
+	s, c := newStore(t)
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	rec := &deadlines{conn: a}
+	// The deadline is read from the store's clock.
+	c.t = time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	old := Stall
 	Stall = 200 * time.Millisecond
 	t.Cleanup(func() { Stall = old })
-	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
 	done := make(chan error, 1)
-	go func() { done <- s.Serve(a, alice) }()
+	go func() { done <- s.Serve(rec, alice) }()
 	_ = b.SetReadDeadline(time.Now().Add(5 * time.Second))
 	line, err := bufio.NewReader(b).ReadString('\n')
 	if err != nil || !strings.Contains(line, `"error":"bad_request"`) {
@@ -33,6 +37,38 @@ func TestRequestLineWithinStall(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
+	got := rec.set()
+	if len(got) < 2 || !got[0].Equal(c.t.Add(Stall)) || !got[1].IsZero() {
+		t.Fatalf("read deadlines set %v; want the store's now plus Stall (%v), then none", got, c.t.Add(Stall))
+	}
+}
+
+// deadlines records the read deadlines set on a conn.
+type deadlines struct {
+	conn net.Conn
+	mu   sync.Mutex
+	got  []time.Time
+}
+
+func (d *deadlines) Read(p []byte) (int, error)       { return d.conn.Read(p) }
+func (d *deadlines) Write(p []byte) (int, error)      { return d.conn.Write(p) }
+func (d *deadlines) SetWriteDeadline(time.Time) error { return nil }
+func (d *deadlines) SetReadDeadline(t time.Time) error {
+	d.mu.Lock()
+	d.got = append(d.got, t)
+	d.mu.Unlock()
+	// The store's clock stands still: the pipe gets a real deadline
+	// instead, so the read ends.
+	if !t.IsZero() {
+		t = time.Now().Add(100 * time.Millisecond)
+	}
+	return d.conn.SetReadDeadline(t)
+}
+
+func (d *deadlines) set() []time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.got)
 }
 
 // blockedReader gives its first byte, then waits until released.

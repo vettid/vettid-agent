@@ -77,3 +77,30 @@ func TestGitDuplicateAndCanceledDropBundle(t *testing.T) {
 		t.Fatalf("after the cancel: %v", got)
 	}
 }
+
+// dropBundle drops nothing where transfers don't run: outside the
+// service, or in it without GitTransfers, a git_transfer refusal touches
+// no upload, whatever GitTransfers is given.
+func TestDropBundleOnlyWhereGitRuns(t *testing.T) {
+	args := []byte(gitPush)
+	for _, tc := range []struct {
+		inService, withGit bool
+		drops              bool
+	}{
+		{false, true, false},
+		{true, false, false},
+		{true, true, true},
+	} {
+		g := &fakeGit{transfer: pushed}
+		o := Options{InService: tc.inService}
+		if tc.withGit {
+			o.GitTransfers = g
+		}
+		s := New(o)
+		gitTool := &tool{def: toolDef{Name: ToolGitTransfer}}
+		s.dropBundle(t.Context(), gitTool, args)
+		if got := len(g.droppedRefs()) == 1; got != tc.drops {
+			t.Errorf("in service %v, with GitTransfers %v: dropped %v", tc.inService, tc.withGit, g.droppedRefs())
+		}
+	}
+}

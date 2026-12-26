@@ -70,10 +70,10 @@ func TestStubBundleSize(t *testing.T) {
 		}
 		f.Close()
 		if tc.code == "" {
-			// The largest is taken as far as its size: only the store's
-			// room may refuse it here.
-			if _, code, why := h.g.upload(context.Background(), p); code == "bad_bundle" || code == "too_large" {
-				t.Fatalf("%s: %s %s", name, code, why)
+			// The largest is taken as far as its size: its upload is
+			// tried, and only the store's room may refuse it.
+			if _, code, why := h.g.upload(context.Background(), p); code == "bad_bundle" || code == "too_large" || dials.Load() != 1 {
+				t.Fatalf("%s: %s %s after %d dials", name, code, why, dials.Load())
 			}
 			continue
 		}
