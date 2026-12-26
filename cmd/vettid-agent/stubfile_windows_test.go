@@ -268,7 +268,7 @@ func TestBundleParentJunction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if root, ok := targetRoot(target); !ok || !strings.EqualFold(root, filepath.VolumeName(real)+`\`) {
+	if root, ok := targetRoot(target, true); !ok || !strings.EqualFold(root, filepath.VolumeName(real)+`\`) {
 		t.Fatalf("the junction's target %q: root %q, %v", target, root, ok)
 	}
 	orig := driveType
@@ -287,5 +287,48 @@ func TestBundleParentJunction(t *testing.T) {
 	// volume.
 	if len(roots) != 4 {
 		t.Fatalf("drives checked: %q", roots)
+	}
+}
+
+// A junction's target is taken only in a drive's or a volume's form:
+// what is left of \??\GLOBALROOT\... once its prefix is read away, or
+// any form that looks relative, is refused. A symbolic link's relative
+// target is local, unless it starts with GLOBALROOT.
+func TestTargetRootJunction(t *testing.T) {
+	for _, tc := range []struct {
+		target   string
+		junction bool
+		ok       bool
+	}{
+		{`GLOBALROOT\Device\Mup\server\share`, true, false},
+		{`\GLOBALROOT\Device\Mup\server\share`, true, false},
+		{`\??\GLOBALROOT\Device\Mup\server\share`, true, false},
+		{`\Device\Mup\server\share`, true, false},
+		{`d\e`, true, false},
+		{`C:\d`, true, true},
+		{`\??\C:\d`, true, true},
+		{`\??\Volume{0a1b}\d`, true, true},
+		{`GLOBALROOT\Device\Mup\server\share`, false, false},
+		{`globalroot\x`, false, false},
+		{`d\e`, false, true},
+		{`\d`, false, true},
+	} {
+		if _, ok := targetRoot(tc.target, tc.junction); ok != tc.ok {
+			t.Errorf("%q (junction %v): taken %v, want %v", tc.target, tc.junction, ok, tc.ok)
+		}
+	}
+	// Through the walk: a junction whose target reads as relative is
+	// refused before the open.
+	origL, origR := bundleLstat, bundleReadlink
+	t.Cleanup(func() { bundleLstat, bundleReadlink = origL, origR })
+	bundleLstat = func(p string) (fs.FileInfo, error) {
+		if p == `C:\a\j` {
+			return fakeInfo{mode: fs.ModeIrregular}, nil
+		}
+		return fakeInfo{mode: fs.ModeDir}, nil
+	}
+	bundleReadlink = func(string) (string, error) { return `Device\Mup\server\share`, nil }
+	if err := parentsNotRemote(`C:\a\j\x.bundle`); err == nil {
+		t.Fatal("a junction whose target reads as relative was taken")
 	}
 }

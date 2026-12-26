@@ -96,7 +96,7 @@ func parentsNotRemote(path string) error {
 		if err != nil {
 			return nil
 		}
-		root, ok := targetRoot(target)
+		root, ok := targetRoot(target, fi.Mode()&fs.ModeIrregular != 0)
 		if !ok {
 			return errBundleForm("the bundle's path has a link to a network share or another device; give a file on a local disk")
 		}
@@ -111,11 +111,15 @@ func parentsNotRemote(path string) error {
 }
 
 // targetRoot reads a link's target as written: the root of the drive
-// (C:\) or volume (\\?\Volume{...}\) it names; "" for a path from the
-// link's own drive's root (\...) or relative to its folder; ok false
-// for a share (\\server\share, \\?\UNC\...), a device, or a form not
-// known here.
-func targetRoot(target string) (root string, ok bool) {
+// (C:\) or volume (\\?\Volume{...}\) it names; "" for a symbolic link's
+// path from its own drive's root (\...) or relative to its folder; ok
+// false for a share (\\server\share, \\?\UNC\...), a device, or a form
+// not known here. A junction (or other reparse point that is not a
+// symbolic link) names an absolute place, so only a drive's or a
+// volume's form is taken from it: anything else, such as what is left of
+// \??\GLOBALROOT\... once its prefix is read away, is refused, never
+// taken as relative. A first part GLOBALROOT is refused in any case.
+func targetRoot(target string, junction bool) (root string, ok bool) {
 	t := strings.ReplaceAll(target, "/", `\`)
 	for _, p := range []string{`\\?\`, `\??\`} {
 		if rest, found := strings.CutPrefix(t, p); found {
@@ -136,6 +140,10 @@ func targetRoot(target string) (root string, ok bool) {
 			return t[:3], true
 		}
 		return "", false // a drive-relative path (C:x)
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(t, `\`), `\`)
+	if junction || strings.EqualFold(first, "GLOBALROOT") {
+		return "", false
 	}
 	return "", true
 }
