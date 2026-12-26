@@ -53,6 +53,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -924,15 +925,18 @@ func (w *linkWatcher) removeAll() {
 	w.mu.Lock()
 	mounts := slices.Clone(w.mounts)
 	w.mu.Unlock()
+	// Every mount point is tried, even after one that can't be confirmed
+	// gone; only then, if any wasn't, nothing else is removed.
+	unconfirmed := false
 	for _, m := range mounts {
 		if !exists(m) {
 			continue
 		}
 		mounts, err := mountsVolume(m)
 		if err != nil {
-			keepServiceDir(w.dir)
-			w.t.Errorf("whether %s mounts a volume can't be read (%v): the links and folders under %s are left in place", m, err, w.dir)
-			return
+			unconfirmed = true
+			w.t.Errorf("whether %s mounts a volume can't be read: %v", m, err)
+			continue
 		}
 		if !mounts {
 			continue
@@ -940,10 +944,14 @@ func (w *linkWatcher) removeAll() {
 		p, _ := windows.UTF16PtrFromString(m + `\`)
 		derr := windows.DeleteVolumeMountPoint(p)
 		if still, err := mountsVolume(m); still || err != nil {
-			keepServiceDir(w.dir)
-			w.t.Errorf("the mount point %s is not confirmed gone (removing it: %v; reading it again: still %v, %v): the links and folders under %s are left in place", m, derr, still, err, w.dir)
-			return
+			unconfirmed = true
+			w.t.Errorf("the mount point %s is not confirmed gone (removing it: %v; reading it again: still %v, %v)", m, derr, still, err)
 		}
+	}
+	if unconfirmed {
+		keepServiceDir(w.dir)
+		w.t.Errorf("the links and folders under %s are left in place: a mount point under it was not confirmed gone", w.dir)
+		return
 	}
 	for _, r := range w.runs {
 		if err := safeRemove(r.run); err != nil {
@@ -1495,5 +1503,36 @@ func TestLinkRowsHere(t *testing.T) {
 		if got := r.held[row]; got != want {
 			t.Errorf("%s: %q; want %q", row, got, want)
 		}
+	}
+}
+
+// mountsVolume tells a mount point of a volume only: a plain folder and a
+// junction are not, without an error; a path it can't read is an error,
+// not "not a mount". A kept service folder is kept for itself only.
+func TestMountsVolumeAndKeptDirs(t *testing.T) {
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "plain")
+	if err := os.Mkdir(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	junction := filepath.Join(dir, "junction")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, plain).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = os.Remove(junction) })
+	for _, p := range []string{plain, junction} {
+		if m, err := mountsVolume(p); m || err != nil {
+			t.Errorf("%s: mounts %v, %v; want false, nil", filepath.Base(p), m, err)
+		}
+	}
+	if m, err := mountsVolume(filepath.Join(dir, "missing")); m || err == nil {
+		t.Errorf("a missing path: mounts %v, %v; want an error", m, err)
+	}
+
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	t.Cleanup(func() { keptServiceDirs.Delete(a) })
+	keepServiceDir(a)
+	if !serviceDirKept(a) || serviceDirKept(b) {
+		t.Errorf("kept: a %v, b %v; want a only", serviceDirKept(a), serviceDirKept(b))
 	}
 }
