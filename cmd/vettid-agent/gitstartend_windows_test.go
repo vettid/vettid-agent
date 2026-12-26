@@ -177,3 +177,37 @@ func TestGitSpecPanicReleasesTheLock(t *testing.T) {
 		t.Fatalf("after Close: %v (%s); want free", st.State, st.Reason)
 	}
 }
+
+// A panic after the command's logon attempt mark was begun and before
+// the starter: no logon was tried, so the mark goes, and Close frees the
+// slot (no start may have happened).
+func TestGitArmingPanicClearsItsMark(t *testing.T) {
+	f := newRunFixture(t)
+	useGitStandIn(t)
+	t.Cleanup(func() { armHook = nil })
+	armHook = func(*runstart.Spec) { panic("a test panic before the starter") }
+	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatal("reserveGit")
+	}
+	slot := g.rr.lease.Slot()
+	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "fetch"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("no panic")
+			}
+		}()
+		g.Start(gitCtx(t), c)
+	}()
+	armHook = nil
+	if m, why, err := f.ss.pws.MarkOf(g.rr.gen, slot); err != nil || m != runslots.NotTried {
+		t.Errorf("the slot's attempt mark after the panic: %v %q %v; want none", m, why, err)
+	}
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if st := f.ss.slots.Status()[slot-1]; st.State != runslots.Free {
+		t.Errorf("after Close the slot is %v (%s); want free", st.State, st.Reason)
+	}
+}

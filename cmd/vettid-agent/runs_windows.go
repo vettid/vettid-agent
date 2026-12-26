@@ -907,7 +907,8 @@ func (ss *serviceSlots) abandonArming(h holder, rr reservedRun, g *armGuard) {
 var removeSecret = (*runfolders.Run).RemoveSecret
 
 // armHook, when set, is called by arm just before it hands the armed run
-// on; a test panics there.
+// on, and by a git command's start just before its starter; a test
+// panics there.
 var armHook func(*runstart.Spec)
 
 // arm is armRun's body; g records what it took and made.

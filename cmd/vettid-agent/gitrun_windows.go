@@ -205,7 +205,19 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	// The arming and the spec under the service's read lock, released
 	// however they end (a panic there would otherwise keep stopRuns
 	// waiting for good).
-	marked := false
+	marked, starting := false, false
+	defer func() {
+		// Unwound (a panic) after runSpec began this command's logon
+		// attempt mark and before the starter: no logon was tried, so
+		// the mark goes, as an interrupted run's arming clears its own.
+		// Only that mark: an older one may be a logon's.
+		if marked && !starting {
+			marked = false
+			if err := ss.endChecked(g.rr.gen, slot, ""); err != nil {
+				ss.log.Warn("an interrupted git command's logon attempt mark could not be cleared", "slot", slot, "err", err)
+			}
+		}
+	}()
 	spec, slotBad, err := func() (runstart.Spec, bool, error) {
 		ss.mu.RLock()
 		defer ss.mu.RUnlock()
@@ -255,12 +267,16 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	}
 	out := &gitOutput{}
 	spec.Output = func(stdout, stderr *os.File) { out.start(stdout, stderr, c.Stdout, c.Stderr) }
+	if armHook != nil {
+		armHook(&spec)
+	}
 	// From here a job of this command may exist until its end is
 	// confirmed (endOne): Close frees nothing before. Set right before
 	// the starter, so a panic before it costs no slot.
 	g.mu.Lock()
 	g.inFlight, g.pendingErr = true, nil
 	g.mu.Unlock()
+	starting = true // from here the logon's outcome or endChecked below ends the mark
 	r, err := startProgram(spec)
 	// What the starter returned is recorded before anything else is
 	// done: the run, marked started (from here the lease's Done ends it
