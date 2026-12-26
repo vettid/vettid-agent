@@ -585,6 +585,11 @@ func (g *gitStub) startUpload(ctx context.Context, c classified) {
 		g.upMu.Lock()
 		defer g.upMu.Unlock()
 		if uctx.Err() != nil {
+			// Canceled: the call is not sent. A bundle the service
+			// took already is not dropped from here (the file channel
+			// has no request for that); the service removes it at its
+			// deadline (filexfer.TTL), and nobody can take it before:
+			// only a call naming its reference could.
 			return
 		}
 		delete(g.uploads, c.id)
