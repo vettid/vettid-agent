@@ -197,7 +197,7 @@ func TestOverVault(t *testing.T) {
 	// contact: the clock (coarse on Windows) must first have moved past
 	// the last message received, the answer above, or the call is judged
 	// slow and answers pending.
-	for last := conn.LastContact(); !time.Now().After(last); {
+	for !time.Now().After(conn.LastContact()) {
 		time.Sleep(time.Millisecond)
 	}
 	mu.Lock()
