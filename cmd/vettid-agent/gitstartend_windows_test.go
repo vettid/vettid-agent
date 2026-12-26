@@ -1,0 +1,125 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-agent/internal/gittransfer"
+	"github.com/vettid/vettid-agent/internal/runslots"
+	"github.com/vettid/vettid-agent/internal/runstart"
+)
+
+// A git command's start that doesn't end cleanly never frees its slot
+// at Close: a panic during the start (nothing known of its job) keeps
+// the slot unusable; a refusal with its cleanup pending that no Wait or
+// End finished is given to Done, which finishes it before the slot is
+// freed.
+func TestGitCloseAfterAStartNotEnded(t *testing.T) {
+	t.Run("a panic during the start", func(t *testing.T) {
+		f := newRunFixture(t)
+		useGitStandIn(t)
+		startProgram = func(spec runstart.Spec) (*runstart.Run, error) {
+			clear(spec.Password)
+			spec.AfterLogon(0, nil)
+			panic("a start that panics")
+		}
+		g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+		if !ok {
+			t.Fatal("reserveGit")
+		}
+		c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "init", "-q"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+		func() {
+			defer func() { _ = recover() }()
+			g.Start(gitCtx(t), c)
+		}()
+		g.Close()
+		st := f.ss.slots.Status()[g.rr.lease.Slot()-1]
+		if st.State == runslots.Free || !strings.Contains(st.Reason, "did not end cleanly") {
+			t.Fatalf("after Close: %v (%s); want the slot kept, with why", st.State, st.Reason)
+		}
+	})
+	t.Run("a pending refusal never waited", func(t *testing.T) {
+		f := newRunFixture(t)
+		useGitStandIn(t)
+		refusal := &runstart.Error{Step: runstart.StepCwdAfterResume, Started: true, Pending: true, Err: errors.New("a check after the resume")}
+		startProgram = func(spec runstart.Spec) (*runstart.Run, error) {
+			clear(spec.Password)
+			spec.AfterLogon(0, nil)
+			return nil, refusal
+		}
+		var gotStartErr error
+		orig := leaseDone
+		t.Cleanup(func() { leaseDone = orig })
+		leaseDone = func(l *runslots.Lease, r *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+			gotStartErr = startErr
+			// The refusal's cleanup, as Done finishes it, confirmed.
+			return orig(l, r, nil, why)
+		}
+		g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+		if !ok {
+			t.Fatal("reserveGit")
+		}
+		c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "fetch"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+		if p, err := g.Start(gitCtx(t), c); err != nil || p == nil {
+			t.Fatalf("Start: %v", err)
+		}
+		g.Close()
+		if gotStartErr != refusal {
+			t.Fatalf("Done got %v; want the pending refusal", gotStartErr)
+		}
+		if st := f.ss.slots.Status()[g.rr.lease.Slot()-1]; st.State != runslots.Free {
+			t.Fatalf("after Close with the cleanup confirmed: %v (%s)", st.State, st.Reason)
+		}
+	})
+	t.Run("a command ended", func(t *testing.T) {
+		f := newRunFixture(t)
+		useGitStandIn(t)
+		g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+		if !ok {
+			t.Fatal("reserveGit")
+		}
+		c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "init", "-q"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+		if werr, eerr := runCmd(t, g, gitCtx(t), c); werr != nil || eerr != nil {
+			t.Fatal(werr, eerr)
+		}
+		g.Close()
+		if st := f.ss.slots.Status()[g.rr.lease.Slot()-1]; st.State != runslots.Free {
+			t.Fatalf("after Close: %v (%s)", st.State, st.Reason)
+		}
+	})
+}
+
+// A git command's set-up stops with the service's own end, as a run's
+// does, not only with the transfer's context.
+func TestGitSetupStopsWithTheService(t *testing.T) {
+	f := newRunFixture(t)
+	useGitStandIn(t)
+	inStart := make(chan struct{})
+	startProgram = func(spec runstart.Spec) (*runstart.Run, error) {
+		clear(spec.Password)
+		spec.AfterLogon(0, nil)
+		close(inStart)
+		select {
+		case <-spec.Stop:
+		case <-time.After(10 * time.Second):
+			return nil, errors.New("the stop never came")
+		}
+		return nil, &runstart.Error{Step: runstart.StepProgramResume, Err: runstart.ErrStoppedBeforeResume}
+	}
+	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatal("reserveGit")
+	}
+	defer g.Close()
+	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "init", "-q"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+	go func() { <-inStart; f.ss.runCancel() }()
+	_, err := g.Start(gitCtx(t), c) // its own context never ends
+	if !errors.Is(err, runstart.ErrStoppedBeforeResume) {
+		t.Fatalf("Start: %v; want stopped by the service's end", err)
+	}
+}

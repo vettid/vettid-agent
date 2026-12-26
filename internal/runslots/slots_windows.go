@@ -3,8 +3,10 @@ package runslots
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +60,9 @@ type Config struct {
 	// "" for none, as when transfers are off: a stat entry left from an
 	// earlier start is then removed.
 	Runners [Count]string
+	// Log, when set, gets each panic contained here once: its type and
+	// where it happened, never its value (which could hold anything).
+	Log *slog.Logger
 }
 
 // Slots are a pairing's run slots.
@@ -74,6 +79,8 @@ type Slots struct {
 	mu    sync.Mutex
 	recs  *Records
 	slots [Count]*slot
+	// log is Config.Log.
+	log *slog.Logger
 	// shareHeld: a share command holds the slots (HoldForShare): Take
 	// refuses until it ends.
 	shareHeld bool
@@ -162,10 +169,10 @@ var endRun = (*runstart.Run).End
 
 // endOf is endRun with a panic taken as an end not confirmed: the run is
 // kept for Tidy to end again, and the slots' state stays whole.
-func endOf(run *runstart.Run) (res runstart.EndResult, err error) {
+func (s *Slots) endOf(run *runstart.Run) (res runstart.EndResult, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			res, err = runstart.EndResult{}, fmt.Errorf("runslots: a run's end panicked: %v", p)
+			res, err = runstart.EndResult{}, s.panicked("a run's end", p)
 		}
 	}()
 	return endRun(run)
@@ -173,13 +180,46 @@ func endOf(run *runstart.Run) (res runstart.EndResult, err error) {
 
 // finishOf is a refused start's Finish with a panic taken as its cleanup
 // not finished.
-func finishOf(re *runstart.Error) (err error) {
+func (s *Slots) finishOf(re *runstart.Error) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			err = fmt.Errorf("runslots: a refused start's cleanup panicked: %v", p)
+			err = s.panicked("a refused start's cleanup", p)
 		}
 	}()
 	return re.Finish()
+}
+
+// panicked is the error for a panic in what, recovered: it names the
+// panic's type only, never its value (which could hold anything, and
+// goes into status), and logs it once, with where it happened (the
+// functions and lines, without their arguments). Called from the
+// recovering function.
+func (s *Slots) panicked(what string, p any) error {
+	typ := fmt.Sprintf("%T", p)
+	if s.log != nil {
+		s.log.Error("runslots: "+what+" panicked", "panic", typ, "stack", panicStack())
+	}
+	return fmt.Errorf("runslots: %s panicked (%s)", what, typ)
+}
+
+// panicStack is the panicking goroutine's calls, from the panic's site
+// out, as "function file:line" each: no argument's value.
+func panicStack() string {
+	pcs := make([]uintptr, 32)
+	n := runtime.Callers(3, pcs)
+	frames := runtime.CallersFrames(pcs[:n])
+	var b strings.Builder
+	for {
+		f, more := frames.Next()
+		if b.Len() > 0 {
+			b.WriteString("; ")
+		}
+		fmt.Fprintf(&b, "%s %s:%d", f.Function, filepath.Base(f.File), f.Line)
+		if !more {
+			break
+		}
+	}
+	return b.String()
 }
 
 // ErrNoFreeSlot: both slots are in use or out of use.
@@ -254,7 +294,7 @@ func Open(c Config) (*Slots, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Slots{recs: recs}
+	s := &Slots{recs: recs, log: c.Log}
 	for i := range s.slots {
 		n := i + 1
 		fs, err := runfolders.OpenSlotFor(filepath.Join(c.RunsDir, strconv.Itoa(n)), c.ServiceSID, c.Runners[i])
@@ -323,12 +363,12 @@ type Lease struct {
 // refused start or an end Done could not confirm. Set before Done.
 func (l *Lease) AfterEnd(f func(*runfolders.Run)) { l.afterEnd = f }
 
-// afterEndOf runs afterEnd; a panic in it is an error, which keeps the
-// slot out of use.
+// afterEndOf runs afterEnd; a panic in it is an error, which makes the
+// slot unusable until the service restarts (Tidy does not lift it).
 func (l *Lease) afterEndOf() (err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			err = fmt.Errorf("runslots: the work after a run's end panicked: %v", p)
+			err = l.s.panicked("the work after a run's end", p)
 		}
 	}()
 	l.afterEnd(l.Folders)
@@ -428,7 +468,7 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 	var res runstart.EndResult
 	if run != nil {
 		var err error
-		if res, err = endOf(run); err != nil {
+		if res, err = s.endOf(run); err != nil {
 			sl.run, sl.endErr = run, err // its end is retried by Tidy, not now
 		} else if l.afterEnd != nil {
 			if err := l.afterEndOf(); err != nil {
@@ -501,15 +541,15 @@ func (l *Lease) EndOne(run *runstart.Run, startErr, unusable error) (runstart.En
 		ok = true
 		defer func() {
 			if p := recover(); p != nil {
-				err = fmt.Errorf("runslots: a run's end panicked: %v", p)
+				err = s.panicked("a run's end", p)
 			}
 		}()
 		if run != nil {
-			res, err = endOf(run)
+			res, err = s.endOf(run)
 		}
 		var re *runstart.Error
 		if err == nil && errors.As(startErr, &re) && re.Pending {
-			err = finishOf(re)
+			err = s.finishOf(re)
 		}
 		if err == nil {
 			sl.started, sl.live, sl.armed = false, nil, false
@@ -612,11 +652,11 @@ func (s *Slots) tidyWaits(sl *slot, end bool) tidyResult {
 		r.recordGone, r.recordErr = s.resolveRecord(sl.n)
 	}
 	if sl.run != nil && end {
-		r.runRes, r.runErr = endOf(sl.run)
+		r.runRes, r.runErr = s.endOf(sl.run)
 		r.runEnded = r.runErr == nil
 	}
 	if sl.refusal != nil {
-		r.refusalErr = finishOf(sl.refusal)
+		r.refusalErr = s.finishOf(sl.refusal)
 		r.refusalDone = r.refusalErr == nil
 	}
 	return r
@@ -881,6 +921,16 @@ func (l *Lease) Started(run *runstart.Run) error {
 	}
 	sl.started, sl.live = true, run
 	return nil
+}
+
+// HasStarted reports whether the lease has a run marked started (by
+// Started) that no end has confirmed yet; false once the lease is done.
+func (l *Lease) HasStarted() bool {
+	s := l.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sl := l.sl
+	return sl.state == InUse && sl.gen == l.gen && sl.live != nil
 }
 
 // Live is what the elevated sweep asks the service for

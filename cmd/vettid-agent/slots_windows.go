@@ -279,7 +279,7 @@ func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 			log.Warn("the runners' stat entries on the run folders' folder were not removed", "err", err)
 		}
 	}
-	s, err := runslots.Open(runslots.Config{RunsDir: runs, RecordsDir: filepath.Join(dir, "records"), ServiceSID: service, Runners: runners})
+	s, err := runslots.Open(runslots.Config{RunsDir: runs, RecordsDir: filepath.Join(dir, "records"), ServiceSID: service, Runners: runners, Log: log})
 	if err != nil {
 		ss.why = "the run slots cannot be opened: " + err.Error()
 		log.Warn("run slots not opened", "err", err)

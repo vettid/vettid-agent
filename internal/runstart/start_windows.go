@@ -126,8 +126,10 @@ type Spec struct {
 	Limit time.Duration
 	// Stop, when closed, cuts a stdin write short (the service's stop, or
 	// the end of the run's call): the job is ended, and the run refused at
-	// StepSecretWrite. Closed before the program's resume, the resume is
-	// not made: the run is refused at StepProgramResume, not started.
+	// StepSecretWrite. Closed when it is read just before the program's
+	// resume, the resume is not made: the run is refused at
+	// StepProgramResume, not started. Closed after that read, the run
+	// starts, and the caller's wait ends it.
 	Stop <-chan struct{}
 	// Output, when set, is called once, just before the program is
 	// resumed, with its standard output and standard error: the Run's
@@ -1098,9 +1100,11 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 		limit = s.Timeout
 	}
 	st.deadline = time.Now().Add(limit)
-	// The stop is read once more right before the resume: a run whose
-	// call or service ended during the set-up never runs a byte of the
-	// program. The refusal is the stop's (StopCut), and nothing started.
+	// The stop is read once more right before the resume, as its own
+	// step: a run whose call or service ended during the set-up, before
+	// this read, is not resumed. A stop that comes between this read and
+	// ResumeThread is not seen here; the run starts, and the wait's stop
+	// ends it. The refusal is the stop's (StopCut), and nothing started.
 	if s.Stop != nil {
 		select {
 		case <-s.Stop:
