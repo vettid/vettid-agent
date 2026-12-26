@@ -280,8 +280,10 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	r, err := startProgram(spec)
 	// What the starter returned is recorded before anything else is
 	// done: the run, marked started (from here the lease's Done ends it
-	// even if nothing else of this command does), or a refusal with
-	// something left, which Close hands to Done if no Wait or End does.
+	// even if nothing else of this command does); a refusal with
+	// something left, which Close hands to Done if no Wait or End does;
+	// or a refusal with nothing left, so no job of it exists and a panic
+	// in what follows doesn't keep the slot until the next start.
 	var re *runstart.Error
 	left := err != nil && errors.As(err, &re) && (re.Started || re.Pending)
 	switch {
@@ -292,6 +294,10 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	case left:
 		g.mu.Lock()
 		g.pendingErr = err
+		g.mu.Unlock()
+	default:
+		g.mu.Lock()
+		g.inFlight = false
 		g.mu.Unlock()
 	}
 	if !logonSeen {
