@@ -19,7 +19,12 @@ import (
 // (FILE_FLAG_OPEN_REPARSE_POINT); a file on a disk with one name only,
 // on a fixed local drive by the path it was opened at (a link or
 // junction in a parent folder may lead elsewhere), checked on the open
-// handle. Others may read it while it is open, none may write it.
+// handle. Others may read it while it is open, none may write it. A
+// device's name in the path (C:\x\NUL, COM1) opens that device, which
+// the handle's check refuses as not a disk file; nothing is read from
+// it. A file a cloud folder keeps only as a placeholder is fetched by
+// that folder's provider when it is read, before its bytes are sent:
+// the stub reads what the member's own folder gives.
 func openBundle(path string) (*os.File, error) {
 	if err := bundlePathForm(path); err != nil {
 		return nil, err
