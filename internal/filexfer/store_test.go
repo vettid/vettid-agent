@@ -1,6 +1,7 @@
 package filexfer
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -514,8 +515,14 @@ func TestNotPublishedAfterClear(t *testing.T) {
 // next sweep.
 func TestFailedDeleteRetried(t *testing.T) {
 	s, _ := newStore(t)
-	fails := 1
+	old := RetryEvery
+	RetryEvery = 20 * time.Millisecond
+	t.Cleanup(func() { RetryEvery = old })
+	var mu sync.Mutex
+	fails := 3
 	s.remove = func(p string) error {
+		mu.Lock()
+		defer mu.Unlock()
 		if fails > 0 {
 			fails--
 			return errors.New("held open")
@@ -531,11 +538,160 @@ func TestFailedDeleteRetried(t *testing.T) {
 	if got := files(t, s); len(got) != 1 {
 		t.Fatalf("the failed delete: %v", got)
 	}
-	if _, err := s.Take("0123", alice); err == nil {
-		t.Fatal("took a made-up reference")
+	// No other store call: the store's own timer tries again, as often as
+	// the delete fails.
+	for end := time.Now().Add(5 * time.Second); len(files(t, s)) != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("not tried again while idle: %v", files(t, s))
+		}
+	}
+	s.mu.Lock()
+	left, timer := len(s.retry), s.retryTimer
+	s.mu.Unlock()
+	if left != 0 || timer != nil {
+		t.Fatalf("after the delete: %d left, timer %v", left, timer != nil)
+	}
+}
+
+// clockReader gives one byte a read and moves the clock on by step, or
+// by the next of steps while any is left.
+type clockReader struct {
+	c         *clock
+	step      time.Duration
+	steps     []time.Duration
+	deadlines []time.Time
+	reads     int
+}
+
+func (r *clockReader) Read(p []byte) (int, error) {
+	r.reads++
+	step := r.step
+	if len(r.steps) > 0 {
+		step, r.steps = r.steps[0], r.steps[1:]
+	}
+	r.c.t = r.c.t.Add(step)
+	p[0] = 'x'
+	return 1, nil
+}
+
+func (r *clockReader) SetReadDeadline(d time.Time) error {
+	r.deadlines = append(r.deadlines, d)
+	return nil
+}
+
+// TestUploadExpiresFromReservation: an upload that keeps sending, each
+// read well within Stall, must still be whole within TTL of its
+// reservation: past it, it is refused and nothing is kept; no read's
+// deadline goes past it. Its last byte arriving at it is refused too.
+func TestUploadExpiresFromReservation(t *testing.T) {
+	s, c := newStore(t)
+	start := c.t
+	r := &clockReader{c: c, step: TTL / 4}
+	body := bytes.Repeat([]byte("x"), 10)
+	if ref, err := s.Receive(alice, 10, sha256.Sum256(body), r); !errors.Is(err, ErrExpired) {
+		t.Fatalf("an upload past its deadline: %q, %v", ref, err)
+	}
+	// It stops there, not at the end of the upload.
+	if r.reads != 4 {
+		t.Fatalf("%d reads; want it stopped after the 4th, at its deadline", r.reads)
 	}
 	if got := files(t, s); len(got) != 0 {
-		t.Fatalf("not tried again: %v", got)
+		t.Fatalf("left: %v", got)
+	}
+	for _, d := range r.deadlines {
+		if d.After(start.Add(TTL)) {
+			t.Fatalf("a read's deadline %v is past the reservation's %v", d, start.Add(TTL))
+		}
+	}
+	// 30 seconds before the deadline, a read may wait only until it,
+	// not a whole Stall.
+	r = &clockReader{c: c, steps: []time.Duration{TTL - 30*time.Second}, step: time.Minute}
+	start = c.t
+	if ref, err := s.Receive(alice, 10, sha256.Sum256(body), r); !errors.Is(err, ErrExpired) {
+		t.Fatalf("an upload past its deadline: %q, %v", ref, err)
+	}
+	if len(r.deadlines) < 2 || !r.deadlines[0].Equal(start.Add(Stall)) || !r.deadlines[1].Equal(start.Add(TTL)) {
+		t.Fatalf("the deadlines: %v (reserved at %v)", r.deadlines, start)
+	}
+	// One byte, read exactly as the deadline comes.
+	r = &clockReader{c: c, step: TTL}
+	if ref, err := s.Receive(alice, 1, sha256.Sum256([]byte("x")), r); !errors.Is(err, ErrExpired) {
+		t.Fatalf("the last byte at the deadline: %q, %v", ref, err)
+	}
+	if got := files(t, s); len(got) != 0 {
+		t.Fatalf("left: %v", got)
+	}
+}
+
+// TestUploadRemovedAtItsDeadline: a whole upload not taken goes TTL
+// after its reservation, not TTL after it was whole.
+func TestUploadRemovedAtItsDeadline(t *testing.T) {
+	s, c := newStore(t)
+	old := TTL
+	TTL = time.Hour
+	t.Cleanup(func() { TTL = old })
+	// The upload takes all but 50ms of the hour.
+	r := &clockReader{c: c, step: TTL - 50*time.Millisecond}
+	ref, err := s.Receive(alice, 1, sha256.Sum256([]byte("x")), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); len(files(t, s)) != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("still there long after its deadline: %v", files(t, s))
+		}
+	}
+	if _, err := s.Take(ref, alice); !errors.Is(err, ErrUnknownRef) {
+		t.Fatalf("taken after its deadline: %v", err)
+	}
+}
+
+// failAtEnd gives its bytes, then fails instead of ending.
+type failAtEnd struct {
+	r *bytes.Reader
+}
+
+func (f *failAtEnd) Read(p []byte) (int, error) {
+	if f.r.Len() == 0 {
+		return 0, errors.New("the disk failed")
+	}
+	return f.r.Read(p)
+}
+
+// TestOfferFileLastRead: a read that fails after the last byte (where
+// the end should be) keeps nothing, and its error is the answer.
+func TestOfferFileLastRead(t *testing.T) {
+	s, _ := newStore(t)
+	body := []byte("fetched")
+	ref, err := s.OfferFile(context.Background(), alice, &failAtEnd{r: bytes.NewReader(body)}, int64(len(body)))
+	if err == nil || err.Error() != "the disk failed" {
+		t.Fatalf("%q, %v", ref, err)
+	}
+	if got := files(t, s); len(got) != 0 {
+		t.Fatalf("left: %v", got)
+	}
+}
+
+// TestOfferFileCanceledAtPublication: a cancel that comes after the last
+// byte, just before the file is published, keeps nothing.
+func TestOfferFileCanceledAtPublication(t *testing.T) {
+	s, _ := newStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.beforePublish = func(string) { cancel() }
+	body := []byte("fetched")
+	ref, err := s.OfferFile(ctx, alice, bytes.NewReader(body), int64(len(body)))
+	if !errors.Is(err, context.Canceled) || ref != "" {
+		t.Fatalf("%q, %v", ref, err)
+	}
+	if got := files(t, s); len(got) != 0 {
+		t.Fatalf("left: %v", got)
+	}
+	s.mu.Lock()
+	n := len(s.files)
+	s.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d entries left", n)
 	}
 }
 
@@ -671,4 +827,41 @@ func TestPublishChecks(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestServeForAnOldGeneration: a channel admitted before a Clear gets
+// cleared for an upload (no byte read, no file made) and for a download
+// of a file offered after the Clear; one of the new generation works.
+func TestServeForAnOldGeneration(t *testing.T) {
+	s, _ := newStore(t)
+	s.now = time.Now
+	old := s.Gen()
+	s.Clear()
+	body := []byte("fetched")
+	ref, err := s.OfferFile(context.Background(), alice, bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, req := range map[string]string{
+		"up":   `{"kind":"bundle","dir":"up","length":3,"sha256":"` + SumHex(sha256.Sum256([]byte("abc"))) + `"}` + "\nabc",
+		"down": `{"kind":"bundle","dir":"down","ref":"` + ref + `"}` + "\n",
+	} {
+		a, b := net.Pipe()
+		go func() { _ = s.ServeFor(a, alice, old); a.Close() }()
+		_ = b.SetDeadline(time.Now().Add(5 * time.Second))
+		go b.Write([]byte(req))
+		line, err := bufio.NewReader(b).ReadString('\n')
+		b.Close()
+		if err != nil || !strings.Contains(line, `"error":"cleared"`) {
+			t.Errorf("%s on an old channel: %q, %v", name, line, err)
+		}
+	}
+	if got := files(t, s); len(got) != 1 {
+		t.Fatalf("files: %v; want only the offered one", got)
+	}
+	d, err := s.send(s.Gen(), ref, alice)
+	if err != nil {
+		t.Fatalf("a download on the new generation: %v", err)
+	}
+	d.Close()
 }

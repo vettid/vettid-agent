@@ -208,6 +208,13 @@ func classify(line []byte) classified {
 		c.kind, c.why = refuseCall, "a member is named twice"
 		return c
 	}
+	// The envelope as the service reads it, before any local file is
+	// opened for the call: jsonrpc "2.0" and an id it allows. Otherwise
+	// the line passes, and the service refuses it.
+	verRaw, _ := get(top, "jsonrpc")
+	if ver, _ := jsonString(verRaw); ver != "2.0" || !mcp.ValidID(idRaw) {
+		return classified{kind: passLine}
+	}
 	if _, n := get(am, "bundle_ref"); n > 0 {
 		c.kind, c.why = refuseCall, "bundle_ref: the connector sets it; give bundle, the file's path"
 		return c

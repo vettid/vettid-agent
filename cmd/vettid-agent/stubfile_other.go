@@ -26,9 +26,13 @@ func openBundle(path string) (*os.File, error) {
 		return nil, errBundleForm("the bundle can't be opened")
 	}
 	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, errBundleForm("the bundle is not a regular file")
+	}
 	st, _ := fi.Sys().(*syscall.Stat_t)
 	switch {
-	case err != nil || st == nil || !fi.Mode().IsRegular():
+	case st == nil || !fi.Mode().IsRegular():
 		f.Close()
 		return nil, errBundleForm("the bundle is not a regular file")
 	case uint64(st.Nlink) != 1:

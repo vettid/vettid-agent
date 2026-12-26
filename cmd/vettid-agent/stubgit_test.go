@@ -167,6 +167,38 @@ func TestStubPushByReference(t *testing.T) {
 
 func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
+// TestStubPushEnvelopeFirst: a push whose envelope the service would
+// refuse (jsonrpc not "2.0" or absent; an id that is not a
+// string or a number, or too long) passes byte for byte and no local
+// file is opened for it: its bundle doesn't exist, which an open would
+// have answered itself.
+func TestStubPushEnvelopeFirst(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.bundle")
+	good := gitCall("7", pushArgs(missing))
+	for _, line := range []string{
+		strings.Replace(good, `"jsonrpc":"2.0"`, `"jsonrpc":"1.0"`, 1),
+		strings.Replace(good, `"jsonrpc":"2.0",`, ``, 1),
+		strings.Replace(good, `"jsonrpc":"2.0"`, `"jsonrpc":2`, 1),
+		gitCall("true", pushArgs(missing)),
+		gitCall(`{"a":1}`, pushArgs(missing)),
+		gitCall(`[7]`, pushArgs(missing)),
+		gitCall(`"`+strings.Repeat("i", mcp.MaxIDLength)+`"`, pushArgs(missing)),
+	} {
+		h := newStubHarness(t)
+		h.run(t, context.Background(), line)
+		if got := h.toSvc.next(t); got != line {
+			t.Errorf("sent\n%s\nwant it unchanged:\n%s", got, line)
+		}
+		h.toClient.none(t, 50*time.Millisecond)
+	}
+	// The good envelope does open it, and answers that it can't.
+	h := newStubHarness(t)
+	h.run(t, context.Background(), good)
+	if got := h.toClient.next(t); !strings.Contains(got, "can't be opened") {
+		t.Fatalf("the good envelope: %s", got)
+	}
+}
+
 // TestStubPassesOtherLines: every other line passes byte for byte, a
 // batch holding a git_transfer with a path and a line over the limit
 // included; a fetch passes unchanged.

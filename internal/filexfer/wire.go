@@ -96,9 +96,6 @@ type bufConn struct {
 func (b bufConn) Read(p []byte) (int, error)        { return b.r.Read(p) }
 func (b bufConn) SetReadDeadline(t time.Time) error { return b.c.SetReadDeadline(t) }
 
-// Serve answers one file request from user on c: an upload is kept and
-// its reference answered; a download is sent and deleted. The request
-// line must come within Stall.
 // writeDeadliner is c's write deadline, if it can set one.
 func writeDeadliner(c any) interface{ SetWriteDeadline(time.Time) error } {
 	wd, _ := c.(interface{ SetWriteDeadline(time.Time) error })
@@ -115,7 +112,15 @@ func (s *Store) answer(c conn, a Answer) error {
 	return writeLine(c, a)
 }
 
-func (s *Store) Serve(c conn, user string) error {
+// Serve answers one file request from user on c: an upload is kept and
+// its reference answered; a download is sent and deleted. The request
+// line must come within Stall. It serves the store's current generation.
+func (s *Store) Serve(c conn, user string) error { return s.ServeFor(c, user, s.Gen()) }
+
+// ServeFor is Serve for a channel admitted in generation gen (Gen, read
+// at its admission): if the pairing went since (Clear), its request is
+// refused, cleared, and it touches no file of the next pairing's.
+func (s *Store) ServeFor(c conn, user string, gen uint64) error {
 	r := bufio.NewReaderSize(c, maxLine)
 	_ = c.SetReadDeadline(s.now().Add(Stall))
 	line, err := readLine(r)
@@ -136,7 +141,7 @@ func (s *Store) Serve(c conn, user string) error {
 		if !ok || req.Ref != "" || req.Length <= 0 {
 			return s.answer(c, Answer{Error: ErrBadRequest.Error()})
 		}
-		ref, err := s.Receive(user, req.Length, sum, bufConn{r: r, c: c})
+		ref, err := s.receive(gen, user, req.Length, sum, bufConn{r: r, c: c})
 		if err != nil {
 			return s.answer(c, Answer{Error: code(err)})
 		}
@@ -145,7 +150,7 @@ func (s *Store) Serve(c conn, user string) error {
 		if req.Ref == "" || req.Length != 0 || req.SHA256 != "" {
 			return s.answer(c, Answer{Error: ErrBadRequest.Error()})
 		}
-		d, err := s.Send(req.Ref, user)
+		d, err := s.send(gen, req.Ref, user)
 		if err != nil {
 			return s.answer(c, Answer{Error: code(err)})
 		}
@@ -178,7 +183,7 @@ func (s *Store) Serve(c conn, user string) error {
 
 // code is err's code on the wire: one of the store's, or io_error.
 func code(err error) string {
-	for _, e := range []error{ErrTooLarge, ErrTooMany, ErrNoRoom, ErrMismatch, ErrUnknownRef, ErrStalled, ErrUnknownKind, ErrBadRequest, ErrCleared} {
+	for _, e := range []error{ErrTooLarge, ErrTooMany, ErrNoRoom, ErrMismatch, ErrUnknownRef, ErrStalled, ErrExpired, ErrUnknownKind, ErrBadRequest, ErrCleared} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
