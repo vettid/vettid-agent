@@ -562,7 +562,8 @@ jobs:
                    TestClearOverwrites TestRemoveSecretOverwrites TestClearReadOnlySecretFile TestClearFolderNotWritable \
                    TestClearOverwriteReadFails TestRemoveSecretOverwriteReadFails TestRemoveSecretReaderDeniesWrite TestClearReadOnlyReadFails \
                    TestRemoveSecretHardLinked TestRemoveSecretHardLinkedDeleteOnly TestClearReadOnlyHardLinked TestClearOverwritesPastOneChunk TestClearOverwriteCap TestClearFlushFails \
-                   "TestFirstClearAfterALink/linked_false" "TestFirstClearAfterALink/linked_true" TestForGit; do
+                   "TestFirstClearAfterALink/linked_false" "TestFirstClearAfterALink/linked_true" TestForGit \
+                   TestSlotStatEntry TestSlotStatEntryRefused TestSlotStatEntryRefused/another_owner TestMakeRunsFolder TestRunsEntries TestRunsEntriesRefused; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # Files handed in and out (A3.10d): the names, caps and sizes,
@@ -590,7 +591,7 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd TestHoldForShare TestArmAndHoldRace TestGitFoldersAcrossLogons; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd TestHoldForShare TestArmAndHoldRace TestGitFoldersAcrossLogons TestOpenRunnersStatEntries; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The service's live query from its own run slots, with a run's

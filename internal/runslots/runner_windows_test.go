@@ -8,12 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/launcher"
+	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runner"
 )
 
@@ -188,14 +190,85 @@ func denied(err error) bool {
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, os.ErrPermission)
 }
 
+// gitMkdirAll makes path's folders as git does
+// (safe_create_leading_directories): every folder from the drive's root
+// is checked (its attributes read), and one that can't be is made; a
+// folder above the run's that it may not read the attributes of so
+// fails the whole path.
+func gitMkdirAll(path string) error {
+	vol := filepath.VolumeName(path) + `\`
+	cur := vol
+	for _, part := range strings.Split(strings.TrimPrefix(path, vol), `\`) {
+		cur = filepath.Join(cur, part)
+		if _, err := os.Stat(cur); err == nil {
+			continue
+		}
+		if err := os.Mkdir(cur, 0o700); err != nil {
+			return fmt.Errorf("making %s: %w", cur, err)
+		}
+	}
+	return nil
+}
+
+// lockedState makes a pairing's state folder as an installation has
+// it: in a folder under ProgramData that users can list (so they can
+// read the state folder's attributes), the state folder itself protected,
+// for SYSTEM and the service (this process's account) only, and runs
+// made in it as the service makes it. It answers the state folder and a
+// Config with runs and records in it.
+func lockedState(t *testing.T) (string, Config) {
+	t.Helper()
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	pd, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(pd, "vettid-test-"+hex.EncodeToString(b))
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Errorf("removing %s: %v", root, err)
+		}
+	})
+	svc := selfSID(t)
+	state := filepath.Join(root, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + svc + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, _ := sd.DACL()
+	if err := windows.SetNamedSecurityInfo(state, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	c := Config{RunsDir: filepath.Join(state, "runs"), RecordsDir: filepath.Join(state, "records"), ServiceSID: svc}
+	if err := runfolders.MakeRunsFolder(c.RunsDir, svc); err != nil {
+		t.Fatal(err)
+	}
+	return state, c
+}
+
 // TestGitFoldersAcrossLogons: a git transfer's folders across two
 // commands of one lease, each on a logon of its own of the slot's
-// runner (two batch logons, two logon SIDs). The first writes a
-// repository in work\git and a file in work\tmp; once the second's
-// grant has walked them, the second reads and appends to the first's
-// files and adds its own, and the first's logon reaches none of them.
-// The control: a folder the first command made itself in work\ (not a
-// run folder, so not walked) stays out of the second's reach.
+// runner (two batch logons, two logon SIDs), in a state folder locked as
+// an installation's is. Without the runner's stat entries git can't make
+// its repository (it can't read runs' attributes); with them, the first
+// writes a repository in work\git and a file in work\tmp; once the
+// second's grant has walked them, the second reads and appends to the
+// first's files and adds its own, and the first's logon reaches none of
+// them. The control: a folder the first command made itself in work\
+// (not a run folder, so not walked) stays out of the second's reach. And
+// the stat entries give the runner nothing else: it lists neither runs,
+// its own slot's folder nor the state folder, sees nothing of the other
+// slot, and reads or writes nothing in any of them.
 func TestGitFoldersAcrossLogons(t *testing.T) {
 	requireElevated(t)
 	b := make([]byte, 4)
@@ -225,11 +298,45 @@ func TestGitFoldersAcrossLogons(t *testing.T) {
 	if logons[0] == logons[1] {
 		t.Fatal("the two logons share a logon SID")
 	}
-	c := config(t)
+	state, c := lockedState(t)
+
+	// Without the stat entries: git can't make its repository.
+	s0, err := Open(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0, err := s0.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l0.Folders.ForGit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l0.Folders.GrantRun(logons[0]); err != nil {
+		t.Fatal(err)
+	}
+	err = as(t, toks[0], func() error { return gitMkdirAll(l0.Folders.Path(`work\git\repo.git`)) })
+	if !denied(err) || !strings.Contains(err.Error(), c.RunsDir) {
+		t.Fatalf("without the stat entries, making the repository: %v; want it refused at %s", err, c.RunsDir)
+	}
+	if _, err := l0.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	s0.Close()
+
+	// With them.
+	sid := acct.SID.String()
+	if err := runfolders.SetRunsEntries(c.RunsDir, c.ServiceSID, []string{sid}); err != nil {
+		t.Fatal(err)
+	}
+	c.Runners = [Count]string{sid, ""}
 	s := open(t, c)
 	l, err := s.Take(false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if l.Slot() != 1 {
+		t.Fatalf("took slot %d", l.Slot())
 	}
 	if err := l.Folders.ForGit(); err != nil {
 		t.Fatal(err)
@@ -243,7 +350,7 @@ func TestGitFoldersAcrossLogons(t *testing.T) {
 		t.Fatalf("the first grant: %v", err)
 	}
 	if err := as(t, toks[0], func() error {
-		if err := os.MkdirAll(filepath.Dir(pack), 0o700); err != nil {
+		if err := gitMkdirAll(filepath.Dir(pack)); err != nil {
 			return err
 		}
 		if err := os.WriteFile(pack, []byte("first"), 0o600); err != nil {
@@ -292,6 +399,32 @@ func TestGitFoldersAcrossLogons(t *testing.T) {
 		t.Errorf("the control: the second command wrote in a folder no grant walks: %v", err)
 	}
 	t.Logf("logons %s then %s: the second wrote the first's files in work\\git and work\\tmp; the first was refused after; the control folder was refused", logons[0], logons[1])
+
+	// The stat entries give the runner nothing else.
+	secret := filepath.Join(state, "secret")
+	if err := os.WriteFile(secret, []byte("the service's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(c.RunsDir, "2")
+	for what, f := range map[string]func() error{
+		"listing runs":                func() error { _, err := os.ReadDir(c.RunsDir); return err },
+		"listing its slot's folder":   func() error { _, err := os.ReadDir(filepath.Join(c.RunsDir, "1")); return err },
+		"listing the state folder":    func() error { _, err := os.ReadDir(state); return err },
+		"seeing the other slot":       func() error { _, err := os.Stat(other); return err },
+		"listing the other slot":      func() error { _, err := os.ReadDir(other); return err },
+		"reading a file in the state": func() error { _, err := os.ReadFile(secret); return err },
+		"writing a file in runs":      func() error { return os.WriteFile(filepath.Join(c.RunsDir, "x"), nil, 0o600) },
+		"writing a file in the slot":  func() error { return os.WriteFile(filepath.Join(c.RunsDir, "1", "x"), nil, 0o600) },
+		"writing a file in the state": func() error { return os.WriteFile(filepath.Join(state, "x"), nil, 0o600) },
+		"making a folder in runs":     func() error { return os.Mkdir(filepath.Join(c.RunsDir, "3"), 0o700) },
+		"renaming its slot's folder":  func() error { return os.Rename(filepath.Join(c.RunsDir, "1"), filepath.Join(c.RunsDir, "9")) },
+	} {
+		for i, tok := range toks {
+			if err := as(t, tok, f); !denied(err) {
+				t.Errorf("logon %d %s: %v, want it refused", i+1, what, err)
+			}
+		}
+	}
 	if _, err := l.Done(nil, nil); err != nil {
 		t.Fatalf("Done: %v", err)
 	}

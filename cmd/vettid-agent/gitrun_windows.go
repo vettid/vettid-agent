@@ -93,6 +93,12 @@ func (g *gitLease) runnerSID() string {
 // slot taken, the service held, one count of ss.runs. ok false: o says
 // why, and nothing is left taken.
 func (ss *serviceSlots) reserveGit(ctx context.Context, h holder, git string) (*gitLease, runOutcome, bool) {
+	ss.mu.RLock()
+	why := ss.gitWhy
+	ss.mu.RUnlock()
+	if why != "" {
+		return nil, runOutcome{Err: errGitStat(why)}, false
+	}
 	rr, o, ok := ss.reserveRun(ctx, h, git)
 	if !ok {
 		return nil, o, false
