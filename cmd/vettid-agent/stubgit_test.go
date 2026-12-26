@@ -210,7 +210,7 @@ func TestStubPassesOtherLines(t *testing.T) {
 		`{ "jsonrpc" : "2.0", "method" : "notifications/initialized" }` + "\n",
 		"[" + strings.TrimSuffix(gitCall("2", pushArgs(`C:\b\x.bundle`)), "\n") + "]\n",
 		gitCall("3", `{"item_id":"`+testItemID+`","field_id":"token","op":"fetch","url":"https://git.example.com/o/r.git","branch":"main"}`),
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"Name":"leash.git_transfer","arguments":{"bundle":"C:\\b"}}}` + "\n",
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"x","arguments":{"Bundle":"C:\\b"}}}` + "\n",
 		"not json\n",
 		`{"jsonrpc":"2.0","id":5,"method":"ping"}`,
 	}

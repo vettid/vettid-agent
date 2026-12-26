@@ -93,6 +93,60 @@ func get(ms []member, name string) (json.RawMessage, int) {
 	return v, n
 }
 
+// foldGet is name's value as the service reads it: its JSON decoding
+// matches a member's name to a field ignoring case, and the last such
+// member wins.
+func foldGet(ms []member, name string) json.RawMessage {
+	var v json.RawMessage
+	for _, m := range ms {
+		if strings.EqualFold(m.name, name) {
+			v = m.raw
+		}
+	}
+	return v
+}
+
+// variant reports whether a member's name differs from one of known only
+// by case: the stub would not see it, and the service would read it.
+func variant(ms []member, known []string) bool {
+	for _, m := range ms {
+		for _, k := range known {
+			if m.name != k && strings.EqualFold(m.name, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The names the service reads at a git_transfer call's three levels.
+var (
+	topNames    = []string{"jsonrpc", "id", "method", "params", "result", "error"}
+	paramsNames = []string{"name", "arguments"}
+	gitArgNames = []string{"item_id", "field_id", "op", "url", "branch", "id", "bundle", "bundle_ref", "have", "timeout_seconds"}
+)
+
+// caseVariantCall reports whether top is, as the service reads it, a
+// git_transfer call with a member at one of its three levels named as a
+// known one but for case; id is then the call's id as the service reads
+// it ("null" if it has none).
+func caseVariantCall(top []member) (id string, ok bool) {
+	pm, _ := members(foldGet(top, "params"))
+	am, _ := members(foldGet(pm, "arguments"))
+	method, _ := jsonString(foldGet(top, "method"))
+	name, _ := jsonString(foldGet(pm, "name"))
+	if method != "tools/call" || name != mcp.ToolGitTransfer {
+		return "", false
+	}
+	if !variant(top, topNames) && !variant(pm, paramsNames) && !variant(am, gitArgNames) {
+		return "", false
+	}
+	if id = compactID(foldGet(top, "id")); id == "" {
+		id = "null"
+	}
+	return id, true
+}
+
 func repeated(ms []member) bool {
 	seen := map[string]bool{}
 	for _, m := range ms {
@@ -162,11 +216,17 @@ type classified struct {
 // leash.git_transfer is read closely; anything else passes, a batch
 // included (the service refuses a path in it). A git_transfer call with
 // a member named twice at any of its three levels, a bundle_ref, or
-// both bundle and bundle_ref is refused here.
+// both bundle and bundle_ref is refused here, and so is one, as the
+// service reads it, with a member named as a known one but for case.
 func classify(line []byte) classified {
 	top, ok := members(line)
 	if !ok {
 		return classified{kind: passLine}
+	}
+	// A name the service would read and the stub would not: refused
+	// before anything of the call is read, any file included.
+	if id, ok := caseVariantCall(top); ok {
+		return classified{kind: refuseCall, id: id, why: "a member's name differs from a known one only by case"}
 	}
 	method, _ := get(top, "method")
 	m, _ := jsonString(method)

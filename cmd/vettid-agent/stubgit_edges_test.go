@@ -165,3 +165,40 @@ func TestStubTidyOnlyFiles(t *testing.T) {
 		t.Fatalf("the folder: %v", err)
 	}
 }
+
+// A git_transfer call, as the service reads it (names matched ignoring
+// case), with a member named as a known one but for case, at any level,
+// is refused by the stub before any file is opened, and never sent; a
+// line that isn't such a call as the service reads it passes.
+func TestStubCaseVariantNames(t *testing.T) {
+	h := newStubHarness(t)
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("x"), 0o600)
+	args := pushArgs(bundle)
+	dials := countDials(h)
+	for name, line := range map[string]string{
+		"Method":     strings.Replace(gitCall("1", args), `"method":`, `"Method":`, 1),
+		"ID":         strings.Replace(gitCall("1", args), `"id":1`, `"id":1,"ID":1`, 1),
+		"Name":       strings.Replace(gitCall("1", args), `"name":`, `"Name":`, 1),
+		"Arguments":  strings.Replace(gitCall("1", args), `"arguments":`, `"Arguments":`, 1),
+		"Bundle":     gitCall("1", strings.Replace(args, `"bundle":`, `"Bundle":`, 1)),
+		"BUNDLE_REF": gitCall("1", strings.Replace(args, `"bundle":`+mustJSON(bundle), `"BUNDLE_REF":"00112233445566778899aabbccddeeff"`, 1)),
+		"Op":         gitCall("1", strings.Replace(args, `"op":`, `"Op":`, 1)),
+	} {
+		h.run(t, context.Background(), line)
+		got := h.toClient.next(t)
+		if !strings.Contains(got, `"id":1,`) || !strings.Contains(got, `\"code\":\"bad_request\"`) || !strings.Contains(got, "only by case") {
+			t.Errorf("%s: %s", name, got)
+		}
+		h.toSvc.none(t, 50*time.Millisecond)
+		if n := dials.Load(); n != 0 {
+			t.Errorf("%s: %d dials", name, n)
+		}
+	}
+	// Not a git call as the service reads it: passes byte for byte.
+	ping := `{"jsonrpc":"2.0","id":2,"Method":"ping"}` + "\n"
+	h.run(t, context.Background(), ping)
+	if got := h.toSvc.next(t); got != ping {
+		t.Fatalf("got %q; want the line passed", got)
+	}
+}
