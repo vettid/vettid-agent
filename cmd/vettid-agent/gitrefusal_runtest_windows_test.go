@@ -11,6 +11,8 @@ import (
 	"github.com/vettid/vettid-agent/internal/gittransfer"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
+
+	"golang.org/x/sys/windows"
 )
 
 // A git command's refusal with its cleanup pending is recorded as soon as
@@ -19,6 +21,12 @@ import (
 // slot kept as for a start that never returned. Its cleanup failing once
 // at Done keeps the slot out of use; Tidy finishes it and frees it.
 func TestGitRefusalRecordedFirst(t *testing.T) {
+	// This build sets the runners' stat entries at the slots' opening,
+	// which checks the folders above the test's own: not what is tested
+	// here (an elevated test's temporary folder fails it).
+	origStat := statableAbove
+	t.Cleanup(func() { statableAbove = origStat })
+	statableAbove = func(*windows.SID, string) error { return nil }
 	f := newRunFixture(t)
 	useGitStandIn(t)
 	var tries atomic.Int32
@@ -35,9 +43,9 @@ func TestGitRefusalRecordedFirst(t *testing.T) {
 	origEnd := endAttempt
 	t.Cleanup(func() { endAttempt = origEnd })
 	endAttempt = func(*runslots.Passwords, string, int) error { panic("a test panic after the starter") }
-	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	g, o, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
 	if !ok {
-		t.Fatal("reserveGit")
+		t.Fatalf("reserveGit: %v", o.Err)
 	}
 	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "fetch"}, Env: []string{"PATH=x"}, Dir: g.Work()}
 	func() {
