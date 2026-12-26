@@ -75,6 +75,9 @@ func realGitTransfer(t *testing.T, in *installed) {
 	push.Op, push.ID, push.Bundle = "push", id, bundle
 	a, text := sendTestGit(t, in.n, push)
 	t.Logf("the push: slot %d, %+v, err %q", a.Slot, a.Answer, a.Err)
+	for _, c := range a.Commands {
+		t.Logf("  %s", c)
+	}
 	if strings.Contains(text, value) {
 		t.Error("the push's answer holds the value")
 	}
@@ -89,6 +92,9 @@ func realGitTransfer(t *testing.T, in *installed) {
 	fetch.Op = "fetch"
 	a, text = sendTestGit(t, in.n, fetch)
 	t.Logf("the fetch: slot %d, %+v, err %q, bundle %d bytes", a.Slot, a.Answer, a.Err, len(a.Bundle))
+	for _, c := range a.Commands {
+		t.Logf("  %s", c)
+	}
 	if strings.Contains(text, value) {
 		t.Error("the fetch's answer holds the value")
 	}

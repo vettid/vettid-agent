@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -39,6 +41,87 @@ type testGitAnswer struct {
 	Answer *mcp.GitAnswer `json:"answer,omitempty"`
 	Err    string         `json:"err,omitempty"`
 	Bundle []byte         `json:"bundle,omitempty"`
+	// Commands is each git command's subcommand, start error, exit and
+	// the end of its standard error, for a failure's diagnosis.
+	Commands []string `json:"commands,omitempty"`
+}
+
+// commandLog records each command a transfer starts (the runtest
+// build's diagnosis only).
+type commandLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+// starter wraps s, recording each command's subcommand, start error,
+// Wait's error and the last 400 bytes of its standard error.
+func (l *commandLog) starter(s gittransfer.Starter) gittransfer.Starter {
+	return func(ctx context.Context, c gittransfer.Command) (gittransfer.Process, error) {
+		verb := ""
+		for i := 1; i < len(c.Args); i++ {
+			if c.Args[i] == "-c" {
+				i++
+				continue
+			}
+			if !strings.HasPrefix(c.Args[i], "-") {
+				verb = c.Args[i]
+				break
+			}
+		}
+		tail := &tailBuffer{}
+		if c.Stderr != nil {
+			c.Stderr = io.MultiWriter(c.Stderr, tail)
+		} else {
+			c.Stderr = tail
+		}
+		p, err := s(ctx, c)
+		if err != nil {
+			l.add(fmt.Sprintf("%s: not started: %v", verb, err))
+			return nil, err
+		}
+		return &loggedProc{Process: p, done: func(werr error) {
+			l.add(fmt.Sprintf("%s: in %s: wait %v: stderr %q", verb, c.Dir, werr, tail.String()))
+		}}, nil
+	}
+}
+
+func (l *commandLog) add(s string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, s)
+}
+
+type loggedProc struct {
+	gittransfer.Process
+	done func(error)
+}
+
+func (p *loggedProc) Wait() error {
+	err := p.Process.Wait()
+	p.done(err)
+	return err
+}
+
+// tailBuffer keeps the last 400 bytes written.
+type tailBuffer struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.b = append(t.b, p...)
+	if len(t.b) > 400 {
+		t.b = t.b[len(t.b)-400:]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.b)
 }
 
 const testGitUser = "testgit"
@@ -101,6 +184,17 @@ func runTestGit(ctx context.Context, h *serviceHost, req channel.TestGitRequest)
 		Git: &request.RunGitAnswer{Op: req.Op, URL: req.URL, Branch: req.Branch, User: req.User}}}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	// The test operations run one at a time: the starter is wrapped for
+	// this transfer only.
+	cl := &commandLog{}
+	orig := gitStarter
+	gitStarter = func(g *gitLease) gittransfer.Starter { return cl.starter(orig(g)) }
+	defer func() { gitStarter = orig }()
+	defer func() {
+		cl.mu.Lock()
+		a.Commands = cl.lines
+		cl.mu.Unlock()
+	}()
 	ans, err := j.transferWith(ctx, res)
 	if err != nil {
 		a.Err = err.Error()
