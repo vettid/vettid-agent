@@ -339,6 +339,14 @@ func (s *Store) publish(ctx context.Context, ref string, e *entry, o *op, path s
 		s.removeLocked(ref, e)
 		return err
 	}
+	// An upload's deadline is decided here, under the lock, not by its
+	// timer (which only tidies up): one whole only at or after it is
+	// never published.
+	if e.dir == Up && !s.now().Before(e.deadline) {
+		s.deleteLocked(path)
+		s.removeLocked(ref, e)
+		return ErrExpired
+	}
 	e.path, e.sum = path, sum
 	if e.dir == Up {
 		e.timer = time.AfterFunc(max(e.deadline.Sub(s.now()), 0), func() {
@@ -518,6 +526,12 @@ func (s *Store) Take(ref, user string) (*Taken, error) {
 	s.sweep()
 	e := s.usable(ref, user, Up)
 	if e == nil || e.taken {
+		return nil, ErrUnknownRef
+	}
+	// Past its deadline an upload is gone, whether or not its timer has
+	// removed it yet.
+	if !s.now().Before(e.deadline) {
+		s.removeLocked(ref, e)
 		return nil, ErrUnknownRef
 	}
 	e.taken = true
