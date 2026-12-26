@@ -142,7 +142,18 @@ func TestOpenSlotsRemovesStatEntriesWhenOff(t *testing.T) {
 	runs := filepath.Join(f.dir, "runs")
 	svc := f.ss.service
 	made := readListOf(t, runs)
-	if err := runfolders.SetRunsEntries(runs, svc, []string{testRunnerSID}); err != nil {
+	// The entry an earlier start with the entries on left, written here
+	// directly: runs is made as on main (owned by Administrators in an
+	// elevated test), which SetRunsEntries would refuse.
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;0x80;;;" + testRunnerSID + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(runs, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		t.Fatal(err)
 	}
 	for n := 1; n <= runslots.Count; n++ {
