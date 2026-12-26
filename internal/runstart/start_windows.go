@@ -308,14 +308,16 @@ type EndResult struct {
 	// LinkRead says the held folder's read has been made: until then
 	// BecameLink, Tag and LinkErr say nothing.
 	LinkRead bool
-	// JobEmpty says the job held no process when the first End began,
-	// read before the job was ended: nothing of the run was still
-	// running, so its outputs were closed by the processes themselves.
-	// False when it held one, or could not be read.
+	// JobEmpty says the job held no running process when the first End
+	// began, read before the job was ended: nothing of the run was still
+	// running, so its outputs were closed by the processes themselves. A
+	// process that has ended but is still listed (runningInJob) is not
+	// running. False when one runs, or the job could not be read.
 	JobEmpty bool
-	// Processes is how many processes the job held when the first End
-	// began, read with JobEmpty before the job was ended: what was still
-	// running when the end came. -1 when the job could not be read.
+	// Processes is how many processes of the job were running when the
+	// first End began, read with JobEmpty before the job was ended: what
+	// was still running when the end came. -1 when the job could not be
+	// read.
 	Processes int
 	// JobEnded says the job's end is confirmed: terminated, and read
 	// empty after (endJob). False while it is not (the End's error is
@@ -376,9 +378,9 @@ func (r *Run) End() (EndResult, error) {
 	}
 	var errs []error
 	if !r.jobEnded && !r.emptyRead {
-		ids, err := jobProcesses(r.job)
-		r.result.JobEmpty = err == nil && len(ids) == 0
-		r.result.Processes = len(ids)
+		n, err := runningInJob(r.job)
+		r.result.JobEmpty = err == nil && n == 0
+		r.result.Processes = n
 		if err != nil {
 			r.result.Processes = -1
 		}
