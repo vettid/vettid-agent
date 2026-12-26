@@ -225,6 +225,11 @@ type programFacts struct {
 	SentinelProgram         string `json:"sentinel_program,omitempty"`
 	SentinelLauncherControl string `json:"sentinel_launcher_control,omitempty"`
 	SentinelProgramControl  string `json:"sentinel_program_control,omitempty"`
+	// LinkAccess, LinkOpens and LinkErr are the program's look at its
+	// copy of a held link (linkProgram).
+	LinkAccess uint32     `json:"link_access,omitempty"`
+	LinkOpens  []linkOpen `json:"link_opens,omitempty"`
+	LinkErr    string     `json:"link_err,omitempty"`
 }
 
 func programMain() int {
@@ -236,6 +241,9 @@ func programMain() int {
 	}
 	var f programFacts
 	f.Cwd, _ = os.Getwd()
+	if mode := os.Getenv(linkEnv); mode != "" {
+		linkProgram(&f, mode)
+	}
 	if u, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil {
 		f.User = u.User.Sid.String()
 	}
@@ -363,6 +371,12 @@ type scenario struct {
 	// MemberProbe: the program starts a child and both wait for the
 	// outer test's probe as the member (memberprobe_windows_test.go).
 	MemberProbe bool `json:"member_probe,omitempty"`
+	// Link is the class of the one link in cwd, which the outer test
+	// made, or "ordinary" for one empty folder; LinkChange is the change
+	// the outer test makes between the launcher's exit and check (1)
+	// (linkhold_windows_test.go).
+	Link       string `json:"link,omitempty"`
+	LinkChange string `json:"link_change,omitempty"`
 }
 
 // slowLimit and slowSetUp: the SlowSetUp scenario's run time limit and
@@ -430,6 +444,16 @@ type outcome struct {
 	// that starts several runs one after another.
 	StartMs int64 `json:"start_ms,omitempty"`
 	EndMs   int64 `json:"end_ms,omitempty"`
+	// EntryKind and EntryID are the final report's (link scenarios), and
+	// EntryFinal what GetFinalPathNameByHandleW returned for the held
+	// entry, read through the service's own duplicate of the program's
+	// copy just after check (1), whole (its \\?\ prefix kept).
+	EntryKind  string `json:"entry_kind,omitempty"`
+	EntryID    string `json:"entry_id,omitempty"`
+	EntryFinal string `json:"entry_final,omitempty"`
+	// ChangeErr is the outer test's change at check (1), or why it was
+	// not seen done (LinkChange).
+	ChangeErr string `json:"change_err,omitempty"`
 }
 
 // recHeld wraps the held folder: it counts the closes, and its link read
@@ -604,9 +628,11 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 		}
 	}
 	f := filepath.Join(cwd, "f.txt")
-	if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
-		o.Err = err.Error()
-		return o
+	if sc.Link == "" {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			o.Err = err.Error()
+			return o
+		}
 	}
 	if sc.Denied {
 		// The one entry grants the service only: denied to the run.
@@ -724,7 +750,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	case "err":
 		// The hold has passed to the starter, unclosed, when the resume
 		// is tried; the refusal then releases it once, after the job's end.
-		heldWrap = func(h heldFolder) heldFolder { rec = &recHeld{heldFolder: h}; return rec }
+		heldWrap = func(h heldFolder, _ windows.Handle) heldFolder { rec = &recHeld{heldFolder: h}; return rec }
 		programResume = func(windows.Handle) (uint32, error) {
 			o.HeldAtResume = rec != nil && rec.closes == 0
 			return 0, errors.New("a test fault")
@@ -789,6 +815,9 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 				go func() { _, _ = io.Copy(io.Discard, f); given <- struct{}{} }()
 			}
 		}
+	}
+	if sc.Link != "" {
+		linkSetUp(&spec, sc, run, tmp, &o)
 	}
 	startAt := time.Now()
 	r, err := Start(spec)
@@ -1006,15 +1035,18 @@ func copyFile(t *testing.T, from, to string) {
 	}
 }
 
-// TestStartInService: see the file's comment.
-func TestStartInService(t *testing.T) {
-	requireElevated(t)
+// inService runs scs in a throwaway service named prefix and a random
+// suffix, as TestStartInService describes, and returns its configuration
+// and the outcomes. before is called with the configuration just before
+// the service starts; wait bounds the wait for its record.
+func inService(t *testing.T, prefix string, scs []scenario, wait time.Duration, before func(serviceConfig)) (serviceConfig, []outcome) {
+	t.Helper()
 	m, err := mgr.Connect()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Disconnect()
-	name := "vettid-rs-" + testHex(t, 4)
+	name := prefix + testHex(t, 4)
 	svcSID, err := windows.StringToSid(channel.ServiceSID(name))
 	if err != nil {
 		t.Fatal(err)
@@ -1028,6 +1060,10 @@ func TestStartInService(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		if keepServiceDir.Load() {
+			t.Errorf("%s is left in place: what acts in it was not confirmed stopped", dir)
+			return
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			t.Errorf("removing %s: %v", dir, err)
 		}
@@ -1068,7 +1104,7 @@ func TestStartInService(t *testing.T) {
 	c := serviceConfig{
 		RunnerName: acct.Name, RunnerSID: acct.SID.String(), Password: string(pw), ServiceSID: svcSID.String(),
 		Dir: dir, Launcher: filepath.Join(bin, "vettid-agent-launcher.exe"), Hooks: filepath.Join(bin, "vettid-agent-launcher-hooks.exe"),
-		Program: filepath.Join(bin, "program.exe"), Scenarios: scenarios, Out: filepath.Join(dir, "result.json"),
+		Program: filepath.Join(bin, "program.exe"), Scenarios: scs, Out: filepath.Join(dir, "result.json"),
 	}
 	clear(pw)
 	buildLauncher(t, c.Launcher, "")
@@ -1111,16 +1147,14 @@ func TestStartInService(t *testing.T) {
 	if err := windows.ChangeServiceConfig2(s.Handle, windows.SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, (*byte)(unsafe.Pointer(&rp))); err != nil {
 		t.Fatalf("required privileges: %v", err)
 	}
-	member := newProbeUser(t)
-	probed := make(chan *memberProbe, 1)
-	go func() {
-		probed <- watchMemberProbe(member, filepath.Join(dir, "runs", memberProbeName, "cwd"), testValue, 4*time.Minute)
-	}()
+	if before != nil {
+		before(c)
+	}
 	if err := s.Start(); err != nil {
 		t.Fatalf("starting the service: %v", err)
 	}
 	var rec []byte
-	for end := time.Now().Add(5 * time.Minute); ; time.Sleep(200 * time.Millisecond) {
+	for end := time.Now().Add(wait); ; time.Sleep(200 * time.Millisecond) {
 		if rec, err = os.ReadFile(c.Out); err == nil && len(rec) > 0 {
 			break
 		}
@@ -1134,6 +1168,20 @@ func TestStartInService(t *testing.T) {
 	if err := json.Unmarshal(rec, &out); err != nil {
 		t.Fatal(err)
 	}
+	return c, out
+}
+
+// TestStartInService: see the file's comment.
+func TestStartInService(t *testing.T) {
+	requireElevated(t)
+	var probed chan *memberProbe
+	c, out := inService(t, "vettid-rs-", scenarios, 5*time.Minute, func(c serviceConfig) {
+		member := newProbeUser(t)
+		probed = make(chan *memberProbe, 1)
+		go func() {
+			probed <- watchMemberProbe(member, filepath.Join(c.Dir, "runs", memberProbeName, "cwd"), testValue, 4*time.Minute)
+		}()
+	})
 	select {
 	case probeResult = <-probed:
 	case <-time.After(time.Minute):

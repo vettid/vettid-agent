@@ -63,9 +63,10 @@ type Report struct {
 	CwdHandle uint64 `json:"cwd_handle,omitempty"`
 	// CwdEntryHandle, CwdEntryID and CwdEntryKind are the entry of the
 	// folder the launcher holds and gave the program (its handle's value
-	// there, its id, and EntryFolder or EntryFile); CwdEntryNone, instead,
-	// says why none is held (the hold of an entry, AGENT-SEPARATE-ACCOUNT
-	// 0.1.7 §3 (c)).
+	// there, its id, and EntryFolder, EntryFile or, in a folder holding
+	// only reparse points, EntryLink, which `status` does not show);
+	// CwdEntryNone, instead, says why none is held (the hold of an entry,
+	// AGENT-SEPARATE-ACCOUNT 0.1.7 and 0.1.8 §3 (c)).
 	CwdEntryHandle uint64 `json:"cwd_entry_handle,omitempty"`
 	CwdEntryID     string `json:"cwd_entry_id,omitempty"`
 	CwdEntryKind   string `json:"cwd_entry_kind,omitempty"`

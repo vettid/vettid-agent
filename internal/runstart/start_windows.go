@@ -178,8 +178,10 @@ var (
 )
 
 // heldWrap, when set (tests only), wraps the held folder as it passes to
-// the starter, so a test sees that it did, and what is done to it.
-var heldWrap func(heldFolder) heldFolder
+// the starter, so a test sees that it did, and what is done to it; it is
+// given the program's process handle too, for a test's own look at what
+// the program holds.
+var heldWrap func(heldFolder, windows.Handle) heldFolder
 
 // stepEnd is the step of Run.End's error: a pending end, for status and
 // the slot, never a member-facing refusal (Error.Text gives no text).
@@ -1079,7 +1081,7 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 	// end is confirmed (and the check's worker has returned).
 	var hf heldFolder = held
 	if heldWrap != nil {
-		hf = heldWrap(hf) // tests only
+		hf = heldWrap(hf, proc) // tests only
 	}
 	st.proc, st.held = proc, hf
 	keepProc = true

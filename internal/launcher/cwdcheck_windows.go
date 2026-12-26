@@ -58,26 +58,34 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	e, name, err := heldEntryDuplicate(proc, rep)
+	e, final, err := heldEntryDuplicate(proc, rep, h)
 	if err != nil {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &HeldCwd{h: h, entry: e, entryName: name}, nil
+	return &HeldCwd{h: h, entry: e, entryName: final[strings.LastIndex(final, `\`)+1:]}, nil
 }
 
 // heldEntryDuplicate checks the report's entry: either a held entry (a
 // handle value, an id and a kind) or the reason none is held. For a held
 // entry it duplicates it out of the program and requires a disk file
-// whose id is the report's, that is not a reparse point and is of the
-// kind reported, and whose final path's parent is the folder's final
-// path, exactly. The reason and the entry must agree with the report's
+// whose id is the report's, of the kind reported, and whose final path's
+// parent is the folder's final path, exactly. A folder or a file must not
+// read as a reparse point. A `link` (0.1.8) must still read as a link of
+// a measured class; another measured class is accepted, because the
+// program's copy has metadata rights only, which the service reads for
+// itself (a copy granted more than EntryLinkRights refuses). The
+// folder's file system, read through the service's own duplicate cwd,
+// must be exactly "NTFS" (a failed read refuses). A link become ordinary
+// (its reparse point removed, or a placeholder the binaries do not see)
+// or of an unmeasured class refuses, as does an ordinary entry become a
+// reparse point. The reason and the entry must agree with the report's
 // listability: "not listable" exactly when the folder is not, and an
 // entry only in a listable folder; "empty" only for a listing the
 // launcher read to its end. "Only reparse points" is refused in any
-// report (0.1.8). It returns the service's duplicate and the entry's name
-// (from its final path), or 0 with none held.
-func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, string, error) {
+// report (0.1.8). It returns the service's duplicate and the entry's
+// final path, or 0 with none held.
+func heldEntryDuplicate(proc windows.Handle, rep *Report, cwd windows.Handle) (windows.Handle, string, error) {
 	switch {
 	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "" && rep.CwdEntryKind == "":
 		switch rep.CwdEntryNone {
@@ -94,7 +102,7 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, strin
 		}
 		return 0, "", errors.New("the report's reason for no held entry does not match the folder's listability or the listing's end")
 	case rep.CwdEntryHandle == 0 || rep.CwdEntryHandle > math.MaxUint32 || !validFileID(rep.CwdEntryID) || rep.CwdEntryNone != "" ||
-		(rep.CwdEntryKind != EntryFolder && rep.CwdEntryKind != EntryFile) || !rep.CwdListable:
+		(rep.CwdEntryKind != EntryFolder && rep.CwdEntryKind != EntryFile && rep.CwdEntryKind != EntryLink) || !rep.CwdListable:
 		return 0, "", errors.New("the report's held entry is not valid")
 	}
 	var h windows.Handle
@@ -119,7 +127,22 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, strin
 	if err != nil {
 		return fail(err)
 	}
-	if isLink(tag.FileAttributes) || (tag.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != (rep.CwdEntryKind == EntryFolder) {
+	if rep.CwdEntryKind == EntryLink {
+		// The duplicate has the program's copy's access (DUPLICATE_SAME_ACCESS).
+		granted, err := handleRights(h)
+		if err != nil {
+			return fail(fmt.Errorf("the rights of the program's copy of the held link: %w", err))
+		}
+		if granted&^EntryLinkRights != 0 {
+			return fail(fmt.Errorf("the program's copy of the held link has rights beyond FILE_READ_ATTRIBUTES|SYNCHRONIZE (%#x)", granted))
+		}
+		if !isLink(tag.FileAttributes) || !measuredLink(tag.ReparseTag) {
+			return fail(fmt.Errorf("the held link is no longer a link of a measured class (attributes %#x, tag %#x)", tag.FileAttributes, tag.ReparseTag))
+		}
+		if fs, err := volumeFS(cwd); err != nil || fs != "NTFS" {
+			return fail(fmt.Errorf("the held link is not on NTFS (%q, %v)", fs, err))
+		}
+	} else if isLink(tag.FileAttributes) || (tag.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != (rep.CwdEntryKind == EntryFolder) {
 		return fail(errors.New("the held entry is a reparse point or not of the kind reported"))
 	}
 	final, err := finalPath(h)
@@ -133,7 +156,7 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report) (windows.Handle, strin
 	if folder == "" || i <= 0 || final[:i] != folder {
 		return fail(errors.New("the held entry is not in the working folder"))
 	}
-	return h, final[i+1:], nil
+	return h, final, nil
 }
 
 // heldDuplicate checks the report's fields and the empty slot and
@@ -186,6 +209,19 @@ func checkHeld(h windows.Handle, rep *Report) error {
 		return errors.New("the working folder is not the one reported")
 	}
 	return nil
+}
+
+var procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
+
+// handleRights is the access h was granted: NtQueryObject's
+// ObjectBasicInformation (PUBLIC_OBJECT_BASIC_INFORMATION: Attributes,
+// GrantedAccess, HandleCount, PointerCount, Reserved[10]).
+func handleRights(h windows.Handle) (uint32, error) {
+	var info [14]uint32
+	if st, _, _ := procNtQueryObject.Call(uintptr(h), 0 /* ObjectBasicInformation */, uintptr(unsafe.Pointer(&info[0])), unsafe.Sizeof(info), 0); st != 0 {
+		return 0, windows.NTStatus(st)
+	}
+	return info[1], nil
 }
 
 // attributeTag reads FileAttributeTagInfo through h (FILE_READ_ATTRIBUTES).
