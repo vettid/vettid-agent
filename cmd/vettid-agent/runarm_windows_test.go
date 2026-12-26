@@ -304,6 +304,42 @@ func TestRunStdinStopAtTheCallsEnd(t *testing.T) {
 	}
 }
 
+// TestRunStoppedBeforeResume: a start refused because its call ended
+// during the set-up (runstart.ErrStoppedBeforeResume) is a stop, as one
+// before the launch: not started, stopped by its own call, and answered
+// "could not be started", not as a refusal of the resume's checks; the
+// slot is free after.
+func TestRunStoppedBeforeResume(t *testing.T) {
+	f := newRunFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+		clear(s.Password)
+		cancel()
+		return nil, &runstart.Error{Step: runstart.StepProgramResume, StopCut: true, Err: runstart.ErrStoppedBeforeResume}
+	}
+	rr, o, ok := f.ss.reserveRun(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatalf("reserve: %+v", o)
+	}
+	pr, o, ok := f.ss.armRun(f.h, rr, nil, nil, runSecret{}, o)
+	if !ok {
+		t.Fatalf("arm: %+v", o)
+	}
+	o = f.ss.launch(ctx, f.h, pr, 3*time.Second, runFiles{}, o)
+	if o.Started || !o.Stopped || !o.OwnStop {
+		t.Fatalf("launch: started %v, stopped %v, own stop %v", o.Started, o.Stopped, o.OwnStop)
+	}
+	tr := &toolRuns{log: f.ss.log}
+	var re *request.Error
+	if err := tr.refusal(o.Err); !errors.As(err, &re) || re.Text != TextRunFailed {
+		t.Errorf("the refusal: %v", err)
+	}
+	if got := joined(f.ss); got != "Run slot 1: free.\nRun slot 2: free." {
+		t.Errorf("the slots after: %q", got)
+	}
+}
+
 // TestArmRunSecondPanicGivesBack: a panic in arming whose cleanup panics
 // again (here, clearing the attempt mark) still gives back the count of
 // runs and the hold, so the service's stop does not hang on them.

@@ -126,7 +126,8 @@ type Spec struct {
 	Limit time.Duration
 	// Stop, when closed, cuts a stdin write short (the service's stop, or
 	// the end of the run's call): the job is ended, and the run refused at
-	// StepSecretWrite.
+	// StepSecretWrite. Closed before the program's resume, the resume is
+	// not made: the run is refused at StepProgramResume, not started.
 	Stop <-chan struct{}
 	// Output, when set, is called once, just before the program is
 	// resumed, with its standard output and standard error: the Run's
@@ -582,6 +583,11 @@ func Start(s Spec) (*Run, error) {
 }
 
 func refuse(step string, err error) error { return &Error{Step: step, Err: err} }
+
+// ErrStoppedBeforeResume: Spec.Stop was closed before the program's
+// resume, which is then never made: the run is refused, not started,
+// at StepProgramResume.
+var ErrStoppedBeforeResume = errors.New("the run was stopped before the program was resumed")
 
 // checkCwdReport is the service's own decision on the launcher's claims
 // about the working folder (AGENT-PLAN §4.9 "A run in a member folder,
@@ -1090,6 +1096,17 @@ func (st *starter) program(rep *launcher.Report) (*Run, error) {
 		limit = s.Timeout
 	}
 	st.deadline = time.Now().Add(limit)
+	// The stop is read once more right before the resume: a run whose
+	// call or service ended during the set-up never runs a byte of the
+	// program. The refusal is the stop's (StopCut), and nothing started.
+	if s.Stop != nil {
+		select {
+		case <-s.Stop:
+			st.stopCut = true
+			return nil, refuse(StepProgramResume, ErrStoppedBeforeResume)
+		default:
+		}
+	}
 	if n, err := programResume(th); err != nil || n != 1 {
 		// A count of 0 says the thread was already running; with an error
 		// the count is unknown: either way the program may have run.

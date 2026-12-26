@@ -522,7 +522,7 @@ jobs:
           set -o pipefail
           go test -count=1 -v ./internal/runstart | tee "$RUNNER_TEMP/runstart.txt"
           for t in TestClass TestMemberText TestStartRefusesAnIncompleteSpec TestErrorText TestErrorFinish TestStartInService \
-                   TestStartInService/plain TestStartInService/deadline-at-resume TestStartInService/env TestStartInService/stdin TestStartInService/file \
+                   TestStartInService/plain TestStartInService/deadline-at-resume TestStartInService/stop-at-resume TestStartInService/env TestStartInService/stdin TestStartInService/file \
                    TestStartInService/readback-fail TestStartInService/denied TestStartInService/bad-image \
                    TestStartInService/bad-password TestStartInService/held-launcher \
                    TestStartInService/resume-0 TestStartInService/resume-2 TestStartInService/resume-err \
@@ -590,7 +590,7 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd TestHoldForShare TestArmAndHoldRace; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd TestHoldForShare TestArmAndHoldRace TestEndOneSecondPanic TestTidyEndPanics TestDoneEndsAStartedRun TestAfterEndPanics; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The service's live query from its own run slots, with a run's
