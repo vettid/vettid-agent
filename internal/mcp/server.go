@@ -469,6 +469,7 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 	_, dup := s.calls[key]
 	s.mu.Unlock()
 	if dup {
+		s.dropBundle(ctx, t, args)
 		s.writeError(id, codeInvalidRequest, "a request with this id is in progress")
 		return
 	}
@@ -520,7 +521,9 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 		out.textOnly = out.textOnly || t.textOnly
 		defer out.wipe()
 		if cctx.Err() != nil {
-			// Cancelled by the client, or the session ended: no answer.
+			// Cancelled by the client, or the session ended: no answer,
+			// and a bundle uploaded for it and not taken goes now.
+			s.dropBundle(ctx, t, args)
 			s.log.Info("tool call canceled", "tool", t.def.Name)
 			return
 		}

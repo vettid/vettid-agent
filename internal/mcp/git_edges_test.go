@@ -1,9 +1,11 @@
 package mcp
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestGitNotOutsideTheService: GitTransfers given to a server that is
@@ -31,5 +33,47 @@ func TestGitNotOutsideTheService(t *testing.T) {
 	}
 	if seen := f.seen(); len(seen) != 0 {
 		t.Fatalf("sent to the vault: %v", seen)
+	}
+}
+
+// A push refused because its id is in progress drops the bundle it
+// named, and so does one canceled while it runs (once it returns); the
+// call in progress keeps its own.
+func TestGitDuplicateAndCanceledDropBundle(t *testing.T) {
+	block := make(chan struct{})
+	entered := make(chan struct{}, 4)
+	g := &fakeGit{transfer: func(c GitCall) (*GitOutcome, error) {
+		entered <- struct{}{}
+		<-block
+		return pushed(c)
+	}}
+	s := newSession(t, &fakeRequests{}, func(o *Options) { o.InService, o.GitTransfers = true, g })
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			close(block)
+		}
+	})
+	s.init()
+	s.send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"` + ToolGitTransfer + `","arguments":` + gitPush + `}}`)
+	<-entered
+	other := "ffeeddccbbaa99887766554433221100"
+	s.send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"` + ToolGitTransfer + `","arguments":` + strings.Replace(gitPush, gitRef, other, 1) + `}}`)
+	if raw := s.recvRaw(); !bytes.Contains(raw, []byte("in progress")) {
+		t.Fatalf("the same id again: %s", raw)
+	}
+	if got := g.droppedRefs(); !slices.Equal(got, []string{other}) {
+		t.Fatalf("after the refused duplicate: %v", got)
+	}
+	s.send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`)
+	close(block)
+	released = true
+	for deadline := time.Now().Add(5 * time.Second); len(g.droppedRefs()) < 2; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("after the cancel: %v", g.droppedRefs())
+		}
+	}
+	if got := g.droppedRefs(); !slices.Equal(got, []string{other, gitRef}) {
+		t.Fatalf("after the cancel: %v", got)
 	}
 }
