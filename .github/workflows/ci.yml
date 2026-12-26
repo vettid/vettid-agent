@@ -562,7 +562,9 @@ jobs:
                    TestClearOverwrites TestRemoveSecretOverwrites TestClearReadOnlySecretFile TestClearFolderNotWritable \
                    TestClearOverwriteReadFails TestRemoveSecretOverwriteReadFails TestRemoveSecretReaderDeniesWrite TestClearReadOnlyReadFails \
                    TestRemoveSecretHardLinked TestRemoveSecretHardLinkedDeleteOnly TestClearReadOnlyHardLinked TestClearOverwritesPastOneChunk TestClearOverwriteCap TestClearFlushFails \
-                   "TestFirstClearAfterALink/linked_false" "TestFirstClearAfterALink/linked_true"; do
+                   "TestFirstClearAfterALink/linked_false" "TestFirstClearAfterALink/linked_true" TestForGit \
+                   TestSlotStatEntry TestSlotStatEntryRefused TestSlotStatEntryRefused/another_owner TestMakeRunsFolder TestRunsEntries TestRunsEntriesRefused \
+                   TestSlotStatEntryRefused/a_junction TestStatSID TestRemoveRunsEntries; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # Files handed in and out (A3.10d): the names, caps and sizes,
@@ -590,13 +592,13 @@ jobs:
                    TestOpenIncompleteRecord TestStaleLease TestKeyLinkKeepsSlotOutOfUse \
                    TestKeyMarkKeptBeforeDelete TestKeyMarkWriteFails TestDoneLateEnd TestDoneRefusalLateLink \
                    TestKeyLinkWhileEndPending TestKeyChangedMarksSlot TestDoneRefusalPendingLink \
-                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd TestHoldForShare TestArmAndHoldRace; do
+                   TestSeamsOnlyWithTag TestReleaseHasNoTesting TestLive TestUnusable TestUnusableTidiesOn TestPasswords TestTidyWaitsOutsideLock TestStatusDuringFinish TestDoneUnusable TestDoneGivesTheRefusalsLink TestDoneUnusableHoldsTheSlot TestAfterEnd TestHoldForShare TestArmAndHoldRace TestGitFoldersAcrossLogons TestOpenRunnersStatEntries; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runslots.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The service's live query from its own run slots, with a run's
           # job read through the run slots' test seam.
-          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$|TestTestRunLines$|TestTestRunTimeoutOf$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
-          for t in TestHostLiveJobFromSlots TestTestRunLines TestTestRunTimeoutOf; do
+          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$|TestTestRunLines$|TestTestRunTimeoutOf$|TestOpenSlotsRefusedWhenRunsEntriesFail$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
+          for t in TestHostLiveJobFromSlots TestTestRunLines TestTestRunTimeoutOf TestOpenSlotsRefusedWhenRunsEntriesFail; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/hostlive.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The runtest build's test operation: an elevated administrator's only.
@@ -695,7 +697,7 @@ jobs:
                    another_user_is_refused_at_the_channel an_elevated_administrator_gets_status \
                    "the_member_can't_reach_the_state_folder_or_the_process" it_stops_when_idle a_crash_restarts_it \
                    a_squatted_channel_name_stops_it_from_starting an_account_in_Administrators_refuses_to_run the_Event_Log \
-                   runner_passwords_and_the_run_slots a_real_run_and_the_stop_rule a_refused_state_folder_stops_it_from_starting; do
+                   runner_passwords_and_the_run_slots a_real_run_and_the_stop_rule a_real_run_and_the_stop_rule/a_whole_git_push_and_fetch a_refused_state_folder_stops_it_from_starting; do
             grep -qF -- "--- PASS: TestServiceEndToEnd/$t " "$RUNNER_TEMP/service-e2e.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           for t in "the_service's_configuration" one_LSA_grant "the_service's_access_list" the_files \

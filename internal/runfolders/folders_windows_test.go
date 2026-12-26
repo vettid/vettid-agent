@@ -1141,3 +1141,113 @@ func TestRemoveSecret(t *testing.T) {
 		t.Errorf("the other file: %v", err)
 	}
 }
+
+// TestForGit: a git transfer's folders are made with BaseList; each
+// grant gives them, and what an earlier command left inside them, to
+// the new logon SID only (the earlier one's entries go); Revoke sets
+// them and what is inside back to the base; a link, a hard link or more
+// entries than the bound inside refuse the grant.
+func TestForGit(t *testing.T) {
+	s, svc := openSlot(t)
+	r, err := s.Prepare(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Clear() })
+	if err := r.ForGit(); err != nil {
+		t.Fatalf("ForGit: %v", err)
+	}
+	if err := r.ForGit(); err == nil {
+		t.Fatal("ForGit twice")
+	}
+	for _, name := range gitFolders {
+		wantList(t, r.Path(name), BaseList(svc))
+	}
+	// The transfer's own folders, made by the service before the first
+	// command.
+	for _, d := range []string{`work\git\wd`, `work\git\home`} {
+		if err := os.Mkdir(r.Path(d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const logon2 = "S-1-5-5-0-777777"
+	for i, logon := range []string{testLogon, logon2} {
+		if err := r.GrantRun(logon); err != nil {
+			t.Fatalf("grant %d: %v", i, err)
+		}
+		run := RunList(svc, logon)
+		dir, _ := inherited(run, true)
+		file, _ := inherited(run, false)
+		for _, name := range gitFolders {
+			wantList(t, r.Path(name), run)
+		}
+		wantList(t, r.Path(`work\git\wd`), dir)
+		wantList(t, r.Path(`work\git\home`), dir)
+		if i == 1 {
+			// What the first command wrote is the second's.
+			wantList(t, r.Path(`work\git\repo.git`), dir)
+			wantList(t, r.Path(`work\git\repo.git\objects\pack\p.pack`), file)
+			wantList(t, r.Path(`work\tmp\t.tmp`), file)
+			continue
+		}
+		// The first command writes a repository and a temporary file.
+		if err := os.MkdirAll(r.Path(`work\git\repo.git\objects\pack`), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(r.Path(`work\git\repo.git\objects\pack\p.pack`), []byte("pack"), 0o600)
+		os.WriteFile(r.Path(`work\tmp\t.tmp`), []byte("t"), 0o600)
+	}
+	if err := r.Revoke(logon2); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	baseDir, _ := inherited(BaseList(svc), true)
+	baseFile, _ := inherited(BaseList(svc), false)
+	for _, name := range gitFolders {
+		wantList(t, r.Path(name), BaseList(svc))
+	}
+	wantList(t, r.Path(`work\git\repo.git`), baseDir)
+	wantList(t, r.Path(`work\tmp\t.tmp`), baseFile)
+
+	// A hard link inside: refused, the other name's list untouched.
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	os.WriteFile(outside, []byte("x"), 0o600)
+	before := pathList(t, outside)
+	if err := os.Link(outside, r.Path(`work\tmp\linked`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.GrantRun(testLogon); err == nil {
+		t.Fatal(`GrantRun took a hard link in work\tmp`)
+	}
+	if got := pathList(t, outside); got != before {
+		t.Errorf("the other name's list changed")
+	}
+	os.Remove(r.Path(`work\tmp\linked`))
+
+	// A junction inside: refused, never followed.
+	target := t.TempDir()
+	tbefore := pathList(t, target)
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", r.Path(`work\git\j`), target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v %s", err, out)
+	}
+	if err := r.GrantRun(testLogon); err == nil {
+		t.Fatal(`GrantRun took a junction in work\git`)
+	}
+	if got := pathList(t, target); got != tbefore {
+		t.Errorf("the junction's target's list changed")
+	}
+	os.Remove(r.Path(`work\git\j`))
+
+	// Past the bound: refused.
+	many := r.Path(`work\tmp\many`)
+	os.Mkdir(many, 0o700)
+	for i := range maxEntries {
+		os.WriteFile(filepath.Join(many, fmt.Sprint(i)), nil, 0o600)
+	}
+	if err := r.GrantRun(testLogon); err == nil {
+		t.Fatal("GrantRun walked past the bound")
+	}
+	os.RemoveAll(many)
+	if err := r.GrantRun(testLogon); err != nil {
+		t.Fatalf("GrantRun once it is clean again: %v", err)
+	}
+}

@@ -28,7 +28,16 @@ const (
 	LocalAppData = "localappdata"
 	Secret       = "secret"
 	Key          = "key"
+	// Git and WorkTmp are a git transfer's folders (ForGit): its
+	// repository, working folder and home, and its temporary files.
+	Git     = `work\git`
+	WorkTmp = `work\tmp`
 )
+
+// gitFolders are ForGit's run folders, granted with what is inside them
+// at every grant (each command of a transfer is a run of its own, with
+// a logon SID of its own, in one lease).
+var gitFolders = []string{Git, WorkTmp}
 
 // runFolders get RunList at step 5; In gets InList and Secret keeps
 // BaseList until the secret's grant. Parents come before children.
@@ -147,6 +156,7 @@ func (s *Slot) Close() error {
 type Run struct {
 	slot    *Slot
 	key     bool
+	git     bool // ForGit: Git and WorkTmp are run folders, granted with what is inside them
 	keyName string
 	secret  string
 	// secretID is the secret file's identity, read at its write.
@@ -208,6 +218,31 @@ func (s *Slot) makeFolder(name, sddl string) (windows.Handle, error) {
 		return 0, err
 	}
 	return h, nil
+}
+
+// ForGit makes a git transfer's folders, Git and WorkTmp, owned by the
+// service with BaseList, as Prepare makes the others; from then on each
+// GrantRun gives them RunList for its logon SID and sets what is already
+// inside them to what they hand down, through no-follow handles: links,
+// junctions, hard links and anything not a plain file or folder are
+// refused, and so is more than maxEntries entries in either (the
+// grant fails, so the command does not start and the transfer ends).
+// What an earlier command of the transfer wrote is so given to the next
+// command's logon SID and taken from the earlier one's. It is called
+// once, before the first grant.
+func (r *Run) ForGit() error {
+	if r.git {
+		return errors.New("the git folders are already made")
+	}
+	for _, name := range gitFolders {
+		h, err := r.slot.makeFolder(name, BaseList(r.slot.service))
+		if err != nil {
+			return fmt.Errorf("making %s: %w", name, err)
+		}
+		windows.CloseHandle(h)
+	}
+	r.git = true
+	return nil
 }
 
 // Path is the full path of one of the run's folders (Work, In, …).
@@ -441,7 +476,8 @@ func setInsideOf(c windows.Handle, parent string, depth int, budget *int) error 
 
 // GrantRun is step 5's grant of the run folders to the run's logon SID:
 // RunList on each run folder, InList on work\in and what is already in
-// it, and, for the runner-owned key file, key/ made with KeyList.
+// it, RunList on a git transfer's folders and what is inside them
+// (ForGit), and, for the runner-owned key file, key/ made with KeyList.
 // secret/ is not granted here. A failure here is undone by Revoke, which
 // runstart calls on every refused run.
 func (r *Run) GrantRun(logon string) error {
@@ -456,6 +492,16 @@ func (r *Run) GrantRun(logon string) error {
 	}
 	if err := r.setFolder(In, InList(svc, logon), true); err != nil {
 		return err
+	}
+	if r.git {
+		// runstart grants only once the lease's previous run is ended and
+		// its job confirmed empty (runslots.Lease.EndOne before Arm): no
+		// earlier command can still write while this walks.
+		for _, name := range gitFolders {
+			if err := r.setFolder(name, RunList(svc, logon), true); err != nil {
+				return err
+			}
+		}
 	}
 	if r.key {
 		h, err := r.slot.makeFolder(Key, KeyList(svc, logon))
@@ -526,10 +572,11 @@ func (r *Run) GrantSecret(logon string) error {
 	return nil
 }
 
-// Revoke sets every run folder, and what is in work\in and secret/, back
-// to BaseList's entries, for a refused run (runstart calls it whatever
-// GrantRun did). key/ is set back if it is there; its removal is
-// Clear's. Every folder is tried; the errors are joined.
+// Revoke sets every run folder, and what is in work\in, secret/ and a
+// git transfer's folders, back to BaseList's entries, for a refused run
+// (runstart calls it whatever GrantRun did). key/ is set back if it is
+// there; its removal is Clear's. Every folder is tried; the errors are
+// joined.
 func (r *Run) Revoke(string) error {
 	base := BaseList(r.slot.service)
 	var errs []error
@@ -538,7 +585,11 @@ func (r *Run) Revoke(string) error {
 			errs = append(errs, err)
 		}
 	}
-	for _, name := range []string{In, Secret} {
+	inside := []string{In, Secret}
+	if r.git {
+		inside = append(inside, gitFolders...)
+	}
+	for _, name := range inside {
 		if err := r.setFolder(name, base, true); err != nil {
 			errs = append(errs, err)
 		}

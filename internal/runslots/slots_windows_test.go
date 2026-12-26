@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1404,4 +1405,52 @@ func TestEndOnePanicsAndUnusable(t *testing.T) {
 	if !strings.Contains(st.Reason, reason.Error()) {
 		t.Fatalf("the slot's reason: %v; want it to keep %q", st.Reason, reason)
 	}
+}
+
+// Config.Runners gives each slot's folder its runner's stat entry, and
+// none for a slot without one; opened again with none, every slot folder
+// has BaseList again.
+func TestOpenRunnersStatEntries(t *testing.T) {
+	c := config(t)
+	const a = "S-1-5-21-1111111111-2222222222-3333333333-1001"
+	c.Runners = [Count]string{a, ""}
+	s, err := Open(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for n, want := range map[int]string{1: runfolders.SlotList(c.ServiceSID, a), 2: runfolders.BaseList(c.ServiceSID)} {
+		if got, w := slotListOf(t, c, n), normal(t, want); got != w {
+			t.Errorf("slot %d: %s, want %s", n, got, w)
+		}
+	}
+	c.Runners = [Count]string{}
+	s, err = Open(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for n := 1; n <= Count; n++ {
+		if got, w := slotListOf(t, c, n), normal(t, runfolders.BaseList(c.ServiceSID)); got != w {
+			t.Errorf("slot %d after none: %s", n, got)
+		}
+	}
+}
+
+func slotListOf(t *testing.T, c Config, n int) string {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(filepath.Join(c.RunsDir, strconv.Itoa(n)), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return normal(t, sd.String())
+}
+
+func normal(t *testing.T, sddl string) string {
+	t.Helper()
+	n, err := launcher.NormalList(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

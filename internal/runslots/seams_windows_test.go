@@ -14,10 +14,12 @@ import (
 // seamUsers are programs that call a run package's test seam: they build
 // only with the runtest tag.
 var seamUsers = []string{
-	"../runstart/testdata/pendingonly",   // runstart.PendingError
-	"../runfolders/testdata/keyhookonly", // runfolders.SetKeyBeforeDelete
-	"./testdata/jobsonly",                // runslots.SetJobProcesses
-	"../channel/testdata/testrunonly",    // channel.OpTestRun
+	"../runstart/testdata/pendingonly",      // runstart.PendingError
+	"../runfolders/testdata/keyhookonly",    // runfolders.SetKeyBeforeDelete
+	"./testdata/jobsonly",                   // runslots.SetJobProcesses
+	"../channel/testdata/testrunonly",       // channel.OpTestRun
+	"../channel/testdata/testgitonly",       // channel.OpTestGit
+	"../gittransfer/testdata/localhttponly", // gittransfer.AllowLocalHTTP
 }
 
 // TestSeamsOnlyWithTag: a default build (which release builds are) has

@@ -217,7 +217,8 @@ func verb(args []string) string {
 }
 
 // gitServer is a local smart-HTTP git server over TLS at
-// https://localhost:<port>/site.git, logging each request's method, path
+// https://localhost:<port>/site.git (or, plain, at
+// http://127.0.0.1:<port>/site.git), logging each request's method, path
 // and whether it carried an Authorization header.
 type gitServer struct {
 	url, repo string
@@ -225,7 +226,9 @@ type gitServer struct {
 	log       []string
 }
 
-func newGitServer(t *testing.T, git string) *gitServer {
+func newGitServer(t *testing.T, git string) *gitServer { return newGitServerOf(t, git, true) }
+
+func newGitServerOf(t *testing.T, git string, tls bool) *gitServer {
 	t.Helper()
 	exe, err := exec.Command(git, "--exec-path").Output()
 	if err != nil {
@@ -237,7 +240,7 @@ func newGitServer(t *testing.T, git string) *gitServer {
 	gitIn(t, git, root, "init", "-q", "--bare", "-b", "main", "site.git")
 	gitIn(t, git, s.repo, "config", "http.receivepack", "true")
 	h := &cgi.Handler{Path: backend, Env: []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"}}
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		auth := "no auth"
 		if r.Header.Get("Authorization") != "" {
@@ -246,7 +249,14 @@ func newGitServer(t *testing.T, git string) *gitServer {
 		s.log = append(s.log, r.Method+" "+r.URL.Path+" "+auth)
 		s.mu.Unlock()
 		h.ServeHTTP(w, r)
-	}))
+	})
+	if !tls {
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		s.url = srv.URL + "/site.git"
+		return s
+	}
+	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
 	s.url = strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/site.git"
 	return s
@@ -286,22 +296,30 @@ func newWhole(t *testing.T) *wholeFixture {
 	x := newGitTool(t)
 	rg := useRealGit(t)
 	srv := newGitServer(t, rg.git)
+	seed, id, first, b := seedGit(t, rg.git, srv)
+	return &wholeFixture{gitToolFixture: x, rg: rg, srv: srv, clone: seed, id: id, first: first, bundle: b}
+}
+
+// seedGit gives srv's repository one commit on main, and makes a clone
+// with one more and that commit's bundle.
+func seedGit(t *testing.T, git string, srv *gitServer) (clone, id, first string, bundle []byte) {
+	t.Helper()
 	seed := t.TempDir()
-	gitIn(t, rg.git, seed, "init", "-q", "-b", "main")
+	gitIn(t, git, seed, "init", "-q", "-b", "main")
 	os.WriteFile(filepath.Join(seed, "a.txt"), []byte("one\n"), 0o600)
-	gitIn(t, rg.git, seed, "add", "a.txt")
-	gitIn(t, rg.git, seed, "commit", "-q", "-m", "one")
-	gitIn(t, rg.git, seed, "push", "-q", srv.repo, "main")
-	first := gitIn(t, rg.git, seed, "rev-parse", "HEAD")
+	gitIn(t, git, seed, "add", "a.txt")
+	gitIn(t, git, seed, "commit", "-q", "-m", "one")
+	gitIn(t, git, seed, "push", "-q", srv.repo, "main")
+	first = gitIn(t, git, seed, "rev-parse", "HEAD")
 	os.WriteFile(filepath.Join(seed, "a.txt"), []byte("two\n"), 0o600)
-	gitIn(t, rg.git, seed, "commit", "-q", "-am", "two")
-	id := gitIn(t, rg.git, seed, "rev-parse", "HEAD")
-	gitIn(t, rg.git, seed, "bundle", "create", "-q", filepath.Join(seed, "b.bundle"), "main", "^"+first)
+	gitIn(t, git, seed, "commit", "-q", "-am", "two")
+	id = gitIn(t, git, seed, "rev-parse", "HEAD")
+	gitIn(t, git, seed, "bundle", "create", "-q", filepath.Join(seed, "b.bundle"), "main", "^"+first)
 	b, err := os.ReadFile(filepath.Join(seed, "b.bundle"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &wholeFixture{gitToolFixture: x, rg: rg, srv: srv, clone: seed, id: id, first: first, bundle: b}
+	return seed, id, first, b
 }
 
 func (w *wholeFixture) call(op string) mcp.GitCall {

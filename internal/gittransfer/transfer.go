@@ -317,13 +317,16 @@ func (t *Transfer) prepare(ctx context.Context) (*runner, error) {
 }
 
 // productionConfig is the -c list before every command (AGENT-PLAN
-// §4.9), in this order.
+// §4.9), in this order. fetch.unpackLimit=1 keeps every fetch's objects
+// in one pack, never as loose files, so what a command leaves in work\git
+// stays a few files for the next command's grant to walk (chosen; not in
+// the spec).
 var productionConfig = []string{
 	"protocol.allow=never", "protocol.https.allow=always",
 	"http.followRedirects=false", "http.proxy=", "http.sslBackend=schannel", "http.sslVerify=true",
 	"http.emptyAuth=false", "transfer.bundleURI=false",
 	"credential.helper=", "core.askPass=", "core.hooksPath=" + os.DevNull,
-	"transfer.fsckObjects=true", "fetch.fsckObjects=true",
+	"transfer.fsckObjects=true", "fetch.fsckObjects=true", "fetch.unpackLimit=1",
 	"fetch.recurseSubmodules=false", "push.recurseSubmodules=no", "push.followTags=false",
 	"gc.auto=0", "maintenance.auto=false",
 }

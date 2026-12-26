@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,9 @@ type serviceSlots struct {
 	// slot with no usable password is out of use, with the reason.
 	slots *runslots.Slots
 	why   string
+	// gitWhy, set at the start, is why git transfers are refused: the
+	// runners' stat entries could not be given (gitStatRunners).
+	gitWhy string
 	// stateRefused says the state folder's check refused it (openSlots):
 	// the service then stops before it reports itself running.
 	stateRefused bool
@@ -165,6 +169,14 @@ var flushPasswords = (*runslots.Passwords).Flush
 // at the start and at a run alike.
 var errAttemptLeft = errors.New("an earlier logon with its stored password has no known answer, so it is not tried again; an administrator stores a new pair")
 
+// setRunsEntries is runfolders.SetRunsEntries; a variable so a test can
+// make it fail.
+var setRunsEntries = runfolders.SetRunsEntries
+
+// removeRunsEntries is runfolders.RemoveRunsEntries; a variable so a test
+// can make it fail.
+var removeRunsEntries = runfolders.RemoveRunsEntries
+
 // checkLogon is runner.CheckLogon; a variable so a test can answer for
 // the runner account.
 var checkLogon = runner.CheckLogon
@@ -232,11 +244,42 @@ func openSlots(n, dir, service string, log *slog.Logger) *serviceSlots {
 		}
 	}
 	runs := filepath.Join(dir, "runs")
-	if err := os.Mkdir(runs, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		ss.why = "the run folders' folder cannot be made: " + err.Error()
-		return ss
+	// While git transfers are on: the runners' stat entries on runs and
+	// runs\<n>, runs made owned by the service and judged
+	// (SetRunsEntries). While they are off, runs is made and left as
+	// before them; only stat entries an earlier start set are removed,
+	// and a failure to remove them refuses nothing.
+	var runners [runslots.Count]string
+	if gitStatEntries {
+		if err := runfolders.MakeRunsFolder(runs, service); err != nil {
+			ss.why = "the run folders' folder cannot be made: " + err.Error()
+			return ss
+		}
+		runners, ss.gitWhy = gitStatRunners(n, dir)
+		if ss.gitWhy != "" {
+			log.Warn("git transfers are refused", "why", ss.gitWhy)
+		}
+		var withEntry []string
+		for _, r := range runners {
+			if r != "" && !slices.Contains(withEntry, r) {
+				withEntry = append(withEntry, r)
+			}
+		}
+		if err := setRunsEntries(runs, service, withEntry); err != nil {
+			ss.why = "the run folders' folder: " + err.Error()
+			log.Warn("run slots not opened", "err", err)
+			return ss
+		}
+	} else {
+		if err := os.Mkdir(runs, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			ss.why = "the run folders' folder cannot be made: " + err.Error()
+			return ss
+		}
+		if err := removeRunsEntries(runs); err != nil {
+			log.Warn("the runners' stat entries on the run folders' folder were not removed", "err", err)
+		}
 	}
-	s, err := runslots.Open(runslots.Config{RunsDir: runs, RecordsDir: filepath.Join(dir, "records"), ServiceSID: service})
+	s, err := runslots.Open(runslots.Config{RunsDir: runs, RecordsDir: filepath.Join(dir, "records"), ServiceSID: service, Runners: runners})
 	if err != nil {
 		ss.why = "the run slots cannot be opened: " + err.Error()
 		log.Warn("run slots not opened", "err", err)

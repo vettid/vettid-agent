@@ -53,6 +53,11 @@ type Config struct {
 	RecordsDir string
 	// ServiceSID is the service's own SID, named in the folders' lists.
 	ServiceSID string
+	// Runners, while git transfers are on, is each slot's runner's SID,
+	// given a stat entry on its slot's folder (runfolders.OpenSlotFor);
+	// "" for none, as when transfers are off: a stat entry left from an
+	// earlier start is then removed.
+	Runners [Count]string
 }
 
 // Slots are a pairing's run slots.
@@ -230,7 +235,7 @@ func Open(c Config) (*Slots, error) {
 	s := &Slots{recs: recs}
 	for i := range s.slots {
 		n := i + 1
-		fs, err := runfolders.OpenSlot(filepath.Join(c.RunsDir, strconv.Itoa(n)), c.ServiceSID)
+		fs, err := runfolders.OpenSlotFor(filepath.Join(c.RunsDir, strconv.Itoa(n)), c.ServiceSID, c.Runners[i])
 		if err != nil {
 			s.Close()
 			return nil, fmt.Errorf("runslots: slot %d: %w", n, err)

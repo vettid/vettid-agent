@@ -290,7 +290,7 @@ func TestSecretOnlyForTheServer(t *testing.T) {
 		"http.followRedirects=false", "http.proxy=", "http.sslBackend=schannel", "http.sslVerify=true",
 		"http.emptyAuth=false", "transfer.bundleURI=false",
 		"credential.helper=", "core.askPass=", "core.hooksPath=" + os.DevNull,
-		"transfer.fsckObjects=true", "fetch.fsckObjects=true",
+		"transfer.fsckObjects=true", "fetch.fsckObjects=true", "fetch.unpackLimit=1",
 		"fetch.recurseSubmodules=false", "push.recurseSubmodules=no", "push.followTags=false",
 		"gc.auto=0", "maintenance.auto=false",
 	}
