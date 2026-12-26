@@ -532,7 +532,7 @@ jobs:
                    TestCheckCwdReport TestSentinelCheck TestAfterCreate TestWriteStdinCarriesTheJobsEnd \
                    TestRefusedCarriesTheLink TestCreateLauncherGuard \
                    TestLauncherGone TestWaitGone TestCleanupKeepsTheProgramUntilTheWorker TestCleanupClearsTheRecordAgain \
-                   TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason TestPasswordClearedAtTheLogon TestRunningInJob; do
+                   TestAssignHeld TestWriteStdinBounded TestEndErrorHasNoText TestServiceClassTable TestSignInReason TestPasswordClearedAtTheLogon TestRunningInJob TestRunningInJobListsAgain; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runstart.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run folders (AGENT-PLAN A3.10c): their lists read back, the

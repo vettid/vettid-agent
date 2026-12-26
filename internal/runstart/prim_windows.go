@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -133,9 +134,11 @@ func isInJob(proc, job windows.Handle) (bool, error) {
 // it leaves its job's list of active processes, so a read just after the
 // program's exit can still list it (measured). An id that now names a
 // process outside the job has ended too. A listed process that can't be
-// opened or waited on counts as running.
+// opened or waited on counts as running. When every listed process has
+// ended, the job is listed once more: a process one of them started
+// before it ended is in the second list only, and counts as running.
 func runningInJob(job windows.Handle) (int, error) {
-	ids, err := jobProcesses(job)
+	ids, err := listJob(job)
 	if err != nil {
 		return 0, err
 	}
@@ -145,8 +148,24 @@ func runningInJob(job windows.Handle) (int, error) {
 			n++
 		}
 	}
+	if n > 0 || len(ids) == 0 {
+		return n, nil
+	}
+	again, err := listJob(job)
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range again {
+		if !slices.Contains(ids, id) {
+			n++
+		}
+	}
 	return n, nil
 }
+
+// listJob is jobProcesses; a variable so a test can give runningInJob's
+// second list.
+var listJob = jobProcesses
 
 // processEnded says the process with id, listed in job, has ended: it
 // is gone, its id names a process outside the job, or it is signaled.

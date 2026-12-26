@@ -3,6 +3,7 @@
 package runstart
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"testing"
@@ -68,5 +69,55 @@ func TestRunningInJob(t *testing.T) {
 	}
 	if n, err := runningInJob(job); err != nil || n != 0 {
 		t.Fatalf("after the end: %d, %v", n, err)
+	}
+}
+
+// TestRunningInJobListsAgain: when every listed process has ended, a
+// second list is taken, and an id only in it (a process an ended one
+// started) counts as running; the same ended ones again give 0, and an
+// empty first list takes no second.
+func TestRunningInJobListsAgain(t *testing.T) {
+	job, h, cmd := inJob(t, "ping -n 30 127.0.0.1 >nul")
+	pid := uintptr(cmd.Process.Pid)
+	if err := windows.TerminateJobObject(job, 1); err != nil {
+		t.Fatal(err)
+	}
+	if ev, err := windows.WaitForSingleObject(h, 5000); err != nil || ev != windows.WAIT_OBJECT_0 {
+		t.Fatalf("waiting: %#x, %v", ev, err)
+	}
+	cmd.Wait()
+	orig := listJob
+	t.Cleanup(func() { listJob = orig })
+	for _, c := range []struct {
+		name   string
+		lists  [][]uintptr
+		want   int
+		listed int
+	}{
+		{"a new process in the second list", [][]uintptr{{pid}, {pid, 4242}}, 1, 2},
+		{"only the ended one again", [][]uintptr{{pid}, {pid}}, 0, 2},
+		{"the second list empty", [][]uintptr{{pid}, {}}, 0, 2},
+		{"an empty first list", [][]uintptr{{}, {4242}}, 0, 1},
+	} {
+		listed := 0
+		listJob = func(windows.Handle) ([]uintptr, error) {
+			l := c.lists[listed]
+			listed++
+			return l, nil
+		}
+		n, err := runningInJob(job)
+		if err != nil || n != c.want || listed != c.listed {
+			t.Errorf("%s: %d running, %v, %d lists; want %d, %d lists", c.name, n, err, listed, c.want, c.listed)
+		}
+	}
+	listed := 0
+	listJob = func(windows.Handle) ([]uintptr, error) {
+		if listed++; listed == 2 {
+			return nil, errors.New("the second list failed")
+		}
+		return []uintptr{pid}, nil
+	}
+	if _, err := runningInJob(job); err == nil {
+		t.Error("a failed second list was taken as none")
 	}
 }
