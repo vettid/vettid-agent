@@ -1,0 +1,41 @@
+name: link-hold measurement
+
+# Measurement (a) of card #24510 (AGENT-SEPARATE-ACCOUNT 0.1.8 §3 (c)):
+# whether a handle on a link, opened as the link and never followed,
+# holds it. Not for merge: this workflow and its test exist only on the
+# measurement branch.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Go caches on the larger drive
+        shell: pwsh
+        run: |
+          "GOCACHE=$(Join-Path $env:RUNNER_TEMP 'go-build')" >> $env:GITHUB_ENV
+          "GOMODCACHE=$(Join-Path $env:RUNNER_TEMP 'go-mod')" >> $env:GITHUB_ENV
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: the windows version and the system volume's file system
+        shell: pwsh
+        run: |
+          [System.Environment]::OSVersion.VersionString
+          (Get-CimInstance Win32_OperatingSystem).BuildNumber
+          fsutil fsinfo volumeinfo $env:SystemDrive | Select-String "File System Name"
+      - name: measurement (a), N=30
+        shell: bash
+        env:
+          VETTID_AGENT_TEST_OTHER_USER: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v -timeout 110m -tags linkmeasure -run '^TestLinkMeasure$' ./internal/launcher | tee "$RUNNER_TEMP/linkmeasure.txt"
+          grep -q -- "--- PASS: TestLinkMeasure " "$RUNNER_TEMP/linkmeasure.txt"
