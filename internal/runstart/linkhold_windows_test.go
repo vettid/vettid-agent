@@ -662,8 +662,9 @@ func checkLinkChange(t *testing.T, r *linkRun, o outcome) {
 		if o.Step != "" || o.Err != "" {
 			t.Errorf("refused at %q: %s; want the run passed", o.Step, o.Err)
 		}
-		if !o.SecretWritten || !o.Resumed || o.Exit != 0 {
-			t.Errorf("secret written %v, resumed %v, exit %d; want written, resumed and 0", o.SecretWritten, o.Resumed, o.Exit)
+		// The link scenarios carry no secret: the resume is the record.
+		if !o.Resumed || o.Exit != 0 {
+			t.Errorf("resumed %v, exit %d; want resumed and 0", o.Resumed, o.Exit)
 		}
 		return
 	}
@@ -829,6 +830,24 @@ func stopService(t *testing.T, name string) {
 	t.Errorf("%s did not stop in 30 s", name)
 }
 
+// mountsVolume says whether path is a mount point of a volume: the
+// mount point tag, with a substitute name `\??\Volume{...}`.
+func mountsVolume(path string) bool {
+	d, err := getReparse(path)
+	if err != nil || len(d) < 16 || binary.LittleEndian.Uint32(d) != tagMountPoint {
+		return false
+	}
+	off, n := int(binary.LittleEndian.Uint16(d[8:])), int(binary.LittleEndian.Uint16(d[10:]))
+	if 16+off+n > len(d) {
+		return false
+	}
+	u := make([]uint16, n/2)
+	for i := range u {
+		u[i] = binary.LittleEndian.Uint16(d[16+off+2*i:])
+	}
+	return strings.HasPrefix(windows.UTF16ToString(u), `\??\Volume{`)
+}
+
 // mounted records a mount point as soon as it is made.
 func (w *linkWatcher) mounted(path string) {
 	w.mu.Lock()
@@ -836,8 +855,10 @@ func (w *linkWatcher) mounted(path string) {
 	w.mounts = append(w.mounts, path)
 }
 
-// removeAll removes every mount point made that is still there, and
-// checks it is gone, then every run's folders, links as themselves.
+// removeAll removes every mount point made that still mounts a volume,
+// and checks it no longer does, then every run's folders, links as
+// themselves. (A change of kind may have made one a junction or given it
+// another tag; safeRemove removes those as themselves.)
 func (w *linkWatcher) removeAll() {
 	w.mu.Lock()
 	mounts := slices.Clone(w.mounts)
@@ -846,9 +867,12 @@ func (w *linkWatcher) removeAll() {
 		if !exists(m) {
 			continue
 		}
+		if !mountsVolume(m) {
+			continue
+		}
 		p, _ := windows.UTF16PtrFromString(m + `\`)
 		err := windows.DeleteVolumeMountPoint(p)
-		if attrs, aerr := windows.GetFileAttributes(p); aerr == nil && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		if mountsVolume(m) {
 			w.t.Errorf("the mount point %s is still there: %v", m, err)
 		}
 	}
