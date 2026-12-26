@@ -262,13 +262,21 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	g.inFlight, g.pendingErr = true, nil
 	g.mu.Unlock()
 	r, err := startProgram(spec)
-	if err == nil {
-		// Marked at once: from here the lease's Done ends r even if
-		// nothing else of this command does (a stop between the start
-		// and the end).
+	// What the starter returned is recorded before anything else is
+	// done: the run, marked started (from here the lease's Done ends it
+	// even if nothing else of this command does), or a refusal with
+	// something left, which Close hands to Done if no Wait or End does.
+	var re *runstart.Error
+	left := err != nil && errors.As(err, &re) && (re.Started || re.Pending)
+	switch {
+	case err == nil:
 		if serr := lease.Started(r); serr != nil {
 			ss.log.Warn("a git command's start could not be marked", "slot", slot, "err", serr)
 		}
+	case left:
+		g.mu.Lock()
+		g.pendingErr = err
+		g.mu.Unlock()
 	}
 	if !logonSeen {
 		if why := ss.endChecked(g.rr.gen, slot, ""); why != nil {
@@ -284,14 +292,9 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 			g.unusable, g.held = errors.Join(g.unusable, why), true
 			g.mu.Unlock()
 		}
-		var re *runstart.Error
-		if errors.As(err, &re) && (re.Started || re.Pending) {
+		if left {
 			// The program may have run, or something of it is left: a
-			// process, never a start error. Close ends it if no Wait or
-			// End does.
-			g.mu.Lock()
-			g.pendingErr = err
-			g.mu.Unlock()
+			// process, never a start error.
 			return &gitProc{g: g, startErr: err, out: out}, nil
 		}
 		// Nothing was started: the refusal's own cleanup is done; the
