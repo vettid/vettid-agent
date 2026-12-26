@@ -179,6 +179,15 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	}
 	ss := g.ss
 	lease, slot := g.rr.lease, g.rr.lease.Slot()
+	// The hold is read before every command, as before every run: one
+	// that began during the transfer (another slot's run found a run
+	// account not denied scheduled tasks) stops it here.
+	if why, held := ss.taskHeld(); held {
+		g.mu.Lock()
+		g.held = true
+		g.mu.Unlock()
+		return nil, errors.New(why)
+	}
 
 	ss.mu.RLock()
 	if err := lease.Arm(); err != nil {
@@ -225,6 +234,14 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	out := &gitOutput{}
 	spec.Output = func(stdout, stderr *os.File) { out.start(stdout, stderr, c.Stdout, c.Stderr) }
 	r, err := startProgram(spec)
+	if err == nil {
+		// Marked at once: from here the lease's Done ends r even if
+		// nothing else of this command does (a stop between the start
+		// and the end).
+		if serr := lease.Started(r); serr != nil {
+			ss.log.Warn("a git command's start could not be marked", "slot", slot, "err", serr)
+		}
+	}
 	if !logonSeen {
 		if why := ss.endChecked(g.rr.gen, slot, ""); why != nil {
 			g.mu.Lock()
@@ -251,9 +268,6 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 			return nil, errors.Join(err, eerr)
 		}
 		return nil, err
-	}
-	if err := lease.Started(r); err != nil {
-		ss.log.Warn("a git command's start could not be marked", "slot", slot, "err", err)
 	}
 	out.start(r.Stdout, r.Stderr, c.Stdout, c.Stderr)
 	return &gitProc{g: g, run: r, ctx: ctx, out: out}, nil
@@ -297,6 +311,10 @@ func (g *gitLease) Close() error {
 	defer time.AfterFunc(answerKept, g.h.Release)
 	defer g.rr.prog.Close()
 	if g.over {
+		// An end not confirmed has done the lease already, and a second
+		// Done is refused; after a panic in a command's end it may not
+		// have, and Done ends the lease, with the run marked started.
+		_, _ = g.ss.done(g.rr.lease, nil, nil, g.unusable)
 		return g.unconfirmed
 	}
 	g.over = true
@@ -381,6 +399,10 @@ func (p *gitProc) Wait() error {
 	p.waiting.Lock()
 	defer p.waiting.Unlock()
 	if p.run == nil {
+		// A refusal after the resume, or with its cleanup pending: its
+		// cleanup ends the job first, which ends any process still
+		// holding the outputs, then they are finished, as for a stop.
+		p.endLocked()
 		p.out.finish(readerWait)
 		return p.startErr
 	}

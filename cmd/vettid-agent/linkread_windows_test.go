@@ -14,12 +14,14 @@ import (
 )
 
 // endWith makes the lease's end give res: the real end runs (so the slot
-// is freed as ever) on no run, and its result is replaced.
+// is freed as ever) on no run, the stand-in run's mark cleared first so
+// Done doesn't end it, and its result is replaced.
 func endWith(t *testing.T, res runstart.EndResult) {
 	t.Helper()
 	orig := leaseDone
 	t.Cleanup(func() { leaseDone = orig })
 	leaseDone = func(l *runslots.Lease, _ *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+		_ = l.Started(nil)
 		_, err := orig(l, nil, startErr, why)
 		return res, err
 	}

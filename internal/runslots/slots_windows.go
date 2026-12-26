@@ -160,6 +160,28 @@ func refusalResult(e *runstart.Error) *LinkResult {
 // can make the end fail, then succeed.
 var endRun = (*runstart.Run).End
 
+// endOf is endRun with a panic taken as an end not confirmed: the run is
+// kept for Tidy to end again, and the slots' state stays whole.
+func endOf(run *runstart.Run) (res runstart.EndResult, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			res, err = runstart.EndResult{}, fmt.Errorf("runslots: a run's end panicked: %v", p)
+		}
+	}()
+	return endRun(run)
+}
+
+// finishOf is a refused start's Finish with a panic taken as its cleanup
+// not finished.
+func finishOf(re *runstart.Error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("runslots: a refused start's cleanup panicked: %v", p)
+		}
+	}()
+	return re.Finish()
+}
+
 // ErrNoFreeSlot: both slots are in use or out of use.
 var ErrNoFreeSlot = errors.New("runslots: no free slot")
 
@@ -301,6 +323,18 @@ type Lease struct {
 // refused start or an end Done could not confirm. Set before Done.
 func (l *Lease) AfterEnd(f func(*runfolders.Run)) { l.afterEnd = f }
 
+// afterEndOf runs afterEnd; a panic in it is an error, which keeps the
+// slot out of use.
+func (l *Lease) afterEndOf() (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("runslots: the work after a run's end panicked: %v", p)
+		}
+	}()
+	l.afterEnd(l.Folders)
+	return nil
+}
+
 // Slot is the lease's slot number, for runstart.Spec.Slot and the
 // runner account of that slot.
 func (l *Lease) Slot() int { return l.sl.n }
@@ -380,22 +414,33 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 	if unusable != nil {
 		sl.unusable = unusable
 	}
+	if run == nil && sl.live != nil {
+		// A run marked started whose end was never asked for (its caller
+		// stopped between the start and the end): ended here, as the
+		// lease's run.
+		run = sl.live
+	}
 	sl.gen++ // this lease, and any copy of it, is done
 	sl.started, sl.live = true, nil
+	// Out of use before the end is tried, so nothing below leaves the
+	// slot in use under a lease that is done.
+	sl.state = OutOfUse
 	var res runstart.EndResult
 	if run != nil {
 		var err error
-		if res, err = endRun(run); err != nil {
+		if res, err = endOf(run); err != nil {
 			sl.run, sl.endErr = run, err // its end is retried by Tidy, not now
 		} else if l.afterEnd != nil {
-			l.afterEnd(l.Folders)
+			if err := l.afterEndOf(); err != nil {
+				sl.unusable = errors.Join(sl.unusable, err)
+			}
 		}
 	}
 	var re *runstart.Error
 	if errors.As(startErr, &re) && re.Pending {
 		sl.refusal = re
 	}
-	sl.state = OutOfUse // until tidy says otherwise
+	// Out of use until tidy says otherwise.
 	s.tidy(sl, false)
 	if run == nil && re != nil {
 		// A refused start: its held folder's read, as far as it has gone.
@@ -460,11 +505,11 @@ func (l *Lease) EndOne(run *runstart.Run, startErr, unusable error) (runstart.En
 			}
 		}()
 		if run != nil {
-			res, err = endRun(run)
+			res, err = endOf(run)
 		}
 		var re *runstart.Error
 		if err == nil && errors.As(startErr, &re) && re.Pending {
-			err = re.Finish()
+			err = finishOf(re)
 		}
 		if err == nil {
 			sl.started, sl.live, sl.armed = false, nil, false
@@ -567,11 +612,11 @@ func (s *Slots) tidyWaits(sl *slot, end bool) tidyResult {
 		r.recordGone, r.recordErr = s.resolveRecord(sl.n)
 	}
 	if sl.run != nil && end {
-		r.runRes, r.runErr = endRun(sl.run)
+		r.runRes, r.runErr = endOf(sl.run)
 		r.runEnded = r.runErr == nil
 	}
 	if sl.refusal != nil {
-		r.refusalErr = sl.refusal.Finish()
+		r.refusalErr = finishOf(sl.refusal)
 		r.refusalDone = r.refusalErr == nil
 	}
 	return r

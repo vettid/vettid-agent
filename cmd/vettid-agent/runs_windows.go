@@ -347,6 +347,12 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		// stopped as a running one is. A refusal of its own is not, even
 		// if that context ends during the cleanup.
 		o.OwnStop = re != nil && re.Started && re.StopCut && ctx.Err() != nil && ss.runCtx.Err() == nil
+		if errors.Is(err, runstart.ErrStoppedBeforeResume) {
+			// A stop during the set-up, as one just before the launch:
+			// nothing of the program ran.
+			o.Stopped = true
+			o.OwnStop = ctx.Err() != nil && ss.runCtx.Err() == nil
+		}
 		unusable = errors.Join(unusable, ss.taskHoldOf(err, slot))
 		// The held folder's read comes through Done: made in Start, or
 		// by the cleanup Done finishes.

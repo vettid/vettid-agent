@@ -345,6 +345,9 @@ type scenario struct {
 	// before the program's resume, take slowSetUp; the resume's time is
 	// recorded, to see where Start takes the run's deadline from.
 	SlowSetUp bool `json:"slow_set_up,omitempty"`
+	// StopAtResume closes Spec.Stop from Spec.Output, which is called
+	// just before the program's resume.
+	StopAtResume bool `json:"stop_at_resume,omitempty"`
 	// ReadOnly asks for the read-only check, on a cwd whose protected list
 	// gives the runner read only, or with RunnerWrites full control.
 	ReadOnly     bool `json:"read_only,omitempty"`
@@ -482,6 +485,7 @@ var scenarios = []scenario{
 	{Name: "sentinel", Hooks: "sentinel", Sentinel: true},
 	{Name: "outlive", Outlive: true},
 	{Name: "deadline-at-resume", SlowSetUp: true},
+	{Name: "stop-at-resume", StopAtResume: true},
 	{Name: "readonly", ReadOnly: true},
 	{Name: "readonly-writable", ReadOnly: true, RunnerWrites: true},
 	{Name: "cwd-outside", Outside: true},
@@ -764,6 +768,15 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 			go func() { b, _ := io.ReadAll(io.LimitReader(stdout, 1<<16)); readOut <- b }()
 			go func() { b, _ := io.ReadAll(io.LimitReader(stderr, 1<<16)); readErr <- b }()
 			time.Sleep(slowSetUp)
+		}
+	}
+	if sc.StopAtResume {
+		stop := make(chan struct{})
+		spec.Stop = stop
+		spec.Output = func(stdout, stderr *os.File) {
+			go func() { _, _ = io.Copy(io.Discard, stdout) }()
+			go func() { _, _ = io.Copy(io.Discard, stderr) }()
+			close(stop)
 		}
 	}
 	given := make(chan struct{}, 2)
@@ -1299,6 +1312,14 @@ func checkOutcome(t *testing.T, c serviceConfig, sc scenario, o outcome, vh stri
 		if sc.GiveOutput && (!o.OutputGiven || !o.OutputsEnded || !o.OutputsClosed) {
 			t.Errorf("outputs given %v, readers ended %v, closed by the starter %v; want all: the refused start closes what it gave",
 				o.OutputGiven, o.OutputsEnded, o.OutputsClosed)
+		}
+		return
+	case "stop-at-resume":
+		// Stopped during the set-up: refused at the resume, which is not
+		// made; the program never ran.
+		refused(StepProgramResume)
+		if o.Started || o.Resumed || o.Ran {
+			t.Errorf("started %v, resumed %v, ran %v; the stop came before the resume", o.Started, o.Resumed, o.Ran)
 		}
 		return
 	case "resume-2":
