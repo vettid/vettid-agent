@@ -63,7 +63,7 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &HeldCwd{h: h, entry: e, entryName: final[strings.LastIndex(final, `\`)+1:], entryFinal: final}, nil
+	return &HeldCwd{h: h, entry: e, entryName: final[strings.LastIndex(final, `\`)+1:]}, nil
 }
 
 // heldEntryDuplicate checks the report's entry: either a held entry (a
@@ -71,19 +71,20 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 // entry it duplicates it out of the program and requires a disk file
 // whose id is the report's, of the kind reported, and whose final path's
 // parent is the folder's final path, exactly. A folder or a file must not
-// read as a reparse point; a `link` (0.1.8) must still read as a link of
-// a measured class (another measured class is accepted: the program's
-// copy has metadata rights only), and the folder's file system, read
-// through the service's own duplicate cwd, must be exactly "NTFS" (a
-// failed read refuses). A link become ordinary (its reparse point
-// removed, or a placeholder the binaries do not see) or of another class
-// refuses, as does an ordinary entry become a reparse point. The reason
-// and the entry must agree with the report's listability: "not
-// listable" exactly when the folder is not, and an entry only in a
-// listable folder; "empty" only for a listing the launcher read to its
-// end. "Only reparse points" is refused in any
-// report (0.1.8). It returns the service's duplicate and the entry's final
-// path, or 0 with none held.
+// read as a reparse point. A `link` (0.1.8) must still read as a link of
+// a measured class; another measured class is accepted, because the
+// program's copy has metadata rights only, which the service reads for
+// itself (a copy granted more than EntryLinkRights refuses). The
+// folder's file system, read through the service's own duplicate cwd,
+// must be exactly "NTFS" (a failed read refuses). A link become ordinary
+// (its reparse point removed, or a placeholder the binaries do not see)
+// or of an unmeasured class refuses, as does an ordinary entry become a
+// reparse point. The reason and the entry must agree with the report's
+// listability: "not listable" exactly when the folder is not, and an
+// entry only in a listable folder; "empty" only for a listing the
+// launcher read to its end. "Only reparse points" is refused in any
+// report (0.1.8). It returns the service's duplicate and the entry's
+// final path, or 0 with none held.
 func heldEntryDuplicate(proc windows.Handle, rep *Report, cwd windows.Handle) (windows.Handle, string, error) {
 	switch {
 	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "" && rep.CwdEntryKind == "":
@@ -127,6 +128,14 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report, cwd windows.Handle) (w
 		return fail(err)
 	}
 	if rep.CwdEntryKind == EntryLink {
+		// The duplicate has the program's copy's access (DUPLICATE_SAME_ACCESS).
+		granted, err := handleRights(h)
+		if err != nil {
+			return fail(fmt.Errorf("the rights of the program's copy of the held link: %w", err))
+		}
+		if granted&^EntryLinkRights != 0 {
+			return fail(fmt.Errorf("the program's copy of the held link has rights beyond FILE_READ_ATTRIBUTES|SYNCHRONIZE (%#x)", granted))
+		}
 		if !isLink(tag.FileAttributes) || !measuredLink(tag.ReparseTag) {
 			return fail(fmt.Errorf("the held link is no longer a link of a measured class (attributes %#x, tag %#x)", tag.FileAttributes, tag.ReparseTag))
 		}
@@ -202,6 +211,19 @@ func checkHeld(h windows.Handle, rep *Report) error {
 	return nil
 }
 
+var procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
+
+// handleRights is the access h was granted: NtQueryObject's
+// ObjectBasicInformation (PUBLIC_OBJECT_BASIC_INFORMATION: Attributes,
+// GrantedAccess, HandleCount, PointerCount, Reserved[10]).
+func handleRights(h windows.Handle) (uint32, error) {
+	var info [14]uint32
+	if st, _, _ := procNtQueryObject.Call(uintptr(h), 0 /* ObjectBasicInformation */, uintptr(unsafe.Pointer(&info[0])), unsafe.Sizeof(info), 0); st != 0 {
+		return 0, windows.NTStatus(st)
+	}
+	return info[1], nil
+}
+
 // attributeTag reads FileAttributeTagInfo through h (FILE_READ_ATTRIBUTES).
 func attributeTag(h windows.Handle) (struct{ FileAttributes, ReparseTag uint32 }, error) {
 	var tag struct{ FileAttributes, ReparseTag uint32 }
@@ -230,9 +252,8 @@ func redirects(tag uint32) bool { return tag&reparseNameSurrogate != 0 }
 // run's result and status then say. It also holds the folder until
 // Close.
 type HeldCwd struct {
-	h, entry   windows.Handle
-	entryName  string
-	entryFinal string
+	h, entry  windows.Handle
+	entryName string
 }
 
 // BecameLink reads once, through the service's duplicate, after the job
@@ -261,11 +282,6 @@ func (c *HeldCwd) HoldsEntry() bool { return c.entry != 0 }
 // EntryName is the held entry's name in the folder, from the final path
 // of the service's own duplicate (for `status`), or "" with none held.
 func (c *HeldCwd) EntryName() string { return c.entryName }
-
-// EntryFinal is the held entry's final path as the service read it
-// through its own duplicate: what GetFinalPathNameByHandleW returned,
-// less its `\\?\` prefix, which the read requires; or "" with none held.
-func (c *HeldCwd) EntryFinal() string { return c.entryFinal }
 
 // Close closes the service's duplicates (the folder's and the entry's),
 // in the slot's cleanup.

@@ -866,14 +866,8 @@ func grantedAccess(proc, h windows.Handle) (uint32, error) {
 		return 0, err
 	}
 	defer windows.CloseHandle(dup)
-	var info [14]uint32 // OBJECT_BASIC_INFORMATION: Attributes, GrantedAccess, ...
-	if r, _, _ := procNtQueryObject.Call(uintptr(dup), 0, uintptr(unsafe.Pointer(&info[0])), unsafe.Sizeof(info), 0); r != 0 {
-		return 0, windows.NTStatus(r)
-	}
-	return info[1], nil
+	return handleRights(dup)
 }
-
-var procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
 
 // posixDelete deletes path with FileDispositionInfoEx,
 // FILE_DISPOSITION_DELETE|FILE_DISPOSITION_POSIX_SEMANTICS.

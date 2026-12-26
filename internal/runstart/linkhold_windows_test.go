@@ -2,10 +2,12 @@
 
 package runstart
 
-// TestLinkHoldInService: a working folder holding only a link, with the
-// installed launcher and service (AGENT-SEPARATE-ACCOUNT 0.1.8 and 0.1.23
-// §3 (c), "Still to show"). It runs in a throwaway service as
-// TestStartInService does, for each class of link (a file symbolic link,
+// TestLinkHoldInService: a working folder holding only a link
+// (AGENT-SEPARATE-ACCOUNT 0.1.8 and 0.1.23 §3 (c), "Still to show"). The
+// launcher is the release build, installed as the service installs it;
+// the service is a throwaway one, as in TestStartInService, that runs the
+// real start code (Start, with check (1)) from the test binary, with the
+// test's seams around it. It runs for each class of link (a file symbolic link,
 // a folder symbolic link, a junction, a mount point of the system
 // volume), linkRuns times. The working folder holds only the link, which
 // an administrator made, and grants the run's runner the member-folder
@@ -36,6 +38,9 @@ package runstart
 // refuses the run as "the resume"; and so does an ordinary entry made a
 // junction.
 //
+// What the test expects is written out on its own (linkWant), not taken
+// from the lists that drive the runs: a run or a row missing fails.
+//
 // It runs only with VETTID_AGENT_TEST_OTHER_USER=1 (the elevated Windows
 // CI step). Nothing here removes a tree with a recursive delete before
 // its links are gone: a mount point of the system volume sits in it, and
@@ -49,14 +54,19 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/runner"
@@ -125,8 +135,10 @@ func linkScenarios() []scenario {
 
 // linkSetUp is runScenario's part for a link scenario (in the service):
 // the program's mode and time limit, the final report's entry recorded
-// and given to the program, the service's final path of the entry
-// recorded at check (1), and, for a change of kind, the wait for the
+// and given to the program, the entry's final path as check (1) took it
+// (the report's folder, which check (1) requires to be the final path
+// of the entry's parent exactly, and the name from the service's own
+// duplicate), and, for a change of kind, the wait for the
 // outer test's change between the launcher's exit and check (1).
 func linkSetUp(spec *Spec, sc scenario, run, tmp string, o *outcome) {
 	mode := "open"
@@ -137,17 +149,21 @@ func linkSetUp(spec *Spec, sc scenario, run, tmp string, o *outcome) {
 	spec.Env = append(spec.Env, linkEnv+"="+mode)
 	// The run's grant on tmp only: none is carried down to the links.
 	spec.Folders = testFolders{run: tmp, calls: &o.Calls}
+	var cwdFinal string
 	reportRead = func(r io.Reader) (*launcher.Report, error) {
 		rep, err := launcher.ReadFrame(r)
 		if err == nil && rep.Kind == launcher.KindFinal {
 			o.EntryKind, o.EntryID = rep.CwdEntryKind, rep.CwdEntryID
+			cwdFinal = strings.TrimSuffix(rep.CwdFinal, `\`)
 			_ = os.WriteFile(filepath.Join(tmp, linkEntryFile), []byte(fmt.Sprintf("%d %s", rep.CwdEntryHandle, rep.CwdEntryID)), 0o600)
 		}
 		return rep, err
 	}
 	heldWrap = func(h heldFolder) heldFolder {
 		if c, ok := h.(*launcher.HeldCwd); ok {
-			o.EntryFinal = c.EntryFinal()
+			if c.HoldsEntry() {
+				o.EntryFinal = cwdFinal + `\` + c.EntryName()
+			}
 		}
 		return h
 	}
@@ -278,7 +294,7 @@ func pathOpen(path string, rp bool, rights uint32) string {
 func opened(h windows.Handle) string {
 	id, err := handleID(h)
 	if err != nil {
-		return "opened:id-error"
+		return "id-unreadable:" + errName(err) // fails every check
 	}
 	return "opened:" + id
 }
@@ -352,6 +368,13 @@ type linkWatcher struct {
 	actors []linkActor
 	runs   []*linkRun
 	done   chan struct{}
+	// stop ends the watcher early (a failed start or a timeout): it acts
+	// in no further run.
+	stop, started atomic.Bool
+	// mounts are the mount points made, recorded as each is made, for
+	// removeAll to remove and check before any folder goes.
+	mu     sync.Mutex
+	mounts []string
 }
 
 // TestLinkHoldInService: see the file's comment.
@@ -370,8 +393,13 @@ func TestLinkHoldInService(t *testing.T) {
 		w.dir, w.out = c.Dir, c.Out
 		w.sddl = fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;%s)(A;OICI;FA;;;%s)(A;OICI;0x1301bf;;;%s)(A;OICI;0x1200a9;;;%s)",
 			c.ServiceSID, member.sid, other.sid, c.RunnerSID)
-		// Registered after the service's folder's removal, so done first.
+		// Cleanups run last registered first, and all after the service's
+		// own (registered before this): the watcher stopped, then the
+		// service, and only then the links and folders removed, so that on
+		// a failed start or a timeout nothing still acts in or holds them.
 		t.Cleanup(w.removeAll)
+		t.Cleanup(func() { stopService(t, filepath.Base(c.Dir)) })
+		t.Cleanup(w.halt)
 		for _, sc := range scs {
 			r, err := w.make(filepath.Join(c.Dir, "runs", sc.Name), sc.Link)
 			if err != nil {
@@ -380,6 +408,7 @@ func TestLinkHoldInService(t *testing.T) {
 			r.sc = sc
 			w.runs = append(w.runs, r)
 		}
+		w.started.Store(true)
 		go w.watch()
 	})
 	select {
@@ -388,6 +417,9 @@ func TestLinkHoldInService(t *testing.T) {
 		t.Fatal("the outer test's part did not end")
 	}
 	got := map[string]outcome{}
+	// passed counts, by scenario group, the distinct runs whose checks
+	// passed.
+	passed := map[string]int{}
 	for _, o := range out {
 		got[o.Name] = o
 	}
@@ -401,7 +433,11 @@ func TestLinkHoldInService(t *testing.T) {
 	}
 	for _, r := range w.runs {
 		o, ok := got[r.sc.Name]
-		t.Run(r.sc.Name, func(t *testing.T) {
+		group := r.sc.Link
+		if r.sc.LinkChange != "" {
+			group += " change " + r.sc.LinkChange
+		}
+		ran := t.Run(r.sc.Name, func(t *testing.T) {
 			if !ok {
 				t.Fatal("no outcome")
 			}
@@ -419,7 +455,11 @@ func TestLinkHoldInService(t *testing.T) {
 			}
 			count(r.sc.Link+" check (1)", outcomeStep(o)+" kind="+o.EntryKind)
 		})
+		if ran && ok {
+			passed[group]++
+		}
 	}
+	checkLinkWant(t, passed, tally)
 	keys := make([]string, 0, len(tally))
 	for k := range tally {
 		keys = append(keys, k)
@@ -444,6 +484,73 @@ func outcomeStep(o outcome) string {
 	return "refused:" + o.Step
 }
 
+// The expected results, written out here on their own: not from
+// linkClasses, linkChanges, linkRows or linkRefusal, which drive the runs,
+// nor from linkRuns, so that a run or row left out, or a lowered count,
+// fails.
+const linkWantRuns = 30
+
+var (
+	linkWantGroups = []string{
+		"file-symlink", "file-symlink change retarget", "file-symlink change removed", "file-symlink change unmeasured",
+		"folder-symlink", "folder-symlink change retarget", "folder-symlink change removed", "folder-symlink change unmeasured", "folder-symlink change other-class",
+		"junction", "junction change retarget", "junction change removed", "junction change unmeasured", "junction change other-class",
+		"mount-point", "mount-point change retarget", "mount-point change removed", "mount-point change unmeasured", "mount-point change other-class",
+		"ordinary change junction",
+	}
+	linkWantHeld = map[string]string{
+		"delete":                 "sharing-violation",
+		"rename":                 "sharing-violation",
+		"folder-junction":        "delete:sharing-violation,junction:not-empty",
+		"rename-onto-file-posix": "sharing-violation",
+		"delete-after":           "sharing-violation",
+		"folder-junction-after":  "delete:sharing-violation,junction:not-empty",
+	}
+)
+
+// checkLinkWant checks the counts against the expected results: in each
+// scenario group linkWantRuns distinct runs passed, and no other group
+// ran; for each class, actor and row, linkWantRuns held results, each
+// the row's refusal, and as many controls, each done; the link unchanged
+// after the rows, its reparse point removed, and the entry then ordinary
+// with its id, each linkWantRuns times; and each change of kind with its
+// outcome linkWantRuns times.
+func checkLinkWant(t *testing.T, passed map[string]int, tally map[string]map[string]int) {
+	t.Helper()
+	exactly := func(key, res string) {
+		if got := tally[key]; len(got) != 1 || got[res] != linkWantRuns {
+			t.Errorf("%s: %v; want %s=%d", key, got, res, linkWantRuns)
+		}
+	}
+	for _, g := range linkWantGroups {
+		if passed[g] != linkWantRuns {
+			t.Errorf("%s: %d runs passed; want %d", g, passed[g], linkWantRuns)
+		}
+	}
+	if len(passed) > len(linkWantGroups) {
+		t.Errorf("runs passed in %d groups; want %d", len(passed), len(linkWantGroups))
+	}
+	for _, class := range []string{"file-symlink", "folder-symlink", "junction", "mount-point"} {
+		for _, actor := range []string{"member", "other-runner", "admin"} {
+			for row, refusal := range linkWantHeld {
+				exactly(class+" held "+actor+"/"+row, refusal)
+				exactly(class+" control "+actor+"/"+row, "done")
+			}
+		}
+		exactly(class+" held after", "unchanged")
+		exactly(class+" held admin/delete-reparse", "done")
+		exactly(class+" held after-reparse-removed", "ordinary,same-id")
+		exactly(class+" check (1)", "passed kind=link")
+		exactly(class+" change retarget", "passed")
+		exactly(class+" change removed", "refused:"+StepCwdBeforeResume)
+		exactly(class+" change unmeasured", "refused:"+StepCwdBeforeResume)
+		if class != "file-symlink" {
+			exactly(class+" change other-class", "passed")
+		}
+	}
+	exactly("ordinary change junction", "refused:"+StepCwdBeforeResume)
+}
+
 // checkLinkRun checks a run the actors acted in.
 func checkLinkRun(t *testing.T, r *linkRun, o outcome) {
 	t.Helper()
@@ -453,12 +560,11 @@ func checkLinkRun(t *testing.T, r *linkRun, o outcome) {
 	if o.EntryKind != launcher.EntryLink || o.EntryID != r.id || o.EntryName != linkName {
 		t.Errorf("the report's entry: kind %q, id %s, name %q; want %q, %s (the link as made), %q", o.EntryKind, o.EntryID, o.EntryName, launcher.EntryLink, r.id, linkName)
 	}
-	// The service's read requires the \\?\ prefix and strips it: what
-	// GetFinalPathNameByHandleW returned is the prefix and EntryFinal.
+	// Check (1) passed, so the entry's final path is the report's folder
+	// and the name the service read through its own duplicate.
 	if o.EntryFinal != r.link {
-		t.Errorf("the service's final path of the entry: %q; want %q", o.EntryFinal, r.link)
+		t.Errorf("the entry's final path at check (1): %q; want %q", o.EntryFinal, r.link)
 	}
-	t.Logf("the service's final path of the entry (GetFinalPathNameByHandleW): %q", `\\?\`+o.EntryFinal)
 	if o.Facts.LinkErr != "" {
 		t.Errorf("the program's look at its copy: %s", o.Facts.LinkErr)
 	}
@@ -473,8 +579,28 @@ func checkLinkRun(t *testing.T, r *linkRun, o outcome) {
 			byPath[fmt.Sprintf("%s|%#x", op.ByPath, op.Rights)] = true
 		}
 	}
-	if len(o.Facts.LinkOpens) == 0 && o.Facts.LinkErr == "" {
-		t.Error("the program made no opens")
+	// Every open, once: three names, with and without the reparse point,
+	// with two sets of rights.
+	made := map[string]int{}
+	for _, op := range o.Facts.LinkOpens {
+		made[fmt.Sprintf("%q/%v/%#x", op.Name, op.Reparse, op.Rights)]++
+		for _, got := range []string{op.Relative, op.ByPath} {
+			if strings.HasPrefix(got, "id-unreadable") {
+				t.Errorf("an open of %q (reparse point %v) with %#x: %s", op.Name, op.Reparse, op.Rights, got)
+			}
+		}
+	}
+	for _, name := range []string{`""`, `"x"`, `"Windows"`} {
+		for _, rp := range []string{"true", "false"} {
+			for _, rights := range []string{"0x120089", "0x100080"} {
+				if k := name + "/" + rp + "/" + rights; made[k] != 1 {
+					t.Errorf("the open %s made %d times; want once", k, made[k])
+				}
+			}
+		}
+	}
+	if len(o.Facts.LinkOpens) != 12 {
+		t.Errorf("the program made %d opens; want 12", len(o.Facts.LinkOpens))
 	}
 	for _, op := range o.Facts.LinkOpens {
 		if strings.HasPrefix(op.Relative, "opened:") && !byPath[fmt.Sprintf("%s|%#x", op.Relative, op.Rights)] {
@@ -536,7 +662,13 @@ func checkLinkChange(t *testing.T, r *linkRun, o outcome) {
 		if o.Step != "" || o.Err != "" {
 			t.Errorf("refused at %q: %s; want the run passed", o.Step, o.Err)
 		}
+		if !o.SecretWritten || !o.Resumed || o.Exit != 0 {
+			t.Errorf("secret written %v, resumed %v, exit %d; want written, resumed and 0", o.SecretWritten, o.Resumed, o.Exit)
+		}
 		return
+	}
+	if o.SecretWritten || o.Resumed {
+		t.Errorf("secret written %v, resumed %v; want neither", o.SecretWritten, o.Resumed)
 	}
 	// The refusal's cause, not only its step.
 	cause := "no longer a link of a measured class"
@@ -636,6 +768,7 @@ func (w *linkWatcher) make(run, class string) (*linkRun, error) {
 		if err := windows.SetVolumeMountPoint(p, v); err != nil {
 			return nil, fmt.Errorf("SetVolumeMountPoint: %w", err)
 		}
+		w.mounted(r.link)
 	case "ordinary":
 		r.target = filepath.Join(run, "t")
 		if err := os.Mkdir(r.link, 0o700); err != nil {
@@ -656,8 +789,69 @@ func (w *linkWatcher) make(run, class string) (*linkRun, error) {
 	return r, nil
 }
 
-// removeAll removes every run's folders, links as themselves.
+// halt stops the watcher and waits for it (up to a minute).
+func (w *linkWatcher) halt() {
+	w.stop.Store(true)
+	if !w.started.Load() {
+		return
+	}
+	select {
+	case <-w.done:
+	case <-time.After(time.Minute):
+		w.t.Error("the watcher did not stop")
+	}
+}
+
+// stopService stops the service name, if it runs, and waits up to 30 s
+// for it to stop; inService's cleanup then deletes it.
+func stopService(t *testing.T, name string) {
+	m, err := mgr.Connect()
+	if err != nil {
+		t.Errorf("stopping %s: %v", name, err)
+		return
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if err != nil {
+		t.Errorf("stopping %s: %v", name, err)
+		return
+	}
+	defer s.Close()
+	if st, err := s.Query(); err != nil || st.State == svc.Stopped {
+		return
+	}
+	_, _ = s.Control(svc.Stop)
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		if st, err := s.Query(); err != nil || st.State == svc.Stopped {
+			return
+		}
+	}
+	t.Errorf("%s did not stop in 30 s", name)
+}
+
+// mounted records a mount point as soon as it is made.
+func (w *linkWatcher) mounted(path string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.mounts = append(w.mounts, path)
+}
+
+// removeAll removes every mount point made that is still there, and
+// checks it is gone, then every run's folders, links as themselves.
 func (w *linkWatcher) removeAll() {
+	w.mu.Lock()
+	mounts := slices.Clone(w.mounts)
+	w.mu.Unlock()
+	for _, m := range mounts {
+		if !exists(m) {
+			continue
+		}
+		p, _ := windows.UTF16PtrFromString(m + `\`)
+		err := windows.DeleteVolumeMountPoint(p)
+		if attrs, aerr := windows.GetFileAttributes(p); aerr == nil && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			w.t.Errorf("the mount point %s is still there: %v", m, err)
+		}
+	}
 	for _, r := range w.runs {
 		if err := safeRemove(r.run); err != nil {
 			w.t.Errorf("removing %s: %v", r.run, err)
@@ -675,12 +869,15 @@ func (w *linkWatcher) removeAll() {
 func (w *linkWatcher) watch() {
 	defer close(w.done)
 	for i, r := range w.runs {
+		if w.stop.Load() {
+			return
+		}
 		next := w.out
 		if i+1 < len(w.runs) {
 			next = filepath.Join(w.runs[i+1].run, "tmp")
 		}
 		if r.sc.LinkChange != "" {
-			if !waitFor(filepath.Join(r.run, "change-now"), next, 3*time.Minute) {
+			if !w.waitFor(filepath.Join(r.run, "change-now"), next, 3*time.Minute) {
 				r.err = "the service did not ask for the change"
 				continue
 			}
@@ -695,7 +892,7 @@ func (w *linkWatcher) watch() {
 			}
 			continue
 		}
-		if !waitFor(filepath.Join(r.run, "tmp", "ready"), next, 3*time.Minute) {
+		if !w.waitFor(filepath.Join(r.run, "tmp", "ready"), next, 3*time.Minute) {
 			r.err = "the program did not say it was ready"
 			continue
 		}
@@ -707,9 +904,13 @@ func (w *linkWatcher) watch() {
 	}
 }
 
-// waitFor waits for path, and gives up once next is there or after limit.
-func waitFor(path, next string, limit time.Duration) bool {
+// waitFor waits for path, and gives up once next is there, after limit,
+// or when the watcher is stopped.
+func (w *linkWatcher) waitFor(path, next string, limit time.Duration) bool {
 	for end := time.Now().Add(limit); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if w.stop.Load() {
+			return false
+		}
 		if exists(path) {
 			return true
 		}
@@ -834,7 +1035,11 @@ func (r *linkRun) state() string {
 	case string(d) != string(r.data):
 		return "data-changed"
 	}
-	if id, err := linkID(r.link); err != nil || id != r.id {
+	id, err := linkID(r.link)
+	if err != nil {
+		return "id-unreadable:" + errName(err)
+	}
+	if id != r.id {
 		return "id-changed"
 	}
 	return "unchanged"
@@ -851,7 +1056,11 @@ func (r *linkRun) ordinary() string {
 	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		state = "still-a-reparse-point"
 	}
-	if id, err := linkID(r.link); err != nil || id != r.id {
+	id, err := linkID(r.link)
+	if err != nil {
+		return state + ",id-unreadable:" + errName(err)
+	}
+	if id != r.id {
 		return state + ",id-changed"
 	}
 	return state + ",same-id"
@@ -870,11 +1079,13 @@ func linkOp(row, class, cwd, jt string) string {
 		return res(windows.MoveFileEx(p, q, 0))
 	case "folder-junction", "folder-junction-after":
 		// #89's attack: the folder emptied, then made a junction.
+		// "done" only when both steps are.
 		derr := deleteName(link, isDir)
-		if err := setReparse(cwd, mountPointData(jt)); err != nil {
-			return "delete:" + res(derr) + ",junction:" + errName(err)
+		jerr := setReparse(cwd, mountPointData(jt))
+		if derr == nil && jerr == nil {
+			return "done"
 		}
-		return "done"
+		return "delete:" + res(derr) + ",junction:" + res(jerr)
 	case "rename-onto-file-posix":
 		src := filepath.Join(cwd, "X")
 		if err := os.WriteFile(src, []byte("x"), 0o600); err != nil {

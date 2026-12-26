@@ -1423,6 +1423,7 @@ func TestCwdLinkCheck(t *testing.T) {
 		}, "NTFS", "no longer a link of a measured class"},
 		{"not on NTFS", func(string) error { return nil }, "ReFS", "not on NTFS"},
 		{"the file system unread", func(string) error { return nil }, "", "not on NTFS"},
+		{"a wider copy", func(string) error { return nil }, "NTFS", "rights beyond"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := filepath.Join(longTempDir(t), "cwd")
@@ -1453,6 +1454,22 @@ func TestCwdLinkCheck(t *testing.T) {
 			}
 			if err := c.change(link); err != nil {
 				t.Fatalf("the change: %v", err)
+			}
+			if c.name == "a wider copy" {
+				// The report names a copy of the link put into the program
+				// with READ_CONTROL beside the copy's rights.
+				lh, err := windows.CreateFile(windows.StringToUTF16Ptr(link), EntryLinkRights|windows.READ_CONTROL,
+					windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+					windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var wide windows.Handle
+				err = windows.DuplicateHandle(windows.CurrentProcess(), lh, proc, &wide, 0, false, windows.DUPLICATE_SAME_ACCESS|windows.DUPLICATE_CLOSE_SOURCE)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rep.CwdEntryHandle = uint64(wide)
 			}
 			if c.name == "its reparse point removed" && mustLinkID(t, link) != id {
 				t.Fatal("the entry's id changed with its reparse point removed")
@@ -1493,4 +1510,87 @@ func deleteMSReparse(p string, tag uint32) error {
 	*(*uint32)(unsafe.Pointer(&buf[0])) = tag
 	var n uint32
 	return windows.DeviceIoControl(h, 0x900ac /* FSCTL_DELETE_REPARSE_POINT */, &buf[0], uint32(len(buf)), nil, 0, &n, nil)
+}
+
+// TestTryLink (any user): tryLink on names the listing gave as links of a
+// measured class. A link the launcher can open but the program's token
+// is not granted the copy's rights on is passed over as denied; a name
+// changed after the listing (made ordinary, given an unmeasured tag, or
+// removed) is passed over, not held; a link opened without sharing by
+// another is busy. holdLink over such a listing refuses as denied, or
+// busy.
+func TestTryLink(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	// The links lead to an empty folder of the test's own.
+	target := filepath.Join(longTempDir(t), "target")
+	mustMkdir(t, target)
+	dir := filepath.Join(longTempDir(t), "cwd")
+	mustMkdir(t, dir)
+	for _, n := range []string{"held", "ordinary", "unmeasured", "busy"} {
+		mustMkdir(t, filepath.Join(dir, n))
+		if err := setJunction(filepath.Join(dir, n), target, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, _, _, err := holdFolder(dir, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+
+	// Held: the program's token is granted the copy's rights.
+	e, inUse, err := tryLink(h, tok, "held")
+	if e == nil || inUse || err != nil || !e.link || e.rights != EntryLinkRights {
+		t.Fatalf("a link: %+v, %v, %v; want held as a link", e, inUse, err)
+	}
+	windows.CloseHandle(e.h)
+
+	// Denied to the program alone: a token restricted to the anonymous
+	// SID, which the link's list does not name. The launcher's own open
+	// of the same link succeeds.
+	program := restrictedTo(t, tok, "S-1-5-7")
+	lh, err := relativeOpen(h, "held", LinkHoldRights, folderHoldShare, 0)
+	if err != nil {
+		t.Fatalf("the launcher's open: %v", err)
+	}
+	windows.CloseHandle(lh)
+	if e, inUse, err := tryLink(h, program, "held"); e != nil || inUse || err != nil {
+		t.Errorf("a link the program's token is not granted: %v, %v, %v; want passed over", e, inUse, err)
+	}
+	if e, none, err := holdLink(h, program, listing{linkDirs: []string{"held"}}); e != nil || none != NoEntryDenied || err != nil {
+		t.Errorf("holdLink, the program not granted: %v, %q, %v; want %q", e, none, err, NoEntryDenied)
+	}
+
+	// Changed after the listing.
+	if err := deleteMSReparse(filepath.Join(dir, "ordinary"), windows.IO_REPARSE_TAG_MOUNT_POINT); err != nil {
+		t.Fatal(err)
+	}
+	if err := deleteMSReparse(filepath.Join(dir, "unmeasured"), windows.IO_REPARSE_TAG_MOUNT_POINT); err != nil {
+		t.Fatal(err)
+	}
+	if err := setGUIDReparse(filepath.Join(dir, "unmeasured"), 0x00001234); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"ordinary", "unmeasured", "gone"} {
+		if e, inUse, err := tryLink(h, tok, n); e != nil || inUse || err != nil {
+			t.Errorf("%s since the listing: %v, %v, %v; want passed over", n, e, inUse, err)
+		}
+	}
+	if e, none, err := holdLink(h, tok, listing{linkDirs: []string{"ordinary", "unmeasured", "gone"}}); e != nil || none != NoEntryDenied || err != nil {
+		t.Errorf("holdLink, every name changed: %v, %q, %v; want %q", e, none, err, NoEntryDenied)
+	}
+
+	// Busy: opened by another without sharing.
+	other := openForDelete(t, filepath.Join(dir, "busy"))
+	defer windows.CloseHandle(other)
+	if e, inUse, err := tryLink(h, tok, "busy"); e != nil || !inUse || err != nil {
+		t.Errorf("a busy link: %v, %v, %v; want busy", e, inUse, err)
+	}
+	if e, none, err := holdLink(h, tok, listing{linkDirs: []string{"busy", "gone"}}); e != nil || none != NoEntryBusy || err != nil {
+		t.Errorf("holdLink, busy and gone: %v, %q, %v; want %q", e, none, err, NoEntryBusy)
+	}
 }

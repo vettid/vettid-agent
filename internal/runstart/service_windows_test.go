@@ -445,8 +445,8 @@ type outcome struct {
 	StartMs int64 `json:"start_ms,omitempty"`
 	EndMs   int64 `json:"end_ms,omitempty"`
 	// EntryKind and EntryID are the final report's (link scenarios), and
-	// EntryFinal the held entry's final path as the service read it at
-	// check (1).
+	// EntryFinal the held entry's final path at check (1): the report's
+	// folder and the name the service read through its own duplicate.
 	EntryKind  string `json:"entry_kind,omitempty"`
 	EntryID    string `json:"entry_id,omitempty"`
 	EntryFinal string `json:"entry_final,omitempty"`

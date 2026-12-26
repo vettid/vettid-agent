@@ -268,7 +268,7 @@ jobs:
                    TestSameList TestEnvBlock TestFrameCap TestValidSID TestHoldImage TestKnownSteps TestFinalReportFailure \
                    TestHoldFolder "TestHoldFolder/listable_true,_duplicate_0x1000a0" "TestHoldFolder/listable_false,_duplicate_0x1000a0" "TestHoldFolder/listable_true,_duplicate_0x100000" TestCwdRightsRefused \
                    TestCwdHeldByProgram TestCwdHandleFailure TestCwdJunctionBeforeCheck TestCwdJunctionAfterCheck TestCwdNoHandle \
-                   TestCwdChangedAtOnce TestCwdProgramExited TestCwdWow64 TestCwdSharedMemberFolder TestHoldEntry TestCwdEntryHeld "TestHoldEntry/not_listable" "TestHoldEntry/empty" "TestHoldEntry/a_file_and_a_subfolder" "TestHoldEntry/files_only" "TestHoldEntry/a_subfolder_passed_over" "TestCwdEntryHeld/a_subfolder_and_a_file" "TestCwdEntryHeld/a_file_only" "TestHoldEntry/a_subfolder_open_for_delete,_then_another" "TestHoldEntry/a_file_open_for_delete,_then_another" "TestHoldEntry/only_an_entry_open_for_delete" "TestHoldEntry/every_entry_open_for_delete_or_delete_pending" "TestHoldEntry/busy_entries_and_a_free_one" "TestHoldEntry/busy_entries_and_a_denied_one" "TestHoldEntry/busy,_denied_and_a_free_one" "TestHoldEntry/every_entry_denied" "TestHoldEntry/denied_entries_and_a_junction" "TestHoldEntry/busy_entries_and_a_junction" TestCwdEntriesBusy TestCwdEntriesDenied "TestCwdEntriesDenied/all_denied" "TestCwdEntriesDenied/busy_and_denied" "TestCwdEntriesDenied/only_junctions,_denied" TestHoldLinkRules TestCwdLinkCheck "TestCwdLinkCheck/unchanged" "TestCwdLinkCheck/retargeted" "TestCwdLinkCheck/its_reparse_point_removed" "TestCwdLinkCheck/of_an_unmeasured_class" "TestCwdLinkCheck/not_on_NTFS" "TestCwdLinkCheck/the_file_system_unread" "TestHoldEntry/only_junctions,_all_denied" "TestHoldEntry/only_a_link_of_an_unmeasured_class" "TestCwdEntryHeld/busy_entries_and_a_free_file" TestCwdVolumeRoot TestCwdEntryFaults "TestCwdEntryFaults/cwd-list-fail" "TestCwdEntryFaults/list-not-found" "TestCwdEntryFaults/entry-access-fail" TestHoldEntryAccessCheck TestTryEntryReparse TestHoldEntryAllBusyAtCap TestHoldEntryLinksFirst TestMemberText "TestCwdDeadlineAsThisUser/finished_in_time,_handed_over_late" TestBecameLinkOtherTag TestCwdJobEndFails TestCwdReasonListability "TestCwdDeadlineAsThisUser/an_exit_finished_late" "TestHoldEntry/only_a_file_with_a_delete_pending" "TestHoldEntry/a_run_of_busy_entries,_then_a_free_one" "TestHoldEntry/a_junction_passed_over" "TestHoldEntry/only_a_junction" "TestHoldEntry/.git_before_the_others" "TestHoldEntry/a_rebuilt_folder_after_the_others" "TestHoldEntry/a_rebuilt_folder_before_a_file" TestEntryOrder TestRedirects TestHoldEntryListing TestCwdEmptyFolderLinks TestCwdDeadlineAsThisUser "TestCwdDeadlineAsThisUser/finished_late_true" "TestCwdDeadlineAsThisUser/finished_late_false" TestCwdEntryHardLink "TestCwdEntryHardLink/outside_name_first_true" "TestCwdEntryHardLink/outside_name_first_false" \
+                   TestCwdChangedAtOnce TestCwdProgramExited TestCwdWow64 TestCwdSharedMemberFolder TestHoldEntry TestCwdEntryHeld "TestHoldEntry/not_listable" "TestHoldEntry/empty" "TestHoldEntry/a_file_and_a_subfolder" "TestHoldEntry/files_only" "TestHoldEntry/a_subfolder_passed_over" "TestCwdEntryHeld/a_subfolder_and_a_file" "TestCwdEntryHeld/a_file_only" "TestHoldEntry/a_subfolder_open_for_delete,_then_another" "TestHoldEntry/a_file_open_for_delete,_then_another" "TestHoldEntry/only_an_entry_open_for_delete" "TestHoldEntry/every_entry_open_for_delete_or_delete_pending" "TestHoldEntry/busy_entries_and_a_free_one" "TestHoldEntry/busy_entries_and_a_denied_one" "TestHoldEntry/busy,_denied_and_a_free_one" "TestHoldEntry/every_entry_denied" "TestHoldEntry/denied_entries_and_a_junction" "TestHoldEntry/busy_entries_and_a_junction" TestCwdEntriesBusy TestCwdEntriesDenied "TestCwdEntriesDenied/all_denied" "TestCwdEntriesDenied/busy_and_denied" "TestCwdEntriesDenied/only_junctions,_denied" TestHoldLinkRules TestCwdLinkCheck "TestCwdLinkCheck/unchanged" "TestCwdLinkCheck/retargeted" "TestCwdLinkCheck/its_reparse_point_removed" "TestCwdLinkCheck/of_an_unmeasured_class" "TestCwdLinkCheck/not_on_NTFS" "TestCwdLinkCheck/the_file_system_unread" "TestCwdLinkCheck/a_wider_copy" TestTryLink "TestHoldEntry/only_junctions:_.git,_then_folders,_then_rebuilt_ones" "TestHoldEntry/only_junctions,_the_first_busy" "TestHoldEntry/only_junctions,_all_busy" "TestHoldEntry/only_junctions,_all_denied" "TestHoldEntry/only_a_link_of_an_unmeasured_class" "TestCwdEntryHeld/busy_entries_and_a_free_file" TestCwdVolumeRoot TestCwdEntryFaults "TestCwdEntryFaults/cwd-list-fail" "TestCwdEntryFaults/list-not-found" "TestCwdEntryFaults/entry-access-fail" TestHoldEntryAccessCheck TestTryEntryReparse TestHoldEntryAllBusyAtCap TestHoldEntryLinksFirst TestMemberText "TestCwdDeadlineAsThisUser/finished_in_time,_handed_over_late" TestBecameLinkOtherTag TestCwdJobEndFails TestCwdReasonListability "TestCwdDeadlineAsThisUser/an_exit_finished_late" "TestHoldEntry/only_a_file_with_a_delete_pending" "TestHoldEntry/a_run_of_busy_entries,_then_a_free_one" "TestHoldEntry/a_junction_passed_over" "TestHoldEntry/only_a_junction" "TestHoldEntry/.git_before_the_others" "TestHoldEntry/a_rebuilt_folder_after_the_others" "TestHoldEntry/a_rebuilt_folder_before_a_file" TestEntryOrder TestRedirects TestHoldEntryListing TestCwdEmptyFolderLinks TestCwdDeadlineAsThisUser "TestCwdDeadlineAsThisUser/finished_late_true" "TestCwdDeadlineAsThisUser/finished_late_false" TestCwdEntryHardLink "TestCwdEntryHardLink/outside_name_first_true" "TestCwdEntryHardLink/outside_name_first_false" \
                    TestCwdHookAsThisUser "TestCwdHookAsThisUser/changes_its_folder" "TestCwdHookAsThisUser/exits" TestFolderOfHandle TestValidFileID TestCwdChecksAsThisUser \
                    "TestCwdChecksAsThisUser/native_junction_none" "TestCwdChecksAsThisUser/native_junction_before_the_check" "TestCwdChecksAsThisUser/native_junction_after_the_check" \
                    "TestCwdChecksAsThisUser/386_junction_none" "TestCwdChecksAsThisUser/386_junction_before_the_check" "TestCwdChecksAsThisUser/386_junction_after_the_check" \
@@ -550,6 +550,46 @@ jobs:
           set -o pipefail
           go test -count=1 -v -timeout 60m -run "^TestLinkHoldInService$" ./internal/runstart | tee "$RUNNER_TEMP/linkhold.txt"
           grep -q -- "--- PASS: TestLinkHoldInService " "$RUNNER_TEMP/linkhold.txt" || { echo "::error::TestLinkHoldInService did not pass"; exit 1; }
+      # What the held-link step leaves if it crashes or times out before its
+      # own cleanup: its services (vettid-lh-*) stopped and deleted, its
+      # throwaway accounts (the member vtrs*, the runners vtdr-*) removed,
+      # and its folders (ProgramData\vettid-lh-*) removed without going
+      # into any reparse point: a mount point of the system volume is
+      # unmounted first, every other link removed as itself.
+      - name: a held link in a service, cleanup
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-Service -Name 'vettid-lh-*' -ErrorAction SilentlyContinue | ForEach-Object {
+            Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue
+            sc.exe delete $_.Name | Out-Null
+          }
+          Get-LocalUser | Where-Object { $_.Name -like 'vtrs*' -or $_.Name -like 'vtdr-*' } | ForEach-Object {
+            Remove-LocalUser -Name $_.Name -ErrorAction SilentlyContinue
+          }
+          function Remove-Tree([string]$p) {
+            $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+            if (-not $item) { return }
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+              if ($item.PSIsContainer) {
+                mountvol.exe "$p\" /D 2>$null | Out-Null
+                [IO.Directory]::Delete($p, $false)
+              } else {
+                [IO.File]::Delete($p)
+              }
+              return
+            }
+            if ($item.PSIsContainer) {
+              foreach ($c in [IO.Directory]::GetFileSystemEntries($p)) { Remove-Tree $c }
+              [IO.Directory]::Delete($p, $false)
+            } else {
+              [IO.File]::Delete($p)
+            }
+          }
+          Get-ChildItem -LiteralPath $env:ProgramData -Directory -Filter 'vettid-lh-*' -Force | ForEach-Object {
+            Write-Host "removing $($_.FullName)"
+            Remove-Tree $_.FullName
+          }
       # The run folders (AGENT-PLAN A3.10c): their lists read back, the
       # grants as a real logon of a throwaway runner sees them, and the
       # removal over links, a held file and a private folder.
