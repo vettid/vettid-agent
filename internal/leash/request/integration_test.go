@@ -146,6 +146,18 @@ func TestOverVault(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- conn.Run(ctx) }()
+	// Stopped before TempDir's cleanup when a step fails too, so that the
+	// state folder's lock is not held then.
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			reqc.Close()
+			cancel()
+			<-done
+			s.Close()
+		})
+	}
+	t.Cleanup(stop)
 	if _, err := v.SendEvent("device.session.granted", []byte(`{"session_id":"s1","expires_at":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +192,14 @@ func TestOverVault(t *testing.T) {
 
 	// Unanswered first copy, with nothing else from the vault: the call
 	// answers vault_unreachable with the request in flight, which is sent
-	// again under the same id and still collected.
+	// again under the same id and still collected. Silence is judged
+	// from the call's start, and contact at that instant counts as
+	// contact: the clock (coarse on Windows) must first have moved past
+	// the last message received, the answer above, or the call is judged
+	// slow and answers pending.
+	for last := conn.LastContact(); !time.Now().After(last); {
+		time.Sleep(time.Millisecond)
+	}
 	mu.Lock()
 	mode = "silent"
 	mu.Unlock()
@@ -213,10 +232,7 @@ func TestOverVault(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait("the mailbox to drain", func() bool { return v.Pending() == 0 })
-	reqc.Close()
-	cancel()
-	<-done
-	s.Close()
+	stop()
 	s, _ = state.Open(dir)
 	defer s.Close()
 	raw, err = s.Load(resolve)
