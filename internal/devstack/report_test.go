@@ -4,6 +4,7 @@ package devstack
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -168,6 +169,17 @@ func safeArg(a any) (out any) {
 		if numberHolds(strconv.FormatUint(rv.Uint(), 10)) {
 			return maskedNumber{}
 		}
+	case reflect.Float32, reflect.Float64:
+		if _, ok := safeFloat(rv.Float()).(maskedNumber); ok {
+			return maskedNumber{}
+		}
+	case reflect.Complex64, reflect.Complex128:
+		c := rv.Complex()
+		for _, f := range []float64{real(c), imag(c)} {
+			if _, ok := safeFloat(f).(maskedNumber); ok {
+				return maskedNumber{}
+			}
+		}
 	}
 	return a
 }
@@ -227,7 +239,7 @@ func leaves(v reflect.Value, depth int) (any, error) {
 	case reflect.Bool:
 		return v.Bool(), nil
 	case reflect.String:
-		return maskOut(v.String()), nil
+		return maskText(v.String()), nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return maskNumber(strconv.FormatInt(v.Int(), 10)), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
@@ -388,10 +400,27 @@ func safeJSON(b []byte, orig any) string {
 	return strings.TrimSuffix(buf.String(), "\n")
 }
 
+// maskText is s masked, or the mark if s is base64 (in any of its four
+// alphabets) whose bytes hold a fixture value at any offset: the mask
+// over s finds the value's own base64 only where it starts on a
+// three-byte boundary.
+func maskText(s string) string {
+	out := maskOut(s)
+	if out != s || len(s) < 4 {
+		return out
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && holdsForm(b, fixtureForms) {
+			return redact.Mark
+		}
+	}
+	return out
+}
+
 func maskLeaves(v any) any {
 	switch v := v.(type) {
 	case string:
-		return maskOut(v)
+		return maskText(v)
 	case json.Number:
 		return maskNumber(string(v))
 	case []any:
@@ -544,6 +573,9 @@ func TestReportMasksNested(t *testing.T) {
 		{"an integer", pin},
 		{"an integer in a struct", struct{ PIN int64 }{pin}},
 		{"an unsigned integer", uint32(pin)},
+		{"a named float", namedFloat(pin)},
+		{"a complex number", complex(float64(pin), 0)},
+		{"a marshaler's bytes after one byte", selfMarshaled(append([]byte("x"), pw...))},
 	}
 	for _, c := range cases {
 		bad := []string{testPassword, testPIN, strconv.FormatInt(pin, 16), strconv.FormatInt(pin, 8),
@@ -582,6 +614,15 @@ func TestReportMasksNested(t *testing.T) {
 	}{[]byte("hi"), []int{1, 2}}, 255); s[0] != `{"B":"aGk=","N":[1,2]} ff` {
 		t.Errorf("a value with no fixture: %q", s[0])
 	}
+}
+
+type namedFloat float64
+
+// selfMarshaled marshals itself as {"K":<its bytes in base64>}.
+type selfMarshaled []byte
+
+func (s selfMarshaled) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct{ K []byte }{s})
 }
 
 // stringsIn is every string in a decoded JSON value that is not a key.
@@ -679,6 +720,12 @@ func TestPrintsGuardReadsAll(t *testing.T) {
 	if len(found) != len(want) {
 		t.Errorf("prints found in %v, want only %v", slices.Sorted(maps.Keys(found)), want)
 	}
+	// The Windows file's system calls, whatever system runs the test.
+	for _, what := range []string{"syscall.GetStdHandle", "a system call by its procedure (method syscall's Call)"} {
+		if !slices.ContainsFunc(uses, func(u string) bool { return strings.HasPrefix(u, "guard_windows.go:") && strings.Contains(u, what) }) {
+			t.Errorf("guard_windows.go: %s not found in %v", what, uses)
+		}
+	}
 }
 
 // guardPackage type-checks the package in dir (with the devstack tag) as
@@ -775,6 +822,14 @@ type writerTo interface{ Output() *bytes.Buffer }
 
 type named interface{ Name() string }
 
+type runner interface{ Run(string, func(*testing.T)) bool }
+
+type wrapP struct{ printer }
+
+func viaRun[P interface{ Run(string, func(*testing.T)) bool }](p P, n string) {
+	p.Run(n, nil)                // want
+}
+
 func viaParam[P interface{ Errorf(string, ...any) }](p P) {
 	p.Errorf("x")                // want
 }
@@ -793,7 +848,21 @@ func refused(t *testing.T, tb testing.TB, v any, name string, p printer) {
 	_ = f2
 	const dir = "/dev/"
 	_, _ = os.Create(dir + "stdout") // want
+	_, _ = os.Create("conout$")  // want
+	_, _ = os.Create("CON")      // want
+	_, _ = os.Create("/proc/thread-self/fd/2") // want
+	var rn runner = t
+	rn.Run(name, nil)            // want
+	g2 := rn.Run                 // want
+	_ = g2
+	wrapP{p}.Logf("x")           // want
+	t.Run("13572468", nil)       // want
+	_ = syscall.Syscall6         // want
 	_ = Second
+	if v == nil {
+		panic(13572468)          // want
+	}
+	panic("development password") // want
 	tb.Logf("x")                 // want
 	f := t.Logf                  // want
 	_ = f
@@ -825,6 +894,9 @@ func allowed(t *testing.T, m *testing.M) {
 	var n named
 	_ = n.Name()
 	_ = "/dev/null"
+	_ = "console"
+	var rn runner = t
+	rn.Run("a constant name", nil)
 	var l *slog.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	_ = l
 }
@@ -914,7 +986,18 @@ func printsOutside(fset *token.FileSet, files []*ast.File, info *types.Info, ski
 		p := fset.Position(n.Pos())
 		out = append(out, printUse{fmt.Sprintf("%s:%d", filepath.Base(p.Filename), p.Line), p.Line, what})
 	}
-	constant := func(e ast.Expr) bool { return info.Types[e].Value != nil }
+	// constant is a constant that holds no fixture value: a constant
+	// test name or panic value is printed as it is.
+	constant := func(e ast.Expr) bool {
+		v := info.Types[e].Value
+		switch {
+		case v == nil:
+			return false
+		case v.Kind() == constantpkg.String:
+			return !holdsForm([]byte(constantpkg.StringVal(v)), fixtureForms)
+		}
+		return !numberHolds(v.ExactString())
+	}
 	pkgFunc := func(e ast.Expr) (string, string) {
 		var id *ast.Ident
 		switch e := ast.Unparen(e).(type) {
@@ -942,13 +1025,16 @@ func printsOutside(fset *token.FileSet, files []*ast.File, info *types.Info, ski
 		}
 		return obj.Pkg().Path(), obj.Name()
 	}
-	// runCalls are the uses of testing's Run allowed: called, with a
-	// constant name. discards are slog's text and JSON handlers made to
+	// runCalls are the uses of Run allowed (testing's, or one of a local
+	// interface or a type parameter): called, with a constant name. discards are slog's text and JSON handlers made to
 	// write to io.Discard, the one use of log/slog allowed (with slog.New
 	// and its type names): a logger the code under test needs.
 	runCalls := map[*ast.SelectorExpr]bool{}
 	discards := map[*ast.SelectorExpr]bool{}
-	streams := []string{"/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/", "/proc/self/fd/", "CONOUT$", "CONERR$"}
+	// streams are matched in any case (Windows' device names have none);
+	// "CON" names the console only as the whole constant.
+	streams := []string{"/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/",
+		"conout$", "conerr$", `\\.\con`}
 	for _, f := range files {
 		if filepath.Base(fset.Position(f.Pos()).Filename) == skip {
 			continue
@@ -961,7 +1047,7 @@ func printsOutside(fset *token.FileSet, files []*ast.File, info *types.Info, ski
 		ast.Inspect(f, func(n ast.Node) bool {
 			if c, ok := n.(*ast.CallExpr); ok {
 				if s, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok && len(c.Args) == 2 && constant(c.Args[0]) {
-					if pkg, name := pkgFunc(s); pkg == "method testing" && name == "Run" {
+					if pkg, name := pkgFunc(s); strings.HasPrefix(pkg, "method ") && name == "Run" {
 						runCalls[s] = true
 					}
 				}
@@ -977,7 +1063,10 @@ func printsOutside(fset *token.FileSet, files []*ast.File, info *types.Info, ski
 				// Each constant expression is checked whole, so one built
 				// from parts ("/dev/" + "stderr") is found too.
 				if v := info.Types[e].Value; v != nil && v.Kind() == constantpkg.String {
-					str := constantpkg.StringVal(v)
+					str := strings.ToLower(constantpkg.StringVal(v))
+					if str == "con" {
+						add(e, "a constant naming con")
+					}
 					for _, w := range streams {
 						if strings.Contains(str, w) {
 							add(e, "a constant naming "+w)
@@ -993,12 +1082,17 @@ func printsOutside(fset *token.FileSet, files []*ast.File, info *types.Info, ski
 					add(n, "testing's "+name)
 				case pkg == "method testing" && name == "Run" && !runCalls[n] && testingRunner(info, n):
 					add(n, "testing's Run, not called with a constant name")
+				case strings.HasPrefix(pkg, "method ") && name == "Run" && !runCalls[n] && onInterface(info, n):
+					add(n, "Run of an interface or a type parameter, not called with a constant name")
 				case pkg == "log/slog" && (name == "New" || discards[n] || isTypeName(info, n)):
 				case pkg == "log" || pkg == "log/slog" || pkg == "method log" || pkg == "method log/slog":
 					add(n, pkg+"."+name)
 				case (pkg == "syscall" || pkg == "golang.org/x/sys/unix" || pkg == "golang.org/x/sys/windows") &&
-					(strings.HasPrefix(name, "Write") || strings.HasPrefix(name, "Pwrite") || name == "Syscall" || name == "RawSyscall"):
+					(strings.HasPrefix(name, "Write") || strings.HasPrefix(name, "Pwrite") || strings.HasPrefix(name, "Syscall") ||
+						strings.HasPrefix(name, "RawSyscall") || name == "GetStdHandle"):
 					add(n, pkg+"."+name)
+				case (pkg == "method syscall" || pkg == "method golang.org/x/sys/windows") && name == "Call":
+					add(n, "a system call by its procedure ("+pkg+"'s Call)")
 				case strings.HasPrefix(pkg, "method ") && localPrint(info, n):
 					add(n, "the print method "+name+" of an interface or a type parameter")
 				case pkg == "os" && (name == "Stdout" || name == "Stderr" || name == "NewFile"):
@@ -1051,10 +1145,10 @@ func testingRunner(info *types.Info, n *ast.SelectorExpr) bool {
 	return true
 }
 
-// localPrint says whether n selects, on an interface or a type
-// parameter, a method that prints as testing's do: a variadic one
-// ending in ...any, Output or Attr.
-func localPrint(info *types.Info, n *ast.SelectorExpr) bool {
+// onInterface says whether n selects a method of an interface or a type
+// parameter: by the value's type, or by the method's own receiver (a
+// struct embedding an interface promotes the interface's method).
+func onInterface(info *types.Info, n *ast.SelectorExpr) bool {
 	sel := info.Selections[n]
 	if sel == nil {
 		return false
@@ -1063,12 +1157,26 @@ func localPrint(info *types.Info, n *ast.SelectorExpr) bool {
 	if p, ok := recv.(*types.Pointer); ok {
 		recv = p.Elem()
 	}
-	switch recv.(type) {
-	case *types.TypeParam:
-	default:
-		if !types.IsInterface(recv) {
-			return false
+	if _, ok := recv.(*types.TypeParam); ok || types.IsInterface(recv) {
+		return true
+	}
+	if f, ok := sel.Obj().(*types.Func); ok {
+		if r := f.Type().(*types.Signature).Recv(); r != nil {
+			if _, ok := r.Type().(*types.TypeParam); ok || types.IsInterface(r.Type()) {
+				return true
+			}
 		}
+	}
+	return false
+}
+
+// localPrint says whether n selects, on an interface or a type
+// parameter (onInterface), a method that prints as testing's do: a
+// variadic one ending in ...any, Output or Attr.
+func localPrint(info *types.Info, n *ast.SelectorExpr) bool {
+	sel := info.Selections[n]
+	if sel == nil || !onInterface(info, n) {
+		return false
 	}
 	if name := sel.Obj().Name(); name == "Output" || name == "Attr" {
 		return true
