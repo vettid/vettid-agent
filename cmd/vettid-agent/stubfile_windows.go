@@ -10,13 +10,20 @@ import (
 )
 
 // openBundle opens the push's bundle at path for reading, as the stub's
-// own user (the agent's): an absolute path on a drive, never a network
-// or device path; the file itself, never a link or junction it names
+// own user (the agent's): an absolute path on a fixed local drive (not a
+// mapped network drive), never a network or device path; the file
+// itself, never a link or junction it names
 // (FILE_FLAG_OPEN_REPARSE_POINT); a file on a disk with one name only,
-// checked on the open handle. Others may read it while it is open, none
-// may write it.
+// on a fixed local drive by the path it was opened at (a link or
+// junction in a parent folder may lead elsewhere), checked on the open
+// handle. Others may read it while it is open, none may write it.
 func openBundle(path string) (*os.File, error) {
 	if err := bundlePathForm(path); err != nil {
+		return nil, err
+	}
+	// The drive is checked before the open, so that a mapped network
+	// drive is never reached.
+	if err := fixedDrive(path[:2] + `\`); err != nil {
 		return nil, err
 	}
 	p, err := windows.UTF16PtrFromString(path)
@@ -29,6 +36,10 @@ func openBundle(path string) (*os.File, error) {
 		return nil, errBundleForm("the bundle can't be opened")
 	}
 	if err := checkBundleHandle(h); err != nil {
+		windows.CloseHandle(h)
+		return nil, err
+	}
+	if err := openedOnFixedDrive(h); err != nil {
 		windows.CloseHandle(h)
 		return nil, err
 	}
@@ -72,4 +83,52 @@ func checkBundleHandle(h windows.Handle) error {
 		return errBundleForm("the bundle has more than one name (a hard link); give a file of its own")
 	}
 	return nil
+}
+
+// driveType is windows.GetDriveType; replaced by tests.
+var driveType = windows.GetDriveType
+
+// fixedDrive refuses a drive root ("C:\") that is not a fixed local
+// disk: a mapped network drive, a removable or optical drive, a RAM disk
+// or a drive that isn't there (chosen; not in the spec: as the run
+// folders' drive).
+func fixedDrive(root string) error {
+	p, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return errBundleForm("the bundle's path is not in its form")
+	}
+	if driveType(p) != windows.DRIVE_FIXED {
+		return errBundleForm("the bundle is not on a fixed local drive; give a file on a local disk")
+	}
+	return nil
+}
+
+// fileNameNormalizedDOS is FILE_NAME_NORMALIZED|VOLUME_NAME_DOS (both 0).
+const fileNameNormalizedDOS = 0
+
+// openedOnFixedDrive checks the path the handle was opened at, with
+// every link and junction in its folders followed: on a drive letter of
+// a fixed local disk, not a network share.
+func openedOnFixedDrive(h windows.Handle) error {
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), fileNameNormalizedDOS)
+	if err != nil || n == 0 || int(n) >= len(buf) {
+		return errBundleForm("the bundle's place can't be read")
+	}
+	root, err := bundleFinalPathForm(windows.UTF16ToString(buf[:n]))
+	if err != nil {
+		return err
+	}
+	return fixedDrive(root)
+}
+
+// bundleFinalPathForm answers the drive root ("C:\\") of a path a file
+// was opened at (\\?\C:\...); one on a network share (\\?\UNC\...) or
+// on a volume with no drive letter is refused.
+func bundleFinalPathForm(final string) (string, error) {
+	rest, ok := strings.CutPrefix(final, `\\?\`)
+	if !ok || len(rest) < 3 || rest[1] != ':' || rest[2] != '\\' || !isASCIILetter(rest[0]) {
+		return "", errBundleForm("the bundle is on a network share or another device by a link in its path; give a file on a local disk")
+	}
+	return rest[:3], nil
 }

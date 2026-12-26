@@ -15,11 +15,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -581,9 +584,37 @@ var (
 
 // tidy removes, from g.dir, fetched bundles older than bundleKept and
 // part files not written for partUnused. Only regular files named as
-// the stub names them (<ref>.bundle, <ref>.bundle.part) are touched;
-// what can't be removed (a file another stub is writing) is left.
-func (g *gitStub) tidy(now time.Time) {
+// the stub names them (<ref>.bundle, <ref>.bundle.<tag>.part, and
+// <ref>.bundle.part, an older stub's) are touched; what can't be removed
+// (a file another stub is writing) is left.
+func (g *gitStub) tidy(now time.Time) { g.tidyFiles(now, true) }
+
+// isPartName reports whether name is a part file's, as this stub or an
+// older one names them.
+func isPartName(name string) bool {
+	if ref, ok := strings.CutSuffix(name, ".bundle.part"); ok {
+		return isRef(ref)
+	}
+	rest, ok := strings.CutSuffix(name, ".part")
+	if !ok || len(rest) != 32+len(".bundle.")+2*partTagBytes {
+		return false
+	}
+	tag, ok := strings.CutPrefix(rest[32:], ".bundle.")
+	return ok && isRef(rest[:32]) && isHex(tag)
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// tidyFiles is tidy; with bundles false, only part files go (before a
+// download, so that a bundle the agent has is never removed by it).
+func (g *gitStub) tidyFiles(now time.Time, bundles bool) {
 	if g.dir == "" {
 		return
 	}
@@ -595,9 +626,9 @@ func (g *gitStub) tidy(now time.Time) {
 		name := e.Name()
 		var age time.Duration
 		switch {
-		case strings.HasSuffix(name, ".bundle.part") && isRef(strings.TrimSuffix(name, ".bundle.part")):
+		case isPartName(name):
 			age = partUnused
-		case strings.HasSuffix(name, ".bundle") && isRef(strings.TrimSuffix(name, ".bundle")):
+		case bundles && strings.HasSuffix(name, ".bundle") && isRef(strings.TrimSuffix(name, ".bundle")):
 			age = bundleKept
 		default:
 			continue
@@ -704,8 +735,17 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	if err := os.MkdirAll(g.dir, 0o700); err != nil {
 		return missing("its folder can't be made")
 	}
+	// Part files a stopped download left go once they are old enough
+	// that no download can still be writing them.
+	g.tidyFiles(time.Now(), false)
 	final := filepath.Join(g.dir, ref+".bundle")
-	part := final + ".part"
+	// A part file of its own: one left by a stopped stub, or another
+	// download of the same bundle under way, is never in the way.
+	var tag [partTagBytes]byte
+	if _, err := rand.Read(tag[:]); err != nil {
+		return missing("the file can't be named")
+	}
+	part := final + "." + hex.EncodeToString(tag[:]) + ".part"
 	f, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return missing("the file can't be made")
@@ -724,18 +764,56 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	defer conn.Close()
-	if _, err := filexfer.Fetch(stallConn{conn}, ref, filexfer.MaxBundle, f); err != nil {
+	// The bytes written are the ones Fetch checked against the service's
+	// length and SHA-256: their own sum is the service's.
+	h := sha256.New()
+	n, err := filexfer.Fetch(stallConn{conn}, ref, filexfer.MaxBundle, io.MultiWriter(f, h))
+	if err != nil {
 		return missing(fmt.Sprintf("%v", err))
 	}
 	if err := f.Close(); err != nil {
 		return missing("the file can't be written")
 	}
-	if err := os.Rename(part, final); err != nil {
-		os.Remove(part)
-		ok = true
+	ok = true
+	defer os.Remove(part)
+	// The file is put in place under its final name only if that name is
+	// free: a file already there is never replaced (the agent, or git,
+	// may have it open). One there already is answered only if it is
+	// this bundle, byte for byte.
+	switch err := os.Link(part, final); {
+	case err == nil:
+	case errors.Is(err, fs.ErrExist):
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
+		if !sameBundle(final, n, sum) {
+			return missing("another file has its name")
+		}
+	default:
 		return missing("the file can't be put in place")
 	}
-	ok = true
 	a.Bundle = final
 	return a
+}
+
+// partTagBytes: the random part of a part file's name.
+const partTagBytes = 8
+
+// sameBundle reports whether the file at path is the bundle of length n
+// and SHA-256 sum: read through a handle opened as openBundle opens a
+// push's bundle (the file itself, never a link it names; a regular file
+// with one name, on a local drive).
+func sameBundle(path string, n int64, sum [32]byte) bool {
+	f, err := openBundle(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	m, err := io.Copy(h, io.LimitReader(f, n+1))
+	if err != nil || m != n {
+		return false
+	}
+	var got [32]byte
+	copy(got[:], h.Sum(nil))
+	return got == sum
 }
