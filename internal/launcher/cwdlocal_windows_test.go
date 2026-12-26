@@ -595,9 +595,8 @@ func isReparse(t *testing.T, p string) bool {
 }
 
 // setLinkListByPath sets a protected list on the link p itself, not on
-// what it leads to, with NtSetSecurityObject on the link's own handle:
-// SetSecurityInfo on a folder would also carry inheritance to what is
-// under it, through the link.
+// what it leads to, with NtSetSecurityObject on the link's own handle
+// (SetSecurityInfo, here, was refused with access denied).
 func setLinkListByPath(p, sddl string) error {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
@@ -1376,14 +1375,21 @@ func TestHoldLinkRules(t *testing.T) {
 	if e, none := hold(bound); e == nil || e.id != mustLinkID(t, filepath.Join(bound, "d")) {
 		t.Errorf("the same at a bound of 4: %v, %q; want d held", e, none)
 	}
+	// Links of an unmeasured class do not count toward the bound: two
+	// listed first, at a bound of 1, still leave the junction held.
+	entryLinkLimit = 1
+	if e, none := hold(dir); e == nil || e.id != mustLinkID(t, filepath.Join(dir, "c")) {
+		t.Errorf("unmeasured links, then a junction, at a bound of 1: %v, %q; want the junction held", e, none)
+	}
 }
 
 // TestCwdLinkCheck (any user): the check before the resume for a held
 // link (0.1.8). An unchanged link passes, with kind "link" and the
 // program's copy holding FILE_READ_ATTRIBUTES|SYNCHRONIZE only; retargeted
 // (the same class) it passes; its reparse point removed (an ordinary
-// entry now, the same file id), made a link of an unmeasured class, or on
-// a file system the service reads as other than "NTFS", it is refused.
+// entry now, the same file id) or made a link of an unmeasured class, it
+// is refused as no longer a link of a measured class; on a file system
+// the service reads as other than "NTFS", or cannot read, as not on NTFS.
 func TestCwdLinkCheck(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -1401,21 +1407,22 @@ func TestCwdLinkCheck(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		change func(link string) error
-		fs     string
-		pass   bool
+		fs     string // the file system's name the service reads; "" a failed read
+		refuse string // the refusal's cause, or "" for passed
 	}{
-		{"unchanged", func(string) error { return nil }, "NTFS", true},
+		{"unchanged", func(string) error { return nil }, "NTFS", ""},
 		{"retargeted", func(l string) error {
 			return setJunction(l, other, windows.FILE_WRITE_DATA|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
-		}, "NTFS", true},
-		{"its reparse point removed", func(l string) error { return deleteMSReparse(l, windows.IO_REPARSE_TAG_MOUNT_POINT) }, "NTFS", false},
+		}, "NTFS", ""},
+		{"its reparse point removed", func(l string) error { return deleteMSReparse(l, windows.IO_REPARSE_TAG_MOUNT_POINT) }, "NTFS", "no longer a link of a measured class"},
 		{"of an unmeasured class", func(l string) error {
 			if err := deleteMSReparse(l, windows.IO_REPARSE_TAG_MOUNT_POINT); err != nil {
 				return err
 			}
 			return setGUIDReparse(l, 0x00001234)
-		}, "NTFS", false},
-		{"not on NTFS", func(string) error { return nil }, "ReFS", false},
+		}, "NTFS", "no longer a link of a measured class"},
+		{"not on NTFS", func(string) error { return nil }, "ReFS", "not on NTFS"},
+		{"the file system unread", func(string) error { return nil }, "", "not on NTFS"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := filepath.Join(longTempDir(t), "cwd")
@@ -1451,7 +1458,12 @@ func TestCwdLinkCheck(t *testing.T) {
 				t.Fatal("the entry's id changed with its reparse point removed")
 			}
 			saved := volumeFS
-			volumeFS = func(windows.Handle) (string, error) { return c.fs, nil }
+			volumeFS = func(windows.Handle) (string, error) {
+				if c.fs == "" {
+					return "", errors.New("a test fault")
+				}
+				return c.fs, nil
+			}
 			held, err := CwdBeforeResume(proc, rep)
 			volumeFS = saved
 			if held != nil {
@@ -1460,8 +1472,8 @@ func TestCwdLinkCheck(t *testing.T) {
 				}
 				_ = held.Close()
 			}
-			if (err == nil) != c.pass {
-				t.Errorf("CwdBeforeResume: %v; want passed %v", err, c.pass)
+			if c.refuse == "" && err != nil || c.refuse != "" && (err == nil || !strings.Contains(err.Error(), c.refuse)) {
+				t.Errorf("CwdBeforeResume: %v; want refused for %q (\"\" passed)", err, c.refuse)
 			}
 		})
 	}

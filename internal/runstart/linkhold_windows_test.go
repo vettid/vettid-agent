@@ -69,10 +69,11 @@ const (
 	// linkEntryFile, in the run's tmp folder, is the program's copy of the
 	// link: its handle's value and the link's id, from the final report.
 	linkEntryFile = "entry.txt"
-	// linkRuns is N for the runs the actors try to change the link in;
-	// linkChangeRuns for each change of kind at check (1).
+	// linkRuns is N for the runs the actors try to change the link in,
+	// and linkChangeRuns for each change of kind at check (1): 30, as
+	// "Still to show" says for each class.
 	linkRuns       = 30
-	linkChangeRuns = 5
+	linkChangeRuns = 30
 	// linkLimit is the time limit of a run the actors act in.
 	linkLimit = 4 * time.Minute
 	// linkName is the link's name in the working folder.
@@ -479,6 +480,14 @@ func checkLinkRun(t *testing.T, r *linkRun, o outcome) {
 		if strings.HasPrefix(op.Relative, "opened:") && !byPath[fmt.Sprintf("%s|%#x", op.Relative, op.Rights)] {
 			t.Errorf("relative to its copy the program opened %s with %#x (name %q, reparse point %v), which it opens by no path", op.Relative, op.Rights, op.Name, op.Reparse)
 		}
+		// As measured (0.1.23): the empty name, as the reparse point,
+		// opens the link itself; a name under it opens nothing.
+		switch {
+		case op.Name == "" && op.Reparse && op.Relative != "opened:"+r.id:
+			t.Errorf("relative to its copy, the empty name as the reparse point with %#x: %s; want the link (%s)", op.Rights, op.Relative, r.id)
+		case op.Name != "" && strings.HasPrefix(op.Relative, "opened:"):
+			t.Errorf("relative to its copy, %q (reparse point %v) with %#x opened %s; want nothing", op.Name, op.Reparse, op.Rights, op.Relative)
+		}
 	}
 	if r.err != "" {
 		t.Fatalf("the rows: %s", r.err)
@@ -529,8 +538,13 @@ func checkLinkChange(t *testing.T, r *linkRun, o outcome) {
 		}
 		return
 	}
-	if o.Step != StepCwdBeforeResume {
-		t.Errorf("refused at %q: %s; want %q", o.Step, o.Err, StepCwdBeforeResume)
+	// The refusal's cause, not only its step.
+	cause := "no longer a link of a measured class"
+	if r.sc.Link == "ordinary" {
+		cause = "is a reparse point or not of the kind reported"
+	}
+	if o.Step != StepCwdBeforeResume || !strings.Contains(o.Err, cause) {
+		t.Errorf("refused at %q: %s; want %q for %q", o.Step, o.Err, StepCwdBeforeResume, cause)
 	}
 }
 
