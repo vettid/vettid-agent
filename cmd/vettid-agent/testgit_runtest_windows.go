@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/filexfer"
 	"github.com/vettid/vettid-agent/internal/gittransfer"
@@ -78,6 +80,14 @@ func (l *commandLog) starter(s gittransfer.Starter) gittransfer.Starter {
 		if err != nil {
 			l.add(fmt.Sprintf("%s: not started: %v", verb, err))
 			return nil, err
+		}
+		// The folders' descriptors while this command's grant is on
+		// (read before its run can end and the grant be taken back).
+		if c.Dir != "" {
+			work := filepath.Dir(filepath.Dir(c.Dir))
+			for _, d := range []string{work, filepath.Join(work, "git"), c.Dir, filepath.Join(work, "tmp")} {
+				l.add(fmt.Sprintf("%s: %s: %s", verb, d, describeFolder(d)))
+			}
 		}
 		return &loggedProc{Process: p, done: func(werr error) {
 			l.add(fmt.Sprintf("%s: in %s: wait %v: stderr %q", verb, c.Dir, werr, tail.String()))
@@ -213,4 +223,15 @@ func runTestGit(ctx context.Context, h *serviceHost, req channel.TestGitRequest)
 		}
 	}
 	return a
+}
+
+// describeFolder is path's owner, group, list and label as SDDL, or why
+// they could not be read.
+func describeFolder(path string) string {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION)
+	if err != nil {
+		return "not read: " + err.Error()
+	}
+	return sd.String()
 }
