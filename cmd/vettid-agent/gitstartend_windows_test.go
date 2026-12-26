@@ -12,6 +12,8 @@ import (
 	"github.com/vettid/vettid-agent/internal/gittransfer"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
+
+	"golang.org/x/sys/windows"
 )
 
 // A git command's start that doesn't end cleanly never frees its slot
@@ -121,5 +123,46 @@ func TestGitSetupStopsWithTheService(t *testing.T) {
 	_, err := g.Start(gitCtx(t), c) // its own context never ends
 	if !errors.Is(err, runstart.ErrStoppedBeforeResume) {
 		t.Fatalf("Start: %v; want stopped by the service's end", err)
+	}
+}
+
+// A panic while the command's spec is made (under the service's read
+// lock, before the starter) releases that lock, and costs no slot: no
+// start was tried, so Close frees it.
+func TestGitSpecPanicReleasesTheLock(t *testing.T) {
+	f := newRunFixture(t)
+	useGitStandIn(t)
+	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatal("reserveGit")
+	}
+	// runSpec's look-up of the runner account panics: after the arming,
+	// under the service's read lock.
+	origSID := localSID
+	t.Cleanup(func() { localSID = origSID })
+	inLookup := false
+	localSID = func(string, int) (*windows.SID, bool, error) {
+		inLookup = true
+		panic("a test panic while the spec is made")
+	}
+	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "init", "-q"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+	panicked := func() (p any) {
+		defer func() { p = recover() }()
+		g.Start(gitCtx(t), c)
+		return nil
+	}()
+	localSID = origSID
+	if panicked == nil || !inLookup {
+		t.Fatalf("no panic in the spec's making (%v)", panicked)
+	}
+	if !f.ss.mu.TryLock() {
+		t.Fatal("the service's lock is still held after the panic")
+	}
+	f.ss.mu.Unlock()
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if st := f.ss.slots.Status()[g.rr.lease.Slot()-1]; st.State != runslots.Free {
+		t.Fatalf("after Close: %v (%s); want free", st.State, st.Reason)
 	}
 }

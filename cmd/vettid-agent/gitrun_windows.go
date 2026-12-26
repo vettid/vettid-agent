@@ -202,27 +202,22 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 		return nil, errors.New(why)
 	}
 
-	ss.mu.RLock()
-	if err := lease.Arm(); err != nil {
-		ss.mu.RUnlock()
-		if errors.Is(err, runslots.ErrHeldForShare) {
-			err = errors.Join(errShareInProgress, err)
-		}
-		return nil, err
-	}
-	// From here a job of this command may exist until its end is
-	// confirmed (endOne): Close frees nothing before.
-	g.mu.Lock()
-	g.inFlight, g.pendingErr = true, nil
-	g.mu.Unlock()
+	// The arming and the spec under the service's read lock, released
+	// however they end (a panic there would otherwise keep stopRuns
+	// waiting for good).
 	marked := false
-	spec, slotBad, err := ss.runSpec(lease, g.rr.launcher, g.rr.prog.Path, c.Args[1:], g.rr.vol, g.rr.idx, g.rr.gen, &marked)
-	ss.mu.RUnlock()
+	spec, slotBad, err := func() (runstart.Spec, bool, error) {
+		ss.mu.RLock()
+		defer ss.mu.RUnlock()
+		if err := lease.Arm(); err != nil {
+			if errors.Is(err, runslots.ErrHeldForShare) {
+				err = errors.Join(errShareInProgress, err)
+			}
+			return runstart.Spec{}, false, err
+		}
+		return ss.runSpec(lease, g.rr.launcher, g.rr.prog.Path, c.Args[1:], g.rr.vol, g.rr.idx, g.rr.gen, &marked)
+	}()
 	if err != nil {
-		// No start was tried: nothing of it can exist.
-		g.mu.Lock()
-		g.inFlight = false
-		g.mu.Unlock()
 		if slotBad {
 			g.mu.Lock()
 			g.unusable = errors.Join(g.unusable, err)
@@ -260,6 +255,12 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	}
 	out := &gitOutput{}
 	spec.Output = func(stdout, stderr *os.File) { out.start(stdout, stderr, c.Stdout, c.Stderr) }
+	// From here a job of this command may exist until its end is
+	// confirmed (endOne): Close frees nothing before. Set right before
+	// the starter, so a panic before it costs no slot.
+	g.mu.Lock()
+	g.inFlight, g.pendingErr = true, nil
+	g.mu.Unlock()
 	r, err := startProgram(spec)
 	if err == nil {
 		// Marked at once: from here the lease's Done ends r even if
