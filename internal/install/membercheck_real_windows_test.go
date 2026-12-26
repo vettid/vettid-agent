@@ -15,8 +15,12 @@ import (
 // (CI builds it).
 const serviceBinaryEnv = "VETTID_AGENT_TEST_SERVICE_BINARY"
 
+// holdArgs makes the check wait a minute before checking (the runtest
+// build's --test-hold).
+const holdArgs = " --test-hold 1m"
+
 // makeLeftover creates the check service as an interrupted install would
-// leave it, started if start is set.
+// leave it, started (and held, so still running) if start is set.
 func makeLeftover(t *testing.T, bin, sid string, start bool) {
 	t.Helper()
 	m, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT|windows.SC_MANAGER_CREATE_SERVICE)
@@ -27,7 +31,7 @@ func makeLeftover(t *testing.T, bin, sid string, start bool) {
 	u := func(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
 	h, err := windows.CreateService(m, u(MemberCheckService), u("left"), windows.SERVICE_ALL_ACCESS,
 		windows.SERVICE_WIN32_OWN_PROCESS, windows.SERVICE_DEMAND_START, windows.SERVICE_ERROR_NORMAL,
-		u(`"`+bin+`" member-check --sid `+sid), nil, nil, nil, nil, nil)
+		u(`"`+bin+`" member-check --sid `+sid+holdArgs), nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +39,19 @@ func makeLeftover(t *testing.T, bin, sid string, start bool) {
 	if start {
 		if err := windows.StartService(h, 0, nil); err != nil {
 			t.Fatal(err)
+		}
+		for i := 0; ; i++ {
+			st, err := queryStatus(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.CurrentState == windows.SERVICE_RUNNING && st.ProcessId != 0 {
+				break
+			}
+			if i == 50 {
+				t.Fatalf("the leftover did not reach running: state %d", st.CurrentState)
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
 }
@@ -102,12 +119,19 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		checkGone(t)
 	})
 	t.Run("the time limit refuses and ends it", func(t *testing.T) {
-		old := memberCheckTimeout
-		memberCheckTimeout = time.Millisecond
-		_, err := runMemberCheckService(bin, m.SID)
-		memberCheckTimeout = old
-		if err == nil || !strings.Contains(err.Error(), "did not end within") {
-			t.Errorf("%v", err)
+		// Held for a minute, the check is still running at its limit; its
+		// process is ended and the service deleted (it goes only once
+		// its process has).
+		oldT, oldA := memberCheckTimeout, memberCheckTestArgs
+		memberCheckTimeout, memberCheckTestArgs = 3*time.Second, holdArgs
+		start := time.Now()
+		code, err := runMemberCheckService(bin, m.SID)
+		memberCheckTimeout, memberCheckTestArgs = oldT, oldA
+		if err == nil || !strings.Contains(err.Error(), "did not end within 3s") || code != 0 {
+			t.Errorf("code %#x, %v", code, err)
+		}
+		if took := time.Since(start); took < 3*time.Second || took > 30*time.Second {
+			t.Errorf("took %s", took)
 		}
 		checkGone(t)
 	})

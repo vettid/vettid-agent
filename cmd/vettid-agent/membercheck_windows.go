@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -22,6 +23,10 @@ func runMemberCheck(args []string, _, stderr io.Writer) int {
 	fs := flag.NewFlagSet("member-check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	sid := fs.String("sid", "", "the member's `SID`")
+	var hold *time.Duration
+	if memberCheckHoldFlag != nil {
+		hold = memberCheckHoldFlag(fs)
+	}
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: vettid-agent member-check --sid SID (started by install, as a service, only)")
 	}
@@ -44,20 +49,35 @@ func runMemberCheck(args []string, _, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vettid-agent member-check: install starts this as a service; it does nothing on its own.")
 		return 2
 	}
-	if err := svc.Run(installer.MemberCheckService, memberCheckService{sid: *sid}); err != nil {
+	s := memberCheckService{sid: *sid}
+	if hold != nil {
+		s.hold = *hold
+	}
+	if err := svc.Run(installer.MemberCheckService, s); err != nil {
 		return 1
 	}
 	return 0
 }
 
-type memberCheckService struct{ sid string }
+// memberCheckHoldFlag is set only in the runtest build (CI's tests): it
+// adds --test-hold, a wait before the check, so that its time limit and
+// its end part way can be tested.
+var memberCheckHoldFlag func(fs *flag.FlagSet) *time.Duration
+
+type memberCheckService struct {
+	sid  string
+	hold time.Duration
+}
 
 // Execute runs the check and stops with its verdict. A stop asked for
 // before it ends stops it with no verdict.
 func (s memberCheckService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
 	st <- svc.Status{State: svc.StartPending}
 	done := make(chan uint32, 1)
-	go func() { done <- installer.MemberCheckCode(s.sid) }()
+	go func() {
+		time.Sleep(s.hold)
+		done <- installer.MemberCheckCode(s.sid)
+	}()
 	st <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 	for {
 		select {

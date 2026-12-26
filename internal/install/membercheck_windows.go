@@ -30,6 +30,11 @@ const MemberCheckService = "vettid-agent-member-check"
 // service's process is ended. (chosen; not in the spec)
 var memberCheckTimeout = 2 * time.Minute
 
+// memberCheckTestArgs is added to the check service's command line; empty
+// but in tests, which hold the check open with the runtest build's
+// --test-hold to reach the time limit.
+var memberCheckTestArgs string
+
 // The check's verdicts, its service-specific exit codes. "Passed" is a
 // value of its own, never 0, so that a crash, a stop or no answer can't
 // read as a pass. A token that couldn't be built carries Windows' error
@@ -225,7 +230,7 @@ func createCheckService(program, sid string) (windows.Handle, error) {
 	}
 	defer windows.CloseServiceHandle(m)
 	u := func(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
-	cmdline := `"` + program + `" member-check --sid ` + sid
+	cmdline := `"` + program + `" member-check --sid ` + sid + memberCheckTestArgs
 	h, err := windows.CreateService(m, u(MemberCheckService), u("VettID agent connector: member check"),
 		windows.SERVICE_ALL_ACCESS, windows.SERVICE_WIN32_OWN_PROCESS, windows.SERVICE_DEMAND_START,
 		windows.SERVICE_ERROR_NORMAL, u(cmdline), nil, nil, nil, nil, nil) // nil account: LocalSystem
