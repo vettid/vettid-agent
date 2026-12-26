@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,6 +93,67 @@ func TestBundleFinalPath(t *testing.T) {
 	}
 	for _, p := range []string{`\\?\UNC\server\share\b.bundle`, `\\?\Volume{0}\b.bundle`, `C:\b.bundle`, `\\?\C:`, ``} {
 		if _, err := bundleFinalPathForm(p); err == nil {
+			t.Errorf("%q taken", p)
+		}
+	}
+}
+
+// A disk mounted in a folder of a fixed drive is checked by its own
+// volume: the open handle's volume is asked, after its drive letter, and
+// one that is not a fixed disk is refused.
+func TestBundleOnAVolumeInAFolder(t *testing.T) {
+	good := filepath.Join(t.TempDir(), "b.bundle")
+	if err := os.WriteFile(good, []byte("a bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orig := driveType
+	t.Cleanup(func() { driveType = orig })
+	var roots []string
+	driveType = func(root *uint16) uint32 {
+		r := windows.UTF16PtrToString(root)
+		roots = append(roots, r)
+		if strings.HasPrefix(r, `\\?\Volume{`) {
+			return windows.DRIVE_REMOVABLE
+		}
+		return windows.DRIVE_FIXED
+	}
+	f, err := openBundle(good)
+	if err == nil {
+		f.Close()
+		t.Fatal("a file on a removable volume mounted in a folder was taken")
+	}
+	if !strings.Contains(err.Error(), "fixed local drive") || len(roots) != 3 || !strings.HasSuffix(roots[2], `}\`) {
+		t.Fatalf("%v after the checks %q", err, roots)
+	}
+	driveType = orig
+	f, err = openBundle(good)
+	if err != nil {
+		t.Fatalf("a file on a fixed disk: %v", err)
+	}
+	f.Close()
+
+	// A handle whose volume can't be named (a network share has none) is
+	// refused.
+	origName := finalPathName
+	t.Cleanup(func() { finalPathName = origName })
+	finalPathName = func(h windows.Handle, flags uint32) (string, error) {
+		if flags == fileNameNormalizedGUID {
+			return "", errors.New("no volume")
+		}
+		return origName(h, flags)
+	}
+	if f, err := openBundle(good); err == nil {
+		f.Close()
+		t.Fatal("a file whose volume can't be read was taken")
+	}
+}
+
+func TestBundleVolumeRoot(t *testing.T) {
+	if root, err := bundleVolumeRoot(`\\?\Volume{0a1b}\x\b.bundle`); err != nil || root != `\\?\Volume{0a1b}\` {
+		t.Fatalf("a volume's: %q, %v", root, err)
+	}
+	for _, p := range []string{`\\?\UNC\server\share\b.bundle`, `\\?\C:\b.bundle`, `\\?\Volume{0a1b`, ``} {
+		if _, err := bundleVolumeRoot(p); err == nil {
 			t.Errorf("%q taken", p)
 		}
 	}

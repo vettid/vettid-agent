@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"strings"
 
@@ -103,23 +104,61 @@ func fixedDrive(root string) error {
 	return nil
 }
 
-// fileNameNormalizedDOS is FILE_NAME_NORMALIZED|VOLUME_NAME_DOS (both 0).
-const fileNameNormalizedDOS = 0
+// fileNameNormalizedDOS is FILE_NAME_NORMALIZED|VOLUME_NAME_DOS (both
+// 0); fileNameNormalizedGUID is FILE_NAME_NORMALIZED|VOLUME_NAME_GUID.
+const (
+	fileNameNormalizedDOS  = 0
+	fileNameNormalizedGUID = 1
+)
 
-// openedOnFixedDrive checks the path the handle was opened at, with
-// every link and junction in its folders followed: on a drive letter of
-// a fixed local disk, not a network share.
-func openedOnFixedDrive(h windows.Handle) error {
+// finalPathName is windows.GetFinalPathNameByHandle's answer for h, in
+// the form flags asks; replaced by tests.
+var finalPathName = func(h windows.Handle, flags uint32) (string, error) {
 	buf := make([]uint16, windows.MAX_LONG_PATH)
-	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), fileNameNormalizedDOS)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), flags)
 	if err != nil || n == 0 || int(n) >= len(buf) {
+		return "", errors.New("no final path")
+	}
+	return windows.UTF16ToString(buf[:n]), nil
+}
+
+// openedOnFixedDrive checks where the handle was opened, with every link
+// and junction in its folders followed: by its path, on a drive letter
+// of a fixed local disk, not a network share; and by its volume, a fixed
+// local disk too, so a disk mounted in a folder of a fixed drive (a
+// removable one, say) is not taken for that drive.
+func openedOnFixedDrive(h windows.Handle) error {
+	final, err := finalPathName(h, fileNameNormalizedDOS)
+	if err != nil {
 		return errBundleForm("the bundle's place can't be read")
 	}
-	root, err := bundleFinalPathForm(windows.UTF16ToString(buf[:n]))
+	root, err := bundleFinalPathForm(final)
 	if err != nil {
 		return err
 	}
-	return fixedDrive(root)
+	if err := fixedDrive(root); err != nil {
+		return err
+	}
+	byVolume, err := finalPathName(h, fileNameNormalizedGUID)
+	if err != nil {
+		return errBundleForm("the bundle's volume can't be read; give a file on a local disk")
+	}
+	vol, err := bundleVolumeRoot(byVolume)
+	if err != nil {
+		return err
+	}
+	return fixedDrive(vol)
+}
+
+// bundleVolumeRoot answers the volume root ("\\?\Volume{...}\") of a
+// path a file was opened at, by its volume.
+func bundleVolumeRoot(final string) (string, error) {
+	rest, ok := strings.CutPrefix(final, `\\?\Volume{`)
+	end := strings.Index(rest, `}\`)
+	if !ok || end < 0 {
+		return "", errBundleForm("the bundle's volume is not a local disk; give a file on a local disk")
+	}
+	return final[:len(`\\?\Volume{`)+end+2], nil
 }
 
 // bundleFinalPathForm answers the drive root ("C:\\") of a path a file
