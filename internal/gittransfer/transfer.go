@@ -550,9 +550,14 @@ var (
 // watch ends the run when work/ passes maxWork, or can't be measured,
 // checked once a second (AGENT-PLAN §4.9: during every step). A
 // measurement stops as soon as what it has counted passes maxWork, and
-// has measureWithin in all. Between two measurements work/ can grow
-// past maxWork for up to a second, and by what git writes in that time.
-// The returned stop ends the watch and waits for it.
+// has measureWithin in all: the watch ends the run at that deadline
+// without waiting for it (one call that hangs, on a file a filter holds,
+// say, would hold it), and what that measurement answers later does not
+// count. One measurement runs at a time: a tick while one runs starts
+// none. Between the starts of two measurements work/ can grow unseen
+// for up to measureWithin and a tick, about 11 s, by what git writes in
+// that time. The returned stop ends the watch and waits for it, not for
+// a measurement still hung in a call.
 func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	every := t.interval
@@ -565,12 +570,36 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 		defer wg.Done()
 		tk := time.NewTicker(every)
 		defer tk.Stop()
+		// results has room for the one measurement under way, which
+		// never waits to give its answer, read or not.
+		results := make(chan error, 1)
+		var deadline *time.Timer
+		var late <-chan time.Time
+		defer func() {
+			if deadline != nil {
+				deadline.Stop()
+			}
+		}()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
-				_, err := measure(ctx, t.Work, maxWork)
+				if late != nil {
+					continue // one under way
+				}
+				deadline = time.NewTimer(measureWithin)
+				late = deadline.C
+				go func() {
+					_, err := measure(ctx, t.Work, maxWork)
+					results <- err
+				}()
+			case <-late:
+				cancel(errUnmeasured)
+				return
+			case err := <-results:
+				deadline.Stop()
+				deadline, late = nil, nil
 				switch {
 				case ctx.Err() != nil:
 					return
@@ -604,14 +633,16 @@ func dirSize(ctx context.Context, dir string) (int64, error) {
 // deleted can't be opened for a moment before it is gone). An error
 // that stays, or dir itself missing, is an error. It stops with
 // errTooLarge as soon as the bytes counted pass limit, and with
-// errUnmeasured when the whole measurement passes measureWithin.
+// errUnmeasured when the whole measurement passes measureWithin: an
+// answer that comes after it (its last call was slow) does not count.
 func measure(ctx context.Context, dir string, limit int64) (int64, error) {
 	mctx, cancel := context.WithTimeout(ctx, measureWithin)
 	defer cancel()
 	z := &sizer{ctx: mctx, limit: limit}
 	err := z.walk(dir)
 	switch {
-	case err == nil || errors.Is(err, errTooLarge):
+	case errors.Is(err, errTooLarge):
+	case err == nil && mctx.Err() == nil:
 	case ctx.Err() != nil:
 		err = ctx.Err()
 	case mctx.Err() != nil:
