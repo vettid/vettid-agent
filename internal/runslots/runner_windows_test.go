@@ -192,9 +192,11 @@ func denied(err error) bool {
 
 // gitMkdirAll makes path's folders as git does
 // (safe_create_leading_directories): every folder from the drive's root
-// is checked (its attributes read), and one that can't be is made; a
-// folder above the run's that it may not read the attributes of so
-// fails the whole path.
+// is checked (its attributes read), and one that can't be is made; if
+// that fails, it is checked again (made meanwhile) and otherwise the
+// whole path fails. A folder above the run's that it may not read the
+// attributes of so fails the whole path, whether Windows answers the
+// make with access denied or with "already exists".
 func gitMkdirAll(path string) error {
 	vol := filepath.VolumeName(path) + `\`
 	cur := vol
@@ -204,6 +206,9 @@ func gitMkdirAll(path string) error {
 			continue
 		}
 		if err := os.Mkdir(cur, 0o700); err != nil {
+			if _, serr := os.Stat(cur); serr == nil {
+				continue
+			}
 			return fmt.Errorf("making %s: %w", cur, err)
 		}
 	}
@@ -305,6 +310,12 @@ func TestGitFoldersAcrossLogons(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s0open := true
+	t.Cleanup(func() {
+		if s0open {
+			s0.Close()
+		}
+	})
 	l0, err := s0.Take(false)
 	if err != nil {
 		t.Fatal(err)
@@ -316,13 +327,14 @@ func TestGitFoldersAcrossLogons(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = as(t, toks[0], func() error { return gitMkdirAll(l0.Folders.Path(`work\git\repo.git`)) })
-	if !denied(err) || !strings.Contains(err.Error(), c.RunsDir) {
+	if err == nil || !strings.Contains(err.Error(), "making "+c.RunsDir+":") {
 		t.Fatalf("without the stat entries, making the repository: %v; want it refused at %s", err, c.RunsDir)
 	}
 	if _, err := l0.Done(nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	s0.Close()
+	s0open = false
 
 	// With them.
 	sid := acct.SID.String()
