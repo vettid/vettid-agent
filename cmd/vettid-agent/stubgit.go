@@ -93,17 +93,39 @@ func get(ms []member, name string) (json.RawMessage, int) {
 	return v, n
 }
 
-// foldGet is name's value as the service reads it: its JSON decoding
-// matches a member's name to a field ignoring case, and the last such
-// member wins.
-func foldGet(ms []member, name string) json.RawMessage {
-	var v json.RawMessage
+// foldAll is the values of every member named name without regard to
+// case: what the service may read, whichever of them it takes.
+func foldAll(ms []member, name string) []json.RawMessage {
+	var vs []json.RawMessage
 	for _, m := range ms {
 		if strings.EqualFold(m.name, name) {
-			v = m.raw
+			vs = append(vs, m.raw)
 		}
 	}
-	return v
+	return vs
+}
+
+// foldSays reports whether any member named name without regard to case
+// is the string want.
+func foldSays(ms []member, name, want string) bool {
+	for _, v := range foldAll(ms, name) {
+		if s, ok := jsonString(v); ok && s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// foldObjects is every member named name without regard to case that is
+// an object, as its members.
+func foldObjects(ms []member, name string) [][]member {
+	var objs [][]member
+	for _, v := range foldAll(ms, name) {
+		if o, ok := members(v); ok {
+			objs = append(objs, o)
+		}
+	}
+	return objs
 }
 
 // variant reports whether a member's name differs from one of known only
@@ -126,22 +148,39 @@ var (
 	gitArgNames = []string{"item_id", "field_id", "op", "url", "branch", "id", "bundle", "bundle_ref", "have", "timeout_seconds"}
 )
 
-// caseVariantCall reports whether top is, as the service reads it, a
-// git_transfer call with a member at one of its three levels named as a
-// known one but for case; id is then the call's id as the service reads
-// it ("null" if it has none).
+// caseVariantCall reports whether top may be a git_transfer call, by any
+// reading of its names, exact or without regard to case (whichever
+// member the service's decoding takes), and has a member at one of its
+// three levels named as a known one but for case. Nothing is emulated:
+// when any reading says git_transfer, every case variant is refused. id
+// is the call's id for the refusal: the exact member's, else one read
+// without regard to case ("null" if there is none).
 func caseVariantCall(top []member) (id string, ok bool) {
-	pm, _ := members(foldGet(top, "params"))
-	am, _ := members(foldGet(pm, "arguments"))
-	method, _ := jsonString(foldGet(top, "method"))
-	name, _ := jsonString(foldGet(pm, "name"))
-	if method != "tools/call" || name != mcp.ToolGitTransfer {
+	params := foldObjects(top, "params")
+	git := false
+	for _, pm := range params {
+		git = git || foldSays(pm, "name", mcp.ToolGitTransfer)
+	}
+	if !git || !foldSays(top, "method", "tools/call") {
 		return "", false
 	}
-	if !variant(top, topNames) && !variant(pm, paramsNames) && !variant(am, gitArgNames) {
+	found := variant(top, topNames)
+	for _, pm := range params {
+		found = found || variant(pm, paramsNames)
+		for _, am := range foldObjects(pm, "arguments") {
+			found = found || variant(am, gitArgNames)
+		}
+	}
+	if !found {
 		return "", false
 	}
-	if id = compactID(foldGet(top, "id")); id == "" {
+	raw, n := get(top, "id")
+	if n == 0 {
+		if all := foldAll(top, "id"); len(all) > 0 {
+			raw = all[len(all)-1]
+		}
+	}
+	if id = compactID(raw); id == "" {
 		id = "null"
 	}
 	return id, true

@@ -184,6 +184,13 @@ func TestStubCaseVariantNames(t *testing.T) {
 		"Bundle":     gitCall("1", strings.Replace(args, `"bundle":`, `"Bundle":`, 1)),
 		"BUNDLE_REF": gitCall("1", strings.Replace(args, `"bundle":`+mustJSON(bundle), `"BUNDLE_REF":"00112233445566778899aabbccddeeff"`, 1)),
 		"Op":         gitCall("1", strings.Replace(args, `"op":`, `"Op":`, 1)),
+		// The two readings disagree: the stub's exact one says
+		// git_transfer, a member read without regard to case says
+		// something else, or the other way round.
+		"Params after params":  strings.Replace(gitCall("1", args), "}}\n", `},"Params":{"name":"x"}}`+"\n", 1),
+		"Name null after name": strings.Replace(gitCall("1", args), `"name":"leash.git_transfer"`, `"name":"leash.git_transfer","Name":null`, 1),
+		"Method after method":  strings.Replace(gitCall("1", args), `"method":"tools/call"`, `"method":"tools/call","Method":"ping"`, 1),
+		"name x, Name git":     strings.Replace(gitCall("1", args), `"name":"leash.git_transfer"`, `"name":"x","Name":"leash.git_transfer"`, 1),
 	} {
 		h.run(t, context.Background(), line)
 		got := h.toClient.next(t)
