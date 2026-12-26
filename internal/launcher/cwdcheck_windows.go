@@ -58,12 +58,12 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	e, name, err := heldEntryDuplicate(proc, rep, h)
+	e, final, err := heldEntryDuplicate(proc, rep, h)
 	if err != nil {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &HeldCwd{h: h, entry: e, entryName: name}, nil
+	return &HeldCwd{h: h, entry: e, entryName: final[strings.LastIndex(final, `\`)+1:], entryFinal: final}, nil
 }
 
 // heldEntryDuplicate checks the report's entry: either a held entry (a
@@ -77,12 +77,13 @@ func CwdBeforeResume(proc windows.Handle, rep *Report) (*HeldCwd, error) {
 // through the service's own duplicate cwd, must be exactly "NTFS" (a
 // failed read refuses). A link become ordinary (its reparse point
 // removed, or a placeholder the binaries do not see) or of another class
-// refuses, as does an ordinary entry become a reparse point. The reason and the entry must agree with the report's
-// listability: "not listable" exactly when the folder is not, and an
-// entry only in a listable folder; "empty" only for a listing the
-// launcher read to its end. "Only reparse points" is refused in any
-// report (0.1.8). It returns the service's duplicate and the entry's name
-// (from its final path), or 0 with none held.
+// refuses, as does an ordinary entry become a reparse point. The reason
+// and the entry must agree with the report's listability: "not
+// listable" exactly when the folder is not, and an entry only in a
+// listable folder; "empty" only for a listing the launcher read to its
+// end. "Only reparse points" is refused in any
+// report (0.1.8). It returns the service's duplicate and the entry's final
+// path, or 0 with none held.
 func heldEntryDuplicate(proc windows.Handle, rep *Report, cwd windows.Handle) (windows.Handle, string, error) {
 	switch {
 	case rep.CwdEntryHandle == 0 && rep.CwdEntryID == "" && rep.CwdEntryKind == "":
@@ -146,7 +147,7 @@ func heldEntryDuplicate(proc windows.Handle, rep *Report, cwd windows.Handle) (w
 	if folder == "" || i <= 0 || final[:i] != folder {
 		return fail(errors.New("the held entry is not in the working folder"))
 	}
-	return h, final[i+1:], nil
+	return h, final, nil
 }
 
 // heldDuplicate checks the report's fields and the empty slot and
@@ -229,8 +230,9 @@ func redirects(tag uint32) bool { return tag&reparseNameSurrogate != 0 }
 // run's result and status then say. It also holds the folder until
 // Close.
 type HeldCwd struct {
-	h, entry  windows.Handle
-	entryName string
+	h, entry   windows.Handle
+	entryName  string
+	entryFinal string
 }
 
 // BecameLink reads once, through the service's duplicate, after the job
@@ -259,6 +261,11 @@ func (c *HeldCwd) HoldsEntry() bool { return c.entry != 0 }
 // EntryName is the held entry's name in the folder, from the final path
 // of the service's own duplicate (for `status`), or "" with none held.
 func (c *HeldCwd) EntryName() string { return c.entryName }
+
+// EntryFinal is the held entry's final path as the service read it
+// through its own duplicate (GetFinalPathNameByHandleW, as returned), or
+// "" with none held.
+func (c *HeldCwd) EntryFinal() string { return c.entryFinal }
 
 // Close closes the service's duplicates (the folder's and the entry's),
 // in the slot's cleanup.
