@@ -261,7 +261,9 @@ func TestGitKeptAnswerCopy(t *testing.T) {
 
 // The link closes (a lost pairing among others) between two commands
 // of a transfer: the command under way is the last; no further one
-// starts, the slot is freed and nothing stays kept.
+// starts (the lease checks the link as each command starts, whenever
+// the close reaches the transfer's context), the slot is freed and
+// nothing stays kept.
 func TestGitToolLinkClosesBetweenCommands(t *testing.T) {
 	x := newGitTool(t)
 	x.a.answer = gitValueAnswer(x.a, "fetch")
@@ -293,8 +295,10 @@ func TestGitToolLinkClosesBetweenCommands(t *testing.T) {
 			t.Fatal("the slot was not freed")
 		}
 	}
-	if starts != 1 || len(x.s.specs) != 1 {
-		t.Fatalf("%d commands tried, %d started; want only the one under way at the close", starts, len(x.s.specs))
+	// The transfer may try its next command before the close reaches
+	// its context; the lease refuses to start it.
+	if starts > 2 || len(x.s.specs) != 1 {
+		t.Fatalf("%d commands tried, %d started; want only the one under way at the close started", starts, len(x.s.specs))
 	}
 	if x.tr.Kept() != 0 {
 		t.Fatalf("kept %d", x.tr.Kept())

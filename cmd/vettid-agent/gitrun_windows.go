@@ -42,6 +42,16 @@ const maxGitStdin = 70 << 20
 // confirmed, or the transfer closed): nothing starts.
 var errGitLeaseOver = errors.New("git transfer: the run slot's lease has ended")
 
+// errGitLinkClosed: the vault link closed; no further command starts.
+var errGitLinkClosed = errors.New("git transfer: the connection to the vault has ended")
+
+// setLink makes the link's context stop further commands (Start).
+func (g *gitLease) setLink(link context.Context) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.link = link
+}
+
 // gitLease is one transfer's lease of a slot.
 type gitLease struct {
 	ss *serviceSlots
@@ -61,6 +71,11 @@ type gitLease struct {
 	// scheduled tasks; runs are held and no further command starts, but
 	// the lease ends with Close as usual (its slot is not kept taken).
 	held bool
+	// link, once set (setLink), is the vault link's context: no command
+	// starts once it is done, checked as each command starts, so none
+	// starts after the link's close however its cancel reaches the
+	// transfer's context.
+	link context.Context
 	// runner is the slot's runner SID, as the last command's spec gave
 	// it: the owner a fetched bundle must have.
 	runner string
@@ -118,9 +133,13 @@ func splitSecret(env []string) (rest []string, secret []byte, err error) {
 func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfer.Process, error) {
 	g.mu.Lock()
 	over := g.over || g.closed || g.held
+	link := g.link
 	g.mu.Unlock()
 	if over {
 		return nil, errGitLeaseOver
+	}
+	if link != nil && link.Err() != nil {
+		return nil, errGitLinkClosed
 	}
 	if c.Path != g.rr.prog.Path || len(c.Args) == 0 || c.Args[0] != c.Path {
 		return nil, errors.New("git transfer: a command not of the git held for the run")

@@ -168,6 +168,7 @@ func (k *gitKeptJob) texts() keptTexts {
 
 func (k *gitKeptJob) begin(ctx context.Context, res *request.Result) (keptAnswer, error) {
 	if k.link != nil {
+		k.j.g.setLink(k.link)
 		c, cancel := context.WithCancel(ctx)
 		defer cancel()
 		stop := context.AfterFunc(k.link, cancel)
