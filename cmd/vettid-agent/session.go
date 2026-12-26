@@ -339,11 +339,12 @@ func (l *sessionLink) serve(ctx context.Context, in io.Reader, out io.Writer, en
 				l.mgr.CheckHold()
 			}
 		},
-		Version:   readVersion().Version,
-		Log:       logger,
-		InService: l.s.InService,
-		Runs:      l.runs,
-		Proxies:   proxies,
+		Version:      readVersion().Version,
+		Log:          logger,
+		InService:    l.s.InService,
+		Runs:         l.runs,
+		Proxies:      proxies,
+		GitTransfers: gitsOf(l.runs),
 	})
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -399,4 +400,15 @@ func (l *sessionLink) close() error {
 		l.closeErr = l.err
 	})
 	return l.closeErr
+}
+
+// gitsOf is the link's git transfers (the Windows service's toolRuns),
+// or nil where there are none.
+func gitsOf(r mcp.Runs) mcp.GitTransfers {
+	if g, ok := r.(interface{ Gits() mcp.GitTransfers }); ok {
+		if gt := g.Gits(); gt != nil {
+			return gt
+		}
+	}
+	return nil
 }

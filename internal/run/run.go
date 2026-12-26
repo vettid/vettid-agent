@@ -6,6 +6,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -622,8 +623,12 @@ func (e *TreeError) Error() string {
 // (by their path relative to it) that are passed by, never opened, when
 // they lack the directory attribute; a folder, junction or folder link
 // of such a name is checked like any other (AGENT-PLAN 0.1.48). An entry
-// whose attributes can't be read is checked.
-func AdminOnlyTree(root string, skip func(rel string) bool) error {
+// whose attributes can't be read is checked. ctx's end stops the walk
+// between two entries; its error is then ctx's, never a pass.
+func AdminOnlyTree(ctx context.Context, root string, skip func(rel string) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// root's name by the same rules as AdminOnlyFolders' (no short name,
 	// stream or trailing dot), then the folders above it.
 	if err := AdminOnlyAncestors(root); err != nil {
@@ -656,6 +661,9 @@ func AdminOnlyTree(root string, skip func(rel string) bool) error {
 			return fmt.Errorf("%s holds more than %d entries, too many to check", root, maxTreeEntries)
 		}
 		for _, e := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			p := filepath.Join(dir, e.Name())
 			if skip != nil {
 				if rel, err := filepath.Rel(root, p); err == nil && skip(rel) {
@@ -682,6 +690,9 @@ func AdminOnlyTree(root string, skip func(rel string) bool) error {
 		if err := walk(root); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if te.Count > 0 {
 		return te

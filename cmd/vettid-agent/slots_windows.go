@@ -17,6 +17,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/runfolders"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
+	"github.com/vettid/vettid-agent/internal/runstart"
 	"github.com/vettid/vettid-agent/internal/state"
 	"github.com/vettid/vettid-agent/internal/taskdeny"
 )
@@ -68,6 +69,20 @@ type serviceSlots struct {
 	// run is the run configuration's settings (loadRunSettings), set at
 	// the start before any client is served, and not changed after.
 	run runSettings
+}
+
+// taskHoldOf holds runs (holdTasks) when err is a start refused because
+// slot's run account is not denied scheduled tasks, and answers the
+// hold's reason; nil for any other error. A run account found not denied
+// holds every run, not only this one; folders that could not be read
+// refuse this start only, since whether an entry is missing is not
+// known. A run's start and a git command's share it.
+func (ss *serviceSlots) taskHoldOf(err error, slot int) error {
+	var re *runstart.Error
+	if errors.As(err, &re) && re.Step == runstart.StepTaskDeny && errors.Is(re.Err, taskdeny.ErrMissing) {
+		return ss.holdTasks(re.Err, slot)
+	}
+	return nil
 }
 
 // holdTasks holds runs after one was refused because a run account was

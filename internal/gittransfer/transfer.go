@@ -32,6 +32,9 @@ const (
 	CodeUnreachable    = "unreachable"
 	CodeTimedOut       = "timed_out"
 	CodeNotProtected   = "git_not_protected"
+	// CodeBundleMissing: the fetch reached the server and knows the tip,
+	// but no bundle was made; nothing was changed there.
+	CodeBundleMissing = "bundle_missing"
 )
 
 // The limits of AGENT-PLAN §4.9 "Git transfers". Variables, so that the
@@ -54,8 +57,6 @@ const (
 	maxReason = 256
 	// maxHave: the commits a fetch's request may name.
 	maxHave = 16
-	// endWait: how long run waits for a command after its End.
-	endWait = 10 * time.Second
 )
 
 // maxStdout and maxErrRead: what is read of a command's standard output
@@ -66,6 +67,14 @@ var (
 	maxStdout  = 64 << 20
 	maxErrRead = 1 << 20
 )
+
+// endWait: how long run waits for a stopped command after its End; a
+// variable for the tests.
+var endWait = 10 * time.Second
+
+// lstat reads an entry's size for the size watch; a variable for the
+// tests.
+var lstat = os.Lstat
 
 // Command is one git command of a transfer, for Start.
 type Command struct {
@@ -510,11 +519,19 @@ func stopped(ctx context.Context) (string, string, bool) {
 
 // rereadTries and rereadWait: how often, and after how long, dirSize
 // looks again at a folder it could not list or a file it could not
-// read.
+// read; each wait is twice the one before, at most rereadMax, about a
+// second in all (a file being deleted stays unreadable while another
+// handle, such as a scanner's, holds it).
 const (
-	rereadTries = 5
+	rereadTries = 8
 	rereadWait  = 20 * time.Millisecond
+	rereadMax   = 200 * time.Millisecond
 )
+
+// rereadAfter is the wait before try i (from 0).
+func rereadAfter(i int) time.Duration {
+	return min(rereadWait<<i, rereadMax)
+}
 
 var (
 	errTooLarge   = errors.New("work/ passed its limit")
@@ -541,7 +558,7 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
-				n, err := dirSize(t.Work)
+				n, err := dirSize(ctx, t.Work)
 				switch {
 				case err != nil:
 					cancel(errUnmeasured)
@@ -567,23 +584,27 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 // is measured again, up to rereadTries times (on Windows an entry being
 // deleted can't be opened for a moment before it is gone). An error
 // that stays, or dir itself missing, is an error.
-func dirSize(dir string) (int64, error) {
+func dirSize(ctx context.Context, dir string) (int64, error) {
 	var n int64
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		// A stop ends the walk between entries: its waits add up.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			if p == dir {
 				return err
 			}
-			for range rereadTries {
+			for i := range rereadTries {
 				if errors.Is(err, fs.ErrNotExist) {
 					return nil
 				}
-				time.Sleep(rereadWait)
-				if _, err = os.Lstat(p); err != nil {
+				time.Sleep(rereadAfter(i))
+				if _, err = lstat(p); err != nil {
 					continue
 				}
 				var m int64
-				if m, err = dirSize(p); err == nil {
+				if m, err = dirSize(ctx, p); err == nil {
 					n += m
 					return fs.SkipDir
 				}
@@ -593,12 +614,12 @@ func dirSize(dir string) (int64, error) {
 		if d.IsDir() {
 			return nil
 		}
-		fi, err := os.Lstat(p)
+		fi, err := lstat(p)
 		for i := 0; err != nil && !errors.Is(err, fs.ErrNotExist) && i < rereadTries; i++ {
 			// A file being deleted can't be read for a moment (access
 			// denied on Windows) before it is gone.
-			time.Sleep(rereadWait)
-			fi, err = os.Lstat(p)
+			time.Sleep(rereadAfter(i))
+			fi, err = lstat(p)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -1025,14 +1046,12 @@ func (r *runner) fetch(out string, have []string) Result {
 		}
 		excl = append(excl, "^"+h)
 	}
+	// out is the runner's file: the service reads it only through a
+	// checked handle, takes its size from that handle and leaves its
+	// removal to the run's cleanup, never touching it by name here.
 	args := append([]string{"bundle", "create", "-q", out, ref}, excl...)
 	if _, err := r.run(step{args: args}); err != nil {
-		_ = os.Remove(out)
-		return r.fail(CodeUnreachable, "the bundle could not be made")
-	}
-	if fi, err := os.Stat(out); err != nil || fi.Size() > maxBundle {
-		_ = os.Remove(out)
-		return r.fail(CodeTooLarge, "the bundle is over 256 MiB")
+		return r.fail(CodeBundleMissing, "the bundle could not be made")
 	}
 	return Result{OK: true, Tip: tip, Bundle: out}
 }

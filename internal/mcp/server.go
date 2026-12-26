@@ -82,6 +82,10 @@ type Options struct {
 	// A3.9). Without it both tools answer separate_account_required, and
 	// with InService they are not listed.
 	Proxies Proxies
+	// GitTransfers runs leash.git_transfer; set by the service only when
+	// transfers are switched on (AGENT-PLAN A3.10e). Unset, the tool is
+	// not listed.
+	GitTransfers GitTransfers
 	// Info returns what leash.connection_info shows (internal/leash).
 	Info func() leash.Info
 	// Held reports whether the vault waits for the member's daily check

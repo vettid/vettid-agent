@@ -3,6 +3,7 @@ package runfolders
 import (
 	"errors"
 	"fmt"
+	"os"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -155,6 +156,53 @@ func (r *Run) ReadOutputs(names []string, runner string) ([]files.Output, error)
 		}
 	}
 	return out, nil
+}
+
+// ErrOutputRefused: OpenOutput's file is not one the service reads: a
+// reparse point, a folder, a link count over 1, an owner other than the
+// runner, or work or work\out itself a reparse point.
+var ErrOutputRefused = errors.New("the run's output is not a regular file of its own owned by its runner")
+
+// OpenOutput opens one output in work\out for the service to read in
+// full, as ReadOutputs opens each (a git transfer's fetched bundle,
+// AGENT-PLAN §4.9 "Git transfers"; too large to read into memory): each
+// element without following a link, the file shared for reading only and
+// without waiting on an oplock, checked on its handle (a regular file,
+// not a reparse point, link count 1, owned by runner). The caller calls
+// it only once the run's job is confirmed empty and closed, and reads
+// exactly size bytes, confirming nothing follows. A file that is not
+// there is os.ErrNotExist; one refused, ErrOutputRefused.
+func (r *Run) OpenOutput(name, runner string) (f *os.File, size int64, err error) {
+	if err := files.CheckOutputNames([]string{name}); err != nil {
+		return nil, 0, err
+	}
+	dir, err := r.open(Out, windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE)
+	if err != nil {
+		if r.isLink(Work) || r.isLink(Out) {
+			return nil, 0, ErrOutputRefused
+		}
+		return nil, 0, err
+	}
+	defer windows.CloseHandle(dir)
+	h, err := openOutput(dir, name)
+	switch {
+	case errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND):
+		return nil, 0, os.ErrNotExist
+	case errors.Is(err, windows.STATUS_FILE_IS_A_DIRECTORY), errors.Is(err, windows.STATUS_ACCESS_DENIED):
+		return nil, 0, ErrOutputRefused
+	case err != nil:
+		return nil, 0, err
+	}
+	reason, size, err := checkOutput(h, runner)
+	switch {
+	case err != nil:
+		windows.CloseHandle(h)
+		return nil, 0, err
+	case reason != "":
+		windows.CloseHandle(h)
+		return nil, 0, fmt.Errorf("%w (%s)", ErrOutputRefused, reason)
+	}
+	return os.NewFile(uintptr(h), name), size, nil
 }
 
 // statusOplockBreakInProgress is STATUS_OPLOCK_BREAK_IN_PROGRESS: with

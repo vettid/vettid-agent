@@ -19,7 +19,13 @@ func TestUnavailable(t *testing.T) {
 		s.send(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 		list := s.recv()
 		tools, _ := list["result"].(map[string]any)["tools"].([]any)
-		if len(tools) != len(New(Options{}).toolSet()) {
+		listed := 0
+		for _, tl := range New(Options{}).toolSet() {
+			if !tl.hide {
+				listed++
+			}
+		}
+		if len(tools) != listed {
 			t.Fatalf("tools/list: %v", list)
 		}
 		for i, tool := range []string{ToolListAvailable, ToolRequestSecret, ToolExecuteAction, ToolCheckStatus, ToolConnectionInfo} {

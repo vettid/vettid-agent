@@ -1,0 +1,197 @@
+package mcp
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/vettid/vettid-agent/internal/leash/request"
+)
+
+type fakeGit struct {
+	mu       sync.Mutex
+	calls    []GitCall
+	transfer func(GitCall) (*GitOutcome, error)
+	status   func(string) (*GitOutcome, bool, error)
+}
+
+func (f *fakeGit) Transfer(_ context.Context, c GitCall) (*GitOutcome, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, c)
+	f.mu.Unlock()
+	return f.transfer(c)
+}
+
+func (f *fakeGit) Status(_ context.Context, id string) (*GitOutcome, bool, error) {
+	if f.status == nil {
+		return nil, false, nil
+	}
+	return f.status(id)
+}
+
+func (f *fakeGit) seen() []GitCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+const (
+	gitID    = "0123456789abcdef0123456789abcdef01234567"
+	gitRef   = "00112233445566778899aabbccddeeff"
+	gitPush  = `{"item_id":"` + testItem + `","field_id":"token","op":"push","url":"https://git.example.com/o/r.git","branch":"agent/x","id":"` + gitID + `","bundle_ref":"` + gitRef + `"}`
+	gitFetch = `{"item_id":"` + testItem + `","field_id":"token","op":"fetch","url":"https://git.example.com/o/r.git","branch":"main","have":["` + gitID + `"]}`
+)
+
+func pushed(c GitCall) (*GitOutcome, error) {
+	return &GitOutcome{Answer: &GitAnswer{Op: c.Op, OK: true, Pushed: c.ID}}, nil
+}
+
+// TestGitNotListed: outside the service, and in it without GitTransfers
+// (transfers off, the default), the tool is not listed, a call is an
+// unknown tool, and nothing is asked of the vault.
+func TestGitNotListed(t *testing.T) {
+	for _, inService := range []bool{false, true} {
+		f := &fakeRequests{}
+		s := newSession(t, f, func(o *Options) { o.InService = inService })
+		s.init()
+		names, _ := listTools(t, s)
+		if slices.Contains(names, ToolGitTransfer) {
+			t.Fatalf("in service %v: tools %v", inService, names)
+		}
+		s.send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"` + ToolGitTransfer + `","arguments":` + gitPush + `}}`)
+		raw := string(s.recvRaw())
+		if inService && !strings.Contains(raw, `"unknown tool"`) || !inService && !strings.Contains(raw, "separate_account_required") && !strings.Contains(raw, `"unknown tool"`) {
+			t.Errorf("in service %v: %s", inService, raw)
+		}
+		if seen := f.seen(); len(seen) != 0 {
+			t.Errorf("sent to the vault: %v", seen)
+		}
+	}
+}
+
+// TestGitInTheService: with GitTransfers the tool is listed after the
+// proxy tools; a push and a fetch reach it with their arguments
+// (timeout 600 when absent); the answer is the spec's shape, with no
+// status member; a refusal is ok false with its error and reason;
+// pending and errors as other tools'.
+func TestGitInTheService(t *testing.T) {
+	g := &fakeGit{transfer: pushed}
+	s := newSession(t, &fakeRequests{}, func(o *Options) { o.InService, o.GitTransfers = true, g })
+	s.init()
+	names, _ := listTools(t, s)
+	want := []string{ToolListAvailable, ToolExecuteAction, ToolGitTransfer, ToolRequestSecret, ToolCheckStatus, ToolConnectionInfo}
+	if !slices.Equal(names, want) {
+		t.Fatalf("tools %v, want %v", names, want)
+	}
+	sc, isErr := s.toolCall(10, ToolGitTransfer, gitPush)
+	if isErr || sc["op"] != "push" || sc["ok"] != true || sc["pushed"] != gitID || len(sc) != 3 {
+		t.Fatalf("push: %v (error %v)", sc, isErr)
+	}
+	g.transfer = func(c GitCall) (*GitOutcome, error) {
+		return &GitOutcome{Answer: &GitAnswer{Op: "fetch", OK: true, UpToDate: true, Tip: gitID}}, nil
+	}
+	if sc, isErr := s.toolCall(11, ToolGitTransfer, gitFetch); isErr || sc["up_to_date"] != true || sc["tip"] != gitID || len(sc) != 4 {
+		t.Errorf("fetch: %v (error %v)", sc, isErr)
+	}
+	calls := g.seen()
+	wantCalls := []GitCall{
+		{ItemID: testItem, FieldID: "token", Op: "push", URL: "https://git.example.com/o/r.git", Branch: "agent/x", ID: gitID, BundleRef: gitRef, Seconds: 600},
+		{ItemID: testItem, FieldID: "token", Op: "fetch", URL: "https://git.example.com/o/r.git", Branch: "main", Have: []string{gitID}, Seconds: 600},
+	}
+	if len(calls) != 2 || !equalCall(calls[0], wantCalls[0]) || !equalCall(calls[1], wantCalls[1]) {
+		t.Errorf("calls %+v, want %+v", calls, wantCalls)
+	}
+	g.transfer = func(c GitCall) (*GitOutcome, error) {
+		return &GitOutcome{Answer: &GitAnswer{Op: "push", Error: "maybe_pushed", Reason: "the time limit passed"}}, nil
+	}
+	if sc, isErr := s.toolCall(12, ToolGitTransfer, gitPush); isErr || sc["ok"] != false || sc["error"] != "maybe_pushed" ||
+		sc["reason"] != "the time limit passed" {
+		t.Errorf("maybe_pushed: %v (error %v)", sc, isErr)
+	}
+	g.transfer = func(GitCall) (*GitOutcome, error) {
+		return &GitOutcome{Pending: &RunPending{RequestID: "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", Waiting: true, Text: "Asked."}}, nil
+	}
+	if sc, isErr := s.toolCall(13, ToolGitTransfer, gitPush); isErr || sc["status"] != "pending" || sc["request_id"] != "01JB2Z6V9K3M4N5P6Q7R8S9XYZ" {
+		t.Errorf("pending: %v (error %v)", sc, isErr)
+	}
+	g.transfer = func(GitCall) (*GitOutcome, error) { return nil, &request.Error{Code: "denied", Text: "Declined."} }
+	if sc, isErr := s.toolCall(14, ToolGitTransfer, gitPush); !isErr || sc["code"] != "denied" {
+		t.Errorf("denied: %v (error %v)", sc, isErr)
+	}
+	for i, o := range []*GitOutcome{nil, {}, {Pending: &RunPending{}, Answer: &GitAnswer{}}} {
+		g.transfer = func(GitCall) (*GitOutcome, error) { return o, nil }
+		if sc, isErr := s.toolCall(20+i, ToolGitTransfer, gitPush); !isErr || sc["code"] != "internal_error" {
+			t.Errorf("outcome %+v: %v", o, sc)
+		}
+	}
+
+	// check_status reaches a transfer GitTransfers kept.
+	g.status = func(id string) (*GitOutcome, bool, error) {
+		return &GitOutcome{Answer: &GitAnswer{Op: "push", OK: true, Pushed: gitID}}, id == "01JB2Z6V9K3M4N5P6Q7R8S9XYZ", nil
+	}
+	if sc, isErr := s.toolCall(30, ToolCheckStatus, `{"request_id":"01JB2Z6V9K3M4N5P6Q7R8S9XYZ"}`); isErr || sc["pushed"] != gitID {
+		t.Errorf("check_status: %v (error %v)", sc, isErr)
+	}
+}
+
+// TestGitBadArguments: each rule refuses with bad_request before
+// GitTransfers is asked; the form rules name themselves.
+func TestGitBadArguments(t *testing.T) {
+	g := &fakeGit{transfer: pushed}
+	s := newSession(t, &fakeRequests{}, func(o *Options) { o.InService, o.GitTransfers = true, g })
+	s.init()
+	base := func(op, extra string) string {
+		return `{"item_id":"` + testItem + `","field_id":"token","op":"` + op + `","url":"https://git.example.com/r","branch":"main"` + extra + `}`
+	}
+	push := `,"id":"` + gitID + `","bundle_ref":"` + gitRef + `"`
+	if s, _ := s.toolCall(1, ToolGitTransfer, base("push", push)); s["ok"] != true {
+		t.Fatalf("the base push: %v", s)
+	}
+	n := len(g.seen())
+	for i, c := range []struct{ name, args, rule string }{
+		{"http", strings.Replace(base("fetch", ""), "https://", "http://", 1), "https"},
+		{"user in URL", strings.Replace(base("fetch", ""), "https://", "https://u@", 1), "user"},
+		{"query", strings.Replace(base("fetch", ""), "/r\"", "/r?x\"", 1), "query"},
+		{"trailing /", strings.Replace(base("fetch", ""), "/r\"", "/r/\"", 1), "trailing"},
+		{"bad branch", strings.Replace(base("fetch", ""), `"main"`, `"a..b"`, 1), ".."},
+		{"refs/heads", strings.Replace(base("fetch", ""), `"main"`, `"x.lock"`, 1), ".lock"},
+		{"op", base("pull", ""), "op"},
+		{"push without id", base("push", `,"bundle_ref":"`+gitRef+`"`), "id and bundle"},
+		{"push without bundle", base("push", `,"id":"`+gitID+`"`), "id and bundle"},
+		{"push with have", base("push", push+`,"have":[]`), "have"},
+		{"fetch with id", base("fetch", `,"id":"`+gitID+`"`), "push only"},
+		{"fetch with bundle", base("fetch", `,"bundle":"C:\\b"`), "push only"},
+		{"upper-case id", base("push", strings.Replace(push, gitID, strings.ToUpper(gitID), 1)), "hex"},
+		{"short id", base("push", strings.Replace(push, gitID, gitID[:39], 1)), "hex"},
+		{"relative bundle", base("push", `,"id":"`+gitID+`","bundle":"x.bundle"`), "stub"},
+		{"unclean bundle", base("push", `,"id":"`+gitID+`","bundle":"C:\\b\\..\\x.bundle"`), "stub"},
+		{"a path past the stub", base("push", `,"id":"`+gitID+`","bundle":"C:\\b\\x.bundle"`), "stub"},
+		{"a path and a ref", base("push", push+`,"bundle":"C:\\b\\x.bundle"`), "stub"},
+		{"a bad ref", base("push", `,"id":"`+gitID+`","bundle_ref":"ABC"`), "reference"},
+		{"fetch with a ref", base("fetch", `,"bundle_ref":"`+gitRef+`"`), "push only"},
+		{"17 haves", base("fetch", `,"have":[`+strings.TrimSuffix(strings.Repeat(`"`+gitID+`",`, 17), ",")+`]`), "16"},
+		{"a have twice", base("fetch", `,"have":["`+gitID+`","`+gitID+`"]`), "once"},
+		{"a bad have", base("fetch", `,"have":["HEAD"]`), "hex"},
+		{"timeout 0", base("fetch", `,"timeout_seconds":0`), "600"},
+		{"timeout 601", base("fetch", `,"timeout_seconds":601`), "600"},
+		{"unknown member", base("fetch", `,"path":"x"`), ""},
+		{"null url", strings.Replace(base("fetch", ""), `"https://git.example.com/r"`, "null", 1), ""},
+		{"bad item", strings.Replace(base("fetch", ""), testItem, "x", 1), ""},
+	} {
+		sc, isErr := s.toolCall(10+i, ToolGitTransfer, c.args)
+		msg, _ := sc["message"].(string)
+		if !isErr || sc["code"] != "bad_request" || !strings.Contains(msg, c.rule) {
+			t.Errorf("%s: %v (error %v)", c.name, sc, isErr)
+		}
+	}
+	if got := len(g.seen()); got != n {
+		t.Errorf("GitTransfers was asked %d more times", got-n)
+	}
+}
+
+func equalCall(a, b GitCall) bool {
+	return a.ItemID == b.ItemID && a.FieldID == b.FieldID && a.Op == b.Op && a.URL == b.URL && a.Branch == b.Branch &&
+		a.ID == b.ID && a.BundleRef == b.BundleRef && slices.Equal(a.Have, b.Have) && a.Seconds == b.Seconds
+}

@@ -16,10 +16,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/leash/request"
@@ -256,7 +259,26 @@ func runStub(name string, verbose bool, stdout, stderr io.Writer) int {
 		// never runs in this process instead.
 		return serveUnavailable(ctx, noService(err), err, logger, stdout, stderr)
 	}
-	return pump(ctx, conn, mcpIn, stdout, stderr)
+	return pump(ctx, conn, mcpIn, stdout, stderr, stubGitFiles(name))
+}
+
+// stubGit is what the stub's git part needs (stubgit.go): the channel's
+// file operation, and the member's folder for fetched bundles.
+type stubGit struct {
+	dialFile func(ctx context.Context) (io.ReadWriteCloser, error)
+	dir      string
+}
+
+// stubGitFiles is pairing name's: the file operation on its channel, and
+// <the member's cache>/VettID/agent/<name>/bundles.
+func stubGitFiles(name string) stubGit {
+	dir := ""
+	if c, err := os.UserCacheDir(); err == nil {
+		dir = filepath.Join(c, "VettID", "agent", name, "bundles")
+	}
+	return stubGit{dir: dir, dialFile: func(ctx context.Context) (io.ReadWriteCloser, error) {
+		return dialService(ctx, name, channel.OpFile)
+	}}
 }
 
 // serveUnavailable answers the MCP client itself: the usual tools, each
@@ -270,20 +292,31 @@ func serveUnavailable(ctx context.Context, e *request.Error, why error, logger *
 	return 1
 }
 
-// pump copies the MCP client's messages to the service and the service's
-// to the client, unchanged, until the client closes standard input (the
-// stub then closes the channel and exits 0), the service closes the
-// channel (exit 1), or a signal.
-func pump(ctx context.Context, conn io.ReadWriteCloser, in io.Reader, out, stderr io.Writer) int {
+// pump passes the MCP client's messages to the service and the service's
+// to the client until the client closes standard input (the stub then
+// closes the channel and exits 0), the service closes the channel (exit
+// 1), or a signal. Lines pass byte for byte, except a git transfer's
+// bundle, which the stub hands over by reference (stubgit.go).
+func pump(ctx context.Context, conn io.ReadWriteCloser, in io.Reader, out, stderr io.Writer, git stubGit) int {
+	if !gitTransfersOn {
+		return pumpPlain(ctx, conn, in, out, stderr)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	defer conn.Close()
+	g := newGitStub(git.dialFile, git.dir, conn, out)
+	g.tidy(time.Now())
 	inDone := make(chan struct{})
 	outDone := make(chan error, 1)
 	go func() {
-		_, _ = io.Copy(conn, in)
+		_ = g.fromClient(ctx, in)
 		close(inDone)
 	}()
 	go func() {
-		_, err := io.Copy(out, conn)
+		err := g.fromService(ctx, conn)
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
 		outDone <- err
 	}()
 	select {
@@ -417,4 +450,33 @@ func onlyName(fs *flag.FlagSet, cmd, name string, stderr io.Writer, maxArgs int,
 		return 2
 	}
 	return 0
+}
+
+// pumpPlain is the pump while transfers are off: both ways byte for
+// byte, nothing read, held back or timed, the bundles folder untouched.
+func pumpPlain(ctx context.Context, conn io.ReadWriteCloser, in io.Reader, out, stderr io.Writer) int {
+	defer conn.Close()
+	inDone := make(chan struct{})
+	outDone := make(chan error, 1)
+	go func() {
+		_, _ = io.Copy(conn, in)
+		close(inDone)
+	}()
+	go func() {
+		_, err := io.Copy(out, conn)
+		outDone <- err
+	}()
+	select {
+	case <-inDone:
+		return 0
+	case <-ctx.Done():
+		return 0
+	case err := <-outDone:
+		if err != nil {
+			fmt.Fprintf(stderr, "vettid-agent mcp: the connector service's channel failed: %v\n", err)
+		} else {
+			fmt.Fprintln(stderr, "vettid-agent mcp: the connector service closed the channel")
+		}
+		return 1
+	}
 }

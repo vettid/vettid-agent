@@ -3,6 +3,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -747,7 +748,7 @@ func TestAdminOnlyTreeInstallerNames(t *testing.T) {
 		}
 		return nil
 	}
-	err = AdminOnlyTree(root, skip)
+	err = AdminOnlyTree(context.Background(), root, skip)
 	var te *TreeError
 	if !errors.As(err, &te) || te.Count != 2 {
 		t.Fatalf("AdminOnlyTree: %v; want etc\\hosts\\foreign and etc\\services refused", err)

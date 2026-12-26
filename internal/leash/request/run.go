@@ -11,6 +11,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/vettid/vettid-agent/internal/gittransfer"
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
@@ -65,6 +66,10 @@ type RunRequest struct {
 	How, Name string
 	// Env is the request's own variables; nil or empty leaves it out.
 	Env map[string]string
+	// Git, when set, makes it a git transfer's request (VAULT-MESSAGING
+	// 0.101.0 §10.11 "Git transfers"): Argv is [Argv[0]] only, How is
+	// HowEnv with no Name, and Cwd and Env are empty.
+	Git *RunGit
 	// Late, if set, takes the run's final outcome when it comes after Run
 	// returned (pending, or an error with the request's id): the
 	// request's id, then the value (res, which Late then owns and wipes)
@@ -76,9 +81,52 @@ type RunRequest struct {
 	Late func(id string, res *Result, err *Error)
 }
 
+// RunGit is item.run's `git`: a transfer's operation and place.
+type RunGit struct {
+	Op, URL, Branch string
+}
+
+// The operations of a git transfer.
+const (
+	GitFetch = "fetch"
+	GitPush  = "push"
+)
+
+// gitUserRE is a git entry's `user`: 1–128 bytes of A–Z a–z 0–9 . _ - +
+// @ (VAULT-MESSAGING 0.101.0 §10.11 "Git transfers").
+var gitUserRE = regexp.MustCompile(`^[A-Za-z0-9._\-+@]{1,128}$`)
+
+// checkGit refuses a git transfer's request in any other form than
+// §10.11's: the vault refuses it as bad_request, never as a match.
+func (r *RunRequest) checkGit() *Error {
+	g := r.Git
+	switch {
+	case g.Op != GitFetch && g.Op != GitPush:
+		return badInput("git's op must be fetch or push")
+	case len(r.Argv) != 1:
+		return badInput("a git transfer's argv is the program alone")
+	case r.How != HowEnv || r.Name != "":
+		return badInput("a git transfer's how is env, with no name")
+	case r.Cwd != "" || len(r.Env) > 0:
+		return badInput("a git transfer has no cwd and no env")
+	}
+	if _, err := gittransfer.CheckURL(g.URL); err != nil {
+		return badInput("git's url: " + err.Error())
+	}
+	if err := gittransfer.CheckBranch(g.Branch); err != nil {
+		return badInput("git's branch: " + err.Error())
+	}
+	return nil
+}
+
 // check refuses a request the vault would refuse as bad_request for its
 // shape (VAULT-MESSAGING §10.11), before anything is sent.
 func (r *RunRequest) check() *Error {
+	if r.Git != nil {
+		if err := r.checkGit(); err != nil {
+			return err
+		}
+	}
 	switch {
 	case !envelope.ValidULID(r.ItemID):
 		return badInput("item_id is not an item id")
@@ -117,6 +165,10 @@ func (r *RunRequest) check() *Error {
 	}
 	switch r.How {
 	case HowEnv, HowFile:
+		if r.Git != nil {
+			// The value's variables are the connector's (checkGit).
+			break
+		}
 		if !runNameRE.MatchString(r.Name) {
 			return badInput("name must be a variable name (A-Z, 0-9 and _, not starting with a digit)")
 		}
@@ -250,6 +302,9 @@ func (c *Client) Run(ctx context.Context, r RunRequest) (*Outcome, error) {
 	if len(r.Env) > 0 {
 		m["env"] = r.Env
 	}
+	if r.Git != nil {
+		m["git"] = map[string]string{"op": r.Git.Op, "url": r.Git.URL, "branch": r.Git.Branch}
+	}
 	body, err := json.Marshal(m)
 	if err != nil {
 		return nil, badInput("the request could not be encoded")
@@ -278,6 +333,24 @@ type RunValue struct {
 	// (`folders.cwd`), as the approval showed it; nil when the answer has
 	// none, or one that can't be read.
 	Cwd *CatalogFolder
+	// Git is the answer's `git` (VAULT-MESSAGING 0.101.0 §10.11 "Git
+	// transfers"): the transfer as the vault judged it, with the user
+	// name sent with the secret; nil when the answer has none, or one
+	// that can't be read. A transfer starts only with one that
+	// GitMatches its request.
+	Git *RunGitAnswer
+}
+
+// RunGitAnswer is the answer's `git`.
+type RunGitAnswer struct {
+	Op, URL, Branch, User string
+}
+
+// GitMatches says whether the answer's `git` is there, and names the
+// request's op, url and branch exactly; the connector starts nothing
+// otherwise (§10.11 "Git transfers", "The answer").
+func (v *RunValue) GitMatches(g *RunGit) bool {
+	return v != nil && g != nil && v.Git != nil && v.Git.Op == g.Op && v.Git.URL == g.URL && v.Git.Branch == g.Branch
 }
 
 // parseRun reads item.run's answer {item_id, field_id, value}. A missing
@@ -308,7 +381,34 @@ func parseRun(e *entry, body json.RawMessage) (*Result, error) {
 		return nil, errParse
 	}
 	_, _, nf, _ := exactMember(body, "folders")
-	return &Result{Op: OpRun, Run: &RunValue{ItemID: b.ItemID, FieldID: b.FieldID, Value: v, Folders: nf > 0, Cwd: runCwd(body)}}, nil
+	return &Result{Op: OpRun, Run: &RunValue{ItemID: b.ItemID, FieldID: b.FieldID, Value: v, Folders: nf > 0, Cwd: runCwd(body), Git: runGit(body)}}, nil
+}
+
+// runGit is the answer's `git`, {op, url, branch, user}: nil if it is
+// missing, a name is not exactly one of these (or `git`), a member is
+// given twice (in any case), one is not a string, or user breaks its
+// rule. The user name decides who the server takes the transfer to be,
+// so nothing is read loosely.
+func runGit(body []byte) *RunGitAnswer {
+	g, ok := onlyMember(body, "git")
+	if !ok {
+		return nil
+	}
+	n := 0
+	if !eachMember(g, func([]byte, []byte) { n++ }) || n != 4 {
+		return nil
+	}
+	var out [4]string
+	for i, name := range []string{"op", "url", "branch", "user"} {
+		raw, ok := onlyMember(g, name)
+		if !ok || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte(`"`)) || json.Unmarshal(raw, &out[i]) != nil {
+			return nil
+		}
+	}
+	if !gitUserRE.MatchString(out[3]) {
+		return nil
+	}
+	return &RunGitAnswer{Op: out[0], URL: out[1], Branch: out[2], User: out[3]}
 }
 
 // runCwd is the answer's `folders.cwd`, {path, write}: nil if `folders`

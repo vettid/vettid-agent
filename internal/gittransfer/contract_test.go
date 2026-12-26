@@ -249,9 +249,11 @@ func TestRunChecks(t *testing.T) {
 	}
 }
 
-// TestFetchedBundleLimit: a fetched bundle over the limit is too_large,
-// with the tip, and is removed.
-func TestFetchedBundleLimit(t *testing.T) {
+// TestFetchLeavesTheBundle: Fetch neither sizes nor removes the bundle
+// it names, whatever the limit: the file is the runner's, which the
+// service reads only through a checked handle and leaves to the run's
+// cleanup.
+func TestFetchLeavesTheBundle(t *testing.T) {
 	f := newFixture(t)
 	old := maxBundle
 	t.Cleanup(func() { maxBundle = old })
@@ -259,11 +261,28 @@ func TestFetchedBundleLimit(t *testing.T) {
 	tr := f.transfer(t, "x-access-token")
 	out := filepath.Join(tr.Work, "o.bundle")
 	res, err := tr.Fetch(limitCtx(t), out, nil)
-	if err != nil || res.Code != CodeTooLarge || res.Tip != sh(t, f.srv.repo, "rev-parse", "main") {
+	if err != nil || !res.OK || res.Bundle != out || res.Tip != sh(t, f.srv.repo, "rev-parse", "main") {
 		t.Fatalf("Fetch: %+v, %v", res, err)
 	}
-	if _, err := os.Stat(out); err == nil {
-		t.Fatal("the bundle is still there")
+	if fi, err := os.Stat(out); err != nil || fi.Size() <= 100 {
+		t.Fatalf("the bundle: %v, %v", fi, err)
+	}
+}
+
+// TestFetchBundleNotMade: a bundle create that fails after the tip is
+// known is bundle_missing, with the tip.
+func TestFetchBundleNotMade(t *testing.T) {
+	f := newFixture(t)
+	tr := f.transfer(t, "x-access-token")
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		if argsHave(c, "bundle", "create") {
+			return &fakeProc{c: c, err: errors.New("exit status 128")}, nil
+		}
+		return execStart(sctx, c)
+	}
+	res, err := tr.Fetch(limitCtx(t), filepath.Join(tr.Work, "o.bundle"), nil)
+	if err != nil || res.OK || res.Code != CodeBundleMissing || res.Tip != sh(t, f.srv.repo, "rev-parse", "main") {
+		t.Fatalf("Fetch: %+v, %v", res, err)
 	}
 }
 
@@ -384,7 +403,7 @@ func TestDirSizeChurn(t *testing.T) {
 	}
 	failed := 0
 	for range 1000 {
-		if n, err := dirSize(dir); err != nil || n < 100 {
+		if n, err := dirSize(context.Background(), dir); err != nil || n < 100 {
 			failed++
 			if failed < 3 {
 				t.Logf("dirSize: %d, %v", n, err)
@@ -396,7 +415,7 @@ func TestDirSizeChurn(t *testing.T) {
 	if failed != 0 {
 		t.Fatalf("%d of 1000 walks failed", failed)
 	}
-	if _, err := dirSize(filepath.Join(dir, "missing")); err == nil {
+	if _, err := dirSize(context.Background(), filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("a missing root measured")
 	}
 	// A folder that stays unreadable is still an error.
@@ -405,8 +424,143 @@ func TestDirSizeChurn(t *testing.T) {
 		os.Mkdir(locked, 0o700)
 		os.Chmod(locked, 0)
 		t.Cleanup(func() { os.Chmod(locked, 0o700) })
-		if _, err := dirSize(dir); err == nil {
+		if _, err := dirSize(context.Background(), dir); err == nil {
 			t.Fatal("an unreadable folder measured")
 		}
+	}
+}
+
+// stuckProc is a command that never ends, whatever End does.
+type stuckProc struct{ c Command }
+
+func (stuckProc) Wait() error { select {} }
+func (stuckProc) End() error  { return nil }
+
+// TestStoppedCommandDoesNotEnd: a stopped command that hasn't ended
+// within endWait leaves the run unconfirmed, beside the stop's code, and
+// nothing starts after it.
+func TestStoppedCommandDoesNotEnd(t *testing.T) {
+	old := endWait
+	t.Cleanup(func() { endWait = old })
+	endWait = 100 * time.Millisecond
+	f := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	tr := f.transfer(t, "x-access-token")
+	after := 0
+	stuck := false
+	tr.Start = func(sctx context.Context, c Command) (Process, error) {
+		if stuck {
+			after++
+		}
+		if argsHave(c, "list-heads") {
+			stuck = true
+			go cancel()
+			return stuckProc{c}, nil
+		}
+		return execStart(sctx, c)
+	}
+	start := time.Now()
+	res, err := pushIn(t, tr, ctx, f.bundle, f.id)
+	if err != nil || res.Code != CodeTimedOut || !strings.Contains(res.Unconfirmed, "did not end") || after != 0 {
+		t.Fatalf("%+v, %v, %d started after", res, err, after)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("took %v", took)
+	}
+}
+
+// TestLstatRetry: an entry that can't be read for a moment (access
+// denied while it is deleted) is read again: counted once readable, as
+// nothing once gone; an error that stays is an error.
+func TestLstatRetry(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f")
+	os.WriteFile(p, make([]byte, 100), 0o600)
+	old := lstat
+	t.Cleanup(func() { lstat = old })
+	denied := &os.PathError{Op: "GetFileAttributesEx", Path: p, Err: os.ErrPermission}
+	for name, c := range map[string]struct {
+		fail   int  // reads that fail first
+		gone   bool // then it is gone
+		want   int64
+		wantOK bool
+	}{
+		"readable on the third read": {2, false, 100, true},
+		"gone after two reads":       {2, true, 0, true},
+		"never readable":             {99, false, 0, false},
+	} {
+		n := 0
+		lstat = func(q string) (os.FileInfo, error) {
+			if q != p {
+				return old(q)
+			}
+			n++
+			switch {
+			case n <= c.fail:
+				return nil, denied
+			case c.gone:
+				return nil, &os.PathError{Op: "GetFileAttributesEx", Path: p, Err: os.ErrNotExist}
+			}
+			return old(q)
+		}
+		size, err := dirSize(context.Background(), dir)
+		if (err == nil) != c.wantOK || err == nil && size != c.want {
+			t.Errorf("%s: %d, %v", name, size, err)
+		}
+	}
+}
+
+// TestSizeWatchStopsBetweenEntries: a stop ends a walk that is waiting
+// on unreadable entries, instead of waiting for each in turn.
+func TestSizeWatchStopsBetweenEntries(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 40 {
+		os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%02d", i)), []byte("x"), 0o600)
+	}
+	old := lstat
+	t.Cleanup(func() { lstat = old })
+	// Each entry is readable only on its fifth read: 80 ms of waits each,
+	// about 3.2 s for the 40.
+	var mu sync.Mutex
+	reads := map[string]int{}
+	lstat = func(q string) (os.FileInfo, error) {
+		mu.Lock()
+		reads[q]++
+		n := reads[q]
+		mu.Unlock()
+		if q == dir || n > 4 {
+			return old(q)
+		}
+		return nil, &os.PathError{Op: "GetFileAttributesEx", Path: q, Err: os.ErrPermission}
+	}
+	if n, err := dirSize(context.Background(), dir); err != nil || n != 40 {
+		t.Fatalf("without a stop: %d, %v", n, err)
+	}
+	clear(reads)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	start := time.Now()
+	if _, err := dirSize(ctx, dir); err == nil {
+		t.Fatal("no error")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("the walk took %v after a stop at 50 ms", took)
+	}
+}
+
+// TestRereadAfter: the rereads back off from rereadWait to rereadMax and
+// wait about a second in all, never longer than 2 s.
+func TestRereadAfter(t *testing.T) {
+	var total time.Duration
+	for i := range rereadTries {
+		d := rereadAfter(i)
+		if d < rereadWait || d > rereadMax || (i > 0 && d < rereadAfter(i-1)) {
+			t.Fatalf("try %d waits %v", i, d)
+		}
+		total += d
+	}
+	if total < 900*time.Millisecond || total > 2*time.Second {
+		t.Fatalf("the rereads wait %v in all", total)
 	}
 }

@@ -1284,3 +1284,124 @@ func TestArmAndHoldRace(t *testing.T) {
 		}
 	}
 }
+
+// EndOne keeps the lease: the slot stays in use with its folders, no
+// other Take gets it, and the next run can be armed; Done ends it as
+// usual. A lease already done is refused.
+func TestEndOneKeepsTheLease(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	calls := failEnds(t, 0)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := l.Folders.Path(runfolders.Work)
+	if err := os.WriteFile(filepath.Join(work, "kept"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := l.Arm(); err != nil {
+			t.Fatalf("Arm %d: %v", i, err)
+		}
+		if err := l.Started(&runstart.Run{}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := l.EndOne(&runstart.Run{}, nil, nil)
+		if err != nil || !res.Exited || res.ExitCode != 7 {
+			t.Fatalf("EndOne %d: %+v, %v", i, res, err)
+		}
+		wantState(t, s, 1, InUse)
+		if live, err := s.Live(); err != nil || len(live.Jobs) != 0 {
+			t.Fatalf("a run reported live after its end: %+v, %v", live, err)
+		}
+	}
+	if *calls != 3 {
+		t.Fatalf("%d ends", *calls)
+	}
+	if _, err := os.Stat(filepath.Join(work, "kept")); err != nil {
+		t.Fatalf("work/ was not kept between runs: %v", err)
+	}
+	l2, err := s.Take(false)
+	if err != nil || l2.Slot() != 2 {
+		t.Fatalf("Take: %v, %v; want slot 2", l2, err)
+	}
+	if _, err := s.Take(false); !errors.Is(err, ErrNoFreeSlot) {
+		t.Fatalf("a third Take: %v", err)
+	}
+	if _, err := l.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, s, 1, Free)
+	if _, err := l.EndOne(nil, nil, nil); err == nil {
+		t.Fatal("EndOne after Done")
+	}
+}
+
+// A run's end EndOne can't confirm ends the lease as Done would: the
+// slot out of use, work/ kept, no further run; Tidy frees it once the
+// end is confirmed.
+func TestEndOneUnconfirmed(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	failEnds(t, 2) // EndOne's try and Done's
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.EndOne(&runstart.Run{}, nil, nil); !errors.Is(err, ErrEndNotConfirmed) {
+		t.Fatalf("EndOne: %v", err)
+	}
+	wantState(t, s, 1, OutOfUse)
+	if err := l.Arm(); err == nil {
+		t.Fatal("a run armed after an unconfirmed end")
+	}
+	if _, err := l.EndOne(nil, nil, nil); err == nil {
+		t.Fatal("EndOne after the lease was done")
+	}
+	if _, err := os.Lstat(filepath.Join(c.RunsDir, "1", runfolders.Work)); err != nil {
+		t.Fatalf("work/ removed with the end unconfirmed: %v", err)
+	}
+	s.Tidy()
+	wantState(t, s, 1, Free)
+}
+
+// An end that panics is an end not confirmed: the slots' lock is free
+// (Status answers), the slot out of use. The reason given as unusable is
+// kept: once the end is confirmed, Tidy keeps the slot out of use for
+// it.
+func TestEndOnePanicsAndUnusable(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	orig := endRun
+	t.Cleanup(func() { endRun = orig })
+	panics := 1
+	endRun = func(*runstart.Run) (runstart.EndResult, error) {
+		if panics > 0 {
+			panics--
+			panic("an end that panics")
+		}
+		return runstart.EndResult{JobEmpty: true, JobEnded: true}, nil
+	}
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reason := errors.New("the runner's password was refused")
+	if _, err := l.EndOne(&runstart.Run{}, nil, reason); !errors.Is(err, ErrEndNotConfirmed) {
+		t.Fatalf("EndOne: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { s.Status(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the slots' lock is held after a panic in the end")
+	}
+	s.Tidy()
+	wantState(t, s, 1, OutOfUse)
+	st := s.Status()[0]
+	if !strings.Contains(st.Reason, reason.Error()) {
+		t.Fatalf("the slot's reason: %v; want it to keep %q", st.Reason, reason)
+	}
+}

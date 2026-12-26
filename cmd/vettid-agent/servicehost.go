@@ -21,6 +21,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/access"
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/filexfer"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	"github.com/vettid/vettid-agent/internal/pairing"
@@ -69,6 +70,15 @@ type hostConn struct {
 	// kept run is bound to (callerOf).
 	user string
 }
+
+// fileConn is a client's connection as the file store reads it: its one
+// deadline serves for reads and writes.
+type fileConn struct{ c *hostConn }
+
+func (f fileConn) Read(p []byte) (int, error)         { return f.c.rw.Read(p) }
+func (f fileConn) Write(p []byte) (int, error)        { return f.c.rw.Write(p) }
+func (f fileConn) SetReadDeadline(t time.Time) error  { return f.c.setDeadline(t) }
+func (f fileConn) SetWriteDeadline(t time.Time) error { return f.c.setDeadline(t) }
 
 // callerKey is the context key of the caller a stub's MCP session serves.
 type callerKey struct{}
@@ -122,6 +132,11 @@ func serviceProtectors(dir string) *pairing.Protectors {
 type serviceHost struct {
 	// Dir is the state directory, private to the service's account.
 	Dir string
+	// Files keeps the files the channel's file operation carries (a git
+	// transfer's bundle); set only when transfers are on (AGENT-PLAN
+	// A3.10e), in a folder of the service's own that no runner reads.
+	// Nil: the operation is refused.
+	Files *filexfer.Store
 	// AccessMinutes is the access session asked for (mcp's
 	// --access-minutes; the service's configuration).
 	AccessMinutes int
@@ -497,6 +512,23 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 			return
 		}
 		h.runSession(sessCtx, c.rw, c.user)
+	case channel.OpFile:
+		defer c.close()
+		// As tools: the member only, never one found an administrator, and
+		// bound to its token user.
+		if h.Files == nil || c.user == "" {
+			_ = c.refuse(channel.ErrNotAllowed)
+			return
+		}
+		if h.MemberAdmin != nil && h.MemberAdmin() {
+			h.memberFoundAdmin()
+			_ = c.refuse(channel.ErrMemberIsAdmin)
+			return
+		}
+		if c.accept() != nil {
+			return
+		}
+		_ = h.Files.Serve(fileConn{c}, c.user)
 	case channel.OpStatus:
 		defer c.close()
 		_ = c.setDeadline(time.Now().Add(requestWait))
@@ -800,13 +832,19 @@ func (h *serviceHost) memberFoundAdmin() {
 }
 
 // dropCurrentLink closes the vault link the host keeps, if any, whatever
-// it keeps.
+// it keeps, and clears the file store: the pairing goes.
 func (h *serviceHost) dropCurrentLink() {
 	h.mu.Lock()
 	hl := h.link
 	h.mu.Unlock()
 	if hl != nil {
 		h.dropLink(hl, true)
+	}
+	// The pairing goes (pair, forget, a member found an administrator):
+	// its files go with it, those under way ended, and none of them is
+	// handed out after.
+	if h.Files != nil {
+		h.Files.Clear()
 	}
 }
 

@@ -179,6 +179,21 @@ func (s *Server) toolSet() []*tool {
 			local: true,
 		},
 		{
+			def: gitTransferDef,
+			run: s.gitTransfer,
+			// Listed only where transfers run: in the service, with
+			// GitTransfers, which it sets only when transfers are on
+			// (AGENT-PLAN A3.10e: off by default). Elsewhere not listed.
+			hide:  !s.gitHere(),
+			local: !s.gitHere(),
+			check: func() func(json.RawMessage) *toolOut {
+				if s.gitHere() {
+					return checkGitTransfer
+				}
+				return nil
+			}(),
+		},
+		{
 			def: toolDef{
 				Name:  ToolRequestSecret,
 				Title: "Show an item's values (last resort)",
@@ -594,6 +609,12 @@ func (s *Server) checkStatus(ctx context.Context, args json.RawMessage) *toolOut
 		// request client's results.
 		if o, known, err := s.o.Runs.Status(ctx, *a.RequestID); known {
 			return s.runOutcomeOut(o, err)
+		}
+	}
+	if s.gitHere() {
+		// Likewise a transfer GitTransfers kept.
+		if o, known, err := s.o.GitTransfers.Status(ctx, *a.RequestID); known {
+			return s.gitOutcomeOut(o, err)
 		}
 	}
 	if s.proxiesHere() {

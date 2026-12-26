@@ -42,6 +42,11 @@ func TestAdmit(t *testing.T) {
 		{OpForget, both, true}, // a member who is an administrator may still forget, elevated
 		{OpForget, memberAdmin, false},
 		{OpMCP, nobody, false},
+		{OpFile, member, FileOpOn}, // a file goes as tools do: the member only, once on
+		{OpFile, admin, false},
+		{OpFile, both, false},
+		{OpFile, memberAdmin, false},
+		{OpFile, nobody, false},
 		{OpStatus, member, true},
 		{OpStatus, admin, true},
 		{OpStatus, nobody, false},
@@ -75,7 +80,7 @@ func TestAdmit(t *testing.T) {
 			t.Errorf("Admit(%q, %+v) = %v, want allowed %v", c.op, c.id, err, c.want)
 		}
 		wantErr := ErrNotAllowed
-		if (c.op == OpMCP || c.op == OpPair || c.op == OpShare) && c.id.Member && c.id.HoldsAdmins {
+		if (c.op == OpMCP || (c.op == OpFile && FileOpOn) || c.op == OpPair || c.op == OpShare) && c.id.Member && c.id.HoldsAdmins {
 			wantErr = ErrMemberIsAdmin
 		}
 		if err != nil && !errors.Is(err, wantErr) {
@@ -292,6 +297,26 @@ func TestRefusalClass(t *testing.T) {
 	} {
 		if got := RefusalClass(err); got != want {
 			t.Errorf("RefusalClass(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
+// TestFileOpOff: while FileOpOn is false the file operation is no
+// operation: a hello naming it is not valid, and Admit refuses it as an
+// unknown one, before any member-admin check.
+func TestFileOpOff(t *testing.T) {
+	if FileOpOn {
+		t.Skip("file operations are on")
+	}
+	if OpFile.valid() {
+		t.Fatal("OpFile is valid while off")
+	}
+	for _, id := range []Identity{{Member: true}, {Member: true, HoldsAdmins: true}, {ElevatedAdmin: true}} {
+		if err := Admit(OpFile, id); !errors.Is(err, ErrNotAllowed) {
+			t.Errorf("Admit(OpFile, %+v) = %v, want ErrNotAllowed", id, err)
+		}
+		if err, want := Admit(OpFile, id), Admit(Op("nothing"), id); err != want {
+			t.Errorf("Admit(OpFile, %+v) = %v; an unknown op's is %v", id, err, want)
 		}
 	}
 }

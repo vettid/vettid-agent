@@ -801,3 +801,149 @@ func TestDeviceNameAsLauncher(t *testing.T) {
 		}
 	}
 }
+
+func gitReq() RunRequest {
+	return RunRequest{ItemID: itemID, FieldID: "pw", Program: `C:\Program Files\Git\cmd\git.exe`, SHA256: runHash,
+		Argv: []string{`C:\Program Files\Git\cmd\git.exe`}, How: HowEnv,
+		Git: &RunGit{Op: GitPush, URL: "https://github.com/acme/site.git", Branch: "agent/fix-1"}}
+}
+
+// gitBody is item.run's answer with git's member as given.
+func gitBody(git string) string {
+	return `{"item_id":"` + itemID + `","field_id":"pw","value":"` + secret + `"` + git + `}`
+}
+
+// TestRunGitSent: a transfer's item.run carries git {op, url, branch}
+// and argv [program], how env with no name, no cwd and no env; the
+// answer's git is read into RunValue.Git, and GitMatches compares it
+// with the request.
+func TestRunGitSent(t *testing.T) {
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+		return ok(gitBody(`,"git":{"op":"push","url":"https://github.com/acme/site.git","branch":"agent/fix-1","user":"x-access-token"}`)), nil
+	}, nil)
+	r := gitReq()
+	out, err := e.c.Run(context.Background(), r)
+	if err != nil || out.Result == nil || out.Result.Run == nil {
+		t.Fatalf("Run: %+v, %v", out, err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(e.conn.copies()[0].body), &m); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"op": "item.run", "item_id": itemID, "field_id": "pw", "program": `C:\Program Files\Git\cmd\git.exe`,
+		"sha256": runHash, "argv": []any{`C:\Program Files\Git\cmd\git.exe`}, "how": "env",
+		"git": map[string]any{"op": "push", "url": "https://github.com/acme/site.git", "branch": "agent/fix-1"}}
+	if fmt.Sprint(m) != fmt.Sprint(want) {
+		t.Errorf("sent %v\nwant %v", m, want)
+	}
+	v := out.Result.Run
+	if g := v.Git; g == nil || *g != (RunGitAnswer{"push", "https://github.com/acme/site.git", "agent/fix-1", "x-access-token"}) {
+		t.Fatalf("git %+v", v.Git)
+	}
+	if !v.GitMatches(r.Git) {
+		t.Error("the answer does not match its own request")
+	}
+	for name, g := range map[string]RunGit{
+		"op":          {GitFetch, r.Git.URL, r.Git.Branch},
+		"url":         {GitPush, "https://github.com/acme/site", r.Git.Branch},
+		"branch":      {GitPush, r.Git.URL, "agent/fix-2"},
+		"branch case": {GitPush, r.Git.URL, "Agent/fix-1"},
+	} {
+		if v.GitMatches(&g) {
+			t.Errorf("%s: matched", name)
+		}
+	}
+	if v.GitMatches(nil) || (&RunValue{}).GitMatches(r.Git) || (*RunValue)(nil).GitMatches(r.Git) {
+		t.Error("a missing git matched")
+	}
+}
+
+// TestRunGitAnswerRead: the answer's git is nil when it is missing, has
+// a member missing, given twice (in any case), in another case, of
+// another type, or one more; or when user breaks its rule. The value is
+// still read: the caller starts nothing without git.
+func TestRunGitAnswerRead(t *testing.T) {
+	good := `"op":"fetch","url":"https://h.example/r","branch":"main","user":"`
+	for _, tc := range []struct {
+		git string
+		ok  bool
+	}{
+		{`,"git":{` + good + `x-access-token"}`, true},
+		{`,"git":{` + good + `gitlab+deploy-token-1"}`, true},
+		{`,"git":{` + good + `a.b_c-d+e@f"}`, true},
+		{`,"git":{` + good + strings.Repeat("u", 128) + `"}`, true},
+		{``, false},
+		{`,"git":null`, false},
+		{`,"git":{}`, false},
+		{`,"git":"push"`, false},
+		{`,"git":{` + good + strings.Repeat("u", 129) + `"}`, false},
+		{`,"git":{` + good + `"}`, false},
+		{`,"git":{` + good + `a b"}`, false},
+		{`,"git":{` + good + `a:b"}`, false},
+		{`,"git":{` + good + `a\u0000"}`, false},
+		{`,"git":{"op":"fetch","url":"https://h.example/r","branch":"main"}`, false},
+		{`,"git":{"op":"fetch","url":"https://h.example/r","user":"u","branch":7}`, false},
+		{`,"git":{"op":"fetch","url":"https://h.example/r","branch":"main","user":null}`, false},
+		{`,"git":{"op":null,"url":"https://h.example/r","branch":"main","user":"u"}`, false},
+		{`,"git":{` + good + `u","extra":1}`, false},
+		{`,"git":{` + good + `u","User":"v"}`, false},
+		{`,"git":{"op":"fetch","url":"https://h.example/r","Branch":"main","user":"u"}`, false},
+		{`,"git":{"op":"fetch","url":"https://h.example/r","branch":"main","user":"u","op":"push"}`, false},
+		{`,"git":{` + good + `u"},"GIT":{` + good + `u"}`, false},
+		{`,"Git":{` + good + `u"}`, false},
+	} {
+		body := gitBody(tc.git)
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(body), nil }, nil)
+		out, err := e.c.Run(context.Background(), gitReq())
+		if err != nil || out.Result == nil || string(out.Result.Run.Value) != secret {
+			t.Fatalf("%s: %+v %v", tc.git, out, err)
+		}
+		if got := out.Result.Run.Git != nil; got != tc.ok {
+			t.Errorf("%s: read %v, want %v", tc.git, out.Result.Run.Git, tc.ok)
+		}
+	}
+}
+
+// TestRunGitRequestChecked: a transfer's request in any other form is
+// refused before anything is sent.
+func TestRunGitRequestChecked(t *testing.T) {
+	for name, mod := range map[string]func(*RunRequest){
+		"op":           func(r *RunRequest) { r.Git.Op = "clone" },
+		"op case":      func(r *RunRequest) { r.Git.Op = "Push" },
+		"two args":     func(r *RunRequest) { r.Argv = append(r.Argv, "push") },
+		"stdin":        func(r *RunRequest) { r.How = HowStdin },
+		"file":         func(r *RunRequest) { r.How, r.Name = HowFile, "X" },
+		"name":         func(r *RunRequest) { r.Name = "GIT_PASSWORD" },
+		"cwd":          func(r *RunRequest) { r.Cwd = `C:\work` },
+		"env":          func(r *RunRequest) { r.Env = map[string]string{"A": "b"} },
+		"url host":     func(r *RunRequest) { r.Git.URL = "https://GitHub.com/acme/site.git" },
+		"url scheme":   func(r *RunRequest) { r.Git.URL = "http://github.com/acme/site.git" },
+		"url IP":       func(r *RunRequest) { r.Git.URL = "https://127.1/r" },
+		"url empty":    func(r *RunRequest) { r.Git.URL = "" },
+		"branch":       func(r *RunRequest) { r.Git.Branch = "a..b" },
+		"branch dash":  func(r *RunRequest) { r.Git.Branch = "-x" },
+		"branch empty": func(r *RunRequest) { r.Git.Branch = "" },
+		"pattern":      func(r *RunRequest) { r.Git.Branch = "agent/*" },
+	} {
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(runBody(`"` + secret + `"`)), nil }, nil)
+		r := gitReq()
+		g := *r.Git
+		r.Git = &g
+		mod(&r)
+		_, err := e.c.Run(context.Background(), r)
+		var re *Error
+		if !errors.As(err, &re) || re.Code != "bad_request" {
+			t.Errorf("%s: %v", name, err)
+		}
+		if n := len(e.conn.copies()); n != 0 {
+			t.Errorf("%s: %d sent", name, n)
+		}
+	}
+	// Without git, a name is still needed for env.
+	r := gitReq()
+	r.Git = nil
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return ok(runBody(`"` + secret + `"`)), nil }, nil)
+	if _, err := e.c.Run(context.Background(), r); err == nil {
+		t.Error("env with no name, without git: sent")
+	}
+}

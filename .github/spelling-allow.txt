@@ -5,3 +5,4 @@
 # The token is removed from matching lines of files whose path matches,
 # before the check looks again. Tokens are case-sensitive.
 ^internal/mcp/server\.go$ "notifications/cancelled"  # the MCP method name (wire string)
+^cmd/vettid-agent/stubgit\.go$ notifications/cancelled  # the MCP method name (wire string) the stub watches

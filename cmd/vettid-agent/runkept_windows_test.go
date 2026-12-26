@@ -26,9 +26,11 @@ type fakeJob struct {
 	answer   *fakeAnswer
 	err      error
 	panics   bool
-	block    chan struct{} // if set, begin waits for it
-	inBegin  chan struct{} // if set, closed when begin is entered
-	released chan struct{} // closed at the first release
+	// releasePanics: release panics after recording itself.
+	releasePanics bool
+	block         chan struct{} // if set, begin waits for it
+	inBegin       chan struct{} // if set, closed when begin is entered
+	released      chan struct{} // closed at the first release
 }
 
 func newFakeJob() *fakeJob { return &fakeJob{released: make(chan struct{})} }
@@ -61,9 +63,13 @@ func (j *fakeJob) release(started bool) {
 	j.mu.Lock()
 	j.releases = append(j.releases, started)
 	first := len(j.releases) == 1
+	panics := j.releasePanics
 	j.mu.Unlock()
 	if first {
 		close(j.released)
+	}
+	if panics {
+		panic("a release that panics")
 	}
 }
 
@@ -80,7 +86,9 @@ type fakeAnswer struct {
 	hold      bool
 	forgotten int
 	panics    bool
-	gone      chan struct{} // closed at the first forget
+	// holdPanics: holds panics.
+	holdPanics bool
+	gone       chan struct{} // closed at the first forget
 }
 
 func newFakeAnswer(text string) *fakeAnswer {
@@ -93,7 +101,12 @@ func (a *fakeAnswer) copy() keptAnswer {
 	return &fakeAnswer{text: bytes.Clone(a.text), gone: make(chan struct{})}
 }
 
-func (a *fakeAnswer) holds() bool { return a.hold }
+func (a *fakeAnswer) holds() bool {
+	if a.holdPanics {
+		panic("a holds that panics")
+	}
+	return a.hold
+}
 
 func (a *fakeAnswer) forget() {
 	a.mu.Lock()
@@ -514,4 +527,83 @@ func TestKeptJobAnswerWithError(t *testing.T) {
 	if j.answer.forgets() != 1 {
 		t.Errorf("forgotten %d times", j.answer.forgets())
 	}
+}
+
+// Within its call, an answer that holds nothing is dropped and forgotten
+// at once, not at expiry.
+func TestKeptJobInCallDroppedAtOnce(t *testing.T) {
+	tr := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{})
+	tr.keepFor = time.Hour
+	j := newFakeJob()
+	j.answer = newFakeAnswer("pushed")
+	r := &referred{t: tr, job: j, caller: testMemberSID}
+	_, a, err := tr.startKeptJob(context.Background(), testRunID, r, valueResult("v"))
+	if err != nil || a == nil {
+		t.Fatalf("%+v %v", a, err)
+	}
+	if j.answer.forgets() != 1 || tr.Kept() != 0 {
+		t.Fatalf("forgotten %d, kept %d", j.answer.forgets(), tr.Kept())
+	}
+}
+
+// A release that panics is contained: the entry still ends, is
+// answered, and the count comes back to zero.
+func TestKeptJobReleasePanics(t *testing.T) {
+	tr := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{})
+	tr.keepFor = 20 * time.Millisecond
+	emptied := keptEmptied(tr)
+	j := newFakeJob()
+	j.releasePanics, j.answer = true, newFakeAnswer("x")
+	r := keptJobEntry(t, tr, j)
+	r.late(testRunID, valueResult("v"), nil)
+	signalled(t, j.answer.gone, "the forget at expiry")
+	signalled(t, emptied, "the count's end")
+	if _, rel := j.state(); len(rel) != 1 || !rel[0] {
+		t.Fatalf("releases %v", rel)
+	}
+	// Unclaimed, the same.
+	tr2 := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{})
+	j2 := newFakeJob()
+	j2.releasePanics = true
+	keptJobEntry(t, tr2, j2)
+	tr2.Close()
+	if _, rel := j2.state(); len(rel) != 1 || rel[0] || tr2.Kept() != 0 {
+		t.Fatalf("releases %v, kept %d", rel, tr2.Kept())
+	}
+}
+
+// Between the vault's answer and the claim, the entry is answered with
+// its starting text.
+func TestKeptJobStartingText(t *testing.T) {
+	tr := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{})
+	j := newFakeJob()
+	r := keptJobEntry(t, tr, j)
+	atClaim, goOn := make(chan struct{}), make(chan struct{})
+	tr.beforeClaim = func() { close(atClaim); <-goOn }
+	r.late(testRunID, valueResult("v"), nil)
+	signalled(t, atClaim, "the claim")
+	if p, _, _ := r.jobOutcome(testRunID); p == nil || p.Text != fakeTexts.starting {
+		t.Errorf("starting: %+v", p)
+	}
+	close(goOn)
+	signalled(t, j.released, "the release")
+}
+
+// A panic in the job's code that the in-call answer runs under the
+// entry's lock (here, holds) leaves the lock free: Close returns.
+func TestKeptJobInCallPanicFreesLock(t *testing.T) {
+	tr := newTestToolRuns(&fakeSlotOps{}, &fakeAsker{})
+	j := newFakeJob()
+	j.answer = newFakeAnswer("x")
+	j.answer.holdPanics = true
+	r := &referred{t: tr, job: j, caller: testMemberSID}
+	func() {
+		defer func() { _ = recover() }()
+		tr.startKeptJob(context.Background(), testRunID, r, valueResult("v"))
+	}()
+	closed := make(chan struct{})
+	go func() { tr.Close(); close(closed) }()
+	signalled(t, closed, "Close")
+	r.mu.Lock()
+	r.mu.Unlock()
 }
