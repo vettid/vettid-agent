@@ -989,7 +989,7 @@ func TestStubDownloadAgain(t *testing.T) {
 		t.Fatalf("the file was replaced (%v)", err)
 	}
 
-	// Two at the same time: both answer the one file.
+	// Two at the same time: both get the one file.
 	var wg sync.WaitGroup
 	answers := make([]mcp.GitAnswer, 2)
 	b2 := []byte("another fetched bundle")
@@ -1001,12 +1001,7 @@ func TestStubDownloadAgain(t *testing.T) {
 	wg.Wait()
 	for i, got := range answers {
 		if !got.OK || got.Bundle != filepath.Join(h.g.dir, a2.BundleRef+".bundle") {
-			// A download that finds the other's file while it still has
-			// its part's name too (two names) is refused, never wrong.
-			if got.Error != "bundle_missing" {
-				t.Fatalf("at the same time, %d: %+v", i, got)
-			}
-			t.Logf("at the same time, %d: %s", i, got.Reason)
+			t.Fatalf("at the same time, %d: %+v", i, got)
 		}
 	}
 

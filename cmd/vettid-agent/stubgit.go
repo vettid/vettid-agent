@@ -837,16 +837,21 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	ok = true
 	defer os.Remove(part)
 	// The file is put in place under its final name only if that name is
-	// free: a file already there is never replaced (the agent, or git,
-	// may have it open). One there already is answered only if it is
-	// this bundle, byte for byte.
-	switch err := os.Link(part, final); {
+	// free (placeBundle): a file already there is never replaced (the
+	// agent, or git, may have it open). One there already is answered
+	// only if it is this bundle, byte for byte, with one name; another
+	// download of it may still be putting it in place, so it is looked
+	// at again for a short while (placeLooks).
+	switch err := placeBundle(part, final); {
 	case err == nil:
 	case errors.Is(err, fs.ErrExist):
 		var sum [32]byte
 		copy(sum[:], h.Sum(nil))
-		if !sameBundle(final, n, sum) {
-			return missing("another file has its name")
+		for i := 0; !sameBundle(final, n, sum); i++ {
+			if i == placeLooks || ctx.Err() != nil {
+				return missing("another file has its name")
+			}
+			time.Sleep(placeWait)
 		}
 	default:
 		return missing("the file can't be put in place")
@@ -854,6 +859,14 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	a.Bundle = final
 	return a
 }
+
+// placeLooks and placeWait: how often, and how far apart, a download
+// whose bundle's name is taken looks again at the file there before it
+// is answered as another file (chosen; not in the spec).
+const (
+	placeLooks = 10
+	placeWait  = 20 * time.Millisecond
+)
 
 // partTagBytes: the random part of a part file's name.
 const partTagBytes = 8

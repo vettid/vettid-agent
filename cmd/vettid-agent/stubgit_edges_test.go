@@ -202,3 +202,44 @@ func TestStubCaseVariantNames(t *testing.T) {
 		t.Fatalf("got %q; want the line passed", got)
 	}
 }
+
+// A download whose bundle is there already with a second name (another
+// download putting it in place, elsewhere than Windows) looks again: one
+// that loses its second name within the looks is answered; one that
+// keeps it is refused.
+func TestStubDownloadLooksAgain(t *testing.T) {
+	for _, drops := range []bool{true, false} {
+		h := newStubHarness(t)
+		body := []byte("a fetched bundle")
+		a := h.fetchable(t, body)
+		if err := os.MkdirAll(h.g.dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		final := filepath.Join(h.g.dir, a.BundleRef+".bundle")
+		other := final + ".0011223344556677.part"
+		if err := os.WriteFile(other, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(other, final); err != nil {
+			t.Skipf("no hard links here: %v", err)
+		}
+		done := make(chan struct{})
+		if drops {
+			go func() {
+				defer close(done)
+				time.Sleep(3 * placeWait)
+				os.Remove(other)
+			}()
+		} else {
+			close(done)
+		}
+		got := h.g.download(context.Background(), a)
+		<-done
+		if drops && (!got.OK || got.Bundle != final) {
+			t.Fatalf("the second name gone in time: %+v", got)
+		}
+		if !drops && got.Error != "bundle_missing" {
+			t.Fatalf("a second name kept: %+v", got)
+		}
+	}
+}
