@@ -21,13 +21,25 @@ import (
 // slot kept as for a start that never returned. Its cleanup failing once
 // at Done keeps the slot out of use; Tidy finishes it and frees it.
 func TestGitRefusalRecordedFirst(t *testing.T) {
-	// This build sets the runners' stat entries at the slots' opening,
-	// which checks the folders above the test's own: not what is tested
-	// here (an elevated test's temporary folder fails it).
-	origStat := statableAbove
-	t.Cleanup(func() { statableAbove = origStat })
-	statableAbove = func(*windows.SID, string) error { return nil }
 	f := newRunFixture(t)
+	// This build sets the runners' stat entries when the slots open, and
+	// the fixture's runner is the test's own account, which an elevated
+	// run's entries refuse; not what is tested here. The slots are
+	// opened again in a new state folder with no run account found
+	// (no entries); the look-up is the fixture's again for the starts.
+	f.ss.Close()
+	dir, svc := testStateDir(t)
+	fixtureSID := localSID
+	localSID = func(string, int) (*windows.SID, bool, error) { return nil, false, nil }
+	f.dir, f.logon.dir = dir, dir
+	f.ss = openSlots("test", dir, svc, testLog)
+	if err := f.ss.setRunners([][]byte{[]byte("Aa1!-one"), []byte("Bb2@-two")}); err != nil {
+		t.Fatal(err)
+	}
+	f.ss.Close()
+	f.ss = openSlots("test", dir, svc, testLog)
+	localSID = fixtureSID
+	t.Cleanup(f.ss.Close)
 	useGitStandIn(t)
 	var tries atomic.Int32
 	refusal := runstart.PendingError(runstart.StepLauncherResume, errors.New("a refusal after the launcher's creation"), func() error {
