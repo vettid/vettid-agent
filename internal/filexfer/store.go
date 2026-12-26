@@ -133,6 +133,12 @@ func (o *op) isEnded() bool {
 	return o.ended
 }
 
+// MinFree is the free space an upload or a fetched bundle must leave on
+// the store's volume, after the files under way: a full disk would stop
+// the service's state and logs, and the run's own work folder (chosen;
+// not in the spec).
+const MinFree = 512 << 20
+
 // Store is the files of one pairing's service.
 type Store struct {
 	dir string
@@ -140,6 +146,9 @@ type Store struct {
 	now     func() time.Time
 	free    func(dir string) (uint64, error)
 	maxSize int64
+	// minFree is the free space a new file must leave on the store's
+	// volume, after the files under way (MinFree).
+	minFree uint64
 	// remove deletes a file (os.Remove); replaced by tests.
 	remove func(string) error
 	// beforePublish, set by tests only, runs as publish begins.
@@ -171,7 +180,7 @@ func Open(dir string) (*Store, error) {
 			return nil, fmt.Errorf("emptying %s: %w", dir, err)
 		}
 	}
-	return &Store{dir: dir, now: time.Now, free: freeSpace, maxSize: MaxBundle, remove: os.Remove,
+	return &Store{dir: dir, now: time.Now, free: freeSpace, maxSize: MaxBundle, minFree: MinFree, remove: os.Remove,
 		files: map[string]*entry{}, ops: map[*op]struct{}{}}, nil
 }
 
@@ -292,7 +301,7 @@ func (s *Store) reserve(gen uint64, dir Direction, user string, size int64) (str
 	if dir == Up && s.pending() >= MaxPending {
 		return "", nil, nil, ErrTooMany
 	}
-	if free, err := s.free(s.dir); err != nil || free < s.reserved()+uint64(size) {
+	if free, err := s.free(s.dir); err != nil || free < s.reserved()+uint64(size)+s.minFree {
 		return "", nil, nil, ErrNoRoom
 	}
 	ref, err := newRef()

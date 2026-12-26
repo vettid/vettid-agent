@@ -29,6 +29,7 @@ func newStore(t *testing.T) (*Store, *clock) {
 	}
 	c := &clock{t: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
 	s.now = c.now
+	s.minFree = 0 // the tests that count free space set their own
 	return s, c
 }
 
