@@ -999,7 +999,9 @@ jobs:
           echo "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6  sc.tgz" | sha256sum -c -
           tar -xzf sc.tgz shellcheck-v0.11.0/shellcheck
       - name: shellcheck scripts/
-        run: ./shellcheck-v0.11.0/shellcheck --version && ./shellcheck-v0.11.0/shellcheck scripts/*
+        # The files directly in scripts/, and the domain test kit's shell
+        # scripts (its other files are PowerShell and CloudFormation).
+        run: ./shellcheck-v0.11.0/shellcheck --version && find scripts -maxdepth 1 -type f -exec ./shellcheck-v0.11.0/shellcheck {} + && ./shellcheck-v0.11.0/shellcheck scripts/domain-test-kit/*.sh
 
   gitleaks:
     # Pinned binary over the full history (the gitleaks action fails on a
