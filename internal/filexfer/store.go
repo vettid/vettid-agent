@@ -411,7 +411,10 @@ func (s *Store) drop(ref string) {
 }
 
 // usable is ref's entry if it is whole, of this generation, of dir and
-// for user. The caller holds mu.
+// for user. The caller holds mu. Its generation check, like publish's
+// checks of the generation and of an ended operation, is a second
+// guard: Clear removes every entry too, so an entry of an older
+// generation is not found in the first place.
 func (s *Store) usable(ref, user string, dir Direction) *entry {
 	e := s.files[ref]
 	if e == nil || e.dir != dir || e.user != user || e.path == "" || e.gen != s.gen {
