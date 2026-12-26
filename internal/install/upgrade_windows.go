@@ -304,6 +304,11 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	if err := adminOnlyFolders(u.ProgramDir); err != nil {
 		return stop("the program folder: %w", err)
 	}
+	// A domain member's own token, checked by the installed program, in
+	// the folder just checked.
+	if err := checkMemberToken(m, filepath.Join(u.ProgramDir, programName)); err != nil {
+		return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, err)
+	}
 	sids := map[int]*windows.SID{}
 	for slot := 1; slot <= runner.Slots; slot++ {
 		name, err := runner.Name(n, slot)

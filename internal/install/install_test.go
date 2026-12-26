@@ -32,8 +32,12 @@ func TestRefusal(t *testing.T) {
 	if got := Refusal(fmt.Errorf("%w: no account %q", ErrNotUser, "bob"), "bob"); !strings.HasPrefix(got, "bob is not a user account on this computer.") {
 		t.Errorf("not a user: %q", got)
 	}
-	if got := Refusal(fmt.Errorf("%w: DOM\\bob", ErrNotLocal), "DOM\\bob"); !strings.HasPrefix(got, "DOM\\bob is a domain or work account.") || !strings.Contains(got, "local standard account") {
-		t.Errorf("not local: %q", got)
+	if got := Refusal(fmt.Errorf("%w: AzureAD\\bob", ErrEntraID), "AzureAD\\bob"); !strings.HasPrefix(got, "AzureAD\\bob is a work account (Entra ID).") || !strings.Contains(got, "local standard account") {
+		t.Errorf("Entra ID: %q", got)
+	}
+	if got := Refusal(fmt.Errorf("%w: the S4U logon (Kerberos): %v", ErrTokenNotBuilt, errors.New("no logon servers")), "DOM\\bob"); !strings.HasPrefix(got, "DOM\\bob is a domain account.") ||
+		!strings.Contains(got, "(the S4U logon (Kerberos): no logon servers)") || !strings.Contains(got, "installs only for an account it has checked") {
+		t.Errorf("token not built: %q", got)
 	}
 	if got := Refusal(fmt.Errorf("%w: this installer's elevation type is 3", ErrNotElevated), "bob"); got != "This must run with an administrator's full rights, given at a User Account Control prompt: in an administrator account, open a prompt with \"Run as administrator\" and run this there. SYSTEM never gets its rights through that prompt, nor, unless Admin Approval Mode is turned on for it, does the built-in Administrator: use another administrator account. If User Account Control was turned on recently, restart the computer first." {
 		t.Errorf("not elevated: %q", got)

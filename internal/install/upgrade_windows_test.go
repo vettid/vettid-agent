@@ -238,6 +238,10 @@ type fakeUpgrade struct {
 	addPreWrite       bool // addErr comes before any write: nothing given
 	addExtra          string
 	undone            int
+	// tokenChecked is what CheckMemberToken was asked: member SID and
+	// program; tokenErr its answer.
+	tokenChecked []string
+	tokenErr     error
 }
 
 func newFakeUpgrade(t *testing.T) *fakeUpgrade {
@@ -261,6 +265,12 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 			serviceDisabledNow, refreshShortcuts, holdUpdate, holdRead = r, u, v, w
 			serviceGrant, serviceGrantUndo, lsaRights, lsaAddRights, lsaRemoveRights = x, y, z1, z2, z3
 		})
+	}
+	oldToken := checkMemberToken
+	t.Cleanup(func() { checkMemberToken = oldToken })
+	checkMemberToken = func(m Member, program string) error {
+		f.tokenChecked = append(f.tokenChecked, m.SID+" "+program)
+		return f.tokenErr
 	}
 	// The right is there unless a test says otherwise; reads aren't
 	// logged.
@@ -450,14 +460,15 @@ func TestUpgradeChecks(t *testing.T) {
 		set  func(f *fakeUpgrade)
 		want string
 	}{
-		"no service":      {func(f *fakeUpgrade) { f.exists = false }, "the pairing is not installed"},
-		"the member":      {func(f *fakeUpgrade) { f.checkMember = func(Member) error { return ErrAdministrator } }, "no longer passes install's checks"},
-		"not install's":   {func(f *fakeUpgrade) { f.checkErr = errors.New("another program") }, "not as install makes it"},
-		"a run account":   {func(f *fakeUpgrade) { f.problems = []string{"its password expires"} }, "its password expires"},
-		"no run account":  {func(f *fakeUpgrade) { delete(f.sids, 2) }, "is not there"},
-		"another SID":     {func(f *fakeUpgrade) { f.record = map[int]*windows.SID{1: f.sids[1], 2: other} }, "not this install's account"},
-		"a bad record":    {func(f *fakeUpgrade) { f.recordErr = errors.New("it lets S-1-1-0 change it") }, "lets S-1-1-0"},
-		"the same folder": {func(f *fakeUpgrade) { f.src = filepath.Join(f.pf, "VettID", "work") }, "is the installed program"},
+		"no service":             {func(f *fakeUpgrade) { f.exists = false }, "the pairing is not installed"},
+		"the member":             {func(f *fakeUpgrade) { f.checkMember = func(Member) error { return ErrAdministrator } }, "no longer passes install's checks"},
+		"the member's own token": {func(f *fakeUpgrade) { f.tokenErr = fmt.Errorf("%w: by its own token", ErrAdministrator) }, "no longer passes install's checks"},
+		"not install's":          {func(f *fakeUpgrade) { f.checkErr = errors.New("another program") }, "not as install makes it"},
+		"a run account":          {func(f *fakeUpgrade) { f.problems = []string{"its password expires"} }, "its password expires"},
+		"no run account":         {func(f *fakeUpgrade) { delete(f.sids, 2) }, "is not there"},
+		"another SID":            {func(f *fakeUpgrade) { f.record = map[int]*windows.SID{1: f.sids[1], 2: other} }, "not this install's account"},
+		"a bad record":           {func(f *fakeUpgrade) { f.recordErr = errors.New("it lets S-1-1-0 change it") }, "lets S-1-1-0"},
+		"the same folder":        {func(f *fakeUpgrade) { f.src = filepath.Join(f.pf, "VettID", "work") }, "is the installed program"},
 		"the source folder": {func(f *fakeUpgrade) {
 			sourceCheck = func(string) error { return errors.New("Users may add files to it") }
 		}, "only an administrator can change"},
@@ -475,6 +486,24 @@ func TestUpgradeChecks(t *testing.T) {
 			f.programIs(t, "x")
 			f.holdIs(t, false)
 		})
+	}
+}
+
+// The member's own token is checked by the installed program, before the
+// hold: a refusal is the member's.
+func TestUpgradeChecksMemberToken(t *testing.T) {
+	f := newFakeUpgrade(t)
+	if _, err := f.upgrade(); err != nil {
+		t.Fatal(err)
+	}
+	want := " " + filepath.Join(f.pf, "VettID", "work", programName)
+	if len(f.tokenChecked) != 1 || !strings.HasPrefix(f.tokenChecked[0], "S-1-") || !strings.HasSuffix(f.tokenChecked[0], want) {
+		t.Errorf("checked %q, want the member's SID and%s", f.tokenChecked, want)
+	}
+	f = newFakeUpgrade(t)
+	f.tokenErr = fmt.Errorf("%w: no logon servers", ErrTokenNotBuilt)
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrTokenNotBuilt) {
+		t.Errorf("refused: %v", err)
 	}
 }
 

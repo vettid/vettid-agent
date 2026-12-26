@@ -32,9 +32,17 @@ var (
 	// ErrNotUser: the name is not a user account (a group, a computer, a
 	// built-in or service account).
 	ErrNotUser = errors.New("not a user account")
-	// ErrNotLocal: the member is a domain or Entra ID account, not one of
-	// this computer's own. (chosen; not in the spec)
-	ErrNotLocal = errors.New("not an account of this computer")
+	// ErrEntraID: the member is an Entra ID account. A token built for it
+	// may lack the cloud groups and roles that can be in Administrators,
+	// so it is refused (the lead's call, GC #35414). (chosen; not in the
+	// spec)
+	ErrEntraID = errors.New("an Entra ID account")
+	// ErrTokenNotBuilt: the member is a domain account and its own token,
+	// which the check needs, could not be built or read: no domain
+	// controller reached, the account unknown or disabled, the logon
+	// refused by policy... There is no fallback to a lookup by name
+	// (owner b, GC #27772). (chosen; not in the spec)
+	ErrTokenNotBuilt = errors.New("the member's token could not be built")
 	// ErrNotElevated: the installer's own token is not a full elevated
 	// one, so User Account Control is not in force for it (off but not yet
 	// restarted, or not run as administrator). (chosen; not in the spec)
@@ -133,9 +141,12 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrPrivileged):
 		// (chosen; not in the spec)
 		return user + " holds a right on this computer that lets a program read or replace other accounts' files (" + detail(err) + "). The connector cannot protect its keys from such an account. Name a standard account with no such right, and run this again."
-	case errors.Is(err, ErrNotLocal):
+	case errors.Is(err, ErrEntraID):
 		// (chosen; not in the spec)
-		return user + " is a domain or work account. The connector can check administrator rights only for an account of this computer, so it cannot be installed for this one. Make a local standard account for the agent, and run this again naming it."
+		return user + " is a work account (Entra ID). The connector can't yet check whether such an account is an administrator on this computer, so it cannot be installed for this one. Make a local standard account for the agent, and run this again naming it."
+	case errors.Is(err, ErrTokenNotBuilt):
+		// (chosen; not in the spec)
+		return user + " is a domain account. To check that it is not an administrator here, the connector asks Windows for its sign-in token from the domain, and that could not be done (" + detail(err) + "). It installs only for an account it has checked. Connect this computer to the domain's network, and run this again; or make a local standard account for the agent and name it."
 	case errors.Is(err, ErrInstalled):
 		// (chosen; not in the spec)
 		return "A connector of this name is already installed on this computer (" + detail(err) + "). Choose another name, or remove that one first."
@@ -179,7 +190,7 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrProgramsLink, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
+	for _, e := range []error{ErrNotChecked, ErrTokenNotBuilt, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrProgramsLink, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

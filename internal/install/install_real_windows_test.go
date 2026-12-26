@@ -46,8 +46,15 @@ func TestInstallRollbackReal(t *testing.T) {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	n := "roll" + hex.EncodeToString(b)
-	old := installSteps
-	t.Cleanup(func() { installSteps = old })
+	old, oldToken := installSteps, checkMemberToken
+	t.Cleanup(func() { installSteps, checkMemberToken = old, oldToken })
+	// The member is made up, not of this computer: its token check is
+	// faked, and must be asked with the installed program.
+	var tokenChecked []string
+	checkMemberToken = func(m Member, program string) error {
+		tokenChecked = append(tokenChecked, program)
+		return nil
+	}
 	installSteps = func(o Options, in *Installed) ([]step, error) {
 		steps, err := realSteps(o, in)
 		if err != nil {
@@ -61,6 +68,9 @@ func TestInstallRollbackReal(t *testing.T) {
 	_, err = Install(Options{Name: n, Member: Member{Name: `PC\bob`, SID: "S-1-5-21-1-2-3-1001"}, Program: prog})
 	if !errors.Is(err, ErrInstallFailed) || !strings.Contains(err.Error(), "a failing step: made to fail; what it had made was undone") {
 		t.Fatalf("Install: %v", err)
+	}
+	if len(tokenChecked) != 1 || !strings.HasSuffix(tokenChecked[0], `\VettID\`+n+`\`+programName) {
+		t.Errorf("the token check asked with %q", tokenChecked)
 	}
 	name := channel.ServiceName(n)
 	if exists, err := realServiceExists(name); err != nil || exists {
@@ -249,7 +259,7 @@ func TestConfigStepRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Written to the test's folder, it is not where the service reads it.
-	if err := s[2].do(); err == nil || !strings.Contains(err.Error(), "reading it back") {
+	if err := s[stepIndex(t, s, "the configuration file ")].do(); err == nil || !strings.Contains(err.Error(), "reading it back") {
 		t.Fatalf("do: %v", err)
 	}
 	if _, err := os.Lstat(in.Config); !errors.Is(err, os.ErrNotExist) {

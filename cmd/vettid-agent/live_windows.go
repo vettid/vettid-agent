@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	installer "github.com/vettid/vettid-agent/internal/install"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/sweep"
@@ -481,5 +482,21 @@ func statusUpgradeHold(n string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "Pairing %s's runs are held by an upgrade or repair, and its service's start may be disabled: one is running, or one stopped part way. If none is running, an administrator runs the upgrade again, or, from the installed program, vettid-agent install --repair --name %s.\n", n, n)
+	return 1
+}
+
+// statusMemberCheckLeft says whether the member-check service of an
+// install is there: one running now, or one an interrupted install left.
+// The next install or an uninstall removes it.
+var statusMemberCheckLeft = func(stdout, stderr io.Writer) int {
+	left, err := installer.MemberCheckServiceLeft()
+	switch {
+	case err != nil:
+		fmt.Fprintf(stderr, "vettid-agent status: whether install's member-check service %s is there could not be read: %v\n", installer.MemberCheckService, err)
+		return 1
+	case !left:
+		return 0
+	}
+	fmt.Fprintf(stdout, "Install's member-check service %s is there: an install is running, or one stopped part way. If none is running, the next install or an uninstall removes it.\n", installer.MemberCheckService)
 	return 1
 }
