@@ -1060,8 +1060,8 @@ func inService(t *testing.T, prefix string, scs []scenario, wait time.Duration, 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if keepServiceDir.Load() {
-			t.Errorf("%s is left in place: what acts in it was not confirmed stopped", dir)
+		if serviceDirKept(dir) {
+			t.Errorf("%s is left in place: what acts in it was not confirmed stopped, or a mount point under it not confirmed gone", dir)
 			return
 		}
 		if err := os.RemoveAll(dir); err != nil {
