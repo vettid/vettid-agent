@@ -1,11 +1,13 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/leash/request"
 )
@@ -15,6 +17,19 @@ type fakeGit struct {
 	calls    []GitCall
 	transfer func(GitCall) (*GitOutcome, error)
 	status   func(string) (*GitOutcome, bool, error)
+	dropped  []string
+}
+
+func (f *fakeGit) Discard(_ context.Context, ref string) {
+	f.mu.Lock()
+	f.dropped = append(f.dropped, ref)
+	f.mu.Unlock()
+}
+
+func (f *fakeGit) droppedRefs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.dropped)
 }
 
 func (f *fakeGit) Transfer(_ context.Context, c GitCall) (*GitOutcome, error) {
@@ -194,4 +209,82 @@ func TestGitBadArguments(t *testing.T) {
 func equalCall(a, b GitCall) bool {
 	return a.ItemID == b.ItemID && a.FieldID == b.FieldID && a.Op == b.Op && a.URL == b.URL && a.Branch == b.Branch &&
 		a.ID == b.ID && a.BundleRef == b.BundleRef && slices.Equal(a.Have, b.Have) && a.Seconds == b.Seconds
+}
+
+// TestGitRefusedDropsBundle: a push refused before GitTransfers is asked
+// (its form, the rate limit, the calls in flight) drops the bundle it
+// named at once; a call that reaches Transfer, or another tool, doesn't.
+func TestGitRefusedDropsBundle(t *testing.T) {
+	block := make(chan struct{})
+	g := &fakeGit{transfer: func(c GitCall) (*GitOutcome, error) {
+		if c.Op == "fetch" {
+			<-block
+		}
+		return pushed(c)
+	}}
+	s := newSession(t, &fakeRequests{}, func(o *Options) {
+		o.InService, o.GitTransfers = true, g
+		// 4 calls, MaxInFlight fetches and 1 refused beyond them; the
+		// next is over the rate.
+		o.Burst, o.Rate = MaxInFlight+5, 0.001
+	})
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			close(block)
+		}
+	})
+	s.init()
+	// Reached Transfer: nothing dropped here.
+	if sc, isErr := s.toolCall(1, ToolGitTransfer, gitPush); isErr || sc["ok"] != true {
+		t.Fatalf("a good push: %v", sc)
+	}
+	// Its form: refused, its bundle dropped.
+	bad := strings.Replace(gitPush, `"agent/x"`, `"a..b"`, 1)
+	if sc, isErr := s.toolCall(2, ToolGitTransfer, bad); !isErr || sc["code"] != "bad_request" {
+		t.Fatalf("a bad push: %v", sc)
+	}
+	// Another tool, and a reference not in its form: nothing.
+	s.toolCall(3, ToolConnectionInfo, `{"bundle_ref":"`+gitRef+`"}`)
+	s.toolCall(4, ToolGitTransfer, strings.Replace(bad, gitRef, "ABC", 1))
+	if got := g.droppedRefs(); !slices.Equal(got, []string{gitRef}) {
+		t.Fatalf("after the form refusal: %v", got)
+	}
+	// The calls in flight: MaxInFlight fetches wait in Transfer.
+	for i := 0; i < MaxInFlight; i++ {
+		s.send(`{"jsonrpc":"2.0","id":` + itoa(100+i) + `,"method":"tools/call","params":{"name":"` + ToolGitTransfer + `","arguments":` + gitFetch + `}}`)
+	}
+	for deadline := time.Now().Add(5 * time.Second); len(g.seen()) < MaxInFlight+1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d calls in flight", len(g.seen())-1)
+		}
+	}
+	other := "ffeeddccbbaa99887766554433221100"
+	s.send(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"` + ToolGitTransfer + `","arguments":` + strings.Replace(gitPush, gitRef, other, 1) + `}}`)
+	if raw := s.recvRaw(); !bytes.Contains(raw, []byte(`rate_limited_local`)) {
+		t.Fatalf("beyond the calls in flight: %s", raw)
+	}
+	if got := g.droppedRefs(); !slices.Equal(got, []string{gitRef, other}) {
+		t.Fatalf("after the calls in flight: %v", got)
+	}
+	close(block)
+	released = true
+	for i := 0; i < MaxInFlight; i++ {
+		s.recvRaw()
+	}
+	// The rate limit: the burst is spent.
+	third := "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+	if sc, isErr := s.toolCall(10, ToolGitTransfer, strings.Replace(gitPush, gitRef, third, 1)); !isErr || sc["code"] != "rate_limited_local" {
+		t.Fatalf("over the rate: %v", sc)
+	}
+	if got := g.droppedRefs(); !slices.Equal(got, []string{gitRef, other, third}) {
+		t.Fatalf("after the rate limit: %v", got)
+	}
+	// Another tool refused for the rate, with a bundle_ref member: nothing.
+	if sc, isErr := s.toolCall(11, ToolConnectionInfo, `{"bundle_ref":"`+gitRef+`"}`); !isErr || sc["code"] != "rate_limited_local" {
+		t.Fatalf("another tool over the rate: %v", sc)
+	}
+	if got := g.droppedRefs(); len(got) != 3 {
+		t.Fatalf("after another tool's refusal: %v", got)
+	}
 }

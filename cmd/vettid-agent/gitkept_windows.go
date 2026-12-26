@@ -125,6 +125,14 @@ func (g toolGits) Transfer(ctx context.Context, c mcp.GitCall) (*mcp.GitOutcome,
 	return gitOutcome(t.startKeptJob(ctx, out.RequestID, r, out.Result))
 }
 
+// Discard is mcp.GitTransfers' Discard: only an upload of this caller's
+// not yet taken goes.
+func (g toolGits) Discard(ctx context.Context, ref string) {
+	if caller := callerOf(ctx); caller != "" {
+		g.t.files.Discard(ref, caller)
+	}
+}
+
 // Status is mcp.GitTransfers' Status: a transfer kept for this caller,
 // only as a transfer.
 func (g toolGits) Status(ctx context.Context, id string) (*mcp.GitOutcome, bool, error) {

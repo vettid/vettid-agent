@@ -520,6 +520,19 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 			_ = c.refuse(channel.ErrNotAllowed)
 			return
 		}
+		// Bound to the pairing it is admitted in: the store's generation
+		// is read first, then pair or forget is looked for. One that
+		// starts after the look clears the store, which refuses this
+		// channel's request (filexfer.Store.ServeFor); none is admitted
+		// while one runs or waits.
+		gen := h.Files.Gen()
+		h.mu.Lock()
+		excl := h.exclusive
+		h.mu.Unlock()
+		if excl {
+			_ = c.refuse(channel.ErrInUse)
+			return
+		}
 		if h.MemberAdmin != nil && h.MemberAdmin() {
 			h.memberFoundAdmin()
 			_ = c.refuse(channel.ErrMemberIsAdmin)
@@ -528,7 +541,7 @@ func (h *serviceHost) handle(ctx context.Context, c *hostConn) {
 		if c.accept() != nil {
 			return
 		}
-		_ = h.Files.Serve(fileConn{c}, c.user)
+		_ = h.Files.ServeFor(fileConn{c}, c.user, gen)
 	case channel.OpStatus:
 		defer c.close()
 		_ = c.setDeadline(time.Now().Add(requestWait))
