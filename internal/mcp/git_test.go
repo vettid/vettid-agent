@@ -16,8 +16,11 @@ type fakeGit struct {
 	mu       sync.Mutex
 	calls    []GitCall
 	transfer func(GitCall) (*GitOutcome, error)
-	status   func(string) (*GitOutcome, bool, error)
-	dropped  []string
+	// transferCtx, when set, is used instead of transfer, with the
+	// call's context.
+	transferCtx func(context.Context, GitCall) (*GitOutcome, error)
+	status      func(string) (*GitOutcome, bool, error)
+	dropped     []string
 }
 
 func (f *fakeGit) Discard(_ context.Context, ref string) {
@@ -32,10 +35,13 @@ func (f *fakeGit) droppedRefs() []string {
 	return slices.Clone(f.dropped)
 }
 
-func (f *fakeGit) Transfer(_ context.Context, c GitCall) (*GitOutcome, error) {
+func (f *fakeGit) Transfer(ctx context.Context, c GitCall) (*GitOutcome, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, c)
 	f.mu.Unlock()
+	if f.transferCtx != nil {
+		return f.transferCtx(ctx, c)
+	}
 	return f.transfer(c)
 }
 

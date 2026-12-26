@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -38,25 +39,31 @@ func TestGitNotOutsideTheService(t *testing.T) {
 
 // A push refused because its id is in progress drops the bundle it
 // named, and so does one canceled while it runs (once it returns); the
-// call in progress keeps its own.
+// call in progress keeps its own. The call in progress returns only
+// when its own context ends (the cancel itself, not the cancel line's
+// being read), or after a time limit.
 func TestGitDuplicateAndCanceledDropBundle(t *testing.T) {
-	block := make(chan struct{})
 	entered := make(chan struct{}, 4)
-	g := &fakeGit{transfer: func(c GitCall) (*GitOutcome, error) {
+	g := &fakeGit{transferCtx: func(ctx context.Context, c GitCall) (*GitOutcome, error) {
 		entered <- struct{}{}
-		<-block
-		return pushed(c)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Second):
+			return pushed(c)
+		}
 	}}
 	s := newSession(t, &fakeRequests{}, func(o *Options) { o.InService, o.GitTransfers = true, g })
-	released := false
-	t.Cleanup(func() {
-		if !released {
-			close(block)
-		}
-	})
+	// Run before the session's own cleanup: an answer nobody reads
+	// fails its write rather than holding the session's end.
+	t.Cleanup(func() { s.outW.Close() })
 	s.init()
 	s.send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"` + ToolGitTransfer + `","arguments":` + gitPush + `}}`)
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call did not reach Transfer")
+	}
 	other := "ffeeddccbbaa99887766554433221100"
 	s.send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"` + ToolGitTransfer + `","arguments":` + strings.Replace(gitPush, gitRef, other, 1) + `}}`)
 	if raw := s.recvRaw(); !bytes.Contains(raw, []byte("in progress")) {
@@ -66,8 +73,6 @@ func TestGitDuplicateAndCanceledDropBundle(t *testing.T) {
 		t.Fatalf("after the refused duplicate: %v", got)
 	}
 	s.send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`)
-	close(block)
-	released = true
 	for deadline := time.Now().Add(5 * time.Second); len(g.droppedRefs()) < 2; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("after the cancel: %v", g.droppedRefs())
