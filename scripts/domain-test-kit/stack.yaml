@@ -1,0 +1,330 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  VettID agent connector, domain-member test (AGENT-PLAN A5.5). Throwaway:
+  one domain controller and one member computer in a network of their
+  own, with no internet gateway, no NAT and no peering. Commands reach
+  them only through Run Command (VPC endpoints); no sessions. Both
+  machines terminate themselves at EndAt (Windows shutdown and an
+  EventBridge Scheduler terminate, whichever comes first). down.sh
+  removes everything.
+
+Parameters:
+  EndAt:
+    Type: String
+    Description: UTC time the machines end, yyyy-mm-ddThh:mm:ss (up.sh sets now + 24 h)
+    AllowedPattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$"
+  OperatorArn:
+    Type: String
+    Description: ARN of the principal running up.sh/run.sh, the only one allowed to the bucket from outside the VPC
+  WindowsAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-windows-latest/Windows_Server-2025-English-Full-Base
+  DcInstanceType:
+    Type: String
+    Default: t3.medium
+  MemberInstanceType:
+    Type: String
+    Default: t3.large
+
+Resources:
+  # ---- Network: private only. ----
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.77.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }, { Key: purpose, Value: vettid-domain-test }]
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  RouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable }
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref RouteTable]
+  EndpointSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Systems Manager endpoints, from the lab only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{ IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 10.77.0.0/16 }]
+      SecurityGroupEgress: [{ IpProtocol: "-1", CidrIp: 127.0.0.1/32 }]
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssm
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref Subnet]
+      SecurityGroupIds: [!Ref EndpointSg]
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssmmessages
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref Subnet]
+      SecurityGroupIds: [!Ref EndpointSg]
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ec2messages
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref Subnet]
+      SecurityGroupIds: [!Ref EndpointSg]
+  # The two machines talk to each other freely; out of the lab only 443
+  # (which reaches nothing but the endpoints and S3: there is no route
+  # out) and Windows activation's link-local KMS.
+  LabSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: The two lab machines
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 10.77.0.0/16 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+        - { IpProtocol: tcp, FromPort: 1688, ToPort: 1688, CidrIp: 169.254.169.250/31 }
+  LabSgSelf:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: { GroupId: !Ref LabSg, IpProtocol: "-1", SourceSecurityGroupId: !Ref LabSg }
+
+  # ---- The kit bucket: scripts in, the join blob between the two, the
+  # test build in, results out. Only from the lab's S3 endpoint or the
+  # operator. ----
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 } }]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      LifecycleConfiguration: { Rules: [{ Status: Enabled, ExpirationInDays: 2 }] }
+      Tags: [{ Key: purpose, Value: vettid-domain-test }]
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: LabEndpointOrOperatorOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition:
+              StringNotEquals: { "aws:SourceVpce": !Ref S3Endpoint }
+              ArnNotEquals: { "aws:PrincipalArn": !Ref OperatorArn }
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # ---- Roles: what the SSM agent needs for Run Command (no parameter
+  # reads, unlike AmazonSSMManagedInstanceCore), plus each machine's own
+  # part of the bucket and of the password parameters. ----
+  AgentPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - ssm:UpdateInstanceInformation
+              - ssm:ListAssociations
+              - ssm:ListInstanceAssociations
+              - ssm:UpdateInstanceAssociationStatus
+              - ssm:UpdateAssociationStatus
+              - ssm:DescribeAssociation
+              - ssm:DescribeDocument
+              - ssm:GetDocument
+              - ssm:PutComplianceItems
+              - ssm:PutConfigurePackageResult
+              - ec2messages:AcknowledgeMessage
+              - ec2messages:DeleteMessage
+              - ec2messages:FailMessage
+              - ec2messages:GetEndpoint
+              - ec2messages:GetMessages
+              - ec2messages:SendReply
+              - ssmmessages:CreateControlChannel
+              - ssmmessages:OpenControlChannel
+            Resource: "*"
+  DcRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [!Ref AgentPolicy]
+      Policies:
+        - PolicyName: dc
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: s3:GetObject, Resource: !Sub "${Bucket.Arn}/kit/*" }
+              - { Effect: Allow, Action: s3:PutObject, Resource: [!Sub "${Bucket.Arn}/odj/*", !Sub "${Bucket.Arn}/status/*"] }
+              - Effect: Allow
+                Action: [ssm:PutParameter]
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/vtlab/${AWS::StackName}/*"
+  MemberRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [!Ref AgentPolicy]
+      Policies:
+        - PolicyName: member
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: s3:GetObject, Resource: [!Sub "${Bucket.Arn}/kit/*", !Sub "${Bucket.Arn}/build/*", !Sub "${Bucket.Arn}/odj/*", !Sub "${Bucket.Arn}/status/*"] }
+              - { Effect: Allow, Action: s3:DeleteObject, Resource: !Sub "${Bucket.Arn}/odj/*" }
+              - { Effect: Allow, Action: s3:PutObject, Resource: [!Sub "${Bucket.Arn}/results/*", !Sub "${Bucket.Arn}/status/*"] }
+              - { Effect: Allow, Action: s3:ListBucket, Resource: !GetAtt Bucket.Arn }
+              - Effect: Allow
+                Action: [ssm:GetParameter]
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/vtlab/${AWS::StackName}/pw/*"
+  DcProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref DcRole] }
+  MemberProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref MemberRole] }
+
+  # ---- The machines: IMDSv2, encrypted disks, terminate on shutdown. The
+  # user data runs at every boot (persist) and only fetches and runs the
+  # machine's script from the bucket, which keeps its own stages. ----
+  DcTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
+        TagSpecifications:
+          - { ResourceType: volume, Tags: [{ Key: vtlab-stack, Value: !Ref AWS::StackName }] }
+          - { ResourceType: network-interface, Tags: [{ Key: vtlab-stack, Value: !Ref AWS::StackName }] }
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: { VolumeSize: 50, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+  Dc:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref WindowsAmi
+      InstanceType: !Ref DcInstanceType
+      LaunchTemplate: { LaunchTemplateId: !Ref DcTemplate, Version: !GetAtt DcTemplate.LatestVersionNumber }
+      IamInstanceProfile: !Ref DcProfile
+      InstanceInitiatedShutdownBehavior: terminate
+      NetworkInterfaces:
+        - { DeviceIndex: "0", SubnetId: !Ref Subnet, PrivateIpAddress: 10.77.1.10, GroupSet: [!Ref LabSg], AssociatePublicIpAddress: false }
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-dc" }, { Key: purpose, Value: vettid-domain-test }]
+      UserData:
+        Fn::Base64: !Sub |
+          <powershell>
+          $Bucket='${Bucket}'; $Region='${AWS::Region}'; $Stack='${AWS::StackName}'; $EndAt='${EndAt}'; $Role='dc'
+          New-Item -ItemType Directory -Force C:\vtlab | Out-Null
+          function Log($m) { Add-Content C:\vtlab\bootstrap.log "$(Get-Date -Format o) $m" }
+          if (-not (Get-ScheduledTask -TaskName vtlab-end -ErrorAction SilentlyContinue)) {
+            $at = [datetime]::ParseExact($EndAt, 'yyyy-MM-ddTHH:mm:ss', $null, 'AssumeUniversal,AdjustToLocal')
+            Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
+            Log "ends at $at (shutdown terminates the instance)"
+          }
+          while ($true) { try { Read-S3Object -BucketName $Bucket -Key "kit/$Role.ps1" -File "C:\vtlab\$Role.ps1" -Region $Region | Out-Null; break } catch { Log "waiting for kit/$Role.ps1"; Start-Sleep 20 } }
+          & "C:\vtlab\$Role.ps1" -Bucket $Bucket -Region $Region -Stack $Stack
+          </powershell>
+          <persist>true</persist>
+  MemberTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
+        TagSpecifications:
+          - { ResourceType: volume, Tags: [{ Key: vtlab-stack, Value: !Ref AWS::StackName }] }
+          - { ResourceType: network-interface, Tags: [{ Key: vtlab-stack, Value: !Ref AWS::StackName }] }
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: { VolumeSize: 50, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+  Member:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref WindowsAmi
+      InstanceType: !Ref MemberInstanceType
+      LaunchTemplate: { LaunchTemplateId: !Ref MemberTemplate, Version: !GetAtt MemberTemplate.LatestVersionNumber }
+      IamInstanceProfile: !Ref MemberProfile
+      InstanceInitiatedShutdownBehavior: terminate
+      NetworkInterfaces:
+        - { DeviceIndex: "0", SubnetId: !Ref Subnet, PrivateIpAddress: 10.77.1.20, GroupSet: [!Ref LabSg], AssociatePublicIpAddress: false }
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-member" }, { Key: purpose, Value: vettid-domain-test }]
+      UserData:
+        Fn::Base64: !Sub |
+          <powershell>
+          $Bucket='${Bucket}'; $Region='${AWS::Region}'; $Stack='${AWS::StackName}'; $EndAt='${EndAt}'; $Role='member'
+          New-Item -ItemType Directory -Force C:\vtlab | Out-Null
+          function Log($m) { Add-Content C:\vtlab\bootstrap.log "$(Get-Date -Format o) $m" }
+          if (-not (Get-ScheduledTask -TaskName vtlab-end -ErrorAction SilentlyContinue)) {
+            $at = [datetime]::ParseExact($EndAt, 'yyyy-MM-ddTHH:mm:ss', $null, 'AssumeUniversal,AdjustToLocal')
+            Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
+            Log "ends at $at (shutdown terminates the instance)"
+          }
+          while ($true) { try { Read-S3Object -BucketName $Bucket -Key "kit/$Role.ps1" -File "C:\vtlab\$Role.ps1" -Region $Region | Out-Null; break } catch { Log "waiting for kit/$Role.ps1"; Start-Sleep 20 } }
+          & "C:\vtlab\$Role.ps1" -Bucket $Bucket -Region $Region -Stack $Stack
+          </powershell>
+          <persist>true</persist>
+
+  # ---- The machines end even if Windows does not shut down. ----
+  EndRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: scheduler.amazonaws.com }, Action: sts:AssumeRole, Condition: { StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId } } }]
+      Policies:
+        - PolicyName: end
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource:
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Dc}"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Member}"
+  EndSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      ScheduleExpression: !Sub "at(${EndAt})"
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ec2:terminateInstances
+        RoleArn: !GetAtt EndRole.Arn
+        Input: !Sub '{"InstanceIds":["${Dc}","${Member}"]}'
+
+Outputs:
+  Bucket: { Value: !Ref Bucket }
+  DcId: { Value: !Ref Dc }
+  MemberId: { Value: !Ref Member }
+  EndsAt: { Value: !Sub "${EndAt} UTC" }
