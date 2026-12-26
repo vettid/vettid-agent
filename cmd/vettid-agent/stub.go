@@ -298,6 +298,9 @@ func serveUnavailable(ctx context.Context, e *request.Error, why error, logger *
 // 1), or a signal. Lines pass byte for byte, except a git transfer's
 // bundle, which the stub hands over by reference (stubgit.go).
 func pump(ctx context.Context, conn io.ReadWriteCloser, in io.Reader, out, stderr io.Writer, git stubGit) int {
+	if !gitTransfersOn {
+		return pumpPlain(ctx, conn, in, out, stderr)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer conn.Close()
@@ -447,4 +450,33 @@ func onlyName(fs *flag.FlagSet, cmd, name string, stderr io.Writer, maxArgs int,
 		return 2
 	}
 	return 0
+}
+
+// pumpPlain is the pump while transfers are off: both ways byte for
+// byte, nothing read, held back or timed, the bundles folder untouched.
+func pumpPlain(ctx context.Context, conn io.ReadWriteCloser, in io.Reader, out, stderr io.Writer) int {
+	defer conn.Close()
+	inDone := make(chan struct{})
+	outDone := make(chan error, 1)
+	go func() {
+		_, _ = io.Copy(conn, in)
+		close(inDone)
+	}()
+	go func() {
+		_, err := io.Copy(out, conn)
+		outDone <- err
+	}()
+	select {
+	case <-inDone:
+		return 0
+	case <-ctx.Done():
+		return 0
+	case err := <-outDone:
+		if err != nil {
+			fmt.Fprintf(stderr, "vettid-agent mcp: the connector service's channel failed: %v\n", err)
+		} else {
+			fmt.Fprintln(stderr, "vettid-agent mcp: the connector service closed the channel")
+		}
+		return 1
+	}
 }

@@ -480,7 +480,21 @@ func TestGitLeaseTaskDenyHolds(t *testing.T) {
 			t.Errorf("missing %v: a second command: %v", missing, err)
 		}
 		cancel()
+		work := g.Work()
 		g.Close()
+		// The lease ends: the slot is not kept in use, work\ is gone and a
+		// share can hold the slots.
+		if st := f.ss.slots.Status()[g.rr.lease.Slot()-1].State; st == runslots.InUse {
+			t.Errorf("missing %v: after Close the slot is still in use", missing)
+		}
+		if _, err := os.Lstat(work); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("missing %v: work\\ after Close: %v", missing, err)
+		}
+		if release, err := f.ss.shareHoldRuns(); err != nil {
+			t.Errorf("missing %v: a share after Close: %v", missing, err)
+		} else {
+			release()
+		}
 		_, held := f.ss.taskHeld()
 		if held != missing {
 			t.Errorf("missing %v: runs held %v", missing, held)

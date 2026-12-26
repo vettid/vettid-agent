@@ -57,6 +57,10 @@ type gitLease struct {
 	over        bool
 	unconfirmed error
 	closed      bool
+	// held: a command was refused because a run account is not denied
+	// scheduled tasks; runs are held and no further command starts, but
+	// the lease ends with Close as usual (its slot is not kept taken).
+	held bool
 	// runner is the slot's runner SID, as the last command's spec gave
 	// it: the owner a fetched bundle must have.
 	runner string
@@ -113,7 +117,7 @@ func splitSecret(env []string) (rest []string, secret []byte, err error) {
 // Wait gives the refusal and whose End finishes the cleanup.
 func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfer.Process, error) {
 	g.mu.Lock()
-	over := g.over || g.closed
+	over := g.over || g.closed || g.held
 	g.mu.Unlock()
 	if over {
 		return nil, errGitLeaseOver
@@ -198,7 +202,7 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 		// Runs are held, as for a run, and the transfer goes no further.
 		if why := ss.taskHoldOf(err, slot); why != nil {
 			g.mu.Lock()
-			g.unusable, g.over = errors.Join(g.unusable, why), true
+			g.unusable, g.held = errors.Join(g.unusable, why), true
 			g.mu.Unlock()
 		}
 		var re *runstart.Error

@@ -134,10 +134,12 @@ type Store struct {
 	maxSize int64
 	// remove deletes a file (os.Remove); replaced by tests.
 	remove func(string) error
-	mu     sync.Mutex
-	files  map[string]*entry
-	gen    uint64
-	ops    map[*op]struct{}
+	// beforePublish, set by tests only, runs as publish begins.
+	beforePublish func(ref string)
+	mu            sync.Mutex
+	files         map[string]*entry
+	gen           uint64
+	ops           map[*op]struct{}
 	// retry holds the files whose delete failed: tried again at every
 	// sweep, and by the timer.
 	retry []string
@@ -261,6 +263,9 @@ func (s *Store) reserve(dir Direction, user string, size int64) (string, *entry,
 // if the entry is still there and of this generation; otherwise the file
 // is deleted and the answer is ErrCleared. An upload gets its TTL timer.
 func (s *Store) publish(ref string, e *entry, o *op, path string, sum [32]byte) error {
+	if s.beforePublish != nil {
+		s.beforePublish(ref)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.ops, o)

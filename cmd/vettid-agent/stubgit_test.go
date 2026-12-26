@@ -739,3 +739,114 @@ func TestStubSecondPushSameID(t *testing.T) {
 	}
 	h.toSvc.none(t, 200*time.Millisecond)
 }
+
+// TestStubOffAsBefore: while transfers are off the stub's real pump is
+// as it was before them: an old bundle in the folder is left; bytes pass
+// at once, a partial line included; no deadline is set on the channel;
+// a push and a check_status answer naming a bundle pass byte for byte,
+// and no file operation is dialed.
+func TestStubOffAsBefore(t *testing.T) {
+	if gitTransfersOn {
+		t.Skip("transfers are on")
+	}
+	dir := t.TempDir()
+	old := filepath.Join(dir, strings.Repeat("a", 32)+".bundle")
+	if err := os.WriteFile(old, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	long := time.Now().Add(-48 * time.Hour)
+	os.Chtimes(old, long, long)
+	stubSide, svcSide := net.Pipe()
+	conn := &deadlineConn{Conn: stubSide}
+	dialed := false
+	git := stubGit{dir: dir, dialFile: func(context.Context) (io.ReadWriteCloser, error) {
+		dialed = true
+		return nil, errors.New("no file operation")
+	}}
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan int, 1)
+	go func() { done <- pump(context.Background(), conn, inR, outW, io.Discard, git) }()
+
+	read := func(r io.Reader, n int) string {
+		t.Helper()
+		b := make([]byte, n)
+		got := make(chan error, 1)
+		go func() { _, err := io.ReadFull(r, b); got <- err }()
+		select {
+		case err := <-got:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d bytes did not pass", n)
+		}
+		return string(b)
+	}
+	partial := `{"jsonrpc":"2.0","id":1,"meth`
+	go inW.Write([]byte(partial))
+	if got := read(svcSide, len(partial)); got != partial {
+		t.Fatalf("the partial line: %q", got)
+	}
+	bundle := filepath.Join(t.TempDir(), "in.bundle")
+	os.WriteFile(bundle, []byte("pack"), 0o600)
+	push := gitCall("7", pushArgs(bundle))
+	go inW.Write([]byte(push))
+	if got := read(svcSide, len(push)); got != push {
+		t.Fatalf("the push: %q", got)
+	}
+	check := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"leash.check_status","arguments":{"request_id":"r"}}}` + "\n"
+	go inW.Write([]byte(check))
+	read(svcSide, len(check))
+	answer := answerLine("3", mcp.GitAnswer{Op: "fetch", OK: true, Tip: strings.Repeat("cd", 20), BundleRef: strings.Repeat("b", 32)})
+	go svcSide.Write([]byte(answer))
+	if got := read(outR, len(answer)); got != answer {
+		t.Fatalf("the check_status answer: %q", got)
+	}
+	inW.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pump did not end")
+	}
+	if dialed || conn.deadlines() != 0 {
+		t.Fatalf("dialed %v, deadlines %d", dialed, conn.deadlines())
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Fatalf("the old bundle: %v", err)
+	}
+}
+
+// deadlineConn counts the deadlines set on it.
+type deadlineConn struct {
+	net.Conn
+	mu sync.Mutex
+	n  int
+}
+
+func (c *deadlineConn) SetWriteDeadline(d time.Time) error {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(d)
+}
+
+func (c *deadlineConn) SetReadDeadline(d time.Time) error {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(d)
+}
+
+func (c *deadlineConn) SetDeadline(d time.Time) error {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(d)
+}
+
+func (c *deadlineConn) deadlines() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}

@@ -58,14 +58,26 @@ const (
 	// OpFile carries one file between the stub and the service: for now
 	// a git transfer's bundle, either way (AGENT-PLAN §4.9 "Git
 	// transfers", "The bundle's way"); the kind is in the request
-	// (internal/filexfer). For the member only, as tools.
+	// (internal/filexfer). For the member only, as tools; unknown while
+	// FileOpOn is false.
 	OpFile Op = "file"
 )
 
+// FileOpOn is the one switch of git transfers (AGENT-PLAN A3.10e): while
+// it is false OpFile is no operation (a hello naming it is refused as
+// on a channel without it), the service offers no leash.git_transfer and
+// the stub passes bytes as it did before transfers. It stays false
+// until a whole push with https to a real server and the
+// runner-environment test in CI's elevated job pass, and the owner
+// decides.
+const FileOpOn = false
+
 func (o Op) valid() bool {
 	switch o {
-	case OpMCP, OpFile, OpStatus, OpPair, OpForget, OpLive, OpRunners, OpShare:
+	case OpMCP, OpStatus, OpPair, OpForget, OpLive, OpRunners, OpShare:
 		return true
+	case OpFile:
+		return FileOpOn
 	}
 	return testOps[o]
 }
@@ -112,6 +124,9 @@ type Identity struct {
 func Admit(op Op, id Identity) error {
 	switch op {
 	case OpMCP, OpFile:
+		if op == OpFile && !FileOpOn {
+			return ErrNotAllowed
+		}
 		if id.Member && id.HoldsAdmins {
 			return ErrMemberIsAdmin
 		}

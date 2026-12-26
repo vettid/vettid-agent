@@ -18,12 +18,6 @@ import (
 	runs "github.com/vettid/vettid-agent/internal/run"
 )
 
-// gitTransfersOn says the service offers leash.git_transfer. It stays
-// false until a whole push with https to a real server and the
-// runner-environment test in CI's elevated job pass, and the owner
-// decides (AGENT-PLAN A3.10e).
-const gitTransfersOn = false
-
 // The texts of a kept transfer (AGENT-PLAN §4.9; for the agent).
 const (
 	TextGitPending     = "Your vault has not answered this transfer yet; it may be asking your phone. Once it is approved, the transfer starts on its own, even if this session has ended: check its result with leash.check_status. If the connector's service stops first, or a pair or forget is made, or the connection to your vault ends, the transfer does not start and nothing is sent."

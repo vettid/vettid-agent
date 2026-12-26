@@ -634,3 +634,41 @@ func TestDirection(t *testing.T) {
 	}
 	d.Close()
 }
+
+// TestPublishChecks: a whole file is published only if its entry is
+// still there, of this generation, and its operation not ended: an
+// entry removed, or a Clear, between the last byte and the publication
+// leaves nothing usable and no file, for an upload and a fetched bundle.
+func TestPublishChecks(t *testing.T) {
+	body := []byte("whole, then gone")
+	for _, how := range []string{"entry removed", "cleared"} {
+		for _, dir := range []string{"upload", "offer"} {
+			s, _ := newStore(t)
+			s.now = time.Now
+			s.beforePublish = func(ref string) {
+				if how == "cleared" {
+					s.Clear()
+					return
+				}
+				s.mu.Lock()
+				if e := s.files[ref]; e != nil {
+					s.removeLocked(ref, e)
+				}
+				s.mu.Unlock()
+			}
+			var ref string
+			var err error
+			if dir == "upload" {
+				ref, err = s.Receive(alice, int64(len(body)), sha256.Sum256(body), bytes.NewReader(body))
+			} else {
+				ref, err = s.OfferFile(context.Background(), alice, bytes.NewReader(body), int64(len(body)))
+			}
+			if !errors.Is(err, ErrCleared) || ref != "" {
+				t.Fatalf("%s, %s: %q, %v; want ErrCleared", how, dir, ref, err)
+			}
+			if got := files(t, s); len(got) != 0 {
+				t.Fatalf("%s, %s: files left: %v", how, dir, got)
+			}
+		}
+	}
+}
