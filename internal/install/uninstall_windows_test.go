@@ -337,11 +337,16 @@ func TestUninstallState(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(f.log, " "); !strings.Contains(got, "forget disable stop sweep 2 state undeny 1") {
 		t.Errorf("steps: %s", got)
+	}
+	// The state folder is gone, and its runs folder with it: no note.
+	if notes := strings.Join(u.Notes, "\n"); strings.Contains(notes, "runs folder") {
+		t.Errorf("a note on the runs folder of a state folder removed:\n%s", notes)
 	}
 
 	// A state folder with no service: nothing can delete its keys.
@@ -350,7 +355,7 @@ func TestUninstallState(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(filepath.Dir(f.cfg), "work"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	_, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "its service is not") {
 		t.Errorf("Uninstall: %v", err)
 	}
@@ -707,6 +712,9 @@ func TestUninstallStateKept(t *testing.T) {
 	if _, err := os.Lstat(f.cfg); err != nil {
 		t.Errorf("the configuration file: %v", err)
 	}
+	if notes := strings.Join(u.Notes, "\n"); !strings.Contains(notes, runsEntriesNote(false)) {
+		t.Errorf("the note on the runs folder's entries, the run accounts deleted:\n%s", notes)
+	}
 	f.log, f.stateErr = nil, nil
 	f.sids = map[int]*windows.SID{}
 	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
@@ -715,6 +723,25 @@ func TestUninstallStateKept(t *testing.T) {
 	want = "lock check enable forget disable stop state rights delete event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
+	}
+}
+
+// A state folder kept while a run account is left too: the note on the
+// runs folder's entries says the accounts are not all deleted.
+func TestUninstallStateKeptAccountLeft(t *testing.T) {
+	f := newFakeUninstall(t)
+	if err := os.Mkdir(f.state(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.stateErr = errors.New("a file refused")
+	f.denyErr = errors.New("a deny entry refused")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	notes := strings.Join(u.Notes, "\n")
+	if !strings.Contains(notes, runsEntriesNote(true)) || strings.Contains(notes, runsEntriesNote(false)) {
+		t.Errorf("the note on the runs folder's entries, a run account left:\n%s", notes)
 	}
 }
 

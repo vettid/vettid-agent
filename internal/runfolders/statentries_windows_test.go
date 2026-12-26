@@ -125,6 +125,10 @@ func TestSlotStatEntryRefused(t *testing.T) {
 		before := pathList(t, target)
 		link := filepath.Join(base, "slot1")
 		junction(t, link, target)
+		// The junction itself is owned by the service (it made it) and
+		// gets the slot's own list, so that only the check that the
+		// handle is a folder, not a link, can refuse it.
+		setLinkList(t, link, BaseList(svc))
 		for _, runner := range []string{"", runnerA, runnerB} {
 			if s, err := OpenSlotFor(link, svc, runner); err == nil {
 				s.Close()
@@ -341,7 +345,9 @@ func TestStatSID(t *testing.T) {
 
 // RemoveRunsEntries removes exactly the runners' stat entries and keeps
 // every other entry, its own ones and a protected list included; a
-// folder without them is not written; a junction is not followed.
+// folder without them is not written, even when its list can't be; one
+// with them whose list can't be written is refused and left as it is; a
+// junction is not followed.
 func TestRemoveRunsEntries(t *testing.T) {
 	svc := selfSID(t)
 	runs, made := runsFolder(t)
@@ -362,10 +368,24 @@ func TestRemoveRunsEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantList(t, runs, own)
-	// Nothing to remove: a folder whose list can't be written is only
-	// read.
-	if err := RemoveRunsEntries(runs); err != nil {
-		t.Fatal(err)
+	// A list the service can't write (OWNER RIGHTS takes the owner's
+	// own right to write it away): with nothing to remove it is only
+	// read; with a runner's entry the removal fails and the list stays.
+	// Each in a folder of its own: once set, the list can't be changed.
+	readOnly := "D:P(A;;0x1200a9;;;OW)(A;;0x1200a9;;;" + svc + ")"
+	for _, tc := range []struct {
+		list string
+		ok   bool
+	}{
+		{readOnly, true},
+		{readOnly + "(A;;0x80;;;" + runnerA + ")", false},
+	} {
+		ro, _ := runsFolder(t)
+		setPathList(t, ro, tc.list)
+		if err := RemoveRunsEntries(ro); (err == nil) != tc.ok {
+			t.Errorf("%s, a list that can't be written: %v", tc.list, err)
+		}
+		wantList(t, ro, tc.list)
 	}
 	base := t.TempDir()
 	target := filepath.Join(base, "target")
@@ -383,5 +403,89 @@ func TestRemoveRunsEntries(t *testing.T) {
 	}
 	if got := pathList(t, target); got != before {
 		t.Errorf("the target's list changed to %s", got)
+	}
+}
+
+// setLinkList sets the list of the link or junction at path itself, not
+// of what it names.
+func setLinkList(t *testing.T, path, sddl string) {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(p, windows.WRITE_DAC|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The run accounts of a new installation of the pairing (new SIDs: a
+// deleted account's SID is never given again) over a state folder an
+// uninstall left: at the service's start, with transfers on, runs and
+// each slot's folder get the new accounts' entries and none of the old
+// ones; with transfers off, the old ones are removed.
+func TestEntriesAfterAReinstall(t *testing.T) {
+	svc := selfSID(t)
+	const (
+		newA = "S-1-5-21-1111111111-2222222222-3333333333-1003"
+		newB = "S-1-5-21-1111111111-2222222222-3333333333-1004"
+	)
+	runs, made := runsFolder(t)
+	if err := SetRunsEntries(runs, svc, []string{runnerA, runnerB}); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(runs, "1")
+	s, err := OpenSlotFor(slot, svc, runnerA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// On: the new installation's runners.
+	if err := SetRunsEntries(runs, svc, []string{newA, newB}); err != nil {
+		t.Fatal(err)
+	}
+	got := pathList(t, runs)
+	for _, old := range []string{runnerA, runnerB} {
+		if strings.Contains(got, old) {
+			t.Errorf("runs still names %s: %s", old, got)
+		}
+	}
+	for _, sid := range []string{newA, newB} {
+		if !strings.Contains(got, "(A;;LO;;;"+sid+")") { // 0x80 as Windows writes it
+			t.Errorf("runs has no entry for %s: %s", sid, got)
+		}
+	}
+	s, err = OpenSlotFor(slot, svc, newA)
+	if err != nil {
+		t.Fatalf("slot 1 for the new runner: %v", err)
+	}
+	s.Close()
+	wantList(t, slot, SlotList(svc, newA))
+
+	// Off: the old installation's entries are removed.
+	if err := SetRunsEntries(runs, svc, []string{runnerA, runnerB}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveRunsEntries(runs); err != nil {
+		t.Fatal(err)
+	}
+	if got := pathList(t, runs); got != made {
+		t.Errorf("runs after the removal: %s, made as %s", got, made)
 	}
 }
