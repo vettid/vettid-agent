@@ -174,6 +174,9 @@ func TestOpenSlotsRemovesStatEntriesWhenOff(t *testing.T) {
 // When the stat entries can't be made right at the start, no slot is
 // opened, and why says so.
 func TestOpenSlotsRefusedWhenRunsEntriesFail(t *testing.T) {
+	if !gitStatEntries {
+		t.Skip("the stat entries are off in this build")
+	}
 	orig := setRunsEntries
 	t.Cleanup(func() { setRunsEntries = orig })
 	setRunsEntries = func(string, string, []string) error { return errors.New("the slots' folder has an entry of its own") }
@@ -182,6 +185,52 @@ func TestOpenSlotsRefusedWhenRunsEntriesFail(t *testing.T) {
 	defer ss.Close()
 	if ss.slots != nil || !strings.Contains(ss.why, "an entry of its own") {
 		t.Fatalf("slots %v, why %q", ss.slots != nil, ss.why)
+	}
+}
+
+// TestOpenSlotsOffJudgesNothing: while the stat entries are off, runs is
+// not judged: an entry of its own, a protected list or another owner
+// stay and refuse nothing (as before them), and a failed removal of our
+// entries refuses nothing either.
+func TestOpenSlotsOffJudgesNothing(t *testing.T) {
+	if gitStatEntries {
+		t.Skip("the stat entries are on in this build")
+	}
+	f := newRunFixture(t)
+	f.ss.Close()
+	runs := filepath.Join(f.dir, "runs")
+	svc := f.ss.service
+	// Protected, with an entry of its own for Users.
+	own := "D:P(A;OICI;FA;;;" + svc + ")(A;OICI;FA;;;SY)(A;;0x1200a9;;;BU)"
+	sd, err := windows.SecurityDescriptorFromString(own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(runs, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	before := readListOf(t, runs)
+	ss := openSlots("test", f.dir, svc, testLog)
+	if ss.slots == nil || ss.why != "" {
+		ss.Close()
+		t.Fatalf("refused: %q", ss.why)
+	}
+	ss.Close()
+	if got := readListOf(t, runs); got != before {
+		t.Fatalf("runs changed: %s, was %s", got, before)
+	}
+	// A removal that fails: logged, nothing refused.
+	orig := removeRunsEntries
+	t.Cleanup(func() { removeRunsEntries = orig })
+	removeRunsEntries = func(string) error { return errors.New("access denied") }
+	ss = openSlots("test", f.dir, svc, testLog)
+	defer ss.Close()
+	if ss.slots == nil || ss.why != "" {
+		t.Fatalf("refused after a failed removal: %q", ss.why)
 	}
 }
 

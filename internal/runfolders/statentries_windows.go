@@ -275,3 +275,45 @@ func inheritedEntry(ace string) bool {
 	}
 	return false
 }
+
+// RemoveRunsEntries removes the runners' stat entries an earlier start
+// set on the slots' folder at path, and nothing else: while git
+// transfers are off the folder is not judged, as before them. A folder
+// without such entries is only read; one that can't be opened or read
+// is left as it is (the error says why). The folder is opened without
+// following a link.
+func RemoveRunsEntries(path string) error {
+	if !cleanDrivePath(path) {
+		return fmt.Errorf("the slots' folder %q is not a clean absolute path on a drive", path)
+	}
+	h, err := ntCreate(0, `\??\`+path, windows.FILE_TRAVERSE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
+	if err != nil {
+		return fmt.Errorf("opening the slots' folder: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	if err := isFolder(h); err != nil {
+		return fmt.Errorf("the slots' folder: %w", err)
+	}
+	got, err := readList(h)
+	if err != nil {
+		return fmt.Errorf("the slots' folder: %w", err)
+	}
+	head, aces, err := splitList(got)
+	if err != nil {
+		return fmt.Errorf("the slots' folder: %w", err)
+	}
+	rest, sids := dropStat(aces)
+	if len(sids) == 0 {
+		return nil
+	}
+	w, err := ntCreate(h, "", windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, nil)
+	if err != nil {
+		return fmt.Errorf("opening the slots' folder to set its list: %w", err)
+	}
+	defer windows.CloseHandle(w)
+	if err := setList(w, head+strings.Join(rest, "")); err != nil {
+		return fmt.Errorf("the slots' folder: %w", err)
+	}
+	return nil
+}

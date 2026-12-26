@@ -563,7 +563,8 @@ jobs:
                    TestClearOverwriteReadFails TestRemoveSecretOverwriteReadFails TestRemoveSecretReaderDeniesWrite TestClearReadOnlyReadFails \
                    TestRemoveSecretHardLinked TestRemoveSecretHardLinkedDeleteOnly TestClearReadOnlyHardLinked TestClearOverwritesPastOneChunk TestClearOverwriteCap TestClearFlushFails \
                    "TestFirstClearAfterALink/linked_false" "TestFirstClearAfterALink/linked_true" TestForGit \
-                   TestSlotStatEntry TestSlotStatEntryRefused TestSlotStatEntryRefused/another_owner TestMakeRunsFolder TestRunsEntries TestRunsEntriesRefused; do
+                   TestSlotStatEntry TestSlotStatEntryRefused TestSlotStatEntryRefused/another_owner TestMakeRunsFolder TestRunsEntries TestRunsEntriesRefused \
+                   TestSlotStatEntryRefused/a_junction TestStatSID TestRemoveRunsEntries; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runfolders.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # Files handed in and out (A3.10d): the names, caps and sizes,
@@ -596,8 +597,8 @@ jobs:
           done
           # The service's live query from its own run slots, with a run's
           # job read through the run slots' test seam.
-          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$|TestTestRunLines$|TestTestRunTimeoutOf$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
-          for t in TestHostLiveJobFromSlots TestTestRunLines TestTestRunTimeoutOf; do
+          go test -count=1 -v -tags runtest -run 'TestHostLiveJobFromSlots$|TestTestRunLines$|TestTestRunTimeoutOf$|TestOpenSlotsRefusedWhenRunsEntriesFail$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/hostlive.txt"
+          for t in TestHostLiveJobFromSlots TestTestRunLines TestTestRunTimeoutOf TestOpenSlotsRefusedWhenRunsEntriesFail; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/hostlive.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           # The runtest build's test operation: an elevated administrator's only.

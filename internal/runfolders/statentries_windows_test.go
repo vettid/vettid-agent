@@ -111,6 +111,30 @@ func TestSlotStatEntryRefused(t *testing.T) {
 		}
 		wantList(t, dir, BaseList(svc))
 	})
+	t.Run("a junction", func(t *testing.T) {
+		// A junction to a folder that is itself a good slot (with a stat
+		// entry) is refused, with or without a runner, and the target's
+		// list is left as it was.
+		base := t.TempDir()
+		target := filepath.Join(base, "target")
+		s, err := OpenSlotFor(target, svc, runnerA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		before := pathList(t, target)
+		link := filepath.Join(base, "slot1")
+		junction(t, link, target)
+		for _, runner := range []string{"", runnerA, runnerB} {
+			if s, err := OpenSlotFor(link, svc, runner); err == nil {
+				s.Close()
+				t.Errorf("runner %q: a junction was opened as a slot", runner)
+			}
+			if got := pathList(t, target); got != before {
+				t.Errorf("runner %q: the target's list changed to %s", runner, got)
+			}
+		}
+	})
 	for _, runner := range []string{"S-1-5-32-545", "S-1-1-0", "nonsense", svc + "x"} {
 		dir := filepath.Join(t.TempDir(), "slot1")
 		if s, err := OpenSlotFor(dir, svc, runner); err == nil {
@@ -312,5 +336,52 @@ func TestStatSID(t *testing.T) {
 		if got := statSID(n(a)); got != "" {
 			t.Errorf("%s: %q", a, got)
 		}
+	}
+}
+
+// RemoveRunsEntries removes exactly the runners' stat entries and keeps
+// every other entry, its own ones and a protected list included; a
+// folder without them is not written; a junction is not followed.
+func TestRemoveRunsEntries(t *testing.T) {
+	svc := selfSID(t)
+	runs, made := runsFolder(t)
+	if err := SetRunsEntries(runs, svc, []string{runnerA, runnerB}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveRunsEntries(runs); err != nil {
+		t.Fatal(err)
+	}
+	if got := pathList(t, runs); got != made {
+		t.Fatalf("after the removal: %s, made as %s", got, made)
+	}
+	// Protected, with entries of its own (Users, and 0x80 for a group and
+	// a runner with inheritance): only the plain runner entry goes.
+	own := "D:P(A;OICI;FA;;;" + svc + ")(A;;0x1200a9;;;BU)(A;;0x80;;;S-1-5-32-545)(A;OICI;0x80;;;" + runnerB + ")"
+	setPathList(t, runs, own+"(A;;0x80;;;"+runnerA+")")
+	if err := RemoveRunsEntries(runs); err != nil {
+		t.Fatal(err)
+	}
+	wantList(t, runs, own)
+	// Nothing to remove: a folder whose list can't be written is only
+	// read.
+	if err := RemoveRunsEntries(runs); err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := MakeRunsFolder(target, svc); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetRunsEntries(target, svc, []string{runnerA}); err != nil {
+		t.Fatal(err)
+	}
+	before := pathList(t, target)
+	link := filepath.Join(base, "runs")
+	junction(t, link, target)
+	if err := RemoveRunsEntries(link); err == nil {
+		t.Error("a junction was followed")
+	}
+	if got := pathList(t, target); got != before {
+		t.Errorf("the target's list changed to %s", got)
 	}
 }
