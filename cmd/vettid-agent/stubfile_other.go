@@ -37,7 +37,7 @@ func openBundle(path string) (*os.File, error) {
 		return nil, errBundleForm("the bundle is not a regular file")
 	case uint64(st.Nlink) != 1:
 		f.Close()
-		return nil, errBundleForm("the bundle has more than one name (a hard link); give a file of its own")
+		return nil, errMoreNames
 	}
 	return f, nil
 }

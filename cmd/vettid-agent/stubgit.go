@@ -883,16 +883,21 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	// The file is put in place under its final name only if that name is
 	// free (placeBundle): a file already there is never replaced (the
 	// agent, or git, may have it open). One there already is answered
-	// only if it is this bundle, byte for byte, with one name; another
-	// download of it may still be putting it in place, so it is looked
-	// at again for a short while (placeLooks).
+	// only if it is this bundle, byte for byte, with one name. One
+	// found with two names may be another download of it still putting
+	// it in place (elsewhere than Windows), so only such a file is
+	// looked at again, for a short while (placeLooks).
 	switch err := placeBundle(part, final); {
 	case err == nil:
 	case errors.Is(err, fs.ErrExist):
 		var sum [32]byte
 		copy(sum[:], h.Sum(nil))
-		for i := 0; !sameBundle(final, n, sum); i++ {
-			if i == placeLooks || ctx.Err() != nil {
+		for i := 0; ; i++ {
+			same, twoNames := sameBundle(final, n, sum)
+			if same {
+				break
+			}
+			if !twoNames || i == placeLooks || ctx.Err() != nil {
 				return missing("another file has its name")
 			}
 			time.Sleep(placeWait)
@@ -919,18 +924,21 @@ const partTagBytes = 8
 // and SHA-256 sum: read through a handle opened as openBundle opens a
 // push's bundle (the file itself, never a link it names; a regular file
 // with one name, on a local drive).
-func sameBundle(path string, n int64, sum [32]byte) bool {
+func sameBundle(path string, n int64, sum [32]byte) (same, twoNames bool) {
 	f, err := openBundle(path)
 	if err != nil {
-		return false
+		return false, errors.Is(err, errMoreNames)
 	}
 	defer f.Close()
 	h := sha256.New()
 	m, err := io.Copy(h, io.LimitReader(f, n+1))
 	if err != nil || m != n {
-		return false
+		return false, false
 	}
 	var got [32]byte
 	copy(got[:], h.Sum(nil))
-	return got == sum
+	return got == sum, false
 }
+
+// errMoreNames: the file has more than one name (a hard link).
+var errMoreNames = errBundleForm("the bundle has more than one name (a hard link); give a file of its own")

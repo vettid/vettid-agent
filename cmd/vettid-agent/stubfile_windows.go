@@ -182,7 +182,7 @@ func checkBundleHandle(h windows.Handle) error {
 	case fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
 		return errBundleForm("the bundle is not a regular file")
 	case fi.NumberOfLinks != 1:
-		return errBundleForm("the bundle has more than one name (a hard link); give a file of its own")
+		return errMoreNames
 	}
 	return nil
 }

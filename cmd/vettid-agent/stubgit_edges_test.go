@@ -250,3 +250,25 @@ func TestStubDownloadLooksAgain(t *testing.T) {
 		}
 	}
 }
+
+// Only a file with two names is looked at again: another file under the
+// bundle's name, with one name, is answered at once.
+func TestStubDownloadLooksOnlyAtTwoNames(t *testing.T) {
+	h := newStubHarness(t)
+	a := h.fetchable(t, []byte("a fetched bundle"))
+	if err := os.MkdirAll(h.g.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	final := filepath.Join(h.g.dir, a.BundleRef+".bundle")
+	if err := os.WriteFile(final, []byte("another file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	got := h.g.download(context.Background(), a)
+	if got.Error != "bundle_missing" {
+		t.Fatalf("another file: %+v", got)
+	}
+	if took := time.Since(start); took >= 2*placeWait {
+		t.Fatalf("answered after %v; a file with one name is not looked at again", took)
+	}
+}
