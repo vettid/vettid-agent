@@ -866,26 +866,42 @@ func stopService(t *testing.T, name string) bool {
 	return false
 }
 
-// keepServiceDir, set when what acts in the service's folder was not
-// confirmed stopped, keeps inService's cleanup from removing the folder.
-var keepServiceDir atomic.Bool
+// keptServiceDirs holds the service folders that inService's cleanup
+// must leave in place, for its own test only: one is marked when what
+// acts in it, or a mount point under it, was not confirmed gone.
+var keptServiceDirs sync.Map
+
+func keepServiceDir(dir string) { keptServiceDirs.Store(dir, true) }
+
+func serviceDirKept(dir string) bool {
+	_, kept := keptServiceDirs.Load(dir)
+	return kept
+}
 
 // mountsVolume says whether path is a mount point of a volume: the
-// mount point tag, with a substitute name `\??\Volume{...}`.
-func mountsVolume(path string) bool {
+// mount point tag, with a substitute name `\??\Volume{...}`. Not a
+// reparse point is false; any other failure to read it is an error,
+// not taken for "not a mount".
+func mountsVolume(path string) (bool, error) {
 	d, err := getReparse(path)
-	if err != nil || len(d) < 16 || binary.LittleEndian.Uint32(d) != tagMountPoint {
-		return false
+	if errors.Is(err, windows.ERROR_NOT_A_REPARSE_POINT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(d) < 16 || binary.LittleEndian.Uint32(d) != tagMountPoint {
+		return false, nil
 	}
 	off, n := int(binary.LittleEndian.Uint16(d[8:])), int(binary.LittleEndian.Uint16(d[10:]))
 	if 16+off+n > len(d) {
-		return false
+		return false, nil
 	}
 	u := make([]uint16, n/2)
 	for i := range u {
 		u[i] = binary.LittleEndian.Uint16(d[16+off+2*i:])
 	}
-	return strings.HasPrefix(windows.UTF16ToString(u), `\??\Volume{`)
+	return strings.HasPrefix(windows.UTF16ToString(u), `\??\Volume{`), nil
 }
 
 // mounted records a mount point as soon as it is made.
@@ -901,7 +917,7 @@ func (w *linkWatcher) mounted(path string) {
 // another tag; safeRemove removes those as themselves.)
 func (w *linkWatcher) removeAll() {
 	if w.unconfirmed.Load() {
-		keepServiceDir.Store(true)
+		keepServiceDir(w.dir)
 		w.t.Errorf("the links and folders under %s are left in place: the watcher or the service was not confirmed stopped", w.dir)
 		return
 	}
@@ -912,13 +928,21 @@ func (w *linkWatcher) removeAll() {
 		if !exists(m) {
 			continue
 		}
-		if !mountsVolume(m) {
+		mounts, err := mountsVolume(m)
+		if err != nil {
+			keepServiceDir(w.dir)
+			w.t.Errorf("whether %s mounts a volume can't be read (%v): the links and folders under %s are left in place", m, err, w.dir)
+			return
+		}
+		if !mounts {
 			continue
 		}
 		p, _ := windows.UTF16PtrFromString(m + `\`)
-		err := windows.DeleteVolumeMountPoint(p)
-		if mountsVolume(m) {
-			w.t.Errorf("the mount point %s is still there: %v", m, err)
+		derr := windows.DeleteVolumeMountPoint(p)
+		if still, err := mountsVolume(m); still || err != nil {
+			keepServiceDir(w.dir)
+			w.t.Errorf("the mount point %s is not confirmed gone (removing it: %v; reading it again: still %v, %v): the links and folders under %s are left in place", m, derr, still, err, w.dir)
+			return
 		}
 	}
 	for _, r := range w.runs {
