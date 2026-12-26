@@ -135,10 +135,10 @@ func linkScenarios() []scenario {
 
 // linkSetUp is runScenario's part for a link scenario (in the service):
 // the program's mode and time limit, the final report's entry recorded
-// and given to the program, the entry's final path as check (1) took it
-// (the report's folder, which check (1) requires to be the final path
-// of the entry's parent exactly, and the name from the service's own
-// duplicate), and, for a change of kind, the wait for the
+// and given to the program, the entry's final path as
+// GetFinalPathNameByHandleW gives it, whole, through the service's own
+// duplicate of the program's copy (made as check (1) makes its own) just
+// after check (1), and, for a change of kind, the wait for the
 // outer test's change between the launcher's exit and check (1).
 func linkSetUp(spec *Spec, sc scenario, run, tmp string, o *outcome) {
 	mode := "open"
@@ -149,20 +149,20 @@ func linkSetUp(spec *Spec, sc scenario, run, tmp string, o *outcome) {
 	spec.Env = append(spec.Env, linkEnv+"="+mode)
 	// The run's grant on tmp only: none is carried down to the links.
 	spec.Folders = testFolders{run: tmp, calls: &o.Calls}
-	var cwdFinal string
+	var entry uint64
 	reportRead = func(r io.Reader) (*launcher.Report, error) {
 		rep, err := launcher.ReadFrame(r)
 		if err == nil && rep.Kind == launcher.KindFinal {
 			o.EntryKind, o.EntryID = rep.CwdEntryKind, rep.CwdEntryID
-			cwdFinal = strings.TrimSuffix(rep.CwdFinal, `\`)
+			entry = rep.CwdEntryHandle
 			_ = os.WriteFile(filepath.Join(tmp, linkEntryFile), []byte(fmt.Sprintf("%d %s", rep.CwdEntryHandle, rep.CwdEntryID)), 0o600)
 		}
 		return rep, err
 	}
-	heldWrap = func(h heldFolder) heldFolder {
+	heldWrap = func(h heldFolder, proc windows.Handle) heldFolder {
 		if c, ok := h.(*launcher.HeldCwd); ok {
 			if c.HoldsEntry() {
-				o.EntryFinal = cwdFinal + `\` + c.EntryName()
+				o.EntryFinal = entryFinalPath(proc, entry)
 			}
 		}
 		return h
@@ -170,6 +170,24 @@ func linkSetUp(spec *Spec, sc scenario, run, tmp string, o *outcome) {
 	if sc.LinkChange != "" {
 		beforeGoneHook = func(uint32) { o.ChangeErr = awaitChange(run) }
 	}
+}
+
+// entryFinalPath duplicates the program's copy of the held entry (h in
+// proc) as check (1) does (DUPLICATE_SAME_ACCESS) and returns what
+// GetFinalPathNameByHandleW gives for it (FILE_NAME_NORMALIZED,
+// VOLUME_NAME_DOS), whole, or why not.
+func entryFinalPath(proc windows.Handle, h uint64) string {
+	var d windows.Handle
+	if err := windows.DuplicateHandle(proc, windows.Handle(h), windows.CurrentProcess(), &d, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return "duplicate:" + errName(err)
+	}
+	defer windows.CloseHandle(d)
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(d, &buf[0], uint32(len(buf)), 0)
+	if err != nil || int(n) >= len(buf) {
+		return "final-path:" + errName(err)
+	}
+	return windows.UTF16ToString(buf[:n])
 }
 
 // awaitChange asks the outer test for the change (change-now in the run's
@@ -371,6 +389,9 @@ type linkWatcher struct {
 	// stop ends the watcher early (a failed start or a timeout): it acts
 	// in no further run.
 	stop, started atomic.Bool
+	// unconfirmed says the watcher or the service was not confirmed
+	// stopped: removeAll then leaves the links and folders in place.
+	unconfirmed atomic.Bool
 	// mounts are the mount points made, recorded as each is made, for
 	// removeAll to remove and check before any folder goes.
 	mu     sync.Mutex
@@ -397,9 +418,18 @@ func TestLinkHoldInService(t *testing.T) {
 		// own (registered before this): the watcher stopped, then the
 		// service, and only then the links and folders removed, so that on
 		// a failed start or a timeout nothing still acts in or holds them.
+		// What cannot be confirmed stopped leaves everything in place.
 		t.Cleanup(w.removeAll)
-		t.Cleanup(func() { stopService(t, filepath.Base(c.Dir)) })
-		t.Cleanup(w.halt)
+		t.Cleanup(func() {
+			if !stopService(t, filepath.Base(c.Dir)) {
+				w.unconfirmed.Store(true)
+			}
+		})
+		t.Cleanup(func() {
+			if !w.halt() {
+				w.unconfirmed.Store(true)
+			}
+		})
 		for _, sc := range scs {
 			r, err := w.make(filepath.Join(c.Dir, "runs", sc.Name), sc.Link)
 			if err != nil {
@@ -560,11 +590,12 @@ func checkLinkRun(t *testing.T, r *linkRun, o outcome) {
 	if o.EntryKind != launcher.EntryLink || o.EntryID != r.id || o.EntryName != linkName {
 		t.Errorf("the report's entry: kind %q, id %s, name %q; want %q, %s (the link as made), %q", o.EntryKind, o.EntryID, o.EntryName, launcher.EntryLink, r.id, linkName)
 	}
-	// Check (1) passed, so the entry's final path is the report's folder
-	// and the name the service read through its own duplicate.
-	if o.EntryFinal != r.link {
-		t.Errorf("the entry's final path at check (1): %q; want %q", o.EntryFinal, r.link)
+	// GetFinalPathNameByHandleW's string, whole, through the service's
+	// duplicate.
+	if want := `\\?\` + r.link; o.EntryFinal != want {
+		t.Errorf("GetFinalPathNameByHandleW through the service's duplicate: %q; want %q", o.EntryFinal, want)
 	}
+	t.Logf("GetFinalPathNameByHandleW through the service's duplicate: %q", o.EntryFinal)
 	if o.Facts.LinkErr != "" {
 		t.Errorf("the program's look at its copy: %s", o.Facts.LinkErr)
 	}
@@ -790,45 +821,54 @@ func (w *linkWatcher) make(run, class string) (*linkRun, error) {
 	return r, nil
 }
 
-// halt stops the watcher and waits for it (up to a minute).
-func (w *linkWatcher) halt() {
+// halt stops the watcher and waits for it (up to a minute); it says
+// whether the watcher is confirmed stopped.
+func (w *linkWatcher) halt() bool {
 	w.stop.Store(true)
 	if !w.started.Load() {
-		return
+		return true
 	}
 	select {
 	case <-w.done:
+		return true
 	case <-time.After(time.Minute):
 		w.t.Error("the watcher did not stop")
+		return false
 	}
 }
 
 // stopService stops the service name, if it runs, and waits up to 30 s
-// for it to stop; inService's cleanup then deletes it.
-func stopService(t *testing.T, name string) {
+// for it to stop; inService's cleanup then deletes it. It says whether
+// the service is confirmed stopped: a query that fails confirms nothing.
+func stopService(t *testing.T, name string) bool {
 	m, err := mgr.Connect()
 	if err != nil {
 		t.Errorf("stopping %s: %v", name, err)
-		return
+		return false
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(name)
 	if err != nil {
 		t.Errorf("stopping %s: %v", name, err)
-		return
+		return false
 	}
 	defer s.Close()
-	if st, err := s.Query(); err != nil || st.State == svc.Stopped {
-		return
+	if st, err := s.Query(); err == nil && st.State == svc.Stopped {
+		return true
 	}
 	_, _ = s.Control(svc.Stop)
 	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-		if st, err := s.Query(); err != nil || st.State == svc.Stopped {
-			return
+		if st, err := s.Query(); err == nil && st.State == svc.Stopped {
+			return true
 		}
 	}
-	t.Errorf("%s did not stop in 30 s", name)
+	t.Errorf("%s not confirmed stopped in 30 s", name)
+	return false
 }
+
+// keepServiceDir, set when what acts in the service's folder was not
+// confirmed stopped, keeps inService's cleanup from removing the folder.
+var keepServiceDir atomic.Bool
 
 // mountsVolume says whether path is a mount point of a volume: the
 // mount point tag, with a substitute name `\??\Volume{...}`.
@@ -860,6 +900,11 @@ func (w *linkWatcher) mounted(path string) {
 // themselves. (A change of kind may have made one a junction or given it
 // another tag; safeRemove removes those as themselves.)
 func (w *linkWatcher) removeAll() {
+	if w.unconfirmed.Load() {
+		keepServiceDir.Store(true)
+		w.t.Errorf("the links and folders under %s are left in place: the watcher or the service was not confirmed stopped", w.dir)
+		return
+	}
 	w.mu.Lock()
 	mounts := slices.Clone(w.mounts)
 	w.mu.Unlock()

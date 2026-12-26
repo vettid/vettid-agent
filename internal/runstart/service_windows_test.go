@@ -445,8 +445,9 @@ type outcome struct {
 	StartMs int64 `json:"start_ms,omitempty"`
 	EndMs   int64 `json:"end_ms,omitempty"`
 	// EntryKind and EntryID are the final report's (link scenarios), and
-	// EntryFinal the held entry's final path at check (1): the report's
-	// folder and the name the service read through its own duplicate.
+	// EntryFinal what GetFinalPathNameByHandleW returned for the held
+	// entry, read through the service's own duplicate of the program's
+	// copy just after check (1), whole (its \\?\ prefix kept).
 	EntryKind  string `json:"entry_kind,omitempty"`
 	EntryID    string `json:"entry_id,omitempty"`
 	EntryFinal string `json:"entry_final,omitempty"`
@@ -749,7 +750,7 @@ func runScenario(c serviceConfig, sc scenario) outcome {
 	case "err":
 		// The hold has passed to the starter, unclosed, when the resume
 		// is tried; the refusal then releases it once, after the job's end.
-		heldWrap = func(h heldFolder) heldFolder { rec = &recHeld{heldFolder: h}; return rec }
+		heldWrap = func(h heldFolder, _ windows.Handle) heldFolder { rec = &recHeld{heldFolder: h}; return rec }
 		programResume = func(windows.Handle) (uint32, error) {
 			o.HeldAtResume = rec != nil && rec.closes == 0
 			return 0, errors.New("a test fault")
@@ -1059,6 +1060,10 @@ func inService(t *testing.T, prefix string, scs []scenario, wait time.Duration, 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		if keepServiceDir.Load() {
+			t.Errorf("%s is left in place: what acts in it was not confirmed stopped", dir)
+			return
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			t.Errorf("removing %s: %v", dir, err)
 		}

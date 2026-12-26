@@ -550,46 +550,6 @@ jobs:
           set -o pipefail
           go test -count=1 -v -timeout 60m -run "^TestLinkHoldInService$" ./internal/runstart | tee "$RUNNER_TEMP/linkhold.txt"
           grep -q -- "--- PASS: TestLinkHoldInService " "$RUNNER_TEMP/linkhold.txt" || { echo "::error::TestLinkHoldInService did not pass"; exit 1; }
-      # What the held-link step leaves if it crashes or times out before its
-      # own cleanup: its services (vettid-lh-*) stopped and deleted, its
-      # throwaway accounts (the member vtrs*, the runners vtdr-*) removed,
-      # and its folders (ProgramData\vettid-lh-*) removed without going
-      # into any reparse point: a mount point of the system volume is
-      # unmounted first, every other link removed as itself.
-      - name: a held link in a service, cleanup
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Get-Service -Name 'vettid-lh-*' -ErrorAction SilentlyContinue | ForEach-Object {
-            Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue
-            sc.exe delete $_.Name | Out-Null
-          }
-          Get-LocalUser | Where-Object { $_.Name -like 'vtrs*' -or $_.Name -like 'vtdr-*' } | ForEach-Object {
-            Remove-LocalUser -Name $_.Name -ErrorAction SilentlyContinue
-          }
-          function Remove-Tree([string]$p) {
-            $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-            if (-not $item) { return }
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-              if ($item.PSIsContainer) {
-                mountvol.exe "$p\" /D 2>$null | Out-Null
-                [IO.Directory]::Delete($p, $false)
-              } else {
-                [IO.File]::Delete($p)
-              }
-              return
-            }
-            if ($item.PSIsContainer) {
-              foreach ($c in [IO.Directory]::GetFileSystemEntries($p)) { Remove-Tree $c }
-              [IO.Directory]::Delete($p, $false)
-            } else {
-              [IO.File]::Delete($p)
-            }
-          }
-          Get-ChildItem -LiteralPath $env:ProgramData -Directory -Filter 'vettid-lh-*' -Force | ForEach-Object {
-            Write-Host "removing $($_.FullName)"
-            Remove-Tree $_.FullName
-          }
       # The run folders (AGENT-PLAN A3.10c): their lists read back, the
       # grants as a real logon of a throwaway runner sees them, and the
       # removal over links, a held file and a private folder.
