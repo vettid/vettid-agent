@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,10 +16,10 @@ import (
 )
 
 // A git command's start that doesn't end cleanly never frees its slot
-// at Close: a panic during the start (nothing known of its job) keeps
-// the slot unusable; a refusal with its cleanup pending that no Wait or
-// End finished is given to Done, which finishes it before the slot is
-// freed.
+// at Close: a panic during the start (nothing known of its job) leaves
+// the lease taken and shares refused; a refusal with its cleanup
+// pending that no Wait or End finished is given to Done, which
+// finishes it before the slot is freed.
 func TestGitCloseAfterAStartNotEnded(t *testing.T) {
 	t.Run("a panic during the start", func(t *testing.T) {
 		f := newRunFixture(t)
@@ -39,10 +38,22 @@ func TestGitCloseAfterAStartNotEnded(t *testing.T) {
 			defer func() { _ = recover() }()
 			g.Start(gitCtx(t), c)
 		}()
-		g.Close()
-		st := f.ss.slots.Status()[g.rr.lease.Slot()-1]
-		if st.State == runslots.Free || !strings.Contains(st.Reason, "did not end cleanly") {
-			t.Fatalf("after Close: %v (%s); want the slot kept, with why", st.State, st.Reason)
+		if err := g.Close(); !errors.Is(err, errGitStartNotEnded) {
+			t.Fatalf("Close: %v", err)
+		}
+		// As an ordinary run's interrupted start: the lease stays taken
+		// (a process of it may be left), no run takes the slot, and a
+		// share is refused as while a run lives.
+		if st := f.ss.slots.Status()[g.rr.lease.Slot()-1]; st.State != runslots.InUse {
+			t.Fatalf("after Close: %v (%s); want the slot kept taken", st.State, st.Reason)
+		}
+		release, err := f.ss.slots.HoldForShare()
+		var busy *runslots.ShareBusyError
+		if err == nil {
+			release()
+		}
+		if !errors.As(err, &busy) || !busy.Live || busy.Slot != g.rr.lease.Slot() {
+			t.Fatalf("HoldForShare after the panic: %v", err)
 		}
 	})
 	t.Run("a pending refusal never waited", func(t *testing.T) {

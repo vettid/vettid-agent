@@ -83,16 +83,16 @@ type gitLease struct {
 	// it is confirmed yet: a job of it may exist. pendingErr is its
 	// refusal when the start was refused with something left (started or
 	// its cleanup pending). Close frees the slot only once that end is
-	// confirmed; one it can't tell (a panic during the start) keeps the
-	// slot unusable.
+	// confirmed; one it can't tell (a panic during the start) leaves the
+	// lease taken until the service's next start.
 	inFlight   bool
 	pendingErr error
 }
 
 // errGitStartNotEnded: a git command's start did not end cleanly (a
 // panic during it), so a process of it may be left in a job nobody
-// holds; its slot stays unusable.
-var errGitStartNotEnded = errors.New("a git command's start did not end cleanly; a process of it may be left")
+// holds; its slot stays taken until the service's next start.
+var errGitStartNotEnded = errors.New("a git command's start did not end cleanly; its slot stays taken until the service's next start")
 
 // runnerSID is the slot's runner SID ("" before any command started).
 func (g *gitLease) runnerSID() string {
@@ -353,15 +353,21 @@ func (g *gitLease) Close() error {
 	// A command whose end isn't confirmed: Done ends what it knows of it
 	// (the run marked started, or the refusal with its cleanup pending)
 	// and frees the slot only once that end is confirmed. A start that
-	// left nothing Done can end (a panic during it) keeps the slot
-	// unusable: a process of it may be left in a job nobody holds.
-	unusable, startErr := g.unusable, error(nil)
+	// left nothing Done can end (a panic during it) is left as an
+	// ordinary run's interrupted start is: the lease stays taken, armed,
+	// until the service's next start, since a process of it may be left
+	// in a job nobody holds; no run starts in that slot and a share is
+	// refused meanwhile.
+	startErr := error(nil)
 	if g.inFlight {
 		startErr = g.pendingErr
-		if startErr == nil && !g.rr.lease.HasStarted() {
-			unusable = errors.Join(unusable, errGitStartNotEnded)
+		if startErr == nil && !g.over && !g.rr.lease.HasStarted() {
+			g.over = true
+			g.ss.log.Error("a git command's start did not end cleanly; its slot stays taken until the service's next start", "slot", g.rr.lease.Slot())
+			return errGitStartNotEnded
 		}
 	}
+	unusable := g.unusable
 	if g.over {
 		// An end not confirmed has done the lease already, and a second
 		// Done is refused; after a panic in a command's end it may not
