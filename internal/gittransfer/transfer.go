@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/redact"
@@ -550,34 +551,41 @@ var (
 // watch ends the run when work/ passes maxWork, or can't be measured,
 // checked once a second (AGENT-PLAN §4.9: during every step). A
 // measurement stops as soon as what it has counted passes maxWork, and
-// has measureWithin in all: the watch ends the run at that deadline
-// without waiting for it (one call that hangs, on a file a filter holds,
-// say, would hold it), and what that measurement answers later does not
-// count. One measurement runs at a time: a tick while one runs starts
-// none. Between the starts of two measurements work/ can grow unseen
-// for up to measureWithin and a tick, about 11 s, by what git writes in
-// that time. The returned stop ends the watch and waits for it, not for
-// a measurement still hung in a call.
+// has until one deadline, measureWithin from when the watch began to
+// want it, the same for its timer and its answer: the watch ends the
+// run at that deadline without waiting for it (one call that hangs, on
+// a file a filter holds, say, would hold it), and what that measurement
+// answers later does not count. One measurement of a work folder runs
+// at a time, across watches (walkers): a tick while one runs starts
+// none, and one still hung from an earlier transfer in the same folder
+// counts against this watch's deadline. Between two measurements work/
+// can grow unseen for up to measureWithin and a tick, about 11 s, by
+// what git writes in that time. The returned stop ends the watch and
+// waits for it, and up to stopWait for a measurement under way to end
+// (one that ends there leaves no folder open for the run's cleanup), not
+// for one still hung in a call.
 func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	every := t.interval
 	if every == 0 {
 		every = time.Second
 	}
+	var mine atomic.Pointer[chan struct{}] // the walker this watch started, until it ends
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		tk := time.NewTicker(every)
 		defer tk.Stop()
-		// results has room for the one measurement under way, which
-		// never waits to give its answer, read or not.
+		// results has room for the one measurement this watch starts,
+		// which never waits to give its answer, read or not.
 		results := make(chan error, 1)
-		var deadline *time.Timer
+		var deadline time.Time
+		var timer *time.Timer
 		var late <-chan time.Time
 		defer func() {
-			if deadline != nil {
-				deadline.Stop()
+			if timer != nil {
+				timer.Stop()
 			}
 		}()
 		for {
@@ -585,21 +593,31 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
-				if late != nil {
-					continue // one under way
+				if mine.Load() != nil {
+					continue // ours is under way
 				}
-				deadline = time.NewTimer(measureWithin)
-				late = deadline.C
-				go func() {
-					_, err := measure(ctx, t.Work, maxWork)
+				if late == nil {
+					deadline = time.Now().Add(measureWithin)
+					timer = time.NewTimer(time.Until(deadline))
+					late = timer.C
+				}
+				done, ok := walkers.start(t.Work)
+				if !ok {
+					continue // an earlier one is still under way there
+				}
+				mine.Store(&done)
+				go func(deadline time.Time) {
+					defer walkers.end(t.Work, done)
+					_, err := measureUntil(ctx, t.Work, maxWork, deadline)
 					results <- err
-				}()
+				}(deadline)
 			case <-late:
 				cancel(errUnmeasured)
 				return
 			case err := <-results:
-				deadline.Stop()
-				deadline, late = nil, nil
+				mine.Store(nil)
+				timer.Stop()
+				timer, late = nil, nil
 				switch {
 				case ctx.Err() != nil:
 					return
@@ -613,7 +631,52 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 			}
 		}
 	}()
-	return ctx, func() { cancel(nil); wg.Wait() }
+	return ctx, func() {
+		cancel(nil)
+		wg.Wait()
+		if d := mine.Load(); d != nil {
+			select {
+			case <-*d:
+			case <-time.After(stopWait):
+			}
+		}
+	}
+}
+
+// stopWait is how long a watch's stop waits for its measurement under
+// way to end (it stops between entries once the watch's context ends).
+var stopWait = time.Second
+
+// walkers is the measurement under way in each work folder, across
+// watches: a measurement hung in a call outlives its watch, and the
+// next transfer in that folder starts none while it lasts.
+var walkers = &walkerSet{m: map[string]chan struct{}{}}
+
+type walkerSet struct {
+	mu sync.Mutex
+	m  map[string]chan struct{}
+}
+
+// start claims dir for one measurement: done closes when it ends (end).
+// ok false: one is under way there.
+func (w *walkerSet) start(dir string) (done chan struct{}, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, busy := w.m[dir]; busy {
+		return nil, false
+	}
+	done = make(chan struct{})
+	w.m[dir] = done
+	return done, true
+}
+
+func (w *walkerSet) end(dir string, done chan struct{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.m[dir] == done {
+		delete(w.m, dir)
+	}
+	close(done)
 }
 
 // dirSize is measure with no limit.
@@ -636,7 +699,12 @@ func dirSize(ctx context.Context, dir string) (int64, error) {
 // errUnmeasured when the whole measurement passes measureWithin: an
 // answer that comes after it (its last call was slow) does not count.
 func measure(ctx context.Context, dir string, limit int64) (int64, error) {
-	mctx, cancel := context.WithTimeout(ctx, measureWithin)
+	return measureUntil(ctx, dir, limit, time.Now().Add(measureWithin))
+}
+
+// measureUntil is measure with its deadline given.
+func measureUntil(ctx context.Context, dir string, limit int64, deadline time.Time) (int64, error) {
+	mctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	z := &sizer{ctx: mctx, limit: limit}
 	err := z.walk(dir)

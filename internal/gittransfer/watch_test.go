@@ -3,6 +3,7 @@ package gittransfer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -97,5 +98,110 @@ func TestMeasureLateSuccess(t *testing.T) {
 	lstat = old
 	if n, err := measure(context.Background(), work, maxWork); err != nil || n != 1 {
 		t.Fatalf("in time: %d, %v", n, err)
+	}
+}
+
+// One measurement of a work folder at a time, across watches: a watch
+// that finds one still under way there (an earlier transfer's, hung)
+// starts none, and ends the run at its deadline; once that one ends, a
+// later watch measures again.
+func TestSizeWatchOneWalkerPerFolder(t *testing.T) {
+	work := t.TempDir()
+	old := measureWithin
+	t.Cleanup(func() { measureWithin = old })
+	measureWithin = 150 * time.Millisecond
+	done, ok := walkers.start(work) // an earlier transfer's, hung
+	if !ok {
+		t.Fatal("the folder is taken already")
+	}
+	var reads atomic.Int32
+	oldL := lstat
+	t.Cleanup(func() { lstat = oldL })
+	lstat = func(q string) (os.FileInfo, error) { reads.Add(1); return oldL(q) }
+	os.WriteFile(filepath.Join(work, "f"), []byte("x"), 0o600)
+	tr := &Transfer{Work: work, interval: 10 * time.Millisecond}
+	ctx, stop := tr.watch(context.Background())
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run was not ended while the folder could not be measured")
+	}
+	stop()
+	if !errors.Is(context.Cause(ctx), errUnmeasured) || reads.Load() != 0 {
+		t.Fatalf("cause %v after %d reads; want unmeasured, none read", context.Cause(ctx), reads.Load())
+	}
+	walkers.end(work, done)
+	ctx, stop = tr.watch(context.Background())
+	defer stop()
+	time.Sleep(100 * time.Millisecond)
+	if ctx.Err() != nil || reads.Load() == 0 {
+		t.Fatalf("after the earlier one ended: %v, %d reads", context.Cause(ctx), reads.Load())
+	}
+}
+
+// The measurement's deadline is the watch's: counted from when it began
+// to want one, the wait for an earlier walker included, so a slow
+// measurement started late ends the run at that same deadline.
+func TestSizeWatchOneDeadline(t *testing.T) {
+	work := t.TempDir()
+	slow := filepath.Join(work, "slow")
+	os.WriteFile(slow, []byte("x"), 0o600)
+	oldW, oldL := measureWithin, lstat
+	t.Cleanup(func() { measureWithin, lstat = oldW, oldL })
+	measureWithin = time.Second
+	lstat = func(q string) (os.FileInfo, error) {
+		if q == slow {
+			time.Sleep(700 * time.Millisecond)
+		}
+		return oldL(q)
+	}
+	done, _ := walkers.start(work)
+	time.AfterFunc(600*time.Millisecond, func() { walkers.end(work, done) })
+	tr := &Transfer{Work: work, interval: 10 * time.Millisecond}
+	start := time.Now()
+	ctx, stop := tr.watch(context.Background())
+	defer stop()
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("not ended")
+	}
+	// 600 ms waiting and 700 ms measuring: past the one 1 s deadline,
+	// though within a second of the measurement's own start.
+	if took := time.Since(start); !errors.Is(context.Cause(ctx), errUnmeasured) || took > 1250*time.Millisecond {
+		t.Fatalf("cause %v after %v; want unmeasured at about 1 s", context.Cause(ctx), took)
+	}
+}
+
+// The stop waits, up to stopWait, for a measurement under way that ends
+// once the watch's context does: none is left reading the folder.
+func TestSizeWatchStopWaitsForItsWalker(t *testing.T) {
+	work := t.TempDir()
+	for i := range 20 {
+		os.WriteFile(filepath.Join(work, fmt.Sprintf("f%02d", i)), []byte("x"), 0o600)
+	}
+	oldL := lstat
+	t.Cleanup(func() { lstat = oldL })
+	inside := make(chan struct{}, 1)
+	var reading atomic.Int32
+	lstat = func(q string) (os.FileInfo, error) {
+		reading.Add(1)
+		defer reading.Add(-1)
+		select {
+		case inside <- struct{}{}:
+		default:
+		}
+		time.Sleep(50 * time.Millisecond)
+		return oldL(q)
+	}
+	tr := &Transfer{Work: work, interval: 10 * time.Millisecond}
+	_, stop := tr.watch(context.Background())
+	<-inside
+	stop()
+	if n := reading.Load(); n != 0 {
+		t.Fatalf("%d reads under way after the stop", n)
+	}
+	if _, ok := walkers.start(work); !ok {
+		t.Fatal("the folder's walker outlived the stop")
 	}
 }
